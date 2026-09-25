@@ -23235,6 +23235,13 @@ namespace fastllm {
                 ctx->currentTokens.begin(),
                 ctx->currentTokens.begin() + cachedLen);
             ctx->cacheLen = cachedLen;
+            {
+                const int inputTokens = std::max(1, ctx->inputTokens);
+                printf("[PrefixCache] hit: tokens=%d input=%d rate=%.1f%% image=%d.\n",
+                       cachedLen, ctx->inputTokens, 100.0 * cachedLen / inputTokens,
+                       ctx->multimodalInput.empty() ? 0 : 1);
+                fflush(stdout);
+            }
             if (model->verbose) {
                 printf("[Qwen3.5 MTP] prefix cache hit: tokens=%d.\n", cachedLen);
                 fflush(stdout);
