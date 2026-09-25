@@ -6,6 +6,7 @@
 #include "contextconfig.h"
 #include "baseblock.h"
 #include "template.h"
+#include "utils/multimodal_prefix_cache.h"
 
 #include <atomic>
 #include <thread>
@@ -39,6 +40,14 @@ namespace fastllm {
         std::vector <std::pair <Data, Data> > pastKeyValues;
         std::vector <int> currentTokens;
         std::map <std::string, std::vector <Data*> > multimodalInput;
+        std::vector<MultimodalPrefixSpan> multimodalPrefixSpans;
+        std::vector<std::string> prefixCachePageKeys;
+        bool CanUsePagedPrefixCache() const {
+            return multimodalInput.empty() || !prefixCachePageKeys.empty();
+        }
+        const std::vector<std::string> *PrefixCachePageKeys() const {
+            return multimodalInput.empty() ? nullptr : &prefixCachePageKeys;
+        }
         std::queue <int> resultTokenQueue;
         std::queue <std::vector <float>*> resultLogits;
         GenerationConfig generationConfig;
@@ -311,6 +320,13 @@ namespace fastllm {
                 const GenerationConfig &generationConfigs,
                 const LastTokensManager &lastTokens = LastTokensManager(),
                 std::vector <std::vector <float>*> *logits = nullptr);
+
+        virtual std::vector<int> ForwardMultimodalContext(
+                ResponseContext *context, const Data &inputIds,
+                const Data &attentionMask, const Data &positionIds,
+                const GenerationConfig &generationConfig,
+                const LastTokensManager &lastTokens,
+                std::vector<std::vector<float>*> *logits);
 
         // 是否需要生成AttentionMask
         virtual bool NeedAttentionMask(int qlen, int klen);

@@ -598,9 +598,7 @@ namespace fastllm {
     }
 
     void ResponseContext::TryRecordPagedCache(basellm *model) {
-        if (!this->multimodalInput.empty()) {
-            return;
-        }
+        if (!CanUsePagedPrefixCache()) return;
         bool hasLinearAttentionCache = false;
         bool hasBoundedAttentionCache = false;
         for (int i = 0; i < (int)this->pastKeyValues.size(); i++) {
@@ -687,7 +685,14 @@ namespace fastllm {
             }
             if (cache.pagedKVCacheData != nullptr && !cache.pageIndex.empty() &&
                 cache.pagedKVCacheData->type == PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE) {
-                cache.pagedKVCacheData->Record(this->allTokens, cache.pageIndex);
+                if (this->multimodalInput.empty()) {
+                    cache.pagedKVCacheData->Record(this->allTokens, cache.pageIndex);
+                } else {
+                    // Do not publish uncomputed prompt tokens during a chunked prefill.
+                    const int length = std::min((int)this->allTokens.size(), pagedCacheTokenLen(cache));
+                    std::vector<int> committed(this->allTokens.begin(), this->allTokens.begin() + length);
+                    cache.pagedKVCacheData->Record(committed, cache.pageIndex, PrefixCachePageKeys());
+                }
             }
         };
         for (int i = 0; i < (int)this->pastKeyValues.size(); i++) {
@@ -1301,6 +1306,17 @@ namespace fastllm {
         exit(0);
     }
 
+    std::vector<int> basellm::ForwardMultimodalContext(
+            ResponseContext *context, const Data &inputIds,
+            const Data &attentionMask, const Data &positionIds,
+            const GenerationConfig &generationConfig,
+            const LastTokensManager &lastTokens,
+            std::vector<std::vector<float>*> *logits) {
+        return ForwardMultimodal(inputIds, attentionMask, positionIds,
+            context->pastKeyValues, context->multimodalInput,
+            generationConfig, lastTokens, logits);
+    }
+
     void basellm::NewMainLoop() {
         RunNewMainLoop(false);
     }
@@ -1907,7 +1923,7 @@ namespace fastllm {
                     }
 
                     if (isPrompt) {
-                        if (!isMultimodal && ctx->cacheLen == 0 &&
+                        if (ctx->cacheLen == 0 && ctx->CanUsePagedPrefixCache() &&
                             ctx->intParams.find("paged_prefix_restore_disabled") ==
                                 ctx->intParams.end()) {
                             PagedCacheManager *probeManager = nullptr;
@@ -1941,7 +1957,7 @@ namespace fastllm {
                                     auto it = queriedPages.find(manager);
                                     if (it == queriedPages.end()) {
                                         std::vector<int> pages;
-                                        manager->Query(ctx->currentTokens, pages);
+                                        manager->Query(ctx->currentTokens, pages, ctx->PrefixCachePageKeys());
                                         it = queriedPages.insert(std::make_pair(manager, std::move(pages))).first;
                                     }
                                     return it->second;
@@ -2503,12 +2519,11 @@ namespace fastllm {
                     ClearProfiler();
                 }
                 if (isSingleMultimodal) {
-                    ret = model->ForwardMultimodal(
+                    ret = model->ForwardMultimodalContext(
+                        singleContext,
                         inputIds,
                         attentionMasks[0] == nullptr ? Data() : *attentionMasks[0],
                         positionIds[0] == nullptr ? Data() : *positionIds[0],
-                        singleContext->pastKeyValues,
-                        singleContext->multimodalInput,
                         generationConfigs[0],
                         tokensManager,
                         &logits
