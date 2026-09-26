@@ -56,6 +56,9 @@ namespace fastllm {
         std::string toolCallConstraintGeneratedText;
 
         int preTokens = 0;
+        // FASTLLM_QWEN35_BATCH_PREFILL：尚未预填的 prompt token 数。
+        // 仅在该开关打开时由 Qwen3.5 调度器使用；默认 0 时不参与任何判断。
+        int prefillRemain = 0;
         int curTokens = 0;
         int inputTokens = 0;
         std::map <std::string, int> intParams;

@@ -1380,6 +1380,7 @@ namespace fastllm {
             }
             ctx->currentTokens = ctx->allTokens;
             ctx->preTokens = 0;
+            ctx->prefillRemain = (int)ctx->allTokens.size();
             ctx->cacheLen = 0;
             ctx->intParams.clear();
         };
@@ -3234,6 +3235,7 @@ namespace fastllm {
         context->inputTokens = (int)inputTokens.size();
         context->currentTokens = inputTokens;
         context->allTokens = inputTokens;
+        context->prefillRemain = (int)inputTokens.size();
         context->generationConfig = generationConfig;
         context->multimodalInput = multimodalInput;
         context->tokens = LastTokensUnit(generationConfig.last_n);
