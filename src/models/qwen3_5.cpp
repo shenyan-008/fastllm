@@ -377,6 +377,42 @@ namespace fastllm {
     }
 #endif
 
+    // 草稿独立设备：FASTLLM_DFLASH_DRAFT_DEVICE=4 时，DFlash 草稿独占该卡。
+    // 未设置或非法时返回 -1。
+    static int Qwen35DFlashDraftDevice() {
+        const char *value = std::getenv("FASTLLM_DFLASH_DRAFT_DEVICE");
+        if (value == nullptr || value[0] == '\0') {
+            return -1;
+        }
+        char *end = nullptr;
+        long parsed = std::strtol(value, &end, 10);
+        if (end == value || parsed < 0 || parsed > 64) {
+            return -1;
+        }
+        return (int)parsed;
+    }
+
+    // 草稿独占设备时，所有草稿入口统一走该设备；未设置时保持原行为。
+    // 存在多个草稿驱动分支（主循环/长预填/单卡前向/批量），必须共用这两个函数，
+    // 否则漏掉的分支会把草稿重新搬回 target 根卡（实测导致 GPU0 显存耗尽）。
+    static int Qwen35DFlashDraftDeviceOr(
+            const std::vector<int> &fallback) {
+        const int draftDevice = Qwen35DFlashDraftDevice();
+        if (draftDevice >= 0) {
+            return draftDevice;
+        }
+        return fallback.empty() ? 0 : fallback.front();
+    }
+
+    static std::vector<int> Qwen35DFlashDraftDevicesOrDefault(
+            const std::vector<int> &fallback) {
+        const int draftDevice = Qwen35DFlashDraftDevice();
+        if (draftDevice >= 0) {
+            return std::vector<int>{draftDevice};
+        }
+        return fallback;
+    }
+
     static uint64_t Qwen35DFlashTpMinWeightBytes() {
         const char *value =
             std::getenv("FASTLLM_CUDA_DFLASH_TP_MIN_WEIGHT_MB");
@@ -9528,7 +9564,8 @@ namespace fastllm {
         }
 
         const bool dflash = HasDFlashWeights();
-        if (dflash && deviceId == devices.front() && dflashSlidingWindow > 0) {
+        if (dflash && Qwen35DFlashDraftDevice() < 0 &&
+            deviceId == devices.front() && dflashSlidingWindow > 0) {
             // Draft attention keeps its own FP16 window on the root GPU even
             // when its linear layers use TP. These per-request caches are not
             // target paged KV and were previously absent from auto budgeting.
@@ -9708,6 +9745,12 @@ namespace fastllm {
             }
             const int localRatio = ratios.find(deviceId) == ratios.end() ? 1 :
                 std::max(1, ratios.find(deviceId)->second);
+            // 草稿独占设备（FASTLLM_DFLASH_DRAFT_DEVICE）时，草稿不在 target 的
+            // TP 组内，而本函数只会被 AutoWarmup 对 target 各卡调用，因此
+            // target 四卡一律不记草稿权重（否则整份草稿会压在本卡 root 上，
+            // 实测导致 GPU0 预留暴涨、KV 页数腰斩并 OOM）。
+            // 草稿卡自身的开销由 PrepareMtpCudaServingWarmup 的余量打印核对。
+            const bool draftOwnDevice = Qwen35DFlashDraftDevice() >= 0;
             for (const auto &item : weight.weight) {
                 if (item.first.rfind("dflash.", 0) != 0 ||
                     item.first ==
@@ -9718,7 +9761,7 @@ namespace fastllm {
                 }
                 const long long bytes =
                     (long long)item.second.GetBytes();
-                const bool sharded = useDFlashTp &&
+                const bool sharded = !draftOwnDevice && useDFlashTp &&
                     (Qwen35DFlashTpLinearEligible(item.first, item.second) ||
                      pairedDownWeightNames.count(item.first) != 0);
                 if (sharded) {
@@ -9735,11 +9778,11 @@ namespace fastllm {
                         largestFallbackSource = std::max(
                             largestFallbackSource, bytes);
                     }
-                } else if (deviceId == devices.front()) {
+                } else if (!draftOwnDevice && deviceId == devices.front()) {
                     reserveBytes += bytes;
                 }
             }
-            if (deviceId == devices.front()) {
+            if (!draftOwnDevice && deviceId == devices.front()) {
                 reserveBytes += largestFallbackSource;
                 reserveBytes += (long long)(dflashHeadDim / 2) * sizeof(float);
             }
@@ -9805,12 +9848,63 @@ namespace fastllm {
             std::map<int, int> ratios;
             if (GetQwen35GPUForwardDevices(this->deviceMap, devices, ratios) &&
                 !devices.empty()) {
-                int device = devices[0];
+                // 草稿独占设备时，权重与 rotary 直接准备到草稿卡，避免先落到
+                // target 根卡后再把整份权重复制过去。
+                const int dflashDraftDevice = Qwen35DFlashDraftDevice();
+                int device =
+                    dflashDraftDevice >= 0 ? dflashDraftDevice : devices[0];
+                // ===== TEMP-DIAG 临时诊断（验证 GPU4 占用归属；结论出来后删除）=====
+                auto qwen35DraftDiag = [&](const char *tag) {
+                    const std::vector<long long> f = FastllmCudaGetFreeSizes();
+                    const std::vector<long long> t = FastllmCudaGetTotalSizes();
+                    const long long freeB =
+                        (device >= 0 && device < (int)f.size()) ? f[device] : -1;
+                    const long long totalB =
+                        (device >= 0 && device < (int)t.size()) ? t[device] : -1;
+                    unsigned long long wBytes = 0;
+                    int wCount = 0;
+                    for (const auto &item : weight.weight) {
+                        if (item.first.rfind("dflash.", 0) != 0) continue;
+                        const Data &w = item.second;
+                        if (w.dataDevice != DataDevice::CUDA) continue;
+                        if (std::find(w.dataDeviceIds.begin(), w.dataDeviceIds.end(),
+                                      device) == w.dataDeviceIds.end()) continue;
+                        wBytes += w.GetBytes();
+                        wCount++;
+                    }
+                    unsigned long long cBytes = dflashNvfp4DraftLmHead.GetBytes();
+                    for (const auto &kv : dflashNvfp4ViewWeights) {
+                        cBytes += kv.second.GetBytes();
+                    }
+                    printf("[TEMP-DIAG] %s cuda:%d used=%.3f GB | dflash权重 %d个 %.3f GB | fp4副本(含lm_head) %.3f GB | 其它 %.3f GB\n",
+                           tag, device, (totalB - freeB) / 1e9, wCount, wBytes / 1e9,
+                           cBytes / 1e9,
+                           (totalB - freeB - (long long)wBytes - (long long)cBytes) / 1e9);
+                    fflush(stdout);
+                };
+                // ===== TEMP-DIAG 结束 =====
+                qwen35DraftDiag("(1)before-prep");
                 PrepareDFlashWeightsForDevice(device);
+                qwen35DraftDiag("(2)after-prep-device");
                 PrepareDFlashRotary(device);
+                qwen35DraftDiag("(3)after-rotary");
                 printf("[Qwen3.5 DFlash2] warmup: weights and RoPE frequencies on cuda:%d.\n",
                        device);
                 fflush(stdout);
+                if (dflashDraftDevice >= 0) {
+                    const std::vector<long long> draftFree =
+                        FastllmCudaGetFreeSizes();
+                    const std::vector<long long> draftTotal =
+                        FastllmCudaGetTotalSizes();
+                    if (device >= 0 && device < (int)draftFree.size() &&
+                        device < (int)draftTotal.size()) {
+                        printf("[Qwen3.5 DFlash2] draft card cuda:%d free=%.2f GB / total=%.2f GB.\n",
+                               device, draftFree[device] / 1e9,
+                               draftTotal[device] / 1e9);
+                    }
+                    fflush(stdout);
+                    qwen35DraftDiag("(4)after-warmup");
+                }
             }
         } else if (!Qwen35MtpDisabledByEnv() && Qwen35MtpWarmupEnabled() &&
                    HasMtpWeights()) {
@@ -19468,8 +19562,11 @@ namespace fastllm {
             auto draftStart = mtpProfileEnabled ?
                 std::chrono::steady_clock::now() :
                 std::chrono::steady_clock::time_point();
+            const int draftChainDevice = Qwen35DFlashDraftDeviceOr(devices);
+            const std::vector<int> draftChainDevices =
+                Qwen35DFlashDraftDevicesOrDefault(devices);
             AppendDFlashTargetHidden(
-                device, (int)draftInputTokens.size(), dflashContext);
+                draftChainDevice, (int)draftInputTokens.size(), dflashContext);
             if (Qwen35DFlashCommitEndsRequest(
                     *this, context, committedTokens) ||
                 !Qwen35DFlashDraftFitsContext(
@@ -19479,7 +19576,8 @@ namespace fastllm {
                 return std::vector<int>();
             }
             std::vector<int> drafts = RunDFlashDraft(
-                device, devices, draftInputTokens.back(),
+                draftChainDevice, draftChainDevices,
+                draftInputTokens.back(),
                 generationConfigs[0], dflashContext);
             mtpProfileAddSpan(mtpProfileDraftFirstUs, draftStart);
             return drafts;
@@ -22349,7 +22447,8 @@ namespace fastllm {
                 speculativeDFlashHiddenStates =
                     std::move(committedDFlashHidden[b]);
                 AppendDFlashTargetHidden(
-                    rootDevice, commitLen, *requestDFlashContexts[b]);
+                    Qwen35DFlashDraftDeviceOr(devices), commitLen,
+                    *requestDFlashContexts[b]);
                 if (!Qwen35DFlashCommitEndsRequest(
                         *this, contexts[b], acceptedTokens[b]) &&
                     Qwen35DFlashDraftFitsContext(
@@ -22365,7 +22464,9 @@ namespace fastllm {
             if (!activeIndices.empty()) {
                 std::vector<std::vector<int> > activeDrafts =
                     RunDFlashDraftBatch(
-                        rootDevice, devices, activeAnchors,
+                        Qwen35DFlashDraftDeviceOr(devices),
+                        Qwen35DFlashDraftDevicesOrDefault(devices),
+                        activeAnchors,
                         activeConfigs, activeContexts);
                 AssertInFastLLM(
                     activeDrafts.size() == activeIndices.size(),
@@ -24210,6 +24311,18 @@ namespace fastllm {
                                 model->deviceMap, longPrefillDraftDevices,
                                 longPrefillDraftRatios) &&
                             !longPrefillDraftDevices.empty();
+                        // 长预填分支也要用草稿独占设备，否则会把整份草稿
+                        // 权重搬回 target 根卡并重建分片（实测 GPU0 显存耗尽）。
+                        if (schedulerUsesDFlash) {
+                            const int longPrefillDraftDevice =
+                                Qwen35DFlashDraftDevice();
+                            if (longPrefillDraftDevice >= 0) {
+                                longPrefillDraftDevices =
+                                    std::vector<int>{longPrefillDraftDevice};
+                                longPrefillDraftRatios =
+                                    std::map<int, int>{{longPrefillDraftDevice, 1}};
+                            }
+                        }
                         bool seedLongPrefillMtp =
                             !schedulerUsesDFlash && canSeedLongPrefillDraft &&
                             !Qwen35MtpDisabledByEnv() &&
@@ -26462,6 +26575,43 @@ namespace fastllm {
                 AssertInFastLLM(lmHeadIt != this->weight.weight.end(),
                                 "Qwen3.5 streaming CUDA load is missing lm_head.weight.\n");
                 Data &lmHead = lmHeadIt->second;
+                // 若指定了 DFlash 草稿独立设备：在 lm_head 被切分、完整源被释放
+                // 之前，把完整（未分片）的 lm-head 量化成 NVFP4 放到该卡，供
+                // 单卡草稿使用。复用 dflashNvfp4DraftLmHead 成员承载这份头；
+                // 之后的 PrepareDFlashWeightsForDevice 会补上 marlin 视图。
+                const int dflashDraftDev = Qwen35DFlashDraftDevice();
+                if (dflashDraftDev >= 0 && !lmHead.multiDeviceData &&
+                    !lmHead.dims.empty() && lmHead.cpuData != nullptr &&
+                    dflashNvfp4DraftLmHead.dims.empty()) {
+                    const int previousCudaDevice = FastllmCudaGetDevice();
+                    Data draftHeadSource;
+                    draftHeadSource.CopyFrom(lmHead);
+                    draftHeadSource.ToDevice(
+                        DataDevice::CUDA, {dflashDraftDev}, true);
+                    FastllmCudaSetDevice(dflashDraftDev);
+                    const bool draftHeadReady =
+                        FastllmCudaQuantizeLinearWeightNVFP4Block16(
+                            draftHeadSource, dflashNvfp4DraftLmHead);
+                    if (draftHeadReady) {
+                        dflashNvfp4DraftLmHead.name =
+                            "dflash.draft_lm_head_nvfp4";
+                        dflashNvfp4DraftLmHead.weightType = WeightType::LINEAR;
+                        dflashNvfp4DraftLmHead.isModelWeight = true;
+                    } else {
+                        dflashNvfp4DraftLmHead.FreeSpace();
+                        dflashNvfp4DraftLmHead.dims.clear();
+                    }
+                    printf("[Qwen3.5 DFlash2] draft GPU %d full lm-head [%d,%d] "
+                           "src dtype=%d ready=%d.\n",
+                           dflashDraftDev,
+                           lmHead.dims.size() > 0 ? lmHead.dims[0] : -1,
+                           lmHead.dims.size() > 1 ? lmHead.dims[1] : -1,
+                           (int)lmHead.dataType, draftHeadReady ? 1 : 0);
+                    fflush(stdout);
+                    if (previousCudaDevice >= 0) {
+                        FastllmCudaSetDevice(previousCudaDevice);
+                    }
+                }
                 if (devices.size() == 1) {
                     lmHead.ToDevice(DataDevice::CUDA, devices, true);
                 } else {
@@ -28987,6 +29137,19 @@ namespace fastllm {
         if (!HasDFlashWeights()) {
             return;
         }
+        // 防呆：指定草稿独占设备后，任何其它设备上的草稿准备都是错误的
+        // （会把整份草稿权重搬回 target 卡并重建分片，直接撑爆显存）。
+        const int draftOwnDevice = Qwen35DFlashDraftDevice();
+        if (draftOwnDevice >= 0 && device != draftOwnDevice) {
+            static std::atomic<int> ignoredPrepares(0);
+            if (ignoredPrepares.fetch_add(1) < 8) {
+                printf("[Qwen3.5 DFlash2] draft device is cuda:%d; "
+                       "ignored prepare on cuda:%d.\n",
+                       draftOwnDevice, device);
+                fflush(stdout);
+            }
+            return;
+        }
         if (dflashWeightsPrepared && dflashWeightsPreparedDevice == device) {
             PrepareDFlashBackboneTensorParallelWeights(device);
             return;
@@ -29223,10 +29386,14 @@ namespace fastllm {
                 }
             }
             Data &head = weight["lm_head.weight"];
-            if (!head.multiDeviceData && supported(head)) {
+            // 草稿独占设备（FASTLLM_DFLASH_DRAFT_DEVICE）时草稿就是单卡，
+            // 不存在目标 TP4 那套"分片头 + 短表"通路，两处都跳过。
+            const bool draftOwnDevice = device == Qwen35DFlashDraftDevice();
+            if (!draftOwnDevice && !head.multiDeviceData && supported(head)) {
                 PrepareDFlashDraftShortlist({device});
             }
-            if (head.multiDeviceData && !PrepareDFlashDraftShortlist(tpDevices)) {
+            if (!draftOwnDevice && head.multiDeviceData &&
+                !PrepareDFlashDraftShortlist(tpDevices)) {
                 for (int tpDevice : tpDevices) {
                     auto local = head.multiDeviceDatas.find(tpDevice);
                     if (local == head.multiDeviceDatas.end() || !local->second) continue;
@@ -29488,12 +29655,19 @@ namespace fastllm {
         auto selected = dflashDraftTokenIds.find(device);
         const bool compact = useShortlist && selected != dflashDraftTokenIds.end();
         Data *head = &originalHead;
-        auto local = dflashNvfp4TpLmHeads.find(device);
-        if (local != dflashNvfp4TpLmHeads.end() &&
-            (selected == dflashDraftTokenIds.end() || compact)) {
-            head = &local->second;
-        } else if (!weight["lm_head.weight"].multiDeviceData && !dflashNvfp4DraftLmHead.dims.empty()) {
+        if (device == Qwen35DFlashDraftDevice() &&
+            !dflashNvfp4DraftLmHead.dims.empty()) {
+            // 草稿独占设备：草稿是单卡，直接用这份完整头，
+            // 不进目标 lm_head 的分片/短表通路。
             head = &dflashNvfp4DraftLmHead;
+        } else {
+            auto local = dflashNvfp4TpLmHeads.find(device);
+            if (local != dflashNvfp4TpLmHeads.end() &&
+                (selected == dflashDraftTokenIds.end() || compact)) {
+                head = &local->second;
+            } else if (!weight["lm_head.weight"].multiDeviceData && !dflashNvfp4DraftLmHead.dims.empty()) {
+                head = &dflashNvfp4DraftLmHead;
+            }
         }
         Qwen3CudaDirectRunner &runner = Qwen35DFlashThreadLocalRunner(device);
         Data halfInput;
@@ -29687,6 +29861,37 @@ namespace fastllm {
                 size_t(tokens) * combinedRowBytes,
                 size_t(projectionTokens - tokens) * combinedRowBytes);
         }
+        // 草稿独占设备：捕获张量在 target 卡上，先整块搬到草稿卡，之后的
+        // 类型转换与逐行拷贝仍是同卡 D2D，避免每行都走跨卡调用。
+        std::vector<Data> stagedTargetHidden;
+        bool useStagedTargetHidden = false;
+        if (!speculativeDFlashHiddenStates.empty()) {
+            const Data &firstCaptured = speculativeDFlashHiddenStates[0];
+            const int captureDevice = firstCaptured.dataDeviceIds.empty() ?
+                0 : firstCaptured.dataDeviceIds[0];
+            if (firstCaptured.dataDevice == DataDevice::CUDA &&
+                firstCaptured.cudaData != nullptr &&
+                captureDevice != device) {
+                useStagedTargetHidden = true;
+                FastllmCudaSetDevice(device);
+                stagedTargetHidden.resize(
+                    speculativeDFlashHiddenStates.size());
+                for (size_t index = 0;
+                     index < speculativeDFlashHiddenStates.size(); index++) {
+                    Data &source = speculativeDFlashHiddenStates[index];
+                    Data &staged = stagedTargetHidden[index];
+                    staged.dataType = source.dataType;
+                    staged.UpdateUnitSize();
+                    staged.Resize(source.dims);
+                    staged.dataDevice = DataDevice::CUDA;
+                    staged.dataDeviceIds = {device};
+                    staged.Allocate(false);
+                    FastllmCudaMemcpyBetweenDevices(
+                        device, staged.cudaData, captureDevice,
+                        source.cudaData, source.GetBytes());
+                }
+            }
+        }
         std::vector<void*> copyDsts;
         std::vector<const void*> copySrcs;
         std::vector<size_t> copySizes;
@@ -29697,7 +29902,9 @@ namespace fastllm {
         }
         for (int feature = 0;
              feature < (int)speculativeDFlashHiddenStates.size(); feature++) {
-            Data &captured = speculativeDFlashHiddenStates[feature];
+            Data &captured = useStagedTargetHidden ?
+                stagedTargetHidden[feature] :
+                speculativeDFlashHiddenStates[feature];
             AssertInFastLLM(captured.dims.size() == 3 &&
                                 captured.dims[0] == 1 &&
                                 captured.dims[1] >= tokens &&
@@ -35219,6 +35426,14 @@ namespace fastllm {
         bool seedMtp = canSeedDraftCache && !seedDFlash &&
             !Qwen35MtpDisabledByEnv() && HasMtpWeights() &&
             Qwen35MtpDraftsPerStep() > 0;
+        // 草稿独立设备：把 DFlash 草稿从 target 的 TP 卡集合中拆出来独占一张卡。
+        {
+            const int dflashDraftDevice = Qwen35DFlashDraftDevice();
+            if (seedDFlash && dflashDraftDevice >= 0) {
+                draftDevices = std::vector<int>{dflashDraftDevice};
+                draftRatios = std::map<int, int>{{dflashDraftDevice, 1}};
+            }
+        }
 
         if (seedDFlash || seedMtp) {
             hiddenStates.ToDevice(DataDevice::CPU);
