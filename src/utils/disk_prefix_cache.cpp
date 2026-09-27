@@ -1404,6 +1404,10 @@ void DiskPrefixCache::ReadSession::ReadBytes(const Json &chunks,size_t expected,
 }
 void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) {
     Check(bool(state),"closed_read_session");
+    // 读路径剖析：把 IO / 校验 分段计时，用于定位 68 MB/s 的真正瓶颈
+    const auto profileStart = std::chrono::steady_clock::now();
+    std::atomic<uint64_t> profileIoNs{0}, profileVerifyNs{0};
+    uint64_t profileGroupBytes = 0, profilePayloadBytes = 0;
     struct Piece { size_t input,logical; std::string hash; ObjectLocation location; };
     std::vector<Piece> pieces;
     for (size_t input=0;input<inputs.size();++input) {
@@ -1416,6 +1420,7 @@ void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) 
                   offset<=request.expected && bytes<=request.expected-offset,"invalid_chunk_reference");
             ObjectLocation location;
             Check(state->owner->FindObject(*state->database,hash,location) && location.bytes==bytes,"missing_cache_record");
+            profilePayloadBytes += bytes;
             pieces.push_back({input,offset,hash,location}); offset+=bytes;
         }
         Check(offset==request.expected,"incomplete_tensor");
@@ -1436,7 +1441,70 @@ void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) 
             if (next.offset>end+Alignment || newEnd-start>BatchBytes+Alignment) break;
             end=newEnd; ++last;
         }
+        profileGroupBytes += (end-start);
         groups.push_back({first,last,container,start,end-start}); first=last;
+    }
+    // ── 按需读路径（默认）：只读本次真正需要的 payload 段 ──────────────────
+    // 动机（实测）：整段读满足 record 级校验导致 13.4× 读放大（实读 14.08 GiB vs
+    // 需要 1.05 GiB），校验累计 13.1 s 占读盘 91.6%。此路径保留 payload 级 SHA256
+    // （覆盖 100% 实际使用数据）与 record 头部一致性检查，去掉"整条 record 内容"校验。
+    // 设 FASTLLM_PREFIX_CACHE_STRICT_VERIFY=1 可回到下面的严格整段读路径。
+    static const bool strictVerify = [] {
+        const char *value = std::getenv("FASTLLM_PREFIX_CACHE_STRICT_VERIFY");
+        return value != nullptr && value[0] != 0 && value[0] != '0';
+    }();
+    if (!strictVerify) {
+        for (size_t first=0;first<pieces.size();) {
+            size_t last=first;
+            while (last<pieces.size() && last-first<size_t(state->owner->ioThreads)) ++last;
+            // 并行读 payload + 头部一致性 + payload 哈希；写回在主线程串行（与原路径语义一致）
+            std::vector<std::future<std::vector<char>>> reads;
+            for (size_t i=first;i<last;++i) {
+                const Piece piece=pieces[i];
+                const std::string containerPath=state->owner->ContainerPath(piece.location.container);
+                reads.push_back(std::async(std::launch::async,
+                    [piece,containerPath,&profileIoNs,&profileVerifyNs] {
+                    char header[RecordHeaderBytes];
+                    std::vector<char> payload(static_cast<size_t>(piece.location.bytes));
+                    const auto io0=std::chrono::steady_clock::now();
+                    int fd=open(containerPath.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+                    Check(fd>=0,"cache_container_open");
+                    try {
+                        ReadExact(fd,header,RecordHeaderBytes,piece.location.offset);
+                        ReadExact(fd,payload.data(),payload.size(),
+                                  piece.location.offset+piece.location.payloadOffset);
+                        close(fd);
+                    } catch (...) { close(fd); throw; }
+                    profileIoNs += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now()-io0).count();
+                    const auto verify0=std::chrono::steady_clock::now();
+                    const auto parsed=ParseHeader(header);
+                    Check(parsed.kind==PackedRecord && parsed.physical==piece.location.physical,
+                          "cache_record_header");
+                    Check(DiskPrefixCache::Digest(payload.data(),payload.size())==piece.hash,
+                          "cache_object_checksum");
+                    profileVerifyNs += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now()-verify0).count();
+                    return payload;
+                }));
+            }
+            for (size_t i=first;i<last;++i) {
+                const Piece &piece=pieces[i];
+                const std::vector<char> payload=reads[i-first].get();
+                inputs[piece.input].write(piece.logical,payload.data(),payload.size());
+                state->read+=payload.size();
+            }
+            first=last;
+        }
+        const double wallMs=std::chrono::duration<double,std::milli>(
+            std::chrono::steady_clock::now()-profileStart).count();
+        printf("[Prefix SSD] read-profile(ondemand): pieces=%zu groups=%zu payload_bytes=%.1fMiB "
+               "io_ms=%.1f verify_ms=%.1f wall_ms=%.1f payload_MBps=%.1f.\n",
+               pieces.size(),groups.size(),profilePayloadBytes/1048576.0,
+               profileIoNs.load()/1e6,profileVerifyNs.load()/1e6,wallMs,
+               wallMs>0?profilePayloadBytes/1e6/(wallMs/1000):0.0);
+        fflush(stdout);
+        return;
     }
     for (size_t first=0;first<groups.size();) {
         size_t last=first; uint64_t memory=0;
@@ -1452,7 +1520,7 @@ void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) 
                 if (entry->container==group.container && entry->offset==group.offset && entry->bytes==group.bytes) {
                     cached=entry; break;
                 }
-            tasks.push_back(std::async(std::launch::async,[owner,group,cached,&pieces] {
+            tasks.push_back(std::async(std::launch::async,[owner,group,cached,&pieces,&profileIoNs,&profileVerifyNs] {
                 Check(group.bytes<=BatchBytes+Alignment,"cache_read_group_bound");
                 auto entry=cached?cached:std::make_shared<State::CachedGroup>();
                 if (!cached) {
@@ -1460,11 +1528,15 @@ void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) 
                     entry->data.resize(static_cast<size_t>(group.bytes));
                     int fd=open(owner->ContainerPath(group.container).c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
                     Check(fd>=0,"cache_container_open");
+                    const auto io0=std::chrono::steady_clock::now();
                     try { ReadExact(fd,entry->data.data(),entry->data.size(),group.offset); close(fd); }
                     catch (...) { close(fd); throw; }
+                    profileIoNs += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now()-io0).count();
                 }
                 const auto &data=entry->data;
                 auto verified=entry->verifiedRecords;
+                const auto verify0=std::chrono::steady_clock::now();
                 for (size_t j=group.first;j<group.last;++j) {
                     const auto &piece=pieces[j]; const auto &loc=piece.location;
                     const uint64_t relative=loc.offset-group.offset;
@@ -1480,6 +1552,8 @@ void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) 
                           loc.bytes<=loc.physical-loc.payloadOffset &&
                           DiskPrefixCache::Digest(record+loc.payloadOffset,loc.bytes)==piece.hash,"cache_object_checksum");
                 }
+                profileVerifyNs += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now()-verify0).count();
                 // A group can contain records not selected by the first call.
                 // Only publish offsets whose full record checksum was checked.
                 entry->verifiedRecords=std::move(verified);
@@ -1490,7 +1564,13 @@ void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) 
         for (size_t i=first;i<last;++i) {
             const auto entry=tasks[i-first].get(); const auto &group=groups[i];
             if (std::find(state->cachedGroups.begin(),state->cachedGroups.end(),entry)==state->cachedGroups.end()) {
-                if (state->cachedGroups.size()==4) state->cachedGroups.erase(state->cachedGroups.begin());
+                // 组缓存上限可配（默认 4，与原先一致）；FASTLLM_PREFIX_CACHE_GROUP_CACHE 可调大
+                static const size_t groupCacheLimit = [] {
+                    const char *value=std::getenv("FASTLLM_PREFIX_CACHE_GROUP_CACHE");
+                    const int parsed=value!=nullptr?std::atoi(value):0;
+                    return size_t(parsed>0?parsed:4);
+                }();
+                if (state->cachedGroups.size()>=groupCacheLimit) state->cachedGroups.erase(state->cachedGroups.begin());
                 state->cachedGroups.push_back(entry);
             }
             const auto &data=entry->data;
@@ -1501,6 +1581,16 @@ void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) 
             }
         }
         first=last;
+    }
+    {
+        const double wallMs = std::chrono::duration<double,std::milli>(
+            std::chrono::steady_clock::now()-profileStart).count();
+        printf("[Prefix SSD] read-profile: pieces=%zu groups=%zu group_bytes=%.1fMiB payload_bytes=%.1fMiB "
+               "io_ms=%.1f verify_ms=%.1f wall_ms=%.1f payload_MBps=%.1f.\n",
+               pieces.size(),groups.size(),profileGroupBytes/1048576.0,profilePayloadBytes/1048576.0,
+               profileIoNs.load()/1e6,profileVerifyNs.load()/1e6,wallMs,
+               wallMs>0?profilePayloadBytes/1e6/(wallMs/1000):0.0);
+        fflush(stdout);
     }
 }
 uint64_t DiskPrefixCache::ReadSession::ReadBytesCount() const { return state?state->read:0; }

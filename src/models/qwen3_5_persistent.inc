@@ -323,8 +323,17 @@ class Qwen35PersistentCache {
                       "ssd_identity_mismatch");
             }
             Check(DiskPrefixCache::IsDigest(encoderIdentity), "ssd_invalid_encoder");
+            // 读并行度：原写死 3，现默认 8，可用 FASTLLM_PREFIX_CACHE_IO_THREADS 覆盖（1..64）。
+            // 依据（实测）：读盘 1.05 GiB 用 16.65 s = 67.7 MB/s，而每批并行度 = ioThreads、
+            // 每批总量 ≤ BatchBytes(32 MiB)、批间串行 → 约 33 批，与实测时间吻合，并行度是主瓶颈之一。
+            int ioThreads = 8;
+            { const std::string text = Env("FASTLLM_PREFIX_CACHE_IO_THREADS");
+              if (!text.empty()) { const int parsed = std::atoi(text.c_str()); if (parsed > 0) ioThreads = parsed; } }
+            ioThreads = std::max(1, std::min(64, ioThreads));
+            printf("[Prefix SSD] io threads = %d (read parallelism; env FASTLLM_PREFIX_CACHE_IO_THREADS).\n",
+                   ioThreads); fflush(stdout);
             auto targetStore = std::make_shared<DiskPrefixCache>(directory, identity, diskLimit, family,
-                                                                  containerLimit, 3);
+                                                                  containerLimit, ioThreads);
             auto featuresStore = std::make_shared<DiskPrefixCache>(directory,encoderIdentity,diskLimit,
                                                                      encoderIdentity,containerLimit,1);
             store = std::move(targetStore); imageStore = std::move(featuresStore);
