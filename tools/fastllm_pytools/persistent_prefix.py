@@ -61,6 +61,7 @@ EXECUTION_FIELDS = {
               "page_size prefix_cache prefix_cache_dir prefix_cache_disk_gb prefix_cache_file_gb "
               "prefix_cache_restore_policy prefix_cache_snapshot_interval_pages "
               "prefix_cache_snapshot_max_per_request prefix_cache_snapshot_max_records "
+              "prefix_cache_checkpoint_interval prefix_cache_checkpoint_jobs prefix_cache_host_limit_mb "
               "gpu_mem_ratio cuda_slab mtp mtp_fp8_draft_head dspark speculative_algorithm "
               "speculative_draft_model_path draft_tokens speculative_num_draft_tokens "
               "speculative_dspark_block_size speculative_dspark_confidence_threshold triton cache_dir "

@@ -553,6 +553,12 @@ def apply_prefix_cache_env(args):
         ("prefix_cache_snapshot_interval_pages", "FASTLLM_PREFIX_CACHE_SNAPSHOT_INTERVAL_PAGES"),
         ("prefix_cache_snapshot_max_per_request", "FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_PER_REQUEST"),
         ("prefix_cache_snapshot_max_records", "FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS"),
+        # 可恢复检查点的长度间隔(token)：默认 2048（源码默认），传 >0 覆盖
+        ("prefix_cache_checkpoint_interval", "FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL"),
+        # 主机侧内存预算(MiB)：默认 512
+        ("prefix_cache_host_limit_mb", "FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB"),
+        # 同时排队的完整快照上限：默认 2
+        ("prefix_cache_checkpoint_jobs", "FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS"),
     ]
     for arg_name, env_name in env_args:
         value = getattr(args, arg_name, -1)
@@ -898,6 +904,15 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument("--prefix_cache_restore_policy", "--prefix-cache-restore-policy",
                         choices=("auto", "always", "never"), default=None,
                         help="SSD restore policy; defaults to FASTLLM_PREFIX_CACHE_RESTORE_POLICY or auto")
+    parser.add_argument("--prefix_cache_checkpoint_interval", "--prefix-cache-checkpoint-interval",
+                        dest = "prefix_cache_checkpoint_interval", type = int, default = -1,
+                        help = "可恢复检查点的长度间隔(token)，默认 2048；对应 FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL")
+    parser.add_argument("--prefix_cache_host_limit_mb", "--prefix-cache-host-limit-mb",
+                        dest = "prefix_cache_host_limit_mb", type = int, default = -1,
+                        help = "主机侧内存预算(MiB)，默认 512；对应 FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB")
+    parser.add_argument("--prefix_cache_checkpoint_jobs", "--prefix-cache-checkpoint-jobs",
+                        dest = "prefix_cache_checkpoint_jobs", type = int, default = -1,
+                        help = "同时排队的完整快照上限，默认 2；对应 FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS")
     parser.add_argument("--prefix_cache_snapshot_interval_pages", "--prefix-cache-snapshot-interval-pages",
                         dest = "prefix_cache_snapshot_interval_pages", type = int, default = -1,
                         help = "前缀缓存快照间隔页数，对应 FASTLLM_PREFIX_CACHE_SNAPSHOT_INTERVAL_PAGES")

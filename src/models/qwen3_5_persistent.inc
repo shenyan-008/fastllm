@@ -7,7 +7,33 @@
 class Qwen35PersistentCache {
     using Json = json11::Json;
     using Clock = std::chrono::steady_clock;
-    static constexpr size_t HostLimit = size_t(512) << 20;
+    // 主机侧内存预算：默认 512 MiB，可用 FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB 覆盖
+    static size_t HostLimit() {
+        static const size_t value = [] {
+            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB");
+            const int mb = text != nullptr ? std::atoi(text) : 0;
+            return size_t(mb > 0 ? mb : 512) << 20;
+        }();
+        return value;
+    }
+    // 可恢复检查点的长度间隔：默认 2048，可用 FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL 覆盖
+    static int CheckpointInterval() {
+        static const int value = [] {
+            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL");
+            const int parsed = text != nullptr ? std::atoi(text) : 0;
+            return parsed > 0 ? parsed : 2048;
+        }();
+        return value;
+    }
+    // 同时排队的完整快照上限：默认 2，可用 FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS 覆盖
+    static int CheckpointJobsLimit() {
+        static const int value = [] {
+            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS");
+            const int parsed = text != nullptr ? std::atoi(text) : 0;
+            return parsed > 0 ? parsed : 2;
+        }();
+        return value;
+    }
     static constexpr size_t BufferBytes = size_t(8) << 20;
     struct ExportState {
         std::unique_ptr<DiskPrefixCache::WriteSession> writer;
@@ -146,7 +172,7 @@ class Qwen35PersistentCache {
                   data.strides[0] == (uint64_t)data.dims[1] * data.dims[2],
               "ssd_speculative_layout");
         const size_t bytes = data.GetBytes();
-        Check(bytes > 0 && bytes <= HostLimit - packed.size(), "ssd_speculative_pack_budget");
+        Check(bytes > 0 && bytes <= HostLimit() - packed.size(), "ssd_speculative_pack_budget");
         const size_t offset = packed.size();
         packed.resize(offset + bytes);
         memcpy(packed.data() + offset, data.cpuData, bytes);
@@ -443,10 +469,10 @@ class Qwen35PersistentCache {
         Check(unit == 2 || unit == 4,"ssd_linear_unit");
         size_t channelBytes = unit;
         for (size_t d = 2; d < dims.size(); ++d) {
-            Check(dims[d] > 0 && (size_t)dims[d] <= HostLimit/channelBytes,"ssd_linear_shape");
+            Check(dims[d] > 0 && (size_t)dims[d] <= HostLimit()/channelBytes,"ssd_linear_shape");
             channelBytes *= dims[d];
         }
-        Check((size_t)dims[1] <= (HostLimit-packed.size())/channelBytes,"ssd_linear_pack_budget");
+        Check((size_t)dims[1] <= (HostLimit()-packed.size())/channelBytes,"ssd_linear_pack_budget");
         const size_t offset = packed.size(), bytes = dims[1]*channelBytes;
         packed.resize(offset+bytes);
         std::vector<uint8_t> covered(dims[1],0);
@@ -498,10 +524,10 @@ class Qwen35PersistentCache {
         const size_t unit = type == (int)DataType::FLOAT32 ? 4 : 2;
         size_t channelBytes = unit;
         for (size_t d = 2; d < dims.size(); ++d) {
-            Check(dims[d] > 0 && (size_t)dims[d] <= HostLimit/channelBytes,"ssd_linear_shape");
+            Check(dims[d] > 0 && (size_t)dims[d] <= HostLimit()/channelBytes,"ssd_linear_shape");
             channelBytes *= dims[d];
         }
-        Check(dims[1] > 0 && (size_t)dims[1] <= HostLimit/channelBytes,"ssd_linear_shape");
+        Check(dims[1] > 0 && (size_t)dims[1] <= HostLimit()/channelBytes,"ssd_linear_shape");
         const size_t bytes = dims[1]*channelBytes;
         Check(value["offset"].is_number() && value["offset"].number_value() >= 0 &&
               value["offset"].number_value() <= (double)packed.size(),"ssd_linear_offset");
@@ -647,7 +673,7 @@ public:
         try {
             auto reader = imageStore->BeginRead();
             auto state = reader.Load(DiskPrefixCache::Digest(encoderIdentity+key));
-            Check(state["count"].number_value() == (double)expected && expected <= HostLimit/sizeof(float),"ssd_image_shape");
+            Check(state["count"].number_value() == (double)expected && expected <= HostLimit()/sizeof(float),"ssd_image_shape");
             std::vector<float> data(expected);
             reader.ReadBytes(state["chunks"],expected*sizeof(float),[&](size_t offset,const char *p,size_t n) {
                 memcpy((char*)data.data()+offset,p,n);
@@ -659,18 +685,18 @@ public:
     }
     void SaveImage(const std::string &key,const float *data,size_t count) {
         if (!Ensure()) return;
-        if (count > HostLimit/sizeof(float)) {
+        if (count > HostLimit()/sizeof(float)) {
             ++skipped;
             std::fprintf(stderr,"[Prefix SSD] write_skipped: kind=encoder reason=encoder_too_large state_bytes=%zu host_limit=%zu.\n",
-                         count*sizeof(float),HostLimit);
+                         count*sizeof(float),HostLimit());
             return;
         }
         std::lock_guard<std::mutex> lock(mutex);
-        if (stopping || queue.size() >= 16 || count*sizeof(float) > HostLimit-queuedStateBytes) {
+        if (stopping || queue.size() >= 16 || count*sizeof(float) > HostLimit()-queuedStateBytes) {
             ++skipped;
             const char *reason = stopping ? "stopping" : queue.size() >= 16 ? "queue_limit" : "host_budget";
             std::fprintf(stderr,"[Prefix SSD] write_skipped: kind=encoder reason=%s queued_jobs=%zu queue_limit=16 state_bytes=%zu queued_state_bytes=%zu host_limit=%zu.\n",
-                         reason,queue.size(),count*sizeof(float),queuedStateBytes,HostLimit);
+                         reason,queue.size(),count*sizeof(float),queuedStateBytes,HostLimit());
             return;
         }
         Job job; job.key = DiskPrefixCache::Digest(encoderIdentity+key);
@@ -741,7 +767,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
               for (int side = 0; side < 2; ++side)
                   for (auto ref : model->GetPagedKVCacheManagers(layer,side == 0))
                       kvBytes += (uint64_t)ctx->inputTokens*ref.second->dims[2]*ref.second->dims[3]*ref.second->unitSize;
-          slot->reservation = kvBytes + (ctx->inputTokens/8192 + ctx->multimodalPrefixSpans.size()+2)*SnapshotBytes(*snapshot) + (16<<20);
+          slot->reservation = kvBytes + (ctx->inputTokens/CheckpointInterval() + ctx->multimodalPrefixSpans.size()+CheckpointJobsLimit())*SnapshotBytes(*snapshot) + (16<<20);
       }
       state = slot; }
     if (state->failed) return;
@@ -774,7 +800,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
             std::fprintf(stderr,"[PrefixCache] capture skip: length=%d issued=%d.\n",length,state->issued);
         return;
     }
-    bool checkpoint = length % 8192 == 0 || ctx->inputTokens - length < chunk ||
+    bool checkpoint = length % CheckpointInterval() == 0 || ctx->inputTokens - length < chunk ||
         length == ctx->intParams["ssd_branch_boundary"] || length == ctx->intParams["ssd_force_checkpoint"];
     for (auto &span : ctx->multimodalPrefixSpans)
         if (length >= span.end && length - span.end < chunk) checkpoint = true;
@@ -788,12 +814,12 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
     try {
         std::lock_guard<std::mutex> lock(mutex);
         if (stopping || queue.size() >= 16 || (checkpoint &&
-            (checkpointJobs >= 2 || job.stateBytes > HostLimit - queuedStateBytes))) {
+            (checkpointJobs >= CheckpointJobsLimit() || job.stateBytes > HostLimit() - queuedStateBytes))) {
             ++skipped;
             const char *reason = stopping ? "stopping" : queue.size() >= 16 ? "queue_limit" :
-                checkpointJobs >= 2 ? "checkpoint_queue_limit" : "host_budget";
-            std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=%s queued_jobs=%zu queue_limit=16 checkpoint_jobs=%d checkpoint_limit=2 state_bytes=%zu queued_state_bytes=%zu host_limit=%zu.\n",
-                         length,reason,queue.size(),checkpointJobs,job.stateBytes,queuedStateBytes,HostLimit);
+                checkpointJobs >= CheckpointJobsLimit() ? "checkpoint_queue_limit" : "host_budget";
+            std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=%s queued_jobs=%zu queue_limit=16 checkpoint_jobs=%d checkpoint_limit=%d state_bytes=%zu queued_state_bytes=%zu host_limit=%zu.\n",
+                         length,reason,queue.size(),checkpointJobs,CheckpointJobsLimit(),job.stateBytes,queuedStateBytes,HostLimit());
             return;
         }
         for (int layer = 0; layer < model->block_cnt; ++layer) {
@@ -875,6 +901,13 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
     }
     auto &state = *job.state;
     if (state.failed) return;
+    // [export-profile] 写盘 5 段计时：定位单线程 worker 的 CPU 热点
+    double exD2h=0, exStore=0, exLinear=0, exSpec=0, exCommit=0;
+    auto exNow = [] { return std::chrono::steady_clock::now(); };
+    auto exMs = [](const std::chrono::steady_clock::time_point &a,
+                   const std::chrono::steady_clock::time_point &b) {
+        return std::chrono::duration<double,std::milli>(b-a).count();
+    };
     if (!state.writer) state.writer = std::make_unique<DiskPrefixCache::WriteSession>(store->BeginWrite(state.reservation));
     state.inherited.reset(); // The writer's shared lease now protects all refs.
     auto &writer = *state.writer;
@@ -891,6 +924,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
         const int totalTokens = first.ids.size()*first.pool->pageLen;
         try {
             for (int token = 0; token < totalTokens; token += 128) {
+                const auto d2hStart = exNow();
                 const int count = std::min(128,totalTokens-token);
                 Json::array segments;
                 size_t bytes = 0;
@@ -919,6 +953,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                     bytes += segmentBytes;
                 }
                 FastllmCudaStreamSynchronize(copyStream);
+                exD2h += exMs(d2hStart, exNow());
                 // The immutable CPU bundle now owns the data; GPU pages may be
                 // recycled before filesystem I/O completes.
                 for (auto &lease : rank.second) {
@@ -930,7 +965,9 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                     std::lock_guard<std::mutex> lock(mutex);
                     pinnedGpuBytes[lease->rank] -= copied.size()*lease->pageBytes;
                 }
+                const auto storeStart = exNow();
                 auto chunks = writer.StoreBytes(bytes,[&](size_t offset,char *out,size_t n){memcpy(out,(char*)buffer+offset,n);});
+                exStore += exMs(storeStart, exNow());
                 state.kv.emplace_back(Json::object{{"bytes",(double)bytes},{"segments",segments},{"chunks",chunks}});
             }
         } catch (...) {
@@ -942,6 +979,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
         FastllmCudaStreamDestroy(copyStream);
     }
     if (job.snapshot) {
+        const auto linearStart = exNow();
         Json::array linear;
         std::vector<char> packed;
         for (int layer = 0; layer < (int)job.snapshot->layers.size(); ++layer) {
@@ -954,6 +992,8 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
             memcpy(out,packed.data()+offset,count);
         });
         std::vector<char>().swap(packed);
+        exLinear += exMs(linearStart, exNow());
+        const auto specStart = exNow();
         std::vector<char> speculativePacked;
         Json speculative = SaveSpeculative(speculativePacked, *job.snapshot);
         const size_t speculativeBytes = speculativePacked.size();
@@ -964,6 +1004,8 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                     memcpy(out,speculativePacked.data()+offset,count);
                 });
         }
+        exSpec += exMs(specStart, exNow());
+        const auto commitStart = exNow();
         const bool published = writer.Commit(job.key,Json::object{{"kind","prefix"},{"length",job.length},
             {"family_identity",family},{"kv_dtype",Dtype(model->kvCacheDataType)},
             {"provenance",state.provenance},{"source",state.source},{"prefix",job.prefix},{"layout",RuntimeLayout()},
@@ -971,8 +1013,12 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
             {"linear_chunks",linearChunks},{"speculative",speculative},
             {"speculative_bytes",(double)speculativeBytes},
             {"speculative_chunks",speculativeChunks}},true);
+        exCommit += exMs(commitStart, exNow());
         if (published) ++committed;
         printf("[Prefix SSD] %s: tokens=%d key=%s.\n",published ? "committed" : "already_present",job.length,job.key.c_str());
+        printf("[Prefix SSD] export-profile: tokens=%d d2h_ms=%.1f store_ms=%.1f linear_ms=%.1f spec_ms=%.1f commit_ms=%.1f total_ms=%.1f.\n",
+               job.length,exD2h,exStore,exLinear,exSpec,exCommit,
+               exD2h+exStore+exLinear+exSpec+exCommit);
         fflush(stdout);
     }
     writes += writer.WrittenBytes()-before;
@@ -1108,7 +1154,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         auto snapshot = std::make_shared<Qwen35LinearPrefixSnapshot>();
         snapshot->cachedLen = length; snapshot->tokens.assign(ctx->allTokens.begin(),ctx->allTokens.begin()+length);
         snapshot->layers.resize(model->block_cnt);
-        Check(state["linear_bytes"].number_value() > 0 && state["linear_bytes"].number_value() <= HostLimit,
+        Check(state["linear_bytes"].number_value() > 0 && state["linear_bytes"].number_value() <= HostLimit(),
               "ssd_linear_pack_size");
         std::vector<char> packed((size_t)state["linear_bytes"].number_value());
         Check((double)packed.size() == state["linear_bytes"].number_value(),"ssd_linear_pack_size");
@@ -1126,7 +1172,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                 if (v->multiDevice) for (auto &item : v->locals) stateBytes += item.second.GetBytes();
                 else stateBytes += v->single.GetBytes();
             }
-            Check(stateBytes <= HostLimit,"ssd_state_budget");
+            Check(stateBytes <= HostLimit(),"ssd_state_budget");
         }
         for (int layer = 0; layer < model->block_cnt; ++layer)
             Check(snapshot->layers[layer].linear == Qwen35LayerIsLinearAttention(model,layer),"ssd_incomplete_linear");
@@ -1136,7 +1182,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         const auto &speculative = state["speculative"];
         Check(speculative.is_object() && state["speculative_bytes"].is_number() &&
                   state["speculative_bytes"].number_value() >= 0 &&
-                  state["speculative_bytes"].number_value() <= HostLimit,
+                  state["speculative_bytes"].number_value() <= HostLimit(),
               "ssd_speculative_pack_size");
         const size_t speculativeBytes = (size_t)state["speculative_bytes"].number_value();
         Check((double)speculativeBytes == state["speculative_bytes"].number_value(),
@@ -1208,7 +1254,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
             for (const auto &bundle : group.second) {
                 const size_t bundleBytes = (size_t)bundle["bytes"].number_value();
                 Check(bundleBytes > 0 && bundleBytes <= BufferBytes &&
-                      loadedBytes <= HostLimit - bundleBytes, "ssd_bundle_bytes");
+                      loadedBytes <= HostLimit() - bundleBytes, "ssd_bundle_bytes");
                 LoadedBundle item;
                 item.segments = bundle["segments"].array_items();
                 item.data.resize(bundleBytes);
