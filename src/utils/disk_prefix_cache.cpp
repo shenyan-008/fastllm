@@ -65,6 +65,15 @@ inline uint64_t ProfNs(const std::chrono::steady_clock::time_point &a,
                        const std::chrono::steady_clock::time_point &b) {
     return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(b-a).count();
 }
+// [S1] 写盘严格校验开关：默认关闭"逐对象二次哈希"（对象内容在读回时仍逐个校验），
+// 设 FASTLLM_PREFIX_CACHE_STRICT_VERIFY=1 可恢复写盘时的逐对象重算校验。
+inline bool StrictVerifyEnabled() {
+    static const bool enabled = [] {
+        const char *value = std::getenv("FASTLLM_PREFIX_CACHE_STRICT_VERIFY");
+        return value != nullptr && value[0] != 0 && value[0] != '0';
+    }();
+    return enabled;
+}
 // ===== [store-profile] 结束 =====
 
 constexpr size_t Alignment = 4096;
@@ -681,12 +690,17 @@ struct DiskPrefixCache::Impl {
         }
         return NewContainer(db);
     }
-    ObjectLocation Append(Database &db,uint64_t kind,uint64_t sequence,const std::vector<char> &payload) const {
+    ObjectLocation Append(Database &db,uint64_t kind,uint64_t sequence,const std::vector<char> &payload,
+                          std::string *outHash=nullptr) const {
         Check(!payload.empty() && payload.size()<=BatchBytes,"cache_append_bound");
         const auto physical=RecordPhysicalBytes(payload.size());
         const auto container=ActiveContainer(db,physical);
         const auto offset=FileSize(ContainerPath(container));
+        // [S1] 记录级摘要只在这里算一次；调用方通过 outHash 复用，避免同一批字节重复 SHA256。
+        g_storeProfiler.recordDigestCalls.fetch_add(1,std::memory_order_relaxed);
+        g_storeProfiler.recordDigestBytes.fetch_add(uint64_t(payload.size()),std::memory_order_relaxed);
         const auto hash=DiskPrefixCache::Digest(payload.data(),payload.size());
+        if (outHash) *outHash=hash;
         auto header=MakeHeader(kind,sequence,hash,payload.size());
         std::vector<char> staging(static_cast<size_t>(physical));
         uint32_t sizes[2]{};
@@ -721,11 +735,16 @@ struct DiskPrefixCache::Impl {
         for (uint64_t i=0;i<count;++i) {
             const char *entry=payload+8+i*72;
             const std::string hash(entry,64); const auto bytes=GetU64(entry+64);
-            g_storeProfiler.indexDigestCalls.fetch_add(1,std::memory_order_relaxed);
-            g_storeProfiler.indexDigestBytes.fetch_add(bytes,std::memory_order_relaxed);
+            // [S1] 默认只做结构校验（摘要格式/长度/边界/覆盖）：这些对象的摘要已由
+            // StoreBytes 计算并写入对象表，内容在读回时仍会逐个 SHA256 校验；
+            // 若需要写盘时也逐对象重算，设 FASTLLM_PREFIX_CACHE_STRICT_VERIFY=1。
+            if (StrictVerifyEnabled()) {
+                g_storeProfiler.indexDigestCalls.fetch_add(1,std::memory_order_relaxed);
+                g_storeProfiler.indexDigestBytes.fetch_add(bytes,std::memory_order_relaxed);
+                Check(DiskPrefixCache::Digest(payload+cursor,bytes)==hash,"cache_packed_object");
+            }
             Check(DiskPrefixCache::IsDigest(hash) && bytes>0 && bytes<=DiskPrefixCache::ChunkBytes &&
-                  cursor<=header.bytes && bytes<=header.bytes-cursor &&
-                  DiskPrefixCache::Digest(payload+cursor,bytes)==hash,"cache_packed_object");
+                  cursor<=header.bytes && bytes<=header.bytes-cursor,"cache_packed_object");
             g_storeProfiler.indexInserts.fetch_add(1,std::memory_order_relaxed);
             Statement put(db.value,"INSERT OR REPLACE INTO objects(hash,container,offset,payload_offset,bytes,physical) VALUES(?,?,?,?,?,?)");
             put.Text(1,hash); put.Number(2,container); put.Number(3,offset);
@@ -804,8 +823,10 @@ struct DiskPrefixCache::Impl {
         if (kind==CommitRecord) eventFields["created"]=std::to_string(sequence);
         const Json durableEvent(eventFields);
         const auto text=durableEvent.dump(); std::vector<char> payload(text.begin(),text.end());
-        const auto location=Append(db,kind,sequence,payload);
-        RecordHeader header{kind,uint64_t(payload.size()),sequence,location.physical,DiskPrefixCache::Digest(text)};
+        // [S1] 复用 Append 的记录摘要，去掉同一份文本的第二次 SHA256。
+        std::string textHash;
+        const auto location=Append(db,kind,sequence,payload,&textHash);
+        RecordHeader header{kind,uint64_t(payload.size()),sequence,location.physical,textHash};
         try {
             Transaction tx(db); IndexRecord(db,location.container,location.offset,header);
             IndexEvent(db,location.container,location.offset,header,durableEvent);
@@ -1075,14 +1096,15 @@ struct DiskPrefixCache::Impl {
         const uint64_t budget=Add(Add(RecordPhysicalBytes(payload.size()),ContainerHeaderBytes),catalogBudget);
         const uint64_t used=Used(db);
         if ((used>limit || budget>limit-used) && !BorrowRetiredControl(db,budget)) return false;
-        const auto target=Append(db,header.kind,header.sequence,payload);
+        std::string targetHash;
+        const auto target=Append(db,header.kind,header.sequence,payload,&targetHash);
         // Full rebuild scans containers in id order. Compaction must always
         // publish the replacement after its source so duplicate hashes/events
         // deterministically resolve to the new physical extent.
         Check(target.container>oldContainer,"cache_compaction_order");
         FaultPoint("compaction_synced");
         header.bytes=payload.size(); header.physical=target.physical;
-        header.hash=DiskPrefixCache::Digest(payload.data(),payload.size());
+        header.hash=targetHash;   // [S1] 复用 Append 的摘要
         {
             Transaction tx(db); IndexRecord(db,target.container,target.offset,header);
             if (header.kind==PackedRecord) IndexPacked(db,target.container,target.offset,header,payload.data());
@@ -1407,10 +1429,10 @@ void DiskPrefixCache::WriteSession::State::Flush() {
     Lease metadata(owner->root/".metadata",LOCK_EX); Database db(owner->dbPath);
     g_storeProfiler.flushDbOpens.fetch_add(1,std::memory_order_relaxed);
     const uint64_t before=owner->PhysicalBytes();
-    const auto location=owner->Append(db,PackedRecord,0,payload);
-    g_storeProfiler.recordDigestCalls.fetch_add(1,std::memory_order_relaxed);
-    g_storeProfiler.recordDigestBytes.fetch_add(uint64_t(payload.size()),std::memory_order_relaxed);
-    RecordHeader header{PackedRecord,uint64_t(payload.size()),0,location.physical,DiskPrefixCache::Digest(payload.data(),payload.size())};
+    // [S1] 复用 Append 已算好的记录摘要，不再对同一批字节重复 SHA256（存储值不变）。
+    std::string recordHash;
+    const auto location=owner->Append(db,PackedRecord,0,payload,&recordHash);
+    RecordHeader header{PackedRecord,uint64_t(payload.size()),0,location.physical,recordHash};
     try {
         Transaction tx(db); owner->IndexRecord(db,location.container,location.offset,header);
         owner->IndexPacked(db,location.container,location.offset,header,payload.data()); tx.Commit();
