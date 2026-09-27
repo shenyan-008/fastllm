@@ -1021,6 +1021,25 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                exD2h+exStore+exLinear+exSpec+exCommit);
         fflush(stdout);
     }
+    // [store-profile] 写盘路径子项计数：验证"同一批字节被 SHA256 算了 3 遍"
+    {
+        const DiskPrefixCache::Json p = DiskPrefixCache::StoreProfile(true);
+        printf("[Prefix SSD] store-profile: tokens=%d chunks=%.0f flushes=%.0f "
+               "digest_store=%.0f/%.2fMiB digest_record=%.0f/%.2fMiB digest_index=%.0f/%.2fMiB "
+               "index_inserts=%.0f db_opens=%.0f flush_db_opens=%.0f find=%.0f hits=%.0f readbacks=%.0f/%.2fMiB "
+               "alloc_ms=%.1f copy_ms=%.1f hash_ms=%.1f db_ms=%.1f json_ms=%.1f flush_ms=%.1f.\n",
+               job.length,
+               p["chunks"].number_value(), p["flushes"].number_value(),
+               p["store_digest_calls"].number_value(), p["store_digest_bytes"].number_value()/1048576.0,
+               p["record_digest_calls"].number_value(), p["record_digest_bytes"].number_value()/1048576.0,
+               p["index_digest_calls"].number_value(), p["index_digest_bytes"].number_value()/1048576.0,
+               p["index_inserts"].number_value(),
+               p["db_opens"].number_value(), p["flush_db_opens"].number_value(),
+               p["find_calls"].number_value(), p["find_hits"].number_value(),
+               p["readbacks"].number_value(), p["readback_bytes"].number_value()/1048576.0,
+               p["alloc_ms"].number_value(), p["copy_ms"].number_value(), p["hash_ms"].number_value(),
+               p["db_ms"].number_value(), p["json_ms"].number_value(), p["flush_ms"].number_value());
+    }
     writes += writer.WrittenBytes()-before;
 }
 

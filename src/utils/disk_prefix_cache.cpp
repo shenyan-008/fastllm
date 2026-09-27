@@ -40,6 +40,33 @@ namespace {
 using Json = DiskPrefixCache::Json;
 namespace fs = std::filesystem;
 
+// ===== [store-profile] 写盘路径诊断计数（只计数/计时，不改任何数据路径）=====
+// 目的：验证"同一批字节在写盘路径被 SHA256 算了 3 遍"（StoreBytes 逐对象 /
+// Flush 整条记录 / IndexPacked 逐对象校验），并量化分配、拷贝、DB、JSON、Flush。
+// 计数点为固定几处调用点，不用全局 Digest，避免把读路径的哈希混进来。
+struct StoreProfiler {
+    std::atomic<uint64_t> storeDigestCalls{0}, storeDigestBytes{0};
+    std::atomic<uint64_t> recordDigestCalls{0}, recordDigestBytes{0};
+    std::atomic<uint64_t> indexDigestCalls{0}, indexDigestBytes{0};
+    std::atomic<uint64_t> indexInserts{0};
+    std::atomic<uint64_t> chunks{0}, flushes{0};
+    std::atomic<uint64_t> dbOpens{0}, flushDbOpens{0}, findCalls{0}, findHits{0};
+    std::atomic<uint64_t> readbacks{0}, readbackBytes{0};
+    std::atomic<uint64_t> allocNs{0}, copyNs{0}, hashNs{0}, dbNs{0}, jsonNs{0}, flushNs{0};
+    void Reset() {
+        storeDigestCalls=0; storeDigestBytes=0; recordDigestCalls=0; recordDigestBytes=0;
+        indexDigestCalls=0; indexDigestBytes=0; indexInserts=0; chunks=0; flushes=0;
+        dbOpens=0; flushDbOpens=0; findCalls=0; findHits=0; readbacks=0; readbackBytes=0;
+        allocNs=0; copyNs=0; hashNs=0; dbNs=0; jsonNs=0; flushNs=0;
+    }
+};
+StoreProfiler g_storeProfiler;
+inline uint64_t ProfNs(const std::chrono::steady_clock::time_point &a,
+                       const std::chrono::steady_clock::time_point &b) {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(b-a).count();
+}
+// ===== [store-profile] 结束 =====
+
 constexpr size_t Alignment = 4096;
 constexpr size_t ContainerHeaderBytes = Alignment;
 constexpr size_t RecordHeaderBytes = 128;
@@ -694,9 +721,12 @@ struct DiskPrefixCache::Impl {
         for (uint64_t i=0;i<count;++i) {
             const char *entry=payload+8+i*72;
             const std::string hash(entry,64); const auto bytes=GetU64(entry+64);
+            g_storeProfiler.indexDigestCalls.fetch_add(1,std::memory_order_relaxed);
+            g_storeProfiler.indexDigestBytes.fetch_add(bytes,std::memory_order_relaxed);
             Check(DiskPrefixCache::IsDigest(hash) && bytes>0 && bytes<=DiskPrefixCache::ChunkBytes &&
                   cursor<=header.bytes && bytes<=header.bytes-cursor &&
                   DiskPrefixCache::Digest(payload+cursor,bytes)==hash,"cache_packed_object");
+            g_storeProfiler.indexInserts.fetch_add(1,std::memory_order_relaxed);
             Statement put(db.value,"INSERT OR REPLACE INTO objects(hash,container,offset,payload_offset,bytes,physical) VALUES(?,?,?,?,?,?)");
             put.Text(1,hash); put.Number(2,container); put.Number(3,offset);
             put.Number(4,RecordHeaderBytes+cursor); put.Number(5,bytes); put.Number(6,header.physical); put.Run();
@@ -1181,6 +1211,33 @@ std::string DiskPrefixCache::Digest(const void *data,size_t size) {
     return result;
 }
 std::string DiskPrefixCache::Digest(const std::string &value) { return Digest(value.data(),value.size()); }
+// [store-profile] 导出写盘路径诊断计数（reset=true 时清零，便于按检查点统计）
+Json DiskPrefixCache::StoreProfile(bool reset) {
+    Json out = Json::object{
+        {"store_digest_calls",(double)g_storeProfiler.storeDigestCalls.load()},
+        {"store_digest_bytes",(double)g_storeProfiler.storeDigestBytes.load()},
+        {"record_digest_calls",(double)g_storeProfiler.recordDigestCalls.load()},
+        {"record_digest_bytes",(double)g_storeProfiler.recordDigestBytes.load()},
+        {"index_digest_calls",(double)g_storeProfiler.indexDigestCalls.load()},
+        {"index_digest_bytes",(double)g_storeProfiler.indexDigestBytes.load()},
+        {"index_inserts",(double)g_storeProfiler.indexInserts.load()},
+        {"chunks",(double)g_storeProfiler.chunks.load()},
+        {"flushes",(double)g_storeProfiler.flushes.load()},
+        {"db_opens",(double)g_storeProfiler.dbOpens.load()},
+        {"flush_db_opens",(double)g_storeProfiler.flushDbOpens.load()},
+        {"find_calls",(double)g_storeProfiler.findCalls.load()},
+        {"find_hits",(double)g_storeProfiler.findHits.load()},
+        {"readbacks",(double)g_storeProfiler.readbacks.load()},
+        {"readback_bytes",(double)g_storeProfiler.readbackBytes.load()},
+        {"alloc_ms",(double)g_storeProfiler.allocNs.load()/1e6},
+        {"copy_ms",(double)g_storeProfiler.copyNs.load()/1e6},
+        {"hash_ms",(double)g_storeProfiler.hashNs.load()/1e6},
+        {"db_ms",(double)g_storeProfiler.dbNs.load()/1e6},
+        {"json_ms",(double)g_storeProfiler.jsonNs.load()/1e6},
+        {"flush_ms",(double)g_storeProfiler.flushNs.load()/1e6}};
+    if (reset) g_storeProfiler.Reset();
+    return out;
+}
 bool DiskPrefixCache::IsDigest(const std::string &value) {
     return value.size()==64 && value.find_first_not_of("0123456789abcdef")==std::string::npos;
 }
@@ -1253,23 +1310,45 @@ Json::array DiskPrefixCache::WriteSession::StoreBytes(size_t bytes,
         const size_t count=std::min(chunkLimit,bytes-offset);
         if (state->pending.size()>=512 || state->pendingBytes+count+72*(state->pending.size()+1)+8>
             std::min<uint64_t>(PendingBytes,capacity)) state->Flush();
-        std::vector<char> payload(count); read(offset,payload.data(),count);
+        const auto tAlloc=std::chrono::steady_clock::now();
+        std::vector<char> payload(count);
+        const auto tCopy=std::chrono::steady_clock::now();
+        read(offset,payload.data(),count);
+        const auto tHash=std::chrono::steady_clock::now();
         const std::string hash=Digest(payload.data(),payload.size());
+        const auto tHashEnd=std::chrono::steady_clock::now();
+        g_storeProfiler.chunks.fetch_add(1,std::memory_order_relaxed);
+        g_storeProfiler.storeDigestCalls.fetch_add(1,std::memory_order_relaxed);
+        g_storeProfiler.storeDigestBytes.fetch_add(count,std::memory_order_relaxed);
+        g_storeProfiler.allocNs.fetch_add(ProfNs(tAlloc,tCopy),std::memory_order_relaxed);
+        g_storeProfiler.copyNs.fetch_add(ProfNs(tCopy,tHash),std::memory_order_relaxed);
+        g_storeProfiler.hashNs.fetch_add(ProfNs(tHash,tHashEnd),std::memory_order_relaxed);
         bool exists=state->verified.count(hash)!=0;
         if (!exists) {
+            const auto tDb=std::chrono::steady_clock::now();
             Database db(state->owner->dbPath); ObjectLocation location;
+            g_storeProfiler.dbOpens.fetch_add(1,std::memory_order_relaxed);
+            g_storeProfiler.findCalls.fetch_add(1,std::memory_order_relaxed);
             if (state->owner->FindObject(db,hash,location) && location.bytes==count) {
-                try { state->owner->ReadObject(db,hash,count); exists=true; }
+                try {
+                    g_storeProfiler.readbacks.fetch_add(1,std::memory_order_relaxed);
+                    g_storeProfiler.readbackBytes.fetch_add(count,std::memory_order_relaxed);
+                    state->owner->ReadObject(db,hash,count); exists=true;
+                }
                 catch (const std::exception &) { exists=false; }
             }
+            g_storeProfiler.dbNs.fetch_add(ProfNs(tDb,std::chrono::steady_clock::now()),std::memory_order_relaxed);
         }
+        if (exists) g_storeProfiler.findHits.fetch_add(1,std::memory_order_relaxed);
         if (!exists && !state->pendingHashes.count(hash)) {
             state->pendingHashes.insert(hash); state->pendingBytes+=count;
             state->pending.push_back({hash,std::move(payload)});
         }
         if (!state->verified.count(hash)) state->pinsToPublish[hash]=count;
         state->verified[hash]=count;
+        const auto tJson=std::chrono::steady_clock::now();
         chunks.emplace_back(Json::object{{"sha256",hash},{"bytes",double(count)}}); offset+=count;
+        g_storeProfiler.jsonNs.fetch_add(ProfNs(tJson,std::chrono::steady_clock::now()),std::memory_order_relaxed);
     }
     return chunks;
 }
@@ -1312,6 +1391,7 @@ void DiskPrefixCache::WriteSession::State::EnsureBudget(uint64_t required) {
 void DiskPrefixCache::WriteSession::State::Flush() {
     if (pending.empty()) return;
     Check(owner->healthy,"cache_needs_recovery");
+    const auto tFlush=std::chrono::steady_clock::now();
     std::vector<char> payload(static_cast<size_t>(8+pending.size()*72+pendingBytes));
     PutU64(payload.data(),pending.size());
     size_t cursor=8+pending.size()*72;
@@ -1325,8 +1405,11 @@ void DiskPrefixCache::WriteSession::State::Flush() {
     const uint64_t charge=Add(Add(physical,ContainerHeaderBytes),CatalogBudget(pending.size()+8));
     EnsureBudget(charge);
     Lease metadata(owner->root/".metadata",LOCK_EX); Database db(owner->dbPath);
+    g_storeProfiler.flushDbOpens.fetch_add(1,std::memory_order_relaxed);
     const uint64_t before=owner->PhysicalBytes();
     const auto location=owner->Append(db,PackedRecord,0,payload);
+    g_storeProfiler.recordDigestCalls.fetch_add(1,std::memory_order_relaxed);
+    g_storeProfiler.recordDigestBytes.fetch_add(uint64_t(payload.size()),std::memory_order_relaxed);
     RecordHeader header{PackedRecord,uint64_t(payload.size()),0,location.physical,DiskPrefixCache::Digest(payload.data(),payload.size())};
     try {
         Transaction tx(db); owner->IndexRecord(db,location.container,location.offset,header);
@@ -1340,6 +1423,8 @@ void DiskPrefixCache::WriteSession::State::Flush() {
         owner->Consume(db,id,remaining,charge);
         written+=physical;
         pending.clear(); pendingHashes.clear(); pendingBytes=0;
+        g_storeProfiler.flushes.fetch_add(1,std::memory_order_relaxed);
+        g_storeProfiler.flushNs.fetch_add(ProfNs(tFlush,std::chrono::steady_clock::now()),std::memory_order_relaxed);
     } catch (...) { owner->healthy=false; throw; }
 }
 bool DiskPrefixCache::WriteSession::Commit(const std::string &key,const Json &value,bool keepEquivalent) {

@@ -117,6 +117,9 @@ public:
     static std::string Digest(const void *data, size_t size);
     static std::string Digest(const std::string &value);
     static bool IsDigest(const std::string &value);
+    // [store-profile] 写盘路径诊断：返回自上次 reset 以来的哈希/DB 调用次数、
+    // 累计字节数与分段耗时。仅用于诊断，不改变任何写入字节。
+    static Json StoreProfile(bool reset);
     static std::string PrefixKey(const std::vector<int> &tokens, int length,
                                  const std::string &media = "");
 private:
