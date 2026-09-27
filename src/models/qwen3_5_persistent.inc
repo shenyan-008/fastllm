@@ -1094,9 +1094,15 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
     const bool convert = candidate.kvDtype == "float16" && model->kvCacheDataType == DataType::FP8_E4M3;
     std::map<std::tuple<int,int,int>,std::shared_ptr<Pages>> pools;
     const auto started = Clock::now();
+    // [import-profile] 分段计时：定位 ReadMany 之外约 1.6s 的耗时
+    double tLoad=0, tState=0, tKv=0, tCopy=0;
+    auto importMark = [&]() {
+        return std::chrono::duration<double,std::milli>(Clock::now()-started).count();
+    };
     try {
         auto reader = store->BeginRead();
         auto state = reader.Load(candidate.key,candidate.identity);
+        tLoad = importMark();
         Check(state["prefix"].string_value() == Prefix(ctx,length) &&
             state["layout"].dump() == RuntimeLayout().dump(),"ssd_checkpoint_identity");
         auto snapshot = std::make_shared<Qwen35LinearPrefixSnapshot>();
@@ -1125,6 +1131,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         for (int layer = 0; layer < model->block_cnt; ++layer)
             Check(snapshot->layers[layer].linear == Qwen35LayerIsLinearAttention(model,layer),"ssd_incomplete_linear");
         std::vector<char>().swap(packed);
+        tState = importMark();
         std::vector<char> speculativePacked;
         const auto &speculative = state["speculative"];
         Check(speculative.is_object() && state["speculative_bytes"].is_number() &&
@@ -1238,6 +1245,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                     }});
             }
             reader.ReadMany(requests);
+            tKv = importMark();
             Check(tokens > 0 && begin >= 0 && begin + tokens <= length, "ssd_kv_token_range");
             for (auto &target : pools) {
                 const auto targetKey = target.first;
@@ -1347,6 +1355,9 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
             }
         }
         for (auto &entry : pools) Check(coverage[entry.first] == length,"ssd_incomplete_kv");
+        tCopy = importMark();
+        printf("[Prefix SSD] import-profile: load_ms=%.1f state_ms=%.1f kv_ms=%.1f copy_ms=%.1f total_ms=%.1f.\n",
+               tLoad, tState-tLoad, tKv-tState, tCopy-tKv, importMark()); fflush(stdout);
         std::string provenance = candidate.provenance;
         if (convert) provenance = DiskPrefixCache::Digest("fp16-to-fp8-v1:"+candidate.identity+candidate.key+provenance);
         if (!provenance.empty()) {
