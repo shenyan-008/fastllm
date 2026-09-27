@@ -1,0 +1,1589 @@
+#include "utils/disk_prefix_cache.h"
+#ifdef FASTLLM_DISK_PREFIX_CACHE
+#include <openssl/evp.h>
+#include "../../third_party/flexkv_ssd/transfer.h"
+#include <future>
+#include <thread>
+#include <condition_variable>
+#include <cstdio>
+#include <tuple>
+#include <cstdlib>
+#include <sstream>
+#include <signal.h>
+#include <sqlite3.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <shared_mutex>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace fastllm {
+namespace {
+using Json = DiskPrefixCache::Json;
+namespace fs = std::filesystem;
+
+constexpr size_t Alignment = 4096;
+constexpr size_t ContainerHeaderBytes = Alignment;
+constexpr size_t RecordHeaderBytes = 128;
+constexpr size_t BatchBytes = DiskPrefixCache::BatchBytes;
+constexpr size_t PendingBytes = 16 << 20;
+constexpr uint64_t CatalogHeadroom = 1 << 20;
+constexpr const char *FormatText = "fastllm-prefix-v3 packed-log-1\n";
+constexpr uint64_t PackedRecord = 1, CommitRecord = 2, EraseRecord = 3, MetadataRecord = 4;
+constexpr size_t MaxMetadataBytes = DiskPrefixCache::MaxMetadataBytes;
+const char ContainerMagic[8] = {'F','L','K','V','3','P','0','1'};
+const char RecordMagic[8] = {'F','L','K','V','3','L','0','1'};
+using Refs = std::map<std::string, uint64_t>;
+
+void Check(bool condition, const char *message) {
+    DiskPrefixCache::Require(condition, message);
+}
+
+// json11's local dumper pretty-prints every KV segment. At long contexts its
+// whitespace alone can exhaust the metadata bound. Keep the same JSON values,
+// escaping and numerical representation; existing records remain readable.
+std::string MetadataText(const Json &value) {
+    std::string text=value.dump();
+    size_t output=0;
+    bool quoted=false,escaped=false;
+    for (const char c:text) {
+        if (quoted || (c!=' ' && c!='\t' && c!='\r' && c!='\n')) text[output++]=c;
+        if (escaped) escaped=false;
+        else if (quoted && c=='\\') escaped=true;
+        else if (c=='"') quoted=!quoted;
+    }
+    text.resize(output);
+    Check(text.size()<=MaxMetadataBytes,"manifest_too_large");
+    return text;
+}
+
+uint64_t NowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+std::string ProcessStamp(int pid) {
+    std::ifstream stream("/proc/"+std::to_string(pid)+"/stat");
+    std::string line; std::getline(stream,line); const auto end=line.rfind(')');
+    if (end==std::string::npos) return "";
+    std::istringstream fields(line.substr(end+1)); std::string value;
+    for (int field=3;field<=22;++field) if (!(fields>>value)) return "";
+    return value;
+}
+std::string Unique() {
+    static std::atomic<uint64_t> sequence{0};
+    return std::to_string(getpid()) + "-" + std::to_string(NowNs()) + "-" +
+           std::to_string(sequence.fetch_add(1));
+}
+
+uint64_t AlignUp(uint64_t value) {
+    Check(value <= UINT64_MAX - (Alignment - 1), "cache_size_overflow");
+    return (value + Alignment - 1) / Alignment * Alignment;
+}
+
+void PutU64(char *destination, uint64_t value) {
+    for (int i = 0; i < 8; ++i) destination[i] = char(value >> (i * 8));
+}
+
+uint64_t GetU64(const char *source) {
+    uint64_t value = 0;
+    for (int i = 0; i < 8; ++i) value |= uint64_t(uint8_t(source[i])) << (i * 8);
+    return value;
+}
+
+void PrivateDirectory(const fs::path &path) {
+    std::error_code error;
+    fs::create_directories(path, error);
+    Check(!error && !fs::is_symlink(path) && fs::is_directory(path), "cache_directory");
+    Check(chmod(path.c_str(), 0700) == 0, "cache_directory_mode");
+}
+
+void SyncDirectory(const fs::path &path) {
+    int fd = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    Check(fd >= 0, "cache_directory_open");
+    int result = fsync(fd);
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    Check(result == 0, "cache_directory_fsync");
+}
+
+uint64_t FileSize(const fs::path &path) {
+    struct stat status{};
+    if (lstat(path.c_str(), &status) != 0) {
+        Check(errno == ENOENT, "cache_file_stat");
+        return 0;
+    }
+    Check(S_ISREG(status.st_mode) && status.st_size >= 0, "cache_file_type");
+    return uint64_t(status.st_size);
+}
+
+uint64_t AllocatedBytes(const fs::path &path) {
+    struct stat status{};
+    if (lstat(path.c_str(),&status)!=0) { Check(errno==ENOENT,"cache_file_stat"); return 0; }
+    Check(S_ISREG(status.st_mode) && status.st_blocks>=0,"cache_file_type");
+    return uint64_t(status.st_blocks)*512;
+}
+void ReadExact(int fd, void *destination, size_t bytes, uint64_t offset = 0) {
+    Check(offset <= uint64_t(INT64_MAX) && bytes <= uint64_t(INT64_MAX)-offset,
+          "cache_offset_overflow");
+    Check(fastllm_flexkv_ssd::transfer_full(fd,destination,bytes,off_t(offset),true),
+          "cache_short_read");
+}
+void WriteExact(int fd, const void *source, size_t bytes, uint64_t offset = 0) {
+    Check(offset <= uint64_t(INT64_MAX) && bytes <= uint64_t(INT64_MAX)-offset,
+          "cache_offset_overflow");
+    Check(fastllm_flexkv_ssd::transfer_full(fd,const_cast<void *>(source),bytes,off_t(offset),false),
+          "cache_short_write");
+}
+
+struct Lease {
+    int fd = -1;
+    Lease(const fs::path &path, int operation) {
+        fd = open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+        Check(fd >= 0, "cache_lock_open");
+        int result;
+        do { result = flock(fd, operation); } while (result < 0 && errno == EINTR);
+        if (result < 0) {
+            close(fd);
+            fd = -1;
+            throw std::runtime_error("cache_busy");
+        }
+    }
+    ~Lease() {
+        if (fd >= 0) {
+            flock(fd, LOCK_UN);
+            close(fd);
+        }
+    }
+    Lease(const Lease &) = delete;
+    Lease &operator=(const Lease &) = delete;
+};
+
+struct Statement {
+    sqlite3_stmt *value = nullptr;
+    Statement(sqlite3 *database, const char *sql) {
+        Check(sqlite3_prepare_v2(database, sql, -1, &value, nullptr) == SQLITE_OK,
+              "cache_sql_prepare");
+    }
+    ~Statement() { sqlite3_finalize(value); }
+    void Text(int index, const std::string &value_) {
+        Check(sqlite3_bind_text(value, index, value_.data(), int(value_.size()),
+                                SQLITE_TRANSIENT) == SQLITE_OK, "cache_sql_bind");
+    }
+    void Number(int index, uint64_t value_) {
+        Check(value_ <= uint64_t(INT64_MAX), "cache_integer_overflow");
+        Check(sqlite3_bind_int64(value, index, sqlite3_int64(value_)) == SQLITE_OK,
+              "cache_sql_bind");
+    }
+    bool Row() {
+        int result = sqlite3_step(value);
+        Check(result == SQLITE_ROW || result == SQLITE_DONE, "cache_sql_step");
+        return result == SQLITE_ROW;
+    }
+    void Run() { Check(!Row(), "cache_sql_unexpected_row"); }
+    std::string Text(int column) const {
+        const auto *text = sqlite3_column_text(value, column);
+        return text ? std::string(reinterpret_cast<const char *>(text),
+                                  sqlite3_column_bytes(value, column)) : "";
+    }
+    uint64_t Number(int column) const {
+        return uint64_t(sqlite3_column_int64(value, column));
+    }
+};
+
+struct Database {
+    sqlite3 *value = nullptr;
+    explicit Database(const fs::path &path) {
+        int result = sqlite3_open_v2(path.c_str(), &value,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr);
+        if (result != SQLITE_OK) {
+            if (value) sqlite3_close(value);
+            value = nullptr;
+        }
+        Check(result == SQLITE_OK, "cache_sql_open");
+        sqlite3_busy_timeout(value, 10000);
+        sqlite3_limit(value, SQLITE_LIMIT_LENGTH, int(MaxMetadataBytes));
+        chmod(path.c_str(), 0600);
+        Exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL;");
+    }
+    ~Database() { if (value) sqlite3_close(value); }
+    void Exec(const char *sql) {
+        const int result = sqlite3_exec(value, sql, nullptr, nullptr, nullptr);
+        if (result != SQLITE_OK) {
+            const char *detail = value ? sqlite3_errmsg(value) : "no database";
+            throw std::runtime_error(std::string("cache_sql_exec:") + detail +
+                                     " code=" + std::to_string(result));
+        }
+    }
+    uint64_t Scalar(const char *sql) {
+        Statement query(value, sql);
+        return query.Row() ? query.Number(0) : 0;
+    }
+    std::string ScalarText(const char *sql) {
+        Statement query(value, sql);
+        return query.Row() ? query.Text(0) : "";
+    }
+};
+
+struct Transaction {
+    Database &database;
+    bool done = false;
+    explicit Transaction(Database &database_) : database(database_) {
+        database.Exec("BEGIN IMMEDIATE");
+    }
+    void Commit() { database.Exec("COMMIT"); done = true; }
+    ~Transaction() {
+        if (!done) sqlite3_exec(database.value, "ROLLBACK", nullptr, nullptr, nullptr);
+    }
+};
+
+uint64_t JsonBytes(const Json &value, uint64_t maximum) {
+    Check(value.is_number() && std::isfinite(value.number_value()) &&
+          value.number_value() > 0 && value.number_value() <= double(maximum) &&
+          std::floor(value.number_value()) == value.number_value(), "invalid_chunk_size");
+    return uint64_t(value.number_value());
+}
+
+void CollectRefs(const Json &node, Refs &refs, int depth = 0) {
+    Check(depth <= 64, "cache_metadata_depth");
+    if (node.is_array()) {
+        for (const auto &child : node.array_items()) CollectRefs(child, refs, depth + 1);
+    } else if (node.is_object()) {
+        const auto &object = node.object_items();
+        if (object.count("sha256") && object.count("bytes")) {
+            const auto &hash = node["sha256"].string_value();
+            Check(DiskPrefixCache::IsDigest(hash), "invalid_blob_digest");
+            const uint64_t bytes = JsonBytes(node["bytes"], DiskPrefixCache::ChunkBytes);
+            auto inserted = refs.emplace(hash, bytes);
+            Check(inserted.second || inserted.first->second == bytes, "conflicting_blob_size");
+            return;
+        }
+        for (const auto &entry : object) {
+            Check(!((entry.first == "tokens" || entry.first == "token_ids" ||
+                     entry.first == "input_ids") && entry.second.is_array()),
+                  "raw_tokens_in_commit");
+            CollectRefs(entry.second, refs, depth + 1);
+        }
+    }
+}
+
+std::string FieldString(const Json &state, const char *field) {
+    const auto &value = state[field];
+    return value.is_null() ? "" : value.is_string() ? value.string_value() : value.dump();
+}
+
+struct ObjectLocation {
+    uint64_t container = 0, offset = 0, bytes = 0, physical = 0, payloadOffset = 0;
+};
+struct PendingRecord { std::string hash; std::vector<char> payload; };
+struct RecordHeader {
+    uint64_t kind = 0, bytes = 0, sequence = 0, physical = 0;
+    std::string hash;
+};
+uint32_t HeaderCrc(const char *data, size_t bytes) {
+    uint32_t crc = ~uint32_t(0);
+    for (size_t i = 0; i < bytes; ++i) {
+        crc ^= uint8_t(data[i]);
+        for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ (0xedb88320U & (0U-(crc&1)));
+    }
+    return ~crc;
+}
+uint64_t RecordPhysicalBytes(uint64_t bytes) { return AlignUp(RecordHeaderBytes+bytes); }
+std::vector<char> MakeHeader(uint64_t kind, uint64_t sequence, const std::string &hash, uint64_t bytes) {
+    std::vector<char> header(RecordHeaderBytes,0);
+    memcpy(header.data(),RecordMagic,8);
+    PutU64(header.data()+8,kind); PutU64(header.data()+16,bytes);
+    PutU64(header.data()+24,sequence); memcpy(header.data()+32,hash.data(),64);
+    PutU64(header.data()+96,RecordPhysicalBytes(bytes));
+    PutU64(header.data()+104,HeaderCrc(header.data(),104));
+    return header;
+}
+RecordHeader ParseHeader(const char *header) {
+    Check(memcmp(header,RecordMagic,8)==0 && GetU64(header+104)==HeaderCrc(header,104),
+          "cache_record_header_crc");
+    RecordHeader result{GetU64(header+8),GetU64(header+16),GetU64(header+24),GetU64(header+96),
+                        std::string(header+32,64)};
+    Check(result.kind>=PackedRecord && result.kind<=MetadataRecord && result.bytes>0 &&
+          result.bytes<=BatchBytes && result.physical==RecordPhysicalBytes(result.bytes) &&
+          DiskPrefixCache::IsDigest(result.hash),"cache_record_header");
+    return result;
+}
+void MakeContainerHeader(char *header, uint64_t id) {
+    memset(header,0,ContainerHeaderBytes); memcpy(header,ContainerMagic,8);
+    PutU64(header+8,id); PutU64(header+16,NowNs());
+    const auto hash=DiskPrefixCache::Digest(header,24); memcpy(header+24,hash.data(),64);
+}
+void VerifyContainerHeader(const char *header, uint64_t id) {
+    Check(memcmp(header,ContainerMagic,8)==0 && GetU64(header+8)==id &&
+          std::string(header+24,64)==DiskPrefixCache::Digest(header,24),"cache_container_header");
+}
+uint64_t Add(uint64_t a,uint64_t b) {
+    Check(a<=uint64_t(INT64_MAX) && b<=uint64_t(INT64_MAX)-a,"cache_size_overflow");
+    return a+b;
+}
+std::string ReadText(const fs::path &path) {
+    std::ifstream stream(path,std::ios::binary);
+    Check(bool(stream),"cache_format_open");
+    return std::string(std::istreambuf_iterator<char>(stream),{});
+}
+bool ConfirmedDataFailure(const std::exception &error) {
+    const std::string what=error.what();
+    return what=="cache_record_checksum" || what=="cache_object_checksum" ||
+        what=="cache_record_header_crc" || what=="cache_record_header" ||
+        what=="cache_state_json" || what=="cache_metadata_descriptor" ||
+        what=="missing_cache_record" || what=="cache_commit_missing_object" ||
+        what=="cache_object_bounds" || what=="cache_object_location" || what=="cache_record_bounds";
+}
+bool EquivalentPrefix(const Json &left,const Json &right) {
+    if (left["kind"].string_value()!="prefix" || right["kind"].string_value()!="prefix" ||
+        !DiskPrefixCache::IsDigest(left["prefix"].string_value()) ||
+        !DiskPrefixCache::IsDigest(left["family_identity"].string_value()) || !left["layout"].is_object()) return false;
+    for (const char *field:{"kind","length","family_identity","kv_dtype","provenance","prefix","layout"})
+        if (left[field]!=right[field]) return false;
+    return true;
+}
+uint64_t CatalogBudget(size_t rows) {
+    Check(rows<=size_t(INT64_MAX/65536)-16,"cache_catalog_budget_overflow");
+    return std::max<uint64_t>(CatalogHeadroom,(uint64_t(rows)+16)*65536);
+}
+void FaultPoint(const char *name) {
+#ifdef FASTLLM_DISK_PREFIX_CACHE_TESTING
+    const char *point=std::getenv("FASTLLM_DISK_CACHE_FAILPOINT");
+    if (point && std::string(point)==name) _exit(87);
+#else
+    (void)name;
+#endif
+}
+thread_local std::string startupManifest;
+} // namespace
+
+struct DiskPrefixCache::Impl {
+    fs::path root,base,containers,dbPath;
+    std::string identity,family;
+    uint64_t limit,fileLimit;
+    int ioThreads;
+    std::atomic<bool> healthy{true},stopping{false},needsMaintenance{false};
+    std::thread maintenance;
+    std::mutex maintenanceMutex;
+    std::mutex maintenanceStepMutex;
+    std::shared_mutex writerGate;
+    std::condition_variable maintenanceChanged;
+
+    Impl(const std::string &directory,const std::string &identity_,uint64_t limit_,
+         const std::string &family_,uint64_t fileLimit_,int threads)
+        :root(directory),base(root/"v3"),containers(base/"containers"),dbPath(base/"catalog.sqlite3"),
+         identity(identity_),family(family_.empty()?identity_:family_),limit(limit_),fileLimit(fileLimit_),
+         ioThreads(threads) {
+        Check(DiskPrefixCache::IsDigest(identity) && DiskPrefixCache::IsDigest(family) &&
+              limit>0 && limit<=uint64_t(INT64_MAX) && fileLimit>=ContainerHeaderBytes+3*Alignment &&
+              fileLimit<=uint64_t(INT64_MAX) && fileLimit%Alignment==0 && threads>0 && threads<=64,
+              "invalid_cache_config");
+        // Inspect before creating/chmod/cleaning anything in an old v3 root.
+        if (fs::exists(base)) {
+            if (!fs::exists(base/"FORMAT")) {
+                Check(fs::is_empty(base),"cache_legacy_v3_requires_explicit_migration");
+            } else Check(!fs::is_symlink(base/"FORMAT") && ReadText(base/"FORMAT")==FormatText,"cache_unsupported_format");
+        }
+        PrivateDirectory(root);
+        {
+            Lease writers(root/".writers",LOCK_EX);
+            Lease lifecycle(root/".lease",LOCK_EX);
+            PrivateDirectory(base); PrivateDirectory(containers);
+            if (!fs::exists(base/"FORMAT")) {
+                int fd=open((base/"FORMAT").c_str(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600);
+                Check(fd>=0,"cache_format_create");
+                try { WriteExact(fd,FormatText,strlen(FormatText)); Check(fdatasync(fd)==0,"cache_format_sync"); close(fd); }
+                catch (...) { close(fd); throw; }
+                SyncDirectory(base);
+            }
+            Recover(false);
+            Lease metadata(root/".metadata",LOCK_EX);
+            Database db(dbPath);
+            const auto old=db.ScalarText("SELECT value FROM meta WHERE key='configured_limit'");
+            SetMeta(db,"previous_limit",old); SetMeta(db,"configured_limit",std::to_string(limit));
+            SetMeta(db,"configured_file_limit",std::to_string(fileLimit));
+            const uint64_t used=Used(db);
+            SetMeta(db,"shrink_debt",std::to_string(used>limit?used-limit:0));
+            needsMaintenance=used>limit;
+            if (used>limit) std::fprintf(stderr,
+                "[Prefix SSD] shrinking: previous=%s target=%llu physical_reserved=%llu debt=%llu policy=fifo-new-write-first.\n",
+                old.c_str(),(unsigned long long)limit,(unsigned long long)used,(unsigned long long)(used-limit));
+        }
+        maintenance=std::thread([this] {
+            std::unique_lock<std::mutex> lock(maintenanceMutex);
+            while (!stopping) {
+                maintenanceChanged.wait_for(lock,std::chrono::milliseconds(250));
+                if (stopping) break;
+                if (!needsMaintenance) continue;
+                lock.unlock();
+                try { needsMaintenance=!MaintainStep(0); } catch (const std::exception &e) {
+                    if (std::string(e.what())!="cache_busy") {
+                        std::fprintf(stderr,"[Prefix SSD] maintenance deferred: %s.\n",e.what());
+                        needsMaintenance=false;
+                    }
+                }
+                lock.lock();
+            }
+        });
+    }
+    ~Impl() {
+        stopping=true; maintenanceChanged.notify_all();
+        if (maintenance.joinable()) maintenance.join();
+    }
+    static void SetMeta(Database &db,const std::string &key,const std::string &value) {
+        Statement put(db.value,"INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)");
+        put.Text(1,key); put.Text(2,value); put.Run();
+    }
+    fs::path ContainerPath(uint64_t id) const {
+        char name[64]; snprintf(name,sizeof(name),"container-%012llu.data",(unsigned long long)id);
+        return containers/name;
+    }
+    std::vector<uint64_t> ContainerIds() const {
+        std::vector<uint64_t> ids;
+        for (const auto &entry:fs::directory_iterator(containers)) {
+            const auto name=entry.path().filename().string();
+            if (name.size()<16 || name.compare(0,10,"container-") || name.substr(name.size()-5)!=".data") continue;
+            Check(!entry.is_symlink() && entry.is_regular_file(),"cache_container_type");
+            try {
+                const auto id=std::stoull(name.substr(10,name.size()-15));
+                if (ContainerPath(id).filename()==entry.path().filename()) ids.push_back(id);
+            } catch (const std::invalid_argument &) {} catch (const std::out_of_range &) {}
+        }
+        std::sort(ids.begin(),ids.end()); return ids;
+    }
+    void Schema(Database &db) const {
+        db.Exec("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS containers(id INTEGER PRIMARY KEY,watermark INTEGER NOT NULL,sealed INTEGER NOT NULL DEFAULT 0);"
+            "CREATE TABLE IF NOT EXISTS records(container INTEGER NOT NULL,offset INTEGER NOT NULL,physical INTEGER NOT NULL,"
+            "kind INTEGER NOT NULL,sequence INTEGER NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(container,offset));"
+            "CREATE TABLE IF NOT EXISTS objects(hash TEXT PRIMARY KEY,container INTEGER NOT NULL,offset INTEGER NOT NULL,"
+            "payload_offset INTEGER NOT NULL,bytes INTEGER NOT NULL,physical INTEGER NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS events(identity TEXT NOT NULL,key TEXT NOT NULL,kind INTEGER NOT NULL,sequence INTEGER NOT NULL,"
+            "container INTEGER NOT NULL,offset INTEGER NOT NULL,physical INTEGER NOT NULL,body TEXT NOT NULL,credit INTEGER NOT NULL,PRIMARY KEY(identity,key));"
+            "CREATE TABLE IF NOT EXISTS event_history(identity TEXT NOT NULL,key TEXT NOT NULL,container INTEGER NOT NULL,offset INTEGER NOT NULL,kind INTEGER NOT NULL,PRIMARY KEY(container,offset));"
+            "CREATE INDEX IF NOT EXISTS event_history_key ON event_history(identity,key,kind);"
+            "CREATE TABLE IF NOT EXISTS checkpoints(identity TEXT NOT NULL,key TEXT NOT NULL,family TEXT NOT NULL,kind TEXT NOT NULL,"
+            "length INTEGER NOT NULL,dtype TEXT NOT NULL,provenance TEXT NOT NULL,created INTEGER NOT NULL,bytes INTEGER NOT NULL,"
+            "state TEXT NOT NULL,control_bytes INTEGER NOT NULL,prefix TEXT NOT NULL,PRIMARY KEY(identity,key));"
+            "CREATE TABLE IF NOT EXISTS refs(identity TEXT NOT NULL,key TEXT NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(identity,key,hash));"
+            "CREATE INDEX IF NOT EXISTS ref_hash ON refs(hash);"
+            "CREATE INDEX IF NOT EXISTS checkpoint_lookup ON checkpoints(family,kind,length);"
+            "CREATE INDEX IF NOT EXISTS checkpoint_prefix ON checkpoints(family,kind,prefix,length);"
+            "CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,state TEXT NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS reservations(id TEXT PRIMARY KEY,bytes INTEGER NOT NULL,pid INTEGER NOT NULL,start TEXT NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS pins(session TEXT NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(session,hash));"
+            "CREATE INDEX IF NOT EXISTS pin_hash ON pins(hash);"
+            "PRAGMA user_version=301;");
+    }
+    bool FindObject(Database &db,const std::string &hash,ObjectLocation &out) const {
+        Statement query(db.value,"SELECT container,offset,bytes,physical,payload_offset FROM objects WHERE hash=?");
+        query.Text(1,hash); if (!query.Row()) return false;
+        out={query.Number(0),query.Number(1),query.Number(2),query.Number(3),query.Number(4)};
+        Check(out.offset>=ContainerHeaderBytes && out.offset%Alignment==0 && out.physical>=Alignment &&
+              out.physical<=RecordPhysicalBytes(BatchBytes) && out.physical%Alignment==0 &&
+              out.bytes>0 && out.bytes<=DiskPrefixCache::ChunkBytes && out.payloadOffset>=RecordHeaderBytes &&
+              out.payloadOffset<=out.physical && out.bytes<=out.physical-out.payloadOffset,
+              "cache_object_location");
+        return true;
+    }
+    std::vector<char> ReadRecord(uint64_t container,uint64_t offset,uint64_t physical,RecordHeader *parsed=nullptr) const {
+        Check(physical>=Alignment && physical<=RecordPhysicalBytes(BatchBytes),"cache_record_bounds");
+        int fd=open(ContainerPath(container).c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+        Check(fd>=0,"cache_container_open");
+        std::vector<char> record(static_cast<size_t>(physical));
+        try {
+            // FlexKV's residual-iovec transfer handles both interruption and short I/O.
+            const size_t half=record.size()/2;
+            iovec spans[2]={{record.data(),half},{record.data()+half,record.size()-half}};
+            Check(fastllm_flexkv_ssd::transfer_iov_full(fd,spans,2,off_t(offset),record.size(),true),"cache_short_read");
+            close(fd);
+        } catch (...) { close(fd); throw; }
+        auto header=ParseHeader(record.data());
+        Check(header.physical==physical && DiskPrefixCache::Digest(record.data()+RecordHeaderBytes,header.bytes)==header.hash,
+              "cache_record_checksum");
+        if (parsed) *parsed=header;
+        return record;
+    }
+    std::vector<char> ReadObject(Database &db,const std::string &hash,uint64_t bytes) const {
+#ifdef FASTLLM_DISK_PREFIX_CACHE_TESTING
+        const char *readFault=std::getenv("FASTLLM_DISK_CACHE_READ_ERROR");
+        if (readFault && std::string(readFault)=="EIO") throw std::runtime_error("cache_injected_io_error");
+#endif
+        ObjectLocation location;
+        Check(FindObject(db,hash,location) && location.bytes==bytes,"missing_cache_record");
+        auto record=ReadRecord(location.container,location.offset,location.physical);
+        Check(location.payloadOffset>=RecordHeaderBytes && location.payloadOffset<=record.size() &&
+              bytes<=record.size()-location.payloadOffset,"cache_object_bounds");
+        const char *data=record.data()+location.payloadOffset;
+        Check(DiskPrefixCache::Digest(data,bytes)==hash,"cache_object_checksum");
+        return std::vector<char>(data,data+bytes);
+    }
+    std::string ReadChunks(Database &db,const Json &chunks) const {
+        Check(chunks.is_array(),"cache_metadata_descriptor");
+        std::string result;
+        for (const auto &chunk:chunks.array_items()) {
+            const uint64_t bytes=JsonBytes(chunk["bytes"],DiskPrefixCache::ChunkBytes);
+            Check(bytes<=MaxMetadataBytes-result.size(),"cache_metadata_bound");
+            auto payload=ReadObject(db,chunk["sha256"].string_value(),bytes);
+            result.append(payload.data(),payload.size());
+        }
+        return result;
+    }
+    Json ParseState(Database &db,const Json &descriptor) const {
+        std::string error; const auto text=ReadChunks(db,descriptor);
+        auto state=Json::parse(text,error);
+        Check(error.empty() && state.is_object(),"cache_state_json"); return state;
+    }
+    void ValidateReferenceHeaders(Database &db,const Json &state) const {
+        Refs refs; CollectRefs(state,refs);
+        std::map<std::pair<uint64_t,uint64_t>,ObjectLocation> locations;
+        for (const auto &ref:refs) {
+            ObjectLocation location;
+            Check(FindObject(db,ref.first,location) && location.bytes==ref.second,"missing_cache_record");
+            locations[{location.container,location.offset}]=location;
+        }
+        int fd=-1; uint64_t container=UINT64_MAX;
+        try {
+            for (const auto &item:locations) {
+                const auto &location=item.second;
+                if (container!=location.container) {
+                    if (fd>=0) close(fd);
+                    fd=open(ContainerPath(location.container).c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+                    Check(fd>=0,"cache_container_open"); container=location.container;
+                }
+                char bytes[RecordHeaderBytes]; ReadExact(fd,bytes,sizeof(bytes),location.offset);
+                const auto header=ParseHeader(bytes);
+                Check(header.kind==PackedRecord && header.physical==location.physical &&
+                      location.payloadOffset<=RecordHeaderBytes+header.bytes &&
+                      location.bytes<=RecordHeaderBytes+header.bytes-location.payloadOffset,"cache_object_bounds");
+            }
+            if (fd>=0) close(fd);
+        } catch (...) { if (fd>=0) close(fd); throw; }
+    }
+    Json LoadRecord(Database &db,const std::string &id,const std::string &key) const {
+        Statement query(db.value,"SELECT state FROM checkpoints WHERE identity=? AND key=?");
+        query.Text(1,id); query.Text(2,key); Check(query.Row(),"missing_checkpoint");
+        std::string error; auto desc=Json::parse(query.Text(0),error);
+        Check(error.empty(),"cache_checkpoint_descriptor");
+        const auto state=ParseState(db,desc);
+        ValidateReferenceHeaders(db,state); return state;
+    }
+    uint64_t PhysicalBytes() const {
+        uint64_t result=0;
+        for (const auto &entry:fs::directory_iterator(base))
+            if (entry.is_regular_file() && !entry.is_symlink()) result=Add(result,AllocatedBytes(entry.path()));
+        for (auto id:ContainerIds()) result=Add(result,AllocatedBytes(ContainerPath(id)));
+        return result;
+    }
+    uint64_t Used(Database &db) const {
+        return Add(Add(PhysicalBytes(),db.Scalar("SELECT COALESCE(SUM(bytes),0) FROM reservations")),
+                   Add(db.Scalar("SELECT COALESCE(SUM(control_bytes),0) FROM checkpoints"),
+                       db.Scalar("SELECT COALESCE(SUM(credit),0) FROM events")));
+    }
+    uint64_t Generation(Database &db) const {
+        return Add(std::max(NowNs(),std::max(
+            db.Scalar("SELECT COALESCE(MAX(sequence),0) FROM records"),
+            db.Scalar("SELECT CAST(value AS INTEGER) FROM meta WHERE key='sequence'"))),1);
+    }
+    uint64_t NewContainer(Database &db) const {
+        const auto ids=ContainerIds();
+        const uint64_t id=ids.empty()?0:Add(ids.back(),1);
+        int fd=open(ContainerPath(id).c_str(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600);
+        Check(fd>=0,"cache_container_create");
+        char header[ContainerHeaderBytes]; MakeContainerHeader(header,id);
+        try { WriteExact(fd,header,sizeof(header)); Check(fdatasync(fd)==0,"cache_container_sync"); close(fd); }
+        catch (...) { close(fd); throw; }
+        SyncDirectory(containers);
+        Statement put(db.value,"INSERT INTO containers(id,watermark,sealed) VALUES(?,?,0)");
+        put.Number(1,id); put.Number(2,ContainerHeaderBytes); put.Run();
+        SetMeta(db,"active_container",std::to_string(id)); return id;
+    }
+    void CheckCurrentConfig(Database &db) const {
+        const auto quota=db.ScalarText("SELECT value FROM meta WHERE key='configured_limit'");
+        const auto file=db.ScalarText("SELECT value FROM meta WHERE key='configured_file_limit'");
+        Check((quota.empty() || quota==std::to_string(limit)) && (file.empty() || file==std::to_string(fileLimit)),
+              "cache_config_changed_reopen");
+    }
+    void ReapDeadWriters(Database &db) const {
+        std::vector<std::string> dead;
+        {
+            Statement query(db.value,"SELECT id,pid,start FROM reservations");
+            while (query.Row()) {
+                const int pid=int(query.Number(1)); const auto stamp=ProcessStamp(pid);
+                const bool gone=stamp.empty() && kill(pid,0)<0 && errno==ESRCH;
+                if (gone || (!stamp.empty() && stamp!=query.Text(2))) dead.push_back(query.Text(0));
+            }
+        }
+        if (dead.empty()) return;
+        Transaction tx(db);
+        for (const auto &id:dead) {
+            Statement pins(db.value,"DELETE FROM pins WHERE session=?"); pins.Text(1,id); pins.Run();
+            Statement reservation(db.value,"DELETE FROM reservations WHERE id=?"); reservation.Text(1,id); reservation.Run();
+        }
+        tx.Commit();
+    }
+    uint64_t ActiveContainer(Database &db,uint64_t required) const {
+        CheckCurrentConfig(db);
+        Check(required<=fileLimit-ContainerHeaderBytes,"cache_record_too_large");
+        Statement active(db.value,"SELECT id,watermark FROM containers WHERE sealed=0 ORDER BY id DESC LIMIT 1");
+        if (active.Row()) {
+            const auto id=active.Number(0),watermark=active.Number(1);
+            const uint64_t actual=FileSize(ContainerPath(id));
+            // Never append over a crash tail or rewrite an older sealed file.
+            if (actual==watermark && actual<=fileLimit && required<=fileLimit-actual) return id;
+            Statement seal(db.value,"UPDATE containers SET sealed=1 WHERE id=?"); seal.Number(1,id); seal.Run();
+        }
+        return NewContainer(db);
+    }
+    ObjectLocation Append(Database &db,uint64_t kind,uint64_t sequence,const std::vector<char> &payload) const {
+        Check(!payload.empty() && payload.size()<=BatchBytes,"cache_append_bound");
+        const auto physical=RecordPhysicalBytes(payload.size());
+        const auto container=ActiveContainer(db,physical);
+        const auto offset=FileSize(ContainerPath(container));
+        const auto hash=DiskPrefixCache::Digest(payload.data(),payload.size());
+        auto header=MakeHeader(kind,sequence,hash,payload.size());
+        std::vector<char> staging(static_cast<size_t>(physical));
+        uint32_t sizes[2]{};
+        std::vector<fastllm_flexkv_ssd::PackedSpan> spans{
+            {header.data(),uint32_t(header.size()),&sizes[0]},
+            {const_cast<char *>(payload.data()),uint32_t(payload.size()),&sizes[1]}};
+        int fd=open(ContainerPath(container).c_str(),O_WRONLY|O_CLOEXEC|O_NOFOLLOW);
+        Check(fd>=0,"cache_container_open");
+        try {
+            fastllm_flexkv_ssd::do_transfer_packed_blocks(fd,offset,physical,false,staging.data(),spans);
+            Check(fdatasync(fd)==0,"cache_container_sync"); close(fd);
+            FaultPoint(kind==PackedRecord?"payload_synced":"commit_synced");
+        } catch (...) { close(fd); healthyError(); throw; }
+        return {container,offset,uint64_t(payload.size()),physical,RecordHeaderBytes};
+    }
+    void healthyError() const { const_cast<Impl *>(this)->healthy=false; }
+    void IndexRecord(Database &db,uint64_t container,uint64_t offset,const RecordHeader &header) const {
+        if (header.sequence>db.Scalar("SELECT CAST(value AS INTEGER) FROM meta WHERE key='sequence'"))
+            SetMeta(db,"sequence",std::to_string(header.sequence));
+        Statement put(db.value,"INSERT OR REPLACE INTO records(container,offset,physical,kind,sequence,hash) VALUES(?,?,?,?,?,?)");
+        put.Number(1,container); put.Number(2,offset); put.Number(3,header.physical);
+        put.Number(4,header.kind); put.Number(5,header.sequence); put.Text(6,header.hash); put.Run();
+        Statement watermark(db.value,"INSERT INTO containers(id,watermark,sealed) VALUES(?,?,1) "
+            "ON CONFLICT(id) DO UPDATE SET watermark=MAX(watermark,excluded.watermark)");
+        watermark.Number(1,container); watermark.Number(2,Add(offset,header.physical)); watermark.Run();
+    }
+    void IndexPacked(Database &db,uint64_t container,uint64_t offset,const RecordHeader &header,const char *payload) const {
+        Check(header.bytes>=8,"cache_packed_table");
+        const auto count=GetU64(payload);
+        Check(count>0 && count<=512 && 8+count*72<=header.bytes,"cache_packed_table");
+        uint64_t cursor=8+count*72;
+        for (uint64_t i=0;i<count;++i) {
+            const char *entry=payload+8+i*72;
+            const std::string hash(entry,64); const auto bytes=GetU64(entry+64);
+            Check(DiskPrefixCache::IsDigest(hash) && bytes>0 && bytes<=DiskPrefixCache::ChunkBytes &&
+                  cursor<=header.bytes && bytes<=header.bytes-cursor &&
+                  DiskPrefixCache::Digest(payload+cursor,bytes)==hash,"cache_packed_object");
+            Statement put(db.value,"INSERT OR REPLACE INTO objects(hash,container,offset,payload_offset,bytes,physical) VALUES(?,?,?,?,?,?)");
+            put.Text(1,hash); put.Number(2,container); put.Number(3,offset);
+            put.Number(4,RecordHeaderBytes+cursor); put.Number(5,bytes); put.Number(6,header.physical); put.Run();
+            cursor+=bytes;
+        }
+        Check(cursor==header.bytes,"cache_packed_coverage");
+    }
+    void IndexEvent(Database &db,uint64_t container,uint64_t offset,const RecordHeader &header,const Json &event) const {
+        const std::string id=event["identity"].string_value(),key=event["key"].string_value();
+        Check((id=="metadata" || DiskPrefixCache::IsDigest(id)) && !key.empty() && key.size()<=1024,
+              "cache_event_identity");
+        Statement history(db.value,"INSERT OR REPLACE INTO event_history(identity,key,container,offset,kind) VALUES(?,?,?,?,?)");
+        history.Text(1,id); history.Text(2,key); history.Number(3,container); history.Number(4,offset); history.Number(5,header.kind); history.Run();
+        Statement put(db.value,"INSERT INTO events(identity,key,kind,sequence,container,offset,physical,body,credit) VALUES(?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(identity,key) DO UPDATE SET kind=excluded.kind,sequence=excluded.sequence,container=excluded.container,"
+            "offset=excluded.offset,physical=excluded.physical,body=excluded.body,credit=excluded.credit WHERE excluded.sequence>=events.sequence");
+        put.Text(1,id); put.Text(2,key); put.Number(3,header.kind); put.Number(4,header.sequence);
+        put.Number(5,container); put.Number(6,offset); put.Number(7,header.physical); put.Text(8,event.dump());
+        put.Number(9,header.kind==EraseRecord?std::stoull(event["credit"].string_value()):0); put.Run();
+    }
+    void ApplyEvent(Database &db,uint64_t kind,const Json &event,bool verifyData) const {
+        const std::string id=event["identity"].string_value(),key=event["key"].string_value();
+        {
+            Statement erase(db.value,"DELETE FROM refs WHERE identity=? AND key=?");
+            erase.Text(1,id); erase.Text(2,key); erase.Run();
+        }
+        if (kind==EraseRecord) {
+            Statement erase(db.value,"DELETE FROM checkpoints WHERE identity=? AND key=?");
+            erase.Text(1,id); erase.Text(2,key); erase.Run(); return;
+        }
+        auto state=ParseState(db,event["state"]);
+        Refs refs; CollectRefs(event["state"],refs);
+        if (kind!=MetadataRecord) CollectRefs(state,refs);
+        for (const auto &ref:refs) {
+            ObjectLocation loc;
+            Check(FindObject(db,ref.first,loc) && loc.bytes==ref.second,"cache_commit_missing_object");
+            if (verifyData) ReadObject(db,ref.first,ref.second);
+        }
+        if (kind==MetadataRecord) {
+            Check(id=="metadata","cache_metadata_identity");
+            Statement put(db.value,"INSERT OR REPLACE INTO metadata(key,state) VALUES(?,?)");
+            put.Text(1,key); put.Text(2,event["state"].dump()); put.Run();
+        } else {
+            Check(kind==CommitRecord && DiskPrefixCache::IsDigest(event["family"].string_value()),"cache_commit_kind");
+            Statement put(db.value,"INSERT OR REPLACE INTO checkpoints(identity,key,family,kind,length,dtype,provenance,created,bytes,state,control_bytes,prefix) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)");
+            put.Text(1,id); put.Text(2,key); put.Text(3,event["family"].string_value()); put.Text(4,event["kind"].string_value());
+            put.Number(5,uint64_t(std::max(0,event["length"].int_value()))); put.Text(6,event["dtype"].string_value());
+            put.Text(7,event["provenance"].string_value());
+            put.Number(8,std::stoull(event["created"].string_value()));
+            put.Number(9,std::stoull(event["bytes"].string_value())); put.Text(10,event["state"].dump());
+            put.Number(11,std::stoull(event["control_bytes"].string_value()));
+            put.Text(12,state["prefix"].string_value()); put.Run();
+        }
+        for (const auto &ref:refs) {
+            Statement put(db.value,"INSERT OR IGNORE INTO refs(identity,key,hash) VALUES(?,?,?)");
+            put.Text(1,id); put.Text(2,key); put.Text(3,ref.first); put.Run();
+        }
+    }
+    bool Publish(Database &db,uint64_t kind,const Json &event,bool keepEquivalent=false) const {
+        CheckCurrentConfig(db);
+        Scan(db,false); // another process may have synced a commit before its SQLite transaction failed
+        if (kind==CommitRecord) {
+            Statement existing(db.value,"SELECT state FROM checkpoints WHERE identity=? AND key=?");
+            existing.Text(1,event["identity"].string_value()); existing.Text(2,event["key"].string_value());
+            if (existing.Row()) {
+                const auto left=LoadRecord(db,event["identity"].string_value(),event["key"].string_value());
+                const auto right=ParseState(db,event["state"]);
+                Check(left==right || (keepEquivalent && EquivalentPrefix(left,right)),"checkpoint_key_conflict");
+                return false;
+            }
+        }
+        const auto sequence=Generation(db);
+        auto eventFields=event.object_items();
+        if (kind==CommitRecord) eventFields["created"]=std::to_string(sequence);
+        const Json durableEvent(eventFields);
+        const auto text=durableEvent.dump(); std::vector<char> payload(text.begin(),text.end());
+        const auto location=Append(db,kind,sequence,payload);
+        RecordHeader header{kind,uint64_t(payload.size()),sequence,location.physical,DiskPrefixCache::Digest(text)};
+        try {
+            Transaction tx(db); IndexRecord(db,location.container,location.offset,header);
+            IndexEvent(db,location.container,location.offset,header,durableEvent);
+            ApplyEvent(db,kind,durableEvent,false); tx.Commit();
+            FaultPoint("catalog_published");
+        } catch (...) { healthyError(); throw; }
+        return true;
+    }
+    bool CatalogUsable() const {
+        if (!fs::exists(dbPath)) return false;
+        sqlite3 *raw=nullptr;
+        int code=sqlite3_open_v2(dbPath.c_str(),&raw,SQLITE_OPEN_READONLY|SQLITE_OPEN_FULLMUTEX,nullptr);
+        if (code!=SQLITE_OK) { if (raw) sqlite3_close(raw); Check(code==SQLITE_CORRUPT || code==SQLITE_NOTADB,"cache_catalog_open_failed"); return false; }
+        sqlite3_stmt *statement=nullptr;
+        code=sqlite3_prepare_v2(raw,"PRAGMA user_version",-1,&statement,nullptr);
+        if (code==SQLITE_OK) code=sqlite3_step(statement);
+        const bool usable=code==SQLITE_ROW && sqlite3_column_int(statement,0)==301;
+        sqlite3_finalize(statement); sqlite3_close(raw);
+        Check(code==SQLITE_ROW || code==SQLITE_CORRUPT || code==SQLITE_NOTADB,"cache_catalog_probe_failed");
+        return usable;
+    }
+    void Scan(Database &db,bool full) const {
+        uint64_t scanned=0,lastProgress=0;
+        std::set<std::pair<std::string,std::string>> changedEvents;
+        const auto started=std::chrono::steady_clock::now();
+        if (full) std::fprintf(stderr,"[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.\n");
+        for (const auto id:ContainerIds()) {
+            const uint64_t actual=FileSize(ContainerPath(id));
+            uint64_t offset=ContainerHeaderBytes;
+            if (!full) {
+                Statement known(db.value,"SELECT watermark FROM containers WHERE id=?"); known.Number(1,id);
+                if (known.Row()) offset=known.Number(0);
+                Check(actual>=offset,"cache_container_shorter_than_catalog");
+                if (actual==offset) continue;
+            }
+            int fd=open(ContainerPath(id).c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+            Check(fd>=0,"cache_container_open");
+            try {
+                char containerHeader[ContainerHeaderBytes]; ReadExact(fd,containerHeader,sizeof(containerHeader));
+                VerifyContainerHeader(containerHeader,id);
+                while (offset<actual) {
+                    if (actual-offset<RecordHeaderBytes) throw std::runtime_error("cache_recovery_ambiguous_short_header_preserved");
+                    char headerBytes[RecordHeaderBytes]; ReadExact(fd,headerBytes,sizeof(headerBytes),offset);
+                    RecordHeader header;
+                    try { header=ParseHeader(headerBytes); }
+                    catch (...) {
+                        // An unrecognizable interior header could have been a tombstone.
+                        // Refuse ambiguous reconstruction instead of resurrecting data.
+                        throw std::runtime_error("cache_recovery_ambiguous_header_preserved");
+                    }
+                    if (header.physical>actual-offset) {
+                        Check(header.kind==PackedRecord,"cache_recovery_incomplete_commit_preserved");
+                        break;
+                    }
+                    std::vector<char> payload(static_cast<size_t>(header.bytes));
+                    FaultPoint("recovery_payload_read");
+                    ReadExact(fd,payload.data(),payload.size(),offset+RecordHeaderBytes);
+                    const bool checksum=DiskPrefixCache::Digest(payload.data(),payload.size())==header.hash;
+                    if (!checksum && header.kind!=PackedRecord)
+                        throw std::runtime_error("cache_recovery_commit_log_corrupt_preserved");
+                    Transaction tx(db);
+                    IndexRecord(db,id,offset,header);
+                    if (checksum) {
+                        if (header.kind==PackedRecord) IndexPacked(db,id,offset,header,payload.data());
+                        else {
+                            std::string error; auto event=Json::parse(std::string(payload.begin(),payload.end()),error);
+                            Check(error.empty() && event.is_object(),"cache_event_json");
+                            IndexEvent(db,id,offset,header,event);
+                            changedEvents.emplace(event["identity"].string_value(),event["key"].string_value());
+                        }
+                    } else std::fprintf(stderr,"[Prefix SSD] damaged payload excluded: container=%llu offset=%llu.\n",
+                        (unsigned long long)id,(unsigned long long)offset);
+                    tx.Commit(); offset+=header.physical; scanned+=header.physical;
+                    if (full && scanned-lastProgress>=(uint64_t(256)<<20)) {
+                        std::fprintf(stderr,"[Prefix SSD] catalog rebuild: scanned=%.2f GiB elapsed=%.1fs.\n",
+                            scanned/double(uint64_t(1)<<30),std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count());
+                        lastProgress=scanned;
+                    }
+                }
+                Statement mark(db.value,"INSERT INTO containers(id,watermark,sealed) VALUES(?,?,1) "
+                    "ON CONFLICT(id) DO UPDATE SET watermark=excluded.watermark,sealed=1");
+                mark.Number(1,id); mark.Number(2,offset); mark.Run();
+                close(fd);
+            } catch (...) { close(fd); throw; }
+        }
+        auto replay=[&](uint64_t kind,const std::string &body) {
+            std::string error; auto event=Json::parse(body,error);
+            Check(error.empty(),"cache_event_json");
+            try { Transaction tx(db); ApplyEvent(db,kind,event,false); tx.Commit(); }
+            catch (const std::exception &e) {
+                const int code=sqlite3_errcode(db.value);
+                Check(code==SQLITE_OK || code==SQLITE_ROW || code==SQLITE_DONE,"cache_replay_sql_failed");
+                Check(kind==CommitRecord || kind==MetadataRecord,"cache_tombstone_replay_failed");
+                if (!ConfirmedDataFailure(e)) throw;
+                Transaction tx(db);
+                Statement erase(db.value,"DELETE FROM checkpoints WHERE identity=? AND key=?");
+                erase.Text(1,event["identity"].string_value()); erase.Text(2,event["key"].string_value()); erase.Run();
+                if (kind==MetadataRecord) {
+                    Statement metadata(db.value,"DELETE FROM metadata WHERE key=?");
+                    metadata.Text(1,event["key"].string_value()); metadata.Run();
+                }
+                Statement refs(db.value,"DELETE FROM refs WHERE identity=? AND key=?");
+                refs.Text(1,event["identity"].string_value()); refs.Text(2,event["key"].string_value()); refs.Run();
+                tx.Commit();
+                std::fprintf(stderr,"[Prefix SSD] checkpoint unavailable during rebuild: %s.\n",e.what());
+            }
+        };
+        if (full) {
+            Statement events(db.value,"SELECT kind,body FROM events ORDER BY sequence");
+            while (events.Row()) replay(events.Number(0),events.Text(1));
+        } else for (const auto &key:changedEvents) {
+            Statement event(db.value,"SELECT kind,body FROM events WHERE identity=? AND key=?");
+            event.Text(1,key.first); event.Text(2,key.second);
+            if (event.Row()) replay(event.Number(0),event.Text(1));
+        }
+        if (full) std::fprintf(stderr,"[Prefix SSD] catalog rebuild complete: %.2f GiB; checksums verified.\n",
+            scanned/double(uint64_t(1)<<30));
+    }
+    void Recover(bool force) {
+        Lease metadata(root/".metadata",LOCK_EX);
+        if (!force && CatalogUsable()) {
+            Database db(dbPath);
+            try {
+                Scan(db,false); // O(container count + unindexed tail), no checkpoint/ref scan
+                db.Exec("DELETE FROM reservations; DELETE FROM pins;"); healthy=true; return;
+            } catch (const std::exception &e) {
+                const int code=sqlite3_errcode(db.value);
+                if (code!=SQLITE_CORRUPT && code!=SQLITE_NOTADB) throw;
+                std::fprintf(stderr,"[Prefix SSD] catalog requires reconstruction: %s.\n",e.what());
+            }
+        }
+        const fs::path temporary=base/"catalog.rebuild.sqlite3";
+        // These are only abandoned rebuild projections, never payload containers.
+        for (const auto &suffix:{"","-wal","-shm"}) {
+            std::error_code error; fs::remove(temporary.string()+suffix,error);
+            Check(!error,"cache_rebuild_temporary_cleanup");
+        }
+        try {
+            Database rebuilt(temporary); Schema(rebuilt); Scan(rebuilt,true);
+            SetMeta(rebuilt,"format","packed-log-1");
+            rebuilt.Exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        } catch (...) {
+            // Only this uncommitted projection belongs to the failed rebuild.
+            // The original catalog and every container remain untouched.
+            for (const auto &suffix:{"","-wal","-shm"}) {
+                std::error_code error; fs::remove(temporary.string()+suffix,error);
+            }
+            throw;
+        }
+        int fd=open(temporary.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+        Check(fd>=0,"cache_rebuild_open"); const int synced=fsync(fd); close(fd);
+        Check(synced==0,"cache_rebuild_sync");
+        // Exclusive lifecycle lease prevents readers/writers opening the old WAL.
+        // Complete durable log remains authoritative throughout this replacement.
+        Check(unlink((dbPath.string()+"-wal").c_str())==0 || errno==ENOENT,"cache_old_wal_remove");
+        Check(unlink((dbPath.string()+"-shm").c_str())==0 || errno==ENOENT,"cache_old_shm_remove");
+        Check(rename(temporary.c_str(),dbPath.c_str())==0,"cache_catalog_replace");
+        SyncDirectory(base); healthy=true;
+    }
+    void Reserve(Database &db,const std::string &id,uint64_t &remaining,uint64_t required) const {
+        CheckCurrentConfig(db);
+        if (remaining>=required) return;
+        const auto extra=required-remaining,used=Used(db);
+        Check(limit>CatalogHeadroom && used<=limit-CatalogHeadroom && extra<=limit-CatalogHeadroom-used,"disk_quota");
+        remaining+=extra;
+        Statement put(db.value,"INSERT OR REPLACE INTO reservations(id,bytes,pid,start) VALUES(?,?,?,?)");
+        put.Text(1,id); put.Number(2,remaining); put.Number(3,getpid()); put.Text(4,ProcessStamp(getpid())); put.Run();
+    }
+    void Consume(Database &db,const std::string &id,uint64_t &remaining,uint64_t bytes) const {
+        Check(bytes<=remaining,"cache_reservation_underflow"); remaining-=bytes;
+        Statement put(db.value,"UPDATE reservations SET bytes=? WHERE id=?");
+        put.Number(1,remaining); put.Text(2,id); put.Run();
+    }
+    void DropUnreferenced(Database &db) const {
+        // No active session holds a lifecycle read lease. Tombstones were synced
+        // before reference removal; database failure stops before physical deletion.
+        {
+            Transaction tx(db);
+            db.Exec("DELETE FROM events WHERE kind=3 AND NOT EXISTS(SELECT 1 FROM event_history h WHERE h.identity=events.identity AND h.key=events.key AND h.kind=2);");
+            db.Exec("DELETE FROM objects WHERE NOT EXISTS(SELECT 1 FROM refs WHERE refs.hash=objects.hash) "
+                "AND NOT EXISTS(SELECT 1 FROM pins WHERE pins.hash=objects.hash);");
+            db.Exec("DELETE FROM records WHERE NOT EXISTS(SELECT 1 FROM objects WHERE objects.container=records.container AND objects.offset=records.offset) "
+                "AND NOT EXISTS(SELECT 1 FROM events WHERE events.container=records.container AND events.offset=records.offset);");
+            tx.Commit();
+        }
+        std::vector<uint64_t> dead;
+        for (const auto id:ContainerIds()) {
+            Statement live(db.value,"SELECT COUNT(*) FROM records WHERE container=?"); live.Number(1,id);
+            if (live.Row() && live.Number(0)==0) { dead.push_back(id); continue; }
+            Statement others(db.value,"SELECT COUNT(*) FROM records WHERE container=? AND kind<>3"); others.Number(1,id);
+            if (!others.Row() || others.Number(0)!=0) continue;
+            Statement outside(db.value,"SELECT COUNT(*) FROM events e JOIN event_history h ON h.identity=e.identity AND h.key=e.key "
+                "WHERE e.container=? AND e.kind=3 AND h.kind IN (2,4) AND h.container<>?");
+            outside.Number(1,id); outside.Number(2,id);
+            if (outside.Row() && outside.Number(0)==0) {
+                Transaction tx(db);
+                Statement events(db.value,"DELETE FROM events WHERE container=? AND kind=3"); events.Number(1,id); events.Run();
+                Statement records(db.value,"DELETE FROM records WHERE container=?"); records.Number(1,id); records.Run();
+                tx.Commit(); dead.push_back(id);
+            }
+        }
+        for (const auto id:dead) {
+            FaultPoint("before_unlink");
+            Check(unlink(ContainerPath(id).c_str())==0 || errno==ENOENT,"cache_container_unlink");
+            SyncDirectory(containers);
+            Statement history(db.value,"DELETE FROM event_history WHERE container=?"); history.Number(1,id); history.Run();
+            Statement erase(db.value,"DELETE FROM containers WHERE id=?"); erase.Number(1,id); erase.Run();
+        }
+    }
+    bool BorrowRetiredControl(Database &db,uint64_t needed) const {
+        constexpr uint64_t publicationBudget=256*1024;
+        struct Credit { Json body; uint64_t bytes; };
+        std::vector<Credit> credits; uint64_t available=0;
+        {
+            Statement query(db.value,"SELECT body,credit FROM events WHERE kind=3 AND credit>262144 ORDER BY sequence");
+            while (query.Row() && available<needed) {
+                std::string error; auto body=Json::parse(query.Text(0),error); Check(error.empty(),"cache_credit_json");
+                const auto bytes=query.Number(1); credits.push_back({body,bytes}); available=Add(available,bytes-publicationBudget);
+            }
+        }
+        if (available<needed) return false;
+        for (const auto &credit:credits) {
+            if (!needed) break;
+            const uint64_t taken=std::min(needed,credit.bytes-publicationBudget);
+            auto body=credit.body.object_items(); body["credit"]=std::to_string(credit.bytes-taken-publicationBudget);
+            const uint64_t before=PhysicalBytes(); Publish(db,EraseRecord,Json(body));
+            const uint64_t after=PhysicalBytes();
+            Check(after<=before || after-before<=publicationBudget,"cache_credit_publication_budget");
+            needed-=taken;
+        }
+        return true;
+    }
+    bool CompactOne(Database &db,uint64_t admission) const {
+        // Move one bounded live record from a fragmented file, then release the
+        // exclusive maintenance lease. Readers can run between each bounded step.
+        Statement source(db.value,"SELECT c.id,c.watermark,COALESCE(SUM(r.physical),0) FROM containers c "
+            "LEFT JOIN records r ON r.container=c.id GROUP BY c.id HAVING c.watermark>4096+COALESCE(SUM(r.physical),0) "
+            "ORDER BY c.id LIMIT 1");
+        if (!source.Row()) return false;
+        const uint64_t oldContainer=source.Number(0),fileBytes=source.Number(1),liveBytes=source.Number(2);
+        if (liveBytes==0 || liveBytes*4>fileBytes*3) return false;
+        Statement next(db.value,"SELECT offset,physical FROM records WHERE container=? ORDER BY offset LIMIT 1");
+        next.Number(1,oldContainer); if (!next.Row()) return false;
+        const auto offset=next.Number(0),physical=next.Number(1);
+        (void)admission;
+        RecordHeader header; auto record=ReadRecord(oldContainer,offset,physical,&header);
+        std::vector<char> payload; uint64_t catalogBudget=CatalogHeadroom;
+        if (header.kind==PackedRecord) {
+            struct Member { std::string hash; uint64_t bytes,offset; };
+            std::vector<Member> members;
+            Statement live(db.value,"SELECT hash,bytes,payload_offset FROM objects WHERE container=? AND offset=? ORDER BY payload_offset");
+            live.Number(1,oldContainer); live.Number(2,offset);
+            uint64_t total=8;
+            while (live.Row()) { members.push_back({live.Text(0),live.Number(1),live.Number(2)}); total=Add(total,72+live.Number(1)); }
+            Check(!members.empty() && total<=BatchBytes,"cache_compaction_members");
+            catalogBudget=CatalogBudget(members.size()+8);
+            payload.resize(static_cast<size_t>(total)); PutU64(payload.data(),members.size());
+            size_t cursor=8+72*members.size();
+            for (size_t i=0;i<members.size();++i) {
+                const auto &member=members[i];
+                Check(member.offset<=record.size() && member.bytes<=record.size()-member.offset,"cache_compaction_bounds");
+                memcpy(payload.data()+8+72*i,member.hash.data(),64); PutU64(payload.data()+8+72*i+64,member.bytes);
+                memcpy(payload.data()+cursor,record.data()+member.offset,member.bytes); cursor+=member.bytes;
+            }
+        } else payload.assign(record.begin()+RecordHeaderBytes,record.begin()+RecordHeaderBytes+header.bytes);
+        Statement seal(db.value,"UPDATE containers SET sealed=1 WHERE id=?"); seal.Number(1,oldContainer); seal.Run();
+        const uint64_t budget=Add(Add(RecordPhysicalBytes(payload.size()),ContainerHeaderBytes),catalogBudget);
+        const uint64_t used=Used(db);
+        if ((used>limit || budget>limit-used) && !BorrowRetiredControl(db,budget)) return false;
+        const auto target=Append(db,header.kind,header.sequence,payload);
+        // Full rebuild scans containers in id order. Compaction must always
+        // publish the replacement after its source so duplicate hashes/events
+        // deterministically resolve to the new physical extent.
+        Check(target.container>oldContainer,"cache_compaction_order");
+        FaultPoint("compaction_synced");
+        header.bytes=payload.size(); header.physical=target.physical;
+        header.hash=DiskPrefixCache::Digest(payload.data(),payload.size());
+        {
+            Transaction tx(db); IndexRecord(db,target.container,target.offset,header);
+            if (header.kind==PackedRecord) IndexPacked(db,target.container,target.offset,header,payload.data());
+            else {
+                std::string error; auto event=Json::parse(std::string(payload.begin(),payload.end()),error);
+                Check(error.empty(),"cache_compaction_event"); IndexEvent(db,target.container,target.offset,header,event);
+            }
+            Statement erase(db.value,"DELETE FROM records WHERE container=? AND offset=?");
+            erase.Number(1,oldContainer); erase.Number(2,offset); erase.Run(); tx.Commit();
+            FaultPoint("compaction_published");
+        }
+        DropUnreferenced(db);
+        SetMeta(db,"compaction_bytes",std::to_string(Add(target.physical,
+            db.Scalar("SELECT CAST(value AS INTEGER) FROM meta WHERE key='compaction_bytes'"))));
+        return true;
+    }
+    bool MaintainStep(uint64_t required) {
+        Check(healthy,"cache_needs_recovery");
+        std::unique_lock<std::shared_mutex> writerGuard(writerGate,std::try_to_lock);
+        if (!writerGuard.owns_lock()) throw std::runtime_error("cache_busy");
+        std::unique_lock<std::mutex> step(maintenanceStepMutex,std::try_to_lock);
+        if (!step.owns_lock()) throw std::runtime_error("cache_busy");
+        Lease writers(root/".writers",LOCK_EX|LOCK_NB);
+        Lease lifecycle(root/".lease",LOCK_EX|LOCK_NB);
+        Lease metadata(root/".metadata",LOCK_EX);
+        Database db(dbPath);
+        CheckCurrentConfig(db); ReapDeadWriters(db);
+        Scan(db,false); // replay durable publication tails before any collection
+        DropUnreferenced(db);
+        uint64_t used=Used(db);
+        SetMeta(db,"shrink_debt",std::to_string(used>limit?used-limit:0));
+        if (used<=limit && required<=limit-used) return true;
+        if (CompactOne(db,required)) return false;
+        Statement oldest(db.value,"SELECT identity,key,control_bytes FROM checkpoints ORDER BY created,identity,key LIMIT 1");
+        if (!oldest.Row()) return false;
+        const auto oldIdentity=oldest.Text(0),oldKey=oldest.Text(1);
+        Statement refCount(db.value,"SELECT COUNT(*) FROM refs WHERE identity=? AND key=?");
+        refCount.Text(1,oldIdentity); refCount.Text(2,oldKey); Check(refCount.Row(),"cache_ref_count");
+        const uint64_t deletionCharge=Add(256*1024,refCount.Number(0)*16384);
+        const uint64_t oldControl=oldest.Number(2);
+        if (oldControl<deletionCharge) {
+            // A checkpoint cannot be safely retired without the control bytes
+            // reserved with it.  Keep the durable checkpoint and let the
+            // caller's bounded admission loop report a write skip instead of
+            // aborting maintenance with an unclassified exception.
+            std::fprintf(stderr,
+                "[Prefix SSD] write_skipped: reason=missing_deletion_budget "
+                "control_bytes=%llu required=%llu identity=%s key=%s.\n",
+                (unsigned long long)oldControl,
+                (unsigned long long)deletionCharge,
+                oldIdentity.c_str(), oldKey.c_str());
+            return false;
+        }
+        const Json tombstone=Json::object{{"identity",oldIdentity},{"key",oldKey},
+            {"credit",std::to_string(oldControl-deletionCharge)}};
+        // This deletion was budgeted when the checkpoint was accepted. It can
+        // consume that existing reservation even after the user lowers quota.
+        const uint64_t tombstoneBudget=deletionCharge;
+        const uint64_t physicalBefore=PhysicalBytes();
+        Publish(db,EraseRecord,tombstone);
+        DropUnreferenced(db);
+        try {
+            db.Exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        } catch (const std::exception &error) {
+            const std::string detail = error.what();
+            if (detail.find("locked") == std::string::npos &&
+                detail.find("busy") == std::string::npos) throw;
+            std::fprintf(stderr,"[Prefix SSD] WAL compaction deferred: %s.\n",detail.c_str());
+        }
+        const uint64_t physicalAfter=PhysicalBytes();
+        Check(physicalAfter<=physicalBefore || physicalAfter-physicalBefore<=tombstoneBudget,"cache_deletion_budget_exceeded");
+        const uint64_t after=Used(db);
+        SetMeta(db,"shrink_debt",std::to_string(after>limit?after-limit:0));
+        const uint64_t reclaimed=physicalBefore>PhysicalBytes()?physicalBefore-PhysicalBytes():0;
+        std::fprintf(stderr,"[Prefix SSD] FIFO: reason=%s evicted_checkpoints=1 reclaimed_bytes=%llu used=%llu quota=%llu debt=%llu.\n",
+            used>limit?"shrink":"new_write_admission",(unsigned long long)reclaimed,(unsigned long long)after,
+            (unsigned long long)limit,(unsigned long long)(after>limit?after-limit:0));
+        return after<=limit && required<=limit-after;
+    }
+};
+struct DiskPrefixCache::WriteSession::State {
+    std::shared_ptr<Impl> owner;
+    std::unique_ptr<Lease> writerLease,lease;
+    std::shared_lock<std::shared_mutex> writerGate;
+    std::string id=Unique();
+    uint64_t remaining=0,written=0,pendingBytes=0;
+    std::vector<PendingRecord> pending;
+    std::set<std::string> pendingHashes;
+    Refs verified,pinsToPublish;
+    explicit State(std::shared_ptr<Impl> owner_):owner(std::move(owner_)) {}
+    void Flush();
+    void EnsureBudget(uint64_t required);
+    ~State() {
+        if (writerLease) try {
+            Lease metadata(owner->root/".metadata",LOCK_EX); Database db(owner->dbPath);
+            Statement erase(db.value,"DELETE FROM reservations WHERE id=?"); erase.Text(1,id); erase.Run();
+            Statement pins(db.value,"DELETE FROM pins WHERE session=?"); pins.Text(1,id); pins.Run();
+            owner->maintenanceChanged.notify_all();
+        } catch (...) {}
+    }
+};
+struct DiskPrefixCache::ReadSession::State {
+    struct CachedGroup {
+        uint64_t container=0,offset=0,bytes=0;
+        std::vector<char> data;
+        std::set<uint64_t> verifiedRecords;
+    };
+    std::shared_ptr<Impl> owner;
+    Lease lease;
+    std::unique_ptr<Database> database;
+    uint64_t read=0;
+    Refs allowed;
+    // The lifecycle lease makes these bytes immutable. Keep at most four
+    // bounded groups (128 MiB + 16 KiB), in addition to existing in-flight I/O.
+    std::vector<std::shared_ptr<CachedGroup>> cachedGroups;
+    explicit State(std::shared_ptr<Impl> owner_):owner(std::move(owner_)),
+        lease(owner->root/".lease",LOCK_SH),database(new Database(owner->dbPath)) {}
+};
+void DiskPrefixCache::Require(bool condition,const char *message) { if (!condition) throw std::runtime_error(message); }
+std::string DiskPrefixCache::Digest(const void *data,size_t size) {
+    unsigned char digest[EVP_MAX_MD_SIZE]; unsigned int count=0;
+    Check(EVP_Digest(data,size,digest,&count,EVP_sha256(),nullptr)==1 && count==32,"sha256_failed");
+    static const char hex[]="0123456789abcdef";
+    std::string result; result.reserve(64);
+    for (unsigned int i=0;i<count;++i) { result+=hex[digest[i]>>4]; result+=hex[digest[i]&15]; }
+    return result;
+}
+std::string DiskPrefixCache::Digest(const std::string &value) { return Digest(value.data(),value.size()); }
+bool DiskPrefixCache::IsDigest(const std::string &value) {
+    return value.size()==64 && value.find_first_not_of("0123456789abcdef")==std::string::npos;
+}
+std::string DiskPrefixCache::PrefixKey(const std::vector<int> &tokens,int length,const std::string &media) {
+    Check(length>0 && size_t(length)<=tokens.size(),"invalid_prefix_length");
+    std::string bytes="fastllm-prefix-v3";
+    for (int i=0;i<8;++i) bytes.push_back(char(uint64_t(media.size())>>(i*8)));
+    bytes+=media;
+    for (int index=0;index<length;++index) {
+        const uint32_t token=uint32_t(tokens[index]);
+        for (int i=0;i<4;++i) bytes.push_back(char(token>>(i*8)));
+    }
+    return Digest(bytes);
+}
+DiskPrefixCache::DiskPrefixCache(const std::string &directory,const std::string &identity,uint64_t limitBytes,
+        const std::string &familyIdentity,uint64_t containerBytes,int ioThreads)
+    :impl(std::make_shared<Impl>(directory,identity,limitBytes,familyIdentity,containerBytes,ioThreads)) {}
+DiskPrefixCache::~DiskPrefixCache()=default;
+DiskPrefixCache::WriteSession::WriteSession(std::unique_ptr<State> value):state(std::move(value)) {}
+DiskPrefixCache::WriteSession::WriteSession(WriteSession &&) noexcept=default;
+DiskPrefixCache::WriteSession &DiskPrefixCache::WriteSession::operator=(WriteSession &&) noexcept=default;
+DiskPrefixCache::WriteSession::~WriteSession()=default;
+DiskPrefixCache::ReadSession::ReadSession(std::unique_ptr<State> value):state(std::move(value)) {}
+DiskPrefixCache::ReadSession::ReadSession(ReadSession &&) noexcept=default;
+DiskPrefixCache::ReadSession &DiskPrefixCache::ReadSession::operator=(ReadSession &&) noexcept=default;
+DiskPrefixCache::ReadSession::~ReadSession()=default;
+DiskPrefixCache::WriteSession DiskPrefixCache::BeginWrite(uint64_t estimate) {
+    Check(impl->healthy,"cache_needs_recovery");
+    auto state=std::make_unique<WriteSession::State>(impl);
+    state->writerGate = std::shared_lock<std::shared_mutex>(impl->writerGate);
+    state->writerLease.reset(new Lease(impl->root/".writers",LOCK_SH));
+    // A full-context estimate is not admission for a full-context allocation.
+    // Reserve a bounded window; every append extends it before touching disk.
+    const uint64_t requested=Add(std::min<uint64_t>(estimate?estimate:Alignment*16,ChunkBytes),CatalogHeadroom);
+    Check(requested<=impl->limit,"disk_quota_no_write_window");
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+    for (;;) {
+        state->lease.reset(new Lease(impl->root/".lease",LOCK_SH));
+        try {
+            Lease metadata(impl->root/".metadata",LOCK_EX); Database db(impl->dbPath);
+            impl->Reserve(db,state->id,state->remaining,requested);
+            return WriteSession(std::move(state));
+        } catch (const std::exception &e) {
+            state->lease.reset();
+            if (std::string(e.what())!="disk_quota") throw;
+            state->writerGate.unlock();
+            state->writerLease.reset();
+            try { impl->MaintainStep(Add(requested,CatalogHeadroom)); } catch (const std::exception &maintenanceError) {
+                if (std::string(maintenanceError.what())!="cache_busy") throw;
+            }
+            state->writerLease.reset(new Lease(impl->root/".writers",LOCK_SH));
+            state->writerGate.lock();
+            if (std::chrono::steady_clock::now()>=deadline)
+                throw std::runtime_error("write_skipped_quota_or_pinned_timeout");
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+    }
+}
+DiskPrefixCache::ReadSession DiskPrefixCache::BeginRead() const {
+    Check(impl->healthy,"cache_needs_recovery");
+    return ReadSession(std::make_unique<ReadSession::State>(impl));
+}
+Json::array DiskPrefixCache::WriteSession::StoreBytes(size_t bytes,
+        const std::function<void(size_t,char *,size_t)> &read,const Json &previous) {
+    Check(state && state->owner->healthy,"closed_write_session"); (void)previous;
+    const auto capacity=state->owner->fileLimit-ContainerHeaderBytes-RecordHeaderBytes-Alignment-80;
+    const size_t chunkLimit=static_cast<size_t>(std::min<uint64_t>(ChunkBytes,capacity));
+    Json::array chunks;
+    for (size_t offset=0;offset<bytes;) {
+        const size_t count=std::min(chunkLimit,bytes-offset);
+        if (state->pending.size()>=512 || state->pendingBytes+count+72*(state->pending.size()+1)+8>
+            std::min<uint64_t>(PendingBytes,capacity)) state->Flush();
+        std::vector<char> payload(count); read(offset,payload.data(),count);
+        const std::string hash=Digest(payload.data(),payload.size());
+        bool exists=state->verified.count(hash)!=0;
+        if (!exists) {
+            Database db(state->owner->dbPath); ObjectLocation location;
+            if (state->owner->FindObject(db,hash,location) && location.bytes==count) {
+                try { state->owner->ReadObject(db,hash,count); exists=true; }
+                catch (const std::exception &) { exists=false; }
+            }
+        }
+        if (!exists && !state->pendingHashes.count(hash)) {
+            state->pendingHashes.insert(hash); state->pendingBytes+=count;
+            state->pending.push_back({hash,std::move(payload)});
+        }
+        if (!state->verified.count(hash)) state->pinsToPublish[hash]=count;
+        state->verified[hash]=count;
+        chunks.emplace_back(Json::object{{"sha256",hash},{"bytes",double(count)}}); offset+=count;
+    }
+    return chunks;
+}
+void DiskPrefixCache::WriteSession::State::EnsureBudget(uint64_t required) {
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+    for (;;) {
+        if (!lease) lease.reset(new Lease(owner->root/".lease",LOCK_SH));
+        try {
+            Lease metadata(owner->root/".metadata",LOCK_EX); Database db(owner->dbPath);
+            if (!pinsToPublish.empty()) {
+                Transaction tx(db);
+                for (const auto &pin:pinsToPublish) {
+                    Statement put(db.value,"INSERT OR IGNORE INTO pins(session,hash) VALUES(?,?)");
+                    put.Text(1,id); put.Text(2,pin.first); put.Run();
+                }
+                tx.Commit(); pinsToPublish.clear();
+            }
+            owner->Reserve(db,id,remaining,required); return;
+        } catch (const std::exception &error) {
+            if (std::string(error.what())!="disk_quota") throw;
+        }
+        // Durable session pins protect unpublished/shared objects while GC
+        // reclaims unrelated FIFO checkpoints. The writer lifecycle lease keeps
+        // another constructor from mistaking this live session for a crash.
+        lease.reset();
+        writerGate.unlock();
+        writerLease.reset();
+        try { owner->MaintainStep(Add(required-std::min(required,remaining),CatalogHeadroom)); }
+        catch (const std::exception &error) { if (std::string(error.what())!="cache_busy") throw; }
+        writerLease.reset(new Lease(owner->root/".writers",LOCK_SH));
+        writerGate.lock();
+        if (std::chrono::steady_clock::now()>=deadline) {
+            std::fprintf(stderr,"[Prefix SSD] write_skipped: reason=quota_or_pinned_timeout required=%llu.\n",
+                (unsigned long long)required);
+            throw std::runtime_error("write_skipped_quota_or_pinned_timeout");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+}
+void DiskPrefixCache::WriteSession::State::Flush() {
+    if (pending.empty()) return;
+    Check(owner->healthy,"cache_needs_recovery");
+    std::vector<char> payload(static_cast<size_t>(8+pending.size()*72+pendingBytes));
+    PutU64(payload.data(),pending.size());
+    size_t cursor=8+pending.size()*72;
+    for (size_t i=0;i<pending.size();++i) {
+        memcpy(payload.data()+8+i*72,pending[i].hash.data(),64);
+        PutU64(payload.data()+8+i*72+64,pending[i].payload.size());
+        memcpy(payload.data()+cursor,pending[i].payload.data(),pending[i].payload.size()); cursor+=pending[i].payload.size();
+    }
+    const uint64_t physical=RecordPhysicalBytes(payload.size());
+    // Catalog/WAL and a new container header are included, not hidden after I/O.
+    const uint64_t charge=Add(Add(physical,ContainerHeaderBytes),CatalogBudget(pending.size()+8));
+    EnsureBudget(charge);
+    Lease metadata(owner->root/".metadata",LOCK_EX); Database db(owner->dbPath);
+    const uint64_t before=owner->PhysicalBytes();
+    const auto location=owner->Append(db,PackedRecord,0,payload);
+    RecordHeader header{PackedRecord,uint64_t(payload.size()),0,location.physical,DiskPrefixCache::Digest(payload.data(),payload.size())};
+    try {
+        Transaction tx(db); owner->IndexRecord(db,location.container,location.offset,header);
+        owner->IndexPacked(db,location.container,location.offset,header,payload.data()); tx.Commit();
+        owner->SetMeta(db,"logical_write_bytes",std::to_string(Add(pendingBytes,
+            db.Scalar("SELECT CAST(value AS INTEGER) FROM meta WHERE key='logical_write_bytes'"))));
+        owner->SetMeta(db,"physical_write_bytes",std::to_string(Add(physical,
+            db.Scalar("SELECT CAST(value AS INTEGER) FROM meta WHERE key='physical_write_bytes'"))));
+        const uint64_t after=owner->PhysicalBytes();
+        Check(after<=before || after-before<=charge,"cache_append_budget_exceeded");
+        owner->Consume(db,id,remaining,charge);
+        written+=physical;
+        pending.clear(); pendingHashes.clear(); pendingBytes=0;
+    } catch (...) { owner->healthy=false; throw; }
+}
+bool DiskPrefixCache::WriteSession::Commit(const std::string &key,const Json &value,bool keepEquivalent) {
+    Check(state && IsDigest(key) && value.is_object(),"invalid_checkpoint_commit");
+    auto owner=state->owner;
+    const std::string kind=value["kind"].is_null()?"prefix":value["kind"].string_value();
+    const std::string family=value["family_identity"].is_null()?owner->family:value["family_identity"].string_value();
+    Check((kind=="prefix" || kind=="encoder") && IsDigest(family),"invalid_checkpoint_metadata");
+    Check(kind!="prefix" || (value["length"].is_number() && value["length"].int_value()>0 &&
+          value["length"].number_value()==value["length"].int_value()),"invalid_checkpoint_length");
+    Refs valueRefs; CollectRefs(value,valueRefs);
+    state->pinsToPublish.insert(valueRefs.begin(),valueRefs.end());
+    state->Flush();
+    {
+        Lease metadata(owner->root/".metadata",LOCK_EX); Database db(owner->dbPath);
+        Statement query(db.value,"SELECT state FROM checkpoints WHERE identity=? AND key=?");
+        query.Text(1,owner->identity); query.Text(2,key);
+        if (query.Row()) {
+            const auto existing=owner->LoadRecord(db,owner->identity,key);
+            Check(existing==value || (keepEquivalent && EquivalentPrefix(existing,value)),"checkpoint_key_conflict"); return false;
+        }
+    }
+    const auto text=MetadataText(value);
+    const auto descriptor=StoreBytes(text.size(),[&](size_t offset,char *out,size_t n) { memcpy(out,text.data()+offset,n); });
+    state->Flush();
+    Refs commitRefs; CollectRefs(value,commitRefs); CollectRefs(Json(descriptor),commitRefs);
+    const uint64_t controlBudget=Add(2*Alignment,CatalogBudget(commitRefs.size()+16));
+    const uint64_t required=Add(Add(RecordPhysicalBytes(Json(descriptor).dump().size()+2048)+ContainerHeaderBytes,controlBudget),controlBudget);
+    state->EnsureBudget(required);
+    Lease metadata(owner->root/".metadata",LOCK_EX); Database db(owner->dbPath);
+    // Another process may have published the same immutable key meanwhile.
+    Statement exists(db.value,"SELECT state FROM checkpoints WHERE identity=? AND key=?");
+    exists.Text(1,owner->identity); exists.Text(2,key);
+    if (exists.Row()) {
+        const auto existing=owner->LoadRecord(db,owner->identity,key);
+        Check(existing==value || (keepEquivalent && EquivalentPrefix(existing,value)),"checkpoint_key_conflict"); return false;
+    }
+    const Json event=Json::object{{"identity",owner->identity},{"key",key},{"family",family},{"kind",kind},
+        {"length",value["length"].int_value()},{"dtype",FieldString(value,"kv_dtype")},
+        {"provenance",FieldString(value,"provenance")},{"created",std::to_string(NowNs())},
+        {"bytes",std::to_string(text.size())},{"control_bytes",std::to_string(controlBudget)},
+        {"prefix",value["prefix"].string_value()},{"state",descriptor}};
+    const uint64_t before=owner->PhysicalBytes();
+
+    const bool published=owner->Publish(db,CommitRecord,event,keepEquivalent);
+    const uint64_t after=owner->PhysicalBytes();
+    Check(after<=before || after-before<=required-controlBudget,"cache_commit_budget_exceeded");
+    owner->Consume(db,state->id,state->remaining,required);
+    return published;
+}
+uint64_t DiskPrefixCache::WriteSession::WrittenBytes() const { return state?state->written:0; }
+Json DiskPrefixCache::ReadSession::Load(const std::string &key,const std::string &sourceIdentity) {
+    Check(state && IsDigest(key),"closed_read_session");
+    const auto id=sourceIdentity.empty()?state->owner->identity:sourceIdentity;
+    Check(IsDigest(id),"invalid_checkpoint_identity");
+    const auto value=state->owner->LoadRecord(*state->database,id,key);
+    Refs refs; CollectRefs(value,refs); state->allowed.insert(refs.begin(),refs.end()); return value;
+}
+void DiskPrefixCache::ReadSession::ReadBytes(const Json &chunks,size_t expected,
+        const std::function<void(size_t,const char *,size_t)> &write) {
+    ReadMany({Request{chunks,expected,write}});
+}
+void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) {
+    Check(bool(state),"closed_read_session");
+    struct Piece { size_t input,logical; std::string hash; ObjectLocation location; };
+    std::vector<Piece> pieces;
+    for (size_t input=0;input<inputs.size();++input) {
+        const auto &request=inputs[input]; Check(request.chunks.is_array(),"invalid_chunk_manifest");
+        size_t offset=0;
+        for (const auto &chunk:request.chunks.array_items()) {
+            const auto hash=chunk["sha256"].string_value(); const auto bytes=JsonBytes(chunk["bytes"],ChunkBytes);
+            auto allowed=state->allowed.find(hash);
+            Check(IsDigest(hash) && allowed!=state->allowed.end() && allowed->second==bytes &&
+                  offset<=request.expected && bytes<=request.expected-offset,"invalid_chunk_reference");
+            ObjectLocation location;
+            Check(state->owner->FindObject(*state->database,hash,location) && location.bytes==bytes,"missing_cache_record");
+            pieces.push_back({input,offset,hash,location}); offset+=bytes;
+        }
+        Check(offset==request.expected,"incomplete_tensor");
+    }
+    std::sort(pieces.begin(),pieces.end(),[](const Piece &a,const Piece &b) {
+        return std::tie(a.location.container,a.location.offset,a.location.payloadOffset)<
+               std::tie(b.location.container,b.location.offset,b.location.payloadOffset);
+    });
+    struct Group { size_t first,last; uint64_t container,offset,bytes; };
+    std::vector<Group> groups;
+    for (size_t first=0;first<pieces.size();) {
+        size_t last=first+1;
+        uint64_t end=Add(pieces[first].location.offset,pieces[first].location.physical);
+        const uint64_t start=pieces[first].location.offset,container=pieces[first].location.container;
+        while (last<pieces.size() && pieces[last].location.container==container) {
+            const auto &next=pieces[last].location;
+            const uint64_t newEnd=std::max(end,Add(next.offset,next.physical));
+            if (next.offset>end+Alignment || newEnd-start>BatchBytes+Alignment) break;
+            end=newEnd; ++last;
+        }
+        groups.push_back({first,last,container,start,end-start}); first=last;
+    }
+    for (size_t first=0;first<groups.size();) {
+        size_t last=first; uint64_t memory=0;
+        while (last<groups.size() && last-first<size_t(state->owner->ioThreads) &&
+               (last==first || (memory<=BatchBytes && groups[last].bytes<=BatchBytes-memory))) {
+            memory+=groups[last].bytes; ++last;
+        }
+        std::vector<std::future<std::shared_ptr<State::CachedGroup>>> tasks;
+        for (size_t i=first;i<last;++i) {
+            const Group group=groups[i]; auto owner=state->owner;
+            std::shared_ptr<State::CachedGroup> cached;
+            for (const auto &entry:state->cachedGroups)
+                if (entry->container==group.container && entry->offset==group.offset && entry->bytes==group.bytes) {
+                    cached=entry; break;
+                }
+            tasks.push_back(std::async(std::launch::async,[owner,group,cached,&pieces] {
+                Check(group.bytes<=BatchBytes+Alignment,"cache_read_group_bound");
+                auto entry=cached?cached:std::make_shared<State::CachedGroup>();
+                if (!cached) {
+                    entry->container=group.container; entry->offset=group.offset; entry->bytes=group.bytes;
+                    entry->data.resize(static_cast<size_t>(group.bytes));
+                    int fd=open(owner->ContainerPath(group.container).c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+                    Check(fd>=0,"cache_container_open");
+                    try { ReadExact(fd,entry->data.data(),entry->data.size(),group.offset); close(fd); }
+                    catch (...) { close(fd); throw; }
+                }
+                const auto &data=entry->data;
+                auto verified=entry->verifiedRecords;
+                for (size_t j=group.first;j<group.last;++j) {
+                    const auto &piece=pieces[j]; const auto &loc=piece.location;
+                    const uint64_t relative=loc.offset-group.offset;
+                    Check(relative<=data.size() && loc.physical<=data.size()-relative,"cache_read_bounds");
+                    const char *record=data.data()+relative;
+                    const auto header=ParseHeader(record);
+                    Check(header.kind==PackedRecord && header.physical==loc.physical,"cache_record_checksum");
+                    if (!verified.count(relative)) {
+                        Check(DiskPrefixCache::Digest(record+RecordHeaderBytes,header.bytes)==header.hash,"cache_record_checksum");
+                        verified.insert(relative);
+                    }
+                    Check(loc.payloadOffset>=RecordHeaderBytes && loc.payloadOffset<=loc.physical &&
+                          loc.bytes<=loc.physical-loc.payloadOffset &&
+                          DiskPrefixCache::Digest(record+loc.payloadOffset,loc.bytes)==piece.hash,"cache_object_checksum");
+                }
+                // A group can contain records not selected by the first call.
+                // Only publish offsets whose full record checksum was checked.
+                entry->verifiedRecords=std::move(verified);
+                return entry;
+            }));
+        }
+        // Verification workers never call model/CUDA callbacks concurrently.
+        for (size_t i=first;i<last;++i) {
+            const auto entry=tasks[i-first].get(); const auto &group=groups[i];
+            if (std::find(state->cachedGroups.begin(),state->cachedGroups.end(),entry)==state->cachedGroups.end()) {
+                if (state->cachedGroups.size()==4) state->cachedGroups.erase(state->cachedGroups.begin());
+                state->cachedGroups.push_back(entry);
+            }
+            const auto &data=entry->data;
+            for (size_t j=group.first;j<group.last;++j) {
+                const auto &piece=pieces[j]; const auto &loc=piece.location;
+                inputs[piece.input].write(piece.logical,data.data()+loc.offset-group.offset+loc.payloadOffset,size_t(loc.bytes));
+                state->read+=loc.bytes;
+            }
+        }
+        first=last;
+    }
+}
+uint64_t DiskPrefixCache::ReadSession::ReadBytesCount() const { return state?state->read:0; }
+std::vector<int> DiskPrefixCache::CheckpointLengths(const std::string &family,int maximum,const std::string &kind) const {
+    Check(IsDigest(family) && maximum>=0 && (kind=="prefix" || kind=="encoder"),"invalid_checkpoint_query");
+    Lease lease(impl->root/".lease",LOCK_SH); Database db(impl->dbPath);
+    Statement query(db.value,"SELECT DISTINCT length FROM checkpoints WHERE family=? AND kind=? AND length<=? ORDER BY length DESC");
+    query.Text(1,family); query.Text(2,kind); query.Number(3,maximum);
+    std::vector<int> result; while (query.Row()) result.push_back(int(query.Number(0))); return result;
+}
+std::vector<DiskPrefixCache::Checkpoint> DiskPrefixCache::ListCheckpoints(const std::string &exact,
+        const std::string &family,int maximum,const std::string &kind,const std::string &prefix) const {
+    Check((exact.empty() || IsDigest(exact)) && (family.empty() || IsDigest(family)) && maximum>=0 &&
+          (kind=="prefix" || kind=="encoder") && (prefix.empty() || IsDigest(prefix)),"invalid_checkpoint_query");
+    Lease lease(impl->root/".lease",LOCK_SH); Database db(impl->dbPath);
+    std::string sql="SELECT key,identity,family,kind,length,dtype,provenance,created FROM checkpoints WHERE kind=? AND length<=?";
+    if (!exact.empty()) sql+=" AND identity=?";
+    if (!family.empty()) sql+=" AND family=?";
+    if (!prefix.empty()) sql+=" AND prefix=?";
+    sql+=" ORDER BY length DESC,created ASC";
+    Statement query(db.value,sql.c_str()); query.Text(1,kind); query.Number(2,maximum);
+    int parameter=3;
+    if (!exact.empty()) query.Text(parameter++,exact);
+    if (!family.empty()) query.Text(parameter++,family);
+    if (!prefix.empty()) query.Text(parameter++,prefix);
+    std::vector<Checkpoint> result;
+    while (query.Row()) {
+        Checkpoint value; value.key=query.Text(0); value.identity=query.Text(1); value.familyIdentity=query.Text(2);
+        value.kind=query.Text(3); value.length=int(query.Number(4)); value.kvDtype=query.Text(5);
+        value.provenance=query.Text(6); value.createdNs=query.Number(7); result.push_back(std::move(value));
+    }
+    return result;
+}
+void DiskPrefixCache::RebuildIndex() {
+    Lease writers(impl->root/".writers",LOCK_EX);
+    Lease lease(impl->root/".lease",LOCK_EX);
+    { Lease metadata(impl->root/".metadata",LOCK_EX); Database db(impl->dbPath); impl->CheckCurrentConfig(db); }
+    impl->Recover(true);
+    { Lease metadata(impl->root/".metadata",LOCK_EX); Database db(impl->dbPath);
+      Impl::SetMeta(db,"configured_limit",std::to_string(impl->limit));
+      Impl::SetMeta(db,"configured_file_limit",std::to_string(impl->fileLimit)); }
+}
+fs::path DiskPrefixCache::Directory() const { return impl->base; }
+uint64_t DiskPrefixCache::ContainerLimitBytes() const { return impl->fileLimit; }
+uint64_t DiskPrefixCache::ContainerCount() const { return impl->ContainerIds().size(); }
+void DiskPrefixCache::PutMetadata(const std::string &key,const Json &value) {
+    Check(!key.empty() && key.size()<=1024 && value.is_object(),"invalid_cache_metadata");
+    const auto text=MetadataText(value);
+    auto writer=BeginWrite(text.size());
+    const auto chunks=writer.StoreBytes(text.size(),[&](size_t offset,char *out,size_t bytes) { memcpy(out,text.data()+offset,bytes); });
+    writer.state->Flush();
+    const Json event=Json::object{{"identity","metadata"},{"key",key},{"state",chunks}};
+    const uint64_t charge=Add(RecordPhysicalBytes(event.dump().size())+ContainerHeaderBytes,CatalogBudget(chunks.size()+16));
+    writer.state->EnsureBudget(charge);
+    Lease metadata(impl->root/".metadata",LOCK_EX); Database db(impl->dbPath);
+    const auto before=impl->PhysicalBytes();
+    impl->Publish(db,MetadataRecord,event);
+    const auto after=impl->PhysicalBytes();
+    Check(after<=before || after-before<=charge,"cache_metadata_budget_exceeded");
+    impl->Consume(db,writer.state->id,writer.state->remaining,charge);
+}
+Json DiskPrefixCache::GetMetadata(const std::string &key) const {
+    Lease lease(impl->root/".lease",LOCK_SH); Database db(impl->dbPath);
+    Statement query(db.value,"SELECT state FROM metadata WHERE key=?"); query.Text(1,key);
+    if (!query.Row()) return Json();
+    std::string error; const auto descriptor=Json::parse(query.Text(0),error);
+    Check(error.empty(),"cache_metadata_descriptor"); return impl->ParseState(db,descriptor);
+}
+Json DiskPrefixCache::CapacityStatus() const {
+    Lease lease(impl->root/".lease",LOCK_SH); Database db(impl->dbPath);
+    const auto physical=impl->PhysicalBytes(),reserved=Add(db.Scalar("SELECT COALESCE(SUM(bytes),0) FROM reservations"),
+        Add(db.Scalar("SELECT COALESCE(SUM(control_bytes),0) FROM checkpoints"),
+                       db.Scalar("SELECT COALESCE(SUM(credit),0) FROM events")));
+    const auto used=Add(physical,reserved);
+    return Json::object{{"limit_bytes",std::to_string(impl->limit)},{"file_bytes",std::to_string(impl->fileLimit)},
+        {"physical_bytes",std::to_string(physical)},{"reserved_bytes",std::to_string(reserved)},
+        {"shrink_debt",std::to_string(used>impl->limit?used-impl->limit:0)},
+        {"phase",used>impl->limit?"shrinking":"ready"},{"policy","fifo-new-write-first"},
+        {"logical_write_bytes",db.ScalarText("SELECT value FROM meta WHERE key='logical_write_bytes'")},
+        {"physical_write_bytes",db.ScalarText("SELECT value FROM meta WHERE key='physical_write_bytes'")},
+        {"compaction_bytes",db.ScalarText("SELECT value FROM meta WHERE key='compaction_bytes'")}};
+}
+void DiskPrefixCache::SetStartupManifest(const std::string &manifest) { startupManifest=manifest; }
+std::string DiskPrefixCache::StartupManifest() { return startupManifest; }
+} // namespace fastllm
+#endif

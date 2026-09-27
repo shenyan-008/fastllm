@@ -201,6 +201,22 @@ else()
 endif()
 
 
+# ---- SSD 前缀缓存依赖（移植自源仓库；OpenSSL + SQLite3 都存在才启用）----
+find_package(OpenSSL QUIET)
+find_package(SQLite3 QUIET HINTS "$ENV{CONDA_PREFIX}")
+if (NOT SQLite3_FOUND)
+    find_path(SQLite3_INCLUDE_DIR sqlite3.h HINTS "$ENV{CONDA_PREFIX}/include")
+    find_library(SQLite3_LIBRARY sqlite3 HINTS "$ENV{CONDA_PREFIX}/lib")
+    find_package(SQLite3 QUIET)
+endif()
+if (OpenSSL_FOUND AND SQLite3_FOUND)
+    message(STATUS "SSD prefix cache: OpenSSL + SQLite3 found -> disk_prefix_cache enabled")
+    add_compile_definitions(FASTLLM_DISK_PREFIX_CACHE)
+    list(APPEND FASTLLM_LINKED_LIBS OpenSSL::Crypto SQLite::SQLite3)
+else()
+    message(STATUS "SSD prefix cache: OpenSSL or SQLite3 missing -> disk_prefix_cache disabled")
+endif()
+
 message(STATUS "CMAKE_CXX_FLAGS: ${CMAKE_CXX_FLAGS}")
 file(GLOB GRAPH_MODEL_FILES "src/models/graph/*.cpp")
 file(GLOB BLOCK_FILES "src/blocks/*.cpp")
@@ -219,6 +235,10 @@ set(FASTLLM_CXX_SOURCES src/fastllm.cpp src/device.cpp src/model.cpp src/context
         ${CPU_DEVICE_FILES}
         ${BLOCK_FILES}
         ${GRAPH_MODEL_FILES})
+
+if (OpenSSL_FOUND AND SQLite3_FOUND AND UNIX AND NOT APPLE)
+    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_cache.cpp)
+endif()
 
 include_directories(include)
 include_directories(include/utils)
@@ -701,6 +721,16 @@ if (UNIT_TEST)
             set_tests_properties(disk_moe_cache_cuda disk_moe_cache_cuda_prefill
                                  PROPERTIES LABELS cuda RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
         endif()
+    endif()
+    # ---- SSD 持久前缀缓存单测（移植自源仓库）----
+    if (OpenSSL_FOUND AND SQLite3_FOUND AND UNIX AND NOT APPLE)
+        add_executable(disk_prefix_cache_test test/basic/test_disk_prefix_cache.cpp
+            src/utils/disk_prefix_cache.cpp
+            third_party/json11/json11.cpp)
+        target_link_libraries(disk_prefix_cache_test PRIVATE OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
+        target_compile_definitions(disk_prefix_cache_test PRIVATE FASTLLM_DISK_PREFIX_CACHE_TESTING=1)
+        add_test(NAME disk_prefix_cache COMMAND disk_prefix_cache_test)
+        set_tests_properties(disk_prefix_cache PROPERTIES TIMEOUT 90)
     endif()
     find_package(Threads REQUIRED)
     add_executable(ncclSubmitRendezvousRegression test/ops/ncclSubmitRendezvousRegression.cpp)
