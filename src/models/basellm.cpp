@@ -1923,6 +1923,9 @@ namespace fastllm {
                     }
 
                     if (isPrompt) {
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                        model->PreparePersistentPrefixCache(ctx);
+#endif
                         if (ctx->cacheLen == 0 && ctx->CanUsePagedPrefixCache() &&
                             ctx->intParams.find("paged_prefix_restore_disabled") ==
                                 ctx->intParams.end()) {
@@ -2211,6 +2214,9 @@ namespace fastllm {
                                             ctx->currentTokens.begin(),
                                             ctx->currentTokens.begin() + cachedLen);
                                         ctx->cacheLen = cachedLen;
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                                        model->OnPersistentPrefixRestored(ctx);
+#endif
                                     } else {
                                         // A prefix hit is useful only when its
                                         // complete model state can be restored.
@@ -4006,6 +4012,9 @@ namespace fastllm {
             if (contextPlan.requestedLength > 0) {
                 throw std::runtime_error("Explicit context length requires warmup to validate KV capacity.");
             }
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+            InitializePersistentPrefixCache();
+#endif
             ReportModelLoadProgress("warmup", 1, 1);
             return;
         }

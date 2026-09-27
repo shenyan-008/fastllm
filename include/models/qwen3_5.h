@@ -22,10 +22,20 @@
 namespace fastllm {
     class CudaWorkspace;
     struct Qwen35VisionTPState;
+    class Qwen35PersistentCache;
     class Qwen3_5Model: public basellm {
+    friend class Qwen35PersistentCache;
+    std::shared_ptr<Qwen35PersistentCache> persistentPrefixCache;
     public:
     Qwen3_5Model (); // 构造函数
         virtual ~Qwen3_5Model();
+        // ---- SSD 持久前缀缓存覆写（移植自源仓库 qwen3_5.h:126-131）----
+        void InitializePersistentPrefixCache() override;
+        void PreparePersistentPrefixCache(ResponseContext *context) override;
+        void OnPersistentPrefixRestored(ResponseContext *context) override;
+        bool WaitPersistentPrefixCache(int timeoutMs) override;
+        std::string PersistentPrefixCacheStatistics() const override;
+        void ObservePersistentPrefill(int tokens, double milliseconds);
 
         virtual void InitParams(); // 初始化参数信息
         ModelContextSpec GetContextSpec() const override { return {true, true, "text_config."}; }

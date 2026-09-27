@@ -4,6 +4,10 @@
 
 #include "utils.h"
 
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+#include "utils/disk_prefix_cache.h"
+#endif
+
 #include "qwen3_5.h"
 #include "models/qwen3_5_paged_cache.h"
 #include "models/qwen3_5_mtp_shortlist.h"
@@ -4857,9 +4861,13 @@ namespace fastllm {
             int mtpTokens = 0;
             Data mtpKey;
             Data mtpValue;
+            std::vector<int> mtpProposalTokens;
             bool dflashValid = false;
             int dflashTokens = 0;
             std::vector<std::pair<Data, Data> > dflashKeyValues;
+            std::vector<int> dflashProposalTokens;
+            std::vector<int> dflashProposalCandidateIds;
+            std::vector<float> dflashProposalCandidateProbs;
         };
 
         static std::mutex &Qwen35LinearPrefixSnapshotsMutex() {
@@ -4867,10 +4875,10 @@ namespace fastllm {
             return *mutex;
         }
 
-        static std::map<const Qwen3_5Model*, std::vector<std::unique_ptr<Qwen35LinearPrefixSnapshot> > >
+        static std::map<const Qwen3_5Model*, std::vector<std::shared_ptr<Qwen35LinearPrefixSnapshot> > >
                 &Qwen35LinearPrefixSnapshots() {
             static auto *snapshots =
-                new std::map<const Qwen3_5Model*, std::vector<std::unique_ptr<Qwen35LinearPrefixSnapshot> > >();
+                new std::map<const Qwen3_5Model*, std::vector<std::shared_ptr<Qwen35LinearPrefixSnapshot> > >();
             return *snapshots;
         }
 
@@ -8132,9 +8140,13 @@ namespace fastllm {
             int mtpTokens = 0;
             Data mtpKey;
             Data mtpValue;
+            std::vector<int> mtpProposalTokens;
             bool dflashValid = false;
             int dflashTokens = 0;
             std::vector<std::pair<Data, Data> > dflashKeyValues;
+            std::vector<int> dflashProposalTokens;
+            std::vector<int> dflashProposalCandidateIds;
+            std::vector<float> dflashProposalCandidateProbs;
         };
 
         static std::mutex &Qwen35LinearPrefixSnapshotsMutex() {
@@ -8142,10 +8154,10 @@ namespace fastllm {
             return *mutex;
         }
 
-        static std::map<const Qwen3_5Model*, std::vector<std::unique_ptr<Qwen35LinearPrefixSnapshot> > >
+        static std::map<const Qwen3_5Model*, std::vector<std::shared_ptr<Qwen35LinearPrefixSnapshot> > >
                 &Qwen35LinearPrefixSnapshots() {
             static auto *snapshots =
-                new std::map<const Qwen3_5Model*, std::vector<std::unique_ptr<Qwen35LinearPrefixSnapshot> > >();
+                new std::map<const Qwen3_5Model*, std::vector<std::shared_ptr<Qwen35LinearPrefixSnapshot> > >();
             return *snapshots;
         }
 
@@ -9070,7 +9082,12 @@ namespace fastllm {
                          pagedPastKeyValues, generationConfigs, lastTokens, &batchLogits)[0];
     }
 
+    #include "qwen3_5_persistent.inc"
+
     Qwen3_5Model::Qwen3_5Model() {
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+        persistentPrefixCache = Qwen35PersistentCache::Create(this);
+#endif
         this->model_struct = "qwen3_5";
         this->model_type = "qwen3_5";
         this->use_new_engine = true;
@@ -10245,7 +10262,7 @@ namespace fastllm {
             context->intParams["qwen35_linear_prefix_request_id"] = requestId;
         }
 
-        std::unique_ptr<Qwen35LinearPrefixSnapshot> snapshot(new Qwen35LinearPrefixSnapshot());
+        std::shared_ptr<Qwen35LinearPrefixSnapshot> snapshot(new Qwen35LinearPrefixSnapshot());
         snapshot->cachedLen = currentLen;
         snapshot->requestId = requestId;
         snapshot->tokens.assign(context->allTokens.begin(), context->allTokens.begin() + currentLen);
@@ -10344,6 +10361,13 @@ namespace fastllm {
             snapshot->requestId = requestId;
             snapshot->timestamp = ++Qwen35LinearPrefixSnapshotTimestamp();
             items.push_back(std::move(snapshot));
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+            // SSD 持久化入队：必须在 std::move(snapshot) 之前/之后用已发布的元素
+            // （源仓库此处 snapshot 仍有效；0925 适配为 items.back()）
+            if (persistentPrefixCache && !items.empty()) {
+                persistentPrefixCache->Capture(context, items.back());
+            }
+#endif
             int maxPerRequest = Qwen35LinearPrefixSnapshotMaxPerRequest();
             int requestRecords = 0;
             for (auto &item : items) {
@@ -10635,6 +10659,11 @@ namespace fastllm {
             return;
         }
         PrepareMultimodalPrefixCache(context);
+        // 移植自源仓库 qwen3_5.cpp:10830：把本次请求的页键锚定为基准页键。
+        // 缺此行会导致 prefixCacheBasePageKeys 恒空，SSD 读盘成功后
+        // SetProvenance(.inc:409-411) 用空值覆盖页键 -> CanUsePagedPrefixCache()
+        // 变假 -> 恢复被拒（实测 canUse=0）。
+        if (persistentPrefixCache) persistentPrefixCache->Created(context);
         // Paged-prefix restore runs before the first forward.  Mark recurrent
         // state slots now so the generic atomic TP restore plan does not treat
         // linear-attention layers (which deliberately have no paged managers)
@@ -23156,6 +23185,9 @@ namespace fastllm {
             if (ctx == nullptr || !ctx->CanUsePagedPrefixCache() || ctx->cacheLen != 0 || ctx->currentTokens.empty()) {
                 return 0;
             }
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+            model->PreparePersistentPrefixCache(ctx);
+#endif
             auto probeRefs = model->GetPagedKVCacheManagers(model->kvCacheId, true);
             PagedCacheManager *probeManager = nullptr;
             for (auto &ref : probeRefs) {
@@ -23336,6 +23368,9 @@ namespace fastllm {
                 ctx->currentTokens.begin(),
                 ctx->currentTokens.begin() + cachedLen);
             ctx->cacheLen = cachedLen;
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+            model->OnPersistentPrefixRestored(ctx);
+#endif
             {
                 const int inputTokens = std::max(1, ctx->inputTokens);
                 printf("[PrefixCache] hit: tokens=%d input=%d rate=%.1f%% image=%d.\n",
@@ -24648,6 +24683,10 @@ namespace fastllm {
                                     longPrefillDFlashSeeded = true;
                                 }
                             }
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                            model->ObservePersistentPrefill(curLen,
+                                std::chrono::duration<double,std::milli>(std::chrono::system_clock::now()-chunkStartTime).count());
+#endif
                             st += curLen;
                             int cachedTokens = longPrefillBaseTokens + st;
                             if (cachedTokens % pageLen == 0) {
@@ -35588,6 +35627,9 @@ namespace fastllm {
                     // solely to create another checkpoint (FP8/GDN is shape-sensitive).
                     const int curLen = std::min(chunkSize, totalLen - st);
                     const bool isLastChunk = st + curLen == totalLen;
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                    auto persistentChunkStarted = std::chrono::steady_clock::now();
+#endif
                     Data curInputIds, curPositionIds, curHiddenStates;
                     Split(inputIds, 1, st, st + curLen, curInputIds);
                     Split(mropePositionIds, 1, st, st + curLen,
@@ -35687,6 +35729,10 @@ namespace fastllm {
                             seedDFlash = false;
                         }
                     }
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                    ObservePersistentPrefill(curLen,std::chrono::duration<double,std::milli>(
+                        std::chrono::steady_clock::now()-persistentChunkStarted).count());
+#endif
                     st += curLen;
                     if ((prefixTokens + st) % fastllm::GetPageLen() == 0) {
                         context->TryRecordPagedCache(this);
@@ -35755,6 +35801,9 @@ namespace fastllm {
                     isIntermediateChunkedPrefill =
                         st + curLen < totalLen &&
                         generationConfig.IsSimpleGreedy();
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                    auto persistentChunkStarted = std::chrono::steady_clock::now();
+#endif
                     try {
                         chunkRet = ForwardGPUWithHiddenStates(
                             1, curInputIds, curAttentionMasks,
@@ -35768,6 +35817,10 @@ namespace fastllm {
                     }
                     isIntermediateChunkedPrefill =
                         oldIntermediateChunkedPrefill;
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                    ObservePersistentPrefill(curLen,std::chrono::duration<double,std::milli>(
+                        std::chrono::steady_clock::now()-persistentChunkStarted).count());
+#endif
                     st += curLen;
                     if (context != nullptr && (prefixTokens + st) % fastllm::GetPageLen() == 0) {
                         context->TryRecordPagedCache(this);

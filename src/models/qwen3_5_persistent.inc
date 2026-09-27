@@ -1,0 +1,1423 @@
+// Included inside namespace fastllm after the native snapshot helpers. This
+// adapter deliberately shares those helpers and the existing paged KV writers.
+#if defined(FASTLLM_DISK_PREFIX_CACHE) && defined(USE_CUDA)
+// 0925 适配：本 .inc 用到 POSIX struct stat / stat()，而 qwen3_5.cpp 侧只包含
+// disk_prefix_cache.h（该头不含 <sys/stat.h>），故在此显式引入。
+#include <sys/stat.h>
+class Qwen35PersistentCache {
+    using Json = json11::Json;
+    using Clock = std::chrono::steady_clock;
+    static constexpr size_t HostLimit = size_t(512) << 20;
+    static constexpr size_t BufferBytes = size_t(8) << 20;
+    struct ExportState {
+        std::unique_ptr<DiskPrefixCache::WriteSession> writer;
+        std::unique_ptr<DiskPrefixCache::ReadSession> inherited;
+        Json::array kv;
+        int issued = 0;
+        uint64_t reservation = 0;
+        std::atomic<bool> failed{false};
+        std::string identity, family, provenance;
+        Json source;
+    };
+    struct Pages {
+        PagedCacheManager *pool = nullptr;
+        int layer = 0, side = 0, rank = 0, begin = 0;
+        size_t pageBytes = 0;
+        // Own complete pages until D2H finishes, independently of request
+        // lifetime. Capture is also called by Restored without a following Wait.
+        std::vector<int> ids;
+        std::vector<std::pair<int,int>> ranges;
+        void *ready = nullptr;
+        ~Pages() {
+            if (ready) {
+                const int previous = FastllmCudaGetDevice();
+                FastllmCudaSetDevice(rank); FastllmCudaEventDestroy(ready);
+                FastllmCudaSetDevice(previous);
+            }
+            if (pool) {
+                std::vector<int> held;
+                for (int id : ids) if (id >= 0) held.push_back(id);
+                if (!held.empty()) pool->ReleasePageIndices(held);
+            }
+        }
+    };
+    struct Job {
+        std::shared_ptr<ExportState> state;
+        std::vector<std::shared_ptr<Pages>> pages;
+        std::shared_ptr<Qwen35LinearPrefixSnapshot> snapshot;
+        std::string prefix, key;
+        int length = 0;
+        size_t stateBytes = 0;
+        std::shared_ptr<std::vector<float>> image;
+    };
+    Qwen3_5Model *model;
+    std::string directory, baseFamily, encoderIdentity, configuredIdentity, draftIdentity, policy, startupManifest;
+    uint64_t diskLimit = uint64_t(256) << 30;
+    uint64_t containerLimit = DiskPrefixCache::DefaultContainerBytes;
+    std::shared_ptr<DiskPrefixCache> store;
+    std::shared_ptr<DiskPrefixCache> imageStore;
+    std::string identity, family;
+    std::map<ResponseContext*, std::shared_ptr<ExportState>> exports;
+    std::map<std::string,Json> provenanceSources;
+    mutable std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<Job> queue;
+    std::thread worker;
+    bool stopping = false, working = false;
+    size_t queuedStateBytes = 0;
+    int checkpointJobs = 0;
+    std::map<int, size_t> pinnedGpuBytes;
+    std::map<int, size_t> gpuBudget;
+    double prefillMsPerToken = 0, nativeReadMsPerToken = 0, convertedReadMsPerToken = 0;
+    bool nativeCalibrationAttempted = false, convertedCalibrationAttempted = false;
+    uint64_t storageDevice = 0;
+    std::atomic<uint64_t> writes{0}, reads{0}, committed{0}, restored{0}, skipped{0};
+
+    static void Check(bool ok, const char *message) { DiskPrefixCache::Require(ok, message); }
+    static std::string Env(const char *name) {
+        const char *v = std::getenv(name); return v ? v : "";
+    }
+    static std::string Dtype(DataType type) {
+        return type == DataType::FP8_E4M3 ? "fp8_e4m3" :
+               type == DataType::FLOAT16 ? "float16" : "unsupported";
+    }
+    static std::vector<int> Ints(const Json &value) {
+        Check(value.is_array() && value.array_items().size() <= 262144, "ssd_dimensions");
+        std::vector<int> out;
+        for (const auto &x : value.array_items()) {
+            Check(x.is_number() && x.number_value() == x.int_value(), "ssd_integer");
+            out.push_back(x.int_value());
+        }
+        return out;
+    }
+    static std::vector<float> Floats(const Json &value) {
+        Check(value.is_array() && value.array_items().size() <= 262144, "ssd_speculative_values");
+        std::vector<float> out;
+        out.reserve(value.array_items().size());
+        for (const auto &x : value.array_items()) {
+            Check(x.is_number() && std::isfinite(x.number_value()), "ssd_speculative_value");
+            out.push_back((float)x.number_value());
+        }
+        return out;
+    }
+    static Json IntArray(const std::vector<int> &values) {
+        Check(values.size() <= 262144, "ssd_speculative_values");
+        Json::array out;
+        for (int value : values) out.emplace_back(value);
+        return out;
+    }
+    static Json FloatArray(const std::vector<float> &values) {
+        Check(values.size() <= 262144, "ssd_speculative_values");
+        Json::array out;
+        for (float value : values) {
+            Check(std::isfinite(value), "ssd_speculative_value");
+            out.emplace_back((double)value);
+        }
+        return out;
+    }
+    static size_t TensorBytes(const Data &data) { return data.GetBytes(); }
+    static size_t SnapshotBytes(const Qwen35LinearPrefixSnapshot &snapshot) {
+        size_t size = 0;
+        for (auto &layer : snapshot.layers) if (layer.linear) {
+            for (auto *cache : {&layer.first, &layer.second}) {
+                if (cache->multiDevice) for (auto &local : cache->locals) size += TensorBytes(local.second);
+                else size += TensorBytes(cache->single);
+            }
+        }
+        if (snapshot.mtpValid) {
+            size += TensorBytes(snapshot.mtpKey) + TensorBytes(snapshot.mtpValue);
+        }
+        if (snapshot.dflashValid) {
+            for (const auto &pair : snapshot.dflashKeyValues)
+                size += TensorBytes(pair.first) + TensorBytes(pair.second);
+        }
+        return size;
+    }
+    Json SaveSpeculativeTensor(std::vector<char> &packed, const Data &data) {
+        Check(data.dataDevice == DataDevice::CPU && data.cpuData != nullptr &&
+                  data.dims.size() == 3,
+              "ssd_speculative_tensor");
+        Check(data.dataType == DataType::FLOAT16 || data.dataType == DataType::BFLOAT16 ||
+                  data.dataType == DataType::FLOAT32,
+              "ssd_speculative_dtype");
+        Check(data.strides.size() == 3 && data.dims[0] > 0 && data.dims[1] > 0 &&
+                  data.dims[2] > 0 && data.strides[2] == 1 &&
+                  data.strides[1] == (uint64_t)data.dims[2] &&
+                  data.strides[0] == (uint64_t)data.dims[1] * data.dims[2],
+              "ssd_speculative_layout");
+        const size_t bytes = data.GetBytes();
+        Check(bytes > 0 && bytes <= HostLimit - packed.size(), "ssd_speculative_pack_budget");
+        const size_t offset = packed.size();
+        packed.resize(offset + bytes);
+        memcpy(packed.data() + offset, data.cpuData, bytes);
+        return Json::object{{"dims", data.dims}, {"dtype", (int)data.dataType},
+                            {"offset", (double)offset}, {"bytes", (double)bytes}};
+    }
+    void LoadSpeculativeTensor(const std::vector<char> &packed, const Json &value, Data &data) {
+        auto dims = Ints(value["dims"]);
+        Check(dims.size() == 3 && dims[0] > 0 && dims[1] > 0 && dims[2] > 0,
+              "ssd_speculative_shape");
+        const int type = value["dtype"].int_value();
+        Check(type == (int)DataType::FLOAT16 || type == (int)DataType::BFLOAT16 ||
+                  type == (int)DataType::FLOAT32,
+              "ssd_speculative_dtype");
+        DataType dataType = (DataType)type;
+        Data sample(dataType, dims);
+        const size_t bytes = sample.GetBytes();
+        Check(value["offset"].is_number() && value["offset"].number_value() >= 0 &&
+                  value["bytes"].is_number() && value["bytes"].number_value() == (double)bytes,
+              "ssd_speculative_bytes");
+        const size_t offset = (size_t)value["offset"].number_value();
+        Check((double)offset == value["offset"].number_value() &&
+                  offset <= packed.size() && bytes <= packed.size() - offset,
+              "ssd_speculative_bounds");
+        data = Data(dataType, dims);
+        data.Allocate();
+        memcpy(data.cpuData, packed.data() + offset, bytes);
+        data.isKVCache = true;
+        data.isPagedKVCache = false;
+        data.pagedKVCacheData = nullptr;
+        data.pageIndex.clear();
+        data.lastPageLen = 0;
+        data.multiDeviceData = false;
+        data.multiDeviceDatas.clear();
+        data.ClearTensorParallelLayout();
+    }
+    Json SaveSpeculative(std::vector<char> &packed,
+                         const Qwen35LinearPrefixSnapshot &snapshot) {
+        Check(!(snapshot.mtpValid && snapshot.dflashValid), "ssd_speculative_kinds");
+        if (snapshot.dflashValid) {
+            Check(snapshot.dflashTokens > 0 &&
+                      (int)snapshot.dflashKeyValues.size() == model->dflashLayers,
+                  "ssd_dflash_snapshot_missing");
+            Json::array layers;
+            int windowTokens = -1;
+            for (const auto &pair : snapshot.dflashKeyValues) {
+                Check(pair.first.dims == pair.second.dims && pair.first.dims.size() == 3 &&
+                          pair.first.dataType == DataType::FLOAT16 &&
+                          pair.first.dims[0] == model->dflashKvHeads &&
+                          pair.first.dims[1] > 0 && pair.first.dims[1] <= snapshot.dflashTokens &&
+                          pair.first.dims[2] == model->dflashHeadDim,
+                      "ssd_dflash_snapshot_shape");
+                if (windowTokens < 0) windowTokens = pair.first.dims[1];
+                Check(windowTokens == pair.first.dims[1], "ssd_dflash_snapshot_window");
+                layers.emplace_back(Json::object{{"key", SaveSpeculativeTensor(packed, pair.first)},
+                    {"value", SaveSpeculativeTensor(packed, pair.second)}});
+            }
+            return Json::object{{"version", 1}, {"kind", "dflash2"},
+                {"tokens", snapshot.dflashTokens}, {"layers", layers},
+                {"kv_heads", model->dflashKvHeads}, {"head_dim", model->dflashHeadDim},
+                {"window_tokens", windowTokens}, {"proposal_tokens", IntArray(snapshot.dflashProposalTokens)},
+                {"proposal_candidate_ids", IntArray(snapshot.dflashProposalCandidateIds)},
+                {"proposal_candidate_probs", FloatArray(snapshot.dflashProposalCandidateProbs)}};
+        }
+        if (snapshot.mtpValid) {
+            Check(snapshot.mtpTokens > 0 && snapshot.mtpKey.dims == snapshot.mtpValue.dims &&
+                      snapshot.mtpKey.dataType == snapshot.mtpValue.dataType,
+                  "ssd_mtp_snapshot_missing");
+            return Json::object{{"version", 1}, {"kind", "mtp"},
+                {"tokens", snapshot.mtpTokens},
+                {"key", SaveSpeculativeTensor(packed, snapshot.mtpKey)},
+                {"value", SaveSpeculativeTensor(packed, snapshot.mtpValue)},
+                {"proposal_tokens", IntArray(snapshot.mtpProposalTokens)}};
+        }
+        return Json::object{{"version", 1}, {"kind", "none"}};
+    }
+    void LoadSpeculative(const Json &value, const std::vector<char> &packed,
+                         ResponseContext *ctx, int length,
+                         Qwen35LinearPrefixSnapshot &snapshot) {
+        Check(value.is_object() && value["version"].int_value() == 1,
+              "ssd_speculative_version");
+        const std::string kind = value["kind"].string_value();
+        const bool requireMtp = model->RequiresMtpPrefixSnapshot(ctx);
+        const bool requireDFlash = model->RequiresDFlashPrefixSnapshot(ctx);
+        if (kind == "none") {
+            Check(!requireMtp && !requireDFlash, "ssd_missing_speculative_state");
+            return;
+        }
+        if (kind == "dflash2") {
+            Check(!requireMtp && value["tokens"].int_value() == length &&
+                      value["kv_heads"].int_value() == model->dflashKvHeads &&
+                      value["head_dim"].int_value() == model->dflashHeadDim &&
+                      value["window_tokens"].int_value() > 0 &&
+                      value["window_tokens"].int_value() <= length,
+                  "ssd_dflash_state_identity");
+            const auto &layerValues = value["layers"].array_items();
+            Check((int)layerValues.size() == model->dflashLayers,
+                  "ssd_dflash_state_layers");
+            snapshot.dflashKeyValues.resize(model->dflashLayers);
+            for (int layer = 0; layer < model->dflashLayers; ++layer) {
+                LoadSpeculativeTensor(packed, layerValues[layer]["key"],
+                                      snapshot.dflashKeyValues[layer].first);
+                LoadSpeculativeTensor(packed, layerValues[layer]["value"],
+                                      snapshot.dflashKeyValues[layer].second);
+                Check(snapshot.dflashKeyValues[layer].first.dataType == DataType::FLOAT16 &&
+                          snapshot.dflashKeyValues[layer].second.dataType == DataType::FLOAT16 &&
+                          snapshot.dflashKeyValues[layer].first.dims[1] ==
+                              value["window_tokens"].int_value(),
+                      "ssd_dflash_state_window");
+            }
+            snapshot.dflashValid = true;
+            snapshot.dflashTokens = length;
+            snapshot.dflashProposalTokens = Ints(value["proposal_tokens"]);
+            snapshot.dflashProposalCandidateIds = Ints(value["proposal_candidate_ids"]);
+            snapshot.dflashProposalCandidateProbs = Floats(value["proposal_candidate_probs"]);
+            Check(Qwen35DFlashSnapshotMatches(snapshot, length, model->dflashLayers,
+                                               model->dflashKvHeads, model->dflashHeadDim),
+                  "ssd_dflash_state_invalid");
+            return;
+        }
+        if (kind == "mtp") {
+            Check(!requireDFlash && value["tokens"].int_value() == length,
+                  "ssd_mtp_state_identity");
+            LoadSpeculativeTensor(packed, value["key"], snapshot.mtpKey);
+            LoadSpeculativeTensor(packed, value["value"], snapshot.mtpValue);
+            Check(snapshot.mtpKey.dims == snapshot.mtpValue.dims &&
+                      snapshot.mtpKey.dataType == snapshot.mtpValue.dataType &&
+                      snapshot.mtpKey.dims == std::vector<int>({model->num_key_value_heads,
+                          length, model->head_dim}),
+                  "ssd_mtp_state_shape");
+            snapshot.mtpValid = true;
+            snapshot.mtpTokens = length;
+            snapshot.mtpProposalTokens = Ints(value["proposal_tokens"]);
+            return;
+        }
+        Check(false, "ssd_unknown_speculative_state");
+    }
+    Json RuntimeLayout() const {
+        Json::array linear;
+        for (int layer = 0; layer < model->block_cnt; ++layer)
+            linear.emplace_back(Qwen35LayerIsLinearAttention(model, layer));
+        const bool dflash = model->HasDFlashWeights();
+        const bool mtp = !dflash && model->HasMtpWeights();
+        return Json::object{{"abi",4},{"layers",model->block_cnt},
+            {"linear",linear},{"atype",(int)model->dataType},
+            {"state", "ordinary_kv+linear_attention+speculative"},
+            {"linear_layout","global_channels_kv_v1"},
+            {"speculative", dflash ? "dflash2" : mtp ? "mtp" : "none"},
+            {"draft_identity", draftIdentity},
+            {"speculative_layers", dflash ? model->dflashLayers : mtp ? model->mtp_num_hidden_layers : 0},
+            {"speculative_kv_heads", dflash ? model->dflashKvHeads : mtp ? model->num_key_value_heads : 0},
+            {"speculative_head_dim", dflash ? model->dflashHeadDim : mtp ? model->head_dim : 0},
+            {"dflash_window", dflash ? model->dflashSlidingWindow : 0}};
+    }
+    void RefreshGpuBudget() {
+        gpuBudget.clear();
+        for (int layer = 0; layer < model->block_cnt; ++layer)
+            for (int side = 0; side < 2; ++side)
+                for (auto ref : model->GetPagedKVCacheManagers(layer,side == 0)) {
+                    auto pool = ref.second;
+                    gpuBudget[ref.first] += (size_t)pool->maxPages*pool->pageLen*pool->dims[2]*pool->dims[3]*pool->unitSize;
+                }
+        for (auto &budget : gpuBudget) budget.second = std::min(size_t(256)<<20,budget.second/10);
+    }
+    bool Ensure() {
+        if (worker.joinable()) return true;
+        try {
+            Check(Dtype(model->kvCacheDataType) != "unsupported","ssd_unsupported_kv_encoding");
+            family = baseFamily;
+            identity = DiskPrefixCache::Digest(baseFamily + ":target-state-v4:" + Dtype(model->kvCacheDataType));
+            if (!configuredIdentity.empty()) {
+                Check(DiskPrefixCache::IsDigest(configuredIdentity) &&
+                          configuredIdentity == identity,
+                      "ssd_identity_mismatch");
+            }
+            Check(DiskPrefixCache::IsDigest(encoderIdentity), "ssd_invalid_encoder");
+            auto targetStore = std::make_shared<DiskPrefixCache>(directory, identity, diskLimit, family,
+                                                                  containerLimit, 3);
+            auto featuresStore = std::make_shared<DiskPrefixCache>(directory,encoderIdentity,diskLimit,
+                                                                     encoderIdentity,containerLimit,1);
+            store = std::move(targetStore); imageStore = std::move(featuresStore);
+            if (!startupManifest.empty()) {
+                std::string error;
+                auto manifest = Json::parse(startupManifest,error);
+                Check(error.empty() && manifest.is_object(),"ssd_startup_manifest");
+                Check(manifest["format_version"].int_value() == 3 &&
+                          manifest["state_abi"]["version"].int_value() == 4 &&
+                          manifest["state_abi"]["target"].string_value() ==
+                              "ordinary_kv+linear_state+speculative",
+                      "ssd_startup_abi");
+                Check(manifest["draft_identity"].string_value() == draftIdentity,
+                      "ssd_startup_draft_identity");
+                const auto &encoding = manifest["encoding"];
+                Check(encoding["container_version"].int_value() == 3 &&
+                          encoding["kv_dtype"].string_value() ==
+                              Dtype(model->kvCacheDataType) &&
+                          encoding["conversion_version"].string_value() ==
+                              "fp16-to-fp8-v1",
+                      "ssd_startup_encoding");
+                store->PutMetadata("identity:"+baseFamily,manifest);
+            }
+            RefreshGpuBudget();
+            struct stat filesystem{};
+            if (stat(directory.c_str(),&filesystem) == 0) storageDevice = filesystem.st_dev;
+            auto cost = store->GetMetadata("cost:"+identity);
+            if (cost["device"].string_value() == std::to_string(storageDevice)) {
+                prefillMsPerToken = cost["prefill"].number_value();
+                nativeReadMsPerToken = cost["native_read"].number_value();
+                convertedReadMsPerToken = cost["converted_read"].number_value();
+            }
+            worker = std::thread([this] { Work(); });
+            return true;
+        } catch (const std::exception &e) {
+            std::fprintf(stderr,"[Prefix SSD] unavailable: %s.\n", e.what());
+            return false;
+        }
+    }
+    std::string Prefix(const ResponseContext *ctx, int length) const {
+        std::string extra("fastllm-prefix-media-v3");
+        const auto &positions = ctx->prefixCachePositionIds;
+        if (!positions.empty()) {
+            Check(positions.size() % 3 == 0, "ssd_position_identity");
+            const size_t positionLength = positions.size() / 3;
+            Check(positionLength <= ctx->allTokens.size(), "ssd_position_identity");
+            const int available = std::min<int>(length, positionLength);
+            bool nonDefault = false;
+            for (int axis = 0; axis < 3 && !nonDefault; ++axis) {
+                for (int i = 0; i < available; ++i) {
+                    if (positions[(size_t)axis * positionLength + i] != i) {
+                        nonDefault = true;
+                        break;
+                    }
+                }
+            }
+            // Keep the historical pure-text key byte-for-byte compatible when
+            // positions are the implicit [i, i, i] sequence.  Once a real
+            // MRoPE coordinate differs, include the complete canonical prefix;
+            // generated tokens beyond the prepared prompt use implicit i.
+            if (nonDefault) {
+                extra.append("positions-v1");
+                for (int axis = 0; axis < 3; ++axis) {
+                    for (int i = 0; i < length; ++i) {
+                        const int value = i < (int)positionLength
+                            ? positions[(size_t)axis * positionLength + i] : i;
+                        AppendPrefixKeyInt(extra, static_cast<uint32_t>(value));
+                    }
+                }
+            }
+        }
+        for (const auto &span : ctx->multimodalPrefixSpans) {
+            if (span.begin >= length) continue;
+            AppendPrefixKeyInt(extra, static_cast<uint32_t>(span.begin));
+            AppendPrefixKeyInt(extra, static_cast<uint32_t>(std::min(span.end, length)));
+            extra.append("encoder-v1");
+            extra.append(encoderIdentity);
+            extra.append(reinterpret_cast<const char *>(span.digest.data()), span.digest.size());
+        }
+        return DiskPrefixCache::PrefixKey(ctx->allTokens, length, extra);
+    }
+    static void SetProvenance(ResponseContext *ctx, const std::string &provenance) {
+        ctx->prefixCacheProvenance = provenance;
+        ctx->prefixCachePageKeys = ctx->prefixCacheBasePageKeys;
+        if (provenance.empty()) return;
+        int pages = (int)ctx->allTokens.size() / fastllm::GetPageLen();
+        if (ctx->prefixCachePageKeys.empty()) {
+            ctx->prefixCachePageKeys.resize(pages);
+            for (int p = 0; p < pages; ++p)
+                for (int t = 0; t < fastllm::GetPageLen(); ++t)
+                    AppendPrefixKeyInt(ctx->prefixCachePageKeys[p], ctx->allTokens[p * fastllm::GetPageLen() + t]);
+        }
+        for (auto &key : ctx->prefixCachePageKeys) {
+            AppendPrefixKeyInt(key, (uint32_t)provenance.size()); key += provenance;
+        }
+    }
+    // Reuse MultiCUDA's global-range mapping, but copy CPU snapshots rather
+    // than device allocations. The durable form never contains rank ordinals,
+    // expansion capacity, or a device-dependent transposed recurrent matrix.
+    Json SaveLinear(std::vector<char> &packed, const Qwen35LinearPrefixSnapshotCache &cache) {
+        Check(cache.valid && (!cache.multiDevice || !cache.locals.empty()),"ssd_linear_snapshot_missing");
+        const auto dims = cache.multiDevice ? cache.tpGlobalDims : cache.single.dims;
+        Check((dims.size() == 3 || dims.size() == 4) && dims[0] == 1 && dims[1] > 0,
+              "ssd_linear_global_shape");
+        const Data &sample = cache.multiDevice ? cache.locals.begin()->second : cache.single;
+        const size_t unit = sample.unitSize;
+        Check(unit == 2 || unit == 4,"ssd_linear_unit");
+        size_t channelBytes = unit;
+        for (size_t d = 2; d < dims.size(); ++d) {
+            Check(dims[d] > 0 && (size_t)dims[d] <= HostLimit/channelBytes,"ssd_linear_shape");
+            channelBytes *= dims[d];
+        }
+        Check((size_t)dims[1] <= (HostLimit-packed.size())/channelBytes,"ssd_linear_pack_budget");
+        const size_t offset = packed.size(), bytes = dims[1]*channelBytes;
+        packed.resize(offset+bytes);
+        std::vector<uint8_t> covered(dims[1],0);
+        auto copy = [&](const Data &source, const std::vector<std::pair<int,int>> &ranges) {
+            Check(source.cpuData && source.dataDevice == DataDevice::CPU && source.dataType == sample.dataType &&
+                  source.dims.size() == dims.size() && source.dims[0] == 1 && source.strides.size() == dims.size() &&
+                  source.strides[1]*unit == channelBytes,"ssd_linear_source_layout");
+            for (size_t d = 2; d < dims.size(); ++d) Check(source.dims[d] == dims[d],"ssd_linear_source_shape");
+            int local = 0;
+            for (auto range : ranges) {
+                Check(range.first >= 0 && range.second > range.first && range.second <= dims[1],"ssd_linear_range");
+                for (int head = range.first; head < range.second; ++head, ++local) {
+                    Check(local < source.dims[1] && !covered[head],"ssd_linear_duplicate_range");
+                    char *dst = packed.data()+offset+head*channelBytes;
+                    const char *src = (const char*)source.cpuData+local*channelBytes;
+                    if (source.isLinearAttentionTransposed) {
+                        Check(dims.size() == 4,"ssd_linear_transpose_shape");
+                        for (int k = 0; k < dims[2]; ++k) for (int v = 0; v < dims[3]; ++v)
+                            memcpy(dst+((size_t)k*dims[3]+v)*unit,src+((size_t)v*dims[2]+k)*unit,unit);
+                    } else memcpy(dst,src,channelBytes);
+                    covered[head] = 1;
+                }
+            }
+            Check(local == source.dims[1],"ssd_linear_local_coverage");
+        };
+        if (cache.multiDevice) {
+            Check(cache.tpAxis == 1 && cache.tpLayout == TP_LAYOUT_SHARDED,"ssd_linear_shard_axis");
+            for (auto &item : cache.locals) {
+                auto ranges = cache.tpRanges.find(item.first);
+                Check(ranges != cache.tpRanges.end(),"ssd_linear_missing_ranges");
+                copy(item.second,ranges->second);
+            }
+        } else copy(cache.single,{{0,dims[1]}});
+        Check(std::all_of(covered.begin(),covered.end(),[](uint8_t v){return v != 0;}),"ssd_linear_incomplete");
+        return Json::object{{"dims",dims},{"dtype",(int)sample.dataType},
+                            {"offset",(double)offset},{"bytes",(double)bytes}};
+    }
+    void LoadLinear(const std::vector<char> &packed, const Json &value, int layer, int side,
+                    Qwen35LinearPrefixSnapshotCache &cache) {
+        auto dims = Ints(value["dims"]);
+        const std::vector<int> expected = side == 0 ?
+            std::vector<int>{1,model->num_k_heads*model->head_k_dim*2+model->num_v_heads*model->head_v_dim,4} :
+            std::vector<int>{1,model->num_v_heads,model->head_k_dim,model->head_v_dim};
+        Check(dims == expected,"ssd_linear_target_shape");
+        const int type = value["dtype"].int_value();
+        Check(type == (int)DataType::FLOAT32 || type == (int)DataType::FLOAT16 || type == (int)DataType::BFLOAT16,
+              "ssd_linear_dtype");
+        cache.dataType = (DataType)type;
+        const size_t unit = type == (int)DataType::FLOAT32 ? 4 : 2;
+        size_t channelBytes = unit;
+        for (size_t d = 2; d < dims.size(); ++d) {
+            Check(dims[d] > 0 && (size_t)dims[d] <= HostLimit/channelBytes,"ssd_linear_shape");
+            channelBytes *= dims[d];
+        }
+        Check(dims[1] > 0 && (size_t)dims[1] <= HostLimit/channelBytes,"ssd_linear_shape");
+        const size_t bytes = dims[1]*channelBytes;
+        Check(value["offset"].is_number() && value["offset"].number_value() >= 0 &&
+              value["offset"].number_value() <= (double)packed.size(),"ssd_linear_offset");
+        const size_t offset = (size_t)value["offset"].number_value();
+        Check((double)offset == value["offset"].number_value() && bytes == value["bytes"].number_value() &&
+              bytes <= packed.size()-offset,"ssd_linear_bounds");
+        cache.dataDeviceIds = model->threadTpPreparedDevices;
+        if (cache.dataDeviceIds.empty()) {
+            std::map<int,int> ratios;
+            Check(GetQwen35GPUForwardDevices(model->deviceMap,cache.dataDeviceIds,ratios) &&
+                  !cache.dataDeviceIds.empty(),"ssd_linear_devices");
+        }
+        cache.multiDevice = cache.dataDeviceIds.size() > 1;
+        cache.dims = dims; cache.tpGlobalDims = dims; cache.transposed = false;
+        cache.tpAxis = cache.multiDevice ? 1 : -1;
+        cache.tpLayout = cache.multiDevice ? TP_LAYOUT_SHARDED : TP_LAYOUT_NONE;
+        if (cache.multiDevice) {
+            const auto &schemes = side == 0 ? model->threadTpLinearConvSchemes : model->threadTpLinearValueHeadSchemes;
+            Check(layer < (int)schemes.size(),"ssd_linear_target_scheme");
+            cache.tpRanges = schemes[layer];
+        }
+        for (int device : cache.dataDeviceIds) {
+            auto ranges = cache.multiDevice ? cache.tpRanges[device] : std::vector<std::pair<int,int>>{{0,dims[1]}};
+            int channels = 0;
+            for (auto range : ranges) {
+                Check(range.first >= 0 && range.second > range.first && range.second <= dims[1],"ssd_linear_target_range");
+                channels += range.second-range.first;
+            }
+            Check(channels > 0 && channels <= dims[1],"ssd_linear_target_channels");
+            Data &target = cache.multiDevice ? cache.locals[device] : cache.single;
+            auto localDims = dims; localDims[1] = channels;
+            target.dataType = cache.dataType; target.UpdateUnitSize(); target.Resize(localDims); target.Allocate();
+            target.isKVCache = true; target.isLinearAttention = true; target.isLinearAttentionTransposed = false;
+            size_t local = 0;
+            for (auto range : ranges) {
+                const size_t count = (range.second-range.first)*channelBytes;
+                memcpy(target.cpuData+local,packed.data()+offset+range.first*channelBytes,count); local += count;
+            }
+        }
+        cache.valid = true;
+    }
+
+    void Work();
+    void Export(Job &job, void *buffer, void *stream);
+    bool Import(ResponseContext *ctx, const DiskPrefixCache::Checkpoint &candidate);
+public:
+    const std::string &EncoderIdentity() const { return encoderIdentity; }
+    void Initialize() { Check(Ensure(),"ssd_startup_unavailable"); }
+    void ObservePrefill(int tokens, double ms) {
+        if (tokens <= 0 || ms <= 0 || !std::isfinite(ms)) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        const double sample = ms/tokens;
+        prefillMsPerToken = prefillMsPerToken > 0 ? 0.8*prefillMsPerToken+0.2*sample : sample;
+    }
+    void SaveCost() {
+        if (!store) return;
+        Json cost;
+        { std::lock_guard<std::mutex> lock(mutex);
+          cost = Json::object{{"device",std::to_string(storageDevice)},
+              {"prefill",prefillMsPerToken},{"native_read",nativeReadMsPerToken},
+              {"converted_read",convertedReadMsPerToken}}; }
+        // Calibration loss is a safe auto miss, never a correctness failure.
+        try { store->PutMetadata("cost:"+identity,cost); }
+        catch (const std::exception &e) { std::fprintf(stderr,"[Prefix SSD] cost profile skipped: %s.\n",e.what()); }
+    }
+    static std::shared_ptr<Qwen35PersistentCache> Create(Qwen3_5Model *model) {
+        if (Env("FASTLLM_PREFIX_CACHE_DIR").empty()) return {};
+        Check(Env("FASTLLM_PREFIX_CACHE_MANIFEST_VERSION") == "3", "ssd_identity_not_configured");
+        return std::shared_ptr<Qwen35PersistentCache>(new Qwen35PersistentCache(model));
+    }
+    explicit Qwen35PersistentCache(Qwen3_5Model *model) : model(model),
+        directory(Env("FASTLLM_PREFIX_CACHE_DIR")),baseFamily(Env("FASTLLM_PREFIX_CACHE_FAMILY_IDENTITY")),
+        encoderIdentity(Env("FASTLLM_PREFIX_CACHE_ENCODER_IDENTITY")),
+        configuredIdentity(Env("FASTLLM_PREFIX_CACHE_IDENTITY")),
+        draftIdentity(Env("FASTLLM_PREFIX_CACHE_DRAFT_IDENTITY")),
+        policy(Env("FASTLLM_PREFIX_CACHE_RESTORE_POLICY")),
+        startupManifest(DiskPrefixCache::StartupManifest()) {
+        Check(DiskPrefixCache::IsDigest(baseFamily), "ssd_invalid_family");
+        auto quota = Env("FASTLLM_PREFIX_CACHE_DISK_BYTES");
+        if (!quota.empty()) diskLimit = std::stoull(quota);
+        auto fileBytes = Env("FASTLLM_PREFIX_CACHE_FILE_BYTES");
+        if (!fileBytes.empty()) containerLimit = std::stoull(fileBytes);
+        if (policy.empty()) policy = "auto";
+    }
+    ~Qwen35PersistentCache() { Stop(); }
+    void Created(ResponseContext *ctx) {
+        // PrepareMultimodalPrefixCache (or the common text planner) owns the
+        // canonical positions and page keys.  Do not erase them here: doing so
+        // used to drop MRoPE coordinates immediately after they were built and
+        // made the SSD key disagree with the in-memory key.
+        if (ctx->multimodalInput.empty() && ctx->prefixCachePageKeys.empty()) {
+            // Keep the historical text-only RAM trie key as a compatibility
+            // fallback for callers that do not run the common planner.
+            std::string parent = "qwen35-text-prefix-v2";
+            const int pageLen = fastllm::GetPageLen();
+            for (size_t start = 0; start + pageLen <= ctx->allTokens.size(); start += pageLen) {
+                std::string content = parent;
+                for (int offset = 0; offset < pageLen; ++offset)
+                    AppendPrefixKeyInt(content,ctx->allTokens[start+offset]);
+                parent = DiskPrefixCache::Digest(content);
+                ctx->prefixCachePageKeys.push_back(parent);
+            }
+        }
+        ctx->prefixCacheBasePageKeys = ctx->prefixCachePageKeys;
+        ctx->prefixCacheProvenance.clear();
+    }
+    void Replanned(ResponseContext *ctx) {
+        ctx->prefixCacheBasePageKeys = ctx->prefixCachePageKeys;
+        SetProvenance(ctx,ctx->prefixCacheProvenance);
+    }
+    void Removed(ResponseContext *ctx) {
+        if (ctx->intParams["ssd_loaded_len"] > 0) {
+            std::fprintf(stderr,"[Prefix SSD] restore not adopted: loaded_tokens=%d cached_tokens=%d reason=scheduler_did_not_confirm.\n",
+                         ctx->intParams["ssd_loaded_len"],ctx->cacheLen);
+        }
+        std::lock_guard<std::mutex> lock(mutex); exports.erase(ctx);
+    }
+    void Stop() {
+        { std::lock_guard<std::mutex> lock(mutex); exports.clear(); stopping = true; }
+        changed.notify_all();
+        if (worker.joinable()) worker.join();
+        SaveCost();
+    }
+    bool Wait(int timeoutMs) {
+        std::unique_lock<std::mutex> lock(mutex);
+        bool complete = changed.wait_for(lock,std::chrono::milliseconds(std::max(0,timeoutMs)),[&] { return queue.empty() && !working; });
+        lock.unlock(); SaveCost(); return complete;
+    }
+    std::string Stats() const {
+        Json capacity;
+        if (store) {
+            try { capacity = store->CapacityStatus(); }
+            catch (const std::exception &e) { capacity = Json::object{{"unavailable",e.what()}}; }
+        }
+        return Json(Json::object{{"written_bytes",(double)writes.load()},{"read_bytes",(double)reads.load()},
+            {"committed",(double)committed.load()},{"restored_tokens",(double)restored.load()},
+            {"skipped",(double)skipped.load()},{"storage",capacity}}).dump();
+    }
+    void Capture(ResponseContext *ctx, const std::shared_ptr<Qwen35LinearPrefixSnapshot> &snapshot);
+    void Prepare(ResponseContext *ctx);
+    size_t LoadImage(const std::string &key, size_t expected, std::vector<float> &output) {
+        if (!Ensure() || policy == "never") return 0;
+        try {
+            auto reader = imageStore->BeginRead();
+            auto state = reader.Load(DiskPrefixCache::Digest(encoderIdentity+key));
+            Check(state["count"].number_value() == (double)expected && expected <= HostLimit/sizeof(float),"ssd_image_shape");
+            std::vector<float> data(expected);
+            reader.ReadBytes(state["chunks"],expected*sizeof(float),[&](size_t offset,const char *p,size_t n) {
+                memcpy((char*)data.data()+offset,p,n);
+            });
+            output.insert(output.end(),data.begin(),data.end()); reads += reader.ReadBytesCount();
+            printf("[Vision] Image SSD cache hit (%zu bytes).\n",expected*sizeof(float)); fflush(stdout);
+            return expected;
+        } catch (const std::exception &) { return 0; }
+    }
+    void SaveImage(const std::string &key,const float *data,size_t count) {
+        if (!Ensure()) return;
+        if (count > HostLimit/sizeof(float)) {
+            ++skipped;
+            std::fprintf(stderr,"[Prefix SSD] write_skipped: kind=encoder reason=encoder_too_large state_bytes=%zu host_limit=%zu.\n",
+                         count*sizeof(float),HostLimit);
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        if (stopping || queue.size() >= 16 || count*sizeof(float) > HostLimit-queuedStateBytes) {
+            ++skipped;
+            const char *reason = stopping ? "stopping" : queue.size() >= 16 ? "queue_limit" : "host_budget";
+            std::fprintf(stderr,"[Prefix SSD] write_skipped: kind=encoder reason=%s queued_jobs=%zu queue_limit=16 state_bytes=%zu queued_state_bytes=%zu host_limit=%zu.\n",
+                         reason,queue.size(),count*sizeof(float),queuedStateBytes,HostLimit);
+            return;
+        }
+        Job job; job.key = DiskPrefixCache::Digest(encoderIdentity+key);
+        job.image = std::make_shared<std::vector<float>>(data,data+count); job.stateBytes = count*sizeof(float);
+        queuedStateBytes += job.stateBytes; queue.push_back(std::move(job)); changed.notify_one();
+    }
+    void Restored(ResponseContext *ctx) {
+        if (ctx->cacheLen <= 0) return;
+        const bool converted = ctx->intParams["ssd_loaded_len"] > 0 && ctx->intParams["ssd_source_fp16"] &&
+            model->kvCacheDataType == DataType::FP8_E4M3;
+        if (ctx->intParams["ssd_loaded_len"] <= 0 || converted) {
+            std::shared_ptr<Qwen35LinearPrefixSnapshot> snapshot;
+            { std::lock_guard<std::mutex> guard(Qwen35LinearPrefixSnapshotsMutex());
+              auto &items = Qwen35LinearPrefixSnapshots()[model];
+              for (auto &item : items) {
+                  if (item->cachedLen != ctx->cacheLen || item->tokens.size() > ctx->allTokens.size() ||
+                      !std::equal(item->tokens.begin(),item->tokens.end(),ctx->allTokens.begin())) continue;
+                  if (item->mediaPageKeys.empty() != ctx->prefixCachePageKeys.empty() ||
+                      item->mediaPageKeys.size() > ctx->prefixCachePageKeys.size() ||
+                      !std::equal(item->mediaPageKeys.begin(),item->mediaPageKeys.end(),ctx->prefixCachePageKeys.begin())) continue;
+                  snapshot = item; break;
+              }
+            }
+            if (converted) ctx->intParams["ssd_force_checkpoint"] = ctx->cacheLen;
+            if (snapshot && (converted || ctx->intParams["ssd_branch_boundary"] == ctx->cacheLen)) Capture(ctx,snapshot);
+            if (!converted) {
+                printf("[PrefixCache] restored: tokens=%d source=memory target_state=complete.\n",ctx->cacheLen);
+                fflush(stdout);
+                return;
+            }
+        }
+        const int used = std::min(ctx->cacheLen,ctx->intParams["ssd_loaded_len"]);
+        restored += used;
+        printf("[Prefix SSD] restored: tokens=%d total_cached_tokens=%d source_dtype=%s target_dtype=%s.\n",used,ctx->cacheLen,
+            ctx->intParams["ssd_source_fp16"] ? "float16" : "fp8_e4m3",Dtype(model->kvCacheDataType).c_str());
+        // 多模态命中的直接证据（本次新增）：恢复了几个图片区间/基准页键
+        if (!ctx->multimodalInput.empty()) {
+            printf("[Prefix SSD] multimodal restore: spans=%zu restored_tokens=%d base_page_keys=%zu.\n",
+                   ctx->multimodalPrefixSpans.size(), used, ctx->prefixCacheBasePageKeys.size());
+        }
+        // 命中状态补充（正式监控；服务启动若不做重定向，会直接显示在终端）
+        // 与已有的 "[PrefixCache] hit: tokens=… input=… rate=…" 一行互补，不重复
+        printf("[PrefixCache] restore: cached=%d need_recompute=%d all=%zu pos_ids=%zu.\n",
+               ctx->cacheLen, (int)ctx->currentTokens.size(),
+               ctx->allTokens.size(), ctx->prefixCachePositionIds.size());
+        fflush(stdout);
+        fflush(stdout); ctx->intParams["ssd_loaded_len"] = 0;
+    }
+};
+
+void Qwen35PersistentCache::Capture(ResponseContext *ctx,
+        const std::shared_ptr<Qwen35LinearPrefixSnapshot> &snapshot) {
+    if (!ctx || !ctx->CanUsePagedPrefixCache() || !Qwen35LinearPrefixCacheEnabled()) return;
+    const int length = snapshot->cachedLen, chunk = model->GetChunkedPrefillSize();
+    if (length > ctx->inputTokens || chunk <= 0 || length % fastllm::GetPageLen()) return;
+    if (!Ensure()) return;
+    std::shared_ptr<ExportState> state;
+    { std::lock_guard<std::mutex> lock(mutex);
+      if (gpuBudget.empty()) RefreshGpuBudget(); // Pools may appear after skip-warmup initialization.
+      auto &slot = exports[ctx];
+      if (!slot) {
+          slot = std::make_shared<ExportState>(); slot->identity = identity; slot->family = family;
+          slot->provenance = ctx->prefixCacheProvenance;
+          auto source = provenanceSources.find(slot->provenance);
+          if (source != provenanceSources.end()) slot->source = source->second;
+          uint64_t kvBytes = 0;
+          for (int layer = 0; layer < model->block_cnt; ++layer)
+              for (int side = 0; side < 2; ++side)
+                  for (auto ref : model->GetPagedKVCacheManagers(layer,side == 0))
+                      kvBytes += (uint64_t)ctx->inputTokens*ref.second->dims[2]*ref.second->dims[3]*ref.second->unitSize;
+          slot->reservation = kvBytes + (ctx->inputTokens/8192 + ctx->multimodalPrefixSpans.size()+2)*SnapshotBytes(*snapshot) + (16<<20);
+      }
+      state = slot; }
+    if (state->failed) return;
+    if (state->issued == 0 && ctx->cacheLen > 0) {
+        // A branch may start from an already durable hot prefix. Adopt its
+        // immutable references rather than re-exporting it in a different
+        // grouping/order and trying to republish the same checkpoint key.
+        try {
+            const auto parentPrefix = Prefix(ctx,ctx->cacheLen);
+            const auto parentKey = DiskPrefixCache::Digest(parentPrefix+state->provenance);
+            auto inherited = std::make_unique<DiskPrefixCache::ReadSession>(store->BeginRead());
+            const auto parent = inherited->Load(parentKey);
+            Check(parent["length"].int_value() == ctx->cacheLen && parent["prefix"].string_value() == parentPrefix &&
+                parent["kv_dtype"].string_value() == Dtype(model->kvCacheDataType) &&
+                parent["provenance"].string_value() == state->provenance &&
+                parent["layout"].dump() == RuntimeLayout().dump(),"ssd_parent_identity");
+            state->kv = parent["kv"].array_items();
+            uint64_t inheritedBytes = 0;
+            for (const auto &bundle : state->kv) inheritedBytes += (uint64_t)bundle["bytes"].number_value();
+            state->reservation -= std::min(state->reservation,inheritedBytes);
+            state->inherited = std::move(inherited);
+            state->issued = ctx->cacheLen;
+        } catch (const std::exception &) {
+            // No durable parent: the currently owned GPU pages can still be
+            // exported, subject to the ordinary queue and memory budgets.
+        }
+    }
+    if (length <= state->issued) {
+        if (length < state->issued)
+            std::fprintf(stderr,"[PrefixCache] capture skip: length=%d issued=%d.\n",length,state->issued);
+        return;
+    }
+    bool checkpoint = length % 8192 == 0 || ctx->inputTokens - length < chunk ||
+        length == ctx->intParams["ssd_branch_boundary"] || length == ctx->intParams["ssd_force_checkpoint"];
+    for (auto &span : ctx->multimodalPrefixSpans)
+        if (length >= span.end && length - span.end < chunk) checkpoint = true;
+    Job job; job.state = state; job.length = length;
+    job.prefix = Prefix(ctx,length);
+    job.key = DiskPrefixCache::Digest(job.prefix + state->provenance);
+    if (checkpoint) { job.snapshot = snapshot; job.stateBytes = SnapshotBytes(*snapshot); }
+    std::map<int,size_t> need;
+    const int previousDevice = FastllmCudaGetDevice();
+    struct RestoreDevice { int previous; ~RestoreDevice() { FastllmCudaSetDevice(previous); } } restore{previousDevice};
+    try {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (stopping || queue.size() >= 16 || (checkpoint &&
+            (checkpointJobs >= 2 || job.stateBytes > HostLimit - queuedStateBytes))) {
+            ++skipped;
+            const char *reason = stopping ? "stopping" : queue.size() >= 16 ? "queue_limit" :
+                checkpointJobs >= 2 ? "checkpoint_queue_limit" : "host_budget";
+            std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=%s queued_jobs=%zu queue_limit=16 checkpoint_jobs=%d checkpoint_limit=2 state_bytes=%zu queued_state_bytes=%zu host_limit=%zu.\n",
+                         length,reason,queue.size(),checkpointJobs,job.stateBytes,queuedStateBytes,HostLimit);
+            return;
+        }
+        for (int layer = 0; layer < model->block_cnt; ++layer) {
+            if (Qwen35LayerIsLinearAttention(model,layer)) continue;
+            for (int side = 0; side < 2; ++side) {
+                auto &global = side ? ctx->pastKeyValues[layer].second : ctx->pastKeyValues[layer].first;
+                for (auto ref : model->GetPagedKVCacheManagers(layer,side == 0)) {
+                    Data *local = &global;
+                    if (global.multiDeviceData) {
+                        auto it = global.multiDeviceDatas.find(ref.first);
+                        Check(it != global.multiDeviceDatas.end() && it->second,"ssd_missing_export_rank"); local = it->second;
+                    }
+                    Check(local->isPagedKVCache && local->pagedKVCacheData == ref.second &&
+                        length % ref.second->pageLen == 0 && (int)local->pageIndex.size() >= length / ref.second->pageLen,
+                        "ssd_export_pages");
+                    auto lease = std::make_shared<Pages>(); lease->pool = ref.second;
+                    lease->layer = layer; lease->side = side; lease->rank = ref.first; lease->begin = state->issued;
+                    lease->pageBytes = (size_t)ref.second->pageLen * ref.second->dims[2] * ref.second->dims[3] * ref.second->unitSize;
+                    if (layer >= 0 && layer < (int)model->threadTpAttentionKVHeadSchemes.size()) {
+                        auto scheme = model->threadTpAttentionKVHeadSchemes[layer].find(ref.first);
+                        if (scheme != model->threadTpAttentionKVHeadSchemes[layer].end())
+                            lease->ranges = scheme->second;
+                    }
+                    if (lease->ranges.empty()) lease->ranges.push_back({0, ref.second->dims[2]});
+                    std::vector<int> ids(local->pageIndex.begin() + state->issued / ref.second->pageLen,
+                                         local->pageIndex.begin() + length / ref.second->pageLen);
+                    need[ref.first] += ids.size() * lease->pageBytes;
+                    size_t budget = gpuBudget[ref.first];
+                    if (need[ref.first] + pinnedGpuBytes[ref.first] > budget) {
+                        ++skipped;
+                        std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=gpu_pin_budget device=%d required_bytes=%zu pinned_bytes=%zu gpu_limit=%zu.\n",
+                                     length,ref.first,need[ref.first],pinnedGpuBytes[ref.first],budget);
+                        return;
+                    }
+                    ref.second->Pick(ids);
+                    lease->ids = std::move(ids);
+                    FastllmCudaSetDevice(ref.first);
+                    lease->ready = FastllmCudaEventCreate();
+                    job.pages.push_back(std::move(lease));
+                }
+            }
+        }
+        // Record on the actual persistent TP producers, not an unrelated
+        // scheduler-thread stream on the same device.
+        auto recordRank = [&](int device) {
+            FastllmCudaSetDevice(device);
+            for (auto &lease : job.pages)
+                if (lease->rank == device) FastllmCudaEventRecordCurrentThread(lease->ready);
+        };
+        if (model->threadTpPreparedDevices.size() > 1 && model->threadTpWorkerGroup.HasWorkers()) {
+            std::vector<std::exception_ptr> errors(model->threadTpPreparedDevices.size());
+            model->threadTpWorkerGroup.RunWithCaller(model->threadTpPreparedDevices,[&](int rank) {
+                recordRank(model->threadTpPreparedDevices[rank]);
+            },errors);
+            for (auto &error : errors) if (error) std::rethrow_exception(error);
+        } else for (auto n : need) recordRank(n.first);
+        for (auto n : need) pinnedGpuBytes[n.first] += n.second;
+        state->issued = length;
+        queuedStateBytes += job.stateBytes; checkpointJobs += checkpoint;
+        printf("[PrefixCache] enqueue: tokens=%d checkpoint=%s issued=%d queued=%zu snap_mb=%.2f.\n",
+               length, checkpoint ? "yes" : "no", state->issued, queue.size() + 1,
+               job.stateBytes / 1048576.0); fflush(stdout);
+        queue.push_back(std::move(job)); changed.notify_one();
+    } catch (const std::exception &e) {
+        ++skipped; std::fprintf(stderr,"[Prefix SSD] capture skipped: %s.\n",e.what());
+    }
+    FastllmCudaSetDevice(previousDevice);
+}
+
+void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
+    if (job.image) {
+        auto writer = imageStore->BeginWrite(job.stateBytes + (1<<20));
+        auto chunks = writer.StoreBytes(job.stateBytes,[&](size_t offset,char *out,size_t count) {
+            memcpy(out,(char*)job.image->data()+offset,count);
+        });
+        writer.Commit(job.key,Json::object{{"kind","encoder"},{"length",0},
+            {"count",(double)job.image->size()},{"chunks",chunks}});
+        writes += writer.WrittenBytes(); return;
+    }
+    auto &state = *job.state;
+    if (state.failed) return;
+    if (!state.writer) state.writer = std::make_unique<DiskPrefixCache::WriteSession>(store->BeginWrite(state.reservation));
+    state.inherited.reset(); // The writer's shared lease now protects all refs.
+    auto &writer = *state.writer;
+    const auto before = writer.WrittenBytes();
+    std::map<int,std::vector<std::shared_ptr<Pages>>> ranks;
+    for (auto &lease : job.pages) ranks[lease->rank].push_back(lease);
+    for (auto &rank : ranks) {
+        FastllmCudaSetDevice(rank.first);
+        void *copyStream = FastllmCudaStreamCreate();
+        for (auto &lease : rank.second) FastllmCudaStreamWaitEvent(copyStream,lease->ready);
+        auto &first = *rank.second.front();
+        // Stable token ranges independent of the producer's GPU page size and
+        // TP rank width. A large GPU page may span several durable bundles.
+        const int totalTokens = first.ids.size()*first.pool->pageLen;
+        try {
+            for (int token = 0; token < totalTokens; token += 128) {
+                const int count = std::min(128,totalTokens-token);
+                Json::array segments;
+                size_t bytes = 0;
+                for (auto &lease : rank.second) {
+                    Check((int)lease->ids.size()*lease->pool->pageLen == totalTokens &&
+                          lease->begin == first.begin,"ssd_bundle_ranges");
+                    const size_t rowBytes = lease->pageBytes/lease->pool->pageLen;
+                    size_t segmentBytes = count*rowBytes;
+                    Check(segmentBytes <= BufferBytes-bytes,"ssd_bundle_exceeds_buffer");
+                    for (int copied = 0; copied < count;) {
+                        int page = (token+copied)/lease->pool->pageLen;
+                        int within = (token+copied)%lease->pool->pageLen;
+                        int part = std::min(count-copied,lease->pool->pageLen-within);
+                        Check(FastllmCudaCopyFromDeviceToPinnedHostAsync((char*)buffer+bytes+copied*rowBytes,
+                            (char*)lease->pool->cudaData+(size_t)lease->ids[page]*lease->pageBytes+within*rowBytes,
+                            part*rowBytes,copyStream),"ssd_d2h");
+                        copied += part;
+                    }
+                    Json::array ranges;
+                    for (auto range : lease->ranges) ranges.emplace_back(Json::array{range.first, range.second});
+                    segments.emplace_back(Json::object{{"layer",lease->layer},{"side",lease->side},{"rank",lease->rank},
+                        {"begin",lease->begin+token},{"tokens",count},
+                        {"page",lease->pool->pageLen},{"heads",lease->pool->dims[2]},{"dim",lease->pool->dims[3]},
+                        {"dtype",(int)lease->pool->dataType},{"ranges",ranges},
+                        {"bytes",(double)segmentBytes},{"offset",(double)bytes}});
+                    bytes += segmentBytes;
+                }
+                FastllmCudaStreamSynchronize(copyStream);
+                // The immutable CPU bundle now owns the data; GPU pages may be
+                // recycled before filesystem I/O completes.
+                for (auto &lease : rank.second) {
+                    const int firstPage = token/lease->pool->pageLen;
+                    const int completedPages = (token+count)/lease->pool->pageLen;
+                    std::vector<int> copied(lease->ids.begin()+firstPage,lease->ids.begin()+completedPages);
+                    lease->pool->ReleasePageIndices(copied);
+                    std::fill(lease->ids.begin()+firstPage,lease->ids.begin()+completedPages,-1);
+                    std::lock_guard<std::mutex> lock(mutex);
+                    pinnedGpuBytes[lease->rank] -= copied.size()*lease->pageBytes;
+                }
+                auto chunks = writer.StoreBytes(bytes,[&](size_t offset,char *out,size_t n){memcpy(out,(char*)buffer+offset,n);});
+                state.kv.emplace_back(Json::object{{"bytes",(double)bytes},{"segments",segments},{"chunks",chunks}});
+            }
+        } catch (...) {
+            // Queued D2H still owns the pages and staging buffer on failure.
+            FastllmCudaStreamSynchronize(copyStream);
+            FastllmCudaStreamDestroy(copyStream);
+            throw;
+        }
+        FastllmCudaStreamDestroy(copyStream);
+    }
+    if (job.snapshot) {
+        Json::array linear;
+        std::vector<char> packed;
+        for (int layer = 0; layer < (int)job.snapshot->layers.size(); ++layer) {
+            auto &entry = job.snapshot->layers[layer];
+            if (entry.linear) linear.emplace_back(Json::object{{"layer",layer},
+                {"first",SaveLinear(packed,entry.first)},{"second",SaveLinear(packed,entry.second)}});
+        }
+        const size_t linearBytes = packed.size();
+        auto linearChunks = writer.StoreBytes(linearBytes,[&](size_t offset,char *out,size_t count) {
+            memcpy(out,packed.data()+offset,count);
+        });
+        std::vector<char>().swap(packed);
+        std::vector<char> speculativePacked;
+        Json speculative = SaveSpeculative(speculativePacked, *job.snapshot);
+        const size_t speculativeBytes = speculativePacked.size();
+        Json::array speculativeChunks;
+        if (speculativeBytes > 0) {
+            speculativeChunks = writer.StoreBytes(speculativeBytes,
+                [&](size_t offset,char *out,size_t count) {
+                    memcpy(out,speculativePacked.data()+offset,count);
+                });
+        }
+        const bool published = writer.Commit(job.key,Json::object{{"kind","prefix"},{"length",job.length},
+            {"family_identity",family},{"kv_dtype",Dtype(model->kvCacheDataType)},
+            {"provenance",state.provenance},{"source",state.source},{"prefix",job.prefix},{"layout",RuntimeLayout()},
+            {"kv",state.kv},{"linear",linear},{"linear_bytes",(double)linearBytes},
+            {"linear_chunks",linearChunks},{"speculative",speculative},
+            {"speculative_bytes",(double)speculativeBytes},
+            {"speculative_chunks",speculativeChunks}},true);
+        if (published) ++committed;
+        printf("[Prefix SSD] %s: tokens=%d key=%s.\n",published ? "committed" : "already_present",job.length,job.key.c_str());
+        fflush(stdout);
+    }
+    writes += writer.WrittenBytes()-before;
+}
+
+void Qwen35PersistentCache::Work() {
+    void *buffer = FastllmCudaHostMalloc(BufferBytes);
+    for (;;) {
+        Job job;
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            changed.wait(lock,[&] { return stopping || !queue.empty(); });
+            if (queue.empty() && stopping) break;
+            job = std::move(queue.front()); queue.pop_front(); working = true;
+        }
+        try { Check(buffer != nullptr,"ssd_pinned_allocation"); Export(job,buffer,nullptr); }
+        catch (const std::exception &e) {
+            if (job.state) {
+                job.state->failed = true;
+                job.state->writer.reset();
+                job.state->inherited.reset();
+            }
+            ++skipped;
+            std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=%s.\n",job.length,e.what());
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (auto &lease : job.pages)
+                pinnedGpuBytes[lease->rank] -= std::count_if(lease->ids.begin(),lease->ids.end(),[](int id){return id>=0;})*lease->pageBytes;
+            queuedStateBytes -= job.stateBytes; checkpointJobs -= job.snapshot != nullptr;
+            // Destroy leases before Wait() can report the queue drained.
+            job = Job(); working = false;
+        }
+        changed.notify_all();
+    }
+    if (buffer) FastllmCudaHostFree(buffer);
+}
+
+void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
+    if (!ctx || ctx->cacheLen || !ctx->CanUsePagedPrefixCache() || !Qwen35LinearPrefixCacheEnabled() ||
+        ctx->intParams["ssd_lookup_done"] || policy == "never") return;
+    if (!Ensure()) return;
+    ctx->intParams["ssd_lookup_done"] = 1;
+    try {
+        int memoryPages = INT_MAX;
+        for (int layer = 0; layer < model->block_cnt; ++layer)
+            for (int side = 0; side < 2; ++side)
+                for (auto ref : model->GetPagedKVCacheManagers(layer,side == 0)) {
+                    std::vector<int> pages;
+                    ref.second->Query(ctx->currentTokens,pages,ctx->PrefixCachePageKeys());
+                    memoryPages = std::min(memoryPages,(int)pages.size());
+                }
+        int memoryLength = memoryPages == INT_MAX ? 0 : std::min(memoryPages * fastllm::GetPageLen(),
+            ((int)ctx->currentTokens.size()-1) / fastllm::GetPageLen() * fastllm::GetPageLen());
+        ctx->intParams["ssd_branch_boundary"] = memoryLength / model->GetChunkedPrefillSize() * model->GetChunkedPrefillSize();
+        memoryLength = model->QueryPagedPrefixCacheExtra(ctx,memoryLength);
+        // Query only this request's prefix at the stored boundaries. Do not
+        // materialize every other conversation in a large cache namespace.
+        const auto lengths = store->CheckpointLengths(family,(int)ctx->allTokens.size()-1);
+        std::vector<DiskPrefixCache::Checkpoint> candidates;
+        int absentPrefixes = 0;
+        for (int length : lengths) {
+            if (length <= memoryLength) continue;
+            auto matching = store->ListCheckpoints("",family,length,"prefix",Prefix(ctx,length));
+            if (matching.empty()) ++absentPrefixes;
+            for (auto &entry : matching) candidates.push_back(std::move(entry));
+        }
+        std::sort(candidates.begin(),candidates.end(),[&](auto &a,auto &b) {
+            if (a.length != b.length) return a.length > b.length;
+            if (a.kvDtype != b.kvDtype) return a.kvDtype == Dtype(model->kvCacheDataType);
+            return a.provenance.empty() && !b.provenance.empty();
+        });
+        int mismatched = absentPrefixes, incompatible = 0, deferred = 0, failed = 0;
+        bool loaded = false;
+        for (auto &candidate : candidates) {
+            if (candidate.length <= memoryLength) break;
+            bool same = candidate.kvDtype == Dtype(model->kvCacheDataType);
+            bool convert = model->kvCacheDataType == DataType::FP8_E4M3 && candidate.kvDtype == "float16";
+            if ((!same && !convert) || candidate.length <= 0 || candidate.length % fastllm::GetPageLen()) {
+                ++incompatible; continue;
+            }
+            const std::string prefixKey = Prefix(ctx,candidate.length)+candidate.provenance;
+            if (candidate.key != DiskPrefixCache::Digest(prefixKey)) { ++mismatched; continue; }
+            if (policy == "auto") {
+                std::lock_guard<std::mutex> lock(mutex);
+                double estimate = convert ? convertedReadMsPerToken : nativeReadMsPerToken;
+                if (estimate <= 0 || !std::isfinite(estimate)) {
+                    // Otherwise auto can never obtain its first read sample.
+                    // Bound calibration to one <=8192-token restore per encoding.
+                    bool &attempted = convert ? convertedCalibrationAttempted : nativeCalibrationAttempted;
+                    if (attempted || candidate.length > 8192) { ++skipped; ++deferred; continue; }
+                    attempted = true;
+                    printf("[Prefix SSD] auto calibration: tokens=%d source_dtype=%s.\n",
+                           candidate.length,candidate.kvDtype.c_str()); fflush(stdout);
+                } else if (prefillMsPerToken <= 0 || estimate*1.15 >= prefillMsPerToken) {
+                    ++skipped; ++deferred; continue;
+                }
+            }
+            if (Import(ctx,candidate)) { loaded = true; break; }
+            ++failed;
+        }
+        if (!loaded) {
+            const char *reason = failed ? "restore_failed" : deferred ? "auto_cost_policy" :
+                memoryLength > 0 ? "memory_prefix_available" : mismatched ? "prefix_mismatch" :
+                incompatible ? "no_compatible_encoding_or_boundary" : "no_checkpoint";
+            printf("[Prefix SSD] lookup: result=%s reason=%s memory_tokens=%d candidates=%zu prefix_mismatch=%d incompatible=%d deferred=%d failed=%d.\n",
+                   memoryLength > 0 ? "not_needed" : "miss",reason,memoryLength,candidates.size(),
+                   mismatched,incompatible,deferred,failed);
+            fflush(stdout);
+        }
+    } catch (const std::exception &e) {
+        ++skipped; std::fprintf(stderr,"[Prefix SSD] lookup miss: %s.\n",e.what());
+    }
+}
+
+bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::Checkpoint &candidate) {
+    const int oldDevice = FastllmCudaGetDevice();
+    const int length = candidate.length;
+    const bool convert = candidate.kvDtype == "float16" && model->kvCacheDataType == DataType::FP8_E4M3;
+    std::map<std::tuple<int,int,int>,std::shared_ptr<Pages>> pools;
+    const auto started = Clock::now();
+    try {
+        auto reader = store->BeginRead();
+        auto state = reader.Load(candidate.key,candidate.identity);
+        Check(state["prefix"].string_value() == Prefix(ctx,length) &&
+            state["layout"].dump() == RuntimeLayout().dump(),"ssd_checkpoint_identity");
+        auto snapshot = std::make_shared<Qwen35LinearPrefixSnapshot>();
+        snapshot->cachedLen = length; snapshot->tokens.assign(ctx->allTokens.begin(),ctx->allTokens.begin()+length);
+        snapshot->layers.resize(model->block_cnt);
+        Check(state["linear_bytes"].number_value() > 0 && state["linear_bytes"].number_value() <= HostLimit,
+              "ssd_linear_pack_size");
+        std::vector<char> packed((size_t)state["linear_bytes"].number_value());
+        Check((double)packed.size() == state["linear_bytes"].number_value(),"ssd_linear_pack_size");
+        reader.ReadBytes(state["linear_chunks"],packed.size(),[&](size_t offset,const char *p,size_t n) {
+            memcpy(packed.data()+offset,p,n);
+        });
+        size_t stateBytes = 0;
+        for (auto &entry : state["linear"].array_items()) {
+            int layer = entry["layer"].int_value();
+            Check(layer >= 0 && layer < model->block_cnt && Qwen35LayerIsLinearAttention(model,layer) &&
+                !snapshot->layers[layer].linear,"ssd_linear_layer");
+            auto &out = snapshot->layers[layer]; out.linear = true;
+            LoadLinear(packed,entry["first"],layer,0,out.first); LoadLinear(packed,entry["second"],layer,1,out.second);
+            for (auto *v : {&out.first,&out.second}) {
+                if (v->multiDevice) for (auto &item : v->locals) stateBytes += item.second.GetBytes();
+                else stateBytes += v->single.GetBytes();
+            }
+            Check(stateBytes <= HostLimit,"ssd_state_budget");
+        }
+        for (int layer = 0; layer < model->block_cnt; ++layer)
+            Check(snapshot->layers[layer].linear == Qwen35LayerIsLinearAttention(model,layer),"ssd_incomplete_linear");
+        std::vector<char>().swap(packed);
+        std::vector<char> speculativePacked;
+        const auto &speculative = state["speculative"];
+        Check(speculative.is_object() && state["speculative_bytes"].is_number() &&
+                  state["speculative_bytes"].number_value() >= 0 &&
+                  state["speculative_bytes"].number_value() <= HostLimit,
+              "ssd_speculative_pack_size");
+        const size_t speculativeBytes = (size_t)state["speculative_bytes"].number_value();
+        Check((double)speculativeBytes == state["speculative_bytes"].number_value(),
+              "ssd_speculative_pack_size");
+        speculativePacked.resize(speculativeBytes);
+        if (speculativeBytes > 0) {
+            reader.ReadBytes(state["speculative_chunks"], speculativeBytes,
+                [&](size_t offset,const char *p,size_t n) {
+                    memcpy(speculativePacked.data()+offset,p,n);
+                });
+        }
+        LoadSpeculative(speculative, speculativePacked, ctx, length, *snapshot);
+        std::vector<char>().swap(speculativePacked);
+        std::vector<std::vector<std::pair<int,PagedCacheManager*>>> attentionRefs(
+            (size_t)model->block_cnt * 2);
+        for (int layer = 0; layer < model->block_cnt; ++layer) {
+            if (Qwen35LayerIsLinearAttention(model,layer)) continue;
+            auto keyRefs = model->GetPagedKVCacheManagers(layer,true);
+            auto valueRefs = model->GetPagedKVCacheManagers(layer,false);
+            Check(!keyRefs.empty() && keyRefs.size() == valueRefs.size(),
+                  "ssd_missing_pool_pair");
+            for (size_t index = 0; index < keyRefs.size(); ++index)
+                Check(keyRefs[index].first == valueRefs[index].first &&
+                          keyRefs[index].second != nullptr &&
+                          valueRefs[index].second != nullptr,
+                      "ssd_missing_pool_rank");
+            attentionRefs[(size_t)layer * 2] = std::move(keyRefs);
+            attentionRefs[(size_t)layer * 2 + 1] = std::move(valueRefs);
+            for (int side = 0; side < 2; ++side) {
+                for (auto ref : attentionRefs[(size_t)layer * 2 + side]) {
+                    auto pool = ref.second;
+                    Check(length % pool->pageLen == 0,"ssd_checkpoint_page_boundary");
+                    int pages = length / pool->pageLen;
+                    int suffixPages = ((int)ctx->allTokens.size() - length + 16 + pool->pageLen-1) / pool->pageLen;
+                    { std::lock_guard<std::mutex> lock(pool->pageIndexLocker);
+                      Check(pool->FreePageCount() >= pages + suffixPages,"ssd_gpu_capacity"); }
+                    auto lease = std::make_shared<Pages>(); lease->pool = pool; lease->rank = ref.first;
+                    lease->layer = layer; lease->side = side;
+                    lease->pageBytes = (size_t)pool->pageLen*pool->dims[2]*pool->dims[3]*pool->unitSize;
+                    if (layer >= 0 && layer < (int)model->threadTpAttentionKVHeadSchemes.size()) {
+                        auto scheme = model->threadTpAttentionKVHeadSchemes[layer].find(ref.first);
+                        if (scheme != model->threadTpAttentionKVHeadSchemes[layer].end())
+                            lease->ranges = scheme->second;
+                    }
+                    if (lease->ranges.empty()) lease->ranges.push_back({0, pool->dims[2]});
+                    for (int p = 0; p < pages; ++p) lease->ids.push_back(pool->GetUnusedPageIndex(true));
+                    pools[{layer,side,ref.first}] = std::move(lease);
+                }
+            }
+        }
+        std::map<int, Json::array> bundlesByBegin;
+        for (const auto &bundle : state["kv"].array_items()) {
+            const auto &segments = bundle["segments"].array_items();
+            Check(!segments.empty(), "ssd_empty_bundle");
+            const int begin = segments.front()["begin"].int_value();
+            for (const auto &entry : segments)
+                Check(entry["begin"].int_value() == begin, "ssd_mixed_bundle_range");
+            bundlesByBegin[begin].push_back(bundle);
+        }
+        struct LoadedBundle { Json::array segments; std::vector<char> data; };
+        std::map<std::tuple<int,int,int>,int> coverage;
+        for (const auto &group : bundlesByBegin) {
+            const int begin = group.first;
+            int tokens = -1, dim = -1;
+            DataType sourceType = DataType::FLOAT16;
+            size_t sourceUnit = 0, loadedBytes = 0;
+            std::vector<LoadedBundle> loaded;
+            std::vector<DiskPrefixCache::ReadSession::Request> requests;
+            for (const auto &bundle : group.second) {
+                const size_t bundleBytes = (size_t)bundle["bytes"].number_value();
+                Check(bundleBytes > 0 && bundleBytes <= BufferBytes &&
+                      loadedBytes <= HostLimit - bundleBytes, "ssd_bundle_bytes");
+                LoadedBundle item;
+                item.segments = bundle["segments"].array_items();
+                item.data.resize(bundleBytes);
+                size_t nextOffset = 0;
+                for (const auto &entry : item.segments) {
+                    const int entryTokens = entry["tokens"].int_value();
+                    const int entryHeads = entry["heads"].int_value();
+                    const int entryDim = entry["dim"].int_value();
+                    const DataType entryType = (DataType)entry["dtype"].int_value();
+                    const size_t entryUnit = entryType == DataType::FP8_E4M3 ? 1 : 2;
+                    const size_t entryBytes = (size_t)entryTokens * entryHeads * entryDim * entryUnit;
+                    const size_t entryOffset = (size_t)entry["offset"].number_value();
+                    Check(entry["begin"].int_value() == begin && entryTokens > 0 &&
+                          entryBytes == (size_t)entry["bytes"].number_value() &&
+                          entryOffset == nextOffset && entryBytes <= bundleBytes-entryOffset,
+                          "ssd_bundle_segment");
+                    if (tokens < 0) {
+                        tokens = entryTokens; dim = entryDim;
+                        sourceType = entryType; sourceUnit = entryUnit;
+                    } else {
+                        Check(tokens == entryTokens && dim == entryDim &&
+                              sourceType == entryType && sourceUnit == entryUnit,
+                              "ssd_kv_source_layout");
+                    }
+                    nextOffset += entryBytes;
+                }
+                Check(nextOffset == bundleBytes, "ssd_bundle_coverage");
+                loadedBytes += bundleBytes;
+                const size_t index = loaded.size();
+                loaded.push_back(std::move(item));
+                requests.push_back({bundle["chunks"],bundleBytes,
+                    [&loaded,index](size_t offset,const char *p,size_t n) {
+                        memcpy(loaded[index].data.data()+offset,p,n);
+                    }});
+            }
+            reader.ReadMany(requests);
+            Check(tokens > 0 && begin >= 0 && begin + tokens <= length, "ssd_kv_token_range");
+            for (auto &target : pools) {
+                const auto targetKey = target.first;
+                auto &lease = *target.second;
+                const int layer = std::get<0>(targetKey), side = std::get<1>(targetKey);
+                Check(layer >= 0 && layer < model->block_cnt && side >= 0 && side <= 1 &&
+                      coverage[targetKey] == begin, "ssd_kv_layout");
+                const int targetHeads = lease.pool->dims[2], targetDim = lease.pool->dims[3];
+                const size_t targetUnit = lease.pool->unitSize;
+                Check(targetDim == dim &&
+                      (targetUnit == sourceUnit || (convert && sourceType == DataType::FLOAT16)),
+                      "ssd_kv_dtype");
+                int targetRangeHeads = 0;
+                for (auto range : lease.ranges) {
+                    Check(range.first >= 0 && range.second > range.first &&
+                              range.second <= model->num_key_value_heads,
+                          "ssd_target_range_bounds");
+                    targetRangeHeads += range.second-range.first;
+                }
+                Check(targetRangeHeads == targetHeads, "ssd_target_range_heads");
+                const size_t rowBytes = (size_t)targetDim * sourceUnit;
+                std::vector<char> output((size_t)tokens * targetHeads * rowBytes, 0);
+                std::vector<uint8_t> filled(targetHeads, 0);
+                for (const auto &item : loaded) for (const auto &entry : item.segments) {
+                    if (entry["layer"].int_value() != layer || entry["side"].int_value() != side) continue;
+                    const int entryHeads = entry["heads"].int_value();
+                    const size_t entryOffset = (size_t)entry["offset"].number_value();
+                    std::vector<std::pair<int,int>> sourceRanges;
+                    for (const auto &range : entry["ranges"].array_items()) {
+                        Check(range.is_array() && range.array_items().size() == 2, "ssd_kv_ranges");
+                        sourceRanges.push_back({range[0].int_value(),range[1].int_value()});
+                    }
+                    if (sourceRanges.empty()) sourceRanges.push_back({0,entryHeads});
+                    int sourceRangeHeads = 0;
+                    for (auto range : sourceRanges) sourceRangeHeads += range.second-range.first;
+                    Check(sourceRangeHeads == entryHeads, "ssd_kv_range_heads");
+                    const char *source = item.data.data()+entryOffset;
+                    int sourceHeadBase = 0;
+                    for (auto sourceRange : sourceRanges) {
+                        Check(sourceRange.first >= 0 && sourceRange.second > sourceRange.first &&
+                                  sourceRange.second <= model->num_key_value_heads,
+                              "ssd_kv_range_size");
+                        int targetHeadBase = 0;
+                        for (auto targetRange : lease.ranges) {
+                            const int lo = std::max(sourceRange.first,targetRange.first);
+                            const int hi = std::min(sourceRange.second,targetRange.second);
+                            for (int globalHead = lo; globalHead < hi; ++globalHead) {
+                                const int sourceHead = sourceHeadBase+globalHead-sourceRange.first;
+                                const int targetHead = targetHeadBase+globalHead-targetRange.first;
+                                Check(targetHead >= 0 && targetHead < targetHeads &&
+                                          sourceHead >= 0 && sourceHead < entryHeads,
+                                      "ssd_kv_range_bounds");
+                                for (int token = 0; token < tokens; ++token) {
+                                    char *destination = output.data()+
+                                        ((size_t)token*targetHeads+targetHead)*rowBytes;
+                                    const char *sourceRow = source+
+                                        ((size_t)token*entryHeads+sourceHead)*rowBytes;
+                                    if (filled[targetHead]) {
+                                        // TP schemes may intentionally replicate
+                                        // a KV head.  Redundant copies are safe
+                                        // only when their bytes agree; silently
+                                        // accepting a conflict would restore an
+                                        // order-dependent cache.
+                                        Check(memcmp(destination,sourceRow,rowBytes) == 0,
+                                              "ssd_kv_replicated_conflict");
+                                    } else {
+                                        memcpy(destination,sourceRow,rowBytes);
+                                    }
+                                }
+                                filled[targetHead] = 1;
+                            }
+                            targetHeadBase += targetRange.second-targetRange.first;
+                        }
+                        sourceHeadBase += sourceRange.second-sourceRange.first;
+                    }
+                }
+                Check(std::all_of(filled.begin(),filled.end(),[](uint8_t v){return v != 0;}),
+                      "ssd_kv_missing_range");
+                FastllmCudaSetDevice(lease.rank);
+                if (convert) {
+                    Data source(DataType::FLOAT16,std::vector<int>{targetHeads,tokens,targetDim});
+                    source.Allocate();
+                    for (int token = 0; token < tokens; ++token) for (int head = 0; head < targetHeads; ++head)
+                        memcpy(source.cpuData+((size_t)head*tokens+token)*rowBytes,
+                               output.data()+((size_t)token*targetHeads+head)*rowBytes,rowBytes);
+                    source.ToDevice(DataDevice::CUDA,{lease.rank},true);
+                    Check(FastllmCudaPagedCacheCopyMultiPage((uint8_t*)lease.pool->cudaData,
+                        lease.ids.data()+begin/lease.pool->pageLen,
+                        (begin%lease.pool->pageLen+tokens+lease.pool->pageLen-1)/lease.pool->pageLen,
+                        begin%lease.pool->pageLen,
+                        lease.pool->pageLen,targetHeads,targetDim,lease.pool->dataType,
+                        (uint8_t*)source.cudaData,source.dataType,tokens),"ssd_kv_convert");
+                    FastllmCudaSyncCurrentThreadStream();
+                } else {
+                    const size_t tokenBytes = targetHeads*targetDim*targetUnit;
+                    for (int copied = 0; copied < tokens;) {
+                        const int page = (begin+copied)/lease.pool->pageLen;
+                        const int within = (begin+copied)%lease.pool->pageLen;
+                        const int count = std::min(tokens-copied,lease.pool->pageLen-within);
+                        FastllmCudaCopyFromHostToDevice(
+                            (char*)lease.pool->cudaData+(size_t)lease.ids[page]*lease.pageBytes+within*tokenBytes,
+                            output.data()+(size_t)copied*tokenBytes,count*tokenBytes);
+                        copied += count;
+                    }
+                }
+                coverage[targetKey] += tokens;
+            }
+        }
+        for (auto &entry : pools) Check(coverage[entry.first] == length,"ssd_incomplete_kv");
+        std::string provenance = candidate.provenance;
+        if (convert) provenance = DiskPrefixCache::Digest("fp16-to-fp8-v1:"+candidate.identity+candidate.key+provenance);
+        if (!provenance.empty()) {
+            std::lock_guard<std::mutex> lock(mutex);
+            provenanceSources[provenance] = convert ? Json(Json::object{{"checkpoint",candidate.key},
+                {"identity",candidate.identity},{"source_dtype",candidate.kvDtype},
+                {"target_dtype",Dtype(model->kvCacheDataType)},{"conversion_version",1},
+                {"parent_provenance",candidate.provenance}}) : state["source"];
+        }
+        SetProvenance(ctx,provenance);
+        if (!ctx->prefixCachePageKeys.empty()) snapshot->mediaPageKeys.assign(ctx->prefixCachePageKeys.begin(),
+            ctx->prefixCachePageKeys.begin()+length/fastllm::GetPageLen());
+        // Publish only verified complete data. No active request tensor has
+        // changed; both schedulers now use their existing restore protocol.
+        { std::lock_guard<std::mutex> lock(Qwen35LinearPrefixSnapshotsMutex());
+          snapshot->timestamp = ++Qwen35LinearPrefixSnapshotTimestamp();
+          auto &items = Qwen35LinearPrefixSnapshots()[model]; items.push_back(snapshot);
+          while ((int)items.size() > Qwen35LinearPrefixSnapshotMaxRecords()) items.erase(items.begin()); }
+        for (auto &entry : pools) entry.second->pool->Record(snapshot->tokens,entry.second->ids,ctx->PrefixCachePageKeys());
+        ctx->intParams["ssd_loaded_len"] = length;
+        ctx->intParams["ssd_source_fp16"] = candidate.kvDtype == "float16";
+        // 0925 适配撤回（2026-09-26）：直接接管 ctx->cacheLen 会让回调/打印正确，但绕过模型侧
+        // 采纳流程（currentTokens 裁剪、分页缓存接管）导致 Aborted。恢复长度必须由模型侧
+        // tryRestorePrefixCache 正常认下来，故此处不再接管。
+        reads += reader.ReadBytesCount();
+        const double elapsedMs = std::chrono::duration<double,std::milli>(Clock::now()-started).count();
+        { std::lock_guard<std::mutex> lock(mutex);
+          double &rate = convert ? convertedReadMsPerToken : nativeReadMsPerToken;
+          rate = rate > 0 ? 0.8*rate + 0.2*elapsedMs/length : elapsedMs/length; }
+        SaveCost();
+        const double loadedMs = std::chrono::duration<double,std::milli>(Clock::now()-started).count();
+        printf("[Prefix SSD] loaded: tokens=%d source_dtype=%s target_dtype=%s ms=%.3f read_bytes=%llu tok_s=%.0f.\n",length,
+            candidate.kvDtype.c_str(),Dtype(model->kvCacheDataType).c_str(),loadedMs,
+            (unsigned long long)reader.ReadBytesCount(),loadedMs > 0 ? length*1000.0/loadedMs : 0.0); fflush(stdout);
+        FastllmCudaSetDevice(oldDevice);
+        return true;
+    } catch (const std::exception &e) {
+        SetProvenance(ctx,""); ++skipped;
+        std::fprintf(stderr,"[Prefix SSD] restore miss: tokens=%d reason=%s.\n",length,e.what());
+        FastllmCudaSetDevice(oldDevice);
+        return false;
+    }
+}
+
+#else
+class Qwen35PersistentCache {
+public:
+    const std::string &EncoderIdentity() const { static const std::string empty; return empty; }
+    void Initialize() {}
+    static std::shared_ptr<Qwen35PersistentCache> Create(Qwen3_5Model*) { return {}; }
+    void Created(ResponseContext*) {}
+    void Replanned(ResponseContext*) {}
+    void Removed(ResponseContext*) {}
+    void Stop() {}
+    void ObservePrefill(int,double) {}
+    bool Wait(int) { return true; }
+    std::string Stats() const { return "{}"; }
+    void Prepare(ResponseContext*) {}
+    size_t LoadImage(const std::string&,size_t,std::vector<float>&) { return 0; }
+    void SaveImage(const std::string&,const float*,size_t) {}
+    void Restored(ResponseContext*) {}
+    void Capture(ResponseContext*,const std::shared_ptr<Qwen35LinearPrefixSnapshot>&) {}
+};
+#endif
+
+void Qwen3_5Model::InitializePersistentPrefixCache() {
+    if (persistentPrefixCache) persistentPrefixCache->Initialize();
+}
+void Qwen3_5Model::PreparePersistentPrefixCache(ResponseContext *context) {
+    if (persistentPrefixCache) persistentPrefixCache->Prepare(context);
+}
+void Qwen3_5Model::OnPersistentPrefixRestored(ResponseContext *context) {
+    if (persistentPrefixCache) persistentPrefixCache->Restored(context);
+}
+bool Qwen3_5Model::WaitPersistentPrefixCache(int timeoutMs) {
+    return !persistentPrefixCache || persistentPrefixCache->Wait(timeoutMs);
+}
+std::string Qwen3_5Model::PersistentPrefixCacheStatistics() const {
+    return persistentPrefixCache ? persistentPrefixCache->Stats() : "{}";
+}
+void Qwen3_5Model::ObservePersistentPrefill(int tokens, double milliseconds) {
+    if (persistentPrefixCache) persistentPrefixCache->ObservePrefill(tokens,milliseconds);
+}

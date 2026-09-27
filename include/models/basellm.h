@@ -42,6 +42,10 @@ namespace fastllm {
         std::map <std::string, std::vector <Data*> > multimodalInput;
         std::vector<MultimodalPrefixSpan> multimodalPrefixSpans;
         std::vector<std::string> prefixCachePageKeys;
+        // ---- SSD 持久前缀缓存所需字段（移植自源仓库 basellm.h:47-52）----
+        std::vector<int> prefixCachePositionIds;
+        std::vector<std::string> prefixCacheBasePageKeys;
+        std::string prefixCacheProvenance;
         bool CanUsePagedPrefixCache() const {
             return multimodalInput.empty() || !prefixCachePageKeys.empty();
         }
@@ -459,6 +463,13 @@ namespace fastllm {
         virtual bool TryRecordPagedPrefixCacheExtra(ResponseContext *context);
         virtual int QueryPagedPrefixCacheExtra(ResponseContext *context, int maxCachedLen) const;
         virtual bool RestorePagedPrefixCacheExtra(ResponseContext *context, int cachedLen) const;
+
+        // ---- SSD 持久前缀缓存虚接口（移植自源仓库；默认空实现，由 Qwen3.5 覆写）----
+        virtual void InitializePersistentPrefixCache() {}
+        virtual void PreparePersistentPrefixCache(ResponseContext *context) {}
+        virtual void OnPersistentPrefixRestored(ResponseContext *context) {}
+        virtual bool WaitPersistentPrefixCache(int timeoutMs) { return true; }
+        virtual std::string PersistentPrefixCacheStatistics() const { return "{}"; }
 
         virtual void PrepareToolCallConstraint(ResponseContext *context, GenerationConfig &generationConfig);
 
