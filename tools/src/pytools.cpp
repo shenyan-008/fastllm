@@ -4,6 +4,9 @@
 
 #include "model.h"
 #include "devices/disk/diskdevice.h"
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+#include "utils/disk_prefix_cache.h"
+#endif
 
 #include <cstring>
 #include <csignal>
@@ -886,6 +889,44 @@ extern "C" {
     DLL_EXPORT void abort_response_llm_model(int modelId, int handleId) {
         auto model = models.GetModel(modelId);
         model->AbortResponse(handleId);
+    }
+
+    DLL_EXPORT int set_persistent_prefix_manifest(const char *manifest) {
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+        try {
+            if (manifest == nullptr) {
+                fastllm::DiskPrefixCache::SetStartupManifest("");
+                return 1;
+            }
+            const size_t bytes = strnlen(manifest, fastllm::DiskPrefixCache::MaxMetadataBytes + 1);
+            if (bytes > fastllm::DiskPrefixCache::MaxMetadataBytes) return 0;
+            std::string error, value(manifest, bytes);
+            auto parsed = json11::Json::parse(value, error);
+            if (!error.empty() || !parsed.is_object()) return 0;
+            fastllm::DiskPrefixCache::SetStartupManifest(value);
+            return 1;
+        } catch (...) { return 0; }
+#else
+        return manifest == nullptr ? 1 : 0;
+#endif
+    }
+
+    DLL_EXPORT int get_persistent_prefix_cache_version() {
+#if defined(FASTLLM_DISK_PREFIX_CACHE) && defined(USE_CUDA)
+        return 3;
+#else
+        return 0;
+#endif
+    }
+
+    DLL_EXPORT bool wait_persistent_prefix_cache(int modelId, int timeoutMs) {
+        return models.GetModel(modelId)->WaitPersistentPrefixCache(timeoutMs);
+    }
+
+    DLL_EXPORT const char *get_persistent_prefix_cache_statistics(int modelId) {
+        static thread_local std::string result;
+        result = models.GetModel(modelId)->PersistentPrefixCacheStatistics();
+        return result.c_str();
     }
 
     DLL_EXPORT char *fetch_response_str_llm_model(int modelId, int handleId) {
