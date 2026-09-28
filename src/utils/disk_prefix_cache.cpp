@@ -1496,6 +1496,9 @@ bool DiskPrefixCache::WriteSession::Commit(const std::string &key,const Json &va
     const std::string family=value["family_identity"].is_null()?owner->family:value["family_identity"].string_value();
     Check((kind=="prefix" || kind=="encoder") && IsDigest(family),"invalid_checkpoint_metadata");
     if (owner->v4Mode) {
+        // §17.1「raw tokens 不落盘」+ 引用合法性：v3 路径靠 CollectRefs 做这两件事，
+        // v4 分支同样必须做，否则会把原始 token 数组或非法 blob 引用写进对象。
+        { Refs validated; CollectRefs(value,validated); }
         const std::string stateText=MetadataText(value);
         const std::string stateHash=Digest(stateText);
         const std::string descriptor=Json(Json::object{{"family",family},{"kind",kind},

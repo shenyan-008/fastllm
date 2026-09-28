@@ -480,6 +480,35 @@ static void rebuildRejectsCorruptPayload(const fs::path &root) {
     CHECK(objects.size() == 1 && objects[0] == good.bytes);
 }
 
+
+// §17.1：raw tokens 不得落盘；非法 blob 引用必须被拒（v4 与 v3 同规则）
+static void v4RejectsInvalidState(const fs::path &root) {
+    using Cache = DiskPrefixCache;
+    const std::string identity = Cache::Digest("v4-state-identity");
+    Cache cache(root.string(), identity, 1ull << 30, identity, Cache::DefaultContainerBytes, 4, true);
+    auto commit = [&](const Cache::Json &state) {
+        auto writer = cache.BeginWrite(4096);
+        writer.StoreBytes(64, [](size_t, char *out, size_t count) { memset(out, 'x', count); });
+        bool threw = false;
+        try { writer.Commit(Cache::Digest("state-key"), state); }
+        catch (const std::exception &) { threw = true; }
+        return threw;
+    };
+    // 原始 token 数组必须被拒
+    CHECK(commit(Cache::Json::object{{"kind", "prefix"}, {"length", double(64)},
+                                     {"prefix", Cache::Digest("p")}, {"tokens", Cache::Json::array{1, 2, 3}}}));
+    CHECK(commit(Cache::Json::object{{"kind", "prefix"}, {"length", double(64)},
+                                     {"prefix", Cache::Digest("p")},
+                                     {"input_ids", Cache::Json::array{4, 5}}}));
+    // 非法 blob 摘要必须被拒
+    CHECK(commit(Cache::Json::object{{"kind", "prefix"}, {"length", double(64)},
+                                     {"prefix", Cache::Digest("p")},
+                                     {"linear", Cache::Json::object{{"sha256", "not-a-digest"}, {"bytes", double(8)}}}}));
+    // 合法状态可以提交
+    CHECK(!commit(Cache::Json::object{{"kind", "prefix"}, {"length", double(64)},
+                                      {"prefix", Cache::Digest("p")}}));
+}
+
 int main() {
     const fs::path tmp = TempRoot();
     std::cout << "v4 store test root: " << tmp << "\n";
@@ -493,6 +522,7 @@ int main() {
         catalogActorSerializes(tmp / "actor");
         journalTimingCounters(tmp / "journal-timing");
         rebuildRejectsCorruptPayload(tmp / "rebuild-corrupt");
+        v4RejectsInvalidState(tmp / "v4-state");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;
