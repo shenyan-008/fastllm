@@ -2,8 +2,15 @@
 
 #include <openssl/evp.h>
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <set>
 
@@ -354,6 +361,297 @@ bool DecodeManifestNode(const char *data, size_t size, uint64_t depth,
     out = std::move(node);
     return true;
 }
+
+namespace {
+
+uint64_t AlignTo8(uint64_t value) { return (value + 7) / 8 * 8; }
+
+void PutBytes(std::vector<char> &out, const std::string &value) {
+    out.insert(out.end(), value.begin(), value.end());
+}
+void PutU32To(std::vector<char> &out, uint32_t value) {
+    for (int i = 0; i < 4; ++i) out.push_back(char(value >> (i * 8)));
+}
+void PutU64To(std::vector<char> &out, uint64_t value) {
+    for (int i = 0; i < 8; ++i) out.push_back(char(value >> (i * 8)));
+}
+
+// OBJECT_BATCH digests bind only the object table; every other record is small
+// and is digested in full. Append and scan must agree exactly.
+std::string RecordDigestFor(uint32_t type, const char *payload, size_t size) {
+    if (type == kRecordObjectBatch) {
+        if (size < 16) return "";
+        const uint32_t count = GetU32(payload);
+        const uint64_t tableBytes = 16ull + uint64_t(count) * 88ull;
+        if (tableBytes > size) return "";
+        return DomainDigest("batch", payload, size_t(tableBytes));
+    }
+    return DomainDigest(RecordDomain(type), payload, size);
+}
+
+bool DecodeKeyValue(const char *data, size_t size, size_t &cursor, std::string &out,
+                    uint32_t maximum, std::string &error) {
+    if (cursor + 4 > size) return Fail(error, "v4_record_short");
+    const uint32_t length = GetU32(data + cursor);
+    cursor += 4;
+    if (length == 0 || length > maximum) return Fail(error, "v4_record_length");
+    if (cursor + length > size) return Fail(error, "v4_record_short");
+    out.assign(data + cursor, length);
+    cursor += length;
+    return true;
+}
+
+} // namespace
+
+const char *RecordDomain(uint32_t type) {
+    switch (type) {
+        case kRecordObjectBatch: return "batch";
+        case kRecordManifestPrepare: return "prepare";
+        case kRecordManifestCommit: return "commit";
+        case kRecordErase: return "erase";
+        case kRecordMetadata: return "metadata";
+        default: return "unknown";
+    }
+}
+
+std::vector<char> EncodeObjectBatchPayload(const std::vector<ObjectEntry> &entries,
+                                           const std::string &payload) {
+    const std::vector<char> table = EncodeObjectTable(entries, payload.size());
+    std::vector<char> out = table;
+    out.resize(size_t(AlignTo8(table.size())), 0);
+    PutBytes(out, payload);
+    return out;
+}
+
+bool DecodeObjectBatchPayload(const char *data, size_t size,
+                              std::vector<ObjectEntry> &entries, std::string &payload,
+                              std::string &error) {
+    entries.clear();
+    payload.clear();
+    uint64_t region = 0;
+    if (!DecodeObjectTable(data, size, entries, region, error)) return false;
+    const uint64_t tableBytes = 16ull + uint64_t(entries.size()) * 88ull;
+    const uint64_t regionStart = AlignTo8(tableBytes);
+    if (regionStart > size || region > size - regionStart) {
+        return Fail(error, "v4_batch_payload_bounds");
+    }
+    // The declared region must be exactly the bytes present: a trailing gap
+    // would let a later reader attribute unknown bytes to an object.
+    if (regionStart + region != size) return Fail(error, "v4_batch_payload_size");
+    payload.assign(data + regionStart, size_t(region));
+    return true;
+}
+
+std::vector<char> EncodePrepare(const PrepareRecord &record) {
+    std::vector<char> out;
+    PutU64To(out, record.sequence);
+    PutU32To(out, uint32_t(record.key.size()));
+    PutBytes(out, record.key);
+    PutBytes(out, record.identity);
+    PutBytes(out, record.rootHash);
+    PutU64To(out, record.firstBatch);
+    PutU64To(out, record.lastBatch);
+    return out;
+}
+
+bool DecodePrepare(const char *data, size_t size, PrepareRecord &out, std::string &error) {
+    if (data == nullptr || size < 8 + 4 + 64 + 64 + 8 + 8) return Fail(error, "v4_record_short");
+    size_t cursor = 0;
+    PrepareRecord record;
+    record.sequence = GetU64(data + cursor);
+    cursor += 8;
+    if (!DecodeKeyValue(data, size, cursor, record.key, kMaxKeyBytes, error)) return false;
+    if (cursor + 128 > size) return Fail(error, "v4_record_short");
+    record.identity.assign(data + cursor, 64);
+    record.rootHash.assign(data + cursor + 64, 64);
+    cursor += 128;
+    if (!IsDigest(record.identity) || !IsDigest(record.rootHash)) {
+        return Fail(error, "v4_record_digest");
+    }
+    record.firstBatch = GetU64(data + cursor);
+    record.lastBatch = GetU64(data + cursor + 8);
+    cursor += 16;
+    if (cursor != size) return Fail(error, "v4_record_size");
+    out = std::move(record);
+    return true;
+}
+
+std::vector<char> EncodeCommit(const CommitRecord &record) {
+    std::vector<char> out;
+    PutU64To(out, record.sequence);
+    PutU64To(out, record.prepareOffset);
+    PutU64To(out, record.prepareBytes);
+    PutBytes(out, record.prepareDigest);
+    PutBytes(out, record.rootHash);
+    return out;
+}
+
+bool DecodeCommit(const char *data, size_t size, CommitRecord &out, std::string &error) {
+    if (data == nullptr || size != 8 + 8 + 8 + 64 + 64) return Fail(error, "v4_record_size");
+    CommitRecord record;
+    record.sequence = GetU64(data);
+    record.prepareOffset = GetU64(data + 8);
+    record.prepareBytes = GetU64(data + 16);
+    record.prepareDigest.assign(data + 24, 64);
+    record.rootHash.assign(data + 88, 64);
+    if (record.prepareBytes == 0 || record.prepareBytes > kMaxPackedPayloadBytes) {
+        return Fail(error, "v4_record_bounds");
+    }
+    if (!IsDigest(record.prepareDigest) || !IsDigest(record.rootHash)) {
+        return Fail(error, "v4_record_digest");
+    }
+    out = std::move(record);
+    return true;
+}
+
+std::vector<char> EncodeErase(const EraseRecord &record) {
+    std::vector<char> out;
+    PutU64To(out, record.sequence);
+    PutU32To(out, uint32_t(record.key.size()));
+    PutBytes(out, record.key);
+    PutBytes(out, record.identity);
+    return out;
+}
+
+bool DecodeErase(const char *data, size_t size, EraseRecord &out, std::string &error) {
+    if (data == nullptr || size < 8 + 4 + 64) return Fail(error, "v4_record_short");
+    size_t cursor = 0;
+    EraseRecord record;
+    record.sequence = GetU64(data + cursor);
+    cursor += 8;
+    if (!DecodeKeyValue(data, size, cursor, record.key, kMaxKeyBytes, error)) return false;
+    if (cursor + 64 != size) return Fail(error, "v4_record_size");
+    record.identity.assign(data + cursor, 64);
+    if (!IsDigest(record.identity)) return Fail(error, "v4_record_digest");
+    out = std::move(record);
+    return true;
+}
+
+std::vector<char> EncodeMetadata(const MetadataRecord &record) {
+    std::vector<char> out;
+    PutU64To(out, record.sequence);
+    PutU32To(out, uint32_t(record.key.size()));
+    PutBytes(out, record.key);
+    PutU32To(out, uint32_t(record.value.size()));
+    PutBytes(out, record.value);
+    return out;
+}
+
+bool DecodeMetadata(const char *data, size_t size, MetadataRecord &out, std::string &error) {
+    if (data == nullptr || size < 8 + 4 + 4) return Fail(error, "v4_record_short");
+    size_t cursor = 0;
+    MetadataRecord record;
+    record.sequence = GetU64(data + cursor);
+    cursor += 8;
+    if (!DecodeKeyValue(data, size, cursor, record.key, kMaxKeyBytes, error)) return false;
+    if (!DecodeKeyValue(data, size, cursor, record.value, kMaxMetadataValueBytes, error)) {
+        return false;
+    }
+    if (cursor != size) return Fail(error, "v4_record_size");
+    out = std::move(record);
+    return true;
+}
+
+LogClassification ScanControlLog(const char *data, size_t size,
+                                 std::vector<ScannedRecord> &out, std::string &error) {
+    out.clear();
+    error.clear();
+    uint64_t previous = 0;
+    bool hasPrevious = false;
+    size_t cursor = 0;
+    while (cursor < size) {
+        const size_t remaining = size - cursor;
+        if (remaining < kRecordHeaderBytes) return LogClassification::UncommittedTail;
+        RecordHeader header;
+        std::string decodeError;
+        if (!DecodeRecordHeader(data + cursor, remaining, header, decodeError)) {
+            if (decodeError == "v4_record_header_short") return LogClassification::UncommittedTail;
+            if (decodeError == "v4_record_magic") {
+                // A zero-filled tail is a preallocated/short-written region, not
+                // corruption; anything else is ambiguous and fails closed.
+                bool allZero = true;
+                for (size_t i = cursor; i < size && allZero; ++i) allZero = data[i] == 0;
+                if (allZero) return LogClassification::UncommittedTail;
+            }
+            error = decodeError;
+            return LogClassification::CorruptControl;
+        }
+        if (header.physicalBytes > remaining) return LogClassification::UncommittedTail;
+        const std::string digest =
+            RecordDigestFor(header.type, data + cursor + kRecordHeaderBytes, size_t(header.payloadBytes));
+        if (digest.empty() || digest != header.digest) {
+            error = "v4_control_record_digest";
+            return LogClassification::CorruptControl;
+        }
+        if (hasPrevious && header.sequence <= previous) {
+            error = "v4_control_sequence";
+            return LogClassification::CorruptControl;
+        }
+        previous = header.sequence;
+        hasPrevious = true;
+        ScannedRecord record;
+        record.header = header;
+        record.offset = cursor;
+        out.push_back(std::move(record));
+        cursor += size_t(header.physicalBytes);
+    }
+    return LogClassification::Complete;
+}
+
+bool AppendRecordToFile(const std::string &path, uint32_t type, uint64_t sequence,
+                        const std::string &payload, uint64_t *outOffset, std::string &error) {
+    if (payload.empty() || payload.size() > kMaxPackedPayloadBytes) {
+        return Fail(error, "v4_record_payload_bounds");
+    }
+    RecordHeader header;
+    header.type = type;
+    header.coverageMode = type == kRecordObjectBatch ? kCoverageObjectTableOnly
+                                                     : kCoverageFullRecord;
+    header.sequence = sequence;
+    header.payloadBytes = payload.size();
+    header.physicalBytes = AlignUp(kRecordHeaderBytes + payload.size(), error);
+    if (!error.empty()) return false;
+    header.digest = RecordDigestFor(type, payload.data(), payload.size());
+    if (header.digest.empty()) return Fail(error, "v4_record_digest");
+    const std::vector<char> headerBytes = EncodeRecordHeader(header);
+    std::vector<char> physical(size_t(header.physicalBytes), 0);
+    memcpy(physical.data(), headerBytes.data(), headerBytes.size());
+    memcpy(physical.data() + kRecordHeaderBytes, payload.data(), payload.size());
+
+    const int fd = open(path.c_str(), O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) return Fail(error, "v4_control_open");
+    struct stat info {};
+    if (fstat(fd, &info) != 0) { close(fd); return Fail(error, "v4_control_stat"); }
+    size_t written = 0;
+    while (written < physical.size()) {
+        const ssize_t count = write(fd, physical.data() + written, physical.size() - written);
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return Fail(error, "v4_control_write");
+        }
+        written += size_t(count);
+    }
+    if (fdatasync(fd) != 0) { close(fd); return Fail(error, "v4_control_sync"); }
+    if (outOffset != nullptr) *outOffset = uint64_t(info.st_size);
+    close(fd);
+    return true;
+}
+
+bool ReadWholeFile(const std::string &path, std::string &out, std::string &error) {
+    out.clear();
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) {
+        // A missing control log is an empty log, not an error: a fresh root has
+        // nothing to recover.
+        struct stat info {};
+        if (stat(path.c_str(), &info) != 0 && errno == ENOENT) return true;
+        return Fail(error, "v4_control_read");
+    }
+    out.assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+    return true;
+}
+
 
 } // namespace prefix_v4
 } // namespace fastllm

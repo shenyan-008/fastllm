@@ -132,6 +132,83 @@ bool DecodeManifestNode(const char *data, size_t size, uint64_t depth,
                         bool hasParentRange, uint64_t parentStart, uint64_t parentEnd,
                         ManifestNode &out, std::string &error);
 
+// ---------------------------------------------------------------------------
+// OBJECT_BATCH payload: object table followed by the payload region it
+// describes. `payload` is the concatenation of the objects in offset order.
+std::vector<char> EncodeObjectBatchPayload(const std::vector<ObjectEntry> &entries,
+                                           const std::string &payload);
+bool DecodeObjectBatchPayload(const char *data, size_t size,
+                              std::vector<ObjectEntry> &entries, std::string &payload,
+                              std::string &error);
+
+// ---------------------------------------------------------------------------
+// Control-log records. Each has a fixed canonical layout; every length is
+// validated before allocation, and the record digest covers the full payload
+// with a type-specific domain.
+constexpr uint32_t kMaxKeyBytes = 4096;
+constexpr uint32_t kMaxMetadataValueBytes = 1u << 20;
+
+struct PrepareRecord {
+    uint64_t sequence = 0;
+    std::string key, identity, rootHash;
+    uint64_t firstBatch = 0, lastBatch = 0;   // dependency batch sequence range
+};
+struct CommitRecord {
+    uint64_t sequence = 0;
+    uint64_t prepareOffset = 0, prepareBytes = 0;
+    std::string prepareDigest, rootHash;
+};
+struct EraseRecord {
+    uint64_t sequence = 0;
+    std::string key, identity;
+};
+struct MetadataRecord {
+    uint64_t sequence = 0;
+    std::string key, value;
+};
+
+std::vector<char> EncodePrepare(const PrepareRecord &record);
+bool DecodePrepare(const char *data, size_t size, PrepareRecord &out, std::string &error);
+std::vector<char> EncodeCommit(const CommitRecord &record);
+bool DecodeCommit(const char *data, size_t size, CommitRecord &out, std::string &error);
+std::vector<char> EncodeErase(const EraseRecord &record);
+bool DecodeErase(const char *data, size_t size, EraseRecord &out, std::string &error);
+std::vector<char> EncodeMetadata(const MetadataRecord &record);
+bool DecodeMetadata(const char *data, size_t size, MetadataRecord &out, std::string &error);
+
+// Digest domain used for the record digest of each type.
+const char *RecordDomain(uint32_t type);
+
+// ---------------------------------------------------------------------------
+// Crash classification for a control log (plan §10.4). A record is only
+// published when its bytes are complete, its digest matches and its sequence
+// increases; anything else is either an unfinished tail or a corrupt log.
+enum class LogClassification {
+    Complete,          // every byte accounted for by published records
+    UncommittedTail,   // short/unfinished trailing record: publish nothing from it
+    CorruptControl,    // looks complete but is inconsistent: fail closed
+};
+
+struct ScannedRecord {
+    RecordHeader header;
+    uint64_t offset = 0;   // byte offset of this record in the log
+};
+
+// `out` receives only records that are individually valid and sequence
+// monotonic. The return value is the classification of the whole buffer.
+LogClassification ScanControlLog(const char *data, size_t size,
+                                 std::vector<ScannedRecord> &out, std::string &error);
+
+// Appends one fully formed record (header + payload, physical length aligned)
+// and fdatasyncs before returning. The caller must only publish after this
+// returns true.
+bool AppendRecordToFile(const std::string &path, uint32_t type, uint64_t sequence,
+                        const std::string &payload, uint64_t *outOffset, std::string &error);
+
+// Reads a whole file. Returns false when it cannot be read; an empty file yields
+// an empty buffer and true.
+bool ReadWholeFile(const std::string &path, std::string &out, std::string &error);
+
 } // namespace prefix_v4
 } // namespace fastllm
 #endif
