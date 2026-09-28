@@ -130,6 +130,12 @@ static void unfinishedTailPublishesNothing(const fs::path &root) {
         const std::string partial(64, '\0');
         out.write(partial.data(), partial.size());
     }
+    // 删掉索引（catalog 只是投影）：强制从控制日志重建，
+    // 这样半截记录才会真的走到分类逻辑上。
+    std::error_code ignored;
+    fs::remove(fs::path(root) / "v4" / "catalog.sqlite3", ignored);
+    fs::remove(fs::path(root) / "v4" / "catalog.sqlite3-wal", ignored);
+    fs::remove(fs::path(root) / "v4" / "catalog.sqlite3-shm", ignored);
     auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
     CHECK(store != nullptr);
     if (!store) { std::cerr << "tail open: " << error << "\n"; return; }
@@ -138,6 +144,11 @@ static void unfinishedTailPublishesNothing(const fs::path &root) {
     CHECK(store->Load("tail-key", identity, loaded, error));
     CHECK(loaded.size() == 1 && loaded[0] == committed.bytes);
     CHECK(store->LiveCheckpoints() == 1);
+    // §14：不完整尾部必须被归类成 UNCOMMITTED_TAIL（而不是 valid / corrupt）。
+    const std::string profile = store->Profile();
+    CHECK(profile.find("\"rebuild_uncommitted_tail\": 1") != std::string::npos);
+    CHECK(profile.find("\"rebuild_corrupt_control\": 0") != std::string::npos);
+    CHECK(profile.find("\"rebuild_valid\": 0") != std::string::npos);
     // The trailing garbage is still on disk: nothing silently rewrote it.
     CHECK(ReadAll(log).size() >= before.size() + 64);
 }
@@ -414,6 +425,43 @@ static void journalTimingCounters(const fs::path &root) {
     CHECK(after.writeNs >= before.writeNs);
     CHECK(after.syncNs >= before.syncNs);
     CHECK(after.writeNs + after.syncNs > before.writeNs + before.syncNs);
+    // §14：新日志文件落盘必须对父目录做一次 fsync，否则改名/建文件本身可能丢失。
+    CHECK(after.dirSyncs > before.dirSyncs);
+}
+
+// §14：诊断数据结构化输出，且重建分类计数必须真实反映所见日志状态。
+static void profileDiagnostics(const fs::path &root) {
+    std::string error;
+    {
+        auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        const auto object = MakeObject(std::string(2048, 'p'), 1);
+        uint64_t sequence = 0;
+        CHECK(store->CommitCheckpoint(DiskPrefixCache::Digest("pk"), DiskPrefixCache::Digest("pi"),
+                                      {object}, "{\"state\":\"" + DiskPrefixCache::Digest("ps") + "\"}",
+                                      &sequence, error));
+        const std::string profile = store->Profile();
+        for (const char *field : {"journal_calls", "journal_bytes", "journal_write_ms", "journal_sync_ms",
+                                  "dir_syncs", "object_pack_ms", "catalog_apply_ms", "live_checkpoints"}) {
+            CHECK(profile.find(std::string("\"") + field + "\"") != std::string::npos);
+        }
+        CHECK(profile.find("\"live_checkpoints\": 1") != std::string::npos);
+        // SQLite 的 durability 档位必须是实际查出来的 FULL（2），不能只是注释里写着。
+        CHECK(profile.find("\"sqlite_sync\": \"2\"") != std::string::npos);
+    }
+    // 删掉索引（catalog 只是投影）后再开：强制走一次真实重建，
+    // 必须记成 valid（而不是 tail / corrupt），且仍有 1 个检查点。
+    std::error_code ignored;
+    fs::remove(fs::path(root) / "v4" / "catalog.sqlite3", ignored);
+    fs::remove(fs::path(root) / "v4" / "catalog.sqlite3-wal", ignored);
+    fs::remove(fs::path(root) / "v4" / "catalog.sqlite3-shm", ignored);
+    auto reopened = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(reopened != nullptr);
+    if (!reopened) return;
+    const std::string profile = reopened->Profile();
+    CHECK(profile.find("\"rebuild_valid\": 1") != std::string::npos);
+    CHECK(profile.find("\"rebuild_corrupt_control\": 0") != std::string::npos);
 }
 
 
@@ -783,6 +831,7 @@ int main() {
         catalogActorSerializes(tmp / "actor");
         crossProcessAppendLease(tmp / "root-lease");
         journalTimingCounters(tmp / "journal-timing");
+        profileDiagnostics(tmp / "profile");
         rebuildRejectsCorruptPayload(tmp / "rebuild-corrupt");
         v4RejectsInvalidState(tmp / "v4-state");
         eraseTombstoneCorruptionFailsClosed(tmp / "erase-corrupt");

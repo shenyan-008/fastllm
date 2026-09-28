@@ -2053,6 +2053,9 @@ struct DiskPrefixV4Store::Impl {
     struct PendingObject { std::string hash; uint32_t kind; std::string bytes; };
     std::vector<PendingObject> pendingObjects;
     uint64_t pendingBytes = 0;
+    // §14 计时/计数（只在 actor 线程累加，单调）
+    uint64_t packNs = 0, catalogNs = 0;
+    uint64_t rebuildValid = 0, rebuildTail = 0, rebuildCorrupt = 0, rebuildExcluded = 0;
     // ---- catalog actor（方案 §11.1：每 canonical root 单写者）----
     // 所有会改控制日志/catalog 的操作都在**同一个线程**上执行：sequence 分配、
     // 发布顺序与 SQLite 写因此天然串行，调用方只等待结果，不并发写库。
@@ -2182,7 +2185,10 @@ struct DiskPrefixV4Store::Impl {
             payload += item.bytes;
             entries.push_back(std::move(entry));
         }
+        const auto packStart = std::chrono::steady_clock::now();
         const std::vector<char> record = EncodeObjectBatchPayload(entries, payload);
+        packNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - packStart).count());
         uint64_t offset = 0;
         if (!AppendRecordToFile(logPath.string(), kRecordObjectBatch, ++sequence,
                                 std::string(record.data(), record.size()), &offset, error)) {
@@ -2191,6 +2197,7 @@ struct DiskPrefixV4Store::Impl {
         }
         {
             // §10.3 第 6 条：索引侧写入必须在**一个事务**里应用，不能逐行隐式提交。
+            const auto catalogStart = std::chrono::steady_clock::now();
             Transaction transaction(*database);
             for (const auto &entry : entries) {
                 Statement insert(database->value,
@@ -2202,6 +2209,8 @@ struct DiskPrefixV4Store::Impl {
                 insert.Run();
             }
             transaction.Commit();
+            catalogNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - catalogStart).count());
         }
         pendingObjects.clear();
         pendingBytes = 0;
@@ -2558,7 +2567,12 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
         const LogClassification classification =
             ScanControlLog(text.data(), text.size(), records, error);
         // A corrupt control log must never be "repaired" by publishing a subset.
-        if (classification == LogClassification::CorruptControl) return false;
+        if (classification == LogClassification::CorruptControl) {
+            ++impl->rebuildCorrupt;
+            return false;
+        }
+        if (classification == LogClassification::UncommittedTail) ++impl->rebuildTail;
+        else ++impl->rebuildValid;
         std::map<uint64_t, PrepareRecord> pending;
         std::set<std::string> badObjects;
         uint64_t excludedRoots = 0;
@@ -2698,6 +2712,7 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
         impl->sequence = maximum;
         impl->SetMeta("sequence", std::to_string(impl->sequence));
         impl->SetMeta("initialized", "1");
+        impl->rebuildExcluded += excludedRoots;
         if (excludedRoots) {
             std::fprintf(stderr, "[Prefix SSD] v4 rebuild excluded %llu checkpoint(s) with unverifiable objects.\n",
                          (unsigned long long)excludedRoots);
@@ -2803,6 +2818,29 @@ bool DiskPrefixV4Store::ImportLegacy(const LegacyV3Reader &reader, const std::st
                           {"created",double(0)},{"state",stateHash}}).dump();
     uint64_t sequence = 0;
     return CommitCheckpoint(key, identity, imported, metadata, &sequence, error);
+}
+
+std::string DiskPrefixV4Store::Profile() const {
+    const auto journal = prefix_v4::JournalStatsSnapshot();
+    // 计数用整数、耗时才用浮点：json11 的 double 会打成 12 位小数，不适合当计数看。
+    return Json(Json::object{
+        {"journal_calls", (long long)journal.calls},
+        {"journal_bytes", (long long)journal.bytes},
+        {"journal_write_ms", double(journal.writeNs) / 1e6},
+        {"journal_sync_ms", double(journal.syncNs) / 1e6},
+        {"dir_syncs", (long long)journal.dirSyncs},
+        {"dir_sync_ms", double(journal.dirSyncNs) / 1e6},
+        {"object_pack_ms", double(impl->packNs) / 1e6},
+        {"catalog_apply_ms", double(impl->catalogNs) / 1e6},
+        {"rebuild_valid", (long long)impl->rebuildValid},
+        {"rebuild_uncommitted_tail", (long long)impl->rebuildTail},
+        {"rebuild_corrupt_control", (long long)impl->rebuildCorrupt},
+        {"rebuild_excluded_roots", (long long)impl->rebuildExcluded},
+        // SQLite 实际生效的 durability 档位（PRAGMA synchronous，2=FULL）。
+        {"sqlite_sync", impl->database ? impl->database->ScalarText("PRAGMA synchronous") : ""},
+        {"live_checkpoints", (long long)LiveCheckpoints()},
+        {"live_bytes", (long long)LiveBytes()},
+    }).dump();
 }
 
 std::vector<DiskPrefixV4Store::CheckpointRow> DiskPrefixV4Store::Checkpoints() const {

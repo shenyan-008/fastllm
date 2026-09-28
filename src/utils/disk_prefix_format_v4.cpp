@@ -651,6 +651,7 @@ LogClassification ScanControlLog(const char *data, size_t size,
 
 namespace {
 std::atomic<uint64_t> g_journalCalls{0}, g_journalBytes{0}, g_journalWriteNs{0}, g_journalSyncNs{0};
+std::atomic<uint64_t> g_journalDirSyncs{0}, g_journalDirSyncNs{0};
 uint64_t JournalNowNs() {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -663,6 +664,8 @@ JournalStats JournalStatsSnapshot() {
     stats.bytes = g_journalBytes.load();
     stats.writeNs = g_journalWriteNs.load();
     stats.syncNs = g_journalSyncNs.load();
+    stats.dirSyncs = g_journalDirSyncs.load();
+    stats.dirSyncNs = g_journalDirSyncNs.load();
     return stats;
 }
 
@@ -724,9 +727,12 @@ bool AppendRecordToFile(const std::string &path, uint32_t type, uint64_t sequenc
     g_journalWriteNs.fetch_add(writeEnd - writeStart, std::memory_order_relaxed);
     g_journalSyncNs.fetch_add(JournalNowNs() - writeEnd, std::memory_order_relaxed);
     // 首次创建控制日志时同步父目录，保证目录项也持久。
-    if (!existed && !SyncParentDirectory(path)) {
-        close(fd);
-        return Fail(error, "v4_control_dir_sync");
+    if (!existed) {
+        const uint64_t dirStart = JournalNowNs();
+        const bool synced = SyncParentDirectory(path);
+        g_journalDirSyncs.fetch_add(1, std::memory_order_relaxed);
+        g_journalDirSyncNs.fetch_add(JournalNowNs() - dirStart, std::memory_order_relaxed);
+        if (!synced) { close(fd); return Fail(error, "v4_control_dir_sync"); }
     }
     if (outOffset != nullptr) *outOffset = uint64_t(info.st_size);
     close(fd);

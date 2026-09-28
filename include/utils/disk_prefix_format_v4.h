@@ -263,6 +263,7 @@ bool ReadWholeFile(const std::string &path, std::string &out, std::string &error
 // §14 计时：控制日志追加路径的写入与同步分开计量（单调累计，供诊断差分）。
 struct JournalStats {
     uint64_t calls = 0, bytes = 0, writeNs = 0, syncNs = 0;
+    uint64_t dirSyncs = 0, dirSyncNs = 0;   // §14：目录同步单独计量
 };
 JournalStats JournalStatsSnapshot();
 

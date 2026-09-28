@@ -176,6 +176,9 @@ public:
     bool Compact(std::string &error);
     uint64_t LiveCheckpoints() const;
     uint64_t LiveBytes() const;
+    // §14：结构化诊断（JSON 文本）——控制日志写入/同步、目录同步、打包与索引事务
+    // 耗时，以及重建分类计数。只读计数，不影响任何写入路径。
+    std::string Profile() const;
 
     // Checkpoint descriptor projection. `metadata` is the canonical JSON the
     // caller supplied (kind/length/family/dtype/provenance/prefix/created/state);
