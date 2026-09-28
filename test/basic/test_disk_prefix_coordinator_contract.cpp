@@ -281,6 +281,56 @@ static void dedupProtocol() {
     CHECK(registry->DurableCount() == 0);
 }
 
+
+// §17.1 调度与资源：交错压力后所有计数必须归零，且槽位不超限、不双重释放
+static void resourceCountersReturnToZero() {
+    auto coordinator = CreateCoordinator(kBaseWindowBytes);
+    auto slots = CreatePinnedSlotPool(kPinnedSlots, kSlotBytes);
+    auto pool = CreateHashPackPool(size_t(8) << 20);
+    CHECK(coordinator && slots && pool);
+    if (!coordinator || !slots || !pool) return;
+    for (int round = 0; round < 20; ++round) {
+        std::vector<TicketId> tickets;
+        std::vector<int> held;
+        for (int i = 0; i < kPinnedSlots; ++i) {
+            const TicketId ticket{1, uint64_t(round) * kPinnedSlots + i};
+            TicketId admitted;
+            const auto admission = coordinator->TryAdmit(
+                ticket, "k" + std::to_string(round) + ":" + std::to_string(i), 1 << 20, admitted);
+            CHECK(admission == Admission::Accepted);
+            tickets.push_back(admitted);
+            const int slot = slots->Acquire();
+            CHECK(slot >= 0);
+            held.push_back(slot);
+            CHECK(pool->Submit(admitted, std::string(size_t(1000 + i), 'x')));
+        }
+        // 槽位占满时不得再给（不提前复用）
+        CHECK(slots->Acquire() == -1);
+        // 哈希结果必须按提交顺序取回
+        for (size_t i = 0; i < tickets.size(); ++i) {
+            TicketId ticket;
+            std::string digest;
+            CHECK(pool->TakeOrdered(ticket, digest, 5000));
+            CHECK(ticket == tickets[i]);
+            CHECK(digest.size() == 64);
+        }
+        // 归还：槽位 + 协调器信用
+        for (int slot : held) slots->Release(slot);
+        for (const auto &ticket : tickets) coordinator->Complete(ticket, Terminal::Committed);
+        CHECK(slots->InUse() == 0);
+        CHECK(coordinator->HostCreditsInUse() == 0);
+        CHECK(pool->InFlight() == 0 && pool->InFlightBytes() == 0);
+    }
+    // 全部归零，且 drain 报 clean
+    CHECK(slots->InUse() == 0);
+    CHECK(coordinator->HostCreditsInUse() == 0);
+    std::string detail;
+    CHECK(coordinator->Drain(2000, detail));
+    CHECK(detail == "clean");
+    pool->Stop();
+    coordinator->Stop();
+}
+
 int main() {
     try {
         orderingRules();
@@ -290,6 +340,7 @@ int main() {
         realCoordinator();
         hashPoolAndPinnedSlots();
         dedupProtocol();
+        resourceCountersReturnToZero();
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;
