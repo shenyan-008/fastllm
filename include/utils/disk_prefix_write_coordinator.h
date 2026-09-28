@@ -129,6 +129,8 @@ public:
     // 作业结束（成功或失败）后必须调用：释放该 ticket 的预算与槽位并落到终态。
     // 释放与"发布顺序"无关——失败同样要释放，不能遗留 pin/信用（§7.2）。
     virtual void Complete(const TicketId &ticket, Terminal state) = 0;
+    // 当前未归还的 host 信用；drain 必须等到它为 0（§13 第 4 条）。
+    virtual uint64_t HostCreditsInUse() const = 0;
 };
 
 // Host-budget ledger shared by capture, hash and commit. A release without a

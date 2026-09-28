@@ -693,9 +693,24 @@ public:
         SaveCost();
     }
     bool Wait(int timeoutMs) {
+        // §13 第 4 条：drain 必须等到队列、GPU lease、host 信用全部归零；
+        // 第 6 条：超时显式失败并保留证据，不无限等、不打印成功。
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(std::max(0,timeoutMs));
         std::unique_lock<std::mutex> lock(mutex);
-        bool complete = changed.wait_for(lock,std::chrono::milliseconds(std::max(0,timeoutMs)),[&] { return queue.empty() && !working; });
-        lock.unlock(); SaveCost(); return complete;
+        for (;;) {
+            uint64_t pinned = 0;
+            for (const auto &entry : pinnedGpuBytes) if (entry.second > 0) pinned += (uint64_t)entry.second;
+            const uint64_t credits = coordinator ? coordinator->HostCreditsInUse() : 0;
+            if (queue.empty() && !working && credits == 0 && pinned == 0) {
+                lock.unlock(); SaveCost(); return true;
+            }
+            if (changed.wait_until(lock,deadline) == std::cv_status::timeout) {
+                std::fprintf(stderr,"[Prefix SSD] drain timeout: queued=%zu working=%d host_credits=%llu pinned_gpu_bytes=%llu.\n",
+                             queue.size(),(int)working,(unsigned long long)credits,(unsigned long long)pinned);
+                lock.unlock(); SaveCost(); return false;
+            }
+        }
     }
     std::string Stats() const {
         Json capacity;

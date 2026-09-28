@@ -144,6 +144,8 @@ public:
                     : state == Terminal::Cancelled ? TicketState::CANCELLED : TicketState::FAILED;
     }
 
+    uint64_t HostCreditsInUse() const override { return ledger_.InUse(); }
+
     void Stop() {
         {
             std::lock_guard<std::mutex> lock(mutex_);

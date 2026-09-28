@@ -47,6 +47,7 @@ public:
     }
     void Stop() override { stopping = true; }
     void Complete(const TicketId &, Terminal) override {}
+    uint64_t HostCreditsInUse() const override { return ledger.InUse(); }
     class Ledger : public BudgetLedger {
     public:
         bool Acquire(uint64_t bytes) override {
