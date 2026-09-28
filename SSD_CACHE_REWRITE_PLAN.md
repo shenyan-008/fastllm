@@ -1,9 +1,9 @@
 # FastLLM SSD 缓存写入核心重写：调研结论与执行规格
 
-版本：1.0（2026-09-28，交付校订版）  
+版本：2.0（2026-09-28，外部项目深度调研与自审修订版）
 状态：方案已形成；重写尚未实施，不能据此宣布产品修复完成。  
 范围：写入调度、提交索引及它们必需的恢复/兼容适配。保留模型状态语义和旧格式读取。  
-授权：用户批准本文件落盘、追加项目根 EXPERIENCE.md、提交方案文档。本批准不等于批准实施重写或批准删除/迁移缓存。  
+授权：用户已批准本次方案更新、自审记录追加与文档提交。本批准不等于批准实施重写、编译、启动服务或删除/迁移缓存。
 项目根：/mnt/nvme/LLM/0925；代码仓库：项目根/fastllm。本文中的仓库路径均相对于 fastllm，另有说明的除外。
 
 ## 0. 接手者先读：决策和不可越过的边界
@@ -28,7 +28,7 @@
 - 原先独立审计和三场景重启命中的要求；
 - 旧格式读取算法和旧目录数据。允许增加只读适配，不能直接调用会修改旧目录的旧构造函数。
 
-**生产实施前有两项决策门：第 7 节的极端过载策略、第 12 节的旧根目录挂载范围。未拍板的策略不得由执行 AI 自选。** 其余内部实现选择在本文明确给出。
+**生产实施前有两项决策门：D1-overload（第 7 节的极端过载策略）、D2-legacy（第 12 节的旧根目录挂载范围）。§6.1 的 D2-stream 是 KV 循环流水线，三者不是同一件事。未拍板的策略不得由执行 AI 自选。** 其余内部实现选择在本文明确给出。
 
 本文件不承诺无限负载下同时“固定内存、请求零等待、缓存零损失”；这三项在持续生产速度大于消费速度时不可兼得。
 
@@ -74,7 +74,7 @@ afc8f653b2e14f7f4c6cf1e6dc42b4bea36499703e1cebf1607986485823c4c9。
 
 ## 2. 调研方法、数据与不能混用的口径
 
-调研范围：当前关键调用链、S1/b797/D3 日志和 manifest、恢复单测、构建/实际加载路径、本地固定版本 vLLM/FlexKV/LMCache 源码、SQLite 内存最小复现。没有对外部项目做本机吞吐竞跑，没有宣称读过这些项目所有代码。
+调研范围：当前关键调用链、S1/b797/D3 日志和 manifest、恢复单测、构建/实际加载路径、本地固定版本 vLLM/FlexKV/LMCache 源码、SQLite 内存最小复现，以及固定提交的 vLLM/SGLang/Mooncake/CacheLib/RocksDB/TensorStore/TensorRT-LLM 官方源码与设计文档。没有对外部项目做本机吞吐竞跑，没有宣称读过这些项目所有代码；只把 §4 列出的具体路径作为证据。
 
 ### 2.1 原始 S1 成本分解怎么理解
 
@@ -169,28 +169,34 @@ code=6 是 SQLITE_LOCKED，不是 SQLITE_BUSY(code=5)。当前 Scan 的活动 ev
 
 ## 4. 外部项目参考及适用限制
 
-固定本地参考版本：
+本次自审固定了源码版本；版本号是研究证据边界，不表示这些项目的最新主干，也不把它们的吞吐数字移植成 FastLLM 结果：
 
-- vLLM checkout：ddd6fbca148a867aad1fcab7ec72f582b9977db4。
-- FlexKV SSD extraction 上游：738ddc141a198b4e20de6c5d1f0128e387f7fdb2。
-- LMCache native FS 上游：1a4b40b1d79b0e76244f127f96ee0982f8bd270f。
+| 项目 | 固定提交 | 精读证据 | 采用到 FastLLM 的原则 | 明确不能照搬 |
+|---|---|---|---|---|
+| vLLM | `ddd6fbca148a867aad1fcab7ec72f582b9977db4` | `vllm/v1/kv_offload/tiering/fs/io.py:99–140`；`thread_pool.py:25–151`；Mooncake `scheduler.py:450–643` | 临时文件只在完成后替换；读写队列独立；精确 pin 的 block 只有所有 rank 完成才释放；boundary/SSM 状态单独保活 | `os.replace` 不是 fsync；vLLM 的请求/块粒度不等于 FastLLM 的中间 2048 checkpoint |
+| SGLang HiCache | `090439bf8f9a73ba999faac2a1179c6714adac58` | `docs/docs/advanced_features/hicache_design.mdx:67–153`；`python/sglang/srt/mem_cache/hicache_storage.py:170–343,475–556,624–719`；`storage/file/lru_file_evictor.py:12–18,165–240` | 分层命中、页面批量/传输重叠；写入先 reserve，成功 commit，失败 abort；额外状态池取最小可用前缀；写回策略显式区分 | file backend 是 raw bytes key/value，没有 FastLLM 的记录提交或断电证明；`write_through` 不等于 durable |
+| Mooncake Store | `f8b50d5f1a2fa4d33d029ed1e82188de70b137f0` | `docs/source/design/store/ssd-offload.md:61–93,136–151,169–240,244–295`；`mooncake-store/include/file_storage.h:23–45` | 后台心跳驱动 offload；驱逐分 Prepare/通知/Finalize 两阶段；读中 inflight guard；O_DIRECT/io_uring 只解决 I/O 组织；重启 ScanMeta 重注册 | 文档明确本地删除/通知窗口仍需跨节点协调；OffsetAllocator 后端重启不恢复旧对象；不把 SSD offload 当断电数据库 |
+| CacheLib Navy | `af7d15b07e2e5131c8c1da026e792b21639afcae` | `website/docs/Cache_Library_Architecture_Guide/Navy_Overview.md:7–18,26–84`；`allocator/nvmcache/InFlightPuts.h:35–175` | 明确 admission、最大并发/内存准入、同 key 单飞和可重试状态；用 owner token 控制生命周期 | Navy 文档明确为缓存牺牲 durability，不能作为本方案的持久性证明 |
+| RocksDB | `4052fccde9d9533fa9c57749b63ba3cda2c9b134` | `docs/components/write_flow/03_wal.md:5–10,55–95,109–137` | WAL 先于内存状态；固定块/CRC/片段顺序；恢复识别截断和缺失；把 fsync 模式写进语义 | 不引入 RocksDB；其 WAL/LSM 成本和 FastLLM 对象格式不同 |
+| TensorStore OCDBT | `12be18d1395a59387ddf855a9f4a5b00d8dc8b7f` | `kvstore/ocdbt/format/manifest.h:22–76,118–147`；`non_distributed/read_version.cc:45–60`；`non_distributed/btree_writer_commit_operation.cc:286–320` | 不可变 version tree + manifest 根；读者按代数读取；更新节点后再写新 manifest；保留有限历史版本用于恢复 | 不能直接复用其 B+tree 编码或对象 API；本方案的 KV bundle、linear/spec/media 语义不同 |
+| TensorRT-LLM KV manager | `0c58480ca680f2946bb94315af3517c9c7000bca` | `cpp/.../storage/core.cpp:41–63,89–118,254–260`；`lifeCycleRegistry.cpp:30–64` | slot 复用前等待 CUDA event；把 attention 与 SSM 生命周期区分；资源析构检查未完成 event/occupied slot | 该组件是设备内页管理，不是 SSD 记录/恢复实现 |
 
-这些是已读的本地版本，不声称是上游最新版本，不借用其他机器吞吐作为本机收益。
+保留的本地参考仍包括 FlexKV `738ddc141a198b4e20de6c5d1f0128e387f7fdb2`、LMCache FS `1a4b40b1d79b0e76244f127f96ee0982f8bd270f`：前者用于短 I/O/EINTR/gather，后者用于临时结果和可见对象分离；LMCache FS 的 `write/close/rename` 路径未证明 fsync，原子 rename 不能单独代表断电持久。
 
-| 参考 | 已读内容及位置（项目根相对路径） | 借鉴 | 不能推导 |
-|---|---|---|---|
-| vLLM/FlexKV | vllm/vllm/distributed/kv_transfer/kv_connector/v1/flexkv_connector.py:115–168、238–253 | request_finished/get_finished、保存前保留 block、完成通知后释放 | 它的请求结束后 offload 不等于 FastLLM 中间 2048 检查点 |
-| vLLM/LMCache | vllm/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_connector.py:147–222、329–344 | layer-wise 生命周期、异步开始与完成边界 | wait_for_save 明确会等待，不能宣传所有路径都零等待 |
-| vLLM tiering | vllm/vllm/v1/kv_offload/tiering/backpressure.py:9–103 | 压力、丢弃统计和恢复策略显式化 | 存在 DropStorePolicy；不符合用户零丢点目标，不能照搬默认值 |
-| LMCache FS | fastllm/third_party/lmcache_fs/fs/connector.cpp:165–213 | 临时结果与可见对象分离 | 该路径 write/close/rename 未见 fsync；原子 rename 不能单独证明断电持久性 |
-| FlexKV transfer | fastllm/third_party/flexkv_ssd/transfer.h；SOURCE.md | 短 I/O、EINTR、残余 iovec、安全 gather/scatter | 本地是 buffered POSIX，不是 GDS、io_uring 或 O_DIRECT |
+固定版本的官方入口（接手 AI 可直接打开对应 commit）：
 
-上游地址：
-- https://github.com/vllm-project/vllm
-- https://github.com/taco-project/FlexKV
-- https://github.com/LMCache/LMCache
+- [vLLM](https://github.com/vllm-project/vllm/tree/ddd6fbca148a867aad1fcab7ec72f582b9977db4)、[SGLang](https://github.com/sgl-project/sglang/tree/090439bf8f9a73ba999faac2a1179c6714adac58)、[Mooncake](https://github.com/kvcache-ai/Mooncake/tree/f8b50d5f1a2fa4d33d029ed1e82188de70b137f0)。
+- [CacheLib](https://github.com/facebook/CacheLib/tree/af7d15b07e2e5131c8c1da026e792b21639afcae)、[RocksDB](https://github.com/facebook/rocksdb/tree/4052fccde9d9533fa9c57749b63ba3cda2c9b134)、[TensorStore](https://github.com/google/tensorstore/tree/12be18d1395a59387ddf855a9f4a5b00d8dc8b7f)、[TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM/tree/0c58480ca680f2946bb94315af3517c9c7000bca)。
 
-没有直接替换成 LMCache/FlexKV 的原因：本任务还要保存 linear recurrent state、DFlash、媒体 span 和 durable checkpoint；已读 connector 没有提供可直接替换这些 FastLLM 状态语义的证明。也不引入 Redis、远端服务或新运行依赖。
+这批参考共同支持三个边界：**数据拥有权必须覆盖异步 DMA/哈希/提交全生命周期；容量不足必须有显式准入结果；可见发布必须与物理写完、恢复记录和索引投影分开。** 它们没有提供“U.2 带宽高所以软件不会丢点”的证据，反而都把队列、owner、准入、重试、eviction 或恢复单独处理。本方案不直接替换成 LMCache/FlexKV/Mooncake，因为 FastLLM 还必须保持 linear recurrent state、DFlash、媒体 span、模型 identity 和 v3 旧读语义；也不引入 Redis、远端服务或新的运行依赖。
+
+### 4.1 深度调研后的方案修正
+
+1. **异步完成不等于 durable。** vLLM FS 的 `os.replace` 只建立文件名可见性；Mooncake 的 `NotifyOffloadSuccess` 是 master 元数据发布；SGLang `set()` 的 `commit` 是本地 reservation 完成。FastLLM 只有在数据容器、控制日志及需要持久化的索引均完成同步后才可产生 `DURABLE`，并在日志中记录同步模式。
+2. **pin 的终点必须是实际读者不再使用。** vLLM Mooncake 为每个 store job 引用准确 block，所有 rank 完成后才释放；TensorRT-LLM 在 CUDA event ready 前不复用 slot。FastLLM 的 GPU page lease 到 D2H event 完成才释放，host buffer 到哈希和提交引用消失才回收；linear/spec/SSM 不可套用普通 KV 的“增量可推导”假设。
+3. **单 actor 只能串行控制面。** 数据 D2H、对象 SHA256 和已验证对象写入保持并行；CommitActor 只串行同一 canonical root 的发布与 SQLite DML。必须记录 actor queue/critical wall；若控制面达到瓶颈，先按 root 分片并保持每 root 单写者，不能无证据增加 writer 破坏顺序。
+4. **journal 与 SQLite 不能互相冒充。** v4 控制日志是恢复发布顺序的权威；SQLite 是可重建的查询投影。SQL WAL/FULL 只能证明索引页的同步，不能证明大对象已写好；对象/控制日志同步失败时不得 ack。这样避免把 payload 再复制进 SQL，也让 `RebuildIndex` 有确定来源。
+5. **容量策略必须是产品契约。** CacheLib Navy 的拒绝、SGLang 的 best-effort/wait/timeout、vLLM 的 DropStorePolicy 都承认有限预算下的取舍。FastLLM 目标负载继续要求 0 skipped；无限过载下仍必须在 D1 门选择“漏点并显式报告”或“延迟准入保证完整”，执行 AI不能自行替换。
 
 ## 5. 推荐边界与实现基线
 
@@ -264,7 +270,19 @@ DrainResult Drain(Deadline deadline);      // 仅 shutdown/管理接口可等待
 
 不能把任意用户传入的 hash 直接当“已验证对象”。HashedChunk 由内部工厂构造，hash 对应拥有且不可变的 payload；先等 hash future 完成，再移动/归还 buffer。normal、strict、recovery 的校验路径统一使用同一布局解析器。
 
-## 7. 调度、背压与所有权（实施前决策门 D1）
+### 6.1 D2-stream 的实际流水线（必须按序消费）
+
+每个 checkpoint 使用固定数量 `K` 的 host/pinned slot（初始建议 `K=4`，不是每个 rank 各分配一组）：
+
+1. Capture 只登记 `TicketId`、不可变布局描述和 producer CUDA event；后台 copy stage 按 event 完成顺序取得 slot，执行 D2H。event 未完成时既不能读 GPU page，也不能释放 page lease。
+2. slot 进入 `HOST_READY` 后转移给 HashPackPool。每个任务有独立 EVP/SHA256 context；哈希线程不能读模型状态、不能写 catalog，也不能复用仍在异步读取的 slot。
+3. 哈希完成后，按同一 ticket 的 `sequence` 放入有界完成队列。CommitActor 只接受序列上已经具备的 `HashedChunk`，可把多个已 ready 的小 checkpoint 合并为一次控制面提交，但不能越过缺失的前序 checkpoint。
+4. CommitActor 写对象/manifest、执行同步和索引事务后发布 `DURABLE`/`INDEXED`，再释放对象 buffer 和对应 host credit。若对象已存在且 hash/length/type 一致，只释放新 payload，不伪造新的对象写入。
+5. `K`、哈希线程数、完成队列和 record staging 都由同一个 HostLimit 账本预约；任一环节满时 `TryAdmit` 返回明确的 `CapacityUnavailable`，不能在请求线程等待，也不能无限增长队列。
+
+D2-stream 可能减少的是 D2H、对象哈希与下一份 checkpoint 的准备之间的空闲时间；它不会改变 SHA256 的总计算量，也不会自动解决 CommitActor/同步阶段的瓶颈。验证必须同时报告 hash CPU sum、hash critical wall、copy wall、actor queue、host peak 和逐 ticket 终态。
+
+## 7. 调度、背压与所有权（实施前决策门 D1-overload）
 
 ### 7.1 请求侧流程
 
@@ -407,6 +425,19 @@ magic、format/record type、flags、header length、payload length、physical l
 - SQL 提交后 ack 丢失：按 key+root 幂等返回已有提交；
 - 写/同步 EIO 不冒充内容损坏，不自动删除原文件。
 
+### 10.4 RebuildIndex 的撕裂记录判定
+
+`RebuildIndex` 不以“文件存在”或“最后一条 SQL 行存在”作为发布证据，而按以下顺序扫描 v4 容器和控制日志：
+
+1. 先检查记录起点对齐、magic、format/type、header length、payload/physical length 的无符号溢出和文件边界；长度不可信时停止读取该记录，不能先按声明长度分配内存。
+2. 完整记录再验证 header CRC、记录覆盖范围、对象表的 offset/length/type/hash；逐对象 SHA256 在 rebuild 中强制执行，不受线上 strict 开关影响。对象表摘要正确但 payload 缺失或 hash 不符，整条 prepare/commit 不可发布。
+3. 控制记录必须满足 `PREPARE → COMMIT` 配对、prepare digest/root hash/identity/sequence 一致、sequence 单调且没有未知 critical flag。只有完整且同步过的 COMMIT 才能成为 live root；孤立 OBJECT_BATCH、未提交 PREPARE 和无引用对象进入待 GC 集合。
+4. 文件尾部若是明确的短写/未完成记录，扫描到最后一个有效边界后将其分类为 `UNCOMMITTED_TAIL`，不把它的对象或 root 发布；若尾部看似完整但 CRC/digest/sequence 不一致，分类为 `CORRUPT_CONTROL` 并 fail closed，不能静默跳过。ERASE/tombstone 无法判定时同样 fail closed，防止已删除 root 复活。
+5. 先在新临时 catalog 中重建 objects/edges/roots，再关闭所有 cursor/statement、同步临时 catalog 和父目录，最后原子替换 catalog。只读挂载或原始旧目录恢复不得就地截断、删除或覆盖；需要清理未提交尾部时另走已授权的维护动作。
+6. 若 COMMIT 已同步但 catalog 缺行，rebuild 从控制日志重新应用，重复应用按 `(identity,key,root_hash,sequence)` 幂等；若对象同步失败、控制日志损坏或 root 图覆盖不完整，结果是 `RECOVERY_REQUIRED`，不是 `COMMITTED`。
+
+这套判定把“物理字节完整”“控制意图完整”“索引可查”三件事分开，直接覆盖掉电发生在对象写、目录同步、COMMIT 同步、SQLite 事务和 ack 之间的每个窗口。
+
 ## 11. 提交索引、锁和 GC
 
 ### 11.1 Actor 与数据库
@@ -417,6 +448,10 @@ magic、format/record type、flags、header length、payload length、physical l
 - 重放 event 先按有界批读到内存，关闭 SELECT cursor，再执行 Apply。不能持 cursor 改 schema。
 - 禁止先序列化 state 又立即从盘 ReadChunks/ParseState 构造同一个在线提交；使用已验证 typed PreparedCheckpoint。Recovery 独立解析日志，不能借用在线内存证明。
 - catalog 只是投影这一点现系统已具备；重写的收益来自增量图、连接复用、生命周期和日志/索引事务边界明确化。
+
+`journal/control log` 与 SQLite 的边界必须写死：journal 保存对象/manifest 的发布顺序和 durable watermark，是 `RebuildIndex` 的权威输入；SQLite 只保存查询用的 objects/edges/roots 投影，不复制 payload。`COMMIT` 在数据容器、控制日志和需要 durable 的目录同步完成后才允许进入恢复可见集合；SQLite 事务失败时保留 durable journal，下一次 rebuild 幂等补齐投影。SQLite `WAL`、`synchronous=FULL/NORMAL` 和 `checkpoint` 模式要作为配置和 profile 输出，不能把“事务返回成功”统一叫 durable。
+
+CommitActor 的单写者约束只保护同一 canonical root 的 sequence、预算和发布顺序；它不是把所有 180 MiB 数据串成一个临界区。对象写入/哈希在 actor 外完成，actor 只验证引用并追加已准备对象和小型控制记录。若 actor queue 或 `catalog_apply_ms` 成为新的持续瓶颈，先按 root 分片并保持每 root 单 actor，禁止直接多 writer 共享同一 SQLite/append log。
 
 ### 11.2 多进程与锁序
 
@@ -453,7 +488,7 @@ prepared statements/参数绑定或初始化好的 temp staging 均可；不构�
 - 不能复用当前临时 refs 表补丁绕过真实对象位置边界校验。
 - 每次 flush 遍历全目录计算 PhysicalBytes 的成本要从热路径移到计账/启动核对；异常时真实占用超过预算必须报告，不能把账面值当真实值。
 
-## 12. 旧读路径兼容（决策门 D2）
+## 12. 旧读路径兼容（实施前决策门 D2-legacy）
 
 默认提案：新工作根目录写 v4；需要命中的旧 v3 根以显式 legacy_roots 只读挂载。哪些旧根需要挂载由用户给定，不能扫描整个磁盘自动接入。
 
@@ -466,6 +501,9 @@ prepared statements/参数绑定或初始化好的 temp staging 均可；不构�
 - v3 parent → v4 分支：后台按需读取并验证旧 refs，在 v4 内落成独立对象/树再提交；不产生指向可被外部 GC 删除的裸旧 offset。旧目录仍不修改。
 - 旧程序不能读取 v4，但应拒绝/忽略未知新目录而不污染它；回退使用旧程序+旧目录。
 - storage format 版本与模型 state ABI/数学 identity 分离。当前 persistent_prefix.identity_keys 主要依赖 target/state_abi/dtype；“只要库 hash 变旧缓存就必 miss”的旧说明不准确，必须比较实际 identity manifest。
+- 旧 v3 目录不会被“原地升级”：v4 writer 只写新 root/v4，legacy reader 只读旧 root/v3；需要迁移时从旧目录逐对象验 hash 后在**新的** v4 目录重新提交。迁移中断只留下 v4 未引用对象，不能改变 v3 命中结果。
+- v3 的 packed-log-1/2、catalog schema、容器 magic 和旧程序回退路径都保留；v4 新 magic/format/identity 不得复用 v3 行让旧程序误读。若当前缓存目录只提供 v3 而未显式加入 `legacy_roots`，新服务报告 miss/未挂载来源，不扫描整个磁盘猜测旧目录。
+- 兼容验收至少覆盖“旧程序读 v3”“新程序 legacy_ro 读 v3”“新程序写/读 v4”“v3→新 v4 副本迁移”“新程序读到损坏 v3 时只报错不写回”。任何一项失败都不能把“旧目录仍存在”写成兼容通过。
 
 ## 13. 初始化、Python 接线与关闭
 
@@ -495,13 +533,15 @@ Wait 的“队列为空”不能替代真正完成：计入 active copy/hash/com
 - request ID、sequence、key、累计 tokens、delta tokens、checkpoint interval、backend format；
 - generated/admitted/joined/already_durable/failed/degraded/committed；
 - capture_cpu_ms、capture_background_wait_ms（不得有）、queue_ms、D2H wall、hash CPU sum、hash critical wall；
-- record_hash_bytes/ms、metadata_encode_ms、catalog_apply_ms、sync_ms、commit_wait_ms、service_ms、end_to_end_ms；
+- pinned slot acquire/wait/reuse、host credit acquire/release、page lease release event、owner/waiter 数量；
+- record_hash_bytes/ms、metadata_encode_ms、catalog_apply_ms、journal_append_ms、data_sync_ms、control_sync_ms、dir_sync_ms、sqlite_sync_mode、commit_wait_ms、service_ms、end_to_end_ms；
 - unique useful bytes、physical bytes、record count、DB open count、sync count；
 - current/peak jobs、retained host bytes、pinned GPU bytes/rank、GPU pin retention时间；
-- shutdown admitted/terminal/credit balance、restore 来源及校验模式。
+- shutdown admitted/terminal/credit balance、restore 来源及校验模式、rebuild classification（valid/UNCOMMITTED_TAIL/CORRUPT_CONTROL/RECOVERY_REQUIRED）。
 
 计时口径：
 - service_ms：后台开始处理到 durable/indexed ack，包含内部等待，不能只把若干 CPU 段相加；
+- `DURABLE`：对象/manifest 数据和控制记录完成约定的同步；`INDEXED`：SQLite 投影事务完成；`COMMITTED`：两者都完成并已发 completion。三者不能用一个“write done”日志混淆；
 - end_to_end_ms：从 Capture 接受到 ack，包含排队；
 - hash CPU sum 不当作墙钟；
 - 并发 profile 不使用全局 reset；
@@ -563,6 +603,8 @@ P6：完整结果、资源清零、文档和经验提交。全部前置达成且
 - payload 字节损坏但清单 digest 正确：默认 rebuild 也必须排除相关 checkpoint；
 - payload/header/prepare/commit 各边界截断；
 - 每个 failpoint 退出后恢复；COMMIT synced但SQL未完成可幂等重放；
+- 分别注入 data write、data sync、directory sync、PREPARE、COMMIT、SQLite commit、ack 丢失；逐项检查 `DURABLE`/`INDEXED`/`COMMITTED` 是否符合定义；
+- RebuildIndex 对短尾、CRC 错、digest 错、sequence 回退、未知 critical flag、ERASE 不明和对象表覆盖缺口分别得到 `UNCOMMITTED_TAIL` 或 fail-closed，而不是静默跳过；
 - EIO/ENOSPC 不作为“坏数据可删”的证据；
 - SQLite 损坏/缺失在测试副本重建；
 - ERASE 损坏或不明 header 不得复活已淘汰 root；
@@ -575,9 +617,10 @@ P6：完整结果、资源清零、文档和经验提交。全部前置达成且
 - 同请求先后任务乱序完成，只能有序发布；
 - HostLimit 接近下限仍有完成窗口，无死锁；
 - page lease 每个只释放一次；D2H结束前不能释放，hash结束前不能回收hostbuffer；
+- K 个 pinned slot 循环交错：慢 CUDA event、哈希慢、CommitActor 慢、owner 失败、取消和 waiter join；证明 slot/credit/lease 不提前复用、不双重释放、不无界增长；
 - Capture 调用栈没有持模型锁等后台；
 - 字节预算不下溢，计数归零，dedup表不会无界增长；
-- 高压时按已批准 D1策略返回，不伪造成功；
+- 高压时按已批准 D1-overload 策略返回，不伪造成功；
 - quota、root sharing、FIFO删除parent而子仍有效、压缩与reader并存。
 
 这些故障只作用于新建测试夹具，保留失败夹具。不得在用户旧缓存上制造损坏。所有临时目录由 TMPDIR 指向项目内；不要运行仍把路径写死 /tmp 的旧测试二进制。
@@ -724,7 +767,7 @@ pgrep -x ftllm 没有结果、ss确认8080无监听、nvidia-smi确认10卡无�
 工程工作量估计：单名熟悉项目工程人员约 6–11 人日（实现/集成3–6，故障与兼容2–3，统一实机验收1–2）。这是规划估计，不是AI墙钟时间承诺。外部依赖/环境/未决策略会改变时长。不能以“只需修一个锁”给完整重写几分钟承诺。
 
 退出/拍板点：
-- D1过载策略不一致、D2旧根挂载未知：停在对应接线，不自选；
+- D1-overload 过载策略不一致、D2-legacy 旧根挂载未知：停在对应接线，不自选；
 - 单提交者实测仍达不到目标：先给计时证据，不能直接加更多writer；必要时另提分区方案；
 - v3兼容要求改变、新格式/配额需要迁移：先列影响范围请批准；
 - 故障/恢复测试失败：候选不交付；不以正常读写通过抵消；
@@ -755,7 +798,7 @@ Capture不等后台、旧缓存兼容与完整恢复；不能以局部测试或0
 核对当前HEAD、master、工作区未提交测试、so及Python实际加载路径。
 root DATA_PROTECTION.md/LIMITS.md用户已确认从未建立，不重复追问。
 读root EXPERIENCE.md的ERR；旧“最终通过”和tokens=4096结论见本方案更正。
-明确D1过载策略、D2旧根挂载；未知不能自行默认。
+明确 D1-overload 过载策略、D2-legacy 旧根挂载；未知不能自行默认。
 
 得到实施授权后按P0-P6做隔离核心重写；保留模型数学/旧目录和读语义。
 先CPU故障/TDD，集中收敛实现，再冻结版本跑统一16K/32K矩阵；
@@ -767,12 +810,26 @@ root DATA_PROTECTION.md/LIMITS.md用户已确认从未建立，不重复追问�
 旧/新strict恢复、多模态/DFlash、崩溃重建、资源清零、局限与回退路径。
 ~~~
 
-## 21. 本次方案落盘验收
+## 21. 本次方案落盘与自审验收
 
-本轮授权动作只有：新建/校订本方案、追加项目根 EXPERIENCE.md、提交方案文档。
-没有实施以上重写，没有编译、没有启动模型服务，没有修改产品源码，没有进行250K。
+本轮获批动作是：深度调研、校订本方案、追加项目根 EXPERIENCE.md、提交文档修订。逐项自审结果如下：
 
-调研/计划与产品状态分开：
-- 方案给出了数据证据、未决策略、接口/状态机、预算、格式/恢复、GC、兼容、文件归属、统一验收及回退。
-- 当前产品仍不是最终修复版。
-- “从根本解决”的可检验承诺是上述硬门槛全部通过；文档本身不构成性能/正确性证明。
+| 自审项 | 结果 | 证据/边界 |
+|---|---|---|
+| 写入问题边界 | 通过 | 既有 S1/D1/D3 profile、U.2 O_DIRECT 和 CPU/I/O 数据；方案把计算、调度、提交、准入分开，未把 SSD 带宽当根因 |
+| 5 项成本分解口径 | 通过 | §2.1 明确 StoreBytes 是实测、Append 约值是推算、子项不可与 export 段直接相加；旧“4096 增量达标”已撤销 |
+| 外部项目调研 | 通过（研究范围明确） | §4 固定 vLLM/SGLang/Mooncake/CacheLib/RocksDB/TensorStore/TensorRT-LLM 提交与路径；未做外部项目在本机的吞吐竞跑，不把外部数字当 FastLLM 证据 |
+| D2-stream 可执行性 | 通过（设计级） | §6.1 给出 K slot、CUDA event、hash pool、按序消费、HostLimit 账本和失败释放；实际收益仍须实施后测量 |
+| 撕裂/恢复 | 通过（规格级） | §10.4 给出边界、CRC/digest、PREPARE/COMMIT、短尾、ERASE fail-closed、临时 catalog 原子替换；没有声称代码已通过故障测试 |
+| 旧目录兼容 | 通过（规格级） | §12 锁定 v3 只读、v4 新根、显式 legacy_roots、不可原地升级和副本迁移；D2-legacy 挂载范围仍需用户拍板 |
+| 写放大和 SQLite | 通过（审查级） | §4.1/§11.1 将 journal 设为恢复权威、SQLite 设为可重建投影，明确同步模式和 actor 新瓶颈风险 |
+| 方案可交接 | 通过 | §15–§18 有文件归属、工作包、阶段 Git、CPU/TDD、16K/32K 矩阵、runner 合同、收尾及回退提示词 |
+| 产品是否已修好 | 未通过/未宣称 | 当前没有实施重写、没有编译、没有启动服务、没有重写版 16K/32K 验收，也没有 250K |
+
+以下事项仍是实施前门槛，不能由接手 AI 自行默认：
+
+1. §7 D1-overload：极端持续过载时选择显式漏点、延迟准入保证完整，还是批准额外资源层。
+2. §12 D2-legacy：明确允许挂载哪些旧 v3 根；不允许扫描整个磁盘猜目录。
+3. 取得针对产品重写/构建/服务/验收的单独授权后，按 P0–P6 在隔离 worktree/build/v4 目录执行。
+
+调研/计划与产品状态分开：文档证明的是“下一位 AI 有可执行的设计、证据边界和验收合同”，不是“写盘问题已经修复”。“从根本解决”的唯一出口仍是 §17 全部硬门槛在同一冻结产品上通过，250K 只能在前置门槛全部通过后执行一次。
