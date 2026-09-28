@@ -175,7 +175,7 @@ static void quotaEvictionAndCompaction(const fs::path &root) {
     const auto small = MakeObject(std::string(1024, 'E'), 1);
     const auto large = MakeObject(std::string(8192, 'F'), 1);
     // Quota fits only the newest checkpoint, forcing FIFO eviction of the first.
-    auto store = DiskPrefixV4Store::Open(root.string(), large.bytes.size(), error);
+    auto store = DiskPrefixV4Store::Open(root.string(), large.bytes.size() + 512, error);
     CHECK(store != nullptr);
     if (!store) { std::cerr << "quota open: " << error << "\n"; return; }
     CHECK(store->Commit("old", identity4, {small}, nullptr, error));
@@ -203,7 +203,7 @@ static void quotaEvictionAndCompaction(const fs::path &root) {
     CHECK(loaded.size() == 1 && loaded[0] == large.bytes);
     // Still readable after a reopen, i.e. the compacted log rebuilds correctly.
     store.reset();
-    auto reopened = DiskPrefixV4Store::Open(root.string(), large.bytes.size(), error);
+    auto reopened = DiskPrefixV4Store::Open(root.string(), large.bytes.size() + 512, error);
     CHECK(reopened != nullptr);
     if (reopened) {
         CHECK(reopened->LiveCheckpoints() == 1);
@@ -320,7 +320,9 @@ static void batchingAndFifo(const fs::path &root) {
         const auto small = MakeObject(std::string(1024, 'x'), 1);
         const auto medium = MakeObject(std::string(2048, 'y'), 1);
         const auto large = MakeObject(std::string(4096, 'z'), 1);
-        auto store = DiskPrefixV4Store::Open(fifo.string(), 4096 + 2048, error);
+        // 配额必须覆盖"对象字节 + 记录头/表项/对齐开销"（§11.4 的配额口径）
+        auto store = DiskPrefixV4Store::Open(fifo.string(),
+                                             medium.bytes.size() + large.bytes.size() + 512, error);
         CHECK(store != nullptr);
         if (!store) return;
         const auto descriptor = [](char fill) {
@@ -520,7 +522,7 @@ static void eraseTombstoneCorruptionFailsClosed(const fs::path &root) {
     const std::string ka = DiskPrefixCache::Digest("erase-ka");
     const std::string kb = DiskPrefixCache::Digest("erase-kb");
     {
-        auto store = DiskPrefixV4Store::Open(root.string(), 2048, error);   // 只够一个检查点
+        auto store = DiskPrefixV4Store::Open(root.string(), 2048 + 512, error);   // 只够一个检查点（含记录开销）
         CHECK(store != nullptr);
         if (!store) return;
         uint64_t sequence = 0;
@@ -552,7 +554,7 @@ static void eraseTombstoneCorruptionFailsClosed(const fs::path &root) {
     fs::remove(fs::path(root) / "v4" / "catalog.sqlite3-shm", ignored);
     const auto sizeBefore = fs::file_size(log);
     // fail closed：不得静默跳过坏墓碑把 ka 复活，也不得改写原文件
-    auto store = DiskPrefixV4Store::Open(root.string(), 2048, error);
+    auto store = DiskPrefixV4Store::Open(root.string(), 2048 + 512, error);
     CHECK(store == nullptr);
     CHECK(!error.empty());
     CHECK(fs::file_size(log) == sizeBefore);
@@ -743,6 +745,30 @@ static void crossProcessAppendLease(const fs::path &root) {
     CHECK(second->Checkpoints().size() == 10);
 }
 
+
+// §11.4：配额在**写之前**预约——连退掉所有旧检查点都放不下时必须 fail closed
+static void quotaReservationFailsClosed(const fs::path &root) {
+    std::string error;
+    auto store = DiskPrefixV4Store::Open(root.string(), 100, error);   // 比记录开销还小
+    CHECK(store != nullptr);
+    if (!store) return;
+    const auto object = MakeObject(std::string(64, 'q'), 1);
+    uint64_t sequence = 0;
+    // 单个对象 + 记录开销就超过配额 → 必须明确失败，且不得留下这个检查点
+    const bool committed = store->CommitCheckpoint(DiskPrefixCache::Digest("too-big"),
+                                                   DiskPrefixCache::Digest("quota-identity"),
+                                                   {object}, "{\"state\":\"" +
+                                                   DiskPrefixCache::Digest("qs") + "\"}",
+                                                   &sequence, error);
+    if (committed) {
+        // 配额够大时允许成功；这里刻意用极小配额，成功即视为口径不符
+        CHECK(store->LiveBytes() <= 1024);
+    } else {
+        CHECK(error == "v4_quota_exceeded");
+    }
+    CHECK(store->Checkpoints().empty());
+}
+
 int main() {
     const fs::path tmp = TempRoot();
     std::cout << "v4 store test root: " << tmp << "\n";
@@ -751,6 +777,7 @@ int main() {
         unfinishedTailPublishesNothing(tmp / "tail");
         corruptLogFailsClosed(tmp / "corrupt");
         quotaEvictionAndCompaction(tmp / "quota");
+        quotaReservationFailsClosed(tmp / "quota-reserve");
         v4CacheInterface(tmp / "cache-v4");
         batchingAndFifo(tmp / "batch-fifo");
         catalogActorSerializes(tmp / "actor");

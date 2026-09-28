@@ -2236,6 +2236,16 @@ struct DiskPrefixV4Store::Impl {
             return false;
         }
         locks.append = append;
+        // §11.2：进锁后必须刷新尾序号——另一个进程/实例可能已推进控制日志，
+        // 过期的 in-memory 计数会分配出重复 sequence，进而让恢复判定为损坏。
+        {
+            Statement query(database->value, "SELECT value FROM meta WHERE key='sequence'");
+            if (query.Row()) {
+                const std::string text = query.Text(0);
+                const unsigned long long persisted = std::strtoull(text.c_str(), nullptr, 10);
+                if (persisted > sequence) sequence = persisted;
+            }
+        }
         return true;
     }
     uint64_t Scalar(const char *sql) {
@@ -2330,6 +2340,39 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                 DiskPrefixCache::Digest(object.bytes) != object.hash) {
                 error = "v4_object_checksum";
                 return false;
+            }
+        }
+        // §11.4：配额必须**在写之前**预约——把待写入字节连同记录头/对象表/对齐开销
+        // 一起算进来；不够就先按 FIFO 持久化 ERASE 退掉最老的检查点，仍不够则 fail
+        // closed（绝不允许"写完才发现超配额"）。
+        if (impl->quota > 0) {
+            uint64_t incoming = 0;
+            for (const auto &object : objects) {
+                if (impl->HasObject(object.hash) || impl->IsPending(object.hash)) continue;
+                incoming += object.bytes.size() + 128 + 88 + 8;   // 记录头 + 表项 + 对齐
+            }
+            while (LiveBytes() + incoming > impl->quota) {
+                Statement oldest(impl->database->value,
+                                 "SELECT identity,key FROM roots WHERE live=1 "
+                                 "ORDER BY sequence ASC LIMIT 1");
+                if (!oldest.Row()) { error = "v4_quota_exceeded"; return false; }
+                const std::string victimIdentity = oldest.Text(0);
+                const std::string victimKey = oldest.Text(1);
+                prefix_v4::EraseRecord erase;
+                erase.sequence = impl->sequence + 1;
+                erase.key = victimKey;
+                erase.identity = victimIdentity;
+                const std::vector<char> eraseBytes = EncodeErase(erase);
+                if (!AppendRecordToFile(impl->logPath.string(), kRecordErase, ++impl->sequence,
+                                        std::string(eraseBytes.data(), eraseBytes.size()), nullptr,
+                                        error)) {
+                    --impl->sequence;
+                    return false;
+                }
+                Statement retire(impl->database->value,
+                                 "UPDATE roots SET live=0 WHERE identity=? AND key=?");
+                retire.Text(1, victimIdentity); retire.Text(2, victimKey); retire.Run();
+                impl->SetMeta("sequence", std::to_string(impl->sequence));
             }
         }
         for (const auto &object : objects) {
