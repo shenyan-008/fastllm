@@ -9250,6 +9250,14 @@ namespace fastllm {
         // Linear slot Data objects keep raw PagedCacheManager pointers. Stop
         // model work and destroy all request contexts before deleting pools.
         ShutdownRuntime();
+        // 方案 §13 第 5 条：必须先停掉持久缓存的 worker（及其内部的协调器/
+        // 哈希池），再销毁 CUDA/model。persistentPrefixCache 是 shared_ptr 成员，
+        // 若只靠成员析构，Stop() 会发生在下面 CUDA 拆解**之后**，后台线程可能
+        // 在设备已拆解的情况下仍去访问 CUDA。
+        if (persistentPrefixCache) {
+            persistentPrefixCache->Stop();
+            persistentPrefixCache.reset();
+        }
         mtpCaches.clear();
         mtpPagedCachePools.clear();
         if (threadTpWorkerGroup.HasWorkers()) {
