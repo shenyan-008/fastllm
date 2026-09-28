@@ -82,6 +82,46 @@ static void crashPublication(const fs::path &root,const char *point,bool committ
     save(cache,"after-crash","new complete checkpoint");
     assert(load(cache,"after-crash",23)=="new complete checkpoint");
 }
+// A checksummed table alone cannot prove that every object reached storage.
+// Both formats must exclude a damaged payload when rebuilding the catalog.
+static void manifestRecovery(const fs::path &root,bool legacy) {
+    fs::create_directories(root/"v3");
+    if (legacy) { std::ofstream f(root/"v3/FORMAT"); f<<"fastllm-prefix-v3 packed-log-1\n"; }
+    const std::string payload(MiB,'p');
+    {
+        Cache cache(root.string(),identity,128*MiB,family);
+        save(cache,"bad",payload);
+        save(cache,"good","safe");
+    }
+    const auto c=scalar(root,"SELECT container FROM objects WHERE hash='"+Cache::Digest(payload)+"'");
+    const auto off=scalar(root,"SELECT offset+payload_offset+bytes-1 FROM objects WHERE hash='"+Cache::Digest(payload)+"'");
+    { std::fstream f(container(root,c),std::ios::binary|std::ios::in|std::ios::out); f.seekp(off); f.put('x'); }
+    {
+        Cache cache(root.string(),identity,128*MiB,family);
+        assert(fails([&]{load(cache,"bad",payload.size());}));
+        cache.RebuildIndex();
+        assert(cache.ListCheckpoints().size()==1);
+        assert(load(cache,"good",4)=="safe");
+        assert(fails([&]{load(cache,"bad",payload.size());}));
+    }
+}
+
+static void parallelChunks(const fs::path &root) {
+    const std::string payload(3*Cache::ChunkBytes+123,'h');
+    {
+        Cache cache(root.string(),identity,256*MiB,family);
+        auto writer=cache.BeginWrite(payload.size());
+        // 适配 S1 API：StoreBytes 已经按 ChunkBytes 切分并返回逐个 chunk 描述，
+        // 所以大于 ChunkBytes 的 payload 同样得到 4 个 chunk。
+        auto chunks=writer.StoreBytes(payload.size(),[&](size_t off,char* p,size_t n){memcpy(p,payload.data()+off,n);});
+        assert(chunks.size()==4);
+        writer.Commit(key("parallel"),Json::object{{"kind","prefix"},{"length",32768},{"chunks",chunks}});
+    }
+    Cache cache(root.string(),identity,256*MiB,family);
+    assert(load(cache,"parallel",payload.size())==payload);
+    cache.RebuildIndex();
+    assert(load(cache,"parallel",payload.size())==payload);
+}
 static void crashCompaction(const fs::path &path,const char *point) {
     {
         // Multiple partially live containers force the bounded compaction path
@@ -443,9 +483,13 @@ static int benchmarkStartup(int argc,char **argv) {
 }
 int main(int argc,char **argv) {
     if (argc>1) return benchmarkStartup(argc,argv);
-    char pattern[]="/tmp/fastllm-ssd-v3-test-XXXXXX";
-    char *name=mkdtemp(pattern); assert(name); const fs::path root(name);
+    const char *testTmp=std::getenv("TMPDIR");
+    std::string pattern=((testTmp?fs::path(testTmp):fs::current_path())/"fastllm-ssd-v3-test-XXXXXX").string();
+    char *name=mkdtemp(pattern.data()); assert(name); const fs::path root(name);
     try {
+        manifestRecovery(root/"manifest-recovery",false);
+        manifestRecovery(root/"legacy-recovery",true);
+        parallelChunks(root/"parallel-chunks");
         // Old experimental v3 has no authoritative recovery log. Refuse it byte-for-byte.
         {
             const auto old=root/"old"; fs::create_directories(old/"v3/containers");
