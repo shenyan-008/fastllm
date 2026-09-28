@@ -186,6 +186,37 @@ public:
 };
 std::unique_ptr<HashPackPool> CreateHashPackPool(uint64_t stagingBudgetBytes);
 
+// §6.1 D2-stream：把"等 D2H 完成 → 哈希 → 定序交付"流水化，且**不改变
+// SHA256 的总计算量**。CUDA 事件与 D2H 都由回调注入，因此同一份实现既能接
+// 真机，也能在纯 CPU 测试里被完整驱动（这是 §6.1 在测试中落地的形式）。
+//
+// 生命周期口径（保守）：槽位从 D2H 开始持有，直到该 ticket 的摘要被取回才
+// 释放，绝不出现"还在读这个槽位就把它交给下一份拷贝"的情况。
+class D2Stream {
+public:
+    virtual ~D2Stream() = default;
+    // 生产者事件是否已完成；未完成时既不能读 GPU page，也不能释放 page lease。
+    using EventReady = std::function<bool(uint64_t eventId)>;
+    // 执行 D2H 并返回待哈希的 payload。真机上从 pinned 槽位读出；CPU 测试里返回
+    // 确定性的假字节。slot 是槽位号，供调用方定位自己的缓冲区。
+    using CopyIntoSlot = std::function<std::string(int slot, const TicketId &ticket, size_t bytes)>;
+
+    // 非阻塞：pending 字节超出 staging 预算或已停止时返回 false，**不等待**。
+    virtual bool Submit(const TicketId &ticket, uint64_t eventId, size_t bytes) = 0;
+    // 推进拷贝阶段：有空槽就按提交顺序拷贝 event 已完成的 ticket；一次调用可以
+    // 连续拷贝多个（这正是 D2H 与哈希重叠的地方）。事件未完成则**不越过**它。
+    virtual void PumpCopy() = 0;
+    // 按提交顺序取回已完成摘要；超时返回 false。
+    virtual bool TakeOrdered(TicketId &ticket, std::string &digest, uint64_t timeoutMs) = 0;
+    virtual int SlotsInUse() const = 0;
+    virtual int SlotCapacity() const = 0;
+    virtual int SlotPeak() const = 0;
+    virtual uint64_t Pending() const = 0;
+    virtual void Stop() = 0;
+};
+std::unique_ptr<D2Stream> CreateD2Stream(D2Stream::EventReady ready, D2Stream::CopyIntoSlot copy,
+                                        uint64_t stagingBudgetBytes);
+
 // §8 去重协议机制层。
 // 去重键必须由 identity + prefix(前缀键) + provenance + layout/encoding 语义共同派生，
 // **不接受** token 长度、请求指针或"字符串存在即复用"这类判断。

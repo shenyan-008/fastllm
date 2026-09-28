@@ -3,6 +3,8 @@
 // rules that later code depends on are pinned before any storage core exists.
 #include "utils/disk_prefix_write_coordinator.h"
 
+#include <openssl/sha.h>
+
 #include <iostream>
 #include <map>
 #include <string>
@@ -331,6 +333,99 @@ static void dedupSchedulerLayer() {
           Admission::Stopping);
 }
 
+// §6.1 D2-stream：K 个 pinned 槽位 + D2H/哈希重叠 + 定序交付。
+// CUDA 事件与 D2H 由回调注入，所以这条流水在纯 CPU 上可以被完整驱动 —— 这正是
+// "§6.1 在独立 CPU 测试里落地、不动模型写路径"的形式。
+static std::string Sha256Hex(const std::string &bytes) {
+    unsigned char out[SHA256_DIGEST_LENGTH];
+    SHA256(reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size(), out);
+    static const char *hex = "0123456789abcdef";
+    std::string text;
+    text.reserve(SHA256_DIGEST_LENGTH * 2);
+    for (unsigned char byte : out) {
+        text.push_back(hex[byte >> 4]);
+        text.push_back(hex[byte & 0x0F]);
+    }
+    return text;
+}
+
+static void d2StreamPipeline() {
+    std::map<uint64_t, bool> ready;
+    std::vector<uint64_t> copyOrder;
+    auto stream = CreateD2Stream(
+        [&](uint64_t eventId) { return ready[eventId]; },
+        [&](int, const TicketId &ticket, size_t bytes) {
+            copyOrder.push_back(ticket.sequence);
+            return std::string(bytes, char('a' + int(ticket.sequence % 26)));
+        },
+        size_t(32) << 20);
+    CHECK(stream != nullptr);
+    if (!stream) return;
+    CHECK(stream->SlotCapacity() == kPinnedSlots);   // K=4，全局共享
+    const size_t oneMiB = size_t(1) << 20;
+
+    // 事件都已完成：一次 PumpCopy 连续拷贝 K 份 —— D2H 不必等前一份哈希出结果。
+    for (uint64_t i = 0; i < 4; ++i) {
+        ready[i] = true;
+        CHECK(stream->Submit({1, i}, i, oneMiB));
+    }
+    stream->PumpCopy();
+    CHECK(copyOrder.size() == 4);
+    CHECK(stream->SlotsInUse() == 4);
+    CHECK(stream->SlotPeak() == 4);
+    CHECK(stream->Pending() == 0);
+    // 按提交顺序取回，且摘要必须等于 copier 写出的字节（顺序错位会立刻暴露）。
+    for (uint64_t i = 0; i < 4; ++i) {
+        TicketId ticket;
+        std::string digest;
+        CHECK(stream->TakeOrdered(ticket, digest, 5000));
+        CHECK(ticket.requestId == 1 && ticket.sequence == i);
+        CHECK(digest == Sha256Hex(std::string(oneMiB, char('a' + int(i % 26)))));
+    }
+    CHECK(stream->SlotsInUse() == 0);
+
+    // event 未完成：既不拷贝，也不越过它（严格按提交顺序）。
+    ready[4] = false;
+    CHECK(stream->Submit({1, 4}, 4, oneMiB));
+    stream->PumpCopy();
+    CHECK(copyOrder.size() == 4);
+    CHECK(stream->Pending() == 1);
+    ready[4] = true;
+    stream->PumpCopy();
+    CHECK(copyOrder.size() == 5 && copyOrder[4] == 4);
+    {
+        TicketId ticket;
+        std::string digest;
+        CHECK(stream->TakeOrdered(ticket, digest, 5000));
+        CHECK(ticket.sequence == 4);
+    }
+    CHECK(stream->SlotsInUse() == 0);
+
+    // 前序 event 未完成时，后面的不得抢跑。
+    ready[5] = false;
+    ready[6] = true;
+    CHECK(stream->Submit({1, 5}, 5, oneMiB));
+    CHECK(stream->Submit({1, 6}, 6, oneMiB));
+    stream->PumpCopy();
+    CHECK(copyOrder.size() == 5);
+    ready[5] = true;
+    stream->PumpCopy();
+    CHECK(copyOrder.size() == 7);
+    CHECK(copyOrder[5] == 5 && copyOrder[6] == 6);
+    for (int i = 0; i < 2; ++i) {
+        TicketId ticket;
+        std::string digest;
+        CHECK(stream->TakeOrdered(ticket, digest, 5000));
+    }
+    CHECK(stream->SlotsInUse() == 0);
+
+    // staging 预算：超出即拒绝，绝不排队等待。
+    CHECK(!stream->Submit({1, 7}, 7, size_t(64) << 20));
+    CHECK(stream->Pending() == 0);
+    stream->Stop();
+    CHECK(!stream->Submit({1, 8}, 8, oneMiB));
+}
+
 // §8 去重协议机制层
 static void dedupProtocol() {
     auto registry = CreateDedupRegistry(1, 2);   // generation=1, durable 容量上限 2
@@ -446,6 +541,7 @@ int main() {
         hashPoolAndPinnedSlots();
         dedupProtocol();
         dedupSchedulerLayer();
+        d2StreamPipeline();
         resourceCountersReturnToZero();
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";

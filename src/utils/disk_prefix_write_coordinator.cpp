@@ -463,6 +463,104 @@ std::string SemanticDigest(const std::string &text) {
     return out;
 }
 
+// §6.1 D2-stream 实现。CUDA 事件/D2H 由回调注入，所以这是纯 CPU 可测的调度。
+class D2StreamImpl final : public D2Stream {
+public:
+    D2StreamImpl(EventReady ready, CopyIntoSlot copy, uint64_t stagingBudgetBytes)
+        : ready_(std::move(ready)), copy_(std::move(copy)),
+          stagingBudget_(stagingBudgetBytes ? stagingBudgetBytes : 1),
+          slots_(CreatePinnedSlotPool(kPinnedSlots, kSlotBytes)),
+          pool_(CreateHashPackPool(stagingBudgetBytes ? stagingBudgetBytes : 1)) {}
+
+    ~D2StreamImpl() override { Stop(); }
+
+    bool Submit(const TicketId &ticket, uint64_t eventId, size_t bytes) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopped_) return false;
+        // 有界：pending 字节 + 本任务不得越过 staging 预算（拒绝而不是排队等待）。
+        if (pendingBytes_ + bytes > stagingBudget_) return false;
+        pending_.push_back(Entry{ticket, eventId, bytes, -1});
+        pendingBytes_ += bytes;
+        return true;
+    }
+
+    void PumpCopy() override {
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (!stopped_ && !pending_.empty()) {
+            Entry &head = pending_.front();
+            if (!ready_ || !ready_(head.eventId)) return;      // 事件未完成：绝不越过
+            if (slots_->InUse() >= slots_->Capacity()) return; // 无空槽：不等待
+            const int slot = slots_->Acquire();
+            if (slot < 0) return;
+            if (slot + 1 > slotPeak_) slotPeak_ = slot + 1;
+            const TicketId ticket = head.ticket;
+            const size_t bytes = head.bytes;
+            lock.unlock();
+            std::string payload = copy_ ? copy_(slot, ticket, bytes) : std::string();
+            const bool accepted = pool_->Submit(ticket, std::move(payload));
+            lock.lock();
+            if (!accepted) {
+                // 哈希池拒收（预算/停止）：立刻归还槽位并报失败，不能假装成功。
+                slots_->Release(slot);
+                pending_.pop_front();
+                pendingBytes_ -= bytes;
+                failed_.insert(TicketKey(ticket.requestId, ticket.sequence));
+                continue;
+            }
+            ++copies_;
+            pending_.pop_front();
+            pendingBytes_ -= bytes;
+            // 槽位先记在"待取回"队列里，等到摘要被取走才释放（§6.1 第 2 条）。
+            hashSlots_.push_back(slot);
+        }
+    }
+
+    bool TakeOrdered(TicketId &ticket, std::string &digest, uint64_t timeoutMs) override {
+        if (!pool_->TakeOrdered(ticket, digest, timeoutMs)) return false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (hashSlots_.empty()) return false;
+        slots_->Release(hashSlots_.front());
+        hashSlots_.pop_front();
+        return true;
+    }
+
+    int SlotsInUse() const override { return slots_->InUse(); }
+    int SlotCapacity() const override { return slots_->Capacity(); }
+    int SlotPeak() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return slotPeak_;
+    }
+    uint64_t Pending() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return pending_.size();
+    }
+    void Stop() override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopped_) return;
+            stopped_ = true;
+        }
+        pool_->Stop();
+    }
+
+private:
+    struct Entry { TicketId ticket; uint64_t eventId; size_t bytes; int slot; };
+
+    mutable std::mutex mutex_;
+    EventReady ready_;
+    CopyIntoSlot copy_;
+    uint64_t stagingBudget_;
+    std::unique_ptr<PinnedSlotPool> slots_;
+    std::unique_ptr<HashPackPool> pool_;
+    std::deque<Entry> pending_;
+    std::deque<int> hashSlots_;
+    std::set<std::string> failed_;
+    uint64_t pendingBytes_ = 0, copies_ = 0;
+    int slotPeak_ = 0;
+    bool stopped_ = false;
+};
+
+
 class DedupRegistryImpl final : public DedupRegistry {
 public:
     DedupRegistryImpl(uint64_t generation, size_t maxDurable)
@@ -564,6 +662,12 @@ std::string DedupRegistry::Key(const std::string &identity, const std::string &p
 
 std::unique_ptr<DedupRegistry> CreateDedupRegistry(uint64_t generation, size_t maxDurableEntries) {
     return std::unique_ptr<DedupRegistry>(new DedupRegistryImpl(generation, maxDurableEntries));
+}
+
+std::unique_ptr<D2Stream> CreateD2Stream(D2Stream::EventReady ready, D2Stream::CopyIntoSlot copy,
+                                        uint64_t stagingBudgetBytes) {
+    return std::unique_ptr<D2Stream>(
+        new D2StreamImpl(std::move(ready), std::move(copy), stagingBudgetBytes));
 }
 
 } // namespace prefix_write
