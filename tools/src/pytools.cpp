@@ -975,6 +975,11 @@ extern "C" {
         return persistentPrefixStorageConfigError.c_str();
     }
 
+    // §13 第 2 条：关闭新准入（排空之前调用），不改动在途作业。
+    DLL_EXPORT void close_persistent_prefix_admission(int modelId) {
+        models.GetModel(modelId)->ClosePersistentPrefixAdmission();
+    }
+
     DLL_EXPORT bool wait_persistent_prefix_cache(int modelId, int timeoutMs) {
         return models.GetModel(modelId)->WaitPersistentPrefixCache(timeoutMs);
     }

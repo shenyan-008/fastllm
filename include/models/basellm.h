@@ -469,6 +469,8 @@ namespace fastllm {
         virtual void PreparePersistentPrefixCache(ResponseContext *context) {}
         virtual void OnPersistentPrefixRestored(ResponseContext *context) {}
         virtual bool WaitPersistentPrefixCache(int timeoutMs) { return true; }
+        // §13 第 2 条：关停时先关闭准入，再做排空，避免排空期间产生新检查点。
+        virtual void ClosePersistentPrefixAdmission() {}
         virtual std::string PersistentPrefixCacheStatistics() const { return "{}"; }
 
         virtual void PrepareToolCallConstraint(ResponseContext *context, GenerationConfig &generationConfig);

@@ -96,6 +96,8 @@ class Qwen35PersistentCache {
     size_t queuedStateBytes = 0;
     int checkpointJobs = 0;
     uint64_t captureTicketId = 0;
+    // §13 第 2 条：关闭准入后不再接收新检查点，但在途作业照常排空。
+    std::atomic<bool> admissionClosed{false};
     // P3 模型 adapter：请求线程只做"身份描述 + 去重 + 预算预约"，不等待 I/O。
     // 目前先建立实例；把准入判断切到 TryAdmit 的接线按计划下一步进行。
     std::unique_ptr<fastllm::prefix_write::Coordinator> coordinator;
@@ -692,6 +694,7 @@ public:
         if (worker.joinable()) worker.join();
         SaveCost();
     }
+    void CloseAdmission() { admissionClosed = true; }
     bool Wait(int timeoutMs) {
         // §13 第 4 条：drain 必须等到队列、GPU lease、host 信用全部归零；
         // 第 6 条：超时显式失败并保留证据，不无限等、不打印成功。
@@ -874,7 +877,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         // 暂不激活 §8 的同 key 去重（去重接线是独立计划项，不能顺带改语义）。
         fastllm::prefix_write::Admission admission = fastllm::prefix_write::Admission::Accepted;
         fastllm::prefix_write::TicketId admittedTicket;
-        if (checkpoint && coordinator) {
+        if (checkpoint && coordinator && !admissionClosed.load()) {
             const fastllm::prefix_write::TicketId ticket{++captureTicketId, (uint64_t)length};
             admission = coordinator->TryAdmit(ticket, job.key + ":" + std::to_string(length),
                                               std::max<size_t>(job.stateBytes, 1), admittedTicket);
@@ -882,9 +885,11 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                 job.ticket = admittedTicket; job.admitted = true;
             }
         }
-        if (stopping || queue.size() >= 16 || admission != fastllm::prefix_write::Admission::Accepted) {
+        const bool closed = admissionClosed.load();
+        if (closed || stopping || queue.size() >= 16 ||
+            admission != fastllm::prefix_write::Admission::Accepted) {
             ++skipped;
-            const char *reason = stopping ? "stopping" : queue.size() >= 16 ? "queue_limit" :
+            const char *reason = closed ? "admission_closed" : stopping ? "stopping" : queue.size() >= 16 ? "queue_limit" :
                 admission == fastllm::prefix_write::Admission::Joined ? "dedup_joined" :
                 admission == fastllm::prefix_write::Admission::AlreadyDurable ? "already_durable" :
                 admission == fastllm::prefix_write::Admission::Stopping ? "stopping" : "host_budget";
@@ -1573,6 +1578,9 @@ void Qwen3_5Model::PreparePersistentPrefixCache(ResponseContext *context) {
 }
 void Qwen3_5Model::OnPersistentPrefixRestored(ResponseContext *context) {
     if (persistentPrefixCache) persistentPrefixCache->Restored(context);
+}
+void Qwen3_5Model::ClosePersistentPrefixAdmission() {
+    if (persistentPrefixCache) persistentPrefixCache->CloseAdmission();
 }
 bool Qwen3_5Model::WaitPersistentPrefixCache(int timeoutMs) {
     return !persistentPrefixCache || persistentPrefixCache->Wait(timeoutMs);

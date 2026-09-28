@@ -34,6 +34,7 @@ namespace fastllm {
         void PreparePersistentPrefixCache(ResponseContext *context) override;
         void OnPersistentPrefixRestored(ResponseContext *context) override;
         bool WaitPersistentPrefixCache(int timeoutMs) override;
+        void ClosePersistentPrefixAdmission() override;
         std::string PersistentPrefixCacheStatistics() const override;
         void ObservePersistentPrefill(int tokens, double milliseconds);
 

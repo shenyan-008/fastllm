@@ -3137,6 +3137,24 @@ class model:
 
     def set_moe_experts(self, experts: int):
         fastllm_lib.set_moe_experts(self.model, experts)
+
+    def close_persistent_prefix_admission(self):
+        # §13 第 2 条：关闭新准入（在排空之前调用），在途作业不受影响。
+        close = getattr(fastllm_lib, "close_persistent_prefix_admission", None)
+        if close is not None:
+            close.argtypes = [ctypes.c_int]
+            close.restype = None
+            close(self.model)
+
+    def wait_persistent_prefix_cache(self, timeout = 30.0):
+        # §13 第 3/4/6 条：排空后台提交；native 侧已包含 GPU lease 与 host 信用
+        # 归零判定，超时会显式失败并打印原因（这里只如实返回结果）。
+        wait = getattr(fastllm_lib, "wait_persistent_prefix_cache", None)
+        if wait is None:
+            return True
+        wait.argtypes = [ctypes.c_int, ctypes.c_int]
+        wait.restype = ctypes.c_bool
+        return bool(wait(self.model, int(timeout * 1000)))
     
     def set_cuda_shared_expert(self, cuda_shared_expert: bool):
         fastllm_lib.set_cuda_shared_expert(cuda_shared_expert)

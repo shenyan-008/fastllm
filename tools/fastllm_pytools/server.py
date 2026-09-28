@@ -119,6 +119,9 @@ class FastLLMUvicornServer(uvicorn.Server):
         await super().shutdown(sockets)
         completion = globals().get("fastllm_completion")
         model = getattr(completion, "model", None)
+        # §13 第 2 条：关闭准入必须在排空之前（第 1 条已由 super().shutdown() 完成）。
+        if model is not None and hasattr(model, "close_persistent_prefix_admission"):
+            model.close_persistent_prefix_admission()
         if model is not None and hasattr(model, "wait_persistent_prefix_cache"):
             finished = await asyncio.to_thread(model.wait_persistent_prefix_cache, 30.0)
             if not finished:
