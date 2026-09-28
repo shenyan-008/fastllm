@@ -392,6 +392,27 @@ static void catalogActorSerializes(const fs::path &root) {
     CHECK(sequences.size() == size_t(threads * per));
 }
 
+
+// §14 计时：日志写入与同步必须分开计量且单调累计
+static void journalTimingCounters(const fs::path &root) {
+    const auto before = fastllm::prefix_v4::JournalStatsSnapshot();
+    std::string error;
+    auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(store != nullptr);
+    if (!store) return;
+    const auto object = MakeObject(std::string(4096, 'j'), 1);
+    uint64_t sequence = 0;
+    CHECK(store->CommitCheckpoint(DiskPrefixCache::Digest("jk"), DiskPrefixCache::Digest("ji"),
+                                  {object}, "{\"state\":\"" + DiskPrefixCache::Digest("js") + "\"}",
+                                  &sequence, error));
+    const auto after = fastllm::prefix_v4::JournalStatsSnapshot();
+    CHECK(after.calls > before.calls);
+    CHECK(after.bytes > before.bytes);
+    CHECK(after.writeNs >= before.writeNs);
+    CHECK(after.syncNs >= before.syncNs);
+    CHECK(after.writeNs + after.syncNs > before.writeNs + before.syncNs);
+}
+
 int main() {
     const fs::path tmp = TempRoot();
     std::cout << "v4 store test root: " << tmp << "\n";
@@ -403,6 +424,7 @@ int main() {
         v4CacheInterface(tmp / "cache-v4");
         batchingAndFifo(tmp / "batch-fifo");
         catalogActorSerializes(tmp / "actor");
+        journalTimingCounters(tmp / "journal-timing");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;

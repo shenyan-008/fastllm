@@ -100,6 +100,8 @@ class Qwen35PersistentCache {
     std::atomic<bool> admissionClosed{false};
     // §3：profile 用"单调快照差分"而非清零，避免并行任务互相清掉计数。
     DiskPrefixCache::Json lastProfileSnapshot;
+    // §14：v4 控制日志的写入/同步分段计时（单调累计，按检查点做差）。
+    fastllm::prefix_v4::JournalStats lastJournalStats;
     // P3 模型 adapter：请求线程只做"身份描述 + 去重 + 预算预约"，不等待 I/O。
     // 目前先建立实例；把准入判断切到 TryAdmit 的接线按计划下一步进行。
     std::unique_ptr<fastllm::prefix_write::Coordinator> coordinator;
@@ -1100,6 +1102,15 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
     }
     // [store-profile] 写盘路径子项计数：验证"同一批字节被 SHA256 算了 3 遍"
     {
+        {
+            const auto journal = fastllm::prefix_v4::JournalStatsSnapshot();
+            printf("[Prefix SSD] v4-journal: calls=%llu bytes=%.2fMiB write_ms=%.1f sync_ms=%.1f.\n",
+                   (unsigned long long)(journal.calls - lastJournalStats.calls),
+                   (journal.bytes - lastJournalStats.bytes) / 1048576.0,
+                   (journal.writeNs - lastJournalStats.writeNs) / 1e6,
+                   (journal.syncNs - lastJournalStats.syncNs) / 1e6);
+            lastJournalStats = journal;
+        }
         DiskPrefixCache::Json p;
         {
             const DiskPrefixCache::Json current = DiskPrefixCache::StoreProfileSnapshot();

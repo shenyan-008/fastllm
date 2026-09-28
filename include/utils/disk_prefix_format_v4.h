@@ -260,6 +260,12 @@ bool AppendRecordToFile(const std::string &path, uint32_t type, uint64_t sequenc
 // an empty buffer and true.
 bool ReadWholeFile(const std::string &path, std::string &out, std::string &error);
 
+// §14 计时：控制日志追加路径的写入与同步分开计量（单调累计，供诊断差分）。
+struct JournalStats {
+    uint64_t calls = 0, bytes = 0, writeNs = 0, syncNs = 0;
+};
+JournalStats JournalStatsSnapshot();
+
 } // namespace prefix_v4
 } // namespace fastllm
 #endif

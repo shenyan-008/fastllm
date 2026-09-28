@@ -9,6 +9,7 @@
 #include "utils/disk_prefix_storage_config.h"
 #include "utils/disk_prefix_legacy_v3_reader.h"
 #include "utils/disk_prefix_write_coordinator.h"
+#include "utils/disk_prefix_format_v4.h"
 #endif
 
 #include "qwen3_5.h"

@@ -7,6 +7,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cerrno>
 #include <cstring>
 #include <fstream>
@@ -647,6 +649,23 @@ LogClassification ScanControlLog(const char *data, size_t size,
     return LogClassification::Complete;
 }
 
+namespace {
+std::atomic<uint64_t> g_journalCalls{0}, g_journalBytes{0}, g_journalWriteNs{0}, g_journalSyncNs{0};
+uint64_t JournalNowNs() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+} // namespace
+
+JournalStats JournalStatsSnapshot() {
+    JournalStats stats;
+    stats.calls = g_journalCalls.load();
+    stats.bytes = g_journalBytes.load();
+    stats.writeNs = g_journalWriteNs.load();
+    stats.syncNs = g_journalSyncNs.load();
+    return stats;
+}
+
 bool AppendRecordToFile(const std::string &path, uint32_t type, uint64_t sequence,
                         const std::string &payload, uint64_t *outOffset, std::string &error) {
     if (payload.empty() || payload.size() > kMaxPackedPayloadBytes) {
@@ -671,6 +690,7 @@ bool AppendRecordToFile(const std::string &path, uint32_t type, uint64_t sequenc
     if (fd < 0) return Fail(error, "v4_control_open");
     struct stat info {};
     if (fstat(fd, &info) != 0) { close(fd); return Fail(error, "v4_control_stat"); }
+    const uint64_t writeStart = JournalNowNs();
     size_t written = 0;
     while (written < physical.size()) {
         const ssize_t count = write(fd, physical.data() + written, physical.size() - written);
@@ -681,7 +701,12 @@ bool AppendRecordToFile(const std::string &path, uint32_t type, uint64_t sequenc
         }
         written += size_t(count);
     }
+    const uint64_t writeEnd = JournalNowNs();
     if (fdatasync(fd) != 0) { close(fd); return Fail(error, "v4_control_sync"); }
+    g_journalCalls.fetch_add(1, std::memory_order_relaxed);
+    g_journalBytes.fetch_add(physical.size(), std::memory_order_relaxed);
+    g_journalWriteNs.fetch_add(writeEnd - writeStart, std::memory_order_relaxed);
+    g_journalSyncNs.fetch_add(JournalNowNs() - writeEnd, std::memory_order_relaxed);
     if (outOffset != nullptr) *outOffset = uint64_t(info.st_size);
     close(fd);
     return true;
