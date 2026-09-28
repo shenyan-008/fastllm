@@ -88,7 +88,10 @@ public:
                     uint64_t limitBytes = uint64_t(256) << 30,
                     const std::string &familyIdentity = "",
                     uint64_t containerBytes = DefaultContainerBytes,
-                    int ioThreads = 4);
+                    int ioThreads = 4,
+                    // v4 mode backs this exact public interface with the v4
+                    // manifest-tree store instead of the legacy v3 containers.
+                    bool storageV4 = false);
     ~DiskPrefixCache();
     DiskPrefixCache(const DiskPrefixCache &) = delete;
     DiskPrefixCache &operator=(const DiskPrefixCache &) = delete;
@@ -169,6 +172,22 @@ public:
     bool Compact(std::string &error);
     uint64_t LiveCheckpoints() const;
     uint64_t LiveBytes() const;
+
+    // Checkpoint descriptor projection. `metadata` is the canonical JSON the
+    // caller supplied (kind/length/family/dtype/provenance/prefix/created/state);
+    // it is also appended as a METADATA record so RebuildIndex can restore it.
+    struct CheckpointRow {
+        std::string key, identity, metadata;
+        uint64_t sequence = 0;
+    };
+    bool CommitCheckpoint(const std::string &key, const std::string &identity,
+                          const std::vector<Object> &objects, const std::string &metadata,
+                          uint64_t *outSequence, std::string &error);
+    // Live checkpoints only: a root retired by an ERASE record is excluded.
+    std::vector<CheckpointRow> Checkpoints() const;
+    // Durable key/value metadata (startup identity, cost profile, ...).
+    bool PutMetadata(const std::string &key, const std::string &value, std::string &error);
+    bool GetMetadata(const std::string &key, std::string &value, std::string &error);
 };
 } // namespace fastllm
 #endif

@@ -5,6 +5,7 @@
 #include "utils/disk_prefix_format_v4.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -206,6 +207,75 @@ static void quotaEvictionAndCompaction(const fs::path &root) {
     }
 }
 
+
+// 路 A 验收：DiskPrefixCache 的 v4 模式必须通过它原有的公开接口工作
+// （写、读、列清单、元数据、重建索引、重开），且不能碰旧 v3 布局。
+static void v4CacheInterface(const fs::path &root) {
+    using Cache = DiskPrefixCache;
+    const std::string identity = Cache::Digest("target-identity");
+    const std::string family = Cache::Digest("family-identity");
+    const std::string payload(300000, 'V');
+    const std::string key = Cache::Digest("key-v4");
+    {
+        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        // v4 mode must not create the legacy layout at all.
+        CHECK(!fs::exists(fs::path(root) / "v3"));
+        auto writer = cache.BeginWrite(payload.size());
+        const auto chunks = writer.StoreBytes(payload.size(),
+            [&](size_t offset, char *out, size_t bytes) { memcpy(out, payload.data() + offset, bytes); });
+        CHECK(chunks.size() == 1);
+        Cache::Json state = Cache::Json::object{
+            {"kind", "prefix"}, {"length", double(1024)}, {"kv_dtype", "fp8_e4m3"},
+            {"provenance", "native"}, {"prefix", Cache::Digest("prefix")}, {"chunks", chunks}};
+        CHECK(writer.Commit(key, state));
+        CHECK(writer.WrittenBytes() == payload.size());
+    }
+    {
+        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        auto reader = cache.BeginRead();
+        const auto loaded = reader.Load(key);
+        CHECK(loaded["kind"].string_value() == "prefix");
+        CHECK(loaded["length"].int_value() == 1024);
+        std::string got(payload.size(), '\0');
+        reader.ReadBytes(loaded["chunks"], payload.size(),
+            [&](size_t offset, const char *data, size_t bytes) {
+                memcpy(got.data() + offset, data, bytes); });
+        CHECK(got == payload);
+        CHECK(reader.ReadBytesCount() == payload.size());
+        const auto checkpoints = cache.ListCheckpoints();
+        CHECK(checkpoints.size() == 1);
+        if (!checkpoints.empty()) {
+            CHECK(checkpoints[0].length == 1024);
+            CHECK(checkpoints[0].kvDtype == "fp8_e4m3");
+            CHECK(checkpoints[0].familyIdentity == family);
+        }
+        CHECK(cache.CheckpointLengths(family, 100000).size() == 1);
+        cache.PutMetadata("identity:" + family, Cache::Json::object{{"m", "1"}});
+        CHECK(cache.GetMetadata("identity:" + family)["m"].string_value() == "1");
+        CHECK(cache.CapacityStatus()["storage_format"].string_value() == "4");
+        // RebuildIndex must restore the projection from the control log alone.
+        cache.RebuildIndex();
+        CHECK(cache.ListCheckpoints().size() == 1);
+        CHECK(cache.GetMetadata("identity:" + family)["m"].string_value() == "1");
+    }
+    {
+        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        auto reader = cache.BeginRead();
+        const auto loaded = reader.Load(key);
+        std::string got(payload.size(), '\0');
+        reader.ReadBytes(loaded["chunks"], payload.size(),
+            [&](size_t offset, const char *data, size_t bytes) {
+                memcpy(got.data() + offset, data, bytes); });
+        CHECK(got == payload);
+        // A different key is a clean miss, not a silent reuse.
+        std::string error;
+        bool threw = false;
+        try { reader.Load(Cache::Digest("absent-key")); } catch (const std::exception &) { threw = true; }
+        CHECK(threw);
+        (void)error;
+    }
+}
+
 int main() {
     const fs::path tmp = TempRoot();
     std::cout << "v4 store test root: " << tmp << "\n";
@@ -214,6 +284,7 @@ int main() {
         unfinishedTailPublishesNothing(tmp / "tail");
         corruptLogFailsClosed(tmp / "corrupt");
         quotaEvictionAndCompaction(tmp / "quota");
+        v4CacheInterface(tmp / "cache-v4");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;

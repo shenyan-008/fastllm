@@ -358,25 +358,41 @@ class Qwen35PersistentCache {
             ioThreads = std::max(1, std::min(64, ioThreads));
             printf("[Prefix SSD] io threads = %d (read parallelism; env FASTLLM_PREFIX_CACHE_IO_THREADS).\n",
                    ioThreads); fflush(stdout);
-            // §13.1/§10.1.1：先解析并校验启动 manifest 与 storage 规划，再做任何
-            // 打开目录/构造 writer 的动作。旧顺序（先构造 DiskPrefixCache，再检查
-            // startup manifest）会在 identity 不匹配的目录里已经 PrivateDirectory/
-            // Recover/写 FORMAT，必须禁止。
+            // §13.1/§10.1.1：先做 storage 规划，再校验启动 manifest，最后才构造
+            // writer。任何一步失败都必须在打开目录之前发生。
+            PersistentPrefixStoragePlan storagePlan;
+            {
+                std::string error;
+                const bool planned = PlanPersistentPrefixStorage(directory, storagePlan, error);
+                const std::string detail = "ssd_storage_plan:" + error;
+                Check(planned, detail.c_str());
+            }
+            const bool useV4 = storagePlan.v4Writer;
+            // storage_manifest_schema_version 与 storage_format_version 只出现在
+            // v4 manifest 里；v3 manifest 必须保持原样（format_version=3）。
+            const int expectedFormat = useV4 ? 4 : 3;
+            const int expectedManifestSchema = useV4 ? 2 : 1;
             Json startup;
             bool hasStartup = false;
             if (!startupManifest.empty()) {
                 std::string error;
                 startup = Json::parse(startupManifest,error);
                 Check(error.empty() && startup.is_object(),"ssd_startup_manifest");
-                Check(startup["format_version"].int_value() == 3 &&
+                Check(startup["format_version"].int_value() == expectedFormat &&
                           startup["state_abi"]["version"].int_value() == 4 &&
                           startup["state_abi"]["target"].string_value() ==
                               "ordinary_kv+linear_state+speculative",
                       "ssd_startup_abi");
+                if (useV4) {
+                    Check(startup["storage_format_version"].int_value() == 4 &&
+                              startup["storage_manifest_schema_version"].int_value() ==
+                                  expectedManifestSchema,
+                          "ssd_startup_storage_manifest");
+                }
                 Check(startup["draft_identity"].string_value() == draftIdentity,
                       "ssd_startup_draft_identity");
                 const auto &encoding = startup["encoding"];
-                Check(encoding["container_version"].int_value() == 3 &&
+                Check(encoding["container_version"].int_value() == expectedFormat &&
                           encoding["kv_dtype"].string_value() ==
                               Dtype(model->kvCacheDataType) &&
                           encoding["conversion_version"].string_value() ==
@@ -384,20 +400,12 @@ class Qwen35PersistentCache {
                       "ssd_startup_encoding");
                 hasStartup = true;
             }
-            PersistentPrefixStoragePlan storagePlan;
-            {
-                std::string error;
-                const bool planned = PlanPersistentPrefixStorage(directory, storagePlan, error);
-                const std::string detail = "ssd_storage_plan:" + error;
-                Check(planned, detail.c_str());
-                // v4 writer 尚未实现：能力位不声明 WRITE_V4，Python 侧已 fail
-                // closed；这里再兜底一次，绝不允许把 v4 请求静默写成 v3。
-                Check(!storagePlan.v4Writer, "ssd_storage_v4_writer_unavailable");
-            }
+            // v4 由同一个 DiskPrefixCache 公开接口承载（内部换成 v4 后端），
+            // 因此捕获/恢复路径无需分叉。
             auto targetStore = std::make_shared<DiskPrefixCache>(directory, identity, diskLimit, family,
-                                                                  containerLimit, ioThreads);
+                                                                  containerLimit, ioThreads, useV4);
             auto featuresStore = std::make_shared<DiskPrefixCache>(directory,encoderIdentity,diskLimit,
-                                                                     encoderIdentity,containerLimit,1);
+                                                                     encoderIdentity,containerLimit,1,useV4);
             store = std::move(targetStore); imageStore = std::move(featuresStore);
             if (hasStartup) store->PutMetadata("identity:"+baseFamily,startup);
             RefreshGpuBudget();

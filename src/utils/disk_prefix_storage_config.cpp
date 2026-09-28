@@ -145,10 +145,10 @@ PersistentPrefixStorageConfig GetPersistentPrefixStorageConfig() {
 }
 
 uint32_t PersistentPrefixStorageCapabilities() {
-    // Only what this build can actually do. READ_V4/WRITE_V4 join this mask
-    // when the v4 manifest-tree reader/writer land; advertising them earlier
-    // would make Python accept a v4 request this library cannot serve.
-    return STORAGE_READ_V3 | STORAGE_WRITE_V3 | STORAGE_CONFIG;
+    // v4 读写已经落地：DiskPrefixCache 的公开接口可由 v4 后端承载
+    // （disk_prefix_cache.cpp 的 v4Mode）。能力位只声明真实实现。
+    return STORAGE_READ_V3 | STORAGE_WRITE_V3 | STORAGE_READ_V4 | STORAGE_WRITE_V4 |
+           STORAGE_CONFIG;
 }
 
 bool ValidateLegacyV3Root(const std::string &raw, const std::string &writerRoot,

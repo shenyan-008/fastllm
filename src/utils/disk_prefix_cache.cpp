@@ -418,6 +418,8 @@ struct DiskPrefixCache::Impl {
     std::string identity,family;
     uint64_t limit,fileLimit;
     int ioThreads;
+    bool v4Mode = false;
+    std::shared_ptr<DiskPrefixV4Store> v4;
     std::atomic<bool> healthy{true},stopping{false},needsMaintenance{false};
     std::thread maintenance;
     std::mutex maintenanceMutex;
@@ -426,14 +428,22 @@ struct DiskPrefixCache::Impl {
     std::condition_variable maintenanceChanged;
 
     Impl(const std::string &directory,const std::string &identity_,uint64_t limit_,
-         const std::string &family_,uint64_t fileLimit_,int threads)
+         const std::string &family_,uint64_t fileLimit_,int threads,bool v4Mode_)
         :root(directory),base(root/"v3"),containers(base/"containers"),dbPath(base/"catalog.sqlite3"),
          identity(identity_),family(family_.empty()?identity_:family_),limit(limit_),fileLimit(fileLimit_),
-         ioThreads(threads) {
+         ioThreads(threads),v4Mode(v4Mode_) {
         Check(DiskPrefixCache::IsDigest(identity) && DiskPrefixCache::IsDigest(family) &&
               limit>0 && limit<=uint64_t(INT64_MAX) && fileLimit>=ContainerHeaderBytes+3*Alignment &&
               fileLimit<=uint64_t(INT64_MAX) && fileLimit%Alignment==0 && threads>0 && threads<=64,
               "invalid_cache_config");
+        if (v4Mode) {
+            // v4 mode must never create the legacy layout: no PrivateDirectory,
+            // no v3 FORMAT, no Recover and no v3 maintenance thread.
+            std::string v4Error;
+            v4 = DiskPrefixV4Store::Open(directory, limit, v4Error);
+            Check(v4 != nullptr, v4Error.empty() ? "v4_store_open" : v4Error.c_str());
+            return;
+        }
         // Inspect before creating/chmod/cleaning anything in an old v3 root.
         if (fs::exists(base)) {
             if (!fs::exists(base/"FORMAT")) {
@@ -1195,6 +1205,7 @@ struct DiskPrefixCache::WriteSession::State {
     std::vector<PendingRecord> pending;
     std::set<std::string> pendingHashes;
     Refs verified,pinsToPublish;
+    std::vector<std::pair<std::string,std::string>> v4Chunks;
     explicit State(std::shared_ptr<Impl> owner_):owner(std::move(owner_)) {}
     void Flush();
     void EnsureBudget(uint64_t required);
@@ -1216,13 +1227,18 @@ struct DiskPrefixCache::ReadSession::State {
     std::shared_ptr<Impl> owner;
     Lease lease;
     std::unique_ptr<Database> database;
+    std::map<std::string,std::string> v4Objects;
     uint64_t read=0;
     Refs allowed;
     // The lifecycle lease makes these bytes immutable. Keep at most four
     // bounded groups (128 MiB + 16 KiB), in addition to existing in-flight I/O.
     std::vector<std::shared_ptr<CachedGroup>> cachedGroups;
+    // v4 mode has no v3 catalog and no v3 lease file; opening them would fail
+    // (or wrongly create the legacy layout), so both are conditional.
     explicit State(std::shared_ptr<Impl> owner_):owner(std::move(owner_)),
-        lease(owner->root/".lease",LOCK_SH),database(new Database(owner->dbPath)) {}
+        lease(owner->v4Mode?(fs::path(owner->v4->Root())/".lease"):(owner->root/".lease"),LOCK_SH) {
+        if (!owner->v4Mode) database.reset(new Database(owner->dbPath));
+    }
 };
 void DiskPrefixCache::Require(bool condition,const char *message) { if (!condition) throw std::runtime_error(message); }
 std::string DiskPrefixCache::Digest(const void *data,size_t size) {
@@ -1276,8 +1292,8 @@ std::string DiskPrefixCache::PrefixKey(const std::vector<int> &tokens,int length
     return Digest(bytes);
 }
 DiskPrefixCache::DiskPrefixCache(const std::string &directory,const std::string &identity,uint64_t limitBytes,
-        const std::string &familyIdentity,uint64_t containerBytes,int ioThreads)
-    :impl(std::make_shared<Impl>(directory,identity,limitBytes,familyIdentity,containerBytes,ioThreads)) {}
+        const std::string &familyIdentity,uint64_t containerBytes,int ioThreads,bool storageV4)
+    :impl(std::make_shared<Impl>(directory,identity,limitBytes,familyIdentity,containerBytes,ioThreads,storageV4)) {}
 DiskPrefixCache::~DiskPrefixCache()=default;
 DiskPrefixCache::WriteSession::WriteSession(std::unique_ptr<State> value):state(std::move(value)) {}
 DiskPrefixCache::WriteSession::WriteSession(WriteSession &&) noexcept=default;
@@ -1295,6 +1311,9 @@ DiskPrefixCache::WriteSession DiskPrefixCache::BeginWrite(uint64_t estimate) {
     // A full-context estimate is not admission for a full-context allocation.
     // Reserve a bounded window; every append extends it before touching disk.
     const uint64_t requested=Add(std::min<uint64_t>(estimate?estimate:Alignment*16,ChunkBytes),CatalogHeadroom);
+    // v4 mode manages its own quota inside the v4 store and takes no v3 writer
+    // lease or reservation row.
+    if (impl->v4Mode) return WriteSession(std::move(state));
     Check(requested<=impl->limit,"disk_quota_no_write_window");
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
     for (;;) {
@@ -1326,6 +1345,20 @@ DiskPrefixCache::ReadSession DiskPrefixCache::BeginRead() const {
 Json::array DiskPrefixCache::WriteSession::StoreBytes(size_t bytes,
         const std::function<void(size_t,char *,size_t)> &read,const Json &previous) {
     Check(state && state->owner->healthy,"closed_write_session"); (void)previous;
+    if (state->owner->v4Mode) {
+        Json::array chunks;
+        for (size_t offset=0;offset<bytes;) {
+            const size_t count=std::min<size_t>(ChunkBytes,bytes-offset);
+            std::string payload(count,'\0');
+            read(offset,payload.data(),count);
+            const std::string hash=Digest(payload.data(),payload.size());
+            state->v4Chunks.push_back({hash,std::move(payload)});
+            state->written+=count;
+            chunks.emplace_back(Json::object{{"sha256",hash},{"bytes",double(count)}});
+            offset+=count;
+        }
+        return chunks;
+    }
     const auto capacity=state->owner->fileLimit-ContainerHeaderBytes-RecordHeaderBytes-Alignment-80;
     const size_t chunkLimit=static_cast<size_t>(std::min<uint64_t>(ChunkBytes,capacity));
     Json::array chunks;
@@ -1412,6 +1445,7 @@ void DiskPrefixCache::WriteSession::State::EnsureBudget(uint64_t required) {
     }
 }
 void DiskPrefixCache::WriteSession::State::Flush() {
+    if (owner->v4Mode) return;
     if (pending.empty()) return;
     Check(owner->healthy,"cache_needs_recovery");
     const auto tFlush=std::chrono::steady_clock::now();
@@ -1456,6 +1490,43 @@ bool DiskPrefixCache::WriteSession::Commit(const std::string &key,const Json &va
     const std::string kind=value["kind"].is_null()?"prefix":value["kind"].string_value();
     const std::string family=value["family_identity"].is_null()?owner->family:value["family_identity"].string_value();
     Check((kind=="prefix" || kind=="encoder") && IsDigest(family),"invalid_checkpoint_metadata");
+    if (owner->v4Mode) {
+        const std::string stateText=MetadataText(value);
+        const std::string stateHash=Digest(stateText);
+        const std::string descriptor=Json(Json::object{{"family",family},{"kind",kind},
+            {"length",double(value["length"].int_value())},{"dtype",FieldString(value,"kv_dtype")},
+            {"provenance",FieldString(value,"provenance")},{"prefix",value["prefix"].string_value()},
+            {"created",double(NowNs())},{"state",stateHash}}).dump();
+        for (const auto &row:owner->v4->Checkpoints()) {
+            if (row.key!=key || row.identity!=owner->identity) continue;
+            std::string parseError; const auto previous=Json::parse(row.metadata,parseError);
+            if (!parseError.empty()) Check(false,"cache_metadata_descriptor");
+            if (previous["state"].string_value()==stateHash) return true;
+            const bool equivalent=keepEquivalent &&
+                previous["kind"].string_value()==kind && previous["family"].string_value()==family &&
+                previous["dtype"].string_value()==FieldString(value,"kv_dtype") &&
+                previous["provenance"].string_value()==FieldString(value,"provenance") &&
+                previous["prefix"].string_value()==value["prefix"].string_value() &&
+                previous["length"].int_value()==value["length"].int_value();
+            Check(equivalent,"checkpoint_key_conflict");
+        }
+        std::vector<DiskPrefixV4Store::Object> objects;
+        objects.reserve(state->v4Chunks.size()+1);
+        for (auto &chunk:state->v4Chunks) {
+            DiskPrefixV4Store::Object object;
+            object.hash=chunk.first; object.kind=prefix_v4::kObjectData; object.bytes=chunk.second;
+            objects.push_back(std::move(object));
+        }
+        state->v4Chunks.clear();
+        DiskPrefixV4Store::Object stateObject;
+        stateObject.hash=stateHash; stateObject.kind=prefix_v4::kObjectStateNode; stateObject.bytes=stateText;
+        objects.push_back(std::move(stateObject));
+        uint64_t sequence=0; std::string v4Error;
+        if (!owner->v4->CommitCheckpoint(key,owner->identity,objects,descriptor,&sequence,v4Error)) {
+            Check(false,v4Error.empty()?"v4_commit_failed":v4Error.c_str());
+        }
+        return true;
+    }
     Check(kind!="prefix" || (value["length"].is_number() && value["length"].int_value()>0 &&
           value["length"].number_value()==value["length"].int_value()),"invalid_checkpoint_length");
     Refs valueRefs; CollectRefs(value,valueRefs);
@@ -1503,6 +1574,31 @@ Json DiskPrefixCache::ReadSession::Load(const std::string &key,const std::string
     Check(state && IsDigest(key),"closed_read_session");
     const auto id=sourceIdentity.empty()?state->owner->identity:sourceIdentity;
     Check(IsDigest(id),"invalid_checkpoint_identity");
+    if (state->owner->v4Mode) {
+        state->v4Objects.clear();
+        std::string loadedIdentity,v4Error; std::vector<std::string> objects;
+        if (!state->owner->v4->Load(key,loadedIdentity,objects,v4Error)) {
+            Check(false,v4Error.empty()?"v4_load_failed":v4Error.c_str());
+            return Json();
+        }
+        for (const auto &bytes:objects) state->v4Objects[DiskPrefixCache::Digest(bytes)]=bytes;
+        for (const auto &row:state->owner->v4->Checkpoints()) {
+            if (row.key!=key || row.identity!=id) continue;
+            std::string parseError; const auto descriptor=Json::parse(row.metadata,parseError);
+            if (!parseError.empty()) Check(false,"cache_metadata_descriptor");
+            const std::string stateHash=descriptor["state"].string_value();
+            const auto found=state->v4Objects.find(stateHash);
+            Check(found!=state->v4Objects.end(),"missing_cache_record");
+            if (found==state->v4Objects.end()) return Json();
+            std::string stateError; const auto value=Json::parse(found->second,stateError);
+            if (!stateError.empty() || !value.is_object()) Check(false,"cache_state_json");
+            Refs refs; CollectRefs(value,refs);
+            for (const auto &ref:refs) state->allowed[ref.first]=ref.second;
+            return value;
+        }
+        Check(false,"v4_root_missing");
+        return Json();
+    }
     const auto value=state->owner->LoadRecord(*state->database,id,key);
     Refs refs; CollectRefs(value,refs); state->allowed.insert(refs.begin(),refs.end()); return value;
 }
@@ -1511,6 +1607,23 @@ void DiskPrefixCache::ReadSession::ReadBytes(const Json &chunks,size_t expected,
     ReadMany({Request{chunks,expected,write}});
 }
 void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) {
+    if (state && state->owner->v4Mode) {
+        for (const auto &request:inputs) {
+            size_t offset=0;
+            for (const auto &chunk:request.chunks.array_items()) {
+                const std::string hash=chunk["sha256"].string_value();
+                const uint64_t count=JsonBytes(chunk["bytes"],ChunkBytes);
+                const auto found=state->v4Objects.find(hash);
+                Check(found!=state->v4Objects.end(),"invalid_chunk_reference");
+                if (found==state->v4Objects.end()) continue;
+                Check(found->second.size()==count,"cache_object_checksum");
+                request.write(offset,found->second.data(),found->second.size());
+                offset+=found->second.size(); state->read+=found->second.size();
+            }
+            Check(offset==request.expected,"cache_chunk_coverage");
+        }
+        return;
+    }
     Check(bool(state),"closed_read_session");
     // 读路径剖析：把 IO / 校验 分段计时，用于定位 68 MB/s 的真正瓶颈
     const auto profileStart = std::chrono::steady_clock::now();
@@ -1704,6 +1817,14 @@ void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) 
 uint64_t DiskPrefixCache::ReadSession::ReadBytesCount() const { return state?state->read:0; }
 std::vector<int> DiskPrefixCache::CheckpointLengths(const std::string &family,int maximum,const std::string &kind) const {
     Check(IsDigest(family) && maximum>=0 && (kind=="prefix" || kind=="encoder"),"invalid_checkpoint_query");
+    if (impl->v4Mode) {
+        std::vector<int> result;
+        for (const auto &checkpoint:ListCheckpoints("",family,maximum,kind,""))
+            if (std::find(result.begin(),result.end(),checkpoint.length)==result.end())
+                result.push_back(checkpoint.length);
+        std::sort(result.begin(),result.end(),std::greater<int>());
+        return result;
+    }
     Lease lease(impl->root/".lease",LOCK_SH); Database db(impl->dbPath);
     Statement query(db.value,"SELECT DISTINCT length FROM checkpoints WHERE family=? AND kind=? AND length<=? ORDER BY length DESC");
     query.Text(1,family); query.Text(2,kind); query.Number(3,maximum);
@@ -1713,6 +1834,31 @@ std::vector<DiskPrefixCache::Checkpoint> DiskPrefixCache::ListCheckpoints(const 
         const std::string &family,int maximum,const std::string &kind,const std::string &prefix) const {
     Check((exact.empty() || IsDigest(exact)) && (family.empty() || IsDigest(family)) && maximum>=0 &&
           (kind=="prefix" || kind=="encoder") && (prefix.empty() || IsDigest(prefix)),"invalid_checkpoint_query");
+    if (impl->v4Mode) {
+        std::vector<Checkpoint> result;
+        for (const auto &row:impl->v4->Checkpoints()) {
+            std::string parseError; const auto descriptor=Json::parse(row.metadata,parseError);
+            if (!parseError.empty()) Check(false,"cache_metadata_descriptor");
+            Checkpoint value;
+            value.key=row.key; value.identity=row.identity;
+            value.familyIdentity=descriptor["family"].string_value();
+            value.kind=descriptor["kind"].string_value();
+            value.length=descriptor["length"].int_value();
+            value.kvDtype=descriptor["dtype"].string_value();
+            value.provenance=descriptor["provenance"].string_value();
+            value.createdNs=uint64_t(descriptor["created"].number_value());
+            const std::string checkpointPrefix=descriptor["prefix"].string_value();
+            if (!exact.empty() && value.identity!=exact) continue;
+            if (!family.empty() && value.familyIdentity!=family) continue;
+            if (value.kind!=kind) continue;
+            if (value.length>maximum) continue;
+            if (!prefix.empty() && checkpointPrefix!=prefix) continue;
+            result.push_back(std::move(value));
+        }
+        std::sort(result.begin(),result.end(),[](const Checkpoint &a,const Checkpoint &b) {
+            return a.length!=b.length ? a.length>b.length : a.createdNs<b.createdNs; });
+        return result;
+    }
     Lease lease(impl->root/".lease",LOCK_SH); Database db(impl->dbPath);
     std::string sql="SELECT key,identity,family,kind,length,dtype,provenance,created FROM checkpoints WHERE kind=? AND length<=?";
     if (!exact.empty()) sql+=" AND identity=?";
@@ -1733,6 +1879,11 @@ std::vector<DiskPrefixCache::Checkpoint> DiskPrefixCache::ListCheckpoints(const 
     return result;
 }
 void DiskPrefixCache::RebuildIndex() {
+    if (impl->v4Mode) {
+        std::string error;
+        Check(impl->v4->RebuildIndex(error),error.empty()?"v4_rebuild_failed":error.c_str());
+        return;
+    }
     Lease writers(impl->root/".writers",LOCK_EX);
     Lease lease(impl->root/".lease",LOCK_EX);
     { Lease metadata(impl->root/".metadata",LOCK_EX); Database db(impl->dbPath); impl->CheckCurrentConfig(db); }
@@ -1741,11 +1892,16 @@ void DiskPrefixCache::RebuildIndex() {
       Impl::SetMeta(db,"configured_limit",std::to_string(impl->limit));
       Impl::SetMeta(db,"configured_file_limit",std::to_string(impl->fileLimit)); }
 }
-fs::path DiskPrefixCache::Directory() const { return impl->base; }
+fs::path DiskPrefixCache::Directory() const { return impl->v4Mode?fs::path(impl->v4->Root()):impl->base; }
 uint64_t DiskPrefixCache::ContainerLimitBytes() const { return impl->fileLimit; }
 uint64_t DiskPrefixCache::ContainerCount() const { return impl->ContainerIds().size(); }
 void DiskPrefixCache::PutMetadata(const std::string &key,const Json &value) {
     Check(!key.empty() && key.size()<=1024 && value.is_object(),"invalid_cache_metadata");
+    if (impl->v4Mode) {
+        const auto text=MetadataText(value); std::string error;
+        Check(impl->v4->PutMetadata(key,text,error),error.empty()?"v4_metadata_failed":error.c_str());
+        return;
+    }
     const auto text=MetadataText(value);
     auto writer=BeginWrite(text.size());
     const auto chunks=writer.StoreBytes(text.size(),[&](size_t offset,char *out,size_t bytes) { memcpy(out,text.data()+offset,bytes); });
@@ -1761,6 +1917,12 @@ void DiskPrefixCache::PutMetadata(const std::string &key,const Json &value) {
     impl->Consume(db,writer.state->id,writer.state->remaining,charge);
 }
 Json DiskPrefixCache::GetMetadata(const std::string &key) const {
+    if (impl->v4Mode) {
+        std::string text,error;
+        if (!impl->v4->GetMetadata(key,text,error)) return Json();
+        std::string parseError; const auto parsed=Json::parse(text,parseError);
+        Check(parseError.empty(),"cache_metadata_descriptor"); return parsed;
+    }
     Lease lease(impl->root/".lease",LOCK_SH); Database db(impl->dbPath);
     Statement query(db.value,"SELECT state FROM metadata WHERE key=?"); query.Text(1,key);
     if (!query.Row()) return Json();
@@ -1768,6 +1930,14 @@ Json DiskPrefixCache::GetMetadata(const std::string &key) const {
     Check(error.empty(),"cache_metadata_descriptor"); return impl->ParseState(db,descriptor);
 }
 Json DiskPrefixCache::CapacityStatus() const {
+    if (impl->v4Mode) {
+        const uint64_t live=impl->v4->LiveBytes();
+        return Json::object{{"limit_bytes",std::to_string(impl->limit)},
+            {"file_bytes","0"},{"physical_bytes",std::to_string(live)},
+            {"reserved_bytes","0"},{"shrink_debt","0"},
+            {"phase",live>impl->limit?"shrinking":"ready"},{"policy","fifo-new-write-first"},
+            {"storage_format","4"},{"live_checkpoints",std::to_string(impl->v4->LiveCheckpoints())}};
+    }
     Lease lease(impl->root/".lease",LOCK_SH); Database db(impl->dbPath);
     const auto physical=impl->PhysicalBytes(),reserved=Add(db.Scalar("SELECT COALESCE(SUM(bytes),0) FROM reservations"),
         Add(db.Scalar("SELECT COALESCE(SUM(control_bytes),0) FROM checkpoints"),
@@ -1795,11 +1965,13 @@ using fastllm::prefix_v4::AlignUp;
 using fastllm::prefix_v4::AppendRecordToFile;
 using fastllm::prefix_v4::DecodeCommit;
 using fastllm::prefix_v4::DecodeErase;
+using fastllm::prefix_v4::DecodeMetadata;
 using fastllm::prefix_v4::DecodeObjectBatchPayload;
 using fastllm::prefix_v4::DecodeObjectList;
 using fastllm::prefix_v4::DecodePrepare;
 using fastllm::prefix_v4::EncodeCommit;
 using fastllm::prefix_v4::EncodeErase;
+using fastllm::prefix_v4::EncodeMetadata;
 using fastllm::prefix_v4::EncodeObjectBatchPayload;
 using fastllm::prefix_v4::EncodeObjectList;
 using fastllm::prefix_v4::EncodePrepare;
@@ -1816,6 +1988,7 @@ using fastllm::prefix_v4::kObjectKvNode;
 using fastllm::prefix_v4::kRecordErase;
 using fastllm::prefix_v4::kRecordHeaderBytes;
 using fastllm::prefix_v4::kRecordManifestCommit;
+using fastllm::prefix_v4::kRecordMetadata;
 using fastllm::prefix_v4::kRecordManifestPrepare;
 using fastllm::prefix_v4::kRecordObjectBatch;
 
@@ -1870,7 +2043,13 @@ struct DiskPrefixV4Store::Impl {
             "CREATE TABLE IF NOT EXISTS roots(identity TEXT NOT NULL,key TEXT NOT NULL,"
             "root TEXT NOT NULL,sequence INTEGER NOT NULL,bytes INTEGER NOT NULL,"
             "live INTEGER NOT NULL,PRIMARY KEY(identity,key));"
-            "CREATE INDEX IF NOT EXISTS roots_live ON roots(live,sequence);");
+            "CREATE INDEX IF NOT EXISTS roots_live ON roots(live,sequence);"
+            // Checkpoint descriptors and durable key/value metadata live in the
+            // control log as METADATA records; these tables are only the
+            // projection that RebuildIndex restores.
+            "CREATE TABLE IF NOT EXISTS checkpoints(identity TEXT NOT NULL,key TEXT NOT NULL,"
+            "metadata TEXT NOT NULL,sequence INTEGER NOT NULL,PRIMARY KEY(identity,key));"
+            "CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);");
     }
     void SetMeta(const std::string &key, const std::string &value) {
         Statement put(database->value, "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)");
@@ -2179,6 +2358,37 @@ bool DiskPrefixV4Store::RebuildIndex(std::string &error) {
                 Statement retire(impl->database->value,
                                  "UPDATE roots SET live=0 WHERE identity=? AND key=?");
                 retire.Text(1, erase.identity); retire.Text(2, erase.key); retire.Run();
+            } else if (record.header.type == kRecordMetadata) {
+                prefix_v4::MetadataRecord metadata;
+                if (!DecodeMetadata(payloadText.data(), payloadText.size(), metadata, error)) {
+                    return false;
+                }
+                // Two namespaces share the record type: "checkpoint:" carries a
+                // checkpoint descriptor, "kv:" carries durable key/value data.
+                const std::string checkpointPrefix = "checkpoint:";
+                const std::string kvPrefix = "kv:";
+                if (metadata.key.compare(0, checkpointPrefix.size(), checkpointPrefix) == 0) {
+                    // value = identity '\n' descriptor JSON
+                    const size_t separator = metadata.value.find('\n');
+                    if (separator == std::string::npos) {
+                        error = "v4_checkpoint_metadata";
+                        return false;
+                    }
+                    Statement upsert(impl->database->value,
+                                     "INSERT OR REPLACE INTO checkpoints(identity,key,metadata,sequence) "
+                                     "VALUES(?,?,?,?)");
+                    upsert.Text(1, metadata.value.substr(0, separator));
+                    upsert.Text(2, metadata.key.substr(checkpointPrefix.size()));
+                    upsert.Text(3, metadata.value.substr(separator + 1));
+                    upsert.Number(4, record.header.sequence);
+                    upsert.Run();
+                } else if (metadata.key.compare(0, kvPrefix.size(), kvPrefix) == 0) {
+                    Statement upsert(impl->database->value,
+                                     "INSERT OR REPLACE INTO kv(key,value) VALUES(?,?)");
+                    upsert.Text(1, metadata.key.substr(kvPrefix.size()));
+                    upsert.Text(2, metadata.value);
+                    upsert.Run();
+                }
             }
         }
         impl->sequence = maximum;
@@ -2196,6 +2406,88 @@ uint64_t DiskPrefixV4Store::LiveCheckpoints() const {
 }
 uint64_t DiskPrefixV4Store::LiveBytes() const {
     return impl->Scalar("SELECT COALESCE(SUM(bytes),0) FROM roots WHERE live=1");
+}
+
+bool DiskPrefixV4Store::CommitCheckpoint(const std::string &key, const std::string &identity,
+                                         const std::vector<Object> &objects,
+                                         const std::string &metadata, uint64_t *outSequence,
+                                         std::string &error) {
+    error.clear();
+    if (metadata.empty()) { error = "v4_checkpoint_metadata"; return false; }
+    if (!Commit(key, identity, objects, outSequence, error)) return false;
+    // The descriptor is appended as a METADATA record so the projection can be
+    // rebuilt from the log alone; value = identity '\n' descriptor JSON.
+    prefix_v4::MetadataRecord record;
+    record.sequence = impl->sequence + 1;
+    record.key = "checkpoint:" + key;
+    record.value = identity + "\n" + metadata;
+    const std::vector<char> payload = EncodeMetadata(record);
+    if (!AppendRecordToFile(impl->logPath.string(), kRecordMetadata, ++impl->sequence,
+                            std::string(payload.data(), payload.size()), nullptr, error)) {
+        --impl->sequence;
+        return false;
+    }
+    Statement upsert(impl->database->value,
+                     "INSERT OR REPLACE INTO checkpoints(identity,key,metadata,sequence) VALUES(?,?,?,?)");
+    upsert.Text(1, identity);
+    upsert.Text(2, key);
+    upsert.Text(3, metadata);
+    upsert.Number(4, impl->sequence);
+    upsert.Run();
+    impl->SetMeta("sequence", std::to_string(impl->sequence));
+    if (outSequence != nullptr) *outSequence = impl->sequence;
+    return true;
+}
+
+std::vector<DiskPrefixV4Store::CheckpointRow> DiskPrefixV4Store::Checkpoints() const {
+    std::vector<CheckpointRow> rows;
+    // Only live roots: a checkpoint retired by an ERASE record must not be
+    // returned even if its descriptor row still exists.
+    Statement query(impl->database->value,
+                    "SELECT c.identity,c.key,c.metadata,c.sequence FROM checkpoints c "
+                    "JOIN roots r ON r.identity=c.identity AND r.key=c.key WHERE r.live=1");
+    while (query.Row()) {
+        CheckpointRow row;
+        row.identity = query.Text(0);
+        row.key = query.Text(1);
+        row.metadata = query.Text(2);
+        row.sequence = query.Number(3);
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+bool DiskPrefixV4Store::PutMetadata(const std::string &key, const std::string &value,
+                                    std::string &error) {
+    error.clear();
+    if (key.empty()) { error = "v4_metadata_key"; return false; }
+    prefix_v4::MetadataRecord record;
+    record.sequence = impl->sequence + 1;
+    record.key = "kv:" + key;
+    record.value = value;
+    const std::vector<char> payload = EncodeMetadata(record);
+    if (!AppendRecordToFile(impl->logPath.string(), kRecordMetadata, ++impl->sequence,
+                            std::string(payload.data(), payload.size()), nullptr, error)) {
+        --impl->sequence;
+        return false;
+    }
+    Statement upsert(impl->database->value, "INSERT OR REPLACE INTO kv(key,value) VALUES(?,?)");
+    upsert.Text(1, key);
+    upsert.Text(2, value);
+    upsert.Run();
+    impl->SetMeta("sequence", std::to_string(impl->sequence));
+    return true;
+}
+
+bool DiskPrefixV4Store::GetMetadata(const std::string &key, std::string &value,
+                                    std::string &error) {
+    error.clear();
+    value.clear();
+    Statement query(impl->database->value, "SELECT value FROM kv WHERE key=?");
+    query.Text(1, key);
+    if (!query.Row()) return false;
+    value = query.Text(0);
+    return true;
 }
 
 bool DiskPrefixV4Store::Compact(std::string &error) {
