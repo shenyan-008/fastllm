@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -431,6 +432,156 @@ static void controlLogCrashClassification() {
     }
 }
 
+// ---------------------------------------------------------------- tree (§9) --
+// 增量 manifest 树：固定扇出 64、不可变节点、只复制右脊。
+
+static BundleRef Bundle(uint64_t start, uint64_t end, char fill) {
+    BundleRef bundle;
+    bundle.rank = uint32_t(start / 128);
+    bundle.layoutId = 0;
+    bundle.tokenStart = start;
+    bundle.tokenEnd = end;
+    bundle.bytes = 1024;
+    bundle.hash = Digest(fill);
+    return bundle;
+}
+
+static std::vector<BundleRef> Run(uint64_t from, uint64_t count, char fill) {
+    std::vector<BundleRef> out;
+    for (uint64_t i = 0; i < count; ++i) out.push_back(Bundle(from + i * 128, from + (i + 1) * 128, fill));
+    return out;
+}
+
+struct NodeStore {
+    std::map<std::string, std::string> nodes;
+    void Absorb(const std::vector<TreeNode> &written) {
+        for (const auto &node : written) nodes[node.hash] = node.bytes;
+    }
+    NodeResolver Resolver() {
+        return [this](const std::string &hash, std::string &bytes) {
+            const auto found = nodes.find(hash);
+            if (found == nodes.end()) return false;
+            bytes = found->second;
+            return true;
+        };
+    }
+};
+
+static void manifestTree() {
+    NodeStore store;
+    std::string root, error;
+    uint64_t tokens = 0;
+    std::vector<TreeNode> written;
+    std::vector<BundleRef> flattened;
+
+    // A small fresh tree is a single leaf.
+    CHECK(AppendManifestDelta("", 0, Run(0, 3, 'a'), store.Resolver(), written, root, tokens, error));
+    CHECK(tokens == 384 && written.size() == 1);
+    store.Absorb(written);
+    CHECK(FlattenManifest(root, store.Resolver(), flattened, error));
+    CHECK(flattened.size() == 3);
+    CHECK(flattened[0].tokenStart == 0 && flattened[2].tokenEnd == 384);
+
+    // Growing past 64 bundles adds a level: 2 leaves + 1 inner node.
+    {
+        NodeStore big;
+        std::vector<TreeNode> nodes;
+        std::string bigRoot;
+        uint64_t bigTokens = 0;
+        CHECK(AppendManifestDelta("", 0, Run(0, 70, 'b'), big.Resolver(), nodes, bigRoot, bigTokens,
+                                  error));
+        CHECK(nodes.size() == 3);
+        CHECK(bigTokens == 70 * 128);
+        big.Absorb(nodes);
+        std::vector<BundleRef> all;
+        CHECK(FlattenManifest(bigRoot, big.Resolver(), all, error));
+        CHECK(all.size() == 70);
+        CHECK(all[0].tokenStart == 0 && all[69].tokenEnd == 70 * 128);
+        // Appending one more bundle only rewrites the rightmost leaf and the
+        // root: the untouched left leaf keeps its hash and is not re-emitted.
+        const std::string leftLeaf = nodes.front().hash;
+        const std::string oldRoot = bigRoot;
+        std::vector<TreeNode> deltaNodes;
+        std::string newRoot;
+        uint64_t newTokens = 0;
+        CHECK(AppendManifestDelta(bigRoot, bigTokens, Run(bigTokens, 1, 'c'), big.Resolver(),
+                                  deltaNodes, newRoot, newTokens, error));
+        CHECK(deltaNodes.size() == 2);          // rightmost leaf + root only
+        CHECK(newRoot != oldRoot);
+        CHECK(newTokens == 71 * 128);
+        for (const auto &node : deltaNodes) CHECK(node.hash != leftLeaf);
+        big.Absorb(deltaNodes);
+        std::vector<BundleRef> grown;
+        CHECK(FlattenManifest(newRoot, big.Resolver(), grown, error));
+        CHECK(grown.size() == 71);
+        // The first 64 bundles are byte-identical to before (shared subtree).
+        for (size_t i = 0; i < 64; ++i) CHECK(grown[i].hash == all[i].hash);
+        CHECK(grown[70].tokenStart == bigTokens);
+    }
+
+    // Appending to the small leaf root keeps both the old and the new bundles.
+    {
+        std::vector<TreeNode> deltaNodes;
+        std::string grownRoot;
+        uint64_t grownTokens = 0;
+        CHECK(AppendManifestDelta(root, tokens, Run(tokens, 2, 'd'), store.Resolver(), deltaNodes,
+                                  grownRoot, grownTokens, error));
+        CHECK(deltaNodes.size() == 1 && grownTokens == 384 + 256);
+        store.Absorb(deltaNodes);
+        std::vector<BundleRef> grown;
+        CHECK(FlattenManifest(grownRoot, store.Resolver(), grown, error));
+        CHECK(grown.size() == 5);
+    }
+
+    // A delta that does not continue where the tree ends is refused.
+    {
+        std::vector<TreeNode> nodes;
+        std::string outRoot;
+        uint64_t outTokens = 0;
+        CHECK(!AppendManifestDelta(root, tokens, Run(0, 1, 'e'), store.Resolver(), nodes, outRoot,
+                                   outTokens, error));
+        CHECK(error == "v4_tree_delta_gap");
+        CHECK(!AppendManifestDelta(root, tokens, {}, store.Resolver(), nodes, outRoot, outTokens,
+                                   error));
+        CHECK(error == "v4_tree_empty_delta");
+        std::vector<BundleRef> forged = Run(384, 1, 'f');
+        forged[0].hash = "not-a-digest";
+        CHECK(!AppendManifestDelta(root, tokens, forged, store.Resolver(), nodes, outRoot, outTokens,
+                                   error));
+        CHECK(error == "v4_tree_bundle_digest");
+        // A root that cannot be fetched is an error, not an empty tree.
+        CHECK(!AppendManifestDelta(Digest('9'), 0, Run(0, 1, '0'), store.Resolver(), nodes, outRoot,
+                                   outTokens, error));
+        CHECK(error == "v4_tree_node_missing");
+    }
+
+    // Flatten refuses a cycle and a missing node.
+    {
+        NodeStore broken;
+        std::vector<TreeNode> cycle;
+        std::string cycleRoot;
+        uint64_t cycleTokens = 0;
+        CHECK(AppendManifestDelta("", 0, Run(0, 3, '1'), broken.Resolver(), cycle, cycleRoot,
+                                  cycleTokens, error));
+        broken.Absorb(cycle);
+        // Point a node at itself: the resolver now returns a self-referencing node.
+        ManifestNode self;
+        self.leaf = false;
+        self.tokenStart = 0;
+        self.tokenEnd = 384;
+        self.children = {{0, 384, 100, cycleRoot}};
+        const std::vector<char> selfBytes = EncodeManifestNode(self);
+        broken.nodes[cycleRoot] = std::string(selfBytes.data(), selfBytes.size());
+        std::vector<BundleRef> out;
+        CHECK(!FlattenManifest(cycleRoot, broken.Resolver(), out, error));
+        CHECK(error == "v4_tree_cycle");
+        CHECK(!FlattenManifest(Digest('a'), broken.Resolver(), out, error));
+        CHECK(error == "v4_tree_node_missing");
+        CHECK(!FlattenManifest("not-a-digest", broken.Resolver(), out, error));
+        CHECK(error == "v4_tree_root_digest");
+    }
+}
+
 int main() {
     try {
         std::cout << "v4 header hex: " << Hex(EncodeRecordHeader(Batch(7, 64, Digest('a')))) << "\n";
@@ -441,6 +592,7 @@ int main() {
         objectBatchPayload();
         journalRecordCodecs();
         controlLogCrashClassification();
+        manifestTree();
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;

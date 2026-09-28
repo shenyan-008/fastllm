@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -198,6 +199,36 @@ std::vector<char> EncodeObjectList(const std::vector<ObjectListEntry> &entries);
 bool DecodeObjectList(const char *data, size_t size, std::vector<ObjectListEntry> &out,
                       std::string &error);
 constexpr uint32_t kMaxObjectListEntries = 4096;
+
+// ---------------------------------------------------------------------------
+// Incremental manifest tree (plan §9): fixed fan-out 64, immutable nodes, and
+// append-only path copying. Appending a delta rewrites only the rightmost leaf
+// and its ancestors; every untouched subtree keeps its old hash and stays
+// shared. Nodes are content-addressed, so the root hash names the whole tree.
+struct TreeNode {
+    std::string hash;
+    std::string bytes;
+    uint64_t tokenStart = 0;
+    uint64_t tokenEnd = 0;   // exclusive
+    bool leaf = false;
+};
+// Fetches a previously stored node by hash. Returning false means "not
+// available", which is an error rather than "empty node".
+using NodeResolver = std::function<bool(const std::string &hash, std::string &bytes)>;
+
+// `existingRoot` empty means a brand-new tree (existingTokens must then be 0).
+// `delta` must be contiguous and must start exactly at existingTokens, otherwise
+// a gap or an overlap would silently change the meaning of a token position.
+// Returns only the nodes that must be written; unchanged nodes are not repeated.
+bool AppendManifestDelta(const std::string &existingRoot, uint64_t existingTokens,
+                         const std::vector<BundleRef> &delta, const NodeResolver &resolver,
+                         std::vector<TreeNode> &outNodes, std::string &outRootHash,
+                         uint64_t &outTokens, std::string &error);
+
+// Walks the tree and returns every bundle in token order. Rejects a cycle, a
+// repeated node, a depth overflow and any range that escapes its parent.
+bool FlattenManifest(const std::string &root, const NodeResolver &resolver,
+                     std::vector<BundleRef> &out, std::string &error);
 
 // ---------------------------------------------------------------------------
 // Crash classification for a control log (plan §10.4). A record is only

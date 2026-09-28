@@ -701,6 +701,219 @@ bool ReadWholeFile(const std::string &path, std::string &out, std::string &error
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Incremental manifest tree (plan §9).
+
+namespace {
+
+struct TreeBuildNode {
+    std::string hash, bytes;
+    uint64_t start = 0, end = 0;
+    bool leaf = false;
+};
+
+void RecordNode(const TreeBuildNode &node, std::vector<TreeNode> &sink) {
+    TreeNode out;
+    out.hash = node.hash;
+    out.bytes = node.bytes;
+    out.tokenStart = node.start;
+    out.tokenEnd = node.end;
+    out.leaf = node.leaf;
+    sink.push_back(std::move(out));
+}
+
+TreeBuildNode MakeNode(const std::vector<char> &bytes, bool leaf, uint64_t start, uint64_t end) {
+    TreeBuildNode node;
+    node.bytes.assign(bytes.data(), bytes.size());
+    node.hash = DomainDigest("node", node.bytes);
+    node.start = start;
+    node.end = end;
+    node.leaf = leaf;
+    return node;
+}
+
+TreeBuildNode MakeLeaf(const std::vector<BundleRef> &bundles, std::vector<TreeNode> &sink) {
+    ManifestNode node;
+    node.leaf = true;
+    node.tokenStart = bundles.front().tokenStart;
+    node.tokenEnd = bundles.back().tokenEnd;
+    node.bundles = bundles;
+    const std::vector<char> bytes = EncodeManifestNode(node);
+    TreeBuildNode built = MakeNode(bytes, true, node.tokenStart, node.tokenEnd);
+    RecordNode(built, sink);
+    return built;
+}
+
+// Groups a contiguous level into parents of at most kMaxManifestFanout children.
+std::vector<TreeBuildNode> BuildLevel(const std::vector<TreeBuildNode> &children,
+                                      std::vector<TreeNode> &sink) {
+    std::vector<TreeBuildNode> parents;
+    for (size_t i = 0; i < children.size(); i += kMaxManifestFanout) {
+        const size_t count = std::min<size_t>(kMaxManifestFanout, children.size() - i);
+        ManifestNode node;
+        node.leaf = false;
+        node.tokenStart = children[i].start;
+        node.tokenEnd = children[i + count - 1].end;
+        for (size_t j = 0; j < count; ++j) {
+            node.children.push_back({children[i + j].start, children[i + j].end,
+                                     children[i + j].bytes.size(), children[i + j].hash});
+        }
+        const std::vector<char> bytes = EncodeManifestNode(node);
+        TreeBuildNode built = MakeNode(bytes, false, node.tokenStart, node.tokenEnd);
+        RecordNode(built, sink);
+        parents.push_back(std::move(built));
+    }
+    return parents;
+}
+
+// Splits an ordered bundle run into leaf nodes of at most kMaxManifestFanout.
+std::vector<TreeBuildNode> BuildLeaves(const std::vector<BundleRef> &bundles,
+                                       std::vector<TreeNode> &sink) {
+    std::vector<TreeBuildNode> leaves;
+    for (size_t i = 0; i < bundles.size(); i += kMaxManifestFanout) {
+        const size_t count = std::min<size_t>(kMaxManifestFanout, bundles.size() - i);
+        std::vector<BundleRef> group(bundles.begin() + i, bundles.begin() + i + count);
+        leaves.push_back(MakeLeaf(group, sink));
+    }
+    return leaves;
+}
+
+// Fetches an existing node. Re-fetched siblings are never recorded in the sink,
+// which is what keeps untouched subtrees shared instead of rewritten.
+bool FetchNode(const NodeResolver &resolver, const std::string &hash, TreeBuildNode &out,
+               std::string &error) {
+    std::string bytes;
+    if (!resolver || !resolver(hash, bytes)) {
+        error = "v4_tree_node_missing";
+        return false;
+    }
+    out.bytes = std::move(bytes);
+    out.hash = hash;
+    return true;
+}
+
+} // namespace
+
+bool AppendManifestDelta(const std::string &existingRoot, uint64_t existingTokens,
+                         const std::vector<BundleRef> &delta, const NodeResolver &resolver,
+                         std::vector<TreeNode> &outNodes, std::string &outRootHash,
+                         uint64_t &outTokens, std::string &error) {
+    outNodes.clear();
+    outRootHash.clear();
+    outTokens = existingTokens;
+    error.clear();
+    if (delta.empty()) return Fail(error, "v4_tree_empty_delta");
+    uint64_t expected = existingTokens;
+    for (const auto &bundle : delta) {
+        // The delta must continue exactly where the tree ends: a gap or an
+        // overlap would silently change what a token position means.
+        if (bundle.tokenStart != expected || bundle.tokenEnd <= bundle.tokenStart) {
+            return Fail(error, "v4_tree_delta_gap");
+        }
+        if (bundle.bytes == 0 || bundle.bytes > kMaxObjectBytes) {
+            return Fail(error, "v4_tree_bundle_bytes");
+        }
+        if (!IsDigest(bundle.hash)) return Fail(error, "v4_tree_bundle_digest");
+        expected = bundle.tokenEnd;
+    }
+
+    std::vector<TreeBuildNode> level;
+    if (existingRoot.empty()) {
+        if (existingTokens != 0) return Fail(error, "v4_tree_missing_root");
+        level = BuildLeaves(delta, outNodes);
+    } else {
+        std::vector<ManifestNode> spine;
+        std::vector<TreeBuildNode> spineNodes;
+        std::string hash = existingRoot;
+        uint64_t depth = 0;
+        while (true) {
+            TreeBuildNode raw;
+            if (!FetchNode(resolver, hash, raw, error)) return false;
+            ManifestNode node;
+            if (!DecodeManifestNode(raw.bytes.data(), raw.bytes.size(), depth, false, 0, 0, node,
+                                    error)) {
+                return false;
+            }
+            raw.leaf = node.leaf;
+            raw.start = node.tokenStart;
+            raw.end = node.tokenEnd;
+            spine.push_back(node);
+            spineNodes.push_back(std::move(raw));
+            if (node.leaf) break;
+            hash = node.children.back().hash;
+            if (++depth > kMaxManifestDepth) return Fail(error, "v4_tree_depth");
+        }
+        if (!spine.back().leaf) return Fail(error, "v4_tree_shape");
+        if (spineNodes.back().end != existingTokens) return Fail(error, "v4_tree_token_mismatch");
+        std::vector<BundleRef> tail = spine.back().bundles;
+        tail.insert(tail.end(), delta.begin(), delta.end());
+        std::vector<TreeBuildNode> replacement = BuildLeaves(tail, outNodes);
+        for (size_t levelIndex = spine.size(); levelIndex-- > 1;) {
+            const ManifestNode &parent = spine[levelIndex - 1];
+            std::vector<TreeBuildNode> children;
+            for (size_t i = 0; i + 1 < parent.children.size(); ++i) {
+                const ChildRef &child = parent.children[i];
+                TreeBuildNode raw;
+                if (!FetchNode(resolver, child.hash, raw, error)) return false;
+                raw.start = child.tokenStart;
+                raw.end = child.tokenEnd;
+                children.push_back(std::move(raw));
+            }
+            children.insert(children.end(), replacement.begin(), replacement.end());
+            replacement = BuildLevel(children, outNodes);
+        }
+        level = replacement;
+    }
+    while (level.size() > 1) level = BuildLevel(level, outNodes);
+    if (level.size() != 1) return Fail(error, "v4_tree_root");
+    outRootHash = level.front().hash;
+    outTokens = level.front().end;
+    return true;
+}
+
+bool FlattenManifest(const std::string &root, const NodeResolver &resolver,
+                     std::vector<BundleRef> &out, std::string &error) {
+    out.clear();
+    error.clear();
+    if (!IsDigest(root)) return Fail(error, "v4_tree_root_digest");
+    struct Frame {
+        std::string hash;
+        uint64_t depth = 0;
+    };
+    std::set<std::string> visited;
+    // Explicit stack: a hostile deep tree cannot overflow the C++ stack here.
+    std::vector<Frame> stack;
+    stack.push_back({root, 0});
+    while (!stack.empty()) {
+        const Frame frame = stack.back();
+        stack.pop_back();
+        // A node reached twice means the structure is not a tree.
+        if (!visited.insert(frame.hash).second) return Fail(error, "v4_tree_cycle");
+        TreeBuildNode raw;
+        if (!FetchNode(resolver, frame.hash, raw, error)) return false;
+        ManifestNode node;
+        if (!DecodeManifestNode(raw.bytes.data(), raw.bytes.size(), frame.depth, false, 0, 0, node,
+                                error)) {
+            return false;
+        }
+        if (node.leaf) {
+            for (const auto &bundle : node.bundles) out.push_back(bundle);
+            continue;
+        }
+        // Push in reverse so the leftmost child is processed first.
+        for (size_t i = node.children.size(); i-- > 0;) {
+            stack.push_back({node.children[i].hash, frame.depth + 1});
+        }
+    }
+    // The flattened bundles must be contiguous: a gap means a lost token range.
+    for (size_t i = 1; i < out.size(); ++i) {
+        if (out[i].tokenStart != out[i - 1].tokenEnd) {
+            return Fail(error, "v4_tree_flatten_gap");
+        }
+    }
+    return true;
+}
+
 
 } // namespace prefix_v4
 } // namespace fastllm
