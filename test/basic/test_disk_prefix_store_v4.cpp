@@ -703,6 +703,46 @@ static void migrateLegacyToV4(const fs::path &root) {
     CHECK(again.size() == 1 && again.begin()->second == payload);
 }
 
+
+// §11.2：同一 root 的两个实例（各自 flock fd）并发提交必须串行化且不丢
+static void crossProcessAppendLease(const fs::path &root) {
+    std::string error;
+    auto first = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    auto second = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(first != nullptr && second != nullptr);
+    if (!first || !second) return;
+    const std::string identity = DiskPrefixCache::Digest("lease-identity");
+    std::atomic<int> failures{0};
+    auto work = [&](DiskPrefixV4Store *store, int tag) {
+        for (int i = 0; i < 5; ++i) {
+            const auto object = MakeObject(std::string(size_t(200 + i), char('a' + tag)), 1);
+            const std::string key =
+                DiskPrefixCache::Digest(std::to_string(tag) + ":lease:" + std::to_string(i));
+            const std::string descriptor =
+                "{\"state\":\"" + DiskPrefixCache::Digest(key) + "\"}";
+            uint64_t sequence = 0;
+            std::string localError;
+            if (!store->CommitCheckpoint(key, identity, {object}, descriptor, &sequence,
+                                         localError)) {
+                ++failures;
+            }
+        }
+    };
+    std::thread one(work, first.get(), 1);
+    std::thread two(work, second.get(), 2);
+    one.join();
+    two.join();
+    CHECK(failures.load() == 0);
+    CHECK(first->Checkpoints().size() == 10);
+    // 无争用后，维护路径（独占 lifecycle）必须能成功，且数据仍在
+    error.clear();
+    CHECK(first->RebuildIndex(error));
+    CHECK(first->Checkpoints().size() == 10);
+    error.clear();
+    CHECK(second->Compact(error));
+    CHECK(second->Checkpoints().size() == 10);
+}
+
 int main() {
     const fs::path tmp = TempRoot();
     std::cout << "v4 store test root: " << tmp << "\n";
@@ -714,6 +754,7 @@ int main() {
         v4CacheInterface(tmp / "cache-v4");
         batchingAndFifo(tmp / "batch-fifo");
         catalogActorSerializes(tmp / "actor");
+        crossProcessAppendLease(tmp / "root-lease");
         journalTimingCounters(tmp / "journal-timing");
         rebuildRejectsCorruptPayload(tmp / "rebuild-corrupt");
         v4RejectsInvalidState(tmp / "v4-state");

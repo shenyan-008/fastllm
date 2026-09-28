@@ -2211,6 +2211,33 @@ struct DiskPrefixV4Store::Impl {
         if (pendingBytes >= (uint64_t(8) << 20)) return FlushObjects(error);
         return true;
     }
+    // §11.2：跨进程锁序固定为"先 lifecycle，再 append"，禁止逆序。
+    // 正常提交取 lifecycle 共享 + append 独占；GC/rebuild 取 lifecycle 独占
+    // （非阻塞尝试，失败即 cache_busy，不持 append 等 reader 释放）。
+    struct RootLocks {
+        int lifecycle = -1, append = -1;
+        ~RootLocks() {
+            if (append >= 0) { flock(append, LOCK_UN); close(append); }
+            if (lifecycle >= 0) { flock(lifecycle, LOCK_UN); close(lifecycle); }
+        }
+    };
+    bool AcquireLocks(RootLocks &locks, bool exclusiveLifecycle, bool blocking,
+                      std::string &error) {
+        const int lifecycle = open((root / ".lifecycle").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (lifecycle < 0) { error = "v4_lifecycle_open"; return false; }
+        const int lifecycleOp = (exclusiveLifecycle ? LOCK_EX : LOCK_SH) | (blocking ? 0 : LOCK_NB);
+        if (flock(lifecycle, lifecycleOp) != 0) { close(lifecycle); error = "cache_busy"; return false; }
+        locks.lifecycle = lifecycle;
+        const int append = open((root / ".append").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (append < 0) { error = "v4_append_open"; return false; }
+        if (flock(append, LOCK_EX | (blocking ? 0 : LOCK_NB)) != 0) {
+            close(append);
+            error = "cache_busy";
+            return false;
+        }
+        locks.append = append;
+        return true;
+    }
     uint64_t Scalar(const char *sql) {
         Statement query(database->value, sql);
         return query.Row() ? query.Number(0) : 0;
@@ -2275,6 +2302,15 @@ bool DiskPrefixV4Store::Commit(const std::string &key, const std::string &identi
 }
 
 bool DiskPrefixV4Store::CommitLocked(const std::string &key, const std::string &identity,
+                               const std::vector<Object> &objects, uint64_t *outSequence,
+                               std::string &error) {
+    error.clear();
+    Impl::RootLocks locks;
+    if (!impl->AcquireLocks(locks, false, true, error)) return false;
+    return CommitBareLocked(key, identity, objects, outSequence, error);
+}
+
+bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::string &identity,
                                const std::vector<Object> &objects, uint64_t *outSequence,
                                std::string &error) {
     // Never rely on a caller-provided error being empty: a stale message would
@@ -2420,6 +2456,14 @@ bool DiskPrefixV4Store::RebuildIndex(std::string &error) {
 }
 
 bool DiskPrefixV4Store::RebuildIndexLocked(std::string &error) {
+    error.clear();
+    Impl::RootLocks locks;
+    // 维护路径用非阻塞独占：拿不到就报 cache_busy，绝不持 append 等 reader。
+    if (!impl->AcquireLocks(locks, true, false, error)) return false;
+    return RebuildIndexBareLocked(error);
+}
+
+bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
     error.clear();
     try {
         impl->database->Exec("DELETE FROM objects; DELETE FROM roots;");
@@ -2582,7 +2626,10 @@ bool DiskPrefixV4Store::CommitCheckpointLocked(const std::string &key, const std
                                          std::string &error) {
     error.clear();
     if (metadata.empty()) { error = "v4_checkpoint_metadata"; return false; }
-    if (!CommitLocked(key, identity, objects, outSequence, error)) return false;
+    // 外层一次性持有 root 租约，内部走 Bare 版本，避免同进程 flock 自锁。
+    Impl::RootLocks locks;
+    if (!impl->AcquireLocks(locks, false, true, error)) return false;
+    if (!CommitBareLocked(key, identity, objects, outSequence, error)) return false;
     // The descriptor is appended as a METADATA record so the projection can be
     // rebuilt from the log alone; value = identity '\n' descriptor JSON.
     prefix_v4::MetadataRecord record;
@@ -2715,6 +2762,8 @@ bool DiskPrefixV4Store::Compact(std::string &error) {
 
 bool DiskPrefixV4Store::CompactLocked(std::string &error) {
     error.clear();
+    Impl::RootLocks locks;
+    if (!impl->AcquireLocks(locks, true, false, error)) return false;
     try {
         // Collect every object reachable from a live root.
         std::set<std::string> keep;
@@ -2797,7 +2846,7 @@ bool DiskPrefixV4Store::CompactLocked(std::string &error) {
         fs::rename(temporary, impl->logPath, renameError);
         if (renameError) { error = "v4_compact_rename"; return false; }
         SyncDirectory(impl->root);
-        return RebuildIndexLocked(error);
+        return RebuildIndexBareLocked(error);   // 已持独占租约，不可再次取锁
     } catch (const std::exception &exception) {
         error = exception.what();
         return false;

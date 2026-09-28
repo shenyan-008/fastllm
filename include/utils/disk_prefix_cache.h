@@ -199,6 +199,11 @@ private:
                                 uint64_t *outSequence, std::string &error);
     bool PutMetadataLocked(const std::string &key, const std::string &value, std::string &error);
     bool RebuildIndexLocked(std::string &error);
+    // 持有 root 租约后的实现体（§11.2 锁序：先 lifecycle，再 append）。
+    bool CommitBareLocked(const std::string &key, const std::string &identity,
+                          const std::vector<Object> &objects, uint64_t *outSequence,
+                          std::string &error);
+    bool RebuildIndexBareLocked(std::string &error);
     bool CompactLocked(std::string &error);
 public:
     // Durable key/value metadata (startup identity, cost profile, ...).
