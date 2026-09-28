@@ -10,6 +10,10 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <atomic>
+#include <mutex>
+#include <set>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -347,6 +351,47 @@ static void batchingAndFifo(const fs::path &root) {
     }
 }
 
+
+// P2：catalog actor——并发提交必须被串行化，序号唯一且不丢。
+static void catalogActorSerializes(const fs::path &root) {
+    std::string error;
+    auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(store != nullptr);
+    if (!store) { std::cerr << "actor open: " << error << "\n"; return; }
+    const int threads = 8, per = 3;
+    std::atomic<int> failures{0};
+    std::mutex guard;
+    std::set<uint64_t> sequences;
+    std::vector<std::thread> workers;
+    for (int t = 0; t < threads; ++t) {
+        workers.emplace_back([&, t] {
+            for (int i = 0; i < per; ++i) {
+                const std::string payload = std::string(128, char('a' + t)) + std::to_string(i);
+                const auto object = MakeObject(payload, 1);
+                const std::string key =
+                    DiskPrefixCache::Digest(std::to_string(t) + ":" + std::to_string(i));
+                const std::string descriptor =
+                    "{\"state\":\"" + DiskPrefixCache::Digest(key) + "\"}";
+                uint64_t sequence = 0;
+                std::string localError;
+                if (!store->CommitCheckpoint(key, DiskPrefixCache::Digest("actor-identity"),
+                                             {object}, descriptor, &sequence, localError)) {
+                    ++failures;
+                    return;
+                }
+                std::lock_guard<std::mutex> lock(guard);
+                // 单写者下每个检查点的发布序号必须唯一
+                if (!sequences.insert(sequence).second) ++failures;
+            }
+        });
+    }
+    for (auto &worker : workers) worker.join();
+    CHECK(failures.load() == 0);
+    CHECK(store->LiveCheckpoints() == uint64_t(threads * per));
+    CHECK(store->Checkpoints().size() == size_t(threads * per));
+    CHECK(sequences.size() == size_t(threads * per));
+}
+
 int main() {
     const fs::path tmp = TempRoot();
     std::cout << "v4 store test root: " << tmp << "\n";
@@ -357,6 +402,7 @@ int main() {
         quotaEvictionAndCompaction(tmp / "quota");
         v4CacheInterface(tmp / "cache-v4");
         batchingAndFifo(tmp / "batch-fifo");
+        catalogActorSerializes(tmp / "actor");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;

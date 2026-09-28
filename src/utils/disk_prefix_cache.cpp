@@ -3,6 +3,7 @@
 #include "utils/disk_prefix_format_v4.h"
 #include <openssl/evp.h>
 #include "../../third_party/flexkv_ssd/transfer.h"
+#include <deque>
 #include <future>
 #include <thread>
 #include <condition_variable>
@@ -2030,6 +2031,7 @@ bool V4ReadRecord(const fs::path &path, uint64_t offset, prefix_v4::RecordHeader
 } // namespace
 
 struct DiskPrefixV4Store::Impl {
+    ~Impl() { StopActor(); }
     fs::path root, logPath, dbPath;
     uint64_t quota = 0;
     std::unique_ptr<Database> database;
@@ -2039,6 +2041,60 @@ struct DiskPrefixV4Store::Impl {
     struct PendingObject { std::string hash; uint32_t kind; std::string bytes; };
     std::vector<PendingObject> pendingObjects;
     uint64_t pendingBytes = 0;
+    // ---- catalog actor（方案 §11.1：每 canonical root 单写者）----
+    // 所有会改控制日志/catalog 的操作都在**同一个线程**上执行：sequence 分配、
+    // 发布顺序与 SQLite 写因此天然串行，调用方只等待结果，不并发写库。
+    std::thread actor;
+    std::mutex actorMutex;
+    std::condition_variable actorCv;
+    std::deque<std::function<void()>> actorQueue;
+    bool actorStopping = false;
+    std::thread::id actorId;
+
+    void ActorLoop() {
+        actorId = std::this_thread::get_id();
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lock(actorMutex);
+                actorCv.wait(lock, [this] { return actorStopping || !actorQueue.empty(); });
+                if (actorStopping && actorQueue.empty()) return;
+                job = std::move(actorQueue.front());
+                actorQueue.pop_front();
+            }
+            job();
+        }
+    }
+    void StartActor() {
+        actor = std::thread([this] { ActorLoop(); });
+    }
+    void StopActor() {
+        {
+            std::lock_guard<std::mutex> lock(actorMutex);
+            actorStopping = true;
+        }
+        actorCv.notify_all();
+        if (actor.joinable()) actor.join();
+    }
+    // 已在 actor 线程上就直接执行（例如 Open 里的重建），否则投递并等待。
+    bool RunActor(const std::function<bool()> &job, std::string &error) {
+        if (std::this_thread::get_id() == actorId) {
+            try { return job(); } catch (const std::exception &e) { error = e.what(); return false; }
+        }
+        std::promise<bool> finished;
+        auto future = finished.get_future();
+        {
+            std::lock_guard<std::mutex> lock(actorMutex);
+            if (actorStopping) { error = "v4_actor_stopping"; return false; }
+            actorQueue.push_back([&job, &error, &finished] {
+                try { finished.set_value(job()); }
+                catch (const std::exception &e) { error = e.what(); finished.set_value(false); }
+                catch (...) { error = "v4_actor_exception"; finished.set_value(false); }
+            });
+        }
+        actorCv.notify_one();
+        return future.get();
+    }
 
     void Schema() {
         database->Exec(
@@ -2185,10 +2241,13 @@ std::unique_ptr<DiskPrefixV4Store> DiskPrefixV4Store::Open(const std::string &pr
         impl->sequence = stored.empty() ? 0 : std::stoull(stored);
         if (initialized.empty()) {
             auto store = std::unique_ptr<DiskPrefixV4Store>(new DiskPrefixV4Store(std::move(impl)));
-            if (!store->RebuildIndex(error)) return nullptr;
+            store->impl->StartActor();
+            if (!store->RebuildIndex(error)) { store->impl->StopActor(); return nullptr; }
             return store;
         }
-        return std::unique_ptr<DiskPrefixV4Store>(new DiskPrefixV4Store(std::move(impl)));
+        auto store = std::unique_ptr<DiskPrefixV4Store>(new DiskPrefixV4Store(std::move(impl)));
+        store->impl->StartActor();
+        return store;
     } catch (const std::exception &exception) {
         error = exception.what();
         return nullptr;
@@ -2196,6 +2255,13 @@ std::unique_ptr<DiskPrefixV4Store> DiskPrefixV4Store::Open(const std::string &pr
 }
 
 bool DiskPrefixV4Store::Commit(const std::string &key, const std::string &identity,
+                               const std::vector<Object> &objects, uint64_t *outSequence,
+                               std::string &error) {
+    return impl->RunActor([&] { return CommitLocked(key, identity, objects, outSequence, error); },
+                          error);
+}
+
+bool DiskPrefixV4Store::CommitLocked(const std::string &key, const std::string &identity,
                                const std::vector<Object> &objects, uint64_t *outSequence,
                                std::string &error) {
     // Never rely on a caller-provided error being empty: a stale message would
@@ -2333,6 +2399,10 @@ bool DiskPrefixV4Store::Load(const std::string &key, std::string &identity,
 }
 
 bool DiskPrefixV4Store::RebuildIndex(std::string &error) {
+    return impl->RunActor([&] { return RebuildIndexLocked(error); }, error);
+}
+
+bool DiskPrefixV4Store::RebuildIndexLocked(std::string &error) {
     error.clear();
     try {
         impl->database->Exec("DELETE FROM objects; DELETE FROM roots;");
@@ -2450,9 +2520,18 @@ bool DiskPrefixV4Store::CommitCheckpoint(const std::string &key, const std::stri
                                          const std::vector<Object> &objects,
                                          const std::string &metadata, uint64_t *outSequence,
                                          std::string &error) {
+    return impl->RunActor([&] {
+        return CommitCheckpointLocked(key, identity, objects, metadata, outSequence, error);
+    }, error);
+}
+
+bool DiskPrefixV4Store::CommitCheckpointLocked(const std::string &key, const std::string &identity,
+                                         const std::vector<Object> &objects,
+                                         const std::string &metadata, uint64_t *outSequence,
+                                         std::string &error) {
     error.clear();
     if (metadata.empty()) { error = "v4_checkpoint_metadata"; return false; }
-    if (!Commit(key, identity, objects, outSequence, error)) return false;
+    if (!CommitLocked(key, identity, objects, outSequence, error)) return false;
     // The descriptor is appended as a METADATA record so the projection can be
     // rebuilt from the log alone; value = identity '\n' descriptor JSON.
     prefix_v4::MetadataRecord record;
@@ -2497,6 +2576,11 @@ std::vector<DiskPrefixV4Store::CheckpointRow> DiskPrefixV4Store::Checkpoints() c
 
 bool DiskPrefixV4Store::PutMetadata(const std::string &key, const std::string &value,
                                     std::string &error) {
+    return impl->RunActor([&] { return PutMetadataLocked(key, value, error); }, error);
+}
+
+bool DiskPrefixV4Store::PutMetadataLocked(const std::string &key, const std::string &value,
+                                    std::string &error) {
     error.clear();
     if (key.empty()) { error = "v4_metadata_key"; return false; }
     prefix_v4::MetadataRecord record;
@@ -2529,6 +2613,10 @@ bool DiskPrefixV4Store::GetMetadata(const std::string &key, std::string &value,
 }
 
 bool DiskPrefixV4Store::Compact(std::string &error) {
+    return impl->RunActor([&] { return CompactLocked(error); }, error);
+}
+
+bool DiskPrefixV4Store::CompactLocked(std::string &error) {
     error.clear();
     try {
         // Collect every object reachable from a live root.
@@ -2612,7 +2700,7 @@ bool DiskPrefixV4Store::Compact(std::string &error) {
         fs::rename(temporary, impl->logPath, renameError);
         if (renameError) { error = "v4_compact_rename"; return false; }
         SyncDirectory(impl->root);
-        return RebuildIndex(error);
+        return RebuildIndexLocked(error);
     } catch (const std::exception &exception) {
         error = exception.what();
         return false;

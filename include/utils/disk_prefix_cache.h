@@ -185,6 +185,18 @@ public:
                           uint64_t *outSequence, std::string &error);
     // Live checkpoints only: a root retired by an ERASE record is excluded.
     std::vector<CheckpointRow> Checkpoints() const;
+private:
+    // 内部实现：只允许在 catalog actor 线程上执行（见 §11.1 单写者）。
+    bool CommitLocked(const std::string &key, const std::string &identity,
+                      const std::vector<Object> &objects, uint64_t *outSequence,
+                      std::string &error);
+    bool CommitCheckpointLocked(const std::string &key, const std::string &identity,
+                                const std::vector<Object> &objects, const std::string &metadata,
+                                uint64_t *outSequence, std::string &error);
+    bool PutMetadataLocked(const std::string &key, const std::string &value, std::string &error);
+    bool RebuildIndexLocked(std::string &error);
+    bool CompactLocked(std::string &error);
+public:
     // Durable key/value metadata (startup identity, cost profile, ...).
     bool PutMetadata(const std::string &key, const std::string &value, std::string &error);
     bool GetMetadata(const std::string &key, std::string &value, std::string &error);
