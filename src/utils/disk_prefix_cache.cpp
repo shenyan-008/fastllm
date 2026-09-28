@@ -82,7 +82,8 @@ constexpr size_t RecordHeaderBytes = 128;
 constexpr size_t BatchBytes = DiskPrefixCache::BatchBytes;
 constexpr size_t PendingBytes = 16 << 20;
 constexpr uint64_t CatalogHeadroom = 1 << 20;
-constexpr const char *FormatText = "fastllm-prefix-v3 packed-log-1\n";
+constexpr const char *LegacyFormatText = "fastllm-prefix-v3 packed-log-1\n";
+constexpr const char *FormatText = "fastllm-prefix-v3 packed-log-2\n";
 constexpr uint64_t PackedRecord = 1, CommitRecord = 2, EraseRecord = 3, MetadataRecord = 4;
 constexpr size_t MaxMetadataBytes = DiskPrefixCache::MaxMetadataBytes;
 const char ContainerMagic[8] = {'F','L','K','V','3','P','0','1'};
@@ -417,6 +418,7 @@ struct DiskPrefixCache::Impl {
     std::string identity,family;
     uint64_t limit,fileLimit;
     int ioThreads;
+    bool manifestRecordHash = true;
     std::atomic<bool> healthy{true},stopping{false},needsMaintenance{false};
     std::thread maintenance;
     std::mutex maintenanceMutex;
@@ -437,7 +439,12 @@ struct DiskPrefixCache::Impl {
         if (fs::exists(base)) {
             if (!fs::exists(base/"FORMAT")) {
                 Check(fs::is_empty(base),"cache_legacy_v3_requires_explicit_migration");
-            } else Check(!fs::is_symlink(base/"FORMAT") && ReadText(base/"FORMAT")==FormatText,"cache_unsupported_format");
+            } else {
+                Check(!fs::is_symlink(base/"FORMAT"),"cache_unsupported_format");
+                const auto format=ReadText(base/"FORMAT");
+                Check(format==LegacyFormatText || format==FormatText,"cache_unsupported_format");
+                manifestRecordHash=format==FormatText;
+            }
         }
         PrivateDirectory(root);
         {
@@ -450,6 +457,7 @@ struct DiskPrefixCache::Impl {
                 try { WriteExact(fd,FormatText,strlen(FormatText)); Check(fdatasync(fd)==0,"cache_format_sync"); close(fd); }
                 catch (...) { close(fd); throw; }
                 SyncDirectory(base);
+                manifestRecordHash=true;
             }
             Recover(false);
             Lease metadata(root/".metadata",LOCK_EX);
@@ -541,6 +549,14 @@ struct DiskPrefixCache::Impl {
               "cache_object_location");
         return true;
     }
+    std::string RecordHash(uint64_t kind,const char *payload,uint64_t bytes) const {
+        if (!manifestRecordHash || kind!=PackedRecord)
+            return DiskPrefixCache::Digest(payload,bytes);
+        Check(bytes>=8,"cache_packed_table");
+        const uint64_t count=GetU64(payload);
+        Check(count>0 && count<=512 && 8+count*72<=bytes,"cache_packed_table");
+        return DiskPrefixCache::Digest(payload,8+count*72);
+    }
     std::vector<char> ReadRecord(uint64_t container,uint64_t offset,uint64_t physical,RecordHeader *parsed=nullptr) const {
         Check(physical>=Alignment && physical<=RecordPhysicalBytes(BatchBytes),"cache_record_bounds");
         int fd=open(ContainerPath(container).c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
@@ -554,7 +570,7 @@ struct DiskPrefixCache::Impl {
             close(fd);
         } catch (...) { close(fd); throw; }
         auto header=ParseHeader(record.data());
-        Check(header.physical==physical && DiskPrefixCache::Digest(record.data()+RecordHeaderBytes,header.bytes)==header.hash,
+        Check(header.physical==physical && RecordHash(header.kind,record.data()+RecordHeaderBytes,header.bytes)==header.hash,
               "cache_record_checksum");
         if (parsed) *parsed=header;
         return record;
@@ -697,9 +713,11 @@ struct DiskPrefixCache::Impl {
         const auto container=ActiveContainer(db,physical);
         const auto offset=FileSize(ContainerPath(container));
         // [S1] 记录级摘要只在这里算一次；调用方通过 outHash 复用，避免同一批字节重复 SHA256。
+        const size_t hashBytes=manifestRecordHash && kind==PackedRecord ?
+            static_cast<size_t>(8+GetU64(payload.data())*72) : payload.size();
         g_storeProfiler.recordDigestCalls.fetch_add(1,std::memory_order_relaxed);
-        g_storeProfiler.recordDigestBytes.fetch_add(uint64_t(payload.size()),std::memory_order_relaxed);
-        const auto hash=DiskPrefixCache::Digest(payload.data(),payload.size());
+        g_storeProfiler.recordDigestBytes.fetch_add(uint64_t(hashBytes),std::memory_order_relaxed);
+        const auto hash=RecordHash(kind,payload.data(),payload.size());
         if (outHash) *outHash=hash;
         auto header=MakeHeader(kind,sequence,hash,payload.size());
         std::vector<char> staging(static_cast<size_t>(physical));
@@ -731,6 +749,7 @@ struct DiskPrefixCache::Impl {
         Check(header.bytes>=8,"cache_packed_table");
         const auto count=GetU64(payload);
         Check(count>0 && count<=512 && 8+count*72<=header.bytes,"cache_packed_table");
+        Check(RecordHash(header.kind,payload,header.bytes)==header.hash,"cache_record_checksum");
         uint64_t cursor=8+count*72;
         for (uint64_t i=0;i<count;++i) {
             const char *entry=payload+8+i*72;
@@ -884,7 +903,7 @@ struct DiskPrefixCache::Impl {
                     std::vector<char> payload(static_cast<size_t>(header.bytes));
                     FaultPoint("recovery_payload_read");
                     ReadExact(fd,payload.data(),payload.size(),offset+RecordHeaderBytes);
-                    const bool checksum=DiskPrefixCache::Digest(payload.data(),payload.size())==header.hash;
+                    const bool checksum=RecordHash(header.kind,payload.data(),payload.size())==header.hash;
                     if (!checksum && header.kind!=PackedRecord)
                         throw std::runtime_error("cache_recovery_commit_log_corrupt_preserved");
                     Transaction tx(db);
@@ -966,7 +985,7 @@ struct DiskPrefixCache::Impl {
         }
         try {
             Database rebuilt(temporary); Schema(rebuilt); Scan(rebuilt,true);
-            SetMeta(rebuilt,"format","packed-log-1");
+            SetMeta(rebuilt,"format",manifestRecordHash?"packed-log-2":"packed-log-1");
             rebuilt.Exec("PRAGMA wal_checkpoint(TRUNCATE);");
         } catch (...) {
             // Only this uncommitted projection belongs to the failed rebuild.
@@ -1662,13 +1681,14 @@ void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) 
     }
     for (size_t first=0;first<groups.size();) {
         size_t last=first; uint64_t memory=0;
+        const auto owner=state->owner;
         while (last<groups.size() && last-first<size_t(state->owner->ioThreads) &&
                (last==first || (memory<=BatchBytes && groups[last].bytes<=BatchBytes-memory))) {
             memory+=groups[last].bytes; ++last;
         }
         std::vector<std::future<std::shared_ptr<State::CachedGroup>>> tasks;
         for (size_t i=first;i<last;++i) {
-            const Group group=groups[i]; auto owner=state->owner;
+            const Group group=groups[i];
             std::shared_ptr<State::CachedGroup> cached;
             for (const auto &entry:state->cachedGroups)
                 if (entry->container==group.container && entry->offset==group.offset && entry->bytes==group.bytes) {
@@ -1699,7 +1719,8 @@ void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) 
                     const auto header=ParseHeader(record);
                     Check(header.kind==PackedRecord && header.physical==loc.physical,"cache_record_checksum");
                     if (!verified.count(relative)) {
-                        Check(DiskPrefixCache::Digest(record+RecordHeaderBytes,header.bytes)==header.hash,"cache_record_checksum");
+                        Check(owner->RecordHash(header.kind,record+RecordHeaderBytes,header.bytes)==header.hash,
+                              "cache_record_checksum");
                         verified.insert(relative);
                     }
                     Check(loc.payloadOffset>=RecordHeaderBytes && loc.payloadOffset<=loc.physical &&
