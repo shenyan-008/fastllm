@@ -124,6 +124,8 @@ public:
     // caller must report the timeout, never print success.
     virtual bool Drain(uint64_t timeoutMs, std::string &detail) = 0;
     virtual TicketState State(const TicketId &ticket) const = 0;
+    // 停止接收新工作并等待已接收的工作结束（关闭顺序见方案 §13）。
+    virtual void Stop() = 0;
 };
 
 // Host-budget ledger shared by capture, hash and commit. A release without a
@@ -140,6 +142,10 @@ public:
     // ledger can still finish the work it already accepted (§7.3).
     virtual uint64_t ReservedCompletionBytes() const = 0;
 };
+
+// 具体实现（disk_prefix_write_coordinator.cpp）。hostLimitBytes 是持久化总保留
+// 预算；K 个 pinned slot 与哈希线程池都是全局的，不按 rank 复制。
+std::unique_ptr<Coordinator> CreateCoordinator(uint64_t hostLimitBytes);
 
 } // namespace prefix_write
 } // namespace fastllm

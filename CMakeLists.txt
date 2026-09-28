@@ -243,6 +243,8 @@ if (OpenSSL_FOUND AND SQLite3_FOUND AND UNIX AND NOT APPLE)
     list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_legacy_v3_reader.cpp)
     # v4 记录/对象表/manifest 节点编解码（SSD_CACHE_REWRITE_PLAN.md §10.1/§10.2）
     list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_format_v4.cpp)
+    # 写盘协调器：非阻塞准入、固定哈希池、按序消费、预算/生命周期（§6/§7）
+    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_write_coordinator.cpp)
 endif()
 
 include_directories(include)
@@ -750,7 +752,8 @@ if (UNIT_TEST)
 
         # 写盘协调器接口与失败合同（P1 先冻结接口；纯头文件，无实现依赖）。
         add_executable(disk_prefix_coordinator_contract_test
-            test/basic/test_disk_prefix_coordinator_contract.cpp)
+            test/basic/test_disk_prefix_coordinator_contract.cpp
+            src/utils/disk_prefix_write_coordinator.cpp)
         target_include_directories(disk_prefix_coordinator_contract_test PRIVATE include)
         target_link_libraries(disk_prefix_coordinator_contract_test PRIVATE Threads::Threads)
         add_test(NAME disk_prefix_coordinator_contract COMMAND disk_prefix_coordinator_contract_test)

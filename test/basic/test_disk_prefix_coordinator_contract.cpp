@@ -45,6 +45,7 @@ public:
         const auto found = states.find(ticket.requestId);
         return found == states.end() ? TicketState::FAILED : found->second;
     }
+    void Stop() override { stopping = true; }
     class Ledger : public BudgetLedger {
     public:
         bool Acquire(uint64_t bytes) override {
@@ -139,12 +140,40 @@ static void implementationIsUsable() {
     CHECK(coordinator.ledger.InUse() == 0);
 }
 
+
+// P3：非阻塞准入 / 生命周期 / 按序消费 / drain 的真实实现验收
+static void realCoordinator() {
+    auto coordinator = CreateCoordinator(kBaseWindowBytes);
+    CHECK(coordinator != nullptr);
+    if (!coordinator) return;
+    TicketId admitted;
+    // 预算内接收
+    CHECK(coordinator->TryAdmit({1, 0}, "key-1", 1 << 20, admitted) == Admission::Accepted);
+    // 超出总预算：**立即**返回 CapacityUnavailable，不等待
+    CHECK(coordinator->TryAdmit({2, 0}, "key-2", kBaseWindowBytes, admitted) ==
+          Admission::CapacityUnavailable);
+    // 同一 key 在途 → Joined；已 durable → AlreadyDurable
+    CHECK(coordinator->TryAdmit({3, 0}, "key-1", 1, admitted) == Admission::Joined);
+    // 同请求乱序提交必须被拒绝（后面的检查点不得越过缺失的前序）
+    CHECK(coordinator->Submit({1, 1}, {}) == Terminal::Failed);
+    // 按序提交：入队后由固定哈希池处理
+    CHECK(coordinator->Submit({1, 0}, {}) == Terminal::Committed);
+    std::string detail;
+    CHECK(coordinator->Drain(5000, detail));
+    CHECK(detail == "clean");
+    CHECK(coordinator->State({1, 0}) == TicketState::COMMITTED);
+    // 关停后不再接收
+    coordinator->Stop();
+    CHECK(coordinator->TryAdmit({9, 0}, "key-9", 1, admitted) == Admission::Stopping);
+}
+
 int main() {
     try {
         orderingRules();
         stateRules();
         budgetRules();
         implementationIsUsable();
+        realCoordinator();
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;
