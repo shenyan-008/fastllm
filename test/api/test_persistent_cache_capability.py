@@ -59,6 +59,10 @@ def _caps_all():
 
 
 def _config_ok(text):
+    # Mirrors ctypes c_char_p: a str argument must be rejected here too, or the
+    # real service fails with ctypes.ArgumentError at startup.
+    if not isinstance(text, bytes):
+        raise TypeError("expected bytes, got %s" % type(text).__name__)
     _LAST_CONFIG.append(text)
     return 1
 
@@ -189,6 +193,15 @@ def storage_config_subgroup():
     check("prefix_cache_storage_version" not in record and "prefix_cache_legacy_root" not in record,
           "storage fields removed from the flat execution options")
     check(record.get("kv_cache_dtype") == "fp8_e4m3", "unrelated execution fields untouched")
+    # Regression: the grouped record is re-classified inside build_identity, so
+    # the subgroup key itself must be a registered execution field. Missing it
+    # made the service fail at startup with "Unclassified ... storage_config".
+    try:
+        pp._classified(record, "execution")
+    except ValueError as error:
+        check(False, "grouped execution record is re-classifiable (%s)" % error)
+    else:
+        check(True, "grouped execution record is re-classifiable")
 
 
 def main():

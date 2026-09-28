@@ -69,6 +69,10 @@ EXECUTION_FIELDS = {
     **_fields("kv_cache_dtype", "encoding", "KV representation; explicit converters may bridge it", 4),
     **_fields("chat_template enable_thinking", "prefix", "Only the resulting token plan participates", 5),
     **_fields("lora custom ori mmproj", "base", "Unhashed weight/graph overrides are rejected", 1),
+    # storage-config 子组本身必须登记，否则 execution 记录被再次分类时会报
+    # “Unclassified ... storage_config”。它只装 §13.1 的两个 runtime-only 参数。
+    **_fields("storage_config", "runtime-only",
+             "Storage version and legacy read-only roots; subgroup of execution", None),
     **_fields("help command version model path threads low low_gpu_mem moe_dtype moe_atype cuda_embedding "
               "kv_cache_limit max_batch chunked_prefill_size fast_prefill device vision_device multimodal "
               "tp pp moe_device moe_device_layers moe_cuda_cache moe_cpu_cache image_embedding_cache "
@@ -1087,7 +1091,8 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
     if config_function is not None:
         storage_config = json.dumps({"writer_format": storage_format,
                                      "legacy_roots": legacy_roots})
-        if not config_function(storage_config):
+        # ctypes c_char_p 需要 bytes；传 str 会直接抛 ArgumentError。
+        if not config_function(storage_config.encode("utf-8")):
             raise RuntimeError(
                 "Native persistent-cache storage configuration rejected: " +
                 (_storage_config_error(native_library) or "unknown"))
