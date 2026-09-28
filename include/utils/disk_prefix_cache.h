@@ -127,6 +127,9 @@ public:
     // §3 表格要求"ticket 独立计数、最终聚合"：本接口只返回**单调累计值**，
     // 从不清零全局计数；调用方自行与上一次快照做差，避免并行任务互相清零。
     static Json StoreProfileSnapshot();
+    // §14：v4 存储层结构化诊断（对象打包/索引事务/目录同步耗时、重建分类计数、
+    // 运行时 sqlite 同步档位）。v3 模式返回空对象；纯只读诊断，不影响写入。
+    Json StorageProfile() const;
     static std::string PrefixKey(const std::vector<int> &tokens, int length,
                                  const std::string &media = "");
 private:

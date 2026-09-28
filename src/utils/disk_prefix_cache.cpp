@@ -1257,6 +1257,14 @@ std::string DiskPrefixCache::Digest(const void *data,size_t size) {
 }
 std::string DiskPrefixCache::Digest(const std::string &value) { return Digest(value.data(),value.size()); }
 // [store-profile] 单调快照：与 StoreProfile 同样的字段，但**永不清零**。
+Json DiskPrefixCache::StorageProfile() const {
+    if (!impl->v4Mode || !impl->v4) return Json::object{};
+    // Profile() 产出的是 JSON 文本（含缩进），这里解析回对象便于打印数值字段。
+    std::string parseError;
+    const Json parsed = Json::parse(impl->v4->Profile(), parseError);
+    return parsed.is_object() ? parsed : Json::object{};
+}
+
 Json DiskPrefixCache::StoreProfileSnapshot() {
     return StoreProfile(false);
 }

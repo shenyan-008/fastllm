@@ -1111,6 +1111,23 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                    (journal.syncNs - lastJournalStats.syncNs) / 1e6);
             lastJournalStats = journal;
         }
+        // §14：v4 存储层计数（累计值，不是增量）。v3 模式下 store 返回空对象，不打印。
+        {
+            const DiskPrefixCache::Json v4 = store ? store->StorageProfile() : DiskPrefixCache::Json::object{};
+            if (!v4.object_items().empty()) {
+                printf("[Prefix SSD] v4-store-cum: pack_ms=%.1f catalog_ms=%.1f journal_write_ms=%.1f "
+                       "journal_sync_ms=%.1f dir_syncs=%.0f dir_sync_ms=%.1f "
+                       "rebuild_valid=%.0f rebuild_tail=%.0f rebuild_corrupt=%.0f rebuild_excluded=%.0f "
+                       "sqlite_sync=%s live_checkpoints=%.0f live_bytes=%.0f.\n",
+                       v4["object_pack_ms"].number_value(), v4["catalog_apply_ms"].number_value(),
+                       v4["journal_write_ms"].number_value(), v4["journal_sync_ms"].number_value(),
+                       v4["dir_syncs"].number_value(), v4["dir_sync_ms"].number_value(),
+                       v4["rebuild_valid"].number_value(), v4["rebuild_uncommitted_tail"].number_value(),
+                       v4["rebuild_corrupt_control"].number_value(), v4["rebuild_excluded_roots"].number_value(),
+                       v4["sqlite_sync"].string_value().c_str(),
+                       v4["live_checkpoints"].number_value(), v4["live_bytes"].number_value());
+            }
+        }
         DiskPrefixCache::Json p;
         {
             const DiskPrefixCache::Json current = DiskPrefixCache::StoreProfileSnapshot();
