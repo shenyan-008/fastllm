@@ -1,0 +1,359 @@
+#include "utils/disk_prefix_format_v4.h"
+
+#include <openssl/evp.h>
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <set>
+
+namespace fastllm {
+namespace prefix_v4 {
+namespace {
+
+// Fixed offsets inside the 128-byte record header. These are the frozen byte
+// offsets the tests pin as golden bytes; changing any of them is a format break.
+constexpr size_t kOffMagic = 0;
+constexpr size_t kOffType = 8;
+constexpr size_t kOffFlags = 12;
+constexpr size_t kOffHeaderBytes = 16;
+constexpr size_t kOffDigestAlgo = 20;
+constexpr size_t kOffCoverage = 24;
+constexpr size_t kOffReserved0 = 28;
+constexpr size_t kOffPayloadBytes = 32;
+constexpr size_t kOffPhysicalBytes = 40;
+constexpr size_t kOffSequence = 48;
+constexpr size_t kOffReserved1 = 56;
+constexpr size_t kOffHeaderCrc = 60;
+constexpr size_t kOffDigest = 64;
+constexpr size_t kCrcCovered = 60;
+
+void PutU32(char *destination, uint32_t value) {
+    for (int i = 0; i < 4; ++i) destination[i] = char(value >> (i * 8));
+}
+void PutU64(char *destination, uint64_t value) {
+    for (int i = 0; i < 8; ++i) destination[i] = char(value >> (i * 8));
+}
+uint32_t GetU32(const char *source) {
+    uint32_t value = 0;
+    for (int i = 0; i < 4; ++i) value |= uint32_t(uint8_t(source[i])) << (i * 8);
+    return value;
+}
+uint64_t GetU64(const char *source) {
+    uint64_t value = 0;
+    for (int i = 0; i < 8; ++i) value |= uint64_t(uint8_t(source[i])) << (i * 8);
+    return value;
+}
+
+bool Fail(std::string &error, const char *message) {
+    error = message;
+    return false;
+}
+
+bool ValidRecordType(uint32_t type) {
+    return type >= kRecordObjectBatch && type <= kRecordMetadata;
+}
+} // namespace
+
+const char kContainerMagic[8] = {'F', 'L', 'K', 'V', '4', 'P', '0', '1'};
+const char kRecordMagic[8] = {'F', 'L', 'K', 'V', '4', 'R', '0', '1'};
+
+uint32_t Crc32(const void *data, size_t size) {
+    const auto *bytes = static_cast<const uint8_t *>(data);
+    uint32_t crc = ~uint32_t(0);
+    for (size_t i = 0; i < size; ++i) {
+        crc ^= bytes[i];
+        for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1)));
+    }
+    return ~crc;
+}
+
+bool IsDigest(const std::string &value) {
+    if (value.size() != 64) return false;
+    for (const char c : value) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+std::string DomainDigest(const char *domain, const void *data, size_t size) {
+    EVP_MD_CTX *context = EVP_MD_CTX_new();
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int count = 0;
+    const std::string prefix = std::string("fastllm-prefix-v4:") + domain + ":";
+    const bool ok = context != nullptr &&
+        EVP_DigestInit_ex(context, EVP_sha256(), nullptr) == 1 &&
+        EVP_DigestUpdate(context, prefix.data(), prefix.size()) == 1 &&
+        EVP_DigestUpdate(context, data, size) == 1 &&
+        EVP_DigestFinal_ex(context, digest, &count) == 1 && count == 32;
+    if (context) EVP_MD_CTX_free(context);
+    if (!ok) return "";
+    static const char hex[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(64);
+    for (unsigned int i = 0; i < count; ++i) {
+        result += hex[digest[i] >> 4];
+        result += hex[digest[i] & 15];
+    }
+    return result;
+}
+
+std::string DomainDigest(const char *domain, const std::string &value) {
+    return DomainDigest(domain, value.data(), value.size());
+}
+
+uint64_t AlignUp(uint64_t value, std::string &error) {
+    if (value > std::numeric_limits<uint64_t>::max() - (kAlignment - 1)) {
+        error = "v4_size_overflow";
+        return 0;
+    }
+    return (value + kAlignment - 1) / kAlignment * kAlignment;
+}
+
+std::vector<char> EncodeRecordHeader(const RecordHeader &header) {
+    std::vector<char> bytes(size_t(kRecordHeaderBytes), 0);
+    memcpy(bytes.data() + kOffMagic, kRecordMagic, 8);
+    PutU32(bytes.data() + kOffType, header.type);
+    PutU32(bytes.data() + kOffFlags, header.flags);
+    PutU32(bytes.data() + kOffHeaderBytes, header.headerBytes);
+    PutU32(bytes.data() + kOffDigestAlgo, header.digestAlgo);
+    PutU32(bytes.data() + kOffCoverage, header.coverageMode);
+    PutU32(bytes.data() + kOffReserved0, 0);
+    PutU64(bytes.data() + kOffPayloadBytes, header.payloadBytes);
+    PutU64(bytes.data() + kOffPhysicalBytes, header.physicalBytes);
+    PutU64(bytes.data() + kOffSequence, header.sequence);
+    PutU32(bytes.data() + kOffReserved1, 0);
+    PutU32(bytes.data() + kOffHeaderCrc, Crc32(bytes.data(), kCrcCovered));
+    memcpy(bytes.data() + kOffDigest, header.digest.data(),
+           std::min<size_t>(header.digest.size(), 64));
+    return bytes;
+}
+
+bool DecodeRecordHeader(const char *data, size_t size, RecordHeader &out, std::string &error) {
+    if (data == nullptr || size < kRecordHeaderBytes) return Fail(error, "v4_record_header_short");
+    if (memcmp(data + kOffMagic, kRecordMagic, 8) != 0) return Fail(error, "v4_record_magic");
+    if (GetU32(data + kOffHeaderCrc) != Crc32(data, kCrcCovered)) {
+        return Fail(error, "v4_record_header_crc");
+    }
+    RecordHeader header;
+    header.type = GetU32(data + kOffType);
+    header.flags = GetU32(data + kOffFlags);
+    header.headerBytes = GetU32(data + kOffHeaderBytes);
+    header.digestAlgo = GetU32(data + kOffDigestAlgo);
+    header.coverageMode = GetU32(data + kOffCoverage);
+    header.payloadBytes = GetU64(data + kOffPayloadBytes);
+    header.physicalBytes = GetU64(data + kOffPhysicalBytes);
+    header.sequence = GetU64(data + kOffSequence);
+    header.digest.assign(data + kOffDigest, 64);
+    if (!ValidRecordType(header.type)) return Fail(error, "v4_record_type");
+    // Unknown critical flags must be rejected, never ignored: a reader that
+    // ignores them could publish data whose meaning it does not know.
+    if ((header.flags & ~kKnownRecordFlags) != 0) return Fail(error, "v4_record_unknown_flag");
+    if (header.headerBytes != kRecordHeaderBytes) return Fail(error, "v4_record_header_size");
+    if (header.digestAlgo != 1) return Fail(error, "v4_record_digest_algo");
+    if (header.coverageMode != kCoverageObjectTableOnly &&
+        header.coverageMode != kCoverageFullRecord) {
+        return Fail(error, "v4_record_coverage");
+    }
+    if (header.payloadBytes == 0 || header.payloadBytes > kMaxPackedPayloadBytes) {
+        return Fail(error, "v4_record_payload_bounds");
+    }
+    std::string alignError;
+    const uint64_t expected = AlignUp(kRecordHeaderBytes + header.payloadBytes, alignError);
+    if (!alignError.empty()) return Fail(error, "v4_size_overflow");
+    if (header.physicalBytes != expected) return Fail(error, "v4_record_physical");
+    if (!IsDigest(header.digest)) return Fail(error, "v4_record_digest");
+    if (header.type == kRecordObjectBatch) {
+        if (header.coverageMode != kCoverageObjectTableOnly) {
+            return Fail(error, "v4_record_coverage");
+        }
+    } else if (header.coverageMode != kCoverageFullRecord) {
+        // PREPARE/COMMIT/ERASE/METADATA are small records and are always hashed
+        // in full; object batches are the only record with a table-only digest.
+        return Fail(error, "v4_record_coverage");
+    }
+    out = header;
+    return true;
+}
+
+std::vector<char> EncodeObjectTable(const std::vector<ObjectEntry> &entries,
+                                    uint64_t payloadRegionBytes) {
+    std::vector<char> table(16 + entries.size() * 88, 0);
+    PutU32(table.data(), uint32_t(entries.size()));
+    PutU32(table.data() + 4, 0);
+    PutU64(table.data() + 8, payloadRegionBytes);
+    for (size_t i = 0; i < entries.size(); ++i) {
+        char *entry = table.data() + 16 + i * 88;
+        PutU32(entry, entries[i].kind);
+        PutU32(entry + 4, 0);
+        PutU64(entry + 8, entries[i].bytes);
+        PutU64(entry + 16, entries[i].offset);
+        memcpy(entry + 24, entries[i].hash.data(),
+               std::min<size_t>(entries[i].hash.size(), 64));
+    }
+    return table;
+}
+
+bool DecodeObjectTable(const char *data, size_t size, std::vector<ObjectEntry> &out,
+                       uint64_t &payloadRegionBytes, std::string &error) {
+    out.clear();
+    payloadRegionBytes = 0;
+    if (data == nullptr || size < 16) return Fail(error, "v4_object_table_short");
+    const uint32_t count = GetU32(data);
+    if (GetU32(data + 4) != 0) return Fail(error, "v4_object_table_reserved");
+    payloadRegionBytes = GetU64(data + 8);
+    // Validate the declared count against the bytes actually present BEFORE
+    // allocating anything from it.
+    if (size < 16ull + uint64_t(count) * 88ull) return Fail(error, "v4_object_table_count");
+    if (payloadRegionBytes > kMaxPackedPayloadBytes) {
+        return Fail(error, "v4_object_table_region_bounds");
+    }
+    std::vector<ObjectEntry> entries;
+    entries.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const char *entry = data + 16 + size_t(i) * 88;
+        ObjectEntry value;
+        value.kind = GetU32(entry);
+        if (GetU32(entry + 4) != 0) return Fail(error, "v4_object_entry_reserved");
+        value.bytes = GetU64(entry + 8);
+        value.offset = GetU64(entry + 16);
+        value.hash.assign(entry + 24, 64);
+        if (value.kind < kObjectData || value.kind > kObjectStateNode) {
+            return Fail(error, "v4_object_kind");
+        }
+        if (value.bytes == 0 || value.bytes > kMaxObjectBytes) {
+            return Fail(error, "v4_object_bytes");
+        }
+        if (value.offset % 8 != 0) return Fail(error, "v4_object_alignment");
+        if (value.offset > payloadRegionBytes || value.bytes > payloadRegionBytes - value.offset) {
+            return Fail(error, "v4_object_bounds");
+        }
+        if (!IsDigest(value.hash)) return Fail(error, "v4_object_digest");
+        entries.push_back(std::move(value));
+    }
+    // Reject overlapping objects and duplicate hashes: either would make a
+    // later "verify by hash" step ambiguous about which bytes are the object.
+    std::vector<size_t> order(entries.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&entries](size_t a, size_t b) {
+        if (entries[a].offset != entries[b].offset) return entries[a].offset < entries[b].offset;
+        return entries[a].bytes < entries[b].bytes;
+    });
+    for (size_t i = 1; i < order.size(); ++i) {
+        const auto &previous = entries[order[i - 1]];
+        const auto &current = entries[order[i]];
+        if (current.offset < previous.offset + previous.bytes) {
+            return Fail(error, "v4_object_overlap");
+        }
+    }
+    std::set<std::string> hashes;
+    for (const auto &entry : entries) {
+        if (!hashes.insert(entry.hash).second) return Fail(error, "v4_object_duplicate");
+    }
+    out = std::move(entries);
+    return true;
+}
+
+std::vector<char> EncodeManifestNode(const ManifestNode &node) {
+    const size_t entryBytes = node.leaf ? 96 : 88;
+    const size_t count = node.leaf ? node.bundles.size() : node.children.size();
+    std::vector<char> bytes(24 + count * entryBytes, 0);
+    bytes[0] = node.leaf ? 1 : 2;
+    PutU32(bytes.data() + 4, uint32_t(count));
+    PutU64(bytes.data() + 8, node.tokenStart);
+    PutU64(bytes.data() + 16, node.tokenEnd);
+    for (size_t i = 0; i < count; ++i) {
+        char *entry = bytes.data() + 24 + i * entryBytes;
+        if (node.leaf) {
+            PutU32(entry, node.bundles[i].rank);
+            PutU32(entry + 4, node.bundles[i].layoutId);
+            PutU64(entry + 8, node.bundles[i].tokenStart);
+            PutU64(entry + 16, node.bundles[i].tokenEnd);
+            PutU64(entry + 24, node.bundles[i].bytes);
+            memcpy(entry + 32, node.bundles[i].hash.data(),
+                   std::min<size_t>(node.bundles[i].hash.size(), 64));
+        } else {
+            PutU64(entry, node.children[i].tokenStart);
+            PutU64(entry + 8, node.children[i].tokenEnd);
+            PutU64(entry + 16, node.children[i].nodeBytes);
+            memcpy(entry + 24, node.children[i].hash.data(),
+                   std::min<size_t>(node.children[i].hash.size(), 64));
+        }
+    }
+    return bytes;
+}
+
+bool DecodeManifestNode(const char *data, size_t size, uint64_t depth,
+                        bool hasParentRange, uint64_t parentStart, uint64_t parentEnd,
+                        ManifestNode &out, std::string &error) {
+    if (data == nullptr || size < 24) return Fail(error, "v4_node_short");
+    if (depth > kMaxManifestDepth) return Fail(error, "v4_node_depth");
+    const uint8_t type = uint8_t(data[0]);
+    if (type != 1 && type != 2) return Fail(error, "v4_node_type");
+    if (data[1] != 0 || data[2] != 0 || data[3] != 0) return Fail(error, "v4_node_reserved");
+    const uint32_t count = GetU32(data + 4);
+    if (count == 0 || count > kMaxManifestFanout) return Fail(error, "v4_node_count");
+    const uint64_t tokenStart = GetU64(data + 8);
+    const uint64_t tokenEnd = GetU64(data + 16);
+    if (tokenStart >= tokenEnd) return Fail(error, "v4_node_range");
+    if (hasParentRange && (tokenStart < parentStart || tokenEnd > parentEnd)) {
+        return Fail(error, "v4_node_range_escape");
+    }
+    const size_t entryBytes = type == 1 ? 96 : 88;
+    if (size != 24ull + uint64_t(count) * entryBytes) return Fail(error, "v4_node_size");
+    ManifestNode node;
+    node.leaf = type == 1;
+    node.tokenStart = tokenStart;
+    node.tokenEnd = tokenEnd;
+    uint64_t previousEnd = tokenStart;
+    for (uint32_t i = 0; i < count; ++i) {
+        const char *entry = data + 24 + size_t(i) * entryBytes;
+        if (node.leaf) {
+            BundleRef bundle;
+            bundle.rank = GetU32(entry);
+            bundle.layoutId = GetU32(entry + 4);
+            bundle.tokenStart = GetU64(entry + 8);
+            bundle.tokenEnd = GetU64(entry + 16);
+            bundle.bytes = GetU64(entry + 24);
+            bundle.hash.assign(entry + 32, 64);
+            if (bundle.tokenStart >= bundle.tokenEnd || bundle.tokenStart < tokenStart ||
+                bundle.tokenEnd > tokenEnd) {
+                return Fail(error, "v4_bundle_range");
+            }
+            if (bundle.bytes == 0 || bundle.bytes > kMaxObjectBytes) {
+                return Fail(error, "v4_bundle_bytes");
+            }
+            if (!IsDigest(bundle.hash)) return Fail(error, "v4_bundle_digest");
+            // Bundles must be contiguous and non-overlapping: a gap or an
+            // overlap here would silently change which bytes a token maps to.
+            if (bundle.tokenStart != previousEnd) return Fail(error, "v4_bundle_sequence");
+            previousEnd = bundle.tokenEnd;
+            node.bundles.push_back(std::move(bundle));
+        } else {
+            ChildRef child;
+            child.tokenStart = GetU64(entry);
+            child.tokenEnd = GetU64(entry + 8);
+            child.nodeBytes = GetU64(entry + 16);
+            child.hash.assign(entry + 24, 64);
+            if (child.tokenStart >= child.tokenEnd || child.tokenStart < tokenStart ||
+                child.tokenEnd > tokenEnd) {
+                return Fail(error, "v4_child_range");
+            }
+            if (child.nodeBytes == 0 || child.nodeBytes > kMaxNodeBytes) {
+                return Fail(error, "v4_child_bytes");
+            }
+            if (!IsDigest(child.hash)) return Fail(error, "v4_child_digest");
+            if (child.tokenStart != previousEnd) return Fail(error, "v4_child_sequence");
+            previousEnd = child.tokenEnd;
+            node.children.push_back(std::move(child));
+        }
+    }
+    // Children/bundles must cover the node range without a gap, otherwise a
+    // reader would silently miss tokens.
+    if (previousEnd != tokenEnd) return Fail(error, "v4_node_gap");
+    out = std::move(node);
+    return true;
+}
+
+} // namespace prefix_v4
+} // namespace fastllm
