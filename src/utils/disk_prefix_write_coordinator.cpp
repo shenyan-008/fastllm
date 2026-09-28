@@ -20,6 +20,9 @@ std::string TicketKey(uint64_t requestId, uint64_t sequence) {
 
 // 全局主机预算账本：所有 retained snapshot / scratch / 提交队列都记在同一本账上，
 // 并预留"完成工作区"，避免账本被快照占满后前序任务无法完成（方案 §7.3）。
+// §8.6：完成缓存必须有界，不能无限保留旧描述。
+constexpr size_t kDurableCacheEntries = 4096;
+
 class HostLedger final : public BudgetLedger {
 public:
     explicit HostLedger(uint64_t limit) : limit_(limit) {}
@@ -62,28 +65,53 @@ private:
 
 class CoordinatorImpl final : public Coordinator {
 public:
-    explicit CoordinatorImpl(uint64_t hostLimitBytes) : ledger_(hostLimitBytes) {
+    explicit CoordinatorImpl(uint64_t hostLimitBytes, std::unique_ptr<DedupRegistry> dedup)
+        : ledger_(hostLimitBytes),
+          dedup_(dedup ? std::move(dedup)
+                       : CreateDedupRegistry(1, kDurableCacheEntries)) {
         for (int i = 0; i < kHashWorkers; ++i) workers_.emplace_back([this] { HashLoop(); });
     }
     ~CoordinatorImpl() override { Stop(); }
 
     Admission TryAdmit(const TicketId &ticket, const std::string &key, uint64_t estimatedBytes,
-                       TicketId &out) override {
+                       TicketId &out, const std::string &descriptor) override {
         std::lock_guard<std::mutex> lock(mutex_);
         if (stopping_) return Admission::Stopping;
-        if (durable_.count(key)) return Admission::AlreadyDurable;
-        if (inFlight_.count(key)) return Admission::Joined;
-        // K 个 pinned slot 是拷贝并发的准入门槛；占满即拒绝，**不等待**。
-        if (activeSlots_ >= kPinnedSlots) return Admission::CapacityUnavailable;
-        // 始终给"完成工作区"留出余量，避免账本满时已接收的任务无法收尾。
-        if (!ledger_.AcquireLocked(estimatedBytes)) return Admission::CapacityUnavailable;
-        ++activeSlots_;
-        inFlight_.insert(key);
-        states_[TicketKey(ticket.requestId, ticket.sequence)] = TicketState::ADMITTED;
-        reserved_[TicketKey(ticket.requestId, ticket.sequence)] = estimatedBytes;
-        dedupKeys_[TicketKey(ticket.requestId, ticket.sequence)] = key;
-        expected_[ticket.requestId] = 0;
-        out = ticket;
+        if (descriptor.empty()) {
+            // 兼容路径：调用方没有 §8 的语义描述，只做"在途同键"去重。
+            // 这里逐字保持接线前的行为，不产生 durable 复用、不判语义冲突。
+            if (inFlight_.count(key)) return Admission::Joined;
+            return ReserveLocked(ticket, key, estimatedBytes, out) ? Admission::Accepted
+                                                                  : Admission::CapacityUnavailable;
+        }
+        // §8 完整协议：钥匙由调用方按 identity+prefix+provenance+layout 派生。
+        const uint64_t dedupTicket = nextDedupTicket_++;
+        uint64_t ownerTicket = 0;
+        const auto registration = dedup_->Register(key, descriptor, dedupTicket, ownerTicket);
+        if (registration == DedupRegistry::Registration::Conflict) return Admission::Conflict;
+        if (registration == DedupRegistry::Registration::Durable) return Admission::AlreadyDurable;
+        if (registration == DedupRegistry::Registration::Joined) {
+            // §8.2：等待只发生在后台完成图上；这里只登记 waiter，并把 owner 票据
+            // 交给调用方，让它能观察 owner 的终态。
+            const auto owner = dedupTickets_.find(ownerTicket);
+            out = owner == dedupTickets_.end() ? ticket : owner->second;
+            dedupTickets_[dedupTicket] = ticket;
+            dedupTicketKeys_[dedupTicket] = key;
+            dedupTicketOf_[TicketKey(ticket.requestId, ticket.sequence)] = dedupTicket;
+            // waiter 已进入完成图（等 owner 的终态），既不是失败也不是立刻完成。
+            states_[TicketKey(ticket.requestId, ticket.sequence)] = TicketState::ADMITTED;
+            return Admission::Joined;
+        }
+        if (!ReserveLocked(ticket, key, estimatedBytes, out)) {
+            // 预算/槽位不足：必须撤销刚登记的在途条目，否则同 key 的后续请求
+            // 会永远拿到 Joined 却等不到任何 owner。
+            std::vector<uint64_t> none;
+            dedup_->Complete(key, false, dedupTicket, none);
+            return Admission::CapacityUnavailable;
+        }
+        dedupTickets_[dedupTicket] = ticket;
+        dedupTicketKeys_[dedupTicket] = key;
+        dedupTicketOf_[TicketKey(ticket.requestId, ticket.sequence)] = dedupTicket;
         return Admission::Accepted;
     }
 
@@ -143,6 +171,31 @@ public:
         if (key != dedupKeys_.end()) { inFlight_.erase(key->second); dedupKeys_.erase(key); }
         states_[id] = state == Terminal::Committed ? TicketState::COMMITTED
                     : state == Terminal::Cancelled ? TicketState::CANCELLED : TicketState::FAILED;
+        // §8.4/§8.6：终态必须落到去重登记表上。owner 成功才写 durable；失败时
+        // 绝不伪造成功，waiters 一律落 FAILED；登记表条目在终态后删除。
+        const auto dedupEntry = dedupTicketOf_.find(id);
+        if (dedupEntry == dedupTicketOf_.end()) return;
+        const uint64_t dedupTicket = dedupEntry->second;
+        dedupTicketOf_.erase(dedupEntry);
+        const auto storedKey = dedupTicketKeys_.find(dedupTicket);
+        const std::string keyText = storedKey == dedupTicketKeys_.end() ? std::string() : storedKey->second;
+        std::vector<uint64_t> waiters;
+        // 非 owner 调用时登记表只把本票据从 waiter 列表里摘掉，不会写入 durable。
+        dedup_->Complete(keyText, state == Terminal::Committed, dedupTicket, waiters);
+        for (uint64_t waiter : waiters) {
+            const auto waiterTicket = dedupTickets_.find(waiter);
+            if (waiterTicket != dedupTickets_.end()) {
+                const std::string waiterId =
+                    TicketKey(waiterTicket->second.requestId, waiterTicket->second.sequence);
+                states_[waiterId] = state == Terminal::Committed ? TicketState::COMMITTED
+                                                                 : TicketState::FAILED;
+                dedupTicketOf_.erase(waiterId);
+                dedupTickets_.erase(waiterTicket);
+            }
+            dedupTicketKeys_.erase(waiter);
+        }
+        dedupTicketKeys_.erase(dedupTicket);
+        dedupTickets_.erase(dedupTicket);
     }
 
     uint64_t HostCreditsInUse() const override { return ledger_.InUse(); }
@@ -164,6 +217,25 @@ private:
         std::vector<HashedChunk> chunks;
         uint64_t reserved = 0;
     };
+
+    // 共用的资源准入（预算 + K 个 pinned slot）：两条去重路径都走这里，
+    // 保证"占满即拒绝、不等待"的语义只有一份实现。
+    bool ReserveLocked(const TicketId &ticket, const std::string &key, uint64_t estimatedBytes,
+                       TicketId &out) {
+        // K 个 pinned slot 是拷贝并发的准入门槛；占满即拒绝，**不等待**。
+        if (activeSlots_ >= kPinnedSlots) return false;
+        // 始终给"完成工作区"留出余量，避免账本满时已接收的任务无法收尾。
+        if (!ledger_.AcquireLocked(estimatedBytes)) return false;
+        ++activeSlots_;
+        inFlight_.insert(key);
+        const std::string id = TicketKey(ticket.requestId, ticket.sequence);
+        states_[id] = TicketState::ADMITTED;
+        reserved_[id] = estimatedBytes;
+        dedupKeys_[id] = key;
+        expected_[ticket.requestId] = 0;
+        out = ticket;
+        return true;
+    }
 
     void HashLoop() {
         for (;;) {
@@ -198,13 +270,26 @@ private:
     std::map<uint64_t, uint64_t> expected_;
     std::map<std::string, uint64_t> reserved_;
     std::map<std::string, std::string> dedupKeys_;
-    std::set<std::string> inFlight_, durable_;
+    // 在途同键集合（两条路径共用）；`durable_` 已由 DedupRegistry 的有界完成
+    // 缓存取代——旧实现里那个集合从不写入，属于死代码。
+    std::set<std::string> inFlight_;
+    std::unique_ptr<DedupRegistry> dedup_;
+    // §8 票据映射：去重登记表用的是 uint64 票据号，这里双向映射回真实 TicketId。
+    std::map<uint64_t, TicketId> dedupTickets_;
+    std::map<uint64_t, std::string> dedupTicketKeys_;
+    std::map<std::string, uint64_t> dedupTicketOf_;
+    uint64_t nextDedupTicket_ = 1;
     int activeSlots_ = 0, activeJobs_ = 0;
     bool stopping_ = false;
 };
 
 std::unique_ptr<Coordinator> CreateCoordinator(uint64_t hostLimitBytes) {
-    return std::unique_ptr<Coordinator>(new CoordinatorImpl(hostLimitBytes));
+    return std::unique_ptr<Coordinator>(new CoordinatorImpl(hostLimitBytes, nullptr));
+}
+
+std::unique_ptr<Coordinator> CreateCoordinator(uint64_t hostLimitBytes,
+                                               std::unique_ptr<DedupRegistry> dedup) {
+    return std::unique_ptr<Coordinator>(new CoordinatorImpl(hostLimitBytes, std::move(dedup)));
 }
 
 } // namespace prefix_write

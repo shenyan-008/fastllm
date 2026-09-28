@@ -896,7 +896,8 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
             const char *reason = closed ? "admission_closed" : stopping ? "stopping" : queue.size() >= 16 ? "queue_limit" :
                 admission == fastllm::prefix_write::Admission::Joined ? "dedup_joined" :
                 admission == fastllm::prefix_write::Admission::AlreadyDurable ? "already_durable" :
-                admission == fastllm::prefix_write::Admission::Stopping ? "stopping" : "host_budget";
+                admission == fastllm::prefix_write::Admission::Stopping ? "stopping" :
+                admission == fastllm::prefix_write::Admission::Conflict ? "key_conflict" : "host_budget";
             std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=%s queued_jobs=%zu queue_limit=16 checkpoint_jobs=%d checkpoint_limit=%d state_bytes=%zu queued_state_bytes=%zu host_limit=%zu.\n",
                          length,reason,queue.size(),checkpointJobs,CheckpointJobsLimit(),job.stateBytes,queuedStateBytes,HostLimit());
             return;

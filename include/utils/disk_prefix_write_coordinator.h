@@ -87,6 +87,7 @@ enum class Admission {
     AlreadyDurable,       // an exact durable key already exists
     CapacityUnavailable,  // budget exhausted; caller must not wait here
     Stopping,             // shutdown in progress; caller must not admit
+    Conflict,             // §8.5: same key, different semantics - never "no budget"
 };
 
 enum class Terminal { Committed, Failed, Cancelled };
@@ -116,8 +117,14 @@ class Coordinator {
 public:
     virtual ~Coordinator() = default;
     // Non-blocking. `out` is only meaningful when the result is Accepted.
+    // `descriptor` is the normalized semantic description §8 requires
+    // (identity+prefix+provenance+layout). Empty means the caller has no
+    // semantic information: only "same key already in flight" dedup happens
+    // (exactly the pre-wiring behaviour); a non-empty descriptor selects the
+    // full §8 protocol (durable reuse, waiters, explicit conflict).
     virtual Admission TryAdmit(const TicketId &ticket, const std::string &key,
-                               uint64_t estimatedBytes, TicketId &out) = 0;
+                               uint64_t estimatedBytes, TicketId &out,
+                               const std::string &descriptor = std::string()) = 0;
     // Registers an already-admitted, fully prepared checkpoint for commit.
     virtual Terminal Submit(const TicketId &ticket, std::vector<HashedChunk> chunks) = 0;
     // Full drain, only for shutdown/maintenance. Returns false on timeout; the
@@ -201,6 +208,11 @@ public:
     virtual uint64_t DurableCount() const = 0;
 };
 std::unique_ptr<DedupRegistry> CreateDedupRegistry(uint64_t generation, size_t maxDurableEntries);
+// §8: the coordinator drives the dedup registry. Injection exists so tests and
+// diagnostics can read JoinCount/DurableCount and exercise SetGeneration
+// without adding more counters to the frozen interface.
+std::unique_ptr<Coordinator> CreateCoordinator(uint64_t hostLimitBytes,
+                                               std::unique_ptr<DedupRegistry> dedup);
 
 } // namespace prefix_write
 } // namespace fastllm

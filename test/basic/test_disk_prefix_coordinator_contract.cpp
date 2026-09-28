@@ -24,7 +24,7 @@ static int failures = 0;
 class FakeCoordinator : public Coordinator {
 public:
     Admission TryAdmit(const TicketId &ticket, const std::string &, uint64_t estimatedBytes,
-                       TicketId &out) override {
+                       TicketId &out, const std::string & = std::string()) override {
         if (stopping) return Admission::Stopping;
         if (ledger.InUse() + estimatedBytes > kBaseWindowBytes) {
             return Admission::CapacityUnavailable;
@@ -226,6 +226,111 @@ static void hashPoolAndPinnedSlots() {
 }
 
 
+static TicketId &coordinatorTicketScratch() { static TicketId ticket; return ticket; }
+
+// §8 调度层接线：协调器必须真的驱动去重登记表，而不是只看一个在途集合 ——
+// waiter 要落到 owner 的终态、owner 失败不得伪造成功、语义冲突必须与"资源不足"
+// 分开、durable 复用要有界且换代即失效；没有语义描述的旧路径行为保持不变。
+static void dedupSchedulerLayer() {
+    auto registry = CreateDedupRegistry(1, 2);      // 完成缓存上限 2，便于验有界
+    CHECK(registry != nullptr);
+    if (!registry) return;
+    DedupRegistry *raw = registry.get();            // 所有权转移给协调器，裸指针仅用于观察
+    auto coordinator = CreateCoordinator(kBaseWindowBytes, std::move(registry));
+    CHECK(coordinator != nullptr);
+    if (!coordinator) return;
+
+    const std::string described = "identity|prefix|provenance|layout-A";
+    const std::string conflicting = "identity|prefix|provenance|layout-B";
+
+    // owner 准入，waiter 同键同语义 → Joined，并拿到 owner 票据（等待只在后台图上）
+    {
+        TicketId admitted;
+        CHECK(coordinator->TryAdmit({1, 0}, "key-A", 1 << 20, admitted, described) ==
+              Admission::Accepted);
+        CHECK(coordinator->State({1, 0}) == TicketState::ADMITTED);
+        TicketId joined;
+        CHECK(coordinator->TryAdmit({2, 0}, "key-A", 1 << 20, joined, described) ==
+              Admission::Joined);
+        CHECK(joined.requestId == 1 && joined.sequence == 0);
+        CHECK(coordinator->State({2, 0}) == TicketState::ADMITTED);
+        CHECK(raw->JoinCount() == 1);
+        // 同键不同语义：必须是 Conflict，不能伪装成 CapacityUnavailable。
+        TicketId ignored;
+        CHECK(coordinator->TryAdmit({3, 0}, "key-A", 1, ignored, conflicting) ==
+              Admission::Conflict);
+        CHECK(coordinator->HostCreditsInUse() == (1 << 20));   // 冲突不占预算
+        // owner 成功 → waiter 一起 COMMITTED（继承 owner 的结果）
+        coordinator->Complete({1, 0}, Terminal::Committed);
+        CHECK(coordinator->State({2, 0}) == TicketState::COMMITTED);
+        CHECK(coordinator->HostCreditsInUse() == 0);
+        // 已 durable：同语义可复用
+        CHECK(coordinator->TryAdmit({4, 0}, "key-A", 1, ignored, described) ==
+              Admission::AlreadyDurable);
+        CHECK(raw->DurableCount() == 1);
+    }
+
+    // owner 失败：waiter 必须 FAILED（不伪造成功），且该键不得变成 durable
+    {
+        TicketId admitted, joined;
+        CHECK(coordinator->TryAdmit({5, 0}, "key-B", 1 << 20, admitted, described) ==
+              Admission::Accepted);
+        CHECK(coordinator->TryAdmit({6, 0}, "key-B", 1 << 20, joined, described) ==
+              Admission::Joined);
+        coordinator->Complete({5, 0}, Terminal::Failed);
+        CHECK(coordinator->State({5, 0}) == TicketState::FAILED);
+        CHECK(coordinator->State({6, 0}) == TicketState::FAILED);
+        CHECK(coordinator->HostCreditsInUse() == 0);
+        TicketId ignored;
+        // 失败后同键可以重新当 owner（没有被错误地标成 durable）
+        CHECK(coordinator->TryAdmit({7, 0}, "key-B", 1 << 20, ignored, described) ==
+              Admission::Accepted);
+        coordinator->Complete({7, 0}, Terminal::Cancelled);
+        CHECK(coordinator->State({7, 0}) == TicketState::CANCELLED);
+    }
+
+    // 完成缓存有界（登记表容量 2）：再写入不同键也不会无限增长
+    {
+        TicketId ignored;
+        for (int i = 0; i < 4; ++i) {
+            const std::string key = "key-C" + std::to_string(i);
+            CHECK(coordinator->TryAdmit({uint64_t(10 + i), 0}, key, 1 << 20, ignored, described) ==
+                  Admission::Accepted);
+            coordinator->Complete({uint64_t(10 + i), 0}, Terminal::Committed);
+        }
+        CHECK(raw->DurableCount() <= 2);
+    }
+
+    // 换代即失效：旧描述不得无限保留
+    raw->SetGeneration(2);
+    CHECK(raw->DurableCount() == 0);
+    {
+        TicketId ignored;
+        CHECK(coordinator->TryAdmit({20, 0}, "key-A", 1 << 20, ignored, described) ==
+              Admission::Accepted);
+        coordinator->Complete({20, 0}, Terminal::Committed);
+    }
+
+    // 没有语义描述的旧路径：行为与接线前一致（只在途去重，无 durable 复用）
+    {
+        TicketId admitted, joined;
+        CHECK(coordinator->TryAdmit({30, 0}, "key-legacy", 1 << 20, admitted) ==
+              Admission::Accepted);
+        CHECK(coordinator->TryAdmit({31, 0}, "key-legacy", 1 << 20, joined) ==
+              Admission::Joined);
+        coordinator->Complete({30, 0}, Terminal::Committed);
+        CHECK(coordinator->State({31, 0}) == TicketState::FAILED);   // 旧路径不传播终态
+        TicketId again;
+        CHECK(coordinator->TryAdmit({32, 0}, "key-legacy", 1 << 20, again) ==
+              Admission::Accepted);                                  // 无 durable 复用
+        coordinator->Complete({32, 0}, Terminal::Committed);
+        CHECK(coordinator->HostCreditsInUse() == 0);
+    }
+    coordinator->Stop();
+    CHECK(coordinator->TryAdmit({40, 0}, "key-A", 1, coordinatorTicketScratch(), described) ==
+          Admission::Stopping);
+}
+
 // §8 去重协议机制层
 static void dedupProtocol() {
     auto registry = CreateDedupRegistry(1, 2);   // generation=1, durable 容量上限 2
@@ -340,6 +445,7 @@ int main() {
         realCoordinator();
         hashPoolAndPinnedSlots();
         dedupProtocol();
+        dedupSchedulerLayer();
         resourceCountersReturnToZero();
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
