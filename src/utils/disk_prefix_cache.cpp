@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -2595,6 +2596,48 @@ bool DiskPrefixV4Store::CommitCheckpointLocked(const std::string &key, const std
     impl->SetMeta("sequence", std::to_string(impl->sequence));
     if (outSequence != nullptr) *outSequence = impl->sequence;
     return true;
+}
+
+bool DiskPrefixV4Store::ImportLegacy(const LegacyV3Reader &reader, const std::string &key,
+                                     const std::string &identity, std::string &error) {
+    error.clear();
+    if (!prefix_v4::IsDigest(key) || !prefix_v4::IsDigest(identity)) {
+        error = "v4_import_argument";
+        return false;
+    }
+    std::string descriptor;
+    std::map<std::string, std::string> legacyObjects;
+    if (!reader.ReadCheckpoint(key, descriptor, legacyObjects, error)) return false;
+    std::vector<Object> imported;
+    imported.reserve(legacyObjects.size() + 1);
+    for (const auto &entry : legacyObjects) {
+        Object object;
+        object.hash = entry.first;
+        object.kind = prefix_v4::kObjectData;
+        object.bytes = entry.second;
+        imported.push_back(std::move(object));
+    }
+    const std::string stateHash = DiskPrefixCache::Digest(descriptor);
+    Object state;
+    state.hash = stateHash;
+    state.kind = prefix_v4::kObjectStateNode;
+    state.bytes = descriptor;
+    imported.push_back(std::move(state));
+    // 描述沿用旧 catalog 里的元数据，仅把 state 指向新目录里的 state 对象。
+    std::string kind = "prefix", family = identity, dtype, provenance, prefix;
+    int length = 0;
+    for (const auto &row : reader.ListCheckpoints(INT_MAX)) {
+        if (row.key != key) continue;
+        kind = row.kind; family = row.family; dtype = row.dtype;
+        provenance = row.provenance; prefix = row.prefix; length = row.length;
+        break;
+    }
+    const std::string metadata =
+        Json(Json::object{{"family",family},{"kind",kind},{"length",double(length)},
+                          {"dtype",dtype},{"provenance",provenance},{"prefix",prefix},
+                          {"created",double(0)},{"state",stateHash}}).dump();
+    uint64_t sequence = 0;
+    return CommitCheckpoint(key, identity, imported, metadata, &sequence, error);
 }
 
 std::vector<DiskPrefixV4Store::CheckpointRow> DiskPrefixV4Store::Checkpoints() const {

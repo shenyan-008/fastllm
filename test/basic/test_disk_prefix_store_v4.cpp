@@ -663,6 +663,46 @@ static void legacyV3ReaderReadsAndVerifies(const fs::path &root) {
     CHECK(before == snapshotContent());
 }
 
+
+// §12：旧 v3 → 新 v4 迁移（逐对象验 hash 后在新的 v4 目录重新提交；旧目录只读）
+static void migrateLegacyToV4(const fs::path &root) {
+    using Cache = DiskPrefixCache;
+    const std::string identity = Cache::Digest("migrate-target");
+    const std::string family = Cache::Digest("migrate-family");
+    const std::string payload(4096, 'M');
+    const std::string key = Cache::Digest("migrate-key");
+    {
+        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4);
+        auto writer = cache.BeginWrite(payload.size());
+        const auto chunks = writer.StoreBytes(payload.size(),
+            [&](size_t offset, char *out, size_t bytes) { memcpy(out, payload.data() + offset, bytes); });
+        CHECK(writer.Commit(key, Cache::Json::object{{"kind", "prefix"}, {"length", double(1024)},
+                                                     {"kv_dtype", "fp8_e4m3"},
+                                                     {"provenance", "native"},
+                                                     {"prefix", Cache::Digest("mp")},
+                                                     {"chunks", chunks}}));
+    }
+    std::string error;
+    auto reader = fastllm::LegacyV3Reader::Open((root / "v3").string(), family, error);
+    CHECK(reader != nullptr);
+    if (!reader) { std::cerr << "migrate open: " << error << "\n"; return; }
+    auto v4 = DiskPrefixV4Store::Open((root / "migrated").string(), 1ull << 30, error);
+    CHECK(v4 != nullptr);
+    if (!v4) return;
+    CHECK(v4->ImportLegacy(*reader, key, identity, error));
+    std::vector<std::string> objects;
+    std::string loadedIdentity;
+    CHECK(v4->Load(key, loadedIdentity, objects, error));
+    bool found = false;
+    for (const auto &object : objects) if (object == payload) found = true;
+    CHECK(found);
+    // 迁移后旧目录仍可读且内容不变（只读保证）
+    std::string descriptor;
+    std::map<std::string, std::string> again;
+    CHECK(reader->ReadCheckpoint(key, descriptor, again, error));
+    CHECK(again.size() == 1 && again.begin()->second == payload);
+}
+
 int main() {
     const fs::path tmp = TempRoot();
     std::cout << "v4 store test root: " << tmp << "\n";
@@ -680,6 +720,7 @@ int main() {
         eraseTombstoneCorruptionFailsClosed(tmp / "erase-corrupt");
         missingCommitIsNotPublished(tmp / "truncate-commit");
         legacyV3ReaderReadsAndVerifies(tmp / "legacy-read");
+        migrateLegacyToV4(tmp / "legacy-migrate");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;

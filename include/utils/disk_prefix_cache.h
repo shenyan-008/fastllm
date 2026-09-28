@@ -3,6 +3,7 @@
 
 #ifdef FASTLLM_DISK_PREFIX_CACHE
 #include "json11.hpp"
+#include "utils/disk_prefix_legacy_v3_reader.h"
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -202,6 +203,11 @@ private:
 public:
     // Durable key/value metadata (startup identity, cost profile, ...).
     bool PutMetadata(const std::string &key, const std::string &value, std::string &error);
+    // §12：把旧 v3 检查点迁移进本 v4 存储——通过 LegacyV3Reader 逐对象校验后，
+    // 在**本 v4 目录**重新提交。旧目录全程只读；迁移中断只会留下 v4 未引用对象，
+    // 不会改变旧目录的命中结果。
+    bool ImportLegacy(const LegacyV3Reader &reader, const std::string &key,
+                      const std::string &identity, std::string &error);
     bool GetMetadata(const std::string &key, std::string &value, std::string &error);
 };
 } // namespace fastllm
