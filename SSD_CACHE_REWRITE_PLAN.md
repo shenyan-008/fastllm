@@ -629,4 +629,17 @@ P10：仅全部通过后执行一次 250K。
 - 250K 未执行；
 - 本方案本身不改产品代码。
 
+## 15. 当前 database table is locked 回归的已验证解释
+
+当前代码的 Scan/Recover 会遍历一个 SQLite Statement 游标，然后 replay lambda 在同一个 Database 上创建、写入并删除临时 commit_refs 表。独立 Python 复现证明：一个仍然打开的 SELECT cursor 存在时，DROP 临时表会返回 SQLITE_BUSY/SQLITE_LOCKED；关闭 cursor 后 DROP 才成功。
+
+因此，当前锁错误不能靠增大 busy_timeout 解决。v4 CommitCoordinator 必须满足：
+
+1. 先把待 replay 的 event rows 物化到 C++ vector，再关闭 SELECT Statement；
+2. 一个 commit batch 内不创建/删除与活动 cursor 关联的临时表；
+3. 所有 writer 操作由唯一 writer connection 顺序执行；
+4. 每个事务结束前关闭本批所有 Statement；
+5. 对 SQLITE_BUSY、SQLITE_LOCKED 分别记录持锁阶段和 batch id，并让单元测试复现后归零。
+
+这项解释是已验证事实，不是推算。修复它是重写提交核心的必要入口。
 
