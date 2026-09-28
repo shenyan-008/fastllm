@@ -264,7 +264,11 @@ struct Database {
         chmod(path.c_str(), 0600);
         Exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL;");
     }
-    ~Database() { if (value) sqlite3_close(value); }
+    ~Database() { Close(); }
+    // 显式关闭（可重复调用）：用于"先关临时库再原子替换"这类场景，避免二次关闭。
+    void Close() {
+        if (value) { sqlite3_close(value); value = nullptr; }
+    }
     void Exec(const char *sql) {
         const int result = sqlite3_exec(value, sql, nullptr, nullptr, nullptr);
         if (result != SQLITE_OK) {
@@ -2104,8 +2108,8 @@ struct DiskPrefixV4Store::Impl {
         return future.get();
     }
 
-    void Schema() {
-        database->Exec(
+    static void CreateSchema(Database &db) {
+        db.Exec(
             "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS objects(hash TEXT PRIMARY KEY,kind INTEGER NOT NULL,"
             "bytes INTEGER NOT NULL,offset INTEGER NOT NULL);"
@@ -2120,6 +2124,7 @@ struct DiskPrefixV4Store::Impl {
             "metadata TEXT NOT NULL,sequence INTEGER NOT NULL,PRIMARY KEY(identity,key));"
             "CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);");
     }
+    void Schema() { CreateSchema(*database); }
     void SetMeta(const std::string &key, const std::string &value) {
         Statement put(database->value, "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)");
         put.Text(1, key); put.Text(2, value); put.Run();
@@ -2508,8 +2513,45 @@ bool DiskPrefixV4Store::RebuildIndexLocked(std::string &error) {
 
 bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
     error.clear();
+    // §10.4 第 5 条 / §17.1：重建必须**先在新临时 catalog 里重建全部投影**，
+    // 关闭并同步后再原子替换；失败时原 catalog 保持可用，绝不就地 DELETE+INSERT。
+    const fs::path temporary = fs::path(impl->dbPath.string() + ".rebuild");
     try {
-        impl->database->Exec("DELETE FROM objects; DELETE FROM roots;");
+        {
+            std::error_code ignored;
+            fs::remove(temporary, ignored);
+            fs::remove(fs::path(temporary.string() + "-wal"), ignored);
+            fs::remove(fs::path(temporary.string() + "-shm"), ignored);
+        }
+        Database rebuilt(temporary);
+        Impl::CreateSchema(rebuilt);
+        rebuilt.Exec("BEGIN IMMEDIATE");
+        // 从"临时库 + 控制日志"读取对象（重建期间活动库还没有这些行）。
+        auto ReadObjectFromRebuilt = [&](const std::string &hash, std::string &out,
+                                         std::string &readError) {
+            Statement location(rebuilt.value, "SELECT offset FROM objects WHERE hash=?");
+            if (location.value == nullptr) { readError = "v4_object_missing"; return false; }
+            location.Text(1, hash);
+            if (!location.Row()) { readError = "v4_object_missing"; return false; }
+            prefix_v4::RecordHeader header;
+            std::string payload;
+            if (!V4ReadRecord(impl->logPath, location.Number(0), header, payload, readError)) {
+                return false;
+            }
+            std::vector<ObjectEntry> entries;
+            std::string region;
+            if (!DecodeObjectBatchPayload(payload.data(), payload.size(), entries, region,
+                                          readError)) {
+                return false;
+            }
+            for (const auto &entry : entries) {
+                if (entry.hash != hash) continue;
+                out = region.substr(size_t(entry.offset), size_t(entry.bytes));
+                return true;
+            }
+            readError = "v4_object_mismatch";
+            return false;
+        };
         std::string text;
         if (!prefix_v4::ReadWholeFile(impl->logPath.string(), text, error)) return false;
         std::vector<ScannedRecord> records;
@@ -2541,7 +2583,7 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                         badObjects.insert(entry.hash);
                         continue;
                     }
-                    Statement insert(impl->database->value,
+                    Statement insert(rebuilt.value,
                                      "INSERT OR REPLACE INTO objects(hash,kind,bytes,offset) "
                                      "VALUES(?,?,?,?)");
                     insert.Text(1, entry.hash); insert.Number(2, entry.kind);
@@ -2572,8 +2614,12 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                 {
                     bool publishable = badObjects.count(prepare.rootHash) == 0;
                     if (publishable) {
+                        // 注意：必须查**临时库**（行尚未换入活动库），不能走
+                        // impl->ObjectBytes——否则每次重建都会把 root 误判为不可发布。
                         std::string listText;
-                        if (!impl->ObjectBytes(prepare.rootHash, listText, error)) publishable = false;
+                        if (!ReadObjectFromRebuilt(prepare.rootHash, listText, error)) {
+                            publishable = false;
+                        }
                         else {
                             std::vector<ObjectListEntry> list;
                             if (!DecodeObjectList(listText.data(), listText.size(), list, error)) {
@@ -2587,7 +2633,7 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                     }
                     if (!publishable) { ++excludedRoots; continue; }
                 }
-                Statement upsert(impl->database->value,
+                Statement upsert(rebuilt.value,
                                  "INSERT OR REPLACE INTO roots(identity,key,root,sequence,bytes,live) "
                                  "VALUES(?,?,?,?,?,1)");
                 upsert.Text(1, prepare.identity); upsert.Text(2, prepare.key);
@@ -2597,7 +2643,7 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
             } else if (record.header.type == kRecordErase) {
                 prefix_v4::EraseRecord erase;
                 if (!DecodeErase(payloadText.data(), payloadText.size(), erase, error)) return false;
-                Statement retire(impl->database->value,
+                Statement retire(rebuilt.value,
                                  "UPDATE roots SET live=0 WHERE identity=? AND key=?");
                 retire.Text(1, erase.identity); retire.Text(2, erase.key); retire.Run();
             } else if (record.header.type == kRecordMetadata) {
@@ -2616,7 +2662,7 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                         error = "v4_checkpoint_metadata";
                         return false;
                     }
-                    Statement upsert(impl->database->value,
+                    Statement upsert(rebuilt.value,
                                      "INSERT OR REPLACE INTO checkpoints(identity,key,metadata,sequence) "
                                      "VALUES(?,?,?,?)");
                     upsert.Text(1, metadata.value.substr(0, separator));
@@ -2625,7 +2671,7 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                     upsert.Number(4, record.header.sequence);
                     upsert.Run();
                 } else if (metadata.key.compare(0, kvPrefix.size(), kvPrefix) == 0) {
-                    Statement upsert(impl->database->value,
+                    Statement upsert(rebuilt.value,
                                      "INSERT OR REPLACE INTO kv(key,value) VALUES(?,?)");
                     upsert.Text(1, metadata.key.substr(kvPrefix.size()));
                     upsert.Text(2, metadata.value);
@@ -2633,6 +2679,22 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                 }
             }
         }
+        rebuilt.Exec("COMMIT");
+        // 关闭临时库前先把 WAL 归并进主文件（TRUNCATE），否则重命名会丢掉 WAL 里的行。
+        rebuilt.Exec("PRAGMA wal_checkpoint(TRUNCATE)");
+        rebuilt.Close();
+        impl->database.reset();
+        {
+            std::error_code ignored;
+            fs::remove(fs::path(impl->dbPath.string() + "-wal"), ignored);
+            fs::remove(fs::path(impl->dbPath.string() + "-shm"), ignored);
+        }
+        std::error_code renameError;
+        fs::rename(temporary, impl->dbPath, renameError);
+        if (renameError) { error = "v4_rebuild_rename"; return false; }
+        SyncDirectory(impl->root);
+        impl->database = std::make_unique<Database>(impl->dbPath);
+        impl->Schema();
         impl->sequence = maximum;
         impl->SetMeta("sequence", std::to_string(impl->sequence));
         impl->SetMeta("initialized", "1");
@@ -2880,6 +2942,37 @@ bool DiskPrefixV4Store::CompactLocked(std::string &error) {
                 if (!AppendRecordToFile(temporary.string(), kRecordManifestCommit, ++newSequence,
                                         std::string(commitBytes.data(), commitBytes.size()),
                                         nullptr, error)) {
+                    return false;
+                }
+            }
+        }
+        // §10.4/§11.4：压缩后的日志必须仍然"自足"——检查点描述与 kv 元数据也要
+        // 以 METADATA 记录带过去，否则重建后投影为空（下方投影就丢光了）。
+        {
+            Statement rows(impl->database->value,
+                           "SELECT identity,key,metadata FROM checkpoints");
+            while (rows.Row()) {
+                prefix_v4::MetadataRecord record;
+                record.sequence = ++newSequence;
+                record.key = "checkpoint:" + rows.Text(1);
+                record.value = rows.Text(0) + "\n" + rows.Text(2);
+                const std::vector<char> payload = EncodeMetadata(record);
+                if (!AppendRecordToFile(temporary.string(), kRecordMetadata, newSequence,
+                                        std::string(payload.data(), payload.size()), nullptr,
+                                        error)) {
+                    return false;
+                }
+            }
+            Statement entries(impl->database->value, "SELECT key,value FROM kv");
+            while (entries.Row()) {
+                prefix_v4::MetadataRecord record;
+                record.sequence = ++newSequence;
+                record.key = "kv:" + entries.Text(0);
+                record.value = entries.Text(1);
+                const std::vector<char> payload = EncodeMetadata(record);
+                if (!AppendRecordToFile(temporary.string(), kRecordMetadata, newSequence,
+                                        std::string(payload.data(), payload.size()), nullptr,
+                                        error)) {
                     return false;
                 }
             }
