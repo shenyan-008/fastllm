@@ -358,31 +358,48 @@ class Qwen35PersistentCache {
             ioThreads = std::max(1, std::min(64, ioThreads));
             printf("[Prefix SSD] io threads = %d (read parallelism; env FASTLLM_PREFIX_CACHE_IO_THREADS).\n",
                    ioThreads); fflush(stdout);
-            auto targetStore = std::make_shared<DiskPrefixCache>(directory, identity, diskLimit, family,
-                                                                  containerLimit, ioThreads);
-            auto featuresStore = std::make_shared<DiskPrefixCache>(directory,encoderIdentity,diskLimit,
-                                                                     encoderIdentity,containerLimit,1);
-            store = std::move(targetStore); imageStore = std::move(featuresStore);
+            // §13.1/§10.1.1：先解析并校验启动 manifest 与 storage 规划，再做任何
+            // 打开目录/构造 writer 的动作。旧顺序（先构造 DiskPrefixCache，再检查
+            // startup manifest）会在 identity 不匹配的目录里已经 PrivateDirectory/
+            // Recover/写 FORMAT，必须禁止。
+            Json startup;
+            bool hasStartup = false;
             if (!startupManifest.empty()) {
                 std::string error;
-                auto manifest = Json::parse(startupManifest,error);
-                Check(error.empty() && manifest.is_object(),"ssd_startup_manifest");
-                Check(manifest["format_version"].int_value() == 3 &&
-                          manifest["state_abi"]["version"].int_value() == 4 &&
-                          manifest["state_abi"]["target"].string_value() ==
+                startup = Json::parse(startupManifest,error);
+                Check(error.empty() && startup.is_object(),"ssd_startup_manifest");
+                Check(startup["format_version"].int_value() == 3 &&
+                          startup["state_abi"]["version"].int_value() == 4 &&
+                          startup["state_abi"]["target"].string_value() ==
                               "ordinary_kv+linear_state+speculative",
                       "ssd_startup_abi");
-                Check(manifest["draft_identity"].string_value() == draftIdentity,
+                Check(startup["draft_identity"].string_value() == draftIdentity,
                       "ssd_startup_draft_identity");
-                const auto &encoding = manifest["encoding"];
+                const auto &encoding = startup["encoding"];
                 Check(encoding["container_version"].int_value() == 3 &&
                           encoding["kv_dtype"].string_value() ==
                               Dtype(model->kvCacheDataType) &&
                           encoding["conversion_version"].string_value() ==
                               "fp16-to-fp8-v1",
                       "ssd_startup_encoding");
-                store->PutMetadata("identity:"+baseFamily,manifest);
+                hasStartup = true;
             }
+            PersistentPrefixStoragePlan storagePlan;
+            {
+                std::string error;
+                const bool planned = PlanPersistentPrefixStorage(directory, storagePlan, error);
+                const std::string detail = "ssd_storage_plan:" + error;
+                Check(planned, detail.c_str());
+                // v4 writer 尚未实现：能力位不声明 WRITE_V4，Python 侧已 fail
+                // closed；这里再兜底一次，绝不允许把 v4 请求静默写成 v3。
+                Check(!storagePlan.v4Writer, "ssd_storage_v4_writer_unavailable");
+            }
+            auto targetStore = std::make_shared<DiskPrefixCache>(directory, identity, diskLimit, family,
+                                                                  containerLimit, ioThreads);
+            auto featuresStore = std::make_shared<DiskPrefixCache>(directory,encoderIdentity,diskLimit,
+                                                                     encoderIdentity,containerLimit,1);
+            store = std::move(targetStore); imageStore = std::move(featuresStore);
+            if (hasStartup) store->PutMetadata("identity:"+baseFamily,startup);
             RefreshGpuBudget();
             struct stat filesystem{};
             if (stat(directory.c_str(),&filesystem) == 0) storageDevice = filesystem.st_dev;
@@ -595,7 +612,14 @@ public:
     }
     static std::shared_ptr<Qwen35PersistentCache> Create(Qwen3_5Model *model) {
         if (Env("FASTLLM_PREFIX_CACHE_DIR").empty()) return {};
-        Check(Env("FASTLLM_PREFIX_CACHE_MANIFEST_VERSION") == "3", "ssd_identity_not_configured");
+        // 旧环境变量只属于 v3 兼容路径（旧 Python/旧库仍靠它握手）。v4 走
+        // storage-config ABI，不能再把 FASTLLM_PREFIX_CACHE_MANIFEST_VERSION
+        // 当成 storage version；未配置 storage config 时按旧 v3 路径校验。
+        const bool v4Requested = PersistentPrefixStorageConfigSet() &&
+            GetPersistentPrefixStorageConfig().writerFormat == kStorageFormatV4;
+        if (!v4Requested) {
+            Check(Env("FASTLLM_PREFIX_CACHE_MANIFEST_VERSION") == "3", "ssd_identity_not_configured");
+        }
         return std::shared_ptr<Qwen35PersistentCache>(new Qwen35PersistentCache(model));
     }
     explicit Qwen35PersistentCache(Qwen3_5Model *model) : model(model),

@@ -6,6 +6,8 @@
 
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
 #include "utils/disk_prefix_cache.h"
+#include "utils/disk_prefix_storage_config.h"
+#include "utils/disk_prefix_legacy_v3_reader.h"
 #endif
 
 #include "qwen3_5.h"

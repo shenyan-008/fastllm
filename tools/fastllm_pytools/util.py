@@ -922,6 +922,13 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument("--prefix_cache_snapshot_max_records", "--prefix-cache-snapshot-max-records",
                         dest = "prefix_cache_snapshot_max_records", type = int, default = -1,
                         help = "全局最多保留的前缀缓存快照数，对应 FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS")
+    parser.add_argument("--prefix_cache_storage_version", "--prefix-cache-storage-version",
+                        dest = "prefix_cache_storage_version", type = int, choices = (3, 4), default = None,
+                        help = "持久前缀缓存的磁盘存储格式版本；默认沿用旧 v3 单根路径，4 需要库支持 WRITE_V4")
+    parser.add_argument("--prefix_cache_legacy_root", "--prefix-cache-legacy-root",
+                        dest = "prefix_cache_legacy_root", action = "append", default = None,
+                        metavar = "PATH",
+                        help = "只读挂载的旧 v3 精确根目录（可重复）；不扫描父目录，v3 写入根不能与它重叠")
     parser.add_argument("--gpu_mem_ratio", type = float, default = 0.9, help = "GPU显存使用比例，如0.9表示使用90%%的显存")
     parser.add_argument("--cuda_slab", type = int, default = 0, help = "CUDA模型权重slab大小（MB），0表示关闭")
     parser.add_argument("--mtp", type = int, default = 0, help = "支持MTP的模型每步生成的draft token数，0表示关闭（默认），当前最大8")

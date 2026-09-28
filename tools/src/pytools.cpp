@@ -6,6 +6,7 @@
 #include "devices/disk/diskdevice.h"
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
 #include "utils/disk_prefix_cache.h"
+#include "utils/disk_prefix_storage_config.h"
 #endif
 
 #include <cstring>
@@ -917,6 +918,61 @@ extern "C" {
 #else
         return 0;
 #endif
+    }
+
+    // SSD_CACHE_REWRITE_PLAN.md §13.1 版本协商合同。
+    // 旧单值 ABI 的语义保持不变（3 = legacy v3 persistent-cache ABI），
+    // 这里新增 capability 位图 + storage-config 设置接口，供新 Python 查询
+    // 本库实际支持哪些存储版本。能力位只反映真实实现：没有 v4 writer 时
+    // 不得声称 WRITE_V4，否则 Python 会把未实现的 v4 请求当成成功。
+    static thread_local std::string persistentPrefixStorageConfigError;
+
+    DLL_EXPORT uint32_t get_persistent_prefix_cache_storage_capabilities() {
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+        return fastllm::PersistentPrefixStorageCapabilities();
+#else
+        return 0;
+#endif
+    }
+
+    // 返回 1 表示配置已被接受；返回 0 时用下面的 error getter 取原因。
+    // 所有校验都在 native 创建任何 writer/打开任何目录之前完成。
+    DLL_EXPORT int set_persistent_prefix_cache_storage_config(const char *json) {
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+        persistentPrefixStorageConfigError.clear();
+        try {
+            if (json == nullptr) {
+                persistentPrefixStorageConfigError = "storage_config_null";
+                return 0;
+            }
+            const size_t bytes = strnlen(json, (1u << 20));
+            if (bytes >= (1u << 20)) {
+                persistentPrefixStorageConfigError = "storage_config_too_large";
+                return 0;
+            }
+            std::string error, text(json, bytes);
+            fastllm::PersistentPrefixStorageConfig config;
+            if (!fastllm::ParsePersistentPrefixStorageConfig(text, config, error)) {
+                persistentPrefixStorageConfigError = error;
+                return 0;
+            }
+            if (!fastllm::SetPersistentPrefixStorageConfig(config, error)) {
+                persistentPrefixStorageConfigError = error;
+                return 0;
+            }
+            return 1;
+        } catch (...) {
+            persistentPrefixStorageConfigError = "storage_config_exception";
+            return 0;
+        }
+#else
+        return json == nullptr ? 1 : 0;
+#endif
+    }
+
+    // 诊断扩展（非协商合同必需）：最近一次 storage-config 失败的原因。
+    DLL_EXPORT const char *get_persistent_prefix_cache_storage_config_error() {
+        return persistentPrefixStorageConfigError.c_str();
     }
 
     DLL_EXPORT bool wait_persistent_prefix_cache(int modelId, int timeoutMs) {

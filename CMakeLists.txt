@@ -238,6 +238,9 @@ set(FASTLLM_CXX_SOURCES src/fastllm.cpp src/device.cpp src/model.cpp src/context
 
 if (OpenSSL_FOUND AND SQLite3_FOUND AND UNIX AND NOT APPLE)
     list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_cache.cpp)
+    # v3/v4 存储版本协商 + legacy v3 只读挂载（SSD_CACHE_REWRITE_PLAN.md §10.1.1/§12/§13.1）
+    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_storage_config.cpp)
+    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_legacy_v3_reader.cpp)
 endif()
 
 include_directories(include)
@@ -731,6 +734,17 @@ if (UNIT_TEST)
         target_compile_definitions(disk_prefix_cache_test PRIVATE FASTLLM_DISK_PREFIX_CACHE_TESTING=1)
         add_test(NAME disk_prefix_cache COMMAND disk_prefix_cache_test)
         set_tests_properties(disk_prefix_cache PROPERTIES TIMEOUT 90)
+
+        # v3/v4 存储版本协商层（capability/config、legacy v3 只读、预检顺序）。
+        # 纯 CPU，不依赖 CUDA/模型/服务，是 P2/P3 接线前的硬门测试。
+        add_executable(disk_prefix_storage_test test/basic/test_disk_prefix_storage.cpp
+            src/utils/disk_prefix_storage_config.cpp
+            src/utils/disk_prefix_legacy_v3_reader.cpp
+            third_party/json11/json11.cpp)
+        target_include_directories(disk_prefix_storage_test PRIVATE include)
+        target_link_libraries(disk_prefix_storage_test PRIVATE SQLite::SQLite3 Threads::Threads)
+        add_test(NAME disk_prefix_storage COMMAND disk_prefix_storage_test)
+        set_tests_properties(disk_prefix_storage PROPERTIES TIMEOUT 60)
     endif()
     find_package(Threads REQUIRED)
     add_executable(ncclSubmitRendezvousRegression test/ops/ncclSubmitRendezvousRegression.cpp)

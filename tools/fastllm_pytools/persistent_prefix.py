@@ -20,6 +20,21 @@ import threading
 import time
 
 FORMAT_VERSION = 3
+# Storage-format axes are independent and must never share one constant
+# (SSD_CACHE_REWRITE_PLAN.md §10.1.1 / §13.1):
+#   storage_format_version   = on-disk container/record format (v3 / v4)
+#   storage_manifest_schema  = startup manifest structure version
+#   STATE_ABI["version"]     = model state semantics (stays 4)
+# FORMAT_VERSION is retained only for legacy v3 serialization compatibility.
+STORAGE_FORMAT_V3 = 3
+STORAGE_FORMAT_V4 = 4
+STORAGE_MANIFEST_SCHEMA_V3 = 1
+STORAGE_MANIFEST_SCHEMA_V4 = 2
+STORAGE_CAP_READ_V3 = 1 << 0
+STORAGE_CAP_WRITE_V3 = 1 << 1
+STORAGE_CAP_READ_V4 = 1 << 2
+STORAGE_CAP_WRITE_V4 = 1 << 3
+STORAGE_CAP_CONFIG = 1 << 4
 DEFAULT_DISK_BYTES = 256 << 30
 DEFAULT_FILE_BYTES = 2 << 30
 _READ_BYTES = 8 << 20
@@ -62,6 +77,7 @@ EXECUTION_FIELDS = {
               "prefix_cache_restore_policy prefix_cache_snapshot_interval_pages "
               "prefix_cache_snapshot_max_per_request prefix_cache_snapshot_max_records "
               "prefix_cache_checkpoint_interval prefix_cache_checkpoint_jobs prefix_cache_host_limit_mb "
+              "prefix_cache_storage_version prefix_cache_legacy_root "
               "gpu_mem_ratio cuda_slab mtp mtp_fp8_draft_head dspark speculative_algorithm "
               "speculative_draft_model_path draft_tokens speculative_num_draft_tokens "
               "speculative_dspark_block_size speculative_dspark_confidence_threshold triton cache_dir "
@@ -719,7 +735,8 @@ def _runtime_record(library_path):
             "python_implementations": implementations, "dependencies": versions}
 
 
-def build_identity(model_path, execution, library_path, draft_path=None, *, progress=False):
+def build_identity(model_path, execution, library_path, draft_path=None, *, progress=False,
+                   storage_format=STORAGE_FORMAT_V3):
     target_plan = _model_plan(model_path)
     config = _classified(target_plan["config"], "model_config")
     text_config = config.get("text_config", config)
@@ -812,14 +829,23 @@ def build_identity(model_path, execution, library_path, draft_path=None, *, prog
     }
     manifest = {
         "scope_version": SCOPE_VERSION,
-        "format_version": FORMAT_VERSION, "target": target, "encoder": encoder,
+        "format_version": (STORAGE_FORMAT_V3 if storage_format == STORAGE_FORMAT_V3
+                           else STORAGE_FORMAT_V4),
+        "target": target, "encoder": encoder,
         "draft": None if draft_identity == "none" else {"identity": draft_identity},
         "execution": {"runtime": runtime,
             "options": {key: value for key, value in execution.items() if key != "api_key"}},
-        "encoding": {"kv_dtype": kv_dtype, "container_version": FORMAT_VERSION,
+        "encoding": {"kv_dtype": kv_dtype,
+                     "container_version": (STORAGE_FORMAT_V3 if storage_format == STORAGE_FORMAT_V3
+                                           else STORAGE_FORMAT_V4),
                      "conversion_version": "fp16-to-fp8-v1"},
         "state_abi": copy.deepcopy(STATE_ABI),
     }
+    # v4 adds an explicit manifest-schema and storage-format axis. The legacy v3
+    # manifest stays byte-for-byte as before: no extra key when writing v3.
+    if storage_format != STORAGE_FORMAT_V3:
+        manifest["storage_manifest_schema_version"] = STORAGE_MANIFEST_SCHEMA_V4
+        manifest["storage_format_version"] = storage_format
     manifest["target_identity"] = _digest(target)
     manifest["encoder_identity"] = _digest(encoder)
     manifest["draft_identity"] = draft_identity
@@ -871,15 +897,13 @@ def _execution_record(args):
     return execution
 
 
-def _native_capability(native_library):
+def _legacy_version_function(native_library):
     function = getattr(native_library, "get_persistent_prefix_cache_version", None)
     if function is None:
         raise RuntimeError("SSD prefix cache requested, but the loaded native runtime lacks persistent-cache v3 support")
     function.argtypes = []
     function.restype = ctypes.c_int
-    if function() != FORMAT_VERSION:
-        raise RuntimeError("SSD prefix cache requires native persistent-cache v3 container storage")
-    _native_manifest_function(native_library)
+    return function
 
 
 def _native_manifest_function(native_library):
@@ -889,6 +913,92 @@ def _native_manifest_function(native_library):
     function.argtypes = [ctypes.c_char_p]
     function.restype = ctypes.c_int
     return function
+
+
+def _storage_capability_function(native_library):
+    function = getattr(native_library, "get_persistent_prefix_cache_storage_capabilities", None)
+    if function is None:
+        return None
+    function.argtypes = []
+    function.restype = ctypes.c_uint32
+    return function
+
+
+def _storage_config_function(native_library):
+    function = getattr(native_library, "set_persistent_prefix_cache_storage_config", None)
+    if function is None:
+        return None
+    function.argtypes = [ctypes.c_char_p]
+    function.restype = ctypes.c_int
+    return function
+
+
+def _storage_config_error(native_library):
+    function = getattr(native_library, "get_persistent_prefix_cache_storage_config_error", None)
+    if function is None:
+        return ""
+    function.argtypes = []
+    function.restype = ctypes.c_char_p
+    value = function()
+    return value.decode("utf-8", "replace") if value else ""
+
+
+def _requested_storage(args):
+    raw = getattr(args, "prefix_cache_storage_version", None)
+    version = STORAGE_FORMAT_V3 if raw is None else int(raw)
+    if version not in (STORAGE_FORMAT_V3, STORAGE_FORMAT_V4):
+        raise ValueError("prefix_cache_storage_version must be 3 or 4")
+    roots = getattr(args, "prefix_cache_legacy_root", None) or []
+    if isinstance(roots, str):
+        roots = [roots]
+    normalized = [str(Path(root).expanduser().resolve()) for root in roots]
+    if any(not root for root in normalized):
+        raise ValueError("prefix_cache_legacy_root must not be empty")
+    if len(set(normalized)) != len(normalized):
+        raise ValueError("prefix_cache_legacy_root must not repeat the same root")
+    return version, normalized
+
+
+def _negotiate_storage(args, native_library):
+    """Capability/config preflight (SSD_CACHE_REWRITE_PLAN.md §13.1).
+
+    Runs before the semantic manifest is built and before any native writer or
+    directory is opened. An old native library (no capability symbol) is only
+    acceptable for a single-root v3 request; a v4 request or any legacy root
+    fails closed instead of being silently downgraded to v3.
+    """
+    version, legacy_roots = _requested_storage(args)
+    capability = _storage_capability_function(native_library)
+    config_function = _storage_config_function(native_library)
+    if capability is None or config_function is None:
+        if version == STORAGE_FORMAT_V4:
+            raise RuntimeError(
+                "the loaded native library does not support the v4 prefix-cache writer "
+                "(missing get_persistent_prefix_cache_storage_capabilities); refusing to "
+                "silently fall back to v3")
+        if legacy_roots:
+            raise RuntimeError(
+                "the loaded native library does not support prefix_cache_legacy_root "
+                "(missing the storage-config ABI); refusing to mount legacy v3 roots")
+        if _legacy_version_function(native_library)() != FORMAT_VERSION:
+            raise RuntimeError("SSD prefix cache requires native persistent-cache v3 container storage")
+        return STORAGE_FORMAT_V3, [], 0
+    capabilities = int(capability())
+    if version == STORAGE_FORMAT_V4:
+        required = STORAGE_CAP_WRITE_V4 | STORAGE_CAP_CONFIG
+        if capabilities & required != required:
+            raise RuntimeError(
+                "the loaded native library does not support the v4 prefix-cache writer "
+                "(storage capabilities=0x%x, need WRITE_V4|STORAGE_CONFIG); refusing to "
+                "silently fall back to v3" % capabilities)
+    else:
+        if not capabilities & STORAGE_CAP_WRITE_V3:
+            raise RuntimeError("the loaded native library cannot write v3 prefix-cache storage")
+        if legacy_roots and not capabilities & STORAGE_CAP_CONFIG:
+            raise RuntimeError(
+                "the loaded native library does not support storage configuration; "
+                "refusing to mount legacy v3 roots")
+    return version, legacy_roots, capabilities
 
 
 def configure_persistent_prefix(args, is_qwen35_model, library_path, native_library=None):
@@ -943,22 +1053,40 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
     if policy not in ("auto", "always", "never"):
         raise ValueError("prefix_cache_restore_policy must be auto, always or never")
     draft_path = getattr(args, "speculative_draft_model_path", "") or None
-    _native_capability(native_library)
+    # §13.1 order: capability/config preflight first, then the semantic manifest,
+    # then the manifest setter and the storage-config setter. Native must not
+    # open, recover or create any directory before all three have been accepted.
+    storage_format, legacy_roots, capabilities = _negotiate_storage(args, native_library)
+    config_function = _storage_config_function(native_library)
     root = Path(directory).expanduser().resolve()
-    print("[Prefix SSD] hashing target and speculative semantic contents for format v3...", flush=True)
-    manifest = build_identity(args.path, _execution_record(args), library_path, draft_path, progress=True)
+    print("[Prefix SSD] hashing target and speculative semantic contents for storage format v%d..." %
+          storage_format, flush=True)
+    manifest = build_identity(args.path, _execution_record(args), library_path, draft_path,
+                              progress=True, storage_format=storage_format)
     keys = identity_keys(manifest)
     if not _native_manifest_function(native_library)(_canonical(manifest)):
         raise RuntimeError("Native persistent-cache manifest initialization failed")
+    if config_function is not None:
+        storage_config = json.dumps({"writer_format": storage_format,
+                                     "legacy_roots": legacy_roots})
+        if not config_function(storage_config):
+            raise RuntimeError(
+                "Native persistent-cache storage configuration rejected: " +
+                (_storage_config_error(native_library) or "unknown"))
     exported = {"FASTLLM_PREFIX_CACHE_" + name.upper(): value for name, value in keys.items()}
     exported.update({"FASTLLM_PREFIX_CACHE_DIR": str(root),
                      "FASTLLM_PREFIX_CACHE_DISK_BYTES": str(disk_bytes),
                      "FASTLLM_PREFIX_CACHE_FILE_BYTES": str(file_bytes),
-                     "FASTLLM_PREFIX_CACHE_RESTORE_POLICY": policy,
-                     "FASTLLM_PREFIX_CACHE_MANIFEST_VERSION": str(FORMAT_VERSION)})
+                     "FASTLLM_PREFIX_CACHE_RESTORE_POLICY": policy})
+    if storage_format == STORAGE_FORMAT_V3:
+        # Legacy env var: only the v3 compatibility path may use it. It is NOT a
+        # v4 storage version.
+        exported["FASTLLM_PREFIX_CACHE_MANIFEST_VERSION"] = str(STORAGE_FORMAT_V3)
     os.environ.update(exported)
-    print("[Prefix SSD] identity=%s, family=%s, format=v3, directory=%s, quota=%d, file=%d, restore=%s" %
-          (keys["identity"], keys["family_identity"], root, disk_bytes, file_bytes, policy), flush=True)
+    print("[Prefix SSD] identity=%s, family=%s, format=v%d, directory=%s, quota=%d, file=%d, "
+          "restore=%s, legacy_roots=%d, capabilities=0x%x" %
+          (keys["identity"], keys["family_identity"], storage_format, root, disk_bytes,
+           file_bytes, policy, len(legacy_roots), capabilities), flush=True)
     return exported
 
 
