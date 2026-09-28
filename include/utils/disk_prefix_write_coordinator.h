@@ -152,6 +152,33 @@ public:
 // 预算；K 个 pinned slot 与哈希线程池都是全局的，不按 rank 复制。
 std::unique_ptr<Coordinator> CreateCoordinator(uint64_t hostLimitBytes);
 
+// K 个 pinned 拷贝槽（§6.1 第 1 条）：全局共享、不按 rank 复制；无空槽时
+// Acquire 返回 -1，**不等待**。
+class PinnedSlotPool {
+public:
+    virtual ~PinnedSlotPool() = default;
+    virtual int Acquire() = 0;
+    virtual void Release(int slot) = 0;
+    virtual int InUse() const = 0;
+    virtual int Capacity() const = 0;
+};
+std::unique_ptr<PinnedSlotPool> CreatePinnedSlotPool(int slots, uint64_t slotBytes);
+
+// 固定哈希线程池（§6.1 第 2–3 条）：每个任务用自己的哈希上下文；完成顺序可以乱，
+// 但 TakeOrdered 必须**按提交顺序**交付，且不得越过缺失的前序。
+class HashPackPool {
+public:
+    virtual ~HashPackPool() = default;
+    // 非阻塞：超出 staging 预算或已停止时返回 false。
+    virtual bool Submit(const TicketId &ticket, std::string payload) = 0;
+    // 取回下一个"按提交顺序"已完成的结果；超时返回 false。
+    virtual bool TakeOrdered(TicketId &ticket, std::string &digest, uint64_t timeoutMs) = 0;
+    virtual uint64_t InFlight() const = 0;
+    virtual uint64_t InFlightBytes() const = 0;
+    virtual void Stop() = 0;
+};
+std::unique_ptr<HashPackPool> CreateHashPackPool(uint64_t stagingBudgetBytes);
+
 } // namespace prefix_write
 } // namespace fastllm
 #endif

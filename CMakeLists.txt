@@ -755,7 +755,7 @@ if (UNIT_TEST)
             test/basic/test_disk_prefix_coordinator_contract.cpp
             src/utils/disk_prefix_write_coordinator.cpp)
         target_include_directories(disk_prefix_coordinator_contract_test PRIVATE include)
-        target_link_libraries(disk_prefix_coordinator_contract_test PRIVATE Threads::Threads)
+        target_link_libraries(disk_prefix_coordinator_contract_test PRIVATE OpenSSL::Crypto Threads::Threads)
         add_test(NAME disk_prefix_coordinator_contract COMMAND disk_prefix_coordinator_contract_test)
         set_tests_properties(disk_prefix_coordinator_contract PROPERTIES TIMEOUT 60)
 

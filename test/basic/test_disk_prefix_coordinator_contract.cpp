@@ -169,6 +169,62 @@ static void realCoordinator() {
     CHECK(coordinator->TryAdmit({9, 0}, "key-9", 1, admitted) == Admission::Stopping);
 }
 
+
+// §6.1 机制层：K 个 pinned slot + 固定哈希池（按提交顺序交付）
+static void hashPoolAndPinnedSlots() {
+    auto slots = CreatePinnedSlotPool(kPinnedSlots, kSlotBytes);
+    CHECK(slots != nullptr);
+    if (slots) {
+        CHECK(slots->Capacity() == kPinnedSlots);
+        std::vector<int> held;
+        for (int i = 0; i < kPinnedSlots; ++i) held.push_back(slots->Acquire());
+        CHECK(slots->InUse() == kPinnedSlots);
+        // 槽位满时必须立即失败，不等待
+        CHECK(slots->Acquire() == -1);
+        slots->Release(held[0]);
+        CHECK(slots->InUse() == kPinnedSlots - 1);
+        slots->Release(held[0]);        // 重复释放同一槽位必须无效
+        CHECK(slots->InUse() == kPinnedSlots - 1);
+        const int again = slots->Acquire();
+        CHECK(again >= 0);
+        CHECK(slots->InUse() == kPinnedSlots);
+        for (int i = 1; i < kPinnedSlots; ++i) slots->Release(held[i]);
+        slots->Release(again);
+        CHECK(slots->InUse() == 0);
+    }
+    auto pool = CreateHashPackPool(size_t(8) << 20);
+    CHECK(pool != nullptr);
+    if (!pool) return;
+    const std::string a(1000, 'a'), b(2000, 'b'), c(3000, 'c');
+    CHECK(pool->Submit({1, 0}, a));
+    CHECK(pool->Submit({1, 1}, b));
+    CHECK(pool->Submit({1, 2}, c));
+    CHECK(pool->InFlight() == 3);
+    // 完成顺序可以乱，但交付必须按提交顺序，且不得越过缺失的前序。
+    const TicketId expected[3] = {{1, 0}, {1, 1}, {1, 2}};
+    std::string digests[3];
+    for (int i = 0; i < 3; ++i) {
+        TicketId ticket;
+        std::string digest;
+        CHECK(pool->TakeOrdered(ticket, digest, 5000));
+        CHECK(ticket == expected[i]);
+        CHECK(digest.size() == 64);
+        digests[i] = digest;
+    }
+    CHECK(digests[0] != digests[1] && digests[1] != digests[2]);
+    CHECK(pool->InFlight() == 0);
+    // 同一内容两次提交必须得到同一摘要（独立上下文仍然确定性）
+    CHECK(pool->Submit({1, 3}, a));
+    {
+        TicketId ticket; std::string digest;
+        CHECK(pool->TakeOrdered(ticket, digest, 5000));
+        CHECK(digest == digests[0]);
+    }
+    // 超出 staging 预算必须拒绝，而不是无限缓存
+    CHECK(!pool->Submit({1, 4}, std::string(size_t(9) << 20, 'x')));
+    pool->Stop();
+}
+
 int main() {
     try {
         orderingRules();
@@ -176,6 +232,7 @@ int main() {
         budgetRules();
         implementationIsUsable();
         realCoordinator();
+        hashPoolAndPinnedSlots();
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;

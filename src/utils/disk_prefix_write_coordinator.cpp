@@ -208,3 +208,150 @@ std::unique_ptr<Coordinator> CreateCoordinator(uint64_t hostLimitBytes) {
 
 } // namespace prefix_write
 } // namespace fastllm
+
+// ===========================================================================
+// §6.1 机制层：K 个 pinned 拷贝槽 + 固定哈希池（按提交顺序交付）
+// ===========================================================================
+#include <openssl/evp.h>
+namespace fastllm {
+namespace prefix_write {
+namespace {
+
+std::string Sha256Hex(const std::string &payload) {
+    unsigned char raw[EVP_MAX_MD_SIZE];
+    unsigned int count = 0;
+    if (EVP_Digest(payload.data(), payload.size(), raw, &count, EVP_sha256(), nullptr) != 1 ||
+        count != 32) {
+        return std::string();
+    }
+    static const char digits[] = "0123456789abcdef";
+    std::string text;
+    text.reserve(64);
+    for (unsigned i = 0; i < count; ++i) { text += digits[raw[i] >> 4]; text += digits[raw[i] & 15]; }
+    return text;
+}
+
+class PinnedSlotPoolImpl final : public PinnedSlotPool {
+public:
+    PinnedSlotPoolImpl(int slots, uint64_t slotBytes) : slotBytes_(slotBytes), free_(size_t(slots), true) {}
+    int Acquire() override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (size_t i = 0; i < free_.size(); ++i) {
+            if (free_[i]) { free_[i] = false; ++inUse_; return int(i); }
+        }
+        return -1;   // 无空槽：明确失败，不等待
+    }
+    void Release(int slot) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (slot < 0 || size_t(slot) >= free_.size() || free_[slot]) return;   // 防重复释放
+        free_[slot] = true; --inUse_;
+    }
+    int InUse() const override { std::lock_guard<std::mutex> lock(mutex_); return inUse_; }
+    int Capacity() const override { return int(free_.size()); }
+    uint64_t SlotBytes() const { return slotBytes_; }
+private:
+    mutable std::mutex mutex_;
+    uint64_t slotBytes_ = 0;
+    std::vector<bool> free_;
+    int inUse_ = 0;
+};
+
+struct HashEntry {
+    bool ready = false;
+    TicketId ticket;
+    std::string digest;
+    uint64_t bytes = 0;
+};
+
+class HashPackPoolImpl final : public HashPackPool {
+public:
+    explicit HashPackPoolImpl(uint64_t stagingBudget) : budget_(stagingBudget) {
+        for (int i = 0; i < kHashWorkers; ++i) workers_.emplace_back([this] { Loop(); });
+    }
+    ~HashPackPoolImpl() override { Stop(); }
+
+    bool Submit(const TicketId &ticket, std::string payload) override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_) return false;
+            // staging 预算：超了就不接收，调用方据此走 CapacityUnavailable。
+            if (payload.size() > budget_ || inFlightBytes_ > budget_ - payload.size()) return false;
+            inFlightBytes_ += payload.size();
+            entries_[next_++] = {false, ticket, std::string(), payload.size()};
+            tasks_.push_back({next_ - 1, std::move(payload)});
+        }
+        ready_.notify_one();
+        return true;
+    }
+
+    bool TakeOrdered(TicketId &ticket, std::string &digest, uint64_t timeoutMs) override {
+        std::unique_lock<std::mutex> lock(mutex_);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        for (;;) {
+            auto head = entries_.find(deliver_);
+            if (head != entries_.end() && head->second.ready) {
+                ticket = head->second.ticket;
+                digest = head->second.digest;
+                inFlightBytes_ -= head->second.bytes;
+                entries_.erase(head);
+                ++deliver_;
+                return true;
+            }
+            if (tasks_.empty() && entries_.empty()) return false;   // 没有更多在途任务
+            if (done_.wait_until(lock, deadline) == std::cv_status::timeout) return false;
+        }
+    }
+
+    uint64_t InFlight() const override { std::lock_guard<std::mutex> lock(mutex_); return uint64_t(entries_.size()); }
+    uint64_t InFlightBytes() const override { std::lock_guard<std::mutex> lock(mutex_); return inFlightBytes_; }
+    void Stop() override {
+        { std::lock_guard<std::mutex> lock(mutex_); if (stopping_) return; stopping_ = true; }
+        ready_.notify_all();
+        for (auto &worker : workers_) if (worker.joinable()) worker.join();
+        workers_.clear();
+    }
+
+private:
+    struct Task { uint64_t index; std::string payload; };
+    void Loop() {
+        for (;;) {
+            Task task;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                ready_.wait(lock, [this] { return stopping_ || !tasks_.empty(); });
+                if (tasks_.empty()) { if (stopping_) return; continue; }
+                task = std::move(tasks_.front());
+                tasks_.pop_front();
+            }
+            // 每个任务独立的哈希上下文：worker 之间不共享任何 EVP 状态。
+            const std::string digest = Sha256Hex(task.payload);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                auto found = entries_.find(task.index);
+                if (found != entries_.end()) { found->second.digest = digest; found->second.ready = true; }
+            }
+            done_.notify_all();
+        }
+    }
+
+    mutable std::mutex mutex_;
+    std::condition_variable ready_, done_;
+    std::vector<std::thread> workers_;
+    std::deque<Task> tasks_;
+    std::map<uint64_t, HashEntry> entries_;
+    uint64_t next_ = 0, deliver_ = 0, inFlightBytes_ = 0, budget_ = 0;
+    bool stopping_ = false;
+};
+
+} // namespace
+
+std::unique_ptr<PinnedSlotPool> CreatePinnedSlotPool(int slots, uint64_t slotBytes) {
+    if (slots <= 0) return nullptr;
+    return std::unique_ptr<PinnedSlotPool>(new PinnedSlotPoolImpl(slots, slotBytes));
+}
+std::unique_ptr<HashPackPool> CreateHashPackPool(uint64_t stagingBudgetBytes) {
+    return std::unique_ptr<HashPackPool>(new HashPackPoolImpl(stagingBudgetBytes));
+}
+
+} // namespace prefix_write
+} // namespace fastllm
