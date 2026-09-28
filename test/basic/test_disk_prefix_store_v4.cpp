@@ -509,6 +509,105 @@ static void v4RejectsInvalidState(const fs::path &root) {
                                       {"prefix", Cache::Digest("p")}}));
 }
 
+
+// §17.1：ERASE 墓碑损坏时必须 fail closed（不得"跳过 tombstone"把已淘汰 root 复活）
+static void eraseTombstoneCorruptionFailsClosed(const fs::path &root) {
+    std::string error;
+    const auto a = MakeObject(std::string(1024, 'a'), 1);
+    const auto b = MakeObject(std::string(2048, 'b'), 1);
+    const std::string identity = DiskPrefixCache::Digest("erase-identity");
+    const std::string ka = DiskPrefixCache::Digest("erase-ka");
+    const std::string kb = DiskPrefixCache::Digest("erase-kb");
+    {
+        auto store = DiskPrefixV4Store::Open(root.string(), 2048, error);   // 只够一个检查点
+        CHECK(store != nullptr);
+        if (!store) return;
+        uint64_t sequence = 0;
+        CHECK(store->CommitCheckpoint(ka, identity, {a},
+                                      "{\"state\":\"" + DiskPrefixCache::Digest("as") + "\"}",
+                                      &sequence, error));
+        CHECK(store->CommitCheckpoint(kb, identity, {b},
+                                      "{\"state\":\"" + DiskPrefixCache::Digest("bs") + "\"}",
+                                      &sequence, error));
+        CHECK(store->Checkpoints().size() == 1);   // ka 已被 ERASE 退掉
+    }
+    const fs::path log = fs::path(root) / "v4" / "control.log";
+    std::string bytes = ReadAll(log);
+    std::vector<fastllm::prefix_v4::ScannedRecord> records;
+    CHECK(fastllm::prefix_v4::ScanControlLog(bytes.data(), bytes.size(), records, error) ==
+          fastllm::prefix_v4::LogClassification::Complete);
+    bool erased = false;
+    for (const auto &record : records) {
+        if (record.header.type != fastllm::prefix_v4::kRecordErase) continue;
+        const size_t position = record.offset + fastllm::prefix_v4::kRecordHeaderBytes + 8;
+        bytes[position] = char(bytes[position] ^ 0x1);   // 破坏墓碑 payload
+        erased = true;
+    }
+    CHECK(erased);
+    { std::ofstream out(log, std::ios::binary | std::ios::trunc); out.write(bytes.data(), bytes.size()); }
+    std::error_code ignored;
+    fs::remove(fs::path(root) / "v4" / "catalog.sqlite3", ignored);
+    fs::remove(fs::path(root) / "v4" / "catalog.sqlite3-wal", ignored);
+    fs::remove(fs::path(root) / "v4" / "catalog.sqlite3-shm", ignored);
+    const auto sizeBefore = fs::file_size(log);
+    // fail closed：不得静默跳过坏墓碑把 ka 复活，也不得改写原文件
+    auto store = DiskPrefixV4Store::Open(root.string(), 2048, error);
+    CHECK(store == nullptr);
+    CHECK(!error.empty());
+    CHECK(fs::file_size(log) == sizeBefore);
+}
+
+// §17.1：COMMIT 缺失（截断在 COMMIT 起点）时，该检查点不得被发布
+static void missingCommitIsNotPublished(const fs::path &root) {
+    std::string error;
+    const auto first = MakeObject(std::string(1024, 'p'), 1);
+    const auto second = MakeObject(std::string(1024, 'q'), 1);
+    const std::string identity = DiskPrefixCache::Digest("truncate-identity");
+    const std::string k1 = DiskPrefixCache::Digest("truncate-k1");
+    const std::string k2 = DiskPrefixCache::Digest("truncate-k2");
+    {
+        auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        uint64_t sequence = 0;
+        CHECK(store->CommitCheckpoint(k1, identity, {first},
+                                      "{\"state\":\"" + DiskPrefixCache::Digest("s1") + "\"}",
+                                      &sequence, error));
+        CHECK(store->CommitCheckpoint(k2, identity, {second},
+                                      "{\"state\":\"" + DiskPrefixCache::Digest("s2") + "\"}",
+                                      &sequence, error));
+    }
+    const fs::path log = fs::path(root) / "v4" / "control.log";
+    std::string bytes = ReadAll(log);
+    std::vector<fastllm::prefix_v4::ScannedRecord> records;
+    CHECK(fastllm::prefix_v4::ScanControlLog(bytes.data(), bytes.size(), records, error) ==
+          fastllm::prefix_v4::LogClassification::Complete);
+    size_t lastCommit = 0;
+    bool found = false;
+    for (const auto &record : records) {
+        if (record.header.type == fastllm::prefix_v4::kRecordManifestCommit) {
+            lastCommit = size_t(record.offset);
+            found = true;
+        }
+    }
+    CHECK(found);
+    { std::ofstream out(log, std::ios::binary | std::ios::trunc); out.write(bytes.data(), lastCommit); }
+    std::error_code ignored;
+    fs::remove(fs::path(root) / "v4" / "catalog.sqlite3", ignored);
+    fs::remove(fs::path(root) / "v4" / "catalog.sqlite3-wal", ignored);
+    fs::remove(fs::path(root) / "v4" / "catalog.sqlite3-shm", ignored);
+    auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(store != nullptr);
+    if (!store) { std::cerr << "truncate reopen: " << error << "\n"; return; }
+    std::vector<std::string> objects;
+    std::string loadedIdentity;
+    // k2 的 COMMIT 被截掉 → 不发布；k1 完好可用
+    CHECK(!store->Load(k2, loadedIdentity, objects, error));
+    CHECK(error == "v4_root_missing");
+    CHECK(store->Load(k1, loadedIdentity, objects, error));
+    CHECK(objects.size() == 1 && objects[0] == first.bytes);
+}
+
 int main() {
     const fs::path tmp = TempRoot();
     std::cout << "v4 store test root: " << tmp << "\n";
@@ -523,6 +622,8 @@ int main() {
         journalTimingCounters(tmp / "journal-timing");
         rebuildRejectsCorruptPayload(tmp / "rebuild-corrupt");
         v4RejectsInvalidState(tmp / "v4-state");
+        eraseTombstoneCorruptionFailsClosed(tmp / "erase-corrupt");
+        missingCommitIsNotPublished(tmp / "truncate-commit");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;
