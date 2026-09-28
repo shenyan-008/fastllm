@@ -10343,6 +10343,12 @@ namespace fastllm {
 #endif
         }
 
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+        // 方案 §7.1/§3：Capture 不得在全局快照锁内运行。这里先在锁内取一个
+        // 强引用（发布之后），等锁释放后再登记持久化；被淘汰的条目由该引用
+        // 保活，因此 Capture 看到的数据与入队时完全一致。
+        std::shared_ptr<Qwen35LinearPrefixSnapshot> publishedSnapshot;
+#endif
         {
             std::lock_guard<std::mutex> guard(Qwen35LinearPrefixSnapshotsMutex());
             auto &items = Qwen35LinearPrefixSnapshots()[this];
@@ -10365,11 +10371,8 @@ namespace fastllm {
             snapshot->timestamp = ++Qwen35LinearPrefixSnapshotTimestamp();
             items.push_back(std::move(snapshot));
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
-            // SSD 持久化入队：必须在 std::move(snapshot) 之前/之后用已发布的元素
-            // （源仓库此处 snapshot 仍有效；0925 适配为 items.back()）
-            if (persistentPrefixCache && !items.empty()) {
-                persistentPrefixCache->Capture(context, items.back());
-            }
+            // 只取强引用；真正的 Capture 调用在全局锁之外。
+            if (persistentPrefixCache && !items.empty()) publishedSnapshot = items.back();
 #endif
             int maxPerRequest = Qwen35LinearPrefixSnapshotMaxPerRequest();
             int requestRecords = 0;
@@ -10401,6 +10404,12 @@ namespace fastllm {
                 items.erase(items.begin());
             }
         }
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+        // 全局锁已释放：Capture 只做短临界区的身份登记与入队（§7.1）。
+        if (persistentPrefixCache && publishedSnapshot) {
+            persistentPrefixCache->Capture(context, publishedSnapshot);
+        }
+#endif
         context->intParams["qwen35_linear_prefix_last_len"] = currentLen;
         context->intParams["qwen35_linear_prefix_count"] = snapshotCount + 1;
         if (verbose) {
