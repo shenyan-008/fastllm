@@ -68,6 +68,9 @@ class Qwen35PersistentCache {
         }
     };
     struct Job {
+        // P3 模型 adapter：该检查点在协调器里的票据（准入成功才有意义）。
+        fastllm::prefix_write::TicketId ticket;
+        bool admitted = false;
         std::shared_ptr<ExportState> state;
         std::vector<std::shared_ptr<Pages>> pages;
         std::shared_ptr<Qwen35LinearPrefixSnapshot> snapshot;
@@ -92,6 +95,7 @@ class Qwen35PersistentCache {
     bool stopping = false, working = false;
     size_t queuedStateBytes = 0;
     int checkpointJobs = 0;
+    uint64_t captureTicketId = 0;
     // P3 模型 adapter：请求线程只做"身份描述 + 去重 + 预算预约"，不等待 I/O。
     // 目前先建立实例；把准入判断切到 TryAdmit 的接线按计划下一步进行。
     std::unique_ptr<fastllm::prefix_write::Coordinator> coordinator;
@@ -850,11 +854,25 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
     struct RestoreDevice { int previous; ~RestoreDevice() { FastllmCudaSetDevice(previous); } } restore{previousDevice};
     try {
         std::lock_guard<std::mutex> lock(mutex);
-        if (stopping || queue.size() >= 16 || (checkpoint &&
-            (checkpointJobs >= CheckpointJobsLimit() || job.stateBytes > HostLimit() - queuedStateBytes))) {
+        // §7.1：准入只做"身份 + 预算预约"，不等待 I/O。协调器负责预算与槽位，
+        // 队列上限仍是本类的硬上限。注意：这里用"key+长度"作为协调器键，是为了
+        // 暂不激活 §8 的同 key 去重（去重接线是独立计划项，不能顺带改语义）。
+        fastllm::prefix_write::Admission admission = fastllm::prefix_write::Admission::Accepted;
+        fastllm::prefix_write::TicketId admittedTicket;
+        if (checkpoint && coordinator) {
+            const fastllm::prefix_write::TicketId ticket{++captureTicketId, (uint64_t)length};
+            admission = coordinator->TryAdmit(ticket, job.key + ":" + std::to_string(length),
+                                              std::max<size_t>(job.stateBytes, 1), admittedTicket);
+            if (admission == fastllm::prefix_write::Admission::Accepted) {
+                job.ticket = admittedTicket; job.admitted = true;
+            }
+        }
+        if (stopping || queue.size() >= 16 || admission != fastllm::prefix_write::Admission::Accepted) {
             ++skipped;
             const char *reason = stopping ? "stopping" : queue.size() >= 16 ? "queue_limit" :
-                checkpointJobs >= CheckpointJobsLimit() ? "checkpoint_queue_limit" : "host_budget";
+                admission == fastllm::prefix_write::Admission::Joined ? "dedup_joined" :
+                admission == fastllm::prefix_write::Admission::AlreadyDurable ? "already_durable" :
+                admission == fastllm::prefix_write::Admission::Stopping ? "stopping" : "host_budget";
             std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=%s queued_jobs=%zu queue_limit=16 checkpoint_jobs=%d checkpoint_limit=%d state_bytes=%zu queued_state_bytes=%zu host_limit=%zu.\n",
                          length,reason,queue.size(),checkpointJobs,CheckpointJobsLimit(),job.stateBytes,queuedStateBytes,HostLimit());
             return;
@@ -1090,8 +1108,10 @@ void Qwen35PersistentCache::Work() {
             if (queue.empty() && stopping) break;
             job = std::move(queue.front()); queue.pop_front(); working = true;
         }
+        bool failed = false;
         try { Check(buffer != nullptr,"ssd_pinned_allocation"); Export(job,buffer,nullptr); }
         catch (const std::exception &e) {
+            failed = true;
             if (job.state) {
                 job.state->failed = true;
                 job.state->writer.reset();
@@ -1099,6 +1119,11 @@ void Qwen35PersistentCache::Work() {
             }
             ++skipped;
             std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=%s.\n",job.length,e.what());
+        }
+        // 作业结束必须归还预算与槽位（成功/失败都一样，§7.2）。
+        if (job.admitted && coordinator) {
+            coordinator->Complete(job.ticket, failed ? fastllm::prefix_write::Terminal::Failed
+                                                     : fastllm::prefix_write::Terminal::Committed);
         }
         {
             std::lock_guard<std::mutex> lock(mutex);

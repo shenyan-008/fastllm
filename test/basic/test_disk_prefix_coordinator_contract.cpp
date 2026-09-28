@@ -46,6 +46,7 @@ public:
         return found == states.end() ? TicketState::FAILED : found->second;
     }
     void Stop() override { stopping = true; }
+    void Complete(const TicketId &, Terminal) override {}
     class Ledger : public BudgetLedger {
     public:
         bool Acquire(uint64_t bytes) override {

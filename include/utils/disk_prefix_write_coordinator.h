@@ -126,6 +126,9 @@ public:
     virtual TicketState State(const TicketId &ticket) const = 0;
     // 停止接收新工作并等待已接收的工作结束（关闭顺序见方案 §13）。
     virtual void Stop() = 0;
+    // 作业结束（成功或失败）后必须调用：释放该 ticket 的预算与槽位并落到终态。
+    // 释放与"发布顺序"无关——失败同样要释放，不能遗留 pin/信用（§7.2）。
+    virtual void Complete(const TicketId &ticket, Terminal state) = 0;
 };
 
 // Host-budget ledger shared by capture, hash and commit. A release without a

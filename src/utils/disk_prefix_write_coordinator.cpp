@@ -80,6 +80,7 @@ public:
         inFlight_.insert(key);
         states_[TicketKey(ticket.requestId, ticket.sequence)] = TicketState::ADMITTED;
         reserved_[TicketKey(ticket.requestId, ticket.sequence)] = estimatedBytes;
+        dedupKeys_[TicketKey(ticket.requestId, ticket.sequence)] = key;
         expected_[ticket.requestId] = 0;
         out = ticket;
         return Admission::Accepted;
@@ -125,6 +126,22 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         const auto found = states_.find(TicketKey(ticket.requestId, ticket.sequence));
         return found == states_.end() ? TicketState::FAILED : found->second;
+    }
+
+    void Complete(const TicketId &ticket, Terminal state) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const std::string id = TicketKey(ticket.requestId, ticket.sequence);
+        const auto found = reserved_.find(id);
+        if (found != reserved_.end()) {
+            // 释放准入时预留的额度：失败路径同样必须释放，否则账本永远清不了零。
+            ledger_.Release(found->second);
+            reserved_.erase(found);
+        }
+        if (activeSlots_ > 0) --activeSlots_;
+        const auto key = dedupKeys_.find(id);
+        if (key != dedupKeys_.end()) { inFlight_.erase(key->second); dedupKeys_.erase(key); }
+        states_[id] = state == Terminal::Committed ? TicketState::COMMITTED
+                    : state == Terminal::Cancelled ? TicketState::CANCELLED : TicketState::FAILED;
     }
 
     void Stop() {
@@ -177,6 +194,7 @@ private:
     std::map<std::string, TicketState> states_;
     std::map<uint64_t, uint64_t> expected_;
     std::map<std::string, uint64_t> reserved_;
+    std::map<std::string, std::string> dedupKeys_;
     std::set<std::string> inFlight_, durable_;
     int activeSlots_ = 0, activeJobs_ = 0;
     bool stopping_ = false;
