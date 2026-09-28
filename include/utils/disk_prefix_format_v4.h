@@ -179,6 +179,26 @@ bool DecodeMetadata(const char *data, size_t size, MetadataRecord &out, std::str
 // Digest domain used for the record digest of each type.
 const char *RecordDomain(uint32_t type);
 
+// Public wrapper so the store can reproduce exactly the digest that
+// AppendRecordToFile wrote (OBJECT_BATCH binds only the object table).
+std::string RecordDigest(uint32_t type, const std::string &payload);
+
+// ---------------------------------------------------------------------------
+// Manifest list object: the canonical list of objects that make up one
+// checkpoint. It is stored as an ordinary object, so its own hash is the
+// checkpoint root hash and can be referenced by PREPARE/COMMIT.
+struct ObjectListEntry {
+    uint32_t kind = 0;
+    uint64_t bytes = 0;
+    std::string hash;
+};
+// Layout: u32 count, u32 reserved, then count * (u32 kind, u32 reserved,
+// u64 bytes, 64-byte hex hash).
+std::vector<char> EncodeObjectList(const std::vector<ObjectListEntry> &entries);
+bool DecodeObjectList(const char *data, size_t size, std::vector<ObjectListEntry> &out,
+                      std::string &error);
+constexpr uint32_t kMaxObjectListEntries = 4096;
+
 // ---------------------------------------------------------------------------
 // Crash classification for a control log (plan §10.4). A record is only
 // published when its bytes are complete, its digest matches and its sequence

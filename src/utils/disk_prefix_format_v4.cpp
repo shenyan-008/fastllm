@@ -414,6 +414,55 @@ const char *RecordDomain(uint32_t type) {
     }
 }
 
+std::string RecordDigest(uint32_t type, const std::string &payload) {
+    return RecordDigestFor(type, payload.data(), payload.size());
+}
+
+std::vector<char> EncodeObjectList(const std::vector<ObjectListEntry> &entries) {
+    std::vector<char> out(8 + entries.size() * 80, 0);
+    PutU32(out.data(), uint32_t(entries.size()));
+    PutU32(out.data() + 4, 0);
+    for (size_t i = 0; i < entries.size(); ++i) {
+        char *entry = out.data() + 8 + i * 80;
+        PutU32(entry, entries[i].kind);
+        PutU32(entry + 4, 0);
+        PutU64(entry + 8, entries[i].bytes);
+        memcpy(entry + 16, entries[i].hash.data(),
+               std::min<size_t>(entries[i].hash.size(), 64));
+    }
+    return out;
+}
+
+bool DecodeObjectList(const char *data, size_t size, std::vector<ObjectListEntry> &out,
+                      std::string &error) {
+    out.clear();
+    if (data == nullptr || size < 8) return Fail(error, "v4_object_list_short");
+    const uint32_t count = GetU32(data);
+    if (GetU32(data + 4) != 0) return Fail(error, "v4_object_list_reserved");
+    // Validate the count against the bytes present before allocating.
+    if (count > kMaxObjectListEntries) return Fail(error, "v4_object_list_count");
+    if (size != 8ull + uint64_t(count) * 80ull) return Fail(error, "v4_object_list_size");
+    std::set<std::string> hashes;
+    for (uint32_t i = 0; i < count; ++i) {
+        const char *entry = data + 8 + size_t(i) * 80;
+        ObjectListEntry value;
+        value.kind = GetU32(entry);
+        if (GetU32(entry + 4) != 0) return Fail(error, "v4_object_list_entry_reserved");
+        value.bytes = GetU64(entry + 8);
+        value.hash.assign(entry + 16, 64);
+        if (value.kind < kObjectData || value.kind > kObjectStateNode) {
+            return Fail(error, "v4_object_list_kind");
+        }
+        if (value.bytes == 0 || value.bytes > kMaxObjectBytes) {
+            return Fail(error, "v4_object_list_bytes");
+        }
+        if (!IsDigest(value.hash)) return Fail(error, "v4_object_list_digest");
+        if (!hashes.insert(value.hash).second) return Fail(error, "v4_object_list_duplicate");
+        out.push_back(std::move(value));
+    }
+    return true;
+}
+
 std::vector<char> EncodeObjectBatchPayload(const std::vector<ObjectEntry> &entries,
                                            const std::string &payload) {
     const std::vector<char> table = EncodeObjectTable(entries, payload.size());

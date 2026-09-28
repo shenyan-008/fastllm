@@ -125,6 +125,51 @@ public:
 private:
     std::shared_ptr<Impl> impl;
 };
+
+// v4 manifest-tree store (SSD_CACHE_REWRITE_PLAN.md §10/§11).
+//
+// Independent of the legacy v3 container implementation: objects and control
+// records are appended to one v4 control log and the SQLite catalog is only a
+// projection that can be rebuilt from that log. Nothing becomes visible until
+// the COMMIT record is durable, and an unfinished tail is never published.
+class DiskPrefixV4Store {
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+    explicit DiskPrefixV4Store(std::unique_ptr<Impl> value);
+public:
+    struct Object {
+        std::string hash;
+        uint32_t kind = 1;   // prefix_v4::StorageObjectKind
+        std::string bytes;
+    };
+    // Opens (creating if needed) <prefixCacheDir>/v4. The FORMAT file must be
+    // the v4 text; a missing catalog is rebuilt from the control log, a
+    // damaged one is reported rather than trusted.
+    static std::unique_ptr<DiskPrefixV4Store> Open(const std::string &prefixCacheDir,
+                                                   uint64_t quotaBytes, std::string &error);
+    ~DiskPrefixV4Store();
+    DiskPrefixV4Store(const DiskPrefixV4Store &) = delete;
+    DiskPrefixV4Store &operator=(const DiskPrefixV4Store &) = delete;
+
+    // Returns by value: a reference to a temporary path string would dangle.
+    std::string Root() const;
+    // Writes the listed objects, their manifest list object, PREPARE and COMMIT
+    // in that order, syncing each. Returns the publication sequence. Objects
+    // that already exist are not rewritten.
+    bool Commit(const std::string &key, const std::string &identity,
+                const std::vector<Object> &objects, uint64_t *outSequence, std::string &error);
+    // Resolves the live root of `key` and returns the exact object bytes.
+    bool Load(const std::string &key, std::string &identity,
+              std::vector<std::string> &objectBytes, std::string &error);
+    // Deletes the projection and rebuilds it from the control log, publishing
+    // only complete PREPARE/COMMIT pairs (plan §10.4).
+    bool RebuildIndex(std::string &error);
+    // Reclaims space by rewriting a fresh log containing only reachable objects
+    // and live roots, then atomically replacing the old one.
+    bool Compact(std::string &error);
+    uint64_t LiveCheckpoints() const;
+    uint64_t LiveBytes() const;
+};
 } // namespace fastllm
 #endif
 #endif

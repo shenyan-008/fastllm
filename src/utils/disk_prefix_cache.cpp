@@ -1,5 +1,6 @@
 #include "utils/disk_prefix_cache.h"
 #ifdef FASTLLM_DISK_PREFIX_CACHE
+#include "utils/disk_prefix_format_v4.h"
 #include <openssl/evp.h>
 #include "../../third_party/flexkv_ssd/transfer.h"
 #include <future>
@@ -1782,5 +1783,510 @@ Json DiskPrefixCache::CapacityStatus() const {
 }
 void DiskPrefixCache::SetStartupManifest(const std::string &manifest) { startupManifest=manifest; }
 std::string DiskPrefixCache::StartupManifest() { return startupManifest; }
+
+// ===========================================================================
+// DiskPrefixV4Store（SSD_CACHE_REWRITE_PLAN.md §10/§11）
+// ===========================================================================
+namespace {
+// v3 already owns the names RecordHeader/CommitRecord/EraseRecord in this
+// translation unit's anonymous namespace, so v4 symbols are imported
+// selectively and those three are always qualified.
+using fastllm::prefix_v4::AlignUp;
+using fastllm::prefix_v4::AppendRecordToFile;
+using fastllm::prefix_v4::DecodeCommit;
+using fastllm::prefix_v4::DecodeErase;
+using fastllm::prefix_v4::DecodeObjectBatchPayload;
+using fastllm::prefix_v4::DecodeObjectList;
+using fastllm::prefix_v4::DecodePrepare;
+using fastllm::prefix_v4::EncodeCommit;
+using fastllm::prefix_v4::EncodeErase;
+using fastllm::prefix_v4::EncodeObjectBatchPayload;
+using fastllm::prefix_v4::EncodeObjectList;
+using fastllm::prefix_v4::EncodePrepare;
+using fastllm::prefix_v4::LogClassification;
+using fastllm::prefix_v4::ObjectEntry;
+using fastllm::prefix_v4::ObjectListEntry;
+using fastllm::prefix_v4::PrepareRecord;
+using fastllm::prefix_v4::RecordDigest;
+using fastllm::prefix_v4::ScanControlLog;
+using fastllm::prefix_v4::ScannedRecord;
+using fastllm::prefix_v4::kFormatText;
+using fastllm::prefix_v4::kObjectData;
+using fastllm::prefix_v4::kObjectKvNode;
+using fastllm::prefix_v4::kRecordErase;
+using fastllm::prefix_v4::kRecordHeaderBytes;
+using fastllm::prefix_v4::kRecordManifestCommit;
+using fastllm::prefix_v4::kRecordManifestPrepare;
+using fastllm::prefix_v4::kRecordObjectBatch;
+
+std::string V4ReadRange(const fs::path &path, uint64_t offset, size_t bytes) {
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    Check(fd >= 0, "v4_log_open");
+    std::string out(bytes, '\0');
+    size_t done = 0;
+    while (done < bytes) {
+        const ssize_t got = pread(fd, out.data() + done, bytes - done, off_t(offset + done));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            throw std::runtime_error("v4_log_read");
+        }
+        if (got == 0) break;
+        done += size_t(got);
+    }
+    close(fd);
+    out.resize(done);
+    return out;
+}
+
+// Reads one record and returns its payload, verifying header and digest.
+bool V4ReadRecord(const fs::path &path, uint64_t offset, prefix_v4::RecordHeader &header,
+                  std::string &payload, std::string &error) {
+    const std::string head = V4ReadRange(path, offset, size_t(kRecordHeaderBytes));
+    if (head.size() < kRecordHeaderBytes) { error = "v4_log_short_read"; return false; }
+    if (!DecodeRecordHeader(head.data(), head.size(), header, error)) return false;
+    const std::string physical = V4ReadRange(path, offset, size_t(header.physicalBytes));
+    if (physical.size() < header.physicalBytes) { error = "v4_log_short_read"; return false; }
+    payload.assign(physical.data() + kRecordHeaderBytes, size_t(header.payloadBytes));
+    if (RecordDigest(header.type, payload) != header.digest) {
+        error = "v4_control_record_digest";
+        return false;
+    }
+    return true;
+}
+} // namespace
+
+struct DiskPrefixV4Store::Impl {
+    fs::path root, logPath, dbPath;
+    uint64_t quota = 0;
+    std::unique_ptr<Database> database;
+    uint64_t sequence = 0;
+
+    void Schema() {
+        database->Exec(
+            "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS objects(hash TEXT PRIMARY KEY,kind INTEGER NOT NULL,"
+            "bytes INTEGER NOT NULL,offset INTEGER NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS roots(identity TEXT NOT NULL,key TEXT NOT NULL,"
+            "root TEXT NOT NULL,sequence INTEGER NOT NULL,bytes INTEGER NOT NULL,"
+            "live INTEGER NOT NULL,PRIMARY KEY(identity,key));"
+            "CREATE INDEX IF NOT EXISTS roots_live ON roots(live,sequence);");
+    }
+    void SetMeta(const std::string &key, const std::string &value) {
+        Statement put(database->value, "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)");
+        put.Text(1, key); put.Text(2, value); put.Run();
+    }
+    std::string GetMeta(const std::string &key) {
+        Statement query(database->value, "SELECT value FROM meta WHERE key=?");
+        query.Text(1, key);
+        return query.Row() ? query.Text(0) : "";
+    }
+    bool HasObject(const std::string &hash) {
+        Statement query(database->value, "SELECT 1 FROM objects WHERE hash=?");
+        query.Text(1, hash);
+        return query.Row();
+    }
+    bool ObjectBytes(const std::string &hash, std::string &out, std::string &error) {
+        Statement query(database->value, "SELECT kind,bytes,offset FROM objects WHERE hash=?");
+        query.Text(1, hash);
+        if (!query.Row()) { error = "v4_object_missing"; return false; }
+        prefix_v4::RecordHeader header;
+        std::string payload;
+        if (!V4ReadRecord(logPath, query.Number(2), header, payload, error)) return false;
+        std::vector<ObjectEntry> entries;
+        std::string region;
+        if (!DecodeObjectBatchPayload(payload.data(), payload.size(), entries, region, error)) {
+            return false;
+        }
+        if (entries.size() != 1 || entries[0].hash != hash) {
+            error = "v4_object_mismatch";
+            return false;
+        }
+        if (DiskPrefixCache::Digest(region) != hash) { error = "v4_object_checksum"; return false; }
+        out = std::move(region);
+        return true;
+    }
+    // Appends one object as its own OBJECT_BATCH record and records its offset.
+    bool WriteObject(const std::string &hash, uint32_t kind, const std::string &bytes,
+                     std::string &error) {
+        if (HasObject(hash)) return true;
+        std::vector<ObjectEntry> entries = {{kind, bytes.size(), 0, hash}};
+        const std::vector<char> payload = EncodeObjectBatchPayload(entries, bytes);
+        uint64_t offset = 0;
+        if (!AppendRecordToFile(logPath.string(), kRecordObjectBatch, ++sequence,
+                                std::string(payload.data(), payload.size()), &offset, error)) {
+            --sequence;
+            return false;
+        }
+        Statement insert(database->value,
+                         "INSERT OR REPLACE INTO objects(hash,kind,bytes,offset) VALUES(?,?,?,?)");
+        insert.Text(1, hash);
+        insert.Number(2, kind);
+        insert.Number(3, bytes.size());
+        insert.Number(4, offset);
+        insert.Run();
+        return true;
+    }
+    uint64_t Scalar(const char *sql) {
+        Statement query(database->value, sql);
+        return query.Row() ? query.Number(0) : 0;
+    }
+};
+
+DiskPrefixV4Store::DiskPrefixV4Store(std::unique_ptr<Impl> value) : impl(std::move(value)) {}
+DiskPrefixV4Store::~DiskPrefixV4Store() = default;
+std::string DiskPrefixV4Store::Root() const { return impl->root.string(); }
+
+std::unique_ptr<DiskPrefixV4Store> DiskPrefixV4Store::Open(const std::string &prefixCacheDir,
+                                                           uint64_t quotaBytes,
+                                                           std::string &error) {
+    error.clear();
+    if (prefixCacheDir.empty()) { error = "v4_empty_prefix_cache_dir"; return nullptr; }
+    auto impl = std::make_unique<Impl>();
+    impl->root = fs::path(prefixCacheDir).lexically_normal() / "v4";
+    impl->logPath = impl->root / "control.log";
+    impl->dbPath = impl->root / "catalog.sqlite3";
+    impl->quota = quotaBytes;
+    try {
+        PrivateDirectory(impl->root);
+        const fs::path format = impl->root / "FORMAT";
+        if (fs::exists(format)) {
+            Check(!fs::is_symlink(format) && ReadText(format) == kFormatText,
+                  "v4_format_unsupported");
+        } else {
+            const int fd = open(format.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+            Check(fd >= 0, "v4_format_create");
+            try {
+                WriteExact(fd, kFormatText, strlen(kFormatText));
+                Check(fdatasync(fd) == 0, "v4_format_sync");
+                close(fd);
+            } catch (...) { close(fd); throw; }
+            SyncDirectory(impl->root);
+        }
+        impl->database = std::make_unique<Database>(impl->dbPath);
+        impl->Schema();
+        const std::string initialized = impl->GetMeta("initialized");
+        const std::string stored = impl->GetMeta("sequence");
+        impl->sequence = stored.empty() ? 0 : std::stoull(stored);
+        if (initialized.empty()) {
+            auto store = std::unique_ptr<DiskPrefixV4Store>(new DiskPrefixV4Store(std::move(impl)));
+            if (!store->RebuildIndex(error)) return nullptr;
+            return store;
+        }
+        return std::unique_ptr<DiskPrefixV4Store>(new DiskPrefixV4Store(std::move(impl)));
+    } catch (const std::exception &exception) {
+        error = exception.what();
+        return nullptr;
+    }
+}
+
+bool DiskPrefixV4Store::Commit(const std::string &key, const std::string &identity,
+                               const std::vector<Object> &objects, uint64_t *outSequence,
+                               std::string &error) {
+    // Never rely on a caller-provided error being empty: a stale message would
+    // make a later "if (!error.empty())" check fail for no reason.
+    error.clear();
+    try {
+        if (key.empty() || !prefix_v4::IsDigest(identity) || objects.empty()) {
+            // identity is a checkpoint identity digest, not free text: the
+            // record layout stores it as a fixed 64-character digest.
+            error = "v4_commit_argument";
+            return false;
+        }
+        // Every declared object must actually hash to its own name before it is
+        // written: an unverified hash must never be published as data.
+        for (const auto &object : objects) {
+            if (!prefix_v4::IsDigest(object.hash) ||
+                DiskPrefixCache::Digest(object.bytes) != object.hash) {
+                error = "v4_object_checksum";
+                return false;
+            }
+        }
+        for (const auto &object : objects) {
+            if (!impl->WriteObject(object.hash, object.kind, object.bytes, error)) return false;
+        }
+        std::vector<ObjectListEntry> list;
+        uint64_t total = 0;
+        for (const auto &object : objects) {
+            list.push_back({object.kind, object.bytes.size(), object.hash});
+            total += object.bytes.size();
+        }
+        const std::vector<char> listBytes = EncodeObjectList(list);
+        const std::string listText(listBytes.data(), listBytes.size());
+        const std::string rootHash = DiskPrefixCache::Digest(listText);
+        // The list object is itself stored, so the root hash resolves to bytes.
+        if (!impl->WriteObject(rootHash, kObjectKvNode, listText, error)) return false;
+
+        const uint64_t firstBatch = impl->sequence;
+        PrepareRecord prepare;
+        prepare.key = key;
+        prepare.identity = identity;
+        prepare.rootHash = rootHash;
+        prepare.firstBatch = firstBatch;
+        prepare.sequence = impl->sequence + 1;
+        prepare.lastBatch = impl->sequence;
+        const std::vector<char> prepareBytes = EncodePrepare(prepare);
+        const std::string prepareText(prepareBytes.data(), prepareBytes.size());
+        uint64_t prepareOffset = 0;
+        if (!AppendRecordToFile(impl->logPath.string(), kRecordManifestPrepare, ++impl->sequence,
+                                prepareText, &prepareOffset, error)) {
+            --impl->sequence;
+            return false;
+        }
+        prefix_v4::CommitRecord commit;
+        commit.sequence = impl->sequence + 1;
+        commit.prepareOffset = prepareOffset;
+        commit.prepareBytes = prefix_v4::AlignUp(kRecordHeaderBytes + prepareText.size(), error);
+        if (!error.empty()) return false;
+        commit.prepareDigest = RecordDigest(kRecordManifestPrepare, prepareText);
+        commit.rootHash = rootHash;
+        const std::vector<char> commitBytes = EncodeCommit(commit);
+        if (!AppendRecordToFile(impl->logPath.string(), kRecordManifestCommit, ++impl->sequence,
+                                std::string(commitBytes.data(), commitBytes.size()), nullptr,
+                                error)) {
+            --impl->sequence;
+            return false;
+        }
+        Statement upsert(impl->database->value,
+                         "INSERT OR REPLACE INTO roots(identity,key,root,sequence,bytes,live) "
+                         "VALUES(?,?,?,?,?,1)");
+        upsert.Text(1, identity); upsert.Text(2, key); upsert.Text(3, rootHash);
+        upsert.Number(4, impl->sequence); upsert.Number(5, total); upsert.Run();
+        impl->SetMeta("sequence", std::to_string(impl->sequence));
+        // FIFO eviction: over quota, retire the oldest live checkpoint first, so
+        // space is reclaimed by an explicit ERASE record rather than silently.
+        while (impl->quota > 0 && LiveBytes() > impl->quota) {
+            Statement oldest(impl->database->value,
+                             "SELECT identity,key FROM roots WHERE live=1 "
+                             "ORDER BY sequence ASC LIMIT 1");
+            if (!oldest.Row()) break;
+            const std::string victimIdentity = oldest.Text(0);
+            const std::string victimKey = oldest.Text(1);
+            prefix_v4::EraseRecord erase;
+            erase.sequence = impl->sequence + 1;
+            erase.key = victimKey;
+            erase.identity = victimIdentity;
+            const std::vector<char> eraseBytes = EncodeErase(erase);
+            if (!AppendRecordToFile(impl->logPath.string(), kRecordErase, ++impl->sequence,
+                                    std::string(eraseBytes.data(), eraseBytes.size()), nullptr,
+                                    error)) {
+                --impl->sequence;
+                return false;
+            }
+            Statement retire(impl->database->value,
+                             "UPDATE roots SET live=0 WHERE identity=? AND key=?");
+            retire.Text(1, victimIdentity); retire.Text(2, victimKey); retire.Run();
+            impl->SetMeta("sequence", std::to_string(impl->sequence));
+        }
+        if (outSequence != nullptr) *outSequence = impl->sequence;
+        return true;
+    } catch (const std::exception &exception) {
+        error = exception.what();
+        return false;
+    }
+}
+
+bool DiskPrefixV4Store::Load(const std::string &key, std::string &identity,
+                             std::vector<std::string> &objectBytes, std::string &error) {
+    error.clear();
+    try {
+        objectBytes.clear();
+        Statement query(impl->database->value,
+                        "SELECT identity,root FROM roots WHERE key=? AND live=1 "
+                        "ORDER BY sequence DESC LIMIT 1");
+        query.Text(1, key);
+        if (!query.Row()) { error = "v4_root_missing"; return false; }
+        identity = query.Text(0);
+        const std::string rootHash = query.Text(1);
+        std::string listText;
+        if (!impl->ObjectBytes(rootHash, listText, error)) return false;
+        std::vector<ObjectListEntry> list;
+        if (!DecodeObjectList(listText.data(), listText.size(), list, error)) return false;
+        for (const auto &entry : list) {
+            std::string bytes;
+            if (!impl->ObjectBytes(entry.hash, bytes, error)) return false;
+            if (bytes.size() != entry.bytes) { error = "v4_object_size"; return false; }
+            objectBytes.push_back(std::move(bytes));
+        }
+        return true;
+    } catch (const std::exception &exception) {
+        error = exception.what();
+        return false;
+    }
+}
+
+bool DiskPrefixV4Store::RebuildIndex(std::string &error) {
+    error.clear();
+    try {
+        impl->database->Exec("DELETE FROM objects; DELETE FROM roots;");
+        std::string text;
+        if (!prefix_v4::ReadWholeFile(impl->logPath.string(), text, error)) return false;
+        std::vector<ScannedRecord> records;
+        const LogClassification classification =
+            ScanControlLog(text.data(), text.size(), records, error);
+        // A corrupt control log must never be "repaired" by publishing a subset.
+        if (classification == LogClassification::CorruptControl) return false;
+        std::map<uint64_t, PrepareRecord> pending;
+        uint64_t maximum = 0;
+        for (const auto &record : records) {
+            const char *payload = text.data() + record.offset + kRecordHeaderBytes;
+            const std::string payloadText(payload, size_t(record.header.payloadBytes));
+            maximum = std::max(maximum, record.header.sequence);
+            if (record.header.type == kRecordObjectBatch) {
+                std::vector<ObjectEntry> entries;
+                std::string region;
+                if (!DecodeObjectBatchPayload(payloadText.data(), payloadText.size(), entries,
+                                              region, error)) {
+                    return false;
+                }
+                for (const auto &entry : entries) {
+                    Statement insert(impl->database->value,
+                                     "INSERT OR REPLACE INTO objects(hash,kind,bytes,offset) "
+                                     "VALUES(?,?,?,?)");
+                    insert.Text(1, entry.hash); insert.Number(2, entry.kind);
+                    insert.Number(3, entry.bytes); insert.Number(4, record.offset);
+                    insert.Run();
+                }
+            } else if (record.header.type == kRecordManifestPrepare) {
+                PrepareRecord prepare;
+                if (!DecodePrepare(payloadText.data(), payloadText.size(), prepare, error)) {
+                    return false;
+                }
+                pending[record.offset] = prepare;
+            } else if (record.header.type == kRecordManifestCommit) {
+                prefix_v4::CommitRecord commit;
+                if (!DecodeCommit(payloadText.data(), payloadText.size(), commit, error)) {
+                    return false;
+                }
+                const auto found = pending.find(commit.prepareOffset);
+                // A COMMIT without its PREPARE is never published.
+                if (found == pending.end()) continue;
+                const PrepareRecord &prepare = found->second;
+                if (prepare.rootHash != commit.rootHash) {
+                    error = "v4_prepare_commit_mismatch";
+                    return false;
+                }
+                Statement upsert(impl->database->value,
+                                 "INSERT OR REPLACE INTO roots(identity,key,root,sequence,bytes,live) "
+                                 "VALUES(?,?,?,?,?,1)");
+                upsert.Text(1, prepare.identity); upsert.Text(2, prepare.key);
+                upsert.Text(3, prepare.rootHash); upsert.Number(4, commit.sequence);
+                upsert.Number(5, 0); upsert.Run();
+                pending.erase(found);
+            } else if (record.header.type == kRecordErase) {
+                prefix_v4::EraseRecord erase;
+                if (!DecodeErase(payloadText.data(), payloadText.size(), erase, error)) return false;
+                Statement retire(impl->database->value,
+                                 "UPDATE roots SET live=0 WHERE identity=? AND key=?");
+                retire.Text(1, erase.identity); retire.Text(2, erase.key); retire.Run();
+            }
+        }
+        impl->sequence = maximum;
+        impl->SetMeta("sequence", std::to_string(impl->sequence));
+        impl->SetMeta("initialized", "1");
+        return true;
+    } catch (const std::exception &exception) {
+        error = exception.what();
+        return false;
+    }
+}
+
+uint64_t DiskPrefixV4Store::LiveCheckpoints() const {
+    return impl->Scalar("SELECT COUNT(*) FROM roots WHERE live=1");
+}
+uint64_t DiskPrefixV4Store::LiveBytes() const {
+    return impl->Scalar("SELECT COALESCE(SUM(bytes),0) FROM roots WHERE live=1");
+}
+
+bool DiskPrefixV4Store::Compact(std::string &error) {
+    error.clear();
+    try {
+        // Collect every object reachable from a live root.
+        std::set<std::string> keep;
+        {
+            Statement roots(impl->database->value, "SELECT root FROM roots WHERE live=1");
+            while (roots.Row()) {
+                const std::string rootHash = roots.Text(0);
+                std::string listText;
+                if (!impl->ObjectBytes(rootHash, listText, error)) return false;
+                std::vector<ObjectListEntry> list;
+                if (!DecodeObjectList(listText.data(), listText.size(), list, error)) return false;
+                keep.insert(rootHash);
+                for (const auto &entry : list) keep.insert(entry.hash);
+            }
+        }
+        // The compacted log is a fresh log, so it needs its own monotonically
+        // increasing sequence; reusing the old numbers would look like a
+        // sequence regression to the recovery scanner.
+        uint64_t newSequence = 0;
+        const fs::path temporary = fs::path(impl->logPath.string() + ".tmp");
+        {
+            std::error_code ignored;
+            fs::remove(temporary, ignored);
+        }
+        // Rewrite only reachable data. Records are read back from the live log,
+        // so a torn record can never be copied into the compacted log.
+        for (const auto &hash : keep) {
+            std::string bytes;
+            if (!impl->ObjectBytes(hash, bytes, error)) return false;
+            uint32_t kind = kObjectData;
+            {
+                Statement query(impl->database->value, "SELECT kind FROM objects WHERE hash=?");
+                query.Text(1, hash);
+                if (query.Row()) kind = uint32_t(query.Number(0));
+            }
+            std::vector<ObjectEntry> entries = {{kind, bytes.size(), 0, hash}};
+            const std::vector<char> payload = EncodeObjectBatchPayload(entries, bytes);
+            uint64_t offset = 0;
+            if (!AppendRecordToFile(temporary.string(), kRecordObjectBatch, ++newSequence,
+                                    std::string(payload.data(), payload.size()), &offset, error)) {
+                return false;
+            }
+        }
+        // Re-publish every live root with a fresh PREPARE/COMMIT pair.
+        {
+            Statement roots(impl->database->value,
+                            "SELECT identity,key,root FROM roots WHERE live=1");
+            while (roots.Row()) {
+                const std::string identity = roots.Text(0);
+                const std::string key = roots.Text(1);
+                const std::string rootHash = roots.Text(2);
+                PrepareRecord prepare;
+                prepare.key = key;
+                prepare.identity = identity;
+                prepare.rootHash = rootHash;
+                uint64_t offset = 0;
+                const std::vector<char> prepareBytes = EncodePrepare(prepare);
+                const std::string prepareText(prepareBytes.data(), prepareBytes.size());
+                if (!AppendRecordToFile(temporary.string(), kRecordManifestPrepare, ++newSequence, prepareText,
+                                        &offset, error)) {
+                    return false;
+                }
+                prefix_v4::CommitRecord commit;
+                commit.prepareOffset = offset;
+                commit.prepareBytes =
+                    prefix_v4::AlignUp(kRecordHeaderBytes + prepareText.size(), error);
+                if (!error.empty()) return false;
+                commit.prepareDigest = RecordDigest(kRecordManifestPrepare, prepareText);
+                commit.rootHash = rootHash;
+                const std::vector<char> commitBytes = EncodeCommit(commit);
+                if (!AppendRecordToFile(temporary.string(), kRecordManifestCommit, ++newSequence,
+                                        std::string(commitBytes.data(), commitBytes.size()),
+                                        nullptr, error)) {
+                    return false;
+                }
+            }
+        }
+        // The old log stays intact until the rename succeeds.
+        std::error_code renameError;
+        fs::rename(temporary, impl->logPath, renameError);
+        if (renameError) { error = "v4_compact_rename"; return false; }
+        SyncDirectory(impl->root);
+        return RebuildIndex(error);
+    } catch (const std::exception &exception) {
+        error = exception.what();
+        return false;
+    }
+}
 } // namespace fastllm
 #endif

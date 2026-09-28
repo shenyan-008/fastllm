@@ -756,6 +756,17 @@ if (UNIT_TEST)
         add_test(NAME disk_prefix_coordinator_contract COMMAND disk_prefix_coordinator_contract_test)
         set_tests_properties(disk_prefix_coordinator_contract PROPERTIES TIMEOUT 60)
 
+        # v4 存储核心：真实写盘、断电恢复、索引重建、空间回收（纯 CPU）。
+        add_executable(disk_prefix_store_test test/basic/test_disk_prefix_store_v4.cpp
+            src/utils/disk_prefix_cache.cpp
+            src/utils/disk_prefix_format_v4.cpp
+            third_party/json11/json11.cpp)
+        target_include_directories(disk_prefix_store_test PRIVATE include)
+        target_link_libraries(disk_prefix_store_test PRIVATE OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
+        target_compile_definitions(disk_prefix_store_test PRIVATE FASTLLM_DISK_PREFIX_CACHE_TESTING=1)
+        add_test(NAME disk_prefix_store COMMAND disk_prefix_store_test)
+        set_tests_properties(disk_prefix_store PROPERTIES TIMEOUT 120)
+
         # v4 编解码黄金字节/边界/溢出/重叠测试（纯 CPU，无 CUDA/模型/服务）。
         add_executable(disk_prefix_format_test test/basic/test_disk_prefix_format_v4.cpp
             src/utils/disk_prefix_format_v4.cpp)
