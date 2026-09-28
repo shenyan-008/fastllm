@@ -1,5 +1,6 @@
 #include "utils/disk_prefix_write_coordinator.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -351,6 +352,133 @@ std::unique_ptr<PinnedSlotPool> CreatePinnedSlotPool(int slots, uint64_t slotByt
 }
 std::unique_ptr<HashPackPool> CreateHashPackPool(uint64_t stagingBudgetBytes) {
     return std::unique_ptr<HashPackPool>(new HashPackPoolImpl(stagingBudgetBytes));
+}
+
+} // namespace prefix_write
+} // namespace fastllm
+
+// ===========================================================================
+// §8 去重协议机制层
+// ===========================================================================
+namespace fastllm {
+namespace prefix_write {
+namespace {
+
+std::string SemanticDigest(const std::string &text) {
+    unsigned char raw[EVP_MAX_MD_SIZE];
+    unsigned int count = 0;
+    if (EVP_Digest(text.data(), text.size(), raw, &count, EVP_sha256(), nullptr) != 1 ||
+        count != 32) {
+        return std::string();
+    }
+    static const char digits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(64);
+    for (unsigned i = 0; i < count; ++i) { out += digits[raw[i] >> 4]; out += digits[raw[i] & 15]; }
+    return out;
+}
+
+class DedupRegistryImpl final : public DedupRegistry {
+public:
+    DedupRegistryImpl(uint64_t generation, size_t maxDurable)
+        : generation_(generation), maxDurable_(maxDurable ? maxDurable : 1) {}
+
+    Registration Register(const std::string &key, const std::string &descriptor, uint64_t ticket,
+                          uint64_t &ownerTicket) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const std::string semantic = SemanticDigest(descriptor);
+        // 已 durable：语义相同才允许复用，不同则显式冲突，绝不覆盖。
+        const auto durable = durable_.find(key);
+        if (durable != durable_.end()) {
+            ownerTicket = 0;
+            return durable->second == semantic ? Registration::Durable : Registration::Conflict;
+        }
+        const auto inflight = inflight_.find(key);
+        if (inflight != inflight_.end()) {
+            if (inflight->second.semantic != semantic) return Registration::Conflict;
+            // 在途同 key：登记为 waiter（等待只发生在后台 completion graph）。
+            inflight->second.waiters.push_back(ticket);
+            ++joins_;
+            ownerTicket = inflight->second.owner;
+            return Registration::Joined;
+        }
+        inflight_[key] = InFlight{ticket, semantic, {}};
+        ownerTicket = ticket;
+        return Registration::Owner;
+    }
+
+    void Complete(const std::string &key, bool committed, uint64_t ticket,
+                  std::vector<uint64_t> &waiters) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto found = inflight_.find(key);
+        if (found == inflight_.end()) return;
+        // 只有 owner 能宣告终态，避免 waiter 抢先。
+        if (found->second.owner != ticket) {
+            auto &list = found->second.waiters;
+            list.erase(std::remove(list.begin(), list.end(), ticket), list.end());
+            return;
+        }
+        waiters = found->second.waiters;
+        if (committed) {
+            InsertDurable(key, found->second.semantic);
+        }
+        // 失败时**不写入 durable**，也不伪造成功；waiters 由调用方置 FAILED。
+        inflight_.erase(found);
+        if (committed) ++completed_;
+    }
+
+    void SetGeneration(uint64_t generation) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (generation_ == generation) return;
+        generation_ = generation;
+        // 完成缓存有界且绑定 generation：换代即整体失效，绝不无限保留旧描述。
+        durable_.clear();
+        order_.clear();
+    }
+
+    bool LookupDurable(const std::string &key, std::string &descriptor) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto found = durable_.find(key);
+        if (found == durable_.end()) return false;
+        descriptor = found->second;
+        return true;
+    }
+
+    uint64_t JoinCount() const override { std::lock_guard<std::mutex> lock(mutex_); return joins_; }
+    uint64_t DurableCount() const override { std::lock_guard<std::mutex> lock(mutex_); return durable_.size(); }
+
+private:
+    struct InFlight { uint64_t owner = 0; std::string semantic; std::vector<uint64_t> waiters; };
+
+    void InsertDurable(const std::string &key, const std::string &semantic) {
+        durable_[key] = semantic;
+        order_.push_back(key);
+        while (order_.size() > maxDurable_) {
+            durable_.erase(order_.front());
+            order_.pop_front();
+        }
+    }
+
+    mutable std::mutex mutex_;
+    std::map<std::string, InFlight> inflight_;
+    std::map<std::string, std::string> durable_;
+    std::deque<std::string> order_;
+    uint64_t generation_ = 0, joins_ = 0, completed_ = 0;
+    size_t maxDurable_ = 1;
+};
+
+} // namespace
+
+std::string DedupRegistry::Key(const std::string &identity, const std::string &prefix,
+                               const std::string &provenance, const std::string &layout) {
+    // 四类语义缺一不可：identity(模型身份)、prefix(前缀键)、provenance(编码来源)、
+    // layout/encoding(布局语义)。长度/指针等不可靠信息不参与。
+    return SemanticDigest("fastllm-dedup-v1\n" + identity + "\n" + prefix + "\n" + provenance +
+                          "\n" + layout);
+}
+
+std::unique_ptr<DedupRegistry> CreateDedupRegistry(uint64_t generation, size_t maxDurableEntries) {
+    return std::unique_ptr<DedupRegistry>(new DedupRegistryImpl(generation, maxDurableEntries));
 }
 
 } // namespace prefix_write

@@ -179,6 +179,29 @@ public:
 };
 std::unique_ptr<HashPackPool> CreateHashPackPool(uint64_t stagingBudgetBytes);
 
+// §8 去重协议机制层。
+// 去重键必须由 identity + prefix(前缀键) + provenance + layout/encoding 语义共同派生，
+// **不接受** token 长度、请求指针或"字符串存在即复用"这类判断。
+class DedupRegistry {
+public:
+    enum class Registration { Owner, Joined, Durable, Conflict };
+    static std::string Key(const std::string &identity, const std::string &prefix,
+                           const std::string &provenance, const std::string &layout);
+    // descriptor 是规范化语义描述（其摘要参与冲突判定）。ticket 为 owner 票据。
+    virtual Registration Register(const std::string &key, const std::string &descriptor,
+                                  uint64_t ticket, uint64_t &ownerTicket) = 0;
+    // 终态：committed=true 时把该 key 标为 durable；false 时**不伪造成功**，
+    // waiters 原样返回由调用方置为 FAILED。
+    virtual void Complete(const std::string &key, bool committed, uint64_t ticket,
+                          std::vector<uint64_t> &waiters) = 0;
+    // 完成缓存绑定 generation 且有容量上限；换 generation 即失效。
+    virtual void SetGeneration(uint64_t generation) = 0;
+    virtual bool LookupDurable(const std::string &key, std::string &descriptor) = 0;
+    virtual uint64_t JoinCount() const = 0;
+    virtual uint64_t DurableCount() const = 0;
+};
+std::unique_ptr<DedupRegistry> CreateDedupRegistry(uint64_t generation, size_t maxDurableEntries);
+
 } // namespace prefix_write
 } // namespace fastllm
 #endif

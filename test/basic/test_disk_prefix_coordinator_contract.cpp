@@ -225,6 +225,62 @@ static void hashPoolAndPinnedSlots() {
     pool->Stop();
 }
 
+
+// §8 去重协议机制层
+static void dedupProtocol() {
+    auto registry = CreateDedupRegistry(1, 2);   // generation=1, durable 容量上限 2
+    CHECK(registry != nullptr);
+    if (!registry) return;
+    const std::string identity = "identity", prefix = "prefix-key",
+                      provenance = "fp16-to-fp8-v1", layout = "layout-A";
+    const std::string key = DedupRegistry::Key(identity, prefix, provenance, layout);
+    CHECK(key.size() == 64);
+    // 四类语义任一变化都必须换键（不接受长度/指针等不可靠信息）
+    CHECK(DedupRegistry::Key(identity, prefix, provenance, "layout-B") != key);
+    CHECK(DedupRegistry::Key(identity, prefix, "native", layout) != key);
+    CHECK(DedupRegistry::Key(identity, "other-prefix", provenance, layout) != key);
+    CHECK(DedupRegistry::Key("other-identity", prefix, provenance, layout) != key);
+
+    uint64_t owner = 0;
+    CHECK(registry->Register(key, "desc-1", 10, owner) == DedupRegistry::Registration::Owner);
+    CHECK(owner == 10);
+    // 在途同 key：登记为 waiter，返回 owner 票据（等待只在后台完成图上）
+    CHECK(registry->Register(key, "desc-1", 11, owner) == DedupRegistry::Registration::Joined);
+    CHECK(owner == 10);
+    CHECK(registry->JoinCount() == 1);
+    // 同 key 但语义描述不同：显式冲突，绝不覆盖
+    CHECK(registry->Register(key, "desc-2", 12, owner) == DedupRegistry::Registration::Conflict);
+    // owner 失败：waiters 原样交回，且**不得**变成 durable（不伪造成功）
+    std::vector<uint64_t> waiters;
+    registry->Complete(key, false, 10, waiters);
+    CHECK(waiters.size() == 1 && waiters[0] == 11);
+    std::string descriptor;
+    CHECK(!registry->LookupDurable(key, descriptor));
+    CHECK(registry->DurableCount() == 0);
+    // 失败后重新登记仍是 owner
+    CHECK(registry->Register(key, "desc-1", 20, owner) == DedupRegistry::Registration::Owner);
+    CHECK(registry->Register(key, "desc-1", 21, owner) == DedupRegistry::Registration::Joined);
+    registry->Complete(key, true, 20, waiters);
+    CHECK(waiters.size() == 1 && waiters[0] == 21);
+    CHECK(registry->LookupDurable(key, descriptor));
+    // 已 durable：同语义可复用，不同语义冲突
+    CHECK(registry->Register(key, "desc-1", 22, owner) == DedupRegistry::Registration::Durable);
+    CHECK(registry->Register(key, "desc-3", 23, owner) == DedupRegistry::Registration::Conflict);
+    // 完成缓存有界：容量 2，写入第 3 个不同的 key 后仍不超过 2
+    for (int i = 0; i < 3; ++i) {
+        const std::string other = DedupRegistry::Key(identity, prefix, provenance,
+                                                     "layout-" + std::to_string(i));
+        CHECK(registry->Register(other, "d", uint64_t(100 + i), owner) ==
+              DedupRegistry::Registration::Owner);
+        registry->Complete(other, true, uint64_t(100 + i), waiters);
+    }
+    CHECK(registry->DurableCount() <= 2);
+    // 换代即失效，不无限保留旧描述
+    registry->SetGeneration(2);
+    CHECK(!registry->LookupDurable(key, descriptor));
+    CHECK(registry->DurableCount() == 0);
+}
+
 int main() {
     try {
         orderingRules();
@@ -233,6 +289,7 @@ int main() {
         implementationIsUsable();
         realCoordinator();
         hashPoolAndPinnedSlots();
+        dedupProtocol();
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;
