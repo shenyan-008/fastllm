@@ -413,6 +413,73 @@ static void journalTimingCounters(const fs::path &root) {
     CHECK(after.writeNs + after.syncNs > before.writeNs + before.syncNs);
 }
 
+
+// §17.1 要求的持久性用例：payload 坏掉但对象表摘要仍然正确时，
+// 默认 rebuild 必须排除该检查点，且不影响其它完好检查点。
+static void rebuildRejectsCorruptPayload(const fs::path &root) {
+    std::string error;
+    const auto good = MakeObject(std::string(1024, 'g'), 1);
+    const auto bad = MakeObject(std::string(1024, 'b'), 1);
+    const std::string goodKey = DiskPrefixCache::Digest("good-key");
+    const std::string badKey = DiskPrefixCache::Digest("bad-key");
+    const std::string identity = DiskPrefixCache::Digest("rebuild-identity");
+    {
+        auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        uint64_t sequence = 0;
+        CHECK(store->CommitCheckpoint(goodKey, identity, {good},
+                                      "{\"state\":\"" + DiskPrefixCache::Digest("gs") + "\"}",
+                                      &sequence, error));
+        CHECK(store->CommitCheckpoint(badKey, identity, {bad},
+                                      "{\"state\":\"" + DiskPrefixCache::Digest("bs") + "\"}",
+                                      &sequence, error));
+    }
+    const fs::path log = fs::path(root) / "v4" / "control.log";
+    std::string bytes = ReadAll(log);
+    std::vector<fastllm::prefix_v4::ScannedRecord> records;
+    CHECK(fastllm::prefix_v4::ScanControlLog(bytes.data(), bytes.size(), records, error) ==
+          fastllm::prefix_v4::LogClassification::Complete);
+    bool flipped = false;
+    for (const auto &record : records) {
+        if (record.header.type != fastllm::prefix_v4::kRecordObjectBatch) continue;
+        const char *payload = bytes.data() + record.offset + fastllm::prefix_v4::kRecordHeaderBytes;
+        const std::string payloadText(payload, size_t(record.header.payloadBytes));
+        std::vector<fastllm::prefix_v4::ObjectEntry> entries;
+        std::string region;
+        if (!fastllm::prefix_v4::DecodeObjectBatchPayload(payloadText.data(), payloadText.size(),
+                                                          entries, region, error)) {
+            continue;
+        }
+        for (const auto &entry : entries) {
+            if (entry.hash != bad.hash) continue;
+            const size_t tableBytes = 16 + entries.size() * 88;
+            const size_t regionStart = (tableBytes + 7) / 8 * 8;
+            const size_t position = record.offset + fastllm::prefix_v4::kRecordHeaderBytes +
+                                    regionStart + size_t(entry.offset);
+            bytes[position] = char(bytes[position] ^ 0x1);   // 只坏 payload，不动对象表
+            flipped = true;
+        }
+    }
+    CHECK(flipped);
+    { std::ofstream out(log, std::ios::binary | std::ios::trunc); out.write(bytes.data(), bytes.size()); }
+    std::error_code ignored;
+    fs::remove(fs::path(root) / "v4" / "catalog.sqlite3", ignored);
+    fs::remove(fs::path(root) / "v4" / "catalog.sqlite3-wal", ignored);
+    fs::remove(fs::path(root) / "v4" / "catalog.sqlite3-shm", ignored);
+    auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(store != nullptr);
+    if (!store) { std::cerr << "rebuild: " << error << "\n"; return; }
+    std::vector<std::string> objects;
+    std::string loadedIdentity;
+    // 坏检查点不得发布
+    CHECK(!store->Load(badKey, loadedIdentity, objects, error));
+    CHECK(error == "v4_root_missing");
+    // 完好检查点照常可用
+    CHECK(store->Load(goodKey, loadedIdentity, objects, error));
+    CHECK(objects.size() == 1 && objects[0] == good.bytes);
+}
+
 int main() {
     const fs::path tmp = TempRoot();
     std::cout << "v4 store test root: " << tmp << "\n";
@@ -425,6 +492,7 @@ int main() {
         batchingAndFifo(tmp / "batch-fifo");
         catalogActorSerializes(tmp / "actor");
         journalTimingCounters(tmp / "journal-timing");
+        rebuildRejectsCorruptPayload(tmp / "rebuild-corrupt");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;

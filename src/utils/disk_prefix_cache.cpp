@@ -2418,6 +2418,8 @@ bool DiskPrefixV4Store::RebuildIndexLocked(std::string &error) {
         // A corrupt control log must never be "repaired" by publishing a subset.
         if (classification == LogClassification::CorruptControl) return false;
         std::map<uint64_t, PrepareRecord> pending;
+        std::set<std::string> badObjects;
+        uint64_t excludedRoots = 0;
         uint64_t maximum = 0;
         for (const auto &record : records) {
             const char *payload = text.data() + record.offset + kRecordHeaderBytes;
@@ -2431,6 +2433,14 @@ bool DiskPrefixV4Store::RebuildIndexLocked(std::string &error) {
                     return false;
                 }
                 for (const auto &entry : entries) {
+                    // §10.4 第 2 条：重建时**必须逐对象重算 SHA256**，不受线上 strict
+                    // 开关控制。对象表摘要正确但 payload 坏掉时，该对象不得入库，
+                    // 引用它的检查点也不得发布。
+                    const std::string body = region.substr(size_t(entry.offset), size_t(entry.bytes));
+                    if (DiskPrefixCache::Digest(body) != entry.hash) {
+                        badObjects.insert(entry.hash);
+                        continue;
+                    }
                     Statement insert(impl->database->value,
                                      "INSERT OR REPLACE INTO objects(hash,kind,bytes,offset) "
                                      "VALUES(?,?,?,?)");
@@ -2456,6 +2466,26 @@ bool DiskPrefixV4Store::RebuildIndexLocked(std::string &error) {
                 if (prepare.rootHash != commit.rootHash) {
                     error = "v4_prepare_commit_mismatch";
                     return false;
+                }
+                // 发布前检查：root 对象与其清单引用的对象都必须通过逐对象校验，
+                // 否则该检查点不可发布（其余完好的检查点不受影响）。
+                {
+                    bool publishable = badObjects.count(prepare.rootHash) == 0;
+                    if (publishable) {
+                        std::string listText;
+                        if (!impl->ObjectBytes(prepare.rootHash, listText, error)) publishable = false;
+                        else {
+                            std::vector<ObjectListEntry> list;
+                            if (!DecodeObjectList(listText.data(), listText.size(), list, error)) {
+                                publishable = false;
+                            } else {
+                                for (const auto &entry : list)
+                                    if (badObjects.count(entry.hash)) { publishable = false; break; }
+                            }
+                        }
+                        error.clear();
+                    }
+                    if (!publishable) { ++excludedRoots; continue; }
                 }
                 Statement upsert(impl->database->value,
                                  "INSERT OR REPLACE INTO roots(identity,key,root,sequence,bytes,live) "
@@ -2506,6 +2536,10 @@ bool DiskPrefixV4Store::RebuildIndexLocked(std::string &error) {
         impl->sequence = maximum;
         impl->SetMeta("sequence", std::to_string(impl->sequence));
         impl->SetMeta("initialized", "1");
+        if (excludedRoots) {
+            std::fprintf(stderr, "[Prefix SSD] v4 rebuild excluded %llu checkpoint(s) with unverifiable objects.\n",
+                         (unsigned long long)excludedRoots);
+        }
         return true;
     } catch (const std::exception &exception) {
         error = exception.what();
