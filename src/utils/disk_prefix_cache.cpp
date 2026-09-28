@@ -2184,14 +2184,19 @@ struct DiskPrefixV4Store::Impl {
             --sequence;
             return false;
         }
-        for (const auto &entry : entries) {
-            Statement insert(database->value,
-                             "INSERT OR REPLACE INTO objects(hash,kind,bytes,offset) VALUES(?,?,?,?)");
-            insert.Text(1, entry.hash);
-            insert.Number(2, entry.kind);
-            insert.Number(3, entry.bytes);
-            insert.Number(4, offset);
-            insert.Run();
+        {
+            // §10.3 第 6 条：索引侧写入必须在**一个事务**里应用，不能逐行隐式提交。
+            Transaction transaction(*database);
+            for (const auto &entry : entries) {
+                Statement insert(database->value,
+                                 "INSERT OR REPLACE INTO objects(hash,kind,bytes,offset) VALUES(?,?,?,?)");
+                insert.Text(1, entry.hash);
+                insert.Number(2, entry.kind);
+                insert.Number(3, entry.bytes);
+                insert.Number(4, offset);
+                insert.Run();
+            }
+            transaction.Commit();
         }
         pendingObjects.clear();
         pendingBytes = 0;
@@ -2338,12 +2343,16 @@ bool DiskPrefixV4Store::CommitLocked(const std::string &key, const std::string &
             --impl->sequence;
             return false;
         }
-        Statement upsert(impl->database->value,
-                         "INSERT OR REPLACE INTO roots(identity,key,root,sequence,bytes,live) "
-                         "VALUES(?,?,?,?,?,1)");
-        upsert.Text(1, identity); upsert.Text(2, key); upsert.Text(3, rootHash);
-        upsert.Number(4, impl->sequence); upsert.Number(5, total); upsert.Run();
-        impl->SetMeta("sequence", std::to_string(impl->sequence));
+        {
+            Transaction transaction(*impl->database);
+            Statement upsert(impl->database->value,
+                             "INSERT OR REPLACE INTO roots(identity,key,root,sequence,bytes,live) "
+                             "VALUES(?,?,?,?,?,1)");
+            upsert.Text(1, identity); upsert.Text(2, key); upsert.Text(3, rootHash);
+            upsert.Number(4, impl->sequence); upsert.Number(5, total); upsert.Run();
+            impl->SetMeta("sequence", std::to_string(impl->sequence));
+            transaction.Commit();
+        }
         // FIFO eviction: over quota, retire the oldest live checkpoint first, so
         // space is reclaimed by an explicit ERASE record rather than silently.
         while (impl->quota > 0 && LiveBytes() > impl->quota) {
@@ -2586,13 +2595,17 @@ bool DiskPrefixV4Store::CommitCheckpointLocked(const std::string &key, const std
         --impl->sequence;
         return false;
     }
-    Statement upsert(impl->database->value,
-                     "INSERT OR REPLACE INTO checkpoints(identity,key,metadata,sequence) VALUES(?,?,?,?)");
-    upsert.Text(1, identity);
-    upsert.Text(2, key);
-    upsert.Text(3, metadata);
-    upsert.Number(4, impl->sequence);
-    upsert.Run();
+    {
+        Transaction transaction(*impl->database);
+        Statement upsert(impl->database->value,
+                         "INSERT OR REPLACE INTO checkpoints(identity,key,metadata,sequence) VALUES(?,?,?,?)");
+        upsert.Text(1, identity);
+        upsert.Text(2, key);
+        upsert.Text(3, metadata);
+        upsert.Number(4, impl->sequence);
+        upsert.Run();
+        transaction.Commit();
+    }
     impl->SetMeta("sequence", std::to_string(impl->sequence));
     if (outSequence != nullptr) *outSequence = impl->sequence;
     return true;

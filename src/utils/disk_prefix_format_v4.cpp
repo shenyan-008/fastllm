@@ -666,6 +666,20 @@ JournalStats JournalStatsSnapshot() {
     return stats;
 }
 
+namespace {
+// §10.3 第 4 条：新文件创建后还必须同步其父目录，否则目录项本身可能未落盘。
+bool SyncParentDirectory(const std::string &path) {
+    const std::string::size_type slash = path.find_last_of('/');
+    const std::string parent = slash == std::string::npos ? std::string(".")
+                              : (slash == 0 ? std::string("/") : path.substr(0, slash));
+    const int fd = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return false;
+    const int result = fsync(fd);
+    close(fd);
+    return result == 0;
+}
+} // namespace
+
 bool AppendRecordToFile(const std::string &path, uint32_t type, uint64_t sequence,
                         const std::string &payload, uint64_t *outOffset, std::string &error) {
     if (payload.empty() || payload.size() > kMaxPackedPayloadBytes) {
@@ -686,6 +700,8 @@ bool AppendRecordToFile(const std::string &path, uint32_t type, uint64_t sequenc
     memcpy(physical.data(), headerBytes.data(), headerBytes.size());
     memcpy(physical.data() + kRecordHeaderBytes, payload.data(), payload.size());
 
+    struct stat pre {};
+    const bool existed = stat(path.c_str(), &pre) == 0;
     const int fd = open(path.c_str(), O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0600);
     if (fd < 0) return Fail(error, "v4_control_open");
     struct stat info {};
@@ -707,6 +723,11 @@ bool AppendRecordToFile(const std::string &path, uint32_t type, uint64_t sequenc
     g_journalBytes.fetch_add(physical.size(), std::memory_order_relaxed);
     g_journalWriteNs.fetch_add(writeEnd - writeStart, std::memory_order_relaxed);
     g_journalSyncNs.fetch_add(JournalNowNs() - writeEnd, std::memory_order_relaxed);
+    // 首次创建控制日志时同步父目录，保证目录项也持久。
+    if (!existed && !SyncParentDirectory(path)) {
+        close(fd);
+        return Fail(error, "v4_control_dir_sync");
+    }
     if (outOffset != nullptr) *outOffset = uint64_t(info.st_size);
     close(fd);
     return true;
