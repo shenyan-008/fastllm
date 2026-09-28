@@ -92,6 +92,9 @@ class Qwen35PersistentCache {
     bool stopping = false, working = false;
     size_t queuedStateBytes = 0;
     int checkpointJobs = 0;
+    // P3 模型 adapter：请求线程只做"身份描述 + 去重 + 预算预约"，不等待 I/O。
+    // 目前先建立实例；把准入判断切到 TryAdmit 的接线按计划下一步进行。
+    std::unique_ptr<fastllm::prefix_write::Coordinator> coordinator;
     std::map<int, size_t> pinnedGpuBytes;
     std::map<int, size_t> gpuBudget;
     double prefillMsPerToken = 0, nativeReadMsPerToken = 0, convertedReadMsPerToken = 0;
@@ -417,6 +420,8 @@ class Qwen35PersistentCache {
                 nativeReadMsPerToken = cost["native_read"].number_value();
                 convertedReadMsPerToken = cost["converted_read"].number_value();
             }
+            // host 预算是持久化总保留额度，与队列计数同源（方案 §7.3）。
+            coordinator = fastllm::prefix_write::CreateCoordinator(HostLimit());
             worker = std::thread([this] { Work(); });
             return true;
         } catch (const std::exception &e) {
