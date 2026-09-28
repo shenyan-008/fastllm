@@ -98,6 +98,8 @@ class Qwen35PersistentCache {
     uint64_t captureTicketId = 0;
     // §13 第 2 条：关闭准入后不再接收新检查点，但在途作业照常排空。
     std::atomic<bool> admissionClosed{false};
+    // §3：profile 用"单调快照差分"而非清零，避免并行任务互相清掉计数。
+    DiskPrefixCache::Json lastProfileSnapshot;
     // P3 模型 adapter：请求线程只做"身份描述 + 去重 + 预算预约"，不等待 I/O。
     // 目前先建立实例；把准入判断切到 TryAdmit 的接线按计划下一步进行。
     std::unique_ptr<fastllm::prefix_write::Coordinator> coordinator;
@@ -1098,7 +1100,20 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
     }
     // [store-profile] 写盘路径子项计数：验证"同一批字节被 SHA256 算了 3 遍"
     {
-        const DiskPrefixCache::Json p = DiskPrefixCache::StoreProfile(true);
+        DiskPrefixCache::Json p;
+        {
+            const DiskPrefixCache::Json current = DiskPrefixCache::StoreProfileSnapshot();
+            if (lastProfileSnapshot.is_object()) {
+                std::map<std::string, DiskPrefixCache::Json> delta;
+                for (const auto &entry : current.object_items())
+                    delta[entry.first] = DiskPrefixCache::Json(
+                        entry.second.number_value() - lastProfileSnapshot[entry.first].number_value());
+                p = DiskPrefixCache::Json(delta);
+            } else {
+                p = current;   // 首次调用没有基线，直接报累计值
+            }
+            lastProfileSnapshot = current;
+        }
         printf("[Prefix SSD] store-profile: tokens=%d chunks=%.0f flushes=%.0f "
                "digest_store=%.0f/%.2fMiB digest_record=%.0f/%.2fMiB digest_index=%.0f/%.2fMiB "
                "index_inserts=%.0f db_opens=%.0f flush_db_opens=%.0f find=%.0f hits=%.0f readbacks=%.0f/%.2fMiB "

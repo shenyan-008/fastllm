@@ -1251,6 +1251,10 @@ std::string DiskPrefixCache::Digest(const void *data,size_t size) {
     return result;
 }
 std::string DiskPrefixCache::Digest(const std::string &value) { return Digest(value.data(),value.size()); }
+// [store-profile] 单调快照：与 StoreProfile 同样的字段，但**永不清零**。
+Json DiskPrefixCache::StoreProfileSnapshot() {
+    return StoreProfile(false);
+}
 // [store-profile] 导出写盘路径诊断计数（reset=true 时清零，便于按检查点统计）
 Json DiskPrefixCache::StoreProfile(bool reset) {
     Json out = Json::object{

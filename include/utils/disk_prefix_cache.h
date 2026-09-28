@@ -123,6 +123,9 @@ public:
     // [store-profile] 写盘路径诊断：返回自上次 reset 以来的哈希/DB 调用次数、
     // 累计字节数与分段耗时。仅用于诊断，不改变任何写入字节。
     static Json StoreProfile(bool reset);
+    // §3 表格要求"ticket 独立计数、最终聚合"：本接口只返回**单调累计值**，
+    // 从不清零全局计数；调用方自行与上一次快照做差，避免并行任务互相清零。
+    static Json StoreProfileSnapshot();
     static std::string PrefixKey(const std::vector<int> &tokens, int length,
                                  const std::string &media = "");
 private:
