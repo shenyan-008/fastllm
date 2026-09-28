@@ -2,6 +2,7 @@
 #define FASTLLM_DISK_PREFIX_LEGACY_V3_READER_H
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -46,6 +47,11 @@ public:
     uint64_t CheckpointCount() const;
     std::vector<Checkpoint> ListCheckpoints(int maxLength,
                                             const std::string &kind = "prefix") const;
+    // 读取并**逐对象重算 SHA256** 校验一个旧检查点（§12：后台按需读取并验证旧 refs）。
+    // descriptor 是 catalog 中保存的 state 描述；objects 为 hash→已校验字节。
+    // 全程只读：不写 catalog/pins/metadata，也不改动容器文件。
+    bool ReadCheckpoint(const std::string &key, std::string &descriptor,
+                        std::map<std::string, std::string> &objects, std::string &error) const;
 };
 
 } // namespace fastllm

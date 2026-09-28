@@ -2,6 +2,7 @@
 // real write path, recovery from the control log, index rebuild and space
 // reclamation. No CUDA, no model, no service; all fixtures live under TMPDIR.
 #include "utils/disk_prefix_cache.h"
+#include "utils/disk_prefix_legacy_v3_reader.h"
 #include "utils/disk_prefix_format_v4.h"
 
 #include <cstdlib>
@@ -608,6 +609,60 @@ static void missingCommitIsNotPublished(const fs::path &root) {
     CHECK(objects.size() == 1 && objects[0] == first.bytes);
 }
 
+
+// §12：LegacyV3Reader 必须能**按需读取并逐对象校验**旧检查点，且全程只读
+static void legacyV3ReaderReadsAndVerifies(const fs::path &root) {
+    using Cache = DiskPrefixCache;
+    const std::string identity = Cache::Digest("legacy-target");
+    const std::string family = Cache::Digest("legacy-family");
+    const std::string payload(5000, 'L');
+    const std::string key = Cache::Digest("legacy-key");
+    {
+        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4);
+        auto writer = cache.BeginWrite(payload.size());
+        const auto chunks = writer.StoreBytes(payload.size(),
+            [&](size_t offset, char *out, size_t bytes) { memcpy(out, payload.data() + offset, bytes); });
+        CHECK(chunks.size() == 1);
+        CHECK(writer.Commit(key, Cache::Json::object{{"kind", "prefix"}, {"length", double(2048)},
+                                                     {"kv_dtype", "fp8_e4m3"},
+                                                     {"provenance", "native"},
+                                                     {"prefix", Cache::Digest("lp")},
+                                                     {"chunks", chunks}}));
+    }
+    // 只读断言范围：catalog 与容器文件的内容必须一字不变。
+    // （SQLITE_OPEN_READONLY 打开 WAL 库时 SQLite 仍可能创建 -shm 记账文件，
+    //   故 -shm/-wal 这类 SQLite 自身记账文件不纳入内容比对；冻结根应使用
+    //   §12 提到的 immutable 模式。）
+    auto snapshotContent = [&]() {
+        std::map<std::string, std::string> out;
+        const fs::path containers = root / "v3" / "containers";
+        for (const auto &entry : fs::directory_iterator(containers)) {
+            if (entry.is_regular_file()) out[entry.path().string()] = Cache::Digest(ReadAll(entry.path()));
+        }
+        const fs::path catalog = root / "v3" / "catalog.sqlite3";
+        if (fs::exists(catalog)) out[catalog.string()] = Cache::Digest(ReadAll(catalog));
+        return out;
+    };
+    const auto before = snapshotContent();
+    std::string error;
+    // v3 的精确根是 <prefix_cache_dir>/v3（FORMAT 与 catalog 都在那里）
+    const std::string exactRoot = (root / "v3").string();
+    auto reader = fastllm::LegacyV3Reader::Open(exactRoot, family, error);
+    CHECK(reader != nullptr);
+    if (!reader) { std::cerr << "legacy open: " << error << "\n"; return; }
+    std::string descriptor;
+    std::map<std::string, std::string> objects;
+    CHECK(reader->ReadCheckpoint(key, descriptor, objects, error));
+    CHECK(!descriptor.empty());
+    CHECK(objects.size() == 1);
+    CHECK(objects.begin()->second == payload);
+    // 未知 key 必须明确失败
+    CHECK(!reader->ReadCheckpoint(Cache::Digest("absent-legacy-key"), descriptor, objects, error));
+    CHECK(error == "legacy_checkpoint_missing");
+    // 只读：读取之后旧目录所有文件字节不变
+    CHECK(before == snapshotContent());
+}
+
 int main() {
     const fs::path tmp = TempRoot();
     std::cout << "v4 store test root: " << tmp << "\n";
@@ -624,6 +679,7 @@ int main() {
         v4RejectsInvalidState(tmp / "v4-state");
         eraseTombstoneCorruptionFailsClosed(tmp / "erase-corrupt");
         missingCommitIsNotPublished(tmp / "truncate-commit");
+        legacyV3ReaderReadsAndVerifies(tmp / "legacy-read");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;

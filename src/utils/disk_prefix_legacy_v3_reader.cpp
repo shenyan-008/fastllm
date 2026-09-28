@@ -2,9 +2,15 @@
 
 #include "utils/disk_prefix_storage_config.h"
 
+#include "json11.hpp"
+#include <openssl/evp.h>
 #include <sqlite3.h>
+#include <fcntl.h>
+#include <unistd.h>
 
+#include <cstdio>
 #include <filesystem>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -32,6 +38,61 @@ struct Statement {
     }
     uint64_t Number(int column) const { return uint64_t(sqlite3_column_int64(value, column)); }
 };
+bool IsV3Digest(const std::string &value) {
+    if (value.size() != 64) return false;
+    for (const char c : value) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+std::string V3Sha256Hex(const std::string &payload) {
+    unsigned char raw[EVP_MAX_MD_SIZE];
+    unsigned int count = 0;
+    if (EVP_Digest(payload.data(), payload.size(), raw, &count, EVP_sha256(), nullptr) != 1 ||
+        count != 32) {
+        return std::string();
+    }
+    static const char digits[] = "0123456789abcdef";
+    std::string text;
+    for (unsigned i = 0; i < count; ++i) { text += digits[raw[i] >> 4]; text += digits[raw[i] & 15]; }
+    return text;
+}
+
+// 与 v3 提交期同规则：递归收集 {sha256,bytes} 引用，并拒绝 raw tokens 落盘。
+void CollectV3Refs(const json11::Json &node, std::map<std::string, uint64_t> &refs, int depth,
+                   std::string &error) {
+    if (depth > 64) { if (error.empty()) error = "legacy_metadata_depth"; return; }
+    if (node.is_array()) {
+        for (const auto &child : node.array_items()) {
+            CollectV3Refs(child, refs, depth + 1, error);
+            if (!error.empty()) return;
+        }
+        return;
+    }
+    if (!node.is_object()) return;
+    const auto &object = node.object_items();
+    if (object.count("sha256") && object.count("bytes")) {
+        const std::string hash = node["sha256"].string_value();
+        const double raw = node["bytes"].number_value();
+        if (!IsV3Digest(hash)) { if (error.empty()) error = "legacy_invalid_digest"; return; }
+        if (!(raw > 0) || raw > double(8 << 20)) {
+            if (error.empty()) error = "legacy_invalid_object_size";
+            return;
+        }
+        refs[hash] = uint64_t(raw);
+        return;
+    }
+    for (const auto &entry : object) {
+        if ((entry.first == "tokens" || entry.first == "token_ids" || entry.first == "input_ids") &&
+            entry.second.is_array()) {
+            if (error.empty()) error = "legacy_raw_tokens_in_commit";
+            return;
+        }
+        CollectV3Refs(entry.second, refs, depth + 1, error);
+        if (!error.empty()) return;
+    }
+}
 } // namespace
 
 struct LegacyV3Reader::Impl {
@@ -107,6 +168,100 @@ LegacyV3Reader::ListCheckpoints(int maxLength, const std::string &kind) const {
         result.push_back(std::move(value));
     }
     return result;
+}
+
+bool LegacyV3Reader::ReadCheckpoint(const std::string &key, std::string &descriptor,
+                                    std::map<std::string, std::string> &objects,
+                                    std::string &error) const {
+    objects.clear();
+    descriptor.clear();
+    if (key.empty()) { error = "legacy_key_required"; return false; }
+    // impl->root 已经是"精确 v3 根"（即 <prefix_cache_dir>/v3），容器就在它下面。
+    const fs::path containers = fs::path(impl->root) / "containers";
+    // v3 的 checkpoints.state 保存的是**指向 state 记录的清单**（chunks 数组），
+    // state 正文本身是另一个对象：先按清单取出并校验 state 正文，再解析它。
+    auto readOne = [&](const std::string &hash, uint64_t expected, std::string &out) {
+        Statement query(impl->db,
+                        "SELECT container,offset,payload_offset,bytes FROM objects WHERE hash=?");
+        if (query.value == nullptr) { error = "legacy_catalog_query"; return false; }
+        query.Text(1, hash);
+        if (!query.Row()) { error = "legacy_object_missing"; return false; }
+        const uint64_t containerId = query.Number(0);
+        const uint64_t offset = query.Number(1);
+        const uint64_t payloadOffset = query.Number(2);
+        const uint64_t bytes = query.Number(3);
+        if (bytes != expected) { error = "legacy_object_size"; return false; }
+        char name[64];
+        std::snprintf(name, sizeof(name), "container-%012llu.data", (unsigned long long)containerId);
+        const int fd = open((containers / name).c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) { error = "legacy_container_open"; return false; }
+        std::string body(size_t(bytes), '\0');
+        size_t done = 0;
+        bool ok = true;
+        while (done < body.size()) {
+            const ssize_t got = pread(fd, body.data() + done, body.size() - done,
+                                      off_t(offset + payloadOffset + done));
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                ok = false;
+                break;
+            }
+            if (got == 0) { ok = false; break; }
+            done += size_t(got);
+        }
+        close(fd);
+        if (!ok) { error = "legacy_container_short_read"; return false; }
+        if (V3Sha256Hex(body) != hash) { error = "legacy_object_checksum"; return false; }
+        out = std::move(body);
+        return true;
+    };
+    auto readChunks = [&](const json11::Json &chunks, std::string &out) {
+        if (!chunks.is_array() || chunks.array_items().empty()) {
+            error = "legacy_state_descriptor";
+            return false;
+        }
+        out.clear();
+        for (const auto &chunk : chunks.array_items()) {
+            if (!chunk.is_object()) { error = "legacy_state_descriptor"; return false; }
+            const std::string hash = chunk["sha256"].string_value();
+            const double raw = chunk["bytes"].number_value();
+            if (!IsV3Digest(hash) || !(raw > 0) || raw > double(8 << 20)) {
+                error = "legacy_state_descriptor";
+                return false;
+            }
+            std::string body;
+            if (!readOne(hash, uint64_t(raw), body)) return false;
+            out += body;
+        }
+        return true;
+    };
+    std::string stateDescriptor;
+    {
+        Statement query(impl->db, "SELECT state FROM checkpoints WHERE family=? AND key=?");
+        if (query.value == nullptr) { error = "legacy_catalog_query"; return false; }
+        query.Text(1, impl->family);
+        query.Text(2, key);
+        if (!query.Row()) { error = "legacy_checkpoint_missing"; return false; }
+        stateDescriptor = query.Text(0);
+    }
+    std::string parseError;
+    const auto chunkList = json11::Json::parse(stateDescriptor, parseError);
+    if (!parseError.empty()) { error = "legacy_state_descriptor"; return false; }
+    std::string stateText;
+    if (!readChunks(chunkList, stateText)) return false;
+    std::string stateError;
+    const auto parsed = json11::Json::parse(stateText, stateError);
+    if (!stateError.empty() || !parsed.is_object()) { error = "legacy_state_json"; return false; }
+    std::map<std::string, uint64_t> refs;
+    CollectV3Refs(parsed, refs, 0, error);
+    if (!error.empty()) return false;
+    for (const auto &reference : refs) {
+        std::string body;
+        if (!readOne(reference.first, reference.second, body)) return false;
+        objects[reference.first] = std::move(body);
+    }
+    descriptor = stateText;
+    return true;
 }
 
 } // namespace fastllm

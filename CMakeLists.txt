@@ -763,6 +763,8 @@ if (UNIT_TEST)
         add_executable(disk_prefix_store_test test/basic/test_disk_prefix_store_v4.cpp
             src/utils/disk_prefix_cache.cpp
             src/utils/disk_prefix_format_v4.cpp
+            src/utils/disk_prefix_legacy_v3_reader.cpp
+            src/utils/disk_prefix_storage_config.cpp
             third_party/json11/json11.cpp)
         target_include_directories(disk_prefix_store_test PRIVATE include)
         target_link_libraries(disk_prefix_store_test PRIVATE OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
