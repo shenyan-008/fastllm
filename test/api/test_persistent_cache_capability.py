@@ -176,8 +176,24 @@ def constants_separated():
               "%s classified runtime-only/None" % name)
 
 
+def storage_config_subgroup():
+    # §13.1 item 2: the two fields are recorded under a storage-config subgroup
+    # inside the execution record, and are absent from the flat option list.
+    record = {"prefix_cache_storage_version": 4, "prefix_cache_legacy_root": ["/srv/old/v3"],
+              "kv_cache_dtype": "fp8_e4m3"}
+    pp._group_storage_config(record)
+    subgroup = record.get("storage_config")
+    check(subgroup == {"prefix_cache_storage_version": 4,
+                       "prefix_cache_legacy_root": ["/srv/old/v3"]},
+          "storage-config subgroup holds both fields")
+    check("prefix_cache_storage_version" not in record and "prefix_cache_legacy_root" not in record,
+          "storage fields removed from the flat execution options")
+    check(record.get("kv_cache_dtype") == "fp8_e4m3", "unrelated execution fields untouched")
+
+
 def main():
     constants_separated()
+    storage_config_subgroup()
     request_validation()
     negotiation_rules()
     identity_is_storage_free()

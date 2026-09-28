@@ -748,6 +748,14 @@ if (UNIT_TEST)
         add_test(NAME disk_prefix_storage COMMAND disk_prefix_storage_test)
         set_tests_properties(disk_prefix_storage PROPERTIES TIMEOUT 60)
 
+        # 写盘协调器接口与失败合同（P1 先冻结接口；纯头文件，无实现依赖）。
+        add_executable(disk_prefix_coordinator_contract_test
+            test/basic/test_disk_prefix_coordinator_contract.cpp)
+        target_include_directories(disk_prefix_coordinator_contract_test PRIVATE include)
+        target_link_libraries(disk_prefix_coordinator_contract_test PRIVATE Threads::Threads)
+        add_test(NAME disk_prefix_coordinator_contract COMMAND disk_prefix_coordinator_contract_test)
+        set_tests_properties(disk_prefix_coordinator_contract PROPERTIES TIMEOUT 60)
+
         # v4 编解码黄金字节/边界/溢出/重叠测试（纯 CPU，无 CUDA/模型/服务）。
         add_executable(disk_prefix_format_test test/basic/test_disk_prefix_format_v4.cpp
             src/utils/disk_prefix_format_v4.cpp)

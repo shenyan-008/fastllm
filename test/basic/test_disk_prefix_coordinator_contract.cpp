@@ -1,0 +1,158 @@
+// Contract tests for the frozen write-coordinator interface (plan §6/§7).
+// These prove the interface is implementable and that the failure/ordering
+// rules that later code depends on are pinned before any storage core exists.
+#include "utils/disk_prefix_write_coordinator.h"
+
+#include <iostream>
+#include <map>
+#include <string>
+#include <vector>
+
+using namespace fastllm::prefix_write;
+
+static int failures = 0;
+#define CHECK(condition)                                                     \
+    do {                                                                     \
+        if (!(condition)) {                                                  \
+            std::cerr << "FAIL line " << __LINE__ << ": " #condition << "\n"; \
+            ++failures;                                                      \
+        }                                                                    \
+    } while (0)
+
+// A minimal implementation, only to prove the abstract interface is usable and
+// that the intended ownership split compiles.
+class FakeCoordinator : public Coordinator {
+public:
+    Admission TryAdmit(const TicketId &ticket, const std::string &, uint64_t estimatedBytes,
+                       TicketId &out) override {
+        if (stopping) return Admission::Stopping;
+        if (ledger.InUse() + estimatedBytes > kBaseWindowBytes) {
+            return Admission::CapacityUnavailable;
+        }
+        if (!ledger.Acquire(estimatedBytes)) return Admission::CapacityUnavailable;
+        out = ticket;
+        states[ticket.requestId] = TicketState::ADMITTED;
+        return Admission::Accepted;
+    }
+    Terminal Submit(const TicketId &, std::vector<HashedChunk>) override {
+        return Terminal::Committed;
+    }
+    bool Drain(uint64_t, std::string &detail) override {
+        detail = ledger.InUse() == 0 ? "clean" : "credits_outstanding";
+        return ledger.InUse() == 0;
+    }
+    TicketState State(const TicketId &ticket) const override {
+        const auto found = states.find(ticket.requestId);
+        return found == states.end() ? TicketState::FAILED : found->second;
+    }
+    class Ledger : public BudgetLedger {
+    public:
+        bool Acquire(uint64_t bytes) override {
+            if (bytes > kBaseWindowBytes - inUse) return false;
+            inUse += bytes;
+            if (inUse > peak) peak = inUse;
+            return true;
+        }
+        void Release(uint64_t bytes) override { inUse = bytes > inUse ? 0 : inUse - bytes; }
+        uint64_t InUse() const override { return inUse; }
+        uint64_t Peak() const override { return peak; }
+        uint64_t ReservedCompletionBytes() const override { return kMetadataWindowBytes; }
+    private:
+        uint64_t inUse = 0, peak = 0;
+    };
+    Ledger ledger;
+    bool stopping = false;
+private:
+    std::map<uint64_t, TicketState> states;
+};
+
+static void orderingRules() {
+    // Same request: the next checkpoint must be exactly sequence+1, so a later
+    // checkpoint can never overtake a missing earlier one.
+    CHECK(MayConsume({7, 3}, {7, 2}));
+    CHECK(!MayConsume({7, 4}, {7, 2}));
+    CHECK(!MayConsume({7, 2}, {7, 2}));
+    // Different requests prepare in parallel.
+    CHECK(MayConsume({8, 1}, {7, 5}));
+    // Ticket ordering is by request then sequence.
+    CHECK((TicketId{1, 2} < TicketId{1, 3}));
+    CHECK((TicketId{1, 9} < TicketId{2, 0}));
+    CHECK((TicketId{1, 2} == TicketId{1, 2}));
+}
+
+static void stateRules() {
+    CHECK(TerminalState(TicketState::COMMITTED));
+    CHECK(TerminalState(TicketState::FAILED));
+    CHECK(TerminalState(TicketState::CANCELLED));
+    CHECK(!TerminalState(TicketState::INDEXED));
+    // DURABLE must never be retried as a fresh append: that is how a crash
+    // between object write and catalog update would duplicate data.
+    CHECK(!RetryableAsNewAppend(TicketState::DURABLE));
+    CHECK(!RetryableAsNewAppend(TicketState::RECOVERING));
+    CHECK(DurableButNotIndexed(TicketState::DURABLE));
+    CHECK(DurableButNotIndexed(TicketState::RECOVERING));
+    CHECK(RetryableAsNewAppend(TicketState::PREPARED));
+    CHECK(RetryableAsNewAppend(TicketState::ADMITTED));
+    // Distinct enum values, so a status code cannot be mistaken for another.
+    const Admission values[] = {Admission::Accepted, Admission::Joined, Admission::AlreadyDurable,
+                                Admission::CapacityUnavailable, Admission::Stopping};
+    for (size_t i = 0; i < 5; ++i) {
+        for (size_t j = i + 1; j < 5; ++j) CHECK(values[i] != values[j]);
+    }
+    CHECK(Terminal::Committed != Terminal::Failed);
+}
+
+static void budgetRules() {
+    // 4 x 8 MiB pinned + 4 x 8 MiB staging + 2 x 16 MiB record staging is the
+    // bulk of the documented 112 MiB base window; nothing may be chargeable
+    // outside the same ledger.
+    const uint64_t bulk = uint64_t(kPinnedSlots) * kSlotBytes +
+                          uint64_t(kHashStagingSlots) * kSlotBytes +
+                          kRecordStagingBytes + kMetadataWindowBytes;
+    CHECK(bulk <= kBaseWindowBytes);
+    CHECK(kBaseWindowBytes == (112ull << 20));
+}
+
+static void implementationIsUsable() {
+    FakeCoordinator coordinator;
+    TicketId admitted;
+    // A request within budget is accepted and charged to the ledger.
+    CHECK((coordinator.TryAdmit({1, 0}, "key", 1 << 20, admitted) == Admission::Accepted));
+    CHECK(coordinator.ledger.InUse() == (1ull << 20));
+    CHECK(coordinator.ledger.Peak() == (1ull << 20));
+    CHECK(coordinator.State({1, 0}) == TicketState::ADMITTED);
+    // Over-budget admission fails with CapacityUnavailable and does NOT wait.
+    CHECK((coordinator.TryAdmit({2, 0}, "key2", kBaseWindowBytes, admitted) ==
+           Admission::CapacityUnavailable));
+    CHECK(coordinator.ledger.InUse() == (1ull << 20));  // unchanged by a refusal
+    // Stopping beats capacity so shutdown cannot admit new work.
+    coordinator.stopping = true;
+    CHECK((coordinator.TryAdmit({3, 0}, "key3", 1, admitted) == Admission::Stopping));
+    coordinator.stopping = false;
+    // Drain must not report clean while credits are outstanding.
+    std::string detail;
+    CHECK(!coordinator.Drain(1000, detail));
+    CHECK(detail == "credits_outstanding");
+    coordinator.ledger.Release(1ull << 20);
+    CHECK(coordinator.Drain(1000, detail));
+    CHECK(detail == "clean");
+    CHECK(coordinator.ledger.InUse() == 0);
+}
+
+int main() {
+    try {
+        orderingRules();
+        stateRules();
+        budgetRules();
+        implementationIsUsable();
+    } catch (const std::exception &error) {
+        std::cerr << "FAIL exception: " << error.what() << "\n";
+        ++failures;
+    }
+    if (failures != 0) {
+        std::cerr << "FAILED: " << failures << " check(s)\n";
+        return 1;
+    }
+    std::cout << "PASS disk_prefix_write_coordinator_contract\n";
+    return 0;
+}

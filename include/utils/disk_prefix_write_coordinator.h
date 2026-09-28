@@ -1,0 +1,146 @@
+#ifndef FASTLLM_DISK_PREFIX_WRITE_COORDINATOR_H
+#define FASTLLM_DISK_PREFIX_WRITE_COORDINATOR_H
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+// Frozen interface contract for the write coordinator (SSD_CACHE_REWRITE_PLAN.md
+// §6, §6.1, §7). P1 requires these interfaces to be defined and frozen before the
+// storage core is written, so that the model adapter, the commit actor and the
+// recovery path agree on ownership and failure semantics.
+//
+// This header declares the contract only. It deliberately contains no
+// implementation and no CUDA/SQLite dependency: everything here is CPU-testable.
+namespace fastllm {
+namespace prefix_write {
+
+using Digest256 = std::string;  // 64 lowercase hex characters
+
+struct TicketId {
+    uint64_t requestId = 0;
+    uint64_t sequence = 0;
+};
+
+inline bool operator==(const TicketId &left, const TicketId &right) {
+    return left.requestId == right.requestId && left.sequence == right.sequence;
+}
+inline bool operator<(const TicketId &left, const TicketId &right) {
+    return left.requestId != right.requestId ? left.requestId < right.requestId
+                                             : left.sequence < right.sequence;
+}
+
+struct ChunkRef {
+    Digest256 hash;
+    uint64_t bytes = 0;
+    uint32_t kind = 0;   // prefix_v4::StorageObjectKind
+};
+
+// Only the coordinator's own factory may build a HashedChunk: an arbitrary
+// caller-supplied hash is never treated as "already verified".
+struct HashedChunk {
+    ChunkRef ref;
+    const char *payload = nullptr;   // owned until the commit releases it
+    size_t payloadBytes = 0;
+};
+
+// State-ticket lifecycle (§7.2). DURABLE after the index fails must enter
+// RECOVERING rather than being appended again as if it had never been written.
+enum class TicketState {
+    ADMITTED,
+    COPYING,
+    HOST_READY,
+    HASHING,
+    PREPARED,
+    DURABLE,
+    INDEXED,
+    COMMITTED,
+    RECOVERING,
+    FAILED,
+    CANCELLED,
+};
+
+inline bool TerminalState(TicketState state) {
+    return state == TicketState::COMMITTED || state == TicketState::FAILED ||
+           state == TicketState::CANCELLED;
+}
+// A ticket that reached DURABLE must never be silently retried as a fresh
+// append; this is the guard that keeps crash recovery honest.
+inline bool RetryableAsNewAppend(TicketState state) {
+    return state == TicketState::ADMITTED || state == TicketState::COPYING ||
+           state == TicketState::HOST_READY || state == TicketState::HASHING ||
+           state == TicketState::PREPARED;
+}
+inline bool DurableButNotIndexed(TicketState state) {
+    return state == TicketState::DURABLE || state == TicketState::RECOVERING;
+}
+
+// Result of the non-blocking admission step. TryAdmit never waits for I/O, a
+// queue, SQLite or fsync; it only describes identity, consults the dedup table
+// and reserves budget.
+enum class Admission {
+    Accepted,             // budget reserved; caller may add the page lease
+    Joined,               // an equivalent in-flight ticket already owns the work
+    AlreadyDurable,       // an exact durable key already exists
+    CapacityUnavailable,  // budget exhausted; caller must not wait here
+    Stopping,             // shutdown in progress; caller must not admit
+};
+
+enum class Terminal { Committed, Failed, Cancelled };
+
+// Host budget windows (§7.3). The base window is 112 MiB and every retained
+// snapshot, scratch buffer, manifest node, waiter and staging buffer is charged
+// to the same ledger, so no accounting path can silently exceed HostLimit.
+constexpr int kHashWorkers = 4;
+constexpr int kPinnedSlots = 4;                       // global, not per rank
+constexpr uint64_t kSlotBytes = 8ull << 20;
+constexpr int kHashStagingSlots = 4;
+constexpr uint64_t kRecordStagingBytes = 2ull << 20;  // unchanged PendingBytes order
+constexpr uint64_t kMetadataWindowBytes = 16ull << 20;
+constexpr uint64_t kBaseWindowBytes = 112ull << 20;
+
+// Same ticket completes its own chunks in sequence order; a later checkpoint of
+// the same request must never overtake a missing earlier one (§6.1 step 3).
+inline bool MayConsume(const TicketId &next, const TicketId &lastConsumed) {
+    if (next.requestId != lastConsumed.requestId) return true;
+    return next.sequence == lastConsumed.sequence + 1;
+}
+
+// The coordinator owns dedup, budget and completion events. Implementations must
+// not perform model-math work, and must not be called while holding a model lock
+// that a background thread also needs.
+class Coordinator {
+public:
+    virtual ~Coordinator() = default;
+    // Non-blocking. `out` is only meaningful when the result is Accepted.
+    virtual Admission TryAdmit(const TicketId &ticket, const std::string &key,
+                               uint64_t estimatedBytes, TicketId &out) = 0;
+    // Registers an already-admitted, fully prepared checkpoint for commit.
+    virtual Terminal Submit(const TicketId &ticket, std::vector<HashedChunk> chunks) = 0;
+    // Full drain, only for shutdown/maintenance. Returns false on timeout; the
+    // caller must report the timeout, never print success.
+    virtual bool Drain(uint64_t timeoutMs, std::string &detail) = 0;
+    virtual TicketState State(const TicketId &ticket) const = 0;
+};
+
+// Host-budget ledger shared by capture, hash and commit. A release without a
+// matching acquire is a bug and must be detectable rather than silently
+// unbalancing the ledger.
+class BudgetLedger {
+public:
+    virtual ~BudgetLedger() = default;
+    virtual bool Acquire(uint64_t bytes) = 0;
+    virtual void Release(uint64_t bytes) = 0;
+    virtual uint64_t InUse() const = 0;
+    virtual uint64_t Peak() const = 0;
+    // Completion workspace is reserved before enqueue so that a fully charged
+    // ledger can still finish the work it already accepted (§7.3).
+    virtual uint64_t ReservedCompletionBytes() const = 0;
+};
+
+} // namespace prefix_write
+} // namespace fastllm
+#endif

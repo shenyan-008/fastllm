@@ -886,6 +886,24 @@ def identity_keys(manifest):
             "draft_identity": manifest["draft_identity"]}
 
 
+STORAGE_CONFIG_FIELDS = ("prefix_cache_storage_version", "prefix_cache_legacy_root")
+
+
+def _group_storage_config(execution):
+    """归入 storage-config 子组（SSD_CACHE_REWRITE_PLAN.md §13.1 第 2 条）。
+
+    存储版本与 legacy roots 是 runtime-only 配置：它们必须出现在 execution
+    记录里可审计，但不进入 identity_keys()/family_identity/模型数学 hash。
+    """
+    subgroup = {}
+    for name in STORAGE_CONFIG_FIELDS:
+        if name in execution:
+            subgroup[name] = execution.pop(name)
+    if subgroup:
+        execution["storage_config"] = subgroup
+    return execution
+
+
 def _execution_record(args):
     values = _classified(vars(args), "execution")
     execution = {key: copy.deepcopy(value) for key, value in values.items() if key != "api_key"}
@@ -894,7 +912,7 @@ def _execution_record(args):
         if isinstance(value, str) and value and os.path.isfile(value):
             execution[key] = Path(value).read_text(encoding="utf-8")
     execution["env"] = {key: os.environ[key] for key in ENV_FIELDS if key in os.environ}
-    return execution
+    return _group_storage_config(execution)
 
 
 def _legacy_version_function(native_library):
