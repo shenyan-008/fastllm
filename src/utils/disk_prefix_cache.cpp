@@ -94,20 +94,29 @@ void Check(bool condition, const char *message) {
     DiskPrefixCache::Require(condition, message);
 }
 
-// json11's local dumper pretty-prints every KV segment. At long contexts its
-// whitespace alone can exhaust the metadata bound. Keep the same JSON values,
-// escaping and numerical representation; existing records remain readable.
-std::string MetadataText(const Json &value) {
-    std::string text=value.dump();
-    size_t output=0;
-    bool quoted=false,escaped=false;
-    for (const char c:text) {
-        if (quoted || (c!=' ' && c!='\t' && c!='\r' && c!='\n')) text[output++]=c;
-        if (escaped) escaped=false;
-        else if (quoted && c=='\\') escaped=true;
-        else if (c=='"') quoted=!quoted;
+// json11's public dump() always emits indentation. Build the same JSON values
+// directly without whitespace; this avoids a second multi-megabyte scan and
+// keeps the metadata payload bounded at long contexts.
+void CompactJson(const Json &value,std::string &out) {
+    if (value.is_array()) {
+        out.push_back('['); bool first=true;
+        for (const auto &child:value.array_items()) {
+            if (!first) out.push_back(','); first=false; CompactJson(child,out);
+        }
+        out.push_back(']'); return;
     }
-    text.resize(output);
+    if (value.is_object()) {
+        out.push_back('{'); bool first=true;
+        for (const auto &entry:value.object_items()) {
+            if (!first) out.push_back(','); first=false;
+            Json(entry.first).dump(out); out.push_back(':'); CompactJson(entry.second,out);
+        }
+        out.push_back('}'); return;
+    }
+    value.dump(out);
+}
+std::string MetadataText(const Json &value) {
+    std::string text; text.reserve(1<<20); CompactJson(value,text);
     Check(text.size()<=MaxMetadataBytes,"manifest_too_large");
     return text;
 }
@@ -798,11 +807,20 @@ struct DiskPrefixCache::Impl {
         auto state=ParseState(db,event["state"]);
         Refs refs; CollectRefs(event["state"],refs);
         if (kind!=MetadataRecord) CollectRefs(state,refs);
-        for (const auto &ref:refs) {
-            ObjectLocation loc;
-            Check(FindObject(db,ref.first,loc) && loc.bytes==ref.second,"cache_commit_missing_object");
-            if (verifyData) ReadObject(db,ref.first,ref.second);
+        db.Exec("DROP TABLE IF EXISTS commit_refs; CREATE TEMP TABLE commit_refs(hash TEXT PRIMARY KEY,bytes INTEGER NOT NULL);");
+        if (!refs.empty()) {
+            std::string insert="INSERT OR REPLACE INTO commit_refs(hash,bytes) VALUES";
+            bool first=true;
+            for (const auto &ref:refs) {
+                if (!first) insert.push_back(','); first=false;
+                insert += "('" + ref.first + "'," + std::to_string(ref.second) + ")";
+            }
+            insert.push_back(';'); db.Exec(insert.c_str());
         }
+        Check(db.Scalar("SELECT COUNT(*) FROM commit_refs r LEFT JOIN objects o ON o.hash=r.hash "
+                        "WHERE o.hash IS NULL OR o.bytes!=r.bytes")==0,"cache_commit_missing_object");
+        if (verifyData)
+            for (const auto &ref:refs) ReadObject(db,ref.first,ref.second);
         if (kind==MetadataRecord) {
             Check(id=="metadata","cache_metadata_identity");
             Statement put(db.value,"INSERT OR REPLACE INTO metadata(key,state) VALUES(?,?)");
@@ -819,10 +837,9 @@ struct DiskPrefixCache::Impl {
             put.Number(11,std::stoull(event["control_bytes"].string_value()));
             put.Text(12,state["prefix"].string_value()); put.Run();
         }
-        for (const auto &ref:refs) {
-            Statement put(db.value,"INSERT OR IGNORE INTO refs(identity,key,hash) VALUES(?,?,?)");
-            put.Text(1,id); put.Text(2,key); put.Text(3,ref.first); put.Run();
-        }
+        Statement put(db.value,"INSERT OR IGNORE INTO refs(identity,key,hash) SELECT ?,?,hash FROM commit_refs");
+        put.Text(1,id); put.Text(2,key); put.Run();
+        db.Exec("DROP TABLE commit_refs;");
     }
     bool Publish(Database &db,uint64_t kind,const Json &event,bool keepEquivalent=false) const {
         CheckCurrentConfig(db);
