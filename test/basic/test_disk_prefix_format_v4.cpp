@@ -7,6 +7,7 @@
 // model, no service, no filesystem writes outside TMPDIR.
 #include "utils/disk_prefix_format_v4.h"
 
+#include <openssl/evp.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -582,6 +583,51 @@ static void manifestTree() {
     }
 }
 
+
+// P1：日志黄金文件——把控制日志的**整体字节**冻结下来，任何布局变化都会失败。
+static void controlLogGoldenFile() {
+    const fs::path root = TempRoot();
+    const fs::path log = root / "golden.log";
+    std::string error;
+    std::vector<ObjectEntry> entries = {{kObjectData, 8, 0, Digest('1')}};
+    const std::vector<char> batch = EncodeObjectBatchPayload(entries, std::string(8, 'A'));
+    uint64_t offset = 0;
+    CHECK(AppendRecordToFile(log.string(), kRecordObjectBatch, 1,
+                             std::string(batch.data(), batch.size()), &offset, error));
+    PrepareRecord prepare;
+    prepare.sequence = 2;
+    prepare.key = "k";
+    prepare.identity = Digest('a');
+    prepare.rootHash = Digest('b');
+    const std::vector<char> prepareBytes = EncodePrepare(prepare);
+    CHECK(AppendRecordToFile(log.string(), kRecordManifestPrepare, 2,
+                             std::string(prepareBytes.data(), prepareBytes.size()), &offset, error));
+    CHECK(offset == kAlignment);
+    CommitRecord commit;
+    commit.sequence = 3;
+    commit.prepareBytes = 4096;
+    commit.prepareDigest = Digest('c');
+    commit.rootHash = Digest('b');
+    const std::vector<char> commitBytes = EncodeCommit(commit);
+    CHECK(AppendRecordToFile(log.string(), kRecordManifestCommit, 3,
+                             std::string(commitBytes.data(), commitBytes.size()), nullptr, error));
+    const std::string bytes = ReadAllBytes(log);
+    // 3 条小记录各占一个 4 KiB 槽位
+    CHECK(bytes.size() == 3 * kAlignment);
+    // 冻结值（2026-09-28 实测）：记录布局/摘要语义一变，这里立刻失败。
+    unsigned char raw[32]; unsigned int count = 0;
+    CHECK(EVP_Digest(bytes.data(), bytes.size(), raw, &count, EVP_sha256(), nullptr) == 1);
+    static const char digits[] = "0123456789abcdef";
+    std::string sha;
+    for (unsigned i = 0; i < count; ++i) { sha += digits[raw[i] >> 4]; sha += digits[raw[i] & 15]; }
+    CHECK(bytes.size() == 12288);
+    CHECK(sha == "0c9c2e1a93dc3bd3eb176ae9e449b2dd11936ba5843040323eb0c82faf6afde7");
+    // 三个槽位的起点也一并冻结：记录之间不允许出现空洞或错位。
+    CHECK(std::string(bytes.data(), 8) == "FLKV4R01");
+    CHECK(std::string(bytes.data() + kAlignment, 8) == "FLKV4R01");
+    CHECK(std::string(bytes.data() + 2 * kAlignment, 8) == "FLKV4R01");
+}
+
 int main() {
     try {
         std::cout << "v4 header hex: " << Hex(EncodeRecordHeader(Batch(7, 64, Digest('a')))) << "\n";
@@ -593,6 +639,7 @@ int main() {
         journalRecordCodecs();
         controlLogCrashClassification();
         manifestTree();
+        controlLogGoldenFile();
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;

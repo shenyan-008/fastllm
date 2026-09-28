@@ -2034,6 +2034,11 @@ struct DiskPrefixV4Store::Impl {
     uint64_t quota = 0;
     std::unique_ptr<Database> database;
     uint64_t sequence = 0;
+    // 写入对象先入队，按"一条记录一批"落盘（方案 §10.1/§10.3）：每个检查点
+    // 只需个位数次 fdatasync，而不是每个对象一次。
+    struct PendingObject { std::string hash; uint32_t kind; std::string bytes; };
+    std::vector<PendingObject> pendingObjects;
+    uint64_t pendingBytes = 0;
 
     void Schema() {
         database->Exec(
@@ -2077,33 +2082,64 @@ struct DiskPrefixV4Store::Impl {
         if (!DecodeObjectBatchPayload(payload.data(), payload.size(), entries, region, error)) {
             return false;
         }
-        if (entries.size() != 1 || entries[0].hash != hash) {
-            error = "v4_object_mismatch";
-            return false;
+        for (const auto &entry : entries) {
+            if (entry.hash != hash) continue;
+            const std::string body = region.substr(size_t(entry.offset), size_t(entry.bytes));
+            if (DiskPrefixCache::Digest(body) != hash) { error = "v4_object_checksum"; return false; }
+            out = body;
+            return true;
         }
-        if (DiskPrefixCache::Digest(region) != hash) { error = "v4_object_checksum"; return false; }
-        out = std::move(region);
-        return true;
+        error = "v4_object_mismatch";
+        return false;
     }
-    // Appends one object as its own OBJECT_BATCH record and records its offset.
-    bool WriteObject(const std::string &hash, uint32_t kind, const std::string &bytes,
-                     std::string &error) {
-        if (HasObject(hash)) return true;
-        std::vector<ObjectEntry> entries = {{kind, bytes.size(), 0, hash}};
-        const std::vector<char> payload = EncodeObjectBatchPayload(entries, bytes);
+    bool IsPending(const std::string &hash) const {
+        for (const auto &item : pendingObjects) if (item.hash == hash) return true;
+        return false;
+    }
+    // 一条记录装多个对象；上层在写 PREPARE 之前必须调用 FlushObjects，
+    // 保证"数据先落盘、控制记录后落盘"的顺序（方案 §10.3）。
+    bool FlushObjects(std::string &error) {
+        if (pendingObjects.empty()) return true;
+        std::string payload;
+        std::vector<ObjectEntry> entries;
+        entries.reserve(pendingObjects.size());
+        for (const auto &item : pendingObjects) {
+            while (payload.size() % 8 != 0) payload.push_back('\0');
+            ObjectEntry entry;
+            entry.kind = item.kind;
+            entry.bytes = item.bytes.size();
+            entry.offset = payload.size();
+            entry.hash = item.hash;
+            payload += item.bytes;
+            entries.push_back(std::move(entry));
+        }
+        const std::vector<char> record = EncodeObjectBatchPayload(entries, payload);
         uint64_t offset = 0;
         if (!AppendRecordToFile(logPath.string(), kRecordObjectBatch, ++sequence,
-                                std::string(payload.data(), payload.size()), &offset, error)) {
+                                std::string(record.data(), record.size()), &offset, error)) {
             --sequence;
             return false;
         }
-        Statement insert(database->value,
-                         "INSERT OR REPLACE INTO objects(hash,kind,bytes,offset) VALUES(?,?,?,?)");
-        insert.Text(1, hash);
-        insert.Number(2, kind);
-        insert.Number(3, bytes.size());
-        insert.Number(4, offset);
-        insert.Run();
+        for (const auto &entry : entries) {
+            Statement insert(database->value,
+                             "INSERT OR REPLACE INTO objects(hash,kind,bytes,offset) VALUES(?,?,?,?)");
+            insert.Text(1, entry.hash);
+            insert.Number(2, entry.kind);
+            insert.Number(3, entry.bytes);
+            insert.Number(4, offset);
+            insert.Run();
+        }
+        pendingObjects.clear();
+        pendingBytes = 0;
+        return true;
+    }
+    bool WriteObject(const std::string &hash, uint32_t kind, const std::string &bytes,
+                     std::string &error) {
+        if (HasObject(hash) || IsPending(hash)) return true;
+        pendingObjects.push_back({hash, kind, bytes});
+        pendingBytes += bytes.size();
+        // 保持在 packed payload 上限以内，并让一次 fdatasync 覆盖尽量多对象。
+        if (pendingBytes >= (uint64_t(8) << 20)) return FlushObjects(error);
         return true;
     }
     uint64_t Scalar(const char *sql) {
@@ -2195,6 +2231,8 @@ bool DiskPrefixV4Store::Commit(const std::string &key, const std::string &identi
         const std::string rootHash = DiskPrefixCache::Digest(listText);
         // The list object is itself stored, so the root hash resolves to bytes.
         if (!impl->WriteObject(rootHash, kObjectKvNode, listText, error)) return false;
+        // 数据（含清单）先落盘，再写 PREPARE/COMMIT：一次 fdatasync 覆盖本批对象。
+        if (!impl->FlushObjects(error)) return false;
 
         const uint64_t firstBatch = impl->sequence;
         PrepareRecord prepare;

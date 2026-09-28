@@ -276,6 +276,77 @@ static void v4CacheInterface(const fs::path &root) {
     }
 }
 
+
+// P1/P2：批量打包证据 + FIFO 失败/淘汰契约
+static void batchingAndFifo(const fs::path &root) {
+    std::string error;
+    const auto a = MakeObject(std::string(1024, 'a'), 1);
+    const auto b = MakeObject(std::string(1024, 'b'), 1);
+    const auto c = MakeObject(std::string(1024, 'c'), 1);
+    // 批量：多个对象必须落在同一条 OBJECT_BATCH 记录里（每对象一次 fdatasync
+    // 是首轮实测 commit 暴涨 476→1380ms 的根因）。
+    {
+        const fs::path one = root / "batch";
+        auto store = DiskPrefixV4Store::Open(one.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        const std::string descriptor = "{\"state\":\"" + DiskPrefixCache::Digest("s") + "\"}";
+        uint64_t sequence = 0;
+        CHECK(store->CommitCheckpoint(DiskPrefixCache::Digest("k1"), DiskPrefixCache::Digest("i"),
+                                      {a, b, c}, descriptor, &sequence, error));
+    }
+    {
+        std::string logText;
+        CHECK(fastllm::prefix_v4::ReadWholeFile((root / "batch" / "v4" / "control.log").string(),
+                                                logText, error));
+        std::vector<fastllm::prefix_v4::ScannedRecord> records;
+        CHECK(fastllm::prefix_v4::ScanControlLog(logText.data(), logText.size(), records, error) ==
+              fastllm::prefix_v4::LogClassification::Complete);
+        int batches = 0;
+        for (const auto &record : records) {
+            if (record.header.type == fastllm::prefix_v4::kRecordObjectBatch) ++batches;
+        }
+        // 3 个数据对象 + 1 个清单对象 = 1 条 OBJECT_BATCH（批量生效）
+        CHECK(batches == 1);
+    }
+    // FIFO：超过配额时按最老优先显式退掉，不静默丢弃。
+    {
+        const fs::path fifo = root / "fifo";
+        const auto small = MakeObject(std::string(1024, 'x'), 1);
+        const auto medium = MakeObject(std::string(2048, 'y'), 1);
+        const auto large = MakeObject(std::string(4096, 'z'), 1);
+        auto store = DiskPrefixV4Store::Open(fifo.string(), 4096 + 2048, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        const auto descriptor = [](char fill) {
+            return "{\"state\":\"" + DiskPrefixCache::Digest(std::string(1, fill)) + "\"}";
+        };
+        const std::string k1 = DiskPrefixCache::Digest("k1"), k2 = DiskPrefixCache::Digest("k2"),
+                          k3 = DiskPrefixCache::Digest("k3");
+        const std::string identity = DiskPrefixCache::Digest("identity");
+        uint64_t sequence = 0;
+        CHECK(store->CommitCheckpoint(k1, identity, {small}, descriptor('1'), &sequence, error));
+        CHECK(store->CommitCheckpoint(k2, identity, {medium}, descriptor('2'), &sequence, error));
+        CHECK(store->LiveCheckpoints() == 2);
+        // 第 3 个放不下 → 必须退掉最老的 k1，而不是拒绝或丢弃
+        CHECK(store->CommitCheckpoint(k3, identity, {large}, descriptor('3'), &sequence, error));
+        CHECK(store->LiveCheckpoints() == 2);
+        const auto rows = store->Checkpoints();
+        bool hasK1 = false, hasK2 = false, hasK3 = false;
+        for (const auto &row : rows) {
+            hasK1 = hasK1 || row.key == k1;
+            hasK2 = hasK2 || row.key == k2;
+            hasK3 = hasK3 || row.key == k3;
+        }
+        CHECK(!hasK1);            // 最老的先退
+        CHECK(hasK2 && hasK3);
+        std::vector<std::string> objects;
+        std::string identityOut;
+        CHECK(!store->Load(k1, identityOut, objects, error));
+        CHECK(store->Load(k3, identityOut, objects, error));
+    }
+}
+
 int main() {
     const fs::path tmp = TempRoot();
     std::cout << "v4 store test root: " << tmp << "\n";
@@ -285,6 +356,7 @@ int main() {
         corruptLogFailsClosed(tmp / "corrupt");
         quotaEvictionAndCompaction(tmp / "quota");
         v4CacheInterface(tmp / "cache-v4");
+        batchingAndFifo(tmp / "batch-fifo");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;
