@@ -3135,6 +3135,25 @@ class model:
             raise RuntimeError(error.decode("utf-8", errors="replace"))
         self._refresh_context_config()
 
+    def wait_persistent_prefix_cache(self, timeout=30.0):
+        wait = getattr(fastllm_lib, "wait_persistent_prefix_cache", None)
+        if wait is None:
+            raise RuntimeError("Loaded native library lacks persistent-cache drain support")
+        milliseconds = int(float(timeout) * 1000)
+        if milliseconds < 0 or milliseconds > 2147483647:
+            raise ValueError("persistent-cache timeout must fit a nonnegative int32 millisecond count")
+        wait.argtypes = [ctypes.c_int, ctypes.c_int]
+        wait.restype = ctypes.c_bool
+        return bool(wait(self.model, milliseconds))
+
+    def persistent_prefix_cache_statistics(self):
+        get_stats = getattr(fastllm_lib, "get_persistent_prefix_cache_statistics", None)
+        if get_stats is None:
+            raise RuntimeError("Loaded native library lacks persistent-cache statistics")
+        get_stats.argtypes = [ctypes.c_int]
+        get_stats.restype = ctypes.c_char_p
+        return json.loads(get_stats(self.model).decode("utf-8"))
+
     def set_moe_experts(self, experts: int):
         fastllm_lib.set_moe_experts(self.model, experts)
     

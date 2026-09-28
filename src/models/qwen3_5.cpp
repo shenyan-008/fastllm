@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <thread>
 #include <exception>
+#include <future>
 #include <initializer_list>
 #include <fstream>
 #include <limits>

@@ -1195,6 +1195,7 @@ struct DiskPrefixCache::WriteSession::State {
     std::set<std::string> pendingHashes;
     Refs verified,pinsToPublish;
     explicit State(std::shared_ptr<Impl> owner_):owner(std::move(owner_)) {}
+    Json::object StoreHashedChunk(std::vector<char> payload,const std::string &hash);
     void Flush();
     void EnsureBudget(uint64_t required);
     ~State() {
@@ -1322,6 +1323,80 @@ DiskPrefixCache::ReadSession DiskPrefixCache::BeginRead() const {
     Check(impl->healthy,"cache_needs_recovery");
     return ReadSession(std::make_unique<ReadSession::State>(impl));
 }
+Json::object DiskPrefixCache::WriteSession::State::StoreHashedChunk(std::vector<char> payload,
+        const std::string &hash) {
+    const auto capacity=owner->fileLimit-ContainerHeaderBytes-RecordHeaderBytes-Alignment-80;
+    const size_t count=payload.size();
+    Check(count>0 && count<=std::min<uint64_t>(ChunkBytes,capacity) && IsDigest(hash),"cache_chunk_bound");
+    if (pending.size()>=512 || pendingBytes+count+72*(pending.size()+1)+8>
+        std::min<uint64_t>(PendingBytes,capacity)) Flush();
+    g_storeProfiler.chunks.fetch_add(1,std::memory_order_relaxed);
+    g_storeProfiler.storeDigestCalls.fetch_add(1,std::memory_order_relaxed);
+    g_storeProfiler.storeDigestBytes.fetch_add(count,std::memory_order_relaxed);
+    bool exists=verified.count(hash)!=0;
+    if (!exists) {
+        const auto tDb=std::chrono::steady_clock::now();
+        Database db(owner->dbPath); ObjectLocation location;
+        g_storeProfiler.dbOpens.fetch_add(1,std::memory_order_relaxed);
+        g_storeProfiler.findCalls.fetch_add(1,std::memory_order_relaxed);
+        if (owner->FindObject(db,hash,location) && location.bytes==count) {
+            try {
+                g_storeProfiler.readbacks.fetch_add(1,std::memory_order_relaxed);
+                g_storeProfiler.readbackBytes.fetch_add(count,std::memory_order_relaxed);
+                owner->ReadObject(db,hash,count); exists=true;
+            }
+            catch (const std::exception &) { exists=false; }
+        }
+        g_storeProfiler.dbNs.fetch_add(ProfNs(tDb,std::chrono::steady_clock::now()),std::memory_order_relaxed);
+    }
+    if (exists) g_storeProfiler.findHits.fetch_add(1,std::memory_order_relaxed);
+    if (!exists && !pendingHashes.count(hash)) {
+        pendingHashes.insert(hash); pendingBytes+=count;
+        pending.push_back({hash,std::move(payload)});
+    }
+    if (!verified.count(hash)) pinsToPublish[hash]=count;
+    verified[hash]=count;
+    return Json::object{{"sha256",hash},{"bytes",double(count)}};
+}
+
+Json::object DiskPrefixCache::WriteSession::StoreBytesHashed(std::vector<char> payload,
+        const std::string &hash) {
+    Check(state && state->owner->healthy,"closed_write_session");
+    if (StrictVerifyEnabled())
+        Check(Digest(payload.data(),payload.size())==hash,"cache_prehashed_object");
+    return state->StoreHashedChunk(std::move(payload),hash);
+}
+
+Json::array DiskPrefixCache::WriteSession::StoreBytesHashedBatch(size_t bytes,
+        const std::function<void(size_t,char *,size_t)> &read) {
+    Check(state && state->owner->healthy,"closed_write_session");
+    const auto capacity=state->owner->fileLimit-ContainerHeaderBytes-RecordHeaderBytes-Alignment-80;
+    const size_t chunkLimit=static_cast<size_t>(std::min<uint64_t>(ChunkBytes,capacity));
+    Json::array chunks;
+    for (size_t offset=0;offset<bytes;) {
+        struct Pending { size_t bytes = 0; std::vector<char> payload; };
+        std::vector<Pending> pending;
+        pending.reserve(4);
+        while (offset<bytes && pending.size()<4) {
+            const size_t count=std::min(chunkLimit,bytes-offset);
+            Pending item; item.bytes=count; item.payload.resize(count);
+            read(offset,item.payload.data(),count); offset+=count;
+            pending.emplace_back(std::move(item));
+        }
+        std::vector<std::future<std::string>> hashes;
+        hashes.reserve(pending.size());
+        for (auto &item : pending) {
+            auto *itemPtr=&item;
+            hashes.emplace_back(std::async(std::launch::async,[itemPtr] {
+                return DiskPrefixCache::Digest(itemPtr->payload.data(),itemPtr->payload.size());
+            }));
+        }
+        for (size_t i=0;i<pending.size();++i)
+            chunks.emplace_back(state->StoreHashedChunk(std::move(pending[i].payload),hashes[i].get()));
+    }
+    return chunks;
+}
+
 Json::array DiskPrefixCache::WriteSession::StoreBytes(size_t bytes,
         const std::function<void(size_t,char *,size_t)> &read,const Json &previous) {
     Check(state && state->owner->healthy,"closed_write_session"); (void)previous;
@@ -1330,8 +1405,6 @@ Json::array DiskPrefixCache::WriteSession::StoreBytes(size_t bytes,
     Json::array chunks;
     for (size_t offset=0;offset<bytes;) {
         const size_t count=std::min(chunkLimit,bytes-offset);
-        if (state->pending.size()>=512 || state->pendingBytes+count+72*(state->pending.size()+1)+8>
-            std::min<uint64_t>(PendingBytes,capacity)) state->Flush();
         const auto tAlloc=std::chrono::steady_clock::now();
         std::vector<char> payload(count);
         const auto tCopy=std::chrono::steady_clock::now();
@@ -1339,37 +1412,11 @@ Json::array DiskPrefixCache::WriteSession::StoreBytes(size_t bytes,
         const auto tHash=std::chrono::steady_clock::now();
         const std::string hash=Digest(payload.data(),payload.size());
         const auto tHashEnd=std::chrono::steady_clock::now();
-        g_storeProfiler.chunks.fetch_add(1,std::memory_order_relaxed);
-        g_storeProfiler.storeDigestCalls.fetch_add(1,std::memory_order_relaxed);
-        g_storeProfiler.storeDigestBytes.fetch_add(count,std::memory_order_relaxed);
         g_storeProfiler.allocNs.fetch_add(ProfNs(tAlloc,tCopy),std::memory_order_relaxed);
         g_storeProfiler.copyNs.fetch_add(ProfNs(tCopy,tHash),std::memory_order_relaxed);
         g_storeProfiler.hashNs.fetch_add(ProfNs(tHash,tHashEnd),std::memory_order_relaxed);
-        bool exists=state->verified.count(hash)!=0;
-        if (!exists) {
-            const auto tDb=std::chrono::steady_clock::now();
-            Database db(state->owner->dbPath); ObjectLocation location;
-            g_storeProfiler.dbOpens.fetch_add(1,std::memory_order_relaxed);
-            g_storeProfiler.findCalls.fetch_add(1,std::memory_order_relaxed);
-            if (state->owner->FindObject(db,hash,location) && location.bytes==count) {
-                try {
-                    g_storeProfiler.readbacks.fetch_add(1,std::memory_order_relaxed);
-                    g_storeProfiler.readbackBytes.fetch_add(count,std::memory_order_relaxed);
-                    state->owner->ReadObject(db,hash,count); exists=true;
-                }
-                catch (const std::exception &) { exists=false; }
-            }
-            g_storeProfiler.dbNs.fetch_add(ProfNs(tDb,std::chrono::steady_clock::now()),std::memory_order_relaxed);
-        }
-        if (exists) g_storeProfiler.findHits.fetch_add(1,std::memory_order_relaxed);
-        if (!exists && !state->pendingHashes.count(hash)) {
-            state->pendingHashes.insert(hash); state->pendingBytes+=count;
-            state->pending.push_back({hash,std::move(payload)});
-        }
-        if (!state->verified.count(hash)) state->pinsToPublish[hash]=count;
-        state->verified[hash]=count;
         const auto tJson=std::chrono::steady_clock::now();
-        chunks.emplace_back(Json::object{{"sha256",hash},{"bytes",double(count)}}); offset+=count;
+        chunks.emplace_back(state->StoreHashedChunk(std::move(payload),hash)); offset+=count;
         g_storeProfiler.jsonNs.fetch_add(ProfNs(tJson,std::chrono::steady_clock::now()),std::memory_order_relaxed);
     }
     return chunks;

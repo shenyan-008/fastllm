@@ -42,6 +42,9 @@ class Qwen35PersistentCache {
         int issued = 0;
         uint64_t reservation = 0;
         std::atomic<bool> failed{false};
+        // Jobs from one request share this state and must commit in order;
+        // different requests may be exported by different workers.
+        std::mutex exportMutex;
         std::string identity, family, provenance;
         Json source;
     };
@@ -71,6 +74,12 @@ class Qwen35PersistentCache {
         std::shared_ptr<ExportState> state;
         std::vector<std::shared_ptr<Pages>> pages;
         std::shared_ptr<Qwen35LinearPrefixSnapshot> snapshot;
+        struct DedupEntry {
+            Json value;
+            bool done = false;
+            bool failed = false;
+        };
+        std::shared_ptr<DedupEntry> dedup;
         std::string prefix, key;
         int length = 0;
         size_t stateBytes = 0;
@@ -88,8 +97,11 @@ class Qwen35PersistentCache {
     mutable std::mutex mutex;
     std::condition_variable changed;
     std::deque<Job> queue;
-    std::thread worker;
-    bool stopping = false, working = false;
+    std::vector<std::thread> workers;
+    std::set<ExportState *> activeStates;
+    std::map<std::string, std::shared_ptr<Job::DedupEntry>> dedup;
+    bool stopping = false;
+    int working = 0;
     size_t queuedStateBytes = 0;
     int checkpointJobs = 0;
     std::map<int, size_t> pinnedGpuBytes;
@@ -335,10 +347,20 @@ class Qwen35PersistentCache {
                     auto pool = ref.second;
                     gpuBudget[ref.first] += (size_t)pool->maxPages*pool->pageLen*pool->dims[2]*pool->dims[3]*pool->unitSize;
                 }
-        for (auto &budget : gpuBudget) budget.second = std::min(size_t(256)<<20,budget.second/10);
+        // Keep at least the historical 256 MiB guard, but do not cap larger
+        // devices at 256 MiB.  A single 2048-token snapshot can require
+        // ~180 MiB per rank; the old min(total/10, 256 MiB) rule therefore
+        // rejected a second concurrent request before it reached SSD I/O.
+        for (auto &budget : gpuBudget) {
+            const size_t total = budget.second;
+            budget.second = std::max(size_t(256)<<20,total/10);
+            printf("[Prefix SSD] GPU pin budget: device=%d total_bytes=%zu limit_bytes=%zu policy=10pct_min256.\n",
+                   budget.first,total,budget.second);
+        }
+        fflush(stdout);
     }
     bool Ensure() {
-        if (worker.joinable()) return true;
+        if (!workers.empty()) return true;
         try {
             Check(Dtype(model->kvCacheDataType) != "unsupported","ssd_unsupported_kv_encoding");
             family = baseFamily;
@@ -392,7 +414,11 @@ class Qwen35PersistentCache {
                 nativeReadMsPerToken = cost["native_read"].number_value();
                 convertedReadMsPerToken = cost["converted_read"].number_value();
             }
-            worker = std::thread([this] { Work(); });
+            // Two workers are useful only across independent requests. The
+            // per-ExportState mutex below keeps one request's checkpoints
+            // ordered while allowing concurrent requests to drain together.
+            workers.emplace_back([this] { Work(); });
+            workers.emplace_back([this] { Work(); });
             return true;
         } catch (const std::exception &e) {
             std::fprintf(stderr,"[Prefix SSD] unavailable: %s.\n", e.what());
@@ -648,12 +674,12 @@ public:
     void Stop() {
         { std::lock_guard<std::mutex> lock(mutex); exports.clear(); stopping = true; }
         changed.notify_all();
-        if (worker.joinable()) worker.join();
+        for (auto &worker : workers) if (worker.joinable()) worker.join();
         SaveCost();
     }
     bool Wait(int timeoutMs) {
         std::unique_lock<std::mutex> lock(mutex);
-        bool complete = changed.wait_for(lock,std::chrono::milliseconds(std::max(0,timeoutMs)),[&] { return queue.empty() && !working; });
+        bool complete = changed.wait_for(lock,std::chrono::milliseconds(std::max(0,timeoutMs)),[&] { return queue.empty() && working == 0; });
         lock.unlock(); SaveCost(); return complete;
     }
     std::string Stats() const {
@@ -812,14 +838,64 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
     const int previousDevice = FastllmCudaGetDevice();
     struct RestoreDevice { int previous; ~RestoreDevice() { FastllmCudaSetDevice(previous); } } restore{previousDevice};
     try {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (stopping || queue.size() >= 16 || (checkpoint &&
-            (checkpointJobs >= CheckpointJobsLimit() || job.stateBytes > HostLimit() - queuedStateBytes))) {
+        std::unique_lock<std::mutex> lock(mutex);
+        auto cancelDedup = [&] {
+            if (!job.dedup) return;
+            auto it = dedup.find(job.key);
+            if (it != dedup.end() && it->second == job.dedup) {
+                it->second->failed = true;
+                dedup.erase(it);
+                changed.notify_all();
+            }
+            job.dedup.reset();
+        };
+        for (;;) {
+            if (stopping) {
+                ++skipped;
+                std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=stopping.\n",length);
+                return;
+            }
+            if (checkpoint && job.stateBytes > HostLimit()) {
+                ++skipped;
+                std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=host_budget state_bytes=%zu host_limit=%zu.\n",
+                             length,job.stateBytes,HostLimit());
+                return;
+            }
+            const bool capacity = queue.size() < 16 && (!checkpoint ||
+                (checkpointJobs < CheckpointJobsLimit() &&
+                 job.stateBytes <= HostLimit() - queuedStateBytes));
+            if (capacity) break;
+            std::fprintf(stderr,"[Prefix SSD] backpressure: tokens=%d queued_jobs=%zu checkpoint_jobs=%d queued_state_bytes=%zu.\n",
+                         length,queue.size(),checkpointJobs,queuedStateBytes);
+            changed.wait(lock);
+        }
+        if (checkpoint) {
+            auto found = dedup.find(job.key);
+            while (found != dedup.end()) {
+                auto entry = found->second;
+                while (!entry->done && !entry->failed && !stopping) changed.wait(lock);
+                if (stopping) {
+                    ++skipped;
+                    std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=stopping.\n",length);
+                    return;
+                }
+                if (entry->done) {
+                    Check(entry->value["kv"].is_array(),"ssd_dedup_state");
+                    state->kv = entry->value["kv"].array_items();
+                    state->writer.reset(); state->inherited.reset(); state->issued = length;
+                    std::printf("[Prefix SSD] dedup_hit: tokens=%d key=%s.\n",length,job.key.c_str());
+                    return;
+                }
+                dedup.erase(found);
+                found = dedup.find(job.key);
+            }
+            job.dedup = std::make_shared<Job::DedupEntry>();
+            dedup[job.key] = job.dedup;
+        }
+        if (stopping) {
+            cancelDedup();
             ++skipped;
-            const char *reason = stopping ? "stopping" : queue.size() >= 16 ? "queue_limit" :
-                checkpointJobs >= CheckpointJobsLimit() ? "checkpoint_queue_limit" : "host_budget";
-            std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=%s queued_jobs=%zu queue_limit=16 checkpoint_jobs=%d checkpoint_limit=%d state_bytes=%zu queued_state_bytes=%zu host_limit=%zu.\n",
-                         length,reason,queue.size(),checkpointJobs,CheckpointJobsLimit(),job.stateBytes,queuedStateBytes,HostLimit());
+            std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=stopping.\n",length);
             return;
         }
         for (int layer = 0; layer < model->block_cnt; ++layer) {
@@ -849,6 +925,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                     need[ref.first] += ids.size() * lease->pageBytes;
                     size_t budget = gpuBudget[ref.first];
                     if (need[ref.first] + pinnedGpuBytes[ref.first] > budget) {
+                        cancelDedup();
                         ++skipped;
                         std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=gpu_pin_budget device=%d required_bytes=%zu pinned_bytes=%zu gpu_limit=%zu.\n",
                                      length,ref.first,need[ref.first],pinnedGpuBytes[ref.first],budget);
@@ -884,6 +961,13 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                job.stateBytes / 1048576.0); fflush(stdout);
         queue.push_back(std::move(job)); changed.notify_one();
     } catch (const std::exception &e) {
+        if (job.dedup) {
+            std::lock_guard<std::mutex> lock(mutex);
+            auto it = dedup.find(job.key);
+            if (it != dedup.end() && it->second == job.dedup) {
+                it->second->failed = true; dedup.erase(it); changed.notify_all();
+            }
+        }
         ++skipped; std::fprintf(stderr,"[Prefix SSD] capture skipped: %s.\n",e.what());
     }
     FastllmCudaSetDevice(previousDevice);
@@ -900,6 +984,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
         writes += writer.WrittenBytes(); return;
     }
     auto &state = *job.state;
+    std::unique_lock<std::mutex> stateLock(state.exportMutex);
     if (state.failed) return;
     // [export-profile] 写盘 5 段计时：定位单线程 worker 的 CPU 热点
     double exD2h=0, exStore=0, exLinear=0, exSpec=0, exCommit=0;
@@ -922,6 +1007,34 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
         // Stable token ranges independent of the producer's GPU page size and
         // TP rank width. A large GPU page may span several durable bundles.
         const int totalTokens = first.ids.size()*first.pool->pageLen;
+        struct PendingBundle {
+            size_t bytes = 0;
+            Json::array segments;
+            std::vector<char> payload;
+        };
+        std::vector<PendingBundle> pendingBundles;
+        pendingBundles.reserve(4);
+        auto flushBundles = [&] {
+            if (pendingBundles.empty()) return;
+            const auto storeStart = exNow();
+            std::vector<std::future<std::string>> hashes;
+            hashes.reserve(pendingBundles.size());
+            for (auto &bundle : pendingBundles) {
+                auto *bundlePtr = &bundle;
+                hashes.emplace_back(std::async(std::launch::async,[bundlePtr] {
+                    return DiskPrefixCache::Digest(bundlePtr->payload.data(),bundlePtr->payload.size());
+                }));
+            }
+            for (size_t i = 0; i < pendingBundles.size(); ++i) {
+                const std::string hash = hashes[i].get();
+                Json::array chunks;
+                chunks.emplace_back(writer.StoreBytesHashed(std::move(pendingBundles[i].payload),hash));
+                state.kv.emplace_back(Json::object{{"bytes",(double)pendingBundles[i].bytes},
+                    {"segments",pendingBundles[i].segments},{"chunks",chunks}});
+            }
+            exStore += exMs(storeStart, exNow());
+            pendingBundles.clear();
+        };
         try {
             for (int token = 0; token < totalTokens; token += 128) {
                 const auto d2hStart = exNow();
@@ -965,11 +1078,15 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                     std::lock_guard<std::mutex> lock(mutex);
                     pinnedGpuBytes[lease->rank] -= copied.size()*lease->pageBytes;
                 }
-                const auto storeStart = exNow();
-                auto chunks = writer.StoreBytes(bytes,[&](size_t offset,char *out,size_t n){memcpy(out,(char*)buffer+offset,n);});
-                exStore += exMs(storeStart, exNow());
-                state.kv.emplace_back(Json::object{{"bytes",(double)bytes},{"segments",segments},{"chunks",chunks}});
+                const auto packStart = exNow();
+                PendingBundle bundle;
+                bundle.bytes = bytes; bundle.segments = std::move(segments);
+                bundle.payload.resize(bytes); memcpy(bundle.payload.data(),buffer,bytes);
+                exStore += exMs(packStart, exNow());
+                pendingBundles.emplace_back(std::move(bundle));
+                if (pendingBundles.size() == 4) flushBundles();
             }
+            flushBundles();
         } catch (...) {
             // Queued D2H still owns the pages and staging buffer on failure.
             FastllmCudaStreamSynchronize(copyStream);
@@ -988,7 +1105,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                 {"first",SaveLinear(packed,entry.first)},{"second",SaveLinear(packed,entry.second)}});
         }
         const size_t linearBytes = packed.size();
-        auto linearChunks = writer.StoreBytes(linearBytes,[&](size_t offset,char *out,size_t count) {
+        auto linearChunks = writer.StoreBytesHashedBatch(linearBytes,[&](size_t offset,char *out,size_t count) {
             memcpy(out,packed.data()+offset,count);
         });
         std::vector<char>().swap(packed);
@@ -999,22 +1116,32 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
         const size_t speculativeBytes = speculativePacked.size();
         Json::array speculativeChunks;
         if (speculativeBytes > 0) {
-            speculativeChunks = writer.StoreBytes(speculativeBytes,
+            speculativeChunks = writer.StoreBytesHashedBatch(speculativeBytes,
                 [&](size_t offset,char *out,size_t count) {
                     memcpy(out,speculativePacked.data()+offset,count);
                 });
         }
         exSpec += exMs(specStart, exNow());
         const auto commitStart = exNow();
-        const bool published = writer.Commit(job.key,Json::object{{"kind","prefix"},{"length",job.length},
+        const Json value = Json::object{{"kind","prefix"},{"length",job.length},
             {"family_identity",family},{"kv_dtype",Dtype(model->kvCacheDataType)},
             {"provenance",state.provenance},{"source",state.source},{"prefix",job.prefix},{"layout",RuntimeLayout()},
             {"kv",state.kv},{"linear",linear},{"linear_bytes",(double)linearBytes},
             {"linear_chunks",linearChunks},{"speculative",speculative},
             {"speculative_bytes",(double)speculativeBytes},
-            {"speculative_chunks",speculativeChunks}},true);
+            {"speculative_chunks",speculativeChunks}};
+        const bool published = writer.Commit(job.key,value,true);
         exCommit += exMs(commitStart, exNow());
         if (published) ++committed;
+        if (job.dedup) {
+            std::lock_guard<std::mutex> lock(mutex);
+            auto it = dedup.find(job.key);
+            if (it != dedup.end() && it->second == job.dedup) {
+                it->second->value = value;
+                it->second->done = true;
+                changed.notify_all();
+            }
+        }
         printf("[Prefix SSD] %s: tokens=%d key=%s.\n",published ? "committed" : "already_present",job.length,job.key.c_str());
         printf("[Prefix SSD] export-profile: tokens=%d d2h_ms=%.1f store_ms=%.1f linear_ms=%.1f spec_ms=%.1f commit_ms=%.1f total_ms=%.1f.\n",
                job.length,exD2h,exStore,exLinear,exSpec,exCommit,
@@ -1049,9 +1176,21 @@ void Qwen35PersistentCache::Work() {
         Job job;
         {
             std::unique_lock<std::mutex> lock(mutex);
-            changed.wait(lock,[&] { return stopping || !queue.empty(); });
+            changed.wait(lock,[&] {
+                if (queue.empty()) return stopping;
+                for (const auto &candidate : queue)
+                    if (!candidate.state || !activeStates.count(candidate.state.get())) return true;
+                return false;
+            });
             if (queue.empty() && stopping) break;
-            job = std::move(queue.front()); queue.pop_front(); working = true;
+            auto ready = queue.end();
+            for (auto it = queue.begin(); it != queue.end(); ++it) {
+                if (!it->state || !activeStates.count(it->state.get())) { ready = it; break; }
+            }
+            if (ready == queue.end()) continue;
+            job = std::move(*ready); queue.erase(ready);
+            if (job.state) activeStates.insert(job.state.get());
+            ++working;
         }
         try { Check(buffer != nullptr,"ssd_pinned_allocation"); Export(job,buffer,nullptr); }
         catch (const std::exception &e) {
@@ -1065,11 +1204,19 @@ void Qwen35PersistentCache::Work() {
         }
         {
             std::lock_guard<std::mutex> lock(mutex);
+            if (job.dedup) {
+                auto it = dedup.find(job.key);
+                if (it != dedup.end() && it->second == job.dedup && !it->second->done) {
+                    it->second->failed = true;
+                    dedup.erase(it);
+                }
+            }
+            if (job.state) activeStates.erase(job.state.get());
             for (auto &lease : job.pages)
                 pinnedGpuBytes[lease->rank] -= std::count_if(lease->ids.begin(),lease->ids.end(),[](int id){return id>=0;})*lease->pageBytes;
             queuedStateBytes -= job.stateBytes; checkpointJobs -= job.snapshot != nullptr;
             // Destroy leases before Wait() can report the queue drained.
-            job = Job(); working = false;
+            job = Job(); --working;
         }
         changed.notify_all();
     }

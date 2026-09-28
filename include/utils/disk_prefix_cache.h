@@ -50,6 +50,14 @@ public:
         Json::array StoreBytes(size_t bytes,
             const std::function<void(size_t, char *, size_t)> &read,
             const Json &previous = Json());
+        // Stores one already hashed chunk. The caller owns the hash computation;
+        // this is used by the model-side bounded hash pipeline and keeps the
+        // on-disk object and record semantics identical to StoreBytes().
+        Json::object StoreBytesHashed(std::vector<char> payload, const std::string &hash);
+        // Hashes up to four independent chunks concurrently, then consumes
+        // them in order through the same writer state as StoreBytes().
+        Json::array StoreBytesHashedBatch(size_t bytes,
+            const std::function<void(size_t, char *, size_t)> &read);
         // State supplies kind, length, family_identity, kv_dtype, provenance.
         // All nested {sha256,bytes} references join the complete commit,
         // including shared KV objects stored by earlier sessions.
