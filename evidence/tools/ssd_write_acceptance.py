@@ -37,7 +37,7 @@ def log_text(path):
 
 def inspect_log(text):
     enqueued = re.findall(r'enqueue: tokens=(\d+) checkpoint=yes', text)
-    commits = re.findall(r'\[Prefix SSD\] committed: tokens=(\d+) key=([a-f0-9]+)', text)
+    commits = re.findall(r'\[Prefix SSD\] (?:committed|commit-submitted): tokens=(\d+) key=([a-f0-9]+)', text)
     skipped = re.findall(r'\[Prefix SSD\] write_skipped: ([^\n]+)', text)
     return {
         'enqueued': len(enqueued),
@@ -211,6 +211,7 @@ def main():
             server = subprocess.Popen(cmd, cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT)
         (rd / 'server.pid').write_text(str(server.pid) + '\n')
         print(f'{args.tag} round={round_id} server_pid={server.pid} starting', flush=True)
+        samplers = []
         try:
             deadline = time.monotonic() + 240
             while 'Uvicorn running on' not in log_text(logfile):
