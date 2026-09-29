@@ -498,6 +498,43 @@ static void storeVerifiedUsesHashPool(const fs::path &root) {
     pool->Stop();
 }
 
+// §① metadata_encode：紧凑输出必须与"dump() 再去掉字符串外空白"逐字节一致。
+// 一旦有任何字节差异，state 文本摘要就会变，检查点指纹随之变化 —— 这里逐例钉死。
+static std::string StripWhitespaceOutsideStrings(const std::string &text) {
+    std::string out = text;
+    size_t output = 0;
+    bool quoted = false, escaped = false;
+    for (const char c : out) {
+        if (quoted || (c != ' ' && c != '\t' && c != '\r' && c != '\n')) out[output++] = c;
+        if (escaped) escaped = false;
+        else if (quoted && c == '\\') escaped = true;
+        else if (c == '"') quoted = !quoted;
+    }
+    out.resize(output);
+    return out;
+}
+
+static void compactJsonMatchesStrip(const fs::path &root) {
+    (void)root;
+    using Json = DiskPrefixCache::Json;
+    std::vector<Json> cases;
+    cases.push_back(Json::object{});
+    cases.push_back(Json::array{});
+    cases.push_back(Json::object{{"empty", Json::object{}}, {"list", Json::array{}},
+                                 {"nested", Json::object{{"a", Json::array{1, 2, 3}}}}});
+    cases.push_back(Json::object{{"text", "带 空格 和 \"引号\" 与 \\反斜杠"},
+                                 {"tab", "a\tb\nc"}, {"unicode", "中文·emoji✓"}});
+    cases.push_back(Json::object{{"nums", Json::array{0, -1, 3.5, 1e9}},
+                                 {"bools", Json::array{true, false}},
+                                 {"null", Json(nullptr)}});
+    cases.push_back(Json::object{{"layerName", 1}, {"layerType", 2}, {"input", 3},
+                                 {"output", 4}, {"zzz", 5}, {"aaa", 6}});
+    for (const auto &value : cases) {
+        const std::string pretty = StripWhitespaceOutsideStrings(value.dump());
+        const std::string compact = value.dump_compact();
+        CHECK(pretty == compact);
+    }
+}
 // §22.4.4 乙案（写侧复核默认关闭）：必须实测证明"关掉写前复核后，数据仍安全准确"。
 // 三道底线：①默认关闭时确实没有重算（计数为 0）；②开关打开时确实重算（计数>0）；
 // ③盘上 payload 被破坏后，读回必须 fail closed（v4_object_checksum），绝不返回坏字节。
@@ -1015,6 +1052,7 @@ int main() {
         journalTimingCounters(tmp / "journal-timing");
         profileDiagnostics(tmp / "profile");
         strictVerifyOffStillSafe(tmp / "strict-verify");
+        compactJsonMatchesStrip(tmp / "compact-json");
         storeVerifiedUsesHashPool(tmp / "store-verified");
         rebuildRejectsCorruptPayload(tmp / "rebuild-corrupt");
         v4RejectsInvalidState(tmp / "v4-state");

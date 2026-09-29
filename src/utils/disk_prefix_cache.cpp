@@ -98,16 +98,9 @@ void Check(bool condition, const char *message) {
 // whitespace alone can exhaust the metadata bound. Keep the same JSON values,
 // escaping and numerical representation; existing records remain readable.
 std::string MetadataText(const Json &value) {
-    std::string text=value.dump();
-    size_t output=0;
-    bool quoted=false,escaped=false;
-    for (const char c:text) {
-        if (quoted || (c!=' ' && c!='\t' && c!='\r' && c!='\n')) text[output++]=c;
-        if (escaped) escaped=false;
-        else if (quoted && c=='\\') escaped=true;
-        else if (c=='"') quoted=!quoted;
-    }
-    text.resize(output);
+    // 直接用紧凑输出：与旧的 dump()+去空白**逐字节一致**（由 JSON 单测逐例核对），
+    // 省掉"先生成带缩进的整段文本、再整段扫一遍去空白"的第二遍。
+    std::string text=value.dump_compact();
     Check(text.size()<=MaxMetadataBytes,"manifest_too_large");
     return text;
 }
