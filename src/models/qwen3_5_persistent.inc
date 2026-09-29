@@ -290,7 +290,7 @@ class Qwen35PersistentCache {
                   "ssd_dflash_snapshot_missing");
             Json::array layers;
             int windowTokens = -1;
-            for (const auto &pair : snapshot.dflashKeyValues) {
+            for (const auto &pair : snapshot.dflashKeyValues) {   // 形状检查保持串行、先做完
                 Check(pair.first.dims == pair.second.dims && pair.first.dims.size() == 3 &&
                           pair.first.dataType == DataType::FLOAT16 &&
                           pair.first.dims[0] == model->dflashKvHeads &&
@@ -299,9 +299,21 @@ class Qwen35PersistentCache {
                       "ssd_dflash_snapshot_shape");
                 if (windowTokens < 0) windowTokens = pair.first.dims[1];
                 Check(windowTokens == pair.first.dims[1], "ssd_dflash_snapshot_window");
-                layers.emplace_back(Json::object{{"key", SaveSpeculativeTensor(packed, pair.first)},
-                    {"value", SaveSpeculativeTensor(packed, pair.second)}});
             }
+            std::vector<PackPiece> pieces(snapshot.dflashKeyValues.size());
+            ParallelPieces(pieces, [&](size_t index, PackPiece &piece) {
+                const auto &pair = snapshot.dflashKeyValues[index];
+                Json key = SaveSpeculativeTensor(piece.buffer, pair.first);
+                Json value = SaveSpeculativeTensor(piece.buffer, pair.second);
+                piece.descriptor = Json::object{{"key", key}, {"value", value}};
+            }, PackWorkers());
+            for (const auto &piece : pieces) {
+                const size_t base = packed.size();
+                packed.insert(packed.end(), piece.buffer.begin(), piece.buffer.end());
+                layers.emplace_back(Json::object{{"key", ShiftedOffset(piece.descriptor["key"], base)},
+                                                 {"value", ShiftedOffset(piece.descriptor["value"], base)}});
+            }
+            Check(packed.size() <= HostLimit(), "ssd_speculative_pack_budget");
             return Json::object{{"version", 1}, {"kind", "dflash2"},
                 {"tokens", snapshot.dflashTokens}, {"layers", layers},
                 {"kv_heads", model->dflashKvHeads}, {"head_dim", model->dflashHeadDim},
@@ -568,6 +580,43 @@ class Qwen35PersistentCache {
     // Reuse MultiCUDA's global-range mapping, but copy CPU snapshots rather
     // than device allocations. The durable form never contains rank ordinals,
     // expansion capacity, or a device-dependent transposed recurrent matrix.
+    // §打包并行：每个 piece 往**自己的** buffer 里写并返回描述符（offset 相对自身），
+    // 然后按原顺序拼接、把 offset 平移到最终 buffer —— 字节布局与串行完全一致。
+    struct PackPiece { std::vector<char> buffer; Json descriptor; };
+    static int PackWorkers() {
+        const char *value = std::getenv("FASTLLM_PREFIX_CACHE_PACK_WORKERS");
+        if (value == nullptr || value[0] == 0) return 4;
+        const int parsed = std::atoi(value);
+        return parsed <= 0 ? 1 : (parsed > 16 ? 16 : parsed);
+    }
+    template <typename Fn>
+    static void ParallelPieces(std::vector<PackPiece> &pieces, Fn &&fn, int workers) {
+        const size_t total = pieces.size();
+        if (workers <= 1 || total < 2) {
+            for (size_t i = 0; i < total; ++i) fn(i, pieces[i]);
+            return;
+        }
+        const size_t count = std::min<size_t>(size_t(workers), total);
+        std::vector<std::thread> pool;
+        std::vector<std::exception_ptr> failures(count);
+        for (size_t worker = 0; worker < count; ++worker) {
+            pool.emplace_back([&, worker] {
+                const size_t begin = total * worker / count, end = total * (worker + 1) / count;
+                try { for (size_t i = begin; i < end; ++i) fn(i, pieces[i]); }
+                catch (...) { failures[worker] = std::current_exception(); }
+            });
+        }
+        for (auto &thread : pool) if (thread.joinable()) thread.join();
+        for (auto &failure : failures) if (failure) std::rethrow_exception(failure);
+    }
+    // 描述符是扁平的 {dims,dtype,offset,bytes}：只平移 offset，其他字段原样保留。
+    static Json ShiftedOffset(const Json &descriptor, size_t base) {
+        std::map<std::string, Json> fields;
+        for (const auto &entry : descriptor.object_items()) fields[entry.first] = entry.second;
+        fields["offset"] = Json(double(base) + descriptor["offset"].number_value());
+        return Json(fields);
+    }
+
     Json SaveLinear(std::vector<char> &packed, const Qwen35LinearPrefixSnapshotCache &cache) {
         Check(cache.valid && (!cache.multiDevice || !cache.locals.empty()),"ssd_linear_snapshot_missing");
         const auto dims = cache.multiDevice ? cache.tpGlobalDims : cache.single.dims;
@@ -1133,10 +1182,26 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
         const auto linearStart = exNow();
         Json::array linear;
         std::vector<char> packed;
-        for (int layer = 0; layer < (int)job.snapshot->layers.size(); ++layer) {
-            auto &entry = job.snapshot->layers[layer];
-            if (entry.linear) linear.emplace_back(Json::object{{"layer",layer},
-                {"first",SaveLinear(packed,entry.first)},{"second",SaveLinear(packed,entry.second)}});
+        {
+            const size_t layerCount = job.snapshot->layers.size();
+            std::vector<PackPiece> pieces(layerCount);
+            ParallelPieces(pieces, [&](size_t index, PackPiece &piece) {
+                auto &entry = job.snapshot->layers[index];
+                if (!entry.linear) return;
+                Json first = SaveLinear(piece.buffer, entry.first);
+                Json second = SaveLinear(piece.buffer, entry.second);
+                piece.descriptor = Json::object{{"layer", int(index)}, {"first", first}, {"second", second}};
+            }, PackWorkers());
+            for (const auto &piece : pieces) {
+                if (piece.descriptor.is_null()) continue;
+                const size_t base = packed.size();
+                packed.insert(packed.end(), piece.buffer.begin(), piece.buffer.end());
+                linear.emplace_back(Json::object{
+                    {"layer", piece.descriptor["layer"]},
+                    {"first", ShiftedOffset(piece.descriptor["first"], base)},
+                    {"second", ShiftedOffset(piece.descriptor["second"], base)}});
+            }
+            Check(packed.size() <= HostLimit(), "ssd_linear_pack_budget");
         }
         const size_t linearBytes = packed.size();
         auto linearChunks = StoreHashed(writer, linearBytes,[&](size_t offset,char *out,size_t count) {
