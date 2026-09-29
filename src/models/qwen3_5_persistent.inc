@@ -119,6 +119,8 @@ class Qwen35PersistentCache {
     double d2SubmitMs = 0, d2PumpMs = 0, d2TakeMs = 0;
     uint64_t d2TakeCount = 0;
     uint64_t d2Requests = 0;                           // D2-stream 用的请求号（worker 线程独占）
+    // S4：流水线**内部**峰值（在 Export 末尾采样只能看到"已排空"的 0，必须随流水推进取 max）
+    uint64_t d2PendingMax = 0, d2SlotsMax = 0, poolInflightMax = 0;
     // §④ 每个待拷贝分块的上下文（按 ticket.sequence 索引，保证交付顺序与提交顺序一致）。
     struct D2Chunk {
         int rank = 0;
@@ -1277,6 +1279,15 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                 d2Stream->PumpCopy();
                 exD2h += exMs(pumpStart, exNow());
                 d2PumpMs += exMs(pumpStart, exNow());
+                // S4：随流水推进取峰值（末尾采样只会看到 0）
+                {
+                    const uint64_t pending = d2Stream->Pending();
+                    const uint64_t slots = uint64_t(d2Stream->SlotsInUse());
+                    const uint64_t inflight = hashPool ? hashPool->InFlightBytes() : 0;
+                    if (pending > d2PendingMax) d2PendingMax = pending;
+                    if (slots > d2SlotsMax) d2SlotsMax = slots;
+                    if (inflight > poolInflightMax) poolInflightMax = inflight;
+                }
                 prefix_write::TicketId ticket;
                 prefix_write::HashedChunk hashed;
                 const auto takeStart = exNow();
@@ -1409,13 +1420,18 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
         {
             std::lock_guard<std::mutex> lock(mutex);
             const uint64_t credits = coordinator ? coordinator->HostCreditsInUse() : 0;
-            printf("[Prefix SSD] ssd-watermark: queued=%zu working=%d host_credits=%llu pool_inflight=%llu d2_pending=%llu d2_slots=%d host_limit=%llu.\n",
+            printf("[Prefix SSD] ssd-watermark: queued=%zu working=%d host_credits=%llu pool_inflight=%llu d2_pending=%llu d2_slots=%d host_limit=%llu pool_peak=%llu d2_pending_peak=%llu d2_slots_peak=%llu.\n",
                    queue.size(), (int)working, (unsigned long long)credits,
                    (unsigned long long)(hashPool ? hashPool->InFlightBytes() : 0),
                    (unsigned long long)(d2Stream ? d2Stream->Pending() : 0),
                    d2Stream ? d2Stream->SlotsInUse() : 0,
-                   (unsigned long long)HostLimit());
+                   (unsigned long long)HostLimit(),
+                   (unsigned long long)poolInflightMax,
+                   (unsigned long long)d2PendingMax,
+                   (unsigned long long)d2SlotsMax);
             fflush(stdout);
+            // 峰值按检查点重置：下一行报告的是"下一张检查点"的峰值
+            poolInflightMax = d2PendingMax = d2SlotsMax = 0;
         }
     }
     // [store-profile] 写盘路径子项计数：验证"同一批字节被 SHA256 算了 3 遍"
