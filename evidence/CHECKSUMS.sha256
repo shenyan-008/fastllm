@@ -1,6 +1,6 @@
 16b9d6019699e1c21ef41d4d23206c4753251057092e4ef5e875628017eeb964  INDEX.md
 a316d2ecc53f1c232b5af1f005039efdd88bf9a59e5c5d8c95f784fc1fa6fb5f  docs/AGENT_HANDOFF.md
-8c781c24428cbecd4dc5aa68bca4426f1a2a6f371b7a3c6f705d8b389eee4146  docs/EXPERIENCE.md
+2522f55eea796c13f01bf2cb094dcb2e4ce2332aa9fb629d32f4cb78a14b4f17  docs/EXPERIENCE.md
 1550780bcb51e9d5283b7811212d8e0e9650066a7a985888cdcc82b4a5c29102  docs/SSD_CACHE_REWRITE_PLAN.md
 916f82ce4f4c1ce56443f86a10f508a869faced973750b75df4d969663de814d  runs/ab-inline-r1/manifest.json
 4e7d85872c1ca58aa4a8a98413f9a38ce5dd27d07075e3d141a2bceb3066ff63  runs/ab-inline-r1/round-1/audit.log
@@ -302,6 +302,12 @@ d0ebbe86e40b2a71bae2cf4d47b188872263a6bc7f5baa19e05306b84a0388f0  runs/m6-move/r
 0cbe891efeb8b85700eb8d80c744256c1f9fe7097d5172359215014d27f4a136  runs/m6-move/round-1/result-32768-1.json
 892e7aa52055bbde667cab5e2443b1ca1aee60ff0c8ac7701d85df53aadd49a4  runs/m6-move/round-1/server.log
 fc597b2ebd85a3ae42d4a1756e760c1f437dd6490270536731fb000c4a700f6a  runs/m6-move/summary.json
+917cddb130196f8c0c86d7fa9408462ad2c08796ff861c173ff12c615f6a6a35  runs/m7-pack/manifest.json
+f2032630240aec335bf827ab435f413a7d4ac582955ac9aad25963a151266b41  runs/m7-pack/round-1/audit.log
+096caccec84bf6a976220db176ce20894fa53b89577230ed08c227bfc166a3f3  runs/m7-pack/round-1/result-16384-0.json
+34b797c3d7184843c39ac8a9e095b257e30b0ceee3bd64b6dc297d39b90af29c  runs/m7-pack/round-1/result-32768-1.json
+d21c1617ab599025c0173c103f227d89ef227b06982bff0652afc4f27c2b69bd  runs/m7-pack/round-1/server.log
+7baa79bb75793e24329806dc27c921bb79b1859b62126a99a91b41a6f7df41ce  runs/m7-pack/summary.json
 00f943c2da1f58db6237f36f7750d4a2800111e74eb18acdf9076afdd1ff73ea  runs/opt1-encode/manifest.json
 4db2e5118af79ed5aa39546973fe743d5c3852f7fbd68b250443d5d2c06d95fb  runs/opt1-encode/round-1/audit.log
 d46eda1fdaf10c0db15d55c04c7a3218f9485b1f7edbeafa1f4ae5f054d26190  runs/opt1-encode/round-1/command.json
