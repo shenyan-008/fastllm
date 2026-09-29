@@ -2465,6 +2465,7 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                 impl->SetMeta("sequence", std::to_string(impl->sequence));
             }
         }
+        impl->quotaNs += NowNs() - quotaStart;
         const uint64_t writeStart = NowNs();
         for (const auto &object : objects) {
             if (!impl->WriteObject(object.hash, object.kind, object.bytes, error)) {
@@ -2473,7 +2474,6 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             }
         }
         impl->writeObjectNs += NowNs() - writeStart;
-        impl->quotaNs += NowNs() - quotaStart;
         const uint64_t listStart = NowNs();
         std::vector<ObjectListEntry> list;
         uint64_t total = 0;
