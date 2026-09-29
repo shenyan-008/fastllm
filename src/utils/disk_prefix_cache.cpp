@@ -2239,27 +2239,37 @@ struct DiskPrefixV4Store::Impl {
     bool FlushObjects(std::string &error) {
         if (pendingObjects.empty()) return true;
         const uint64_t assembleStart = NowNs();
-        std::string payload;
+        // §② 一次装配：先按对齐规则算出偏移与表，再直接把对象字节写进记录缓冲区，
+        // 不再"先拼一份 payload、再拼一份 record"地拷两遍（原 assemble 40ms 就是第二遍）。
         std::vector<ObjectEntry> entries;
         entries.reserve(pendingObjects.size());
+        uint64_t regionBytes = 0;
         for (const auto &item : pendingObjects) {
-            while (payload.size() % 8 != 0) payload.push_back('\0');
+            while (regionBytes % 8 != 0) ++regionBytes;
             ObjectEntry entry;
             entry.kind = item.kind;
             entry.bytes = item.bytes.size();
-            entry.offset = payload.size();
+            entry.offset = regionBytes;
             entry.hash = item.hash;
-            payload += item.bytes;
             entries.push_back(std::move(entry));
+            regionBytes += item.bytes.size();
         }
-        assembleNs += NowNs() - assembleStart;
         const auto packStart = std::chrono::steady_clock::now();
-        const std::vector<char> record = EncodeObjectBatchPayload(entries, payload);
+        const std::vector<char> table = EncodeObjectTable(entries, regionBytes);
+        std::string record;
+        record.reserve(table.size() + size_t(regionBytes) + 8);
+        record.assign(table.begin(), table.end());
+        while (record.size() % 8 != 0) record.push_back('\0');
+        for (const auto &item : pendingObjects) {
+            record += item.bytes;
+            while (record.size() % 8 != 0) record.push_back('\0');
+        }
         packNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - packStart).count());
+        assembleNs += NowNs() - assembleStart;
         uint64_t offset = 0;
         if (!AppendRecordToFile(logPath.string(), kRecordObjectBatch, ++sequence,
-                                std::string(record.data(), record.size()), &offset, error)) {
+                                record, &offset, error)) {
             --sequence;
             return false;
         }
@@ -2485,6 +2495,7 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             }
         }
         impl->quotaNs += NowNs() - quotaStart;
+        impl->pendingObjects.reserve(impl->pendingObjects.size() + objects.size());
         const uint64_t writeStart = NowNs();
         for (const auto &object : objects) {
             if (!impl->WriteObject(object.hash, object.kind, object.bytes, error)) {
