@@ -108,6 +108,8 @@ class Qwen35PersistentCache {
     // §6.1/§22.4.4 甲：全局共享的固定哈希池（4 worker，不按 rank/namespace 复制）。
     // v4 模式下对象摘要在这里并行算，提交路径不再串行重算。
     std::unique_ptr<fastllm::prefix_write::HashPackPool> hashPool;
+    // §17.3 可持续口径定位：把"拷进池/提交"与"等池结果"分开计时（累计，按检查点做差）。
+    double storeSubmitMs = 0, storeTakeMs = 0, lastStoreSubmitMs = 0, lastStoreTakeMs = 0;
     std::map<int, size_t> pinnedGpuBytes;
     std::map<int, size_t> gpuBudget;
     double prefillMsPerToken = 0, nativeReadMsPerToken = 0, convertedReadMsPerToken = 0;
@@ -129,6 +131,7 @@ class Qwen35PersistentCache {
         const size_t inflight = 4;
         size_t submitted = 0, taken = 0;
         while (taken < total) {
+            const auto submitStart = std::chrono::steady_clock::now();
             while (submitted < total && submitted - taken < inflight) {
                 std::string payload(std::min(chunk, bytes - submitted * chunk), '\0');
                 read(submitted * chunk, payload.data(), payload.size());
@@ -136,11 +139,15 @@ class Qwen35PersistentCache {
                       "ssd_hash_pool_submit");
                 ++submitted;
             }
+            const auto takeStart = std::chrono::steady_clock::now();
             fastllm::prefix_write::TicketId ticket;
             fastllm::prefix_write::HashedChunk hashed;
             Check(hashPool->TakeOrderedChunk(ticket, hashed, 600000), "ssd_hash_pool_take");
+            const auto takeEnd = std::chrono::steady_clock::now();
             Check(hashed.Valid(), "ssd_hash_pool_invalid");
             const auto entry = writer.StoreVerified(std::move(hashed));
+            storeSubmitMs += std::chrono::duration<double,std::milli>(takeStart-submitStart).count();
+            storeTakeMs += std::chrono::duration<double,std::milli>(takeEnd-takeStart).count();
             for (const auto &item : entry) chunks.push_back(item);
             ++taken;
         }
@@ -1138,9 +1145,12 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
         exCommit += exMs(commitStart, exNow());
         if (published) ++committed;
         printf("[Prefix SSD] %s: tokens=%d key=%s.\n",published ? "committed" : "already_present",job.length,job.key.c_str());
-        printf("[Prefix SSD] export-profile: tokens=%d d2h_ms=%.1f store_ms=%.1f linear_ms=%.1f spec_ms=%.1f commit_ms=%.1f total_ms=%.1f.\n",
+        const double hashSubmitMs = storeSubmitMs - lastStoreSubmitMs;
+        const double hashWaitMs = storeTakeMs - lastStoreTakeMs;
+        lastStoreSubmitMs = storeSubmitMs; lastStoreTakeMs = storeTakeMs;
+        printf("[Prefix SSD] export-profile: tokens=%d d2h_ms=%.1f store_ms=%.1f linear_ms=%.1f spec_ms=%.1f commit_ms=%.1f total_ms=%.1f hash_submit_ms=%.1f hash_wait_ms=%.1f.\n",
                job.length,exD2h,exStore,exLinear,exSpec,exCommit,
-               exD2h+exStore+exLinear+exSpec+exCommit);
+               exD2h+exStore+exLinear+exSpec+exCommit,hashSubmitMs,hashWaitMs);
         fflush(stdout);
     }
     // [store-profile] 写盘路径子项计数：验证"同一批字节被 SHA256 算了 3 遍"
