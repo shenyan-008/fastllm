@@ -118,6 +118,7 @@ class Qwen35PersistentCache {
     // §④ 诊断（累计，按检查点做差）：提交/泵/取回耗时与取回次数。
     double d2SubmitMs = 0, d2PumpMs = 0, d2TakeMs = 0;
     uint64_t d2TakeCount = 0;
+    uint64_t d2Requests = 0;                           // D2-stream 用的请求号（worker 线程独占）
     // §④ 每个待拷贝分块的上下文（按 ticket.sequence 索引，保证交付顺序与提交顺序一致）。
     struct D2Chunk {
         int rank = 0;
@@ -1213,18 +1214,33 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
     exSetup += exMs(exEntry, exNow());
     std::map<int,std::vector<std::shared_ptr<Pages>>> ranks;
     for (auto &lease : job.pages) ranks[lease->rank].push_back(lease);
-    for (auto &rank : ranks) {
-        FastllmCudaSetDevice(rank.first);
-        void *copyStream = FastllmCudaStreamCreate();
-        for (auto &lease : rank.second) FastllmCudaStreamWaitEvent(copyStream,lease->ready);
-        auto &first = *rank.second.front();
-        // Stable token ranges independent of the producer's GPU page size and
-        // TP rank width. A large GPU page may span several durable bundles.
-        const int totalTokens = first.ids.size()*first.pool->pageLen;
-        try {
+    // §④ 宽版：KV 分块走 D2-stream —— 先把所有分块提交进流水线（真正拷贝在"事件就绪且有空槽"
+    // 时由 PumpCopy 推进），再按提交顺序取回摘要。这样 D2H 与哈希重叠，而不再是
+    // "拷一块 → 同步 → 等哈希 → 再拷下一块"。
+    d2Chunks.clear();
+    d2RankEvents.clear();
+    d2CopyStreams.clear();
+    const uint64_t d2RequestId = ++d2Requests;
+    uint64_t d2Submitted = 0;
+    try {
+        for (auto &rank : ranks) {
+            FastllmCudaSetDevice(rank.first);
+            void *copyStream = FastllmCudaStreamCreate();
+            d2CopyStreams[rank.first] = copyStream;
+            std::vector<void *> events;
+            for (auto &lease : rank.second) events.push_back(lease->ready);
+            d2RankEvents[rank.first] = std::move(events);
+            auto &first = *rank.second.front();
+            // Stable token ranges independent of the producer's GPU page size and
+            // TP rank width. A large GPU page may span several durable bundles.
+            const int totalTokens = first.ids.size()*first.pool->pageLen;
             for (int token = 0; token < totalTokens; token += 128) {
-                const auto d2hStart = exNow();
                 const int count = std::min(128,totalTokens-token);
+                D2Chunk chunk;
+                chunk.rank = rank.first;
+                chunk.token = token;
+                chunk.count = count;
+                chunk.leases = rank.second;
                 Json::array segments;
                 size_t bytes = 0;
                 for (auto &lease : rank.second) {
@@ -1233,15 +1249,6 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                     const size_t rowBytes = lease->pageBytes/lease->pool->pageLen;
                     size_t segmentBytes = count*rowBytes;
                     Check(segmentBytes <= BufferBytes-bytes,"ssd_bundle_exceeds_buffer");
-                    for (int copied = 0; copied < count;) {
-                        int page = (token+copied)/lease->pool->pageLen;
-                        int within = (token+copied)%lease->pool->pageLen;
-                        int part = std::min(count-copied,lease->pool->pageLen-within);
-                        Check(FastllmCudaCopyFromDeviceToPinnedHostAsync((char*)buffer+bytes+copied*rowBytes,
-                            (char*)lease->pool->cudaData+(size_t)lease->ids[page]*lease->pageBytes+within*rowBytes,
-                            part*rowBytes,copyStream),"ssd_d2h");
-                        copied += part;
-                    }
                     Json::array ranges;
                     for (auto range : lease->ranges) ranges.emplace_back(Json::array{range.first, range.second});
                     segments.emplace_back(Json::object{{"layer",lease->layer},{"side",lease->side},{"rank",lease->rank},
@@ -1251,32 +1258,68 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                         {"bytes",(double)segmentBytes},{"offset",(double)bytes}});
                     bytes += segmentBytes;
                 }
-                FastllmCudaStreamSynchronize(copyStream);
-                exD2h += exMs(d2hStart, exNow());
-                // The immutable CPU bundle now owns the data; GPU pages may be
-                // recycled before filesystem I/O completes.
-                for (auto &lease : rank.second) {
-                    const int firstPage = token/lease->pool->pageLen;
-                    const int completedPages = (token+count)/lease->pool->pageLen;
-                    std::vector<int> copied(lease->ids.begin()+firstPage,lease->ids.begin()+completedPages);
-                    lease->pool->ReleasePageIndices(copied);
-                    std::fill(lease->ids.begin()+firstPage,lease->ids.begin()+completedPages,-1);
-                    std::lock_guard<std::mutex> lock(mutex);
-                    pinnedGpuBytes[lease->rank] -= copied.size()*lease->pageBytes;
-                }
-                const auto storeStart = exNow();
-                auto chunks = StoreHashed(writer, bytes,[&](size_t offset,char *out,size_t n){memcpy(out,(char*)buffer+offset,n);}, 0);
-                exStore += exMs(storeStart, exNow());
-                state.kv.emplace_back(Json::object{{"bytes",(double)bytes},{"segments",segments},{"chunks",chunks}});
+                chunk.bytes = bytes;
+                chunk.segments = segments;
+                const uint64_t sequence = d2Submitted++;
+                d2Chunks.push_back(std::move(chunk));
+                const auto submitStart = exNow();
+                Check(d2Stream->Submit({d2RequestId, sequence}, uint64_t(rank.first), bytes),
+                      "ssd_d2_submit");
+                d2SubmitMs += exMs(submitStart, exNow());
             }
-        } catch (...) {
-            // Queued D2H still owns the pages and staging buffer on failure.
-            FastllmCudaStreamSynchronize(copyStream);
-            FastllmCudaStreamDestroy(copyStream);
-            throw;
         }
-        FastllmCudaStreamDestroy(copyStream);
+        // 取回：严格按提交顺序；失败必须当场报错（不再靠 600s 超时才发现）。
+        for (uint64_t sequence = 0; sequence < d2Submitted; ++sequence) {
+            for (;;) {
+                const auto pumpStart = exNow();
+                d2Stream->PumpCopy();
+                exD2h += exMs(pumpStart, exNow());
+                d2PumpMs += exMs(pumpStart, exNow());
+                prefix_write::TicketId ticket;
+                prefix_write::HashedChunk hashed;
+                const auto takeStart = exNow();
+                const bool taken = d2Stream->TakeOrderedChunk(ticket, hashed, 5);
+                const double takeMs = exMs(takeStart, exNow());
+                d2TakeMs += takeMs;
+                if (taken) {
+                    Check(ticket.requestId == d2RequestId && ticket.sequence == sequence, "ssd_d2_order");
+                    const auto storeStart = exNow();
+                    auto chunks = writer.StoreVerified(std::move(hashed));
+                    exStore += exMs(storeStart, exNow()) + takeMs;
+                    ++d2TakeCount;
+                    const D2Chunk &chunk = d2Chunks[size_t(sequence)];
+                    state.kv.emplace_back(Json::object{{"bytes",(double)chunk.bytes},
+                                                      {"segments",chunk.segments},{"chunks",chunks}});
+                    break;
+                }
+                Check(!d2Stream->Failed({d2RequestId, sequence}), "ssd_d2_copy_failed");
+            }
+        }
+    } catch (...) {
+        // 失败路径：把在途拷贝排空（丢弃结果），再销毁本轮的拷贝流，避免悬垂上下文。
+        for (int guard = 0; guard < 4096; ++guard) {
+            d2Stream->PumpCopy();
+            if (d2Stream->Pending() == 0 && d2Stream->SlotsInUse() == 0) break;
+            prefix_write::TicketId ticket;
+            prefix_write::HashedChunk hashed;
+            if (!d2Stream->TakeOrderedChunk(ticket, hashed, 5)) {
+                if (d2Stream->Pending() == 0 && d2Stream->SlotsInUse() == 0) break;
+            }
+        }
+        for (auto &entry : d2CopyStreams) {
+            FastllmCudaSetDevice(entry.first);
+            FastllmCudaStreamDestroy(entry.second);
+        }
+        d2CopyStreams.clear();
+        d2RankEvents.clear();
+        throw;
     }
+    for (auto &entry : d2CopyStreams) {
+        FastllmCudaSetDevice(entry.first);
+        FastllmCudaStreamDestroy(entry.second);
+    }
+    d2CopyStreams.clear();
+    d2RankEvents.clear();
     if (job.snapshot) {
         const auto linearStart = exNow();
         Json::array linear;
