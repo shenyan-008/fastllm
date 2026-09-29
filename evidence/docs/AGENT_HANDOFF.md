@@ -13,6 +13,12 @@
 - **门槛算术（已实算）**：2185.0 − 597.3 = **1587.7 ms → 落在 1.72 s 内**（再削装配拷贝约 80 ms → 约 1507 ms）。**这是推论，不是达标声明**；实现后必须重新采集验证。
 - **仍未达标**：32K 每轮固定 3 次 `write_skipped`（host_budget，属 §7.4 的 D1 策略，**待用户选 A/B/C**）。
 
+## A2. 证据与数据（2026-09-29 新增，勿删）
+
+- **受版本控制证据**：`fastllm-ssd-rewrite/evidence/`（提交 `76f30897`）——`runs/<tag>/` 为 21 个 run 的元数据/日志/审计，`tools/` 为 runner/审计/多模态脚本副本，`docs/` 为项目根文档副本，`INDEX.md` 台账，`CHECKSUMS.sha256` 摘要。
+- **raw 原始数据**：`fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/<tag>/`（约 135GB，含 cache 目录、mpstat/pidstat、server.log）——**用户明令禁止删除或丢失**；新增 run 后重跑归档脚本即可追加提交。
+- 运行脚本已扩展：`--max-tokens`（长生成）、`--interval`（真 4096）、`--restart-hit`（重启命中）、`--requests-per-size/--same-prefix`（三路前缀）、`--shutdown-check`（原生排空）；多模态单轮 wrapper：`测试/ssd_multimodal_round.py`。
+
 ## B. 已完成（有提交与测试）
 
 **甲与乙已完成**（`e342fdbe` 乙、`1954c31e` 甲存储侧、`728d45e6` 甲模型侧、`d609cf0a` 存储段计时）。
