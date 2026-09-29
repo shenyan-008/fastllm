@@ -481,10 +481,22 @@ static int benchmarkStartup(int argc,char **argv) {
         std::cerr<<"SSD startup benchmark failed; files preserved at "<<root<<": "<<error.what()<<'\n'; return 1;
     }
 }
+// 用户硬性要求：禁止写 /tmp，所有夹具必须落在项目内。
+// 这里把规则写成**可执行约束**：TMPDIR 指向 /tmp 时直接拒绝运行，而不是默默照做。
+static fs::path VerifiedTempBase(const char *tag) {
+    const char *tmp = std::getenv("TMPDIR");
+    if (tmp != nullptr && std::string(tmp).rfind("/tmp", 0) == 0) {
+        std::cerr << "REFUSED: TMPDIR points at " << tmp
+                  << " but this project forbids writing under /tmp (" << tag << ")\n";
+        std::exit(2);
+    }
+    return tmp ? fs::path(tmp) : fs::current_path();
+}
+
 int main(int argc,char **argv) {
     if (argc>1) return benchmarkStartup(argc,argv);
-    const char *testTmp=std::getenv("TMPDIR");
-    std::string pattern=((testTmp?fs::path(testTmp):fs::current_path())/"fastllm-ssd-v3-test-XXXXXX").string();
+
+    std::string pattern=(VerifiedTempBase("v3cache")/"fastllm-ssd-v3-test-XXXXXX").string();
     char *name=mkdtemp(pattern.data()); assert(name); const fs::path root(name);
     try {
         manifestRecovery(root/"manifest-recovery",false);

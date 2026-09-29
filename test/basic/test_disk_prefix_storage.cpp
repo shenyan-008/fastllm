@@ -35,9 +35,21 @@ static std::string ReadAll(const fs::path &path) {
     return std::string((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
 }
 
-static fs::path TempRoot() {    const char *tmp = std::getenv("TMPDIR");
-    std::string pattern =
-        ((tmp ? fs::path(tmp) : fs::current_path()) / "fastllm-storage-test-XXXXXX").string();
+
+// 用户硬性要求：禁止写 /tmp，所有夹具必须落在项目内。
+// 这里把规则写成**可执行约束**：TMPDIR 指向 /tmp 时直接拒绝运行，而不是默默照做。
+static fs::path VerifiedTempBase(const char *tag) {
+    const char *tmp = std::getenv("TMPDIR");
+    if (tmp != nullptr && std::string(tmp).rfind("/tmp", 0) == 0) {
+        std::cerr << "REFUSED: TMPDIR points at " << tmp
+                  << " but this project forbids writing under /tmp (" << tag << ")\n";
+        std::exit(2);
+    }
+    return tmp ? fs::path(tmp) : fs::current_path();
+}
+
+static fs::path TempRoot() {
+    std::string pattern = (VerifiedTempBase("storage") / "fastllm-storage-test-XXXXXX").string();
     char *name = mkdtemp(pattern.data());
     assert(name != nullptr);
     return fs::path(name);

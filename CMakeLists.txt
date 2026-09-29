@@ -733,6 +733,9 @@ if (UNIT_TEST)
     if (OpenSSL_FOUND AND SQLite3_FOUND AND UNIX AND NOT APPLE)
         add_executable(disk_prefix_cache_test test/basic/test_disk_prefix_cache.cpp
             src/utils/disk_prefix_cache.cpp
+            src/utils/disk_prefix_format_v4.cpp
+            src/utils/disk_prefix_legacy_v3_reader.cpp
+            src/utils/disk_prefix_storage_config.cpp
             third_party/json11/json11.cpp)
         target_link_libraries(disk_prefix_cache_test PRIVATE OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
         target_compile_definitions(disk_prefix_cache_test PRIVATE FASTLLM_DISK_PREFIX_CACHE_TESTING=1)
@@ -746,7 +749,7 @@ if (UNIT_TEST)
             src/utils/disk_prefix_legacy_v3_reader.cpp
             third_party/json11/json11.cpp)
         target_include_directories(disk_prefix_storage_test PRIVATE include)
-        target_link_libraries(disk_prefix_storage_test PRIVATE SQLite::SQLite3 Threads::Threads)
+        target_link_libraries(disk_prefix_storage_test PRIVATE OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
         add_test(NAME disk_prefix_storage COMMAND disk_prefix_storage_test)
         set_tests_properties(disk_prefix_storage PROPERTIES TIMEOUT 60)
 

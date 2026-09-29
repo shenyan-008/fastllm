@@ -240,10 +240,21 @@ static void digestDomains() {
 // ---------------------------------------------------------------- block ① ----
 // v4 写入与断电恢复记账：对象批次负载、控制日志记录、崩溃分类。
 
-static fs::path TempRoot() {
+
+// 用户硬性要求：禁止写 /tmp，所有夹具必须落在项目内。
+// 这里把规则写成**可执行约束**：TMPDIR 指向 /tmp 时直接拒绝运行，而不是默默照做。
+static fs::path VerifiedTempBase(const char *tag) {
     const char *tmp = std::getenv("TMPDIR");
-    std::string pattern =
-        ((tmp ? fs::path(tmp) : fs::current_path()) / "fastllm-v4log-test-XXXXXX").string();
+    if (tmp != nullptr && std::string(tmp).rfind("/tmp", 0) == 0) {
+        std::cerr << "REFUSED: TMPDIR points at " << tmp
+                  << " but this project forbids writing under /tmp (" << tag << ")\n";
+        std::exit(2);
+    }
+    return tmp ? fs::path(tmp) : fs::current_path();
+}
+
+static fs::path TempRoot() {
+    std::string pattern = (VerifiedTempBase("v4log") / "fastllm-v4log-test-XXXXXX").string();
     char *name = mkdtemp(pattern.data());
     CHECK(name != nullptr);
     return name ? fs::path(name) : fs::current_path();
