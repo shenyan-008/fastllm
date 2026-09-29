@@ -204,16 +204,38 @@ public:
     bool CommitCheckpoint(const std::string &key, const std::string &identity,
                           std::vector<Object> &&objects, const std::string &metadata,
                           uint64_t *outSequence, std::string &error);
+    // §④ 两阶段提交：① 先把对象+控制记录落盘（不依赖描述符）；② 再补描述符与索引投影。
+    // 调用方可以在 ① 与 ② 之间做纯 CPU 工作（例如状态文字序列化），从而与写盘重叠。
+    bool CommitObjects(const std::string &key, const std::string &identity,
+                       std::vector<Object> &&objects, uint64_t *outSequence, std::string &error);
+    bool CommitDescriptor(const std::string &key, const std::string &identity,
+                          const std::string &descriptor, std::string &error);
+    // §④ 异步提交（在途最多 1 个）：Submit 只投递、不等待；Reap 等待并**原样上报**错误。
+    // 语义变更：Submit 返回 true 只代表"已受理"，不代表"已持久化"；关闭/退出前必须 Reap。
+    bool SubmitCheckpoint(const std::string &key, const std::string &identity,
+                          std::vector<Object> &&objects, const std::string &metadata,
+                          std::string &error);
+    bool ReapCheckpoint(uint64_t *outSequence, std::string &error);
     // Live checkpoints only: a root retired by an ERASE record is excluded.
     std::vector<CheckpointRow> Checkpoints() const;
 private:
     // 内部实现：只允许在 catalog actor 线程上执行（见 §11.1 单写者）。
+    bool CommitObjectsLocked(const std::string &key, const std::string &identity,
+                             std::vector<Object> &objects, uint64_t *outSequence,
+                             std::string &error);
+    bool CommitDescriptorLocked(const std::string &key, const std::string &identity,
+                                const std::string &descriptor, std::string &error);
     bool CommitLocked(const std::string &key, const std::string &identity,
                       std::vector<Object> &objects, uint64_t *outSequence,
                       std::string &error);
     bool CommitCheckpointLocked(const std::string &key, const std::string &identity,
                                 std::vector<Object> &objects, const std::string &metadata,
                                 uint64_t *outSequence, std::string &error);
+    // §④ 提交流水线内部实现（调用方必须已持有 Impl::commitPipeline）。
+    bool SubmitPipeline(const std::string &key, const std::string &identity,
+                        std::vector<Object> &&objects, const std::string &metadata,
+                        std::string &error);
+    bool ReapPipeline(uint64_t *outSequence, std::string &error);
     bool PutMetadataLocked(const std::string &key, const std::string &value, std::string &error);
     bool RebuildIndexLocked(std::string &error);
     // 持有 root 租约后的实现体（§11.2 锁序：先 lifecycle，再 append）。

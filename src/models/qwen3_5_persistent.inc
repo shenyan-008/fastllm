@@ -1151,6 +1151,9 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
     double exD2h=0, exStore=0, exLinear=0, exSpec=0, exCommit=0;
     // §④ 前置定位：把 linear/spec 各自拆成"打包"与"算摘要+暂存"
     double exLinearPack=0, exLinearStore=0, exSpecPack=0, exSpecStore=0;
+    // 未计入五段的部分（实测约 357ms）：Export 内除五段之外的开销 + 段间隙
+    double exSetup=0, exGap=0;
+    const auto exEntry = std::chrono::steady_clock::now();
     auto exNow = [] { return std::chrono::steady_clock::now(); };
     auto exMs = [](const std::chrono::steady_clock::time_point &a,
                    const std::chrono::steady_clock::time_point &b) {
@@ -1160,6 +1163,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
     state.inherited.reset(); // The writer's shared lease now protects all refs.
     auto &writer = *state.writer;
     const auto before = writer.WrittenBytes();
+    exSetup += exMs(exEntry, exNow());
     std::map<int,std::vector<std::shared_ptr<Pages>>> ranks;
     for (auto &lease : job.pages) ranks[lease->rank].push_back(lease);
     for (auto &rank : ranks) {
@@ -1285,7 +1289,10 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
             {"speculative_chunks",speculativeChunks}},true);
         exCommit += exMs(commitStart, exNow());
         if (published) ++committed;
-        printf("[Prefix SSD] %s: tokens=%d key=%s.\n",published ? "committed" : "already_present",job.length,job.key.c_str());
+        // §④ 异步提交口径：这里的 true 只代表"已受理"，落盘结果在下一次提交的收尾
+        // 或关闭时的 drain 上报；日志文案必须如实反映，不许写"committed"。
+        printf("[Prefix SSD] %s: tokens=%d key=%s.\n",
+               published ? "commit-submitted" : "already_present",job.length,job.key.c_str());
         double hashSubmitMs = 0, hashWaitMs = 0, hashWaitLinear = 0, hashWaitSpec = 0;
         for (int i = 0; i < 3; ++i) {
             const double submit = storeSubmitMs[i] - lastStoreSubmitMs[i];
@@ -1296,9 +1303,10 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
             if (i == 2) hashWaitSpec = wait;
         }
         const double hashWaitStore = hashWaitMs - hashWaitLinear - hashWaitSpec;
-        printf("[Prefix SSD] export-profile: tokens=%d d2h_ms=%.1f store_ms=%.1f linear_ms=%.1f spec_ms=%.1f commit_ms=%.1f total_ms=%.1f linear_pack_ms=%.1f linear_store_ms=%.1f spec_pack_ms=%.1f spec_store_ms=%.1f hash_submit_ms=%.1f hash_wait_ms=%.1f hash_wait_store_ms=%.1f hash_wait_linear_ms=%.1f hash_wait_spec_ms=%.1f hash_mode=%s.\n",
+        printf("[Prefix SSD] export-profile: tokens=%d d2h_ms=%.1f store_ms=%.1f linear_ms=%.1f spec_ms=%.1f commit_ms=%.1f total_ms=%.1f setup_ms=%.1f linear_pack_ms=%.1f linear_store_ms=%.1f spec_pack_ms=%.1f spec_store_ms=%.1f hash_submit_ms=%.1f hash_wait_ms=%.1f hash_wait_store_ms=%.1f hash_wait_linear_ms=%.1f hash_wait_spec_ms=%.1f hash_mode=%s.\n",
                job.length,exD2h,exStore,exLinear,exSpec,exCommit,
                exD2h+exStore+exLinear+exSpec+exCommit,
+               exSetup,
                exLinearPack,exLinearStore,exSpecPack,exSpecStore,
                hashSubmitMs,hashWaitMs,
                hashWaitStore,hashWaitLinear,hashWaitSpec,

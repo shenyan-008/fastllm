@@ -1540,6 +1540,15 @@ bool DiskPrefixCache::WriteSession::Commit(const std::string &key,const Json &va
             {"length",double(value["length"].int_value())},{"dtype",FieldString(value,"kv_dtype")},
             {"provenance",FieldString(value,"provenance")},{"prefix",value["prefix"].string_value()},
             {"created",double(NowNs())},{"state",stateHash}}).dump();
+        // §④ 异步提交：预检必须看到上一次提交的最终状态，故先收尾在途提交。
+        // 刻意放在这里（而非函数入口）：让上一张检查点的写盘与本张的 D2H/打包/哈希
+        // （都在 Export 内部、早于本函数）真正重叠。
+        {
+            std::string reapError;
+            if (!owner->v4->ReapCheckpoint(nullptr, reapError)) {
+                Check(false, reapError.empty() ? "v4_reap_failed" : reapError.c_str());
+            }
+        }
         const auto scanStart = std::chrono::steady_clock::now();
         for (const auto &row:owner->v4->Checkpoints()) {
             if (row.key!=key || row.identity!=owner->identity) continue;
@@ -1568,8 +1577,10 @@ bool DiskPrefixCache::WriteSession::Commit(const std::string &key,const Json &va
         stateObject.hash=stateHash; stateObject.kind=prefix_v4::kObjectStateNode; stateObject.bytes=stateText;
         objects.push_back(std::move(stateObject));
         uint64_t sequence=0; std::string v4Error;
-        if (!owner->v4->CommitCheckpoint(key,owner->identity,std::move(objects),descriptor,&sequence,v4Error)) {
-            Check(false,v4Error.empty()?"v4_commit_failed":v4Error.c_str());
+        // §④ 只投递、不等待：本轮到此返回"已受理"；持久化结果在下一次提交的
+        // ReapCheckpoint 或关闭时的 StopActor 收尾处上报（失败绝不静默）。
+        if (!owner->v4->SubmitCheckpoint(key,owner->identity,std::move(objects),descriptor,v4Error)) {
+            Check(false,v4Error.empty()?"v4_commit_submit_failed":v4Error.c_str());
         }
         return true;
     }
@@ -2113,6 +2124,25 @@ struct DiskPrefixV4Store::Impl {
     bool actorStopping = false;
     std::thread::id actorId;
 
+    // ---- §④ 异步提交（在途最多 1 个）----
+    // 目的：把"等 actor 落盘"从"提交后立刻等"改为"下一次提交前收尾"，
+    // 使上一张检查点的写盘与本次的 D2H/打包/哈希重叠。单 actor 顺序不变。
+    struct CommitResult {
+        std::mutex mutex;
+        std::condition_variable done;
+        bool finished = false;
+        bool ok = false;
+        std::string error;
+        uint64_t sequence = 0;
+    };
+    struct CommitJob {
+        std::string key, identity, metadata;
+        std::vector<Object> objects;
+    };
+    std::mutex commitPipeline;                 // 串行化"提交/收尾"这一对操作
+    std::shared_ptr<CommitResult> pending;     // 在途槽（空=没有在途提交）
+    uint64_t commitSubmitNs = 0, commitReapNs = 0, reapWaitNs = 0, reapWaitCount = 0;
+
     void ActorLoop() {
         actorId = std::this_thread::get_id();
         for (;;) {
@@ -2131,6 +2161,12 @@ struct DiskPrefixV4Store::Impl {
         actor = std::thread([this] { ActorLoop(); });
     }
     void StopActor() {
+        // §④ 关闭前必须收尾在途提交：缓存内容可丢，但失败不许静默。
+        std::string drainError;
+        if (!ReapPending(drainError)) {
+            std::fprintf(stderr, "[Prefix SSD] v4 pending commit failed at stop: %s.\n",
+                         drainError.c_str());
+        }
         {
             std::lock_guard<std::mutex> lock(actorMutex);
             actorStopping = true;
@@ -2172,6 +2208,71 @@ struct DiskPrefixV4Store::Impl {
         }
         actorCv.notify_one();
         return future.get();
+    }
+    // §④ 异步投递：**按值捕获**（std::function 要求可拷贝，工作体用 shared_ptr 持有），
+    // 因此调用方可以立即返回；RunActor 那种引用捕获一旦不等待就会悬垂。
+    bool PostActor(std::function<void()> job, std::string &error) {
+        if (std::this_thread::get_id() == actorId) {
+            const uint64_t execStart = NowNs();
+            ++actorInlineCalls;
+            try { job(); }
+            catch (const std::exception &e) { error = e.what(); actorExecNs += NowNs() - execStart; return false; }
+            catch (...) { error = "v4_actor_exception"; actorExecNs += NowNs() - execStart; return false; }
+            actorExecNs += NowNs() - execStart;
+            return true;
+        }
+        const uint64_t postedNs = NowNs();
+        {
+            std::lock_guard<std::mutex> lock(actorMutex);
+            if (actorStopping) { error = "v4_actor_stopping"; return false; }
+            actorQueue.push_back([this, job = std::move(job), postedNs]() mutable {
+                const uint64_t execStart = NowNs();
+                actorQueueNs += execStart - postedNs;
+                ++actorQueuedCalls;
+                try { job(); } catch (...) { /* 结果由 job 自己写进 CommitResult */ }
+                actorExecNs += NowNs() - execStart;
+            });
+        }
+        actorCv.notify_one();
+        return true;
+    }
+    // §④ 收尾：等待在途提交并**原样上报**其错误（绝不静默丢弃）。
+    bool ReapPending(std::string &error, uint64_t *outSequence = nullptr) {
+        std::shared_ptr<CommitResult> result;
+        {
+            std::lock_guard<std::mutex> lock(actorMutex);
+            result = std::move(pending);
+            pending.reset();
+        }
+        if (!result) return true;
+        const uint64_t waitStart = NowNs();
+        {
+            std::unique_lock<std::mutex> lock(result->mutex);
+            const bool alreadyDone = result->finished;
+            result->done.wait(lock, [&result] { return result->finished; });
+            if (!alreadyDone) ++reapWaitCount;    // 只有真的等到了才计数（证明重叠是否兑现）
+        }
+        const uint64_t waited = NowNs() - waitStart;
+        reapWaitNs += waited;
+        commitReapNs += waited;
+        if (!result->ok) {
+            error = result->error.empty() ? "v4_commit_failed" : result->error;
+            return false;
+        }
+        if (outSequence != nullptr) *outSequence = result->sequence;
+        return true;
+    }
+    // §④ 读侧收尾：读操作必须看到"已受理"的提交，否则会出现"提交成功却读不到"。
+    // 读路径无法处置写失败，故只打印（可见），写路径的下一次收尾还会再报一次。
+    // **必须排除 actor 线程本身**：actor 就是那笔在途提交的执行者，等自己=自锁
+    // （CommitBareLocked 内部会调用 LiveBytes()，已实测踩中）。
+    void DrainForRead() {
+        if (std::this_thread::get_id() == actorId) return;
+        std::string drainError;
+        if (!ReapPending(drainError)) {
+            std::fprintf(stderr, "[Prefix SSD] v4 pending commit failed (drain on read): %s.\n",
+                         drainError.c_str());
+        }
     }
 
     static void CreateSchema(Database &db) {
@@ -2626,6 +2727,7 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
 
 bool DiskPrefixV4Store::Load(const std::string &key, std::string &identity,
                              std::vector<std::string> &objectBytes, std::string &error) {
+    impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
     error.clear();
     try {
         objectBytes.clear();
@@ -2870,9 +2972,11 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
 }
 
 uint64_t DiskPrefixV4Store::LiveCheckpoints() const {
+    impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
     return impl->Scalar("SELECT COUNT(*) FROM roots WHERE live=1");
 }
 uint64_t DiskPrefixV4Store::LiveBytes() const {
+    impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
     return impl->Scalar("SELECT COALESCE(SUM(bytes),0) FROM roots WHERE live=1");
 }
 
@@ -2888,13 +2992,10 @@ bool DiskPrefixV4Store::CommitCheckpoint(const std::string &key, const std::stri
                                          std::vector<Object> &&objects,
                                          const std::string &metadata, uint64_t *outSequence,
                                          std::string &error) {
-    const auto waitStart = std::chrono::steady_clock::now();
-    const bool committed = impl->RunActor([&] {
-        return CommitCheckpointLocked(key, identity, objects, metadata, outSequence, error);
-    }, error);
-    impl->actorWaitNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now() - waitStart).count());
-    return committed;
+    // 同步语义：受理 + 立刻收尾（既有调用者与全部测试的行为保持不变）。
+    std::lock_guard<std::mutex> pipeline(impl->commitPipeline);
+    if (!SubmitPipeline(key, identity, std::move(objects), metadata, error)) return false;
+    return ReapPipeline(outSequence, error);
 }
 
 bool DiskPrefixV4Store::CommitCheckpointLocked(const std::string &key, const std::string &identity,
@@ -2941,6 +3042,138 @@ bool DiskPrefixV4Store::CommitCheckpointLocked(const std::string &key, const std
     impl->SetMeta("sequence", std::to_string(impl->sequence));
     if (outSequence != nullptr) *outSequence = impl->sequence;
     return true;
+}
+
+bool DiskPrefixV4Store::SubmitPipeline(const std::string &key, const std::string &identity,
+                                      std::vector<Object> &&objects, const std::string &metadata,
+                                      std::string &error) {
+    error.clear();
+    // 有界：在途最多 1 个 —— 先收上一笔（若它早已写完，这里几乎不耗时）。
+    if (!ReapPipeline(nullptr, error)) return false;
+    auto work = std::make_shared<Impl::CommitJob>();
+    work->key = key;
+    work->identity = identity;
+    work->metadata = metadata;
+    work->objects = std::move(objects);
+    auto result = std::make_shared<Impl::CommitResult>();
+    const uint64_t submitStart = NowNs();
+    {
+        std::lock_guard<std::mutex> lock(impl->actorMutex);
+        impl->pending = result;   // 先占槽位，保证"在途最多 1 个"
+    }
+    const bool posted = impl->PostActor([this, work, result] {
+        std::vector<Object> owned = std::move(work->objects);
+        uint64_t sequence = 0;
+        std::string localError;
+        const bool ok = CommitCheckpointLocked(work->key, work->identity, owned, work->metadata,
+                                               &sequence, localError);
+        std::lock_guard<std::mutex> lock(result->mutex);
+        result->ok = ok;
+        result->error = localError;
+        result->sequence = sequence;
+        result->finished = true;
+        result->done.notify_all();
+    }, error);
+    impl->commitSubmitNs += NowNs() - submitStart;
+    if (!posted) {
+        std::lock_guard<std::mutex> lock(impl->actorMutex);
+        impl->pending.reset();
+        return false;
+    }
+    return true;
+}
+
+bool DiskPrefixV4Store::ReapPipeline(uint64_t *outSequence, std::string &error) {
+    return impl->ReapPending(error, outSequence);
+}
+
+bool DiskPrefixV4Store::SubmitCheckpoint(const std::string &key, const std::string &identity,
+                                         std::vector<Object> &&objects, const std::string &metadata,
+                                         std::string &error) {
+    std::lock_guard<std::mutex> pipeline(impl->commitPipeline);
+    return SubmitPipeline(key, identity, std::move(objects), metadata, error);
+}
+
+bool DiskPrefixV4Store::ReapCheckpoint(uint64_t *outSequence, std::string &error) {
+    std::lock_guard<std::mutex> pipeline(impl->commitPipeline);
+    return ReapPipeline(outSequence, error);
+}
+
+bool DiskPrefixV4Store::CommitObjectsLocked(const std::string &key, const std::string &identity,
+                                       std::vector<Object> &objects, uint64_t *outSequence,
+                                       std::string &error) {
+    error.clear();
+    const uint64_t cpuStart = ThreadCpuNs();
+    struct CpuGuard {
+        Impl *impl; uint64_t start;
+        ~CpuGuard() { impl->actorCpuNs += ThreadCpuNs() - start; }
+    } cpuGuard{impl.get(), cpuStart};
+    // 外层一次性持有 root 租约，内部走 Bare 版本，避免同进程 flock 自锁。
+    Impl::RootLocks locks;
+    const uint64_t lockStart = NowNs();
+    const bool acquired = impl->AcquireLocks(locks, false, true, error);
+    impl->lockNs += NowNs() - lockStart;
+    if (!acquired) return false;
+    return CommitBareLocked(key, identity, objects, outSequence, error);
+}
+
+bool DiskPrefixV4Store::CommitDescriptorLocked(const std::string &key, const std::string &identity,
+                                          const std::string &metadata, std::string &error) {
+    error.clear();
+    if (metadata.empty()) { error = "v4_checkpoint_metadata"; return false; }
+    Impl::RootLocks locks;
+    const uint64_t lockStart = NowNs();
+    const bool acquired = impl->AcquireLocks(locks, false, true, error);
+    impl->lockNs += NowNs() - lockStart;
+    if (!acquired) return false;
+    // The descriptor is appended as a METADATA record so the projection can be
+    // rebuilt from the log alone; value = identity '\n' descriptor JSON.
+    prefix_v4::MetadataRecord record;
+    record.sequence = impl->sequence + 1;
+    record.key = "checkpoint:" + key;
+    record.value = identity + "\n" + metadata;
+    const std::vector<char> payload = EncodeMetadata(record);
+    if (!AppendRecordToFile(impl->logPath.string(), kRecordMetadata, ++impl->sequence,
+                            std::string(payload.data(), payload.size()), nullptr, error)) {
+        --impl->sequence;
+        return false;
+    }
+    {
+        Transaction transaction(*impl->database);
+        Statement upsert(impl->database->value,
+                         "INSERT OR REPLACE INTO checkpoints(identity,key,metadata,sequence) VALUES(?,?,?,?)");
+        upsert.Text(1, identity);
+        upsert.Text(2, key);
+        upsert.Text(3, metadata);
+        upsert.Number(4, impl->sequence);
+        upsert.Run();
+        transaction.Commit();
+    }
+    impl->SetMeta("sequence", std::to_string(impl->sequence));
+    return true;
+}
+
+bool DiskPrefixV4Store::CommitObjects(const std::string &key, const std::string &identity,
+                                     std::vector<Object> &&objects, uint64_t *outSequence,
+                                     std::string &error) {
+    const auto waitStart = std::chrono::steady_clock::now();
+    const bool done = impl->RunActor([&] {
+        return CommitObjectsLocked(key, identity, objects, outSequence, error);
+    }, error);
+    impl->actorWaitNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - waitStart).count());
+    return done;
+}
+
+bool DiskPrefixV4Store::CommitDescriptor(const std::string &key, const std::string &identity,
+                                        const std::string &descriptor, std::string &error) {
+    const auto waitStart = std::chrono::steady_clock::now();
+    const bool done = impl->RunActor([&] {
+        return CommitDescriptorLocked(key, identity, descriptor, error);
+    }, error);
+    impl->actorWaitNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - waitStart).count());
+    return done;
 }
 
 bool DiskPrefixV4Store::ImportLegacy(const LegacyV3Reader &reader, const std::string &key,
@@ -2996,6 +3229,7 @@ void DiskPrefixV4Store::AddPrecheckTiming(uint64_t scanNs) { impl->precheckScanN
 void DiskPrefixV4Store::AddActorWaitTiming(uint64_t waitNs) { impl->actorWaitNs += waitNs; }
 
 std::string DiskPrefixV4Store::Profile() const {
+    impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
     const auto journal = prefix_v4::JournalStatsSnapshot();
     // 计数用整数、耗时才用浮点：json11 的 double 会打成 12 位小数，不适合当计数看。
     return Json(Json::object{
@@ -3026,6 +3260,12 @@ std::string DiskPrefixV4Store::Profile() const {
         {"actor_exec_ms", double(impl->actorExecNs) / 1e6},
         {"actor_cpu_ms", double(impl->actorCpuNs) / 1e6},
         {"commit_lock_ms", double(impl->lockNs) / 1e6},
+        // §④ 异步提交：投递耗时、收尾等待耗时，以及"真的等到了"的次数
+        // （reap_wait_count 是重叠是否兑现的直接证据；为 0 说明写盘全被藏住了）。
+        {"commit_submit_ms", double(impl->commitSubmitNs) / 1e6},
+        {"commit_reap_ms", double(impl->commitReapNs) / 1e6},
+        {"reap_wait_ms", double(impl->reapWaitNs) / 1e6},
+        {"reap_wait_count", (long long)impl->reapWaitCount},
         {"object_verify_ms", double(impl->verifyNs) / 1e6},
         {"object_verify_bytes", (long long)impl->verifyBytes},
         {"object_write_ms", double(impl->writeObjectNs) / 1e6},
@@ -3058,6 +3298,7 @@ std::string DiskPrefixV4Store::Profile() const {
 }
 
 std::vector<DiskPrefixV4Store::CheckpointRow> DiskPrefixV4Store::Checkpoints() const {
+    impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
     std::vector<CheckpointRow> rows;
     // Only live roots: a checkpoint retired by an ERASE record must not be
     // returned even if its descriptor row still exists.

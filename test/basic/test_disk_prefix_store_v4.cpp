@@ -1040,6 +1040,55 @@ static void quotaReservationFailsClosed(const fs::path &root) {
     CHECK(store->Checkpoints().empty());
 }
 
+// §④ 异步提交：Submit 立即返回（只代表"已受理"）；Reap 拿到同一结果；
+// 失败必须原样上报；销毁时 drain 保证在途提交不丢。
+static void asyncCommitPipeline(const fs::path &root) {
+    std::string error;
+    const auto object = MakeObject(std::string(4096, 'q'), 1);
+    const std::string identity = DiskPrefixCache::Digest("async-identity");
+    const std::string key = DiskPrefixCache::Digest("async-key");
+    const std::string key2 = DiskPrefixCache::Digest("async-key-2");
+    const std::string descriptor = "{\"state\":\"" + DiskPrefixCache::Digest("async-state") + "\"}";
+    uint64_t sequence = 0;
+    {
+        auto store = DiskPrefixV4Store::Open((root / "run").string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        // ① 提交不等待：立刻返回 true（"已受理"）
+        CHECK(store->SubmitCheckpoint(key, identity, {object}, descriptor, error));
+        // ② 收尾：拿到序列号，并且该检查点此时可见
+        CHECK(store->ReapCheckpoint(&sequence, error));
+        CHECK(sequence > 0);
+        bool visible = false;
+        for (const auto &row : store->Checkpoints()) visible = visible || (row.key == key);
+        CHECK(visible);
+        // ③ 失败必须原样上报（空 metadata → v4_checkpoint_metadata），不许静默
+        CHECK(store->SubmitCheckpoint(key2, identity, {object}, "", error));
+        error.clear();
+        CHECK(!store->ReapCheckpoint(nullptr, error));
+        CHECK(error == "v4_checkpoint_metadata");
+        // ④ 在途最多 1 个：连续两次提交，第二次会先收掉第一笔
+        CHECK(store->SubmitCheckpoint(key, identity, {object}, descriptor, error));
+        CHECK(store->SubmitCheckpoint(key2, identity, {object}, descriptor, error));
+        CHECK(store->ReapCheckpoint(nullptr, error));
+    }
+    // ⑤ 销毁时 drain：提交后**不显式收尾**，析构必须把这一笔落完
+    {
+        auto store = DiskPrefixV4Store::Open((root / "drain").string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        CHECK(store->SubmitCheckpoint(key, identity, {object}, descriptor, error));
+    }
+    {
+        auto store = DiskPrefixV4Store::Open((root / "drain").string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        bool visible = false;
+        for (const auto &row : store->Checkpoints()) visible = visible || (row.key == key);
+        CHECK(visible);
+    }
+}
+
 int main() {
     const fs::path tmp = TempRoot();
     std::cout << "v4 store test root: " << tmp << "\n";
@@ -1064,6 +1113,7 @@ int main() {
         missingCommitIsNotPublished(tmp / "truncate-commit");
         legacyV3ReaderReadsAndVerifies(tmp / "legacy-read");
         migrateLegacyToV4(tmp / "legacy-migrate");
+        asyncCommitPipeline(tmp / "async-commit");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;
