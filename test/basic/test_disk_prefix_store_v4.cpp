@@ -253,7 +253,8 @@ static void v4CacheInterface(const fs::path &root) {
                                   "data_sync_count", "data_sync_ms", "control_sync_count",
                                   "control_sync_ms", "record_hash_bytes", "record_hash_ms",
                                   "actor_queue_ms", "actor_exec_ms", "actor_queued_calls",
-                                  "actor_inline_calls"}) {
+                                  "actor_inline_calls", "actor_cpu_ms", "commit_lock_ms",
+                                  "object_verify_ms", "object_verify_bytes", "object_write_ms"}) {
             CHECK(profile[field].is_number());
         }
         // §14：对象数据同步（DATA）与控制记录同步必须都被计到，且记录摘要字节必须非 0。
@@ -263,6 +264,9 @@ static void v4CacheInterface(const fs::path &root) {
         // §14：提交等待必须拆成"排队"与"执行"两段；本次提交至少执行过，计数必须动。
         CHECK(profile["actor_queued_calls"].number_value() + profile["actor_inline_calls"].number_value() > 0);
         CHECK(profile["actor_exec_ms"].number_value() > 0);
+        // §22.3：逐对象校验与对象写入必须真的被计到；校验字节数>0 说明提交路径确实重算过摘要。
+        CHECK(profile["object_verify_bytes"].number_value() > 0);
+        CHECK(profile["actor_cpu_ms"].number_value() > 0);
         // 状态正文确实被序列化并摘要过：字节数必须大于 0（否则计数是死的）。
         CHECK(profile["metadata_bytes"].number_value() > 0);
     }

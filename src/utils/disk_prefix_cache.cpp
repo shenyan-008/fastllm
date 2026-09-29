@@ -114,6 +114,11 @@ std::string MetadataText(const Json &value) {
     return text;
 }
 
+uint64_t ThreadCpuNs() {
+    struct timespec value {};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &value) != 0) return 0;
+    return uint64_t(value.tv_sec) * 1000000000ull + uint64_t(value.tv_nsec);
+}
 uint64_t NowNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
@@ -2082,6 +2087,8 @@ struct DiskPrefixV4Store::Impl {
     // §14 commit_wait_ms 拆分：排队（入队→出队）与真正执行必须分开，
     // 否则无法区分"actor 慢"和"actor 被别的调用占住/被调度延迟"。
     uint64_t actorQueueNs = 0, actorExecNs = 0, actorQueuedCalls = 0, actorInlineCalls = 0;
+    // §22.3：actor 执行内部细分 + 线程 CPU 时间（CPU≪墙钟 = 被抢 CPU）
+    uint64_t lockNs = 0, verifyNs = 0, verifyBytes = 0, writeObjectNs = 0, actorCpuNs = 0;
     uint64_t rebuildValid = 0, rebuildTail = 0, rebuildCorrupt = 0, rebuildExcluded = 0;
     // ---- catalog actor（方案 §11.1：每 canonical root 单写者）----
     // 所有会改控制日志/catalog 的操作都在**同一个线程**上执行：sequence 分配、
@@ -2373,7 +2380,10 @@ bool DiskPrefixV4Store::CommitLocked(const std::string &key, const std::string &
                                std::string &error) {
     error.clear();
     Impl::RootLocks locks;
-    if (!impl->AcquireLocks(locks, false, true, error)) return false;
+    const uint64_t lockStart = NowNs();
+    const bool acquired = impl->AcquireLocks(locks, false, true, error);
+    impl->lockNs += NowNs() - lockStart;
+    if (!acquired) return false;
     return CommitBareLocked(key, identity, objects, outSequence, error);
 }
 
@@ -2392,13 +2402,17 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         }
         // Every declared object must actually hash to its own name before it is
         // written: an unverified hash must never be published as data.
+        const uint64_t verifyStart = NowNs();
         for (const auto &object : objects) {
+            impl->verifyBytes += object.bytes.size();
             if (!prefix_v4::IsDigest(object.hash) ||
                 DiskPrefixCache::Digest(object.bytes) != object.hash) {
+                impl->verifyNs += NowNs() - verifyStart;
                 error = "v4_object_checksum";
                 return false;
             }
         }
+        impl->verifyNs += NowNs() - verifyStart;
         // §11.4：配额必须**在写之前**预约——把待写入字节连同记录头/对象表/对齐开销
         // 一起算进来；不够就先按 FIFO 持久化 ERASE 退掉最老的检查点，仍不够则 fail
         // closed（绝不允许"写完才发现超配额"）。
@@ -2432,9 +2446,14 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                 impl->SetMeta("sequence", std::to_string(impl->sequence));
             }
         }
+        const uint64_t writeStart = NowNs();
         for (const auto &object : objects) {
-            if (!impl->WriteObject(object.hash, object.kind, object.bytes, error)) return false;
+            if (!impl->WriteObject(object.hash, object.kind, object.bytes, error)) {
+                impl->writeObjectNs += NowNs() - writeStart;
+                return false;
+            }
         }
+        impl->writeObjectNs += NowNs() - writeStart;
         std::vector<ObjectListEntry> list;
         uint64_t total = 0;
         for (const auto &object : objects) {
@@ -2792,10 +2811,18 @@ bool DiskPrefixV4Store::CommitCheckpointLocked(const std::string &key, const std
                                          const std::string &metadata, uint64_t *outSequence,
                                          std::string &error) {
     error.clear();
+    const uint64_t cpuStart = ThreadCpuNs();
+    struct CpuGuard {
+        Impl *impl; uint64_t start;
+        ~CpuGuard() { impl->actorCpuNs += ThreadCpuNs() - start; }
+    } cpuGuard{impl.get(), cpuStart};
     if (metadata.empty()) { error = "v4_checkpoint_metadata"; return false; }
     // 外层一次性持有 root 租约，内部走 Bare 版本，避免同进程 flock 自锁。
     Impl::RootLocks locks;
-    if (!impl->AcquireLocks(locks, false, true, error)) return false;
+    const uint64_t lockStart = NowNs();
+    const bool acquired = impl->AcquireLocks(locks, false, true, error);
+    impl->lockNs += NowNs() - lockStart;
+    if (!acquired) return false;
     if (!CommitBareLocked(key, identity, objects, outSequence, error)) return false;
     // The descriptor is appended as a METADATA record so the projection can be
     // rebuilt from the log alone; value = identity '\n' descriptor JSON.
@@ -2906,6 +2933,11 @@ std::string DiskPrefixV4Store::Profile() const {
         // §14：commit_wait_ms 拆成"排队"与"执行"，避免把调度延迟当成磁盘慢。
         {"actor_queue_ms", double(impl->actorQueueNs) / 1e6},
         {"actor_exec_ms", double(impl->actorExecNs) / 1e6},
+        {"actor_cpu_ms", double(impl->actorCpuNs) / 1e6},
+        {"commit_lock_ms", double(impl->lockNs) / 1e6},
+        {"object_verify_ms", double(impl->verifyNs) / 1e6},
+        {"object_verify_bytes", (long long)impl->verifyBytes},
+        {"object_write_ms", double(impl->writeObjectNs) / 1e6},
         {"actor_queued_calls", (long long)impl->actorQueuedCalls},
         {"actor_inline_calls", (long long)impl->actorInlineCalls},
         {"rebuild_valid", (long long)impl->rebuildValid},

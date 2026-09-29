@@ -1122,7 +1122,8 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                        "sqlite_sync=%s data_sync_ms=%.1f/%.0f control_sync_ms=%.1f/%.0f "
                        "record_hash=%.1f/%.1fMiB metadata_encode_ms=%.1f ref_walk_ms=%.1f "
                        "precheck_scan_ms=%.1f actor_wait_ms=%.1f actor_queue_ms=%.1f actor_exec_ms=%.1f "
-                       "metadata_hash_ms=%.1f live_checkpoints=%.0f live_bytes=%.0f.\n",
+                       "metadata_hash_ms=%.1f object_verify_ms=%.1f/%.0fMiB object_write_ms=%.1f "
+                       "commit_lock_ms=%.1f actor_cpu_ms=%.1f live_checkpoints=%.0f live_bytes=%.0f.\n",
                        v4["object_pack_ms"].number_value(), v4["catalog_apply_ms"].number_value(),
                        v4["journal_write_ms"].number_value(), v4["journal_sync_ms"].number_value(),
                        v4["dir_syncs"].number_value(), v4["dir_sync_ms"].number_value(),
@@ -1136,6 +1137,10 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                        v4["precheck_scan_ms"].number_value(), v4["actor_wait_ms"].number_value(),
                        v4["actor_queue_ms"].number_value(), v4["actor_exec_ms"].number_value(),
                        v4["metadata_hash_ms"].number_value(),
+                       v4["object_verify_ms"].number_value(),
+                       v4["object_verify_bytes"].number_value()/1048576.0,
+                       v4["object_write_ms"].number_value(), v4["commit_lock_ms"].number_value(),
+                       v4["actor_cpu_ms"].number_value(),
                        v4["live_checkpoints"].number_value(), v4["live_bytes"].number_value());
             }
         }
