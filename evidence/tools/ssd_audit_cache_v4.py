@@ -219,6 +219,28 @@ class Audit:
                 meta = json.loads(descriptors[(identity, key)])
                 if meta.get('state') not in objects:
                     self.fail('描述引用的 state 对象缺失 key=%s' % key[:16])
+                # 盲区 #2（2026-09-30 第二次故障注入发现）：描述符里除 state 外，还内嵌
+                # kv / linear / speculative 的 chunks[].sha256 以及 *_chunks 数组；恢复路径
+                # 会拿这些引用查对象表，缺失即 invalid_chunk_reference。旧审计只看 state。
+                # 注意：**不能**把描述符里所有 64 位十六进制串都当引用——prefix/family_identity
+                # 也是 64 位十六进制，那样会误报（我第一版就踩了这个坑）。
+                refs = set()
+                if isinstance(meta.get('state'), str):
+                    refs.add(meta['state'])
+                def take_chunks(node):
+                    if isinstance(node, list):
+                        for item in node:
+                            if isinstance(item, dict) and isinstance(item.get('sha256'), str):
+                                refs.add(item['sha256'])
+                            elif isinstance(item, dict) and isinstance(item.get('chunks'), list):
+                                take_chunks(item['chunks'])
+                    elif isinstance(node, dict):
+                        take_chunks(node.get('chunks'))
+                for fieldname in ('kv', 'linear', 'speculative', 'linear_chunks', 'speculative_chunks'):
+                    take_chunks(meta.get(fieldname))
+                for ref in refs:
+                    if ref not in objects:
+                        self.fail('描述引用的对象缺失 key=%s hash=%s' % (key[:16], ref[:16]))
         # 内容指纹：对"排序后的对象哈希+长度"取摘要。用于对比两次运行是否逐字节一致
         # （打包并行化改造必须与串行版产出同一份字节，本指纹给出可复核的判据）。
         import hashlib as _hashlib
