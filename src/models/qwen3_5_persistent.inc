@@ -1103,6 +1103,8 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
     if (state.failed) return;
     // [export-profile] 写盘 5 段计时：定位单线程 worker 的 CPU 热点
     double exD2h=0, exStore=0, exLinear=0, exSpec=0, exCommit=0;
+    // §④ 前置定位：把 linear/spec 各自拆成"打包"与"算摘要+暂存"
+    double exLinearPack=0, exLinearStore=0, exSpecPack=0, exSpecStore=0;
     auto exNow = [] { return std::chrono::steady_clock::now(); };
     auto exMs = [](const std::chrono::steady_clock::time_point &a,
                    const std::chrono::steady_clock::time_point &b) {
@@ -1203,16 +1205,21 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
             }
             Check(packed.size() <= HostLimit(), "ssd_linear_pack_budget");
         }
+        exLinearPack += exMs(linearStart, exNow());
         const size_t linearBytes = packed.size();
+        const auto linearStoreStart = exNow();
         auto linearChunks = StoreHashed(writer, linearBytes,[&](size_t offset,char *out,size_t count) {
             memcpy(out,packed.data()+offset,count);
         }, 1);
+        exLinearStore += exMs(linearStoreStart, exNow());
         std::vector<char>().swap(packed);
         exLinear += exMs(linearStart, exNow());
         const auto specStart = exNow();
         std::vector<char> speculativePacked;
         Json speculative = SaveSpeculative(speculativePacked, *job.snapshot);
+        exSpecPack += exMs(specStart, exNow());
         const size_t speculativeBytes = speculativePacked.size();
+        const auto specStoreStart = exNow();
         Json::array speculativeChunks;
         if (speculativeBytes > 0) {
             speculativeChunks = StoreHashed(writer, speculativeBytes,
@@ -1220,6 +1227,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                     memcpy(out,speculativePacked.data()+offset,count);
                 }, 2);
         }
+        exSpecStore += exMs(specStoreStart, exNow());
         exSpec += exMs(specStart, exNow());
         const auto commitStart = exNow();
         const bool published = writer.Commit(job.key,Json::object{{"kind","prefix"},{"length",job.length},
@@ -1242,9 +1250,11 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
             if (i == 2) hashWaitSpec = wait;
         }
         const double hashWaitStore = hashWaitMs - hashWaitLinear - hashWaitSpec;
-        printf("[Prefix SSD] export-profile: tokens=%d d2h_ms=%.1f store_ms=%.1f linear_ms=%.1f spec_ms=%.1f commit_ms=%.1f total_ms=%.1f hash_submit_ms=%.1f hash_wait_ms=%.1f hash_wait_store_ms=%.1f hash_wait_linear_ms=%.1f hash_wait_spec_ms=%.1f hash_mode=%s.\n",
+        printf("[Prefix SSD] export-profile: tokens=%d d2h_ms=%.1f store_ms=%.1f linear_ms=%.1f spec_ms=%.1f commit_ms=%.1f total_ms=%.1f linear_pack_ms=%.1f linear_store_ms=%.1f spec_pack_ms=%.1f spec_store_ms=%.1f hash_submit_ms=%.1f hash_wait_ms=%.1f hash_wait_store_ms=%.1f hash_wait_linear_ms=%.1f hash_wait_spec_ms=%.1f hash_mode=%s.\n",
                job.length,exD2h,exStore,exLinear,exSpec,exCommit,
-               exD2h+exStore+exLinear+exSpec+exCommit,hashSubmitMs,hashWaitMs,
+               exD2h+exStore+exLinear+exSpec+exCommit,
+               exLinearPack,exLinearStore,exSpecPack,exSpecStore,
+               hashSubmitMs,hashWaitMs,
                hashWaitStore,hashWaitLinear,hashWaitSpec,
                PooledHashEnabled() ? "pool" : "inline");
         fflush(stdout);
