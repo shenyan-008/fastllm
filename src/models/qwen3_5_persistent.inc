@@ -155,26 +155,39 @@ class Qwen35PersistentCache {
         if (total == 0) return chunks;
         // §23（④）：整段**一次批量提交**——线程只交接一次，而不是每 8MiB 一次。
         if (bytes <= HashPoolBytes()) {
+            // §23 修正：**切成 W 份**交给 W 个 worker 真并行（上一版把整段放进一个任务，
+            // 只由一个 worker 串行算完，实测比内联慢 350ms——已由 A/B 证伪）。
+            // 交付仍按提交顺序，合并后与串行分块顺序完全一致。
+            const size_t workers = size_t(std::max(1, RequestedHashWorkers()));
+            const size_t slices = std::min(workers, total);
             const auto submitStart = std::chrono::steady_clock::now();
-            std::vector<std::string> payloads;
-            payloads.reserve(total);
-            for (size_t i = 0; i < total; ++i) {
-                std::string payload(std::min(chunk, bytes - i * chunk), '\0');
-                read(i * chunk, payload.data(), payload.size());
-                payloads.push_back(std::move(payload));
+            size_t first = 0;
+            for (size_t slice = 0; slice < slices; ++slice) {
+                const size_t count = (total - first) / (slices - slice);
+                std::vector<std::string> payloads;
+                payloads.reserve(count);
+                for (size_t i = 0; i < count; ++i) {
+                    const size_t position = first + i;
+                    std::string payload(std::min(chunk, bytes - position * chunk), '\0');
+                    read(position * chunk, payload.data(), payload.size());
+                    payloads.push_back(std::move(payload));
+                }
+                first += count;
+                Check(hashPool->SubmitBatch({uint64_t(slice + 1), uint64_t(total)},
+                                            std::move(payloads)), "ssd_hash_batch_submit");
             }
-            Check(hashPool->SubmitBatch({uint64_t(total), uint64_t(total)}, std::move(payloads)),
-                  "ssd_hash_batch_submit");
             const auto takeStart = std::chrono::steady_clock::now();
-            fastllm::prefix_write::TicketId batchTicket;
-            std::vector<fastllm::prefix_write::HashedChunk> batch;
-            Check(hashPool->TakeOrderedBatch(batchTicket, batch, 600000), "ssd_hash_batch_take");
-            const auto takeEnd = std::chrono::steady_clock::now();
-            for (auto &item : batch) {
-                Check(item.Valid(), "ssd_hash_batch_invalid");
-                const auto entry = writer.StoreVerified(std::move(item));
-                for (const auto &one : entry) chunks.push_back(one);
+            for (size_t slice = 0; slice < slices; ++slice) {
+                fastllm::prefix_write::TicketId batchTicket;
+                std::vector<fastllm::prefix_write::HashedChunk> batch;
+                Check(hashPool->TakeOrderedBatch(batchTicket, batch, 600000), "ssd_hash_batch_take");
+                for (auto &item : batch) {
+                    Check(item.Valid(), "ssd_hash_batch_invalid");
+                    const auto entry = writer.StoreVerified(std::move(item));
+                    for (const auto &one : entry) chunks.push_back(one);
+                }
             }
+            const auto takeEnd = std::chrono::steady_clock::now();
             storeSubmitMs[index] += std::chrono::duration<double,std::milli>(takeStart-submitStart).count();
             storeTakeMs[index] += std::chrono::duration<double,std::milli>(takeEnd-takeStart).count();
             return chunks;
