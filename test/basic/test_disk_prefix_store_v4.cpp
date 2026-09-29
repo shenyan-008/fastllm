@@ -86,11 +86,15 @@ static void writeReadRecover(const fs::path &root) {
         CHECK(store->Load("key-a", identity, loaded, error));
         CHECK(identity == identity1 && loaded.size() == 2);
         CHECK(loaded[0] == first.bytes && loaded[1] == second.bytes);
-        // A hash that does not match the bytes it claims is refused.
+        // A hash that does not match the bytes it claims is refused —— 这是
+        // FASTLLM_PREFIX_CACHE_STRICT_VERIFY=1 的写侧严格模式（§22.4.4 乙案：
+        // 默认关闭写前重算，读回/重建仍逐对象校验，见 strictVerifyOffStillSafe）。
         auto forged = first;
         forged.hash = DiskPrefixCache::Digest("something else");
+        setenv("FASTLLM_PREFIX_CACHE_STRICT_VERIFY", "1", 1);
         CHECK(!store->Commit("key-bad", identity1, {forged}, nullptr, error));
         CHECK(error == "v4_object_checksum");
+        unsetenv("FASTLLM_PREFIX_CACHE_STRICT_VERIFY");
         // Reading an unknown key reports rather than inventing data.
         CHECK(!store->Load("missing", identity, loaded, error));
         CHECK(error == "v4_root_missing");
@@ -275,8 +279,10 @@ static void v4CacheInterface(const fs::path &root) {
         // §14：提交等待必须拆成"排队"与"执行"两段；本次提交至少执行过，计数必须动。
         CHECK(profile["actor_queued_calls"].number_value() + profile["actor_inline_calls"].number_value() > 0);
         CHECK(profile["actor_exec_ms"].number_value() > 0);
-        // §22.3：逐对象校验与对象写入必须真的被计到；校验字节数>0 说明提交路径确实重算过摘要。
-        CHECK(profile["object_verify_bytes"].number_value() > 0);
+        // §22.4.4 乙案：默认不重算写侧摘要 → 计数应为 0（严格模式的对应断言见
+        // strictVerifyOffStillSafe，两处合起来证明开关两侧行为都被测到）。
+        unsetenv("FASTLLM_PREFIX_CACHE_STRICT_VERIFY");
+        CHECK(profile["object_verify_bytes"].number_value() == 0);
         CHECK(profile["actor_cpu_ms"].number_value() > 0);
         // 状态正文确实被序列化并摘要过：字节数必须大于 0（否则计数是死的）。
         CHECK(profile["metadata_bytes"].number_value() > 0);
@@ -443,6 +449,92 @@ static void catalogActorSerializes(const fs::path &root) {
 
 
 // §14 计时：日志写入与同步必须分开计量且单调累计
+// §22.4.4 乙案（写侧复核默认关闭）：必须实测证明"关掉写前复核后，数据仍安全准确"。
+// 三道底线：①默认关闭时确实没有重算（计数为 0）；②开关打开时确实重算（计数>0）；
+// ③盘上 payload 被破坏后，读回必须 fail closed（v4_object_checksum），绝不返回坏字节。
+static void strictVerifyOffStillSafe(const fs::path &root) {
+    std::string error;
+    const auto object = MakeObject(std::string(4096, 'B'), 1);
+    const std::string key = DiskPrefixCache::Digest("strict-key");
+    const std::string identity = DiskPrefixCache::Digest("strict-identity");
+    unsetenv("FASTLLM_PREFIX_CACHE_STRICT_VERIFY");
+    {
+        auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        uint64_t sequence = 0;
+        CHECK(store->CommitCheckpoint(key, identity, {object},
+                                      "{\"state\":\"" + DiskPrefixCache::Digest("ss") + "\"}",
+                                      &sequence, error));
+        const std::string profile = store->Profile();
+        CHECK(profile.find("\"object_verify_bytes\": 0") != std::string::npos);
+        std::string loadedIdentity;
+        std::vector<std::string> loaded;
+        CHECK(store->Load(key, loadedIdentity, loaded, error));
+        CHECK(loaded.size() == 1 && loaded[0] == object.bytes);
+    }
+    {
+        setenv("FASTLLM_PREFIX_CACHE_STRICT_VERIFY", "1", 1);
+        auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (store) {
+            const auto other = MakeObject(std::string(4096, 'C'), 1);
+            uint64_t sequence = 0;
+            CHECK(store->CommitCheckpoint(DiskPrefixCache::Digest("strict-key-2"), identity, {other},
+                                          "{\"state\":\"" + DiskPrefixCache::Digest("s2") + "\"}",
+                                          &sequence, error));
+            const std::string profile = store->Profile();
+            CHECK(profile.find("\"object_verify_bytes\": 0") == std::string::npos);
+        }
+        unsetenv("FASTLLM_PREFIX_CACHE_STRICT_VERIFY");
+    }
+    {
+        const fs::path log = fs::path(root) / "v4" / "control.log";
+        std::string bytes = ReadAll(log);
+        std::vector<fastllm::prefix_v4::ScannedRecord> records;
+        CHECK(fastllm::prefix_v4::ScanControlLog(bytes.data(), bytes.size(), records, error) ==
+              fastllm::prefix_v4::LogClassification::Complete);
+        bool flipped = false;
+        for (const auto &record : records) {
+            if (record.header.type != fastllm::prefix_v4::kRecordObjectBatch) continue;
+            const char *payload = bytes.data() + record.offset + fastllm::prefix_v4::kRecordHeaderBytes;
+            const std::string payloadText(payload, size_t(record.header.payloadBytes));
+            std::vector<fastllm::prefix_v4::ObjectEntry> entries;
+            std::string region;
+            if (!fastllm::prefix_v4::DecodeObjectBatchPayload(payloadText.data(), payloadText.size(),
+                                                             entries, region, error)) {
+                continue;
+            }
+            for (const auto &entry : entries) {
+                if (entry.hash != object.hash) continue;
+                const size_t tableBytes = 16 + entries.size() * 88;
+                const size_t regionStart = (tableBytes + 7) & ~size_t(7);
+                const size_t absolute = size_t(record.offset) +
+                    fastllm::prefix_v4::kRecordHeaderBytes + regionStart + size_t(entry.offset);
+                CHECK(absolute < bytes.size());
+                bytes[absolute] = char(bytes[absolute] ^ 0x5A);   // 只坏 payload，不动对象表与记录摘要
+                flipped = true;
+                break;
+            }
+            if (flipped) break;
+        }
+        CHECK(flipped);
+        {
+            std::ofstream out(log, std::ios::binary | std::ios::trunc);
+            out.write(bytes.data(), std::streamsize(bytes.size()));
+        }
+        auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (store) {
+            std::string loadedIdentity;
+            std::vector<std::string> loaded;
+            std::string loadError;
+            CHECK(!store->Load(key, loadedIdentity, loaded, loadError));
+            CHECK(loadError == "v4_object_checksum");
+        }
+    }
+}
+
 static void journalTimingCounters(const fs::path &root) {
     const auto before = fastllm::prefix_v4::JournalStatsSnapshot();
     std::string error;
@@ -873,6 +965,7 @@ int main() {
         crossProcessAppendLease(tmp / "root-lease");
         journalTimingCounters(tmp / "journal-timing");
         profileDiagnostics(tmp / "profile");
+        strictVerifyOffStillSafe(tmp / "strict-verify");
         rebuildRejectsCorruptPayload(tmp / "rebuild-corrupt");
         v4RejectsInvalidState(tmp / "v4-state");
         eraseTombstoneCorruptionFailsClosed(tmp / "erase-corrupt");

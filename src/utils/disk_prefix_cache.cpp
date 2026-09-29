@@ -71,11 +71,9 @@ inline uint64_t ProfNs(const std::chrono::steady_clock::time_point &a,
 // [S1] 写盘严格校验开关：默认关闭"逐对象二次哈希"（对象内容在读回时仍逐个校验），
 // 设 FASTLLM_PREFIX_CACHE_STRICT_VERIFY=1 可恢复写盘时的逐对象重算校验。
 inline bool StrictVerifyEnabled() {
-    static const bool enabled = [] {
-        const char *value = std::getenv("FASTLLM_PREFIX_CACHE_STRICT_VERIFY");
-        return value != nullptr && value[0] != 0 && value[0] != '0';
-    }();
-    return enabled;
+    // 运行时读取（不再缓存）：既便于 CPU 测试验证开关两侧行为，也允许运行中调整。
+    const char *value = std::getenv("FASTLLM_PREFIX_CACHE_STRICT_VERIFY");
+    return value != nullptr && value[0] != 0 && value[0] != '0';
 }
 // ===== [store-profile] 结束 =====
 
@@ -2402,17 +2400,26 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         }
         // Every declared object must actually hash to its own name before it is
         // written: an unverified hash must never be published as data.
-        const uint64_t verifyStart = NowNs();
+        // 每对象的摘要格式（64 位十六进制）必须始终成立：这是结构约束，代价可忽略。
         for (const auto &object : objects) {
-            impl->verifyBytes += object.bytes.size();
-            if (!prefix_v4::IsDigest(object.hash) ||
-                DiskPrefixCache::Digest(object.bytes) != object.hash) {
-                impl->verifyNs += NowNs() - verifyStart;
-                error = "v4_object_checksum";
-                return false;
-            }
+            if (!prefix_v4::IsDigest(object.hash)) { error = "v4_object_checksum"; return false; }
         }
-        impl->verifyNs += NowNs() - verifyStart;
+        // 写盘前的"逐对象重算 SHA256"默认关闭（方案 §22.4.4 乙案，与 v3 的
+        // IndexPacked 二次哈希同一处理方式）：对象内容的正确性由读回路径
+        // Impl::ObjectBytes() 与重建路径逐对象重算兜底，两者都不受本开关影响。
+        // 需要"写之前也必须验"时设 FASTLLM_PREFIX_CACHE_STRICT_VERIFY=1。
+        if (StrictVerifyEnabled()) {
+            const uint64_t verifyStart = NowNs();
+            for (const auto &object : objects) {
+                impl->verifyBytes += object.bytes.size();
+                if (DiskPrefixCache::Digest(object.bytes) != object.hash) {
+                    impl->verifyNs += NowNs() - verifyStart;
+                    error = "v4_object_checksum";
+                    return false;
+                }
+            }
+            impl->verifyNs += NowNs() - verifyStart;
+        }
         // §11.4：配额必须**在写之前**预约——把待写入字节连同记录头/对象表/对齐开销
         // 一起算进来；不够就先按 FIFO 持久化 ERASE 退掉最老的检查点，仍不够则 fail
         // closed（绝不允许"写完才发现超配额"）。
