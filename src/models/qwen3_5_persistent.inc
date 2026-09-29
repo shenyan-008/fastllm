@@ -1404,6 +1404,19 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                hashWaitStore,hashWaitLinear,hashWaitSpec,
                PooledHashEnabled() ? "pool" : "inline");
         fflush(stdout);
+        // S4（计划 §17.3 要求）：每检查点采一次高水位相关量——队列、主机信用、池在途字节、
+        // D2-stream 待拷贝/占槽。峰值由离线分析取 max，避免"只有均值、看不到尖峰"。
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            const uint64_t credits = coordinator ? coordinator->HostCreditsInUse() : 0;
+            printf("[Prefix SSD] ssd-watermark: queued=%zu working=%d host_credits=%llu pool_inflight=%llu d2_pending=%llu d2_slots=%d host_limit=%llu.\n",
+                   queue.size(), (int)working, (unsigned long long)credits,
+                   (unsigned long long)(hashPool ? hashPool->InFlightBytes() : 0),
+                   (unsigned long long)(d2Stream ? d2Stream->Pending() : 0),
+                   d2Stream ? d2Stream->SlotsInUse() : 0,
+                   (unsigned long long)HostLimit());
+            fflush(stdout);
+        }
     }
     // [store-profile] 写盘路径子项计数：验证"同一批字节被 SHA256 算了 3 遍"
     {
