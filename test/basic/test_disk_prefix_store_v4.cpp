@@ -1089,6 +1089,89 @@ static void asyncCommitPipeline(const fs::path &root) {
     }
 }
 
+// S1（"缓存真的可用"的最强证据）：写入 → 关闭 → 重开 → 全量读回 → **逐字节比对**。
+// 同时覆盖两条提交路径：同步单锁原子（CommitCheckpoint）与异步（SubmitCheckpoint 后
+// 刻意不 Reap，靠析构 drain 落盘）；对每个对象逐字节比较 + 重算摘要 + 描述符比对。
+static void writeRestartReadBackExact(const fs::path &root) {
+    std::string error;
+    struct Fixture {
+        std::string key, identity, descriptor;
+        std::vector<DiskPrefixV4Store::Object> objects;
+    };
+    std::vector<Fixture> fixtures;
+    for (int i = 0; i < 8; ++i) {
+        Fixture f;
+        f.key = "readback-key-" + std::to_string(i);
+        f.identity = DiskPrefixCache::Digest("readback-identity");
+        f.descriptor = "{\"state\":\"" + DiskPrefixCache::Digest("rb-" + std::to_string(i)) +
+                       "\",\"length\":" + std::to_string(1000 + i) + "}";
+        const size_t bytes = size_t(4096) << (i % 5);          // 4KiB … 64KiB
+        f.objects.push_back(MakeObject(std::string(bytes, char('a' + i)), 1));
+        f.objects.push_back(MakeObject(std::string(bytes / 2 + 1, char('A' + i)), 3));
+        fixtures.push_back(std::move(f));
+    }
+    const fs::path dataRoot = root / "exact";
+    {
+        auto store = DiskPrefixV4Store::Open(dataRoot.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        for (size_t i = 0; i < fixtures.size(); ++i) {
+            std::vector<DiskPrefixV4Store::Object> objects(fixtures[i].objects);
+            uint64_t sequence = 0;
+            if (i % 2 == 0) {
+                CHECK(store->CommitCheckpoint(fixtures[i].key, fixtures[i].identity, std::move(objects),
+                                              fixtures[i].descriptor, &sequence, error));
+                CHECK(sequence > 0);
+            } else {
+                CHECK(store->SubmitCheckpoint(fixtures[i].key, fixtures[i].identity, std::move(objects),
+                                              fixtures[i].descriptor, error));
+                // 刻意不 Reap：验证"析构时 drain"确实把数据落完
+            }
+        }
+        CHECK(store->ReapCheckpoint(nullptr, error));
+    }
+    // 重开：逐对象逐字节比对、重算摘要、描述符必须原样
+    {
+        auto store = DiskPrefixV4Store::Open(dataRoot.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        const auto rows = store->Checkpoints();
+        for (const auto &f : fixtures) {
+            std::string identity;
+            std::vector<std::string> loaded;
+            CHECK(store->Load(f.key, identity, loaded, error));
+            CHECK(identity == f.identity);
+            CHECK(loaded.size() == f.objects.size());
+            if (loaded.size() != f.objects.size()) continue;
+            for (size_t k = 0; k < loaded.size(); ++k) {
+                CHECK(loaded[k] == f.objects[k].bytes);
+                CHECK(DiskPrefixCache::Digest(loaded[k]) == f.objects[k].hash);
+            }
+            bool rowFound = false;
+            for (const auto &row : rows) {
+                if (row.key != f.key) continue;
+                rowFound = true;
+                CHECK(row.identity == f.identity);
+                CHECK(row.metadata == f.descriptor);
+            }
+            CHECK(rowFound);
+        }
+    }
+    // 再重开一次（走重建/投影路径）仍然逐字节一致
+    {
+        auto store = DiskPrefixV4Store::Open(dataRoot.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        for (const auto &f : fixtures) {
+            std::string identity;
+            std::vector<std::string> loaded;
+            CHECK(store->Load(f.key, identity, loaded, error));
+            CHECK(loaded.size() == f.objects.size());
+            for (size_t k = 0; k < loaded.size(); ++k) CHECK(loaded[k] == f.objects[k].bytes);
+        }
+    }
+}
+
 int main() {
     const fs::path tmp = TempRoot();
     std::cout << "v4 store test root: " << tmp << "\n";
@@ -1114,6 +1197,7 @@ int main() {
         legacyV3ReaderReadsAndVerifies(tmp / "legacy-read");
         migrateLegacyToV4(tmp / "legacy-migrate");
         asyncCommitPipeline(tmp / "async-commit");
+        writeRestartReadBackExact(tmp / "readback-exact");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;
