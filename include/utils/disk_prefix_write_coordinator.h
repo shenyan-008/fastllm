@@ -205,6 +205,23 @@ public:
     // 取回下一个"按提交顺序"已完成的结果；超时返回 false。
     virtual bool TakeOrdered(TicketId &ticket, std::string &digest, uint64_t timeoutMs) = 0;
     virtual bool TakeOrderedChunk(TicketId &ticket, HashedChunk &chunk, uint64_t timeoutMs) = 0;
+    // §23（④ 第一步）：**一次任务算多块** —— 把一个区段的所有分块放进同一个任务，
+    // 线程交接从"每块一次"降到"每区段一次"（此前 8MiB/次交接导致池化负收益）。
+    // 默认实现退化为逐块提交，便于既有实现不改也能编译。
+    virtual bool SubmitBatch(const TicketId &ticket, std::vector<std::string> payloads) {
+        for (auto &payload : payloads) {
+            if (!Submit(ticket, std::move(payload))) return false;
+        }
+        return true;
+    }
+    virtual bool TakeOrderedBatch(TicketId &ticket, std::vector<HashedChunk> &chunks,
+                                  uint64_t timeoutMs) {
+        chunks.clear();
+        HashedChunk chunk;
+        if (!TakeOrderedChunk(ticket, chunk, timeoutMs)) return false;
+        chunks.push_back(std::move(chunk));
+        return true;
+    }
     virtual uint64_t InFlight() const = 0;
     virtual uint64_t InFlightBytes() const = 0;
     virtual void Stop() = 0;

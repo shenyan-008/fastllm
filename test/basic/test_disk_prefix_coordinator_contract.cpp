@@ -426,6 +426,44 @@ static void d2StreamPipeline() {
     CHECK(!stream->Submit({1, 8}, 8, oneMiB));
 }
 
+// §23（④ 第一步）：一次任务算多块 —— 交接次数从"每块一次"降到"每批一次"，
+// 摘要与字节仍按提交顺序成对交付，预算超限仍必须拒绝。
+static void hashPoolBatch() {
+    auto pool = CreateHashPackPool(size_t(16) << 20, 2);
+    CHECK(pool != nullptr);
+    if (!pool) return;
+    std::vector<std::string> first{"alpha", std::string(1024, 'b'), "gamma"};
+    CHECK(pool->SubmitBatch({1, 0}, first));
+    std::vector<std::string> second{"delta"};
+    CHECK(pool->SubmitBatch({1, 1}, second));
+    TicketId ticket;
+    std::vector<HashedChunk> chunks;
+    CHECK(pool->TakeOrderedBatch(ticket, chunks, 5000));
+    CHECK(ticket.sequence == 0);
+    CHECK(chunks.size() == 3);
+    if (chunks.size() == 3) {
+        std::string digest, payload;
+        CHECK(chunks[0].Take(digest, payload));
+        CHECK(digest == Sha256Hex("alpha") && payload == "alpha");
+        CHECK(chunks[1].Take(digest, payload));
+        CHECK(digest == Sha256Hex(std::string(1024, 'b')) && payload == std::string(1024, 'b'));
+        CHECK(chunks[2].Take(digest, payload));
+        CHECK(digest == Sha256Hex("gamma") && payload == "gamma");
+    }
+    // 第二批按提交顺序在其后取回
+    CHECK(pool->TakeOrderedBatch(ticket, chunks, 5000));
+    CHECK(ticket.sequence == 1 && chunks.size() == 1);
+    // 单块取回与批量混用：批量提交 1 块，用 TakeOrderedChunk 取
+    CHECK(pool->SubmitBatch({1, 2}, {"epsilon"}));
+    HashedChunk single;
+    CHECK(pool->TakeOrderedChunk(ticket, single, 5000));
+    CHECK(single.Valid());
+    // 超预算整批拒绝，不部分接收
+    CHECK(!pool->SubmitBatch({1, 3}, {std::string(size_t(20) << 20, 'x')}));
+    CHECK(pool->InFlight() == 0);
+    pool->Stop();
+}
+
 // §8 去重协议机制层
 static void dedupProtocol() {
     auto registry = CreateDedupRegistry(1, 2);   // generation=1, durable 容量上限 2
@@ -542,6 +580,7 @@ int main() {
         dedupProtocol();
         dedupSchedulerLayer();
         d2StreamPipeline();
+        hashPoolBatch();
         resourceCountersReturnToZero();
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";

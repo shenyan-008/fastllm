@@ -345,8 +345,8 @@ private:
 struct HashEntry {
     bool ready = false;
     TicketId ticket;
-    std::string digest;
-    std::string payload;   // 持有型结果：摘要与其字节必须一起交付，不能被替换
+    std::vector<std::string> digests;    // §23：一个任务可含多个分块
+    std::vector<std::string> payloads;   // 摘要与字节成对交付
     uint64_t bytes = 0;
 };
 
@@ -359,14 +359,23 @@ public:
     ~HashPackPoolImpl() override { Stop(); }
 
     bool Submit(const TicketId &ticket, std::string payload) override {
+        std::vector<std::string> one;
+        one.push_back(std::move(payload));
+        return SubmitBatch(ticket, std::move(one));
+    }
+
+    // §23：一次任务算多块 —— 线程只被唤醒一次，块数再多也不增加交接次数。
+    bool SubmitBatch(const TicketId &ticket, std::vector<std::string> payloads) override {
+        uint64_t bytes = 0;
+        for (const auto &payload : payloads) bytes += payload.size();
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (stopping_) return false;
-            // staging 预算：超了就不接收，调用方据此走 CapacityUnavailable。
-            if (payload.size() > budget_ || inFlightBytes_ > budget_ - payload.size()) return false;
-            inFlightBytes_ += payload.size();
-            entries_[next_++] = {false, ticket, std::string(), std::string(), payload.size()};
-            tasks_.push_back({next_ - 1, std::move(payload)});
+            if (stopping_ || payloads.empty()) return false;
+            if (bytes > budget_ || inFlightBytes_ > budget_ - bytes) return false;
+            inFlightBytes_ += bytes;
+            const uint64_t index = next_++;
+            entries_[index] = HashEntry{false, ticket, {}, {}, bytes};
+            tasks_.push_back({index, std::move(payloads)});
         }
         ready_.notify_one();
         return true;
@@ -379,7 +388,7 @@ public:
             auto head = entries_.find(deliver_);
             if (head != entries_.end() && head->second.ready) {
                 ticket = head->second.ticket;
-                digest = head->second.digest;
+                digest = head->second.digests.empty() ? std::string() : head->second.digests.front();
                 inFlightBytes_ -= head->second.bytes;
                 entries_.erase(head);
                 ++deliver_;
@@ -397,13 +406,40 @@ public:
             auto head = entries_.find(deliver_);
             if (head != entries_.end() && head->second.ready) {
                 ticket = head->second.ticket;
-                std::string digest = std::move(head->second.digest);
-                std::string payload = std::move(head->second.payload);
+                std::string digest = head->second.digests.empty() ? std::string()
+                                                                  : std::move(head->second.digests.front());
+                std::string payload = head->second.payloads.empty() ? std::string()
+                                                                    : std::move(head->second.payloads.front());
                 inFlightBytes_ -= head->second.bytes;
                 entries_.erase(head);
                 ++deliver_;
                 chunk = MakeChunk(std::move(digest), std::move(payload));
                 return chunk.Valid();
+            }
+            if (tasks_.empty() && entries_.empty()) return false;
+            if (done_.wait_until(lock, deadline) == std::cv_status::timeout) return false;
+        }
+    }
+
+    // §23：整批取回（按提交顺序）。
+    bool TakeOrderedBatch(TicketId &ticket, std::vector<HashedChunk> &chunks,
+                          uint64_t timeoutMs) override {
+        std::unique_lock<std::mutex> lock(mutex_);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        for (;;) {
+            auto head = entries_.find(deliver_);
+            if (head != entries_.end() && head->second.ready) {
+                ticket = head->second.ticket;
+                chunks.clear();
+                const size_t count = std::min(head->second.digests.size(), head->second.payloads.size());
+                for (size_t i = 0; i < count; ++i) {
+                    chunks.push_back(MakeChunk(std::move(head->second.digests[i]),
+                                               std::move(head->second.payloads[i])));
+                }
+                inFlightBytes_ -= head->second.bytes;
+                entries_.erase(head);
+                ++deliver_;
+                return !chunks.empty();
             }
             if (tasks_.empty() && entries_.empty()) return false;
             if (done_.wait_until(lock, deadline) == std::cv_status::timeout) return false;
@@ -420,7 +456,7 @@ public:
     }
 
 private:
-    struct Task { uint64_t index; std::string payload; };
+    struct Task { uint64_t index; std::vector<std::string> payloads; };
     void Loop() {
         for (;;) {
             Task task;
@@ -432,13 +468,16 @@ private:
                 tasks_.pop_front();
             }
             // 每个任务独立的哈希上下文：worker 之间不共享任何 EVP 状态。
-            const std::string digest = Sha256Hex(task.payload);
+            // §23：一个任务可含多块，这里一次唤醒就把整批算完。
+            std::vector<std::string> digests;
+            digests.reserve(task.payloads.size());
+            for (const auto &payload : task.payloads) digests.push_back(Sha256Hex(payload));
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 auto found = entries_.find(task.index);
                 if (found != entries_.end()) {
-                    found->second.digest = digest;
-                    found->second.payload = std::move(task.payload);
+                    found->second.digests = std::move(digests);
+                    found->second.payloads = std::move(task.payloads);
                     found->second.ready = true;
                 }
             }

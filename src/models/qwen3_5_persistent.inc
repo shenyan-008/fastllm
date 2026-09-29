@@ -134,6 +134,12 @@ class Qwen35PersistentCache {
         return 4;
     }
     static bool PooledHashEnabled() { return RequestedHashWorkers() > 0; }
+    // ④：批量哈希的池预算（可用环境变量收紧/放宽；默认 192MiB 足以容纳一个区段）
+    static size_t HashPoolBytes() {
+        const char *value = std::getenv("FASTLLM_PREFIX_CACHE_HASH_POOL_MB");
+        const long mb = value ? std::atol(value) : 192;
+        return size_t(mb <= 0 ? 192 : mb) << 20;
+    }
     // §22.4.4 甲：把一段字节交给固定哈希池并行算摘要，再按提交顺序用
     // StoreVerified 提交（池保证"摘要与字节一起移动"，调用方无法伪造 hash）。
     // 同时最多保持 kStoreInflight 个分块在池里，内存有界。
@@ -147,6 +153,32 @@ class Qwen35PersistentCache {
         const size_t total = (bytes + chunk - 1) / chunk;
         DiskPrefixCache::Json::array chunks;
         if (total == 0) return chunks;
+        // §23（④）：整段**一次批量提交**——线程只交接一次，而不是每 8MiB 一次。
+        if (bytes <= HashPoolBytes()) {
+            const auto submitStart = std::chrono::steady_clock::now();
+            std::vector<std::string> payloads;
+            payloads.reserve(total);
+            for (size_t i = 0; i < total; ++i) {
+                std::string payload(std::min(chunk, bytes - i * chunk), '\0');
+                read(i * chunk, payload.data(), payload.size());
+                payloads.push_back(std::move(payload));
+            }
+            Check(hashPool->SubmitBatch({uint64_t(total), uint64_t(total)}, std::move(payloads)),
+                  "ssd_hash_batch_submit");
+            const auto takeStart = std::chrono::steady_clock::now();
+            fastllm::prefix_write::TicketId batchTicket;
+            std::vector<fastllm::prefix_write::HashedChunk> batch;
+            Check(hashPool->TakeOrderedBatch(batchTicket, batch, 600000), "ssd_hash_batch_take");
+            const auto takeEnd = std::chrono::steady_clock::now();
+            for (auto &item : batch) {
+                Check(item.Valid(), "ssd_hash_batch_invalid");
+                const auto entry = writer.StoreVerified(std::move(item));
+                for (const auto &one : entry) chunks.push_back(one);
+            }
+            storeSubmitMs[index] += std::chrono::duration<double,std::milli>(takeStart-submitStart).count();
+            storeTakeMs[index] += std::chrono::duration<double,std::milli>(takeEnd-takeStart).count();
+            return chunks;
+        }
         const size_t inflight = 4;
         size_t submitted = 0, taken = 0;
         while (taken < total) {
@@ -509,7 +541,8 @@ class Qwen35PersistentCache {
             if (useV4) {
                 const int workers = RequestedHashWorkers();
                 if (workers > 0) {
-                    hashPool = fastllm::prefix_write::CreateHashPackPool(size_t(64) << 20, workers);
+                    // ④：整段批量哈希需要一次容纳整个区段（linear/spec/state 最大约 121MiB）
+                    hashPool = fastllm::prefix_write::CreateHashPackPool(HashPoolBytes(), workers);
                     Check(hashPool != nullptr, "ssd_hash_pool");
                 }
             }
