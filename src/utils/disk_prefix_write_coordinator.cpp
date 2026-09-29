@@ -373,6 +373,7 @@ public:
             if (stopping_ || payloads.empty()) return false;
             if (bytes > budget_ || inFlightBytes_ > budget_ - bytes) return false;
             inFlightBytes_ += bytes;
+            if (inFlightBytes_ > peakInFlight_) peakInFlight_ = inFlightBytes_;
             const uint64_t index = next_++;
             entries_[index] = HashEntry{false, ticket, {}, {}, bytes};
             tasks_.push_back({index, std::move(payloads)});
@@ -448,6 +449,7 @@ public:
 
     uint64_t InFlight() const override { std::lock_guard<std::mutex> lock(mutex_); return uint64_t(entries_.size()); }
     uint64_t InFlightBytes() const override { std::lock_guard<std::mutex> lock(mutex_); return inFlightBytes_; }
+    uint64_t InFlightPeak() const override { std::lock_guard<std::mutex> lock(mutex_); return peakInFlight_; }
     void Stop() override {
         { std::lock_guard<std::mutex> lock(mutex_); if (stopping_) return; stopping_ = true; }
         ready_.notify_all();
@@ -490,7 +492,7 @@ private:
     std::vector<std::thread> workers_;
     std::deque<Task> tasks_;
     std::map<uint64_t, HashEntry> entries_;
-    uint64_t next_ = 0, deliver_ = 0, inFlightBytes_ = 0, budget_ = 0;
+    uint64_t next_ = 0, deliver_ = 0, inFlightBytes_ = 0, peakInFlight_ = 0, budget_ = 0;
     bool stopping_ = false;
 };
 

@@ -224,6 +224,9 @@ public:
     }
     virtual uint64_t InFlight() const = 0;
     virtual uint64_t InFlightBytes() const = 0;
+    // S4：池在途字节的**历史峰值**（单调不减）。用于回答"账外内存到底多大"——
+    // 只在 StoreHashed 调用点采样会漏掉批次内部的高点，必须由池自己记。
+    virtual uint64_t InFlightPeak() const = 0;
     virtual void Stop() = 0;
 };
 std::unique_ptr<HashPackPool> CreateHashPackPool(uint64_t stagingBudgetBytes,

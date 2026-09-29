@@ -1420,7 +1420,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
         {
             std::lock_guard<std::mutex> lock(mutex);
             const uint64_t credits = coordinator ? coordinator->HostCreditsInUse() : 0;
-            printf("[Prefix SSD] ssd-watermark: queued=%zu working=%d host_credits=%llu pool_inflight=%llu d2_pending=%llu d2_slots=%d host_limit=%llu pool_peak=%llu d2_pending_peak=%llu d2_slots_peak=%llu.\n",
+            printf("[Prefix SSD] ssd-watermark: queued=%zu working=%d host_credits=%llu pool_inflight=%llu d2_pending=%llu d2_slots=%d host_limit=%llu pool_peak=%llu d2_pending_peak=%llu d2_slots_peak=%llu pool_peak_total=%llu.\n",
                    queue.size(), (int)working, (unsigned long long)credits,
                    (unsigned long long)(hashPool ? hashPool->InFlightBytes() : 0),
                    (unsigned long long)(d2Stream ? d2Stream->Pending() : 0),
@@ -1428,7 +1428,8 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                    (unsigned long long)HostLimit(),
                    (unsigned long long)poolInflightMax,
                    (unsigned long long)d2PendingMax,
-                   (unsigned long long)d2SlotsMax);
+                   (unsigned long long)d2SlotsMax,
+                   (unsigned long long)(hashPool ? hashPool->InFlightPeak() : 0));
             fflush(stdout);
             // 峰值按检查点重置：下一行报告的是"下一张检查点"的峰值
             poolInflightMax = d2PendingMax = d2SlotsMax = 0;
