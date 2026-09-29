@@ -764,6 +764,7 @@ if (UNIT_TEST)
 
         # v4 存储核心：真实写盘、断电恢复、索引重建、空间回收（纯 CPU）。
         add_executable(disk_prefix_store_test test/basic/test_disk_prefix_store_v4.cpp
+            src/utils/disk_prefix_write_coordinator.cpp
             src/utils/disk_prefix_cache.cpp
             src/utils/disk_prefix_format_v4.cpp
             src/utils/disk_prefix_legacy_v3_reader.cpp

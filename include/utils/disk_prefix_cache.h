@@ -4,6 +4,7 @@
 #ifdef FASTLLM_DISK_PREFIX_CACHE
 #include "json11.hpp"
 #include "utils/disk_prefix_legacy_v3_reader.h"
+#include "utils/disk_prefix_write_coordinator.h"
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -51,6 +52,8 @@ public:
         Json::array StoreBytes(size_t bytes,
             const std::function<void(size_t, char *, size_t)> &read,
             const Json &previous = Json());
+        // v4 only: accepts an owned result made by the fixed hash pool.
+        Json::array StoreVerified(prefix_write::HashedChunk &&chunk);
         // State supplies kind, length, family_identity, kv_dtype, provenance.
         // All nested {sha256,bytes} references join the complete commit,
         // including shared KV objects stored by earlier sessions.

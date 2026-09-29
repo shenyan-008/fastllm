@@ -346,6 +346,7 @@ struct HashEntry {
     bool ready = false;
     TicketId ticket;
     std::string digest;
+    std::string payload;   // 持有型结果：摘要与其字节必须一起交付，不能被替换
     uint64_t bytes = 0;
 };
 
@@ -363,7 +364,7 @@ public:
             // staging 预算：超了就不接收，调用方据此走 CapacityUnavailable。
             if (payload.size() > budget_ || inFlightBytes_ > budget_ - payload.size()) return false;
             inFlightBytes_ += payload.size();
-            entries_[next_++] = {false, ticket, std::string(), payload.size()};
+            entries_[next_++] = {false, ticket, std::string(), std::string(), payload.size()};
             tasks_.push_back({next_ - 1, std::move(payload)});
         }
         ready_.notify_one();
@@ -384,6 +385,26 @@ public:
                 return true;
             }
             if (tasks_.empty() && entries_.empty()) return false;   // 没有更多在途任务
+            if (done_.wait_until(lock, deadline) == std::cv_status::timeout) return false;
+        }
+    }
+
+    bool TakeOrderedChunk(TicketId &ticket, HashedChunk &chunk, uint64_t timeoutMs) override {
+        std::unique_lock<std::mutex> lock(mutex_);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        for (;;) {
+            auto head = entries_.find(deliver_);
+            if (head != entries_.end() && head->second.ready) {
+                ticket = head->second.ticket;
+                std::string digest = std::move(head->second.digest);
+                std::string payload = std::move(head->second.payload);
+                inFlightBytes_ -= head->second.bytes;
+                entries_.erase(head);
+                ++deliver_;
+                chunk = MakeChunk(std::move(digest), std::move(payload));
+                return chunk.Valid();
+            }
+            if (tasks_.empty() && entries_.empty()) return false;
             if (done_.wait_until(lock, deadline) == std::cv_status::timeout) return false;
         }
     }
@@ -414,7 +435,11 @@ private:
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 auto found = entries_.find(task.index);
-                if (found != entries_.end()) { found->second.digest = digest; found->second.ready = true; }
+                if (found != entries_.end()) {
+                    found->second.digest = digest;
+                    found->second.payload = std::move(task.payload);
+                    found->second.ready = true;
+                }
             }
             done_.notify_all();
         }
@@ -466,11 +491,13 @@ std::string SemanticDigest(const std::string &text) {
 // §6.1 D2-stream 实现。CUDA 事件/D2H 由回调注入，所以这是纯 CPU 可测的调度。
 class D2StreamImpl final : public D2Stream {
 public:
-    D2StreamImpl(EventReady ready, CopyIntoSlot copy, uint64_t stagingBudgetBytes)
+    D2StreamImpl(EventReady ready, CopyIntoSlot copy, uint64_t stagingBudgetBytes,
+                 HashPackPool *sharedPool)
         : ready_(std::move(ready)), copy_(std::move(copy)),
           stagingBudget_(stagingBudgetBytes ? stagingBudgetBytes : 1),
           slots_(CreatePinnedSlotPool(kPinnedSlots, kSlotBytes)),
-          pool_(CreateHashPackPool(stagingBudgetBytes ? stagingBudgetBytes : 1)) {}
+          shared_(sharedPool),
+          pool_(sharedPool ? nullptr : CreateHashPackPool(stagingBudgetBytes ? stagingBudgetBytes : 1)) {}
 
     ~D2StreamImpl() override { Stop(); }
 
@@ -497,7 +524,7 @@ public:
             const size_t bytes = head.bytes;
             lock.unlock();
             std::string payload = copy_ ? copy_(slot, ticket, bytes) : std::string();
-            const bool accepted = pool_->Submit(ticket, std::move(payload));
+            const bool accepted = (shared_ ? shared_ : pool_.get())->Submit(ticket, std::move(payload));
             lock.lock();
             if (!accepted) {
                 // 哈希池拒收（预算/停止）：立刻归还槽位并报失败，不能假装成功。
@@ -516,7 +543,18 @@ public:
     }
 
     bool TakeOrdered(TicketId &ticket, std::string &digest, uint64_t timeoutMs) override {
-        if (!pool_->TakeOrdered(ticket, digest, timeoutMs)) return false;
+        if (!(shared_ ? shared_ : pool_.get())->TakeOrdered(ticket, digest, timeoutMs)) return false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (hashSlots_.empty()) return false;
+        slots_->Release(hashSlots_.front());
+        hashSlots_.pop_front();
+        return true;
+    }
+
+    // §22.4.4 甲：把"已哈希且字节不可篡改"的结果整体交出去，供 StoreVerified 使用，
+    // 从而不需要在提交路径里重算摘要。
+    bool TakeOrderedChunk(TicketId &ticket, HashedChunk &chunk, uint64_t timeoutMs) override {
+        if (!(shared_ ? shared_ : pool_.get())->TakeOrderedChunk(ticket, chunk, timeoutMs)) return false;
         std::lock_guard<std::mutex> lock(mutex_);
         if (hashSlots_.empty()) return false;
         slots_->Release(hashSlots_.front());
@@ -551,7 +589,8 @@ private:
     CopyIntoSlot copy_;
     uint64_t stagingBudget_;
     std::unique_ptr<PinnedSlotPool> slots_;
-    std::unique_ptr<HashPackPool> pool_;
+    HashPackPool *shared_ = nullptr;      // 非拥有：两个 namespace 共用一个哈希池
+    std::unique_ptr<HashPackPool> pool_;  // 拥有；shared_ 为空时使用
     std::deque<Entry> pending_;
     std::deque<int> hashSlots_;
     std::set<std::string> failed_;
@@ -665,9 +704,9 @@ std::unique_ptr<DedupRegistry> CreateDedupRegistry(uint64_t generation, size_t m
 }
 
 std::unique_ptr<D2Stream> CreateD2Stream(D2Stream::EventReady ready, D2Stream::CopyIntoSlot copy,
-                                        uint64_t stagingBudgetBytes) {
+                                        uint64_t stagingBudgetBytes, HashPackPool *sharedPool) {
     return std::unique_ptr<D2Stream>(
-        new D2StreamImpl(std::move(ready), std::move(copy), stagingBudgetBytes));
+        new D2StreamImpl(std::move(ready), std::move(copy), stagingBudgetBytes, sharedPool));
 }
 
 } // namespace prefix_write

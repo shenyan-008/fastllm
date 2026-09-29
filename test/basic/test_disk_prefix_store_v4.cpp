@@ -4,6 +4,7 @@
 #include "utils/disk_prefix_cache.h"
 #include "utils/disk_prefix_legacy_v3_reader.h"
 #include "utils/disk_prefix_format_v4.h"
+#include "utils/disk_prefix_write_coordinator.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -449,6 +450,54 @@ static void catalogActorSerializes(const fs::path &root) {
 
 
 // §14 计时：日志写入与同步必须分开计量且单调累计
+// §22.4.4 甲（存储侧）：固定哈希池算出的"摘要+持有字节"可直接提交，
+// 提交路径不再重算摘要；读回仍逐对象校验。
+static void storeVerifiedUsesHashPool(const fs::path &root) {
+    using fastllm::prefix_write::HashedChunk;
+    using fastllm::prefix_write::TicketId;
+    using Cache = DiskPrefixCache;
+    const std::string identity = Cache::Digest("verified-identity");
+    const std::string family = Cache::Digest("verified-family");
+    const std::string key = Cache::Digest("verified-key");
+    const std::string payload(200000, 'H');
+    unsetenv("FASTLLM_PREFIX_CACHE_STRICT_VERIFY");
+    auto pool = fastllm::prefix_write::CreateHashPackPool(size_t(8) << 20);
+    CHECK(pool != nullptr);
+    if (!pool) return;
+    {
+        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        auto writer = cache.BeginWrite(payload.size());
+        CHECK(pool->Submit(TicketId{1, 0}, payload));
+        TicketId ticket;
+        HashedChunk chunk;
+        CHECK(pool->TakeOrderedChunk(ticket, chunk, 5000));
+        CHECK(chunk.Valid());
+        CHECK(chunk.Bytes() == payload.size());
+        const auto chunks = writer.StoreVerified(std::move(chunk));
+        CHECK(chunks.size() == 1);
+        CHECK(!chunk.Valid());   // Take() 只能消费一次
+        Cache::Json state = Cache::Json::object{
+            {"kind", "prefix"}, {"length", double(1024)}, {"kv_dtype", "fp8_e4m3"},
+            {"provenance", "native"}, {"prefix", Cache::Digest("prefix")}, {"chunks", chunks}};
+        CHECK(writer.Commit(key, state));
+        // 默认（乙）：写侧不重算；甲的收益正来自这里 —— 摘要由池并行算出，不进提交路径。
+        const auto profile = cache.StorageProfile();
+        CHECK(profile["object_verify_bytes"].number_value() == 0);
+    }
+    {
+        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        auto reader = cache.BeginRead();
+        const auto loaded = reader.Load(key);
+        CHECK(!loaded.is_null());
+        std::string got(payload.size(), '\0');
+        reader.ReadBytes(loaded["chunks"], payload.size(),
+            [&](size_t offset, const char *data, size_t bytes) {
+                memcpy(got.data() + offset, data, bytes); });
+        CHECK(got == payload);
+    }
+    pool->Stop();
+}
+
 // §22.4.4 乙案（写侧复核默认关闭）：必须实测证明"关掉写前复核后，数据仍安全准确"。
 // 三道底线：①默认关闭时确实没有重算（计数为 0）；②开关打开时确实重算（计数>0）；
 // ③盘上 payload 被破坏后，读回必须 fail closed（v4_object_checksum），绝不返回坏字节。
@@ -966,6 +1015,7 @@ int main() {
         journalTimingCounters(tmp / "journal-timing");
         profileDiagnostics(tmp / "profile");
         strictVerifyOffStillSafe(tmp / "strict-verify");
+        storeVerifiedUsesHashPool(tmp / "store-verified");
         rebuildRejectsCorruptPayload(tmp / "rebuild-corrupt");
         v4RejectsInvalidState(tmp / "v4-state");
         eraseTombstoneCorruptionFailsClosed(tmp / "erase-corrupt");

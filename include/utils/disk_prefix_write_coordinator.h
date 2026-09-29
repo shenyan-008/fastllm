@@ -39,12 +39,31 @@ struct ChunkRef {
     uint32_t kind = 0;   // prefix_v4::StorageObjectKind
 };
 
-// Only the coordinator's own factory may build a HashedChunk: an arbitrary
-// caller-supplied hash is never treated as "already verified".
-struct HashedChunk {
-    ChunkRef ref;
-    const char *payload = nullptr;   // owned until the commit releases it
-    size_t payloadBytes = 0;
+// Only HashPackPool can create a valid result. The digest and its owned bytes
+// move together; a caller cannot attach an arbitrary hash to mutable data.
+class HashedChunk {
+    friend class HashPackPool;
+    std::string digest_;
+    std::string payload_;
+    bool valid_ = false;
+    HashedChunk(std::string digest, std::string payload)
+        : digest_(std::move(digest)), payload_(std::move(payload)), valid_(true) {}
+public:
+    HashedChunk() = default;
+    HashedChunk(HashedChunk &&) noexcept = default;
+    HashedChunk &operator=(HashedChunk &&) noexcept = default;
+    HashedChunk(const HashedChunk &) = delete;
+    HashedChunk &operator=(const HashedChunk &) = delete;
+    bool Valid() const { return valid_ && digest_.size() == 64 && !payload_.empty(); }
+    size_t Bytes() const { return payload_.size(); }
+    // Consume exactly once. An already consumed result is invalid.
+    bool Take(std::string &digest, std::string &payload) {
+        if (!Valid()) return false;
+        digest = std::move(digest_);
+        payload = std::move(payload_);
+        valid_ = false;
+        return true;
+    }
 };
 
 // State-ticket lifecycle (§7.2). DURABLE after the index fails must enter
@@ -176,10 +195,16 @@ std::unique_ptr<PinnedSlotPool> CreatePinnedSlotPool(int slots, uint64_t slotByt
 class HashPackPool {
 public:
     virtual ~HashPackPool() = default;
+protected:
+    static HashedChunk MakeChunk(std::string digest, std::string payload) {
+        return HashedChunk(std::move(digest), std::move(payload));
+    }
+public:
     // 非阻塞：超出 staging 预算或已停止时返回 false。
     virtual bool Submit(const TicketId &ticket, std::string payload) = 0;
     // 取回下一个"按提交顺序"已完成的结果；超时返回 false。
     virtual bool TakeOrdered(TicketId &ticket, std::string &digest, uint64_t timeoutMs) = 0;
+    virtual bool TakeOrderedChunk(TicketId &ticket, HashedChunk &chunk, uint64_t timeoutMs) = 0;
     virtual uint64_t InFlight() const = 0;
     virtual uint64_t InFlightBytes() const = 0;
     virtual void Stop() = 0;
@@ -208,6 +233,7 @@ public:
     virtual void PumpCopy() = 0;
     // 按提交顺序取回已完成摘要；超时返回 false。
     virtual bool TakeOrdered(TicketId &ticket, std::string &digest, uint64_t timeoutMs) = 0;
+    virtual bool TakeOrderedChunk(TicketId &ticket, HashedChunk &chunk, uint64_t timeoutMs) = 0;
     virtual int SlotsInUse() const = 0;
     virtual int SlotCapacity() const = 0;
     virtual int SlotPeak() const = 0;
@@ -215,7 +241,8 @@ public:
     virtual void Stop() = 0;
 };
 std::unique_ptr<D2Stream> CreateD2Stream(D2Stream::EventReady ready, D2Stream::CopyIntoSlot copy,
-                                        uint64_t stagingBudgetBytes);
+                                        uint64_t stagingBudgetBytes,
+                                        HashPackPool *sharedPool = nullptr);
 
 // §8 去重协议机制层。
 // 去重键必须由 identity + prefix(前缀键) + provenance + layout/encoding 语义共同派生，

@@ -1363,6 +1363,22 @@ DiskPrefixCache::ReadSession DiskPrefixCache::BeginRead() const {
     Check(impl->healthy,"cache_needs_recovery");
     return ReadSession(std::make_unique<ReadSession::State>(impl));
 }
+// §22.4.4 甲：接收固定哈希池产出的"摘要+持有字节"结果，直接进入待提交区，
+// **不再重算摘要**（结果只能由 HashPackPool 构造，调用方无法伪造 hash）。
+Json::array DiskPrefixCache::WriteSession::StoreVerified(prefix_write::HashedChunk &&chunk) {
+    Check(state && state->owner->healthy,"closed_write_session");
+    Check(state->owner->v4Mode,"store_verified_requires_v4");
+    std::string digest;
+    std::string payload;
+    Check(chunk.Take(digest,payload),"store_verified_invalid_chunk");
+    const size_t count = payload.size();
+    state->v4Chunks.push_back({digest,std::move(payload)});
+    state->written += count;
+    Json::array chunks;
+    chunks.emplace_back(Json::object{{"sha256",digest},{"bytes",double(count)}});
+    return chunks;
+}
+
 Json::array DiskPrefixCache::WriteSession::StoreBytes(size_t bytes,
         const std::function<void(size_t,char *,size_t)> &read,const Json &previous) {
     Check(state && state->owner->healthy,"closed_write_session"); (void)previous;
