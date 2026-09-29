@@ -10,7 +10,7 @@
 """
 import argparse, base64, json, os, sys, threading, time, urllib.request
 
-BASE = "http://127.0.0.1:8080/v1/chat/completions"
+BASE = "http://127.0.0.1:%d/v1/chat/completions" % int(os.environ.get("SSD_PORT", "8080"))
 IMG_DIR = "/mnt/nvme/LLM/0925/测试"
 HISTORY = "/mnt/nvme/LLM/0925/fastllm/build-ssd/mm-scenes-history.json"
 MODEL = "Qwen3.8-27B-FP8"

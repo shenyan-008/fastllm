@@ -1,0 +1,32 @@
+{
+  "enqueued": 4,
+  "committed": 4,
+  "lengths": [
+    4096,
+    8192,
+    12288,
+    14336
+  ],
+  "keys": [
+    "6a9cc4d7ee668cb9971a769a6cd3e95903efd1e1a1c13bdb8d0bb52f4843e86b",
+    "4b2b218671a2477bda13ee6c0b5a8777a9d141c2cb12c2a16e83be814dcdb962",
+    "fd40cc52c07ec7d3831230be7cf4ffa78cabf1768daa01272a3eb9ed5e32b1c3",
+    "218e6ec02517b10110237ae38222ff25e01192d174f9c9553790850077c982d7"
+  ],
+  "write_skipped": [],
+  "capture_skipped": [],
+  "already_present": 0,
+  "size_limit": 16384,
+  "usage": {
+    "prompt_tokens": 15927,
+    "total_tokens": 15929,
+    "completion_tokens": 2,
+    "prompt_tokens_details": {
+      "cached_tokens": 0,
+      "missed_tokens": 15927
+    }
+  },
+  "response_seconds": 10.0730156110003,
+  "total_with_drain_seconds": 11.334226037000008,
+  "expected_tokenizer_tokens": 15927
+}

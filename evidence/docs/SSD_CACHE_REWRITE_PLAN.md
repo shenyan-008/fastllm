@@ -1015,5 +1015,6 @@ root DATA_PROTECTION.md/LIMITS.md用户已确认从未建立，不重复追问�
 | `pack2-serial` / `pack2-parallel` | 打包并行（各 1 轮 21 样本） | **正确性确定**：`object_fingerprint` 两侧完全相同（`5df8ab3d…`）、审计 1/1；**性能 −50ms（−3%）幅度待复验**（提交 `20ce536f`） |
 | `m-interval4096`（已中止，并入 full 批次） | 真 interval4096 | 由 `full-interval4096` 取代 |
 | `full-*`（9 行一次性批次） | 计划 §17.2 全场景一次采齐 | 见 `full-chain.log` 与 `evidence/INDEX.md` |
+| `gap2-*` / `gap3-*`（补跑） | 补齐 full 批次失败/缺失的行 | 长输出 271 token + 接受率 45.31%/46.09%；三路相同前缀第 2/3 路 **cached=30720**（1.8 s / 13.0 s）；三路不同前缀 3×14 committed；v3+strict 6/1。**自造 bug 两次已记 ERR**（库路径带 `..`、同前缀断言/长生成提示词） |
 
 复核方式：对任一 tag，取其 `round-*/server.log` 的 `v4-store-cum` 行做**相邻差分**再取中位；`export-profile` 行给分段。差分脚本不得写 `/tmp`（本人已因此第 4 次违规并记录在 `EXPERIENCE.md`）。
