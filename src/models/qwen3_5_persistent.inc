@@ -159,11 +159,13 @@ class Qwen35PersistentCache {
         return 4;
     }
     static bool PooledHashEnabled() { return RequestedHashWorkers() > 0; }
-    // ④：批量哈希的池预算（可用环境变量收紧/放宽；默认 192MiB 足以容纳一个区段）
+    // ④：批量哈希的池预算（可用环境变量收紧/放宽）。
+    // 2026-09-30 实验改动：默认 192 → 512 MiB —— KV(D2-stream) 与 linear/spec 现在**共用**
+    // 同一个池，三者最坏同时在途约 64 + 121 + 121 MiB，192 MiB 会被拒收（SubmitBatch 返回 false）。
     static size_t HashPoolBytes() {
         const char *value = std::getenv("FASTLLM_PREFIX_CACHE_HASH_POOL_MB");
-        const long mb = value ? std::atol(value) : 192;
-        return size_t(mb <= 0 ? 192 : mb) << 20;
+        const long mb = value ? std::atol(value) : 512;
+        return size_t(mb <= 0 ? 512 : mb) << 20;
     }
     // §22.4.4 甲：把一段字节交给固定哈希池并行算摘要，再按提交顺序用
     // StoreVerified 提交（池保证"摘要与字节一起移动"，调用方无法伪造 hash）。
@@ -599,7 +601,7 @@ class Qwen35PersistentCache {
                     [this](int slot, const fastllm::prefix_write::TicketId &ticket, size_t bytes) {
                         return D2CopyIntoSlot(slot, ticket, bytes);
                     },
-                    fastllm::prefix_write::kSlotBytes * fastllm::prefix_write::kPinnedSlots * 4,
+                    fastllm::prefix_write::kSlotBytes * fastllm::prefix_write::kPinnedSlots * 2,   // 64MiB：与 linear/spec 共用池，收紧流侧在途
                     hashPool.get());
                 Check(d2Stream != nullptr, "ssd_d2_stream");
             }
