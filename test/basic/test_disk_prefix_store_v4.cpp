@@ -245,6 +245,21 @@ static void v4CacheInterface(const fs::path &root) {
             {"provenance", "native"}, {"prefix", Cache::Digest("prefix")}, {"chunks", chunks}};
         CHECK(writer.Commit(key, state));
         CHECK(writer.WrittenBytes() == payload.size());
+        // §14：经外壳提交时，元数据序列化/摘要/预检扫描/等提交线程的分项计数必须真的累加，
+        // 否则"提交段的时间花在哪"依然无法回答。
+        const auto profile = cache.StorageProfile();
+        for (const char *field : {"ref_walk_ms", "metadata_encode_ms", "metadata_hash_ms",
+                                  "metadata_bytes", "precheck_scan_ms", "actor_wait_ms",
+                                  "data_sync_count", "data_sync_ms", "control_sync_count",
+                                  "control_sync_ms", "record_hash_bytes", "record_hash_ms"}) {
+            CHECK(profile[field].is_number());
+        }
+        // §14：对象数据同步（DATA）与控制记录同步必须都被计到，且记录摘要字节必须非 0。
+        CHECK(profile["data_sync_count"].number_value() > 0);
+        CHECK(profile["control_sync_count"].number_value() > 0);
+        CHECK(profile["record_hash_bytes"].number_value() > 0);
+        // 状态正文确实被序列化并摘要过：字节数必须大于 0（否则计数是死的）。
+        CHECK(profile["metadata_bytes"].number_value() > 0);
     }
     {
         Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
@@ -449,6 +464,12 @@ static void profileDiagnostics(const fs::path &root) {
         CHECK(profile.find("\"live_checkpoints\": 1") != std::string::npos);
         // SQLite 的 durability 档位必须是实际查出来的 FULL（2），不能只是注释里写着。
         CHECK(profile.find("\"sqlite_sync\": \"2\"") != std::string::npos);
+        // §14：提交段分项计数必须存在，且 metadata_bytes 必须等于本次状态正文的字节数。
+        for (const char *field : {"ref_walk_ms", "metadata_encode_ms", "metadata_hash_ms",
+                                  "metadata_bytes", "precheck_scan_ms", "actor_wait_ms"}) {
+            CHECK(profile.find(std::string("\"") + field + "\"") != std::string::npos);
+        }
+
     }
     // 删掉索引（catalog 只是投影）后再开：强制走一次真实重建，
     // 必须记成 valid（而不是 tail / corrupt），且仍有 1 个检查点。

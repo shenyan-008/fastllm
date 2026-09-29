@@ -179,6 +179,10 @@ public:
     bool Compact(std::string &error);
     uint64_t LiveCheckpoints() const;
     uint64_t LiveBytes() const;
+    // §14：提交段分项计时入口（供 v3 外壳在同一次提交里累加）。
+    void AddMetadataTiming(uint64_t refWalkNs, uint64_t encodeNs, uint64_t hashNs, size_t bytes);
+    void AddPrecheckTiming(uint64_t scanNs);
+    void AddActorWaitTiming(uint64_t waitNs);
     // §14：结构化诊断（JSON 文本）——控制日志写入/同步、目录同步、打包与索引事务
     // 耗时，以及重建分类计数。只读计数，不影响任何写入路径。
     std::string Profile() const;

@@ -264,6 +264,11 @@ bool ReadWholeFile(const std::string &path, std::string &out, std::string &error
 struct JournalStats {
     uint64_t calls = 0, bytes = 0, writeNs = 0, syncNs = 0;
     uint64_t dirSyncs = 0, dirSyncNs = 0;   // §14：目录同步单独计量
+    // §14 要求 data_sync 与 control_sync 分开：对象批（DATA）落盘同步属前者，
+    // PREPARE/COMMIT/METADATA 等控制记录属后者。
+    uint64_t dataSyncs = 0, dataSyncNs = 0, controlSyncs = 0, controlSyncNs = 0;
+    // §14：record_hash_bytes/ms —— 记录级摘要的字节数与耗时。
+    uint64_t recordHashBytes = 0, recordHashNs = 0;
 };
 JournalStats JournalStatsSnapshot();
 

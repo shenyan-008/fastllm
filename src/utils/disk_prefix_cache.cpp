@@ -1511,13 +1511,24 @@ bool DiskPrefixCache::WriteSession::Commit(const std::string &key,const Json &va
     if (owner->v4Mode) {
         // §17.1「raw tokens 不落盘」+ 引用合法性：v3 路径靠 CollectRefs 做这两件事，
         // v4 分支同样必须做，否则会把原始 token 数组或非法 blob 引用写进对象。
+        const auto refStart = std::chrono::steady_clock::now();
         { Refs validated; CollectRefs(value,validated); }
+        const uint64_t refWalkNs = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - refStart).count());
+        const auto encodeStart = std::chrono::steady_clock::now();
         const std::string stateText=MetadataText(value);
+        const uint64_t encodeNs = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - encodeStart).count());
+        const auto hashStart = std::chrono::steady_clock::now();
         const std::string stateHash=Digest(stateText);
+        const uint64_t hashNs = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - hashStart).count());
+        owner->v4->AddMetadataTiming(refWalkNs, encodeNs, hashNs, stateText.size());
         const std::string descriptor=Json(Json::object{{"family",family},{"kind",kind},
             {"length",double(value["length"].int_value())},{"dtype",FieldString(value,"kv_dtype")},
             {"provenance",FieldString(value,"provenance")},{"prefix",value["prefix"].string_value()},
             {"created",double(NowNs())},{"state",stateHash}}).dump();
+        const auto scanStart = std::chrono::steady_clock::now();
         for (const auto &row:owner->v4->Checkpoints()) {
             if (row.key!=key || row.identity!=owner->identity) continue;
             std::string parseError; const auto previous=Json::parse(row.metadata,parseError);
@@ -1531,6 +1542,8 @@ bool DiskPrefixCache::WriteSession::Commit(const std::string &key,const Json &va
                 previous["length"].int_value()==value["length"].int_value();
             Check(equivalent,"checkpoint_key_conflict");
         }
+        owner->v4->AddPrecheckTiming(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - scanStart).count()));
         std::vector<DiskPrefixV4Store::Object> objects;
         objects.reserve(state->v4Chunks.size()+1);
         for (auto &chunk:state->v4Chunks) {
@@ -2063,6 +2076,9 @@ struct DiskPrefixV4Store::Impl {
     uint64_t pendingBytes = 0;
     // §14 计时/计数（只在 actor 线程累加，单调）
     uint64_t packNs = 0, catalogNs = 0;
+    // §14：提交段的其余分项（此前完全没有计数，导致"约 1 s 花在哪"无法回答）。
+    uint64_t refWalkNs = 0, metadataEncodeNs = 0, metadataHashNs = 0, metadataBytes = 0;
+    uint64_t precheckScanNs = 0, actorWaitNs = 0;
     uint64_t rebuildValid = 0, rebuildTail = 0, rebuildCorrupt = 0, rebuildExcluded = 0;
     // ---- catalog actor（方案 §11.1：每 canonical root 单写者）----
     // 所有会改控制日志/catalog 的操作都在**同一个线程**上执行：sequence 分配、
@@ -2743,9 +2759,13 @@ bool DiskPrefixV4Store::CommitCheckpoint(const std::string &key, const std::stri
                                          const std::vector<Object> &objects,
                                          const std::string &metadata, uint64_t *outSequence,
                                          std::string &error) {
-    return impl->RunActor([&] {
+    const auto waitStart = std::chrono::steady_clock::now();
+    const bool committed = impl->RunActor([&] {
         return CommitCheckpointLocked(key, identity, objects, metadata, outSequence, error);
     }, error);
+    impl->actorWaitNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - waitStart).count());
+    return committed;
 }
 
 bool DiskPrefixV4Store::CommitCheckpointLocked(const std::string &key, const std::string &identity,
@@ -2828,6 +2848,16 @@ bool DiskPrefixV4Store::ImportLegacy(const LegacyV3Reader &reader, const std::st
     return CommitCheckpoint(key, identity, imported, metadata, &sequence, error);
 }
 
+void DiskPrefixV4Store::AddMetadataTiming(uint64_t refWalkNs, uint64_t encodeNs, uint64_t hashNs,
+                                          size_t bytes) {
+    impl->refWalkNs += refWalkNs;
+    impl->metadataEncodeNs += encodeNs;
+    impl->metadataHashNs += hashNs;
+    impl->metadataBytes += bytes;
+}
+void DiskPrefixV4Store::AddPrecheckTiming(uint64_t scanNs) { impl->precheckScanNs += scanNs; }
+void DiskPrefixV4Store::AddActorWaitTiming(uint64_t waitNs) { impl->actorWaitNs += waitNs; }
+
 std::string DiskPrefixV4Store::Profile() const {
     const auto journal = prefix_v4::JournalStatsSnapshot();
     // 计数用整数、耗时才用浮点：json11 的 double 会打成 12 位小数，不适合当计数看。
@@ -2836,10 +2866,24 @@ std::string DiskPrefixV4Store::Profile() const {
         {"journal_bytes", (long long)journal.bytes},
         {"journal_write_ms", double(journal.writeNs) / 1e6},
         {"journal_sync_ms", double(journal.syncNs) / 1e6},
+        // §14：data_sync 与 control_sync 必须分开上报。
+        {"data_sync_count", (long long)journal.dataSyncs},
+        {"data_sync_ms", double(journal.dataSyncNs) / 1e6},
+        {"control_sync_count", (long long)journal.controlSyncs},
+        {"control_sync_ms", double(journal.controlSyncNs) / 1e6},
+        {"record_hash_bytes", (long long)journal.recordHashBytes},
+        {"record_hash_ms", double(journal.recordHashNs) / 1e6},
         {"dir_syncs", (long long)journal.dirSyncs},
         {"dir_sync_ms", double(journal.dirSyncNs) / 1e6},
         {"object_pack_ms", double(impl->packNs) / 1e6},
         {"catalog_apply_ms", double(impl->catalogNs) / 1e6},
+        // §14：提交段分解（此前缺失，正是"约 1088 ms 花在哪"无法回答的原因）
+        {"ref_walk_ms", double(impl->refWalkNs) / 1e6},
+        {"metadata_encode_ms", double(impl->metadataEncodeNs) / 1e6},
+        {"metadata_hash_ms", double(impl->metadataHashNs) / 1e6},
+        {"metadata_bytes", (long long)impl->metadataBytes},
+        {"precheck_scan_ms", double(impl->precheckScanNs) / 1e6},
+        {"actor_wait_ms", double(impl->actorWaitNs) / 1e6},
         {"rebuild_valid", (long long)impl->rebuildValid},
         {"rebuild_uncommitted_tail", (long long)impl->rebuildTail},
         {"rebuild_corrupt_control", (long long)impl->rebuildCorrupt},

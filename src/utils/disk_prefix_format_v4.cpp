@@ -380,7 +380,24 @@ void PutU64To(std::vector<char> &out, uint64_t value) {
 
 // OBJECT_BATCH digests bind only the object table; every other record is small
 // and is digested in full. Append and scan must agree exactly.
+namespace {
+std::atomic<uint64_t> g_recordHashBytes{0}, g_recordHashNs{0};
+uint64_t RecordHashNowNs() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+} // namespace
+
+std::string RecordDigestForImpl(uint32_t type, const char *payload, size_t size);
 std::string RecordDigestFor(uint32_t type, const char *payload, size_t size) {
+    const uint64_t hashStart = RecordHashNowNs();
+    std::string result = RecordDigestForImpl(type, payload, size);
+    g_recordHashBytes.fetch_add(size, std::memory_order_relaxed);
+    g_recordHashNs.fetch_add(RecordHashNowNs() - hashStart, std::memory_order_relaxed);
+    return result;
+}
+
+std::string RecordDigestForImpl(uint32_t type, const char *payload, size_t size) {
     if (type == kRecordObjectBatch) {
         if (size < 16) return "";
         const uint32_t count = GetU32(payload);
@@ -652,6 +669,8 @@ LogClassification ScanControlLog(const char *data, size_t size,
 namespace {
 std::atomic<uint64_t> g_journalCalls{0}, g_journalBytes{0}, g_journalWriteNs{0}, g_journalSyncNs{0};
 std::atomic<uint64_t> g_journalDirSyncs{0}, g_journalDirSyncNs{0};
+std::atomic<uint64_t> g_journalDataSyncs{0}, g_journalDataSyncNs{0};
+std::atomic<uint64_t> g_journalControlSyncs{0}, g_journalControlSyncNs{0};
 uint64_t JournalNowNs() {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -666,6 +685,12 @@ JournalStats JournalStatsSnapshot() {
     stats.syncNs = g_journalSyncNs.load();
     stats.dirSyncs = g_journalDirSyncs.load();
     stats.dirSyncNs = g_journalDirSyncNs.load();
+    stats.dataSyncs = g_journalDataSyncs.load();
+    stats.dataSyncNs = g_journalDataSyncNs.load();
+    stats.controlSyncs = g_journalControlSyncs.load();
+    stats.controlSyncNs = g_journalControlSyncNs.load();
+    stats.recordHashBytes = g_recordHashBytes.load();
+    stats.recordHashNs = g_recordHashNs.load();
     return stats;
 }
 
@@ -725,7 +750,15 @@ bool AppendRecordToFile(const std::string &path, uint32_t type, uint64_t sequenc
     g_journalCalls.fetch_add(1, std::memory_order_relaxed);
     g_journalBytes.fetch_add(physical.size(), std::memory_order_relaxed);
     g_journalWriteNs.fetch_add(writeEnd - writeStart, std::memory_order_relaxed);
-    g_journalSyncNs.fetch_add(JournalNowNs() - writeEnd, std::memory_order_relaxed);
+    const uint64_t syncNs = JournalNowNs() - writeEnd;
+    g_journalSyncNs.fetch_add(syncNs, std::memory_order_relaxed);
+    if (type == kRecordObjectBatch) {
+        g_journalDataSyncs.fetch_add(1, std::memory_order_relaxed);
+        g_journalDataSyncNs.fetch_add(syncNs, std::memory_order_relaxed);
+    } else {
+        g_journalControlSyncs.fetch_add(1, std::memory_order_relaxed);
+        g_journalControlSyncNs.fetch_add(syncNs, std::memory_order_relaxed);
+    }
     // 首次创建控制日志时同步父目录，保证目录项也持久。
     if (!existed) {
         const uint64_t dirStart = JournalNowNs();

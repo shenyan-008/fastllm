@@ -1119,13 +1119,20 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                 printf("[Prefix SSD] v4-store-cum: pack_ms=%.1f catalog_ms=%.1f journal_write_ms=%.1f "
                        "journal_sync_ms=%.1f dir_syncs=%.0f dir_sync_ms=%.1f "
                        "rebuild_valid=%.0f rebuild_tail=%.0f rebuild_corrupt=%.0f rebuild_excluded=%.0f "
-                       "sqlite_sync=%s live_checkpoints=%.0f live_bytes=%.0f.\n",
+                       "sqlite_sync=%s data_sync_ms=%.1f/%.0f control_sync_ms=%.1f/%.0f "
+                       "record_hash=%.1f/%.1fMiB metadata_encode_ms=%.1f ref_walk_ms=%.1f "
+                       "precheck_scan_ms=%.1f actor_wait_ms=%.1f live_checkpoints=%.0f live_bytes=%.0f.\n",
                        v4["object_pack_ms"].number_value(), v4["catalog_apply_ms"].number_value(),
                        v4["journal_write_ms"].number_value(), v4["journal_sync_ms"].number_value(),
                        v4["dir_syncs"].number_value(), v4["dir_sync_ms"].number_value(),
                        v4["rebuild_valid"].number_value(), v4["rebuild_uncommitted_tail"].number_value(),
                        v4["rebuild_corrupt_control"].number_value(), v4["rebuild_excluded_roots"].number_value(),
                        v4["sqlite_sync"].string_value().c_str(),
+                       v4["data_sync_ms"].number_value(), v4["data_sync_count"].number_value(),
+                       v4["control_sync_ms"].number_value(), v4["control_sync_count"].number_value(),
+                       v4["record_hash_ms"].number_value(), v4["record_hash_bytes"].number_value()/1048576.0,
+                       v4["metadata_encode_ms"].number_value(), v4["ref_walk_ms"].number_value(),
+                       v4["precheck_scan_ms"].number_value(), v4["actor_wait_ms"].number_value(),
                        v4["live_checkpoints"].number_value(), v4["live_bytes"].number_value());
             }
         }
