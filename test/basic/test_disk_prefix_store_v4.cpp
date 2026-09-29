@@ -1257,8 +1257,75 @@ static void sharedObjectAfterInjectedFailure(const fs::path &root) {
     }
 }
 
+// 复现（2026-09-30，cache 级）：真机现象是"一次写失败 → 同一请求后续检查点连坐"。
+// store 级最小场景重现不出来，这里升到 cache 级（含状态节点/协调器去重）：写 5 笔，
+// 前缀共享同一个 base 对象（走对象去重），中间某次写被注入失败，然后重开逐笔读回。
+static void cacheLevelCascadeAfterInjectedFailure(const fs::path &root) {
+    using Cache = DiskPrefixCache;
+    const std::string identity = Cache::Digest("cascade-identity");
+    const std::string family = Cache::Digest("cascade-family");
+    const fs::path dataRoot = root / "cascade";
+    const std::string base(64 * 1024, 'b');
+    std::vector<std::string> payloads;
+    for (int i = 0; i < 5; ++i) {
+        payloads.push_back(base + std::string(size_t(1024) * size_t(i + 1), char('0' + i)));
+    }
+    std::vector<std::pair<std::string, size_t>> committed;   // key -> payload index
+    {
+        Cache cache(dataRoot.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        for (size_t i = 0; i < payloads.size(); ++i) {
+            const std::string key = Cache::Digest("cascade-key-" + std::to_string(i));   // 必须是合法摘要
+            bool ok = false;
+            try {
+                auto writer = cache.BeginWrite(payloads[i].size());
+                auto chunks = writer.StoreBytes(payloads[i].size(), [&](size_t off, char *out, size_t n) {
+                    memcpy(out, payloads[i].data() + off, n);
+                });
+                Cache::Json state = Cache::Json::object{{"kind", "prefix"}, {"length", double(1024 * (i + 1))},
+                    {"kv_dtype", "fp8_e4m3"}, {"provenance", "native"},
+                    {"prefix", Cache::Digest("cascade-prefix")}, {"chunks", chunks}};
+                ok = writer.Commit(key, state);
+            } catch (const std::exception &error) {
+                std::fprintf(stderr, "[cascade] commit %zu threw: %s\n", i, error.what());
+            }
+            std::fprintf(stderr, "[cascade] commit %zu = %d\n", i, int(ok));
+            if (ok) committed.emplace_back(key, i);
+        }
+    }
+    {
+        Cache cache(dataRoot.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        auto reader = cache.BeginRead();
+        for (const auto &entry : committed) {
+            try {
+                const auto loaded = reader.Load(entry.first);
+                size_t expected = 0;
+                for (const auto &chunk : loaded["chunks"].array_items()) {
+                    expected += size_t(chunk["bytes"].number_value());
+                }
+                std::string got;
+                got.reserve(expected);
+                reader.ReadBytes(loaded["chunks"], expected, [&](size_t, const char *p, size_t n) {
+                    got.append(p, n);
+                });
+                const bool same = (got == payloads[entry.second]);
+                std::fprintf(stderr, "[cascade] reopen %s bytes=%zu/%zu equal=%d\n",
+                             entry.first.c_str(), got.size(), payloads[entry.second].size(), int(same));
+                CHECK(same);
+            } catch (const std::exception &error) {
+                std::fprintf(stderr, "[cascade] reopen %s FAILED: %s\n", entry.first.c_str(), error.what());
+                CHECK(false);
+            }
+        }
+    }
+}
+
 int main() {
     const fs::path tmp = TempRoot();
+    if (std::getenv("FASTLLM_TEST_ONLY_CASCADE")) {   // 只跑 cache 级连坐复现
+        cacheLevelCascadeAfterInjectedFailure(tmp / "cascade-only");
+        std::cout << (failures ? "FAILED\n" : "PASS cascade-only\n");
+        return failures ? 1 : 0;
+    }
     if (std::getenv("FASTLLM_TEST_ONLY_REPRO")) {   // 精确控制注入时序：只跑复现用例
         sharedObjectAfterInjectedFailure(tmp / "repro-only");
         std::cout << (failures ? "FAILED\n" : "PASS repro-only\n");
