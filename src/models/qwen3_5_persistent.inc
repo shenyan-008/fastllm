@@ -105,6 +105,9 @@ class Qwen35PersistentCache {
     // P3 模型 adapter：请求线程只做"身份描述 + 去重 + 预算预约"，不等待 I/O。
     // 目前先建立实例；把准入判断切到 TryAdmit 的接线按计划下一步进行。
     std::unique_ptr<fastllm::prefix_write::Coordinator> coordinator;
+    // §6.1/§22.4.4 甲：全局共享的固定哈希池（4 worker，不按 rank/namespace 复制）。
+    // v4 模式下对象摘要在这里并行算，提交路径不再串行重算。
+    std::unique_ptr<fastllm::prefix_write::HashPackPool> hashPool;
     std::map<int, size_t> pinnedGpuBytes;
     std::map<int, size_t> gpuBudget;
     double prefillMsPerToken = 0, nativeReadMsPerToken = 0, convertedReadMsPerToken = 0;
@@ -113,6 +116,36 @@ class Qwen35PersistentCache {
     std::atomic<uint64_t> writes{0}, reads{0}, committed{0}, restored{0}, skipped{0};
 
     static void Check(bool ok, const char *message) { DiskPrefixCache::Require(ok, message); }
+    // §22.4.4 甲：把一段字节交给固定哈希池并行算摘要，再按提交顺序用
+    // StoreVerified 提交（池保证"摘要与字节一起移动"，调用方无法伪造 hash）。
+    // 同时最多保持 kStoreInflight 个分块在池里，内存有界。
+    DiskPrefixCache::Json::array StoreHashed(DiskPrefixCache::WriteSession &writer, size_t bytes,
+                                             const std::function<void(size_t,char*,size_t)> &read) {
+        if (!hashPool) return writer.StoreBytes(bytes, read);
+        const size_t chunk = DiskPrefixCache::ChunkBytes;
+        const size_t total = (bytes + chunk - 1) / chunk;
+        DiskPrefixCache::Json::array chunks;
+        if (total == 0) return chunks;
+        const size_t inflight = 4;
+        size_t submitted = 0, taken = 0;
+        while (taken < total) {
+            while (submitted < total && submitted - taken < inflight) {
+                std::string payload(std::min(chunk, bytes - submitted * chunk), '\0');
+                read(submitted * chunk, payload.data(), payload.size());
+                Check(hashPool->Submit({uint64_t(submitted + 1), uint64_t(total)}, std::move(payload)),
+                      "ssd_hash_pool_submit");
+                ++submitted;
+            }
+            fastllm::prefix_write::TicketId ticket;
+            fastllm::prefix_write::HashedChunk hashed;
+            Check(hashPool->TakeOrderedChunk(ticket, hashed, 600000), "ssd_hash_pool_take");
+            Check(hashed.Valid(), "ssd_hash_pool_invalid");
+            const auto entry = writer.StoreVerified(std::move(hashed));
+            for (const auto &item : entry) chunks.push_back(item);
+            ++taken;
+        }
+        return chunks;
+    }
     static std::string Env(const char *name) {
         const char *v = std::getenv(name); return v ? v : "";
     }
@@ -432,6 +465,13 @@ class Qwen35PersistentCache {
             }
             // host 预算是持久化总保留额度，与队列计数同源（方案 §7.3）。
             coordinator = fastllm::prefix_write::CreateCoordinator(HostLimit());
+            // §6.1/§22.4.4 甲：v4 模式启用全局共享哈希池（固定 4 worker）。
+            // staging 预算 = inflight(4) × 8MiB 分块 + 余量，保证 StoreHashed 的
+            // Submit 不会因预算失败；总量仍受 HostLimit 账本约束。
+            if (useV4) {
+                hashPool = fastllm::prefix_write::CreateHashPackPool(size_t(64) << 20);
+                Check(hashPool != nullptr, "ssd_hash_pool");
+            }
             worker = std::thread([this] { Work(); });
             return true;
         } catch (const std::exception &e) {
@@ -696,6 +736,8 @@ public:
         { std::lock_guard<std::mutex> lock(mutex); exports.clear(); stopping = true; }
         changed.notify_all();
         if (worker.joinable()) worker.join();
+        // worker 已退出 → 不再有人向池提交；此时停池是安全的。
+        if (hashPool) hashPool->Stop();
         SaveCost();
     }
     void CloseAdmission() { admissionClosed = true; }
@@ -1046,7 +1088,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                     pinnedGpuBytes[lease->rank] -= copied.size()*lease->pageBytes;
                 }
                 const auto storeStart = exNow();
-                auto chunks = writer.StoreBytes(bytes,[&](size_t offset,char *out,size_t n){memcpy(out,(char*)buffer+offset,n);});
+                auto chunks = StoreHashed(writer, bytes,[&](size_t offset,char *out,size_t n){memcpy(out,(char*)buffer+offset,n);});
                 exStore += exMs(storeStart, exNow());
                 state.kv.emplace_back(Json::object{{"bytes",(double)bytes},{"segments",segments},{"chunks",chunks}});
             }
@@ -1068,7 +1110,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                 {"first",SaveLinear(packed,entry.first)},{"second",SaveLinear(packed,entry.second)}});
         }
         const size_t linearBytes = packed.size();
-        auto linearChunks = writer.StoreBytes(linearBytes,[&](size_t offset,char *out,size_t count) {
+        auto linearChunks = StoreHashed(writer, linearBytes,[&](size_t offset,char *out,size_t count) {
             memcpy(out,packed.data()+offset,count);
         });
         std::vector<char>().swap(packed);
@@ -1079,7 +1121,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
         const size_t speculativeBytes = speculativePacked.size();
         Json::array speculativeChunks;
         if (speculativeBytes > 0) {
-            speculativeChunks = writer.StoreBytes(speculativeBytes,
+            speculativeChunks = StoreHashed(writer, speculativeBytes,
                 [&](size_t offset,char *out,size_t count) {
                     memcpy(out,speculativePacked.data()+offset,count);
                 });
