@@ -1319,8 +1319,62 @@ static void cacheLevelCascadeAfterInjectedFailure(const fs::path &root) {
     }
 }
 
+// 复现 P0（2026-09-30）：两笔检查点**共享同一个 >8MiB 分块**时，第二笔的 root 清单会漏掉
+// 被去重（已存在）的那个对象 → 重开后 Load(第二笔) 取不全 → 恢复失败（invalid_chunk_reference）。
+// 真机表现：一个请求里只有第一个检查点可恢复（所有 restart-hit 的 cached_tokens 恒为 2048）。
+static void secondCheckpointSharesFirstChunk(const fs::path &root) {
+    using Cache = DiskPrefixCache;
+    const std::string identity = Cache::Digest("dedup-identity");
+    const std::string family = Cache::Digest("dedup-family");
+    const fs::path dataRoot = root / "dedup";
+    // 9 MiB：第一块 8 MiB（两笔共享、会被去重）+ 尾部 1 MiB（两笔不同）
+    std::string base(9u << 20, 'x');
+    std::string first = base;
+    std::string second = base + std::string(4096, 'y');
+    auto commit = [&](const std::string &keyText, const std::string &payload, double length) {
+        Cache cache(dataRoot.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        auto writer = cache.BeginWrite(payload.size());
+        auto chunks = writer.StoreBytes(payload.size(), [&](size_t off, char *out, size_t n) {
+            memcpy(out, payload.data() + off, n);
+        });
+        Cache::Json state = Cache::Json::object{{"kind", "prefix"}, {"length", length},
+            {"kv_dtype", "fp8_e4m3"}, {"provenance", "native"},
+            {"prefix", Cache::Digest("dedup-prefix")}, {"chunks", chunks}};
+        const std::string key = Cache::Digest(keyText);
+        std::fprintf(stderr, "[dedup] commit %s chunks=%zu ok=%d\n", keyText.c_str(), chunks.size(),
+                     int(writer.Commit(key, state)));
+        return key;
+    };
+    const std::string key1 = commit("dedup-key-1", first, 2048);
+    const std::string key2 = commit("dedup-key-2", second, 4096);   // 与第一笔共享第一块 → 去重
+    {
+        Cache cache(dataRoot.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        auto reader = cache.BeginRead();
+        for (const auto &pair : std::vector<std::pair<std::string,std::string>>{{key1,first},{key2,second}}) {
+            try {
+                const auto loaded = reader.Load(pair.first);
+                size_t expected = 0;
+                for (const auto &chunk : loaded["chunks"].array_items()) expected += size_t(chunk["bytes"].number_value());
+                std::string got; got.reserve(expected);
+                reader.ReadBytes(loaded["chunks"], expected, [&](size_t, const char *d, size_t n) { got.append(d, n); });
+                std::fprintf(stderr, "[dedup] reopen %s bytes=%zu/%zu equal=%d\n",
+                             pair.first.substr(0,12).c_str(), got.size(), pair.second.size(), int(got == pair.second));
+                CHECK(got == pair.second);
+            } catch (const std::exception &error) {
+                std::fprintf(stderr, "[dedup] reopen %s FAILED: %s\n", pair.first.substr(0,12).c_str(), error.what());
+                CHECK(false);
+            }
+        }
+    }
+}
+
 int main() {
     const fs::path tmp = TempRoot();
+    if (std::getenv("FASTLLM_TEST_ONLY_CHUNKDEDUP")) {
+        secondCheckpointSharesFirstChunk(tmp / "chunkdedup-only");
+        std::cout << (failures ? "FAILED\n" : "PASS chunkdedup-only\n");
+        return failures ? 1 : 0;
+    }
     if (std::getenv("FASTLLM_TEST_ONLY_CASCADE")) {   // 只跑 cache 级连坐复现
         cacheLevelCascadeAfterInjectedFailure(tmp / "cascade-only");
         std::cout << (failures ? "FAILED\n" : "PASS cascade-only\n");
