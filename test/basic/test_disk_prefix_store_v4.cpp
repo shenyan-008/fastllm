@@ -1211,8 +1211,59 @@ static void oddSizedObjectsStayReadable(const fs::path &root) {
     }
 }
 
+// 复现（2026-09-30，纯 CPU）：写失败之后，复用同一共享对象的**后续检查点**还能不能读回。
+// 真机现象：一次 EIO 之后，同一请求的 6 个检查点全部 invalid_chunk_reference。
+// 这里把结构最小化：第一笔只写共享对象 A（注入让它失败），第二笔复用 A 并新增 B（应成功），
+// 重开后 Load(第二笔) 必须能取回 A+B。若取不回 → 复现成功，根因就在这段代码里。
+// 用 LD_PRELOAD 注入 + FASTLLM_TEST_ONLY_REPRO=1 可精确控制"第几次写失败"。
+static void sharedObjectAfterInjectedFailure(const fs::path &root) {
+    std::string error;
+    const auto shared = MakeObject(std::string(4096, 'p'), 1);
+    const auto extra  = MakeObject(std::string(2048, 'q'), 1);
+    const fs::path dataRoot = root / "repro";
+    {
+        auto store = DiskPrefixV4Store::Open(dataRoot.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        uint64_t sequence = 0;
+        const bool first = store->CommitCheckpoint("repro-key-1", DiskPrefixCache::Digest("repro-id"),
+                                                   {shared},
+                                                   "{\"state\":\"" + DiskPrefixCache::Digest("s1") + "\"}",
+                                                   &sequence, error);
+        std::fprintf(stderr, "[repro] first_commit=%d error=%s\n", int(first), error.c_str());
+        error.clear();
+        const bool second = store->CommitCheckpoint("repro-key-2", DiskPrefixCache::Digest("repro-id"),
+                                                    {shared, extra},
+                                                    "{\"state\":\"" + DiskPrefixCache::Digest("s2") + "\"}",
+                                                    &sequence, error);
+        std::fprintf(stderr, "[repro] second_commit=%d error=%s\n", int(second), error.c_str());
+    }
+    {
+        auto store = DiskPrefixV4Store::Open(dataRoot.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        std::string identity; std::vector<std::string> loaded;
+        const bool ok2 = store->Load("repro-key-2", identity, loaded, error);
+        std::fprintf(stderr, "[repro] reopen_load_key2=%d error=%s objects=%zu (期望 2 = A+B)\n",
+                     int(ok2), error.c_str(), loaded.size());
+        if (ok2) {
+            CHECK(loaded.size() == 2);
+            if (loaded.size() == 2) { CHECK(loaded[0] == shared.bytes); CHECK(loaded[1] == extra.bytes); }
+        }
+        std::string id1; std::vector<std::string> l1;
+        const bool ok1 = store->Load("repro-key-1", id1, l1, error);
+        std::fprintf(stderr, "[repro] reopen_load_key1=%d error=%s objects=%zu (期望 0：它被注入打掉)\n",
+                     int(ok1), error.c_str(), l1.size());
+    }
+}
+
 int main() {
     const fs::path tmp = TempRoot();
+    if (std::getenv("FASTLLM_TEST_ONLY_REPRO")) {   // 精确控制注入时序：只跑复现用例
+        sharedObjectAfterInjectedFailure(tmp / "repro-only");
+        std::cout << (failures ? "FAILED\n" : "PASS repro-only\n");
+        return failures ? 1 : 0;
+    }
     std::cout << "v4 store test root: " << tmp << "\n";
     try {
         writeReadRecover(tmp / "basic");

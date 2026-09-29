@@ -216,6 +216,9 @@ public:
                           std::vector<Object> &&objects, const std::string &metadata,
                           std::string &error);
     bool ReapCheckpoint(uint64_t *outSequence, std::string &error);
+    // 诊断用（只读）：某个对象摘要是否已在对象表里。用于区分
+    // "对象从未落盘" 与 "对象在库里、只是本次 Load 的清单没带它"。
+    bool HasObject(const std::string &hash) const;
     // Live checkpoints only: a root retired by an ERASE record is excluded.
     std::vector<CheckpointRow> Checkpoints() const;
 private:

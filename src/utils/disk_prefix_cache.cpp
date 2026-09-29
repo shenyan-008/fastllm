@@ -1671,6 +1671,17 @@ void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) 
                 const std::string hash=chunk["sha256"].string_value();
                 const uint64_t count=JsonBytes(chunk["bytes"],ChunkBytes);
                 const auto found=state->v4Objects.find(hash);
+                if (found==state->v4Objects.end()) {
+                    // 诊断（2026-09-30）：一次打印足够判定"清单漏项"还是"对象从未落盘"：
+                    //   in_object_table=0 → 该对象根本没写进对象表（写入失败/被跳过）
+                    //   in_object_table=1 → 对象在库里，但本次 Load 的清单没带它（清单漏项）
+                    const bool inTable = state->owner->v4 && state->owner->v4->HasObject(hash);
+                    std::fprintf(stderr,
+                        "[Prefix SSD] invalid_chunk_reference: hash=%s loaded_objects=%zu "
+                        "request_chunks=%zu in_object_table=%d.\n",
+                        hash.substr(0,16).c_str(), state->v4Objects.size(),
+                        request.chunks.array_items().size(), int(inTable));
+                }
                 Check(found!=state->v4Objects.end(),"invalid_chunk_reference");
                 if (found==state->v4Objects.end()) continue;
                 Check(found->second.size()==count,"cache_object_checksum");
@@ -3100,6 +3111,16 @@ bool DiskPrefixV4Store::SubmitCheckpoint(const std::string &key, const std::stri
                                          std::string &error) {
     std::lock_guard<std::mutex> pipeline(impl->commitPipeline);
     return SubmitPipeline(key, identity, std::move(objects), metadata, error);
+}
+
+bool DiskPrefixV4Store::HasObject(const std::string &hash) const {
+    try {
+        Statement query(impl->database->value, "SELECT 1 FROM objects WHERE hash=? LIMIT 1");
+        query.Text(1, hash);
+        return query.Row();
+    } catch (...) {
+        return false;
+    }
 }
 
 bool DiskPrefixV4Store::ReapCheckpoint(uint64_t *outSequence, std::string &error) {
