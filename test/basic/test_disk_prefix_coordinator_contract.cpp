@@ -428,6 +428,55 @@ static void d2StreamPipeline() {
 
 // §23（④ 第一步）：一次任务算多块 —— 交接次数从"每块一次"降到"每批一次"，
 // 摘要与字节仍按提交顺序成对交付，预算超限仍必须拒绝。
+// §④ 宽版前置：共享哈希池路径（旧代码在 Stop/析构时空指针崩溃）+ 失败出口
+// （旧接口下"被拒"只能靠超时发现）+ 失败时槽位必须归还。
+static void d2StreamSharedPoolAndFailure() {
+    auto pool = CreateHashPackPool(size_t(32) << 20, 2);
+    CHECK(pool != nullptr);
+    if (!pool) return;
+    std::map<uint64_t, bool> ready;
+    std::vector<uint64_t> copyOrder;
+    auto stream = CreateD2Stream(
+        [&](uint64_t eventId) { return ready[eventId]; },
+        [&](int, const TicketId &ticket, size_t bytes) {
+            copyOrder.push_back(ticket.sequence);
+            return std::string(bytes, 'z');
+        },
+        size_t(32) << 20, pool.get());
+    CHECK(stream != nullptr);
+    if (!stream) return;
+    // ① 共享池正常路径：交付的摘要必须与拷贝内容一致，Failed 为假。
+    const size_t oneMiB = size_t(1) << 20;
+    ready[0] = true;
+    CHECK(stream->Submit({2, 0}, 0, oneMiB));
+    stream->PumpCopy();
+    {
+        TicketId ticket;
+        HashedChunk chunk;
+        CHECK(stream->TakeOrderedChunk(ticket, chunk, 5000));
+        CHECK(ticket.requestId == 2 && ticket.sequence == 0);
+        std::string digest, payload;
+        CHECK(chunk.Take(digest, payload));
+        CHECK(digest == Sha256Hex(std::string(oneMiB, 'z')));
+        CHECK(!stream->Failed({2, 0}));
+    }
+    CHECK(stream->SlotsInUse() == 0);
+    // ② 失败出口：哈希池先停 → PumpCopy 里池拒收 → 该 ticket 必须能被 Failed 查到，
+    //    且槽位必须当场归还（否则就是槽位泄漏）。
+    pool->Stop();
+    ready[1] = true;
+    CHECK(stream->Submit({2, 1}, 1, oneMiB));
+    stream->PumpCopy();
+    CHECK(stream->Failed({2, 1}));
+    CHECK(!stream->Failed({2, 0}));
+    CHECK(stream->SlotsInUse() == 0);
+    // ③ 共享池路径的 Stop/析构：不得停别人的池、不得空指针（旧代码在此崩溃）。
+    stream->Stop();
+    CHECK(!stream->Submit({2, 2}, 2, oneMiB));
+    stream.reset();
+    CHECK(pool != nullptr);   // 池的生命周期由所有者负责，未被 D2Stream 提前销毁
+}
+
 static void hashPoolBatch() {
     auto pool = CreateHashPackPool(size_t(16) << 20, 2);
     CHECK(pool != nullptr);
@@ -580,6 +629,7 @@ int main() {
         dedupProtocol();
         dedupSchedulerLayer();
         d2StreamPipeline();
+        d2StreamSharedPoolAndFailure();
         hashPoolBatch();
         resourceCountersReturnToZero();
     } catch (const std::exception &error) {

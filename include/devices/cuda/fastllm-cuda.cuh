@@ -136,6 +136,9 @@ void FastllmCudaEventSynchronize(void *event);
 float FastllmCudaEventElapsedTime(void *start, void *end);
 void FastllmCudaStreamWaitEvent(void *stream, void *event);
 void FastllmCudaCurrentThreadStreamWaitEvent(void *event);
+// §④：非阻塞就绪查询（1=已就绪 0=未就绪 -1=错误）。D2-stream 的 EventReady 需要它；
+// 没有它就只能退化成 cudaEventSynchronize 阻塞等待（PumpCopy 线程会被占住）。
+int FastllmCudaEventQuery(void *event);
 
 bool FastllmCudaGraphBeginCapture();
 // Resolve per-device process-lifetime graph sentinels before any stream in a

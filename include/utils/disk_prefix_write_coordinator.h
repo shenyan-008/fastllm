@@ -252,6 +252,9 @@ public:
     // 按提交顺序取回已完成摘要；超时返回 false。
     virtual bool TakeOrdered(TicketId &ticket, std::string &digest, uint64_t timeoutMs) = 0;
     virtual bool TakeOrderedChunk(TicketId &ticket, HashedChunk &chunk, uint64_t timeoutMs) = 0;
+    // §④ 失败出口：被拒（哈希池预算/停止）的 ticket 不会进入定序队列，若不查这个接口，
+    // 调用方只能把"失败"当成"还没好"而白等到超时（生产同族超时是 600000 ms）。
+    virtual bool Failed(const TicketId &ticket) const = 0;
     virtual int SlotsInUse() const = 0;
     virtual int SlotCapacity() const = 0;
     virtual int SlotPeak() const = 0;

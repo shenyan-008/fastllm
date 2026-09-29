@@ -603,6 +603,11 @@ public:
     }
 
     int SlotsInUse() const override { return slots_->InUse(); }
+    // §④ 失败出口（见头文件）：只在 failed_ 里查，不等待、不改状态。
+    bool Failed(const TicketId &ticket) const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return failed_.count(TicketKey(ticket.requestId, ticket.sequence)) != 0;
+    }
     int SlotCapacity() const override { return slots_->Capacity(); }
     int SlotPeak() const override {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -618,7 +623,9 @@ public:
             if (stopped_) return;
             stopped_ = true;
         }
-        pool_->Stop();
+        // 共享哈希池由它的所有者（生产侧/Coordinator）负责停止；这里若不加空判，
+        // sharedPool != nullptr 时就是空指针解引用（构造处把 pool_ 置为 nullptr）。
+        if (pool_) pool_->Stop();
     }
 
 private:
