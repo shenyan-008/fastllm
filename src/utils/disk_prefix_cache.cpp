@@ -2098,6 +2098,10 @@ struct DiskPrefixV4Store::Impl {
     uint64_t lockNs = 0, verifyNs = 0, verifyBytes = 0, writeObjectNs = 0, actorCpuNs = 0;
     // §② 对象装配/拷贝的细分（此前只知道"这一段共 ~161ms"，不知道具体在哪一步）
     uint64_t quotaNs = 0, rootListNs = 0, flushNs = 0, prepareNs = 0, commitNs = 0, rootTxNs = 0, evictNs = 0;
+    // §② 循环内部细分：每个对象要查一次存在性、扫一次待写表、再把字节拷进队列；
+    // 每 8MiB 还要把队列里的字节再拼装成一条记录。
+    uint64_t lookupNs = 0, pendingScanNs = 0, stageNs = 0, assembleNs = 0;
+    uint64_t objectCount = 0, pendingScanSteps = 0;
     uint64_t rebuildValid = 0, rebuildTail = 0, rebuildCorrupt = 0, rebuildExcluded = 0;
     // ---- catalog actor（方案 §11.1：每 canonical root 单写者）----
     // 所有会改控制日志/catalog 的操作都在**同一个线程**上执行：sequence 分配、
@@ -2223,14 +2227,18 @@ struct DiskPrefixV4Store::Impl {
         error = "v4_object_mismatch";
         return false;
     }
-    bool IsPending(const std::string &hash) const {
-        for (const auto &item : pendingObjects) if (item.hash == hash) return true;
+    bool IsPending(const std::string &hash) {
+        for (const auto &item : pendingObjects) {
+            ++pendingScanSteps;
+            if (item.hash == hash) return true;
+        }
         return false;
     }
     // 一条记录装多个对象；上层在写 PREPARE 之前必须调用 FlushObjects，
     // 保证"数据先落盘、控制记录后落盘"的顺序（方案 §10.3）。
     bool FlushObjects(std::string &error) {
         if (pendingObjects.empty()) return true;
+        const uint64_t assembleStart = NowNs();
         std::string payload;
         std::vector<ObjectEntry> entries;
         entries.reserve(pendingObjects.size());
@@ -2244,6 +2252,7 @@ struct DiskPrefixV4Store::Impl {
             payload += item.bytes;
             entries.push_back(std::move(entry));
         }
+        assembleNs += NowNs() - assembleStart;
         const auto packStart = std::chrono::steady_clock::now();
         const std::vector<char> record = EncodeObjectBatchPayload(entries, payload);
         packNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2277,9 +2286,19 @@ struct DiskPrefixV4Store::Impl {
     }
     bool WriteObject(const std::string &hash, uint32_t kind, const std::string &bytes,
                      std::string &error) {
-        if (HasObject(hash) || IsPending(hash)) return true;
+        ++objectCount;
+        const uint64_t lookupStart = NowNs();
+        const bool exists = HasObject(hash);
+        lookupNs += NowNs() - lookupStart;
+        if (exists) return true;
+        const uint64_t scanStart = NowNs();
+        const bool pending = IsPending(hash);
+        pendingScanNs += NowNs() - scanStart;
+        if (pending) return true;
+        const uint64_t stageStart = NowNs();
         pendingObjects.push_back({hash, kind, bytes});
         pendingBytes += bytes.size();
+        stageNs += NowNs() - stageStart;
         // 保持在 packed payload 上限以内，并让一次 fdatasync 覆盖尽量多对象。
         if (pendingBytes >= (uint64_t(8) << 20)) return FlushObjects(error);
         return true;
@@ -2978,6 +2997,13 @@ std::string DiskPrefixV4Store::Profile() const {
         {"commit_record_ms", double(impl->commitNs) / 1e6},
         {"root_tx_ms", double(impl->rootTxNs) / 1e6},
         {"evict_ms", double(impl->evictNs) / 1e6},
+        // §② 循环内部：查存在性 / 扫待写表 / 入队拷贝 / 记录拼装
+        {"lookup_ms", double(impl->lookupNs) / 1e6},
+        {"pending_scan_ms", double(impl->pendingScanNs) / 1e6},
+        {"stage_ms", double(impl->stageNs) / 1e6},
+        {"assemble_ms", double(impl->assembleNs) / 1e6},
+        {"object_count", (long long)impl->objectCount},
+        {"pending_scan_steps", (long long)impl->pendingScanSteps},
         {"actor_queued_calls", (long long)impl->actorQueuedCalls},
         {"actor_inline_calls", (long long)impl->actorInlineCalls},
         {"rebuild_valid", (long long)impl->rebuildValid},
