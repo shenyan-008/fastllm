@@ -114,7 +114,21 @@ class Audit:
                     self.fail('对象表摘要不符 offset=%d' % pos)
                     break
                 region_start = (table_bytes + 7) // 8 * 8
-                region = payload[region_start:]
+                # 与读者同款的一致性检查（disk_prefix_format_v4.cpp DecodeObjectTable 之后的
+                # 严格判定）：保留字段必须为 0；声明区域必须"恰好等于"实际载荷长度，
+                # 否则读者报 v4_batch_payload_size —— 这是 2026-09-30 故障注入发现的审计盲区。
+                if struct.unpack_from('<I', payload, 4)[0] != 0:
+                    self.fail('对象表保留字段非 0 offset=%d' % pos)
+                declared = struct.unpack_from('<Q', payload, 8)[0]
+                if region_start > len(payload) or declared > len(payload) - region_start:
+                    self.fail('对象表声明区域越界 offset=%d declared=%d avail=%d'
+                              % (pos, declared, max(0, len(payload) - region_start)))
+                    break
+                if region_start + declared != len(payload):
+                    self.fail('对象表声明区域与实际载荷不一致 offset=%d declared=%d actual=%d'
+                              '（读者会判 v4_batch_payload_size）'
+                              % (pos, declared, len(payload) - region_start))
+                region = payload[region_start:region_start + declared]
                 for i in range(count):
                     kind, _res, nbytes, offset = struct.unpack_from('<IIQQ', payload, 16 + i * 88)
                     ohash = payload[16 + i * 88 + 24:16 + i * 88 + 88].decode('ascii', 'replace')
