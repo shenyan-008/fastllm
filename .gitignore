@@ -38,3 +38,6 @@ CLAUDE.md
 /vllm/
 /test/multimodal/*_probe*.png
 /test/multimodal/*_probe*.gif
+
+# 测试夹具 scratch（禁止把 mkdtemp 产物提交进仓库）
+/.scratch-*/
