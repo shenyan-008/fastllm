@@ -2079,6 +2079,9 @@ struct DiskPrefixV4Store::Impl {
     // §14：提交段的其余分项（此前完全没有计数，导致"约 1 s 花在哪"无法回答）。
     uint64_t refWalkNs = 0, metadataEncodeNs = 0, metadataHashNs = 0, metadataBytes = 0;
     uint64_t precheckScanNs = 0, actorWaitNs = 0;
+    // §14 commit_wait_ms 拆分：排队（入队→出队）与真正执行必须分开，
+    // 否则无法区分"actor 慢"和"actor 被别的调用占住/被调度延迟"。
+    uint64_t actorQueueNs = 0, actorExecNs = 0, actorQueuedCalls = 0, actorInlineCalls = 0;
     uint64_t rebuildValid = 0, rebuildTail = 0, rebuildCorrupt = 0, rebuildExcluded = 0;
     // ---- catalog actor（方案 §11.1：每 canonical root 单写者）----
     // 所有会改控制日志/catalog 的操作都在**同一个线程**上执行：sequence 分配、
@@ -2118,17 +2121,33 @@ struct DiskPrefixV4Store::Impl {
     // 已在 actor 线程上就直接执行（例如 Open 里的重建），否则投递并等待。
     bool RunActor(const std::function<bool()> &job, std::string &error) {
         if (std::this_thread::get_id() == actorId) {
-            try { return job(); } catch (const std::exception &e) { error = e.what(); return false; }
+            // 调用方本身就是 actor：既没有排队，也要把执行时间计入执行段。
+            const uint64_t execStart = NowNs();
+            ++actorInlineCalls;
+            try {
+                const bool done = job();
+                actorExecNs += NowNs() - execStart;
+                return done;
+            } catch (const std::exception &e) {
+                actorExecNs += NowNs() - execStart;
+                error = e.what();
+                return false;
+            }
         }
         std::promise<bool> finished;
         auto future = finished.get_future();
+        const uint64_t postedNs = NowNs();
         {
             std::lock_guard<std::mutex> lock(actorMutex);
             if (actorStopping) { error = "v4_actor_stopping"; return false; }
-            actorQueue.push_back([&job, &error, &finished] {
+            actorQueue.push_back([this, &job, &error, &finished, postedNs] {
+                const uint64_t execStart = NowNs();
+                actorQueueNs += execStart - postedNs;
+                ++actorQueuedCalls;
                 try { finished.set_value(job()); }
                 catch (const std::exception &e) { error = e.what(); finished.set_value(false); }
                 catch (...) { error = "v4_actor_exception"; finished.set_value(false); }
+                actorExecNs += NowNs() - execStart;
             });
         }
         actorCv.notify_one();
@@ -2884,6 +2903,11 @@ std::string DiskPrefixV4Store::Profile() const {
         {"metadata_bytes", (long long)impl->metadataBytes},
         {"precheck_scan_ms", double(impl->precheckScanNs) / 1e6},
         {"actor_wait_ms", double(impl->actorWaitNs) / 1e6},
+        // §14：commit_wait_ms 拆成"排队"与"执行"，避免把调度延迟当成磁盘慢。
+        {"actor_queue_ms", double(impl->actorQueueNs) / 1e6},
+        {"actor_exec_ms", double(impl->actorExecNs) / 1e6},
+        {"actor_queued_calls", (long long)impl->actorQueuedCalls},
+        {"actor_inline_calls", (long long)impl->actorInlineCalls},
         {"rebuild_valid", (long long)impl->rebuildValid},
         {"rebuild_uncommitted_tail", (long long)impl->rebuildTail},
         {"rebuild_corrupt_control", (long long)impl->rebuildCorrupt},
