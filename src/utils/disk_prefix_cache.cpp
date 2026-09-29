@@ -1568,7 +1568,7 @@ bool DiskPrefixCache::WriteSession::Commit(const std::string &key,const Json &va
         stateObject.hash=stateHash; stateObject.kind=prefix_v4::kObjectStateNode; stateObject.bytes=stateText;
         objects.push_back(std::move(stateObject));
         uint64_t sequence=0; std::string v4Error;
-        if (!owner->v4->CommitCheckpoint(key,owner->identity,objects,descriptor,&sequence,v4Error)) {
+        if (!owner->v4->CommitCheckpoint(key,owner->identity,std::move(objects),descriptor,&sequence,v4Error)) {
             Check(false,v4Error.empty()?"v4_commit_failed":v4Error.c_str());
         }
         return true;
@@ -2294,6 +2294,25 @@ struct DiskPrefixV4Store::Impl {
         pendingBytes = 0;
         return true;
     }
+    // §③：字节移交（move）而不是复制 —— 对象字节在本进程内已经不被使用。
+    bool WriteObjectOwned(const std::string &hash, uint32_t kind, std::string &&bytes,
+                          std::string &error) {
+        ++objectCount;
+        const uint64_t lookupStart = NowNs();
+        const bool exists = HasObject(hash);
+        lookupNs += NowNs() - lookupStart;
+        if (exists) return true;
+        const uint64_t scanStart = NowNs();
+        const bool pending = IsPending(hash);
+        pendingScanNs += NowNs() - scanStart;
+        if (pending) return true;
+        const uint64_t stageStart = NowNs();
+        pendingBytes += bytes.size();
+        pendingObjects.push_back({hash, kind, std::move(bytes)});
+        stageNs += NowNs() - stageStart;
+        if (pendingBytes >= (uint64_t(8) << 20)) return FlushObjects(error);
+        return true;
+    }
     bool WriteObject(const std::string &hash, uint32_t kind, const std::string &bytes,
                      std::string &error) {
         ++objectCount;
@@ -2409,12 +2428,13 @@ std::unique_ptr<DiskPrefixV4Store> DiskPrefixV4Store::Open(const std::string &pr
 bool DiskPrefixV4Store::Commit(const std::string &key, const std::string &identity,
                                const std::vector<Object> &objects, uint64_t *outSequence,
                                std::string &error) {
-    return impl->RunActor([&] { return CommitLocked(key, identity, objects, outSequence, error); },
+    std::vector<Object> owned(objects);   // 兼容路径：复制一份可变副本交给内部移交逻辑
+    return impl->RunActor([&] { return CommitLocked(key, identity, owned, outSequence, error); },
                           error);
 }
 
 bool DiskPrefixV4Store::CommitLocked(const std::string &key, const std::string &identity,
-                               const std::vector<Object> &objects, uint64_t *outSequence,
+                               std::vector<Object> &objects, uint64_t *outSequence,
                                std::string &error) {
     error.clear();
     Impl::RootLocks locks;
@@ -2426,7 +2446,7 @@ bool DiskPrefixV4Store::CommitLocked(const std::string &key, const std::string &
 }
 
 bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::string &identity,
-                               const std::vector<Object> &objects, uint64_t *outSequence,
+                               std::vector<Object> &objects, uint64_t *outSequence,
                                std::string &error) {
     // Never rely on a caller-provided error being empty: a stale message would
     // make a later "if (!error.empty())" check fail for no reason.
@@ -2495,22 +2515,23 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             }
         }
         impl->quotaNs += NowNs() - quotaStart;
-        impl->pendingObjects.reserve(impl->pendingObjects.size() + objects.size());
-        const uint64_t writeStart = NowNs();
-        for (const auto &object : objects) {
-            if (!impl->WriteObject(object.hash, object.kind, object.bytes, error)) {
-                impl->writeObjectNs += NowNs() - writeStart;
-                return false;
-            }
-        }
-        impl->writeObjectNs += NowNs() - writeStart;
-        const uint64_t listStart = NowNs();
+        // §③ 注意顺序：清单与总字节数必须在**移动字节之前**算好，否则 move 之后 size 变 0。
         std::vector<ObjectListEntry> list;
         uint64_t total = 0;
         for (const auto &object : objects) {
             list.push_back({object.kind, object.bytes.size(), object.hash});
             total += object.bytes.size();
         }
+        impl->pendingObjects.reserve(impl->pendingObjects.size() + objects.size());
+        const uint64_t writeStart = NowNs();
+        for (auto &object : objects) {
+            if (!impl->WriteObjectOwned(object.hash, object.kind, std::move(object.bytes), error)) {
+                impl->writeObjectNs += NowNs() - writeStart;
+                return false;
+            }
+        }
+        impl->writeObjectNs += NowNs() - writeStart;
+        const uint64_t listStart = NowNs();
         const std::vector<char> listBytes = EncodeObjectList(list);
         const std::string listText(listBytes.data(), listBytes.size());
         const std::string rootHash = DiskPrefixCache::Digest(listText);
@@ -2859,6 +2880,14 @@ bool DiskPrefixV4Store::CommitCheckpoint(const std::string &key, const std::stri
                                          const std::vector<Object> &objects,
                                          const std::string &metadata, uint64_t *outSequence,
                                          std::string &error) {
+    std::vector<Object> owned(objects);      // 兼容路径：按值调用者需要一份可变副本
+    return CommitCheckpoint(key, identity, std::move(owned), metadata, outSequence, error);
+}
+
+bool DiskPrefixV4Store::CommitCheckpoint(const std::string &key, const std::string &identity,
+                                         std::vector<Object> &&objects,
+                                         const std::string &metadata, uint64_t *outSequence,
+                                         std::string &error) {
     const auto waitStart = std::chrono::steady_clock::now();
     const bool committed = impl->RunActor([&] {
         return CommitCheckpointLocked(key, identity, objects, metadata, outSequence, error);
@@ -2869,7 +2898,7 @@ bool DiskPrefixV4Store::CommitCheckpoint(const std::string &key, const std::stri
 }
 
 bool DiskPrefixV4Store::CommitCheckpointLocked(const std::string &key, const std::string &identity,
-                                         const std::vector<Object> &objects,
+                                         std::vector<Object> &objects,
                                          const std::string &metadata, uint64_t *outSequence,
                                          std::string &error) {
     error.clear();

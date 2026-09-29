@@ -200,21 +200,25 @@ public:
     bool CommitCheckpoint(const std::string &key, const std::string &identity,
                           const std::vector<Object> &objects, const std::string &metadata,
                           uint64_t *outSequence, std::string &error);
+    // §③：rvalue 版本——对象字节直接**移交**给待写队列，不再拷一份（模型写路径用）。
+    bool CommitCheckpoint(const std::string &key, const std::string &identity,
+                          std::vector<Object> &&objects, const std::string &metadata,
+                          uint64_t *outSequence, std::string &error);
     // Live checkpoints only: a root retired by an ERASE record is excluded.
     std::vector<CheckpointRow> Checkpoints() const;
 private:
     // 内部实现：只允许在 catalog actor 线程上执行（见 §11.1 单写者）。
     bool CommitLocked(const std::string &key, const std::string &identity,
-                      const std::vector<Object> &objects, uint64_t *outSequence,
+                      std::vector<Object> &objects, uint64_t *outSequence,
                       std::string &error);
     bool CommitCheckpointLocked(const std::string &key, const std::string &identity,
-                                const std::vector<Object> &objects, const std::string &metadata,
+                                std::vector<Object> &objects, const std::string &metadata,
                                 uint64_t *outSequence, std::string &error);
     bool PutMetadataLocked(const std::string &key, const std::string &value, std::string &error);
     bool RebuildIndexLocked(std::string &error);
     // 持有 root 租约后的实现体（§11.2 锁序：先 lifecycle，再 append）。
     bool CommitBareLocked(const std::string &key, const std::string &identity,
-                          const std::vector<Object> &objects, uint64_t *outSequence,
+                          std::vector<Object> &objects, uint64_t *outSequence,
                           std::string &error);
     bool RebuildIndexBareLocked(std::string &error);
     bool CompactLocked(std::string &error);
