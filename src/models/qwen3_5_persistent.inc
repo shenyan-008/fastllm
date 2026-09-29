@@ -109,7 +109,9 @@ class Qwen35PersistentCache {
     // v4 模式下对象摘要在这里并行算，提交路径不再串行重算。
     std::unique_ptr<fastllm::prefix_write::HashPackPool> hashPool;
     // §17.3 可持续口径定位：把"拷进池/提交"与"等池结果"分开计时（累计，按检查点做差）。
-    double storeSubmitMs = 0, storeTakeMs = 0, lastStoreSubmitMs = 0, lastStoreTakeMs = 0;
+    // 分处计时：0=KV(store) 1=linear 2=spec，避免"等池"被合并成一笔无法归因。
+    double storeSubmitMs[3] = {0,0,0}, storeTakeMs[3] = {0,0,0};
+    double lastStoreSubmitMs[3] = {0,0,0}, lastStoreTakeMs[3] = {0,0,0};
     std::map<int, size_t> pinnedGpuBytes;
     std::map<int, size_t> gpuBudget;
     double prefillMsPerToken = 0, nativeReadMsPerToken = 0, convertedReadMsPerToken = 0;
@@ -118,12 +120,29 @@ class Qwen35PersistentCache {
     std::atomic<uint64_t> writes{0}, reads{0}, committed{0}, restored{0}, skipped{0};
 
     static void Check(bool ok, const char *message) { DiskPrefixCache::Require(ok, message); }
+    // §A/B 对照开关（运行时可切，同一二进制）：
+    //   inline（**默认**，2026-09-29 A/B 实测最快）-> 不用池，内联算摘要
+    //   pool1 / pool4                              -> 用固定池，worker 数 1 或 4（保留做实验）
+    // A/B 初步（同库、交错 3 轮、42 样本/组）：inline 中位 1643 ms、超线 14/42；
+    // pool1 1755/25、pool4 1713/19 → 池在这台机器上是负收益（线程交接/调度开销大于并行收益）。
+    static int RequestedHashWorkers() {
+        const char *mode = std::getenv("FASTLLM_PREFIX_CACHE_HASH_MODE");
+        if (mode == nullptr || mode[0] == 0) return 0;
+        if (std::strcmp(mode, "inline") == 0) return 0;
+        if (std::strcmp(mode, "pool1") == 0) return 1;
+        if (std::strcmp(mode, "pool4") == 0) return 4;
+        return 4;
+    }
+    static bool PooledHashEnabled() { return RequestedHashWorkers() > 0; }
     // §22.4.4 甲：把一段字节交给固定哈希池并行算摘要，再按提交顺序用
     // StoreVerified 提交（池保证"摘要与字节一起移动"，调用方无法伪造 hash）。
     // 同时最多保持 kStoreInflight 个分块在池里，内存有界。
     DiskPrefixCache::Json::array StoreHashed(DiskPrefixCache::WriteSession &writer, size_t bytes,
-                                             const std::function<void(size_t,char*,size_t)> &read) {
-        if (!hashPool) return writer.StoreBytes(bytes, read);
+                                             const std::function<void(size_t,char*,size_t)> &read,
+                                             int site = 0) {
+        // §A/B：inline 模式完全走原路径（不经过线程池），用于对照。
+        if (!hashPool || !PooledHashEnabled()) return writer.StoreBytes(bytes, read);
+        const int index = (site >= 0 && site < 3) ? site : 0;
         const size_t chunk = DiskPrefixCache::ChunkBytes;
         const size_t total = (bytes + chunk - 1) / chunk;
         DiskPrefixCache::Json::array chunks;
@@ -146,8 +165,8 @@ class Qwen35PersistentCache {
             const auto takeEnd = std::chrono::steady_clock::now();
             Check(hashed.Valid(), "ssd_hash_pool_invalid");
             const auto entry = writer.StoreVerified(std::move(hashed));
-            storeSubmitMs += std::chrono::duration<double,std::milli>(takeStart-submitStart).count();
-            storeTakeMs += std::chrono::duration<double,std::milli>(takeEnd-takeStart).count();
+            storeSubmitMs[index] += std::chrono::duration<double,std::milli>(takeStart-submitStart).count();
+            storeTakeMs[index] += std::chrono::duration<double,std::milli>(takeEnd-takeStart).count();
             for (const auto &item : entry) chunks.push_back(item);
             ++taken;
         }
@@ -476,8 +495,11 @@ class Qwen35PersistentCache {
             // staging 预算 = inflight(4) × 8MiB 分块 + 余量，保证 StoreHashed 的
             // Submit 不会因预算失败；总量仍受 HostLimit 账本约束。
             if (useV4) {
-                hashPool = fastllm::prefix_write::CreateHashPackPool(size_t(64) << 20);
-                Check(hashPool != nullptr, "ssd_hash_pool");
+                const int workers = RequestedHashWorkers();
+                if (workers > 0) {
+                    hashPool = fastllm::prefix_write::CreateHashPackPool(size_t(64) << 20, workers);
+                    Check(hashPool != nullptr, "ssd_hash_pool");
+                }
             }
             worker = std::thread([this] { Work(); });
             return true;
@@ -1095,7 +1117,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                     pinnedGpuBytes[lease->rank] -= copied.size()*lease->pageBytes;
                 }
                 const auto storeStart = exNow();
-                auto chunks = StoreHashed(writer, bytes,[&](size_t offset,char *out,size_t n){memcpy(out,(char*)buffer+offset,n);});
+                auto chunks = StoreHashed(writer, bytes,[&](size_t offset,char *out,size_t n){memcpy(out,(char*)buffer+offset,n);}, 0);
                 exStore += exMs(storeStart, exNow());
                 state.kv.emplace_back(Json::object{{"bytes",(double)bytes},{"segments",segments},{"chunks",chunks}});
             }
@@ -1119,7 +1141,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
         const size_t linearBytes = packed.size();
         auto linearChunks = StoreHashed(writer, linearBytes,[&](size_t offset,char *out,size_t count) {
             memcpy(out,packed.data()+offset,count);
-        });
+        }, 1);
         std::vector<char>().swap(packed);
         exLinear += exMs(linearStart, exNow());
         const auto specStart = exNow();
@@ -1131,7 +1153,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
             speculativeChunks = StoreHashed(writer, speculativeBytes,
                 [&](size_t offset,char *out,size_t count) {
                     memcpy(out,speculativePacked.data()+offset,count);
-                });
+                }, 2);
         }
         exSpec += exMs(specStart, exNow());
         const auto commitStart = exNow();
@@ -1145,12 +1167,21 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
         exCommit += exMs(commitStart, exNow());
         if (published) ++committed;
         printf("[Prefix SSD] %s: tokens=%d key=%s.\n",published ? "committed" : "already_present",job.length,job.key.c_str());
-        const double hashSubmitMs = storeSubmitMs - lastStoreSubmitMs;
-        const double hashWaitMs = storeTakeMs - lastStoreTakeMs;
-        lastStoreSubmitMs = storeSubmitMs; lastStoreTakeMs = storeTakeMs;
-        printf("[Prefix SSD] export-profile: tokens=%d d2h_ms=%.1f store_ms=%.1f linear_ms=%.1f spec_ms=%.1f commit_ms=%.1f total_ms=%.1f hash_submit_ms=%.1f hash_wait_ms=%.1f.\n",
+        double hashSubmitMs = 0, hashWaitMs = 0, hashWaitLinear = 0, hashWaitSpec = 0;
+        for (int i = 0; i < 3; ++i) {
+            const double submit = storeSubmitMs[i] - lastStoreSubmitMs[i];
+            const double wait = storeTakeMs[i] - lastStoreTakeMs[i];
+            lastStoreSubmitMs[i] = storeSubmitMs[i]; lastStoreTakeMs[i] = storeTakeMs[i];
+            hashSubmitMs += submit; hashWaitMs += wait;
+            if (i == 1) hashWaitLinear = wait;
+            if (i == 2) hashWaitSpec = wait;
+        }
+        const double hashWaitStore = hashWaitMs - hashWaitLinear - hashWaitSpec;
+        printf("[Prefix SSD] export-profile: tokens=%d d2h_ms=%.1f store_ms=%.1f linear_ms=%.1f spec_ms=%.1f commit_ms=%.1f total_ms=%.1f hash_submit_ms=%.1f hash_wait_ms=%.1f hash_wait_store_ms=%.1f hash_wait_linear_ms=%.1f hash_wait_spec_ms=%.1f hash_mode=%s.\n",
                job.length,exD2h,exStore,exLinear,exSpec,exCommit,
-               exD2h+exStore+exLinear+exSpec+exCommit,hashSubmitMs,hashWaitMs);
+               exD2h+exStore+exLinear+exSpec+exCommit,hashSubmitMs,hashWaitMs,
+               hashWaitStore,hashWaitLinear,hashWaitSpec,
+               PooledHashEnabled() ? "pool" : "inline");
         fflush(stdout);
     }
     // [store-profile] 写盘路径子项计数：验证"同一批字节被 SHA256 算了 3 遍"

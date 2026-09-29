@@ -352,8 +352,9 @@ struct HashEntry {
 
 class HashPackPoolImpl final : public HashPackPool {
 public:
-    explicit HashPackPoolImpl(uint64_t stagingBudget) : budget_(stagingBudget) {
-        for (int i = 0; i < kHashWorkers; ++i) workers_.emplace_back([this] { Loop(); });
+    HashPackPoolImpl(uint64_t stagingBudget, int workers) : budget_(stagingBudget) {
+        const int count = workers > 0 ? workers : 1;
+        for (int i = 0; i < count; ++i) workers_.emplace_back([this] { Loop(); });
     }
     ~HashPackPoolImpl() override { Stop(); }
 
@@ -460,8 +461,8 @@ std::unique_ptr<PinnedSlotPool> CreatePinnedSlotPool(int slots, uint64_t slotByt
     if (slots <= 0) return nullptr;
     return std::unique_ptr<PinnedSlotPool>(new PinnedSlotPoolImpl(slots, slotBytes));
 }
-std::unique_ptr<HashPackPool> CreateHashPackPool(uint64_t stagingBudgetBytes) {
-    return std::unique_ptr<HashPackPool>(new HashPackPoolImpl(stagingBudgetBytes));
+std::unique_ptr<HashPackPool> CreateHashPackPool(uint64_t stagingBudgetBytes, int workers) {
+    return std::unique_ptr<HashPackPool>(new HashPackPoolImpl(stagingBudgetBytes, workers));
 }
 
 } // namespace prefix_write
@@ -497,7 +498,7 @@ public:
           stagingBudget_(stagingBudgetBytes ? stagingBudgetBytes : 1),
           slots_(CreatePinnedSlotPool(kPinnedSlots, kSlotBytes)),
           shared_(sharedPool),
-          pool_(sharedPool ? nullptr : CreateHashPackPool(stagingBudgetBytes ? stagingBudgetBytes : 1)) {}
+          pool_(sharedPool ? nullptr : CreateHashPackPool(stagingBudgetBytes ? stagingBudgetBytes : 1, kHashWorkers)) {}
 
     ~D2StreamImpl() override { Stop(); }
 

@@ -209,7 +209,8 @@ public:
     virtual uint64_t InFlightBytes() const = 0;
     virtual void Stop() = 0;
 };
-std::unique_ptr<HashPackPool> CreateHashPackPool(uint64_t stagingBudgetBytes);
+std::unique_ptr<HashPackPool> CreateHashPackPool(uint64_t stagingBudgetBytes,
+                                                   int workers = kHashWorkers);
 
 // §6.1 D2-stream：把"等 D2H 完成 → 哈希 → 定序交付"流水化，且**不改变
 // SHA256 的总计算量**。CUDA 事件与 D2H 都由回调注入，因此同一份实现既能接
