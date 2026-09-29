@@ -1,9 +1,9 @@
 # FastLLM SSD 缓存写入核心重写：调研结论与执行规格
 
-版本：2.0（2026-09-28，外部项目深度调研与自审修订版）
+版本：2.1（2026-09-28，补齐 v3/v4 版本协商与 Python/native 接线版）
 状态：方案已形成；重写尚未实施，不能据此宣布产品修复完成。  
 范围：写入调度、提交索引及它们必需的恢复/兼容适配。保留模型状态语义和旧格式读取。  
-授权：用户已批准本次方案更新、自审记录追加与文档提交。本批准不等于批准实施重写、编译、启动服务或删除/迁移缓存。
+授权：用户已批准本次方案更新和自审记录追加。本轮不实施重写、不编译、不启动服务、不删除/迁移缓存；Git 提交需以单独授权为准。
 项目根：/mnt/nvme/LLM/0925；代码仓库：项目根/fastllm。本文中的仓库路径均相对于 fastllm，另有说明的除外。
 
 ## 0. 接手者先读：决策和不可越过的边界
@@ -28,7 +28,7 @@
 - 原先独立审计和三场景重启命中的要求；
 - 旧格式读取算法和旧目录数据。允许增加只读适配，不能直接调用会修改旧目录的旧构造函数。
 
-**生产实施前有两项决策门：D1-overload（第 7 节的极端过载策略）、D2-legacy（第 12 节的旧根目录挂载范围）。§6.1 的 D2-stream 是 KV 循环流水线，三者不是同一件事。未拍板的策略不得由执行 AI 自选。** 其余内部实现选择在本文明确给出。
+**生产实施前有两项决策门：D1-overload（第 7 节的极端过载策略）、D2-legacy（第 12 节的旧根目录挂载范围）。§6.1 的 D2-stream 是 KV 循环流水线，三者不是同一件事。版本协商合同见 §13.1，未按该合同完成接线不得进入 P2/P3。未拍板的策略不得由执行 AI 自选。** 其余内部实现选择在本文明确给出。
 
 本文件不承诺无限负载下同时“固定内存、请求零等待、缓存零损失”；这三项在持续生产速度大于消费速度时不可兼得。
 
@@ -197,6 +197,7 @@ code=6 是 SQLITE_LOCKED，不是 SQLITE_BUSY(code=5)。当前 Scan 的活动 ev
 3. **单 actor 只能串行控制面。** 数据 D2H、对象 SHA256 和已验证对象写入保持并行；CommitActor 只串行同一 canonical root 的发布与 SQLite DML。必须记录 actor queue/critical wall；若控制面达到瓶颈，先按 root 分片并保持每 root 单写者，不能无证据增加 writer 破坏顺序。
 4. **journal 与 SQLite 不能互相冒充。** v4 控制日志是恢复发布顺序的权威；SQLite 是可重建的查询投影。SQL WAL/FULL 只能证明索引页的同步，不能证明大对象已写好；对象/控制日志同步失败时不得 ack。这样避免把 payload 再复制进 SQL，也让 `RebuildIndex` 有确定来源。
 5. **容量策略必须是产品契约。** CacheLib Navy 的拒绝、SGLang 的 best-effort/wait/timeout、vLLM 的 DropStorePolicy 都承认有限预算下的取舍。FastLLM 目标负载继续要求 0 skipped；无限过载下仍必须在 D1 门选择“漏点并显式报告”或“延迟准入保证完整”，执行 AI不能自行替换。
+6. **本次发现的版本接线缺口已升级为实施硬门。** Python 当前 `FORMAT_VERSION=3`、旧 C ABI 单值返回 3、`Ensure` 的 manifest/env 检查和 `DiskPrefixCache` 的 `/v3` 有副作用构造不能直接承载 v4。必须按 §13.1 采用“旧单值 ABI 保留 + 新 capability/config ABI + v4 新根 + LegacyV3Reader”的组合；只把常量改成 4、只把返回值改成集合、或让 v4 writer 先构造再校验，都判为候选失败。
 
 ## 5. 推荐边界与实现基线
 
@@ -380,6 +381,17 @@ C. 外加资源层：批准专用 host/durable spill 与配额、额外 IO 和�
 建议 root/v4/FORMAT 内容明确为 fastllm-prefix-v4 manifest-tree-1。
 旧 root/v3 的 packed-log-1/2 只读挂载。新记录 magic 与 v3 不同，不能保持相同 magic 却仅靠旁边文件猜摘要语义。
 
+#### 10.1.1 v3/v4 manifest 与根目录合同
+
+不能继续用 Python 的单一 `FORMAT_VERSION` 同时表示磁盘格式、manifest 结构和 native 能力。合同固定如下：
+
+- v3 旧 manifest 的 `format_version=3`、`encoding.container_version=3` 和 `FLKV3P01/FLKV3L01` 语义原样保留，旧程序仍走旧单根路径。
+- v4 manifest 使用显式 `storage_manifest_schema_version=2`、`storage_format_version=4`、`encoding.container_version=4`；`state_abi.version=4` 仍表示模型状态语义，不能因存储升级改动。
+- `SCOPE_VERSION` 是 Python 字段分类规则版本，不能当作磁盘格式。`target-state-v4` 是模型身份字符串，不能替换为 storage version。
+- v4 writer 固定写 `<prefix_cache_dir>/v4`；legacy roots 是用户显式给出的 v3 根目录，逐个以只读 `LegacyV3Reader` 打开。不得扫描 base 目录猜 v3 根，不得让 v4 writer 复用旧 `Impl` 的写副作用构造函数。
+- `writer_format`、`legacy_roots`、reader capability 属于 `runtime-only/storage-config`，不进入 `identity_keys()`、`family_identity` 或模型数学 hash；v3 reader 仍必须验证目录内 identity 与当前 manifest 匹配。
+- 版本预检、能力预检、manifest 解析和 root 规划必须在创建 writer、`PrivateDirectory`、`Recover` 或写 FORMAT 之前完成。当前 `Ensure` 先构造 store 再检查 startup manifest 的顺序禁止保留。
+
 容器头 4 KiB、记录起点 4 KiB 对齐；初始 packed payload 上限 16 MiB，单数据 object 8 MiB，单次 IO staging 总额受第 7 节限制。更小 file limit 必须进一步缩小 batch，不能先超限再补救。
 
 记录头明确编码：
@@ -517,6 +529,43 @@ prepared statements/参数绑定或初始化好的 temp staging 均可；不构�
 
 新增配置只限 backend storage version/legacy_roots/已拍板过载策略；记录 scope，不随意把 worker、缓存容量等运行参数加入数学 identity。未分类 CLI 必须启动测试就拒绝，不能上线才发现。
 
+### 13.1 Python/native 版本协商合同（P2/P3 硬门）
+
+当前 `get_persistent_prefix_cache_version()` 的单整数语义必须保留：旧程序看到返回 3 时仍表示 legacy v3 persistent-cache ABI，不得改成返回 4，也不得把它解释成“所有支持的存储版本”。新增 ABI：
+
+```cpp
+enum PersistentPrefixStorageCapability : uint32_t {
+    READ_V3  = 1u << 0,
+    WRITE_V3 = 1u << 1,
+    READ_V4  = 1u << 2,
+    WRITE_V4 = 1u << 3,
+    STORAGE_CONFIG = 1u << 4,
+};
+extern "C" uint32_t get_persistent_prefix_cache_storage_capabilities();
+extern "C" int set_persistent_prefix_cache_storage_config(const char *json);
+// 诊断扩展（非协商合同必需，失败原因诊断用）：
+extern "C" const char *get_persistent_prefix_cache_storage_config_error();
+```
+
+`set_persistent_prefix_cache_storage_config` 的 JSON 至少包含：
+
+```json
+{"writer_format":4,"legacy_roots":["/path/to/exact/v3/root"]}
+```
+
+未知字段、重复 root、不可读 root、writer capability 不匹配都必须在 native 创建任何 writer 之前失败。`legacy_roots` 中的每一项是包含 v3 `FORMAT`/catalog 的**精确根目录**，不是可自动扫描的父目录。
+
+Python 接线固定为：
+
+1. 保留 `FORMAT_VERSION=3` 只用于旧 v3 序列化兼容；新增 `STORAGE_FORMAT_V3=3`、`STORAGE_FORMAT_V4=4`，不能再让一个常量承担两个语义。
+2. 新增 `--prefix_cache_storage_version {3,4}` 和可重复的 `--prefix_cache_legacy_root PATH`，两者登记进 closed `EXECUTION_FIELDS`，scope=`runtime-only`、category=`None`，并在 execution 记录下归入 `storage-config` 子组；它们不进入 `identity_keys`。
+3. 请求 v4 时必须找到新 capability symbol，并同时具备 `WRITE_V4|STORAGE_CONFIG`；缺 symbol 或能力不足时明确报“实际加载的 so 不支持 v4 writer”，不能静默退回 v3。
+4. 只有请求单根 v3 且没有 legacy roots 时，才允许新 Python 对旧 native 缺少新 symbol 的情况回退到旧单值 ABI；请求 v4 或 legacy roots 一律 fail closed。
+5. Python 先做 capability/config 预检，再构造 semantic manifest，再调用 manifest setter 和 storage-config setter；环境变量 `FASTLLM_PREFIX_CACHE_MANIFEST_VERSION=3` 不能继续充当 v4 storage version。v3 兼容路径可临时保留该旧环境变量，v4 路径必须使用新的 storage config。
+6. native `Ensure` 先解析 storage config、manifest schema、state ABI 和 root 规划，再打开 v4 writer 或 v3 readers。v3 reader 不调用旧 `Impl` 的 `PrivateDirectory/Recover/PutMetadata`。
+
+三个版本允许不同且必须分别比较：v4 storage format、v4 manifest schema、state ABI 4；`state_abi` 不因 storage format 变化而改值。测试必须覆盖旧 Python+旧库、新 Python+旧库 v3 fallback、新 Python+旧库 v4 拒绝、新 Python+新库 v4 写/v3 只读。
+
 关闭顺序：
 1. 停止 HTTP 新准入、让已有推理请求退出；
 2. CloseAdmission，固定 drain generation；
@@ -557,6 +606,8 @@ Wait 的“队列为空”不能替代真正完成：计入 active copy/hash/com
 | include/utils/disk_prefix_write_coordinator.h | ticket/预算/完成事件接口，先冻结 |
 | src/utils/disk_prefix_write_coordinator.cpp | 通用调度、固定 hash pool、FIFO、去重，不包含模型数学 |
 | include/utils/disk_prefix_format_v4.h、src/utils/disk_prefix_format_v4.cpp | 格式解析/编码、tree、恢复校验，共用解析器 |
+| include/utils/disk_prefix_storage_config.h、src/utils/disk_prefix_storage_config.cpp | v3/v4 storage capability/config 解析、writer_format 能力检查、legacy root 结构校验与 root 规划；不依赖写 cache 实现（§10.1.1/§13.1） |
+| include/utils/disk_prefix_legacy_v3_reader.h、src/utils/disk_prefix_legacy_v3_reader.cpp | v3 只读 facade：FORMAT/catalog 校验 + SQLITE_OPEN_READONLY 列举与 identity 比对；禁止 PrivateDirectory/Recover/PutMetadata（§12） |
 | src/utils/disk_prefix_cache.cpp、include/utils/disk_prefix_cache.h | 单 actor、catalog、GC、v3只读/v4派发；同一负责人修改 |
 | src/models/qwen3_5_persistent.inc | adapter/immutable snapshot provider，去掉请求侧等待/IO |
 | src/models/qwen3_5.cpp | Capture 调用移出 snapshot 全局锁，其余 native状态计算保持 |
@@ -659,6 +710,17 @@ P6：完整结果、资源清零、文档和经验提交。全部前置达成且
 - Capture/TTFT/TPOT 不出现有意义退化（以同输入至少3轮、实际时序和方差报告，不能只用输出1 token证明解码性能）；
 - 在每种固定负载分别报告全样本 median/P95/max、尾部与首部；超线逐样本列出原因，不能隐藏在平均值中。
 
+**可持续性口径（2026-09-29 用户批准追加，与 1.72 s 及格线并行生效）**
+
+1.72 s 只是"不丢点"的**及格线**，不等于可持续：按 §0 第 1 条与 §7.4（λ>μ 时队列按 (λ−μ)t 增长，有限内存终将耗尽），验收必须额外报告：
+
+- **生产节拍 λ**：目标负载下每个检查点的产生间隔（实测，例：32K/interval2048 → 15 个检查点 / 20.70 s ≈ **1.380 s**）；
+- **消费能力 μ**：单检查点持久化耗时，取**全样本 max/P95，而不是中位**；
+- **判据**：**μ ≤ λ / 1.2**（留 ≥20% 余量），且**尾部 max 不得超线**；同时报告队列/保留字节的**高水位**与是否出现持续正斜率；
+- 有限测试不能证明无限稳定：必须写明目标请求数/持续时间与生产、消费速率。
+
+参考实测（2026-09-29，v4 候选，`diag-hashpool`）：λ≈1.380 s、μ≈1.737 s → 每检查点净积压 **0.357 s**（15 个 ≈5.4 s，与实测排空多出 7.1 s 吻合）→ **可持续线 = 1.150 s/检查点**，当时距该线还差 587 ms。**擦线过 1.72 s 不得称为"解决"**，脉冲负载下必然复发。
+
 理论上有限测试不能证明无限持续稳定；必须报告目标请求数/持续时间、生产/消费速率和高水位。
 
 ### 17.4 独立审计必须真正独立
@@ -706,6 +768,7 @@ P6：完整结果、资源清零、文档和经验提交。全部前置达成且
 - --tp 0,1,2,3 --gpu_mem_ratio 0.96 --kv_cache_dtype fp8_e4m3；
 - --prefix_cache true --prefix_cache_checkpoint_interval 2048 --prefix_cache_checkpoint_jobs 8 --prefix_cache_host_limit_mb 2048；
 - --prefix_cache_disk_gb 64 --prefix_cache_restore_policy always --prefix_cache_dir <每轮新目录>；
+- 重写版 v4 验收另显式传 `--prefix_cache_storage_version 4`，并按 D2-legacy 决策逐项传 `--prefix_cache_legacy_root <精确v3根>`；未拍板前不能自行填 legacy root；
 - --speculative_algorithm dflash --speculative_draft_model_path /mnt/nvme/z-lab/Qwen3.8-27B-DFlash2；
 - --image_embedding_cache 2g --max_batch 8 --model_name Qwen3.8-27B-FP8 --low_gpu_mem --host 0.0.0.0 --port 8080；
 - 模型 /mnt/nvme/Qwen/Qwen3.8-27B-FP8，只读。
@@ -799,6 +862,7 @@ Capture不等后台、旧缓存兼容与完整恢复；不能以局部测试或0
 root DATA_PROTECTION.md/LIMITS.md用户已确认从未建立，不重复追问。
 读root EXPERIENCE.md的ERR；旧“最终通过”和tokens=4096结论见本方案更正。
 明确 D1-overload 过载策略、D2-legacy 旧根挂载；未知不能自行默认。
+当前新增阻断：Python `FORMAT_VERSION=3`、旧 `get_persistent_prefix_cache_version()` 单值 ABI、`Ensure` 的 v3 检查和 `DiskPrefixCache` 的 `/v3` 有副作用构造不能直接改成 v4。先按 §13.1 实现 capability bitmask + storage-config ABI；保留旧单值 ABI，仅 v3 单根兼容时 fallback。v4 writer 必须先预检再打开 `<prefix_cache_dir>/v4`，v3 只能经 `LegacyV3Reader` 显式只读挂载。
 
 得到实施授权后按P0-P6做隔离核心重写；保留模型数学/旧目录和读语义。
 先CPU故障/TDD，集中收敛实现，再冻结版本跑统一16K/32K矩阵；
@@ -810,9 +874,27 @@ root DATA_PROTECTION.md/LIMITS.md用户已确认从未建立，不重复追问�
 旧/新strict恢复、多模态/DFlash、崩溃重建、资源清零、局限与回退路径。
 ~~~
 
+
+## 23. ④ 跨检查点流水线 + 粗分块并行哈希（2026-09-29 设计稿，待实施）
+
+**依据（全部实测，m7-pack / m6-move）**：linear+spec = 593ms，其中**打包仅 175**，**算摘要+暂存 417**（单线程 SHA256 ≈430MB/s）；
+D2H 27 + store 225；转文字 210；落盘+fsync 228（不可动）。此前 4-worker 池化失败的原因是"每 8MiB 交接一次"。
+
+**改法（按收益排序）**
+1. **粗分块并行哈希**：给 HashPackPool 增加"一次任务算多个分块"的接口（`SubmitBatch`/`TakeOrderedBatch`），
+   使一个区段（linear/spec/state）只发生 **1 次**交接而不是 15 次；分块大小与对象粒度解耦（对象仍是 8MiB，哈希在批内并行）。
+   判据：`linear_store/spec_store` 的 417ms 显著下降，且对象指纹与串行一致。
+2. **三段重叠（跨检查点）**：K 个 pinned 槽位，第 N 个检查点在"哈希+写盘"时，第 N+1 个的 D2H 已开始；
+   必须保证：发布顺序仍由单 actor 串行、slot/credit 不提前复用（§6.1/§17.1）。
+   判据：`total` 下降且"请求路径无后台等待"不变（Capture 仍不等待）。
+3. **转文字与 I/O 重叠**：`metadata_encode` 210ms 放到与上一份写盘并行（需要流水线先落地）。
+
+**判据与纪律**：每步改完必须 (a) 格式黄金字节/存储读写测试 PASS，(b) 一次采集、交错或相邻同配置对比，
+(c) 只有实测更快才保留；(d) 未达标不得称解决（§17.3 可持续口径）。
+
 ## 21. 本次方案落盘与自审验收
 
-本轮获批动作是：深度调研、校订本方案、追加项目根 EXPERIENCE.md、提交文档修订。逐项自审结果如下：
+本轮获批动作是：深度调研、校订本方案、追加项目根 EXPERIENCE.md。逐项自审结果如下；本轮未执行 Git 提交。
 
 | 自审项 | 结果 | 证据/边界 |
 |---|---|---|
@@ -820,6 +902,7 @@ root DATA_PROTECTION.md/LIMITS.md用户已确认从未建立，不重复追问�
 | 5 项成本分解口径 | 通过 | §2.1 明确 StoreBytes 是实测、Append 约值是推算、子项不可与 export 段直接相加；旧“4096 增量达标”已撤销 |
 | 外部项目调研 | 通过（研究范围明确） | §4 固定 vLLM/SGLang/Mooncake/CacheLib/RocksDB/TensorStore/TensorRT-LLM 提交与路径；未做外部项目在本机的吞吐竞跑，不把外部数字当 FastLLM 证据 |
 | D2-stream 可执行性 | 通过（设计级） | §6.1 给出 K slot、CUDA event、hash pool、按序消费、HostLimit 账本和失败释放；实际收益仍须实施后测量 |
+| Python/native v3/v4 接线 | 通过（设计级，前一版缺口已补） | §10.1.1/§13.1 固定旧单值 ABI 保留、新 capability/config ABI、writer_format、legacy_roots、identity scope、预检顺序和旧库降级规则；实际代码尚未实施 |
 | 撕裂/恢复 | 通过（规格级） | §10.4 给出边界、CRC/digest、PREPARE/COMMIT、短尾、ERASE fail-closed、临时 catalog 原子替换；没有声称代码已通过故障测试 |
 | 旧目录兼容 | 通过（规格级） | §12 锁定 v3 只读、v4 新根、显式 legacy_roots、不可原地升级和副本迁移；D2-legacy 挂载范围仍需用户拍板 |
 | 写放大和 SQLite | 通过（审查级） | §4.1/§11.1 将 journal 设为恢复权威、SQLite 设为可重建投影，明确同步模式和 actor 新瓶颈风险 |
@@ -832,4 +915,124 @@ root DATA_PROTECTION.md/LIMITS.md用户已确认从未建立，不重复追问�
 2. §12 D2-legacy：明确允许挂载哪些旧 v3 根；不允许扫描整个磁盘猜目录。
 3. 取得针对产品重写/构建/服务/验收的单独授权后，按 P0–P6 在隔离 worktree/build/v4 目录执行。
 
-调研/计划与产品状态分开：文档证明的是“下一位 AI 有可执行的设计、证据边界和验收合同”，不是“写盘问题已经修复”。“从根本解决”的唯一出口仍是 §17 全部硬门槛在同一冻结产品上通过，250K 只能在前置门槛全部通过后执行一次。
+调研/计划与产品状态分开：文档证明的是“下一位 AI 有可执行的设计、证据边界和验收合同”，不是“写盘问题已经修复”。本次补齐的是设计阻断，不是代码验收。 “从根本解决”的唯一出口仍是 §17 全部硬门槛在同一冻结产品上通过，250K 只能在前置门槛全部通过后执行一次。
+
+## 22. 实测意外发现与计划修订（2026-09-29 追加）
+
+本节只记录**已实测**的数据（v4 候选 worktree `/mnt/nvme/LLM/0925/fastllm-ssd-rewrite`），不是估算。
+采集方式：`测试/ssd_write_acceptance.py --storage-version 4`，3 轮 ×（16K,32K），每轮 19 个检查点，共 54 个检查点差分。
+
+**各次采集对应的库 sha256（取自各 run-dir 的 `manifest.json`，勿混用）**：
+
+| tag | 库 sha256（前 16 位） |
+|---|---|
+| `diag-locate-1088` | `8f455c9ffd12e205` |
+| `diag-actor-split` | `be1c2bf0f7362c66` |
+| `diag-actor-inner` | `217285518dd309d3` |
+| `diag-v4-cum`（更早，仅 14 节计数） | `84a949ad764743cb` |
+
+### 22.1 单检查点实测（中位，ms）
+
+| 项 | 值 |
+|---|---|
+| total_ms | 2183–2203 |
+| 提交段 commit_ms | 1342–1355 |
+| ├ actor_wait_ms（等提交线程） | 998–1002 |
+| │ ├ actor_queue_ms（入队→出队） | **0.1** |
+| │ └ actor_exec_ms（出队→完成） | **997** |
+| │　 ├ 其中有计时的部分（写日志 114 + 同步 112 + 打包 16 + 索引 8 + 记录摘要 0.4） | **251** |
+| │　 └ **无计时的部分** | **约 746** |
+| metadata_encode_ms（状态正文序列化） | **214** |
+| metadata_hash_ms | 5.9 |
+| ref_walk_ms / precheck_scan_ms | 12.1 / 0.1 |
+| D2H / 存储 / linear / spec | 24.5 / 223.8 / 378.3 / 214.7 |
+
+### 22.2 与原计划假设的差异（意外发现）
+
+1. **控制面瓶颈不在 queue，也不在 catalog，而在 actor 执行内部**。§11.1/§6（第 197、466 行）把候选瓶颈写成 "actor queue 或 catalog_apply_ms"，并假设 "actor 只验证引用并追加已准备对象和小型控制记录"。实测 `actor_queue_ms≈0.1`、`catalog_apply_ms≈8`，而 997 ms 的执行里**约 746 ms 没有任何计数**。该 746 ms 的成因**已于同日二次采集定位，见 §22.4**（结论：串行逐对象重算 SHA256 597 ms；不是排队、也不是被抢 CPU）。
+2. **状态正文序列化（metadata_encode_ms≈214 ms）此前未被列为成本项**。§14 只要求为它计数，没有预期它占单检查点约 10%。
+3. **提交控制面实测 1342 ms，远超 §17.3 建议余量 "commit 控制面 P95 ≤300 ms"**；即当前候选即使不看 ≤1.72 s 硬门槛，控制面本身也不达标。
+4. **32K 场景每轮固定 3 次 `write_skipped`（reason=host_budget）**，16K 为 0 —— 与 §7.4 的 D1-overload 策略尚未拍板直接相关（仍需用户在 A/B/C 中选择）。
+5. **疑似违反 §6 / 第 250 行**：`src/models/qwen3_5_persistent.inc` 的 `Ensure` 中，`targetStore` 与 `featuresStore` 是**同一 `directory` 上的两个 `DiskPrefixCache` 实例**（均为 `useV4=true`），按实现各自持有一个 actor 与一套 SQLite 连接；而计划要求 "目标/encoder 两个 cache namespace 共用同一 root 的 CommitActor"。**已于 2026-09-29 核实成立**（见 §22.4.3）；文本负载下 imageStore 无作业，不构成本次瓶颈，但多模态场景会让两个 actor 争同一 root 的锁与 SQLite。
+
+### 22.3 据此修订的后续动作（P0–P6 顺序不变）
+
+1. 按第 823 行 "先给计时证据"：把 actor 执行内部拆为 **取锁 / 对象装配与内存拷贝 / SQLite 行写入**，并回报**线程 CPU 时间 vs 墙钟**（CPU 远小于墙钟即"被抢 CPU"，而不是算法慢）。
+2. 核实并处理 §22.2 第 5 条（同 root 双 actor）：先核实，再按第 197/250 行决定是否合并为单 actor；**禁止无证据增加 writer**。
+3. `metadata_encode_ms` 列为优化候选，但必须**先定位后改**，不得先改后量。
+4. 以上收敛后才重做 P4 冻结 → 跑满 §17.2 七行矩阵 → P6 交付。
+5. 未解决前不得在任何汇报中把本候选称为"已达标"。
+
+### 22.4 二次采集：746 ms 已定位（2026-09-29）
+
+采集：`--tag diag-actor-inner`，3 轮 ×（16K,32K），54 个检查点差分，库 sha256 `217285518dd309d346c9778d4c39e128a9945c60d24b46548246f8dc932103de`。
+
+#### 22.4.1 单检查点中位（ms）
+
+| 项 | 值 | 说明 |
+|---|---|---|
+| total_ms | **2185.0** | 硬门槛 1720 |
+| 提交段 commit_ms | 1349.8 | |
+| └ actor_exec_ms | **1006.8** | 排队仅 0.1（actor_queue_ms） |
+| 　├ **object_verify_ms** | **597.3** | **提交路径逐对象重算 SHA256 —— 元凶** |
+| 　├ object_write_ms | 405.0 | 其中含写盘 114.7 + 同步 112.5 + 打包 16.6，余约 161 为装配/拷贝 |
+| 　└ commit_lock_ms / ref_walk_ms / precheck_scan_ms | 0.2 / 11.6 / 0.1 | 全部可忽略 |
+| metadata_encode_ms | 216.2 | 状态正文序列化 |
+| metadata_hash_ms | 6.0 | |
+| **actor_cpu_ms（线程 CPU）** | **946.2** | 与墙钟 1006.8 仅差 60.6 → **不是被抢 CPU** |
+| D2H / 存储 / linear / spec | 24.9 / 224.0 / 376.7 / 217.5 | |
+
+#### 22.4.2 结论与门槛算术（已实算）
+
+- 597.3 ms 占提交段 **44.3%**、占总耗时 **27.3%**，是**串行**在 actor 线程上执行的重复摘要；计划 §10.4 第 2 条只要求**重建时**逐对象重算，写侧复核是 v4 实现自行加入的。
+- 需削减 465.0 ms；**仅移除该串行重复校验：2185.0 − 597.3 = 1587.7 ms → 落入 1.72 s 门槛内**（再削减装配拷贝约 80 ms 可到约 1507 ms）。
+- **边界**：以上是"若该串行复核被移出关键路径"的算术推论，**不等于已达标**；须实现并重新采集验证后才可声明。
+
+#### 22.4.3 已核实的合同偏离（§6 / 第 250 行）
+
+`src/models/qwen3_5_persistent.inc` 第 418–421 行：`targetStore` 与 `featuresStore` 用**同一 `directory`**、同一 `useV4` 构造；`src/utils/disk_prefix_cache.cpp` 第 450–455 行显示每个 `DiskPrefixCache` 在 v4 模式**各自** `DiskPrefixV4Store::Open(directory,…)`，因此**各自持有一个 actor、一套 SQLite 连接与各自的 flock**。计划第 250 行要求"目标/encoder 两个 cache namespace 共用同一 root 的 CommitActor"。**文本负载下 imageStore 无作业（第 737/974 行仅多模态使用）→ 不是本次 2185 ms 的成因**，但属合同偏离。
+
+#### 22.4.4 待用户拍板的两种改法（不得由执行 AI 自选）
+
+- **甲（计划方向一致）**：把逐对象复核放到固定哈希池**并行**执行，同时完成 §6.1 的 D2H/hash 真机接线；校验能力不减，串行段移出 actor。对应第 823 行"必要时另提分区方案"。
+- **乙（先止血、最小改动）**：写侧复核改为**默认关闭**、`FASTLLM_PREFIX_CACHE_STRICT_VERIFY=1` 可开，与 S1 对 `IndexPacked` 二次哈希的既有处理一致（读回与重建仍逐对象 SHA256）。
+
+两案都必须遵守 §0 第 4 条"不因优化降低数据损坏/撕裂/兼容的校验能力"，且**实现后必须重新采集验证，未验证前不得声明达标**。
+
+### 22.5 采集台账（原始数据位置 + 各次中位）
+
+四次 GPU 采集的**原始日志与产物**（均在项目内、**未纳入 git**，因为 build 目录被忽略）：
+
+| tag | 目录 | 轮次/样本 | 磁盘 | 库 sha256（前 16 位） |
+|---|---|---|---|---|
+| `diag-v4-cum` | `fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/diag-v4-cum/` | 3 轮 × 19 = 54 | 11 GB | `84a949ad764743cb` |
+| `diag-locate-1088` | 同目录 `/diag-locate-1088/` | 54 | 11 GB | `8f455c9ffd12e205` |
+| `diag-actor-split` | 同目录 `/diag-actor-split/` | 54 | 11 GB | `be1c2bf0f7362c66` |
+| `diag-actor-inner` | 同目录 `/diag-actor-inner/` | 54 | 11 GB | `217285518dd309d3` |
+
+每个 tag 下含：`manifest.json`（库路径+sha256+参数）、`summary.json`（runner 汇总）、`round-N/{server.log, command.json, cache/}`；
+诊断行在 `round-N/server.log` 里的 `[Prefix SSD] v4-store-cum: …`（累计值，逐检查点差分即得下表）。
+
+**各次单检查点中位（ms，按出现顺序）**
+
+| tag | total | commit | actor_wait | actor_queue | actor_exec | actor_cpu | object_verify | object_write | metadata_encode |
+|---|---|---|---|---|---|---|---|---|---|
+| diag-v4-cum | 2186.3 | 1341.4 | 未采集 | 未采集 | 未采集 | 未采集 | 未采集 | 未采集 | 未采集 |
+| diag-locate-1088 | 2183.1 | 1354.5 | 1002.0 | 未采集 | 未采集 | 未采集 | 未采集 | 未采集 | 213.9 |
+| diag-actor-split | 2202.5 | 1342.4 | 997.6 | **0.1** | 997.5 | 未采集 | 未采集 | 未采集 | 214.1 |
+| diag-actor-inner | 2185.0 | 1349.8 | 1006.9 | **0.1** | 1006.8 | **946.2** | **597.3** | 405.0 | 216.2 |
+
+（另：`diag-v4-cum`/`diag-locate-1088` 的 D2H/存储/linear/spec 分段中位分别为 25.6/224.8/378.4/218.4 与 24.5/223.8/378.3/214.7。）
+
+**2026-09-29 追加批次（同机、同库或已注明）**：
+
+| tag | 用途 | 结论 |
+|---|---|---|
+| `ab-inline-r1..r3` / `ab-pool1-r1..r3` / `ab-pool4-r1..r3` | 哈希池单变量 A/B（交错 3 轮、每组 63 样本、含 mpstat/pidstat） | **inline 最快**：中位 1643 vs pool1 1754 / pool4 1723；超线 21/63 vs 36/63、32/63 → 默认改回 inline（提交 `55d3747a`） |
+| `pack-serial4`（2 轮，被中止） | 打包并行首版对照 | 无有效结论（用户要求缩短，改用 1 轮） |
+| `pack2-serial` / `pack2-parallel` | 打包并行（各 1 轮 21 样本） | **正确性确定**：`object_fingerprint` 两侧完全相同（`5df8ab3d…`）、审计 1/1；**性能 −50ms（−3%）幅度待复验**（提交 `20ce536f`） |
+| `m-interval4096`（已中止，并入 full 批次） | 真 interval4096 | 由 `full-interval4096` 取代 |
+| `full-*`（9 行一次性批次） | 计划 §17.2 全场景一次采齐 | 见 `full-chain.log` 与 `evidence/INDEX.md` |
+| `gap2-*` / `gap3-*`（补跑） | 补齐 full 批次失败/缺失的行 | 长输出 271 token + 接受率 45.31%/46.09%；三路相同前缀第 2/3 路 **cached=30720**（1.8 s / 13.0 s）；三路不同前缀 3×14 committed；v3+strict 6/1。**自造 bug 两次已记 ERR**（库路径带 `..`、同前缀断言/长生成提示词） |
+
+复核方式：对任一 tag，取其 `round-*/server.log` 的 `v4-store-cum` 行做**相邻差分**再取中位；`export-profile` 行给分段。差分脚本不得写 `/tmp`（本人已因此第 4 次违规并记录在 `EXPERIENCE.md`）。
