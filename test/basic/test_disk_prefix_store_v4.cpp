@@ -270,6 +270,8 @@ static void v4CacheInterface(const fs::path &root) {
                                   "control_sync_ms", "record_hash_bytes", "record_hash_ms",
                                   "actor_queue_ms", "actor_exec_ms", "actor_queued_calls",
                                   "actor_inline_calls", "actor_cpu_ms", "commit_lock_ms",
+                                  "quota_check_ms", "root_list_ms", "flush_objects_ms",
+                                  "prepare_ms", "commit_record_ms", "root_tx_ms", "evict_ms",
                                   "object_verify_ms", "object_verify_bytes", "object_write_ms"}) {
             CHECK(profile[field].is_number());
         }

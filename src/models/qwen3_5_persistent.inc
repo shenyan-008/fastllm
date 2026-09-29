@@ -1269,6 +1269,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                        "rebuild_valid=%.0f rebuild_tail=%.0f rebuild_corrupt=%.0f rebuild_excluded=%.0f "
                        "sqlite_sync=%s data_sync_ms=%.1f/%.0f control_sync_ms=%.1f/%.0f "
                        "record_hash=%.1f/%.1fMiB metadata_encode_ms=%.1f ref_walk_ms=%.1f "
+                       "assembly[quota=%.1f list=%.1f flush=%.1f prepare=%.1f commit=%.1f rootTx=%.1f evict=%.1f] "
                        "precheck_scan_ms=%.1f actor_wait_ms=%.1f actor_queue_ms=%.1f actor_exec_ms=%.1f "
                        "metadata_hash_ms=%.1f object_verify_ms=%.1f/%.0fMiB object_write_ms=%.1f "
                        "commit_lock_ms=%.1f actor_cpu_ms=%.1f live_checkpoints=%.0f live_bytes=%.0f.\n",
@@ -1282,6 +1283,10 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                        v4["control_sync_ms"].number_value(), v4["control_sync_count"].number_value(),
                        v4["record_hash_ms"].number_value(), v4["record_hash_bytes"].number_value()/1048576.0,
                        v4["metadata_encode_ms"].number_value(), v4["ref_walk_ms"].number_value(),
+                       v4["quota_check_ms"].number_value(), v4["root_list_ms"].number_value(),
+                       v4["flush_objects_ms"].number_value(), v4["prepare_ms"].number_value(),
+                       v4["commit_record_ms"].number_value(), v4["root_tx_ms"].number_value(),
+                       v4["evict_ms"].number_value(),
                        v4["precheck_scan_ms"].number_value(), v4["actor_wait_ms"].number_value(),
                        v4["actor_queue_ms"].number_value(), v4["actor_exec_ms"].number_value(),
                        v4["metadata_hash_ms"].number_value(),

@@ -2096,6 +2096,8 @@ struct DiskPrefixV4Store::Impl {
     uint64_t actorQueueNs = 0, actorExecNs = 0, actorQueuedCalls = 0, actorInlineCalls = 0;
     // §22.3：actor 执行内部细分 + 线程 CPU 时间（CPU≪墙钟 = 被抢 CPU）
     uint64_t lockNs = 0, verifyNs = 0, verifyBytes = 0, writeObjectNs = 0, actorCpuNs = 0;
+    // §② 对象装配/拷贝的细分（此前只知道"这一段共 ~161ms"，不知道具体在哪一步）
+    uint64_t quotaNs = 0, rootListNs = 0, flushNs = 0, prepareNs = 0, commitNs = 0, rootTxNs = 0, evictNs = 0;
     uint64_t rebuildValid = 0, rebuildTail = 0, rebuildCorrupt = 0, rebuildExcluded = 0;
     // ---- catalog actor（方案 §11.1：每 canonical root 单写者）----
     // 所有会改控制日志/catalog 的操作都在**同一个线程**上执行：sequence 分配、
@@ -2432,6 +2434,7 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         // §11.4：配额必须**在写之前**预约——把待写入字节连同记录头/对象表/对齐开销
         // 一起算进来；不够就先按 FIFO 持久化 ERASE 退掉最老的检查点，仍不够则 fail
         // closed（绝不允许"写完才发现超配额"）。
+        const uint64_t quotaStart = NowNs();
         if (impl->quota > 0) {
             uint64_t incoming = 0;
             for (const auto &object : objects) {
@@ -2470,6 +2473,8 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             }
         }
         impl->writeObjectNs += NowNs() - writeStart;
+        impl->quotaNs += NowNs() - quotaStart;
+        const uint64_t listStart = NowNs();
         std::vector<ObjectListEntry> list;
         uint64_t total = 0;
         for (const auto &object : objects) {
@@ -2481,9 +2486,13 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         const std::string rootHash = DiskPrefixCache::Digest(listText);
         // The list object is itself stored, so the root hash resolves to bytes.
         if (!impl->WriteObject(rootHash, kObjectKvNode, listText, error)) return false;
+        impl->rootListNs += NowNs() - listStart;
         // 数据（含清单）先落盘，再写 PREPARE/COMMIT：一次 fdatasync 覆盖本批对象。
+        const uint64_t flushStart = NowNs();
         if (!impl->FlushObjects(error)) return false;
+        impl->flushNs += NowNs() - flushStart;
 
+        const uint64_t prepareStart = NowNs();
         const uint64_t firstBatch = impl->sequence;
         PrepareRecord prepare;
         prepare.key = key;
@@ -2500,6 +2509,8 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             --impl->sequence;
             return false;
         }
+        impl->prepareNs += NowNs() - prepareStart;
+        const uint64_t commitStart = NowNs();
         prefix_v4::CommitRecord commit;
         commit.sequence = impl->sequence + 1;
         commit.prepareOffset = prepareOffset;
@@ -2514,6 +2525,8 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             --impl->sequence;
             return false;
         }
+        impl->commitNs += NowNs() - commitStart;
+        const uint64_t rootTxStart = NowNs();
         {
             Transaction transaction(*impl->database);
             Statement upsert(impl->database->value,
@@ -2524,8 +2537,10 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             impl->SetMeta("sequence", std::to_string(impl->sequence));
             transaction.Commit();
         }
+        impl->rootTxNs += NowNs() - rootTxStart;
         // FIFO eviction: over quota, retire the oldest live checkpoint first, so
         // space is reclaimed by an explicit ERASE record rather than silently.
+        const uint64_t evictStart = NowNs();
         while (impl->quota > 0 && LiveBytes() > impl->quota) {
             Statement oldest(impl->database->value,
                              "SELECT identity,key FROM roots WHERE live=1 "
@@ -2549,6 +2564,7 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             retire.Text(1, victimIdentity); retire.Text(2, victimKey); retire.Run();
             impl->SetMeta("sequence", std::to_string(impl->sequence));
         }
+        impl->evictNs += NowNs() - evictStart;
         if (outSequence != nullptr) *outSequence = impl->sequence;
         return true;
     } catch (const std::exception &exception) {
@@ -2954,6 +2970,14 @@ std::string DiskPrefixV4Store::Profile() const {
         {"object_verify_ms", double(impl->verifyNs) / 1e6},
         {"object_verify_bytes", (long long)impl->verifyBytes},
         {"object_write_ms", double(impl->writeObjectNs) / 1e6},
+        // §② 装配/拷贝细分
+        {"quota_check_ms", double(impl->quotaNs) / 1e6},
+        {"root_list_ms", double(impl->rootListNs) / 1e6},
+        {"flush_objects_ms", double(impl->flushNs) / 1e6},
+        {"prepare_ms", double(impl->prepareNs) / 1e6},
+        {"commit_record_ms", double(impl->commitNs) / 1e6},
+        {"root_tx_ms", double(impl->rootTxNs) / 1e6},
+        {"evict_ms", double(impl->evictNs) / 1e6},
         {"actor_queued_calls", (long long)impl->actorQueuedCalls},
         {"actor_inline_calls", (long long)impl->actorInlineCalls},
         {"rebuild_valid", (long long)impl->rebuildValid},
