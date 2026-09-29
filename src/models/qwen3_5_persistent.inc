@@ -108,6 +108,30 @@ class Qwen35PersistentCache {
     // §6.1/§22.4.4 甲：全局共享的固定哈希池（4 worker，不按 rank/namespace 复制）。
     // v4 模式下对象摘要在这里并行算，提交路径不再串行重算。
     std::unique_ptr<fastllm::prefix_write::HashPackPool> hashPool;
+    // §④ 宽版：D2-stream（K 个 pinned 槽位 + 事件就绪门 + 哈希池）。
+    // 目的：把 KV 的 D2H 与哈希流水化——一次提交多块，拷贝与哈希重叠，而不是
+    // "拷一块→同步→等哈希→再拷下一块"。共享 hashPool（若有），否则自带一个池。
+    std::unique_ptr<fastllm::prefix_write::D2Stream> d2Stream;
+    // K 个 pinned 槽位的宿主内存（一块连续分配，按 kSlotBytes 切分；0 表示未分配）。
+    void *d2SlotMemory = nullptr;
+    size_t d2SlotBytes = 0;
+    // §④ 诊断（累计，按检查点做差）：提交/泵/取回耗时与取回次数。
+    double d2SubmitMs = 0, d2PumpMs = 0, d2TakeMs = 0;
+    uint64_t d2TakeCount = 0;
+    // §④ 每个待拷贝分块的上下文（按 ticket.sequence 索引，保证交付顺序与提交顺序一致）。
+    struct D2Chunk {
+        int rank = 0;
+        int token = 0;
+        int count = 0;
+        size_t bytes = 0;
+        Json segments;
+        std::vector<std::shared_ptr<Pages>> leases;
+    };
+    std::map<int, std::vector<void *>> d2RankEvents;   // rank -> 生产者事件（就绪门）
+    std::vector<D2Chunk> d2Chunks;                     // ticket.sequence -> 分块上下文
+    std::map<int, void *> d2CopyStreams;               // rank -> 该 rank 的拷贝 stream
+    // §④ 真机 CopyIntoSlot：把该 ticket 的 D2H 拷进 slot、归还页、返回待哈希字节。
+    std::string D2CopyIntoSlot(int slot, const fastllm::prefix_write::TicketId &ticket, size_t bytes);
     // §17.3 可持续口径定位：把"拷进池/提交"与"等池结果"分开计时（累计，按检查点做差）。
     // 分处计时：0=KV(store) 1=linear 2=spec，避免"等池"被合并成一笔无法归因。
     double storeSubmitMs[3] = {0,0,0}, storeTakeMs[3] = {0,0,0};
@@ -558,6 +582,25 @@ class Qwen35PersistentCache {
                     hashPool = fastllm::prefix_write::CreateHashPackPool(HashPoolBytes(), workers);
                     Check(hashPool != nullptr, "ssd_hash_pool");
                 }
+                // §④ 宽版：D2-stream。校验函数按"生产者事件是否完成"做非阻塞门；
+                // 槽位数与槽大小由协调器常量决定（kPinnedSlots × kSlotBytes = 4 × 8MiB）。
+                // 槽内存在 worker 线程入口分配（见 Work()），此处只建流。
+                d2Stream = fastllm::prefix_write::CreateD2Stream(
+                    [this](uint64_t eventId) {
+                        // eventId 用 rank 编号：该 rank 的生产者事件全部完成才允许拷贝。
+                        auto found = d2RankEvents.find(int(eventId));
+                        if (found == d2RankEvents.end()) return false;
+                        for (void *event : found->second) {
+                            if (FastllmCudaEventQuery(event) != 1) return false;
+                        }
+                        return true;
+                    },
+                    [this](int slot, const fastllm::prefix_write::TicketId &ticket, size_t bytes) {
+                        return D2CopyIntoSlot(slot, ticket, bytes);
+                    },
+                    fastllm::prefix_write::kSlotBytes * fastllm::prefix_write::kPinnedSlots * 4,
+                    hashPool.get());
+                Check(d2Stream != nullptr, "ssd_d2_stream");
             }
             worker = std::thread([this] { Work(); });
             return true;
@@ -860,7 +903,8 @@ public:
         { std::lock_guard<std::mutex> lock(mutex); exports.clear(); stopping = true; }
         changed.notify_all();
         if (worker.joinable()) worker.join();
-        // worker 已退出 → 不再有人向池提交；此时停池是安全的。
+        // worker 已退出 → 不再有人向池提交；先停流（共享池时流不拥有池），再停池。
+        if (d2Stream) d2Stream->Stop();
         if (hashPool) hashPool->Stop();
         SaveCost();
     }
@@ -875,7 +919,10 @@ public:
             uint64_t pinned = 0;
             for (const auto &entry : pinnedGpuBytes) if (entry.second > 0) pinned += (uint64_t)entry.second;
             const uint64_t credits = coordinator ? coordinator->HostCreditsInUse() : 0;
-            if (queue.empty() && !working && credits == 0 && pinned == 0) {
+            // §④ 宽版：D2-stream 的待拷贝/在途槽位也必须归零，否则退出时可能丢在途拷贝。
+            const bool d2Idle = !d2Stream ||
+                (d2Stream->Pending() == 0 && d2Stream->SlotsInUse() == 0);
+            if (queue.empty() && !working && credits == 0 && pinned == 0 && d2Idle) {
                 lock.unlock(); SaveCost(); return true;
             }
             if (changed.wait_until(lock,deadline) == std::cv_status::timeout) {
@@ -1400,6 +1447,13 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
 
 void Qwen35PersistentCache::Work() {
     void *buffer = FastllmCudaHostMalloc(BufferBytes);
+    // §④ 宽版：K 个 pinned 槽位（一块连续分配、按 BufferBytes 切分；D2-stream 只给槽号）。
+    if (!d2SlotMemory) {
+        const size_t slots = size_t(fastllm::prefix_write::kPinnedSlots);
+        d2SlotMemory = FastllmCudaHostMalloc(slots * BufferBytes);
+        d2SlotBytes = d2SlotMemory ? slots * BufferBytes : 0;
+        Check(d2SlotMemory != nullptr, "ssd_d2_slots_alloc");
+    }
     for (;;) {
         Job job;
         {
@@ -1435,7 +1489,59 @@ void Qwen35PersistentCache::Work() {
         }
         changed.notify_all();
     }
+    if (d2SlotMemory) { FastllmCudaHostFree(d2SlotMemory); d2SlotMemory = nullptr; d2SlotBytes = 0; }
     if (buffer) FastllmCudaHostFree(buffer);
+}
+
+// §④ 宽版真机 CopyIntoSlot：D2-stream 在"事件就绪且有空槽"时调用它。
+// 契约（见 disk_prefix_write_coordinator.h）：执行 D2H 并返回待哈希的 payload；
+// slot 只是编号，真正的宿主缓冲由本类持有（d2SlotMemory 按 BufferBytes 切分）。
+std::string Qwen35PersistentCache::D2CopyIntoSlot(
+        int slot, const fastllm::prefix_write::TicketId &ticket, size_t bytes) {
+    Check(d2SlotMemory != nullptr, "ssd_d2_slot_unallocated");
+    const size_t index = size_t(ticket.sequence);
+    Check(index < d2Chunks.size(), "ssd_d2_ticket_unknown");
+    D2Chunk &chunk = d2Chunks[index];
+    Check(bytes == chunk.bytes, "ssd_d2_bytes_mismatch");
+    Check(slot >= 0 && size_t(slot) * BufferBytes + bytes <= d2SlotBytes, "ssd_d2_slot_overflow");
+    char *dst = (char *)d2SlotMemory + size_t(slot) * BufferBytes;
+    FastllmCudaSetDevice(chunk.rank);
+    auto streamFound = d2CopyStreams.find(chunk.rank);
+    Check(streamFound != d2CopyStreams.end(), "ssd_d2_copy_stream_missing");
+    void *copyStream = streamFound->second;
+    size_t offset = 0;
+    for (auto &lease : chunk.leases) {
+        const size_t rowBytes = lease->pageBytes / lease->pool->pageLen;
+        for (int copied = 0; copied < chunk.count;) {
+            const int page = (chunk.token + copied) / lease->pool->pageLen;
+            const int within = (chunk.token + copied) % lease->pool->pageLen;
+            const int part = std::min(chunk.count - copied, lease->pool->pageLen - within);
+            Check(FastllmCudaCopyFromDeviceToPinnedHostAsync(
+                      dst + offset + size_t(copied) * rowBytes,
+                      (char *)lease->pool->cudaData +
+                          (size_t)lease->ids[page] * lease->pageBytes + size_t(within) * rowBytes,
+                      size_t(part) * rowBytes, copyStream),
+                  "ssd_d2h");
+            copied += part;
+        }
+        offset += size_t(chunk.count) * rowBytes;
+    }
+    // 拷贝全部完成后才能归还 GPU 页（与旧同步路径同一语义）。
+    FastllmCudaStreamSynchronize(copyStream);
+    size_t released = 0;
+    for (auto &lease : chunk.leases) {
+        const int firstPage = chunk.token / lease->pool->pageLen;
+        const int completedPages = (chunk.token + chunk.count) / lease->pool->pageLen;
+        std::vector<int> copiedIds(lease->ids.begin() + firstPage,
+                                   lease->ids.begin() + completedPages);
+        lease->pool->ReleasePageIndices(copiedIds);
+        std::fill(lease->ids.begin() + firstPage, lease->ids.begin() + completedPages, -1);
+        std::lock_guard<std::mutex> lock(mutex);
+        pinnedGpuBytes[lease->rank] -= copiedIds.size() * lease->pageBytes;
+        released += copiedIds.size();
+    }
+    (void)released;
+    return std::string(dst, bytes);
 }
 
 void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
