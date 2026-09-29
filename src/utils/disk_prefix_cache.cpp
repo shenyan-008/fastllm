@@ -2361,9 +2361,17 @@ struct DiskPrefixV4Store::Impl {
         record.reserve(table.size() + size_t(regionBytes) + 8);
         record.assign(table.begin(), table.end());
         while (record.size() % 8 != 0) record.push_back('\0');
-        for (const auto &item : pendingObjects) {
-            record += item.bytes;
-            while (record.size() % 8 != 0) record.push_back('\0');
+        // 只在对象**之间**补位：末尾不补。格式层的编码器 EncodeObjectBatchPayload 就是这个口径
+        // （声明 region = 载荷长度且末尾不补），而读者 DecodeObjectBatchPayload 严格要求
+        // "表尾 + 声明 region == 载荷长度"（disk_prefix_format_v4.cpp:508 的 v4_batch_payload_size）。
+        // 旧代码连最后一个对象之后也补位 → 声明比实际少 1–7 字节 → 该批次的对象读不出来
+        // （2026-09-30 故障注入发现；记录级整条对齐由记录框架 AppendRecordToFile 负责，
+        //  physicalBytes = AlignUp(header + payload)，所以这里不补不会破坏对齐）。
+        for (size_t i = 0; i < pendingObjects.size(); ++i) {
+            record += pendingObjects[i].bytes;
+            if (i + 1 < pendingObjects.size()) {
+                while (record.size() % 8 != 0) record.push_back('\0');
+            }
         }
         packNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - packStart).count());

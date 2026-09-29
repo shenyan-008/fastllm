@@ -1172,6 +1172,45 @@ static void writeRestartReadBackExact(const fs::path &root) {
     }
 }
 
+// 回归（2026-09-30 故障注入发现）：OBJECT_BATCH 的"对象表声明区域"必须**恰等于**实际载荷长度。
+// 旧写入路径连最后一个对象之后也补 8 字节对齐位，于是声明比实际少 1–7 字节；读者
+// DecodeObjectBatchPayload 的严格判定会拒绝整批（v4_batch_payload_size），该检查点的对象读不出来。
+// 本用例故意用**非 8 对齐**的对象长度复现：修复前必然失败，修复后必须逐字节可读。
+static void oddSizedObjectsStayReadable(const fs::path &root) {
+    std::string error;
+    // 触发点：WriteObject 里 `pendingBytes >= 8MiB 就立刻 FlushObjects`。
+    // 让**最后加入的那个对象**恰好触发阈值、且它自身非 8 对齐 —— 旧代码会在它后面补位，
+    // 于是"对象表声明的 region"比"实际载荷"少 1–7 字节，读者 DecodeObjectBatchPayload
+    // 的严格判定拒绝整批（v4_batch_payload_size），该批对象永远读不出来。
+    const auto big = MakeObject(std::string(size_t(8) * 1024 * 1024 - 5, 'a'), 1);   // 8388603
+    const auto tail = MakeObject(std::string(5, 'b'), 1);                            // 5 → 合计恰好 8MiB
+    const fs::path dataRoot = root / "odd";
+    {
+        auto store = DiskPrefixV4Store::Open(dataRoot.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        uint64_t sequence = 0;
+        CHECK(store->CommitCheckpoint("odd-key", DiskPrefixCache::Digest("odd-identity"),
+                                      {big, tail},
+                                      "{\"state\":\"" + DiskPrefixCache::Digest("odd-state") + "\"}",
+                                      &sequence, error));
+        CHECK(sequence > 0);
+    }
+    {
+        auto store = DiskPrefixV4Store::Open(dataRoot.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        std::string identity;
+        std::vector<std::string> loaded;
+        CHECK(store->Load("odd-key", identity, loaded, error));
+        CHECK(static_cast<int>(loaded.size()) == 2);
+        if (loaded.size() == 2) {
+            CHECK(loaded[0] == big.bytes);
+            CHECK(loaded[1] == tail.bytes);
+        }
+    }
+}
+
 int main() {
     const fs::path tmp = TempRoot();
     std::cout << "v4 store test root: " << tmp << "\n";
@@ -1198,6 +1237,7 @@ int main() {
         migrateLegacyToV4(tmp / "legacy-migrate");
         asyncCommitPipeline(tmp / "async-commit");
         writeRestartReadBackExact(tmp / "readback-exact");
+        oddSizedObjectsStayReadable(tmp / "odd-objects");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;
