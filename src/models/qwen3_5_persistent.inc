@@ -1727,6 +1727,11 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             const char *missReset = SsdColorEnabled() ? SSD_C_RESET : "";
             printf("%s[Prefix SSD] CACHE-MISS: cached_tokens=0 reason=%s candidates=%zu.%s\n",
                    missColor,reason,candidates.size(),missReset);
+        } else {
+            // 命中时也要打印过滤明细（2026-09-30）：否则"更长的候选被哪一步拒掉"完全看不见
+            // （只加观测、不改选择逻辑）。
+            printf("[Prefix SSD] lookup: result=hit memory_tokens=%d candidates=%zu prefix_mismatch=%d incompatible=%d deferred=%d failed=%d.\n",
+                   memoryLength,candidates.size(),mismatched,incompatible,deferred,failed);
             fflush(stdout);
         }
     } catch (const std::exception &e) {
