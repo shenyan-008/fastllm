@@ -1,0 +1,17 @@
+{
+  "round": 1,
+  "restart_hit": true,
+  "size_limit": 16384,
+  "usage": {
+    "prompt_tokens": 15927,
+    "total_tokens": 15929,
+    "completion_tokens": 2,
+    "prompt_tokens_details": {
+      "cached_tokens": 2048,
+      "missed_tokens": 13879
+    }
+  },
+  "response_seconds": 44.576946152000346,
+  "restored": [],
+  "hit_ok": true
+}
