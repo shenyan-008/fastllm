@@ -1946,6 +1946,10 @@ std::vector<DiskPrefixCache::Checkpoint> DiskPrefixCache::ListCheckpoints(const 
     }
     return result;
 }
+void DiskPrefixCache::SelfCheckStorage() {
+    if (impl->v4Mode && impl->v4) impl->v4->SelfCheck();
+}
+
 void DiskPrefixCache::RebuildIndex() {
     if (impl->v4Mode) {
         std::string error;
@@ -3324,6 +3328,40 @@ std::string DiskPrefixV4Store::Profile() const {
         {"live_checkpoints", (long long)LiveCheckpoints()},
         {"live_bytes", (long long)LiveBytes()},
     }).dump();
+}
+
+void DiskPrefixV4Store::SelfCheck() {
+    static const bool color = (isatty(fileno(stdout)) != 0);
+    const char *green = color ? "\033[1;32m" : "";
+    const char *red = color ? "\033[1;31m" : "";
+    const char *reset = color ? "\033[0m" : "";
+    const auto rows = Checkpoints();
+    size_t checked = 0, ok = 0, bad = 0;
+    std::vector<std::string> failures;
+    for (const auto &row : rows) {
+        if (checked >= 64) break;                 // 上限：避免启动时把整库读完
+        ++checked;
+        std::string identity;
+        std::vector<std::string> objects;
+        std::string error;
+        bool loaded = false;
+        try { loaded = Load(row.key, identity, objects, error); }
+        catch (const std::exception &e) { error = e.what(); loaded = false; }
+        if (loaded) {
+            ++ok;
+        } else {
+            ++bad;
+            if (failures.size() < 8) {
+                failures.push_back(row.key.substr(0,16) + "=>" + (error.empty() ? "unknown" : error));
+            }
+        }
+    }
+    printf("%s[Prefix SSD] SELFCHECK: checkpoints=%zu checked=%zu restorable=%zu unrestorable=%zu.%s\n",
+           bad ? red : green, rows.size(), checked, ok, bad, reset);
+    for (const auto &item : failures) {
+        printf("%s[Prefix SSD] SELFCHECK-BAD: %s.%s\n", red, item.c_str(), reset);
+    }
+    fflush(stdout);
 }
 
 std::vector<DiskPrefixV4Store::CheckpointRow> DiskPrefixV4Store::Checkpoints() const {

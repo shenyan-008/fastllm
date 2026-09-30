@@ -110,6 +110,8 @@ public:
     // Calling thread must not hold sessions. Reconstructs references from
     // commits and reclaims interrupted writes and unreachable objects.
     void RebuildIndex();
+    // 启动自检转发（v4 模式生效）：报告"写了但恢复不了"的检查点。
+    void SelfCheckStorage();
     std::filesystem::path Directory() const;
     uint64_t ContainerLimitBytes() const;
     uint64_t ContainerCount() const;
@@ -219,6 +221,9 @@ public:
     // 诊断用（只读）：某个对象摘要是否已在对象表里。用于区分
     // "对象从未落盘" 与 "对象在库里、只是本次 Load 的清单没带它"。
     bool HasObject(const std::string &hash) const;
+    // 启动自检（env FASTLLM_PREFIX_CACHE_SELFCHECK 门控）：逐个 live checkpoint 试读对象，
+    // 打印"可恢复/不可恢复"统计与失败原因，让"写了但恢复不了"的检查点直接可见。
+    void SelfCheck();
     // Live checkpoints only: a root retired by an ERASE record is excluded.
     std::vector<CheckpointRow> Checkpoints() const;
 private:

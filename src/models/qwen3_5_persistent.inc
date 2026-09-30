@@ -1,3 +1,15 @@
+// ===== 终端颜色（2026-09-30 用户要求：命中/未命中/警告用颜色区分）=====
+// 只在 stdout 是**真终端**时启用；重定向到日志文件时输出纯文本，避免污染 runner/审计解析。
+#include <unistd.h>
+static inline bool SsdColorEnabled() {
+    static const bool enabled = (isatty(fileno(stdout)) != 0);
+    return enabled;
+}
+#define SSD_C_HIT   "\033[1;32m"   // 亮绿：命中
+#define SSD_C_MISS  "\033[1;33m"   // 亮黄：未命中
+#define SSD_C_WARN  "\033[1;31m"   // 亮红：警告（如"只命中一小段"）
+#define SSD_C_RESET "\033[0m"
+
 // Included inside namespace fastllm after the native snapshot helpers. This
 // adapter deliberately shares those helpers and the existing paged KV writers.
 #if defined(FASTLLM_DISK_PREFIX_CACHE) && defined(USE_CUDA)
@@ -565,6 +577,8 @@ class Qwen35PersistentCache {
             auto featuresStore = std::make_shared<DiskPrefixCache>(directory,encoderIdentity,diskLimit,
                                                                      encoderIdentity,containerLimit,1,useV4);
             store = std::move(targetStore); imageStore = std::move(featuresStore);
+            // 用户要求（2026-09-30）：可选启动自检——把"写了但恢复不了"的检查点直接打出来。
+            if (store && std::getenv("FASTLLM_PREFIX_CACHE_SELFCHECK") != nullptr) store->SelfCheckStorage();
             if (hasStartup) store->PutMetadata("identity:"+baseFamily,startup);
             RefreshGpuBudget();
             struct stat filesystem{};
@@ -1684,14 +1698,18 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
                 // 用户要求：终端必须**明确**显示是否命中、命中多少 token。
                 int maxCandidate = 0;
                 for (const auto &row : candidates) if (row.length > maxCandidate) maxCandidate = row.length;
-                printf("[Prefix SSD] CACHE-HIT: cached_tokens=%d max_checkpoint_tokens=%d checkpoint_key=%.16s identity=%.16s.\n",
-                       candidate.length,maxCandidate,candidate.key.c_str(),candidate.identity.c_str());
+                const char *hitColor = SsdColorEnabled() ? SSD_C_HIT : "";
+                const char *hitReset = SsdColorEnabled() ? SSD_C_RESET : "";
+                printf("%s[Prefix SSD] CACHE-HIT: cached_tokens=%d max_checkpoint_tokens=%d checkpoint_key=%.16s identity=%.16s.%s\n",
+                       hitColor,candidate.length,maxCandidate,candidate.key.c_str(),candidate.identity.c_str(),hitReset);
                 // 关键告警（2026-09-30）：若只命中了一小段、而缓存里还有更长的检查点，
                 // 说明那些更长的检查点很可能不可恢复（已搁置缺陷）。正常命中不会有这一行。
                 if (candidate.length < maxCandidate) {
-                    printf("[Prefix SSD] CACHE-WARN: cached_tokens=%d < max_checkpoint_tokens=%d "
-                           "→ 缓存内更长的检查点未能命中（可能不可恢复，见搁置缺陷）。\n",
-                           candidate.length,maxCandidate);
+                    const char *warnColor = SsdColorEnabled() ? SSD_C_WARN : "";
+                    const char *warnReset = SsdColorEnabled() ? SSD_C_RESET : "";
+                    printf("%s[Prefix SSD] CACHE-WARN: cached_tokens=%d < max_checkpoint_tokens=%d "
+                           "→ 缓存内更长的检查点未能命中（可能不可恢复，见搁置缺陷）。%s\n",
+                           warnColor,candidate.length,maxCandidate,warnReset);
                 }
                 fflush(stdout);
                 break;
@@ -1705,8 +1723,10 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             printf("[Prefix SSD] lookup: result=%s reason=%s memory_tokens=%d candidates=%zu prefix_mismatch=%d incompatible=%d deferred=%d failed=%d.\n",
                    memoryLength > 0 ? "not_needed" : "miss",reason,memoryLength,candidates.size(),
                    mismatched,incompatible,deferred,failed);
-            printf("[Prefix SSD] CACHE-MISS: cached_tokens=0 reason=%s candidates=%zu.\n",
-                   reason,candidates.size());
+            const char *missColor = SsdColorEnabled() ? SSD_C_MISS : "";
+            const char *missReset = SsdColorEnabled() ? SSD_C_RESET : "";
+            printf("%s[Prefix SSD] CACHE-MISS: cached_tokens=0 reason=%s candidates=%zu.%s\n",
+                   missColor,reason,candidates.size(),missReset);
             fflush(stdout);
         }
     } catch (const std::exception &e) {
