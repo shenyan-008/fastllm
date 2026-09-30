@@ -1679,7 +1679,14 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
                     ++skipped; ++deferred; continue;
                 }
             }
-            if (Import(ctx,candidate)) { loaded = true; break; }
+            if (Import(ctx,candidate)) {
+                loaded = true;
+                // 用户要求：终端必须**明确**显示是否命中、命中多少 token。
+                printf("[Prefix SSD] CACHE-HIT: cached_tokens=%d checkpoint_key=%.16s identity=%.16s.\n",
+                       candidate.length,candidate.key.c_str(),candidate.identity.c_str());
+                fflush(stdout);
+                break;
+            }
             ++failed;
         }
         if (!loaded) {
@@ -1689,6 +1696,8 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             printf("[Prefix SSD] lookup: result=%s reason=%s memory_tokens=%d candidates=%zu prefix_mismatch=%d incompatible=%d deferred=%d failed=%d.\n",
                    memoryLength > 0 ? "not_needed" : "miss",reason,memoryLength,candidates.size(),
                    mismatched,incompatible,deferred,failed);
+            printf("[Prefix SSD] CACHE-MISS: cached_tokens=0 reason=%s candidates=%zu.\n",
+                   reason,candidates.size());
             fflush(stdout);
         }
     } catch (const std::exception &e) {
