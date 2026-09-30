@@ -1682,8 +1682,17 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             if (Import(ctx,candidate)) {
                 loaded = true;
                 // 用户要求：终端必须**明确**显示是否命中、命中多少 token。
-                printf("[Prefix SSD] CACHE-HIT: cached_tokens=%d checkpoint_key=%.16s identity=%.16s.\n",
-                       candidate.length,candidate.key.c_str(),candidate.identity.c_str());
+                int maxCandidate = 0;
+                for (const auto &row : candidates) if (row.length > maxCandidate) maxCandidate = row.length;
+                printf("[Prefix SSD] CACHE-HIT: cached_tokens=%d max_checkpoint_tokens=%d checkpoint_key=%.16s identity=%.16s.\n",
+                       candidate.length,maxCandidate,candidate.key.c_str(),candidate.identity.c_str());
+                // 关键告警（2026-09-30）：若只命中了一小段、而缓存里还有更长的检查点，
+                // 说明那些更长的检查点很可能不可恢复（已搁置缺陷）。正常命中不会有这一行。
+                if (candidate.length < maxCandidate) {
+                    printf("[Prefix SSD] CACHE-WARN: cached_tokens=%d < max_checkpoint_tokens=%d "
+                           "→ 缓存内更长的检查点未能命中（可能不可恢复，见搁置缺陷）。\n",
+                           candidate.length,maxCandidate);
+                }
                 fflush(stdout);
                 break;
             }
