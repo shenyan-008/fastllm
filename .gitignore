@@ -41,3 +41,6 @@ CLAUDE.md
 
 # 测试夹具 scratch（禁止把 mkdtemp 产物提交进仓库）
 /.scratch-*/
+# 证据目录里的中间 scratch（注入脚本的 TMPDIR，动辄十几 MB；只提交报告/脚本/最终日志）
+/evidence/*/scratch/
+/evidence/*/scratch-*/

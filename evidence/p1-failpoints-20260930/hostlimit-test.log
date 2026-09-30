@@ -1,0 +1,42 @@
+[budget] case1 total=3670592 incoming=3671488 stateText=524864 quota=8390656 (MiB: 8.00)
+[step] pipeline-depth-2 #1: submit 5 staged commits without reaping (FIFO back-pressure)
+[step] pipeline-depth-2 #10: SubmitStaged
+[step] pipeline-depth-2 #11: SubmitStaged
+[step] pipeline-depth-2 #12: SubmitStaged
+[step] pipeline-depth-2 #13: SubmitStaged
+[step] pipeline-depth-2 #14: SubmitStaged
+[step] pipeline-depth-2 #30: ReapCheckpoint drains the whole FIFO
+[step] pipeline-depth-2 #31: Profile(true) bounded counters
+[budget] profile: prep_jobs=5 prep_max_depth=2 live=2 live_bytes=7341185
+[step] pipeline-depth-2 #32: verify quota-bounded liveness: newest loadable, evicted report explicitly
+[budget] key 0 visible=0 error=v4_root_missing
+[budget] key 1 visible=0 error=v4_root_missing
+[budget] key 2 visible=0 error=v4_root_missing
+[budget] key 3 visible=1 error=
+[budget] key 4 visible=1 error=
+[budget] selfcheck-manifest missing=0 
+[budget] case2 total=2359765 incoming=2360437 quota=2364533 (MiB: 2.25)
+[step] budget-floor-window #1: SubmitStaged at quota floor
+[step] budget-floor-window #2: ReapCheckpoint+Load must complete despite the floor
+[step] budget-floor-window #3: SubmitStaged at quota floor
+[step] budget-floor-window #4: ReapCheckpoint+Load must complete despite the floor
+[step] budget-floor-window #5: SubmitStaged at quota floor
+[step] budget-floor-window #6: ReapCheckpoint+Load must complete despite the floor
+[step] budget-floor-window #7: SubmitStaged at quota floor
+[step] budget-floor-window #8: ReapCheckpoint+Load must complete despite the floor
+[step] hard-reject-visible #1: SubmitStaged a checkpoint larger than the whole budget
+[step] hard-reject-visible #2: ReapCheckpoint must fail visibly with v4_quota_exceeded
+[reject] reap=0 error=v4_quota_exceeded
+[step] hard-reject-visible #3: a checkpoint that does fit must still commit and load
+[Prefix SSD] v4 prep: previous commit failed: v4_quota_exceeded.
+[step] hard-reject-visible #4: synchronous CommitCheckpoint must fail, not fake success
+[reject] sync commit=0 error=v4_quota_exceeded
+[step] pipeline-failure-report #1: submit a job that will fail at commit (empty metadata)
+[step] pipeline-failure-report #2: submit a good job to fill depth 2
+[step] pipeline-failure-report #3: third submit must surface the head failure, not hang or lie
+[backpressure] third submit=0 error=v4_checkpoint_metadata
+[Prefix SSD] v4 prep: previous commit failed: v4_checkpoint_metadata.
+[step] pipeline-failure-report #4: the accepted good job must still commit and load
+hostlimit test root: "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/p1-failpoint-tmp/fastllm-hostlimit-test-WL2Sk9"
+PASS disk_prefix_hostlimit
+test_exit=0

@@ -1,0 +1,21 @@
+== 编译注入器 shortwrite-inject.c ==
+   shim rc=0 sha256=19e23bcaf47fc71a
+== 链接夹具 shortwrite-fixture（源码复用现成 p1-store-failpoint-fixture.cpp）==
+   fixture rc=0 sha256=2bca6c2336f219b8
+   被验证的产品目标文件（build-rewrite/disk_prefix_store_test.dir，可能与工作区源码不同步）：
+     69c93544a29222f4b4024cf209db8005d7dfd7bb8ea410137938772a10ab1eb1  /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/CMakeFiles/disk_prefix_store_test.dir/src/utils/disk_prefix_cache.cpp.o
+     e21b69cf6d1f9e8f9e639437842b56582a13f9397d2fb2f55b4ca6248defa57f  /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/CMakeFiles/disk_prefix_store_test.dir/src/utils/disk_prefix_format_v4.cpp.o
+RUN_ID=20260930-183720
+夹具: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/shortwrite-fixture
+注入器: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/libinject-shortwrite.so
+临时夹具目录: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/scratch-torn/20260930-183720（TMPDIR=/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/scratch-torn/20260930-183720/buildtmp）
+日志目录: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183720
+
+===== 场景 C0 对照组：同流程但**不注入**（逐字节一致 + rebuild ok）=====
+  [judge] PASS  C0 目标提交成功
+  [judge] PASS  C0 重开 target 逐字节一致（objects=2）
+  [judge] PASS  C0 重开 e1 逐字节一致
+  [judge] PASS  C0 重开 e2 逐字节一致
+  [judge] PASS  C0 重开 after 逐字节一致
+  [judge] PASS  C0 显式重建成功
+  [judge] PASS  C0 无任何注入命中

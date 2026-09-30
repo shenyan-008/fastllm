@@ -1,0 +1,134 @@
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] damaged payload excluded: container=0 offset=4096.
+[Prefix SSD] checkpoint unavailable during rebuild: cache_commit_missing_object.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=0.0MiB io_ms=0.0 verify_ms=0.0 wall_ms=0.2 payload_MBps=0.0.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] damaged payload excluded: container=0 offset=4096.
+[Prefix SSD] checkpoint unavailable during rebuild: cache_commit_missing_object.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=0.0MiB io_ms=0.0 verify_ms=0.0 wall_ms=0.2 payload_MBps=0.0.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] read-profile(ondemand): pieces=4 groups=1 payload_bytes=24.0MiB io_ms=3.9 verify_ms=75.0 wall_ms=33.9 payload_MBps=743.1.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.01 GiB; checksums verified.
+[Prefix SSD] read-profile(ondemand): pieces=4 groups=1 payload_bytes=24.0MiB io_ms=4.0 verify_ms=74.2 wall_ms=32.9 payload_MBps=764.7.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=2.0MiB io_ms=0.5 verify_ms=6.1 wall_ms=7.2 payload_MBps=291.7.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=0.0MiB io_ms=0.0 verify_ms=0.0 wall_ms=0.1 payload_MBps=0.0.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=2.0MiB io_ms=0.5 verify_ms=6.9 wall_ms=8.1 payload_MBps=260.2.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] damaged payload excluded: container=0 offset=4096.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=2.0MiB io_ms=0.4 verify_ms=6.8 wall_ms=7.8 payload_MBps=268.4.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=0.0MiB io_ms=0.0 verify_ms=0.0 wall_ms=0.1 payload_MBps=0.1.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=2.0MiB io_ms=0.3 verify_ms=5.6 wall_ms=6.7 payload_MBps=313.9.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] damaged payload excluded: container=0 offset=4096.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=2.0MiB io_ms=0.4 verify_ms=6.6 wall_ms=7.9 payload_MBps=266.4.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=0.0MiB io_ms=0.0 verify_ms=0.0 wall_ms=0.2 payload_MBps=0.0.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=0.0MiB io_ms=0.0 verify_ms=0.0 wall_ms=0.2 payload_MBps=0.0.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] read-profile(ondemand): pieces=100 groups=1 payload_bytes=1.9MiB io_ms=2.2 verify_ms=9.2 wall_ms=8.3 payload_MBps=241.0.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] read-profile(ondemand): pieces=4 groups=2 payload_bytes=3.0MiB io_ms=0.8 verify_ms=10.5 wall_ms=5.0 payload_MBps=623.9.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=0.0MiB io_ms=0.0 verify_ms=0.0 wall_ms=0.2 payload_MBps=0.1.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=2.0MiB io_ms=0.2 verify_ms=6.2 wall_ms=8.8 payload_MBps=238.0.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=0.0MiB io_ms=0.0 verify_ms=0.0 wall_ms=0.1 payload_MBps=0.2.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=2.0MiB io_ms=0.3 verify_ms=6.1 wall_ms=8.5 payload_MBps=246.5.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=0.0MiB io_ms=0.0 verify_ms=0.0 wall_ms=0.1 payload_MBps=0.2.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] shrinking: previous=268435456 target=12582912 physical_reserved=26882048 debt=14299136 policy=fifo-new-write-first.
+[Prefix SSD] WAL compaction deferred: cache_sql_exec:database table is locked code=6.
+[Prefix SSD] FIFO: reason=shrink evicted_checkpoints=1 reclaimed_bytes=0 used=26656768 quota=12582912 debt=14073856.
+[Prefix SSD] WAL compaction deferred: cache_sql_exec:database table is locked code=6.
+[Prefix SSD] FIFO: reason=shrink evicted_checkpoints=1 reclaimed_bytes=0 used=26365952 quota=12582912 debt=13783040.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=1.0MiB io_ms=0.2 verify_ms=2.7 wall_ms=4.1 payload_MBps=256.4.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=1.0MiB io_ms=0.3 verify_ms=4.1 wall_ms=4.8 payload_MBps=217.1.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=1.0MiB io_ms=0.3 verify_ms=2.9 wall_ms=3.6 payload_MBps=295.1.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=1.0MiB io_ms=0.2 verify_ms=3.0 wall_ms=3.5 payload_MBps=300.9.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=1.0MiB io_ms=0.2 verify_ms=3.0 wall_ms=3.5 payload_MBps=298.5.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=1.0MiB io_ms=0.2 verify_ms=3.0 wall_ms=3.5 payload_MBps=302.0.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.01 GiB; checksums verified.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] shrinking: previous=268435456 target=12582912 physical_reserved=26882048 debt=14299136 policy=fifo-new-write-first.
+[Prefix SSD] WAL compaction deferred: cache_sql_exec:database table is locked code=6.
+[Prefix SSD] FIFO: reason=shrink evicted_checkpoints=1 reclaimed_bytes=0 used=26656768 quota=12582912 debt=14073856.
+[Prefix SSD] WAL compaction deferred: cache_sql_exec:database table is locked code=6.
+[Prefix SSD] FIFO: reason=shrink evicted_checkpoints=1 reclaimed_bytes=0 used=26365952 quota=12582912 debt=13783040.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=1.0MiB io_ms=0.2 verify_ms=3.0 wall_ms=3.8 payload_MBps=274.5.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=1.0MiB io_ms=0.2 verify_ms=3.3 wall_ms=3.9 payload_MBps=271.7.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=1.0MiB io_ms=0.2 verify_ms=2.9 wall_ms=3.4 payload_MBps=308.3.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=1.0MiB io_ms=0.2 verify_ms=3.0 wall_ms=3.5 payload_MBps=296.9.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=1.0MiB io_ms=0.2 verify_ms=3.2 wall_ms=3.6 payload_MBps=287.5.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=1.0MiB io_ms=0.2 verify_ms=3.0 wall_ms=3.6 payload_MBps=292.8.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.01 GiB; checksums verified.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] shrinking: previous=268435456 target=12582912 physical_reserved=26882048 debt=14299136 policy=fifo-new-write-first.
+[Prefix SSD] WAL compaction deferred: cache_sql_exec:database table is locked code=6.
+[Prefix SSD] FIFO: reason=shrink evicted_checkpoints=1 reclaimed_bytes=0 used=26656768 quota=12582912 debt=14073856.
+[Prefix SSD] WAL compaction deferred: cache_sql_exec:database table is locked code=6.
+[Prefix SSD] FIFO: reason=shrink evicted_checkpoints=1 reclaimed_bytes=0 used=26365952 quota=12582912 debt=13783040.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=1.0MiB io_ms=0.3 verify_ms=3.1 wall_ms=4.7 payload_MBps=221.7.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=1.0MiB io_ms=0.3 verify_ms=3.1 wall_ms=3.8 payload_MBps=276.0.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=1.0MiB io_ms=0.1 verify_ms=2.8 wall_ms=3.4 payload_MBps=308.0.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=1.0MiB io_ms=0.2 verify_ms=3.2 wall_ms=3.8 payload_MBps=279.5.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=1.0MiB io_ms=0.2 verify_ms=3.0 wall_ms=3.6 payload_MBps=295.1.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.01 GiB; checksums verified.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=2.0MiB io_ms=0.3 verify_ms=5.9 wall_ms=7.6 payload_MBps=276.4.
+[Prefix SSD] shrinking: previous=268435456 target=25165824 physical_reserved=34983936 debt=9818112 policy=fifo-new-write-first.
+[Prefix SSD] WAL compaction deferred: cache_sql_exec:database table is locked code=6.
+[Prefix SSD] FIFO: reason=shrink evicted_checkpoints=1 reclaimed_bytes=2002944 used=32661504 quota=25165824 debt=7495680.
+[Prefix SSD] WAL compaction deferred: cache_sql_exec:database table is locked code=6.
+[Prefix SSD] FIFO: reason=shrink evicted_checkpoints=1 reclaimed_bytes=2002944 used=28332032 quota=25165824 debt=3166208.
+[Prefix SSD] WAL compaction deferred: cache_sql_exec:database table is locked code=6.
+[Prefix SSD] FIFO: reason=shrink evicted_checkpoints=1 reclaimed_bytes=2002944 used=23986176 quota=25165824 debt=0.
+[Prefix SSD] WAL compaction deferred: cache_sql_exec:database table is locked code=6.
+[Prefix SSD] FIFO: reason=new_write_admission evicted_checkpoints=1 reclaimed_bytes=2002944 used=19640320 quota=25165824 debt=0.
+[Prefix SSD] WAL compaction deferred: cache_sql_exec:database table is locked code=6.
+[Prefix SSD] FIFO: reason=new_write_admission evicted_checkpoints=1 reclaimed_bytes=2002944 used=17416192 quota=25165824 debt=0.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=2.0MiB io_ms=0.2 verify_ms=5.6 wall_ms=7.8 payload_MBps=268.2.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.01 GiB; checksums verified.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=2.0MiB io_ms=0.5 verify_ms=6.4 wall_ms=7.8 payload_MBps=268.9.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=2.0MiB io_ms=0.4 verify_ms=6.7 wall_ms=9.3 payload_MBps=224.9.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=1.0MiB io_ms=0.3 verify_ms=4.3 wall_ms=4.9 payload_MBps=212.6.
+[Prefix SSD] read-profile(ondemand): pieces=1 groups=1 payload_bytes=1.0MiB io_ms=0.3 verify_ms=4.7 wall_ms=5.5 payload_MBps=191.0.
+disk_prefix_cache_test: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/test/basic/test_disk_prefix_cache.cpp:292: void packedReadReuse(const std::filesystem::__cxx11::path&): Assertion `first.rchar-before.rchar>=physical && second.rchar-first.rchar<physical/2' failed.
+timeout: the monitored command dumped core

@@ -1,0 +1,12 @@
+[failpoint] v4_data_write_before     durable=0 visible=0 error=v4_root_missing
+[failpoint] v4_data_synced           durable=0 visible=0 error=v4_root_missing
+[failpoint] v4_prepare_before        durable=0 visible=0 error=v4_root_missing
+[failpoint] v4_prepare_after         durable=0 visible=0 error=v4_root_missing
+[failpoint] v4_commit_before         durable=0 visible=0 error=v4_root_missing
+[failpoint] v4_commit_after          durable=1 visible=0 error=v4_root_missing
+FAIL line 1484: visible
+[failpoint] v4_sqlite_commit_before  durable=1 visible=0 error=v4_root_missing
+FAIL line 1484: visible
+[failpoint] v4_sqlite_commit_after   durable=1 visible=1 error=
+[failpoint] v4_ack_before            durable=1 visible=1 error=
+FAILED

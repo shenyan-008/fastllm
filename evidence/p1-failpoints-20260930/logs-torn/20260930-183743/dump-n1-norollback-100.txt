@@ -1,0 +1,11 @@
+# file=/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/scratch-torn/20260930-183743/n1-norollback-100/cache/v4/control.log size=36964
+# magic=b'FLKV4R01'
+rec[0] off=0 type=OBJECT_BATCH(1) seq=1 payload=4376 physical=8192
+rec[1] off=8192 type=PREPARE(2) seq=2 payload=220 physical=4096
+rec[2] off=12288 type=COMMIT(3) seq=3 payload=152 physical=4096
+rec[3] off=16384 type=METADATA(5) seq=4 payload=232 physical=4096
+rec[4] off=20480 type=OBJECT_BATCH(1) seq=5 payload=1304 physical=4096
+rec[5] off=24576 type=PREPARE(2) seq=6 payload=220 physical=4096
+rec[6] off=28672 type=COMMIT(3) seq=7 payload=152 physical=4096
+rec[7] off=32768 type=METADATA(5) seq=8 payload=232 physical=4096
+# trailing bytes: 100 (off=36864, size=36964)
