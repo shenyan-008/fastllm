@@ -17,6 +17,9 @@
 #include <set>
 #include <thread>
 #include <string>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -1424,6 +1427,162 @@ static void referenceOnlyObjectsAppearInListing(const fs::path &root) {
     }
 }
 
+// §17.1 持久性：v4 提交协议的**记录级**逐点注入（P1 缺口）。
+// 做法：子进程在指定注入点 _exit(87)（FaultPoint 命中即退），父进程重开后核对语义：
+//   - durable=false 的点（数据未同步 / PREPARE 已同步但没有 COMMIT）：检查点必须
+//     **完全不发布**——不许出现"半可见"或"清单指向不存在的对象"；
+//   - durable=true 的点（COMMIT 已同步、投影(SQLite)未提交，或已入索引但 ack 丢失）：
+//     重开必须能幂等重放出来（§17.1"COMMIT synced但SQL未完成可幂等重放"）；
+//   - 两种情况都必须满足：早先已提交的检查点仍可读（不许连坐），且恢复后还能继续提交。
+struct V4FailpointCase {
+    const char *point;
+    bool durable;
+};
+
+static void v4FailpointOne(const fs::path &parent, const V4FailpointCase &item) {
+    std::string error;
+    const fs::path root = parent / item.point;
+    const std::string identity = DiskPrefixCache::Digest("fp-identity");
+    const std::string key = DiskPrefixCache::Digest("fp-key");
+    const std::string earlierKey = DiskPrefixCache::Digest("fp-key-earlier");
+    const std::string descriptor = "{\"state\":\"" + DiskPrefixCache::Digest("fp-state") + "\"}";
+    const auto object = MakeObject(std::string(4096, 'f'), 1);
+    const auto earlier = MakeObject(std::string(2048, 'e'), 1);
+    {
+        auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        uint64_t sequence = 0;
+        CHECK(store->CommitCheckpoint(earlierKey, identity, {earlier},
+                                      "{\"state\":\"" + DiskPrefixCache::Digest("fp-early") + "\"}",
+                                      &sequence, error));
+    }
+    const pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        setenv("FASTLLM_DISK_CACHE_FAILPOINT", item.point, 1);
+        try {
+            auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+            if (!store) _exit(89);
+            uint64_t sequence = 0;
+            store->CommitCheckpoint(key, identity, {object}, descriptor, &sequence, error);
+            _exit(88);                     // 没命中注入点 → 用例无效，父进程判失败
+        } catch (...) { _exit(89); }
+    }
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 87);
+    auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(store != nullptr);
+    if (!store) return;
+    std::string identityOut;
+    std::vector<std::string> loaded;
+    bool visible = store->Load(key, identityOut, loaded, error);
+    // §17.1"COMMIT synced但SQL未完成可幂等重放"：先看"打开即恢复"，再试显式重建。
+    // 两个入口分别报告，只有"两条路都失败"才算真丢失——不能把"需要显式重建"误报成"恢复失败"。
+    bool visibleAfterRebuild = visible;
+    if (!visible && item.durable) {
+        std::string rebuildError;
+        const bool rebuilt = store->RebuildIndex(rebuildError);
+        if (rebuilt) {
+            std::string retryError;
+            visibleAfterRebuild = store->Load(key, identityOut, loaded, retryError);
+        } else if (!rebuildError.empty()) {
+            error = rebuildError;
+        }
+    }
+    std::fprintf(stderr, "[failpoint] %-24s durable=%d visible_on_open=%d visible_after_rebuild=%d error=%s\n",
+                 item.point, int(item.durable), int(visible), int(visibleAfterRebuild), error.c_str());
+    if (item.durable) {
+        CHECK(visibleAfterRebuild);   // 只要"打开或重建"有一条路能恢复，就算可幂等重放
+        if (visibleAfterRebuild) { CHECK(loaded.size() == 1); CHECK(loaded.size() == 1 && loaded[0] == object.bytes); }
+    } else {
+        CHECK(!visible);
+    }
+    // 连坐检查：注入前已提交的那笔必须仍然可读。
+    std::string earlierIdentity;
+    std::vector<std::string> earlierLoaded;
+    std::string earlierError;
+    CHECK(store->Load(earlierKey, earlierIdentity, earlierLoaded, earlierError));
+    // 恢复后仍能继续提交。
+    uint64_t sequence = 0;
+    std::string afterError;
+    CHECK(store->CommitCheckpoint(DiskPrefixCache::Digest("fp-key-after"), identity,
+                                  {MakeObject(std::string(3072, 'g'), 1)},
+                                  "{\"state\":\"" + DiskPrefixCache::Digest("fp-after") + "\"}",
+                                  &sequence, afterError));
+}
+
+static void v4FailpointsRecoverWithoutPhantoms(const fs::path &root) {
+    const V4FailpointCase cases[] = {
+        {"v4_data_write_before", false},
+        {"v4_data_synced", false},
+        {"v4_prepare_before", false},
+        {"v4_prepare_after", false},
+        {"v4_commit_before", false},
+        {"v4_commit_after", true},
+        {"v4_sqlite_commit_before", true},
+        {"v4_sqlite_commit_after", true},
+        {"v4_ack_before", true},
+    };
+    for (const auto &item : cases) v4FailpointOne(root, item);
+}
+
+// §17.1（P2 收口，2026-09-30）：自检必须能抓到"root 清单漏登记状态引用的对象"。
+// 历史缺陷（清单只登记本次新写对象 → 重开只命中 2048）正是靠旧自检"只看 Load 布尔值"溜过去的，
+// 所以这里既验正例（健康的必须 missing=0），也验反例（引用了不在清单里的对象必须被指名）。
+static void selfCheckManifestDetectsMissingEntries(const fs::path &root) {
+    const std::string identity = DiskPrefixCache::Digest("selfcheck-identity");
+    const std::string prefix = DiskPrefixCache::Digest("selfcheck-prefix");
+    std::string error;
+    const auto payload = MakeObject(std::string(4096, 'm'), fastllm::prefix_v4::kObjectData);
+    const std::string stateText =
+        "{\"kv\":[{\"sha256\":\"" + payload.hash + "\",\"bytes\":" +
+        std::to_string(payload.bytes.size()) + "}]}";
+    const auto stateObject = MakeObject(stateText, fastllm::prefix_v4::kObjectStateNode);
+    const std::string descriptor =
+        "{\"family\":\"" + identity + "\",\"kind\":\"prefix\",\"length\":2048,\"dtype\":\"fp8\","
+        "\"provenance\":\"native\",\"prefix\":\"" + prefix + "\",\"created\":1,\"state\":\"" +
+        stateObject.hash + "\"}";
+    // 正例：状态对象 + 它引用的 payload 都在清单里 → 缺失必须是 0
+    {
+        auto store = DiskPrefixV4Store::Open((root / "healthy").string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        uint64_t sequence = 0;
+        CHECK(store->CommitCheckpoint("selfcheck-healthy", identity, {payload, stateObject},
+                                      descriptor, &sequence, error));
+    }
+    {
+        auto store = DiskPrefixV4Store::Open((root / "healthy").string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        std::string details;
+        const size_t missing = store->SelfCheckManifest(details);
+        std::fprintf(stderr, "[selfcheck] healthy missing=%zu details=%s\n", missing, details.c_str());
+        CHECK(missing == 0);
+    }
+    // 反例：故意只提交状态对象、不提交它引用的 payload → 必须报 1 条缺失并指名
+    {
+        auto store = DiskPrefixV4Store::Open((root / "broken").string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        uint64_t sequence = 0;
+        CHECK(store->CommitCheckpoint("selfcheck-broken", identity, {stateObject},
+                                      descriptor, &sequence, error));
+    }
+    {
+        auto store = DiskPrefixV4Store::Open((root / "broken").string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        std::string details;
+        const size_t missing = store->SelfCheckManifest(details);
+        std::fprintf(stderr, "[selfcheck] broken missing=%zu details=%s\n", missing, details.c_str());
+        CHECK(missing == 1);
+        CHECK(details.find("missing=1") != std::string::npos);
+    }
+}
+
 int main() {
     const fs::path tmp = TempRoot();
     if (std::getenv("FASTLLM_TEST_ONLY_CHUNKDEDUP")) {
@@ -1439,6 +1598,11 @@ int main() {
     if (std::getenv("FASTLLM_TEST_ONLY_REPRO")) {   // 精确控制注入时序：只跑复现用例
         sharedObjectAfterInjectedFailure(tmp / "repro-only");
         std::cout << (failures ? "FAILED\n" : "PASS repro-only\n");
+        return failures ? 1 : 0;
+    }
+    if (std::getenv("FASTLLM_TEST_ONLY_FAILPOINTS")) {   // §17.1 记录级逐点注入
+        v4FailpointsRecoverWithoutPhantoms(tmp / "failpoints-only");
+        std::cout << (failures ? "FAILED\n" : "PASS failpoints-only\n");
         return failures ? 1 : 0;
     }
     std::cout << "v4 store test root: " << tmp << "\n";
@@ -1460,6 +1624,7 @@ int main() {
         rebuildRejectsCorruptPayload(tmp / "rebuild-corrupt");
         v4RejectsInvalidState(tmp / "v4-state");
         eraseTombstoneCorruptionFailsClosed(tmp / "erase-corrupt");
+        selfCheckManifestDetectsMissingEntries(tmp / "selfcheck-manifest");
         missingCommitIsNotPublished(tmp / "truncate-commit");
         legacyV3ReaderReadsAndVerifies(tmp / "legacy-read");
         migrateLegacyToV4(tmp / "legacy-migrate");
@@ -1467,6 +1632,7 @@ int main() {
         writeRestartReadBackExact(tmp / "readback-exact");
         oddSizedObjectsStayReadable(tmp / "odd-objects");
         referenceOnlyObjectsAppearInListing(tmp / "ref-list");
+        v4FailpointsRecoverWithoutPhantoms(tmp / "failpoints");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;

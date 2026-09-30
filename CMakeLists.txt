@@ -776,6 +776,21 @@ if (UNIT_TEST)
         add_test(NAME disk_prefix_store COMMAND disk_prefix_store_test)
         set_tests_properties(disk_prefix_store PROPERTIES TIMEOUT 120)
 
+        # §17.1（P1 收口，2026-09-30）HostLimit/预算贴近下限：不卡死、拒绝必须可见、
+        # 已受理的最终能完成、计数/内存峰值有界（纯 CPU，无 CUDA/模型/服务）。
+        add_executable(disk_prefix_hostlimit_test test/basic/test_disk_prefix_hostlimit.cpp
+            src/utils/disk_prefix_write_coordinator.cpp
+            src/utils/disk_prefix_cache.cpp
+            src/utils/disk_prefix_format_v4.cpp
+            src/utils/disk_prefix_legacy_v3_reader.cpp
+            src/utils/disk_prefix_storage_config.cpp
+            third_party/json11/json11.cpp)
+        target_include_directories(disk_prefix_hostlimit_test PRIVATE include)
+        target_link_libraries(disk_prefix_hostlimit_test PRIVATE OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
+        target_compile_definitions(disk_prefix_hostlimit_test PRIVATE FASTLLM_DISK_PREFIX_CACHE_TESTING=1)
+        add_test(NAME disk_prefix_hostlimit COMMAND disk_prefix_hostlimit_test)
+        set_tests_properties(disk_prefix_hostlimit PROPERTIES TIMEOUT 180)
+
         # v4 编解码黄金字节/边界/溢出/重叠测试（纯 CPU，无 CUDA/模型/服务）。
         add_executable(disk_prefix_format_test test/basic/test_disk_prefix_format_v4.cpp
             src/utils/disk_prefix_format_v4.cpp)
