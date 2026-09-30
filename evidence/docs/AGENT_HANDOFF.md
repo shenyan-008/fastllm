@@ -2,7 +2,8 @@
 
 > 交接时间：**2026-09-30 18:5x**｜工作树 **`/mnt/nvme/LLM/0925/fastllm-ssd-rewrite`**｜分支 **`feat/ssd-write-core-v4`**｜
 > 上一提交 **`5e81c371`**（base `a9020bef`）｜**master 未动**｜
-> 库 **`build-rewrite/tools/ftllm/libfastllm_tools.so` sha256 `aad44cf04f64008cc586240e83cb3de22a681b962445fef6948b367b0cc862e3`**（18:14 构建，含备菜流水线 + 三修复；此后 SELFCHECK/HostLimit 只改了测试与自检接口，需重编才对上）
+> 库 **当前 `9fc4477a8fa1a0a60ba65e28dd4e94fbe4b6847c8b9c53fe83f863d50b3c8235`**（18:30 构建 = 备菜流水线 + 三修复 + SELFCHECK 清单校验）；
+> **⚠️ 写路径 A/B 实测的那个候选是 `aad44cf04f64008cc586240e83cb3de22a681b962445fef6948b367b0cc862e3`（18:14，不含 SELFCHECK）**——按计划"改过产品后旧矩阵不得继承"，冻结前必须在同一库上重跑对照。
 > 本次已把工作树改动**本地提交**（C1 产品 / C2 测试与构建 / C3 证据与文档副本，见 `git log --oneline -5`；不 push、不动 master）
 > 本文件为**工作记录**（项目根 `/mnt/nvme/LLM/0925` 不是 git 仓库）；受版本控制的副本在 `fastllm-ssd-rewrite/evidence/docs/`。
 
