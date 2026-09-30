@@ -2686,14 +2686,33 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             list.push_back({object.kind, size, object.hash});
             total += object.bytes.size();          // 只引用不占本次新写入量
         }
+        // 只引用对象的**批量**存在性校验：一次查询一批 hash（500/批），而不是每个 hash 一次
+        // `HasObject()`。后者在 32K 检查点上约 896 次 prepare+query，实测让 commit 段多花
+        // 20~35 ms（2026-09-30 实测：commit 321 → 337/350）。批量后同规模只需 2 次查询。
+        {
+            std::vector<std::string> refHashes;
+            for (const auto &object : objects) {
+                if (object.bytes.empty()) refHashes.push_back(object.hash);
+            }
+            constexpr size_t kVerifyBatch = 500;
+            for (size_t base = 0; base < refHashes.size(); base += kVerifyBatch) {
+                const size_t count = std::min(kVerifyBatch, refHashes.size() - base);
+                std::string sql = "SELECT hash FROM objects WHERE hash IN (";
+                for (size_t i = 0; i < count; ++i) sql += (i == 0 ? "?" : ",?");
+                sql += ")";
+                Statement query(impl->database->value, sql.c_str());
+                for (size_t i = 0; i < count; ++i) query.Text(int(i + 1), refHashes[base + i]);
+                std::set<std::string> found;
+                while (query.Row()) found.insert(query.Text(0));
+                for (size_t i = 0; i < count; ++i) {
+                    if (!found.count(refHashes[base + i])) { error = "v4_object_missing"; return false; }
+                }
+            }
+        }
         impl->pendingObjects.reserve(impl->pendingObjects.size() + objects.size());
         const uint64_t writeStart = NowNs();
         for (auto &object : objects) {
-            if (object.bytes.empty()) {
-                // 只引用：对象必须已经在库里，否则清单会登记一个不存在的对象（宁可失败也不登记）。
-                if (!impl->HasObject(object.hash)) { error = "v4_object_missing"; return false; }
-                continue;
-            }
+            if (object.bytes.empty()) continue;   // 只引用：已在上面的批量校验里确认存在
             if (!impl->WriteObjectOwned(object.hash, object.kind, std::move(object.bytes), error)) {
                 impl->writeObjectNs += NowNs() - writeStart;
                 return false;
