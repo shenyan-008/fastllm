@@ -156,6 +156,9 @@ public:
         std::string hash;
         uint32_t kind = 1;   // prefix_v4::StorageObjectKind
         std::string bytes;
+        // 只引用（reference-only）条目：对象已在库里（被更早的检查点写过），本次不重写字节，
+        // 但必须把 (kind, bytesSize, hash) 登记进本检查点的 root 清单——否则清单不完整。
+        uint64_t bytesSize = 0;
     };
     // Opens (creating if needed) <prefixCacheDir>/v4. The FORMAT file must be
     // the v4 text; a missing catalog is rebuilt from the control log, a

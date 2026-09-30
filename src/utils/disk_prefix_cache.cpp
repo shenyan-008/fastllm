@@ -1576,6 +1576,43 @@ bool DiskPrefixCache::WriteSession::Commit(const std::string &key,const Json &va
         DiskPrefixV4Store::Object stateObject;
         stateObject.hash=stateHash; stateObject.kind=prefix_v4::kObjectStateNode; stateObject.bytes=stateText;
         objects.push_back(std::move(stateObject));
+        // P0 修复（2026-09-30）：root 清单必须登记"状态 JSON 引用的**全部**对象"，包括被去重
+        // （已存在于库里）的那些。此前只登记本次新暂存的对象 → 第 2 个及以后检查点的清单不完整
+        // （实测清单恒 80 条，而状态引用 79+64k 条）→ 重开后 Load 取不回全部对象 →
+        // invalid_chunk_reference → 该检查点永远不可用（缓存只命中 2048）。
+        {
+            std::set<std::string> staged;
+            for (const auto &object : objects) staged.insert(object.hash);
+            std::vector<std::pair<std::string,uint64_t>> references;
+            std::function<void(const Json &)> collect = [&](const Json &node) {
+                if (node.is_array()) {
+                    for (const auto &item : node.array_items()) collect(item);
+                } else if (node.is_object()) {
+                    const Json &sha = node["sha256"];
+                    const Json &bytes = node["bytes"];
+                    if (sha.is_string() && bytes.is_number()) {
+                        references.emplace_back(sha.string_value(), uint64_t(bytes.number_value()));
+                    }
+                    for (const char *field : {"chunks","kv","linear","speculative","linear_chunks","speculative_chunks"}) {
+                        const Json &child = node[field];
+                        if (!child.is_null()) collect(child);
+                    }
+                }
+            };
+            for (const char *field : {"kv","linear","speculative","linear_chunks","speculative_chunks"}) {
+                const Json &child = value[field];
+                if (!child.is_null()) collect(child);
+            }
+            for (const auto &reference : references) {
+                if (reference.first.empty() || staged.count(reference.first)) continue;
+                DiskPrefixV4Store::Object entry;
+                entry.hash = reference.first;
+                entry.kind = prefix_v4::kObjectData;
+                entry.bytesSize = reference.second;    // 只引用：不重写字节
+                objects.push_back(std::move(entry));
+                staged.insert(reference.first);
+            }
+        }
         uint64_t sequence=0; std::string v4Error;
         // §④ 只投递、不等待：本轮到此返回"已受理"；持久化结果在下一次提交的
         // ReapCheckpoint 或关闭时的 StopActor 收尾处上报（失败绝不静默）。
@@ -2643,12 +2680,20 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         std::vector<ObjectListEntry> list;
         uint64_t total = 0;
         for (const auto &object : objects) {
-            list.push_back({object.kind, object.bytes.size(), object.hash});
-            total += object.bytes.size();
+            // 只引用条目：长度来自 bytesSize（对象已在库里）；新写条目：来自实际字节数。
+            const uint64_t size = object.bytes.empty() ? object.bytesSize : object.bytes.size();
+            if (size == 0) { error = "v4_object_size"; return false; }
+            list.push_back({object.kind, size, object.hash});
+            total += object.bytes.size();          // 只引用不占本次新写入量
         }
         impl->pendingObjects.reserve(impl->pendingObjects.size() + objects.size());
         const uint64_t writeStart = NowNs();
         for (auto &object : objects) {
+            if (object.bytes.empty()) {
+                // 只引用：对象必须已经在库里，否则清单会登记一个不存在的对象（宁可失败也不登记）。
+                if (!impl->HasObject(object.hash)) { error = "v4_object_missing"; return false; }
+                continue;
+            }
             if (!impl->WriteObjectOwned(object.hash, object.kind, std::move(object.bytes), error)) {
                 impl->writeObjectNs += NowNs() - writeStart;
                 return false;

@@ -1368,6 +1368,62 @@ static void secondCheckpointSharesFirstChunk(const fs::path &root) {
     }
 }
 
+// P0 修复回归（2026-09-30）：root 清单必须登记"只引用"（已在库、本次不重写字节）的对象。
+// 修复前：清单只含本次新写对象 → 长检查点重开后取不回全部对象 → invalid_chunk_reference。
+static void referenceOnlyObjectsAppearInListing(const fs::path &root) {
+    std::string error;
+    const auto first  = MakeObject(std::string(4096, 'p'), 1);
+    const auto second = MakeObject(std::string(2048, 'q'), 3);
+    const auto third  = MakeObject(std::string(1024, 'r'), 1);
+    const fs::path dataRoot = root / "reflist";
+    {
+        auto store = DiskPrefixV4Store::Open(dataRoot.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        uint64_t sequence = 0;
+        CHECK(store->CommitCheckpoint("ref-key-1", DiskPrefixCache::Digest("ref-id"),
+                                      {first, second},
+                                      "{\"state\":\"" + DiskPrefixCache::Digest("ref-s1") + "\"}",
+                                      &sequence, error));
+        DiskPrefixV4Store::Object refFirst;
+        refFirst.hash = first.hash; refFirst.kind = first.kind; refFirst.bytesSize = first.bytes.size();
+        DiskPrefixV4Store::Object refSecond;
+        refSecond.hash = second.hash; refSecond.kind = second.kind; refSecond.bytesSize = second.bytes.size();
+        CHECK(store->CommitCheckpoint("ref-key-2", DiskPrefixCache::Digest("ref-id"),
+                                      {third, refFirst, refSecond},
+                                      "{\"state\":\"" + DiskPrefixCache::Digest("ref-s2") + "\"}",
+                                      &sequence, error));
+    }
+    {
+        auto store = DiskPrefixV4Store::Open(dataRoot.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        std::string identity;
+        std::vector<std::string> loaded;
+        CHECK(store->Load("ref-key-2", identity, loaded, error));
+        CHECK(static_cast<int>(loaded.size()) == 3);
+        bool hasFirst = false, hasSecond = false, hasThird = false;
+        for (const auto &bytes : loaded) {
+            if (bytes == first.bytes) hasFirst = true;
+            if (bytes == second.bytes) hasSecond = true;
+            if (bytes == third.bytes) hasThird = true;
+        }
+        CHECK(hasFirst && hasSecond && hasThird);   // 只引用对象也必须能被取回
+    }
+    {   // 引用一个**不存在**的对象 → 必须拒绝，绝不登记不存在的对象
+        auto store = DiskPrefixV4Store::Open((root / "reflist-bad").string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        DiskPrefixV4Store::Object ghost;
+        ghost.hash = DiskPrefixCache::Digest("ghost-object"); ghost.kind = 1; ghost.bytesSize = 4096;
+        uint64_t sequence = 0;
+        CHECK(!store->CommitCheckpoint("ref-bad", DiskPrefixCache::Digest("ref-id"), {ghost},
+                                       "{\"state\":\"" + DiskPrefixCache::Digest("ref-s3") + "\"}",
+                                       &sequence, error));
+        CHECK(error == "v4_object_missing");
+    }
+}
+
 int main() {
     const fs::path tmp = TempRoot();
     if (std::getenv("FASTLLM_TEST_ONLY_CHUNKDEDUP")) {
@@ -1410,6 +1466,7 @@ int main() {
         asyncCommitPipeline(tmp / "async-commit");
         writeRestartReadBackExact(tmp / "readback-exact");
         oddSizedObjectsStayReadable(tmp / "odd-objects");
+        referenceOnlyObjectsAppearInListing(tmp / "ref-list");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;
