@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fastllm {
@@ -134,7 +135,9 @@ public:
     static Json StoreProfileSnapshot();
     // §14：v4 存储层结构化诊断（对象打包/索引事务/目录同步耗时、重建分类计数、
     // 运行时 sqlite 同步档位）。v3 模式返回空对象；纯只读诊断，不影响写入。
-    Json StorageProfile() const;
+    // drain=true（默认）先做读侧收尾，保证计数与 live_* 覆盖已受理的提交；
+    // 热路径（模型每检查点的 export-profile）传 false，避免把刚建立的后台重叠抵消。
+    Json StorageProfile(bool drain = true) const;
     static std::string PrefixKey(const std::vector<int> &tokens, int length,
                                  const std::string &media = "");
 private:
@@ -193,7 +196,8 @@ public:
     void AddActorWaitTiming(uint64_t waitNs);
     // §14：结构化诊断（JSON 文本）——控制日志写入/同步、目录同步、打包与索引事务
     // 耗时，以及重建分类计数。只读计数，不影响任何写入路径。
-    std::string Profile() const;
+    // drain=true（默认）先做读侧收尾，保证计数与 live_* 覆盖已受理的提交；热路径传 false。
+    std::string Profile(bool drain = true) const;
 
     // Checkpoint descriptor projection. `metadata` is the canonical JSON the
     // caller supplied (kind/length/family/dtype/provenance/prefix/created/state);
@@ -215,18 +219,36 @@ public:
                        std::vector<Object> &&objects, uint64_t *outSequence, std::string &error);
     bool CommitDescriptor(const std::string &key, const std::string &identity,
                           const std::string &descriptor, std::string &error);
-    // §④ 异步提交（在途最多 1 个）：Submit 只投递、不等待；Reap 等待并**原样上报**错误。
-    // 语义变更：Submit 返回 true 只代表"已受理"，不代表"已持久化"；关闭/退出前必须 Reap。
+    // §④/§⑥ 异步提交：Submit 只按受理顺序入 FIFO（不等待、不直接投盘）；Reap 等队首并
+    // **原样上报**错误。语义不变：Submit 返回 true 只代表"已受理"，不代表"已持久化"；
+    // 关闭/退出前必须 Reap（析构会自动收尾）。
     bool SubmitCheckpoint(const std::string &key, const std::string &identity,
                           std::vector<Object> &&objects, const std::string &metadata,
                           std::string &error);
     bool ReapCheckpoint(uint64_t *outSequence, std::string &error);
+    // §⑥ 后台备菜流水线（唯一备菜线程 + FIFO，深度上限 2）：请求线程只移交
+    // "状态 Json + 本次暂存分块"就返回"已受理"；状态正文序列化(MetadataText)、
+    // 引用遍历(CollectRefs)、摘要(Digest)、描述符构造、预检扫描、对象装配与
+    // root 清单登记（含只引用对象）全部在后台备菜线程上按受理顺序完成，再投递给
+    // 唯一的写盘 actor。磁盘格式、记录布局、清单语义一律不变。
+    // defaultFamily：状态 Json 缺 family_identity 时使用的家族名（v3 外壳传入）。
+    // 语义：true 只代表"已受理"，持久化结果在 ReapCheckpoint / 读侧收尾 / 关服收尾上报。
+    bool SubmitStaged(const std::string &key, const std::string &identity,
+                      const std::string &defaultFamily, DiskPrefixCache::Json state,
+                      bool keepEquivalent,
+                      std::vector<std::pair<std::string, std::string>> &&staged,
+                      std::string &error);
     // 诊断用（只读）：某个对象摘要是否已在对象表里。用于区分
     // "对象从未落盘" 与 "对象在库里、只是本次 Load 的清单没带它"。
     bool HasObject(const std::string &hash) const;
     // 启动自检（env FASTLLM_PREFIX_CACHE_SELFCHECK 门控）：逐个 live checkpoint 试读对象，
     // 打印"可恢复/不可恢复"统计与失败原因，让"写了但恢复不了"的检查点直接可见。
     void SelfCheck();
+    // 自检的**清单完整性**部分（P2 收口，2026-09-30）：逐个 live root 校验"状态对象本体 +
+    // 它按写方同一口径引用的每个对象"都能在该 root 的清单里找到，返回**缺失条目总数**
+    // （0 = 通过）；details 里给出前若干条 root 的缺失说明。抽成独立接口是为了能写反例断言
+    // ——历史上"清单漏登记被去重对象"正是只靠 SelfCheck 的"能不能 Load"布尔值溜过去的。
+    size_t SelfCheckManifest(std::string &details);
     // Live checkpoints only: a root retired by an ERASE record is excluded.
     std::vector<CheckpointRow> Checkpoints() const;
 private:

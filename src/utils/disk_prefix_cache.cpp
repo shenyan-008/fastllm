@@ -1253,11 +1253,11 @@ std::string DiskPrefixCache::Digest(const void *data,size_t size) {
 }
 std::string DiskPrefixCache::Digest(const std::string &value) { return Digest(value.data(),value.size()); }
 // [store-profile] 单调快照：与 StoreProfile 同样的字段，但**永不清零**。
-Json DiskPrefixCache::StorageProfile() const {
+Json DiskPrefixCache::StorageProfile(bool drain) const {
     if (!impl->v4Mode || !impl->v4) return Json::object{};
     // Profile() 产出的是 JSON 文本（含缩进），这里解析回对象便于打印数值字段。
     std::string parseError;
-    const Json parsed = Json::parse(impl->v4->Profile(), parseError);
+    const Json parsed = Json::parse(impl->v4->Profile(drain), parseError);
     return parsed.is_object() ? parsed : Json::object{};
 }
 
@@ -1521,102 +1521,29 @@ bool DiskPrefixCache::WriteSession::Commit(const std::string &key,const Json &va
     const std::string family=value["family_identity"].is_null()?owner->family:value["family_identity"].string_value();
     Check((kind=="prefix" || kind=="encoder") && IsDigest(family),"invalid_checkpoint_metadata");
     if (owner->v4Mode) {
-        // §17.1「raw tokens 不落盘」+ 引用合法性：v3 路径靠 CollectRefs 做这两件事，
-        // v4 分支同样必须做，否则会把原始 token 数组或非法 blob 引用写进对象。
+        // §⑥ 备菜流水线（2026-09-30）：请求线程不再做"提交前准备"（实测每检查点约
+        // 251.7 ms：状态正文序列化 229.6 + 引用遍历 15.0 + 摘要 7.1；连同描述符构造/
+        // 预检扫描/装对象+清单登记合计约 844.9 ms ≈ 29.8%），只把"状态 Json + 本次暂存
+        // 分块"移交出去即返回"已受理"。序列化(MetadataText)、引用合法性校验（§17.1
+        // raw tokens 不落盘）、摘要(Digest)、描述符、预检扫描、对象装配与 root 清单登记
+        // （含只引用对象，P0 修复）全部在 store 的**唯一备菜线程**上按受理顺序完成，
+        // 再投递给唯一写盘 actor；磁盘格式/记录布局/清单语义一律不变。
+        // 语义：true 只代表"已受理"；持久化/失败结果在下一次 reap、读侧收尾或关服收尾
+        // 处原样上报（失败绝不静默）。
+        // §17.1「raw tokens 不落盘」+ 引用合法性：这是**同步**校验——调用方必须当场拿到
+        // 拒绝（原始 token 数组 / 非法 blob 摘要），这也是既有测试 v4RejectsInvalidState
+        // 的硬要求；实测只占约 15ms，故留在请求线程。重活（状态正文序列化 229.6ms、
+        // 摘要 7.1ms、描述符构造、预检扫描、装对象 + 清单登记）才移到后台备菜线程。
         const auto refStart = std::chrono::steady_clock::now();
         { Refs validated; CollectRefs(value,validated); }
         const uint64_t refWalkNs = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - refStart).count());
-        const auto encodeStart = std::chrono::steady_clock::now();
-        const std::string stateText=MetadataText(value);
-        const uint64_t encodeNs = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - encodeStart).count());
-        const auto hashStart = std::chrono::steady_clock::now();
-        const std::string stateHash=Digest(stateText);
-        const uint64_t hashNs = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - hashStart).count());
-        owner->v4->AddMetadataTiming(refWalkNs, encodeNs, hashNs, stateText.size());
-        const std::string descriptor=Json(Json::object{{"family",family},{"kind",kind},
-            {"length",double(value["length"].int_value())},{"dtype",FieldString(value,"kv_dtype")},
-            {"provenance",FieldString(value,"provenance")},{"prefix",value["prefix"].string_value()},
-            {"created",double(NowNs())},{"state",stateHash}}).dump();
-        // §④ 异步提交：预检必须看到上一次提交的最终状态，故先收尾在途提交。
-        // 刻意放在这里（而非函数入口）：让上一张检查点的写盘与本张的 D2H/打包/哈希
-        // （都在 Export 内部、早于本函数）真正重叠。
-        {
-            std::string reapError;
-            if (!owner->v4->ReapCheckpoint(nullptr, reapError)) {
-                Check(false, reapError.empty() ? "v4_reap_failed" : reapError.c_str());
-            }
-        }
-        const auto scanStart = std::chrono::steady_clock::now();
-        for (const auto &row:owner->v4->Checkpoints()) {
-            if (row.key!=key || row.identity!=owner->identity) continue;
-            std::string parseError; const auto previous=Json::parse(row.metadata,parseError);
-            if (!parseError.empty()) Check(false,"cache_metadata_descriptor");
-            if (previous["state"].string_value()==stateHash) return true;
-            const bool equivalent=keepEquivalent &&
-                previous["kind"].string_value()==kind && previous["family"].string_value()==family &&
-                previous["dtype"].string_value()==FieldString(value,"kv_dtype") &&
-                previous["provenance"].string_value()==FieldString(value,"provenance") &&
-                previous["prefix"].string_value()==value["prefix"].string_value() &&
-                previous["length"].int_value()==value["length"].int_value();
-            Check(equivalent,"checkpoint_key_conflict");
-        }
-        owner->v4->AddPrecheckTiming(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - scanStart).count()));
-        std::vector<DiskPrefixV4Store::Object> objects;
-        objects.reserve(state->v4Chunks.size()+1);
-        for (auto &chunk:state->v4Chunks) {
-            DiskPrefixV4Store::Object object;
-            object.hash=chunk.first; object.kind=prefix_v4::kObjectData; object.bytes=chunk.second;
-            objects.push_back(std::move(object));
-        }
-        state->v4Chunks.clear();
-        DiskPrefixV4Store::Object stateObject;
-        stateObject.hash=stateHash; stateObject.kind=prefix_v4::kObjectStateNode; stateObject.bytes=stateText;
-        objects.push_back(std::move(stateObject));
-        // P0 修复（2026-09-30）：root 清单必须登记"状态 JSON 引用的**全部**对象"，包括被去重
-        // （已存在于库里）的那些。此前只登记本次新暂存的对象 → 第 2 个及以后检查点的清单不完整
-        // （实测清单恒 80 条，而状态引用 79+64k 条）→ 重开后 Load 取不回全部对象 →
-        // invalid_chunk_reference → 该检查点永远不可用（缓存只命中 2048）。
-        {
-            std::set<std::string> staged;
-            for (const auto &object : objects) staged.insert(object.hash);
-            std::vector<std::pair<std::string,uint64_t>> references;
-            std::function<void(const Json &)> collect = [&](const Json &node) {
-                if (node.is_array()) {
-                    for (const auto &item : node.array_items()) collect(item);
-                } else if (node.is_object()) {
-                    const Json &sha = node["sha256"];
-                    const Json &bytes = node["bytes"];
-                    if (sha.is_string() && bytes.is_number()) {
-                        references.emplace_back(sha.string_value(), uint64_t(bytes.number_value()));
-                    }
-                    for (const char *field : {"chunks","kv","linear","speculative","linear_chunks","speculative_chunks"}) {
-                        const Json &child = node[field];
-                        if (!child.is_null()) collect(child);
-                    }
-                }
-            };
-            for (const char *field : {"kv","linear","speculative","linear_chunks","speculative_chunks"}) {
-                const Json &child = value[field];
-                if (!child.is_null()) collect(child);
-            }
-            for (const auto &reference : references) {
-                if (reference.first.empty() || staged.count(reference.first)) continue;
-                DiskPrefixV4Store::Object entry;
-                entry.hash = reference.first;
-                entry.kind = prefix_v4::kObjectData;
-                entry.bytesSize = reference.second;    // 只引用：不重写字节
-                objects.push_back(std::move(entry));
-                staged.insert(reference.first);
-            }
-        }
-        uint64_t sequence=0; std::string v4Error;
-        // §④ 只投递、不等待：本轮到此返回"已受理"；持久化结果在下一次提交的
-        // ReapCheckpoint 或关闭时的 StopActor 收尾处上报（失败绝不静默）。
-        if (!owner->v4->SubmitCheckpoint(key,owner->identity,std::move(objects),descriptor,v4Error)) {
+        owner->v4->AddMetadataTiming(refWalkNs,0,0,0);
+        std::vector<std::pair<std::string,std::string>> staged;
+        staged.swap(state->v4Chunks);
+        std::string v4Error;
+        if (!owner->v4->SubmitStaged(key,owner->identity,owner->family,value,keepEquivalent,
+                                     std::move(staged),v4Error)) {
             Check(false,v4Error.empty()?"v4_commit_submit_failed":v4Error.c_str());
         }
         return true;
@@ -2187,13 +2114,35 @@ struct DiskPrefixV4Store::Impl {
         std::string error;
         uint64_t sequence = 0;
     };
-    struct CommitJob {
-        std::string key, identity, metadata;
-        std::vector<Object> objects;
-    };
-    std::mutex commitPipeline;                 // 串行化"提交/收尾"这一对操作
-    std::shared_ptr<CommitResult> pending;     // 在途槽（空=没有在途提交）
+    DiskPrefixV4Store *owner = nullptr;   // 回指外壳：备菜线程要调用 store 的私有落盘实现
+    std::mutex commitPipeline;                 // 串行化"受理/收尾"这一对操作
     uint64_t commitSubmitNs = 0, commitReapNs = 0, reapWaitNs = 0, reapWaitCount = 0;
+    // ---- §⑥ 后台备菜流水线（唯一备菜线程 + FIFO，深度上限 2）----
+    // 硬约束（计划 §6.1/§17.1）：投递顺序 = 提交顺序；**写盘者仍然只有 actor 一个**。
+    // 请求线程只把"状态 Json + 暂存分块"交出来就返回；序列化/摘要/描述符/预检/装配/
+    // 清单登记全部在本线程完成后，再按序投递给 actor。
+    static constexpr size_t kPipelineDepth = 2;
+    struct PrepJob {
+        // 受理时移交的输入
+        std::string key, identity, family;
+        bool keepEquivalent = false;
+        bool prepared = false;                    // true：objects/metadata 已备好（旧 API 路径）
+        Json state;                               // false：状态 Json（在备菜线程上序列化）
+        std::vector<std::pair<std::string,std::string>> staged;  // false：本次暂存对象
+        std::string metadata;                     // true：描述符 / false：备菜产出
+        std::vector<Object> objects;              // true：已装配对象 / false：备菜产出
+        std::shared_ptr<CommitResult> result;     // 受理时即创建（"已受理 ≠ 已持久化"）
+        uint64_t acceptNs = 0;
+        bool started = false;                     // 备菜线程已开工
+    };
+    std::deque<std::shared_ptr<PrepJob>> pipeline;   // 受理顺序，唯一的 FIFO
+    std::mutex pipelineMutex;
+    std::condition_variable pipelineCv;
+    std::thread prep;
+    std::thread::id prepId;
+    bool pipelineStopping = false;
+    std::shared_ptr<CommitResult> actorInFlight;     // 备菜线程最近投递的一笔：下一笔先收尾它
+    uint64_t prepExecNs = 0, prepQueueNs = 0, prepJobs = 0, prepMaxDepth = 0;
 
     void ActorLoop() {
         actorId = std::this_thread::get_id();
@@ -2211,14 +2160,13 @@ struct DiskPrefixV4Store::Impl {
     }
     void StartActor() {
         actor = std::thread([this] { ActorLoop(); });
+        prep = std::thread([this] { PrepLoop(); });   // §⑥ 唯一备菜线程
     }
     void StopActor() {
-        // §④ 关闭前必须收尾在途提交：缓存内容可丢，但失败不许静默。
-        std::string drainError;
-        if (!ReapPending(drainError)) {
-            std::fprintf(stderr, "[Prefix SSD] v4 pending commit failed at stop: %s.\n",
-                         drainError.c_str());
-        }
+        // §⑥/§④ 关闭前必须收尾：备菜线程先把"已受理但还没投递"的作业全部备完并投递给
+        // actor，再等全部作业的持久化结果——缓存内容可丢，但失败不许静默。
+        // 顺序不能颠倒：actor 必须活到所有已受理作业都投递并执行完。
+        StopPipeline();
         {
             std::lock_guard<std::mutex> lock(actorMutex);
             actorStopping = true;
@@ -2288,14 +2236,11 @@ struct DiskPrefixV4Store::Impl {
         actorCv.notify_one();
         return true;
     }
-    // §④ 收尾：等待在途提交并**原样上报**其错误（绝不静默丢弃）。
-    bool ReapPending(std::string &error, uint64_t *outSequence = nullptr) {
-        std::shared_ptr<CommitResult> result;
-        {
-            std::lock_guard<std::mutex> lock(actorMutex);
-            result = std::move(pending);
-            pending.reset();
-        }
+    // §④ 收尾：等待指定提交完成并**原样上报**其错误（绝不静默丢弃）。
+    // 注意：这里只等待、不出队——出队统一由 ReapPending 在 FIFO 队首做，因此备菜线程
+    // "先收尾上一笔"不会把别人还没 reap 的结果吃掉。
+    bool WaitResult(const std::shared_ptr<CommitResult> &result, std::string &error,
+                    uint64_t *outSequence = nullptr) {
         if (!result) return true;
         const uint64_t waitStart = NowNs();
         {
@@ -2314,14 +2259,293 @@ struct DiskPrefixV4Store::Impl {
         if (outSequence != nullptr) *outSequence = result->sequence;
         return true;
     }
+    // §⑥ 收尾（队首语义）：按受理顺序把 FIFO 里**全部**作业等到完成并出队——
+    // 连"已受理但还没投递"的作业一起等（关服/读侧排空必须做到这一点）。
+    // 失败原样上报（返回 false 并给出第一个错误），但不会中途停下不排空，
+    // 否则后面的作业会卡在队列里、槽位永远不释放。
+    bool ReapPending(std::string &error, uint64_t *outSequence = nullptr) {
+        bool ok = true;
+        std::string firstError;
+        for (;;) {
+            std::shared_ptr<PrepJob> head;
+            {
+                std::lock_guard<std::mutex> lock(pipelineMutex);
+                if (pipeline.empty()) break;
+                head = pipeline.front();
+            }
+            std::string localError;
+            const bool done = WaitResult(head->result, localError, outSequence);
+            {
+                std::lock_guard<std::mutex> lock(pipelineMutex);
+                if (!pipeline.empty() && pipeline.front() == head) pipeline.pop_front();
+            }
+            pipelineCv.notify_all();   // 释放槽位，唤醒可能被背压挡住的受理方
+            if (!done && ok) { ok = false; firstError = localError; }
+        }
+        if (!ok) error = firstError.empty() ? "v4_commit_failed" : firstError;
+        return ok;
+    }
+    // §⑥ 受理：按受理顺序入 FIFO。深度上限 2 —— 满了就先等队首完成并把它收掉腾槽位
+    // （这一步同时把队首的失败原样上报，与旧实现在提交入口处抛错的行为一致）。
+    bool EnqueuePipeline(const std::shared_ptr<PrepJob> &job, std::string &error) {
+        std::unique_lock<std::mutex> lock(pipelineMutex);
+        for (;;) {
+            if (pipelineStopping) { error = "v4_prep_stopping"; return false; }
+            if (pipeline.size() < kPipelineDepth) break;
+            const std::shared_ptr<PrepJob> head = pipeline.front();
+            lock.unlock();   // 等队首完成时必须放锁：备菜线程要拿这把锁才能开工
+            std::string headError;
+            const bool headDone = WaitResult(head->result, headError);
+            lock.lock();
+            if (!pipeline.empty() && pipeline.front() == head) pipeline.pop_front();
+            pipelineCv.notify_all();
+            if (!headDone) { error = headError.empty() ? "v4_commit_failed" : headError; return false; }
+        }
+        job->acceptNs = NowNs();
+        pipeline.push_back(job);
+        if (pipeline.size() > prepMaxDepth) prepMaxDepth = pipeline.size();
+        lock.unlock();
+        pipelineCv.notify_all();
+        return true;
+    }
+    std::shared_ptr<PrepJob> NextUnstartedLocked() const {
+        for (const auto &job : pipeline) if (!job->started) return job;
+        return nullptr;
+    }
+    // §⑥ 备菜线程主体：**唯一的备菜者**。严格按受理顺序取最早的未开工作业串行执行，
+    // 因此"投递顺序 = 受理顺序"（计划 §6.1/§17.1 硬约束）。
+    // 关闭时也要把已受理的作业全部备完，绝不丢。
+    void PrepLoop() {
+        prepId = std::this_thread::get_id();
+        for (;;) {
+            std::shared_ptr<PrepJob> job;
+            {
+                std::unique_lock<std::mutex> lock(pipelineMutex);
+                pipelineCv.wait(lock, [this] {
+                    return pipelineStopping || NextUnstartedLocked() != nullptr;
+                });
+                job = NextUnstartedLocked();
+                if (job) job->started = true;
+                else if (pipelineStopping) return;
+            }
+            if (job) RunPrep(job);
+        }
+    }
+    void RunPrep(const std::shared_ptr<PrepJob> &job) {
+        const uint64_t start = NowNs();
+        prepQueueNs += start - job->acceptNs;
+        std::string error;
+        bool ok = false, noop = false;
+        try {
+            // ① 先收尾上一笔：预检必须能看到上一次提交的最终状态。
+            std::shared_ptr<CommitResult> previous;
+            {
+                std::lock_guard<std::mutex> lock(pipelineMutex);
+                previous = actorInFlight;
+            }
+            if (previous) {
+                std::string previousError;
+                if (!WaitResult(previous, previousError)) {
+                    // 上一笔的失败由它**自己的结果槽**负责上报（下一次 reap / 停服）；
+                    // 这里只打一行便于现场定位，绝不把错误改记到本笔头上。
+                    std::fprintf(stderr, "[Prefix SSD] v4 prep: previous commit failed: %s.\n",
+                                 previousError.c_str());
+                }
+            }
+            if (!job->prepared) PrepareStagedJob(*job, error, noop);
+            if (noop) {
+                // 去重命中：内容已在库里，本笔不落盘，直接算成功（请求线程早已知情地
+                // 返回了"已受理"）。
+                std::lock_guard<std::mutex> lock(job->result->mutex);
+                job->result->ok = true;
+                job->result->finished = true;
+                job->result->done.notify_all();
+                ok = true;
+            } else {
+                ok = SubmitPrepared(job, error);
+            }
+        } catch (const std::exception &e) {
+            error = e.what(); ok = false;
+        } catch (...) { error = "v4_prep_exception"; ok = false; }
+        if (ok) {
+            std::lock_guard<std::mutex> lock(pipelineMutex);
+            actorInFlight = job->result;
+        } else {
+            // 备菜阶段失败：写进受理时创建的结果槽（失败绝不静默）。
+            std::lock_guard<std::mutex> lock(job->result->mutex);
+            if (!job->result->finished) {
+                job->result->ok = false;
+                job->result->error = error.empty() ? "v4_prep_failed" : error;
+                job->result->finished = true;
+                job->result->done.notify_all();
+            }
+        }
+        ++prepJobs;
+        prepExecNs += NowNs() - start;
+    }
+    // §⑥ 备菜：状态 Json →（描述符, 对象列表）。**全部在备菜线程上跑**，请求线程不参与。
+    // 顺序与旧请求线程实现一致：收尾上一笔 → 引用遍历 → 序列化 → 摘要 → 描述符 →
+    // 预检扫描（需要 stateHash，故必须在摘要之后）→ 装对象 + root 清单登记。
+    void PrepareStagedJob(PrepJob &job, std::string &error, bool &noop) {
+        noop = false;
+        error.clear();
+        const Json &value = job.state;
+        const std::string kind = value["kind"].is_null() ? "prefix" : value["kind"].string_value();
+        const std::string family = value["family_identity"].is_null()
+            ? job.family : value["family_identity"].string_value();
+        Check((kind=="prefix" || kind=="encoder") && DiskPrefixCache::IsDigest(family),
+              "invalid_checkpoint_metadata");
+        // 注意：引用合法性 / raw tokens 的校验已在请求线程同步做过（必须当场拒绝），
+        // 这里不再重复遍历（§17.1 规则不变，只是把"拒绝"留在调用方能看到的线程上）。
+        const auto encodeStart = std::chrono::steady_clock::now();
+        const std::string stateText = MetadataText(value);
+        const uint64_t encodeNs = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - encodeStart).count());
+        const auto hashStart = std::chrono::steady_clock::now();
+        const std::string stateHash = DiskPrefixCache::Digest(stateText);
+        const uint64_t hashNs = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - hashStart).count());
+        owner->AddMetadataTiming(0, encodeNs, hashNs, stateText.size());
+        const std::string descriptor = Json(Json::object{{"family",family},{"kind",kind},
+            {"length",double(value["length"].int_value())},{"dtype",FieldString(value,"kv_dtype")},
+            {"provenance",FieldString(value,"provenance")},{"prefix",value["prefix"].string_value()},
+            {"created",double(NowNs())},{"state",stateHash}}).dump();
+        // 预检扫描：只走 Bare 查询——Checkpoints() 会先 DrainForRead，而队首正是本笔
+        // （备菜线程等自己 = 自锁，与 ERR 230 同类）。
+        const auto scanStart = std::chrono::steady_clock::now();
+        for (const auto &row : CheckpointsBare()) {
+            if (row.key != job.key || row.identity != job.identity) continue;
+            std::string parseError; const auto previous = Json::parse(row.metadata,parseError);
+            if (!parseError.empty()) Check(false,"cache_metadata_descriptor");
+            if (previous["state"].string_value() == stateHash) { noop = true; return; }
+            const bool equivalent = job.keepEquivalent &&
+                previous["kind"].string_value()==kind && previous["family"].string_value()==family &&
+                previous["dtype"].string_value()==FieldString(value,"kv_dtype") &&
+                previous["provenance"].string_value()==FieldString(value,"provenance") &&
+                previous["prefix"].string_value()==value["prefix"].string_value() &&
+                previous["length"].int_value()==value["length"].int_value();
+            Check(equivalent,"checkpoint_key_conflict");
+        }
+        owner->AddPrecheckTiming(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - scanStart).count()));
+        std::vector<Object> objects;
+        objects.reserve(job.staged.size() + 1);
+        for (auto &chunk : job.staged) {
+            Object object;
+            object.hash = chunk.first; object.kind = prefix_v4::kObjectData;
+            object.bytes = std::move(chunk.second);
+            objects.push_back(std::move(object));
+        }
+        job.staged.clear();
+        Object stateObject;
+        stateObject.hash = stateHash; stateObject.kind = prefix_v4::kObjectStateNode;
+        stateObject.bytes = stateText;
+        objects.push_back(std::move(stateObject));
+        // P0 修复（2026-09-30，**本段必须保留、不得回退**）：root 清单必须登记"状态 JSON
+        // 引用的**全部**对象"，包括被去重（已存在于库里）的那些。此前只登记本次新暂存的
+        // 对象 → 第 2 个及以后检查点的清单不完整（实测清单恒 80 条，而状态引用 79+64k 条）
+        // → 重开后 Load 取不回全部对象 → invalid_chunk_reference → 该检查点永远不可用
+        // （缓存只命中 2048）。
+        {
+            std::set<std::string> staged;
+            for (const auto &object : objects) staged.insert(object.hash);
+            std::vector<std::pair<std::string,uint64_t>> references;
+            std::function<void(const Json &)> collect = [&](const Json &node) {
+                if (node.is_array()) {
+                    for (const auto &item : node.array_items()) collect(item);
+                } else if (node.is_object()) {
+                    const Json &sha = node["sha256"];
+                    const Json &bytes = node["bytes"];
+                    if (sha.is_string() && bytes.is_number()) {
+                        references.emplace_back(sha.string_value(), uint64_t(bytes.number_value()));
+                    }
+                    for (const char *field : {"chunks","kv","linear","speculative","linear_chunks","speculative_chunks"}) {
+                        const Json &child = node[field];
+                        if (!child.is_null()) collect(child);
+                    }
+                }
+            };
+            for (const char *field : {"kv","linear","speculative","linear_chunks","speculative_chunks"}) {
+                const Json &child = value[field];
+                if (!child.is_null()) collect(child);
+            }
+            for (const auto &reference : references) {
+                if (reference.first.empty() || staged.count(reference.first)) continue;
+                Object entry;
+                entry.hash = reference.first;
+                entry.kind = prefix_v4::kObjectData;
+                entry.bytesSize = reference.second;    // 只引用：不重写字节
+                objects.push_back(std::move(entry));
+                staged.insert(reference.first);
+            }
+        }
+        job.objects = std::move(objects);
+        job.metadata = descriptor;
+    }
+    // §⑥ 投递给**唯一的写盘 actor**（不等待）：结果写进受理时创建的 CommitResult。
+    // lambda 内必须自己兜住异常，否则 PostActor 会吞掉异常且结果永远不完成 → reap 死等。
+    bool SubmitPrepared(const std::shared_ptr<PrepJob> &job, std::string &error) {
+        const std::shared_ptr<CommitResult> result = job->result;
+        const uint64_t submitStart = NowNs();
+        const bool posted = PostActor([this, job, result] {
+            bool ok = false;
+            std::string localError;
+            uint64_t sequence = 0;
+            try {
+                std::vector<Object> owned = std::move(job->objects);
+                ok = owner->CommitCheckpointLocked(job->key, job->identity, owned, job->metadata,
+                                                   &sequence, localError);
+            } catch (const std::exception &e) { localError = e.what(); ok = false; }
+            catch (...) { localError = "v4_commit_exception"; ok = false; }
+            std::lock_guard<std::mutex> lock(result->mutex);
+            result->ok = ok;
+            result->error = localError;
+            result->sequence = sequence;
+            result->finished = true;
+            result->done.notify_all();
+        }, error);
+        commitSubmitNs += NowNs() - submitStart;
+        return posted;
+    }
+    // 预检专用：不带读侧收尾的 Checkpoints（避免备菜线程等自己）。
+    std::vector<DiskPrefixV4Store::CheckpointRow> CheckpointsBare() const {
+        std::vector<DiskPrefixV4Store::CheckpointRow> rows;
+        Statement query(database->value,
+                        "SELECT c.identity,c.key,c.metadata,c.sequence FROM checkpoints c "
+                        "JOIN roots r ON r.identity=c.identity AND r.key=c.key WHERE r.live=1");
+        while (query.Row()) {
+            DiskPrefixV4Store::CheckpointRow row;
+            row.identity = query.Text(0);
+            row.key = query.Text(1);
+            row.metadata = query.Text(2);
+            row.sequence = query.Number(3);
+            rows.push_back(std::move(row));
+        }
+        return rows;
+    }
+    // §⑥ 关闭收尾：先把备菜线程上"已受理但还没投递"的作业全部备完并投递，再等全部结果。
+    void StopPipeline() {
+        {
+            std::lock_guard<std::mutex> lock(pipelineMutex);
+            pipelineStopping = true;
+        }
+        pipelineCv.notify_all();
+        if (prep.joinable()) prep.join();
+        std::string drainError;
+        if (!ReapPending(drainError, nullptr)) {
+            std::fprintf(stderr, "[Prefix SSD] v4 pending commit failed at stop: %s.\n",
+                         drainError.c_str());
+        }
+    }
     // §④ 读侧收尾：读操作必须看到"已受理"的提交，否则会出现"提交成功却读不到"。
     // 读路径无法处置写失败，故只打印（可见），写路径的下一次收尾还会再报一次。
-    // **必须排除 actor 线程本身**：actor 就是那笔在途提交的执行者，等自己=自锁
-    // （CommitBareLocked 内部会调用 LiveBytes()，已实测踩中）。
+    // **必须排除 actor 线程与备菜线程本身**：它们可能正是那笔在途提交的执行者，
+    // 等自己 = 自锁（CommitBareLocked 内部会调用 LiveBytes()，已实测踩中）。
     void DrainForRead() {
         if (std::this_thread::get_id() == actorId) return;
+        if (std::this_thread::get_id() == prepId) return;
         std::string drainError;
-        if (!ReapPending(drainError)) {
+        if (!ReapPending(drainError, nullptr)) {
             std::fprintf(stderr, "[Prefix SSD] v4 pending commit failed (drain on read): %s.\n",
                          drainError.c_str());
         }
@@ -2347,6 +2571,16 @@ struct DiskPrefixV4Store::Impl {
     void SetMeta(const std::string &key, const std::string &value) {
         Statement put(database->value, "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)");
         put.Text(1, key); put.Text(2, value); put.Run();
+    }
+    // §17.1（2026-09-30 修复③）：控制日志长度 = "投影水位"。凡往 **live control.log** 追加
+    // 记录之后，都要在同一步刷新水位；否则下次 Open 会误判"投影落后"而白扫一遍全日志。
+    // 反向：崩溃点落在"记录已同步、本事务未提交"时水位故意停在上一笔 → Open 检测到落后，
+    // 自动从日志重建（这正是修复③要抓的窗口）。
+    void RefreshLogWatermark() {
+        std::error_code sizeError;
+        const uint64_t logBytes = fs::exists(logPath)
+            ? uint64_t(fs::file_size(logPath, sizeError)) : 0;
+        if (!sizeError) SetMeta("log_bytes", std::to_string(logBytes));
     }
     std::string GetMeta(const std::string &key) {
         Statement query(database->value, "SELECT value FROM meta WHERE key=?");
@@ -2536,7 +2770,10 @@ struct DiskPrefixV4Store::Impl {
     }
 };
 
-DiskPrefixV4Store::DiskPrefixV4Store(std::unique_ptr<Impl> value) : impl(std::move(value)) {}
+DiskPrefixV4Store::DiskPrefixV4Store(std::unique_ptr<Impl> value) : impl(std::move(value)) {
+    // §⑥ 备菜线程要调用 store 的私有落盘实现（CommitCheckpointLocked），回指外壳。
+    impl->owner = this;
+}
 DiskPrefixV4Store::~DiskPrefixV4Store() = default;
 std::string DiskPrefixV4Store::Root() const { return impl->root.string(); }
 
@@ -2577,8 +2814,37 @@ std::unique_ptr<DiskPrefixV4Store> DiskPrefixV4Store::Open(const std::string &pr
             if (!store->RebuildIndex(error)) { store->impl->StopActor(); return nullptr; }
             return store;
         }
+        // §17.1（2026-09-30 修复③，故障注入实测）：COMMIT 已同步但 SQLite 投影未提交时重开
+        // 原本**不自查**（实测 on_open=0 / after_rebuild=1，error=v4_root_missing）。用持久化的
+        // 日志长度水位做 O(1) 检测：水位与控制日志实际长度不符 ⇒ 投影落后于日志（崩溃点落在
+        // COMMIT 同步之后、root 事务提交之前），立即自动重建。失败必须 fail-closed，不允许带着
+        // 可疑投影继续服务。
+        const std::string watermark = impl->GetMeta("log_bytes");
+        uint64_t watermarkBytes = 0;
+        bool haveWatermark = false;
+        if (!watermark.empty()) {
+            try { watermarkBytes = std::stoull(watermark); haveWatermark = true; } catch (...) {}
+        }
+        std::error_code sizeError;
+        const uint64_t actualLogBytes = fs::exists(impl->logPath)
+            ? uint64_t(fs::file_size(impl->logPath, sizeError)) : 0;
+        const bool projectionBehind =
+            haveWatermark && !sizeError && watermarkBytes != actualLogBytes;
         auto store = std::unique_ptr<DiskPrefixV4Store>(new DiskPrefixV4Store(std::move(impl)));
         store->impl->StartActor();
+        if (projectionBehind) {
+            std::string rebuildError;
+            if (!store->RebuildIndex(rebuildError)) {
+                std::fprintf(stderr,
+                             "[Prefix SSD] v4 open: projection behind log but rebuild failed: %s.\n",
+                             rebuildError.c_str());
+                store->impl->StopActor();
+                error = rebuildError.empty() ? "v4_open_rebuild" : rebuildError;
+                return nullptr;
+            }
+            std::fprintf(stderr,
+                         "[Prefix SSD] v4 open: projection was behind the control log; rebuilt.\n");
+        }
         return store;
     } catch (const std::exception &exception) {
         error = exception.what();
@@ -2709,6 +2975,13 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                 }
             }
         }
+        // §17.1 持久性：v4 提交协议的记录级注入点（只在 FASTLLM_DISK_PREFIX_CACHE_TESTING
+        // 构建里生效；产品库不定义该宏 → FaultPoint 为空操作，行为不变）。
+        // 语义分界：v4_data_* 之前 = 数据未同步；v4_data_synced 之后 = 数据已同步但没有
+        // PREPARE/COMMIT → 只能作为未被发布的对象存在；v4_commit_after / v4_sqlite_* 之后 =
+        // COMMIT 已同步 → 必须能被重放（§17.1"COMMIT synced但SQL未完成可幂等重放"）；
+        // v4_ack_before = 已持久化且已入索引，只是调用方没收到确认。
+        FaultPoint("v4_data_write_before");
         impl->pendingObjects.reserve(impl->pendingObjects.size() + objects.size());
         const uint64_t writeStart = NowNs();
         for (auto &object : objects) {
@@ -2730,6 +3003,7 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         const uint64_t flushStart = NowNs();
         if (!impl->FlushObjects(error)) return false;
         impl->flushNs += NowNs() - flushStart;
+        FaultPoint("v4_data_synced");   // 数据（含清单对象）已 fdatasync，尚无 PREPARE/COMMIT
 
         const uint64_t prepareStart = NowNs();
         const uint64_t firstBatch = impl->sequence;
@@ -2743,11 +3017,13 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         const std::vector<char> prepareBytes = EncodePrepare(prepare);
         const std::string prepareText(prepareBytes.data(), prepareBytes.size());
         uint64_t prepareOffset = 0;
+        FaultPoint("v4_prepare_before");
         if (!AppendRecordToFile(impl->logPath.string(), kRecordManifestPrepare, ++impl->sequence,
                                 prepareText, &prepareOffset, error)) {
             --impl->sequence;
             return false;
         }
+        FaultPoint("v4_prepare_after");   // PREPARE 已同步但没有 COMMIT → 只能算 UNCOMMITTED_TAIL
         impl->prepareNs += NowNs() - prepareStart;
         const uint64_t commitStart = NowNs();
         prefix_v4::CommitRecord commit;
@@ -2758,12 +3034,14 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         commit.prepareDigest = RecordDigest(kRecordManifestPrepare, prepareText);
         commit.rootHash = rootHash;
         const std::vector<char> commitBytes = EncodeCommit(commit);
+        FaultPoint("v4_commit_before");
         if (!AppendRecordToFile(impl->logPath.string(), kRecordManifestCommit, ++impl->sequence,
                                 std::string(commitBytes.data(), commitBytes.size()), nullptr,
                                 error)) {
             --impl->sequence;
             return false;
         }
+        FaultPoint("v4_commit_after");   // COMMIT 已同步：重开必须幂等重放（§17.1）
         impl->commitNs += NowNs() - commitStart;
         const uint64_t rootTxStart = NowNs();
         {
@@ -2774,7 +3052,13 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             upsert.Text(1, identity); upsert.Text(2, key); upsert.Text(3, rootHash);
             upsert.Number(4, impl->sequence); upsert.Number(5, total); upsert.Run();
             impl->SetMeta("sequence", std::to_string(impl->sequence));
+            // §17.1（2026-09-30 修复③）：把控制日志长度作为"投影水位"记进**同一个事务**。
+            // 崩溃点落在"COMMIT 记录已同步、本事务未提交"时，水位会停在上一笔 → 下次 Open
+            // 一比对即可发现投影落后于日志，从而自动重建（实测修前 on_open=0 / after_rebuild=1）。
+            impl->RefreshLogWatermark();
+            FaultPoint("v4_sqlite_commit_before");   // COMMIT 已同步、投影(SQLite)未提交
             transaction.Commit();
+            FaultPoint("v4_sqlite_commit_after");
         }
         impl->rootTxNs += NowNs() - rootTxStart;
         // FIFO eviction: over quota, retire the oldest live checkpoint first, so
@@ -2802,8 +3086,10 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                              "UPDATE roots SET live=0 WHERE identity=? AND key=?");
             retire.Text(1, victimIdentity); retire.Text(2, victimKey); retire.Run();
             impl->SetMeta("sequence", std::to_string(impl->sequence));
+            impl->RefreshLogWatermark();   // 修复③：root 事务之后再追加 ERASE，必须刷新水位
         }
         impl->evictNs += NowNs() - evictStart;
+        FaultPoint("v4_ack_before");   // ack 丢失：已持久化、已入索引，但调用方永远收不到确认
         if (outSequence != nullptr) *outSequence = impl->sequence;
         return true;
     } catch (const std::exception &exception) {
@@ -3046,6 +3332,8 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
         impl->sequence = maximum;
         impl->SetMeta("sequence", std::to_string(impl->sequence));
         impl->SetMeta("initialized", "1");
+        // §17.1（修复③）：重建/压缩后刷新日志长度水位，避免下次 Open 误判"投影落后"。
+        impl->RefreshLogWatermark();
         impl->rebuildExcluded += excludedRoots;
         if (excludedRoots) {
             std::fprintf(stderr, "[Prefix SSD] v4 rebuild excluded %llu checkpoint(s) with unverifiable objects.\n",
@@ -3127,6 +3415,7 @@ bool DiskPrefixV4Store::CommitCheckpointLocked(const std::string &key, const std
         transaction.Commit();
     }
     impl->SetMeta("sequence", std::to_string(impl->sequence));
+    impl->RefreshLogWatermark();   // 修复③：该路径也往 live 日志追加了 METADATA 记录
     if (outSequence != nullptr) *outSequence = impl->sequence;
     return true;
 }
@@ -3135,39 +3424,37 @@ bool DiskPrefixV4Store::SubmitPipeline(const std::string &key, const std::string
                                       std::vector<Object> &&objects, const std::string &metadata,
                                       std::string &error) {
     error.clear();
-    // 有界：在途最多 1 个 —— 先收上一笔（若它早已写完，这里几乎不耗时）。
-    if (!ReapPipeline(nullptr, error)) return false;
-    auto work = std::make_shared<Impl::CommitJob>();
-    work->key = key;
-    work->identity = identity;
-    work->metadata = metadata;
-    work->objects = std::move(objects);
-    auto result = std::make_shared<Impl::CommitResult>();
-    const uint64_t submitStart = NowNs();
-    {
-        std::lock_guard<std::mutex> lock(impl->actorMutex);
-        impl->pending = result;   // 先占槽位，保证"在途最多 1 个"
-    }
-    const bool posted = impl->PostActor([this, work, result] {
-        std::vector<Object> owned = std::move(work->objects);
-        uint64_t sequence = 0;
-        std::string localError;
-        const bool ok = CommitCheckpointLocked(work->key, work->identity, owned, work->metadata,
-                                               &sequence, localError);
-        std::lock_guard<std::mutex> lock(result->mutex);
-        result->ok = ok;
-        result->error = localError;
-        result->sequence = sequence;
-        result->finished = true;
-        result->done.notify_all();
-    }, error);
-    impl->commitSubmitNs += NowNs() - submitStart;
-    if (!posted) {
-        std::lock_guard<std::mutex> lock(impl->actorMutex);
-        impl->pending.reset();
-        return false;
-    }
-    return true;
+    // §⑥ 所有提交（包括"已备好对象"的旧 API 路径）都走同一条 FIFO，由唯一备菜线程按
+    // 受理顺序投递给唯一写盘 actor —— 保证"投递顺序 = 提交顺序"。本函数不再直接占用/
+    // 等待在途槽位；深度上限 2 由 EnqueuePipeline 在受理处强制。
+    auto job = std::make_shared<Impl::PrepJob>();
+    job->key = key;
+    job->identity = identity;
+    job->prepared = true;
+    job->metadata = metadata;
+    job->objects = std::move(objects);
+    job->result = std::make_shared<Impl::CommitResult>();
+    return impl->EnqueuePipeline(job, error);
+}
+
+bool DiskPrefixV4Store::SubmitStaged(const std::string &key, const std::string &identity,
+                                     const std::string &defaultFamily, DiskPrefixCache::Json state,
+                                     bool keepEquivalent,
+                                     std::vector<std::pair<std::string,std::string>> &&staged,
+                                     std::string &error) {
+    error.clear();
+    // §⑥ 请求线程只做移交：状态 Json 与暂存分块入 FIFO 后立即返回"已受理"。
+    std::lock_guard<std::mutex> pipeline(impl->commitPipeline);
+    auto job = std::make_shared<Impl::PrepJob>();
+    job->key = key;
+    job->identity = identity;
+    job->family = defaultFamily;
+    job->keepEquivalent = keepEquivalent;
+    job->prepared = false;
+    job->state = std::move(state);
+    job->staged = std::move(staged);
+    job->result = std::make_shared<Impl::CommitResult>();
+    return impl->EnqueuePipeline(job, error);
 }
 
 bool DiskPrefixV4Store::ReapPipeline(uint64_t *outSequence, std::string &error) {
@@ -3247,6 +3534,7 @@ bool DiskPrefixV4Store::CommitDescriptorLocked(const std::string &key, const std
         transaction.Commit();
     }
     impl->SetMeta("sequence", std::to_string(impl->sequence));
+    impl->RefreshLogWatermark();   // 修复③：该路径也往 live 日志追加了 METADATA 记录
     return true;
 }
 
@@ -3325,8 +3613,13 @@ void DiskPrefixV4Store::AddMetadataTiming(uint64_t refWalkNs, uint64_t encodeNs,
 void DiskPrefixV4Store::AddPrecheckTiming(uint64_t scanNs) { impl->precheckScanNs += scanNs; }
 void DiskPrefixV4Store::AddActorWaitTiming(uint64_t waitNs) { impl->actorWaitNs += waitNs; }
 
-std::string DiskPrefixV4Store::Profile() const {
-    impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
+std::string DiskPrefixV4Store::Profile(bool drain) const {
+    // drain=false（模型每检查点的 export-profile 热路径）：**刻意不做读侧收尾**。
+    // 一旦在此排空流水线，请求线程就会在提交后立刻等后台备菜+写盘，把刚建立的
+    // 重叠全部抵消（"请求线程只交出状态就返回"失效）。代价：计数与
+    // live_checkpoints/live_bytes 可能滞后一笔在途提交——诊断口径，可接受。
+    // drain=true（默认，测试与离线诊断）：先收尾，保证计数覆盖已受理的提交。
+    if (drain) impl->DrainForRead();
     const auto journal = prefix_v4::JournalStatsSnapshot();
     // 计数用整数、耗时才用浮点：json11 的 double 会打成 12 位小数，不适合当计数看。
     return Json(Json::object{
@@ -3363,6 +3656,13 @@ std::string DiskPrefixV4Store::Profile() const {
         {"commit_reap_ms", double(impl->commitReapNs) / 1e6},
         {"reap_wait_ms", double(impl->reapWaitNs) / 1e6},
         {"reap_wait_count", (long long)impl->reapWaitCount},
+        // §⑥ 备菜流水线：真正的"提交前准备"现在跑在后台唯一备菜线程上。
+        // prep_exec_ms = 备菜执行（收尾上一笔+预检+序列化+摘要+描述符+装配+清单+投递）；
+        // prep_queue_ms = 受理→开工的排队等待；prep_max_depth = FIFO 观测到的最大深度。
+        {"prep_exec_ms", double(impl->prepExecNs) / 1e6},
+        {"prep_queue_ms", double(impl->prepQueueNs) / 1e6},
+        {"prep_jobs", (long long)impl->prepJobs},
+        {"prep_max_depth", (long long)impl->prepMaxDepth},
         {"object_verify_ms", double(impl->verifyNs) / 1e6},
         {"object_verify_bytes", (long long)impl->verifyBytes},
         {"object_write_ms", double(impl->writeObjectNs) / 1e6},
@@ -3389,9 +3689,92 @@ std::string DiskPrefixV4Store::Profile() const {
         {"rebuild_excluded_roots", (long long)impl->rebuildExcluded},
         // SQLite 实际生效的 durability 档位（PRAGMA synchronous，2=FULL）。
         {"sqlite_sync", impl->database ? impl->database->ScalarText("PRAGMA synchronous") : ""},
-        {"live_checkpoints", (long long)LiveCheckpoints()},
-        {"live_bytes", (long long)LiveBytes()},
+        {"live_checkpoints", (long long)impl->Scalar("SELECT COUNT(*) FROM roots WHERE live=1")},
+        {"live_bytes", (long long)impl->Scalar("SELECT COALESCE(SUM(bytes),0) FROM roots WHERE live=1")},
     }).dump();
+}
+
+// §17.1（P2 收口，2026-09-30）：清单完整性自检——用**与写方完全相同的引用口径**
+// （kv/linear/speculative/linear_chunks/speculative_chunks 及其嵌套的 {sha256,bytes}）校验：
+// 状态对象本体 + 它引用的每个对象，都必须能在该 root 的清单里找到。返回缺失条目总数。
+// 抽成独立接口的目的是**可被反例断言**：历史缺陷（root 清单漏登记被去重对象 → 重开只命中
+// 2048）正是靠"只看 Load 布尔值"的旧自检溜过去的。
+size_t DiskPrefixV4Store::SelfCheckManifest(std::string &details) {
+    details.clear();
+    const auto rows = Checkpoints();
+    size_t checked = 0, missing = 0;
+    for (const auto &row : rows) {
+        if (checked >= 64) break;                 // 上限：避免启动时把整库读完
+        ++checked;
+        try {
+            std::string rootHash;
+            {
+                Statement rootQuery(impl->database->value,
+                                    "SELECT root FROM roots WHERE identity=? AND key=? AND live=1");
+                rootQuery.Text(1, row.identity); rootQuery.Text(2, row.key);
+                if (!rootQuery.Row()) continue;
+                rootHash = rootQuery.Text(0);
+            }
+            std::string manifestError;
+            std::string listText;
+            if (!impl->ObjectBytes(rootHash, listText, manifestError)) {
+                ++missing;
+                if (details.size() < 512) details += row.key.substr(0, 16) + "=>manifest_root;";
+                continue;
+            }
+            std::vector<ObjectListEntry> listed;
+            if (!DecodeObjectList(listText.data(), listText.size(), listed, manifestError)) {
+                ++missing;
+                if (details.size() < 512) details += row.key.substr(0, 16) + "=>manifest_decode;";
+                continue;
+            }
+            std::set<std::string> inManifest;
+            for (const auto &entry : listed) inManifest.insert(entry.hash);
+            std::string parseError;
+            const Json descriptor = Json::parse(row.metadata, parseError);
+            if (!parseError.empty()) continue;
+            const std::string stateHash = descriptor["state"].string_value();
+            if (stateHash.empty()) continue;
+            std::set<std::string> referenced{stateHash};   // 状态本体也必须能被清单取回
+            std::string stateText;
+            if (impl->ObjectBytes(stateHash, stateText, parseError)) {
+                const Json state = Json::parse(stateText, parseError);
+                if (parseError.empty()) {
+                    std::function<void(const Json &)> collectRefs = [&](const Json &node) {
+                        if (node.is_array()) {
+                            for (const auto &item : node.array_items()) collectRefs(item);
+                        } else if (node.is_object()) {
+                            const Json &sha = node["sha256"];
+                            const Json &bytes = node["bytes"];
+                            if (sha.is_string() && bytes.is_number()) referenced.insert(sha.string_value());
+                            for (const char *field : {"chunks","kv","linear","speculative",
+                                                      "linear_chunks","speculative_chunks"}) {
+                                const Json &child = node[field];
+                                if (!child.is_null()) collectRefs(child);
+                            }
+                        }
+                    };
+                    for (const char *field : {"kv","linear","speculative","linear_chunks",
+                                              "speculative_chunks"}) {
+                        const Json &child = state[field];
+                        if (!child.is_null()) collectRefs(child);
+                    }
+                }
+            }
+            size_t rowMissing = 0;
+            for (const auto &hash : referenced) if (!inManifest.count(hash)) ++rowMissing;
+            if (rowMissing) {
+                missing += rowMissing;
+                if (details.size() < 512) {
+                    details += row.key.substr(0, 16) + "=>missing=" + std::to_string(rowMissing) + ";";
+                }
+            }
+        } catch (const std::exception &) {
+            ++missing;
+            if (details.size() < 512) details += row.key.substr(0, 16) + "=>manifest_exception;";
+        }
+    }
+    return missing;
 }
 
 void DiskPrefixV4Store::SelfCheck() {
@@ -3420,8 +3803,13 @@ void DiskPrefixV4Store::SelfCheck() {
             }
         }
     }
+    std::string manifestDetails;
+    const size_t manifestMissing = SelfCheckManifest(manifestDetails);
     printf("%s[Prefix SSD] SELFCHECK: checkpoints=%zu checked=%zu restorable=%zu unrestorable=%zu.%s\n",
-           bad ? red : green, rows.size(), checked, ok, bad, reset);
+           (bad || manifestMissing) ? red : green, rows.size(), checked, ok, bad, reset);
+    printf("%s[Prefix SSD] SELFCHECK-MANIFEST: missing=%zu %s%s\n",
+           manifestMissing ? red : green, manifestMissing,
+           manifestDetails.empty() ? "" : manifestDetails.c_str(), reset);
     for (const auto &item : failures) {
         printf("%s[Prefix SSD] SELFCHECK-BAD: %s.%s\n", red, item.c_str(), reset);
     }
@@ -3430,21 +3818,9 @@ void DiskPrefixV4Store::SelfCheck() {
 
 std::vector<DiskPrefixV4Store::CheckpointRow> DiskPrefixV4Store::Checkpoints() const {
     impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
-    std::vector<CheckpointRow> rows;
-    // Only live roots: a checkpoint retired by an ERASE record must not be
-    // returned even if its descriptor row still exists.
-    Statement query(impl->database->value,
-                    "SELECT c.identity,c.key,c.metadata,c.sequence FROM checkpoints c "
-                    "JOIN roots r ON r.identity=c.identity AND r.key=c.key WHERE r.live=1");
-    while (query.Row()) {
-        CheckpointRow row;
-        row.identity = query.Text(0);
-        row.key = query.Text(1);
-        row.metadata = query.Text(2);
-        row.sequence = query.Number(3);
-        rows.push_back(std::move(row));
-    }
-    return rows;
+    // 只返回 live root：被 ERASE 退休的检查点即使 descriptor 行还在也不能返回。
+    // 查询体与 Impl::CheckpointsBare() 共用同一口径（后者给备菜线程预检用，不做收尾）。
+    return impl->CheckpointsBare();
 }
 
 bool DiskPrefixV4Store::PutMetadata(const std::string &key, const std::string &value,
@@ -3471,6 +3847,7 @@ bool DiskPrefixV4Store::PutMetadataLocked(const std::string &key, const std::str
     upsert.Text(2, value);
     upsert.Run();
     impl->SetMeta("sequence", std::to_string(impl->sequence));
+    impl->RefreshLogWatermark();   // 修复③：该路径也往 live 日志追加了 METADATA 记录
     return true;
 }
 
@@ -3605,8 +3982,22 @@ bool DiskPrefixV4Store::CompactLocked(std::string &error) {
         std::error_code renameError;
         fs::rename(temporary, impl->logPath, renameError);
         if (renameError) { error = "v4_compact_rename"; return false; }
-        SyncDirectory(impl->root);
-        return RebuildIndexBareLocked(error);   // 已持独占租约，不可再次取锁
+        // §17.1（2026-09-30 修复②，故障注入实测）：rename 之后目录 fsync 失败**不得**直接
+        // return，否则 RebuildIndexBareLocked 被跳过 → DB 里 offset 仍指旧日志、logPath 已是
+        // 新日志 → 所有 live 检查点读不出（v4_object_mismatch / v4_object_table_region_bounds）。
+        // 这里降级为"可见失败 + 重建照跑"：重建把投影指向新日志并刷新 log_bytes 水位；若掉电令
+        // 目录项未持久（旧日志仍在），下次 Open 会因水位不符而自动重建（修复③）。
+        bool dirSynced = true;
+        try {
+            SyncDirectory(impl->root);
+        } catch (const std::exception &syncError) {
+            dirSynced = false;
+            std::fprintf(stderr, "[Prefix SSD] v4 compact: directory sync failed (%s); "
+                                 "continuing with rebuild.\n", syncError.what());
+        }
+        const bool rebuilt = RebuildIndexBareLocked(error);   // 已持独占租约，不可再次取锁
+        if (!dirSynced && rebuilt) { error = "v4_compact_dir_sync"; return false; }
+        return rebuilt;
     } catch (const std::exception &exception) {
         error = exception.what();
         return false;

@@ -734,19 +734,40 @@ bool AppendRecordToFile(const std::string &path, uint32_t type, uint64_t sequenc
     if (fd < 0) return Fail(error, "v4_control_open");
     struct stat info {};
     if (fstat(fd, &info) != 0) { close(fd); return Fail(error, "v4_control_stat"); }
+    // §17.1（2026-09-30 修复①，故障注入实测）：**写入一旦开始，任何失败路径都必须把文件截回
+    // 写前长度**（info.st_size 是本次 append 之前的文件长度）。原因：fdatasync / 父目录 fsync
+    // 失败时字节其实已经完整留在 control.log 里并占用了序号，而调用方在失败时会把
+    // impl->sequence 回退 → 下一笔提交复用同一序号 → ScanControlLog 的严格递增判定
+    // （header.sequence <= previous）把**整份日志**判成 CorruptControl → 此后 RebuildIndex
+    // 永久失败（对象字节其实完好）。保证"报告失败 ⇒ 文件里没有多出任何字节"后，调用方的
+    // 序号回退才是自洽的；这条同时覆盖"短写/半截记录（torn record）"（现成注入器造不出）。
+    auto rollbackUnwrittenBytes = [&]() {
+        // 尽力而为：截断只释放空间，通常不会因 ENOSPC 失败；失败则报更明确的错误码。
+        if (ftruncate(fd, off_t(info.st_size)) != 0) {
+            error = "v4_control_rollback";
+            return false;
+        }
+        (void)fdatasync(fd);
+        return true;
+    };
     const uint64_t writeStart = JournalNowNs();
     size_t written = 0;
     while (written < physical.size()) {
         const ssize_t count = write(fd, physical.data() + written, physical.size() - written);
         if (count < 0) {
             if (errno == EINTR) continue;
+            rollbackUnwrittenBytes();
             close(fd);
             return Fail(error, "v4_control_write");
         }
         written += size_t(count);
     }
     const uint64_t writeEnd = JournalNowNs();
-    if (fdatasync(fd) != 0) { close(fd); return Fail(error, "v4_control_sync"); }
+    if (fdatasync(fd) != 0) {
+        rollbackUnwrittenBytes();
+        close(fd);
+        return Fail(error, "v4_control_sync");
+    }
     g_journalCalls.fetch_add(1, std::memory_order_relaxed);
     g_journalBytes.fetch_add(physical.size(), std::memory_order_relaxed);
     g_journalWriteNs.fetch_add(writeEnd - writeStart, std::memory_order_relaxed);
@@ -765,7 +786,11 @@ bool AppendRecordToFile(const std::string &path, uint32_t type, uint64_t sequenc
         const bool synced = SyncParentDirectory(path);
         g_journalDirSyncs.fetch_add(1, std::memory_order_relaxed);
         g_journalDirSyncNs.fetch_add(JournalNowNs() - dirStart, std::memory_order_relaxed);
-        if (!synced) { close(fd); return Fail(error, "v4_control_dir_sync"); }
+        if (!synced) {
+            rollbackUnwrittenBytes();   // 首次建日志：截回 0，调用方回退到 sequence 0 才自洽
+            close(fd);
+            return Fail(error, "v4_control_dir_sync");
+        }
     }
     if (outOffset != nullptr) *outOffset = uint64_t(info.st_size);
     close(fd);

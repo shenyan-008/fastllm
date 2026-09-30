@@ -1406,8 +1406,10 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
             {"speculative_chunks",speculativeChunks}},true);
         exCommit += exMs(commitStart, exNow());
         if (published) ++committed;
-        // §④ 异步提交口径：这里的 true 只代表"已受理"，落盘结果在下一次提交的收尾
-        // 或关闭时的 drain 上报；日志文案必须如实反映，不许写"committed"。
+        // §⑥ 备菜流水线口径：这里的 true 只代表"已受理"（状态 Json + 暂存分块已移交
+        // 后台唯一备菜线程），落盘结果在下一次 reap / 读侧收尾 / 关闭时上报。
+        // 因此 published 现在恒为 true；"内容已在库里"的去重命中改由备菜线程识别为
+        // no-op（结果仍回报成功），日志不再出现 already_present。文案必须如实反映"已受理"。
         printf("[Prefix SSD] %s: tokens=%d key=%s.\n",
                published ? "commit-submitted" : "already_present",job.length,job.key.c_str());
         double hashSubmitMs = 0, hashWaitMs = 0, hashWaitLinear = 0, hashWaitSpec = 0;
@@ -1462,7 +1464,10 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
         }
         // §14：v4 存储层计数（累计值，不是增量）。v3 模式下 store 返回空对象，不打印。
         {
-            const DiskPrefixCache::Json v4 = store ? store->StorageProfile() : DiskPrefixCache::Json::object{};
+            // §⑥ 热路径：drain=false —— 本行每检查点都打，若在此排空备菜流水线，就会把
+            // "请求线程只交出状态就返回、后台备菜与写盘重叠"的收益全部抵消。
+            // 代价：本行 live_* 与分段计数可能滞后一笔在途提交（离线差分口径不变）。
+            const DiskPrefixCache::Json v4 = store ? store->StorageProfile(false) : DiskPrefixCache::Json::object{};
             if (!v4.object_items().empty()) {
                 printf("[Prefix SSD] v4-store-cum: pack_ms=%.1f catalog_ms=%.1f journal_write_ms=%.1f "
                        "journal_sync_ms=%.1f dir_syncs=%.0f dir_sync_ms=%.1f "
@@ -1473,7 +1478,8 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                        "loop[lookup=%.1f pscan=%.1f stage=%.1f assemble=%.1f objs=%.0f psteps=%.0f] "
                        "precheck_scan_ms=%.1f actor_wait_ms=%.1f actor_queue_ms=%.1f actor_exec_ms=%.1f "
                        "metadata_hash_ms=%.1f object_verify_ms=%.1f/%.0fMiB object_write_ms=%.1f "
-                       "commit_lock_ms=%.1f actor_cpu_ms=%.1f live_checkpoints=%.0f live_bytes=%.0f.\n",
+                       "commit_lock_ms=%.1f actor_cpu_ms=%.1f live_checkpoints=%.0f live_bytes=%.0f "
+                       "prep_exec_ms=%.1f prep_queue_ms=%.1f prep_jobs=%.0f prep_max_depth=%.0f.\n",
                        v4["object_pack_ms"].number_value(), v4["catalog_apply_ms"].number_value(),
                        v4["journal_write_ms"].number_value(), v4["journal_sync_ms"].number_value(),
                        v4["dir_syncs"].number_value(), v4["dir_sync_ms"].number_value(),
@@ -1498,7 +1504,10 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                        v4["object_verify_bytes"].number_value()/1048576.0,
                        v4["object_write_ms"].number_value(), v4["commit_lock_ms"].number_value(),
                        v4["actor_cpu_ms"].number_value(),
-                       v4["live_checkpoints"].number_value(), v4["live_bytes"].number_value());
+                       v4["live_checkpoints"].number_value(), v4["live_bytes"].number_value(),
+                       // §⑥ 备菜流水线：新阶段计数（备菜执行时间 / 队列等待 / 作业数 / 峰值深度）
+                       v4["prep_exec_ms"].number_value(), v4["prep_queue_ms"].number_value(),
+                       v4["prep_jobs"].number_value(), v4["prep_max_depth"].number_value());
             }
         }
         DiskPrefixCache::Json p;
