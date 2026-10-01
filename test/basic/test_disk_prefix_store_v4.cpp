@@ -1020,6 +1020,152 @@ static void crossProcessAppendLease(const fs::path &root) {
 }
 
 
+// 2026-10-01 记账修复：重建/压缩后 LiveBytes() 必须仍是**真实**字节数（旧实现写死 0）。
+// 它不只是显示值——写路径用它判断"超配额该淘汰"（cache.cpp:3021/3195），
+// 归零会让配额上限形同虚设。
+static void liveBytesSurvivesRebuildAndCompact(const fs::path &root) {
+    std::string error;
+    const std::string identity = DiskPrefixCache::Digest("livebytes-identity");
+    const auto first = MakeObject(std::string(4096, 'a'), 1);
+    const auto second = MakeObject(std::string(8192, 'b'), 1);
+    auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(store != nullptr);
+    if (!store) { std::cerr << "livebytes open: " << error << "\n"; return; }
+    CHECK(store->Commit("lb-1", identity, {first}, nullptr, error));
+    CHECK(store->Commit("lb-2", identity, {second}, nullptr, error));
+    const uint64_t written = store->LiveBytes();
+    CHECK(written == first.bytes.size() + second.bytes.size());
+    error.clear();
+    const bool rebuilt = store->RebuildIndex(error);
+    if (!rebuilt) std::cerr << "livebytes rebuild: " << error << "\n";
+    CHECK(rebuilt);
+    CHECK(store->LiveCheckpoints() == 2);
+    CHECK(store->LiveBytes() == written);   // 旧实现在这里恒为 0
+    error.clear();
+    const bool compacted = store->Compact(error);
+    if (!compacted) std::cerr << "livebytes compact: " << error << "\n";
+    CHECK(compacted);
+    CHECK(store->LiveCheckpoints() == 2);
+    CHECK(store->LiveBytes() == written);   // 旧实现在这里也恒为 0
+    std::string loadedIdentity;
+    std::vector<std::string> loaded;
+    CHECK(store->Load("lb-1", loadedIdentity, loaded, error));
+    CHECK(loaded.size() == 1 && loaded[0] == first.bytes);
+    CHECK(store->Load("lb-2", loadedIdentity, loaded, error));
+    CHECK(loaded.size() == 1 && loaded[0] == second.bytes);
+}
+
+
+// 2026-10-01 合并保管员：同一个 canonical root 在同一进程只允许一个 store。
+// 旧实现里 target/encoder 两个 namespace 各自 Open 同一目录 → 两个 actor 各自
+// 缓存 sequence，往同一份 control.log 追加，会写出重复序号（实测
+// …8,9,10,9,10,11…）并让 RebuildIndex 报 v4_control_sequence。
+static void sameRootSharesOneStore(const fs::path &root) {
+    std::string error;
+    auto first = DiskPrefixV4Store::OpenShared(root.string(), 1ull << 30, error);
+    CHECK(first != nullptr);
+    if (!first) { std::cerr << "shared open: " << error << "\n"; return; }
+    auto second = DiskPrefixV4Store::OpenShared(root.string(), 1ull << 30, error);
+    CHECK(second != nullptr);
+    CHECK(first.get() == second.get());   // 同一个 actor / 同一套 SQLite / 同一份配额
+    // 配额不一致必须 fail closed，不能悄悄沿用别人的上限。
+    error.clear();
+    auto mismatched = DiskPrefixV4Store::OpenShared(root.string(), (1ull << 30) + 1, error);
+    CHECK(mismatched == nullptr);
+    CHECK(error == "v4_shared_quota_mismatch");
+    // 共享同一个 store 后，两个 namespace 各自可写、可读回、序号严格递增。
+    const std::string targetIdentity = DiskPrefixCache::Digest("shared-target");
+    const std::string encoderIdentity = DiskPrefixCache::Digest("shared-encoder");
+    const auto targetObject = MakeObject(std::string(3000, 't'), 1);
+    const auto encoderObject = MakeObject(std::string(4000, 'e'), 1);
+    const std::string descriptor =
+        "{\"state\":\"" + DiskPrefixCache::Digest("shared-descriptor") + "\"}";
+    uint64_t targetSequence = 0, encoderSequence = 0;
+    error.clear();
+    CHECK(second->CommitCheckpoint("shared-target-key", targetIdentity, {targetObject}, descriptor,
+                                   &targetSequence, error));
+    if (!error.empty()) std::cerr << "shared target commit: " << error << "\n";
+    error.clear();
+    CHECK(first->CommitCheckpoint("shared-encoder-key", encoderIdentity, {encoderObject}, descriptor,
+                                  &encoderSequence, error));
+    if (!error.empty()) std::cerr << "shared encoder commit: " << error << "\n";
+    CHECK(encoderSequence > targetSequence);
+    CHECK(first->LiveCheckpoints() == 2);
+    error.clear();
+    const bool rebuilt = first->RebuildIndex(error);
+    if (!rebuilt) std::cerr << "shared rebuild: " << error << "\n";
+    CHECK(rebuilt);
+    CHECK(first->LiveCheckpoints() == 2);
+    std::string loadedIdentity;
+    std::vector<std::string> loaded;
+    CHECK(first->Load("shared-target-key", loadedIdentity, loaded, error));
+    CHECK(loaded.size() == 1 && loaded[0] == targetObject.bytes);
+    CHECK(second->Load("shared-encoder-key", loadedIdentity, loaded, error));
+    CHECK(loaded.size() == 1 && loaded[0] == encoderObject.bytes);
+    CHECK(second->LiveBytes() == targetObject.bytes.size() + encoderObject.bytes.size());
+}
+
+
+// 产品路径：文本 KV 与图片特征两个 DiskPrefixCache 指向同一目录时必须共用一个 store。
+// use_count 是这里唯一能直接证明"确实只有一个 store"的观测：两个 cache 各持一份，
+// 加上本函数临时取到的这一份，共享时应 ≥3；若各自 Open 一个新 store，则只有 1。
+static void cacheNamespacesShareOneStore(const fs::path &root) {
+    using Cache = DiskPrefixCache;
+    const std::string targetIdentity = Cache::Digest("ns-target");
+    const std::string encoderIdentity = Cache::Digest("ns-encoder");
+    const std::string family = Cache::Digest("ns-family");
+    const uint64_t limit = 1ull << 30;
+    Cache target(root.string(), targetIdentity, limit, family, Cache::DefaultContainerBytes, 2, true);
+    Cache encoder(root.string(), encoderIdentity, limit, encoderIdentity, Cache::DefaultContainerBytes,
+                  1, true);
+    std::string error;
+    auto shared = DiskPrefixV4Store::OpenShared(root.string(), limit, error);
+    CHECK(shared != nullptr);
+    if (shared) CHECK(shared.use_count() >= 3);
+    auto writeThrough = [&](Cache &cache, const std::string &key, const std::string &payload) {
+        auto writer = cache.BeginWrite(payload.size());
+        const auto chunks = writer.StoreBytes(payload.size(),
+            [&](size_t offset, char *out, size_t bytes) {
+                memcpy(out, payload.data() + offset, bytes); });
+        Cache::Json state = Cache::Json::object{
+            {"kind", "prefix"}, {"length", double(1024)}, {"kv_dtype", "fp8_e4m3"},
+            {"provenance", "native"}, {"prefix", Cache::Digest(key)}, {"chunks", chunks}};
+        CHECK(writer.Commit(key, state));
+    };
+    auto readThrough = [&](Cache &cache, const std::string &key, const std::string &expected) {
+        auto reader = cache.BeginRead();
+        const auto loaded = reader.Load(key);
+        std::string got(expected.size(), '\0');
+        reader.ReadBytes(loaded["chunks"], expected.size(),
+            [&](size_t offset, const char *data, size_t bytes) {
+                memcpy(got.data() + offset, data, bytes); });
+        CHECK(got == expected);
+    };
+    const std::string targetKey = Cache::Digest("ns-target-key");
+    const std::string encoderKey = Cache::Digest("ns-encoder-key");
+    const std::string targetPayload(2000, 'T');
+    const std::string encoderPayload(2500, 'E');
+    writeThrough(target, targetKey, targetPayload);
+    writeThrough(encoder, encoderKey, encoderPayload);
+    // 同一份 catalog：任一边都能看到两个 namespace 的检查点。
+    CHECK(target.ListCheckpoints().size() == 2);
+    CHECK(encoder.ListCheckpoints().size() == 2);
+    readThrough(target, targetKey, targetPayload);
+    readThrough(encoder, encoderKey, encoderPayload);
+    // 共用 actor ≠ 共用命名空间：读取仍按 identity 隔离，本 namespace 看不到对方的 key。
+    bool crossNamespaceRejected = false;
+    try {
+        auto reader = target.BeginRead();
+        reader.Load(encoderKey);
+    } catch (const std::exception &) { crossNamespaceRejected = true; }
+    CHECK(crossNamespaceRejected);
+    // 重建索引恢复整份 catalog（两个 namespace），之后两边都还能读回自己的数据。
+    target.RebuildIndex();
+    readThrough(target, targetKey, targetPayload);
+    readThrough(encoder, encoderKey, encoderPayload);
+}
+
+
 // §11.4：配额在**写之前**预约——连退掉所有旧检查点都放不下时必须 fail closed
 static void quotaReservationFailsClosed(const fs::path &root) {
     std::string error;
@@ -1496,6 +1642,15 @@ static void v4FailpointOne(const fs::path &parent, const V4FailpointCase &item) 
     if (item.durable) {
         CHECK(visibleAfterRebuild);   // 只要"打开或重建"有一条路能恢复，就算可幂等重放
         if (visibleAfterRebuild) { CHECK(loaded.size() == 1); CHECK(loaded.size() == 1 && loaded[0] == object.bytes); }
+        // 恢复对象还不够：模型按 Checkpoints() 获取 descriptor，COMMIT 同步后
+        // 崩溃必须同时恢复正确 descriptor，不能出现 roots live / checkpoints 空。
+        bool descriptorFound = false;
+        for (const auto &row : store->Checkpoints()) {
+            if (row.key == key && row.identity == identity) {
+                descriptorFound = row.metadata == descriptor;
+            }
+        }
+        CHECK(descriptorFound);
     } else {
         CHECK(!visible);
     }
@@ -1526,6 +1681,104 @@ static void v4FailpointsRecoverWithoutPhantoms(const fs::path &root) {
         {"v4_ack_before", true},
     };
     for (const auto &item : cases) v4FailpointOne(root, item);
+}
+
+// §17.1：METADATA 失败须发生在最终 COMMIT 之前；不发布新 root，也不破坏
+// 旧检查点。重建后必须保持同一语义，而非只让脚本本身返回成功。
+static void metadataFailureDoesNotPublishRoot(const fs::path &root) {
+    std::string error;
+    const std::string identity = DiskPrefixCache::Digest("metadata-failure-identity");
+    const auto object = MakeObject(std::string(2048, 'm'), 1);
+    auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(store != nullptr);
+    if (!store) return;
+    uint64_t sequence = 0;
+    setenv("FASTLLM_TEST_FAIL_RECORD_TYPE", "metadata", 1);
+    const bool ok = store->CommitCheckpoint("metadata-failure-key", identity, {object},
+                                           "{\"state\":\"" + DiskPrefixCache::Digest("metadata-failure-state") + "\"}",
+                                           &sequence, error);
+    unsetenv("FASTLLM_TEST_FAIL_RECORD_TYPE");
+    CHECK(!ok);
+    CHECK(error == "v4_control_test_injected");
+    std::string loadedIdentity;
+    std::vector<std::string> loaded;
+    CHECK(!store->Load("metadata-failure-key", loadedIdentity, loaded, error));
+    CHECK(error == "v4_root_missing");
+    CHECK(store->Checkpoints().empty());
+    store.reset();
+
+    auto reopened = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(reopened != nullptr);
+    if (!reopened) return;
+    CHECK(!reopened->Load("metadata-failure-key", loadedIdentity, loaded, error));
+    CHECK(error == "v4_root_missing");
+    CHECK(reopened->Checkpoints().empty());
+    CHECK(reopened->RebuildIndex(error));
+    CHECK(!reopened->Load("metadata-failure-key", loadedIdentity, loaded, error));
+    CHECK(reopened->Checkpoints().empty());
+}
+
+// §17.1：重建识别到未完成尾部后必须阻止继续追加；否则回滚失败留下的完整记录头
+// 会被 O_APPEND 接在后续提交前面，下一次从零重建必然 digest 失败。
+static void uncommittedTailBlocksAppend(const fs::path &root) {
+    std::string error;
+    const std::string identity = DiskPrefixCache::Digest("tail-block-identity");
+    const auto object = MakeObject(std::string(1024, 't'), 1);
+    {
+        auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        uint64_t sequence = 0;
+        CHECK(store->CommitCheckpoint("tail-good", identity, {object},
+                                      "{\"state\":\"" + DiskPrefixCache::Digest("tail-state") + "\"}",
+                                      &sequence, error));
+    }
+    const fs::path log = fs::path(root) / "v4" / "control.log";
+    using namespace fastllm::prefix_v4;
+    MetadataRecord record;
+    record.sequence = 100;
+    record.key = "kv:unfinished";
+    record.value = std::string(1024, 'x');
+    const auto payload = EncodeMetadata(record);
+    RecordHeader header;
+    header.type = kRecordMetadata;
+    header.coverageMode = kCoverageFullRecord;
+    header.sequence = record.sequence;
+    header.payloadBytes = payload.size();
+    header.physicalBytes = AlignUp(kRecordHeaderBytes + payload.size(), error);
+    header.digest = RecordDigest(kRecordMetadata, std::string(payload.data(), payload.size()));
+    const auto headerBytes = EncodeRecordHeader(header);
+    std::string tail(headerBytes.data(), headerBytes.size());
+    tail.append(payload.data(), 200 - tail.size());
+    {
+        std::ofstream out(log, std::ios::binary | std::ios::app);
+        out.write(tail.data(), tail.size());
+    }
+    const std::string before = ReadAll(log);
+    auto reopened = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(reopened != nullptr);
+    if (!reopened) return;
+    std::string loadedIdentity;
+    std::vector<std::string> loaded;
+    CHECK(reopened->Load("tail-good", loadedIdentity, loaded, error));
+    CHECK(loaded.size() == 1 && loaded[0] == object.bytes);
+    uint64_t sequence = 0;
+    CHECK(!reopened->CommitCheckpoint("tail-new", identity, {object},
+                                      "{\"state\":\"" + DiskPrefixCache::Digest("tail-new-state") + "\"}",
+                                      &sequence, error));
+    CHECK(error == "v4_control_uncommitted_tail");
+    CHECK(ReadAll(log) == before);
+    CHECK(reopened->RebuildIndex(error));
+    CHECK(ReadAll(log) == before);
+    reopened.reset();
+    reopened = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(reopened != nullptr);
+    if (!reopened) return;
+    CHECK(!reopened->CommitCheckpoint("tail-new-again", identity, {object},
+                                      "{\"state\":\"" + DiskPrefixCache::Digest("tail-new-state") + "\"}",
+                                      &sequence, error));
+    CHECK(error == "v4_control_uncommitted_tail");
+    CHECK(ReadAll(log) == before);
 }
 
 // §17.1（P2 收口，2026-09-30）：自检必须能抓到"root 清单漏登记状态引用的对象"。
@@ -1605,6 +1858,20 @@ int main() {
         std::cout << (failures ? "FAILED\n" : "PASS failpoints-only\n");
         return failures ? 1 : 0;
     }
+    if (std::getenv("FASTLLM_TEST_ONLY_CLOSEOUT")) {
+        metadataFailureDoesNotPublishRoot(tmp / "metadata-failure");
+        uncommittedTailBlocksAppend(tmp / "tail-block");
+        v4FailpointsRecoverWithoutPhantoms(tmp / "closeout-failpoints");
+        std::cout << (failures ? "FAILED closeout\n" : "PASS closeout\n");
+        return failures ? 1 : 0;
+    }
+    if (std::getenv("FASTLLM_TEST_ONLY_SHARED")) {   // 记账修复 + 同根合并保管员
+        liveBytesSurvivesRebuildAndCompact(tmp / "livebytes-only");
+        sameRootSharesOneStore(tmp / "shared-root-only");
+        cacheNamespacesShareOneStore(tmp / "ns-shared-only");
+        std::cout << (failures ? "FAILED shared\n" : "PASS shared\n");
+        return failures ? 1 : 0;
+    }
     std::cout << "v4 store test root: " << tmp << "\n";
     try {
         writeReadRecover(tmp / "basic");
@@ -1616,6 +1883,9 @@ int main() {
         batchingAndFifo(tmp / "batch-fifo");
         catalogActorSerializes(tmp / "actor");
         crossProcessAppendLease(tmp / "root-lease");
+        liveBytesSurvivesRebuildAndCompact(tmp / "livebytes");
+        sameRootSharesOneStore(tmp / "shared-root");
+        cacheNamespacesShareOneStore(tmp / "ns-shared");
         journalTimingCounters(tmp / "journal-timing");
         profileDiagnostics(tmp / "profile");
         strictVerifyOffStillSafe(tmp / "strict-verify");
@@ -1632,6 +1902,8 @@ int main() {
         writeRestartReadBackExact(tmp / "readback-exact");
         oddSizedObjectsStayReadable(tmp / "odd-objects");
         referenceOnlyObjectsAppearInListing(tmp / "ref-list");
+        metadataFailureDoesNotPublishRoot(tmp / "metadata-failure");
+        uncommittedTailBlocksAppend(tmp / "uncommitted-tail-block");
         v4FailpointsRecoverWithoutPhantoms(tmp / "failpoints");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
