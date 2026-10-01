@@ -2860,41 +2860,32 @@ struct DiskPrefixV4Store::Impl {
         }
         return false;
     }
-    // 一条记录装多个对象；上层在写 PREPARE 之前必须调用 FlushObjects，
-    // 保证"数据先落盘、控制记录后落盘"的顺序（方案 §10.3）。
-    bool FlushObjects(std::string &error) {
-        if (pendingObjects.empty()) return true;
+    // v4 单条记录载荷硬上限（与格式层同一常量，避免两处口径漂移）；留 1 MiB 余量。
+    static constexpr uint64_t kBatchPayloadBudget =
+        fastllm::prefix_v4::kMaxPackedPayloadBytes - (1ull << 20);
+
+    // 保守上界：对象表按 72 B/条（与 v4 编码器逐条开销一致），对象之间 8 B 对齐补位，末尾再留 16 B。
+    static uint64_t ProjectedBatchPayload(uint64_t bytes, size_t count) {
+        return bytes + 72ull * (count + 1) + 8ull * (count + 1) + 16ull;
+    }
+
+    // 把 batch[begin, begin+count) 对应的对象写成**一条** OBJECT_BATCH 记录，并登记 catalog。
+    // 只在对象**之间**补位、末尾不补：格式层编码器 EncodeObjectBatchPayload 就是这个口径
+    // （声明 region = 载荷长度且末尾不补），读者 DecodeObjectBatchPayload 严格要求
+    // "表尾 + 声明 region == 载荷长度"（disk_prefix_format_v4.cpp 的 v4_batch_payload_size）。
+    bool FlushObjectGroup(std::vector<PendingObject> &batch, size_t begin, size_t count,
+                          const std::vector<ObjectEntry> &entries, uint64_t regionBytes,
+                          std::string &error) {
         const uint64_t assembleStart = NowNs();
-        // §② 一次装配：先按对齐规则算出偏移与表，再直接把对象字节写进记录缓冲区，
-        // 不再"先拼一份 payload、再拼一份 record"地拷两遍（原 assemble 40ms 就是第二遍）。
-        std::vector<ObjectEntry> entries;
-        entries.reserve(pendingObjects.size());
-        uint64_t regionBytes = 0;
-        for (const auto &item : pendingObjects) {
-            while (regionBytes % 8 != 0) ++regionBytes;
-            ObjectEntry entry;
-            entry.kind = item.kind;
-            entry.bytes = item.bytes.size();
-            entry.offset = regionBytes;
-            entry.hash = item.hash;
-            entries.push_back(std::move(entry));
-            regionBytes += item.bytes.size();
-        }
         const auto packStart = std::chrono::steady_clock::now();
         const std::vector<char> table = EncodeObjectTable(entries, regionBytes);
         std::string record;
         record.reserve(table.size() + size_t(regionBytes) + 8);
         record.assign(table.begin(), table.end());
         while (record.size() % 8 != 0) record.push_back('\0');
-        // 只在对象**之间**补位：末尾不补。格式层的编码器 EncodeObjectBatchPayload 就是这个口径
-        // （声明 region = 载荷长度且末尾不补），而读者 DecodeObjectBatchPayload 严格要求
-        // "表尾 + 声明 region == 载荷长度"（disk_prefix_format_v4.cpp:508 的 v4_batch_payload_size）。
-        // 旧代码连最后一个对象之后也补位 → 声明比实际少 1–7 字节 → 该批次的对象读不出来
-        // （2026-09-30 故障注入发现；记录级整条对齐由记录框架 AppendRecordToFile 负责，
-        //  physicalBytes = AlignUp(header + payload)，所以这里不补不会破坏对齐）。
-        for (size_t i = 0; i < pendingObjects.size(); ++i) {
-            record += pendingObjects[i].bytes;
-            if (i + 1 < pendingObjects.size()) {
+        for (size_t i = 0; i < count; ++i) {
+            record += batch[begin + i].bytes;
+            if (i + 1 < count) {
                 while (record.size() % 8 != 0) record.push_back('\0');
             }
         }
@@ -2923,8 +2914,53 @@ struct DiskPrefixV4Store::Impl {
             catalogNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - catalogStart).count());
         }
-        pendingObjects.clear();
+        return true;
+    }
+
+    // 一条记录装多个对象；上层在写 PREPARE 之前必须调用 FlushObjects，
+    // 保证"数据先落盘、控制记录后落盘"的顺序（方案 §10.3）。
+    //
+    // R1/R2 修复（2026-10-02，见 evidence/machine-accept-20261001/FIX-PLAN-long-context.md）：
+    //   · 旧实现把全部待写对象塞进**一条**记录，载荷超 16 MiB 上限时 AppendRecordToFile 直接失败；
+    //     失败分支只回退 sequence、**不清 pendingObjects/pendingBytes** ⇒ 脏批次被之后每次提交
+    //     反复带上、越滚越大，整个 store 从此再也写不进任何东西（真机实测：第 77 笔 durable 之后
+    //     live_checkpoints 恒 77、journal calls=0，长上下文因此一条也没落盘）。
+    //   · 现在按载荷上限**分批写成多条 OBJECT_BATCH 记录**（格式本就允许一个检查点有多条批次记录，
+    //     每条记录各自登记自己的对象偏移），任何一批都不会超上限；
+    //   · 且无论成败都先把本批从 pending 里 swap 出来，**不再留脏批次**。真正的 IO 失败
+    //     （EIO/ENOSPC 等）仍如实返回 false，由调用方中止该检查点（fail-closed）。
+    bool FlushObjects(std::string &error) {
+        if (pendingObjects.empty()) return true;
+        std::vector<PendingObject> batch;
+        batch.swap(pendingObjects);
         pendingBytes = 0;
+        size_t index = 0;
+        while (index < batch.size()) {
+            std::vector<ObjectEntry> entries;
+            entries.reserve(batch.size() - index);
+            uint64_t regionBytes = 0;
+            size_t count = 0;
+            while (index + count < batch.size()) {
+                const PendingObject &item = batch[index + count];
+                const uint64_t padded = regionBytes + ((regionBytes % 8 != 0) ? (8 - regionBytes % 8) : 0);
+                const uint64_t nextRegion = padded + item.bytes.size();
+                if (count > 0 && ProjectedBatchPayload(nextRegion, count + 1) > kBatchPayloadBudget) break;
+                ObjectEntry entry;
+                entry.kind = item.kind;
+                entry.bytes = item.bytes.size();
+                entry.offset = padded;
+                entry.hash = item.hash;
+                entries.push_back(std::move(entry));
+                regionBytes = nextRegion;
+                ++count;
+            }
+            if (count == 0) {
+                error = "v4_object_exceeds_record_payload_limit";
+                return false;
+            }
+            if (!FlushObjectGroup(batch, index, count, entries, regionBytes, error)) return false;
+            index += count;
+        }
         return true;
     }
     // §③：字节移交（move）而不是复制 —— 对象字节在本进程内已经不被使用。
@@ -2940,6 +2976,12 @@ struct DiskPrefixV4Store::Impl {
         pendingScanNs += NowNs() - scanStart;
         if (pending) return true;
         const uint64_t stageStart = NowNs();
+        // R2：放进去之前先算载荷——放进去就超上限的话，先把已攒的批次写掉，绝不攒出写不下的批次。
+        if (!pendingObjects.empty() &&
+            ProjectedBatchPayload(pendingBytes + bytes.size() + 8, pendingObjects.size() + 1)
+                > kBatchPayloadBudget) {
+            if (!FlushObjects(error)) { stageNs += NowNs() - stageStart; return false; }
+        }
         pendingBytes += bytes.size();
         pendingObjects.push_back({hash, kind, std::move(bytes)});
         stageNs += NowNs() - stageStart;
@@ -2958,6 +3000,12 @@ struct DiskPrefixV4Store::Impl {
         pendingScanNs += NowNs() - scanStart;
         if (pending) return true;
         const uint64_t stageStart = NowNs();
+        // R2：同上，先算载荷再决定放不放。
+        if (!pendingObjects.empty() &&
+            ProjectedBatchPayload(pendingBytes + bytes.size() + 8, pendingObjects.size() + 1)
+                > kBatchPayloadBudget) {
+            if (!FlushObjects(error)) { stageNs += NowNs() - stageStart; return false; }
+        }
         pendingObjects.push_back({hash, kind, bytes});
         pendingBytes += bytes.size();
         stageNs += NowNs() - stageStart;
