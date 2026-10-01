@@ -9,7 +9,7 @@
 | 2 | **磁盘 EIO / ENOSPC** | **已覆盖（存储层）** | `evidence/closeout-faults-20260930/syscall-run.log`：ENOSPC/EIO 注入 **74/74 PASS**；另有配额 fail-closed 用例 `quotaReservationFailsClosed` | 未在**产品 `.so`** 上直接注入（当时对象是 `disk_prefix_store_test.dir` 的 .o） |
 | 3 | **撕裂 / 短写（torn record）** | **已覆盖（存储层）** | `closeout-faults-20260930/SUMMARY.md`：短写 96/96 PASS；半截被 ftruncate 截回、已提交数据不连坐、重建成功 | 同上：未在产品 `.so` 上重放 |
 | 4 | **真实掉电** | **不可精确复现；已用 kill -9 近似** | `closeout-p3-20260930/STOP_KILL_REPORT.md`：写入途中 kill -9 → 账本自洽（`live_roots=2`、catalog 一致）、在途 1 笔未误发布、重启恢复到 8192 tokens | **真·断电**（内核页缓存未落盘、文件系统日志回放）无法在本环境模拟；只能声明"未覆盖" |
-| 5 | **多进程争用同一目录** | **部分覆盖** | 同进程双实例：`crossProcessAppendLease`（两 store 并发提交、重建/压缩均 ok）；夹具 `second-instance`（空/预置 root 两情形无缺陷） | **真·两个 OS 进程**同时开同一 root 未测（需要新增一个多进程测试装置） |
+| 5 | **多进程争用同一目录** | **已覆盖（2026-10-01 补上）** | 新增 `twoProcessesShareRoot`：父进程持 store 提交 3 笔 → 经 `/proc/self/exe` 再起一个自身进程（`FASTLLM_TEST_CHILD_APPEND` 指向同一 root）提交 3 笔 → 父进程再提交 1 笔 → 关闭重开断言 7 笔全在、`RebuildIndex` 成功（跨进程序号若重复必失败）。实测 `make_exit=0`、0 错误、全量 `PASS`、FAIL 行 0。另：同进程双实例 `crossProcessAppendLease` 通过 | 无 |
 
 ## 结论
 
