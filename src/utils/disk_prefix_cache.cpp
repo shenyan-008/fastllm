@@ -2463,6 +2463,23 @@ struct DiskPrefixV4Store::Impl {
             return true;
         }
         error = "v4_no_cancellable_pending";
+        // 诊断（2026-10-01）：三次真机复跑都返回"无牺牲者"，但没留下 FIFO 现场，无法判定是
+        // "队列空"还是"全部已过不可逆点"。这里把现场打出来，供下一次真机复跑定位。
+        {
+            size_t total = 0, committingCount = 0, startedCount = 0, cancelledCount = 0;
+            for (const auto &job : pipeline) {
+                if (!job) continue;
+                ++total;
+                if (job->committing) ++committingCount;
+                else if (job->cancelled.load()) ++cancelledCount;
+                else if (job->started) ++startedCount;
+            }
+            std::fprintf(stderr,
+                         "[Prefix SSD] v4 cancel: no victim; fifo=%zu committing=%zu started=%zu "
+                         "cancelled=%zu held_bytes=%llu.\n",
+                         total, committingCount, startedCount, cancelledCount,
+                         (unsigned long long)pipelineHeldBytes);
+        }
         return false;
     }
     // §⑥ 备菜线程主体：**唯一的备菜者**。严格按受理顺序取最早的未开工作业串行执行，
