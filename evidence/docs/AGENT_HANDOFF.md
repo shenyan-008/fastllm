@@ -346,3 +346,34 @@ P3静态待查点（尚未运行定论）：Work在异步受理后coordinator->C
 - **汇报规则**：每次回答必须附带"要我拍板的 / 未完成的"。
 - **常驻授权**：后续没有待拍板项、没有冲突、没有卡住时**一律可以继续推进**。
 - **阶段性 git**：每个工作块结束时提交（中文、按关注点拆分），不 push、不动 master。
+
+---
+
+## 14. "保最新、丢最旧"三轮修复与三次真机验证（2026-10-01 收口）
+
+用户要求"极端过载时必须保最新、允许丢旧"。为落实它，本会话做了**三轮**实现，每轮都做一次性编译验收
+（7 目标、ctest 5/6、B7 PASS、CANCEL PASS），并各做一次真机过载复跑。**结论：当前架构下未达成。**
+
+| 轮 | 改动 | 真机复跑结果 | 库指纹 |
+| --- | --- | --- | --- |
+| 1 | store 层 `CancelOldestPending`（只取消 `!posted`）+ 模型层接线（准入已 Accepted 后取消） | 目标负载 **5**、极端 **112**，**全 `host_budget_no_victim`** | `32af6b12…` |
+| 2 | actor 层协作式取消（`committing` 认领）+ 选择器 `break`→**`continue`** | **逐项相同**（5 / 112，全 no_victim） | `d0ee542a…` |
+| 3 | 修正准入顺序：`budgetPressure = hostBudgetExceeded ‖ CapacityUnavailable` ⇒ **先取消 → 重试 `TryAdmit`**，reason 拆三态 | **逐项相同**（5 / 112，全 no_victim） | `72019c03…` |
+
+**根因（代码实证）**：`TryAdmit` 在预算不足时返回 `Admission::CapacityUnavailable`
+（`disk_prefix_write_coordinator.cpp:85/:110`），而第 1 轮把取消写在"准入已 Accepted 之后"⇒ 预算一满
+取消块根本不执行；第 3 轮修好了这个顺序问题，但真机仍不触发，说明**取消窗口本身≈0**：
+单 actor + FIFO 深度 2 的形态是 `[A 正在提交, B 已 posted 未认领]`，而预算真正告急时那一笔**已进入
+`committing`**（actor 已开始写盘、不可逆），`committing` 之前的窗口只有微秒级。
+
+**可选路线（待用户拍板，不得自行选）**：
+- **甲** 改架构：提高 FIFO 深度 + 让 actor 在写第一条记录前留出**显式可取消检查点**（先把整批记录
+  缓冲建好再统一 append），把窗口从微秒扩到毫秒；代价=动 actor 提交节奏（并发关键路径重构）。
+- **乙** 务实：把"过载时保最新"标为**未达成**，靠**默认预算 2048 MiB**（目标负载实测 0 丢点）避免；
+  丢点保持可见（`host_budget_no_victim`），不伪装成功。
+- **丙** 改准入策略：改为"**最新优先**"的准入队列，从受理侧避免"老的占住预算"，不需要事后取消。
+
+**当前必须如实表述**：目标负载靠默认 2048 达到 0 丢点；**过载时丢的是最新**，原因标注
+`host_budget_no_victim`；**用户要求的"过载时保最新"尚未实现**。相关证据：
+`evidence/stress-overload-20261001/{run-keepnewest.log,run-continue.log,run-retryadmit.log}`、
+`DESIGN-cancel-oldest-pending.md`（§1–§9）、`PATCH-cancel-in-actor.md`（子代理只读取证 356 行）。
