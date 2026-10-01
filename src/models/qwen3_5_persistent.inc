@@ -60,12 +60,22 @@ class Qwen35PersistentCache {
         }();
         return value;
     }
-    // 可恢复检查点的长度间隔：默认 2048，可用 FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL 覆盖
+    // 可恢复检查点的长度间隔：**默认 256**（2026-10-02 对齐业界成熟值），可用
+    // FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL 覆盖。
+    // 依据（联网调研，见 evidence/machine-accept-20261001/FIX-PLAN-long-context.md 第 4 节）：
+    //   vLLM 16 token/块、TensorRT-LLM 32 token/块、SGLang HiCache page 建议 64、
+    //   LMCache 256 token/chunk（一个 chunk 一个文件）、Mooncake 512 token/块。
+    // 我方状态约 3.3–3.6 KB/token ⇒ 256 token 一条 ≈ 0.9 MB：
+    //   · 远低于单条记录 16 MiB 上限（不再触发 v4_record_payload_bounds）；
+    //   · 单次钉住 ≈ 0.9 MB，远低于单设备钉住预算；
+    //   · 恢复粒度从 2048 降到 256，一个检查点损坏只损失 256 token。
+    // 代价（必须实测）：检查点数量 ×8 ⇒ PREPARE/COMMIT/元数据与 fsync 次数 ×8，
+    // 吞吐与延迟门限（μ ≤ λ/1.2）需重新测量；若代价不可接受则退回 512/1024。
     static int CheckpointInterval() {
         static const int value = [] {
             const char *text = std::getenv("FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL");
             const int parsed = text != nullptr ? std::atoi(text) : 0;
-            return parsed > 0 ? parsed : 2048;
+            return parsed > 0 ? parsed : 256;
         }();
         return value;
     }
@@ -84,6 +94,12 @@ class Qwen35PersistentCache {
         std::unique_ptr<DiskPrefixCache::ReadSession> inherited;
         Json::array kv;
         int issued = 0;
+        // R4 彻底版（2026-10-02）：把"状态属于哪一次请求"显式记下来。
+        // 上一次修复用的是启发式（issued > length 才重建），残余局限是"新请求首个检查点边界
+        // 大于旧 issued 时仍会误用旧状态、把开头几个检查点跳过"。现在用请求的 prompt 长度
+        // （ctx->inputTokens）作为请求身份：不同请求 ⇒ 长度不同 ⇒ 必重建；同一请求重复出现
+        // （长度相同）则继续沿用，符合预期。
+        int requestTokens = -1;
         uint64_t reservation = 0;
         std::atomic<bool> failed{false};
         std::string identity, family, provenance;
@@ -1105,6 +1121,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
           auto created = std::make_shared<ExportState>();
           created->identity = identity; created->family = family;
           created->provenance = ctx->prefixCacheProvenance;
+          created->requestTokens = ctx->inputTokens;   // R4 彻底版：绑定请求身份
           auto source = provenanceSources.find(created->provenance);
           if (source != provenanceSources.end()) created->source = source->second;
           uint64_t kvBytes = 0;
@@ -1121,7 +1138,9 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
       // 本次要导出的长度，说明状态属于更早的请求，重建。
       // **残余局限（如实）**：若新请求的首个检查点边界大于旧 issued，旧状态仍会被沿用、前段检查点
       // 仍可能被跳过；彻底修法需要给请求绑定显式身份，另行安排。
-      if (!slot || slot->issued > length) slot = makeSlot();
+      // R4 彻底版（2026-10-02）：请求身份变了（prompt 长度不同）就重建状态；
+      // 保留 issued > length 的启发式作为兜底（同长度但内容不同的极端情形）。
+      if (!slot || slot->requestTokens != ctx->inputTokens || slot->issued > length) slot = makeSlot();
       state = slot; }
     if (state->failed) return;
     if (state->issued == 0 && ctx->cacheLen > 0) {
@@ -1409,8 +1428,22 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                 const uint64_t sequence = d2Submitted++;
                 d2Chunks.push_back(std::move(chunk));
                 const auto submitStart = exNow();
-                Check(d2Stream->Submit({d2RequestId, sequence}, uint64_t(rank.first), bytes),
-                      "ssd_d2_submit");
+                // 修复 `ssd_d2_submit`（2026-10-02，见 evidence/machine-accept-20261001/FIX-PLAN-long-context.md）：
+                // D2 暂存预算是"拒绝而不是排队"的有意契约（协调器侧有契约测试断言超预算必须返回 false），
+                // 但本层以前用 Check() 把一次拒绝当成致命错误 ⇒ 整个检查点被整笔丢弃（无重试、无降级）。
+                // 而本提交循环在提交阶段**从不 PumpCopy**，暂存字节只在取回段才下降，于是
+                // "本作业分块和 + 残留 > 64 MiB"时必然被拒（真机 r1–r5 每轮 2–3 次、占 1–2%）。
+                // 现在：被拒就先推进流水线（PumpCopy 完成 D2H+哈希并释放暂存）再重试本块；
+                // 只有在完全无法推进（事件不完成、Pending 归零）时才真失败。契约层语义不变。
+                bool d2SubmittedOk = d2Stream->Submit({d2RequestId, sequence}, uint64_t(rank.first), bytes);
+                for (int retry = 0; !d2SubmittedOk && retry < 4096; ++retry) {
+                    d2Stream->PumpCopy();
+                    d2SubmittedOk = d2Stream->Submit({d2RequestId, sequence}, uint64_t(rank.first), bytes);
+                    if (d2SubmittedOk) break;
+                    if (d2Stream->Pending() == 0) break;   // 无法推进：立刻失败，不空转
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                Check(d2SubmittedOk, "ssd_d2_submit");
                 d2SubmitMs += exMs(submitStart, exNow());
             }
         }
