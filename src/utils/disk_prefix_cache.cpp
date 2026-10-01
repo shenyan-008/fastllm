@@ -2186,13 +2186,15 @@ struct DiskPrefixV4Store::Impl {
         uint64_t acceptNs = 0;
         bool started = false;                     // 备菜线程已开工
         uint64_t heldBytes = 0;                   // P3-B：受理时算出的在途字节上界（释放时精确扣减）
-        // §保最新（2026-10-01）：posted=已交给 actor 持久化（此后不可取消）；cancelled=已被取消
-        // （协作式：备菜线程在投盘前必须检查）；bytesReleased=额度已归还，防止重复扣减。
+        // §保最新（2026-10-01）：状态位与**取消边界**必须分清——
+        //   posted   = 已交给 actor（仅表示交接完成；**不是**不可取消边界）；
+        //   committing = actor 已开始写盘（由 actor 在写第一条记录之前、在同一把
+        //                pipelineMutex 下认领）⇒ **这才是不可取消的边界**；
+        //   cancelled  = 已被取消（协作式：备菜线程投盘前、actor 写盘前都必须检查）；
+        //   bytesReleased = 额度已归还（取消 / ReapPending / 背压出队三处共用守卫，防重复扣减）。
         bool posted = false;
         std::atomic<bool> cancelled{false};
         bool bytesReleased = false;
-        // §保最新：committing=actor 已开始写盘（此后再取消就会回滚已写数据），由 actor 在
-        // 写第一条记录之前、在同一把 pipelineMutex 下认领；与 cancelled 互斥。
         bool committing = false;
     };
     std::deque<std::shared_ptr<PrepJob>> pipeline;   // 受理顺序，唯一的 FIFO
