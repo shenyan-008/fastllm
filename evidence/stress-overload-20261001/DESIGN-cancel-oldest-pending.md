@@ -136,3 +136,35 @@ if (hostBudgetExceeded && !closed && !stopping && admission == Accepted) {
   `v4_cancelled_oldest`（读侧可见）；
 - 与"posted"共用同一把锁/同一状态机，保证"要么取消、要么提交"，不存在已取消却落盘的中间态；
 - 复跑同一三档，断言：丢点全部变成 `cancelled_oldest`，且**最新检查点必被持久化**。
+
+---
+
+## 8. `continue` 修复后真机仍无效 ⇒ 真正根因已定位（2026-10-01）
+
+**决定性复跑（库 `d0ee542a…`，`run-continue.log`）**：三档丢点仍是 **5 / 20 / 112，全部
+`host_budget_no_victim`**，durable 笔数 17 / 68 / 8 —— 与修复前**逐项相同**。
+
+**根因（代码实证，不是猜测）**：模型层的调用条件写错了顺序。
+
+- `qwen3_5_persistent.inc:1119-1126`：先 `admission = coordinator->TryAdmit(...)`；
+- `src/utils/disk_prefix_write_coordinator.cpp:85 / :110`：**预算不足时 `TryAdmit` 返回
+  `Admission::CapacityUnavailable`**（不是 Accepted）；
+- 我加的取消块条件是 `hostBudgetExceeded && ... && admission == Admission::Accepted`
+  （`qwen3_5_persistent.inc:1136-1138`）⇒ **预算一满，admission 就不是 Accepted，取消块根本不执行**；
+- 随后 reason 三元表达式仍打印 `host_budget_no_victim`（因为 `cancelledOldest==false`），
+  于是看起来像"找过牺牲者但没找到"，**实际是"压根没去找"**。
+
+**正确改法（下一轮一次性实现）**：把"先取消、再重试准入"做成显式两步，而不是在准入成功后才取消：
+
+1. 计算 `hostBudgetExceeded`（模型侧账本）；
+2. 若 `hostBudgetExceeded || admission == CapacityUnavailable` ⇒ 调
+   `store->CancelOldestPending(&freed, err)`；
+3. **只要腾出了字节，就重新跑一次 `coordinator->TryAdmit(...)`**；
+4. 重试仍不 Accepted ⇒ 丢最新，reason 区分三态：
+   `cancelled_then_still_full`（腾了但还不够）/ `host_budget_no_victim`（确实没有可取消的）/
+   `host_budget`（其他）。
+5. 被取消的那一笔如果之前已经拿到票（`job.admitted`），必须 `Complete(Cancelled)` 归还额度。
+
+**验收断言（真机）**：低预算档的丢点原因必须出现 `cancelled_then_still_full` 或
+`host_budget_no_victim`（不再三者混为 `host_budget_no_victim`），且**最新检查点必须被持久化**；
+CPU 侧补一条"TryAdmit 返回 CapacityUnavailable 时会先取消再重试准入"的用例。
