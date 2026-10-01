@@ -2043,7 +2043,72 @@ static void cancelOldestPendingFreesBudget(const fs::path &root) {
     }
 }
 
+
+// 2026-10-01 第二批收尾：**真·两个 OS 进程**争用同一 root（此前只有同进程双实例）。
+// 父进程持有 store 并提交 3 笔；通过 /proc/self/exe 再起一个自身进程（环境变量 FASTLLM_TEST_CHILD_APPEND
+// 指定同一 root）提交另外 3 笔；父进程再提交 1 笔；最后关闭重开，断言 7 笔全在、RebuildIndex 成功
+// （序号若重复会失败），证明 flock 与序号协调在跨进程下成立。
+static void twoProcessesShareRoot(const fs::path &root) {
+    std::string error;
+    const std::string identity = DiskPrefixCache::Digest("mp-identity");
+    auto parent = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(parent != nullptr);
+    if (!parent) { std::cerr << "mp parent open: " << error << "\n"; return; }
+    for (int i = 0; i < 3; ++i) {
+        const auto object = MakeObject(std::string(size_t(2048 + i), char('p' + i)), 1);
+        CHECK(parent->Commit("mp-parent-" + std::to_string(i), identity, {object}, nullptr, error));
+    }
+    char exe[4096];
+    const ssize_t pathLength = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    CHECK(pathLength > 0);
+    if (pathLength > 0) {
+        exe[pathLength] = '\0';
+        const std::string command = std::string("FASTLLM_TEST_CHILD_APPEND='") + root.string() +
+                                    "' '" + exe + "' >/dev/null 2>&1";
+        CHECK(std::system(command.c_str()) == 0);
+    }
+    {
+        const auto object = MakeObject(std::string(2048, 'z'), 1);
+        CHECK(parent->Commit("mp-parent-last", identity, {object}, nullptr, error));
+    }
+    CHECK(parent->LiveCheckpoints() == 7);
+    parent.reset();
+    auto reopened = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(reopened != nullptr);
+    if (reopened) {
+        CHECK(reopened->LiveCheckpoints() == 7);
+        for (int i = 0; i < 3; ++i) {
+            std::string loadedIdentity;
+            std::vector<std::string> loaded;
+            error.clear();
+            CHECK(reopened->Load("mp-child-" + std::to_string(i), loadedIdentity, loaded, error));
+        }
+        error.clear();
+        CHECK(reopened->RebuildIndex(error));      // 跨进程序号若重复 → 这里会失败
+        CHECK(reopened->LiveCheckpoints() == 7);
+    }
+}
+
+
 int main() {
+    // 子进程模式（由 twoProcessesShareRoot 经 /proc/self/exe 再次执行本二进制触发）：
+    // 打开环境变量指定的同一 root 并提交 3 笔；父进程负责全部断言。
+    if (const char *childDir = std::getenv("FASTLLM_TEST_CHILD_APPEND")) {
+        std::string childError;
+        const std::string childIdentity = DiskPrefixCache::Digest("mp-identity");
+        auto childStore = DiskPrefixV4Store::Open(childDir, 1ull << 30, childError);
+        if (!childStore) { std::cerr << "mp child open: " << childError << "\n"; return 2; }
+        for (int i = 0; i < 3; ++i) {
+            const auto object = MakeObject(std::string(size_t(2048 + i), char('c' + i)), 1);
+            if (!childStore->Commit("mp-child-" + std::to_string(i), childIdentity, {object},
+                                    nullptr, childError)) {
+                std::cerr << "mp child commit: " << childError << "\n";
+                return 3;
+            }
+        }
+        std::cout << "PASS child\n";
+        return 0;
+    }
     const fs::path tmp = TempRoot();
     if (std::getenv("FASTLLM_TEST_ONLY_CHUNKDEDUP")) {
         secondCheckpointSharesFirstChunk(tmp / "chunkdedup-only");
@@ -2123,6 +2188,7 @@ int main() {
         referenceOnlyObjectsAppearInListing(tmp / "ref-list");
         metadataFailureDoesNotPublishRoot(tmp / "metadata-failure");
         uncommittedTailBlocksAppend(tmp / "uncommitted-tail-block");
+        twoProcessesShareRoot(tmp / "mp-share-root");
         v4FailpointsRecoverWithoutPhantoms(tmp / "failpoints");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
