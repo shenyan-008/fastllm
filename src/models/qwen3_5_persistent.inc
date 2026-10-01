@@ -19,14 +19,44 @@ static inline bool SsdColorEnabled() {
 class Qwen35PersistentCache {
     using Json = json11::Json;
     using Clock = std::chrono::steady_clock;
-    // 主机侧内存预算：默认 2048 MiB，可用 FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB 覆盖。
-    // 2026-10-01 实测（目标负载 interval=2048、C=1）：512 MiB 会丢 5 个检查点——丢的正是
-    // **最新 5 个**（缓存前缀停在 20480 而非 30720）；2048 MiB 同一负载丢 0。故默认改为 2048。
+    // 可用主机内存（/proc/meminfo 的 MemAvailable）；读不到返回 0（调用方必须保守处理）。
+    // 用 C stdio 而不是 <fstream>：本文件在**类体内部**被包含，不能在这里引入新的标准头。
+    static size_t HostAvailableBytes() {
+        FILE *file = std::fopen("/proc/meminfo", "r");
+        if (file == nullptr) return 0;
+        char line[256];
+        uint64_t availableKb = 0;
+        while (std::fgets(line, sizeof(line), file) != nullptr) {
+            if (std::strncmp(line, "MemAvailable:", 13) == 0) {
+                availableKb = std::strtoull(line + 13, nullptr, 10);
+                break;
+            }
+        }
+        std::fclose(file);
+        return size_t(availableKb) << 10;   // kB -> B
+    }
+    // 主机侧内存预算（2026-10-01 用户裁定：不够就往上顶，只要内存还够）。
+    //   显式设置 FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB ⇒ **精确使用该值、不扩张**（这样才能故意压小额度过载测试）。
+    //   未设置 ⇒ 启动时按"可用内存 − 安全余量"取值，夹在 [2048 MiB, 上限] 之间；上限默认 8192 MiB，
+    //            可用 FASTLLM_PREFIX_CACHE_HOST_LIMIT_MAX_MB 覆盖。
+    // 为什么在**启动时**取而不是每次准入动态改：协调器的额度是创建时一次性建立的，运行中改它要动
+    // 并发关键路径（票在飞），风险高；启动时取值即可拿到"内存够就多给"的全部收益。
+    // 为什么必须有硬上限与安全余量：无上限会让整个服务被系统 OOM 杀掉——那比丢一段缓存严重得多。
     static size_t HostLimit() {
         static const size_t value = [] {
             const char *text = std::getenv("FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB");
-            const int mb = text != nullptr ? std::atoi(text) : 0;
-            return size_t(mb > 0 ? mb : 2048) << 20;
+            const int configuredMb = text != nullptr ? std::atoi(text) : 0;
+            if (configuredMb > 0) return size_t(configuredMb) << 20;   // 显式指定：精确使用
+            const size_t floorBytes = size_t(2048) << 20;
+            const char *maxText = std::getenv("FASTLLM_PREFIX_CACHE_HOST_LIMIT_MAX_MB");
+            const int maxMb = maxText != nullptr ? std::atoi(maxText) : 0;
+            const size_t maxBytes = size_t(maxMb > 0 ? maxMb : 8192) << 20;
+            const size_t reserveBytes = size_t(4096) << 20;           // 留 4 GiB 给模型/系统/其他人
+            const size_t available = HostAvailableBytes();
+            if (available == 0) return floorBytes;                    // 读不到 ⇒ 保守用下限
+            const size_t usable = available > reserveBytes ? available - reserveBytes : 0;
+            const size_t effective = usable < floorBytes ? floorBytes : usable;
+            return effective < maxBytes ? effective : maxBytes;
         }();
         return value;
     }
