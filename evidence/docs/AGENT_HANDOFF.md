@@ -1,99 +1,201 @@
-# AGENT_HANDOFF（2026-09-30 版）· SSD 持久前缀缓存写核心重写
+# AGENT_HANDOFF：SSD写核心收尾（2026-09-30最新状态）
 
-> 交接时间：**2026-09-30 18:5x**｜工作树 **`/mnt/nvme/LLM/0925/fastllm-ssd-rewrite`**｜分支 **`feat/ssd-write-core-v4`**｜
-> 上一提交 **`5e81c371`**（base `a9020bef`）｜**master 未动**｜
-> 库 **当前 `9fc4477a8fa1a0a60ba65e28dd4e94fbe4b6847c8b9c53fe83f863d50b3c8235`**（18:30 构建 = 备菜流水线 + 三修复 + SELFCHECK 清单校验）；
-> **⚠️ 写路径 A/B 实测的那个候选是 `aad44cf04f64008cc586240e83cb3de22a681b962445fef6948b367b0cc862e3`（18:14，不含 SELFCHECK）**——按计划"改过产品后旧矩阵不得继承"，冻结前必须在同一库上重跑对照。
-> 本次已把工作树改动**本地提交**（C1 产品 / C2 测试与构建 / C3 证据与文档副本，见 `git log --oneline -5`；不 push、不动 master）
-> 本文件为**工作记录**（项目根 `/mnt/nvme/LLM/0925` 不是 git 仓库）；受版本控制的副本在 `fastllm-ssd-rewrite/evidence/docs/`。
+本文件和项目根 AGENT_HANDOFF.md、evidence/docs/AGENT_HANDOFF.md 是同一份当前交接。事实核对时间为2026-09-30 21:40后；具体指纹见 CURRENT_MANIFEST.json，文档落盘检查见 DOCUMENT_VALIDATION.json。
 
-## A. 一分钟状态
+## 1. 接手对象和授权
 
-- **方案**：`/mnt/nvme/LLM/0925/fastllm/SSD_CACHE_REWRITE_PLAN.md`（§16 P0–P6 是唯一进度标尺；§17.1 CPU/故障、§17.2 七行矩阵、§17.3 硬门槛；§23 提速设计三条）。**方案不是实施授权**：非只读操作必须用户当条消息说"**批准**"。
-- **目标（计划 §0/§17.3）**：目标负载 **0 丢点**、Capture/请求路径不等后台、interval2048 单检查点 **≤1.72 s**、可持续 **μ ≤ λ/1.2 ≈1140 ms** 且尾部 max 不超线、真 interval4096 **≥149 MB/s**、旧 v3 兼容与完整恢复。250K 只在全部前置通过且用户批准后跑一次。
-- **写盘提速：计划内三项全部完成（§23）**，实测（同机、同配置、串行、无 CPU 采样）：
-  | 候选 | 写路径 total 中位 | P95 | max |
-  |---|---|---|---|
-  | 修复前 `44e04ed8` | 766.4 ms | 1073.2 | 1116.7 |
-  | 清单修复后 `2486388a` | 844.9 ms | 1128.4 | 1159.0 |
-  | **备菜流水线 + 三修复 `aad44cf0`** | **533.0 ms** | **565.5** | **594.2** |
-  提交段 **314.4 → 13.6 ms**；后台 `prep_exec`≈236.6 ms/检查点、`prep_max_depth`=2、`actor_exec`≈319 ms/检查点 ⇒ 消费 ≈319 ms vs 生产节拍 ≈1380 ms（**3.6× 余量**）；3 轮 **`write_skipped` 全空（0 丢点）**、审计 3/3 通过。
-  **口径纪律**：端到端请求耗时几乎未变（32K 20.50–20.52 s vs 修前 20.61–20.69 s），−36.9% 是**写路径**降幅，**不得说成"请求快 37%"**。
-- **正确性**：P0"只命中 2048"已修并真机验证（命中 **14336 / 30720**，`lookup failed=0`、`SELFCHECK 22/22`）。
-- **仍未完成**：P4 候选冻结、§17.2 七行矩阵、P6 交付；真 interval4096 未在当前候选上测；模型层 `HOST_LIMIT_MB` 准入无 CPU 单测；短写工具新挖出的 (a)(b) 两个产品问题未处置。
+- 项目根：/mnt/nvme/LLM/0925。
+- 工作树：/mnt/nvme/LLM/0925/fastllm-ssd-rewrite。
+- 分支：feat/ssd-write-core-v4。
+- HEAD：e054c9535a8dec08c92fa03d3bcd6e71860bf847。
+- base：a9020bef95f48d4acaabe08951d688e98afcbc87。
+- master仍为9cc7d06953dbe8ba9a2438e3cceb3c5897253d47，未修改；本轮未提交、未push。
+- 用户本轮批准：批准全部交接文档落盘。该批准只覆盖文档收口，不代表新窗口实施批准。此前用户批准过实施计划，但交接材料本身不代替新窗口执行授权。
+- 只读免批准，其余依用户批准规则执行；危险覆盖/删除单列影响范围。已批准范围内普通步骤连续完成。
 
-## B. 已完成（有证据）
+## 2. 当前代码和库
 
-- **P0**：隔离 worktree / 基线快照 / 回退清单。
-- **P1（缺口已关）**：
-  - 9 个 **v4 记录级 failpoint 调用点**（`v4_data_write_before`/`v4_data_synced`/`v4_prepare_before`/`v4_prepare_after`/`v4_commit_before`/`v4_commit_after`/`v4_sqlite_commit_before`/`v4_sqlite_commit_after`/`v4_ack_before`；只在定义 `FASTLLM_DISK_PREFIX_CACHE_TESTING` 的测试构建生效）+ 用例 `v4FailpointsRecoverWithoutPhantoms`（`FASTLLM_TEST_ONLY_FAILPOINTS=1`）。
-  - **系统调用级注入 68/68 判据通过**（`evidence/p1-failpoints-20260930/p1-syscall-failpoints.sh`）。
-  - **短写/半截记录**：新注入器 `shortwrite-inject.c`/`libinject-shortwrite.so` + `shortwrite-scenarios.sh`（9 场景 95 判据，脚本级 0 失败），**修复①实测生效**（截回写前长度、无残尾、`RebuildIndex ok=1`、无 `CorruptControl`、序号严格递增）。
-  - **HostLimit 贴下限/无死锁**：新用例 `test/basic/test_disk_prefix_hostlimit.cpp`（4 例 + 看门狗）→ `PASS`；`prep_max_depth=2`、淘汰**可见地**报 `v4_root_missing`、预算贴下限仍有完成窗口、硬拒绝必报 `v4_quota_exceeded`、背压把队首失败点名带出。
-- **P2**：格式/tree/catalog actor/恢复/quota-FIFO/v3 只读 facade；独立审计补上"**状态引用 ⊆ root 清单**"（`测试/ssd_audit_cache_v4.py` + 反例构造器 `ssd_make_missing_manifest_case.py`；历史坏缓存 `lookup-diag` 判 FAIL `missing_refs=8064`，修复前 20/22 root 不完整）；**SELFCHECK 也补上同一检查**（`SelfCheckManifest()` 可被反例断言：正例 `missing=0`、反例 `missing=1` 并指名）。
-- **P3**：模型 adapter、`TryAdmit`、D2H+hash、**备菜流水线**（状态 Json + 暂存分块交后台，唯一 prep 线程 + FIFO 深度 2，预检/序列化/摘要/描述符/装配/清单登记全在后台，投递给唯一写盘 actor）。
-- **三个恢复缺陷已修并验证**：①同步失败→序号复用→整份日志不可重建（失败即 `ftruncate` 截回写前长度）；②Compact rename 后目录 fsync 失败→跳过重建（改为可见告警但**重建照跑**）；③COMMIT 已同步但 SQLite 未提交→重开不自查（新增 `meta['log_bytes']` 投影水位 + 6 处日志追加点统一 `RefreshLogWatermark()`，`Open` 水位不符即自动重建、失败 fail-closed）。
-- **回归**：`ctest -R disk_prefix` = **5/6 通过**；唯一失败 `disk_prefix_cache` 的 `packedReadReuse` 已逐字核实为**基线既有失败**（断言与 `EXPERIENCE.md:124` 一致，base `a9020bef` 即失败）。
+当前库SHA256：77a4b2987e756309320c3bfc9c06a8d22a4346a0e1a352318b73db097136edc9。
+路径：build-rewrite/tools/ftllm/libfastllm_tools.so。
 
-## C. 未完成 / 待处置
+本轮仍未提交的实现文件：
 
-1. **P4 候选冻结**（旧 `p0-snapshot-20260928/p4-freeze-manifest.txt` 记 `4cd7688b` 已失效）：改动收敛后重做，产出 head/base/库 sha/`git ls-files` 逐文件 sha。
-2. **§17.2 七行矩阵**（约 15%）：文本 16K/32K 已干净 3 轮；**真 interval4096 未在当前候选测**（历史两次用的是旧库 `23e170364679`）；多模态首/中/尾从未跑通；v3+strict、三路同/异前缀行的候选版本不统一。
-3. **模型层 `FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB`(2048MiB)/`write_skipped` 准入无 CPU 单测**（只在模型层 `qwen3_5_persistent.inc:23-25,990-994,1132-1134`），只能靠真机采集。
-4. **短写工具挖出的两个产品问题（未修）**：
-   - **(a)【既有语义缺陷】**失败点在第 4 条 METADATA 时 `CommitCheckpoint` 报失败但 COMMIT 已发布 → target 仍可 Load、SQLite 投影撕裂（`roots_live=1 / checkpoints=0`）；用**旧**注入器同点复现 ⇒ 与短写无关。**建议修**：COMMIT 既已持久化，就必须补齐描述符或补 ERASE 退休该根。
-   - **(b)【双重故障残余风险】**回滚 `ftruncate` 也失败时，200 字节残尾（含完整 128B 记录头）留在盘上 → 之后追加 → `RebuildIndex` 永久失败 `v4_control_record_digest`。**加固或明确接受**（写进局限清单）。
-5. **待用户拍板（执行 AI 不得自选）**：**D1** 过载策略 A/B/C（§7.4）；**D2** 旧 v3 根挂载路径（禁止扫盘猜）；**同 root 双 actor** 合同偏离（D 不合并 / A 按 root 共享 / C 各用各 root；已核实 `imageStore/featuresStore` 当前是**死代码**，零可观测影响）；**多模态三场景是否现在跑**；**imageStore 是否废弃**。
-6. **计划外但可继续挖的提速空间**：请求线程仍剩 `linear 253.9 + spec 153.4 = 407 ms`（其中**等哈希池 146.4 ms**）、`store 68.8 ms`；§23 无此条目，属**新增优化**，需用户批准且"先量后改、实测更快才保留"。
-7. **工作区残留**：`evidence/list-fix-20260930/disk_prefix_cache.cpp.postfix`（来历不明，待定：移动/删除/保留不提交）；`/mnt/nvme/LLM/0925/.scratch-hostlimit`（空目录）。
+| 文件 | 当前SHA256 |
+| --- | --- |
+| include/utils/disk_prefix_cache.h | 0894e39baa447d6400425e8fbf579018980a8432a6cd9837fe7d3685dfa683fb |
+| src/utils/disk_prefix_cache.cpp | 0db7a95d996f6ec222a6d207e8beb3a14ee7275e70ca1a3bf5d7e83d28cb578d |
+| src/utils/disk_prefix_format_v4.cpp | 03139dd9df0e963cdfceb52eb35cbe5334199b78c8d81eafbebdf9be2bd635cb |
+| test/basic/test_disk_prefix_store_v4.cpp | b4d59111501eb3de3dd03a32af90c99d65c2e64a88796abbd4f3fb14858a0ee7 |
 
-## D. 铁律（违反=严重错误，历史已多次记录在 `EXPERIENCE.md`）
+实现diff为248插入/51删除，diff --check通过。本次文档更新另产生文档改动，不能把该实现diff统计当作文档更新后的全工作区统计。
 
-1. 只有**只读**免批准；其余一切等用户当条消息的"**批准**"二字；**批准仅对最近一次生效**；质问/反问/批评/选项选择都不是批准。
-2. **不得由执行 AI 提出缩窄计划必做项**；"用户在问答里选的内容"≠执行授权。
-3. 每增量提交前输出"**计划条款→是否满足→证据**"核对表；不过不提交、不汇报完成。
-4. **先量后改**：没有计时证据不得优化；**收益只能端到端实测**，换算值必须标注"估算"。
-5. 禁止：动 `master`、push、改线上库 `build-fastllm/`、`git add .`、`git add` 混装无关改动、改写历史、删旧缓存/证据、碰模型权重、`pgrep -f`/`pkill -f`。
-6. **禁止写 `/tmp`**（测试已写成 `REFUSED` 退出）；临时产物一律项目内。
-7. 构建：`make -j36`、**仅 SM75**（`CMAKE_CUDA_ARCHITECTURES=75` → CUDA flags 实测 `arch=compute_75,code=[compute_75,sm_75]`）；**同一 build 目录同时只允许一个 make**；长构建用**脱离会话**（`setsid nohup`）避免被消息打断杀掉，**报告测试结果前先确认二进制 mtime 已更新**（防"陈旧二进制 PASS"）。
-8. 开发阶段 SSD 缓存目录是**一次性产物**：不救旧缓存、不兼容旧根、不补旧清单（删除仍需批准）。
-9. 汇报用简体中文、小白能懂：**结论→证据→缺口→下一步**，区分「已验证」与「推断」。
+其他待保留项：evidence/closeout-20260930/（新增证据与文档）；历史未跟踪 evidence/list-fix-20260930/disk_prefix_cache.cpp.postfix（用户未决定处置）；空的项目根 .scratch-hostlimit 不处理。
 
-## E. 常用命令
+## 3. 本轮实现
 
-```bash
-# 构建（长任务用 setsid nohup 脱离会话；日志落 evidence/）
-cd /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite && make -j36 fastllm_tools disk_prefix_store_test disk_prefix_cache_test disk_prefix_hostlimit_test
-# CPU 测试（TMPDIR 必须项目内）
-TMPDIR=$PWD/p1-failpoint-tmp FASTLLM_TEST_ONLY_FAILPOINTS=1 ./disk_prefix_store_test
-TMPDIR=$PWD/p1-failpoint-tmp ./disk_prefix_hostlimit_test
-TMPDIR=$PWD/p1-failpoint-tmp ctest -R disk_prefix
-# 故障注入重放
-cd /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930 && RUN_ID=my-run bash p1-syscall-failpoints.sh
-cd /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930 && RUN_ID=my-run bash shortwrite-scenarios.sh
-# 真机采集（GPU 只准 5–9、一次一个服务器；不采样；长任务脱离会话）
-cd /mnt/nvme/LLM/0925 && SSD_RUN=/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4 \
- SSD_LIB=/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so \
- SSD_GPU_GROUP=1 SSD_PORT=8081 SSD_HASH_MODE=pool4 SSD_CPU_SAMPLE=0 \
- /home/sy/miniconda3/envs/fastllm5/bin/python 测试/ssd_write_acceptance.py --tag <新tag> --rounds 3 --sizes 16384 32768 --storage-version 4
-# 真 interval4096（尚未在当前候选上跑过）
-SSD_INTERVAL=4096 ... 同上（--interval 4096）
-# 独立审计
-python3 -B /mnt/nvme/LLM/0925/测试/ssd_audit_cache_v4.py <cache目录>
-```
+### 3.1 METADATA与COMMIT一致性
 
-## F. 证据位置与回退
+原checkpoint顺序为OBJECT_BATCH → PREPARE → COMMIT → METADATA。最后一条失败会出现root已发布而checkpoint descriptor缺失。
 
-- 原始缓存/日志（**禁止删**）：`build-rewrite/ssd-throughput-v4/{postfix-ab-1,clean-postfix-1,d2w-pool4,mon-post,list-fix,lookup-diag,...}`
-- 本次注入与验证：`evidence/p1-failpoints-20260930/`（`REPORT.md`、`REPORT-torn.md`、`p1-syscall-failpoints.sh`、`shortwrite-scenarios.sh`、`logs/`、`logs-torn/`、`precommit-state.txt`）
-- 备菜流水线回退：`build-rewrite/prep-pipeline/rollback/README-rollback.md`（`disk_prefix_cache.cpp.pre` == `5a15c8e9…`）
-  ⚠️ **`src/utils/disk_prefix_cache.cpp` 不能直接 `git checkout --`**（会把当次未提交的 failpoint 等改动一起丢掉）；现在已提交，回退用 `git revert <提交>` 或从 `.pre` 恢复。
-- 记录：`/mnt/nvme/LLM/0925/EXPERIENCE.md`（`grep -n "^ERR|"` 先看既往错误）、本文件、`fastllm/SSD_CACHE_REWRITE_PLAN.md`（**该文件在主仓且有用户未提交内容，禁止提交/覆盖**）
-- 回退锚点：`5e81c371`（提交前）、`af1cd732`（清单修复前）、`32239338`、`fd5d1d05`
+当前合并checkpoint路径为OBJECT_BATCH → PREPARE → METADATA → COMMIT。CommitBareLocked增加私有可选checkpointMetadata参数，裸对象提交仍可不带descriptor；CommitCheckpointLocked只调用一次带descriptor的CommitBareLocked，仍在同一次root锁内。root与checkpoint descriptor进入同一SQLite投影事务。
 
-## G. 新窗口接手第一步（只读）
+RebuildIndex使用pendingDescriptors关联PREPARE；匹配COMMIT后才投影descriptor。没有COMMIT时不应污染之前同key的descriptor。已增加COMMIT后崩溃时对象与descriptor一起恢复的回归。
 
-1. `git -C /mnt/nvme/LLM/0925/fastllm-ssd-rewrite log --oneline -5 && git status --short && git diff --stat`
-2. `grep -n "^ERR|" /mnt/nvme/LLM/0925/EXPERIENCE.md | tail -30`
-3. `ps -eo pid,args | grep "[m]ake -j36"`（有输出=正在编译，等它结束）
-4. 读完本文件 A–F 后，按"**C. 未完成**"顺序推进：**先补齐提速判据（真 interval4096 + 相邻交错 A/B）→ 处置 (a)(b) → P4 冻结 → §17.2 七行矩阵 → P6 交付**；每一步都要用户对执行本身说"批准"。
+主要定位：cache.cpp:2898、3063、3102、3257、3337、3379、3483；cache.h:275。
+
+早期尝试过失败后补ERASE，后来已调整为批准计划要求的descriptor-before-COMMIT；当前补丁不是ERASE补救版本。
+
+### 3.2 回滚失败与未完成尾部
+
+format_v4.cpp保留v4_control_rollback，不再被后续通用write/sync错误覆盖。live日志写入统一经过AppendLiveRecord；回滚失败设置appendBlocked，并写meta的append_blocked标记。Open和AcquireLocks读取标记；Rebuild遇到物理UncommittedTail允许恢复前面的完整数据，但持久化禁止追加状态。Commit/Compact返回v4_control_uncommitted_tail；不自动截断、删除或修复历史缓存。
+
+主要定位：cache.cpp:2077、2079、2786、2833、3253、3424；format_v4.cpp:769、778、802。
+
+### 3.3 测试与反证
+
+- metadataFailureDoesNotPublishRoot：descriptor写失败不发布root，重开与重建保持。
+- uncommittedTailBlocksAppend：合法完整记录头加200字节真实未完成尾部；已提交数据可读、追加拒绝、日志字节不变、第二次重开仍拒绝。
+- v4FailpointOne新增descriptorFound断言。
+- FASTLLM_TEST_ONLY_CLOSEOUT=1运行定向收口回归。
+- FASTLLM_TEST_FAIL_RECORD_TYPE=metadata仅在FASTLLM_DISK_PREFIX_CACHE_TESTING构建生效，产品库无此注入行为。
+- .scratch-closeout-20260930/red-source、red-build以改前cache源码/头文件加新测试和格式层测试钩子组成隔离反证，red-closeout.log退出1；这是有范围限定的反证，并非完整旧产品基线重跑。
+
+## 4. 验证结论与证据
+
+以下路径均相对于worktree。
+
+| 工作块 | 结果 | 证据 |
+| --- | --- | --- |
+| 最终构建 | 四个Built target、make_exit=0、无error:，仅SM75 | evidence/closeout-20260930/build-closeout-final.log |
+| 收口定向测试 | PASS closeout，test_exit=0 | evidence/closeout-20260930/closeout-test.log |
+| 完整v4 store测试 | PASS disk_prefix_store_v4，test_exit=0 | evidence/closeout-20260930/store-test.log |
+| HostLimit | PASS disk_prefix_hostlimit，test_exit=0 | evidence/closeout-20260930/hostlimit-test.log |
+| cache测试 | packedReadReuse断言失败，test_exit=134 | evidence/closeout-20260930/cache-test.log |
+| 旧源码反证 | 新增断言抓到descriptor与尾部问题，exit=1 | evidence/closeout-20260930/red-closeout.log |
+
+cache.cpp和format_v4.cpp修改时间20:56；库20:59:48、store21:00:01、cache21:00:15、hostlimit21:00:29，均晚于相关源码。disk_prefix_format_test仍是09-29旧产物，必须重编后才计入当前验证。
+
+packedReadReuse与历史base a9020bef的失败断言相同；不能隐藏、不能宣称整个CPU套件全绿，也不能擅自豁免冻结门禁。
+
+当前77a4库未重跑真实LD_PRELOAD短写/系统调用注入，最终ctest尚未执行；替换同key失败、多实例、跨进程双重故障、独立审计发布语义均还要验证。P1/P2/P3不算最终完成。
+
+## 5. GPU性能与版本边界
+
+本轮修补前用9fc4477a8fa1a0a60ba65e28dd4e94fbe4b6847c8b9c53fe83f863d50b3c8235跑了真interval4096，16K/32K各3轮，每轮4+8个checkpoint，0 skipped，审计3/3且missing_refs=0。
+
+原始目录：build-rewrite/ssd-throughput-v4/current4096-20260930/。
+控制台：evidence/current4096-20260930.log。
+分析汇总：evidence/closeout-20260930/current4096-summary.json。
+
+该汇总449.1/449.0/458.2 MB/s是唯一对象字节除以export-profile耗时。异步后台prep/actor完整持久化完成时间不在该分母内；runner还把commit-submitted当committed。不能宣称≥149 MB/s持久化门禁已通过。原始数字保留，必须结合PERFORMANCE_CORRECTION.md和current4096-summary-correction.json阅读。
+
+77a4当前库产品已经变化，旧9fc采集不能继承为当前候选通过。历史844.9→533.0 ms属于aad44cf0旧库写路径收益，不等于请求整体快37%。
+
+A/B匹配基线是2486388abbdc9bc12911ea61785869e43d0c690849ea425eae77664473745b37，在已检查的build/evidence位置没有找到该库文件。aad44cf0已经包含优化，e698ac28和S1 5fd69318也不能冒充该基线；A/B门禁保持未通过，不擅自更换基线。
+
+## 6. 接下来顺序与决策
+
+具体执行顺序见IMPLEMENTATION_PLAN.md；验收门禁见ACCEPTANCE_CHECKLIST.md。先核对并完成当前真实故障重放、独立审计和CPU验证，再核对P3、复测真实持久化性能及A/B；证据齐备后才能P4冻结、P5矩阵、P6交付。
+
+待用户决定：D1过载A/B/C；D2精确v3根或隔离测试夹具范围；同root双actor（D保留/A共享/C各root）；imageStore保留或废弃；是否现在运行多模态首/中/尾。上一窗口问过但没有答案，继续不等于选择。
+
+P3静态待查点（尚未运行定论）：Work在异步受理后coordinator->Complete，Wait只检查模型queue/working/credits/D2，StorageProfile(false)不drain；应核对prep/actor真实排空与预算。PutMetadataLocked无AcquireLocks，同root实例锁序需查证。历史重建LiveBytes=0记账问题见P1原报告。不能把疑点宣称已复现故障。
+
+## 7. 保护、备份与收尾
+
+- 原规格fastllm/SSD_CACHE_REWRITE_PLAN.md在主仓，含用户内容；禁止覆盖/提交。本轮计划保存为closeout/IMPLEMENTATION_PLAN.md。
+- 根DATA_PROTECTION.md、LIMITS.md缺失；原方案第63行记载用户确认从未建立，不重复问、不创建。
+- 不动master、不push、不改线上build-fastllm、不删证据、不碰权重、不用pgrep -f/pkill -f。
+- 所有编译/测试临时文件在项目内；make -j36、仅SM75、同一build一个make，长任务setsid nohup。
+- 报测试前核对mtime、Built target、make_exit=0、error:与实际库映射。
+- 每次提交前给计划条款→是否满足→证据；未满足不冻结。250K只在全部前置通过且另获执行批准后跑一次。
+- 截至本次只读检查，无make/cc1plus/nvcc/cicc/ftllm进程，8080/8081无监听，GPU计算进程空；这是该时点事实，后续必须重查。
+- 改前实现备份：build-rewrite/closeout-backup-20260930/，含9fc旧库；prestate.json记录改前状态。
+- 文档备份与当前实现快照：evidence/closeout-20260930/docs-backup-20260930/；DOCUMENT_BACKUP.json列出逐文件来源、字节数和SHA。回退覆盖须另获批准，不执行reset。
+
+## 8. 交接文件入口
+
+- HANDOFF_PROMPT.md：可复制到新窗口的完整接手提示词。
+- IMPLEMENTATION_PLAN.md：当前最新版收尾计划。
+- ACCEPTANCE_CHECKLIST.md：阶段和证据清单。
+- PERFORMANCE_CORRECTION.md及JSON更正旁注：防止误继承449 MB/s。
+- CURRENT_MANIFEST.json：源码、库、构建配置、二进制和证据指纹。
+- DOCUMENT_BACKUP.json、DOCUMENT_VALIDATION.json：改前备份和文档验收证据。
+- 原始构建/测试日志仍保留；EXPERIENCE只追加本轮事实，根与仓库副本须一致。
+
+本次任务只做文档落盘，不代表完成产品P6。不要再把旧交接单的已完成段落当当前候选验收结论。
+
+---
+
+## 9. 2026-10-01 更新：P3 修复、真机落盘口径、接下来 5 件
+
+（本节为 2026-10-01 会话追加；以上各节未改动。）
+
+### 9.1 库与代码变化（产品已改，库 SHA 变化）
+- 产品库：`77a4b298…` → **`ff93f3d4056b370f9f1309bb4e296c422b84e681e6fe326abf2d4df5bb5116b1`**（`build-rewrite/tools/ftllm/libfastllm_tools.so`）。三处改动：
+  1. **修3**：`PutMetadataLocked` 补 root 锁（关闭"不取锁写元数据/分配 sequence"的窗口）；
+  2. **修2-B**：新增"已受理未持久化"在途字节记账——`DiskPrefixCache/DiskPrefixV4Store::InFlightBytes()`、`Profile` 增 `inflight_bytes`、模型准入并入 `store_inflight` 预算；**额度释放时机刻意未改**（保持异步提速）；
+  3. **新增"落盘完成"打印**（真机测口径用）：
+     `[Prefix SSD] v4-durable: key=<hex> seq=<n> objects_bytes=<n> accept_to_durable_ms=<f> wall=YYYY-MM-DDTHH:MM:SS.mmm`
+- 验证：`make_exit=0`、7 个 Built target、`error:` 0；`ctest -R disk_prefix` **5/6**（唯一失败为历史既有 `packedReadReuse`，base a9020bef 同断言）；CPU 故障注入**短写 96/96、系统调用 74/74** 全过；记账探针 `0 → 8,389,162 → 0`。
+- 改前备份：`evidence/closeout-p3-20260930/fix-backup/`、`fix-backup-2/`、`runner-backup/`、`audit-backup/`。
+- 审计脚本 `测试/ssd_audit_cache_v4.py` 现为 `571dd121…`（新增 `object_bytes`）；采集程序 `测试/ssd_write_acceptance.py` 加并发前为 `44724656…`，已支持 `v4-durable` 口径与 `durable_window_MBps_audit`。
+
+### 9.2 真机落盘实测（库 `ff93f3d4…`，**串行单请求**，各 3 轮）
+- **interval2048**：审计 4,200,936,080 B；持续 **132.5/132.7/133.6 MB/s**；忙时 ~331 MB/s；逐笔中位 528~541 ms、P95 857~864、max 883/897/945 ms；λ≈1.41 s；`store_inflight` 峰值 418 MiB。
+- **interval4096**：审计 2,965,902,520 B；持续 **100.0/99.2/99.3 MB/s**；忙时 ~360 MB/s；逐笔中位 639~647 ms、P95 903~911、max 945/937/962 ms；λ≈2.55 s；`store_inflight` 峰值 540 MiB。
+- 两批：`write_skipped`=0、`capture_skipped`=0、独立审计 **3/3**、队列峰值 0。
+- **4096 "持续 ≥149 MB/s" 按字面未达**；算术显示原因是**产生节拍**（1800 tok/s → 每 2.2756 s 一个检查点 → 上限 108.6 MB/s），**不是落盘**；要持续 149 需每检查点 339 MB（现 247）。
+- **关键缺口：并发完全没测**。store 写盘是单 actor 串行，并发 C 个请求到达速率≈C 倍；149 正好落在 C≈1.4，说明该门禁是冲**并发场景**定的。**在补并发前，禁止对"落盘及格/不合格"下任何方向性结论。**
+- 原始日志：`evidence/closeout-p3-20260930/run-2048.log`、`run-4096.log`；分析：`evidence/closeout-p3-20260930/THROUGHPUT_ANALYSIS.md`。
+
+### 9.3 接下来 5 件（按用户确认的顺序）
+1. **并发落盘测试**：给 `测试/ssd_write_acceptance.py` 加"同时发 N 个请求"；跑 **C=2/4/8**；每档量真实落盘吞吐（审计字节÷落盘窗口）、队列/在途峰值、有无积压与丢点、逐笔 P95/最大；判据：队列不持续为正、不丢点；对照 149。
+2. **盘的持续写带宽上限**：并发吃满时测到的即硬件天花板；用它判断 149 对这台机器是否合理。可与第 1 件合并。
+3. **正确性补测**：正常停（SIGTERM）/强杀（kill -9）后重启；小配额逼产品**真实淘汰**一次、**真实压缩**一次，再对账/重开/重建。
+4. **A/B 基线 `2486388abbdc9bc12911ea61785869e43d0c690849ea425eae77664473745b37`**：目前找不到；找不到就**保持 A/B 门禁未通过**（不换库冒充）。
+5. 之后才是 **P4 冻结 → P5 七行矩阵 → P6**。
+
+### 9.4 用户已定事项与前置规则
+- **v3 旧缓存：不管**（旧缓存一次性；v3 只读路径已有 CPU 测试覆盖）。
+- **同根双实例编号重复：先不动**（属"保留/共享/各根"待用户拍板；实测日志 `…8,9,10,9,10,11…` → 双方 `RebuildIndex` 报 `v4_control_sequence`）。
+- **每次构建或 GPU 实测前必须跑前置检查**：GPU5–9 无他人计算进程/显存/利用率、CPU<50%、内存足、`nvidia-smi` 可用、NVMe 闲、目标端口空；**检查到启动之间被抢则重新检查**，不用旧快照；端口被别人占用则停止，不发请求。
+
+### 9.5 三份清单的对应关系与当前完成状态（2026-10-01，防混淆）
+
+历史上出现过三份"待办清单"，固定对应关系如下：
+
+- **清单甲（最早，"继续顺序"，8 项）**：①只读复核 ②真实短写/系统调用重放 ③审计发布语义 ④重编+ctest ⑤P3 核查 ⑥真机测 2048/4096 ⑦A/B ⑧P4→P6。
+- **清单乙（用户批准"顺序按 1→6"的那份，6 项）**：1 加"落盘完成"打印→重编；2 上真机测 2048/4096；3 正常停/强杀演练；4 真实淘汰/压缩；5 v3 不管；6 同根双实例先不动。
+- **清单丙（发现"并发未测"后重排，5 项）**：1 并发落盘（C=2/4/8）；2 盘持续写带宽上限；3 正确性（正常停/强杀 + 真实淘汰/压缩）；4 A/B 基线；5 P4→P6。
+
+对应：**乙2 = 丙1**（并发就是乙2 漏掉的那块）；**乙3+乙4 = 丙3**；乙5/乙6 是用户已定决定，不在丙；丙新增"盘带宽上限"。
+
+#### 已完成（有证据）
+
+1. 甲① 只读交接核对（HEAD/diff/库SHA/日志/进程/端口/GPU）；
+2. 甲③ 独立审计补漏 + 对抗验证（`测试/ssd_audit_cache_v4.py` 现 `571dd121…`，含 `object_bytes`；修好两处误报）；
+3. 甲④ 重编 format/storage/coordinator + `ctest -R disk_prefix` = **5/6**（唯一失败为历史既有 `packedReadReuse`）；
+4. 甲② 真实短写/系统调用重放（短写 **96/96**、坏盘 **74/74**、第二实例）——对象是 `disk_prefix_store_test.dir` 目标文件，**不是产品 .so**；
+5. 甲⑤ P3 四疑点静态核查（`closeout-p3-20260930/A-drain-report.md`、`B-budget-lock-report.md`）；
+6. 修2-B（在途字节如实记账）+ 修3（`PutMetadataLocked` 加锁）+ "落盘完成"打印（库 `ff93f3d4…`；重编/ctest/回归/探针全过）；
+7. 真机**串行单请求** 2048/4096 各 3 轮（口径与数据见 §9.2）；
+8. 记录：`EXPERIENCE.md` 追加 3 条、`THROUGHPUT_ANALYSIS.md`、本交接单 §9。
+
+#### 未完成
+
+> **2026-10-01 后续更新**：以下第 1–4 项**均已完成**——并发 C=1/2/4/8（各 3 轮，见 `THROUGHPUT_ANALYSIS.md` §3.6）、盘持续写带宽（store 单写者 203/440 MB/s、裸盘 1.1–2.5 GB/s，见 §3.3–3.5）、正常停/强杀（`STOP_KILL_REPORT.md`）、真实淘汰/压缩（`ERASE_COMPACT_REPORT.md`）。
+
+1. ~~并发落盘测试 C=2/4/8（乙2/丙1 的缺口）~~ ✅ **已完成**；
+2. ~~盘的持续写带宽上限（丙2）~~ ✅ **已完成**；
+3. ~~正常停（SIGTERM）/ 强杀（kill -9）演练（乙3）~~ ✅ **已完成**；
+4. ~~真实淘汰 / 真实压缩 演练（乙4）~~ ✅ **已完成**；
+5. **A/B 基线 `2486388a…` 缺失 → A/B 门禁未通过（丙4）**；
+6. 149 MB/s 门禁口径未定性（等并发数据）；
+7. 未覆盖：真实 ERASE/compact 后的缓存、并发、v3（v3 已定"不管"）；
+8. 历史重建 `LiveBytes=0` 记账问题未处理（见 P1 原报告）；
+9. 模型层 `FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB`（2048MiB）无 CPU 单测覆盖；
+10. 同根双实例编号重复未修（用户定"先不动"）;
+11. **P4 冻结、P5 七行矩阵、P6 交付、250K 均未做**。
+
+**结论：不能说"做好了"。当前状态 = "实现 + 串行验证基本完成；并发与正确性补测未完成"。**
