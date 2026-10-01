@@ -168,8 +168,12 @@ static void unfinishedTailPublishesNothing(const fs::path &root) {
     CHECK(profile.find("\"rebuild_uncommitted_tail\": 1") != std::string::npos);
     CHECK(profile.find("\"rebuild_corrupt_control\": 0") != std::string::npos);
     CHECK(profile.find("\"rebuild_valid\": 0") != std::string::npos);
-    // The trailing garbage is still on disk: nothing silently rewrote it.
-    CHECK(ReadAll(log).size() >= before.size() + 64);
+    // 2026-10-02 起（S1-1 修复，commit e7c9a6ad）：残尾不再"原样留在盘上"，而是被
+    // **截断到最后一条完整记录的末尾**后继续写（业界 LevelDB log_format / SQLite WAL /
+    // RocksDB 恢复同做法；ScanControlLog 已保证残尾不含任何已 COMMIT 的根）。
+    // 因此断言从旧语义的"垃圾仍在盘上"改为"盘上只剩完整记录"。
+    CHECK(uint64_t(fs::file_size(log)) == before.size());
+    CHECK(ReadAll(log).size() == before.size());
 }
 
 static void corruptLogFailsClosed(const fs::path &root) {
@@ -1720,8 +1724,15 @@ static void metadataFailureDoesNotPublishRoot(const fs::path &root) {
     CHECK(reopened->Checkpoints().empty());
 }
 
-// §17.1：重建识别到未完成尾部后必须阻止继续追加；否则回滚失败留下的完整记录头
-// 会被 O_APPEND 接在后续提交前面，下一次从零重建必然 digest 失败。
+// §17.1 撕裂尾恢复。**2026-10-02 起产品语义已改变**（src/utils/disk_prefix_cache.cpp
+// 的 RebuildIndexBareLocked，S1-1 修复，commit e7c9a6ad）：
+//   · 旧语义（本用例修复前的断言）：识别到未完成尾部后**永久阻止追加**——Commit 与 Compact
+//     双双以 v4_control_uncommitted_tail 拒绝 ⇒ 一次掉电该 root 永久只读、SSD 缓存报废；
+//   · 新语义（业界 LevelDB log_format / SQLite WAL / RocksDB 恢复同做法）：把 control.log
+//     **截断到最后一个完整记录的末尾**后继续写。ScanControlLog 已保证残尾不含任何已 COMMIT
+//     的根，故截断不丢任何已发布数据。
+// 函数名保留 uncommittedTailBlocksAppend 只为稳定既有挂载点（CLOSEOUT 网关 + 全量列表），
+// 断言已整体改写为"截断自愈后可继续追加"。
 static void uncommittedTailBlocksAppend(const fs::path &root) {
     std::string error;
     const std::string identity = DiskPrefixCache::Digest("tail-block-identity");
@@ -1736,6 +1747,9 @@ static void uncommittedTailBlocksAppend(const fs::path &root) {
                                       &sequence, error));
     }
     const fs::path log = fs::path(root) / "v4" / "control.log";
+    // 追加残尾前的"最后一个完整记录末尾"：自愈必须精确截断到这里。
+    const uint64_t committedBytes = uint64_t(fs::file_size(log));
+    CHECK(committedBytes > 0);
     using namespace fastllm::prefix_v4;
     MetadataRecord record;
     record.sequence = 100;
@@ -1756,31 +1770,57 @@ static void uncommittedTailBlocksAppend(const fs::path &root) {
         std::ofstream out(log, std::ios::binary | std::ios::app);
         out.write(tail.data(), tail.size());
     }
-    const std::string before = ReadAll(log);
+    CHECK(uint64_t(fs::file_size(log)) == committedBytes + 200);
     auto reopened = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
     CHECK(reopened != nullptr);
     if (!reopened) return;
+    // ① 自愈动作：残尾被截断到最后一条完整记录末尾，分类计数如实记为 UncommittedTail。
+    CHECK(uint64_t(fs::file_size(log)) == committedBytes);
+    CHECK(ReadAll(log).size() == committedBytes);
+    const std::string profile = reopened->Profile();
+    CHECK(profile.find("\"rebuild_uncommitted_tail\": 1") != std::string::npos);
+    // ② 截断前的已提交数据必须逐字节可读回（截断没有丢已发布数据）。
     std::string loadedIdentity;
     std::vector<std::string> loaded;
     CHECK(reopened->Load("tail-good", loadedIdentity, loaded, error));
     CHECK(loaded.size() == 1 && loaded[0] == object.bytes);
+    // ③ append_blocked 已清除 ⇒ 必须能继续追加（旧语义在这里恒为 v4_control_uncommitted_tail）。
     uint64_t sequence = 0;
-    CHECK(!reopened->CommitCheckpoint("tail-new", identity, {object},
-                                      "{\"state\":\"" + DiskPrefixCache::Digest("tail-new-state") + "\"}",
-                                      &sequence, error));
-    CHECK(error == "v4_control_uncommitted_tail");
-    CHECK(ReadAll(log) == before);
+    error.clear();
+    const bool appended = reopened->CommitCheckpoint(
+        "tail-new", identity, {object},
+        "{\"state\":\"" + DiskPrefixCache::Digest("tail-new-state") + "\"}", &sequence, error);
+    if (!appended) std::cerr << "uncommitted-tail append after heal: " << error << "\n";
+    CHECK(appended);
+    CHECK(sequence > 0);
+    CHECK(error.empty());
+    CHECK(uint64_t(fs::file_size(log)) > committedBytes);   // 确实在截断点上继续写了
+    CHECK(reopened->LiveCheckpoints() == 2);
+    // ④ 自愈后显式重建仍成功，且此刻日志已是完整记录集、不再被改写。
+    const uint64_t afterAppendBytes = uint64_t(fs::file_size(log));
+    error.clear();
     CHECK(reopened->RebuildIndex(error));
-    CHECK(ReadAll(log) == before);
+    CHECK(uint64_t(fs::file_size(log)) == afterAppendBytes);
+    CHECK(reopened->Load("tail-new", loadedIdentity, loaded, error));
+    CHECK(loaded.size() == 1 && loaded[0] == object.bytes);
+    // ⑤ 再重开一次：自愈是持久的（不是一次性的），两笔都可读回且还能继续追加。
     reopened.reset();
     reopened = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
     CHECK(reopened != nullptr);
     if (!reopened) return;
-    CHECK(!reopened->CommitCheckpoint("tail-new-again", identity, {object},
-                                      "{\"state\":\"" + DiskPrefixCache::Digest("tail-new-state") + "\"}",
-                                      &sequence, error));
-    CHECK(error == "v4_control_uncommitted_tail");
-    CHECK(ReadAll(log) == before);
+    CHECK(reopened->Load("tail-good", loadedIdentity, loaded, error));
+    CHECK(loaded.size() == 1 && loaded[0] == object.bytes);
+    CHECK(reopened->Load("tail-new", loadedIdentity, loaded, error));
+    CHECK(loaded.size() == 1 && loaded[0] == object.bytes);
+    uint64_t lastSequence = 0;
+    error.clear();
+    CHECK(reopened->CommitCheckpoint("tail-new-again", identity, {object},
+                                     "{\"state\":\"" + DiskPrefixCache::Digest("tail-new-state") + "\"}",
+                                     &lastSequence, error));
+    CHECK(lastSequence > 0);
+    CHECK(reopened->Load("tail-new-again", loadedIdentity, loaded, error));
+    CHECK(loaded.size() == 1 && loaded[0] == object.bytes);
+    CHECK(reopened->LiveCheckpoints() == 3);   // tail-good + tail-new + tail-new-again（三个不同 key）
 }
 
 // §17.1（P2 收口，2026-09-30）：自检必须能抓到"root 清单漏登记状态引用的对象"。
@@ -2090,6 +2130,425 @@ static void twoProcessesShareRoot(const fs::path &root) {
 }
 
 
+// ============================================================================
+// P0 守卫四连（2026-10-02，纯 CPU、无 GPU、无模型）。对应审计确认的四个写路径 P0：
+//   ① 撕裂尾截断自愈；② 写入侧对称校验（发布即可读回）；③ 非阻塞收尾；④ 背压双扣守卫。
+// 全部只使用本文件既有的公开 API（DiskPrefixV4Store / DiskPrefixCache::Digest / MakeObject）
+// 与既有夹具习惯，不引入任何新接口。
+// ============================================================================
+
+// ① 撕裂尾截断自愈（对照 src/utils/disk_prefix_cache.cpp:3674-3701 的 S1-1 修复）。
+// 构造"control.log 末尾只有一个半个记录头"的掉电残尾，然后重开：
+//   · Open 必须成功；残尾必须被截断到最后一个完整记录末尾（日志必须变短）；
+//   · append_blocked 必须被清除 —— 修复前该 root 会被 v4_control_uncommitted_tail 永久拒写；
+//   · 早先提交的检查点必须仍可读回；随后**再提交一笔必须成功**；再重开后账目一致。
+static void tornTailSelfHealsOnReopen(const fs::path &root) {
+    std::string error;
+    const std::string identity = DiskPrefixCache::Digest("heal-identity");
+    const auto first = MakeObject(std::string(2048, 'h'), 1);
+    {
+        auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) { std::cerr << "heal open: " << error << "\n"; return; }
+        uint64_t sequence = 0;
+        CHECK(store->CommitCheckpoint("heal-good", identity, {first},
+                                      "{\"state\":\"" + DiskPrefixCache::Digest("heal-state-1") + "\"}",
+                                      &sequence, error));
+        CHECK(sequence > 0);
+    }
+    const fs::path log = fs::path(root) / "v4" / "control.log";
+    const uint64_t committedBytes = uint64_t(fs::file_size(log));
+    CHECK(committedBytes > 0);
+    // 残尾：一个"自称还有 1KiB 载荷"的合法记录头 + 72 字节载荷（远小于 physicalBytes）。
+    // 构造手法与既有 uncommittedTailBlocksAppend（本文件 1749-1764 行）逐字段一致，
+    // 保证 ScanControlLog 判为 UncommittedTail（disk_prefix_format_v4.cpp:648）。
+    {
+        using namespace fastllm::prefix_v4;
+        MetadataRecord record;
+        record.sequence = 100;
+        record.key = "kv:torn-tail";
+        record.value = std::string(1024, 'x');
+        const auto payload = EncodeMetadata(record);
+        RecordHeader header;
+        header.type = kRecordMetadata;
+        header.coverageMode = kCoverageFullRecord;
+        header.sequence = record.sequence;
+        header.payloadBytes = payload.size();
+        header.physicalBytes = AlignUp(kRecordHeaderBytes + payload.size(), error);
+        header.digest = RecordDigest(kRecordMetadata, std::string(payload.data(), payload.size()));
+        const auto headerBytes = EncodeRecordHeader(header);
+        std::string tail(headerBytes.data(), headerBytes.size());
+        tail.append(payload.data(), 200 - tail.size());
+        std::ofstream out(log, std::ios::binary | std::ios::app);
+        out.write(tail.data(), std::streamsize(tail.size()));
+    }
+    CHECK(uint64_t(fs::file_size(log)) == committedBytes + 200);
+    // 重开：自愈必须发生。
+    {
+        auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) { std::cerr << "torn-tail reopen: " << error << "\n"; return; }
+        CHECK(uint64_t(fs::file_size(log)) == committedBytes);   // 残尾已被截掉（自愈动作）
+        CHECK(ReadAll(log).size() == committedBytes);
+        const std::string profile = store->Profile();
+        CHECK(profile.find("\"rebuild_uncommitted_tail\": 1") != std::string::npos);
+        std::string loadedIdentity;
+        std::vector<std::string> loaded;
+        CHECK(store->Load("heal-good", loadedIdentity, loaded, error));
+        CHECK(loaded.size() == 1 && loaded[0] == first.bytes);
+        // 关键断言：自愈后必须能继续提交（修复前这里恒为 v4_control_uncommitted_tail）。
+        uint64_t sequence = 0;
+        error.clear();
+        const bool committed = store->CommitCheckpoint(
+            "heal-new", identity, {MakeObject(std::string(1024, 'n'), 3)},
+            "{\"state\":\"" + DiskPrefixCache::Digest("heal-state-2") + "\"}", &sequence, error);
+        if (!committed) std::cerr << "torn-tail commit after heal: " << error << "\n";
+        CHECK(committed);
+        CHECK(sequence > 0);
+        CHECK(error.empty());
+    }
+    // 再重开：残尾已不存在、日志不再被反复裁；两笔都必须可读回（审计一致）。
+    {
+        auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        error.clear();
+        const bool rebuilt = store->RebuildIndex(error);
+        if (!rebuilt) std::cerr << "heal rebuild: " << error << "\n";
+        CHECK(rebuilt);
+        const std::string profile = store->Profile();
+        CHECK(profile.find("\"rebuild_uncommitted_tail\": 0") != std::string::npos);
+        std::string loadedIdentity;
+        std::vector<std::string> loaded;
+        CHECK(store->Load("heal-good", loadedIdentity, loaded, error));
+        CHECK(loaded.size() == 1 && loaded[0] == first.bytes);
+        CHECK(store->Load("heal-new", loadedIdentity, loaded, error));
+        CHECK(loaded.size() == 1 && loaded[0] == std::string(1024, 'n'));
+        CHECK(store->LiveCheckpoints() == 2);
+    }
+}
+
+// ② 写入侧对称校验：**已发布 == 可读回**（对照 S1-2 修复）。
+// 真相：解码侧对"对象 > kMaxObjectBytes(8MiB)"（disk_prefix_format_v4.cpp:234）与
+// "清单条目 > kMaxObjectListEntries(4096)"（同文件 463 行）一律硬拒；写入侧若不校验，
+// 就会产出"CommitCheckpoint 成功、Load 读不回"的检查点（真机 random-seg r7 实证：
+// 28 个 state 对象超过 8MiB，最大 13.2MiB）。本用例做三层断言：
+//   A. 一批检查点逐笔发布、逐笔立刻读回并逐字节核对（已发布 ⇒ 可读回）；
+//   B. 边界值恰等于上限 → 必须可发布且可读回；
+//   C. 超过解码侧上限的状态对象/清单 → 必须在**发布前** fail-closed（给出原因、不可读）。
+//   D. 生产路径（staged）状态正文超限 → 必须在发布前失败（v4_state_exceeds_decode_limit）。
+static void publishedImpliesRestorable(const fs::path &root) {
+    using Cache = DiskPrefixCache;
+    using fastllm::prefix_v4::kMaxObjectBytes;
+    using fastllm::prefix_v4::kMaxObjectListEntries;
+    using fastllm::prefix_v4::kObjectStateNode;
+    std::string error;
+    const std::string identity = Cache::Digest("publish-identity");
+    struct Attempt {
+        std::string key;
+        std::vector<DiskPrefixV4Store::Object> objects;
+        std::string descriptor;
+        bool overLimit = false;   // 按解码侧口径必须在发布前拒绝
+        bool published = false;
+    };
+    std::vector<Attempt> attempts;
+    for (int i = 0; i < 6; ++i) {
+        Attempt a;
+        a.key = "publish-key-" + std::to_string(i);
+        const size_t bytes = size_t(1024) << (i % 4);
+        a.objects.push_back(MakeObject(std::string(bytes, char('A' + i)), 1));
+        a.objects.push_back(MakeObject(std::string(bytes / 2 + 1, char('a' + i)), 3));
+        a.descriptor = "{\"state\":\"" + Cache::Digest("publish-state-" + std::to_string(i)) +
+                       "\",\"length\":" + std::to_string(256 * (i + 1)) + "}";
+        attempts.push_back(std::move(a));
+    }
+    {   // 边界：恰好等于解码侧上限 → 必须可发布且可读回
+        Attempt a;
+        a.key = "publish-key-at-limit";
+        a.objects.push_back(MakeObject(std::string(size_t(kMaxObjectBytes), 'L'), 1));
+        a.descriptor = "{\"state\":\"" + Cache::Digest("publish-state-limit") + "\"}";
+        attempts.push_back(std::move(a));
+    }
+    {   // 超限状态对象（kind=状态节点）：解码侧 v4_object_bytes 会硬拒
+        Attempt a;
+        a.key = "publish-key-state-over-limit";
+        a.overLimit = true;
+        a.objects.push_back(MakeObject(std::string(size_t(kMaxObjectBytes) + 1, 'O'),
+                                       kObjectStateNode));
+        a.descriptor = "{\"state\":\"" + Cache::Digest("publish-state-over") + "\"}";
+        attempts.push_back(std::move(a));
+    }
+    {   // 超限清单条目数（4097 条 > 4096）：解码侧 v4_object_list_count 会硬拒
+        Attempt a;
+        a.key = "publish-key-manifest-over-limit";
+        a.overLimit = true;
+        a.objects.reserve(size_t(kMaxObjectListEntries) + 1);
+        for (uint32_t i = 0; i <= kMaxObjectListEntries; ++i) {
+            a.objects.push_back(MakeObject(std::string(64, 'm') + std::to_string(i), 1));
+        }
+        a.descriptor = "{\"state\":\"" + Cache::Digest("publish-state-manifest") + "\"}";
+        attempts.push_back(std::move(a));
+    }
+    size_t publishedCount = 0;
+    {
+        auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) { std::cerr << "publish open: " << error << "\n"; return; }
+        for (auto &a : attempts) {
+            error.clear();
+            uint64_t sequence = 0;
+            a.published = store->CommitCheckpoint(a.key, identity, a.objects, a.descriptor,
+                                                  &sequence, error);
+            if (a.published) {
+                ++publishedCount;
+                CHECK(sequence > 0);
+                CHECK(error.empty());
+            } else {
+                CHECK(!error.empty());   // fail-closed 必须给出原因，绝不静默丢点
+            }
+            if (a.overLimit) {
+                if (a.published) {
+                    std::cerr << "[publish] " << a.key
+                              << " 超过解码侧上限却被发布（读回必然失败）\n";
+                }
+                CHECK(!a.published);
+            }
+        }
+        // A：已发布 == 可读回。逐笔立刻读回、逐字节比对并重算摘要。
+        for (const auto &a : attempts) {
+            std::string loadedIdentity;
+            std::vector<std::string> loaded;
+            std::string loadError;
+            const bool readable = store->Load(a.key, loadedIdentity, loaded, loadError);
+            if (a.published) {
+                if (!readable) {
+                    std::cerr << "[publish] 已发布却读不回: " << a.key << " " << loadError << "\n";
+                }
+                CHECK(readable);
+                CHECK(loadedIdentity == identity);
+                CHECK(loaded.size() == a.objects.size());
+                if (loaded.size() == a.objects.size()) {
+                    bool exact = true;
+                    for (size_t k = 0; k < loaded.size(); ++k) {
+                        exact = exact && (loaded[k] == a.objects[k].bytes) &&
+                                (DiskPrefixCache::Digest(loaded[k]) == a.objects[k].hash);
+                    }
+                    CHECK(exact);
+                }
+            } else {
+                CHECK(!readable);                                // 未发布绝不可读
+                CHECK(loadError == "v4_root_missing");
+            }
+        }
+        CHECK(store->LiveCheckpoints() == uint64_t(publishedCount));
+        CHECK(store->Checkpoints().size() == publishedCount);
+    }
+    // 重开 + 显式重建：已发布的必须仍然逐字节可读回（读回路径不被超限残渣污染）。
+    {
+        auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        error.clear();
+        const bool rebuilt = store->RebuildIndex(error);
+        if (!rebuilt) std::cerr << "[publish] rebuild: " << error << "\n";
+        CHECK(rebuilt);
+        CHECK(store->LiveCheckpoints() == uint64_t(publishedCount));
+        for (const auto &a : attempts) {
+            if (!a.published) continue;
+            std::string loadedIdentity;
+            std::vector<std::string> loaded;
+            std::string loadError;
+            const bool readable = store->Load(a.key, loadedIdentity, loaded, loadError);
+            if (!readable) {
+                std::cerr << "[publish] 重开后读不回: " << a.key << " " << loadError << "\n";
+            }
+            CHECK(readable);
+            CHECK(loaded.size() == a.objects.size());
+            if (loaded.size() == a.objects.size()) {
+                bool exact = true;
+                for (size_t k = 0; k < loaded.size(); ++k) {
+                    exact = exact && (loaded[k] == a.objects[k].bytes);
+                }
+                CHECK(exact);
+            }
+        }
+    }
+    // D：生产路径（staged）对称校验。9 MiB 状态正文 > kMaxObjectBytes(8 MiB) 且
+    // < DiskPrefixCache::MaxMetadataBytes(64 MiB)，必然走到状态对象上限判定
+    // （src/utils/disk_prefix_cache.cpp:2643 的 v4_state_exceeds_decode_limit）。
+    {
+        const fs::path stagedRoot = root / "staged-state";
+        auto store = DiskPrefixV4Store::Open(stagedRoot.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        const std::string family = Cache::Digest("publish-family");
+        const std::string key = Cache::Digest("publish-staged-over-limit");
+        const std::string chunk(4096, 'c');
+        std::vector<std::pair<std::string, std::string>> staged;
+        staged.emplace_back(Cache::Digest(chunk), chunk);
+        const std::string huge(9u << 20, 'x');
+        Cache::Json state = Cache::Json::object{
+            {"kind", "prefix"}, {"family_identity", family}, {"length", double(64)},
+            {"prefix", Cache::Digest("publish-staged-prefix")}, {"note", huge}};
+        error.clear();
+        CHECK(store->SubmitStaged(key, identity, family, state, false, std::move(staged), error));
+        // SubmitStaged 的 true 只代表"已受理"；持久化结果必须在收尾时 fail-closed。
+        std::string reapError;
+        const bool reaped = store->ReapCheckpoint(nullptr, reapError);
+        if (reaped) std::cerr << "[publish] 超限状态被发布成功（应发布前拒绝）\n";
+        CHECK(!reaped);
+        CHECK(reapError == "v4_state_exceeds_decode_limit");
+        std::string loadedIdentity;
+        std::vector<std::string> loaded;
+        std::string loadError;
+        CHECK(!store->Load(key, loadedIdentity, loaded, loadError));
+        CHECK(loadError == "v4_root_missing");
+        CHECK(store->LiveCheckpoints() == 0);
+    }
+}
+
+// ③ 非阻塞收尾：受理若干笔后**不调用任何读接口**（不 Reap / 不 Load / 不 Checkpoints /
+//    不 Profile），只反复问 InFlightBytes()，在途字节必须自行归零。
+//    修复前 InFlightBytes() 刻意不做收尾 ⇒ 已完成作业的 heldBytes 一直挂在账上，
+//    必须靠"下一次读请求"才能清掉（审计缺口 → PruneFinishedHead，2026-10-02）。
+static void pruneFinishesWithoutRead(const fs::path &root) {
+    using Cache = DiskPrefixCache;
+    std::string error;
+    const std::string identity = Cache::Digest("prune-identity");
+    const std::string family = Cache::Digest("prune-family");
+    auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(store != nullptr);
+    if (!store) { std::cerr << "prune open: " << error << "\n"; return; }
+    const std::string keys[4] = {
+        Cache::Digest("prune-key-0"), Cache::Digest("prune-key-1"),
+        Cache::Digest("prune-key-2"), Cache::Digest("prune-key-3")};
+    // 连续受理 4 笔（只受理、不等待落盘）：FIFO 深度上限 2，后两笔会把前两笔挤出队首。
+    for (int i = 0; i < 4; ++i) {
+        const std::string payload = std::string(size_t(1024) * size_t(i + 1), char('p' + i));
+        std::vector<std::pair<std::string, std::string>> staged;
+        staged.emplace_back(Cache::Digest(payload), payload);
+        Cache::Json state = Cache::Json::object{
+            {"kind", "prefix"}, {"family_identity", family},
+            {"length", double(64 * (i + 1))},
+            {"prefix", Cache::Digest("prune-prefix-" + std::to_string(i))}};
+        error.clear();
+        CHECK(store->SubmitStaged(keys[i], identity, family, state, false, std::move(staged),
+                                  error));
+    }
+    // 关键：从这里到断言为止**只有 InFlightBytes()**，没有任何读侧收尾接口。
+    // 它自身必须做非阻塞收尾；旧实现下这里会永远停在 >0。
+    bool drained = false;
+    for (int attempt = 0; attempt < 5000000; ++attempt) {
+        if (store->InFlightBytes() == 0) { drained = true; break; }
+        std::this_thread::yield();
+    }
+    if (!drained) {
+        std::cerr << "[prune] InFlightBytes 未能自行归零，最后值=" << store->InFlightBytes()
+                  << "（旧实现不做读侧收尾就会如此）\n";
+    }
+    CHECK(drained);
+    // 归零后（此时才允许用读接口）：4 笔必须都已持久化且可读回。
+    CHECK(store->LiveCheckpoints() == 4);
+    for (int i = 0; i < 4; ++i) {
+        std::string loadedIdentity;
+        std::vector<std::string> loaded;
+        error.clear();
+        CHECK(store->Load(keys[i], loadedIdentity, loaded, error));
+        // staged 路径的 Load 语义（与既有 cancelOldestPendingFreesBudget 一致：它也只断言
+        // `!loaded.empty() && loaded[0]==payload`）：返回该检查点清单里的**全部**对象——
+        // 本次暂存的 payload 在前，状态 JSON 对象（kind=4）在后，所以这里是 2 个而不是 1 个。
+        // 实测证据（临时诊断打印）：i=0/#0 bytes=1024 first=112('p')、#1 bytes=203 first=123('{')。
+        const size_t expectedSize = size_t(1024) * size_t(i + 1);
+        CHECK(loaded.size() == 2);
+        CHECK(loaded[0].size() == expectedSize);
+        CHECK(loaded[0] == std::string(expectedSize, char('p' + i)));
+        CHECK(loaded[1].find(Cache::Digest("prune-prefix-" + std::to_string(i))) !=
+              std::string::npos);
+    }
+}
+
+// ④ 背压双扣守卫（对照 src/utils/disk_prefix_cache.cpp:2394-2402 的 EnqueuePipeline 修复）。
+// 时序：先让队首"被取消"（额度已归还、作业仍留在 FIFO 队首），再让受理方因 FIFO 满触发
+// "背压出队队首"——旧代码在背压路径**无条件**再扣一次 heldBytes ⇒ uint64 下溢成
+// ~1.8e19 ⇒ storeInflight 恒大于 HostLimit ⇒ 之后所有检查点被拒（服务级失效）。
+// 本用例逐轮构造该时序，断言：任何时刻 InFlightBytes() 都必须是正常量级；
+// 排空后必须精确为 0；之后的提交仍能成功并读回。
+static void backpressureDoubleSubtractGuard(const fs::path &root) {
+    using Cache = DiskPrefixCache;
+    // 下溢值 = 2^64 - 小额 ≈ 1.8446744e19；任何"正常"在途字节都远小于 2^40（1 TiB）。
+    const uint64_t kSaneCeiling = 1ull << 40;
+    std::string error;
+    const std::string identity = Cache::Digest("bp-identity");
+    const std::string family = Cache::Digest("bp-family");
+    const std::string bigPayload(256 * 1024, 'B');   // 队首：足够大，保证来不及走到 committing
+    const std::string smallPayload(1024, 's');
+    auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(store != nullptr);
+    if (!store) { std::cerr << "backpressure open: " << error << "\n"; return; }
+    auto submit = [&](const std::string &keyText, const std::string &payload,
+                      const std::string &tag) {
+        std::vector<std::pair<std::string, std::string>> staged;
+        staged.emplace_back(Cache::Digest(payload), payload);
+        Cache::Json state = Cache::Json::object{
+            {"kind", "prefix"}, {"family_identity", family}, {"length", double(256)},
+            {"prefix", Cache::Digest(tag)}};
+        error.clear();
+        return store->SubmitStaged(Cache::Digest(keyText), identity, family, state, false,
+                                   std::move(staged), error);
+    };
+    int cancellations = 0;
+    for (int round = 0; round < 32; ++round) {
+        const std::string tag = std::to_string(round);
+        // 复位：排空 FIFO，保证本轮时序确定（本用例允许使用读侧接口）。
+        std::string drainError;
+        store->ReapCheckpoint(nullptr, drainError);
+        if (!drainError.empty()) CHECK(drainError == "v4_cancelled_oldest");
+        CHECK(store->InFlightBytes() == 0);
+
+        // ① 队首 = 大作业：CancelOldestPending 只取消 !committing 的作业，受理后它来不及
+        //    走到不可逆点（committing 在 actor 认领时才置位），故取消必然命中队列里的作业。
+        CHECK(submit("bp-head-" + tag, bigPayload, "bp-head-" + tag));
+        // ② 第二笔占住 FIFO 第二格，使队列到达深度上限 2。
+        CHECK(submit("bp-second-" + tag, smallPayload, "bp-second-" + tag));
+        // ③ 取消：额度已归还，但作业仍留在 FIFO（§保最新会保留它，让丢点读侧可见）。
+        uint64_t freed = 0;
+        std::string cancelError;
+        const bool cancelled = store->CancelOldestPending(&freed, cancelError);
+        if (!cancelled) std::cerr << "[bp] round " << round << " cancel: " << cancelError << "\n";
+        CHECK(cancelled);
+        CHECK(freed > 0);
+        if (cancelled) ++cancellations;
+        // ④ 背压：FIFO 已满 ⇒ EnqueuePipeline 等队首完成并把它出队（旧代码在此二次扣减）。
+        CHECK(submit("bp-third-" + tag, smallPayload, "bp-third-" + tag));
+        // ⑤ 核心不变量：账目绝不允许下溢成天文数字。
+        const uint64_t inflight = store->InFlightBytes();
+        if (inflight >= kSaneCeiling) {
+            std::cerr << "[bp] round " << round << " InFlightBytes 下溢: " << inflight << "\n";
+        }
+        CHECK(inflight < kSaneCeiling);
+    }
+    std::fprintf(stderr, "[bp] 构造出的取消时序轮数=%d/32\n", cancellations);
+    CHECK(cancellations > 0);   // 用例前提：至少一轮真的构造出"取消后再背压出队"
+    // 排空 + 终局账目：在途必须精确归零。
+    std::string drainError;
+    store->ReapCheckpoint(nullptr, drainError);
+    if (!drainError.empty()) CHECK(drainError == "v4_cancelled_oldest");
+    CHECK(store->InFlightBytes() == 0);
+    // 下溢若发生过，预算判据会被永久毒化：后续提交必须仍能成功且可读回。
+    const auto finalObject = MakeObject(std::string(2048, 'F'), 1);
+    uint64_t sequence = 0;
+    error.clear();
+    CHECK(store->CommitCheckpoint("bp-final", identity, {finalObject},
+                                  "{\"state\":\"" + Cache::Digest("bp-final-state") + "\"}",
+                                  &sequence, error));
+    CHECK(sequence > 0);
+    std::string loadedIdentity;
+    std::vector<std::string> loaded;
+    CHECK(store->Load("bp-final", loadedIdentity, loaded, error));
+    CHECK(loaded.size() == 1 && loaded[0] == finalObject.bytes);
+    CHECK(store->LiveCheckpoints() > 0);
+}
+
 int main() {
     // 子进程模式（由 twoProcessesShareRoot 经 /proc/self/exe 再次执行本二进制触发）：
     // 打开环境变量指定的同一 root 并提交 3 笔；父进程负责全部断言。
@@ -2154,6 +2613,14 @@ int main() {
         std::cout << (failures ? "FAILED cancel\n" : "PASS cancel\n");
         return failures ? 1 : 0;
     }
+    if (std::getenv("FASTLLM_TEST_ONLY_P0GUARDS")) {   // P0 四连：撕裂尾自愈 / 发布即可读回 / 收尾归零 / 双扣守卫
+        tornTailSelfHealsOnReopen(tmp / "p0-torn-tail");
+        publishedImpliesRestorable(tmp / "p0-published");
+        pruneFinishesWithoutRead(tmp / "p0-prune");
+        backpressureDoubleSubtractGuard(tmp / "p0-backpressure");
+        std::cout << (failures ? "FAILED p0guards\n" : "PASS p0guards\n");
+        return failures ? 1 : 0;
+    }
     std::cout << "v4 store test root: " << tmp << "\n";
     try {
         writeReadRecover(tmp / "basic");
@@ -2190,6 +2657,11 @@ int main() {
         uncommittedTailBlocksAppend(tmp / "uncommitted-tail-block");
         twoProcessesShareRoot(tmp / "mp-share-root");
         v4FailpointsRecoverWithoutPhantoms(tmp / "failpoints");
+        // P0 守卫四连（2026-10-02）：撕裂尾自愈 / 发布即可读回 / 收尾归零 / 背压双扣守卫
+        tornTailSelfHealsOnReopen(tmp / "p0-torn-tail");
+        publishedImpliesRestorable(tmp / "p0-published");
+        pruneFinishesWithoutRead(tmp / "p0-prune");
+        backpressureDoubleSubtractGuard(tmp / "p0-backpressure");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;
