@@ -2191,6 +2191,9 @@ struct DiskPrefixV4Store::Impl {
         bool posted = false;
         std::atomic<bool> cancelled{false};
         bool bytesReleased = false;
+        // §保最新：committing=actor 已开始写盘（此后再取消就会回滚已写数据），由 actor 在
+        // 写第一条记录之前、在同一把 pipelineMutex 下认领；与 cancelled 互斥。
+        bool committing = false;
     };
     std::deque<std::shared_ptr<PrepJob>> pipeline;   // 受理顺序，唯一的 FIFO
     std::mutex pipelineMutex;
@@ -2432,7 +2435,7 @@ struct DiskPrefixV4Store::Impl {
         for (auto entry = pipeline.begin(); entry != pipeline.end(); ++entry) {
             const std::shared_ptr<PrepJob> &job = *entry;
             if (!job) continue;
-            if (job->posted) break;               // 已交给 actor 持久化 ⇒ 按序不可取消
+            if (job->committing) break;           // actor 已开始写盘 ⇒ 不可逆，按序不可取消
             if (job->cancelled.load()) continue;  // 已取消过，继续找下一笔
             if (!job->bytesReleased) {            // 归还额度（守卫：ReapPending/背压也用它）
                 pipelineHeldBytes -= job->heldBytes;
@@ -2668,6 +2671,21 @@ struct DiskPrefixV4Store::Impl {
             bool ok = false;
             std::string localError;
             uint64_t sequence = 0;
+            // §保最新（2026-10-01）：写第一条记录之前是**唯一**可取消的窗口。在同一把
+            // pipelineMutex 下认领（committing=true）或接受取消——与 CancelOldestPending
+            // 互斥，保证"要么被取消、要么提交"，不存在"已取消却已落盘"的中间态。
+            {
+                std::lock_guard<std::mutex> claimLock(pipelineMutex);
+                if (job->cancelled.load()) {
+                    std::lock_guard<std::mutex> doneLock(result->mutex);
+                    result->finished = true;
+                    result->ok = false;
+                    result->error = "v4_cancelled_oldest";
+                    result->done.notify_all();
+                    return;   // 一条记录都不写
+                }
+                job->committing = true;
+            }
             // P3 真机测口径（2026-10-01）：本次提交的对象字节（打印用）。必须在 move 之前算。
             uint64_t objectsBytes = 0;
             try {
