@@ -168,3 +168,30 @@ if (hostBudgetExceeded && !closed && !stopping && admission == Accepted) {
 **验收断言（真机）**：低预算档的丢点原因必须出现 `cancelled_then_still_full` 或
 `host_budget_no_victim`（不再三者混为 `host_budget_no_victim`），且**最新检查点必须被持久化**；
 CPU 侧补一条"TryAdmit 返回 CapacityUnavailable 时会先取消再重试准入"的用例。
+
+---
+
+## 9. 第三次真机验证（先取消→重试准入）：**仍为 0 次触发** ⇒ 结论：当前架构下该窗口≈0
+
+**复跑（库 `72019c03…`，`run-retryadmit.log`）**：目标负载 2048/C=1/512MiB 仍 **5 次
+`host_budget_no_victim`（durable 17）**；256/C=8/128MiB 仍 **112 次 `host_budget_no_victim`（durable 8）**
+—— 与两次修复前**逐项相同**。
+
+**至此三次尝试（posted → continue → 先取消+重试准入）都没有让取消在真机触发**，且 reason 一直是
+`host_budget_no_victim`（即 `CancelOldestPending` 返回 false）。结合 actor 侧 `committing` 裁决，
+可判定：**在当前"单 actor + FIFO 深度 2"的架构下，"最老未持久化作业可取消"的窗口实际≈0** ——
+预算真正告急时，FIFO 里那唯一的一笔已经进入 `committing`（actor 开始写盘，不可逆），
+而 `committing` 之前的那段（posted 之后、actor 认领之前）只有微秒级。
+
+**因此"过载时丢最旧、保最新"在当前架构下无法靠"取消"实现。** 可选路线（需用户拍板）：
+- **甲（改架构）**：把 FIFO 深度从 2 提高 + 让 actor 在**写第一条记录之前**留出一个显式的
+  "可取消检查点"（例如先建好整批记录缓冲、再统一 append），从而把窗口从微秒扩到毫秒级；
+  代价：改 actor 提交节奏，属并发关键路径重构，风险与工作量都明显更大。
+- **乙（改策略，务实）**：承认"丢最新"是当前架构下的过载行为，但把它**说清楚并可从预算侧避免**：
+  默认预算已是 2048 MiB（目标负载实测 **0 丢点**）；过载时丢点原因保持 `host_budget_no_victim`
+  （**可见、可审计**，不伪装成功）。文档里把"过载时保最新"标为**未达成**。
+- **丙（改准入顺序策略）**：在**受理侧**就避免"老的占住预算"——例如按"最新优先"的准入队列
+  （老的先不入队/先淘汰），从根上不需要"事后取消"。属准入策略重构。
+
+**当前状态必须如实表述**：目标负载靠默认预算 2048 达到 0 丢点；过载时**丢的是最新**，
+且原因标注为 `host_budget_no_victim`。**用户要求的"过载时保最新"尚未实现。**
