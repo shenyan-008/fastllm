@@ -19,12 +19,14 @@ static inline bool SsdColorEnabled() {
 class Qwen35PersistentCache {
     using Json = json11::Json;
     using Clock = std::chrono::steady_clock;
-    // 主机侧内存预算：默认 512 MiB，可用 FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB 覆盖
+    // 主机侧内存预算：默认 2048 MiB，可用 FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB 覆盖。
+    // 2026-10-01 实测（目标负载 interval=2048、C=1）：512 MiB 会丢 5 个检查点——丢的正是
+    // **最新 5 个**（缓存前缀停在 20480 而非 30720）；2048 MiB 同一负载丢 0。故默认改为 2048。
     static size_t HostLimit() {
         static const size_t value = [] {
             const char *text = std::getenv("FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB");
             const int mb = text != nullptr ? std::atoi(text) : 0;
-            return size_t(mb > 0 ? mb : 512) << 20;
+            return size_t(mb > 0 ? mb : 2048) << 20;
         }();
         return value;
     }
@@ -1230,6 +1232,9 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
     double exD2h=0, exStore=0, exLinear=0, exSpec=0, exCommit=0;
     // §④ 前置定位：把 linear/spec 各自拆成"打包"与"算摘要+暂存"
     double exLinearPack=0, exLinearStore=0, exSpecPack=0, exSpecStore=0;
+    // §407ms（2026-10-01）：spec 打包与 linear 段并行后，被"藏起来"的那部分墙钟时间。
+    // 打印 total_ms 是各段之和，并行后它会大于真实墙钟；用本值可还原真实墙钟。
+    double exSpecHidden=0;
     // 未计入五段的部分（实测约 357ms）：Export 内除五段之外的开销 + 段间隙
     double exSetup=0, exGap=0;
     const auto exEntry = std::chrono::steady_clock::now();
@@ -1387,19 +1392,42 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
         }
         exLinearPack += exMs(linearStart, exNow());
         const size_t linearBytes = packed.size();
+        // §407ms 安全版（2026-10-01）：spec 打包是纯 CPU（只读不可变快照 + 写本地缓冲），
+        // 与 linear 段（打包 + 等哈希池）没有任何依赖，此前却排在 linear 之后串行执行。
+        // 这里把它放到独立线程，与 linear 段重叠；linear 段实测有 94.5ms 是请求线程纯等池，
+        // 而 spec 打包只需 84.5ms CPU，正好塞得进去（101 个真机样本的中位）。
+        // 语义不变：存储/池的提交与取回顺序完全没动，只是把一段独立的 CPU 工作提前。
+        std::vector<char> speculativePacked;
+        // 本 .inc 是**在类体内部**被包含的（qwen3_5.cpp:9089），因此不能在这里 #include 任何
+        // 标准头（会把 std 嵌进类里直接编译失败——已实测踩中）。改用本文件已在使用的
+        // std::thread + std::exception_ptr 做并行，异常在 join 之后原样重抛给请求线程。
+        Json speculative;
+        double specPackMs = 0;
+        std::exception_ptr specFailure;
+        std::thread specThread([&]() {
+            try {
+                const auto specPackStart = exNow();
+                speculative = SaveSpeculative(speculativePacked, *job.snapshot);
+                specPackMs = exMs(specPackStart, exNow());
+            } catch (...) {
+                specFailure = std::current_exception();
+            }
+        });
         const auto linearStoreStart = exNow();
         auto linearChunks = StoreHashed(writer, linearBytes,[&](size_t offset,char *out,size_t count) {
             memcpy(out,packed.data()+offset,count);
         }, 1);
         exLinearStore += exMs(linearStoreStart, exNow());
         std::vector<char>().swap(packed);
-        exLinear += exMs(linearStart, exNow());
-        const auto specStart = exNow();
-        std::vector<char> speculativePacked;
-        Json speculative = SaveSpeculative(speculativePacked, *job.snapshot);
-        exSpecPack += exMs(specStart, exNow());
-        const size_t speculativeBytes = speculativePacked.size();
+        const double linearSegmentMs = exMs(linearStart, exNow());
+        exLinear += linearSegmentMs;
+        specThread.join();
+        if (specFailure) std::rethrow_exception(specFailure);
         const auto specStoreStart = exNow();
+        exSpecPack += specPackMs;
+        // 被 linear 段遮住的部分（不可能超过 linear 段本身的墙钟）。
+        exSpecHidden += std::min(specPackMs, linearSegmentMs);
+        const size_t speculativeBytes = speculativePacked.size();
         Json::array speculativeChunks;
         if (speculativeBytes > 0) {
             speculativeChunks = StoreHashed(writer, speculativeBytes,
@@ -1408,7 +1436,8 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                 }, 2);
         }
         exSpecStore += exMs(specStoreStart, exNow());
-        exSpec += exMs(specStart, exNow());
+        // exSpec 仍表示 spec 自己的工作量（打包 + 进池取回），不含被并行遮住的 linear 段墙钟。
+        exSpec += specPackMs + exMs(specStoreStart, exNow());
         const auto commitStart = exNow();
         const bool published = writer.Commit(job.key,Json::object{{"kind","prefix"},{"length",job.length},
             {"family_identity",family},{"kv_dtype",Dtype(model->kvCacheDataType)},
@@ -1435,13 +1464,13 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
             if (i == 2) hashWaitSpec = wait;
         }
         const double hashWaitStore = hashWaitMs - hashWaitLinear - hashWaitSpec;
-        printf("[Prefix SSD] export-profile: tokens=%d d2h_ms=%.1f store_ms=%.1f linear_ms=%.1f spec_ms=%.1f commit_ms=%.1f total_ms=%.1f setup_ms=%.1f linear_pack_ms=%.1f linear_store_ms=%.1f spec_pack_ms=%.1f spec_store_ms=%.1f hash_submit_ms=%.1f hash_wait_ms=%.1f hash_wait_store_ms=%.1f hash_wait_linear_ms=%.1f hash_wait_spec_ms=%.1f hash_mode=%s.\n",
+        printf("[Prefix SSD] export-profile: tokens=%d d2h_ms=%.1f store_ms=%.1f linear_ms=%.1f spec_ms=%.1f commit_ms=%.1f total_ms=%.1f setup_ms=%.1f linear_pack_ms=%.1f linear_store_ms=%.1f spec_pack_ms=%.1f spec_store_ms=%.1f hash_submit_ms=%.1f hash_wait_ms=%.1f hash_wait_store_ms=%.1f hash_wait_linear_ms=%.1f hash_wait_spec_ms=%.1f spec_hidden_ms=%.1f hash_mode=%s.\n",
                job.length,exD2h,exStore,exLinear,exSpec,exCommit,
                exD2h+exStore+exLinear+exSpec+exCommit,
                exSetup,
                exLinearPack,exLinearStore,exSpecPack,exSpecStore,
                hashSubmitMs,hashWaitMs,
-               hashWaitStore,hashWaitLinear,hashWaitSpec,
+               hashWaitStore,hashWaitLinear,hashWaitSpec,exSpecHidden,
                PooledHashEnabled() ? "pool" : "inline");
         fflush(stdout);
         // S4（计划 §17.3 要求）：每检查点采一次高水位相关量——队列、主机信用、池在途字节、
