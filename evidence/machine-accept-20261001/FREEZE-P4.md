@@ -20,7 +20,7 @@
 ## 2. 冻结前的 CPU 证据
 
 - 7 个目标全构建成功、make_exit=0、0 个 error。
-- ctest -R disk_prefix = **5/6**；唯一失败 （base a9020bef 同断言，基线既有）。
+- ctest -R disk_prefix = **5/6**；唯一失败 packedReadReuse（base a9020bef 同断言，基线既有）。
 - FASTLLM_TEST_ONLY_B7=1 = **PASS**（索引库损坏→改名留证→照日志重建）。
 - FASTLLM_TEST_ONLY_CANCEL=1 = **PASS**。
 - FASTLLM_TEST_ONLY_SHARED=1 = **PASS**（真实占用记账 + 同根共享 + 写侧并行）。
