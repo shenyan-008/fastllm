@@ -2435,7 +2435,11 @@ struct DiskPrefixV4Store::Impl {
         for (auto entry = pipeline.begin(); entry != pipeline.end(); ++entry) {
             const std::shared_ptr<PrepJob> &job = *entry;
             if (!job) continue;
-            if (job->committing) break;           // actor 已开始写盘 ⇒ 不可逆，按序不可取消
+            // §保最新（子代理复核 §3.1）：**必须 continue 而不是 break**。FIFO 深度只有 2，
+            // 真机形态通常是 [A 正在提交, B 已 posted 未认领]；见到 A 就 break 会把明明可取消的
+            // B 一起放弃 ⇒ 修复在真机上继续打不中。跳过已过不可逆点的 A 去找更旧的?不——B 比
+            // 申请准入的最新那笔**更旧**，取消它仍满足"丢最旧、保最新"；存活者顺序也不变。
+            if (job->committing) continue;        // 已过不可逆点，跳过它继续找可取消的更旧作业
             if (job->cancelled.load()) continue;  // 已取消过，继续找下一笔
             if (!job->bytesReleased) {            // 归还额度（守卫：ReapPending/背压也用它）
                 pipelineHeldBytes -= job->heldBytes;
