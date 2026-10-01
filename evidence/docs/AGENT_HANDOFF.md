@@ -377,3 +377,25 @@ P3静态待查点（尚未运行定论）：Work在异步受理后coordinator->C
 `host_budget_no_victim`；**用户要求的"过载时保最新"尚未实现**。相关证据：
 `evidence/stress-overload-20261001/{run-keepnewest.log,run-continue.log,run-retryadmit.log}`、
 `DESIGN-cancel-oldest-pending.md`（§1–§9）、`PATCH-cancel-in-actor.md`（子代理只读取证 356 行）。
+
+---
+
+## 15. 过载策略裁定（2026-10-01）：**路线 A —— 只用额度扩张兜住，"极端时保最新"记为未达成**
+
+用户裁定：**甲′ 不做**（延后取消时机不安全：配额预约会先退休别人的旧检查点，若这一笔随后作废，
+等于为未写成的检查点牺牲他人缓存，违反数据红线）。**甲/丙 也不做**。
+
+**因此当前生效的过载策略 =**
+1. **主机额度启动时自动扩张**：显式设 `FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB` 时精确使用（保留故意压小
+   额度的过载测试能力）；未设置时取 `clamp(可用内存 − 4 GiB 安全余量, 2048 MiB, 上限)`，上限默认
+   **8192 MiB**（`FASTLLM_PREFIX_CACHE_HOST_LIMIT_MAX_MB` 可改）。本机 MemAvailable ≈50 GiB ⇒ 取 8192 MiB。
+   采集脚本默认**不再传**该参数（`SSD_HOST_LIMIT_MB=0`），故正式验收会用到扩张。
+2. **极端过载（额度顶到上限仍不够）时**：仍**丢最新**，原因打印 `host_budget_no_victim`
+   （可见、可审计、不伪装成功）。**"保最新"未达成，已如实记入文档，不再作为冻结门槛。**
+
+**判据与边界**：正常/目标负载（16K/32K、interval 2048/4096、C=1 与 C=8）在 2048 MiB 下已实测 0 丢点；
+扩张后上限翻到 8192 MiB，余量更大。**256K 上下文与"额度打到上限"的极端场景未测**，属已知未验证项。
+
+**取消机制的去留**：`CancelOldestPending` / actor 层 `committing` 认领 / 先取消后重试准入 三处代码**保留**
+（CPU 用例通过、行为安全、诊断齐备：失败时打印 FIFO 现场），但**在目标负载下不会触发**，文档不得
+据此宣称"过载时保最新"。
