@@ -2391,8 +2391,15 @@ struct DiskPrefixV4Store::Impl {
             const bool headDone = WaitResult(head->result, headError);
             lock.lock();
             if (!pipeline.empty() && pipeline.front() == head) {
-                pipelineHeldBytes -= head->heldBytes;   // P3-B：背压出队也扣减
-                head->bytesReleased = true;             // §保最新：与取消路径共用同一守卫
+                // P0 修复（2026-10-02，对标审计发现）：这里**必须**先看 bytesReleased 守卫。
+                // 旧代码无条件扣减：若队首已被 CancelOldestPending 扣过（A 仍在 FIFO 且已 started 时
+                // 不会就地 finished），背压出队会**二次扣减** ⇒ uint64 下溢成 ~1.8e19 ⇒
+                // storeInflight 恒大于 HostLimit ⇒ 此后所有检查点 reason=host_budget_no_victim，
+                // 只能重启（与 R3/R6 同级的服务级失效）。
+                if (!head->bytesReleased) {
+                    pipelineHeldBytes -= head->heldBytes;   // P3-B：背压出队也扣减
+                    head->bytesReleased = true;             // §保最新：与取消路径共用同一守卫
+                }
                 pipeline.pop_front();
             }
             pipelineCv.notify_all();
