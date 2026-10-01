@@ -529,6 +529,20 @@ class Qwen35PersistentCache {
             {"speculative_head_dim", dflash ? model->dflashHeadDim : mtp ? model->head_dim : 0},
             {"dflash_window", dflash ? model->dflashSlidingWindow : 0}};
     }
+    // R5 修复（2026-10-02）：单设备"钉住预算"此前硬编码 min(256 MiB, 池/10)。
+    // KV 状态约 3.3–3.6 KB/token ⇒ 256 MiB 只能装约 73728 token，长上下文的检查点必然被拒
+    // （真机实测在 77824/79872/81920/83968 四点超限）。改为可用环境变量配置：
+    //   FASTLLM_PREFIX_CACHE_GPU_PIN_LIMIT_MB = 0 或不设 ⇒ 旧行为（min(256MiB, 池/10)）；
+    //   > 0 ⇒ 直接使用该值（MiB），仍不超过池总字节，避免把整池钉死。
+    static size_t GpuPinLimitBytes(size_t poolBytes) {
+        static const size_t configured = [] {
+            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_GPU_PIN_LIMIT_MB");
+            const long long parsed = text != nullptr ? std::atoll(text) : 0;
+            return parsed > 0 ? (size_t)parsed << 20 : (size_t)0;
+        }();
+        if (configured > 0) return std::min(configured, poolBytes);
+        return std::min(size_t(256) << 20, poolBytes / 10);
+    }
     void RefreshGpuBudget() {
         gpuBudget.clear();
         for (int layer = 0; layer < model->block_cnt; ++layer)
@@ -537,7 +551,7 @@ class Qwen35PersistentCache {
                     auto pool = ref.second;
                     gpuBudget[ref.first] += (size_t)pool->maxPages*pool->pageLen*pool->dims[2]*pool->dims[3]*pool->unitSize;
                 }
-        for (auto &budget : gpuBudget) budget.second = std::min(size_t(256)<<20,budget.second/10);
+        for (auto &budget : gpuBudget) budget.second = GpuPinLimitBytes(budget.second);
     }
     bool Ensure() {
         if (worker.joinable()) return true;
@@ -1087,18 +1101,27 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
     { std::lock_guard<std::mutex> lock(mutex);
       if (gpuBudget.empty()) RefreshGpuBudget(); // Pools may appear after skip-warmup initialization.
       auto &slot = exports[ctx];
-      if (!slot) {
-          slot = std::make_shared<ExportState>(); slot->identity = identity; slot->family = family;
-          slot->provenance = ctx->prefixCacheProvenance;
-          auto source = provenanceSources.find(slot->provenance);
-          if (source != provenanceSources.end()) slot->source = source->second;
+      auto makeSlot = [&]() {
+          auto created = std::make_shared<ExportState>();
+          created->identity = identity; created->family = family;
+          created->provenance = ctx->prefixCacheProvenance;
+          auto source = provenanceSources.find(created->provenance);
+          if (source != provenanceSources.end()) created->source = source->second;
           uint64_t kvBytes = 0;
           for (int layer = 0; layer < model->block_cnt; ++layer)
               for (int side = 0; side < 2; ++side)
                   for (auto ref : model->GetPagedKVCacheManagers(layer,side == 0))
                       kvBytes += (uint64_t)ctx->inputTokens*ref.second->dims[2]*ref.second->dims[3]*ref.second->unitSize;
-          slot->reservation = kvBytes + (ctx->inputTokens/CheckpointInterval() + ctx->multimodalPrefixSpans.size()+CheckpointJobsLimit())*SnapshotBytes(*snapshot) + (16<<20);
-      }
+          created->reservation = kvBytes + (ctx->inputTokens/CheckpointInterval() + ctx->multimodalPrefixSpans.size()+CheckpointJobsLimit())*SnapshotBytes(*snapshot) + (16<<20);
+          return created;
+      };
+      // R4 修复（2026-10-02）：ResponseContext 被复用时（上一条请求结束后 Removed 未及时清），
+      // 旧的 ExportState 会带上一条请求的 issued（真机实测 issued=8192）⇒ 本条请求开头几个小检查点
+      // 被 "capture skip: length=2048 issued=8192" 直接丢掉，永远进不了盘。兜底规则：issued 大于
+      // 本次要导出的长度，说明状态属于更早的请求，重建。
+      // **残余局限（如实）**：若新请求的首个检查点边界大于旧 issued，旧状态仍会被沿用、前段检查点
+      // 仍可能被跳过；彻底修法需要给请求绑定显式身份，另行安排。
+      if (!slot || slot->issued > length) slot = makeSlot();
       state = slot; }
     if (state->failed) return;
     if (state->issued == 0 && ctx->cacheLen > 0) {
@@ -1148,6 +1171,24 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         // 暂不激活 §8 的同 key 去重（去重接线是独立计划项，不能顺带改语义）。
         fastllm::prefix_write::Admission admission = fastllm::prefix_write::Admission::Accepted;
         fastllm::prefix_write::TicketId admittedTicket;
+        // R3 修复（2026-10-02，见 evidence/machine-accept-20261001/FIX-PLAN-long-context.md）：
+        // 准入票必须在"本笔没有真正入队"时归还。旧实现在 gpu_pin_budget 不足处直接 return（下面
+        // 的 pinned 判定），以及本函数的 catch 分支，都**没有归还票** ⇒ 每笔被 gpu_pin 拒绝的检查点
+        // 泄漏 1 个 slot + 一份 stateBytes 额度；kPinnedSlots=4 被占满后，此后每次 TryAdmit 恒返
+        // CapacityUnavailable ⇒ 整个会话再也写不进任何检查点，只能重启服务。
+        // 真机铁证：random-seg-r3 关闭时 host_credits=485408768 = 4 × 121352192（正是那 4 笔泄漏）。
+        // 守卫语义：只要走到函数出口而本笔没被 queue 接管，就 Complete(Cancelled) 归还票。
+        struct TicketGuard {
+            fastllm::prefix_write::Coordinator *coordinator = nullptr;
+            Job *job = nullptr;
+            bool handedOff = false;
+            ~TicketGuard() {
+                if (!handedOff && job != nullptr && job->admitted && coordinator != nullptr) {
+                    coordinator->Complete(job->ticket, fastllm::prefix_write::Terminal::Cancelled);
+                    job->admitted = false;
+                }
+            }
+        } ticketGuard{coordinator.get(), &job};
         if (checkpoint && coordinator && !admissionClosed.load()) {
             const fastllm::prefix_write::TicketId ticket{++captureTicketId, (uint64_t)length};
             admission = coordinator->TryAdmit(ticket, job.key + ":" + std::to_string(length),
@@ -1192,18 +1233,20 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                 }
             }
         }
+        // R6 修复（2026-10-02）：把"准入层没有容量"（票根本没发出来，例如 kPinnedSlots 被占满）
+        // 与"主机预算确实超了所以没有可牺牲者"分开报。真机 r3 的 31 次 host_budget_no_victim
+        // 实际全是前者（4 张票被 gpu_pin 路径泄漏占满），旧文案会误导排查方向。
+        const bool admissionNoCapacity =
+            admission == fastllm::prefix_write::Admission::CapacityUnavailable;
         const char *budgetReason =
-            (hostBudgetExceeded ||
-             admission == fastllm::prefix_write::Admission::CapacityUnavailable)
+            (hostBudgetExceeded || admissionNoCapacity)
                 ? (cancelledOldest ? "cancelled_then_still_full"
-                                   : (budgetPressure ? "host_budget_no_victim" : "host_budget"))
+                                   : (hostBudgetExceeded ? "host_budget_no_victim"
+                                                         : "admission_capacity_unavailable"))
                 : nullptr;
         if (closed || stopping || queue.size() >= 16 || hostBudgetExceeded ||
             admission != fastllm::prefix_write::Admission::Accepted) {
-            if (job.admitted && coordinator) {
-                // 预算判断在 TryAdmit 之后：被拒的票必须释放，否则额度泄漏。
-                coordinator->Complete(job.ticket, fastllm::prefix_write::Terminal::Cancelled);
-            }
+            // 被拒的票由函数出口的 ticketGuard 统一归还（R3 修复），此处不再单独释放，避免重复归还。
             ++skipped;
             const char *reason = closed ? "admission_closed" : stopping ? "stopping" : queue.size() >= 16 ? "queue_limit" :
                 budgetReason != nullptr ? budgetReason :
@@ -1275,6 +1318,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         printf("[PrefixCache] enqueue: tokens=%d checkpoint=%s issued=%d queued=%zu snap_mb=%.2f.\n",
                length, checkpoint ? "yes" : "no", state->issued, queue.size() + 1,
                job.stateBytes / 1048576.0); fflush(stdout);
+        ticketGuard.handedOff = true;   // 本笔已交给 queue，票的生命周期转交 worker（:1687 完成）
         queue.push_back(std::move(job)); changed.notify_one();
     } catch (const std::exception &e) {
         ++skipped; std::fprintf(stderr,"[Prefix SSD] capture skipped: %s.\n",e.what());
