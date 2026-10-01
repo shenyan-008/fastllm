@@ -2635,6 +2635,12 @@ struct DiskPrefixV4Store::Impl {
         // 这里不再重复遍历（§17.1 规则不变，只是把"拒绝"留在调用方能看到的线程上）。
         const auto encodeStart = std::chrono::steady_clock::now();
         const std::string stateText = MetadataText(value);
+        // S1-2 修复（2026-10-02，对标审计 P0-1）：**写入侧必须与解码侧对称校验**。
+        // 真机实证（random-seg r7，catalog 只读查询）：28 个 state 对象（kind=4）超过解码侧
+        // 8 MiB 上限（最大 13,833,448 B ≈ 13.2 MiB）⇒ 检查点"发布成功但读不回"
+        // （Load 侧在 v4_object_list_bytes 处直接拒绝），只在运行期表现为 ++failed 与 CACHE-WARN。
+        // 这里在**发布前**就 fail-closed：宁可显式丢点，也绝不发布一个读不回来的检查点。
+        Check(stateText.size() <= prefix_v4::kMaxObjectBytes, "v4_state_exceeds_decode_limit");
         const uint64_t encodeNs = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - encodeStart).count());
         const auto hashStart = std::chrono::steady_clock::now();
@@ -2975,6 +2981,14 @@ struct DiskPrefixV4Store::Impl {
             size_t count = 0;
             while (index + count < batch.size()) {
                 const PendingObject &item = batch[index + count];
+                // S1-2 通用缺口（2026-10-02，对标审计）：与解码侧 DecodeObjectTable(:234)/
+                // DecodeObjectList(:476) 的 `bytes > kMaxObjectBytes` 对称。单个对象超过 8 MiB，
+                // 即便能塞进 16 MiB 记录里，读侧也必然拒收（真机 r7：kind=4 有 36 个对象 >8 MiB、
+                // 最大 16.7 MB，重启日志出现 15 次 v4_object_list_bytes）⇒ 发布前 fail-closed。
+                if (item.bytes.size() > prefix_v4::kMaxObjectBytes) {
+                    error = "v4_object_exceeds_decode_limit";
+                    return false;
+                }
                 const uint64_t padded = regionBytes + ((regionBytes % 8 != 0) ? (8 - regionBytes % 8) : 0);
                 const uint64_t nextRegion = padded + item.bytes.size();
                 if (count > 0 && ProjectedBatchPayload(nextRegion, count + 1) > kBatchPayloadBudget) break;
@@ -3448,6 +3462,11 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         const uint64_t listStart = NowNs();
         const std::vector<char> listBytes = EncodeObjectList(list);
         const std::string listText(listBytes.data(), listBytes.size());
+        // S1-2 修复（2026-10-02，对标审计 P0-2）：清单也要与解码侧对称校验。
+        // 解码侧在 v4_object_list_count / v4_object_list_bytes 处硬拒（上限 4096 条 / 8 MiB），
+        // 而写入侧此前完全不校验 ⇒ 长上下文（约 13 万 token 起）会"发布成功但读不回"。
+        Check(list.size() <= prefix_v4::kMaxObjectListEntries, "v4_manifest_exceeds_decode_limit");
+        Check(listText.size() <= prefix_v4::kMaxObjectBytes, "v4_manifest_exceeds_decode_limit");
         const std::string rootHash = DiskPrefixCache::Digest(listText);
         // The list object is itself stored, so the root hash resolves to bytes.
         if (!impl->WriteObject(rootHash, kObjectKvNode, listText, error)) return false;

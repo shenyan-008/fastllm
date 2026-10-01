@@ -89,6 +89,18 @@ class Qwen35PersistentCache {
         return value;
     }
     static constexpr size_t BufferBytes = size_t(8) << 20;
+    // S1-5 修复（2026-10-02）：D2 流暂存预算（字节）。原为硬编码 64 MiB
+    // （kSlotBytes×kPinnedSlots×2）；长上下文单个检查点的分块字节远超该窗口，而提交阶段不
+    // PumpCopy ⇒ 预算一满就被拒（真机 r1–r7 每轮 2–8 次 reason=ssd_d2_submit）。默认放大到
+    // 256 MiB，可用 FASTLLM_PREFIX_CACHE_D2_STAGING_MB 覆盖；上限仍受内存约束。
+    static size_t D2StagingBudgetBytes() {
+        static const size_t value = [] {
+            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_D2_STAGING_MB");
+            const long long parsed = text != nullptr ? std::atoll(text) : 0;
+            return parsed > 0 ? (size_t)parsed << 20 : (size_t(256) << 20);
+        }();
+        return value;
+    }
     struct ExportState {
         std::unique_ptr<DiskPrefixCache::WriteSession> writer;
         std::unique_ptr<DiskPrefixCache::ReadSession> inherited;
@@ -679,7 +691,7 @@ class Qwen35PersistentCache {
                     [this](int slot, const fastllm::prefix_write::TicketId &ticket, size_t bytes) {
                         return D2CopyIntoSlot(slot, ticket, bytes);
                     },
-                    fastllm::prefix_write::kSlotBytes * fastllm::prefix_write::kPinnedSlots * 2,   // 64MiB：与 linear/spec 共用池，收紧流侧在途
+                    D2StagingBudgetBytes(),   // S1-5：默认 256 MiB（原硬编码 64 MiB），可 env 覆盖
                     hashPool.get());
                 Check(d2Stream != nullptr, "ssd_d2_stream");
             }
@@ -1003,12 +1015,18 @@ public:
             // §④ 宽版：D2-stream 的待拷贝/在途槽位也必须归零，否则退出时可能丢在途拷贝。
             const bool d2Idle = !d2Stream ||
                 (d2Stream->Pending() == 0 && d2Stream->SlotsInUse() == 0);
-            if (queue.empty() && !working && credits == 0 && pinned == 0 && d2Idle) {
+            // S1-3 修复（2026-10-02，对标审计 P0-B）：drain 必须覆盖 store 的"已受理未落盘"。
+            // 旧条件只看模型层队列/信用/钉住/D2，而 worker 把活交给 store 之后就把 working 置 false，
+            // 于是 Wait 可能在 store 备菜 FIFO 仍有未 durable 检查点时报告"排空成功" ⇒ 关停静默丢数据。
+            // 注意 InFlightBytes() 内部会做一次非阻塞收尾（PruneFinishedHead），不会把已完成作业算在途。
+            const uint64_t storeInflight = store ? store->InFlightBytes() : 0;
+            if (queue.empty() && !working && credits == 0 && pinned == 0 && d2Idle && storeInflight == 0) {
                 lock.unlock(); SaveCost(); return true;
             }
             if (changed.wait_until(lock,deadline) == std::cv_status::timeout) {
-                std::fprintf(stderr,"[Prefix SSD] drain timeout: queued=%zu working=%d host_credits=%llu pinned_gpu_bytes=%llu.\n",
-                             queue.size(),(int)working,(unsigned long long)credits,(unsigned long long)pinned);
+                std::fprintf(stderr,"[Prefix SSD] drain timeout: queued=%zu working=%d host_credits=%llu pinned_gpu_bytes=%llu store_inflight_bytes=%llu.\n",
+                             queue.size(),(int)working,(unsigned long long)credits,(unsigned long long)pinned,
+                             (unsigned long long)storeInflight);
                 lock.unlock(); SaveCost(); return false;
             }
         }

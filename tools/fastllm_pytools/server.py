@@ -125,7 +125,15 @@ class FastLLMUvicornServer(uvicorn.Server):
         if model is not None and hasattr(model, "wait_persistent_prefix_cache"):
             finished = await asyncio.to_thread(model.wait_persistent_prefix_cache, 30.0)
             if not finished:
-                logging.warning("SSD prefix cache drain timed out; only committed checkpoints survive restart")
+                # S1-3 修复（2026-10-02，对标审计 P0-C）：关停排空超时**不得静默成功**。
+                # 旧代码只打 warning，且进程照常以 0 退出 ⇒ 编排层看不出"缓存里还有已受理未落盘的数据"。
+                # 现在：打 ERROR 日志 + 注册退出码 3（atexit 里 os._exit，避免与 uvicorn 的退出流程打架），
+                # 让容器/编排层能识别"这次关停不完整"。
+                logging.error("SSD prefix cache drain timed out; only committed checkpoints survive restart "
+                              "(process will exit with code 3)")
+                import atexit
+                import os as _os
+                atexit.register(lambda: _os._exit(3))
 
     async def startup(self, sockets = None):
         global request_executor
