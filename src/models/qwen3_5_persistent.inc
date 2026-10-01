@@ -1132,22 +1132,42 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         const uint64_t storeInflight = store ? store->InFlightBytes() : 0;
         bool hostBudgetExceeded =
             (uint64_t)job.stateBytes + (uint64_t)queuedStateBytes + storeInflight > (uint64_t)HostLimit();
-        // §保最新、丢最旧（2026-10-01 用户裁定）：预算不够时**先取消 store 里最老的、尚未开工的**
-        // 已受理作业，把额度让给**最新**这一笔；只有实在没有牺牲者时才丢最新。
-        // 实测依据：目标负载丢点发生时模型层队列为空（queued_jobs=0）、预算被 store_inflight
-        // （398 MiB）占满 ⇒ 模型层没有牺牲者，只能在 store 层取消。
+        // §保最新、丢最旧（2026-10-01 用户裁定 + 真机复跑定位）：
+        // 预算不足时**先取消 store 里最老的可取消作业**（已受理、未过不可逆点），
+        // 腾出字节后**重跑一次准入**；只有重试仍拿不到票时才丢最新。
+        // 真机教训（决定性复跑 5/20/112 全 no_victim）：此前把取消写在"准入已 Accepted"之后，
+        // 而预算一满 TryAdmit 先返回 CapacityUnavailable ⇒ 取消块**根本没执行**，
+        // reason 却打印 no_victim，看起来像"找过牺牲者但没找到"。
         bool cancelledOldest = false;
         uint64_t cancelledOldestBytes = 0;
-        if (hostBudgetExceeded && !closed && !stopping && queue.size() < 16 && store &&
-            admission == fastllm::prefix_write::Admission::Accepted) {
+        const bool budgetPressure =
+            hostBudgetExceeded ||
+            admission == fastllm::prefix_write::Admission::CapacityUnavailable;
+        if (budgetPressure && !closed && !stopping && queue.size() < 16 && store) {
             std::string cancelError;
             cancelledOldest = store->CancelOldestPending(&cancelledOldestBytes, cancelError);
             if (cancelledOldest) {
                 hostBudgetExceeded = (uint64_t)job.stateBytes + (uint64_t)queuedStateBytes +
                                          (uint64_t)store->InFlightBytes() >
                                      (uint64_t)HostLimit();
+                // 腾出了额度 ⇒ **重试准入**（用新票；成功后本笔就能被受理）
+                if (!hostBudgetExceeded && checkpoint && coordinator && !admissionClosed.load() &&
+                    admission != fastllm::prefix_write::Admission::Accepted) {
+                    const fastllm::prefix_write::TicketId retryTicket{++captureTicketId, (uint64_t)length};
+                    admission = coordinator->TryAdmit(retryTicket, job.key + ":" + std::to_string(length),
+                                                      std::max<size_t>(job.stateBytes, 1), admittedTicket);
+                    if (admission == fastllm::prefix_write::Admission::Accepted) {
+                        job.ticket = admittedTicket; job.admitted = true;
+                    }
+                }
             }
         }
+        const char *budgetReason =
+            (hostBudgetExceeded ||
+             admission == fastllm::prefix_write::Admission::CapacityUnavailable)
+                ? (cancelledOldest ? "cancelled_then_still_full"
+                                   : (budgetPressure ? "host_budget_no_victim" : "host_budget"))
+                : nullptr;
         if (closed || stopping || queue.size() >= 16 || hostBudgetExceeded ||
             admission != fastllm::prefix_write::Admission::Accepted) {
             if (job.admitted && coordinator) {
@@ -1156,7 +1176,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
             }
             ++skipped;
             const char *reason = closed ? "admission_closed" : stopping ? "stopping" : queue.size() >= 16 ? "queue_limit" :
-                hostBudgetExceeded ? (cancelledOldest ? "host_budget" : "host_budget_no_victim") :
+                budgetReason != nullptr ? budgetReason :
                 admission == fastllm::prefix_write::Admission::Joined ? "dedup_joined" :
                 admission == fastllm::prefix_write::Admission::AlreadyDurable ? "already_durable" :
                 admission == fastllm::prefix_write::Admission::Stopping ? "stopping" :
