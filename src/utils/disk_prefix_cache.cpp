@@ -2322,6 +2322,30 @@ struct DiskPrefixV4Store::Impl {
         if (outSequence != nullptr) *outSequence = result->sequence;
         return true;
     }
+    // 非阻塞收尾（2026-10-02，见 evidence/machine-accept-20261001/FIX-PLAN-long-context.md）：
+    // 把"已经完成但还挂在账上"的队首作业出队并扣减在途字节。
+    // 背景（只读调研结论）：pipelineHeldBytes 只在 ReapPending / 背压出队 / CancelOldestPending
+    // 三处扣减，而 InFlightBytes() 以前刻意不做读侧收尾 ⇒ 没有新的读请求时，已完成作业的
+    // heldBytes 会一直计入主机预算判据（stateBytes + queuedStateBytes + storeInflight > HostLimit）。
+    // 实测它没造成拒写（0.5 GB / 8 GiB，占比 6~7%），属"账目不及时"的可改进缺口。
+    // 语义：只看队首；用 try_to_lock 拿 result 锁，拿不到立刻返回（**绝不等待**，不抵消异步收益）。
+    void PruneFinishedHead() {
+        bool popped = false;
+        {
+            std::lock_guard<std::mutex> lock(pipelineMutex);
+            if (pipeline.empty()) return;
+            const std::shared_ptr<PrepJob> &head = pipeline.front();
+            std::unique_lock<std::mutex> resultLock(head->result->mutex, std::try_to_lock);
+            if (!resultLock.owns_lock() || !head->result->finished) return;
+            if (!head->bytesReleased) {
+                pipelineHeldBytes -= head->heldBytes;
+                head->bytesReleased = true;
+            }
+            pipeline.pop_front();
+            popped = true;
+        }
+        if (popped) pipelineCv.notify_all();   // 释放槽位，唤醒可能被背压挡住的受理方
+    }
     // §⑥ 收尾（队首语义）：按受理顺序把 FIFO 里**全部**作业等到完成并出队——
     // 连"已受理但还没投递"的作业一起等（关服/读侧排空必须做到这一点）。
     // 失败原样上报（返回 false 并给出第一个错误），但不会中途停下不排空，
@@ -2386,6 +2410,7 @@ struct DiskPrefixV4Store::Impl {
         if (pipeline.size() > prepMaxDepth) prepMaxDepth = pipeline.size();
         lock.unlock();
         pipelineCv.notify_all();
+        PruneFinishedHead();   // 2026-10-02：受理成功后顺手收尾已完成的前序作业
         return true;
     }
     std::shared_ptr<PrepJob> NextUnstartedLocked() const {
@@ -2421,6 +2446,7 @@ struct DiskPrefixV4Store::Impl {
     }
     // 只读：已受理未持久化的在途字节（pipelineMutex 保护）。
     uint64_t InFlight() {
+        PruneFinishedHead();   // 2026-10-02：先做非阻塞收尾 —— 账目不再依赖"下一次读请求"
         std::lock_guard<std::mutex> lock(pipelineMutex);
         return pipelineHeldBytes;
     }
