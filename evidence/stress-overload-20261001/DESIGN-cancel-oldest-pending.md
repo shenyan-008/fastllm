@@ -108,3 +108,31 @@ if (hostBudgetExceeded && !closed && !stopping && admission == Accepted) {
 - 方案乙：接受"只有直接等待方能观测"，但模型层必须持有并检查该 `CommitResult`，且必须打印可见日志。
 
 **结论**：§2 的实现**保留但不足以达成"保最新"**；下一轮按 §6.1 改（这是把"最新必被持久化"真正做实的关键一步），并按 §6.2 甲案让丢点在读侧可见。
+
+---
+
+## 7. 真机复跑结论（2026-10-01，库 `32af6b12…`）：**取消路径在真实负载下不生效**
+
+三档过载复跑（`run-keepnewest.log`，全部 exit=0）：
+
+| 档 | 丢点 | 原因 | durable |
+| --- | --- | --- | --- |
+| interval=2048, C=1, host=512 MiB | 5 | **全部 `host_budget_no_victim`** | 17 |
+| interval=512, C=8, host=512 MiB | 20 | **全部 `host_budget_no_victim`** | 68 |
+| interval=256, C=8, host=128 MiB | 112 | **全部 `host_budget_no_victim`** | 8 |
+
+**丢点数与改动前完全相同 ⇒ `CancelOldestPending` 一次都没找到牺牲者。**
+根因：FIFO 深度 2，备菜线程很快把作业交给 actor，等预算真的不够时 FIFO 内作业**已全部 `posted`**；
+按"不越过已投盘者"的保序约束就不能取消。
+
+**真正已生效的缓解**只有默认预算 512→2048（目标负载实测 0 丢点）。丢点现在**可见且有归因**
+（`host_budget_no_victim`），不静默退化。
+
+### 下一步（要真正实现过载下"保最新"）
+
+取消必须能作用于 **已投给 actor、但尚未写 COMMIT** 的作业：
+- 给 `CommitResult`/投递句柄加 `cancelRequested`；
+- actor 在**写 PREPARE/COMMIT 之前**检查该标记：已请求取消 ⇒ 放弃该笔、归还额度、把结果置
+  `v4_cancelled_oldest`（读侧可见）；
+- 与"posted"共用同一把锁/同一状态机，保证"要么取消、要么提交"，不存在已取消却落盘的中间态；
+- 复跑同一三档，断言：丢点全部变成 `cancelled_oldest`，且**最新检查点必被持久化**。
