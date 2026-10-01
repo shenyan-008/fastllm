@@ -987,11 +987,14 @@ public:
             return;
         }
         std::lock_guard<std::mutex> lock(mutex);
-        if (stopping || queue.size() >= 16 || count*sizeof(float) > HostLimit()-queuedStateBytes) {
+        // P3 修复 B：把 store 在途字节也计入主机预算（只记账，不改其它行为）。
+        const uint64_t storeInflight = store ? store->InFlightBytes() : 0;
+        const bool overBudget = (uint64_t)(count*sizeof(float)) + (uint64_t)queuedStateBytes + storeInflight > (uint64_t)HostLimit();
+        if (stopping || queue.size() >= 16 || overBudget) {
             ++skipped;
             const char *reason = stopping ? "stopping" : queue.size() >= 16 ? "queue_limit" : "host_budget";
-            std::fprintf(stderr,"[Prefix SSD] write_skipped: kind=encoder reason=%s queued_jobs=%zu queue_limit=16 state_bytes=%zu queued_state_bytes=%zu host_limit=%zu.\n",
-                         reason,queue.size(),count*sizeof(float),queuedStateBytes,HostLimit());
+            std::fprintf(stderr,"[Prefix SSD] write_skipped: kind=encoder reason=%s queued_jobs=%zu queue_limit=16 state_bytes=%zu queued_state_bytes=%zu store_inflight_bytes=%llu host_limit=%zu.\n",
+                         reason,queue.size(),count*sizeof(float),queuedStateBytes,(unsigned long long)storeInflight,HostLimit());
             return;
         }
         Job job; job.key = DiskPrefixCache::Digest(encoderIdentity+key);
@@ -1122,16 +1125,26 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
             }
         }
         const bool closed = admissionClosed.load();
-        if (closed || stopping || queue.size() >= 16 ||
+        // P3 修复 B（2026-10-01·如实记账）：store 备菜 FIFO 里“已受理未持久化”的字节也要
+        // 计入主机预算（此前完全未入账 → 账外内存）。**只记账、不阻塞、不改额度释放时机**。
+        const uint64_t storeInflight = store ? store->InFlightBytes() : 0;
+        const bool hostBudgetExceeded =
+            (uint64_t)job.stateBytes + (uint64_t)queuedStateBytes + storeInflight > (uint64_t)HostLimit();
+        if (closed || stopping || queue.size() >= 16 || hostBudgetExceeded ||
             admission != fastllm::prefix_write::Admission::Accepted) {
+            if (job.admitted && coordinator) {
+                // 预算判断在 TryAdmit 之后：被拒的票必须释放，否则额度泄漏。
+                coordinator->Complete(job.ticket, fastllm::prefix_write::Terminal::Cancelled);
+            }
             ++skipped;
             const char *reason = closed ? "admission_closed" : stopping ? "stopping" : queue.size() >= 16 ? "queue_limit" :
+                hostBudgetExceeded ? "host_budget" :
                 admission == fastllm::prefix_write::Admission::Joined ? "dedup_joined" :
                 admission == fastllm::prefix_write::Admission::AlreadyDurable ? "already_durable" :
                 admission == fastllm::prefix_write::Admission::Stopping ? "stopping" :
                 admission == fastllm::prefix_write::Admission::Conflict ? "key_conflict" : "host_budget";
-            std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=%s queued_jobs=%zu queue_limit=16 checkpoint_jobs=%d checkpoint_limit=%d state_bytes=%zu queued_state_bytes=%zu host_limit=%zu.\n",
-                         length,reason,queue.size(),checkpointJobs,CheckpointJobsLimit(),job.stateBytes,queuedStateBytes,HostLimit());
+            std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=%s queued_jobs=%zu queue_limit=16 checkpoint_jobs=%d checkpoint_limit=%d state_bytes=%zu queued_state_bytes=%zu store_inflight_bytes=%llu host_limit=%zu.\n",
+                         length,reason,queue.size(),checkpointJobs,CheckpointJobsLimit(),job.stateBytes,queuedStateBytes,(unsigned long long)storeInflight,HostLimit());
             return;
         }
         for (int layer = 0; layer < model->block_cnt; ++layer) {
@@ -1436,12 +1449,14 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
         {
             std::lock_guard<std::mutex> lock(mutex);
             const uint64_t credits = coordinator ? coordinator->HostCreditsInUse() : 0;
-            printf("[Prefix SSD] ssd-watermark: queued=%zu working=%d host_credits=%llu pool_inflight=%llu d2_pending=%llu d2_slots=%d host_limit=%llu pool_peak=%llu d2_pending_peak=%llu d2_slots_peak=%llu pool_peak_total=%llu.\n",
+            const uint64_t storeInflight = store ? store->InFlightBytes() : 0;
+            printf("[Prefix SSD] ssd-watermark: queued=%zu working=%d host_credits=%llu pool_inflight=%llu d2_pending=%llu d2_slots=%d host_limit=%llu store_inflight=%llu pool_peak=%llu d2_pending_peak=%llu d2_slots_peak=%llu pool_peak_total=%llu.\n",
                    queue.size(), (int)working, (unsigned long long)credits,
                    (unsigned long long)(hashPool ? hashPool->InFlightBytes() : 0),
                    (unsigned long long)(d2Stream ? d2Stream->Pending() : 0),
                    d2Stream ? d2Stream->SlotsInUse() : 0,
                    (unsigned long long)HostLimit(),
+                   (unsigned long long)storeInflight,
                    (unsigned long long)poolInflightMax,
                    (unsigned long long)d2PendingMax,
                    (unsigned long long)d2SlotsMax,
