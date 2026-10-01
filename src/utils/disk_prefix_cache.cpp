@@ -3672,7 +3672,33 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
             return false;
         }
         impl->appendBlocked = classification == LogClassification::UncommittedTail;
-        if (impl->appendBlocked) ++impl->rebuildTail;
+        if (impl->appendBlocked) {
+            ++impl->rebuildTail;
+            // S1-1 修复（2026-10-02，对标审计 P0-3）：撕裂尾不再"永久只读"。
+            // 业界（LevelDB log_format / SQLite WAL / RocksDB 恢复）都是"**截断残尾后继续写**"；
+            // 我们此前只置 append_blocked，而全仓 8 处引用中没有任何路径能把它清回 false
+            // （Commit 与 Compact 双双永久拒绝）⇒ 一次掉电后该 root 永久只读、SSD 缓存报废。
+            // 现在：ScanControlLog 已保证残尾不含任何已 COMMIT 的根 ⇒ 把 control.log 截断到
+            // 最后一个完整记录的末尾，成功后清掉 append_blocked，使该目录**重开即自愈**。
+            // 保守原则：只有确实截断成功才解除；截断失败或无可截断则维持阻塞（fail-closed）。
+            uint64_t goodEnd = 0;
+            for (const auto &record : records) {
+                const uint64_t end = record.offset + record.header.physicalBytes;
+                if (end > goodEnd) goodEnd = end;
+            }
+            if (goodEnd < uint64_t(text.size())) {
+                std::error_code trimError;
+                std::filesystem::resize_file(impl->logPath, goodEnd, trimError);
+                if (!trimError) {
+                    impl->appendBlocked = false;
+                    std::fprintf(stderr, "[Prefix SSD] control log torn tail truncated: %llu -> %llu bytes (append unblocked).\n",
+                                 (unsigned long long)text.size(), (unsigned long long)goodEnd);
+                } else {
+                    std::fprintf(stderr, "[Prefix SSD] control log truncate failed: %s (append stays blocked).\n",
+                                 trimError.message().c_str());
+                }
+            }
+        }
         else ++impl->rebuildValid;
         std::map<uint64_t, PrepareRecord> pending;
         std::map<uint64_t, prefix_v4::MetadataRecord> pendingDescriptors;
