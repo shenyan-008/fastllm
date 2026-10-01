@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -22,6 +25,34 @@ std::string TicketKey(uint64_t requestId, uint64_t sequence) {
 // 并预留"完成工作区"，避免账本被快照占满后前序任务无法完成（方案 §7.3）。
 // §8.6：完成缓存必须有界，不能无限保留旧描述。
 constexpr size_t kDurableCacheEntries = 4096;
+
+// S1-4「票/额度租约看门狗」参数（业界依据：LMCache 的 pin_timeout_sec=300 +
+// 后台 PinMonitor 周期强制解锁；Mooncake 的 lease TTL）。
+// 为什么需要：协调器的额度与 kPinnedSlots 准入票此前只能在显式 Complete() 时归还。
+// 真机事故（见 qwen3_5_persistent.inc 的 R3/R6 注释）：4 张票因一次守卫遗漏被泄漏，
+// kPinnedSlots=4 被占满后 TryAdmit 恒返 CapacityUnavailable ⇒ 整个会话再也写不进
+// 任何检查点，只能重启服务。这里给每张已发票加租约，超时由看门狗强制回收。
+// 默认值理由：TTL=300000 ms（=300 s，对齐 LMCache 的 pin_timeout_sec=300，远大于
+// 正常写时长，保守），扫描周期=30000 ms（=30 s，最多让泄漏票多占 30 s，又能及时
+// 救回会话）。可用 FASTLLM_PREFIX_CACHE_LEASE_TIMEOUT_MS /
+// FASTLLM_PREFIX_CACHE_LEASE_CHECK_INTERVAL_MS 覆盖（CPU 用例用来把 TTL 压到毫秒级）。
+constexpr uint64_t kLeaseTimeoutDefaultMs = 300000;
+constexpr uint64_t kLeaseCheckIntervalDefaultMs = 30000;
+
+// 读正整数环境变量；缺失/不可解析/为 0 一律回退保守默认值——0 会让第一轮扫描
+// 立刻回收所有在途票，绝不允许成为（哪怕是误配导致的）实际行为。
+uint64_t EnvLeaseMs(const char *name, uint64_t fallback) {
+    const char *text = std::getenv(name);
+    if (text == nullptr || *text == '\0') return fallback;
+    errno = 0;
+    char *end = nullptr;
+    const unsigned long long parsed = std::strtoull(text, &end, 10);
+    if (errno != 0 || end == text || parsed == 0) return fallback;
+    return uint64_t(parsed);
+}
+
+// S1-4：看门狗累计回收票数（单调不减）。只用于诊断/快照读取，不参与任何决策。
+std::atomic<uint64_t> gLeaseExpiredTotal{0};
 
 class HostLedger final : public BudgetLedger {
 public:
@@ -68,8 +99,14 @@ public:
     explicit CoordinatorImpl(uint64_t hostLimitBytes, std::unique_ptr<DedupRegistry> dedup)
         : ledger_(hostLimitBytes),
           dedup_(dedup ? std::move(dedup)
-                       : CreateDedupRegistry(1, kDurableCacheEntries)) {
+                       : CreateDedupRegistry(1, kDurableCacheEntries)),
+          leaseTimeoutMs_(EnvLeaseMs("FASTLLM_PREFIX_CACHE_LEASE_TIMEOUT_MS",
+                                     kLeaseTimeoutDefaultMs)),
+          leaseCheckIntervalMs_(EnvLeaseMs("FASTLLM_PREFIX_CACHE_LEASE_CHECK_INTERVAL_MS",
+                                           kLeaseCheckIntervalDefaultMs)) {
         for (int i = 0; i < kHashWorkers; ++i) workers_.emplace_back([this] { HashLoop(); });
+        // S1-4：租约看门狗线程。生命周期与哈希 worker 一样由 Stop() 统一接管。
+        leaseWorker_ = std::thread([this] { LeaseLoop(); });
     }
     ~CoordinatorImpl() override { Stop(); }
 
@@ -123,11 +160,22 @@ public:
             auto &expected = expected_[ticket.requestId];
             // 同请求必须严格按 sequence 消费：后面的检查点不得越过缺失的前序。
             if (ticket.sequence != expected) return Terminal::Failed;
-            ++expected;
             const std::string key = TicketKey(ticket.requestId, ticket.sequence);
+            // S1-4：只有"仍在租约里"（额度/slot 还没被归还）的票才允许入队。若这张票
+            // 已被看门狗回收（已 FAILED），迟到的 Submit 会让 HashLoop 二次归还同一份
+            // 额度/slot，把别的在途票的账记少。正常准入路径一定有租约，故不受影响。
+            if (leases_.count(key) == 0) return Terminal::Failed;
+            ++expected;
             reserved = reserved_[key];
             reserved_.erase(key);
             states_[key] = TicketState::HASHING;
+            // S1-4：状态推进到 HASHING ⇒ 刷新"最后一次推进时间"；额度已移交给
+            // jobs_（由 HashLoop 归还），看门狗只会回收"连队列里也找不到"的僵尸票。
+            const auto lease = leases_.find(key);
+            if (lease != leases_.end()) {
+                lease->second.submitted = true;
+                lease->second.lastProgress = std::chrono::steady_clock::now();
+            }
         }
         jobs_.push_back({ticket, std::move(chunks), reserved});
         ready_.notify_one();
@@ -160,15 +208,85 @@ public:
     void Complete(const TicketId &ticket, Terminal state) override {
         std::lock_guard<std::mutex> lock(mutex_);
         const std::string id = TicketKey(ticket.requestId, ticket.sequence);
+        // S1-4：只有"确实还占着额度/slot"的票才减槽位。看门狗可能已经回收过这张票
+        // （Submit 路径下 HashLoop 也可能已经归还），迟到的 Complete 若仍无条件递减，
+        // 就会替别的在途票把槽位记少。这一改动只影响"票已不在本层"的调用。
+        const bool slotHeld = reserved_.count(id) != 0 || leases_.count(id) != 0;
         const auto found = reserved_.find(id);
         if (found != reserved_.end()) {
             // 释放准入时预留的额度：失败路径同样必须释放，否则账本永远清不了零。
             ledger_.Release(found->second);
             reserved_.erase(found);
         }
-        if (activeSlots_ > 0) --activeSlots_;
+        if (slotHeld && activeSlots_ > 0) --activeSlots_;
         const auto key = dedupKeys_.find(id);
         if (key != dedupKeys_.end()) { inFlight_.erase(key->second); dedupKeys_.erase(key); }
+        // S1-4：显式归还即租约结束，看门狗不再持有这张票（否则 TTL 后会重复回收）。
+        leases_.erase(id);
+        FinalizeLocked(id, state);
+    }
+
+    uint64_t HostCreditsInUse() const override { return ledger_.InUse(); }
+
+    void Stop() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_) return;
+            stopping_ = true;
+        }
+        ready_.notify_all();
+        // S1-4：先唤醒看门狗线程并 join，确保析构后不会再有人访问任何成员；
+        // join 顺序只影响退出速度，不引入新的锁序（两者都在 mutex_ 之外被 join）。
+        leaseCv_.notify_all();
+        if (leaseWorker_.joinable()) leaseWorker_.join();
+        for (auto &worker : workers_) if (worker.joinable()) worker.join();
+        workers_.clear();
+    }
+
+private:
+    struct Job {
+        TicketId ticket;
+        std::vector<HashedChunk> chunks;
+        uint64_t reserved = 0;
+    };
+
+    // S1-4：一张已发票的租约（参数见文件顶部）。admittedAt 只用于诊断；
+    // lastProgress 是判超时的唯一依据——只有"确实超过 TTL 且期间没有任何状态
+    // 推进（Submit / 进入哈希）"才回收，正常写期间每次推进都会刷新它。
+    struct Lease {
+        TicketId ticket;
+        uint64_t bytes = 0;      // 该票占用的 host 额度
+        bool submitted = false;  // 额度已移交给 jobs_（由 HashLoop 归还）
+        std::chrono::steady_clock::time_point admittedAt;
+        std::chrono::steady_clock::time_point lastProgress;
+    };
+
+    // 共用的资源准入（预算 + K 个 pinned slot）：两条去重路径都走这里，
+    // 保证"占满即拒绝、不等待"的语义只有一份实现。
+    bool ReserveLocked(const TicketId &ticket, const std::string &key, uint64_t estimatedBytes,
+                       TicketId &out) {
+        // K 个 pinned slot 是拷贝并发的准入门槛；占满即拒绝，**不等待**。
+        if (activeSlots_ >= kPinnedSlots) return false;
+        // 始终给"完成工作区"留出余量，避免账本满时已接收的任务无法收尾。
+        if (!ledger_.AcquireLocked(estimatedBytes)) return false;
+        ++activeSlots_;
+        inFlight_.insert(key);
+        const std::string id = TicketKey(ticket.requestId, ticket.sequence);
+        states_[id] = TicketState::ADMITTED;
+        reserved_[id] = estimatedBytes;
+        dedupKeys_[id] = key;
+        expected_[ticket.requestId] = 0;
+        // S1-4：发票即建立租约（admit 时间戳 + 最后推进时间）。此后若调用方漏调
+        // Complete()，TTL 到期由看门狗强制回收额度与 slot，而不是拖垮整个会话。
+        const auto admittedAt = std::chrono::steady_clock::now();
+        leases_[id] = Lease{ticket, estimatedBytes, false, admittedAt, admittedAt};
+        out = ticket;
+        return true;
+    }
+
+    // 票据终态落到状态表与去重登记表（§8.4/§8.6）。正常 Complete 与 S1-4 看门狗
+    // 回收共用这一份实现，保证"失败绝不伪造 durable、waiters 一律 FAILED"只有一份语义。
+    void FinalizeLocked(const std::string &id, Terminal state) {
         states_[id] = state == Terminal::Committed ? TicketState::COMMITTED
                     : state == Terminal::Cancelled ? TicketState::CANCELLED : TicketState::FAILED;
         // §8.4/§8.6：终态必须落到去重登记表上。owner 成功才写 durable；失败时
@@ -198,43 +316,80 @@ public:
         dedupTickets_.erase(dedupTicket);
     }
 
-    uint64_t HostCreditsInUse() const override { return ledger_.InUse(); }
-
-    void Stop() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
+    // S1-4 看门狗主循环：周期扫描，只在 Stop() 时退出。锁序沿用既有约定——
+    // 全程只持 mutex_，账本/去重表都在 mutex_ 之内被调用，与 Complete/HashLoop 完全一致。
+    void LeaseLoop() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (!stopping_) {
+            leaseCv_.wait_for(lock,
+                              std::chrono::milliseconds(static_cast<long long>(leaseCheckIntervalMs_)),
+                              [this] { return stopping_; });
             if (stopping_) return;
-            stopping_ = true;
+            ScanLeasesLocked();
         }
-        ready_.notify_all();
-        for (auto &worker : workers_) if (worker.joinable()) worker.join();
-        workers_.clear();
     }
 
-private:
-    struct Job {
-        TicketId ticket;
-        std::vector<HashedChunk> chunks;
-        uint64_t reserved = 0;
-    };
+    void ScanLeasesLocked() {
+        const auto now = std::chrono::steady_clock::now();
+        std::vector<std::string> expired;
+        for (const auto &entry : leases_) {
+            // "确实超过 TTL 且期间无任何推进"才入选；只收集 id，避免边遍历边改容器。
+            if (now - entry.second.lastProgress >=
+                std::chrono::milliseconds(static_cast<long long>(leaseTimeoutMs_))) {
+                expired.push_back(entry.first);
+            }
+        }
+        for (const auto &id : expired) ExpireLeaseLocked(id, now);
+    }
 
-    // 共用的资源准入（预算 + K 个 pinned slot）：两条去重路径都走这里，
-    // 保证"占满即拒绝、不等待"的语义只有一份实现。
-    bool ReserveLocked(const TicketId &ticket, const std::string &key, uint64_t estimatedBytes,
-                       TicketId &out) {
-        // K 个 pinned slot 是拷贝并发的准入门槛；占满即拒绝，**不等待**。
-        if (activeSlots_ >= kPinnedSlots) return false;
-        // 始终给"完成工作区"留出余量，避免账本满时已接收的任务无法收尾。
-        if (!ledger_.AcquireLocked(estimatedBytes)) return false;
-        ++activeSlots_;
-        inFlight_.insert(key);
-        const std::string id = TicketKey(ticket.requestId, ticket.sequence);
-        states_[id] = TicketState::ADMITTED;
-        reserved_[id] = estimatedBytes;
-        dedupKeys_[id] = key;
-        expected_[ticket.requestId] = 0;
-        out = ticket;
-        return true;
+    // 回收一张超时票：释放额度与 slot、复用既有 Terminal::Failed 语义落终态、
+    // 通知去重登记表（waiters 一并 FAILED），并打一行可诊断日志。
+    void ExpireLeaseLocked(const std::string &id, std::chrono::steady_clock::time_point now) {
+        const auto leaseEntry = leases_.find(id);
+        if (leaseEntry == leases_.end()) return;
+        const Lease lease = leaseEntry->second;
+        // 额度归属只有两处：未提交的票在 reserved_，已提交的票在 jobs_（HashLoop 归还）。
+        // 两处都找不到说明 HashLoop 正持有该任务（取走后、归还前）——它一定会归还，
+        // 这里**不重复回收**，留给 HashLoop 收尾，避免双重 Release / 双重减槽。
+        uint64_t bytes = 0;
+        bool reclaimed = false;
+        const auto reserved = reserved_.find(id);
+        if (reserved != reserved_.end()) {
+            bytes = reserved->second;
+            reserved_.erase(reserved);
+            reclaimed = true;
+        } else {
+            for (auto job = jobs_.begin(); job != jobs_.end(); ++job) {
+                if (job->ticket == lease.ticket) {
+                    bytes = job->reserved;
+                    jobs_.erase(job);   // 摘掉任务，HashLoop 不会再为它归还额度
+                    reclaimed = true;
+                    break;
+                }
+            }
+        }
+        if (!reclaimed) return;
+        leases_.erase(leaseEntry);
+        ledger_.Release(bytes);
+        if (activeSlots_ > 0) --activeSlots_;
+        const auto key = dedupKeys_.find(id);
+        if (key != dedupKeys_.end()) { inFlight_.erase(key->second); dedupKeys_.erase(key); }
+        // 复用既有 Terminal 语义（Failed），不新造状态机。
+        FinalizeLocked(id, Terminal::Failed);
+        const uint64_t heldMs = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - lease.admittedAt).count());
+        const uint64_t idleMs = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - lease.lastProgress).count());
+        const uint64_t total = ++gLeaseExpiredTotal;
+        // 一行可诊断日志：哪张票被回收、总持有多久、期间多久没有推进、归还多少字节、累计回收数。
+        std::fprintf(stderr,
+                     "[Prefix Write] lease_timeout: ticket=%llu:%llu held_ms=%llu bytes=%llu "
+                     "idle_ms=%llu lease_expired_total=%llu.\n",
+                     (unsigned long long)lease.ticket.requestId,
+                     (unsigned long long)lease.ticket.sequence,
+                     (unsigned long long)heldMs, (unsigned long long)bytes,
+                     (unsigned long long)idleMs, (unsigned long long)total);
+        std::fflush(stderr);
     }
 
     void HashLoop() {
@@ -256,7 +411,10 @@ private:
                 // 任务同样必须归还额度，否则账本永远清不了零。
                 ledger_.Release(job.reserved);
                 --activeSlots_;
-                states_[TicketKey(job.ticket.requestId, job.ticket.sequence)] = TicketState::COMMITTED;
+                const std::string id = TicketKey(job.ticket.requestId, job.ticket.sequence);
+                states_[id] = TicketState::COMMITTED;
+                // S1-4：额度与 slot 已归还 ⇒ 租约结束，看门狗不再扫描这张票。
+                leases_.erase(id);
             }
         }
     }
@@ -281,6 +439,13 @@ private:
     uint64_t nextDedupTicket_ = 1;
     int activeSlots_ = 0, activeJobs_ = 0;
     bool stopping_ = false;
+    // S1-4 租约看门狗：参数在构造时读一次（环境变量覆盖见文件顶部），线程在
+    // Stop()/析构时被唤醒并 join，保证不会在成员析构后访问任何成员。
+    uint64_t leaseTimeoutMs_ = kLeaseTimeoutDefaultMs;
+    uint64_t leaseCheckIntervalMs_ = kLeaseCheckIntervalDefaultMs;
+    std::map<std::string, Lease> leases_;   // 只有"仍占着额度/slot"的票在这里
+    std::condition_variable leaseCv_;
+    std::thread leaseWorker_;
 };
 
 std::unique_ptr<Coordinator> CreateCoordinator(uint64_t hostLimitBytes) {
@@ -291,6 +456,10 @@ std::unique_ptr<Coordinator> CreateCoordinator(uint64_t hostLimitBytes,
                                                std::unique_ptr<DedupRegistry> dedup) {
     return std::unique_ptr<Coordinator>(new CoordinatorImpl(hostLimitBytes, std::move(dedup)));
 }
+
+// S1-4：看门狗累计回收的票数。新增的诊断读取点，不改动冻结的 Coordinator 接口
+// （无新虚函数、无布局变化）；快照侧可自行决定是否打印。
+uint64_t PrefixWriteLeaseExpiredTotal() { return gLeaseExpiredTotal.load(); }
 
 } // namespace prefix_write
 } // namespace fastllm
@@ -564,12 +733,20 @@ public:
             if (slot + 1 > slotPeak_) slotPeak_ = slot + 1;
             const TicketId ticket = head.ticket;
             const size_t bytes = head.bytes;
+            // INV-1 修复（2026-10-02，只读调研确认为潜在缺陷）：**先把槽位登记进"待取回"队列，
+            // 再让哈希池看见这次提交**。旧顺序是先 Submit 后 push：池条目一旦可见就可能被取回，
+            // 而取回路径 TakeOrderedChunk 在 `hashSlots_` 为空时直接 `return false` ——
+            // 池侧已销账、分块被丢弃、该槽还会在稍后被 push 进队列并永久漏掉
+            // （漏满 kPinnedSlots=4 后 PumpCopy 恒无空槽 ⇒ D2 流永久停摆 ⇒ ssd_d2_submit 丢点）。
+            // 当前由唯一 worker 线程串行驱动，该窗口不可达；登记前移后窗口彻底消失。
+            hashSlots_.push_back(slot);
             lock.unlock();
             std::string payload = copy_ ? copy_(slot, ticket, bytes) : std::string();
             const bool accepted = (shared_ ? shared_ : pool_.get())->Submit(ticket, std::move(payload));
             lock.lock();
             if (!accepted) {
-                // 哈希池拒收（预算/停止）：立刻归还槽位并报失败，不能假装成功。
+                // 哈希池拒收（预算/停止）：撤销预登记（该池条目从未可见，故必在队尾）并归还槽位。
+                if (!hashSlots_.empty() && hashSlots_.back() == slot) hashSlots_.pop_back();
                 slots_->Release(slot);
                 pending_.pop_front();
                 pendingBytes_ -= bytes;
@@ -579,8 +756,7 @@ public:
             ++copies_;
             pending_.pop_front();
             pendingBytes_ -= bytes;
-            // 槽位先记在"待取回"队列里，等到摘要被取走才释放（§6.1 第 2 条）。
-            hashSlots_.push_back(slot);
+            // 槽位已在解锁前登记，等到摘要被取走才释放（§6.1 第 2 条）。
         }
     }
 

@@ -296,6 +296,12 @@ std::unique_ptr<DedupRegistry> CreateDedupRegistry(uint64_t generation, size_t m
 std::unique_ptr<Coordinator> CreateCoordinator(uint64_t hostLimitBytes,
                                                std::unique_ptr<DedupRegistry> dedup);
 
+// S1-4「票/额度租约看门狗」：累计被看门狗强制回收（lease_timeout）的票数，单调不减。
+// 这是**新增的诊断读取点**，不属于上面冻结的 Coordinator 接口：不新增虚函数、不改任何
+// 既有结构与布局，只有读取时才产生差异（不读也完全不影响行为）。打印点见
+// `[Prefix Write] lease_timeout:` 日志；是否把它接进快照由快照侧自行决定。
+uint64_t PrefixWriteLeaseExpiredTotal();
+
 } // namespace prefix_write
 } // namespace fastllm
 #endif
