@@ -287,10 +287,10 @@ static void v4CacheInterface(const fs::path &root) {
         // §14：提交等待必须拆成"排队"与"执行"两段；本次提交至少执行过，计数必须动。
         CHECK(profile["actor_queued_calls"].number_value() + profile["actor_inline_calls"].number_value() > 0);
         CHECK(profile["actor_exec_ms"].number_value() > 0);
-        // §22.4.4 乙案：默认不重算写侧摘要 → 计数应为 0（严格模式的对应断言见
-        // strictVerifyOffStillSafe，两处合起来证明开关两侧行为都被测到）。
+        // 2026-10-01 用户裁定：写侧复算**默认打开**（已接入并行、校验能力不减）→ 未设环境变量时
+        // 计数必须 > 0；显式设 0 才关闭，那一侧见 strictVerifyOffStillSafe。
         unsetenv("FASTLLM_PREFIX_CACHE_STRICT_VERIFY");
-        CHECK(profile["object_verify_bytes"].number_value() == 0);
+        CHECK(profile["object_verify_bytes"].number_value() > 0);
         CHECK(profile["actor_cpu_ms"].number_value() > 0);
         // 状态正文确实被序列化并摘要过：字节数必须大于 0（否则计数是死的）。
         CHECK(profile["metadata_bytes"].number_value() > 0);
@@ -487,9 +487,10 @@ static void storeVerifiedUsesHashPool(const fs::path &root) {
             {"kind", "prefix"}, {"length", double(1024)}, {"kv_dtype", "fp8_e4m3"},
             {"provenance", "native"}, {"prefix", Cache::Digest("prefix")}, {"chunks", chunks}};
         CHECK(writer.Commit(key, state));
-        // 默认（乙）：写侧不重算；甲的收益正来自这里 —— 摘要由池并行算出，不进提交路径。
+        // 2026-10-01 起写侧复算默认打开（并行执行）；本用例只断言"池化提交路径本身可用"，
+        // 因此校验计数应为 > 0，而不再是 0。
         const auto profile = cache.StorageProfile();
-        CHECK(profile["object_verify_bytes"].number_value() == 0);
+        CHECK(profile["object_verify_bytes"].number_value() > 0);
     }
     {
         Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
@@ -550,7 +551,8 @@ static void strictVerifyOffStillSafe(const fs::path &root) {
     const auto object = MakeObject(std::string(4096, 'B'), 1);
     const std::string key = DiskPrefixCache::Digest("strict-key");
     const std::string identity = DiskPrefixCache::Digest("strict-identity");
-    unsetenv("FASTLLM_PREFIX_CACHE_STRICT_VERIFY");
+    // 2026-10-01：写侧复算默认是"开"；本用例专门验证"显式关闭"这一侧，故显式设 0。
+    setenv("FASTLLM_PREFIX_CACHE_STRICT_VERIFY", "0", 1);
     {
         auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
         CHECK(store != nullptr);
@@ -1836,6 +1838,90 @@ static void selfCheckManifestDetectsMissingEntries(const fs::path &root) {
     }
 }
 
+// §17.1 B7：索引数据库（SQLite 投影）**被删除或被损坏**之后，程序必须能**照控制
+// 日志重建**出索引，且数据一条不丢。语义边界（fail-closed + 照日志重建）：
+//   · catalog.sqlite3 只是"投影"，唯一权威是 v4/control.log；
+//   · 投影**缺失** → 直接照日志重建（情形 A）；
+//   · 投影**损坏** → 不得带着可疑投影继续服务（fail-closed），但同样必须把它当作
+//     "可丢弃的投影"照日志重建，而不是把 SQLITE_NOTADB 直接升级成"整个缓存打不开"（情形 B）。
+// 本用例把两种情形都写成**明确断言**：如果产品做不到，用例就应当失败。
+static void sqliteCatalogLossRebuildsFromLog(const fs::path &root) {
+    std::string error;
+    const std::string identity = DiskPrefixCache::Digest("b7-identity");
+    // 3 个检查点，key/内容都不同：任意一个读不回或字节变了都算"丢数据"。
+    const auto first = MakeObject(std::string(4096, 'a'), 1);
+    const auto second = MakeObject(std::string(4096, 'b'), 1);
+    const auto third = MakeObject(std::string(4096, 'c'), 1);
+    const std::vector<std::pair<std::string, DiskPrefixV4Store::Object>> expected = {
+        {"b7-1", first}, {"b7-2", second}, {"b7-3", third},
+    };
+    const uint64_t expectedBytes = first.bytes.size() + second.bytes.size() + third.bytes.size();
+
+    // 准备：同一个 identity 下提交 3 个检查点。
+    {
+        auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) { std::cerr << "b7 prepare open: " << error << "\n"; return; }
+        for (const auto &item : expected) {
+            uint64_t sequence = 0;
+            CHECK(store->Commit(item.first, identity, {item.second}, &sequence, error));
+        }
+        CHECK(store->LiveCheckpoints() == 3);
+        CHECK(store->LiveBytes() == expectedBytes);
+    }   // store 析构 = 关闭；此后才允许破坏索引库文件
+
+    const fs::path catalog = fs::path(root) / "v4" / "catalog.sqlite3";
+    CHECK(fs::exists(catalog));
+
+    // 重开后统一校验：索引确实可从控制日志重建，且数据逐字节一致、记账口径正确。
+    // 情形 A/B 都走这一段，确保两条路径的期望完全相同（B7 要求"一条不丢"）。
+    auto verifyRebuilt = [&](const char *stage) {
+        error.clear();
+        auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+        CHECK(store != nullptr);   // 核心断言：删/坏索引都不得让 Open 失败
+        if (!store) {
+            std::cerr << "b7 " << stage << " reopen failed: " << error << "\n";
+            return;
+        }
+        CHECK(store->LiveCheckpoints() == 3);
+        for (const auto &item : expected) {
+            std::string loadedIdentity;
+            std::vector<std::string> loaded;
+            const bool ok = store->Load(item.first, loadedIdentity, loaded, error);
+            CHECK(ok);
+            CHECK(loadedIdentity == identity);
+            CHECK(loaded.size() == 1 && loaded[0] == item.second.bytes);
+        }
+        // 2026-10-01 记账修复：重建后 roots.bytes 必须是**真实占用**（旧实现写死 0）。
+        // 3 个对象各 4096 字节、互不相同 → LiveBytes() 必须恰好等于 3×4096。
+        CHECK(store->LiveBytes() > 0);
+        CHECK(store->LiveBytes() == expectedBytes);
+    };
+
+    // 情形 A —— 索引库被删除（连同可能存在的 -wal/-shm）。缺投影必须照日志重建。
+    {
+        std::error_code ignored;
+        fs::remove(catalog, ignored);
+        fs::remove(fs::path(catalog.string() + "-wal"), ignored);
+        fs::remove(fs::path(catalog.string() + "-shm"), ignored);
+    }
+    CHECK(!fs::exists(catalog));
+    verifyRebuilt("catalog-deleted");
+
+    // 情形 B —— 索引库被损坏：清空后覆盖 4096 字节垃圾（0x5A，不是合法 SQLite 头）。
+    // §17.1 B7 要求：Open 仍须成功并**照控制日志重建**，3 个检查点全部读回。
+    // 明确断言（不迁就实现）：若这里失败，说明实现把 SQLITE_NOTADB 直接当致命错误
+    // （Database 构造/PRAGMA 抛异常 → Open 的 catch 只返回 nullptr），而不是把 catalog
+    // 当可丢弃投影重建 —— 这是产品缺陷，不是用例过严。
+    {
+        std::ofstream out(catalog, std::ios::binary | std::ios::trunc);
+        const std::string garbage(4096, '\x5A');
+        out.write(garbage.data(), garbage.size());
+    }
+    CHECK(fs::file_size(catalog) == 4096);
+    verifyRebuilt("catalog-corrupt");
+}
+
 int main() {
     const fs::path tmp = TempRoot();
     if (std::getenv("FASTLLM_TEST_ONLY_CHUNKDEDUP")) {
@@ -1872,9 +1958,15 @@ int main() {
         std::cout << (failures ? "FAILED shared\n" : "PASS shared\n");
         return failures ? 1 : 0;
     }
+    if (std::getenv("FASTLLM_TEST_ONLY_B7")) {   // §17.1 B7：索引库删除/损坏后照控制日志重建
+        sqliteCatalogLossRebuildsFromLog(tmp / "b7-index-loss");
+        std::cout << (failures ? "FAILED b7\n" : "PASS b7\n");
+        return failures ? 1 : 0;
+    }
     std::cout << "v4 store test root: " << tmp << "\n";
     try {
         writeReadRecover(tmp / "basic");
+        sqliteCatalogLossRebuildsFromLog(tmp / "b7-index-loss");
         unfinishedTailPublishesNothing(tmp / "tail");
         corruptLogFailsClosed(tmp / "corrupt");
         quotaEvictionAndCompaction(tmp / "quota");

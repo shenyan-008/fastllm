@@ -30,6 +30,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 PROJECT_ROOT = Path('/mnt/nvme/LLM/0925')
@@ -133,6 +134,73 @@ def preflight(repo, port):
         report['problems'].append('已有 ftllm 进程在跑')
     report['library_exists'] = (Path(repo) / 'build-rewrite/tools/ftllm/libfastllm_tools.so').exists()
     return not report['problems'], report
+
+
+GPU_WAIT_INDICES = tuple(range(5, 10))  # GPU5-9
+
+
+def wait_for_gpu_idle(run_dir, timeout_seconds=180, threshold_mib=500, poll_seconds=3):
+    """阶段开始前等待 GPU5-9 显存回落到安全水位。
+
+    - 用 nvidia-smi --query-gpu=index,memory.used 取所有卡，只看索引 5..9；
+    - 合计显存 < threshold_mib 视为空闲 -> 返回 True；
+    - 超时或 nvidia-smi 查询失败 -> 返回 False（查询失败**绝不**当作空闲），并打印清晰原因；
+    - 每次轮询结果（时间戳 + 合计 MiB）追加写入 run-dir/logs/gpu-wait.log，便于事后核对。
+    """
+    log_path = Path(run_dir) / 'logs' / 'gpu-wait.log'
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    watched = {str(index) for index in GPU_WAIT_INDICES}
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+
+    def note(message):
+        with open(log_path, 'a', encoding='utf-8') as stream:
+            stream.write(message + '\n')
+
+    def fail(reason):
+        note('%s\tQUERY-FAIL\t%s' % (now(), reason))
+        print('[runner] 等待 GPU 显存回落失败：%s' % reason)
+        return False
+
+    while True:
+        try:
+            smi = subprocess.run(
+                ['nvidia-smi', '--query-gpu=index,memory.used',
+                 '--format=csv,noheader,nounits'],
+                capture_output=True, text=True)
+        except FileNotFoundError:
+            return fail('nvidia-smi 不存在，无法确认 GPU5-9 显存（不视为空闲）')
+        if smi.returncode != 0:
+            return fail('nvidia-smi 查询失败（returncode=%d，不视为空闲）%s' % (
+                smi.returncode, (smi.stderr or '').strip()))
+        total_mib, seen = 0, set()
+        try:
+            for line in smi.stdout.strip().splitlines():
+                if not line.strip():
+                    continue
+                index, mem = [item.strip() for item in line.split(',')]
+                if index in watched:
+                    total_mib += int(float(mem))
+                    seen.add(index)
+        except (ValueError, IndexError):
+            return fail('nvidia-smi 输出无法解析（不视为空闲）：%r' % smi.stdout)
+        if watched - seen:
+            return fail('nvidia-smi 未返回 GPU %s，无法确认显存（不视为空闲）'
+                        % ','.join(sorted(watched - seen, key=int)))
+        idle = total_mib < threshold_mib
+        note('%s\t%d MiB\t%s' % (now(), total_mib, 'idle' if idle else 'busy'))
+        if idle:
+            print('[runner] GPU5-9 合计显存 %d MiB < %d MiB，视为空闲'
+                  % (total_mib, threshold_mib))
+            return True
+        if time.monotonic() >= deadline:
+            reason = ('等待 GPU5-9 显存回落超时（%ss）：当前合计 %d MiB >= %d MiB'
+                      % (timeout_seconds, total_mib, threshold_mib))
+            note('%s\tTIMEOUT\t%s' % (now(), reason))
+            print('[runner] 等待 GPU 显存回落失败：%s' % reason)
+            return False
+        print('[runner] GPU5-9 合计显存 %d MiB >= %d MiB，%ss 后重试'
+              % (total_mib, threshold_mib, poll_seconds))
+        time.sleep(poll_seconds)
 
 
 def build_phases(args):
@@ -305,6 +373,24 @@ def main():
                     print('[runner] 跳过 %s（同库同源码已 passed）' % name)
                     continue
                 print('[runner] 指纹不同或未 passed，重跑 %s' % name)
+        phase_started_at = now()
+        if not wait_for_gpu_idle(args.run_dir):
+            record = {
+                'name': name, 'description': description, 'status': 'blocked',
+                'started_at': phase_started_at, 'finished_at': now(),
+                'library_sha256': library_sha, 'source_sha256': source_sha,
+                'command': command,
+                'env_overrides': {key: str(value) for key, value in extra_env.items()},
+                'log': str(args.run_dir / 'logs' / ('%s.log' % name)),
+                'reason': '等待 GPU5-9 显存回落超时或查询失败（不启动该阶段）；'
+                          '详见 %s' % (args.run_dir / 'logs' / 'gpu-wait.log'),
+            }
+            write_record(phases_dir, name, record)
+            records[name] = record
+            write_state(phases_dir, records)
+            print('[runner] %s 阻塞：等待 GPU 显存回落超时/查询失败，未启动该阶段' % name)
+            results.append({'name': name, 'status': 'blocked'})
+            break
         log_path = args.run_dir / 'logs' / ('%s.log' % name)
         record = {
             'name': name, 'description': description, 'status': 'running',

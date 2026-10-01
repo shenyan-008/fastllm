@@ -76,6 +76,15 @@ inline bool StrictVerifyEnabled() {
     const char *value = std::getenv("FASTLLM_PREFIX_CACHE_STRICT_VERIFY");
     return value != nullptr && value[0] != 0 && value[0] != '0';
 }
+// [S1] 写侧复算开关（2026-10-01 用户裁定）：写侧逐对象重算已接入并行（能力不减、串行段摊开），
+// 因此**默认打开**；显式设 FASTLLM_PREFIX_CACHE_STRICT_VERIFY=0 可关闭。
+// 注意与上面的 StrictVerifyEnabled()（v3 读路径的"整条记录严格校验"）**分开**：读路径默认保持关闭，
+// 因为它会把整条 record 重新读一遍并校验（实测 13.4× 读放大），与写侧复算是两回事。
+inline bool StrictWriteVerifyEnabled() {
+    const char *value = std::getenv("FASTLLM_PREFIX_CACHE_STRICT_VERIFY");
+    if (value == nullptr || value[0] == 0) return true;
+    return value[0] != '0';
+}
 // ===== [store-profile] 结束 =====
 
 constexpr size_t Alignment = 4096;
@@ -755,7 +764,7 @@ struct DiskPrefixCache::Impl {
             // [S1] 默认只做结构校验（摘要格式/长度/边界/覆盖）：这些对象的摘要已由
             // StoreBytes 计算并写入对象表，内容在读回时仍会逐个 SHA256 校验；
             // 若需要写盘时也逐对象重算，设 FASTLLM_PREFIX_CACHE_STRICT_VERIFY=1。
-            if (StrictVerifyEnabled()) {
+            if (StrictWriteVerifyEnabled()) {
                 g_storeProfiler.indexDigestCalls.fetch_add(1,std::memory_order_relaxed);
                 g_storeProfiler.indexDigestBytes.fetch_add(bytes,std::memory_order_relaxed);
                 Check(DiskPrefixCache::Digest(payload+cursor,bytes)==hash,"cache_packed_object");
@@ -2897,8 +2906,42 @@ std::unique_ptr<DiskPrefixV4Store> DiskPrefixV4Store::Open(const std::string &pr
             } catch (...) { close(fd); throw; }
             SyncDirectory(impl->root);
         }
-        impl->database = std::make_unique<Database>(impl->dbPath);
-        impl->Schema();
+        // §17.1 B7（2026-10-01 实跑确认缺口）：索引库（SQLite）**自身损坏**时旧实现只有通用
+        // catch，直接 return nullptr，缓存"打不开"；而索引库只是**可从控制日志重建的投影**，
+        // 正确语义是 fail-closed 地**照日志重建**。这里只对**确认的损坏**降级：
+        //   SQLITE_NOTADB(26) / SQLITE_CORRUPT(11) / malformed / file is encrypted
+        // 其余错误（EIO/ENOSPC 等，§17.1 B6）**绝不**当"坏数据可删"，保持 fail-closed。
+        auto confirmedCatalogCorruption = [](const std::string &message) {
+            static const char *kMarkers[] = {"not a database", "code=26", "code=11",
+                                             "malformed", "file is encrypted"};
+            for (const char *marker : kMarkers) {
+                if (message.find(marker) != std::string::npos) return true;
+            }
+            return false;
+        };
+        try {
+            impl->database = std::make_unique<Database>(impl->dbPath);
+            impl->Schema();
+        } catch (const std::exception &exception) {
+            const std::string catalogError = exception.what();
+            if (!confirmedCatalogCorruption(catalogError)) throw;   // EIO/ENOSPC 等：不降级
+            // 损坏的投影**改名留证**（不删），随后按"新库"重建；控制日志与对象数据一个字节不动。
+            impl->database.reset();
+            const std::string stamp = std::to_string(uint64_t(std::time(nullptr)));
+            for (const char *suffix : {"", "-wal", "-shm"}) {
+                const fs::path source = fs::path(impl->dbPath.string() + suffix);
+                std::error_code ignored;
+                if (!fs::exists(source, ignored)) continue;
+                fs::rename(source, fs::path(source.string() + ".corrupt-" + stamp), ignored);
+            }
+            SyncDirectory(impl->root);
+            std::fprintf(stderr,
+                         "[Prefix SSD] v4 open: catalog was corrupt (%s); renamed to *.corrupt-%s "
+                         "and rebuilding from the control log.\n",
+                         catalogError.c_str(), stamp.c_str());
+            impl->database = std::make_unique<Database>(impl->dbPath);
+            impl->Schema();
+        }
         const std::string initialized = impl->GetMeta("initialized");
         const std::string stored = impl->GetMeta("sequence");
         impl->sequence = stored.empty() ? 0 : std::stoull(stored);
@@ -3058,17 +3101,47 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         // IndexPacked 二次哈希同一处理方式）：对象内容的正确性由读回路径
         // Impl::ObjectBytes() 与重建路径逐对象重算兜底，两者都不受本开关影响。
         // 需要"写之前也必须验"时设 FASTLLM_PREFIX_CACHE_STRICT_VERIFY=1。
-        if (StrictVerifyEnabled()) {
+        if (StrictWriteVerifyEnabled()) {
             const uint64_t verifyStart = NowNs();
-            for (const auto &object : objects) {
-                impl->verifyBytes += object.bytes.size();
-                if (DiskPrefixCache::Digest(object.bytes) != object.hash) {
-                    impl->verifyNs += NowNs() - verifyStart;
+            // §407ms 后续（2026-10-01）：写侧复算此前是**逐对象串行**，实测每检查点多约 600 ms
+            // （旧库 object_verify_ms=597.3）。这里改成按对象切片并行校验：能力不减（每个对象
+            // 仍然逐字节重算 SHA256），只是把串行段摊到多个线程；对象向量只读，各线程只写自己的
+            // 失败标记与字节计数，失败即整笔拒绝（与串行版语义一致）。
+            const size_t workerCount = std::min<size_t>(4, objects.size());
+            std::vector<std::thread> verifyThreads;
+            std::vector<char> verifyFailed(workerCount, 0);
+            std::atomic<uint64_t> verifiedBytes{0};
+            verifyThreads.reserve(workerCount);
+            for (size_t worker = 0; worker < workerCount; ++worker) {
+                verifyThreads.emplace_back([&, worker]() {
+                    const size_t begin = objects.size() * worker / workerCount;
+                    const size_t end = objects.size() * (worker + 1) / workerCount;
+                    uint64_t bytes = 0;
+                    for (size_t i = begin; i < end; ++i) {
+                        // 只引用条目（bytes 为空）没有字节可校验：它由前面那条批量存在性查询保证，
+                        // 若在这里对空串算摘要就会把合法的"只引用"提交误判为 v4_object_checksum
+                        // （2026-10-01 打开默认复算后由 referenceOnlyObjectsAppearInListing 实测抓到）。
+                        if (objects[i].bytes.empty()) continue;
+                        bytes += objects[i].bytes.size();
+                        if (DiskPrefixCache::Digest(objects[i].bytes) != objects[i].hash) {
+                            verifyFailed[worker] = 1;
+                            break;
+                        }
+                    }
+                    verifiedBytes.fetch_add(bytes, std::memory_order_relaxed);
+                });
+            }
+            for (auto &thread : verifyThreads) {
+                if (thread.joinable()) thread.join();
+            }
+            impl->verifyBytes += verifiedBytes.load(std::memory_order_relaxed);
+            impl->verifyNs += NowNs() - verifyStart;
+            for (char failed : verifyFailed) {
+                if (failed != 0) {
                     error = "v4_object_checksum";
                     return false;
                 }
             }
-            impl->verifyNs += NowNs() - verifyStart;
         }
         // §11.4：配额必须**在写之前**预约——把待写入字节连同记录头/对象表/对齐开销
         // 一起算进来；不够就先按 FIFO 持久化 ERASE 退掉最老的检查点，仍不够则 fail
