@@ -31,6 +31,4 @@
 ## 4. 资源与回退
 
 - 运行资源：无 ftllm 进程、无 make 进程、GPU5-9 已释放；34 GiB 测试残留**按用户裁定保留**（不删）。
-- 回退路径：产品实现改动集中在本会话约 15 个提交内；改前备份在
-  （disk_prefix_cache.h/.cpp 等）与
-  ；未 push、master 未动。
+- 回退路径：产品实现改动集中在本会话约 15 个提交内；改前备份在 evidence/fix-livebytes-merge-20261001/backup/（disk_prefix_cache.h/.cpp 等）与 evidence/closeout-p3-20260930/fix-backup*/；未 push、master 未动。
