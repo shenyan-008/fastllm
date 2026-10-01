@@ -1922,6 +1922,127 @@ static void sqliteCatalogLossRebuildsFromLog(const fs::path &root) {
     verifyRebuilt("catalog-corrupt");
 }
 
+// §保最新（2026-10-01 用户裁定）：CancelOldestPending 只取消"最老的、尚未开工的"已受理未持久化
+// 作业——归还 InFlightBytes 额度、唤醒等待方（该笔结果槽置 v4_cancelled_oldest）、绝不删除任何已
+// 持久化数据；流水线里没有可取消的队首时必须 fail-closed 报 v4_no_cancellable_pending。
+// 本用例用 SubmitStaged（只受理、不等待落盘）堆出"已受理未持久化"，再走"取消 / 无牺牲者 / 取消后继续"。
+static void cancelOldestPendingFreesBudget(const fs::path &root) {
+    std::string error;
+    const fs::path dataRoot = root / "cancel-oldest";
+    const std::string identity = DiskPrefixCache::Digest("cancel-identity");
+    const std::string family = DiskPrefixCache::Digest("cancel-family");
+    // 三笔互不相同的暂存载荷：取消之外的两笔必须能 Load 回来逐字节比对。
+    const std::string payloads[3] = {std::string(1024, '1'), std::string(2048, '2'),
+                                     std::string(4096, '3')};
+    const std::string keys[3] = {DiskPrefixCache::Digest("cancel-key-0"),
+                                 DiskPrefixCache::Digest("cancel-key-1"),
+                                 DiskPrefixCache::Digest("cancel-key-2")};
+    auto stateOf = [&](int index) {
+        return DiskPrefixCache::Json::object{
+            {"kind", "prefix"},
+            {"family_identity", family},
+            {"length", double(64 * (index + 1))},
+            {"prefix", DiskPrefixCache::Digest("cancel-prefix-" + std::to_string(index))}};
+    };
+    auto stagedOf = [&](int index) {
+        std::vector<std::pair<std::string, std::string>> staged;
+        staged.emplace_back(DiskPrefixCache::Digest(payloads[index]), payloads[index]);
+        return staged;
+    };
+    {
+        auto store = DiskPrefixV4Store::Open(dataRoot.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+
+        // ① 连续受理 3 笔、刻意不 Reap：FIFO 里必须留着"已受理未持久化"的额度。
+        //    注意 FIFO 有深度上限（impl 的 kPipelineDepth=2）：第 3 笔会先等队首收尾腾槽位再入队，
+        //    所以"连续受理 3 笔"不等于"3 笔同时在途"；只要 before > 0 即满足本用例前提。
+        for (int i = 0; i < 3; ++i) {
+            CHECK(store->SubmitStaged(keys[i], identity, family, stateOf(i), false, stagedOf(i),
+                                      error));
+        }
+        const uint64_t before = store->InFlightBytes();
+        CHECK(before > 0);   // 已受理未持久化的字节必须记在账上
+
+        // ② 取消最老的一笔：返回 true、释放量 > 0、在途字节同步下降（同口径归还）。
+        //    该窗口内没有别的提交/收尾线程会改 pipelineHeldBytes，故等式必须严格成立。
+        uint64_t freed = 0;
+        error.clear();
+        const bool cancelled = store->CancelOldestPending(&freed, error);
+        CHECK(cancelled);
+        CHECK(freed > 0);
+        const uint64_t after = store->InFlightBytes();
+        CHECK(after == before - freed);
+
+        // ③ 被取消那一笔的等待方必须被唤醒并拿到 v4_cancelled_oldest（不许挂死、不许静默）。
+        //    公开读侧路径只有 ReapCheckpoint（读侧收尾 = 按受理顺序排空 FIFO 并上报第一个错误）。
+        error.clear();
+        const bool drained = store->ReapCheckpoint(nullptr, error);
+        CHECK(!drained);
+        CHECK(error == "v4_cancelled_oldest");
+
+        // ④ 契约断言（**不假设"被取消的必然是 keys[0]"**）：FIFO 深度上限是 2，第 3 笔提交会被
+        //    背压挡住、等队首完成——所以最老那笔在调用取消之前**已经持久化**，取消命中的是 FIFO
+        //    里最老的**尚未投盘**那一笔。这里断言真正要保证的不变量：
+        //      · **最新那笔必须被持久化**（"保最新"的核心）；
+        //      · 恰好一笔被取消且**绝不可读**（取消只归还额度，不等于落盘成功）；
+        //      · LiveCheckpoints 与实际可读条数一致（账目自洽）。
+        {
+            std::string identityOut;
+            std::vector<std::string> loaded;
+            error.clear();
+            CHECK(store->Load(keys[2], identityOut, loaded, error));
+            CHECK(identityOut == identity);
+            CHECK(!loaded.empty() && loaded[0] == payloads[2]);
+            int readable = 0, missing = 0;
+            for (int i = 0; i < 3; ++i) {
+                std::string outIdentity;
+                std::vector<std::string> bytes;
+                error.clear();
+                if (store->Load(keys[i], outIdentity, bytes, error)) ++readable; else ++missing;
+            }
+            CHECK(missing == 1);
+            CHECK(readable == static_cast<int>(store->LiveCheckpoints()));
+        }
+
+        // ⑤ 无牺牲者：这段读侧收尾已把流水线排空，再取消必须 fail-closed 且不回填释放量。
+        uint64_t none = 12345;
+        error.clear();
+        CHECK(!store->CancelOldestPending(&none, error));
+        CHECK(error == "v4_no_cancellable_pending");
+        CHECK(none == 0);
+
+        // ⑥ 取消后仍可继续：新提交必须被受理、最终可 Load；LiveCheckpoints 与实际可读条数一致。
+        const std::string extraKey = DiskPrefixCache::Digest("cancel-key-extra");
+        const std::string extraPayload = std::string(8192, 'z');
+        std::vector<std::pair<std::string, std::string>> extraStaged;
+        extraStaged.emplace_back(DiskPrefixCache::Digest(extraPayload), extraPayload);
+        error.clear();
+        CHECK(store->SubmitStaged(extraKey, identity, family, stateOf(3), false,
+                                  std::move(extraStaged), error));
+        error.clear();
+        CHECK(store->ReapCheckpoint(nullptr, error));
+        {
+            std::string identityOut;
+            std::vector<std::string> loaded;
+            error.clear();
+            CHECK(store->Load(extraKey, identityOut, loaded, error));
+            bool exact = false;
+            for (const auto &bytes : loaded) exact = exact || (bytes == extraPayload);
+            CHECK(exact);
+        }
+        const std::string allKeys[4] = {keys[0], keys[1], keys[2], extraKey};
+        uint64_t loadable = 0;
+        for (const auto &key : allKeys) {
+            std::string identityOut;
+            std::vector<std::string> loaded;
+            std::string loadError;
+            if (store->Load(key, identityOut, loaded, loadError)) ++loadable;
+        }
+        CHECK(store->LiveCheckpoints() == loadable);
+    }
+}
+
 int main() {
     const fs::path tmp = TempRoot();
     if (std::getenv("FASTLLM_TEST_ONLY_CHUNKDEDUP")) {
@@ -1963,6 +2084,11 @@ int main() {
         std::cout << (failures ? "FAILED b7\n" : "PASS b7\n");
         return failures ? 1 : 0;
     }
+    if (std::getenv("FASTLLM_TEST_ONLY_CANCEL")) {   // §保最新：取消最老的未开工在途作业
+        cancelOldestPendingFreesBudget(tmp / "cancel-oldest-only");
+        std::cout << (failures ? "FAILED cancel\n" : "PASS cancel\n");
+        return failures ? 1 : 0;
+    }
     std::cout << "v4 store test root: " << tmp << "\n";
     try {
         writeReadRecover(tmp / "basic");
@@ -1991,6 +2117,7 @@ int main() {
         legacyV3ReaderReadsAndVerifies(tmp / "legacy-read");
         migrateLegacyToV4(tmp / "legacy-migrate");
         asyncCommitPipeline(tmp / "async-commit");
+        cancelOldestPendingFreesBudget(tmp / "cancel-oldest");
         writeRestartReadBackExact(tmp / "readback-exact");
         oddSizedObjectsStayReadable(tmp / "odd-objects");
         referenceOnlyObjectsAppearInListing(tmp / "ref-list");

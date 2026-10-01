@@ -1271,6 +1271,17 @@ uint64_t DiskPrefixCache::InFlightBytes() const {
     return (impl->v4Mode && impl->v4) ? impl->v4->InFlightBytes() : 0;
 }
 
+// §保最新、丢最旧（2026-10-01 用户裁定）：把 store 层"取消最老未开工的已受理作业"透到外壳，
+// 供模型层在主机预算不足时先腾额度、再受理最新那笔。非 v4 模式没有该流水线，返回 false。
+bool DiskPrefixCache::CancelOldestPending(uint64_t *freedBytes, std::string &error) {
+    if (!impl->v4Mode || !impl->v4) {
+        error = "v4_not_enabled";
+        if (freedBytes != nullptr) *freedBytes = 0;
+        return false;
+    }
+    return impl->v4->CancelOldestPending(freedBytes, error);
+}
+
 Json DiskPrefixCache::StorageProfile(bool drain) const {
     if (!impl->v4Mode || !impl->v4) return Json::object{};
     // Profile() 产出的是 JSON 文本（含缩进），这里解析回对象便于打印数值字段。
@@ -2175,6 +2186,11 @@ struct DiskPrefixV4Store::Impl {
         uint64_t acceptNs = 0;
         bool started = false;                     // 备菜线程已开工
         uint64_t heldBytes = 0;                   // P3-B：受理时算出的在途字节上界（释放时精确扣减）
+        // §保最新（2026-10-01）：posted=已交给 actor 持久化（此后不可取消）；cancelled=已被取消
+        // （协作式：备菜线程在投盘前必须检查）；bytesReleased=额度已归还，防止重复扣减。
+        bool posted = false;
+        std::atomic<bool> cancelled{false};
+        bool bytesReleased = false;
     };
     std::deque<std::shared_ptr<PrepJob>> pipeline;   // 受理顺序，唯一的 FIFO
     std::mutex pipelineMutex;
@@ -2320,7 +2336,10 @@ struct DiskPrefixV4Store::Impl {
             {
                 std::lock_guard<std::mutex> lock(pipelineMutex);
                 if (!pipeline.empty() && pipeline.front() == head) {
-                    pipelineHeldBytes -= head->heldBytes;   // P3-B：出队即扣减
+                    if (!head->bytesReleased) {   // §保最新：取消时已归还过则不重复扣减
+                        pipelineHeldBytes -= head->heldBytes;
+                        head->bytesReleased = true;
+                    }
                     pipeline.pop_front();
                 }
             }
@@ -2344,10 +2363,16 @@ struct DiskPrefixV4Store::Impl {
             lock.lock();
             if (!pipeline.empty() && pipeline.front() == head) {
                 pipelineHeldBytes -= head->heldBytes;   // P3-B：背压出队也扣减
+                head->bytesReleased = true;             // §保最新：与取消路径共用同一守卫
                 pipeline.pop_front();
             }
             pipelineCv.notify_all();
-            if (!headDone) { error = headError.empty() ? "v4_commit_failed" : headError; return false; }
+            // §保最新：队首是**被我们主动取消**的 ⇒ 那是一次已记账的丢点，不能让它把
+            // 新的（最新的）提交顶回去；继续循环等出空槽即可。其余失败仍原样上报。
+            if (!headDone && headError != "v4_cancelled_oldest") {
+                error = headError.empty() ? "v4_commit_failed" : headError;
+                return false;
+            }
         }
         job->acceptNs = NowNs();
         job->heldBytes = HeldBytesOf(*job);          // P3-B：受理时记账
@@ -2394,6 +2419,43 @@ struct DiskPrefixV4Store::Impl {
         std::lock_guard<std::mutex> lock(pipelineMutex);
         return pipelineHeldBytes;
     }
+    // §保最新、丢最旧（2026-10-01 用户裁定）：取消**最老的、尚未开工的**已受理作业，把额度让给
+    // 更新的检查点。实测依据：目标负载下丢点发生时模型层队列为空（queued_jobs=0），预算被
+    // store_inflight（398 MiB）占满 → 模型层没有牺牲者，只能在 store 层取消。
+    // 硬约束：只碰 !started 的（已开工的正在被 actor 持久化，越过它会破坏"投递顺序=受理顺序"）；
+    // 取消只归还额度，**绝不删除任何已持久化数据**；等待方必须被唤醒并拿到明确原因，不能挂死。
+    bool CancelOldestPending(uint64_t *freedBytes, std::string &error) {
+        error.clear();
+        if (freedBytes != nullptr) *freedBytes = 0;
+        std::lock_guard<std::mutex> lock(pipelineMutex);
+        if (pipelineStopping) { error = "v4_prep_stopping"; return false; }
+        for (auto entry = pipeline.begin(); entry != pipeline.end(); ++entry) {
+            const std::shared_ptr<PrepJob> &job = *entry;
+            if (!job) continue;
+            if (job->posted) break;               // 已交给 actor 持久化 ⇒ 按序不可取消
+            if (job->cancelled.load()) continue;  // 已取消过，继续找下一笔
+            if (!job->bytesReleased) {            // 归还额度（守卫：ReapPending/背压也用它）
+                pipelineHeldBytes -= job->heldBytes;
+                job->bytesReleased = true;
+            }
+            job->cancelled.store(true);
+            if (!job->started && job->result) {
+                // 备菜线程还没碰它：直接把取消原因写进结果槽。
+                std::lock_guard<std::mutex> doneLock(job->result->mutex);
+                job->result->finished = true;
+                job->result->ok = false;
+                job->result->error = "v4_cancelled_oldest";
+                job->result->done.notify_all();
+            }
+            // 保留在 FIFO（不 erase）：由 PrepLoop 跳过、由 ReapPending 出队时上报，
+            // 这样"丢了最旧的那一笔"在读侧账本上**可见**（用户要求如实记录）。
+            if (freedBytes != nullptr) *freedBytes = job->heldBytes;
+            pipelineCv.notify_all();
+            return true;
+        }
+        error = "v4_no_cancellable_pending";
+        return false;
+    }
     // §⑥ 备菜线程主体：**唯一的备菜者**。严格按受理顺序取最早的未开工作业串行执行，
     // 因此"投递顺序 = 受理顺序"（计划 §6.1/§17.1 硬约束）。
     // 关闭时也要把已受理的作业全部备完，绝不丢。
@@ -2407,7 +2469,21 @@ struct DiskPrefixV4Store::Impl {
                     return pipelineStopping || NextUnstartedLocked() != nullptr;
                 });
                 job = NextUnstartedLocked();
-                if (job) job->started = true;
+                if (job) {
+                    job->started = true;
+                    if (job->cancelled.load()) {
+                        // §保最新：已取消 ⇒ 不备菜、不投盘；结果槽写取消原因，
+                        // 作业**保留在 FIFO**，等 ReapPending 出队时把丢点如实上报（读侧可见）。
+                        if (job->result) {
+                            std::lock_guard<std::mutex> doneLock(job->result->mutex);
+                            job->result->finished = true;
+                            job->result->ok = false;
+                            job->result->error = "v4_cancelled_oldest";
+                            job->result->done.notify_all();
+                        }
+                        job.reset();
+                    }
+                }
                 else if (pipelineStopping) return;
             }
             if (job) RunPrep(job);
@@ -2444,15 +2520,34 @@ struct DiskPrefixV4Store::Impl {
                 job->result->done.notify_all();
                 ok = true;
             } else {
+                // §保最新：投盘是**不可逆**的，所以必须在同一把锁下先"认领"（posted=true），
+                // 让"取消"与"认领"互斥——否则会出现"已取消却仍被投盘"的中间态（实测踩中：
+                // 取消返回 true、读侧也报了 v4_cancelled_oldest，但三笔全被持久化）。
+                {
+                    std::lock_guard<std::mutex> lock(pipelineMutex);
+                    if (job->cancelled.load()) throw std::runtime_error("v4_cancelled_oldest");
+                    job->posted = true;
+                }
                 ok = SubmitPrepared(job, error);
             }
         } catch (const std::exception &e) {
             error = e.what(); ok = false;
         } catch (...) { error = "v4_prep_exception"; ok = false; }
+        if (ok && job->cancelled.load()) {   // §保最新：备菜完成但已被取消 ⇒ 绝不投盘
+            ok = false;
+            error = "v4_cancelled_oldest";
+        }
         if (ok) {
             std::lock_guard<std::mutex> lock(pipelineMutex);
-            actorInFlight = job->result;
-        } else {
+            if (job->cancelled.load()) {     // 与取消互斥：要么被取消、要么已投盘，无中间态
+                ok = false;
+                error = "v4_cancelled_oldest";
+            } else {
+                job->posted = true;
+                actorInFlight = job->result;
+            }
+        }
+        if (!ok) {
             // 备菜阶段失败：写进受理时创建的结果槽（失败绝不静默）。
             std::lock_guard<std::mutex> lock(job->result->mutex);
             if (!job->result->finished) {
@@ -3702,6 +3797,13 @@ uint64_t DiskPrefixV4Store::LiveBytes() const {
 // 流水线，"在途"就恒为 0，失去记账意义。只读取受理时累计、出队时扣减的当前值。
 uint64_t DiskPrefixV4Store::InFlightBytes() const {
     return impl->InFlight();
+}
+
+// §保最新、丢最旧（2026-10-01 用户裁定）：取消最老的"已受理未持久化"作业，把额度让给更新的
+// 检查点。成功时返回 true 并回填释放字节数；失败原因见 error（无牺牲者时是
+// v4_no_cancellable_pending，调用方必须保持 fail-closed 并如实记录）。绝不删除已持久化数据。
+bool DiskPrefixV4Store::CancelOldestPending(uint64_t *freedBytes, std::string &error) {
+    return impl->CancelOldestPending(freedBytes, error);
 }
 
 bool DiskPrefixV4Store::CommitCheckpoint(const std::string &key, const std::string &identity,

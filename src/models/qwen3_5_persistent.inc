@@ -1130,8 +1130,24 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         // P3 修复 B（2026-10-01·如实记账）：store 备菜 FIFO 里“已受理未持久化”的字节也要
         // 计入主机预算（此前完全未入账 → 账外内存）。**只记账、不阻塞、不改额度释放时机**。
         const uint64_t storeInflight = store ? store->InFlightBytes() : 0;
-        const bool hostBudgetExceeded =
+        bool hostBudgetExceeded =
             (uint64_t)job.stateBytes + (uint64_t)queuedStateBytes + storeInflight > (uint64_t)HostLimit();
+        // §保最新、丢最旧（2026-10-01 用户裁定）：预算不够时**先取消 store 里最老的、尚未开工的**
+        // 已受理作业，把额度让给**最新**这一笔；只有实在没有牺牲者时才丢最新。
+        // 实测依据：目标负载丢点发生时模型层队列为空（queued_jobs=0）、预算被 store_inflight
+        // （398 MiB）占满 ⇒ 模型层没有牺牲者，只能在 store 层取消。
+        bool cancelledOldest = false;
+        uint64_t cancelledOldestBytes = 0;
+        if (hostBudgetExceeded && !closed && !stopping && queue.size() < 16 && store &&
+            admission == fastllm::prefix_write::Admission::Accepted) {
+            std::string cancelError;
+            cancelledOldest = store->CancelOldestPending(&cancelledOldestBytes, cancelError);
+            if (cancelledOldest) {
+                hostBudgetExceeded = (uint64_t)job.stateBytes + (uint64_t)queuedStateBytes +
+                                         (uint64_t)store->InFlightBytes() >
+                                     (uint64_t)HostLimit();
+            }
+        }
         if (closed || stopping || queue.size() >= 16 || hostBudgetExceeded ||
             admission != fastllm::prefix_write::Admission::Accepted) {
             if (job.admitted && coordinator) {
@@ -1140,7 +1156,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
             }
             ++skipped;
             const char *reason = closed ? "admission_closed" : stopping ? "stopping" : queue.size() >= 16 ? "queue_limit" :
-                hostBudgetExceeded ? "host_budget" :
+                hostBudgetExceeded ? (cancelledOldest ? "host_budget" : "host_budget_no_victim") :
                 admission == fastllm::prefix_write::Admission::Joined ? "dedup_joined" :
                 admission == fastllm::prefix_write::Admission::AlreadyDurable ? "already_durable" :
                 admission == fastllm::prefix_write::Admission::Stopping ? "stopping" :

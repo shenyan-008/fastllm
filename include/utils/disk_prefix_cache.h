@@ -140,6 +140,9 @@ public:
     Json StorageProfile(bool drain = true) const;
     // P3 修复 B（2026-10-01）：v4 存储“已受理未持久化”的在途字节（v3 模式返回 0）。
     uint64_t InFlightBytes() const;
+    // §保最新（2026-10-01）：取消最老的“已受理未持久化”作业以腾出主机额度，供最新检查点使用。
+    // v4 专属；成功回填 freedBytes 并返回 true，无牺牲者时 error 为 v4_no_cancellable_pending。
+    bool CancelOldestPending(uint64_t *freedBytes, std::string &error);
     static std::string PrefixKey(const std::vector<int> &tokens, int length,
                                  const std::string &media = "");
 private:
@@ -202,6 +205,10 @@ public:
     uint64_t LiveBytes() const;
     // P3 修复 B（2026-10-01）：已受理但未持久化的在途字节（保守上界；只读诊断/预算用）。
     uint64_t InFlightBytes() const;
+    // §保最新（2026-10-01）：取消最老的"已受理未持久化"作业以腾出主机额度，供更新的检查点使用。
+    // 只取消尚未开工的队首作业；成功回填 freedBytes 并返回 true；无牺牲者时 error 为
+    // v4_no_cancellable_pending（调用方须保持 fail-closed）。绝不删除已持久化数据。
+    bool CancelOldestPending(uint64_t *freedBytes, std::string &error);
     // §14：提交段分项计时入口（供 v3 外壳在同一次提交里累加）。
     void AddMetadataTiming(uint64_t refWalkNs, uint64_t encodeNs, uint64_t hashNs, size_t bytes);
     void AddPrecheckTiming(uint64_t scanNs);
