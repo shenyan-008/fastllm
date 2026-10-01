@@ -193,8 +193,21 @@ public:
     bool Commit(const std::string &key, const std::string &identity,
                 const std::vector<Object> &objects, uint64_t *outSequence, std::string &error);
     // Resolves the live root of `key` and returns the exact object bytes.
+    // 旧签名（outIdentity 出参）行为保持不变，仅供既有调用方/测试使用；内部委托为
+    // “不过滤 identity”，等价于历史行为。
     bool Load(const std::string &key, std::string &identity,
               std::vector<std::string> &objectBytes, std::string &error);
+    // S2-4（对标业界：v3 的查询本来就走 SQL 过滤，v4 一度退化成“全表遍历 + 逐条
+    // Json::parse”）：带期望 identity 的加载重载。旧签名只按 key 取“最新 sequence”的
+    // root，同一 key 属于不同 identity 时会解析到别人的 root；新代码必须把 identity
+    // 传下来（ReadSession::Load 的 id）。
+    bool Load(const std::string &key, const std::string &expectedIdentity,
+              std::vector<std::string> &objectBytes, std::string &error);
+    // S2-4：按 (identity,key) 点查该 live root 的描述符 JSON 原文，替代
+    // ReadSession::Load 里的“遍历全部 live 检查点逐条 JSON parse”；缺行返回 false
+    // （error=v4_root_missing）。
+    bool Descriptor(const std::string &identity, const std::string &key,
+                    std::string &metadata, std::string &error) const;
     // Deletes the projection and rebuilds it from the control log, publishing
     // only complete PREPARE/COMMIT pairs (plan §10.4).
     bool RebuildIndex(std::string &error);
@@ -203,6 +216,9 @@ public:
     bool Compact(std::string &error);
     uint64_t LiveCheckpoints() const;
     uint64_t LiveBytes() const;
+    // S2-5a：control.log 的**真实物理占用字节数**（此前 CapacityStatus 拿 live 冒充
+    // physical）。这是给 S2-5b 分段落盘预留的接口，本期只做单文件；只读、不做读侧收尾。
+    uint64_t PhysicalBytes() const;
     // P3 修复 B（2026-10-01）：已受理但未持久化的在途字节（保守上界；只读诊断/预算用）。
     uint64_t InFlightBytes() const;
     // §保最新（2026-10-01）：取消最老的"已受理未持久化"作业以腾出主机额度，供更新的检查点使用。
@@ -224,7 +240,19 @@ public:
     struct CheckpointRow {
         std::string key, identity, metadata;
         uint64_t sequence = 0;
+        // S2-4：checkpoints 表新增的**投影索引列**。权威源仍是 control.log 的
+        // METADATA 记录；这些列只是让查询走 SQL/索引，不再全表解析 metadata JSON。
+        // 旧 catalog 升级（catalog_schema 闸门）期间可能尚未回填，但不影响点查。
+        std::string familyIdentity, kind, kvDtype, provenance, prefix;
+        int length = 0;
+        uint64_t createdNs = 0;
     };
+    // S2-4：v4 查询改走 SQL（JOIN roots 限定 live），与 v3 的 SQL 过滤口径一致。
+    std::vector<int> CheckpointLengths(const std::string &familyIdentity, int maxLength,
+                                       const std::string &kind) const;
+    std::vector<CheckpointRow> ListCheckpoints(const std::string &exactIdentity,
+        const std::string &familyIdentity, int maxLength, const std::string &kind,
+        const std::string &prefix) const;
     bool CommitCheckpoint(const std::string &key, const std::string &identity,
                           const std::vector<Object> &objects, const std::string &metadata,
                           uint64_t *outSequence, std::string &error);
@@ -290,6 +318,10 @@ private:
     bool ReapPipeline(uint64_t *outSequence, std::string &error);
     bool PutMetadataLocked(const std::string &key, const std::string &value, std::string &error);
     bool RebuildIndexLocked(std::string &error);
+    // S2-4：带身份过滤的加载实现体；两个 public Load 重载都委托到它。
+    bool LoadWithIdentity(const std::string &key, const std::string &expectedIdentity,
+                          std::string &outIdentity, std::vector<std::string> &objectBytes,
+                          std::string &error);
     // 持有 root 租约后的实现体（§11.2 锁序：先 lifecycle，再 append）。
     bool CommitBareLocked(const std::string &key, const std::string &identity,
                           std::vector<Object> &objects, uint64_t *outSequence,

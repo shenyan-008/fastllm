@@ -1626,28 +1626,32 @@ Json DiskPrefixCache::ReadSession::Load(const std::string &key,const std::string
     Check(IsDigest(id),"invalid_checkpoint_identity");
     if (state->owner->v4Mode) {
         state->v4Objects.clear();
-        std::string loadedIdentity,v4Error; std::vector<std::string> objects;
-        if (!state->owner->v4->Load(key,loadedIdentity,objects,v4Error)) {
+        std::string v4Error; std::vector<std::string> objects;
+        // S2-4：把本次请求的 identity 显式传给 Load。旧签名只按 key 取“最新 sequence”的
+        // root，同一 key 属于不同 identity 时会解析到别人的 root（错误命中）。
+        if (!state->owner->v4->Load(key,id,objects,v4Error)) {
             Check(false,v4Error.empty()?"v4_load_failed":v4Error.c_str());
             return Json();
         }
         for (const auto &bytes:objects) state->v4Objects[DiskPrefixCache::Digest(bytes)]=bytes;
-        for (const auto &row:state->owner->v4->Checkpoints()) {
-            if (row.key!=key || row.identity!=id) continue;
-            std::string parseError; const auto descriptor=Json::parse(row.metadata,parseError);
-            if (!parseError.empty()) Check(false,"cache_metadata_descriptor");
-            const std::string stateHash=descriptor["state"].string_value();
-            const auto found=state->v4Objects.find(stateHash);
-            Check(found!=state->v4Objects.end(),"missing_cache_record");
-            if (found==state->v4Objects.end()) return Json();
-            std::string stateError; const auto value=Json::parse(found->second,stateError);
-            if (!stateError.empty() || !value.is_object()) Check(false,"cache_state_json");
-            Refs refs; CollectRefs(value,refs);
-            for (const auto &ref:refs) state->allowed[ref.first]=ref.second;
-            return value;
+        // S2-4：改为按 (identity,key) 点查描述符，替代旧的“遍历全部 live 检查点、
+        // 逐条 Json::parse”全表路径（r7 实测每次 lookup 约 4300 次 parse）。
+        std::string metadata,v4MetaError;
+        if (!state->owner->v4->Descriptor(id,key,metadata,v4MetaError)) {
+            Check(false,v4MetaError.empty()?"v4_root_missing":v4MetaError.c_str());
+            return Json();
         }
-        Check(false,"v4_root_missing");
-        return Json();
+        std::string parseError; const auto descriptor=Json::parse(metadata,parseError);
+        if (!parseError.empty()) Check(false,"cache_metadata_descriptor");
+        const std::string stateHash=descriptor["state"].string_value();
+        const auto found=state->v4Objects.find(stateHash);
+        Check(found!=state->v4Objects.end(),"missing_cache_record");
+        if (found==state->v4Objects.end()) return Json();
+        std::string stateError; const auto value=Json::parse(found->second,stateError);
+        if (!stateError.empty() || !value.is_object()) Check(false,"cache_state_json");
+        Refs refs; CollectRefs(value,refs);
+        for (const auto &ref:refs) state->allowed[ref.first]=ref.second;
+        return value;
     }
     const auto value=state->owner->LoadRecord(*state->database,id,key);
     Refs refs; CollectRefs(value,refs); state->allowed.insert(refs.begin(),refs.end()); return value;
@@ -1879,12 +1883,9 @@ uint64_t DiskPrefixCache::ReadSession::ReadBytesCount() const { return state?sta
 std::vector<int> DiskPrefixCache::CheckpointLengths(const std::string &family,int maximum,const std::string &kind) const {
     Check(IsDigest(family) && maximum>=0 && (kind=="prefix" || kind=="encoder"),"invalid_checkpoint_query");
     if (impl->v4Mode) {
-        std::vector<int> result;
-        for (const auto &checkpoint:ListCheckpoints("",family,maximum,kind,""))
-            if (std::find(result.begin(),result.end(),checkpoint.length)==result.end())
-                result.push_back(checkpoint.length);
-        std::sort(result.begin(),result.end(),std::greater<int>());
-        return result;
+        // S2-4：v4 此前走 ListCheckpoints 的“全表遍历 + 逐条 Json::parse”。改为与 v3
+        // 同款的 SQL 过滤（DISTINCT length + kind/family 索引 + JOIN roots 限定 live）。
+        return impl->v4->CheckpointLengths(family,maximum,kind);
     }
     Lease lease(impl->root/".lease",LOCK_SH); Database db(impl->dbPath);
     Statement query(db.value,"SELECT DISTINCT length FROM checkpoints WHERE family=? AND kind=? AND length<=? ORDER BY length DESC");
@@ -1896,28 +1897,18 @@ std::vector<DiskPrefixCache::Checkpoint> DiskPrefixCache::ListCheckpoints(const 
     Check((exact.empty() || IsDigest(exact)) && (family.empty() || IsDigest(family)) && maximum>=0 &&
           (kind=="prefix" || kind=="encoder") && (prefix.empty() || IsDigest(prefix)),"invalid_checkpoint_query");
     if (impl->v4Mode) {
+        // S2-4：v4 分支照 v3 模板改走 SQL（描述符的 family/kind/length/dtype/provenance/
+        // created/prefix 已投影成列），不再全表遍历 + 逐条 Json::parse。过滤与排序语义与
+        // 旧实现逐项等价（exact/family/prefix 可选过滤、length 降序 + created 升序）。
         std::vector<Checkpoint> result;
-        for (const auto &row:impl->v4->Checkpoints()) {
-            std::string parseError; const auto descriptor=Json::parse(row.metadata,parseError);
-            if (!parseError.empty()) Check(false,"cache_metadata_descriptor");
+        for (const auto &row:impl->v4->ListCheckpoints(exact,family,maximum,kind,prefix)) {
             Checkpoint value;
             value.key=row.key; value.identity=row.identity;
-            value.familyIdentity=descriptor["family"].string_value();
-            value.kind=descriptor["kind"].string_value();
-            value.length=descriptor["length"].int_value();
-            value.kvDtype=descriptor["dtype"].string_value();
-            value.provenance=descriptor["provenance"].string_value();
-            value.createdNs=uint64_t(descriptor["created"].number_value());
-            const std::string checkpointPrefix=descriptor["prefix"].string_value();
-            if (!exact.empty() && value.identity!=exact) continue;
-            if (!family.empty() && value.familyIdentity!=family) continue;
-            if (value.kind!=kind) continue;
-            if (value.length>maximum) continue;
-            if (!prefix.empty() && checkpointPrefix!=prefix) continue;
+            value.familyIdentity=row.familyIdentity; value.kind=row.kind;
+            value.length=row.length; value.kvDtype=row.kvDtype;
+            value.provenance=row.provenance; value.createdNs=row.createdNs;
             result.push_back(std::move(value));
         }
-        std::sort(result.begin(),result.end(),[](const Checkpoint &a,const Checkpoint &b) {
-            return a.length!=b.length ? a.length>b.length : a.createdNs<b.createdNs; });
         return result;
     }
     Lease lease(impl->root/".lease",LOCK_SH); Database db(impl->dbPath);
@@ -1996,9 +1987,18 @@ Json DiskPrefixCache::GetMetadata(const std::string &key) const {
 }
 Json DiskPrefixCache::CapacityStatus() const {
     if (impl->v4Mode) {
+        // S2-5a：physical_bytes 必须是 control.log 的**真实物理占用**（旧实现把 live 当
+        // physical 上报，掩盖了日志里已淘汰/未引用对象的垃圾）。同时新增 live_bytes
+        // （沿用原 LiveBytes() 值）与 garbage_bytes（physical−live，负数取 0）。
+        // 注意 phase 仍按 live 判定配额，因为当前写路径的配额判据就是 LiveBytes()；
+        // 本期**刻意不把物理配额接进写路径**（Compact/GC 未接线前会导致超配额且无回收
+        // ⇒ fail-closed 打死缓存）。
         const uint64_t live=impl->v4->LiveBytes();
+        const uint64_t physical=impl->v4->PhysicalBytes();
         return Json::object{{"limit_bytes",std::to_string(impl->limit)},
-            {"file_bytes","0"},{"physical_bytes",std::to_string(live)},
+            {"file_bytes","0"},{"physical_bytes",std::to_string(physical)},
+            {"live_bytes",std::to_string(live)},
+            {"garbage_bytes",std::to_string(physical>live?physical-live:0)},
             {"reserved_bytes","0"},{"shrink_debt","0"},
             {"phase",live>impl->limit?"shrinking":"ready"},{"policy","fifo-new-write-first"},
             {"storage_format","4"},{"live_checkpoints",std::to_string(impl->v4->LiveCheckpoints())}};
@@ -2829,6 +2829,22 @@ struct DiskPrefixV4Store::Impl {
         }
     }
 
+    // S2-4：SQLite 的 CREATE TABLE IF NOT EXISTS 不会给**已存在**的旧表补列。旧 v4
+    // catalog 的 checkpoints 表只有 (identity,key,metadata,sequence)，而新查询/索引依赖
+    // family/kind/length/dtype/provenance/prefix/created。若不补列，紧接着的 CREATE INDEX
+    // 与后续 SELECT 会直接 "no such column" 报错——而且这个报错发生在 Open 的版本闸门
+    // 之前，会先于自动升级把缓存打死。这里逐列检测、缺哪列补哪列（已有列跳过），
+    // 保证旧 catalog 在闸门触发重建前也绝不 SQL 报错。
+    static void EnsureCheckpointColumn(Database &db, const char *name, const char *definition) {
+        {
+            Statement query(db.value, "PRAGMA table_info(checkpoints)");
+            while (query.Row()) {
+                if (query.Text(1) == name) return;   // 列已存在
+            }
+        }
+        db.Exec((std::string("ALTER TABLE checkpoints ADD COLUMN ") + name + " " +
+                 definition).c_str());
+    }
     static void CreateSchema(Database &db) {
         db.Exec(
             "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);"
@@ -2841,11 +2857,64 @@ struct DiskPrefixV4Store::Impl {
             // Checkpoint descriptors and durable key/value metadata live in the
             // control log as METADATA records; these tables are only the
             // projection that RebuildIndex restores.
+            // S2-4（对标业界：v3 的 checkpoints 表本来就有 family/kind/length/prefix
+            // 等索引列，v4 一度只存 metadata JSON，查询被迫全表遍历 + 逐条 Json::parse）：
+            // 这里把描述符里的关键字段**投影成列**并建索引，让 CheckpointLengths /
+            // ListCheckpoints / Descriptor 都能走 SQL 与索引。投影可随时从 control.log
+            // 重建，故新增列不涉及数据迁移（catalog_schema 闸门会强制旧库重建）。
             "CREATE TABLE IF NOT EXISTS checkpoints(identity TEXT NOT NULL,key TEXT NOT NULL,"
-            "metadata TEXT NOT NULL,sequence INTEGER NOT NULL,PRIMARY KEY(identity,key));"
+            "metadata TEXT NOT NULL,sequence INTEGER NOT NULL,"
+            "family TEXT NOT NULL DEFAULT '',kind TEXT NOT NULL DEFAULT '',"
+            "length INTEGER NOT NULL DEFAULT 0,dtype TEXT NOT NULL DEFAULT '',"
+            "provenance TEXT NOT NULL DEFAULT '',prefix TEXT NOT NULL DEFAULT '',"
+            "created INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(identity,key));"
             "CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);");
+        // 旧表补列（顺序无关；新库/重建库这些列已存在，直接跳过）。
+        EnsureCheckpointColumn(db, "family", "TEXT NOT NULL DEFAULT ''");
+        EnsureCheckpointColumn(db, "kind", "TEXT NOT NULL DEFAULT ''");
+        EnsureCheckpointColumn(db, "length", "INTEGER NOT NULL DEFAULT 0");
+        EnsureCheckpointColumn(db, "dtype", "TEXT NOT NULL DEFAULT ''");
+        EnsureCheckpointColumn(db, "provenance", "TEXT NOT NULL DEFAULT ''");
+        EnsureCheckpointColumn(db, "prefix", "TEXT NOT NULL DEFAULT ''");
+        EnsureCheckpointColumn(db, "created", "INTEGER NOT NULL DEFAULT 0");
+        // 索引必须在上面的补列之后创建，否则旧 catalog 上会 "no such column"。
+        db.Exec(
+            "CREATE INDEX IF NOT EXISTS checkpoints_lookup ON checkpoints(kind,family,length);"
+            "CREATE INDEX IF NOT EXISTS checkpoints_prefix ON checkpoints(kind,family,prefix,length);");
     }
     void Schema() { CreateSchema(*database); }
+    // S2-4：把描述符 JSON 解析**一次**并写入 checkpoints 的全部投影列。全仓 4 处 v4 的
+    // "INSERT INTO checkpoints" 都必须走这里；漏一处会导致重建后索引列为空、按
+    // kind/family/prefix 过滤的查询静默 miss（本任务最高风险点）。
+    static void InsertCheckpointRow(Database &db, const std::string &identity,
+                                    const std::string &key, const std::string &metadata,
+                                    uint64_t sequence) {
+        std::string parseError;
+        const Json descriptor = Json::parse(metadata, parseError);
+        // 描述符由本模块写入，解析失败只可能是记录损坏；宁可 fail-closed 显式报错，
+        // 也不写一行"列为空"的投影让查询静默 miss。
+        Check(parseError.empty(), "cache_metadata_descriptor");
+        Statement insert(db.value,
+            "INSERT OR REPLACE INTO checkpoints(identity,key,metadata,sequence,"
+            "family,kind,length,dtype,provenance,prefix,created) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)");
+        insert.Text(1, identity);
+        insert.Text(2, key);
+        insert.Text(3, metadata);
+        insert.Number(4, sequence);
+        insert.Text(5, descriptor["family"].string_value());
+        insert.Text(6, descriptor["kind"].string_value());
+        insert.Number(7, uint64_t(std::max(0, descriptor["length"].int_value())));
+        insert.Text(8, descriptor["dtype"].string_value());
+        insert.Text(9, descriptor["provenance"].string_value());
+        insert.Text(10, descriptor["prefix"].string_value());
+        // created 是纳秒级 double，必须走 number_value()；int_value() 会溢出截断。
+        const double created = descriptor["created"].number_value();
+        insert.Number(11, created > 0.0 ? uint64_t(created) : 0);
+        // 必须真正执行：Statement 的析构只做 finalize，不 step。漏掉这一行会让
+        // checkpoints 永远为空，而 roots 照常写 ⇒ 读侧点查全 miss（实测 v4_root_missing）。
+        insert.Run();
+    }
     void SetMeta(const std::string &key, const std::string &value) {
         Statement put(database->value, "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)");
         put.Text(1, key); put.Text(2, value); put.Run();
@@ -3102,6 +3171,16 @@ struct DiskPrefixV4Store::Impl {
         Statement query(database->value, sql);
         return query.Row() ? query.Number(0) : 0;
     }
+    // S2-5a：control.log 的**真实物理占用字节数**。此前 CapacityStatus 把 live 字节数
+    // 当 physical 上报，掩盖了"日志里还留着已被淘汰/未引用对象"的垃圾。这里直接量文件
+    // 大小；S2-5b 分段落盘时改成各段求和。只读测量，不做读侧收尾（收尾不改变当前文件
+    // 大小，且在 actor 线程上收尾会自锁）。
+    uint64_t PhysicalBytes() const {
+        std::error_code sizeError;
+        if (!fs::exists(logPath, sizeError)) return 0;
+        const uint64_t bytes = uint64_t(fs::file_size(logPath, sizeError));
+        return sizeError ? 0 : bytes;
+    }
 };
 
 DiskPrefixV4Store::DiskPrefixV4Store(std::unique_ptr<Impl> value) : impl(std::move(value)) {
@@ -3177,6 +3256,13 @@ std::unique_ptr<DiskPrefixV4Store> DiskPrefixV4Store::Open(const std::string &pr
         const std::string stored = impl->GetMeta("sequence");
         impl->sequence = stored.empty() ? 0 : std::stoull(stored);
         impl->appendBlocked = impl->GetMeta("append_blocked") == "1";
+        // S2-4：内部 catalog 版本闸门。旧 catalog 的 checkpoints 表没有 family/kind/
+        // length/dtype/provenance/prefix/created 等索引列，直接跑新 SQL 会 "no such
+        // column" 报错；而 catalog 只是 control.log 的投影、可随时重建。故版本号不是
+        // "2" 就强制走 RebuildIndex（用新表结构建临时库后原子 rename 覆盖）：旧 catalog
+        // 自动升级，不会 SQL 报错。新建库走下面的 initialized.empty() 分支重建，那里也会
+        // 由 RebuildIndexBareLocked 写上 catalog_schema=2。
+        const bool catalogNeedsUpgrade = impl->GetMeta("catalog_schema") != "2";
         if (initialized.empty()) {
             auto store = std::unique_ptr<DiskPrefixV4Store>(new DiskPrefixV4Store(std::move(impl)));
             store->impl->StartActor();
@@ -3201,18 +3287,23 @@ std::unique_ptr<DiskPrefixV4Store> DiskPrefixV4Store::Open(const std::string &pr
             haveWatermark && !sizeError && watermarkBytes != actualLogBytes;
         auto store = std::unique_ptr<DiskPrefixV4Store>(new DiskPrefixV4Store(std::move(impl)));
         store->impl->StartActor();
-        if (projectionBehind) {
+        if (projectionBehind || catalogNeedsUpgrade) {
             std::string rebuildError;
             if (!store->RebuildIndex(rebuildError)) {
                 std::fprintf(stderr,
-                             "[Prefix SSD] v4 open: projection behind log but rebuild failed: %s.\n",
+                             "[Prefix SSD] v4 open: rebuild failed (projection_behind=%d "
+                             "catalog_upgrade=%d): %s.\n",
+                             int(projectionBehind), int(catalogNeedsUpgrade),
                              rebuildError.c_str());
                 store->impl->StopActor();
                 error = rebuildError.empty() ? "v4_open_rebuild" : rebuildError;
                 return nullptr;
             }
             std::fprintf(stderr,
-                         "[Prefix SSD] v4 open: projection was behind the control log; rebuilt.\n");
+                         "[Prefix SSD] v4 open: %s; rebuilt.\n",
+                         catalogNeedsUpgrade
+                             ? "catalog schema upgraded (S2-4 index columns)"
+                             : "projection was behind the control log");
         }
         return store;
     } catch (const std::exception &exception) {
@@ -3540,15 +3631,11 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             upsert.Text(1, identity); upsert.Text(2, key); upsert.Text(3, rootHash);
             upsert.Number(4, impl->sequence); upsert.Number(5, total); upsert.Run();
             if (checkpointMetadata != nullptr) {
-                Statement checkpoint(
-                    impl->database->value,
-                    "INSERT OR REPLACE INTO checkpoints(identity,key,metadata,sequence) "
-                    "VALUES(?,?,?,?)");
-                checkpoint.Text(1, identity);
-                checkpoint.Text(2, key);
-                checkpoint.Text(3, *checkpointMetadata);
-                checkpoint.Number(4, impl->sequence);
-                checkpoint.Run();
+                // S2-4 写入点 1/4（提交路径）：统一走 Impl::InsertCheckpointRow，
+                // 保证 metadata 与 family/kind/length/dtype/provenance/prefix/created
+                // 索引列在同一事务里同步写入。
+                Impl::InsertCheckpointRow(*impl->database, identity, key, *checkpointMetadata,
+                                          impl->sequence);
             }
             impl->SetMeta("sequence", std::to_string(impl->sequence));
             // §17.1（2026-09-30 修复③）：把控制日志长度作为"投影水位"记进**同一个事务**。
@@ -3599,14 +3686,34 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
 
 bool DiskPrefixV4Store::Load(const std::string &key, std::string &identity,
                              std::vector<std::string> &objectBytes, std::string &error) {
+    // S2-4：旧签名行为保持不变——不过滤 identity（等价于历史行为），仅供既有调用方
+    // 与测试使用；新代码请用带 expectedIdentity 的重载。
+    return LoadWithIdentity(key, std::string(), identity, objectBytes, error);
+}
+
+bool DiskPrefixV4Store::Load(const std::string &key, const std::string &expectedIdentity,
+                             std::vector<std::string> &objectBytes, std::string &error) {
+    std::string observedIdentity;
+    return LoadWithIdentity(key, expectedIdentity, observedIdentity, objectBytes, error);
+}
+
+bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
+                                         const std::string &expectedIdentity,
+                                         std::string &identity,
+                                         std::vector<std::string> &objectBytes,
+                                         std::string &error) {
     impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
     error.clear();
     try {
         objectBytes.clear();
-        Statement query(impl->database->value,
-                        "SELECT identity,root FROM roots WHERE key=? AND live=1 "
-                        "ORDER BY sequence DESC LIMIT 1");
+        // S2-4：旧实现只按 key 取 "sequence 最新" 的 root，同一 key 属于不同 identity 时
+        // 会解析到别人的 root（错误命中）。带 expectedIdentity 时把 identity 加进 WHERE。
+        std::string sql = "SELECT identity,root FROM roots WHERE key=? AND live=1";
+        if (!expectedIdentity.empty()) sql += " AND identity=?";
+        sql += " ORDER BY sequence DESC LIMIT 1";
+        Statement query(impl->database->value, sql.c_str());
         query.Text(1, key);
+        if (!expectedIdentity.empty()) query.Text(2, expectedIdentity);
         if (!query.Row()) { error = "v4_root_missing"; return false; }
         identity = query.Text(0);
         const std::string rootHash = query.Text(1);
@@ -3625,6 +3732,99 @@ bool DiskPrefixV4Store::Load(const std::string &key, std::string &identity,
         error = exception.what();
         return false;
     }
+}
+
+bool DiskPrefixV4Store::Descriptor(const std::string &identity, const std::string &key,
+                                   std::string &metadata, std::string &error) const {
+    impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
+    error.clear();
+    metadata.clear();
+    try {
+        // S2-4：按 (identity,key) 点查描述符（JOIN roots 保证是 live root），替代
+        // ReadSession::Load 里"遍历全部 live 检查点、逐条 Json::parse"的全表路径。
+        // 复合主键 (identity,key) 让这是一次索引点查。
+        Statement query(impl->database->value,
+                        "SELECT c.metadata FROM checkpoints c "
+                        "JOIN roots r ON r.identity=c.identity AND r.key=c.key "
+                        "WHERE c.identity=? AND c.key=? AND r.live=1");
+        query.Text(1, identity);
+        query.Text(2, key);
+        if (!query.Row()) { error = "v4_root_missing"; return false; }
+        metadata = query.Text(0);
+        return true;
+    } catch (const std::exception &exception) {
+        error = exception.what();
+        return false;
+    }
+}
+
+std::vector<int> DiskPrefixV4Store::CheckpointLengths(const std::string &family,
+                                                      int maximum,
+                                                      const std::string &kind) const {
+    impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
+    // S2-4：v4 此前走 ListCheckpoints 的"全表遍历 + 逐条 Json::parse"（r7 实测每次
+    // lookup ≈ 23 个长度 × 186 行 ≈ 4300 次 parse ≈ 5–10 ms/请求）。改为与 v3 同款的
+    // SQL 过滤：DISTINCT 直接用投影列 length，kind/family 走 checkpoints_lookup 索引，
+    // JOIN roots 限定 live root（等价于旧 Checkpoints() 的语义）。
+    Statement query(impl->database->value,
+                    "SELECT DISTINCT c.length FROM checkpoints c "
+                    "JOIN roots r ON r.identity=c.identity AND r.key=c.key "
+                    "WHERE r.live=1 AND c.kind=? AND c.family=? AND c.length<=? "
+                    "ORDER BY c.length DESC");
+    query.Text(1, kind);
+    query.Text(2, family);
+    query.Number(3, uint64_t(maximum));
+    std::vector<int> result;
+    while (query.Row()) result.push_back(int(query.Number(0)));
+    return result;
+}
+
+std::vector<DiskPrefixV4Store::CheckpointRow>
+DiskPrefixV4Store::ListCheckpoints(const std::string &exact, const std::string &family,
+                                   int maximum, const std::string &kind,
+                                   const std::string &prefix) const {
+    impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
+    // S2-4：照 v3 的模板改成 SQL（可选 identity/family/prefix 过滤 + 同样的排序），
+    // 不再把整张 checkpoints 表读进来逐条 Json::parse。排序与旧实现等价：
+    // length 降序、created 升序。
+    std::string sql = "SELECT c.key,c.identity,c.metadata,c.sequence,c.family,c.kind,"
+                      "c.length,c.dtype,c.provenance,c.created,c.prefix "
+                      "FROM checkpoints c "
+                      "JOIN roots r ON r.identity=c.identity AND r.key=c.key "
+                      "WHERE r.live=1 AND c.kind=? AND c.length<=?";
+    if (!exact.empty()) sql += " AND c.identity=?";
+    if (!family.empty()) sql += " AND c.family=?";
+    if (!prefix.empty()) sql += " AND c.prefix=?";
+    sql += " ORDER BY c.length DESC,c.created ASC";
+    Statement query(impl->database->value, sql.c_str());
+    query.Text(1, kind);
+    query.Number(2, uint64_t(maximum));
+    int parameter = 3;
+    if (!exact.empty()) query.Text(parameter++, exact);
+    if (!family.empty()) query.Text(parameter++, family);
+    if (!prefix.empty()) query.Text(parameter++, prefix);
+    std::vector<CheckpointRow> result;
+    while (query.Row()) {
+        CheckpointRow row;
+        row.key = query.Text(0);
+        row.identity = query.Text(1);
+        row.metadata = query.Text(2);
+        row.sequence = query.Number(3);
+        row.familyIdentity = query.Text(4);
+        row.kind = query.Text(5);
+        row.length = int(query.Number(6));
+        row.kvDtype = query.Text(7);
+        row.provenance = query.Text(8);
+        row.createdNs = query.Number(9);
+        row.prefix = query.Text(10);
+        result.push_back(std::move(row));
+    }
+    return result;
+}
+
+uint64_t DiskPrefixV4Store::PhysicalBytes() const {
+    // S2-5a：真实物理占用（control.log 字节数），不再用 live 冒充 physical。
+    return impl->PhysicalBytes();
 }
 
 bool DiskPrefixV4Store::RebuildIndex(std::string &error) {
@@ -3806,14 +4006,11 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                 if (descriptor != pendingDescriptors.end()) {
                     const auto &metadata = descriptor->second;
                     const size_t separator = metadata.value.find('\n');
-                    Statement checkpoint(rebuilt.value,
-                        "INSERT OR REPLACE INTO checkpoints(identity,key,metadata,sequence) "
-                        "VALUES(?,?,?,?)");
-                    checkpoint.Text(1, prepare.identity);
-                    checkpoint.Text(2, prepare.key);
-                    checkpoint.Text(3, metadata.value.substr(separator + 1));
-                    checkpoint.Number(4, commit.sequence);
-                    checkpoint.Run();
+                    // S2-4 写入点 2/4（重建路径：紧随 PREPARE 的描述符）：同样写全索引列，
+                    // 否则重建后查询按 kind/family 过滤会漏掉这些行。
+                    Impl::InsertCheckpointRow(rebuilt, prepare.identity, prepare.key,
+                                              metadata.value.substr(separator + 1),
+                                              commit.sequence);
                     pendingDescriptors.erase(descriptor);
                 }
                 pending.erase(found);
@@ -3853,14 +4050,12 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                     // visible without its COMMIT.  This also preserves an old
                     // descriptor if a replacement attempt fails before COMMIT.
                     if (staged) continue;
-                    Statement upsert(rebuilt.value,
-                                     "INSERT OR REPLACE INTO checkpoints(identity,key,metadata,sequence) "
-                                     "VALUES(?,?,?,?)");
-                    upsert.Text(1, metadata.value.substr(0, separator));
-                    upsert.Text(2, metadata.key.substr(checkpointPrefix.size()));
-                    upsert.Text(3, metadata.value.substr(separator + 1));
-                    upsert.Number(4, record.header.sequence);
-                    upsert.Run();
+                    // S2-4 写入点 3/4（重建路径：非紧随 PREPARE 的描述符，例如被替换/
+                    // 较早提交的描述符）：同样写全索引列。
+                    Impl::InsertCheckpointRow(rebuilt, metadata.value.substr(0, separator),
+                                              metadata.key.substr(checkpointPrefix.size()),
+                                              metadata.value.substr(separator + 1),
+                                              record.header.sequence);
                 } else if (metadata.key.compare(0, kvPrefix.size(), kvPrefix) == 0) {
                     Statement upsert(rebuilt.value,
                                      "INSERT OR REPLACE INTO kv(key,value) VALUES(?,?)");
@@ -3937,6 +4132,9 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
         impl->sequence = maximum;
         impl->SetMeta("sequence", std::to_string(impl->sequence));
         impl->SetMeta("initialized", "1");
+        // S2-4：重建出来的 catalog 已带索引列，标记投影版本为 2，Open 的版本闸门据此
+        // 判断是否需要再升级（旧库没有这个键 → 强制重建一次）。
+        impl->SetMeta("catalog_schema", "2");
         impl->SetMeta("append_blocked", impl->appendBlocked ? "1" : "0");
         // §17.1（修复③）：重建/压缩后刷新日志长度水位，避免下次 Open 误判"投影落后"。
         impl->RefreshLogWatermark();
@@ -4115,13 +4313,8 @@ bool DiskPrefixV4Store::CommitDescriptorLocked(const std::string &key, const std
     }
     {
         Transaction transaction(*impl->database);
-        Statement upsert(impl->database->value,
-                         "INSERT OR REPLACE INTO checkpoints(identity,key,metadata,sequence) VALUES(?,?,?,?)");
-        upsert.Text(1, identity);
-        upsert.Text(2, key);
-        upsert.Text(3, metadata);
-        upsert.Number(4, impl->sequence);
-        upsert.Run();
+        // S2-4 写入点 4/4（描述符补写路径）：同样写全索引列。
+        Impl::InsertCheckpointRow(*impl->database, identity, key, metadata, impl->sequence);
         transaction.Commit();
     }
     impl->SetMeta("sequence", std::to_string(impl->sequence));
@@ -4474,7 +4667,13 @@ bool DiskPrefixV4Store::CompactLocked(std::string &error) {
         // Collect every object reachable from a live root.
         std::set<std::string> keep;
         {
-            Statement roots(impl->database->value, "SELECT root FROM roots WHERE live=1");
+            // S2-5a 缺陷修复：压缩会从 0 重排 sequence（见下方 newSequence），若这里不按
+            // 旧 sequence 排序，重排后的 FIFO 淘汰顺序就变成任意顺序（等价于随机淘汰）。
+            // 显式 ORDER BY sequence ASC, identity, key 保证“写盘顺序 = 老化顺序”在压缩后
+            // 仍然保持。
+            Statement roots(impl->database->value,
+                            "SELECT root FROM roots WHERE live=1 "
+                            "ORDER BY sequence ASC, identity, key");
             while (roots.Row()) {
                 const std::string rootHash = roots.Text(0);
                 std::string listText;
@@ -4515,8 +4714,12 @@ bool DiskPrefixV4Store::CompactLocked(std::string &error) {
         }
         // Re-publish every live root with a fresh PREPARE/COMMIT pair.
         {
+            // S2-5a 缺陷修复：本循环用 ++newSequence 从 0 重排序列，循环顺序**决定压缩后
+            // 的 FIFO 老化顺序**。必须按旧 sequence 升序重放（identity/key 作为稳定次序），
+            // 否则老检查点可能拿到更大的新序列，压缩后淘汰顺序变任意。
             Statement roots(impl->database->value,
-                            "SELECT identity,key,root FROM roots WHERE live=1");
+                            "SELECT identity,key,root FROM roots WHERE live=1 "
+                            "ORDER BY sequence ASC, identity, key");
             while (roots.Row()) {
                 const std::string identity = roots.Text(0);
                 const std::string key = roots.Text(1);
