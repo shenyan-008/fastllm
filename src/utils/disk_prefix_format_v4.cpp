@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -713,6 +714,15 @@ bool AppendRecordToFile(const std::string &path, uint32_t type, uint64_t sequenc
     if (payload.empty() || payload.size() > kMaxPackedPayloadBytes) {
         return Fail(error, "v4_record_payload_bounds");
     }
+#ifdef FASTLLM_DISK_PREFIX_CACHE_TESTING
+    // CPU-only regression hook: descriptor append failure must not publish a
+    // checkpoint; this hook has no effect in product builds.
+    const char *failType = std::getenv("FASTLLM_TEST_FAIL_RECORD_TYPE");
+    if (failType != nullptr && std::strcmp(failType, "metadata") == 0 &&
+        type == kRecordMetadata) {
+        return Fail(error, "v4_control_test_injected");
+    }
+#endif
     RecordHeader header;
     header.type = type;
     header.coverageMode = type == kRecordObjectBatch ? kCoverageObjectTableOnly
@@ -756,16 +766,18 @@ bool AppendRecordToFile(const std::string &path, uint32_t type, uint64_t sequenc
         const ssize_t count = write(fd, physical.data() + written, physical.size() - written);
         if (count < 0) {
             if (errno == EINTR) continue;
-            rollbackUnwrittenBytes();
+            const bool rolledBack = rollbackUnwrittenBytes();
             close(fd);
+            if (!rolledBack) return false;
             return Fail(error, "v4_control_write");
         }
         written += size_t(count);
     }
     const uint64_t writeEnd = JournalNowNs();
     if (fdatasync(fd) != 0) {
-        rollbackUnwrittenBytes();
+        const bool rolledBack = rollbackUnwrittenBytes();
         close(fd);
+        if (!rolledBack) return false;
         return Fail(error, "v4_control_sync");
     }
     g_journalCalls.fetch_add(1, std::memory_order_relaxed);
@@ -787,8 +799,9 @@ bool AppendRecordToFile(const std::string &path, uint32_t type, uint64_t sequenc
         g_journalDirSyncs.fetch_add(1, std::memory_order_relaxed);
         g_journalDirSyncNs.fetch_add(JournalNowNs() - dirStart, std::memory_order_relaxed);
         if (!synced) {
-            rollbackUnwrittenBytes();   // 首次建日志：截回 0，调用方回退到 sequence 0 才自洽
+            const bool rolledBack = rollbackUnwrittenBytes();   // 首次建日志：截回 0，调用方回退到 sequence 0 才自洽
             close(fd);
+            if (!rolledBack) return false;
             return Fail(error, "v4_control_dir_sync");
         }
     }

@@ -138,6 +138,8 @@ public:
     // drain=true（默认）先做读侧收尾，保证计数与 live_* 覆盖已受理的提交；
     // 热路径（模型每检查点的 export-profile）传 false，避免把刚建立的后台重叠抵消。
     Json StorageProfile(bool drain = true) const;
+    // P3 修复 B（2026-10-01）：v4 存储“已受理未持久化”的在途字节（v3 模式返回 0）。
+    uint64_t InFlightBytes() const;
     static std::string PrefixKey(const std::vector<int> &tokens, int length,
                                  const std::string &media = "");
 private:
@@ -168,6 +170,14 @@ public:
     // damaged one is reported rather than trusted.
     static std::unique_ptr<DiskPrefixV4Store> Open(const std::string &prefixCacheDir,
                                                    uint64_t quotaBytes, std::string &error);
+    // Same as Open, but reuses the store this process already has open for the
+    // same canonical <prefixCacheDir>/v4 root. Plan §15 requires exactly one
+    // CommitActor per canonical root per process, so two namespaces (target KV
+    // state and encoder/image features) must share one actor, one SQLite
+    // connection and one quota instead of racing on the same control log
+    // (§22.4.3). A different quota fails closed with `v4_shared_quota_mismatch`.
+    static std::shared_ptr<DiskPrefixV4Store> OpenShared(const std::string &prefixCacheDir,
+                                                         uint64_t quotaBytes, std::string &error);
     ~DiskPrefixV4Store();
     DiskPrefixV4Store(const DiskPrefixV4Store &) = delete;
     DiskPrefixV4Store &operator=(const DiskPrefixV4Store &) = delete;
@@ -190,6 +200,8 @@ public:
     bool Compact(std::string &error);
     uint64_t LiveCheckpoints() const;
     uint64_t LiveBytes() const;
+    // P3 修复 B（2026-10-01）：已受理但未持久化的在途字节（保守上界；只读诊断/预算用）。
+    uint64_t InFlightBytes() const;
     // §14：提交段分项计时入口（供 v3 外壳在同一次提交里累加）。
     void AddMetadataTiming(uint64_t refWalkNs, uint64_t encodeNs, uint64_t hashNs, size_t bytes);
     void AddPrecheckTiming(uint64_t scanNs);
@@ -274,7 +286,8 @@ private:
     // 持有 root 租约后的实现体（§11.2 锁序：先 lifecycle，再 append）。
     bool CommitBareLocked(const std::string &key, const std::string &identity,
                           std::vector<Object> &objects, uint64_t *outSequence,
-                          std::string &error);
+                          std::string &error,
+                          const std::string *checkpointMetadata = nullptr);
     bool RebuildIndexBareLocked(std::string &error);
     bool CompactLocked(std::string &error);
 public:

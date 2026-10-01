@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -442,7 +443,10 @@ struct DiskPrefixCache::Impl {
             // v4 mode must never create the legacy layout: no PrivateDirectory,
             // no v3 FORMAT, no Recover and no v3 maintenance thread.
             std::string v4Error;
-            v4 = DiskPrefixV4Store::Open(directory, limit, v4Error);
+            // §15：同一个 canonical root 在同一进程里只能有一个 CommitActor。
+            // target KV 与 encoder/image 两个 namespace 因此共用同一个 store；
+            // 各自再 Open 一次会写出重复序号（实测 …8,9,10,9,10,11…）。
+            v4 = DiskPrefixV4Store::OpenShared(directory, limit, v4Error);
             Check(v4 != nullptr, v4Error.empty() ? "v4_store_open" : v4Error.c_str());
             return;
         }
@@ -1253,6 +1257,11 @@ std::string DiskPrefixCache::Digest(const void *data,size_t size) {
 }
 std::string DiskPrefixCache::Digest(const std::string &value) { return Digest(value.data(),value.size()); }
 // [store-profile] 单调快照：与 StoreProfile 同样的字段，但**永不清零**。
+// P3-B（2026-10-01）：把 v4 存储“已受理未持久化”的在途字节暴露给模型侧做主机预算记账。
+uint64_t DiskPrefixCache::InFlightBytes() const {
+    return (impl->v4Mode && impl->v4) ? impl->v4->InFlightBytes() : 0;
+}
+
 Json DiskPrefixCache::StorageProfile(bool drain) const {
     if (!impl->v4Mode || !impl->v4) return Json::object{};
     // Profile() 产出的是 JSON 文本（含缩进），这里解析回对象便于打印数值字段。
@@ -2071,6 +2080,28 @@ struct DiskPrefixV4Store::Impl {
     uint64_t quota = 0;
     std::unique_ptr<Database> database;
     uint64_t sequence = 0;
+    // A recoverable short tail may be read after rebuild, but appending after
+    // it can turn a failed rollback into a permanently bad control log.
+    // Rebuild sets this flag; live-log writers then fail closed.
+    bool appendBlocked = false;
+
+    bool AppendLiveRecord(uint32_t type, uint64_t recordSequence,
+                          const std::string &payload, uint64_t *outOffset,
+                          std::string &error) {
+        if (appendBlocked) {
+            error = "v4_control_uncommitted_tail";
+            return false;
+        }
+        const bool ok = AppendRecordToFile(logPath.string(), type, recordSequence,
+                                           payload, outOffset, error);
+        if (!ok && error == "v4_control_rollback") {
+            appendBlocked = true;
+            // Other already-open writers and subsequent Open() calls must see
+            // the same restriction, even when the projection watermark matches.
+            SetMeta("append_blocked", "1");
+        }
+        return ok;
+    }
     // 写入对象先入队，按"一条记录一批"落盘（方案 §10.1/§10.3）：每个检查点
     // 只需个位数次 fdatasync，而不是每个对象一次。
     struct PendingObject { std::string hash; uint32_t kind; std::string bytes; };
@@ -2134,6 +2165,7 @@ struct DiskPrefixV4Store::Impl {
         std::shared_ptr<CommitResult> result;     // 受理时即创建（"已受理 ≠ 已持久化"）
         uint64_t acceptNs = 0;
         bool started = false;                     // 备菜线程已开工
+        uint64_t heldBytes = 0;                   // P3-B：受理时算出的在途字节上界（释放时精确扣减）
     };
     std::deque<std::shared_ptr<PrepJob>> pipeline;   // 受理顺序，唯一的 FIFO
     std::mutex pipelineMutex;
@@ -2143,6 +2175,7 @@ struct DiskPrefixV4Store::Impl {
     bool pipelineStopping = false;
     std::shared_ptr<CommitResult> actorInFlight;     // 备菜线程最近投递的一笔：下一笔先收尾它
     uint64_t prepExecNs = 0, prepQueueNs = 0, prepJobs = 0, prepMaxDepth = 0;
+    uint64_t pipelineHeldBytes = 0;   // P3-B：已受理未持久化的在途字节（pipelineMutex 保护）
 
     void ActorLoop() {
         actorId = std::this_thread::get_id();
@@ -2277,7 +2310,10 @@ struct DiskPrefixV4Store::Impl {
             const bool done = WaitResult(head->result, localError, outSequence);
             {
                 std::lock_guard<std::mutex> lock(pipelineMutex);
-                if (!pipeline.empty() && pipeline.front() == head) pipeline.pop_front();
+                if (!pipeline.empty() && pipeline.front() == head) {
+                    pipelineHeldBytes -= head->heldBytes;   // P3-B：出队即扣减
+                    pipeline.pop_front();
+                }
             }
             pipelineCv.notify_all();   // 释放槽位，唤醒可能被背压挡住的受理方
             if (!done && ok) { ok = false; firstError = localError; }
@@ -2297,11 +2333,16 @@ struct DiskPrefixV4Store::Impl {
             std::string headError;
             const bool headDone = WaitResult(head->result, headError);
             lock.lock();
-            if (!pipeline.empty() && pipeline.front() == head) pipeline.pop_front();
+            if (!pipeline.empty() && pipeline.front() == head) {
+                pipelineHeldBytes -= head->heldBytes;   // P3-B：背压出队也扣减
+                pipeline.pop_front();
+            }
             pipelineCv.notify_all();
             if (!headDone) { error = headError.empty() ? "v4_commit_failed" : headError; return false; }
         }
         job->acceptNs = NowNs();
+        job->heldBytes = HeldBytesOf(*job);          // P3-B：受理时记账
+        pipelineHeldBytes += job->heldBytes;
         pipeline.push_back(job);
         if (pipeline.size() > prepMaxDepth) prepMaxDepth = pipeline.size();
         lock.unlock();
@@ -2311,6 +2352,38 @@ struct DiskPrefixV4Store::Impl {
     std::shared_ptr<PrepJob> NextUnstartedLocked() const {
         for (const auto &job : pipeline) if (!job->started) return job;
         return nullptr;
+    }
+    // P3-B（2026-10-01）：受理时的“在途字节保守上界”，供主机预算**如实记账**。
+    // 状态 Json **不在请求线程序列化**（那是备菜线程的活，挪回来会抵消流水线收益），
+    // 改用“字符串按最坏转义 ×6 + 每节点固定开销”的上界；staged/objects/metadata 精确累加。
+    static uint64_t JsonHeldUpperBound(const Json &node) {
+        uint64_t total = 16;
+        switch (node.type()) {
+            case Json::NUL: case Json::BOOL: case Json::NUMBER: return total + 24;
+            case Json::STRING: return total + uint64_t(node.string_value().size()) * 6 + 8;
+            case Json::ARRAY:
+                for (const auto &item : node.array_items()) total += JsonHeldUpperBound(item);
+                return total;
+            case Json::OBJECT:
+                for (const auto &entry : node.object_items()) {
+                    total += uint64_t(entry.first.size()) * 6 + 8;
+                    total += JsonHeldUpperBound(entry.second);
+                }
+                return total;
+        }
+        return total;
+    }
+    static uint64_t HeldBytesOf(const PrepJob &job) {
+        uint64_t total = job.metadata.size();
+        for (const auto &object : job.objects) total += object.bytes.size() + object.bytesSize;
+        for (const auto &chunk : job.staged) total += chunk.second.size();
+        if (!job.state.is_null()) total += JsonHeldUpperBound(job.state);
+        return total;
+    }
+    // 只读：已受理未持久化的在途字节（pipelineMutex 保护）。
+    uint64_t InFlight() {
+        std::lock_guard<std::mutex> lock(pipelineMutex);
+        return pipelineHeldBytes;
     }
     // §⑥ 备菜线程主体：**唯一的备菜者**。严格按受理顺序取最早的未开工作业串行执行，
     // 因此"投递顺序 = 受理顺序"（计划 §6.1/§17.1 硬约束）。
@@ -2491,12 +2564,33 @@ struct DiskPrefixV4Store::Impl {
             bool ok = false;
             std::string localError;
             uint64_t sequence = 0;
+            // P3 真机测口径（2026-10-01）：本次提交的对象字节（打印用）。必须在 move 之前算。
+            uint64_t objectsBytes = 0;
             try {
+                for (const auto &object : job->objects) objectsBytes += object.bytes.size() + object.bytesSize;
                 std::vector<Object> owned = std::move(job->objects);
                 ok = owner->CommitCheckpointLocked(job->key, job->identity, owned, job->metadata,
                                                    &sequence, localError);
             } catch (const std::exception &e) { localError = e.what(); ok = false; }
             catch (...) { localError = "v4_commit_exception"; ok = false; }
+            // 真正的"落盘完成"时刻：仅成功时打印；不持任何锁，且早于取 result->mutex。
+            if (ok) {
+                struct timespec wallTs {};
+                clock_gettime(CLOCK_REALTIME, &wallTs);
+                struct tm wallTm {};
+                localtime_r(&wallTs.tv_sec, &wallTm);
+                char wallText[40];
+                std::snprintf(wallText, sizeof wallText,
+                              "%04d-%02d-%02dT%02d:%02d:%02d.%03d",
+                              wallTm.tm_year + 1900, wallTm.tm_mon + 1, wallTm.tm_mday,
+                              wallTm.tm_hour, wallTm.tm_min, wallTm.tm_sec,
+                              int(wallTs.tv_nsec / 1000000));
+                const double acceptToDurableMs = double(NowNs() - job->acceptNs) / 1e6;
+                std::printf("[Prefix SSD] v4-durable: key=%s seq=%llu objects_bytes=%llu accept_to_durable_ms=%.2f wall=%s\n",
+                            job->key.c_str(), (unsigned long long)sequence,
+                            (unsigned long long)objectsBytes, acceptToDurableMs, wallText);
+                std::fflush(stdout);
+            }
             std::lock_guard<std::mutex> lock(result->mutex);
             result->ok = ok;
             result->error = localError;
@@ -2663,8 +2757,7 @@ struct DiskPrefixV4Store::Impl {
             std::chrono::steady_clock::now() - packStart).count());
         assembleNs += NowNs() - assembleStart;
         uint64_t offset = 0;
-        if (!AppendRecordToFile(logPath.string(), kRecordObjectBatch, ++sequence,
-                                record, &offset, error)) {
+        if (!AppendLiveRecord(kRecordObjectBatch, ++sequence, record, &offset, error)) {
             --sequence;
             return false;
         }
@@ -2762,6 +2855,7 @@ struct DiskPrefixV4Store::Impl {
                 if (persisted > sequence) sequence = persisted;
             }
         }
+        if (GetMeta("append_blocked") == "1") appendBlocked = true;
         return true;
     }
     uint64_t Scalar(const char *sql) {
@@ -2808,6 +2902,7 @@ std::unique_ptr<DiskPrefixV4Store> DiskPrefixV4Store::Open(const std::string &pr
         const std::string initialized = impl->GetMeta("initialized");
         const std::string stored = impl->GetMeta("sequence");
         impl->sequence = stored.empty() ? 0 : std::stoull(stored);
+        impl->appendBlocked = impl->GetMeta("append_blocked") == "1";
         if (initialized.empty()) {
             auto store = std::unique_ptr<DiskPrefixV4Store>(new DiskPrefixV4Store(std::move(impl)));
             store->impl->StartActor();
@@ -2852,6 +2947,65 @@ std::unique_ptr<DiskPrefixV4Store> DiskPrefixV4Store::Open(const std::string &pr
     }
 }
 
+namespace {
+// 一个 canonical root 在一个进程里只允许一个 v4 store（方案 §15：CommitActor 每
+// canonical root/进程一个）。同一进程里第二个 DiskPrefixCache 指向同一个目录时
+// （文本 KV 与图片特征两个 namespace）必须复用它，否则两个 actor 各自缓存
+// sequence 往同一份 control.log 追加，会写出重复序号并让重建失败。
+struct SharedV4Stores {
+    std::mutex mutex;
+    std::map<std::string, std::pair<std::weak_ptr<DiskPrefixV4Store>, uint64_t>> entries;
+};
+std::mutex &SharedV4OpenMutex() {
+    static std::mutex value;
+    return value;
+}
+SharedV4Stores &SharedV4Registry() {
+    static SharedV4Stores value;
+    return value;
+}
+std::string SharedV4Key(const std::string &prefixCacheDir) {
+    std::error_code ignored;
+    fs::path path = fs::weakly_canonical(fs::path(prefixCacheDir), ignored);
+    if (ignored) path = fs::absolute(fs::path(prefixCacheDir), ignored).lexically_normal();
+    return (path / "v4").string();
+}
+}   // namespace
+
+std::shared_ptr<DiskPrefixV4Store> DiskPrefixV4Store::OpenShared(const std::string &prefixCacheDir,
+                                                                 uint64_t quotaBytes,
+                                                                 std::string &error) {
+    error.clear();
+    if (prefixCacheDir.empty()) { error = "v4_empty_prefix_cache_dir"; return nullptr; }
+    const std::string key = SharedV4Key(prefixCacheDir);
+    // Open() 只在每个 cache 实例构造时调用一次、且可能触发全量重建，因此这里用
+    // 一把独立的创建锁串行化，而不是在持有注册表锁时做磁盘 I/O。
+    std::lock_guard<std::mutex> openLock(SharedV4OpenMutex());
+    SharedV4Stores &registry = SharedV4Registry();
+    {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        auto found = registry.entries.find(key);
+        if (found != registry.entries.end()) {
+            if (auto existing = found->second.first.lock()) {
+                if (found->second.second != quotaBytes) {
+                    error = "v4_shared_quota_mismatch";
+                    return nullptr;
+                }
+                return existing;
+            }
+            registry.entries.erase(found);
+        }
+    }
+    std::unique_ptr<DiskPrefixV4Store> opened = Open(prefixCacheDir, quotaBytes, error);
+    if (opened == nullptr) return nullptr;
+    std::shared_ptr<DiskPrefixV4Store> shared(std::move(opened));
+    {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        registry.entries[key] = {std::weak_ptr<DiskPrefixV4Store>(shared), quotaBytes};
+    }
+    return shared;
+}
+
 bool DiskPrefixV4Store::Commit(const std::string &key, const std::string &identity,
                                const std::vector<Object> &objects, uint64_t *outSequence,
                                std::string &error) {
@@ -2874,15 +3028,24 @@ bool DiskPrefixV4Store::CommitLocked(const std::string &key, const std::string &
 
 bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::string &identity,
                                std::vector<Object> &objects, uint64_t *outSequence,
-                               std::string &error) {
+                               std::string &error,
+                               const std::string *checkpointMetadata) {
     // Never rely on a caller-provided error being empty: a stale message would
     // make a later "if (!error.empty())" check fail for no reason.
     error.clear();
+    if (impl->appendBlocked) {
+        error = "v4_control_uncommitted_tail";
+        return false;
+    }
     try {
         if (key.empty() || !prefix_v4::IsDigest(identity) || objects.empty()) {
             // identity is a checkpoint identity digest, not free text: the
             // record layout stores it as a fixed 64-character digest.
             error = "v4_commit_argument";
+            return false;
+        }
+        if (checkpointMetadata != nullptr && checkpointMetadata->empty()) {
+            error = "v4_checkpoint_metadata";
             return false;
         }
         // Every declared object must actually hash to its own name before it is
@@ -2929,9 +3092,9 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                 erase.key = victimKey;
                 erase.identity = victimIdentity;
                 const std::vector<char> eraseBytes = EncodeErase(erase);
-                if (!AppendRecordToFile(impl->logPath.string(), kRecordErase, ++impl->sequence,
-                                        std::string(eraseBytes.data(), eraseBytes.size()), nullptr,
-                                        error)) {
+                if (!impl->AppendLiveRecord(kRecordErase, ++impl->sequence,
+                                            std::string(eraseBytes.data(), eraseBytes.size()), nullptr,
+                                            error)) {
                     --impl->sequence;
                     return false;
                 }
@@ -3018,13 +3181,29 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         const std::string prepareText(prepareBytes.data(), prepareBytes.size());
         uint64_t prepareOffset = 0;
         FaultPoint("v4_prepare_before");
-        if (!AppendRecordToFile(impl->logPath.string(), kRecordManifestPrepare, ++impl->sequence,
-                                prepareText, &prepareOffset, error)) {
+        if (!impl->AppendLiveRecord(kRecordManifestPrepare, ++impl->sequence,
+                                    prepareText, &prepareOffset, error)) {
             --impl->sequence;
             return false;
         }
         FaultPoint("v4_prepare_after");   // PREPARE 已同步但没有 COMMIT → 只能算 UNCOMMITTED_TAIL
         impl->prepareNs += NowNs() - prepareStart;
+        // A checkpoint descriptor is durable before the final COMMIT.  If this
+        // append fails, the root has never been published and recovery cannot
+        // observe a roots/checkpoints split.
+        if (checkpointMetadata != nullptr) {
+            prefix_v4::MetadataRecord metadataRecord;
+            metadataRecord.sequence = impl->sequence + 1;
+            metadataRecord.key = "checkpoint:" + key;
+            metadataRecord.value = identity + "\n" + *checkpointMetadata;
+            const std::vector<char> metadataBytes = EncodeMetadata(metadataRecord);
+            if (!impl->AppendLiveRecord(kRecordMetadata, ++impl->sequence,
+                                        std::string(metadataBytes.data(), metadataBytes.size()),
+                                        nullptr, error)) {
+                --impl->sequence;
+                return false;
+            }
+        }
         const uint64_t commitStart = NowNs();
         prefix_v4::CommitRecord commit;
         commit.sequence = impl->sequence + 1;
@@ -3035,9 +3214,9 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         commit.rootHash = rootHash;
         const std::vector<char> commitBytes = EncodeCommit(commit);
         FaultPoint("v4_commit_before");
-        if (!AppendRecordToFile(impl->logPath.string(), kRecordManifestCommit, ++impl->sequence,
-                                std::string(commitBytes.data(), commitBytes.size()), nullptr,
-                                error)) {
+        if (!impl->AppendLiveRecord(kRecordManifestCommit, ++impl->sequence,
+                                    std::string(commitBytes.data(), commitBytes.size()), nullptr,
+                                    error)) {
             --impl->sequence;
             return false;
         }
@@ -3051,6 +3230,17 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                              "VALUES(?,?,?,?,?,1)");
             upsert.Text(1, identity); upsert.Text(2, key); upsert.Text(3, rootHash);
             upsert.Number(4, impl->sequence); upsert.Number(5, total); upsert.Run();
+            if (checkpointMetadata != nullptr) {
+                Statement checkpoint(
+                    impl->database->value,
+                    "INSERT OR REPLACE INTO checkpoints(identity,key,metadata,sequence) "
+                    "VALUES(?,?,?,?)");
+                checkpoint.Text(1, identity);
+                checkpoint.Text(2, key);
+                checkpoint.Text(3, *checkpointMetadata);
+                checkpoint.Number(4, impl->sequence);
+                checkpoint.Run();
+            }
             impl->SetMeta("sequence", std::to_string(impl->sequence));
             // §17.1（2026-09-30 修复③）：把控制日志长度作为"投影水位"记进**同一个事务**。
             // 崩溃点落在"COMMIT 记录已同步、本事务未提交"时，水位会停在上一笔 → 下次 Open
@@ -3076,9 +3266,9 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             erase.key = victimKey;
             erase.identity = victimIdentity;
             const std::vector<char> eraseBytes = EncodeErase(erase);
-            if (!AppendRecordToFile(impl->logPath.string(), kRecordErase, ++impl->sequence,
-                                    std::string(eraseBytes.data(), eraseBytes.size()), nullptr,
-                                    error)) {
+            if (!impl->AppendLiveRecord(kRecordErase, ++impl->sequence,
+                                        std::string(eraseBytes.data(), eraseBytes.size()), nullptr,
+                                        error)) {
                 --impl->sequence;
                 return false;
             }
@@ -3191,9 +3381,11 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
             ++impl->rebuildCorrupt;
             return false;
         }
-        if (classification == LogClassification::UncommittedTail) ++impl->rebuildTail;
+        impl->appendBlocked = classification == LogClassification::UncommittedTail;
+        if (impl->appendBlocked) ++impl->rebuildTail;
         else ++impl->rebuildValid;
         std::map<uint64_t, PrepareRecord> pending;
+        std::map<uint64_t, prefix_v4::MetadataRecord> pendingDescriptors;
         std::set<std::string> badObjects;
         uint64_t excludedRoots = 0;
         uint64_t maximum = 0;
@@ -3272,7 +3464,23 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                                  "VALUES(?,?,?,?,?,1)");
                 upsert.Text(1, prepare.identity); upsert.Text(2, prepare.key);
                 upsert.Text(3, prepare.rootHash); upsert.Number(4, commit.sequence);
+                // bytes 先占位 0，扫描结束后由下面的"唯一可达对象"记账统一回填；
+                // 绝不能像旧实现那样把 0 留在库里（否则 LiveBytes() 失真、配额失效）。
                 upsert.Number(5, 0); upsert.Run();
+                const auto descriptor = pendingDescriptors.find(commit.prepareOffset);
+                if (descriptor != pendingDescriptors.end()) {
+                    const auto &metadata = descriptor->second;
+                    const size_t separator = metadata.value.find('\n');
+                    Statement checkpoint(rebuilt.value,
+                        "INSERT OR REPLACE INTO checkpoints(identity,key,metadata,sequence) "
+                        "VALUES(?,?,?,?)");
+                    checkpoint.Text(1, prepare.identity);
+                    checkpoint.Text(2, prepare.key);
+                    checkpoint.Text(3, metadata.value.substr(separator + 1));
+                    checkpoint.Number(4, commit.sequence);
+                    checkpoint.Run();
+                    pendingDescriptors.erase(descriptor);
+                }
                 pending.erase(found);
             } else if (record.header.type == kRecordErase) {
                 prefix_v4::EraseRecord erase;
@@ -3296,6 +3504,20 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                         error = "v4_checkpoint_metadata";
                         return false;
                     }
+                    bool staged = false;
+                    for (auto prepare = pending.rbegin(); prepare != pending.rend(); ++prepare) {
+                        if (prepare->second.sequence + 1 == record.header.sequence &&
+                            prepare->second.key == metadata.key.substr(checkpointPrefix.size()) &&
+                            prepare->second.identity == metadata.value.substr(0, separator)) {
+                            pendingDescriptors[prepare->first] = metadata;
+                            staged = true;
+                            break;
+                        }
+                    }
+                    // New descriptors immediately following PREPARE are not
+                    // visible without its COMMIT.  This also preserves an old
+                    // descriptor if a replacement attempt fails before COMMIT.
+                    if (staged) continue;
                     Statement upsert(rebuilt.value,
                                      "INSERT OR REPLACE INTO checkpoints(identity,key,metadata,sequence) "
                                      "VALUES(?,?,?,?)");
@@ -3311,6 +3533,54 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                     upsert.Text(2, metadata.value);
                     upsert.Run();
                 }
+            }
+        }
+        // 记账修复（2026-10-01）：重建/压缩后 roots.bytes 必须是**真实**的已用字节，
+        // 不能是 0（旧实现写死 0）。写入路径按"本次新写的对象"累加该值；重建无法逐条
+        // 复原这种归属，于是改成按 sequence 从旧到新、把每个对象只算给第一个引用它的
+        // live root——这样 SUM(bytes) 恒等于 live root 可达的唯一对象字节，`LiveBytes()`
+        // 才能继续支撑配额/淘汰判断（cache.cpp:3021/3195），否则配额上限形同虚设。
+        {
+            std::map<std::string, uint64_t> objectBytes;
+            {
+                Statement all(rebuilt.value, "SELECT hash,bytes FROM objects");
+                while (all.Row()) objectBytes[all.Text(0)] = uint64_t(all.Number(1));
+            }
+            std::set<std::string> claimed;
+            std::vector<std::pair<std::string, std::string>> liveRoots;
+            std::vector<uint64_t> liveBytes;
+            {
+                Statement roots(rebuilt.value,
+                                "SELECT identity,key,root FROM roots WHERE live=1 "
+                                "ORDER BY sequence ASC");
+                while (roots.Row()) {
+                    const std::string identity = roots.Text(0);
+                    const std::string rootKey = roots.Text(1);
+                    const std::string rootHash = roots.Text(2);
+                    uint64_t bytes = 0;
+                    std::string listText, readError;
+                    if (ReadObjectFromRebuilt(rootHash, listText, readError)) {
+                        std::vector<ObjectListEntry> list;
+                        std::string decodeError;
+                        if (DecodeObjectList(listText.data(), listText.size(), list, decodeError)) {
+                            for (const auto &entry : list) {
+                                if (!claimed.insert(entry.hash).second) continue;
+                                const auto found = objectBytes.find(entry.hash);
+                                if (found != objectBytes.end()) bytes += found->second;
+                            }
+                        }
+                    }
+                    liveRoots.emplace_back(identity, rootKey);
+                    liveBytes.push_back(bytes);
+                }
+            }
+            for (size_t i = 0; i < liveRoots.size(); ++i) {
+                Statement update(rebuilt.value,
+                                 "UPDATE roots SET bytes=? WHERE identity=? AND key=?");
+                update.Number(1, liveBytes[i]);
+                update.Text(2, liveRoots[i].first);
+                update.Text(3, liveRoots[i].second);
+                update.Run();
             }
         }
         rebuilt.Exec("COMMIT");
@@ -3332,6 +3602,7 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
         impl->sequence = maximum;
         impl->SetMeta("sequence", std::to_string(impl->sequence));
         impl->SetMeta("initialized", "1");
+        impl->SetMeta("append_blocked", impl->appendBlocked ? "1" : "0");
         // §17.1（修复③）：重建/压缩后刷新日志长度水位，避免下次 Open 误判"投影落后"。
         impl->RefreshLogWatermark();
         impl->rebuildExcluded += excludedRoots;
@@ -3353,6 +3624,11 @@ uint64_t DiskPrefixV4Store::LiveCheckpoints() const {
 uint64_t DiskPrefixV4Store::LiveBytes() const {
     impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
     return impl->Scalar("SELECT COALESCE(SUM(bytes),0) FROM roots WHERE live=1");
+}
+// P3-B（2026-10-01）：已受理但未持久化的在途字节。**刻意不做读侧收尾**——一旦排空
+// 流水线，"在途"就恒为 0，失去记账意义。只读取受理时累计、出队时扣减的当前值。
+uint64_t DiskPrefixV4Store::InFlightBytes() const {
+    return impl->InFlight();
 }
 
 bool DiskPrefixV4Store::CommitCheckpoint(const std::string &key, const std::string &identity,
@@ -3390,34 +3666,7 @@ bool DiskPrefixV4Store::CommitCheckpointLocked(const std::string &key, const std
     const bool acquired = impl->AcquireLocks(locks, false, true, error);
     impl->lockNs += NowNs() - lockStart;
     if (!acquired) return false;
-    if (!CommitBareLocked(key, identity, objects, outSequence, error)) return false;
-    // The descriptor is appended as a METADATA record so the projection can be
-    // rebuilt from the log alone; value = identity '\n' descriptor JSON.
-    prefix_v4::MetadataRecord record;
-    record.sequence = impl->sequence + 1;
-    record.key = "checkpoint:" + key;
-    record.value = identity + "\n" + metadata;
-    const std::vector<char> payload = EncodeMetadata(record);
-    if (!AppendRecordToFile(impl->logPath.string(), kRecordMetadata, ++impl->sequence,
-                            std::string(payload.data(), payload.size()), nullptr, error)) {
-        --impl->sequence;
-        return false;
-    }
-    {
-        Transaction transaction(*impl->database);
-        Statement upsert(impl->database->value,
-                         "INSERT OR REPLACE INTO checkpoints(identity,key,metadata,sequence) VALUES(?,?,?,?)");
-        upsert.Text(1, identity);
-        upsert.Text(2, key);
-        upsert.Text(3, metadata);
-        upsert.Number(4, impl->sequence);
-        upsert.Run();
-        transaction.Commit();
-    }
-    impl->SetMeta("sequence", std::to_string(impl->sequence));
-    impl->RefreshLogWatermark();   // 修复③：该路径也往 live 日志追加了 METADATA 记录
-    if (outSequence != nullptr) *outSequence = impl->sequence;
-    return true;
+    return CommitBareLocked(key, identity, objects, outSequence, error, &metadata);
 }
 
 bool DiskPrefixV4Store::SubmitPipeline(const std::string &key, const std::string &identity,
@@ -3517,8 +3766,8 @@ bool DiskPrefixV4Store::CommitDescriptorLocked(const std::string &key, const std
     record.key = "checkpoint:" + key;
     record.value = identity + "\n" + metadata;
     const std::vector<char> payload = EncodeMetadata(record);
-    if (!AppendRecordToFile(impl->logPath.string(), kRecordMetadata, ++impl->sequence,
-                            std::string(payload.data(), payload.size()), nullptr, error)) {
+    if (!impl->AppendLiveRecord(kRecordMetadata, ++impl->sequence,
+                                std::string(payload.data(), payload.size()), nullptr, error)) {
         --impl->sequence;
         return false;
     }
@@ -3691,6 +3940,7 @@ std::string DiskPrefixV4Store::Profile(bool drain) const {
         {"sqlite_sync", impl->database ? impl->database->ScalarText("PRAGMA synchronous") : ""},
         {"live_checkpoints", (long long)impl->Scalar("SELECT COUNT(*) FROM roots WHERE live=1")},
         {"live_bytes", (long long)impl->Scalar("SELECT COALESCE(SUM(bytes),0) FROM roots WHERE live=1")},
+        {"inflight_bytes", (long long)impl->InFlight()},   // P3-B：已受理未持久化字节
     }).dump();
 }
 
@@ -3832,13 +4082,17 @@ bool DiskPrefixV4Store::PutMetadataLocked(const std::string &key, const std::str
                                     std::string &error) {
     error.clear();
     if (key.empty()) { error = "v4_metadata_key"; return false; }
+    // P3 修复 A（2026-10-01）：与其它写路径一致，**先取 root 租约**再分配 sequence / 追加
+    // live 记录。此前本函数不取锁，可在同一 root 的另一实例提交时并发分配 sequence。
+    Impl::RootLocks locks;
+    if (!impl->AcquireLocks(locks, false, true, error)) return false;
     prefix_v4::MetadataRecord record;
     record.sequence = impl->sequence + 1;
     record.key = "kv:" + key;
     record.value = value;
     const std::vector<char> payload = EncodeMetadata(record);
-    if (!AppendRecordToFile(impl->logPath.string(), kRecordMetadata, ++impl->sequence,
-                            std::string(payload.data(), payload.size()), nullptr, error)) {
+    if (!impl->AppendLiveRecord(kRecordMetadata, ++impl->sequence,
+                                std::string(payload.data(), payload.size()), nullptr, error)) {
         --impl->sequence;
         return false;
     }
@@ -3868,6 +4122,10 @@ bool DiskPrefixV4Store::Compact(std::string &error) {
 
 bool DiskPrefixV4Store::CompactLocked(std::string &error) {
     error.clear();
+    if (impl->appendBlocked) {
+        error = "v4_control_uncommitted_tail";
+        return false;
+    }
     Impl::RootLocks locks;
     if (!impl->AcquireLocks(locks, true, false, error)) return false;
     try {
