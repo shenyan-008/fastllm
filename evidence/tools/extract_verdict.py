@@ -47,7 +47,12 @@ def main():
 
     server_log = newest(os.path.join(args.rundir, "*", "server.log"))
     restart_log = newest(os.path.join(args.rundir, "*", "server-restart.log"))
-    main_log = newest(os.path.join(args.logdir, "*-main.log"))
+    # main 日志必须"属于本轮"：按 run-dir 的 tag 精确取名（driver 写的是 <tag>-main.log）；
+    # 取不到就视为"无 lane B 窗口"（② 退化为全量分布），**绝不**用别轮的 *-main.log。
+    tag = os.path.basename(args.rundir.rstrip("/"))
+    main_log = os.path.join(args.logdir, f"{tag}-main.log")
+    if not os.path.exists(main_log):
+        main_log = ""
     ab_compare = os.path.join(args.logdir, "output-ab-compare.log")
     # ⑤⑥ 的取数必须"属于本轮"：优先本轮 run-dir 内的产物；logdir 内回退时必须比本轮 server.log 更新。
     srv_mtime = os.path.getmtime(server_log) if server_log and os.path.exists(server_log) else 0.0
@@ -76,17 +81,47 @@ def main():
     rows.append(("① 零丢点（write_skipped=0）", "PASS" if not skips else "FAIL",
                  f"count={len(skips)} {hist or ''}", os.path.basename(server_log)))
 
-    # ② 可持续：v4-durable 的 accept_to_durable_ms 分布（p50/p95/max）
-    dur = [float(x) for x in re.findall(r"accept_to_durable_ms=([0-9.]+)", srv)]
+    # ② 可持续：λ 用 lane B（长上下文解码段）窗口算；μ 用该窗口内 v4-durable 的 accept_to_durable_ms 算。
+    #    判据：p95(μ) ≤ λ/1.2 且 max(μ) 不超线（同一 λ/1.2）。窗口无法判定时退化为"全量分布 + 需人工对照 λ"。
+    def hms(text):
+        h, m, s = (int(x) for x in text.split(":"))
+        return h * 3600 + m * 60 + s
+
+    def wall_secs(text):
+        part = text.split("T")[-1][:8]
+        return hms(part)
+
+    b_lines = re.findall(r"\[(\d\d:\d\d:\d\d)\]\s+B\d+\s+累积=(\d+)\s+实际=(\d+)", read(main_log))
+    lam_ms = None
+    window = ""
+    if len(b_lines) >= 2:
+        t0, tok0 = hms(b_lines[0][0]), int(b_lines[0][1])
+        t1, tok1 = hms(b_lines[-1][0]), int(b_lines[-1][1])
+        count = max(1, (tok1 - tok0) // 256)
+        lam_s = max(1e-6, (t1 - t0) / count)
+        lam_ms = lam_s * 1000.0
+        window = f"[{b_lines[0][0]}..{b_lines[-1][0]}] Δtok={tok1 - tok0} cps={count} λ={lam_s:.3f}s/点"
+
+    walls = re.findall(r"accept_to_durable_ms=([0-9.]+)\s+wall=([0-9T:.\-]+)", srv)
+    dur = [float(ms) for ms, wall in walls] if not window else [
+        float(ms) for ms, wall in walls
+        if len(b_lines) >= 2 and hms(b_lines[0][0]) <= wall_secs(wall) <= hms(b_lines[-1][0])]
     if dur:
         dur_sorted = sorted(dur)
         p50 = dur_sorted[len(dur_sorted) // 2]
         p95 = dur_sorted[min(len(dur_sorted) - 1, int(len(dur_sorted) * 0.95))]
-        rows.append(("② 可持续（μ≤λ/1.2，尾部不超线）", "见值（需对照 λ）",
-                     f"n={len(dur)} p50={p50:.1f}ms p95={p95:.1f}ms max={max(dur):.1f}ms",
-                     "v4-durable accept_to_durable_ms"))
+        if lam_ms:
+            limit = lam_ms / 1.2
+            verdict_ = "PASS" if (p95 <= limit and max(dur) <= limit) else "FAIL"
+            rows.append((f"② 可持续（μ≤λ/1.2）", verdict_,
+                         f"{window}；μ n={len(dur)} p50={p50:.1f} p95={p95:.1f} max={max(dur):.1f} ms；限={limit:.1f}ms",
+                         "lane B 窗口 + 窗口内 v4-durable"))
+        else:
+            rows.append(("② 可持续（需人工对照 λ）", "见值",
+                         f"n={len(dur)} p50={p50:.1f} p95={p95:.1f} max={max(dur):.1f}ms（无 lane B 窗口）",
+                         "v4-durable accept_to_durable_ms"))
     else:
-        rows.append(("② 可持续", "未取得", "无 v4-durable 行", os.path.basename(server_log)))
+        rows.append(("② 可持续", "未取得", "无 v4-durable 行或窗口内无数据", os.path.basename(server_log)))
 
     # ③ 重启命中
     restore = re.findall(r"restore: cached=(\d+) need_recompute=(\d+) all=(\d+)", read(restart_log))
