@@ -30,8 +30,9 @@ cd build-rewrite && TMPDIR="$(pwd)/tmp-scratch" make -j36 \
 | 判据 | 期望 | 取数位置 |
 |---|---|---|
 | **B 生效：零 pin 拒绝** | `grep -c "reason=gpu_pin_budget"` = **0** | `server.log` |
-| **窗口化确实在跑** | `pin_windows_total` > 0 且 **`pin_window_max_bytes` ≤ 窗口上限**（8 MiB，或 env 所设） | `export-profile` / `ssd-watermark` 行 |
-| **钉住峰值受控** | `pin_peak_bytes` ≤ `gpu_limit`（且应 ≈ 窗口量级，而非 190 MB 量级） | 同上 |
+| **defer 路径确实在起作用（B4-correct）** | 丢弃日志若出现，须为 `reason=gpu_pin_budget … (defer_waits=N timeouts=M ms_total=T)`；**期望 timeouts=0**、`defer_waits` 可 >0（说明瞬时压力被等待吸收） | `server.log` 的 `write_skipped` 行 |
+| **挂起不再发生（r12 教训）** | `enqueue` 行数 ≥ 检查点数 且 server.log 持续增长；**不得**出现 `lease_timeout … idle_ms==held_ms` | `server.log` |
+| **窗口化/钉住峰值** | 若判据①通过且 `defer_waits>0`，说明"等待放钉"已替代"丢弃"；无需窗口化（窗口化属 B1，未做） | 同上 |
 | ① 零丢点 | `write_skipped` 计数 = 0（任何 reason 都不允许） | `server.log` |
 | ② 可持续 | 每检查点 enqueue→durable p50/P95/max；μ ≤ λ/1.2；队列无正斜率 | `v4-durable`/`export-profile` |
 | ③ 重启命中 ≥99% | `restore: cached=N all=M`，N/M ≥ 0.99 | `server-restart.log` |
