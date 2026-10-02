@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import socket
 import sqlite3
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 from datetime import datetime
 
@@ -389,6 +391,482 @@ def run_concurrent_round(logfile, rd, requests, args, summaries, round_id, serve
         wait_for_durable(logfile, server, int(totals.get('committed') or 0))
 
 
+def model_context_limit():
+    """模型自身声明的上下文上限（即 API limit）。只读本地 config.json，失败返回 None。
+
+    250K 最终验收判据①要用它做对照：实际 prompt_tokens 必须不超这个值。
+    """
+    try:
+        cfg = json.loads((Path(MODEL) / 'config.json').read_text())
+        limit = cfg.get('max_position_embeddings')
+        if limit is None:
+            limit = cfg.get('text_config', {}).get('max_position_embeddings')
+        return int(limit) if limit else None
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+# ===========================================================================
+# D1-1 统一 runner 契约（方案 §18.3）：--run-dir/--repo/--library/--baseline-manifest/
+# --matrix/--resume-from/--final-250k + new→running→passed/failed 状态机 +
+# baseline 绑定（§16.2）+ 启动前预校验（run-dir/模型/GPU/磁盘）。
+#
+# 全部为**增量**：不传任何新参数时 strict=False，下列分支都不触发，
+# 行为与旧版逐字节一致（仅多写一个 state.json 证据文件）。
+# ===========================================================================
+RUNNER_STATES = ('new', 'running', 'passed', 'failed')
+_STATE = None          # main() 创建；异常时由 __main__ 的 _finalize_failure 收尾
+_RUN_CONTEXT = None    # {'out','strict','facts'}，供 _finalize_failure 收尾核对
+
+
+def now_iso():
+    return datetime.now().astimezone().isoformat(timespec='milliseconds')
+
+
+def write_json_atomic(path, data):
+    """原子写 JSON：先写 .tmp 再 os.replace，避免半截 state.json。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + '.tmp')
+    with tmp.open('w') as handle:
+        json.dump(data, handle, ensure_ascii=False, indent=2)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+
+
+class RunState:
+    """new → running → passed/failed 状态机；只写 run-dir 内的 state.json。"""
+
+    def __init__(self, path, tag, matrix):
+        self.path = Path(path)
+        existing = {}
+        if self.path.is_file():
+            try:
+                existing = json.loads(self.path.read_text())
+            except Exception:                                    # noqa: BLE001
+                existing = {}
+        self.data = {
+            'tag': tag, 'matrix': matrix, 'state': existing.get('state'),
+            'stage': existing.get('stage'), 'round': existing.get('round'),
+            'created_at': existing.get('created_at') or now_iso(),
+            'updated_at': existing.get('updated_at'), 'finished_at': existing.get('finished_at'),
+            'exit_code': existing.get('exit_code'), 'failure_reason': existing.get('failure_reason'),
+            'runner_pid': os.getpid(), 'history': list(existing.get('history') or []),
+        }
+
+    def set(self, state, stage=None, round=None, exit_code=None, failure_reason=None):
+        if state not in RUNNER_STATES:
+            raise ValueError('非法 runner 状态: %r' % state)
+        self.data['state'] = state
+        if stage is not None:
+            self.data['stage'] = stage
+        if round is not None:
+            self.data['round'] = round
+        self.data['exit_code'] = exit_code
+        self.data['failure_reason'] = failure_reason
+        self.data['updated_at'] = now_iso()
+        if state in ('passed', 'failed'):
+            self.data['finished_at'] = self.data['updated_at']
+        self.data['history'].append({
+            'state': state, 'stage': self.data['stage'], 'round': self.data['round'],
+            'at': self.data['updated_at'], 'exit_code': exit_code,
+            'failure_reason': failure_reason,
+        })
+        write_json_atomic(self.path, self.data)
+        return self.data
+
+
+def configure_paths(repo=None, library=None, run_dir=None):
+    """把 --repo/--library/--run-dir 落进模块级全局，供 environment()/server_cmd() 使用。
+
+    只覆盖显式给定的项；未给定则沿用环境变量/内置默认，保证旧调用不变。
+    """
+    global REPO, LIB, TOOLS, RUN
+    if repo is not None:
+        REPO = Path(repo).resolve()
+    if library is not None:
+        LIB = Path(library).resolve()
+    elif repo is not None and 'SSD_LIB' not in os.environ:
+        LIB = REPO / 'build-ssd/tools/ftllm/libfastllm_tools.so'
+    if run_dir is not None:
+        RUN = Path(run_dir).resolve()
+    elif repo is not None and 'SSD_RUN' not in os.environ:
+        RUN = REPO / 'build-ssd/ssd-throughput-20260928'
+    TOOLS = LIB.parent.parent          # .../<build>/tools，PYTHONPATH 用
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _git_output(repo, *argv):
+    """只读 git 查询；成功返回 stdout 字符串，失败返回 {'error': ...}。绝不写仓库。"""
+    try:
+        done = subprocess.run(['git', *argv], cwd=str(repo), capture_output=True,
+                              text=True, timeout=60)
+    except Exception as exc:                                     # noqa: BLE001
+        return {'error': repr(exc)}
+    if done.returncode != 0:
+        return {'error': (done.stderr or done.stdout).strip(), 'returncode': done.returncode}
+    return done.stdout
+
+
+def product_fingerprint(repo, library):
+    """本次要验收的产品指纹：库 sha256/大小/inode + git HEAD + git diff --stat。"""
+    repo = Path(repo)
+    library = Path(library)
+    stat = library.stat() if library.is_file() else None
+    head = _git_output(repo, 'rev-parse', 'HEAD')
+    diff_stat = _git_output(repo, 'diff', '--stat')
+    status = _git_output(repo, 'status', '--porcelain')
+    return {
+        'repo': str(repo),
+        'library': str(library),
+        'library_realpath': str(library.resolve()) if library.exists() else None,
+        'library_sha256': sha256_file(library) if library.is_file() else None,
+        'library_size': stat.st_size if stat else None,
+        'library_inode': stat.st_ino if stat else None,
+        'git_head': head.strip() if isinstance(head, str) else None,
+        'git_diff_stat': diff_stat if isinstance(diff_stat, str) else None,
+        'git_status_porcelain': status if isinstance(status, str) else None,
+        'git_errors': {key: value for key, value in
+                       (('head', head), ('diff_stat', diff_stat), ('status', status))
+                       if isinstance(value, dict)},
+    }
+
+
+def _pick(node, dotted):
+    for part in dotted.split('.'):
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    return node if node not in (None, '', [], {}) else None
+
+
+def baseline_binding_fields(manifest):
+    """从 baseline manifest 里抽出可绑定字段，兼容多种写法。"""
+    def pick(*candidates):
+        for candidate in candidates:
+            value = _pick(manifest, candidate)
+            if value is not None:
+                return value
+        return None
+    return {
+        'library_sha256': pick('library_sha256', 'sha256', 'library.sha256',
+                               'product.library_sha256', 'product.library.sha256'),
+        'git_head': pick('git_head', 'head', 'git.head', 'commit',
+                         'product.git_head', 'git.commit'),
+        'git_diff_stat': pick('git_diff_stat', 'diff_stat', 'git.diff_stat',
+                              'product.git_diff_stat'),
+        'prerequisites_all_pass': pick('prerequisites_all_pass', 'all_pass',
+                                       'prerequisites.all_pass', 'matrix.all_pass'),
+    }
+
+
+def _normalise_stat(text):
+    if not isinstance(text, str):
+        return None
+    return '\n'.join(line.rstrip() for line in text.strip().splitlines() if line.strip())
+
+
+def bind_baseline(fingerprint, baseline_path, matrix, require_prerequisites=False):
+    """把本次产品指纹绑定到 --baseline-manifest；不一致显式拒绝（§16.2）。"""
+    baseline_path = Path(baseline_path)
+    if not baseline_path.is_file():
+        raise RuntimeError('baseline-manifest 不存在: %s' % baseline_path)
+    manifest = json.loads(baseline_path.read_text())
+    fields = baseline_binding_fields(manifest)
+    if not any(fields[key] is not None for key in ('library_sha256', 'git_head', 'git_diff_stat')):
+        raise RuntimeError('baseline-manifest 没有可绑定的产品指纹字段'
+                           '（library_sha256/git_head/git_diff_stat 全缺失）: %s' % baseline_path)
+    mismatches = []
+    expected_head = fields['git_head']
+    actual_head = fingerprint['git_head']
+    if expected_head is not None:
+        same = (expected_head == actual_head
+                or (isinstance(expected_head, str) and isinstance(actual_head, str)
+                    and (actual_head.startswith(expected_head)
+                         or expected_head.startswith(actual_head))))
+        if not same:
+            mismatches.append('git HEAD: baseline=%s actual=%s' % (expected_head, actual_head))
+    if fields['library_sha256'] is not None and fields['library_sha256'] != fingerprint['library_sha256']:
+        mismatches.append('library sha256: baseline=%s actual=%s (library=%s)'
+                          % (fields['library_sha256'], fingerprint['library_sha256'],
+                             fingerprint['library']))
+    expected_diff = _normalise_stat(fields['git_diff_stat'])
+    actual_diff = _normalise_stat(fingerprint['git_diff_stat'])
+    if expected_diff is not None and expected_diff != actual_diff:
+        mismatches.append('git diff --stat 不一致:\n--- baseline ---\n%s\n--- actual ---\n%s'
+                          % (expected_diff, actual_diff))
+    if mismatches:
+        raise RuntimeError('baseline 绑定失败，拒绝开跑'
+                           '（改动产品后旧矩阵不得继承为新版本通过，§16.2）:\n  - '
+                           + '\n  - '.join(mismatches))
+    if require_prerequisites and fields['prerequisites_all_pass'] is not True:
+        raise RuntimeError('--final-250k 要求 baseline-manifest 记录 prerequisites_all_pass=true'
+                           '（前置矩阵全部通过）; actual=%r' % fields['prerequisites_all_pass'])
+    return {
+        'baseline_manifest': str(baseline_path), 'matrix': matrix,
+        'bound_fields': {k: v for k, v in fields.items() if v is not None},
+    }
+
+
+def pgrep_ftllm():
+    """只查名为 ftllm 的进程（pgrep -x，禁止 pgrep -f/pkill -f 自匹配）。"""
+    try:
+        done = subprocess.run(['pgrep', '-x', 'ftllm'], capture_output=True, text=True, timeout=15)
+    except Exception:                                            # noqa: BLE001
+        return None
+    if done.returncode == 0:
+        return done.stdout.split()
+    if done.returncode == 1:
+        return []
+    return None
+
+
+def _gpu_group_indices(group):
+    return [0, 1, 2, 3, 4] if str(group) == '0' else [5, 6, 7, 8, 9]
+
+
+def gpu_group_usage(group):
+    indices = ','.join(str(i) for i in _gpu_group_indices(group))
+    try:
+        done = subprocess.run(['nvidia-smi', '--query-gpu=index,memory.used',
+                               '--format=csv,noheader,nounits', '-i', indices],
+                              capture_output=True, text=True, timeout=30)
+    except Exception as exc:                                     # noqa: BLE001
+        return {'verified': False, 'reason': repr(exc)}
+    if done.returncode != 0:
+        return {'verified': False, 'reason': (done.stderr or done.stdout).strip()}
+    used = {}
+    for line in done.stdout.strip().splitlines():
+        parts = [piece.strip() for piece in line.split(',')]
+        if len(parts) == 2 and parts[1].isdigit():
+            used[int(parts[0])] = int(parts[1])
+    return {'verified': True, 'used_mib': used, 'total_mib': sum(used.values())}
+
+
+def preflight_inputs(run_dir, library, strict, budget_gb):
+    """启动前输入预校验；返回 (facts, problems, warnings)。
+
+    strict=False（未传新参数）时不做任何检查，完全保持旧行为。
+    strict=True 时：模型/草稿模型路径、GPU 组空闲、磁盘余量、已有 ftllm 进程。
+    查不到（无 nvidia-smi/无权限）时记入 warnings 标"未验证"，不伪称空闲。
+    """
+    facts = {'strict': strict, 'library': str(library)}
+    problems, warnings = [], []
+    if not strict:
+        return facts, problems, warnings
+    if not Path(MODEL).is_dir():
+        problems.append('模型路径不存在: %s' % MODEL)
+    if not Path(DRAFT).is_dir():
+        problems.append('草稿模型路径不存在: %s' % DRAFT)
+    if not Path(library).is_file():
+        problems.append('library 不存在: %s' % library)
+    usage = gpu_group_usage(GPU_GROUP)
+    facts['gpu_group'] = GPU_GROUP
+    facts['gpu_usage'] = usage
+    if usage.get('verified'):
+        if usage.get('total_mib', 0) > 2000:
+            problems.append('GPU 组 %s 非空闲: total=%s MiB used=%r'
+                            % (GPU_GROUP, usage['total_mib'], usage.get('used_mib')))
+    else:
+        warnings.append('GPU 组空闲无法核验（nvidia-smi 不可用/无权限）: %s'
+                        % usage.get('reason'))
+    try:
+        probe = Path(run_dir)
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        free = shutil.disk_usage(probe).free
+        facts['disk_probe'] = str(probe)
+        facts['disk_free_bytes'] = free
+        need = int(max(budget_gb, 0.0) * 1.15 * 1e9) + 5 * 10 ** 9
+        facts['disk_need_bytes'] = need
+        if free < need:
+            problems.append('磁盘余量不足: free=%.1fGB < need≈%.1fGB (%s)'
+                            % (free / 1e9, need / 1e9, probe))
+    except Exception as exc:                                     # noqa: BLE001
+        warnings.append('磁盘余量无法核验: %r' % exc)
+    pids = pgrep_ftllm()
+    facts['ftllm_pids'] = pids
+    if pids is None:
+        warnings.append('pgrep -x ftllm 无法核验')
+    elif pids:
+        problems.append('已有 ftllm 进程在跑（§18.3 要求先停，只允许停自己保存的 PID）: %s'
+                        % ' '.join(pids))
+    return facts, problems, warnings
+
+
+def parse_resume_stage(text):
+    match = re.fullmatch(r'(?:round-)?(\d+)', str(text).strip())
+    if not match:
+        raise ValueError('--resume-from 只接受 round-N 或轮次序号 N: %r' % text)
+    return int(match.group(1))
+
+
+def closeout_check(strict, gpu_baseline_mib=None):
+    """§18.4 收尾核对：无 ftllm 进程、端口无监听、本组显存回到基线。
+
+    查不到就如实记 'unverified'，不得把权限错误解释成"显存已归零"。
+    """
+    facts = {'checked_at': now_iso(), 'strict': strict, 'port': PORT, 'gpu_group': GPU_GROUP}
+    with socket.socket() as sock:
+        facts['port_busy'] = (sock.connect_ex(('127.0.0.1', PORT)) == 0)
+    usage = gpu_group_usage(GPU_GROUP)
+    facts['gpu_usage'] = usage
+    pids = pgrep_ftllm()
+    facts['ftllm_pids'] = pids
+    problems = []
+    if facts['port_busy']:
+        problems.append('端口 %d 仍有监听' % PORT)
+    if usage.get('verified'):
+        total = usage.get('total_mib', 0)
+        if gpu_baseline_mib is not None and total > gpu_baseline_mib + 500:
+            problems.append('GPU 组 %s 显存未回到基线: now=%s MiB baseline=%s MiB'
+                            % (GPU_GROUP, total, gpu_baseline_mib))
+        elif gpu_baseline_mib is None and total > 2000:
+            problems.append('GPU 组 %s 显存未归零: %s MiB' % (GPU_GROUP, total))
+    else:
+        facts['gpu_note'] = ('显存无法核验（nvidia-smi 不可用/无权限）: %s；'
+                             '不得解释成"显存已归零"' % usage.get('reason'))
+    if pids is None:
+        facts['pgrep_note'] = 'pgrep -x ftllm 无法核验'
+    elif pids and strict:
+        problems.append('仍有 ftllm 进程: %s' % ' '.join(pids))
+    facts['problems'] = problems
+    return facts, problems
+
+
+# ---------------------------------------------------------------------------
+# D1-2 实际加载库核验（方案 §18.1/§13.6）：读 /proc/<pid>/maps + python 侧 __file__/sys.path
+# ---------------------------------------------------------------------------
+def _maps_lines_for(pid, library):
+    maps = Path('/proc/%s/maps' % pid)
+    text = maps.read_text()
+    base = Path(library).name
+    return text, [line for line in text.splitlines() if base in line]
+
+
+def loaded_library_evidence(pid, library, server_proc=None):
+    """只读核验：服务进程实际映射的 .so 是否就是 --library 指定的那份。
+
+    比对 解析后的真实路径 / inode / sha256 三者；附带 python 侧 sys.path、
+    fastllm_pytools 各模块 __file__、子进程 PYTHONPATH（/proc/<pid>/environ）与 cmdline。
+    """
+    library = Path(library)
+    expected_real = library.resolve()
+    try:
+        maps_text, lines = _maps_lines_for(pid, library)
+        maps_error = None
+    except Exception as exc:                                     # noqa: BLE001
+        maps_text, lines, maps_error = '', [], repr(exc)
+    mapped = []
+    for line in lines:
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            continue
+        path = parts[5]
+        mapped.append({
+            'line': line,
+            'device': parts[3],
+            'inode': int(parts[4]) if parts[4].isdigit() else parts[4],
+            'path': path,
+            'path_realpath': str(Path(path).resolve()) if Path(path).exists() else None,
+            'sha256': sha256_file(path) if Path(path).is_file() else None,
+        })
+    expected_inode = library.stat().st_ino if library.exists() else None
+    expected_sha = sha256_file(library) if library.is_file() else None
+    matched = bool(mapped) and all(
+        item['path_realpath'] == str(expected_real)
+        and item['inode'] == expected_inode
+        and item['sha256'] == expected_sha
+        for item in mapped)
+    python_side = {'sys_path': [str(entry) for entry in sys.path],
+                   'module_files': {}}
+    for name in ('fastllm_pytools', 'fastllm_pytools.llm', 'fastllm_pytools.server',
+                 'fastllm_pytools.persistent_prefix'):
+        try:
+            module = __import__(name, fromlist=['__file__'])
+            python_side['module_files'][name] = getattr(module, '__file__', None)
+        except Exception as exc:                                 # noqa: BLE001
+            python_side['module_files'][name] = 'import-failed: %r' % exc
+    child_env = {}
+    environ = Path('/proc/%s/environ' % pid)
+    if environ.is_file():
+        try:
+            for item in environ.read_bytes().split(b'\0'):
+                if not item:
+                    continue
+                key, _, value = item.partition(b'=')
+                name = key.decode(errors='replace')
+                if name in ('PYTHONPATH', 'PATH', 'LD_LIBRARY_PATH'):
+                    child_env[name] = value.decode(errors='replace')
+        except Exception as exc:                                 # noqa: BLE001
+            child_env['error'] = repr(exc)
+    return {
+        'pid': pid,
+        'checked_at': now_iso(),
+        'expected_library': str(library),
+        'expected_realpath': str(expected_real),
+        'expected_inode': expected_inode,
+        'expected_sha256': expected_sha,
+        'matched': matched,
+        'maps_error': maps_error,
+        'mapped_entries': mapped,
+        'maps_lines': lines,
+        'maps_sha256': hashlib.sha256(maps_text.encode()).hexdigest() if maps_text else None,
+        'python_side': python_side,
+        'child_env_subset': child_env,
+        'server_cmd': list(server_proc.args) if getattr(server_proc, 'args', None) else None,
+    }, matched
+
+
+def verify_loaded_library(pid, library, server_proc, evidence_paths):
+    evidence, matched = loaded_library_evidence(pid, library, server_proc)
+    for path in evidence_paths:
+        write_json_atomic(path, evidence)
+    if not matched:
+        raise RuntimeError('实际加载库不匹配（§13.6/§18.1）: expected=%s inode=%s sha256=%s; mapped=%r'
+                           % (evidence['expected_realpath'], evidence['expected_inode'],
+                              evidence['expected_sha256'], evidence['maps_lines']))
+    return evidence
+
+
+def _finalize_failure(exc):
+    """main() 抛错时的统一收尾：记录 failed/closeout/failure，并按 state 里的退出码退出。
+
+    刻意放在 main() 之外：这样 main() 的既有主体不需要整体缩进，diff 里没有格式噪音。
+    """
+    if _STATE is None:
+        raise exc
+    state = _STATE
+    context = _RUN_CONTEXT or {}
+    out = context.get('out')
+    if out is not None and state.data.get('state') != 'passed':
+        if state.data.get('state') != 'failed':
+            state.set('failed', stage=state.data.get('stage'), exit_code=1,
+                      failure_reason='%s: %s' % (type(exc).__name__, exc))
+        try:
+            usage = (context.get('facts') or {}).get('gpu_usage') or {}
+            gpu_baseline = usage.get('total_mib') if usage.get('verified') else None
+            closeout, closeout_problems = closeout_check(context.get('strict', False), gpu_baseline)
+            closeout['problems_at_failure'] = closeout_problems
+            write_json_atomic(out / 'closeout.json', closeout)
+        except Exception:                                        # noqa: BLE001
+            pass
+        write_json_atomic(out / 'failure.json',
+                          {'stage': state.data.get('stage'), 'at': now_iso(),
+                           'error': '%s: %s' % (type(exc).__name__, exc),
+                           'failure_reason': state.data.get('failure_reason')})
+    traceback.print_exc()
+    raise SystemExit(state.data.get('exit_code') or 1)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--tag', required=True)
@@ -426,21 +904,96 @@ def main():
         help='3=旧容器格式（默认，行为不变）；4=新 manifest-tree 格式')
     ap.add_argument('--host-limit-mb', type=int, default=None,
         help='覆盖主机预算 MiB（默认 2048）；压小用于极端过载压测，逼出预算拒绝分支')
+    ap.add_argument('--run-dir', default=None,
+        help='本次运行输出根目录（默认沿用 SSD_RUN 或仓库内 build-ssd 目录；不传=旧行为）')
+    ap.add_argument('--repo', default=None,
+        help='待验收 worktree 路径（默认沿用内置 fastllm；不传=旧行为）')
+    ap.add_argument('--library', default=None,
+        help='明确指定实际要加载的 .so（默认沿用 SSD_LIB 或 <repo>/build-ssd/tools/ftllm/libfastllm_tools.so）')
+    ap.add_argument('--baseline-manifest', default=None,
+        help='基线 manifest（S1 证据或上一版 manifest.json）；记录库 sha256/git HEAD/git diff --stat，'
+             '与本次产品指纹不一致时显式拒绝开跑（§16.2）')
+    ap.add_argument('--matrix', default=None,
+        help='矩阵名（如 write-core），记录进 manifest.json 与 state.json')
+    ap.add_argument('--resume-from', default=None,
+        help='从失败阶段续跑（round-N 或 N）；仅当产品指纹与上次完全相同且上次状态为 failed 时允许')
+    ap.add_argument('--final-250k', action='store_true',
+        help='开启最终 250K 一次性验收（强制 sizes=250000、storage-version 4、rounds 1、单请求；'
+             '要求 baseline-manifest 记录 prerequisites_all_pass=true）')
     args = ap.parse_args()
     if not re.fullmatch(r'[a-z0-9_-]+', args.tag):
         raise ValueError('tag 只允许小写字母、数字、下划线与横线')
-    if any(s not in (16384, 32768) for s in args.sizes):
-        raise ValueError('中间测试只允许 16K/32K')
-    global MAX_TOKENS, INTERVAL, LONG_OUTPUT, DISK_GB, HOST_LIMIT_MB
+    if args.final_250k:
+        # 一次性 250K：按方案 §17.5 强制单请求 v4，与既有 250K 校验一致。
+        args.sizes = [250000]
+        args.storage_version = 4
+        args.rounds = 1
+        args.requests_per_size = 1
+        args.concurrency = 1
+    if any(s not in (16384, 32768, 250000) for s in args.sizes):
+        raise ValueError('中间测试只允许 16K/32K；250000 只保留给用户批准的最终 250K 一次性验收')
+    if 250000 in args.sizes and (args.storage_version != 4 or args.rounds != 1
+                                 or args.requests_per_size != 1 or args.concurrency != 1):
+        raise ValueError('250K 最终验收必须 --storage-version 4 --rounds 1 --requests-per-size 1（单请求）')
+    global MAX_TOKENS, INTERVAL, LONG_OUTPUT, DISK_GB, HOST_LIMIT_MB, _STATE, _RUN_CONTEXT
     MAX_TOKENS = args.max_tokens
     INTERVAL = args.interval
     LONG_OUTPUT = args.long_output
     DISK_GB = args.disk_gb
     if args.host_limit_mb is not None:
         HOST_LIMIT_MB = args.host_limit_mb
+    # 新参数是否使用：决定是否启用严格预校验/状态机/baseline 绑定。
+    strict = any([args.run_dir, args.repo, args.library, args.baseline_manifest,
+                  args.matrix, args.resume_from, args.final_250k])
+    configure_paths(repo=args.repo, library=args.library, run_dir=args.run_dir)
     idle_check()
+    matrix = args.matrix or 'write-core'
     out = RUN / args.tag
-    out.mkdir(exist_ok=False)
+    resume_round = None
+    if args.resume_from:
+        resume_round = parse_resume_stage(args.resume_from)
+        if not out.is_dir():
+            raise RuntimeError('--resume-from 需要已存在的 run-dir: %s' % out)
+        if not 1 <= resume_round <= args.rounds:
+            raise ValueError('--resume-from 轮次超界: %s (rounds=%d)' % (resume_round, args.rounds))
+        if (out / ('round-%d' % resume_round)).exists():
+            raise RuntimeError('--resume-from 目标轮次已存在，拒绝覆盖旧报告: round-%d' % resume_round)
+    else:
+        out.mkdir(parents=True, exist_ok=False)
+    state = RunState(out / 'state.json', args.tag, matrix)
+    _STATE = state
+    _RUN_CONTEXT = {'out': out, 'strict': strict, 'facts': {}}
+    previous_state_value = state.data.get('state')   # 续跑前先读旧状态（set('new') 会覆盖）
+    state.set('new', stage='init')
+    run_manifest = None
+    facts = {}
+    fingerprint = product_fingerprint(REPO, LIB)
+    facts, problems, warnings = preflight_inputs(out, LIB, strict, DISK_GB)
+    _RUN_CONTEXT['facts'] = facts
+    write_json_atomic(out / 'preflight.json',
+                      {'facts': facts, 'problems': problems, 'warnings': warnings})
+    if problems:
+        state.set('failed', stage='preflight', exit_code=2,
+                  failure_reason='; '.join(problems))
+        raise RuntimeError('输入预校验失败，拒绝启动:\n  - ' + '\n  - '.join(problems))
+    baseline_binding = None
+    if args.baseline_manifest:
+        baseline_binding = bind_baseline(fingerprint, args.baseline_manifest, matrix,
+                                         require_prerequisites=args.final_250k)
+    if resume_round:
+        previous = json.loads((out / 'manifest.json').read_text())
+        if previous_state_value != 'failed':
+            raise RuntimeError('--resume-from 只允许在上次状态 failed 时使用; actual=%r'
+                               % previous_state_value)
+        same = (previous.get('sha256') == fingerprint['library_sha256']
+                and previous.get('git_head') == fingerprint['git_head']
+                and _normalise_stat(previous.get('git_diff_stat'))
+                    == _normalise_stat(fingerprint['git_diff_stat']))
+        if not same:
+            raise RuntimeError('--resume-from 拒绝：产品指纹与上次不同（改动后旧矩阵不得继承，§16.2）')
+        for done_round in range(1, resume_round):
+            if not (out / ('round-%d' % done_round)).is_dir():
+                raise RuntimeError('--resume-from 拒绝：缺少已通过的 round-%d' % done_round)
     env = environment()
     os.environ.update(env)
     from transformers import AutoTokenizer
@@ -450,15 +1003,37 @@ def main():
         source = raw.decode('utf-8')
     except UnicodeDecodeError:
         source = raw.decode('gbk', errors='strict')
-    digest = hashlib.sha256(LIB.read_bytes()).hexdigest()
-    dump(out / 'manifest.json', {'gpu_group': GPU_GROUP, 'port': PORT, 'hash_mode': HASH_MODE or 'library-default',
-        'cpu_sampled': CPU_SAMPLE, 'library': str(LIB), 'sha256': digest,
-        'storage_version': args.storage_version,
-        'git_head': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO, text=True).strip(),
-        'sizes': args.sizes, 'rounds': args.rounds, 'env_overrides': {k: v for k, v in env.items()
-            if k.startswith(('FASTLLM_', 'CUDA_', 'FT_'))}, 'source_sha256': hashlib.sha256(raw).hexdigest()})
+    run_manifest = {
+        'tag': args.tag, 'matrix': matrix, 'run_dir': str(out),
+        'gpu_group': GPU_GROUP, 'port': PORT, 'hash_mode': HASH_MODE or 'library-default',
+        'cpu_sampled': CPU_SAMPLE, 'library': str(LIB), 'sha256': fingerprint['library_sha256'],
+        'library_inode': fingerprint['library_inode'], 'library_size': fingerprint['library_size'],
+        'storage_version': args.storage_version, 'sizes': args.sizes, 'rounds': args.rounds,
+        'git_head': fingerprint['git_head'], 'git_diff_stat': fingerprint['git_diff_stat'],
+        'git_status_porcelain': fingerprint['git_status_porcelain'],
+        'source_sha256': hashlib.sha256(raw).hexdigest(),
+        'model_api_limit': model_context_limit(),
+        'baseline_manifest': str(args.baseline_manifest) if args.baseline_manifest else None,
+        'baseline_binding': baseline_binding,
+        'resume_from': args.resume_from, 'strict_preflight': strict,
+        'preflight_facts': facts, 'preflight_warnings': warnings,
+        'env_overrides': {k: v for k, v in env.items()
+            if k.startswith(('FASTLLM_', 'CUDA_', 'FT_'))}}
+    if not resume_round:
+        write_json_atomic(out / 'manifest.json', run_manifest)
     summaries = []
-    for round_id in range(1, args.rounds + 1):
+    start_round = resume_round or 1
+    if resume_round and (out / 'summary.json').is_file():
+        # 续跑：保留已通过轮次的汇总，只追加本次新跑的轮次。
+        try:
+            prior = json.loads((out / 'summary.json').read_text())
+        except Exception:                                    # noqa: BLE001
+            prior = None
+        if isinstance(prior, list):
+            summaries = [item for item in prior
+                         if not isinstance(item, dict) or item.get('round', 0) < resume_round]
+    for round_id in range(start_round, args.rounds + 1):
+        state.set('running', stage='round-%d' % round_id, round=round_id)
         idle_check()
         rd = out / f'round-{round_id}'
         rd.mkdir()
@@ -500,11 +1075,11 @@ def main():
                     stdout=(rd / 'mpstat.log').open('w'), stderr=subprocess.STDOUT))
                 samplers.append(subprocess.Popen(['pidstat', '-t', '-p', str(server.pid), '1'],
                     stdout=(rd / 'pidstat.log').open('w'), stderr=subprocess.STDOUT))
-            maps = Path(f'/proc/{server.pid}/maps').read_text()
-            loaded = [line for line in maps.splitlines() if 'libfastllm_tools.so' in line]
-            if not loaded or any(str(LIB) not in line for line in loaded):
-                raise RuntimeError('实际加载库不匹配: ' + '\n'.join(loaded))
-            (rd / 'loaded-library.txt').write_text('\n'.join(loaded) + '\n')
+            # D1-2 §13.6：读 /proc/<pid>/maps + python 侧 __file__/sys.path，比对
+            # 真实路径/inode/sha256，证明服务实际加载的就是 --library 指定的那份 .so。
+            evidence = verify_loaded_library(server.pid, LIB, server,
+                [rd / 'loaded-library.json', out / 'loaded-library.json'])
+            (rd / 'loaded-library.txt').write_text('\n'.join(evidence['maps_lines']) + '\n')
             if args.kill9_check and args.kill9_after_commits > 0:
                 # 真正"写入途中"的强杀：一看到第 K 条 commit-submitted 就 SIGKILL。
                 def _watch_and_kill(path, pid, target):
@@ -674,9 +1249,20 @@ def main():
         dump(rd / 'durable-summary.json', durable_round)
         summaries.append({'round': round_id, 'durable_summary': True, **durable_round})
         print(json.dumps(durable_round, ensure_ascii=False), flush=True)
-    dump(out / 'summary.json', summaries)
+    # §18.4 收尾核对：进程/端口/显存；严格模式不通过即失败。
+    gpu_baseline = (facts.get('gpu_usage') or {}).get('total_mib') \
+        if (facts.get('gpu_usage') or {}).get('verified') else None
+    closeout, closeout_problems = closeout_check(strict, gpu_baseline)
+    write_json_atomic(out / 'closeout.json', closeout)
+    if strict and closeout_problems:
+        raise RuntimeError('收尾核对失败（§18.4）: ' + '; '.join(closeout_problems))
+    write_json_atomic(out / 'summary.json', summaries)
     print(f'COMPLETE {out}', flush=True)
+    state.set('passed', stage='done', exit_code=0)
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except BaseException as exc:                                 # noqa: BLE001
+        _finalize_failure(exc)
