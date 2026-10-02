@@ -42,11 +42,13 @@
 - [ ] 口径：`--interval 256`、`--final-tokens 256000`、`storage_version=4`、`SSD_HOST_LIMIT_MB=2048`、**GPU pin 用默认**（不设 `FASTLLM_PREFIX_CACHE_GPU_PIN_LIMIT_MB`）、`FASTLLM_PREFIX_CACHE_SELFCHECK=1`
 - [ ] 输出一致性脚本已适配完成且 `--help` 正常
 - [ ] 编译已完成且 CPU 全绿（本次跑的库就是候选冻结指纹）
-- [ ] **冻结 manifest 已生成**（`evidence/tools/make_baseline_manifest.py --library <abs .so> --repo <abs worktree> --out evidence/machine-accept-20261001/BASELINE-FROZEN.json --cpu-green`），并在开跑前用 `--check` 复核现场一致：
+- [ ] **冻结 manifest 已生成**（`evidence/tools/make_baseline_manifest.py --library <abs .so> --repo <abs worktree> --out <见下> --cpu-green`），并在开跑前用 `--check` 复核现场一致：
   - 自测已知行为：一致 → `BASELINE OK`（rc=0）；任一指纹不符 → `BASELINE MISMATCH`（rc=1，拒绝开跑）
-  - ⚠️ **顺序纪律（踩过的坑）**：runner 的 baseline 绑定会比对 **git HEAD + `git diff --stat` + 库 sha256**；
-    因此 **manifest 必须在"开跑前最后一次提交之后"生成**，生成后到开跑之间**不得再产生任何提交/改动**；
-    manifest 本身随本轮实机证据一起提交（不要先生成再提交它，否则 HEAD 自变导致自己把自己拒掉）。
+  - ⚠️ **顺序与位置纪律（两次自伤换来的）**：
+    1. manifest 必须在**开跑前最后一次提交之后**生成；生成后到开跑之间不得再有任何提交/改动；
+    2. **跑时 manifest 写到被 gitignore 的 `build-rewrite/BASELINE-FROZEN.json`**，这样工作区 `git diff --stat` 为空
+       （runner 自己算 diff 时**不会**排除 manifest 文件；若把它放在已跟踪的 evidence/ 下并修改，runner 会判不一致拒跑）；
+    3. 跑完后把该文件**复制**进 `evidence/machine-accept-20261001/` 作为历史记录随本轮证据提交。
 
 ## 6. 失败处置（不得自行重跑）
 任一步失败 ⇒ 保留全部证据（日志/JSON/审计/`state.json`）⇒ 立刻停机 ⇒ 如实报告"哪条判据、什么现象、初步定位" ⇒ **等用户指令**。补救性重跑须受"不许跑无效数据"约束并重新核对本文件。

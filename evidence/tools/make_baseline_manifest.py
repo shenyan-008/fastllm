@@ -43,9 +43,26 @@ def git(repo: str, *args: str) -> str:
     return result.stdout.strip()
 
 
-def probe(library: str, repo: str) -> dict:
+def exclude_spec(manifest_path: str, repo: str):
+    """把 manifest 自身路径从 diff/status 里排除。
+
+    为什么必须排除：manifest 记录了 `git diff --stat`，而 manifest 本身是被跟踪文件；
+    重新生成它会让 diff 非空 ⇒ 自己把自己判成"不一致"（本次实测踩到）。
+    排除自身后，manifest 可反复生成而不改变判定；**其他任何改动仍会被检出**。
+    """
+    if not manifest_path:
+        return []
+    absolute = os.path.abspath(manifest_path)
+    relative = os.path.relpath(absolute, os.path.abspath(repo))
+    if relative.startswith(".."):
+        return []                      # 在仓库外，不参与 diff
+    return [f":(exclude){relative}"]
+
+
+def probe(library: str, repo: str, exclude: list) -> dict:
     if not os.path.isfile(library):
         raise SystemExit(f"库不存在: {library}")
+    pathspec = ["--", ".", *exclude]
     return {
         "library": os.path.realpath(library),
         "library_sha256": sha256_file(library),
@@ -54,8 +71,8 @@ def probe(library: str, repo: str) -> dict:
         "git_head": git(repo, "rev-parse", "HEAD"),
         "head": git(repo, "rev-parse", "HEAD"),      # 别名
         "git_branch": git(repo, "branch", "--show-current"),
-        "git_diff_stat": git(repo, "diff", "--stat"),
-        "git_status_porcelain": git(repo, "status", "--porcelain"),
+        "git_diff_stat": git(repo, "diff", "--stat", *pathspec),
+        "git_status_porcelain": git(repo, "status", "--porcelain", *pathspec),
         "probed_at": datetime.now().isoformat(timespec="seconds"),
     }
 
@@ -70,7 +87,7 @@ def main() -> int:
     ap.add_argument("--check", help="只校验：现场指纹与这份已冻结 manifest 是否一致")
     args = ap.parse_args()
 
-    current = probe(args.library, args.repo)
+    current = probe(args.library, args.repo, exclude_spec(args.check or args.out, args.repo))
 
     if args.check:
         with open(args.check, "r", encoding="utf-8") as handle:
