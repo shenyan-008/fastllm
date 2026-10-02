@@ -247,7 +247,17 @@ public:
     // 确定性的假字节。slot 是槽位号，供调用方定位自己的缓冲区。
     using CopyIntoSlot = std::function<std::string(int slot, const TicketId &ticket, size_t bytes)>;
 
-    // 非阻塞：pending 字节超出 staging 预算或已停止时返回 false，**不等待**。
+    // R2（**用户 2026-10-02 批准的语义变化**，见 evidence W4 批次）：预算不足时不再
+    // **立即**返回 false，而是进入**有界推迟**——
+    //   ① 每次推迟只等待一个固定切片（env FASTLLM_PREFIX_CACHE_D2_DEFER_WAIT_MS，默认 1 ms）；
+    //      等待期间不持 mutex_（条件变量语义），预算释放与 Stop() 都会提前唤醒；
+    //   ② 推迟轮次上限 env FASTLLM_PREFIX_CACHE_D2_MAX_SUBMIT_DEFERS（默认 32，取自 SGLang
+    //      HiCache 的 max_staged_admission_defers）；只有超过上限才返回 false；
+    //   ③ 条目本身**绝不**因推迟被部分接收：返回 true 才代表已入队，返回 false 时 pending
+    //      不变（与旧契约的“不含半个条目”一致）。
+    // R7：预算够但延迟水位在高位时，额外做**一次**切片推迟以软化背压，等完仍会接收。
+    // 单线程驱动（同一 lane 的 PumpCopy 与 Submit 在同一线程）不会死锁：切片有超时、轮次有
+    // 上限，Submit 内部不调用 PumpCopy（避免重入持锁），控制权必然交还调用方。
     virtual bool Submit(const TicketId &ticket, uint64_t eventId, size_t bytes) = 0;
     // 推进拷贝阶段：有空槽就按提交顺序拷贝 event 已完成的 ticket；一次调用可以
     // 连续拷贝多个（这正是 D2H 与哈希重叠的地方）。事件未完成则**不越过**它。
@@ -340,6 +350,32 @@ struct PrefixWriteOwnerWaiterStats {
     uint64_t durableReuse = 0;
 };
 PrefixWriteOwnerWaiterStats PrefixWriteOwnerWaiterStatsSnapshot();
+
+// R2/R3/R7（W4 批次，2026-10-02 用户批准）的诊断读取点。沿用 A2/S1-4 的模式：**不新增虚函数、
+// 不改任何既有结构与布局**，只在实现内部累加、在这里读取；不读就不影响任何行为。
+//
+// R2（D2 暂存准入由“立即拒绝”改为“有界推迟”）：
+//   submit_defers            = 因预算不足或延迟水位进入有界推迟的**轮次**（每次一个等待切片）；
+//   submit_defer_timeouts    = 推迟轮次耗尽上限、Submit 返回 false 的次数（可直接对照真机
+//                              `ssd_d2_submit` 丢弃数）；
+//   defer_wait_ms_total      = 推迟等待累计毫秒（单调不减）；
+//   max_submit_defers        = 本进程生效过的最大推迟上限（诊断用；多 lane 时取最大值）。
+// R7（延迟水位）：
+//   latency_high_entries     = 进入“高水位”的次数（单调不减）；
+//   latency_ema_us_per_mib   = 最近一次更新的延迟 EMA，单位微秒/MiB（**非单调**，最后写入值）；
+//   watermark_defers         = 仅由高水位触发（预算其实够）的推迟轮次。
+// R3（准入路径淘汰旧检查点）的计数在存储层 Profile 的 `evicted_for_admission` 字段里
+// （见 utils/disk_prefix_cache.h 的 DiskPrefixV4Store::Profile），不在这里重复。
+struct PrefixWriteDeferStats {
+    uint64_t submit_defers = 0;
+    uint64_t submit_defer_timeouts = 0;
+    uint64_t defer_wait_ms_total = 0;
+    uint64_t max_submit_defers = 0;
+    uint64_t latency_high_entries = 0;
+    uint64_t latency_ema_us_per_mib = 0;
+    uint64_t watermark_defers = 0;
+};
+PrefixWriteDeferStats PrefixWriteDeferStatsSnapshot();
 
 } // namespace prefix_write
 } // namespace fastllm

@@ -6,10 +6,14 @@
 #include <openssl/sha.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace fastllm::prefix_write;
@@ -421,7 +425,11 @@ static void d2StreamPipeline() {
     }
     CHECK(stream->SlotsInUse() == 0);
 
-    // staging 预算：超出即拒绝，绝不排队等待。
+    // staging 预算：**永远装不下**的条目仍然必须失败，且不允许半个条目进队。
+    // R2（2026-10-02 用户批准的语义变化）：预算不足不再是“立即 false”，而是有界推迟
+    // （默认上限 32 轮 × 1 ms 切片）；oversize（本行 64 MiB > 32 MiB 预算）推迟上限用尽后
+    // 依旧返回 false——断言不变，只是耗时从 0 变成 <=32 ms。可变预算/可等待的行为另见
+    // `d2SubmitDeferIsBounded` 与 `d2SubmitDeferWakesWhenBudgetFreed`（只增用例）。
     CHECK(!stream->Submit({1, 7}, 7, size_t(64) << 20));
     CHECK(stream->Pending() == 0);
     stream->Stop();
@@ -477,6 +485,228 @@ static void d2StreamSharedPoolAndFailure() {
     CHECK(!stream->Submit({2, 2}, 2, oneMiB));
     stream.reset();
     CHECK(pool != nullptr);   // 池的生命周期由所有者负责，未被 D2Stream 提前销毁
+}
+
+// R2/R7（2026-10-02 用户批准的 W4 批次）：推迟与延迟水位参数在 D2Stream **构造时**读一次
+// env，所以用例用这个 RAII 小工具在构造前设置、离开作用域（含提前 return）后精确还原，
+// 避免污染同进程后续用例。
+namespace {
+struct ScopedEnv {
+    std::string name;
+    bool had = false;
+    std::string oldValue;
+    ScopedEnv(const char *key, const char *value) : name(key) {
+        const char *existing = std::getenv(key);
+        had = existing != nullptr;
+        if (had) oldValue = existing;
+        setenv(key, value, 1);
+    }
+    ~ScopedEnv() {
+        if (had) setenv(name.c_str(), oldValue.c_str(), 1);
+        else unsetenv(name.c_str());
+    }
+    ScopedEnv(const ScopedEnv &) = delete;
+    ScopedEnv &operator=(const ScopedEnv &) = delete;
+};
+}   // namespace
+
+// R2（W4）：预算不足时的 defer 必须有界——oversize 条目“永远装不下”，推迟上限用尽后
+// 必须返回 false，且不得把半个条目留在 pending；计数必须可观测。
+static void d2SubmitDeferIsBounded() {
+    ScopedEnv maxDefers("FASTLLM_PREFIX_CACHE_D2_MAX_SUBMIT_DEFERS", "3");
+    ScopedEnv waitSlice("FASTLLM_PREFIX_CACHE_D2_DEFER_WAIT_MS", "1");
+    const auto before = PrefixWriteDeferStatsSnapshot();
+    std::map<uint64_t, bool> ready;
+    auto stream = CreateD2Stream(
+        [&](uint64_t eventId) { return ready[eventId]; },
+        [&](int, const TicketId &, size_t bytes) { return std::string(bytes, 'd'); },
+        size_t(4) << 20);
+    CHECK(stream != nullptr);
+    if (!stream) return;
+    const auto start = std::chrono::steady_clock::now();
+    // 8 MiB > 4 MiB 预算：推迟 3 轮（每轮 1 ms 切片）后仍必须失败。
+    CHECK(!stream->Submit({1, 0}, 0, size_t(8) << 20));
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    CHECK(stream->Pending() == 0);                       // 不接收半个条目
+    CHECK(elapsedMs < 1000);                             // 有界：绝不无限等
+    const auto after = PrefixWriteDeferStatsSnapshot();
+    CHECK(after.submit_defers >= before.submit_defers + 3);
+    CHECK(after.submit_defer_timeouts >= before.submit_defer_timeouts + 1);
+    CHECK(after.defer_wait_ms_total >= before.defer_wait_ms_total);
+    CHECK(after.max_submit_defers >= 3);
+    // 预算够的条目不受影响（仍立即接收）。
+    CHECK(stream->Submit({1, 1}, 1, size_t(1) << 20));
+    CHECK(stream->Pending() == 1);
+    stream->Stop();
+}
+
+// R2（W4）：预算被另一个线程（消费者）释放时，推迟中的 Submit 必须被唤醒并成功——
+// 这正是“拒绝改推迟”的实际收益：不再因为暂时没空间就丢新检查点。
+static void d2SubmitDeferWakesWhenBudgetFreed() {
+    ScopedEnv maxDefers("FASTLLM_PREFIX_CACHE_D2_MAX_SUBMIT_DEFERS", "200");
+    ScopedEnv waitSlice("FASTLLM_PREFIX_CACHE_D2_DEFER_WAIT_MS", "2");
+    std::map<uint64_t, bool> ready;
+    auto stream = CreateD2Stream(
+        [&](uint64_t eventId) { return ready[eventId]; },
+        [&](int, const TicketId &, size_t bytes) { return std::string(bytes, 'e'); },
+        size_t(4) << 20);
+    CHECK(stream != nullptr);
+    if (!stream) return;
+    const size_t oneMiB = size_t(1) << 20;
+    for (uint64_t i = 0; i < 4; ++i) {
+        ready[i] = true;
+        CHECK(stream->Submit({1, i}, i, oneMiB));        // 占满 4 MiB 预算
+    }
+    const auto before = PrefixWriteDeferStatsSnapshot();
+    std::atomic<bool> submitted{false};
+    std::thread producer([&] { submitted.store(stream->Submit({2, 0}, 100, oneMiB)); });
+    // 等到生产者**确实进入**推迟等待再放空间（轮询计数，避免"还没开始 Submit 就被喂饱"的竞争，
+    // 否则本用例会在没有触发 defer 的情况下侥幸通过）。
+    bool enteredDefer = false;
+    for (int i = 0; i < 2000 && !enteredDefer; ++i) {
+        enteredDefer = PrefixWriteDeferStatsSnapshot().submit_defers > before.submit_defers;
+        if (!enteredDefer) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(enteredDefer);
+    // 消费者推进拷贝：pendingBytes_ 归零 ⇒ 预算释放 ⇒ 必须唤醒推迟中的 Submit。
+    // 注意：这里**不能**断言 Pending()==0 —— 生产者被唤醒后会立刻把新条目入队，Pending()
+    // 是 0 还是 1 取决于两个线程的先后，属于竞态；预算确实被释放由 submitted==true 证明。
+    stream->PumpCopy();
+    producer.join();
+    CHECK(submitted.load());                             // 等到了空间，新写被接收
+    const auto after = PrefixWriteDeferStatsSnapshot();
+    CHECK(after.submit_defers >= before.submit_defers + 1);
+    CHECK(after.submit_defer_timeouts == before.submit_defer_timeouts);   // 不是靠超时失败
+    CHECK(stream->Pending() == 1);
+    // 清理：排空结果与 pinned 槽。全局 pinned 槽占用计数只在 Release 时回落，若把占用的槽
+    // 留在池里随流析构，会抬高全局 slot_peak，污染后续 `pinnedSlotAndHashInterleavingStress`
+    // 用例的 `peak <= kPinnedSlots` 断言（首次运行正是这样红的）。
+    ready[100] = true;
+    for (int guard = 0; guard < 64 && (stream->SlotsInUse() > 0 || stream->Pending() > 0); ++guard) {
+        stream->PumpCopy();
+        TicketId ticket;
+        HashedChunk chunk;
+        stream->TakeOrderedChunk(ticket, chunk, 200);
+    }
+    CHECK(stream->SlotsInUse() == 0);
+    CHECK(stream->Pending() == 0);
+    stream->Stop();
+}
+
+// R2（W4）：等待期间必须能被 Stop() 唤醒，不能拖到推迟窗口自然结束。
+static void d2SubmitDeferStopWakes() {
+    // 上限 400 × 5 ms = 2 s 的窗口；Stop() 若能唤醒，这里会立刻返回。
+    ScopedEnv maxDefers("FASTLLM_PREFIX_CACHE_D2_MAX_SUBMIT_DEFERS", "400");
+    ScopedEnv waitSlice("FASTLLM_PREFIX_CACHE_D2_DEFER_WAIT_MS", "5");
+    std::map<uint64_t, bool> ready;
+    auto stream = CreateD2Stream(
+        [&](uint64_t eventId) { return ready[eventId]; },
+        [&](int, const TicketId &, size_t bytes) { return std::string(bytes, 'f'); },
+        size_t(1) << 20);
+    CHECK(stream != nullptr);
+    if (!stream) return;
+    const size_t oneMiB = size_t(1) << 20;
+    ready[0] = true;
+    CHECK(stream->Submit({1, 0}, 0, oneMiB));            // 占满 1 MiB 预算
+    std::atomic<bool> returned{false};
+    std::atomic<bool> accepted{true};
+    const auto before = PrefixWriteDeferStatsSnapshot();
+    std::thread producer([&] {
+        accepted.store(stream->Submit({2, 0}, 1, oneMiB));
+        returned.store(true);
+    });
+    // 等到生产者确实进入推迟等待，再 Stop()；否则本用例测不到"唤醒"这件事。
+    bool enteredDefer = false;
+    for (int i = 0; i < 2000 && !enteredDefer; ++i) {
+        enteredDefer = PrefixWriteDeferStatsSnapshot().submit_defers > before.submit_defers;
+        if (!enteredDefer) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(enteredDefer);
+    const auto start = std::chrono::steady_clock::now();
+    stream->Stop();
+    producer.join();                                     // 最坏 2 s（窗口上限），不会无限挂
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    CHECK(returned.load());
+    CHECK(!accepted.load());                             // Stop() 后必须拒绝
+    CHECK(elapsedMs < 1500);                             // 被 Stop() 唤醒，而不是等满 2 s
+}
+
+// R7（W4，vLLM 风格）：D2 暂存的“延迟比率”水位——慢拷贝把 EMA 顶到高水位后，Submit 会
+// 推迟（可观测），快拷贝把 EMA 压回低水位后恢复“不再推迟”。水位只软化背压，不丢新写。
+static void d2LatencyWatermarkDefersThenRecovers() {
+    ScopedEnv maxDefers("FASTLLM_PREFIX_CACHE_D2_MAX_SUBMIT_DEFERS", "64");
+    ScopedEnv waitSlice("FASTLLM_PREFIX_CACHE_D2_DEFER_WAIT_MS", "1");
+    ScopedEnv high("FASTLLM_PREFIX_CACHE_D2_LAT_HIGH_S", "0.010");
+    ScopedEnv low("FASTLLM_PREFIX_CACHE_D2_LAT_LOW_S", "0.002");
+    ScopedEnv alpha("FASTLLM_PREFIX_CACHE_D2_LAT_ALPHA", "0.15");
+    ScopedEnv cooldown("FASTLLM_PREFIX_CACHE_D2_LAT_COOLDOWN_MS", "0");
+    std::map<uint64_t, bool> ready;
+    size_t copyDelayUs = 0;
+    auto stream = CreateD2Stream(
+        [&](uint64_t eventId) { return ready[eventId]; },
+        [&](int, const TicketId &, size_t bytes) {
+            if (copyDelayUs != 0) {
+                std::this_thread::sleep_for(std::chrono::microseconds(copyDelayUs));
+            }
+            return std::string(bytes, 'g');
+        },
+        size_t(64) << 20);
+    CHECK(stream != nullptr);
+    if (!stream) return;
+    const size_t oneMiB = size_t(1) << 20;
+    const auto drainOne = [&](uint64_t sequence) {
+        ready[sequence] = true;
+        CHECK(stream->Submit({1, sequence}, sequence, oneMiB));
+        stream->PumpCopy();
+        TicketId ticket;
+        std::string digest;
+        CHECK(stream->TakeOrdered(ticket, digest, 5000));
+    };
+    const auto baseline = PrefixWriteDeferStatsSnapshot();
+
+    // ① 正常（快拷贝）：没有高水位，不产生 watermark defer。
+    drainOne(0);
+    const auto quiet = PrefixWriteDeferStatsSnapshot();
+    CHECK(quiet.watermark_defers == baseline.watermark_defers);
+    CHECK(quiet.latency_high_entries == baseline.latency_high_entries);
+
+    // ② 120 ms / 1 MiB = 0.12 s/MiB ⇒ 首个 EMA 样本 0.018 > 0.010 ⇒ 立刻进入高水位。
+    copyDelayUs = 120000;
+    drainOne(1);
+    const auto highState = PrefixWriteDeferStatsSnapshot();
+    CHECK(highState.latency_high_entries > baseline.latency_high_entries);
+    CHECK(highState.latency_ema_us_per_mib > 0);
+
+    // ③ 高水位下即使预算够，也必须先推迟一次（watermark defer），随后仍被接收。
+    const auto beforeHighSubmit = PrefixWriteDeferStatsSnapshot();
+    ready[2] = true;
+    CHECK(stream->Submit({1, 2}, 2, oneMiB));            // 预算够：推迟一次后成功
+    const auto afterHighSubmit = PrefixWriteDeferStatsSnapshot();
+    CHECK(afterHighSubmit.watermark_defers > beforeHighSubmit.watermark_defers);
+    stream->PumpCopy();
+    {
+        TicketId ticket;
+        std::string digest;
+        CHECK(stream->TakeOrdered(ticket, digest, 5000));
+    }
+
+    // ④ 快拷贝把 EMA 以 alpha=0.15 衰减回低水位；之后的新提交不再触发 watermark defer。
+    copyDelayUs = 0;
+    for (uint64_t sequence = 3; sequence < 60; ++sequence) drainOne(sequence);
+    const auto beforeQuietSubmit = PrefixWriteDeferStatsSnapshot();
+    ready[999] = true;
+    CHECK(stream->Submit({1, 999}, 999, oneMiB));
+    const auto afterQuietSubmit = PrefixWriteDeferStatsSnapshot();
+    CHECK(afterQuietSubmit.watermark_defers == beforeQuietSubmit.watermark_defers);
+    stream->PumpCopy();
+    {
+        TicketId ticket;
+        std::string digest;
+        CHECK(stream->TakeOrdered(ticket, digest, 5000));
+    }
+    stream->Stop();
 }
 
 static void hashPoolBatch() {
@@ -719,6 +949,11 @@ int main() {
         dedupSchedulerLayer();
         d2StreamPipeline();
         d2StreamSharedPoolAndFailure();
+        // R2/R7（2026-10-02 用户批准的 W4 批次）：有界推迟 + 延迟水位（只增用例）
+        d2SubmitDeferIsBounded();
+        d2SubmitDeferWakesWhenBudgetFreed();
+        d2SubmitDeferStopWakes();
+        d2LatencyWatermarkDefersThenRecovers();
         hashPoolBatch();
         resourceCountersReturnToZero();
         pinnedSlotAndHashInterleavingStress();   // A3-5（§17.1 K 个 pinned slot 交错压力）

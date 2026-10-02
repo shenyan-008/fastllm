@@ -51,8 +51,56 @@ uint64_t EnvLeaseMs(const char *name, uint64_t fallback) {
     return uint64_t(parsed);
 }
 
+// R2/R7（W4 批次，2026-10-02 用户批准）：D2 暂存推迟与延迟水位的配置项。
+// 与 EnvLeaseMs 不同，这里**显式允许 0**：0 是有意义的取值——
+//   · max defers = 0 ⇒ 回到旧行为（预算不足立即拒绝，便于一键回退/对比）；
+//   · cooldown = 0   ⇒ 允许 EMA 一回落立刻退出高水位（CPU 用例需要，避免真等 1 s）。
+// 缺失/非法输入一律回退保守默认值。
+uint64_t EnvU64AllowZero(const char *name, uint64_t fallback) {
+    const char *text = std::getenv(name);
+    if (text == nullptr || *text == '\0') return fallback;
+    errno = 0;
+    char *end = nullptr;
+    const unsigned long long parsed = std::strtoull(text, &end, 10);
+    if (errno != 0 || end == text) return fallback;
+    return uint64_t(parsed);
+}
+
+double EnvDoubleAllowZero(const char *name, double fallback) {
+    const char *text = std::getenv(name);
+    if (text == nullptr || *text == '\0') return fallback;
+    errno = 0;
+    char *end = nullptr;
+    const double parsed = std::strtod(text, &end);
+    if (errno != 0 || end == text) return fallback;
+    return parsed;
+}
+
+// R2（W4，2026-10-02 用户批准）：D2 暂存准入由“立即拒绝”改为“有界推迟（bounded defer）”。
+// 业界依据（只读调研）：SGLang HiCache 暂存不足时 break 让位、下一轮重试，上限
+// `max_staged_admission_defers = 32`；只有 oversize（永远装不下）或 backlog 到上限才丢。
+// 默认上限取 32；**每次推迟的等待切片默认 1 ms**，故单次 Submit 最多推迟 32 ms。
+// 为什么要这么小的切片：生产侧每个 D2Stream 由**唯一 lane 线程**驱动，提交阶段不 PumpCopy，
+// 暂存预算只能由同一线程稍后 PumpCopy 释放；切片小 + 轮次有界保证“等不到就让位给调用方推进”，
+// 与单线程 PumpCopy 驱动严格兼容，绝不互锁。
+constexpr uint64_t kMaxSubmitDefersDefault = 32;
+constexpr uint64_t kDeferWaitMsDefault = 1;
+// R7（W4）：D2 暂存/staging 的**延迟比率水位**（秒/MiB），不替换 HostLedger 字节账本，
+// 只是再加一层按延迟的软化背压。常量取自 vLLM v1（KV offloading 的本地水位）：
+//   LOCAL_HIGH_WATER_S = 0.010、LOW = 0.002、EMABackpressureDetector::DEFAULT_ALPHA = 0.15、
+//   冷却 1.0 s。全部可用 env 覆盖（见 D2StreamImpl 构造函数）。
+constexpr double kLatencyHighWaterSPerMiBDefault = 0.010;
+constexpr double kLatencyLowWaterSPerMiBDefault = 0.002;
+constexpr double kLatencyAlphaDefault = 0.15;
+constexpr uint64_t kLatencyCooldownMsDefault = 1000;
+
 // S1-4：看门狗累计回收票数（单调不减）。只用于诊断/快照读取，不参与任何决策。
 std::atomic<uint64_t> gLeaseExpiredTotal{0};
+
+// R2/R7（W4）：D2 推迟/水位诊断计数（单调不减，latency EMA 除外——它是最后写入值）。
+// 与 A2 同一约定：只在实现内部累加、按 lane 求和或取 max，决不参与准入/落盘决策。
+std::atomic<uint64_t> gD2SubmitDefers{0}, gD2SubmitDeferTimeouts{0}, gD2WatermarkDefers{0},
+    gD2DeferWaitNs{0}, gD2LatencyHighEntries{0}, gD2LatencyEmaUsPerMib{0}, gD2MaxSubmitDefers{0};
 
 // A2（2026-10-02）：写路径诊断计数（单调不减）。只在实现内部累加，按 lane/实例求和或取 max；
 // 决不参与任何准入/落盘决策。读取点见头文件的三个 Snapshot 函数。
@@ -518,6 +566,18 @@ PrefixWriteOwnerWaiterStats PrefixWriteOwnerWaiterStatsSnapshot() {
     stats.durableReuse = gDurableReuse.load(std::memory_order_relaxed);
     return stats;
 }
+// R2/R7（W4）：D2 有界推迟与延迟水位的诊断快照。只读、无锁（原子 load），不改变任何行为。
+PrefixWriteDeferStats PrefixWriteDeferStatsSnapshot() {
+    PrefixWriteDeferStats stats;
+    stats.submit_defers = gD2SubmitDefers.load(std::memory_order_relaxed);
+    stats.submit_defer_timeouts = gD2SubmitDeferTimeouts.load(std::memory_order_relaxed);
+    stats.defer_wait_ms_total = gD2DeferWaitNs.load(std::memory_order_relaxed) / 1000000ull;
+    stats.max_submit_defers = gD2MaxSubmitDefers.load(std::memory_order_relaxed);
+    stats.latency_high_entries = gD2LatencyHighEntries.load(std::memory_order_relaxed);
+    stats.latency_ema_us_per_mib = gD2LatencyEmaUsPerMib.load(std::memory_order_relaxed);
+    stats.watermark_defers = gD2WatermarkDefers.load(std::memory_order_relaxed);
+    return stats;
+}
 
 } // namespace prefix_write
 } // namespace fastllm
@@ -784,18 +844,65 @@ public:
           stagingBudget_(stagingBudgetBytes ? stagingBudgetBytes : 1),
           slots_(CreatePinnedSlotPool(kPinnedSlots, kSlotBytes)),
           shared_(sharedPool),
-          pool_(sharedPool ? nullptr : CreateHashPackPool(stagingBudgetBytes ? stagingBudgetBytes : 1, kHashWorkers)) {}
+          pool_(sharedPool ? nullptr : CreateHashPackPool(stagingBudgetBytes ? stagingBudgetBytes : 1, kHashWorkers)) {
+        // R2/R7（W4，2026-10-02 用户批准）：推迟与水位参数在构造时读一次（env 覆盖）。
+        maxSubmitDefers_ = EnvU64AllowZero("FASTLLM_PREFIX_CACHE_D2_MAX_SUBMIT_DEFERS",
+                                           kMaxSubmitDefersDefault);
+        deferWaitMs_ = EnvU64AllowZero("FASTLLM_PREFIX_CACHE_D2_DEFER_WAIT_MS",
+                                       kDeferWaitMsDefault);
+        latencyHighSPerMiB_ = EnvDoubleAllowZero("FASTLLM_PREFIX_CACHE_D2_LAT_HIGH_S",
+                                                 kLatencyHighWaterSPerMiBDefault);
+        latencyLowSPerMiB_ = EnvDoubleAllowZero("FASTLLM_PREFIX_CACHE_D2_LAT_LOW_S",
+                                                kLatencyLowWaterSPerMiBDefault);
+        latencyAlpha_ = EnvDoubleAllowZero("FASTLLM_PREFIX_CACHE_D2_LAT_ALPHA",
+                                           kLatencyAlphaDefault);
+        latencyCooldownMs_ = EnvU64AllowZero("FASTLLM_PREFIX_CACHE_D2_LAT_COOLDOWN_MS",
+                                             kLatencyCooldownMsDefault);
+        // 诊断：把生效上限发布到全局快照（多 lane 时取历史最大值，不被更小的值覆盖）。
+        uint64_t observed = gD2MaxSubmitDefers.load(std::memory_order_relaxed);
+        while (maxSubmitDefers_ > observed &&
+               !gD2MaxSubmitDefers.compare_exchange_weak(observed, maxSubmitDefers_,
+                                                         std::memory_order_relaxed)) {}
+    }
 
     ~D2StreamImpl() override { Stop(); }
 
+    // R2（**用户 2026-10-02 批准的语义变化**）：预算不足不再立即返回 false，而是**有界推迟**。
+    // 旧契约（见 test_disk_prefix_coordinator_contract.cpp 里那条“超预算必须拒绝”的断言）在
+    // “永远装不下的 oversize 条目”上仍然成立——推迟上限用尽后依旧返回 false，且 pending 不变；
+    // 变化只在于“装得下、只是此刻没空间”的条目：现在会先等一个有界窗口，等不到才失败。
     bool Submit(const TicketId &ticket, uint64_t eventId, size_t bytes) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (stopped_) return false;
-        // 有界：pending 字节 + 本任务不得越过 staging 预算（拒绝而不是排队等待）。
-        if (pendingBytes_ + bytes > stagingBudget_) return false;
-        pending_.push_back(Entry{ticket, eventId, bytes, -1});
-        pendingBytes_ += bytes;
-        return true;
+        uint64_t deferred = 0;
+        bool watermarkDeferred = false;
+        for (;;) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (stopped_) return false;
+            const bool budgetOk = pendingBytes_ + bytes <= stagingBudget_;
+            if (budgetOk) {
+                // R7：延迟高水位时只额外推迟**一次**切片，给流水线一个压延迟的机会；
+                // 等完只要预算仍然够就一定接收——绝不因水位丢掉物理上装得下的新写。
+                if (waterHigh_ && !watermarkDeferred) {
+                    watermarkDeferred = true;
+                    ++watermarkDefers_;
+                    gD2WatermarkDefers.fetch_add(1, std::memory_order_relaxed);
+                    DeferWaitLocked(lock);
+                    continue;
+                }
+                pending_.push_back(Entry{ticket, eventId, bytes, -1});
+                pendingBytes_ += bytes;
+                return true;
+            }
+            // 预算不足：推迟轮次用尽才失败（有界，绝不无限等）。
+            if (deferred >= maxSubmitDefers_) {
+                ++deferTimeouts_;
+                gD2SubmitDeferTimeouts.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            ++deferred;
+            ++defers_;
+            gD2SubmitDefers.fetch_add(1, std::memory_order_relaxed);
+            DeferWaitLocked(lock);
+        }
     }
 
     void PumpCopy() override {
@@ -820,21 +927,27 @@ public:
             // 当前由唯一 worker 线程串行驱动，该窗口不可达；登记前移后窗口彻底消失。
             hashSlots_.push_back(slot);
             lock.unlock();
+            const auto copyStart = std::chrono::steady_clock::now();
             std::string payload = copy_ ? copy_(slot, ticket, bytes) : std::string();
+            const auto copyEnd = std::chrono::steady_clock::now();
             const bool accepted = (shared_ ? shared_ : pool_.get())->Submit(ticket, std::move(payload));
             lock.lock();
+            // R7：用刚测得的 D2H 延迟更新 EMA 水位（必须在持锁状态下改 waterHigh_）。
+            ObserveCopyLatencyLocked(bytes, copyEnd - copyStart);
             if (!accepted) {
                 // 哈希池拒收（预算/停止）：撤销预登记（该池条目从未可见，故必在队尾）并归还槽位。
                 if (!hashSlots_.empty() && hashSlots_.back() == slot) hashSlots_.pop_back();
                 slots_->Release(slot);
                 pending_.pop_front();
                 pendingBytes_ -= bytes;
+                NotifyBudgetReleasedLocked();   // R2：唤醒正在有界推迟的 Submit
                 failed_.insert(TicketKey(ticket.requestId, ticket.sequence));
                 continue;
             }
             ++copies_;
             pending_.pop_front();
             pendingBytes_ -= bytes;
+            NotifyBudgetReleasedLocked();   // R2：唤醒正在有界推迟的 Submit
             // 槽位已在解锁前登记，等到摘要被取走才释放（§6.1 第 2 条）。
         }
     }
@@ -875,11 +988,36 @@ public:
         return pending_.size();
     }
     void Stop() override {
+        // R2/R7：本 lane 的推迟/水位汇总值在锁内快照，供下面一行诊断使用。
+        uint64_t snapDefers = 0, snapTimeouts = 0, snapWaitNs = 0, snapWatermark = 0,
+                 snapHigh = 0;
+        double snapEma = 0.0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stopped_) return;
             stopped_ = true;
+            snapDefers = defers_;
+            snapTimeouts = deferTimeouts_;
+            snapWaitNs = deferWaitNs_;
+            snapWatermark = watermarkDefers_;
+            snapHigh = latencyHigh_;
+            snapEma = latencyEmaSPerMiB_;
         }
+        // R2/R7：把“本 lane 到底推迟了多少次、有没有因为推迟失败、延迟水位进过几次”打一行出来。
+        // 既有模型侧 `ssd-watermark` 打印在 src/models/qwen3_5_persistent.inc 里（本批次禁改），
+        // 所以新增字段先由协调器自己打印；读取点 PrefixWriteDeferStatsSnapshot() 已就绪，
+        // 后续把那行输出追加字段即可（不改名、不删字段）。
+        std::fprintf(stderr,
+                     "[Prefix Write] d2_defer: defers=%llu timeouts=%llu wait_ms=%llu "
+                     "watermark_defers=%llu latency_high_entries=%llu latency_ema_us_per_mib=%llu.\n",
+                     (unsigned long long)snapDefers, (unsigned long long)snapTimeouts,
+                     (unsigned long long)(snapWaitNs / 1000000ull),
+                     (unsigned long long)snapWatermark, (unsigned long long)snapHigh,
+                     (unsigned long long)uint64_t(snapEma * 1e6));
+        std::fflush(stderr);
+        // R2：唤醒正在有界推迟的 Submit。没有这一句它也要等满一个切片才看到 stopped_（仍有界），
+        // 但 Stop() 的语义是“立即停止接收”，必须立刻醒。
+        budgetCv_.notify_all();
         // 共享哈希池由它的所有者（生产侧/Coordinator）负责停止；这里若不加空判，
         // sharedPool != nullptr 时就是空指针解引用（构造处把 pool_ 置为 nullptr）。
         if (pool_) pool_->Stop();
@@ -887,6 +1025,57 @@ public:
 
 private:
     struct Entry { TicketId ticket; uint64_t eventId; size_t bytes; int slot; };
+
+    // R2：在持锁状态下等待一个推迟切片。condition_variable::wait_for 会在等待期间**释放
+    // mutex_**，因此等待中不会“持锁等锁”（无锁序倒置）；预算释放（budgetEpoch_ 变化）与
+    // Stop() 都会提前唤醒。等待时长累计进诊断计数。超时到点即返回，绝不无限等。
+    void DeferWaitLocked(std::unique_lock<std::mutex> &lock) {
+        const uint64_t epoch = budgetEpoch_;
+        const auto start = std::chrono::steady_clock::now();
+        budgetCv_.wait_for(lock, std::chrono::milliseconds(static_cast<long long>(deferWaitMs_)),
+                           [this, epoch] { return stopped_ || budgetEpoch_ != epoch; });
+        const uint64_t elapsedNs = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count());
+        deferWaitNs_ += elapsedNs;
+        gD2DeferWaitNs.fetch_add(elapsedNs, std::memory_order_relaxed);
+    }
+
+    // R2：pendingBytes_ 下降（预算释放）后推进 epoch 并唤醒推迟中的 Submit。
+    void NotifyBudgetReleasedLocked() {
+        ++budgetEpoch_;
+        budgetCv_.notify_all();
+    }
+
+    // R7（W4，vLLM 风格）：用 D2H 拷贝的**延迟比率**（秒/MiB）做 EMA 水位。字节账本
+    // （stagingBudget_/HostLedger）保持不变，这只是再加一层“按延迟”的软化背压：
+    //   · EMA 触及高水位 ⇒ waterHigh_=true，并至少保持 cooldown（滞回，防抖）；
+    //   · 冷却期满且 EMA 回落到低水位以下 ⇒ 退出高水位；
+    //   · EMA 从 0 起步、每个样本按 alpha 混合（与 vLLM EMABackpressureDetector 一致）。
+    void ObserveCopyLatencyLocked(size_t bytes, std::chrono::steady_clock::duration elapsed) {
+        if (bytes == 0) return;
+        const double seconds = std::chrono::duration<double>(elapsed).count();
+        const double secondsPerMiB = seconds / (double(bytes) / 1048576.0);
+        latencyEmaSPerMiB_ = latencyAlpha_ * secondsPerMiB +
+                             (1.0 - latencyAlpha_) * latencyEmaSPerMiB_;
+        gD2LatencyEmaUsPerMib.store(uint64_t(latencyEmaSPerMiB_ * 1e6),
+                                    std::memory_order_relaxed);
+        const auto now = std::chrono::steady_clock::now();
+        if (!waterHigh_) {
+            if (latencyHighSPerMiB_ > 0.0 && latencyEmaSPerMiB_ >= latencyHighSPerMiB_) {
+                waterHigh_ = true;
+                waterHighUntil_ = now + std::chrono::milliseconds(
+                    static_cast<long long>(latencyCooldownMs_));
+                ++latencyHigh_;
+                gD2LatencyHighEntries.fetch_add(1, std::memory_order_relaxed);
+                budgetCv_.notify_all();
+            }
+            return;
+        }
+        if (now >= waterHighUntil_ && latencyEmaSPerMiB_ <= latencyLowSPerMiB_) {
+            waterHigh_ = false;
+            budgetCv_.notify_all();
+        }
+    }
 
     mutable std::mutex mutex_;
     EventReady ready_;
@@ -899,6 +1088,22 @@ private:
     std::deque<int> hashSlots_;
     std::set<std::string> failed_;
     uint64_t pendingBytes_ = 0, copies_ = 0;
+    // R2：预算释放会推进 epoch，作为“当前等待切片是否值得提前返回”的判据。
+    uint64_t budgetEpoch_ = 0;
+    // R2/R7：构造时读一次（env 覆盖，见文件顶部常量与构造函数）。
+    uint64_t maxSubmitDefers_ = kMaxSubmitDefersDefault;
+    uint64_t deferWaitMs_ = kDeferWaitMsDefault;
+    double latencyHighSPerMiB_ = kLatencyHighWaterSPerMiBDefault;
+    double latencyLowSPerMiB_ = kLatencyLowWaterSPerMiBDefault;
+    double latencyAlpha_ = kLatencyAlphaDefault;
+    uint64_t latencyCooldownMs_ = kLatencyCooldownMsDefault;
+    double latencyEmaSPerMiB_ = 0.0;
+    bool waterHigh_ = false;
+    std::chrono::steady_clock::time_point waterHighUntil_{};
+    std::condition_variable budgetCv_;
+    // R2/R7：本 lane 的诊断计数（与全局原子同样累加，供 Stop() 打一行；只读不参与决策）。
+    uint64_t defers_ = 0, deferTimeouts_ = 0, watermarkDefers_ = 0, deferWaitNs_ = 0,
+             latencyHigh_ = 0;
     int slotPeak_ = 0;
     bool stopped_ = false;
 };

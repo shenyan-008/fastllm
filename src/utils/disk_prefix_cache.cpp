@@ -2398,6 +2398,11 @@ struct DiskPrefixV4Store::Impl {
     // （encoder/图片提交不计入，与模型侧 expected_checkpoints 同口径）。
     // 只计数、不参与任何决策，重启后从 0 重新开始（与 live_checkpoints 的"存量"口径不同）。
     uint64_t durableCommits = 0;
+    // R3（W4 批次，2026-10-02 用户批准）：为**接收新检查点**而在准入路径上按 FIFO 淘汰
+    // 最旧检查点的累计次数（对应 Profile 的 evicted_for_admission）。只计数、不参与决策。
+    // 注意：这里的“淘汰”只是写 ERASE 记录 + roots.live=0（退掉可见性），**不删除对象字节**，
+    // 因此绝不会让在途检查点已引用的对象失效（引用保护见 CommitBareLocked 的配额段注释）。
+    uint64_t evictedForAdmission = 0;
     uint64_t rebuildValid = 0, rebuildTail = 0, rebuildCorrupt = 0, rebuildExcluded = 0;
     // ---- catalog actor（方案 §11.1：每 canonical root 单写者）----
     // 所有会改控制日志/catalog 的操作都在**同一个线程**上执行：sequence 分配、
@@ -3831,11 +3836,34 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                 if (existing.count(object.hash) || impl->IsPending(object.hash)) continue;
                 incoming += object.bytes.size() + 128 + 88 + 8;   // 记录头 + 表项 + 对齐
             }
+            // R3（W4 批次，2026-10-02 用户批准）：配额压力下**先按 FIFO 淘汰最旧的存活检查点、
+            // 腾出空间再接收新写**，只有在没有可淘汰对象时才 fail-closed（v4_quota_exceeded）。
+            // 引用保护（为什么在途检查点不会被误伤）：
+            //   · 候选集合是 `roots WHERE live=1`——已经 COMMIT 的存活检查点；本次正在提交的
+            //     检查点还没写入 root，根本不在候选里；
+            //   · 淘汰动作 = 追加 ERASE 记录 + `roots.live=0`，**不 unlink、不删 objects 行**，
+            //     所以被在途检查点“只引用”的对象字节仍然可寻址，提交后的清单不会悬空；
+            //   · 物理字节只在 Compact（）这个独立维护路径里按 live root 可达集回收（不在生产
+            //     写路径上，且与本次提交同在 actor 上串行）。见报告“R3 残余风险/缺失 API”。
+            uint64_t evictedForAdmission = 0;
             while (LiveBytes() + incoming > impl->quota) {
                 Statement oldest(impl->database->value,
                                  "SELECT identity,key FROM roots WHERE live=1 "
                                  "ORDER BY sequence ASC LIMIT 1");
-                if (!oldest.Row()) { error = "v4_quota_exceeded"; return false; }
+                if (!oldest.Row()) {
+                    // 淘汰也腾不出空间：按既有契约 fail-closed，绝不“先写后超”。
+                    if (evictedForAdmission > 0) {
+                        std::fprintf(stderr,
+                            "[Prefix SSD] v4 admission eviction: evicted_for_admission=%llu "
+                            "still_over_quota live=%llu incoming=%llu quota=%llu.\n",
+                            (unsigned long long)evictedForAdmission,
+                            (unsigned long long)LiveBytes(), (unsigned long long)incoming,
+                            (unsigned long long)impl->quota);
+                        std::fflush(stderr);
+                    }
+                    error = "v4_quota_exceeded";
+                    return false;
+                }
                 const std::string victimIdentity = oldest.Text(0);
                 const std::string victimKey = oldest.Text(1);
                 prefix_v4::EraseRecord erase;
@@ -3853,6 +3881,19 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                                  "UPDATE roots SET live=0 WHERE identity=? AND key=?");
                 retire.Text(1, victimIdentity); retire.Text(2, victimKey); retire.Run();
                 impl->SetMeta("sequence", std::to_string(impl->sequence));
+                ++evictedForAdmission;
+                ++impl->evictedForAdmission;
+            }
+            if (evictedForAdmission > 0) {
+                // R3：一行可观测日志（每次“为新写让路”的准入淘汰打一次），便于真机上把
+                // “为什么旧检查点没了”直接归因到准入，而不是事后猜。
+                std::fprintf(stderr,
+                    "[Prefix SSD] v4 admission eviction: evicted_for_admission=%llu "
+                    "incoming=%llu live=%llu quota=%llu.\n",
+                    (unsigned long long)evictedForAdmission,
+                    (unsigned long long)incoming, (unsigned long long)LiveBytes(),
+                    (unsigned long long)impl->quota);
+                std::fflush(stderr);
             }
         }
         impl->quotaNs += NowNs() - quotaStart;
@@ -5072,6 +5113,9 @@ std::string DiskPrefixV4Store::Profile(bool drain) const {
         {"commit_record_ms", double(impl->commitNs) / 1e6},
         {"root_tx_ms", double(impl->rootTxNs) / 1e6},
         {"evict_ms", double(impl->evictNs) / 1e6},
+        // R3（W4 批次，2026-10-02 用户批准）：为接收新检查点在准入路径上 FIFO 淘汰旧检查点的
+        // 累计次数（本进程）。为 0 表示这一段时间没有“为新写让路”的淘汰。
+        {"evicted_for_admission", (long long)impl->evictedForAdmission},
         // §② 循环内部：查存在性 / 扫待写表 / 入队拷贝 / 记录拼装
         {"lookup_ms", double(impl->lookupNs) / 1e6},
         {"pending_scan_ms", double(impl->pendingScanNs) / 1e6},

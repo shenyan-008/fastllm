@@ -255,6 +255,49 @@ static void quotaEvictionAndCompaction(const fs::path &root) {
 }
 
 
+// R3（2026-10-02 用户批准的 W4 批次）：磁盘配额压力下**先淘汰最旧的存活检查点、再接收新写**，
+// 而不是把新检查点丢掉；淘汰必须可观测（Profile 的 evicted_for_admission）。
+// 与既有 quotaEvictionAndCompaction / batchingAndFifo 的区别：这里显式断言**新写被接收**
+// （提交返回 true、可读回）与**计数增加**，把“淘汰而不是丢弃”钉成契约。
+static void admissionEvictionKeepsNewestAndCounts(const fs::path &root) {
+    std::string error;
+    const std::string identity = DiskPrefixCache::Digest("admission-eviction-identity");
+    const std::string oldKey = DiskPrefixCache::Digest("admission-evict-old");
+    const std::string newKey = DiskPrefixCache::Digest("admission-evict-new");
+    const auto small = MakeObject(std::string(1024, 'R'), 1);
+    const auto large = MakeObject(std::string(8192, 'S'), 1);
+    // 配额只够放 newest 一个检查点，写第二个时必然触发准入淘汰。
+    auto store = DiskPrefixV4Store::Open(root.string(), large.bytes.size() + 512, error);
+    CHECK(store != nullptr);
+    if (!store) { std::cerr << "admission eviction open: " << error << "\n"; return; }
+    const std::string before = store->Profile();
+    CHECK(before.find("\"evicted_for_admission\"") != std::string::npos);
+    uint64_t sequence = 0;
+    CHECK(store->CommitCheckpoint(oldKey, identity, {small},
+                                  "{\"state\":\"" + DiskPrefixCache::Digest("old-state") + "\"}",
+                                  &sequence, error));
+    CHECK(store->LiveCheckpoints() == 1);
+    // 新检查点放不下：必须淘汰最旧的 oldKey 后**接受**它（返回 true = 没有被丢）。
+    CHECK(store->CommitCheckpoint(newKey, identity, {large},
+                                  "{\"state\":\"" + DiskPrefixCache::Digest("new-state") + "\"}",
+                                  &sequence, error));
+    CHECK(store->LiveCheckpoints() == 1);
+    bool hasOld = false, hasNew = false;
+    for (const auto &row : store->Checkpoints()) {
+        hasOld = hasOld || row.key == oldKey;
+        hasNew = hasNew || row.key == newKey;
+    }
+    CHECK(!hasOld);          // 旧检查点被淘汰（退掉可见性）
+    CHECK(hasNew);           // 新检查点被接收，而不是新写被丢
+    std::vector<std::string> objects;
+    std::string identityOut;
+    CHECK(store->Load(newKey, identityOut, objects, error));   // 被接收的新写必须可读回
+    CHECK(objects.size() == 1 && objects[0] == large.bytes);
+    const std::string after = store->Profile();
+    CHECK(after.find("\"evicted_for_admission\": 1") != std::string::npos);
+}
+
+
 // 路 A 验收：DiskPrefixCache 的 v4 模式必须通过它原有的公开接口工作
 // （写、读、列清单、元数据、重建索引、重开），且不能碰旧 v3 布局。
 static void v4CacheInterface(const fs::path &root) {
@@ -3602,6 +3645,8 @@ int main() {
         unfinishedTailPublishesNothing(tmp / "tail");
         corruptLogFailsClosed(tmp / "corrupt");
         quotaEvictionAndCompaction(tmp / "quota");
+        // R3（2026-10-02 用户批准的 W4 批次）：准入路径“淘汰旧检查点而非丢新写”+ 可观测计数
+        admissionEvictionKeepsNewestAndCounts(tmp / "admission-eviction");
         quotaReservationFailsClosed(tmp / "quota-reserve");
         v4CacheInterface(tmp / "cache-v4");
         batchingAndFifo(tmp / "batch-fifo");
