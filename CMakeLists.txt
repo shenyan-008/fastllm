@@ -810,6 +810,12 @@ if (UNIT_TEST)
     target_link_libraries(streaming_load_budget_test PRIVATE Threads::Threads)
     add_test(NAME streaming_load_budget COMMAND streaming_load_budget_test)
 
+    add_executable(streaming_bulk_reader_test test/basic/test_streaming_bulk_reader.cpp)
+    target_include_directories(streaming_bulk_reader_test PRIVATE include)
+    target_compile_features(streaming_bulk_reader_test PRIVATE cxx_std_17)
+    target_link_libraries(streaming_bulk_reader_test PRIVATE Threads::Threads)
+    add_test(NAME streaming_bulk_reader COMMAND streaming_bulk_reader_test)
+
     add_executable(qwen35_paged_cache_test test/basic/test_qwen35_paged_cache.cpp)
     add_test(NAME qwen35_paged_cache COMMAND qwen35_paged_cache_test)
 
