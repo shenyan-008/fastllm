@@ -104,6 +104,20 @@ class Qwen35PersistentCache {
         }();
         return value;
     }
+    // B4-correct（2026-10-02 用户批准，默认优先业界成熟做法）：pin 准入在"暂时不够"时按 SGLang
+    // defer 语义**有界等待**（等 D2H 拷贝完成归还钉住），而不是当场丢检查点。
+    // 关键教训（r12 挂起根因）：Capture 从 .inc:1360-1361 起**全程持有非递归 mutex**，
+    // 因此在锁内二次加锁/等待必然自死锁 ⇒ 正确做法是"等待前 unlock、等待后 lock 重查"。
+    // FASTLLM_PREFIX_CACHE_PIN_DEFER_MS：默认 2000ms；0 = 关闭（回到旧的立即丢弃行为）。
+    static uint64_t PinDeferMs() {
+        static const uint64_t value = [] {
+            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_PIN_DEFER_MS");
+            const long long parsed = text != nullptr ? std::atoll(text) : -1;
+            if (parsed < 0) return uint64_t(2000);
+            return uint64_t(parsed);
+        }();
+        return value;
+    }
     struct ExportState {
         std::unique_ptr<DiskPrefixCache::WriteSession> writer;
         std::unique_ptr<DiskPrefixCache::ReadSession> inherited;
@@ -167,6 +181,8 @@ class Qwen35PersistentCache {
     std::map<std::string,Json> provenanceSources;
     mutable std::mutex mutex;
     std::condition_variable changed;
+    // B4-correct：pin 等待诊断计数（只追加计数，不改既有结构/接口）
+    std::atomic<uint64_t> pinDeferWaits{0}, pinDeferTimeouts{0}, pinDeferMsTotal{0};
     // R1（2026-10-02）写路径并发化：**每个 worker 一条 FIFO**。同一 ExportState（同一请求）
     // 的检查点按地址亲和固定到同一条 lane ⇒ 同请求串行（writer/kv 累积与提交顺序不变），
     // 不同请求分布到不同 lane 并行。队列上限仍是全局 16（queuedJobs），语义不变。
@@ -1342,7 +1358,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
     const int previousDevice = FastllmCudaGetDevice();
     struct RestoreDevice { int previous; ~RestoreDevice() { FastllmCudaSetDevice(previous); } } restore{previousDevice};
     try {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::unique_lock<std::mutex> lock(mutex);   // B4-correct：等待 pin 时必须能 unlock（原 lock_guard）
         // §7.1：准入只做"身份 + 预算预约"，不等待 I/O。协调器负责预算与槽位，
         // 队列上限仍是本类的硬上限。注意：这里用"key+长度"作为协调器键，是为了
         // 暂不激活 §8 的同 key 去重（去重接线是独立计划项，不能顺带改语义）。
@@ -1467,10 +1483,37 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                     need[ref.first] += ids.size() * lease->pageBytes;
                     size_t budget = gpuBudget[ref.first];
                     if (need[ref.first] + pinnedGpuBytes[ref.first] > budget) {
+                        // B4-correct（业界 SGLang defer 语义）：暂时不够（典型:在途 D2H 拷贝尚未放钉）
+                        // ⇒ **有界等待**别人放钉，而不是当场丢弃检查点。真机 r11 铁证：首拒是
+                        // required=3MB 但 pinned=192MiB 的瞬时压力；旧实现直接丢弃且 issued 不前移
+                        // ⇒ 后续范围涨到整段上下文 ⇒ 47 次连丢。
+                        // 关键：等待期间**必须释放 lock**（Capture 全程持锁，锁内等待会自死锁= r12 挂起根因）。
+                        const uint64_t deferMs = PinDeferMs();
+                        if (deferMs > 0) {
+                            ++pinDeferWaits;
+                            const auto started = std::chrono::steady_clock::now();
+                            while (need[ref.first] + pinnedGpuBytes[ref.first] > budget) {
+                                const uint64_t elapsed = uint64_t(std::chrono::duration_cast<
+                                    std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
+                                if (elapsed >= deferMs) break;
+                                lock.unlock();                                  // 让 worker 能进入放钉路径
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                                lock.lock();
+                            }
+                            pinDeferMsTotal.fetch_add(uint64_t(std::chrono::duration_cast<
+                                std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count()),
+                                std::memory_order_relaxed);
+                        }
+                    }
+                    if (need[ref.first] + pinnedGpuBytes[ref.first] > budget) {
+                        if (PinDeferMs() > 0) ++pinDeferTimeouts;
                         ++skipped;
                         if (checkpoint) ++degraded;   // A2：gpu_pin 预算拒绝的检查点
-                        std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=gpu_pin_budget device=%d required_bytes=%zu pinned_bytes=%zu gpu_limit=%zu.\n",
-                                     length,ref.first,need[ref.first],pinnedGpuBytes[ref.first],budget);
+                        std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=gpu_pin_budget device=%d required_bytes=%zu pinned_bytes=%zu gpu_limit=%zu (defer_waits=%llu timeouts=%llu ms_total=%llu).\n",
+                                     length,ref.first,need[ref.first],pinnedGpuBytes[ref.first],budget,
+                                     (unsigned long long)pinDeferWaits.load(std::memory_order_relaxed),
+                                     (unsigned long long)pinDeferTimeouts.load(std::memory_order_relaxed),
+                                     (unsigned long long)pinDeferMsTotal.load(std::memory_order_relaxed));
                         return;
                     }
                     ref.second->Pick(ids);
