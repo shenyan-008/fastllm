@@ -21,7 +21,7 @@ REPO="$ROOT/fastllm-ssd-rewrite"
 LIB="$REPO/build-rewrite/tools/ftllm/libfastllm_tools.so"
 BASELINE="$REPO/build-rewrite/BASELINE-FROZEN.json"
 PY=/home/sy/miniconda3/envs/fastllm5/bin/python
-AB_DIR="$REPO/build-rewrite/ssd-throughput-v4/output-ab-one-session"
+AB_DIR="$REPO/build-rewrite/ssd-throughput-v4/output-ab-$TAG"   # 按 run 唯一：避免复用旧目录被预检拒绝
 AB_TAG=hitvsmiss
 
 export FASTLLM_PREFIX_CACHE_SELFCHECK=1
