@@ -5,8 +5,10 @@
 
 #include <openssl/sha.h>
 
+#include <algorithm>
 #include <iostream>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -618,6 +620,93 @@ static void resourceCountersReturnToZero() {
     coordinator->Stop();
 }
 
+// A3-5（2026-10-02）：§17.1"K 个 pinned slot 循环交错"。
+// K=4 个 pinned 槽 + 真实哈希池（2 worker）+ D2 中继同时跑，交错"慢事件 / 慢哈希"，
+// 断言：①不丢点（提交数 == 交付数）；②不误判（每条摘要/本体严格对应它自己的 ticket）；
+// ③槽位不超 K、不提前复用（未取回不得释放）；④最终槽位/在途全部归零，releases<=acquires
+// （不双重释放），peak<=K（不无界增长）。只增用例，不改既有断言。
+static void pinnedSlotAndHashInterleavingStress() {
+    const auto slotsBefore = PrefixWritePinnedSlotStatsSnapshot();
+    auto pool = CreateHashPackPool(size_t(16) << 20, 2);
+    CHECK(pool != nullptr);
+    if (!pool) return;
+    const size_t base = size_t(1) << 20;
+    std::map<uint64_t, bool> ready;
+    std::map<uint64_t, size_t> sizes;
+    std::map<uint64_t, std::string> expected;
+    auto stream = CreateD2Stream(
+        [&](uint64_t eventId) { return ready[eventId]; },
+        [&](int, const TicketId &ticket, size_t bytes) {
+            return std::string(bytes, char('a' + int(ticket.sequence % 26)));
+        },
+        size_t(48) << 20, pool.get());
+    CHECK(stream != nullptr);
+    if (!stream) { pool->Stop(); return; }
+    CHECK(stream->SlotCapacity() == kPinnedSlots);   // K=4
+    uint64_t next = 0;
+    size_t delivered = 0;
+    std::set<uint64_t> deliveredTickets;
+    const int kRounds = 5;
+    const int kPerRound = 4;
+    for (int round = 0; round < kRounds; ++round) {
+        std::vector<uint64_t> slow;
+        for (int i = 0; i < kPerRound; ++i, ++next) {
+            const size_t bytes = base + size_t((next % 3) * 4096);
+            sizes[next] = bytes;
+            expected[next] = std::string(bytes, char('a' + int(next % 26)));
+            // 每轮留一个"慢事件"：本轮不就绪，轮末才放开——考"不得越过未完成事件"。
+            ready[next] = (i != kPerRound - 1);
+            if (i == kPerRound - 1) slow.push_back(next);
+            CHECK(stream->Submit({9, next}, next, bytes));
+        }
+        for (int step = 0; step < 6; ++step) {
+            stream->PumpCopy();
+            CHECK(stream->SlotsInUse() <= kPinnedSlots);   // 不提前复用/不超限
+            for (int drain = 0; drain < 2; ++drain) {
+                TicketId ticket;
+                HashedChunk chunk;
+                if (!stream->TakeOrderedChunk(ticket, chunk, 50)) break;
+                std::string digest, payload;
+                CHECK(chunk.Take(digest, payload));
+                CHECK(deliveredTickets.insert(ticket.sequence).second);   // 不重复交付
+                CHECK(sizes.count(ticket.sequence) == 1);
+                CHECK(digest == Sha256Hex(expected[ticket.sequence]));     // 不误判
+                CHECK(payload == expected[ticket.sequence]);
+                ++delivered;
+            }
+        }
+        for (uint64_t id : slow) ready[id] = true;   // 慢事件追上
+    }
+    // 收尾：把剩下的全部取回。
+    for (int i = 0; i < 64; ++i) {
+        stream->PumpCopy();
+        TicketId ticket;
+        HashedChunk chunk;
+        if (!stream->TakeOrderedChunk(ticket, chunk, 1000)) {
+            if (stream->Pending() == 0 && stream->SlotsInUse() == 0) break;
+            continue;
+        }
+        std::string digest, payload;
+        CHECK(chunk.Take(digest, payload));
+        CHECK(deliveredTickets.insert(ticket.sequence).second);
+        CHECK(digest == Sha256Hex(expected[ticket.sequence]));
+        CHECK(payload == expected[ticket.sequence]);
+        ++delivered;
+    }
+    CHECK(delivered == next);                              // 不丢点
+    CHECK(deliveredTickets.size() == size_t(next));
+    CHECK(stream->SlotsInUse() == 0);
+    CHECK(stream->SlotPeak() <= kPinnedSlots);
+    CHECK(stream->Pending() == 0);
+    stream->Stop();
+    pool->Stop();
+    CHECK(pool->InFlight() == 0 && pool->InFlightBytes() == 0);
+    const auto slotsAfter = PrefixWritePinnedSlotStatsSnapshot();
+    CHECK(slotsAfter.peak <= uint64_t(kPinnedSlots));      // 不无界增长
+    CHECK(slotsAfter.releases <= slotsAfter.acquires);     // 不双重释放
+    CHECK(slotsAfter.acquires >= slotsBefore.acquires);
+}
+
 int main() {
     try {
         orderingRules();
@@ -632,6 +721,7 @@ int main() {
         d2StreamSharedPoolAndFailure();
         hashPoolBatch();
         resourceCountersReturnToZero();
+        pinnedSlotAndHashInterleavingStress();   // A3-5（§17.1 K 个 pinned slot 交错压力）
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;

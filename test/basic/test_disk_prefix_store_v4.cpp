@@ -6,6 +6,10 @@
 #include "utils/disk_prefix_format_v4.h"
 #include "utils/disk_prefix_write_coordinator.h"
 
+// Route B（2026-10-02）单测需要直接读 catalog 投影里的 blocks 行数/删一条父块行，
+// 以便断言“块级共享/回收”与“父块缺失 fail-closed”。测试目标本就链接 SQLite3。
+#include <sqlite3.h>
+
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -13,10 +17,14 @@
 #include <iostream>
 #include <iterator>
 #include <atomic>
+#include <chrono>
+#include <csignal>
+#include <map>
 #include <mutex>
 #include <set>
 #include <thread>
 #include <string>
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -2549,6 +2557,964 @@ static void backpressureDoubleSubtractGuard(const fs::path &root) {
     CHECK(store->LiveCheckpoints() > 0);
 }
 
+// ===========================================================================
+// Route B（2026-10-02）CPU 单测：块链式 KV 布局（S2 阶段测试）。
+//
+// 阅读 src/utils/disk_prefix_cache.cpp 后确认的语义（下游断言以此为准）：
+//   · KV 按 FASTLLM_PREFIX_CACHE_BLOCK_TOKENS（默认 256）切块；每块一条
+//     kind=kObjectBlock(=5) 的内容寻址对象；链键 = H(父键, 块内 token 数, 块内容摘要)，
+//     域串 fastllm-block-chain-v1，首块父键 = BlockGenesisKey()。
+//   · 检查点记录里的 state 对象只存标量 + chain_tip/block_count/chained_tokens/
+//     block_tokens，route-B 检查点的 root 直接指向该 state 对象（不再是随上下文增长的清单）。
+//   · catalog 的 blocks 表只是投影，可由控制日志里的块对象重建（ParseBlockRow 复算链键+内容摘要）。
+//   · 父块缺失在写入期（SplitBlocks）与读取期（ChainBlocks）各自 fail-closed，
+//     错误串均为 v4_block_parent_missing。
+// 全部走公开接口，不修改任何产品代码；若断言失败请按真实缺陷上报，不得放宽断言。
+// ===========================================================================
+
+namespace {
+
+constexpr int kRouteBBundleTokens = 128;        // 默认 256-token 块 = 每块 2 条 bundle
+constexpr size_t kRouteBBundleBytes = 4096;
+// 块对象里放一段填充，让“同一份 kv 再提交时块对象不被重写”的日志增量对比有可观基数。
+constexpr size_t kRouteBBundlePad = 2048;
+
+// 本组用例的“8 块/16 块”断言以默认块大小 256 为前提。
+void RouteBAssumeDefaultBlockTokens() {
+    unsetenv("FASTLLM_PREFIX_CACHE_BLOCK_TOKENS");
+}
+
+struct RouteBPayload {
+    DiskPrefixCache::Json::array kv;
+    std::vector<std::pair<std::string, std::string>> staged;
+    int length = 0;
+};
+
+// 造 Route B 输入：bundles 条 128-token bundle，每条一个独立数据对象（经公开管线暂存）。
+// tag 参与数据对象内容：同一 tag 的不同 bundles 数共享前缀；不同 tag 则对象互不相同。
+RouteBPayload MakeRouteBPayload(int bundles, const std::string &tag) {
+    RouteBPayload out;
+    for (int i = 0; i < bundles; ++i) {
+        const int begin = i * kRouteBBundleTokens;
+        std::string payload = tag + "#" + std::to_string(i);
+        if (payload.size() < kRouteBBundleBytes) {
+            payload.resize(kRouteBBundleBytes, char('a' + (i % 26)));
+        }
+        const std::string hash = DiskPrefixCache::Digest(payload);
+        out.staged.emplace_back(hash, payload);
+        DiskPrefixCache::Json segment = DiskPrefixCache::Json::object{
+            {"layer", 0}, {"side", 0}, {"rank", 0},
+            {"begin", double(begin)}, {"tokens", double(kRouteBBundleTokens)},
+            {"page", double(kRouteBBundleTokens)}, {"heads", 1}, {"dim", 8}, {"dtype", 1},
+            {"ranges", DiskPrefixCache::Json::array{DiskPrefixCache::Json::array{0, 1}}},
+            {"bytes", double(payload.size())}, {"offset", 0.0},
+        };
+        out.kv.push_back(DiskPrefixCache::Json::object{
+            {"bytes", double(payload.size())},
+            {"segments", DiskPrefixCache::Json::array{segment}},
+            {"chunks", DiskPrefixCache::Json::array{DiskPrefixCache::Json::object{
+                {"sha256", hash}, {"bytes", double(payload.size())}}}},
+            {"pad", std::string(kRouteBBundlePad, 'p')},
+        });
+    }
+    out.length = bundles * kRouteBBundleTokens;
+    return out;
+}
+
+// DiskPrefixCache 级 bundle：真实经 WriteSession::StoreBytes 落一个数据对象。
+DiskPrefixCache::Json MakeCacheRouteBBundle(DiskPrefixCache::WriteSession &writer,
+                                            int begin, const std::string &tag) {
+    std::string payload = tag + "#" + std::to_string(begin);
+    if (payload.size() < kRouteBBundleBytes) {
+        payload.resize(kRouteBBundleBytes, char('a' + ((begin / kRouteBBundleTokens) % 26)));
+    }
+    const auto chunks = writer.StoreBytes(payload.size(),
+        [&](size_t offset, char *out, size_t count) {
+            std::memcpy(out, payload.data() + offset, count);
+        });
+    DiskPrefixCache::Json segment = DiskPrefixCache::Json::object{
+        {"layer", 0}, {"side", 0}, {"rank", 0},
+        {"begin", double(begin)}, {"tokens", double(kRouteBBundleTokens)},
+        {"page", double(kRouteBBundleTokens)}, {"heads", 1}, {"dim", 8}, {"dtype", 1},
+        {"ranges", DiskPrefixCache::Json::array{DiskPrefixCache::Json::array{0, 1}}},
+        {"bytes", double(payload.size())}, {"offset", 0.0},
+    };
+    return DiskPrefixCache::Json::object{
+        {"bytes", double(payload.size())},
+        {"segments", DiskPrefixCache::Json::array{segment}},
+        {"chunks", chunks},
+        {"pad", std::string(kRouteBBundlePad, 'p')},
+    };
+}
+
+DiskPrefixCache::Json MakeRouteBState(const std::string &family, int length,
+                                      const std::string &prefixSeed,
+                                      const DiskPrefixCache::Json::array &kv) {
+    return DiskPrefixCache::Json::object{
+        {"kind", "prefix"},
+        {"length", double(length)},
+        {"family_identity", family},
+        {"kv_dtype", "fp8_e4m3"},
+        {"provenance", "native"},
+        {"source", DiskPrefixCache::Json::object{}},
+        {"prefix", DiskPrefixCache::Digest(prefixSeed)},
+        {"layout", DiskPrefixCache::Json::object{{"route_b_test", 1}}},
+        {"kv", kv},
+    };
+}
+
+// 测试侧独立复算链尾键：按块网格分组，逐块 H(parent, 块内 token 数, 内容摘要)。
+std::string ExpectedRouteBChainTip(const DiskPrefixCache::Json::array &kv) {
+    const uint32_t blockTokens = fastllm::prefix_v4::BlockTokens();
+    if (blockTokens == 0) return "";
+    std::vector<DiskPrefixCache::Json::array> blocks;
+    for (const auto &bundle : kv) {
+        const auto segments = bundle["segments"].array_items();
+        if (segments.empty()) return "";
+        const uint64_t begin = uint64_t(segments.front()["begin"].int_value());
+        const size_t index = size_t(begin / blockTokens);
+        if (blocks.size() <= index) blocks.resize(index + 1);
+        blocks[index].push_back(bundle);
+    }
+    std::string parent = fastllm::prefix_v4::BlockGenesisKey();
+    for (const auto &block : blocks) {
+        uint64_t tokens = 0;
+        for (const auto &bundle : block) {
+            tokens += uint64_t(bundle["segments"].array_items().front()["tokens"].int_value());
+        }
+        const std::string content =
+            DiskPrefixCache::Digest(DiskPrefixCache::Json(block).dump_compact());
+        parent = fastllm::prefix_v4::BlockChainKey(parent, tokens, content);
+    }
+    return parent;
+}
+
+// 经公开异步管线提交一个 Route B 检查点并等待持久化（true = 已落盘）。
+bool SubmitRouteBCheckpoint(DiskPrefixV4Store &store, const std::string &key,
+                            const std::string &identity, const std::string &family,
+                            DiskPrefixCache::Json state,
+                            std::vector<std::pair<std::string, std::string>> staged,
+                            uint64_t *sequence, std::string &error) {
+    error.clear();
+    if (!store.SubmitStaged(key, identity, family, std::move(state), true,
+                            std::move(staged), error)) {
+        return false;
+    }
+    return store.ReapCheckpoint(sequence, error);
+}
+
+// 取某检查点 state 对象的字节数，并回填 chain_tip / block_count。
+size_t RouteBStateObjectBytes(DiskPrefixV4Store &store, const std::string &identity,
+                              const std::string &key, std::string *chainTip, int *blockCount) {
+    std::string error;
+    std::string metadata;
+    if (!store.Descriptor(identity, key, metadata, error)) return 0;
+    std::string parseError;
+    const auto descriptor = DiskPrefixCache::Json::parse(metadata, parseError);
+    if (!parseError.empty()) return 0;
+    const std::string stateHash = descriptor["state"].string_value();
+    std::vector<std::string> objects;
+    if (!store.Load(key, identity, objects, error)) return 0;
+    size_t bytes = 0;
+    for (const auto &object : objects) {
+        if (DiskPrefixCache::Digest(object) != stateHash) continue;
+        bytes = object.size();
+        std::string stateError;
+        const auto state = DiskPrefixCache::Json::parse(object, stateError);
+        if (stateError.empty()) {
+            if (chainTip != nullptr) *chainTip = state["chain_tip"].string_value();
+            if (blockCount != nullptr) *blockCount = state["block_count"].int_value();
+        }
+    }
+    return bytes;
+}
+
+// 直接读 catalog 投影里的 blocks 行数（证明块级共享/回收）。
+size_t RouteBCountBlockRows(const fs::path &catalogPath) {
+    sqlite3 *db = nullptr;
+    if (sqlite3_open_v2(catalogPath.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+        if (db != nullptr) sqlite3_close(db);
+        return 0;
+    }
+    sqlite3_stmt *statement = nullptr;
+    size_t rows = 0;
+    if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM blocks", -1, &statement, nullptr) == SQLITE_OK &&
+        sqlite3_step(statement) == SQLITE_ROW) {
+        rows = size_t(sqlite3_column_int64(statement, 0));
+    }
+    if (statement != nullptr) sqlite3_finalize(statement);
+    sqlite3_close(db);
+    return rows;
+}
+
+// 人为删除一条块行（模拟父块缺失），仅供 fail-closed 用例。
+bool RouteBDeleteBlockRow(const fs::path &catalogPath, const std::string &chainKey) {
+    sqlite3 *db = nullptr;
+    if (sqlite3_open_v2(catalogPath.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
+        if (db != nullptr) sqlite3_close(db);
+        return false;
+    }
+    sqlite3_stmt *statement = nullptr;
+    bool ok = sqlite3_prepare_v2(db, "DELETE FROM blocks WHERE chain_key=?", -1, &statement,
+                                 nullptr) == SQLITE_OK;
+    if (ok) {
+        sqlite3_bind_text(statement, 1, chainKey.c_str(), -1, SQLITE_TRANSIENT);
+        ok = sqlite3_step(statement) == SQLITE_DONE;
+    }
+    if (statement != nullptr) sqlite3_finalize(statement);
+    sqlite3_close(db);
+    return ok;
+}
+
+}  // namespace
+
+// 用例 1：链键确定性 + 内容寻址。同一份 kv 提交两次（不同 key）：
+//   · chain_tip 相同，且等于测试侧独立复算的链尾键；
+//   · blocks 投影行数不增长（8+8 块仍只有 8 行，块级共享）；
+//   · 第二次提交的控制日志增量远小于块对象总体积（块对象一次写、永不重写）。
+static void routeBChainKeyDeterministicAndContentAddressed(const fs::path &root) {
+    RouteBAssumeDefaultBlockTokens();
+    CHECK(fastllm::prefix_v4::BlockTokens() == fastllm::prefix_v4::kDefaultBlockTokens);
+    const std::string identity = DiskPrefixCache::Digest("routeb-det-identity");
+    const std::string family = DiskPrefixCache::Digest("routeb-det-family");
+    const std::string keyA = DiskPrefixCache::Digest("routeb-det-key-a");
+    const std::string keyB = DiskPrefixCache::Digest("routeb-det-key-b");
+    const RouteBPayload payload = MakeRouteBPayload(16, "routeb-det");   // 2048 token = 8 块
+    const fs::path catalog = root / "v4" / "catalog.sqlite3";
+    const fs::path log = root / "v4" / "control.log";
+    std::string error;
+    auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(store != nullptr);
+    if (!store) { std::cerr << "routeb det open: " << error << "\n"; return; }
+
+    uint64_t sequence = 0;
+    CHECK(SubmitRouteBCheckpoint(*store, keyA, identity, family,
+                                 MakeRouteBState(family, payload.length, "routeb-det-a", payload.kv),
+                                 payload.staged, &sequence, error));
+    CHECK(sequence > 0);
+    CHECK(RouteBCountBlockRows(catalog) == 8);
+    const uint64_t logAfterFirst = uint64_t(fs::file_size(log));
+    std::string tipA;
+    int blocksA = 0;
+    CHECK(RouteBStateObjectBytes(*store, identity, keyA, &tipA, &blocksA) > 0);
+    CHECK(blocksA == 8);
+
+    CHECK(SubmitRouteBCheckpoint(*store, keyB, identity, family,
+                                 MakeRouteBState(family, payload.length, "routeb-det-b", payload.kv),
+                                 payload.staged, &sequence, error));
+    std::string tipB;
+    int blocksB = 0;
+    CHECK(RouteBStateObjectBytes(*store, identity, keyB, &tipB, &blocksB) > 0);
+    CHECK(blocksB == 8);
+    CHECK(tipA.size() == 64);
+    CHECK(tipA == tipB);                                  // 同一份 kv ⇒ 同一链尾键
+    CHECK(tipA == ExpectedRouteBChainTip(payload.kv));    // 与独立复算一致
+    CHECK(RouteBCountBlockRows(catalog) == 8);            // 行数不增长
+
+    size_t blockObjectBytes = 0;
+    std::vector<std::string> objects;
+    CHECK(store->Load(keyB, identity, objects, error));
+    for (const auto &object : objects) {
+        std::string parseError;
+        const auto json = DiskPrefixCache::Json::parse(object, parseError);
+        if (parseError.empty() && json["chain_key"].is_string()) blockObjectBytes += object.size();
+    }
+    const uint64_t growth = uint64_t(fs::file_size(log)) - logAfterFirst;
+    std::fprintf(stderr, "[routeb-det] tip=%.16s blocks=%d log_growth=%llu block_object_bytes=%zu\n",
+                 tipA.c_str(), blocksA, (unsigned long long)growth, blockObjectBytes);
+    CHECK(blockObjectBytes > 0);
+    CHECK(growth < blockObjectBytes);   // 块对象没有被重写
+}
+
+// 用例 2：state 对象 O(1)。8 块（2048 token）与 16 块（4096 token）两次提交，
+// state 对象字节数几乎相同（旧形态按 token 线性增长，长上下文会撞 8 MiB 单对象上限）。
+static void routeBStateObjectSizeIsConstant(const fs::path &root) {
+    RouteBAssumeDefaultBlockTokens();
+    const std::string identity = DiskPrefixCache::Digest("routeb-o1-identity");
+    const std::string family = DiskPrefixCache::Digest("routeb-o1-family");
+    const std::string key8 = DiskPrefixCache::Digest("routeb-o1-key-8");
+    const std::string key16 = DiskPrefixCache::Digest("routeb-o1-key-16");
+    const RouteBPayload small = MakeRouteBPayload(16, "routeb-o1");    // 8 块（共享前缀）
+    const RouteBPayload large = MakeRouteBPayload(32, "routeb-o1");    // 16 块
+    std::string error;
+    auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(store != nullptr);
+    if (!store) return;
+    uint64_t sequence = 0;
+    CHECK(SubmitRouteBCheckpoint(*store, key8, identity, family,
+                                 MakeRouteBState(family, small.length, "routeb-o1-a", small.kv),
+                                 small.staged, &sequence, error));
+    CHECK(SubmitRouteBCheckpoint(*store, key16, identity, family,
+                                 MakeRouteBState(family, large.length, "routeb-o1-b", large.kv),
+                                 large.staged, &sequence, error));
+    std::string tip8, tip16;
+    int blocks8 = 0, blocks16 = 0;
+    const size_t bytes8 = RouteBStateObjectBytes(*store, identity, key8, &tip8, &blocks8);
+    const size_t bytes16 = RouteBStateObjectBytes(*store, identity, key16, &tip16, &blocks16);
+    std::fprintf(stderr, "[routeb-o1] state_bytes 8blocks=%zu 16blocks=%zu delta=%lld\n",
+                 bytes8, bytes16, (long long)bytes16 - (long long)bytes8);
+    CHECK(blocks8 == 8);
+    CHECK(blocks16 == 16);
+    CHECK(bytes8 > 0 && bytes16 > 0);
+    CHECK(bytes8 < 4096 && bytes16 < 4096);   // 远低于 8 MiB 单对象上限
+    CHECK(bytes16 <= bytes8 + 64);            // 块数翻倍不改变单对象大小
+}
+
+// 用例 3：多块链式恢复（模拟重启）。提交 16 块后关闭并重新打开 store，
+// 按链恢复出的 kv 必须与提交时逐字节一致；length/chain_tip/block_count 正确。
+static void routeBMultiBlockChainRestoresByteExact(const fs::path &root) {
+    using Cache = DiskPrefixCache;
+    RouteBAssumeDefaultBlockTokens();
+    const std::string identity = Cache::Digest("routeb-restore-identity");
+    const std::string family = Cache::Digest("routeb-restore-family");
+    const std::string key = Cache::Digest("routeb-restore-key");
+    const int bundles = 32;   // 4096 token = 16 块
+    Cache::Json::array original;
+    {
+        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        auto writer = cache.BeginWrite(8u << 20);
+        for (int i = 0; i < bundles; ++i) {
+            original.push_back(MakeCacheRouteBBundle(writer, i * kRouteBBundleTokens, "routeb-restore"));
+        }
+        CHECK(writer.Commit(key, MakeRouteBState(family, bundles * kRouteBBundleTokens,
+                                                 "routeb-restore-prefix", original)));
+    }   // 关闭 = 模拟进程重启
+    {
+        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        auto reader = cache.BeginRead();
+        const Cache::Json restored = reader.Load(key, identity);
+        const auto restoredKv = restored["kv"].array_items();
+        CHECK(restored["length"].int_value() == bundles * kRouteBBundleTokens);
+        CHECK(restored["block_count"].int_value() == 16);
+        CHECK(restored["chained_tokens"].int_value() == bundles * kRouteBBundleTokens);
+        CHECK(restored["chain_tip"].string_value().size() == 64);
+        CHECK(restored["chain_tip"].string_value() == ExpectedRouteBChainTip(original));
+        CHECK(restoredKv.size() == original.size());
+        bool identical = restoredKv.size() == original.size();
+        for (size_t i = 0; i < restoredKv.size() && i < original.size(); ++i) {
+            if (restoredKv[i].dump_compact() != original[i].dump_compact()) identical = false;
+        }
+        std::fprintf(stderr, "[routeb-restore] block_count=%d kv_bundles=%zu byte_identical=%d\n",
+                     restored["block_count"].int_value(), restoredKv.size(), int(identical));
+        CHECK(identical);
+    }
+}
+
+// 用例 4：父块缺失 fail-closed。
+//   (a) 写入期：kv 从 token 256 开始（缺第 0 块的父链）⇒ 提交必须失败；
+//   (b) 读取期：先正常提交完整链，再人为删掉链中段的块行 ⇒ Load 必须失败并报
+//       v4_block_parent_missing，绝不返回部分/拼接错误的 kv。
+static void routeBParentBlockMissingFailsClosed(const fs::path &root) {
+    using Cache = DiskPrefixCache;
+    RouteBAssumeDefaultBlockTokens();
+    const std::string identity = Cache::Digest("routeb-parent-identity");
+    const std::string family = Cache::Digest("routeb-parent-family");
+    const RouteBPayload payload = MakeRouteBPayload(16, "routeb-parent");   // 8 块
+
+    // (a) 写入期 fail-closed
+    {
+        const std::string key = Cache::Digest("routeb-parent-suffix-key");
+        Cache::Json::array suffix;   // 跳过前 2 条 bundle（token 0..255），首块不再是 token 0
+        for (size_t i = 2; i < payload.kv.size(); ++i) suffix.push_back(payload.kv[i]);
+        std::string error;
+        auto store = DiskPrefixV4Store::Open((root / "write").string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (store) {
+            std::vector<std::pair<std::string, std::string>> staged;
+            CHECK(store->SubmitStaged(key, identity, family,
+                                      MakeRouteBState(family, payload.length, "routeb-parent-suffix", suffix),
+                                      true, std::move(staged), error));   // 异步：受理成功
+            uint64_t sequence = 0;
+            std::string reapError;
+            CHECK(!store->ReapCheckpoint(&sequence, reapError));          // 持久化必须失败
+            std::fprintf(stderr, "[routeb-parent] write-side reap_error=%s\n", reapError.c_str());
+            CHECK(reapError == "v4_block_parent_missing");
+        }
+    }
+
+    // 先提交一条完整链
+    const std::string key = Cache::Digest("routeb-parent-load-key");
+    {
+        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        auto writer = cache.BeginWrite(8u << 20);
+        Cache::Json::array kv;
+        for (int i = 0; i < 16; ++i) {
+            kv.push_back(MakeCacheRouteBBundle(writer, i * kRouteBBundleTokens, "routeb-parent"));
+        }
+        CHECK(writer.Commit(key, MakeRouteBState(family, payload.length, "routeb-parent-full", kv)));
+    }
+
+    // (b) 读取期 fail-closed：删掉链中段的块行（= 后续块的父块缺失）
+    const fs::path catalog = root / "v4" / "catalog.sqlite3";
+    std::string middle;
+    {
+        std::string error;
+        auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        std::string tip;
+        int blocks = 0;
+        CHECK(RouteBStateObjectBytes(*store, identity, key, &tip, &blocks) > 0);
+        CHECK(blocks == 8);
+        std::vector<DiskPrefixV4Store::BlockRow> rows;
+        CHECK(store->ChainBlocks(tip, uint64_t(blocks), rows, error));
+        CHECK(rows.size() == size_t(blocks));
+        middle = rows[rows.size() / 2].chainKey;
+    }   // 先关闭 store，再改投影，避免两个 SQLite 连接并发写同一 catalog
+    CHECK(!middle.empty());
+    CHECK(RouteBDeleteBlockRow(catalog, middle));
+    {
+        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        auto reader = cache.BeginRead();
+        bool threw = false;
+        std::string message;
+        try {
+            reader.Load(key, identity);
+        } catch (const std::exception &exception) {
+            threw = true;
+            message = exception.what();
+        }
+        std::fprintf(stderr, "[routeb-parent] read-side threw=%d message=%s\n", int(threw), message.c_str());
+        CHECK(threw);   // fail-closed：宁可抛错，也不返回半条链
+        CHECK(message == "v4_block_parent_missing");
+    }
+}
+
+// 用例 5：索引可重建。删掉 catalog 投影后重开 + RebuildIndex：
+// SelfCheckManifest 缺失数必须为 0，blocks 行按控制日志里的块对象复原，且仍能正常恢复。
+static void routeBRebuildIndexRestoresBlocksProjection(const fs::path &root) {
+    using Cache = DiskPrefixCache;
+    RouteBAssumeDefaultBlockTokens();
+    const std::string identity = Cache::Digest("routeb-rebuild-identity");
+    const std::string family = Cache::Digest("routeb-rebuild-family");
+    const std::string key8 = Cache::Digest("routeb-rebuild-key-8");
+    const std::string key16 = Cache::Digest("routeb-rebuild-key-16");
+    const RouteBPayload small = MakeRouteBPayload(16, "routeb-rebuild");   // 8 块
+    const RouteBPayload large = MakeRouteBPayload(32, "routeb-rebuild");   // 16 块（共享前 8 块）
+    std::string tip16;
+    {
+        std::string error;
+        auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        uint64_t sequence = 0;
+        CHECK(SubmitRouteBCheckpoint(*store, key8, identity, family,
+                                     MakeRouteBState(family, small.length, "routeb-rebuild-a", small.kv),
+                                     small.staged, &sequence, error));
+        CHECK(SubmitRouteBCheckpoint(*store, key16, identity, family,
+                                     MakeRouteBState(family, large.length, "routeb-rebuild-b", large.kv),
+                                     large.staged, &sequence, error));
+        int blocks = 0;
+        CHECK(RouteBStateObjectBytes(*store, identity, key16, &tip16, &blocks) > 0);
+        CHECK(blocks == 16);
+    }
+    const fs::path catalog = root / "v4" / "catalog.sqlite3";
+    {
+        std::error_code ignored;
+        fs::remove(catalog, ignored);
+        fs::remove(fs::path(catalog.string() + "-wal"), ignored);
+        fs::remove(fs::path(catalog.string() + "-shm"), ignored);
+    }
+    CHECK(!fs::exists(catalog));
+    {
+        std::string error;
+        auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);   // 缺投影 ⇒ 照日志重建
+        CHECK(store != nullptr);
+        if (!store) return;
+        CHECK(store->RebuildIndex(error));   // 再显式重建一次（幂等）
+        std::string details;
+        const size_t missing = store->SelfCheckManifest(details);
+        std::fprintf(stderr, "[routeb-rebuild] selfcheck_missing=%zu details=%s\n",
+                     missing, details.c_str());
+        CHECK(missing == 0);
+        CHECK(RouteBCountBlockRows(catalog) == 16);   // 8 共享 + 8 新块
+        std::vector<DiskPrefixV4Store::BlockRow> rows;
+        CHECK(store->ChainBlocks(tip16, 16, rows, error));
+        CHECK(rows.size() == 16);
+        CHECK(rows.front().index == 0 && rows.front().tokenStart == 0);
+        CHECK(rows.back().index == 15);
+        std::vector<std::string> objects;
+        CHECK(store->Load(key8, identity, objects, error));
+        CHECK(store->Load(key16, identity, objects, error));
+    }
+    {
+        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        auto reader = cache.BeginRead();
+        const Cache::Json restored = reader.Load(key16, identity);
+        CHECK(restored["kv"].array_items().size() == large.kv.size());
+        CHECK(restored["block_count"].int_value() == 16);
+    }
+}
+
+// 用例 6：Compact 保留链可达块、回收未引用块。
+// 配额刻意只装得下一个检查点：A（8 块）先提交，B（16 块、与 A 不共享）提交时把 A FIFO 淘汰；
+// 此后 A 的块不再被任何检查点引用，Compact 必须回收它们，而 B 的链仍逐块可达。
+static void routeBCompactKeepsReachableBlocksReclaimsUnreferenced(const fs::path &root) {
+    RouteBAssumeDefaultBlockTokens();
+    const std::string identity = DiskPrefixCache::Digest("routeb-compact-identity");
+    const std::string family = DiskPrefixCache::Digest("routeb-compact-family");
+    const std::string keyA = DiskPrefixCache::Digest("routeb-compact-key-a");
+    const std::string keyB = DiskPrefixCache::Digest("routeb-compact-key-b");
+    const RouteBPayload payloadA = MakeRouteBPayload(16, "routeb-compact-a");   // 8 块
+    const RouteBPayload payloadB = MakeRouteBPayload(32, "routeb-compact-b");   // 16 块（不共享）
+
+    // 先在隔离目录量出两个检查点各自的 LiveBytes（= roots.bytes = 本次新写对象字节和），
+    // 再据此选“只装得下一个”的配额：quota = S_B + S_A/4。提交按 LiveBytes+incoming 预约，
+    // 于是第二次提交必然淘汰 A，而对象表开销（216B/条）远小于 S_A/4，B 不会被自己挤掉。
+    uint64_t bytesA = 0, bytesB = 0;
+    {
+        std::string error;
+        auto sizing = DiskPrefixV4Store::Open((root / "sizing").string(), 1ull << 40, error);
+        CHECK(sizing != nullptr);
+        if (!sizing) return;
+        uint64_t sequence = 0;
+        CHECK(SubmitRouteBCheckpoint(*sizing, keyA, identity, family,
+                                     MakeRouteBState(family, payloadA.length, "routeb-compact-a", payloadA.kv),
+                                     payloadA.staged, &sequence, error));
+        bytesA = sizing->LiveBytes();
+        CHECK(SubmitRouteBCheckpoint(*sizing, keyB, identity, family,
+                                     MakeRouteBState(family, payloadB.length, "routeb-compact-b", payloadB.kv),
+                                     payloadB.staged, &sequence, error));
+        const uint64_t total = sizing->LiveBytes();
+        CHECK(total > bytesA);
+        bytesB = total - bytesA;
+    }
+    CHECK(bytesA > 0 && bytesB > 0);
+    const uint64_t quota = bytesB + bytesA / 4;
+    std::fprintf(stderr, "[routeb-compact] measured S_A=%llu S_B=%llu quota=%llu\n",
+                 (unsigned long long)bytesA, (unsigned long long)bytesB, (unsigned long long)quota);
+
+    const fs::path catalog = root / "v4" / "catalog.sqlite3";
+    const fs::path log = root / "v4" / "control.log";
+    std::string tipA, tipB;
+    {
+        std::string error;
+        auto store = DiskPrefixV4Store::Open(root.string(), quota, error);
+        CHECK(store != nullptr);
+        if (!store) { std::cerr << "routeb compact open: " << error << "\n"; return; }
+        uint64_t sequence = 0;
+        CHECK(SubmitRouteBCheckpoint(*store, keyA, identity, family,
+                                     MakeRouteBState(family, payloadA.length, "routeb-compact-a", payloadA.kv),
+                                     payloadA.staged, &sequence, error));
+        CHECK(store->LiveCheckpoints() == 1);
+        int blocksA = 0;
+        CHECK(RouteBStateObjectBytes(*store, identity, keyA, &tipA, &blocksA) > 0);
+        CHECK(blocksA == 8);
+        CHECK(tipA == ExpectedRouteBChainTip(payloadA.kv));
+        CHECK(RouteBCountBlockRows(catalog) == 8);
+
+        CHECK(SubmitRouteBCheckpoint(*store, keyB, identity, family,
+                                     MakeRouteBState(family, payloadB.length, "routeb-compact-b", payloadB.kv),
+                                     payloadB.staged, &sequence, error));
+        CHECK(store->LiveCheckpoints() == 1);   // A 已被 FIFO 淘汰
+        std::vector<std::string> objects;
+        CHECK(!store->Load(keyA, identity, objects, error));
+        CHECK(error == "v4_root_missing");
+        int blocksB = 0;
+        CHECK(RouteBStateObjectBytes(*store, identity, keyB, &tipB, &blocksB) > 0);
+        CHECK(blocksB == 16);
+        CHECK(RouteBCountBlockRows(catalog) == 24);   // A 的 8 行此刻仍在投影里
+
+        const uint64_t beforeCompact = uint64_t(fs::file_size(log));
+        CHECK(store->Compact(error));
+        const uint64_t afterCompact = uint64_t(fs::file_size(log));
+        CHECK(afterCompact < beforeCompact);          // 未引用块被回收 ⇒ 日志变小
+        std::string details;
+        CHECK(store->SelfCheckManifest(details) == 0);
+        CHECK(RouteBCountBlockRows(catalog) == 16);   // 只剩 B 的 16 块
+
+        std::vector<DiskPrefixV4Store::BlockRow> rows;
+        CHECK(store->ChainBlocks(tipB, 16, rows, error));   // B 的链仍逐块可达
+        CHECK(rows.size() == 16);
+        rows.clear();
+        CHECK(!store->ChainBlocks(tipA, 8, rows, error));   // A 的块已被回收
+        CHECK(error == "v4_block_missing");
+        CHECK(store->Load(keyB, identity, objects, error));
+    }
+    {
+        std::string error;
+        auto reopened = DiskPrefixV4Store::Open(root.string(), quota, error);
+        CHECK(reopened != nullptr);
+        if (reopened) {
+            std::vector<std::string> objects;
+            CHECK(reopened->Load(keyB, identity, objects, error));
+            CHECK(reopened->LiveCheckpoints() == 1);
+        }
+    }
+}
+
+// ===========================================================================
+// A3（2026-10-02）：方案 §17.1 要求、此前缺失的四项 CPU 故障/兼容用例。
+// 只增用例，不改任何既有断言。
+// ===========================================================================
+
+// A3-1/A3-3 辅助：十六进制解码 + 小端 u64 读取（v3 记录头是固定 208 字节布局）。
+static std::string FromHex(const std::string &hex) {
+    static const char *digits = "0123456789abcdef";
+    std::string out;
+    out.reserve(hex.size() / 2);
+    for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+        const size_t high = std::string(digits).find(hex[i]);
+        const size_t low = std::string(digits).find(hex[i + 1]);
+        if (high == std::string::npos || low == std::string::npos) return std::string();
+        out.push_back(char((high << 4) | low));
+    }
+    return out;
+}
+
+static uint64_t LittleEndianU64(const std::string &bytes, size_t offset) {
+    uint64_t value = 0;
+    for (int i = 7; i >= 0; --i) value = (value << 8) | uint8_t(bytes[offset + size_t(i)]);
+    return value;
+}
+
+// v3 HeaderCrc（disk_prefix_cache.cpp:351）同款 reflected CRC-32；记录头前 104 字节参与。
+static uint32_t LegacyRecordCrc32(const void *data, size_t size) {
+    const auto *bytes = static_cast<const uint8_t *>(data);
+    uint32_t crc = ~uint32_t(0);
+    for (size_t i = 0; i < size; ++i) {
+        crc ^= bytes[i];
+        for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1)));
+    }
+    return ~crc;
+}
+
+// A3-1：SQLite BUSY(5)/LOCKED(6) 必须**分别诊断**（方案 §17.1）。
+//
+// 产品现状实测（2026-10-02）：全仓 `grep -rn SQLITE_LOCKED src/ include/` = 0 命中；
+//   · Database ctor 只设 sqlite3_busy_timeout(10000)（disk_prefix_cache.cpp:268），
+//     把 BUSY 当作"等一会儿"，LOCKED 不单独处理；
+//   · Statement::Row 对所有非 ROW/DONE 统一抛 runtime_error("cache_sql_step")（无 rc）；
+//   · Database::Exec 抛 "cache_sql_exec:<msg> code=<rc>"（带 rc，但不分类 BUSY/LOCKED）。
+// ⇒ "忙（另一写入者持锁）"与"锁（同连接/游标冲突，code=6）"在诊断上**不可分**。
+//
+// 因此本用例是**骨架**，分两层：
+//   ① 默认（任何环境都跑）：锁竞争下必须 fail-closed —— 竞争窗口关闭后提交成功、
+//      竞争期间绝不发布半成品、结束后可完整读回；
+//   ② 严格契约（FASTLLM_TEST_REQUIRE_SQLITE_DIAG=1 时才跑，当前必然红灯）：
+//      要求错误串能区分 BUSY/LOCKED。**不为了变绿而放宽**，等产品补区分后自动变绿。
+static void sqliteBusyAndLockedAreDiagnosedSeparately(const fs::path &root) {
+    // ⑨ BUSY(5)/LOCKED(6) 分类诊断（2026-10-02 用户批准"做"）：
+    //  · 文件库无共享缓存 ⇒ LOCKED(6) 无法稳定复现；产品侧以错误明细 + `code=` 区分，本用例覆盖 BUSY(5)；
+    //  · 为不真等 10 s，临时把 busy_timeout 缩到 50 ms（env 覆盖，**默认仍 10000 ms**，用例结束恢复）；
+    //  · 契约：短暂竞争 ⇒ 提交必须 fail-closed 且带可区分诊断、绝不发布半成品；放锁后**必须能恢复**。
+    setenv("FASTLLM_PREFIX_CACHE_SQLITE_BUSY_TIMEOUT_MS", "50", 1);
+    const std::string identity = DiskPrefixCache::Digest("sqlite-diag-identity");
+    std::string error;
+    auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(store != nullptr);
+    if (!store) {
+        unsetenv("FASTLLM_PREFIX_CACHE_SQLITE_BUSY_TIMEOUT_MS");
+        return;
+    }
+    const auto object = MakeObject(std::string(4096, 'S'), 1);
+    CHECK(store->Commit("sqlite-diag-key", identity, {object}, nullptr, error));
+    // 裸连接持写锁，模拟"另一个写入者"。
+    // 注意顺序：Open 自身会碰 catalog（PRAGMA/schema），必须在持锁**之前**完成，否则会先撞 BUSY
+    // 掩盖本用例要观察的提交路径。
+    sqlite3 *blocker = nullptr;
+    const std::string catalog = (root / "v4" / "catalog.sqlite3").string();
+    const int opened = sqlite3_open(catalog.c_str(), &blocker);
+    CHECK(opened == SQLITE_OK && blocker != nullptr);
+    if (blocker != nullptr) {
+        CHECK(sqlite3_exec(blocker, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+    }
+    const auto second = MakeObject(std::string(2048, 'T'), 1);
+    std::string secondError;
+    const bool contested =
+        store->Commit("sqlite-diag-key-2", identity, {second}, nullptr, secondError);
+    std::fprintf(stderr, "[sqlite-diag] contested_commit=%d error=%s\n",
+                 int(contested), secondError.c_str());
+    // ① 竞争期间必须 fail-closed：不得假装成功。
+    CHECK(!contested);
+    // ② 必须带可区分的诊断（明细 + 错误码；BUSY = code=5）。
+    const bool diagnosedBusy = secondError.find("code=5") != std::string::npos ||
+                               secondError.find("busy") != std::string::npos ||
+                               secondError.find("locked") != std::string::npos;
+    if (!diagnosedBusy) {
+        std::cerr << "PRODUCT-GAP: SQLITE_BUSY(5) is not diagnosed with detail/code: error="
+                  << secondError << "\n";
+    }
+    CHECK(diagnosedBusy);
+    // ③ 竞争期间绝不发布半成品。
+    std::vector<std::string> half;
+    CHECK(!store->Load("sqlite-diag-key-2", identity, half, error));
+    // 放锁：临时竞争不得永久破坏 store —— 重试必须成功且可完整读回。
+    if (blocker != nullptr) {
+        sqlite3_exec(blocker, "COMMIT", nullptr, nullptr, nullptr);
+        sqlite3_close(blocker);
+    }
+    std::string retryError;
+    const bool retried = store->Commit("sqlite-diag-key-2", identity, {second}, nullptr, retryError);
+    std::fprintf(stderr, "[sqlite-diag] retry_commit=%d error=%s\n",
+                 int(retried), retryError.c_str());
+    CHECK(retried);
+    CHECK(retryError.empty());
+    std::vector<std::string> loaded;
+    CHECK(store->Load("sqlite-diag-key-2", identity, loaded, error));
+    CHECK(loaded.size() == 1 && loaded[0] == second.bytes);
+    unsetenv("FASTLLM_PREFIX_CACHE_SQLITE_BUSY_TIMEOUT_MS");
+}
+
+// A3-2：ENOSPC（磁盘满）写失败必须 fail-closed（方案 §17.1："EIO/ENOSPC 不作为
+// '坏数据可删'的证据"，且不得发布半成品、不得伪造 durable）。
+//
+// 注入方式（诚实说明）：项目内无法造出小容量文件系统（非 root、不允许 /tmp 之外挂载），
+// 故用子进程 RLIMIT_FSIZE 让"记录写到一半"的 write 返回 EFBIG——产品对 write/fdatasync
+// 失败走的是**同一条** fail-closed 分支（AppendRecordToFile → v4_control_write →
+// ftruncate 回滚到写前长度，disk_prefix_format_v4.cpp:782-798）。errno 名字不同（EFBIG vs
+// ENOSPC），回滚/不发布语义完全一致；真正的 ENOSPC 需要产品级故障注入或小分区。
+static void enospcWriteFailureFailsClosed(const fs::path &root) {
+    const std::string identity = DiskPrefixCache::Digest("enospc-identity");
+    std::string error;
+    const auto small = MakeObject(std::string(1024, 'E'), 1);
+    {
+        auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        CHECK(store->Commit("enospc-good", identity, {small}, nullptr, error));
+    }
+    const fs::path log = root / "v4" / "control.log";
+    CHECK(fs::exists(log));
+    const uint64_t beforeBytes = uint64_t(fs::file_size(log));
+    const std::string big(4u << 20, 'F');   // 单条记录远大于剩余可写额度
+
+    const pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        std::string childError;
+        auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, childError);
+        if (!store) _exit(11);
+        // 打开完成后再压限额：只影响接下来的记录写，不影响 SQLite 初始化。
+        signal(SIGXFSZ, SIG_IGN);
+        struct rlimit limit {};
+        limit.rlim_cur = rlim_t(beforeBytes + (1u << 20));
+        limit.rlim_max = limit.rlim_cur;
+        if (setrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(14);
+        const auto object = MakeObject(big, 1);
+        const bool ok = store->Commit("enospc-big", identity, {object}, nullptr, childError);
+        if (ok) _exit(12);                       // 假成功 = 伪造 durable，必须判失败
+        const bool failClosed = childError.rfind("v4_control_", 0) == 0;
+        _exit(failClosed ? 0 : 13);
+    }
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status));
+    const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    const uint64_t afterBytes = uint64_t(fs::file_size(log));
+    std::fprintf(stderr, "[enospc] child_exit=%d log_before=%llu log_after=%llu\n",
+                 code, (unsigned long long)beforeBytes, (unsigned long long)afterBytes);
+    CHECK(code == 0);                       // 失败路径必须返回明确的 v4_control_* 错误
+    if (code != 0) {
+        std::cerr << "  (11=open 12=committed-anyway 13=wrong-error 14=setrlimit)\n";
+    }
+    CHECK(afterBytes == beforeBytes);       // §17.1：报告失败 ⇒ 文件里不得多出任何字节
+    // 不得伪造 durable：重开后没有半成品根，且失败前完好的检查点仍可读。
+    {
+        auto reopened = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+        CHECK(reopened != nullptr);
+        if (reopened) {
+            std::string rebuildError;
+            CHECK(reopened->RebuildIndex(rebuildError));
+            std::vector<std::string> loaded;
+            std::string identityOut;
+            CHECK(reopened->Load("enospc-good", identity, loaded, error));
+            CHECK(loaded.size() == 1 && loaded[0] == small.bytes);
+            CHECK(!reopened->Load("enospc-big", identityOut, loaded, error));
+            CHECK(error == "v4_root_missing");
+        }
+    }
+}
+
+// A3-3：packed-log-1（v3）黄金记录读取（方案 §17.1："v3 log-1/log-2/v4 黄金记录读取；
+// 未知格式拒绝且原文件不变"）。
+//
+// 黄金字节来源：真实产品写出的 v3 legacy-read 夹具（build-rewrite/fastllm-v4store-test-*/
+// legacy-read/v3），只把**非确定性**的 4096 字节容器头替换为全零（LegacyV3Reader 不校验
+// 容器头），两个 208 字节 packed-log-1 记录头与对象正文原样冻结在下方常量里。
+// 用例做三件事：①独立核对冻结记录头的结构/CRC；②用 LegacyV3Reader 读出精确字节；
+// ③未知 FORMAT 必须拒绝且文件字节不变。
+static const char *kGoldenRecordHeader1 =
+    "464c4b56334c30310100000000000000d81300000000000000000000000000006530303163636665656261343739316362633666333736343134396563306436"
+    "64386262303330353630353731653436323538353062656536393235376631370020000000000000ea4989dd0000000000000000000000000000000000000000"
+    "01000000000000003937353231393936616534336435333333346462636563326639346634646265303262383164353161313138656462643733346434393939"
+    "35353331363837628813000000000000";
+static const char *kGoldenRecordHeader2 =
+    "464c4b56334c30310100000000000000670100000000000000000000000000003663326632393138363632623931653931386164373138333039626139656237"
+    "3836333361633732376633646639313331303163633334313436363932613236001000000000000086f9e3100000000000000000000000000000000000000000"
+    "01000000000000006133336362656535363837353837326134663262393265356339373430393863373230303438663039373362333861393532363333376563"
+    "38393637383561331701000000000000";
+// 状态对象正文（279 B），json11 紧凑输出，逐字节冻结。
+static const char *kGoldenStateBody =
+    "{\"chunks\":[{\"bytes\":5000.000000000000,\"sha256\":\"97521996ae43d53334dbcec2f94f4dbe02b81d51a118edbd734d49995531687b\"}],"
+    "\"kind\":\"prefix\",\"kv_dtype\":\"fp8_e4m3\",\"length\":2048.000000000000,"
+    "\"prefix\":\"0a7aacae9b43f934498185566d2a865ef93d4f4c4488c60d085f5b268c949825\","
+    "\"provenance\":\"native\"}";
+static const char *kGoldenFamily =
+    "c481985644ea2fc809935c4e6583aa57cc21400a80fd8ca8edb6b4a69e1de4cd";
+static const char *kGoldenKey =
+    "94eeb7bbe979dd0d2f0bb085172b76a1bc9e61789839480834a9bcb5aaf9c6ef";
+static const char *kGoldenKvHash =
+    "97521996ae43d53334dbcec2f94f4dbe02b81d51a118edbd734d49995531687b";
+static const char *kGoldenStateHash =
+    "a33cbee56875872a4f2b92e5c974098c720048f0973b38a9526337ec896785a3";
+
+static void legacyPackedLogGoldenRead(const fs::path &root) {
+    using Cache = DiskPrefixCache;
+    const std::string header1 = FromHex(kGoldenRecordHeader1);
+    const std::string header2 = FromHex(kGoldenRecordHeader2);
+    const std::string stateBody = kGoldenStateBody;
+    const std::string kvPayload(5000, 'L');
+    CHECK(header1.size() == 208);
+    CHECK(header2.size() == 208);
+    CHECK(stateBody.size() == 279);
+    if (header1.size() != 208 || header2.size() != 208 || stateBody.size() != 279) return;
+
+    // ① 独立核对冻结记录头：magic/字段/CRC/对象描述（不依赖产品解码器）。
+    CHECK(header1.compare(0, 8, "FLKV3L01") == 0);       // packed-log-1 record magic
+    CHECK(LittleEndianU64(header1, 8) == 1);             // kind = PackedRecord
+    CHECK(LittleEndianU64(header1, 16) == 5080);         // 记录载荷 = 5000 对象 + 80 保留
+    CHECK(LittleEndianU64(header1, 96) == 8192);         // physical
+    CHECK(LittleEndianU64(header1, 104) == LegacyRecordCrc32(header1.data(), 104));
+    CHECK(header1.substr(136, 64) == kGoldenKvHash);
+    CHECK(LittleEndianU64(header1, 200) == 5000);
+    CHECK(header2.compare(0, 8, "FLKV3L01") == 0);
+    CHECK(LittleEndianU64(header2, 16) == 359);
+    CHECK(LittleEndianU64(header2, 96) == 4096);
+    CHECK(LittleEndianU64(header2, 104) == LegacyRecordCrc32(header2.data(), 104));
+    CHECK(header2.substr(136, 64) == kGoldenStateHash);
+    CHECK(LittleEndianU64(header2, 200) == 279);
+    CHECK(Cache::Digest(kvPayload) == kGoldenKvHash);
+    CHECK(Cache::Digest(stateBody) == kGoldenStateHash);
+
+    // 组夹具：FORMAT + 全零容器头 + 两个冻结记录（对象正文 + 80 B 保留零）。
+    const fs::path v3 = root / "v3";
+    fs::create_directories(v3 / "containers");
+    { std::ofstream format(v3 / "FORMAT"); format << "fastllm-prefix-v3 packed-log-1\n"; }
+    const std::string container =
+        std::string(4096, '\0') + header1 + kvPayload + std::string(80, '\0') +
+        std::string(8192 - 208 - 5080, '\0') +
+        header2 + stateBody + std::string(80, '\0') +
+        std::string(4096 - 208 - 359, '\0');
+    {
+        std::ofstream data(v3 / "containers" / "container-000000000000.data", std::ios::binary);
+        data.write(container.data(), std::streamsize(container.size()));
+    }
+    sqlite3 *db = nullptr;
+    CHECK(sqlite3_open((v3 / "catalog.sqlite3").string().c_str(), &db) == SQLITE_OK);
+    if (db == nullptr) return;
+    const int created = sqlite3_exec(db,
+        "CREATE TABLE checkpoints(identity TEXT,key TEXT,family TEXT,kind TEXT,length INTEGER,"
+        "dtype TEXT,provenance TEXT,created INTEGER,bytes INTEGER,state TEXT,"
+        "control_bytes INTEGER,prefix TEXT);"
+        "CREATE TABLE objects(hash TEXT,container INTEGER,offset INTEGER,"
+        "payload_offset INTEGER,bytes INTEGER,physical INTEGER);",
+        nullptr, nullptr, nullptr);
+    CHECK(created == SQLITE_OK);
+    const std::string checkpointSql =
+        std::string("INSERT INTO checkpoints VALUES('id','") + kGoldenKey + "','" + kGoldenFamily +
+        "','prefix',2048,'fp8_e4m3','native',1,279,'[{\"bytes\":279,\"sha256\":\"" +
+        kGoldenStateHash + "\"}]',0,'p');"
+        "INSERT INTO objects VALUES('" + kGoldenKvHash + "',0,4096,208,5000,8192);"
+        "INSERT INTO objects VALUES('" + kGoldenStateHash + "',0,12288,208,279,4096);";
+    CHECK(sqlite3_exec(db, checkpointSql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(db);
+
+    const auto snapshot = [&]() {
+        std::map<std::string, std::string> out;
+        out["FORMAT"] = Cache::Digest(ReadAll(v3 / "FORMAT"));
+        out["container"] = Cache::Digest(ReadAll(v3 / "containers" / "container-000000000000.data"));
+        out["catalog"] = Cache::Digest(ReadAll(v3 / "catalog.sqlite3"));
+        return out;
+    };
+    const auto before = snapshot();
+
+    // ② 黄金读取：LegacyV3Reader 必须读出精确冻结字节。
+    std::string error;
+    auto reader = fastllm::LegacyV3Reader::Open(v3.string(), kGoldenFamily, error);
+    CHECK(reader != nullptr);
+    if (reader) {
+        CHECK(reader->CheckpointCount() == 1);
+        std::string descriptor;
+        std::map<std::string, std::string> objects;
+        CHECK(reader->ReadCheckpoint(kGoldenKey, descriptor, objects, error));
+        CHECK(descriptor == stateBody);
+        CHECK(objects.size() == 1);
+        if (objects.size() == 1) {
+            CHECK(objects.begin()->first == kGoldenKvHash);
+            CHECK(objects.begin()->second == kvPayload);
+        }
+        // 只读：读取不得改动旧目录任何文件字节。
+        CHECK(before == snapshot());
+    }
+
+    // ③ 未知 FORMAT 必须拒绝且原文件不变。
+    {
+        const fs::path unknown = root / "unknown-format";
+        fs::create_directories(unknown);
+        { std::ofstream format(unknown / "FORMAT"); format << "fastllm-prefix-v3 packed-log-9\n"; }
+        { std::ofstream catalog(unknown / "catalog.sqlite3"); catalog << "not-a-catalog"; }
+        const std::string formatBefore = ReadAll(unknown / "FORMAT");
+        std::string unknownError;
+        auto rejected = fastllm::LegacyV3Reader::Open(unknown.string(), kGoldenFamily, unknownError);
+        CHECK(rejected == nullptr);
+        CHECK(unknownError == "legacy_root_format_unsupported");
+        CHECK(ReadAll(unknown / "FORMAT") == formatBefore);
+    }
+}
+
+// A3-4：方案 §17.1"Capture 调用栈没有持模型锁等后台"。
+//
+// 本文件是纯 CPU store 测试，够不到模型侧互斥量（glm5_next.cpp CaptureTargetRuntimeCheckpoint），
+// 因此用**store 侧可观测**的等价断言，并把局限写清楚：
+//   · v4 的受理路径（SubmitStaged，正是 WriteSession::Commit / 模型 Capture 的落点）必须
+//     "只交出状态就返回"：调用期间/之后不得触发任何"等后台"的收尾
+//     （reap_wait_count 不增），且返回时后台确实还在跑（inflight>0 或 prep_jobs>0）；
+//   · 只有显式 ReapCheckpoint 才把在途字节归零；随后读回必须成功。
+// 局限：这证明的是"store 受理不阻塞后台"，**不能**证明模型侧没有持锁等待——那需要
+// 模型侧静态审查或集成测试，超出本用例可观测范围。
+static void captureCallStackDoesNotWaitOnBackground(const fs::path &root) {
+    RouteBAssumeDefaultBlockTokens();
+    const std::string identity = DiskPrefixCache::Digest("capture-identity");
+    const std::string family = DiskPrefixCache::Digest("capture-family");
+    const std::string key = DiskPrefixCache::Digest("capture-key");
+    const RouteBPayload payload = MakeRouteBPayload(16, "capture-payload");   // 8 块
+    std::string error;
+    auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(store != nullptr);
+    if (!store) return;
+
+    const auto counter = [&](const char *field) -> long long {
+        std::string parseError;
+        const auto profile = DiskPrefixCache::Json::parse(store->Profile(false), parseError);
+        CHECK(parseError.empty());
+        return static_cast<long long>(profile[field].number_value());
+    };
+    const long long reapBefore = counter("reap_wait_count");
+    const bool accepted = store->SubmitStaged(
+        key, identity, family,
+        MakeRouteBState(family, payload.length, "capture-prefix", payload.kv), true,
+        std::vector<std::pair<std::string, std::string>>(payload.staged), error);
+    CHECK(accepted);
+    if (!accepted) { std::cerr << "capture submit: " << error << "\n"; return; }
+    // 受理调用本身不得等后台（不触发 reap 收尾）。
+    const long long reapAfter = counter("reap_wait_count");
+    // 受理返回时后台仍在跑：要么还有在途字节，要么备菜已经开始。
+    const bool backgroundStillRunning = counter("inflight_bytes") > 0 || counter("prep_jobs") > 0;
+    CHECK(reapAfter == reapBefore);
+    CHECK(backgroundStillRunning);
+    // 显式收尾后才归零，并且数据可读回（不丢点、不伪造）。
+    uint64_t sequence = 0;
+    CHECK(store->ReapCheckpoint(&sequence, error));
+    CHECK(sequence > 0);
+    CHECK(counter("inflight_bytes") == 0);
+    std::vector<std::string> objects;
+    CHECK(store->Load(key, identity, objects, error));
+    CHECK(!objects.empty());
+    std::fprintf(stderr, "[capture] reap_wait_delta=%lld background_running=%d objects=%zu\n",
+                 reapAfter - reapBefore, int(backgroundStillRunning), objects.size());
+}
+
 int main() {
     // 子进程模式（由 twoProcessesShareRoot 经 /proc/self/exe 再次执行本二进制触发）：
     // 打开环境变量指定的同一 root 并提交 3 笔；父进程负责全部断言。
@@ -2621,6 +3587,14 @@ int main() {
         std::cout << (failures ? "FAILED p0guards\n" : "PASS p0guards\n");
         return failures ? 1 : 0;
     }
+    if (std::getenv("FASTLLM_TEST_ONLY_A3")) {   // A3 四连：BUSY/LOCKED 骨架 / ENOSPC / 黄金读 / Capture 不等后台
+        sqliteBusyAndLockedAreDiagnosedSeparately(tmp / "a3-sqlite-diag");
+        enospcWriteFailureFailsClosed(tmp / "a3-enospc");
+        legacyPackedLogGoldenRead(tmp / "a3-golden-log1");
+        captureCallStackDoesNotWaitOnBackground(tmp / "a3-capture");
+        std::cout << (failures ? "FAILED a3\n" : "PASS a3\n");
+        return failures ? 1 : 0;
+    }
     std::cout << "v4 store test root: " << tmp << "\n";
     try {
         writeReadRecover(tmp / "basic");
@@ -2662,6 +3636,18 @@ int main() {
         publishedImpliesRestorable(tmp / "p0-published");
         pruneFinishesWithoutRead(tmp / "p0-prune");
         backpressureDoubleSubtractGuard(tmp / "p0-backpressure");
+        // Route B（2026-10-02）块链式 KV 布局 CPU 单测（S2 阶段）
+        routeBChainKeyDeterministicAndContentAddressed(tmp / "routeb-chain-determinism");
+        routeBStateObjectSizeIsConstant(tmp / "routeb-state-o1");
+        routeBMultiBlockChainRestoresByteExact(tmp / "routeb-multiblock-restore");
+        routeBParentBlockMissingFailsClosed(tmp / "routeb-parent-missing");
+        routeBRebuildIndexRestoresBlocksProjection(tmp / "routeb-rebuild-blocks");
+        routeBCompactKeepsReachableBlocksReclaimsUnreferenced(tmp / "routeb-compact-blocks");
+        // A3（2026-10-02）：§17.1 要求的四项 CPU 故障/兼容用例（只增）
+        sqliteBusyAndLockedAreDiagnosedSeparately(tmp / "a3-sqlite-diag");
+        enospcWriteFailureFailsClosed(tmp / "a3-enospc");
+        legacyPackedLogGoldenRead(tmp / "a3-golden-log1");
+        captureCallStackDoesNotWaitOnBackground(tmp / "a3-capture");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;
