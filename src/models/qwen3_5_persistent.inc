@@ -91,13 +91,16 @@ class Qwen35PersistentCache {
     static constexpr size_t BufferBytes = size_t(8) << 20;
     // S1-5 修复（2026-10-02）：D2 流暂存预算（字节）。原为硬编码 64 MiB
     // （kSlotBytes×kPinnedSlots×2）；长上下文单个检查点的分块字节远超该窗口，而提交阶段不
-    // PumpCopy ⇒ 预算一满就被拒（真机 r1–r7 每轮 2–8 次 reason=ssd_d2_submit）。默认放大到
-    // 256 MiB，可用 FASTLLM_PREFIX_CACHE_D2_STAGING_MB 覆盖；上限仍受内存约束。
+    // PumpCopy ⇒ 预算一满就被拒（真机 r1–r7 每轮 2–8 次 reason=ssd_d2_submit）。
+    // 默认值：2026-10-02 用户批准改默认值 —— 256 MiB → **1024 MiB**；可用
+    // FASTLLM_PREFIX_CACHE_D2_STAGING_MB 覆盖；上限仍受内存约束。
+    // R1 注意：本预算是**每个写 lane 各一份**（每个 D2Stream 一个），W 个 lane 的账面上限
+    // 是 W×该值；它是"拒绝而不是排队"的窗口，不是预分配内存，实际占用 ≈ 在途分块字节。
     static size_t D2StagingBudgetBytes() {
         static const size_t value = [] {
             const char *text = std::getenv("FASTLLM_PREFIX_CACHE_D2_STAGING_MB");
             const long long parsed = text != nullptr ? std::atoll(text) : 0;
-            return parsed > 0 ? (size_t)parsed << 20 : (size_t(256) << 20);
+            return parsed > 0 ? (size_t)parsed << 20 : (size_t(1024) << 20);
         }();
         return value;
     }
@@ -150,6 +153,8 @@ class Qwen35PersistentCache {
         int length = 0;
         size_t stateBytes = 0;
         std::shared_ptr<std::vector<float>> image;
+        // R1/A2：入队时刻。end_to_end_ms = 作业完成墙钟 − 本时刻（含排队 + 服务）。
+        Clock::time_point enqueuedAt;
     };
     Qwen3_5Model *model;
     std::string directory, baseFamily, encoderIdentity, configuredIdentity, draftIdentity, policy, startupManifest;
@@ -162,37 +167,24 @@ class Qwen35PersistentCache {
     std::map<std::string,Json> provenanceSources;
     mutable std::mutex mutex;
     std::condition_variable changed;
-    std::deque<Job> queue;
-    std::thread worker;
-    bool stopping = false, working = false;
+    // R1（2026-10-02）写路径并发化：**每个 worker 一条 FIFO**。同一 ExportState（同一请求）
+    // 的检查点按地址亲和固定到同一条 lane ⇒ 同请求串行（writer/kv 累积与提交顺序不变），
+    // 不同请求分布到不同 lane 并行。队列上限仍是全局 16（queuedJobs），语义不变。
+    std::vector<std::deque<Job>> laneQueues;
+    std::vector<std::thread> workers;
+    int writeWorkerCount = 1;
+    size_t queuedJobs = 0;          // 原 queue.size()：全局排队作业数（mutex 保护）
+    int activeWorkers = 0;          // 原 working：正在 Export 的 worker 数（mutex 保护）
+    size_t nextLane = 0;            // 无 state 的作业（图片）用的轮转 lane（mutex 保护）
+    bool stopping = false;
     size_t queuedStateBytes = 0;
     int checkpointJobs = 0;
     uint64_t captureTicketId = 0;
     // §13 第 2 条：关闭准入后不再接收新检查点，但在途作业照常排空。
     std::atomic<bool> admissionClosed{false};
-    // §3：profile 用"单调快照差分"而非清零，避免并行任务互相清掉计数。
-    DiskPrefixCache::Json lastProfileSnapshot;
-    // §14：v4 控制日志的写入/同步分段计时（单调累计，按检查点做差）。
-    fastllm::prefix_v4::JournalStats lastJournalStats;
     // P3 模型 adapter：请求线程只做"身份描述 + 去重 + 预算预约"，不等待 I/O。
     // 目前先建立实例；把准入判断切到 TryAdmit 的接线按计划下一步进行。
     std::unique_ptr<fastllm::prefix_write::Coordinator> coordinator;
-    // §6.1/§22.4.4 甲：全局共享的固定哈希池（4 worker，不按 rank/namespace 复制）。
-    // v4 模式下对象摘要在这里并行算，提交路径不再串行重算。
-    std::unique_ptr<fastllm::prefix_write::HashPackPool> hashPool;
-    // §④ 宽版：D2-stream（K 个 pinned 槽位 + 事件就绪门 + 哈希池）。
-    // 目的：把 KV 的 D2H 与哈希流水化——一次提交多块，拷贝与哈希重叠，而不是
-    // "拷一块→同步→等哈希→再拷下一块"。共享 hashPool（若有），否则自带一个池。
-    std::unique_ptr<fastllm::prefix_write::D2Stream> d2Stream;
-    // K 个 pinned 槽位的宿主内存（一块连续分配，按 kSlotBytes 切分；0 表示未分配）。
-    void *d2SlotMemory = nullptr;
-    size_t d2SlotBytes = 0;
-    // §④ 诊断（累计，按检查点做差）：提交/泵/取回耗时与取回次数。
-    double d2SubmitMs = 0, d2PumpMs = 0, d2TakeMs = 0;
-    uint64_t d2TakeCount = 0;
-    uint64_t d2Requests = 0;                           // D2-stream 用的请求号（worker 线程独占）
-    // S4：流水线**内部**峰值（在 Export 末尾采样只能看到"已排空"的 0，必须随流水推进取 max）
-    uint64_t d2PendingMax = 0, d2SlotsMax = 0, poolInflightMax = 0;
     // §④ 每个待拷贝分块的上下文（按 ticket.sequence 索引，保证交付顺序与提交顺序一致）。
     struct D2Chunk {
         int rank = 0;
@@ -202,21 +194,76 @@ class Qwen35PersistentCache {
         Json segments;
         std::vector<std::shared_ptr<Pages>> leases;
     };
-    std::map<int, std::vector<void *>> d2RankEvents;   // rank -> 生产者事件（就绪门）
-    std::vector<D2Chunk> d2Chunks;                     // ticket.sequence -> 分块上下文
-    std::map<int, void *> d2CopyStreams;               // rank -> 该 rank 的拷贝 stream
-    // §④ 真机 CopyIntoSlot：把该 ticket 的 D2H 拷进 slot、归还页、返回待哈希字节。
-    std::string D2CopyIntoSlot(int slot, const fastllm::prefix_write::TicketId &ticket, size_t bytes);
-    // §17.3 可持续口径定位：把"拷进池/提交"与"等池结果"分开计时（累计，按检查点做差）。
-    // 分处计时：0=KV(store) 1=linear 2=spec，避免"等池"被合并成一笔无法归因。
-    double storeSubmitMs[3] = {0,0,0}, storeTakeMs[3] = {0,0,0};
-    double lastStoreSubmitMs[3] = {0,0,0}, lastStoreTakeMs[3] = {0,0,0};
+    // R1（2026-10-02）写路径并发化：**每个写 worker 独占一套** D2/哈希流水线与统计。
+    //
+    // 为什么必须"每 lane 一套"，而不是 N 个 worker 共用一个 D2Stream / HashPackPool：
+    //   · HashPackPool::TakeOrderedChunk/Batch 与 D2Stream::TakeOrderedChunk 都是
+    //     **单消费者 + 全局提交序**语义——取回的是"全局提交序的队首"，不校验票据归属。
+    //     两个 worker 共用一个池时，A 会取到 B 提交的分块，Export 里的
+    //     `ssd_d2_order`（ticket.requestId/sequence 必须与本 lane 一致）立刻失败。
+    //   · PinnedSlotPool 的槽号只是内存里的下标；两个 D2Stream 共用同一块 pinned 内存
+    //     （d2SlotMemory）会让两个并发拷贝写进同一块缓冲。
+    //   因此并发单元 = lane，每个 lane 拥有：独立哈希池（pooled 模式）、独立 D2Stream
+    //   （因而独立 pinned 槽池；inline 模式下由 D2Stream 自带池）、独立 pinned 内存、
+    //   独立 D2/哈希 scratch 与计时。
+    // **不变量**：store 的写者仍然只有"唯一备菜线程 + 唯一 actor"（disk_prefix_cache.cpp），
+    // 本改动只并行 D2H 拷贝 / 哈希 / 编码 / 组批，绝不增加 store writer。
+    // 下列字段只被本 lane 的 worker 线程读写，故无需加锁。
+    struct WriteLane {
+        std::unique_ptr<fastllm::prefix_write::HashPackPool> hashPool;   // 仅 pooled 模式非空
+        std::unique_ptr<fastllm::prefix_write::D2Stream> d2Stream;
+        void *d2SlotMemory = nullptr;      // 本 lane 的 kPinnedSlots×BufferBytes pinned 内存
+        size_t d2SlotBytes = 0;
+        // §④ 诊断（累计，按检查点做差）：提交/泵/取回耗时与取回次数。
+        double d2SubmitMs = 0, d2PumpMs = 0, d2TakeMs = 0;
+        double lastD2TakeMs = 0;           // A2：D2 取回增量的基线
+        uint64_t d2TakeCount = 0;
+        uint64_t d2Requests = 0;           // D2-stream 用的请求号（本 lane 独占）
+        // S4：流水线**内部**峰值（末尾采样只会看到 0，必须随流水推进取 max）
+        uint64_t d2PendingMax = 0, d2SlotsMax = 0, poolInflightMax = 0;
+        std::map<int, std::vector<void *>> d2RankEvents;   // rank -> 生产者事件（就绪门）
+        std::vector<D2Chunk> d2Chunks;                     // ticket.sequence -> 分块上下文
+        std::map<int, void *> d2CopyStreams;               // rank -> 该 rank 的拷贝 stream
+        // §17.3：0=KV(store) 1=linear 2=spec，把"拷进池/提交"与"等池结果"分开计时。
+        double storeSubmitMs[3] = {0,0,0}, storeTakeMs[3] = {0,0,0};
+        double lastStoreSubmitMs[3] = {0,0,0}, lastStoreTakeMs[3] = {0,0,0};
+        // A2（2026-10-02）：本 lane 的检查点统计（各字段定义见 export-profile 打印处注释）。
+        //   hashCpuSumMs           花在哈希流水线上的墙钟总和（D2 泵 + linear/spec 提交与取回），
+        //                          并行时会大于墙钟，用于判断"哈希是不是瓶颈"。
+        //   hashCriticalWallMs     其中真正让 worker 阻塞等结果的墙钟（TakeOrdered*），关键路径。
+        //   captureBackgroundWaitMs worker 等"后台流水线"（D2H/哈希）产出结果的墙钟
+        //                          （D2 取回未命中的等待 + linear/spec 取回等待）。
+        //   serviceMs / endToEndMs 单检查点服务墙钟 / 入队→完成端到端墙钟。
+        double hashCpuSumMs = 0, hashCriticalWallMs = 0;
+        double captureBackgroundWaitMs = 0;
+        double serviceMs = 0, endToEndMs = 0;
+        uint64_t jobsDone = 0;
+        // §3/§14（R1 起 per-lane）：profile 差分基线。原本是类级成员（单 worker 独占），
+        // 多 lane 并发读写同一基线会产生数据竞争与错误增量，故移到 lane 内独占。
+        DiskPrefixCache::Json lastProfileSnapshot;
+        fastllm::prefix_v4::JournalStats lastJournalStats;
+    };
+    std::vector<std::unique_ptr<WriteLane>> writeLanes;
+    // §④ 真机 CopyIntoSlot：把该 lane 的 ticket D2H 拷进 slot、归还页、返回待哈希字节。
+    std::string D2CopyIntoSlot(size_t lane, int slot,
+                               const fastllm::prefix_write::TicketId &ticket, size_t bytes);
     std::map<int, size_t> pinnedGpuBytes;
     std::map<int, size_t> gpuBudget;
     double prefillMsPerToken = 0, nativeReadMsPerToken = 0, convertedReadMsPerToken = 0;
     bool nativeCalibrationAttempted = false, convertedCalibrationAttempted = false;
     uint64_t storageDevice = 0;
     std::atomic<uint64_t> writes{0}, reads{0}, committed{0}, restored{0}, skipped{0};
+    // A2（2026-10-02）写路径计数（只加观测量，不改任何行为）：
+    //   expectedCheckpoints = "期望的检查点数"：**由 native capture 事件推导** —— 模型决定要写、
+    //       且成功入队（job.snapshot != nullptr）的检查点数。不含被准入/预算/队列拒掉的（那些进 degraded）。
+    //   admittedCheckpoints = 成功拿到协调器票（TryAdmit Accepted）的检查点数。
+    //   terminalCheckpoints = 调用过 coordinator->Complete 的检查点数（成功/失败/取消都算），
+    //       关停时 admitted − terminal 就是"仍未归还的票"，应与 credit_balance 同向为 0。
+    //   degraded            = 准入失败/预算不足/队列满/gpu_pin 拒绝/Export 异常而被丢弃的检查点数。
+    // captureCpuNs = 请求线程在 Capture() 里同步花的 CPU 墙钟（身份+准入+选页+记录事件+入队）；
+    //                捕获后的 D2H/哈希在后台 worker 上，不计入。
+    std::atomic<uint64_t> expectedCheckpoints{0}, admittedCheckpoints{0}, terminalCheckpoints{0},
+        degraded{0}, captureCpuNs{0}, pageLeaseReleases{0};
 
     static void Check(bool ok, const char *message) { DiskPrefixCache::Require(ok, message); }
     // §A/B 对照开关（运行时可切，同一二进制）：
@@ -233,9 +280,40 @@ class Qwen35PersistentCache {
         return 4;
     }
     static bool PooledHashEnabled() { return RequestedHashWorkers() > 0; }
+    // R1（2026-10-02）写路径并发化：模型侧写 worker 数。业界依据（只读调研）：
+    // vLLM `DualQueueThreadPool(n_write_threads=16)`、LMCache `_DEFAULT_THREAD_COUNT=4`、
+    // vLLM simple_kv_offload 的独立 store/load 线程。默认 4（兼顾吞吐与内存/线程开销），
+    // 上限 16；`FASTLLM_PREFIX_CACHE_WRITE_WORKERS` 覆盖；`FASTLLM_PREFIX_CACHE_WRITE_MODE=serial`
+    // 回退到旧的单线程行为（A/B 对照）。
+    // **不变量**：store 的写者仍只有"唯一备菜线程 + 唯一 actor"，本开关只并行模型侧的
+    // D2H/哈希/打包/组批，绝不增加 store writer。
+    static int RequestedWriteWorkers() {
+        const char *mode = std::getenv("FASTLLM_PREFIX_CACHE_WRITE_MODE");
+        if (mode != nullptr && std::strcmp(mode, "serial") == 0) return 1;
+        const char *text = std::getenv("FASTLLM_PREFIX_CACHE_WRITE_WORKERS");
+        const int parsed = text != nullptr ? std::atoi(text) : 0;
+        if (parsed <= 0) return 4;
+        return parsed > 16 ? 16 : parsed;
+    }
+    // R1：作业 → lane 的确定性亲和。同一 ExportState 地址永远映射到同一 lane ⇒ **同请求串行**
+    // （writer/v4Chunks/state.kv 的累积与提交顺序不变）；不同地址经 64 位混合后分布到各 lane
+    // ⇒ **不同请求并行**。地址在对象释放后被复用也只是落到同一条 lane，仍然安全。
+    // 不按 ResponseContext 亲和：R4 会在同一请求内重建 ExportState（新 writer/new kv），
+    // 两个 ExportState 各自独立，分布到不同 lane 也不会互相破坏。
+    static size_t LaneForState(const ExportState *state, int lanes) {
+        if (lanes <= 1 || state == nullptr) return 0;
+        uint64_t x = uint64_t(reinterpret_cast<uintptr_t>(state));
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33;
+        return size_t(x % uint64_t(lanes));
+    }
     // ④：批量哈希的池预算（可用环境变量收紧/放宽）。
     // 2026-09-30 实验改动：默认 192 → 512 MiB —— KV(D2-stream) 与 linear/spec 现在**共用**
     // 同一个池，三者最坏同时在途约 64 + 121 + 121 MiB，192 MiB 会被拒收（SubmitBatch 返回 false）。
+    // R1：池改为**每 lane 一份**（见 WriteLane），因此该预算是"每个 lane"的：单 lane 内 D2 与
+    // linear/spec 是先后使用（D2 取回完才做 linear/spec），最坏同时只需容纳其中一段；默认值保持
+    // 512 MiB 不变（父代理要求其余默认参数一律不动），但 W 个 lane 的账面上限是 W×512 MiB。
     static size_t HashPoolBytes() {
         const char *value = std::getenv("FASTLLM_PREFIX_CACHE_HASH_POOL_MB");
         const long mb = value ? std::atol(value) : 512;
@@ -246,9 +324,12 @@ class Qwen35PersistentCache {
     // 同时最多保持 kStoreInflight 个分块在池里，内存有界。
     DiskPrefixCache::Json::array StoreHashed(DiskPrefixCache::WriteSession &writer, size_t bytes,
                                              const std::function<void(size_t,char*,size_t)> &read,
-                                             int site = 0) {
+                                             int site, fastllm::prefix_write::HashPackPool *pool,
+                                             double (&storeSubmitMs)[3], double (&storeTakeMs)[3]) {
         // §A/B：inline 模式完全走原路径（不经过线程池），用于对照。
-        if (!hashPool || !PooledHashEnabled()) return writer.StoreBytes(bytes, read);
+        // R1：池改为**按 lane 传入**（每个写 worker 一套独立池），否则两个 worker 会在同一
+        // 个"单消费者定序交付"的池上互相取走对方的分块（TakeOrdered* 取的是全局队首）。
+        if (pool == nullptr || !PooledHashEnabled()) return writer.StoreBytes(bytes, read);
         const int index = (site >= 0 && site < 3) ? site : 0;
         const size_t chunk = DiskPrefixCache::ChunkBytes;
         const size_t total = (bytes + chunk - 1) / chunk;
@@ -274,14 +355,14 @@ class Qwen35PersistentCache {
                     payloads.push_back(std::move(payload));
                 }
                 first += count;
-                Check(hashPool->SubmitBatch({uint64_t(slice + 1), uint64_t(total)},
+                Check(pool->SubmitBatch({uint64_t(slice + 1), uint64_t(total)},
                                             std::move(payloads)), "ssd_hash_batch_submit");
             }
             const auto takeStart = std::chrono::steady_clock::now();
             for (size_t slice = 0; slice < slices; ++slice) {
                 fastllm::prefix_write::TicketId batchTicket;
                 std::vector<fastllm::prefix_write::HashedChunk> batch;
-                Check(hashPool->TakeOrderedBatch(batchTicket, batch, 600000), "ssd_hash_batch_take");
+                Check(pool->TakeOrderedBatch(batchTicket, batch, 600000), "ssd_hash_batch_take");
                 for (auto &item : batch) {
                     Check(item.Valid(), "ssd_hash_batch_invalid");
                     const auto entry = writer.StoreVerified(std::move(item));
@@ -300,14 +381,14 @@ class Qwen35PersistentCache {
             while (submitted < total && submitted - taken < inflight) {
                 std::string payload(std::min(chunk, bytes - submitted * chunk), '\0');
                 read(submitted * chunk, payload.data(), payload.size());
-                Check(hashPool->Submit({uint64_t(submitted + 1), uint64_t(total)}, std::move(payload)),
+                Check(pool->Submit({uint64_t(submitted + 1), uint64_t(total)}, std::move(payload)),
                       "ssd_hash_pool_submit");
                 ++submitted;
             }
             const auto takeStart = std::chrono::steady_clock::now();
             fastllm::prefix_write::TicketId ticket;
             fastllm::prefix_write::HashedChunk hashed;
-            Check(hashPool->TakeOrderedChunk(ticket, hashed, 600000), "ssd_hash_pool_take");
+            Check(pool->TakeOrderedChunk(ticket, hashed, 600000), "ssd_hash_pool_take");
             const auto takeEnd = std::chrono::steady_clock::now();
             Check(hashed.Valid(), "ssd_hash_pool_invalid");
             const auto entry = writer.StoreVerified(std::move(hashed));
@@ -582,7 +663,7 @@ class Qwen35PersistentCache {
         for (auto &budget : gpuBudget) budget.second = GpuPinLimitBytes(budget.second);
     }
     bool Ensure() {
-        if (worker.joinable()) return true;
+        if (!workers.empty()) return true;
         try {
             Check(Dtype(model->kvCacheDataType) != "unsupported","ssd_unsupported_kv_encoding");
             family = baseFamily;
@@ -665,37 +746,55 @@ class Qwen35PersistentCache {
             }
             // host 预算是持久化总保留额度，与队列计数同源（方案 §7.3）。
             coordinator = fastllm::prefix_write::CreateCoordinator(HostLimit());
-            // §6.1/§22.4.4 甲：v4 模式启用全局共享哈希池（固定 4 worker）。
-            // staging 预算 = inflight(4) × 8MiB 分块 + 余量，保证 StoreHashed 的
-            // Submit 不会因预算失败；总量仍受 HostLimit 账本约束。
-            if (useV4) {
-                const int workers = RequestedHashWorkers();
-                if (workers > 0) {
-                    // ④：整段批量哈希需要一次容纳整个区段（linear/spec/state 最大约 121MiB）
-                    hashPool = fastllm::prefix_write::CreateHashPackPool(HashPoolBytes(), workers);
-                    Check(hashPool != nullptr, "ssd_hash_pool");
+            // R1（2026-10-02）写路径并发化：N 个写 worker，每个 lane 一套 D2/哈希流水线。
+            // 启动顺序：先把 N 条 lane 的池/流全部建好、再起线程 —— 这样 Wait()/Stop() 在
+            // 任何时刻都不会看到"半个 lane"（stream 空指针或线程空转）。
+            writeWorkerCount = RequestedWriteWorkers();
+            laneQueues.assign(size_t(writeWorkerCount), std::deque<Job>());
+            writeLanes.clear();
+            writeLanes.resize(size_t(writeWorkerCount));
+            for (int laneIndex = 0; laneIndex < writeWorkerCount; ++laneIndex) {
+                auto lane = std::make_unique<WriteLane>();
+                if (useV4) {
+                    // §6.1/§22.4.4 甲：固定哈希池。R1 起**按 lane**独立建池（默认 inline 模式
+                    // 下 RequestedHashWorkers()==0 ⇒ 不建池，StoreHashed 走内联；D2Stream 自带池）。
+                    // 独立建池是必须的：池的 TakeOrdered* 是单消费者全局序，共用会串块。
+                    const int workers = RequestedHashWorkers();
+                    if (workers > 0) {
+                        lane->hashPool = fastllm::prefix_write::CreateHashPackPool(HashPoolBytes(), workers);
+                        Check(lane->hashPool != nullptr, "ssd_hash_pool");
+                    }
+                    // §④ 宽版：D2-stream。校验函数按"生产者事件是否完成"做非阻塞门；
+                    // 槽位数与槽大小由协调器常量决定（kPinnedSlots × kSlotBytes = 4 × 8MiB，不改）。
+                    // lane 的 pinned 内存在该 worker 入口分配（见 Work(lane)），此处只建流。
+                    // 传入本 lane 自己的池作为 sharedPool（为空时流自带一个池）。
+                    lane->d2Stream = fastllm::prefix_write::CreateD2Stream(
+                        [this, laneIndex](uint64_t eventId) {
+                            // eventId 用 rank 编号：该 rank 的生产者事件全部完成才允许拷贝。
+                            auto &events = writeLanes[size_t(laneIndex)]->d2RankEvents;
+                            auto found = events.find(int(eventId));
+                            if (found == events.end()) return false;
+                            for (void *event : found->second) {
+                                if (FastllmCudaEventQuery(event) != 1) return false;
+                            }
+                            return true;
+                        },
+                        [this, laneIndex](int slot, const fastllm::prefix_write::TicketId &ticket,
+                                          size_t bytes) {
+                            return D2CopyIntoSlot(size_t(laneIndex), slot, ticket, bytes);
+                        },
+                        D2StagingBudgetBytes(),   // 2026-10-02 用户批准：默认 1024 MiB（原 256），可 env 覆盖
+                        lane->hashPool.get());
+                    Check(lane->d2Stream != nullptr, "ssd_d2_stream");
                 }
-                // §④ 宽版：D2-stream。校验函数按"生产者事件是否完成"做非阻塞门；
-                // 槽位数与槽大小由协调器常量决定（kPinnedSlots × kSlotBytes = 4 × 8MiB）。
-                // 槽内存在 worker 线程入口分配（见 Work()），此处只建流。
-                d2Stream = fastllm::prefix_write::CreateD2Stream(
-                    [this](uint64_t eventId) {
-                        // eventId 用 rank 编号：该 rank 的生产者事件全部完成才允许拷贝。
-                        auto found = d2RankEvents.find(int(eventId));
-                        if (found == d2RankEvents.end()) return false;
-                        for (void *event : found->second) {
-                            if (FastllmCudaEventQuery(event) != 1) return false;
-                        }
-                        return true;
-                    },
-                    [this](int slot, const fastllm::prefix_write::TicketId &ticket, size_t bytes) {
-                        return D2CopyIntoSlot(slot, ticket, bytes);
-                    },
-                    D2StagingBudgetBytes(),   // S1-5：默认 256 MiB（原硬编码 64 MiB），可 env 覆盖
-                    hashPool.get());
-                Check(d2Stream != nullptr, "ssd_d2_stream");
+                writeLanes[size_t(laneIndex)] = std::move(lane);
             }
-            worker = std::thread([this] { Work(); });
+            for (int laneIndex = 0; laneIndex < writeWorkerCount; ++laneIndex)
+                workers.emplace_back([this, laneIndex] { Work(size_t(laneIndex)); });
+            printf("[Prefix SSD] write workers = %d (env FASTLLM_PREFIX_CACHE_WRITE_WORKERS, "
+                   "serial=%s).\n", writeWorkerCount,
+                   writeWorkerCount == 1 ? "yes" : "no");
+            fflush(stdout);
             return true;
         } catch (const std::exception &e) {
             std::fprintf(stderr,"[Prefix SSD] unavailable: %s.\n", e.what());
@@ -910,8 +1009,8 @@ class Qwen35PersistentCache {
         cache.valid = true;
     }
 
-    void Work();
-    void Export(Job &job, void *buffer, void *stream);
+    void Work(size_t lane);
+    void Export(Job &job, void *buffer, size_t lane);
     bool Import(ResponseContext *ctx, const DiskPrefixCache::Checkpoint &candidate);
 public:
     const std::string &EncoderIdentity() const { return encoderIdentity; }
@@ -995,10 +1094,25 @@ public:
     void Stop() {
         { std::lock_guard<std::mutex> lock(mutex); exports.clear(); stopping = true; }
         changed.notify_all();
-        if (worker.joinable()) worker.join();
-        // worker 已退出 → 不再有人向池提交；先停流（共享池时流不拥有池），再停池。
-        if (d2Stream) d2Stream->Stop();
-        if (hashPool) hashPool->Stop();
+        // R1：停止要覆盖**全部** worker（每个 lane 一条线程）。每条线程只在自己 lane 的
+        // FIFO 清空后退出；因为 lane 数 == 线程数，所有 lane 的作业都会被处理完。
+        for (auto &thread : workers) if (thread.joinable()) thread.join();
+        workers.clear();
+        // worker 已退出 → 不再有人向池提交；先停流（共享本 lane 池时流不拥有池），再停池。
+        for (auto &lane : writeLanes) {
+            if (lane && lane->d2Stream) lane->d2Stream->Stop();
+            if (lane && lane->hashPool) lane->hashPool->Stop();
+        }
+        // A2 关停口径：admitted=已发票数、terminal=已归还票数、credit_balance=仍未归还的信用字节。
+        // 正常排空后 admitted==terminal 且 credit_balance==0；不相等的差额即"泄漏或未完成"的证据。
+        std::fprintf(stderr,"[Prefix SSD] write-shutdown: admitted=%llu terminal=%llu "
+                     "credit_balance=%llu degraded=%llu expected_checkpoints=%llu workers=%d.\n",
+                     (unsigned long long)admittedCheckpoints.load(),
+                     (unsigned long long)terminalCheckpoints.load(),
+                     (unsigned long long)(coordinator ? coordinator->HostCreditsInUse() : 0),
+                     (unsigned long long)degraded.load(),
+                     (unsigned long long)expectedCheckpoints.load(), writeWorkerCount);
+        fflush(stderr);
         SaveCost();
     }
     void CloseAdmission() { admissionClosed = true; }
@@ -1012,21 +1126,32 @@ public:
             uint64_t pinned = 0;
             for (const auto &entry : pinnedGpuBytes) if (entry.second > 0) pinned += (uint64_t)entry.second;
             const uint64_t credits = coordinator ? coordinator->HostCreditsInUse() : 0;
-            // §④ 宽版：D2-stream 的待拷贝/在途槽位也必须归零，否则退出时可能丢在途拷贝。
-            const bool d2Idle = !d2Stream ||
-                (d2Stream->Pending() == 0 && d2Stream->SlotsInUse() == 0);
+            // §④ 宽版：**每个 lane** 的 D2-stream 待拷贝/在途槽位都必须归零，否则退出时可能丢在途拷贝。
+            bool d2Idle = true;
+            for (auto &lane : writeLanes) {
+                if (lane && lane->d2Stream &&
+                    (lane->d2Stream->Pending() != 0 || lane->d2Stream->SlotsInUse() != 0)) {
+                    d2Idle = false;
+                    break;
+                }
+            }
             // S1-3 修复（2026-10-02，对标审计 P0-B）：drain 必须覆盖 store 的"已受理未落盘"。
-            // 旧条件只看模型层队列/信用/钉住/D2，而 worker 把活交给 store 之后就把 working 置 false，
-            // 于是 Wait 可能在 store 备菜 FIFO 仍有未 durable 检查点时报告"排空成功" ⇒ 关停静默丢数据。
-            // 注意 InFlightBytes() 内部会做一次非阻塞收尾（PruneFinishedHead），不会把已完成作业算在途。
+            // 旧条件只看模型层队列/信用/钉住/D2，而 worker 把活交给 store 之后就把自己在途计数
+            // 清了，于是 Wait 可能在 store 备菜 FIFO 仍有未 durable 检查点时报告"排空成功" ⇒ 关停
+            // 静默丢数据。注意 InFlightBytes() 内部会做一次非阻塞收尾（PruneFinishedHead），
+            // 不会把已完成作业算在途。
             const uint64_t storeInflight = store ? store->InFlightBytes() : 0;
-            if (queue.empty() && !working && credits == 0 && pinned == 0 && d2Idle && storeInflight == 0) {
+            if (queuedJobs == 0 && activeWorkers == 0 && credits == 0 && pinned == 0 && d2Idle &&
+                storeInflight == 0) {
                 lock.unlock(); SaveCost(); return true;
             }
             if (changed.wait_until(lock,deadline) == std::cv_status::timeout) {
-                std::fprintf(stderr,"[Prefix SSD] drain timeout: queued=%zu working=%d host_credits=%llu pinned_gpu_bytes=%llu store_inflight_bytes=%llu.\n",
-                             queue.size(),(int)working,(unsigned long long)credits,(unsigned long long)pinned,
-                             (unsigned long long)storeInflight);
+                std::fprintf(stderr,"[Prefix SSD] drain timeout: queued=%zu working=%d host_credits=%llu pinned_gpu_bytes=%llu store_inflight_bytes=%llu lanes=%d admitted=%llu terminal=%llu degraded=%llu.\n",
+                             queuedJobs,(int)activeWorkers,(unsigned long long)credits,(unsigned long long)pinned,
+                             (unsigned long long)storeInflight, writeWorkerCount,
+                             (unsigned long long)admittedCheckpoints.load(),
+                             (unsigned long long)terminalCheckpoints.load(),
+                             (unsigned long long)degraded.load());
                 lock.unlock(); SaveCost(); return false;
             }
         }
@@ -1070,16 +1195,20 @@ public:
         // P3 修复 B：把 store 在途字节也计入主机预算（只记账，不改其它行为）。
         const uint64_t storeInflight = store ? store->InFlightBytes() : 0;
         const bool overBudget = (uint64_t)(count*sizeof(float)) + (uint64_t)queuedStateBytes + storeInflight > (uint64_t)HostLimit();
-        if (stopping || queue.size() >= 16 || overBudget) {
+        if (stopping || queuedJobs >= 16 || overBudget) {
             ++skipped;
-            const char *reason = stopping ? "stopping" : queue.size() >= 16 ? "queue_limit" : "host_budget";
+            const char *reason = stopping ? "stopping" : queuedJobs >= 16 ? "queue_limit" : "host_budget";
             std::fprintf(stderr,"[Prefix SSD] write_skipped: kind=encoder reason=%s queued_jobs=%zu queue_limit=16 state_bytes=%zu queued_state_bytes=%zu store_inflight_bytes=%llu host_limit=%zu.\n",
-                         reason,queue.size(),count*sizeof(float),queuedStateBytes,(unsigned long long)storeInflight,HostLimit());
+                         reason,queuedJobs,count*sizeof(float),queuedStateBytes,(unsigned long long)storeInflight,HostLimit());
             return;
         }
         Job job; job.key = DiskPrefixCache::Digest(encoderIdentity+key);
         job.image = std::make_shared<std::vector<float>>(data,data+count); job.stateBytes = count*sizeof(float);
-        queuedStateBytes += job.stateBytes; queue.push_back(std::move(job)); changed.notify_one();
+        job.enqueuedAt = Clock::now();
+        // 图片作业没有 ExportState（不走请求亲和），按轮转分发到各 lane。
+        const size_t lane = writeWorkerCount > 0 ? (nextLane++ % size_t(writeWorkerCount)) : 0;
+        queuedStateBytes += job.stateBytes; ++queuedJobs;
+        laneQueues[lane].push_back(std::move(job)); changed.notify_all();
     }
     void Restored(ResponseContext *ctx) {
         if (ctx->cacheLen <= 0) return;
@@ -1127,6 +1256,17 @@ public:
 
 void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         const std::shared_ptr<Qwen35LinearPrefixSnapshot> &snapshot) {
+    // A2：capture_cpu_ms = 请求线程在 Capture() 里同步花掉的墙钟（身份+准入+选页+记录事件+
+    // 入队）；RAII 保证所有 return 分支都被计入。捕获之后的 D2H/哈希在后台 worker 上，不计入。
+    const auto captureStart = Clock::now();
+    struct CaptureCpuTimer {
+        std::atomic<uint64_t> *target;
+        Clock::time_point start;
+        ~CaptureCpuTimer() {
+            target->fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                Clock::now() - start).count()), std::memory_order_relaxed);
+        }
+    } captureTimer{&captureCpuNs, captureStart};
     if (!ctx || !ctx->CanUsePagedPrefixCache() || !Qwen35LinearPrefixCacheEnabled()) return;
     const int length = snapshot->cachedLen, chunk = model->GetChunkedPrefillSize();
     if (length > ctx->inputTokens || chunk <= 0 || length % fastllm::GetPageLen()) return;
@@ -1214,24 +1354,27 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         // 泄漏 1 个 slot + 一份 stateBytes 额度；kPinnedSlots=4 被占满后，此后每次 TryAdmit 恒返
         // CapacityUnavailable ⇒ 整个会话再也写不进任何检查点，只能重启服务。
         // 真机铁证：random-seg-r3 关闭时 host_credits=485408768 = 4 × 121352192（正是那 4 笔泄漏）。
-        // 守卫语义：只要走到函数出口而本笔没被 queue 接管，就 Complete(Cancelled) 归还票。
+        // 守卫语义：只要走到函数出口而本笔没被 lane 队列接管，就 Complete(Cancelled) 归还票。
         struct TicketGuard {
             fastllm::prefix_write::Coordinator *coordinator = nullptr;
             Job *job = nullptr;
+            std::atomic<uint64_t> *terminal = nullptr;   // A2：归还票时同步累计 terminal
             bool handedOff = false;
             ~TicketGuard() {
                 if (!handedOff && job != nullptr && job->admitted && coordinator != nullptr) {
                     coordinator->Complete(job->ticket, fastllm::prefix_write::Terminal::Cancelled);
                     job->admitted = false;
+                    if (terminal != nullptr) ++(*terminal);
                 }
             }
-        } ticketGuard{coordinator.get(), &job};
+        } ticketGuard{coordinator.get(), &job, &terminalCheckpoints};
         if (checkpoint && coordinator && !admissionClosed.load()) {
             const fastllm::prefix_write::TicketId ticket{++captureTicketId, (uint64_t)length};
             admission = coordinator->TryAdmit(ticket, job.key + ":" + std::to_string(length),
                                               std::max<size_t>(job.stateBytes, 1), admittedTicket);
             if (admission == fastllm::prefix_write::Admission::Accepted) {
                 job.ticket = admittedTicket; job.admitted = true;
+                ++admittedCheckpoints;   // A2：本检查点拿到了协调器票
             }
         }
         const bool closed = admissionClosed.load();
@@ -1251,7 +1394,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         const bool budgetPressure =
             hostBudgetExceeded ||
             admission == fastllm::prefix_write::Admission::CapacityUnavailable;
-        if (budgetPressure && !closed && !stopping && queue.size() < 16 && store) {
+        if (budgetPressure && !closed && !stopping && queuedJobs < 16 && store) {
             std::string cancelError;
             cancelledOldest = store->CancelOldestPending(&cancelledOldestBytes, cancelError);
             if (cancelledOldest) {
@@ -1266,6 +1409,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                                                       std::max<size_t>(job.stateBytes, 1), admittedTicket);
                     if (admission == fastllm::prefix_write::Admission::Accepted) {
                         job.ticket = admittedTicket; job.admitted = true;
+                        ++admittedCheckpoints;   // A2：取消牺牲者后重试准入成功
                     }
                 }
             }
@@ -1281,18 +1425,19 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                                    : (hostBudgetExceeded ? "host_budget_no_victim"
                                                          : "admission_capacity_unavailable"))
                 : nullptr;
-        if (closed || stopping || queue.size() >= 16 || hostBudgetExceeded ||
+        if (closed || stopping || queuedJobs >= 16 || hostBudgetExceeded ||
             admission != fastllm::prefix_write::Admission::Accepted) {
             // 被拒的票由函数出口的 ticketGuard 统一归还（R3 修复），此处不再单独释放，避免重复归还。
             ++skipped;
-            const char *reason = closed ? "admission_closed" : stopping ? "stopping" : queue.size() >= 16 ? "queue_limit" :
+            if (checkpoint) ++degraded;   // A2：被准入/预算/队列拒掉的检查点
+            const char *reason = closed ? "admission_closed" : stopping ? "stopping" : queuedJobs >= 16 ? "queue_limit" :
                 budgetReason != nullptr ? budgetReason :
                 admission == fastllm::prefix_write::Admission::Joined ? "dedup_joined" :
                 admission == fastllm::prefix_write::Admission::AlreadyDurable ? "already_durable" :
                 admission == fastllm::prefix_write::Admission::Stopping ? "stopping" :
                 admission == fastllm::prefix_write::Admission::Conflict ? "key_conflict" : "host_budget";
             std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=%s queued_jobs=%zu queue_limit=16 checkpoint_jobs=%d checkpoint_limit=%d state_bytes=%zu queued_state_bytes=%zu store_inflight_bytes=%llu host_limit=%zu.\n",
-                         length,reason,queue.size(),checkpointJobs,CheckpointJobsLimit(),job.stateBytes,queuedStateBytes,(unsigned long long)storeInflight,HostLimit());
+                         length,reason,queuedJobs,checkpointJobs,CheckpointJobsLimit(),job.stateBytes,queuedStateBytes,(unsigned long long)storeInflight,HostLimit());
             return;
         }
         for (int layer = 0; layer < model->block_cnt; ++layer) {
@@ -1323,6 +1468,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                     size_t budget = gpuBudget[ref.first];
                     if (need[ref.first] + pinnedGpuBytes[ref.first] > budget) {
                         ++skipped;
+                        if (checkpoint) ++degraded;   // A2：gpu_pin 预算拒绝的检查点
                         std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=gpu_pin_budget device=%d required_bytes=%zu pinned_bytes=%zu gpu_limit=%zu.\n",
                                      length,ref.first,need[ref.first],pinnedGpuBytes[ref.first],budget);
                         return;
@@ -1352,18 +1498,28 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         for (auto n : need) pinnedGpuBytes[n.first] += n.second;
         state->issued = length;
         queuedStateBytes += job.stateBytes; checkpointJobs += checkpoint;
-        printf("[PrefixCache] enqueue: tokens=%d checkpoint=%s issued=%d queued=%zu snap_mb=%.2f.\n",
-               length, checkpoint ? "yes" : "no", state->issued, queue.size() + 1,
+        if (checkpoint) ++expectedCheckpoints;   // A2：native capture 事件（决定要写且成功入队）
+        const size_t laneIndex = LaneForState(job.state.get(), writeWorkerCount);
+        job.enqueuedAt = Clock::now();
+        printf("[PrefixCache] enqueue: tokens=%d checkpoint=%s issued=%d queued=%zu lane=%zu snap_mb=%.2f.\n",
+               length, checkpoint ? "yes" : "no", state->issued, queuedJobs + 1, laneIndex,
                job.stateBytes / 1048576.0); fflush(stdout);
-        ticketGuard.handedOff = true;   // 本笔已交给 queue，票的生命周期转交 worker（:1687 完成）
-        queue.push_back(std::move(job)); changed.notify_one();
+        ticketGuard.handedOff = true;   // 本笔已交给 lane 队列，票的生命周期转交 worker（Work 完成）
+        ++queuedJobs;
+        laneQueues[laneIndex].push_back(std::move(job));
+        changed.notify_all();
     } catch (const std::exception &e) {
-        ++skipped; std::fprintf(stderr,"[Prefix SSD] capture skipped: %s.\n",e.what());
+        ++skipped;
+        if (job.snapshot) ++degraded;   // A2：Capture 同步段异常而丢弃的检查点
+        std::fprintf(stderr,"[Prefix SSD] capture skipped: %s.\n",e.what());
     }
     FastllmCudaSetDevice(previousDevice);
 }
 
-void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
+void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
+    // R1：本函数只被本 lane 的 worker 线程调用；WriteLane 的所有字段因此无需加锁。
+    WriteLane &lane = *writeLanes[laneIndex];
+    (void)buffer;   // 旧签名遗留的 pinned 缓冲仅在 Work() 做非空校验，D2 走 lane.d2SlotMemory
     if (job.image) {
         auto writer = imageStore->BeginWrite(job.stateBytes + (1<<20));
         auto chunks = writer.StoreBytes(job.stateBytes,[&](size_t offset,char *out,size_t count) {
@@ -1377,6 +1533,8 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
     if (state.failed) return;
     // [export-profile] 写盘 5 段计时：定位单线程 worker 的 CPU 热点
     double exD2h=0, exStore=0, exLinear=0, exSpec=0, exCommit=0;
+    // A2：本检查点在 D2 取回上"没取到、要再等一轮"的墙钟（capture_background_wait_ms 的 D2 部分）。
+    double exD2Wait=0;
     // §④ 前置定位：把 linear/spec 各自拆成"打包"与"算摘要+暂存"
     double exLinearPack=0, exLinearStore=0, exSpecPack=0, exSpecStore=0;
     // §407ms（2026-10-01）：spec 打包与 linear 段并行后，被"藏起来"的那部分墙钟时间。
@@ -1400,19 +1558,19 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
     // §④ 宽版：KV 分块走 D2-stream —— 先把所有分块提交进流水线（真正拷贝在"事件就绪且有空槽"
     // 时由 PumpCopy 推进），再按提交顺序取回摘要。这样 D2H 与哈希重叠，而不再是
     // "拷一块 → 同步 → 等哈希 → 再拷下一块"。
-    d2Chunks.clear();
-    d2RankEvents.clear();
-    d2CopyStreams.clear();
-    const uint64_t d2RequestId = ++d2Requests;
+    lane.d2Chunks.clear();
+    lane.d2RankEvents.clear();
+    lane.d2CopyStreams.clear();
+    const uint64_t d2RequestId = ++lane.d2Requests;
     uint64_t d2Submitted = 0;
     try {
         for (auto &rank : ranks) {
             FastllmCudaSetDevice(rank.first);
             void *copyStream = FastllmCudaStreamCreate();
-            d2CopyStreams[rank.first] = copyStream;
+            lane.d2CopyStreams[rank.first] = copyStream;
             std::vector<void *> events;
             for (auto &lease : rank.second) events.push_back(lease->ready);
-            d2RankEvents[rank.first] = std::move(events);
+            lane.d2RankEvents[rank.first] = std::move(events);
             auto &first = *rank.second.front();
             // Stable token ranges independent of the producer's GPU page size and
             // TP rank width. A large GPU page may span several durable bundles.
@@ -1444,7 +1602,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                 chunk.bytes = bytes;
                 chunk.segments = segments;
                 const uint64_t sequence = d2Submitted++;
-                d2Chunks.push_back(std::move(chunk));
+                lane.d2Chunks.push_back(std::move(chunk));
                 const auto submitStart = exNow();
                 // 修复 `ssd_d2_submit`（2026-10-02，见 evidence/machine-accept-20261001/FIX-PLAN-long-context.md）：
                 // D2 暂存预算是"拒绝而不是排队"的有意契约（协调器侧有契约测试断言超预算必须返回 false），
@@ -1453,79 +1611,81 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                 // "本作业分块和 + 残留 > 64 MiB"时必然被拒（真机 r1–r5 每轮 2–3 次、占 1–2%）。
                 // 现在：被拒就先推进流水线（PumpCopy 完成 D2H+哈希并释放暂存）再重试本块；
                 // 只有在完全无法推进（事件不完成、Pending 归零）时才真失败。契约层语义不变。
-                bool d2SubmittedOk = d2Stream->Submit({d2RequestId, sequence}, uint64_t(rank.first), bytes);
+                bool d2SubmittedOk = lane.d2Stream->Submit({d2RequestId, sequence}, uint64_t(rank.first), bytes);
                 for (int retry = 0; !d2SubmittedOk && retry < 4096; ++retry) {
-                    d2Stream->PumpCopy();
-                    d2SubmittedOk = d2Stream->Submit({d2RequestId, sequence}, uint64_t(rank.first), bytes);
+                    lane.d2Stream->PumpCopy();
+                    d2SubmittedOk = lane.d2Stream->Submit({d2RequestId, sequence}, uint64_t(rank.first), bytes);
                     if (d2SubmittedOk) break;
-                    if (d2Stream->Pending() == 0) break;   // 无法推进：立刻失败，不空转
+                    if (lane.d2Stream->Pending() == 0) break;   // 无法推进：立刻失败，不空转
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 }
                 Check(d2SubmittedOk, "ssd_d2_submit");
-                d2SubmitMs += exMs(submitStart, exNow());
+                lane.d2SubmitMs += exMs(submitStart, exNow());
             }
         }
         // 取回：严格按提交顺序；失败必须当场报错（不再靠 600s 超时才发现）。
         for (uint64_t sequence = 0; sequence < d2Submitted; ++sequence) {
             for (;;) {
                 const auto pumpStart = exNow();
-                d2Stream->PumpCopy();
+                lane.d2Stream->PumpCopy();
                 exD2h += exMs(pumpStart, exNow());
-                d2PumpMs += exMs(pumpStart, exNow());
+                lane.d2PumpMs += exMs(pumpStart, exNow());
                 // S4：随流水推进取峰值（末尾采样只会看到 0）
                 {
-                    const uint64_t pending = d2Stream->Pending();
-                    const uint64_t slots = uint64_t(d2Stream->SlotsInUse());
-                    const uint64_t inflight = hashPool ? hashPool->InFlightBytes() : 0;
-                    if (pending > d2PendingMax) d2PendingMax = pending;
-                    if (slots > d2SlotsMax) d2SlotsMax = slots;
-                    if (inflight > poolInflightMax) poolInflightMax = inflight;
+                    const uint64_t pending = lane.d2Stream->Pending();
+                    const uint64_t slots = uint64_t(lane.d2Stream->SlotsInUse());
+                    const uint64_t inflight = lane.hashPool ? lane.hashPool->InFlightBytes() : 0;
+                    if (pending > lane.d2PendingMax) lane.d2PendingMax = pending;
+                    if (slots > lane.d2SlotsMax) lane.d2SlotsMax = slots;
+                    if (inflight > lane.poolInflightMax) lane.poolInflightMax = inflight;
                 }
                 prefix_write::TicketId ticket;
                 prefix_write::HashedChunk hashed;
                 const auto takeStart = exNow();
-                const bool taken = d2Stream->TakeOrderedChunk(ticket, hashed, 5);
+                const bool taken = lane.d2Stream->TakeOrderedChunk(ticket, hashed, 5);
                 const double takeMs = exMs(takeStart, exNow());
-                d2TakeMs += takeMs;
+                lane.d2TakeMs += takeMs;
                 if (taken) {
                     Check(ticket.requestId == d2RequestId && ticket.sequence == sequence, "ssd_d2_order");
                     const auto storeStart = exNow();
                     auto chunks = writer.StoreVerified(std::move(hashed));
                     exStore += exMs(storeStart, exNow()) + takeMs;
-                    ++d2TakeCount;
-                    const D2Chunk &chunk = d2Chunks[size_t(sequence)];
+                    ++lane.d2TakeCount;
+                    const D2Chunk &chunk = lane.d2Chunks[size_t(sequence)];
                     state.kv.emplace_back(Json::object{{"bytes",(double)chunk.bytes},
                                                       {"segments",chunk.segments},{"chunks",chunks}});
                     break;
                 }
-                Check(!d2Stream->Failed({d2RequestId, sequence}), "ssd_d2_copy_failed");
+                // A2：本轮没取到（后台 D2H/哈希还没产出）⇒ 计入"后台等待"；再看失败出口。
+                exD2Wait += takeMs;
+                Check(!lane.d2Stream->Failed({d2RequestId, sequence}), "ssd_d2_copy_failed");
             }
         }
     } catch (...) {
         // 失败路径：把在途拷贝排空（丢弃结果），再销毁本轮的拷贝流，避免悬垂上下文。
         for (int guard = 0; guard < 4096; ++guard) {
-            d2Stream->PumpCopy();
-            if (d2Stream->Pending() == 0 && d2Stream->SlotsInUse() == 0) break;
+            lane.d2Stream->PumpCopy();
+            if (lane.d2Stream->Pending() == 0 && lane.d2Stream->SlotsInUse() == 0) break;
             prefix_write::TicketId ticket;
             prefix_write::HashedChunk hashed;
-            if (!d2Stream->TakeOrderedChunk(ticket, hashed, 5)) {
-                if (d2Stream->Pending() == 0 && d2Stream->SlotsInUse() == 0) break;
+            if (!lane.d2Stream->TakeOrderedChunk(ticket, hashed, 5)) {
+                if (lane.d2Stream->Pending() == 0 && lane.d2Stream->SlotsInUse() == 0) break;
             }
         }
-        for (auto &entry : d2CopyStreams) {
+        for (auto &entry : lane.d2CopyStreams) {
             FastllmCudaSetDevice(entry.first);
             FastllmCudaStreamDestroy(entry.second);
         }
-        d2CopyStreams.clear();
-        d2RankEvents.clear();
+        lane.d2CopyStreams.clear();
+        lane.d2RankEvents.clear();
         throw;
     }
-    for (auto &entry : d2CopyStreams) {
+    for (auto &entry : lane.d2CopyStreams) {
         FastllmCudaSetDevice(entry.first);
         FastllmCudaStreamDestroy(entry.second);
     }
-    d2CopyStreams.clear();
-    d2RankEvents.clear();
+    lane.d2CopyStreams.clear();
+    lane.d2RankEvents.clear();
     if (job.snapshot) {
         const auto linearStart = exNow();
         Json::array linear;
@@ -1577,7 +1737,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
         const auto linearStoreStart = exNow();
         auto linearChunks = StoreHashed(writer, linearBytes,[&](size_t offset,char *out,size_t count) {
             memcpy(out,packed.data()+offset,count);
-        }, 1);
+        }, 1, lane.hashPool.get(), lane.storeSubmitMs, lane.storeTakeMs);
         exLinearStore += exMs(linearStoreStart, exNow());
         std::vector<char>().swap(packed);
         const double linearSegmentMs = exMs(linearStart, exNow());
@@ -1594,7 +1754,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
             speculativeChunks = StoreHashed(writer, speculativeBytes,
                 [&](size_t offset,char *out,size_t count) {
                     memcpy(out,speculativePacked.data()+offset,count);
-                }, 2);
+                }, 2, lane.hashPool.get(), lane.storeSubmitMs, lane.storeTakeMs);
         }
         exSpecStore += exMs(specStoreStart, exNow());
         // exSpec 仍表示 spec 自己的工作量（打包 + 进池取回），不含被并行遮住的 linear 段墙钟。
@@ -1617,43 +1777,110 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                published ? "commit-submitted" : "already_present",job.length,job.key.c_str());
         double hashSubmitMs = 0, hashWaitMs = 0, hashWaitLinear = 0, hashWaitSpec = 0;
         for (int i = 0; i < 3; ++i) {
-            const double submit = storeSubmitMs[i] - lastStoreSubmitMs[i];
-            const double wait = storeTakeMs[i] - lastStoreTakeMs[i];
-            lastStoreSubmitMs[i] = storeSubmitMs[i]; lastStoreTakeMs[i] = storeTakeMs[i];
+            const double submit = lane.storeSubmitMs[i] - lane.lastStoreSubmitMs[i];
+            const double wait = lane.storeTakeMs[i] - lane.lastStoreTakeMs[i];
+            lane.lastStoreSubmitMs[i] = lane.storeSubmitMs[i];
+            lane.lastStoreTakeMs[i] = lane.storeTakeMs[i];
             hashSubmitMs += submit; hashWaitMs += wait;
             if (i == 1) hashWaitLinear = wait;
             if (i == 2) hashWaitSpec = wait;
         }
         const double hashWaitStore = hashWaitMs - hashWaitLinear - hashWaitSpec;
-        printf("[Prefix SSD] export-profile: tokens=%d d2h_ms=%.1f store_ms=%.1f linear_ms=%.1f spec_ms=%.1f commit_ms=%.1f total_ms=%.1f setup_ms=%.1f linear_pack_ms=%.1f linear_store_ms=%.1f spec_pack_ms=%.1f spec_store_ms=%.1f hash_submit_ms=%.1f hash_wait_ms=%.1f hash_wait_store_ms=%.1f hash_wait_linear_ms=%.1f hash_wait_spec_ms=%.1f spec_hidden_ms=%.1f hash_mode=%s.\n",
+        // A2（2026-10-02）本检查点的哈希/服务口径（命名与既有 hash_* 一致，均为**单检查点**增量）：
+        //   hash_cpu_sum_ms      = 花在哈希流水线上的墙钟总和 = D2 泵(exD2h) + linear/spec 提交与取回
+        //                          + D2 取回(d2TakeDelta)。并行时会大于墙钟，用于判断哈希是否瓶颈。
+        //   hash_critical_wall_ms= 其中真正阻塞等结果的墙钟 = linear/spec 取回 + D2 取回，即关键路径。
+        //   capture_background_wait_ms = 等"后台流水线"（D2H/哈希）产出结果的墙钟
+        //                          = D2 取回未命中的等待(exD2Wait) + linear/spec 取回等待(hashWaitMs)。
+        //   service_ms           = 本检查点的服务墙钟（Export 入口→本行）；end_to_end_ms = 入队→本行。
+        //   capture_cpu_ms       = **会话累计**：请求线程在 Capture() 里同步花掉的 CPU 墙钟。
+        const double d2TakeDelta = lane.d2TakeMs - lane.lastD2TakeMs;
+        lane.lastD2TakeMs = lane.d2TakeMs;
+        const double hashCpuSumMs = hashSubmitMs + hashWaitMs + exD2h + d2TakeDelta;
+        const double hashCriticalWallMs = hashWaitMs + d2TakeDelta;
+        const double captureBackgroundWaitMs = exD2Wait + hashWaitMs;
+        const double serviceMs = exMs(exEntry, exNow());
+        const double endToEndMs = exMs(job.enqueuedAt, exNow());
+        lane.hashCpuSumMs += hashCpuSumMs;
+        lane.hashCriticalWallMs += hashCriticalWallMs;
+        lane.captureBackgroundWaitMs += captureBackgroundWaitMs;
+        lane.serviceMs += serviceMs;
+        lane.endToEndMs += endToEndMs;
+        ++lane.jobsDone;
+        printf("[Prefix SSD] export-profile: tokens=%d d2h_ms=%.1f store_ms=%.1f linear_ms=%.1f spec_ms=%.1f commit_ms=%.1f total_ms=%.1f setup_ms=%.1f linear_pack_ms=%.1f linear_store_ms=%.1f spec_pack_ms=%.1f spec_store_ms=%.1f hash_submit_ms=%.1f hash_wait_ms=%.1f hash_wait_store_ms=%.1f hash_wait_linear_ms=%.1f hash_wait_spec_ms=%.1f spec_hidden_ms=%.1f hash_mode=%s service_ms=%.1f end_to_end_ms=%.1f capture_cpu_ms=%.1f capture_background_wait_ms=%.1f hash_cpu_sum_ms=%.1f hash_critical_wall_ms=%.1f expected_checkpoints=%llu degraded=%llu lane=%zu.\n",
                job.length,exD2h,exStore,exLinear,exSpec,exCommit,
                exD2h+exStore+exLinear+exSpec+exCommit,
                exSetup,
                exLinearPack,exLinearStore,exSpecPack,exSpecStore,
                hashSubmitMs,hashWaitMs,
                hashWaitStore,hashWaitLinear,hashWaitSpec,exSpecHidden,
-               PooledHashEnabled() ? "pool" : "inline");
+               PooledHashEnabled() ? "pool" : "inline",
+               serviceMs,endToEndMs,
+               double(captureCpuNs.load())/1e6,captureBackgroundWaitMs,
+               hashCpuSumMs,hashCriticalWallMs,
+               (unsigned long long)expectedCheckpoints.load(),
+               (unsigned long long)degraded.load(),laneIndex);
         fflush(stdout);
         // S4（计划 §17.3 要求）：每检查点采一次高水位相关量——队列、主机信用、池在途字节、
         // D2-stream 待拷贝/占槽。峰值由离线分析取 max，避免"只有均值、看不到尖峰"。
+        // R1：当前快照量对全部 lane 求和（各 stream/pool 的查询都自带锁，跨 lane 读安全）；
+        // **峰值只报本 lane**（d2PendingMax/d2SlotsMax 是本 lane 独占的非原子字段，跨 lane 读会
+        // 形成数据竞争，故不做跨 lane 聚合；全局 pinned 槽峰值由协调器的 slot_peak 提供）。
         {
             std::lock_guard<std::mutex> lock(mutex);
             const uint64_t credits = coordinator ? coordinator->HostCreditsInUse() : 0;
             const uint64_t storeInflight = store ? store->InFlightBytes() : 0;
-            printf("[Prefix SSD] ssd-watermark: queued=%zu working=%d host_credits=%llu pool_inflight=%llu d2_pending=%llu d2_slots=%d host_limit=%llu store_inflight=%llu pool_peak=%llu d2_pending_peak=%llu d2_slots_peak=%llu pool_peak_total=%llu.\n",
-                   queue.size(), (int)working, (unsigned long long)credits,
-                   (unsigned long long)(hashPool ? hashPool->InFlightBytes() : 0),
-                   (unsigned long long)(d2Stream ? d2Stream->Pending() : 0),
-                   d2Stream ? d2Stream->SlotsInUse() : 0,
+            uint64_t poolInflight = 0, poolPeakTotal = 0, d2Pending = 0, d2Slots = 0;
+            for (auto &one : writeLanes) {
+                if (!one) continue;
+                if (one->hashPool) {
+                    poolInflight += one->hashPool->InFlightBytes();
+                    poolPeakTotal += one->hashPool->InFlightPeak();   // 池内部有锁，跨 lane 读安全
+                }
+                if (one->d2Stream) {
+                    d2Pending += one->d2Stream->Pending();
+                    d2Slots += uint64_t(one->d2Stream->SlotsInUse());
+                }
+            }
+            const uint64_t d2PendingPeak = lane.d2PendingMax;   // 本 lane 的峰值（见上方注释）
+            const uint64_t d2SlotsPeak = lane.d2SlotsMax;
+            // A2 诊断快照（协调器侧全局计数 + 模型侧会话计数）。
+            const auto pinnedStats = fastllm::prefix_write::PrefixWritePinnedSlotStatsSnapshot();
+            const auto creditStats = fastllm::prefix_write::PrefixWriteHostCreditStatsSnapshot();
+            const auto ownerStats = fastllm::prefix_write::PrefixWriteOwnerWaiterStatsSnapshot();
+            printf("[Prefix SSD] ssd-watermark: queued=%zu working=%d host_credits=%llu pool_inflight=%llu d2_pending=%llu d2_slots=%d host_limit=%llu store_inflight=%llu pool_peak=%llu d2_pending_peak=%llu d2_slots_peak=%llu pool_peak_total=%llu "
+                   "slot_acquires=%llu slot_waits=%llu slot_peak=%llu slot_reuses=%llu slot_releases=%llu "
+                   "credit_acquires=%llu credit_releases=%llu credit_denied=%llu credit_peak_bytes=%llu "
+                   "page_lease_releases=%llu owners=%llu joined_waiters=%llu conflicts=%llu durable_reuse=%llu lease_expired=%llu "
+                   "admitted=%llu terminal=%llu credit_balance=%llu expected_checkpoints=%llu degraded=%llu lanes=%d.\n",
+                   queuedJobs, (int)activeWorkers, (unsigned long long)credits,
+                   (unsigned long long)poolInflight,
+                   (unsigned long long)d2Pending,
+                   int(d2Slots),
                    (unsigned long long)HostLimit(),
                    (unsigned long long)storeInflight,
-                   (unsigned long long)poolInflightMax,
-                   (unsigned long long)d2PendingMax,
-                   (unsigned long long)d2SlotsMax,
-                   (unsigned long long)(hashPool ? hashPool->InFlightPeak() : 0));
+                   (unsigned long long)poolPeakTotal,
+                   (unsigned long long)d2PendingPeak,
+                   (unsigned long long)d2SlotsPeak,
+                   (unsigned long long)poolPeakTotal,
+                   (unsigned long long)pinnedStats.acquires, (unsigned long long)pinnedStats.waits,
+                   (unsigned long long)pinnedStats.peak, (unsigned long long)pinnedStats.reuses,
+                   (unsigned long long)pinnedStats.releases,
+                   (unsigned long long)creditStats.acquires, (unsigned long long)creditStats.releases,
+                   (unsigned long long)creditStats.denied, (unsigned long long)creditStats.peakBytes,
+                   (unsigned long long)pageLeaseReleases.load(),
+                   (unsigned long long)ownerStats.owners, (unsigned long long)ownerStats.joinedWaiters,
+                   (unsigned long long)ownerStats.conflicts, (unsigned long long)ownerStats.durableReuse,
+                   (unsigned long long)fastllm::prefix_write::PrefixWriteLeaseExpiredTotal(),
+                   (unsigned long long)admittedCheckpoints.load(),
+                   (unsigned long long)terminalCheckpoints.load(),
+                   (unsigned long long)credits,
+                   (unsigned long long)expectedCheckpoints.load(),
+                   (unsigned long long)degraded.load(), writeWorkerCount);
             fflush(stdout);
-            // 峰值按检查点重置：下一行报告的是"下一张检查点"的峰值
-            poolInflightMax = d2PendingMax = d2SlotsMax = 0;
+            // 峰值按检查点重置：只重置**本 lane** 的峰值，本 lane 下一次打印的仍是"下一张检查点"
+            // 的峰值；全局 pinned 槽峰值看 slot_peak。
+            lane.poolInflightMax = lane.d2PendingMax = lane.d2SlotsMax = 0;
         }
     }
     // [store-profile] 写盘路径子项计数：验证"同一批字节被 SHA256 算了 3 遍"
@@ -1661,11 +1888,11 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
         {
             const auto journal = fastllm::prefix_v4::JournalStatsSnapshot();
             printf("[Prefix SSD] v4-journal: calls=%llu bytes=%.2fMiB write_ms=%.1f sync_ms=%.1f.\n",
-                   (unsigned long long)(journal.calls - lastJournalStats.calls),
-                   (journal.bytes - lastJournalStats.bytes) / 1048576.0,
-                   (journal.writeNs - lastJournalStats.writeNs) / 1e6,
-                   (journal.syncNs - lastJournalStats.syncNs) / 1e6);
-            lastJournalStats = journal;
+                   (unsigned long long)(journal.calls - lane.lastJournalStats.calls),
+                   (journal.bytes - lane.lastJournalStats.bytes) / 1048576.0,
+                   (journal.writeNs - lane.lastJournalStats.writeNs) / 1e6,
+                   (journal.syncNs - lane.lastJournalStats.syncNs) / 1e6);
+            lane.lastJournalStats = journal;
         }
         // §14：v4 存储层计数（累计值，不是增量）。v3 模式下 store 返回空对象，不打印。
         {
@@ -1684,7 +1911,8 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                        "precheck_scan_ms=%.1f actor_wait_ms=%.1f actor_queue_ms=%.1f actor_exec_ms=%.1f "
                        "metadata_hash_ms=%.1f object_verify_ms=%.1f/%.0fMiB object_write_ms=%.1f "
                        "commit_lock_ms=%.1f actor_cpu_ms=%.1f live_checkpoints=%.0f live_bytes=%.0f "
-                       "prep_exec_ms=%.1f prep_queue_ms=%.1f prep_jobs=%.0f prep_max_depth=%.0f.\n",
+                       "prep_exec_ms=%.1f prep_queue_ms=%.1f prep_jobs=%.0f prep_max_depth=%.0f "
+                       "durable_checkpoints=%.0f expected_checkpoints=%llu degraded=%llu.\n",
                        v4["object_pack_ms"].number_value(), v4["catalog_apply_ms"].number_value(),
                        v4["journal_write_ms"].number_value(), v4["journal_sync_ms"].number_value(),
                        v4["dir_syncs"].number_value(), v4["dir_sync_ms"].number_value(),
@@ -1712,22 +1940,28 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
                        v4["live_checkpoints"].number_value(), v4["live_bytes"].number_value(),
                        // §⑥ 备菜流水线：新阶段计数（备菜执行时间 / 队列等待 / 作业数 / 峰值深度）
                        v4["prep_exec_ms"].number_value(), v4["prep_queue_ms"].number_value(),
-                       v4["prep_jobs"].number_value(), v4["prep_max_depth"].number_value());
+                       v4["prep_jobs"].number_value(), v4["prep_max_depth"].number_value(),
+                       // A2：durable_checkpoints = 本进程 store 侧成功 COMMIT 的检查点累计；
+                       // expected = 模型侧 native capture 事件数；degraded = 被丢弃的检查点数。
+                       // 三者应满足 durable + 在途/被丢弃 = expected（在途可由 store_inflight 观察）。
+                       v4["durable_checkpoints_cum"].number_value(),
+                       (unsigned long long)expectedCheckpoints.load(),
+                       (unsigned long long)degraded.load());
             }
         }
         DiskPrefixCache::Json p;
         {
             const DiskPrefixCache::Json current = DiskPrefixCache::StoreProfileSnapshot();
-            if (lastProfileSnapshot.is_object()) {
+            if (lane.lastProfileSnapshot.is_object()) {
                 std::map<std::string, DiskPrefixCache::Json> delta;
                 for (const auto &entry : current.object_items())
                     delta[entry.first] = DiskPrefixCache::Json(
-                        entry.second.number_value() - lastProfileSnapshot[entry.first].number_value());
+                        entry.second.number_value() - lane.lastProfileSnapshot[entry.first].number_value());
                 p = DiskPrefixCache::Json(delta);
             } else {
                 p = current;   // 首次调用没有基线，直接报累计值
             }
-            lastProfileSnapshot = current;
+            lane.lastProfileSnapshot = current;
         }
         printf("[Prefix SSD] store-profile: tokens=%d chunks=%.0f flushes=%.0f "
                "digest_store=%.0f/%.2fMiB digest_record=%.0f/%.2fMiB digest_index=%.0f/%.2fMiB "
@@ -1748,25 +1982,30 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, void *stream) {
     writes += writer.WrittenBytes()-before;
 }
 
-void Qwen35PersistentCache::Work() {
+void Qwen35PersistentCache::Work(size_t laneIndex) {
+    // R1：本线程独占 writeLanes[laneIndex]；只通过 mutex 访问队列/账本等共享状态。
+    WriteLane &lane = *writeLanes[laneIndex];
     void *buffer = FastllmCudaHostMalloc(BufferBytes);
     // §④ 宽版：K 个 pinned 槽位（一块连续分配、按 BufferBytes 切分；D2-stream 只给槽号）。
-    if (!d2SlotMemory) {
+    // R1：**每个 lane 独立分配自己的 pinned 内存与槽池**，绝不与别的 lane 共享（共享会让两个
+    // 并发 D2H 写进同一块缓冲，也会让槽号互相串用）。
+    if (!lane.d2SlotMemory) {
         const size_t slots = size_t(fastllm::prefix_write::kPinnedSlots);
-        d2SlotMemory = FastllmCudaHostMalloc(slots * BufferBytes);
-        d2SlotBytes = d2SlotMemory ? slots * BufferBytes : 0;
-        Check(d2SlotMemory != nullptr, "ssd_d2_slots_alloc");
+        lane.d2SlotMemory = FastllmCudaHostMalloc(slots * BufferBytes);
+        lane.d2SlotBytes = lane.d2SlotMemory ? slots * BufferBytes : 0;
+        Check(lane.d2SlotMemory != nullptr, "ssd_d2_slots_alloc");
     }
     for (;;) {
         Job job;
         {
             std::unique_lock<std::mutex> lock(mutex);
-            changed.wait(lock,[&] { return stopping || !queue.empty(); });
-            if (queue.empty() && stopping) break;
-            job = std::move(queue.front()); queue.pop_front(); working = true;
+            changed.wait(lock,[&] { return stopping || !laneQueues[laneIndex].empty(); });
+            if (laneQueues[laneIndex].empty() && stopping) break;
+            job = std::move(laneQueues[laneIndex].front()); laneQueues[laneIndex].pop_front();
+            --queuedJobs; ++activeWorkers;
         }
         bool failed = false;
-        try { Check(buffer != nullptr,"ssd_pinned_allocation"); Export(job,buffer,nullptr); }
+        try { Check(buffer != nullptr,"ssd_pinned_allocation"); Export(job,buffer,laneIndex); }
         catch (const std::exception &e) {
             failed = true;
             if (job.state) {
@@ -1775,42 +2014,46 @@ void Qwen35PersistentCache::Work() {
                 job.state->inherited.reset();
             }
             ++skipped;
-            std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=%s.\n",job.length,e.what());
+            if (job.snapshot) ++degraded;   // A2：Export 异常而丢弃的检查点
+            std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=%s lane=%zu.\n",job.length,e.what(),laneIndex);
         }
         // 作业结束必须归还预算与槽位（成功/失败都一样，§7.2）。
         if (job.admitted && coordinator) {
             coordinator->Complete(job.ticket, failed ? fastllm::prefix_write::Terminal::Failed
                                                      : fastllm::prefix_write::Terminal::Committed);
+            ++terminalCheckpoints;   // A2：本票已归还（成功/失败统一走 Terminal::*）
         }
         {
             std::lock_guard<std::mutex> lock(mutex);
             for (auto &lease : job.pages)
                 pinnedGpuBytes[lease->rank] -= std::count_if(lease->ids.begin(),lease->ids.end(),[](int id){return id>=0;})*lease->pageBytes;
             queuedStateBytes -= job.stateBytes; checkpointJobs -= job.snapshot != nullptr;
-            // Destroy leases before Wait() can report the queue drained.
-            job = Job(); working = false;
+            // Destroy leases before Wait() can report the lane drained.
+            job = Job(); --activeWorkers;
         }
         changed.notify_all();
     }
-    if (d2SlotMemory) { FastllmCudaHostFree(d2SlotMemory); d2SlotMemory = nullptr; d2SlotBytes = 0; }
+    if (lane.d2SlotMemory) { FastllmCudaHostFree(lane.d2SlotMemory); lane.d2SlotMemory = nullptr; lane.d2SlotBytes = 0; }
     if (buffer) FastllmCudaHostFree(buffer);
 }
 
 // §④ 宽版真机 CopyIntoSlot：D2-stream 在"事件就绪且有空槽"时调用它。
 // 契约（见 disk_prefix_write_coordinator.h）：执行 D2H 并返回待哈希的 payload；
-// slot 只是编号，真正的宿主缓冲由本类持有（d2SlotMemory 按 BufferBytes 切分）。
+// slot 只是编号，真正的宿主缓冲由本类持有（lane.d2SlotMemory 按 BufferBytes 切分）。
+// R1：lane 由构造该流的 worker 通过捕获传入（每个 lane 一套 d2Chunks/d2CopyStreams/pinned 内存）。
 std::string Qwen35PersistentCache::D2CopyIntoSlot(
-        int slot, const fastllm::prefix_write::TicketId &ticket, size_t bytes) {
-    Check(d2SlotMemory != nullptr, "ssd_d2_slot_unallocated");
+        size_t laneIndex, int slot, const fastllm::prefix_write::TicketId &ticket, size_t bytes) {
+    WriteLane &lane = *writeLanes[laneIndex];
+    Check(lane.d2SlotMemory != nullptr, "ssd_d2_slot_unallocated");
     const size_t index = size_t(ticket.sequence);
-    Check(index < d2Chunks.size(), "ssd_d2_ticket_unknown");
-    D2Chunk &chunk = d2Chunks[index];
+    Check(index < lane.d2Chunks.size(), "ssd_d2_ticket_unknown");
+    D2Chunk &chunk = lane.d2Chunks[index];
     Check(bytes == chunk.bytes, "ssd_d2_bytes_mismatch");
-    Check(slot >= 0 && size_t(slot) * BufferBytes + bytes <= d2SlotBytes, "ssd_d2_slot_overflow");
-    char *dst = (char *)d2SlotMemory + size_t(slot) * BufferBytes;
+    Check(slot >= 0 && size_t(slot) * BufferBytes + bytes <= lane.d2SlotBytes, "ssd_d2_slot_overflow");
+    char *dst = (char *)lane.d2SlotMemory + size_t(slot) * BufferBytes;
     FastllmCudaSetDevice(chunk.rank);
-    auto streamFound = d2CopyStreams.find(chunk.rank);
-    Check(streamFound != d2CopyStreams.end(), "ssd_d2_copy_stream_missing");
+    auto streamFound = lane.d2CopyStreams.find(chunk.rank);
+    Check(streamFound != lane.d2CopyStreams.end(), "ssd_d2_copy_stream_missing");
     void *copyStream = streamFound->second;
     size_t offset = 0;
     for (auto &lease : chunk.leases) {
@@ -1839,10 +2082,15 @@ std::string Qwen35PersistentCache::D2CopyIntoSlot(
                                    lease->ids.begin() + completedPages);
         lease->pool->ReleasePageIndices(copiedIds);
         std::fill(lease->ids.begin() + firstPage, lease->ids.begin() + completedPages, -1);
-        std::lock_guard<std::mutex> lock(mutex);
-        pinnedGpuBytes[lease->rank] -= copiedIds.size() * lease->pageBytes;
+        {
+            // R1：pinnedGpuBytes 现在是多 lane 共享账本，所有读写都在 mutex 下（这一段很短）。
+            std::lock_guard<std::mutex> lock(mutex);
+            pinnedGpuBytes[lease->rank] -= copiedIds.size() * lease->pageBytes;
+        }
         released += copiedIds.size();
     }
+    // A2：page lease release 次数（D2H 完成后归还的 GPU 页数）。原子累加，多 lane 安全。
+    pageLeaseReleases.fetch_add(released, std::memory_order_relaxed);
     (void)released;
     return std::string(dst, bytes);
 }
