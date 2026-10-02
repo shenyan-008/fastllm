@@ -44,6 +44,9 @@
 - [ ] 编译已完成且 CPU 全绿（本次跑的库就是候选冻结指纹）
 - [ ] **冻结 manifest 已生成**（`evidence/tools/make_baseline_manifest.py --library <abs .so> --repo <abs worktree> --out evidence/machine-accept-20261001/BASELINE-FROZEN.json --cpu-green`），并在开跑前用 `--check` 复核现场一致：
   - 自测已知行为：一致 → `BASELINE OK`（rc=0）；任一指纹不符 → `BASELINE MISMATCH`（rc=1，拒绝开跑）
+  - ⚠️ **顺序纪律（踩过的坑）**：runner 的 baseline 绑定会比对 **git HEAD + `git diff --stat` + 库 sha256**；
+    因此 **manifest 必须在"开跑前最后一次提交之后"生成**，生成后到开跑之间**不得再产生任何提交/改动**；
+    manifest 本身随本轮实机证据一起提交（不要先生成再提交它，否则 HEAD 自变导致自己把自己拒掉）。
 
 ## 6. 失败处置（不得自行重跑）
 任一步失败 ⇒ 保留全部证据（日志/JSON/审计/`state.json`）⇒ 立刻停机 ⇒ 如实报告"哪条判据、什么现象、初步定位" ⇒ **等用户指令**。补救性重跑须受"不许跑无效数据"约束并重新核对本文件。
