@@ -1321,25 +1321,55 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         // A branch may start from an already durable hot prefix. Adopt its
         // immutable references rather than re-exporting it in a different
         // grouping/order and trying to republish the same checkpoint key.
-        try {
-            const auto parentPrefix = Prefix(ctx,ctx->cacheLen);
-            const auto parentKey = DiskPrefixCache::Digest(parentPrefix+state->provenance);
-            auto inherited = std::make_unique<DiskPrefixCache::ReadSession>(store->BeginRead());
-            const auto parent = inherited->Load(parentKey);
-            Check(parent["length"].int_value() == ctx->cacheLen && parent["prefix"].string_value() == parentPrefix &&
-                parent["kv_dtype"].string_value() == Dtype(model->kvCacheDataType) &&
-                parent["provenance"].string_value() == state->provenance &&
-                parent["layout"].dump() == RuntimeLayout().dump(),"ssd_parent_identity");
-            state->kv = parent["kv"].array_items();
-            uint64_t inheritedBytes = 0;
-            for (const auto &bundle : state->kv) inheritedBytes += (uint64_t)bundle["bytes"].number_value();
-            state->reservation -= std::min(state->reservation,inheritedBytes);
-            state->inherited = std::move(inherited);
-            state->issued = ctx->cacheLen;
-        } catch (const std::exception &) {
-            // No durable parent: the currently owned GPU pages can still be
-            // exported, subject to the ordinary queue and memory budgets.
+        //
+        // 1A（2026-10-02 用户批准；真机 r13 根因）：采用失败此前被静默吞掉 ⇒ issued 停在 0
+        // ⇒ 该检查点按 [0,length) **整段上下文**导出；pin 需求 = length × 每 token 页字节
+        // （实测 2048 B/卡）⇒ 长度 ≥ 预算/2048 B 时必然超限丢点（r13：tokens=147456 需
+        // 288 MiB > 预算 256 MiB；而该长度恰好 == cacheLen，本该"零字节跳过"）。
+        // 故：①失败必须留证据；②按键 Load 失败时按"家族+长度+前缀"回退查真键（与
+        // Lookup 路径 :2161-2185 同款查询、同款键自校验）；③给"刚落盘/投影未可见"一个
+        // 很小的有界重试（本段在锁外，不存在 r12 那种持锁自死锁风险）。
+        const auto parentPrefix = Prefix(ctx,ctx->cacheLen);
+        const auto parentKey = DiskPrefixCache::Digest(parentPrefix+state->provenance);
+        auto adoptFrom = [&](const std::string &key, bool requireProvenance, std::string &error) -> bool {
+            try {
+                auto inherited = std::make_unique<DiskPrefixCache::ReadSession>(store->BeginRead());
+                const auto parent = inherited->Load(key);
+                Check(parent["length"].int_value() == ctx->cacheLen &&
+                    parent["prefix"].string_value() == parentPrefix &&
+                    parent["kv_dtype"].string_value() == Dtype(model->kvCacheDataType) &&
+                    parent["layout"].dump() == RuntimeLayout().dump(),"ssd_parent_identity");
+                // 直接命中时仍要求 provenance 一致（保持原语义）；回退查询命中的记录，
+                // 其 provenance 就是该记录自己的（与 Lookup 的 Import 口径一致），不再强求。
+                if (requireProvenance)
+                    Check(parent["provenance"].string_value() == state->provenance,"ssd_parent_identity");
+                state->kv = parent["kv"].array_items();
+                uint64_t inheritedBytes = 0;
+                for (const auto &bundle : state->kv) inheritedBytes += (uint64_t)bundle["bytes"].number_value();
+                state->reservation -= std::min(state->reservation,inheritedBytes);
+                state->inherited = std::move(inherited);
+                state->issued = ctx->cacheLen;
+                return true;
+            } catch (const std::exception &e) { error = e.what(); return false; }
+        };
+        std::string adoptError = "not_attempted";
+        bool adopted = false;
+        for (int attempt = 0; attempt < 3 && !adopted; ++attempt) {
+            if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (adoptFrom(parentKey,true,adoptError)) { adopted = true; break; }
+            try {
+                auto matching = store->ListCheckpoints("",family,ctx->cacheLen,"prefix",parentPrefix);
+                for (auto &entry : matching) {
+                    if (entry.length != ctx->cacheLen) continue;
+                    if (entry.kvDtype != Dtype(model->kvCacheDataType)) continue;
+                    if (entry.key != DiskPrefixCache::Digest(parentPrefix+entry.provenance)) continue;
+                    if (adoptFrom(entry.key,false,adoptError)) { adopted = true; break; }
+                }
+            } catch (const std::exception &e) { adoptError = e.what(); }
         }
+        if (!adopted)
+            std::fprintf(stderr,"[Prefix SSD] parent-adopt failed: cacheLen=%d prefix=%s reason=%s.\n",
+                         ctx->cacheLen,parentPrefix.c_str(),adoptError.c_str());
     }
     if (length <= state->issued) {
         if (length < state->issued)
