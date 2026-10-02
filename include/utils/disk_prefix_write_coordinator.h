@@ -302,6 +302,45 @@ std::unique_ptr<Coordinator> CreateCoordinator(uint64_t hostLimitBytes,
 // `[Prefix Write] lease_timeout:` 日志；是否把它接进快照由快照侧自行决定。
 uint64_t PrefixWriteLeaseExpiredTotal();
 
+// A2（2026-10-02）写路径并发化的诊断读取点。与 PrefixWriteLeaseExpiredTotal 同一模式：
+// **不新增虚函数、不改任何既有结构与布局**，只在实现内部累加、在这里读取；不读就不影响
+// 任何行为。全部为进程内单调不减的累计值（peak 例外，是全局历史最高水位）。
+//
+// pinned 槽：D2 中继的 kPinnedSlots×kSlotBytes 槽池（每个 D2Stream 一套，per-lane）。
+//   acquires = 成功取到槽位的次数；
+//   waits    = 想拷贝但池里没有空槽、本轮只能推迟的次数（**不等待**契约的直接证据）；
+//   peak     = **所有槽池合计**同时占用槽位数的历史最高值（per-lane 多池时才有意义；
+//   reuses   = 取到的槽号此前被用过（复用同一块 pinned 内存）的次数；
+//   releases = 归还槽位次数。
+struct PrefixWritePinnedSlotStats {
+    uint64_t acquires = 0;
+    uint64_t waits = 0;
+    uint64_t peak = 0;
+    uint64_t reuses = 0;
+    uint64_t releases = 0;
+};
+PrefixWritePinnedSlotStats PrefixWritePinnedSlotStatsSnapshot();
+
+// host 额度账本（BudgetLedger）：acquires/releases 是**次数**，denied 是"字节不够被拒"
+// 的次数（准入返回 CapacityUnavailable 的直接来源），peakBytes 是账本历史最高占用字节。
+struct PrefixWriteHostCreditStats {
+    uint64_t acquires = 0;
+    uint64_t releases = 0;
+    uint64_t denied = 0;
+    uint64_t peakBytes = 0;
+};
+PrefixWriteHostCreditStats PrefixWriteHostCreditStatsSnapshot();
+
+// §8 去重登记的 owner/waiter 计数：owners=真正承接工作的票，joinedWaiters=登记为等待者的票，
+// conflicts=同键不同语义被显式拒绝，durableReuse=命中已完成 durable 描述符而直接复用。
+struct PrefixWriteOwnerWaiterStats {
+    uint64_t owners = 0;
+    uint64_t joinedWaiters = 0;
+    uint64_t conflicts = 0;
+    uint64_t durableReuse = 0;
+};
+PrefixWriteOwnerWaiterStats PrefixWriteOwnerWaiterStatsSnapshot();
+
 } // namespace prefix_write
 } // namespace fastllm
 #endif

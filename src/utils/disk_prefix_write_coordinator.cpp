@@ -54,6 +54,13 @@ uint64_t EnvLeaseMs(const char *name, uint64_t fallback) {
 // S1-4：看门狗累计回收票数（单调不减）。只用于诊断/快照读取，不参与任何决策。
 std::atomic<uint64_t> gLeaseExpiredTotal{0};
 
+// A2（2026-10-02）：写路径诊断计数（单调不减）。只在实现内部累加，按 lane/实例求和或取 max；
+// 决不参与任何准入/落盘决策。读取点见头文件的三个 Snapshot 函数。
+std::atomic<uint64_t> gPinnedAcquires{0}, gPinnedWaits{0}, gPinnedPeak{0}, gPinnedReuses{0},
+    gPinnedReleases{0}, gPinnedInUseTotal{0};
+std::atomic<uint64_t> gCreditAcquires{0}, gCreditReleases{0}, gCreditDenied{0}, gCreditPeak{0};
+std::atomic<uint64_t> gOwnerCount{0}, gWaiterJoined{0}, gConflictCount{0}, gDurableReuse{0};
+
 class HostLedger final : public BudgetLedger {
 public:
     explicit HostLedger(uint64_t limit) : limit_(limit) {}
@@ -64,6 +71,12 @@ public:
     void Release(uint64_t bytes) override {
         std::lock_guard<std::mutex> lock(mutex_);
         inUse_ = bytes > inUse_ ? 0 : inUse_ - bytes;
+        gCreditReleases.fetch_add(1, std::memory_order_relaxed);
+        // peakBytes 用"账本历史最高"而不是当前值；多账本时取全局最大。
+        const uint64_t peak = peak_;
+        uint64_t observed = gCreditPeak.load(std::memory_order_relaxed);
+        while (peak > observed &&
+               !gCreditPeak.compare_exchange_weak(observed, peak, std::memory_order_relaxed)) {}
         changed_.notify_all();
     }
     uint64_t InUse() const override {
@@ -76,9 +89,13 @@ public:
     }
     uint64_t ReservedCompletionBytes() const override { return kMetadataWindowBytes; }
     bool AcquireLocked(uint64_t bytes) {
-        if (bytes > limit_ || inUse_ > limit_ - bytes) return false;
+        if (bytes > limit_ || inUse_ > limit_ - bytes) {
+            gCreditDenied.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
         inUse_ += bytes;
         if (inUse_ > peak_) peak_ = inUse_;
+        gCreditAcquires.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
     bool WaitEmpty(uint64_t timeoutMs) {
@@ -261,12 +278,26 @@ private:
         std::chrono::steady_clock::time_point lastProgress;
     };
 
-    // 共用的资源准入（预算 + K 个 pinned slot）：两条去重路径都走这里，
+    // 共用的资源准入（按**字节账本**计）：两条去重路径都走这里，
     // 保证"占满即拒绝、不等待"的语义只有一份实现。
+    //
+    // S1-3b 修复（2026-10-02 用户批准走"C：业界成熟做法"，一次性实现）：
+    // 旧实现在这里用"在途作业数 < kPinnedSlots(=4)"作为准入门槛。它把**整笔检查点作业**当成
+    // 一个槽位单位，而长上下文一笔作业要占 121 MB、且要长期占用整条写管道 ⇒ 4 笔在途就把第 5 笔
+    // 直接判死。真机 r9 铁证：写跳过 15 次、reason=cancelled_then_still_full、打印
+    // queued_jobs=3 queue_limit=16 checkpoint_jobs=4 checkpoint_limit=8（全都远未满），
+    // 而字节账本只用了 1.06 GiB / 8 GiB ⇒ 卡住的唯一东西就是这道作业级槽数门槛。
+    //
+    // 业界依据（只读调研，出处见 evidence 与提交信息）：容量一律按**块/chunk 的字节数**计，
+    // 从不按"整笔请求/整段前缀"计——vLLM `num_chunks = cpu_bytes_to_use // aligned_kv_bytes_per_chunk`
+    // 且满池先 LRU 淘汰、淘汰不动才丢**那一个 chunk**（vllm/v1/kv_offload/cpu/manager.py
+    // `prepare_store`/`_get_num_free_chunks`）；SGLang HiCache 用 page 级 host staging 池
+    // （`HICACHE_WRITE_STAGING_POOL_FRACTION=0.2`，读优先、写可延）；LMCache chunk=256 +
+    // `max_local_cpu_size` + `cache_policy=LRU`。没有一家给"整笔检查点作业"设并发槽数上限。
+    // 我们真正的 pinned 资源是 D2 中继的 kPinnedSlots×kSlotBytes pinned 槽池（D2StreamImpl 持有），
+    // 它自己按块节流（无空槽就本轮不拷、不丢整笔），无需在这里重复设卡。因此这里只保留字节账本。
     bool ReserveLocked(const TicketId &ticket, const std::string &key, uint64_t estimatedBytes,
                        TicketId &out) {
-        // K 个 pinned slot 是拷贝并发的准入门槛；占满即拒绝，**不等待**。
-        if (activeSlots_ >= kPinnedSlots) return false;
         // 始终给"完成工作区"留出余量，避免账本满时已接收的任务无法收尾。
         if (!ledger_.AcquireLocked(estimatedBytes)) return false;
         ++activeSlots_;
@@ -461,6 +492,33 @@ std::unique_ptr<Coordinator> CreateCoordinator(uint64_t hostLimitBytes,
 // （无新虚函数、无布局变化）；快照侧可自行决定是否打印。
 uint64_t PrefixWriteLeaseExpiredTotal() { return gLeaseExpiredTotal.load(); }
 
+// A2：诊断快照读取点（定义见头文件）。只读、无锁（原子 load），不改变任何行为。
+PrefixWritePinnedSlotStats PrefixWritePinnedSlotStatsSnapshot() {
+    PrefixWritePinnedSlotStats stats;
+    stats.acquires = gPinnedAcquires.load(std::memory_order_relaxed);
+    stats.waits = gPinnedWaits.load(std::memory_order_relaxed);
+    stats.peak = gPinnedPeak.load(std::memory_order_relaxed);
+    stats.reuses = gPinnedReuses.load(std::memory_order_relaxed);
+    stats.releases = gPinnedReleases.load(std::memory_order_relaxed);
+    return stats;
+}
+PrefixWriteHostCreditStats PrefixWriteHostCreditStatsSnapshot() {
+    PrefixWriteHostCreditStats stats;
+    stats.acquires = gCreditAcquires.load(std::memory_order_relaxed);
+    stats.releases = gCreditReleases.load(std::memory_order_relaxed);
+    stats.denied = gCreditDenied.load(std::memory_order_relaxed);
+    stats.peakBytes = gCreditPeak.load(std::memory_order_relaxed);
+    return stats;
+}
+PrefixWriteOwnerWaiterStats PrefixWriteOwnerWaiterStatsSnapshot() {
+    PrefixWriteOwnerWaiterStats stats;
+    stats.owners = gOwnerCount.load(std::memory_order_relaxed);
+    stats.joinedWaiters = gWaiterJoined.load(std::memory_order_relaxed);
+    stats.conflicts = gConflictCount.load(std::memory_order_relaxed);
+    stats.durableReuse = gDurableReuse.load(std::memory_order_relaxed);
+    return stats;
+}
+
 } // namespace prefix_write
 } // namespace fastllm
 
@@ -488,18 +546,35 @@ std::string Sha256Hex(const std::string &payload) {
 
 class PinnedSlotPoolImpl final : public PinnedSlotPool {
 public:
-    PinnedSlotPoolImpl(int slots, uint64_t slotBytes) : slotBytes_(slotBytes), free_(size_t(slots), true) {}
+    PinnedSlotPoolImpl(int slots, uint64_t slotBytes)
+        : slotBytes_(slotBytes), free_(size_t(slots), true), usedOnce_(size_t(slots), false) {}
     int Acquire() override {
         std::lock_guard<std::mutex> lock(mutex_);
         for (size_t i = 0; i < free_.size(); ++i) {
-            if (free_[i]) { free_[i] = false; ++inUse_; return int(i); }
+            if (free_[i]) {
+                free_[i] = false; ++inUse_;
+                // A2：复用计数 = 该槽号此前被用过（pinned 内存被复用而不是新分配）。
+                if (usedOnce_[i]) gPinnedReuses.fetch_add(1, std::memory_order_relaxed);
+                else usedOnce_[i] = true;
+                gPinnedAcquires.fetch_add(1, std::memory_order_relaxed);
+                // peak = **所有槽池合计**同时占用的槽位数（per-lane 多池时才有意义；单池时 <= K）。
+                const uint64_t total = gPinnedInUseTotal.fetch_add(1, std::memory_order_relaxed) + 1;
+                uint64_t observed = gPinnedPeak.load(std::memory_order_relaxed);
+                while (total > observed &&
+                       !gPinnedPeak.compare_exchange_weak(observed, total,
+                                                          std::memory_order_relaxed)) {}
+                return int(i);
+            }
         }
+        gPinnedWaits.fetch_add(1, std::memory_order_relaxed);   // A2：无空槽（明确失败）
         return -1;   // 无空槽：明确失败，不等待
     }
     void Release(int slot) override {
         std::lock_guard<std::mutex> lock(mutex_);
         if (slot < 0 || size_t(slot) >= free_.size() || free_[slot]) return;   // 防重复释放
         free_[slot] = true; --inUse_;
+        gPinnedReleases.fetch_add(1, std::memory_order_relaxed);
+        gPinnedInUseTotal.fetch_sub(1, std::memory_order_relaxed);
     }
     int InUse() const override { std::lock_guard<std::mutex> lock(mutex_); return inUse_; }
     int Capacity() const override { return int(free_.size()); }
@@ -508,6 +583,7 @@ private:
     mutable std::mutex mutex_;
     uint64_t slotBytes_ = 0;
     std::vector<bool> free_;
+    std::vector<bool> usedOnce_;   // A2：该槽号是否被用过（用于 reuse 计数）
     int inUse_ = 0;
 };
 
@@ -727,7 +803,10 @@ public:
         while (!stopped_ && !pending_.empty()) {
             Entry &head = pending_.front();
             if (!ready_ || !ready_(head.eventId)) return;      // 事件未完成：绝不越过
-            if (slots_->InUse() >= slots_->Capacity()) return; // 无空槽：不等待
+            if (slots_->InUse() >= slots_->Capacity()) {
+                gPinnedWaits.fetch_add(1, std::memory_order_relaxed);   // A2：无空槽，本轮不拷贝
+                return; // 无空槽：不等待
+            }
             const int slot = slots_->Acquire();
             if (slot < 0) return;
             if (slot + 1 > slotPeak_) slotPeak_ = slot + 1;
@@ -838,19 +917,29 @@ public:
         const auto durable = durable_.find(key);
         if (durable != durable_.end()) {
             ownerTicket = 0;
-            return durable->second == semantic ? Registration::Durable : Registration::Conflict;
+            if (durable->second == semantic) {
+                gDurableReuse.fetch_add(1, std::memory_order_relaxed);   // A2：durable 直接复用
+                return Registration::Durable;
+            }
+            gConflictCount.fetch_add(1, std::memory_order_relaxed);      // A2：同键不同语义
+            return Registration::Conflict;
         }
         const auto inflight = inflight_.find(key);
         if (inflight != inflight_.end()) {
-            if (inflight->second.semantic != semantic) return Registration::Conflict;
+            if (inflight->second.semantic != semantic) {
+                gConflictCount.fetch_add(1, std::memory_order_relaxed);
+                return Registration::Conflict;
+            }
             // 在途同 key：登记为 waiter（等待只发生在后台 completion graph）。
             inflight->second.waiters.push_back(ticket);
             ++joins_;
+            gWaiterJoined.fetch_add(1, std::memory_order_relaxed);       // A2：登记为 waiter
             ownerTicket = inflight->second.owner;
             return Registration::Joined;
         }
         inflight_[key] = InFlight{ticket, semantic, {}};
         ownerTicket = ticket;
+        gOwnerCount.fetch_add(1, std::memory_order_relaxed);             // A2：owner
         return Registration::Owner;
     }
 
