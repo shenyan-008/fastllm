@@ -1,5 +1,6 @@
 #include "utils.h"
 #include "json11.hpp"
+#include "utils/streaming_load_budget.h"
 
 #include "model.h"
 #include "fastllm.h"
@@ -1077,6 +1078,17 @@ namespace fastllm {
                 len *= it;
             }
             bytes = this->data_offsets[1] - this->data_offsets[0];
+        }
+
+        // Read only a checked interval of this tensor payload. The ordinary
+        // CreateBuffer path remains unchanged; bounded Qwen4 loading uses
+        // this primitive for expert/MTP chunks.
+        bool ReadRawRange(uint64_t relativeOffset, uint64_t byteCount,
+                          void *destination, uint64_t destinationCapacity,
+                          std::string *error = nullptr) const {
+            return fastllm::ReadFileRange(
+                fileName, data_offsets[0], bytes, relativeOffset,
+                destination, byteCount, destinationCapacity, error);
         }
 
         struct FP8E4M3ToFP32Manager fp8e4m3tofp32;
@@ -2234,8 +2246,13 @@ namespace fastllm {
         if (model == nullptr) {
             return WeightType::NONE;
         }
+        const bool qwen4NgramShard =
+            model->model_type == "qwen4_exp" &&
+            weightName.find(".ple.ple_embedding.ngram_embedding.shard_") != std::string::npos &&
+            StringEndWith(weightName, ".weight");
         if (model->ngramDevice == "disk" &&
-            model->ngramWeights.find(weightName) != model->ngramWeights.end()) {
+            (model->ngramWeights.find(weightName) != model->ngramWeights.end() ||
+             qwen4NgramShard)) {
             return WeightType::EMBEDDING;
         }
         if (IsDiskMoeWeight(model, weightName)) {
@@ -4994,6 +5011,13 @@ namespace fastllm {
             ret.back().second = rangeEnd;
             return ret;
         };
+        // Bound concurrent raw Safetensors buffers. This is a hard admission
+        // gate, not a hint: a worker waits before allocating its source
+        // buffer, so several large expert files cannot add up past 4 GiB.
+        StreamingLoadBudget loadBudget(kQwen4HostLoadBudgetBytes);
+        std::set<std::string> chunkedStarted;
+        std::set<std::string> chunkedConsumed;
+        std::mutex chunkedMutex;
         auto loadSafeTensorRange = [&](int st, int end) {
                     for (int i = st; i < end; i++) {
                         auto &tensorName = (*activeTensors)[i];
@@ -5003,6 +5027,73 @@ namespace fastllm {
                             printLoadingProgress(tensor.bytes);
                             continue;
                         }
+                        if (model->WantsChunkedWeight(tensorName)) {
+                            const std::string pairName = model->ChunkedWeightPair(tensorName);
+                            auto pairIt = safeTensors.itmeDict.find(pairName);
+                            AssertInFastLLM(!pairName.empty() && pairIt != safeTensors.itmeDict.end(),
+                                "Chunked weight pair metadata is missing: " + tensorName);
+                            bool startPair = false;
+                            {
+                                std::lock_guard<std::mutex> lock(chunkedMutex);
+                                if (chunkedConsumed.count(tensorName)) continue;
+                                const std::string canonical = std::min(tensorName, pairName);
+                                startPair = chunkedStarted.insert(canonical).second;
+                            }
+                            if (!startPair) continue;
+                            SafeTensorItem &pairTensor = pairIt->second;
+                            const uint64_t chunkBytes = model->ChunkedWeightBytes(
+                                tensorName, tensor.bytes);
+                            const uint64_t pairChunkBytes = model->ChunkedWeightBytes(
+                                pairName, pairTensor.bytes);
+                            AssertInFastLLM(chunkBytes > 0 && pairChunkBytes > 0 &&
+                                chunkBytes <= kQwen4HostLoadBudgetBytes &&
+                                pairChunkBytes <= kQwen4HostLoadBudgetBytes - chunkBytes,
+                                "Chunked weight frontier exceeds the host load budget.");
+                            const uint64_t chunks = (tensor.bytes + chunkBytes - 1) / chunkBytes;
+                            for (uint64_t chunk = 0; chunk < chunks; ++chunk) {
+                                const uint64_t offset = chunk * chunkBytes;
+                                const uint64_t bytesA = std::min(chunkBytes, tensor.bytes - offset);
+                                const uint64_t pairOffset = chunk * pairChunkBytes;
+                                const uint64_t bytesB = std::min(pairChunkBytes,
+                                    pairTensor.bytes > pairOffset ? pairTensor.bytes - pairOffset : 0);
+                                AssertInFastLLM(bytesB > 0,
+                                    "Chunked weight pair has fewer expert bytes than its mate.");
+                                auto lease = loadBudget.Acquire(bytesA + bytesB);
+                                std::vector<uint8_t> bufferA(bytesA), bufferB(bytesB);
+                                std::string readError;
+                                AssertInFastLLM(tensor.ReadRawRange(
+                                    offset, bytesA, bufferA.data(), bufferA.size(), &readError),
+                                    "Chunked weight range read failed: " + tensorName +
+                                    " (" + readError + ")");
+                                AssertInFastLLM(pairTensor.ReadRawRange(
+                                    pairOffset, bytesB, bufferB.data(), bufferB.size(), &readError),
+                                    "Chunked weight range read failed: " + pairName +
+                                    " (" + readError + ")");
+                                AssertInFastLLM(model->ConsumeWeightChunk(
+                                    tensorName, tensor.shape, tensor.dtype, offset,
+                                    bufferA.data(), bufferA.size()),
+                                    "Model rejected chunked weight: " + tensorName);
+                                AssertInFastLLM(model->ConsumeWeightChunk(
+                                    pairName, pairTensor.shape, pairTensor.dtype, pairOffset,
+                                    bufferB.data(), bufferB.size()),
+                                    "Model rejected chunked weight: " + pairName);
+                            }
+                            model->FinishChunkedWeight(tensorName);
+                            model->FinishChunkedWeight(pairName);
+                            {
+                                std::lock_guard<std::mutex> lock(chunkedMutex);
+                                chunkedConsumed.insert(tensorName);
+                                chunkedConsumed.insert(pairName);
+                            }
+                            printLoadingProgress(tensor.bytes);
+                            printLoadingProgress(pairTensor.bytes);
+                            continue;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(chunkedMutex);
+                            if (chunkedConsumed.count(tensorName)) continue;
+                        }
+                        StreamingLoadBudget::Lease tensorLease;
                         std::string scaleTensorName = "";
                         std::string qzeroTensorName = "";
                         PackedInt4GroupInfo packedInt4Info;
@@ -5155,6 +5246,12 @@ namespace fastllm {
                                     }
                                 }
                             } else {
+                                // Disk metadata has no payload allocation and
+                                // must not consume a full tensor's read budget.
+                                if (!tensorLease) {
+                                    tensorLease = loadBudget.Acquire(
+                                        std::max<uint64_t>(tensor.bytes, 1));
+                                }
                                 if (packedInt4Info.isAffine) {
                                     auto &scaleTensor = safeTensors.itmeDict[
                                         packedInt4Info.scaleTensorName];
@@ -5541,6 +5638,10 @@ namespace fastllm {
         }
         model->OnWeightLoadGroupFinished();
         model->OnModelWeightsLoaded();
+
+        printf("[Fastllm] bounded host load budget: limit=%llu bytes peak=%llu bytes.\n",
+               (unsigned long long)loadBudget.Limit(),
+               (unsigned long long)loadBudget.Peak());
 
         printf("\n");
         fflush(stdout);

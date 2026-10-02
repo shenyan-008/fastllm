@@ -1,0 +1,12 @@
+{
+  "command": [
+    "c++",
+    "-std=c++17",
+    "-fsyntax-only",
+    "-Iinclude",
+    "test/basic/test_qwen4_shared_embedding.cpp"
+  ],
+  "returncode": 1,
+  "scope": "syntax-only; no runtime verification",
+  "log": "logs/embedding-syntax-20261001.log"
+}

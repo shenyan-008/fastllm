@@ -1,0 +1,3 @@
+[
+  {"src": 0, "dst": 1, "can_peer": true, "memcpy_peer_gb_s": 13.41, "kernel_read_gb_s": 13.41, "error": ""}
+]

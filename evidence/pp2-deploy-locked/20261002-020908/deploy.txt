@@ -1,0 +1,54 @@
+================================================================
+TP5 x PP2 锁死部署   2026-10-02T02:09:08Z   模式=--check-only
+证据: /mnt/nvme/LLM/0925/fastllm-tp5-pp2/evidence/pp2-deploy-locked/20261002-020908/deploy.txt
+================================================================
+
+--- A. 十卡空闲检查（显存 / 利用率 / 计算进程）---
+0, 0, 0
+1, 0, 0
+2, 0, 0
+3, 0, 0
+4, 0, 0
+5, 0, 0
+6, 0, 0
+7, 0, 0
+8, 0, 0
+9, 0, 0
+  OK：十卡无进程、0 显存、0 利用率
+
+--- B. 其他 fastllm 服务进程检查（只认 ftllm.cli / ftllm.server，排除自己）---
+  OK：没有其他 ftllm 服务在跑
+
+--- C. CPU 忙率与端口 ---
+  CPU 忙率: 1.05%（上限 50）
+  端口 18100 空闲
+  可用内存: 56 GiB（下限 8）
+
+--- D. 锁死清单校验 ---
+  Python  OK: /home/sy/miniconda3/envs/fastllm6/bin/python
+  构建包  OK: /mnt/nvme/LLM/0925/fastllm-tp5-pp2/build-sm75/fastllm-defense/tools
+  动态库  OK: /mnt/nvme/LLM/0925/fastllm-tp5-pp2/build-sm75/fastllm-defense/tools/ftllm/libfastllm_tools.so
+           SHA256=585e0246fc68c9c9d859bd55053fcc3a54b932b2ffc4a4e3fb2f77b3211b6a92
+  模型    OK: /mnt/nvme/Qwen/Qwen3.8-Flash-Next-NVFP4（只读）
+  十卡 UUID 映射：
+    0,GPU-1087634a-a22a-9380-b46a-112452c99e29
+    1,GPU-be80b52c-a714-3d20-1bc9-784077bccea6
+    2,GPU-e8d5c00b-e81c-1680-50c0-b75a2b505026
+    3,GPU-af201705-3bd5-04c8-7d4f-6f51bb080666
+    4,GPU-f57dafff-9123-c316-e67c-012583f758b0
+    5,GPU-5336f54f-64af-f720-e300-ad5678aca14b
+    6,GPU-0980fe73-c290-459e-d554-699483f51d5d
+    7,GPU-b28aa509-49fa-c8cf-7194-aee199a63b31
+    8,GPU-c342e7fc-5c5e-ef70-8306-cab5dfbcd8c3
+    9,GPU-2fbe6b78-2dd3-7525-ef21-071c4d072131
+
+--- E. PYTHONPATH 反混用检查 ---
+  锁定 PYTHONPATH=/mnt/nvme/LLM/0925/fastllm-tp5-pp2/build-sm75/fastllm-defense/tools
+  OK：只指向本项目构建（未引用其他项目构建目录）
+  禁止借用其他环境的 ftllm 包：不把任何 site-packages 加入 PYTHONPATH
+
+--- F. 锁定参数 ---
+  /home/sy/miniconda3/envs/fastllm6/bin/python -B -m ftllm.cli server /mnt/nvme/Qwen/Qwen3.8-Flash-Next-NVFP4 --tp 0,1,2,3,4,5,6,7,8,9 --atype float16 --low_gpu_mem --gpu_mem_ratio 0.9 --kv_cache_dtype fp8_e4m3 --max_batch 1 --chunked_prefill_size 128 --mtp 1 --ngram_device disk --max_context_length 8192 --tokens 8192 --prefix_cache false --temperature 0 --top_p 1 --top_k 1 --repeat_penalty 1 --enable_thinking false --startup-progress ndjson --model_name qwen38-8k-pp2 --host 127.0.0.1 --port 18100
+  已写出可重放脚本: /mnt/nvme/LLM/0925/fastllm-tp5-pp2/evidence/pp2-deploy-locked/20261002-020908/locked-command.sh
+
+结论：--check-only 模式，锁与门禁全部通过，未启动服务。

@@ -1,0 +1,47 @@
+{
+  "recorded_at": "2026-10-01T07:48:11.310429+08:00",
+  "phase": "source preparation only",
+  "verified": true,
+  "core_files_unchanged": true,
+  "original_git_worktrees_unchanged": true,
+  "test_cases_passed": 7,
+  "gpu_runtime_not_tested": true,
+  "files": [
+    {
+      "path": "TP5_PP2_QWEN38_FLASH_NEXT_PLAN.md",
+      "sha256": "3a04997db3624002426fc8bba886c67100b196d74271d221bce621054fd08aff"
+    },
+    {
+      "path": "AGENT_HANDOFF.md",
+      "sha256": "cd73f8fee910d5998e6ab18e5da8bf9b49dde20d49ecc98131dfefe718876b17"
+    },
+    {
+      "path": "TASK_BOUNDARY.md",
+      "sha256": "059fb2b1ce4a418ffe80654fd43037ca56dc9c564f3dd74de777b45a55441d05"
+    },
+    {
+      "path": "TASK_STATUS.md",
+      "sha256": "5d15e128fc9b47d95b9f455904df7f4fa925c78b54ea1092256c42e9491683a4"
+    },
+    {
+      "path": "EXPERIENCE.md",
+      "sha256": "3f608a753086c25390e8ad22eb220094a9ca29ec65b6aad8507b595802008a5a"
+    },
+    {
+      "path": "tools/tp5_resource_check.py",
+      "sha256": "920862219c055b08599eba97b78711a6a033328c0754ce33bea8b647b0ccbdb2"
+    },
+    {
+      "path": "test/basic/test_tp5_resource_check.py",
+      "sha256": "8353919aed82b94e219b7729a68d873779b3f99ab857016fc2e3848182e1a882"
+    },
+    {
+      "path": "evidence/p0-preparation-20261001/source-manifest.json",
+      "sha256": "852a775b673dba28008180226d1559ed1ace65d69e5626c6081a414da77c63ea"
+    },
+    {
+      "path": "evidence/p0-preparation-20261001/preparation-checks.json",
+      "sha256": "acd3a90ab7bd7758a7f2bdc28de69e454297e926a873d2ab5422f2ab0b6ff98d"
+    }
+  ]
+}

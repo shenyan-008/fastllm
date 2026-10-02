@@ -3660,3 +3660,129 @@ void FastllmNcclReduce(void* data, void* dest, int count, int dataType, int root
         checkCudaErrors("Error: CUDA error when synchronizing NCCL reduce!", syncState);
     }
 }
+
+// PP owns two independent NCCL groups. Keep this implementation separate from
+// the historical process-global communicator above: FastllmInitNccl(stage1)
+// would otherwise destroy stage0's communicator and make the two worker pools
+// race on one rank map.
+struct FastllmNcclGroup {
+    std::vector<int> devices;
+    std::map<int, ncclComm_t> comms;
+    std::map<int, int> ranks;
+};
+
+FastllmNcclGroup *FastllmCreateNcclGroup(const std::vector<int> &devices) {
+    std::vector<int> unique;
+    for (int device : devices) {
+        if (std::find(unique.begin(), unique.end(), device) == unique.end()) {
+            unique.push_back(device);
+        }
+    }
+    if (unique.size() <= 1) return nullptr;
+    auto *group = new FastllmNcclGroup();
+    group->devices = unique;
+    std::vector<ncclComm_t> comms(unique.size(), nullptr);
+    for (int device : unique) {
+        if (cudaSetDevice(device) != cudaSuccess) {
+            cudaGetLastError();
+            delete group;
+            return nullptr;
+        }
+        for (int peer : unique) {
+            if (peer == device) continue;
+            int canAccess = 0;
+            if (cudaDeviceCanAccessPeer(&canAccess, device, peer) != cudaSuccess || !canAccess) {
+                cudaGetLastError();
+                delete group;
+                return nullptr;
+            }
+            cudaError_t peerState = cudaDeviceEnablePeerAccess(peer, 0);
+            if (peerState == cudaErrorPeerAccessAlreadyEnabled) {
+                cudaGetLastError();
+            } else if (peerState != cudaSuccess) {
+                cudaGetLastError();
+                delete group;
+                return nullptr;
+            }
+        }
+    }
+    const ncclResult_t init = ncclCommInitAll(comms.data(), (int)unique.size(), unique.data());
+    if (init != ncclSuccess) {
+        for (ncclComm_t comm : comms) if (comm) ncclCommDestroy(comm);
+        delete group;
+        return nullptr;
+    }
+    for (size_t i = 0; i < unique.size(); ++i) {
+        group->comms[unique[i]] = comms[i];
+        group->ranks[unique[i]] = (int)i;
+    }
+    return group;
+}
+
+void FastllmDestroyNcclGroup(FastllmNcclGroup *group) {
+    if (group == nullptr) return;
+    for (const auto &item : group->comms) {
+        cudaSetDevice(item.first);
+        ncclCommDestroy(item.second);
+    }
+    delete group;
+}
+
+static ncclComm_t FastllmNcclGroupComm(
+        FastllmNcclGroup *group, int deviceId, int &rank) {
+    if (group == nullptr) return nullptr;
+    const auto comm = group->comms.find(deviceId);
+    const auto rankIt = group->ranks.find(deviceId);
+    if (comm == group->comms.end() || rankIt == group->ranks.end()) return nullptr;
+    rank = rankIt->second;
+    return comm->second;
+}
+
+bool FastllmNcclGroupAllReduce(FastllmNcclGroup *group, void *data, void *dest,
+                               int count, int dataType, int deviceId) {
+    int rank = -1;
+    ncclComm_t comm = FastllmNcclGroupComm(group, deviceId, rank);
+    ncclDataType_t type = ncclFloat;
+    if (comm == nullptr || data == nullptr || dest == nullptr || count <= 0 ||
+        !FastllmNcclResolveDataType(dataType, type, "PP AllReduce")) return false;
+    const ncclResult_t begin = ncclGroupStart();
+    if (begin != ncclSuccess) return false;
+    const ncclResult_t result = ncclAllReduce(
+        data, dest, count, type, ncclSum, comm, cudaStreamPerThread);
+    const ncclResult_t end = ncclGroupEnd();
+    return result == ncclSuccess && end == ncclSuccess;
+}
+
+bool FastllmNcclGroupBroadcast(FastllmNcclGroup *group, void *data, void *recv,
+                               int count, int dataType, int root, int deviceId) {
+    int rank = -1, rootRank = -1;
+    ncclComm_t comm = FastllmNcclGroupComm(group, deviceId, rank);
+    if (group != nullptr) {
+        auto rootIt = group->ranks.find(root);
+        if (rootIt != group->ranks.end()) rootRank = rootIt->second;
+    }
+    ncclDataType_t type = ncclFloat;
+    if (comm == nullptr || data == nullptr || recv == nullptr || count <= 0 ||
+        rootRank < 0 || !FastllmNcclResolveDataType(dataType, type, "PP Broadcast")) return false;
+    const ncclResult_t begin = ncclGroupStart();
+    if (begin != ncclSuccess) return false;
+    const ncclResult_t result = ncclBroadcast(
+        data, recv, count, type, rootRank, comm, cudaStreamPerThread);
+    const ncclResult_t end = ncclGroupEnd();
+    return result == ncclSuccess && end == ncclSuccess;
+}
+
+bool FastllmNcclGroupAllGather(FastllmNcclGroup *group, const void *data, void *dest,
+                               int count, int dataType, int deviceId) {
+    int rank = -1;
+    ncclComm_t comm = FastllmNcclGroupComm(group, deviceId, rank);
+    ncclDataType_t type = ncclFloat;
+    if (comm == nullptr || data == nullptr || dest == nullptr || count <= 0 ||
+        !FastllmNcclResolveDataType(dataType, type, "PP AllGather")) return false;
+    const ncclResult_t begin = ncclGroupStart();
+    if (begin != ncclSuccess) return false;
+    const ncclResult_t result = ncclAllGather(
+        data, dest, count, type, comm, cudaStreamPerThread);
+    const ncclResult_t end = ncclGroupEnd();
+    return result == ncclSuccess && end == ncclSuccess;
+}

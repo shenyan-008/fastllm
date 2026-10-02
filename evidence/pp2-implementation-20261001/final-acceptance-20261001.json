@@ -1,0 +1,82 @@
+{
+  "status": "PASS",
+  "run": "evidence/pp2-implementation-20261001/run-20261001-204855",
+  "library": "/mnt/nvme/LLM/0925/fastllm-tp5-pp2/build-sm75/fastllm-defense/tools/ftllm/libfastllm_tools.so",
+  "library_sha256": "62705867a835532c07292c26ad425427c49ac79077d5a8ce6f9ef98a5a37626d",
+  "model": "/mnt/nvme/Qwen/Qwen3.8-Flash-Next-NVFP4",
+  "physical_gpus": "0-9",
+  "tp": "TP5×PP2",
+  "mtp": 1,
+  "context": 8192,
+  "rss_peak_gib": 8.6364,
+  "swap_peak_kb": 0,
+  "startup_ready": true,
+  "live_library_verified": true,
+  "mtp_verified_total": 11,
+  "mtp_verified_during_requests": 6,
+  "peer_handoffs": 79,
+  "nccl_direct_pointer_channels": 20,
+  "ple_host_bytes": 0,
+  "ple_disk_bytes": 51200245760,
+  "stage_final_layers": [
+    [
+      "0",
+      "0",
+      "23"
+    ],
+    [
+      "0",
+      "1",
+      "23"
+    ],
+    [
+      "0",
+      "2",
+      "23"
+    ],
+    [
+      "0",
+      "3",
+      "23"
+    ],
+    [
+      "0",
+      "4",
+      "23"
+    ],
+    [
+      "1",
+      "0",
+      "47"
+    ],
+    [
+      "1",
+      "1",
+      "47"
+    ],
+    [
+      "1",
+      "2",
+      "47"
+    ],
+    [
+      "1",
+      "3",
+      "47"
+    ],
+    [
+      "1",
+      "4",
+      "47"
+    ]
+  ],
+  "short_answer": "391",
+  "long_prompt_tokens": 8154,
+  "long_total_tokens": 8161,
+  "long_answer": "K314159",
+  "overflow_http_status": 400,
+  "overflow_code": 400,
+  "child_returncode": 143,
+  "fatal_errors": [],
+  "cpu_tests": "11/11 CTest + 14/14 runner checks"
+}

@@ -24,7 +24,27 @@ namespace fastllm {
         ~Qwen4ExpModel() override;
 
         void InitParams() override;
+        ModelContextSpec GetContextSpec() const override {
+            // Only a shrink-only admission limit is supported by this layout.
+            return {false, true, "text_config."};
+        }
         bool RetainCudaWorkspace() const override;
+
+        void OnWeightsCreated(const std::set<std::string> &names) override;
+        int GetWeightLoadPriority(const std::string &name,
+            const std::vector<std::pair<std::string, DataType>> &mapped) const override;
+        bool ShouldLoadWeightSeriallyBeforeOthers(const std::string &name,
+            const std::vector<std::pair<std::string, DataType>> &mapped) const override;
+        void OnWeightLoadGroupStarted(const std::set<std::string> &names) override;
+        void OnWeightLoadGroupFinished() override;
+        bool WantsChunkedWeight(const std::string &name) const override;
+        std::string ChunkedWeightPair(const std::string &name) const override;
+        uint64_t ChunkedWeightBytes(const std::string &name,
+                                    uint64_t totalBytes) const override;
+        bool ConsumeWeightChunk(const std::string &name,
+                const std::vector<uint64_t> &shape, const std::string &dtype,
+                uint64_t offset, const uint8_t *bytes, size_t byteCount) override;
+        void FinishChunkedWeight(const std::string &name) override;
 
         std::map<std::string, std::vector<std::pair<std::string, DataType>>>
         GetTensorMap(const std::vector<std::string> &tensorNames) override;
@@ -84,14 +104,94 @@ namespace fastllm {
         struct MtpRuntimeState;
         struct ThreadTpState;
         std::unique_ptr<ThreadTpState> threadTpState;
+        // Non-null only for the PP2 root. Stage 0 remains in threadTpState;
+        // stage 1 owns an independent worker/NCCL group and rank models.
+        std::unique_ptr<ThreadTpState> pipelineStage1;
+        std::mutex pipelineForwardMutex;
         ThreadTpState *threadTpOwner = nullptr;
         int threadTpRank = -1;
+        int stageId = 0;
+        int stageBegin = 0;
+        int stageEnd = 48;
+        // Set only for the PP2 serial handoff.  The pointers are borrowed for
+        // one worker call and never outlive the parent ForwardThreadTp frame.
+        bool pipelineStageActive = false;
+        const Data *pipelineInputHidden = nullptr;
+        Data *pipelineOutputHidden = nullptr;
+        static GenerationConfig BuildWarmupGenerationConfig(
+                int length, int decodeSteps, bool sampling, bool requireTpMtp) {
+            GenerationConfig config;
+            config.input_token_length = length;
+            config.output_token_limit = decodeSteps + 1;
+            // Required PP2 MTP cannot fall back to the ordinary TP sampler.
+            // Warm both prompt shapes with the same supported greedy profile.
+            if (sampling && !requireTpMtp) {
+                config.do_sample = true;
+                config.top_k = 10;
+                config.top_p = 0.8f;
+            }
+            return config;
+        }
+        static void ApplyStreamingNormOffset(const std::string &name, Data &data) {
+            // Match PrepareWeights before rank tensors borrow/upload sources.
+            // GDN linear_attn.norm stores absolute weights and must stay intact.
+            const bool offsetNorm =
+                name.find(".hc_norm.weight") != std::string::npos ||
+                name.find(".q_norm.weight") != std::string::npos ||
+                name.find(".k_norm.weight") != std::string::npos ||
+                name.find(".q_layernorm.weight") != std::string::npos ||
+                name.find(".k_layernorm.weight") != std::string::npos ||
+                name == "mtp.pre_fc_norm_embedding.weight" ||
+                name == "mtp.pre_fc_norm_hidden.weight" ||
+                name.find(".ple.norm_key.weight") != std::string::npos ||
+                name.find(".ple.norm_query.weight") != std::string::npos ||
+                name.find(".ple.norm_conv.weight") != std::string::npos;
+            if (!offsetNorm || data.dims.empty()) return;
+            data.ToDevice(DataDevice::CPU);
+            ToDataType(data, DataType::FLOAT32);
+            float *values = reinterpret_cast<float *>(data.cpuData);
+            for (uint64_t i = 0; i < data.Count(0); ++i) values[i] += 1.0f;
+        }
+        static void BuildPipelineVerificationInputs(
+                const std::vector<int> &tokens,
+                const std::vector<int> &positions,
+                Data &ids, Data &positionIds) {
+            const std::vector<float> tokenValues(tokens.begin(), tokens.end());
+            const std::vector<float> positionValues(positions.begin(), positions.end());
+            // Data's assignment aliases its allocation. Copy owned payloads
+            // before the temporaries die, since both buffers survive across
+            // stage workers and rejection/commit callbacks.
+            ids.CopyFrom(Data(DataType::FLOAT32,
+                {1, static_cast<int>(tokens.size())}, tokenValues));
+            positionIds.CopyFrom(Data(DataType::FLOAT32,
+                {1, static_cast<int>(positions.size())}, positionValues));
+        }
+        bool streamingTpLoad = false;
+        int streamingTpGroup = -1;
+        std::set<std::string> streamingTpNames;
+        std::vector<std::shared_ptr<Data>> pendingMtpGateChunk;
+        int pendingMtpGateStart = -1;
+        int pendingMtpGateCount = 0;
+        std::vector<std::shared_ptr<Data>> pendingMtpDownChunk;
+        int pendingMtpDownStart = -1;
+        int pendingMtpDownCount = 0;
+        void PrepareThreadTpRanks(ThreadTpState *state = nullptr);
+        void PrepareThreadTpWeights(const std::vector<std::string> &names,
+                                    ThreadTpState *state = nullptr);
         void InitThreadTp();
         void PrepareThreadTp();
         void ThreadTpAllReduce(Data &data);
         bool ThreadTpAllTrue(bool value);
         void RemoveThreadTpRequest(const Data *key);
         std::vector<int> ForwardThreadTp(
+                int batch, const Data &inputIds, const Data &attentionMask,
+                const Data &positionIds,
+                std::vector<std::pair<Data, Data>> &pastKeyValues,
+                const GenerationConfig &generationConfig,
+                const LastTokensManager &lastTokens,
+                std::vector<std::vector<float> *> *logits,
+                const Data *precomputedEmbedding = nullptr);
+        std::vector<int> ForwardPipelineSerial(
                 int batch, const Data &inputIds, const Data &attentionMask,
                 const Data &positionIds,
                 std::vector<std::pair<Data, Data>> &pastKeyValues,
