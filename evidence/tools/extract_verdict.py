@@ -43,16 +43,32 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--logdir", required=True)
     ap.add_argument("--rundir", required=True)
+    ap.add_argument("--tag", default="",
+                    help="本轮驱动的 tag（驱动写 <tag>-main.log；与 run-dir 目录名不保证相同）")
     args = ap.parse_args()
 
     server_log = newest(os.path.join(args.rundir, "*", "server.log"))
     restart_log = newest(os.path.join(args.rundir, "*", "server-restart.log"))
     # main 日志必须"属于本轮"：按 run-dir 的 tag 精确取名（driver 写的是 <tag>-main.log）；
     # 取不到就视为"无 lane B 窗口"（② 退化为全量分布），**绝不**用别轮的 *-main.log。
-    tag = os.path.basename(args.rundir.rstrip("/"))
-    main_log = os.path.join(args.logdir, f"{tag}-main.log")
-    if not os.path.exists(main_log):
-        main_log = ""
+    # 陈旧防护的基准取**本轮 run-dir 目录 mtime**（≈本轮起点），而不是 server.log 的 mtime：
+    # 主日志总在服停笔之前就不再增长，用 server.log 的 mtime 会把本轮正确的 main 日志误排除。
+    _start_mtime = os.path.getmtime(args.rundir) if os.path.exists(args.rundir) else 0.0
+    # main 日志必须属于本轮：驱动写 <tag>-main.log，而 tag 与 run-dir 目录名**不保证相同**
+    # （真机 r13：tag=random-seg-r13、run-dir=...-20261002j）⇒ 依次尝试 --tag、run-dir 目录名，
+    # 再回退到 logdir 内 mtime 不早于本轮 server.log 的最新 *-main.log（陈旧防护，绝不用别轮日志）。
+    main_log = ""
+    for _name in [c for c in (args.tag, os.path.basename(args.rundir.rstrip("/"))) if c]:
+        _candidate = os.path.join(args.logdir, f"{_name}-main.log")
+        if os.path.exists(_candidate):
+            main_log = _candidate
+            break
+    if not main_log:
+        for _candidate in glob.glob(os.path.join(args.logdir, "*-main.log")):
+            if os.path.getmtime(_candidate) < _start_mtime:
+                continue
+            if not main_log or os.path.getmtime(_candidate) > os.path.getmtime(main_log):
+                main_log = _candidate
     ab_compare = os.path.join(args.logdir, "output-ab-compare.log")
     # ⑤⑥ 的取数必须"属于本轮"：优先本轮 run-dir 内的产物；logdir 内回退时必须比本轮 server.log 更新。
     srv_mtime = os.path.getmtime(server_log) if server_log and os.path.exists(server_log) else 0.0
