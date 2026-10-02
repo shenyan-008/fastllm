@@ -1,7 +1,6 @@
 #include "utils.h"
 #include "json11.hpp"
 #include "utils/streaming_load_budget.h"
-#include "utils/streaming_bulk_reader.h"
 
 #include "model.h"
 #include "fastllm.h"
@@ -1094,48 +1093,6 @@ namespace fastllm {
 
         struct FP8E4M3ToFP32Manager fp8e4m3tofp32;
 
-        // 大块顺序预读（加载提速步骤 1a，默认关闭）。语义与
-        // fseek(fileName, data_offsets[0]) 后 fread(bytes) 完全相同：
-        // 读到的是该张量在文件中的原始字节。失败即回落到原有 fread 路径。
-        bool bulkReadTensor(void *destination, uint64_t bytes) const {
-            if (!fastllm::BulkReadEnabled()) {
-                return false;
-            }
-            auto &metrics = fastllm::GetBulkReadMetrics();
-            fastllm::StreamingBulkReader *reader = fastllm::BulkReaderFor(this->fileName);
-            if (reader == nullptr) {
-                metrics.fallbackReads.fetch_add(1);
-                return false;
-            }
-            const uint8_t *src = reader->ReadRange(this->data_offsets[0], bytes);
-            if (src == nullptr) {
-                metrics.fallbackReads.fetch_add(1);
-                return false;
-            }
-            std::memcpy(destination, src, static_cast<size_t>(bytes));
-            return true;
-        }
-
-        bool bulkReadOther(const SafeTensorItem &other, void *destination,
-                           uint64_t bytes) const {
-            if (!fastllm::BulkReadEnabled()) {
-                return false;
-            }
-            auto &metrics = fastllm::GetBulkReadMetrics();
-            fastllm::StreamingBulkReader *reader = fastllm::BulkReaderFor(other.fileName);
-            if (reader == nullptr) {
-                metrics.fallbackReads.fetch_add(1);
-                return false;
-            }
-            const uint8_t *src = reader->ReadRange(other.data_offsets[0], bytes);
-            if (src == nullptr) {
-                metrics.fallbackReads.fetch_add(1);
-                return false;
-            }
-            std::memcpy(destination, src, static_cast<size_t>(bytes));
-            return true;
-        }
-
         void CreateBufferWithScale(DataType dstType, SafeTensorItem &scale, SafeTensorItem *scale2 = nullptr) {
             bool isScalarScale = scale.len == 1 && scale.shape.size() <= 1;
             AssertInFastLLM(this->shape.size() >= 2 && (isScalarScale || scale.shape.size() >= 2),
@@ -1265,8 +1222,7 @@ namespace fastllm {
 #else
                         fseek(fw, this->data_offsets[0], 0);
 #endif
-                        size_t ret = bulkReadTensor(buffer, weightBytes)
-                                ? (size_t)weightBytes : fread(buffer, 1, weightBytes, fw);
+                        size_t ret = fread(buffer, 1, weightBytes, fw);
                         fclose(fw);
                         AssertInFastLLM(ret == weightBytes,
                                         "CreateBufferWithScale error: read compact E4M3 NVFP4 weight failed.");
@@ -1276,9 +1232,8 @@ namespace fastllm {
 #else
                         fseek(fs, scale.data_offsets[0], 0);
 #endif
-                        ret = bulkReadOther(scale, buffer + weightBytes, scaleBytesCount)
-                                ? (size_t)scaleBytesCount
-                                : fread(buffer + weightBytes, 1, scaleBytesCount, fs);
+                        ret = fread(buffer + weightBytes, 1,
+                                    scaleBytesCount, fs);
                         fclose(fs);
                         AssertInFastLLM(ret == scaleBytesCount,
                                         "CreateBufferWithScale error: read compact E4M3 NVFP4 scale failed.");
@@ -1296,8 +1251,7 @@ namespace fastllm {
 #else
                     fseek(fw, this->data_offsets[0], 0);
 #endif
-                    size_t ret = bulkReadTensor(packed.data(), this->bytes)
-                            ? (size_t)this->bytes : fread(packed.data(), 1, this->bytes, fw);
+                    size_t ret = fread(packed.data(), 1, this->bytes, fw);
                     fclose(fw);
                     AssertInFastLLM(ret == this->bytes,
                                     "CreateBufferWithScale error: read NVFP4_BLOCK_16 weight failed.");
@@ -1307,8 +1261,7 @@ namespace fastllm {
 #else
                     fseek(fs, scale.data_offsets[0], 0);
 #endif
-                    ret = bulkReadOther(scale, scaleBytes.data(), scale.bytes)
-                            ? (size_t)scale.bytes : fread(scaleBytes.data(), 1, scale.bytes, fs);
+                    ret = fread(scaleBytes.data(), 1, scale.bytes, fs);
                     fclose(fs);
                     AssertInFastLLM(ret == scale.bytes,
                                     "CreateBufferWithScale error: read NVFP4_BLOCK_16 scale failed.");
@@ -1343,8 +1296,7 @@ namespace fastllm {
 #else
                 fseek(fi, this->data_offsets[0], 0);
 #endif
-                size_t ret = bulkReadTensor(buffer, this->bytes)
-                        ? (size_t)this->bytes : fread(buffer, 1, this->bytes, fi);
+                size_t ret = fread(buffer, 1, this->bytes, fi);
                 fclose(fi);
                 AssertInFastLLM(ret == this->bytes && this->bytes == dataBytes,
                                 "CreateBufferWithScale error: scaled data bytes mismatch.");
@@ -1358,8 +1310,7 @@ namespace fastllm {
 #else
                     fseek(fs, scale.data_offsets[0], 0);
 #endif
-                    ret = bulkReadOther(scale, buffer + dataBytes, scale.bytes)
-                            ? (size_t)scale.bytes : fread(buffer + dataBytes, 1, scale.bytes, fs);
+                    ret = fread(buffer + dataBytes, 1, scale.bytes, fs);
                     fclose(fs);
                     AssertInFastLLM(ret == scale.bytes,
                                     "CreateBufferWithScale error: read NVFP4 scale failed.");
@@ -1435,10 +1386,8 @@ namespace fastllm {
             uint8_t *ori_weight = new uint8_t[this->bytes];
             uint8_t *ori_qzero  = new uint8_t[qzero.bytes];
             int ret;
-            ret = bulkReadTensor(ori_weight, this->bytes)
-                    ? (int)this->bytes : fread(ori_weight, 1, this->bytes, fweight);
-            ret = bulkReadOther(qzero, ori_qzero, qzero.bytes)
-                    ? (int)qzero.bytes : fread(ori_qzero , 1, qzero.bytes, fqzero);
+            ret = fread(ori_weight, 1, this->bytes, fweight);
+            ret = fread(ori_qzero , 1, qzero.bytes, fqzero);
             unsigned int* weight_int32 = (unsigned int*)ori_weight;
             unsigned int* qzero_int32  = (unsigned int*)ori_qzero;
             float* scale_f32 = (float*)scale.buffer;
@@ -1533,25 +1482,10 @@ namespace fastllm {
                                         (size_t)groups * sizeof(uint16_t);
                 buffer = new uint8_t[(size_t)rows * rowBytes];
                 const uint16_t *sourceScales = (const uint16_t*)scale.buffer;
-                // 大块顺序读时一次性读入整块打包权重（与原逐行 fread 读到的字节完全相同），
-                // 逐行 fread 在启用状态下才需要如此；关闭时完全走原路径。
-                std::vector<uint8_t> packedAll;
-                bool packedAllLoaded = false;
-                if (fastllm::BulkReadEnabled()) {
-                    packedAll.resize((size_t)rows * packedBytesPerRow);
-                    packedAllLoaded = bulkReadTensor(packedAll.data(),
-                            (uint64_t)rows * packedBytesPerRow);
-                }
                 std::vector<uint8_t> packedRow(packedBytesPerRow);
                 for (size_t row = 0; row < (size_t)rows; row++) {
                     uint8_t *dstRow = buffer + row * rowBytes;
-                    const uint8_t *rowSrc = packedRow.data();
-                    size_t ret = packedBytesPerRow;
-                    if (packedAllLoaded) {
-                        rowSrc = packedAll.data() + row * packedBytesPerRow;
-                    } else {
-                        ret = fread(packedRow.data(), 1, packedBytesPerRow, file);
-                    }
+                    size_t ret = fread(packedRow.data(), 1, packedBytesPerRow, file);
                     AssertInFastLLM(ret == packedBytesPerRow,
                                     "CreateBufferWithPackedInt4Group error: read packed row failed.");
                     // compressed-tensors stores q0 in the low nibble. Keep the
@@ -1559,7 +1493,7 @@ namespace fastllm {
                     for (size_t group = 0; group < (size_t)groups; group++) {
                         uint8_t *dstBlock = dstRow +
                             GetInt4Group32DataOffset(group, groups);
-                        const uint8_t *srcBlock = rowSrc + group * 16;
+                        const uint8_t *srcBlock = packedRow.data() + group * 16;
                         for (size_t i = 0; i < 16; i++) {
                             uint8_t value = srcBlock[i];
                             dstBlock[i] = (uint8_t)((value << 4) | (value >> 4));
@@ -1573,8 +1507,7 @@ namespace fastllm {
                 AssertInFastLLM(dstType == DataType::INT4_GROUP,
                                 "CreateBufferWithPackedInt4Group error: unsupported destination type.");
                 buffer = new uint8_t[this->bytes];
-                size_t ret = bulkReadTensor(buffer, this->bytes)
-                        ? (size_t)this->bytes : fread(buffer, 1, this->bytes, file);
+                size_t ret = fread(buffer, 1, this->bytes, file);
                 AssertInFastLLM(ret == this->bytes,
                                 "CreateBufferWithPackedInt4Group error: read packed weight failed.");
                 for (size_t i = 0; i < this->bytes; i++) {
@@ -1608,8 +1541,7 @@ namespace fastllm {
 #else
             fseek(file, this->data_offsets[0], 0);
 #endif
-            const size_t readBytes = bulkReadTensor(output, outputBytes)
-                    ? outputBytes : fread(output, 1, outputBytes, file);
+            const size_t readBytes = fread(output, 1, outputBytes, file);
             fclose(file);
             AssertInFastLLM(
                 readBytes == outputBytes,
@@ -1704,8 +1636,6 @@ namespace fastllm {
 
         void CreateBuffer(DataType dstType) {
             //printf("read %s from %s [%llu %llu] (%f M)\n", this->tensorName.c_str(), this->fileName.c_str(), this->data_offsets[0], this->data_offsets[0] + this->bytes, (float)this->bytes / 1e6);
-            // 只在"从该张量起点开始读"时允许复用大块预读缓冲：
-            // 于是 fseek(data_offsets[0]) 的语义仍然成立。
             FILE *fi = fopen(this->fileName.c_str(), "rb");
             int ret;
 #if defined(_WIN32) || defined(_WIN64)
@@ -1717,8 +1647,7 @@ namespace fastllm {
             if (this->dtype == "fastllm") {
                 ClearBuffer();
                 buffer = new uint8_t[this->bytes];
-                ret = bulkReadTensor(buffer, this->bytes)
-                        ? (size_t)this->bytes : fread(buffer, 1, this->bytes, fi);
+                ret = fread(buffer, 1, this->bytes, fi);
                 fclose(fi);
                 return;
             } else if (this->dtype == "F8_E4M3") {
@@ -1745,8 +1674,7 @@ namespace fastllm {
                 ClearBuffer();
                 buffer = new uint8_t[(size_t)len * sizeof(float)];
                 std::vector<uint8_t> ori(len);
-                ret = bulkReadTensor(ori.data(), len)
-                        ? (size_t)len : fread(ori.data(), sizeof(uint8_t), len, fi);
+                ret = fread(ori.data(), sizeof(uint8_t), len, fi);
                 float *dst = (float*)buffer;
                 for (int i = 0; i < len; i++) {
                     dst[i] = FP8E8M0ToFloat(ori[i]);
@@ -1760,8 +1688,7 @@ namespace fastllm {
                 ClearBuffer();
                 buffer = new uint8_t[(size_t)len * sizeof(int32_t)];
                 std::vector<int64_t> ori(len);
-                ret = bulkReadTensor(ori.data(), (uint64_t)len * sizeof(int64_t))
-                        ? (size_t)len : fread(ori.data(), sizeof(int64_t), len, fi);
+                ret = fread(ori.data(), sizeof(int64_t), len, fi);
                 int32_t *dst = (int32_t*)buffer;
                 for (int i = 0; i < len; i++) {
                     dst[i] = (int32_t)ori[i];
@@ -1787,12 +1714,10 @@ namespace fastllm {
             ClearBuffer();
             buffer = new uint8_t[(size_t)len * unitSize];
             if (dstType == srcType) {
-                ret = bulkReadTensor(buffer, this->bytes)
-                        ? (size_t)this->bytes : fread(buffer, 1, this->bytes, fi);
+                ret = fread(buffer, 1, this->bytes, fi);
             } else {
                 uint8_t *ori = new uint8_t[this->bytes];
-                ret = bulkReadTensor(ori, this->bytes)
-                        ? (size_t)this->bytes : fread(ori, 1, this->bytes, fi);
+                ret = fread(ori, 1, this->bytes, fi);
                 ConvertDataType(ori, srcType, buffer, dstType, len);
                 delete[] ori;
             }
@@ -5717,21 +5642,6 @@ namespace fastllm {
         printf("[Fastllm] bounded host load budget: limit=%llu bytes peak=%llu bytes.\n",
                (unsigned long long)loadBudget.Limit(),
                (unsigned long long)loadBudget.Peak());
-
-        // 大块顺序预读（步骤 1a）的计量：用于证明"全程大块读、零回落"。
-        // 未启用时打印一行 enabled=0，便于在日志里直接区分两种模式。
-        {
-            auto &bulk = fastllm::GetBulkReadMetrics();
-            printf("[Fastllm] bulk sequential read: enabled=%d block_bytes=%llu refills=%llu "
-                   "hits=%llu read_bytes=%llu fallback_reads=%llu fallback_reasons=%llu.\n",
-                   fastllm::BulkReadEnabled() ? 1 : 0,
-                   (unsigned long long)fastllm::StreamingBulkReader::ResolveBulkBytes(),
-                   (unsigned long long)bulk.refills.load(),
-                   (unsigned long long)bulk.bulkHits.load(),
-                   (unsigned long long)bulk.bulkBytes.load(),
-                   (unsigned long long)bulk.fallbackReads.load(),
-                   (unsigned long long)bulk.fallbackReasons.load());
-        }
 
         printf("\n");
         fflush(stdout);
