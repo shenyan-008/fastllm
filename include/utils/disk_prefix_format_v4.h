@@ -38,7 +38,30 @@ enum StorageObjectKind : uint32_t {
     kObjectLayout = 2,
     kObjectKvNode = 3,
     kObjectStateNode = 4,
+    // Route B（2026-10-02）：一个 256 token 块一条独立对象（内容寻址），状态对象只保存
+    // 链尾键 + 块数，不再保存"从开头到本点"的全部 KV 分块描述。
+    kObjectBlock = 5,
 };
+
+// ---------------------------------------------------------------------------
+// Route B: block-chained KV layout (对标 vLLM 16-token 链式哈希 / SGLang page 哈希 /
+// LMCache 256-token 一 chunk 一文件)。
+//
+// 每个块一条独立对象，块键链式：BlockKey_i = H(BlockKey_{i-1}, tokens_i, extra_i)。
+// 原始 token ID **绝不落盘**（§17.1），因此这里的 "tokens_i" 用该块 KV 分块描述的内容
+// 摘要（它是这些 token 的 KV 的确定性函数）+ 块内 token 数共同承诺；首块父键用固定种子。
+constexpr uint32_t kDefaultBlockTokens = 256;
+constexpr uint64_t kMaxBlockCount = 1ull << 22;   // 4M 块上限：防越界/防坏链无限循环
+// 块键的新域串；与 manifest-tree 的摘要域完全分开，互不可重解释。
+constexpr const char *kBlockChainDomain = "fastllm-block-chain-v1";
+// env FASTLLM_PREFIX_CACHE_BLOCK_TOKENS 可覆盖；默认 256（= 默认检查点间隔）。
+uint32_t BlockTokens();
+// 首块父键（固定种子），使第一块的键也是"前缀决定"的。
+std::string BlockGenesisKey();
+// H(parentKey, 块内 token 数, 块内容摘要)——preimage 为
+// "<parentKey>|<tokens>|<contentDigest>"，域为 kBlockChainDomain。
+std::string BlockChainKey(const std::string &parentKey, uint64_t tokens,
+                          const std::string &contentDigest);
 
 enum RecordType : uint32_t {
     kRecordObjectBatch = 1,

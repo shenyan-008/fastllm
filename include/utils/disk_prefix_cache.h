@@ -253,6 +253,21 @@ public:
     std::vector<CheckpointRow> ListCheckpoints(const std::string &exactIdentity,
         const std::string &familyIdentity, int maxLength, const std::string &kind,
         const std::string &prefix) const;
+    // -----------------------------------------------------------------------
+    // Route B（2026-10-02）：按块索引/恢复。
+    // 每个 256-token 块一条 `blocks` 行（catalog 投影，重建时从控制日志里的块对象复原）：
+    //   blocks(chain_key PK, identity, key, block_index, token_start, token_end,
+    //          parent, object_hash, bytes)
+    // chain_key = H(parent, 块内 token 数, 块内容摘要)，内容寻址且与前缀一一对应。
+    struct BlockRow {
+        std::string chainKey, parent, objectHash, identity, key;
+        uint64_t index = 0, tokenStart = 0, tokenEnd = 0, bytes = 0;
+    };
+    // 从链尾按 parent 反向走 count 步，返回**升序**（第 0 块在前）的块行。
+    // fail-closed：链尾块缺失返回 v4_block_missing；需要父块而父块缺失返回
+    // v4_block_parent_missing（绝不静默拼出一条错误链）。
+    bool ChainBlocks(const std::string &chainTip, uint64_t count,
+                     std::vector<BlockRow> &out, std::string &error) const;
     bool CommitCheckpoint(const std::string &key, const std::string &identity,
                           const std::vector<Object> &objects, const std::string &metadata,
                           uint64_t *outSequence, std::string &error);

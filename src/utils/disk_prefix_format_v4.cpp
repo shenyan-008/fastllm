@@ -112,6 +112,34 @@ std::string DomainDigest(const char *domain, const std::string &value) {
     return DomainDigest(domain, value.data(), value.size());
 }
 
+// Route B：块大小可被 env 覆盖；下限 64（再小会让块对象/索引条数爆炸），
+// 上限 1M。解析失败/非正数一律回落到默认 256。
+uint32_t BlockTokens() {
+    static const uint32_t value = [] {
+        const char *text = std::getenv("FASTLLM_PREFIX_CACHE_BLOCK_TOKENS");
+        const long long parsed = text != nullptr ? std::atoll(text) : 0;
+        long long chosen = parsed > 0 ? parsed : kDefaultBlockTokens;
+        if (chosen < 64) chosen = 64;
+        if (chosen > (1ll << 20)) chosen = 1ll << 20;
+        return uint32_t(chosen);
+    }();
+    return value;
+}
+
+std::string BlockGenesisKey() {
+    return DomainDigest(kBlockChainDomain, "fastllm-block-genesis");
+}
+
+std::string BlockChainKey(const std::string &parentKey, uint64_t tokens,
+                          const std::string &contentDigest) {
+    std::string preimage = parentKey;
+    preimage += '|';
+    preimage += std::to_string(tokens);
+    preimage += '|';
+    preimage += contentDigest;
+    return DomainDigest(kBlockChainDomain, preimage);
+}
+
 uint64_t AlignUp(uint64_t value, std::string &error) {
     if (value > std::numeric_limits<uint64_t>::max() - (kAlignment - 1)) {
         error = "v4_size_overflow";
@@ -228,7 +256,7 @@ bool DecodeObjectTable(const char *data, size_t size, std::vector<ObjectEntry> &
         value.bytes = GetU64(entry + 8);
         value.offset = GetU64(entry + 16);
         value.hash.assign(entry + 24, 64);
-        if (value.kind < kObjectData || value.kind > kObjectStateNode) {
+        if (value.kind < kObjectData || value.kind > kObjectBlock) {
             return Fail(error, "v4_object_kind");
         }
         if (value.bytes == 0 || value.bytes > kMaxObjectBytes) {

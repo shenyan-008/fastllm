@@ -414,6 +414,204 @@ uint64_t CatalogBudget(size_t rows) {
     Check(rows<=size_t(INT64_MAX/65536)-16,"cache_catalog_budget_overflow");
     return std::max<uint64_t>(CatalogHeadroom,(uint64_t(rows)+16)*65536);
 }
+
+// ---------------------------------------------------------------------------
+// Route B（2026-10-02）：block-chained KV layout helpers.
+//
+// 背景（要修的问题）：每个检查点把"从开头到本点的全部 KV 分块描述"重复序列化成一个
+// 大 state 对象（实测 177.75 B/token；256K token 时 >8 MiB 单对象上限 ⇒ 长上下文检查点
+// "发布成功但读不回"）。Route B 把 KV 描述按块（默认 256 token）拆成**每条一块**的
+// 内容寻址对象，状态对象只留链尾键 + 块数，因此不再有"随上下文增长的单一对象"。
+struct RouteBBlock {
+    uint64_t index = 0, tokenStart = 0, tokenEnd = 0;
+    Json::array kv;
+};
+
+// bundle 的 token 区间：所有 segments 必须同 begin/tokens（与 Import 的分组口径一致）。
+bool BundleSpan(const Json &bundle, uint64_t &begin, uint64_t &tokens, std::string &error) {
+    if (!bundle.is_object()) { error = "v4_block_bundle"; return false; }
+    const auto &segments = bundle["segments"].array_items();
+    if (segments.empty()) { error = "v4_block_bundle_segments"; return false; }
+    const Json &first = segments.front();
+    if (!first["begin"].is_number() || !first["tokens"].is_number()) {
+        error = "v4_block_bundle_range";
+        return false;
+    }
+    if (first["begin"].int_value() < 0 || first["tokens"].int_value() <= 0 ||
+        first["tokens"].int_value() > (1 << 20)) {
+        error = "v4_block_bundle_range";
+        return false;
+    }
+    begin = uint64_t(first["begin"].int_value());
+    tokens = uint64_t(first["tokens"].int_value());
+    for (const auto &segment : segments) {
+        if (segment["begin"].int_value() != int(begin) ||
+            segment["tokens"].int_value() != int(tokens)) {
+            error = "v4_block_mixed_bundle_range";
+            return false;
+        }
+    }
+    return true;
+}
+
+// Route B 只作用于"真正的 KV bundle 描述"数组（每条含非空 segments）。历史形态里
+// kv 也可能是扁平的 {sha256,bytes} 引用数组（例如 hostlimit 夹具把分块直接列在 kv 下）；
+// 那种形态必须继续走旧扁平路径，不能被误判成块链而拒绝。
+bool RouteBEligible(const Json::array &kv) {
+    if (kv.empty()) return false;
+    for (const auto &bundle : kv) {
+        if (!bundle.is_object() || !bundle["segments"].is_array() ||
+            bundle["segments"].array_items().empty()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// 把完整 kv 数组切成块。块边界按**绝对 token 网格**（blockTokens）对齐，bundle 按
+// begin 归块；因此同一前缀在不同检查点里切出的块逐字节相同（可内容寻址去重）。
+// fail-closed：
+//   · 区间有洞 → v4_block_gap；有重叠 → v4_block_overlap；
+//   · 第一块不是从 token 0 开始（缺少父链）→ v4_block_parent_missing；
+//   · bundle 跨块（begin 未对齐/块小于 bundle）→ v4_block_aligned。
+bool SplitBlocks(const Json::array &kv, uint32_t blockTokens,
+                 std::vector<RouteBBlock> &out, std::string &error) {
+    out.clear();
+    if (kv.empty() || blockTokens == 0) { error = "v4_block_empty_kv"; return false; }
+    std::map<uint64_t, uint64_t> spans;   // begin -> end（严格连续校验）
+    for (const auto &bundle : kv) {
+        uint64_t begin = 0, tokens = 0;
+        if (!BundleSpan(bundle, begin, tokens, error)) return false;
+        const uint64_t end = begin + tokens;
+        auto inserted = spans.emplace(begin, end);
+        if (!inserted.second && inserted.first->second != end) { error = "v4_block_overlap"; return false; }
+        if (begin % blockTokens + tokens > blockTokens) { error = "v4_block_aligned"; return false; }
+    }
+    uint64_t cursor = 0;
+    for (const auto &span : spans) {
+        if (span.first != cursor) {
+            error = (cursor == 0) ? "v4_block_parent_missing" : "v4_block_gap";
+            return false;
+        }
+        cursor = span.second;
+    }
+    const uint64_t total = cursor;
+    std::map<uint64_t, size_t> positionByBlock;
+    for (const auto &bundle : kv) {
+        uint64_t begin = 0, tokens = 0;
+        if (!BundleSpan(bundle, begin, tokens, error)) return false;
+        const uint64_t blockIndex = begin / blockTokens;
+        auto found = positionByBlock.find(blockIndex);
+        if (found == positionByBlock.end()) {
+            RouteBBlock block;
+            block.index = blockIndex;
+            block.tokenStart = blockIndex * uint64_t(blockTokens);
+            block.tokenEnd = std::min<uint64_t>(total, block.tokenStart + uint64_t(blockTokens));
+            const size_t position = out.size();
+            out.push_back(std::move(block));
+            positionByBlock.emplace(blockIndex, position);
+            found = positionByBlock.find(blockIndex);
+        }
+        out[found->second].kv.push_back(bundle);
+    }
+    std::sort(out.begin(), out.end(),
+              [](const RouteBBlock &a, const RouteBBlock &b) { return a.index < b.index; });
+    return true;
+}
+
+// 块内容摘要：只绑该块的 KV 分块描述（不含链字段），保证同一前缀切出的块摘要相同。
+std::string BlockContentDigest(const Json::array &kv) {
+    return DiskPrefixCache::Digest(Json(kv).dump_compact());
+}
+
+struct RouteBChain {
+    bool enabled = false;
+    std::string tip;
+    uint64_t blockCount = 0, chainedTokens = 0, blockTokens = 0;
+    std::vector<Json> objects;   // 每条块的完整对象文本（转成 Json 便于插入 objects 列表）
+};
+
+// 由完整 kv 数组构建块对象 + 链尾键。父键固定种子起步；块键为
+// H(parent, 块内 token 数, 块内容摘要)，与 vLLM/SGLang/LMCache 的链式哈希同构。
+bool BuildBlockChain(const Json::array &kv, RouteBChain &out, std::string &error) {
+    out = RouteBChain();
+    std::vector<RouteBBlock> blocks;
+    const uint32_t blockTokens = prefix_v4::BlockTokens();
+    if (!SplitBlocks(kv, blockTokens, blocks, error)) return false;
+    if (blocks.size() > prefix_v4::kMaxBlockCount) { error = "v4_block_count"; return false; }
+    std::string parent = prefix_v4::BlockGenesisKey();
+    for (const auto &block : blocks) {
+        const std::string content = BlockContentDigest(block.kv);
+        const uint64_t tokens = block.tokenEnd - block.tokenStart;
+        const std::string chainKey = prefix_v4::BlockChainKey(parent, tokens, content);
+        if (!prefix_v4::IsDigest(chainKey) || !prefix_v4::IsDigest(content)) {
+            error = "v4_block_digest";
+            return false;
+        }
+        const Json object = Json::object{
+            {"domain", "fastllm-block-v1"},
+            {"index", double(block.index)},
+            {"token_start", double(block.tokenStart)},
+            {"token_end", double(block.tokenEnd)},
+            {"tokens", double(tokens)},
+            {"parent", parent},
+            {"chain_key", chainKey},
+            {"content", content},
+            {"kv", Json(block.kv)},
+        };
+        out.objects.push_back(object);
+        parent = chainKey;
+    }
+    out.enabled = true;
+    out.tip = parent;
+    out.blockCount = blocks.size();
+    out.chainedTokens = blocks.empty() ? 0 : blocks.back().tokenEnd;
+    out.blockTokens = blockTokens;
+    return true;
+}
+
+// 从块对象里解析一条 catalog blocks 行（重建/提交/自检共用同一口径）。
+bool ParseBlockRow(const Json &block, DiskPrefixV4Store::BlockRow &row, std::string &error) {
+    if (!block.is_object()) { error = "v4_block_object"; return false; }
+    const auto &chainKey = block["chain_key"];
+    const auto &parent = block["parent"];
+    const auto &content = block["content"];
+    if (!chainKey.is_string() || !parent.is_string() || !content.is_string() ||
+        !prefix_v4::IsDigest(chainKey.string_value()) ||
+        !prefix_v4::IsDigest(parent.string_value()) ||
+        !prefix_v4::IsDigest(content.string_value())) {
+        error = "v4_block_object";
+        return false;
+    }
+    if (!block["index"].is_number() || !block["token_start"].is_number() ||
+        !block["token_end"].is_number() || !block["tokens"].is_number() ||
+        !block["kv"].is_array()) {
+        error = "v4_block_object";
+        return false;
+    }
+    row.chainKey = chainKey.string_value();
+    row.parent = parent.string_value();
+    row.index = uint64_t(block["index"].number_value());
+    row.tokenStart = uint64_t(block["token_start"].number_value());
+    row.tokenEnd = uint64_t(block["token_end"].number_value());
+    if (row.tokenEnd < row.tokenStart ||
+        uint64_t(block["tokens"].number_value()) != row.tokenEnd - row.tokenStart) {
+        error = "v4_block_object";
+        return false;
+    }
+    // 链完整性：块键必须能由 (parent, token 数, 内容摘要) 复算出来。
+    if (prefix_v4::BlockChainKey(row.parent, row.tokenEnd - row.tokenStart,
+                                 content.string_value()) != row.chainKey) {
+        error = "v4_block_chain_mismatch";
+        return false;
+    }
+    if (BlockContentDigest(block["kv"].array_items()) != content.string_value()) {
+        error = "v4_block_content_mismatch";
+        return false;
+    }
+    return true;
+}
+
 void FaultPoint(const char *name) {
 #ifdef FASTLLM_DISK_PREFIX_CACHE_TESTING
     const char *point=std::getenv("FASTLLM_DISK_CACHE_FAILPOINT");
@@ -1647,8 +1845,39 @@ Json DiskPrefixCache::ReadSession::Load(const std::string &key,const std::string
         const auto found=state->v4Objects.find(stateHash);
         Check(found!=state->v4Objects.end(),"missing_cache_record");
         if (found==state->v4Objects.end()) return Json();
-        std::string stateError; const auto value=Json::parse(found->second,stateError);
+        std::string stateError; auto value=Json::parse(found->second,stateError);
         if (!stateError.empty() || !value.is_object()) Check(false,"cache_state_json");
+        // Route B（2026-10-02）：紧凑状态对象只带 chain_tip/block_count，不含累计 kv 数组。
+        // 这里按块链取回各块对象，把它们的 kv 数组按块顺序**合成回旧形态的 state["kv"]**，
+        // 使模型侧 Import / 父检查点继承路径零改动。块对象已由 Load 一并取回。
+        if (value["chain_tip"].is_string() && value["block_count"].is_number()) {
+            std::vector<DiskPrefixV4Store::BlockRow> blocks;
+            std::string chainError;
+            if (!state->owner->v4->ChainBlocks(value["chain_tip"].string_value(),
+                    uint64_t(value["block_count"].number_value()), blocks, chainError)) {
+                Check(false,chainError.empty()?"v4_block_missing":chainError.c_str());
+                return Json();
+            }
+            Json::array kv;
+            for (const auto &block : blocks) {
+                const auto item=state->v4Objects.find(block.objectHash);
+                Check(item!=state->v4Objects.end(),"v4_block_missing");
+                if (item==state->v4Objects.end()) return Json();
+                std::string blockError; const auto blockObject=Json::parse(item->second,blockError);
+                if (!blockError.empty() || !blockObject.is_object() || !blockObject["kv"].is_array())
+                    Check(false,"v4_block_object");
+                DiskPrefixV4Store::BlockRow parsed;
+                std::string rowError;
+                if (!ParseBlockRow(blockObject,parsed,rowError)) {
+                    Check(false,rowError.empty()?"v4_block_object":rowError.c_str());
+                    return Json();
+                }
+                for (const auto &bundle : blockObject["kv"].array_items()) kv.push_back(bundle);
+            }
+            auto fields=value.object_items();
+            fields["kv"]=Json(kv);
+            value=Json(fields);
+        }
         Refs refs; CollectRefs(value,refs);
         for (const auto &ref:refs) state->allowed[ref.first]=ref.second;
         return value;
@@ -2633,13 +2862,40 @@ struct DiskPrefixV4Store::Impl {
               "invalid_checkpoint_metadata");
         // 注意：引用合法性 / raw tokens 的校验已在请求线程同步做过（必须当场拒绝），
         // 这里不再重复遍历（§17.1 规则不变，只是把"拒绝"留在调用方能看到的线程上）。
+        //
+        // Route B（2026-10-02）：把"从开头到本点的全部 KV 分块描述"按 256-token 块拆成
+        // **每条一块**的内容寻址对象；状态对象只保留标量 + chain_tip + 块数/token 数 +
+        // linear/spec 引用，于是单对象大小不再随上下文增长（旧形态就是那个 177.75 B/token
+        // 的大 state 对象）。编码器（无 kv 数组）与已装配对象路径保持旧扁平语义不变。
+        RouteBChain chain;
+        Json compactValue = value;
+        if (!value["kv"].is_null()) {
+            Check(value["kv"].is_array(), "v4_block_kv_type");
+            const Json::array &kv = value["kv"].array_items();
+            if (RouteBEligible(kv)) {
+                std::string blockError;
+                // 注意：BuildBlockChain 必须**先求值**再取错误串——同一函数调用的实参求值
+                // 顺序是未指定的，写成 Check(BuildBlockChain(...), blockError.empty()?...) 会
+                // 在部分编译器上先算第二个实参、拿到空错误的兜底串（实测 GCC 即如此）。
+                const bool chainOk = BuildBlockChain(kv, chain, blockError);
+                Check(chainOk, blockError.empty() ? "v4_block_chain" : blockError.c_str());
+                auto fields = value.object_items();
+                fields.erase("kv");
+                fields["chain_tip"] = chain.tip;
+                fields["block_count"] = double(chain.blockCount);
+                fields["chained_tokens"] = double(chain.chainedTokens);
+                fields["block_tokens"] = double(chain.blockTokens);
+                compactValue = Json(fields);
+            }
+        }
         const auto encodeStart = std::chrono::steady_clock::now();
-        const std::string stateText = MetadataText(value);
+        const std::string stateText = MetadataText(compactValue);
         // S1-2 修复（2026-10-02，对标审计 P0-1）：**写入侧必须与解码侧对称校验**。
         // 真机实证（random-seg r7，catalog 只读查询）：28 个 state 对象（kind=4）超过解码侧
         // 8 MiB 上限（最大 13,833,448 B ≈ 13.2 MiB）⇒ 检查点"发布成功但读不回"
         // （Load 侧在 v4_object_list_bytes 处直接拒绝），只在运行期表现为 ++failed 与 CACHE-WARN。
         // 这里在**发布前**就 fail-closed：宁可显式丢点，也绝不发布一个读不回来的检查点。
+        // Route B 之后状态正文已是 O(1)（标量 + 链尾键），本检查自然长期成立。
         Check(stateText.size() <= prefix_v4::kMaxObjectBytes, "v4_state_exceeds_decode_limit");
         const uint64_t encodeNs = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - encodeStart).count());
@@ -2648,10 +2904,17 @@ struct DiskPrefixV4Store::Impl {
         const uint64_t hashNs = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - hashStart).count());
         owner->AddMetadataTiming(0, encodeNs, hashNs, stateText.size());
-        const std::string descriptor = Json(Json::object{{"family",family},{"kind",kind},
+        Json::object descriptorFields = Json::object{{"family",family},{"kind",kind},
             {"length",double(value["length"].int_value())},{"dtype",FieldString(value,"kv_dtype")},
             {"provenance",FieldString(value,"provenance")},{"prefix",value["prefix"].string_value()},
-            {"created",double(NowNs())},{"state",stateHash}}).dump();
+            {"created",double(NowNs())},{"state",stateHash}};
+        if (chain.enabled) {
+            descriptorFields["chain_tip"] = chain.tip;
+            descriptorFields["block_count"] = double(chain.blockCount);
+            descriptorFields["chained_tokens"] = double(chain.chainedTokens);
+            descriptorFields["block_tokens"] = double(chain.blockTokens);
+        }
+        const std::string descriptor = Json(descriptorFields).dump();
         // 预检扫描：只走 Bare 查询——Checkpoints() 会先 DrainForRead，而队首正是本笔
         // （备菜线程等自己 = 自锁，与 ERR 230 同类）。
         const auto scanStart = std::chrono::steady_clock::now();
@@ -2671,7 +2934,7 @@ struct DiskPrefixV4Store::Impl {
         owner->AddPrecheckTiming(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - scanStart).count()));
         std::vector<Object> objects;
-        objects.reserve(job.staged.size() + 1);
+        objects.reserve(job.staged.size() + chain.objects.size() + 1);
         for (auto &chunk : job.staged) {
             Object object;
             object.hash = chunk.first; object.kind = prefix_v4::kObjectData;
@@ -2679,6 +2942,16 @@ struct DiskPrefixV4Store::Impl {
             objects.push_back(std::move(object));
         }
         job.staged.clear();
+        // Route B：块对象进 objects 列表；root 将直接指向状态对象（不再有随上下文变长的
+        // ObjectList 清单），可达性由 blocks 链索引 + 状态里的引用决定。
+        for (const auto &block : chain.objects) {
+            const std::string blockText = block.dump_compact();
+            Object object;
+            object.hash = DiskPrefixCache::Digest(blockText);
+            object.kind = prefix_v4::kObjectBlock;
+            object.bytes = blockText;
+            objects.push_back(std::move(object));
+        }
         Object stateObject;
         stateObject.hash = stateHash; stateObject.kind = prefix_v4::kObjectStateNode;
         stateObject.bytes = stateText;
@@ -2688,6 +2961,8 @@ struct DiskPrefixV4Store::Impl {
         // 对象 → 第 2 个及以后检查点的清单不完整（实测清单恒 80 条，而状态引用 79+64k 条）
         // → 重开后 Load 取不回全部对象 → invalid_chunk_reference → 该检查点永远不可用
         // （缓存只命中 2048）。
+        // Route B 下这段仍然必要：块对象引用的 KV 数据对象（本次新写的 + 被去重只引用的）
+        // 都必须登记，否则重开后链能走通、块却取不回。
         {
             std::set<std::string> staged;
             for (const auto &object : objects) staged.insert(object.hash);
@@ -2708,6 +2983,10 @@ struct DiskPrefixV4Store::Impl {
                 }
             };
             for (const char *field : {"kv","linear","speculative","linear_chunks","speculative_chunks"}) {
+                // Route B：kv 分块的可达性由块对象承载（Load / Compact / SelfCheck 逐块解析并
+                // 惰性校验），不再把 O(context) 条"只引用"条目塞进每次提交——这是"每检查点
+                // O(新增块)"而不是 O(context) 的关键。linear/spec 是独立小对象，仍必须登记。
+                if (chain.enabled && std::strcmp(field, "kv") == 0) continue;
                 const Json &child = value[field];
                 if (!child.is_null()) collect(child);
             }
@@ -2868,6 +3147,15 @@ struct DiskPrefixV4Store::Impl {
             "length INTEGER NOT NULL DEFAULT 0,dtype TEXT NOT NULL DEFAULT '',"
             "provenance TEXT NOT NULL DEFAULT '',prefix TEXT NOT NULL DEFAULT '',"
             "created INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(identity,key));"
+            // Route B：按块索引（每块一条）。权威源仍是控制日志里的块对象
+            // （kind=kObjectBlock，内容自带 chain_key/parent/token 区间/object_hash 推导），
+            // 本表只是可随时重建的投影。chain_key 本身就是内容寻址的（含块内容摘要），
+            // 故全局唯一，不按 identity 区分——同一块被不同检查点复用时只需一行。
+            "CREATE TABLE IF NOT EXISTS blocks(chain_key TEXT PRIMARY KEY,"
+            "identity TEXT NOT NULL DEFAULT '',key TEXT NOT NULL DEFAULT '',"
+            "block_index INTEGER NOT NULL,token_start INTEGER NOT NULL,token_end INTEGER NOT NULL,"
+            "parent TEXT NOT NULL,object_hash TEXT NOT NULL,bytes INTEGER NOT NULL);"
+            "CREATE INDEX IF NOT EXISTS blocks_object ON blocks(object_hash);"
             "CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);");
         // 旧表补列（顺序无关；新库/重建库这些列已存在，直接跳过）。
         EnsureCheckpointColumn(db, "family", "TEXT NOT NULL DEFAULT ''");
@@ -2918,6 +3206,22 @@ struct DiskPrefixV4Store::Impl {
     void SetMeta(const std::string &key, const std::string &value) {
         Statement put(database->value, "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)");
         put.Text(1, key); put.Text(2, value); put.Run();
+    }
+    // Route B：把一条块行写进 catalog 投影（提交/重建/压缩三条路径共用同一口径）。
+    static void InsertBlockRow(Database &db, const DiskPrefixV4Store::BlockRow &row) {
+        Statement insert(db.value,
+            "INSERT OR REPLACE INTO blocks(chain_key,identity,key,block_index,token_start,"
+            "token_end,parent,object_hash,bytes) VALUES(?,?,?,?,?,?,?,?,?)");
+        insert.Text(1, row.chainKey);
+        insert.Text(2, row.identity);
+        insert.Text(3, row.key);
+        insert.Number(4, row.index);
+        insert.Number(5, row.tokenStart);
+        insert.Number(6, row.tokenEnd);
+        insert.Text(7, row.parent);
+        insert.Text(8, row.objectHash);
+        insert.Number(9, row.bytes);
+        insert.Run();
     }
     // §17.1（2026-09-30 修复③）：控制日志长度 = "投影水位"。凡往 **live control.log** 追加
     // 记录之后，都要在同一步刷新水位；否则下次 Open 会误判"投影落后"而白扫一遍全日志。
@@ -3080,8 +3384,11 @@ struct DiskPrefixV4Store::Impl {
         return true;
     }
     // §③：字节移交（move）而不是复制 —— 对象字节在本进程内已经不被使用。
+    // `outStaged`（可选）：true = 本次真的把字节排进了待写批次；false = 对象已存在/已在待写
+    // 表里（未重写）。Route B 用它保证"块对象一次写、永不重写"，并让 roots.bytes 只计新写。
     bool WriteObjectOwned(const std::string &hash, uint32_t kind, std::string &&bytes,
-                          std::string &error) {
+                          std::string &error, bool *outStaged = nullptr) {
+        if (outStaged != nullptr) *outStaged = false;
         ++objectCount;
         const uint64_t lookupStart = NowNs();
         const bool exists = HasObject(hash);
@@ -3101,6 +3408,7 @@ struct DiskPrefixV4Store::Impl {
         pendingBytes += bytes.size();
         pendingObjects.push_back({hash, kind, std::move(bytes)});
         stageNs += NowNs() - stageStart;
+        if (outStaged != nullptr) *outStaged = true;
         if (pendingBytes >= (uint64_t(8) << 20)) return FlushObjects(error);
         return true;
     }
@@ -3500,15 +3808,35 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             }
         }
         impl->quotaNs += NowNs() - quotaStart;
+        // Route B：描述符带 chain_tip（PrepareStagedJob 写入）时，root 直接指向状态对象，
+        // 不再生成"随上下文增长"的 ObjectList 清单——可达性由块链索引 + 状态引用决定。
+        bool chainRoot = false;
+        Json chainDescriptor;
+        if (checkpointMetadata != nullptr &&
+            checkpointMetadata->find("\"chain_tip\"") != std::string::npos) {
+            std::string descriptorError;
+            chainDescriptor = Json::parse(*checkpointMetadata, descriptorError);
+            chainRoot = descriptorError.empty() && chainDescriptor.is_object() &&
+                chainDescriptor["chain_tip"].is_string() &&
+                prefix_v4::IsDigest(chainDescriptor["chain_tip"].string_value()) &&
+                chainDescriptor["state"].is_string() &&
+                prefix_v4::IsDigest(chainDescriptor["state"].string_value());
+        }
+        // Route B：catalog 的块行随提交一起写。块对象**一次写、永不重写**——已经存在的块
+        // （WriteObjectOwned 会跳过）不再重复写行，也不计入本次新写字节，故每检查点的
+        // DB 写入 / roots.bytes 增量都是 O(新增块数)，不是 O(context)。
+        bool hasBlockObject = false;
+        for (const auto &object : objects) {
+            if (object.kind == prefix_v4::kObjectBlock) { hasBlockObject = true; break; }
+        }
+        if (chainRoot && !hasBlockObject) { error = "v4_block_missing"; return false; }
         // §③ 注意顺序：清单与总字节数必须在**移动字节之前**算好，否则 move 之后 size 变 0。
         std::vector<ObjectListEntry> list;
-        uint64_t total = 0;
         for (const auto &object : objects) {
             // 只引用条目：长度来自 bytesSize（对象已在库里）；新写条目：来自实际字节数。
             const uint64_t size = object.bytes.empty() ? object.bytesSize : object.bytes.size();
             if (size == 0) { error = "v4_object_size"; return false; }
             list.push_back({object.kind, size, object.hash});
-            total += object.bytes.size();          // 只引用不占本次新写入量
         }
         // 只引用对象的**批量**存在性校验：一次查询一批 hash（500/批），而不是每个 hash 一次
         // `HasObject()`。后者在 32K 检查点上约 896 次 prepare+query，实测让 commit 段多花
@@ -3542,26 +3870,66 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         FaultPoint("v4_data_write_before");
         impl->pendingObjects.reserve(impl->pendingObjects.size() + objects.size());
         const uint64_t writeStart = NowNs();
+        uint64_t total = 0;
+        std::vector<DiskPrefixV4Store::BlockRow> blockRows;
         for (auto &object : objects) {
             if (object.bytes.empty()) continue;   // 只引用：已在上面的批量校验里确认存在
-            if (!impl->WriteObjectOwned(object.hash, object.kind, std::move(object.bytes), error)) {
+            const uint64_t size = object.bytes.size();
+            // Route B：块行必须在字节被 move 走之前从块对象解析出来（内容自洽校验）。
+            DiskPrefixV4Store::BlockRow row;
+            bool haveRow = false;
+            if (chainRoot && object.kind == prefix_v4::kObjectBlock) {
+                std::string parseError;
+                const Json block = Json::parse(object.bytes, parseError);
+                std::string rowError;
+                if (parseError.empty() && ParseBlockRow(block, row, rowError)) {
+                    row.identity = identity; row.key = key;
+                    row.objectHash = object.hash; row.bytes = size;
+                    haveRow = true;
+                } else {
+                    error = (!rowError.empty() ? rowError : "v4_block_object");
+                    impl->writeObjectNs += NowNs() - writeStart;
+                    return false;
+                }
+            }
+            bool staged = false;
+            if (!impl->WriteObjectOwned(object.hash, object.kind, std::move(object.bytes), error,
+                                        &staged)) {
                 impl->writeObjectNs += NowNs() - writeStart;
                 return false;
             }
+            // 只有本次真的新写的对象才计入 roots.bytes：已存在的块/分片不重复记账，
+            // 才能与重建时的"唯一可达对象"口径一致（配额/淘汰判断依赖它）。
+            if (!staged) continue;
+            total += size;
+            if (haveRow) blockRows.push_back(std::move(row));
         }
         impl->writeObjectNs += NowNs() - writeStart;
         const uint64_t listStart = NowNs();
-        const std::vector<char> listBytes = EncodeObjectList(list);
-        const std::string listText(listBytes.data(), listBytes.size());
-        // S1-2 修复（2026-10-02，对标审计 P0-2）：清单也要与解码侧对称校验。
-        // 解码侧在 v4_object_list_count / v4_object_list_bytes 处硬拒（上限 4096 条 / 8 MiB），
-        // 而写入侧此前完全不校验 ⇒ 长上下文（约 13 万 token 起）会"发布成功但读不回"。
-        Check(list.size() <= prefix_v4::kMaxObjectListEntries, "v4_manifest_exceeds_decode_limit");
-        Check(listText.size() <= prefix_v4::kMaxObjectBytes, "v4_manifest_exceeds_decode_limit");
-        const std::string rootHash = DiskPrefixCache::Digest(listText);
-        // The list object is itself stored, so the root hash resolves to bytes.
-        if (!impl->WriteObject(rootHash, kObjectKvNode, listText, error)) return false;
-        impl->rootListNs += NowNs() - listStart;
+        std::string rootHash;
+        if (chainRoot) {
+            // 状态对象本体就是 root：它已在 objects 里（新写或只引用），Load 由 ObjectBytes 取回。
+            rootHash = chainDescriptor["state"].string_value();
+            bool present = false;
+            for (const auto &entry : list) {
+                if (entry.hash == rootHash) { present = true; break; }
+            }
+            if (!present) { error = "v4_block_state_missing"; return false; }
+            impl->rootListNs += NowNs() - listStart;
+        } else {
+            const std::vector<char> listBytes = EncodeObjectList(list);
+            const std::string listText(listBytes.data(), listBytes.size());
+            // S1-2 修复（2026-10-02，对标审计 P0-2）：清单也要与解码侧对称校验。
+            // 解码侧在 v4_object_list_count / v4_object_list_bytes 处硬拒（上限 4096 条 / 8 MiB），
+            // 而写入侧此前完全不校验 ⇒ 长上下文（约 13 万 token 起）会"发布成功但读不回"。
+            // （Route B 的检查点不再走清单，故这条限制只约束旧的扁平路径。）
+            Check(list.size() <= prefix_v4::kMaxObjectListEntries, "v4_manifest_exceeds_decode_limit");
+            Check(listText.size() <= prefix_v4::kMaxObjectBytes, "v4_manifest_exceeds_decode_limit");
+            rootHash = DiskPrefixCache::Digest(listText);
+            // The list object is itself stored, so the root hash resolves to bytes.
+            if (!impl->WriteObject(rootHash, kObjectKvNode, listText, error)) return false;
+            impl->rootListNs += NowNs() - listStart;
+        }
         // 数据（含清单）先落盘，再写 PREPARE/COMMIT：一次 fdatasync 覆盖本批对象。
         const uint64_t flushStart = NowNs();
         if (!impl->FlushObjects(error)) return false;
@@ -3637,6 +4005,8 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                 Impl::InsertCheckpointRow(*impl->database, identity, key, *checkpointMetadata,
                                           impl->sequence);
             }
+            // Route B 写入点（提交路径）：块行与 root 在同一事务里落进投影。
+            for (const auto &row : blockRows) Impl::InsertBlockRow(*impl->database, row);
             impl->SetMeta("sequence", std::to_string(impl->sequence));
             // §17.1（2026-09-30 修复③）：把控制日志长度作为"投影水位"记进**同一个事务**。
             // 崩溃点落在"COMMIT 记录已同步、本事务未提交"时，水位会停在上一笔 → 下次 Open
@@ -3717,16 +4087,138 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
         if (!query.Row()) { error = "v4_root_missing"; return false; }
         identity = query.Text(0);
         const std::string rootHash = query.Text(1);
-        std::string listText;
-        if (!impl->ObjectBytes(rootHash, listText, error)) return false;
+        std::string rootText;
+        if (!impl->ObjectBytes(rootHash, rootText, error)) return false;
         std::vector<ObjectListEntry> list;
-        if (!DecodeObjectList(listText.data(), listText.size(), list, error)) return false;
-        for (const auto &entry : list) {
-            std::string bytes;
-            if (!impl->ObjectBytes(entry.hash, bytes, error)) return false;
-            if (bytes.size() != entry.bytes) { error = "v4_object_size"; return false; }
-            objectBytes.push_back(std::move(bytes));
+        std::string listError;
+        if (DecodeObjectList(rootText.data(), rootText.size(), list, listError)) {
+            // 旧扁平路径（已装配对象 / encoder）：语义与字节完全不变。
+            for (const auto &entry : list) {
+                std::string bytes;
+                if (!impl->ObjectBytes(entry.hash, bytes, error)) return false;
+                if (bytes.size() != entry.bytes) { error = "v4_object_size"; return false; }
+                objectBytes.push_back(std::move(bytes));
+            }
+            return true;
         }
+        // Route B：root 是紧凑状态对象本身（JSON，含 chain_tip/block_count）。逐块走链取回
+        // 块对象，再取回块引用的 KV 分片与状态自身的 linear/spec 分片。任一块/分片缺失都
+        // fail-closed（绝不静默返回不完整对象集）。
+        std::string parseError;
+        const Json state = Json::parse(rootText, parseError);
+        if (!parseError.empty() || !state.is_object() || !state["chain_tip"].is_string() ||
+            !state["block_count"].is_number()) {
+            error = "v4_root_object";
+            return false;
+        }
+        objectBytes.push_back(rootText);
+        std::set<std::string> fetched{rootHash};
+        auto pushObject = [&](const std::string &hash, std::string &out, const char *missing) {
+            if (!prefix_v4::IsDigest(hash)) { error = missing; return false; }
+            if (!fetched.insert(hash).second) { out.clear(); return true; }
+            if (!impl->ObjectBytes(hash, out, error)) { error = missing; return false; }
+            objectBytes.push_back(out);
+            return true;
+        };
+        {
+            Refs refs; CollectRefs(state, refs);
+            for (const auto &ref : refs) {
+                std::string bytes;
+                if (!pushObject(ref.first, bytes, "v4_block_chunk_missing")) return false;
+            }
+        }
+        std::vector<BlockRow> blocks;
+        std::string chainError;
+        if (!ChainBlocks(state["chain_tip"].string_value(),
+                         uint64_t(state["block_count"].number_value()), blocks, chainError)) {
+            error = chainError.empty() ? "v4_block_missing" : chainError;
+            return false;
+        }
+        for (const auto &block : blocks) {
+            std::string blockText;
+            if (!pushObject(block.objectHash, blockText, "v4_block_missing")) return false;
+            if (blockText.empty()) continue;   // 已取回（同一对象被多处引用）
+            std::string blockError;
+            const Json blockObject = Json::parse(blockText, blockError);
+            BlockRow parsed;
+            if (!blockError.empty() || !ParseBlockRow(blockObject, parsed, blockError)) {
+                error = blockError.empty() ? "v4_block_object" : blockError;
+                return false;
+            }
+            Refs refs; CollectRefs(blockObject["kv"], refs);
+            for (const auto &ref : refs) {
+                std::string bytes;
+                if (!pushObject(ref.first, bytes, "v4_block_chunk_missing")) return false;
+            }
+        }
+        return true;
+    } catch (const std::exception &exception) {
+        error = exception.what();
+        return false;
+    }
+}
+
+bool DiskPrefixV4Store::ChainBlocks(const std::string &chainTip, uint64_t count,
+                                    std::vector<BlockRow> &out, std::string &error) const {
+    impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
+    error.clear();
+    out.clear();
+    if (!prefix_v4::IsDigest(chainTip) || count == 0 || count > prefix_v4::kMaxBlockCount) {
+        error = "v4_block_argument";
+        return false;
+    }
+    try {
+        std::vector<BlockRow> reversed;
+        reversed.reserve(size_t(count));
+        std::string cursor = chainTip;
+        for (uint64_t step = 0; step < count; ++step) {
+            Statement query(impl->database->value,
+                            "SELECT chain_key,parent,object_hash,identity,key,block_index,"
+                            "token_start,token_end,bytes FROM blocks WHERE chain_key=?");
+            query.Text(1, cursor);
+            if (!query.Row()) {
+                // 链尾本身缺失 = v4_block_missing；走到一半需要父块而父块缺失 =
+                // v4_block_parent_missing（fail-closed，绝不拼出半条链）。
+                error = (step == 0) ? "v4_block_missing" : "v4_block_parent_missing";
+                return false;
+            }
+            BlockRow row;
+            row.chainKey = query.Text(0);
+            row.parent = query.Text(1);
+            row.objectHash = query.Text(2);
+            row.identity = query.Text(3);
+            row.key = query.Text(4);
+            row.index = query.Number(5);
+            row.tokenStart = query.Number(6);
+            row.tokenEnd = query.Number(7);
+            row.bytes = query.Number(8);
+            if (row.chainKey != cursor || !prefix_v4::IsDigest(row.parent) ||
+                !prefix_v4::IsDigest(row.objectHash)) {
+                error = "v4_block_object";
+                return false;
+            }
+            reversed.push_back(std::move(row));
+            cursor = reversed.back().parent;
+        }
+        std::reverse(reversed.begin(), reversed.end());
+        for (size_t i = 1; i < reversed.size(); ++i) {
+            if (reversed[i].index != reversed[i - 1].index + 1 ||
+                reversed[i].tokenStart != reversed[i - 1].tokenEnd ||
+                reversed[i].parent != reversed[i - 1].chainKey) {
+                error = "v4_block_chain_mismatch";
+                return false;
+            }
+        }
+        // 链必须从 token 0 的创世块开始：缺父块时明确报 v4_block_parent_missing。
+        if (reversed.front().index != 0 || reversed.front().tokenStart != 0) {
+            error = "v4_block_parent_missing";
+            return false;
+        }
+        if (reversed.front().parent != prefix_v4::BlockGenesisKey()) {
+            error = "v4_block_chain_mismatch";
+            return false;
+        }
+        out = std::move(reversed);
         return true;
     } catch (const std::exception &exception) {
         error = exception.what();
@@ -3880,6 +4372,44 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
             readError = "v4_object_mismatch";
             return false;
         };
+        // Route B：从紧凑状态对象的 chain_tip 反向走链，收集此 root 的全部可达对象哈希。
+        // 每一步都从**临时库**的 blocks 投影取块对象，并复算链键/内容摘要（ParseBlockRow）；
+        // 任一环缺失或内容不自洽即返回 false（该 root 不可发布）。
+        auto chainReachable = [&](const std::string &rootHash, std::set<std::string> &out) -> bool {
+            out.clear();
+            std::string stateText;
+            if (!ReadObjectFromRebuilt(rootHash, stateText, error)) return false;
+            std::string parseError; const Json state = Json::parse(stateText, parseError);
+            if (!parseError.empty() || !state.is_object() ||
+                !state["chain_tip"].is_string() || !state["block_count"].is_number()) {
+                return false;
+            }
+            out.insert(rootHash);
+            Refs stateRefs; CollectRefs(state, stateRefs);
+            for (const auto &ref : stateRefs) out.insert(ref.first);
+            std::string cursor = state["chain_tip"].string_value();
+            const uint64_t count = uint64_t(state["block_count"].number_value());
+            if (count == 0 || count > prefix_v4::kMaxBlockCount) return false;
+            for (uint64_t step = 0; step < count; ++step) {
+                Statement query(rebuilt.value,
+                                "SELECT object_hash,parent FROM blocks WHERE chain_key=?");
+                query.Text(1, cursor);
+                if (!query.Row()) return false;
+                const std::string objectHash = query.Text(0);
+                const std::string parent = query.Text(1);
+                std::string blockText;
+                if (!ReadObjectFromRebuilt(objectHash, blockText, error)) return false;
+                std::string blockError; const Json block = Json::parse(blockText, blockError);
+                DiskPrefixV4Store::BlockRow parsed;
+                std::string rowError;
+                if (!blockError.empty() || !ParseBlockRow(block, parsed, rowError)) return false;
+                out.insert(objectHash);
+                Refs blockRefs; CollectRefs(block["kv"], blockRefs);
+                for (const auto &ref : blockRefs) out.insert(ref.first);
+                cursor = parent;
+            }
+            return true;
+        };
         std::string text;
         if (!prefix_v4::ReadWholeFile(impl->logPath.string(), text, error)) return false;
         std::vector<ScannedRecord> records;
@@ -3950,6 +4480,20 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                     insert.Text(1, entry.hash); insert.Number(2, entry.kind);
                     insert.Number(3, entry.bytes); insert.Number(4, record.offset);
                     insert.Run();
+                    // Route B：块对象的权威内容自带 chain_key/parent/token 区间/内容摘要，
+                    // 重建时据此复原 `blocks` 投影；内容不自洽的块一律标记为坏对象，
+                    // 引用它的检查点随后不会被发布。
+                    if (entry.kind == prefix_v4::kObjectBlock) {
+                        std::string blockError; const Json block = Json::parse(body, blockError);
+                        DiskPrefixV4Store::BlockRow row;
+                        std::string rowError;
+                        if (!blockError.empty() || !ParseBlockRow(block, row, rowError)) {
+                            badObjects.insert(entry.hash);
+                        } else {
+                            row.objectHash = entry.hash; row.bytes = entry.bytes;
+                            Impl::InsertBlockRow(rebuilt, row);
+                        }
+                    }
                 }
             } else if (record.header.type == kRecordManifestPrepare) {
                 PrepareRecord prepare;
@@ -3978,16 +4522,24 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                         // 注意：必须查**临时库**（行尚未换入活动库），不能走
                         // impl->ObjectBytes——否则每次重建都会把 root 误判为不可发布。
                         std::string listText;
+                        std::vector<ObjectListEntry> list;
+                        std::string listError;
                         if (!ReadObjectFromRebuilt(prepare.rootHash, listText, error)) {
                             publishable = false;
                         }
+                        else if (DecodeObjectList(listText.data(), listText.size(), list, listError)) {
+                            for (const auto &entry : list)
+                                if (badObjects.count(entry.hash)) { publishable = false; break; }
+                        }
                         else {
-                            std::vector<ObjectListEntry> list;
-                            if (!DecodeObjectList(listText.data(), listText.size(), list, error)) {
+                            // Route B：root 是紧凑状态对象（不是 ObjectList）。沿块链收集全部
+                            // 可达对象；缺块/坏块一律不可发布（绝不发"读不回来"的检查点）。
+                            std::set<std::string> reachable;
+                            if (!chainReachable(prepare.rootHash, reachable)) {
                                 publishable = false;
                             } else {
-                                for (const auto &entry : list)
-                                    if (badObjects.count(entry.hash)) { publishable = false; break; }
+                                for (const auto &hash : reachable)
+                                    if (badObjects.count(hash)) { publishable = false; break; }
                             }
                         }
                         error.clear();
@@ -4097,6 +4649,17 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                                 if (!claimed.insert(entry.hash).second) continue;
                                 const auto found = objectBytes.find(entry.hash);
                                 if (found != objectBytes.end()) bytes += found->second;
+                            }
+                        } else {
+                            // Route B：按块链收集可达对象集，再把每个对象只算给第一个引用
+                            // 它的 live root（口径与旧路径一致，roots.bytes 仍支撑配额/淘汰）。
+                            std::set<std::string> reachable;
+                            if (chainReachable(rootHash, reachable)) {
+                                for (const auto &hash : reachable) {
+                                    if (!claimed.insert(hash).second) continue;
+                                    const auto found = objectBytes.find(hash);
+                                    if (found != objectBytes.end()) bytes += found->second;
+                                }
                             }
                         }
                     }
@@ -4508,9 +5071,55 @@ size_t DiskPrefixV4Store::SelfCheckManifest(std::string &details) {
                 continue;
             }
             std::vector<ObjectListEntry> listed;
-            if (!DecodeObjectList(listText.data(), listText.size(), listed, manifestError)) {
-                ++missing;
-                if (details.size() < 512) details += row.key.substr(0, 16) + "=>manifest_decode;";
+            std::string listDecodeError;
+            if (!DecodeObjectList(listText.data(), listText.size(), listed, listDecodeError)) {
+                // Route B：root 是紧凑状态对象（无扁平清单）。可达性 = 状态本体 + 状态引用
+                // （linear/spec 分片）+ 链上每个块对象 + 块引用；逐项确认对象表里确实存在，
+                // 链上任一环缺失都算缺失（这正是"清单完整性"在 Route B 下的等价口径）。
+                std::string parseError;
+                const Json descriptor = Json::parse(row.metadata, parseError);
+                const Json state = Json::parse(listText, parseError);
+                if (!parseError.empty() || !state.is_object() ||
+                    !state["chain_tip"].is_string() || !state["block_count"].is_number()) {
+                    ++missing;
+                    if (details.size() < 512) details += row.key.substr(0, 16) + "=>chain_decode;";
+                    continue;
+                }
+                std::set<std::string> referenced{descriptor["state"].string_value()};
+                Refs stateRefs; CollectRefs(state, stateRefs);
+                for (const auto &ref : stateRefs) referenced.insert(ref.first);
+                const uint64_t blockCount = uint64_t(state["block_count"].number_value());
+                bool chainOk = blockCount > 0 && blockCount <= prefix_v4::kMaxBlockCount;
+                std::string cursor = state["chain_tip"].string_value();
+                for (uint64_t step = 0; chainOk && step < blockCount; ++step) {
+                    Statement blockQuery(impl->database->value,
+                                         "SELECT object_hash,parent FROM blocks WHERE chain_key=?");
+                    blockQuery.Text(1, cursor);
+                    if (!blockQuery.Row()) { chainOk = false; break; }
+                    const std::string objectHash = blockQuery.Text(0);
+                    const std::string parent = blockQuery.Text(1);
+                    referenced.insert(objectHash);
+                    std::string blockText;
+                    if (!impl->ObjectBytes(objectHash, blockText, parseError)) { chainOk = false; break; }
+                    const Json block = Json::parse(blockText, parseError);
+                    if (!parseError.empty() || !block.is_object()) { chainOk = false; break; }
+                    Refs blockRefs; CollectRefs(block["kv"], blockRefs);
+                    for (const auto &ref : blockRefs) referenced.insert(ref.first);
+                    cursor = parent;
+                }
+                if (!chainOk) {
+                    ++missing;
+                    if (details.size() < 512) details += row.key.substr(0, 16) + "=>chain;";
+                    continue;
+                }
+                size_t rowMissing = 0;
+                for (const auto &hash : referenced) if (!impl->HasObject(hash)) ++rowMissing;
+                if (rowMissing) {
+                    missing += rowMissing;
+                    if (details.size() < 512) {
+                        details += row.key.substr(0, 16) + "=>missing=" + std::to_string(rowMissing) + ";";
+                    }
+                }
                 continue;
             }
             std::set<std::string> inManifest;
@@ -4679,9 +5288,56 @@ bool DiskPrefixV4Store::CompactLocked(std::string &error) {
                 std::string listText;
                 if (!impl->ObjectBytes(rootHash, listText, error)) return false;
                 std::vector<ObjectListEntry> list;
-                if (!DecodeObjectList(listText.data(), listText.size(), list, error)) return false;
+                std::string listError;
+                if (DecodeObjectList(listText.data(), listText.size(), list, listError)) {
+                    keep.insert(rootHash);
+                    for (const auto &entry : list) keep.insert(entry.hash);
+                    continue;
+                }
+                // Route B：没有扁平清单，可达集 = 状态本体 + 状态引用（linear/spec 分片）
+                // + 链上每个块对象 + 块对象引用的 KV 分片。漏掉任何一项都会被当垃圾清掉。
+                std::string parseError; const Json state = Json::parse(listText, parseError);
+                if (!parseError.empty() || !state.is_object() || !state["chain_tip"].is_string() ||
+                    !state["block_count"].is_number()) {
+                    error = "v4_root_object";
+                    return false;
+                }
                 keep.insert(rootHash);
-                for (const auto &entry : list) keep.insert(entry.hash);
+                Refs stateRefs; CollectRefs(state, stateRefs);
+                for (const auto &ref : stateRefs) keep.insert(ref.first);
+                const uint64_t blockCount = uint64_t(state["block_count"].number_value());
+                if (blockCount == 0 || blockCount > prefix_v4::kMaxBlockCount) {
+                    error = "v4_block_count";
+                    return false;
+                }
+                std::string cursor = state["chain_tip"].string_value();
+                for (uint64_t step = 0; step < blockCount; ++step) {
+                    Statement block(impl->database->value,
+                                    "SELECT object_hash,parent FROM blocks WHERE chain_key=?");
+                    block.Text(1, cursor);
+                    if (!block.Row()) {
+                        error = (step == 0) ? "v4_block_missing" : "v4_block_parent_missing";
+                        return false;
+                    }
+                    const std::string objectHash = block.Text(0);
+                    const std::string parent = block.Text(1);
+                    keep.insert(objectHash);
+                    std::string blockText;
+                    if (!impl->ObjectBytes(objectHash, blockText, error)) {
+                        error = "v4_block_missing";
+                        return false;
+                    }
+                    std::string blockError; const Json blockObject = Json::parse(blockText, blockError);
+                    DiskPrefixV4Store::BlockRow parsed;
+                    std::string rowError;
+                    if (!blockError.empty() || !ParseBlockRow(blockObject, parsed, rowError)) {
+                        error = rowError.empty() ? "v4_block_object" : rowError;
+                        return false;
+                    }
+                    Refs blockRefs; CollectRefs(blockObject["kv"], blockRefs);
+                    for (const auto &ref : blockRefs) keep.insert(ref.first);
+                    cursor = parent;
+                }
             }
         }
         // The compacted log is a fresh log, so it needs its own monotonically
