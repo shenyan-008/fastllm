@@ -225,9 +225,19 @@ struct Lease {
 
 struct Statement {
     sqlite3_stmt *value = nullptr;
+    sqlite3 *db = nullptr;
+    // A2/⑨（2026-10-02 用户批准"SQLITE_BUSY/LOCKED 分类诊断做"）：错误必须带明细与**错误码**，
+    // 之前 Row() 对所有非 ROW/DONE 一律抛 "cache_sql_step"（无 rc），导致 BUSY(5) 与
+    // LOCKED(6) 无法区分（全仓 grep SQLITE_LOCKED = 0 命中）。现在与 Database::Exec 同口径：
+    // "<prefix>:<sqlite 明细> code=<rc>"，BUSY 场景即可被观测/断言。
+    static std::string StepError(sqlite3 *database, const char *prefix, int result) {
+        const char *detail = database ? sqlite3_errmsg(database) : "no database";
+        return std::string(prefix) + ":" + detail + " code=" + std::to_string(result);
+    }
     Statement(sqlite3 *database, const char *sql) {
-        Check(sqlite3_prepare_v2(database, sql, -1, &value, nullptr) == SQLITE_OK,
-              "cache_sql_prepare");
+        db = database;
+        const int result = sqlite3_prepare_v2(database, sql, -1, &value, nullptr);
+        if (result != SQLITE_OK) throw std::runtime_error(StepError(database, "cache_sql_prepare", result));
     }
     ~Statement() { sqlite3_finalize(value); }
     void Text(int index, const std::string &value_) {
@@ -240,8 +250,10 @@ struct Statement {
               "cache_sql_bind");
     }
     bool Row() {
-        int result = sqlite3_step(value);
-        Check(result == SQLITE_ROW || result == SQLITE_DONE, "cache_sql_step");
+        const int result = sqlite3_step(value);
+        if (result != SQLITE_ROW && result != SQLITE_DONE) {
+            throw std::runtime_error(StepError(db, "cache_sql_step", result));
+        }
         return result == SQLITE_ROW;
     }
     void Run() { Check(!Row(), "cache_sql_unexpected_row"); }
@@ -265,7 +277,13 @@ struct Database {
             value = nullptr;
         }
         Check(result == SQLITE_OK, "cache_sql_open");
-        sqlite3_busy_timeout(value, 10000);
+        // ⑨（2026-10-02 用户批准）：busy_timeout 可用 env 覆盖，**默认仍是 10000 ms**（行为不变）；
+        // 目的：让"BUSY 必须被诊断且不得永久破坏提交"这条契约能被做成快速、可复现的 CPU 用例
+        // （测试把窗口设成 50 ms 并短暂持锁即可触发，无需真等 10 s）。
+        // 注意：这里按**每次构造**读取（不用函数局部 static），测试才能 setenv/unsetenv 精确控制。
+        const char *busyText = std::getenv("FASTLLM_PREFIX_CACHE_SQLITE_BUSY_TIMEOUT_MS");
+        const long busyParsed = busyText != nullptr ? std::atol(busyText) : 0;
+        sqlite3_busy_timeout(value, busyParsed > 0 ? int(busyParsed) : 10000);
         sqlite3_limit(value, SQLITE_LIMIT_LENGTH, int(MaxMetadataBytes));
         chmod(path.c_str(), 0600);
         Exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL;");
@@ -2355,6 +2373,10 @@ struct DiskPrefixV4Store::Impl {
     // 只需个位数次 fdatasync，而不是每个对象一次。
     struct PendingObject { std::string hash; uint32_t kind; std::string bytes; };
     std::vector<PendingObject> pendingObjects;
+    // A2/写路径并发化（2026-10-02）：待写对象的**哈希索引**。旧实现 IsPending 每次线性扫
+    // pendingObjects（每对象一次 ⇒ 一个检查点 O(n²) 次字符串比较，实测 p50 254 / max 508 步）。
+    // 索引与 pendingObjects 同生共死：入队时插入、FlushObjects swap 出去时清空，语义完全不变。
+    std::set<std::string> pendingHashSet;
     uint64_t pendingBytes = 0;
     // §14 计时/计数（只在 actor 线程累加，单调）
     uint64_t packNs = 0, catalogNs = 0;
@@ -2372,6 +2394,10 @@ struct DiskPrefixV4Store::Impl {
     // 每 8MiB 还要把队列里的字节再拼装成一条记录。
     uint64_t lookupNs = 0, pendingScanNs = 0, stageNs = 0, assembleNs = 0;
     uint64_t objectCount = 0, pendingScanSteps = 0;
+    // A2（2026-10-02）：本进程成功落盘（COMMIT 已同步并已入投影）的 **prefix 检查点**累计数
+    // （encoder/图片提交不计入，与模型侧 expected_checkpoints 同口径）。
+    // 只计数、不参与任何决策，重启后从 0 重新开始（与 live_checkpoints 的"存量"口径不同）。
+    uint64_t durableCommits = 0;
     uint64_t rebuildValid = 0, rebuildTail = 0, rebuildCorrupt = 0, rebuildExcluded = 0;
     // ---- catalog actor（方案 §11.1：每 canonical root 单写者）----
     // 所有会改控制日志/catalog 的操作都在**同一个线程**上执行：sequence 分配、
@@ -3266,11 +3292,11 @@ struct DiskPrefixV4Store::Impl {
         return false;
     }
     bool IsPending(const std::string &hash) {
-        for (const auto &item : pendingObjects) {
-            ++pendingScanSteps;
-            if (item.hash == hash) return true;
-        }
-        return false;
+        // 写路径并发化（2026-10-02）：改用与 pendingObjects 同步维护的哈希索引，
+        // 单次查找 O(log n)，不再线性扫描。pending_scan_steps 的口径随之变为
+        // "一次索引查找"（旧口径是线性比较次数）；字段名保持不变以兼容离线解析。
+        ++pendingScanSteps;
+        return pendingHashSet.count(hash) != 0;
     }
     // v4 单条记录载荷硬上限（与格式层同一常量，避免两处口径漂移）；留 1 MiB 余量。
     static constexpr uint64_t kBatchPayloadBudget =
@@ -3345,6 +3371,7 @@ struct DiskPrefixV4Store::Impl {
         if (pendingObjects.empty()) return true;
         std::vector<PendingObject> batch;
         batch.swap(pendingObjects);
+        pendingHashSet.clear();   // 与 pendingObjects 同步：字节已 swap 到本批，索引清零
         pendingBytes = 0;
         size_t index = 0;
         while (index < batch.size()) {
@@ -3407,6 +3434,7 @@ struct DiskPrefixV4Store::Impl {
         }
         pendingBytes += bytes.size();
         pendingObjects.push_back({hash, kind, std::move(bytes)});
+        pendingHashSet.insert(hash);   // 与 pendingObjects 同步维护（IsPending 的索引）
         stageNs += NowNs() - stageStart;
         if (outStaged != nullptr) *outStaged = true;
         if (pendingBytes >= (uint64_t(8) << 20)) return FlushObjects(error);
@@ -3431,6 +3459,7 @@ struct DiskPrefixV4Store::Impl {
             if (!FlushObjects(error)) { stageNs += NowNs() - stageStart; return false; }
         }
         pendingObjects.push_back({hash, kind, bytes});
+        pendingHashSet.insert(hash);   // 与 pendingObjects 同步维护（IsPending 的索引）
         pendingBytes += bytes.size();
         stageNs += NowNs() - stageStart;
         // 保持在 packed payload 上限以内，并让一次 fdatasync 覆盖尽量多对象。
@@ -3778,9 +3807,28 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         // closed（绝不允许"写完才发现超配额"）。
         const uint64_t quotaStart = NowNs();
         if (impl->quota > 0) {
+            // 写路径并发化（2026-10-02）：旧实现对本检查点的**每个对象**各查一次
+            // `HasObject()`（一次预编译 SELECT），32K 检查点约 896 次 prepare+query；这段
+            // 代码在唯一 actor 上串行执行，是 object_write_ms 的主要构成之一。现改为
+            // **批量**存在性查询（500/批，与下方"只引用对象批量校验"同一口径），配合
+            // IsPending 的哈希索引，配额预估从 O(n) 次查询降到 O(n/500) 次。语义不变：
+            // "哪些对象算新写"仍然只看 objects 表 + 待写表。
+            std::set<std::string> existing;
+            {
+                constexpr size_t kQuotaLookupBatch = 500;
+                for (size_t base = 0; base < objects.size(); base += kQuotaLookupBatch) {
+                    const size_t count = std::min(kQuotaLookupBatch, objects.size() - base);
+                    std::string sql = "SELECT hash FROM objects WHERE hash IN (";
+                    for (size_t i = 0; i < count; ++i) sql += (i == 0 ? "?" : ",?");
+                    sql += ")";
+                    Statement query(impl->database->value, sql.c_str());
+                    for (size_t i = 0; i < count; ++i) query.Text(int(i + 1), objects[base + i].hash);
+                    while (query.Row()) existing.insert(query.Text(0));
+                }
+            }
             uint64_t incoming = 0;
             for (const auto &object : objects) {
-                if (impl->HasObject(object.hash) || impl->IsPending(object.hash)) continue;
+                if (existing.count(object.hash) || impl->IsPending(object.hash)) continue;
                 incoming += object.bytes.size() + 128 + 88 + 8;   // 记录头 + 表项 + 对齐
             }
             while (LiveBytes() + incoming > impl->quota) {
@@ -4046,6 +4094,9 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         }
         impl->evictNs += NowNs() - evictStart;
         FaultPoint("v4_ack_before");   // ack 丢失：已持久化、已入索引，但调用方永远收不到确认
+        // A2：只统计带描述符的 prefix 检查点（checkpointMetadata != nullptr）；encoder/图片
+        // 走无描述符路径，不计入，保证与模型侧 expected_checkpoints 同口径。
+        if (checkpointMetadata != nullptr) ++impl->durableCommits;
         if (outSequence != nullptr) *outSequence = impl->sequence;
         return true;
     } catch (const std::exception &exception) {
@@ -5038,6 +5089,7 @@ std::string DiskPrefixV4Store::Profile(bool drain) const {
         {"sqlite_sync", impl->database ? impl->database->ScalarText("PRAGMA synchronous") : ""},
         {"live_checkpoints", (long long)impl->Scalar("SELECT COUNT(*) FROM roots WHERE live=1")},
         {"live_bytes", (long long)impl->Scalar("SELECT COALESCE(SUM(bytes),0) FROM roots WHERE live=1")},
+        {"durable_checkpoints_cum", (long long)impl->durableCommits},   // A2：本进程累计落盘检查点数
         {"inflight_bytes", (long long)impl->InFlight()},   // P3-B：已受理未持久化字节
     }).dump();
 }
@@ -5351,22 +5403,62 @@ bool DiskPrefixV4Store::CompactLocked(std::string &error) {
         }
         // Rewrite only reachable data. Records are read back from the live log,
         // so a torn record can never be copied into the compacted log.
-        for (const auto &hash : keep) {
-            std::string bytes;
-            if (!impl->ObjectBytes(hash, bytes, error)) return false;
-            uint32_t kind = kObjectData;
-            {
-                Statement query(impl->database->value, "SELECT kind FROM objects WHERE hash=?");
-                query.Text(1, hash);
-                if (query.Row()) kind = uint32_t(query.Number(0));
+        //
+        // C-2 修复（2026-10-02，Route B 单测 routeBCompactKeepsReachableBlocksReclaimsUnreferenced 实测发现）：
+        // 旧实现给 keep 里**每个对象各写一条** OBJECT_BATCH 记录，而单条记录按 kAlignment=4096 对齐
+        // ⇒ 一个几十字节的小对象也要独占 4 KiB。实测压缩前后：360448 → 413696 B（保留 49 个对象被写成
+        // 49 条记录，光记录对齐就 49×4 KiB）：未引用对象确实回收了，物理占用却反而变大，压缩等于白做。
+        // 现在按正常写路径（FlushObjects / FlushObjectGroup）**同一口径攒批**：一条记录装多个对象、
+        // 对象之间 8 B 对齐、累计载荷逼近 16 MiB 上限再落一条，把记录级对齐开销摊薄到可忽略。
+        {
+            const uint64_t budget = fastllm::prefix_v4::kMaxPackedPayloadBytes - (1ull << 20);
+            std::vector<ObjectEntry> entries;
+            std::string payload;
+            uint64_t regionBytes = 0;
+            const auto paddedStart = [](uint64_t cursor) {
+                return cursor + ((cursor % 8 != 0) ? (8 - cursor % 8) : 0);
+            };
+            const auto flushBatch = [&]() -> bool {
+                if (entries.empty()) return true;
+                const std::vector<char> encoded = EncodeObjectBatchPayload(entries, payload);
+                uint64_t offset = 0;
+                if (!AppendRecordToFile(temporary.string(), kRecordObjectBatch, ++newSequence,
+                                        std::string(encoded.data(), encoded.size()), &offset, error)) {
+                    return false;
+                }
+                entries.clear();
+                payload.clear();
+                regionBytes = 0;
+                return true;
+            };
+            for (const auto &hash : keep) {
+                std::string bytes;
+                if (!impl->ObjectBytes(hash, bytes, error)) return false;
+                uint32_t kind = kObjectData;
+                {
+                    Statement query(impl->database->value, "SELECT kind FROM objects WHERE hash=?");
+                    query.Text(1, hash);
+                    if (query.Row()) kind = uint32_t(query.Number(0));
+                }
+                // 预算检查与 Impl::ProjectedBatchPayload 同口径（72 B/表项 + 8 B 对齐 + 16 B 余量）。
+                if (!entries.empty()) {
+                    const uint64_t candidate = paddedStart(regionBytes) + bytes.size();
+                    const uint64_t projected = candidate + 72ull * (entries.size() + 1) +
+                                               8ull * (entries.size() + 1) + 16ull;
+                    if (projected > budget && !flushBatch()) return false;
+                }
+                const uint64_t offset = paddedStart(regionBytes);
+                if (offset > regionBytes) payload.append(size_t(offset - regionBytes), '\0');
+                payload.append(bytes);
+                regionBytes = offset + bytes.size();
+                ObjectEntry entry;
+                entry.kind = kind;
+                entry.bytes = bytes.size();
+                entry.offset = offset;
+                entry.hash = hash;
+                entries.push_back(std::move(entry));
             }
-            std::vector<ObjectEntry> entries = {{kind, bytes.size(), 0, hash}};
-            const std::vector<char> payload = EncodeObjectBatchPayload(entries, bytes);
-            uint64_t offset = 0;
-            if (!AppendRecordToFile(temporary.string(), kRecordObjectBatch, ++newSequence,
-                                    std::string(payload.data(), payload.size()), &offset, error)) {
-                return false;
-            }
+            if (!flushBatch()) return false;
         }
         // Re-publish every live root with a fresh PREPARE/COMMIT pair.
         {
