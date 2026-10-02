@@ -8,7 +8,8 @@
 | ① | **零丢点** | `write_skipped` 按 reason 统计全部为 0（`queue_limit`/`ssd_d2_submit`/`host_budget_*`/`gpu_pin_budget`）；另报 `degraded=0`、`expected_checkpoints==durable_checkpoints` | `server.log` + `ssd-watermark`/`v4-store-cum` 行 |
 | ② | **可持续** | 每检查点 `enqueue→durable` 的 **p50/P95/max**，判据 μ ≤ λ/1.2 且 **max 不超线**；报告队列/保留字节高水位与是否持续正斜率 | `v4-durable`/`export-profile` 行 |
 | ③ | **重启命中 ≥99%** | 重启后重放最长请求：`restore: cached=<N> all=<M>`，要求 `N/M ≥ 0.99`（上轮 143,360/256,026 = 56%） | `server-restart.log` |
-| ④ | **输出逐字节一致** | H（`--prefix_cache_restore_policy always`）与 M（`never`）同输入 `temperature=0`，输出 sha256 **全等** | `ssd_output_ab.py` 两阶段 + compare |
+| ④ | **输出逐字节一致** | H（`--prefix_cache_restore_policy always`，经预热写盘→重启→重放，**真 SSD 命中**）与 **M = `--prefix_cache false`（完全不开缓存）** 同输入 `temperature=0`，输出 sha256 **全等** | `ssd_output_ab.py` H/M/compare |
+| | | **M 口径已定（2026-10-02，无需再拍板）**：取字面"不开缓存"。理由：它**严格强于** `restore never`（若与完全不开缓存逐字节一致，则"只不恢复"的情形自动成立），且起服次数相同、不额外耗电。 | 同上 |
 | ⑤ | **恢复字节一致** | 按链恢复的 KV 与写入时逐字节相同（CPU 探针 + 本轮冻结版本复验） | `routeb_probe`/单测 |
 | ⑥ | **独立审计通过** | `测试/ssd_audit_cache_v4.py` exit=0，且 `missing_refs=0`、`orphan_leaked=0`、`catalog_journal_consistent=true`、`block_chain.catalog_block_edges_checked>0` | `audit.log` |
 | ⑦ | **自检** | `FASTLLM_PREFIX_CACHE_SELFCHECK` 行 `unrestorable=0`（已发布==可恢复） | `server.log` |
