@@ -49,10 +49,21 @@ def main():
     restart_log = newest(os.path.join(args.rundir, "*", "server-restart.log"))
     main_log = newest(os.path.join(args.logdir, "*-main.log"))
     ab_compare = os.path.join(args.logdir, "output-ab-compare.log")
-    probe = newest(os.path.join(args.logdir, "run-*-routeb-probe.log")) or newest(
-        os.path.join(os.path.dirname(args.logdir.rstrip("/")), "run-*-routeb-probe.log"))
-    audit = newest(os.path.join(args.logdir, "audit-*.log")) or newest(
-        os.path.join(os.path.dirname(args.logdir.rstrip("/")), "audit-*.log"))
+    # ⑤⑥ 的取数必须"属于本轮"：优先本轮 run-dir 内的产物；logdir 内回退时必须比本轮 server.log 更新。
+    srv_mtime = os.path.getmtime(server_log) if server_log and os.path.exists(server_log) else 0.0
+    probe = newest(os.path.join(args.rundir, "*", "routeb-probe.log"))
+    if not probe:
+        cand = newest(os.path.join(args.logdir, "run-*-routeb-probe.log"))
+        if cand and os.path.getmtime(cand) >= srv_mtime:
+            probe = cand
+    audit = newest(os.path.join(args.rundir, "*", "audit.log"))
+    stale_note = ""
+    if not audit:
+        cand = newest(os.path.join(args.logdir, "audit-*.log"))
+        if cand and os.path.getmtime(cand) >= srv_mtime:
+            audit = cand
+        elif cand:
+            stale_note = f"（已忽略更早轮次的 {os.path.basename(cand)}）"
 
     srv = read(server_log)
     rows = []
@@ -107,7 +118,8 @@ def main():
     rc = re.search(r"AUDIT_RC=(\d+)", audit_text)
     rows.append(("⑥ 独立审计", "PASS" if rc and rc.group(1) == "0" else
                  ("FAIL" if rc else "未取得"),
-                 f"AUDIT_RC={rc.group(1) if rc else '?'}", os.path.basename(audit) or "缺失"))
+                 f"AUDIT_RC={rc.group(1) if rc else '?'} {stale_note}".strip(),
+                 os.path.basename(audit) or "缺失"))
 
     # ⑦ SELFCHECK
     self_lines = re.findall(r"SELFCHECK: checkpoints=\d+ checked=\d+ restorable=(\d+) unrestorable=(\d+)", srv)
