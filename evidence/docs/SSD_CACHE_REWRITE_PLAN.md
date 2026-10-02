@@ -6,6 +6,10 @@
 授权：用户已批准本次方案更新和自审记录追加。本轮不实施重写、不编译、不启动服务、不删除/迁移缓存；Git 提交需以单独授权为准。
 项目根：/mnt/nvme/LLM/0925；代码仓库：项目根/fastllm。本文中的仓库路径均相对于 fastllm，另有说明的除外。
 
+> **【2026-10-02 现状校订说明（追加，不改动原文）】**
+> 本文正文的版本、状态与若干实现假设，形成时间早于实际重写落地（本文最后一次提交为 2026-09-29：`188c7365`/`9119fb1a`/`33d69e94`；重写分支 `feat/ssd-write-core-v4` 的 Route B 与写路径并发化等提交均为 2026-10-02）。因此第 4 行“重写尚未实施”、§9/§10.1 的“固定扇出 64 不可变 manifest tree”、§11.3 的 `graph_nodes/edges/roots`、§21/§22 的完成度判断等，均需以本文件内逐节的 **【2026-10-02 校订标注】** 为准；原文保留不删，作为当时的方案与证据边界记录。
+> 批准来源：`evidence/machine-accept-20261001/PLAN-v3.md:53`（E1 文档同步范围：§9/§10.1/§21/§22/§23/§1.1）。本次校订只追加标注、不重写段落、不改产品代码。
+
 ## 0. 接手者先读：决策和不可越过的边界
 
 **选择有边界的核心重写，不整套推倒，也不继续沿当前大 Export 临时叠补丁。**
@@ -44,6 +48,12 @@
 - a9020bef95f48d4acaabe08951d688e98afcbc87：S1，作为已有完整性证据的比较基线。
 - master 固定为 9cc7d06953dbe8ba9a2438e3cceb3c5897253d47，禁止切换、合并或修改。
 - 旧回退标签 ssd-prebaseline-20260927 对应 7f222376；实施前用 git rev-parse 核对，不猜完整哈希。
+
+> **【2026-10-02 校订标注 1｜§1.1 标签哈希更正】**
+> 已按本文要求用只读 git 命令复核，**实测与原文不符**，应更正为：
+> - `git rev-parse ssd-prebaseline-20260927` → `2caf0a9762c422e73a18d3f635f858ce389e41e6`（短哈希 `2caf0a97`）；`git show-ref` 亦为 `refs/tags/ssd-prebaseline-20260927 → 2caf0a97…`（与本工作树同一个 `.git`）。
+> - 原文 `7f222376` **未找到**对应对象（不确认它指向何物，不猜测）。上列其余提交哈希（73605a5d / f403a32c / b7972e29 / a9020bef / master 9cc7d069）经 `git cat-file -t` 复核均存在。
+> 依据：只读命令输出（2026-10-02，工作树 `fastllm-ssd-rewrite`，HEAD `b8df7096`）。
 
 文档提交会继续移动 feat/ssd-prefix-cache 的 HEAD，不改变以上产品版本。后续冻结测试同时记录产品源码指纹和库指纹，不能把“文档提交导致 HEAD 变化”误当产品变化。
 
@@ -216,6 +226,11 @@ code=6 是 SQLITE_LOCKED，不是 SQLITE_BUSY(code=5)。当前 Scan 的活动 ev
 - 加只读 facade，禁止在打开旧目录时修改 catalog、pins、metadata 或格式；
 - packed-log-2 的严格/恢复对象校验补齐，但不要修改旧容器字节。
 
+> **【2026-10-02 校订标注 2｜§5.1 末条“packed-log-2”不适用本基线】**
+> `packed-log-2` **只存在于另一分支的提交 `f403a32c`**（分支 `feat/ssd-prefix-cache`，`src/utils/disk_prefix_cache.cpp:86` 的 `FormatText = "fastllm-prefix-v3 packed-log-2\n"`；同文件 `:988` 的 `SetMeta(rebuilt,"format", manifestRecordHash?"packed-log-2":"packed-log-1")`）；它**不属于**被验收的 `feat/ssd-write-core-v4` 基线。本基线（HEAD `b8df7096`）内 `grep -rn "packed-log-2" src include` **0 命中**，v3 侧只有 `packed-log-1`（`src/utils/disk_prefix_cache.cpp:96`、`:1211`）。
+> ⇒ 本条的适用范围应限定为：**针对 `f403a32c` 产物**；“对本基线不适用”，除非先引入该格式。这属“计划与基线不符”，已与 `PLAN-v3.md:78` 的同类判定（“本基线 grep 为 0 命中 ⇒ 计划与代码基线不符”）一致。
+> 依据：`git grep -n "packed-log-2" f403a32c… -- src include`；本工作树 `grep`。
+
 ### 5.2 隔离实施
 
 推荐未来实施从 S1 a9020bef95f48d4acaabe08951d688e98afcbc87 创建项目内独立 worktree/分支，而不是在存在未通过回归的 73605 上继续堆改。这是隔离，不是回退当前分支。
@@ -282,6 +297,9 @@ DrainResult Drain(Deadline deadline);      // 仅 shutdown/管理接口可等待
 5. `K`、哈希线程数、完成队列和 record staging 都由同一个 HostLimit 账本预约；任一环节满时 `TryAdmit` 返回明确的 `CapacityUnavailable`，不能在请求线程等待，也不能无限增长队列。
 
 D2-stream 可能减少的是 D2H、对象哈希与下一份 checkpoint 的准备之间的空闲时间；它不会改变 SHA256 的总计算量，也不会自动解决 CommitActor/同步阶段的瓶颈。验证必须同时报告 hash CPU sum、hash critical wall、copy wall、actor queue、host peak 和逐 ticket 终态。
+
+> **【2026-10-02 校订标注 3｜§6.1 当前实现现状】**
+> `D2Stream` 已实现，且随 R1 写路径并发化改为**每个写 lane 一份**（不是全局一个）：`src/models/qwen3_5_persistent.inc:199-214`（每 lane 独立 `d2Stream`、独立 pinned 槽池与 pinned 内存）、`:771` 处 `CreateD2Stream`。但本节并列的“**跨检查点**三段重叠（第 N+1 个检查点的 D2H 在第 N 个哈希/写盘时已开始）”属于 §23 第 2 步，**尚未实现**，见文末 §23 校订标注与“2026-10-02 现状补注”。依据：源码（只读）。
 
 ## 7. 调度、背压与所有权（实施前决策门 D1-overload）
 
@@ -359,6 +377,11 @@ C. 外加资源层：批准专用 host/durable spill 与配额、额外 IO 和�
 
 ## 9. 增量清单：消除累计重做，而不是换一种巨大 JSON
 
+> **【2026-10-02 校订标注 4｜§9 与 §10.1 的 tree 假设已被 Route B 块链取代】**
+> 本节“固定扇出 64 的不可变 KV manifest tree”在生产布局中**已被取代**：实际采用的是 **Route B 块链**——每个 **256-token 内容寻址块一条独立对象** + **父哈希链**（`BlockKey_i = H(BlockKey_{i-1}, 块内容摘要, 块内 token 数)`，域串 `fastllm-block-chain-v1`），检查点 state 从 O(上下文) 降为 **O(1)**（只存链尾键 + 块数）。
+> 代码依据：`include/utils/disk_prefix_format_v4.h:41-58`（`kObjectBlock=5`、`kDefaultBlockTokens=256`、`kMaxBlockCount`、`kBlockChainDomain`）；`src/utils/disk_prefix_cache.cpp` 的 `SplitBlocks`（`:495`）、`BuildBlockChain`（`:554`）、`ParseBlockRow`（`:592`）、`ChainBlocks`（`:4212`）。
+> **FORMAT 文本不变**：磁盘上的 `FORMAT` 仍是 `fastllm-prefix-v4 manifest-tree-1`（用户 2026-10-02 拍板，不改字符串、只作文档标注）；`include/utils/disk_prefix_format_v4.h:23` 与 `PLAN-v3.md:38`。该字符串是历史命名残留，不代表当前 KV 布局仍是 manifest-tree。§10.1 的“建议 root/v4/FORMAT 内容明确为 …manifest-tree-1”据此仅保留“最终字符串值”这一条，其“树布局”含义以本条为准。
+
 推荐固定扇出 64 的不可变 KV manifest tree，避免无限 parent checkpoint 链：
 
 - BundleRef 记录 128-token 范围、rank/layout ID、payload ChunkRef；segment 拓扑单独存为不可变布局对象。
@@ -380,6 +403,9 @@ C. 外加资源层：批准专用 host/durable spill 与配额、额外 IO 和�
 
 建议 root/v4/FORMAT 内容明确为 fastllm-prefix-v4 manifest-tree-1。
 旧 root/v3 的 packed-log-1/2 只读挂载。新记录 magic 与 v3 不同，不能保持相同 magic 却仅靠旁边文件猜摘要语义。
+
+> **【2026-10-02 校订标注 5｜§10.1 只保留 FORMAT 字面值】**
+> 该字符串**已按此落地且不改**（`include/utils/disk_prefix_format_v4.h:23`），但“manifest-tree”只是 **FORMAT 文本的历史命名**；实际 KV 布局已是 **Route B 块链**（见上方 §9 校订标注 4）。另：本基线只有 `packed-log-1`，无 `packed-log-2`，故首句“packed-log-1/2 只读挂载”中 log-2 部分**不适用本基线**（见 §5.1 校订标注 2）。依据：源码 + `PLAN-v3.md:38`。
 
 #### 10.1.1 v3/v4 manifest 与根目录合同
 
@@ -480,6 +506,13 @@ CommitActor 的单写者约束只保护同一 canonical root 的 sequence、预�
 ### 11.3 索引与增量引用
 
 建议新增 graph_nodes/edges/roots，保留 checkpoint 查询需要的 prefix/identity/length 索引：
+
+> **【2026-10-02 校订标注 6｜§11.3 索引投影的实际对应关系】**
+> 实际落地的投影以 **`blocks(chain_key, parent, object_hash)`**（Route B 的块链边）取代了原文设想的 `graph_nodes/graph_edges`；catalog 里 `blocks` 表即“块 → 父键 + 对象哈希”的投影，审计脚本也以它与控制日志独立重建的块边对账（`evidence/tools/ssd_audit_cache_v4.py` 头注释与 `check_route_b_root`，`:10-14`、`:393`）。对应关系：
+> - `graph_nodes(node)` → 块对象/状态对象本身（不再单列节点表；对象表 `objects(hash,kind,bytes,offset,…)` 已经承担节点登记）；
+> - `graph_edges(parent_hash,child_hash)` → **`blocks.parent`（父块键）+ `blocks.chain_key`（本块键）**，外加 `blocks.object_hash` 指向块内容对象；
+> - `roots(identity,key,root_hash,…)` → **保留**：v4 root 对象仍是紧凑 state JSON（含 `chain_tip`/`block_count`/`chained_tokens`/`block_tokens`），`roots` 投影继续按 identity/key 发布。
+> `objects`/`roots`/immutable records/watermark/reservation 等其余各行**未变**。依据：`src/utils/disk_prefix_cache.cpp` 的 `BuildBlockChain`/`ParseBlockRow`/`ChainBlocks` 与 catalog `blocks` 读写路径；审计脚本对账实现。
 - objects(hash,type,container,offset,bytes,verified_generation)；
 - graph_edges(parent_hash,child_hash)，记录已验证对象关系；
 - roots(identity,key,root_hash,length,prefix,provenance,sequence)；
@@ -705,6 +738,14 @@ P6：完整结果、资源清零、文档和经验提交。全部前置达成且
 - 三场景重启命中、strict、故障恢复通过；
 - KV总容量/单请求上下文配置没有偷改，实际保留峰值完整报告。
 
+> **【2026-10-02 校订标注 7｜§17.3 用户硬门槛：当前均未达成】**
+> 截至 2026-10-02 真机 r9（`evidence/machine-accept-20261001/random-seg-run9.log`）：
+> - **零丢点未达成**：B 段累积至约 25.6 万 token 的过程出现 **skip=9**（`B07 skip=3 … B13 skip=9`，`random-seg-run9.log` 尾段）；
+> - **重启命中未达成**：重启恢复实测 **143,360 token**，目标 **≥250,000**（`PLAN-v3.md:60`：“当前 56%＝143,360/256,026”）；
+> - 该轮 `审计 returncode=1`（`random-seg-run9.log`），独立审计亦未通过；
+> - 作为对比，r8（`R8-RESULT.md`）曾首次通过“重启命中 + 独立审计”，但重启命中仅 **47,104 token**（`R8-RESULT.md:13`），远低于 250,000。
+> ⇒ 本节各项硬门槛须标注为**未达成**；任何汇报不得据旧数据称“已达标”。依据：上述两份证据文件 + `PLAN-v3.md:20,60`。
+
 工程建议余量（需随实施范围确认，不伪装成用户原要求）：
 - 后台可持续处理速率留至少20%余量，commit控制面P95目标≤300ms；
 - Capture/TTFT/TPOT 不出现有意义退化（以同输入至少3轮、实际时序和方差报告，不能只用输出1 token证明解码性能）；
@@ -734,6 +775,11 @@ P6：完整结果、资源清零、文档和经验提交。全部前置达成且
 - linear/spec shape/字节数、规范化chunks数组；
 - catalog和从journal独立推导的live roots/edges一致；
 - 活动lease/pins/孤儿判定有解释，不直接把未被checkpoint refs引用的metadata判泄漏。
+
+> **【2026-10-02 校订标注 8｜§17.4 审计脚本已适配块链 root】**
+> 已适配：受版本控制的权威副本为 `evidence/tools/ssd_audit_cache_v4.py`，**md5 `6decdc64e23a5f784f4b72c66be1bf7c`**（2026-10-02 实测；该副本已取代 `evidence/tools/` 下过期副本，提交 `44352e25`“工具：审计脚本适配块链式 root + 验收 runner 契约补齐”）。
+> 适配内容：识别 Route B 的 state root，沿 `blocks` 链逐块校验链键重算、parent 连续（首块=创世种子）、token 连续覆盖、块内 layer/rank/begin/tokens 自洽、块对象 SHA 与对象表一致、linear/spec 引用长度，并从控制日志独立重建块边再与 `catalog.blocks` 对账；**旧扁平 ObjectList 校验逐字保留**。
+> 实测证据：**三种坏块注入（伪造 parent、块字节翻位、只改 catalog 边）全部 FAIL**；**42 个真实扁平目录的新旧判定集合逐一相同（8 OK / 34 FAIL）**。依据：提交 `44352e25` 提交信息 + 工具头注释；`md5sum evidence/tools/ssd_audit_cache_v4.py`。
 
 ### 17.5 最终250K
 
@@ -892,6 +938,12 @@ D2H 27 + store 225；转文字 210；落盘+fsync 228（不可动）。此前 4-
 **判据与纪律**：每步改完必须 (a) 格式黄金字节/存储读写测试 PASS，(b) 一次采集、交错或相邻同配置对比，
 (c) 只有实测更快才保留；(d) 未达标不得称解决（§17.3 可持续口径）。
 
+> **【2026-10-02 校订标注 9｜§23 三步现状（逐条）】**
+> **第 1 步（`SubmitBatch`/`TakeOrderedBatch` 粗分块并行哈希）：已实现，默认未启用。** 接口与实现见 `include/utils/disk_prefix_write_coordinator.h:211,217`、`src/utils/disk_prefix_write_coordinator.cpp:613,671`；模型侧接线见 `src/models/qwen3_5_persistent.inc:338-371`。默认关闭：`RequestedHashWorkers()`（同文件 `:274-281`）**无 env 时返回 0 = inline**，代码注释（`:269-273`）记载 A/B 实测池为**负收益**（inline 中位 1643 ms vs pool1 1755 / pool4 1713；超线 14/42 vs 25/42、19/42）。另有独立 A/B 记录“算摘要减半但总时长 +80 ms → 池保留为实验，默认 inline”（提交 `188c7365`，§23 标题稿的后续实测）。`PLAN-v3.md:17,68` 亦判定该方向“砍掉”，现存实现“需实测一次再定”。
+> **第 2 步（跨检查点流水线：第 N 个在哈希+写盘时第 N+1 个 D2H 已开始）：未实现。** 当前 `D2Stream` 是每 lane 一份的就绪事件驱动的分段取回，不构成“检查点间三段重叠”。（与 §6.1 校订标注 3 一致。）
+> **第 3 步（`metadata_encode` 210 ms 与上一份写盘重叠）：未实现。** 代码中 `metadata_encode_ms` 仍只是同一写路径内的计时项（`src/utils/disk_prefix_cache.cpp:5082`、`src/models/qwen3_5_persistent.inc:1908,1925`），没有与写盘并行的独立阶段。
+> 依据：上述源码行；`PLAN-v3.md:17,68`；提交 `188c7365` 标题。
+
 ## 21. 本次方案落盘与自审验收
 
 本轮获批动作是：深度调研、校订本方案、追加项目根 EXPERIENCE.md。逐项自审结果如下；本轮未执行 Git 提交。
@@ -908,6 +960,9 @@ D2H 27 + store 225；转文字 210；落盘+fsync 228（不可动）。此前 4-
 | 写放大和 SQLite | 通过（审查级） | §4.1/§11.1 将 journal 设为恢复权威、SQLite 设为可重建投影，明确同步模式和 actor 新瓶颈风险 |
 | 方案可交接 | 通过 | §15–§18 有文件归属、工作包、阶段 Git、CPU/TDD、16K/32K 矩阵、runner 合同、收尾及回退提示词 |
 | 产品是否已修好 | 未通过/未宣称 | 当前没有实施重写、没有编译、没有启动服务、没有重写版 16K/32K 验收，也没有 250K |
+
+> **【2026-10-02 校订标注 10｜§21 自审表的“尚未实施”已过时】**
+> 第 4 行“重写尚未实施”与本表末行“当前没有实施重写、没有编译、没有启动服务……”**均已过时**：重写已实施并有提交——`feat/ssd-write-core-v4` 上包含 Route B（`3ff129a3`）、存储核心（`bea0dcc8`）、协调器/R1（`4a0b8aa5`、`3a3c9c0a`）、测试（`9439e455`）、审计与 runner（`44352e25`）等 2026-10-02 提交；S1 安全网批次见 `evidence/machine-accept-20261001/S1-ACCEPTANCE.md`。**但“产品是否已修好 = 未通过/未宣称”这一结论仍然成立**：§17.3 硬门槛当前均未达成（见校订标注 7），也没有 250K。依据：`git log`（只读）+ `S1-ACCEPTANCE.md` + `PLAN-v3.md:60`。
 
 以下事项仍是实施前门槛，不能由接手 AI 自行默认：
 
@@ -999,6 +1054,13 @@ D2H 27 + store 225；转文字 210；落盘+fsync 228（不可动）。此前 4-
 
 两案都必须遵守 §0 第 4 条"不因优化降低数据损坏/撕裂/兼容的校验能力"，且**实现后必须重新采集验证，未验证前不得声明达标**。
 
+> **【2026-10-02 校订标注 11｜§22 的后续落地（双 actor 已修、写侧复核默认开、台账不覆盖 Route B）、§22.4.4 两案的执行结果】**
+> 1. **§22.4.3 双 actor**：已由 `DiskPrefixV4Store::OpenShared` 修复——同一 canonical 目录的 v4 store 经共享注册表复用同一实例（`src/utils/disk_prefix_cache.cpp:674` 调用、`:3677` 实现；`include/utils/disk_prefix_cache.h:182` 声明），因此 target/encoder 不再各自持有 actor/SQLite/flock。
+> 2. **§22.4.4 甲**：其中“把逐对象复核放到哈希池并行”在代码中存在（`StoreHashed` 走池 + `SubmitBatch`），但**默认未启用**（与 §23 校订标注 9 同一开关）；“§6.1 D2H/hash 真机接线”部分已随 R1 每 lane 一套 D2Stream 落地。
+> 3. **§22.4.4 乙**：已实现且**默认开启**——`StrictWriteVerifyEnabled()` 无 env 时返回 `true`（`src/utils/disk_prefix_cache.cpp:83-87`；写侧复算已并行化，“能力不减、串行段摊开”）。用户 2026-10-02 拍板“**保持默认开**”（`PLAN-v3.md:36`）。注意与读路径 `StrictVerifyEnabled()`（默认关）是**两个不同开关**（同文件 `:72-78` 注明）。
+> 4. **§22.5 台账**：表中四次采集均为 **2026-09-29**、早于 Route B（Route B 提交 `3ff129a3` 为 2026-10-02）。⇒ 该台账的 `total/commit/actor_exec/object_verify/metadata_encode` 等数值**不覆盖 Route B**，不能用于评价块链布局后的写路径。
+> 依据：上述源码行；`PLAN-v3.md:36`；`git log` 提交日期。
+
 ### 22.5 采集台账（原始数据位置 + 各次中位）
 
 四次 GPU 采集的**原始日志与产物**（均在项目内、**未纳入 git**，因为 build 目录被忽略）：
@@ -1036,3 +1098,45 @@ D2H 27 + store 225；转文字 210；落盘+fsync 228（不可动）。此前 4-
 | `gap2-*` / `gap3-*`（补跑） | 补齐 full 批次失败/缺失的行 | 长输出 271 token + 接受率 45.31%/46.09%；三路相同前缀第 2/3 路 **cached=30720**（1.8 s / 13.0 s）；三路不同前缀 3×14 committed；v3+strict 6/1。**自造 bug 两次已记 ERR**（库路径带 `..`、同前缀断言/长生成提示词） |
 
 复核方式：对任一 tag，取其 `round-*/server.log` 的 `v4-store-cum` 行做**相邻差分**再取中位；`export-profile` 行给分段。差分脚本不得写 `/tmp`（本人已因此第 4 次违规并记录在 `EXPERIENCE.md`）。
+
+## 24. 2026-10-02 现状补注（追加节）
+
+> 本节是**追加的现状说明**，不改动前文；它汇总当前已批准的技术路线与验收拍板结论，出处为 `evidence/machine-accept-20261001/PLAN-v3.md`（2026-10-02，用户已批准）。
+
+### 24.1 三项已批准的主线技术路线 + 一项条件项
+
+按 `PLAN-v3.md` 的批次划分（`:41-55`）与拍板（`:33-39`）：
+
+| 代号 | 内容 | 批次/状态 | 出处 |
+|---|---|---|---|
+| **R1 并发写** | 写路径并发化（单 worker → N lane；只并行“模型侧的 D2H/哈希/打包/组批”，**不增加 store writer**，控制面仍单 actor） | W1 写核心 | `PLAN-v3.md:9,44,72`；实现见 `src/models/qwen3_5_persistent.inc:283-310`（默认 4 lane，上限 16） |
+| **R2 排队不丢** | 过载时“推迟”而非丢弃（`Submit` 排队化 + `max_submit_defers=32`，去掉 `queue.size()>=16` 硬上限） | W4 准入批 | `PLAN-v3.md:10,34,48` |
+| **R3 淘汰旧对象** | 预算满时优先淘汰**最旧且未被引用**的缓存对象（LMCache/Mooncake 式），不再“无受害者丢最新” | W4 准入批 | `PLAN-v3.md:34,48`；`PLAN-v3.md:27` 业界依据 |
+| **R7 延迟水位** | 水位改用**延迟比率**（vLLM 式 `LOCAL_HIGH_WATER_S`），替代固定字节水位 | W4 准入批 | `PLAN-v3.md:28,48` |
+| **R4 状态增量（条件项）** | 状态增量写，但必须配“每 8 个检查点一个全量自愈点”＋故障注入验证；**先量 R1 是否已够 μ≥λ/1.2，不够才做** | W6 条件批 | `PLAN-v3.md:35,50` |
+
+补充：§7.4 的过载策略（D1 决策门）已拍板为 **B′**——“SGLang 式推迟 ＋ LMCache 式淘汰最旧未被引用对象，**不丢新检查点、不无界推迟**”（`PLAN-v3.md:34`）；`STRICT_WRITE_VERIFY` 保持默认开（`:36`）；v3 旧根明确“**不管**”，从 §17.2⑥ 与 §12 硬门槛移除（`:37`）。
+
+### 24.2 验收负载回正（拍板结论）
+
+**`host_limit=2048`（MiB）、GPU pin 用默认值**（`min(256 MiB, 池/10)`）。r9 真机曾把 GPU pin 抬到 2048 MiB，须回正；固定参数写入 runner。出处：`PLAN-v3.md:39`（拍板第 6 项）。相关代码：`src/models/qwen3_5_persistent.inc:641-644`（`FASTLLM_PREFIX_CACHE_GPU_PIN_LIMIT_MB` 未设或不设 = 0 时为旧默认 `min(256MiB, 池/10)`）。
+
+### 24.3 验收硬门槛（`PLAN-v3.md:57-65`）
+
+1. **零丢点**：`skipped/degraded/failed=0`（`queue_limit`、`ssd_d2_submit`、`host_budget_*` 全为 0）；
+2. **可持续**：μ ≤ λ/1.2，尾部 max 不超线，队列无持续正斜率，报告高水位；
+3. **重启命中 ≥99%**（当前 56% = 143,360/256,026）；
+4. 输出逐字节一致（H vs M，`temperature=0`，sha256 全等；**当前 v4/Route B 版本尚未跑过**）；
+5. 恢复字节一致；
+6. 独立审计通过（**已适配块链 root**，见 §17.4 校订标注 8）；
+7. `FASTLLM_PREFIX_CACHE_SELFCHECK`：`unrestorable=0`；
+8. 资源清零。
+
+### 24.4 与本文其他校订标注的关系
+
+- Route B 块链取代 manifest-tree：见 **§9 校订标注 4**、**§10.1 校订标注 5**、**§11.3 校订标注 6**；
+- 过时状态与完成度：见 **§21 校订标注 10**、**§17.3 校订标注 7**；
+- 并行哈希默认关闭、跨检查点流水线与 metadata_encode 重叠未实现：见 **§23 校订标注 9**；
+- packed-log-2 不属本基线：见 **§5.1 校订标注 2**；
+- §22 后续落地（双 actor 已修 / 写侧复核默认开 / 台账不覆盖 Route B）：见 **§22 校订标注 11**；
+- §1.1 标签哈希更正：见 **校订标注 1**。
