@@ -104,6 +104,18 @@ class Qwen35PersistentCache {
         }();
         return value;
     }
+    // B4（2026-10-02，用户口径"默认优先业界成熟做法"）：pin 准入在"暂时不够"时按 SGLang
+    // defer 语义**有界等待**（等 D2H 拷贝完成归还钉住），而不是当场丢弃检查点；这才是业界做法。
+    // FASTLLM_PREFIX_CACHE_PIN_DEFER_MS：默认 2000ms；设为 0 关闭（回到旧的立即丢弃行为）。
+    static uint64_t PinDeferMs() {
+        static const uint64_t value = [] {
+            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_PIN_DEFER_MS");
+            const long long parsed = text != nullptr ? std::atoll(text) : -1;
+            if (parsed < 0) return uint64_t(2000);
+            return uint64_t(parsed);
+        }();
+        return value;
+    }
     struct ExportState {
         std::unique_ptr<DiskPrefixCache::WriteSession> writer;
         std::unique_ptr<DiskPrefixCache::ReadSession> inherited;
@@ -167,6 +179,10 @@ class Qwen35PersistentCache {
     std::map<std::string,Json> provenanceSources;
     mutable std::mutex mutex;
     std::condition_variable changed;
+    // B4：pin 释放通知——D2H 拷贝完成归还钉住时唤醒正在等待的 Capture（SGLang defer 语义）。
+    // 只加通知与诊断计数，不改任何既有结构/接口。
+    std::condition_variable pinReleased;
+    std::atomic<uint64_t> pinDeferWaits{0}, pinDeferTimeouts{0}, pinDeferMsTotal{0};
     // R1（2026-10-02）写路径并发化：**每个 worker 一条 FIFO**。同一 ExportState（同一请求）
     // 的检查点按地址亲和固定到同一条 lane ⇒ 同请求串行（writer/kv 累积与提交顺序不变），
     // 不同请求分布到不同 lane 并行。队列上限仍是全局 16（queuedJobs），语义不变。
@@ -1465,12 +1481,44 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                     std::vector<int> ids(local->pageIndex.begin() + state->issued / ref.second->pageLen,
                                          local->pageIndex.begin() + length / ref.second->pageLen);
                     need[ref.first] += ids.size() * lease->pageBytes;
-                    size_t budget = gpuBudget[ref.first];
-                    if (need[ref.first] + pinnedGpuBytes[ref.first] > budget) {
+                    const size_t budget = gpuBudget[ref.first];
+                    // B4（2026-10-02，业界做法/SGLang defer）：pin 暂时不够时**有界等待**拷贝完成
+                    // 归还钉住，而不是当场丢检查点。真机 r11 铁证：首次拒绝是
+                    // required=3MB 但 pinned=192MiB（在途拷贝把 pin 占满）这种**瞬时压力**，
+                    // 旧实现直接丢弃且 `issued` 不前移 ⇒ 后续范围只增不减 ⇒ 47 次连丢。
+                    // 等待在 mutex 下读账本（pinnedGpuBytes 是共享 map），wait_for 会释放锁；
+                    // 本 pin 阶段不持有外层锁，故与归还路径无锁序问题。
+                    bool pinFits = false;
+                    size_t pinnedNow = 0;
+                    {
+                        std::unique_lock<std::mutex> pinLock(mutex);
+                        pinnedNow = pinnedGpuBytes[ref.first];
+                        pinFits = need[ref.first] + pinnedNow <= budget;
+                        const uint64_t deferMs = PinDeferMs();
+                        if (!pinFits && deferMs > 0) {
+                            ++pinDeferWaits;
+                            const auto started = std::chrono::steady_clock::now();
+                            const auto deadline = started + std::chrono::milliseconds(deferMs);
+                            while (!pinFits && std::chrono::steady_clock::now() < deadline) {
+                                pinReleased.wait_for(pinLock, std::chrono::milliseconds(5));
+                                pinnedNow = pinnedGpuBytes[ref.first];
+                                pinFits = need[ref.first] + pinnedNow <= budget;
+                            }
+                            pinDeferMsTotal.fetch_add(
+                                uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - started).count()),
+                                std::memory_order_relaxed);
+                            if (!pinFits) ++pinDeferTimeouts;
+                        }
+                    }
+                    if (!pinFits) {
                         ++skipped;
                         if (checkpoint) ++degraded;   // A2：gpu_pin 预算拒绝的检查点
-                        std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=gpu_pin_budget device=%d required_bytes=%zu pinned_bytes=%zu gpu_limit=%zu.\n",
-                                     length,ref.first,need[ref.first],pinnedGpuBytes[ref.first],budget);
+                        std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=gpu_pin_budget device=%d required_bytes=%zu pinned_bytes=%zu gpu_limit=%zu (defer_waits=%llu defer_timeouts=%llu defer_ms_total=%llu).\n",
+                                     length,ref.first,need[ref.first],pinnedNow,budget,
+                                     (unsigned long long)pinDeferWaits.load(std::memory_order_relaxed),
+                                     (unsigned long long)pinDeferTimeouts.load(std::memory_order_relaxed),
+                                     (unsigned long long)pinDeferMsTotal.load(std::memory_order_relaxed));
                         return;
                     }
                     ref.second->Pick(ids);
@@ -2027,6 +2075,7 @@ void Qwen35PersistentCache::Work(size_t laneIndex) {
             std::lock_guard<std::mutex> lock(mutex);
             for (auto &lease : job.pages)
                 pinnedGpuBytes[lease->rank] -= std::count_if(lease->ids.begin(),lease->ids.end(),[](int id){return id>=0;})*lease->pageBytes;
+            pinReleased.notify_all();          // B4：放钉后唤醒等待中的 Capture（defer 语义）
             queuedStateBytes -= job.stateBytes; checkpointJobs -= job.snapshot != nullptr;
             // Destroy leases before Wait() can report the lane drained.
             job = Job(); --activeWorkers;
@@ -2086,6 +2135,7 @@ std::string Qwen35PersistentCache::D2CopyIntoSlot(
             // R1：pinnedGpuBytes 现在是多 lane 共享账本，所有读写都在 mutex 下（这一段很短）。
             std::lock_guard<std::mutex> lock(mutex);
             pinnedGpuBytes[lease->rank] -= copiedIds.size() * lease->pageBytes;
+            pinReleased.notify_all();      // B4：每拷完一批就唤醒等待中的 Capture（钉住量随之下降）
         }
         released += copiedIds.size();
     }
