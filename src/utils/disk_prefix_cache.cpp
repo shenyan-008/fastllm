@@ -4205,12 +4205,33 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
         }
         objectBytes.push_back(rootText);
         std::set<std::string> fetched{rootHash};
+        // 方案1（2026-10-02 用户批准；对齐 SGLang HiCache writing_check 的"读己所写"语义）：
+        // 对象可能正处于"OBJECT_BATCH 记录已追加（FlushObjectGroup :3339）、catalog objects 行
+        // 尚未登记（FlushObjectGroup :3346-3356）"的窗口内。旧实现在这里把 ObjectBytes 的**真实
+        // 错误覆盖成通用标签**并直接 fail-closed ⇒ 上层（模型侧父采用）退化成"整段上下文重拷"：
+        // 真机 r13/r16 实测在 tokens=147456 必丢（需求 288MiB > 预算 256MiB，defer 等满 2s 超时）。
+        // 现在：先等在途提交排空，再有界重试；到点仍失败才**如实打印真因**（缺失 hash + 原始错误）
+        // 并按原样返回通用错误串（错误码与既有测试口径不变）。绝不无限等待（SGLang #28429 的教训）。
+        constexpr uint64_t kObjectReadRetryMs = 2000;   // 对齐 pin defer 默认 2000ms
         auto pushObject = [&](const std::string &hash, std::string &out, const char *missing) {
             if (!prefix_v4::IsDigest(hash)) { error = missing; return false; }
             if (!fetched.insert(hash).second) { out.clear(); return true; }
-            if (!impl->ObjectBytes(hash, out, error)) { error = missing; return false; }
-            objectBytes.push_back(out);
-            return true;
+            const uint64_t deadline = NowNs() + kObjectReadRetryMs * 1000000ull;
+            for (;;) {
+                std::string attemptError;
+                if (impl->ObjectBytes(hash, out, attemptError)) {
+                    objectBytes.push_back(out);
+                    return true;
+                }
+                if (NowNs() >= deadline) {
+                    std::fprintf(stderr, "[Prefix SSD] v4 object unreadable: hash=%s error=%s.\n",
+                                 hash.c_str(), attemptError.c_str());
+                    error = missing;
+                    return false;
+                }
+                impl->DrainForRead();
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
         };
         {
             Refs refs; CollectRefs(state, refs);
