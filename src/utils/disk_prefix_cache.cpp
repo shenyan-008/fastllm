@@ -2409,6 +2409,10 @@ struct DiskPrefixV4Store::Impl {
     // 暂存对象写入日志与索引（见 actor 认领段的"保字节"逻辑），不再静默销毁已发布的引用。
     uint64_t cancelledJobs = 0, cancelledPreservedBytes = 0;
     uint64_t publishDanglingRefs = 0;
+    // 1b（2026-10-03）：发布前可达性判定改 fail-closed 后，**被拒绝发布的检查点数**。
+    // 语义：该检查点引用了永远不可读的分片 ⇒ 按"可见 ⇒ 必可读"不变量**扣下不发**（不是错误，
+    // 是降级：上层会回退到更旧的可用父记录）。publishDanglingRefs 仍记录被点名引用的条数。
+    uint64_t publishRefusedCheckpoints = 0;
     uint64_t rebuildValid = 0, rebuildTail = 0, rebuildCorrupt = 0, rebuildExcluded = 0;
     // ---- catalog actor（方案 §11.1：每 canonical root 单写者）----
     // 所有会改控制日志/catalog 的操作都在**同一个线程**上执行：sequence 分配、
@@ -3123,6 +3127,20 @@ struct DiskPrefixV4Store::Impl {
                                                    &sequence, localError);
             } catch (const std::exception &e) { localError = e.what(); ok = false; }
             catch (...) { localError = "v4_commit_exception"; ok = false; }
+            // 1b（2026-10-03）：发布前可达性判定拒绝了本检查点（引用了永远不可读的分片）。
+            // 这是**预期降级**，不是错误：按不变量"可见 ⇒ 必可读"扣下不发，上层自然回退到更旧的
+            // 可用父记录（不会出现"读到了却读不出"的毒记录）。若让它以 ok=false 冒泡，它会在下一次
+            // reap/读侧收尾里被 Check 抛成异常，把**无关的正常请求**打成失败——所以在这里就地按
+            // "已完成但不发布"收尾，并用 stderr + profile(publish_refused_checkpoints) 如实留痕。
+            if (!ok && localError == "v4_publish_dangling_ref") {
+                std::fprintf(stderr,
+                             "[Prefix SSD] v4 checkpoint withheld (dangling kv ref, not published): key=%s "
+                             "refused_total=%llu.\n",
+                             job->key.c_str(),
+                             (unsigned long long)publishRefusedCheckpoints);
+                localError.clear();
+                ok = true;   // 扣下不发：既不发布，也不把失败传染给后续请求
+            }
             // 真正的"落盘完成"时刻：仅成功时打印；不持任何锁，且早于取 result->mutex。
             if (ok) {
                 struct timespec wallTs {};
@@ -4028,6 +4046,13 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         const uint64_t writeStart = NowNs();
         uint64_t total = 0;
         std::vector<DiskPrefixV4Store::BlockRow> blockRows;
+        // 1b（2026-10-03）：块对象内的 kv 引用**必须在字节被移交之前**收集。
+        // 血泪教训：发布前的检测原先放在 FlushObjects 之后从 `objects[i].bytes` 里解析块对象，
+        // 而 `WriteObjectOwned` 在**新写**路径上已把 bytes move 走（`std::move(bytes)` 进
+        // pendingObjects）⇒ 新块永远解析不到、检测等于没做（只有"去重命中/已在待写"这两条
+        // 提前返回的路径才保得住 bytes，r21-a1 的 5760 条点名正是来自这类块）。现改为在此处
+        // （字节完整时）收集，FlushObjects 之后只做可达性判定。
+        std::vector<std::string> blockRefs;
         for (auto &object : objects) {
             if (object.bytes.empty()) continue;   // 只引用：已在上面的批量校验里确认存在
             const uint64_t size = object.bytes.size();
@@ -4042,6 +4067,8 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                     row.identity = identity; row.key = key;
                     row.objectHash = object.hash; row.bytes = size;
                     haveRow = true;
+                    Refs refs; CollectRefs(block["kv"], refs);
+                    for (const auto &ref : refs) blockRefs.push_back(ref.first);
                 } else {
                     error = (!rowError.empty() ? rowError : "v4_block_object");
                     impl->writeObjectNs += NowNs() - writeStart;
@@ -4089,25 +4116,37 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         // 数据（含清单）先落盘，再写 PREPARE/COMMIT：一次 fdatasync 覆盖本批对象。
         const uint64_t flushStart = NowNs();
         if (!impl->FlushObjects(error)) return false;
-        // 1（2026-10-02 用户批准"全做"）：**发布前**的块链可达性校验（必须在 FlushObjects 之后，
-        // 否则本批新对象尚未登记进 objects 表，会被误判为悬空）。
-        // 真机根因（r13/r16-a1/r17-a1 三轮同点丢点，已实证到对象级）：模型侧累计的 state.kv 引用了
-        // 被静默取消/丢批的作业分片，而 chain 模式既不登记这些 kv 引用、发布前也不校验 ⇒ root 照常
-        // 发布、却引用一个**从未写入**的对象；之后任何"采用持久父记录"的请求都取不回它
-        // （`v4_object_missing`）⇒ 退化成整段上下文重拷 288MiB > pin 预算 256MiB ⇒ 必丢。
-        // 这里沿**本批块对象**收集其 kv 引用并批量校验；缺任一即 fail-closed：宁可不发布该检查点，
-        // 也绝不发布"可见但读不到"的毒记录（业界不变量：可见 ⇒ 必可读）。成本 O(本批新增块 × 引用数)。
+        // 发布前的块链可达性校验（必须在 FlushObjects 之后，否则本批新对象尚未登记进 objects 表，
+        // 会被误判为悬空）。
+        // 真机根因（r13/r16-a1/r17-a1/r19-a1/r21-a1 五轮同点丢点，已实证到对象级）：模型侧累计的
+        // state.kv 引用了被静默取消/丢批的作业分片，而 chain 模式既不登记这些 kv 引用、发布前也不校验
+        // ⇒ root 照常发布、却引用一个**从未写入**的对象；之后任何"采用持久父记录"的请求都取不回它
+        // （`v4_object_missing` → `v4_block_chunk_missing`）⇒ 退化成整段上下文重拷 288MiB > pin 预算
+        // 256MiB ⇒ 必丢（`write_skipped reason=gpu_pin_budget`）。
+        //
+        // 1b（2026-10-03 用户批准"继续修复"）：本判定由"只点名不拦"改为 **fail-closed**。
+        // 硬不变量：**可见 ⇒ 必可读**。判据必须精确，否则会打死合法提交：
+        //   可达 = ①已在 objects 表；或 ②在待写批次 pendingObjects（IsPending）；或
+        //          ③仍被 FIFO 内在途作业持有（job->staged / job->objects 尚未写盘）。
+        // ③ 是此前把本判定降级的原因：routeb_probe 的**合法**用法正是"引用仍在途/随后补齐"，
+        // 老代码只查 ①② ⇒ 误判。现在三者皆不成立才拒绝发布（该引用永远不会落盘）。
+        // 被拒绝时本函数在写 PREPARE/COMMIT 之前返回，属于代码已支持的
+        // "v4_data_synced 之后：数据已同步但没有 COMMIT ⇒ 只能作为未被发布的对象存在"状态。
         {
-            std::vector<std::string> blockRefs;
-            for (const auto &object : objects) {
-                if (object.kind != prefix_v4::kObjectBlock) continue;
-                if (object.bytes.empty()) continue;   // 只引用条目：该块此前已写入（reuse，不重写）
-                std::string blockError;
-                const Json blockObject = Json::parse(std::string(object.bytes.data(), object.bytes.size()), blockError);
-                if (!blockError.empty() || !blockObject.is_object()) { error = "v4_publish_block_object"; return false; }
-                Refs refs; CollectRefs(blockObject["kv"], refs);
-                for (const auto &ref : refs) blockRefs.push_back(ref.first);
-            }
+            // blockRefs 已在字节被移交之前收集完毕（见上方块行解析处），此处只做可达性判定。
+            // ③ FIFO 内在途作业持有：只对"查不到且非 pending"的少量引用做扫描（冷路径，不进入热路径）。
+            auto inFlightStaged = [&](const std::string &hash) -> bool {
+                std::lock_guard<std::mutex> lock(impl->pipelineMutex);
+                for (const auto &job : impl->pipeline) {
+                    if (!job) continue;
+                    for (const auto &item : job->staged)
+                        if (item.first == hash) return true;
+                    for (const auto &object : job->objects)
+                        if (!object.bytes.empty() && object.hash == hash) return true;
+                }
+                return false;
+            };
+            std::vector<std::string> unreachable;
             constexpr size_t kBlockVerifyBatch = 500;
             for (size_t base = 0; base < blockRefs.size(); base += kBlockVerifyBatch) {
                 const size_t count = std::min(kBlockVerifyBatch, blockRefs.size() - base);
@@ -4119,21 +4158,25 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                 std::set<std::string> found;
                 while (query.Row()) found.insert(query.Text(0));
                 for (size_t i = 0; i < count; ++i) {
-                    if (found.count(blockRefs[base + i])) continue;
-                    // 仍在待写批次里的对象也算"可达"：它们会在本次/下一次提交写出，且读侧
-                    // DrainForRead 会等流水线内的提交完成（与配额段 `existing || IsPending` 同口径）。
-                    if (impl->IsPending(blockRefs[base + i])) continue;
-                    // 1（2026-10-02 用户批准"全做"）**降级为可观测**而非 fail-closed：routeb_probe
-                    // 在**合法**用法下也会触发本判定（证明存储真实契约允许"引用仍在途/随后补齐"的
-                    // 形态），若在此 return false 会把正常提交打死（实测 store-full 19 项失败、
-                    // 探针 abort）。故这里只**点名 + 计数**（profile: publish_dangling_refs），
-                    // 让真机一旦出现悬空引用即可被立刻看见；真正的根治靠项 2（丢批退回）与
-                    // 项 3（取消不再销毁字节）。
+                    const std::string &ref = blockRefs[base + i];
+                    if (found.count(ref)) continue;
+                    if (impl->IsPending(ref)) continue;
+                    if (inFlightStaged(ref)) continue;
+                    unreachable.push_back(ref);
+                }
+            }
+            if (!unreachable.empty()) {
+                ++impl->publishRefusedCheckpoints;
+                for (const auto &hash : unreachable) {
                     ++impl->publishDanglingRefs;
                     std::fprintf(stderr,
-                                 "[Prefix SSD] v4 publish dangling block ref (observed, not fatal): hash=%s total=%llu.\n",
-                                 blockRefs[base + i].c_str(), (unsigned long long)impl->publishDanglingRefs);
+                                 "[Prefix SSD] v4 publish refused (dangling kv ref ⇒ checkpoint withheld): "
+                                 "hash=%s key=%s total=%llu.\n",
+                                 hash.c_str(), key.c_str(),
+                                 (unsigned long long)impl->publishDanglingRefs);
                 }
+                error = "v4_publish_dangling_ref";
+                return false;
             }
         }
         impl->flushNs += NowNs() - flushStart;
@@ -5254,6 +5297,7 @@ std::string DiskPrefixV4Store::Profile(bool drain) const {
         {"cancelled_jobs", (long long)impl->cancelledJobs},
         {"cancelled_preserved_bytes", (long long)impl->cancelledPreservedBytes},
         {"publish_dangling_refs", (long long)impl->publishDanglingRefs},
+        {"publish_refused_checkpoints", (long long)impl->publishRefusedCheckpoints},
         // §② 循环内部：查存在性 / 扫待写表 / 入队拷贝 / 记录拼装
         {"lookup_ms", double(impl->lookupNs) / 1e6},
         {"pending_scan_ms", double(impl->pendingScanNs) / 1e6},
