@@ -28,3 +28,11 @@
 - 校验：日志 `[100%] Built target fastllm_tools`、`grep -ci 'error:' <log>` = 0；编译期应有数十个编译子进程（`ps -eo comm | grep -cE '^(cc1plus|nvcc|ciccu|cicc)$'`），若接近 1 说明没吃满线程。
 - 同一 build 目录同一时刻只允许一个构建；起构建前先查是否已有 make 在跑。
 
+## 跑前判定（强制，用户 2026-10-03 指定）
+
+- **任何实机跑之前，必须先判定"本次要验证的东西能否提前复现"**；判定结论与依据必须写在当轮汇报里。
+- **能提前复现的，必须用提前复现**：T0 = store 级探针（无 GPU、秒级，见 `evidence/tools/`）；T1 = 压缩配置短跑（`FASTLLM_PREFIX_CACHE_GPU_PIN_LIMIT_MB` 压小 ⇒ 死点 token = 设定 MiB × 512，配合 `FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL` 与 `FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB`，1~2 分钟）。
+- **禁止**为了调试/定位/回归去跑 147456 / 256000 这类长跑（浪费机时与电）。
+- 长跑（真实配置完整跑）**只允许用于最终验收，且只允许一次**；若验收失败，先回 T0/T1 复现定位，不许直接再跑一次长跑。
+- 详细配方与来历见 `/mnt/nvme/LLM/0925/EXPERIENCE.md`（`死点可前移公式` / `死点压缩配方` / `分层测试策略`）。
+
