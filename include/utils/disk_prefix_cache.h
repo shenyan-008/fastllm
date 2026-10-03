@@ -140,8 +140,12 @@ public:
     Json StorageProfile(bool drain = true) const;
     // P3 修复 B（2026-10-01）：v4 存储“已受理未持久化”的在途字节（v3 模式返回 0）。
     uint64_t InFlightBytes() const;
-    // §保最新（2026-10-01）：取消最老的“已受理未持久化”作业以腾出主机额度，供最新检查点使用。
-    // v4 专属；成功回填 freedBytes 并返回 true，无牺牲者时 error 为 v4_no_cancellable_pending。
+    // §保最新（2026-10-01，2026-10-05 修正语义）：**只归还主机额度（会计），不丢弃作业**。
+    // 选中最老的一个"已受理未持久化、且额度尚未归还"的作业，归还其 heldBytes 让最新检查点
+    // 能被受理；该作业仍照常备菜、照常由 actor 发布（绝不删除已持久化数据）。v4 专属；
+    // 成功回填 freedBytes（= 本次归还的字节数）并返回 true；无牺牲者时 error 为
+    // v4_no_cancellable_pending。注意：归还额度后作业仍占内存，故 InFlightBytes() 会低于
+    // 真实占用；差额由 Profile() 的 resident_quota_released_bytes 单独观测（不改进准入口径）。
     bool CancelOldestPending(uint64_t *freedBytes, std::string &error);
     static std::string PrefixKey(const std::vector<int> &tokens, int length,
                                  const std::string &media = "");
@@ -221,9 +225,15 @@ public:
     uint64_t PhysicalBytes() const;
     // P3 修复 B（2026-10-01）：已受理但未持久化的在途字节（保守上界；只读诊断/预算用）。
     uint64_t InFlightBytes() const;
-    // §保最新（2026-10-01）：取消最老的"已受理未持久化"作业以腾出主机额度，供更新的检查点使用。
-    // 只取消尚未开工的队首作业；成功回填 freedBytes 并返回 true；无牺牲者时 error 为
-    // v4_no_cancellable_pending（调用方须保持 fail-closed）。绝不删除已持久化数据。
+    // §保最新（2026-10-01，2026-10-05 修正语义）：**只归还主机额度（会计），不丢弃作业**。
+    // 1d（2026-10-03）之后不再有"取消=丢弃检查点"：选中的作业继续走完 PrepLoop → 唯一 actor
+    // → 发布，块链因此保持连续（旧语义"取消尚未开工的队首作业"会把检查点挖掉，已在 T1c 实证
+    // 为 parent-adopt 失败的根因）。本接口绝不删除已持久化数据、也绝不丢检查点。
+    // 成功回填 freedBytes（= 归还的字节数）并返回 true；无牺牲者时 error 为
+    // v4_no_cancellable_pending（调用方须保持 fail-closed）。
+    // 观测（2026-10-05 复核 R6）：归还额度后作业仍占内存 ⇒ InFlightBytes() 低于真实占用，
+    // 差额见 Profile() 的 resident_quota_released_bytes；准入语义不变（取消本就是为了让最新
+    // 检查点能进，不因此收紧）。
     bool CancelOldestPending(uint64_t *freedBytes, std::string &error);
     // §14：提交段分项计时入口（供 v3 外壳在同一次提交里累加）。
     void AddMetadataTiming(uint64_t refWalkNs, uint64_t encodeNs, uint64_t hashNs, size_t bytes);
@@ -311,6 +321,18 @@ public:
     // （0 = 通过）；details 里给出前若干条 root 的缺失说明。抽成独立接口是为了能写反例断言
     // ——历史上"清单漏登记被去重对象"正是只靠 SelfCheck 的"能不能 Load"布尔值溜过去的。
     size_t SelfCheckManifest(std::string &details);
+    // S6（2026-10-05 复核）：功能性可恢复校验——与 SelfCheckManifest（"对象在不在"）互补，
+    // 本函数看"就算对象都在，读回来能不能真的恢复"。判据三条（都取自写方落进状态对象的字段，
+    // store 级即可判定）：
+    //   ① KV 覆盖连续：Route B 块链必须从 token 0 起首尾相接，链尾 token_end == 检查点 length；
+    //   ② linear 层齐全：layout.linear 标 true 的每一层在状态里恰好有一条对应条目（不多不少）；
+    //   ③ spec tokens == length：若检查点确实记录了 spec 状态（speculative.kind != none），
+    //      其 kind 必须与 layout.speculative 一致、tokens 必须 == length。dflash2 与 mtp
+    //      **同等对待**（两者 spec 状态都随 length 增长，不能只查 dflash2）。kind==none 不判红
+    //      （那是"本次 generation config 不需要 spec"时写下的合法检查点，由 Import 按请求再校验）。
+    // 只对"状态对象带 layout 字段"的检查点判定；老式/合成状态对象（无 layout）跳过、不误报。
+    // 返回不合格检查点数（0 = 通过）；details 给出前若干条判据失败说明。只读。
+    size_t SelfCheckFunctional(std::string &details);
     // Live checkpoints only: a root retired by an ERASE record is excluded.
     std::vector<CheckpointRow> Checkpoints() const;
 private:

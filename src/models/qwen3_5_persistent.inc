@@ -60,22 +60,21 @@ class Qwen35PersistentCache {
         }();
         return value;
     }
-    // 可恢复检查点的长度间隔：**默认 256**（2026-10-02 对齐业界成熟值），可用
+    // 可恢复检查点的长度间隔：**默认 1024**（2026-10-05 复核 S5 要求由 256 上调），可用
     // FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL 覆盖。
     // 依据（联网调研，见 evidence/machine-accept-20261001/FIX-PLAN-long-context.md 第 4 节）：
     //   vLLM 16 token/块、TensorRT-LLM 32 token/块、SGLang HiCache page 建议 64、
     //   LMCache 256 token/chunk（一个 chunk 一个文件）、Mooncake 512 token/块。
-    // 我方状态约 3.3–3.6 KB/token ⇒ 256 token 一条 ≈ 0.9 MB：
-    //   · 远低于单条记录 16 MiB 上限（不再触发 v4_record_payload_bounds）；
-    //   · 单次钉住 ≈ 0.9 MB，远低于单设备钉住预算；
-    //   · 恢复粒度从 2048 降到 256，一个检查点损坏只损失 256 token。
-    // 代价（必须实测）：检查点数量 ×8 ⇒ PREPARE/COMMIT/元数据与 fsync 次数 ×8，
-    // 吞吐与延迟门限（μ ≤ λ/1.2）需重新测量；若代价不可接受则退回 512/1024。
+    // 我方状态约 3.3–3.6 KB/token ⇒ 1024 token 一条 ≈ 3.5 MB（仍是 256-token 块网格的整数倍）：
+    //   · 远低于单条记录 16 MiB 上限（不触发 v4_record_payload_bounds）；
+    //   · 检查点数量相对 256 之间隔降为 1/4 ⇒ PREPARE/COMMIT/元数据与 fsync 次数降为 1/4，
+    //     换来更高吞吐；代价是恢复粒度变粗（一个检查点损坏最多损失 1024 token）。
+    //   · 256 是 2026-10-02 为"细粒度恢复"选的；复核判定细粒度收益不抵写放大，故上调。
     static int CheckpointInterval() {
         static const int value = [] {
             const char *text = std::getenv("FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL");
             const int parsed = text != nullptr ? std::atoi(text) : 0;
-            return parsed > 0 ? parsed : 256;
+            return parsed > 0 ? parsed : 1024;
         }();
         return value;
     }
@@ -2384,11 +2383,25 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         const auto lengths = store->CheckpointLengths(family,(int)ctx->allTokens.size()-1);
         std::vector<DiskPrefixCache::Checkpoint> candidates;
         int absentPrefixes = 0;
+        // S5（2026-10-05 复核）：`stateless` = "没有状态的检查点行"——描述符里没有 `state`
+        // 摘要的 prefix 行。判据与理由：v4 可恢复性以**状态对象**（linear/spec/chain_tip）
+        // 为根，没有状态摘要的行 Load 时必然抛 ssd_checkpoint_identity / 取不到状态，
+        // 对命中毫无贡献，却会先被当作候选尝试一次（计入 failed、并可能触发
+        // "更长的检查点未能命中"的 CACHE-WARN 误报）。这里在 Lookup 侧直接跳过它们，
+        // 让真正可恢复的较短检查点不被拖累；不删除任何行（只是不选它）。
+        // 仅当描述符可解析（metadata 是对象）时判定；v3/解析失败 ⇒ 不跳（交给 Import 如实报错）。
+        int statelessRows = 0;
         for (int length : lengths) {
             if (length <= memoryLength) continue;
             auto matching = store->ListCheckpoints("",family,length,"prefix",Prefix(ctx,length));
             if (matching.empty()) ++absentPrefixes;
-            for (auto &entry : matching) candidates.push_back(std::move(entry));
+            for (auto &entry : matching) {
+                if (entry.metadata.is_object() &&
+                    !DiskPrefixCache::IsDigest(entry.metadata["state"].string_value())) {
+                    ++statelessRows; continue;
+                }
+                candidates.push_back(std::move(entry));
+            }
         }
         std::sort(candidates.begin(),candidates.end(),[&](auto &a,auto &b) {
             if (a.length != b.length) return a.length > b.length;
@@ -2447,10 +2460,11 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         if (!loaded) {
             const char *reason = failed ? "restore_failed" : deferred ? "auto_cost_policy" :
                 memoryLength > 0 ? "memory_prefix_available" : mismatched ? "prefix_mismatch" :
-                incompatible ? "no_compatible_encoding_or_boundary" : "no_checkpoint";
-            printf("[Prefix SSD] lookup: result=%s reason=%s memory_tokens=%d candidates=%zu prefix_mismatch=%d incompatible=%d deferred=%d failed=%d.\n",
+                incompatible ? "no_compatible_encoding_or_boundary" :
+                statelessRows ? "stateless_checkpoints_only" : "no_checkpoint";
+            printf("[Prefix SSD] lookup: result=%s reason=%s memory_tokens=%d candidates=%zu prefix_mismatch=%d incompatible=%d deferred=%d failed=%d stateless=%d.\n",
                    memoryLength > 0 ? "not_needed" : "miss",reason,memoryLength,candidates.size(),
-                   mismatched,incompatible,deferred,failed);
+                   mismatched,incompatible,deferred,failed,statelessRows);
             const char *missColor = SsdColorEnabled() ? SSD_C_MISS : "";
             const char *missReset = SsdColorEnabled() ? SSD_C_RESET : "";
             printf("%s[Prefix SSD] CACHE-MISS: cached_tokens=0 reason=%s candidates=%zu.%s\n",
@@ -2458,8 +2472,8 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         } else {
             // 命中时也要打印过滤明细（2026-09-30）：否则"更长的候选被哪一步拒掉"完全看不见
             // （只加观测、不改选择逻辑）。
-            printf("[Prefix SSD] lookup: result=hit memory_tokens=%d candidates=%zu prefix_mismatch=%d incompatible=%d deferred=%d failed=%d.\n",
-                   memoryLength,candidates.size(),mismatched,incompatible,deferred,failed);
+            printf("[Prefix SSD] lookup: result=hit memory_tokens=%d candidates=%zu prefix_mismatch=%d incompatible=%d deferred=%d failed=%d stateless=%d.\n",
+                   memoryLength,candidates.size(),mismatched,incompatible,deferred,failed,statelessRows);
             fflush(stdout);
         }
     } catch (const std::exception &e) {

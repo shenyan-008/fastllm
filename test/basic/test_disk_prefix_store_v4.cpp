@@ -1930,6 +1930,76 @@ static void selfCheckManifestDetectsMissingEntries(const fs::path &root) {
     }
 }
 
+// S6（2026-10-05 复核）：功能性可恢复自检必须能抓到"状态错位/缺失"。
+// 旧 SELFCHECK 只做 store 级 Load（"对象齐、能拼回字节"）⇒ 块链覆盖不连续、linear 层缺失、
+// spec tokens 与长度错位都能骗过它（门⑦假绿）。本用例对 SelfCheckFunctional 写**正反例断言**：
+// 正例（覆盖连续 + linear 齐全 + spec tokens==length，mtp/dflash2/none 三种）必须 bad=0；
+// 反例各构造一处错位，必须 bad=1。反例里同时覆盖 mtp 与 dflash2，证明两者同等对待。
+static void selfCheckFunctionalDetectsStateMismatch(const fs::path &root) {
+    const std::string identity = DiskPrefixCache::Digest("functional-identity");
+    const std::string prefix = DiskPrefixCache::Digest("functional-prefix");
+    const int length = 512;
+    // 构造一份可控的状态对象文本：layout 声明 2 层中第 0 层是 linear、spec 类型为 specKind。
+    auto makeState = [&](const std::string &specKind, int specTokens, bool dropLinear,
+                         int kvTokens) {
+        DiskPrefixCache::Json::array linear;
+        if (!dropLinear) linear.push_back(DiskPrefixCache::Json::object{{"layer", 0}});
+        DiskPrefixCache::Json::array kv;
+        for (int begin = 0; begin < kvTokens; begin += 256) {
+            kv.push_back(DiskPrefixCache::Json::object{
+                {"segments", DiskPrefixCache::Json::array{DiskPrefixCache::Json::object{
+                    {"begin", double(begin)}, {"tokens", double(256)}}}}});
+        }
+        DiskPrefixCache::Json spec = specKind == "none"
+            ? DiskPrefixCache::Json::object{{"kind", "none"}}
+            : DiskPrefixCache::Json::object{{"kind", specKind}, {"tokens", double(specTokens)}};
+        return DiskPrefixCache::Json(DiskPrefixCache::Json::object{
+            {"kind", "prefix"}, {"length", double(length)}, {"prefix", prefix},
+            {"layout", DiskPrefixCache::Json::object{
+                {"abi", 4}, {"layers", 2},
+                {"linear", DiskPrefixCache::Json::array{true, false}},
+                {"speculative", specKind}}},
+            {"kv", kv}, {"linear", linear}, {"speculative", spec}}).dump();
+    };
+    struct Case {
+        const char *name;
+        std::string state;
+        size_t expectBad;
+    };
+    const std::vector<Case> cases = {
+        {"mtp-ok", makeState("mtp", length, false, length), 0},
+        {"dflash2-ok", makeState("dflash2", length, false, length), 0},
+        {"none-ok", makeState("none", 0, false, length), 0},
+        // 反例①：spec 状态随 length 增长——tokens 错位（mtp / dflash2 各一，证明同等对待）
+        {"mtp-tokens-mismatch", makeState("mtp", 256, false, length), 1},
+        {"dflash2-tokens-mismatch", makeState("dflash2", 256, false, length), 1},
+        // 反例②：linear 层缺失（layout 说第 0 层是 linear，状态里没有）
+        {"linear-missing", makeState("mtp", length, true, length), 1},
+        // 反例③：KV 覆盖不连续/不完整（只覆盖 [0,256)，length=512）
+        {"kv-short", makeState("mtp", length, false, 256), 1},
+    };
+    for (const auto &item : cases) {
+        const fs::path caseRoot = root / item.name;
+        std::string error;
+        auto store = DiskPrefixV4Store::Open(caseRoot.string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        const auto stateObject = MakeObject(item.state, fastllm::prefix_v4::kObjectStateNode);
+        const std::string descriptor =
+            "{\"family\":\"" + identity + "\",\"kind\":\"prefix\",\"length\":" +
+            std::to_string(length) + ",\"dtype\":\"fp8\",\"provenance\":\"native\",\"prefix\":\"" +
+            prefix + "\",\"created\":1,\"state\":\"" + stateObject.hash + "\"}";
+        uint64_t sequence = 0;
+        CHECK(store->CommitCheckpoint(std::string("functional-") + item.name, identity,
+                                      {stateObject}, descriptor, &sequence, error));
+        std::string details;
+        const size_t bad = store->SelfCheckFunctional(details);
+        std::fprintf(stderr, "[selfcheck-functional] case=%s bad=%zu expect=%zu details=%s\n",
+                     item.name, bad, item.expectBad, details.c_str());
+        CHECK(bad == item.expectBad);
+    }
+}
+
 // §17.1 B7：索引数据库（SQLite 投影）**被删除或被损坏**之后，程序必须能**照控制
 // 日志重建**出索引，且数据一条不丢。语义边界（fail-closed + 照日志重建）：
 //   · catalog.sqlite3 只是"投影"，唯一权威是 v4/control.log；
@@ -2065,6 +2135,21 @@ static void cancelOldestPendingFreesBudget(const fs::path &root) {
         CHECK(freed > 0);
         const uint64_t after = store->InFlightBytes();
         CHECK(after == before - freed);
+
+        // ②附（复核 R6，2026-10-05）：额度已归还但作业仍在 FIFO 里占内存 ⇒ InFlightBytes()
+        // 会低于真实占用。Profile 必须把这笔差额单独报出来，供真机判定"低报了多少"。
+        {
+            std::string profileError;
+            const DiskPrefixCache::Json profile =
+                DiskPrefixCache::Json::parse(store->Profile(false), profileError);
+            CHECK(profileError.empty());
+            const double released = profile["resident_quota_released_bytes"].number_value();
+            std::fprintf(stderr, "[cancel-oldest] inflight_before=%llu freed=%llu "
+                                 "inflight_after=%llu resident_quota_released=%.0f\n",
+                         (unsigned long long)before, (unsigned long long)freed,
+                         (unsigned long long)after, released);
+            CHECK(released >= double(freed));
+        }
 
         // ③ 1d（2026-10-03）契约变更：取消**不再丢弃作业**，只归还额度 ⇒ 等待方必须被**正常唤醒**
         //    且拿到成功（该检查点随后照常发布），不许再报 v4_cancelled_oldest、更不许挂死。
@@ -3748,6 +3833,7 @@ int main() {
         v4RejectsInvalidState(tmp / "v4-state");
         eraseTombstoneCorruptionFailsClosed(tmp / "erase-corrupt");
         selfCheckManifestDetectsMissingEntries(tmp / "selfcheck-manifest");
+        selfCheckFunctionalDetectsStateMismatch(tmp / "selfcheck-functional");
         missingCommitIsNotPublished(tmp / "truncate-commit");
         legacyV3ReaderReadsAndVerifies(tmp / "legacy-read");
         migrateLegacyToV4(tmp / "legacy-migrate");

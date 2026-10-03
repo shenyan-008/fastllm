@@ -2154,6 +2154,12 @@ std::vector<DiskPrefixCache::Checkpoint> DiskPrefixCache::ListCheckpoints(const 
             value.familyIdentity=row.familyIdentity; value.kind=row.kind;
             value.length=row.length; value.kvDtype=row.kvDtype;
             value.provenance=row.provenance; value.createdNs=row.createdNs;
+            // S5（2026-10-05）：把描述符原文带出来，供 Lookup 侧判定"该行有没有状态"
+            // （判据见 Qwen35PersistentCache::Prepare 的"无状态行"过滤）。v4 的
+            // CheckpointRow 本来就已经从 SQL 取回了 metadata，这里只是解析一次，零额外 I/O。
+            // 解析失败 ⇒ metadata 保持 null，调用方按"无法判定"处理（不误跳过）。
+            std::string metadataError;
+            value.metadata=Json::parse(row.metadata,metadataError);
             result.push_back(std::move(value));
         }
         return result;
@@ -2468,7 +2474,11 @@ struct DiskPrefixV4Store::Impl {
         //   posted   = 已交给 actor（仅表示交接完成；**不是**不可取消边界）；
         //   committing = actor 已开始写盘（由 actor 在写第一条记录之前、在同一把
         //                pipelineMutex 下认领）⇒ **这才是不可取消的边界**；
-        //   cancelled  = 已被取消（协作式：备菜线程投盘前、actor 写盘前都必须检查）；
+        //   cancelled  = **恒为 false 的防御标志**。1d（2026-10-03）之后全代码已无任何
+        //                `cancelled.store(true)`：取消降级为"只归还额度、不丢作业"（见
+        //                CancelOldestPending），因此下面的检查分支永远不会命中。保留该标志及
+        //                其检查**仅作防御**：防止将来有人重新写入它、把"取消=丢检查点"的
+        //                旧语义静默复活（那正是块链挖洞/parent-adopt 失败的根因）。
         //   bytesReleased = 额度已归还（取消 / ReapPending / 背压出队三处共用守卫，防重复扣减）。
         bool posted = false;
         std::atomic<bool> cancelled{false};
@@ -2779,11 +2789,23 @@ struct DiskPrefixV4Store::Impl {
         std::lock_guard<std::mutex> lock(pipelineMutex);
         return pipelineHeldBytes;
     }
-    // §保最新、丢最旧（2026-10-01 用户裁定）：取消**最老的、尚未开工的**已受理作业，把额度让给
-    // 更新的检查点。实测依据：目标负载下丢点发生时模型层队列为空（queued_jobs=0），预算被
-    // store_inflight（398 MiB）占满 → 模型层没有牺牲者，只能在 store 层取消。
-    // 硬约束：只碰 !started 的（已开工的正在被 actor 持久化，越过它会破坏"投递顺序=受理顺序"）；
-    // 取消只归还额度，**绝不删除任何已持久化数据**；等待方必须被唤醒并拿到明确原因，不能挂死。
+    // 复核 R6（2026-10-05）：InFlight() 只统计还在额度账上的字节；被 CancelOldestPending
+    // 归还过额度（bytesReleased=true）但仍留在 FIFO 里占内存的作业**不在其内** ⇒ InFlight()
+    // 低于真实常驻占用。这里把差额单独量出来（只读观测，不改准入/记账语义）。
+    uint64_t ResidentQuotaReleasedBytes() {
+        std::lock_guard<std::mutex> lock(pipelineMutex);
+        uint64_t total = 0;
+        for (const auto &job : pipeline) {
+            if (job && job->bytesReleased) total += job->heldBytes;
+        }
+        return total;
+    }
+    // §保最新、丢最旧（2026-10-01 用户裁定；2026-10-05 修正为"只归还额度"）：选中最老的、
+    // 尚未过不可逆点（!committing）、且额度尚未归还的已受理作业，把**主机额度**让给更新的检查点。
+    // 实测依据：目标负载下丢点发生时模型层队列为空（queued_jobs=0），预算被 store_inflight
+    // （398 MiB）占满 → 模型层没有牺牲者，只能在 store 层归还额度。
+    // 硬约束：**不丢弃作业、不删除任何已持久化数据**——作业仍照常备菜并由 actor 发布
+    // （1d 之前"取消=丢检查点"会挖断块链，已由 T1c 实证否决）。
     bool CancelOldestPending(uint64_t *freedBytes, std::string &error) {
         error.clear();
         if (freedBytes != nullptr) *freedBytes = 0;
@@ -2859,6 +2881,8 @@ struct DiskPrefixV4Store::Impl {
                 job = NextUnstartedLocked();
                 if (job) {
                     job->started = true;
+                    // 恒 false 的防御分支（2026-10-05 复核 S3c）：1d 之后无任何 cancelled.store(true)，
+                    // 本分支永不命中；保留只为防止旧"取消=丢检查点"语义被重新引入。
                     if (job->cancelled.load()) {
                         // §保最新：已取消 ⇒ 不备菜、不投盘。
                         // 3-b（2026-10-03，真机 r19-a1 实证补漏）：**取消绝不能丢字节**。旧实现在这里
@@ -2928,13 +2952,13 @@ struct DiskPrefixV4Store::Impl {
         } catch (const std::exception &e) {
             error = e.what(); ok = false;
         } catch (...) { error = "v4_prep_exception"; ok = false; }
-        if (ok && job->cancelled.load()) {   // §保最新：备菜完成但已被取消 ⇒ 绝不投盘
+        if (ok && job->cancelled.load()) {   // 恒 false 的防御分支（1d 后无人写 cancelled）；保留防旧语义复活
             ok = false;
             error = "v4_cancelled_oldest";
         }
         if (ok) {
             std::lock_guard<std::mutex> lock(pipelineMutex);
-            if (job->cancelled.load()) {     // 与取消互斥：要么被取消、要么已投盘，无中间态
+            if (job->cancelled.load()) {     // 恒 false 的防御分支（与已废弃的取消互斥）；保留防旧语义复活
                 ok = false;
                 error = "v4_cancelled_oldest";
             } else {
@@ -3131,6 +3155,8 @@ struct DiskPrefixV4Store::Impl {
                 // 且出队侧的 `preserved_on_drop` 计数器会**谎报成功**（它只验证投递成功）。
                 // 因此把条件放宽为"取消 或 仍持有未装配的 staged"，并按"已保字节但不发布"收尾。
                 const bool preserveOnly = !job->staged.empty();
+                // 恒 false 的防御分支：`cancelled` 在 1d 之后无人写入，这里实际只由 preserveOnly 触发；
+                // 保留 `cancelled` 项只为防御旧语义复活（取消=丢字节）。
                 if (job->cancelled.load() || preserveOnly) {
                     // 3（2026-10-02 用户批准"全做"）：**取消 ≠ 丢弃字节**。模型侧已把这些分片的
                     // hash 累计进 state.kv、并前移了 issued（该区间永不重导）；若这里"一条记录都不写"，
@@ -5393,6 +5419,11 @@ std::string DiskPrefixV4Store::Profile(bool drain) const {
         {"live_bytes", (long long)impl->Scalar("SELECT COALESCE(SUM(bytes),0) FROM roots WHERE live=1")},
         {"durable_checkpoints_cum", (long long)impl->durableCommits},   // A2：本进程累计落盘检查点数
         {"inflight_bytes", (long long)impl->InFlight()},   // P3-B：已受理未持久化字节
+        // 复核 R6（2026-10-05）：CancelOldestPending 只归还额度、不丢作业 ⇒ 这些作业仍常驻内存，
+        // 但已不在 inflight_bytes 里。本值 = 额度已归还（bytesReleased）却仍留在 FIFO 的作业
+        // heldBytes 之和；真实常驻 ≈ inflight_bytes + resident_quota_released_bytes。
+        // 纯观测：不改变任何准入/取消/记账行为。
+        {"resident_quota_released_bytes", (long long)impl->ResidentQuotaReleasedBytes()},
     }).dump();
 }
 
@@ -5525,6 +5556,148 @@ size_t DiskPrefixV4Store::SelfCheckManifest(std::string &details) {
     return missing;
 }
 
+// S6（2026-10-05 复核；门⑦"不再假绿"）：功能性可恢复校验。
+// 背景：旧 SELFCHECK 只做 store 级 Load——"对象齐、能拼回字节"就算可恢复。历史故障
+// （spec 状态错位 / linear 层缺失 / 块链虽然有对象但 token 覆盖不连续）都能骗过它。
+// 本函数不看"对象在不在"（那是 SelfCheckManifest 的职责），只看**读回来能不能真的继续解码**：
+//   ① KV 覆盖连续：Route B 块链必须从 token 0 起首尾相接（ChainBlocks 已校验 index/parent/
+//      token 邻接），且链尾 token_end == 检查点 length；非链式（无 chain_tip）时按 kv 分块的
+//      begin/tokens 拼出 [0,length) 连续覆盖。
+//   ② linear 层齐全：layout.linear[layer]==true 的每一层，状态里必须恰好有一条 layer==i 的
+//      linear 条目；false 的层不得出现条目（与模型侧 Import 的 ssd_incomplete_linear 同口径）。
+//   ③ spec tokens == length：若状态确实记录了 spec（speculative.kind != none），其 kind 必须与
+//      layout.speculative 一致、tokens 必须 == length。**dflash2 与 mtp 同等对待**——两者的
+//      spec 状态都随 length 增长（复核指出旧方案只覆盖 dflash2，mtp 会漏判）。kind == none 不判红
+//      （那是"本次 generation config 不需要 spec"时写下的合法检查点，由 Import 按请求再校验）。
+// 只对"状态对象带 layout 字段"的检查点判定：老式/合成状态对象（无 layout）无法判定 ⇒ 跳过，
+// 不制造假红。状态对象读不回来时也跳过（那属于 Load 的失败口径，避免与 SelfCheck 重复计数）。
+// 返回不合格检查点数（0 = 通过）；details 给出前若干条判据失败说明。只读。
+size_t DiskPrefixV4Store::SelfCheckFunctional(std::string &details) {
+    details.clear();
+    const auto rows = Checkpoints();
+    size_t checked = 0, bad = 0;
+    for (const auto &row : rows) {
+        if (checked >= 64) break;                 // 上限：与 SelfCheck/SelfCheckManifest 一致
+        ++checked;
+        try {
+            std::string parseError;
+            const Json descriptor = Json::parse(row.metadata, parseError);
+            if (!parseError.empty() || !descriptor.is_object()) continue;
+            const std::string stateHash = descriptor["state"].string_value();
+            if (!DiskPrefixCache::IsDigest(stateHash)) continue;   // 无状态行：Lookup 侧另处理
+            std::string stateText;
+            if (!impl->ObjectBytes(stateHash, stateText, parseError)) continue;  // Load 会如实报错
+            const Json state = Json::parse(stateText, parseError);
+            if (!parseError.empty() || !state.is_object()) continue;
+            const Json &layout = state["layout"];
+            if (!layout.is_object() || !layout["linear"].is_array()) continue;  // 老式状态：无法判定
+            const int length = state["length"].is_number() ? state["length"].int_value()
+                                                           : row.length;
+            std::string reason;
+            // ① KV 覆盖连续
+            if (state["chain_tip"].is_string() && state["block_count"].is_number()) {
+                const uint64_t count = uint64_t(state["block_count"].number_value());
+                std::vector<BlockRow> blocks;
+                std::string chainError;
+                if (!ChainBlocks(state["chain_tip"].string_value(), count, blocks, chainError)) {
+                    reason = "kv_chain:" + (chainError.empty() ? std::string("unknown") : chainError);
+                } else if (blocks.empty() || blocks.back().tokenEnd != uint64_t(length)) {
+                    reason = "kv_chain_coverage";
+                } else if (state["chained_tokens"].is_number() &&
+                           uint64_t(state["chained_tokens"].number_value()) != uint64_t(length)) {
+                    reason = "kv_chained_tokens";
+                }
+            } else if (state["kv"].is_array()) {
+                // 非链式（Route B 未启用）：按分块 begin/tokens 还原覆盖区间。
+                std::map<uint64_t, uint64_t> spans;
+                for (const auto &bundle : state["kv"].array_items()) {
+                    for (const auto &seg : bundle["segments"].array_items()) {
+                        if (!seg["begin"].is_number() || !seg["tokens"].is_number() ||
+                            seg["tokens"].int_value() <= 0) {
+                            reason = "kv_segment_shape"; break;
+                        }
+                        const uint64_t begin = uint64_t(seg["begin"].number_value());
+                        const uint64_t tokens = uint64_t(seg["tokens"].number_value());
+                        auto found = spans.find(begin);
+                        if (found == spans.end()) spans[begin] = tokens;
+                        else if (found->second != tokens) reason = "kv_segment_ragged";
+                    }
+                    if (!reason.empty()) break;
+                }
+                if (reason.empty()) {
+                    uint64_t cursor = 0;
+                    if (spans.empty()) reason = "kv_empty";
+                    for (const auto &span : spans) {
+                        if (span.first != cursor) { reason = "kv_gap_or_overlap"; break; }
+                        cursor += span.second;
+                    }
+                    if (reason.empty() && cursor != uint64_t(length)) reason = "kv_short_coverage";
+                }
+            } else {
+                reason = "kv_missing";
+            }
+            // ② linear 层齐全（true 层不多不少）
+            if (reason.empty()) {
+                const auto &flags = layout["linear"].array_items();
+                const int layers = layout["layers"].is_number() ? layout["layers"].int_value()
+                                                                : (int)flags.size();
+                if ((int)flags.size() != layers || layers <= 0) {
+                    reason = "linear_layout";
+                } else {
+                    std::set<int> present;
+                    for (const auto &entry : state["linear"].array_items()) {
+                        if (!entry["layer"].is_number()) { reason = "linear_entry_shape"; break; }
+                        const int layer = entry["layer"].int_value();
+                        if (layer < 0 || layer >= layers || !present.insert(layer).second) {
+                            reason = "linear_duplicate_or_range"; break;
+                        }
+                    }
+                    for (int layer = 0; reason.empty() && layer < layers; ++layer) {
+                        const bool need = flags[(size_t)layer].bool_value();
+                        const bool have = present.count(layer) != 0;
+                        if (need != have) reason = need ? "linear_missing_layer" : "linear_extra_layer";
+                    }
+                }
+            }
+            // ③ spec tokens == length（dflash2 与 mtp 同等对待）
+            if (reason.empty()) {
+                const std::string expected = layout["speculative"].string_value();
+                const Json &spec = state["speculative"];
+                if (!expected.empty()) {
+                    if (!spec.is_object()) {
+                        reason = "speculative_missing";
+                    } else if (spec["kind"].string_value() != "none") {
+                        // 本检查点**确实记录了** spec 状态：kind 必须与布局一致，且 tokens 必须等于
+                        // 检查点长度。dflash2 的 window 可短于 length，但它的 tokens 是保存时的
+                        // checkpoint 长度；mtp 的 key/value 第 1 维直接等于 length。两者同判据。
+                        if (spec["kind"].string_value() != expected) {
+                            reason = "speculative_kind";
+                        } else if (!spec["tokens"].is_number() ||
+                                   spec["tokens"].int_value() != length) {
+                            reason = spec["kind"].string_value() + "_tokens_mismatch";
+                        }
+                    }
+                    // kind == "none"：该检查点是在"本次 generation config 不需要 spec"时写的
+                    // （Qwen35MtpSupportsGenerationConfig 为假），对不需要 spec 的请求仍然可恢复，
+                    // 不能判红；是否需要 spec 由 Import 按当前请求的 require* 再校验。
+                }
+            }
+            if (!reason.empty()) {
+                ++bad;
+                if (details.size() < 512) details += row.key.substr(0, 16) + "=>" + reason + ";";
+            }
+        } catch (const std::exception &e) {
+            ++bad;
+            if (details.size() < 512) {
+                details += row.key.substr(0, 16) + "=>functional_exception:";
+                details += e.what();
+                details += ";";
+            }
+        }
+    }
+    return bad;
+}
+
 void DiskPrefixV4Store::SelfCheck() {
     static const bool color = (isatty(fileno(stdout)) != 0);
     const char *green = color ? "\033[1;32m" : "";
@@ -5553,11 +5726,20 @@ void DiskPrefixV4Store::SelfCheck() {
     }
     std::string manifestDetails;
     const size_t manifestMissing = SelfCheckManifest(manifestDetails);
+    // S6（2026-10-05）：功能性校验单独计数，但**并入 unrestorable**——门⑦（extract_verdict.py
+    // 的 "restorable=N unrestorable=M"）只认这一行；不并入则"能 Load 但状态错位/缺失"仍会假绿。
+    // SelfCheckFunctional 对"状态对象读不回"的行会跳过（那已由上面的 Load 计入 bad），故不重复计数。
+    std::string functionalDetails;
+    const size_t functionalBad = SelfCheckFunctional(functionalDetails);
     printf("%s[Prefix SSD] SELFCHECK: checkpoints=%zu checked=%zu restorable=%zu unrestorable=%zu.%s\n",
-           (bad || manifestMissing) ? red : green, rows.size(), checked, ok, bad, reset);
+           (bad || functionalBad || manifestMissing) ? red : green, rows.size(), checked, ok,
+           bad + functionalBad, reset);
     printf("%s[Prefix SSD] SELFCHECK-MANIFEST: missing=%zu %s%s\n",
            manifestMissing ? red : green, manifestMissing,
            manifestDetails.empty() ? "" : manifestDetails.c_str(), reset);
+    printf("%s[Prefix SSD] SELFCHECK-FUNCTIONAL: bad=%zu %s%s\n",
+           functionalBad ? red : green, functionalBad,
+           functionalDetails.empty() ? "" : functionalDetails.c_str(), reset);
     for (const auto &item : failures) {
         printf("%s[Prefix SSD] SELFCHECK-BAD: %s.%s\n", red, item.c_str(), reset);
     }
