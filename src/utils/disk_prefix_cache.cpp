@@ -2359,19 +2359,65 @@ bool V4ReadRecord(const fs::path &path, uint64_t offset, prefix_v4::RecordHeader
 // 同偏移的内容恒定；用 thread_local 免加锁、无跨线程竞态。
 // 生命周期：返回的指针指向线程本地缓存，在**同线程下一次调用本函数之前**有效；
 // ObjectBytes 取到后当次用完即弃、不再进入本函数（不递归），故零拷贝是安全的。
+// [P1-a 2026-10-03 用户批准"套用 P1-a+P1-b+P2 短期"] 记录级读缓存的**失效机制**。
+// 原实现（1512e400）只用 (路径, 偏移) 当键，并假定"v4 日志 append-only ⇒ 同偏移内容恒定"。
+// 该假定在**同一路径上的内容被改写**时不成立：Compact 是用 rename 把新文件盖到**同一个路径**
+// 上（EXPERIENCE #406：Compact 在生产路径目前无调用者），外部工具与测试也会就地改写
+// control.log。一旦内容变了而缓存没变，就会把**旧字节**当新内容返回 ⇒ 记录摘要校验被绕过
+// （strictVerifyOffStillSafe 的"盘上 payload 被破坏必须 fail closed"用例曾因此变红）。
+// 修法（两件，均为业界通行做法）：
+//   (a) 缓存键加入**文件身份**：inode + 大小 + mtime(ns)；取不到身份时**永不命中**（安全侧）。
+//   (b) 提供显式失效入口 V4InvalidateRecordCache()，在 Open / 重建 / 压缩 处调用。
+// 只清**本线程**的槽：缓存本身是 thread_local，跨线程清空需要全局同步；而 (a) 已覆盖其余线程。
+struct V4RecordCache {
+    std::string path;
+    uint64_t offset = UINT64_MAX;
+    uint64_t inode = 0;
+    uint64_t size = 0;
+    int64_t mtimeNs = 0;
+    std::string payload;
+};
+inline V4RecordCache &V4RecordCacheSlot() {
+    static thread_local V4RecordCache slot;
+    return slot;
+}
+inline void V4InvalidateRecordCache() {
+    V4RecordCache &slot = V4RecordCacheSlot();
+    slot.path.clear();
+    slot.offset = UINT64_MAX;
+    slot.payload.clear();
+}
+inline bool V4FileIdentity(const fs::path &path, uint64_t *inode, uint64_t *size, int64_t *mtimeNs) {
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0) return false;
+    *inode = uint64_t(st.st_ino);
+    *size = uint64_t(st.st_size);
+#if defined(__APPLE__)
+    *mtimeNs = int64_t(st.st_mtimespec.tv_sec) * 1000000000LL + int64_t(st.st_mtimespec.tv_nsec);
+#else
+    *mtimeNs = int64_t(st.st_mtim.tv_sec) * 1000000000LL + int64_t(st.st_mtim.tv_nsec);
+#endif
+    return true;
+}
 const std::string *V4ReadRecordCached(const fs::path &path, uint64_t offset, std::string &error) {
-    struct Cache {
-        std::string path;
-        uint64_t offset = UINT64_MAX;
-        std::string payload;
-    };
-    static thread_local Cache cache;
+    V4RecordCache &cache = V4RecordCacheSlot();
     const std::string key = path.string();
-    if (cache.offset == offset && cache.path == key) return &cache.payload;   // 命中：零磁盘读、零 SHA-256
+    uint64_t inode = 0, size = 0;
+    int64_t mtimeNs = 0;
+    const bool haveIdentity = V4FileIdentity(path, &inode, &size, &mtimeNs);
+    // 命中：路径 + 偏移 + **文件身份**全部一致（见上方 (a)）。
+    if (haveIdentity && cache.offset == offset && cache.path == key &&
+        cache.inode == inode && cache.size == size && cache.mtimeNs == mtimeNs) {
+        return &cache.payload;   // 命中：零磁盘读、零 SHA-256
+    }
     prefix_v4::RecordHeader header;
     std::string fresh;
     if (!V4ReadRecord(path, offset, header, fresh, error)) return nullptr;
-    cache.path = key; cache.offset = offset;
+    cache.path = key;
+    cache.offset = offset;
+    cache.inode = inode;
+    cache.size = size;
+    cache.mtimeNs = mtimeNs;
     cache.payload = std::move(fresh);   // ≤ kMaxPackedPayloadBytes (16 MiB)
     return &cache.payload;
 }
@@ -3258,13 +3304,57 @@ struct DiskPrefixV4Store::Impl {
             }
             // P3 真机测口径（2026-10-01）：本次提交的对象字节（打印用）。必须在 move 之前算。
             uint64_t objectsBytes = 0;
+            // 主#9 加固（2026-10-03 用户批准"批1"）：`owned` 必须活在 try 之外。
+            // 机理（T0 探针 [C] 用例已确定性复现 missing=2）：CommitCheckpointLocked 在
+            // "字节已移交、尚未写盘"时有多处早返回/抛错（:4150 v4_block_missing、
+            // :4178 v4_object_missing、:4244 v4_block_state_missing、:4253-4254 Check、
+            // :4257 WriteObject）。旧写法把 owned 声明在 try 内 ⇒ 早返回时**尚未写出的新字节
+            // 随作用域销毁**，而 job->objects 已被 move 空 ⇒ 出队侧 PreserveBeforeDropLocked
+            // 因 "staged/objects 皆空"(:2659) 既不打印也不保字节 ⇒ **静默丢字节**；模型侧
+            // 早已把这些分片计入累计 state.kv（issued 已前移、永不重导）⇒ 后续检查点全部引用
+            // 悬空对象 ⇒ 被发布闸门扣下 ⇒ 自激 write_skipped。
+            // 修法：提交失败时把"有字节且既不在 objects 表也不在待写表"的对象抢救回
+            // pendingObjects 并 Flush；**检查点仍不发布**（保持 ok=false）——语义是
+            // "字节必须落地，记录可以不放行"。
+            std::vector<Object> owned;
             try {
                 for (const auto &object : job->objects) objectsBytes += object.bytes.size() + object.bytesSize;
-                std::vector<Object> owned = std::move(job->objects);
+                owned = std::move(job->objects);
                 ok = owner->CommitCheckpointLocked(job->key, job->identity, owned, job->metadata,
                                                    &sequence, localError);
             } catch (const std::exception &e) { localError = e.what(); ok = false; }
             catch (...) { localError = "v4_commit_exception"; ok = false; }
+            if (!ok) {
+                size_t rescued = 0;
+                uint64_t rescuedBytes = 0;
+                for (auto &object : owned) {
+                    if (object.bytes.empty()) continue;                 // 只引用：库里已有
+                    if (HasObject(object.hash) || IsPending(object.hash)) continue;
+                    pendingBytes += object.bytes.size();
+                    pendingHashSet.insert(object.hash);
+                    rescuedBytes += object.bytes.size();
+                    pendingObjects.push_back(PendingObject{object.hash, object.kind,
+                                                           std::move(object.bytes)});
+                    ++rescued;
+                }
+                if (rescued > 0) {
+                    std::string rescueError;
+                    if (!FlushObjects(rescueError)) {
+                        ++preserveFlushFailures;
+                        std::fprintf(stderr,
+                                     "[Prefix SSD] v4 RESCUE-FLUSH-FAILED: %s key=%s rescued=%zu "
+                                     "bytes=%llu preserve_flush_failures=%llu.\n",
+                                     rescueError.c_str(), job->key.c_str(), rescued,
+                                     (unsigned long long)rescuedBytes,
+                                     (unsigned long long)preserveFlushFailures);
+                    } else {
+                        std::fprintf(stderr,
+                                     "[Prefix SSD] v4 rescued-uncommitted-bytes: key=%s objects=%zu "
+                                     "bytes=%llu (checkpoint NOT published).\n",
+                                     job->key.c_str(), rescued, (unsigned long long)rescuedBytes);
+                    }
+                }
+            }
             // S2（2026-10-03 用户批准）：**被扣下的检查点不得伪装成"已落盘"**。
             // 复核实证（t1b server.log:824/890）：旧写法在这里 ok=true 收尾，于是控制流落进下面
             // "仅成功时打印"的分支，打出 `v4-durable … seq=0`；而验收脚本（ssd_write_acceptance.py）
@@ -3765,6 +3855,7 @@ std::unique_ptr<DiskPrefixV4Store> DiskPrefixV4Store::Open(const std::string &pr
                                                            uint64_t quotaBytes,
                                                            std::string &error) {
     error.clear();
+    V4InvalidateRecordCache();   // [P1-a] 打开即失效本线程记录缓存（键已含文件身份，此为双保险）
     if (prefixCacheDir.empty()) { error = "v4_empty_prefix_cache_dir"; return nullptr; }
     auto impl = std::make_unique<Impl>();
     impl->root = fs::path(prefixCacheDir).lexically_normal() / "v4";
@@ -3912,6 +4003,7 @@ std::shared_ptr<DiskPrefixV4Store> DiskPrefixV4Store::OpenShared(const std::stri
                                                                  uint64_t quotaBytes,
                                                                  std::string &error) {
     error.clear();
+    V4InvalidateRecordCache();   // [P1-a] 打开即失效本线程记录缓存
     if (prefixCacheDir.empty()) { error = "v4_empty_prefix_cache_dir"; return nullptr; }
     const std::string key = SharedV4Key(prefixCacheDir);
     // Open() 只在每个 cache 实例构造时调用一次、且可能触发全量重建，因此这里用
@@ -4747,6 +4839,7 @@ bool DiskPrefixV4Store::RebuildIndexLocked(std::string &error) {
 
 bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
     error.clear();
+    V4InvalidateRecordCache();   // [P1-a] 重建后日志/投影可能变化 ⇒ 记录缓存必须失效
     // §10.4 第 5 条 / §17.1：重建必须**先在新临时 catalog 里重建全部投影**，
     // 关闭并同步后再原子替换；失败时原 catalog 保持可用，绝不就地 DELETE+INSERT。
     const fs::path temporary = fs::path(impl->dbPath.string() + ".rebuild");
@@ -5890,6 +5983,7 @@ bool DiskPrefixV4Store::Compact(std::string &error) {
 
 bool DiskPrefixV4Store::CompactLocked(std::string &error) {
     error.clear();
+    V4InvalidateRecordCache();   // [P1-a] 压缩会把新文件 rename 到**同一路径** ⇒ 记录缓存必须失效
     if (impl->appendBlocked) {
         error = "v4_control_uncommitted_tail";
         return false;
