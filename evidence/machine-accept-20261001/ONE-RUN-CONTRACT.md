@@ -12,7 +12,7 @@
 | | | **M 口径已定（2026-10-02，无需再拍板）**：取字面"不开缓存"。理由：它**严格强于** `restore never`（若与完全不开缓存逐字节一致，则"只不恢复"的情形自动成立），且起服次数相同、不额外耗电。 | 同上 |
 | ⑤ | **恢复字节一致** | 按链恢复的 KV 与写入时逐字节相同（CPU 探针 + 本轮冻结版本复验） | `routeb_probe`/单测 |
 | ⑥ | **独立审计通过** | `测试/ssd_audit_cache_v4.py` exit=0，且 `missing_refs=0`、`orphan_leaked=0`、`catalog_journal_consistent=true`、`block_chain.catalog_block_edges_checked>0` | `audit.log` |
-| ⑦ | **自检** | `FASTLLM_PREFIX_CACHE_SELFCHECK` 行 `unrestorable=0`（已发布==可恢复） | `server.log` |
+| ⑦ | **自检** | `FASTLLM_PREFIX_CACHE_SELFCHECK` 行 `unrestorable=0`（已发布==可恢复）。**取数口径修正（2026-10-03，RCA 4）**：SELFCHECK 只在**进程内 store 首次创建**时打印一次 ⇒ 首启那行必然是 `checkpoints=0` 的空检查，**真实覆盖来自重启阶段的 `server-restart.log`**，必须取"`server.log` + `server-restart.log` 的**最后一条**"。空检查（checkpoints=0）或 `SELFCHECK-COVERAGE` 显示 `PARTIAL`（被上限截断）**一律不得判 PASS** | `server.log` + `server-restart.log`（取末条） |
 | ⑧ | **资源清零** | 无 ftllm 进程、端口 8081 空、GPU5–9 显存归零 | `ss -ltnp`/`ps`/`nvidia-smi` |
 
 ## 2. 必须跑到哪个阶段（阶段清单，缺一即作废）

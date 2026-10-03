@@ -5444,12 +5444,26 @@ std::string DiskPrefixV4Store::Profile(bool drain) const {
 // 状态对象本体 + 它引用的每个对象，都必须能在该 root 的清单里找到。返回缺失条目总数。
 // 抽成独立接口的目的是**可被反例断言**：历史缺陷（root 清单漏登记被去重对象 → 重开只命中
 // 2048）正是靠"只看 Load 布尔值"的旧自检溜过去的。
+// 修复4（2026-10-03，RCA 4）：SELFCHECK 覆盖上限。旧实现三处硬编码 `checked >= 64` ⇒
+// 在真机 T2 的规模（上千个检查点）下，门⑦最多只覆盖 **6.4%**，未检出的坏点不会反映在
+// `unrestorable` 上（属"看起来通过其实没查"）。现在默认 **0 = 不设上限（全量检查）**，
+// 可用 `FASTLLM_PREFIX_CACHE_SELFCHECK_MAX` 显式设上限（例如启动耗时敏感时）。
+// 另：覆盖情况由 `SELFCHECK-COVERAGE` 行单独打印，绝不静默降级。
+static size_t SelfCheckLimit() {
+    static const size_t limit = [] {
+        const char *text = std::getenv("FASTLLM_PREFIX_CACHE_SELFCHECK_MAX");
+        const long long parsed = text != nullptr ? std::atoll(text) : 0;
+        return parsed > 0 ? (size_t)parsed : (size_t)0;
+    }();
+    return limit;
+}
 size_t DiskPrefixV4Store::SelfCheckManifest(std::string &details) {
     details.clear();
     const auto rows = Checkpoints();
+    const size_t limit = SelfCheckLimit();
     size_t checked = 0, missing = 0;
     for (const auto &row : rows) {
-        if (checked >= 64) break;                 // 上限：避免启动时把整库读完
+        if (limit != 0 && checked >= limit) break;   // 0 = 全量（见 SelfCheckLimit）
         ++checked;
         try {
             std::string rootHash;
@@ -5587,9 +5601,10 @@ size_t DiskPrefixV4Store::SelfCheckManifest(std::string &details) {
 size_t DiskPrefixV4Store::SelfCheckFunctional(std::string &details) {
     details.clear();
     const auto rows = Checkpoints();
+    const size_t limit = SelfCheckLimit();
     size_t checked = 0, bad = 0;
     for (const auto &row : rows) {
-        if (checked >= 64) break;                 // 上限：与 SelfCheck/SelfCheckManifest 一致
+        if (limit != 0 && checked >= limit) break;   // 0 = 全量（修复4）
         ++checked;
         try {
             std::string parseError;
@@ -5716,10 +5731,11 @@ void DiskPrefixV4Store::SelfCheck() {
     const char *red = color ? "\033[1;31m" : "";
     const char *reset = color ? "\033[0m" : "";
     const auto rows = Checkpoints();
+    const size_t limit = SelfCheckLimit();
     size_t checked = 0, ok = 0, bad = 0;
     std::vector<std::string> failures;
     for (const auto &row : rows) {
-        if (checked >= 64) break;                 // 上限：避免启动时把整库读完
+        if (limit != 0 && checked >= limit) break;   // 0 = 全量（修复4）
         ++checked;
         std::string identity;
         std::vector<std::string> objects;
@@ -5746,6 +5762,10 @@ void DiskPrefixV4Store::SelfCheck() {
     printf("%s[Prefix SSD] SELFCHECK: checkpoints=%zu checked=%zu restorable=%zu unrestorable=%zu.%s\n",
            (bad || functionalBad || manifestMissing) ? red : green, rows.size(), checked, ok,
            bad + functionalBad, reset);
+    // 修复4：覆盖情况单独一行（绝不静默降级）。limit=0 表示全量检查；
+    // 若 checked < checkpoints（打印 PARTIAL），说明门⑦的覆盖被上限截断，必须人工可见。
+    printf("[Prefix SSD] SELFCHECK-COVERAGE: checkpoints=%zu checked=%zu limit=%zu (0=all)%s\n",
+           rows.size(), checked, limit, checked < rows.size() ? " PARTIAL" : "");
     printf("%s[Prefix SSD] SELFCHECK-MANIFEST: missing=%zu %s%s\n",
            manifestMissing ? red : green, manifestMissing,
            manifestDetails.empty() ? "" : manifestDetails.c_str(), reset);

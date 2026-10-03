@@ -196,14 +196,35 @@ def main():
         rows.append(("⑥ 独立审计", "未取得", f"无 [v4-audit] 输出 {stale_note}".strip(),
                      os.path.basename(audit) or "缺失"))
 
-    # ⑦ SELFCHECK
-    self_lines = re.findall(r"SELFCHECK: checkpoints=\d+ checked=\d+ restorable=(\d+) unrestorable=(\d+)", srv)
-    if self_lines:
-        restorable, unrestorable = self_lines[-1]
-        rows.append(("⑦ SELFCHECK unrestorable=0", "PASS" if unrestorable == "0" else "FAIL",
-                     f"restorable={restorable} unrestorable={unrestorable}", "server.log SELFCHECK"))
+    # ⑦ SELFCHECK（修复4，RCA 4）：旧实现只读 `server.log` ⇒ 首次启动的空检查
+    # （checkpoints=0）会被判成 PASS（"空绿"）。真实检查点覆盖出现在**重启阶段**的
+    # `server-restart.log`（SELFCHECK 只在进程内 store 首次创建时触发一次）。
+    # 这里把两份日志按【首服 → 重启】顺序拼接后取**最后一条**；
+    # 并对"空检查"与"覆盖被上限截断"（SELFCHECK-COVERAGE ... PARTIAL）显式标注，
+    # 绝不给出静默通过。
+    srv_all = srv + "\n" + read(restart_log)
+    self_hits = re.findall(
+        r"SELFCHECK: checkpoints=(\d+) checked=(\d+) restorable=(\d+) unrestorable=(\d+)", srv_all)
+    cover_hits = re.findall(
+        r"SELFCHECK-COVERAGE: checkpoints=(\d+) checked=(\d+) limit=(\d+) \(0=all\)( PARTIAL)?", srv_all)
+    self_src = "server.log+server-restart.log 末条 SELFCHECK"
+    if self_hits:
+        ckpts, checked, restorable, unrestorable = self_hits[-1]
+        note = f"checkpoints={ckpts} checked={checked} restorable={restorable} unrestorable={unrestorable}"
+        if ckpts == "0":
+            rows.append(("⑦ SELFCHECK unrestorable=0", "未取得",
+                         f"{note}（空检查：0 个检查点，不构成有效覆盖）", self_src))
+        else:
+            status = "PASS" if unrestorable == "0" else "FAIL"
+            if cover_hits:
+                c_cp, c_ck, c_lim, partial = cover_hits[-1]
+                if partial or c_ck != c_cp:
+                    status = "FAIL"
+                    note += f"；覆盖被上限截断 limit={c_lim}（PARTIAL）"
+            rows.append(("⑦ SELFCHECK unrestorable=0", status, note, self_src))
     else:
-        rows.append(("⑦ SELFCHECK", "未取得", "无 SELFCHECK 行（需 FASTLLM_PREFIX_CACHE_SELFCHECK=1）", "server.log"))
+        rows.append(("⑦ SELFCHECK", "未取得", "无 SELFCHECK 行（需 FASTLLM_PREFIX_CACHE_SELFCHECK=1）",
+                     "server.log+server-restart.log"))
 
     # ⑧ 资源清零（只读核对当下状态；2026-10-03 修：原 `if False else None` 是死代码，恒"见值"）
     ftllm = sh("pgrep -x ftllm | tr '\\n' ' '")
