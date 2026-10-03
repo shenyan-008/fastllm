@@ -8329,8 +8329,19 @@ namespace fastllm {
         RestoreRequestRuntimeCheckpoint(
             state, checkpoint.request, false);
         Data committedIds, committedPositions;
-        Split(candidateIds, 1, 0, committedInputs, committedIds);
-        Split(candidatePositionIds, 1, 0, committedInputs,
+        // candidateIds / candidatePositionIds 由主机 vector 构造（见 MTP 提交前的准备代码），
+        // 可能仍留在主机；而 Split 会走当前 CUDA 执行器，源为主机张量时二维拷贝会拿到
+        // 空设备指针（cudaErrorInvalidValue）。这里先按需搬到执行设备上再切。
+        Data deviceCandidateIds = candidateIds;
+        Data deviceCandidatePositions = candidatePositionIds;
+        if (deviceCandidateIds.dataDevice != DataDevice::CUDA) {
+            deviceCandidateIds.ToDevice(DataDevice::CUDA);
+        }
+        if (deviceCandidatePositions.dataDevice != DataDevice::CUDA) {
+            deviceCandidatePositions.ToDevice(DataDevice::CUDA);
+        }
+        Split(deviceCandidateIds, 1, 0, committedInputs, committedIds);
+        Split(deviceCandidatePositions, 1, 0, committedInputs,
               committedPositions);
         // Only rank zero owns the TP PLE history. The target broadcast
         // already supplied the residual; rollback needs no second broadcast.
