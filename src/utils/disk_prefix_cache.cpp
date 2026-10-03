@@ -2416,6 +2416,8 @@ struct DiskPrefixV4Store::Impl {
     // 1c（2026-10-03）：出队前保字节的可观测性。preservedOnDrop = 被出队前抢救下来的作业数；
     // unpreservedDrops = **仍持有字节却没抢救成功就丢**的作业数（正常必须恒为 0，>0 即真凶点名）。
     uint64_t preservedOnDrop = 0, unpreservedDrops = 0;
+    // S3b（2026-10-03）：保字节写盘失败次数（**必须恒为 0**；>0 说明"已发布记录引用的字节没落地"）。
+    uint64_t preserveFlushFailures = 0;
     uint64_t rebuildValid = 0, rebuildTail = 0, rebuildCorrupt = 0, rebuildExcluded = 0;
     // ---- catalog actor（方案 §11.1：每 canonical root 单写者）----
     // 所有会改控制日志/catalog 的操作都在**同一个线程**上执行：sequence 分配、
@@ -3154,9 +3156,16 @@ struct DiskPrefixV4Store::Impl {
                     job->staged.clear();
                     for (auto &object : job->objects) preserve(object.hash, object.kind, std::move(object.bytes));
                     job->objects.clear();
+                    bool preserveFlushFailed = false;
                     if (preserved && !FlushObjects(preserveError)) {
-                        std::fprintf(stderr, "[Prefix SSD] v4 cancel: preserve objects failed: %s.\n",
-                                     preserveError.c_str());
+                        // S3b（2026-10-03 用户批准）：保字节**必须闭环**——写盘失败不能只打一行日志
+                        // 就当保住了。这里置硬失败标志：既不把它当"良性"，也让它可计数、可审计。
+                        preserveFlushFailed = true;
+                        ++preserveFlushFailures;
+                        std::fprintf(stderr, "[Prefix SSD] v4 PRESERVE-FLUSH-FAILED: %s key=%s "
+                                             "preserve_flush_failures=%llu.\n",
+                                     preserveError.c_str(), job->key.c_str(),
+                                     (unsigned long long)preserveFlushFailures);
                     }
                     // S3：把"实际保下来的字节"如实打印出来（供真机核对计数器是否兑现）。
                     if (preserveOnly || preserved) {
@@ -3172,7 +3181,8 @@ struct DiskPrefixV4Store::Impl {
                     result->ok = false;
                     // S3：不再一律报 v4_cancelled_oldest（1d 后已无取消）；未备菜的作业用专用错误串，
                     // 由流水线两处按"良性"处理，避免把失败传染给无关请求。
-                    result->error = preserveOnly ? "v4_preserved_not_published" : "v4_cancelled_oldest";
+                    result->error = preserveFlushFailed ? "v4_preserve_flush_failed"
+                                   : (preserveOnly ? "v4_preserved_not_published" : "v4_cancelled_oldest");
                     result->done.notify_all();
                     return;
                 }
@@ -5363,6 +5373,7 @@ std::string DiskPrefixV4Store::Profile(bool drain) const {
         {"publish_refused_checkpoints", (long long)impl->publishRefusedCheckpoints},
         {"preserved_on_drop", (long long)impl->preservedOnDrop},
         {"unpreserved_drops", (long long)impl->unpreservedDrops},
+        {"preserve_flush_failures", (long long)impl->preserveFlushFailures},
         // §② 循环内部：查存在性 / 扫待写表 / 入队拷贝 / 记录拼装
         {"lookup_ms", double(impl->lookupNs) / 1e6},
         {"pending_scan_ms", double(impl->pendingScanNs) / 1e6},
