@@ -808,8 +808,27 @@ class Qwen35PersistentCache {
             // 用户要求（2026-09-30）：可选启动自检——把"写了但恢复不了"的检查点直接打出来。
             if (store && std::getenv("FASTLLM_PREFIX_CACHE_SELFCHECK") != nullptr) {
                 markEnsure("selfcheck_begin");
-                store->SelfCheckStorage();
-                markEnsure("selfcheck_done");
+                // 修复（2026-10-04，用户指令）：自检移到后台线程，不再占用请求路径。
+                // 实测依据（打点定位，提交 7af1812b，58 检查点/11 GB 库）：
+                //   SelfCheck 的 Load 循环 206.1 s（≈3.55 s/检查点），manifest 仅 1 ms、
+                //   functional 仅 76 ms；冷启动 0 个检查点则 28 ms 走完。
+                // 同步执行会把"重启后的首个请求"堵死并触发看门狗 180 s 零进展停机
+                // （verify-fix-a1 / trace-stall-a2 / fix-cache-a1 三轮实测）。
+                // 自检本身是只读的、不改任何状态；放后台后：请求路径立即继续，
+                // SELFCHECK 四行照旧打印（门⑦仍可读），只是时间点后移。
+                // 用 shared_ptr 按值捕获保证 store 在自检期间不被析构；detach 避免
+                // 关服时 join 阻塞（自检未完成时随进程退出，与"可关闭的后台校验"语义一致）。
+                std::shared_ptr<DiskPrefixCache> selfCheckStore = store;
+                std::thread([selfCheckStore]() {
+                    try {
+                        selfCheckStore->SelfCheckStorage();
+                    } catch (const std::exception &e) {
+                        std::fprintf(stderr, "[Prefix SSD] SELFCHECK exception: %s.\n", e.what());
+                    } catch (...) {
+                        std::fprintf(stderr, "[Prefix SSD] SELFCHECK unknown exception.\n");
+                    }
+                }).detach();
+                markEnsure("selfcheck_dispatched");
             }
             if (hasStartup) store->PutMetadata("identity:"+baseFamily,startup);
             RefreshGpuBudget();
