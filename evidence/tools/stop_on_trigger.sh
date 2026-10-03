@@ -65,16 +65,21 @@ descendants() {   # 打印 root 及其全部后代 pid（先父后子）
 # 自测开关（生产不设置）：WATCHDOG_GPU_IDLE_OVERRIDE=1/0 强制"GPU 空闲"结论，使无 GPU 自测可复现；
 #   不设置时一律实查 nvidia-smi（查询只读，不占用/不改变 GPU）。
 
-newest_main_log() {   # 当前轮驱动进度日志 = evidence 目录下 mtime 最新的 *-main.log
+newest_main_log() {   # 当前轮驱动进度日志：evidence 目录下 mtime 最新的 *-main.log 或 main.log
+  # RCA 3（2026-10-03，真机 merge-verify-a1 实证）：旧实现只匹配 `*-main.log`，而本轮驱动日志
+  # 实际叫 `main.log` ⇒ mlog 为空 ⇒ `in_gap_phase()` 直接 return 1、`ready_pid_from_log()` 取不到
+  # pid ⇒ 防护②（停服/审计窗口不判 stall）与防护③（换 pid 重置计时）**同时失效**。
   local f
-  f=$(ls -1t "$EVIDENCE"/*-main.log 2>/dev/null | head -1)
+  f=$(ls -1t "$EVIDENCE"/*-main.log "$EVIDENCE"/main.log 2>/dev/null | head -1)
   [ -n "$f" ] && printf '%s\n' "$f"
   return 0
 }
 
-newest_server_log() { # run-dir 下 mtime 最新的 server.log
+newest_server_log() { # run-dir 下 mtime 最新的 server 日志
+  # RCA 3：旧实现只匹配 `server.log`，**看不到重启阶段的 `server-restart.log`** ⇒ 首服日志冻结后
+  # 计时器永不重置、误判"零进展"并杀掉驱动。这里放宽为 `server*.log`（仍按 mtime 取最新）。
   local f
-  f=$(find "$RUN_DIR" -name server.log -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
+  f=$(find "$RUN_DIR" -name 'server*.log' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
   [ -n "$f" ] && printf '%s\n' "$f"
   return 0
 }
@@ -221,7 +226,8 @@ while true; do
   fi
 
   # ② 注定失败：任何 write_skipped ⇒ 判据①零丢点（ONE-RUN-CONTRACT §1）不可能达标
-  server_logs=$(find "$RUN_DIR" -name server.log 2>/dev/null)
+  # RCA 3：扫描范围同样放宽为 server*.log（旧实现漏掉重启阶段的 server-restart.log）。
+  server_logs=$(find "$RUN_DIR" -name 'server*.log' 2>/dev/null)
   for f in $server_logs; do
     if [ -f "$f" ] && grep -q "write_skipped" "$f" 2>/dev/null; then
       proof=$(grep -m1 "write_skipped" "$f" | cut -c1-200)
