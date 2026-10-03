@@ -148,6 +148,33 @@ uint64_t AlignUp(uint64_t value, std::string &error) {
     return (value + kAlignment - 1) / kAlignment * kAlignment;
 }
 
+std::vector<ExportWindow> SplitExportWindows(uint64_t pageCount, uint64_t bytesPerPage,
+                                             uint64_t budgetBytes, uint64_t maxWindowBytes) {
+    std::vector<ExportWindow> windows;
+    if (pageCount == 0) return windows;
+    uint64_t pagesPerWindow = pageCount;
+    if (bytesPerPage > 0) {
+        // 两个上界都按"每窗口字节"理解：0 表示该上界不存在。
+        uint64_t limit = budgetBytes;
+        if (maxWindowBytes != 0) limit = (limit == 0) ? maxWindowBytes : std::min(limit, maxWindowBytes);
+        if (limit == 0) {
+            // 预算被明确压到 0（或未给出任何字节上界）：逐页推进，保证每窗口 ≥1 页、必有进展。
+            pagesPerWindow = 1;
+        } else {
+            pagesPerWindow = limit / bytesPerPage;
+            if (pagesPerWindow == 0) pagesPerWindow = 1;   // 预算不足一页 ⇒ 仍取 1 页
+            if (pagesPerWindow > pageCount) pagesPerWindow = pageCount;
+        }
+    }
+    for (uint64_t begin = 0; begin < pageCount; begin += pagesPerWindow) {
+        ExportWindow window;
+        window.beginPage = begin;
+        window.endPage = std::min(begin + pagesPerWindow, pageCount);
+        windows.push_back(window);
+    }
+    return windows;
+}
+
 std::vector<char> EncodeRecordHeader(const RecordHeader &header) {
     std::vector<char> bytes(size_t(kRecordHeaderBytes), 0);
     memcpy(bytes.data() + kOffMagic, kRecordMagic, 8);

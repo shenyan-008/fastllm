@@ -143,6 +143,16 @@ class Qwen35PersistentCache {
         std::vector<int> ids;
         std::vector<std::pair<int,int>> ranges;
         void *ready = nullptr;
+        // S4-C（2026-10-04）：本 lease 中**已经被 Pick 保护过**的前缀页数（keepalive 引用）。
+        // 方案 C：Capture 对整段导出范围 Pick 一次（自己持一份引用，补上"请求提前结束、
+        // 页被复用"的窗口——与 vLLM 引用计数语义一致）；因此 pickedPages = 整段页数。
+        // 析构/异常路径只归还 [0,pickedPages) 里仍未拷贝（id>=0）的页：未 Pick 的页从未
+        // 加过引用，归还会造成引用计数下溢。
+        int pickedPages = 0;
+        // S4-C：已计入 pinnedGpuBytes、尚未被 D2CopyIntoSlot 扣回的页数。
+        // 保护是整段的，但**预算记账只按"当前窗口"**（拷贝并发/预算是窗口粒度），
+        // 因此这里与 pickedPages 分离，Work() 结束只能按 accountedPages 扣账。
+        int accountedPages = 0;
         ~Pages() {
             if (ready) {
                 const int previous = FastllmCudaGetDevice();
@@ -151,7 +161,8 @@ class Qwen35PersistentCache {
             }
             if (pool) {
                 std::vector<int> held;
-                for (int id : ids) if (id >= 0) held.push_back(id);
+                const int limit = std::min<int>(pickedPages,(int)ids.size());
+                for (int i = 0; i < limit; ++i) if (ids[i] >= 0) held.push_back(ids[i]);
                 if (!held.empty()) pool->ReleasePageIndices(held);
             }
         }
@@ -165,6 +176,8 @@ class Qwen35PersistentCache {
         std::shared_ptr<Qwen35LinearPrefixSnapshot> snapshot;
         std::string prefix, key;
         int length = 0;
+        // S4：本笔导出的窗口页数（一次 Pick 的页数上界）。0 = 未窗口化（整段一次）。
+        int windowPages = 0;
         size_t stateBytes = 0;
         std::shared_ptr<std::vector<float>> image;
         // R1/A2：入队时刻。end_to_end_ms = 作业完成墙钟 − 本时刻（含排队 + 服务）。
@@ -265,6 +278,13 @@ class Qwen35PersistentCache {
                                const fastllm::prefix_write::TicketId &ticket, size_t bytes);
     std::map<int, size_t> pinnedGpuBytes;
     std::map<int, size_t> gpuBudget;
+    // S4-C（2026-10-04）方案 C（请求生命期 keepalive）观测量：
+    //   exportProtectedBytes = **当前**为导出而额外持有的页字节（整段 Pick 的引用，
+    //                          D2H 完成即逐块释放）；
+    //   exportProtectedPeak  = 其历史峰值。真机用它观察"整段保护"带来的容量压力。
+    // 两者都只在 mutex 下读写（Capture/Export/D2CopyIntoSlot/Work），不新增接口。
+    uint64_t exportProtectedBytes = 0;
+    uint64_t exportProtectedPeak = 0;
     double prefillMsPerToken = 0, nativeReadMsPerToken = 0, convertedReadMsPerToken = 0;
     bool nativeCalibrationAttempted = false, convertedCalibrationAttempted = false;
     uint64_t storageDevice = 0;
@@ -1513,6 +1533,13 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                          length,reason,queuedJobs,checkpointJobs,CheckpointJobsLimit(),job.stateBytes,queuedStateBytes,(unsigned long long)storeInflight,HostLimit());
             return;
         }
+        // S4 方案 C（有界/窗口化导出 + 请求生命期 keepalive，2026-10-04）：先收集全部
+        // (layer,side,rank) 的完整页区间，再按"每窗口 ≤ min(pin 预算/2, BufferBytes,
+        // 256 token 整数倍)"切窗口。Capture 对**整段** Pick（keepalive，见下方），
+        // Export 逐窗 D2H 并在每个分块拷贝完成后立即放钉 ⇒ 峰值"拷贝并发"与上下文长度无关。
+        // 整段保护的真实容量占用由 exportProtectedPeak（export_protected_bytes）单独观测。
+        // 窗口拼接后仍是原来的完整 bundle 序列（顺序、begin/tokens 网格都不变）。
+        std::map<int,size_t> rankBytesPerPage;   // rank -> 该 rank 每"页号"的字节（其全部 lease 之和）
         for (int layer = 0; layer < model->block_cnt; ++layer) {
             if (Qwen35LayerIsLinearAttention(model,layer)) continue;
             for (int side = 0; side < 2; ++side) {
@@ -1535,51 +1562,116 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                             lease->ranges = scheme->second;
                     }
                     if (lease->ranges.empty()) lease->ranges.push_back({0, ref.second->dims[2]});
-                    std::vector<int> ids(local->pageIndex.begin() + state->issued / ref.second->pageLen,
-                                         local->pageIndex.begin() + length / ref.second->pageLen);
-                    need[ref.first] += ids.size() * lease->pageBytes;
-                    size_t budget = gpuBudget[ref.first];
-                    if (need[ref.first] + pinnedGpuBytes[ref.first] > budget) {
-                        // B4-correct（业界 SGLang defer 语义）：暂时不够（典型:在途 D2H 拷贝尚未放钉）
-                        // ⇒ **有界等待**别人放钉，而不是当场丢弃检查点。真机 r11 铁证：首拒是
-                        // required=3MB 但 pinned=192MiB 的瞬时压力；旧实现直接丢弃且 issued 不前移
-                        // ⇒ 后续范围涨到整段上下文 ⇒ 47 次连丢。
-                        // 关键：等待期间**必须释放 lock**（Capture 全程持锁，锁内等待会自死锁= r12 挂起根因）。
-                        const uint64_t deferMs = PinDeferMs();
-                        if (deferMs > 0) {
-                            ++pinDeferWaits;
-                            const auto started = std::chrono::steady_clock::now();
-                            while (need[ref.first] + pinnedGpuBytes[ref.first] > budget) {
-                                const uint64_t elapsed = uint64_t(std::chrono::duration_cast<
-                                    std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
-                                if (elapsed >= deferMs) break;
-                                lock.unlock();                                  // 让 worker 能进入放钉路径
-                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                                lock.lock();
-                            }
-                            pinDeferMsTotal.fetch_add(uint64_t(std::chrono::duration_cast<
-                                std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count()),
-                                std::memory_order_relaxed);
-                        }
-                    }
-                    if (need[ref.first] + pinnedGpuBytes[ref.first] > budget) {
-                        if (PinDeferMs() > 0) ++pinDeferTimeouts;
-                        ++skipped;
-                        if (checkpoint) ++degraded;   // A2：gpu_pin 预算拒绝的检查点
-                        std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=gpu_pin_budget device=%d required_bytes=%zu pinned_bytes=%zu gpu_limit=%zu (defer_waits=%llu timeouts=%llu ms_total=%llu).\n",
-                                     length,ref.first,need[ref.first],pinnedGpuBytes[ref.first],budget,
-                                     (unsigned long long)pinDeferWaits.load(std::memory_order_relaxed),
-                                     (unsigned long long)pinDeferTimeouts.load(std::memory_order_relaxed),
-                                     (unsigned long long)pinDeferMsTotal.load(std::memory_order_relaxed));
-                        return;
-                    }
-                    ref.second->Pick(ids);
-                    lease->ids = std::move(ids);
+                    lease->ids.assign(local->pageIndex.begin() + state->issued / ref.second->pageLen,
+                                      local->pageIndex.begin() + length / ref.second->pageLen);
+                    // Record on the actual persistent TP producers, not an unrelated
+                    // scheduler-thread stream on the same device.
                     FastllmCudaSetDevice(ref.first);
                     lease->ready = FastllmCudaEventCreate();
+                    rankBytesPerPage[ref.first] += lease->pageBytes;
                     job.pages.push_back(std::move(lease));
                 }
             }
+        }
+        // 窗口页数：以"允许窗口页数最小"的 rank 作绑定约束，用纯函数 SplitExportWindows 切分
+        // （该函数可无 GPU 单测）。窗口字节上界 = min(pin 预算/2, BufferBytes)；再收窄到
+        // 256 token 的整数倍（仅当窗口本身 > 256 token；预算极小/不足一页时保留 1 页以保证进展）。
+        int windowPages = 0;
+        if (!job.pages.empty()) {
+            const int pageLen = job.pages.front()->pool->pageLen;
+            const int totalPages = (int)job.pages.front()->ids.size();
+            int bindingRank = -1;
+            uint64_t bindingBytesPerPage = 0, bindingPages = 0;
+            for (auto &entry : rankBytesPerPage) {
+                const size_t rankBudget = gpuBudget.count(entry.first) ? gpuBudget[entry.first] : 0;
+                const uint64_t cap = rankBudget > 0 ? std::min<uint64_t>(rankBudget / 2, BufferBytes)
+                                                    : (uint64_t)BufferBytes;
+                uint64_t pages = entry.second > 0 ? cap / entry.second : (uint64_t)totalPages;
+                if (pages < 1) pages = 1;   // 预算不足一页也至少 1 页（否则无法推进）
+                if (bindingRank < 0 || pages < bindingPages) {
+                    bindingRank = entry.first; bindingBytesPerPage = entry.second; bindingPages = pages;
+                }
+            }
+            const auto windows = fastllm::prefix_v4::SplitExportWindows(
+                (uint64_t)totalPages, bindingBytesPerPage,
+                bindingPages * bindingBytesPerPage, BufferBytes);
+            windowPages = windows.empty() ? totalPages : (int)windows.front().endPage;
+            if (windowPages < 1) windowPages = 1;
+            if (windowPages > totalPages) windowPages = totalPages;
+            const int windowTokens = windowPages * pageLen;
+            if (pageLen > 0 && windowTokens > 256) {
+                const int alignedPages = (windowTokens / 256) * 256 / pageLen;
+                if (alignedPages >= 1) windowPages = alignedPages;
+            }
+            job.windowPages = windowPages;
+        }
+        for (auto &entry : rankBytesPerPage)
+            need[entry.first] = (size_t)windowPages * entry.second;   // 单窗口字节（每 rank）
+        // 准入：可行性 + 单窗口预算（保留原 gpu_pin_budget 口径）。
+        for (auto &entry : need) {
+            const size_t budget = gpuBudget.count(entry.first) ? gpuBudget[entry.first] : 0;
+            if (budget > 0 && entry.second > budget) {
+                // 连一个窗口（最少 1 页）都放不下：无法窗口化，保持旧口径当场跳过。
+                ++skipped;
+                if (checkpoint) ++degraded;
+                std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=gpu_pin_budget device=%d required_bytes=%zu pinned_bytes=%zu gpu_limit=%zu (window_pages=%d defer_waits=%llu timeouts=%llu ms_total=%llu).\n",
+                             length,entry.first,entry.second,pinnedGpuBytes[entry.first],budget,windowPages,
+                             (unsigned long long)pinDeferWaits.load(std::memory_order_relaxed),
+                             (unsigned long long)pinDeferTimeouts.load(std::memory_order_relaxed),
+                             (unsigned long long)pinDeferMsTotal.load(std::memory_order_relaxed));
+                return;
+            }
+            if (budget > 0 && entry.second + pinnedGpuBytes[entry.first] > budget) {
+                // B4-correct（业界 SGLang defer 语义）：暂时不够（典型:在途 D2H 拷贝尚未放钉）
+                // ⇒ **有界等待**别人放钉，而不是当场丢弃检查点。真机 r11 铁证：首拒是
+                // required=3MB 但 pinned=192MiB 的瞬时压力；旧实现直接丢弃且 issued 不前移
+                // ⇒ 后续范围涨到整段上下文 ⇒ 47 次连丢。
+                // 关键：等待期间**必须释放 lock**（Capture 全程持锁，锁内等待会自死锁 = r12 挂起根因）。
+                const uint64_t deferMs = PinDeferMs();
+                if (deferMs > 0) {
+                    ++pinDeferWaits;
+                    const auto started = std::chrono::steady_clock::now();
+                    while (entry.second + pinnedGpuBytes[entry.first] > budget) {
+                        const uint64_t elapsed = uint64_t(std::chrono::duration_cast<
+                            std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
+                        if (elapsed >= deferMs) break;
+                        lock.unlock();                                  // 让 worker 能进入放钉路径
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        lock.lock();
+                    }
+                    pinDeferMsTotal.fetch_add(uint64_t(std::chrono::duration_cast<
+                        std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count()),
+                        std::memory_order_relaxed);
+                }
+            }
+            if (budget > 0 && entry.second + pinnedGpuBytes[entry.first] > budget) {
+                if (PinDeferMs() > 0) ++pinDeferTimeouts;
+                ++skipped;
+                if (checkpoint) ++degraded;   // A2：gpu_pin 预算拒绝的检查点
+                std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=gpu_pin_budget device=%d required_bytes=%zu pinned_bytes=%zu gpu_limit=%zu (window_pages=%d defer_waits=%llu timeouts=%llu ms_total=%llu).\n",
+                             length,entry.first,entry.second,pinnedGpuBytes[entry.first],budget,windowPages,
+                             (unsigned long long)pinDeferWaits.load(std::memory_order_relaxed),
+                             (unsigned long long)pinDeferTimeouts.load(std::memory_order_relaxed),
+                             (unsigned long long)pinDeferMsTotal.load(std::memory_order_relaxed));
+                return;
+            }
+        }
+        // 方案 C（2026-10-04，请求生命期 keepalive）：对**整段** [issued,length) 的页 Pick
+        // 一次——我们自己持一份引用，等于把"请求提前结束、页被复用"的窗口补齐；这正是
+        // vLLM 引用计数式前缀缓存的语义（拷贝完成前页不可复用）。代价：请求已结束时，
+        // 这批页在本笔导出完成前仍不可被复用/淘汰。
+        // 注意：**保护是整段的，预算记账只按当前窗口**——pinnedGpuBytes 只加第 0 窗
+        // （其余窗口在 Export 里逐窗加账），因此该预算仍代表"拷贝并发/瞬时压力"，
+        // 与上下文长度无关；整段保护的真实占用由 export_protected_bytes 单独观测。
+        for (auto &lease : job.pages) {
+            const int count = (int)lease->ids.size();
+            if (count <= 0) continue;
+            lease->pool->Pick(lease->ids);          // keepalive：整段加引用
+            lease->pickedPages = count;
+            lease->accountedPages = std::min<int>(windowPages,count);   // 第 0 窗已记账
+            const uint64_t protectedBytes = (uint64_t)count * lease->pageBytes;
+            exportProtectedBytes += protectedBytes;
+            if (exportProtectedBytes > exportProtectedPeak) exportProtectedPeak = exportProtectedBytes;
         }
         // Record on the actual persistent TP producers, not an unrelated
         // scheduler-thread stream on the same device.
@@ -1655,14 +1747,45 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
     exSetup += exMs(exEntry, exNow());
     std::map<int,std::vector<std::shared_ptr<Pages>>> ranks;
     for (auto &lease : job.pages) ranks[lease->rank].push_back(lease);
-    // §④ 宽版：KV 分块走 D2-stream —— 先把所有分块提交进流水线（真正拷贝在"事件就绪且有空槽"
-    // 时由 PumpCopy 推进），再按提交顺序取回摘要。这样 D2H 与哈希重叠，而不再是
-    // "拷一块 → 同步 → 等哈希 → 再拷下一块"。
+    // S4 方案 C（有界/窗口化导出，2026-10-04）：把本笔的 KV 分块导出按"窗口"推进——
+    // 每个窗口依次"等 pin 预算（记账）→ 提交分块 → 取回（D2H 完成即在 D2CopyIntoSlot 里
+    // 逐块放钉）"。整段页的 keepalive 引用已在 Capture Pick；这里只做实时的窗口级预算记账，
+    // 因此"拷贝并发"峰值 ≤ 单窗口字节，与上下文长度无关。所有窗口的 bundle 仍**顺序追加**
+    // 到同一 state.kv，Commit 只发生一次；128-token 分块网格与 bundle 形状不变。
     lane.d2Chunks.clear();
     lane.d2RankEvents.clear();
     lane.d2CopyStreams.clear();
     const uint64_t d2RequestId = ++lane.d2Requests;
     uint64_t d2Submitted = 0;
+    uint64_t d2Taken = 0;
+    // 窗口记账前的有界等待：整段保护已在 Capture 完成，这里等的是"拷贝并发预算"。
+    // 等待期间不持 mutex（Capture/其它 lane 才能进入放钉路径），超时即抛错 ⇒ 整笔作废。
+    auto waitWindowPinBudget = [&](int rank, size_t windowNeed) {
+        const uint64_t deferMs = PinDeferMs();
+        const auto started = std::chrono::steady_clock::now();
+        bool deferred = false;
+        for (;;) {
+            size_t budget = 0, pinned = 0;
+            { std::lock_guard<std::mutex> lock(mutex);
+              auto budgetFound = gpuBudget.find(rank);
+              if (budgetFound != gpuBudget.end()) budget = budgetFound->second;
+              auto pinnedFound = pinnedGpuBytes.find(rank);
+              if (pinnedFound != pinnedGpuBytes.end()) pinned = pinnedFound->second; }
+            if (budget == 0 || pinned + windowNeed <= budget) return;
+            if (deferMs == 0) break;
+            const uint64_t elapsed = uint64_t(std::chrono::duration_cast<
+                std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
+            if (elapsed >= deferMs) break;
+            if (!deferred) { deferred = true; ++pinDeferWaits; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ++pinDeferTimeouts;
+        std::fprintf(stderr,"[Prefix SSD] pin window budget timeout: tokens=%d device=%d need_bytes=%zu.\n",
+                     job.length,rank,windowNeed);
+        Check(false,"ssd_pin_window_budget");
+    };
+    const int windowPages = job.windowPages > 0 ? job.windowPages : 0;
+    const int totalPages = ranks.empty() ? 0 : (int)ranks.begin()->second.front()->ids.size();
     try {
         for (auto &rank : ranks) {
             FastllmCudaSetDevice(rank.first);
@@ -1671,94 +1794,114 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
             std::vector<void *> events;
             for (auto &lease : rank.second) events.push_back(lease->ready);
             lane.d2RankEvents[rank.first] = std::move(events);
-            auto &first = *rank.second.front();
-            // Stable token ranges independent of the producer's GPU page size and
-            // TP rank width. A large GPU page may span several durable bundles.
-            const int totalTokens = first.ids.size()*first.pool->pageLen;
-            for (int token = 0; token < totalTokens; token += 128) {
-                const int count = std::min(128,totalTokens-token);
-                D2Chunk chunk;
-                chunk.rank = rank.first;
-                chunk.token = token;
-                chunk.count = count;
-                chunk.leases = rank.second;
-                Json::array segments;
-                size_t bytes = 0;
-                for (auto &lease : rank.second) {
-                    Check((int)lease->ids.size()*lease->pool->pageLen == totalTokens &&
-                          lease->begin == first.begin,"ssd_bundle_ranges");
-                    const size_t rowBytes = lease->pageBytes/lease->pool->pageLen;
-                    size_t segmentBytes = count*rowBytes;
-                    Check(segmentBytes <= BufferBytes-bytes,"ssd_bundle_exceeds_buffer");
-                    Json::array ranges;
-                    for (auto range : lease->ranges) ranges.emplace_back(Json::array{range.first, range.second});
-                    segments.emplace_back(Json::object{{"layer",lease->layer},{"side",lease->side},{"rank",lease->rank},
-                        {"begin",lease->begin+token},{"tokens",count},
-                        {"page",lease->pool->pageLen},{"heads",lease->pool->dims[2]},{"dim",lease->pool->dims[3]},
-                        {"dtype",(int)lease->pool->dataType},{"ranges",ranges},
-                        {"bytes",(double)segmentBytes},{"offset",(double)bytes}});
-                    bytes += segmentBytes;
-                }
-                chunk.bytes = bytes;
-                chunk.segments = segments;
-                const uint64_t sequence = d2Submitted++;
-                lane.d2Chunks.push_back(std::move(chunk));
-                const auto submitStart = exNow();
-                // 修复 `ssd_d2_submit`（2026-10-02，见 evidence/machine-accept-20261001/FIX-PLAN-long-context.md）：
-                // D2 暂存预算是"拒绝而不是排队"的有意契约（协调器侧有契约测试断言超预算必须返回 false），
-                // 但本层以前用 Check() 把一次拒绝当成致命错误 ⇒ 整个检查点被整笔丢弃（无重试、无降级）。
-                // 而本提交循环在提交阶段**从不 PumpCopy**，暂存字节只在取回段才下降，于是
-                // "本作业分块和 + 残留 > 64 MiB"时必然被拒（真机 r1–r5 每轮 2–3 次、占 1–2%）。
-                // 现在：被拒就先推进流水线（PumpCopy 完成 D2H+哈希并释放暂存）再重试本块；
-                // 只有在完全无法推进（事件不完成、Pending 归零）时才真失败。契约层语义不变。
-                bool d2SubmittedOk = lane.d2Stream->Submit({d2RequestId, sequence}, uint64_t(rank.first), bytes);
-                for (int retry = 0; !d2SubmittedOk && retry < 4096; ++retry) {
-                    lane.d2Stream->PumpCopy();
-                    d2SubmittedOk = lane.d2Stream->Submit({d2RequestId, sequence}, uint64_t(rank.first), bytes);
-                    if (d2SubmittedOk) break;
-                    if (lane.d2Stream->Pending() == 0) break;   // 无法推进：立刻失败，不空转
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                }
-                Check(d2SubmittedOk, "ssd_d2_submit");
-                lane.d2SubmitMs += exMs(submitStart, exNow());
-            }
         }
-        // 取回：严格按提交顺序；失败必须当场报错（不再靠 600s 超时才发现）。
-        for (uint64_t sequence = 0; sequence < d2Submitted; ++sequence) {
-            for (;;) {
-                const auto pumpStart = exNow();
-                lane.d2Stream->PumpCopy();
-                exD2h += exMs(pumpStart, exNow());
-                lane.d2PumpMs += exMs(pumpStart, exNow());
-                // S4：随流水推进取峰值（末尾采样只会看到 0）
-                {
-                    const uint64_t pending = lane.d2Stream->Pending();
-                    const uint64_t slots = uint64_t(lane.d2Stream->SlotsInUse());
-                    const uint64_t inflight = lane.hashPool ? lane.hashPool->InFlightBytes() : 0;
-                    if (pending > lane.d2PendingMax) lane.d2PendingMax = pending;
-                    if (slots > lane.d2SlotsMax) lane.d2SlotsMax = slots;
-                    if (inflight > lane.poolInflightMax) lane.poolInflightMax = inflight;
+        const int step = windowPages > 0 ? windowPages : totalPages;
+        for (int wBegin = 0; wBegin < totalPages; wBegin += step) {
+            const int wEnd = std::min(wBegin + step, totalPages);
+            // 1) 方案 C：整段保护已在 Capture 完成（Pick 一次）；这里只为"拷贝并发/预算"
+            //    按窗口加账（第 0 窗已在 Capture 记账，故从第 1 窗起）。有界等待不持 mutex，
+            //    超时即抛错 ⇒ 整笔作废，已 Pick 的页由 ~Pages/Work 统一归还（不泄漏引用）。
+            if (wBegin > 0) {
+                std::map<int,size_t> windowNeed;
+                for (auto &lease : job.pages)
+                    windowNeed[lease->rank] += (size_t)(wEnd - wBegin) * lease->pageBytes;
+                for (auto &entry : windowNeed) waitWindowPinBudget(entry.first, entry.second);
+                std::lock_guard<std::mutex> lock(mutex);
+                for (auto &lease : job.pages) {
+                    pinnedGpuBytes[lease->rank] += (size_t)(wEnd - wBegin) * lease->pageBytes;
+                    lease->accountedPages += (wEnd - wBegin);
                 }
-                prefix_write::TicketId ticket;
-                prefix_write::HashedChunk hashed;
-                const auto takeStart = exNow();
-                const bool taken = lane.d2Stream->TakeOrderedChunk(ticket, hashed, 5);
-                const double takeMs = exMs(takeStart, exNow());
-                lane.d2TakeMs += takeMs;
-                if (taken) {
-                    Check(ticket.requestId == d2RequestId && ticket.sequence == sequence, "ssd_d2_order");
-                    const auto storeStart = exNow();
-                    auto chunks = writer.StoreVerified(std::move(hashed));
-                    exStore += exMs(storeStart, exNow()) + takeMs;
-                    ++lane.d2TakeCount;
-                    const D2Chunk &chunk = lane.d2Chunks[size_t(sequence)];
-                    state.kv.emplace_back(Json::object{{"bytes",(double)chunk.bytes},
-                                                      {"segments",chunk.segments},{"chunks",chunks}});
-                    break;
+            }
+            // 2) 提交本窗口的分块（128 token 网格；稳定 token 区间不依赖生产侧 page 大小/TP 宽度）。
+            for (auto &rank : ranks) {
+                FastllmCudaSetDevice(rank.first);
+                auto &first = *rank.second.front();
+                const int beginToken = wBegin * first.pool->pageLen;
+                const int endToken = wEnd * first.pool->pageLen;
+                for (int token = beginToken; token < endToken; token += 128) {
+                    const int count = std::min(128,endToken-token);
+                    D2Chunk chunk;
+                    chunk.rank = rank.first;
+                    chunk.token = token;
+                    chunk.count = count;
+                    chunk.leases = rank.second;
+                    Json::array segments;
+                    size_t bytes = 0;
+                    for (auto &lease : rank.second) {
+                        Check((int)lease->ids.size() == totalPages &&
+                              lease->begin == first.begin,"ssd_bundle_ranges");
+                        const size_t rowBytes = lease->pageBytes/lease->pool->pageLen;
+                        size_t segmentBytes = count*rowBytes;
+                        Check(segmentBytes <= BufferBytes-bytes,"ssd_bundle_exceeds_buffer");
+                        Json::array ranges;
+                        for (auto range : lease->ranges) ranges.emplace_back(Json::array{range.first, range.second});
+                        segments.emplace_back(Json::object{{"layer",lease->layer},{"side",lease->side},{"rank",lease->rank},
+                            {"begin",lease->begin+token},{"tokens",count},
+                            {"page",lease->pool->pageLen},{"heads",lease->pool->dims[2]},{"dim",lease->pool->dims[3]},
+                            {"dtype",(int)lease->pool->dataType},{"ranges",ranges},
+                            {"bytes",(double)segmentBytes},{"offset",(double)bytes}});
+                        bytes += segmentBytes;
+                    }
+                    chunk.bytes = bytes;
+                    chunk.segments = segments;
+                    const uint64_t sequence = d2Submitted++;
+                    lane.d2Chunks.push_back(std::move(chunk));
+                    const auto submitStart = exNow();
+                    // 修复 `ssd_d2_submit`（2026-10-02，见 evidence/machine-accept-20261001/FIX-PLAN-long-context.md）：
+                    // D2 暂存预算是"拒绝而不是排队"的有意契约（协调器侧有契约测试断言超预算必须返回 false），
+                    // 但本层以前用 Check() 把一次拒绝当成致命错误 ⇒ 整个检查点被整笔丢弃（无重试、无降级）。
+                    // 现在：被拒就先推进流水线（PumpCopy 完成 D2H+哈希并释放暂存）再重试本块；
+                    // 只有在完全无法推进（事件不完成、Pending 归零）时才真失败。契约层语义不变。
+                    bool d2SubmittedOk = lane.d2Stream->Submit({d2RequestId, sequence}, uint64_t(rank.first), bytes);
+                    for (int retry = 0; !d2SubmittedOk && retry < 4096; ++retry) {
+                        lane.d2Stream->PumpCopy();
+                        d2SubmittedOk = lane.d2Stream->Submit({d2RequestId, sequence}, uint64_t(rank.first), bytes);
+                        if (d2SubmittedOk) break;
+                        if (lane.d2Stream->Pending() == 0) break;   // 无法推进：立刻失败，不空转
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                    Check(d2SubmittedOk, "ssd_d2_submit");
+                    lane.d2SubmitMs += exMs(submitStart, exNow());
                 }
-                // A2：本轮没取到（后台 D2H/哈希还没产出）⇒ 计入"后台等待"；再看失败出口。
-                exD2Wait += takeMs;
-                Check(!lane.d2Stream->Failed({d2RequestId, sequence}), "ssd_d2_copy_failed");
+            }
+            // 3) 取回本窗口已提交的分块。PumpCopy 执行 D2H 并在 D2CopyIntoSlot 里逐块放钉，
+            //    因此本窗口拷贝完成后其页即归还，下一窗口才 Pick ⇒ 峰值 pin 恒定。
+            for (; d2Taken < d2Submitted; ++d2Taken) {
+                for (;;) {
+                    const auto pumpStart = exNow();
+                    lane.d2Stream->PumpCopy();
+                    exD2h += exMs(pumpStart, exNow());
+                    lane.d2PumpMs += exMs(pumpStart, exNow());
+                    // S4：随流水推进取峰值（末尾采样只会看到 0）
+                    {
+                        const uint64_t pending = lane.d2Stream->Pending();
+                        const uint64_t slots = uint64_t(lane.d2Stream->SlotsInUse());
+                        const uint64_t inflight = lane.hashPool ? lane.hashPool->InFlightBytes() : 0;
+                        if (pending > lane.d2PendingMax) lane.d2PendingMax = pending;
+                        if (slots > lane.d2SlotsMax) lane.d2SlotsMax = slots;
+                        if (inflight > lane.poolInflightMax) lane.poolInflightMax = inflight;
+                    }
+                    prefix_write::TicketId ticket;
+                    prefix_write::HashedChunk hashed;
+                    const auto takeStart = exNow();
+                    const bool taken = lane.d2Stream->TakeOrderedChunk(ticket, hashed, 5);
+                    const double takeMs = exMs(takeStart, exNow());
+                    lane.d2TakeMs += takeMs;
+                    if (taken) {
+                        Check(ticket.requestId == d2RequestId && ticket.sequence == d2Taken, "ssd_d2_order");
+                        const auto storeStart = exNow();
+                        auto chunks = writer.StoreVerified(std::move(hashed));
+                        exStore += exMs(storeStart, exNow()) + takeMs;
+                        ++lane.d2TakeCount;
+                        const D2Chunk &chunk = lane.d2Chunks[size_t(d2Taken)];
+                        state.kv.emplace_back(Json::object{{"bytes",(double)chunk.bytes},
+                                                          {"segments",chunk.segments},{"chunks",chunks}});
+                        break;
+                    }
+                    // A2：本轮没取到（后台 D2H/哈希还没产出）⇒ 计入"后台等待"；再看失败出口。
+                    exD2Wait += takeMs;
+                    Check(!lane.d2Stream->Failed({d2RequestId, d2Taken}), "ssd_d2_copy_failed");
+                }
             }
         }
     } catch (...) {
@@ -1907,7 +2050,11 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
         lane.serviceMs += serviceMs;
         lane.endToEndMs += endToEndMs;
         ++lane.jobsDone;
-        printf("[Prefix SSD] export-profile: tokens=%d d2h_ms=%.1f store_ms=%.1f linear_ms=%.1f spec_ms=%.1f commit_ms=%.1f total_ms=%.1f setup_ms=%.1f linear_pack_ms=%.1f linear_store_ms=%.1f spec_pack_ms=%.1f spec_store_ms=%.1f hash_submit_ms=%.1f hash_wait_ms=%.1f hash_wait_store_ms=%.1f hash_wait_linear_ms=%.1f hash_wait_spec_ms=%.1f spec_hidden_ms=%.1f hash_mode=%s service_ms=%.1f end_to_end_ms=%.1f capture_cpu_ms=%.1f capture_background_wait_ms=%.1f hash_cpu_sum_ms=%.1f hash_critical_wall_ms=%.1f expected_checkpoints=%llu degraded=%llu lane=%zu.\n",
+        // S4-C：整段 keepalive（方案 C）的**额外持有页字节峰值**——观察"保护整段"带来的
+        // 容量压力（与 pinnedGpuBytes 的窗口记账是两回事）。全局计数，读时持 mutex。
+        uint64_t exportProtectedPeakBytes = 0;
+        { std::lock_guard<std::mutex> lock(mutex); exportProtectedPeakBytes = exportProtectedPeak; }
+        printf("[Prefix SSD] export-profile: tokens=%d d2h_ms=%.1f store_ms=%.1f linear_ms=%.1f spec_ms=%.1f commit_ms=%.1f total_ms=%.1f setup_ms=%.1f linear_pack_ms=%.1f linear_store_ms=%.1f spec_pack_ms=%.1f spec_store_ms=%.1f hash_submit_ms=%.1f hash_wait_ms=%.1f hash_wait_store_ms=%.1f hash_wait_linear_ms=%.1f hash_wait_spec_ms=%.1f spec_hidden_ms=%.1f hash_mode=%s service_ms=%.1f end_to_end_ms=%.1f capture_cpu_ms=%.1f capture_background_wait_ms=%.1f hash_cpu_sum_ms=%.1f hash_critical_wall_ms=%.1f export_protected_bytes=%llu expected_checkpoints=%llu degraded=%llu lane=%zu.\n",
                job.length,exD2h,exStore,exLinear,exSpec,exCommit,
                exD2h+exStore+exLinear+exSpec+exCommit,
                exSetup,
@@ -1918,6 +2065,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
                serviceMs,endToEndMs,
                double(captureCpuNs.load())/1e6,captureBackgroundWaitMs,
                hashCpuSumMs,hashCriticalWallMs,
+               (unsigned long long)exportProtectedPeakBytes,
                (unsigned long long)expectedCheckpoints.load(),
                (unsigned long long)degraded.load(),laneIndex);
         fflush(stdout);
@@ -2125,8 +2273,19 @@ void Qwen35PersistentCache::Work(size_t laneIndex) {
         }
         {
             std::lock_guard<std::mutex> lock(mutex);
-            for (auto &lease : job.pages)
-                pinnedGpuBytes[lease->rank] -= std::count_if(lease->ids.begin(),lease->ids.end(),[](int id){return id>=0;})*lease->pageBytes;
+            // S4-C：方案 C 下 pinnedGpuBytes 只按"窗口记账"，因此这里只能扣回
+            // accountedPages（未扣完的窗口账）；整段 keepalive 的剩余引用由 ~Pages 释放，
+            // exportProtectedBytes 按同样的"仍未释放（id>=0）"口径扣回。
+            for (auto &lease : job.pages) {
+                const int limit = std::min<int>(lease->pickedPages,(int)lease->ids.size());
+                size_t held = 0;
+                for (int i = 0; i < limit; ++i) if (lease->ids[i] >= 0) ++held;
+                const size_t accounted = lease->accountedPages > 0 ? (size_t)lease->accountedPages : 0;
+                pinnedGpuBytes[lease->rank] -= accounted * lease->pageBytes;
+                const uint64_t heldBytes = (uint64_t)held * lease->pageBytes;
+                exportProtectedBytes = exportProtectedBytes > heldBytes
+                                           ? exportProtectedBytes - heldBytes : 0;
+            }
             queuedStateBytes -= job.stateBytes; checkpointJobs -= job.snapshot != nullptr;
             // Destroy leases before Wait() can report the lane drained.
             job = Job(); --activeWorkers;
@@ -2180,13 +2339,20 @@ std::string Qwen35PersistentCache::D2CopyIntoSlot(
         const int completedPages = (chunk.token + chunk.count) / lease->pool->pageLen;
         std::vector<int> copiedIds(lease->ids.begin() + firstPage,
                                    lease->ids.begin() + completedPages);
+        // 方案 C：每个 D2H 分块完成即**立即**释放该分块已完成的页（保护时长 ≈ 导出时长），
+        // 不等整个 job 结束。
         lease->pool->ReleasePageIndices(copiedIds);
         std::fill(lease->ids.begin() + firstPage, lease->ids.begin() + completedPages, -1);
         {
             // R1：pinnedGpuBytes 现在是多 lane 共享账本，所有读写都在 mutex 下（这一段很短）。
             std::lock_guard<std::mutex> lock(mutex);
             pinnedGpuBytes[lease->rank] -= copiedIds.size() * lease->pageBytes;
+            const uint64_t releasedBytes = (uint64_t)copiedIds.size() * lease->pageBytes;
+            exportProtectedBytes = exportProtectedBytes > releasedBytes
+                                       ? exportProtectedBytes - releasedBytes : 0;
         }
+        // 预算记账按窗口：扣回本分块已完成页数（accountedPages 只在 worker 线程读写）。
+        lease->accountedPages = std::max(0,lease->accountedPages - (int)copiedIds.size());
         released += copiedIds.size();
     }
     // A2：page lease release 次数（D2H 完成后归还的 GPU 页数）。原子累加，多 lane 安全。

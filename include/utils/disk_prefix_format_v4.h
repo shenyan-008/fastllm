@@ -91,6 +91,31 @@ std::string DomainDigest(const char *domain, const std::string &value);
 bool IsDigest(const std::string &value);
 uint64_t AlignUp(uint64_t value, std::string &error);
 
+// ---------------------------------------------------------------------------
+// S4（2026-10-04）：有界（窗口化）导出的窗口切分。
+//
+// 背景：导出曾经一次性 Pick 整段 [issued, length) 的页并把整段字节与 GPU pin 预算比较；
+// 区间随上下文增长 ⇒ 必然超预算 ⇒ write_skipped，且 issued 不前移 ⇒ 下一次区间更大 ⇒ 连丢。
+// 这里把"一段连续页区间"切成若干窗口，使**每个窗口的页字节 ≤ 预算**，导出按窗口
+// pick→拷贝→放钉，峰值 pin 与上下文长度无关。
+//
+// 纯函数：只做整数除法与边界计算，不碰 CUDA/文件/全局状态，可无 GPU 单测。
+//   pageCount     : 待切分页数，区间为 [0, pageCount)
+//   bytesPerPage  : 每页字节数
+//   budgetBytes   : 每窗口字节上界（调用方通常传 pin 预算的一半）；0 表示该约束无效
+//   maxWindowBytes: 每窗口字节硬上界（如 BufferBytes=8 MiB）；0 表示该约束无效
+// 返回窗口 beginPage/endPage（半开区间 [begin,end)，页为单位），满足：
+//   · 升序、严格连续、无洞无重叠，恰好覆盖 [0, pageCount)；
+//   · 每个窗口至少 1 页（预算被压到不足一页时退化为逐页，而不是死循环）；
+//   · 在 bytesPerPage>0 且预算有意义时，每个窗口字节 ≤ min(budgetBytes, maxWindowBytes)。
+// 0 输入（pageCount==0）返回空。
+struct ExportWindow {
+    uint64_t beginPage = 0;
+    uint64_t endPage = 0;   // exclusive
+};
+std::vector<ExportWindow> SplitExportWindows(uint64_t pageCount, uint64_t bytesPerPage,
+                                             uint64_t budgetBytes, uint64_t maxWindowBytes);
+
 struct RecordHeader {
     uint32_t type = 0;
     uint32_t flags = 0;

@@ -12,6 +12,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -3556,7 +3557,92 @@ static void captureCallStackDoesNotWaitOnBackground(const fs::path &root) {
                  reapAfter - reapBefore, int(backgroundStillRunning), objects.size());
 }
 
+// S4b（2026-10-04）：有界（窗口化）导出的窗口切分纯函数。无 GPU、无 store、纯算术。
+// 断言：每窗口 ≤ 预算、窗口拼接恰好覆盖整段（无洞无重叠）、区间 ≤ 一个窗口时窗口数==1、
+// 预算极小时窗口数>1 且每窗口 ≥1 页。
+static void splitExportWindowsIsBoundedAndComplete() {
+    using fastllm::prefix_v4::ExportWindow;
+    using fastllm::prefix_v4::SplitExportWindows;
+    auto covers = [](const std::vector<ExportWindow> &windows, uint64_t pageCount) {
+        uint64_t cursor = 0;
+        for (const auto &window : windows) {
+            if (window.beginPage != cursor) return false;          // 洞或重叠
+            if (window.endPage <= window.beginPage) return false;  // 空窗口/倒序
+            cursor = window.endPage;
+        }
+        return cursor == pageCount;
+    };
+    auto maxWindowBytes = [](const std::vector<ExportWindow> &windows, uint64_t bytesPerPage) {
+        uint64_t peak = 0;
+        for (const auto &window : windows)
+            peak = std::max(peak, (window.endPage - window.beginPage) * bytesPerPage);
+        return peak;
+    };
+
+    // ① 每窗口 ≤ budget（且 ≤ maxWindowBytes）。
+    {
+        const uint64_t pages = 1000, bytesPerPage = 4096, budget = 64ull << 10, cap = 8ull << 20;
+        const auto windows = SplitExportWindows(pages, bytesPerPage, budget, cap);
+        CHECK(!windows.empty());
+        CHECK(covers(windows, pages));
+        for (const auto &window : windows)
+            CHECK((window.endPage - window.beginPage) * bytesPerPage <= budget);
+        CHECK(maxWindowBytes(windows, bytesPerPage) <= budget);
+        CHECK(maxWindowBytes(windows, bytesPerPage) <= cap);
+    }
+    // ①b maxWindowBytes 才是绑定的上界（预算很大时按 8 MiB 切）。
+    {
+        const uint64_t pages = 100, bytesPerPage = 1ull << 20, budget = 1ull << 30, cap = 8ull << 20;
+        const auto windows = SplitExportWindows(pages, bytesPerPage, budget, cap);
+        CHECK(covers(windows, pages));
+        CHECK(maxWindowBytes(windows, bytesPerPage) <= cap);
+        CHECK(windows.size() == 13);   // 100 页 × 1 MiB，每窗 ≤8 页 ⇒ ceil(100/8)=13
+    }
+    // ② 窗口拼接恰好覆盖完整页区间、无洞无重叠（含不整除、单页边界）。
+    {
+        for (uint64_t pages : {uint64_t(1), uint64_t(2), uint64_t(7), uint64_t(97), uint64_t(1000)}) {
+            const auto windows = SplitExportWindows(pages, 512, 4096, 4096);
+            CHECK(covers(windows, pages));
+        }
+    }
+    // ③ 区间 ≤ 一个窗口时窗口数 == 1（对应"issued>0 且区间不大 ⇒ 单窗口"）。
+    {
+        const auto windows = SplitExportWindows(4, 4096, 64ull << 10, 8ull << 20);
+        CHECK(windows.size() == 1);
+        CHECK(windows.size() == 1 && windows[0].beginPage == 0 && windows[0].endPage == 4);
+        // 恰好等于一窗容量时仍是 1 个窗口。
+        const auto exact = SplitExportWindows(16, 4096, 64ull << 10, 8ull << 20);
+        CHECK(exact.size() == 1);
+        CHECK(exact.size() == 1 && exact[0].endPage == 16);
+    }
+    // ④ 预算极小时窗口数 > 1 且每窗口 ≥ 1 页。
+    {
+        const uint64_t pages = 10, bytesPerPage = 4096;
+        const auto onePage = SplitExportWindows(pages, bytesPerPage, 1, 0);       // 预算 < 一页
+        CHECK(onePage.size() == pages);
+        CHECK(covers(onePage, pages));
+        for (const auto &window : onePage) CHECK(window.endPage - window.beginPage >= 1);
+        const auto fractional = SplitExportWindows(pages, bytesPerPage, bytesPerPage - 1, 0);
+        CHECK(fractional.size() == pages);
+        CHECK(covers(fractional, pages));
+        const auto halfPage = SplitExportWindows(pages, bytesPerPage, bytesPerPage / 2, 0);
+        CHECK(halfPage.size() == pages && covers(halfPage, pages));
+    }
+    // 边界：零页区间返回空；bytesPerPage==0 无字节约束 ⇒ 单窗口。
+    {
+        CHECK(SplitExportWindows(0, 4096, 64ull << 10, 8ull << 20).empty());
+        const auto unbounded = SplitExportWindows(5, 0, 64ull << 10, 8ull << 20);
+        CHECK(unbounded.size() == 1);
+        CHECK(unbounded.size() == 1 && unbounded[0].endPage == 5);
+    }
+}
+
 int main() {
+    if (std::getenv("FASTLLM_TEST_ONLY_WINDOWS")) {   // S4b：只跑窗口切分纯函数
+        splitExportWindowsIsBoundedAndComplete();
+        std::cout << (failures ? "FAILED\n" : "PASS windows-only\n");
+        return failures ? 1 : 0;
+    }
     // 子进程模式（由 twoProcessesShareRoot 经 /proc/self/exe 再次执行本二进制触发）：
     // 打开环境变量指定的同一 root 并提交 3 笔；父进程负责全部断言。
     if (const char *childDir = std::getenv("FASTLLM_TEST_CHILD_APPEND")) {
@@ -3691,6 +3777,8 @@ int main() {
         enospcWriteFailureFailsClosed(tmp / "a3-enospc");
         legacyPackedLogGoldenRead(tmp / "a3-golden-log1");
         captureCallStackDoesNotWaitOnBackground(tmp / "a3-capture");
+        // S4b（2026-10-04）：有界导出窗口切分纯函数（无 GPU / 纯算术）
+        splitExportWindowsIsBoundedAndComplete();
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;
