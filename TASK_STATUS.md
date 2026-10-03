@@ -2,20 +2,19 @@
 
 截至2026-10-01，MTP k=1 + 8K 的 TP5×PP2 正式验收已通过；完整目标仍未完成，详细状态和证据入口见 CURRENT_STATE.md。
 
-## 2026-10-02 追加：权重加载提速尝试（**已回退，未采用**）
+## 2026-10-03 加载提速（**已达成并提交**）
 
-- 分支 `feat/qwen38-tp5-pp2-mtp`，HEAD `68eef66d`。"大块顺序预读"（提交 `3842d69e`）
-  **已在 `68eef66d` 用 git revert 完整回退**：`src/model.cpp`、`CMakeLists.txt` 及该特性新增的 3 个文件
-  全部回到备份点 `ec2aec8f` 的状态；重编后动态库 SHA256 前 16 位回到 `6a0f3d458a37d0ea`（与最初干净库一致）；
-  CPU 回归 11/11 通过、CTest 回到 150 项。
-- **回退原因（实测）**：默认关闭时基线正常——TP5 十卡 chunk128、冷缓存下
-  `weights_prepare` 94,101 ms、`weights_load` 103,743 ms、`ready` 414,020 ms（≈6.9 分钟）、短请求返回 391；
-  但**打开后严重变慢**：同一配置 16.1 分钟 `weights_load` 才到 33%（约慢十几倍），当场终止。
-  判定为负优化，不予采用。
-- 保留的产物：经验记录（`f55c485b`）与方案/实测档案 `evidence/pp2-load-speedup-20261002/LOAD-SPEEDUP-PLAN.md`
-  （含设计来源、离线实测、失败数据与作废说明）。**代码里不保留该特性。**
-- 未入库残留（属更早已回滚的计时补丁，未提交）：`tools/tp5/deploy_tp4_chunk2048_iotiming.sh`、
-  `tools/tp5/wait_and_run_iotiming.sh`。
+- 分支 `feat/qwen38-tp5-pp2-mtp`，HEAD `a5be662c`（工作区干净）。
+- 已提交：`e25936a1` 分段计时（默认关闭，`FASTLLM_LOAD_TIMING`）+ 实测分解 + 第二轮调研；
+  `a5be662c` **GetWeightType 通配匹配去分配**（本次提速）。
+- 实测分解（TP5 十卡 chunk128，改前 ready 398 s）：`GetTensorMap` 84.1 s ｜ 主加载 297.8 s
+  （上传 142.9 s、CreateBuffer 内 CPU 变换 91.0 s、**读盘仅 15.3 s**）｜ warmup 7 s。
+- 优化结果：`tensorMap` 86,266 ms → **3,000 ms**；**ready 398,053 ms → 310,697 ms（−87.4 s，−22%）**；
+  对照最初干净基线 414,020 ms 为 **−103.3 s（−25%）**；短请求仍 `391`；CPU 回归 11/11。
+- 等价性：离线用全部 149,019 个真实名字比对新旧匹配实现，**0 处不一致**。
+- 剩余大头（下一步候选）：上传显卡 140.3 s、CPU 换格式 93.2 s。
+- 已否掉的方案（勿再试）：合并磁盘小读（实测负优化，已回退，见 `8b0840a2`）。
+- 详情：`evidence/pp2-load-speedup-20261002/MEASURED-BREAKDOWN.md`。
 
 
 | 工作块 | 当前状态 |
