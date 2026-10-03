@@ -117,6 +117,17 @@ class Qwen35PersistentCache {
         }();
         return value;
     }
+    // 定位用阶段打卡（2026-10-04，用户批准）：默认关闭；FASTLLM_PREFIX_CACHE_CAPTURE_TRACE=1 打开。
+    // 纯观测：只在 stderr 新增"[PrefixCache][trace] stage=… t_ms=…"行并强制刷新，不改任何逻辑。
+    // 用途：真机重启重放后 Capture 内出现约 195 s 无日志悬停（服务进程 394% CPU、GPU 空闲），
+    // 悬停时**最后一条 stage 行**即出问题的工段（无需专业 profiler，本机无 root 无法用 perf）。
+    static bool CaptureTraceEnabled() {
+        static const bool value = [] {
+            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_CAPTURE_TRACE");
+            return text != nullptr && text[0] != '\0' && text[0] != '0';
+        }();
+        return value;
+    }
     struct ExportState {
         std::unique_ptr<DiskPrefixCache::WriteSession> writer;
         std::unique_ptr<DiskPrefixCache::ReadSession> inherited;
@@ -1319,10 +1330,19 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                 Clock::now() - start).count()), std::memory_order_relaxed);
         }
     } captureTimer{&captureCpuNs, captureStart};
+    const bool traceCapture = CaptureTraceEnabled();
+    auto traceStage = [&](const char *stage) {
+        if (!traceCapture) return;
+        std::fprintf(stderr,"[PrefixCache][trace] stage=%s t_ms=%.1f\n",stage,
+                     std::chrono::duration_cast<std::chrono::microseconds>(
+                         Clock::now() - captureStart).count() / 1000.0);
+        std::fflush(stderr);
+    };
     if (!ctx || !ctx->CanUsePagedPrefixCache() || !Qwen35LinearPrefixCacheEnabled()) return;
     const int length = snapshot->cachedLen, chunk = model->GetChunkedPrefillSize();
     if (length > ctx->inputTokens || chunk <= 0 || length % fastllm::GetPageLen()) return;
     if (!Ensure()) return;
+    traceStage("enter");
     std::shared_ptr<ExportState> state;
     { std::lock_guard<std::mutex> lock(mutex);
       if (gpuBudget.empty()) RefreshGpuBudget(); // Pools may appear after skip-warmup initialization.
@@ -1352,7 +1372,8 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
       // 保留 issued > length 的启发式作为兜底（同长度但内容不同的极端情形）。
       if (!slot || slot->requestTokens != ctx->inputTokens || slot->issued > length) slot = makeSlot();
       state = slot; }
-    if (state->failed) return;
+    if (state->failed) { traceStage("failed_state"); return; }
+    traceStage("slot_ready");
     if (state->issued == 0 && ctx->cacheLen > 0) {
         // A branch may start from an already durable hot prefix. Adopt its
         // immutable references rather than re-exporting it in a different
@@ -1365,6 +1386,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         // 故：①失败必须留证据；②按键 Load 失败时按"家族+长度+前缀"回退查真键（与
         // Lookup 路径 :2161-2185 同款查询、同款键自校验）；③给"刚落盘/投影未可见"一个
         // 很小的有界重试（本段在锁外，不存在 r12 那种持锁自死锁风险）。
+        traceStage("adopt_begin");
         const auto parentPrefix = Prefix(ctx,ctx->cacheLen);
         const auto parentKey = DiskPrefixCache::Digest(parentPrefix+state->provenance);
         // S1（2026-10-03 用户批准）：把校验长度/前缀参数化，以便**回退到更旧的可用父记录**。
@@ -1433,12 +1455,15 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         if (!adopted)
             std::fprintf(stderr,"[Prefix SSD] parent-adopt failed: cacheLen=%d prefix=%s reason=%s.\n",
                          ctx->cacheLen,parentPrefix.c_str(),adoptError.c_str());
+        traceStage(adopted ? "adopt_done" : "adopt_failed");
     }
     if (length <= state->issued) {
         if (length < state->issued)
             std::fprintf(stderr,"[PrefixCache] capture skip: length=%d issued=%d.\n",length,state->issued);
+        traceStage("skip_range");
         return;
     }
+    traceStage("range_ready");
     bool checkpoint = length % CheckpointInterval() == 0 || ctx->inputTokens - length < chunk ||
         length == ctx->intParams["ssd_branch_boundary"] || length == ctx->intParams["ssd_force_checkpoint"];
     for (auto &span : ctx->multimodalPrefixSpans)
@@ -1451,7 +1476,9 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
     const int previousDevice = FastllmCudaGetDevice();
     struct RestoreDevice { int previous; ~RestoreDevice() { FastllmCudaSetDevice(previous); } } restore{previousDevice};
     try {
+        traceStage("lock_wait");
         std::unique_lock<std::mutex> lock(mutex);   // B4-correct：等待 pin 时必须能 unlock（原 lock_guard）
+        traceStage("lock_held");
         // §7.1：准入只做"身份 + 预算预约"，不等待 I/O。协调器负责预算与槽位，
         // 队列上限仍是本类的硬上限。注意：这里用"key+长度"作为协调器键，是为了
         // 暂不激活 §8 的同 key 去重（去重接线是独立计划项，不能顺带改语义）。
@@ -1549,6 +1576,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                          length,reason,queuedJobs,checkpointJobs,CheckpointJobsLimit(),job.stateBytes,queuedStateBytes,(unsigned long long)storeInflight,HostLimit());
             return;
         }
+        traceStage("admission_ok");
         // S4 方案 C（有界/窗口化导出 + 请求生命期 keepalive，2026-10-04）：先收集全部
         // (layer,side,rank) 的完整页区间，再按"每窗口 ≤ min(pin 预算/2, BufferBytes,
         // 256 token 整数倍)"切窗口。Capture 对**整段** Pick（keepalive，见下方），
@@ -1556,6 +1584,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         // 整段保护的真实容量占用由 exportProtectedPeak（export_protected_bytes）单独观测。
         // 窗口拼接后仍是原来的完整 bundle 序列（顺序、begin/tokens 网格都不变）。
         std::map<int,size_t> rankBytesPerPage;   // rank -> 该 rank 每"页号"的字节（其全部 lease 之和）
+        traceStage("plan_begin");
         for (int layer = 0; layer < model->block_cnt; ++layer) {
             if (Qwen35LayerIsLinearAttention(model,layer)) continue;
             for (int side = 0; side < 2; ++side) {
@@ -1589,6 +1618,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                 }
             }
         }
+        traceStage("plan_done");
         // 窗口页数：以"允许窗口页数最小"的 rank 作绑定约束，用纯函数 SplitExportWindows 切分
         // （该函数可无 GPU 单测）。窗口字节上界 = min(pin 预算/2, BufferBytes)；再收窄到
         // 256 token 的整数倍（仅当窗口本身 > 256 token；预算极小/不足一页时保留 1 页以保证进展）。
@@ -1621,6 +1651,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
             }
             job.windowPages = windowPages;
         }
+        traceStage("split_done");
         for (auto &entry : rankBytesPerPage)
             need[entry.first] = (size_t)windowPages * entry.second;   // 单窗口字节（每 rank）
         // 准入：可行性 + 单窗口预算（保留原 gpu_pin_budget 口径）。
@@ -1672,6 +1703,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                 return;
             }
         }
+        traceStage("budget_ok");
         // 方案 C（2026-10-04，请求生命期 keepalive）：对**整段** [issued,length) 的页 Pick
         // 一次——我们自己持一份引用，等于把"请求提前结束、页被复用"的窗口补齐；这正是
         // vLLM 引用计数式前缀缓存的语义（拷贝完成前页不可复用）。代价：请求已结束时，
@@ -1679,6 +1711,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         // 注意：**保护是整段的，预算记账只按当前窗口**——pinnedGpuBytes 只加第 0 窗
         // （其余窗口在 Export 里逐窗加账），因此该预算仍代表"拷贝并发/瞬时压力"，
         // 与上下文长度无关；整段保护的真实占用由 export_protected_bytes 单独观测。
+        traceStage("keepalive_begin");
         for (auto &lease : job.pages) {
             const int count = (int)lease->ids.size();
             if (count <= 0) continue;
@@ -1689,6 +1722,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
             exportProtectedBytes += protectedBytes;
             if (exportProtectedBytes > exportProtectedPeak) exportProtectedPeak = exportProtectedBytes;
         }
+        traceStage("keepalive_done");
         // Record on the actual persistent TP producers, not an unrelated
         // scheduler-thread stream on the same device.
         auto recordRank = [&](int device) {
@@ -1703,10 +1737,12 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
             },errors);
             for (auto &error : errors) if (error) std::rethrow_exception(error);
         } else for (auto n : need) recordRank(n.first);
+        traceStage("record_done");
         for (auto n : need) pinnedGpuBytes[n.first] += n.second;
         state->issued = length;
         queuedStateBytes += job.stateBytes; checkpointJobs += checkpoint;
         if (checkpoint) ++expectedCheckpoints;   // A2：native capture 事件（决定要写且成功入队）
+        traceStage("enqueue_begin");
         const size_t laneIndex = LaneForState(job.state.get(), writeWorkerCount);
         job.enqueuedAt = Clock::now();
         printf("[PrefixCache] enqueue: tokens=%d checkpoint=%s issued=%d queued=%zu lane=%zu snap_mb=%.2f.\n",
@@ -1717,6 +1753,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         laneQueues[laneIndex].push_back(std::move(job));
         changed.notify_all();
     } catch (const std::exception &e) {
+        traceStage("exception");
         ++skipped;
         if (job.snapshot) ++degraded;   // A2：Capture 同步段异常而丢弃的检查点
         std::fprintf(stderr,"[Prefix SSD] capture skipped: %s.\n",e.what());
