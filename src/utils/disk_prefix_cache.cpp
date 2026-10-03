@@ -2649,21 +2649,33 @@ struct DiskPrefixV4Store::Impl {
         return true;
     }
     void PruneFinishedHead() {
+        // RCA 1（2026-10-03，真机 merge-verify-a1 实证）：旧实现**每次只弹 1 个已完成队首**，
+        // 而 `InFlight()` 每次只调一次 ⇒ FIFO 深度上限为 2（kPipelineDepth）时，
+        // "结束时恰好残留 2 笔已完成作业"这一常见形态会让 `InFlight()` 永远读不到 0
+        // ⇒ 关服排空必然**假超时**（打印 `store_inflight_bytes=228850590` 那次即此形态；
+        //   455579196 − 228850590 = 226728606 恰为最后两笔作业 heldBytes 之和）。
+        // 现改为**循环排空所有已完成队首**；每轮重新取锁，避免长时间持 pipelineMutex。
+        // 安全性：循环体内会走 PreserveBeforeDropLocked→SubmitPrepared→PostActor，
+        // 而 PruneFinishedHead 的调用方（EnqueuePipeline / InFlight / Profile）**均非
+        // actor 线程**，故不存在 PostActor 内联执行导致的递归取锁。
         bool popped = false;
-        {
-            std::lock_guard<std::mutex> lock(pipelineMutex);
-            if (pipeline.empty()) return;
-            const std::shared_ptr<PrepJob> &head = pipeline.front();
-            std::unique_lock<std::mutex> resultLock(head->result->mutex, std::try_to_lock);
-            if (!resultLock.owns_lock() || !head->result->finished) return;
-            if (!head->bytesReleased) {
-                pipelineHeldBytes -= head->heldBytes;
-                head->bytesReleased = true;
+        for (;;) {
+            std::shared_ptr<PrepJob> head;
+            {
+                std::lock_guard<std::mutex> lock(pipelineMutex);
+                if (pipeline.empty()) break;
+                head = pipeline.front();
+                std::unique_lock<std::mutex> resultLock(head->result->mutex, std::try_to_lock);
+                if (!resultLock.owns_lock() || !head->result->finished) break;
+                if (!head->bytesReleased) {
+                    pipelineHeldBytes -= head->heldBytes;
+                    head->bytesReleased = true;
+                }
+                // 3-c（2026-10-03，真机 r19-a1 实证补漏）+ 1c：出队前一律先保字节（收敛到统一入口）。
+                PreserveBeforeDropLocked(head, "prune-finished-head");
+                pipeline.pop_front();
+                popped = true;
             }
-            // 3-c（2026-10-03，真机 r19-a1 实证补漏）+ 1c：出队前一律先保字节（收敛到统一入口）。
-            PreserveBeforeDropLocked(head, "prune-finished-head");
-            pipeline.pop_front();
-            popped = true;
         }
         if (popped) pipelineCv.notify_all();   // 释放槽位，唤醒可能被背压挡住的受理方
     }

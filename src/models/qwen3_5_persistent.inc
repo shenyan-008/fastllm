@@ -1157,16 +1157,25 @@ public:
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(std::max(0,timeoutMs));
         std::unique_lock<std::mutex> lock(mutex);
-        for (;;) {
-            uint64_t pinned = 0;
-            for (const auto &entry : pinnedGpuBytes) if (entry.second > 0) pinned += (uint64_t)entry.second;
-            const uint64_t credits = coordinator ? coordinator->HostCreditsInUse() : 0;
+        // RCA 1（2026-10-03，真机 merge-verify-a1 实证）：旧实现**只算一次条件**就 wait_until 到
+        // deadline，醒来**不复查**直接判失败；而 `InFlightBytes()` 内部只做**一次**
+        // `PruneFinishedHead()`（旧版每次只弹 1 个已完成队首）⇒ FIFO 深度为 2 时
+        // "结束时残留 2 笔已完成作业"这一常见形态**必然误报超时**
+        // （实测 455579196 − 228850590 = 226728606 恰为最后两笔作业之和）。
+        // 现在改为**有界短轮询**：每轮重新计算条件（`InFlightBytes()` 会继续弹掉已完成队首），
+        // 并在**宣布失败之前再复查一遍**，杜绝陈旧读数导致的假超时。
+        // 注意：`storeInflight == 0` 这道门**不放宽**（否则会静默丢未落盘数据）。
+        struct DrainDiag { uint64_t pinned = 0, credits = 0, storeInflight = 0; bool d2Idle = true; };
+        DrainDiag diag;
+        auto drainIdleNow = [&]() -> bool {
+            diag = DrainDiag{};
+            for (const auto &entry : pinnedGpuBytes) if (entry.second > 0) diag.pinned += (uint64_t)entry.second;
+            diag.credits = coordinator ? coordinator->HostCreditsInUse() : 0;
             // §④ 宽版：**每个 lane** 的 D2-stream 待拷贝/在途槽位都必须归零，否则退出时可能丢在途拷贝。
-            bool d2Idle = true;
             for (auto &lane : writeLanes) {
                 if (lane && lane->d2Stream &&
                     (lane->d2Stream->Pending() != 0 || lane->d2Stream->SlotsInUse() != 0)) {
-                    d2Idle = false;
+                    diag.d2Idle = false;
                     break;
                 }
             }
@@ -1175,20 +1184,28 @@ public:
             // 清了，于是 Wait 可能在 store 备菜 FIFO 仍有未 durable 检查点时报告"排空成功" ⇒ 关停
             // 静默丢数据。注意 InFlightBytes() 内部会做一次非阻塞收尾（PruneFinishedHead），
             // 不会把已完成作业算在途。
-            const uint64_t storeInflight = store ? store->InFlightBytes() : 0;
-            if (queuedJobs == 0 && activeWorkers == 0 && credits == 0 && pinned == 0 && d2Idle &&
-                storeInflight == 0) {
-                lock.unlock(); SaveCost(); return true;
-            }
-            if (changed.wait_until(lock,deadline) == std::cv_status::timeout) {
+            diag.storeInflight = store ? store->InFlightBytes() : 0;
+            return queuedJobs == 0 && activeWorkers == 0 && diag.credits == 0 && diag.pinned == 0 &&
+                   diag.d2Idle && diag.storeInflight == 0;
+        };
+        constexpr int kDrainPollMs = 200;
+        for (;;) {
+            if (drainIdleNow()) { lock.unlock(); SaveCost(); return true; }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                // 宣布失败前**复查一遍**（收尾可能刚好完成，含 InFlightBytes 内部再弹一次队首）。
+                if (drainIdleNow()) { lock.unlock(); SaveCost(); return true; }
                 std::fprintf(stderr,"[Prefix SSD] drain timeout: queued=%zu working=%d host_credits=%llu pinned_gpu_bytes=%llu store_inflight_bytes=%llu lanes=%d admitted=%llu terminal=%llu degraded=%llu.\n",
-                             queuedJobs,(int)activeWorkers,(unsigned long long)credits,(unsigned long long)pinned,
-                             (unsigned long long)storeInflight, writeWorkerCount,
+                             queuedJobs,(int)activeWorkers,(unsigned long long)diag.credits,
+                             (unsigned long long)diag.pinned,
+                             (unsigned long long)diag.storeInflight, writeWorkerCount,
                              (unsigned long long)admittedCheckpoints.load(),
                              (unsigned long long)terminalCheckpoints.load(),
                              (unsigned long long)degraded.load());
                 lock.unlock(); SaveCost(); return false;
             }
+            // 有界短睡：醒来不判失败，回到循环顶部重新算条件。
+            changed.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(kDrainPollMs)));
         }
     }
     std::string Stats() const {
