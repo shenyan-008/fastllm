@@ -1,6 +1,7 @@
 #include "utils.h"
 #include "json11.hpp"
 #include "utils/streaming_load_budget.h"
+#include "utils/load_stage_timing.h"
 
 #include "model.h"
 #include "fastllm.h"
@@ -1094,6 +1095,8 @@ namespace fastllm {
         struct FP8E4M3ToFP32Manager fp8e4m3tofp32;
 
         void CreateBufferWithScale(DataType dstType, SafeTensorItem &scale, SafeTensorItem *scale2 = nullptr) {
+            fastllm::ScopedLoadTimer _totalTimer(fastllm::GetLoadStageTiming().bufferTotalUs);
+            fastllm::GetLoadStageTiming().bufferCalls.fetch_add(1, std::memory_order_relaxed);
             bool isScalarScale = scale.len == 1 && scale.shape.size() <= 1;
             AssertInFastLLM(this->shape.size() >= 2 && (isScalarScale || scale.shape.size() >= 2),
                             "CreateBufferWithScale error: weight shape should be >= 2 and scale should be scalar or >= 2.");
@@ -1296,7 +1299,9 @@ namespace fastllm {
 #else
                 fseek(fi, this->data_offsets[0], 0);
 #endif
-                size_t ret = fread(buffer, 1, this->bytes, fi);
+                size_t ret;
+                { fastllm::ScopedLoadTimer _io(fastllm::GetLoadStageTiming().fileIoUs);
+                  ret = fread(buffer, 1, this->bytes, fi); }
                 fclose(fi);
                 AssertInFastLLM(ret == this->bytes && this->bytes == dataBytes,
                                 "CreateBufferWithScale error: scaled data bytes mismatch.");
@@ -1310,7 +1315,8 @@ namespace fastllm {
 #else
                     fseek(fs, scale.data_offsets[0], 0);
 #endif
-                    ret = fread(buffer + dataBytes, 1, scale.bytes, fs);
+                    { fastllm::ScopedLoadTimer _io(fastllm::GetLoadStageTiming().fileIoUs);
+                      ret = fread(buffer + dataBytes, 1, scale.bytes, fs); }
                     fclose(fs);
                     AssertInFastLLM(ret == scale.bytes,
                                     "CreateBufferWithScale error: read NVFP4 scale failed.");
@@ -1635,6 +1641,8 @@ namespace fastllm {
         }
 
         void CreateBuffer(DataType dstType) {
+            fastllm::ScopedLoadTimer _totalTimer(fastllm::GetLoadStageTiming().bufferTotalUs);
+            fastllm::GetLoadStageTiming().bufferCalls.fetch_add(1, std::memory_order_relaxed);
             //printf("read %s from %s [%llu %llu] (%f M)\n", this->tensorName.c_str(), this->fileName.c_str(), this->data_offsets[0], this->data_offsets[0] + this->bytes, (float)this->bytes / 1e6);
             FILE *fi = fopen(this->fileName.c_str(), "rb");
             int ret;
@@ -1647,7 +1655,8 @@ namespace fastllm {
             if (this->dtype == "fastllm") {
                 ClearBuffer();
                 buffer = new uint8_t[this->bytes];
-                ret = fread(buffer, 1, this->bytes, fi);
+                { fastllm::ScopedLoadTimer _io(fastllm::GetLoadStageTiming().fileIoUs);
+                  ret = fread(buffer, 1, this->bytes, fi); }
                 fclose(fi);
                 return;
             } else if (this->dtype == "F8_E4M3") {
@@ -1674,7 +1683,8 @@ namespace fastllm {
                 ClearBuffer();
                 buffer = new uint8_t[(size_t)len * sizeof(float)];
                 std::vector<uint8_t> ori(len);
-                ret = fread(ori.data(), sizeof(uint8_t), len, fi);
+                { fastllm::ScopedLoadTimer _io(fastllm::GetLoadStageTiming().fileIoUs);
+                  ret = fread(ori.data(), sizeof(uint8_t), len, fi); }
                 float *dst = (float*)buffer;
                 for (int i = 0; i < len; i++) {
                     dst[i] = FP8E8M0ToFloat(ori[i]);
@@ -1688,7 +1698,8 @@ namespace fastllm {
                 ClearBuffer();
                 buffer = new uint8_t[(size_t)len * sizeof(int32_t)];
                 std::vector<int64_t> ori(len);
-                ret = fread(ori.data(), sizeof(int64_t), len, fi);
+                { fastllm::ScopedLoadTimer _io(fastllm::GetLoadStageTiming().fileIoUs);
+                  ret = fread(ori.data(), sizeof(int64_t), len, fi); }
                 int32_t *dst = (int32_t*)buffer;
                 for (int i = 0; i < len; i++) {
                     dst[i] = (int32_t)ori[i];
@@ -1714,10 +1725,12 @@ namespace fastllm {
             ClearBuffer();
             buffer = new uint8_t[(size_t)len * unitSize];
             if (dstType == srcType) {
-                ret = fread(buffer, 1, this->bytes, fi);
+                { fastllm::ScopedLoadTimer _io(fastllm::GetLoadStageTiming().fileIoUs);
+                  ret = fread(buffer, 1, this->bytes, fi); }
             } else {
                 uint8_t *ori = new uint8_t[this->bytes];
-                ret = fread(ori, 1, this->bytes, fi);
+                { fastllm::ScopedLoadTimer _io(fastllm::GetLoadStageTiming().fileIoUs);
+                  ret = fread(ori, 1, this->bytes, fi); }
                 ConvertDataType(ori, srcType, buffer, dstType, len);
                 delete[] ori;
             }
@@ -4578,7 +4591,9 @@ namespace fastllm {
                 }
             }
         }
+        fastllm::MarkLoadStage(fastllm::GetLoadStageTiming().tStartMs);
         SafeTensors safeTensors(stFiles);
+        fastllm::MarkLoadStage(fastllm::GetLoadStageTiming().tHeadersMs);
 
         // 2. 创建网络基本信息
         std::string configFile = path + "config.json";
@@ -4726,10 +4741,12 @@ namespace fastllm {
 
         // 4.1 读取权重
         auto tensors = safeTensors.GetSortedItemNames();
+        fastllm::MarkLoadStage(fastllm::GetLoadStageTiming().tSortedNamesMs);
         
         // tensorMap[name]代表本名为name的tensor，创建后的名字以及类型
         // 有些tensor被共享，可能需要创建多次
         auto tensorMap = model->GetTensorMap(tensors);
+        fastllm::MarkLoadStage(fastllm::GetLoadStageTiming().tTensorMapMs);
         tensors.erase(
             std::remove_if(tensors.begin(), tensors.end(),
                 [&](const std::string &name) {
@@ -4737,6 +4754,7 @@ namespace fastllm {
                     return it == tensorMap.end() || it->second.empty();
                 }),
             tensors.end());
+        fastllm::MarkLoadStage(fastllm::GetLoadStageTiming().tFilterMs);
 
         // 如果有需要，为moe设置特定的量化参数。AWQ 的专家权重使用
         // .qweight 保存，即使名称模式未把它识别成普通 LINEAR，也必须走
@@ -4911,6 +4929,7 @@ namespace fastllm {
         if (tensors.empty()) {
             ReportModelLoadProgress("weights_prepare", 1, 1);
         }
+        fastllm::MarkLoadStage(fastllm::GetLoadStageTiming().tPrepareMs);
         model->OnWeightsCreated(allWeightNames);
         std::stable_sort(tensors.begin(), tensors.end(),
                          [&](const std::string &a, const std::string &b) {
@@ -5637,11 +5656,13 @@ namespace fastllm {
             delete threads[i];
         }
         model->OnWeightLoadGroupFinished();
+        fastllm::MarkLoadStage(fastllm::GetLoadStageTiming().tLoadMs);
         model->OnModelWeightsLoaded();
 
         printf("[Fastllm] bounded host load budget: limit=%llu bytes peak=%llu bytes.\n",
                (unsigned long long)loadBudget.Limit(),
                (unsigned long long)loadBudget.Peak());
+        fastllm::PrintLoadStageTiming();
 
         printf("\n");
         fflush(stdout);

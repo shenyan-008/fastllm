@@ -9,6 +9,7 @@
 //
 
 #include "qwen4_exp.h"
+#include "utils/load_stage_timing.h"
 #include "qwen4_pipeline_layout.h"
 #include "qwen4_tp_sampling.h"
 
@@ -1824,7 +1825,11 @@ namespace fastllm {
             if (tp == nullptr) continue;
             for (auto &rank : tp->ranks) rank->qsaKeyNormValues = qsaKeyNormValues;
         }
-        PrepareThreadTpWeights(names);
+        {
+            fastllm::ScopedLoadTimer _uploadTimer(fastllm::GetLoadStageTiming().uploadUs);
+            fastllm::GetLoadStageTiming().uploadCalls.fetch_add(1, std::memory_order_relaxed);
+            PrepareThreadTpWeights(names);
+        }
         int diskPleShards = 0;
         uint64_t diskPleBytes = 0;
         for (const auto &name : names) {
@@ -1939,7 +1944,11 @@ namespace fastllm {
         }
         // The rank-local splitter immediately uploads this 16-expert frontier
         // and the caller releases the CPU sources before the next frontier.
-        PrepareThreadTpWeights(names, pipelineStage1 ? pipelineStage1.get() : nullptr);
+        {
+            fastllm::ScopedLoadTimer _uploadTimer(fastllm::GetLoadStageTiming().uploadUs);
+            fastllm::GetLoadStageTiming().uploadCalls.fetch_add(1, std::memory_order_relaxed);
+            PrepareThreadTpWeights(names, pipelineStage1 ? pipelineStage1.get() : nullptr);
+        }
         for (const auto &expertName : names) weight.weight[expertName].FreeSpace();
         pendingMtpGateChunk.clear();
         pendingMtpDownChunk.clear();
