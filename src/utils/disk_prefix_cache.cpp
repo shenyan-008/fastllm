@@ -2607,6 +2607,19 @@ struct DiskPrefixV4Store::Impl {
                 pipelineHeldBytes -= head->heldBytes;
                 head->bytesReleased = true;
             }
+            // 3-c（2026-10-03，真机 r19-a1 实证补漏）：取消路径会把"尚未开工"的作业结果直接标成
+            // finished，于是它**可能在 PrepLoop 取到之前就被这里出队**，导致 3-b 的"交 actor 保字节"
+            // 也来不及执行 ⇒ 字节仍然丢失、root 引用悬空对象（四轮同点丢点根因）。
+            // 故出队前：若该作业已被取消且仍持有暂存/已装配字节，先把它交给 actor 去保字节
+            // （actor 认领时写入日志与索引、不发布 root），再出队。
+            if (head->cancelled.load() && (!head->staged.empty() || !head->objects.empty())) {
+                std::string preservePostError;
+                if (!SubmitPrepared(head, preservePostError)) {
+                    std::fprintf(stderr,
+                                 "[Prefix SSD] v4 cancel: prune handoff for preservation failed: %s.\n",
+                                 preservePostError.c_str());
+                }
+            }
             pipeline.pop_front();
             popped = true;
         }
@@ -2802,14 +2815,21 @@ struct DiskPrefixV4Store::Impl {
                 if (job) {
                     job->started = true;
                     if (job->cancelled.load()) {
-                        // §保最新：已取消 ⇒ 不备菜、不投盘；结果槽写取消原因，
-                        // 作业**保留在 FIFO**，等 ReapPending 出队时把丢点如实上报（读侧可见）。
-                        if (job->result) {
-                            std::lock_guard<std::mutex> doneLock(job->result->mutex);
-                            job->result->finished = true;
-                            job->result->ok = false;
-                            job->result->error = "v4_cancelled_oldest";
-                            job->result->done.notify_all();
+                        // §保最新：已取消 ⇒ 不备菜、不投盘。
+                        // 3-b（2026-10-03，真机 r19-a1 实证补漏）：**取消绝不能丢字节**。旧实现在这里
+                        // 直接丢弃作业 ⇒ 我放在 actor 认领段的"保字节"代码永远不会执行（作业从未到达
+                        // actor），于是它的 KV 分片从未落盘；而模型侧已把这些 hash 累计进 state.kv
+                        // （issued 已前移、该区间永不重导）⇒ 后续检查点的 root 引用悬空对象——
+                        // r13/r16-a1/r17-a1/r19-a1 四轮同点丢点的根因（`v4_object_missing`：该 hash 在
+                        // 40GB 控制日志里只作为 JSON 引用出现、没有对象记录）。
+                        // 现在改为**把作业照常投给 actor**：actor 认领时会把暂存对象写入日志与索引
+                        // （不发布 root、不写检查点记录），再按取消收尾上报。这样 pendingObjects
+                        // 只在 actor 线程上被触碰，并发前提与正常提交路径完全一致。
+                        std::string postError;
+                        if (!SubmitPrepared(job, postError)) {
+                            std::fprintf(stderr,
+                                         "[Prefix SSD] v4 cancel: handoff for preservation failed: %s.\n",
+                                         postError.c_str());
                         }
                         job.reset();
                     }
