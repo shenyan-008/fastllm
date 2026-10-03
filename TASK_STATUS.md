@@ -36,3 +36,17 @@
 最近正式PASS：`evidence/pp2-implementation-20261001/run-20261001-204855`；第一次失败试跑仍保留在run-20261001-190732，不能混淆。
 
 最近CPU回归：`evidence/pp2-implementation-20261001/warmup-fix/cpu-tests-final.log`（11项）和runner 14项；正式库SHA与PASS摘要见 `final-acceptance-20261001.json`。
+
+## 2026-10-03 追加：长输出崩溃已修复
+
+- **现象**：请求「写一个贪吃蛇」（贪婪、max_tokens=512）解码到 `contextLen=384` 必崩 `cudaMemcpy2D / cudaErrorInvalidValue`。
+- **根因（实测）**：`Qwen4ExpModel::CommitTargetVerificationPrefix` 里对 `candidateIds`/`candidatePositionIds`
+  （由主机 `std::vector<float>` 构造）直接用 CUDA 执行器的 `Split` → 源张量无显存数据 → 二维拷贝拿到空指针。
+  触发条件为 MTP「部分接受」的提交路径（故无 MTP 的模型不受影响）。
+- **曾误判并已被实测否掉**：跨设备复制（上游 `7515b104` / vLLM DeviceGuard 惯例）、KV 扩容几何失步。
+- **修复**：切分前按需 `ToDevice(DataDevice::CUDA)`（`src/models/qwen4_exp.cpp`，提交 `8eb81f11`）。
+- **验收全过**：贪吃蛇答完 `completion_tokens=512`、短请求仍 `391`、MTP `accepted=1`×6 与 `accepted=0`×1、
+  零 CUDA 报错、启动 312,026 ms（加载提速未回退）。
+- 新增默认无副作用的诊断打印（提交 `fd60337e`）：2D 拷贝**失败时**打印现场参数与回栈；
+  `Data::Expansion` 在 `FASTLLM_2DCOPY_TRACE=1` 时打印扩容几何。建议保留。
+- 详细过程与证据：`evidence/pp2-load-speedup-20261002/ROOT-CAUSE-MTP-SPLIT-NULL-SRC.md`
