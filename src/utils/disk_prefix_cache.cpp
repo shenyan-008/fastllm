@@ -2437,6 +2437,9 @@ struct DiskPrefixV4Store::Impl {
         bool ok = false;
         std::string error;
         uint64_t sequence = 0;
+        // S2（2026-10-03 用户批准）：本笔检查点因"引用不可达"被**扣下未发布**（不是落盘成功）。
+        // 用途：让"已落盘"与"被扣下"可区分——不得再打出 `v4-durable`、seq 也不得被当有效值消费。
+        bool withheld = false;
     };
     DiskPrefixV4Store *owner = nullptr;   // 回指外壳：备菜线程要调用 store 的私有落盘实现
     std::mutex commitPipeline;                 // 串行化"受理/收尾"这一对操作
@@ -2681,7 +2684,10 @@ struct DiskPrefixV4Store::Impl {
                 }
             }
             pipelineCv.notify_all();   // 释放槽位，唤醒可能被背压挡住的受理方
-            if (!done && ok) { ok = false; firstError = localError; }
+            // S2（2026-10-03 用户批准）：被扣下未发布的检查点（`v4_publish_withheld`）**不算失败**：
+            // 原因已由 actor 如实打印（"NOT durable"）并计数 publish_refused_checkpoints，
+            // 这里不再把它记为 firstError，避免读侧收尾/关服收尾把它当异常上报。
+            if (!done && ok && localError != "v4_publish_withheld") { ok = false; firstError = localError; }
         }
         if (!ok) error = firstError.empty() ? "v4_commit_failed" : firstError;
         return ok;
@@ -2717,7 +2723,7 @@ struct DiskPrefixV4Store::Impl {
             pipelineCv.notify_all();
             // §保最新：队首是**被我们主动取消**的 ⇒ 那是一次已记账的丢点，不能让它把
             // 新的（最新的）提交顶回去；继续循环等出空槽即可。其余失败仍原样上报。
-            if (!headDone && headError != "v4_cancelled_oldest") {
+            if (!headDone && headError != "v4_cancelled_oldest" && headError != "v4_publish_withheld") {
                 error = headError.empty() ? "v4_commit_failed" : headError;
                 return false;
             }
@@ -3158,19 +3164,22 @@ struct DiskPrefixV4Store::Impl {
                                                    &sequence, localError);
             } catch (const std::exception &e) { localError = e.what(); ok = false; }
             catch (...) { localError = "v4_commit_exception"; ok = false; }
-            // 1b（2026-10-03）：发布前可达性判定拒绝了本检查点（引用了永远不可读的分片）。
-            // 这是**预期降级**，不是错误：按不变量"可见 ⇒ 必可读"扣下不发，上层自然回退到更旧的
-            // 可用父记录（不会出现"读到了却读不出"的毒记录）。若让它以 ok=false 冒泡，它会在下一次
-            // reap/读侧收尾里被 Check 抛成异常，把**无关的正常请求**打成失败——所以在这里就地按
-            // "已完成但不发布"收尾，并用 stderr + profile(publish_refused_checkpoints) 如实留痕。
+            // S2（2026-10-03 用户批准）：**被扣下的检查点不得伪装成"已落盘"**。
+            // 复核实证（t1b server.log:824/890）：旧写法在这里 ok=true 收尾，于是控制流落进下面
+            // "仅成功时打印"的分支，打出 `v4-durable … seq=0`；而验收脚本（ssd_write_acceptance.py）
+            // 只按 `v4-durable` 正则计数 ⇒ **把丢点算成落盘**。现在改为：
+            //   · 保持 ok=false，错误串换成专用 `v4_publish_withheld`；
+            //   · 结果上置 withheld 标志；durable 打印因此不会发生，seq 也不会被当有效值消费；
+            //   · 该错误串在流水线两处（EnqueuePipeline 背压出队、ReapPending 收尾）按"良性"处理，
+            //     错误原因仍如实打印，但不会以异常形式传染给无关请求。
             if (!ok && localError == "v4_publish_dangling_ref") {
                 std::fprintf(stderr,
-                             "[Prefix SSD] v4 checkpoint withheld (dangling kv ref, not published): key=%s "
+                             "[Prefix SSD] v4 checkpoint withheld (dangling kv ref, NOT durable): key=%s "
                              "refused_total=%llu.\n",
                              job->key.c_str(),
                              (unsigned long long)publishRefusedCheckpoints);
-                localError.clear();
-                ok = true;   // 扣下不发：既不发布，也不把失败传染给后续请求
+                localError = "v4_publish_withheld";
+                result->withheld = true;
             }
             // 真正的"落盘完成"时刻：仅成功时打印；不持任何锁，且早于取 result->mutex。
             if (ok) {
