@@ -299,7 +299,25 @@ def main():
                  f"出现行数={len(deg)} max={max(deg) if deg else '?'}",
                  "server.log ssd-watermark/export-profile/v4-store-cum"))
 
-    print(f"# 八条硬门槛汇总（含 S4e 追加细项 ①附/⑨/⑩/⑪）\nlogdir={args.logdir}\nrundir={args.rundir}\n")
+    # ⑫ 配额淘汰=0（修复5，2026-10-03，RCA G）：`v4 admission eviction` 会把**最老的存活检查点**
+    # 置 `roots.live=0` 并写 ERASE（历史根消失、物理字节不回收）⇒ 属"脏状态"，旧脚本完全不查。
+    evict_hits = re.findall(r"v4 admission eviction", srv_all)
+    rows.append(("⑫ 配额淘汰=0", "PASS" if len(evict_hits) == 0 else "FAIL",
+                 f"v4 admission eviction 行数={len(evict_hits)}",
+                 "server.log+server-restart.log"))
+
+    # ⑬ 停服 exit code（修复5）：旧脚本只打印不判定 ⇒ 这里把驱动日志里的 `停服 exit=N` 显式列出。
+    # 语义：native drain 正常应为 0；drain 超时（修复1 之前）会走 exit 3；被 SIGTERM 终止常见 -15。
+    # 注意：它**不是**判据（合同未把 exit code 列为门槛），只作为人工判定依据显式呈现。
+    stop_exit = ""
+    if main_log:
+        m = re.findall(r"停服 exit=(-?\d+)", read(main_log))
+        stop_exit = m[-1] if m else ""
+    rows.append(("⑬ 停服 exit code（人工判定）", stop_exit if stop_exit else "未取得",
+                 f"停服 exit={stop_exit}" if stop_exit else "驱动日志无 `停服 exit=` 行",
+                 os.path.basename(main_log) if main_log else "缺失"))
+
+    print(f"# 八条硬门槛汇总（含 S4e 追加细项 ①附/⑨/⑩/⑪ 与修复5 追加 ⑫/⑬）\nlogdir={args.logdir}\nrundir={args.rundir}\n")
     for name, verdict_, value, source in rows:
         print(f"- {name}: **{verdict_}** | {value} | 取数: {source}")
     print("\n（缺失项一律标“未取得”，不得猜测；②需人工对照当轮 λ 计算 μ≤λ/1.2）")
