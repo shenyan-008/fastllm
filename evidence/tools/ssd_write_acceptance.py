@@ -40,6 +40,27 @@ def log_text(path):
     return path.read_text(errors='replace') if path.exists() else ''
 
 
+# S4a（2026-10-03 统一口径）：**默认严格** —— 任何 reason 的 `write_skipped` 都算失败。
+# 历史白名单只在显式调试开关下豁免（不是验收档）：环境变量 `SSD_ALLOW_BENIGN_SKIP=1`
+# （ssd_output_ab.py 另有等价的 `--allow-benign-skip`）。
+# 对齐 测试/ssd_random_seg_acceptance.py 判据②（skip==0）与 ONE-RUN-CONTRACT 判据①（零丢点）。
+SKIP_BENIGN = ('checkpoint_queue_limit', 'host_budget', 'gpu_pin_budget', 'queue_limit')
+ALLOW_BENIGN_SKIP = os.environ.get('SSD_ALLOW_BENIGN_SKIP', '0') == '1'
+
+
+def skip_mode_label():
+    return '宽容(allow-benign-skip, 仅调试)' if ALLOW_BENIGN_SKIP else '严格(strict, 默认)'
+
+
+def skip_failures(skipped, allow_benign=None):
+    """返回"计入失败"的 write_skipped 列表：严格档=全部；宽容档=白名单之外。"""
+    if allow_benign is None:
+        allow_benign = ALLOW_BENIGN_SKIP
+    if allow_benign:
+        return [s for s in skipped if not any(b in s for b in SKIP_BENIGN)]
+    return list(skipped)
+
+
 def inspect_log(text):
     enqueued = re.findall(r'enqueue: tokens=(\d+) checkpoint=yes', text)
     commits = re.findall(r'\[Prefix SSD\] (?:committed|commit-submitted): tokens=(\d+) key=([a-f0-9]+)', text)
@@ -50,6 +71,9 @@ def inspect_log(text):
         'lengths': [int(n) for n, _ in commits],
         'keys': [key for _, key in commits],
         'write_skipped': skipped,
+        'write_failed': len(skip_failures(skipped)),
+        'write_skipped_benign': len(skipped) - len(skip_failures(skipped)),
+        'skip_mode': skip_mode_label(),
         'capture_skipped': re.findall(r'capture skipped: ([^\n]+)', text),
         'already_present': text.count('[Prefix SSD] already_present:'),
     }
@@ -379,9 +403,7 @@ def run_concurrent_round(logfile, rd, requests, args, summaries, round_id, serve
     drain_deadline = time.monotonic() + 600
     while True:
         totals = inspect_log(log_text(logfile))
-        failures = sum('reason=checkpoint_queue_limit' not in s and
-            'reason=host_budget' not in s and 'reason=gpu_pin_budget' not in s and
-            'reason=queue_limit' not in s for s in totals['write_skipped'])
+        failures = len(skip_failures(totals['write_skipped']))   # S4a：默认严格，所有跳过都计入
         if totals['enqueued'] == totals['committed'] + totals['already_present'] + failures:
             break
         if server.poll() is not None or time.monotonic() > drain_deadline:
@@ -921,6 +943,9 @@ def main():
         help='开启最终 250K 一次性验收（强制 sizes=250000、storage-version 4、rounds 1、单请求；'
              '要求 baseline-manifest 记录 prerequisites_all_pass=true）')
     args = ap.parse_args()
+    print(f'[口径] write_skipped 判定档位={skip_mode_label()}'
+          f'（严格=任何 reason 的 write_skipped 都算失败；宽容仅调试由 SSD_ALLOW_BENIGN_SKIP=1 开启）',
+          flush=True)
     if not re.fullmatch(r'[a-z0-9_-]+', args.tag):
         raise ValueError('tag 只允许小写字母、数字、下划线与横线')
     if args.final_250k:
@@ -1137,9 +1162,7 @@ def main():
                 drain_deadline = time.monotonic() + 120
                 while not args.kill9_check:   # 强杀演练：不等排空，尽快杀
                     totals = inspect_log(log_text(logfile))
-                    failures = sum('reason=checkpoint_queue_limit' not in s and
-                        'reason=host_budget' not in s and 'reason=gpu_pin_budget' not in s and
-                        'reason=queue_limit' not in s for s in totals['write_skipped'])
+                    failures = len(skip_failures(totals['write_skipped']))   # S4a：默认严格
                     if totals['enqueued'] == totals['committed'] + totals['already_present'] + failures:
                         break
                     if server.poll() is not None or time.monotonic() > drain_deadline:

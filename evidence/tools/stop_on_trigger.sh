@@ -2,7 +2,7 @@
 # 实机跑看门狗（2026-10-02 用户死命令落地；同日按 r12 实测教训新增第三触发）：
 #   停机条件取"三者之一"，哪个先到都在**那一刻**停机，绝不允许继续占着 GPU 跑完剩余阶段：
 #     ① 拿到关键数据：驱动日志出现 `compare rc=`（本轮全部判据已落盘）
-#     ② 已注定失败：server.log 出现任何 `write_skipped`（判据①零丢点已不可能达标）
+#     ② 已注定失败：server.log 出现任何 `write_skipped`（判据①零丢点（ONE-RUN-CONTRACT §1）已不可能达标）
 #     ③ 零进展挂起（stall，r12 新增）：模型已就绪后，server.log 连续 N 秒零增长 + 进程仍存活 + GPU5-9 空闲
 #        （r12 形态：server.log 30s 零增长、服务端 376% CPU 空转、GPU 利用率 0%、write_skipped=0
 #         ⇒ ①② 都不响，看门狗没触发，白烧电。故补此触发。）
@@ -220,12 +220,12 @@ while true; do
     exit 0
   fi
 
-  # ② 注定失败：任何 write_skipped ⇒ 判据①零丢点不可能达标
+  # ② 注定失败：任何 write_skipped ⇒ 判据①零丢点（ONE-RUN-CONTRACT §1）不可能达标
   server_logs=$(find "$RUN_DIR" -name server.log 2>/dev/null)
   for f in $server_logs; do
     if [ -f "$f" ] && grep -q "write_skipped" "$f" 2>/dev/null; then
       proof=$(grep -m1 "write_skipped" "$f" | cut -c1-200)
-      stop_tree "已注定失败：出现 write_skipped（判据①不可能达标）" "$proof"
+      stop_tree "已注定失败：出现 write_skipped（判据①零丢点（ONE-RUN-CONTRACT §1）不可能达标）" "$proof"
       exit 0
     fi
   done

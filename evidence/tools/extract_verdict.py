@@ -12,6 +12,7 @@
 """
 import argparse
 import glob
+import json
 import os
 import re
 import subprocess
@@ -158,19 +159,42 @@ def main():
                  (verdict.group(1) if verdict else "无 compare 结果"), "output-ab-compare.log"))
 
     # ⑤ 恢复字节一致（探针）
+    # 注意（2026-10-03 复核）：`run_one_session.sh` 的"唯一一次"驱动**不跑** routeb_probe，
+    # 因此本项在这条链路上必然取不到值 —— 如实标"未取得/需单独补跑"，绝不伪造成通过。
     probe_text = read(probe) if probe else ""
     ok5 = "PROBE PASS" in probe_text and "kv_byte_identical=1" in probe_text
-    rows.append(("⑤ 按链恢复逐字节一致", "PASS" if ok5 else ("FAIL" if probe_text else "未取得"),
-                 "PROBE PASS + kv_byte_identical=1" if ok5 else (probe_text.strip().splitlines()[-1] if probe_text else "无探针日志"),
-                 os.path.basename(probe) or "缺失"))
+    if ok5:
+        rows.append(("⑤ 按链恢复逐字节一致", "PASS", "PROBE PASS + kv_byte_identical=1",
+                     os.path.basename(probe)))
+    elif probe_text:
+        rows.append(("⑤ 按链恢复逐字节一致", "FAIL", probe_text.strip().splitlines()[-1],
+                     os.path.basename(probe)))
+    else:
+        rows.append(("⑤ 按链恢复逐字节一致", "未取得（需单独补跑 routeb_probe）",
+                     "本轮 run-dir 与 logdir 均无 routeb-probe.log；run_one_session.sh 不跑该探针",
+                     "缺失"))
 
-    # ⑥ 独立审计
+    # ⑥ 独立审计（2026-10-03 修：审计脚本从不打印 AUDIT_RC=，实际输出是
+    #     `[v4-audit] OK|FAIL <dir> {...}` 与结尾 `[v4-audit] N/M 个目录通过`）。
     audit_text = read(audit) if audit else ""
-    rc = re.search(r"AUDIT_RC=(\d+)", audit_text)
-    rows.append(("⑥ 独立审计", "PASS" if rc and rc.group(1) == "0" else
-                 ("FAIL" if rc else "未取得"),
-                 f"AUDIT_RC={rc.group(1) if rc else '?'} {stale_note}".strip(),
-                 os.path.basename(audit) or "缺失"))
+    audit_rc = re.search(r"AUDIT_RC=(\d+)", audit_text)                 # 旧格式兼容
+    audit_passed = re.search(r"\[v4-audit\]\s+(\d+)/(\d+)\s+个目录通过", audit_text)
+    audit_status = re.findall(r"\[v4-audit\]\s+(OK|FAIL)\s", audit_text)
+    if audit_passed:
+        good, total = (int(x) for x in audit_passed.groups())
+        rows.append(("⑥ 独立审计", "PASS" if good == total else "FAIL",
+                     f"{good}/{total} 个目录通过；状态={audit_status or '无'} {stale_note}".strip(),
+                     os.path.basename(audit)))
+    elif audit_rc:
+        rows.append(("⑥ 独立审计", "PASS" if audit_rc.group(1) == "0" else "FAIL",
+                     f"AUDIT_RC={audit_rc.group(1)} {stale_note}".strip(),
+                     os.path.basename(audit)))
+    elif audit_status:
+        rows.append(("⑥ 独立审计", "PASS" if all(s == "OK" for s in audit_status) else "FAIL",
+                     f"状态={audit_status} {stale_note}".strip(), os.path.basename(audit)))
+    else:
+        rows.append(("⑥ 独立审计", "未取得", f"无 [v4-audit] 输出 {stale_note}".strip(),
+                     os.path.basename(audit) or "缺失"))
 
     # ⑦ SELFCHECK
     self_lines = re.findall(r"SELFCHECK: checkpoints=\d+ checked=\d+ restorable=(\d+) unrestorable=(\d+)", srv)
@@ -181,16 +205,80 @@ def main():
     else:
         rows.append(("⑦ SELFCHECK", "未取得", "无 SELFCHECK 行（需 FASTLLM_PREFIX_CACHE_SELFCHECK=1）", "server.log"))
 
-    # ⑧ 资源清零（只读核对当下状态）
+    # ⑧ 资源清零（只读核对当下状态；2026-10-03 修：原 `if False else None` 是死代码，恒"见值"）
     ftllm = sh("pgrep -x ftllm | tr '\\n' ' '")
     port = sh("ss -ltn 2>/dev/null | grep -c ':8081' || true")
     gpu = sh("nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits -i 5,6,7,8,9 | tr '\\n' ' '")
-    clean = (ftllm.strip() == "") and (port.strip() in ("0", "")) and all(
-        int(x.split(",")[1]) == 0 for x in gpu.replace(" ", "").split("|") if "," in x) if False else None
-    rows.append(("⑧ 资源清零", "见值",
-                 f"ftllm=[{ftllm}] 8081监听={port} GPU5-9=[{gpu}]", "ps/ss/nvidia-smi（只读）"))
+    gpu_pairs = [(int(i), int(m)) for i, m in re.findall(r"(\d+)\s*,\s*(\d+)", gpu)]
+    ftllm_ok = ftllm.strip() == ""
+    port_ok = port.strip() in ("0", "")
+    gpu_ok = bool(gpu_pairs) and all(m == 0 for _, m in gpu_pairs)
+    detail8 = (f"ftllm=[{ftllm or '无'}]（{'OK' if ftllm_ok else 'FAIL'}） "
+               f"8081监听={port or '?'}（{'OK' if port_ok else 'FAIL'}） "
+               f"GPU5-9=[{gpu or '?'}]（{'OK' if gpu_ok else 'FAIL/未取得'}）")
+    if not gpu_pairs:
+        rows.append(("⑧ 资源清零", "未取得",
+                     detail8 + "；nvidia-smi 无有效 (index,memory.used) 输出，无法核验显存",
+                     "ps/ss/nvidia-smi（只读）"))
+    else:
+        rows.append(("⑧ 资源清零", "PASS" if (ftllm_ok and port_ok and gpu_ok) else "FAIL",
+                     detail8, "ps/ss/nvidia-smi（只读）"))
 
-    print(f"# 八条硬门槛汇总\nlogdir={args.logdir}\nrundir={args.rundir}\n")
+    # ①附 检查点账目（S4e-4，2026-10-03 追加）：expected（模型侧）== durable（v4-durable 成功行）。
+    # 口径：`v4-store-cum` 行里的 durable_checkpoints 是**滞后快照**（最后一笔提交前打印），
+    # 不能直接拿来比 expected；权威 durable 取 `v4-durable` 成功行计数。
+    exp_all = [int(x) for x in re.findall(r"expected_checkpoints=(\d+)", srv)]
+    durable_lines = len(re.findall(r"v4-durable: key=", srv))
+    snap = re.findall(r"durable_checkpoints=(\d+)", srv)
+    if exp_all:
+        ok_acct = max(exp_all) == durable_lines
+        rows.append(("①附 检查点账目 expected==durable",
+                     "PASS" if ok_acct else "FAIL",
+                     f"expected={max(exp_all)} durable(v4-durable 行)={durable_lines} "
+                     f"store快照durable={snap[-1] if snap else '?'}",
+                     "server.log expected_checkpoints / v4-durable"))
+    else:
+        rows.append(("①附 检查点账目 expected==durable", "未取得",
+                     "无 expected_checkpoints 行", "server.log"))
+
+    # ⑨ 发布后引用不可读（S4e-5，2026-10-03 追加）：服务端标志位 + 审计引用核对。
+    self_unread = (len(re.findall(r"v4 object unreadable", srv))
+                   + len(re.findall(r"v4 publish refused", srv))
+                   + len(re.findall(r"v4 checkpoint withheld", srv)))
+    audit_unread = None
+    for line in audit_text.splitlines():
+        if "[v4-audit]" in line and "{" in line and line.rstrip().endswith("}"):
+            try:
+                stats = json.loads(line[line.index("{"):line.rindex("}") + 1])
+                audit_unread = stats.get("published_refs_unreadable")
+                if audit_unread is None:
+                    audit_unread = (stats.get("manifest_coverage") or {}).get("missing_refs")
+            except Exception:                                       # noqa: BLE001
+                pass
+    total_unread = self_unread + (audit_unread or 0)
+    rows.append(("⑨ 发布后引用不可读=0", "PASS" if total_unread == 0 else "FAIL",
+                 f"object_unreadable/publish_refused/withheld={self_unread} "
+                 f"audit_unreadable_refs={audit_unread if audit_unread is not None else '未取得'}",
+                 "server.log 标志位 + audit.log published_refs_unreadable"))
+
+    # ⑩ drain 未超时（2026-10-03 新增，S4e）：`drain timeout` / `drain timed out` 出现次数必须为 0。
+    # 实据：t1e-accounting-a1 / s1-verify-a1 的 server.log 都有 drain timeout + "exit code 3"，
+    # 而旧判据一条都不覆盖 ⇒ 驱动仍判 all_pass=True。
+    drain_hits = (len(re.findall(r"\[Prefix SSD\] drain timeout", srv))
+                  + len(re.findall(r"drain timed out", srv)))
+    rows.append(("⑩ drain 未超时（次数=0）", "PASS" if drain_hits == 0 else "FAIL",
+                 f"drain timeout/timed out 出现 {drain_hits} 次"
+                 + ("；本轮 server.log 无 drain timeout" if drain_hits == 0
+                    else "（drain 超时 ⇒ 服务端以 exit 3 退出）"),
+                 "server.log drain timeout / drain timed out"))
+
+    # ⑪ degraded=0（2026-10-03 新增，S4e）：所有 `degraded=` 行的最大值必须为 0。
+    deg = [int(x) for x in re.findall(r"degraded=(\d+)", srv)]
+    rows.append(("⑪ degraded=0", "PASS" if deg and max(deg) == 0 else ("未取得" if not deg else "FAIL"),
+                 f"出现行数={len(deg)} max={max(deg) if deg else '?'}",
+                 "server.log ssd-watermark/export-profile/v4-store-cum"))
+
+    print(f"# 八条硬门槛汇总（含 S4e 追加细项 ①附/⑨/⑩/⑪）\nlogdir={args.logdir}\nrundir={args.rundir}\n")
     for name, verdict_, value, source in rows:
         print(f"- {name}: **{verdict_}** | {value} | 取数: {source}")
     print("\n（缺失项一律标“未取得”，不得猜测；②需人工对照当轮 λ 计算 μ≤λ/1.2）")

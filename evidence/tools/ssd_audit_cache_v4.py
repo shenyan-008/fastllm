@@ -145,6 +145,9 @@ class Audit:
         self.manifest_refs = 0
         self.manifest_entries = 0
         self.manifest_missing = 0
+        # S4e-5（2026-10-03）：发布后引用不可读 = 被引用对象读不到（缺失/长度不符）的引用条数。
+        # 与 manifest_missing（引用未登记进 root 清单）合起来即"发布后引用不可读"总数。
+        self.unreadable_refs = 0
         # 2026-09-30 收口新增：孤儿描述符与 catalog↔journal 一致性
         self.orphan_descriptors = 0
         self.legacy_descriptors = 0
@@ -240,8 +243,10 @@ class Audit:
     def check_refs_exist(self, refs, what, tag):
         for ref in sorted(refs):
             if ref not in self.objects:
+                self.unreadable_refs += 1
                 self.fail('%s 引用的对象缺失 key=%s hash=%s' % (what, tag, ref[:16]))
             elif len(self.objects[ref]) != int(refs[ref]):
+                self.unreadable_refs += 1
                 self.fail('%s 引用的对象长度不符 key=%s hash=%s 期望=%d 实际=%d'
                           % (what, tag, ref[:16], int(refs[ref]), len(self.objects[ref])))
 
@@ -363,6 +368,7 @@ class Audit:
             take_chunks(meta.get(fieldname))
         for ref in refs:
             if ref not in self.objects:
+                self.unreadable_refs += 1
                 self.fail('描述引用的对象缺失 key=%s hash=%s' % (key[:16], ref[:16]))
         state_hash = meta.get('state')
         state_body = self.objects.get(state_hash) if isinstance(state_hash, str) else None
@@ -858,6 +864,7 @@ class Audit:
                                             'refs': self.manifest_refs,
                                             'manifest_entries': self.manifest_entries,
                                             'missing_refs': self.manifest_missing},
+                      'published_refs_unreadable': self.unreadable_refs + self.manifest_missing,
                       'orphan_descriptors': self.orphan_descriptors,
                       'orphan_leaked': self.orphan_leaked,
                       'legacy_descriptors': self.legacy_descriptors,
