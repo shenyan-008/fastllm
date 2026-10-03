@@ -2065,19 +2065,17 @@ static void cancelOldestPendingFreesBudget(const fs::path &root) {
         const uint64_t after = store->InFlightBytes();
         CHECK(after == before - freed);
 
-        // ③ 被取消那一笔的等待方必须被唤醒并拿到 v4_cancelled_oldest（不许挂死、不许静默）。
-        //    公开读侧路径只有 ReapCheckpoint（读侧收尾 = 按受理顺序排空 FIFO 并上报第一个错误）。
+        // ③ 1d（2026-10-03）契约变更：取消**不再丢弃作业**，只归还额度 ⇒ 等待方必须被**正常唤醒**
+        //    且拿到成功（该检查点随后照常发布），不许再报 v4_cancelled_oldest、更不许挂死。
+        //    背景：T1c 实证"取消=丢检查点"会在块链上挖洞 ⇒ parent-adopt failed reason=
+        //    v4_block_parent_missing ⇒ write_skipped。业界（vLLM/SGLang/LMCache）也不淘汰在写的块。
         error.clear();
         const bool drained = store->ReapCheckpoint(nullptr, error);
-        CHECK(!drained);
-        CHECK(error == "v4_cancelled_oldest");
+        CHECK(drained);
+        CHECK(error.empty());
 
-        // ④ 契约断言（**不假设"被取消的必然是 keys[0]"**）：FIFO 深度上限是 2，第 3 笔提交会被
-        //    背压挡住、等队首完成——所以最老那笔在调用取消之前**已经持久化**，取消命中的是 FIFO
-        //    里最老的**尚未投盘**那一笔。这里断言真正要保证的不变量：
-        //      · **最新那笔必须被持久化**（"保最新"的核心）；
-        //      · 恰好一笔被取消且**绝不可读**（取消只归还额度，不等于落盘成功）；
-        //      · LiveCheckpoints 与实际可读条数一致（账目自洽）。
+        // ④ 契约断言（**不假设"被取消的必然是 keys[0]"**）：取消只归还额度、作业照常落盘 ⇒
+        //    三笔都必须可读（链条不断），且 LiveCheckpoints 与实际可读条数一致（账目自洽）。
         {
             std::string identityOut;
             std::vector<std::string> loaded;
@@ -2092,7 +2090,7 @@ static void cancelOldestPendingFreesBudget(const fs::path &root) {
                 error.clear();
                 if (store->Load(keys[i], outIdentity, bytes, error)) ++readable; else ++missing;
             }
-            CHECK(missing == 1);
+            CHECK(missing == 0);   // 1d：取消不再制造"不可读的已记账检查点"
             CHECK(readable == static_cast<int>(store->LiveCheckpoints()));
         }
 

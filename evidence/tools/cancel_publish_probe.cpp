@@ -55,7 +55,7 @@ namespace {
 constexpr int kBlockTokens = 256;      // v4 块网格（SplitBlocks 的硬约束）
 constexpr int kTokensPerBundle = 128;  // ≤ 块网格，且 256 % 128 == 0（不跨块）
 constexpr size_t kBundlePayload = 1u << 20;      // 1 MiB/bundle（小用例）
-constexpr size_t kBigBundlePayload = 2u << 20;   // 2 MiB/bundle（取消用例，共 32 MiB）
+constexpr size_t kBigBundlePayload = 8u << 20;   // 8 MiB/bundle（取消用例，共 128 MiB，贴近真机 200MB 级作业）
 constexpr int kBigBundles = 16;                  // 16 × 128 = 2048 token
 
 // ── catalog 只读查询（读路径的权威投影）─────────────────────────────────────────
@@ -167,7 +167,11 @@ Json::array StoreBundles(DiskPrefixCache::WriteSession &writer, int bundles, siz
                          char fill, int *outTokens) {
     Json::array kv;
     for (int i = 0; i < bundles; ++i) {
-        const std::string payload(bytesPerBundle, fill);
+        // 每个 bundle 的载荷必须**唯一**：否则同一作业内的分片内容相同 ⇒ 内容寻址去重成一个对象，
+        // 断言"丢了多少分片"就变得没有意义（首版探针踩过：16 个 bundle 只对应 1 个对象）。
+        std::string payload(bytesPerBundle, fill);
+        const std::string tagText = std::to_string(i) + "/" + std::to_string(int(fill));
+        payload.replace(0, std::min(tagText.size(), payload.size()), tagText);
         auto chunks = writer.StoreBytes(payload.size(), [&](size_t off, char *out, size_t n) {
             std::memcpy(out, payload.data() + off, n);
         });
@@ -289,66 +293,88 @@ int main(int argc, char **argv) {
         PROBE_CHECK(InvariantHolds(verdict));
     }
 
-    // ── [B] 真实丢弃路径：累计 state.kv + 取消最旧作业 ──────────────────────────
+    // ── [B] 真实丢弃路径：取消"排队中的作业" + 背压出队 + 累计 state.kv ──────────
+    // 目标（2026-10-03 t1b 实证）：取消会把"尚未开工"的作业直接标成 finished；若出队路径
+    // （EnqueuePipeline 的背压出队 / ReapPending 的收尾出队）**不做"交 actor 保字节"就 pop**，
+    // 该作业 staged 里的分片字节就永久丢失。本用例先让 actor 忙于提交一个大作业，从而保证取消
+    // 命中"排队中的作业"，再触发背压出队，最后断言：
+    //   **被取消作业引用的分片必须已经写入（objects 表可查）**，且每个检查点必须满足"可见 ⇒ 可读"。
     {
+        const std::string key0 = DiskPrefixCache::Digest("probe-key-cancel-0");
         const std::string key1 = DiskPrefixCache::Digest("probe-key-cancel-1");
         const std::string key2 = DiskPrefixCache::Digest("probe-key-cancel-2");
-        Json::array kv1, kv2;
+        Json::array kv0, kv1, kv2;
         bool cancelCalled = false, cancelHit = false;
-        LoadOutcome load1, load2;
         {
             DiskPrefixCache cache(base.string(), identity, quota, family,
                                   DiskPrefixCache::DefaultContainerBytes, 4, true);
-            // C1：32 MiB 作业，提交后立刻取消最旧在途作业。
+            // ① 大作业占住 actor（使取消命中的是"排队中"的作业，而不是提交中的）。
             {
                 auto writer = cache.BeginWrite((32u << 20) + (4u << 20));
                 int tokens = 0;
-                kv1 = StoreBundles(writer, kBigBundles, kBigBundlePayload, 'B', &tokens);
+                kv0 = StoreBundles(writer, kBigBundles, kBigBundlePayload, '0', &tokens);
+                PROBE_CHECK(writer.Commit(key0, MakeState(family, tokens, "probe-prefix-cancel-0", kv0), true));
+            }
+            // ② 第二个大作业（多半仍在排队）⇒ 立刻取消它。
+            {
+                auto writer = cache.BeginWrite((32u << 20) + (4u << 20));
+                int tokens = 0;
+                kv1 = StoreBundles(writer, kBigBundles, kBigBundlePayload, '1', &tokens);
                 PROBE_CHECK(writer.Commit(key1, MakeState(family, tokens, "probe-prefix-cancel-1", kv1), true));
             }
-            load1 = LoadCheckpoint(cache, key1, identity);
             uint64_t freed = 0;
             std::string cancelError;
             cancelCalled = true;
             cancelHit = cache.CancelOldestPending(&freed, cancelError);
             std::printf("[B] CancelOldestPending hit=%d freed=%llu error=%s\n", int(cancelHit),
                         (unsigned long long)freed, cancelError.c_str());
-            // C2：kv 累计 C1 的分片（模型侧 state.kv 正是这种累计形态）+ 一个新分片。
+            // ③ 再提交一个作业 ⇒ 触发 EnqueuePipeline 的**背压出队**（FIFO 深度 2）：
+            //    被取消且未开工的作业很可能就在这里被 pop 掉。
             {
-                auto writer = cache.BeginWrite((4u << 20) + (1u << 20));
-                const std::string payload(kBundlePayload, 'D');
-                auto chunks = writer.StoreBytes(payload.size(), [&](size_t off, char *out, size_t n) {
-                    std::memcpy(out, payload.data() + off, n);
-                });
-                kv2 = kv1;
-                kv2.push_back(MakeBundleFromChunks(chunks, payload.size(),
-                                                   kBigBundles * kTokensPerBundle, kTokensPerBundle));
-                PROBE_CHECK(writer.Commit(
-                    key2, MakeState(family, (kBigBundles + 1) * kTokensPerBundle, "probe-prefix-cancel-2", kv2),
-                    true));
+                auto writer = cache.BeginWrite((32u << 20) + (4u << 20));
+                int tokens = 0;
+                kv2 = StoreBundles(writer, kBigBundles, kBigBundlePayload, '2', &tokens);
+                PROBE_CHECK(writer.Commit(key2, MakeState(family, tokens, "probe-prefix-cancel-2", kv2), true));
             }
-            load2 = LoadCheckpoint(cache, key2, identity);
-            DrainInflight(cache, 120000);
+            // ④ 累计 state.kv 语义：把一个请求里"前面的分片"继续引用（模型侧正是这种累计形态）。
+            kv2.push_back(kv1.empty() ? Json() : kv1[0]);
+            DrainInflight(cache, 180000);
             const Json profile = cache.StorageProfile(true);
             std::printf("[B] 计数: cancelled_jobs=%d cancelled_preserved_bytes=%lld "
-                        "publish_dangling_refs=%d\n",
+                        "publish_dangling_refs=%d publish_refused_checkpoints=%d\n",
                         profile["cancelled_jobs"].int_value(),
                         (long long)profile["cancelled_preserved_bytes"].number_value(),
-                        profile["publish_dangling_refs"].int_value());
+                        profile["publish_dangling_refs"].int_value(),
+                        profile["publish_refused_checkpoints"].int_value());
         }
-        // C1 若被取消 ⇒ 允许不可见；C2 必须满足不变量。
-        const Verdict v1 = InspectCheckpoint(dbPath, identity, key1, CollectKvChunkHashes(kv1));
-        std::printf("[B] C1: published=%d chunks=%zu missing=%zu load=%d load_error=%s ⇒ %s\n",
-                    int(v1.published), v1.chunks, v1.missing, int(load1.loaded),
-                    load1.error.c_str(), InvariantHolds(v1) ? "PASS" : "FAIL");
-        PROBE_CHECK(InvariantHolds(v1));
         if (!cancelCalled) std::printf("[B] SKIP：未调用取消\n");
         else if (!cancelHit) std::printf("[B] SKIP：取消未命中（无牺牲者）⇒ 本用例不判定\n");
+        // ⑤ 关键断言：三个作业引用的分片**全部**必须已写入（取消 ≠ 丢字节）。
+        size_t missingAny = 0, totalAny = 0;
+        for (const Json::array *kv : {&kv0, &kv1, &kv2}) {
+            for (const auto &hash : CollectKvChunkHashes(*kv)) {
+                ++totalAny;
+                if (!ObjectPresent(dbPath, hash)) ++missingAny;
+            }
+        }
+        std::printf("[B] 保字节断言: 引用分片=%zu 其中未写入=%zu ⇒ %s\n", totalAny, missingAny,
+                    missingAny == 0 ? "PASS(取消未丢字节)" : "FAIL(被取消作业的分片永久丢失)");
+        PROBE_CHECK(missingAny == 0);
+        const Verdict v0 = InspectCheckpoint(dbPath, identity, key0, CollectKvChunkHashes(kv0));
+        const Verdict v1 = InspectCheckpoint(dbPath, identity, key1, CollectKvChunkHashes(kv1));
         const Verdict v2 = InspectCheckpoint(dbPath, identity, key2, CollectKvChunkHashes(kv2));
-        std::printf("[B] C2: published=%d chunks=%zu missing=%zu load=%d load_error=%s ⇒ %s\n",
-                    int(v2.published), v2.chunks, v2.missing, int(load2.loaded),
-                    load2.error.c_str(), InvariantHolds(v2) ? "PASS" : "FAIL(可见但不可读)");
-        PROBE_CHECK(InvariantHolds(v2));
+        std::printf("[B] 可见性: key0 published=%d missing=%zu / key1 published=%d missing=%zu / "
+                    "key2 published=%d missing=%zu\n",
+                    int(v0.published), v0.missing, int(v1.published), v1.missing,
+                    int(v2.published), v2.missing);
+        PROBE_CHECK(InvariantHolds(v0) && InvariantHolds(v1) && InvariantHolds(v2));
+        // 1d（2026-10-03）：**取消只做额度会计、不再丢弃作业** ⇒ 被"取消"的检查点必须照样发布，
+        // 否则块链会被挖洞（T1c 实证：parent-adopt failed reason=v4_block_parent_missing ⇒ write_skipped）。
+        if (cancelHit) {
+            std::printf("[B] 取消后仍发布断言: key1 published=%d ⇒ %s\n", int(v1.published),
+                        v1.published ? "PASS(链条不断)" : "FAIL(取消把检查点丢了=挖洞)");
+            PROBE_CHECK(v1.published);
+        }
     }
 
     std::printf("PROBE 结果: failures=%d ⇒ %s\n", g_failures,

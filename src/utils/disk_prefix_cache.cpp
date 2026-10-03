@@ -2413,6 +2413,9 @@ struct DiskPrefixV4Store::Impl {
     // 语义：该检查点引用了永远不可读的分片 ⇒ 按"可见 ⇒ 必可读"不变量**扣下不发**（不是错误，
     // 是降级：上层会回退到更旧的可用父记录）。publishDanglingRefs 仍记录被点名引用的条数。
     uint64_t publishRefusedCheckpoints = 0;
+    // 1c（2026-10-03）：出队前保字节的可观测性。preservedOnDrop = 被出队前抢救下来的作业数；
+    // unpreservedDrops = **仍持有字节却没抢救成功就丢**的作业数（正常必须恒为 0，>0 即真凶点名）。
+    uint64_t preservedOnDrop = 0, unpreservedDrops = 0;
     uint64_t rebuildValid = 0, rebuildTail = 0, rebuildCorrupt = 0, rebuildExcluded = 0;
     // ---- catalog actor（方案 §11.1：每 canonical root 单写者）----
     // 所有会改控制日志/catalog 的操作都在**同一个线程**上执行：sequence 分配、
@@ -2466,6 +2469,8 @@ struct DiskPrefixV4Store::Impl {
         std::atomic<bool> cancelled{false};
         bool bytesReleased = false;
         bool committing = false;
+        // 1c（2026-10-03）：出队前"保字节"只允许投递一次（actor 认领时会清空 staged/objects）。
+        bool preserveSubmitted = false;
     };
     std::deque<std::shared_ptr<PrepJob>> pipeline;   // 受理顺序，唯一的 FIFO
     std::mutex pipelineMutex;
@@ -2599,6 +2604,35 @@ struct DiskPrefixV4Store::Impl {
     // heldBytes 会一直计入主机预算判据（stateBytes + queuedStateBytes + storeInflight > HostLimit）。
     // 实测它没造成拒写（0.5 GB / 8 GiB，占比 6~7%），属"账目不及时"的可改进缺口。
     // 语义：只看队首；用 try_to_lock 拿 result 锁，拿不到立刻返回（**绝不等待**，不抵消异步收益）。
+    // 1c（2026-10-03）：**出队前保字节**的统一入口（必须持 pipelineMutex 调用，与
+    // SubmitPrepared/PruneFinishedHead 同口径）。语义：任何"仍持有 staged/objects 字节"的作业，
+    // 在被移出 FIFO 之前都必须把字节交给 actor（actor 认领时写入日志与索引、不发布 root）。
+    // 真机 t1b 实证：取消后仍有 64 个分片永久丢失 ⇒ 说明确实存在"未保字节就出队"的路径；
+    // 本函数把这条守卫收敛到唯一入口，并在抢救失败时**点名 + 计数**（unpreservedDrops）。
+    bool PreserveBeforeDropLocked(const std::shared_ptr<PrepJob> &job, const char *where) {
+        if (!job) return true;
+        if (job->staged.empty() && job->objects.empty()) return true;   // 不持字节
+        if (job->preserveSubmitted) return true;                       // 已交过 actor，不重复投递
+        const size_t staged = job->staged.size(), objects = job->objects.size();
+        std::string preserveError;
+        if (!SubmitPrepared(job, preserveError)) {
+            ++unpreservedDrops;
+            std::fprintf(stderr,
+                         "[Prefix SSD] v4 PRESERVE-FAILED (%s): handoff error=%s key=%s staged=%zu "
+                         "objects=%zu unpreserved_drops=%llu.\n",
+                         where, preserveError.c_str(), job->key.c_str(), staged, objects,
+                         (unsigned long long)unpreservedDrops);
+            return false;
+        }
+        job->preserveSubmitted = true;
+        ++preservedOnDrop;
+        std::fprintf(stderr,
+                     "[Prefix SSD] v4 preserve-before-drop (%s): staged=%zu objects=%zu key=%s "
+                     "preserved_on_drop=%llu.\n",
+                     where, staged, objects, job->key.c_str(),
+                     (unsigned long long)preservedOnDrop);
+        return true;
+    }
     void PruneFinishedHead() {
         bool popped = false;
         {
@@ -2611,19 +2645,8 @@ struct DiskPrefixV4Store::Impl {
                 pipelineHeldBytes -= head->heldBytes;
                 head->bytesReleased = true;
             }
-            // 3-c（2026-10-03，真机 r19-a1 实证补漏）：取消路径会把"尚未开工"的作业结果直接标成
-            // finished，于是它**可能在 PrepLoop 取到之前就被这里出队**，导致 3-b 的"交 actor 保字节"
-            // 也来不及执行 ⇒ 字节仍然丢失、root 引用悬空对象（四轮同点丢点根因）。
-            // 故出队前：若该作业已被取消且仍持有暂存/已装配字节，先把它交给 actor 去保字节
-            // （actor 认领时写入日志与索引、不发布 root），再出队。
-            if (head->cancelled.load() && (!head->staged.empty() || !head->objects.empty())) {
-                std::string preservePostError;
-                if (!SubmitPrepared(head, preservePostError)) {
-                    std::fprintf(stderr,
-                                 "[Prefix SSD] v4 cancel: prune handoff for preservation failed: %s.\n",
-                                 preservePostError.c_str());
-                }
-            }
+            // 3-c（2026-10-03，真机 r19-a1 实证补漏）+ 1c：出队前一律先保字节（收敛到统一入口）。
+            PreserveBeforeDropLocked(head, "prune-finished-head");
             pipeline.pop_front();
             popped = true;
         }
@@ -2652,6 +2675,8 @@ struct DiskPrefixV4Store::Impl {
                         pipelineHeldBytes -= head->heldBytes;
                         head->bytesReleased = true;
                     }
+                    // 1c（2026-10-03）：收尾出队同样必须先保字节（t1b 实证存在未保字节就出队的路径）。
+                    PreserveBeforeDropLocked(head, "reap-pending");
                     pipeline.pop_front();
                 }
             }
@@ -2683,6 +2708,10 @@ struct DiskPrefixV4Store::Impl {
                     pipelineHeldBytes -= head->heldBytes;   // P3-B：背压出队也扣减
                     head->bytesReleased = true;             // §保最新：与取消路径共用同一守卫
                 }
+                // 1c（2026-10-03）：**背压出队**也必须先保字节。真机 t1b 实证：取消把"尚未开工"的
+                // 作业标成 finished 后，模型线程的下一次受理会在这里把它 pop 掉；旧代码不保字节
+                // ⇒ 该作业的 KV 分片永久丢失、后续检查点引用不到（64 个分片 0/64 命中）。
+                PreserveBeforeDropLocked(head, "enqueue-backpressure");
                 pipeline.pop_front();
             }
             pipelineCv.notify_all();
@@ -2758,28 +2787,30 @@ struct DiskPrefixV4Store::Impl {
             // B 一起放弃 ⇒ 修复在真机上继续打不中。跳过已过不可逆点的 A 去找更旧的?不——B 比
             // 申请准入的最新那笔**更旧**，取消它仍满足"丢最旧、保最新"；存活者顺序也不变。
             if (job->committing) continue;        // 已过不可逆点，跳过它继续找可取消的更旧作业
-            if (job->cancelled.load()) continue;  // 已取消过，继续找下一笔
-            if (!job->bytesReleased) {            // 归还额度（守卫：ReapPending/背压也用它）
-                pipelineHeldBytes -= job->heldBytes;
-                job->bytesReleased = true;
-            }
-            job->cancelled.store(true);
-            if (!job->started && job->result) {
-                // 备菜线程还没碰它：直接把取消原因写进结果槽。
-                std::lock_guard<std::mutex> doneLock(job->result->mutex);
-                job->result->finished = true;
-                job->result->ok = false;
-                job->result->error = "v4_cancelled_oldest";
-                job->result->done.notify_all();
-            }
-            // 保留在 FIFO（不 erase）：由 PrepLoop 跳过、由 ReapPending 出队时上报，
-            // 这样"丢了最旧的那一笔"在读侧账本上**可见**（用户要求如实记录）。
+            if (job->bytesReleased) continue;     // 额度已归还过（含上一次"取消"），不再重复选中
+            // 1d（2026-10-03 用户批准"改代码"）：**已记账的写不许丢 —— 取消只做额度会计，不再丢弃作业。**
+            // T1c 实证（死点 14848）：旧实现把牺牲者标成 cancelled/finished ⇒ 该检查点**永不发布**
+            // ⇒ 块链被挖出一个洞 ⇒ `parent-adopt failed reason=v4_block_parent_missing` ×5
+            // ⇒ 退回整段重导 ⇒ 超 pin 预算 ⇒ `write_skipped` ×5。
+            // 与业界一致（vLLM/SGLang/LMCache：绝不淘汰"正在写/在用"的块；vLLM 只在引用计数为 0 时淘汰）：
+            // 这里把"丢最旧、保最新"降级为**纯记账释放**——归还主机额度让最新的检查点能被受理，
+            // 但作业本身照常备菜、照常由 actor 发布，链条保持连续。
+            // 代价（如实）：这次写盘的物理开销不再被省掉；内存压力改由 host 额度与背压吸收。
+            pipelineHeldBytes -= job->heldBytes;
+            job->bytesReleased = true;
+            // 保留在 FIFO（不 erase）：作业必须继续走完 PrepLoop → actor → 发布。
             if (freedBytes != nullptr) *freedBytes = job->heldBytes;
             // 4：取消必须**可观测**（旧实现成功路径零日志，导致三轮真机都无法判定取消是否发生）。
             ++cancelledJobs;
+            // 1c（2026-10-03）：把现场一并打出来——真机 t1b/t1c 只看得见"丢了字节/挖了洞"，
+            // 这里给出"是否已开工 / 是否已交 actor / 手上还有多少字节"三个关键位。
             std::fprintf(stderr,
-                         "[Prefix SSD] v4 cancel: cancelled oldest pending job held_bytes=%llu cancelled_total=%llu.\n",
-                         (unsigned long long)job->heldBytes, (unsigned long long)cancelledJobs);
+                         "[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will "
+                         "still be published) held_bytes=%llu cancelled_total=%llu started=%d posted=%d "
+                         "preserve_submitted=%d staged=%zu objects=%zu key=%s.\n",
+                         (unsigned long long)job->heldBytes, (unsigned long long)cancelledJobs,
+                         int(job->started), int(job->posted), int(job->preserveSubmitted),
+                         job->staged.size(), job->objects.size(), job->key.c_str());
             pipelineCv.notify_all();
             return true;
         }
@@ -5298,6 +5329,8 @@ std::string DiskPrefixV4Store::Profile(bool drain) const {
         {"cancelled_preserved_bytes", (long long)impl->cancelledPreservedBytes},
         {"publish_dangling_refs", (long long)impl->publishDanglingRefs},
         {"publish_refused_checkpoints", (long long)impl->publishRefusedCheckpoints},
+        {"preserved_on_drop", (long long)impl->preservedOnDrop},
+        {"unpreserved_drops", (long long)impl->unpreservedDrops},
         // §② 循环内部：查存在性 / 扫待写表 / 入队拷贝 / 记录拼装
         {"lookup_ms", double(impl->lookupNs) / 1e6},
         {"pending_scan_ms", double(impl->pendingScanNs) / 1e6},
