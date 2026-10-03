@@ -6419,6 +6419,30 @@ void FastllmCudaMemcpy2DDeviceToDevice(void * 	dst, size_t 	dpitch, const void *
     }
 
     state = cudaMemcpy2D(dst, dpitch, src, spitch, width, height, cudaMemcpyDeviceToDevice);
+    if (state != cudaSuccess) {
+        // 诊断（只在失败时打印，不影响任何成功路径）：打印"当前卡 / 两个指针各自所属卡 /
+        // 全部几何参数 / 调用点回栈"，用于判定是"跨设备拷贝"还是"几何尺寸非法"。
+        const int diagCurrentDevice = FastllmCudaGetDevice();
+        const int diagDstDevice = GetPointerDeviceId(dst);
+        const int diagSrcDevice = GetPointerDeviceId(const_cast<void *>(src));
+        printf("[2DCOPY-FAIL] cur_dev=%d dst_dev=%d src_dev=%d width=%llu height=%llu "
+               "dpitch=%llu spitch=%llu width>dpitch=%d width>spitch=%d dst=%p src=%p\n",
+               diagCurrentDevice, diagDstDevice, diagSrcDevice,
+               (unsigned long long)width, (unsigned long long)height,
+               (unsigned long long)dpitch, (unsigned long long)spitch,
+               (int)(width > dpitch), (int)(width > spitch),
+               dst, src);
+        void *diagFrames[16];
+        const int diagFramesNum = backtrace(diagFrames, 16);
+        char **diagSymbols = backtrace_symbols(diagFrames, diagFramesNum);
+        for (int di = 0; di < diagFramesNum; di++) {
+            printf("    #%d %s\n", di, diagSymbols == nullptr ? "?" : diagSymbols[di]);
+        }
+        if (diagSymbols != nullptr) {
+            free(diagSymbols);
+        }
+        fflush(stdout);
+    }
     checkCudaErrors("Error: CUDA error when 2D copy on GPU!", state);
     DeviceSync();
 }

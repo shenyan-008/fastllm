@@ -2371,6 +2371,28 @@ namespace fastllm {
                 int input0Stride = this->Count(axis);
                 int inner = this->strides[axis];
                 int unitSize = this->unitSize;
+                if (getenv("FASTLLM_2DCOPY_TRACE") != nullptr) {
+                    // 诊断（默认关闭，仅 FASTLLM_2DCOPY_TRACE=1 时打印）：
+                    // 这次扩容拷贝的全部几何参数，用于判断是否 width > 行距。
+                    printf("[EXPANSION] axis=%d outer=%d inner=%d unitSize=%d unitSizeDiv=%d "
+                           "width=%llu dstPitch=%llu srcPitch=%llu width>dstPitch=%d width>srcPitch=%d\n",
+                           axis, outer, inner, unitSize, this->unitSizeDiv,
+                           (unsigned long long)((size_t)this->dims[axis] * inner * unitSize),
+                           (unsigned long long)((size_t)input0Stride * unitSize),
+                           (unsigned long long)((size_t)input1Stride * unitSize),
+                           (int)((size_t)this->dims[axis] * inner * unitSize > (size_t)input0Stride * unitSize),
+                           (int)((size_t)this->dims[axis] * inner * unitSize > (size_t)input1Stride * unitSize));
+                    printf("            dims=[");
+                    for (int di = 0; di < (int)this->dims.size(); di++) printf("%d%s", this->dims[di], di + 1 < (int)this->dims.size() ? "," : "");
+                    printf("] target=[");
+                    for (int di = 0; di < (int)dims.size(); di++) printf("%d%s", dims[di], di + 1 < (int)dims.size() ? "," : "");
+                    printf("] strides=[");
+                    for (int di = 0; di < (int)this->strides.size(); di++) printf("%d%s", this->strides[di], di + 1 < (int)this->strides.size() ? "," : "");
+                    printf("] expansionDims=[");
+                    for (int di = 0; di < (int)this->expansionDims.size(); di++) printf("%d%s", this->expansionDims[di], di + 1 < (int)this->expansionDims.size() ? "," : "");
+                    printf("] device=%d dataType=%d\n", (int)this->dataDevice, (int)this->dataType);
+                    fflush(stdout);
+                }
                 FastllmCudaMemcpy2DDeviceToDevice((uint8_t*)this->cudaData, input0Stride * unitSize,
                                             (uint8_t*)old, input1Stride * unitSize, this->dims[axis] * inner * unitSize, outer);
                 if (!oldBorrowed) {

@@ -14,6 +14,25 @@ LOCK=$(ls -t "$ROOT"/evidence/pp2-deploy-locked/*/locked-command.sh 2>/dev/null 
 if [ -z "$LOCK" ] || [ ! -f "$LOCK" ]; then echo "缺 $LOCK（先跑 deploy_pp2_locked.sh --check-only）"; exit 2; fi
 grep -q "FASTLLM_LOAD_BULK_READ" "$LOCK" && echo "警告：锁定命令里出现了已回退的开关"
 
+# ---- 十卡门禁（本实验要求：任何一张卡有显存/利用率/计算进程就拒绝启动）----
+echo "[$(date '+%H:%M:%S')] 十卡门禁检查…"
+BUSY=""
+for w in 0 1 2 3 4 5 6 7 8 9; do
+    line=$(nvidia-smi -i "$w" --query-gpu=memory.used,utilization.gpu --format=csv,noheader,nounits 2>/dev/null)
+    mem=$(echo "$line" | cut -d, -f1 | tr -d ' ')
+    util=$(echo "$line" | cut -d, -f2 | tr -d ' ')
+    pids=$(nvidia-smi -i "$w" --query-compute-apps=pid --format=csv,noheader,nounits 2>/dev/null | tr '\n' ' ' | tr -d ' ')
+    if [ "${mem:-1}" != "0" ] || [ "${util:-1}" != "0" ] || [ -n "${pids:-}" ]; then
+        BUSY="$BUSY GPU$w(mem=${mem}MiB,util=${util}%,pid=${pids:-none})"
+    fi
+done
+if [ -n "$BUSY" ]; then
+    echo "  门禁未通过，拒绝启动（被占用：$BUSY）"
+    echo "  等空闲后再跑；不停止、不修改任何其他进程。"
+    exit 3
+fi
+echo "  OK：十卡全部空闲"
+
 echo "[$(date '+%H:%M:%S')] 启动服务（$LABEL）…"
 nohup bash -lc "cd $ROOT && bash $LOCK" > "$LOG" 2>&1 &
 for i in $(seq 1 900); do
