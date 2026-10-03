@@ -24932,6 +24932,15 @@ namespace fastllm {
                             float prefillSpeed = batchSpend > 0 ? prefillTokens / batchSpend : 0;
                             printf("[Prompt] %d Tokens. Speed: %f tokens / s.\n",
                                    prefillTokens, prefillSpeed);
+                            fflush(stdout);
+                            // 口径修正（2026-10-04，用户批准）：[Decode] 的计时秒表在服务循环入口
+                            // 起算，会把**本请求自己的 SSD 导入 + prefill** 一起算进第一个窗口
+                            // ⇒ 首窗"速度"被严重低估。真机铁证：重启重放 40k 上下文的窗口反算
+                            // = 1 token / 215.2 s（打出 0.004646 tok/s），而同配置导入 18.0 s +
+                            // prefill 1.3 s 只有 19.3 s；改前同位置是 0.049978（= 1/20.0 s）。
+                            // 修法：prefill 打印即重置秒表 ⇒ 第一个 [Decode] 窗口只度量真正的 decode。
+                            lastRecordTime = std::chrono::system_clock::now();
+                            genTokens = 0;
                         }
                     }
                 }
@@ -24993,6 +25002,7 @@ namespace fastllm {
                         printf("[Decode] alive = %d, pending = %d, context usages: %.1f%%, Speed: %f tokens / s.\n",
                                currentActivate, logPending, kvUsage,
                                spend > 0 ? (float)genTokens / spend : 0.0f);
+                        fflush(stdout);
                         lastRecordTime = nowTime;
                         genTokens = 0;
                     }
