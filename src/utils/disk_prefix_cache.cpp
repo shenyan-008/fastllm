@@ -2345,6 +2345,36 @@ bool V4ReadRecord(const fs::path &path, uint64_t offset, prefix_v4::RecordHeader
     }
     return true;
 }
+
+// 记录级读缓存（2026-10-04，用户批准）：根因修复。
+// 事实：Impl::ObjectBytes() 每查一个对象就调一次 V4ReadRecord()，而后者会
+//   ①open()+pread() 读**整条**记录（OBJECT_BATCH 记录上限 kMaxPackedPayloadBytes = 16 MiB）
+//   ②对整条 payload 重算 RecordDigest（SHA-256）校验
+// 而 Load() 是**按对象逐个**查 hash 的，于是同一条 16 MiB 记录会被反复读、反复哈希。
+// 实测指纹（trace-stall-a2 重启自检）：单线程 ~105% CPU、纯用户态；perf 命中
+// sha256_block_data_order_avx2 19% / memcpy 9%；/proc/<pid>/io 的 rchar ≈ 1.17 GB/s 且
+// read_bytes 不变；58 个检查点累计 rchar ≈ 220 GB，而库实际只有 ~11 GB。
+// 修法：以 (路径, 记录偏移) 为键缓存**最后一条**已校验通过的记录，命中即复用（含已校验结论）。
+// 安全性：v4 日志是 append-only，旧记录的字节永不被改写（ERASE 只改目录投影），因此
+// 同偏移的内容恒定；用 thread_local 免加锁、无跨线程竞态。
+// 生命周期：返回的指针指向线程本地缓存，在**同线程下一次调用本函数之前**有效；
+// ObjectBytes 取到后当次用完即弃、不再进入本函数（不递归），故零拷贝是安全的。
+const std::string *V4ReadRecordCached(const fs::path &path, uint64_t offset, std::string &error) {
+    struct Cache {
+        std::string path;
+        uint64_t offset = UINT64_MAX;
+        std::string payload;
+    };
+    static thread_local Cache cache;
+    const std::string key = path.string();
+    if (cache.offset == offset && cache.path == key) return &cache.payload;   // 命中：零磁盘读、零 SHA-256
+    prefix_v4::RecordHeader header;
+    std::string fresh;
+    if (!V4ReadRecord(path, offset, header, fresh, error)) return nullptr;
+    cache.path = key; cache.offset = offset;
+    cache.payload = std::move(fresh);   // ≤ kMaxPackedPayloadBytes (16 MiB)
+    return &cache.payload;
+}
 } // namespace
 
 struct DiskPrefixV4Store::Impl {
@@ -3463,9 +3493,12 @@ struct DiskPrefixV4Store::Impl {
         Statement query(database->value, "SELECT kind,bytes,offset FROM objects WHERE hash=?");
         query.Text(1, hash);
         if (!query.Row()) { error = "v4_object_missing"; return false; }
-        prefix_v4::RecordHeader header;
-        std::string payload;
-        if (!V4ReadRecord(logPath, query.Number(2), header, payload, error)) return false;
+        // 根因修复（2026-10-04，用户批准）：改用记录级读缓存——同一条 16 MiB 记录内的多个
+        // 对象不再各自 open+pread+整条 SHA-256（实测自检 58 检查点累计 rchar ≈220 GB，而库
+        // 实际只有 ~11 GB）。语义完全不变：仍校验记录摘要与对象摘要。
+        const std::string *payloadPtr = V4ReadRecordCached(logPath, query.Number(2), error);
+        if (payloadPtr == nullptr) return false;
+        const std::string &payload = *payloadPtr;
         std::vector<ObjectEntry> entries;
         std::string region;
         if (!DecodeObjectBatchPayload(payload.data(), payload.size(), entries, region, error)) {
