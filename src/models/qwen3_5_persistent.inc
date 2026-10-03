@@ -1331,12 +1331,14 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         // 很小的有界重试（本段在锁外，不存在 r12 那种持锁自死锁风险）。
         const auto parentPrefix = Prefix(ctx,ctx->cacheLen);
         const auto parentKey = DiskPrefixCache::Digest(parentPrefix+state->provenance);
-        auto adoptFrom = [&](const std::string &key, bool requireProvenance, std::string &error) -> bool {
+        // S1（2026-10-03 用户批准）：把校验长度/前缀参数化，以便**回退到更旧的可用父记录**。
+        auto adoptFrom = [&](const std::string &key, int expectedLength, const std::string &expectedPrefix,
+                             bool requireProvenance, std::string &error) -> bool {
             try {
                 auto inherited = std::make_unique<DiskPrefixCache::ReadSession>(store->BeginRead());
                 const auto parent = inherited->Load(key);
-                Check(parent["length"].int_value() == ctx->cacheLen &&
-                    parent["prefix"].string_value() == parentPrefix &&
+                Check(parent["length"].int_value() == expectedLength &&
+                    parent["prefix"].string_value() == expectedPrefix &&
                     parent["kv_dtype"].string_value() == Dtype(model->kvCacheDataType) &&
                     parent["layout"].dump() == RuntimeLayout().dump(),"ssd_parent_identity");
                 // 直接命中时仍要求 provenance 一致（保持原语义）；回退查询命中的记录，
@@ -1348,7 +1350,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                 for (const auto &bundle : state->kv) inheritedBytes += (uint64_t)bundle["bytes"].number_value();
                 state->reservation -= std::min(state->reservation,inheritedBytes);
                 state->inherited = std::move(inherited);
-                state->issued = ctx->cacheLen;
+                state->issued = expectedLength;
                 return true;
             } catch (const std::exception &e) { error = e.what(); return false; }
         };
@@ -1356,14 +1358,39 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         bool adopted = false;
         for (int attempt = 0; attempt < 3 && !adopted; ++attempt) {
             if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            if (adoptFrom(parentKey,true,adoptError)) { adopted = true; break; }
+            if (adoptFrom(parentKey,ctx->cacheLen,parentPrefix,true,adoptError)) { adopted = true; break; }
             try {
                 auto matching = store->ListCheckpoints("",family,ctx->cacheLen,"prefix",parentPrefix);
                 for (auto &entry : matching) {
                     if (entry.length != ctx->cacheLen) continue;
                     if (entry.kvDtype != Dtype(model->kvCacheDataType)) continue;
                     if (entry.key != DiskPrefixCache::Digest(parentPrefix+entry.provenance)) continue;
-                    if (adoptFrom(entry.key,false,adoptError)) { adopted = true; break; }
+                    if (adoptFrom(entry.key,ctx->cacheLen,parentPrefix,false,adoptError)) { adopted = true; break; }
+                }
+            } catch (const std::exception &e) { adoptError = e.what(); }
+        }
+        // S1（2026-10-03 用户批准）：**回退到更旧的可用父记录**（此前不存在，只有"同一 cacheLen"重试）。
+        // 复核证据：只重试同一 cacheLen+prefix，失败后 issued 停在 0 ⇒ 该检查点按 [0,length) 整段导出
+        // ⇒ pin 需求 = length × 每 token 页字节 ⇒ 超预算 ⇒ write_skipped（t1b: v4_root_missing；
+        // t1c: v4_block_parent_missing），且 issued 永不前移 ⇒ **后续每个检查点都要整段重导**（丢点自激）。
+        // 现在按"长度降序"找一个能用的更旧父记录：采用它的 kv、把 issued 推到该长度，本次只导出
+        // [该长度, length)。ListCheckpoints 的 maximum 参数语义是"length ≤ maximum"，正是所需。
+        if (!adopted) {
+            try {
+                auto candidates = store->ListCheckpoints("",family,ctx->cacheLen,"prefix","");
+                for (auto &entry : candidates) {
+                    if (entry.length >= ctx->cacheLen || entry.length <= 0) continue;
+                    if (entry.kvDtype != Dtype(model->kvCacheDataType)) continue;
+                    const auto entryPrefix = Prefix(ctx,entry.length);
+                    if (entry.key != DiskPrefixCache::Digest(entryPrefix+entry.provenance)) continue;
+                    std::string fallbackError;
+                    if (adoptFrom(entry.key,entry.length,entryPrefix,false,fallbackError)) {
+                        adopted = true;
+                        std::fprintf(stderr,"[Prefix SSD] parent-adopt fallback: cacheLen=%d adopted_older=%d key=%s.\n",
+                                     ctx->cacheLen,entry.length,entry.key.c_str());
+                        break;
+                    }
+                    adoptError = fallbackError;
                 }
             } catch (const std::exception &e) { adoptError = e.what(); }
         }
