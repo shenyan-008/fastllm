@@ -1,0 +1,22 @@
+# 验收脚本快照清单（SNAPSHOT-MANIFEST）—— 只追加，不删改既有记录
+# 建立：2026-10-03（用户批准"套用 P1-a+P1-b+P2 短期"；对应业界做法：
+#   ③ 工件快照+校验和、④ 内容寻址命名、⑥ 单一来源/只留一份可执行副本）
+# 背景（实测）：项目根 /mnt/nvme/LLM/0925 **不是 git 仓库** ⇒ 放验收脚本的 测试/ 目录
+#   没有任何版本控制兜底（EXPERIENCE.md:213 早已记录该风险）。
+#
+# 规则（三条，日后新增快照一律遵守）：
+#   1) 流水线**唯一**允许引用的可执行来源 = 本文件里 authoritative=YES 的那一行；
+#   2) evidence/ 下的同内容文件一律是**留证快照**（authoritative=NO），不得被流水线引用；
+#   3) 两份指纹若不一致 ⇒ 以 authoritative=YES 为准，并**追加**一行说明（本文件只追加不删改）。
+#
+# 格式：类型|绝对路径|sha256|authoritative|说明
+
+DRIVER|/mnt/nvme/LLM/0925/测试/ssd_random_seg_acceptance.py|268ffa481aff194c9c036881eb4e4cc86a48bd74246a678a2814312ea8d27185|YES|主验收驱动（run_one_session.sh:37 引用）；2026-10-03 批0 已改判据口径（门①③②⑥ + 合同门号命名）
+SNAPSHOT|/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/tools/ssd_random_seg_acceptance.py.snapshot-268ffa48|268ffa481aff194c9c036881eb4e4cc86a48bd74246a678a2814312ea8d27185|NO|留证快照（内容寻址命名），与上一行 DRIVER 逐字节相同
+DRIVER|/mnt/nvme/LLM/0925/测试/ssd_output_ab.py|a008800c4038c54de0f973fc6a0864777681ddea7ee5e8a5a8ffe224d629b177|YES|输出一致性 H/M/compare 脚本（run_one_session.sh:49/55/62 引用）；批0-b 待改
+SNAPSHOT|/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/tools/ssd_output_ab.py|a008800c4038c54de0f973fc6a0864777681ddea7ee5e8a5a8ffe224d629b177|NO|历史留证快照；当前与上一行 DRIVER 逐字节相同（一旦不一致以 YES 为准）
+DRIVER|/mnt/nvme/LLM/0925/测试/ssd_output_ab.py|5f82748d95fe1f935ff0021e63cb95300c97f8ebb1b698afd987f628e04b72db|YES|批0-b（P4-1…P4-5）改后的权威指纹，取代上面同名的 DRIVER 行；**同名多行时以最后一条为准**（本文件只追加不删改）
+SNAPSHOT|/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/tools/ssd_output_ab.py.snapshot-5f82748d|5f82748d95fe1f935ff0021e63cb95300c97f8ebb1b698afd987f628e04b72db|NO|批0-b 改后的留证快照（内容寻址命名），与最后一条 DRIVER 行逐字节相同
+NOTE|/mnt/nvme/LLM/0925/测试/ssd_output_ab.py|5f82748d95fe1f935ff0021e63cb95300c97f8ebb1b698afd987f628e04b72db|NO|规则③追加说明（2026-10-03 23:28）：刚才那条 SNAPSHOT(a008800c…) 与同名 DRIVER 行已被本指纹取代，仅作历史留证，**不得**作为可执行来源
+DRIVER|/mnt/nvme/LLM/0925/测试/ssd_output_ab.py|c1bc7ff745dd81ac0ed4b75494b5e5d04780bae1cde49449f2717c785fa504fa|YES|D6（2026-10-04 用户批准）门④两层判据：字节级只作证据／答案级以 H-vs-H2 噪声底为准／n<300 判 INVALID／logprob 层声明"不可用"且开了 --logprobs 拿到 null 即硬失败；内置自检 11/11 通过。取代上面同名 DRIVER 行。
+SNAPSHOT|/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/tools/ssd_output_ab.py.snapshot-c1bc7ff7|c1bc7ff745dd81ac0ed4b75494b5e5d04780bae1cde49449f2717c785fa504fa|NO|D6 改后的留证快照（内容寻址命名），与上一条 DRIVER 行逐字节相同

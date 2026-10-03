@@ -69,3 +69,47 @@
 
 ## 6. 失败处置（不得自行重跑）
 任一步失败 ⇒ 保留全部证据（日志/JSON/审计/`state.json`）⇒ 立刻停机 ⇒ 如实报告"哪条判据、什么现象、初步定位" ⇒ **等用户指令**。补救性重跑须受"不许跑无效数据"约束并重新核对本文件。
+
+---
+
+## 7. 2026-10-04 修订（交接轮）：门③算术、容量口径、门②"线"、基线前置
+
+> 本节仅追加，上文原文保留作历史。
+
+1. **门③（重启命中 ≥99%）算术已算清**：实测规律 **`cached = floor(all / interval) × interval`**（缺口恒为"最后一个不满 interval 的尾巴"）。
+   - 实测指纹（`fix-bg-a1`，`interval=2048`）：`cached=38912 = 19×2048`、`8192 = 4×2048`，日志 `candidates=19` / `4` 一一对应；`40179//2048*2048=38912`。
+   - 本文件 §5 口径 `--interval 256` ⇒ `256026 → 256000`，即 **256000/256026 = 99.99% ≥ 99%，算术达标**。
+   - ⚠️ **驱动尚不检查此门**：`测试/ssd_random_seg_acceptance.py` 门⑤判据只写 `hit_ok = cached > 0`（约 :578），96.85% 也会 `all_pass=true`。**开跑前必须改为 ≥99%**，否则门③为空盖章。
+   - **压缩配置（interval 变大）会改变该判据的含义 ⇒ T1 短跑数据不得用于判门③。**
+2. **容量口径更正**：`v4-store-cum` 的 `live_bytes` 每检查点增量为 **188,840,239 B / 2048 token = 92,207 B/token**（interval=2048 实测恒定）。
+   旧文档里"1000 检查点 × 189 MB ≈ 189 GB"属**重复计数**——189 MB 是 **2048 token** 的增量，不是每检查点的固定开销；interval=256 时每检查点增量约 **23.6 MB**。开跑前用 catalog 实测复核，勿沿用 189 GB。
+3. **门②的"max 不超线"仍未定义**：`fix-bg-a1` 实测 median 1120.9 ms、p95 4835.3 ms、max 6147.1 ms、λ 2884.8 ms ⇒ μ/λ = 0.389 通过，但 p95/λ = 1.68、max/λ = 2.13。**"线"必须在开跑前定死**，否则该门无法判定。另注：λ 由本轮落盘检查点数算出，丢点越多 λ 越大、越容易通过，属**循环判据**，报告中必须写明。
+4. **基线前置**：`build-rewrite/BASELINE-FROZEN.json` 已过期（冻在 git `7c626536` / 库 sha `8f8a9c4a…` / 116,551,744 B；现为 `e8ec8316` / `7125db99…` / 116,567,232 B）⇒ **开跑前必须重冻**，否则 `--check` 报 `BASELINE MISMATCH` 拒绝开跑。
+5. **门⑦成本**：自检实测约 **3.46 s/检查点**（`mark-a1`：58 检查点 = 200.7 s），interval=256 下约 1000 检查点 ⇒ 外推 **≈58 min**，且与验收跑并发抢 CPU/磁盘；取数口径仍按 §1 ⑦（取 `server.log` + `server-restart.log` 的**最后一条**，空检查/`PARTIAL` 不得判 PASS）。
+
+---
+
+## 8. 2026-10-03 修订（批0，用户批准"批0+批0-b+批1（T0优先）"）
+
+> 本节仅追加，上文原文保留作历史。以下三条把原本"未定义 / 结构性取不到"的判据**定死**。
+
+1. **门②的"线" = p99 ≤ 10 s**（替代 §1 ② 中未定义的"max 不超线"）。
+   - 判据：每检查点 `enqueue→durable` 的 **p99 ≤ 10000 ms**，且仍须满足 **μ ≤ λ/1.2**。
+   - 报告必须同时给出 **p50 / p95 / p99 / max / λ / 队列与保留字节高水位**。
+   - ⚠️ **λ 是循环判据**（由本轮落盘检查点数算出，丢点越多 λ 越大、越容易通过）⇒ 只作参考量，**不得单独作为达标依据**。
+   - 取数：`v4-durable` 行的 `accept_to_durable_ms`（driver 已同时输出 median/p95/**p99**/max）。
+2. **门⑦口径 = A+B（写时校验 + 开机轻量一致性检查 + 离线深审）**。
+   - **写时校验**：沿用现有"发布前 fail-closed + 逐对象摘要"（`src/utils/disk_prefix_cache.cpp` 的发布闸门与对象摘要）。
+   - **开机轻量**：`FASTLLM_PREFIX_CACHE_SELFCHECK=1` 的自检允许**有限覆盖**（`FASTLLM_PREFIX_CACHE_SELFCHECK_MAX`，默认 0=全量）；`SELFCHECK-COVERAGE` 行必须打印 `checked/total` 与 `FULL/PARTIAL`，**报告中必须如实写明覆盖比例**。
+   - **离线深审**：由 `测试/ssd_audit_cache_v4.py`（即门⑥）承担完整深审，须给出 `missing_refs=0` / `orphan_leaked=0` / `catalog_journal_consistent=true` / `catalog_block_edges_checked>0`。
+   - **判 PASS 条件**：轻量自检**末条**（取 `server.log` + `server-restart.log` 的**最后一条**）`unrestorable==0` **且** 离线深审四字段全过。`checkpoints=0` 的空检查仍**不得**判 PASS；**轻量覆盖不等于完整深审**。
+   - 理由（用户 2026-10-04 当面判定成立的"本末倒置"）：**不得把全量深挖放在服务启动 / 首个请求路径上**——那会直接抵消前缀缓存的收益（T1 实测 206 s；256k 规模外推小时级）。
+3. **门⑤（按链恢复逐字节一致）取数步骤**——现状是"结构性未取得"：`evidence/tools/run_one_session.sh` **不跑** `routeb_probe`，而 `evidence/tools/extract_verdict.py:86-88` 只认 `<run-dir>/*/routeb-probe.log`（回退 `logdir/run-*-routeb-probe.log`）。
+   - 因此 **T2 之后必须补跑**（CPU 即可，不需要 GPU）：
+     ```bash
+     cd <repo>/build-rewrite && ./routeb_probe > <run-dir>/<tag>/routeb-probe.log 2>&1
+     ```
+     （探针的**确切参数**以 `./routeb_probe --help` 为准；`EXPERIENCE.md` #362 记录的是无参用法。若探针需要指定缓存目录，必须指向**本轮 run-dir 的 cache**。）
+   - **复验对象必须是本轮冻结的库与 store**：本轮若改过任何源码，须**先重建探针**再跑（探针直接编译产品源码，重建即自动对齐本轮源码）。
+   - 该步骤**不在 T2 窗口内**（不增加误停/超时风险），但**必须写进本轮证据集**；未跑则门⑤按"未取得"如实上报，不得视为通过。
+   - **建议在 `run_one_session.sh` 末尾追加该补跑步骤**，避免依赖人工记忆（该脚本目前以 `exit $CMP_RC` 结束，见 `:69`）。

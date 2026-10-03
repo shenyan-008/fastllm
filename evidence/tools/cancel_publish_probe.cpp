@@ -293,6 +293,50 @@ int main(int argc, char **argv) {
         PROBE_CHECK(InvariantHolds(verdict));
     }
 
+    // ── [C] 提交"写盘前早返回"不得丢已记账的字节（2026-10-03 批1 新增）─────────────
+    // 机理：把 MakeState 的 linear_chunks 塞一个"不存在的 sha256" ⇒ PrepareStagedJob 会把它
+    //   登记成**顶层"只引用"条目**（disk_prefix_cache.cpp:3158-3174）⇒ CommitCheckpointLocked
+    //   的批量存在性校验（:4159-4181）在**写任何字节之前** return false（v4_object_missing）。
+    //   此时 actor 已把字节 move 进局部 `owned`（:3263）⇒ 该笔的 kv 新分片必须仍然落盘
+    //   （模型侧早已把它们计入累计 state.kv，且 issued 已前移、该区间永不重导）。
+    // 判别力：加固前这些新分片会随 `owned` 作用域一起销毁 ⇒ 本用例 FAIL；加固后应 PASS。
+    {
+        const std::string key = DiskPrefixCache::Digest("probe-key-owned-tail");
+        Json::array kv;
+        LoadOutcome load;
+        bool accepted = false;
+        std::string commitError;
+        {
+            DiskPrefixCache cache(base.string(), identity, quota, family,
+                                  DiskPrefixCache::DefaultContainerBytes, 4, true);
+            auto writer = cache.BeginWrite(4u << 20);
+            int tokens = 0;
+            kv = StoreBundles(writer, 2, kBundlePayload, 'T', &tokens);
+            // 注意：本仓库 json11 的 operator[] 是 const，不能就地改字段
+            // （既有写法：先 object_items() 取出可变 map，插完再构造 Json）。
+            Json::object stateFields =
+                MakeState(family, tokens, "probe-prefix-owned-tail", kv).object_items();
+            stateFields["linear_chunks"] = Json::array{Json::object{
+                {"sha256", DiskPrefixCache::Digest("probe-linear-never-stored")},
+                {"bytes", 4096.0}}};
+            stateFields["linear_bytes"] = 4096.0;
+            const Json state(stateFields);
+            try { accepted = writer.Commit(key, state, true); }
+            catch (const std::exception &e) { commitError = e.what(); }
+            load = LoadCheckpoint(cache, key, identity);
+            DrainInflight(cache, 60000);
+        }
+        const Verdict verdict = InspectCheckpoint(dbPath, identity, key, CollectKvChunkHashes(kv));
+        std::printf("[C] 早返回保字节: accepted=%d error=%s published=%d chunks=%zu missing=%zu "
+                    "load=%d load_error=%s ⇒ %s\n",
+                    int(accepted), commitError.c_str(), int(verdict.published), verdict.chunks,
+                    verdict.missing, int(load.loaded), load.error.c_str(),
+                    verdict.missing == 0 ? "PASS(早返回未丢字节)"
+                                         : "FAIL(提交早返回把已记账的字节丢了)");
+        PROBE_CHECK(verdict.missing == 0);
+        PROBE_CHECK(InvariantHolds(verdict));   // 不得"可见却不可读"
+    }
+
     // ── [B] 真实丢弃路径：取消"排队中的作业" + 背压出队 + 累计 state.kv ──────────
     // 目标（2026-10-03 t1b 实证）：取消会把"尚未开工"的作业直接标成 finished；若出队路径
     // （EnqueuePipeline 的背压出队 / ReapPending 的收尾出队）**不做"交 actor 保字节"就 pop**，
