@@ -5763,13 +5763,30 @@ void DiskPrefixV4Store::SelfCheck() {
     const char *green = color ? "\033[1;32m" : "";
     const char *red = color ? "\033[1;31m" : "";
     const char *reset = color ? "\033[0m" : "";
+    // 定位用（2026-10-04，用户批准）：逐检查点进度 + 各子步时间戳。默认关闭，
+    // FASTLLM_PREFIX_CACHE_SELFCHECK_TRACE=1 打开。目的：区分"在算"（标记持续前进）
+    // 与"在等"（标记停住），并指出是哪一步慢。纯观测，语义不变。
+    static const bool trace = [] {
+        const char *text = std::getenv("FASTLLM_PREFIX_CACHE_SELFCHECK_TRACE");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    const uint64_t traceStart = NowNs();
+    auto mark = [&](const char *stage, size_t n) {
+        if (!trace) return;
+        std::fprintf(stderr,"[Prefix SSD][mark] selfcheck_%s checked=%zu elapsed_ms=%.0f\n",
+                     stage, n, double(NowNs() - traceStart) / 1e6);
+        std::fflush(stderr);
+    };
+    mark("enter", 0);
     const auto rows = Checkpoints();
+    mark("rows_loaded", rows.size());
     const size_t limit = SelfCheckLimit();
     size_t checked = 0, ok = 0, bad = 0;
     std::vector<std::string> failures;
     for (const auto &row : rows) {
         if (limit != 0 && checked >= limit) break;   // 0 = 全量（修复4）
         ++checked;
+        if (trace && (checked % 8 == 0)) mark("load_progress", checked);
         std::string identity;
         std::vector<std::string> objects;
         std::string error;
@@ -5785,13 +5802,18 @@ void DiskPrefixV4Store::SelfCheck() {
             }
         }
     }
+    mark("load_done", checked);
     std::string manifestDetails;
+    mark("manifest_begin", checked);
     const size_t manifestMissing = SelfCheckManifest(manifestDetails);
+    mark("manifest_done", checked);
     // S6（2026-10-05）：功能性校验单独计数，但**并入 unrestorable**——门⑦（extract_verdict.py
     // 的 "restorable=N unrestorable=M"）只认这一行；不并入则"能 Load 但状态错位/缺失"仍会假绿。
     // SelfCheckFunctional 对"状态对象读不回"的行会跳过（那已由上面的 Load 计入 bad），故不重复计数。
     std::string functionalDetails;
+    mark("functional_begin", checked);
     const size_t functionalBad = SelfCheckFunctional(functionalDetails);
+    mark("functional_done", checked);
     printf("%s[Prefix SSD] SELFCHECK: checkpoints=%zu checked=%zu restorable=%zu unrestorable=%zu.%s\n",
            (bad || functionalBad || manifestMissing) ? red : green, rows.size(), checked, ok,
            bad + functionalBad, reset);
@@ -5808,6 +5830,7 @@ void DiskPrefixV4Store::SelfCheck() {
     for (const auto &item : failures) {
         printf("%s[Prefix SSD] SELFCHECK-BAD: %s.%s\n", red, item.c_str(), reset);
     }
+    mark("done", checked);
     fflush(stdout);
 }
 

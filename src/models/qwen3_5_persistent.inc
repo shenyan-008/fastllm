@@ -128,6 +128,15 @@ class Qwen35PersistentCache {
         }();
         return value;
     }
+    // 定位用（2026-10-04，用户批准）：Ensure() 各步时间戳。默认关闭；
+    // FASTLLM_PREFIX_CACHE_SELFCHECK_TRACE=1 打开。纯观测：只新增 stderr 行并 flush。
+    static bool SelfCheckTraceEnabled() {
+        static const bool value = [] {
+            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_SELFCHECK_TRACE");
+            return text != nullptr && text[0] != '\0' && text[0] != '0';
+        }();
+        return value;
+    }
     struct ExportState {
         std::unique_ptr<DiskPrefixCache::WriteSession> writer;
         std::unique_ptr<DiskPrefixCache::ReadSession> inherited;
@@ -710,6 +719,19 @@ class Qwen35PersistentCache {
     }
     bool Ensure() {
         if (!workers.empty()) return true;
+        // 定位用（2026-10-04，用户批准）：重启后首次使用前缀缓存时会出现约 190 s 的日志零增长，
+        // 其位置被字节级证据钉在"[Prefix SSD] io threads = 8"之后、"SELFCHECK:"之前。
+        // 这里给该窗口内每一步打时间戳，默认关闭，FASTLLM_PREFIX_CACHE_SELFCHECK_TRACE=1 打开。
+        const bool ensureTrace = SelfCheckTraceEnabled();
+        const auto ensureStart = std::chrono::steady_clock::now();
+        auto markEnsure = [&](const char *stage) {
+            if (!ensureTrace) return;
+            std::fprintf(stderr,"[Prefix SSD][mark] ensure_%s t_ms=%.0f\n",stage,
+                         std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - ensureStart).count() / 1000.0);
+            std::fflush(stderr);
+        };
+        markEnsure("enter");
         try {
             Check(Dtype(model->kvCacheDataType) != "unsupported","ssd_unsupported_kv_encoding");
             family = baseFamily;
@@ -731,6 +753,7 @@ class Qwen35PersistentCache {
                    ioThreads); fflush(stdout);
             // §13.1/§10.1.1：先做 storage 规划，再校验启动 manifest，最后才构造
             // writer。任何一步失败都必须在打开目录之前发生。
+            markEnsure("plan_begin");
             PersistentPrefixStoragePlan storagePlan;
             {
                 std::string error;
@@ -738,6 +761,7 @@ class Qwen35PersistentCache {
                 const std::string detail = "ssd_storage_plan:" + error;
                 Check(planned, detail.c_str());
             }
+            markEnsure("plan_done");
             const bool useV4 = storagePlan.v4Writer;
             // storage_manifest_schema_version 与 storage_format_version 只出现在
             // v4 manifest 里；v3 manifest 必须保持原样（format_version=3）。
@@ -773,13 +797,20 @@ class Qwen35PersistentCache {
             }
             // v4 由同一个 DiskPrefixCache 公开接口承载（内部换成 v4 后端），
             // 因此捕获/恢复路径无需分叉。
+            markEnsure("store_target_begin");
             auto targetStore = std::make_shared<DiskPrefixCache>(directory, identity, diskLimit, family,
                                                                   containerLimit, ioThreads, useV4);
+            markEnsure("store_target_done");
             auto featuresStore = std::make_shared<DiskPrefixCache>(directory,encoderIdentity,diskLimit,
                                                                      encoderIdentity,containerLimit,1,useV4);
+            markEnsure("store_features_done");
             store = std::move(targetStore); imageStore = std::move(featuresStore);
             // 用户要求（2026-09-30）：可选启动自检——把"写了但恢复不了"的检查点直接打出来。
-            if (store && std::getenv("FASTLLM_PREFIX_CACHE_SELFCHECK") != nullptr) store->SelfCheckStorage();
+            if (store && std::getenv("FASTLLM_PREFIX_CACHE_SELFCHECK") != nullptr) {
+                markEnsure("selfcheck_begin");
+                store->SelfCheckStorage();
+                markEnsure("selfcheck_done");
+            }
             if (hasStartup) store->PutMetadata("identity:"+baseFamily,startup);
             RefreshGpuBudget();
             struct stat filesystem{};
