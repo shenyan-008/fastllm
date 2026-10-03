@@ -31,9 +31,12 @@ cd "$ROOT" || exit 64
 echo "[one-session] 开始 $(date +%H:%M:%S) tag=$TAG run_dir=$RUN_DIR" | tee -a "$LOG_DIR/one-session.log"
 
 # ---------- 阶段 1：主验收 ----------
+# 参数口径（2026-10-03 用户拍板）：interval 统一 256（与 AB 阶段一致，保证门④⑤可比）；
+# --disk-gb 128（实测投影约 50 GB；128 留 ~2.5 倍余量，避免尾段触发配额淘汰——
+# 淘汰会把最老存活检查点置 live=0，属脏状态）。
 "$PY" -B "$ROOT/测试/ssd_random_seg_acceptance.py" \
   --tag "$TAG" --seed 20261001 --traffic 16 --concurrency 3 \
-  --interval 256 --final-tokens 256000 \
+  --interval 256 --final-tokens 256000 --disk-gb 128 \
   --run-dir "$RUN_DIR" \
   --repo "$REPO" --library "$LIB" --baseline-manifest "$BASELINE" --matrix one-session \
   > "$LOG_DIR/${TAG}-main.log" 2>&1
@@ -41,13 +44,15 @@ MAIN_RC=$?
 echo "[one-session] 主验收结束 rc=$MAIN_RC $(date +%H:%M:%S)" | tee -a "$LOG_DIR/one-session.log"
 
 # ---------- 阶段 2：输出一致性（H → M(完全不开缓存) → compare）----------
-"$PY" -B "$ROOT/测试/ssd_output_ab.py" --phase H \
+# 修复：AB 阶段原先**未传 --interval**，取默认 2048，而主验收是 256 ⇒ 口径漂移、门④⑤不可比。
+# 现统一传 256（用户 2026-10-03 拍板）。
+"$PY" -B "$ROOT/测试/ssd_output_ab.py" --phase H --interval 256 \
   --run-dir "$AB_DIR" --tag "$AB_TAG" --library "$LIB" \
   > "$LOG_DIR/output-ab-H.log" 2>&1
 H_RC=$?
 echo "[one-session] AB-H rc=$H_RC $(date +%H:%M:%S)" | tee -a "$LOG_DIR/one-session.log"
 
-"$PY" -B "$ROOT/测试/ssd_output_ab.py" --phase M --m-prefix-cache-off \
+"$PY" -B "$ROOT/测试/ssd_output_ab.py" --phase M --m-prefix-cache-off --interval 256 \
   --run-dir "$AB_DIR" --tag "$AB_TAG" --library "$LIB" \
   > "$LOG_DIR/output-ab-M.log" 2>&1
 M_RC=$?
