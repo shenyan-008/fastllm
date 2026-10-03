@@ -60,10 +60,20 @@ def main():
     # 再回退到 logdir 内 mtime 不早于本轮 server.log 的最新 *-main.log（陈旧防护，绝不用别轮日志）。
     main_log = ""
     for _name in [c for c in (args.tag, os.path.basename(args.rundir.rstrip("/"))) if c]:
-        _candidate = os.path.join(args.logdir, f"{_name}-main.log")
-        if os.path.exists(_candidate):
-            main_log = _candidate
+        for _suffix in ("-main.log",):   # 驱动可能写 <tag>-main.log
+            _candidate = os.path.join(args.logdir, f"{_name}{_suffix}")
+            if os.path.exists(_candidate):
+                main_log = _candidate
+                break
+        if main_log:
             break
+    # 修复5b（2026-10-03，RCA 3 同源）：本仓部分轮的驱动日志直接叫 **`main.log`**（无 tag 前缀），
+    # 旧实现只匹配 `*-main.log` ⇒ main_log 为空 ⇒ lane B 窗口与"停服 exit"全部读不到（实测
+    # merge-verify-a1 的 `main.log` 里确有 `停服 exit=-15`，却报"未取得"）。这里显式补上该候选。
+    if not main_log:
+        _plain = os.path.join(args.logdir, "main.log")
+        if os.path.exists(_plain) and os.path.getmtime(_plain) >= _start_mtime:
+            main_log = _plain
     if not main_log:
         for _candidate in glob.glob(os.path.join(args.logdir, "*-main.log")):
             if os.path.getmtime(_candidate) < _start_mtime:
