@@ -2687,7 +2687,8 @@ struct DiskPrefixV4Store::Impl {
             // S2（2026-10-03 用户批准）：被扣下未发布的检查点（`v4_publish_withheld`）**不算失败**：
             // 原因已由 actor 如实打印（"NOT durable"）并计数 publish_refused_checkpoints，
             // 这里不再把它记为 firstError，避免读侧收尾/关服收尾把它当异常上报。
-            if (!done && ok && localError != "v4_publish_withheld") { ok = false; firstError = localError; }
+            if (!done && ok && localError != "v4_publish_withheld" &&
+                localError != "v4_preserved_not_published") { ok = false; firstError = localError; }
         }
         if (!ok) error = firstError.empty() ? "v4_commit_failed" : firstError;
         return ok;
@@ -2723,7 +2724,8 @@ struct DiskPrefixV4Store::Impl {
             pipelineCv.notify_all();
             // §保最新：队首是**被我们主动取消**的 ⇒ 那是一次已记账的丢点，不能让它把
             // 新的（最新的）提交顶回去；继续循环等出空槽即可。其余失败仍原样上报。
-            if (!headDone && headError != "v4_cancelled_oldest" && headError != "v4_publish_withheld") {
+            if (!headDone && headError != "v4_cancelled_oldest" && headError != "v4_publish_withheld" &&
+                headError != "v4_preserved_not_published") {
                 error = headError.empty() ? "v4_commit_failed" : headError;
                 return false;
             }
@@ -3120,7 +3122,14 @@ struct DiskPrefixV4Store::Impl {
             // 互斥，保证"要么被取消、要么提交"，不存在"已取消却已落盘"的中间态。
             {
                 std::lock_guard<std::mutex> claimLock(pipelineMutex);
-                if (job->cancelled.load()) {
+                // S3（2026-10-03 用户批准）：**"仍持有 staged 字节"的作业必须在这里保字节，而不是被静默丢弃**。
+                // 复核证据（R3）：备菜成功会把 `staged` 装配进 `objects` 并清空（`:3040-3047`），
+                // 所以"到达 actor 时 staged 非空"只可能是**备菜未跑完/中途抛异常**的作业；
+                // 而 1d 之后 `cancelled` 已无人写入 ⇒ 旧分支成了死代码，这类作业的字节会被丢，
+                // 且出队侧的 `preserved_on_drop` 计数器会**谎报成功**（它只验证投递成功）。
+                // 因此把条件放宽为"取消 或 仍持有未装配的 staged"，并按"已保字节但不发布"收尾。
+                const bool preserveOnly = !job->staged.empty();
+                if (job->cancelled.load() || preserveOnly) {
                     // 3（2026-10-02 用户批准"全做"）：**取消 ≠ 丢弃字节**。模型侧已把这些分片的
                     // hash 累计进 state.kv、并前移了 issued（该区间永不重导）；若这里"一条记录都不写"，
                     // 后续检查点的 root 就会引用从未落盘的对象——真机 r13/r16-a1/r17-a1 三轮同点丢弃
@@ -3138,6 +3147,9 @@ struct DiskPrefixV4Store::Impl {
                         pendingObjects.push_back(PendingObject{hash, kind, std::move(bytes)});
                         preserved = true;
                     };
+                    // S3：先把"待保字节的规模"记下来（下面会 move/clear，之后就读不到了）。
+                    const size_t stagedCount = job->staged.size();
+                    const size_t objectsCount = job->objects.size();
                     for (auto &item : job->staged) preserve(item.first, prefix_v4::kObjectData, std::move(item.second));
                     job->staged.clear();
                     for (auto &object : job->objects) preserve(object.hash, object.kind, std::move(object.bytes));
@@ -3146,10 +3158,21 @@ struct DiskPrefixV4Store::Impl {
                         std::fprintf(stderr, "[Prefix SSD] v4 cancel: preserve objects failed: %s.\n",
                                      preserveError.c_str());
                     }
+                    // S3：把"实际保下来的字节"如实打印出来（供真机核对计数器是否兑现）。
+                    if (preserveOnly || preserved) {
+                        std::fprintf(stderr,
+                                     "[Prefix SSD] v4 preserved-not-published: key=%s bytes=%llu staged=%zu "
+                                     "objects=%zu (%s).\n",
+                                     job->key.c_str(), (unsigned long long)cancelledPreservedBytes,
+                                     stagedCount, objectsCount,
+                                     preserveOnly ? "unprepared-staged" : "cancelled");
+                    }
                     std::lock_guard<std::mutex> doneLock(result->mutex);
                     result->finished = true;
                     result->ok = false;
-                    result->error = "v4_cancelled_oldest";
+                    // S3：不再一律报 v4_cancelled_oldest（1d 后已无取消）；未备菜的作业用专用错误串，
+                    // 由流水线两处按"良性"处理，避免把失败传染给无关请求。
+                    result->error = preserveOnly ? "v4_preserved_not_published" : "v4_cancelled_oldest";
                     result->done.notify_all();
                     return;
                 }
