@@ -2643,19 +2643,28 @@ std::string Qwen35PersistentCache::D2CopyIntoSlot(
 void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
     if (!ctx || ctx->cacheLen || !ctx->CanUsePagedPrefixCache() || !Qwen35LinearPrefixCacheEnabled() ||
         ctx->intParams["ssd_lookup_done"] || policy == "never") return;
-    if (!Ensure()) return;
-    ctx->intParams["ssd_lookup_done"] = 1;
-    // 【最快可用·核心】读路径长度门槛（2026-10-04 用户明令"以最快可用为目标"）。
-    // 长度不够 ⇒ 根本不查、不恢复 ⇒ 本请求与"不开缓存"完全同路径 ⇒
-    // 「开了不比不开慢」**由构造保证**（实测短/中文本开缓存反而慢 0.4~1.1s）。
-    // 一键回退：FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS=0。
+    // 【最快可用·核心】读路径长度门槛——**必须放在 `Ensure()` 之前**（2026-10-04 关键修正）。
+    // 实测反证（本轮 AB，tag=fastgate-b1）：门槛原先放在 `Ensure()` **之后**，3 个短请求
+    // （prompt 4102/6385/16379）已 `cached_tokens=0`（确实没读缓存），**却仍比"完全不开缓存"慢
+    // 9.5%~21.2%**。原因：它们虽然不读缓存，却已经把**整个缓存子系统拉起来了**——
+    // `Ensure()` 会打开 store（可能触发全量 control.log 重建）、起写线程与 io 线程、建协调器、
+    // 跑首轮自检；此后整个进程都在为它付代价。
+    // ⇒ 修正：先判长度，太短就**连 `Ensure()` 都不调用** ⇒ 全短请求的工作负载下缓存子系统
+    //    **根本不启动** ⇒ 该场景与 `--prefix_cache false` 走完全同一段代码
+    //    ⇒「开了不比不开慢」**由构造保证**（这次是真的：纯减少短请求要做的事，只减不增）。
+    // 依据（实测两口径交叉验证）：H−M 4K=+0.68~1.12s、6K=+0.42~0.74s、14K=+0.24~−0.08s、
+    // 60K=−8.12~−8.57s；最小二乘平衡点 11,256/10,818 tok、相邻插值 15,629/12,995 tok ⇒ 取上界 16384。
+    // 业界同构：LMCache `min_retrieve_tokens`（低于阈值则跳过检索、让引擎重算）。
+    // 一键回退：`FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS=0` ⇒ 回到旧行为。
     if (MinCacheContextTokens() > 0 && (int)ctx->allTokens.size() < MinCacheContextTokens()) {
         ++retrieveGated;
-        std::fprintf(stderr,"[Prefix SSD] retrieve_gated: prompt_tokens=%d min_context=%d gated=%llu (太短，本次不用缓存；与不开缓存同路径).\n",
+        std::fprintf(stderr,"[Prefix SSD] retrieve_gated: prompt_tokens=%d min_context=%d gated=%llu (太短，本次连 Ensure() 都不调用；与不开缓存同路径).\n",
                      (int)ctx->allTokens.size(),MinCacheContextTokens(),
                      (unsigned long long)retrieveGated.load(std::memory_order_relaxed));
         return;
     }
+    if (!Ensure()) return;
+    ctx->intParams["ssd_lookup_done"] = 1;
     try {
         int memoryPages = INT_MAX;
         for (int layer = 0; layer < model->block_cnt; ++layer)
