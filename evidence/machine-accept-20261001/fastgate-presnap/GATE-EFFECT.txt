@@ -1,0 +1,5 @@
+snapshot recorded (warm) = 29
+snapshot recorded (hit)  = 0
+retrieve_gated (warm)    = 3
+write_gated (warm)       = 0
+短请求快照（应为0）      = 7
