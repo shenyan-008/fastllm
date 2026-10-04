@@ -1,0 +1,8 @@
+SSD CPU 测试：真·两个 OS 进程争用同一 root（第二批收尾）
+
+- 新增 twoProcessesShareRoot：父进程持有 store 提交 3 笔 → 经 /proc/self/exe 再起一个自身进程
+  （环境变量 FASTLLM_TEST_CHILD_APPEND 指定同一 root）提交 3 笔 → 父进程再提交 1 笔 →
+  关闭重开断言 7 笔全在、RebuildIndex 成功（跨进程序号若重复此处必失败）。
+- main() 增加子进程模式；用例已注册进全量运行。
+- 实测：make -j36 disk_prefix_store_test make_exit=0、0 个 error；全量运行 **PASS disk_prefix_store_v4**
+  （含该用例）、0 条 FAIL。

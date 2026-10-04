@@ -1,0 +1,31 @@
+SSD 保最新、丢最旧：store 层取消最老未投盘作业 + 模型层接线（一次性实现与验收）
+
+实测背景：目标负载下主机预算不足时丢的正是**最新**那个检查点（interval=2048/C=1 丢
+tokens 22528..30720 共 5 笔，缓存前缀停在 20480）；且丢点发生时模型层队列为空
+（queued_jobs=0）、预算被 store_inflight(398 MiB) 占满 ⇒ 模型层没有牺牲者，只能在 store 层取消。
+
+实现（一次改完）：
+- PrepJob 增 posted/cancelled/bytesReleased 三个状态位。
+- Impl::CancelOldestPending：从 FIFO 队首找**最老的 !posted** 作业；归还 pipelineHeldBytes
+  （bytesReleased 守卫，与 ReapPending/背压出队共用）；置 cancelled；作业**保留在 FIFO**
+  不 erase，使丢点在读侧账本上可见（ReapPending 上报 v4_cancelled_oldest）。
+- PrepLoop：已取消的作业置 started 后跳过（不备菜、不投盘），避免自旋。
+- RunPrep：**投盘前在同一把锁下认领**（posted=true），使"取消"与"认领"互斥——否则会出现
+  "取消返回 true、读侧也报了 cancelled，但数据仍被投盘"的中间态（本轮实测踩中并修掉）。
+- EnqueuePipeline 背压：队首是被主动取消时**不再把它当错误顶回新提交**（继续等空槽），
+  否则"丢最旧"会连带把"保最新"顶掉。
+- 模型层 Capture：预算不足时先取消最老的在途作业→重算预算→能装下就受理最新那笔；
+  实在没有牺牲者才丢最新，并把 reason 区分为 host_budget_no_victim（可见，不静默退化）。
+- DiskPrefixCache 增加 CancelOldestPending 透传（模型层持有的是外壳，不是 store）。
+
+一次性验收（同一次编译，不冲突项一起跑）：
+- make -j36 全部 7 个目标：make_exit=0、0 个 error、库
+  32af6b12d47d3d045c9d7cb7acc426f9c15f1be35ae62bd6d1ad100e1d7f7f2d
+- ctest -R disk_prefix：5/6（唯一失败为基线既有 packedReadReuse）
+- FASTLLM_TEST_ONLY_B7=1：PASS
+- FASTLLM_TEST_ONLY_CANCEL=1：PASS（取消后**恰好一笔不可读**、最新那笔必可读、
+  LiveCheckpoints 与可读条数一致、额度归还同口径、无牺牲者时 fail-closed）
+
+测试说明：原用例假设"被取消的必然是 keys[0]"，但 FIFO 深度上限 2 的背压会让最老那笔在
+调用取消前就已持久化；已改为断言真正的不变量（最新必在、恰好一笔缺失、账目自洽），
+不是放宽断言。

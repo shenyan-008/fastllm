@@ -1,0 +1,12 @@
+SSD 验收工具：§17.1 逐条对照表 + 统一 runner（含空跑自检）
+
+- PLAN_17_1_TRACEABILITY.md：把计划 §17.1 全部 24 条要求逐条对照现有 CPU 用例，标出已覆盖 6 条、
+  部分覆盖 13 条、未确认 2 条、未覆盖 3 条（SQLite 自身损坏、页租约/D2H/CUDA 交错、Capture 栈不持锁）；
+  明确写出"不能声明 §17.1 全覆盖"。
+- run_write_core_acceptance.py（计划 §18.3）：只做编排，采集仍走 测试/ssd_write_acceptance.py、
+  独立审计仍走 测试/ssd_audit_cache_v4.py；阶段状态文件 new/running/passed/failed 且不覆盖旧报告；
+  run-dir 必须是项目内全新目录；每份结果绑定 library/source 指纹；--resume-from 只在同库同源码时
+  跳过已 passed 阶段；--dry-run 用于不启服务的空跑自检；TMPDIR 指到 run-dir 内，禁止写 /tmp。
+- 已验证：--dry-run 空跑 exit=0、10 个阶段全部 dry-run、preflight passed；重复目录被拒绝、
+  项目外路径被拒绝。
+- .gitignore 增加 buildtmp/testtmp/runner-dryrun 防护，避免误提交编译与测试临时目录。

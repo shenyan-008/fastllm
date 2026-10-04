@@ -1,0 +1,8 @@
+SSD 文档：定位'保最新'真机无效的真正根因（准入顺序）+ 修正方案
+
+- continue 修复后决定性复跑仍为 5/20/112 全部 host_budget_no_victim，与修复前逐项相同。
+- 根因：模型先 TryAdmit，预算不足时返回 CapacityUnavailable；而取消块的条件要求
+  admission==Accepted ⇒ 预算一满就根本不执行取消，reason 却仍打印 no_victim（看起来像找过）。
+- 修正方案：改为'先取消 → 释放字节后重跑 TryAdmit → 仍失败才丢最新'，并把 reason 拆成
+  三态（cancelled_then_still_full / host_budget_no_victim / host_budget）。
+- 附真机与 CPU 两侧验收断言。

@@ -1,0 +1,1 @@
+SSD 最终 CPU 复核：7 目标 0 错误、ctest 5/6、B7/CANCEL/SHARED 三专项全过、库指纹与冻结一致
