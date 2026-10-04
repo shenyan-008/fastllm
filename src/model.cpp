@@ -3,6 +3,14 @@
 #include "utils/streaming_load_budget.h"
 #include "utils/load_stage_timing.h"
 
+namespace fastllm {
+// 计时器的单一全局实例（见头文件注释）。
+LoadStageTiming &GetLoadStageTiming() {
+    static LoadStageTiming timing;
+    return timing;
+}
+}  // namespace fastllm
+
 #include "model.h"
 #include "fastllm.h"
 #include "executor.h"
@@ -1095,6 +1103,8 @@ namespace fastllm {
         struct FP8E4M3ToFP32Manager fp8e4m3tofp32;
 
         void CreateBufferWithScale(DataType dstType, SafeTensorItem &scale, SafeTensorItem *scale2 = nullptr) {
+            fastllm::GetLoadStageTiming().callsWithScale.fetch_add(1, std::memory_order_relaxed);
+            fastllm::ScopedLoadTimer _ownTimer(fastllm::GetLoadStageTiming().usWithScale);
             fastllm::ScopedLoadTimer _totalTimer(fastllm::GetLoadStageTiming().bufferTotalUs);
             fastllm::GetLoadStageTiming().bufferCalls.fetch_add(1, std::memory_order_relaxed);
             bool isScalarScale = scale.len == 1 && scale.shape.size() <= 1;
@@ -1271,6 +1281,7 @@ namespace fastllm {
 
                     buffer = new uint8_t[outputBytes];
                     memset(buffer, 0, outputBytes);
+                    const auto packT0 = std::chrono::steady_clock::now();
                     for (int i = 0; i < n; i++) {
                         const uint8_t *srcRow = packed.data() + (size_t)i * packedM;
                         uint8_t *dstRow = buffer + (size_t)i * scaleCols * blockBytes;
@@ -1287,6 +1298,13 @@ namespace fastllm {
                                 memcpy(dstBlock + 8, &curScale, sizeof(float));
                             }
                         }
+                    }
+                    {
+                        const auto packT1 = std::chrono::steady_clock::now();
+                        fastllm::GetLoadStageTiming().bufferPackUs.fetch_add(
+                            (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+                                packT1 - packT0).count(),
+                            std::memory_order_relaxed);
                     }
                     return;
                 }
@@ -1373,6 +1391,8 @@ namespace fastllm {
         }
 
         void CreateBufferWithAWQ(DataType dstType, SafeTensorItem &scale, SafeTensorItem &qzero) {
+            fastllm::GetLoadStageTiming().callsAwq.fetch_add(1, std::memory_order_relaxed);
+            fastllm::ScopedLoadTimer _ownTimer(fastllm::GetLoadStageTiming().usAwq);
             const int groupCnt = this->shape[0] / scale.shape[0];
             AssertInFastLLM(this->shape.size() == 2 && scale.shape.size() == 2 && qzero.shape.size() == 2,
                             "CreateBufferWithAWQ error: shape.size() should be 2.");
@@ -1451,6 +1471,8 @@ namespace fastllm {
 
         void CreateBufferWithPackedInt4Group(SafeTensorItem &scale, int groupCnt,
                                              DataType dstType) {
+            fastllm::GetLoadStageTiming().callsInt4Group.fetch_add(1, std::memory_order_relaxed);
+            fastllm::ScopedLoadTimer _ownTimer(fastllm::GetLoadStageTiming().usInt4Group);
             AssertInFastLLM(this->dtype == "I32" && this->shape.size() >= 2 &&
                             scale.shape.size() >= 2,
                             "CreateBufferWithPackedInt4Group error: invalid weight or scale tensor.");
@@ -1645,6 +1667,8 @@ namespace fastllm {
         }
 
         void CreateBuffer(DataType dstType) {
+            fastllm::GetLoadStageTiming().callsCreateBuffer.fetch_add(1, std::memory_order_relaxed);
+            fastllm::ScopedLoadTimer _ownTimer(fastllm::GetLoadStageTiming().usCreateBuffer);
             fastllm::ScopedLoadTimer _totalTimer(fastllm::GetLoadStageTiming().bufferTotalUs);
             fastllm::GetLoadStageTiming().bufferCalls.fetch_add(1, std::memory_order_relaxed);
             //printf("read %s from %s [%llu %llu] (%f M)\n", this->tensorName.c_str(), this->fileName.c_str(), this->data_offsets[0], this->data_offsets[0] + this->bytes, (float)this->bytes / 1e6);
