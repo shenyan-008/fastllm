@@ -1,0 +1,17 @@
+[Prefix SSD] v4-durable: key=47639f5783dfaf429f4afea2f25a924e65d46bf487e4efa0b5a48c2eaf47a7cb seq=4 objects_bytes=108914 accept_to_durable_ms=7.15 wall=2026-10-04T10:52:56.483
+[Prefix SSD] v4-durable: key=df8e4d9a0c882ec8cc5e37f2bbff175ab396c2fb7e65e126c12e410698975de9 seq=8 objects_bytes=149953 accept_to_durable_ms=13.77 wall=2026-10-04T10:52:56.491
+PROBE wrote: key2048 blocks=8 tokens=2048; key4096 blocks=16 tokens=4096
+PROBE restore(2048): chain_tip=1e6705086e370d15 block_count=8 chained_tokens=2048 kv_bundles=16 (expect 16)
+PROBE restore(2048): kv_byte_identical=1
+PROBE restore(2048): linear_bytes=1024 linear_object_bytes=1024 linear_ok=1
+PROBE restore(4096): block_count=16 kv_bundles=32 (expect 32) identical=1
+PROBE state-object bytes: 8blocks=829 16blocks=830 (delta=1) → 不随上下文增长
+PROBE shared-blocks: first8_chain_and_object_equal=1 blocks_table_rows=16 (expect 16 = 8 shared + 8 new)
+PROBE after rebuild: selfcheck_missing=0 details= blocks_rows=16
+PROBE after rebuild: restore(4096) kv_bundles=32
+PROBE after compact: restore(2048)=16 restore(4096)=32 both_ok=1 blocks_rows=16
+[Prefix SSD] v4-durable: key=c691a68d7a7c28375c3ef977395a406c0446260d220586267a51de1a07c75c69 seq=4 objects_bytes=107168 accept_to_durable_ms=4.82 wall=2026-10-04T10:52:56.650
+[Prefix SSD] v4-durable: key=0d05670552e5bf4f137fca202fd2ad56049d7926d10c24fe0bee768457510a6e seq=8 objects_bytes=41632 accept_to_durable_ms=4.77 wall=2026-10-04T10:52:56.658
+PROBE write-once: second_commit_log_growth=16384 block_object_bytes=41013 (growth 必须 < 块总字节)
+PROBE parent-missing: accepted=1 reaped_ok=0 error=v4_block_parent_missing
+PROBE PASS failures=0

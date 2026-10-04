@@ -40,3 +40,16 @@
 
 - `build-rewrite/ssd-throughput-v4/output-ab-t1-i256-a4/hitvsmiss/{H,H2,M}/**/server.log` 全量（合计约 331 KB）：本轮**未**整份复制（体积），已用 `WRITE-SKIPPED-LINES.txt` 抽提关键行；如需全量可另行复制。
 - `build-rewrite/ssd-throughput-v4/grain-probe-t1-i256-a4/t1-i256-a4-grain/cache/`、`build-rewrite/ssd-throughput-v4/one-session-t1-i256-a4/t1-i256-a4/cache/`（落盘缓存本体）：属运行产物，未复制。
+
+## 补录（2026-10-04）：`.log` 的副本说明
+
+仓库 `.gitignore:1` 为 `*.log`（全局忽略）⇒ 原始 `.log` 无法入库。按本仓既有写法（证据以 `.txt` 承载），
+已把本轮**全部** `.log` 逐字节复制为同名 `.log.txt` 并入库：
+
+- `run-data/routeb-probe.log.txt`（门⑤ 原始输出）、`run-data/audit.log.txt`（门⑥ 原始输出）
+- `grain-probe-data/server.log.txt`（阶段0 探针服务端完整日志＝粒度原始证据）
+- `ab-data/H-warm-server.log.txt`、`ab-data/H-hit-server.log.txt`（门④ H 阶段服务端日志，`ssd_pin_window_budget` 的上下文来源）
+- 包装器五段日志：`one-session.log.txt`、`nohup.log.txt`、`t1-i256-a4-main.log.txt`、
+  `t1-i256-a4-grain-probe.log.txt`、`output-ab-{H,H2,M,compare}.log.txt`
+
+未复制为 `.txt` 的（如实声明）：`H2/hit/server.log`、`M/server.log`（其 `write_skipped=0`，摘要已入库）。
