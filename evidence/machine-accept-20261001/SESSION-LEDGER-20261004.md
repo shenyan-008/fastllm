@@ -543,3 +543,22 @@ H 相位命中（正式口径）：`4096 / 6144 / 14336 / 59392`（a-15：60587�
 
 **注意（一致性）**：仓内快照 `fastllm-ssd-rewrite/evidence/tools/ssd_random_seg_acceptance.py` **未改动**，它记录的是改前版本（历史跑的请求集对应它）。**两者自此分叉**：跑新验收必须用 `/mnt/nvme/LLM/0925/测试/` 那份。若将来要比对旧轮，必须按 md5 选对副本。
 - **改后（新验收用）**：`/mnt/nvme/LLM/0925/测试/ssd_random_seg_acceptance.py` md5=`82eb5ca58e490cc9370ba24765d4a77c`
+
+## §26 部署命令"旧版"定位与最新版产出（2026-10-04）
+
+**用户指出：**"当前这个部署命令还是旧版的"、"我要的是最新版本的部署命令"。**用户是对的**，定位如下。
+
+**旧版证据（`测试/ssd_write_acceptance.py` 运行时常量，实际生效值由 `environment()` 打印）：**
+```
+TOOLS      = /mnt/nvme/LLM/0925/fastllm/build-ssd/tools                  ← 旧 build-ssd
+PYTHONPATH = …/fastllm/build-ssd/tools:…site-packages                    ← 旧包路径
+TMPDIR / CUDA_CACHE_PATH / TRITON_CACHE_DIR / XDG_CACHE_HOME
+           = …/fastllm/build-ssd/ssd-throughput-20260928/…               ← 2026-09-28 的老跑目录
+```
+⇒ Python 侧包与临时目录全指向旧 `build-ssd`；只有 `.so` 由 `ssd_random_seg_acceptance.py:95` 的 `SSD_LIB` 强制指向新库 ⇒ **混用**（包旧、库新），不是"最新版"。
+
+**最新版产出：** `evidence/machine-accept-20261001/SSD-CACHE-DEPLOY-LATEST.sh`
+- 与旧版的**唯一差别**：Python 包路径 / TMPDIR / cuda-cache / triton-cache / xdg-cache / cache 目录，全部改为当前 `fastllm-ssd-rewrite/build-rewrite/…`；
+- 其余（线上 env 前缀：工具调用 `FT_TOOLCALL_*`、多模态 `FASTLLM_MULTIMODAL_PREFIX_CACHE=1`、NUMA、dflash 草稿设备、serving warmup、`--image_embedding_cache 2g`、`--gpu_mem_ratio 0.96`、`--kv_cache_dtype fp8_e4m3`、`--low_gpu_mem`、`--max_batch 8`、`--tp 0,1,2,3`、模型/草稿路径）**原样保留，未增删**；
+- SSD 开关**显式写死**（`SELFCHECK=1`、`CHECKPOINT_INTERVAL`、`CHECKPOINT_JOBS=8`）＋ CLI 显式 `--prefix_cache_storage_version 4`；
+- 库 SHA256 锚定在文件头注释里。
