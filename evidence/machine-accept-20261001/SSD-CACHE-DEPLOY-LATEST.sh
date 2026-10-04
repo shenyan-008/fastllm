@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# ============================================================================
-# SSD 前缀缓存 · 最新版部署命令（2026-10-04）
-# 与旧版的唯一差别 = 把 Python 包路径 / 临时目录 / 缓存目录 从旧的
-#   /mnt/nvme/LLM/0925/fastllm/build-ssd/...（9 月）换成当前
-#   /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/...
-# 其余口径（线上 env 前缀、模型/草稿/tp/参数）一律照旧，不擅自增删。
-# 库锚定：build-rewrite/tools/ftllm/libfastllm_tools.so
-#   SHA256=c82282b1a9397b99d01f28174fadf3a870daf2e97de4c31dc27640197130349f
-# ============================================================================
+# ############################################################################
+# ⚠️ 警告：本文件**不是**任何记录中的"最新版部署命令"。
+#   它是本 AI 于 2026-10-04 依据当前代码**自行拼装**的产物，**从未运行过**，
+#   且以下部分**没有任何记录背书**：PYTHONPATH/TMPDIR 改到 build-rewrite、
+#   磁盘/间隔/端口/可见卡取值、以及缺少 rewrite 新增开关的显式值。
+#   **禁止直接用于部署或验收**；使用前必须由用户提供权威"最新版"并逐项核对。
+#   唯一有出处的事实＝当前代码 测试/ssd_write_acceptance.py 的
+#   environment() 与 server_cmd() 原样输出（见台账 §26 更正条目）。
+# ############################################################################
 set -euo pipefail
 REPO=/mnt/nvme/LLM/0925/fastllm-ssd-rewrite
 RUN=${RUN:-/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/one-session-${TAG:-deploy}}
