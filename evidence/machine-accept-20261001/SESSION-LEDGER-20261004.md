@@ -139,3 +139,19 @@
 | 回退备份（`disk_prefix_cache.cpp` 四版本、各文件改动前副本、`SHA256-BEFORE.txt`、A/B 与 10 次回归日志） | `fastllm-ssd-rewrite/.scratch-prebatch0-20261003/` | 未跟踪；内容与 git 历史中的提交等价，可按需 `git add -f` 入库 |
 | 本会话构建/CPU 临时目录 | `fastllm-ssd-rewrite/.scratch-cpured-20261004-002156/` | 未跟踪；**关键日志已复制进 `session-logs-20261004/` 并入库** |
 | 构建产物与 run 目录（`.so`、`*.o`、`ssd-throughput-v4/one-session-*` 含 `state.json`/`summary.json`/`hit-*.json`） | `fastllm-ssd-rewrite/build-rewrite/` | `.gitignore` 明确忽略 `/build*`；**其指纹由 `BASELINE-FROZEN.json` 与各报告逐字转录记录**（`STAGE-REPORT.md` 已转录 a5 的判据行与重启重放值） |
+
+---
+
+## 10. 落盘缺口修复记录（2026-10-04）
+
+用户追问"有效可靠的数据落盘了吗"。逐项实测核对（磁盘＋`git ls-files`）结果：本会话的阶段报告、
+核对记录、会话台账、项目根记录副本、T1 a1–a5 原始日志、`t1-i256-a1` 报告与日志、`session-logs-20261004`
+**均已入库**；但查出**一处缺口**：
+
+- **当前基线 manifest 未归档**：它只写在 `.gitignore` 忽略的 `build-rewrite/BASELINE-FROZEN.json`
+  （`git_head=58d88bea…`、库 `fe210552…`、sha256 `0f1ff9b02a102389…`），而 `evidence/machine-accept-20261001/`
+  下的归档副本仍是 **2026-10-02 的旧版**（`git_head=9584fc37…`）。
+  合同（`ONE-RUN-CONTRACT.md` §5）明写：manifest 跑时写入被 gitignore 的路径，**跑后复制进 `evidence/`**。
+- 处置：新增 **`evidence/machine-accept-20261001/BASELINE-FROZEN-20261004.json`**（与 live 副本逐字节一致的带日期归档；
+  既有 `BASELINE-FROZEN.json` 为冻结的历史归档，不覆盖）。
+- **流程补强**：此后每次重冻后**必须**把 live manifest 归档进 `evidence/`（带日期），否则基线只存在于 gitignore 路径、不进版本库。
