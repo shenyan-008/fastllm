@@ -10232,6 +10232,24 @@ namespace fastllm {
     }
 
     bool Qwen3_5Model::TryRecordPagedPrefixCacheExtra(ResponseContext *context) {
+    // 【最快可用·关键修正 2026-10-04】门槛必须早于"做快照"。
+    // 实测（H 与 M 两个服务日志的消息签名对比，tag=fastgate-ensurefirst）：
+    //   H（缓存开着、短请求已被门槛拦掉写盘）：`snapshot recorded` **12 条**、`write_gated` 12 条；
+    //   M（完全不开缓存）：`snapshot recorded` **0 条**。
+    // ⇒ 被拦下的短请求**照样执行了状态快照拷贝**（下面 for 循环里 48 个线性层的卷积缓存
+    //   {1,9216,4} + 循环状态 {1,48,128,128}，按单层 ≈3.14 MiB 计、48 层 ≈151 MiB/次），
+    //   而 M 从不做。这正是"读侧/Ensure 侧怎么拦都无效"的原因：代价在**写侧的拍快照**上。
+    // 因此：长度不够 ⇒ **连快照都不做**（既不读也不拍），让短请求与 `--prefix_cache false` 同路径。
+    // 与读/写门槛同源：同一个 env `FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS`（默认 16384；=0 关闭）。
+    {
+        static const int minContextTokens = [] {
+            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS");
+            if (text == nullptr) return 16384;
+            const int parsed = std::atoi(text);
+            return parsed > 0 ? parsed : 0;
+        }();
+        if (minContextTokens > 0 && (int)context->allTokens.size() < minContextTokens) return false;
+    }
         if (context == nullptr ||
             !context->CanUsePagedPrefixCache() ||
             !Qwen35LinearPrefixCacheEnabled() ||
