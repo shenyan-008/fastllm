@@ -638,6 +638,14 @@ void FaultPoint(const char *name) {
     (void)name;
 #endif
 }
+// D5-b1（2026-10-04）**已撤销**：曾计划在 actor"认领前"加一个按 key 阻塞的测试闸门来验
+// 主#6（actor 认领条件＝"取消 或 仍持 staged"）。核对后确认该前提**错误**：认领点之前
+// `job->staged` 已被 move 进 `objects` 并清空（见 :3222/:3270 一带），故该处 `preserveOnly`
+// 恒为 false，闸门**创造不出**保字节条件；真正的触发路径是"**备菜前被丢弃**"——
+// `PreserveBeforeDropLocked`（:2750，调用点 :2798 prune-finished-head / :2829 reap-pending /
+// **:2868 enqueue-backpressure**）。因此按"最小化改动"删掉闸门（它反而在 actor 路径上引入
+// 一个阻塞点），主#6/#7 的用例改挂**背压出队**场景，断言面用 `Profile()` 的
+// `preserved_on_drop` / `unpreserved_drops` / `preserve_flush_failures`（:5599-5602）。
 thread_local std::string startupManifest;
 } // namespace
 
@@ -3271,7 +3279,19 @@ struct DiskPrefixV4Store::Impl {
                     for (auto &object : job->objects) preserve(object.hash, object.kind, std::move(object.bytes));
                     job->objects.clear();
                     bool preserveFlushFailed = false;
-                    if (preserved && !FlushObjects(preserveError)) {
+                    bool preserveFlushOk = !preserved || FlushObjects(preserveError);
+#ifdef FASTLLM_DISK_PREFIX_CACHE_TESTING
+                    // D5-b2（2026-10-04 用户批准方案A，TESTING-only）：**确定性**注入"保字节写盘失败"，
+                    // 供主#7 断言"S3b 的失败不再被吞"。为什么不用 LD_PRELOAD 注入器：它只 hook
+                    // write/fdatasync 且靠 `INJECT_SKIP` 按**调用次数**校准（非按 callsite），确定性弱；
+                    // 这里直接把本次判为失败，并走下面**同一条**真实失败分支（计数、日志、错误串都不变）。
+                    if (preserveFlushOk && preserved &&
+                        std::getenv("FASTLLM_DISK_CACHE_FAIL_PRESERVE_FLUSH") != nullptr) {
+                        preserveFlushOk = false;
+                        preserveError = "v4_preserve_flush_failed_injected";
+                    }
+#endif
+                    if (preserved && !preserveFlushOk) {
                         // S3b（2026-10-03 用户批准）：保字节**必须闭环**——写盘失败不能只打一行日志
                         // 就当保住了。这里置硬失败标志：既不把它当"良性"，也让它可计数、可审计。
                         preserveFlushFailed = true;

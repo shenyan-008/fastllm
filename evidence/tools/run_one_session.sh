@@ -40,14 +40,26 @@ INTERVAL="${ONE_SESSION_INTERVAL:-256}"
 DISK_GB="${ONE_SESSION_DISK_GB:-128}"
 TRAFFIC="${ONE_SESSION_TRAFFIC:-16}"
 CONCURRENCY="${ONE_SESSION_CONCURRENCY:-3}"
+# D5-a（2026-10-04 用户批准方案A）：口径**分层**。门③ 的唯一硬约束是 **interval=256**
+# （驱动 测试/ssd_random_seg_acceptance.py:733 明写"仅 --interval 256 下判合同门③"；驱动内
+# 并无 token 规模校验）。规模只决定"能否达到 99%/95%"的算术余地：interval=256 时尾差最大
+# 255 token ⇒ 99% 需单请求 ≥25500 token（32K 档），95% 需 ≥5100（8K 档）。
+# 故分三档，而不是"凡非 T2 口径一律不得判门③"（旧写法会把"interval=256 但规模小"也一刀切禁掉）：
+#   T2                ：interval=256 且 4 个规模参数全等于正式口径 ⇒ 正式验收，不写标记
+#   PRE-T2-PROBE      ：interval=256 但规模/参数不同 ⇒ 可给门③**早期读数**，**不替代** T2
+#   GATE3-UNAVAILABLE ：interval≠256 ⇒ **不得判门③**（该口径下 0.99 结构性不可达）
 IS_T2=1
-[ "$FINAL_TOKENS" = 256000 ] && [ "$INTERVAL" = 256 ] && [ "$DISK_GB" = 128 ] \
+[ "$FINAL_TOKENS" = 256000 ] && [ "$DISK_GB" = 128 ] \
   && [ "$TRAFFIC" = 16 ] && [ "$CONCURRENCY" = 3 ] || IS_T2=0
-if [ "$IS_T2" = 0 ]; then
-  echo "[one-session] ⚠️ 参数≠T2 正式口径：final-tokens=$FINAL_TOKENS interval=$INTERVAL disk-gb=$DISK_GB traffic=$TRAFFIC concurrency=$CONCURRENCY" | tee -a "$LOG_DIR/one-session.log"
-  echo "[one-session] ⚠️ 本跑产物【不得用于判门③】（压缩额度下命中率口径与 T2 不同）" | tee -a "$LOG_DIR/one-session.log"
-  echo "NOT-FOR-GATE3 final_tokens=$FINAL_TOKENS interval=$INTERVAL disk_gb=$DISK_GB traffic=$TRAFFIC concurrency=$CONCURRENCY" \
+if [ "$INTERVAL" != 256 ]; then
+  echo "[one-session] ⚠️ interval=$INTERVAL ≠ 256 ⇒ 本跑**不得判门③**（门③ 只在 interval=256 下判定）" | tee -a "$LOG_DIR/one-session.log"
+  echo "GATE3-UNAVAILABLE reason=interval_neq_256 interval=$INTERVAL final_tokens=$FINAL_TOKENS" \
     > "$LOG_DIR/${TAG}-NOT-FOR-GATE3.marker"
+elif [ "$IS_T2" = 0 ]; then
+  echo "[one-session] ⚠️ 参数≠T2 正式口径：final-tokens=$FINAL_TOKENS interval=$INTERVAL disk-gb=$DISK_GB traffic=$TRAFFIC concurrency=$CONCURRENCY" | tee -a "$LOG_DIR/one-session.log"
+  echo "[one-session] ℹ️ 本跑为 PRE-T2-PROBE：interval=256 ⇒ 可给门③**早期读数**（规模够时），但**不替代 T2 正式验收**" | tee -a "$LOG_DIR/one-session.log"
+  echo "PRE-T2-PROBE interval=256 final_tokens=$FINAL_TOKENS disk_gb=$DISK_GB traffic=$TRAFFIC concurrency=$CONCURRENCY" \
+    > "$LOG_DIR/${TAG}-PRE-T2-PROBE.marker"
 fi
 
 # ---------- 阶段 1：主验收 ----------
