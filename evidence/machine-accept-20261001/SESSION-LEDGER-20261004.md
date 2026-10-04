@@ -440,3 +440,19 @@ H 相位命中（正式口径）：`4096 / 6144 / 14336 / 59392`（a-15：60587�
 2. **可见性语义（A-4 前置）**：可见性发布点 = **SQLite `roots` 事务提交**（`disk_prefix_cache.cpp:4499-4502` 写 `live=1`、`:4518` commit），所有读路径都要求 `r.live=1`。**检查点自身对象字节的 fdatasync 严格早于 COMMIT/roots** ⇒ 未读到"先可见、后落字节"窗口。**但存在一处（推断，未实测）例外**：发布前可达性闸门（`:4391-4437`）接受"仅在 `IsPending`(`:4419`) 或仅被 FIFO 在途作业持有(`inFlightStaged :4394-4404`) "的引用 ⇒ 若引用只由这两类承载，则 roots 可见时字节尚未 durable，进程若在两者之间退出理论上仍可复现历史签名"发布时对象就缺"。**这正是 A-4「写好才挂出来」该收口的地方。**
 3. **`CancelOldestPending` 删除字节数 = 0**（`cache.cpp:2905-2964`：只 `pipelineHeldBytes -=` 与 `bytesReleased=true`，**不 erase 作业、不清 pending、不删 objects 行、不改 roots**；全文件无 `cancelled.store(true)`）⇒ **长期挂账的 A3 残留「#9 取消保字节覆盖范围未核实」就此关闭：取消不删任何字节，因此不可能删掉被别的检查点引用的分片。**
 4. **hybrid 分组（我上一轮列为待核实项）⇒ 判定「不适用」**：本仓库 Qwen3.5 确为 hybrid（64 层 = **48 层 gated-DeltaNet 线性注意力** + **16 层标准注意力**，标准层号 3,7,11,…,63；无滑窗、无 Mamba），但线性状态（conv 缓存 `{1,9216,4}` + 循环状态 `{1,48,128,128}`）与标准 KV **已打包进同一条检查点记录、同一次 `Commit` 原子提交**（`.inc:2265-2272`），恢复时全 48 层 + 全 16 层刚性校验通过才发布快照（`.inc:2790-2791/3016/3034-3037`）⇒ **不存在 LMCache `--separate-object-groups` 所针对的"循环状态无法独立缓存"结构**。代价只是命中/淘汰粒度较粗，不是字节正确性缺口。**须守住的不变量**：`qwen3_5.cpp:23266` 那道"必须先找到线性快照"的门控——改动 `QueryPagedPrefixCacheExtra` 语义会绕开它，从而产生"KV 命中但线性状态陈旧"的危重错误。
+
+## §21 最快可用：读路径长度门槛（2026-10-04，用户明令"以最快可用为目标"）
+
+**改动（`src/models/qwen3_5_persistent.inc`）**：新增 `MinCacheContextTokens()`（env `FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS`，**默认 16384**，显式 0 关闭）；读侧在 `Prepare` 入口（`Ensure()` 之后、任何查表/读盘之前）判断 `prompt_tokens < 阈值 ⇒ 直接 return`（不查、不恢复 ⇒ 与"不开缓存"完全同路径）；写侧 `WriteMinContextTokens()` 改为**与读侧同源**（同一旋钮）；新增计数 `retrieveGated`、日志行 `retrieve_gated`。
+
+**阈值依据（本轮实测两口径交叉验证）**：H−M 在 4K=+0.68~1.12s、6K=+0.42~0.74s、14K=+0.24~−0.08s、60K=−8.12~−8.57s；最小二乘平衡点 11,256/10,818 tok，相邻插值 15,629/12,995 tok ⇒ 取上界 **16384**。
+
+**业界同构**：LMCache `min_retrieve_tokens`（"如果需要加载的 token 数低于此值，LMCache 将跳过检索，并让推理引擎重新计算它们"）。
+
+**为什么这是"最快可用"**：长度不够时不走缓存 ⇒ 该请求耗时**在定义上等于**实测的"不开缓存"那一组 ⇒「开了不比不开慢」**由构造保证**，不需要先定位那 1.8s 的根因。
+
+**不解决**：短请求只是不再拖后腿（拿不到好处）；256K 崩（目标③）另计。
+
+**一键回退**：`FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS=0`。
+
+**验收（零 GPU）**：`make -j36` rc=0、`error:` 0、`Built target fastllm_tools`；CPU 单测 coordinator_contract/format/hostlimit/storage/store 全 rc=0。首次编译 1 处报错（`auto gated = ++atomic` 返回整数、误用 `.load()`）已修，二编通过。

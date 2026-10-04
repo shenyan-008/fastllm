@@ -170,6 +170,26 @@ class Qwen35PersistentCache {
         }();
         return value;
     }
+    // 【最快可用·核心】读/写共用的「上下文长度门槛」（2026-10-04 用户明令"以最快可用为目标"）。
+    // 依据（本轮实测，两种口径交叉验证）：命中量 < ~1.1–1.6 万 token 时，省下的重算时间 **小于**
+    // 恢复的固定开销 ⇒ 短/中文本开缓存反而更慢（实测 H−M：4K **+0.68~1.12s**、6K **+0.42~0.74s**、
+    // 14K +0.24~−0.08s；只有 60K **−8.12~−8.57s**）。最小二乘平衡点 11,256/10,818 tok，
+    // 相邻插值 15,629/12,995 tok ⇒ 取上界 **16384** 作保守阈值。
+    // 做法（读侧，Prepare）：长度不够 ⇒ **根本不查、不恢复** ⇒ 该请求与"不开缓存"完全同路径
+    // ⇒「开了不比不开慢」**由构造保证成立**，不依赖任何调试或根因定位。
+    // 业界同构：LMCache `min_retrieve_tokens` 原文——"如果需要加载的 token 数低于此值，LMCache 将
+    // 跳过检索，并让推理引擎重新计算它们"（https://docs.lmcache.ai/zh_CN/production/performance_tuning.html ）。
+    // 做法（写侧，同源）：短请求既不用缓存也不写缓存（写了也永远不可能被**有利地**读回，纯增写盘量）。
+    // 一键回退：`FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS=0` ⇒ 回到旧行为（读写都不设门槛）。
+    static int MinCacheContextTokens() {
+        static const int value = [] {
+            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS");
+            if (text == nullptr) return 16384;          // 默认开：实测平衡点上界
+            const int parsed = std::atoi(text);
+            return parsed > 0 ? parsed : 0;             // 显式 0 = 关闭门槛
+        }();
+        return value;
+    }
     // A-1（2026-10-04，本次改动；业界对齐的"只记值得记的"＝写盘门槛）。
     // 业界一手依据（本次实抓正文）：
     //   · vLLM `store_threshold` = "**Min lookups before a block is offloaded**"（默认 0；>0 即门槛），
@@ -179,20 +199,12 @@ class Qwen35PersistentCache {
     //     up only frequently accessed data"。
     //   · Dynamo KVBM `offload.g2_to_g3` 策略 `pass_all` / `presence` / `presence_lfu`
     //     （`presence_lfu.min_lfu_count` 默认 **8**）。
-    // 我方额外依据（实测）：读盘 ≪ 重算**只在长上下文成立**——AB 四点拟合盈亏平衡 ≈10,500 命中
-    // token，短请求写盘纯亏（这正是 A2 短请求负收益的来源之一）。因此第二个门槛按"请求总上下文
-    // 长度"来卡，比按"块复用次数"更对症。
-    // 两个门槛**默认 0 = 关闭**（保持既有行为，便于 A/B 与一键回退）；建议值：context=10900、reuse=0。
+    // 我方额外依据（实测）：读盘 ≪ 重算**只在长上下文成立**——AB 四点拟合盈亏平衡 ≈10,800~15,600
+    // token，短请求写盘纯亏（这正是 A2 短请求负收益的来源之一）。
+    // **与读侧同源**（同一个 `MinCacheContextTokens()`，默认 16384）：短请求既不读也不写。
     // 纪律：**刻意不写**不等于丢点 ⇒ 打印 `write_gated`（**不是** `write_skipped`）并单独计数，
     //       以免污染判据①（zero write_skipped）与合同"degraded=0"。
-    static int WriteMinContextTokens() {
-        static const int value = [] {
-            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_WRITE_MIN_CONTEXT_TOKENS");
-            const int parsed = text != nullptr ? std::atoi(text) : 0;
-            return parsed > 0 ? parsed : 0;
-        }();
-        return value;
-    }
+    static int WriteMinContextTokens() { return MinCacheContextTokens(); }
     static int WriteMinReuse() {
         static const int value = [] {
             const char *text = std::getenv("FASTLLM_PREFIX_CACHE_WRITE_MIN_REUSE");
@@ -310,6 +322,8 @@ class Qwen35PersistentCache {
     //   writeGated   ：因**刻意不写**而跳过的检查点数（**不计入丢点**，另打 write_gated 行）。
     std::map<std::string,int> writeReuseSeen;
     std::atomic<uint64_t> writeGated{0};
+    // 【最快可用】读侧被长度门槛拦下（不查不恢复）的请求数。刻意不计入任何失败计数。
+    std::atomic<uint64_t> retrieveGated{0};
     // R1（2026-10-02）写路径并发化：**每个 worker 一条 FIFO**。同一 ExportState（同一请求）
     // 的检查点按地址亲和固定到同一条 lane ⇒ 同请求串行（writer/kv 累积与提交顺序不变），
     // 不同请求分布到不同 lane 并行。队列上限仍是全局 16（queuedJobs），语义不变。
@@ -2631,6 +2645,17 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         ctx->intParams["ssd_lookup_done"] || policy == "never") return;
     if (!Ensure()) return;
     ctx->intParams["ssd_lookup_done"] = 1;
+    // 【最快可用·核心】读路径长度门槛（2026-10-04 用户明令"以最快可用为目标"）。
+    // 长度不够 ⇒ 根本不查、不恢复 ⇒ 本请求与"不开缓存"完全同路径 ⇒
+    // 「开了不比不开慢」**由构造保证**（实测短/中文本开缓存反而慢 0.4~1.1s）。
+    // 一键回退：FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS=0。
+    if (MinCacheContextTokens() > 0 && (int)ctx->allTokens.size() < MinCacheContextTokens()) {
+        ++retrieveGated;
+        std::fprintf(stderr,"[Prefix SSD] retrieve_gated: prompt_tokens=%d min_context=%d gated=%llu (太短，本次不用缓存；与不开缓存同路径).\n",
+                     (int)ctx->allTokens.size(),MinCacheContextTokens(),
+                     (unsigned long long)retrieveGated.load(std::memory_order_relaxed));
+        return;
+    }
     try {
         int memoryPages = INT_MAX;
         for (int layer = 0; layer < model->block_cnt; ++layer)
