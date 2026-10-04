@@ -1,0 +1,325 @@
+[Prefix SSD] v4 open: catalog was corrupt (cache_sql_exec:file is not a database code=26); renamed to *.corrupt-1791077440 and rebuilding from the control log.
+[Prefix SSD] control log torn tail truncated: 12352 -> 12288 bytes (append unblocked).
+[Prefix SSD] v4 admission eviction: evicted_for_admission=1 incoming=8416 live=0 quota=8704.
+v4 store test root: "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/.scratch-cpured-20261004-002156/a4-disk_prefix_store_test-Qe8v/fastllm-v4store-test-RYhfYn"
+[Prefix SSD] v4-durable: key=2690651b6698b425161ec8b0cb49aea818419e750e81277dac093f0693a15fe9 seq=4 objects_bytes=1024 accept_to_durable_ms=1.63 wall=2026-10-04T09:30:40.181
+[Prefix SSD] v4 admission eviction: evicted_for_admission=1 incoming=8416 live=0 quota=8704.
+[Prefix SSD] v4-durable: key=634bcb1b591d31d5a4f43805f3e3a23b9391d80cd937fd8ce5b215b566880b18 seq=9 objects_bytes=8192 accept_to_durable_ms=4.00 wall=2026-10-04T09:30:40.185
+[Prefix SSD] v4 rescued-uncommitted-bytes: key=c98ba3e2d5d533e419852689b0ff854df1e6796dd77c9f8f0a609554b2a6eb6f objects=1 bytes=64 (checkpoint NOT published).
+[Prefix SSD] v4-durable: key=49f839e66098f0a5bb4edba3b2feab824a7a1437f1261934db0b0f829869351d seq=4 objects_bytes=300281 accept_to_durable_ms=6.51 wall=2026-10-04T09:30:40.220
+[Prefix SSD] v4-durable: key=6ab9f1eb8f7d3388f4f9d586f66e99fd54080df2c446f0e58668b09c08a16dd0 seq=4 objects_bytes=3072 accept_to_durable_ms=3.95 wall=2026-10-04T09:30:40.266
+[Prefix SSD] v4-durable: key=6ab9f1eb8f7d3388f4f9d586f66e99fd54080df2c446f0e58668b09c08a16dd0 seq=4 objects_bytes=1024 accept_to_durable_ms=1.41 wall=2026-10-04T09:30:40.283
+[Prefix SSD] v4-durable: key=015f7e6bc5aeaf483724089e9252cc13b50951a6b69412522765cff4d780306e seq=8 objects_bytes=2048 accept_to_durable_ms=1.23 wall=2026-10-04T09:30:40.285
+[Prefix SSD] v4 admission eviction: evicted_for_admission=1 incoming=4320 live=2048 quota=6656.
+[Prefix SSD] v4-durable: key=2f5052c9fd15b19a18c584d01363568198613f0c34e84409ef7938709a159ec2 seq=13 objects_bytes=4096 accept_to_durable_ms=1.81 wall=2026-10-04T09:30:40.287
+[Prefix SSD] v4-durable: key=ac72368a586a18c19088393573ce03074b8e8a4d8c21add8729af1890a407e52 seq=4 objects_bytes=129 accept_to_durable_ms=2.00 wall=2026-10-04T09:30:40.305
+[Prefix SSD] v4-durable: key=ef134f2a180ba05de91ab32d2976f51de13b68d823ea784171b1b0dafee67be4 seq=8 objects_bytes=129 accept_to_durable_ms=1.27 wall=2026-10-04T09:30:40.306
+[Prefix SSD] v4-durable: key=9328a9dc66caf8eb870451eb1879730a4281b7693a3dcb87cb2d58d7cfb5bad3 seq=12 objects_bytes=129 accept_to_durable_ms=3.12 wall=2026-10-04T09:30:40.309
+[Prefix SSD] v4-durable: key=eab817087de37b4d5920b194489c5b7f9a0b4d44e9519c08d1aaab7ed53a5b69 seq=16 objects_bytes=129 accept_to_durable_ms=1.51 wall=2026-10-04T09:30:40.311
+[Prefix SSD] v4-durable: key=59a5a0c7c39734d9c3359438fe114555c618f012aea84f3e4933246f7795575d seq=20 objects_bytes=129 accept_to_durable_ms=1.33 wall=2026-10-04T09:30:40.312
+[Prefix SSD] v4-durable: key=b3d8acb98c59e4a872d0a43cb21135c13bc7f599b64918059771d2544242cc6a seq=24 objects_bytes=129 accept_to_durable_ms=1.31 wall=2026-10-04T09:30:40.314
+[Prefix SSD] v4-durable: key=a5886f21fcb5f028633b8e8d7bba1412e9a18c1de1a696da1e0cf0244a9665d4 seq=28 objects_bytes=129 accept_to_durable_ms=1.31 wall=2026-10-04T09:30:40.315
+[Prefix SSD] v4-durable: key=038423688a80e226c989396b2e2a130fdfebdb95347488df4db688f4fed3873e seq=32 objects_bytes=129 accept_to_durable_ms=1.30 wall=2026-10-04T09:30:40.316
+[Prefix SSD] v4-durable: key=a6685f3b62d57bfc4935263140bae87fcd48088975c238c1c8455fa2c716659d seq=36 objects_bytes=129 accept_to_durable_ms=1.46 wall=2026-10-04T09:30:40.318
+[Prefix SSD] v4-durable: key=d6b5915c46057bcb005f46f6433df65609dd3a7a57af75ac1a5a4a7c299ebffb seq=40 objects_bytes=129 accept_to_durable_ms=1.50 wall=2026-10-04T09:30:40.319
+[Prefix SSD] v4-durable: key=673aeeb08cfbb00b91e5e3c60b5ba31896d55b522b1be2dccb0645a59bae8775 seq=44 objects_bytes=129 accept_to_durable_ms=1.48 wall=2026-10-04T09:30:40.321
+[Prefix SSD] v4-durable: key=749ce3286f349c682572e2edf21c2ad589232dfb50db31f3c07144fc5f338a86 seq=48 objects_bytes=129 accept_to_durable_ms=1.55 wall=2026-10-04T09:30:40.323
+[Prefix SSD] v4-durable: key=e21c9380778aa3974f12310a5ee1b635c09107e786e727cd5a7cabde037e7693 seq=52 objects_bytes=129 accept_to_durable_ms=1.43 wall=2026-10-04T09:30:40.324
+[Prefix SSD] v4-durable: key=bc17fcd44aed975d11abfe13b57d2e938ca69da32ca23c74bfc115a9230fbb58 seq=56 objects_bytes=129 accept_to_durable_ms=1.36 wall=2026-10-04T09:30:40.326
+[Prefix SSD] v4-durable: key=aaf50d890710c4dc094f5e3be6901b29170cd13f8715d5df2e619a6538f02738 seq=60 objects_bytes=129 accept_to_durable_ms=1.42 wall=2026-10-04T09:30:40.327
+[Prefix SSD] v4-durable: key=592506cf9dae29d0e663bd7d908d8b44438ee417fa151b25d22c079b61f29630 seq=64 objects_bytes=129 accept_to_durable_ms=1.42 wall=2026-10-04T09:30:40.329
+[Prefix SSD] v4-durable: key=d4803e17ed18d3d41de0582d5192eca3b1fe8bc09e1361c9f8cc7ecced38b020 seq=68 objects_bytes=129 accept_to_durable_ms=1.39 wall=2026-10-04T09:30:40.330
+[Prefix SSD] v4-durable: key=d29b9bf02d7daea9b978633edbd91ab81309827e24e16e46f0f2b93f904573f1 seq=72 objects_bytes=129 accept_to_durable_ms=1.49 wall=2026-10-04T09:30:40.332
+[Prefix SSD] v4-durable: key=f5ff61d7b533cd7371f120b74bb93602758cee22e3a30244fbe90fbe99ca4623 seq=76 objects_bytes=129 accept_to_durable_ms=1.49 wall=2026-10-04T09:30:40.333
+[Prefix SSD] v4-durable: key=d7a0cee7b61eb0e3e4776e245cfafbfba1cbce2b59a1f2c20626e3e46bbaf745 seq=80 objects_bytes=129 accept_to_durable_ms=1.66 wall=2026-10-04T09:30:40.335
+[Prefix SSD] v4-durable: key=8d8ea3758174b90cba3272621ec7d1eec4a85179284f010e93c034925fba8f12 seq=84 objects_bytes=129 accept_to_durable_ms=1.42 wall=2026-10-04T09:30:40.337
+[Prefix SSD] v4-durable: key=e6b190f6cd6fa4b87b2a657937257a5712116f79f8a07baeeb24c25bba8aef81 seq=88 objects_bytes=129 accept_to_durable_ms=1.37 wall=2026-10-04T09:30:40.338
+[Prefix SSD] v4-durable: key=70a37d8f972f2494837f9dba8364cbb418b203558cbe0166f69ae925bb544f2d seq=92 objects_bytes=129 accept_to_durable_ms=1.39 wall=2026-10-04T09:30:40.340
+[Prefix SSD] v4-durable: key=13113e084fdad32897173cbbfd37d75b63dace3524fe974909286fae455dad30 seq=96 objects_bytes=129 accept_to_durable_ms=1.38 wall=2026-10-04T09:30:40.341
+[Prefix SSD] v4-durable: key=ec751cc6e5446c3fadaba947520261aa061270bc7414f2c8f15e077701bf1a61 seq=4 objects_bytes=200 accept_to_durable_ms=1.37 wall=2026-10-04T09:30:40.355
+[Prefix SSD] v4-durable: key=ffd622c6c4d25468d930405701313d769115a24f02a5404a3315deb244b43f4e seq=8 objects_bytes=200 accept_to_durable_ms=2.77 wall=2026-10-04T09:30:40.356
+[Prefix SSD] v4-durable: key=a62693610a1f4f0c9cc42f032513a358151bd9e4312aeb7833d80bb0edfa4652 seq=12 objects_bytes=201 accept_to_durable_ms=3.00 wall=2026-10-04T09:30:40.358
+[Prefix SSD] v4-durable: key=bc2e5cc8fcaba020fd0db70437625c3fbf6496e1ae4cefb6875e995967d0d24c seq=16 objects_bytes=201 accept_to_durable_ms=3.00 wall=2026-10-04T09:30:40.359
+[Prefix SSD] v4-durable: key=df80a25e1d1f370871123ca61d6031ae596d7f84b409040d5d978a48702072d2 seq=20 objects_bytes=202 accept_to_durable_ms=2.75 wall=2026-10-04T09:30:40.361
+[Prefix SSD] v4-durable: key=02688c50ca57f161b8f594f3a2f5c69c212bbc83835b72a2c9a921d7088e4864 seq=24 objects_bytes=202 accept_to_durable_ms=2.94 wall=2026-10-04T09:30:40.362
+[Prefix SSD] v4-durable: key=e3e5c46456b877030103b38020dae6d4713f9a913acacb7110c4bccfd134cf8f seq=28 objects_bytes=203 accept_to_durable_ms=6.07 wall=2026-10-04T09:30:40.367
+[Prefix SSD] v4-durable: key=66af8f966d4b1fda4df223ede40fd3ba77ceb692f05d3e8bffb9a43a176b5373 seq=32 objects_bytes=203 accept_to_durable_ms=6.29 wall=2026-10-04T09:30:40.369
+[Prefix SSD] v4-durable: key=422250cd92f7694301151deb1b1529888672d4f64b4b88eec0672b2aac6ccec0 seq=36 objects_bytes=204 accept_to_durable_ms=3.39 wall=2026-10-04T09:30:40.370
+[Prefix SSD] v4-durable: key=9ab603c785a41333f7336279e102cccc4417d4d67c56b8744d1f114d79c8df2c seq=40 objects_bytes=204 accept_to_durable_ms=3.23 wall=2026-10-04T09:30:40.372
+[Prefix SSD] v4-durable: key=shared-target-key seq=4 objects_bytes=3000 accept_to_durable_ms=1.34 wall=2026-10-04T09:30:40.448
+[Prefix SSD] v4-durable: key=shared-encoder-key seq=8 objects_bytes=4000 accept_to_durable_ms=3.22 wall=2026-10-04T09:30:40.451
+[Prefix SSD] v4-durable: key=a523ba1b2b264b80dbc0ccf910304a99c88bba18016a33d6f30e06e1a1be5aa4 seq=4 objects_bytes=2279 accept_to_durable_ms=3.31 wall=2026-10-04T09:30:40.474
+[Prefix SSD] v4-durable: key=c323d8c362cb36044ffe55a94c897da5fdcd650f69f0f219f9328751b5273fdd seq=8 objects_bytes=2779 accept_to_durable_ms=4.87 wall=2026-10-04T09:30:40.476
+[Prefix SSD] v4-durable: key=31b25869b39f1baa9e7fc279255901b696c36629e57294d4455f479534139852 seq=4 objects_bytes=4096 accept_to_durable_ms=3.36 wall=2026-10-04T09:30:40.499
+[Prefix SSD] v4-durable: key=eb3102a6cb586765d01fad324523ec0bc67b9efd6a2d9589c135adfedf7922cc seq=4 objects_bytes=2048 accept_to_durable_ms=1.26 wall=2026-10-04T09:30:40.516
+[Prefix SSD] v4-durable: key=083ec72c0b3129e378780f0a1f44da8c40053ed7f6810e5644b459af0cb5731b seq=4 objects_bytes=4096 accept_to_durable_ms=1.54 wall=2026-10-04T09:30:40.538
+[Prefix SSD] v4-durable: key=cb1d87e8a4f347162f96112b7708880ecf42fa05b3e70a06de9a44cc11a98d42 seq=8 objects_bytes=4096 accept_to_durable_ms=1.79 wall=2026-10-04T09:30:40.541
+[Prefix SSD] v4-durable: key=9242d1afdce0bb160ebac6a1826566a29fdc75619b7cc0009e5100a6ae758abf seq=4 objects_bytes=200281 accept_to_durable_ms=4.35 wall=2026-10-04T09:30:40.558
+[Prefix SSD] v4-durable: key=b8ce88d57f4916859bcecb01b98b041299a759313987af89f9fc6608d7440537 seq=4 objects_bytes=1024 accept_to_durable_ms=1.42 wall=2026-10-04T09:30:40.573
+[Prefix SSD] v4-durable: key=8a891cac40cbb2b854a9835e52fcff621814a6ab21efbf54fe7ddee49fc02793 seq=8 objects_bytes=1024 accept_to_durable_ms=1.25 wall=2026-10-04T09:30:40.575
+[Prefix SSD] v4 rebuild excluded 1 checkpoint(s) with unverifiable objects.
+[Prefix SSD] v4-durable: key=09d160949e3b566260392278997aa62ba09684eddf12a2aced020ebf4410ca3b seq=4 objects_bytes=182 accept_to_durable_ms=1.45 wall=2026-10-04T09:30:40.603
+[Prefix SSD] v4-durable: key=ca8b57944f48bcc13d347c71c8c406794f0ae4c00d4d219c87a0a5b027cfda1f seq=4 objects_bytes=1024 accept_to_durable_ms=1.37 wall=2026-10-04T09:30:40.615
+[Prefix SSD] v4 admission eviction: evicted_for_admission=1 incoming=2272 live=0 quota=2560.
+[Prefix SSD] v4-durable: key=15a31b55d731d00f5e2746daa7dc3657616c9a275ce8ea70e6bd2c972a03eecd seq=9 objects_bytes=2048 accept_to_durable_ms=1.91 wall=2026-10-04T09:30:40.617
+[Prefix SSD] v4-durable: key=selfcheck-healthy seq=4 objects_bytes=4195 accept_to_durable_ms=1.51 wall=2026-10-04T09:30:40.640
+[selfcheck] healthy missing=0 details=
+[Prefix SSD] v4-durable: key=selfcheck-broken seq=4 objects_bytes=99 accept_to_durable_ms=1.39 wall=2026-10-04T09:30:40.655
+[selfcheck] broken missing=1 details=selfcheck-broken=>missing=1;
+[Prefix SSD] v4-durable: key=functional-mtp-ok seq=4 objects_bytes=564 accept_to_durable_ms=1.48 wall=2026-10-04T09:30:40.667
+[selfcheck-functional] case=mtp-ok bad=0 expect=0 details=
+[Prefix SSD] v4-durable: key=functional-dflash2-ok seq=4 objects_bytes=572 accept_to_durable_ms=1.36 wall=2026-10-04T09:30:40.679
+[selfcheck-functional] case=dflash2-ok bad=0 expect=0 details=
+[Prefix SSD] v4-durable: key=functional-none-ok seq=4 objects_bytes=536 accept_to_durable_ms=1.69 wall=2026-10-04T09:30:40.693
+[selfcheck-functional] case=none-ok bad=0 expect=0 details=
+[Prefix SSD] v4-durable: key=functional-mtp-tokens-mismatch seq=4 objects_bytes=564 accept_to_durable_ms=3.17 wall=2026-10-04T09:30:40.706
+[selfcheck-functional] case=mtp-tokens-mismatch bad=1 expect=1 details=functional-mtp-t=>mtp_tokens_mismatch;
+[Prefix SSD] v4-durable: key=functional-dflash2-tokens-mismatch seq=4 objects_bytes=572 accept_to_durable_ms=1.50 wall=2026-10-04T09:30:40.718
+[selfcheck-functional] case=dflash2-tokens-mismatch bad=1 expect=1 details=functional-dflas=>dflash2_tokens_mismatch;
+[Prefix SSD] v4-durable: key=functional-linear-missing seq=4 objects_bytes=540 accept_to_durable_ms=1.36 wall=2026-10-04T09:30:40.737
+[selfcheck-functional] case=linear-missing bad=1 expect=1 details=functional-linea=>linear_missing_layer;
+[Prefix SSD] v4-durable: key=functional-kv-short seq=4 objects_bytes=457 accept_to_durable_ms=1.77 wall=2026-10-04T09:30:40.750
+[selfcheck-functional] case=kv-short bad=1 expect=1 details=functional-kv-sh=>kv_short_coverage;
+[Prefix SSD] v4-durable: key=a2a9e0a4b92fea83617a5ebe389ccf6d76fb22fa187ee72089eb0b049605cb79 seq=4 objects_bytes=1024 accept_to_durable_ms=1.44 wall=2026-10-04T09:30:40.765
+[Prefix SSD] v4-durable: key=fc7c51c2d498e63d4b553f78607465e8ed8d7b1fad6a3547f6e44be7a7435f16 seq=8 objects_bytes=1024 accept_to_durable_ms=1.42 wall=2026-10-04T09:30:40.767
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] v4-durable: key=e532e79b747121f5805a23f57cd13024e1d2cd19da93f2f76b039cb9d365862b seq=4 objects_bytes=4375 accept_to_durable_ms=1.62 wall=2026-10-04T09:30:40.849
+[Prefix SSD] v4-durable: key=2673e508f4500cd81016dc73dd7c1638af8f881f0ffc3419fc406a330d1aae5e seq=4 objects_bytes=4096 accept_to_durable_ms=3.46 wall=2026-10-04T09:30:40.866
+[Prefix SSD] v4 prep: previous commit failed: v4_checkpoint_metadata.
+[Prefix SSD] v4-durable: key=2673e508f4500cd81016dc73dd7c1638af8f881f0ffc3419fc406a330d1aae5e seq=7 objects_bytes=4096 accept_to_durable_ms=2.68 wall=2026-10-04T09:30:40.869
+[Prefix SSD] v4-durable: key=e2c913db980abbcfd1cb97d9eb9f0bd340114d6e7b4cd8ed84f4036045a37796 seq=10 objects_bytes=4096 accept_to_durable_ms=6.06 wall=2026-10-04T09:30:40.873
+[Prefix SSD] v4-durable: key=2673e508f4500cd81016dc73dd7c1638af8f881f0ffc3419fc406a330d1aae5e seq=4 objects_bytes=4096 accept_to_durable_ms=3.05 wall=2026-10-04T09:30:40.888
+[Prefix SSD] v4-durable: key=0cd866526a4358d4a005e7ef0fb16a15390a3430382b9544761939dcd3f72751 seq=4 objects_bytes=1227 accept_to_durable_ms=1.78 wall=2026-10-04T09:30:40.905
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=3198 cancelled_total=1 started=1 posted=0 preserve_submitted=0 staged=1 objects=0 key=b5c65e5f9f3feb2c9825b47378c4301e3d411f06bf2ba8de33b824447bb36063.
+[cancel-oldest] inflight_before=8444 freed=3198 inflight_after=5246 resident_quota_released=3198
+[Prefix SSD] v4-durable: key=b5c65e5f9f3feb2c9825b47378c4301e3d411f06bf2ba8de33b824447bb36063 seq=8 objects_bytes=2252 accept_to_durable_ms=5.01 wall=2026-10-04T09:30:40.908
+[Prefix SSD] v4-durable: key=024d37b804da410dabe2ab0ffc4bf68f4418e0ac44df537c01614f1cc317c9d5 seq=12 objects_bytes=4300 accept_to_durable_ms=6.55 wall=2026-10-04T09:30:40.911
+[Prefix SSD] v4 cancel: no victim; fifo=0 committing=0 started=0 cancelled=0 held_bytes=0.
+[Prefix SSD] v4-durable: key=316e935b81db5ede06adb6be5989c9a0fb6075c65dc519328f5efa89eac1c2af seq=16 objects_bytes=8396 accept_to_durable_ms=1.75 wall=2026-10-04T09:30:40.914
+[Prefix SSD] v4-durable: key=readback-key-0 seq=4 objects_bytes=6145 accept_to_durable_ms=1.37 wall=2026-10-04T09:30:40.928
+[Prefix SSD] v4-durable: key=readback-key-1 seq=8 objects_bytes=12289 accept_to_durable_ms=1.36 wall=2026-10-04T09:30:40.930
+[Prefix SSD] v4-durable: key=readback-key-2 seq=12 objects_bytes=24577 accept_to_durable_ms=2.85 wall=2026-10-04T09:30:40.931
+[Prefix SSD] v4-durable: key=readback-key-3 seq=16 objects_bytes=49153 accept_to_durable_ms=1.54 wall=2026-10-04T09:30:40.933
+[Prefix SSD] v4-durable: key=readback-key-4 seq=20 objects_bytes=98305 accept_to_durable_ms=3.73 wall=2026-10-04T09:30:40.935
+[Prefix SSD] v4-durable: key=readback-key-5 seq=24 objects_bytes=6145 accept_to_durable_ms=1.61 wall=2026-10-04T09:30:40.937
+[Prefix SSD] v4-durable: key=readback-key-6 seq=28 objects_bytes=12289 accept_to_durable_ms=3.02 wall=2026-10-04T09:30:40.938
+[Prefix SSD] v4-durable: key=readback-key-7 seq=32 objects_bytes=24577 accept_to_durable_ms=1.60 wall=2026-10-04T09:30:40.940
+[Prefix SSD] v4-durable: key=odd-key seq=5 objects_bytes=8388608 accept_to_durable_ms=44.74 wall=2026-10-04T09:30:41.070
+[Prefix SSD] v4-durable: key=ref-key-1 seq=4 objects_bytes=6144 accept_to_durable_ms=1.48 wall=2026-10-04T09:30:41.133
+[Prefix SSD] v4-durable: key=ref-key-2 seq=8 objects_bytes=7168 accept_to_durable_ms=3.61 wall=2026-10-04T09:30:41.137
+[Prefix SSD] v4 open: projection was behind the control log; rebuilt.
+[Prefix SSD] v4-durable: key=tail-good seq=4 objects_bytes=1024 accept_to_durable_ms=1.38 wall=2026-10-04T09:30:41.190
+[Prefix SSD] control log torn tail truncated: 16584 -> 16384 bytes (append unblocked).
+[Prefix SSD] v4 open: projection was behind the control log; rebuilt.
+[Prefix SSD] v4-durable: key=tail-new seq=7 objects_bytes=1024 accept_to_durable_ms=1.14 wall=2026-10-04T09:30:41.199
+[Prefix SSD] v4-durable: key=tail-new-again seq=10 objects_bytes=1024 accept_to_durable_ms=1.57 wall=2026-10-04T09:30:41.216
+[Prefix SSD] v4-durable: key=cbf27a6d7083d58518871839665f0bdf4d3ff291cba6694b10792e45aa692cd8 seq=4 objects_bytes=2048 accept_to_durable_ms=1.41 wall=2026-10-04T09:30:41.269
+[failpoint] v4_data_write_before     durable=0 visible_on_open=0 visible_after_rebuild=0 error=v4_root_missing
+[Prefix SSD] v4-durable: key=f89ef3c0a42f4de486607098b0078533fb05b2331aafd83fa0844bd915441c12 seq=8 objects_bytes=3072 accept_to_durable_ms=1.97 wall=2026-10-04T09:30:41.274
+[Prefix SSD] v4-durable: key=cbf27a6d7083d58518871839665f0bdf4d3ff291cba6694b10792e45aa692cd8 seq=4 objects_bytes=2048 accept_to_durable_ms=2.86 wall=2026-10-04T09:30:41.291
+[Prefix SSD] v4 open: projection was behind the control log; rebuilt.
+[failpoint] v4_data_synced           durable=0 visible_on_open=0 visible_after_rebuild=0 error=v4_root_missing
+[Prefix SSD] v4-durable: key=f89ef3c0a42f4de486607098b0078533fb05b2331aafd83fa0844bd915441c12 seq=9 objects_bytes=3072 accept_to_durable_ms=1.30 wall=2026-10-04T09:30:41.307
+[Prefix SSD] v4-durable: key=cbf27a6d7083d58518871839665f0bdf4d3ff291cba6694b10792e45aa692cd8 seq=4 objects_bytes=2048 accept_to_durable_ms=1.58 wall=2026-10-04T09:30:41.321
+[Prefix SSD] v4 open: projection was behind the control log; rebuilt.
+[failpoint] v4_prepare_before        durable=0 visible_on_open=0 visible_after_rebuild=0 error=v4_root_missing
+[Prefix SSD] v4-durable: key=f89ef3c0a42f4de486607098b0078533fb05b2331aafd83fa0844bd915441c12 seq=9 objects_bytes=3072 accept_to_durable_ms=1.32 wall=2026-10-04T09:30:41.336
+[Prefix SSD] v4-durable: key=cbf27a6d7083d58518871839665f0bdf4d3ff291cba6694b10792e45aa692cd8 seq=4 objects_bytes=2048 accept_to_durable_ms=1.40 wall=2026-10-04T09:30:41.351
+[Prefix SSD] v4 open: projection was behind the control log; rebuilt.
+[failpoint] v4_prepare_after         durable=0 visible_on_open=0 visible_after_rebuild=0 error=v4_root_missing
+[Prefix SSD] v4-durable: key=f89ef3c0a42f4de486607098b0078533fb05b2331aafd83fa0844bd915441c12 seq=10 objects_bytes=3072 accept_to_durable_ms=3.33 wall=2026-10-04T09:30:41.366
+[Prefix SSD] v4-durable: key=cbf27a6d7083d58518871839665f0bdf4d3ff291cba6694b10792e45aa692cd8 seq=4 objects_bytes=2048 accept_to_durable_ms=1.43 wall=2026-10-04T09:30:41.380
+[Prefix SSD] v4 open: projection was behind the control log; rebuilt.
+[failpoint] v4_commit_before         durable=0 visible_on_open=0 visible_after_rebuild=0 error=v4_root_missing
+[Prefix SSD] v4-durable: key=f89ef3c0a42f4de486607098b0078533fb05b2331aafd83fa0844bd915441c12 seq=11 objects_bytes=3072 accept_to_durable_ms=1.44 wall=2026-10-04T09:30:41.398
+[Prefix SSD] v4-durable: key=cbf27a6d7083d58518871839665f0bdf4d3ff291cba6694b10792e45aa692cd8 seq=4 objects_bytes=2048 accept_to_durable_ms=1.33 wall=2026-10-04T09:30:41.415
+[Prefix SSD] v4 open: projection was behind the control log; rebuilt.
+[failpoint] v4_commit_after          durable=1 visible_on_open=1 visible_after_rebuild=1 error=
+[Prefix SSD] v4-durable: key=f89ef3c0a42f4de486607098b0078533fb05b2331aafd83fa0844bd915441c12 seq=12 objects_bytes=3072 accept_to_durable_ms=1.44 wall=2026-10-04T09:30:41.428
+[Prefix SSD] v4-durable: key=cbf27a6d7083d58518871839665f0bdf4d3ff291cba6694b10792e45aa692cd8 seq=4 objects_bytes=2048 accept_to_durable_ms=1.29 wall=2026-10-04T09:30:41.442
+[Prefix SSD] v4 open: projection was behind the control log; rebuilt.
+[failpoint] v4_sqlite_commit_before  durable=1 visible_on_open=1 visible_after_rebuild=1 error=
+[Prefix SSD] v4-durable: key=f89ef3c0a42f4de486607098b0078533fb05b2331aafd83fa0844bd915441c12 seq=12 objects_bytes=3072 accept_to_durable_ms=1.38 wall=2026-10-04T09:30:41.455
+[Prefix SSD] v4-durable: key=cbf27a6d7083d58518871839665f0bdf4d3ff291cba6694b10792e45aa692cd8 seq=4 objects_bytes=2048 accept_to_durable_ms=1.27 wall=2026-10-04T09:30:41.467
+[failpoint] v4_sqlite_commit_after   durable=1 visible_on_open=1 visible_after_rebuild=1 error=
+[Prefix SSD] v4-durable: key=f89ef3c0a42f4de486607098b0078533fb05b2331aafd83fa0844bd915441c12 seq=12 objects_bytes=3072 accept_to_durable_ms=1.78 wall=2026-10-04T09:30:41.477
+[Prefix SSD] v4-durable: key=cbf27a6d7083d58518871839665f0bdf4d3ff291cba6694b10792e45aa692cd8 seq=4 objects_bytes=2048 accept_to_durable_ms=1.89 wall=2026-10-04T09:30:41.493
+[failpoint] v4_ack_before            durable=1 visible_on_open=1 visible_after_rebuild=1 error=
+[Prefix SSD] v4-durable: key=f89ef3c0a42f4de486607098b0078533fb05b2331aafd83fa0844bd915441c12 seq=12 objects_bytes=3072 accept_to_durable_ms=1.69 wall=2026-10-04T09:30:41.501
+[Prefix SSD] v4-durable: key=heal-good seq=4 objects_bytes=2048 accept_to_durable_ms=1.50 wall=2026-10-04T09:30:41.517
+[Prefix SSD] control log torn tail truncated: 16584 -> 16384 bytes (append unblocked).
+[Prefix SSD] v4 open: projection was behind the control log; rebuilt.
+[Prefix SSD] v4-durable: key=heal-new seq=8 objects_bytes=1024 accept_to_durable_ms=1.90 wall=2026-10-04T09:30:41.527
+[Prefix SSD] v4-durable: key=publish-key-0 seq=4 objects_bytes=1537 accept_to_durable_ms=1.34 wall=2026-10-04T09:30:41.606
+[Prefix SSD] v4-durable: key=publish-key-1 seq=8 objects_bytes=3073 accept_to_durable_ms=3.78 wall=2026-10-04T09:30:41.610
+[Prefix SSD] v4-durable: key=publish-key-2 seq=12 objects_bytes=6145 accept_to_durable_ms=3.10 wall=2026-10-04T09:30:41.613
+[Prefix SSD] v4-durable: key=publish-key-3 seq=16 objects_bytes=12289 accept_to_durable_ms=1.49 wall=2026-10-04T09:30:41.615
+[Prefix SSD] v4-durable: key=publish-key-4 seq=20 objects_bytes=1537 accept_to_durable_ms=1.40 wall=2026-10-04T09:30:41.616
+[Prefix SSD] v4-durable: key=publish-key-5 seq=24 objects_bytes=3073 accept_to_durable_ms=1.49 wall=2026-10-04T09:30:41.618
+[Prefix SSD] v4-durable: key=publish-key-at-limit seq=29 objects_bytes=8388608 accept_to_durable_ms=42.47 wall=2026-10-04T09:30:41.665
+[Prefix SSD] v4 prep: previous commit failed: v4_object_exceeds_decode_limit.
+[Prefix SSD] v4 preserve-before-drop (reap-pending): staged=1 objects=0 key=79e891b30334c787e96baf2a68aadcae3d6b8010cc71dc3f03d3701227e192c5 preserved_on_drop=1.
+[Prefix SSD] v4 preserved-not-published: key=79e891b30334c787e96baf2a68aadcae3d6b8010cc71dc3f03d3701227e192c5 bytes=4096 staged=1 objects=0 (unprepared-staged).
+[Prefix SSD] v4-durable: key=fabe4186acc53b2f4b8369dd0a8877e74b210d854c1aad9b8647ed67ab9b1d22 seq=4 objects_bytes=1227 accept_to_durable_ms=1.89 wall=2026-10-04T09:30:41.982
+[Prefix SSD] v4-durable: key=756b59802ca5f89d0ad1b58fc7451be01a0c4403bf3ae0bb841494a9bae86c91 seq=8 objects_bytes=2252 accept_to_durable_ms=3.44 wall=2026-10-04T09:30:41.983
+[Prefix SSD] v4-durable: key=1fe4406d517bd20c9c9f2fe81e1283ffa312d408037ed52836d95925f34e5ae6 seq=12 objects_bytes=3276 accept_to_durable_ms=3.23 wall=2026-10-04T09:30:41.985
+[Prefix SSD] v4-durable: key=164c13842b5f5c081629056e415a49d939258f3ff50742d6626200567e767f0d seq=16 objects_bytes=4300 accept_to_durable_ms=3.35 wall=2026-10-04T09:30:41.987
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=1 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=747a5930985b73536a9129a117ce6a0b46dca0642e3f46e2a892a6697ca95335.
+[Prefix SSD] v4-durable: key=747a5930985b73536a9129a117ce6a0b46dca0642e3f46e2a892a6697ca95335 seq=4 objects_bytes=262348 accept_to_durable_ms=5.02 wall=2026-10-04T09:30:42.012
+[Prefix SSD] v4-durable: key=d58df05f4ab10de7aa3c27990fd999d811ecdc3d42f2b71fe48e5b39382648f5 seq=8 objects_bytes=1228 accept_to_durable_ms=6.89 wall=2026-10-04T09:30:42.014
+[Prefix SSD] v4-durable: key=13fa69d9535bfe7e599d26745fa60f2d671ea3878e1084c93516336b0a246ef4 seq=12 objects_bytes=1228 accept_to_durable_ms=5.84 wall=2026-10-04T09:30:42.018
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=2 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=9aaadd3e9dff68c5a1b29f5e63b789b71160ceec972a2f1cbcd15738aac3ce38.
+[Prefix SSD] v4-durable: key=9aaadd3e9dff68c5a1b29f5e63b789b71160ceec972a2f1cbcd15738aac3ce38 seq=16 objects_bytes=262348 accept_to_durable_ms=3.40 wall=2026-10-04T09:30:42.023
+[Prefix SSD] v4-durable: key=d8a1811a6e135dd5f54e5350003213f9db91c19e3e7167ea7c412f6d9bd76663 seq=20 objects_bytes=1228 accept_to_durable_ms=4.92 wall=2026-10-04T09:30:42.024
+[Prefix SSD] v4-durable: key=dc63f55029bc8a3226796a8ffb5fbb1b9924ef59c9702f793b26e67aedcd756e seq=24 objects_bytes=1228 accept_to_durable_ms=3.11 wall=2026-10-04T09:30:42.026
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=3 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=3a8d0852cdc00abf78ac0f21e62c11b5bc4c392f6378ecf91e8ea7fb8afc7c60.
+[Prefix SSD] v4-durable: key=3a8d0852cdc00abf78ac0f21e62c11b5bc4c392f6378ecf91e8ea7fb8afc7c60 seq=28 objects_bytes=262348 accept_to_durable_ms=2.72 wall=2026-10-04T09:30:42.030
+[Prefix SSD] v4-durable: key=db4afeb4c9ee0d4099e70ea276faa6a2e47a7a664d93bffe925bc19ee57e65aa seq=32 objects_bytes=1228 accept_to_durable_ms=4.26 wall=2026-10-04T09:30:42.032
+[Prefix SSD] v4-durable: key=6bb94356b190dece98a76c1c4b5bcfcc9344522e4543ffbe9a5a41f22a4cc792 seq=36 objects_bytes=1228 accept_to_durable_ms=3.22 wall=2026-10-04T09:30:42.034
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=4 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=965d4761b667aef9cf9671e80cd074569d69153d56df2245aed5b0ab2c0d5115.
+[Prefix SSD] v4-durable: key=965d4761b667aef9cf9671e80cd074569d69153d56df2245aed5b0ab2c0d5115 seq=40 objects_bytes=262348 accept_to_durable_ms=3.75 wall=2026-10-04T09:30:42.039
+[Prefix SSD] v4-durable: key=ec6bf2009c959236ccd04d8679eb995f5e889222f8958981c4ffcbb299472d73 seq=44 objects_bytes=1228 accept_to_durable_ms=5.50 wall=2026-10-04T09:30:42.041
+[Prefix SSD] v4-durable: key=7388a31260071c85d443545a21cf8ad35d41f64777a57c322c76b0894502ee89 seq=48 objects_bytes=1228 accept_to_durable_ms=3.27 wall=2026-10-04T09:30:42.043
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=5 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=77ac7d97eb86c9a2e38407c0ee50612e9ea6b0c5b4e7c586114b352914a1d87f.
+[Prefix SSD] v4-durable: key=77ac7d97eb86c9a2e38407c0ee50612e9ea6b0c5b4e7c586114b352914a1d87f seq=52 objects_bytes=262348 accept_to_durable_ms=2.64 wall=2026-10-04T09:30:42.047
+[Prefix SSD] v4-durable: key=4c68988e3f578bccc65f6ba900b32241dd6e6c623267848db2ea51be09b23e97 seq=56 objects_bytes=1228 accept_to_durable_ms=4.20 wall=2026-10-04T09:30:42.049
+[Prefix SSD] v4-durable: key=ae1d6b07abc77520b3b230faf76f4e24b50b161d6ba73a8c2a1958953959f538 seq=60 objects_bytes=1228 accept_to_durable_ms=3.09 wall=2026-10-04T09:30:42.050
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=6 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=ec0393f4446b79984eed39b88001d7206eb8d4185ddae2342363966336938561.
+[Prefix SSD] v4-durable: key=ec0393f4446b79984eed39b88001d7206eb8d4185ddae2342363966336938561 seq=64 objects_bytes=262348 accept_to_durable_ms=4.10 wall=2026-10-04T09:30:42.056
+[Prefix SSD] v4-durable: key=9bb75b941d1cad685381ce1e3514b00667a9ef0ff04bb581ad9f049c60e3f00b seq=68 objects_bytes=1228 accept_to_durable_ms=5.71 wall=2026-10-04T09:30:42.058
+[Prefix SSD] v4-durable: key=f0f5c7e0879bda7d8484f34572151add2e9cab39ba67c54485cb54d32180f87c seq=72 objects_bytes=1228 accept_to_durable_ms=3.24 wall=2026-10-04T09:30:42.060
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=7 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=e3f8c5168368fae9a7c25f95a947fc05b308cc9866af264b4239fc50257a711a.
+[Prefix SSD] v4-durable: key=e3f8c5168368fae9a7c25f95a947fc05b308cc9866af264b4239fc50257a711a seq=76 objects_bytes=262348 accept_to_durable_ms=2.98 wall=2026-10-04T09:30:42.065
+[Prefix SSD] v4-durable: key=7a5afca9e8e017bacf2c951481cc48a2225ca74b27203ea42f4aac17d8f9f442 seq=80 objects_bytes=1228 accept_to_durable_ms=4.56 wall=2026-10-04T09:30:42.066
+[Prefix SSD] v4-durable: key=06312f7cadd5360b7fedee0324f0699b0e62b0c7190e1245ee10604f82f78bce seq=84 objects_bytes=1228 accept_to_durable_ms=3.15 wall=2026-10-04T09:30:42.068
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=8 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=d06a4d5196c0264bcf5817dde041cee35dc3dff13199a7dd904904cfd82b8fdc.
+[Prefix SSD] v4-durable: key=d06a4d5196c0264bcf5817dde041cee35dc3dff13199a7dd904904cfd82b8fdc seq=88 objects_bytes=262348 accept_to_durable_ms=3.31 wall=2026-10-04T09:30:42.073
+[Prefix SSD] v4-durable: key=2a0ede72360eed789755fca4d6cc71fb73b85dc25d1ad1663b47d3a16ca5202b seq=92 objects_bytes=1228 accept_to_durable_ms=5.14 wall=2026-10-04T09:30:42.075
+[Prefix SSD] v4-durable: key=8247a89441d49f624198972a05c2038744fe6b40992537412a5586b25d01646a seq=96 objects_bytes=1228 accept_to_durable_ms=3.45 wall=2026-10-04T09:30:42.077
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=9 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=88c6f41a85c54f1566039152709e152d90dd665bc65f083de448f69ead3649af.
+[Prefix SSD] v4-durable: key=88c6f41a85c54f1566039152709e152d90dd665bc65f083de448f69ead3649af seq=100 objects_bytes=262348 accept_to_durable_ms=3.30 wall=2026-10-04T09:30:42.082
+[Prefix SSD] v4-durable: key=91a4c9c5e10a3855633977a018268bc966321e49e82a81587a5fa978fce42f58 seq=104 objects_bytes=1228 accept_to_durable_ms=5.10 wall=2026-10-04T09:30:42.084
+[Prefix SSD] v4-durable: key=f83fa383b23d29e516d9b5e6f60bcfc4fb25632a4bc387f7f615677b8ae19e87 seq=108 objects_bytes=1228 accept_to_durable_ms=3.21 wall=2026-10-04T09:30:42.085
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=10 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=8adcb8c908c823a0098ad9f74fcbca055aff2ee32f7d9abdd2b82b1532fd08df.
+[Prefix SSD] v4-durable: key=8adcb8c908c823a0098ad9f74fcbca055aff2ee32f7d9abdd2b82b1532fd08df seq=112 objects_bytes=262348 accept_to_durable_ms=2.94 wall=2026-10-04T09:30:42.090
+[Prefix SSD] v4-durable: key=45e3b0c39f3fb713a1bc12df54e9aabb6c3accc78266609d152afcd2b2e3fe7d seq=116 objects_bytes=1228 accept_to_durable_ms=4.64 wall=2026-10-04T09:30:42.092
+[Prefix SSD] v4-durable: key=03355816bf39979b7e2fc5812ff2c416d9a2da5575ecf965307b08604561f68c seq=120 objects_bytes=1228 accept_to_durable_ms=3.15 wall=2026-10-04T09:30:42.093
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=11 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=739878851732c053d0cb73013d218d1892add93e3e7852bf520757626e7a0536.
+[Prefix SSD] v4-durable: key=739878851732c053d0cb73013d218d1892add93e3e7852bf520757626e7a0536 seq=124 objects_bytes=262348 accept_to_durable_ms=2.90 wall=2026-10-04T09:30:42.098
+[Prefix SSD] v4-durable: key=386c98fd4ac6ae8c92c9bb5c462e32d427aa99d96b410c896e73932f739a2ae2 seq=128 objects_bytes=1228 accept_to_durable_ms=4.49 wall=2026-10-04T09:30:42.100
+[Prefix SSD] v4-durable: key=b6e1b9ed3e83963ac1ae7289189f424a77df10b3add5462ea6e95f2a06de06f2 seq=132 objects_bytes=1228 accept_to_durable_ms=3.01 wall=2026-10-04T09:30:42.101
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=12 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=e86fdbece5d0d37a84b415c99eb954379108f7b9ce57e5fe248ab7a587c693ee.
+[Prefix SSD] v4-durable: key=e86fdbece5d0d37a84b415c99eb954379108f7b9ce57e5fe248ab7a587c693ee seq=136 objects_bytes=262348 accept_to_durable_ms=3.67 wall=2026-10-04T09:30:42.107
+[Prefix SSD] v4-durable: key=5d00c0969eae6cf79712a4b90cfd49d86f032b8b1f9c4bc0c875ee9b22c0b793 seq=140 objects_bytes=1228 accept_to_durable_ms=5.18 wall=2026-10-04T09:30:42.108
+[Prefix SSD] v4-durable: key=a9e5c3bdc3a3c078c0824be00c098db22574a57bf01f390d02e2801ac632cddc seq=144 objects_bytes=1228 accept_to_durable_ms=3.10 wall=2026-10-04T09:30:42.110
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=13 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=a46e75e71250e749e729c8e67a5207b034c0001bcea73ec279e42387b92fe9b4.
+[Prefix SSD] v4-durable: key=a46e75e71250e749e729c8e67a5207b034c0001bcea73ec279e42387b92fe9b4 seq=148 objects_bytes=262348 accept_to_durable_ms=3.21 wall=2026-10-04T09:30:42.115
+[Prefix SSD] v4-durable: key=476b945fd981007d6ca770e455cdb4b2a0bdab60b8fa41e723f8e898be2e5884 seq=152 objects_bytes=1228 accept_to_durable_ms=4.86 wall=2026-10-04T09:30:42.117
+[Prefix SSD] v4-durable: key=786d654f51814ec45c99274335f804d9d43f83977d1396f1e9718724c8fca4b3 seq=156 objects_bytes=1228 accept_to_durable_ms=3.20 wall=2026-10-04T09:30:42.118
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=14 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=b1695cc2d80ff6889d51b379dbaae1067232fb0be07989928f599e5d8ebd6617.
+[Prefix SSD] v4-durable: key=b1695cc2d80ff6889d51b379dbaae1067232fb0be07989928f599e5d8ebd6617 seq=160 objects_bytes=262348 accept_to_durable_ms=4.53 wall=2026-10-04T09:30:42.125
+[Prefix SSD] v4-durable: key=181f86bec3c833ee6d264b78257cf2866cb905b11995560081f3118d84124bd7 seq=164 objects_bytes=1228 accept_to_durable_ms=6.56 wall=2026-10-04T09:30:42.127
+[Prefix SSD] v4-durable: key=64d64ac670bc31b5626db55965f0a2db811d1d2dbc2dc6b1cd9d98a03f33c712 seq=168 objects_bytes=1228 accept_to_durable_ms=3.74 wall=2026-10-04T09:30:42.128
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=15 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=d314436288aad01c17d5893015618d6fe7ade5a9368735460c33771447a5a601.
+[Prefix SSD] v4-durable: key=d314436288aad01c17d5893015618d6fe7ade5a9368735460c33771447a5a601 seq=172 objects_bytes=262348 accept_to_durable_ms=3.06 wall=2026-10-04T09:30:42.133
+[Prefix SSD] v4-durable: key=d05bf7377b7953fac6f7f97a17e796cb8eae38b983796307b3df16d79478ac5e seq=176 objects_bytes=1228 accept_to_durable_ms=4.66 wall=2026-10-04T09:30:42.135
+[Prefix SSD] v4-durable: key=a2b2915c41b21bc5ddf06a2c169269daab85043bcee34a75560dbec94e95e3fa seq=180 objects_bytes=1228 accept_to_durable_ms=3.30 wall=2026-10-04T09:30:42.137
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=16 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=2d6fbf3602d4c74e7332a68729b7f5dd8706f539b9e5539d151365fcc72fbfa3.
+[Prefix SSD] v4-durable: key=2d6fbf3602d4c74e7332a68729b7f5dd8706f539b9e5539d151365fcc72fbfa3 seq=184 objects_bytes=262348 accept_to_durable_ms=2.57 wall=2026-10-04T09:30:42.141
+[Prefix SSD] v4-durable: key=028d895c640d77ff14e1a0ff998c0b445f2aa52ba2f0df6372b32024a028fbd0 seq=188 objects_bytes=1228 accept_to_durable_ms=4.22 wall=2026-10-04T09:30:42.143
+[Prefix SSD] v4-durable: key=89ed7b905d1e23618e2551150f658eb150827cbd8d8788cc7a3cd987c5a98785 seq=192 objects_bytes=1228 accept_to_durable_ms=3.27 wall=2026-10-04T09:30:42.145
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=17 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=5fa07755f130536e2ff357e1c6dd15da6a4ddc5387840c9a87ffe3d14ff239f5.
+[Prefix SSD] v4-durable: key=5fa07755f130536e2ff357e1c6dd15da6a4ddc5387840c9a87ffe3d14ff239f5 seq=196 objects_bytes=262348 accept_to_durable_ms=4.16 wall=2026-10-04T09:30:42.151
+[Prefix SSD] v4-durable: key=4d8a428c932ad67d49bc1bdba93fbc27ecf76115d8a5f6e1755fbdea0c2b2201 seq=200 objects_bytes=1228 accept_to_durable_ms=6.11 wall=2026-10-04T09:30:42.153
+[Prefix SSD] v4-durable: key=5ba6098a40f1f98c7dea4c251a02f83eee9cc3f77a2bdb2849a0b140ef57093a seq=204 objects_bytes=1228 accept_to_durable_ms=3.90 wall=2026-10-04T09:30:42.155
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=18 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=725e60699f10af6bfe55a389496e4ff5da0f40bb70fd5b842e92573a23c0d473.
+[Prefix SSD] v4-durable: key=725e60699f10af6bfe55a389496e4ff5da0f40bb70fd5b842e92573a23c0d473 seq=208 objects_bytes=262348 accept_to_durable_ms=3.34 wall=2026-10-04T09:30:42.160
+[Prefix SSD] v4-durable: key=4c15faa7198bf57fb1f12c4910bb3848698a395e8cdb551b3d3207aecbb00276 seq=212 objects_bytes=1228 accept_to_durable_ms=5.38 wall=2026-10-04T09:30:42.162
+[Prefix SSD] v4-durable: key=e2e670b513a8ded55fcb8d923613fc417640870f78118762db704823abbfac26 seq=216 objects_bytes=1228 accept_to_durable_ms=4.09 wall=2026-10-04T09:30:42.164
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=19 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=0f7f1ad681a6e80f1f3f8517a2e7fdacebb3d28dc75dea8970418b4ab9b59723.
+[Prefix SSD] v4-durable: key=0f7f1ad681a6e80f1f3f8517a2e7fdacebb3d28dc75dea8970418b4ab9b59723 seq=220 objects_bytes=262348 accept_to_durable_ms=4.94 wall=2026-10-04T09:30:42.171
+[Prefix SSD] v4-durable: key=edd9f48d5475d74bb34f9198b683cbf5f7c9751e489dfe3d376a7a768f07e143 seq=224 objects_bytes=1228 accept_to_durable_ms=7.61 wall=2026-10-04T09:30:42.174
+[Prefix SSD] v4-durable: key=aed65af0e4b7bbbd95e2eb495baf0b9a997338d7450836360f6ef9ead2e71b72 seq=228 objects_bytes=1228 accept_to_durable_ms=4.70 wall=2026-10-04T09:30:42.176
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=20 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=2945b9ca161326c3709ca9a79edf090367502882f5089afb656dccc8d45dc2f1.
+[Prefix SSD] v4-durable: key=2945b9ca161326c3709ca9a79edf090367502882f5089afb656dccc8d45dc2f1 seq=232 objects_bytes=262348 accept_to_durable_ms=3.99 wall=2026-10-04T09:30:42.182
+[Prefix SSD] v4-durable: key=018a5c751513f822d1fbbd1918034e9d05dcae3c360aff3cc6d2b11cfb81ab01 seq=236 objects_bytes=1228 accept_to_durable_ms=6.28 wall=2026-10-04T09:30:42.184
+[Prefix SSD] v4-durable: key=01dc4e59e8454feaaf743c93f678e1f9abba815bf39ca9b21c20580e79c8f453 seq=240 objects_bytes=1228 accept_to_durable_ms=4.34 wall=2026-10-04T09:30:42.186
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=21 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=033803b4011054aac7f702f88a1373fba2fd8bd72566efef69adb7eef3812cbb.
+[Prefix SSD] v4-durable: key=033803b4011054aac7f702f88a1373fba2fd8bd72566efef69adb7eef3812cbb seq=244 objects_bytes=262348 accept_to_durable_ms=3.47 wall=2026-10-04T09:30:42.191
+[Prefix SSD] v4-durable: key=eaae468e1545db8e3aa13e847c531bc9e07380333c6d8700430d8ae705622907 seq=248 objects_bytes=1228 accept_to_durable_ms=5.50 wall=2026-10-04T09:30:42.193
+[Prefix SSD] v4-durable: key=57f5d28692586ec948d2c37eedd6314b374239e02235414973d83ee58b7ae697 seq=252 objects_bytes=1228 accept_to_durable_ms=4.14 wall=2026-10-04T09:30:42.196
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=22 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=3556baa4d25771597f1b61922a00902fc1f4863fcb1ffcd2d33c7c3cbcb2edbb.
+[Prefix SSD] v4-durable: key=3556baa4d25771597f1b61922a00902fc1f4863fcb1ffcd2d33c7c3cbcb2edbb seq=256 objects_bytes=262348 accept_to_durable_ms=3.72 wall=2026-10-04T09:30:42.201
+[Prefix SSD] v4-durable: key=ba6bae16fcc7e2232051402bfe1f7462a92f21fbd031c9d796522cc2cb495d41 seq=260 objects_bytes=1228 accept_to_durable_ms=5.91 wall=2026-10-04T09:30:42.203
+[Prefix SSD] v4-durable: key=7a7117911769cb1df259a36dff6e97b669d5af7cb3e4cd55f2962228d33f9342 seq=264 objects_bytes=1228 accept_to_durable_ms=4.17 wall=2026-10-04T09:30:42.205
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=23 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=d31cc1091cc8b0f06729cbf81278aaada8eea993407e0deb35fe876e2107066f.
+[Prefix SSD] v4-durable: key=d31cc1091cc8b0f06729cbf81278aaada8eea993407e0deb35fe876e2107066f seq=268 objects_bytes=262348 accept_to_durable_ms=3.46 wall=2026-10-04T09:30:42.211
+[Prefix SSD] v4-durable: key=d381c186c20f336fe6f41a6ce7addeee9b38a8d89372b7fa7f0e77cc679cc14b seq=272 objects_bytes=1228 accept_to_durable_ms=5.59 wall=2026-10-04T09:30:42.213
+[Prefix SSD] v4-durable: key=8e7a09c3dc8ef3d98e3220f29228b43f041ff1cebe59b14a351137d1b829b14c seq=276 objects_bytes=1228 accept_to_durable_ms=4.90 wall=2026-10-04T09:30:42.216
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=24 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=3905888f3ad095f789f04c931a612144671b8d8e868313e353b4f15d408a3132.
+[Prefix SSD] v4-durable: key=3905888f3ad095f789f04c931a612144671b8d8e868313e353b4f15d408a3132 seq=280 objects_bytes=262348 accept_to_durable_ms=4.89 wall=2026-10-04T09:30:42.223
+[Prefix SSD] v4-durable: key=0b23840d8efc942b9016264036c96f139bede55f8906f429de63d3773ec28d81 seq=284 objects_bytes=1228 accept_to_durable_ms=7.01 wall=2026-10-04T09:30:42.225
+[Prefix SSD] v4-durable: key=ba55f90ab1c65af84495de849624e39559638fa2b25e3c206a73b76588d563f2 seq=288 objects_bytes=1228 accept_to_durable_ms=4.32 wall=2026-10-04T09:30:42.227
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=25 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=e8a531dbe1bb12a5b816ec27ec4752ae441d640201de9a74d32b18074061af1a.
+[Prefix SSD] v4-durable: key=e8a531dbe1bb12a5b816ec27ec4752ae441d640201de9a74d32b18074061af1a seq=292 objects_bytes=262348 accept_to_durable_ms=3.56 wall=2026-10-04T09:30:42.233
+[Prefix SSD] v4-durable: key=4d92f3a65aa02919fc65a530878730074c67ade87960f078a4e498835cc61b14 seq=296 objects_bytes=1228 accept_to_durable_ms=5.63 wall=2026-10-04T09:30:42.235
+[Prefix SSD] v4-durable: key=cf068fc30ddc02da88052b10e37402fc8628f30754eda9f7d0186703c4943fe1 seq=300 objects_bytes=1228 accept_to_durable_ms=4.17 wall=2026-10-04T09:30:42.237
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=26 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=309fbbdbf53d1a6f730043cab59747b25e2ed8bf2588ecad05144e3a6a3e29c3.
+[Prefix SSD] v4-durable: key=309fbbdbf53d1a6f730043cab59747b25e2ed8bf2588ecad05144e3a6a3e29c3 seq=304 objects_bytes=262348 accept_to_durable_ms=5.03 wall=2026-10-04T09:30:42.244
+[Prefix SSD] v4-durable: key=d752953d3c6474b932451aa70593e8489152d6c6a6eee04b39eef66abf31f98c seq=308 objects_bytes=1228 accept_to_durable_ms=7.31 wall=2026-10-04T09:30:42.246
+[Prefix SSD] v4-durable: key=ae97658eb9c26fc964431a86ed242bb6c5f7b859ac58f80515d5b13997261053 seq=312 objects_bytes=1228 accept_to_durable_ms=4.80 wall=2026-10-04T09:30:42.249
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=27 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=8e4c8b6289c8d5606c1653c2f1bd747d1cd62f8c1c36c2c2f13c8016cf3c823e.
+[Prefix SSD] v4-durable: key=8e4c8b6289c8d5606c1653c2f1bd747d1cd62f8c1c36c2c2f13c8016cf3c823e seq=316 objects_bytes=262348 accept_to_durable_ms=4.40 wall=2026-10-04T09:30:42.255
+[Prefix SSD] v4-durable: key=63c25886f043c56228d1ad38104732ceb04af70a6fbdeffa72082d26e6e684bf seq=320 objects_bytes=1228 accept_to_durable_ms=6.67 wall=2026-10-04T09:30:42.257
+[Prefix SSD] v4-durable: key=640168e8c69ae402822953a03f6c8a43e00d50f632e7224ac5ec0472c8b922e7 seq=324 objects_bytes=1228 accept_to_durable_ms=4.61 wall=2026-10-04T09:30:42.260
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=28 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=7ff8082908a0310f7d241a02eeff66e99624b5c1096f4952bb15f982d5bf3162.
+[Prefix SSD] v4-durable: key=7ff8082908a0310f7d241a02eeff66e99624b5c1096f4952bb15f982d5bf3162 seq=328 objects_bytes=262348 accept_to_durable_ms=3.39 wall=2026-10-04T09:30:42.265
+[Prefix SSD] v4-durable: key=5699916227412d0a002794ab5de100405df484df205813a689d05985199e034f seq=332 objects_bytes=1228 accept_to_durable_ms=5.51 wall=2026-10-04T09:30:42.267
+[Prefix SSD] v4-durable: key=233dbfe7ea595b7d9a30178ff0984471bbc0df035c95e85a54ea415889537d47 seq=336 objects_bytes=1228 accept_to_durable_ms=4.19 wall=2026-10-04T09:30:42.269
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=29 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=e8c01bbf76ae02b90cd975abdbe74f294976fa4985a60366e4ec60cb4d7fd437.
+[Prefix SSD] v4-durable: key=e8c01bbf76ae02b90cd975abdbe74f294976fa4985a60366e4ec60cb4d7fd437 seq=340 objects_bytes=262348 accept_to_durable_ms=4.13 wall=2026-10-04T09:30:42.275
+[Prefix SSD] v4-durable: key=ed035ad7289c22d4a8ab48a18630f093261755b3ac4a5df53125590bba688016 seq=344 objects_bytes=1228 accept_to_durable_ms=6.37 wall=2026-10-04T09:30:42.277
+[Prefix SSD] v4-durable: key=2d2c617c504b651d03a962ab1be02a79ee9d00c139de6b13a21c44fefa2aec2c seq=348 objects_bytes=1228 accept_to_durable_ms=4.39 wall=2026-10-04T09:30:42.280
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=30 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=219c3f63b7c324ec994bef2d89c52227f4cf023337b6103df8f04f24a848724f.
+[Prefix SSD] v4-durable: key=219c3f63b7c324ec994bef2d89c52227f4cf023337b6103df8f04f24a848724f seq=352 objects_bytes=262348 accept_to_durable_ms=3.40 wall=2026-10-04T09:30:42.285
+[Prefix SSD] v4-durable: key=e13c0957bd780b68662b9ac6669274fa35109c8a8ef1d4cfc3a2bc2c8550261a seq=356 objects_bytes=1228 accept_to_durable_ms=6.42 wall=2026-10-04T09:30:42.288
+[Prefix SSD] v4-durable: key=7ed2ee2a19ff4b0e043c8be514e0d3c789804f985660e2ec199ebd6981aa3e70 seq=360 objects_bytes=1228 accept_to_durable_ms=5.04 wall=2026-10-04T09:30:42.290
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=31 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=be4866a3091d1bd3e10a3f0e47056ef4af22ea3001ecb97492796c134a14d913.
+[Prefix SSD] v4-durable: key=be4866a3091d1bd3e10a3f0e47056ef4af22ea3001ecb97492796c134a14d913 seq=364 objects_bytes=262348 accept_to_durable_ms=3.44 wall=2026-10-04T09:30:42.295
+[Prefix SSD] v4-durable: key=dce6553a3625ee7d77731320dcbd89e59bb9de813b7c2dcb40ac852eadeae35f seq=368 objects_bytes=1228 accept_to_durable_ms=5.72 wall=2026-10-04T09:30:42.298
+[Prefix SSD] v4-durable: key=11554ee6120fa26cff3a40113f14a9ded94b6acc13f2276ceca9912fecff1f5c seq=372 objects_bytes=1228 accept_to_durable_ms=4.44 wall=2026-10-04T09:30:42.300
+[Prefix SSD] v4 cancel: released quota only (job keeps running, checkpoint will still be published) held_bytes=263294 cancelled_total=32 started=0 posted=0 preserve_submitted=0 staged=1 objects=0 key=d924ec9b0ce876b5c086102953a532a12b6b8ed2ed0a597e33aa9c2579f30e3c.
+[Prefix SSD] v4-durable: key=d924ec9b0ce876b5c086102953a532a12b6b8ed2ed0a597e33aa9c2579f30e3c seq=376 objects_bytes=262348 accept_to_durable_ms=3.49 wall=2026-10-04T09:30:42.305
+[bp] 构造出的取消时序轮数=32/32
+[Prefix SSD] v4-durable: key=09c40f18fff3d92785e9a6c6b3ec65a8c55311a9a1110a107ca4b1872cac8991 seq=380 objects_bytes=1228 accept_to_durable_ms=5.73 wall=2026-10-04T09:30:42.308
+[Prefix SSD] v4-durable: key=62a6a81600b55418e3edefbd492961120b5d21d3c5dc9371222732219f9db121 seq=384 objects_bytes=1228 accept_to_durable_ms=4.30 wall=2026-10-04T09:30:42.310
+[Prefix SSD] v4-durable: key=bp-final seq=388 objects_bytes=2048 accept_to_durable_ms=1.36 wall=2026-10-04T09:30:42.311
+[Prefix SSD] v4-durable: key=25acaa203c2ebdfb956e6bdd82bf5621930f131a8d42e2aaa78ebcace6037710 seq=4 objects_bytes=107637 accept_to_durable_ms=4.79 wall=2026-10-04T09:30:42.330
+[Prefix SSD] v4-durable: key=860f2ccb879f9a43abb3447a341f39b766e70d1648e86a84da900b10296c3ae3 seq=8 objects_bytes=107637 accept_to_durable_ms=4.79 wall=2026-10-04T09:30:42.342
+[routeb-det] tip=9d61c3d1e71cd00a blocks=8 log_growth=16384 block_object_bytes=41637
+[Prefix SSD] v4-durable: key=188181f8da345d5b941be3078d78a3f32daac183959d9fd7ed9fdd5d07d88616 seq=4 objects_bytes=107637 accept_to_durable_ms=4.84 wall=2026-10-04T09:30:42.380
+[Prefix SSD] v4-durable: key=84e9cb60c34efbbaef66ea35b6082767a497ff8e859904eb031ec76d20318381 seq=8 objects_bytes=214836 accept_to_durable_ms=8.05 wall=2026-10-04T09:30:42.388
+[routeb-o1] state_bytes 8blocks=464 16blocks=465 delta=1
+[Prefix SSD] v4-durable: key=7a080d3a26eab0c469f0628a7dc79979074cb1d35df47f4214e3ed5673b0458b seq=4 objects_bytes=214836 accept_to_durable_ms=7.54 wall=2026-10-04T09:30:42.430
+[routeb-restore] block_count=16 kv_bundles=32 byte_identical=1
+[routeb-parent] write-side reap_error=v4_block_parent_missing
+[Prefix SSD] v4-durable: key=23ea783d4701a550a8a21ddac3656d22d20f6d2ec27450a17de66cba2ec69a44 seq=4 objects_bytes=107637 accept_to_durable_ms=4.96 wall=2026-10-04T09:30:42.471
+[routeb-parent] read-side threw=1 message=v4_block_parent_missing
+[Prefix SSD] v4-durable: key=c3bff09f40b3ab1020e9074524d7518ce569e1018466981aa6fe8f1266e3ee01 seq=4 objects_bytes=107637 accept_to_durable_ms=8.01 wall=2026-10-04T09:30:42.503
+[Prefix SSD] v4-durable: key=782ebeb807180c48b7556dab0d6abd0cfc4f54fc8192293787444267cd434930 seq=8 objects_bytes=214836 accept_to_durable_ms=7.76 wall=2026-10-04T09:30:42.511
+[routeb-rebuild] selfcheck_missing=0 details=
+[Prefix SSD] v4-durable: key=243c5d337e1ea21b869400cfca6f358264b645fb96f592a6ced4b2c7c0a39aaf seq=4 objects_bytes=107637 accept_to_durable_ms=5.09 wall=2026-10-04T09:30:42.637
+[Prefix SSD] v4-durable: key=c830383e579147d99061ec804ccd43d8d0a8101eb9f68d5d951af95244597b32 seq=8 objects_bytes=214836 accept_to_durable_ms=8.05 wall=2026-10-04T09:30:42.645
+[routeb-compact] measured S_A=107637 S_B=214836 quota=241745
+[Prefix SSD] v4-durable: key=243c5d337e1ea21b869400cfca6f358264b645fb96f592a6ced4b2c7c0a39aaf seq=4 objects_bytes=107637 accept_to_durable_ms=7.12 wall=2026-10-04T09:30:42.665
+[Prefix SSD] v4 admission eviction: evicted_for_admission=1 incoming=225812 live=0 quota=241745.
+[Prefix SSD] v4-durable: key=c830383e579147d99061ec804ccd43d8d0a8101eb9f68d5d951af95244597b32 seq=9 objects_bytes=214836 accept_to_durable_ms=9.59 wall=2026-10-04T09:30:42.678
+[sqlite-diag] contested_commit=0 error=cache_sql_exec:database is locked code=5
+[sqlite-diag] retry_commit=1 error=
+[enospc] child_exit=0 log_before=12288 log_after=12288
+[Prefix SSD] v4-durable: key=ab42b0b5d891088668f70d1395bbbf466b041429dfbba6b9df31aa8714517183 seq=4 objects_bytes=107637 accept_to_durable_ms=5.01 wall=2026-10-04T09:30:42.923
+[capture] reap_wait_delta=0 background_running=1 objects=25
+PASS disk_prefix_store_v4

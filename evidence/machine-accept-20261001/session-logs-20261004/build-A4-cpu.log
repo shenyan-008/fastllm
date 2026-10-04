@@ -1,0 +1,32 @@
+[  0%] Building CXX object CMakeFiles/disk_prefix_store_test.dir/src/utils/disk_prefix_format_v4.cpp.o
+[  0%] Building CXX object CMakeFiles/disk_prefix_store_test.dir/src/utils/disk_prefix_write_coordinator.cpp.o
+[  0%] Building CXX object CMakeFiles/disk_prefix_store_test.dir/src/utils/disk_prefix_legacy_v3_reader.cpp.o
+[  0%] Building CXX object CMakeFiles/disk_prefix_store_test.dir/src/utils/disk_prefix_storage_config.cpp.o
+[100%] Building CXX object CMakeFiles/disk_prefix_store_test.dir/src/utils/disk_prefix_cache.cpp.o
+[100%] Linking CXX executable disk_prefix_store_test
+[100%] Built target disk_prefix_store_test
+[ 50%] Building CXX object CMakeFiles/disk_prefix_cache_test.dir/test/basic/test_disk_prefix_cache.cpp.o
+[ 50%] Building CXX object CMakeFiles/disk_prefix_cache_test.dir/src/utils/disk_prefix_format_v4.cpp.o
+[ 50%] Building CXX object CMakeFiles/disk_prefix_cache_test.dir/src/utils/disk_prefix_cache.cpp.o
+[ 50%] Building CXX object CMakeFiles/disk_prefix_cache_test.dir/src/utils/disk_prefix_legacy_v3_reader.cpp.o
+[ 50%] Building CXX object CMakeFiles/disk_prefix_cache_test.dir/src/utils/disk_prefix_storage_config.cpp.o
+[100%] Linking CXX executable disk_prefix_cache_test
+[100%] Built target disk_prefix_cache_test
+Building CXX object CMakeFiles/disk_prefix_coordinator_contract_test.dir/src/utils/disk_prefix_write_coordinator.cpp.o
+Linking CXX executable disk_prefix_coordinator_contract_test
+Built target disk_prefix_coordinator_contract_test
+[  0%] Building CXX object CMakeFiles/disk_prefix_format_test.dir/src/utils/disk_prefix_format_v4.cpp.o
+[100%] Linking CXX executable disk_prefix_format_test
+[100%] Built target disk_prefix_format_test
+[  0%] Building CXX object CMakeFiles/disk_prefix_hostlimit_test.dir/test/basic/test_disk_prefix_hostlimit.cpp.o
+[  0%] Building CXX object CMakeFiles/disk_prefix_hostlimit_test.dir/src/utils/disk_prefix_write_coordinator.cpp.o
+[  0%] Building CXX object CMakeFiles/disk_prefix_hostlimit_test.dir/src/utils/disk_prefix_format_v4.cpp.o
+[100%] Building CXX object CMakeFiles/disk_prefix_hostlimit_test.dir/src/utils/disk_prefix_legacy_v3_reader.cpp.o
+[100%] Building CXX object CMakeFiles/disk_prefix_hostlimit_test.dir/src/utils/disk_prefix_storage_config.cpp.o
+[100%] Building CXX object CMakeFiles/disk_prefix_hostlimit_test.dir/src/utils/disk_prefix_cache.cpp.o
+[100%] Linking CXX executable disk_prefix_hostlimit_test
+[100%] Built target disk_prefix_hostlimit_test
+[  0%] Building CXX object CMakeFiles/disk_prefix_storage_test.dir/src/utils/disk_prefix_storage_config.cpp.o
+[100%] Building CXX object CMakeFiles/disk_prefix_storage_test.dir/src/utils/disk_prefix_legacy_v3_reader.cpp.o
+[100%] Linking CXX executable disk_prefix_storage_test
+[100%] Built target disk_prefix_storage_test
