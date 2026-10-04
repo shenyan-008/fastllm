@@ -1,0 +1,210 @@
+[口径] write_skipped 判定档位=严格(strict, 默认)（严格=任何 reason 的 write_skipped 都算失败）
+[启动] PID=32988 日志=/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/output-ab-t1-i256-a1/hitvsmiss/H/warm/server.log 等待 "Uvicorn running on" ...
+[启动][清理] 启动失败，已 SIGTERM 停掉自有 PID=32988
+[收尾] 端口 8081 监听=False；pgrep -x ftllm → 无 ftllm 进程；显存核对：nvidia-smi -i 5,6,7,8,9 --query-gpu=index,memory.used → {5: 0, 6: 0, 7: 0, 8: 0, 9: 0}，合计 0 MiB（基线 0 MiB）
+[失败] RuntimeError: 服务启动即退出 code=-15: ading 88 
+Loading 88 
+Loading 88 
+Loading 88 
+Loading 88 
+Loading 88 
+Loading 88 
+Loading 89 
+Loading 89 
+Loading 89 
+Loading 89 
+Loading 89 
+Loading 89 
+Loading 89 
+Loading 89 
+Loading 89 
+Loading 89 
+Loading 89 
+Loading 89 
+Loading 89 
+Loading 89 
+Loading 89 
+Loading 89 
+Loading 89 
+Loading 90 
+Loading 90 
+Loading 90 
+Loading 90 
+Loading 90 
+Loading 90 
+Loading 90 
+Loading 90 
+Loading 90 
+Loading 90 
+Loading 90 
+Loading 90 
+Loading 90 
+Loading 90 
+Loading 90 
+Loading 90 
+Loading 90 
+Loading 91 
+Loading 91 
+Loading 91 
+Loading 91 
+Loading 91 
+Loading 91 
+Loading 91 
+Loading 91 
+Loading 91 
+Loading 91 
+Loading 91 
+Loading 91 
+Loading 91 
+Loading 91 
+Loading 91 
+Loading 91 
+Loading 92 
+Loading 92 
+Loading 92 
+Loading 92 
+Loading 92 
+Loading 92 
+Loading 92 
+Loading 92 
+Loading 92 
+Loading 92 
+Loading 92 
+Loading 92 
+Loading 92 
+Loading 92 
+Loading 92 
+Loading 92 
+Loading 92 
+Loading 93 
+Loading 93 
+Loading 93 
+Loading 93 
+Loading 93 
+Loading 93 
+Loading 93 
+Loading 93 
+Loading 93 
+Loading 93 
+Loading 93 
+Loading 93 
+Loading 93 
+Loading 93 
+Loading 93 
+Loading 93 
+Loading 93 
+Loading 94 
+Loading 94 
+Loading 94 
+Loading 94 
+Loading 94 
+Loading 94 
+Loading 94 
+Loading 94 
+Loading 94 
+Loading 94 
+Loading 94 
+Loading 94 
+Loading 94 
+Loading 94 
+Loading 94 
+Loading 94 
+Loading 95 
+Loading 95 
+Loading 95 
+Loading 95 
+Loading 95 
+Loading 95 
+Loading 95 
+Loading 95 
+Loading 95 
+Loading 95 
+Loading 95 
+Loading 95 
+Loading 95 
+Loading 95 
+Loading 95 
+Loading 95 
+Loading 95 
+Loading 96 
+Loading 96 
+Loading 96 
+Loading 96 
+Loading 96 
+Loading 96 
+Loading 96 
+Loading 96 
+Loading 96 
+Loading 96 
+Loading 96 
+Loading 96 
+Loading 96 
+Loading 96 
+Loading 96 
+Loading 96 
+Loading 96 
+Loading 97 
+Loading 97 
+Loading 97 
+Loading 97 
+Loading 97 
+Loading 97 
+Loading 97 
+Loading 97 
+Loading 97 
+Loading 97 
+Loading 97 
+Loading 97 
+Loading 97 
+Loading 97 
+Loading 97 
+Loading 97 
+Loading 98 
+Loading 98 
+Loading 98 
+Loading 98 
+Loading 98 
+Loading 98 
+Loading 98 
+Loading 98 
+Loading 98 
+Loading 98 
+Loading 98 
+Loading 98 
+Loading 98 
+Loading 98 
+Loading 98 
+Loading 98 
+Loading 98 
+Loading 99 
+Loading 99 
+Loading 99 
+Loading 99 
+Loading 99 
+Loading 99 
+Loading 99 
+Loading 99 
+Loading 99 
+Loading 99 
+Loading 99 
+Loading 99 
+Loading 99 
+Loading 99 
+Loading 99 
+Loading 99 
+Loading 100 
+[Fastllm] default generation config: {'repetition_penalty': 1.0, 'top_p': 0.95, 'top_k': 20, 'temperature': 1.0}
+Warmup...
+[Fastllm] custom all-reduce auto-test: 4 GPUs, eager, FP16 small 16 KiB: custom 22.992 us, NCCL 21.668 us -> NCCL retained (requires >= 3% speedup).
+[Fastllm] custom all-reduce auto-test: 4 GPUs, eager, FP16 large 1024 KiB: custom 227.533 us, NCCL 189.430 us -> NCCL retained (requires >= 3% speedup).
+[Fastllm] custom all-reduce auto-test: 4 GPUs, eager, BF16 small 16 KiB: custom 24.545 us, NCCL 23.675 us -> NCCL retained (requires >= 3% speedup).
+[Fastllm] custom all-reduce auto-test: 4 GPUs, eager, BF16 large 1024 KiB: custom 229.475 us, NCCL 199.762 us -> NCCL retained (requires >= 3% speedup).
+[Fastllm] custom all-reduce auto-test: 4 GPUs, eager, FP32 small 16 KiB: custom 22.594 us, NCCL 21.903 us -> NCCL retained (requires >= 3% speedup).
+[Fastllm] custom all-reduce auto-test: 4 GPUs, eager, FP32 large 1024 KiB: custom 220.555 us, NCCL 186.573 us -> NCCL retained (requires >= 3% speedup).
+[Fastllm] custom all-reduce auto mode retained NCCL for every tested path.
+NCCL Initialized for 4 devices.
+[Quantized prefill cuBLAS] GPU 2: borrowed FlashInfer float 256 MiB scratch at 0x1eaa000000 + 8 MiB cuBLAS workspace during force-sync warmup.
+[Quantized prefill cuBLAS] GPU 3: borrowed FlashInfer float 256 MiB scratch at 0x16ca000000 + 8 MiB cuBLAS workspace during force-sync warmup.
+[Quantized prefill cuBLAS] GPU 1: borrowed FlashInfer float 256 MiB scratch at 0xeea000000 + 8 MiB cuBLAS workspace during force-sync warmup.
+[Quantized prefill cuBLAS] GPU 0: borrowed FlashInfer float 256 MiB scratch at 0x742c26000000 + 8 MiB cuBLAS workspace during force-sync warmup.
+
