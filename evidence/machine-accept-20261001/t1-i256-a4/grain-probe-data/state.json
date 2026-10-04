@@ -1,0 +1,39 @@
+{
+  "tag": "t1-i256-a4-grain",
+  "matrix": "grain-probe",
+  "state": "failed",
+  "stage": "done",
+  "round": null,
+  "created_at": "2026-10-04T10:20:29.947+08:00",
+  "updated_at": "2026-10-04T10:25:55.330+08:00",
+  "finished_at": "2026-10-04T10:25:55.330+08:00",
+  "exit_code": 3,
+  "failure_reason": "判据未全过: 合同③重启命中≥99%",
+  "runner_pid": 53119,
+  "history": [
+    {
+      "state": "new",
+      "stage": "init",
+      "round": null,
+      "at": "2026-10-04T10:20:29.947+08:00",
+      "exit_code": null,
+      "failure_reason": null
+    },
+    {
+      "state": "running",
+      "stage": "lanes",
+      "round": null,
+      "at": "2026-10-04T10:20:30.532+08:00",
+      "exit_code": null,
+      "failure_reason": null
+    },
+    {
+      "state": "failed",
+      "stage": "done",
+      "round": null,
+      "at": "2026-10-04T10:25:55.330+08:00",
+      "exit_code": 3,
+      "failure_reason": "判据未全过: 合同③重启命中≥99%"
+    }
+  ]
+}

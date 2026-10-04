@@ -1,0 +1,42 @@
+# t1-i256-a4 数据来源清单（R5：每条都带来源；sha256 可逐字节复核）
+
+- 生成时间：2026-10-04 11:05:33
+- 运行：tag=t1-i256-a4（PRE-T2-PROBE：interval=256 / final-tokens=40000 / disk-gb=16 / traffic=6 / concurrency=3）
+- 库指纹：
+- git HEAD（开跑时）：39f5e862b796644eb10565a9fc7db18787ce5b42
+
+| 落盘文件 | 来源（原始路径） | sha256(前16) | 说明 |
+|---|---|---|---|
+| `hit-B-final.json` | `build-rewrite/ssd-throughput-v4/one-session-t1-i256-a4/t1-i256-a4/hit-B-final.json` | 24ccf396669a2834 | 门③ B-final 原始读数 |
+| `hit-A-1.json` | `build-rewrite/ssd-throughput-v4/one-session-t1-i256-a4/t1-i256-a4/hit-A-1.json` | 4801cc49fa670fec | 门③ A-1 原始读数 |
+| `summary.json` | `build-rewrite/ssd-throughput-v4/one-session-t1-i256-a4/t1-i256-a4/summary.json` | 67c089347e595a5f | 阶段1 全量判据 |
+| `hit-monitor-summary.json` | `build-rewrite/ssd-throughput-v4/one-session-t1-i256-a4/t1-i256-a4/hit-monitor-summary.json` | a29c0311be40852d | 在跑命中/服务端计数 |
+| `routeb-probe.log` | `build-rewrite/ssd-throughput-v4/one-session-t1-i256-a4/t1-i256-a4/routeb-probe.log` | fd89bbf9e6e7c632 | 门⑤ 探针原始输出 |
+| `audit.log` | `build-rewrite/ssd-throughput-v4/one-session-t1-i256-a4/t1-i256-a4/audit.log` | e9ef791b443a4f6c | 门⑥ 独立审计原始输出 |
+| `manifest.json` | `build-rewrite/ssd-throughput-v4/one-session-t1-i256-a4/t1-i256-a4/manifest.json` | 28e35c5977673668 | 口径与 env 证据 |
+| `preflight.json` | `build-rewrite/ssd-throughput-v4/one-session-t1-i256-a4/t1-i256-a4/preflight.json` | 843fcdc67f09fee4 | 预检证据 |
+| `loaded-library.txt` | `build-rewrite/ssd-throughput-v4/one-session-t1-i256-a4/t1-i256-a4/loaded-library.txt` | 50f98f3e7bcc1ce0 | 实际加载的库指纹 |
+| `compare.txt` | `build-rewrite/ssd-throughput-v4/output-ab-t1-i256-a4/hitvsmiss/compare.txt` | 2fc7c892966dd578 | 门④ compare 原始文本 |
+| `compare.json` | `build-rewrite/ssd-throughput-v4/output-ab-t1-i256-a4/hitvsmiss/compare.json` | 2ae95989a72f7372 | 门④ compare 原始 JSON |
+| `H-summary.json` | `build-rewrite/ssd-throughput-v4/output-ab-t1-i256-a4/hitvsmiss/H-summary.json` | 8fa662c6deb99128 | 门④ H 阶段摘要 |
+| `H2-summary.json` | `build-rewrite/ssd-throughput-v4/output-ab-t1-i256-a4/hitvsmiss/H2-summary.json` | 8a5849cd618fb5bb | 门④ H2 自一致基线摘要 |
+| `M-summary.json` | `build-rewrite/ssd-throughput-v4/output-ab-t1-i256-a4/hitvsmiss/M-summary.json` | 894ea4ad2e9a9cdb | 门④ M 阶段摘要 |
+| `server.log` | `build-rewrite/ssd-throughput-v4/grain-probe-t1-i256-a4/t1-i256-a4-grain/server.log` | 989054bddb1bf55b | 阶段0 探针服务端完整日志（粒度原始证据） |
+| `hit-B-final.json` | `build-rewrite/ssd-throughput-v4/grain-probe-t1-i256-a4/t1-i256-a4-grain/hit-B-final.json` | 01b43accdc4f29c7 | 探针 门③ B-final |
+| `hit-A-1.json` | `build-rewrite/ssd-throughput-v4/grain-probe-t1-i256-a4/t1-i256-a4-grain/hit-A-1.json` | 6788b035bcb167dd | 探针 门③ A-1 |
+| `summary.json` | `build-rewrite/ssd-throughput-v4/grain-probe-t1-i256-a4/t1-i256-a4-grain/summary.json` | 7b8156eceafddddb | 探针全量判据 |
+| `state.json` | `build-rewrite/ssd-throughput-v4/grain-probe-t1-i256-a4/t1-i256-a4-grain/state.json` | b0879a53b6f85cd9 | 探针终态 |
+| `manifest.json` | `build-rewrite/ssd-throughput-v4/grain-probe-t1-i256-a4/t1-i256-a4-grain/manifest.json` | dcd0bc8ab26df33a | 探针口径与 env（含 chunked_prefill=256） |
+
+## 派生（抽提）文件（内容 = 对原始日志的机械过滤，未做任何加工）
+
+| 文件 | 抽提命令 |
+|---|---|
+| `ab-data/WRITE-SKIPPED-LINES.txt` | `grep -h "write_skipped" $AB/*/server.log $AB/*/*/server.log` |
+| `grain-probe-data/LOOKUP-RESTORE-LINES.txt` | `grep -h "candidates=\|restore: cached=\|CACHE-HIT\|CACHE-MISS" $GP/server.log` |
+| `grain-probe-data/ENQUEUE-TOKENS.txt` | `grep -o 'enqueue: tokens=[0-9]*' $GP/server.log \| awk -F= '{print $2}'` |
+
+## 未纳入版本控制但同轮存在的（如实声明）
+
+- `build-rewrite/ssd-throughput-v4/output-ab-t1-i256-a4/hitvsmiss/{H,H2,M}/**/server.log` 全量（合计约 331 KB）：本轮**未**整份复制（体积），已用 `WRITE-SKIPPED-LINES.txt` 抽提关键行；如需全量可另行复制。
+- `build-rewrite/ssd-throughput-v4/grain-probe-t1-i256-a4/t1-i256-a4-grain/cache/`、`build-rewrite/ssd-throughput-v4/one-session-t1-i256-a4/t1-i256-a4/cache/`（落盘缓存本体）：属运行产物，未复制。

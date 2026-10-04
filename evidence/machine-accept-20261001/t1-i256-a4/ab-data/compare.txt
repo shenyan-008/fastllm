@@ -1,0 +1,15 @@
+SSD 输出一致性比对  verdict=FAIL(write_skipped>0)  时间=2026-10-04T10:52:56.384+08:00
+请求集 sha256=18eda1ba4c83bad2a5f5f61568e7c9df490fbc67e86d2e4dc418415cd604b75f
+H 命中观测=True  M 不命中观测=True
+write_skipped 计入失败=2（{'H/warm': 1, 'H/hit': 1, 'M': 0}）  跳过口径=严格(strict, 默认)
+一致 4/4 条
+H 自一致(H1 vs H2)=True（可比 4 条）  答案级一致(代理)=4/4
+
+[门④两层] 样本量 n=4（下限 300）  第1层字节级一致=True（不一致 0 条）
+[门④两层] 第2层答案级：H-vs-M 4/4  vs 噪声底 H-vs-H2 4/4
+[门④两层] 第3层分数级(logprob)：**不可用**——服务端不返回 logprobs；开了 --logprobs 拿到 null 即硬失败（不静默降级）
+
+[一致] a-12: H=d55b704f1348a1ee M=d55b704f1348a1ee bytes 9/9
+[一致] a-05: H=d55b704f1348a1ee M=d55b704f1348a1ee bytes 9/9
+[一致] a-03: H=d55b704f1348a1ee M=d55b704f1348a1ee bytes 9/9
+[一致] a-15: H=d55b704f1348a1ee M=d55b704f1348a1ee bytes 9/9

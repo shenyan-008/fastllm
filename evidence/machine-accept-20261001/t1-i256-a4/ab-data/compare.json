@@ -1,0 +1,106 @@
+{
+  "verdict": "FAIL(write_skipped>0)",
+  "exit_code": 1,
+  "compared_at": "2026-10-04T10:52:56.384+08:00",
+  "requests_sha256": "18eda1ba4c83bad2a5f5f61568e7c9df490fbc67e86d2e4dc418415cd604b75f",
+  "H_hit_ok": true,
+  "M_miss_ok": true,
+  "identical_count": 4,
+  "mismatch_count": 0,
+  "h_self_consistent": true,
+  "h2_rows_compared": 4,
+  "answer_agreement_proxy": {
+    "agree": 4,
+    "total": 4,
+    "note": "轻量代理（正文末段非空行归一化比较），不等于业界 gsm8k/lm_eval 分数级评测"
+  },
+  "gate4_two_layer": {
+    "sample_n": 4,
+    "sample_min": 300,
+    "layer1_bytes_identical": true,
+    "layer1_mismatch_count": 0,
+    "layer2_noise_floor": {
+      "agree": 4,
+      "total": 4,
+      "source": "H1 vs H2（同缓存同请求跑两次）＝引擎自身噪声底"
+    },
+    "layer2_h_vs_m": {
+      "agree": 4,
+      "total": 4
+    },
+    "layer3_score_level": "unavailable：服务端不返回 logprobs（fastllm_completion.py 硬编码 None）；开了 --logprobs 拿到 null 即硬失败"
+  },
+  "skip_mode": "严格(strict, 默认)",
+  "skipped_counted_as_failure": 2,
+  "skipped_by_phase": {
+    "H/warm": 1,
+    "H/hit": 1,
+    "M": 0
+  },
+  "rows": [
+    {
+      "key": "a-12",
+      "h_file": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/output-ab-t1-i256-a4/hitvsmiss/H/hit/out-a-12.txt",
+      "m_file": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/output-ab-t1-i256-a4/hitvsmiss/M/out-a-12.txt",
+      "h2_file": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/output-ab-t1-i256-a4/hitvsmiss/H2/hit/out-a-12.txt",
+      "h_bytes": 9,
+      "m_bytes": 9,
+      "h_sha256": "d55b704f1348a1eead227fe3eba91e476fdad55bfcf9f772b23583127eae46ff",
+      "m_sha256": "d55b704f1348a1eead227fe3eba91e476fdad55bfcf9f772b23583127eae46ff",
+      "identical": true,
+      "h_self_identical": true,
+      "h_self_answer_identical": true,
+      "answer_agreement": true,
+      "h2_sha256": "d55b704f1348a1eead227fe3eba91e476fdad55bfcf9f772b23583127eae46ff",
+      "status": "IDENTICAL"
+    },
+    {
+      "key": "a-05",
+      "h_file": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/output-ab-t1-i256-a4/hitvsmiss/H/hit/out-a-05.txt",
+      "m_file": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/output-ab-t1-i256-a4/hitvsmiss/M/out-a-05.txt",
+      "h2_file": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/output-ab-t1-i256-a4/hitvsmiss/H2/hit/out-a-05.txt",
+      "h_bytes": 9,
+      "m_bytes": 9,
+      "h_sha256": "d55b704f1348a1eead227fe3eba91e476fdad55bfcf9f772b23583127eae46ff",
+      "m_sha256": "d55b704f1348a1eead227fe3eba91e476fdad55bfcf9f772b23583127eae46ff",
+      "identical": true,
+      "h_self_identical": true,
+      "h_self_answer_identical": true,
+      "answer_agreement": true,
+      "h2_sha256": "d55b704f1348a1eead227fe3eba91e476fdad55bfcf9f772b23583127eae46ff",
+      "status": "IDENTICAL"
+    },
+    {
+      "key": "a-03",
+      "h_file": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/output-ab-t1-i256-a4/hitvsmiss/H/hit/out-a-03.txt",
+      "m_file": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/output-ab-t1-i256-a4/hitvsmiss/M/out-a-03.txt",
+      "h2_file": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/output-ab-t1-i256-a4/hitvsmiss/H2/hit/out-a-03.txt",
+      "h_bytes": 9,
+      "m_bytes": 9,
+      "h_sha256": "d55b704f1348a1eead227fe3eba91e476fdad55bfcf9f772b23583127eae46ff",
+      "m_sha256": "d55b704f1348a1eead227fe3eba91e476fdad55bfcf9f772b23583127eae46ff",
+      "identical": true,
+      "h_self_identical": true,
+      "h_self_answer_identical": true,
+      "answer_agreement": true,
+      "h2_sha256": "d55b704f1348a1eead227fe3eba91e476fdad55bfcf9f772b23583127eae46ff",
+      "status": "IDENTICAL"
+    },
+    {
+      "key": "a-15",
+      "h_file": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/output-ab-t1-i256-a4/hitvsmiss/H/hit/out-a-15.txt",
+      "m_file": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/output-ab-t1-i256-a4/hitvsmiss/M/out-a-15.txt",
+      "h2_file": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/output-ab-t1-i256-a4/hitvsmiss/H2/hit/out-a-15.txt",
+      "h_bytes": 9,
+      "m_bytes": 9,
+      "h_sha256": "d55b704f1348a1eead227fe3eba91e476fdad55bfcf9f772b23583127eae46ff",
+      "m_sha256": "d55b704f1348a1eead227fe3eba91e476fdad55bfcf9f772b23583127eae46ff",
+      "identical": true,
+      "h_self_identical": true,
+      "h_self_answer_identical": true,
+      "answer_agreement": true,
+      "h2_sha256": "d55b704f1348a1eead227fe3eba91e476fdad55bfcf9f772b23583127eae46ff",
+      "status": "IDENTICAL"
+    }
+  ]
+}

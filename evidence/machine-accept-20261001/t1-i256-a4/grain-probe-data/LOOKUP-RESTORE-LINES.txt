@@ -1,0 +1,10 @@
+[Prefix SSD] lookup: result=miss reason=no_checkpoint memory_tokens=0 candidates=0 prefix_mismatch=0 incompatible=0 deferred=0 failed=0 stateless=0.
+[Prefix SSD] CACHE-MISS: cached_tokens=0 reason=no_checkpoint candidates=0.
+[Prefix SSD] lookup: result=miss reason=prefix_mismatch memory_tokens=0 candidates=0 prefix_mismatch=5 incompatible=0 deferred=0 failed=0 stateless=0.
+[Prefix SSD] CACHE-MISS: cached_tokens=0 reason=prefix_mismatch candidates=0.
+[Prefix SSD] lookup: result=miss reason=prefix_mismatch memory_tokens=0 candidates=0 prefix_mismatch=5 incompatible=0 deferred=0 failed=0 stateless=0.
+[Prefix SSD] CACHE-MISS: cached_tokens=0 reason=prefix_mismatch candidates=0.
+[Prefix SSD] lookup: result=miss reason=prefix_mismatch memory_tokens=0 candidates=0 prefix_mismatch=3 incompatible=0 deferred=0 failed=0 stateless=0.
+[Prefix SSD] CACHE-MISS: cached_tokens=0 reason=prefix_mismatch candidates=0.
+[Prefix SSD] lookup: result=not_needed reason=memory_prefix_available memory_tokens=4096 candidates=0 prefix_mismatch=1 incompatible=0 deferred=0 failed=0 stateless=0.
+[Prefix SSD] CACHE-MISS: cached_tokens=0 reason=memory_prefix_available candidates=0.

@@ -1,0 +1,24 @@
+{
+  "facts": {
+    "strict": true,
+    "library": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+    "gpu_group": "1",
+    "gpu_usage": {
+      "verified": true,
+      "used_mib": {
+        "5": 0,
+        "6": 0,
+        "7": 0,
+        "8": 0,
+        "9": 0
+      },
+      "total_mib": 0
+    },
+    "disk_probe": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/one-session-t1-i256-a4/t1-i256-a4",
+    "disk_free_bytes": 1745609719808,
+    "disk_need_bytes": 23400000000,
+    "ftllm_pids": []
+  },
+  "problems": [],
+  "warnings": []
+}

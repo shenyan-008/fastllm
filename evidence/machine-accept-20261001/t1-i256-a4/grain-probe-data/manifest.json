@@ -1,0 +1,49 @@
+{
+  "scenario": "random-segmented-realistic-traffic",
+  "seed": 20261001,
+  "traffic": 2,
+  "concurrency": 1,
+  "turns": 200,
+  "final_tokens_target": 8000,
+  "model_api_limit": 262144,
+  "interval": 256,
+  "disk_gb": 8.0,
+  "checkpoint_granularity": 256,
+  "chunked_prefill": "256",
+  "storage_version": 4,
+  "library": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+  "library_sha256": "fe2105529d9c57cf476d89bab6b644f6e95a9c35aeb9029ea256927ffda39d94",
+  "git_head": "39f5e862b796644eb10565a9fc7db18787ce5b42",
+  "git_diff_stat": "",
+  "matrix": "grain-probe",
+  "baseline_manifest": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/BASELINE-FROZEN.json",
+  "baseline_binding": {
+    "baseline_manifest": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/BASELINE-FROZEN.json",
+    "matrix": "grain-probe",
+    "bound_fields": {
+      "library_sha256": "fe2105529d9c57cf476d89bab6b644f6e95a9c35aeb9029ea256927ffda39d94",
+      "git_head": "39f5e862b796644eb10565a9fc7db18787ce5b42",
+      "prerequisites_all_pass": false
+    }
+  },
+  "strict_preflight": true,
+  "source_sha256": "3374356b160d51116578159403702246083b07d175541564dcab554ae763a890",
+  "env_overrides": {
+    "FASTLLM_PREFIX_CACHE_SELFCHECK": "1",
+    "FASTLLM_PREFIX_CACHE_GPU_PIN_LIMIT_MB": "29",
+    "CUDA_VISIBLE_DEVICES": "5,6,7,8,9",
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "FT_TOOLCALL_FORWARD_UNKNOWN_TOOLS": "1",
+    "FT_TOOLCALL_COMPAT_MODE": "1",
+    "FASTLLM_ACTIVATE_NUMA": "ON",
+    "FASTLLM_NUMA_THREADS": "27",
+    "FASTLLM_DFLASH_DRAFT_DEVICE": "4",
+    "FASTLLM_CUDA_DFLASH_TP_BACKBONE": "force",
+    "FASTLLM_MULTIMODAL_PREFIX_CACHE": "1",
+    "FASTLLM_CUDA_SERVING_WARMUP": "1",
+    "FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL": "256",
+    "FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS": "8",
+    "CUDA_CACHE_PATH": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/grain-probe-t1-i256-a4/cuda-cache",
+    "FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB": "600"
+  }
+}

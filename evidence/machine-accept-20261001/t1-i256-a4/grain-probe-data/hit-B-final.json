@@ -1,0 +1,13 @@
+{
+  "label": "B-final",
+  "prompt_tokens": 8101,
+  "cached_tokens": 6144,
+  "hit_ratio": 0.7584248858165659,
+  "hit_ok": false,
+  "granularity": 256,
+  "gap": 1957,
+  "gap_ok": false,
+  "candidates": 5,
+  "restored": [],
+  "response_seconds": 9.666018081001312
+}
