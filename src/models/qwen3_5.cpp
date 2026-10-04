@@ -10244,7 +10244,7 @@ namespace fastllm {
     {
         static const int minContextTokens = [] {
             const char *text = std::getenv("FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS");
-            if (text == nullptr) return 16384;
+            if (text == nullptr) return 0;              // 【2026-10-04 用户令】默认关闭门槛：短请求照常读写缓存
             const int parsed = std::atoi(text);
             return parsed > 0 ? parsed : 0;
         }();

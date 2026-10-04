@@ -184,9 +184,9 @@ class Qwen35PersistentCache {
     static int MinCacheContextTokens() {
         static const int value = [] {
             const char *text = std::getenv("FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS");
-            if (text == nullptr) return 16384;          // 默认开：实测平衡点上界
+            if (text == nullptr) return 0;              // 【2026-10-04 用户令】默认关闭门槛：短请求照常读写缓存
             const int parsed = std::atoi(text);
-            return parsed > 0 ? parsed : 0;             // 显式 0 = 关闭门槛
+            return parsed > 0 ? parsed : 0;             // 显式 >0 才开门槛；0 = 关
         }();
         return value;
     }
