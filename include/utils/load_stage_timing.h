@@ -17,7 +17,13 @@ struct LoadStageTiming {
     // 各阶段内部的"数据面"耗时（累加、跨线程原子）
     std::atomic<uint64_t> bufferTotalUs{0};   // 5 个 CreateBuffer* 方法的总耗时
     std::atomic<uint64_t> fileIoUs{0};        // 其中 fopen/fseek/fread/fclose 的耗时
-    std::atomic<uint64_t> uploadUs{0};        // 权重上传到显卡（PrepareThreadTpWeights）耗时
+    std::atomic<uint64_t> bufferConvertUs{0}; // 其中数值格式转换（ConvertDataType）的耗时
+    std::atomic<uint64_t> uploadUs{0};        // 权重上传到显卡（PrepareThreadTpWeights）总耗时
+    std::atomic<uint64_t> uploadCpuUs{0};     // 其中 CPU 侧切分/复制（CopyFrom）的耗时
+    std::atomic<uint64_t> uploadH2dUs{0};     // 其中真正往显卡搬（ToDevice CUDA）的耗时
+    std::atomic<uint64_t> uploadSplitUs{0};   // 其中 TP 切分（SplitMultiCudaWeight）的耗时
+    std::atomic<uint64_t> uploadRepackUs{0};  // 其中 NVFP4 专家重排（PrepareNVFP4E4M3Moe）的耗时
+    std::atomic<uint64_t> bufferAllocUs{0};   // CreateBuffer* 里"申请/释放内存"的耗时
     std::atomic<uint64_t> bufferCalls{0};
     std::atomic<uint64_t> uploadCalls{0};
 
@@ -91,18 +97,27 @@ inline void PrintLoadStageTiming() {
     std::printf(
         "[Fastllm] load stage timing (enabled=%d): headers=%lldms sorted=%lldms tensorMap=%lldms "
         "filter=%lldms prepare=%lldms load=%lldms | "
-        "buffer_calls=%llu buffer_total=%llu us file_io=%llu us cpu_transform=%lld us | "
-        "upload_calls=%llu upload=%llu us.\n",
+        "buffer_calls=%llu buffer_total=%llu us file_io=%llu us convert=%llu us "
+        "alloc_other=%lld us | "
+        "upload_calls=%llu upload=%llu us upload_cpu_split=%llu us upload_h2d=%llu us "
+        "upload_split=%llu us upload_repack=%llu us buffer_alloc=%llu us.\n",
         LoadStageTimingEnabled() ? 1 : 0,
         rel(t.tHeadersMs), rel(t.tSortedNamesMs), rel(t.tTensorMapMs), rel(t.tFilterMs),
         rel(t.tPrepareMs), rel(t.tLoadMs),
         (unsigned long long)t.bufferCalls.load(std::memory_order_relaxed),
         (unsigned long long)t.bufferTotalUs.load(std::memory_order_relaxed),
         (unsigned long long)t.fileIoUs.load(std::memory_order_relaxed),
+        (unsigned long long)t.bufferConvertUs.load(std::memory_order_relaxed),
         (long long)(t.bufferTotalUs.load(std::memory_order_relaxed) -
-                    t.fileIoUs.load(std::memory_order_relaxed)),
+                    t.fileIoUs.load(std::memory_order_relaxed) -
+                    t.bufferConvertUs.load(std::memory_order_relaxed)),
         (unsigned long long)t.uploadCalls.load(std::memory_order_relaxed),
-        (unsigned long long)t.uploadUs.load(std::memory_order_relaxed));
+        (unsigned long long)t.uploadUs.load(std::memory_order_relaxed),
+        (unsigned long long)t.uploadCpuUs.load(std::memory_order_relaxed),
+        (unsigned long long)t.uploadH2dUs.load(std::memory_order_relaxed),
+        (unsigned long long)t.uploadSplitUs.load(std::memory_order_relaxed),
+        (unsigned long long)t.uploadRepackUs.load(std::memory_order_relaxed),
+        (unsigned long long)t.bufferAllocUs.load(std::memory_order_relaxed));
     std::fflush(stdout);
 }
 

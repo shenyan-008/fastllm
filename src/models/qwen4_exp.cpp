@@ -2277,7 +2277,12 @@ namespace fastllm {
                 Data bias;
                 // Explicit head ranges must not be rotated by layer balancing.
                 bool compact = source.dataType == DataType::NVFP4_BLOCK_16_E4M3;
-                AssertInFastLLM(SplitMultiCudaWeight(source, bias, devices, scheme, axis, true, compact),
+                bool splitOk = false;
+                {
+                    fastllm::ScopedLoadTimer _split(fastllm::GetLoadStageTiming().uploadSplitUs);
+                    splitOk = SplitMultiCudaWeight(source, bias, devices, scheme, axis, true, compact);
+                }
+                AssertInFastLLM(splitOk,
                                 "Qwen4 TP failed to split " + name);
                 for (int r = 0; r < count; ++r) {
                     Data *shard = source.multiDeviceDatas.at(devices[r]);
@@ -2298,13 +2303,19 @@ namespace fastllm {
                 for (int r = 0; r < count; ++r) {
                     FastllmCudaSetDevice(devices[r]);
                     Data &local = tp.ranks[r]->weight[name];
-                    local.CopyFrom(source);
+                    {
+                        fastllm::ScopedLoadTimer _cpuSplit(fastllm::GetLoadStageTiming().uploadCpuUs);
+                        local.CopyFrom(source);
+                    }
                     local.isModelWeight = true;
                     local.weightType = source.weightType;
                     local.scales = source.scales;
                     local.blockK = source.blockK;
                     local.blockM = source.blockM;
-                    local.ToDevice(DataDevice::CUDA, std::vector<int>{devices[r]});
+                    {
+                        fastllm::ScopedLoadTimer _h2d(fastllm::GetLoadStageTiming().uploadH2dUs);
+                        local.ToDevice(DataDevice::CUDA, std::vector<int>{devices[r]});
+                    }
                 }
             }
             if (source.dataType == DataType::NVFP4_BLOCK_16_E4M3 &&
@@ -2317,7 +2328,12 @@ namespace fastllm {
                         FastllmCudaSetDevice(devices[r]);
                         auto &experts = mtpExpert ? tp.ranks[r]->mtpMoeWeights : tp.ranks[r]->weights[layer];
                         if (experts[2]->dims[0] == 0) continue;
-                        AssertInFastLLM(FastllmCudaPrepareNVFP4E4M3Moe(experts.data(), experts.size()),
+                        bool repackOk = false;
+                        {
+                            fastllm::ScopedLoadTimer _repack(fastllm::GetLoadStageTiming().uploadRepackUs);
+                            repackOk = FastllmCudaPrepareNVFP4E4M3Moe(experts.data(), experts.size());
+                        }
+                        AssertInFastLLM(repackOk,
                                         "Qwen4 TP could not prepare compact NVFP4 layer " + std::to_string(layer));
                     }
                 }

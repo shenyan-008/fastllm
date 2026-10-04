@@ -1343,7 +1343,11 @@ namespace fastllm {
     #else
                 fseek(fi, this->data_offsets[0], 0);
     #endif
-                uint8_t *ori = new uint8_t[this->bytes];
+                uint8_t *ori = nullptr;
+                {
+                    fastllm::ScopedLoadTimer _alloc(fastllm::GetLoadStageTiming().bufferAllocUs);
+                    ori = new uint8_t[this->bytes];
+                }
                 ret = fread(ori, 1, this->bytes, fi);
                 for (int bi = 0; bi < ns; bi++) {
                     for (int bj = 0; bj < ms; bj++) {
@@ -1723,7 +1727,10 @@ namespace fastllm {
                 ErrorInFastLLM("SafeTensorItem.CreateBuffer: unsupport dst dtype " + std::to_string(dstType) + "\n");
             }
             ClearBuffer();
-            buffer = new uint8_t[(size_t)len * unitSize];
+            {
+                fastllm::ScopedLoadTimer _alloc(fastllm::GetLoadStageTiming().bufferAllocUs);
+                buffer = new uint8_t[(size_t)len * unitSize];
+            }
             if (dstType == srcType) {
                 { fastllm::ScopedLoadTimer _io(fastllm::GetLoadStageTiming().fileIoUs);
                   ret = fread(buffer, 1, this->bytes, fi); }
@@ -1731,7 +1738,10 @@ namespace fastllm {
                 uint8_t *ori = new uint8_t[this->bytes];
                 { fastllm::ScopedLoadTimer _io(fastllm::GetLoadStageTiming().fileIoUs);
                   ret = fread(ori, 1, this->bytes, fi); }
-                ConvertDataType(ori, srcType, buffer, dstType, len);
+                {
+                    fastllm::ScopedLoadTimer _convert(fastllm::GetLoadStageTiming().bufferConvertUs);
+                    ConvertDataType(ori, srcType, buffer, dstType, len);
+                }
                 delete[] ori;
             }
             fclose(fi);
