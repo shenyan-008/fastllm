@@ -53,3 +53,21 @@
   `t1-i256-a4-grain-probe.log.txt`、`output-ab-{H,H2,M,compare}.log.txt`
 
 未复制为 `.txt` 的（如实声明）：`H2/hit/server.log`、`M/server.log`（其 `write_skipped=0`，摘要已入库）。
+
+## 补录 2（2026-10-04，用户批准"方案 A"）：补齐 + 布局修正，使证据可被工具直接消费
+
+**问题（实测）**：把 `extract_verdict.py` 指向"只有版本库内容"的目录时，②③④ 全部报"未取得"
+—— 证据虽已入库，但（a）工具只认 `.log`、我入库的是 `.log.txt`；（b）**主跑的 `server.log`
+与 `server-restart.log` 我根本没复制**（门①②⑦③ 全靠它们）；（c）探针数据放在主跑目录的子目录里，
+导致按 mtime 取数会挑到探针那轮。
+
+**修正**：
+1. 复制主跑 `server.log`（299,868 B）→ `run-data/server.log.txt`；
+   `server-restart.log`（56,740 B）→ `run-data/server-restart.log.txt`。
+2. `extract_verdict.py`：取数改为同时接受 `.log` 与 `.log.txt`、并递归子目录（`newest_any`）；
+   门③ 的 `summary.json` 优先取本轮 run-dir，取不到才回退 logdir。
+3. 布局按仓库既有约定改为**一轮一个证据目录**：原 `t1-i256-a4/grain-probe-data/`
+   `git mv` → `t1-i256-a4-grain/`（只改位置，内容逐字节不变）。
+4. `EXTRACT-VERDICT-FROM-EVIDENCE.txt`：只指向证据目录跑出的八门表（证明证据自足）。
+
+**复验**：见同目录 `EXTRACT-VERDICT-FROM-EVIDENCE.txt`；门③ 读到主跑的 `38912/40179`（不再误读探针的 6144/8101）。

@@ -32,6 +32,23 @@ def newest(pattern):
     return hits[-1] if hits else ""
 
 
+def newest_any(*patterns):
+    """跨多个 glob 取最新（含递归 **）。
+
+    2026-10-04（用户批准方案 A）：本仓 `.gitignore:1 = *.log` 全局忽略日志，证据入库时
+    统一改成 `<name>.log.txt`；且证据目录按 run-data/ab-data/grain-probe-data 分子目录存放。
+    ⇒ 取数必须同时接受 `.log` 与 `.log.txt`、并递归子目录，否则"证据已入库但工具读不到"
+    （实测：把工具指向纯版本库内容 ⇒ ②③④ 全报"未取得"）。
+    """
+    hits = []
+    for pat in patterns:
+        if not pat:
+            continue
+        hits += glob.glob(pat, recursive=True)
+    hits = sorted(set(hits), key=os.path.getmtime)
+    return hits[-1] if hits else ""
+
+
 def sh(cmd):
     try:
         done = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=60)
@@ -52,8 +69,11 @@ def main():
                          "（依据 FINDING-GATE3-GRANULARITY-20261004.md）")
     args = ap.parse_args()
 
-    server_log = newest(os.path.join(args.rundir, "*", "server.log"))
-    restart_log = newest(os.path.join(args.rundir, "*", "server-restart.log"))
+    # 方案 A（2026-10-04）：`.log` 与 `.log.txt` 都接受，且递归（证据按子目录入库）
+    server_log = newest_any(os.path.join(args.rundir, "**", "server.log"),
+                            os.path.join(args.rundir, "**", "server.log.txt"))
+    restart_log = newest_any(os.path.join(args.rundir, "**", "server-restart.log"),
+                             os.path.join(args.rundir, "**", "server-restart.log.txt"))
     # main 日志必须"属于本轮"：按 run-dir 的 tag 精确取名（driver 写的是 <tag>-main.log）；
     # 取不到就视为"无 lane B 窗口"（② 退化为全量分布），**绝不**用别轮的 *-main.log。
     # 陈旧防护的基准取**本轮 run-dir 目录 mtime**（≈本轮起点），而不是 server.log 的 mtime：
@@ -64,7 +84,7 @@ def main():
     # 再回退到 logdir 内 mtime 不早于本轮 server.log 的最新 *-main.log（陈旧防护，绝不用别轮日志）。
     main_log = ""
     for _name in [c for c in (args.tag, os.path.basename(args.rundir.rstrip("/"))) if c]:
-        for _suffix in ("-main.log",):   # 驱动可能写 <tag>-main.log
+        for _suffix in ("-main.log", "-main.log.txt"):   # 驱动可能写 <tag>-main.log；证据入库为 .log.txt
             _candidate = os.path.join(args.logdir, f"{_name}{_suffix}")
             if os.path.exists(_candidate):
                 main_log = _candidate
@@ -79,23 +99,33 @@ def main():
         if os.path.exists(_plain) and os.path.getmtime(_plain) >= _start_mtime:
             main_log = _plain
     if not main_log:
-        for _candidate in glob.glob(os.path.join(args.logdir, "*-main.log")):
+        _cands = []
+        for _pat in (os.path.join(args.logdir, "*-main.log"),
+                     os.path.join(args.logdir, "*-main.log.txt")):
+            _cands += glob.glob(_pat)
+        for _candidate in sorted(_cands, key=os.path.getmtime):
             if os.path.getmtime(_candidate) < _start_mtime:
                 continue
             if not main_log or os.path.getmtime(_candidate) > os.path.getmtime(main_log):
                 main_log = _candidate
     ab_compare = os.path.join(args.logdir, "output-ab-compare.log")
+    if not os.path.exists(ab_compare) and os.path.exists(ab_compare + ".txt"):
+        ab_compare = ab_compare + ".txt"
     # ⑤⑥ 的取数必须"属于本轮"：优先本轮 run-dir 内的产物；logdir 内回退时必须比本轮 server.log 更新。
     srv_mtime = os.path.getmtime(server_log) if server_log and os.path.exists(server_log) else 0.0
-    probe = newest(os.path.join(args.rundir, "*", "routeb-probe.log"))
+    probe = newest_any(os.path.join(args.rundir, "**", "routeb-probe.log"),
+                       os.path.join(args.rundir, "**", "routeb-probe.log.txt"))
     if not probe:
-        cand = newest(os.path.join(args.logdir, "run-*-routeb-probe.log"))
+        cand = newest_any(os.path.join(args.logdir, "run-*-routeb-probe.log"),
+                          os.path.join(args.logdir, "run-*-routeb-probe.log.txt"))
         if cand and os.path.getmtime(cand) >= srv_mtime:
             probe = cand
-    audit = newest(os.path.join(args.rundir, "*", "audit.log"))
+    audit = newest_any(os.path.join(args.rundir, "**", "audit.log"),
+                       os.path.join(args.rundir, "**", "audit.log.txt"))
     stale_note = ""
     if not audit:
-        cand = newest(os.path.join(args.logdir, "audit-*.log"))
+        cand = newest_any(os.path.join(args.logdir, "audit-*.log"),
+                          os.path.join(args.logdir, "audit-*.log.txt"))
         if cand and os.path.getmtime(cand) >= srv_mtime:
             audit = cand
         elif cand:
@@ -163,8 +193,14 @@ def main():
     #   依据：evidence/machine-accept-20261001/FINDING-GATE3-GRANULARITY-20261004.md
     v3 = None
     try:
-        _sums = sorted(glob.glob(os.path.join(args.rundir, "*", "summary.json")),
+        # 优先本轮 run-dir 内的 summary.json；**只有**找不到才回退 logdir。
+        # （2026-10-04 修正：若把 logdir 一起并入排序，会挑到 logdir 里更晚的
+        #   grain-probe-data/summary.json ⇒ 门③ 读到探针那组数，而不是主跑的。）
+        _sums = sorted(glob.glob(os.path.join(args.rundir, "**", "summary.json"), recursive=True),
                        key=os.path.getmtime)
+        if not _sums:
+            _sums = sorted(glob.glob(os.path.join(args.logdir, "**", "summary.json"), recursive=True),
+                           key=os.path.getmtime)
         if _sums:
             v3 = (json.load(open(_sums[-1], encoding="utf-8")).get("verdict") or {}).get(
                 "合同③重启命中≥99%")
