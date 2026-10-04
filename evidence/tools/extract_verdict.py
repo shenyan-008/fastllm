@@ -134,13 +134,23 @@ def main():
     srv = read(server_log)
     rows = []
 
-    # ① 零丢点
-    skips = re.findall(r"write_skipped:.*?reason=([a-z0-9_]+)", srv)
+    # ① 零丢点（合同 §1①：write_skipped 按 reason 分别 0、capture_skipped=0、degraded=0）
+    # 2026-10-04（对抗性复核⑬）：改为统计**两份日志**并纳入 capture_skipped 与 degraded，
+    # 与 driver 口径一致（旧实现只看 server.log 的 write_skipped ⇒ 出现 capture_skipped>0
+    # 或重启阶段丢点时 driver FAIL、本工具 PASS）。
+    _both = srv + '\n' + read(restart_log)
+    skips = re.findall(r"write_skipped:.*?reason=([a-z0-9_]+)", _both)
+    _caps = re.findall(r"capture skip:", _both)
+    _deg = [int(x) for x in re.findall(r"degraded=(\d+)", _both)]
+    _deg_max = max(_deg) if _deg else 0
     hist = {}
     for reason in skips:
         hist[reason] = hist.get(reason, 0) + 1
-    rows.append(("① 零丢点（write_skipped=0）", "PASS" if not skips else "FAIL",
-                 f"count={len(skips)} {hist or ''}", os.path.basename(server_log)))
+    _ok1 = (not skips) and (not _caps) and _deg_max == 0
+    rows.append(("① 零丢点（write_skipped/capture_skipped/degraded）", "PASS" if _ok1 else "FAIL",
+                 f"write_skipped={len(skips)} {hist or ''} capture_skipped={len(_caps)} "
+                 f"degraded_max={_deg_max}",
+                 "server.log+server-restart.log"))
 
     # ② 可持续：λ 用 lane B（长上下文解码段）窗口算；μ 用该窗口内 v4-durable 的 accept_to_durable_ms 算。
     #    判据：p95(μ) ≤ λ/1.2 且 max(μ) 不超线（同一 λ/1.2）。窗口无法判定时退化为"全量分布 + 需人工对照 λ"。
@@ -164,9 +174,10 @@ def main():
         window = f"[{b_lines[0][0]}..{b_lines[-1][0]}] Δtok={tok1 - tok0} cps={count} λ={lam_s:.3f}s/点"
 
     walls = re.findall(r"accept_to_durable_ms=([0-9.]+)\s+wall=([0-9T:.\-]+)", srv)
-    dur = [float(ms) for ms, wall in walls] if not window else [
-        float(ms) for ms, wall in walls
-        if len(b_lines) >= 2 and hms(b_lines[0][0]) <= wall_secs(wall) <= hms(b_lines[-1][0])]
+    # 2026-10-04（对抗性复核⑩）：退化路径必须是**全量**（合同 §8 第 1 条：取数＝`v4-durable`
+    # 行的 accept_to_durable_ms，全量）。旧实现在能算出 lane B 窗口时把样本过滤进窗口
+    # （a4 实测 n=20，全量 72）⇒ 同一份数据 driver PASS、本工具 FAIL。窗口 λ 仅作参考量。
+    dur = [float(ms) for ms, wall in walls]
     if dur:
         dur_sorted = sorted(dur)
         p50 = dur_sorted[len(dur_sorted) // 2]
@@ -186,7 +197,10 @@ def main():
                     "合同②可持续(μ≤λ/1.2且p99≤10s)")
         except Exception:                                           # noqa: BLE001
             v2 = None
-        if isinstance(v2, dict) and int(getattr(args, "granularity", 0) or 0) <= 0:
+        if isinstance(v2, dict):
+            # 2026-10-04（对抗性复核⑨）：**不再**用 --granularity 关闭本路径。
+            # 该 flag 的语义只属于门③；旧条件会让"沿用 T1 旧例传 --granularity 2048"的
+            # 操作员退回到 lane-B 自算路径，从而与 driver 判 PASS 直接矛盾（a4 实测复现）。
             rows.append(("② 可持续（p99≤10s 且 μ≤λ/1.2，与 driver 同源）",
                          "PASS" if v2.get("pass") else "FAIL",
                          "μ_median=%s p95=%s p99=%s max=%s λ=%s 限(p99)=%s ms" % (
@@ -293,18 +307,28 @@ def main():
     audit_rc = re.search(r"AUDIT_RC=(\d+)", audit_text)                 # 旧格式兼容
     audit_passed = re.search(r"\[v4-audit\]\s+(\d+)/(\d+)\s+个目录通过", audit_text)
     audit_status = re.findall(r"\[v4-audit\]\s+(OK|FAIL)\s", audit_text)
+    # 2026-10-04（对抗性复核⑭）：合同 §1⑥ 还要求 `catalog_block_edges_checked > 0`。
+    # 审计脚本在 route_b_chains 为空时该字段为 0 且**仍打印 OK**（ssd_audit_cache_v4.py
+    # :165/845-848/893）⇒ 旧实现会 driver FAIL / 本工具 PASS。这里补上该字段判定。
+    _edges = [int(x) for x in re.findall(r'"catalog_block_edges_checked"\s*:\s*(\d+)', audit_text)]
+    _edges_ok = bool(_edges) and max(_edges) > 0
+    _edges_txt = f"catalog_block_edges_checked={max(_edges) if _edges else '未取得'}"
     if audit_passed:
         good, total = (int(x) for x in audit_passed.groups())
-        rows.append(("⑥ 独立审计", "PASS" if good == total else "FAIL",
-                     f"{good}/{total} 个目录通过；状态={audit_status or '无'} {stale_note}".strip(),
+        _ok6 = (good == total) and _edges_ok
+        rows.append(("⑥ 独立审计", "PASS" if _ok6 else "FAIL",
+                     f"{good}/{total} 个目录通过；状态={audit_status or '无'}；{_edges_txt} "
+                     f"{stale_note}".strip(),
                      os.path.basename(audit)))
     elif audit_rc:
-        rows.append(("⑥ 独立审计", "PASS" if audit_rc.group(1) == "0" else "FAIL",
-                     f"AUDIT_RC={audit_rc.group(1)} {stale_note}".strip(),
+        _ok6 = (audit_rc.group(1) == "0") and _edges_ok
+        rows.append(("⑥ 独立审计", "PASS" if _ok6 else "FAIL",
+                     f"AUDIT_RC={audit_rc.group(1)}；{_edges_txt} {stale_note}".strip(),
                      os.path.basename(audit)))
     elif audit_status:
-        rows.append(("⑥ 独立审计", "PASS" if all(s == "OK" for s in audit_status) else "FAIL",
-                     f"状态={audit_status} {stale_note}".strip(), os.path.basename(audit)))
+        _ok6 = all(s == "OK" for s in audit_status) and _edges_ok
+        rows.append(("⑥ 独立审计", "PASS" if _ok6 else "FAIL",
+                     f"状态={audit_status}；{_edges_txt} {stale_note}".strip(), os.path.basename(audit)))
     else:
         rows.append(("⑥ 独立审计", "未取得", f"无 [v4-audit] 输出 {stale_note}".strip(),
                      os.path.basename(audit) or "缺失"))

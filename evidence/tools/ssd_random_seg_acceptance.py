@@ -225,12 +225,28 @@ def selfcheck_summary(text):
     hits = re.findall(
         r'SELFCHECK: checkpoints=(\d+) checked=(\d+) restorable=(\d+) unrestorable=(\d+)', text)
     manifest = re.findall(r'SELFCHECK-MANIFEST: missing=(\d+)', text)
+    # 2026-10-04（对抗性复核⑦）：合同 §1⑦ 明文"SELFCHECK-COVERAGE 显示 PARTIAL
+    # （被上限截断）一律不得判 PASS" ⇒ 必须解析 COVERAGE 行（`checked=… limit=…`，
+    # limit=0 表示全量；被截断时行尾带 PARTIAL）。
+    cov = re.findall(
+        r'SELFCHECK-COVERAGE: checkpoints=(\d+) checked=(\d+) limit=(\d+)([^\n]*)', text)
+    cov_last = cov[-1] if cov else None
     if not hits:
-        return {'present': False, 'unrestorable': None, 'manifest_missing': None}
+        return {'present': False, 'unrestorable': None, 'manifest_missing': None,
+                'coverage_present': cov_last is not None,
+                'coverage_partial': (('PARTIAL' in cov_last[3]) if cov_last else None),
+                'coverage_total': int(cov_last[0]) if cov_last else None,
+                'coverage_checked': int(cov_last[1]) if cov_last else None,
+                'coverage_limit': int(cov_last[2]) if cov_last else None}
     checkpoints, checked, restorable, unrestorable = (int(x) for x in hits[-1])
     return {'present': True, 'checkpoints': checkpoints, 'checked': checked,
             'restorable': restorable, 'unrestorable': unrestorable,
-            'manifest_missing': int(manifest[-1]) if manifest else None}
+            'manifest_missing': int(manifest[-1]) if manifest else None,
+            'coverage_present': cov_last is not None,
+            'coverage_partial': (('PARTIAL' in cov_last[3]) if cov_last else None),
+            'coverage_total': int(cov_last[0]) if cov_last else None,
+            'coverage_checked': int(cov_last[1]) if cov_last else None,
+            'coverage_limit': int(cov_last[2]) if cov_last else None}
 
 
 def checkpoint_accounting(text):
@@ -631,7 +647,14 @@ def main():
         # ⇒ 不等就永远打不出非空自检行，门⑦ 只能读到首启那次"空检查"。
         # 设计要点：**严格有界、非致命** —— 超时只如实记录"未取得"，绝不阻塞、绝不判死本跑。
         _sc_env = os.environ.get('FASTLLM_PREFIX_CACHE_SELFCHECK') is not None
-        _sc_wait = int(os.environ.get('SSD_SELFCHECK_WAIT_S', '120') or 120)
+        # 2026-10-04：默认 900 s，与**全量**自检成本匹配（合同 §5:88 实测 3.46 s/检查点；
+        # G=2048 时 256K ≈125 检查点 ⇒ ≈430 s；G=256 时 ≈1000 ⇒ ≈58 min，需显式加大）。
+        # 注意：合同 §1⑦ 明文禁止用 SELFCHECK_MAX 截断（PARTIAL 不得判 PASS）⇒ 必须全量。
+        try:
+            _sc_wait = int(os.environ.get('SSD_SELFCHECK_WAIT_S', '900') or 900)
+        except ValueError:
+            _sc_wait = 900
+            log('SSD_SELFCHECK_WAIT_S 非数值，回退 900 s')
         _sc_cols = {'present': False}
         if _sc_env and _sc_wait > 0:
             _t0 = time.monotonic()
@@ -639,11 +662,12 @@ def main():
                 _sc_cols = selfcheck_summary(A.log_text(OUT / 'server-restart.log'))
                 if _sc_cols.get('present'):
                     break
-                time.sleep(2)
-            log('SELFCHECK 等待: %s（%.1fs；checkpoints=%s checked=%s unrestorable=%s）'
+                time.sleep(5)          # 5 s：避免对 256K 重放的日志高频全量重读
+            log('SELFCHECK 等待: %s（%.1fs；checkpoints=%s checked=%s unrestorable=%s partial=%s）'
                 % ('已出现 ✓' if _sc_cols.get('present') else '超时未出现（门⑦ 将如实记未取得）',
                    time.monotonic() - _t0, _sc_cols.get('checkpoints'),
-                   _sc_cols.get('checked'), _sc_cols.get('unrestorable')))
+                   _sc_cols.get('checked'), _sc_cols.get('unrestorable'),
+                   _sc_cols.get('coverage_partial')))
 
         # ---- 逐检查点落盘口径（μ ≤ λ/1.2）
         text = A.log_text(logfile)
@@ -807,15 +831,20 @@ def main():
             'catalog_block_edges_checked': audit_edges,
             'source': 'audit.log: [v4-audit] OK + stats（合同 §1⑥ 四字段逐条判定）'},
         '合同⑦自检SELFCHECK': {
-            # 2026-10-04（逐字对齐合同 §8 第 2 条）：**checkpoints==0 的空检查不得判 PASS**。
-            # 旧实现只看 present/unrestorable/manifest ⇒ 空检查被当成通过（a3/a4 实测如此）。
-            # 完整性保证的主链在读路径（v4 逐对象摘要校验，失败即当 miss）+ 门⑥ 离线深审；
-            # 开机轻量自检是**额外观测层**，合同 §8 要求非空并如实报覆盖比例。
+            # 2026-10-04（逐字对齐合同 §1⑦ / §8 第 2 条）：
+            #   ① checkpoints==0 的**空检查**不得判 PASS；
+            #   ② `SELFCHECK-COVERAGE` 显示 **PARTIAL**（被上限截断）也不得判 PASS；
+            #   ③ 覆盖必须非空：checked >= checkpoints >= 1。
+            # 完整性主链仍在读路径（v4 逐对象摘要校验，失败即当 miss）+ 门⑥ 离线深审。
             'pass': bool(selfchk.get('present')) and (selfchk.get('checkpoints') or 0) > 0
                     and selfchk.get('unrestorable') == 0
-                    and selfchk.get('manifest_missing') == 0,
-            'note': '合同 §8 第 2 条：轻量自检末条非空且 unrestorable==0；'
-                    '覆盖比例见 SELFCHECK-COVERAGE 行（checked/total，PARTIAL 必须如实写明）',
+                    and selfchk.get('manifest_missing') == 0
+                    and selfchk.get('coverage_present') is True
+                    and selfchk.get('coverage_partial') is not True
+                    and (selfchk.get('coverage_checked') or 0)
+                        >= (selfchk.get('checkpoints') or 0),
+            'note': '合同 §1⑦/§8-2：末条自检非空且 unrestorable==0；COVERAGE 为 PARTIAL'
+                    '（被 SELFCHECK_MAX 截断）一律不得判 PASS；覆盖比例见 SELFCHECK-COVERAGE 行',
             **selfchk},
         '合同⑧资源清零': {'pass': (not port_busy) and ftllm_left == 0 and (zero == 0),
                      'gpu5_9_total_mib': zero, 'port_busy': port_busy, 'ftllm_processes': ftllm_left},
