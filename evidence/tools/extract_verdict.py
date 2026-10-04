@@ -171,16 +171,40 @@ def main():
         dur_sorted = sorted(dur)
         p50 = dur_sorted[len(dur_sorted) // 2]
         p95 = dur_sorted[min(len(dur_sorted) - 1, int(len(dur_sorted) * 0.95))]
-        if lam_ms:
+        p99r = dur_sorted[min(len(dur_sorted) - 1, int(len(dur_sorted) * 0.99))]
+        # 2026-10-04（对齐合同 §8 第 1 条 + 消除与 driver 的矛盾）：
+        #   合同判据＝每检查点 p99 ≤ 10 s **且** μ ≤ λ/1.2，取数＝**全量** v4-durable；
+        #   λ 是循环判据、只作参考。原实现只看 lane B 窗口 ⇒ 与 driver（全量）矛盾
+        #   （a4 实测：driver 判 PASS，本工具判 FAIL）。
+        #   取数优先级：①driver 的 summary.json verdict（单一来源）；②退化＝全量自算。
+        v2 = None
+        try:
+            _s2 = sorted(glob.glob(os.path.join(args.rundir, "**", "summary.json"), recursive=True),
+                         key=os.path.getmtime)
+            if _s2:
+                v2 = (json.load(open(_s2[-1], encoding="utf-8")).get("verdict") or {}).get(
+                    "合同②可持续(μ≤λ/1.2且p99≤10s)")
+        except Exception:                                           # noqa: BLE001
+            v2 = None
+        if isinstance(v2, dict) and int(getattr(args, "granularity", 0) or 0) <= 0:
+            rows.append(("② 可持续（p99≤10s 且 μ≤λ/1.2，与 driver 同源）",
+                         "PASS" if v2.get("pass") else "FAIL",
+                         "μ_median=%s p95=%s p99=%s max=%s λ=%s 限(p99)=%s ms" % (
+                             v2.get("mu_median_ms"), v2.get("p95_ms"), v2.get("p99_ms"),
+                             v2.get("max_ms"), v2.get("lambda_ms"), v2.get("p99_limit_ms")),
+                         "summary.json: verdict['合同②可持续…']"))
+        elif lam_ms:
             limit = lam_ms / 1.2
-            verdict_ = "PASS" if (p95 <= limit and max(dur) <= limit) else "FAIL"
-            rows.append((f"② 可持续（μ≤λ/1.2）", verdict_,
-                         f"{window}；μ n={len(dur)} p50={p50:.1f} p95={p95:.1f} max={max(dur):.1f} ms；限={limit:.1f}ms",
-                         "lane B 窗口 + 窗口内 v4-durable"))
+            verdict_ = "PASS" if (p99r <= 10000.0 and p50 <= limit) else "FAIL"
+            rows.append(("② 可持续（全量自算：p99≤10s 且 μ≤λ/1.2）", verdict_,
+                         f"{window}；μ n={len(dur)} p50={p50:.1f} p95={p95:.1f} p99={p99r:.1f} "
+                         f"max={max(dur):.1f} ms；λ参考限={limit:.1f}ms",
+                         "全量 v4-durable accept_to_durable_ms"))
         else:
             rows.append(("② 可持续（需人工对照 λ）", "见值",
-                         f"n={len(dur)} p50={p50:.1f} p95={p95:.1f} max={max(dur):.1f}ms（无 lane B 窗口）",
-                         "v4-durable accept_to_durable_ms"))
+                         f"n={len(dur)} p50={p50:.1f} p95={p95:.1f} p99={p99r:.1f} "
+                         f"max={max(dur):.1f}ms（无 lane B 窗口，λ 无法算）",
+                         "全量 v4-durable accept_to_durable_ms"))
     else:
         rows.append(("② 可持续", "未取得", "无 v4-durable 行或窗口内无数据", os.path.basename(server_log)))
 

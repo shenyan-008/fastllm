@@ -864,8 +864,10 @@ def compare_phases(args):
         # 理由：字节级逐条一致是最强证据，不需要统计功效；样本量下限（默认 300）只针对
         # 更弱的"答案级代理"路径（下一条分支）。原实现把它排在字节级之前 ⇒
         # 出现"字节级 0 不一致，却因 n<300 判 INVALID"（t1-i256-a4 实测 n=4）。
-        # 业界同款：SGLang/vLLM 的缓存一致性验证即逐 token／逐字节等价比对，不设样本量门槛；
-        # 300 样本配对检验（lm-eval）针对的是准确率类指标，不是"缓存是否篡改输出"。
+        # 业界做法（**归纳，非逐字引文**）：SGLang/vLLM 的缓存一致性以逐 token/逐字节等价比对为主；
+        # 300 样本配对检验（lm-eval #3831，本会话已全文读过）针对的是**准确率类指标**的统计功效，
+        # 不是"缓存是否篡改输出"。⚠️ 如实声明未读：MLPerf inference_rules.adoc 与
+        # vLLM batch_invariance.md（当时 raw.githubusercontent 取不到、curl 无网）。
         verdict, code = (f'PASS(字节级逐条一致 {len(rows)} 条 —— 最强证据；'
                          f'答案级 n={sample_n} 仅作参考，其 {SAMPLE_MIN} 下限不适用于本路径)'), 0
     elif sample_n < SAMPLE_MIN:
