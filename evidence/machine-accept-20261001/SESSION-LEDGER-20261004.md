@@ -417,3 +417,26 @@ H 相位命中（正式口径）：`4096 / 6144 / 14336 / 59392`（a-15：60587�
 1. **D2 pinned 槽位饥饿**：`slot_acquires=12224 / slot_waits=11585`（94.8% 获取失败）、`slot_peak=4` 恒满 ⇒ D2 流水线反复停摆；
 2. **host 额度背压**：`credit_peak=1,456,226,304`（1.456 GB）逼近 `host_limit=2 GiB`，`store_inflight=548,946,492`（549 MB），`host_credits` 末值仅 121 MB；
 3. **短请求固定恢复开销**（本次 A/B 定位）：4K 请求开缓存反而慢 42%（省下的 prefill 仅 ~0.1 s 量级，而恢复要付读盘+拷回+调度）。
+
+## §20 第 1 步（A-0/A-1/A-2）实现与验收（2026-10-04）
+
+用户批准「开始第 1、2 步」后，本批只做第 1 步（三处，全部零 GPU 可验）。**改动前状态**：`HEAD=1f954cb1`、工作区干净、库 sha `d0759c9c11cb…`、`--check BASELINE OK`；**回退路径** = `git reset --hard 1f954cb1`。
+
+### 20.1 三处改动（文件：`src/models/qwen3_5_persistent.inc`）
+| 代号 | 改动 | 业界出处（本次实抓正文） |
+|---|---|---|
+| **A-0** | 新增 `PinDeferOnRequestPath()`（env `FASTLLM_PREFIX_CACHE_PIN_DEFER_REQUEST_PATH`，**默认 0=关**）；`Capture` 里 pin 预算等待由 `PinDeferMs()`(默认 2000ms、1ms 轮询) 改为**请求线程不等**；预算暂时不够时**不丢**，改标记 `Job.deferredPin` 并照常入队，由写 worker 的 `waitWindowPinBudget()` 有界等待；`Export` 第 0 窗也纳入等待（`wBegin > 0 \|\| job.deferredPin`）；新增计数 `pinDeferredJobs`、日志行 `pin_deferred` | vLLM 官方博客"offloading latency is **not user-facing**…request can be completed **without having to wait**"；vLLM store deferral（#41945）；TensorRT-LLM #16252（等待在**写线程**） |
+| **A-1** | 新增写盘门槛 `WriteMinContextTokens()`（env `…_WRITE_MIN_CONTEXT_TOKENS`，默认 0=关）与 `WriteMinReuse()`（env `…_WRITE_MIN_REUSE`，默认 0=关）；判据放在**拿到锁之后、TryAdmit 之前**（此处未领票 ⇒ 直接 return 不泄漏票据）；**刻意不写**打 `write_gated`（**不是** `write_skipped`）并单独计数 `writeGated`，避免污染判据①与 `degraded=0`；`writeReuseSeen` 上限 4096 后清零 | vLLM `store_threshold`="Min lookups before a block is offloaded"、每请求 `max_offload_tokens`；SGLang `write_through_selective`(hit-count tracking)；Dynamo `presence_lfu`(`min_lfu_count` 默认 8) |
+| **A-2** | host 限额改为**以 GPU 侧 KV 池总字节为下限**（`GpuPoolFloorRef()`，在 `RefreshGpuBudget()` 把 `gpuBudget` 改写成 pin 预算**之前**抓池总量）；`HostLimit()` 由"一次性缓存"改为"基准缓存 + 每次应用池下限"；**显式设 `…_HOST_LIMIT_MB` 时仍精确使用、不加下限**（保住 T1 压缩短跑语义）；绝不超过安全包络（可用内存 − 4 GiB） | Dynamo KVBM 配置页原文警告"**If the CPU cache is smaller than the device cache, KVBM churns (offloading blocks after every forward pass) and you may see performance degradation**"；vLLM"a smaller CPU tier just mirrors what the GPU already holds and adds no hit rate" |
+| 附 | 更正 `Work()` 里"默认 8"的**陈旧注释**（实际默认 = `kPinnedSlots` = 4）；更正 `PinDeferMs()` 上方把该做法记作"SGLang defer 语义"的**未核实出处**（本次核查未取得 SGLang 任何原文，已撤回，改注 TRT-LLM/vLLM 可核出处） | — |
+
+### 20.2 验收（零 GPU）
+- 编译：`cmake -DCMAKE_CUDA_ARCHITECTURES=75` + `make -j36 fastllm_tools` ⇒ **rc=0、`error:` 计数 0、`[100%] Built target fastllm_tools`**。日志 `BUILD-a0a1a2-1004-135009.log.txt`。
+- CPU 单测（T0，6 个可执行）：`coordinator_contract` / `format` / `hostlimit` / `storage` / `store` **rc=0**；**`disk_prefix_cache_test` rc=134（SIGABRT）**。日志 `CPU-tests-a0a1a2-1004-135151.log.txt`。
+- **既有失败判定（三条证据，与本次改动无因果）**：①该测试二进制 mtime = `2026-10-04 09:30:07`，本次构建（13:50）**只编了 `fastllm_tools`**，未重编该二进制；②其 CMake 目标只含 `test/basic/test_disk_prefix_cache.cpp`（`CMakeLists.txt:734`），**不依赖**被改的 `.inc`；③重跑**确定复现**（非 flaky）。失败点：`test/basic/test_disk_prefix_cache.cpp:292 packedReadReuse` 断言 `first.rchar-before.rchar>=physical && second.rchar-first.rchar<physical/2`（v3 packed 容器读放大，属 v3 旧路径）。⇒ 记为**既有确定性失败**，待你决定是否另行处理。
+
+### 20.3 三个只读子代理的关键结论（子代理输出已核，带 `文件:行号`）
+1. **请求线程固定开销的真实构成（修正我先前的判断）**：写路径（`Capture`→入队→`Work()` worker）**本来就不阻塞请求线程**（不在此做 D2H/哈希/编码/Commit，入队后不等待完成；请求结束也不排空）。真正量级匹配 1.3–1.8 s 的候选是：**(a) 读入口每次先 `DrainForRead()` = 等在途写全部落盘**（`disk_prefix_cache.cpp:4782/4804/4757/4689` → `ReapPending` → `done.wait`）；**(b) `Import` 收尾 `SaveCost()→PutMetadata→RunActor().future.get()` 同步等 actor 往返**（`.inc:3049`、`cache.cpp:2215/5957/2615/2647`）；(c) `FastllmCudaEventCreate`×lease 与 `RunWithCaller` 跨线程屏障；(d) 对象不可读的**最多 2000 ms** 有界重试（`cache.cpp:4629-4648`）。A-0 关掉的是同量级的 pin-defer 那一项。
+2. **可见性语义（A-4 前置）**：可见性发布点 = **SQLite `roots` 事务提交**（`disk_prefix_cache.cpp:4499-4502` 写 `live=1`、`:4518` commit），所有读路径都要求 `r.live=1`。**检查点自身对象字节的 fdatasync 严格早于 COMMIT/roots** ⇒ 未读到"先可见、后落字节"窗口。**但存在一处（推断，未实测）例外**：发布前可达性闸门（`:4391-4437`）接受"仅在 `IsPending`(`:4419`) 或仅被 FIFO 在途作业持有(`inFlightStaged :4394-4404`) "的引用 ⇒ 若引用只由这两类承载，则 roots 可见时字节尚未 durable，进程若在两者之间退出理论上仍可复现历史签名"发布时对象就缺"。**这正是 A-4「写好才挂出来」该收口的地方。**
+3. **`CancelOldestPending` 删除字节数 = 0**（`cache.cpp:2905-2964`：只 `pipelineHeldBytes -=` 与 `bytesReleased=true`，**不 erase 作业、不清 pending、不删 objects 行、不改 roots**；全文件无 `cancelled.store(true)`）⇒ **长期挂账的 A3 残留「#9 取消保字节覆盖范围未核实」就此关闭：取消不删任何字节，因此不可能删掉被别的检查点引用的分片。**
+4. **hybrid 分组（我上一轮列为待核实项）⇒ 判定「不适用」**：本仓库 Qwen3.5 确为 hybrid（64 层 = **48 层 gated-DeltaNet 线性注意力** + **16 层标准注意力**，标准层号 3,7,11,…,63；无滑窗、无 Mamba），但线性状态（conv 缓存 `{1,9216,4}` + 循环状态 `{1,48,128,128}`）与标准 KV **已打包进同一条检查点记录、同一次 `Commit` 原子提交**（`.inc:2265-2272`），恢复时全 48 层 + 全 16 层刚性校验通过才发布快照（`.inc:2790-2791/3016/3034-3037`）⇒ **不存在 LMCache `--separate-object-groups` 所针对的"循环状态无法独立缓存"结构**。代价只是命中/淘汰粒度较粗，不是字节正确性缺口。**须守住的不变量**：`qwen3_5.cpp:23266` 那道"必须先找到线性快照"的门控——改动 `QueryPagedPrefixCacheExtra` 语义会绕开它，从而产生"KV 命中但线性状态陈旧"的危重错误。

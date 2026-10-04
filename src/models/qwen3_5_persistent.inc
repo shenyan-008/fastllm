@@ -42,23 +42,50 @@ class Qwen35PersistentCache {
     // 为什么在**启动时**取而不是每次准入动态改：协调器的额度是创建时一次性建立的，运行中改它要动
     // 并发关键路径（票在飞），风险高；启动时取值即可拿到"内存够就多给"的全部收益。
     // 为什么必须有硬上限与安全余量：无上限会让整个服务被系统 OOM 杀掉——那比丢一段缓存严重得多。
-    static size_t HostLimit() {
-        static const size_t value = [] {
-            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB");
-            const int configuredMb = text != nullptr ? std::atoi(text) : 0;
-            if (configuredMb > 0) return size_t(configuredMb) << 20;   // 显式指定：精确使用
+    // A-2（2026-10-04，本次改动；业界对齐）：内存中转区（host tier）**不得小于 GPU 侧 KV 池**。
+    // 业界一手依据（本次实抓正文）：NVIDIA Dynamo KVBM 配置参考原文警告——
+    //   "Set the CPU cache larger than the engine's GPU KV cache — a good rule of thumb is
+    //    DYN_KVBM_CPU_CACHE_GB >= 100 and DYN_KVBM_DISK_CACHE_GB >= DYN_KVBM_CPU_CACHE_GB.
+    //    **If the CPU cache is smaller than the device cache, KVBM churns (offloading blocks after
+    //    every forward pass) and you may see performance degradation.**"
+    // vLLM 同义（docs/features/kv_offloading_usage.md）："a smaller CPU tier just **mirrors what the
+    // GPU already holds and adds no hit rate**"。
+    // 我方实测佐证：T2 观测 host_limit=2 GiB，而 pin 预算默认 = 池/10（GpuPinLimitBytes）⇒ GPU 池
+    // 约 2–2.5 GiB ⇒ **host < 池** ⇒ 结构性 churn，并伴随 slot_waits/acquires=94.8%、
+    // credit_peak=1,456,226,304 逼近上限。
+    // 实现要点：GPU 池总量只作为 host 限额的**下限**，且**绝不越过安全包络**（可用内存 − 安全余量），
+    // 因为 OOM 掉整个服务远比少一段缓存严重；显式设置 FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB 时
+    // **仍精确使用、不加下限**（T1 压缩短跑依赖"故意压小额度"，语义不能变）。
+    static std::atomic<size_t> &GpuPoolFloorRef() {
+        static std::atomic<size_t> value{0};
+        return value;
+    }
+    struct HostLimitBase { size_t base; size_t usableCeiling; };
+    static const HostLimitBase &HostLimitBaseRef() {
+        static const HostLimitBase value = [] {
             const size_t floorBytes = size_t(2048) << 20;
             const char *maxText = std::getenv("FASTLLM_PREFIX_CACHE_HOST_LIMIT_MAX_MB");
             const int maxMb = maxText != nullptr ? std::atoi(maxText) : 0;
             const size_t maxBytes = size_t(maxMb > 0 ? maxMb : 8192) << 20;
             const size_t reserveBytes = size_t(4096) << 20;           // 留 4 GiB 给模型/系统/其他人
             const size_t available = HostAvailableBytes();
-            if (available == 0) return floorBytes;                    // 读不到 ⇒ 保守用下限
+            if (available == 0) return HostLimitBase{floorBytes, floorBytes};   // 读不到 ⇒ 保守用下限
             const size_t usable = available > reserveBytes ? available - reserveBytes : 0;
-            const size_t effective = usable < floorBytes ? floorBytes : usable;
-            return effective < maxBytes ? effective : maxBytes;
+            const size_t ceiling = usable < floorBytes ? floorBytes : usable;
+            size_t base = usable < floorBytes ? floorBytes : usable;
+            if (base > maxBytes) base = maxBytes;
+            return HostLimitBase{base, ceiling};
         }();
         return value;
+    }
+    static size_t HostLimit() {
+        const char *text = std::getenv("FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB");
+        const int configuredMb = text != nullptr ? std::atoi(text) : 0;
+        if (configuredMb > 0) return size_t(configuredMb) << 20;   // 显式指定：精确使用（不加 GPU 池下限）
+        const HostLimitBase &b = HostLimitBaseRef();
+        const size_t gpuFloor = GpuPoolFloorRef().load(std::memory_order_relaxed);
+        if (gpuFloor <= b.base) return b.base;
+        return gpuFloor < b.usableCeiling ? gpuFloor : b.usableCeiling;
     }
     // 可恢复检查点的长度间隔：**默认 1024**（2026-10-05 复核 S5 要求由 256 上调），可用
     // FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL 覆盖。
@@ -103,8 +130,14 @@ class Qwen35PersistentCache {
         }();
         return value;
     }
-    // B4-correct（2026-10-02 用户批准，默认优先业界成熟做法）：pin 准入在"暂时不够"时按 SGLang
-    // defer 语义**有界等待**（等 D2H 拷贝完成归还钉住），而不是当场丢检查点。
+    // B4-correct（2026-10-02 用户批准，默认优先业界成熟做法）：pin 准入在"暂时不够"时**有界等待**
+    // （等 D2H 拷贝完成归还钉住），而不是当场丢检查点。
+    // 出处更正（2026-10-04）：旧注释把该做法记作"SGLang defer 语义"，但本次全网核查**未能取得
+    // SGLang 任何原文**（docs.sglang.io / sglang.org / mintlify.wiki 三域 fetch 全失败），该出处已
+    // 撤回（见 EXPERIENCE.md 撤回条）。现有可核实的同构出处是 **TensorRT-LLM**（#16252："per-slot
+    // serialization + bounded-queue backpressure: a retained spill is never dropped … but still waits
+    // here for room"）与 **vLLM**（store deferral：#41945 把 prepare_store 从 wait_for_save 移到
+    // get_finished，"defer store jobs to the next step"）。
     // 关键教训（r12 挂起根因）：Capture 从 .inc:1360-1361 起**全程持有非递归 mutex**，
     // 因此在锁内二次加锁/等待必然自死锁 ⇒ 正确做法是"等待前 unlock、等待后 lock 重查"。
     // FASTLLM_PREFIX_CACHE_PIN_DEFER_MS：默认 2000ms；0 = 关闭（回到旧的立即丢弃行为）。
@@ -114,6 +147,57 @@ class Qwen35PersistentCache {
             const long long parsed = text != nullptr ? std::atoll(text) : -1;
             if (parsed < 0) return uint64_t(2000);
             return uint64_t(parsed);
+        }();
+        return value;
+    }
+    // A-0（2026-10-04，本次改动；业界对齐）：**请求线程绝不等待落盘**。
+    // 病灶（实测）：Capture 在 .inc:1734-1749 为 pin 预算最多睡 PinDeferMs()=2000ms（1ms 轮询），
+    // 而 Capture 由 src/models/qwen3_5.cpp:10419 在**请求线程**上调用 ⇒ 短请求命中缓存反而变慢
+    // （四点拟合固定开销 ≈1.3–1.8s、斜率 −1.75e-4 s/token、盈亏平衡 ≈10,500 命中 token）。
+    // 业界口径（一手原文）：
+    //   · vLLM 官方博客："the latency of KV offloading … is **not user-facing** … the user's request
+    //     can be completed **without having to wait for this transfer to complete**. This means that
+    //     using the offloading connector has **minimal effect on TTFT for cache misses**."
+    //   · vLLM store deferral（PR #41945）：store 作业推迟到下一步排队，请求不等它。
+    //   · TensorRT-LLM #16252：等待发生在**写线程**（"still waits here for room"），不是请求线程。
+    // ⇒ 本开关默认 **0 = 请求线程不等待**：预算暂时不够时把作业**原样入队并标记 deferredPin**，
+    //    由写 worker 的 waitWindowPinBudget() 做有界等待；等不到才在**后台**丢弃（可见可审计）。
+    //    设 1 可回到旧的"请求线程有界等待"行为（仅供 A/B 对照，不建议）。
+    static bool PinDeferOnRequestPath() {
+        static const bool value = [] {
+            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_PIN_DEFER_REQUEST_PATH");
+            return text != nullptr && text[0] != '\0' && text[0] != '0';
+        }();
+        return value;
+    }
+    // A-1（2026-10-04，本次改动；业界对齐的"只记值得记的"＝写盘门槛）。
+    // 业界一手依据（本次实抓正文）：
+    //   · vLLM `store_threshold` = "**Min lookups before a block is offloaded**"（默认 0；>0 即门槛），
+    //     以及每请求 `max_offload_tokens`（"only the first N tokens of the request are offloaded …
+    //     useful when a known prefix is worth caching but later request-specific tokens are not"）。
+    //   · SGLang `--hicache-write-policy write_through_selective` = "uses **hit-count tracking** to back
+    //     up only frequently accessed data"。
+    //   · Dynamo KVBM `offload.g2_to_g3` 策略 `pass_all` / `presence` / `presence_lfu`
+    //     （`presence_lfu.min_lfu_count` 默认 **8**）。
+    // 我方额外依据（实测）：读盘 ≪ 重算**只在长上下文成立**——AB 四点拟合盈亏平衡 ≈10,500 命中
+    // token，短请求写盘纯亏（这正是 A2 短请求负收益的来源之一）。因此第二个门槛按"请求总上下文
+    // 长度"来卡，比按"块复用次数"更对症。
+    // 两个门槛**默认 0 = 关闭**（保持既有行为，便于 A/B 与一键回退）；建议值：context=10900、reuse=0。
+    // 纪律：**刻意不写**不等于丢点 ⇒ 打印 `write_gated`（**不是** `write_skipped`）并单独计数，
+    //       以免污染判据①（zero write_skipped）与合同"degraded=0"。
+    static int WriteMinContextTokens() {
+        static const int value = [] {
+            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_WRITE_MIN_CONTEXT_TOKENS");
+            const int parsed = text != nullptr ? std::atoi(text) : 0;
+            return parsed > 0 ? parsed : 0;
+        }();
+        return value;
+    }
+    static int WriteMinReuse() {
+        static const int value = [] {
+            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_WRITE_MIN_REUSE");
+            const int parsed = text != nullptr ? std::atoi(text) : 0;
+            return parsed > 1 ? parsed : 0;   // 0/1 = 关闭（每次出现都写）
         }();
         return value;
     }
@@ -197,6 +281,9 @@ class Qwen35PersistentCache {
         int length = 0;
         // S4：本笔导出的窗口页数（一次 Pick 的页数上界）。0 = 未窗口化（整段一次）。
         int windowPages = 0;
+        // A-0（2026-10-04）：本笔在 Capture 时 pin 预算**暂时**不够、但决定"不丢、交给 worker 等"
+        // ⇒ 写 worker 必须对**第 0 窗也**执行有界等待（capture 已为第 0 窗记账，见 .inc 记账点）。
+        bool deferredPin = false;
         size_t stateBytes = 0;
         std::shared_ptr<std::vector<float>> image;
         // R1/A2：入队时刻。end_to_end_ms = 作业完成墙钟 − 本时刻（含排队 + 服务）。
@@ -215,6 +302,14 @@ class Qwen35PersistentCache {
     std::condition_variable changed;
     // B4-correct：pin 等待诊断计数（只追加计数，不改既有结构/接口）
     std::atomic<uint64_t> pinDeferWaits{0}, pinDeferTimeouts{0}, pinDeferMsTotal{0};
+    // A-0（2026-10-04）：因"请求线程不等待"而改为交给写 worker 有界等待的检查点数（本笔照常入队、未在请求线程丢弃）。
+    std::atomic<uint64_t> pinDeferredJobs{0};
+    // A-1（2026-10-04）：写盘门槛（"只记值得记的"）的状态。
+    //   writeReuseSeen：key -> 本进程内"被尝试写入"的次数（mutex 保护；上限 4096 条后整体清零，
+    //                   避免长跑无限增长；清零点只影响门槛的保守性，不影响正确性）。
+    //   writeGated   ：因**刻意不写**而跳过的检查点数（**不计入丢点**，另打 write_gated 行）。
+    std::map<std::string,int> writeReuseSeen;
+    std::atomic<uint64_t> writeGated{0};
     // R1（2026-10-02）写路径并发化：**每个 worker 一条 FIFO**。同一 ExportState（同一请求）
     // 的检查点按地址亲和固定到同一条 lane ⇒ 同请求串行（writer/kv 累积与提交顺序不变），
     // 不同请求分布到不同 lane 并行。队列上限仍是全局 16（queuedJobs），语义不变。
@@ -715,6 +810,14 @@ class Qwen35PersistentCache {
                     auto pool = ref.second;
                     gpuBudget[ref.first] += (size_t)pool->maxPages*pool->pageLen*pool->dims[2]*pool->dims[3]*pool->unitSize;
                 }
+        // A-2（2026-10-04）：必须在下一行把 gpuBudget 改写成"pin 预算（池/10）"**之前**，
+        // 先记住 GPU 侧 KV 池的**总字节**——它是 host tier 的下限依据（Dynamo：CPU cache 必须大于
+        // device cache，否则每个前向都往外倒 = churn）。
+        {
+            size_t poolTotal = 0;
+            for (auto &entry : gpuBudget) poolTotal += entry.second;
+            GpuPoolFloorRef().store(poolTotal, std::memory_order_relaxed);
+        }
         for (auto &budget : gpuBudget) budget.second = GpuPinLimitBytes(budget.second);
     }
     bool Ensure() {
@@ -1536,6 +1639,37 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         traceStage("lock_wait");
         std::unique_lock<std::mutex> lock(mutex);   // B4-correct：等待 pin 时必须能 unlock（原 lock_guard）
         traceStage("lock_held");
+        // A-1（2026-10-04，本次改动）：**写盘门槛**——"只记值得记的"。
+        // 位置：在拿到锁之后、TryAdmit 之前（此处尚未领票 ⇒ 直接 return 不会泄漏票据）。
+        // 判据两条（都可配，默认 0=关闭以保持既有行为、便于 A/B 与一键回退）：
+        //   ① 请求总上下文太短 ⇒ 不写：FASTLLM_PREFIX_CACHE_WRITE_MIN_CONTEXT_TOKENS。
+        //      依据（我方实测）：读盘 ≪ 重算只在长上下文成立，AB 四点拟合盈亏平衡 ≈10,500 命中
+        //      token；短请求写盘纯亏，正是 A2 短请求负收益的来源之一。建议值 10900。
+        //   ② 该 key 尚未被重复见到 ⇒ 不写：FASTLLM_PREFIX_CACHE_WRITE_MIN_REUSE。
+        //      依据（业界）：vLLM store_threshold="Min lookups before a block is offloaded"；
+        //      SGLang write_through_selective 按命中计数只备份热数据；Dynamo presence_lfu
+        //      (min_lfu_count 默认 8)。注意：单遍负载下该门槛会**完全不写**，故默认关闭。
+        // 纪律：刻意不写**不是丢点** ⇒ 打 write_gated（不是 write_skipped）并单独计数，
+        //       以免污染判据①（zero write_skipped）与合同 degraded=0。
+        if (checkpoint) {
+            bool gated = false;
+            const char *gatedReason = nullptr;
+            if (WriteMinContextTokens() > 0 && ctx->inputTokens < WriteMinContextTokens()) {
+                gated = true; gatedReason = "context_below_write_threshold";
+            }
+            if (!gated && WriteMinReuse() > 1) {
+                if (writeReuseSeen.size() > 4096) writeReuseSeen.clear();
+                const int seen = ++writeReuseSeen[job.key];
+                if (seen < WriteMinReuse()) { gated = true; gatedReason = "reuse_below_write_threshold"; }
+            }
+            if (gated) {
+                ++writeGated;
+                std::fprintf(stderr,"[Prefix SSD] write_gated: tokens=%d reason=%s context_tokens=%d min_context=%d min_reuse=%d gated=%llu (刻意不写，不计入丢点).\n",
+                             length,gatedReason,ctx->inputTokens,WriteMinContextTokens(),WriteMinReuse(),
+                             (unsigned long long)writeGated.load(std::memory_order_relaxed));
+                return;
+            }
+        }
         // §7.1：准入只做"身份 + 预算预约"，不等待 I/O。协调器负责预算与槽位，
         // 队列上限仍是本类的硬上限。注意：这里用"key+长度"作为协调器键，是为了
         // 暂不激活 §8 的同 key 去重（去重接线是独立计划项，不能顺带改语义）。
@@ -1726,12 +1860,14 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                 return;
             }
             if (budget > 0 && entry.second + pinnedGpuBytes[entry.first] > budget) {
-                // B4-correct（业界 SGLang defer 语义）：暂时不够（典型:在途 D2H 拷贝尚未放钉）
-                // ⇒ **有界等待**别人放钉，而不是当场丢弃检查点。真机 r11 铁证：首拒是
-                // required=3MB 但 pinned=192MiB 的瞬时压力；旧实现直接丢弃且 issued 不前移
-                // ⇒ 后续范围涨到整段上下文 ⇒ 47 次连丢。
+                // 暂时不够（典型:在途 D2H 拷贝尚未放钉）。真机 r11 铁证：首拒是 required=3MB 但
+                // pinned=192MiB 的瞬时压力；旧实现直接丢弃且 issued 不前移 ⇒ 后续范围涨到整段
+                // 上下文 ⇒ 47 次连丢。
+                // A-0（2026-10-04）：**默认请求线程不再等待**（PinDeferOnRequestPath()==false）——
+                // 等预算是写 worker 的活（waitWindowPinBudget），请求线程只做"原样入队 + 标记
+                // deferredPin"。设 PIN_DEFER_REQUEST_PATH=1 才回到旧的"请求线程有界等待"行为。
                 // 关键：等待期间**必须释放 lock**（Capture 全程持锁，锁内等待会自死锁 = r12 挂起根因）。
-                const uint64_t deferMs = PinDeferMs();
+                const uint64_t deferMs = PinDeferOnRequestPath() ? PinDeferMs() : 0;
                 if (deferMs > 0) {
                     ++pinDeferWaits;
                     const auto started = std::chrono::steady_clock::now();
@@ -1749,6 +1885,19 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                 }
             }
             if (budget > 0 && entry.second + pinnedGpuBytes[entry.first] > budget) {
+                // A-0：请求线程不等待时，**不在这里丢**——标记 deferredPin 让写 worker 去做有界等待。
+                // 只有"连一个窗口都放不下"（上面 entry.second > budget 的 oversize 分支）才是硬不可行、
+                // 才在请求线程直接丢（业界一致：oversize 不排队）。
+                if (!PinDeferOnRequestPath() && checkpoint) {
+                    if (!job.deferredPin) {
+                        job.deferredPin = true;
+                        ++pinDeferredJobs;
+                        std::fprintf(stderr,"[Prefix SSD] pin_deferred: tokens=%d device=%d required_bytes=%zu pinned_bytes=%zu gpu_limit=%zu window_pages=%d deferred=%llu (等待交给写 worker，请求线程不阻塞).\n",
+                                     length,entry.first,entry.second,pinnedGpuBytes[entry.first],budget,windowPages,
+                                     (unsigned long long)pinDeferredJobs.load(std::memory_order_relaxed));
+                    }
+                    continue;   // 继续检查其它 rank；本笔照常入队
+                }
                 if (PinDeferMs() > 0) ++pinDeferTimeouts;
                 ++skipped;
                 if (checkpoint) ++degraded;   // A2：gpu_pin 预算拒绝的检查点
@@ -1911,7 +2060,9 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
             // 1) 方案 C：整段保护已在 Capture 完成（Pick 一次）；这里只为"拷贝并发/预算"
             //    按窗口加账（第 0 窗已在 Capture 记账，故从第 1 窗起）。有界等待不持 mutex，
             //    超时即抛错 ⇒ 整笔作废，已 Pick 的页由 ~Pages/Work 统一归还（不泄漏引用）。
-            if (wBegin > 0) {
+            // A-0（2026-10-04）：若本笔在 Capture 被标记 deferredPin（请求线程没等预算），
+            //    则**第 0 窗也必须在这里等**——否则等于把"没等到"直接变成"写坏/写丢"。
+            if (wBegin > 0 || job.deferredPin) {
                 std::map<int,size_t> windowNeed;
                 for (auto &lease : job.pages)
                     windowNeed[lease->rank] += (size_t)(wEnd - wBegin) * lease->pageBytes;
@@ -2349,7 +2500,9 @@ void Qwen35PersistentCache::Work(size_t laneIndex) {
     // 并发 D2H 写进同一块缓冲，也会让槽号互相串用）。
     if (!lane.d2SlotMemory) {
         // A2/W4（2026-10-04）：槽位数与协调器池容量**必须同源** ⇒ 统一取 PinnedSlots()
-        // （env `FASTLLM_PREFIX_CACHE_PINNED_SLOTS`，默认 8；原硬编码 4）。
+        // （env `FASTLLM_PREFIX_CACHE_PINNED_SLOTS`，**默认 = kPinnedSlots = 4**，见
+        // include/utils/disk_prefix_write_coordinator.h:119 与 PinnedSlots()；此前注释误写"默认 8"，
+        // 已更正——默认 8 会直接违反契约测试 SlotCapacity()==kPinnedSlots 的 3 处断言）。
         const size_t slots = size_t(fastllm::prefix_write::PinnedSlots());
         lane.d2SlotMemory = FastllmCudaHostMalloc(slots * BufferBytes);
         lane.d2SlotBytes = lane.d2SlotMemory ? slots * BufferBytes : 0;
