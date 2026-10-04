@@ -1,0 +1,14 @@
+{
+  "library": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+  "library_sha256": "c82282b1a9397b99d01f28174fadf3a870daf2e97de4c31dc27640197130349f",
+  "sha256": "c82282b1a9397b99d01f28174fadf3a870daf2e97de4c31dc27640197130349f",
+  "library_size": 116576064,
+  "git_head": "91fed9ca83233edccd8a923e6d74a0caf155b9bb",
+  "head": "91fed9ca83233edccd8a923e6d74a0caf155b9bb",
+  "git_branch": "feat/ssd-write-core-v4",
+  "git_diff_stat": "",
+  "git_status_porcelain": "",
+  "probed_at": "2026-10-05T00:14:41",
+  "prerequisites_all_pass": false,
+  "schema": "ssd-prefix-baseline-v1"
+}
