@@ -3,12 +3,12 @@
   "library_sha256": "c82282b1a9397b99d01f28174fadf3a870daf2e97de4c31dc27640197130349f",
   "sha256": "c82282b1a9397b99d01f28174fadf3a870daf2e97de4c31dc27640197130349f",
   "library_size": 116576064,
-  "git_head": "b957d806419c9fa5ff032985190e7385a1aad4d7",
-  "head": "b957d806419c9fa5ff032985190e7385a1aad4d7",
+  "git_head": "e921a866653ee18079488577c35b7db1a26531bd",
+  "head": "e921a866653ee18079488577c35b7db1a26531bd",
   "git_branch": "feat/ssd-write-core-v4",
   "git_diff_stat": "",
   "git_status_porcelain": "",
-  "probed_at": "2026-10-05T00:15:58",
+  "probed_at": "2026-10-05T00:17:02",
   "prerequisites_all_pass": false,
   "schema": "ssd-prefix-baseline-v1"
 }
