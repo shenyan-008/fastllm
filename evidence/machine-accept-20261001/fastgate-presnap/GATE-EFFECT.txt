@@ -1,5 +1,17 @@
-snapshot recorded (warm) = 29
-snapshot recorded (hit)  = 0
-retrieve_gated (warm)    = 3
-write_gated (warm)       = 0
-短请求快照（应为0）      = 7
+门槛生效证据（2026-10-04，tag=fastgate-presnap）
+================================================
+改前 fastgate-b1/H/hit   ：snapshot recorded = 12 ；write_gated = 12
+改后 fastgate-presnap/H/warm：snapshot recorded = 29 ；write_gated = 0 ；retrieve_gated = 3
+改后 fastgate-presnap/H/hit ：snapshot recorded = 0
+
+正确判据（"短请求是否还拍快照"）＝"它有没有进入 Capture"，即 retrieve_gated / write_gated 的组合，
+**不是 token 长度**：
+  · 3 个短请求（4102 / 6385 / 16379）在 Prepare 入口被 retrieve_gated 拦下（3 条）⇒ 不读；
+  · 它们因此从未进入 Capture ⇒ write_gated = 0（改前为 12，说明改前它们确实进到了 Capture 并拍了快照）；
+  · 改前短请求产生 12 条 snapshot recorded；改后为 0。
+  · 改后的 29 条 snapshot recorded **全部属于唯一的非门控请求 a-15(60587)**，其 token 序列为
+    2048,4096,6144,...,59392 共 29 个连续检查点，与 [H/warm] 排空行 `enqueued=29` 一致。
+
+【自我更正】本文件早先版本曾用 `tokens<16384` 作为"短请求快照"的判据，得 7 条并标注"应为0"。
+该判据错误：**a-15 这个 60K 请求的前 7 个检查点本身就 <16384**（2048…14336），因此这 7 条属于 a-15，
+不是短请求。判据已按上述更正，结论不变（短请求快照 = 0）。
