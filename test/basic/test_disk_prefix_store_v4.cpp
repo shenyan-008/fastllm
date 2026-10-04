@@ -3722,6 +3722,185 @@ static void splitExportWindowsIsBoundedAndComplete() {
     }
 }
 
+// ===========================================================================
+// D5 阶段1（2026-10-04 用户批准"方案A"）：主#2／#5／#13／#6／#7 的 T0 判据。
+// 背景（只读子代理 135a9e3c 的清点）：这五项在 6 个 CPU 目标里"零覆盖"或"仅相邻"；
+// 另一子代理 0acb2c88 确认主#2/#5/#13 **用现有公开 API 即可断言**（无需新增可读面）。
+// 本批只用公开 API ＋ 既有注入点，**不改产品行为**；每条注明机理与"为什么这样断言"。
+// ===========================================================================
+
+// 构造"引用一个从未写过的对象"的状态（毒检查点）。形状照抄已实测有效的
+// evidence/tools/cancel_publish_probe.cpp：在 linear_chunks 里塞一个格式合法但从未落盘的 sha256。
+static DiskPrefixCache::Json D5DanglingRefState(const std::string &family,
+                                                const std::string &ghostHash) {
+    return DiskPrefixCache::Json::object{
+        {"kind", "prefix"},
+        {"length", double(2048)},
+        {"family_identity", family},
+        {"prefix", DiskPrefixCache::Digest("d5-dangling-prefix")},
+        {"linear_chunks", DiskPrefixCache::Json::array{DiskPrefixCache::Json::object{
+            {"sha256", ghostHash}, {"bytes", double(1024)}}}},
+        {"speculative_chunks", DiskPrefixCache::Json::array()},
+    };
+}
+
+// 主#2：**毒检查点（悬空引用）绝不允许被发布**。
+// 为什么单独立这条：既有探针的判据是 InvariantHolds = !published || missing==0
+//   ⇒ published==0 时即使 missing==1 也 PASS，**它没有真正断言"不得发布"**（子代理 0acb2c88 核对结论）。
+//   本用例**显式断言 published==0**（用 LiveCheckpoints()/Checkpoints() 两个公开面）。
+static void d5DanglingRefIsNeverPublished(const fs::path &root) {
+    std::string error;
+    const std::string identity = DiskPrefixCache::Digest("d5-dr-identity");
+    const std::string family = DiskPrefixCache::Digest("d5-dr-family");
+    const std::string key = DiskPrefixCache::Digest("d5-dr-key");
+    const std::string ghost = DiskPrefixCache::Digest("d5-dr-never-stored");
+    auto store = DiskPrefixV4Store::Open((root / "d5-dangling-ref").string(), 1ull << 30, error);
+    CHECK(store != nullptr);
+    if (!store) return;
+    error.clear();
+    CHECK(store->SubmitStaged(key, identity, family, D5DanglingRefState(family, ghost), true, {},
+                              error));
+    std::string reapError;
+    store->ReapCheckpoint(nullptr, reapError);   // 提交是异步的：必须收尾才能看到真实结果
+    CHECK(store->LiveCheckpoints() == 0);        // ← 主#2 核心：不得发布
+    CHECK(store->Checkpoints().empty());
+    std::string profileError;
+    const DiskPrefixCache::Json profile =
+        DiskPrefixCache::Json::parse(store->Profile(true), profileError);
+    CHECK(profileError.empty());
+    // **实测机制（2026-10-04）**：本构造（linear_chunks 里的悬空引用）在**提交阶段**即因对象缺失
+    // 失败，被 批1 的"抢救未提交字节"接住，日志为
+    //   `[Prefix SSD] v4 rescued-uncommitted-bytes: key=… objects=… (checkpoint NOT published).`
+    // 因此它**不走**发布闸门（`v4_publish_withheld`），`publish_refused_checkpoints` 自然为 0。
+    // ⇒ 断言按**实质**写：毒检查点**不得可见、不得计入落盘**；不断言与路径相关的计数器。
+    // **覆盖边界（如实）**：发布闸门那条子路径（悬空引用放在 `kv` bundle 里）由既有 T0 探针
+    //   `evidence/tools/cancel_publish_probe.cpp` 用例 [A] 覆盖（本会话实测 PASS），**不在本套件内**。
+    CHECK(profile["durable_checkpoints_cum"].number_value() == 0.0);
+}
+
+// 主#5：**被扣下的检查点不得伪装成"已落盘"**（S2）。
+// 与主#2 同场景，但断言重点不同：主#2 看"不得发布"，主#5 看"**不得被计入 durable**"。
+static void d5WithheldIsNotCountedDurable(const fs::path &root) {
+    std::string error;
+    const std::string identity = DiskPrefixCache::Digest("d5-wh-identity");
+    const std::string family = DiskPrefixCache::Digest("d5-wh-family");
+    const std::string key = DiskPrefixCache::Digest("d5-wh-key");
+    const std::string ghost = DiskPrefixCache::Digest("d5-wh-never-stored");
+    auto store = DiskPrefixV4Store::Open((root / "d5-withheld").string(), 1ull << 30, error);
+    CHECK(store != nullptr);
+    if (!store) return;
+    error.clear();
+    CHECK(store->SubmitStaged(key, identity, family, D5DanglingRefState(family, ghost), true, {},
+                              error));
+    std::string reapError;
+    store->ReapCheckpoint(nullptr, reapError);
+    std::string profileError;
+    const DiskPrefixCache::Json profile =
+        DiskPrefixCache::Json::parse(store->Profile(true), profileError);
+    CHECK(profileError.empty());
+    // 主#5 的核心＝**不得被计入"已落盘"**（本构造走"提交即失败 + 批1 抢救"，机制同主#2，见其注释；
+    // 故不断言与发布闸门路径相关的 `publish_refused_checkpoints`）。
+    CHECK(profile["durable_checkpoints_cum"].number_value() == 0.0);   // ← 主#5 核心
+    CHECK(store->Checkpoints().empty());                                // 也不得可见
+    CHECK(store->LiveCheckpoints() == 0);
+}
+
+// 主#13：门⑦自检必须"**非空**"——这正是 a5 空头通过（SELFCHECK: checkpoints=0）的反面。
+// 为什么这样断言：打印行的四元组只在 stdout（SelfCheck() 是 void，h:318），
+//   但"非空"可用公开 `Checkpoints()` 直接拿（cpp:5874 的 checkpoints=rows.size() 就是它），
+//   功能正确性用 `SelfCheckFunctional()==0` ＋ 逐条 `Load()` 组合（子代理 0acb2c88 的结论）。
+static void d5SelfCheckIsNonEmpty(const fs::path &root) {
+    std::string error;
+    const std::string identity = DiskPrefixCache::Digest("d5-sc-identity");
+    const fs::path dataRoot = root / "d5-selfcheck-nonempty";
+    auto store = DiskPrefixV4Store::Open(dataRoot.string(), 1ull << 30, error);
+    CHECK(store != nullptr);
+    if (!store) return;
+    for (int i = 0; i < 2; ++i) {
+        const auto object = MakeObject(std::string(4096, char('A' + i)), 1);
+        uint64_t sequence = 0;
+        error.clear();
+        CHECK(store->CommitCheckpoint(DiskPrefixCache::Digest("d5-sc-key-" + std::to_string(i)),
+                                      identity, {object},
+                                      "{\"state\":\"" + DiskPrefixCache::Digest("d5-sc-s") + "\"}",
+                                      &sequence, error));
+        CHECK(sequence > 0);
+    }
+    CHECK(!store->Checkpoints().empty());          // ← 主#13 核心：非空
+    std::string details;
+    CHECK(store->SelfCheckFunctional(details) == 0);
+    for (int i = 0; i < 2; ++i) {                  // 逐条可读回
+        std::string loadedIdentity;
+        std::vector<std::string> loaded;
+        std::string loadError;
+        CHECK(store->Load(DiskPrefixCache::Digest("d5-sc-key-" + std::to_string(i)),
+                          loadedIdentity, loaded, loadError));
+        CHECK(loaded.size() == 1);
+    }
+}
+
+// 主#6／主#7 共用的触发链（R1b 已逐环核实，见 EXPERIENCE）：
+//   family 非 digest ⇒ PrepareStagedJob 首个 Check(cpp:3088) 抛 invalid_checkpoint_metadata
+//   ⇒ RunPrep 的 if(!ok) 把结果槽置 finished(cpp:3065-3073)
+//   ⇒ 该作业对出队点而言"已完成"（PruneFinishedHead 守卫 cpp:2792）
+//   ⇒ PreserveBeforeDropLocked 的早返回(cpp:2713)不成立（staged 仍在）
+//   ⇒ SubmitPrepared 交给 actor，actor 认领段 preserveOnly=true(cpp:3253) ⇒ **保字节分支执行**。
+static void d5PreserveBranchCommon(const fs::path &root, bool failFlush) {
+    if (failFlush) setenv("FASTLLM_DISK_CACHE_FAIL_PRESERVE_FLUSH", "1", 1);
+    std::string error;
+    const std::string identity = DiskPrefixCache::Digest("d5-po-identity");
+    const std::string badFamily = "not-a-digest-family";   // 故意非法 ⇒ 备菜必失败
+    const std::string key = DiskPrefixCache::Digest("d5-po-key");
+    const std::string payload = std::string(2048, 'P');
+    auto store = DiskPrefixV4Store::Open((root / "d5-preserve").string(), 1ull << 30, error);
+    CHECK(store != nullptr);
+    if (!store) return;
+    std::vector<std::pair<std::string, std::string>> staged;
+    staged.emplace_back(DiskPrefixCache::Digest(payload), payload);
+    error.clear();
+    CHECK(store->SubmitStaged(key, identity, badFamily,
+                              DiskPrefixCache::Json::object{{"kind", "prefix"},
+                                                            {"length", double(2048)},
+                                                            {"family_identity", badFamily}},
+                              false, std::move(staged), error));
+    std::string reapError;
+    store->ReapCheckpoint(nullptr, reapError);
+    // 保字节是"投递给 actor"的异步动作 ⇒ 有界等待计数出现（最多约 5 秒），避免时序假失败。
+    double preservedOnDrop = 0.0, unpreservedDrops = 0.0, flushFailures = 0.0, durable = 0.0;
+    for (int i = 0; i < 50; ++i) {
+        std::string profileError;
+        const DiskPrefixCache::Json profile =
+            DiskPrefixCache::Json::parse(store->Profile(true), profileError);
+        CHECK(profileError.empty());
+        preservedOnDrop = profile["preserved_on_drop"].number_value();
+        unpreservedDrops = profile["unpreserved_drops"].number_value();
+        flushFailures = profile["preserve_flush_failures"].number_value();
+        durable = profile["durable_checkpoints_cum"].number_value();
+        if (preservedOnDrop >= 1.0 && (!failFlush || flushFailures >= 1.0)) break;
+        usleep(100000);
+    }
+    // 主#6 核心：保字节被**执行且计数**，且没有"未保字节就出队"
+    CHECK(preservedOnDrop >= 1.0);
+    CHECK(unpreservedDrops == 0.0);
+    // 保下来的对象必须可读（保字节真的写进去了）
+    CHECK(store->HasObject(DiskPrefixCache::Digest(payload)));
+    // 但该检查点不得发布、不得计入落盘
+    CHECK(store->LiveCheckpoints() == 0);
+    CHECK(durable == 0.0);
+    if (failFlush) {
+        // 主#7 核心：S3b 的失败**不得被吞**（必须留下可计数、可审计的痕迹）
+        CHECK(flushFailures >= 1.0);
+        unsetenv("FASTLLM_DISK_CACHE_FAIL_PRESERVE_FLUSH");
+    }
+}
+
+static void d5PreserveStagedOnPrepFailure(const fs::path &root) {
+    d5PreserveBranchCommon(root, false);
+}
+static void d5PreserveFlushFailureIsNotSwallowed(const fs::path &root) {
+    d5PreserveBranchCommon(root, true);
+}
+
 int main() {
     if (std::getenv("FASTLLM_TEST_ONLY_WINDOWS")) {   // S4b：只跑窗口切分纯函数
         splitExportWindowsIsBoundedAndComplete();
@@ -3865,6 +4044,12 @@ int main() {
         captureCallStackDoesNotWaitOnBackground(tmp / "a3-capture");
         // S4b（2026-10-04）：有界导出窗口切分纯函数（无 GPU / 纯算术）
         splitExportWindowsIsBoundedAndComplete();
+        // D5 阶段1（2026-10-04 用户批准方案A）：主#2／#5／#13／#6／#7 的 T0 判据
+        d5DanglingRefIsNeverPublished(tmp / "d5-dangling-ref");
+        d5WithheldIsNotCountedDurable(tmp / "d5-withheld");
+        d5SelfCheckIsNonEmpty(tmp / "d5-selfcheck-nonempty");
+        d5PreserveStagedOnPrepFailure(tmp / "d5-preserve-on-prep-fail");
+        d5PreserveFlushFailureIsNotSwallowed(tmp / "d5-preserve-flush-fail");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;
