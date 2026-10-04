@@ -65,7 +65,10 @@
 
 ---
 
-## 4. 100% 确定的结论索引（证据见 `PLAN-A-VERIFICATION-20261004.md`）
+## 4. 已验证结论索引（证据见 `PLAN-A-VERIFICATION-20261004.md`）
+
+> **收录标准**（用户明令「禁止落盘猜测、无可靠依据等」）：只收**有直接证据**的结论；
+> 属推断者一律显式标注「**（推断）**」，且不得在别处被当作已证事实使用。
 
 1. **门③ 只在 `interval=256` 下判定**；驱动内**没有** token 规模硬校验，"仅 interval=256"只是注释（`:18`/`:733`）。
 2. **`cached = floor(all/interval)*interval` 不是代码公式**，只是实测规律（驱动直接采信接口 `cached_tokens`）。
@@ -74,9 +77,11 @@
 5. **主#9（取消保字节）有实锤**：`v4 cancel: released quota only (job keeps running, checkpoint will still be published) … cancelled_total=1`，随后 `enqueue: tokens=30720 checkpoint=yes`，且 `expected==durable` 成立。
 6. **主#13（门⑦）在 a5 是"空头通过"**：`SELFCHECK: checkpoints=0 checked=0 restorable=0 unrestorable=0` ⇒ 按"且非空"口径**不成立**。
 7. **主#2/#5/#13 可用现有 API 写出断言，无需新基础设施**；**主#14 的 expected 侧在 store 级不可能**（只在模型侧原子量＋printf）。
-8. **主#6/#7 的保字节分支（`preserveOnly`）在当前代码下不可达**：三个出队点（`prune-finished-head`/`reap-pending`/`enqueue-backpressure`）丢的都是**已完成**作业，`PreserveBeforeDropLocked` 在 `:2752` 早返回。
+8. **（限已核对部分）** 三个出队点（`prune-finished-head:2759`／`reap-pending:2790`／`enqueue-backpressure:2829`）丢的**都是已完成作业** ⇒ `PreserveBeforeDropLocked` 在 `:2752`（`staged.empty() && objects.empty()`）早返回。
+   ⚠️ **不由此推出"保字节分支全局不可达"** —— 另两个 `SubmitPrepared` 调用点（`:3033`／`:3085`＝"备菜阶段失败后仍把作业交给 actor"）**未核**；该推广结论属**未验证**（见 §5.1）。
 9. **`packedReadReuse` 是基线既有失败**（5/6 的来源）。
-10. **"编译产物陈旧"这个坑真实存在**：源码 mtime 被"保留式覆盖"时 `make` 不重编 ⇒ 必须核对"日志确实重编了目标文件"（本会话据此抓出过一次 `strictVerifyOffStillSafe` 的假红；11. **a3 死在重启阶段属外部掐断而非产品失败**（`state.json` 无终态写入）。
+10. **"编译产物陈旧"这个坑真实存在**：源码 mtime 被"保留式覆盖"时 `make` 不重编 ⇒ 必须核对"日志确实重编了目标文件"（本会话据此抓出过一次 `strictVerifyOffStillSafe` 的假红，强制重编后 10/10 绿）。
+11. **（推断）** a3 死在重启阶段**疑似**外部掐断：依据＝`state.json` 停在 `running`、无终态写入、进程全无；**未查 `dmesg`/OOM killer/退出码/core** ⇒ **不得当作已证事实**。
 
 ---
 
