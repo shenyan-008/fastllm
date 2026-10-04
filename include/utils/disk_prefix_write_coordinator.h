@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <string>
@@ -115,7 +116,30 @@ enum class Terminal { Committed, Failed, Cancelled };
 // snapshot, scratch buffer, manifest node, waiter and staging buffer is charged
 // to the same ledger, so no accounting path can silently exceed HostLimit.
 constexpr int kHashWorkers = 4;
-constexpr int kPinnedSlots = 4;                       // global, not per rank
+constexpr int kPinnedSlots = 4;                       // global, not per rank（历史默认，见下面 PinnedSlots()）
+// W4 / A2（2026-10-04，用户把"用户可用性"定为最高标准后定位到的第一刀）：
+// D2 中继的 pinned 槽位数**改为运行期可配**（原硬编码 4）。
+// 实测依据（`t2-256k-a1`，256K / 191 检查点）：`slot_acquires=12224 slot_waits=11585`
+// ——注意 `PinnedSlotPoolImpl::Acquire()` 在无空槽时是"**明确失败、不等待**"（slot_waits++ 后 return -1），
+// 所以 94.8% 的获取**直接失败**；`slot_peak=4` 恒满 ⇒ D2 流水线反复停摆 ⇒
+// `commit_ms` p50=25 → p99=4407 ms、读端到端 p99=10.92 s ⇒ 用户感知"开了缓存反而更慢"。
+// **不变量**：池容量与"每 lane 分配的 pinned 内存"必须同源（`PinnedSlots()` 同时供两者使用），
+// 否则槽号会越界。
+// **默认保持 `kPinnedSlots`(=4)：不改变 P1 冻结契约**——契约测试
+// `test/basic/test_disk_prefix_coordinator_contract.cpp:370/:875/:935` 断言
+// `SlotCapacity()==kPinnedSlots`（"K=4，全局共享"），默认改成 8 会直接判红（已实测 3 处 FAIL）。
+// 需要更深槽池时**显式**传 `FASTLLM_PREFIX_CACHE_PINNED_SLOTS`（夹在 [1,64]），
+// 例如 A2 对照跑用 8（每 lane 8×8 MiB=64 MiB，4 lane 共 256 MiB pinned 主机内存）。
+// "默认值该不该从 4 提高"＝需用户拍板的契约变更项，另行提出。
+inline int PinnedSlots() {
+    static const int value = [] {
+        const char *text = std::getenv("FASTLLM_PREFIX_CACHE_PINNED_SLOTS");
+        const int parsed = text != nullptr ? std::atoi(text) : 0;
+        if (parsed <= 0) return kPinnedSlots;
+        return parsed > 64 ? 64 : parsed;
+    }();
+    return value;
+}
 constexpr uint64_t kSlotBytes = 8ull << 20;
 constexpr int kHashStagingSlots = 4;
 constexpr uint64_t kRecordStagingBytes = 2ull << 20;  // unchanged PendingBytes order

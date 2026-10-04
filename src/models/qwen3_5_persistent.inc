@@ -890,6 +890,13 @@ class Qwen35PersistentCache {
             printf("[Prefix SSD] write workers = %d (env FASTLLM_PREFIX_CACHE_WRITE_WORKERS, "
                    "serial=%s).\n", writeWorkerCount,
                    writeWorkerCount == 1 ? "yes" : "no");
+            // A2（2026-10-04）：把 D2 pinned 槽位数的**生效值**打进日志，供跑后核对——
+            // 原硬编码 4 时 t2-256k-a1 实测 slot_waits/slot_acquires = 11585/12224（94.8% 获取失败）。
+            printf("[Prefix SSD] pinned slots = %d (env FASTLLM_PREFIX_CACHE_PINNED_SLOTS, default %d "
+                   "=kPinnedSlots 冻结契约; per-lane %d x %.0f MiB).\n",
+                   fastllm::prefix_write::PinnedSlots(), fastllm::prefix_write::kPinnedSlots,
+                   fastllm::prefix_write::PinnedSlots(),
+                   double(BufferBytes) / (1024.0 * 1024.0));
             fflush(stdout);
             return true;
         } catch (const std::exception &e) {
@@ -2341,7 +2348,9 @@ void Qwen35PersistentCache::Work(size_t laneIndex) {
     // R1：**每个 lane 独立分配自己的 pinned 内存与槽池**，绝不与别的 lane 共享（共享会让两个
     // 并发 D2H 写进同一块缓冲，也会让槽号互相串用）。
     if (!lane.d2SlotMemory) {
-        const size_t slots = size_t(fastllm::prefix_write::kPinnedSlots);
+        // A2/W4（2026-10-04）：槽位数与协调器池容量**必须同源** ⇒ 统一取 PinnedSlots()
+        // （env `FASTLLM_PREFIX_CACHE_PINNED_SLOTS`，默认 8；原硬编码 4）。
+        const size_t slots = size_t(fastllm::prefix_write::PinnedSlots());
         lane.d2SlotMemory = FastllmCudaHostMalloc(slots * BufferBytes);
         lane.d2SlotBytes = lane.d2SlotMemory ? slots * BufferBytes : 0;
         Check(lane.d2SlotMemory != nullptr, "ssd_d2_slots_alloc");

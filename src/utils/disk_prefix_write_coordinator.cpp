@@ -842,7 +842,7 @@ public:
                  HashPackPool *sharedPool)
         : ready_(std::move(ready)), copy_(std::move(copy)),
           stagingBudget_(stagingBudgetBytes ? stagingBudgetBytes : 1),
-          slots_(CreatePinnedSlotPool(kPinnedSlots, kSlotBytes)),
+          slots_(CreatePinnedSlotPool(PinnedSlots(), kSlotBytes)),
           shared_(sharedPool),
           pool_(sharedPool ? nullptr : CreateHashPackPool(stagingBudgetBytes ? stagingBudgetBytes : 1, kHashWorkers)) {
         // R2/R7（W4，2026-10-02 用户批准）：推迟与水位参数在构造时读一次（env 覆盖）。
