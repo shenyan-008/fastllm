@@ -241,3 +241,48 @@
 - 本跑是 **a3 被我过早释放**（AB 阶段在加载模型途中被停）后的**被迫补跑**，不是最优路径。
 - 有价值：门④/门⑤ 从零数据到有数据；A1 被证伪。
 - 浪费：阶段 1 与 a3 重复（9.3 min）；探针判据设计错（5.5 min，结论仍有效）；门④ 花 17.8 min 但 `n=4<300` 判 INVALID。
+
+---
+
+## 13. ab-gate4-b1：门④ 首次成立 ＋ pin 假象证实 ＋ 主#4 有结论（2026-10-04）
+
+### 13.1 门④（PASS，新口径）
+
+```
+SSD 输出一致性比对  verdict=PASS(字节级逐条一致 4 条 —— 最强证据；答案级 n=4 仅作参考，其 300 下限不适用于本路径)
+H 命中观测=True  M 不命中观测=True
+write_skipped 计入失败=0（{'H/warm': 0, 'H/hit': 0, 'M': 0}）  跳过口径=严格
+一致 4/4 条；H 自一致(H1 vs H2)=True（可比 4 条）；答案级(代理)=4/4
+[门④两层] 第1层字节级一致=True（不一致 0 条）；第2层 H-vs-M 4/4 vs 噪声底 4/4；第3层 logprob 不可用
+```
+H 相位命中（正式口径）：`4096 / 6144 / 14336 / 59392`（a-15：60587→59392，缺口 1195 < 2048 ⇒ 零额外缺口）。
+
+### 13.2 pin 假象**已实验证实**（单一变量：pin 29 MiB → 不设）
+
+| 量 | 上一跑（pin=29MiB） | 本次（pin 不设） |
+|---|---|---|
+| `pin window budget timeout` | H/warm 1、H/hit 1 | **全部 0** |
+| `ssd_pin_window_budget` write_skipped | 2 | **0** |
+| H 相位排空 | — | `enqueued=41 committed=41 write_skipped=0` |
+
+日志证据：`[AB] GPU pin limit env = <unset>（正式口径：默认）`。
+⇒ 门④ 此前的 `FAIL(write_skipped>0)` 是 **T1 压缩额度造成的假象**，非产品缺陷。
+
+### 13.3 主#4（S1 adopt fallback）：**本轮零进入**（状态量级证据）
+
+- trace 通道**确实生效**：41 次捕获调用留下 `stage=enter/slot_ready/range_ready/…`（见 `EVIDENCE-EXTRACTS.txt`）。
+- 但 **`adopt_begin` / `adopt_done` / `adopt_failed` = 0 / 0 / 0**，`parent-adopt fallback` = 0。
+- 前提确已满足：H/hit 是真命中（`lookup: result=hit`、`restored: tokens=4096/6144/…`）⇒ `cacheLen > 0` 成立。
+- ⇒ 说明进入条件是 `state->issued == 0 && ctx->cacheLen > 0`（`.inc:1427`），而 restore 已把 state 播种、
+  `issued` 已前移 ⇒ **adopt 段在"恢复总是采用"的口径下不被进入**，其 fallback 分支更不会。
+- **要构造可达**：需"前缀已落盘但未被 restore 采用"的场景（如 `restore_policy=never`，或观测到
+  `restore not adopted` 计数器上升，见 `.inc:1185`）。**未构造、未验证**；主#4 状态＝**本轮零进入**（不代表全局不可达）。
+
+### 13.4 成本
+
+11:26:13 R6 确认 → 11:37:45 compare 结束，**合计约 11.5 分钟**（H 11:26→11:32、H2 →11:35、M →11:37），
+明显低于上一跑 AB 的 17.8 分钟（少一次长预热差异与写盘压力）。
+
+### 13.5 资源
+
+`pgrep -x ftllm` 空、GPU5–9 全 0 MiB ✓（他人进程 PID 102131 占用 12.5 GB，属别的项目，只报告未触碰）。
