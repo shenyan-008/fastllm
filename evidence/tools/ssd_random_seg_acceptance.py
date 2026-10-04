@@ -574,26 +574,6 @@ def main():
             replay = {'msgs': msgs, 'target': cumulative, 'tokens': tokens}
         results['lane_B_seq'] = segs
 
-        # ---- 停服前有界等待 SELFCHECK（2026-10-04，门⑦ 落修）
-        # 门⑦ 的轻量自检在**后台线程**里跑（qwen3_5_persistent.inc:821-830），实测 ≈3.55 s/检查点；
-        # 而重启服务本就活得短（a4 实测 ~32 s，而 58 检查点 ≈206 s）⇒ 不等就永远打不出非空自检行。
-        # 设计要点：**严格有界、非致命** —— 超时只如实记录"未取得"，绝不阻塞、绝不判死本跑。
-        _sc_env = os.environ.get('FASTLLM_PREFIX_CACHE_SELFCHECK') is not None
-        _sc_wait = int(os.environ.get('SSD_SELFCHECK_WAIT_S', '120') or 120)
-        _sc_cols = {'present': False}
-        if _sc_env and _sc_wait > 0:
-            _t0 = time.monotonic()
-            while time.monotonic() - _t0 < _sc_wait:
-                _sc_cols = selfcheck_summary(A.log_text(OUT / 'server-restart.log') + '\n'
-                                             + A.log_text(logfile))
-                if _sc_cols.get('present'):
-                    break
-                time.sleep(2)
-            log('SELFCHECK 等待: %s（%.1fs；checkpoints=%s checked=%s unrestorable=%s）'
-                % ('已出现 ✓' if _sc_cols.get('present') else '超时未出现（门⑦ 将如实记未取得）',
-                   time.monotonic() - _t0, _sc_cols.get('checkpoints'),
-                   _sc_cols.get('checked'), _sc_cols.get('unrestorable')))
-
         # ---- 停服 + 独立审计
         code = A.stop_server(server)
         server = None
@@ -643,6 +623,27 @@ def main():
             dump(OUT / ('hit-%s.json' % label), {'label': label, **_rec})
             results.setdefault('restart', {})[label] = _rec
             log('重启重放 %s: prompt=%s cached=%s %.1fs' % (label, usage.get('prompt_tokens'), cached, secs))
+
+        # ---- 重启服务停服前：有界等待 SELFCHECK（2026-10-04，门⑦ 落修；**位置已修正**）
+        # 位置很关键：必须在**重启服务的重放之后、它被停掉之前**（重启服务的 stop 在 finally 里）。
+        # 原因：门⑦ 的轻量自检在服务端**后台线程**里跑（qwen3_5_persistent.inc:821-830），
+        # 实测 ≈3.55 s/检查点；而重启服务本就活得短（a4 实测 ~32 s，58 检查点则需 ≈206 s）
+        # ⇒ 不等就永远打不出非空自检行，门⑦ 只能读到首启那次"空检查"。
+        # 设计要点：**严格有界、非致命** —— 超时只如实记录"未取得"，绝不阻塞、绝不判死本跑。
+        _sc_env = os.environ.get('FASTLLM_PREFIX_CACHE_SELFCHECK') is not None
+        _sc_wait = int(os.environ.get('SSD_SELFCHECK_WAIT_S', '120') or 120)
+        _sc_cols = {'present': False}
+        if _sc_env and _sc_wait > 0:
+            _t0 = time.monotonic()
+            while time.monotonic() - _t0 < _sc_wait:
+                _sc_cols = selfcheck_summary(A.log_text(OUT / 'server-restart.log'))
+                if _sc_cols.get('present'):
+                    break
+                time.sleep(2)
+            log('SELFCHECK 等待: %s（%.1fs；checkpoints=%s checked=%s unrestorable=%s）'
+                % ('已出现 ✓' if _sc_cols.get('present') else '超时未出现（门⑦ 将如实记未取得）',
+                   time.monotonic() - _t0, _sc_cols.get('checkpoints'),
+                   _sc_cols.get('checked'), _sc_cols.get('unrestorable')))
 
         # ---- 逐检查点落盘口径（μ ≤ λ/1.2）
         text = A.log_text(logfile)

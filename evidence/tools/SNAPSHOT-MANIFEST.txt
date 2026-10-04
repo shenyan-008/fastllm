@@ -32,3 +32,5 @@ DRIVER|/mnt/nvme/LLM/0925/测试/ssd_random_seg_acceptance.py|72759cda7780b16ed7
 SNAPSHOT|/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/tools/ssd_random_seg_acceptance.py.snapshot-72759cda7780b16e|72759cda7780b16ed783b2bf09ea1487114b79fa89831d038d17ec9ad636b8f4|NO|留证快照，与上一条 DRIVER 行逐字节相同
 DRIVER|/mnt/nvme/LLM/0925/测试/ssd_output_ab.py|b8448352feb8f293bdbef48b3c4bf1f3130def27b229a699755ada9d905c72e6|YES|2026-10-04 门⑦/门② 落修：ssd_output_ab.py 权威源（门⑦＝停服前有界等待 SELFCHECK＋判据加 checkpoints>0）
 SNAPSHOT|/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/tools/ssd_output_ab.py.snapshot-b8448352feb8f293|b8448352feb8f293bdbef48b3c4bf1f3130def27b229a699755ada9d905c72e6|NO|留证快照，与上一条 DRIVER 行逐字节相同
+DRIVER|/mnt/nvme/LLM/0925/测试/ssd_random_seg_acceptance.py|16490d7a59aa86cf604f7e5f694b70d6113885f5c8c5ec1f1b0dbc6f982b5cff|YES|2026-10-04 修正：门⑦ 的 SELFCHECK 有界等待**位置纠错**——必须放在重启服务的重放之后、其停服（finally）之前；上一版误插在首启停服前，会对着尚未生成的重启日志空等。取代同名 DRIVER 行。
+SNAPSHOT|/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/tools/ssd_random_seg_acceptance.py.snapshot-16490d7a59aa86cf|16490d7a59aa86cf604f7e5f694b70d6113885f5c8c5ec1f1b0dbc6f982b5cff|NO|留证快照，与上一条 DRIVER 行逐字节相同
