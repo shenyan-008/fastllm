@@ -1,0 +1,17 @@
+[口径] write_skipped 判定档位=严格(strict, 默认)（严格=任何 reason 的 write_skipped 都算失败）
+SSD 输出一致性比对  verdict=INVALID(缺少阶段摘要)  时间=2026-10-04T09:58:04.166+08:00
+请求集 sha256=b6fa73698b79d1db43970649cc1eb3531c2c841c01188c050b9f94b22d1df250
+H 命中观测=None  M 不命中观测=None
+write_skipped 计入失败=0（{'H/warm': None, 'H/hit': None, 'M': None}）  跳过口径=严格(strict, 默认)
+一致 0/4 条
+H 自一致(H1 vs H2)=None（可比 0 条）  答案级一致(代理)=0/0
+
+[门④两层] 样本量 n=0（下限 300）  第1层字节级一致=False（不一致 4 条）
+[门④两层] 第2层答案级：H-vs-M 0/0  vs 噪声底 H-vs-H2 0/0
+[门④两层] 第3层分数级(logprob)：**不可用**——服务端不返回 logprobs；开了 --logprobs 拿到 null 即硬失败（不静默降级）
+
+[缺失] a-12: H 或 M 输出文件缺失
+[缺失] a-05: H 或 M 输出文件缺失
+[缺失] a-03: H 或 M 输出文件缺失
+[缺失] a-15: H 或 M 输出文件缺失
+
