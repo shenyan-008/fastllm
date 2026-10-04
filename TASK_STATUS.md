@@ -50,3 +50,19 @@
 - 新增默认无副作用的诊断打印（提交 `fd60337e`）：2D 拷贝**失败时**打印现场参数与回栈；
   `Data::Expansion` 在 `FASTLLM_2DCOPY_TRACE=1` 时打印扩容几何。建议保留。
 - 详细过程与证据：`evidence/pp2-load-speedup-20261002/ROOT-CAUSE-MTP-SPLIT-NULL-SRC.md`
+
+## 2026-10-04 追加：加载进一步优化（未完成，已回退）+ 门禁纪律
+
+- **已达成（已提交，保留）**：① 加载提速 `GetWeightType` 去分配（启动 414→311 秒）；② 长输出崩溃修复（MTP 提交前缀空源指针）。
+- **本轮实测分解（TP5 十卡 chunk128，启动约 311~317 秒）**：
+  `buffer_total` 106.6 s（读盘 15.0 / 数值转换 0.014 / 申请内存 0.03 / 其它 91.5）；
+  `upload` 142.7 s（**TP 切分 99.3 s**：其中给每 rank 分配显存 **60.6 s**、跨卡互访使能 4.0 s、拷贝等 32.9 s；NVFP4 专家重排 38.8 s）。
+  切分计数：50,615 次调用 / 379,506 段 / 54.3 GB / 平均每段 143 KB → 有效带宽 548 MB/s（组内聚合实测约 66 GB/s）。
+- **60.6 秒分配的直接原因**：`SplitMultiCudaWeight` 对 compact NVFP4 专家传 `directLocalMemory=true` →
+  `local.directMemory=true` → `FastllmCudaDirectMalloc`（每次真 cudaMalloc + 全局锁），约 25 万次。
+- **失败并已回退**：仅加 `--cuda_slab 225` 无效（被 directMemory 绕过：60.6→63.6 s）；
+  进一步"让这些张量走内存池"的改动**把加载弄坏**（日志只有 `load frontier=0 complete` 后退出，原因未查明），
+  已 `git checkout HEAD --` 回退并重编（当前库 `d38895a7…`）。
+- **纪律强化（因两次违规）**：实机启动**只允许**走自带门禁的脚本
+  （`tools/tp5/deploy_pp2_locked.sh`、`tools/tp5/run_slab_experiment.sh`）；脚本内必须"任一卡有显存/利用率/计算进程 → 拒绝启动"，
+  且启动前 60 秒复核一次；**禁止内联启动**。违规与教训见 `EXPERIENCE.md`（2026-10-04 两条 ERR）。
