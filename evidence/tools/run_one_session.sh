@@ -40,14 +40,21 @@ INTERVAL="${ONE_SESSION_INTERVAL:-256}"
 DISK_GB="${ONE_SESSION_DISK_GB:-128}"
 TRAFFIC="${ONE_SESSION_TRAFFIC:-16}"
 CONCURRENCY="${ONE_SESSION_CONCURRENCY:-3}"
-# D5-a（2026-10-04 用户批准方案A）：口径**分层**。门③ 的唯一硬约束是 **interval=256**
-# （驱动 测试/ssd_random_seg_acceptance.py:733 明写"仅 --interval 256 下判合同门③"；驱动内
-# 并无 token 规模校验）。规模只决定"能否达到 99%/95%"的算术余地：interval=256 时尾差最大
-# 255 token ⇒ 99% 需单请求 ≥25500 token（32K 档），95% 需 ≥5100（8K 档）。
-# 故分三档，而不是"凡非 T2 口径一律不得判门③"（旧写法会把"interval=256 但规模小"也一刀切禁掉）：
+# 口径**分层**（2026-10-04 更正：原先这里写"interval=256 时尾差最大 255 token"是**错的**）。
+# 实测（t1-i256-a3，见 FINDING-GATE3-GRANULARITY-20261004.md）：检查点粒度 **不是** interval，
+# 而是 model->GetChunkedPrefillSize()（qwen3_5 默认 2048，qwen3_5.cpp:9098；检查点只在
+# 快照捕获点判定，qwen3_5_persistent.inc:1517）⇒ 把 interval 调小**不会**让 cached 变大：
+#   interval=2048 与 256 两次实测 cached 都是 38912/8192（正好 = floor(N/2048)*2048）。
+# 故门③（C 方案）判"对齐零缺口"：cached 必须是 G 的整数倍且缺口 < G，G 默认 2048。
+# 分层标记仍按 interval 保留：
 #   T2                ：interval=256 且 4 个规模参数全等于正式口径 ⇒ 正式验收，不写标记
 #   PRE-T2-PROBE      ：interval=256 但规模/参数不同 ⇒ 可给门③**早期读数**，**不替代** T2
-#   GATE3-UNAVAILABLE ：interval≠256 ⇒ **不得判门③**（该口径下 0.99 结构性不可达）
+#   GATE3-UNAVAILABLE ：interval≠256 ⇒ **不得判门③**（该口径与合同 §5 口径不可比）
+# A1（2026-10-04 拍板）：S 检查点粒度由分块 prefill 决定，故新增 SSD_CHUNKED_PREFILL 通道，
+# 并用"粒度探针"先实测它能否真的把捕获点变细；探针不通过则回退默认分块、只按 C 判据出结论。
+GRANULARITY="${ONE_SESSION_GRANULARITY:-2048}"
+# 注意：SSD_CHUNKED_PREFILL 未设置时**不得**导出空串 —— ssd_write_acceptance.py 用 int() 解析，
+# 空串会抛 ValueError。只有显式给了非空值才 export。
 IS_T2=1
 [ "$FINAL_TOKENS" = 256000 ] && [ "$DISK_GB" = 128 ] \
   && [ "$TRAFFIC" = 16 ] && [ "$CONCURRENCY" = 3 ] || IS_T2=0
@@ -62,6 +69,44 @@ elif [ "$IS_T2" = 0 ]; then
     > "$LOG_DIR/${TAG}-PRE-T2-PROBE.marker"
 fi
 
+# ---------- 阶段 0（2026-10-04 用户拍板 A1）：检查点粒度探针 ----------
+# 只回答一件事：把 --chunked_prefill_size 压小后，检查点捕获点是否真的变细。
+# 直接证据（不看推断）：探针 server.log 的 `enqueue: tokens=` 里是否出现**非 2048 倍数**的值。
+# 为什么先探针再全跑：粒度 ×8 ⇒ 检查点 ×8，可能引入写压/丢点；若与门④ 同跑会把门④ 数据弄脏。
+# 探针用极小规模（约 1~2 分钟）、独立目录、独立 marker，**不替代** T1/T2 的任何判据。
+if [ "${ONE_SESSION_GRAIN_PROBE:-0}" = 1 ]; then
+  GP_TAG="${TAG}-grain"
+  GP_DIR="$REPO/build-rewrite/ssd-throughput-v4/grain-probe-$TAG"
+  GP_DATA="$GP_DIR/$GP_TAG"
+  echo "[one-session] 阶段0 粒度探针开始 chunked_prefill=${SSD_CHUNKED_PREFILL:-<未设置/默认2048>} interval=$INTERVAL declared_G=$GRANULARITY" | tee -a "$LOG_DIR/one-session.log"
+  "$PY" -B "$ROOT/测试/ssd_random_seg_acceptance.py" \
+    --tag "$GP_TAG" --seed 20261001 --traffic 2 --concurrency 1 \
+    --interval "$INTERVAL" --final-tokens "${ONE_SESSION_GP_FINAL_TOKENS:-8000}" \
+    --disk-gb "${ONE_SESSION_GP_DISK_GB:-8}" \
+    --checkpoint-granularity "$GRANULARITY" \
+    --run-dir "$GP_DIR" \
+    --repo "$REPO" --library "$LIB" --baseline-manifest "$BASELINE" --matrix grain-probe \
+    > "$LOG_DIR/${TAG}-grain-probe.log" 2>&1
+  GP_RC=$?
+  GP_ENQ=$(grep -o 'enqueue: tokens=[0-9]*' "$GP_DATA/server.log" 2>/dev/null | awk -F= '{print $2}' | tr '\n' ' ')
+  NON2048=$(printf '%s\n' $GP_ENQ | awk '{ if ($1 % 2048 != 0) c++ } END { print c+0 }')
+  echo "[one-session] 阶段0 粒度探针 rc=$GP_RC 捕获点=[$GP_ENQ] 其中非2048倍数=$NON2048" | tee -a "$LOG_DIR/one-session.log"
+  {
+    echo "GRAIN-PROBE rc=$GP_RC interval=$INTERVAL chunked_prefill=${SSD_CHUNKED_PREFILL:-<default>} declared_G=$GRANULARITY"
+    echo "capture_tokens=$GP_ENQ"
+    echo "non_2048_capture_points=$NON2048"
+  } > "$LOG_DIR/${TAG}-GRAIN-PROBE.marker"
+  if [ "${NON2048:-0}" -gt 0 ]; then
+    GRANULARITY=256
+    export SSD_CHUNKED_PREFILL=256
+    echo "[one-session] ✅ 粒度已变细 ⇒ 阶段1/2 用 chunked_prefill=256、G=256（此时 ratio 观测量也应同时达标）" | tee -a "$LOG_DIR/one-session.log"
+  else
+    GRANULARITY=2048
+    unset SSD_CHUNKED_PREFILL
+    echo "[one-session] ⚠️ 粒度**未**变细（捕获点仍全为 2048 的倍数）⇒ 阶段1/2 回退默认分块、G=2048，只按 C 判据（对齐零缺口）出结论" | tee -a "$LOG_DIR/one-session.log"
+  fi
+fi
+
 # ---------- 阶段 1：主验收 ----------
 # 参数口径（2026-10-03 用户拍板）：interval 统一 256（与 AB 阶段一致，保证门④⑤可比）；
 # --disk-gb 128（实测投影约 50 GB；128 留 ~2.5 倍余量，避免尾段触发配额淘汰——
@@ -69,6 +114,7 @@ fi
 "$PY" -B "$ROOT/测试/ssd_random_seg_acceptance.py" \
   --tag "$TAG" --seed 20261001 --traffic "$TRAFFIC" --concurrency "$CONCURRENCY" \
   --interval "$INTERVAL" --final-tokens "$FINAL_TOKENS" --disk-gb "$DISK_GB" \
+  --checkpoint-granularity "$GRANULARITY" \
   --run-dir "$RUN_DIR" \
   --repo "$REPO" --library "$LIB" --baseline-manifest "$BASELINE" --matrix one-session \
   > "$LOG_DIR/${TAG}-main.log" 2>&1
@@ -135,4 +181,14 @@ exit "$CMP_RC"
 #   · pin 预算压到 2 MiB ⇒ interval=2048 的正常差量自己就 4 MiB ⇒ 假复现；
 #   · host 压到 256 ⇒ 退化成 host_budget_no_victim 假洞。
 # T1 产物由上面的 NOT-FOR-GATE3 标记 + 日志横幅声明，**不得用于判门③**；T1 可重复跑，不算"唯一一次"。
+#
+# ── A1（2026-10-04 用户拍板）粒度试验用法 ──────────────────────────────────
+#   ONE_SESSION_GRAIN_PROBE=1 SSD_CHUNKED_PREFILL=256 ONE_SESSION_GRANULARITY=256 \
+#   ONE_SESSION_INTERVAL=256 ONE_SESSION_FINAL_TOKENS=40000 ONE_SESSION_DISK_GB=16 \
+#   ONE_SESSION_TRAFFIC=6 ONE_SESSION_CONCURRENCY=3 \
+#   bash evidence/tools/run_one_session.sh <tag> <run-dir> <log-dir>
+#   行为：先跑阶段0（~1~2 分钟极小跑）实测"捕获点能否变细"（证据＝server.log 的 enqueue tokens
+#   是否出现非 2048 倍数的值，写进 <tag>-GRAIN-PROBE.marker）；变细则阶段1/2 用 256，
+#   未变细则自动回退默认分块并把 G 置回 2048（此时只按 C 判据"对齐零缺口"出结论）。
+#   SSD_CHUNKED_PREFILL 最终会传给**所有**起服点（阶段1/2 的 H/H2/M），保证门④ 两侧口径一致。
 # ===========================================================================

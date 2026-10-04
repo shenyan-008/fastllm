@@ -155,3 +155,41 @@
 - 处置：新增 **`evidence/machine-accept-20261001/BASELINE-FROZEN-20261004.json`**（与 live 副本逐字节一致的带日期归档；
   既有 `BASELINE-FROZEN.json` 为冻结的历史归档，不覆盖）。
 - **流程补强**：此后每次重冻后**必须**把 live manifest 归档进 `evidence/`（带日期），否则基线只存在于 gitignore 路径、不进版本库。
+
+---
+
+## 11. 2026-10-04 第二轮：门③ 根因定案 + 用户三项拍板 + C/A1 落地
+
+### 11.1 三项拍板（用户逐项选择）
+1. 门③ 口径：**C + A1 组合**（判据改「对齐零缺口」＋短跑实测粒度能否变细）
+2. 下一步实机跑：**一次跑完完整 T1**（含阶段 2 AB-H/H2/M/compare + 阶段 3 routeb，不再早停）
+3. **批准提交**本轮落盘文件
+4. 执行批准：用户答「**批准，按此执行**」
+
+### 11.2 已验证事实（逐条来源见 FINDING-GATE3-GRANULARITY-20261004.md）
+- 检查点粒度 = **2048**（＝chunked prefill 步长），`--prefix_cache_checkpoint_interval 256` **不产生任何加密**
+- `t1-i256-a3`：`enqueue` 58 条全为 2048 的倍数；`Σ floor(N_i/2048) = 24+15+19 = 58 = expected_checkpoints`；
+  `cached = 38912/8192` 精确等于 `floor(N/2048)*2048`；`candidates = 19/4`
+- 门③ 旧口径（两条重放都 ≥99%）在 T1/T2 **结构性不可达**（A-1 长度由 `draw_len` 抽 3K–12K，需 N ≥ 204700）
+- `EXP:433` / 合同 §79 的 `cached = floor(all/interval)*interval` 系**巧合**（改 interval 后 cached 不变），已按 R8 更正
+- 门④（主#11）与门⑤（主#12）本轮**无数据**：AB-H 在模型加载中被停止（R7b：跑完＝整条 wrapper 结束）
+
+### 11.3 本轮改动清单
+| 文件 | 改动 |
+|---|---|
+| `测试/ssd_random_seg_acceptance.py`（仓外权威源，sha `64d4459c…`） | 门③ → 对齐零缺口；新增 `--checkpoint-granularity`(默认2048)；detail 增 `gap/gap_ok/ratio_ok/candidates`；manifest 增 `checkpoint_granularity/chunked_prefill` |
+| `测试/ssd_write_acceptance.py`（sha `a2663123…`） | 新增 `SSD_CHUNKED_PREFILL` 通道（>0 时追加 `--chunked_prefill_size`） |
+| `evidence/tools/ssd_write_acceptance.py` | 与权威源**逐字节一致**（同步副本） |
+| `evidence/tools/run_one_session.sh` | 新增阶段 0 粒度探针（`ONE_SESSION_GRAIN_PROBE=1`）；透传 `SSD_CHUNKED_PREFILL`/`ONE_SESSION_GRANULARITY`；更正 interval 粒度注释 |
+| `evidence/tools/SNAPSHOT-MANIFEST.txt` | 追加 2 条 DRIVER + 2 条 SNAPSHOT |
+| `evidence/machine-accept-20261001/FINDING-GATE3-GRANULARITY-20261004.md` | 新增（已提交 `fd97a6f2`） |
+
+### 11.4 自测证据
+- `py_compile` 两个 py 文件 rc=0；`bash -n run_one_session.sh` rc=0
+- 判据离线自测（用 a3 真数据）：G=2048 ⇒ B-final/A-1 的 `gap_ok` 均 True；G=256/128 ⇒ 均 False
+  ⇒ **判据不放水**：A1 必须真的把 cached 变成 39936/8960 才能按 99% 过
+- 探针判定式自测：全 2048 倍数 → 0（回退）；含 2304/2560 → 2（变细）
+
+### 11.5 风险与对策（已向用户报备并获批准）
+- 粒度 ×8 ⇒ 检查点 ×8 ⇒ 可能写压/丢点；对策＝**先跑阶段 0 探针**，未变细则自动回退 2048，只按 C 出结论
+- 上一轮早停教训（R7b）：本轮**等 wrapper 整体结束**再释放 GPU

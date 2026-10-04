@@ -292,6 +292,11 @@ MAX_TOKENS = int(os.environ.get('SSD_MAX_TOKENS', '128'))
 # 主机预算（MiB）。压小可逼产品走"预算拒绝"分支，用于极端过载压测（D1 决策取证）。
 # 0 = **不传给产品**（让产品按可用内存自动取额度，2026-10-01 用户裁定）；>0 = 精确使用该值
 HOST_LIMIT_MB = int(os.environ.get('SSD_HOST_LIMIT_MB', '0'))
+# 2026-10-04（A1 试验，用户拍板）：分块 prefill 的切片大小。
+# 检查点粒度 ＝ model->GetChunkedPrefillSize()（src/models/qwen3_5.cpp:9098 默认 2048），
+# 而检查点只在"快照捕获点"判定（qwen3_5_persistent.inc:1517），故要让
+# --prefix_cache_checkpoint_interval 真正生效，必须先把它调小。−1 ＝ 不传（沿用模型默认）。
+CHUNKED_PREFILL = int(os.environ.get('SSD_CHUNKED_PREFILL', '-1'))
 
 
 def environment():
@@ -329,6 +334,9 @@ def server_cmd(cache, storage_version=3):
         '--speculative_draft_model_path', DRAFT, '--image_embedding_cache', '2g',
         '--max_batch', '8', '--model_name', 'Qwen3.8-27B-FP8', '--low_gpu_mem',
         '--host', '0.0.0.0', '--port', str(PORT)]
+    if CHUNKED_PREFILL > 0:
+        # A1 试验：把分块 prefill 切片压小，使检查点捕获点变密（这是门③ 粒度能否真变细的关键）
+        cmd += ['--chunked_prefill_size', str(CHUNKED_PREFILL)]
     if HOST_LIMIT_MB > 0:
         cmd += ['--prefix_cache_host_limit_mb', str(HOST_LIMIT_MB)]
     if storage_version == 4:
