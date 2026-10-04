@@ -10240,7 +10240,7 @@ namespace fastllm {
     //   {1,9216,4} + 循环状态 {1,48,128,128}，按单层 ≈3.14 MiB 计、48 层 ≈151 MiB/次），
     //   而 M 从不做。这正是"读侧/Ensure 侧怎么拦都无效"的原因：代价在**写侧的拍快照**上。
     // 因此：长度不够 ⇒ **连快照都不做**（既不读也不拍），让短请求与 `--prefix_cache false` 同路径。
-    // 与读/写门槛同源：同一个 env `FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS`（默认 16384；=0 关闭）。
+    // 与读/写门槛同源：同一个 env `FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS`（**默认 0 = 门槛关闭**，短请求照常读写；设 >0 才开启）。
     {
         static const int minContextTokens = [] {
             const char *text = std::getenv("FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS");
