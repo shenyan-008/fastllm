@@ -46,6 +46,10 @@ def main():
     ap.add_argument("--rundir", required=True)
     ap.add_argument("--tag", default="",
                     help="本轮驱动的 tag（驱动写 <tag>-main.log；与 run-dir 目录名不保证相同）")
+    ap.add_argument("--granularity", type=int, default=0,
+                    help="检查点粒度 G（token）。0=自动：优先读 driver summary.json 的 verdict，"
+                         "读不到才用本值；本值也<=0 时按实测恢复网格默认 2048"
+                         "（依据 FINDING-GATE3-GRANULARITY-20261004.md）")
     args = ap.parse_args()
 
     server_log = newest(os.path.join(args.rundir, "*", "server.log"))
@@ -150,15 +154,54 @@ def main():
     else:
         rows.append(("② 可持续", "未取得", "无 v4-durable 行或窗口内无数据", os.path.basename(server_log)))
 
-    # ③ 重启命中
-    restore = re.findall(r"restore: cached=(\d+) need_recompute=(\d+) all=(\d+)", read(restart_log))
-    if restore:
-        cached, need, allt = map(int, restore[-1])
-        ratio = cached / allt if allt else 0.0
-        rows.append(("③ 重启命中 ≥99%", "PASS" if ratio >= 0.99 else "FAIL",
-                     f"cached={cached} all={allt} ratio={ratio:.4f}", os.path.basename(restart_log)))
+    # ③ 重启命中（2026-10-04 用户拍板改口径：判"对齐零缺口"，ratio 降为附注）
+    #   通过条件＝cached>0 且 cached % G == 0 且 all-cached < G（G＝检查点粒度）。
+    #   为什么改：粒度由 model->GetChunkedPrefillSize() 决定（实测 2048），
+    #   --prefix_cache_checkpoint_interval 无法加密 ⇒ 只卡 ratio≥0.99 对短请求结构性不可达。
+    #   取数优先级：①driver 的 summary.json verdict（**单一判据来源**，与驱动逐字一致）；
+    #   ②退化：从 server-restart.log 自算（G 用 --granularity，缺省按实测 2048）。
+    #   依据：evidence/machine-accept-20261001/FINDING-GATE3-GRANULARITY-20261004.md
+    v3 = None
+    try:
+        _sums = sorted(glob.glob(os.path.join(args.rundir, "*", "summary.json")),
+                       key=os.path.getmtime)
+        if _sums:
+            v3 = (json.load(open(_sums[-1], encoding="utf-8")).get("verdict") or {}).get(
+                "合同③重启命中≥99%")
+    except Exception:                                               # noqa: BLE001
+        v3 = None
+    if isinstance(v3, dict) and int(getattr(args, "granularity", 0) or 0) <= 0:
+        _d = v3.get("detail") or {}
+        _txt = "；".join(
+            "%s: cached=%s all=%s gap=%s ratio=%s ratio_ok=%s" % (
+                k, x.get("cached"), x.get("all"), x.get("gap"), x.get("ratio"), x.get("ratio_ok"))
+            for k, x in _d.items())
+        rows.append(("③ 重启命中（对齐零缺口，与 driver 同源）",
+                     "PASS" if v3.get("pass") else "FAIL",
+                     "G=%s；%s" % (v3.get("granularity"), _txt or "(detail 空)"),
+                     "summary.json: verdict['合同③重启命中≥99%']"))
     else:
-        rows.append(("③ 重启命中", "未取得", "无 restore 行", os.path.basename(restart_log) or "缺失"))
+        restore = re.findall(r"restore: cached=(\d+) need_recompute=(\d+) all=(\d+)", read(restart_log))
+        if restore:
+            _g = int(getattr(args, "granularity", 0) or 0)
+            if _g <= 0:
+                _g = 2048          # 实测恢复网格（见 FINDING-GATE3-GRANULARITY-20261004.md）
+            _det, _allok = [], True
+            # 判**全部**重放（原实现只取 restore[-1]，会漏判更长的请求）
+            for _i, (_c, _n, _a) in enumerate(restore, 1):
+                _c, _a = int(_c), int(_a)
+                _ratio = _c / _a if _a else 0.0
+                _gap = max(0, _a - _c)
+                _ok = (_c > 0) and (_c % _g == 0) and (_gap < _g)
+                _allok = _allok and _ok
+                _det.append("#%d cached=%d all=%d gap=%d ratio=%.4f ok=%s"
+                            % (_i, _c, _a, _gap, _ratio, _ok))
+            rows.append(("③ 重启命中（对齐零缺口，自算，共 %d 条重放）" % len(restore),
+                         "PASS" if _allok else "FAIL",
+                         "G=%d；%s（ratio≥0.99 仅作附注）" % (_g, "；".join(_det)),
+                         os.path.basename(restart_log)))
+        else:
+            rows.append(("③ 重启命中", "未取得", "无 restore 行", os.path.basename(restart_log) or "缺失"))
 
     # ④ 输出逐字节一致
     cmp_text = read(ab_compare)

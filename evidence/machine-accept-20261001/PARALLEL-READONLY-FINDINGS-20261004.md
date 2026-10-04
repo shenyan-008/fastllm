@@ -118,3 +118,17 @@ rows.append(("③ 重启命中 ≥99%", "PASS" if ratio >= 0.99 else "FAIL", ...
 - `extract_verdict.py` 是否还有**其它**与 driver 不一致的判据项（本次只核了门③）——**未逐项核**。
 - 阶段 2 的 H/H2/M 若改用 `chunked_prefill=256`（改动 #1 之后）是否仍能稳定产出（检查点 ×8 ⇒ 写压风险）——**未实测**。
 - `FASTLLM_PREFIX_CACHE_CAPTURE_TRACE=1` 对跑的**性能/产物**影响——**未实测**（推断：仅多 stderr 打印，量级为每检查点常数行）。
+
+---
+
+## §6 追加（2026-10-04，出自 t1-i256-a4 的 `extract_verdict` 实跑对照）
+
+对同一跑分别用 driver（`summary.json`）与 `extract_verdict.py` 出判据，**除已修的门③ 外，还有两处不一致**：
+
+| 门 | driver | `extract_verdict.py` | 差异性质 |
+|---|---|---|---|
+| ② 可持续 | **true**：`mu_median=1187.315 ms`、`λ=2888.523 ms`、`μ≤λ/1.2 ⇒ 1187≤2407` | **FAIL**：`μ p50=2577.6 ms`、`λ=0.764 s/点`、`限=636.5 ms` | **连取数口径都不同**：driver 取全量 `v4-durable` 行；extract_verdict 取 **lane B 窗口内**的 `v4-durable`。⇒ μ 与 λ 都不是同一个量 |
+| ⑦ SELFCHECK | **true**：`present && unrestorable==0 && manifest_missing==0` | **未取得**：末条 `checkpoints=0 checked=0 restorable=0`（**空检查**）⇒ 判"不构成有效覆盖" | 两者对"空检查算不算通过"口径不同。按 `EXPERIENCE.md:421`（"必须同时校验内容非空/覆盖数>0"）与 `EXPERIENCE.md:408`（T2 首次启动必然空检查，真实那行在 `server-restart.log`）⇒ **extract_verdict 的严格读法更对，driver 的门⑦ 有空盖章风险**；但须先确认它取的是哪一份日志的末条 |
+
+**⇒ 待拍板/待修（未改，等指令）**：①门② 统一取数窗口与 μ/λ 定义；②门⑦ 明确"空检查不得判 PASS"并固定"取 server.log + server-restart.log 的末条"。
+**教训**：同一份日志存在**多个判据消费方**（driver / extract_verdict / 包装器横幅）时，必须逐个对齐；本次只对齐了门③。

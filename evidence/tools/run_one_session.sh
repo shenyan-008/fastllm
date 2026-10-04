@@ -90,20 +90,51 @@ if [ "${ONE_SESSION_GRAIN_PROBE:-0}" = 1 ]; then
   GP_RC=$?
   GP_ENQ=$(grep -o 'enqueue: tokens=[0-9]*' "$GP_DATA/server.log" 2>/dev/null | awk -F= '{print $2}' | tr '\n' ' ')
   NON2048=$(printf '%s\n' $GP_ENQ | awk '{ if ($1 % 2048 != 0) c++ } END { print c+0 }')
-  echo "[one-session] 阶段0 粒度探针 rc=$GP_RC 捕获点=[$GP_ENQ] 其中非2048倍数=$NON2048" | tee -a "$LOG_DIR/one-session.log"
+  # ★ 判"粒度是否真的变细"必须看**实测恢复网格**，不能看捕获点里有没有异常值。
+  #   2026-10-04 t1-i256-a4 实测教训：捕获点里出现了 256/4352（非 2048 倍数），
+  #   但重启恢复的 cached 仍是 2048 网格（38912/8192）⇒ 旧判据误判"已变细"、G 被取成 256，
+  #   导致该跑门③ 假 false。现改为：对探针重启重放的 cached_tokens 取 gcd —— 它直接
+  #   反映恢复网格的步长（38912 与 8192 的 gcd = 2048；若真细到 256 则 gcd 会 <2048）。
+  GP_CACHED=$("$PY" - "$GP_DATA" <<'PY' 2>/dev/null
+import glob, json, sys
+out = []
+for f in sorted(glob.glob(sys.argv[1] + "/hit-*.json")):
+    try:
+        out.append(str(int(json.load(open(f)).get("cached_tokens") or 0)))
+    except Exception:
+        pass
+print(" ".join(out))
+PY
+)
+  GP_GRID=$("$PY" - "$GP_DATA" <<'PY' 2>/dev/null
+import glob, json, math, sys
+g = 0
+for f in sorted(glob.glob(sys.argv[1] + "/hit-*.json")):
+    try:
+        c = int(json.load(open(f)).get("cached_tokens") or 0)
+    except Exception:
+        c = 0
+    if c > 0:
+        g = math.gcd(g, c)
+print(g)
+PY
+)
+  echo "[one-session] 阶段0 粒度探针 rc=$GP_RC 捕获点=[$GP_ENQ] 非2048倍数=$NON2048 重启cached=[${GP_CACHED:-无}] 实测恢复网格G=${GP_GRID:-0}" | tee -a "$LOG_DIR/one-session.log"
   {
     echo "GRAIN-PROBE rc=$GP_RC interval=$INTERVAL chunked_prefill=${SSD_CHUNKED_PREFILL:-<default>} declared_G=$GRANULARITY"
     echo "capture_tokens=$GP_ENQ"
     echo "non_2048_capture_points=$NON2048"
+    echo "probe_restart_cached=$GP_CACHED"
+    echo "measured_restore_grid_gcd=$GP_GRID"
   } > "$LOG_DIR/${TAG}-GRAIN-PROBE.marker"
-  if [ "${NON2048:-0}" -gt 0 ]; then
-    GRANULARITY=256
-    export SSD_CHUNKED_PREFILL=256
-    echo "[one-session] ✅ 粒度已变细 ⇒ 阶段1/2 用 chunked_prefill=256、G=256（此时 ratio 观测量也应同时达标）" | tee -a "$LOG_DIR/one-session.log"
+  if [ "${GP_GRID:-0}" -ge 128 ] && [ "${GP_GRID:-0}" -lt 2048 ]; then
+    GRANULARITY="$GP_GRID"
+    export SSD_CHUNKED_PREFILL="${SSD_CHUNKED_PREFILL:-256}"
+    echo "[one-session] ✅ 实测恢复网格 G=$GP_GRID (<2048) ⇒ 粒度确实变细 ⇒ 阶段1 用 G=$GP_GRID（chunked_prefill=${SSD_CHUNKED_PREFILL}）" | tee -a "$LOG_DIR/one-session.log"
   else
     GRANULARITY=2048
     unset SSD_CHUNKED_PREFILL
-    echo "[one-session] ⚠️ 粒度**未**变细（捕获点仍全为 2048 的倍数）⇒ 阶段1/2 回退默认分块、G=2048，只按 C 判据（对齐零缺口）出结论" | tee -a "$LOG_DIR/one-session.log"
+    echo "[one-session] ⚠️ 实测恢复网格 G=${GP_GRID:-0}（不 <2048）⇒ 粒度**未**变细 ⇒ 阶段1 回退默认分块、G=2048，只按 C 判据（对齐零缺口）出结论" | tee -a "$LOG_DIR/one-session.log"
   fi
 fi
 
