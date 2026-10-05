@@ -4920,6 +4920,23 @@ namespace fastllm {
             return pages * fastllm::GetPageLen();
         }
 
+        // 【一本账·本地账记全 2026-10-05，用户批准】**记账门**必须与**预填块大小**解耦。
+        //
+        // 背景（读码 + 实测）：`GetChunkedPrefillSize()`（本文件 10601-10611）把预填块钳成
+        //   `max(pageLen, min(base, interval))`。此前为了"让每个页对齐点都能记账"，我把
+        //   `FASTLLM_PREFIX_CACHE_SNAPSHOT_INTERVAL_PAGES` 从 16 改成 1 —— 结果**连带把预填块
+        //   从 2048 压成 128**（一次 16012 token 的预填：8 块 → 125 块），而每一块都真的拷贝了
+        //   一份 ≈151 MiB 的线性注意力状态快照 ⇒ 实测净亏 3.6 倍（Turn1 19.77 s / Turn2 14.57 s）。
+        //   该改动已回退。
+        //
+        // ⇒ 正确做法：**块大小继续由 `SNAPSHOT_INTERVAL_PAGES`（16 页 = 2048）决定**；
+        //   **记账门单独放宽到"页对齐即可"**；再配合长预填尾块"在最后一个页边界切一刀"
+        //   （本文件 24578 一带），使**恰好一次 forward 结束在页对齐长度**上
+        //   ⇒ 那一点能记账，且**只多一次 forward**（不是 125 块）。
+        static int Qwen35LinearPrefixSnapshotGateTokens() {
+            return fastllm::GetPageLen();
+        }
+
         static int Qwen35LinearPrefixSnapshotMaxPerRequest() {
             return std::max(1, Qwen35EnvInt("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_PER_REQUEST", 4));
         }
@@ -10278,7 +10295,12 @@ namespace fastllm {
         if (currentLen <= lastSnapshotLen) {
             return false;
         }
-        int interval = Qwen35LinearPrefixSnapshotIntervalTokens();
+        // 【一本账·本地账记全 2026-10-05，用户批准】记账门改用**独立**的门限函数
+        // （`Qwen35LinearPrefixSnapshotGateTokens()` = 一页），**不再复用 interval**。
+        // 原因见该函数定义处的完整说明：复用 interval 会经 `GetChunkedPrefillSize()`
+        // 把预填块一起压小（实测净亏 3.6 倍）。此处只放宽**记账**，不动**块大小**。
+        // 保留 `snapshotCount > 0` 的形式不变，只是把门限从 interval 换成 gate。
+        int interval = Qwen35LinearPrefixSnapshotGateTokens();
         if (snapshotCount > 0 && currentLen % interval != 0) {
             return false;
         }
@@ -24577,6 +24599,30 @@ namespace fastllm {
                         for (int st = 0; st < len; ) {
                             int curLen = std::min(
                                 longPrefillChunkSize, len - st);
+                            // 【一本账·本地账记全 2026-10-05，用户批准】把**最后一块**在
+                            // **最后一个页边界**处切开，使"恰好一次 forward 结束在页对齐长度"上。
+                            //
+                            // 为什么必须这样（读码 + 实测）：
+                            //   本地账（页池 trie ∩ 线性状态快照）只在 `cachedTokens % pageLen == 0`
+                            //   时记（本文件 24753 一带），而快照里的线性状态**必须对应一次真的
+                            //   结束在那个长度的 forward**。chunk=2048 时最后一块的结束长度是 `len`，
+                            //   通常不是页对齐 ⇒ 那个点**永远记不上账** ⇒ 下一轮只能命中
+                            //   "≤len 的最大 2048 整数倍"。
+                            //   实测证据（evidence/machine-accept-20261001/t1-i256-a4/output-ab-H2.log）：
+                            //     prompt 4102→cached 4096（无损失）、6385→6144（−128）、
+                            //     16379→14336（−1920）、**60587→49152（−11392）**。
+                            // 反面教训：曾用"把 interval 压到 1 页"实现同一目的，结果连带把 chunk
+                            //   也压成 128（8 块→125 块）+ 每块各拷 ~151MiB 快照 ⇒ 实测净亏 3.6 倍。已回退。
+                            // 本改法**只多切一次**（尾块拆成 页对齐段 + <pageLen 的残段），
+                            //   `longPrefillChunkSize` 仍是 2048。
+                            if (st + curLen == len) {
+                                const int pageLen = (int)fastllm::GetPageLen();
+                                const int end = st + curLen;
+                                if (pageLen > 0 && end % pageLen != 0) {
+                                    const int boundary = end / pageLen * pageLen;
+                                    if (boundary > st) curLen = boundary - st;
+                                }
+                            }
                             bool isLastChunk = st + curLen == len;
                             auto chunkStartTime = std::chrono::system_clock::now();
                             Data curInput, curPositionIds;
