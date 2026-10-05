@@ -2,6 +2,8 @@
 #include "json11.hpp"
 #include "utils/streaming_load_budget.h"
 #include "utils/load_stage_timing.h"
+#include "utils/weight_merge_index.h"
+#include "utils/weight_load_group_nodes.h"
 
 namespace fastllm {
 // 计时器的单一全局实例（见头文件注释）。
@@ -1219,6 +1221,8 @@ namespace fastllm {
                     }
 
                     if (dstType == DataType::NVFP4_BLOCK_16_E4M3) {
+                        fastllm::ScopedLoadTimer _compactRead(
+                            fastllm::GetLoadStageTiming().compactReadUs);
                         const size_t weightBytes = GetNVFP4WeightBytes(n, m);
                         const size_t scaleBytesCount =
                             GetNVFP4ScaleBytes(n, m, blockN, blockM);
@@ -1235,7 +1239,9 @@ namespace fastllm {
 #else
                         fseek(fw, this->data_offsets[0], 0);
 #endif
-                        size_t ret = fread(buffer, 1, weightBytes, fw);
+                        size_t ret;
+                        { fastllm::ScopedLoadTimer _io(fastllm::GetLoadStageTiming().fileIoUs);
+                          ret = fread(buffer, 1, weightBytes, fw); }
                         fclose(fw);
                         AssertInFastLLM(ret == weightBytes,
                                         "CreateBufferWithScale error: read compact E4M3 NVFP4 weight failed.");
@@ -1245,8 +1251,9 @@ namespace fastllm {
 #else
                         fseek(fs, scale.data_offsets[0], 0);
 #endif
-                        ret = fread(buffer + weightBytes, 1,
-                                    scaleBytesCount, fs);
+                        { fastllm::ScopedLoadTimer _io(fastllm::GetLoadStageTiming().fileIoUs);
+                          ret = fread(buffer + weightBytes, 1,
+                                      scaleBytesCount, fs); }
                         fclose(fs);
                         AssertInFastLLM(ret == scaleBytesCount,
                                         "CreateBufferWithScale error: read compact E4M3 NVFP4 scale failed.");
@@ -4972,15 +4979,28 @@ namespace fastllm {
                          });
 
         // 4.2 读取
+        // Qwen4 finishes constructing its merge rules before this point. Borrow
+        // their input names and preserve rule order instead of scanning every
+        // expert's rule for every tensor while holding the loader lock.
+        const bool useWeightMergeIndex = model->model_struct == "qwen4_exp";
+        const WeightMergeIndex weightMergeIndex = useWeightMergeIndex
+            ? BuildWeightMergeIndex(model->weightMergeRules) : WeightMergeIndex{};
+        const bool stableWeightNodes = useWeightMergeIndex &&
+            model->ShouldLoadWeightSeriallyBeforeOthers("", {});
+        std::set<std::string> consumedWeightNodes;
         std::vector <std::thread*> threads;
         int threadNum = std::min(16, std::max(4, (int)GetAlivePool()->threads.size()));
         std::mutex locker;
+        auto timedLoaderLock = [&]() {
+            fastllm::ScopedLoadTimer _lockerWait(fastllm::GetLoadStageTiming().lockerWaitUs);
+            locker.lock();
+        };
         int cnt = 0;
         int loadProgressTotal = std::max(1, (int)tensorMap.size());
         uint64_t completedLoadBytes = 0;
         uint64_t totalLoadBytes = 0;
         auto printLoadingProgress = [&](uint64_t tensorBytes) {
-            locker.lock();
+            timedLoaderLock();
             int current = ++cnt;
             completedLoadBytes += tensorBytes;
             uint64_t currentBytes = completedLoadBytes;
@@ -5072,6 +5092,8 @@ namespace fastllm {
         std::set<std::string> chunkedConsumed;
         std::mutex chunkedMutex;
         auto loadSafeTensorRange = [&](int st, int end) {
+                    fastllm::ScopedLoadTimer _workerWall(
+                        fastllm::GetLoadStageTiming().workerWallUs);
                     for (int i = st; i < end; i++) {
                         auto &tensorName = (*activeTensors)[i];
                         auto &tensor = safeTensors.itmeDict[tensorName];
@@ -5111,7 +5133,10 @@ namespace fastllm {
                                     pairTensor.bytes > pairOffset ? pairTensor.bytes - pairOffset : 0);
                                 AssertInFastLLM(bytesB > 0,
                                     "Chunked weight pair has fewer expert bytes than its mate.");
-                                auto lease = loadBudget.Acquire(bytesA + bytesB);
+                                StreamingLoadBudget::Lease lease;
+                                { fastllm::ScopedLoadTimer _budgetWait(
+                                      fastllm::GetLoadStageTiming().budgetWaitUs);
+                                  lease = loadBudget.Acquire(bytesA + bytesB); }
                                 std::vector<uint8_t> bufferA(bytesA), bufferB(bytesB);
                                 std::string readError;
                                 AssertInFastLLM(tensor.ReadRawRange(
@@ -5160,6 +5185,8 @@ namespace fastllm {
                             std::string weightName = it.first;
                             auto dataType = it.second;
                             int ggmlType = -1;
+                            fastllm::ScopedLoadTimer _dtypeParse(
+                                fastllm::GetLoadStageTiming().dtypeParseUs);
 
                             bool isMoeLinear = model->moeLinears.find(weightName) != model->moeLinears.end();
                             // With no explicit --moe_dtype, AWQ experts inherit the global
@@ -5252,6 +5279,7 @@ namespace fastllm {
                                 }
                             }
 
+                            _dtypeParse.Stop();
                             WeightType diskLazyWeightType = GetDiskLazyWeightType(
                                 model, weightName, tensor.bytes);
                             bool diskLazyWeight = diskLazyWeightType != WeightType::NONE;
@@ -5302,6 +5330,8 @@ namespace fastllm {
                                 // Disk metadata has no payload allocation and
                                 // must not consume a full tensor's read budget.
                                 if (!tensorLease) {
+                                    fastllm::ScopedLoadTimer _budgetWait(
+                                        fastllm::GetLoadStageTiming().budgetWaitUs);
                                     tensorLease = loadBudget.Acquire(
                                         std::max<uint64_t>(tensor.bytes, 1));
                                 }
@@ -5446,7 +5476,7 @@ namespace fastllm {
                             }
                             tensor.ClearBuffer();
 
-                            locker.lock();
+                            timedLoaderLock();
                             allFinishNames.insert(weightName);
                             model->OnWeightLoaded(weightName, allFinishNames);
                             if (model->IsWeightConsumedAfterLoad(weightName)) {
@@ -5455,7 +5485,14 @@ namespace fastllm {
                             }
                             // 检查是否需要合并权重
                             bool needMerge = false;
-                            for (auto &rule : model->weightMergeRules) {
+                            fastllm::ScopedLoadTimer _mergeProcess(
+                                fastllm::GetLoadStageTiming().mergeProcessUs);
+                            const auto &matchingMergeRules =
+                                FindWeightMergeRules(weightMergeIndex, weightName);
+                            for (size_t scanId = 0; scanId < (useWeightMergeIndex
+                                    ? matchingMergeRules.size() : model->weightMergeRules.size()); ++scanId) {
+                                auto &rule = model->weightMergeRules[useWeightMergeIndex
+                                    ? matchingMergeRules[scanId] : scanId];
                                 if (rule.allInputs.find(weightName) == rule.allInputs.end()) {
                                     continue;
                                 }
@@ -5573,7 +5610,7 @@ namespace fastllm {
 #ifdef USE_TFACC
                                             try {
                                                 if (model->ShouldRegisterSpecialWeightForDeviceType(mergeName, "tfacc")) {
-                                                    locker.lock();
+                                                    timedLoaderLock();
                                                     mergeData.weightSum.resize(1);
                                                     RegisterFastllmData(&mergeData, it.type);
                                                     locker.unlock();
@@ -5594,23 +5631,32 @@ namespace fastllm {
                                         }
                                     }
 
-                                    locker.lock();
+                                    timedLoaderLock();
                                     allFinishNames.insert(mergedWeightName);
                                     model->OnWeightLoaded(mergedWeightName, allFinishNames);
+                                    if (stableWeightNodes) {
+                                        // Release payloads at the original point, but keep
+                                        // map nodes while other workers may read the map.
+                                        ReleaseMergedInputs(model->weight.weight, it.inputs,
+                                                            consumedWeightNodes);
+                                    }
                                     locker.unlock();
-                                    for (auto input : it.inputs) {
-                                        model->weight.weight.erase(input);
+                                    if (!stableWeightNodes) {
+                                        for (auto input : it.inputs) {
+                                            model->weight.weight.erase(input);
+                                        }
                                     }
                                 }
-                                locker.lock();
+                                timedLoaderLock();
                             }
+                            _mergeProcess.Stop();
                             locker.unlock();
 #ifdef USE_TFACC
                             try {
                                 if (!needMerge && model->ShouldRegisterSpecialWeightForDeviceType(weightName, "tfacc")) {
                                     auto weightIt = model->weight.weight.find(weightName);
                                     if (weightIt != model->weight.weight.end()) {
-                                        locker.lock();
+                                        timedLoaderLock();
                                         weightIt->second.weightSum.resize(1);
                                         RegisterFastllmData(&weightIt->second, model->specialWeights[weightName]);
                                         locker.unlock();
@@ -5643,6 +5689,9 @@ namespace fastllm {
                     }
         };
 
+        {
+        fastllm::ScopedLoadTimer _serialGroups(
+            fastllm::GetLoadStageTiming().serialGroupsUs);
         activeTensors = &serialTensors;
         int serialStart = 0;
         while (serialStart < (int)serialTensors.size()) {
@@ -5659,6 +5708,10 @@ namespace fastllm {
                 for (auto &mapped : tensorMap[serialTensors[i]]) {
                     groupWeightNames.insert(mapped.first);
                 }
+            }
+            if (stableWeightNodes) {
+                PrepareMergeOutputNodes(model->weight.weight, model->weightMergeRules,
+                                        weightMergeIndex, groupWeightNames);
             }
             model->OnWeightLoadGroupStarted(groupWeightNames);
             int groupThreadNum = std::min(threadNum, std::max(1, serialEnd - serialStart));
@@ -5677,17 +5730,39 @@ namespace fastllm {
                     delete groupThreads[i];
                 }
             }
+            if (stableWeightNodes) {
+                EraseConsumedWeightNodes(model->weight.weight, consumedWeightNodes);
+            }
             model->OnWeightLoadGroupFinished();
             serialStart = serialEnd;
         }
+        }
         activeTensors = &tensors;
 
+        if (stableWeightNodes) {
+            std::set<std::string> parallelWeightNames;
+            for (const auto &tensorName : tensors) {
+                for (const auto &mapped : tensorMap[tensorName]) {
+                    parallelWeightNames.insert(mapped.first);
+                }
+            }
+            PrepareMergeOutputNodes(model->weight.weight, model->weightMergeRules,
+                                    weightMergeIndex, parallelWeightNames);
+        }
+
+        {
+        fastllm::ScopedLoadTimer _parallelParts(
+            fastllm::GetLoadStageTiming().parallelPartsUs);
         for (int i = 0; i < threadNum; i++) {
             threads.push_back(new std::thread(loadSafeTensorRange, parts[i].first, parts[i].second));
         }
         for (int i = 0; i < threads.size(); i++) {
             threads[i]->join();
             delete threads[i];
+        }
+        }
+        if (stableWeightNodes) {
+            EraseConsumedWeightNodes(model->weight.weight, consumedWeightNodes);
         }
         model->OnWeightLoadGroupFinished();
         fastllm::MarkLoadStage(fastllm::GetLoadStageTiming().tLoadMs);

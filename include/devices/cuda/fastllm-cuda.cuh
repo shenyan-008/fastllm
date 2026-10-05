@@ -287,6 +287,14 @@ void *FastllmCudaMallocModelWeight(size_t size, const std::string &name);
 void FastllmCudaMemPoolStats();
 void * FastllmCudaDirectMalloc(size_t size);
 void FastllmCudaDirectFree(void *ret);
+// 权重源分片竞技场：compact NVFP4 专家分片数量极大（每层每 rank 1024 个），逐个
+// cudaMalloc/cudaFree 在接近满载的卡上要 90~240us/次，累计可超过 90s。这里按
+// (device, layer) 用固定大小块链 + 用户态 bump 切片，把分配/释放次数从约 25 万降到几千。
+// 用法：分片分配前 SetCudaWeightArenaLayer(layer)，整层重排完成后 ReleaseCudaWeightArena(layer)。
+void SetCudaWeightArenaLayer(int layer);
+void *TryAllocateFromCudaWeightArena(size_t bytes);
+bool FreeCudaWeightArenaPointer(void *pointer);
+void ReleaseCudaWeightArena(int layer);
 void FastllmCudaMemset0(void *ret, size_t size);
 
 // Borrow a per-device temporary CUDA buffer for short-lived intermediate data.

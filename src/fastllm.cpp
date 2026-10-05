@@ -5,6 +5,7 @@
 #include "utils.h"
 
 #include "fastllm.h"
+#include "utils/load_stage_timing.h"
 #ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda-native-prefill.h"
 #endif
@@ -112,8 +113,19 @@ namespace fastllm {
 
 #ifdef USE_CUDA
         static void *CudaMallocForData(const Data &data, uint64_t bytes) {
+            fastllm::LoadStageTiming &allocTiming = fastllm::GetLoadStageTiming();
+            allocTiming.allocForDataCalls.fetch_add(1, std::memory_order_relaxed);
+            fastllm::ScopedLoadTimer _allocTimer(allocTiming.allocForDataUs);
             if (data.isModelWeight && !data.directMemory) {
                 return FastllmCudaMallocModelWeight(bytes, data.name);
+            }
+            if (data.directMemory) {
+                // 与下面走 FastllmCudaDirectMalloc 的分支条件严格一致：compact NVFP4
+                // 专家分片由 split 显式置 directMemory=true，数量极大；优先走按层竞技场
+                // （用户态切片），避免每专家一次 cudaMalloc 在满载卡上约 240us 的代价。
+                if (void *arenaSlice = TryAllocateFromCudaWeightArena(bytes)) {
+                    return arenaSlice;
+                }
             }
             return data.directMemory ? FastllmCudaDirectMalloc(bytes) : FastllmCudaMalloc(bytes);
         }

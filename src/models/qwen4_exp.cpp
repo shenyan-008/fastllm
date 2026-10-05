@@ -1790,6 +1790,16 @@ namespace fastllm {
     void Qwen4ExpModel::OnWeightLoadGroupStarted(
             const std::set<std::string> &names) {
         if (!streamingTpLoad || names.empty()) return;
+        // The packed MTP worker runs alongside the other group loaders. Make
+        // its expert nodes before workers start so it only changes existing
+        // Data objects, never the shared unordered_map's structure.
+        if (names.count(kMtpPackedGateName) || names.count(kMtpPackedDownName)) {
+            for (int expert = 0; expert < num_experts; ++expert) {
+                const std::string prefix = kMtpExpertPrefix + std::to_string(expert) + ".";
+                weight.weight.try_emplace(prefix + "gateup_proj.weight");
+                weight.weight.try_emplace(prefix + "down_proj.weight");
+            }
+        }
         streamingTpNames = names;
         streamingTpGroup = GetWeightLoadPriority(*names.begin(), {});
     }
@@ -1925,8 +1935,8 @@ namespace fastllm {
             const std::string prefix = kMtpExpertPrefix + std::to_string(expert) + ".";
             const std::string gateName = prefix + "gateup_proj.weight";
             const std::string downName = prefix + "down_proj.weight";
-            Data &gateWeight = weight.weight[gateName];
-            Data &downWeight = weight.weight[downName];
+            Data &gateWeight = weight.weight.at(gateName);
+            Data &downWeight = weight.weight.at(downName);
             // Copy the frontier into owned storage.  The pending chunk is
             // released immediately after this pair is uploaded; a default
             // Data assignment would shallow-copy cpuData and double-free it
@@ -1949,7 +1959,7 @@ namespace fastllm {
             fastllm::GetLoadStageTiming().uploadCalls.fetch_add(1, std::memory_order_relaxed);
             PrepareThreadTpWeights(names, pipelineStage1 ? pipelineStage1.get() : nullptr);
         }
-        for (const auto &expertName : names) weight.weight[expertName].FreeSpace();
+        for (const auto &expertName : names) weight.weight.at(expertName).FreeSpace();
         pendingMtpGateChunk.clear();
         pendingMtpDownChunk.clear();
         pendingMtpGateStart = pendingMtpDownStart = -1;
@@ -2280,7 +2290,17 @@ namespace fastllm {
                 bool splitOk = false;
                 {
                     fastllm::ScopedLoadTimer _split(fastllm::GetLoadStageTiming().uploadSplitUs);
+                    // compact NVFP4 专家分片每层每 rank 有 1024 个，逐个 cudaMalloc 在
+                    // 接近满载时约 240us/次；这里挂到按层的显存竞技场上做用户态切片，
+                    // 整层重排完成后由 ReleaseCudaWeightArena 一次性释放。
+                    const bool useWeightArena = compact && expertWeight;
+                    if (useWeightArena) {
+                        SetCudaWeightArenaLayer(mtpExpert ? block_cnt : expertLayer);
+                    }
                     splitOk = SplitMultiCudaWeight(source, bias, devices, scheme, axis, true, compact);
+                    if (useWeightArena) {
+                        SetCudaWeightArenaLayer(-1);
+                    }
                 }
                 AssertInFastLLM(splitOk,
                                 "Qwen4 TP failed to split " + name);
@@ -2336,6 +2356,8 @@ namespace fastllm {
                         AssertInFastLLM(repackOk,
                                         "Qwen4 TP could not prepare compact NVFP4 layer " + std::to_string(layer));
                     }
+                    // 该层所有 rank 的重排都完成了：竞技场里的源分片已无用，整块释放。
+                    ReleaseCudaWeightArena(layer);
                 }
             }
         }

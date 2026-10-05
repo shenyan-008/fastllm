@@ -28,6 +28,7 @@
 
 #include "fastllm-cuda.cuh"
 #include "fastllm-multicuda.cuh"
+#include "utils/load_stage_timing.h"
 #include "devices/multicuda/ncclsubmitrendezvous.h"
 #include "devices/multicuda/tp2prefill.h"
 #include "devices/cuda/fastllm-cuda-fp8.h"
@@ -1036,6 +1037,14 @@ DivisionScheme BuildMultiCudaColumnSplitScheme(fastllm::Data &weight, std::vecto
 bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias, 
                     std::vector <int> &multiCudaCurrentDevices, DivisionScheme &divisionScheme, int splitAxis,
                     bool explicitDeviceRatios, bool directLocalMemory) {
+    auto &loadTiming = fastllm::GetLoadStageTiming();
+    const bool loadTimingEnabled = fastllm::LoadStageTimingEnabled();
+    auto recordSplitCopy = [&](size_t bytes) {
+        if (loadTimingEnabled) {
+            loadTiming.splitSegments.fetch_add(1, std::memory_order_relaxed);
+            loadTiming.splitBytes.fetch_add(bytes, std::memory_order_relaxed);
+        }
+    };
     int deviceNum = multiCudaCurrentDevices.size();
     int rootDevice = deviceNum > 0 ? multiCudaCurrentDevices[0] : 0;
     BalanceDivisionSchemeByLayer(weight, multiCudaCurrentDevices, divisionScheme, explicitDeviceRatios);
@@ -1060,9 +1069,16 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
     if (hasRequestedLocalTensors()) {
         return true;
     }
+    if (loadTimingEnabled) {
+        loadTiming.splitCalls.fetch_add(1, std::memory_order_relaxed);
+    }
     fastllm::AssertInFastLLM(weight.dataType != fastllm::DataType::DATA_GGUF_FORMAT || weight.ggmlType >= 0,
                              "GGUF weight \"" + weight.name + "\" is missing ggmlType before multicuda split.\n");
     bool useCpuWeightSource = weight.cpuData != nullptr;
+    if (loadTimingEnabled) {
+        (useCpuWeightSource ? loadTiming.splitCpuSourceCalls : loadTiming.splitCudaSourceCalls)
+            .fetch_add(1, std::memory_order_relaxed);
+    }
     if (!useCpuWeightSource &&
         (weight.dataDevice != fastllm::DataDevice::CUDA || weight.cudaData == nullptr ||
          weight.dataDeviceIds.size() == 0 || weight.dataDeviceIds[0] != rootDevice)) {
@@ -1084,6 +1100,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
         }
     }
 
+    fastllm::ScopedLoadTimer _splitPeer(loadTiming.splitPeerUs);
     for (int i = 0; i < deviceNum; i++) {
         if (specialDeviceIds.find(multiCudaCurrentDevices[i]) == specialDeviceIds.end()) {
             cudaSetDevice(multiCudaCurrentDevices[i]);
@@ -1106,6 +1123,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
         }
     }
     cudaSetDevice(rootDevice);
+    _splitPeer.Stop();
 
     if (weight.multiDeviceData) {
         return true;
@@ -1158,6 +1176,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
         float *deviceBiasData;
         cudaError_t state = cudaSuccess;
         if (splitAxis == 0) {
+            fastllm::ScopedLoadTimer _splitAlloc(loadTiming.splitAllocUs);
             weight.multiDeviceDatas[deviceId] = CreateMultiCudaLocalTensor(weight, {len, m});
             if (directLocalMemory) {
                 weight.multiDeviceDatas[deviceId]->directMemory = true;
@@ -1172,6 +1191,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
             if (hasBias) {
                 bias.multiDeviceDatas[deviceId]->Allocate();
             }
+            _splitAlloc.Stop();
 
             deviceWeightData = mallocType == 0 ? weight.multiDeviceDatas[deviceId]->cpuData : weight.multiDeviceDatas[deviceId]->cudaData;
             deviceBiasData = hasBias ? (float*)(mallocType == 0 ? bias.multiDeviceDatas[deviceId]->cpuData : bias.multiDeviceDatas[deviceId]->cudaData) : nullptr;
@@ -1193,6 +1213,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     size_t srcRow = it.first < mid
                         ? static_cast<size_t>(it.first) * 2
                         : static_cast<size_t>(it.first - mid) * 2 + 1;
+                    recordSplitCopy(rowBytes * static_cast<size_t>(copyLen));
                     state = FastllmCudaMemcpy2D(
                         (uint8_t*)deviceWeightData + (size_t)curLen * rowBytes,
                         rowBytes,
@@ -1222,6 +1243,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                 }
                 for (auto &it : div) {
                     int copyLen = it.second - it.first;
+                    recordSplitCopy(static_cast<size_t>(copyLen) * rowBytes);
                     state = cudaMemcpy((uint8_t*)deviceWeightData + (size_t)curLen * rowBytes,
                                        (uint8_t*)sourceWeightData + (size_t)it.first * rowBytes,
                                        (size_t)copyLen * rowBytes,
@@ -1245,6 +1267,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                 }
                 for (auto &it : div) {
                     int copyLen = it.second - it.first;
+                    recordSplitCopy(static_cast<size_t>(copyLen) * rowBytes);
                     state = cudaMemcpy((uint8_t*)deviceWeightData + (size_t)curLen * rowBytes,
                                        (uint8_t*)sourceWeightData + (size_t)it.first * rowBytes,
                                        (size_t)copyLen * rowBytes,
@@ -1268,6 +1291,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                 }
                 for (auto &it : div) {
                     int copyLen = it.second - it.first;
+                    recordSplitCopy(static_cast<size_t>(copyLen) * rowBytes);
                     state = cudaMemcpy((uint8_t*)deviceWeightData + (size_t)curLen * rowBytes,
                                        (uint8_t*)sourceWeightData + (size_t)it.first * rowBytes,
                                        (size_t)copyLen * rowBytes,
@@ -1287,6 +1311,11 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
             } else if ((weight.dataType == fastllm::DataType::NVFP4 &&
                         weight.scales.empty() && weight.blockK > 0 && weight.blockM > 0) ||
                        weight.dataType == fastllm::DataType::NVFP4_BLOCK_16_E4M3) {
+                const bool compactE4M3 = weight.dataType == fastllm::DataType::NVFP4_BLOCK_16_E4M3;
+                if (loadTimingEnabled && compactE4M3) {
+                    loadTiming.splitCompactRowCalls.fetch_add(1, std::memory_order_relaxed);
+                }
+                fastllm::ScopedLoadTimer _compactRowCopy(loadTiming.splitCompactRowCopyUs, compactE4M3);
                 size_t rowBytes = fastllm::GetNVFP4WeightBytes(1, m);
                 size_t srcWeightBytes = fastllm::GetNVFP4WeightBytes(k, m);
                 size_t dstWeightBytes = fastllm::GetNVFP4WeightBytes(len, m);
@@ -1298,6 +1327,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     int copyLen = it.second - it.first;
                     fastllm::AssertInFastLLM(it.first % weight.blockK == 0 && copyLen % weight.blockK == 0,
                                              "NVFP4 tensor parallel row split should align to blockK.\n");
+                    recordSplitCopy(static_cast<size_t>(copyLen) * rowBytes);
                     state = cudaMemcpy((uint8_t*)deviceWeightData + (size_t)curLen * rowBytes,
                                        (uint8_t*)sourceWeightData + (size_t)it.first * rowBytes,
                                        (size_t)copyLen * rowBytes,
@@ -1305,6 +1335,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     if (state != cudaSuccess) {
                         break;
                     }
+                    recordSplitCopy(static_cast<size_t>(copyLen / weight.blockK) * scaleCols);
                     state = cudaMemcpy((uint8_t*)deviceWeightData + dstWeightBytes +
                                            static_cast<size_t>(curLen / weight.blockK) * scaleCols,
                                        (uint8_t*)sourceWeightData + srcWeightBytes +
@@ -1332,6 +1363,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                 }
                 for (auto &it : div) {
                     int copyLen = it.second - it.first;
+                    recordSplitCopy(static_cast<size_t>(copyLen) * rowBytes);
                     state = cudaMemcpy((uint8_t*)deviceWeightData + (size_t)curLen * rowBytes,
                                        (uint8_t*)sourceWeightData + (size_t)it.first * rowBytes,
                                        (size_t)copyLen * rowBytes,
@@ -1353,6 +1385,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     size_t dstOffsetBytes = packedByteCount(static_cast<size_t>(curLen), mSize);
                     size_t srcOffsetBytes = packedByteCount(static_cast<size_t>(it.first), mSize);
                     size_t copyBytes = packedByteCount(static_cast<size_t>(it.second - it.first), mSize);
+                    recordSplitCopy(copyBytes);
                     state = cudaMemcpy((uint8_t*)deviceWeightData + dstOffsetBytes,
                                        (uint8_t*)sourceWeightData + srcOffsetBytes,
                                        copyBytes, GetCudaMemcpyType(mallocType, sourceWeightType));
@@ -1371,6 +1404,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                 }
             }
         } else {
+            fastllm::ScopedLoadTimer _splitAlloc(loadTiming.splitAllocUs);
             weight.multiDeviceDatas[deviceId] = CreateMultiCudaLocalTensor(weight, {k, len});
             if (directLocalMemory) {
                 weight.multiDeviceDatas[deviceId]->directMemory = true;
@@ -1384,6 +1418,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
             if (hasBias) {
                 bias.multiDeviceDatas[deviceId]->Allocate();
             }
+            _splitAlloc.Stop();
 
             deviceWeightData = mallocType == 0 ? weight.multiDeviceDatas[deviceId]->cpuData : weight.multiDeviceDatas[deviceId]->cudaData;
             deviceBiasData = hasBias ? (float*)(mallocType == 0 ? bias.multiDeviceDatas[deviceId]->cpuData : bias.multiDeviceDatas[deviceId]->cudaData) : nullptr;
@@ -1408,6 +1443,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     int copyLen = it.second - it.first;
                     size_t srcOffsetBytes = GetGGUFRowBytes(weight, it.first);
                     size_t copyBytes = GetGGUFRowBytes(weight, copyLen);
+                    recordSplitCopy(copyBytes * kSize);
                     state = FastllmCudaMemcpy2D((uint8_t*)deviceWeightData + dstOffsetBytes,
                                                 dstRowBytes,
                                                 (uint8_t*)sourceWeightData + srcOffsetBytes,
@@ -1434,6 +1470,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     size_t blockBytes = 128 + sizeof(float);
                     size_t srcOffsetBytes = (size_t)(it.first / 128) * blockBytes;
                     size_t copyBytes = (size_t)(copyLen / 128) * blockBytes;
+                    recordSplitCopy(copyBytes * kSize);
                     state = FastllmCudaMemcpy2D((uint8_t*)deviceWeightData + dstOffsetBytes,
                                                 dstRowBytes,
                                                 (uint8_t*)sourceWeightData + srcOffsetBytes,
@@ -1455,6 +1492,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                 }
                 for (auto &it : div) {
                     int copyLen = it.second - it.first;
+                    recordSplitCopy(static_cast<size_t>(copyLen) * kSize);
                     state = FastllmCudaMemcpy2D((uint8_t*)deviceWeightData + dstOffsetBytes,
                                                 dstRowBytes,
                                                 (uint8_t*)weight.cudaData + it.first,
@@ -1468,6 +1506,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     curLen += copyLen;
                 }
                 if (state == cudaSuccess) {
+                    recordSplitCopy(sizeof(float) * kSize);
                     state = FastllmCudaMemcpy2D((uint8_t*)deviceWeightData + len,
                                                 dstRowBytes,
                                                 (uint8_t*)weight.cudaData + m,
@@ -1478,6 +1517,11 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
             } else if ((weight.dataType == fastllm::DataType::NVFP4 &&
                         weight.scales.empty() && weight.blockK > 0 && weight.blockM > 0) ||
                        weight.dataType == fastllm::DataType::NVFP4_BLOCK_16_E4M3) {
+                const bool compactE4M3 = weight.dataType == fastllm::DataType::NVFP4_BLOCK_16_E4M3;
+                if (loadTimingEnabled && compactE4M3) {
+                    loadTiming.splitCompactColCalls.fetch_add(1, std::memory_order_relaxed);
+                }
+                fastllm::ScopedLoadTimer _compactColCopy(loadTiming.splitCompactColCopyUs, compactE4M3);
                 size_t srcRowBytes = fastllm::GetNVFP4WeightBytes(1, m);
                 size_t dstRowBytes = fastllm::GetNVFP4WeightBytes(1, len);
                 size_t srcWeightBytes = fastllm::GetNVFP4WeightBytes(k, m);
@@ -1493,6 +1537,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     if (mallocType == 0) {
                         cudaSetDevice(rootDevice);
                     }
+                    recordSplitCopy((static_cast<size_t>(copyLen) >> 1) * kSize);
                     state = FastllmCudaMemcpy2D((uint8_t*)deviceWeightData + (static_cast<size_t>(curLen) >> 1),
                                                 dstRowBytes,
                                                 (uint8_t*)sourceWeightData + (static_cast<size_t>(it.first) >> 1),
@@ -1502,6 +1547,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     if (state != cudaSuccess) {
                         break;
                     }
+                    recordSplitCopy(static_cast<size_t>(copyLen / weight.blockM) * scaleRows);
                     state = FastllmCudaMemcpy2D((uint8_t*)deviceWeightData + dstWeightBytes +
                                                     static_cast<size_t>(curLen / weight.blockM),
                                                 dstScaleCols,
@@ -1541,6 +1587,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                         static_cast<size_t>(it.first / packedBlock) * blockBytes;
                     size_t copyBytes =
                         static_cast<size_t>(copyLen / packedBlock) * blockBytes;
+                    recordSplitCopy(copyBytes * kSize);
                     state = FastllmCudaMemcpy2D((uint8_t*)deviceWeightData + dstOffsetBytes,
                                                 dstRowBytes,
                                                 (uint8_t*)sourceWeightData + srcOffsetBytes,
@@ -1562,6 +1609,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     size_t dstRowBytes = packedByteCount(1, copyLen);
                     size_t srcOffsetBytes = packedByteCount(1, static_cast<size_t>(it.first));
                     size_t srcRowBytes = packedByteCount(1, mSize);
+                    recordSplitCopy(dstRowBytes * kSize);
                     state = FastllmCudaMemcpy2D((uint8_t*)deviceWeightData + dstOffsetBytes,
                                                 dstRowBytes,
                                                 (uint8_t*)sourceWeightData + srcOffsetBytes,
