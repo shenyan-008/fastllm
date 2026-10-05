@@ -708,6 +708,13 @@ namespace fastllm {
         std::unordered_map<uint64_t, CacheTrieNode*> children;
         CacheTrieNode *parent = nullptr;
         uint64_t edgeHash = 0;
+        // 【页的身份，2026-10-05 用户令"直接用业界成熟方案"】这一页的**页键**，与
+        // `children` 的键、`edgeHash` 同值（`Record` 里已算出，只是此前没留下来）。
+        // 照抄 SGLang `rust/sglang-radix-tree/src/node.rs:166` 的 `pub key: K` 与
+        // `:177` 的 `pub hash_value: Option<Vec<String>>`：**身份挂在节点上**，
+        // 使"页被回收/搬走/搬回"时能反问出这一页是谁。
+        // 纯新增字段 + 纯新增写入，不参与任何既有判断 ⇒ 零行为变更。
+        uint64_t pageHash = 0;
     };
 
     // 一个带PageCache功能的Data，可以管理多个PageCache

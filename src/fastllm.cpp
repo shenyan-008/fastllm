@@ -6153,6 +6153,11 @@ namespace fastllm {
 
             child->pageId = pid;
             child->timestamp = ts;
+            // 【页的身份，2026-10-05 用户令"直接用业界成熟方案"】留下这一页的页键。
+            // 照抄 SGLang `rust/sglang-radix-tree/src/node.rs:166` 的 `pub key: K`
+            // （身份挂在节点上，使回收/搬运时能反问"这一页是谁"）。
+            // 纯新增写入，不参与任何既有判断 ⇒ 零行为变更。
+            child->pageHash = h;
             this->pageTimestamp[pid] = ts;
             this->pageToTrieNode[pid] = child;
 
