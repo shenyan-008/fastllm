@@ -1,0 +1,7 @@
+MARK A1 SENT 2026-10-05 17:14:08.506
+REC {"tag": "A1", "body": "body-turn1.json", "status": 200, "seconds": 5.647, "sent": "2026-10-05 17:14:08.506", "done": "2026-10-05 17:14:14.152", "prompt_tokens": 16012, "cached_tokens": 16000}
+MARK B1 SENT 2026-10-05 17:14:14.353
+REC {"tag": "B1", "body": "body-other.json", "status": 200, "seconds": 9.808, "sent": "2026-10-05 17:14:14.353", "done": "2026-10-05 17:14:24.161", "prompt_tokens": 16012, "cached_tokens": 0}
+MARK A2 SENT 2026-10-05 17:14:24.363
+REC {"tag": "A2", "body": "body-turn2.json", "status": 200, "seconds": 3.465, "sent": "2026-10-05 17:14:24.363", "done": "2026-10-05 17:14:27.827", "prompt_tokens": 16269, "cached_tokens": 16000}
+CLIENT DONE 2026-10-05 17:14:28.028
