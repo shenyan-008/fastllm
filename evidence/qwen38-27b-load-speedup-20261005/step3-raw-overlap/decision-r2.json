@@ -1,0 +1,105 @@
+{
+  "label": "raw-layer-overlap-r2",
+  "status": "PASS",
+  "ready_ms": 66202,
+  "previous_best_ms": 68703,
+  "baseline_ms": 74036,
+  "saved_ms": 2501,
+  "improved_percent": 3.640306827940556,
+  "baseline_saved_ms": 7834,
+  "baseline_improved_percent": 10.581338808147388,
+  "adopted": false,
+  "decision": "FASTER_PASS_PENDING_CONFIRMATION",
+  "sha256": "1d4869ecb5273e4e139f9882dc994539c7509e585d601ffe46f845cad98f410e",
+  "prefetch_stats": {
+    "windows": 63,
+    "read_calls": 394,
+    "read_bytes": 23944232960,
+    "read_us": 5703542,
+    "join_wait_us": 54155,
+    "adopted_calls": 394,
+    "adopted_bytes": 23944232960,
+    "read_failures": 0,
+    "skipped_windows": 0,
+    "max_window_bytes": 382730240,
+    "reader_workers": 252
+  },
+  "allreduce_selection": [
+    [
+      "FP16",
+      "small",
+      "custom enabled"
+    ],
+    [
+      "FP16",
+      "large",
+      "NCCL retained"
+    ],
+    [
+      "BF16",
+      "small",
+      "custom enabled"
+    ],
+    [
+      "BF16",
+      "large",
+      "NCCL retained"
+    ],
+    [
+      "FP32",
+      "small",
+      "NCCL retained"
+    ],
+    [
+      "FP32",
+      "large",
+      "NCCL retained"
+    ]
+  ],
+  "reference_selection": [
+    [
+      "FP16",
+      "small",
+      "custom enabled"
+    ],
+    [
+      "FP16",
+      "large",
+      "NCCL retained"
+    ],
+    [
+      "BF16",
+      "small",
+      "custom enabled"
+    ],
+    [
+      "BF16",
+      "large",
+      "NCCL retained"
+    ],
+    [
+      "FP32",
+      "small",
+      "custom enabled"
+    ],
+    [
+      "FP32",
+      "large",
+      "NCCL retained"
+    ]
+  ],
+  "selection_equal": false,
+  "content_usage_finish_all_match": true,
+  "concurrent_requests_pass": 8,
+  "rss_peak_kib": 9901924,
+  "swap_peak_kib": 0,
+  "gpu_peak_mib": {
+    "5": 14619,
+    "6": 14429,
+    "7": 14429,
+    "8": 14427,
+    "9": 5323
+  },
+  "budget_peak_bytes": 3937574912,
+  "date": "2026-10-05T14:45:03.026309+00:00"
+}

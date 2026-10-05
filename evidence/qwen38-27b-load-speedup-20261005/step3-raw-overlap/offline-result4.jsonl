@@ -1,0 +1,4 @@
+{"layer":1,"read_workers":4,"bytes":382730240,"background_read_ms":71.5689,"GB_per_s":5.34772,"verified_bytes":382730240,"mismatches":0,"budget_peak":382730240}
+{"layer":32,"read_workers":4,"bytes":382730240,"background_read_ms":72.9754,"GB_per_s":5.24465,"verified_bytes":382730240,"mismatches":0,"budget_peak":382730240}
+{"layer":63,"read_workers":4,"bytes":372244480,"background_read_ms":68.7872,"GB_per_s":5.41154,"verified_bytes":372244480,"mismatches":0,"budget_peak":382730240}
+{"status":"PASS","budget_inflight_after":0}
