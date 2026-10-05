@@ -10481,6 +10481,88 @@ namespace fastllm {
     // 公开入口（声明在 include/models/qwen3_5.h）：供持久缓存初始化时调用。
     void Qwen3_5Model::InstallPagedSpillHooks() { Qwen35InstallSpillHooks(this); }
 
+    // 【第 2 步-3 读侧闭环，2026-10-05 用户批准"先补读侧闭环"】
+    // 搬进内存的那一页，凭**身份**（页身份 = 该页 token 的哈希 + 层 + K/V）找回：
+    //   查 spill 池，命中就把字节 H2D 写回一个**新分配**的显存页，并把页交给请求。
+    // 为什么必须新分配：原来的页号早被回收给别人了，写回去会踩坏别人的数据。
+    // 保护语义照抄 vLLM `OffloadingManager.prepare_load`（vllm/v1/kv_offload/base.py:252-271）：
+    //   读期间受保护 —— `GetUnusedPageIndex(true)` 分配即置 refCount=1，不再挂空闲池。
+    // 找不到就返回 0，不编造、不猜测。
+    static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *context,
+                                         int wantTokens, int maxTokens) {
+        if (model == nullptr || context == nullptr || !Qwen35L2HostKVEnabled()) return 0;
+        const int pageLen = std::max(1, fastllm::GetPageLen());
+        const int limitTokens = maxTokens > 0
+            ? std::min(maxTokens, (int)context->currentTokens.size() - 1)
+            : (int)context->currentTokens.size() - 1;
+        const int wantPages = std::min(wantTokens, limitTokens) / pageLen;
+        if (wantPages <= 0) return 0;
+        int copied = 0, totalPages = 0;
+        for (int layer = 0; layer < model->block_cnt; ++layer) {
+            if (layer >= (int)context->pastKeyValues.size()) continue;
+            for (int keyFlag = 0; keyFlag < 2; ++keyFlag) {
+                for (auto ref : model->GetPagedKVCacheManagers(layer, keyFlag == 0)) {
+                    PagedCacheManager *manager = ref.second;
+                    if (manager == nullptr || manager->cudaData == nullptr || manager->dims.empty() ||
+                        manager->dims[0] <= 0) continue;
+                    const uint64_t pageBytes = manager->GetBytes() / (size_t)manager->dims[0];
+                    if (pageBytes == 0) continue;
+                    Data &cache = keyFlag == 0 ? context->pastKeyValues[layer].first
+                                               : context->pastKeyValues[layer].second;
+                    const int oldDevice = FastllmCudaGetDevice();
+                    const int probed = GetPointerDeviceId(manager->cudaData);
+                    const int targetDevice = probed >= 0 ? probed : ref.first;
+                    if (targetDevice >= 0) FastllmCudaSetDevice(targetDevice);
+                    int restored = 0;
+                    for (int p = 0; p < wantPages; ++p) {
+                        const std::vector<uint8_t> *bytes = nullptr;
+                        std::vector<uint8_t> borrowed;
+                        {
+                            std::lock_guard<std::mutex> guard(Qwen35SpillMutex());
+                            const uint64_t identity = PagedCacheManager::HashTokenPage(
+                                context->currentTokens.data() + (size_t)p * pageLen, pageLen);
+                            auto found = Qwen35SpillPool().find(
+                                Qwen35SpillKey(identity, layer, keyFlag));
+                            if (found == Qwen35SpillPool().end() ||
+                                found->second.bytes != pageBytes ||
+                                found->second.hostBytes.size() != (size_t)pageBytes) continue;
+                            found->second.lastUse = ++Qwen35SpillClock();
+                            borrowed = found->second.hostBytes;   // 拷出锁外做 H2D
+                            bytes = &borrowed;
+                        }
+                        if (bytes == nullptr) continue;
+                        const int pageId = manager->GetUnusedPageIndex(true);
+                        FastllmCudaCopyFromHostToDevice(
+                            (uint8_t *)manager->cudaData + (uint64_t)pageId * pageBytes,
+                            (void *)bytes->data(), (size_t)pageBytes);
+                        cache.pageIndex.push_back(pageId);
+                        ++restored;
+                    }
+                    FastllmCudaSyncCurrentThreadStream();
+                    FastllmCudaSetDevice(oldDevice);
+                    if (restored > 0) {
+                        cache.pagedKVCacheData = manager;
+                        cache.pageLen = manager->pageLen;
+                        cache.lastPageLen = pageLen;
+                        cache.isKVCache = true;
+                        cache.isPagedKVCache = true;
+                        cache.dataType = manager->dataType;
+                        cache.UpdateUnitSize();
+                        copied += restored;
+                    }
+                    totalPages = std::max(totalPages, wantPages);
+                }
+            }
+        }
+        if (copied > 0) {
+            printf("[PrefixCache] spill restore: tokens=%d copies=%d want_pages=%d pool=%.1fMiB dropped=%zu.\n",
+                   wantTokens, copied, totalPages,
+                   (double)Qwen35SpillBytes() / 1048576.0, Qwen35SpillDropped());
+            fflush(stdout);
+        }
+        return copied;
+    }
+
     bool Qwen3_5Model::TryRecordPagedPrefixCacheExtra(ResponseContext *context) {
     // 【最快可用·关键修正 2026-10-04】门槛必须早于"做快照"。
     // 实测（H 与 M 两个服务日志的消息签名对比，tag=fastgate-ensurefirst）：
@@ -11180,6 +11262,11 @@ namespace fastllm {
                        cachedLen, restoredCopies, wantPages);
                 fflush(stdout);
             }
+            // 【第 2 步-3 读侧闭环，2026-10-05 用户批准】上面那条是"快照里另有副本"的旧路；
+            // 这一条是"页被显存挤出、内容搬进了内存"的新路：凭页身份从 spill 池搬回显存。
+            // 两条独立、可同时命中；谁的页号能用就用谁的。默认关 ⇒ 整段跳过，零行为变更。
+            Qwen35RestoreSpilledPages(const_cast<Qwen3_5Model *>(this), context, cachedLen,
+                                      (int)context->currentTokens.size());
             if (requireMtp || requireDFlash) {
 #ifdef USE_CUDA
                 std::vector<int> devices;
