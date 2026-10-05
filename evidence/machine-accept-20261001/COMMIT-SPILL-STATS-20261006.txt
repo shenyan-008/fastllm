@@ -1,0 +1,10 @@
+补充页溢出与恢复的观测计数
+
+增加默认关闭的 FASTLLM_PREFIX_CACHE_SPILL_STATS，观测页记录钩子、
+后台搬运完成、spill 池 LRU 淘汰、实际驻留字节与恢复命中页数。
+补充注册、worker、队列丢弃及恢复调用计数，区分未触发和零命中。
+显式开启时后台输出进度，缓存预算与搬运策略保持原样。
+
+构建：CMAKE_CUDA_ARCHITECTURES=75，make -j36 fastllm_tools。
+BUILD-SPILL-STATS-20261006.log.txt 显示目标完成，error: 数为 0。
+尚未运行 T1；计数反映执行完成，不能替代数据一致性验证。
