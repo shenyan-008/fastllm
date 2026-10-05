@@ -985,9 +985,9 @@ struct DiskPrefixCache::Impl {
         for (uint64_t i=0;i<count;++i) {
             const char *entry=payload+8+i*72;
             const std::string hash(entry,64); const auto bytes=GetU64(entry+64);
-            // [S1] 默认只做结构校验（摘要格式/长度/边界/覆盖）：这些对象的摘要已由
-            // StoreBytes 计算并写入对象表，内容在读回时仍会逐个 SHA256 校验；
-            // 若需要写盘时也逐对象重算，设 FASTLLM_PREFIX_CACHE_STRICT_VERIFY=1。
+            // [S1] 结构校验收尾始终执行；**逐对象重算 SHA256 默认开启**（见
+            // StrictWriteVerifyEnabled()：未设 FASTLLM_PREFIX_CACHE_STRICT_VERIFY 即返回 true）。
+            // 如需关闭，显式设 FASTLLM_PREFIX_CACHE_STRICT_VERIFY=0（内容在读回时仍逐个 SHA256 校验）。
             if (StrictWriteVerifyEnabled()) {
                 g_storeProfiler.indexDigestCalls.fetch_add(1,std::memory_order_relaxed);
                 g_storeProfiler.indexDigestBytes.fetch_add(bytes,std::memory_order_relaxed);
@@ -4102,10 +4102,10 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         for (const auto &object : objects) {
             if (!prefix_v4::IsDigest(object.hash)) { error = "v4_object_checksum"; return false; }
         }
-        // 写盘前的"逐对象重算 SHA256"默认关闭（方案 §22.4.4 乙案，与 v3 的
-        // IndexPacked 二次哈希同一处理方式）：对象内容的正确性由读回路径
-        // Impl::ObjectBytes() 与重建路径逐对象重算兜底，两者都不受本开关影响。
-        // 需要"写之前也必须验"时设 FASTLLM_PREFIX_CACHE_STRICT_VERIFY=1。
+        // 写盘前的"逐对象重算 SHA256"**默认开启**（方案 §22.4.4 乙案原设想默认关闭，
+        // 但 2026-10-01 已把默认翻成开启，见 StrictWriteVerifyEnabled()）：对象内容的正确性
+        // 另由读回路径 Impl::ObjectBytes() 与重建路径逐对象重算兜底。
+        // 如需关闭写盘时的逐对象重算，显式设 FASTLLM_PREFIX_CACHE_STRICT_VERIFY=0。
         if (StrictWriteVerifyEnabled()) {
             const uint64_t verifyStart = NowNs();
             // §407ms 后续（2026-10-01）：写侧复算此前是**逐对象串行**，实测每检查点多约 600 ms

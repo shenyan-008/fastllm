@@ -201,7 +201,8 @@ class Qwen35PersistentCache {
     //     （`presence_lfu.min_lfu_count` 默认 **8**）。
     // 我方额外依据（实测）：读盘 ≪ 重算**只在长上下文成立**——AB 四点拟合盈亏平衡 ≈10,800~15,600
     // token，短请求写盘纯亏（这正是 A2 短请求负收益的来源之一）。
-    // **与读侧同源**（同一个 `MinCacheContextTokens()`，默认 16384）：短请求既不读也不写。
+    // **与读侧同源**（同一个 `MinCacheContextTokens()`）：**当前默认 0 ＝门槛关闭**（2026-10-04
+    // 用户令；历史设计阈值取 16384，见上文），短请求照常读写缓存；显式设 >0 才开门槛。
     // 纪律：**刻意不写**不等于丢点 ⇒ 打印 `write_gated`（**不是** `write_skipped`）并单独计数，
     //       以免污染判据①（zero write_skipped）与合同"degraded=0"。
     static int WriteMinContextTokens() { return MinCacheContextTokens(); }
