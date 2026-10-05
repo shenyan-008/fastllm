@@ -1481,14 +1481,21 @@ public:
             if (converted) ctx->intParams["ssd_force_checkpoint"] = ctx->cacheLen;
             if (snapshot && (converted || ctx->intParams["ssd_branch_boundary"] == ctx->cacheLen)) Capture(ctx,snapshot);
             if (!converted) {
-                printf("[PrefixCache] restored: tokens=%d source=memory target_state=complete.\n",ctx->cacheLen);
+                // 【监控口径统一 2026-10-05，用户令"终端直接打印命中来自哪一层"】
+                // tier=L2(HOST) = 主机内存里的前缀状态命中：不碰 SSD。
+                printf("[PrefixCache] hit: tier=L2(HOST) tokens=%d input=%d rate=%.1f%% source=memory\n",
+                       ctx->cacheLen, ctx->inputTokens,
+                       100.0 * ctx->cacheLen / std::max(1, ctx->inputTokens));
                 fflush(stdout);
                 return;
             }
         }
         const int used = std::min(ctx->cacheLen,ctx->intParams["ssd_loaded_len"]);
         restored += used;
-        printf("[Prefix SSD] restored: tokens=%d total_cached_tokens=%d source_dtype=%s target_dtype=%s.\n",used,ctx->cacheLen,
+        // 【监控口径统一 2026-10-05，用户令"终端直接打印命中来自哪一层"】
+        // tier=L3(SSD) = 从 SSD 读回并装配进显存/内存。
+        printf("[PrefixCache] hit: tier=L3(SSD) tokens=%d input=%d rate=%.1f%% total_cached_tokens=%d source_dtype=%s target_dtype=%s.\n",
+            used, ctx->inputTokens, 100.0 * used / std::max(1, ctx->inputTokens), ctx->cacheLen,
             ctx->intParams["ssd_source_fp16"] ? "float16" : "fp8_e4m3",Dtype(model->kvCacheDataType).c_str());
         // 多模态命中的直接证据（本次新增）：恢复了几个图片区间/基准页键
         if (!ctx->multimodalInput.empty()) {
