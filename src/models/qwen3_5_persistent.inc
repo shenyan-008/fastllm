@@ -1248,7 +1248,12 @@ class Qwen35PersistentCache {
     bool Import(ResponseContext *ctx, const DiskPrefixCache::Checkpoint &candidate);
 public:
     const std::string &EncoderIdentity() const { return encoderIdentity; }
-    void Initialize() { Check(Ensure(),"ssd_startup_unavailable"); }
+    void Initialize() {
+        Check(Ensure(),"ssd_startup_unavailable");
+        // 【第 2 步-2：挂搬运钩子，2026-10-05 用户令"继续,禁止走偏"】
+        // 页池不认识内存层，模型层把自己的搬运函数注册进去（照 vLLM OffloadingManager 摆位）。
+        // 开关关 ⇒ 不注册 ⇒ 零行为变更。
+        model->InstallPagedSpillHooks();    }
     void ObservePrefill(int tokens, double ms) {
         if (tokens <= 0 || ms <= 0 || !std::isfinite(ms)) return;
         std::lock_guard<std::mutex> lock(mutex);

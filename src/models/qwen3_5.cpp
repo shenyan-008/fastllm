@@ -10334,6 +10334,122 @@ namespace fastllm {
         return enabled;
     }
 
+    // 【第 2 步-2：显存放不下就搬进内存，2026-10-05 用户令"继续,禁止走偏"】
+    // 做什么：页池要回收一页时（`PagedCacheManager::onRecyclePage`），在内容被丢弃**之前**
+    //   把这一页的字节从显存拷进主机内存，并按**页身份**（`CacheTrieNode::pageHash`）记住它。
+    // 为什么：用户原话"热请求显存放热的、内存放显存放不下的"——放不下时是**搬走**，不是扔。
+    // 照抄谁：SGLang `unified_radix_cache.py:880-899` 的 **deferred demote**
+    //   （先备份成功、再降级）；身份挂节点照 `rust/sglang-radix-tree/src/node.rs:166` `pub key: K`。
+    // 开关：沿用既有 `FASTLLM_PREFIX_CACHE_L2_HOST_KV`（关 = 不注册钩子 = 零行为变更）。
+    struct Qwen35SpilledPage {
+        uint64_t bytes = 0;
+        uint64_t lastUse = 0;
+        std::vector<uint8_t> hostBytes;   // 整页原始字节（与显存页同布局）
+    };
+    // 键 = 页身份 + 该页所属 (layer, keyFlag) —— 单靠 pageHash 定位不到是哪一层的池。
+    static std::mutex &Qwen35SpillMutex() {
+        static auto *mutex = new std::mutex();
+        return *mutex;
+    }
+    static std::map<std::string, Qwen35SpilledPage> &Qwen35SpillPool() {
+        static auto *pool = new std::map<std::string, Qwen35SpilledPage>();
+        return *pool;
+    }
+    static uint64_t &Qwen35SpillBytes() { static uint64_t bytes = 0; return bytes; }
+    static uint64_t &Qwen35SpillClock() { static uint64_t clock = 0; return clock; }
+    static uint64_t &Qwen35SpillCount() { static uint64_t count = 0; return count; }
+    static std::string Qwen35SpillKey(uint64_t pageHash, int layer, int keyFlag) {
+        char buffer[64];
+        snprintf(buffer, sizeof(buffer), "%016llx:%d:%d",
+                 (unsigned long long)pageHash, layer, keyFlag);
+        return std::string(buffer);
+    }
+    // 池满了按 LRU 腾地方（复用既有 L2 池的容量开关，语义一致）。
+    static void Qwen35SpillEvictFor(uint64_t needBytes) {
+        const uint64_t limit = Qwen35L2HostKVPoolLimitBytes();
+        if (limit == 0) return;
+        auto &pool = Qwen35SpillPool();
+        while (Qwen35SpillBytes() + needBytes > limit && !pool.empty()) {
+            auto oldest = pool.begin();
+            for (auto it = pool.begin(); it != pool.end(); ++it) {
+                if (it->second.lastUse < oldest->second.lastUse) oldest = it;
+            }
+            Qwen35SpillBytes() -= std::min(Qwen35SpillBytes(), oldest->second.bytes);
+            pool.erase(oldest);
+        }
+    }
+
+    // 【第 2 步-2 的搬运本体】页池要在回收前搬走这一页时调它。
+    // 关卡做成"不认识自己是谁就不搬"：页号必须能在某一层的某个页池里对上，
+    //   且该池里这一页的身份（`CacheTrieNode::pageHash`）必须与传入 hash 一致。
+    // 拷贝语义照抄既有 L2 捕获（`qwen3_5.cpp:10527-10541`）与仓库已验证写法
+    //   （指针反查真实设备 + `FastllmCudaSetDevice` 后恢复）。
+    static void Qwen35SpillRecycledPage(Qwen3_5Model *model, int pageId, uint64_t pageHash) {
+        if (model == nullptr || pageId < 0 || !Qwen35L2HostKVEnabled()) return;
+        for (int layer = 0; layer < model->block_cnt; ++layer) {
+            for (int keyFlag = 0; keyFlag < 2; ++keyFlag) {
+                for (auto ref : model->GetPagedKVCacheManagers(layer, keyFlag == 0)) {
+                    PagedCacheManager *manager = ref.second;
+                    if (manager == nullptr || manager->cudaData == nullptr ||
+                        manager->dims.empty() || manager->dims[0] <= 0 || pageId >= manager->dims[0]) {
+                        continue;
+                    }
+                    auto found = manager->pageToTrieNode.find(pageId);
+                    if (found == manager->pageToTrieNode.end() || found->second == nullptr ||
+                        found->second->pageHash != pageHash) {
+                        continue;   // 不是这一页所属的池
+                    }
+                    const uint64_t pageBytes = manager->GetBytes() / (size_t)manager->dims[0];
+                    if (pageBytes == 0) return;
+                    Qwen35SpilledPage copy;
+                    copy.bytes = pageBytes;
+                    copy.hostBytes.resize((size_t)pageBytes);
+                    const int oldDevice = FastllmCudaGetDevice();
+                    int sourceDevice = ref.first;
+                    const int probed = GetPointerDeviceId(manager->cudaData);
+                    if (probed >= 0) sourceDevice = probed;
+                    if (sourceDevice >= 0) FastllmCudaSetDevice(sourceDevice);
+                    FastllmCudaCopyFromDeviceToHost(
+                        copy.hostBytes.data(),
+                        (void *)((uint8_t *)manager->cudaData + (uint64_t)pageId * pageBytes),
+                        (size_t)pageBytes);
+                    FastllmCudaSyncCurrentThreadStream();
+                    FastllmCudaSetDevice(oldDevice);
+                    {
+                        std::lock_guard<std::mutex> guard(Qwen35SpillMutex());
+                        Qwen35SpillEvictFor(pageBytes);
+                        copy.lastUse = ++Qwen35SpillClock();
+                        Qwen35SpillBytes() += pageBytes;
+                        Qwen35SpillPool()[Qwen35SpillKey(pageHash, layer, keyFlag)] = std::move(copy);
+                        ++Qwen35SpillCount();
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    // 【第 2 步-2 注册】把上面的搬运函数挂到每个 KV 页池上。
+    // 放在这里而不是分配点：分配点在 `Qwen3_5Model` 的其它成员函数里，拿不到本文件
+    // 后面的这些助手；这里 `GetPagedKVCacheManagers` 能遍历到全部已建好的页池。
+    // 开关关 ⇒ 不注册 ⇒ 页池回收路径与既有实现逐字节相同。
+    static void Qwen35InstallSpillHooks(Qwen3_5Model *model) {
+        if (model == nullptr || !Qwen35L2HostKVEnabled()) return;
+        for (int layer = 0; layer < model->block_cnt; ++layer) {
+            for (int keyFlag = 0; keyFlag < 2; ++keyFlag) {
+                for (auto ref : model->GetPagedKVCacheManagers(layer, keyFlag == 0)) {
+                    if (ref.second == nullptr) continue;
+                    ref.second->onRecyclePage = [model](int id, uint64_t hash) {
+                        Qwen35SpillRecycledPage(model, id, hash);
+                    };
+                }
+            }
+        }
+    }
+
+    // 公开入口（声明在 include/models/qwen3_5.h）：供持久缓存初始化时调用。
+    void Qwen3_5Model::InstallPagedSpillHooks() { Qwen35InstallSpillHooks(this); }
+
     bool Qwen3_5Model::TryRecordPagedPrefixCacheExtra(ResponseContext *context) {
     // 【最快可用·关键修正 2026-10-04】门槛必须早于"做快照"。
     // 实测（H 与 M 两个服务日志的消息签名对比，tag=fastgate-ensurefirst）：
