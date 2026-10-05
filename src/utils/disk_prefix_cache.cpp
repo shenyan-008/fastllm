@@ -1908,8 +1908,14 @@ Json DiskPrefixCache::ReadSession::Load(const std::string &key,const std::string
             fields["kv"]=Json(kv);
             value=Json(fields);
         }
-        Refs refs; CollectRefs(value,refs);
-        for (const auto &ref:refs) state->allowed[ref.first]=ref.second;
+        // A3（2026-10-05，用户批准）：这里**原来**还有两句
+        //     Refs refs; CollectRefs(value,refs);
+        //     for (const auto &ref:refs) state->allowed[ref.first]=ref.second;
+        // 已删除。理由（逐处核对过）：`state->allowed` 的**唯一读点**在下面 v3 分支的
+        // ReadMany 里（`auto allowed=state->allowed.find(hash);`），而 v4 在本行就 return 了
+        // ⇒ 在 v4 下那两句是**只写不读的死代码**；且 `CollectRefs` 要对**整棵合成后的 value**
+        // （含刚拼好的 448 个 bundle 的 kv 数组）做递归遍历，纯白干。
+        // 删除**不改变任何可观测行为**：v4 的取数一律走 `state->v4Objects`（见 ReadMany 的 v4 分支）。
         return value;
     }
     const auto value=state->owner->LoadRecord(*state->database,id,key);
