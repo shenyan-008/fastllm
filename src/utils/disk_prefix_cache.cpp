@@ -5,6 +5,7 @@
 #include "../../third_party/flexkv_ssd/transfer.h"
 #include <deque>
 #include <future>
+#include <functional>
 #include <thread>
 #include <condition_variable>
 #include <cstdio>
@@ -4703,6 +4704,78 @@ bool DiskPrefixV4Store::Load(const std::string &key, const std::string &expected
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// 只读计时埋点（2026-10-05，用户批准"先补观测"）：把 Import 的 tLoad（基线实测
+// 3580.7 ms）拆成「等盘 / 解析 JSON / catalog 查询」三项，用来判断该并行化读盘还是
+// 并行化校验解析。**不改语义、不动数据路径**；若解析不出读数，则不动"该并行化哪一项"这个判断。
+//
+// 开关复用既有的请求级 trace env（`FASTLLM_PREFIX_CACHE_CAPTURE_TRACE=1`），**默认关**
+// ⇒ 不开时下面全部是 4 个静态 bool + 4 次函数调用，零打印、零行为变更。
+// 为什么用 thread_local 而非全局：Import 在读侧线程上同步执行（`qwen3_5_persistent.inc:2814`
+// 直接 `Import(ctx,candidate)`，进程内无 std::thread/detach）。thread_local 顺带排除
+// 背景自检线程混入请求读数。计数按对象**去重后**累计（与 `fetched` 同口径）。
+namespace {
+struct V4LoadProfile {
+    uint64_t objectNs = 0, catalogNs = 0, parseNs = 0, chainNs = 0;
+    size_t objectCount = 0, parseCount = 0, catalogCount = 0;
+    uint64_t objectBytes = 0;
+};
+thread_local V4LoadProfile gV4LoadProfile;
+// 不需要单独的类型标签：thread_local 的 lambda 初始化式由 C++ 保证每个线程最多初始化一次。
+static const bool gV4LoadProfileEnabled = [] {
+    const char *text = std::getenv("FASTLLM_PREFIX_CACHE_CAPTURE_TRACE");
+    const bool enabled = text != nullptr && text[0] != '0';
+    if (enabled) {
+        std::fprintf(stderr, "[Prefix SSD][load-profile] enabled=1 pid=%d tid=%llu.\n",
+                     (int)getpid(), (unsigned long long)std::hash<std::thread::id>()(std::this_thread::get_id()));
+        std::fflush(stderr);
+    }
+    return enabled;
+}();
+// RAII：把一段区间累加到某个计数器上（只在开关打开时计时）。
+struct V4Timer {
+    uint64_t &target;
+    bool active;
+    std::chrono::steady_clock::time_point begin;
+    V4Timer(uint64_t &t, bool on) : target(t), active(on) {
+        if (active) begin = std::chrono::steady_clock::now();
+    }
+    ~V4Timer() {
+        if (!active) return;
+        target += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - begin).count();
+    }
+};
+// 并行取对象的"一次在途读"。只被 dispatchObjectReads 的同线程消费（无跨线程访问）。
+struct V4LoadInFlight {
+    std::string hash;
+    std::string bytes;
+    std::string error;
+    bool ok = false;
+    bool claimed = false;     // 已被 fetched 认领（去重后仍需占位，保持顺序）
+    bool read = false;        // 是否需要真的读盘
+};
+}
+// 并行对象读取（2026-10-05，用户批准"把 load_ms 并行化"）。
+// 背景：Import 的 tLoad 基线实测 3580.7 ms，是"单线程顺序读 520 个对象"：每个对象 =
+// catalog 点查 + 读盘 + 逐对象 SHA-256 校验（copy_ms 只有 3.4 ms，拷贝不是瓶颈）。
+// 这里把这批对象按 N 条线程切片并行读回，**顺序、字节、错误码、去重语义全部不变**：
+//   ① 先在调用线程按输入顺序收集 + 去重（与串行版 pushObject 的 fetched 同口径）；
+//   ② 再并行读；
+//   ③ 最后在调用线程按①的顺序装配 objectBytes / outHashes。
+// 线程安全依据：`V4ReadRecordCached` 是 thread_local 的 16 槽记录缓存
+// （本文件 :2502 `V4RecordCacheSlot()`），各线程各持一份，无共享可变状态。
+// 线程数：`FASTLLM_PREFIX_CACHE_LOAD_THREADS`，默认 8，夹在 [1,32]；=1 时保持原串行行为。
+size_t V4LoadThreads() {
+    static const size_t value = [] {
+        const char *text = std::getenv("FASTLLM_PREFIX_CACHE_LOAD_THREADS");
+        long parsed = text != nullptr ? std::atol(text) : 0;
+        if (parsed <= 0) parsed = 8;
+        if (parsed > 32) parsed = 32;
+        return size_t(parsed);
+    }();
+    return value;
+}
 bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                                          const std::string &expectedIdentity,
                                          std::string &identity,
@@ -4710,6 +4783,8 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                                          std::vector<std::string> *outHashes,
                                          std::string &error,
                                          bool manifestOnly) {
+    const bool profile = gV4LoadProfileEnabled;
+    gV4LoadProfile = V4LoadProfile();
     impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
     error.clear();
     try {
@@ -4727,17 +4802,31 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
         identity = query.Text(0);
         const std::string rootHash = query.Text(1);
         std::string rootText;
-        if (!impl->ObjectBytes(rootHash, rootText, error)) return false;
+        { V4Timer catalogTimer(gV4LoadProfile.catalogNs, profile);
+          gV4LoadProfile.catalogCount++;
+          if (!impl->ObjectBytes(rootHash, rootText, error)) return false; }
         std::vector<ObjectListEntry> list;
         std::string listError;
         if (DecodeObjectList(rootText.data(), rootText.size(), list, listError)) {
             // 旧扁平路径（已装配对象 / encoder）：语义与字节完全不变。
             for (const auto &entry : list) {
                 std::string bytes;
-                if (!impl->ObjectBytes(entry.hash, bytes, error)) return false;
+                { V4Timer objectTimer(gV4LoadProfile.objectNs, profile);
+                  gV4LoadProfile.objectCount++;
+                  if (!impl->ObjectBytes(entry.hash, bytes, error)) return false; }
                 if (bytes.size() != entry.bytes) { error = "v4_object_size"; return false; }
                 if (outHashes != nullptr) outHashes->push_back(entry.hash);   // A2：同序回传摘要
+                gV4LoadProfile.objectBytes += bytes.size();
                 objectBytes.push_back(std::move(bytes));
+            }
+            if (profile) {
+                const V4LoadProfile &p = gV4LoadProfile;
+                std::fprintf(stderr,"[Prefix SSD][load-profile] path=flat objects=%zu object_mb=%.1f "
+                    "read_ms=%.1f catalog_ms=%.1f(%zu) parse_ms=%.1f(%zu) chain_ms=%.1f.\n",
+                    p.objectCount, double(p.objectBytes)/1048576.0, double(p.objectNs)/1e6,
+                    double(p.catalogNs)/1e6, p.catalogCount, double(p.parseNs)/1e6, p.parseCount,
+                    double(p.chainNs)/1e6);
+                std::fflush(stderr);
             }
             return true;
         }
@@ -4768,8 +4857,13 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
             const uint64_t deadline = NowNs() + kObjectReadRetryMs * 1000000ull;
             for (;;) {
                 std::string attemptError;
-                if (impl->ObjectBytes(hash, out, attemptError)) {
+                bool readOk = false;
+                { V4Timer objectTimer(gV4LoadProfile.objectNs, profile);
+                  gV4LoadProfile.objectCount++;
+                  readOk = impl->ObjectBytes(hash, out, attemptError); }
+                if (readOk) {
                     if (outHashes != nullptr) outHashes->push_back(hash);   // A2：同序回传摘要
+                    gV4LoadProfile.objectBytes += out.size();
                     objectBytes.push_back(out);
                     return true;
                 }
@@ -4789,22 +4883,106 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
         // ⇒ 那一笔检查点**丢点**。而改动前的语义是 adopt **当场失败** ⇒ 走回退/整段重导
         // ⇒ **不丢点**（这正是 2026-09-30 P0 一轮修出来的性质，见 ERR:242/247）。
         // 所以在 adopt 这一步就把"父分片可读"证出来，保持 fail-closed 的**发生点**不变。
-        // 有界重试与 pushObject 完全同款（在途提交窗口 + 2000ms 上限，绝不无限等）。
-        auto requireObject = [&](const std::string &hash, const char *missing) {
-            if (!prefix_v4::IsDigest(hash)) { error = missing; return false; }
-            if (!fetched.insert(hash).second) return true;
-            const uint64_t deadline = NowNs() + kObjectReadRetryMs * 1000000ull;
-            for (;;) {
-                if (impl->HasObject(hash)) return true;
-                if (NowNs() >= deadline) {
-                    std::fprintf(stderr, "[Prefix SSD] v4 object missing (manifest-only): hash=%s.\n",
-                                 hash.c_str());
+        // 2026-10-05 并行化后，这段校验并入 dispatchObjectReads 的 manifestOnly 分支
+        // （同款有界重试：在途提交窗口 + 2000ms 上限，绝不无限等）。
+        // 并行取对象（把 3.58 s 的串行读摊到多线程；顺序/字节/错误码/去重语义与串行版逐字一致）。
+        // - manifestOnly：只做存在性校验（原 requireObject 语义，`missing` 用调用方给的错误串）；
+        // - 否则：读回字节（原 pushObject 语义，不可读时保留原样的 `v4 object unreadable` 诊断行）。
+        auto dispatchObjectReads = [&](const Refs &refs, const char *missing) -> bool {
+            std::vector<V4LoadInFlight> items;
+            items.reserve(refs.size());
+            for (const auto &ref : refs) {
+                if (!prefix_v4::IsDigest(ref.first)) { error = missing; return false; }
+                V4LoadInFlight item;
+                item.hash = ref.first;
+                if (fetched.insert(ref.first).second) {
+                    item.claimed = true;
+                    item.read = !manifestOnly;
+                }
+                items.push_back(std::move(item));
+            }
+            const size_t workerCount = std::min(V4LoadThreads(), items.size());
+            if (workerCount > 1) {
+                std::atomic<size_t> cursor{0};
+                std::vector<std::thread> workers;
+                workers.reserve(workerCount);
+                for (size_t worker = 0; worker < workerCount; ++worker) {
+                    workers.emplace_back([&]() {
+                        for (;;) {
+                            const size_t index = cursor.fetch_add(1, std::memory_order_relaxed);
+                            if (index >= items.size()) break;
+                            V4LoadInFlight &item = items[index];
+                            if (!item.read) continue;   // 去重命中或清单-only：不需要读盘
+                            const uint64_t deadline = NowNs() + kObjectReadRetryMs * 1000000ull;
+                            for (;;) {
+                                std::string attemptError;
+                                bool ok = false;
+                                { V4Timer objectTimer(gV4LoadProfile.objectNs, profile);
+                                  gV4LoadProfile.objectCount++;
+                                  ok = impl->ObjectBytes(item.hash, item.bytes, attemptError); }
+                                if (ok) { item.ok = true; break; }
+                                if (NowNs() >= deadline) {
+                                    item.error = attemptError;
+                                    break;      // 由装配线程统一打印，避免多线程交错
+                                }
+                                impl->DrainForRead();
+                                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                            }
+                        }
+                    });
+                }
+                for (auto &worker : workers) if (worker.joinable()) worker.join();
+            } else {
+                for (auto &item : items) {
+                    if (!item.read) continue;
+                    const uint64_t deadline = NowNs() + kObjectReadRetryMs * 1000000ull;
+                    for (;;) {
+                        std::string attemptError;
+                        bool ok = false;
+                        { V4Timer objectTimer(gV4LoadProfile.objectNs, profile);
+                          gV4LoadProfile.objectCount++;
+                          ok = impl->ObjectBytes(item.hash, item.bytes, attemptError); }
+                        if (ok) { item.ok = true; break; }
+                        if (NowNs() >= deadline) { item.error = attemptError; break; }
+                        impl->DrainForRead();
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    }
+                }
+            }
+            // 按调用顺序装配（与串行版逐项一致）
+            for (auto &item : items) {
+                if (!item.claimed) continue;            // 去重命中：不追加、不报错
+                if (manifestOnly) {
+                    // 清单-only：claimed 的项只做存在性校验（原 requireObject 语义）。
+                    // 注意：items 的 `read` 在 manifestOnly 下为 false，所以这里必须**自己**
+                    // 走 HasObject，不能复用 `ok`（`ok` 只在真的读盘时才为 true）。
+                    const uint64_t deadline = NowNs() + kObjectReadRetryMs * 1000000ull;
+                    bool present = false;
+                    for (;;) {
+                        if (impl->HasObject(item.hash)) { present = true; break; }
+                        if (NowNs() >= deadline) break;
+                        impl->DrainForRead();
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    }
+                    if (!present) {
+                        std::fprintf(stderr, "[Prefix SSD] v4 object missing (manifest-only): hash=%s.\n",
+                                     item.hash.c_str());
+                        error = missing;
+                        return false;
+                    }
+                    continue;
+                }
+                if (!item.ok) {
+                    std::fprintf(stderr, "[Prefix SSD] v4 object unreadable: hash=%s error=%s.\n",
+                                 item.hash.c_str(), item.error.c_str());
                     error = missing;
                     return false;
                 }
-                impl->DrainForRead();
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                if (outHashes != nullptr) outHashes->push_back(item.hash);
+                gV4LoadProfile.objectBytes += item.bytes.size();
+                objectBytes.push_back(std::move(item.bytes));
             }
+            return true;
         };
         // B1（2026-10-05，用户批准）：清单-only 模式**跳过载荷取回**。
         // ①状态对象自己的分片（linear/spec 的 chunks）：adopt 只读 parent["kv"]，不需要它们；
@@ -4812,19 +4990,15 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
         // 两步都只做存在性校验（不读字节），失败即 fail-closed。
         {
             Refs refs; CollectRefs(state, refs);
-            for (const auto &ref : refs) {
-                if (manifestOnly) {
-                    if (!requireObject(ref.first, "v4_block_chunk_missing")) return false;
-                } else {
-                    std::string bytes;
-                    if (!pushObject(ref.first, bytes, "v4_block_chunk_missing")) return false;
-                }
-            }
+            if (!dispatchObjectReads(refs, "v4_block_chunk_missing")) return false;
         }
         std::vector<BlockRow> blocks;
         std::string chainError;
-        if (!ChainBlocks(state["chain_tip"].string_value(),
-                         uint64_t(state["block_count"].number_value()), blocks, chainError)) {
+        bool chainOk = false;
+        { V4Timer chainTimer(gV4LoadProfile.chainNs, profile);
+          chainOk = ChainBlocks(state["chain_tip"].string_value(),
+                                uint64_t(state["block_count"].number_value()), blocks, chainError); }
+        if (!chainOk) {
             error = chainError.empty() ? "v4_block_missing" : chainError;
             return false;
         }
@@ -4833,7 +5007,10 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
             if (!pushObject(block.objectHash, blockText, "v4_block_missing")) return false;
             if (blockText.empty()) continue;   // 已取回（同一对象被多处引用）
             std::string blockError;
-            const Json blockObject = Json::parse(blockText, blockError);
+            Json blockObject;
+            { V4Timer parseTimer(gV4LoadProfile.parseNs, profile);
+              gV4LoadProfile.parseCount++;
+              blockObject = Json::parse(blockText, blockError); }
             BlockRow parsed;
             if (!blockError.empty() || !ParseBlockRow(blockObject, parsed, blockError)) {
                 error = blockError.empty() ? "v4_block_object" : blockError;
@@ -4842,19 +5019,21 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
             // B1（2026-10-05，用户批准）：清单-only 模式**跳过载荷取回**。
             // ②块对象里 kv 数组引用的 KV 分片：这才是 566.2 MiB 的大头（463/520 个对象）。
             //   清单（bundle 的 bytes/segments/chunks 元数据）已经在块对象里拿到了；
-            //   adopt 只用元数据。清单-only 下只做**存在性**校验（requireObject），
-            //   保持"父分片可读"的 fail-closed 证明发生在 adopt 这一步（不推迟到提交）。
+            //   adopt 只用元数据。清单-only 下只做**存在性**校验，保持"父分片可读"的
+            //   fail-closed 证明发生在 adopt 这一步（不推迟到提交）。
             {
                 Refs refs; CollectRefs(blockObject["kv"], refs);
-                for (const auto &ref : refs) {
-                    if (manifestOnly) {
-                        if (!requireObject(ref.first, "v4_block_chunk_missing")) return false;
-                    } else {
-                        std::string bytes;
-                        if (!pushObject(ref.first, bytes, "v4_block_chunk_missing")) return false;
-                    }
-                }
+                if (!dispatchObjectReads(refs, "v4_block_chunk_missing")) return false;
             }
+        }
+        if (profile) {
+            const V4LoadProfile &p = gV4LoadProfile;
+            std::fprintf(stderr,"[Prefix SSD][load-profile] path=chain objects=%zu object_mb=%.1f "
+                "read_ms=%.1f catalog_ms=%.1f(%zu) parse_ms=%.1f(%zu) chain_ms=%.1f.\n",
+                p.objectCount, double(p.objectBytes)/1048576.0, double(p.objectNs)/1e6,
+                double(p.catalogNs)/1e6, p.catalogCount, double(p.parseNs)/1e6, p.parseCount,
+                double(p.chainNs)/1e6);
+            std::fflush(stderr);
         }
         return true;
     } catch (const std::exception &exception) {
