@@ -1,0 +1,7 @@
+turn1: sent=2026-10-05 16:22:30.368 done=2026-10-05 16:22:50.140 seconds_sent_to_done=19.772 http_status=200 prompt_tokens=16012 cached_tokens=0
+turn2: sent=2026-10-05 16:22:50.141 done=2026-10-05 16:23:04.711 seconds_sent_to_done=14.57 http_status=200 prompt_tokens=16269 cached_tokens=16000
+inter_turn_sleep_configured_s=0.000
+wallclock_turn1_done_to_turn2_sent_s=0.000
+wallclock_turn1_sent_to_turn2_done_s=34.344
+wallclock_turn1_duration_s=19.773
+wallclock_turn2_duration_s=14.572
