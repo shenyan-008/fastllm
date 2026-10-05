@@ -157,18 +157,23 @@ int main(int argc, char **argv) {
     for (int iteration = 1; iteration <= iterations; ++iteration) {
         if (cold) DropPageCache(logPath);
         std::vector<std::string> objects;
+        std::vector<std::string> hashes;
         const IoCounters before = ReadSelfIo();
         const auto loadStart = Clock::now();
-        const bool ok = store->Load(key, identity, objects, error);
+        // A2（2026-10-05，用户批准）：改用多回传摘要的重载。下面用两个独立指纹交叉验证：
+        //   ① ordered_set_fingerprint  = 对**重算**的 Digest(object) 按序拼接再取摘要（与 A1 基线同源）
+        //   ② hashes_set_fingerprint   = 对 **Load 回传的 hashes** 按序拼接再取摘要
+        // 两者必须逐字符相同 ⇒ A2 回传的摘要与字节一一对应且同序。
+        const bool ok = store->Load(key, identity, objects, hashes, error);
         const double loadMs = MsSince(loadStart);
         const IoCounters after = ReadSelfIo();
 
         uint64_t objectBytes = 0;
         for (const auto &object : objects) objectBytes += object.size();
 
-        std::printf("[load-split] iter=%d phase=load ok=%d ms=%.1f objects=%zu "
+        std::printf("[load-split] iter=%d phase=load ok=%d ms=%.1f objects=%zu hashes=%zu "
                     "object_bytes=%llu rchar_delta=%llu read_bytes_delta=%llu error=%s\n",
-                    iteration, int(ok), loadMs, objects.size(),
+                    iteration, int(ok), loadMs, objects.size(), hashes.size(),
                     (unsigned long long)objectBytes,
                     after.rchar - before.rchar, after.readBytes - before.readBytes,
                     error.c_str());
@@ -190,10 +195,23 @@ int main(int argc, char **argv) {
         }
         const double rehashMs = MsSince(shaStart);
         const std::string setFingerprint = DiskPrefixCache::Digest(orderedDigests);
+        // ② 用 Load 回传的摘要算同一个指纹 + 逐条比对（交叉验证 A2）
+        std::string returnedDigests;
+        returnedDigests.reserve(hashes.size() * 65);
+        size_t hashMismatches = 0;
+        for (size_t index = 0; index < hashes.size(); ++index) {
+            returnedDigests += hashes[index];
+            returnedDigests += '\n';
+            if (index >= objects.size() || DiskPrefixCache::Digest(objects[index]) != hashes[index]) {
+                ++hashMismatches;
+            }
+        }
+        const std::string hashesFingerprint = DiskPrefixCache::Digest(returnedDigests);
         std::printf("[load-split] iter=%d phase=rehash_and_store ms=%.1f sha_bytes=%llu map_size=%zu "
-                    "object_count=%zu ordered_set_fingerprint=%s\n",
+                    "object_count=%zu ordered_set_fingerprint=%s hashes_set_fingerprint=%s "
+                    "hash_mismatches=%zu\n",
                     iteration, rehashMs, (unsigned long long)objectBytes, v4Objects.size(),
-                    objects.size(), setFingerprint.c_str());
+                    objects.size(), setFingerprint.c_str(), hashesFingerprint.c_str(), hashMismatches);
         std::fflush(stdout);
     }
     return 0;

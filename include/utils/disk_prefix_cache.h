@@ -207,6 +207,15 @@ public:
     // 传下来（ReadSession::Load 的 id）。
     bool Load(const std::string &key, const std::string &expectedIdentity,
               std::vector<std::string> &objectBytes, std::string &error);
+    // A2（2026-10-05，用户批准）：在带 identity 的重载上多回传**每个对象的摘要**
+    // （与 objectBytes 一一对应、同序）。调用方（ReadSession::Load）本来就按摘要建 map，
+    // 这样就不必对同一份字节再算一遍 SHA-256（T0 实测省 1525 ms）。
+    // 摘要是「已验证结论」的搬运：ObjectBytes 出参前已校验 Digest(body)==hash，
+    // 本重载只把同一个 hash 原样带上，不引入新的信任假设；一一对应由同序 push 保证，
+    // 并有 size 相等的兜底（不符即 fail-closed，报 v4_object_hash_count_mismatch）。
+    bool Load(const std::string &key, const std::string &expectedIdentity,
+              std::vector<std::string> &objectBytes, std::vector<std::string> &objectHashes,
+              std::string &error);
     // S2-4：按 (identity,key) 点查该 live root 的描述符 JSON 原文，替代
     // ReadSession::Load 里的“遍历全部 live 检查点逐条 JSON parse”；缺行返回 false
     // （error=v4_root_missing）。
@@ -358,7 +367,7 @@ private:
     // S2-4：带身份过滤的加载实现体；两个 public Load 重载都委托到它。
     bool LoadWithIdentity(const std::string &key, const std::string &expectedIdentity,
                           std::string &outIdentity, std::vector<std::string> &objectBytes,
-                          std::string &error);
+                          std::vector<std::string> *outHashes, std::string &error);
     // 持有 root 租约后的实现体（§11.2 锁序：先 lifecycle，再 append）。
     bool CommitBareLocked(const std::string &key, const std::string &identity,
                           std::vector<Object> &objects, uint64_t *outSequence,

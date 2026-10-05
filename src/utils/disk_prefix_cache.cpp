@@ -1850,14 +1850,18 @@ Json DiskPrefixCache::ReadSession::Load(const std::string &key,const std::string
     Check(IsDigest(id),"invalid_checkpoint_identity");
     if (state->owner->v4Mode) {
         state->v4Objects.clear();
-        std::string v4Error; std::vector<std::string> objects;
+        std::string v4Error; std::vector<std::string> objects; std::vector<std::string> objectHashes;
         // S2-4：把本次请求的 identity 显式传给 Load。旧签名只按 key 取“最新 sequence”的
         // root，同一 key 属于不同 identity 时会解析到别人的 root（错误命中）。
-        if (!state->owner->v4->Load(key,id,objects,v4Error)) {
+        // A2（2026-10-05，用户批准）：改用多回传摘要的重载，下面直接用它建映射，
+        // 不再对同一份字节重算一遍 SHA-256（T0 实测省 1525 ms）。
+        if (!state->owner->v4->Load(key,id,objects,objectHashes,v4Error)) {
             Check(false,v4Error.empty()?"v4_load_failed":v4Error.c_str());
             return Json();
         }
-        for (const auto &bytes:objects) state->v4Objects[DiskPrefixCache::Digest(bytes)]=bytes;
+        for (size_t index = 0; index < objects.size(); ++index) {
+            state->v4Objects[objectHashes[index]] = std::move(objects[index]);
+        }
         // S2-4：改为按 (identity,key) 点查描述符，替代旧的“遍历全部 live 检查点、
         // 逐条 Json::parse”全表路径（r7 实测每次 lookup 约 4300 次 parse）。
         std::string metadata,v4MetaError;
@@ -4596,24 +4600,46 @@ bool DiskPrefixV4Store::Load(const std::string &key, std::string &identity,
                              std::vector<std::string> &objectBytes, std::string &error) {
     // S2-4：旧签名行为保持不变——不过滤 identity（等价于历史行为），仅供既有调用方
     // 与测试使用；新代码请用带 expectedIdentity 的重载。
-    return LoadWithIdentity(key, std::string(), identity, objectBytes, error);
+    return LoadWithIdentity(key, std::string(), identity, objectBytes, nullptr, error);
 }
 
 bool DiskPrefixV4Store::Load(const std::string &key, const std::string &expectedIdentity,
                              std::vector<std::string> &objectBytes, std::string &error) {
     std::string observedIdentity;
-    return LoadWithIdentity(key, expectedIdentity, observedIdentity, objectBytes, error);
+    return LoadWithIdentity(key, expectedIdentity, observedIdentity, objectBytes, nullptr, error);
+}
+
+bool DiskPrefixV4Store::Load(const std::string &key, const std::string &expectedIdentity,
+                             std::vector<std::string> &objectBytes,
+                             std::vector<std::string> &objectHashes, std::string &error) {
+    // A2（2026-10-05，用户批准）：多回传对象摘要，供调用方免去重算 SHA-256。
+    objectHashes.clear();
+    std::string observedIdentity;
+    if (!LoadWithIdentity(key, expectedIdentity, observedIdentity, objectBytes, &objectHashes, error)) {
+        objectHashes.clear();
+        return false;
+    }
+    // 一一对应是同序 push 的结构性结果；这里兜一道，防将来改动把两者错位 ⇒ fail-closed。
+    if (objectHashes.size() != objectBytes.size()) {
+        objectHashes.clear();
+        objectBytes.clear();
+        error = "v4_object_hash_count_mismatch";
+        return false;
+    }
+    return true;
 }
 
 bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                                          const std::string &expectedIdentity,
                                          std::string &identity,
                                          std::vector<std::string> &objectBytes,
+                                         std::vector<std::string> *outHashes,
                                          std::string &error) {
     impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
     error.clear();
     try {
         objectBytes.clear();
+        if (outHashes != nullptr) outHashes->clear();
         // S2-4：旧实现只按 key 取 "sequence 最新" 的 root，同一 key 属于不同 identity 时
         // 会解析到别人的 root（错误命中）。带 expectedIdentity 时把 identity 加进 WHERE。
         std::string sql = "SELECT identity,root FROM roots WHERE key=? AND live=1";
@@ -4635,6 +4661,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                 std::string bytes;
                 if (!impl->ObjectBytes(entry.hash, bytes, error)) return false;
                 if (bytes.size() != entry.bytes) { error = "v4_object_size"; return false; }
+                if (outHashes != nullptr) outHashes->push_back(entry.hash);   // A2：同序回传摘要
                 objectBytes.push_back(std::move(bytes));
             }
             return true;
@@ -4649,6 +4676,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
             error = "v4_root_object";
             return false;
         }
+        if (outHashes != nullptr) outHashes->push_back(rootHash);   // A2：同序回传摘要
         objectBytes.push_back(rootText);
         std::set<std::string> fetched{rootHash};
         // 方案1（2026-10-02 用户批准；对齐 SGLang HiCache writing_check 的"读己所写"语义）：
@@ -4666,6 +4694,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
             for (;;) {
                 std::string attemptError;
                 if (impl->ObjectBytes(hash, out, attemptError)) {
+                    if (outHashes != nullptr) outHashes->push_back(hash);   // A2：同序回传摘要
                     objectBytes.push_back(out);
                     return true;
                 }
