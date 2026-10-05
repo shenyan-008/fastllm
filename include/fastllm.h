@@ -750,6 +750,15 @@ namespace fastllm {
             // 每个页面的引用计数
             std::vector<int> pageRefCount;
 
+            // 【回收前钩子，2026-10-05 用户令"一步一步脚踏实地 + 允许参考业界成熟方案"】
+            // 位置与职责照抄 vLLM 的 `OffloadingManager`（vllm/v1/kv_offload/base.py:234）：
+            // 页池不认识模型、也不认识"内存层"，所以**只负责在回收一页之前问一声**；
+            // 由模型层（qwen3_5）注册进来的回调去决定要不要把内容搬走、搬到哪。
+            // 用户要求第 2 步 = "显存腾位置时搬进内存（不许扔）"，这里就是那个"腾位置"的出口。
+            // **未注册时什么都不做** ⇒ 行为与既有实现逐字节相同（零行为变更）。
+            // 参数：(页号, 该页身份 pageHash)。页内容由注册方自行从 cudaData 取。
+            std::function<void(int, uint64_t)> onRecyclePage;
+
             // Trie树缓存管理
             CacheTrieNode *trieRoot = nullptr;
             std::unordered_map<int, CacheTrieNode*> pageToTrieNode;

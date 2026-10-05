@@ -5955,6 +5955,15 @@ namespace fastllm {
                     this->triePages[i] = this->triePages.back();
                     this->triePages.pop_back();
                     this->triePagesSet.erase(pageIndex);
+                    // 【回收前钩子，2026-10-05 用户令第 2 步】在内容被丢弃之前问一声。
+                    // 位置照抄 vLLM `OffloadingManager`（vllm/v1/kv_offload/base.py:234）
+                    // 与 SGLang `_evict_device_leaf`（unified_radix_cache.py:796-808）：
+                    // **回收点触发搬运**，不是另起一套异步扫描。
+                    // 身份取自已留下的 `pageHash`（SGLang node.rs:166 `pub key: K` 的同位物）。
+                    // 未注册回调 ⇒ 什么都不做 ⇒ 行为与既有实现逐字节相同。
+                    if (this->onRecyclePage) {
+                        this->onRecyclePage(pageIndex, it->second->pageHash);
+                    }
                     RemoveTrieLeaf(it->second, pageIndex, this->pageToTrieNode);
                     // 【一本账·淘汰世代】淘汰了一个叶子 ⇒ 一段前缀从账本上消失
                     this->evictionEpoch++;
