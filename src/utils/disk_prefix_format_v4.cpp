@@ -547,21 +547,35 @@ std::vector<char> EncodeObjectBatchPayload(const std::vector<ObjectEntry> &entri
     return out;
 }
 
-bool DecodeObjectBatchPayload(const char *data, size_t size,
-                              std::vector<ObjectEntry> &entries, std::string &payload,
-                              std::string &error) {
+bool DecodeObjectBatchPayloadView(const char *data, size_t size,
+                                  std::vector<ObjectEntry> &entries,
+                                  uint64_t &regionStart, uint64_t &regionBytes,
+                                  std::string &error) {
     entries.clear();
-    payload.clear();
+    regionStart = 0;
+    regionBytes = 0;
     uint64_t region = 0;
     if (!DecodeObjectTable(data, size, entries, region, error)) return false;
     const uint64_t tableBytes = 16ull + uint64_t(entries.size()) * 88ull;
-    const uint64_t regionStart = AlignTo8(tableBytes);
+    regionStart = AlignTo8(tableBytes);
     if (regionStart > size || region > size - regionStart) {
         return Fail(error, "v4_batch_payload_bounds");
     }
     // The declared region must be exactly the bytes present: a trailing gap
     // would let a later reader attribute unknown bytes to an object.
     if (regionStart + region != size) return Fail(error, "v4_batch_payload_size");
+    regionBytes = region;
+    return true;
+}
+
+bool DecodeObjectBatchPayload(const char *data, size_t size,
+                              std::vector<ObjectEntry> &entries, std::string &payload,
+                              std::string &error) {
+    entries.clear();
+    payload.clear();
+    uint64_t regionStart = 0, region = 0;
+    // 与 View 变体共用同一套校验（错误串不变）；本函数只是额外把区域拷出来。
+    if (!DecodeObjectBatchPayloadView(data, size, entries, regionStart, region, error)) return false;
     payload.assign(data + regionStart, size_t(region));
     return true;
 }

@@ -2293,6 +2293,7 @@ using fastllm::prefix_v4::DecodeCommit;
 using fastllm::prefix_v4::DecodeErase;
 using fastllm::prefix_v4::DecodeMetadata;
 using fastllm::prefix_v4::DecodeObjectBatchPayload;
+using fastllm::prefix_v4::DecodeObjectBatchPayloadView;
 using fastllm::prefix_v4::DecodeObjectList;
 using fastllm::prefix_v4::DecodePrepare;
 using fastllm::prefix_v4::EncodeCommit;
@@ -2362,7 +2363,12 @@ bool V4ReadRecord(const fs::path &path, uint64_t offset, prefix_v4::RecordHeader
 // 实测指纹（trace-stall-a2 重启自检）：单线程 ~105% CPU、纯用户态；perf 命中
 // sha256_block_data_order_avx2 19% / memcpy 9%；/proc/<pid>/io 的 rchar ≈ 1.17 GB/s 且
 // read_bytes 不变；58 个检查点累计 rchar ≈ 220 GB，而库实际只有 ~11 GB。
-// 修法：以 (路径, 记录偏移) 为键缓存**最后一条**已校验通过的记录，命中即复用（含已校验结论）。
+// 修法（2026-10-05 A1，用户批准；在原「单槽」基础上扩为**多槽**）：以 (路径, 记录偏移) 为键缓存
+// **最近 kV4RecordCacheSlots 条**已校验通过的记录，命中即复用（含已校验结论）。
+// 为什么必须多槽（T0 实测，2026-10-05）：Load() 按对象逐个查 hash，而一个检查点的对象分布在
+// ~82 条记录里（记录均长 7.52 MB）；单槽对「跨记录交替取数」几乎全 miss —— 520 个对象触发
+// **467 次整记录读**、rchar **3351 MiB**，而唯一记录只有 **606 MiB**（放大 5.92×）。
+// 扩为 16 槽后，只要工作集 ≤16 条记录，每条记录就只被读一次。语义完全不变。
 // 安全性：v4 日志是 append-only，旧记录的字节永不被改写（ERASE 只改目录投影），因此
 // 同偏移的内容恒定；用 thread_local 免加锁、无跨线程竞态。
 // 生命周期：返回的指针指向线程本地缓存，在**同线程下一次调用本函数之前**有效；
@@ -2377,7 +2383,10 @@ bool V4ReadRecord(const fs::path &path, uint64_t offset, prefix_v4::RecordHeader
 //   (a) 缓存键加入**文件身份**：inode + 大小 + mtime(ns)；取不到身份时**永不命中**（安全侧）。
 //   (b) 提供显式失效入口 V4InvalidateRecordCache()，在 Open / 重建 / 压缩 处调用。
 // 只清**本线程**的槽：缓存本身是 thread_local，跨线程清空需要全局同步；而 (a) 已覆盖其余线程。
-struct V4RecordCache {
+// A1（2026-10-05，用户批准）：槽位数。内存上界 = 16 × ≤16 MiB（实测记录均长 7.52 MB）
+//   ⇒ 约 120 MiB，线程本地、有界；相对本进程已持有的 ~566 MiB 对象字节可忽略。
+constexpr size_t kV4RecordCacheSlots = 16;
+struct V4RecordCacheEntry {
     std::string path;
     uint64_t offset = UINT64_MAX;
     uint64_t inode = 0;
@@ -2385,15 +2394,22 @@ struct V4RecordCache {
     int64_t mtimeNs = 0;
     std::string payload;
 };
+struct V4RecordCache {
+    V4RecordCacheEntry entries[kV4RecordCacheSlots];
+    size_t next = 0;   // 环形替换位置
+};
 inline V4RecordCache &V4RecordCacheSlot() {
     static thread_local V4RecordCache slot;
     return slot;
 }
 inline void V4InvalidateRecordCache() {
-    V4RecordCache &slot = V4RecordCacheSlot();
-    slot.path.clear();
-    slot.offset = UINT64_MAX;
-    slot.payload.clear();
+    V4RecordCache &cache = V4RecordCacheSlot();
+    for (size_t i = 0; i < kV4RecordCacheSlots; ++i) {
+        cache.entries[i].path.clear();
+        cache.entries[i].offset = UINT64_MAX;
+        cache.entries[i].payload.clear();
+    }
+    cache.next = 0;
 }
 inline bool V4FileIdentity(const fs::path &path, uint64_t *inode, uint64_t *size, int64_t *mtimeNs) {
     struct stat st {};
@@ -2413,21 +2429,28 @@ const std::string *V4ReadRecordCached(const fs::path &path, uint64_t offset, std
     uint64_t inode = 0, size = 0;
     int64_t mtimeNs = 0;
     const bool haveIdentity = V4FileIdentity(path, &inode, &size, &mtimeNs);
-    // 命中：路径 + 偏移 + **文件身份**全部一致（见上方 (a)）。
-    if (haveIdentity && cache.offset == offset && cache.path == key &&
-        cache.inode == inode && cache.size == size && cache.mtimeNs == mtimeNs) {
-        return &cache.payload;   // 命中：零磁盘读、零 SHA-256
+    // 命中：路径 + 偏移 + **文件身份**全部一致（见上方 (a)）。多槽线性扫描（≤16 条，开销可忽略）。
+    // 返回的指针在**该槽被环形替换之前**一直有效（比原来的「下一次调用前」更强）；
+    // ObjectBytes 取到后当次用完即弃、不递归，故零拷贝安全。
+    for (size_t i = 0; i < kV4RecordCacheSlots; ++i) {
+        const V4RecordCacheEntry &entry = cache.entries[i];
+        if (haveIdentity && entry.offset == offset && entry.path == key &&
+            entry.inode == inode && entry.size == size && entry.mtimeNs == mtimeNs) {
+            return &entry.payload;   // 命中：零磁盘读、零 SHA-256
+        }
     }
     prefix_v4::RecordHeader header;
     std::string fresh;
     if (!V4ReadRecord(path, offset, header, fresh, error)) return nullptr;
-    cache.path = key;
-    cache.offset = offset;
-    cache.inode = inode;
-    cache.size = size;
-    cache.mtimeNs = mtimeNs;
-    cache.payload = std::move(fresh);   // ≤ kMaxPackedPayloadBytes (16 MiB)
-    return &cache.payload;
+    V4RecordCacheEntry &entry = cache.entries[cache.next];
+    cache.next = (cache.next + 1) % kV4RecordCacheSlots;
+    entry.path = key;
+    entry.offset = offset;
+    entry.inode = inode;
+    entry.size = size;
+    entry.mtimeNs = mtimeNs;
+    entry.payload = std::move(fresh);   // ≤ kMaxPackedPayloadBytes (16 MiB)
+    return &entry.payload;
 }
 } // namespace
 
@@ -3609,16 +3632,26 @@ struct DiskPrefixV4Store::Impl {
         const std::string *payloadPtr = V4ReadRecordCached(logPath, query.Number(2), error);
         if (payloadPtr == nullptr) return false;
         const std::string &payload = *payloadPtr;
+        // A1b（2026-10-05，用户批准）：改用**零拷贝的 View 变体** —— 原来每取一个对象都要
+        // DecodeObjectBatchPayload 把整条记录 region 拷一遍（T0 实测 520 次 ≈ 3.9 GB memcpy +
+        // 约 98 万次缺页）。现在只解析对象表拿到区域偏移，再**只**把目标对象拷出来。
+        // 校验与错误串完全不变：仍逐对象重算摘要（fail-closed），未匹配仍报 v4_object_mismatch。
         std::vector<ObjectEntry> entries;
-        std::string region;
-        if (!DecodeObjectBatchPayload(payload.data(), payload.size(), entries, region, error)) {
+        uint64_t regionStart = 0, regionBytes = 0;
+        if (!DecodeObjectBatchPayloadView(payload.data(), payload.size(), entries,
+                                          regionStart, regionBytes, error)) {
             return false;
         }
         for (const auto &entry : entries) {
             if (entry.hash != hash) continue;
-            const std::string body = region.substr(size_t(entry.offset), size_t(entry.bytes));
+            // DecodeObjectTable 已保证 offset/bytes 落在 region 内；这里再兜一道，越界即 fail-closed。
+            if (entry.offset > regionBytes || entry.bytes > regionBytes - entry.offset) {
+                error = "v4_object_mismatch";
+                return false;
+            }
+            std::string body(payload, size_t(regionStart + entry.offset), size_t(entry.bytes));
             if (DiskPrefixCache::Digest(body) != hash) { error = "v4_object_checksum"; return false; }
-            out = body;
+            out = std::move(body);
             return true;
         }
         error = "v4_object_mismatch";
