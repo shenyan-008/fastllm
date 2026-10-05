@@ -2722,11 +2722,31 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         // 让真正可恢复的较短检查点不被拖累；不删除任何行（只是不选它）。
         // 仅当描述符可解析（metadata 是对象）时判定；v3/解析失败 ⇒ 不跳（交给 Import 如实报错）。
         int statelessRows = 0;
+        // 【业界式「L3 实时问一次」2026-10-05，用户批准】对标 SGLang HiCache 官方设计原文：
+        //   "HiRadixTree does **not** store or continuously synchronize metadata for L3 KV cache.
+        //    Instead, when accessing L3 data, it **queries the backend in real time**."
+        // 旧写法是"每个长度各发一条 SQL"：1 次 CheckpointLengths + N 次 ListCheckpoints（N≈23），
+        // 且**不管本前缀命不命中都要发完**（长度列表是全 family 的）。
+        // 现在把 N 次收成**一次** `MatchPrefixes`（一条 SQL，走 checkpoints_prefix 索引）。
+        // **语义与旧写法逐条等价**，已由 T0 探针 `evidence/tools/ssd_match_prefixes_probe.cpp`
+        // 在 **132 条全量行**上对拍 PASS（old_path_rows == new_path_rows == 132）。
+        // 注意：`MatchPrefixes` 按精确 (prefix,length) 对过滤 —— 旧写法的 maximum=length 理论上
+        // 允许 length' < length 且摘要相同，但那需要不同长度的前缀摘要相撞，实际不可能。
+        std::vector<std::pair<int,std::string> > wantedPrefixes;
         for (int length : lengths) {
             if (length <= memoryLength) continue;
-            auto matching = store->ListCheckpoints("",family,length,"prefix",Prefix(ctx,length));
-            if (matching.empty()) ++absentPrefixes;
-            for (auto &entry : matching) {
+            wantedPrefixes.push_back(std::make_pair(length,Prefix(ctx,length)));
+        }
+        std::map<int,std::vector<DiskPrefixCache::Checkpoint> > matchedByLength;
+        if (!wantedPrefixes.empty()) {
+            for (auto &entry : store->MatchPrefixes(family,wantedPrefixes,"prefix"))
+                matchedByLength[entry.length].push_back(std::move(entry));
+        }
+        for (int length : lengths) {
+            if (length <= memoryLength) continue;
+            auto found = matchedByLength.find(length);
+            if (found == matchedByLength.end() || found->second.empty()) { ++absentPrefixes; continue; }
+            for (auto &entry : found->second) {
                 if (entry.metadata.is_object() &&
                     !DiskPrefixCache::IsDigest(entry.metadata["state"].string_value())) {
                     ++statelessRows; continue;

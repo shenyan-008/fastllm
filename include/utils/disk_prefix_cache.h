@@ -124,6 +124,21 @@ public:
         const std::string &kind = "prefix", const std::string &prefix = "") const;
     std::vector<int> CheckpointLengths(const std::string &familyIdentity, int maxLength,
         const std::string &kind = "prefix") const;
+    // 【业界式「L3 实时问一次」2026-10-05，用户批准】对标 SGLang HiCache 官方设计原文：
+    //   "HiRadixTree does **not** store or continuously synchronize metadata for L3 KV cache.
+    //    Instead, when accessing L3 data, it **queries the backend in real time**."
+    // 本函数就是那"一次查询"：给定候选 (长度, 该长度的前缀摘要) 列表，**一条 SQL** 回答
+    // "这些前缀里哪些在库里、各自对应哪个 identity/key/长度"。
+    //
+    // 取代模型侧现在的 "1 次 CheckpointLengths + N 次 ListCheckpoints"（N≈23 ⇒ 约 24 条 SQL/请求）。
+    // **语义与逐长度 ListCheckpoints 逐条等价**（同 kind/family/live 过滤；同 length 降序 + created 升序），
+    // 由 T0 探针**逐条对拍**验证（用旧接口的结果当基准，喂给新接口，要求输出完全相同）。
+    //
+    // 纯新增：不改盘上格式、不加列/表（走已有的 `checkpoints_prefix` 索引）。
+    // 空 `prefixes` ⇒ 返回空。base/derived 与 `Checkpoint` 同构，便于调用方零改动接排序逻辑。
+    std::vector<Checkpoint> MatchPrefixes(const std::string &familyIdentity,
+        const std::vector<std::pair<int, std::string>> &prefixes,
+        const std::string &kind = "prefix") const;
     // Calling thread must not hold sessions. Reconstructs references from
     // commits and reclaims interrupted writes and unreachable objects.
     void RebuildIndex();
@@ -288,6 +303,12 @@ public:
     std::vector<CheckpointRow> ListCheckpoints(const std::string &exactIdentity,
         const std::string &familyIdentity, int maxLength, const std::string &kind,
         const std::string &prefix) const;
+    // 见 DiskPrefixCache::MatchPrefixes 的说明。走 `checkpoints_prefix(kind,family,prefix,length)` 索引，
+    // 一条 SQL 用行值 IN（`(prefix,length) IN (VALUES (?,?),…)`）问完全部候选。
+    // **要求 SQLite ≥ 3.15**（行值支持）；本项目 CMake 用系统 sqlite（实测 CLI 3.53.2）。
+    std::vector<CheckpointRow> MatchPrefixes(const std::string &familyIdentity,
+        const std::vector<std::pair<int, std::string>> &prefixes,
+        const std::string &kind) const;
     // -----------------------------------------------------------------------
     // Route B（2026-10-02）：按块索引/恢复。
     // 每个 256-token 块一条 `blocks` 行（catalog 投影，重建时从控制日志里的块对象复原）：

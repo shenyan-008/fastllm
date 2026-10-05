@@ -2222,6 +2222,51 @@ std::vector<DiskPrefixCache::Checkpoint> DiskPrefixCache::ListCheckpoints(const 
     }
     return result;
 }
+std::vector<DiskPrefixCache::Checkpoint> DiskPrefixCache::MatchPrefixes(
+        const std::string &family,const std::vector<std::pair<int,std::string> > &prefixes,
+        const std::string &kind) const {
+    // 【业界式「L3 实时问一次」2026-10-05，用户批准】见头文件说明。
+    // 语义与"逐长度 ListCheckpoints"**逐条等价**，由 T0 探针逐条对拍验证。
+    Check(IsDigest(family) && (kind=="prefix" || kind=="encoder"),"invalid_checkpoint_query");
+    for (size_t i = 0; i < prefixes.size(); ++i)
+        Check(prefixes[i].first > 0 && IsDigest(prefixes[i].second),"invalid_checkpoint_query");
+    if (prefixes.empty()) return std::vector<Checkpoint>();
+    if (impl->v4Mode) {
+        std::vector<Checkpoint> result;
+        for (const auto &row:impl->v4->MatchPrefixes(family,prefixes,kind)) {
+            Checkpoint value;
+            value.key=row.key; value.identity=row.identity;
+            value.familyIdentity=row.familyIdentity; value.kind=row.kind;
+            value.length=row.length; value.kvDtype=row.kvDtype;
+            value.provenance=row.provenance; value.createdNs=row.createdNs;
+            // 与 ListCheckpoints 同口径：把描述符原文带出来（解析失败 ⇒ metadata 为 null）
+            std::string metadataError;
+            value.metadata=Json::parse(row.metadata,metadataError);
+            result.push_back(std::move(value));
+        }
+        return result;
+    }
+    Lease lease(impl->root/".lease",LOCK_SH); Database db(impl->dbPath);
+    std::string sql="SELECT key,identity,family,kind,length,dtype,provenance,created,prefix FROM checkpoints "
+                    "WHERE kind=? AND family=? AND prefix IN (";
+    for (size_t i = 0; i < prefixes.size(); ++i) sql += (i==0?"?":",?");
+    sql+=") ORDER BY length DESC,created ASC";
+    std::set<std::pair<int,std::string> > wanted;
+    for (size_t i = 0; i < prefixes.size(); ++i) wanted.insert(prefixes[i]);
+    Statement query(db.value,sql.c_str());
+    int parameter=1;
+    query.Text(parameter++,kind); query.Text(parameter++,family);
+    for (size_t i = 0; i < prefixes.size(); ++i) query.Text(parameter++,prefixes[i].second);
+    std::vector<Checkpoint> result;
+    while (query.Row()) {
+        Checkpoint value; value.key=query.Text(0); value.identity=query.Text(1); value.familyIdentity=query.Text(2);
+        value.kind=query.Text(3); value.length=int(query.Number(4)); value.kvDtype=query.Text(5);
+        value.provenance=query.Text(6); value.createdNs=query.Number(7);
+        if (wanted.find(std::make_pair(value.length,query.Text(8)))==wanted.end()) continue;   // 精确对过滤
+        result.push_back(std::move(value));
+    }
+    return result;
+}
 void DiskPrefixCache::SelfCheckStorage() {
     if (impl->v4Mode && impl->v4) impl->v4->SelfCheck();
 }
@@ -4969,6 +5014,57 @@ DiskPrefixV4Store::ListCheckpoints(const std::string &exact, const std::string &
         row.provenance = query.Text(8);
         row.createdNs = query.Number(9);
         row.prefix = query.Text(10);
+        result.push_back(std::move(row));
+    }
+    return result;
+}
+
+std::vector<DiskPrefixV4Store::CheckpointRow> DiskPrefixV4Store::MatchPrefixes(
+        const std::string &familyIdentity,
+        const std::vector<std::pair<int, std::string>> &prefixes,
+        const std::string &kind) const {
+    // 【业界式「L3 实时问一次」2026-10-05，用户批准】对标 SGLang HiCache 官方原文
+    // "it queries the backend in real time"。本函数把"逐长度各发一条 SQL"（1+N≈24 条）
+    // 收成**一条 SQL**。
+    //
+    // 为什么不用行值 `(prefix,length) IN (VALUES (?,?),…)`：那个语法要求 SQLite ≥ 3.15，
+    // 而本仓用的是系统 sqlite（实测 CLI 3.53.2，但**未在链接产物上验证过**，见 S3 的不确定项④）。
+    // 这里改用**必然可用**的写法：`c.prefix IN (?,?,…)` 仍然命中
+    // `checkpoints_prefix(kind,family,prefix,length)` 索引的 (kind,family,prefix) 前缀，
+    // 然后在 C++ 里按**精确 (prefix,length) 对**过滤 ⇒ 与旧的"逐长度 ListCheckpoints"
+    // **逐条等价**（旧的 maximum 参数是 length<=ℓ，但传进来的 prefix 就是 ℓ 的摘要，
+    // 不同长度撞同一摘要不可能，故等价于精确匹配）。
+    std::vector<CheckpointRow> result;
+    if (prefixes.empty()) return result;
+    impl->DrainForRead();   // 与 ListCheckpoints/CheckpointLengths 同口径：必须先看到已受理的提交
+    std::string sql = "SELECT c.key,c.identity,c.metadata,c.sequence,c.family,c.kind,"
+                      "c.length,c.dtype,c.provenance,c.created,c.prefix "
+                      "FROM checkpoints c "
+                      "JOIN roots r ON r.identity=c.identity AND r.key=c.key "
+                      "WHERE r.live=1 AND c.kind=? AND c.family=? AND c.prefix IN (";
+    for (size_t i = 0; i < prefixes.size(); ++i) sql += (i == 0 ? "?" : ",?");
+    sql += ") ORDER BY c.length DESC,c.created ASC";
+    std::set<std::pair<int, std::string>> wanted;
+    for (const auto &entry : prefixes) wanted.insert(entry);
+    Statement query(impl->database->value, sql.c_str());
+    int parameter = 1;
+    query.Text(parameter++, kind);
+    query.Text(parameter++, familyIdentity);
+    for (const auto &entry : prefixes) query.Text(parameter++, entry.second);
+    while (query.Row()) {
+        CheckpointRow row;
+        row.key = query.Text(0);
+        row.identity = query.Text(1);
+        row.metadata = query.Text(2);
+        row.sequence = query.Number(3);
+        row.familyIdentity = query.Text(4);
+        row.kind = query.Text(5);
+        row.length = int(query.Number(6));
+        row.kvDtype = query.Text(7);
+        row.provenance = query.Text(8);
+        row.createdNs = query.Number(9);
+        row.prefix = query.Text(10);
+        if (wanted.find({row.length, row.prefix}) == wanted.end()) continue;   // 精确对过滤
         result.push_back(std::move(row));
     }
     return result;
