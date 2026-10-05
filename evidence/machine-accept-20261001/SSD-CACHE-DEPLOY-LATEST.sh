@@ -28,7 +28,14 @@ export SSD_LIB="$REPO/build-rewrite/tools/ftllm/libfastllm_tools.so"
 export TMPDIR="$RUN/tmp" CUDA_CACHE_PATH="$RUN/cuda-cache" \
        TRITON_CACHE_DIR="$RUN/triton-cache" XDG_CACHE_HOME="$RUN/xdg-cache"
 # —— SSD 前缀缓存开关（显式写死，不靠源码默认值）——
-export FASTLLM_PREFIX_CACHE_SELFCHECK=1
+# —— 启动自检：**生产不启用**（2026-10-05 用户令「这个必须对标」）——
+# 依据：业界四家（vLLM / SGLang / LMCache / Dynamo KVBM）都不做「启动期全量内容审计」；
+#   我们的 SelfCheckStorage() 每次起服把**每一个检查点完整 Load 一遍** = 实读 ≈692 GB、
+#   约 330 s 核时，并与第一个请求的 Load 争 CPU/内存带宽（实测多出约 2162 ms）。
+#   详见 evidence/machine-accept-20261001/PLAN-20261005-SSD-HIT-PATH.md §3.4 / §10 与 EXPERIENCE.md。
+# 验收（门⑦「已发布==可恢复」）时才需要它：验收链 evidence/tools/run_one_session.sh 默认开启，
+#   且必须**全量**（禁止用 SELFCHECK_MAX=小数字 拿部分当通过，合同 §1⑦ / EXPERIENCE.md:473）。
+# export FASTLLM_PREFIX_CACHE_SELFCHECK=1
 export FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL=${SSD_INTERVAL:-256}
 export FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS=8
 
