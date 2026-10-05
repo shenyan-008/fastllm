@@ -64,6 +64,8 @@
 
 namespace fastllm {
 
+    static void Qwen35StopSpillWorker(Qwen3_5Model *model);
+
 #ifdef USE_CUDA
     // Query the existing SM70 backend without including CUDA runtime types in
     // this C++ translation unit. Defined in awq_sm70/fastllm-awq-sm70.cu.
@@ -4849,28 +4851,6 @@ namespace fastllm {
             bool transposed = false;
         };
 
-        // 【L2：显存 → 内存溢出，2026-10-05 用户令"立刻马上做"】
-        // 目标（对标业界三层）：L1 = 显存页池；L2 = 主机内存里的 KV 副本；L3 = SSD。
-        // 现状缺口：全注意力 KV **没有 L2** —— `TryRecordPagedPrefixCacheExtra` 只拷线性层
-        //   （`if (!Qwen35LayerIsLinearAttention(...)) continue;`），显存页满时整段 KV 直接落盘。
-        // 本结构 = 一条检查点的 L2 副本：按 (layer, device) 保存**整块分页缓冲的前 cachedPages 页**。
-        // 拷的是 `Data::cudaData` 的连续 `[maxPages, pageLen, numHeads, headDim]` 缓冲前缀 ——
-        // 与页池布局逐字一致，恢复时反向拷回即可（dtype 不变：fp8 存 fp8）。
-        struct Qwen35PagedKVHostCopy {
-            int layer = -1;
-            int device = -1;
-            int keyFlag = 0;          // 0 = K(first)，1 = V(second)：**显式记录，不靠顺序猜**
-            int storedPages = 0;
-            int pageLen = 0;
-            uint64_t pageBytes = 0;   // 每页字节（含全部 head × headDim，dtype 不变）
-            DataType dataType = DataType::FLOAT16;
-            std::vector<uint8_t> hostBytes;   // 主机字节（朴素容器，不做 Data 的字节推算）
-            // 【读侧前提 2026-10-05】恢复时必须知道"这份字节覆盖哪段前缀、页号怎么排"：
-            //   prefixTokens = 副本覆盖的 token 前缀（按前缀命中）
-            //   pageIds      = 对应的**有序**页号（第 p 页在池里的 id），恢复时按它拷回
-            std::vector<int> prefixTokens;
-            std::vector<int> pageIds;
-        };
 
         struct Qwen35LinearPrefixSnapshotLayer {
             bool linear = false;
@@ -4896,14 +4876,6 @@ namespace fastllm {
             std::vector<int> dflashProposalTokens;
             std::vector<int> dflashProposalCandidateIds;
             std::vector<float> dflashProposalCandidateProbs;
-            // 【L2：显存 → 内存溢出，2026-10-05 用户令】本检查点的**全注意力 KV 主机副本**。
-            // 语义：把页池里 `[0, cachedLen/pageLen)` 页的整块 KV 按 (layer, 页池) 拷进主机内存，
-            // 使"显存放不下 / 页被回收"时仍有 L2 可用，而不必落到 SSD。
-            // 只声明、默认不填充（受 env 门控）⇒ 未开启时**零行为变更**。
-            std::vector<Qwen35PagedKVHostCopy> pagedKV;
-            // 【异步捕获 2026-10-05，用户批准方案 A】`pagedKV` 由**后台线程**填充，而读路径
-            // （Query/Restore）会在请求线程同时读它 ⇒ 必须互斥。mutable：读侧是 const 方法。
-            mutable std::mutex pagedKVMutex;
         };
 
         static std::mutex &Qwen35LinearPrefixSnapshotsMutex() {
@@ -9300,6 +9272,7 @@ namespace fastllm {
         // Linear slot Data objects keep raw PagedCacheManager pointers. Stop
         // model work and destroy all request contexts before deleting pools.
         ShutdownRuntime();
+        Qwen35StopSpillWorker(this);
         // 方案 §13 第 5 条：必须先停掉持久缓存的 worker（及其内部的协调器/
         // 哈希池），再销毁 CUDA/model。persistentPrefixCache 是 shared_ptr 成员，
         // 若只靠成员析构，Stop() 会发生在下面 CUDA 拆解**之后**，后台线程可能
@@ -10189,6 +10162,9 @@ namespace fastllm {
             }
         }
 #endif
+        // Register only after the final serving warmup/possible pool resize.
+        // The normal AutoWarmup path never called the old Initialize hook.
+        InstallPagedSpillHooks();
     }
 
     PagedCacheManager* Qwen3_5Model::GetPagedKVCacheManager(int layerIndex, bool isKey) const {
@@ -10280,50 +10256,10 @@ namespace fastllm {
                Qwen35MtpSupportsGenerationConfig(context->generationConfig);
     }
 
-    // 【L2 固定容量池 + LRU 淘汰，2026-10-05】对标 SGLang `pool_host/base.py`：
-    //   主机池是**固定容量**（`size = device_capacity * ratio`），`alloc` 装不下就返回 None，
-    //   由上层淘汰腾地方（`available_size` / `free`）。
-    //   我们照此实现：`FASTLLM_PREFIX_CACHE_L2_HOST_KV_MB` = **池容量**（不是"每条上限"），
-    //   入池前先按 LRU（`lastUse`）淘汰最旧条目，直到装得下。
-    static std::mutex &Qwen35L2HostKVPoolMutex() {
-        static auto *mutex = new std::mutex();
-        return *mutex;
-    }
-    struct Qwen35L2HostKVEntry {
-        uint64_t id = 0;
-        uint64_t bytes = 0;
-        uint64_t lastUse = 0;
-    };
-    static std::map<uint64_t, Qwen35L2HostKVEntry> &Qwen35L2HostKVPool() {
-        static auto *pool = new std::map<uint64_t, Qwen35L2HostKVEntry>();
-        return *pool;
-    }
-    static uint64_t &Qwen35L2HostKVPoolBytes() {
-        static uint64_t bytes = 0;
-        return bytes;
-    }
-    static uint64_t &Qwen35L2HostKVClock() {
-        static uint64_t clock = 0;
-        return clock;
-    }
     static uint64_t Qwen35L2HostKVPoolLimitBytes() {
         static const uint64_t value =
             (uint64_t)std::max(0, Qwen35EnvInt("FASTLLM_PREFIX_CACHE_L2_HOST_KV_MB", 512)) << 20;
         return value;
-    }
-    // 按 LRU 淘汰，直到"装得下 needBytes"。调用者须持有 pool 锁。
-    static void Qwen35L2HostKVPoolEvictFor(uint64_t needBytes) {
-        const uint64_t limit = Qwen35L2HostKVPoolLimitBytes();
-        if (limit == 0) return;
-        auto &pool = Qwen35L2HostKVPool();
-        while (Qwen35L2HostKVPoolBytes() + needBytes > limit && !pool.empty()) {
-            auto oldest = pool.begin();
-            for (auto it = pool.begin(); it != pool.end(); ++it) {
-                if (it->second.lastUse < oldest->second.lastUse) oldest = it;
-            }
-            Qwen35L2HostKVPoolBytes() -= std::min(Qwen35L2HostKVPoolBytes(), oldest->second.bytes);
-            pool.erase(oldest);
-        }
     }
 
     // 【L2：显存 → 内存溢出，2026-10-05 用户令】开关（默认关 ⇒ 零行为变更）。
@@ -10391,302 +10327,7 @@ namespace fastllm {
         fflush(stdout);
     }
 
-    // 【第 2 步-2：显存放不下就搬进内存，2026-10-05 用户令"继续,禁止走偏"】
-    // 做什么：页池要回收一页时（`PagedCacheManager::onRecyclePage`），在内容被丢弃**之前**
-    //   把这一页的字节从显存拷进主机内存，并按**页身份**（`CacheTrieNode::pageHash`）记住它。
-    // 为什么：用户原话"热请求显存放热的、内存放显存放不下的"——放不下时是**搬走**，不是扔。
-    // 照抄谁：SGLang `unified_radix_cache.py:880-899` 的 **deferred demote**
-    //   （先备份成功、再降级）；身份挂节点照 `rust/sglang-radix-tree/src/node.rs:166` `pub key: K`。
-    // 开关：沿用既有 `FASTLLM_PREFIX_CACHE_L2_HOST_KV`（关 = 不注册钩子 = 零行为变更）。
-    struct Qwen35SpilledPage {
-        uint64_t bytes = 0;
-        uint64_t lastUse = 0;
-        std::vector<uint8_t> hostBytes;   // 整页原始字节（与显存页同布局）
-    };
-    // 键 = 页身份 + 该页所属 (layer, keyFlag) —— 单靠 pageHash 定位不到是哪一层的池。
-    static std::mutex &Qwen35SpillMutex() {
-        static auto *mutex = new std::mutex();
-        return *mutex;
-    }
-    static std::map<std::string, Qwen35SpilledPage> &Qwen35SpillPool() {
-        static auto *pool = new std::map<std::string, Qwen35SpilledPage>();
-        return *pool;
-    }
-    static uint64_t &Qwen35SpillBytes() { static uint64_t bytes = 0; return bytes; }
-    static uint64_t &Qwen35SpillClock() { static uint64_t clock = 0; return clock; }
-    static uint64_t &Qwen35SpillCount() { static uint64_t count = 0; return count; }
-    static std::string Qwen35SpillKey(uint64_t pageHash, int layer, int keyFlag) {
-        char buffer[64];
-        snprintf(buffer, sizeof(buffer), "%016llx:%d:%d",
-                 (unsigned long long)pageHash, layer, keyFlag);
-        return std::string(buffer);
-    }
-    // 池满了按 LRU 腾地方（复用既有 L2 池的容量开关，语义一致）。
-    static void Qwen35SpillEvictFor(uint64_t needBytes) {
-        const uint64_t limit = Qwen35L2HostKVPoolLimitBytes();
-        if (limit == 0) return;
-        auto &pool = Qwen35SpillPool();
-        while (Qwen35SpillBytes() + needBytes > limit && !pool.empty()) {
-            auto oldest = pool.begin();
-            for (auto it = pool.begin(); it != pool.end(); ++it) {
-                if (it->second.lastUse < oldest->second.lastUse) oldest = it;
-            }
-            Qwen35SpillBytes() -= std::min(Qwen35SpillBytes(), oldest->second.bytes);
-            if (Qwen35SpillStatsEnabled()) {
-                auto &stats = Qwen35SpillStatsRef();
-                stats.poolBytes.fetch_sub(oldest->second.hostBytes.size(), std::memory_order_relaxed);
-                stats.lruEvictedPages.fetch_add(1, std::memory_order_relaxed);
-            }
-            pool.erase(oldest);
-        }
-    }
-
-
-    // 【第 2 步-2 注册，2026-10-05 用户令"立刻马上修正"】
-    // 修的是什么：原先挂在"回收那一刻"，但那一页可能已经回到空闲池、随时被人重写，
-    //   那时再读显存内容不可靠 ⇒ 改挂到"页刚写进 trie"的那一刻（`onRecordPage`），
-    //   此刻内容确定、页还没被人拿走。搬运本体放到**后台线程**，不占请求路径。
-    // 开关关 ⇒ 不注册 ⇒ 页池路径与既有实现逐字节相同。
-    struct Qwen35SpillTask { int layer = -1, keyFlag = 0, pageId = -1, device = -1; uint64_t pageHash = 0; };
-    static Qwen35SpillTask &Qwen35SpillCurrent() {
-        static thread_local Qwen35SpillTask task;
-        return task;
-    }
-    static size_t &Qwen35SpillDropped() { static size_t dropped = 0; return dropped; }
-    static std::mutex &Qwen35SpillQueueMutex() { static auto *m = new std::mutex(); return *m; }
-    static std::condition_variable &Qwen35SpillQueueCond() {
-        static auto *c = new std::condition_variable(); return *c;
-    }
-    static std::deque<Qwen35SpillTask> &Qwen35SpillQueue() {
-        static auto *q = new std::deque<Qwen35SpillTask>(); return *q;
-    }
-    static void Qwen35SpillWorkerOnce(Qwen3_5Model *model, const Qwen35SpillTask &task) {
-        if (Qwen35SpillStatsEnabled()) {
-            Qwen35SpillStatsRef().workerTasks.fetch_add(1, std::memory_order_relaxed);
-        }
-        if (model == nullptr || task.pageId < 0 || task.layer < 0 || task.layer >= model->block_cnt) return;
-        for (auto ref : model->GetPagedKVCacheManagers(task.layer, task.keyFlag == 0)) {
-            PagedCacheManager *manager = ref.second;
-            if (manager == nullptr || manager->cudaData == nullptr || manager->dims.empty() ||
-                manager->dims[0] <= 0 || task.pageId >= manager->dims[0]) continue;
-            if (task.device >= 0 && ref.first != task.device) continue;
-            const uint64_t pageBytes = manager->GetBytes() / (size_t)manager->dims[0];
-            if (pageBytes == 0) return;
-            Qwen35SpilledPage copy;
-            copy.bytes = pageBytes;
-            copy.hostBytes.resize((size_t)pageBytes);
-            // 设备语义照抄既有 L2 捕获（qwen3_5.cpp:10527-10541）：指针反查真实设备、拷完还原。
-            const int oldDevice = FastllmCudaGetDevice();
-            int sourceDevice = ref.first;
-            const int probed = GetPointerDeviceId(manager->cudaData);
-            if (probed >= 0) sourceDevice = probed;
-            if (sourceDevice >= 0) FastllmCudaSetDevice(sourceDevice);
-            FastllmCudaCopyFromDeviceToHost(
-                copy.hostBytes.data(),
-                (void *)((uint8_t *)manager->cudaData + (uint64_t)task.pageId * pageBytes),
-                (size_t)pageBytes);
-            FastllmCudaSyncCurrentThreadStream();
-            FastllmCudaSetDevice(oldDevice);
-            {
-                std::lock_guard<std::mutex> guard(Qwen35SpillMutex());
-                Qwen35SpillEvictFor(pageBytes);
-                copy.lastUse = ++Qwen35SpillClock();
-                Qwen35SpillBytes() += pageBytes;
-                uint64_t replacedBytes = 0;
-                if (Qwen35SpillStatsEnabled()) {
-                    const auto existing = Qwen35SpillPool().find(
-                        Qwen35SpillKey(task.pageHash, task.layer, task.keyFlag));
-                    if (existing != Qwen35SpillPool().end()) {
-                        replacedBytes = existing->second.hostBytes.size();
-                    }
-                }
-                Qwen35SpillPool()[Qwen35SpillKey(task.pageHash, task.layer, task.keyFlag)] = std::move(copy);
-                ++Qwen35SpillCount();
-                if (Qwen35SpillStatsEnabled()) {
-                    auto &stats = Qwen35SpillStatsRef();
-                    // Actual resident KV bytes, accounting for replacement of
-                    // an existing key; excludes metadata, temporary copies and
-                    // the old snapshot L2 pool. Leave the budget ledger alone.
-                    stats.poolBytes.store(stats.poolBytes.load(std::memory_order_relaxed) -
-                                          replacedBytes + pageBytes, std::memory_order_relaxed);
-                    // Count only after the existing D2H copy/sync returned and
-                    // the host entry was published; this is not a byte checksum.
-                    stats.spillSuccessPages.fetch_add(1, std::memory_order_relaxed);
-                }
-            }
-            return;
-        }
-    }
-    static void Qwen35SpillWorkerMain(Qwen3_5Model *model) {
-        for (;;) {
-            Qwen35SpillTask task;
-            {
-                std::unique_lock<std::mutex> lock(Qwen35SpillQueueMutex());
-                if (Qwen35SpillStatsEnabled()) {
-                    if (!Qwen35SpillQueueCond().wait_for(lock, std::chrono::seconds(1),
-                                                       [] { return !Qwen35SpillQueue().empty(); })) {
-                        // Report zero counters as well as a drained queue. Never
-                        // log while holding the queue or spill-pool mutex.
-                        lock.unlock();
-                        Qwen35PrintSpillStats("worker_idle");
-                        continue;
-                    }
-                } else {
-                    Qwen35SpillQueueCond().wait(lock, [] { return !Qwen35SpillQueue().empty(); });
-                }
-                task = Qwen35SpillQueue().front();
-                Qwen35SpillQueue().pop_front();
-            }
-            Qwen35SpillWorkerOnce(model, task);
-            Qwen35PrintSpillStats("worker");
-        }
-    }
-    static void Qwen35SpillStartWorker(Qwen3_5Model *model) {
-        static std::once_flag once;
-        std::call_once(once, [model]() {
-            std::thread(Qwen35SpillWorkerMain, model).detach();
-        });
-    }
-    static void Qwen35EnqueueSpill(const Qwen35SpillTask &task) {
-        std::lock_guard<std::mutex> lock(Qwen35SpillQueueMutex());
-        if (Qwen35SpillQueue().size() >= 16384) {
-            ++Qwen35SpillDropped();
-            if (Qwen35SpillStatsEnabled()) {
-                Qwen35SpillStatsRef().queueDroppedTasks.fetch_add(1, std::memory_order_relaxed);
-            }
-            return;
-        }
-        Qwen35SpillQueue().push_back(task);
-        Qwen35SpillQueueCond().notify_one();
-    }
-
-    static void Qwen35InstallSpillHooks(Qwen3_5Model *model) {
-        if (model == nullptr || !Qwen35L2HostKVEnabled()) {
-            Qwen35PrintSpillStats("hooks_disabled", true);
-            return;
-        }
-        Qwen35SpillStartWorker(model);
-        for (int layer = 0; layer < model->block_cnt; ++layer) {
-            for (int keyFlag = 0; keyFlag < 2; ++keyFlag) {
-                for (auto ref : model->GetPagedKVCacheManagers(layer, keyFlag == 0)) {
-                    if (ref.second == nullptr) continue;
-                    const int device = ref.first;
-                    ref.second->onRecordPage = [model, layer, keyFlag, device](int id, uint64_t hash) {
-                        if (Qwen35SpillStatsEnabled()) {
-                            Qwen35SpillStatsRef().onRecordPageCalls.fetch_add(1, std::memory_order_relaxed);
-                        }
-                        Qwen35SpillTask &task = Qwen35SpillCurrent();
-                        task.layer = layer; task.keyFlag = keyFlag;
-                        task.pageId = id; task.device = device; task.pageHash = hash;
-                        Qwen35EnqueueSpill(task);
-                    };
-                    if (Qwen35SpillStatsEnabled()) {
-                        Qwen35SpillStatsRef().hookRegistrations.fetch_add(1, std::memory_order_relaxed);
-                    }
-                }
-            }
-        }
-        Qwen35PrintSpillStats("hooks_installed", true);
-    }
-
-    // 公开入口（声明在 include/models/qwen3_5.h）：供持久缓存初始化时调用。
-    void Qwen3_5Model::InstallPagedSpillHooks() { Qwen35InstallSpillHooks(this); }
-
-    // 【第 2 步-3 读侧闭环，2026-10-05 用户批准"先补读侧闭环"】
-    // 搬进内存的那一页，凭**身份**（页身份 = 该页 token 的哈希 + 层 + K/V）找回：
-    //   查 spill 池，命中就把字节 H2D 写回一个**新分配**的显存页，并把页交给请求。
-    // 为什么必须新分配：原来的页号早被回收给别人了，写回去会踩坏别人的数据。
-    // 保护语义照抄 vLLM `OffloadingManager.prepare_load`（vllm/v1/kv_offload/base.py:252-271）：
-    //   读期间受保护 —— `GetUnusedPageIndex(true)` 分配即置 refCount=1，不再挂空闲池。
-    // 找不到就返回 0，不编造、不猜测。
-    static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *context,
-                                         int wantTokens, int maxTokens) {
-        if (Qwen35SpillStatsEnabled()) {
-            Qwen35SpillStatsRef().restoreCalls.fetch_add(1, std::memory_order_relaxed);
-        }
-        if (model == nullptr || context == nullptr || !Qwen35L2HostKVEnabled()) {
-            Qwen35PrintSpillStats("restore_disabled", true);
-            return 0;
-        }
-        const int pageLen = std::max(1, fastllm::GetPageLen());
-        const int limitTokens = maxTokens > 0
-            ? std::min(maxTokens, (int)context->currentTokens.size() - 1)
-            : (int)context->currentTokens.size() - 1;
-        const int wantPages = std::min(wantTokens, limitTokens) / pageLen;
-        if (wantPages <= 0) {
-            Qwen35PrintSpillStats("restore_empty", true);
-            return 0;
-        }
-        int copied = 0, totalPages = 0;
-        for (int layer = 0; layer < model->block_cnt; ++layer) {
-            if (layer >= (int)context->pastKeyValues.size()) continue;
-            for (int keyFlag = 0; keyFlag < 2; ++keyFlag) {
-                for (auto ref : model->GetPagedKVCacheManagers(layer, keyFlag == 0)) {
-                    PagedCacheManager *manager = ref.second;
-                    if (manager == nullptr || manager->cudaData == nullptr || manager->dims.empty() ||
-                        manager->dims[0] <= 0) continue;
-                    const uint64_t pageBytes = manager->GetBytes() / (size_t)manager->dims[0];
-                    if (pageBytes == 0) continue;
-                    Data &cache = keyFlag == 0 ? context->pastKeyValues[layer].first
-                                               : context->pastKeyValues[layer].second;
-                    const int oldDevice = FastllmCudaGetDevice();
-                    const int probed = GetPointerDeviceId(manager->cudaData);
-                    const int targetDevice = probed >= 0 ? probed : ref.first;
-                    if (targetDevice >= 0) FastllmCudaSetDevice(targetDevice);
-                    int restored = 0;
-                    for (int p = 0; p < wantPages; ++p) {
-                        const std::vector<uint8_t> *bytes = nullptr;
-                        std::vector<uint8_t> borrowed;
-                        {
-                            std::lock_guard<std::mutex> guard(Qwen35SpillMutex());
-                            const uint64_t identity = PagedCacheManager::HashTokenPage(
-                                context->currentTokens.data() + (size_t)p * pageLen, pageLen);
-                            auto found = Qwen35SpillPool().find(
-                                Qwen35SpillKey(identity, layer, keyFlag));
-                            if (found == Qwen35SpillPool().end() ||
-                                found->second.bytes != pageBytes ||
-                                found->second.hostBytes.size() != (size_t)pageBytes) continue;
-                            found->second.lastUse = ++Qwen35SpillClock();
-                            borrowed = found->second.hostBytes;   // 拷出锁外做 H2D
-                            bytes = &borrowed;
-                        }
-                        if (bytes == nullptr) continue;
-                        const int pageId = manager->GetUnusedPageIndex(true);
-                        FastllmCudaCopyFromHostToDevice(
-                            (uint8_t *)manager->cudaData + (uint64_t)pageId * pageBytes,
-                            (void *)bytes->data(), (size_t)pageBytes);
-                        cache.pageIndex.push_back(pageId);
-                        ++restored;
-                    }
-                    FastllmCudaSyncCurrentThreadStream();
-                    FastllmCudaSetDevice(oldDevice);
-                    if (restored > 0) {
-                        if (Qwen35SpillStatsEnabled()) {
-                            // Count H2D pages only after the existing stream sync.
-                            Qwen35SpillStatsRef().restoreHitPages.fetch_add(restored, std::memory_order_relaxed);
-                        }
-                        cache.pagedKVCacheData = manager;
-                        cache.pageLen = manager->pageLen;
-                        cache.lastPageLen = pageLen;
-                        cache.isKVCache = true;
-                        cache.isPagedKVCache = true;
-                        cache.dataType = manager->dataType;
-                        cache.UpdateUnitSize();
-                        copied += restored;
-                    }
-                    totalPages = std::max(totalPages, wantPages);
-                }
-            }
-        }
-        if (copied > 0) {
-            printf("[PrefixCache] spill restore: tokens=%d copies=%d want_pages=%d pool=%.1fMiB dropped=%zu.\n",
-                   wantTokens, copied, totalPages,
-                   (double)Qwen35SpillBytes() / 1048576.0, Qwen35SpillDropped());
-            fflush(stdout);
-        }
-        Qwen35PrintSpillStats("restore", true);
-        return copied;
-    }
+    #include "qwen3_5_spill.inc"
 
     bool Qwen3_5Model::TryRecordPagedPrefixCacheExtra(ResponseContext *context) {
     // 【最快可用·关键修正 2026-10-04】门槛必须早于"做快照"。
@@ -10730,6 +10371,8 @@ namespace fastllm {
             currentLen % pageLen != 0) {
             return false;
         }
+        // Also cover skip-warmup/lazily allocated pools before Record executes.
+        if (Qwen35L2HostKVEnabled() && !pagedSpillState) InstallPagedSpillHooks();
         int lastSnapshotLen = context->intParams["qwen35_linear_prefix_last_len"];
         int snapshotCount = context->intParams["qwen35_linear_prefix_count"];
         if (currentLen <= lastSnapshotLen) {
@@ -10776,281 +10419,8 @@ namespace fastllm {
             }
         }
 
-        // 【L2：显存 → 内存溢出，2026-10-05 用户令"立刻马上做"】第 1 步 = 记录侧拷贝。
-        // 做什么：把**全注意力层**页池里 `[0, cachedPages)` 页的 KV 从显存 D2H 拷进主机内存，
-        //   挂在本条快照记录上（`snapshot->pagedKV`）。显存页被回收/放不下时主机仍有 L2，
-        //   不必落到 SSD（对标业界三层：L1 显存 → L2 主机 → L3 存储）。
-        // 页号来源：`context->pastKeyValues[i].{first,second}.pageIndex` —— 与 trie 登记
-        //   （`basellm.cpp:689/694` 的 `pagedKVCacheData->Record(..., cache.pageIndex)`）**同源**，
-        //   所以它就是这个请求前缀的**有序**页号；多卡（TP）下逐 `multiDeviceDatas` 各记一份。
-        // 门控：`FASTLLM_PREFIX_CACHE_L2_HOST_KV=1` 才开；默认关 ⇒ **零行为变更**。
-        // 预算：单条快照上限 `FASTLLM_PREFIX_CACHE_L2_HOST_KV_MB`（默认 512 MiB），超了不再拷。
-        // 针对性诊断（不受 verbose 门控）：直接回答"记录点到底有没有走到捕获这一步"，
-        // 以及"当时页号够不够"——避免再用"看不到日志"去反推原因。
-        printf("[PrefixCache] L2 capture check: enabled=%d currentLen=%d pageLen=%d cachedPages=%d layers=%d\n",
-               Qwen35L2HostKVEnabled() ? 1 : 0, currentLen, pageLen, currentLen / std::max(1, pageLen),
-               (int)context->pastKeyValues.size());
-        fflush(stdout);
-        // 【照抄业界：只在"最后/最长"那份写回，中间检查点不写】
-        // 依据（本地 SGLang 源码）：主机 KV 挂在 radix 节点上、每段只存一次；写回用
-        //   `backup_from_device_all_layer(device_pool, host_indices, device_indices)` 按**页号散写**，
-        //   并且 `write_back` 策略下是"被淘汰时才写"（`unified_radix_cache.py:801`），
-        //   不是"每算一段就把整段前缀重抄一遍"。
-        // 我们之前每个检查点都写 ⇒ 8 次共 2.29 GB、实测拖慢 3.0 s（分段计时已证）。
-        // 现改为：只有当 `currentLen` 已到达本次请求的提示词长度（≤1 页余量，留 chunk 对齐的余地）
-        //   才做写回；更短的中间检查点直接跳过 —— 更长的副本天然覆盖它们。
-        const bool l2IsLongestCheckpoint =
-            context->inputTokens > 0 && currentLen + pageLen > (int)context->inputTokens;
-        // 【异步捕获 2026-10-05，用户批准方案 A】本块整体搬到**后台线程**执行（见下方 worker），
-        // 请求不再等这 ~0.55 s。只把"同步拍下的元数据"留在请求路径上（token 前缀 / 页号 / 形状）。
-        const int l2CachedPages = currentLen / pageLen;
-        std::vector<int> l2PrefixTokens(context->allTokens.begin(),
-                                        context->allTokens.begin() + currentLen);
-        std::shared_ptr<Qwen35LinearPrefixSnapshot> l2AsyncSnapshot;
-        struct L2AsyncTask {
-            int layer = -1;
-            int keyFlag = 0;
-            int device = -1;
-            std::vector<int> pageIds;
-            PagedCacheManager *manager = nullptr;
-        };
-        std::vector<L2AsyncTask> l2AsyncTasks;
-        if (Qwen35L2HostKVEnabled() && l2IsLongestCheckpoint && l2CachedPages > 0) {
-            for (int i = 0; i < this->block_cnt && i < (int)context->pastKeyValues.size(); i++) {
-                if (Qwen35LayerIsLinearAttention(this, i)) continue;
-                for (int keyFlag = 0; keyFlag < 2; keyFlag++) {
-                    Data &cache = keyFlag == 0 ? context->pastKeyValues[i].first
-                                               : context->pastKeyValues[i].second;
-                    std::vector<std::pair<int, Data *> > locals;
-                    if (!cache.multiDeviceDatas.empty()) {
-                        for (auto &it : cache.multiDeviceDatas) {
-                            if (it.second != nullptr) locals.push_back(std::make_pair(it.first, it.second));
-                        }
-                    } else {
-                        locals.push_back(std::make_pair(
-                            cache.dataDeviceIds.empty() ? -1 : cache.dataDeviceIds.front(), &cache));
-                    }
-                    for (auto &local : locals) {
-                        Data &data = *local.second;
-                        PagedCacheManager *manager = data.pagedKVCacheData;
-                        if (manager == nullptr || (int)data.pageIndex.size() < l2CachedPages ||
-                            manager->pageLen <= 0 || manager->dims.empty() ||
-                            manager->dims[0] <= 0 || manager->GetBytes() == 0 ||
-                            manager->cudaData == nullptr) {
-                            continue;
-                        }
-                        L2AsyncTask task;
-                        task.layer = i;
-                        task.keyFlag = keyFlag;
-                        task.device = local.first;
-                        task.pageIds.assign(data.pageIndex.begin(),
-                                            data.pageIndex.begin() + l2CachedPages);
-                        task.manager = manager;
-                        l2AsyncTasks.push_back(std::move(task));
-                    }
-                }
-            }
-            l2AsyncSnapshot = snapshot;
-        }
-        if (!l2AsyncTasks.empty() && l2AsyncSnapshot != nullptr) {
-            // 只捕获"值"，绝不碰 context/this 的生命周期以外的东西；快照用 shared_ptr 保活。
-            std::thread([l2AsyncSnapshot, l2AsyncTasks = std::move(l2AsyncTasks), l2PrefixTokens,
-                         l2CachedPages]() mutable {
-                std::vector<Qwen35PagedKVHostCopy> results;
-                uint64_t capturedBytes = 0;
-                const uint64_t budgetBytes = Qwen35L2HostKVPoolLimitBytes();
-                for (auto &task : l2AsyncTasks) {
-                    PagedCacheManager *manager = task.manager;
-                    if (manager == nullptr || task.pageIds.empty()) continue;
-                    const uint64_t pageBytes = manager->GetBytes() / (size_t)manager->dims[0];
-                    if (pageBytes == 0) continue;
-                    const uint64_t copyBytes = (uint64_t)task.pageIds.size() * pageBytes;
-                    if (budgetBytes > 0 && capturedBytes + copyBytes > budgetBytes) continue;
-                    Qwen35PagedKVHostCopy copy;
-                    copy.layer = task.layer;
-                    copy.device = task.device;
-                    copy.keyFlag = task.keyFlag;
-                    copy.storedPages = (int)task.pageIds.size();
-                    copy.pageLen = manager->pageLen;
-                    copy.pageBytes = pageBytes;
-                    copy.dataType = manager->dataType;
-                    copy.prefixTokens = l2PrefixTokens;
-                    copy.pageIds = task.pageIds;
-                    copy.hostBytes.resize((size_t)copyBytes);
-                    // 对齐仓库已验证设备语义（`qwen3_5.cpp:5087-5104`）：指针反查真实设备 + 拷完恢复。
-                    const int oldDevice = FastllmCudaGetDevice();
-                    int sourceDevice = task.device;
-                    if (manager->cudaData != nullptr) {
-                        const int probed = GetPointerDeviceId(manager->cudaData);
-                        if (probed >= 0) sourceDevice = probed;
-                    }
-                    if (sourceDevice >= 0) FastllmCudaSetDevice(sourceDevice);
-                    for (size_t p = 0; p < task.pageIds.size(); p++) {
-                        FastllmCudaCopyFromDeviceToHost(
-                            copy.hostBytes.data() + p * pageBytes,
-                            (void *)((uint8_t *)manager->cudaData + (uint64_t)task.pageIds[p] * pageBytes),
-                            (size_t)pageBytes);
-                    }
-                    FastllmCudaSyncCurrentThreadStream();
-                    FastllmCudaSetDevice(oldDevice);
-                    capturedBytes += copyBytes;
-                    results.push_back(std::move(copy));
-                }
-                if (!results.empty()) {
-                    std::lock_guard<std::mutex> poolGuard(Qwen35L2HostKVPoolMutex());
-                    Qwen35L2HostKVPoolEvictFor(capturedBytes);
-                    Qwen35L2HostKVEntry entry;
-                    entry.id = ++Qwen35L2HostKVClock();
-                    entry.bytes = capturedBytes;
-                    entry.lastUse = entry.id;
-                    Qwen35L2HostKVPool()[entry.id] = entry;
-                    Qwen35L2HostKVPoolBytes() += capturedBytes;
-                }
-                {
-                    std::lock_guard<std::mutex> guard(l2AsyncSnapshot->pagedKVMutex);
-                    l2AsyncSnapshot->pagedKV = std::move(results);
-                }
-                printf("[PrefixCache] L2 host KV captured(async): tokens=%d copies=%zu bytes=%.1fMiB pool=%.1f/%.1fMiB.\n",
-                       l2CachedPages * 128, l2AsyncSnapshot->pagedKV.size(),
-                       (double)capturedBytes / 1048576.0,
-                       (double)Qwen35L2HostKVPoolBytes() / 1048576.0,
-                       (double)Qwen35L2HostKVPoolLimitBytes() / 1048576.0);
-                fflush(stdout);
-            }).detach();
-        }
-        if (false && Qwen35L2HostKVEnabled() && l2IsLongestCheckpoint) {
-            // 池容量（= 业界 `pool_host.size`）；装不下先按 LRU 淘汰（= `available_size` 不足就腾地方）。
-            const uint64_t budgetBytes = Qwen35L2HostKVPoolLimitBytes();
-            const int cachedPages = currentLen / pageLen;
-            uint64_t capturedBytes = 0;
-            // 【针对性分段计时 2026-10-05，用户令"加"】量出 L2 捕获到底慢在哪。
-            const auto l2CaptureStart = std::chrono::steady_clock::now();
-            uint64_t l2GatherNs = 0;    // 找 manager / 形状检查
-            uint64_t l2CopyNs = 0;      // D2H 逐页拷贝
-            uint64_t l2HostAllocNs = 0; // host 缓冲分配
-            // 【并行搬运 2026-10-05】对标 vLLM per-path 线程 / SGLang GPU 辅助 IO：
-            // 把 128 份（= 全注意力层 × K/V × 卡）分片给多条线程同时搬，缩短请求路径上的耗时。
-            // 结果先落到**预分配槽位**（按任务下标写），全部 join 后再按序装配 ⇒ 无数据竞争、顺序确定。
-            struct L2CaptureTask {
-                int layer = -1;
-                int device = -1;
-                int keyFlag = 0;
-                Data *data = nullptr;
-                PagedCacheManager *manager = nullptr;
-            };
-            std::vector<L2CaptureTask> l2Tasks;
-            for (int i = 0; i < this->block_cnt && i < (int)context->pastKeyValues.size(); i++) {
-                if (Qwen35LayerIsLinearAttention(this, i)) continue;
-                for (int keyFlag = 0; keyFlag < 2; keyFlag++) {
-                    Data &cache = keyFlag == 0 ? context->pastKeyValues[i].first
-                                               : context->pastKeyValues[i].second;
-                    if (!cache.multiDeviceDatas.empty()) {
-                        for (auto &it : cache.multiDeviceDatas) {
-                            if (it.second == nullptr) continue;
-                            l2Tasks.push_back({i, it.first, keyFlag, it.second,
-                                               it.second->pagedKVCacheData});
-                        }
-                    } else {
-                        l2Tasks.push_back({i,
-                            cache.dataDeviceIds.empty() ? -1 : cache.dataDeviceIds.front(),
-                            keyFlag, &cache, cache.pagedKVCacheData});
-                    }
-                }
-            }
-            std::vector<Qwen35PagedKVHostCopy> l2Results(l2Tasks.size());
-            std::vector<char> l2Ok(l2Tasks.size(), 0);
-            auto l2CaptureOne = [&](size_t taskIndex) -> bool {
-                const L2CaptureTask &task = l2Tasks[taskIndex];
-                Data &data = *task.data;
-                PagedCacheManager *manager = task.manager;
-                if (cachedPages <= 0 || manager == nullptr ||
-                    (int)data.pageIndex.size() < cachedPages ||
-                    manager->pageLen <= 0 || manager->dims.empty() ||
-                    manager->dims[0] <= 0 || manager->GetBytes() == 0) {
-                    return false;
-                }
-                const uint64_t pageBytes = manager->GetBytes() / (size_t)manager->dims[0];
-                if (pageBytes == 0) return false;
-                const uint64_t copyBytes = (uint64_t)cachedPages * pageBytes;
-                if (budgetBytes > 0 && capturedBytes + copyBytes > budgetBytes) return false;
-                // 【对齐仓库已验证语义 2026-10-05】照 `Qwen35SnapshotCopyCache`（:5087-5104）：
-                // ① 用指针反查真实设备（`GetPointerDeviceId`），不靠 dataDeviceIds 猜；
-                // ② 拷完恢复原设备 —— 之前我没恢复，后续代码在错的设备上跑，是堆损坏的典型来源。
-                const int l2OldDevice = FastllmCudaGetDevice();
-                int l2SourceDevice = task.device;
-                if (manager->cudaData != nullptr) {
-                    l2SourceDevice = GetPointerDeviceId(manager->cudaData);
-                }
-                if (l2SourceDevice < 0) l2SourceDevice = task.device;
-                if (l2SourceDevice >= 0) FastllmCudaSetDevice(l2SourceDevice);
-                Qwen35PagedKVHostCopy copy;
-                copy.layer = task.layer;
-                copy.device = task.device;
-                copy.keyFlag = task.keyFlag;
-                copy.storedPages = cachedPages;
-                copy.pageLen = manager->pageLen;
-                copy.pageBytes = pageBytes;
-                copy.dataType = manager->dataType;
-                copy.prefixTokens.assign(context->allTokens.begin(),
-                                         context->allTokens.begin() + currentLen);
-                copy.pageIds.assign(data.pageIndex.begin(),
-                                    data.pageIndex.begin() + cachedPages);
-                { const auto m0 = std::chrono::steady_clock::now();
-                  copy.hostBytes.resize((size_t)copyBytes);
-                  l2HostAllocNs += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-                      std::chrono::steady_clock::now() - m0).count(); }
-                if (copy.hostBytes.size() != (size_t)copyBytes) return false;
-                { const auto m0 = std::chrono::steady_clock::now();
-                  for (int p = 0; p < cachedPages; p++) {
-                      const int pid = data.pageIndex[p];
-                      FastllmCudaCopyFromDeviceToHost(
-                          copy.hostBytes.data() + (uint64_t)p * pageBytes,
-                          (void *)((uint8_t *)manager->cudaData + (uint64_t)pid * pageBytes),
-                          (size_t)pageBytes);
-                  }
-                  l2CopyNs += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-                      std::chrono::steady_clock::now() - m0).count(); }
-                FastllmCudaSetDevice(l2OldDevice);
-                l2Results[taskIndex] = std::move(copy);
-                return true;
-            };
-            // 【回退记录 2026-10-05】此前这里开 N 条线程、各自 `FastllmCudaSetDevice` 后做同步
-            // D2H，真机实测导致 **堆损坏（`double free or corruption (!prev)`）并让请求直接失败**
-            // （run `ledger-l2par-20261005`，turn1 `done=None`）。已回退为**单线程串行**：
-            // 这条路径是已验证过的（`ledger-l2last-20261005` 通过）。**在证明 D2H 可跨线程
-            // 并发之前，不得再开多线程搬运。**
-            for (size_t t = 0; t < l2Tasks.size(); ++t) l2Ok[t] = l2CaptureOne(t) ? 1 : 0;
-            for (size_t t = 0; t < l2Tasks.size(); ++t) {
-                if (l2Ok[t] == 0) continue;
-                capturedBytes += (uint64_t)l2Results[t].storedPages * l2Results[t].pageBytes;
-                snapshot->pagedKV.push_back(std::move(l2Results[t]));
-            }
-            FastllmCudaSyncCurrentThreadStream();
-            // 登记进固定容量池（LRU 淘汰最旧，直到装得下本份）。
-            if (capturedBytes > 0) {
-                std::lock_guard<std::mutex> poolGuard(Qwen35L2HostKVPoolMutex());
-                Qwen35L2HostKVPoolEvictFor(capturedBytes);
-                Qwen35L2HostKVEntry entry;
-                entry.id = ++Qwen35L2HostKVClock();
-                entry.bytes = capturedBytes;
-                entry.lastUse = entry.id;
-                Qwen35L2HostKVPool()[entry.id] = entry;
-                Qwen35L2HostKVPoolBytes() += capturedBytes;
-            }
-            // 不受 verbose 门控（用户令"要监控"）：直接看捕获量 + 池占用。
-            const uint64_t l2TotalNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - l2CaptureStart).count();
-            printf("[PrefixCache] L2 host KV captured: tokens=%d copies=%zu bytes=%.1fMiB pool=%.1f/%.1fMiB "
-                   "total_ms=%.1f copy_ms=%.1f alloc_ms=%.1f other_ms=%.1f.\n",
-                   currentLen, snapshot->pagedKV.size(), (double)capturedBytes / 1048576.0,
-                   (double)Qwen35L2HostKVPoolBytes() / 1048576.0,
-                   (double)Qwen35L2HostKVPoolLimitBytes() / 1048576.0,
-                   (double)l2TotalNs / 1e6, (double)l2CopyNs / 1e6,
-                   (double)l2HostAllocNs / 1e6,
-                   (double)(l2TotalNs > l2CopyNs + l2HostAllocNs + l2GatherNs
-                            ? l2TotalNs - l2CopyNs - l2HostAllocNs - l2GatherNs : 0) / 1e6);
-            fflush(stdout);
-        }
+        // Full-attention host KV is backed up once per page by onRecordPage.
+        // Keep only the matching recurrent/draft state in this snapshot.
 
         bool requireMtp = RequiresMtpPrefixSnapshot(context);
         bool requireDFlash = RequiresDFlashPrefixSnapshot(context);
@@ -11134,18 +10504,6 @@ namespace fastllm {
             }
             snapshot->requestId = requestId;
             snapshot->timestamp = ++Qwen35LinearPrefixSnapshotTimestamp();
-            // 【L2 去重，2026-10-05】同一个请求只保留**最长**那份 L2 副本：
-            // 中间检查点（2K/4K/…）的 `pagedKV` 直接丢掉 —— 前缀更长的副本天然覆盖它们，
-            // 这样避免"每算一段就整份重拷"（实测 8 份 2.29 GB、turn1 被拖慢 3.36 s）。
-            // 与业界一致：SGLang 的主机 KV 挂在 radix 节点上、同一段前缀不重复存。
-            if (Qwen35L2HostKVEnabled() && !snapshot->pagedKV.empty()) {
-                for (auto &old : items) {
-                    if (old != nullptr && old->requestId == requestId &&
-                        !old->pagedKV.empty()) {
-                        old->pagedKV.clear();
-                    }
-                }
-            }
             items.push_back(std::move(snapshot));
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
             // 只取强引用；真正的 Capture 调用在全局锁之外。
@@ -11243,40 +10601,6 @@ namespace fastllm {
         if (snapshot == nullptr) {
             return 0;
         }
-        // 【L2 命中判定，2026-10-05】若这条快照带 L2 副本（`pagedKV`），且副本覆盖了快照的
-        // 整个前缀、且每个（全注意力层 × K/V）都有足够页号，则"本地（含 L2）"能覆盖到
-        // `snapshot->cachedLen` —— 命中判定即可认下这段，不必再去问 SSD。
-        // 默认关（`FASTLLM_PREFIX_CACHE_L2_HOST_KV=0`）⇒ 下面整段跳过，零行为变更。
-        std::lock_guard<std::mutex> l2ReadGuard(snapshot->pagedKVMutex);   // 异步填充，读需同步
-        if (Qwen35L2HostKVEnabled() && !snapshot->pagedKV.empty()) {
-            const int pageLen = std::max(1, fastllm::GetPageLen());
-            const int l2Pages = snapshot->cachedLen / pageLen;
-            const bool prefixMatches = snapshot->cachedLen > 0 &&
-                (int)snapshot->tokens.size() >= snapshot->cachedLen &&
-                (int)context->currentTokens.size() >= snapshot->cachedLen &&
-                std::equal(snapshot->tokens.begin(),
-                           snapshot->tokens.begin() + snapshot->cachedLen,
-                           context->currentTokens.begin());
-            if (prefixMatches && l2Pages > 0) {
-                int expectedCopies = 0;
-                for (int layer = 0; layer < this->block_cnt; ++layer) {
-                    if (!Qwen35LayerIsLinearAttention(this, layer)) expectedCopies += 2;
-                }
-                int seenCopies = 0;
-                for (const auto &copy : snapshot->pagedKV) {
-                    if (copy.layer < 0 || copy.layer >= this->block_cnt ||
-                        Qwen35LayerIsLinearAttention(this, copy.layer) ||
-                        copy.storedPages < l2Pages || (int)copy.pageIds.size() < l2Pages ||
-                        (int)copy.prefixTokens.size() < snapshot->cachedLen) {
-                        continue;
-                    }
-                    seenCopies++;
-                }
-                if (seenCopies >= expectedCopies) {
-                    return std::max(maxCachedLen, snapshot->cachedLen);
-                }
-            }
-        }
         return snapshot->cachedLen;
     }
 
@@ -11321,77 +10645,8 @@ namespace fastllm {
                     return false;
                 }
             }
-            // 【L2 读侧·真正拷回，2026-10-05】把主机上的全注意力 KV 写回页池，并让请求
-            // 认下这段前缀。做法：对每条 `pagedKV` 副本，按其 `(layer,keyFlag)` 找到页池
-            // manager，用副本记录的**有序页号**把主机字节逐页 H2D 写回，然后设置该层
-            // context 缓存的 `pageIndex/pagedKVCacheData`，使这段前缀"已在显存"。
-            // 页号取自捕获时（与 trie 登记同源）；若那几页被覆盖，回写本身即修复内容。
-            // 默认关 ⇒ 本块整段跳过，零行为变更。
-            std::lock_guard<std::mutex> l2RestoreGuard(snapshot->pagedKVMutex);   // 异步填充，读需同步
-            if (Qwen35L2HostKVEnabled() && !snapshot->pagedKV.empty()) {
-                const int pageLen = std::max(1, fastllm::GetPageLen());
-                const int wantPages = cachedLen / pageLen;
-                int restoredCopies = 0;
-                for (const auto &copy : snapshot->pagedKV) {
-                    if (copy.layer < 0 || copy.layer >= this->block_cnt ||
-                        Qwen35LayerIsLinearAttention(this, copy.layer) ||
-                        wantPages <= 0 || copy.storedPages < wantPages ||
-                        (int)copy.pageIds.size() < wantPages ||
-                        copy.hostBytes.size() < (size_t)wantPages * (size_t)copy.pageBytes) {
-                        continue;
-                    }
-                    if (copy.layer >= (int)context->pastKeyValues.size()) continue;
-                    auto refs = GetPagedKVCacheManagers(copy.layer, copy.keyFlag == 0);
-                    PagedCacheManager *manager = nullptr;
-                    for (auto &ref : refs) {
-                        if (ref.second == nullptr) continue;
-                        if (copy.device < 0 || ref.first < 0 || ref.first == copy.device) {
-                            manager = ref.second;
-                            break;
-                        }
-                    }
-                    if (manager == nullptr || manager->dims.empty() || manager->dims[0] <= 0 ||
-                        manager->GetBytes() == 0 || manager->cudaData == nullptr) {
-                        continue;
-                    }
-                    const uint64_t pageBytes = manager->GetBytes() / (size_t)manager->dims[0];
-                    if (pageBytes == 0) continue;
-                    const int l2RestoreOldDevice = FastllmCudaGetDevice();
-                    int l2TargetDevice = copy.device;
-                    if (manager->cudaData != nullptr) {
-                        const int probed = GetPointerDeviceId(manager->cudaData);
-                        if (probed >= 0) l2TargetDevice = probed;
-                    }
-                    if (l2TargetDevice >= 0) FastllmCudaSetDevice(l2TargetDevice);
-                    for (int p = 0; p < wantPages; p++) {
-                        FastllmCudaCopyFromHostToDevice(
-                            (uint8_t *)manager->cudaData + (uint64_t)copy.pageIds[p] * pageBytes,
-                            (void *)(copy.hostBytes.data() + (uint64_t)p * pageBytes),
-                            (size_t)pageBytes);
-                    }
-                    FastllmCudaSetDevice(l2RestoreOldDevice);
-                    Data &cache = copy.keyFlag == 0 ? context->pastKeyValues[copy.layer].first
-                                                    : context->pastKeyValues[copy.layer].second;
-                    cache.pageIndex.assign(copy.pageIds.begin(), copy.pageIds.begin() + wantPages);
-                    cache.pagedKVCacheData = manager;
-                    cache.pageLen = manager->pageLen;
-                    cache.lastPageLen = manager->pageLen;
-                    cache.isKVCache = true;
-                    cache.isPagedKVCache = true;
-                    cache.dataType = manager->dataType;
-                    cache.UpdateUnitSize();
-                    restoredCopies++;
-                }
-                FastllmCudaSyncCurrentThreadStream();
-                printf("[PrefixCache] L2 restore: tokens=%d copies=%d want_pages=%d.\n",
-                       cachedLen, restoredCopies, wantPages);
-                fflush(stdout);
-            }
-            // 【第 2 步-3 读侧闭环，2026-10-05 用户批准】上面那条是"快照里另有副本"的旧路；
-            // 这一条是"页被显存挤出、内容搬进了内存"的新路：凭页身份从 spill 池搬回显存。
-            // 两条独立、可同时命中；谁的页号能用就用谁的。默认关 ⇒ 整段跳过，零行为变更。
-            Qwen35RestoreSpilledPages(const_cast<Qwen3_5Model *>(this), context, cachedLen,
-                                      (int)context->currentTokens.size());
+            // Paged KV promotion happens before the scheduler queries/pins
+            // pages. This hook restores only the matching recurrent/draft state.
             if (requireMtp || requireDFlash) {
 #ifdef USE_CUDA
                 std::vector<int> devices;

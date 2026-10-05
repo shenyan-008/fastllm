@@ -6049,6 +6049,10 @@ namespace fastllm {
 
     void PagedCacheManager::Pick(std::vector<int> &pageIds) {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+        PickLocked(pageIds);
+    }
+
+    void PagedCacheManager::PickLocked(const std::vector<int> &pageIds) {
         bool needRebuildFree = false, needRebuildTrie = false;
         for (int pageIndex : pageIds) {
             this->pageRefCount[pageIndex]++;
@@ -6094,6 +6098,18 @@ namespace fastllm {
         return hash;
     }
 
+    uint64_t PagedCacheManager::HashTokenPrefixPage(uint64_t parentHash, const int *tokens,
+                                                   int len, const std::string &extraKey) {
+        // vLLM kv_cache_utils.py:685-715: block identity includes its parent
+        // prefix, tokens and extra/media keys. Reuse this manager's existing
+        // rolling token hash, seeded by the complete preceding prefix.
+        const uint64_t P = 1000000007ULL;
+        parentHash = parentHash * P + (uint64_t)len;
+        for (int i = 0; i < len; ++i) parentHash = parentHash * P + (uint64_t)tokens[i];
+        parentHash = parentHash * P + extraKey.size();
+        return HashPrefixExtra(parentHash, extraKey);
+    }
+
     void PagedCacheManager::Record(const std::vector<int> &tokens, const std::vector<int> &pages,
                                    const std::vector<std::string> *extraKeys) {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
@@ -6107,6 +6123,7 @@ namespace fastllm {
         if (extraKeys != nullptr) numPages = std::min(numPages, (int)extraKeys->size());
 
         CacheTrieNode *cur = this->trieRoot;
+        uint64_t prefixHash = 0;
         for (int i = 0; i < numPages; i++) {
             uint64_t h = HashTokenPage(tokens.data() + i * this->pageLen, this->pageLen);
             const std::string extra = extraKeys == nullptr ? std::string() : (*extraKeys)[i];
@@ -6166,14 +6183,20 @@ namespace fastllm {
             // 照抄 SGLang `rust/sglang-radix-tree/src/node.rs:166` 的 `pub key: K`
             // （身份挂在节点上，使回收/搬运时能反问"这一页是谁"）。
             // 纯新增写入，不参与任何既有判断 ⇒ 零行为变更。
-            child->pageHash = h;
+            if (this->onRecordPage || this->onRecyclePage) {
+                prefixHash = HashTokenPrefixPage(prefixHash, tokens.data() + i * this->pageLen,
+                                                this->pageLen, extra);
+                child->pageHash = prefixHash;
+            } else {
+                child->pageHash = h;
+            }
             this->pageTimestamp[pid] = ts;
             this->pageToTrieNode[pid] = child;
 
             // 【页写好就通知，2026-10-05 用户令"立刻马上修正"】此刻内容确定、页还没被人拿走。
             // 未注册回调 ⇒ 什么都不做 ⇒ 行为与既有实现逐字节相同。
             if (this->onRecordPage) {
-                this->onRecordPage(pid, h);
+                this->onRecordPage(pid, prefixHash);
             }
 
             cur = child;
@@ -6227,4 +6250,3 @@ namespace fastllm {
         if (out != nullptr) out->matchedPages = (int)cachedPageIds.size();
     }
 }
-

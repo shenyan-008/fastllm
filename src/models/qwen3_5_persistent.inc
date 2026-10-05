@@ -3219,6 +3219,7 @@ void Qwen3_5Model::InitializePersistentPrefixCache() {
     if (persistentPrefixCache) persistentPrefixCache->Initialize();
 }
 void Qwen3_5Model::PreparePersistentPrefixCache(ResponseContext *context) {
+    PreparePagedSpillPrefix(context);
     if (persistentPrefixCache) persistentPrefixCache->Prepare(context);
 }
 void Qwen3_5Model::OnPersistentPrefixRestored(ResponseContext *context) {

@@ -23,13 +23,16 @@ namespace fastllm {
     class CudaWorkspace;
     struct Qwen35VisionTPState;
     class Qwen35PersistentCache;
+    struct Qwen35SpillState;
     class Qwen3_5Model: public basellm {
     friend class Qwen35PersistentCache;
     std::shared_ptr<Qwen35PersistentCache> persistentPrefixCache;
     public:
+    std::shared_ptr<Qwen35SpillState> pagedSpillState;
     Qwen3_5Model (); // 构造函数
     // 第 2 步-2：把"回收前搬进内存"的搬运函数挂到各个 KV 页池上（实现在 qwen3_5.cpp）。
     void InstallPagedSpillHooks();
+    void PreparePagedSpillPrefix(ResponseContext *context);
         virtual ~Qwen3_5Model();
         // ---- SSD 持久前缀缓存覆写（移植自源仓库 qwen3_5.h:126-131）----
         void InitializePersistentPrefixCache() override;

@@ -709,7 +709,7 @@ namespace fastllm {
         CacheTrieNode *parent = nullptr;
         uint64_t edgeHash = 0;
         // 【页的身份，2026-10-05 用户令"直接用业界成熟方案"】这一页的**页键**，与
-        // `children` 的键、`edgeHash` 同值（`Record` 里已算出，只是此前没留下来）。
+        // 包含当前页及此前所有页的身份，不能只用 children 的单页 edgeHash。
         // 照抄 SGLang `rust/sglang-radix-tree/src/node.rs:166` 的 `pub key: K` 与
         // `:177` 的 `pub hash_value: Option<Vec<String>>`：**身份挂在节点上**，
         // 使"页被回收/搬走/搬回"时能反问出这一页是谁。
@@ -777,8 +777,13 @@ namespace fastllm {
             void ReleasePageIndex(int pageIndex);
             void ReleasePageIndices(const std::vector<int> &pageIndices);
             void Pick(std::vector<int> &pageIds);
+            // Same protection as Pick; caller already holds pageIndexLocker
+            // (onRecordPage runs inside Record's critical section).
+            void PickLocked(const std::vector<int> &pageIds);
 
             static uint64_t HashTokenPage(const int *tokens, int len);
+            static uint64_t HashTokenPrefixPage(uint64_t parentHash, const int *tokens,
+                                                int len, const std::string &extraKey = "");
             void Record(const std::vector<int> &tokens, const std::vector<int> &pages,
                         const std::vector<std::string> *extraKeys = nullptr);
             // 【一本账·截断可观测 2026-10-05，用户批准】Query 的可选出参。
