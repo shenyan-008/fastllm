@@ -154,4 +154,3 @@ MLP gate/up/down 的 `SplitMultiCudaWeight`，并执行 GDN、FP8/INT4 shard 准
 不是未经实测的瓶颈断言。先取得同一 runner 的完整 all-matrix baseline，再用默认关闭的
 最小分段计时补齐上述区间；不要移植 Qwen4 专家竞技场，也不要改 NUMA/缓存/预留策略来
 代替测量。
-
