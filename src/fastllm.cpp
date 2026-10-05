@@ -5867,6 +5867,8 @@ namespace fastllm {
             // 简单起见，不递归删除旧树节点（在生命周期内 SetMaxPages 通常只调用一次）
         }
         this->trieRoot = new CacheTrieNode();
+        // 【一本账·淘汰世代】整池重置 = 全部前缀一次性消失
+        this->evictionEpoch++;
     }
 
     // 从 Trie 中移除一个叶子节点，断开父子关系并清理映射
@@ -5881,6 +5883,8 @@ namespace fastllm {
 
     // 递归删除 Trie 子树中所有节点，将其关联的页面迁移回 freePages
     void PagedCacheManager::EvictTrieSubtree(CacheTrieNode *node) {
+        // 【一本账·淘汰世代】子树里每个带页的节点都让一段前缀消失
+        if (node != nullptr && node->pageId >= 0) this->evictionEpoch++;
         // 先递归处理所有子节点
         for (auto &kv : node->children) {
             EvictTrieSubtree(kv.second);
@@ -5952,6 +5956,8 @@ namespace fastllm {
                     this->triePages.pop_back();
                     this->triePagesSet.erase(pageIndex);
                     RemoveTrieLeaf(it->second, pageIndex, this->pageToTrieNode);
+                    // 【一本账·淘汰世代】淘汰了一个叶子 ⇒ 一段前缀从账本上消失
+                    this->evictionEpoch++;
                     break;
                 }
             }
@@ -5961,6 +5967,8 @@ namespace fastllm {
                 pageIndex = this->triePages.back();
                 this->triePages.pop_back();
                 this->triePagesSet.erase(pageIndex);
+                // 【一本账·淘汰世代】连根摘掉一棵子树（EvictTrieSubtree 内部还会再各自 +1）
+                this->evictionEpoch++;
                 auto it = this->pageToTrieNode.find(pageIndex);
                 if (it != this->pageToTrieNode.end()) {
                     CacheTrieNode *node = it->second;
@@ -6153,9 +6161,14 @@ namespace fastllm {
     }
 
     void PagedCacheManager::Query(const std::vector<int> &tokens, std::vector<int> &cachedPageIds,
-                                  const std::vector<std::string> *extraKeys) {
+                                  const std::vector<std::string> *extraKeys,
+                                  QueryResult *out) {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
         cachedPageIds.clear();
+        // 【一本账·截断可观测 2026-10-05，用户批准】out 默认 nullptr ⇒ 零行为变更。
+        // 下面每个 break 都标出原因，让调用方能区分"本来就没有"与"被回收截断"。
+        if (out != nullptr) { out->matchedPages = 0; out->truncated = false;
+                              out->reason = ""; out->evictionEpoch = this->evictionEpoch; }
 
         int numPages = (int)tokens.size() / this->pageLen;
         if (extraKeys != nullptr) numPages = std::min(numPages, (int)extraKeys->size());
@@ -6168,22 +6181,30 @@ namespace fastllm {
 
             auto it = cur->children.find(h);
             if (it == cur->children.end()) {
+                if (out != nullptr) { out->truncated = false; out->reason = "not_in_trie"; }
                 break;
             }
 
             CacheTrieNode *child = it->second;
-            if (child->extraKey != extra) break;
+            if (child->extraKey != extra) {
+                if (out != nullptr) { out->truncated = false; out->reason = "extra_key_mismatch"; }
+                break;
+            }
             if (child->pageId == -1) {
+                if (out != nullptr) { out->truncated = true; out->reason = "page_released"; }
                 break;
             }
 
             // 验证时间戳：页面未被覆盖
             if (this->pageTimestamp[child->pageId] != child->timestamp) {
+                if (out != nullptr) { out->truncated = true; out->reason = "page_overwritten"; }
                 break;
             }
 
             cachedPageIds.push_back(child->pageId);
             cur = child;
         }
+        if (out != nullptr) out->matchedPages = (int)cachedPageIds.size();
     }
 }
+

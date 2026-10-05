@@ -757,8 +757,26 @@ namespace fastllm {
             static uint64_t HashTokenPage(const int *tokens, int len);
             void Record(const std::vector<int> &tokens, const std::vector<int> &pages,
                         const std::vector<std::string> *extraKeys = nullptr);
+            // 【一本账·截断可观测 2026-10-05，用户批准】Query 的可选出参。
+            //   默认 nullptr ⇒ **零行为变更**。
+            //   为什么需要它：Query 遇到"哈希不命中 / extraKey 不符 / page 已释放 /
+            //   页被覆盖"时都是**静默 break**（见 fastllm.cpp 里的 Query 实现），
+            //   调用方只拿到"命中了几页"，**无法区分"本来就只有这么多"还是"被回收截断"**
+            //   ⇒ 命中变短时日志里一个字都没有（这正是"两本账各管一层"留下的盲区）。
+            struct QueryResult {
+                int matchedPages = 0;
+                bool truncated = false;        // 是否提前停（还有页没走到就断了）
+                const char *reason = "";       // 断链原因（静态字符串，便于日志直接用）
+                uint64_t evictionEpoch = 0;    // 本次查询时页账本的"淘汰世代"
+            };
             void Query(const std::vector<int> &tokens, std::vector<int> &cachedPageIds,
-                       const std::vector<std::string> *extraKeys = nullptr);
+                       const std::vector<std::string> *extraKeys = nullptr,
+                       QueryResult *out = nullptr);
+            // 页账本的"淘汰世代"：任何时候有页因为"给别的请求腾地方"而离开 Trie 就 +1
+            // （叶子淘汰、子树淘汰、整池重置）。只在 pageIndexLocker 内自增，单向前进。
+            // 用途：让模型侧能说清"这份快照写完之后，页账本被淘汰过几次"（**只观测、不作废**
+            // —— 精确性已由 maxCachedLen 夹取保证）。
+            uint64_t evictionEpoch = 0;
     };
 
     struct PartitionLinkNode {

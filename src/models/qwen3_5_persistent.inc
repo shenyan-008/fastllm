@@ -2697,18 +2697,44 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
     if (!Ensure()) return;
     ctx->intParams["ssd_lookup_done"] = 1;
     try {
+        // 【一本账·截断可观测 2026-10-05，用户批准】收集页池侧的"为什么停"。
+        // 两本账（页池 trie / 线性状态快照）各自淘汰、靠夹取合成"本地覆盖到哪"，
+        // 而夹取**此前是静默的**：命中变短时日志里看不出是"本来就没有"还是"被回收/被夹"。
+        // 下面把**页池侧**的原因收上来；再连同快照夹取的结果一起打进 lookup 行。
         int memoryPages = INT_MAX;
+        bool memoryTruncated = false;
+        const char *memoryReason = "";
+        uint64_t memoryEpoch = 0;
         for (int layer = 0; layer < model->block_cnt; ++layer)
             for (int side = 0; side < 2; ++side)
                 for (auto ref : model->GetPagedKVCacheManagers(layer,side == 0)) {
                     std::vector<int> pages;
-                    ref.second->Query(ctx->currentTokens,pages,ctx->PrefixCachePageKeys());
+                    PagedCacheManager::QueryResult probe;
+                    ref.second->Query(ctx->currentTokens,pages,ctx->PrefixCachePageKeys(),&probe);
+                    // 「两本账」里最紧的那一本决定结果：只要有一层/一张卡被截断，就是被截断
+                    if (probe.truncated || pages.size() < (size_t)memoryPages) {
+                        memoryTruncated = probe.truncated;
+                        memoryReason = probe.reason;
+                        memoryEpoch = probe.evictionEpoch;
+                    }
                     memoryPages = std::min(memoryPages,(int)pages.size());
                 }
         int memoryLength = memoryPages == INT_MAX ? 0 : std::min(memoryPages * fastllm::GetPageLen(),
             ((int)ctx->currentTokens.size()-1) / fastllm::GetPageLen() * fastllm::GetPageLen());
         ctx->intParams["ssd_branch_boundary"] = memoryLength / model->GetChunkedPrefillSize() * model->GetChunkedPrefillSize();
+        const int localPageTokens = memoryLength;   // 页池账本单独能给到多少
         memoryLength = model->QueryPagedPrefixCacheExtra(ctx,memoryLength);
+        // 夹取结果：页池给到 localPageTokens，快照只认到 memoryLength ⇒ 差额就是被快照夹掉的
+        if (localPageTokens != memoryLength) {
+            std::fprintf(stderr,"[PrefixCache] local-clamp: page_tokens=%d snapshot_tokens=%d "
+                "clamped=%d page_truncated=%d page_reason=%s page_eviction_epoch=%llu.\n",
+                localPageTokens,memoryLength,localPageTokens-memoryLength,int(memoryTruncated),
+                memoryReason,(unsigned long long)memoryEpoch);
+        } else if (memoryTruncated) {
+            std::fprintf(stderr,"[PrefixCache] local-truncated: page_tokens=%d reason=%s "
+                "page_eviction_epoch=%llu (页被回收/覆盖，本地只能到这里).\n",
+                memoryLength,memoryReason,(unsigned long long)memoryEpoch);
+        }
         // Query only this request's prefix at the stored boundaries. Do not
         // materialize every other conversation in a large cache namespace.
         const auto lengths = store->CheckpointLengths(family,(int)ctx->allTokens.size()-1);
