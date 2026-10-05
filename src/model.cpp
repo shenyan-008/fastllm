@@ -1,6 +1,7 @@
 #include "utils.h"
 #include "json11.hpp"
 #include "utils/streaming_load_budget.h"
+#include "utils/layer_raw_prefetch.h"
 #include "utils/load_stage_timing.h"
 #include "utils/weight_merge_index.h"
 #include "utils/weight_load_group_nodes.h"
@@ -1317,18 +1318,26 @@ namespace fastllm {
                 }
                 size_t dataBytes = dstType == DataType::NVFP4 ? GetNVFP4WeightBytes(n, m) : (size_t)n * m;
                 size_t scaleBytes = dstType == DataType::NVFP4 ? scale.bytes : 0;
-                buffer = new uint8_t[dataBytes + scaleBytes];
-                FILE *fi = fopen(this->fileName.c_str(), "rb");
-#if defined(_WIN32) || defined(_WIN64)
-                _fseeki64(fi, this->data_offsets[0], 0);
-#else
-                fseek(fi, this->data_offsets[0], 0);
-#endif
+                if (dstType == DataType::FP8_E4M3) {
+                    buffer = ScopedPrefetchedRawTensor::Take(
+                        tensorName, fileName, data_offsets[0], bytes);
+                }
                 size_t ret;
-                { fastllm::ScopedLoadTimer _io(fastllm::GetLoadStageTiming().fileIoUs);
-                  ret = fread(buffer, 1, this->bytes, fi); }
-                fclose(fi);
-                AssertInFastLLM(ret == this->bytes && this->bytes == dataBytes,
+                if (buffer == nullptr) {
+                    buffer = new uint8_t[dataBytes + scaleBytes];
+                    FILE *fi = fopen(this->fileName.c_str(), "rb");
+#if defined(_WIN32) || defined(_WIN64)
+                    _fseeki64(fi, this->data_offsets[0], 0);
+#else
+                    fseek(fi, this->data_offsets[0], 0);
+#endif
+                    { fastllm::ScopedLoadTimer _io(fastllm::GetLoadStageTiming().fileIoUs);
+                      ret = fread(buffer, 1, this->bytes, fi); }
+                    fclose(fi);
+                    AssertInFastLLM(ret == this->bytes,
+                                    "CreateBufferWithScale error: scaled data bytes mismatch.");
+                }
+                AssertInFastLLM(this->bytes == dataBytes,
                                 "CreateBufferWithScale error: scaled data bytes mismatch.");
 
                 if (dstType == DataType::NVFP4) {
@@ -5088,6 +5097,10 @@ namespace fastllm {
         // gate, not a hint: a worker waits before allocating its source
         // buffer, so several large expert files cannot add up past 4 GiB.
         StreamingLoadBudget loadBudget(kQwen4HostLoadBudgetBytes);
+        BoundedLayerRawPrefetch rawPrefetch(loadBudget, 512ULL * 1024 * 1024, 4);
+        const bool useLayerRawPrefetch = model->model_struct == "qwen3_5" &&
+                                        model->num_experts <= 0 &&
+                                        loraDicts.empty() && !isAwqModel;
         std::set<std::string> chunkedStarted;
         std::set<std::string> chunkedConsumed;
         std::mutex chunkedMutex;
@@ -5172,6 +5185,12 @@ namespace fastllm {
                             if (chunkedConsumed.count(tensorName)) continue;
                         }
                         StreamingLoadBudget::Lease tensorLease;
+                        auto prefetched = useLayerRawPrefetch && tensor.dtype == "F8_E4M3"
+                            ? rawPrefetch.Take({tensorName, tensor.fileName,
+                                                tensor.data_offsets[0], tensor.bytes})
+                            : PrefetchedRawTensor{};
+                        ScopedPrefetchedRawTensor prefetchedScope(prefetched);
+                        if (prefetched) tensorLease = std::move(prefetched.lease);
                         std::string scaleTensorName = "";
                         std::string qzeroTensorName = "";
                         PackedInt4GroupInfo packedInt4Info;
@@ -5695,6 +5714,7 @@ namespace fastllm {
         activeTensors = &serialTensors;
         int serialStart = 0;
         while (serialStart < (int)serialTensors.size()) {
+            rawPrefetch.Join();
             int priority = model->GetWeightLoadPriority(serialTensors[serialStart],
                                                         tensorMap[serialTensors[serialStart]]);
             int serialEnd = serialStart + 1;
@@ -5733,10 +5753,36 @@ namespace fastllm {
             if (stableWeightNodes) {
                 EraseConsumedWeightNodes(model->weight.weight, consumedWeightNodes);
             }
+            // Drop unused raw slots before reserving the next window, including
+            // before the larger lm_head group which uses the ordinary reader.
+            rawPrefetch.Clear();
+            // Current layer's read/merge workers have joined. Read only the
+            // next FP8 decoder layer while this finish callback uploads the
+            // current layer; never run model callbacks or conversions ahead.
+            if (useLayerRawPrefetch && priority >= 100000 &&
+                priority < 100000 + model->block_cnt - 1 &&
+                serialEnd < (int)serialTensors.size()) {
+                std::vector<RawPrefetchRange> nextRanges;
+                for (int i = serialEnd; i < (int)serialTensors.size(); ++i) {
+                    const auto &name = serialTensors[i];
+                    if (model->GetWeightLoadPriority(name, tensorMap[name]) != priority + 1) break;
+                    const auto &tensor = safeTensors.itmeDict.at(name);
+                    const auto &mapped = tensorMap.at(name);
+                    if (tensor.dtype != "F8_E4M3" || mapped.size() != 1 ||
+                        IsSafeTensorQuantAuxTensorName(safeTensors, name) ||
+                        FindSafeTensorScaleTensorName(safeTensors, name).empty()) continue;
+                    const auto weightIt = model->weight.weight.find(mapped[0].first);
+                    if (weightIt == model->weight.weight.end() ||
+                        weightIt->second.dataType != DataType::FP8_E4M3) continue;
+                    nextRanges.push_back({name, tensor.fileName, tensor.data_offsets[0], tensor.bytes});
+                }
+                rawPrefetch.Start(nextRanges);
+            }
             model->OnWeightLoadGroupFinished();
             serialStart = serialEnd;
         }
         }
+        rawPrefetch.Clear();
         activeTensors = &tensors;
 
         if (stableWeightNodes) {
@@ -5772,6 +5818,19 @@ namespace fastllm {
                (unsigned long long)loadBudget.Limit(),
                (unsigned long long)loadBudget.Peak());
         fastllm::PrintLoadStageTiming();
+        if (useLayerRawPrefetch && fastllm::LoadStageTimingEnabled()) {
+            const auto stats = rawPrefetch.Stats();
+            printf("[Fastllm] layer raw prefetch: windows=%llu read_calls=%llu read_bytes=%llu "
+                   "read_us=%llu join_wait_us=%llu adopted_calls=%llu adopted_bytes=%llu "
+                   "read_failures=%llu skipped_windows=%llu max_window_bytes=%llu reader_workers=%llu.\n",
+                   (unsigned long long)stats.windows, (unsigned long long)stats.readCalls,
+                   (unsigned long long)stats.readBytes, (unsigned long long)stats.readUs,
+                   (unsigned long long)stats.joinWaitUs, (unsigned long long)stats.adoptedCalls,
+                   (unsigned long long)stats.adoptedBytes, (unsigned long long)stats.readFailures,
+                   (unsigned long long)stats.skippedWindows, (unsigned long long)stats.maxWindowBytes,
+                   (unsigned long long)stats.readerWorkers);
+            fflush(stdout);
+        }
 
         printf("\n");
         fflush(stdout);
