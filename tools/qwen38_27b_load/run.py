@@ -2,6 +2,7 @@
 import argparse,csv,hashlib,json,os,re,signal,subprocess,sys,threading,time
 from pathlib import Path
 from urllib import request
+from concurrent.futures import ThreadPoolExecutor,as_completed
 ROOT=Path("/mnt/nvme/LLM/0925/fastllm-tp5-pp2"); OUTROOT=ROOT/"evidence/qwen38-27b-load-speedup-20261005"
 MODEL=Path("/mnt/nvme/Qwen/Qwen3.8-27B-FP8"); DRAFT=Path("/mnt/nvme/z-lab/Qwen3.8-27B-DFlash2")
 PY=Path("/home/sy/miniconda3/envs/fastllm5/bin/python"); LIB=ROOT/"build-sm75/fastllm-defense/tools/ftllm/libfastllm_tools.so"
@@ -102,6 +103,27 @@ def validate(name,data,plan,reference=None):
   old=json.loads((Path(reference)/(name+"-response.json")).read_text()); oc=old["choices"][0]
   ok=ok and text.encode()==oc["message"]["content"].encode() and u==old["usage"] and c.get("finish_reason")==oc.get("finish_reason")
  return bool(ok),{"usage":u,"finish_reason":c.get("finish_reason"),"sha256":hashlib.sha256(text.encode()).hexdigest(),"chars":len(text)}
+def concurrent_short(out,plan,reference):
+ start_gate=threading.Event(); body=plan["requests"]["short"]; rows=[]
+ def one(index):
+  dump(out/(f"concurrent-{index}-request.json"),body)
+  start_gate.wait(); t0=time.monotonic()
+  try:
+   opener=request.build_opener(request.ProxyHandler({})); raw=json.dumps(body,ensure_ascii=False).encode()
+   with opener.open(request.Request("http://127.0.0.1:8080/v1/chat/completions",data=raw,headers={"Content-Type":"application/json"}),timeout=900) as response:
+    data=json.loads(response.read().decode("utf8","strict"))
+   dump(out/(f"concurrent-{index}-response.json"),data)
+   ok,info=validate("short",data,plan,reference)
+   return {"index":index,"ok":ok,"wall_seconds":time.monotonic()-t0,**info}
+  except Exception as e: return {"index":index,"ok":False,"error":str(e)}
+ with ThreadPoolExecutor(max_workers=8) as pool:
+  futures=[]
+  try:
+   futures=[pool.submit(one,index) for index in range(8)]
+  finally: start_gate.set()
+  for future in as_completed(futures): rows.append(future.result())
+ rows.sort(key=lambda x:x["index"]);dump(out/"concurrent-report.json",{"count":8,"requests":rows,"ok":all(x["ok"] for x in rows)})
+ return rows
 def run(a,group):
  out=OUTROOT/a.label
  if out.exists(): raise RuntimeError("拒绝覆盖已有轮次 "+str(out))
@@ -164,6 +186,9 @@ def run(a,group):
    with opener.open(request.Request("http://127.0.0.1:8080/v1/chat/completions",data=raw,headers={"Content-Type":"application/json"}),timeout=900) as rr: data=json.loads(rr.read().decode("utf8","strict"))
    (out/(name+"-response.json")).write_text(json.dumps(data,ensure_ascii=False,indent=2)+"\n"); ok,info=validate(name,data,plan,ref); info["ok"]=ok; info["wall_seconds"]=time.monotonic()-t0; result["requests"][name]=info
    if not ok: raise RuntimeError(name+"可靠性失败")
+  if getattr(a,"concurrent_check",False):
+   result["concurrent_requests"]=concurrent_short(out,plan,ref)
+   if not all(x["ok"] for x in result["concurrent_requests"]): raise RuntimeError("8并发短请求可靠性失败")
   text=log.read_text(errors="backslashreplace"); hits=re.findall(r"\[PrefixCache\] hit: tokens=(\d+)",text); rates=[]
   for m in re.finditer(r"\[Qwen3\.5 DFlash2\] pos_accept_rate=\[([^]]+)\]",text): rates += [float(x.strip().rstrip("%")) for x in m.group(1).split(",")]
   result["prefix_cache_hits"]=hits; result["dflash_positive_accept"]=any(x>0 for x in rates)
@@ -194,7 +219,7 @@ def run(a,group):
   print(json.dumps({"status":result["status"],"ready_ms":result.get("ready_ms"),"errors":result["errors"],"out":str(out)},ensure_ascii=False),flush=True)
  return 0 if result["status"]=="PASS" else 1
 def main():
- ap=argparse.ArgumentParser(); ap.add_argument("label"); ap.add_argument("--physical-gpus"); ap.add_argument("--record-reference",action="store_true"); ap.add_argument("--reference"); a=ap.parse_args()
+ ap=argparse.ArgumentParser(); ap.add_argument("label"); ap.add_argument("--physical-gpus"); ap.add_argument("--record-reference",action="store_true"); ap.add_argument("--reference"); ap.add_argument("--concurrent-check",action="store_true",help="同一服务追加8个同时提交的短请求校验，默认关闭"); a=ap.parse_args()
  if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*",a.label): raise RuntimeError("标签不合法")
  if a.record_reference and a.reference: raise RuntimeError("不能同时record/reference")
  if not PY.exists() or not MODEL.is_dir() or not DRAFT.is_dir() or not LIB.exists(): raise RuntimeError("模型/Python/库路径缺失")
