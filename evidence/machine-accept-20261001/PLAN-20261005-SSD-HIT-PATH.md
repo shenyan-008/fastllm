@@ -119,12 +119,33 @@
 |---|---|---|
 | **vLLM** | **未发现** | 只**取用时**查：短读＝损坏 → `os.remove` 删掉坏文件 → `mark_miss` → 重算（`fs/io.py:150-160`、`csrc/fs_io.cpp:102-107`、`fs/manager.py:299-306`） |
 | **SGLang** | **未发现** | 打开期只 `os.listdir` **列文件名**进元数据缓存（**不读内容**，且 `SGLANG_HICACHE_FILE_BACKEND_ENABLE_METADATA_CACHE` 默认 False）；取用时只查长度/存在性；后台只有**水位淘汰清理**（`hicache_storage.py:424-435/483-497`、`lru_file_evictor.py:101-115`） |
-| **LMCache** | **半个反例**：GDS 后端**有**打开期扫描，但**只读 4 KB 元数据头重建索引，不读 KV 数据块**；LocalDisk 后端**未发现**（重启后盘上文件不在索引里、也不校验） | `gds_backend.py:377-415/461-500`（注释自述 *"only run it once on startup, this is still **not super scalable**"*）、`local_disk_backend.py:120-216/799-831` |
+| **LMCache** | **有 —— 但只在两个「非默认、需显式配置」的后端，且都只到元数据/头一层**：① **GDS** 打开期 `_scan_metadata()` 全扫所有 `gds_paths`、读**每个 `.metadata`（仅 4 KB 头）**重建索引（`gds_backend.py:377-415/461-500`；官方文档 `gds.rst:134` *"on startup the backend scans **all** configured paths"*）；② **RawBlock** `__init__` 里 `load_checkpoint_on_init`（默认 true）+ checkpoint payload **CRC32**（`core.py:2186-2204`）+ `meta_verify_on_load`（默认 true）**全量逐条 slot-header 校验**（`core.py:2473-2474/2519-2552`，原文 *"Drop recovered entries whose slot headers do not match metadata."*）。**默认的 LocalDisk/CPU/Remote 未发现**；**两者都【不校验 KV 数据体】**。启用门槛：GDS 需 `gds_path` 非空（`config.py:336` 默认 None）；RawBlock 需 `device_path` + `persist_enabled=true`（`raw_block_l2_adapter.py:360-367`） | 见「LMCache 更正」条目（上游默认分支是 **dev**，`main` 不存在） | `gds_backend.py:377-415/461-500`（注释自述 *"only run it once on startup, this is still **not super scalable**"*）、`local_disk_backend.py:120-216/799-831` |
 | **Dynamo KVBM** | **未发现** | 磁盘层是**临时文件 + 进程退出自动删除**，无目录枚举/索引恢复/内容校验；`checksum.rs` 只在 `#[cfg(all(test, feature = "testing-kvbm"))]` 里（`lib/memory/src/disk.rs:42-163`） |
 
 * **对我们的意义（把上面那条"比三家都严"的边界说清）**：我方 `SelfCheckStorage()` **每次起服把每一个检查点完整 `Load` 一遍**（实读 **≈692 GB**、约 **330 s**），**四家都没有这种做法**。它是我方为**验收门⑦**（"已发布==可恢复"）自己加的**证据手段**，被写进生产部署脚本后才变成常态开销。
 * **两家顺带挖到的坑（供参考，不对标）**：①SGLang 的短读 `IOError` **未被捕获**（抛穿 prefetch 线程），且**既不删坏对象也不 mark miss**；②LMCache LocalDisk 后端短读**静默**（`f.readinto` 的返回值都不检查）。
-* **未取得/边界**：vLLM·SGLang·Dynamo 的"启动期全量**内容**审计"是**穷举后未发现**（不是"查到某处写明没有"）；搜索范围与关键词见子代理报告。LMCache 的 GDS 扫描是**元数据级**，**不得简化为"业界都不做"**。
+* **未取得/边界**：vLLM·SGLang·Dynamo 的"启动期全量**内容**审计"是**穷举后未发现**（不是"查到某处写明没有"）；搜索范围与关键词见子代理报告。
+  **LMCache 经更正后是「有，但只到元数据层」**（GDS 元数据全扫 + RawBlock checkpoint CRC32 + 全量 slot-header 校验，**均为非默认/需配置**）⇒ **绝不得简化为"业界都不做"**。
+  LMCache 仍未取得：① GDS 扫描异常**同步阻止启动**的执行路径证据；② 对持久化 KV **数据体**的全量 checksum；③ 检出坏对象后**从持久化存储删除**的证据。
+
+* **★ 补（2026-10-05，子代理 `896ae57b` 对 7 家完整源码树逐文件穷举；父会话**亲自抓取** Dynamo 原文复核）：读回「校验哈希的并行/分片 ＋ 校验与 I/O 重叠 ＋ 校验池」—— 这是 **Track D 的对标结论**，写死防下一任 AI 重开**
+
+| 系统 | 并行/分片校验哈希 | 读回字节校验 | 校验与 I/O 重叠 | 校验池（默认并发度） |
+|---|---|---|---|---|
+| **vLLM** | 无 | **无此项（不做读回字节校验）** `io.py:133-160` | 无 | 无；`DualQueueThreadPool` 是 **I/O 池** `manager.py:115-116` 默认 16+16 |
+| **SGLang** | 存储路径无；有 **GPU 并行 Adler-32**（卡内 KV canary，非存储读回）`adler32_checksum.cuh:1-3` | **无此项** `hicache_storage.py:475-497` | 读回路径无 | 无校验池；`MultimodalHashExecutor` 默认 **2** `hash_executor.py:38`（多模态 feature hash） |
+| **LMCache**（分支是 **`dev`**，`main` 不存在） | 无 | **有，opt-in ＋ 单线程**：`audit_connector.py:251-253/298-340` SHA-256；另 `encoded_kv.py:371` CRC32 | **无**（先 `await get()` 再算） | 无 |
+| **Dynamo / KVBM** | KV 路径无；有 **rayon 并行 blake3**（对象是**模型文件**）`checked_file.rs:225-231` —— 父会话亲抓原文：`if filesize > 128_000 { // multithreaded. blake3 recommend this above 128 KiB. hasher.update_mmap_rayon(path)?; }` | **生产路径无此项**（`checksum.rs:4-7` 明示 test-only，全仓仅测试引用） | 无 | 无 |
+| **Mooncake**（额外） | 无 | **有，默认关**：`MOONCAKE_STORE_CHECKSUM` 默认 false（`client_object_checksum_config.cpp:11-18`）；`VerifyObjectChecksum` **串行** CRC32C（`client_service.cpp:1347-1370`） | 无（先 D2H 8 MiB 暂存再算） | 无 |
+| **3FS**（额外） | **有，离线审计批并行**：`Checksum.cc:88-91/139-144`，`--batch` 默认 **8**（`:31`） | 有（审计路径，可选 MD5） | 无 | 用 `folly::getGlobalCPUExecutor` |
+
+* **Track D 的对标结论（写死）**：
+  * **「KV 读回 ＋ 逐对象校验 ＋ 并行」这个功能：核过的 7 家全都没有** ⇒ **无成熟方案可抄**。
+  * 真·并行校验哈希只有 **3 处**，且**都不在 KV 读回路径**：Dynamo（模型文件）、SGLang（卡内 canary）、3FS（离线审计）。
+  * 做读回字节校验的两家（LMCache / Mooncake）**都是 opt-in ＋ 默认关 ＋ 单线程**。
+  * 四家**都无"校验专用线程池"**、**都无"校验与 I/O 重叠"**；vLLM 的 `n_read_threads=16` 是 **I/O 池**（照抄会**优化错对象**：我们瓶颈是 CPU 哈希，`read_bytes` 只有 608 MiB ≈ 0.3 s）。
+  * ⇒ **若要对标业界，正确做法是「不读回那遍校验」**（vLLM/SGLang/Dynamo-KVBM 生产路径都不做）；**若非要做快，唯一可抄的是间接样板**：Dynamo `checked_file.rs` 的"阈值触发 rayon 并行" ＋ **我方写路径已有的哈希池**（实机 `workers=8`；本机 8 进程 SHA 实测 3.0 GB/s ≈ 6.5×）。
+  * **★ 判定（用户 2026-10-05 令）：Track D 不做。**
 
 ### 3.5 E ｜写侧/门槛开关真值 + adopt 频率 —— **已验证（含 5 处不一致）**
 
@@ -260,7 +281,7 @@ $D/ssd_load_split_probe $D/store $KEY $ID 1 warm $FAM
 
 | # | 维度 | 业界成熟做法 | 当前方案 | 对标后的正面 | 对标后的负面 | 优点 | 缺点 |
 |---|---|---|---|---|---|---|---|
-| 1 | **启动期全量审计** | 四家都不做全库内容审计（LMCache GDS 仅元数据级） | **✅IN** §4.1 **A5** | 每次起服省 ≈692 GB 读 + ≈330 s 核时；第一个请求拿回 ≈2.2 s | 失去"提前发现不可恢复存档"；门⑦证据只在验收那次有 | **零代码、立刻见效、秒级可逆** | 将来若"写坏了但未被读到"只能等真命中才暴露（**fail-closed，不给错数据**） |
+| 1 | **启动期全量审计** | 四家都不做**全库内容**审计；LMCache 有两个**非默认**后端做**元数据层**全扫（GDS 元数据 / RawBlock checkpoint CRC32 + slot-header） | **✅IN** §4.1 **A5** | 每次起服省 ≈692 GB 读 + ≈330 s 核时；第一个请求拿回 ≈2.2 s | 失去"提前发现不可恢复存档"；门⑦证据只在验收那次有 | **零代码、立刻见效、秒级可逆** | 将来若"写坏了但未被读到"只能等真命中才暴露（**fail-closed，不给错数据**） |
 | 2 | **请求路径不阻塞** | vLLM「not user-facing」；SGLang `best_effort`+线性超时；TRT `isBlockReadPending` | **✅IN** §4.2 **B2**（排最后） | 剩余时延变成**非用户可见** | 150–400 行、**两条调度路径**、需在途状态位；新失败模式"挂起/重试"；`releaseAndReinitRequest` 会清 `intParams`；CUDA 上下文与页租约 | **治本** | **改动面最大、风险最高**（出错是"请求卡死/页泄漏"这类难查问题） |
 | 3 | **写侧命中阈值** | vLLM `store_threshold`；SGLang `write_through_selective`(hit≥2)；Dynamo `presence_lfu`(≥8) | **✅IN** §4.3 **C1** | 少写盘 ⇒ 削写尾巴、降 CPU/IO、延磁盘寿命 | 短请求不入盘 ⇒ **命中率下降** | **零代码**、秒级回退 | **零实测数据**（全仓无任何打开后的实测）⇒ 命中率代价未知 |
 | 4 | **命中量门槛** | LMCache `min_retrieve_tokens`（命中太少就重算） | ⚠️ 仅标"候选"（§4.3 C2） | 省掉"只命中几百 token 却花 0.55 ms/token 读盘" | 命中率统计口径要改（LMCache 仍用命中数做 `skip_leading_tokens`）；阈值定错会白丢可用命中 | 业界成熟（有默认值与文档解释） | 需先测"重算 vs 读盘"的**交叉点** |
