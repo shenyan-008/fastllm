@@ -1290,7 +1290,17 @@ public:
         if (!quota.empty()) diskLimit = std::stoull(quota);
         auto fileBytes = Env("FASTLLM_PREFIX_CACHE_FILE_BYTES");
         if (!fileBytes.empty()) containerLimit = std::stoull(fileBytes);
-        if (policy.empty()) policy = "auto";
+        // 【第 1 步：SSD 移出请求路径，2026-10-05 用户批准（1/2/3 步方案）】
+        // 默认值由 "auto" 改为 "never"。
+        // 为什么：`auto` 允许请求线程在本地（显存+内存）不够时**同步读盘**，
+        //   实测该段 load_ms=3580.7 + kv_ms=548.2、GPU 全程 0% busy ⇒ 用户实打实
+        //   干等 3.94 s。用户令："SSD 不应该影响缓存，不应该让用户干等"。
+        // 语义（三档，逐条保持原样，只改默认档）：
+        //   · "never" = 请求路径上**绝不读盘**；本地没有就交给 GPU 现算（GPU 忙是本职）。
+        //   · "auto"  = 旧默认，按代价估计决定是否同步读盘。
+        //   · "always"= 总是同步读盘。
+        // 回退：`FASTLLM_PREFIX_CACHE_RESTORE_POLICY=auto` 即恢复旧默认，零代码回滚。
+        if (policy.empty()) policy = "never";
     }
     ~Qwen35PersistentCache() { Stop(); }
     void Created(ResponseContext *ctx) {

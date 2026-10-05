@@ -904,7 +904,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help="maximum v3 container size in GiB; overrides FASTLLM_PREFIX_CACHE_FILE_BYTES (default 2 GiB)")
     parser.add_argument("--prefix_cache_restore_policy", "--prefix-cache-restore-policy",
                         choices=("auto", "always", "never"), default=None,
-                        help="SSD restore policy; defaults to FASTLLM_PREFIX_CACHE_RESTORE_POLICY or auto")
+                        help="SSD restore policy; defaults to FASTLLM_PREFIX_CACHE_RESTORE_POLICY or never（never = 请求路径上不读盘，本地没有就现算）")
     parser.add_argument("--prefix_cache_checkpoint_interval", "--prefix-cache-checkpoint-interval",
                         dest = "prefix_cache_checkpoint_interval", type = int, default = -1,
                         help = "可恢复检查点的长度间隔(token)，默认 1024；对应 FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL")
