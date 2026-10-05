@@ -443,7 +443,7 @@ H 相位命中（正式口径）：`4096 / 6144 / 14336 / 59392`（a-15：60587�
 
 ## §21 最快可用：读路径长度门槛（2026-10-04，用户明令"以最快可用为目标"）
 
-**改动（`src/models/qwen3_5_persistent.inc`）**：新增 `MinCacheContextTokens()`（env `FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS`，**默认 16384**，显式 0 关闭）；读侧在 `Prepare` 入口（`Ensure()` 之后、任何查表/读盘之前）判断 `prompt_tokens < 阈值 ⇒ 直接 return`（不查、不恢复 ⇒ 与"不开缓存"完全同路径）；写侧 `WriteMinContextTokens()` 改为**与读侧同源**（同一旋钮）；新增计数 `retrieveGated`、日志行 `retrieve_gated`。
+**改动（`src/models/qwen3_5_persistent.inc`）**：新增 `MinCacheContextTokens()`（env `FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS`，**默认 16384**〔⚠️【2026-10-05 更正·R11】此处已过时——同一文件 §23（`:486`/`:488`）记载默认值已由 16384 改为 **0 ＝关闭**〕，显式 0 关闭）；读侧在 `Prepare` 入口（`Ensure()` 之后、任何查表/读盘之前）判断 `prompt_tokens < 阈值 ⇒ 直接 return`（不查、不恢复 ⇒ 与"不开缓存"完全同路径）；写侧 `WriteMinContextTokens()` 改为**与读侧同源**（同一旋钮）；新增计数 `retrieveGated`、日志行 `retrieve_gated`。
 
 **阈值依据（本轮实测两口径交叉验证）**：H−M 在 4K=+0.68~1.12s、6K=+0.42~0.74s、14K=+0.24~−0.08s、60K=−8.12~−8.57s；最小二乘平衡点 11,256/10,818 tok，相邻插值 15,629/12,995 tok ⇒ 取上界 **16384**。
 

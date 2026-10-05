@@ -37,11 +37,20 @@ class Qwen35PersistentCache {
     }
     // 主机侧内存预算（2026-10-01 用户裁定：不够就往上顶，只要内存还够）。
     //   显式设置 FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB ⇒ **精确使用该值、不扩张**（这样才能故意压小额度过载测试）。
-    //   未设置 ⇒ 启动时按"可用内存 − 安全余量"取值，夹在 [2048 MiB, 上限] 之间；上限默认 8192 MiB，
-    //            可用 FASTLLM_PREFIX_CACHE_HOST_LIMIT_MAX_MB 覆盖。
+    //   未设置 ⇒ 启动时按"可用内存 − 安全余量"取值：下界 2048 MiB；
+    //            `FASTLLM_PREFIX_CACHE_HOST_LIMIT_MAX_MB` 默认 8192 MiB，但它**只夹住 base**（`.inc:76`），
+    //            **没有夹住 usableCeiling**。
+    //   【2026-10-05 R11 更正】原文写"夹在 [2048 MiB, 上限] 之间；上限默认 8192 MiB"，与实现不符：
+    //     当 GPU 侧 KV 池 > base 时走 `.inc:86-88` 的 gpuFloor 分支，取 min(gpuFloor, usableCeiling)，
+    //     其中 usableCeiling = max(MemAvailable − 4096 MiB, 2048 MiB)（`.inc:70-74`，**未被 8192 夹过**）
+    //     ⇒ 实测 `prefix_cache_host_limit_mb=-1`（自动模式）时 watermark 打印 host_limit = 26,998,734,848 B
+    //     = **25,748 MiB（25.14 GiB）**（出处 `build-rewrite/ssd-throughput-v4/user-test-256k-a1/server.log`），
+    //     另一份 manual16k 为 25,516 MiB。**显式设 HOST_LIMIT_MB 才是精确值**；自动模式下 8192 不是硬上限。
     // 为什么在**启动时**取而不是每次准入动态改：协调器的额度是创建时一次性建立的，运行中改它要动
     // 并发关键路径（票在飞），风险高；启动时取值即可拿到"内存够就多给"的全部收益。
-    // 为什么必须有硬上限与安全余量：无上限会让整个服务被系统 OOM 杀掉——那比丢一段缓存严重得多。
+    // 为什么必须有硬上限与安全余量：**真正的硬上限是 usableCeiling**（MemAvailable − 4096 MiB 的安全余量，
+    //   `.inc:70-74`）；没有它会让整个服务被系统 OOM 杀掉——那比丢一段缓存严重得多。
+    //   （注意：`HOST_LIMIT_MAX_MB` 只夹 base、**不夹 ceiling**，见上方 2026-10-05 R11 更正。）
     // A-2（2026-10-04，本次改动；业界对齐）：内存中转区（host tier）**不得小于 GPU 侧 KV 池**。
     // 业界一手依据（本次实抓正文）：NVIDIA Dynamo KVBM 配置参考原文警告——
     //   "Set the CPU cache larger than the engine's GPU KV cache — a good rule of thumb is
@@ -174,13 +183,17 @@ class Qwen35PersistentCache {
     // 依据（本轮实测，两种口径交叉验证）：命中量 < ~1.1–1.6 万 token 时，省下的重算时间 **小于**
     // 恢复的固定开销 ⇒ 短/中文本开缓存反而更慢（实测 H−M：4K **+0.68~1.12s**、6K **+0.42~0.74s**、
     // 14K +0.24~−0.08s；只有 60K **−8.12~−8.57s**）。最小二乘平衡点 11,256/10,818 tok，
-    // 相邻插值 15,629/12,995 tok ⇒ 取上界 **16384** 作保守阈值。
+    // 相邻插值 15,629/12,995 tok ⇒ 取上界 **16384** 作保守阈值（**仅在显式设置该 env 时生效**，见下方"默认关闭"）。
     // 做法（读侧，Prepare）：长度不够 ⇒ **根本不查、不恢复** ⇒ 该请求与"不开缓存"完全同路径
     // ⇒「开了不比不开慢」**由构造保证成立**，不依赖任何调试或根因定位。
     // 业界同构：LMCache `min_retrieve_tokens` 原文——"如果需要加载的 token 数低于此值，LMCache 将
     // 跳过检索，并让推理引擎重新计算它们"（https://docs.lmcache.ai/zh_CN/production/performance_tuning.html ）。
     // 做法（写侧，同源）：短请求既不用缓存也不写缓存（写了也永远不可能被**有利地**读回，纯增写盘量）。
-    // 一键回退：`FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS=0` ⇒ 回到旧行为（读写都不设门槛）。
+    // **默认值 = 0 = 关闭**（实现见 `.inc:187` `if (text == nullptr) return 0;`）：
+    //   不设该 env、或设成 0／负数 ⇒ **不存在门槛**，读写都照常；上文"长度不够 ⇒ 根本不查、不恢复"与
+    //   "短请求既不用缓存也不写缓存"**必须显式设 >0 才成立**。
+    // 【2026-10-05 R11 更正】原文写"一键回退：`FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS=0` ⇒ 回到旧行为"，
+    //   措辞**暗示默认是开启的**，与实现（默认 0＝关）相反。
     static int MinCacheContextTokens() {
         static const int value = [] {
             const char *text = std::getenv("FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS");
@@ -1657,9 +1670,15 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         // A-1（2026-10-04，本次改动）：**写盘门槛**——"只记值得记的"。
         // 位置：在拿到锁之后、TryAdmit 之前（此处尚未领票 ⇒ 直接 return 不会泄漏票据）。
         // 判据两条（都可配，默认 0=关闭以保持既有行为、便于 A/B 与一键回退）：
-        //   ① 请求总上下文太短 ⇒ 不写：FASTLLM_PREFIX_CACHE_WRITE_MIN_CONTEXT_TOKENS。
+        //   ① 请求总上下文太短 ⇒ 不写：FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS（**读写同源**）。
+        //      【2026-10-05 R11 更正】原文写的是 …_WRITE_MIN_CONTEXT_TOKENS —— 该 env **全 src 只存在于
+        //      这一条注释里、程序从不读取**（`grep -rn` 命中仅此一处），**照它设置完全无效**；真正读取它的是
+        //      `MinCacheContextTokens()`（`.inc:186`）。且该门槛**默认 0 = 关闭**，不是默认开启。
         //      依据（我方实测）：读盘 ≪ 重算只在长上下文成立，AB 四点拟合盈亏平衡 ≈10,500 命中
-        //      token；短请求写盘纯亏，正是 A2 短请求负收益的来源之一。建议值 10900。
+        //      token；短请求写盘纯亏，正是 A2 短请求负收益的来源之一。**建议值取保守上界 16384（与读侧同源）**。
+        //      【2026-10-05 R11 更正】原文写"建议值 10900"，与 `.inc:177`（同一旋钮、读侧取上界 16384）**冲突**；
+        //      现统一为 **16384**（更保守 ⇒ 更贴合"开了不比不开慢"的构造保证），另一路估算（AB 四点拟合
+        //      ≈10,500）保留备查。**这两处必须同步改，禁止只改一处。**
         //   ② 该 key 尚未被重复见到 ⇒ 不写：FASTLLM_PREFIX_CACHE_WRITE_MIN_REUSE。
         //      依据（业界）：vLLM store_threshold="Min lookups before a block is offloaded"；
         //      SGLang write_through_selective 按命中计数只备份热数据；Dynamo presence_lfu
@@ -2656,7 +2675,9 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
     // 依据（实测两口径交叉验证）：H−M 4K=+0.68~1.12s、6K=+0.42~0.74s、14K=+0.24~−0.08s、
     // 60K=−8.12~−8.57s；最小二乘平衡点 11,256/10,818 tok、相邻插值 15,629/12,995 tok ⇒ 取上界 16384。
     // 业界同构：LMCache `min_retrieve_tokens`（低于阈值则跳过检索、让引擎重算）。
-    // 一键回退：`FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS=0` ⇒ 回到旧行为。
+    // **默认值 = 0 = 关闭**：不设该 env（或设 0/负数）⇒ 下面的门槛**不生效**、读写都照常。
+    // 【2026-10-05 R11 更正】原写"一键回退：`FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS=0` ⇒ 回到旧行为"，
+    //   措辞暗示默认开启；实现默认 0＝关（`.inc:186`）。
     if (MinCacheContextTokens() > 0 && (int)ctx->allTokens.size() < MinCacheContextTokens()) {
         ++retrieveGated;
         std::fprintf(stderr,"[Prefix SSD] retrieve_gated: prompt_tokens=%d min_context=%d gated=%llu (太短，本次连 Ensure() 都不调用；与不开缓存同路径).\n",
