@@ -759,6 +759,14 @@ namespace fastllm {
             // 参数：(页号, 该页身份 pageHash)。页内容由注册方自行从 cudaData 取。
             std::function<void(int, uint64_t)> onRecyclePage;
 
+            // 【页写好就通知，2026-10-05 用户令"立刻马上修正"】
+            // 为什么必须在这个时刻、而不是回收时刻：<br>
+            //   回收那一刻页可能已经"回到空闲池"，随时会被别人重写 ⇒ 那时再读显存
+            //   拿到的内容不可靠。页**刚写进 trie** 时内容才确定、且还没可能被人拿走。
+            //   SGLang 的物理前提同此：节点上的 `host_value` 是在写入该节点时备份的。
+            // 全程只读、不改任何既有判断；未注册 ⇒ 零行为变更。
+            std::function<void(int, uint64_t)> onRecordPage;
+
             // Trie树缓存管理
             CacheTrieNode *trieRoot = nullptr;
             std::unordered_map<int, CacheTrieNode*> pageToTrieNode;

@@ -6170,6 +6170,12 @@ namespace fastllm {
             this->pageTimestamp[pid] = ts;
             this->pageToTrieNode[pid] = child;
 
+            // 【页写好就通知，2026-10-05 用户令"立刻马上修正"】此刻内容确定、页还没被人拿走。
+            // 未注册回调 ⇒ 什么都不做 ⇒ 行为与既有实现逐字节相同。
+            if (this->onRecordPage) {
+                this->onRecordPage(pid, h);
+            }
+
             cur = child;
         }
     }

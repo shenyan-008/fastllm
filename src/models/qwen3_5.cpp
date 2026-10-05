@@ -22,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <deque>
 #include <condition_variable>
 #include <thread>
 #include <exception>
@@ -10379,68 +10380,98 @@ namespace fastllm {
         }
     }
 
-    // 【第 2 步-2 的搬运本体】页池要在回收前搬走这一页时调它。
-    // 关卡做成"不认识自己是谁就不搬"：页号必须能在某一层的某个页池里对上，
-    //   且该池里这一页的身份（`CacheTrieNode::pageHash`）必须与传入 hash 一致。
-    // 拷贝语义照抄既有 L2 捕获（`qwen3_5.cpp:10527-10541`）与仓库已验证写法
-    //   （指针反查真实设备 + `FastllmCudaSetDevice` 后恢复）。
-    static void Qwen35SpillRecycledPage(Qwen3_5Model *model, int pageId, uint64_t pageHash) {
-        if (model == nullptr || pageId < 0 || !Qwen35L2HostKVEnabled()) return;
-        for (int layer = 0; layer < model->block_cnt; ++layer) {
-            for (int keyFlag = 0; keyFlag < 2; ++keyFlag) {
-                for (auto ref : model->GetPagedKVCacheManagers(layer, keyFlag == 0)) {
-                    PagedCacheManager *manager = ref.second;
-                    if (manager == nullptr || manager->cudaData == nullptr ||
-                        manager->dims.empty() || manager->dims[0] <= 0 || pageId >= manager->dims[0]) {
-                        continue;
-                    }
-                    auto found = manager->pageToTrieNode.find(pageId);
-                    if (found == manager->pageToTrieNode.end() || found->second == nullptr ||
-                        found->second->pageHash != pageHash) {
-                        continue;   // 不是这一页所属的池
-                    }
-                    const uint64_t pageBytes = manager->GetBytes() / (size_t)manager->dims[0];
-                    if (pageBytes == 0) return;
-                    Qwen35SpilledPage copy;
-                    copy.bytes = pageBytes;
-                    copy.hostBytes.resize((size_t)pageBytes);
-                    const int oldDevice = FastllmCudaGetDevice();
-                    int sourceDevice = ref.first;
-                    const int probed = GetPointerDeviceId(manager->cudaData);
-                    if (probed >= 0) sourceDevice = probed;
-                    if (sourceDevice >= 0) FastllmCudaSetDevice(sourceDevice);
-                    FastllmCudaCopyFromDeviceToHost(
-                        copy.hostBytes.data(),
-                        (void *)((uint8_t *)manager->cudaData + (uint64_t)pageId * pageBytes),
-                        (size_t)pageBytes);
-                    FastllmCudaSyncCurrentThreadStream();
-                    FastllmCudaSetDevice(oldDevice);
-                    {
-                        std::lock_guard<std::mutex> guard(Qwen35SpillMutex());
-                        Qwen35SpillEvictFor(pageBytes);
-                        copy.lastUse = ++Qwen35SpillClock();
-                        Qwen35SpillBytes() += pageBytes;
-                        Qwen35SpillPool()[Qwen35SpillKey(pageHash, layer, keyFlag)] = std::move(copy);
-                        ++Qwen35SpillCount();
-                    }
-                    return;
-                }
+
+    // 【第 2 步-2 注册，2026-10-05 用户令"立刻马上修正"】
+    // 修的是什么：原先挂在"回收那一刻"，但那一页可能已经回到空闲池、随时被人重写，
+    //   那时再读显存内容不可靠 ⇒ 改挂到"页刚写进 trie"的那一刻（`onRecordPage`），
+    //   此刻内容确定、页还没被人拿走。搬运本体放到**后台线程**，不占请求路径。
+    // 开关关 ⇒ 不注册 ⇒ 页池路径与既有实现逐字节相同。
+    struct Qwen35SpillTask { int layer = -1, keyFlag = 0, pageId = -1, device = -1; uint64_t pageHash = 0; };
+    static Qwen35SpillTask &Qwen35SpillCurrent() {
+        static thread_local Qwen35SpillTask task;
+        return task;
+    }
+    static size_t &Qwen35SpillDropped() { static size_t dropped = 0; return dropped; }
+    static std::mutex &Qwen35SpillQueueMutex() { static auto *m = new std::mutex(); return *m; }
+    static std::condition_variable &Qwen35SpillQueueCond() {
+        static auto *c = new std::condition_variable(); return *c;
+    }
+    static std::deque<Qwen35SpillTask> &Qwen35SpillQueue() {
+        static auto *q = new std::deque<Qwen35SpillTask>(); return *q;
+    }
+    static void Qwen35SpillWorkerOnce(Qwen3_5Model *model, const Qwen35SpillTask &task) {
+        if (model == nullptr || task.pageId < 0 || task.layer < 0 || task.layer >= model->block_cnt) return;
+        for (auto ref : model->GetPagedKVCacheManagers(task.layer, task.keyFlag == 0)) {
+            PagedCacheManager *manager = ref.second;
+            if (manager == nullptr || manager->cudaData == nullptr || manager->dims.empty() ||
+                manager->dims[0] <= 0 || task.pageId >= manager->dims[0]) continue;
+            if (task.device >= 0 && ref.first != task.device) continue;
+            const uint64_t pageBytes = manager->GetBytes() / (size_t)manager->dims[0];
+            if (pageBytes == 0) return;
+            Qwen35SpilledPage copy;
+            copy.bytes = pageBytes;
+            copy.hostBytes.resize((size_t)pageBytes);
+            // 设备语义照抄既有 L2 捕获（qwen3_5.cpp:10527-10541）：指针反查真实设备、拷完还原。
+            const int oldDevice = FastllmCudaGetDevice();
+            int sourceDevice = ref.first;
+            const int probed = GetPointerDeviceId(manager->cudaData);
+            if (probed >= 0) sourceDevice = probed;
+            if (sourceDevice >= 0) FastllmCudaSetDevice(sourceDevice);
+            FastllmCudaCopyFromDeviceToHost(
+                copy.hostBytes.data(),
+                (void *)((uint8_t *)manager->cudaData + (uint64_t)task.pageId * pageBytes),
+                (size_t)pageBytes);
+            FastllmCudaSyncCurrentThreadStream();
+            FastllmCudaSetDevice(oldDevice);
+            {
+                std::lock_guard<std::mutex> guard(Qwen35SpillMutex());
+                Qwen35SpillEvictFor(pageBytes);
+                copy.lastUse = ++Qwen35SpillClock();
+                Qwen35SpillBytes() += pageBytes;
+                Qwen35SpillPool()[Qwen35SpillKey(task.pageHash, task.layer, task.keyFlag)] = std::move(copy);
+                ++Qwen35SpillCount();
             }
+            return;
         }
     }
+    static void Qwen35SpillWorkerMain(Qwen3_5Model *model) {
+        for (;;) {
+            Qwen35SpillTask task;
+            {
+                std::unique_lock<std::mutex> lock(Qwen35SpillQueueMutex());
+                Qwen35SpillQueueCond().wait(lock, [] { return !Qwen35SpillQueue().empty(); });
+                task = Qwen35SpillQueue().front();
+                Qwen35SpillQueue().pop_front();
+            }
+            Qwen35SpillWorkerOnce(model, task);
+        }
+    }
+    static void Qwen35SpillStartWorker(Qwen3_5Model *model) {
+        static std::once_flag once;
+        std::call_once(once, [model]() {
+            std::thread(Qwen35SpillWorkerMain, model).detach();
+        });
+    }
+    static void Qwen35EnqueueSpill(const Qwen35SpillTask &task) {
+        std::lock_guard<std::mutex> lock(Qwen35SpillQueueMutex());
+        if (Qwen35SpillQueue().size() >= 16384) { ++Qwen35SpillDropped(); return; }
+        Qwen35SpillQueue().push_back(task);
+        Qwen35SpillQueueCond().notify_one();
+    }
 
-    // 【第 2 步-2 注册】把上面的搬运函数挂到每个 KV 页池上。
-    // 放在这里而不是分配点：分配点在 `Qwen3_5Model` 的其它成员函数里，拿不到本文件
-    // 后面的这些助手；这里 `GetPagedKVCacheManagers` 能遍历到全部已建好的页池。
-    // 开关关 ⇒ 不注册 ⇒ 页池回收路径与既有实现逐字节相同。
     static void Qwen35InstallSpillHooks(Qwen3_5Model *model) {
         if (model == nullptr || !Qwen35L2HostKVEnabled()) return;
+        Qwen35SpillStartWorker(model);
         for (int layer = 0; layer < model->block_cnt; ++layer) {
             for (int keyFlag = 0; keyFlag < 2; ++keyFlag) {
                 for (auto ref : model->GetPagedKVCacheManagers(layer, keyFlag == 0)) {
                     if (ref.second == nullptr) continue;
-                    ref.second->onRecyclePage = [model](int id, uint64_t hash) {
-                        Qwen35SpillRecycledPage(model, id, hash);
+                    const int device = ref.first;
+                    ref.second->onRecordPage = [model, layer, keyFlag, device](int id, uint64_t hash) {
+                        Qwen35SpillTask &task = Qwen35SpillCurrent();
+                        task.layer = layer; task.keyFlag = keyFlag;
+                        task.pageId = id; task.device = device; task.pageHash = hash;
+                        Qwen35EnqueueSpill(task);
                     };
                 }
             }
