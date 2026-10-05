@@ -10335,6 +10335,62 @@ namespace fastllm {
         return enabled;
     }
 
+    // Opt-in observation only: FASTLLM_PREFIX_CACHE_SPILL_STATS=1. Unset, empty
+    // and false values disable counters/logging and do not enable L2 host KV.
+    // Reuse the relaxed atomic aggregates used by Qwen35MtpProfileStats above.
+    // Page counts are physical (layer, K/V, device) copies, not token positions.
+    // Registration/worker/queue/restore-call counts distinguish an unreachable
+    // path from a zero-hit path. Registrations include repeated installations.
+    struct Qwen35SpillStats {
+        std::atomic<uint64_t> hookRegistrations{0};
+        std::atomic<uint64_t> onRecordPageCalls{0};
+        std::atomic<uint64_t> workerTasks{0};
+        std::atomic<uint64_t> spillSuccessPages{0};
+        std::atomic<uint64_t> lruEvictedPages{0};
+        std::atomic<uint64_t> poolBytes{0};
+        std::atomic<uint64_t> queueDroppedTasks{0};
+        std::atomic<uint64_t> restoreCalls{0};
+        std::atomic<uint64_t> restoreHitPages{0};
+    };
+    static bool Qwen35SpillStatsEnabled() {
+        static const bool enabled = Qwen35MoeIsTrueString(
+            std::getenv("FASTLLM_PREFIX_CACHE_SPILL_STATS"));
+        return enabled;
+    }
+    static Qwen35SpillStats &Qwen35SpillStatsRef() {
+        // The existing spill worker/pool have process lifetime.
+        static auto *stats = new Qwen35SpillStats();
+        return *stats;
+    }
+    static void Qwen35PrintSpillStats(const char *event, bool force = false) {
+        if (!Qwen35SpillStatsEnabled()) return;
+        // Fields are sampled independently; worker_idle is the useful settled
+        // snapshot. Observation does not wait for copies or take cache locks.
+        static auto *printMutex = new std::mutex();
+        std::unique_lock<std::mutex> lock(*printMutex, std::try_to_lock);
+        if (!lock.owns_lock()) return;
+        static auto lastPrint = std::chrono::steady_clock::time_point();
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && now - lastPrint < std::chrono::seconds(1)) return;
+        lastPrint = now;
+        const auto &stats = Qwen35SpillStatsRef();
+        printf("[PrefixCache] spill stats: event=%s l2_enabled=%d "
+               "hook_registrations=%llu on_record_page=%llu worker_tasks=%llu "
+               "spill_success_pages=%llu lru_evicted_pages=%llu spill_pool_bytes=%llu "
+               "queue_dropped_tasks=%llu restore_calls=%llu restore_hit_pages=%llu.\n",
+               event, Qwen35L2HostKVEnabled() ? 1 : 0,
+               (unsigned long long)stats.hookRegistrations.load(std::memory_order_relaxed),
+               (unsigned long long)stats.onRecordPageCalls.load(std::memory_order_relaxed),
+               (unsigned long long)stats.workerTasks.load(std::memory_order_relaxed),
+               (unsigned long long)stats.spillSuccessPages.load(std::memory_order_relaxed),
+               (unsigned long long)stats.lruEvictedPages.load(std::memory_order_relaxed),
+               (unsigned long long)stats.poolBytes.load(std::memory_order_relaxed),
+               (unsigned long long)stats.queueDroppedTasks.load(std::memory_order_relaxed),
+               (unsigned long long)stats.restoreCalls.load(std::memory_order_relaxed),
+               (unsigned long long)stats.restoreHitPages.load(std::memory_order_relaxed));
+        fflush(stdout);
+    }
+
     // 【第 2 步-2：显存放不下就搬进内存，2026-10-05 用户令"继续,禁止走偏"】
     // 做什么：页池要回收一页时（`PagedCacheManager::onRecyclePage`），在内容被丢弃**之前**
     //   把这一页的字节从显存拷进主机内存，并按**页身份**（`CacheTrieNode::pageHash`）记住它。
@@ -10376,6 +10432,11 @@ namespace fastllm {
                 if (it->second.lastUse < oldest->second.lastUse) oldest = it;
             }
             Qwen35SpillBytes() -= std::min(Qwen35SpillBytes(), oldest->second.bytes);
+            if (Qwen35SpillStatsEnabled()) {
+                auto &stats = Qwen35SpillStatsRef();
+                stats.poolBytes.fetch_sub(oldest->second.hostBytes.size(), std::memory_order_relaxed);
+                stats.lruEvictedPages.fetch_add(1, std::memory_order_relaxed);
+            }
             pool.erase(oldest);
         }
     }
@@ -10400,6 +10461,9 @@ namespace fastllm {
         static auto *q = new std::deque<Qwen35SpillTask>(); return *q;
     }
     static void Qwen35SpillWorkerOnce(Qwen3_5Model *model, const Qwen35SpillTask &task) {
+        if (Qwen35SpillStatsEnabled()) {
+            Qwen35SpillStatsRef().workerTasks.fetch_add(1, std::memory_order_relaxed);
+        }
         if (model == nullptr || task.pageId < 0 || task.layer < 0 || task.layer >= model->block_cnt) return;
         for (auto ref : model->GetPagedKVCacheManagers(task.layer, task.keyFlag == 0)) {
             PagedCacheManager *manager = ref.second;
@@ -10428,8 +10492,27 @@ namespace fastllm {
                 Qwen35SpillEvictFor(pageBytes);
                 copy.lastUse = ++Qwen35SpillClock();
                 Qwen35SpillBytes() += pageBytes;
+                uint64_t replacedBytes = 0;
+                if (Qwen35SpillStatsEnabled()) {
+                    const auto existing = Qwen35SpillPool().find(
+                        Qwen35SpillKey(task.pageHash, task.layer, task.keyFlag));
+                    if (existing != Qwen35SpillPool().end()) {
+                        replacedBytes = existing->second.hostBytes.size();
+                    }
+                }
                 Qwen35SpillPool()[Qwen35SpillKey(task.pageHash, task.layer, task.keyFlag)] = std::move(copy);
                 ++Qwen35SpillCount();
+                if (Qwen35SpillStatsEnabled()) {
+                    auto &stats = Qwen35SpillStatsRef();
+                    // Actual resident KV bytes, accounting for replacement of
+                    // an existing key; excludes metadata, temporary copies and
+                    // the old snapshot L2 pool. Leave the budget ledger alone.
+                    stats.poolBytes.store(stats.poolBytes.load(std::memory_order_relaxed) -
+                                          replacedBytes + pageBytes, std::memory_order_relaxed);
+                    // Count only after the existing D2H copy/sync returned and
+                    // the host entry was published; this is not a byte checksum.
+                    stats.spillSuccessPages.fetch_add(1, std::memory_order_relaxed);
+                }
             }
             return;
         }
@@ -10439,11 +10522,23 @@ namespace fastllm {
             Qwen35SpillTask task;
             {
                 std::unique_lock<std::mutex> lock(Qwen35SpillQueueMutex());
-                Qwen35SpillQueueCond().wait(lock, [] { return !Qwen35SpillQueue().empty(); });
+                if (Qwen35SpillStatsEnabled()) {
+                    if (!Qwen35SpillQueueCond().wait_for(lock, std::chrono::seconds(1),
+                                                       [] { return !Qwen35SpillQueue().empty(); })) {
+                        // Report zero counters as well as a drained queue. Never
+                        // log while holding the queue or spill-pool mutex.
+                        lock.unlock();
+                        Qwen35PrintSpillStats("worker_idle");
+                        continue;
+                    }
+                } else {
+                    Qwen35SpillQueueCond().wait(lock, [] { return !Qwen35SpillQueue().empty(); });
+                }
                 task = Qwen35SpillQueue().front();
                 Qwen35SpillQueue().pop_front();
             }
             Qwen35SpillWorkerOnce(model, task);
+            Qwen35PrintSpillStats("worker");
         }
     }
     static void Qwen35SpillStartWorker(Qwen3_5Model *model) {
@@ -10454,13 +10549,22 @@ namespace fastllm {
     }
     static void Qwen35EnqueueSpill(const Qwen35SpillTask &task) {
         std::lock_guard<std::mutex> lock(Qwen35SpillQueueMutex());
-        if (Qwen35SpillQueue().size() >= 16384) { ++Qwen35SpillDropped(); return; }
+        if (Qwen35SpillQueue().size() >= 16384) {
+            ++Qwen35SpillDropped();
+            if (Qwen35SpillStatsEnabled()) {
+                Qwen35SpillStatsRef().queueDroppedTasks.fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
         Qwen35SpillQueue().push_back(task);
         Qwen35SpillQueueCond().notify_one();
     }
 
     static void Qwen35InstallSpillHooks(Qwen3_5Model *model) {
-        if (model == nullptr || !Qwen35L2HostKVEnabled()) return;
+        if (model == nullptr || !Qwen35L2HostKVEnabled()) {
+            Qwen35PrintSpillStats("hooks_disabled", true);
+            return;
+        }
         Qwen35SpillStartWorker(model);
         for (int layer = 0; layer < model->block_cnt; ++layer) {
             for (int keyFlag = 0; keyFlag < 2; ++keyFlag) {
@@ -10468,14 +10572,21 @@ namespace fastllm {
                     if (ref.second == nullptr) continue;
                     const int device = ref.first;
                     ref.second->onRecordPage = [model, layer, keyFlag, device](int id, uint64_t hash) {
+                        if (Qwen35SpillStatsEnabled()) {
+                            Qwen35SpillStatsRef().onRecordPageCalls.fetch_add(1, std::memory_order_relaxed);
+                        }
                         Qwen35SpillTask &task = Qwen35SpillCurrent();
                         task.layer = layer; task.keyFlag = keyFlag;
                         task.pageId = id; task.device = device; task.pageHash = hash;
                         Qwen35EnqueueSpill(task);
                     };
+                    if (Qwen35SpillStatsEnabled()) {
+                        Qwen35SpillStatsRef().hookRegistrations.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
             }
         }
+        Qwen35PrintSpillStats("hooks_installed", true);
     }
 
     // 公开入口（声明在 include/models/qwen3_5.h）：供持久缓存初始化时调用。
@@ -10490,13 +10601,22 @@ namespace fastllm {
     // 找不到就返回 0，不编造、不猜测。
     static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *context,
                                          int wantTokens, int maxTokens) {
-        if (model == nullptr || context == nullptr || !Qwen35L2HostKVEnabled()) return 0;
+        if (Qwen35SpillStatsEnabled()) {
+            Qwen35SpillStatsRef().restoreCalls.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (model == nullptr || context == nullptr || !Qwen35L2HostKVEnabled()) {
+            Qwen35PrintSpillStats("restore_disabled", true);
+            return 0;
+        }
         const int pageLen = std::max(1, fastllm::GetPageLen());
         const int limitTokens = maxTokens > 0
             ? std::min(maxTokens, (int)context->currentTokens.size() - 1)
             : (int)context->currentTokens.size() - 1;
         const int wantPages = std::min(wantTokens, limitTokens) / pageLen;
-        if (wantPages <= 0) return 0;
+        if (wantPages <= 0) {
+            Qwen35PrintSpillStats("restore_empty", true);
+            return 0;
+        }
         int copied = 0, totalPages = 0;
         for (int layer = 0; layer < model->block_cnt; ++layer) {
             if (layer >= (int)context->pastKeyValues.size()) continue;
@@ -10541,6 +10661,10 @@ namespace fastllm {
                     FastllmCudaSyncCurrentThreadStream();
                     FastllmCudaSetDevice(oldDevice);
                     if (restored > 0) {
+                        if (Qwen35SpillStatsEnabled()) {
+                            // Count H2D pages only after the existing stream sync.
+                            Qwen35SpillStatsRef().restoreHitPages.fetch_add(restored, std::memory_order_relaxed);
+                        }
                         cache.pagedKVCacheData = manager;
                         cache.pageLen = manager->pageLen;
                         cache.lastPageLen = pageLen;
@@ -10560,6 +10684,7 @@ namespace fastllm {
                    (double)Qwen35SpillBytes() / 1048576.0, Qwen35SpillDropped());
             fflush(stdout);
         }
+        Qwen35PrintSpillStats("restore", true);
         return copied;
     }
 
