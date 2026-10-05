@@ -87,7 +87,7 @@ long long FileSize(const std::string &path) {
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        std::printf("usage: %s <prefix_cache_dir> <key> <identity> [iterations] [cold|warm] [family]\n",
+        std::printf("usage: %s <prefix_cache_dir> <key> <identity> [iterations] [cold|warm] [family] [plain|manifest|both]\n",
                     argv[0]);
         return 2;
     }
@@ -99,15 +99,20 @@ int main(int argc, char **argv) {
     const int iterations = argc > 4 ? std::atoi(argv[4]) : 2;
     const bool cold = argc > 5 && std::strcmp(argv[5], "cold") == 0;
     const std::string family = argc > 6 ? argv[6] : "";
+    // B1（2026-10-05，用户批准）：第三个维度 —— 加载口径。
+    //   plain    = 旧行为（全量：状态对象 + 块对象 + 全部 KV 分片载荷）
+    //   manifest = 清单-only（只取状态对象 + 块对象；跳过载荷）
+    //   both     = 同一进程、同一 store 上先 plain 后 manifest，直接比对两者结果
+    const std::string loadMode = argc > 7 ? argv[7] : "plain";
 
     const std::string logPath = prefixCacheDir + "/v4/control.log";
     const std::string dbPath = prefixCacheDir + "/v4/catalog.sqlite3";
     // quota 取生产值：--prefix_cache_disk_gb 128
     const uint64_t quota = 128ull << 30;
 
-    std::printf("[load-split] store=%s key=%s identity=%s iterations=%d cold=%d mode=%s\n",
+    std::printf("[load-split] store=%s key=%s identity=%s iterations=%d cold=%d mode=%s load=%s\n",
                 prefixCacheDir.c_str(), key.c_str(), identity.c_str(), iterations, int(cold),
-                family.empty() ? "store" : "full(ReadSession)");
+                family.empty() ? "store" : "full(ReadSession)", loadMode.c_str());
     std::printf("[load-split] control_log_bytes=%lld catalog_bytes=%lld\n",
                 FileSize(logPath), FileSize(dbPath));
     std::fflush(stdout);
@@ -117,23 +122,48 @@ int main(int argc, char **argv) {
         try {
             DiskPrefixCache cache(prefixCacheDir, identity, quota, family,
                                   DiskPrefixCache::DefaultContainerBytes, 8, true);
-            for (int iteration = 1; iteration <= iterations; ++iteration) {
+            // B1（2026-10-05，用户批准）：把 plain / manifest 两种口径写成同一个 lambda，
+            // 从而能在**同一进程、同一 store** 上背靠背跑，直接比对返回的 state JSON。
+            // ★ 正确性判据（硬）：两种口径返回的 `state.dump()` 指纹必须**逐字符相同**
+            //   —— 清单-only 只是少取载荷字节，绝不能改变交给调用方的元数据。
+            auto runOne = [&](int iteration, bool manifestOnly) -> std::string {
                 if (cold) DropPageCache(logPath);
                 auto reader = cache.BeginRead();
                 const IoCounters before = ReadSelfIo();
                 const auto loadStart = Clock::now();
-                const auto state = reader.Load(key, identity);
+                const auto state = manifestOnly ? reader.LoadManifest(key, identity)
+                                                : reader.Load(key, identity);
                 const double loadMs = MsSince(loadStart);
                 const IoCounters after = ReadSelfIo();
-                std::printf("[load-split] iter=%d phase=read_session_load ms=%.1f "
-                            "rchar_delta=%llu read_bytes_delta=%llu kv_bundles=%zu "
-                            "read_bytes_count=%llu blocks=%d\n",
-                            iteration, loadMs, after.rchar - before.rchar,
-                            after.readBytes - before.readBytes,
-                            state["kv"].array_items().size(),
+                size_t chunkRefs = 0;
+                for (const auto &bundle : state["kv"].array_items()) {
+                    chunkRefs += bundle["chunks"].array_items().size();
+                }
+                const std::string fingerprint = DiskPrefixCache::Digest(state.dump());
+                std::printf("[load-split] iter=%d phase=read_session_load load=%s ms=%.1f "
+                            "rchar_delta=%llu read_bytes_delta=%llu kv_bundles=%zu chunk_refs=%zu "
+                            "read_bytes_count=%llu blocks=%d state_fingerprint=%s\n",
+                            iteration, manifestOnly ? "manifest" : "plain", loadMs,
+                            after.rchar - before.rchar, after.readBytes - before.readBytes,
+                            state["kv"].array_items().size(), chunkRefs,
                             (unsigned long long)reader.ReadBytesCount(),
-                            state["block_count"].int_value());
+                            state["block_count"].int_value(), fingerprint.c_str());
                 std::fflush(stdout);
+                return fingerprint;
+            };
+            for (int iteration = 1; iteration <= iterations; ++iteration) {
+                if (loadMode == "manifest") {
+                    runOne(iteration, true);
+                } else if (loadMode == "both") {
+                    const std::string plain = runOne(iteration, false);
+                    const std::string manifest = runOne(iteration, true);
+                    std::printf("[load-split] iter=%d phase=compare load=both "
+                                "state_fingerprint_equal=%d plain=%s manifest=%s\n",
+                                iteration, int(plain == manifest), plain.c_str(), manifest.c_str());
+                    std::fflush(stdout);
+                } else {
+                    runOne(iteration, false);
+                }
             }
         } catch (const std::exception &exception) {
             std::printf("[load-split] mode=full EXCEPTION %s\n", exception.what());
@@ -154,7 +184,12 @@ int main(int argc, char **argv) {
     std::printf("[load-split] open_ok=1 ms=%.1f\n", openMs);
     std::fflush(stdout);
 
-    for (int iteration = 1; iteration <= iterations; ++iteration) {
+    // B1（2026-10-05，用户批准）：plain / manifest 两种口径的 store 层对拍。
+    // 结构判据：manifest 回传的 hash **序列**必须是 plain 序列的**子序列**
+    // （顺序不变、只少了被跳过的载荷），否则就是取对象的逻辑被动过 ⇒ 红。
+    std::vector<std::string> plainHashes;
+    std::vector<std::string> manifestHashes;
+    auto runStore = [&](int iteration, bool manifestOnly) {
         if (cold) DropPageCache(logPath);
         std::vector<std::string> objects;
         std::vector<std::string> hashes;
@@ -164,21 +199,23 @@ int main(int argc, char **argv) {
         //   ① ordered_set_fingerprint  = 对**重算**的 Digest(object) 按序拼接再取摘要（与 A1 基线同源）
         //   ② hashes_set_fingerprint   = 对 **Load 回传的 hashes** 按序拼接再取摘要
         // 两者必须逐字符相同 ⇒ A2 回传的摘要与字节一一对应且同序。
-        const bool ok = store->Load(key, identity, objects, hashes, error);
+        const bool ok = store->Load(key, identity, objects, hashes, error, manifestOnly);
         const double loadMs = MsSince(loadStart);
         const IoCounters after = ReadSelfIo();
 
         uint64_t objectBytes = 0;
         for (const auto &object : objects) objectBytes += object.size();
 
-        std::printf("[load-split] iter=%d phase=load ok=%d ms=%.1f objects=%zu hashes=%zu "
+        std::printf("[load-split] iter=%d phase=load load=%s ok=%d ms=%.1f objects=%zu hashes=%zu "
                     "object_bytes=%llu rchar_delta=%llu read_bytes_delta=%llu error=%s\n",
-                    iteration, int(ok), loadMs, objects.size(), hashes.size(),
+                    iteration, manifestOnly ? "manifest" : "plain", int(ok), loadMs,
+                    objects.size(), hashes.size(),
                     (unsigned long long)objectBytes,
                     after.rchar - before.rchar, after.readBytes - before.readBytes,
                     error.c_str());
 
-        if (!ok) { std::fflush(stdout); continue; }
+        if (!ok) { std::fflush(stdout); return; }
+        if (manifestOnly) manifestHashes = hashes; else plainHashes = hashes;
 
         // ★ A1 正确性基线（2026-10-05，用户批准 C）：按顺序拼接所有对象摘要再取一次摘要，
         //   得到"顺序敏感的集合指纹"。A1（按记录分组读）改完后这一行必须**逐字符相同**——
@@ -207,12 +244,40 @@ int main(int argc, char **argv) {
             }
         }
         const std::string hashesFingerprint = DiskPrefixCache::Digest(returnedDigests);
-        std::printf("[load-split] iter=%d phase=rehash_and_store ms=%.1f sha_bytes=%llu map_size=%zu "
+        std::printf("[load-split] iter=%d phase=rehash_and_store load=%s ms=%.1f sha_bytes=%llu map_size=%zu "
                     "object_count=%zu ordered_set_fingerprint=%s hashes_set_fingerprint=%s "
                     "hash_mismatches=%zu\n",
-                    iteration, rehashMs, (unsigned long long)objectBytes, v4Objects.size(),
+                    iteration, manifestOnly ? "manifest" : "plain", rehashMs,
+                    (unsigned long long)objectBytes, v4Objects.size(),
                     objects.size(), setFingerprint.c_str(), hashesFingerprint.c_str(), hashMismatches);
         std::fflush(stdout);
+    };
+
+    for (int iteration = 1; iteration <= iterations; ++iteration) {
+        if (loadMode == "manifest") {
+            runStore(iteration, true);
+        } else if (loadMode == "both") {
+            runStore(iteration, false);
+            runStore(iteration, true);
+            // 结构判据（B1 硬判据）：manifest 的 hash 序列必须是 plain 的**子序列**
+            // —— 顺序不变、只少了被跳过的载荷。任何"取对象逻辑被改动"都会在这里变红。
+            size_t position = 0;
+            bool subsequence = true;
+            for (const auto &hash : manifestHashes) {
+                bool found = false;
+                while (position < plainHashes.size()) {
+                    if (plainHashes[position++] == hash) { found = true; break; }
+                }
+                if (!found) { subsequence = false; break; }
+            }
+            std::printf("[load-split] iter=%d phase=compare load=both plain_objects=%zu "
+                        "manifest_objects=%zu skipped=%zu manifest_is_subsequence=%d\n",
+                        iteration, plainHashes.size(), manifestHashes.size(),
+                        plainHashes.size() - manifestHashes.size(), int(subsequence));
+            std::fflush(stdout);
+        } else {
+            runStore(iteration, false);
+        }
     }
     return 0;
 }

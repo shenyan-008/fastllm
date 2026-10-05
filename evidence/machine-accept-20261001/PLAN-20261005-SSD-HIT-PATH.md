@@ -196,7 +196,7 @@
 
 | 步 | 改什么 | 收益 | 依据 |
 |---|---|---|---|
-| **B1 = P4** | **清单-only adopt**：`adoptFrom` 只读 root 状态 + 56 个块对象（2.5 MB），跳过分片 payload；会话标记 manifest-only，误调 `ReadMany` 即 fail-closed。**配套：必须补一次批量 `HasObject`**（保住"父分片可读"的 fail-closed 证明）；`.lease` 照旧 | 内存命中路径 **7370.4 ms → ≤0.45 s**（A1 后 ≤0.05 s） | §3.4 vLLM「not user-facing」；`state->inherited` 全仓从未被解引用 |
+| **B1 = P4** ✅**已完成 2026-10-05** | **清单-only adopt**：`adoptFrom` 只读 root 状态 + 56 个块对象（2.5 MB），跳过分片 payload；会话标记 manifest-only，误调 `ReadMany` 即 fail-closed。**配套：`requireObject` 存在性校验**（保住"父分片可读"的 fail-closed 证明——**不能推迟到提交侧**，否则失败表现为 `write_skipped` 丢点）；`.lease` 照旧。<br>**实测**：库 `ae831140…`；T0 清单-only 返回的 `state.dump()` 与全量**逐字符相同**（`73cb4b86…`）、对象 520→57、rchar −91.8%；T1 真机 `adopt_begin→adopt_done` **2974.9 → 668.8 ms**、**复用请求 GPU 窗口 4.231 → 1.973 s**、纯空闲 **2.515 → 0.459 s**；负例注入（删光载荷对象）两口径都在同一 hash、同一步报 `v4_block_chunk_missing`。<br>报告：`B1-MANIFEST-ADOPT-20261005.md` | 原预测「7370.4 ms → ≤0.45 s」**偏乐观**：实测最终 **0.6688 s**（剩余是 ChainBlocks 56 次点查 + 448 个 bundle 的 JSON 拼装 + 有界重试本身） | §3.4 vLLM「not user-facing」；`state->inherited` 全仓从未被解引用 |
 | **B2 = P7** | 读侧查询改**非阻塞**（未就绪即 pending / 按 miss），请求侧 park + 重试 | 把 A 之后剩下的时延变成非用户可见 | §3.2：150–400 行、**两条调度路径**、需新增在途状态位 ⇒ **排最后** |
 
 ### 4.3 写侧轨（Track C）
