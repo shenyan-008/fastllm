@@ -1,0 +1,33 @@
+{
+  "version": "device-repack-lock-r2",
+  "ready_ms": 68703,
+  "baseline_ms": 74036,
+  "same_group_baseline_ms": 74015,
+  "saved_ms": 5333,
+  "improved_percent": 7.20325247177049,
+  "lib_sha256": "044f21b6cb772c7631c4d0a9743e576872ecc0f373899e348fc0d0baf6128e0d",
+  "status": "PASS",
+  "adopted": true,
+  "physical_gpus": [
+    5,
+    6,
+    7,
+    8,
+    9
+  ],
+  "evidence": "evidence/qwen38-27b-load-speedup-20261005/device-repack-lock-r2",
+  "snapshot": "evidence/qwen38-27b-load-speedup-20261005/best-device-repack-lock",
+  "rss_peak_kib": 9752924,
+  "swap_peak_kib": 0,
+  "gpu_peak_mib": {
+    "5": 14699,
+    "6": 14429,
+    "7": 14429,
+    "8": 14427,
+    "9": 5611
+  },
+  "dflash_positive_accept": true,
+  "prefix_cache_hits": [
+    "6144"
+  ]
+}

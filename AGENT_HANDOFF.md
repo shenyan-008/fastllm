@@ -13,3 +13,6 @@
 最终三请求及可靠性：蛇输出与fix-verify逐字节一致/usage17-529-512，中文short391，prompt.txt严格GBK8000token预填充回显与参考逐字节一致/usage8000-8012-12；主机budgetpeak1481068544不变/Swap0/CUDA0/外部抢卡0；只SIGTERM自有进程已排空，未留常驻服务。
 
 原项目剩余k2/4/8、真正跨请求流水线和SSD集成仍未在此任务完成。旧交接历史在evidence/pp2-load-speedup-20261005/documents-before-final/AGENT_HANDOFF.md；所需其它历史证据照原路径保留。
+
+## 后续27B（最新活动模型）
+已按用户要求先本地提交旧成果，再在同一分支优化Qwen3.8-27B-FP8+DFlash2；最新库/044f21b6cb772c7631c4d0a9743e576872ecc0f373899e348fc0d0baf6128e0d、ready68703ms，原Qwen4 SHA/119758仅为历史。当前回放入口和限制以evidence/qwen38-27b-load-speedup-20261005/FINAL-RESULT.md为准；工具tools/qwen38_27b_load/run.py可独立按物理0-4或5-9全空门禁测试，部署入口deploy.py。保持fastllm5、TP4+draft4、max_batch8等参考参数；实际PYTHONPATH需用本副本build-sm75/fastllm-defense/tools。
