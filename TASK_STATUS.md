@@ -1,19 +1,16 @@
-# 任务状态（2026-10-05最终）
+# 任务状态：27B部署提速（2026-10-05）
 
-- [x] 部署速度优化：ready235884→119758ms；本轮最快合格成品采用。
-- [x] 权重合并规则完整名索引：真实75047名0差异，原规则/校验顺序保留。
-- [x] 竞技场块288MiB：真实d_malloc2880/d_free480，预算峰值不变。
-- [x] Qwen4 TP加载并发结构修复：先预建节点，输入即释放，join后erase。
-- [x] 每轮测速/历史/库SHA/输入输出/资源采样落盘；慢版不采用且保留证据。
-- [x] 最新库SM75/j36编译成功及实际进程maps验证；最终三请求真实API通过。
-- [x] 最新源码/库/diff快照与重放/回退交接。
-- [ ] TSan运行（本机unexpected memory mapping，未声称通过）；网页UI/远程CI/全量prompt验收未执行。
-- 未在本轮执行：commit/push/master合并，MTP k2/4/8、跨请求流水线、SSD集成。
+- [x] 用户要求原成果先本地提交，仍在feat/qwen38-tp5-pp2-mtp分支。
+- [x] 27B参考配置基线74036ms，同组74015ms；源/实际库/门禁核对。
+- [x] FP8按设备重排锁68703ms（e3b92d0c）。
+- [x] 同层peer复用70056ms拒绝并精确回退。
+- [x] 下一层raw读取离线范围/字节/吞吐/预算验证，单线程74020ms拒绝并精确回退。
+- [x] 同窗口4线程读取/上传重叠，两轮66202/65106ms，采用当前最快65106ms（43bc2492）。
+- [x] CPU契约与ASan/UBSan、SM75/j36构建，实际进程maps/SHA验证。
+- [x] 两轮各四固定请求+8并发短请求（bd18486b），所有字节/usage/finish与基线一致；DFlash/prefix可用。
+- [x] 每轮速度/失败决策/来源/资源/输入输出落盘；快照、回退、交接及当前索引更新。
+- [ ] 未执行长期稳定/混合长并发/全量图像与tool-call/全logits/TSan/网页UI/远程CI，不声称通过。
 
-权威入口：evidence/pp2-load-speedup-20261005/FINAL-RESULT.md；完整验收final-stable288-20261005-r1/report.json；选择best-version.json；历史speed-history.jsonl。CURRENT_STATE.md记录当前实际库SHA。
+当前入口：evidence/qwen38-27b-load-speedup-20261005/FINAL-RESULT.md；best-version.json=raw-layer-overlap-r3；源/库快照best-raw-layer-overlap4/。本轮服务已自动退出，仅停本轮进程；未推送或改写Git历史。
 
-## 后续27B部署提速
-- [x] 原代码本地提交da5c8955、62050e70。
-- [x] 27B+DFlash2基线/按组门禁/分段定位/按设备重排锁优化：74036→68703ms。
-- [x] 四API请求及prefix/DFlash日志验收PASS，全部速度/失败历史落盘。
-- 未执行八请求并发压力、长期压测与全量logits；当前只交付本轮最快已验版本。
+历史Qwen4：235884→119758ms及map节点稳定修复已提交da5c8955/62050e70，详证evidence/pp2-load-speedup-20261005/FINAL-RESULT.md。MTP k2/4/8、跨请求流水线与SSD集成未在该任务完成。
