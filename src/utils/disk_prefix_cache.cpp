@@ -1467,6 +1467,10 @@ struct DiskPrefixCache::ReadSession::State {
     Lease lease;
     std::unique_ptr<Database> database;
     std::map<std::string,std::string> v4Objects;
+    // B1（2026-10-05，用户批准）：本会话是否走的是「清单-only」加载。
+    // 只有元数据、没有载荷 ⇒ 一旦有人拿它去 ReadMany，必须**当场 fail-closed**，
+    // 而不是抛出含义模糊的 invalid_chunk_reference（见 ReadMany 的守卫）。
+    bool manifestOnly = false;
     uint64_t read=0;
     Refs allowed;
     // The lifecycle lease makes these bytes immutable. Keep at most four
@@ -1845,17 +1849,30 @@ bool DiskPrefixCache::WriteSession::Commit(const std::string &key,const Json &va
 }
 uint64_t DiskPrefixCache::WriteSession::WrittenBytes() const { return state?state->written:0; }
 Json DiskPrefixCache::ReadSession::Load(const std::string &key,const std::string &sourceIdentity) {
+    return LoadInternal(key,sourceIdentity,false);
+}
+// B1（2026-10-05，用户批准）：清单-only 加载。只用于「父检查点继承」（adopt），
+// 那条路径只读元数据、从不取载荷（详见头文件声明处的完整说明与证据）。
+Json DiskPrefixCache::ReadSession::LoadManifest(const std::string &key,const std::string &sourceIdentity) {
+    return LoadInternal(key,sourceIdentity,true);
+}
+Json DiskPrefixCache::ReadSession::LoadInternal(const std::string &key,const std::string &sourceIdentity,
+                                                bool manifestOnly) {
     Check(state && IsDigest(key),"closed_read_session");
     const auto id=sourceIdentity.empty()?state->owner->identity:sourceIdentity;
     Check(IsDigest(id),"invalid_checkpoint_identity");
     if (state->owner->v4Mode) {
         state->v4Objects.clear();
+        // B1：记下本会话的加载口径，供 ReadMany 守卫使用（防止把清单当字节用）。
+        state->manifestOnly = manifestOnly;
         std::string v4Error; std::vector<std::string> objects; std::vector<std::string> objectHashes;
         // S2-4：把本次请求的 identity 显式传给 Load。旧签名只按 key 取“最新 sequence”的
         // root，同一 key 属于不同 identity 时会解析到别人的 root（错误命中）。
         // A2（2026-10-05，用户批准）：改用多回传摘要的重载，下面直接用它建映射，
         // 不再对同一份字节重算一遍 SHA-256（T0 实测省 1525 ms）。
-        if (!state->owner->v4->Load(key,id,objects,objectHashes,v4Error)) {
+        // B1（2026-10-05，用户批准）：manifestOnly=true 时只取状态对象 + 块对象，
+        // 跳过块引用的 KV 分片载荷（实测 463/520 个对象、566.2 MiB 在此处被白读）。
+        if (!state->owner->v4->Load(key,id,objects,objectHashes,v4Error,manifestOnly)) {
             Check(false,v4Error.empty()?"v4_load_failed":v4Error.c_str());
             return Json();
         }
@@ -1927,6 +1944,10 @@ void DiskPrefixCache::ReadSession::ReadBytes(const Json &chunks,size_t expected,
 }
 void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) {
     if (state && state->owner->v4Mode) {
+        // B1（2026-10-05，用户批准）：**清单-only 会话没有载荷**，用它取字节是编程错误。
+        // 当场 fail-closed 并给出直白理由，而不是落到下面 invalid_chunk_reference 那种
+        // "看着像库坏了"的报错。合法用法只有一种：`Load`（全量）之后才 `ReadMany`。
+        Check(!state->manifestOnly,"manifest_only_read_requires_full_load");
         for (const auto &request:inputs) {
             size_t offset=0;
             for (const auto &chunk:request.chunks.array_items()) {
@@ -4617,11 +4638,13 @@ bool DiskPrefixV4Store::Load(const std::string &key, const std::string &expected
 
 bool DiskPrefixV4Store::Load(const std::string &key, const std::string &expectedIdentity,
                              std::vector<std::string> &objectBytes,
-                             std::vector<std::string> &objectHashes, std::string &error) {
+                             std::vector<std::string> &objectHashes, std::string &error,
+                             bool manifestOnly) {
     // A2（2026-10-05，用户批准）：多回传对象摘要，供调用方免去重算 SHA-256。
     objectHashes.clear();
     std::string observedIdentity;
-    if (!LoadWithIdentity(key, expectedIdentity, observedIdentity, objectBytes, &objectHashes, error)) {
+    if (!LoadWithIdentity(key, expectedIdentity, observedIdentity, objectBytes, &objectHashes, error,
+                          manifestOnly)) {
         objectHashes.clear();
         return false;
     }
@@ -4640,7 +4663,8 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                                          std::string &identity,
                                          std::vector<std::string> &objectBytes,
                                          std::vector<std::string> *outHashes,
-                                         std::string &error) {
+                                         std::string &error,
+                                         bool manifestOnly) {
     impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
     error.clear();
     try {
@@ -4714,11 +4738,42 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
         };
+        // B1（2026-10-05，用户批准）：清单-only 模式的**存在性**校验（不取字节）。
+        // 为什么必须有它（而不是"反正提交侧还会查一遍"）：提交侧的批量 `HasObject`
+        // 发生在**写 worker 的 Commit 里**，失败表现为 `write_skipped: v4_object_missing`
+        // ⇒ 那一笔检查点**丢点**。而改动前的语义是 adopt **当场失败** ⇒ 走回退/整段重导
+        // ⇒ **不丢点**（这正是 2026-09-30 P0 一轮修出来的性质，见 ERR:242/247）。
+        // 所以在 adopt 这一步就把"父分片可读"证出来，保持 fail-closed 的**发生点**不变。
+        // 有界重试与 pushObject 完全同款（在途提交窗口 + 2000ms 上限，绝不无限等）。
+        auto requireObject = [&](const std::string &hash, const char *missing) {
+            if (!prefix_v4::IsDigest(hash)) { error = missing; return false; }
+            if (!fetched.insert(hash).second) return true;
+            const uint64_t deadline = NowNs() + kObjectReadRetryMs * 1000000ull;
+            for (;;) {
+                if (impl->HasObject(hash)) return true;
+                if (NowNs() >= deadline) {
+                    std::fprintf(stderr, "[Prefix SSD] v4 object missing (manifest-only): hash=%s.\n",
+                                 hash.c_str());
+                    error = missing;
+                    return false;
+                }
+                impl->DrainForRead();
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        };
+        // B1（2026-10-05，用户批准）：清单-only 模式**跳过载荷取回**。
+        // ①状态对象自己的分片（linear/spec 的 chunks）：adopt 只读 parent["kv"]，不需要它们；
+        //   Import 需要 ⇒ Import 走 Load（manifestOnly=false）。
+        // 两步都只做存在性校验（不读字节），失败即 fail-closed。
         {
             Refs refs; CollectRefs(state, refs);
             for (const auto &ref : refs) {
-                std::string bytes;
-                if (!pushObject(ref.first, bytes, "v4_block_chunk_missing")) return false;
+                if (manifestOnly) {
+                    if (!requireObject(ref.first, "v4_block_chunk_missing")) return false;
+                } else {
+                    std::string bytes;
+                    if (!pushObject(ref.first, bytes, "v4_block_chunk_missing")) return false;
+                }
             }
         }
         std::vector<BlockRow> blocks;
@@ -4739,10 +4794,21 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                 error = blockError.empty() ? "v4_block_object" : blockError;
                 return false;
             }
-            Refs refs; CollectRefs(blockObject["kv"], refs);
-            for (const auto &ref : refs) {
-                std::string bytes;
-                if (!pushObject(ref.first, bytes, "v4_block_chunk_missing")) return false;
+            // B1（2026-10-05，用户批准）：清单-only 模式**跳过载荷取回**。
+            // ②块对象里 kv 数组引用的 KV 分片：这才是 566.2 MiB 的大头（463/520 个对象）。
+            //   清单（bundle 的 bytes/segments/chunks 元数据）已经在块对象里拿到了；
+            //   adopt 只用元数据。清单-only 下只做**存在性**校验（requireObject），
+            //   保持"父分片可读"的 fail-closed 证明发生在 adopt 这一步（不推迟到提交）。
+            {
+                Refs refs; CollectRefs(blockObject["kv"], refs);
+                for (const auto &ref : refs) {
+                    if (manifestOnly) {
+                        if (!requireObject(ref.first, "v4_block_chunk_missing")) return false;
+                    } else {
+                        std::string bytes;
+                        if (!pushObject(ref.first, bytes, "v4_block_chunk_missing")) return false;
+                    }
+                }
             }
         }
         return true;

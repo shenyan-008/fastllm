@@ -1582,7 +1582,16 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                              bool requireProvenance, std::string &error) -> bool {
             try {
                 auto inherited = std::make_unique<DiskPrefixCache::ReadSession>(store->BeginRead());
-                const auto parent = inherited->Load(key);
+                // B1（2026-10-05，用户批准）：**清单-only 加载**。
+                // 本分支只读 parent 的元数据（length/prefix/kv_dtype/layout/provenance/kv），
+                // 从不取载荷字节 —— 证据：本函数把 `inherited` 存进 `state->inherited` 之后，
+                // 该成员在**全仓**只有两处出现，都是 `reset()`（:2037 成功路径、:2561 失败路径），
+                // **没有任何解引用** ⇒ `Load` 取回的 566.2 MiB 载荷（463/520 个对象）读了就扔。
+                // 实测代价：`adopt_begin→adopt_done` = **2974.9 ms**（T1 真机 2026-10-05），
+                // 且它阻塞在请求路径上 ⇒ GPU 空转。
+                // 安全性：被跳过的载荷，存在性由提交侧「只引用条目」的批量校验把关
+                // （disk_prefix_cache.cpp:4317-4336，缺一个即 v4_object_missing，fail-closed）。
+                const auto parent = inherited->LoadManifest(key);
                 Check(parent["length"].int_value() == expectedLength &&
                     parent["prefix"].string_value() == expectedPrefix &&
                     parent["kv_dtype"].string_value() == Dtype(model->kvCacheDataType) &&

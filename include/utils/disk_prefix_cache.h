@@ -68,6 +68,9 @@ public:
         std::unique_ptr<State> state;
         explicit ReadSession(std::unique_ptr<State> state);
         friend class DiskPrefixCache;
+        // B1（2026-10-05，用户批准）：Load / LoadManifest 的公共实现体。
+        // manifestOnly=true ⇒ 走清单-only 加载（见 LoadManifest 的说明）。
+        Json LoadInternal(const std::string &key, const std::string &sourceIdentity, bool manifestOnly);
     public:
         struct Request {
             Json chunks;
@@ -80,6 +83,19 @@ public:
         ReadSession(const ReadSession &) = delete;
         ReadSession &operator=(const ReadSession &) = delete;
         Json Load(const std::string &key, const std::string &sourceIdentity = "");
+        // B1（2026-10-05，用户批准）：**清单-only 加载**。只取「状态对象 + 块对象」——
+        // 也就是合成 state["kv"] 所需的全部 JSON 元数据 —— 而**跳过块所引用的 KV 分片载荷**
+        // （T0 实测：一次 Load 共 520 个对象，其中 463 个是载荷、共 566.2 MiB）。
+        //
+        // 只有「父检查点继承」（adopt）能用它：那条路径只读 parent["kv"] 的**元数据**，
+        // 从不调用 ReadMany 去取载荷（证据：成员 `state->inherited` —— 它才是载荷的唯一持有者
+        // —— 从被赋值到被 reset 之间**没有任何解引用**，见 qwen3_5_persistent.inc:1598/2037/2561）。
+        // **读回路径（Import）绝不能用**：它要的是真字节。
+        //
+        // 安全性：被跳过的载荷，其存在性由**下游提交**的「只引用条目」批量校验把关
+        // （disk_prefix_cache.cpp:4317-4336，缺一个即 fail-closed 报 v4_object_missing），
+        // 该校验本来就存在、与本次改动无关；因此不会发布"引用不存在对象"的坏检查点。
+        Json LoadManifest(const std::string &key, const std::string &sourceIdentity = "");
         // Each chunk is verified before callback. The caller imports into
         // unpublished state and rolls back if a subsequent chunk fails.
         void ReadBytes(const Json &chunks, size_t expected,
@@ -215,7 +231,7 @@ public:
     // 并有 size 相等的兜底（不符即 fail-closed，报 v4_object_hash_count_mismatch）。
     bool Load(const std::string &key, const std::string &expectedIdentity,
               std::vector<std::string> &objectBytes, std::vector<std::string> &objectHashes,
-              std::string &error);
+              std::string &error, bool manifestOnly = false);
     // S2-4：按 (identity,key) 点查该 live root 的描述符 JSON 原文，替代
     // ReadSession::Load 里的“遍历全部 live 检查点逐条 JSON parse”；缺行返回 false
     // （error=v4_root_missing）。
@@ -367,7 +383,8 @@ private:
     // S2-4：带身份过滤的加载实现体；两个 public Load 重载都委托到它。
     bool LoadWithIdentity(const std::string &key, const std::string &expectedIdentity,
                           std::string &outIdentity, std::vector<std::string> &objectBytes,
-                          std::vector<std::string> *outHashes, std::string &error);
+                          std::vector<std::string> *outHashes, std::string &error,
+                          bool manifestOnly = false);
     // 持有 root 租约后的实现体（§11.2 锁序：先 lifecycle，再 append）。
     bool CommitBareLocked(const std::string &key, const std::string &identity,
                           std::vector<Object> &objects, uint64_t *outSequence,
