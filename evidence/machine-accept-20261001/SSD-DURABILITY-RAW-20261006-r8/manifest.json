@@ -1,0 +1,18 @@
+{
+  "library_sha256": "d80822d2828a675afa972a223d20d9bdefd77d2d896087fe0d59c585f9b334c7",
+  "head": "36c241a0560f37782bdf3b99bbb37af9cb57ce89\n",
+  "tier": "T1",
+  "tokens": 8192,
+  "T0_applicable": false,
+  "reason": "real KV transport, restart and outputs require CUDA",
+  "roles": [
+    "off",
+    "on",
+    "restart"
+  ],
+  "prefix_cache": true,
+  "ssd_read_on_request": false,
+  "collective_control": "product default",
+  "gpu_sample_ms": 100,
+  "historical_body_sha256": null
+}

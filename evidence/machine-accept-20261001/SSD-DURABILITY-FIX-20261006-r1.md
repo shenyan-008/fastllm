@@ -21,3 +21,11 @@
 CPU实际COMMIT成功、durable reuse、受理后失败回执和真实RAM淘汰保护探针通过：未ack及failed页不能淘汰，只有已durable副本可淘汰，回执仅在后台且durable root已可见后发生。生成的fragment逐字来自当前spill.inc，SHA记录保留，非另写一套淘汰逻辑。既有页引用所有权及启动合同同时通过。
 
 新增T1使用同一轮原无损矩阵和临时预算压力，附加同进程SSD来源RAM回填/再热命中门；保留所有原门，不放宽任何门限。一次新目录unify-matrix-20261006-r8-durable-backup，压缩8192；不等待人工预热。
+
+## r8实机：31/33，重启两门失败
+
+原off/on 512-token IDs及repeat一致，logits最大差0；GPU→RAM20096页，RAM淘汰8448页；同进程SSD回读后1520页SSD来源RAM真实回填，disk-revisit-A=0.306801秒、disk-hot-A=0.262463秒，均4736/4842命中且输出相同。drain durable=12 reused=6 failed=0，admitted=terminal=18。独立磁盘审计通过。
+
+restart_reused=false、restart_ids_equal=false，不能交付。首请求cached=0，输出[100669]，与off/on [100669,1710]不同；重启热请求4736命中但仍输出[100669]。重启日志证明第一条启动hint先读完，第二条读取延续到首请求开始后；启动hints按提交先后、没有记录后续热命中，所以用户最后访问A，但后台先预取了B。首请求计算过程中后台GPUpromotion2688页同时发生。不能凭此单独断言最终数值根因或盲加stream fence。
+
+继续修已明确的生命周期/时序缺口：热命中以轻量任务进入既有writer，按请求时间更新既有hint元数据，后台预取最近使用前缀；GPUpromotion复用model.forwardLocker以try_lock只在安全计算间隙执行，忙则保留已读RAM而不等；完成回执捕获线性/DFlash快照至实际durable，失败保留到既有spill所有者集合。再次压缩用于真实失败后的最小修复验证，不重复旧run或16K。
