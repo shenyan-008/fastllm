@@ -1,0 +1,39 @@
+{
+  "run": "master-postmerge-ssd-final16k-20261007-r1",
+  "head": "0b0a80bfb350d31b15ecad820064d362c6896c3e\n",
+  "library_sha256": "7cc73ab5dc246f7bc0b6a32afa14522219cb3fd93a5aa48f7cb0bb074d081bf5",
+  "all_pass": true,
+  "historical_window_seconds": 3.94,
+  "sampled_devices": [
+    5,
+    6,
+    7,
+    8
+  ],
+  "sampled_zero_busy": {
+    "restart-first": {
+      "max_zero_busy_seconds": 0.10774993896484375,
+      "sample_count": 25
+    },
+    "restart-hot": {
+      "max_zero_busy_seconds": 0.0,
+      "sample_count": 19
+    }
+  },
+  "cuda_no_kernel": {
+    "max_idle_seconds": 0.374054933,
+    "first_activity_seconds": 0.374054933,
+    "longest_gap_request_start_seconds": 0.0,
+    "interval_count": 188787
+  },
+  "cuda_no_kernel_or_transfer": {
+    "max_idle_seconds": 0.137071835,
+    "first_activity_seconds": 0.137071835,
+    "longest_gap_request_start_seconds": 0.0,
+    "interval_count": 218648
+  },
+  "restart_ttft_seconds": 0.6867845058441162,
+  "restart_seconds": 2.864997386932373,
+  "restart_cached_tokens": 16000,
+  "measurement_limitation": "100ms utilization samples cover GPUs 5-8; CUDA activity timeline covers the profiled process and is the primary gap measurement. GPU9 draft-card utilization was not sampled by this matrix."
+}

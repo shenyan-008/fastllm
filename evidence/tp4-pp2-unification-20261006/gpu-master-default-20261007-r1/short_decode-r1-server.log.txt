@@ -1,0 +1,27 @@
+Fastllm KV Cache Limit: 30468.341760 MB.
+Fastllm KV Cache Token limit: 8192 tokens.
+Fastllm Prompt Token limit: 6144 tokens.
+Fastllm Batch limit: 1.
+INFO:     127.0.0.1:40336 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[Prompt] 17 Tokens. Time: 0.547 s. Speed: 31.05 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 128, Speed: 20.732140 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 128, Speed: 23.792313 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 128, Speed: 23.872086 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 128, Speed: 23.505051 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 22.767786 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 22.217260 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 23.793034 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 22.801285 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 22.802467 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 23.514627 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 21.338339 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 24.103037 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 23.360466 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 21.693640 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 23.571526 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 640, Speed: 22.803391 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 640, Speed: 24.197195 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 640, Speed: 23.525837 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 640, Speed: 22.764940 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 640, Speed: 23.968784 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 640, Speed: 22.473818 tokens / s.

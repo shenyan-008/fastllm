@@ -1,0 +1,65 @@
+{
+  "gpus": [
+    {
+      "index": 0,
+      "uuid": "GPU-1087634a-a22a-9380-b46a-112452c99e29",
+      "memory_mib": 0,
+      "util_percent": 0
+    },
+    {
+      "index": 1,
+      "uuid": "GPU-be80b52c-a714-3d20-1bc9-784077bccea6",
+      "memory_mib": 0,
+      "util_percent": 0
+    },
+    {
+      "index": 2,
+      "uuid": "GPU-e8d5c00b-e81c-1680-50c0-b75a2b505026",
+      "memory_mib": 0,
+      "util_percent": 0
+    },
+    {
+      "index": 3,
+      "uuid": "GPU-af201705-3bd5-04c8-7d4f-6f51bb080666",
+      "memory_mib": 0,
+      "util_percent": 0
+    },
+    {
+      "index": 4,
+      "uuid": "GPU-f57dafff-9123-c316-e67c-012583f758b0",
+      "memory_mib": 0,
+      "util_percent": 0
+    },
+    {
+      "index": 5,
+      "uuid": "GPU-5336f54f-64af-f720-e300-ad5678aca14b",
+      "memory_mib": 0,
+      "util_percent": 0
+    },
+    {
+      "index": 6,
+      "uuid": "GPU-0980fe73-c290-459e-d554-699483f51d5d",
+      "memory_mib": 0,
+      "util_percent": 0
+    },
+    {
+      "index": 7,
+      "uuid": "GPU-b28aa509-49fa-c8cf-7194-aee199a63b31",
+      "memory_mib": 0,
+      "util_percent": 0
+    },
+    {
+      "index": 8,
+      "uuid": "GPU-c342e7fc-5c5e-ef70-8306-cab5dfbcd8c3",
+      "memory_mib": 0,
+      "util_percent": 0
+    },
+    {
+      "index": 9,
+      "uuid": "GPU-2fbe6b78-2dd3-7525-ef21-071c4d072131",
+      "memory_mib": 0,
+      "util_percent": 0
+    }
+  ],
+  "apps": []
+}

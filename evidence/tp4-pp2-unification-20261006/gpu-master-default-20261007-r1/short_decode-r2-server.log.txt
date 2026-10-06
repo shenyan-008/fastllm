@@ -1,0 +1,23 @@
+INFO:     127.0.0.1:50460 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[Prompt] 17 Tokens. Time: 0.947 s. Speed: 17.96 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 128, Speed: 20.189180 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 128, Speed: 23.199959 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 128, Speed: 22.519562 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 128, Speed: 23.166769 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 23.270420 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 24.363482 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 23.216497 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 23.122755 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 24.172493 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 23.922445 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 20.779394 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 22.482365 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 22.891562 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 22.512802 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 24.673679 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 640, Speed: 23.042870 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 640, Speed: 24.850306 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 640, Speed: 24.333374 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 640, Speed: 22.889742 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 640, Speed: 25.534273 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 640, Speed: 23.846527 tokens / s.

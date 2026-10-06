@@ -1,0 +1,25 @@
+{
+  "source_head": "87e8516264abdb001df9110af3e467da67962d63",
+  "library_sha256": "7cc73ab5dc246f7bc0b6a32afa14522219cb3fd93a5aa48f7cb0bb074d081bf5",
+  "modes": {
+    "default": {
+      "status": "PASS",
+      "requests": 4,
+      "all_512": true,
+      "text_usage_finish_equal": true,
+      "resource_errors": [],
+      "library_sha256": "7cc73ab5dc246f7bc0b6a32afa14522219cb3fd93a5aa48f7cb0bb074d081bf5",
+      "cleanup_remaining": []
+    },
+    "graph": {
+      "status": "PASS",
+      "requests": 4,
+      "all_512": true,
+      "text_usage_finish_equal": true,
+      "resource_errors": [],
+      "library_sha256": "7cc73ab5dc246f7bc0b6a32afa14522219cb3fd93a5aa48f7cb0bb074d081bf5",
+      "cleanup_remaining": []
+    }
+  },
+  "all_pass": true
+}
