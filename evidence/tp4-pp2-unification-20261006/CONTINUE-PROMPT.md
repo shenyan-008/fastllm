@@ -1,20 +1,16 @@
-你接手 Qwen3.8-Flash-Next-NVFP4 推理优化及版本统一任务。先纠正仓库目标：最终仓库是 `/mnt/nvme/LLM/0925/fastllm`，应将本轮独立来源分支合入它的最新master，合并成功后在那里继续开发。独立来源目录仅待合入/备份，不能作为永久唯一开发仓库。
+继续Qwen3.8-Flash-Next-NVFP4预填充/完整输出优化。先读本仓库AGENT_HANDOFF.md顶部、CURRENT_STATE.md顶部、TASK_STATUS.md顶部和本目录IN-FASTLLM-MERGE.json；以下为已纠正的当前工作区。
 
-来源：/mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006
-分支：feat/qwen38-tp4-pp2-unified-master
-代码/验收交接点：e293071794965ed1666853773b3d631860b341f5；其后仓库目标纠正文档也需合入，实际最新HEAD用git rev-parse获取。
-目标：/mnt/nvme/LLM/0925/fastllm 的当前master。纠正时master=44bf7e60，尚未含e2930717，可能继续推进，不能用过期HEAD强行覆盖。
+仓库：/mnt/nvme/LLM/0925/fastllm
+分支：feat/qwen38-tp4-pp2-unified-master-in-fastllm
+实际合并提交：e6591380c6fb3427afbf1f53836b9a52c45b6c2e
+从master@44bf7e60新建分支并合入来源c461d435已经完成，不是独立clone。master引用保持不动。部署提速da5c8955、384崩溃修复8eb81f11、PP2图提速以及GGUF修复均已成为祖先。旧独立unified目录与tp5目录仅备份，不继续在那里开发，不删除。
 
-用户指定的统一AI正在目标master合并其它分支。若你就是统一AI，按同目录MERGE-AI-PROMPT.md正常fetch/merge来源并解决冲突，保留当前主线SSD等能力和来源TP4/PP2提速成果；若你是接续优化AI，先读取统一AI的合并结果并核验来源祖先，不与其并发写master；没有合并证据时明确报告“尚待统一AI合入”，不要猜测已完成。
+来源版本曾完成8个短17/长6835各512的默认/graph完整输出回归、native/text/usage/finish全相等；后来GGUF补丁只构建+2CPU通过。本fastllm合并提交尚未重新编译/验收，不能混淆旧库。先查他人CPU/GPU工作，空闲后在本分支使用独立build-unified-sm75，CMake显式SM75、fastllm6 OpenSSL/SQLite、36线程，禁止碰其它正在使用的build-fastllm。实际产物tools/ftllm/libfastllm_tools.so的SHA/maps与源码记录核验。
 
-完成目标合并后重新读取目标AGENTS.md及来源AGENT_HANDOFF.md、CURRENT_STATE.md、TASK_STATUS.md、evidence/tp4-pp2-unification-20261006/STATUS.md、RESEARCH-CURRENT.md、gguf-fix-validation.json及两份recovered比较记录。合并后的根交接应整合其它任务，不能用本来源单任务文档覆盖其他成果。
+随后执行默认和双stagegraph各2轮，短17/长6835每次完整512输出；tools/tp5/audit_tp4.py根据本脚本所在仓库取ROOT与build-unified-sm75/tools。out必须唯一，--chunk 128 --mtp 1 --rounds 2，graph追加--graph --stage0-graph。必读report.status/requests/完整native IDs/usage/finish/resources/cleanup，不凭脚本exit0判PASS，不用max_tokens=1替代decode。
 
-关键状态：前库8个完整512token的NVFP4默认/双stagegraph请求通过，token/text/usage/finish一致；最新99a3ca79源码对应来源库0d8a1abf只构建与2项CPU回归通过，新库GPU补验未做。目标master合并后会产生新的源码基准，必须在目标仓库独立build SM75/-j36并核实新库SHA/maps，不能沿用来源旧库声称目标master已验收。
+目标prefill2000+/持续decode100+。优先物理0,1,2,3 +5,6,7,8，两个PEX各TP4组合PP2，NVFP4原模型/float16/KVfp8/greedy/MTP1/ch128/8K/prefixfalse。逐项优化并保存完整输出和质量。资源查询完整且显存/利用率0/无外来PID，UNKNOWN拒跑，18107空闲，无并行编译测速；只停本轮核验自有PID。模型/mnt/nvme/Qwen/与草稿/mnt/nvme/z-lab/只读，不reset/reboot/push/删除历史。
 
-合并后第一步补目标库默认和双stagegraph短17/长6835、完整512输出回归；再继续prefill2000+/decode100+优化。配置TP4×PP2，物理0,1,2,3+5,6,7,8，greedy/MTP1/ch128/8K/prefixfalse/float16/KVfp8；两组PEX各TP4组合PP2。目标未达到，用户允许子代理、联网及成熟业界方案。测试入口tools/tp5/audit_tp4.py按脚本所在项目定位ROOT，合入后应自动取目标build-unified-sm75/tools，检查实际maps；若整合AI更改构建路径，需要明确适配并核验，不能偷偷借旧库。
+用户允许子代理、联网、成熟业界方案。本目录RESEARCH-CURRENT.md与historical-research/记录Stage0graph已完成、groupNCCL/HC/MoE/GDN/PLE/串行PP/SM75 sparse候选，Triton3.2依赖仍未准备，GGUF+PP2/paged双stage/SSDdisabled兼容待验。早期Xid79根因仍UNDETERMINED，恢复pass不能证明软件完全无关。资料中的旧开发路径/等待统一AI合入的语句均被本提示覆盖。
 
-运行前现场确认GPU完整查询、0显存/0利用率/无外来PID、18107空闲、没有编译或其它测速；UNKNOWN拒跑。只停止身份核验为本轮自有PID。模型/mnt/nvme/Qwen/和草稿/mnt/nvme/z-lab/只读；不删除历史、reset、重写历史或push，不自行GPU reset/重启。早期Xid79故障根因未定，恢复后pass不等于软件绝对无关。
-
-完整既有调研、测试命令与历史资产请参考 CONTINUE-PROMPT-before-master-target-correction.md，但其中“唯一开发来源目录”“不写原fastllm”与“先在来源复验”的旧工作区选择已由本提示覆盖。其算子/通信瓶颈、固定测试口径、库验收边界、资源门禁继续有效。当前主要候选groupedNCCL、SM75sparse gather、HC复制、MoE640/TP4不均、GDN/PLE、串行PP；Triton3.2依赖尚缺，不直接--triton；真实GGUF+PP2、PP2paged servingCache、SSDdisabled stub仍未验。
-
-直接延续进度，先处理统一合并状态，再在目标仓库验证和优化。不回旧27B任务，不只测prefill或max_tokens=1，不声称已达到2000/100。
+下一步直接在这个分支构建和验证，然后继续优化并更新版本/交接，不回27B部署任务，不重复未达成的承诺。总统一AI后续把此分支合回master时需要保留各分支成果及整合根任务索引。
