@@ -27,3 +27,13 @@
 GPU空闲当前 `X = Y`（本修复尚未测）。历史实测X=3.940秒，对应新Y未知。产品未交付；没有破坏性或超出目标的动作待批准。
 
 构建CMake日志曾误写 `/tmp/fastllm-cmake-r6.log`，已完整复制到本目录 `CMAKE-D-FLASH-RESTORE-20261006.log.txt`；原文件未删除。后续日志均写工作仓库。
+
+## 统一矩阵结果：失败
+
+27门23通过，四项无损仍失败，`all_pass=false`。`512_output_ids_equal=false`（零基索引41起分叉）、`512_repeat_ids_equal=false`、`restart_ids_equal=false`、`off_on_logits=false`（最大差0.39453125）。草稿设备修复不是完整根因修复。
+
+短请求耗时off/on：cold 3.428/3.571秒、hot 0.288/0.282秒、RAM再访1.938/0.238秒；但RAM A输出off为[100669,1710]、on为[100669]，不能因耗时变快算通过。重启首请求0.493秒、命中4736/4842、输出[100669]，与off冷请求不等。spill=20096，restore=1408，RAM峰值536870912字节。
+
+4.8K冷/热/RAM请求的严格全卡0%采样跨度off/on均0.000秒，即X=Y=0.000；restart-first为0.105秒。采样间隔100ms，不能代替CUDA时间线；历史16K对应Y仍未知。
+
+停止动作发生前runner已完成三阶段并写出失败verdict，没有任何进程实际收到SIGTERM；`early-stop.json`中的措辞不能作为提前终止的证据。完整verdict和原始日志保留，未做16K，之后没有重跑此目录。

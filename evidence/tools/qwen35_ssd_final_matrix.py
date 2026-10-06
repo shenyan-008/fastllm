@@ -293,6 +293,24 @@ def main(args):
             if proc.returncode != 0:
                 raise RuntimeError('phase %s exited %s' % (role,proc.returncode))
             verdict['roles'][role] = json.loads((phase/'result.json').read_text())
+            if role == 'on' and not args.baseline_16k:
+                # These are the same lossless gates used below. Stop before
+                # restart once this candidate cannot pass; never spend another
+                # model load trying to rescue a failed lossless result.
+                earlier = {q['name']:q for q in verdict['roles']['off']['requests']}
+                current = {q['name']:q for q in verdict['roles']['on']['requests']}
+                import numpy as np
+                x = np.fromfile(rd/'off/logits-cold.f32',dtype=np.float32)
+                y = np.fromfile(rd/'on/logits-cold.f32',dtype=np.float32)
+                delta = float(np.max(np.abs(x-y)))
+                early_gates = {
+                    '512_output_ids_equal': earlier['quality-cold']['token_ids'] == current['quality-cold']['token_ids'] and len(current['quality-cold']['token_ids']) == 512,
+                    '512_repeat_ids_equal': current['quality-cold']['token_ids'] == current['quality-repeat']['token_ids'],
+                    'off_on_logits': bool(np.argmax(x) == np.argmax(y) and delta <= 0.02)}
+                verdict['off_on_logits_max_abs'] = delta
+                if not all(early_gates.values()):
+                    verdict['failed_observed_gates'] = {k:v for k,v in early_gates.items() if not v}
+                    raise RuntimeError('lossless gates failed before restart: '+repr(verdict['failed_observed_gates']))
         off,on,restart = (verdict['roles'][k] for k in ('off','on','restart'))
         rows = lambda role: {r['name']:r for r in role['requests']}
         o,n,r = rows(off),rows(on),rows(restart)
@@ -314,7 +332,8 @@ def main(args):
             'RESCUE-FLUSH-FAILED','spill failed:')
         gates['zero_write_failures'] = all(not any(mark in log for mark in failure_markers)
                                          for log in logs.values())
-        gates['default_background_policy'] = 'restore=never' in logs['on'] and 'restore=never' in logs['restart']
+        gates['default_background_policy'] = all(
+            'read=background' in logs[role] for role in ('on', 'restart'))
         gates['background_prefetch_used'] = 'prefetch: result=ready' in logs['restart']
         verdict['spill_counters'] = {key:max([int(v) for v in re.findall(r'\b'+key+r'=(\d+)',logs['on'])] or [0])
             for key in ('on_record_page','spill_success_pages','lru_evicted_pages','spill_pool_bytes','restore_hit_pages')}
