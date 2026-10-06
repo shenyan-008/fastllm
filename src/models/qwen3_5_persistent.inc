@@ -337,6 +337,7 @@ class Qwen35PersistentCache {
     // A-0（2026-10-04）：因"请求线程不等待"而改为交给写 worker 有界等待的检查点数（本笔照常入队、未在请求线程丢弃）。
     std::atomic<uint64_t> pinDeferredJobs{0};
     std::atomic<uint64_t> writeFailures{0};
+    std::atomic<uint64_t> coalescedCheckpoints{0};
     // A-1（2026-10-04）：写盘门槛（"只记值得记的"）的状态。
     //   writeReuseSeen：key -> 本进程内"被尝试写入"的次数（mutex 保护；上限 4096 条后整体清零，
     //                   避免长跑无限增长；清零点只影响门槛的保守性，不影响正确性）。
@@ -1797,6 +1798,17 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                 job.ticket = admittedTicket; job.admitted = true;
                 ++admittedCheckpoints;   // A2：本检查点拿到了协调器票
             }
+        }
+        if (admission == fastllm::prefix_write::Admission::Joined ||
+            admission == fastllm::prefix_write::Admission::AlreadyDurable) {
+            // The existing coordinator owns this exact identity/length. An
+            // equivalent repeat neither needs another GPU lease nor loses a
+            // checkpoint. Any owner failure remains visible in the writer's
+            // final drain result; do not wait for it on the request path.
+            ++coalescedCheckpoints;
+            std::printf("[Prefix SSD] write_coalesced: tokens=%d reason=%s.\n",length,
+                admission == fastllm::prefix_write::Admission::Joined ? "in_flight" : "durable");
+            return;
         }
         const bool closed = admissionClosed.load();
         // P3 修复 B（2026-10-01·如实记账）：store 备菜 FIFO 里“已受理未持久化”的字节也要

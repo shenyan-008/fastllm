@@ -1071,7 +1071,7 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
         raise ValueError("Persistent cache container size must be a positive 4 KiB-aligned byte count")
     policy = getattr(args, "prefix_cache_restore_policy", None)
     if policy is None:
-        policy = os.environ.get("FASTLLM_PREFIX_CACHE_RESTORE_POLICY", "auto")
+        policy = os.environ.get("FASTLLM_PREFIX_CACHE_RESTORE_POLICY", "never")
     if policy not in ("auto", "always", "never"):
         raise ValueError("prefix_cache_restore_policy must be auto, always or never")
     draft_path = getattr(args, "speculative_draft_model_path", "") or None

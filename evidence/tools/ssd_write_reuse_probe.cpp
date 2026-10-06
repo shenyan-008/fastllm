@@ -1,4 +1,5 @@
 #include "utils/disk_prefix_cache.h"
+#include "utils/disk_prefix_write_coordinator.h"
 
 #include <filesystem>
 #include <iostream>
@@ -15,6 +16,18 @@ static void Require(bool value, const std::string &message) {
 int main(int argc, char **argv) {
     if (argc != 2 || std::filesystem::exists(argv[1])) return 2;
     try {
+        namespace write = fastllm::prefix_write;
+        auto coordinator = write::CreateCoordinator(64ULL << 20);
+        write::TicketId owner;
+        Require(coordinator->TryAdmit({1,0},"same-prefix",4096,owner) == write::Admission::Accepted,
+                "owner admission failed");
+        write::TicketId duplicate;
+        Require(coordinator->TryAdmit({2,0},"same-prefix",4096,duplicate) == write::Admission::Joined,
+                "equivalent repeat was rejected");
+        Require(coordinator->HostCreditsInUse() == 4096,"duplicate reserved another payload");
+        coordinator->Complete(owner,write::Terminal::Committed);
+        Require(coordinator->HostCreditsInUse() == 0,"owner completion retained duplicate credit");
+        std::cout << "T0 in-flight duplicate belongs to existing owner: PASS\n";
         std::filesystem::create_directories(argv[1]);
         const auto identity = DiskPrefixCache::Digest("reuse-probe-identity");
         const auto key = DiskPrefixCache::Digest("reuse-probe-key");
