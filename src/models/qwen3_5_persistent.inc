@@ -308,6 +308,8 @@ class Qwen35PersistentCache {
         std::shared_ptr<Qwen35LinearPrefixSnapshot> snapshot;
         std::string prefix, key;
         Json prefetchContext;
+        Json adoptContext;
+        int adoptLength = 0;
         int length = 0;
         // S4：本笔导出的窗口页数（一次 Pick 的页数上界）。0 = 未窗口化（整段一次）。
         int windowPages = 0;
@@ -334,6 +336,7 @@ class Qwen35PersistentCache {
     std::atomic<uint64_t> pinDeferWaits{0}, pinDeferTimeouts{0}, pinDeferMsTotal{0};
     // A-0（2026-10-04）：因"请求线程不等待"而改为交给写 worker 有界等待的检查点数（本笔照常入队、未在请求线程丢弃）。
     std::atomic<uint64_t> pinDeferredJobs{0};
+    std::atomic<uint64_t> writeFailures{0};
     // A-1（2026-10-04）：写盘门槛（"只记值得记的"）的状态。
     //   writeReuseSeen：key -> 本进程内"被尝试写入"的次数（mutex 保护；上限 4096 条后整体清零，
     //                   避免长跑无限增长；清零点只影响门槛的保守性，不影响正确性）。
@@ -1495,13 +1498,27 @@ public:
             return queuedJobs == 0 && activeWorkers == 0 && diag.credits == 0 && diag.pinned == 0 &&
                    diag.d2Idle && diag.storeInflight == 0;
         };
+        auto finishDrain = [&]() {
+            lock.unlock();
+            const Json profile = store ? store->StorageProfile(false) : Json(Json::object{});
+            const uint64_t failed = (uint64_t)profile["failed_checkpoints_cum"].number_value();
+            const bool ok = writeFailures.load() == 0 && degraded.load() == 0 && failed == 0;
+            std::printf("[Prefix SSD] drain %s: durable=%.0f reused=%.0f failed=%llu "
+                        "write_failures=%llu degraded=%llu.\n",ok ? "complete" : "failed",
+                        profile["durable_checkpoints_cum"].number_value(),
+                        profile["reused_checkpoints_cum"].number_value(),
+                        (unsigned long long)failed,(unsigned long long)writeFailures.load(),
+                        (unsigned long long)degraded.load());
+            SaveCost();
+            return ok;
+        };
         constexpr int kDrainPollMs = 200;
         for (;;) {
-            if (drainIdleNow()) { lock.unlock(); SaveCost(); return true; }
+            if (drainIdleNow()) return finishDrain();
             const auto now = std::chrono::steady_clock::now();
             if (now >= deadline) {
                 // 宣布失败前**复查一遍**（收尾可能刚好完成，含 InFlightBytes 内部再弹一次队首）。
-                if (drainIdleNow()) { lock.unlock(); SaveCost(); return true; }
+                if (drainIdleNow()) return finishDrain();
                 std::fprintf(stderr,"[Prefix SSD] drain timeout: queued=%zu working=%d host_credits=%llu pinned_gpu_bytes=%llu store_inflight_bytes=%llu lanes=%d admitted=%llu terminal=%llu degraded=%llu.\n",
                              queuedJobs,(int)activeWorkers,(unsigned long long)diag.credits,
                              (unsigned long long)diag.pinned,
@@ -1529,9 +1546,10 @@ public:
             {"prefetch_misses",(double)prefetchMisses.load()}}).dump();
     }
     void Capture(ResponseContext *ctx, const std::shared_ptr<Qwen35LinearPrefixSnapshot> &snapshot);
+    int AdoptParent(Job &job);
     void Prepare(ResponseContext *ctx);
     size_t LoadImage(const std::string &key, size_t expected, std::vector<float> &output) {
-        if (!Ensure() || policy == "never") return 0;
+        if (policy == "never" || !Ensure()) return 0;
         try {
             auto reader = imageStore->BeginRead();
             auto state = reader.Load(DiskPrefixCache::Digest(encoderIdentity+key));
@@ -1680,98 +1698,6 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
       state = slot; }
     if (state->failed) { traceStage("failed_state"); return; }
     traceStage("slot_ready");
-    if (state->issued == 0 && ctx->cacheLen > 0) {
-        // A branch may start from an already durable hot prefix. Adopt its
-        // immutable references rather than re-exporting it in a different
-        // grouping/order and trying to republish the same checkpoint key.
-        //
-        // 1A（2026-10-02 用户批准；真机 r13 根因）：采用失败此前被静默吞掉 ⇒ issued 停在 0
-        // ⇒ 该检查点按 [0,length) **整段上下文**导出；pin 需求 = length × 每 token 页字节
-        // （实测 2048 B/卡）⇒ 长度 ≥ 预算/2048 B 时必然超限丢点（r13：tokens=147456 需
-        // 288 MiB > 预算 256 MiB；而该长度恰好 == cacheLen，本该"零字节跳过"）。
-        // 故：①失败必须留证据；②按键 Load 失败时按"家族+长度+前缀"回退查真键（与
-        // Lookup 路径 :2161-2185 同款查询、同款键自校验）；③给"刚落盘/投影未可见"一个
-        // 很小的有界重试（本段在锁外，不存在 r12 那种持锁自死锁风险）。
-        traceStage("adopt_begin");
-        const auto parentPrefix = Prefix(ctx,ctx->cacheLen);
-        const auto parentKey = DiskPrefixCache::Digest(parentPrefix+state->provenance);
-        // S1（2026-10-03 用户批准）：把校验长度/前缀参数化，以便**回退到更旧的可用父记录**。
-        auto adoptFrom = [&](const std::string &key, int expectedLength, const std::string &expectedPrefix,
-                             bool requireProvenance, std::string &error) -> bool {
-            try {
-                auto inherited = std::make_unique<DiskPrefixCache::ReadSession>(store->BeginRead());
-                // B1（2026-10-05，用户批准）：**清单-only 加载**。
-                // 本分支只读 parent 的元数据（length/prefix/kv_dtype/layout/provenance/kv），
-                // 从不取载荷字节 —— 证据：本函数把 `inherited` 存进 `state->inherited` 之后，
-                // 该成员在**全仓**只有两处出现，都是 `reset()`（:2037 成功路径、:2561 失败路径），
-                // **没有任何解引用** ⇒ `Load` 取回的 566.2 MiB 载荷（463/520 个对象）读了就扔。
-                // 实测代价：`adopt_begin→adopt_done` = **2974.9 ms**（T1 真机 2026-10-05），
-                // 且它阻塞在请求路径上 ⇒ GPU 空转。
-                // 安全性：被跳过的载荷，存在性由提交侧「只引用条目」的批量校验把关
-                // （disk_prefix_cache.cpp:4317-4336，缺一个即 v4_object_missing，fail-closed）。
-                const auto parent = inherited->LoadManifest(key);
-                Check(parent["length"].int_value() == expectedLength &&
-                    parent["prefix"].string_value() == expectedPrefix &&
-                    parent["kv_dtype"].string_value() == Dtype(model->kvCacheDataType) &&
-                    parent["layout"].dump() == RuntimeLayout().dump(),"ssd_parent_identity");
-                // 直接命中时仍要求 provenance 一致（保持原语义）；回退查询命中的记录，
-                // 其 provenance 就是该记录自己的（与 Lookup 的 Import 口径一致），不再强求。
-                if (requireProvenance)
-                    Check(parent["provenance"].string_value() == state->provenance,"ssd_parent_identity");
-                state->kv = parent["kv"].array_items();
-                uint64_t inheritedBytes = 0;
-                for (const auto &bundle : state->kv) inheritedBytes += (uint64_t)bundle["bytes"].number_value();
-                state->reservation -= std::min(state->reservation,inheritedBytes);
-                state->inherited = std::move(inherited);
-                state->issued = expectedLength;
-                return true;
-            } catch (const std::exception &e) { error = e.what(); return false; }
-        };
-        std::string adoptError = "not_attempted";
-        bool adopted = false;
-        for (int attempt = 0; attempt < 3 && !adopted; ++attempt) {
-            if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            if (adoptFrom(parentKey,ctx->cacheLen,parentPrefix,true,adoptError)) { adopted = true; break; }
-            try {
-                auto matching = store->ListCheckpoints("",family,ctx->cacheLen,"prefix",parentPrefix);
-                for (auto &entry : matching) {
-                    if (entry.length != ctx->cacheLen) continue;
-                    if (entry.kvDtype != Dtype(model->kvCacheDataType)) continue;
-                    if (entry.key != DiskPrefixCache::Digest(parentPrefix+entry.provenance)) continue;
-                    if (adoptFrom(entry.key,ctx->cacheLen,parentPrefix,false,adoptError)) { adopted = true; break; }
-                }
-            } catch (const std::exception &e) { adoptError = e.what(); }
-        }
-        // S1（2026-10-03 用户批准）：**回退到更旧的可用父记录**（此前不存在，只有"同一 cacheLen"重试）。
-        // 复核证据：只重试同一 cacheLen+prefix，失败后 issued 停在 0 ⇒ 该检查点按 [0,length) 整段导出
-        // ⇒ pin 需求 = length × 每 token 页字节 ⇒ 超预算 ⇒ write_skipped（t1b: v4_root_missing；
-        // t1c: v4_block_parent_missing），且 issued 永不前移 ⇒ **后续每个检查点都要整段重导**（丢点自激）。
-        // 现在按"长度降序"找一个能用的更旧父记录：采用它的 kv、把 issued 推到该长度，本次只导出
-        // [该长度, length)。ListCheckpoints 的 maximum 参数语义是"length ≤ maximum"，正是所需。
-        if (!adopted) {
-            try {
-                auto candidates = store->ListCheckpoints("",family,ctx->cacheLen,"prefix","");
-                for (auto &entry : candidates) {
-                    if (entry.length >= ctx->cacheLen || entry.length <= 0) continue;
-                    if (entry.kvDtype != Dtype(model->kvCacheDataType)) continue;
-                    const auto entryPrefix = Prefix(ctx,entry.length);
-                    if (entry.key != DiskPrefixCache::Digest(entryPrefix+entry.provenance)) continue;
-                    std::string fallbackError;
-                    if (adoptFrom(entry.key,entry.length,entryPrefix,false,fallbackError)) {
-                        adopted = true;
-                        std::fprintf(stderr,"[Prefix SSD] parent-adopt fallback: cacheLen=%d adopted_older=%d key=%s.\n",
-                                     ctx->cacheLen,entry.length,entry.key.c_str());
-                        break;
-                    }
-                    adoptError = fallbackError;
-                }
-            } catch (const std::exception &e) { adoptError = e.what(); }
-        }
-        if (!adopted)
-            std::fprintf(stderr,"[Prefix SSD] parent-adopt failed: cacheLen=%d prefix=%s reason=%s.\n",
-                         ctx->cacheLen,parentPrefix.c_str(),adoptError.c_str());
-        traceStage(adopted ? "adopt_done" : "adopt_failed");
-    }
     if (length <= state->issued) {
         if (length < state->issued)
             std::fprintf(stderr,"[PrefixCache] capture skip: length=%d issued=%d.\n",length,state->issued);
@@ -1784,6 +1710,10 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
     for (auto &span : ctx->multimodalPrefixSpans)
         if (length >= span.end && length - span.end < chunk) checkpoint = true;
     Job job; job.state = state; job.length = length;
+    if (state->issued == 0 && ctx->cacheLen > 0) {
+        job.adoptLength = std::min(ctx->cacheLen,length);
+        job.adoptContext = SavePrefetchContext(ctx);
+    }
     job.prefix = Prefix(ctx,length);
     job.key = DiskPrefixCache::Digest(job.prefix + state->provenance);
     if (checkpoint) {
@@ -2087,7 +2017,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
             if (count <= 0) continue;
             lease->pool->Pick(lease->ids);          // keepalive：整段加引用
             lease->pickedPages = count;
-            lease->accountedPages = std::min<int>(windowPages,count);   // 第 0 窗已记账
+            lease->accountedPages = job.deferredPin ? 0 : std::min<int>(windowPages,count);   // 第 0 窗已记账
             const uint64_t protectedBytes = (uint64_t)count * lease->pageBytes;
             exportProtectedBytes += protectedBytes;
             if (exportProtectedBytes > exportProtectedPeak) exportProtectedPeak = exportProtectedBytes;
@@ -2108,7 +2038,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
             for (auto &error : errors) if (error) std::rethrow_exception(error);
         } else for (auto n : need) recordRank(n.first);
         traceStage("record_done");
-        for (auto n : need) pinnedGpuBytes[n.first] += n.second;
+        if (!job.deferredPin) for (auto n : need) pinnedGpuBytes[n.first] += n.second;
         state->issued = length;
         queuedStateBytes += job.stateBytes; checkpointJobs += checkpoint;
         if (checkpoint) ++expectedCheckpoints;   // A2：native capture 事件（决定要写且成功入队）
@@ -2124,11 +2054,114 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         changed.notify_all();
     } catch (const std::exception &e) {
         traceStage("exception");
+        ++writeFailures;
         ++skipped;
         if (job.snapshot) ++degraded;   // A2：Capture 同步段异常而丢弃的检查点
         std::fprintf(stderr,"[Prefix SSD] capture skipped: %s.\n",e.what());
     }
     FastllmCudaSetDevice(previousDevice);
+}
+
+// Reuse the existing verified parent-manifest adoption in the write worker.
+// Capture only owns page leases and a value copy of the canonical context;
+// the request never reads storage or waits for a previous durable commit.
+int Qwen35PersistentCache::AdoptParent(Job &job) {
+    if (job.adoptLength <= 0) return 0;
+    ResponseContext context;
+    LoadPrefetchContext(job.adoptContext,context);
+    context.cacheLen = job.adoptLength;
+    auto *ctx = &context;
+    auto state = job.state;
+    int adoptedLength = 0;
+    // A branch may start from an already durable hot prefix. Adopt its
+    // immutable references rather than re-exporting it in a different
+    // grouping/order and trying to republish the same checkpoint key.
+    //
+    // 1A（2026-10-02 用户批准；真机 r13 根因）：采用失败此前被静默吞掉 ⇒ issued 停在 0
+    // ⇒ 该检查点按 [0,length) **整段上下文**导出；pin 需求 = length × 每 token 页字节
+    // （实测 2048 B/卡）⇒ 长度 ≥ 预算/2048 B 时必然超限丢点（r13：tokens=147456 需
+    // 288 MiB > 预算 256 MiB；而该长度恰好 == cacheLen，本该"零字节跳过"）。
+    // 故：①失败必须留证据；②按键 Load 失败时按"家族+长度+前缀"回退查真键（与
+    // Lookup 路径 :2161-2185 同款查询、同款键自校验）；③给"刚落盘/投影未可见"一个
+    // 很小的有界重试（本段在锁外，不存在 r12 那种持锁自死锁风险）。
+    const auto parentPrefix = Prefix(ctx,ctx->cacheLen);
+    const auto parentKey = DiskPrefixCache::Digest(parentPrefix+state->provenance);
+    // S1（2026-10-03 用户批准）：把校验长度/前缀参数化，以便**回退到更旧的可用父记录**。
+    auto adoptFrom = [&](const std::string &key, int expectedLength, const std::string &expectedPrefix,
+                         bool requireProvenance, std::string &error) -> bool {
+        try {
+            auto inherited = std::make_unique<DiskPrefixCache::ReadSession>(store->BeginRead());
+            // B1（2026-10-05，用户批准）：**清单-only 加载**。
+            // 本分支只读 parent 的元数据（length/prefix/kv_dtype/layout/provenance/kv），
+            // 从不取载荷字节 —— 证据：本函数把 `inherited` 存进 `state->inherited` 之后，
+            // 该成员在**全仓**只有两处出现，都是 `reset()`（:2037 成功路径、:2561 失败路径），
+            // **没有任何解引用** ⇒ `Load` 取回的 566.2 MiB 载荷（463/520 个对象）读了就扔。
+            // 实测代价：`adopt_begin→adopt_done` = **2974.9 ms**（T1 真机 2026-10-05），
+            // 且它阻塞在请求路径上 ⇒ GPU 空转。
+            // 安全性：被跳过的载荷，存在性由提交侧「只引用条目」的批量校验把关
+            // （disk_prefix_cache.cpp:4317-4336，缺一个即 v4_object_missing，fail-closed）。
+            const auto parent = inherited->LoadManifest(key);
+            Check(parent["length"].int_value() == expectedLength &&
+                parent["prefix"].string_value() == expectedPrefix &&
+                parent["kv_dtype"].string_value() == Dtype(model->kvCacheDataType) &&
+                parent["layout"].dump() == RuntimeLayout().dump(),"ssd_parent_identity");
+            // 直接命中时仍要求 provenance 一致（保持原语义）；回退查询命中的记录，
+            // 其 provenance 就是该记录自己的（与 Lookup 的 Import 口径一致），不再强求。
+            if (requireProvenance)
+                Check(parent["provenance"].string_value() == state->provenance,"ssd_parent_identity");
+            state->kv = parent["kv"].array_items();
+            uint64_t inheritedBytes = 0;
+            for (const auto &bundle : state->kv) inheritedBytes += (uint64_t)bundle["bytes"].number_value();
+            state->reservation -= std::min(state->reservation,inheritedBytes);
+            state->inherited = std::move(inherited);
+            adoptedLength = expectedLength;
+            return true;
+        } catch (const std::exception &e) { error = e.what(); return false; }
+    };
+    std::string adoptError = "not_attempted";
+    bool adopted = false;
+    for (int attempt = 0; attempt < 3 && !adopted; ++attempt) {
+        if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (adoptFrom(parentKey,ctx->cacheLen,parentPrefix,true,adoptError)) { adopted = true; break; }
+        try {
+            auto matching = store->ListCheckpoints("",family,ctx->cacheLen,"prefix",parentPrefix);
+            for (auto &entry : matching) {
+                if (entry.length != ctx->cacheLen) continue;
+                if (entry.kvDtype != Dtype(model->kvCacheDataType)) continue;
+                if (entry.key != DiskPrefixCache::Digest(parentPrefix+entry.provenance)) continue;
+                if (adoptFrom(entry.key,ctx->cacheLen,parentPrefix,false,adoptError)) { adopted = true; break; }
+            }
+        } catch (const std::exception &e) { adoptError = e.what(); }
+    }
+    // S1（2026-10-03 用户批准）：**回退到更旧的可用父记录**（此前不存在，只有"同一 cacheLen"重试）。
+    // 复核证据：只重试同一 cacheLen+prefix，失败后 issued 停在 0 ⇒ 该检查点按 [0,length) 整段导出
+    // ⇒ pin 需求 = length × 每 token 页字节 ⇒ 超预算 ⇒ write_skipped（t1b: v4_root_missing；
+    // t1c: v4_block_parent_missing），且 issued 永不前移 ⇒ **后续每个检查点都要整段重导**（丢点自激）。
+    // 现在按"长度降序"找一个能用的更旧父记录：采用它的 kv、把 issued 推到该长度，本次只导出
+    // [该长度, length)。ListCheckpoints 的 maximum 参数语义是"length ≤ maximum"，正是所需。
+    if (!adopted) {
+        try {
+            auto candidates = store->ListCheckpoints("",family,ctx->cacheLen,"prefix","");
+            for (auto &entry : candidates) {
+                if (entry.length >= ctx->cacheLen || entry.length <= 0) continue;
+                if (entry.kvDtype != Dtype(model->kvCacheDataType)) continue;
+                const auto entryPrefix = Prefix(ctx,entry.length);
+                if (entry.key != DiskPrefixCache::Digest(entryPrefix+entry.provenance)) continue;
+                std::string fallbackError;
+                if (adoptFrom(entry.key,entry.length,entryPrefix,false,fallbackError)) {
+                    adopted = true;
+                    std::fprintf(stderr,"[Prefix SSD] parent-adopt fallback: cacheLen=%d adopted_older=%d key=%s.\n",
+                                 ctx->cacheLen,entry.length,entry.key.c_str());
+                    break;
+                }
+                adoptError = fallbackError;
+            }
+        } catch (const std::exception &e) { adoptError = e.what(); }
+    }
+    if (!adopted)
+        std::fprintf(stderr,"[Prefix SSD] parent-adopt failed: cacheLen=%d prefix=%s reason=%s.\n",
+                     ctx->cacheLen,parentPrefix.c_str(),adoptError.c_str());
+    return adoptedLength;
 }
 
 void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
@@ -2163,6 +2196,27 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
                    const std::chrono::steady_clock::time_point &b) {
         return std::chrono::duration<double,std::milli>(b-a).count();
     };
+    const int adoptedLength = AdoptParent(job);
+    if (adoptedLength > 0) {
+        // Release the inherited prefix immediately. Only the uncopied suffix
+        // remains protected; use the same lease/budget accounting as D2H.
+        for (auto &lease : job.pages) {
+            const int count = std::min<int>(lease->ids.size(),
+                std::max(0,adoptedLength-lease->begin)/lease->pool->pageLen);
+            lease->pool->ReleasePageIndices(std::vector<int>(lease->ids.begin(),lease->ids.begin()+count));
+            lease->ids.erase(lease->ids.begin(),lease->ids.begin()+count);
+            lease->pickedPages -= count;
+            lease->begin += count*lease->pool->pageLen;
+            std::lock_guard<std::mutex> lock(mutex);
+            pinnedGpuBytes[lease->rank] -= (size_t)lease->accountedPages*lease->pageBytes;
+            lease->accountedPages = 0;
+            const uint64_t released = (uint64_t)count*lease->pageBytes;
+            exportProtectedBytes = exportProtectedBytes > released ? exportProtectedBytes-released : 0;
+            pageLeaseReleases.fetch_add(count,std::memory_order_relaxed);
+        }
+        job.deferredPin = true; // Account the suffix's first window in Export.
+        std::printf("[Prefix SSD] parent-adopt: tokens=%d background=1.\n",adoptedLength);
+    }
     if (!state.writer) state.writer = std::make_unique<DiskPrefixCache::WriteSession>(store->BeginWrite(state.reservation));
     state.inherited.reset(); // The writer's shared lease now protects all refs.
     auto &writer = *state.writer;
@@ -2714,6 +2768,7 @@ void Qwen35PersistentCache::Work(size_t laneIndex) {
         try { Check(buffer != nullptr,"ssd_pinned_allocation"); Export(job,buffer,laneIndex); }
         catch (const std::exception &e) {
             failed = true;
+            ++writeFailures;
             if (job.state) {
                 job.state->failed = true;
                 job.state->writer.reset();

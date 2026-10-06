@@ -6,19 +6,71 @@ logs/scratch; only the SSD store is reused by the intentional restart.
 """
 import argparse
 import ctypes
+import csv
+import datetime
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 
 REPO = Path(__file__).resolve().parents[2]
 PY = '/home/sy/miniconda3/envs/fastllm5/bin/python'
 MODEL = '/mnt/nvme/Qwen/Qwen3.8-27B-FP8'
 DRAFT = '/mnt/nvme/z-lab/Qwen3.8-27B-DFlash2'
+
+
+def resource_check():
+    raw = subprocess.check_output(['nvidia-smi','-i','5,6,7,8,9',
+        '--query-gpu=index,memory.used,memory.free','--format=csv,noheader,nounits'],text=True)
+    rows = [[int(v.strip()) for v in line.split(',')] for line in raw.splitlines()]
+    available = int(next(line.split()[1] for line in Path('/proc/meminfo').read_text().splitlines()
+                         if line.startswith('MemAvailable:'))) * 1024
+    if len(rows) != 5 or any(used > 256 or free < 15000 for _,used,free in rows):
+        raise RuntimeError('selected GPUs are occupied; no worker launched: '+raw.strip())
+    if available < 12 * (1 << 30):
+        raise RuntimeError('insufficient available host RAM: %d' % available)
+    return {'gpus':rows,'mem_available_bytes':available}
+
+
+def idle_windows(path, requests):
+    """Longest observed span with all four target GPUs at exactly 0% busy.
+
+    The sampler reads all devices every 100 ms. This is a sampled lower bound,
+    never a replacement for request latency or an unsampled CUDA timeline.
+    """
+    samples, group = [], []
+    for row in csv.reader(path.open()):
+        if len(row) != 4: continue
+        stamp, device, busy, _ = [v.strip() for v in row]
+        group.append((datetime.datetime.strptime(stamp,'%Y/%m/%d %H:%M:%S.%f').timestamp(),
+                      int(device),int(busy)))
+        if len(group) == 4:
+            if {q[1] for q in group} != {5,6,7,8}: raise RuntimeError('incomplete GPU sample')
+            samples.append((sum(q[0] for q in group)/4, all(q[2] == 0 for q in group)))
+            group = []
+    result = {}
+    for role, data in requests.items():
+        result[role] = {}
+        for request in data['requests']:
+            selected = [(t,zero) for t,zero in samples
+                        if request['start_epoch'] <= t <= request['end_epoch']]
+            begin, previous, longest = None, None, 0.0
+            for stamp, zero in selected:
+                if not zero or (previous is not None and stamp-previous > 0.3): begin = None
+                if zero:
+                    if begin is None: begin = stamp
+                    longest = max(longest,stamp-begin)
+                previous = stamp
+            result[role][request['name']] = {'max_zero_busy_seconds':longest,
+                                            'sample_count':len(selected)}
+    return result
 
 
 def write(path, data):
@@ -35,17 +87,18 @@ def worker(args):
         '--image_embedding_cache', '2g', '--max_batch', '8', '--low_gpu_mem']
     if args.worker != 'off':
         argv += ['--prefix_cache_dir', str(rd.parent / 'cache'),
-            '--prefix_cache_storage_version', '4', '--prefix_cache_disk_gb', '4',
-            '--prefix_cache_restore_policy', 'never']
+            '--prefix_cache_storage_version', '4', '--prefix_cache_disk_gb', '4']
     model_args = util.make_normal_parser('SSD bounded acceptance worker').parse_args(argv)
     model = util.make_normal_llm_model(model_args)
     model.set_verbose(True)
     result = {'role': args.worker, 'requests': [], 'pool_tokens': model.get_kv_cache_token_limit()}
     write(rd / 'ready.json', {'pid': os.getpid(), 'pool_tokens': result['pool_tokens']})
-    cap = (ctypes.c_int * 64)()
+    result_lock = Lock()
 
     def infer(name, messages, maximum=8, minimum=0, image=None):
         start = time.time()
+        first_token = None
+        cap = (ctypes.c_int * 64)()
         handle = model.launch_stream_response(messages, max_length=maximum, min_length=minimum,
             do_sample=False, temperature=1.0, top_k=1, repeat_penalty=1.0,
             enable_thinking=False, images=[image] if image is not None else None)
@@ -58,15 +111,18 @@ def worker(args):
             if count == 0:
                 time.sleep(0.001)
                 continue
+            if first_token is None: first_token = time.time()
             tokens += [int(cap[i]) for i in range(count)]
             stats = model.get_response_statistics(handle) or stats
         row = {'name': name, 'start_epoch': start, 'end_epoch': time.time(),
                'seconds': time.time()-start, 'token_ids': tokens, 'statistics': stats,
-               'text': model.hf_tokenizer.decode(tokens)}
-        result['requests'].append(row)
+               'text': model.hf_tokenizer.decode(tokens),
+               'first_token_epoch':first_token, 'ttft_seconds':first_token-start if first_token else None}
+        with result_lock:
+            result['requests'].append(row)
+            write(rd / 'result.json', result)
         print('MATRIX-RESULT ' + json.dumps({k:v for k,v in row.items() if k != 'token_ids'},
                                          ensure_ascii=False), flush=True)
-        write(rd / 'result.json', result)
         return row
 
     try:
@@ -99,6 +155,17 @@ def worker(args):
                 result[tag] = {'token': int(token), 'statistics': model.get_response_statistics(handle)}
                 while token != -1:
                     token = llm.fastllm_lib.fetch_response_logits_llm_model(model.model, handle, buffer)
+            # Reuse the existing three image-placement scenarios, compressed
+            # to one small image and the same bounded text corpus.
+            from PIL import Image
+            image = Image.open(REPO.parent/'测试/1.png').convert('RGB').resize((112,112))
+            for scene, messages in corpus['media'].items():
+                infer(scene+'-cold',messages,image=image)
+                infer(scene+'-hot',messages,image=image)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(infer,'concurrent-'+str(i),messages,32,32)
+                           for i,messages in enumerate(corpus['concurrent'])]
+                for future in futures: future.result()
             if args.worker == 'on':
                 # Put the short replay's complete draft-aware checkpoint last
                 # in restart hints, without adding a new test or a new store.
@@ -120,6 +187,7 @@ def worker(args):
 def main(args):
     rd = args.run_dir.resolve()
     rd.mkdir(parents=True, exist_ok=False)
+    write(rd/'preflight.json',resource_check())
     spec = importlib.util.spec_from_file_location('acceptance', REPO/'evidence/tools/ssd_write_acceptance.py')
     base = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(base)
@@ -136,14 +204,30 @@ def main(args):
     quality_count = len(quality_ids['input_ids']) if hasattr(quality_ids,'keys') else len(quality_ids)
     if quality_count + 512 > 8192 * 4 // 5:
         raise RuntimeError('quality request exceeds compressed budget')
-    write(rd/'corpus.json', {'A': a['messages'], 'B': b['messages'], 'quality': quality})
+    content = a['messages'][0]['content']
+    thirds = [content[:len(content)//3],content[len(content)//3:2*len(content)//3],
+              content[2*len(content)//3:]]
+    media = {}
+    for index, label in enumerate(('image-first','image-middle','image-last')):
+        messages = []
+        for turn, part in enumerate(thirds):
+            body = [{'type':'text','text':part}]
+            if turn == index: body.insert(0,{'type':'image'})
+            messages.append({'role':'user','content':body})
+            if turn < 2: messages.append({'role':'assistant','content':'继续。'})
+        media[label] = messages
+    concurrent = [[{'role':'user','content':str(i)+content[:1800]+'\n请用编号逐条说明。'}]
+                  for i in range(2)]
+    write(rd/'corpus.json', {'A': a['messages'], 'B': b['messages'], 'quality': quality,
+                            'media':media,'concurrent':concurrent})
     lib = REPO/'build-rewrite/tools/ftllm/libfastllm_tools.so'
     write(rd/'manifest.json', {'library_sha256': base.sha256_file(lib),
         'head': base._git_output(REPO,'rev-parse','HEAD'), 'tier':'T1',
         'tokens':8192, 'T0_applicable':False,
         'reason':'real KV transport, restart and outputs require CUDA',
         'roles':['off','on','restart'], 'prefix_cache':True,
-        'ssd_read_on_request':False})
+        'ssd_read_on_request':False,'collective_control':'NCCL for all roles',
+        'gpu_sample_ms':100})
     verdict = {'all_pass': False, 'roles': {}, 'failures': []}
     sampler = None
     try:
@@ -152,6 +236,7 @@ def main(args):
                 '--query-gpu=timestamp,index,utilization.gpu,memory.used',
                 '--format=csv,noheader,nounits','-lms','100'],stdout=log,stderr=subprocess.STDOUT)
         for role in ('off','on','restart'):
+            resource_check()
             phase = rd/role
             phase.mkdir()
             env = os.environ.copy()
@@ -203,9 +288,28 @@ def main(args):
             'restart_ids_equal':r['restart-first']['token_ids'] == o['cold-A']['token_ids'],
             'pool_compressed':all(x['pool_tokens'] == 8192 for x in (off,on,restart))}
         logs = {role:(rd/role/'worker.log.txt').read_text(errors='replace') for role in ('off','on','restart')}
-        gates['zero_write_failures'] = all('write_skipped:' not in log and 'drain timeout:' not in log
-            and 'prefetch hint skipped:' not in log for log in logs.values())
+        failure_markers = ('write_skipped:','capture skipped:','drain timeout:','drain failed:',
+            'prefetch hint skipped:','preserved-not-published:','previous commit failed:',
+            'pending commit failed','checkpoint withheld','PRESERVE-FAILED','PRESERVE-FLUSH-FAILED',
+            'RESCUE-FLUSH-FAILED','spill failed:')
+        gates['zero_write_failures'] = all(not any(mark in log for mark in failure_markers)
+                                         for log in logs.values())
+        gates['default_background_policy'] = 'restore=never' in logs['on'] and 'restore=never' in logs['restart']
         gates['background_prefetch_used'] = 'prefetch: result=ready' in logs['restart']
+        verdict['spill_counters'] = {key:max([int(v) for v in re.findall(r'\b'+key+r'=(\d+)',logs['on'])] or [0])
+            for key in ('on_record_page','spill_success_pages','lru_evicted_pages','spill_pool_bytes','restore_hit_pages')}
+        gates['ram_spill_transport'] = 'spill restore:' in logs['on'] and all(
+            verdict['spill_counters'][key] > 0 for key in ('on_record_page','spill_success_pages','restore_hit_pages'))
+        for scene in media:
+            gates[scene+'_ids_equal'] = o[scene+'-cold']['token_ids'] == n[scene+'-cold']['token_ids'] == n[scene+'-hot']['token_ids']
+            gates[scene+'_hot_reused'] = n[scene+'-hot']['statistics']['cached_input_tokens'] > 0
+        gates['concurrent_ids_equal'] = all(o['concurrent-'+str(i)]['token_ids'] == n['concurrent-'+str(i)]['token_ids']
+                                            and len(n['concurrent-'+str(i)]['token_ids']) == 32 for i in range(2))
+        verdict['gpu_idle'] = idle_windows(rd/'gpu-samples.log.txt',verdict['roles'])
+        idle = verdict['gpu_idle']
+        gates['cold_idle_not_added'] = idle['on']['cold-A']['sample_count'] > 0 and idle['on']['cold-A']['max_zero_busy_seconds'] <= max(0.25,idle['off']['cold-A']['max_zero_busy_seconds']+0.15)
+        gates['cold_latency_not_regressed'] = n['cold-A']['seconds'] <= o['cold-A']['seconds']*1.1+0.2
+        gates['hot_latency_not_regressed'] = n['hot-A']['seconds'] <= o['hot-A']['seconds']*1.1+0.1
         import numpy as np
         for label, left, right in [('on_repeat_logits',rd/'on/logits-cold.f32',rd/'on/logits-repeat.f32'),
                                   ('off_on_logits',rd/'off/logits-cold.f32',rd/'on/logits-cold.f32')]:

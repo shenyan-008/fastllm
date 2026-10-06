@@ -2680,6 +2680,7 @@ struct DiskPrefixV4Store::Impl {
     std::shared_ptr<CommitResult> actorInFlight;     // 备菜线程最近投递的一笔：下一笔先收尾它
     uint64_t prepExecNs = 0, prepQueueNs = 0, prepJobs = 0, prepMaxDepth = 0;
     uint64_t pipelineHeldBytes = 0;   // P3-B：已受理未持久化的在途字节（pipelineMutex 保护）
+    std::atomic<uint64_t> reusedCheckpoints{0}, failedCheckpoints{0};
 
     void ActorLoop() {
         actorId = std::this_thread::get_id();
@@ -3130,6 +3131,13 @@ struct DiskPrefixV4Store::Impl {
                 // 去重命中：内容已在库里，本笔不落盘，直接算成功（请求线程早已知情地
                 // 返回了"已受理"）。
                 std::lock_guard<std::mutex> lock(job->result->mutex);
+                // The identical state already owns these content-addressed
+                // bytes. Clear the duplicates before publishing completion:
+                // otherwise reap reposts them and overwrites success as a
+                // v4_preserved_not_published failure on restart/replay.
+                job->staged.clear();
+                job->objects.clear();
+                ++reusedCheckpoints;
                 job->result->ok = true;
                 job->result->finished = true;
                 job->result->done.notify_all();
@@ -3166,6 +3174,7 @@ struct DiskPrefixV4Store::Impl {
             // 备菜阶段失败：写进受理时创建的结果槽（失败绝不静默）。
             std::lock_guard<std::mutex> lock(job->result->mutex);
             if (!job->result->finished) {
+                ++failedCheckpoints;
                 job->result->ok = false;
                 job->result->error = error.empty() ? "v4_prep_failed" : error;
                 job->result->finished = true;
@@ -3411,6 +3420,7 @@ struct DiskPrefixV4Store::Impl {
                                      preserveOnly ? "unprepared-staged" : "cancelled");
                     }
                     std::lock_guard<std::mutex> doneLock(result->mutex);
+                    ++failedCheckpoints;
                     result->finished = true;
                     result->ok = false;
                     // S3：不再一律报 v4_cancelled_oldest（1d 后已无取消）；未备菜的作业用专用错误串，
@@ -3511,6 +3521,7 @@ struct DiskPrefixV4Store::Impl {
                 std::fflush(stdout);
             }
             std::lock_guard<std::mutex> lock(result->mutex);
+            if (!ok) ++failedCheckpoints;
             result->ok = ok;
             result->error = localError;
             result->sequence = sequence;
@@ -5985,6 +5996,8 @@ std::string DiskPrefixV4Store::Profile(bool drain) const {
         {"live_checkpoints", (long long)impl->Scalar("SELECT COUNT(*) FROM roots WHERE live=1")},
         {"live_bytes", (long long)impl->Scalar("SELECT COALESCE(SUM(bytes),0) FROM roots WHERE live=1")},
         {"durable_checkpoints_cum", (long long)impl->durableCommits},   // A2：本进程累计落盘检查点数
+        {"reused_checkpoints_cum", (long long)impl->reusedCheckpoints.load()},
+        {"failed_checkpoints_cum", (long long)impl->failedCheckpoints.load()},
         {"inflight_bytes", (long long)impl->InFlight()},   // P3-B：已受理未持久化字节
         // 复核 R6（2026-10-05）：CancelOldestPending 只归还额度、不丢作业 ⇒ 这些作业仍常驻内存，
         // 但已不在 inflight_bytes 里。本值 = 额度已归还（bytesReleased）却仍留在 FIFO 的作业
