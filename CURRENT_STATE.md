@@ -1,17 +1,11 @@
-# 当前成品：Qwen3.8-27B-FP8 + DFlash2（2026-10-05）
+# 当前开发基准：Qwen3.8-Flash-Next-NVFP4 TP4×PP2
 
-当前最快已验 ready **65106ms**；原基线74036ms、同组基线74015ms、上版68703ms。新代码同库两轮66202/65106ms；较原始省8930ms（12.06%）、较上版省3597ms（5.24%）。数字来源：evidence/qwen38-27b-load-speedup-20261005/best-version.json 与各轮report.json。
+2026-10-06版本统一交接。唯一仓库 `/mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006`，分支 `feat/qwen38-tp4-pp2-unified-master`。Git合并完成，可继续开发；原fastllm由其他AI处理统一master，本分支尚不能冒称master。旧分支停止开发，只留备份。
 
-当前库：build-sm75/fastllm-defense/tools/ftllm/libfastllm_tools.so，SHA256 1d4869ecb5273e4e139f9882dc994539c7509e585d601ffe46f845cad98f410e。分支feat/qwen38-tp5-pp2-mtp；性能提交43bc2492，八并发验收工具提交bd18486b；最新文档提交以git log为准。未push/rebase/master合并，历史证据不删。
+当前核心代码提交99a3ca79；实际库 `build-unified-sm75/tools/ftllm/libfastllm_tools.so`，SHA256 `0d8a1abfd304a720a272a2c6b0f68f8d2a99210fd691fcbc4c1e1d3457b023c0`。当前库构建及2项CPU检查通过，GPU完整输出尚需补验。不要套用旧27B库、fastllm5、build-sm75/fastllm-defense路径。
 
-采用FP8 Marlin按设备准备锁 + 单个下一层精确raw窗口（4读取线程、真实最大382730240B、原4GiB预算、读取缓冲所有权直接接管）。63窗口/394源张量/23944232960B全命中；模型回调/转换/布局/采样/通信/部署参数不变。互访复用70056ms、单读取预读74020ms均较慢拒绝，完整证据保留。
+前一库f229d65b（源码774b4f9d、运行HEAD40f89d67）默认与图加速各两轮，共8次完整512输出，原生token/文本/usage/finish完全匹配历史基线。默认长prefill首轮255.89/热轮349.92tok/s、长decode21.59/21.76；graph长prefill254.88/347.99、长decode42.23/45.10。当前2000/100目标未达到。
 
-两次真实服务均四固定请求与baseline content/usage/finish相同，另各8并发短请求PASS。蛇17/529/512，短391，prompt.txt严格GBK的8000token输入正确中文校验句（14输出），repeat cached6144，DFlash正接受。新模型蛇为1227字符，不能混用Qwen4的1560字符。
+99a3ca79之后只更新证据/文档，不改变库；需用git log核实后续是否有源码变动。首次工作是按冻结ch128/MTP1/8K/prefixfalse/greedy补当前库两配置完整输出，然后profile首轮慢与target/draft/collective等成本。详见AGENT_HANDOFF.md、TASK_STATUS.md和evidence/tp4-pp2-unification-20261006/CONTINUE-PROMPT.md。
 
-主机原始预算peak3937574912B（limit4294967296）不变；RSS采样峰9908364KiB（比上版9752924稍增155440KiB）、Swap0。GPU5-9峰14619/14429/14429/14427/5323MiB；CUDA/外部抢卡/采样错误0。只SIGTERM本轮进程，现无常驻服务/自有GPU占用。
-
-完整报告/速度历史/采用索引/源码和二进制快照在evidence/qwen38-27b-load-speedup-20261005/{FINAL-RESULT.md,speed-history.jsonl,best-version.json,best-raw-layer-overlap4/}。门禁实测入口tools/qwen38_27b_load/run.py，常驻部署入口deploy.py。物理0-4或5-9整组计算进程/显存/利用率全部0才启动；逻辑TP0-3/draft4。实际PYTHONPATH首位用本副本build-sm75/fastllm-defense/tools，fastllm5依赖不改。编译make -j36 fastllm_tools，仅SM75，不跑cmake ..；运行/排队时禁重建或换库。
-
-验证边界：2秒资源采样、温缓存条件、仅两次同库启动及有限固定/短并发样本；没有长期压力、8路长输入混合并发、图像/tool-call全面验收、全logits或TSan。自动归约仍auto：r2 FP32 small与基线不同但样本一致，r3六项与基线相同；未保证任意自动选择都位一致，不声称全局速度极限。
-
-历史Qwen4 TP5×PP2成果119758ms、库8372adbda...及三请求验收保留在evidence/pp2-load-speedup-20261005/；源码已本地提交da5c8955/62050e70。本轮27B库是最新活动成品，不把旧Qwen4 SHA/预算/速度当27B证据。
+历史27B与部署加载任务文档归档在documents-before-final-handoff/；Flash-Next旧调研和测速索引已复制到historical-research/并有SHA。历史成绩不等于当前合并版。真实GGUF+PP2、PP2 paged servingCache、SSD-disabled stub仍是单独待办，不能用NVFP4输出证据声称通过。

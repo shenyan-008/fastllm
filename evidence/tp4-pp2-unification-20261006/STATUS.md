@@ -17,3 +17,5 @@ Git合并已完成，无未解决冲突。创建基线 d255fcb4；5b8f98cb合入
 范围限制：PP2未完整适配master paged servingCache的双stage预留/枚举；已有SSD-disabled CloseAdmission stub兼容问题需独立修。NVFP4输出测试不能代表所有SSD/GGUF/设备组合已验收。
 
 统一合并AI提示词：MERGE-AI-PROMPT.md。它应从本新仓库分支正常merge到当前统一master，不重新启用旧开发分支、不整文件覆盖新主线能力。
+
+交接索引已更新：根AGENT_HANDOFF.md/CURRENT_STATE.md/TASK_STATUS.md，旧根文档归档documents-before-final-handoff/；研究快照historical-research/与当前RESEARCH-CURRENT.md；新窗口开发提示CONTINUE-PROMPT.md。历史Triton3.2依赖尚未迁入，新库GPU补验仍为下一步。交接环境见handoff-environment-snapshot.json，为快照不代替现场门禁。

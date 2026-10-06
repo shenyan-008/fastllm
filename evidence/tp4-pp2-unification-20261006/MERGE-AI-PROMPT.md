@@ -23,3 +23,7 @@
 已知范围限制：真实 GGUF+PP2 尚未完成端到端验收，其延后 CPU 加载会增加主机内存峰值；PP2 尚未完整适配 master 的 paged servingCache 预留/枚举；旧SSD-disabled CloseAdmission stub兼容问题尚需独立处理。上述能力不能用 NVFP4 输出回归代替验收。
 
 性能目标仍是预填充2000+/输出100+，当前未达到。后续优化仅在新分支工作，旧目录只留历史备份，不删除历史原始证据。
+
+续接开发入口：根AGENT_HANDOFF.md和同目录CONTINUE-PROMPT.md；根状态已从旧27B任务更新，旧原文在documents-before-final-handoff/。完整调研资产位于historical-research/，当前实施进度为RESEARCH-CURRENT.md。
+
+交接检查点标签：handoff/qwen38-tp4-pp2-unified-20261006。合入总master时，根状态文档需与其它分支的任务索引整合，不能用本分支单任务状态覆盖其它已验收成果的交接。

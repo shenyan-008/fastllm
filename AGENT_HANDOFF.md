@@ -1,19 +1,25 @@
-# 交接：27B当前最快合格版（2026-10-05）
+# 当前交接：Flash-Next TP4×PP2 推理优化（2026-10-06）
 
-当前活动任务是Qwen3.8-27B-FP8+DFlash2，副本/mnt/nvme/LLM/0925/fastllm-tp5-pp2，分支feat/qwen38-tp5-pp2-mtp。当前采用raw-layer-overlap-r3 ready65106ms（原74036，同组74015，上版68703）；同库确认66202/65106均12请求PASS。当前lib SHA1d4869ecb5273e4e139f9882dc994539c7509e585d601ffe46f845cad98f410e。性能源码提交43bc2492，八并发入口bd18486b，最新HEAD用git log核对，不把旧HEAD当现状。
+当前任务是 Qwen3.8-Flash-Next-NVFP4 的预填充与完整输出加速，目标分别至少 2000 / 100 tok/s。用户要求优先两个 PEX 组各 TP4、组合 PP2，并已要求版本统一；不要切回旧 27B 部署任务。
 
-开工先完整读CURRENT_STATE.md/TASK_STATUS.md/EXPERIENCE.md的ERR/LIMITS.md及上级DATA_PROTECTION.md；用户“后续一律免批准”授权仍限任务范围。模型/mnt/nvme/Qwen/与草稿/mnt/nvme/z-lab/绝对只读，不能修改；其他项目/他人进程不可控制。用户允许子代理/联网，断网代理192.168.3.247:42049；上一批子代理有429，不盲重试依赖。会话cwd通常是项目上一级，相对路径带fastllm-tp5-pp2/。
+唯一开发仓库 `/mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006`；分支 `feat/qwen38-tp4-pp2-unified-master`。进入后先执行 `git status --short`、`git branch --show-current`、`git rev-parse HEAD`。本交接为文档提交，不改变已编译源码。核心代码提交 `99a3ca7989cf669c534dbe08f85697e9c14265e6`，之后的提交为验收证据/交接；不要把旧工作区 HEAD 当当前版本。
 
-成果以evidence/qwen38-27b-load-speedup-20261005/FINAL-RESULT.md、best-version.json、speed-history.jsonl及best-raw-layer-overlap4/manifest.json为准。较慢同层peer70056/单线程raw74020都拒绝，快照和失败诊断保留。已确认四线程raw63window/394tensor/23944232960B全接管，预算peak3937574912（4GiB limit）、Swap/CUDA/外部抢卡0；RSS微增详报告，不声称不变。
+开始时按顺序读取：本文件、CURRENT_STATE.md、TASK_STATUS.md、evidence/tp4-pp2-unification-20261006/STATUS.md、RESEARCH-CURRENT.md、CONTINUE-PROMPT.md。再读 AGENTS.md、EXPERIENCE.md相关ERR、LIMITS.md及上级 DATA_PROTECTION.md。旧根交接已完整归档至 evidence/tp4-pp2-unification-20261006/documents-before-final-handoff/，其中旧目录/旧任务说明不再是当前开发指令。
 
-保持参考参数TP逻辑0-3、draft4、max_batch8、gpuratio.96、KV FP8、DFlash2、prefix_cachetrue、imagecache2g、NUMA27、servingwarmup1、lowgpu、8080。物理两组0-4/5-9，有任一卡计算PID/显存/利用率非零就等待。优先0-4，忙可5-9，始终进程逻辑0-4。实际PYTHONPATH必须本副本build-sm75/fastllm-defense/tools在前；fastllm5依赖不改。
+Git合并确实完成：创建基线 fastllm/master=d255fcb4；5b8f98cb合入旧TP5/PP2基线1c730158；f03f5833合入推理提速491ee9b2；f9cda691迁移P2P工具；99a3ca79修复GGUF合并加载顺序；04610889记录8个完整输出回归与交接。完整历史在本独立clone，无objects/alternates，origin只从原fastllm读取且push禁用。原fastllm由另一AI统一合并，本会话不写其源码/refs/build。需要统一合并时交给该AI读取同证据目录 MERGE-AI-PROMPT.md，不能把当前分支冒称已经进入master。
 
-实测重放：/home/sy/miniconda3/envs/fastllm5/bin/python3 -B tools/qwen38_27b_load/run.py 唯一新标签 --physical-gpus 5,6,7,8,9 --reference /mnt/nvme/LLM/0925/fastllm-tp5-pp2/evidence/qwen38-27b-load-speedup-20261005/baseline-r1 --concurrent-check。只能走门禁脚本；它自动只SIGTERM该次已核验树。常驻部署：同Python -B tools/qwen38_27b_load/deploy.py [--physical-gpus ...]；未因交接留常驻服务。
+验收有两个版本，不能混淆：
+- 40f89d67对应库 `f229d65bd90ed9ebfcf93f6742a71a40fd15ed3b56d1cd63fd3b79026610f198`：NVFP4默认与双stage graph各两轮，每轮短17/长6835输入、每请求完整输出512，共8请求PASS；原生token IDs、文本字节、usage、finish与旧同口径基线完全一致，resource_errors为空。见recovered-default/graph-comparison.json及各run report/manifest/library-maps。
+- 99a3ca79当前库 `0d8a1abfd304a720a272a2c6b0f68f8d2a99210fd691fcbc4c1e1d3457b023c0`：SM75/-j36构建通过，qwen4_gguf与qwen4_streaming_norm两项CPU回归通过；GGUF补丁之后的新库尚未做NVFP4 GPU回归。真实GGUF+PP2也没有端到端验收。见gguf-fix-validation.json。上一窗口因原fastllm另有编译没有同时跑速度，现在必须重新查现场，不能把旧“正在编译”当实时事实。
 
-构建：现有build-sm75/fastllm-defense，make -j36 fastllm_tools，仅cache里的SM75，不跑cmake ..。排队/运行中不重建或覆盖库。同库快照与实际进程maps/SHA要一致，不能错测原fastllm/build-fastllm副本。每次先写字段和四证据，改一处后真实测速+输出验收，再择优；无新信息不重复跑。
+下一步必须先补当前库默认和双stage graph的短+长完整512回归，再定位首轮预填充较慢，随后继续算子/通信优化。基础命令见CONTINUE-PROMPT.md。当前普通配置ch128/MTP1热轮约350prefill、22decode；graph热轮约348prefill、45decode，目标未达到。历史其它chunk/MTP数字只作参考，不是当前库成绩。
 
-回退：43bc2492的完整父状态df30a235783bd31f37738f121ee2c98983efe993；精确旧model.cpp+044f21b6最佳库在step3-raw-overlap/prechange/，现成品源/库在best-raw-layer-overlap4/。不checkout HEAD抹其他改动。回退范围/过程/SHA验证按FINAL-RESULT.md执行；未获新破坏性要求勿整仓reset。历史未跟踪证据很多，不git add -A，不删证据，不push/rebase/合并master。
+强制口径：物理0,1,2,3 + 5,6,7,8，进程逻辑0–7，PP组cuda:0,1,2,3;cuda:4,5,6,7；NVFP4原模型，atype float16，KV fp8_e4m3，greedy，MTP1，chunk128，prefix_cache=false，8K上下文，每请求完整512输出。不能只测prefill/max_tokens=1，不能关闭MTP、偷偷变采样/精度/cache/context凑数字。
 
-边界：同库两轮各4固定+8短并发，不代表长期或8路长混合/多模态/tool-call全场景。r2 FP32small自动选NCCL但固定输出相同，r3六选与基线一致；历史FP16选择不同曾有蛇差异，禁止强制策略掩盖。新读取线程只读独立range，模型map/回调仍串行按层；不能把thread_sum的file_io/merge/load_other当独立墙钟分解。
+运行前确认十卡查询完整、无外来计算PID，所用卡显存/利用率为零，端口18107空闲；CPU没有并行编译或测速。UNKNOWN拒绝运行。只用tools/tp5/audit_tp4.py及自有PID身份清理；每轮commit/diff、库SHA/maps、请求和完整输出、原生tokens、resources、cleanup落盘。任何构建显式SM75、36线程，同build禁止并发，运行期间不得覆盖库。模型/mnt/nvme/Qwen/和草稿/mnt/nvme/z-lab/严格只读。可使用子代理、业界方案和联网；既有用户授权在任务内有效，无需反复询问。
 
-旧Qwen4 TP5×PP2 ready119758ms及库8372adbda...为历史，evidence/pp2-load-speedup-20261005/仍保留，不混用本轮SHA/预算/模型输入字符数。旧文档已存documents-before-raw-optimization/。
+早期长prefill失败发生Xid79，GPU0–4掉总线；之后恢复并跑通8请求，但根因仍未确定，不能说与应用/合并绝对无关。保留gpu-default-ch128-mtp1/kernel-first-failure.log等证据；不要自行reset GPU/重启系统。交接快照十卡全0、无GPU计算PID（handoff-environment-snapshot.json），是时间快照，不是下次的门禁。
+
+未完成能力：GGUF+PP2真机及内存峰值；PP2 master paged servingCache双stage预留/枚举；SSD-disabled CloseAdmission stub兼容；Nsight两次尝试没有有效kernel breakdown。历史Triton3.2实验依赖不在新tools/tp5/deps/triton32，直接加--triton会缺依赖/误用环境3.8；先在新仓库准备独立3.2并预编译、校验dispatch。详见RESEARCH-CURRENT.md。不要回旧工作区开发，不删除旧未跟踪历史证据。
+
+交接版本标签：`handoff/qwen38-tp4-pp2-unified-20261006`。标签指向最终交接文档提交；后续开发可能推进HEAD，开始时同时核对tag和HEAD，不能checkout旧tag覆盖新改动。

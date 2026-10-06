@@ -1,16 +1,17 @@
-# 任务状态：27B部署提速（2026-10-05）
+# 任务状态：Flash-Next TP4×PP2 推理优化与统一交接
 
-- [x] 用户要求原成果先本地提交，仍在feat/qwen38-tp5-pp2-mtp分支。
-- [x] 27B参考配置基线74036ms，同组74015ms；源/实际库/门禁核对。
-- [x] FP8按设备重排锁68703ms（e3b92d0c）。
-- [x] 同层peer复用70056ms拒绝并精确回退。
-- [x] 下一层raw读取离线范围/字节/吞吐/预算验证，单线程74020ms拒绝并精确回退。
-- [x] 同窗口4线程读取/上传重叠，两轮66202/65106ms，采用当前最快65106ms（43bc2492）。
-- [x] CPU契约与ASan/UBSan、SM75/j36构建，实际进程maps/SHA验证。
-- [x] 两轮各四固定请求+8并发短请求（bd18486b），所有字节/usage/finish与基线一致；DFlash/prefix可用。
-- [x] 每轮速度/失败决策/来源/资源/输入输出落盘；快照、回退、交接及当前索引更新。
-- [ ] 未执行长期稳定/混合长并发/全量图像与tool-call/全logits/TSan/网页UI/远程CI，不声称通过。
+- [x] 从创建时fastllm/master=d255fcb4独立clone新建统一分支，未写原项目。
+- [x] 合入fastllm-tp5-pp2基础与候选边界/event profiling/Stage0 graph提速提交。
+- [x] 解决冲突、SM75/-j36构建、5项CPU布局/边界/读取预算回归通过。
+- [x] 设备恢复后，上一库默认+双stage graph各两轮，共8个完整512请求；原生token/文本/usage/finish一致，无资源错误，清理完成。
+- [x] P2P工具运行路径迁移，历史基线和调研索引复制到新仓库。
+- [x] 审计GGUF初始化标记/restore顺序并修复，当前库构建与2项CPU回归通过。
+- [x] 更新当前根状态/交接、研究进度、续接提示词、统一合并AI提示词；旧文档保留归档，中文Git提交。
+- [ ] 99a3ca79当前新库补NVFP4默认+双stage graph短/长完整512回归，记录当前库maps/SHA，作为后续性能基准。
+- [ ] 定位首轮长prefill约255而第二轮约350的原因，闭合CPU/GPU/磁盘/PP阶段时间；不凭现象猜部署/合并因果。
+- [ ] 继续优化prefill与持续decode到2000+/100+；优先单变量chunk、SM75稀疏attention、组allreduce、HC/MoE/GDN/PLE，质量和稳定性同验。
+- [ ] 真GGUF+PP2端到端与CPU峰值；PP2双stage paged cache能力；SSD-disabled CloseAdmission stub。
+- [ ] 有效Nsight kernel breakdown、长稳定/全场景质量验收；当前没有通过证明。
+- [ ] 由统一合并AI将本分支合入它的最新master；本会话仅交付独立分支和MERGE-AI-PROMPT.md。
 
-当前入口：evidence/qwen38-27b-load-speedup-20261005/FINAL-RESULT.md；best-version.json=raw-layer-overlap-r3；源/库快照best-raw-layer-overlap4/。本轮服务已自动退出，仅停本轮进程；未推送或改写Git历史。
-
-历史Qwen4：235884→119758ms及map节点稳定修复已提交da5c8955/62050e70，详证evidence/pp2-load-speedup-20261005/FINAL-RESULT.md。MTP k2/4/8、跨请求流水线与SSD集成未在该任务完成。
+目标未达到，不能将优化任务标为完成。版本整理与交接本身已完成时以最终git status/HEAD/交接检查记录为准。

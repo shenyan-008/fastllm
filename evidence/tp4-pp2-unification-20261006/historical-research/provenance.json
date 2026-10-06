@@ -1,0 +1,26 @@
+{
+  "RESEARCH.md": {
+    "historical_source": "/mnt/nvme/LLM/0925/fastllm-tp5-pp2/evidence/tp4-pp2-latest-20261006/RESEARCH.md",
+    "sha256": "ca78a54a92fbde29788dd8743c757acfca039a870b4e0d9b37ce10dbb651d3dd"
+  },
+  "all-measured-runs.json": {
+    "historical_source": "/mnt/nvme/LLM/0925/fastllm-tp5-pp2/evidence/tp4-pp2-latest-20261006/all-measured-runs.json",
+    "sha256": "eb0e809392d6ae23d0d7fd377386c7da80434022a76e0376993cc47513683940"
+  },
+  "sparse75-compile-results.json": {
+    "historical_source": "/mnt/nvme/LLM/0925/fastllm-tp5-pp2/evidence/tp4-pp2-latest-20261006/sparse75-compile-results.json",
+    "sha256": "189b6b929df41d7f31e3e602af05e84e64b39a5f130dbb6800c8b07613c9a6ab"
+  },
+  "triton32-compile-results.json": {
+    "historical_source": "/mnt/nvme/LLM/0925/fastllm-tp5-pp2/evidence/tp4-pp2-latest-20261006/triton32-compile-results.json",
+    "sha256": "b2bcd5bdca83359dc5a52724f24ed7527f6ca88c52605a5f2c5a34d5a09c2553"
+  },
+  "graph-output-comparison.json": {
+    "historical_source": "/mnt/nvme/LLM/0925/fastllm-tp5-pp2/evidence/tp4-pp2-latest-20261006/graph-output-comparison.json",
+    "sha256": "e66030f5e15adade66e615ff381c8956eb37d6a665e35038c5670edd6a6ec80c"
+  },
+  "native-output-comparison.json": {
+    "historical_source": "/mnt/nvme/LLM/0925/fastllm-tp5-pp2/evidence/tp4-pp2-latest-20261006/unification/native-output-comparison.json",
+    "sha256": "66b64ad8ef78058100e97921cfcf0c07427bb306c2f02776b98eca74a0cb7df0"
+  }
+}
