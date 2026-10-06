@@ -1271,6 +1271,7 @@ namespace fastllm {
             bool disabled = false;
             bool parallelRegionsUnavailable = false;
             int captureFailures = 0;
+            uint64_t replayCount = 0;
             void *graph = nullptr;
             void *exec = nullptr;
             std::vector<void*> reservedPointers;
@@ -1507,6 +1508,10 @@ namespace fastllm {
             bool failed = false;
             bool mtpDisabled = false;
             bool startupReserved = false;
+            // A verifier graph captures these buffers. Their lifetime must be
+            // the request lifetime, with graphs destroyed before cache.reset.
+            std::vector<TargetRuntimeCheckpoint> ppCheckpoints;
+            std::vector<TargetVerificationCapture> ppCaptures;
         };
         std::map<const Data *, std::unique_ptr<RequestCache>> caches;
         // Keep at most one completed request. Graphs and all buffers
@@ -2924,10 +2929,10 @@ namespace fastllm {
         const Data &stageInputPositions = verifying ? candidatePositionIds : positionIds;
 
         stage1Lock.unlock();
-        std::vector<Qwen4ExpModel::TargetRuntimeCheckpoint> stage0Checkpoints(
-            stage0.devices.size());
-        std::vector<Qwen4ExpModel::TargetVerificationCapture> stage0Captures(
-            stage0.devices.size());
+        stage0Entry->ppCheckpoints.resize(stage0.devices.size());
+        stage0Entry->ppCaptures.resize(stage0.devices.size());
+        auto &stage0Checkpoints = stage0Entry->ppCheckpoints;
+        auto &stage0Captures = stage0Entry->ppCaptures;
         Data stageHidden;
         std::vector<std::exception_ptr> stage0Errors(stage0.devices.size());
 
@@ -9469,6 +9474,13 @@ namespace fastllm {
 #ifndef USE_CUDA
         return false;
 #else
+        const bool exportStageHidden = pipelineStageActive && stageId == 0;
+        const int graphEndLayer = pipelineStageActive ? stageEnd : this->block_cnt;
+        // Opt-in until stage boundaries and pointer-lifetime checks pass
+        // complete greedy-output comparisons on both PP groups.
+        if (exportStageHidden && !Qwen4EnvFlagEnabled("FASTLLM_QWEN4_PP_STAGE0_GRAPH")) {
+            return false;
+        }
         const int firstFullAttentionLayer = this->kvCacheId;
         const bool supportedStart =
             (!startBeforeAttention &&
@@ -9545,7 +9557,7 @@ namespace fastllm {
             ? firstFullAttentionLayer : firstFullAttentionLayer + 1;
         std::vector<void*> linearCachePointers;
         for (int layer = mutableLayerStart;
-             layer < this->block_cnt; layer++) {
+             layer < graphEndLayer; layer++) {
             if (!this->IsLinearAttentionLayer(layer)) {
                 continue;
             }
@@ -9564,6 +9576,18 @@ namespace fastllm {
             }
             linearCachePointers.push_back(pastConv.cudaData);
             linearCachePointers.push_back(pastRecurrent.cudaData);
+            if (exportStageHidden && verificationCapture != nullptr) {
+                auto appendCapturePointer = [&](const std::vector<Data> &rows) {
+                    linearCachePointers.push_back(layer < (int)rows.size()
+                        ? rows[layer].cudaData : nullptr);
+                };
+                appendCapturePointer(verificationCapture->linearConvInputs);
+                appendCapturePointer(verificationCapture->linearAlphas);
+                appendCapturePointer(verificationCapture->linearBetas);
+                if (verificationCapture->runtimeCheckpoint != nullptr) {
+                    appendCapturePointer(verificationCapture->runtimeCheckpoint->linearSecond);
+                }
+            }
         }
 
         const Data *requestKey = &pastKeyValues[0].first;
@@ -9654,7 +9678,7 @@ namespace fastllm {
 
         if (wholeGraphReady) {
             for (int layer = fullAttentionCacheStartLayer;
-                 layer < this->block_cnt; layer++) {
+                 layer < graphEndLayer; layer++) {
                 if (this->IsLinearAttentionLayer(layer)) {
                     continue;
                 }
@@ -9818,6 +9842,10 @@ namespace fastllm {
             return false;
         }
 
+        // The segmented fallback prepares the next attention input and a
+        // final vocabulary head. Stage-0 export is only valid for a complete
+        // stage graph, never that fallback.
+        if (exportStageHidden && !ThreadTpAllTrue(wholeGraphReady)) return false;
         const bool workspaceShapeChanged =
             graphState->hiddenStates[0].cudaData != nullptr &&
             (graphState->hiddenStates[0].dataType != hiddenStates.dataType ||
@@ -9911,7 +9939,7 @@ namespace fastllm {
                 }
             }
             for (int layer = fullAttentionCacheStartLayer;
-                 layer < this->block_cnt; layer++) {
+                 layer < graphEndLayer; layer++) {
                 if (this->IsLinearAttentionLayer(layer)) {
                     continue;
                 }
@@ -10075,7 +10103,12 @@ namespace fastllm {
                 mlpNorm.FreeSpace();
                 RunMoE(layer, mlpInput, mlpOutput);
 
-                if (layer + 1 == this->block_cnt) {
+                if (exportStageHidden && layer + 1 == graphEndLayer) {
+                    // Stage 0 ends with an HC residual, without the stage-1
+                    // final normalization/mixer and vocabulary head.
+                    HyperCombine(graphState->hiddenStates[1], mlpOutput,
+                                 mlpInjection, graphState->hiddenStates[0]);
+                } else if (layer + 1 == this->block_cnt) {
                     const std::string finalHyperPrefix =
                         languagePrefix + "hyper_connection_mixer.";
                     Data finalHyperNorm;
@@ -10109,7 +10142,7 @@ namespace fastllm {
                 }
             }
 
-            if (nextFullLayer < this->block_cnt) {
+            if (nextFullLayer < graphEndLayer) {
                 ApplyDeviceMap(this->deviceMap,
                                nextFullLayer + 1,
                                this->block_cnt);
@@ -10495,9 +10528,9 @@ namespace fastllm {
 
         auto runWholeGraphBody = [&]() {
             int startLayer = graphStartLayer;
-            while (startLayer < this->block_cnt) {
+            while (startLayer < graphEndLayer) {
                 int nextFullLayer = startLayer + 1;
-                while (nextFullLayer < this->block_cnt &&
+                while (nextFullLayer < graphEndLayer &&
                        this->IsLinearAttentionLayer(nextFullLayer)) {
                     nextFullLayer++;
                 }
@@ -10505,7 +10538,7 @@ namespace fastllm {
                     startLayer, nextFullLayer,
                     startLayer != graphStartLayer ||
                         !startBeforeAttention);
-                if (nextFullLayer >= this->block_cnt) {
+                if (nextFullLayer >= graphEndLayer) {
                     break;
                 }
                 ApplyDeviceMap(
@@ -10535,7 +10568,14 @@ namespace fastllm {
                     AssertInFastLLM(ThreadTpAllTrue(launched),
                         "Qwen4 TP decode CUDA graph replay failed.");
                 }
-                if (launched) return;
+                if (launched) {
+                    if (threadTpRank == 0 && segment.replayCount++ == 0 &&
+                        Qwen4EnvFlagEnabled("FASTLLM_QWEN4_GRAPH_REPORT")) {
+                        std::printf("[Qwen4 GRAPH] stage=%d gpu=%d start=%d end=%d rows=%d replay=1\n",
+                            stageId, device, graphStartLayer, graphEndLayer, graphSequence);
+                    }
+                    return;
+                }
                 std::fprintf(
                     stderr,
                     "[Fastllm] Qwen4 decode CUDA graph replay failed "
@@ -10702,7 +10742,12 @@ namespace fastllm {
             segment.graph = capturedGraph;
             segment.exec = capturedExec;
             segment.captured = true;
+            segment.replayCount = 0;
             segment.captureFailures = 0;
+            if (threadTpRank == 0 && Qwen4EnvFlagEnabled("FASTLLM_QWEN4_GRAPH_REPORT")) {
+                std::printf("[Qwen4 GRAPH] stage=%d gpu=%d start=%d end=%d rows=%d capture=1\n",
+                    stageId, device, graphStartLayer, graphEndLayer, graphSequence);
+            }
             const bool launched = FastllmCudaGraphLaunch(segment.exec);
             if (threadTpRank >= 0) {
                 AssertInFastLLM(ThreadTpAllTrue(launched),
@@ -10807,7 +10852,7 @@ namespace fastllm {
         if (wholeGraphReady) {
             if (mtpTargetGraph) {
                 for (int layer = fullAttentionCacheStartLayer;
-                     layer < this->block_cnt; layer++) {
+                     layer < graphEndLayer; layer++) {
                     if (!this->IsLinearAttentionLayer(layer)) {
                         verificationCapture->qsaRawKeys[layer].Resize(
                             {graphSequence, this->indexerHeadDim});
@@ -10815,7 +10860,7 @@ namespace fastllm {
                 }
             }
             if (hybridDenseGraph) {
-                for (int layer = graphStartLayer; layer < this->block_cnt; ++layer) {
+                for (int layer = graphStartLayer; layer < graphEndLayer; ++layer) {
                     const bool linearAttention = this->IsLinearAttentionLayer(layer);
                     if (wholeDenseGraph && !linearAttention) {
                         runHybridDenseBody(layer);
@@ -10838,7 +10883,7 @@ namespace fastllm {
                 runCapturedSegment(this->block_cnt, runHybridFinalBody);
             } else {
                 runSegment(
-                    graphStartLayer, this->block_cnt, true,
+                    graphStartLayer, graphEndLayer, true,
                     wholeDenseGraph ? this->indexerCompressRatio + wholeGraphSparseWidth :
                     mtpTargetGraph ? this->indexerCompressRatio
                                    : wholeGraphRemainder);
@@ -10857,7 +10902,7 @@ namespace fastllm {
                  this->indexerCompressRatio) *
                 this->indexerCompressRatio;
             for (int layer = fullAttentionCacheStartLayer;
-                 layer < this->block_cnt; layer++) {
+                 layer < graphEndLayer; layer++) {
                 if (this->IsLinearAttentionLayer(layer) ||
                     (hybridDenseGraph && wholeDenseGraph)) {
                     continue;
@@ -10933,14 +10978,14 @@ namespace fastllm {
             }
         } else {
             int startLayer = graphStartLayer;
-            while (startLayer < this->block_cnt) {
+            while (startLayer < graphEndLayer) {
                 int nextFullLayer = startLayer + 1;
-                while (nextFullLayer < this->block_cnt &&
+                while (nextFullLayer < graphEndLayer &&
                        this->IsLinearAttentionLayer(nextFullLayer)) {
                     nextFullLayer++;
                 }
                 runSegment(startLayer, nextFullLayer, false, 0);
-                if (nextFullLayer >= this->block_cnt) {
+                if (nextFullLayer >= graphEndLayer) {
                     break;
                 }
                 ApplyDeviceMap(this->deviceMap,
@@ -10958,6 +11003,36 @@ namespace fastllm {
             }
         }
 
+        if (exportStageHidden) {
+            // Capture can allocate stable verifier output buffers from the
+            // graph pool. Publish the post-capture identities, so the next
+            // call compares against the addresses actually bound to the graph.
+            std::vector<void *> stablePointers;
+            for (int layer = mutableLayerStart; layer < graphEndLayer; ++layer) {
+                if (!IsLinearAttentionLayer(layer)) continue;
+                stablePointers.push_back(pastKeyValues[layer].first.cudaData);
+                stablePointers.push_back(pastKeyValues[layer].second.cudaData);
+                if (verificationCapture != nullptr) {
+                    auto append = [&](const std::vector<Data> &rows) {
+                        stablePointers.push_back(layer < (int)rows.size()
+                            ? rows[layer].cudaData : nullptr);
+                    };
+                    append(verificationCapture->linearConvInputs);
+                    append(verificationCapture->linearAlphas);
+                    append(verificationCapture->linearBetas);
+                    if (verificationCapture->runtimeCheckpoint != nullptr) {
+                        append(verificationCapture->runtimeCheckpoint->linearSecond);
+                    }
+                }
+            }
+            graphState->linearCachePointers = std::move(stablePointers);
+            if (threadTpRank == 0) {
+                AssertInFastLLM(pipelineOutputHidden != nullptr,
+                    "Qwen4 PP2 stage graph has no hidden export destination.");
+                pipelineOutputHidden->CopyFrom(graphState->hiddenStates[0]);
+            }
+            return true;
+        }
         if (graphState->logits.dataDevice != DataDevice::CUDA ||
             graphState->logits.cudaData == nullptr ||
             graphState->logits.dims.empty()) {
@@ -12890,7 +12965,9 @@ namespace fastllm {
                     throw std::runtime_error(
                         "Qwen4 PP2 stage 0 leader has no hidden handoff destination.");
                 }
-                pipelineOutputHidden->CopyFrom(*hiddenStates);
+                if (!usedDecodeCudaGraph) {
+                    pipelineOutputHidden->CopyFrom(*hiddenStates);
+                }
             }
             return {};
         }
