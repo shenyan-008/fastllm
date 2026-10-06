@@ -69,8 +69,18 @@ namespace fastllm {
 
     static void Qwen35StopSpillWorker(Qwen3_5Model *model);
     static void Qwen35EnsureSpillState(Qwen3_5Model *model);
+    static void Qwen35StopSpillPrefetch(const std::shared_ptr<Qwen35SpillState> &state);
     static bool Qwen35L2HostKVEnabled();
     static uint64_t Qwen35L2HostKVPoolLimitBytes();
+    // Reuse the storage commit acknowledgement to protect host demotion.
+    struct Qwen35PrefixWriteStatus {
+        std::atomic<int> state{0}; // 0 pending, 1 durable, -1 failed
+    };
+    static std::vector<std::shared_ptr<Qwen35PrefixWriteStatus>> Qwen35ProtectSpillPrefix(Qwen3_5Model *model,
+        const std::vector<int> &tokens, const std::vector<std::string> &keys,
+        int length);
+    static void Qwen35FinishSpillWrite(const std::shared_ptr<Qwen35SpillState> &spill,
+        const std::vector<std::shared_ptr<Qwen35PrefixWriteStatus>> &statuses, bool durable);
     static bool Qwen35StoreHostKV(Qwen3_5Model *model, ResponseContext *context, int length,
                                   int layer, int side, int rank, const std::vector<uint8_t> &bytes,
                                   DataType type, int pageLen, int heads, int dim);

@@ -61,6 +61,10 @@ public:
         // keepEquivalent retains an existing encoding of the same fully
         // classified target-prefix semantics; arbitrary conflicts still fail.
         bool Commit(const std::string &key, const Json &state, bool keepEquivalent = false);
+        // Completion is delivered by the existing commit pipeline after the
+        // COMMIT is durable (or fails), never at asynchronous admission.
+        bool CommitTracked(const std::string &key, const Json &state,
+                           bool keepEquivalent, std::function<void(bool)> completion);
         uint64_t WrittenBytes() const;
     };
     class ReadSession {
@@ -356,6 +360,11 @@ public:
                       bool keepEquivalent,
                       std::vector<std::pair<std::string, std::string>> &&staged,
                       std::string &error);
+    bool SubmitStaged(const std::string &key, const std::string &identity,
+                      const std::string &defaultFamily, DiskPrefixCache::Json state,
+                      bool keepEquivalent,
+                      std::vector<std::pair<std::string, std::string>> &&staged,
+                      std::string &error, std::function<void(bool)> completion);
     // 诊断用（只读）：某个对象摘要是否已在对象表里。用于区分
     // "对象从未落盘" 与 "对象在库里、只是本次 Load 的清单没带它"。
     bool HasObject(const std::string &hash) const;

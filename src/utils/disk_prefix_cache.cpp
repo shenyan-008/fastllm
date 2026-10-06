@@ -1773,6 +1773,10 @@ void DiskPrefixCache::WriteSession::State::Flush() {
     } catch (...) { owner->healthy=false; throw; }
 }
 bool DiskPrefixCache::WriteSession::Commit(const std::string &key,const Json &value,bool keepEquivalent) {
+    return CommitTracked(key, value, keepEquivalent, {});
+}
+bool DiskPrefixCache::WriteSession::CommitTracked(const std::string &key,const Json &value,
+        bool keepEquivalent,std::function<void(bool)> completion) {
     Check(state && IsDigest(key) && value.is_object(),"invalid_checkpoint_commit");
     auto owner=state->owner;
     const std::string kind=value["kind"].is_null()?"prefix":value["kind"].string_value();
@@ -1801,7 +1805,7 @@ bool DiskPrefixCache::WriteSession::Commit(const std::string &key,const Json &va
         staged.swap(state->v4Chunks);
         std::string v4Error;
         if (!owner->v4->SubmitStaged(key,owner->identity,owner->family,value,keepEquivalent,
-                                     std::move(staged),v4Error)) {
+                                     std::move(staged),v4Error,std::move(completion))) {
             Check(false,v4Error.empty()?"v4_commit_submit_failed":v4Error.c_str());
         }
         return true;
@@ -1817,7 +1821,9 @@ bool DiskPrefixCache::WriteSession::Commit(const std::string &key,const Json &va
         query.Text(1,owner->identity); query.Text(2,key);
         if (query.Row()) {
             const auto existing=owner->LoadRecord(db,owner->identity,key);
-            Check(existing==value || (keepEquivalent && EquivalentPrefix(existing,value)),"checkpoint_key_conflict"); return false;
+            Check(existing==value || (keepEquivalent && EquivalentPrefix(existing,value)),"checkpoint_key_conflict");
+            if (completion) completion(true);
+            return false;
         }
     }
     const auto text=MetadataText(value);
@@ -1833,7 +1839,9 @@ bool DiskPrefixCache::WriteSession::Commit(const std::string &key,const Json &va
     exists.Text(1,owner->identity); exists.Text(2,key);
     if (exists.Row()) {
         const auto existing=owner->LoadRecord(db,owner->identity,key);
-        Check(existing==value || (keepEquivalent && EquivalentPrefix(existing,value)),"checkpoint_key_conflict"); return false;
+        Check(existing==value || (keepEquivalent && EquivalentPrefix(existing,value)),"checkpoint_key_conflict");
+        if (completion) completion(true);
+        return false;
     }
     const Json event=Json::object{{"identity",owner->identity},{"key",key},{"family",family},{"kind",kind},
         {"length",value["length"].int_value()},{"dtype",FieldString(value,"kv_dtype")},
@@ -1846,6 +1854,7 @@ bool DiskPrefixCache::WriteSession::Commit(const std::string &key,const Json &va
     const uint64_t after=owner->PhysicalBytes();
     Check(after<=before || after-before<=required-controlBudget,"cache_commit_budget_exceeded");
     owner->Consume(db,state->id,state->remaining,required);
+    if (completion) completion(true);
     return published;
 }
 uint64_t DiskPrefixCache::WriteSession::WrittenBytes() const { return state?state->written:0; }
@@ -2632,6 +2641,13 @@ struct DiskPrefixV4Store::Impl {
         // S2（2026-10-03 用户批准）：本笔检查点因"引用不可达"被**扣下未发布**（不是落盘成功）。
         // 用途：让"已落盘"与"被扣下"可区分——不得再打出 `v4-durable`、seq 也不得被当有效值消费。
         bool withheld = false;
+        std::function<void(bool)> completion;
+        // Called under result.mutex. The acknowledgement uses exactly the
+        // existing terminal result; admitting/preparing is never durable.
+        void Acknowledge(bool durable) {
+            auto callback = std::move(completion);
+            if (callback) callback(durable);
+        }
     };
     DiskPrefixV4Store *owner = nullptr;   // 回指外壳：备菜线程要调用 store 的私有落盘实现
     std::mutex commitPipeline;                 // 串行化"受理/收尾"这一对操作
@@ -3139,6 +3155,7 @@ struct DiskPrefixV4Store::Impl {
                 job->objects.clear();
                 ++reusedCheckpoints;
                 job->result->ok = true;
+                job->result->Acknowledge(true);
                 job->result->finished = true;
                 job->result->done.notify_all();
                 ok = true;
@@ -3177,6 +3194,7 @@ struct DiskPrefixV4Store::Impl {
                 ++failedCheckpoints;
                 job->result->ok = false;
                 job->result->error = error.empty() ? "v4_prep_failed" : error;
+                job->result->Acknowledge(false);
                 job->result->finished = true;
                 job->result->done.notify_all();
             }
@@ -3423,6 +3441,7 @@ struct DiskPrefixV4Store::Impl {
                     ++failedCheckpoints;
                     result->finished = true;
                     result->ok = false;
+                    result->Acknowledge(false);
                     // S3：不再一律报 v4_cancelled_oldest（1d 后已无取消）；未备菜的作业用专用错误串，
                     // 由流水线两处按"良性"处理，避免把失败传染给无关请求。
                     result->error = preserveFlushFailed ? "v4_preserve_flush_failed"
@@ -3525,6 +3544,7 @@ struct DiskPrefixV4Store::Impl {
             result->ok = ok;
             result->error = localError;
             result->sequence = sequence;
+            result->Acknowledge(ok);
             result->finished = true;
             result->done.notify_all();
         }, error);
@@ -5741,6 +5761,14 @@ bool DiskPrefixV4Store::SubmitStaged(const std::string &key, const std::string &
                                      bool keepEquivalent,
                                      std::vector<std::pair<std::string,std::string>> &&staged,
                                      std::string &error) {
+    return SubmitStaged(key, identity, defaultFamily, std::move(state), keepEquivalent,
+                        std::move(staged), error, {});
+}
+bool DiskPrefixV4Store::SubmitStaged(const std::string &key, const std::string &identity,
+                                     const std::string &defaultFamily, DiskPrefixCache::Json state,
+                                     bool keepEquivalent,
+                                     std::vector<std::pair<std::string,std::string>> &&staged,
+                                     std::string &error, std::function<void(bool)> completion) {
     error.clear();
     // §⑥ 请求线程只做移交：状态 Json 与暂存分块入 FIFO 后立即返回"已受理"。
     std::lock_guard<std::mutex> pipeline(impl->commitPipeline);
@@ -5753,6 +5781,7 @@ bool DiskPrefixV4Store::SubmitStaged(const std::string &key, const std::string &
     job->state = std::move(state);
     job->staged = std::move(staged);
     job->result = std::make_shared<Impl::CommitResult>();
+    job->result->completion = std::move(completion);
     return impl->EnqueuePipeline(job, error);
 }
 

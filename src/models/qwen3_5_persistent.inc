@@ -139,46 +139,8 @@ class Qwen35PersistentCache {
         }();
         return value;
     }
-    // B4-correct（2026-10-02 用户批准，默认优先业界成熟做法）：pin 准入在"暂时不够"时**有界等待**
-    // （等 D2H 拷贝完成归还钉住），而不是当场丢检查点。
-    // 出处更正（2026-10-04）：旧注释把该做法记作"SGLang defer 语义"，但本次全网核查**未能取得
-    // SGLang 任何原文**（docs.sglang.io / sglang.org / mintlify.wiki 三域 fetch 全失败），该出处已
-    // 撤回（见 EXPERIENCE.md 撤回条）。现有可核实的同构出处是 **TensorRT-LLM**（#16252："per-slot
-    // serialization + bounded-queue backpressure: a retained spill is never dropped … but still waits
-    // here for room"）与 **vLLM**（store deferral：#41945 把 prepare_store 从 wait_for_save 移到
-    // get_finished，"defer store jobs to the next step"）。
-    // 关键教训（r12 挂起根因）：Capture 从 .inc:1360-1361 起**全程持有非递归 mutex**，
-    // 因此在锁内二次加锁/等待必然自死锁 ⇒ 正确做法是"等待前 unlock、等待后 lock 重查"。
-    // FASTLLM_PREFIX_CACHE_PIN_DEFER_MS：默认 2000ms；0 = 关闭（回到旧的立即丢弃行为）。
-    static uint64_t PinDeferMs() {
-        static const uint64_t value = [] {
-            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_PIN_DEFER_MS");
-            const long long parsed = text != nullptr ? std::atoll(text) : -1;
-            if (parsed < 0) return uint64_t(2000);
-            return uint64_t(parsed);
-        }();
-        return value;
-    }
-    // A-0（2026-10-04，本次改动；业界对齐）：**请求线程绝不等待落盘**。
-    // 病灶（实测）：Capture 在 .inc:1734-1749 为 pin 预算最多睡 PinDeferMs()=2000ms（1ms 轮询），
-    // 而 Capture 由 src/models/qwen3_5.cpp:10419 在**请求线程**上调用 ⇒ 短请求命中缓存反而变慢
-    // （四点拟合固定开销 ≈1.3–1.8s、斜率 −1.75e-4 s/token、盈亏平衡 ≈10,500 命中 token）。
-    // 业界口径（一手原文）：
-    //   · vLLM 官方博客："the latency of KV offloading … is **not user-facing** … the user's request
-    //     can be completed **without having to wait for this transfer to complete**. This means that
-    //     using the offloading connector has **minimal effect on TTFT for cache misses**."
-    //   · vLLM store deferral（PR #41945）：store 作业推迟到下一步排队，请求不等它。
-    //   · TensorRT-LLM #16252：等待发生在**写线程**（"still waits here for room"），不是请求线程。
-    // ⇒ 本开关默认 **0 = 请求线程不等待**：预算暂时不够时把作业**原样入队并标记 deferredPin**，
-    //    由写 worker 的 waitWindowPinBudget() 做有界等待；等不到才在**后台**丢弃（可见可审计）。
-    //    设 1 可回到旧的"请求线程有界等待"行为（仅供 A/B 对照，不建议）。
-    static bool PinDeferOnRequestPath() {
-        static const bool value = [] {
-            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_PIN_DEFER_REQUEST_PATH");
-            return text != nullptr && text[0] != '\0' && text[0] != '0';
-        }();
-        return value;
-    }
+    // Request paths never wait for writer/pin budget. The existing worker
+    // reserves bounded copy windows and resumes when another window completes.
     // 【最快可用·核心】读/写共用的「上下文长度门槛」（2026-10-04 用户明令"以最快可用为目标"）。
     // 依据（本轮实测，两种口径交叉验证）：命中量 < ~1.1–1.6 万 token 时，省下的重算时间 **小于**
     // 恢复的固定开销 ⇒ 短/中文本开缓存反而更慢（实测 H−M：4K **+0.68~1.12s**、6K **+0.42~0.74s**、
@@ -303,6 +265,7 @@ class Qwen35PersistentCache {
         // P3 模型 adapter：该检查点在协调器里的票据（准入成功才有意义）。
         fastllm::prefix_write::TicketId ticket;
         bool admitted = false;
+        std::vector<std::shared_ptr<Qwen35PrefixWriteStatus>> writeStatuses;
         std::shared_ptr<ExportState> state;
         std::vector<std::shared_ptr<Pages>> pages;
         std::shared_ptr<Qwen35LinearPrefixSnapshot> snapshot;
@@ -313,8 +276,7 @@ class Qwen35PersistentCache {
         int length = 0;
         // S4：本笔导出的窗口页数（一次 Pick 的页数上界）。0 = 未窗口化（整段一次）。
         int windowPages = 0;
-        // A-0（2026-10-04）：本笔在 Capture 时 pin 预算**暂时**不够、但决定"不丢、交给 worker 等"
-        // ⇒ 写 worker 必须对**第 0 窗也**执行有界等待（capture 已为第 0 窗记账，见 .inc 记账点）。
+        // Capture retains sources; all window budget is reserved in Work.
         bool deferredPin = false;
         size_t stateBytes = 0;
         std::shared_ptr<std::vector<float>> image;
@@ -348,8 +310,11 @@ class Qwen35PersistentCache {
     std::atomic<uint64_t> retrieveGated{0};
     // R1（2026-10-02）写路径并发化：**每个 worker 一条 FIFO**。同一 ExportState（同一请求）
     // 的检查点按地址亲和固定到同一条 lane ⇒ 同请求串行（writer/kv 累积与提交顺序不变），
-    // 不同请求分布到不同 lane 并行。队列上限仍是全局 16（queuedJobs），语义不变。
+    // 不同请求分布到不同 lane 并行；copy windows retain the existing byte ledger.
     std::vector<std::deque<Job>> laneQueues;
+    std::set<std::string> pendingCheckpointKeys;
+    // Failed real I/O remains visible and keeps its snapshot/page/writer owners.
+    std::vector<Job> failedJobs;
     std::vector<std::thread> workers;
     int writeWorkerCount = 1;
     size_t queuedJobs = 0;          // 原 queue.size()：全局排队作业数（mutex 保护）
@@ -1429,6 +1394,9 @@ public:
         std::lock_guard<std::mutex> lock(mutex); exports.erase(ctx);
     }
     void Stop() {
+        // Wake any host-only prefetch waiting for protected RAM capacity before
+        // joining it. Already accepted writer jobs still drain normally.
+        Qwen35StopSpillPrefetch(model->pagedSpillState);
         { std::lock_guard<std::mutex> lock(prefetchMutex); prefetchStopping = true; }
         prefetchChanged.notify_all();
         if (prefetchWorker.joinable()) prefetchWorker.join();
@@ -1689,7 +1657,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
       // 仍可能被跳过；彻底修法需要给请求绑定显式身份，另行安排。
       // R4 彻底版（2026-10-02）：请求身份变了（prompt 长度不同）就重建状态；
       // 保留 issued > length 的启发式作为兜底（同长度但内容不同的极端情形）。
-      if (!slot || slot->requestTokens != ctx->inputTokens || slot->issued > length) slot = makeSlot();
+      if (!slot || slot->requestTokens != ctx->inputTokens || slot->issued > length || slot->failed) slot = makeSlot();
       state = slot; }
     if (state->failed) { traceStage("failed_state"); return; }
     traceStage("slot_ready");
@@ -1700,10 +1668,9 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         return;
     }
     traceStage("range_ready");
-    bool checkpoint = length % CheckpointInterval() == 0 || ctx->inputTokens - length < chunk ||
-        length == ctx->intParams["ssd_branch_boundary"] || length == ctx->intParams["ssd_force_checkpoint"];
-    for (auto &span : ctx->multimodalPrefixSpans)
-        if (length >= span.end && length - span.end < chunk) checkpoint = true;
+    // Every valid prefill snapshot is a recoverable checkpoint. Keep the
+    // existing page/chunk geometry; never discard a completed prefill state.
+    const bool checkpoint = true;
     Job job; job.state = state; job.length = length;
     if (state->issued == 0 && ctx->cacheLen > 0) {
         job.adoptLength = std::min(ctx->cacheLen,length);
@@ -1759,115 +1726,16 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                 return;
             }
         }
-        // §7.1：准入只做"身份 + 预算预约"，不等待 I/O。协调器负责预算与槽位，
-        // 队列上限仍是本类的硬上限。注意：这里用"key+长度"作为协调器键，是为了
-        // 暂不激活 §8 的同 key 去重（去重接线是独立计划项，不能顺带改语义）。
-        fastllm::prefix_write::Admission admission = fastllm::prefix_write::Admission::Accepted;
-        fastllm::prefix_write::TicketId admittedTicket;
-        // R3 修复（2026-10-02，见 evidence/machine-accept-20261001/FIX-PLAN-long-context.md）：
-        // 准入票必须在"本笔没有真正入队"时归还。旧实现在 gpu_pin_budget 不足处直接 return（下面
-        // 的 pinned 判定），以及本函数的 catch 分支，都**没有归还票** ⇒ 每笔被 gpu_pin 拒绝的检查点
-        // 泄漏 1 个 slot + 一份 stateBytes 额度；kPinnedSlots=4 被占满后，此后每次 TryAdmit 恒返
-        // CapacityUnavailable ⇒ 整个会话再也写不进任何检查点，只能重启服务。
-        // 真机铁证：random-seg-r3 关闭时 host_credits=485408768 = 4 × 121352192（正是那 4 笔泄漏）。
-        // 守卫语义：只要走到函数出口而本笔没被 lane 队列接管，就 Complete(Cancelled) 归还票。
-        struct TicketGuard {
-            fastllm::prefix_write::Coordinator *coordinator = nullptr;
-            Job *job = nullptr;
-            std::atomic<uint64_t> *terminal = nullptr;   // A2：归还票时同步累计 terminal
-            bool handedOff = false;
-            ~TicketGuard() {
-                if (!handedOff && job != nullptr && job->admitted && coordinator != nullptr) {
-                    coordinator->Complete(job->ticket, fastllm::prefix_write::Terminal::Cancelled);
-                    job->admitted = false;
-                    if (terminal != nullptr) ++(*terminal);
-                }
-            }
-        } ticketGuard{coordinator.get(), &job, &terminalCheckpoints};
-        if (checkpoint && coordinator && !admissionClosed.load()) {
-            const fastllm::prefix_write::TicketId ticket{++captureTicketId, (uint64_t)length};
-            admission = coordinator->TryAdmit(ticket, job.key + ":" + std::to_string(length),
-                                              std::max<size_t>(job.stateBytes, 1), admittedTicket);
-            if (admission == fastllm::prefix_write::Admission::Accepted) {
-                job.ticket = admittedTicket; job.admitted = true;
-                ++admittedCheckpoints;   // A2：本检查点拿到了协调器票
-            }
-        }
-        if (admission == fastllm::prefix_write::Admission::Joined ||
-            admission == fastllm::prefix_write::Admission::AlreadyDurable) {
-            // The existing coordinator owns this exact identity/length. An
-            // equivalent repeat neither needs another GPU lease nor loses a
-            // checkpoint. Any owner failure remains visible in the writer's
-            // final drain result; do not wait for it on the request path.
+        if (stopping || admissionClosed.load()) return; // Explicit service teardown.
+        if (pendingCheckpointKeys.count(job.key)) {
             ++coalescedCheckpoints;
-            std::printf("[Prefix SSD] write_coalesced: tokens=%d reason=%s.\n",length,
-                admission == fastllm::prefix_write::Admission::Joined ? "in_flight" : "durable");
-            return;
+            return; // The exact prefix already has an immutable background owner.
         }
-        const bool closed = admissionClosed.load();
-        // P3 修复 B（2026-10-01·如实记账）：store 备菜 FIFO 里“已受理未持久化”的字节也要
-        // 计入主机预算（此前完全未入账 → 账外内存）。**只记账、不阻塞、不改额度释放时机**。
-        const uint64_t storeInflight = store ? store->InFlightBytes() : 0;
-        bool hostBudgetExceeded =
-            (uint64_t)job.stateBytes + (uint64_t)queuedStateBytes + storeInflight > (uint64_t)HostLimit();
-        // §保最新、丢最旧（2026-10-01 用户裁定 + 真机复跑定位）：
-        // 预算不足时**先取消 store 里最老的可取消作业**（已受理、未过不可逆点），
-        // 腾出字节后**重跑一次准入**；只有重试仍拿不到票时才丢最新。
-        // 真机教训（决定性复跑 5/20/112 全 no_victim）：此前把取消写在"准入已 Accepted"之后，
-        // 而预算一满 TryAdmit 先返回 CapacityUnavailable ⇒ 取消块**根本没执行**，
-        // reason 却打印 no_victim，看起来像"找过牺牲者但没找到"。
-        bool cancelledOldest = false;
-        uint64_t cancelledOldestBytes = 0;
-        const bool budgetPressure =
-            hostBudgetExceeded ||
-            admission == fastllm::prefix_write::Admission::CapacityUnavailable;
-        if (budgetPressure && !closed && !stopping && queuedJobs < 16 && store) {
-            std::string cancelError;
-            cancelledOldest = store->CancelOldestPending(&cancelledOldestBytes, cancelError);
-            if (cancelledOldest) {
-                hostBudgetExceeded = (uint64_t)job.stateBytes + (uint64_t)queuedStateBytes +
-                                         (uint64_t)store->InFlightBytes() >
-                                     (uint64_t)HostLimit();
-                // 腾出了额度 ⇒ **重试准入**（用新票；成功后本笔就能被受理）
-                if (!hostBudgetExceeded && checkpoint && coordinator && !admissionClosed.load() &&
-                    admission != fastllm::prefix_write::Admission::Accepted) {
-                    const fastllm::prefix_write::TicketId retryTicket{++captureTicketId, (uint64_t)length};
-                    admission = coordinator->TryAdmit(retryTicket, job.key + ":" + std::to_string(length),
-                                                      std::max<size_t>(job.stateBytes, 1), admittedTicket);
-                    if (admission == fastllm::prefix_write::Admission::Accepted) {
-                        job.ticket = admittedTicket; job.admitted = true;
-                        ++admittedCheckpoints;   // A2：取消牺牲者后重试准入成功
-                    }
-                }
-            }
-        }
-        // R6 修复（2026-10-02）：把"准入层没有容量"（票根本没发出来，例如 kPinnedSlots 被占满）
-        // 与"主机预算确实超了所以没有可牺牲者"分开报。真机 r3 的 31 次 host_budget_no_victim
-        // 实际全是前者（4 张票被 gpu_pin 路径泄漏占满），旧文案会误导排查方向。
-        const bool admissionNoCapacity =
-            admission == fastllm::prefix_write::Admission::CapacityUnavailable;
-        const char *budgetReason =
-            (hostBudgetExceeded || admissionNoCapacity)
-                ? (cancelledOldest ? "cancelled_then_still_full"
-                                   : (hostBudgetExceeded ? "host_budget_no_victim"
-                                                         : "admission_capacity_unavailable"))
-                : nullptr;
-        if (closed || stopping || queuedJobs >= 16 || hostBudgetExceeded ||
-            admission != fastllm::prefix_write::Admission::Accepted) {
-            // 被拒的票由函数出口的 ticketGuard 统一归还（R3 修复），此处不再单独释放，避免重复归还。
-            ++skipped;
-            if (checkpoint) ++degraded;   // A2：被准入/预算/队列拒掉的检查点
-            const char *reason = closed ? "admission_closed" : stopping ? "stopping" : queuedJobs >= 16 ? "queue_limit" :
-                budgetReason != nullptr ? budgetReason :
-                admission == fastllm::prefix_write::Admission::Joined ? "dedup_joined" :
-                admission == fastllm::prefix_write::Admission::AlreadyDurable ? "already_durable" :
-                admission == fastllm::prefix_write::Admission::Stopping ? "stopping" :
-                admission == fastllm::prefix_write::Admission::Conflict ? "key_conflict" : "host_budget";
-            std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=%s queued_jobs=%zu queue_limit=16 checkpoint_jobs=%d checkpoint_limit=%d state_bytes=%zu queued_state_bytes=%zu store_inflight_bytes=%llu host_limit=%zu.\n",
-                         length,reason,queuedJobs,checkpointJobs,CheckpointJobsLimit(),job.stateBytes,queuedStateBytes,(unsigned long long)storeInflight,HostLimit());
-            return;
-        }
-        traceStage("admission_ok");
+        job.ticket = {++captureTicketId, (uint64_t)length};
+        job.deferredPin = true;
+        // Coordinator byte admission belongs to Work. GPU source references
+        // and the shared immutable snapshot survive until that admission succeeds.
+        traceStage("admission_deferred");
         // S4 方案 C（有界/窗口化导出 + 请求生命期 keepalive，2026-10-04）：先收集全部
         // (layer,side,rank) 的完整页区间，再按"每窗口 ≤ min(pin 预算/2, BufferBytes,
         // 256 token 整数倍)"切窗口。Capture 对**整段** Pick（keepalive，见下方），
@@ -1945,70 +1813,8 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         traceStage("split_done");
         for (auto &entry : rankBytesPerPage)
             need[entry.first] = (size_t)windowPages * entry.second;   // 单窗口字节（每 rank）
-        // 准入：可行性 + 单窗口预算（保留原 gpu_pin_budget 口径）。
-        for (auto &entry : need) {
-            const size_t budget = gpuBudget.count(entry.first) ? gpuBudget[entry.first] : 0;
-            if (budget > 0 && entry.second > budget) {
-                // 连一个窗口（最少 1 页）都放不下：无法窗口化，保持旧口径当场跳过。
-                ++skipped;
-                if (checkpoint) ++degraded;
-                std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=gpu_pin_budget device=%d required_bytes=%zu pinned_bytes=%zu gpu_limit=%zu (window_pages=%d defer_waits=%llu timeouts=%llu ms_total=%llu).\n",
-                             length,entry.first,entry.second,pinnedGpuBytes[entry.first],budget,windowPages,
-                             (unsigned long long)pinDeferWaits.load(std::memory_order_relaxed),
-                             (unsigned long long)pinDeferTimeouts.load(std::memory_order_relaxed),
-                             (unsigned long long)pinDeferMsTotal.load(std::memory_order_relaxed));
-                return;
-            }
-            if (budget > 0 && entry.second + pinnedGpuBytes[entry.first] > budget) {
-                // 暂时不够（典型:在途 D2H 拷贝尚未放钉）。真机 r11 铁证：首拒是 required=3MB 但
-                // pinned=192MiB 的瞬时压力；旧实现直接丢弃且 issued 不前移 ⇒ 后续范围涨到整段
-                // 上下文 ⇒ 47 次连丢。
-                // A-0（2026-10-04）：**默认请求线程不再等待**（PinDeferOnRequestPath()==false）——
-                // 等预算是写 worker 的活（waitWindowPinBudget），请求线程只做"原样入队 + 标记
-                // deferredPin"。设 PIN_DEFER_REQUEST_PATH=1 才回到旧的"请求线程有界等待"行为。
-                // 关键：等待期间**必须释放 lock**（Capture 全程持锁，锁内等待会自死锁 = r12 挂起根因）。
-                const uint64_t deferMs = PinDeferOnRequestPath() ? PinDeferMs() : 0;
-                if (deferMs > 0) {
-                    ++pinDeferWaits;
-                    const auto started = std::chrono::steady_clock::now();
-                    while (entry.second + pinnedGpuBytes[entry.first] > budget) {
-                        const uint64_t elapsed = uint64_t(std::chrono::duration_cast<
-                            std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
-                        if (elapsed >= deferMs) break;
-                        lock.unlock();                                  // 让 worker 能进入放钉路径
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                        lock.lock();
-                    }
-                    pinDeferMsTotal.fetch_add(uint64_t(std::chrono::duration_cast<
-                        std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count()),
-                        std::memory_order_relaxed);
-                }
-            }
-            if (budget > 0 && entry.second + pinnedGpuBytes[entry.first] > budget) {
-                // A-0：请求线程不等待时，**不在这里丢**——标记 deferredPin 让写 worker 去做有界等待。
-                // 只有"连一个窗口都放不下"（上面 entry.second > budget 的 oversize 分支）才是硬不可行、
-                // 才在请求线程直接丢（业界一致：oversize 不排队）。
-                if (!PinDeferOnRequestPath() && checkpoint) {
-                    if (!job.deferredPin) {
-                        job.deferredPin = true;
-                        ++pinDeferredJobs;
-                        std::fprintf(stderr,"[Prefix SSD] pin_deferred: tokens=%d device=%d required_bytes=%zu pinned_bytes=%zu gpu_limit=%zu window_pages=%d deferred=%llu (等待交给写 worker，请求线程不阻塞).\n",
-                                     length,entry.first,entry.second,pinnedGpuBytes[entry.first],budget,windowPages,
-                                     (unsigned long long)pinDeferredJobs.load(std::memory_order_relaxed));
-                    }
-                    continue;   // 继续检查其它 rank；本笔照常入队
-                }
-                if (PinDeferMs() > 0) ++pinDeferTimeouts;
-                ++skipped;
-                if (checkpoint) ++degraded;   // A2：gpu_pin 预算拒绝的检查点
-                std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=gpu_pin_budget device=%d required_bytes=%zu pinned_bytes=%zu gpu_limit=%zu (window_pages=%d defer_waits=%llu timeouts=%llu ms_total=%llu).\n",
-                             length,entry.first,entry.second,pinnedGpuBytes[entry.first],budget,windowPages,
-                             (unsigned long long)pinDeferWaits.load(std::memory_order_relaxed),
-                             (unsigned long long)pinDeferTimeouts.load(std::memory_order_relaxed),
-                             (unsigned long long)pinDeferMsTotal.load(std::memory_order_relaxed));
-                return;
-            }
-        }
+        // No budget wait or rejection on the request. Work reserves the same
+        // window ledger atomically and owns the source while capacity is busy.
         traceStage("budget_ok");
         // 方案 C（2026-10-04，请求生命期 keepalive）：对**整段** [issued,length) 的页 Pick
         // 一次——我们自己持一份引用，等于把"请求提前结束、页被复用"的窗口补齐；这正是
@@ -2054,7 +1860,9 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         printf("[PrefixCache] enqueue: tokens=%d checkpoint=%s issued=%d queued=%zu lane=%zu snap_mb=%.2f.\n",
                length, checkpoint ? "yes" : "no", state->issued, queuedJobs + 1, laneIndex,
                job.stateBytes / 1048576.0); fflush(stdout);
-        ticketGuard.handedOff = true;   // 本笔已交给 lane 队列，票的生命周期转交 worker（Work 完成）
+        job.writeStatuses = Qwen35ProtectSpillPrefix(model, snapshot->tokens,
+            snapshot->mediaPageKeys, length);
+        pendingCheckpointKeys.insert(job.key);
         ++queuedJobs;
         laneQueues[laneIndex].push_back(std::move(job));
         changed.notify_all();
@@ -2184,7 +1992,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
         writes += writer.WrittenBytes(); return;
     }
     auto &state = *job.state;
-    if (state.failed) return;
+    Check(!state.failed, "ssd_previous_checkpoint_failed_retained");
     // [export-profile] 写盘 5 段计时：定位单线程 worker 的 CPU 热点
     double exD2h=0, exStore=0, exLinear=0, exSpec=0, exCommit=0;
     // A2：本检查点在 D2 取回上"没取到、要再等一轮"的墙钟（capture_background_wait_ms 的 D2 部分）。
@@ -2241,31 +2049,20 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
     const uint64_t d2RequestId = ++lane.d2Requests;
     uint64_t d2Submitted = 0;
     uint64_t d2Taken = 0;
-    // 窗口记账前的有界等待：整段保护已在 Capture 完成，这里等的是"拷贝并发预算"。
-    // 等待期间不持 mutex（Capture/其它 lane 才能进入放钉路径），超时即抛错 ⇒ 整笔作废。
-    auto waitWindowPinBudget = [&](int rank, size_t windowNeed) {
-        const uint64_t deferMs = PinDeferMs();
-        const auto started = std::chrono::steady_clock::now();
-        bool deferred = false;
-        for (;;) {
-            size_t budget = 0, pinned = 0;
-            { std::lock_guard<std::mutex> lock(mutex);
-              auto budgetFound = gpuBudget.find(rank);
-              if (budgetFound != gpuBudget.end()) budget = budgetFound->second;
-              auto pinnedFound = pinnedGpuBytes.find(rank);
-              if (pinnedFound != pinnedGpuBytes.end()) pinned = pinnedFound->second; }
-            if (budget == 0 || pinned + windowNeed <= budget) return;
-            if (deferMs == 0) break;
-            const uint64_t elapsed = uint64_t(std::chrono::duration_cast<
-                std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
-            if (elapsed >= deferMs) break;
-            if (!deferred) { deferred = true; ++pinDeferWaits; }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    auto reserveWindowPinBudget = [&](const std::map<int,size_t> &need) {
+        std::unique_lock<std::mutex> lock(mutex);
+        for (const auto &entry : need) {
+            const size_t budget = gpuBudget.count(entry.first) ? gpuBudget.at(entry.first) : 0;
+            Check(budget == 0 || entry.second <= budget, "ssd_pin_window_larger_than_budget");
         }
-        ++pinDeferTimeouts;
-        std::fprintf(stderr,"[Prefix SSD] pin window budget timeout: tokens=%d device=%d need_bytes=%zu.\n",
-                     job.length,rank,windowNeed);
-        Check(false,"ssd_pin_window_budget");
+        changed.wait(lock, [&] {
+            for (const auto &entry : need) {
+                const size_t budget = gpuBudget.count(entry.first) ? gpuBudget.at(entry.first) : 0;
+                if (budget && pinnedGpuBytes[entry.first] + entry.second > budget) return false;
+            }
+            return true;
+        });
+        for (const auto &entry : need) pinnedGpuBytes[entry.first] += entry.second;
     };
     const int windowPages = job.windowPages > 0 ? job.windowPages : 0;
     const int totalPages = ranks.empty() ? 0 : (int)ranks.begin()->second.front()->ids.size();
@@ -2290,12 +2087,8 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
                 std::map<int,size_t> windowNeed;
                 for (auto &lease : job.pages)
                     windowNeed[lease->rank] += (size_t)(wEnd - wBegin) * lease->pageBytes;
-                for (auto &entry : windowNeed) waitWindowPinBudget(entry.first, entry.second);
-                std::lock_guard<std::mutex> lock(mutex);
-                for (auto &lease : job.pages) {
-                    pinnedGpuBytes[lease->rank] += (size_t)(wEnd - wBegin) * lease->pageBytes;
-                    lease->accountedPages += (wEnd - wBegin);
-                }
+                reserveWindowPinBudget(windowNeed);
+                for (auto &lease : job.pages) lease->accountedPages += (wEnd - wBegin);
             }
             // 2) 提交本窗口的分块（128 token 网格；稳定 token 区间不依赖生产侧 page 大小/TP 宽度）。
             for (auto &rank : ranks) {
@@ -2488,13 +2281,16 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
         // exSpec 仍表示 spec 自己的工作量（打包 + 进池取回），不含被并行遮住的 linear 段墙钟。
         exSpec += specPackMs + exMs(specStoreStart, exNow());
         const auto commitStart = exNow();
-        const bool published = writer.Commit(job.key,Json::object{{"kind","prefix"},{"length",job.length},
+        const bool published = writer.CommitTracked(job.key,Json::object{{"kind","prefix"},{"length",job.length},
             {"family_identity",family},{"kv_dtype",Dtype(model->kvCacheDataType)},
             {"provenance",state.provenance},{"source",state.source},{"prefix",job.prefix},{"layout",RuntimeLayout()},
             {"kv",state.kv},{"linear",linear},{"linear_bytes",(double)linearBytes},
             {"linear_chunks",linearChunks},{"speculative",speculative},
             {"speculative_bytes",(double)speculativeBytes},
-            {"speculative_chunks",speculativeChunks}},true);
+            {"speculative_chunks",speculativeChunks}},true,
+            [spill = model->pagedSpillState, statuses = job.writeStatuses](bool durable) {
+                Qwen35FinishSpillWrite(spill, statuses, durable);
+            });
         exCommit += exMs(commitStart, exNow());
         if (published) ++committed;
         if (published && job.prefetchContext.is_object()) {
@@ -2771,18 +2567,39 @@ void Qwen35PersistentCache::Work(size_t laneIndex) {
             --queuedJobs; ++activeWorkers;
         }
         bool failed = false;
-        try { Check(buffer != nullptr,"ssd_pinned_allocation"); Export(job,buffer,laneIndex); }
+        try {
+            Check(buffer != nullptr,"ssd_pinned_allocation");
+            Check(job.stateBytes <= HostLimit(), "ssd_snapshot_larger_than_host_budget");
+            if (job.snapshot && coordinator) {
+                for (;;) {
+                    prefix_write::TicketId admitted;
+                    const auto result = coordinator->TryAdmit(job.ticket,
+                        job.key + ":" + std::to_string(job.length),
+                        std::max<size_t>(job.stateBytes, 1), admitted);
+                    if (result == prefix_write::Admission::Accepted) {
+                        job.ticket = admitted; job.admitted = true; ++admittedCheckpoints;
+                        break;
+                    }
+                    Check(result == prefix_write::Admission::CapacityUnavailable,
+                          "ssd_background_admission_failed");
+                    std::unique_lock<std::mutex> lock(mutex);
+                    changed.wait_for(lock, std::chrono::milliseconds(10));
+                }
+            }
+            Export(job,buffer,laneIndex);
+        }
         catch (const std::exception &e) {
             failed = true;
             ++writeFailures;
             if (job.state) {
                 job.state->failed = true;
-                job.state->writer.reset();
-                job.state->inherited.reset();
+                // Keep owned staged bytes and uncopied pages on real I/O failure.
             }
             ++skipped;
-            if (job.snapshot) ++degraded;   // A2：Export 异常而丢弃的检查点
-            std::fprintf(stderr,"[Prefix SSD] write_skipped: tokens=%d reason=%s lane=%zu.\n",job.length,e.what(),laneIndex);
+            if (job.snapshot) ++degraded; // Failed I/O is retained and reported.
+            Qwen35FinishSpillWrite(model->pagedSpillState, job.writeStatuses, false);
+            std::fprintf(stderr,"[Prefix SSD] write_failed_retained: tokens=%d reason=%s lane=%zu.\n",
+                         job.length,e.what(),laneIndex);
         }
         // 作业结束必须归还预算与槽位（成功/失败都一样，§7.2）。
         if (job.admitted && coordinator) {
@@ -2806,7 +2623,9 @@ void Qwen35PersistentCache::Work(size_t laneIndex) {
                                            ? exportProtectedBytes - heldBytes : 0;
             }
             queuedStateBytes -= job.stateBytes; checkpointJobs -= job.snapshot != nullptr;
-            // Destroy leases before Wait() can report the lane drained.
+            pendingCheckpointKeys.erase(job.key);
+            if (failed) failedJobs.push_back(std::move(job));
+            // A successful export transferred all bytes to the existing store.
             job = Job(); --activeWorkers;
         }
         changed.notify_all();
@@ -2876,6 +2695,7 @@ std::string Qwen35PersistentCache::D2CopyIntoSlot(
     }
     // A2：page lease release 次数（D2H 完成后归还的 GPU 页数）。原子累加，多 lane 安全。
     pageLeaseReleases.fetch_add(released, std::memory_order_relaxed);
+    changed.notify_all();
     (void)released;
     return std::string(dst, bytes);
 }
