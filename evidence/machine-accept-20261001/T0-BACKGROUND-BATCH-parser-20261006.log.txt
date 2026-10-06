@@ -1,0 +1,39 @@
+PASS FORMAT_VERSION still means v3
+PASS STORAGE_FORMAT_V4 is a separate constant
+PASS v4 manifest schema is its own axis
+PASS state ABI stays 4 across a storage upgrade
+PASS prefix_cache_storage_version classified runtime-only/None
+PASS prefix_cache_legacy_root classified runtime-only/None
+PASS storage-config subgroup holds both fields
+PASS storage fields removed from the flat execution options
+PASS unrelated execution fields untouched
+PASS grouped execution record is re-classifiable
+PASS rejects unknown storage version -> prefix_cache_storage_version must be 3 or 4
+PASS rejects duplicate legacy roots -> prefix_cache_legacy_root must not repeat the same root
+PASS normalises a legacy root
+PASS old native accepts single-root v3 fallback
+PASS old native refuses v4 -> the loaded native library does not support the v4 prefix-cache writer (missing get_persistent_prefix_cache_storage_capabilities); refusing to silently fall back to v3
+PASS old native refuses legacy roots -> the loaded native library does not support prefix_cache_legacy_root (missing the storage-config ABI); refusing to mount legacy v3 roots
+PASS capable-but-v3 library refuses v4 -> the loaded native library does not support the v4 prefix-cache writer (storage capabilities=0x13, need WRITE_V4|STORAGE_CONFIG); refusing to silently fall back to v3
+PASS capable library accepts v3 with legacy roots
+PASS capable library accepts v4
+PASS storage format does not enter identity_keys
+PASS all real parser fields are explicitly classified
+PASS disabled defaults accepted without changing target state
+PASS expert cache defaults retained for diagnostics
+PASS startup record excludes API credentials
+PASS unknown future option still rejected -> Unclassified persistent-cache execution fields: future_target_math
+PASS sparse attention cannot reuse ordinary SSD state {} -> Persistent prefix cache cannot be combined with enabled --kvmem sparse attention
+PASS sparse attention cannot reuse ordinary SSD state {"retrieval_tokens":128} -> Persistent prefix cache cannot be combined with enabled --kvmem sparse attention
+PASS sparse attention cannot reuse ordinary SSD state {"enabled":true} -> Persistent prefix cache cannot be combined with enabled --kvmem sparse attention
+PASS explicitly disabled KVMem remains accepted and recorded
+[Prefix SSD] hashing target and speculative semantic contents for storage format v4...
+PASS real exporter forwards classified merged defaults
+[Prefix SSD] identity=a53d20ae4bbf42b8aca80c6cca6653f726442aee613fedaed2d7ca6f375db532, family=79c86fff847e2b7fc9e0cf5c5000b5a64a175eecbc275e8a5b1bc88d15ca1f65, format=v4, directory=/unused/cache, quota=274877906944, file=2147483648, restore=auto, read=background, legacy_roots=0, capabilities=0x1f
+[Prefix SSD] hashing target and speculative semantic contents for storage format v4...
+PASS real exporter forwards classified merged defaults
+[Prefix SSD] identity=a53d20ae4bbf42b8aca80c6cca6653f726442aee613fedaed2d7ca6f375db532, family=79c86fff847e2b7fc9e0cf5c5000b5a64a175eecbc275e8a5b1bc88d15ca1f65, format=v4, directory=/unused/cache, quota=274877906944, file=2147483648, restore=auto, read=background, legacy_roots=0, capabilities=0x1f
+PASS non-default runtime options retained through actual startup
+PASS runtime-only merged options do not split the semantic identity
+PASS unified real startup preserves default background restore policy
+PASS test_persistent_cache_capability

@@ -1,0 +1,159 @@
+{
+  "all_pass": false,
+  "product_commit": "ff063faa",
+  "matrix_commit": "5e47d780",
+  "observed_gates": {
+    "512_output_ids_equal": false,
+    "512_repeat_ids_equal": false,
+    "off_on_logits": false
+  },
+  "off_on_logits_max_abs": 0.26171875,
+  "off_on_first_difference": {
+    "zero_based_index": 40,
+    "left_id": 102110,
+    "right_id": 95896
+  },
+  "on_repeat_first_difference": {
+    "zero_based_index": 40,
+    "left_id": 95896,
+    "right_id": 102110
+  },
+  "cold_ids_equal": true,
+  "ram_ids_equal": true,
+  "background_auto_observed": true,
+  "prefetch_observed": true,
+  "spill_counters": {
+    "on_record_page": 55808,
+    "spill_success_pages": 20096,
+    "restore_hit_pages": 1408,
+    "lru_evicted_pages": 3712,
+    "spill_pool_bytes": 536870912,
+    "queue_dropped_tasks": 0
+  },
+  "gpu_idle": {
+    "off": {
+      "cold-A": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 29
+      },
+      "hot-A": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 2
+      },
+      "cold-B": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 30
+      },
+      "ram-A": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 18
+      },
+      "quality-cold": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 45
+      },
+      "quality-repeat": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 45
+      },
+      "image-first-cold": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 45
+      },
+      "image-first-hot": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 7
+      },
+      "image-middle-cold": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 30
+      },
+      "image-middle-hot": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 6
+      },
+      "image-last-cold": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 30
+      },
+      "image-last-hot": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 7
+      },
+      "concurrent-1": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 20
+      },
+      "concurrent-0": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 20
+      }
+    },
+    "on": {
+      "cold-A": {
+        "max_zero_busy_seconds": 0.10625004768371582,
+        "sample_count": 31
+      },
+      "hot-A": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 3
+      },
+      "cold-B": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 30
+      },
+      "ram-A": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 2
+      },
+      "quality-cold": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 40
+      },
+      "quality-repeat": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 46
+      },
+      "image-first-cold": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 44
+      },
+      "image-first-hot": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 7
+      },
+      "image-middle-cold": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 28
+      },
+      "image-middle-hot": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 6
+      },
+      "image-last-cold": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 27
+      },
+      "image-last-hot": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 7
+      },
+      "concurrent-0": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 24
+      },
+      "concurrent-1": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 24
+      },
+      "restart-seed": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 28
+      }
+    }
+  },
+  "drain_ok": true,
+  "restart_ran": false,
+  "historical_16k_ran": false,
+  "disk_audit_ran": false
+}
