@@ -10,15 +10,18 @@ Runs standalone (no pytest needed):
     python3 test/api/test_persistent_cache_capability.py
 """
 import ctypes
+import copy
 import os
 from pathlib import Path
 import sys
 import types
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tools" / "fastllm_pytools"))
 
 import persistent_prefix as pp  # noqa: E402
+import util  # noqa: E402; parser is dependency-free, no model/CUDA import
 
 FAILURES = []
 
@@ -204,12 +207,84 @@ def storage_config_subgroup():
         check(True, "grouped execution record is re-classifiable")
 
 
+def unified_startup_arguments():
+    # Exercise the real shared parser, including argument groups and defaults.
+    # Hand-written Namespaces and a mocked _execution_record missed this exact
+    # integration failure after the official and SSD histories were merged.
+    parser = util.make_normal_parser("SSD unified startup contract")
+    parsed = parser.parse_args(["unused-model", "--prefix_cache_dir", "/unused/cache",
+                                "--prefix_cache_storage_version", "4"])
+    check(set(vars(parsed)) <= pp.EXECUTION_FIELDS.keys(),
+          "all real parser fields are explicitly classified")
+    try:
+        record = pp._execution_record(parsed)
+        pp._classified(record, "execution")
+    except ValueError as error:
+        check(False, "unified parser reaches SSD startup (%s)" % error)
+        return
+    check(record.get("kvmem") is None and record.get("mtp_min_p") is None,
+          "disabled defaults accepted without changing target state")
+    check(record.get("moe_cache_half_life") == 128. and
+          record.get("moe_cache_max_replacements") == 96,
+          "expert cache defaults retained for diagnostics")
+    check("api_key" not in record, "startup record excludes API credentials")
+    # Keep the closed schema: never replace the missing fields with an unknown
+    # argument catch-all, which would hide future mathematical incompatibility.
+    unknown = copy.deepcopy(parsed)
+    unknown.future_target_math = 1
+    expect_error("unknown future option still rejected",
+                 lambda: pp._execution_record(unknown), "future_target_math")
+    for value in ("{}", '{"retrieval_tokens":128}', '{"enabled":true}'):
+        enabled = copy.deepcopy(parsed)
+        enabled.kvmem = value
+        expect_error("sparse attention cannot reuse ordinary SSD state " + value,
+                     lambda: pp._execution_record(enabled), "enabled --kvmem")
+    disabled = copy.deepcopy(parsed)
+    disabled.kvmem = '{"enabled":false}'
+    check(pp._execution_record(disabled)["kvmem"] == disabled.kvmem,
+          "explicitly disabled KVMem remains accepted and recorded")
+
+    # The actual configure/export path must consume the real parser record.
+    # Only model contents/native construction are replaced; no GPU or model
+    # files are touched, and the original identity function is used.
+    manifest = {"target":{"math_version":"qwen35-target-v1"},
+                "state_abi":copy.deepcopy(pp.STATE_ABI),
+                "encoding":{"kv_dtype":"fp8_e4m3"},
+                "target_identity":"a"*64,"encoder_identity":"b"*64,"draft_identity":"none"}
+    seen = []
+    def contents(path, execution, library, draft_path, **kwargs):
+        seen.append(execution)
+        pp._classified(execution, "execution")
+        check("moe_cache_rank_by_bytes" in execution and "kvmem" in execution,
+              "real exporter forwards classified merged defaults")
+        return dict(manifest, execution={"options":execution})
+    variant = parser.parse_args(["unused-model", "--prefix_cache_dir", "/unused/cache",
+        "--prefix_cache_storage_version", "4", "--moe-cache-half-life", "0",
+        "--moe-cache-max-bytes", "32m", "--moe-cache-rank-by-bytes", "--mtp-min-p", "0",
+        "--kvmem", '{"enabled":false}'])
+    exported = []
+    with patch.object(pp,"build_identity",side_effect=contents), \
+         patch.object(pp,"_native_manifest_function",return_value=lambda value: True):
+        for candidate in (parsed, variant):
+            with patch.dict(os.environ,{},clear=True):
+                exported.append(pp.configure_persistent_prefix(candidate,True,"unused-library",
+                                                                new_native(_caps_all)))
+    check(len(seen) == 2 and seen[1]["moe_cache_max_bytes"] == 32 << 20,
+          "non-default runtime options retained through actual startup")
+    check(exported[0]["FASTLLM_PREFIX_CACHE_IDENTITY"] ==
+          exported[1]["FASTLLM_PREFIX_CACHE_IDENTITY"],
+          "runtime-only merged options do not split the semantic identity")
+    check(all(row["FASTLLM_PREFIX_CACHE_RESTORE_POLICY"] == "never" for row in exported),
+          "unified real startup preserves default background restore policy")
+
+
 def main():
     constants_separated()
     storage_config_subgroup()
     request_validation()
     negotiation_rules()
     identity_is_storage_free()
+    unified_startup_arguments()
     if FAILURES:
         print("FAILED: %d check(s)" % len(FAILURES))
         return 1

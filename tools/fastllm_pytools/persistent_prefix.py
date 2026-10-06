@@ -73,6 +73,14 @@ EXECUTION_FIELDS = {
     # “Unclassified ... storage_config”。它只装 §13.1 的两个 runtime-only 参数。
     **_fields("storage_config", "runtime-only",
              "Storage version and legacy read-only roots; subgroup of execution", None),
+    **_fields("moe_cache_half_life moe_cache_update_interval moe_cache_max_replacements "
+              "moe_cache_max_bytes moe_cache_min_heat moe_cache_margin moe_cache_factor "
+              "moe_cache_min_residence moe_cache_prefill_prior moe_cache_rank_by_bytes",
+              "runtime-only", "GGUF expert placement policy; persistent targets must be dense"),
+    **_fields("mtp_min_p", "runtime-only",
+              "Qwen4 draft stopping policy; does not change dense Qwen3.5 target state"),
+    **_fields("kvmem", "runtime-only",
+              "Only disabled sparse attention is compatible; checked before identity construction"),
     **_fields("help command version model path threads low low_gpu_mem moe_dtype moe_atype cuda_embedding "
               "kv_cache_limit max_batch chunked_prefill_size fast_prefill device vision_device multimodal "
               "tp pp moe_device moe_device_layers moe_cuda_cache moe_cpu_cache image_embedding_cache "
@@ -910,6 +918,21 @@ def _group_storage_config(execution):
 
 def _execution_record(args):
     values = _classified(vars(args), "execution")
+    kvmem = values.get("kvmem")
+    if kvmem is not None:
+        options = json.loads(kvmem)
+        if not isinstance(options, dict):
+            raise ValueError("--kvmem must be a JSON object")
+        enabled = options.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValueError("--kvmem enabled must be bool")
+        # KVMem selects a sparse attention view and disables prefix caching.
+        # Its state cannot share the ordinary full-attention SSD namespace.
+        # Reject it before hashing weights or opening storage; do not silently
+        # bypass either feature or mint an unverified compatibility identity.
+        if enabled:
+            raise ValueError("Persistent prefix cache cannot be combined with enabled --kvmem "
+                             "sparse attention")
     execution = {key: copy.deepcopy(value) for key, value in values.items() if key != "api_key"}
     for key in ("dtype_config",):
         value = execution.get(key)
