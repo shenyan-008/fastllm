@@ -5031,7 +5031,9 @@ namespace fastllm {
             if (src.dims.empty()) {
                 return false;
             }
-            if (src.isPagedKVCache) {
+            // Linear state slots also use paged ownership, but their tensor
+            // pointer is already the contiguous conv/recurrent state view.
+            if (src.isPagedKVCache && !src.isLinearAttention) {
                 PagedCacheManager *pool = src.pagedKVCacheData;
                 if (pool == nullptr || pool->cudaData == nullptr ||
                     src.dims.size() != 3 || src.unitSizeDiv != 1) return false;

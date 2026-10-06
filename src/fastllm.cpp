@@ -6023,74 +6023,46 @@ namespace fastllm {
                 this->pageRefCount[pageIndex] = 1;
             }
         } else {
-            if (!pick) {
-                pageIndex = this->triePages.back();
-                return pageIndex;
-            }
-
-            // pick 模式：从 triePages 中淘汰，优先选叶子节点
-            pageIndex = -1;
-            for (int i = (int)this->triePages.size() - 1; i >= 0; i--) {
-                int candidate = this->triePages[i];
-                auto it = this->pageToTrieNode.find(candidate);
-                if (it == this->pageToTrieNode.end()) {
-                    // stale 条目：页面已不在 Trie 中，直接用
-                    pageIndex = candidate;
-                    this->triePages[i] = this->triePages.back();
-                    this->triePages.pop_back();
-                    this->triePagesSet.erase(pageIndex);
-                    break;
-                }
-                if (it->second->children.empty()) {
-                    pageIndex = candidate;
-                    this->triePages[i] = this->triePages.back();
-                    this->triePages.pop_back();
-                    this->triePagesSet.erase(pageIndex);
-                    // 【回收前钩子，2026-10-05 用户令第 2 步】在内容被丢弃之前问一声。
-                    // 位置照抄 vLLM `OffloadingManager`（vllm/v1/kv_offload/base.py:234）
-                    // 与 SGLang `_evict_device_leaf`（unified_radix_cache.py:796-808）：
-                    // **回收点触发搬运**，不是另起一套异步扫描。
-                    // 身份取自已留下的 `pageHash`（SGLang node.rs:166 `pub key: K` 的同位物）。
-                    // 未注册回调 ⇒ 什么都不做 ⇒ 行为与既有实现逐字节相同。
-                    if (this->onRecyclePage) {
-                        this->onRecyclePage(pageIndex, it->second->pageHash);
-                    }
-                    RemoveTrieLeaf(it->second, pageIndex, this->pageToTrieNode);
-                    // 【一本账·淘汰世代】淘汰了一个叶子 ⇒ 一段前缀从账本上消失
-                    this->evictionEpoch++;
-                    break;
+            // Reuse the existing trie and timestamps: reclaim the least
+            // recently used eligible leaf (SGLang radix-cache LRU). A read
+            // lease or in-flight backup must never become an eviction victim.
+            int victim = -1;
+            bool victimIsLeaf = false;
+            for (int i = 0; i < (int)this->triePages.size(); ++i) {
+                const int candidate = this->triePages[i];
+                if (this->pageRefCount[candidate] != 0 ||
+                    !this->triePagesSet.count(candidate)) continue;
+                auto found = this->pageToTrieNode.find(candidate);
+                const bool leaf = found == this->pageToTrieNode.end() ||
+                                  found->second->children.empty();
+                if (victim == -1 || (leaf && !victimIsLeaf) ||
+                    (leaf == victimIsLeaf && this->pageTimestamp[candidate] <
+                                             this->pageTimestamp[this->triePages[victim]])) {
+                    victim = i;
+                    victimIsLeaf = leaf;
                 }
             }
-
-            if (pageIndex == -1) {
-                // 没有叶子可淘汰，选一个非叶子，递归清理其整个子树
-                pageIndex = this->triePages.back();
-                this->triePages.pop_back();
-                this->triePagesSet.erase(pageIndex);
-                // 【一本账·淘汰世代】连根摘掉一棵子树（EvictTrieSubtree 内部还会再各自 +1）
-                this->evictionEpoch++;
-                auto it = this->pageToTrieNode.find(pageIndex);
-                if (it != this->pageToTrieNode.end()) {
-                    CacheTrieNode *node = it->second;
-                    for (auto &childKv : node->children) {
-                        EvictTrieSubtree(childKv.second);
-                    }
-                    node->children.clear();
-                    if (node->parent) {
-                        node->parent->children.erase(node->edgeHash);
-                    }
-                    this->pageToTrieNode.erase(it);
-                    delete node;
+            if (victim == -1) {
+                ErrorInFastLLM("PagedCacheManager::GetUnusedPageIndex: all pages are pinned.\n");
+            }
+            pageIndex = this->triePages[victim];
+            if (!pick) return pageIndex;
+            this->triePages[victim] = this->triePages.back();
+            this->triePages.pop_back();
+            this->triePagesSet.erase(pageIndex);
+            auto found = this->pageToTrieNode.find(pageIndex);
+            if (found != this->pageToTrieNode.end()) {
+                CacheTrieNode *node = found->second;
+                if (this->onRecyclePage) this->onRecyclePage(pageIndex, node->pageHash);
+                if (node->children.empty()) {
+                    RemoveTrieLeaf(node, pageIndex, this->pageToTrieNode);
+                } else {
+                    // Descendants can have independent active read/store
+                    // leases. Release only this page; preserve their nodes.
+                    node->pageId = -1;
+                    this->pageToTrieNode.erase(found);
                 }
-                // EvictTrieSubtree 可能将子树页面从 triePages 迁移到 freePages，
-                // 过滤 triePages 中已不在 triePagesSet 的脏条目
-                int w = 0;
-                for (int i = 0; i < (int)this->triePages.size(); i++) {
-                    if (this->triePagesSet.count(this->triePages[i])) {
-                        this->triePages[w++] = this->triePages[i];
-                    }
-                }
-                this->triePages.resize(w);
+                ++this->evictionEpoch;
             }
 
             this->pageRefCount[pageIndex] = 1;
@@ -6341,6 +6313,15 @@ namespace fastllm {
         if (out != nullptr) out->matchedPages = (int)cachedPageIds.size();
         // vLLM prepare_load / SGLang inc_lock_ref: lookup and protection must
         // be atomic with eviction when a background promotion can allocate.
-        if (pick) PickLocked(cachedPageIds);
+        if (pick) {
+            PickLocked(cachedPageIds);
+            if (!cachedPageIds.empty()) {
+                const long long touched = ++this->currentTimestamp;
+                for (int page : cachedPageIds) {
+                    this->pageTimestamp[page] = touched;
+                    this->pageToTrieNode.at(page)->timestamp = touched;
+                }
+            }
+        }
     }
 }
