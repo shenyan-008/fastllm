@@ -274,7 +274,7 @@ def unified_startup_arguments():
     check(exported[0]["FASTLLM_PREFIX_CACHE_IDENTITY"] ==
           exported[1]["FASTLLM_PREFIX_CACHE_IDENTITY"],
           "runtime-only merged options do not split the semantic identity")
-    check(all(row["FASTLLM_PREFIX_CACHE_RESTORE_POLICY"] == "never" for row in exported),
+    check(all(row["FASTLLM_PREFIX_CACHE_RESTORE_POLICY"] == "auto" for row in exported),
           "unified real startup preserves default background restore policy")
 
 

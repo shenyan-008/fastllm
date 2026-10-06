@@ -1094,7 +1094,7 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
         raise ValueError("Persistent cache container size must be a positive 4 KiB-aligned byte count")
     policy = getattr(args, "prefix_cache_restore_policy", None)
     if policy is None:
-        policy = os.environ.get("FASTLLM_PREFIX_CACHE_RESTORE_POLICY", "never")
+        policy = os.environ.get("FASTLLM_PREFIX_CACHE_RESTORE_POLICY", "auto")
     if policy not in ("auto", "always", "never"):
         raise ValueError("prefix_cache_restore_policy must be auto, always or never")
     draft_path = getattr(args, "speculative_draft_model_path", "") or None
@@ -1130,7 +1130,7 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
         exported["FASTLLM_PREFIX_CACHE_MANIFEST_VERSION"] = str(STORAGE_FORMAT_V3)
     os.environ.update(exported)
     print("[Prefix SSD] identity=%s, family=%s, format=v%d, directory=%s, quota=%d, file=%d, "
-          "restore=%s, legacy_roots=%d, capabilities=0x%x" %
+          "restore=%s, read=background, legacy_roots=%d, capabilities=0x%x" %
           (keys["identity"], keys["family_identity"], storage_format, root, disk_bytes,
            file_bytes, policy, len(legacy_roots), capabilities), flush=True)
     return exported

@@ -1340,7 +1340,7 @@ public:
         // 开关关 ⇒ 不注册 ⇒ 零行为变更。
         model->InstallPagedSpillHooks();    }
     void StartPrefetch() {
-        if (policy != "never" || !Qwen35L2HostKVEnabled() || !Qwen35LinearPrefixCacheEnabled() ||
+        if (!Qwen35L2HostKVEnabled() || !Qwen35LinearPrefixCacheEnabled() ||
             !Ensure() || prefetchWorker.joinable()) return;
         prefetchWorker = std::thread(&Qwen35PersistentCache::PrefetchWork, this);
     }
@@ -1389,17 +1389,11 @@ public:
         if (!quota.empty()) diskLimit = std::stoull(quota);
         auto fileBytes = Env("FASTLLM_PREFIX_CACHE_FILE_BYTES");
         if (!fileBytes.empty()) containerLimit = std::stoull(fileBytes);
-        // 【第 1 步：SSD 移出请求路径，2026-10-05 用户批准（1/2/3 步方案）】
-        // 默认值由 "auto" 改为 "never"。
-        // 为什么：`auto` 允许请求线程在本地（显存+内存）不够时**同步读盘**，
-        //   实测该段 load_ms=3580.7 + kv_ms=548.2、GPU 全程 0% busy ⇒ 用户实打实
-        //   干等 3.94 s。用户令："SSD 不应该影响缓存，不应该让用户干等"。
-        // 语义（三档，逐条保持原样，只改默认档）：
-        //   · "never" = 请求路径上**绝不读盘**；本地没有就交给 GPU 现算（GPU 忙是本职）。
-        //   · "auto"  = 旧默认，按代价估计决定是否同步读盘。
-        //   · "always"= 总是同步读盘。
-        // 回退：`FASTLLM_PREFIX_CACHE_RESTORE_POLICY=auto` 即恢复旧默认，零代码回滚。
-        if (policy.empty()) policy = "never";
+        // Legacy policy names control background restoration only.  Requests
+        // always use local GPU/RAM state or compute while SSD prefetch runs.
+        if (policy.empty()) policy = "auto";
+        Check(policy == "auto" || policy == "always" || policy == "never",
+              "ssd_invalid_restore_policy");
     }
     ~Qwen35PersistentCache() { Stop(); }
     void Created(ResponseContext *ctx) {
@@ -2887,216 +2881,32 @@ std::string Qwen35PersistentCache::D2CopyIntoSlot(
 }
 
 void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
-    if (!ctx || ctx->cacheLen || !ctx->CanUsePagedPrefixCache() || !Qwen35LinearPrefixCacheEnabled() ||
-        ctx->intParams["ssd_lookup_done"]) return;
-    if (policy == "never") {
-        ctx->intParams["ssd_lookup_done"] = 1;
-        // Check the primary cache first. A ready local prefix never triggers
-        // a disk lookup, and this path only queues a value-owned CPU context.
-        int cachedPages = INT_MAX;
-        for (int layer = 0; layer < model->block_cnt; ++layer)
-            for (bool key : {true, false}) for (auto ref : model->GetPagedKVCacheManagers(layer,key)) {
-                std::vector<int> pages;
-                ref.second->Query(ctx->currentTokens,pages,ctx->PrefixCachePageKeys());
-                cachedPages = std::min(cachedPages,(int)pages.size());
-            }
-        if (cachedPages != INT_MAX && model->QueryPagedPrefixCacheExtra(ctx,
-                cachedPages * fastllm::GetPageLen()) > 0) return;
-        if (!prefetchWorker.joinable()) return;
-        const Json copy = SavePrefetchContext(ctx);
-        const std::string key = DiskPrefixCache::Digest(copy["tokens"].dump() + copy["keys"].dump());
-        std::unique_lock<std::mutex> lock(prefetchMutex,std::try_to_lock);
-        if (!lock.owns_lock() || prefetchStopping || prefetchPending.count(key) || prefetchQueue.size() >= 16) return;
-        prefetchPending.insert(key);
-        prefetchQueue.push_back(Json::object{{"request_key",key},{"context",copy}});
-        ++prefetchQueued;
-        prefetchChanged.notify_one();
-        return;
-    }
-    // 【最快可用·核心】读路径长度门槛——**必须放在 `Ensure()` 之前**（2026-10-04 关键修正）。
-    // 实测反证（本轮 AB，tag=fastgate-b1）：门槛原先放在 `Ensure()` **之后**，3 个短请求
-    // （prompt 4102/6385/16379）已 `cached_tokens=0`（确实没读缓存），**却仍比"完全不开缓存"慢
-    // 9.5%~21.2%**。原因：它们虽然不读缓存，却已经把**整个缓存子系统拉起来了**——
-    // `Ensure()` 会打开 store（可能触发全量 control.log 重建）、起写线程与 io 线程、建协调器、
-    // 跑首轮自检；此后整个进程都在为它付代价。
-    // ⇒ 修正：先判长度，太短就**连 `Ensure()` 都不调用** ⇒ 全短请求的工作负载下缓存子系统
-    //    **根本不启动** ⇒ 该场景与 `--prefix_cache false` 走完全同一段代码
-    //    ⇒「开了不比不开慢」**由构造保证**（这次是真的：纯减少短请求要做的事，只减不增）。
-    // 依据（实测两口径交叉验证）：H−M 4K=+0.68~1.12s、6K=+0.42~0.74s、14K=+0.24~−0.08s、
-    // 60K=−8.12~−8.57s；最小二乘平衡点 11,256/10,818 tok、相邻插值 15,629/12,995 tok ⇒ 取上界 16384。
-    // 业界同构：LMCache `min_retrieve_tokens`（低于阈值则跳过检索、让引擎重算）。
-    // **默认值 = 0 = 关闭**：不设该 env（或设 0/负数）⇒ 下面的门槛**不生效**、读写都照常。
-    // 【2026-10-05 R11 更正】原写"一键回退：`FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS=0` ⇒ 回到旧行为"，
-    //   措辞暗示默认开启；实现默认 0＝关（`.inc:186`）。
-    if (MinCacheContextTokens() > 0 && (int)ctx->allTokens.size() < MinCacheContextTokens()) {
-        ++retrieveGated;
-        std::fprintf(stderr,"[Prefix SSD] retrieve_gated: prompt_tokens=%d min_context=%d gated=%llu (太短，本次连 Ensure() 都不调用；与不开缓存同路径).\n",
-                     (int)ctx->allTokens.size(),MinCacheContextTokens(),
-                     (unsigned long long)retrieveGated.load(std::memory_order_relaxed));
-        return;
-    }
-    if (!Ensure()) return;
+    if (!ctx || ctx->cacheLen || !ctx->CanUsePagedPrefixCache() ||
+        !Qwen35LinearPrefixCacheEnabled() || ctx->intParams["ssd_lookup_done"]) return;
     ctx->intParams["ssd_lookup_done"] = 1;
-    try {
-        // 【一本账·截断可观测 2026-10-05，用户批准】收集页池侧的"为什么停"。
-        // 两本账（页池 trie / 线性状态快照）各自淘汰、靠夹取合成"本地覆盖到哪"，
-        // 而夹取**此前是静默的**：命中变短时日志里看不出是"本来就没有"还是"被回收/被夹"。
-        // 下面把**页池侧**的原因收上来；再连同快照夹取的结果一起打进 lookup 行。
-        int memoryPages = INT_MAX;
-        bool memoryTruncated = false;
-        const char *memoryReason = "";
-        uint64_t memoryEpoch = 0;
-        for (int layer = 0; layer < model->block_cnt; ++layer)
-            for (int side = 0; side < 2; ++side)
-                for (auto ref : model->GetPagedKVCacheManagers(layer,side == 0)) {
-                    std::vector<int> pages;
-                    PagedCacheManager::QueryResult probe;
-                    ref.second->Query(ctx->currentTokens,pages,ctx->PrefixCachePageKeys(),&probe);
-                    // 「两本账」里最紧的那一本决定结果：只要有一层/一张卡被截断，就是被截断
-                    if (probe.truncated || pages.size() < (size_t)memoryPages) {
-                        memoryTruncated = probe.truncated;
-                        memoryReason = probe.reason;
-                        memoryEpoch = probe.evictionEpoch;
-                    }
-                    memoryPages = std::min(memoryPages,(int)pages.size());
-                }
-        int memoryLength = memoryPages == INT_MAX ? 0 : std::min(memoryPages * fastllm::GetPageLen(),
-            ((int)ctx->currentTokens.size()-1) / fastllm::GetPageLen() * fastllm::GetPageLen());
-        ctx->intParams["ssd_branch_boundary"] = memoryLength / model->GetChunkedPrefillSize() * model->GetChunkedPrefillSize();
-        const int localPageTokens = memoryLength;   // 页池账本单独能给到多少
-        memoryLength = model->QueryPagedPrefixCacheExtra(ctx,memoryLength);
-        // 夹取结果：页池给到 localPageTokens，快照只认到 memoryLength ⇒ 差额就是被快照夹掉的
-        if (localPageTokens != memoryLength) {
-            std::fprintf(stderr,"[PrefixCache] local-clamp: page_tokens=%d snapshot_tokens=%d "
-                "clamped=%d page_truncated=%d page_reason=%s page_eviction_epoch=%llu.\n",
-                localPageTokens,memoryLength,localPageTokens-memoryLength,int(memoryTruncated),
-                memoryReason,(unsigned long long)memoryEpoch);
-        } else if (memoryTruncated) {
-            std::fprintf(stderr,"[PrefixCache] local-truncated: page_tokens=%d reason=%s "
-                "page_eviction_epoch=%llu (页被回收/覆盖，本地只能到这里).\n",
-                memoryLength,memoryReason,(unsigned long long)memoryEpoch);
-        }
-        // Query only this request's prefix at the stored boundaries. Do not
-        // materialize every other conversation in a large cache namespace.
-        const auto lengths = store->CheckpointLengths(family,(int)ctx->allTokens.size()-1);
-        std::vector<DiskPrefixCache::Checkpoint> candidates;
-        int absentPrefixes = 0;
-        // S5（2026-10-05 复核）：`stateless` = "没有状态的检查点行"——描述符里没有 `state`
-        // 摘要的 prefix 行。判据与理由：v4 可恢复性以**状态对象**（linear/spec/chain_tip）
-        // 为根，没有状态摘要的行 Load 时必然抛 ssd_checkpoint_identity / 取不到状态，
-        // 对命中毫无贡献，却会先被当作候选尝试一次（计入 failed、并可能触发
-        // "更长的检查点未能命中"的 CACHE-WARN 误报）。这里在 Lookup 侧直接跳过它们，
-        // 让真正可恢复的较短检查点不被拖累；不删除任何行（只是不选它）。
-        // 仅当描述符可解析（metadata 是对象）时判定；v3/解析失败 ⇒ 不跳（交给 Import 如实报错）。
-        int statelessRows = 0;
-        // 【业界式「L3 实时问一次」2026-10-05，用户批准】对标 SGLang HiCache 官方设计原文：
-        //   "HiRadixTree does **not** store or continuously synchronize metadata for L3 KV cache.
-        //    Instead, when accessing L3 data, it **queries the backend in real time**."
-        // 旧写法是"每个长度各发一条 SQL"：1 次 CheckpointLengths + N 次 ListCheckpoints（N≈23），
-        // 且**不管本前缀命不命中都要发完**（长度列表是全 family 的）。
-        // 现在把 N 次收成**一次** `MatchPrefixes`（一条 SQL，走 checkpoints_prefix 索引）。
-        // **语义与旧写法逐条等价**，已由 T0 探针 `evidence/tools/ssd_match_prefixes_probe.cpp`
-        // 在 **132 条全量行**上对拍 PASS（old_path_rows == new_path_rows == 132）。
-        // 注意：`MatchPrefixes` 按精确 (prefix,length) 对过滤 —— 旧写法的 maximum=length 理论上
-        // 允许 length' < length 且摘要相同，但那需要不同长度的前缀摘要相撞，实际不可能。
-        std::vector<std::pair<int,std::string> > wantedPrefixes;
-        for (int length : lengths) {
-            if (length <= memoryLength) continue;
-            wantedPrefixes.push_back(std::make_pair(length,Prefix(ctx,length)));
-        }
-        std::map<int,std::vector<DiskPrefixCache::Checkpoint> > matchedByLength;
-        if (!wantedPrefixes.empty()) {
-            for (auto &entry : store->MatchPrefixes(family,wantedPrefixes,"prefix"))
-                matchedByLength[entry.length].push_back(std::move(entry));
-        }
-        for (int length : lengths) {
-            if (length <= memoryLength) continue;
-            auto found = matchedByLength.find(length);
-            if (found == matchedByLength.end() || found->second.empty()) { ++absentPrefixes; continue; }
-            for (auto &entry : found->second) {
-                if (entry.metadata.is_object() &&
-                    !DiskPrefixCache::IsDigest(entry.metadata["state"].string_value())) {
-                    ++statelessRows; continue;
-                }
-                candidates.push_back(std::move(entry));
+    // The caller already promotes ready RAM pages. A usable GPU prefix wins;
+    // only a local miss reaches this value-owned background prefetch queue.
+    int cachedPages = INT_MAX;
+    for (int layer = 0; layer < model->block_cnt; ++layer)
+        for (bool key : {true, false})
+            for (auto ref : model->GetPagedKVCacheManagers(layer, key)) {
+                std::vector<int> pages;
+                ref.second->Query(ctx->currentTokens, pages, ctx->PrefixCachePageKeys());
+                cachedPages = std::min(cachedPages, (int)pages.size());
             }
-        }
-        std::sort(candidates.begin(),candidates.end(),[&](auto &a,auto &b) {
-            if (a.length != b.length) return a.length > b.length;
-            if (a.kvDtype != b.kvDtype) return a.kvDtype == Dtype(model->kvCacheDataType);
-            return a.provenance.empty() && !b.provenance.empty();
-        });
-        int mismatched = absentPrefixes, incompatible = 0, deferred = 0, failed = 0;
-        bool loaded = false;
-        for (auto &candidate : candidates) {
-            if (candidate.length <= memoryLength) break;
-            bool same = candidate.kvDtype == Dtype(model->kvCacheDataType);
-            bool convert = model->kvCacheDataType == DataType::FP8_E4M3 && candidate.kvDtype == "float16";
-            if ((!same && !convert) || candidate.length <= 0 || candidate.length % fastllm::GetPageLen()) {
-                ++incompatible; continue;
-            }
-            const std::string prefixKey = Prefix(ctx,candidate.length)+candidate.provenance;
-            if (candidate.key != DiskPrefixCache::Digest(prefixKey)) { ++mismatched; continue; }
-            if (policy == "auto") {
-                std::lock_guard<std::mutex> lock(mutex);
-                double estimate = convert ? convertedReadMsPerToken : nativeReadMsPerToken;
-                if (estimate <= 0 || !std::isfinite(estimate)) {
-                    // Otherwise auto can never obtain its first read sample.
-                    // Bound calibration to one <=8192-token restore per encoding.
-                    bool &attempted = convert ? convertedCalibrationAttempted : nativeCalibrationAttempted;
-                    if (attempted || candidate.length > 8192) { ++skipped; ++deferred; continue; }
-                    attempted = true;
-                    printf("[Prefix SSD] auto calibration: tokens=%d source_dtype=%s.\n",
-                           candidate.length,candidate.kvDtype.c_str()); fflush(stdout);
-                } else if (prefillMsPerToken <= 0 || estimate*1.15 >= prefillMsPerToken) {
-                    ++skipped; ++deferred; continue;
-                }
-            }
-            if (Import(ctx,candidate)) {
-                loaded = true;
-                // 用户要求：终端必须**明确**显示是否命中、命中多少 token。
-                int maxCandidate = 0;
-                for (const auto &row : candidates) if (row.length > maxCandidate) maxCandidate = row.length;
-                const char *hitColor = SsdColorEnabled() ? SSD_C_HIT : "";
-                const char *hitReset = SsdColorEnabled() ? SSD_C_RESET : "";
-                printf("%s[Prefix SSD] CACHE-HIT: cached_tokens=%d max_checkpoint_tokens=%d checkpoint_key=%.16s identity=%.16s.%s\n",
-                       hitColor,candidate.length,maxCandidate,candidate.key.c_str(),candidate.identity.c_str(),hitReset);
-                // 关键告警（2026-09-30）：若只命中了一小段、而缓存里还有更长的检查点，
-                // 说明那些更长的检查点很可能不可恢复（已搁置缺陷）。正常命中不会有这一行。
-                if (candidate.length < maxCandidate) {
-                    const char *warnColor = SsdColorEnabled() ? SSD_C_WARN : "";
-                    const char *warnReset = SsdColorEnabled() ? SSD_C_RESET : "";
-                    printf("%s[Prefix SSD] CACHE-WARN: cached_tokens=%d < max_checkpoint_tokens=%d "
-                           "→ 缓存内更长的检查点未能命中（可能不可恢复，见搁置缺陷）。%s\n",
-                           warnColor,candidate.length,maxCandidate,warnReset);
-                }
-                fflush(stdout);
-                break;
-            }
-            ++failed;
-        }
-        if (!loaded) {
-            const char *reason = failed ? "restore_failed" : deferred ? "auto_cost_policy" :
-                memoryLength > 0 ? "memory_prefix_available" : mismatched ? "prefix_mismatch" :
-                incompatible ? "no_compatible_encoding_or_boundary" :
-                statelessRows ? "stateless_checkpoints_only" : "no_checkpoint";
-            printf("[Prefix SSD] lookup: result=%s reason=%s memory_tokens=%d candidates=%zu prefix_mismatch=%d incompatible=%d deferred=%d failed=%d stateless=%d.\n",
-                   memoryLength > 0 ? "not_needed" : "miss",reason,memoryLength,candidates.size(),
-                   mismatched,incompatible,deferred,failed,statelessRows);
-            const char *missColor = SsdColorEnabled() ? SSD_C_MISS : "";
-            const char *missReset = SsdColorEnabled() ? SSD_C_RESET : "";
-            printf("%s[Prefix SSD] CACHE-MISS: cached_tokens=0 reason=%s candidates=%zu.%s\n",
-                   missColor,reason,candidates.size(),missReset);
-        } else {
-            // 命中时也要打印过滤明细（2026-09-30）：否则"更长的候选被哪一步拒掉"完全看不见
-            // （只加观测、不改选择逻辑）。
-            printf("[Prefix SSD] lookup: result=hit memory_tokens=%d candidates=%zu prefix_mismatch=%d incompatible=%d deferred=%d failed=%d stateless=%d.\n",
-                   memoryLength,candidates.size(),mismatched,incompatible,deferred,failed,statelessRows);
-            fflush(stdout);
-        }
-    } catch (const std::exception &e) {
-        ++skipped; std::fprintf(stderr,"[Prefix SSD] lookup miss: %s.\n",e.what());
-    }
+    if (cachedPages != INT_MAX && model->QueryPagedPrefixCacheExtra(ctx,
+            cachedPages * fastllm::GetPageLen()) > 0) return;
+    if (!prefetchWorker.joinable()) return;
+    const Json copy = SavePrefetchContext(ctx);
+    const std::string key = DiskPrefixCache::Digest(
+        copy["tokens"].dump() + copy["keys"].dump());
+    std::unique_lock<std::mutex> lock(prefetchMutex, std::try_to_lock);
+    if (!lock.owns_lock() || prefetchStopping || prefetchPending.count(key) ||
+        prefetchQueue.size() >= 16) return;
+    prefetchPending.insert(key);
+    prefetchQueue.push_back(Json::object{{"request_key", key}, {"context", copy}});
+    ++prefetchQueued;
+    prefetchChanged.notify_one();
 }
 
 bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::Checkpoint &candidate,

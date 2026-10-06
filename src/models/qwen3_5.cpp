@@ -10553,6 +10553,12 @@ namespace fastllm {
                         return false;
                     }
                 }
+                snapshot->dflashProposalTokens =
+                    dflashIt->second.proposalTokens;
+                snapshot->dflashProposalCandidateIds =
+                    dflashIt->second.proposalCandidateIds;
+                snapshot->dflashProposalCandidateProbs =
+                    dflashIt->second.proposalCandidateProbs;
                 snapshot->dflashValid = true;
                 snapshot->dflashTokens = currentLen;
             } else {
@@ -10781,6 +10787,11 @@ namespace fastllm {
                             return false;
                         }
                     }
+                    dflashCache.proposalTokens = snapshot->dflashProposalTokens;
+                    dflashCache.proposalCandidateIds =
+                        snapshot->dflashProposalCandidateIds;
+                    dflashCache.proposalCandidateProbs =
+                        snapshot->dflashProposalCandidateProbs;
                     dflashCache.committedTokens = cachedLen;
                     restoredDFlashCacheTokens =
                         dflashCache.draftKeyValues.empty() ? 0 :

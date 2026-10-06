@@ -17,7 +17,7 @@ with patch.object(m,'_negotiate_storage',return_value=(4,[],31)), \
      patch.object(m,'identity_keys',return_value={'identity':'a'*64,'family_identity':'b'*64}), \
      patch.object(m,'_native_manifest_function',return_value=lambda value: True), \
      patch.object(m,'_storage_config_function',return_value=lambda value: True):
-    for environment, option, expected in [({},None,'never'),({'FASTLLM_PREFIX_CACHE_RESTORE_POLICY':'auto'},None,'auto'),({},'always','always')]:
+    for environment, option, expected in [({},None,'auto'),({'FASTLLM_PREFIX_CACHE_RESTORE_POLICY':'auto'},None,'auto'),({},'always','always')]:
         with patch.dict(os.environ,environment,clear=True):
             args.prefix_cache_restore_policy = option
             exported = m.configure_persistent_prefix(args,True,'unused-library')
