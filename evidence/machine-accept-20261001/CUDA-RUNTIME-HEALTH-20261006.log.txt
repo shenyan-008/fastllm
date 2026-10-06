@@ -1,0 +1,5 @@
+{"visible_device": 0, "physical_gpu": 5, "actual_visible_device": -1, "codes": {"set_device": 999, "get_device": 999}, "errors": {"set_device": "unknown error", "get_device": "unknown error"}}
+{"visible_device": 1, "physical_gpu": 6, "actual_visible_device": -1, "codes": {"set_device": 999, "get_device": 999}, "errors": {"set_device": "unknown error", "get_device": "unknown error"}}
+{"visible_device": 2, "physical_gpu": 7, "actual_visible_device": -1, "codes": {"set_device": 999, "get_device": 999}, "errors": {"set_device": "unknown error", "get_device": "unknown error"}}
+{"visible_device": 3, "physical_gpu": 8, "actual_visible_device": -1, "codes": {"set_device": 999, "get_device": 999}, "errors": {"set_device": "unknown error", "get_device": "unknown error"}}
+{"visible_device": 4, "physical_gpu": 9, "actual_visible_device": -1, "codes": {"set_device": 999, "get_device": 999}, "errors": {"set_device": "unknown error", "get_device": "unknown error"}}

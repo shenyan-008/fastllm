@@ -1,0 +1,180 @@
+
+==============NVSMI LOG==============
+
+Timestamp                                              : Tue Oct  6 19:52:13 2026
+Driver Version                                         : 615.71.09 [Deprecated; will be removed in CUDA 14.0. Use KMD Version instead]
+CUDA Version                                           : 13.4 [Deprecated; will be removed in CUDA 14.0. Use CUDA UMD Version instead]
+KMD Version                                            : 615.71.09
+CUDA UMD Version                                       : 13.4
+
+Attached GPUs                                          : 10
+GPU 00000000:0B:00.0
+    FB Memory Usage
+        Total                                          : 16384 MiB
+        Reserved                                       : 439 MiB
+        Used                                           : 0 MiB
+        Free                                           : 15946 MiB
+    BAR1 Memory Usage
+        Total                                          : 16384 MiB
+        Used                                           : 2 MiB
+        Free                                           : 16382 MiB
+    Conf Compute Protected Memory Usage
+        Total                                          : 0 MiB
+        Used                                           : 0 MiB
+        Free                                           : 0 MiB
+    ECC Mode
+        Current                                        : Disabled
+        Pending                                        : Disabled
+    ECC Errors
+        Volatile
+            SRAM Correctable                           : N/A
+            SRAM Uncorrectable                         : N/A
+            DRAM Correctable                           : N/A
+            DRAM Uncorrectable                         : N/A
+        Aggregate
+            SRAM Correctable                           : N/A
+            SRAM Uncorrectable                         : N/A
+            DRAM Correctable                           : N/A
+            DRAM Uncorrectable                         : N/A
+    Retired Pages
+        Single Bit ECC                                 : 0
+        Double Bit ECC                                 : 0
+        Pending Page Blacklist                         : No
+    Remapped Rows                                      : N/A
+
+GPU 00000000:0C:00.0
+    FB Memory Usage
+        Total                                          : 16384 MiB
+        Reserved                                       : 439 MiB
+        Used                                           : 0 MiB
+        Free                                           : 15946 MiB
+    BAR1 Memory Usage
+        Total                                          : 16384 MiB
+        Used                                           : 2 MiB
+        Free                                           : 16382 MiB
+    Conf Compute Protected Memory Usage
+        Total                                          : 0 MiB
+        Used                                           : 0 MiB
+        Free                                           : 0 MiB
+    ECC Mode
+        Current                                        : Disabled
+        Pending                                        : Disabled
+    ECC Errors
+        Volatile
+            SRAM Correctable                           : N/A
+            SRAM Uncorrectable                         : N/A
+            DRAM Correctable                           : N/A
+            DRAM Uncorrectable                         : N/A
+        Aggregate
+            SRAM Correctable                           : N/A
+            SRAM Uncorrectable                         : N/A
+            DRAM Correctable                           : N/A
+            DRAM Uncorrectable                         : N/A
+    Retired Pages
+        Single Bit ECC                                 : 0
+        Double Bit ECC                                 : 0
+        Pending Page Blacklist                         : No
+    Remapped Rows                                      : N/A
+
+GPU 00000000:0D:00.0
+    FB Memory Usage
+        Total                                          : 16384 MiB
+        Reserved                                       : 439 MiB
+        Used                                           : 0 MiB
+        Free                                           : 15946 MiB
+    BAR1 Memory Usage
+        Total                                          : 16384 MiB
+        Used                                           : 2 MiB
+        Free                                           : 16382 MiB
+    Conf Compute Protected Memory Usage
+        Total                                          : 0 MiB
+        Used                                           : 0 MiB
+        Free                                           : 0 MiB
+    ECC Mode
+        Current                                        : Disabled
+        Pending                                        : Disabled
+    ECC Errors
+        Volatile
+            SRAM Correctable                           : N/A
+            SRAM Uncorrectable                         : N/A
+            DRAM Correctable                           : N/A
+            DRAM Uncorrectable                         : N/A
+        Aggregate
+            SRAM Correctable                           : N/A
+            SRAM Uncorrectable                         : N/A
+            DRAM Correctable                           : N/A
+            DRAM Uncorrectable                         : N/A
+    Retired Pages
+        Single Bit ECC                                 : 0
+        Double Bit ECC                                 : 0
+        Pending Page Blacklist                         : No
+    Remapped Rows                                      : N/A
+
+GPU 00000000:0E:00.0
+    FB Memory Usage
+        Total                                          : 16384 MiB
+        Reserved                                       : 439 MiB
+        Used                                           : 0 MiB
+        Free                                           : 15946 MiB
+    BAR1 Memory Usage
+        Total                                          : 16384 MiB
+        Used                                           : 2 MiB
+        Free                                           : 16382 MiB
+    Conf Compute Protected Memory Usage
+        Total                                          : 0 MiB
+        Used                                           : 0 MiB
+        Free                                           : 0 MiB
+    ECC Mode
+        Current                                        : Disabled
+        Pending                                        : Disabled
+    ECC Errors
+        Volatile
+            SRAM Correctable                           : N/A
+            SRAM Uncorrectable                         : N/A
+            DRAM Correctable                           : N/A
+            DRAM Uncorrectable                         : N/A
+        Aggregate
+            SRAM Correctable                           : N/A
+            SRAM Uncorrectable                         : N/A
+            DRAM Correctable                           : N/A
+            DRAM Uncorrectable                         : N/A
+    Retired Pages
+        Single Bit ECC                                 : 0
+        Double Bit ECC                                 : 0
+        Pending Page Blacklist                         : No
+    Remapped Rows                                      : N/A
+
+GPU 00000000:0F:00.0
+    FB Memory Usage
+        Total                                          : 16384 MiB
+        Reserved                                       : 439 MiB
+        Used                                           : 0 MiB
+        Free                                           : 15946 MiB
+    BAR1 Memory Usage
+        Total                                          : 16384 MiB
+        Used                                           : 2 MiB
+        Free                                           : 16382 MiB
+    Conf Compute Protected Memory Usage
+        Total                                          : 0 MiB
+        Used                                           : 0 MiB
+        Free                                           : 0 MiB
+    ECC Mode
+        Current                                        : Disabled
+        Pending                                        : Disabled
+    ECC Errors
+        Volatile
+            SRAM Correctable                           : N/A
+            SRAM Uncorrectable                         : N/A
+            DRAM Correctable                           : N/A
+            DRAM Uncorrectable                         : N/A
+        Aggregate
+            SRAM Correctable                           : N/A
+            SRAM Uncorrectable                         : N/A
+            DRAM Correctable                           : N/A
+            DRAM Uncorrectable                         : N/A
+    Retired Pages
+        Single Bit ECC                                 : 0
+        Double Bit ECC                                 : 0
+        Pending Page Blacklist                         : No
+    Remapped Rows                                      : N/A
+
