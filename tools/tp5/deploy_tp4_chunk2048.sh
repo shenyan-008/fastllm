@@ -13,7 +13,7 @@
 # ============================================================================
 set -u
 
-ROOT=/mnt/nvme/LLM/0925/fastllm-tp5-pp2
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 PYTHON=/home/sy/miniconda3/envs/fastllm6/bin/python
 BUILD_TOOLS="$ROOT/build-sm75/fastllm-defense/tools"
 LIB="$BUILD_TOOLS/ftllm/libfastllm_tools.so"

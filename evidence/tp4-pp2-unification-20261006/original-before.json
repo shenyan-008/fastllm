@@ -1,0 +1,8 @@
+{
+  "origin": "/mnt/nvme/LLM/0925/fastllm",
+  "base_master": "d255fcb42ef92b3e0fc7931f3601ff860e58a969",
+  "original_status": " M evidence/tools/paged_spill_ownership_probe.cpp\n",
+  "original_diff_sha256": "2f519a7f4d32b166c84fc4ab800332729241c0ff161125832bb29710c8d921c0",
+  "clone": "/mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006",
+  "branch": "feat/qwen38-tp4-pp2-unified-master"
+}

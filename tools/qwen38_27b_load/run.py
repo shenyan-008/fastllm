@@ -3,7 +3,7 @@ import argparse,csv,hashlib,json,os,re,signal,subprocess,sys,threading,time
 from pathlib import Path
 from urllib import request
 from concurrent.futures import ThreadPoolExecutor,as_completed
-ROOT=Path("/mnt/nvme/LLM/0925/fastllm-tp5-pp2"); OUTROOT=ROOT/"evidence/qwen38-27b-load-speedup-20261005"
+ROOT=Path(__file__).resolve().parents[2]; OUTROOT=ROOT/"evidence/qwen38-27b-load-speedup-20261005"
 MODEL=Path("/mnt/nvme/Qwen/Qwen3.8-27B-FP8"); DRAFT=Path("/mnt/nvme/z-lab/Qwen3.8-27B-DFlash2")
 PY=Path("/home/sy/miniconda3/envs/fastllm5/bin/python"); LIB=ROOT/"build-sm75/fastllm-defense/tools/ftllm/libfastllm_tools.so"
 PROMPT=ROOT.parent/"测试/prompt.txt"; MARK="部署验收完成，校验码27B-DFlash2可靠。"; MIN_AVAIL=8*1024*1024; MAX_RSS=24*1024*1024

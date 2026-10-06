@@ -5,7 +5,7 @@
 # 规则: 只检查本次要用的 8 卡；非空闲就等，绝不碰别人的进程。
 # ============================================================================
 set -u
-ROOT=/mnt/nvme/LLM/0925/fastllm-tp5-pp2
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 GPUS="0,1,2,3,5,6,7,8"
 LOG="$ROOT/logs/wait-run-tp4-chunk2048.log"
 mkdir -p "$ROOT/logs"

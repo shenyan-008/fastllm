@@ -2,7 +2,7 @@
 # 向已运行的 PP2 服务发预填充测试请求，并抓速度与 MTP 事件。
 # 用法: bash send_prefill_test.sh [prompt文件] [max_tokens]
 set -u
-ROOT=/mnt/nvme/LLM/0925/fastllm-tp5-pp2
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 PROMPT="${1:-$ROOT/evidence/pp2-prefill-random200/prompt-random200.txt}"
 MAXTOK="${2:-8}"
 PORT=18100

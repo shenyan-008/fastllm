@@ -1,0 +1,26 @@
+[
+  {
+    "path": ".gitignore",
+    "conflicts": 1,
+    "resolution": "retain master AGENTS; union additive sections otherwise"
+  },
+  {
+    "path": "AGENTS.md",
+    "conflicts": 1,
+    "resolution": "retain master AGENTS; union additive sections otherwise"
+  },
+  {
+    "path": "CMakeLists.txt",
+    "conflicts": 1,
+    "resolution": "retain master AGENTS; union additive sections otherwise"
+  },
+  {
+    "path": "src/fastllm.cpp",
+    "conflicts": 1,
+    "resolution": "retain master AGENTS; union additive sections otherwise"
+  },
+  {
+    "path": "test/api/test_persistent_cache_drain.py",
+    "resolution": "master behavioural tests + original native drain bridge static tests"
+  }
+]

@@ -1,7 +1,7 @@
 #!/bin/bash
 # <标签> [锁定命令] [--record-long-reference | --long-reference 基线目录]
 set -euo pipefail
-ROOT=/mnt/nvme/LLM/0925/fastllm-tp5-pp2
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 LABEL="${1:?缺少标签}"
 [[ "$LABEL" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || exit 2
 shift

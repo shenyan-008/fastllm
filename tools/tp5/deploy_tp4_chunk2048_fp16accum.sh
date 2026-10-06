@@ -13,7 +13,7 @@
 # ============================================================================
 set -u
 
-ROOT=/mnt/nvme/LLM/0925/fastllm-tp5-pp2
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 PYTHON=/home/sy/miniconda3/envs/fastllm6/bin/python
 BUILD_TOOLS="$ROOT/build-sm75/fastllm-defense/tools"
 LIB="$BUILD_TOOLS/ftllm/libfastllm_tools.so"
@@ -182,7 +182,7 @@ if [ "${KEEP_ALIVE:-0}" = "1" ]; then
     log "--- KEEP_ALIVE=1：服务保持运行，不自动关 ---"
     log "  server pid=$SERVER_PID  port=$PORT"
     log "  可直接发请求，例如："
-    log "    bash /mnt/nvme/LLM/0925/fastllm-tp5-pp2/tools/tp5/send_prefill_test.sh"
+    log "    bash $ROOT/tools/tp5/send_prefill_test.sh"
     exit 0
 fi
 

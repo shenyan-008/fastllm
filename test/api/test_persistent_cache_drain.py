@@ -25,6 +25,7 @@ CPython 依赖：transformers（与验收脚本同环境）。CPU-only 机器上
     python3 test/api/test_persistent_cache_drain.py -v
 """
 import importlib.util
+import ast
 import json
 import os
 import re
