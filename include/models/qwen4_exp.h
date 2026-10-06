@@ -150,7 +150,7 @@ namespace fastllm {
                 name.find(".ple.norm_key.weight") != std::string::npos ||
                 name.find(".ple.norm_query.weight") != std::string::npos ||
                 name.find(".ple.norm_conv.weight") != std::string::npos;
-            if (!offsetNorm || data.dims.empty()) return;
+            if (!offsetNorm || data.dims.empty() || data.isGGUFData) return;
             data.ToDevice(DataDevice::CPU);
             ToDataType(data, DataType::FLOAT32);
             float *values = reinterpret_cast<float *>(data.cpuData);
@@ -171,6 +171,10 @@ namespace fastllm {
                 {1, static_cast<int>(positions.size())}, positionValues));
         }
         bool streamingTpLoad = false;
+        // GGUF rows must be restored before either PP stage splits/uploads
+        // them. Keep their CPU payloads through OnModelWeightsLoaded.
+        bool deferredGgufPipelineLoad = false;
+        bool HasGgufWeightStorage() const;
         int streamingTpGroup = -1;
         std::set<std::string> streamingTpNames;
         std::vector<std::shared_ptr<Data>> pendingMtpGateChunk;

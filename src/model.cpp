@@ -4262,6 +4262,11 @@ namespace fastllm {
             allWeightNames.insert(weightName);
             model->weight.AddEmptyWeight(weightName, {1}, DataType::FLOAT32);
             readGGUFTasks[i].weight = &model->weight.weight[weightName];
+            // Qwen4's pre-load callback chooses eager TP vs deferred GGUF
+            // layout restoration before any payload has been imported.
+            if (model->model_struct == "qwen4_exp") {
+                readGGUFTasks[i].weight->isGGUFData = true;
+            }
             readGGUFTaskDict[readGGUFTasks[i].name] = &readGGUFTasks[i];
             totalLoadBytes += ggml_nbytes(&readGGUFTasks[i].tensor);
         }

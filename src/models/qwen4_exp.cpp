@@ -1888,22 +1888,18 @@ namespace fastllm {
 #endif
     }
 
-    void Qwen4ExpModel::OnWeightsCreated(const std::set<std::string> &) {
-        const auto arch = weight.dicts.find("gguf_architecture");
-        bool officialGgufTp = false;
-        if (threadTpState && !pipelineStage1 && arch != weight.dicts.end() &&
-            arch->second == "qwen4exp") {
-            // The upstream GGUF path has a distinct packed tensor marker.
-            // NVFP4 safetensors also carries the architecture string, so do
-            // not route it through the GGUF serial loader merely by name.
-            for (const auto &item : weight.weight) {
-                if (item.second.dataType == DataType::DATA_GGUF_FORMAT &&
-                    item.second.isGGUFData) {
-                    officialGgufTp = true;
-                    break;
-                }
-            }
+    bool Qwen4ExpModel::HasGgufWeightStorage() const {
+        // GGUF F32/F16 parameters also carry this marker. An architecture
+        // string alone can occur in safetensors and must not select this path.
+        for (const auto &item : weight.weight) {
+            if (item.second.isGGUFData) return true;
         }
+        return false;
+    }
+
+    void Qwen4ExpModel::OnWeightsCreated(const std::set<std::string> &) {
+        const bool officialGgufTp = threadTpState && HasGgufWeightStorage();
+        deferredGgufPipelineLoad = officialGgufTp && pipelineStage1 != nullptr;
         streamingTpLoad = threadTpState != nullptr && !officialGgufTp;
         if (streamingTpLoad) {
             PrepareThreadTpRanks();
@@ -1914,6 +1910,7 @@ namespace fastllm {
     int Qwen4ExpModel::GetWeightLoadPriority(
             const std::string &name,
             const std::vector<std::pair<std::string, DataType>> &) const {
+        if (deferredGgufPipelineLoad) return 0;
         if (!streamingTpLoad) {
             const int layer = StreamingThreadTpExpertLayer(name);
             if (layer >= 0) return layer - block_cnt;
@@ -1938,6 +1935,7 @@ namespace fastllm {
     bool Qwen4ExpModel::ShouldLoadWeightSeriallyBeforeOthers(
             const std::string &name,
             const std::vector<std::pair<std::string, DataType>> &) const {
+        if (deferredGgufPipelineLoad) return false;
         if (!streamingTpLoad) {
             return StreamingThreadTpExpertLayer(name) >= 0 ||
                 StreamingThreadTpReplicaLayer(name) >= 0;
@@ -1947,6 +1945,7 @@ namespace fastllm {
 
     void Qwen4ExpModel::OnWeightLoadGroupStarted(
             const std::set<std::string> &names) {
+        if (deferredGgufPipelineLoad) return;
         if (!streamingTpLoad) {
             if (!threadTpState) return;
             int &current = threadTpState->loadingExpertLayer;
@@ -1982,6 +1981,7 @@ namespace fastllm {
     }
 
     void Qwen4ExpModel::OnWeightLoadGroupFinished() {
+        if (deferredGgufPipelineLoad) return;
         if (!streamingTpLoad) {
 #ifdef USE_CUDA
             if (!threadTpState || (threadTpState->loadingExpertLayer < 0 &&
