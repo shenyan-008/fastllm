@@ -1,0 +1,16 @@
+{
+  "source_head": "99a3ca7989cf669c534dbe08f85697e9c14265e6",
+  "library": "/mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006/build-unified-sm75/tools/ftllm/libfastllm_tools.so",
+  "library_sha256": "0d8a1abfd304a720a272a2c6b0f68f8d2a99210fd691fcbc4c1e1d3457b023c0",
+  "build_exit_code": 0,
+  "sm75": true,
+  "parallel_jobs": 36,
+  "build_error_count": 0,
+  "cpu_tests": {
+    "qwen4_gguf": "PASS",
+    "qwen4_streaming_norm": "PASS"
+  },
+  "cpu_test_log": "gguf-fix-cpu-tests.log",
+  "nvfp4_gpu_revalidation_after_gguf_fix": "NOT_RUN: another AI is compiling in original fastllm; prior NVFP4 default/graph full-output records reference earlier library SHA",
+  "real_gguf_pp2_e2e": "NOT_RUN"
+}

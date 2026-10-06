@@ -1,0 +1,10 @@
+Internal ctest changing into directory: /mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006/build-unified-sm75
+Test project /mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006/build-unified-sm75
+    Start 48: qwen4_gguf
+1/2 Test #48: qwen4_gguf .......................   Passed    0.78 sec
+    Start 71: qwen4_streaming_norm
+2/2 Test #71: qwen4_streaming_norm .............   Passed    0.66 sec
+
+100% tests passed, 0 tests failed out of 2
+
+Total Test time (real) =   1.46 sec

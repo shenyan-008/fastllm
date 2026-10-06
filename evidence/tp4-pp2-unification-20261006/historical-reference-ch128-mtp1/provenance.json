@@ -1,0 +1,12 @@
+{
+  "historical_source": "/mnt/nvme/LLM/0925/fastllm-tp5-pp2/evidence/tp4-pp2-latest-20261006/baseline-ch128-mtp1",
+  "files": {
+    "long_decode-r2-response.json": "9bd2a7fc8d328252278c88c3308242bf18e3e82687e4844de0244cf981860855",
+    "report.json": "be262ac70bf23d0b1dd631bdde7ba28fcea64c73164557f276a30ac0e0a4c9ba",
+    "short_decode-r2-response.json": "cc23f2aa572fa1ac5d5484be90c93010bbd5f3b05e47f2aa59ba5750d0cab9e2",
+    "manifest.json": "c163576fc20886672f18a5a41a07dc2c967da0168a32261d0a61834ab197e115",
+    "short_decode-r1-response.json": "8afb0524f54111ed3d119b114d2b524f43dcc8768cd3f84951465902e3c0407f",
+    "native-tokens.jsonl": "9aec8d08ce981e5699f3dd5af2ea3e5e5475d73553b9d1aa6e48f7e37a4f27a9",
+    "long_decode-r1-response.json": "ecb8e0e3efeabd0abb6761488b2ecc3c99fda4dc2563d63876ba10850459e7da"
+  }
+}

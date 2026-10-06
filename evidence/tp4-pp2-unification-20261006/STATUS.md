@@ -1,11 +1,19 @@
-# 统一分支验收状态（2026-10-06）
+# 统一分支验收状态（2026-10-06，设备恢复后）
 
-唯一后续工作区：/mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006。分支feat/qwen38-tp4-pp2-unified-master。基于创建时fastllm/master=d255fcb42ef92b3e0fc7931f3601ff860e58a969；merge提交5b8f98cb合入TP5/PP2基础，f03f5833合入提速3提交；已保留master SSD v4、后台恢复、GGUF、纯TP与官方接口。旧工作区仅历史备份，不继续开发。原fastllm由另一AI继续更新，本轮未写其工作树/refs/构建。
+唯一后续开发仓库：/mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006，分支 feat/qwen38-tp4-pp2-unified-master。可以继续开发；旧分支/旧工作区停止开发、保留历史备份，不删除证据。
 
-独立SM75/-j36构建通过、error0，库SHA f229d65bd90ed9ebfcf93f6742a71a40fd15ed3b56d1cd63fd3b79026610f198，实际maps已核。5项CPU测试通过：候选边界、动态TP布局、bounded读预算、阶段checkpoint/commit、hidden导出。Python drain三个静态检查通过，三个GPU缓存行为默认skip。
+Git合并已完成，无未解决冲突。创建基线 d255fcb4；5b8f98cb合入TP5/PP2基础1c730158，f03f5833合入提速491ee9b2。独立clone无objects/alternates，不依赖旧.git。原fastllm未被本轮写入，另一个AI仍在更新master。
 
-GPU回归：默认TP4×PP2（物理0,1,2,3+5,6,7,8）、MTP1、ch128、greedy、8K/prefixfalse。加载与预热通过，首个短请求完整512输出；文本、usage与历史默认基线一致，native decode22.7356tok/s。长6835-token请求只到256/6835后失败，空输出，不能称验收通过。
+设备恢复后的实测：旧未验收情况已被本轮新记录更新。默认、两阶段graph各两轮，每轮短17/长6835输入，各完整输出512，共8请求PASS。每个请求与历史同口径基线逐个核对原生token IDs、文本字节、usage、结束原因，全相等，resource_errors为空；两服务已退出，本轮清理无遗留PID。
 
-故障证据：2026-10-06 19:34:34 kernel Xid79“GPU has fallen off the bus”（PCI04/07/05等），GPU0–4随后无法查询；QSA host mirror、cuBLAS status14、cudaErrorLaunchFailure紧随出现。设备故障本身已证实，根因未定，不能排除应用路径/驱动/PCIe/PEX/供电因素。故本轮长回归未通过，不能宣称“绝对没有合并坏”。kernel原始日志、请求、响应、resource、maps、cleanup保留在gpu-default-ch128-mtp1/。
+对应源码HEAD40f89d67，实际库SHA f229d65bd90ed9ebfcf93f6742a71a40fd15ed3b56d1cd63fd3b79026610f198，core编译源码774b4f9d（后续提交为工具/证据）。证据：gpu-recovered-default-20261006-131442/、gpu-recovered-graph-20261006-132042/、recovered-default-comparison.json、recovered-graph-comparison.json。本地historical-reference-ch128-mtp1保存原生输出对照及provenance，后续比较不再依赖旧目录。
 
-本轮PID187720已退出，无自有服务/编译；18107无本轮监听。5–9可查询为0MiB/0%，0–4 UNKNOWN，不能说十卡全释放/正常。不要对UNKNOWN资源绕门禁，不自作主张reset GPU或重启系统。待设备恢复后，用本工作区tools/tp5/audit_tp4.py相同固定输入复测默认与两阶段graph完整512；之后才可确定新性能基线。2000/100目标仍未达到，不沿用旧速度作为本合并版成绩。
+默认长预填充第一/第二轮255.89/349.92tok/s；长输出21.59/21.76tok/s、短输出23.18/23.43tok/s。graph长预填充254.88/347.99tok/s；长输出42.23/45.10tok/s、短输出44.19/44.79tok/s。均ch128/MTP1，不合并不同配置的最佳值。首轮较慢、第二轮恢复，不能单凭首轮宣布确定合并退化，原因仍需profiling。2000/100目标未达到。
+
+早期Xid79脱总线失败原始记录仍在gpu-default-ch128-mtp1/。其root_cause仍UNDETERMINED，恢复后pass不等于已解释根因。不自动reset/重启、不绕UNKNOWN门禁。
+
+新增继续开发提交：f9cda691迁移P2P脚本与本地二进制（binary ignored，本地SHA已记录）；99a3ca79修复审计确认的GGUF提前上传/释放与norm重复offset问题。GGUF补丁重新SM75/-j36编译通过、error0；qwen4_gguf及qwen4_streaming_norm两项CPU回归通过，见gguf-fix-validation.json。新库SHA 0d8a1abfd304a720a272a2c6b0f68f8d2a99210fd691fcbc4c1e1d3457b023c0。统一AI正在原fastllm编译，本轮未在此期间复跑新补丁库GPU速度。NVFP4前述8请求证据先于该GGUF补丁，不可混淆测试对应提交/库。真实GGUF+PP2未做端到端验收；延后加载有更高CPU内存峰值。
+
+范围限制：PP2未完整适配master paged servingCache的双stage预留/枚举；已有SSD-disabled CloseAdmission stub兼容问题需独立修。NVFP4输出测试不能代表所有SSD/GGUF/设备组合已验收。
+
+统一合并AI提示词：MERGE-AI-PROMPT.md。它应从本新仓库分支正常merge到当前统一master，不重新启用旧开发分支、不整文件覆盖新主线能力。
