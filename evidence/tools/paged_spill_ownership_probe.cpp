@@ -78,5 +78,51 @@ int main() {
     auto zeroHash = PagedCacheManager::HashTokenPrefixPage(0, zero, 4);
     Require(zeroHash != PagedCacheManager::HashTokenPrefixPage(zeroHash, zero, 4),
             "different prefix lengths shared an identity");
+
+    // A hot hit must survive even when it was released after the cold leaf.
+    // Release order is not use order (background copies finish independently).
+    {
+        PagedCacheManager lru;
+        lru.type = PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE;
+        lru.pageLen = 4;
+        lru.SetMaxPages(2);
+        const int hot = lru.GetUnusedPageIndex(true);
+        const int cold = lru.GetUnusedPageIndex(true);
+        const std::vector<int> hotTokens{1, 2, 3, 4};
+        lru.Record(hotTokens, {hot});
+        lru.Record({5, 6, 7, 8}, {cold});
+        lru.ReleasePageIndex(cold);
+        lru.ReleasePageIndex(hot);
+        std::vector<int> hit;
+        lru.Query(hotTokens, hit, nullptr, nullptr, true);
+        lru.ReleasePageIndices(hit);
+        const int victim = lru.GetUnusedPageIndex(true);
+        Require(victim == cold, "eviction discarded the recently used GPU prefix");
+        lru.ReleasePageIndex(victim);
+    }
+    // An unpinned ancestor cannot invalidate a pinned descendant's mapping.
+    {
+        PagedCacheManager pinned;
+        pinned.type = PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE;
+        pinned.pageLen = 4;
+        pinned.SetMaxPages(2);
+        const int parent = pinned.GetUnusedPageIndex(true);
+        const int child = pinned.GetUnusedPageIndex(true);
+        const std::vector<int> tokens{1, 2, 3, 4, 5, 6, 7, 8};
+        pinned.Record(tokens, {parent, child});
+        pinned.ReleasePageIndex(parent);
+        const int victim = pinned.GetUnusedPageIndex(true);
+        Require(victim == parent && pinned.pageRefCount[child] == 1 &&
+                    pinned.pageToTrieNode.count(child) == 1,
+                "ancestor eviction invalidated an active descendant");
+        pinned.Record(tokens, {victim, child});
+        std::vector<int> restored;
+        pinned.Query(tokens, restored);
+        Require(restored == std::vector<int>({victim, child}),
+                "reinserted ancestor lost the protected descendant");
+        pinned.ReleasePageIndex(victim);
+        pinned.ReleasePageIndex(child);
+    }
+    std::cout << "T0 GPU hot-prefix LRU/pinned-descendant ownership: PASS\n";
     std::cout << "T0 page backup ownership/context/media identity: PASS\n";
 }

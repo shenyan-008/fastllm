@@ -126,15 +126,16 @@ def worker(args):
         return row
 
     try:
+        maximum = corpus.get('historical_max_tokens', 8) if args.baseline_16k else 8
         if args.worker == 'restart':
             # No artificial wait: the product must warm before serving.
-            infer('restart-first', corpus['A'])
-            infer('restart-hot', corpus['A'])
+            infer('restart-first', corpus['A'], maximum)
+            infer('restart-hot', corpus['A'], maximum)
         else:
-            infer('cold-A', corpus['A'])
-            infer('hot-A', corpus['A'])
-            infer('cold-B', corpus['B'])
-            infer('ram-A', corpus['A'])
+            infer('cold-A', corpus['A'], maximum)
+            infer('hot-A', corpus['A'], maximum)
+            infer('cold-B', corpus['B'], maximum)
+            infer('ram-A', corpus['A'], maximum)
             if args.baseline_16k:
                 # Exact historical 16K prompt, bounded pool, no debug long run.
                 # This group also exercises the product's default collective.
@@ -204,7 +205,9 @@ def main(args):
     try: source = raw.decode('utf-8')
     except UnicodeDecodeError: source = raw.decode('gbk')
     if args.baseline_16k:
-        historical = REPO/'build-rewrite/ssd-throughput-v4/ledger-l2async-20261005'
+        # The 3.940 s baseline used t1-verify-b1b/request-body.json (16009
+        # tokens), not the later ledger-l2async corpus (16012 tokens).
+        historical = REPO/'build-fastllm/ssd-throughput-v4/historical16k-b1b-20261005'
         a = json.loads((historical/'body-turn1.json').read_text())
         b = json.loads((historical/'body-turn2.json').read_text())
         for messages in (a['messages'],b['messages']):
@@ -235,16 +238,20 @@ def main(args):
         media[label] = messages
     concurrent = [[{'role':'user','content':str(i)+content[:1800]+'\n请用编号逐条说明。'}]
                   for i in range(2)]
-    write(rd/'corpus.json', {'A': a['messages'], 'B': b['messages'], 'quality': quality,
-                            'media':media,'concurrent':concurrent})
+    corpus = {'A': a['messages'], 'B': b['messages'], 'quality': quality,
+              'media':media,'concurrent':concurrent}
+    if args.baseline_16k:
+        corpus['historical_max_tokens'] = a['max_tokens']
+    write(rd/'corpus.json', corpus)
     lib = REPO/'build-rewrite/tools/ftllm/libfastllm_tools.so'
     write(rd/'manifest.json', {'library_sha256': base.sha256_file(lib),
-        'head': base._git_output(REPO,'rev-parse','HEAD'), 'tier':'T1',
+        'head': base._git_output(REPO,'rev-parse','HEAD'), 'tier':'final16k' if args.baseline_16k else 'T1',
         'tokens':args.pool_tokens, 'T0_applicable':False,
         'reason':'real KV transport, restart and outputs require CUDA',
         'roles':['off','on','restart'], 'prefix_cache':True,
         'ssd_read_on_request':False,'collective_control':'default auto' if args.baseline_16k else 'NCCL for all roles',
-        'gpu_sample_ms':100})
+        'gpu_sample_ms':100,
+        'historical_body_sha256':base.sha256_file(historical/'body-turn1.json') if args.baseline_16k else None})
     verdict = {'all_pass': False, 'roles': {}, 'failures': []}
     sampler = None
     try:
@@ -337,8 +344,13 @@ def main(args):
         gates['background_prefetch_used'] = 'prefetch: result=ready' in logs['restart']
         verdict['spill_counters'] = {key:max([int(v) for v in re.findall(r'\b'+key+r'=(\d+)',logs['on'])] or [0])
             for key in ('on_record_page','spill_success_pages','lru_evicted_pages','spill_pool_bytes','restore_hit_pages')}
-        gates['ram_spill_transport'] = 'spill restore:' in logs['on'] and all(
-            verdict['spill_counters'][key] > 0 for key in ('on_record_page','spill_success_pages','restore_hit_pages'))
+        # The 8192 compressed group proves GPU->RAM spill transport. The
+        # historical 16K performance group measures the SSD/GPU idle window
+        # and must not require a spill event that the configuration may not
+        # need to trigger.
+        if not args.baseline_16k:
+            gates['ram_spill_transport'] = 'spill restore:' in logs['on'] and all(
+                verdict['spill_counters'][key] > 0 for key in ('on_record_page','spill_success_pages','restore_hit_pages'))
         if not args.baseline_16k:
             for scene in media:
                 gates[scene+'_ids_equal'] = o[scene+'-cold']['token_ids'] == n[scene+'-cold']['token_ids'] == n[scene+'-hot']['token_ids']
