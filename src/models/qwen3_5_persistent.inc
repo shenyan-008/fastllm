@@ -1903,8 +1903,10 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         printf("[PrefixCache] enqueue: tokens=%d checkpoint=%s issued=%d queued=%zu lane=%zu snap_mb=%.2f.\n",
                length, checkpoint ? "yes" : "no", state->issued, queuedJobs + 1, laneIndex,
                job.stateBytes / 1048576.0); fflush(stdout);
+        // Match the actual paged-trie identity: ordinary text uses no extra
+        // keys even though persistent identity retains canonical text keys.
         job.writeStatuses = Qwen35ProtectSpillPrefix(model, snapshot->tokens,
-            snapshot->mediaPageKeys, length);
+            ctx->multimodalInput.empty() ? std::vector<std::string>() : snapshot->mediaPageKeys, length);
         pendingCheckpointKeys.insert(job.key);
         ++queuedJobs;
         laneQueues[laneIndex].push_back(std::move(job));
@@ -2332,11 +2334,10 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
             {"linear_chunks",linearChunks},{"speculative",speculative},
             {"speculative_bytes",(double)speculativeBytes},
             {"speculative_chunks",speculativeChunks}},true,
-            [spill = model->pagedSpillState, statuses = job.writeStatuses,
-             snapshot = job.snapshot, owner = job.state](bool durable) {
-                if (!durable) owner->failed.store(true);
-                // Keep recurrent/draft state until the actual commit ack.
-                Qwen35FinishSpillWrite(spill, statuses, durable, {snapshot, owner});
+            [spill = model->pagedSpillState, statuses = job.writeStatuses](bool durable) {
+                // The existing PrepJob already owns all packed state and KV
+                // until durability; no model tensor lifetime extends into actor.
+                Qwen35FinishSpillWrite(spill, statuses, durable);
             });
         exCommit += exMs(commitStart, exNow());
         if (published) ++committed;

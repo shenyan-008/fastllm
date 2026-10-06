@@ -29,3 +29,21 @@ CPU实际COMMIT成功、durable reuse、受理后失败回执和真实RAM淘汰�
 restart_reused=false、restart_ids_equal=false，不能交付。首请求cached=0，输出[100669]，与off/on [100669,1710]不同；重启热请求4736命中但仍输出[100669]。重启日志证明第一条启动hint先读完，第二条读取延续到首请求开始后；启动hints按提交先后、没有记录后续热命中，所以用户最后访问A，但后台先预取了B。首请求计算过程中后台GPUpromotion2688页同时发生。不能凭此单独断言最终数值根因或盲加stream fence。
 
 继续修已明确的生命周期/时序缺口：热命中以轻量任务进入既有writer，按请求时间更新既有hint元数据，后台预取最近使用前缀；GPUpromotion复用model.forwardLocker以try_lock只在安全计算间隙执行，忙则保留已读RAM而不等；完成回执捕获线性/DFlash快照至实际durable，失败保留到既有spill所有者集合。再次压缩用于真实失败后的最小修复验证，不重复旧run或16K。
+
+## r8后的最小修复
+
+r8失败与完整磁盘审计已提交4a19717a，不重跑旧目录。模型端新增热命中轻量hint任务复用已有4个writer，并以请求实际wall_ns排序现有restart-prefix-v1元数据，避免旧写入晚提交盖过最近使用A。既有forwardLocker以try_lock保护后台GPU promotion，计算忙时仍完成CPU/RAM后台读盘，不在request等SSD；未盲加restore fence。
+
+静态复核同时补齐快照所有权：之前只把page状态留到回执，线性/DFlash snapshot可能先从主缓存退出。现在真实存储回执闭包持有snapshot及ExportState；失败保留到原spill所有者集合。T0直接执行同一FinishSpillWrite验证受理后失败时实际owner字节仍在。此处仅增加所有权，未变计算/盘格式。
+
+由于r8已有真实重启失败，此次再构建/新压缩run用于修正失败，而非无理由重复已通过测试。仍不16K。跑前T0/T1范围及所有原门保持，33门集中验证。未达到严格0影响证明；旧16K窗口不冒充新库，本轮X=Y。
+
+## r9：真实无损失败，停止重启
+
+85761bb5构建r2通过，SHAa78969d65de1557b6d3663dcea555a7e08a47a4466fc139d4e625f252f1c2beb。辅助CPU探针r3缺include/blocks路径，r4产品片段全局namespace与forward声明冲突；日志和目录保留。r5按CMake实际include且置于fastllm命名空间通过，真实owner保活验证通过，GPU矩阵r9随即启动。其间收到用户“只需要快速验收，256K我做”，不跑256K或额外16K。r3产品构建是误判CPU探针状态后启动的无改动no-op，Built target，hash不变，没有新产品变更。
+
+r9在off/on质量门失败后自动停止：512输出/重复不等，logits最大差超过原0.02门；不能交付。on实际quality-cold7.504秒/quality-repeat4.953秒；disk-revisit-A只命中2048且输出[100669]，不是r8的4736正常回填。完整磁盘审计仍通过，不能按磁盘文件损坏猜测。
+
+针对已明确代码问题一起修：Capture注册持久状态时普通文本用了canonical额外键，而真实PagedCacheManager文本Query/Record使用nullptr，因此RAM状态关联失败；改用真实页池同一键。后台GPUpromotion不仅须避开forward，还须try-lock现有dictLocker确认无活请求，防止计算块之间插入整段GPU缓存。最后，actor回执不再持有和释放CUDA snapshot/ExportState，已有存储PrepJob本就拥有完整packed linear/DFlash/KV；失败保留该实际storage作业。避免CUDA tensor在SSD actor线程异步销毁。r10仍同33门压力矩阵，无放宽、无人工等盘。
+
+当前明确不能保证整体目标完成；本轮没有新16K窗口，X=Y。已发生两次产品验证失败并逐次汇报，不随机重跑，只有本段直接对应的最小修复后才新目录验收。

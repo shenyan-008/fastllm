@@ -2686,8 +2686,12 @@ struct DiskPrefixV4Store::Impl {
         bool committing = false;
         // 1c（2026-10-03）：出队前"保字节"只允许投递一次（actor 认领时会清空 staged/objects）。
         bool preserveSubmitted = false;
+        bool failureRetained = false;
     };
     std::deque<std::shared_ptr<PrepJob>> pipeline;   // 受理顺序，唯一的 FIFO
+    // Failed commits retain their canonical state and remaining staged bytes.
+    // The model's last hot copy stays protected by the failed acknowledgement.
+    std::vector<std::shared_ptr<PrepJob>> failedRetainedJobs;
     std::mutex pipelineMutex;
     std::condition_variable pipelineCv;
     std::thread prep;
@@ -2827,6 +2831,13 @@ struct DiskPrefixV4Store::Impl {
     // 本函数把这条守卫收敛到唯一入口，并在抢救失败时**点名 + 计数**（unpreservedDrops）。
     bool PreserveBeforeDropLocked(const std::shared_ptr<PrepJob> &job, const char *where) {
         if (!job) return true;
+        {
+            std::lock_guard<std::mutex> result(job->result->mutex);
+            if (job->result->finished && !job->result->ok && !job->failureRetained) {
+                failedRetainedJobs.push_back(job);
+                job->failureRetained = true;
+            }
+        }
         if (job->staged.empty() && job->objects.empty()) return true;   // 不持字节
         if (job->preserveSubmitted) return true;                       // 已交过 actor，不重复投递
         const size_t staged = job->staged.size(), objects = job->objects.size();
