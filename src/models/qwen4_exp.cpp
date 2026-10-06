@@ -10,6 +10,7 @@
 
 #include "qwen4_exp.h"
 #include "utils/load_stage_timing.h"
+#include "utils/qwen4_infer_timing.h"
 #include "qwen4_pipeline_layout.h"
 #include "qwen4_tp_sampling.h"
 
@@ -2394,6 +2395,7 @@ namespace fastllm {
     void Qwen4ExpModel::ThreadTpAllReduce(Data &data) {
 #ifdef USE_CUDA
         if (threadTpRank < 0) return;
+        qwen4_infer_timing::Scope inferTimer("allreduce");
         AssertInFastLLM(data.dataDevice == DataDevice::CUDA && data.cudaData != nullptr &&
                         data.Count(0) <= std::numeric_limits<int>::max(),
                         "Qwen4 TP reduction has invalid storage.");
@@ -2995,6 +2997,7 @@ namespace fastllm {
                     Qwen4PpTimingMicros(Qwen4PpTimingNow() - ppRankStage0Start),
                     std::memory_order_relaxed);
             }
+            qwen4_infer_timing::Emit(0, r, stageInputIds.dims[1]);
         }, stage0Errors);
         for (auto &error : stage0Errors) {
             if (error) {
@@ -3146,6 +3149,7 @@ namespace fastllm {
                     Qwen4PpTimingMicros(Qwen4PpTimingNow() - ppRankStage1Start),
                     std::memory_order_relaxed);
             }
+            qwen4_infer_timing::Emit(1, r, stageInputIds.dims[1]);
         }, stage1Errors);
         for (auto &error : stage1Errors) {
             if (error) {
@@ -4226,6 +4230,7 @@ namespace fastllm {
             Data &normalized, const std::string &prefix,
             Data &mixedInput, Data *injectionWeights,
             const Data *projectionStorage) {
+        qwen4_infer_timing::Scope inferTimer("hc_mix");
         Data lowRank, inputMix;
         Data &downWeight =
             this->weight[prefix + "input_mix_weight_down.weight"];
@@ -4295,6 +4300,7 @@ namespace fastllm {
                                       const Data &blockOutput,
                                       const Data &injectionWeights,
                                       Data &output) {
+        qwen4_infer_timing::Scope inferTimer("hc_combine");
         // The operation rounds mixed-dtype block/injection values to the
         // residual dtype internally, matching the previous explicit casts
         // without materializing temporary tensors.
@@ -4308,6 +4314,7 @@ namespace fastllm {
             const Data &injectionWeights, Data &normWeight,
             Data &output, Data &normalized,
             Data *normalizedStorage) {
+        qwen4_infer_timing::Scope inferTimer("hc_combine_norm");
         fastllm::Qwen4HyperCombineRMSNorm(
             hyperInput, blockOutput, injectionWeights, normWeight,
             this->rms_norm_eps, this->hcCount, output, normalized,
@@ -4356,6 +4363,7 @@ namespace fastllm {
                                RequestState &state,
                                Data &output,
                                const std::vector<int> *hostInputTokens) {
+        qwen4_infer_timing::Scope inferTimer("ple");
         Qwen4PpTimingScope qwen4PleTimer(qwen4PpTimingPleCopy,
                                          Qwen4PpTimingEnabled());
         AssertInFastLLM(inputIds.dims.size() == 2 && inputIds.dims[0] == 1,
@@ -6628,6 +6636,7 @@ namespace fastllm {
                                           Data &output,
                                           Data *qsaRawKeyCapture,
                                           int decodeReserveTokens) {
+        qwen4_infer_timing::Scope inferTimer("full_attention");
         RunFullAttentionWithPrefix(
             layer,
             languagePrefix + "layers." + std::to_string(layer) +
@@ -6863,6 +6872,7 @@ namespace fastllm {
                                             Data *alphaCapture,
                                             Data *betaCapture,
                                             Data *recurrentStateOutput) {
+        qwen4_infer_timing::Scope inferTimer("linear_attention");
         const std::string linear = languagePrefix + "layers." +
             std::to_string(layer) + ".linear_attn.";
         const int batch = input.dims[0];
@@ -7275,6 +7285,7 @@ namespace fastllm {
             std::vector<Data *> &moeWeights,
             std::vector<Data *> &moeBiass,
             const Data &input, Data &output, bool reduceOutput) {
+        qwen4_infer_timing::Scope inferTimer("moe");
         Qwen4PpTimingScope qwen4MoeScopeTimer(qwen4PpTimingTarget,
                                               Qwen4PpTimingEnabled());
         const int batch = input.dims[0];
@@ -8708,6 +8719,8 @@ namespace fastllm {
             Data *sampledTokenIds,
             Data *sampledTokenValues,
             int sampledTokenOffset) {
+        qwen4_infer_timing::DraftGuard inferDraft;
+        qwen4_infer_timing::Scope inferTimer("forward");
         // Rejection replay can finish on an earlier pipeline device.
         ApplyDeviceMap(this->deviceMap, this->block_cnt, this->block_cnt);
         const int sequence = (int)inputTokens.size();
@@ -12375,6 +12388,7 @@ namespace fastllm {
             const std::vector<int> *hostInputTokens,
             bool materializeCausalMaskOnGraphFallback,
             const Data *precomputedEmbedding) {
+        qwen4_infer_timing::Scope inferTimer("forward");
         Qwen4MtpGdnModeGuard mtpGdnMode(decodeEquivalentGdn);
         AssertInFastLLM(batch == 1 && inputIds.dims.size() == 2 &&
                         inputIds.dims[0] == 1,
