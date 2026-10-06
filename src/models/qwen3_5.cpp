@@ -1629,6 +1629,14 @@ namespace fastllm {
             return value != nullptr && Qwen35MoeIsTrueString(value);
         }
 
+        // 实验开关：把长 prompt 的分块预填并进批路径（多请求 chunk 同批推进）。
+        // 默认关闭；关闭时行为与改动前完全一致。
+        static bool Qwen35BatchPrefillEnabled() {
+            const char *value =
+                std::getenv("FASTLLM_QWEN35_BATCH_PREFILL");
+            return value != nullptr && Qwen35MoeIsTrueString(value);
+        }
+
         struct Qwen35GpuTokenHandoffControl {
             Data cudaTokens[2] = {
                 Data(DataType::FLOAT32), Data(DataType::FLOAT32)
@@ -10918,11 +10926,26 @@ namespace fastllm {
         // sum of unrelated short prompts needlessly splits, for example, 32
         // 92-token requests into 22 + 10 prefills.  Preserve an explicit user
         // chunk limit, otherwise use the model's normal aggregate budget.
-        if (this->chunkedPrefillSize >= 0) {
-            return this->chunkedPrefillSize;
+        int limit = this->chunkedPrefillSize >= 0
+            ? this->chunkedPrefillSize
+            : std::max(this->GetChunkedPrefillSize(),
+                       this->defaultChunkedPrefillSize);
+        // FASTLLM_QWEN35_BATCH_PREFILL：分块预填并进批路径时，单前向要能装下
+        // 多个请求的分块。默认预算（未显式设 --chunked_prefill_size 时 = 一个
+        // 分块 2048）会让长 prompt 一轮只推进一个请求，等于没并发。这里把预算
+        // 抬到"分块上限 × 可同批分块数"。工作区大小由 servingPrefillTokenLimit
+        // (= 本函数) 决定，AutoWarmup 会自动按同一预算预留，无需另改。
+        // 默认关闭；关闭时行为与改动前完全一致。
+        if (Qwen35BatchPrefillEnabled()) {
+            const int chunkCap = HasDFlashWeights()
+                ? std::max(1, std::min(this->GetChunkedPrefillSize(),
+                                       QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE))
+                : std::max(1, this->GetChunkedPrefillSize());
+            const int maxChunks = this->maxBatch > 0
+                ? std::min(this->maxBatch, 4) : 4;
+            limit = std::max(limit, chunkCap * maxChunks);
         }
-        return std::max(this->GetChunkedPrefillSize(),
-                        this->defaultChunkedPrefillSize);
+        return limit;
     }
 
     void Qwen3_5Model::PrepareMultimodalPrefixCache(ResponseContext *context) {
@@ -23353,6 +23376,7 @@ namespace fastllm {
             eraseMtpCache(ctx);
             ctx->currentTokens = ctx->allTokens;
             ctx->preTokens = 0;
+            ctx->prefillRemain = (int)ctx->allTokens.size();
             ctx->cacheLen = 0;
             ctx->intParams.clear();
         };
@@ -23951,6 +23975,7 @@ namespace fastllm {
                 ctx->currentTokens.begin(),
                 ctx->currentTokens.begin() + cachedLen);
             ctx->cacheLen = cachedLen;
+            ctx->prefillRemain = (int)ctx->currentTokens.size();
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
             model->OnPersistentPrefixRestored(ctx);
 #endif
@@ -24334,6 +24359,12 @@ namespace fastllm {
             int selectedPrefillTokens = 0;
             const int batchedPrefillTokenLimit =
                 model->GetBatchedPrefillTokenLimit();
+            // 实验：长 prompt 分块预填并进批路径（默认关）。
+            const bool batchPrefillResume = Qwen35BatchPrefillEnabled();
+            const int batchPrefillChunkCap = schedulerUsesDFlash ?
+                std::max(1, std::min(prefillChunkSize,
+                                     QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE)) :
+                prefillChunkSize;
             bool selectedNeedLastTokens = false;
             bool selectedIsPrompt = false;
             bool selectedMultimodal = false;
@@ -24410,10 +24441,12 @@ namespace fastllm {
                     eraseMtpCache(ctx);
                     continue;
                 }
-                if (ctx->preTokens > 0) {
+                const bool ctxNeedsPrefill = batchPrefillResume ?
+                    (ctx->prefillRemain > 0) : (ctx->preTokens == 0);
+                if (!ctxNeedsPrefill) {
                     currentActivate++;
                 }
-                if (ctx->preTokens == 0) {
+                if (ctxNeedsPrefill) {
                     hasPrefill = true;
                 }
                 orders.push_back({-scheduledDecodeTokens(ctx), it.first, ctx});
@@ -24542,10 +24575,14 @@ namespace fastllm {
                     if (ctx == nullptr || ctx->isEnding) {
                         continue;
                     }
-                    if (isPrompt && ctx->preTokens != 0) {
+                    if (isPrompt && (batchPrefillResume ?
+                                     (ctx->prefillRemain <= 0) :
+                                     (ctx->preTokens != 0))) {
                         continue;
                     }
-                    if (!isPrompt && ctx->preTokens == 0) {
+                    if (!isPrompt && (batchPrefillResume ?
+                                      (ctx->prefillRemain > 0) :
+                                      (ctx->preTokens == 0))) {
                         continue;
                     }
                     if (!isPrompt && !seqLens.empty() &&
@@ -24563,6 +24600,10 @@ namespace fastllm {
 
                     int scheduledTokens = isPrompt ?
                         (int)ctx->currentTokens.size() : scheduledDecodeTokens(ctx);
+                    if (batchPrefillResume && isPrompt) {
+                        scheduledTokens = std::max(1, std::min(
+                            scheduledTokens, batchPrefillChunkCap));
+                    }
                     if (isPrompt && gpuTokenHandoffConfigured &&
                         !seqLens.empty() &&
                         (scheduledTokens > prefillChunkSize ||
@@ -24570,9 +24611,12 @@ namespace fastllm {
                              batchedPrefillTokenLimit)) {
                         continue;
                     }
+                    const int promptEndTokens = (isPrompt && batchPrefillResume) ?
+                        (ctx->cacheLen + ctx->preTokens + scheduledTokens) :
+                        (ctx->cacheLen + scheduledTokens);
                     if ((maxTotalLens > 0 &&
-                         ctx->cacheLen + scheduledTokens > maxTotalLens) ||
-                        ctx->cacheLen + scheduledTokens > model->max_positions) {
+                         promptEndTokens > maxTotalLens) ||
+                        promptEndTokens > model->max_positions) {
                         ctx->isEnding = true;
                         ctx->error = ResponseContextErrorPromptTooLong;
                         continue;
@@ -24610,6 +24654,10 @@ namespace fastllm {
                         }
                         scheduledTokens =
                             (int)ctx->currentTokens.size();
+                        if (batchPrefillResume) {
+                            scheduledTokens = std::max(1, std::min(
+                                scheduledTokens, batchPrefillChunkCap));
+                        }
                         // Prefix restore has already acquired its pages.
                         // Keep only still-unallocated needs for this batch.
                         accumulatePagedManagerNeeds(selectedPrefillPageNeeds,
@@ -24706,7 +24754,14 @@ namespace fastllm {
                             ctx->preTokens += seqLen;
                         }
                     } else {
-                        if (ctx->preTokens == 0) {
+                        if (batchPrefillResume) {
+                            ctx->intParams["add_special_tokens"] =
+                                (ctx->cacheLen > 0 || ctx->preTokens > 0) ?
+                                    false : ctx->generationConfig.add_special_tokens;
+                            ctx->intParams["promptLen"] =
+                                ctx->cacheLen + ctx->preTokens + scheduledTokens;
+                            ctx->intParams["index"] = 0;
+                        } else if (ctx->preTokens == 0) {
                             ctx->intParams["add_special_tokens"] =
                                 ctx->cacheLen > 0 ? false : ctx->generationConfig.add_special_tokens;
                             ctx->intParams["promptLen"] =
@@ -24717,9 +24772,14 @@ namespace fastllm {
                         }
                         Data inputIds, attentionMask, curPositionIds;
                         std::vector<std::vector<float> > tokens(1);
-                        tokens[0].reserve(ctx->currentTokens.size());
-                        for (int token : ctx->currentTokens) {
-                            tokens[0].push_back((float)token);
+                        const int promptFeedTokens =
+                            (batchPrefillResume && isPrompt) ?
+                            std::min(scheduledTokens,
+                                     (int)ctx->currentTokens.size()) :
+                            (int)ctx->currentTokens.size();
+                        tokens[0].reserve(promptFeedTokens);
+                        for (int ti = 0; ti < promptFeedTokens; ti++) {
+                            tokens[0].push_back((float)ctx->currentTokens[ti]);
                         }
                         model->FillLLMInputs(tokens, ctx->intParams,
                                              inputIds, attentionMask, curPositionIds);
@@ -24745,6 +24805,17 @@ namespace fastllm {
                             positionIds.back()->CopyFrom(curPositionIds);
                         }
                         ctx->preTokens += seqLens.back();
+                        if (batchPrefillResume && isPrompt) {
+                            const int fedTokens = seqLens.back();
+                            if (fedTokens > 0 &&
+                                fedTokens <= (int)ctx->currentTokens.size()) {
+                                ctx->currentTokens.erase(
+                                    ctx->currentTokens.begin(),
+                                    ctx->currentTokens.begin() + fedTokens);
+                            }
+                            ctx->prefillRemain =
+                                std::max(0, ctx->prefillRemain - fedTokens);
+                        }
                     }
 
                     for (int i = 0; i < model->block_cnt; i++) {
@@ -24752,7 +24823,8 @@ namespace fastllm {
                                                                &ctx->pastKeyValues[i].second));
                     }
                     bool canKeepBatchingPrompt =
-                        isPrompt && gpuTokenHandoffConfigured &&
+                        isPrompt &&
+                        (gpuTokenHandoffConfigured || batchPrefillResume) &&
                         !selectedMultimodal &&
                         scheduledTokens <= prefillChunkSize &&
                         selectedPrefillTokens <= batchedPrefillTokenLimit;
@@ -25626,6 +25698,11 @@ namespace fastllm {
                     const std::vector<int> &curAcceptedTokens =
                         i < (int)acceptedTokenLists.size() ?
                             acceptedTokenLists[i] : emptyAcceptedTokens;
+                    // 分块预填：本批只推进了一块，采样出的 token 无意义，
+                    // 不得入队/追加历史/切换到解码态。
+                    const bool partialPrefill = batchPrefillResume &&
+                        selectedIsPrompt && ctx->prefillRemain > 0;
+                    if (!partialPrefill) {
                     for (int tokenIndex = 0; tokenIndex < (int)curAcceptedTokens.size(); tokenIndex++) {
                         int curRet = curAcceptedTokens[tokenIndex];
                         if (curRet == model->eos_token_id ||
@@ -25681,6 +25758,7 @@ namespace fastllm {
                         } else {
                             ctx->currentTokens.assign(1, curAcceptedTokens.back());
                         }
+                    }
                     }
                 }
                 model->dictCV.notify_all();
