@@ -1,3 +1,9 @@
+## 用户纠正后的最终仓库目标（2026-10-06）
+
+最终统一仓库与后续开发基准是 `/mnt/nvme/LLM/0925/fastllm` 的 master。`/mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006` 是待合入来源仓库，不是最终唯一开发仓库。此前独立分支内已合并，并不表示进入总 master。来源交接点e2930717已完成代码、证据和文档提交；本次纠正提交需一并接收。
+
+目标仓库正由用户指定的统一AI处理其它分支，因此本会话不并发改动其master。先让该AI从来源分支 `feat/qwen38-tp4-pp2-unified-master` 完成正常合并并核验；成功后后续开发切到 `/mnt/nvme/LLM/0925/fastllm`，来源独立目录和旧目录保留备份。不能把“待合入”说成“已经合入”，也不能继续以独立目录为永久开发基准。
+
 你接手本轮 fastllm 版本统一合并。请从当前 master 合并下列独立仓库的分支，最终统一到 master；不要从旧 fastllm-tp5-pp2 再起一套分支。
 
 来源仓库：/mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006
@@ -27,3 +33,5 @@
 续接开发入口：根AGENT_HANDOFF.md和同目录CONTINUE-PROMPT.md；根状态已从旧27B任务更新，旧原文在documents-before-final-handoff/。完整调研资产位于historical-research/，当前实施进度为RESEARCH-CURRENT.md。
 
 交接检查点标签：handoff/qwen38-tp4-pp2-unified-20261006。合入总master时，根状态文档需与其它分支的任务索引整合，不能用本分支单任务状态覆盖其它已验收成果的交接。
+
+本次纠正优先级：最终开发切至目标fastllm/master；来源目录只待合入和备份。合并成功后请更新目标任务交接，记录目标最终merge HEAD和新构建SHA，并通知接续优化AI；不能仅交付来源独立分支就称用户统一目标完成。

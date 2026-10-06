@@ -62,3 +62,4 @@ EXP|2026-10-05|27B有界下一层raw读取/当前层上传成功：同window4读
 
 EXP|2026-10-06|统一分支独立clone从创建master=d255fcb4合入TP5/PP2及图提速，恢复GPU后旧库f229d65b默认+双graph两轮短17/长6835各完整512，共8请求native/text/usage/finish全等。新GGUF补丁99a3ca79库0d8a1abf只构建+2CPU通过，GPU补验待做；不能混淆库与验收。唯一开发fastllm-tp4-pp2-unified-20261006/feat/qwen38-tp4-pp2-unified-master，旧文档归档、新交接及研究索引更新。|版本统一/完整输出/交接
 ERR|2026-10-06|旧根AGENT_HANDOFF/CURRENT_STATE/TASK_STATUS仍指27B及旧工作区，已归档并替换当前任务；历史Triton3.2依赖未在新tools/tp5/deps/triton32，不能直接--triton或误用环境3.8；首轮prefill255/热轮350不构成闭合部署或合并因果，Xid79根因仍UNDETERMINED。|过时文档/依赖/验收范围
+ERR|2026-10-06|用户纠正最终统一目标为/mnt/nvme/LLM/0925/fastllm；独立unified目录仅待合入来源，先前称唯一开发仓库有误。来源分支内merge完成不等于进入总master，统一AI合入后才在目标继续开发。|仓库目标/合并状态/交接纠正

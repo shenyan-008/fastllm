@@ -1,6 +1,12 @@
+## 用户纠正后的最终仓库目标（2026-10-06）
+
+最终统一仓库与后续开发基准是 `/mnt/nvme/LLM/0925/fastllm` 的 master。`/mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006` 是待合入来源仓库，不是最终唯一开发仓库。此前独立分支内已合并，并不表示进入总 master。来源交接点e2930717已完成代码、证据和文档提交；本次纠正提交需一并接收。
+
+目标仓库正由用户指定的统一AI处理其它分支，因此本会话不并发改动其master。先让该AI从来源分支 `feat/qwen38-tp4-pp2-unified-master` 完成正常合并并核验；成功后后续开发切到 `/mnt/nvme/LLM/0925/fastllm`，来源独立目录和旧目录保留备份。不能把“待合入”说成“已经合入”，也不能继续以独立目录为永久开发基准。
+
 # 统一分支验收状态（2026-10-06，设备恢复后）
 
-唯一后续开发仓库：/mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006，分支 feat/qwen38-tp4-pp2-unified-master。可以继续开发；旧分支/旧工作区停止开发、保留历史备份，不删除证据。
+待合入来源仓库：/mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006，分支 feat/qwen38-tp4-pp2-unified-master。可以继续开发；旧分支/旧工作区停止开发、保留历史备份，不删除证据。
 
 Git合并已完成，无未解决冲突。创建基线 d255fcb4；5b8f98cb合入TP5/PP2基础1c730158，f03f5833合入提速491ee9b2。独立clone无objects/alternates，不依赖旧.git。原fastllm未被本轮写入，另一个AI仍在更新master。
 
