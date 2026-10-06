@@ -24360,7 +24360,7 @@ namespace fastllm {
             const int batchedPrefillTokenLimit =
                 model->GetBatchedPrefillTokenLimit();
             // 实验：长 prompt 分块预填并进批路径（默认关）。
-            const bool batchPrefillResume = Qwen35BatchPrefillEnabled();
+            bool batchPrefillResume = Qwen35BatchPrefillEnabled();
             const int batchPrefillChunkCap = schedulerUsesDFlash ?
                 std::max(1, std::min(prefillChunkSize,
                                      QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE)) :
@@ -24387,6 +24387,22 @@ namespace fastllm {
             decodePositionIds.reserve(mtpSchedulerLanes);
 
             std::unique_lock<std::mutex> dictLocker(model->dictLocker);
+            // The experimental chunked path updates the text-token cursor on
+            // each partial forward. Multimodal forwarding owns an additional
+            // image/video embedding cursor and must stay on the established
+            // whole-prompt path until that cursor has a matching chunk model.
+            // Disable the experiment for this scheduler pass when any pending
+            // request carries media; this preserves the default multimodal
+            // contract instead of consuming only part of its embeddings.
+            if (batchPrefillResume) {
+                for (const auto &pending : model->responseContextDict.dicts) {
+                    if (pending.second != nullptr &&
+                        !pending.second->multimodalInput.empty()) {
+                        batchPrefillResume = false;
+                        break;
+                    }
+                }
+            }
             auto &forwardLocker = model->forwardLocker;
             std::vector<int> forcedGpuTokenHandoffHandles;
             std::set<int> gpuTokenHandoffDiscardedCacheHandles;

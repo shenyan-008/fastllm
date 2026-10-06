@@ -82,7 +82,7 @@ def worker(args):
     from ftllm import llm, util
     rd = args.run_dir
     corpus = json.loads((rd.parent / 'corpus.json').read_text())
-    argv = [MODEL, '--tp', '0,1,2,3', '--gpu_mem_ratio', '0.96',
+    argv = [MODEL, '--tp', args.target_tp, '--gpu_mem_ratio', '0.96',
         '--kv_cache_dtype', 'fp8_e4m3', '--prefix_cache', 'true', '--tokens', str(args.pool_tokens),
         '--speculative_algorithm', 'dflash', '--speculative_draft_model_path', DRAFT,
         '--image_embedding_cache', '2g', '--max_batch', '8', '--low_gpu_mem']
@@ -274,7 +274,8 @@ def main(args):
     lib = REPO/'build-rewrite/tools/ftllm/libfastllm_tools.so'
     write(rd/'manifest.json', {'library_sha256': base.sha256_file(lib),
         'head': base._git_output(REPO,'rev-parse','HEAD'), 'tier':'final16k' if args.baseline_16k else 'T1',
-        'tokens':args.pool_tokens, 'T0_applicable':False,
+        'tokens':args.pool_tokens, 'target_tp':args.target_tp,
+        'batch_prefill':args.batch_prefill, 'T0_applicable':False,
         'reason':'real KV transport, restart and outputs require CUDA',
         'roles':['off','on','restart'], 'prefix_cache':True,
         'ssd_read_on_request':False,'collective_control':'product default',
@@ -304,6 +305,8 @@ def main(args):
                 'FASTLLM_MULTIMODAL_PREFIX_CACHE':'1','FASTLLM_CUDA_SERVING_WARMUP':'1',
                 'FASTLLM_PREFIX_CACHE_SPILL_STATS':'1',
                 'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1'})
+            if args.batch_prefill:
+                env['FASTLLM_QWEN35_BATCH_PREFILL'] = '1'
             # Exercise the product default; no test-side NCCL override.
             env.pop('FASTLLM_CUDA_CUSTOM_ALLREDUCE',None)
             if args.durability_pressure and role != 'off':
@@ -317,7 +320,9 @@ def main(args):
                 env[key] = str(phase/directory)
             with (phase/'worker.log.txt').open('x') as log:
                 command = [PY,'-B',str(Path(__file__).resolve()),'--worker',role,
-                    '--run-dir',str(phase),'--pool-tokens',str(args.pool_tokens)]
+                    '--run-dir',str(phase),'--pool-tokens',str(args.pool_tokens),
+                    '--target-tp',args.target_tp]
+                if args.batch_prefill: command.append('--batch-prefill')
                 if args.baseline_16k: command.append('--baseline-16k')
                 if args.durability_pressure: command.append('--durability-pressure')
                 if args.baseline_16k and role == 'restart':
@@ -445,5 +450,7 @@ if __name__ == '__main__':
     parser.add_argument('--pool-tokens',type=int,default=8192)
     parser.add_argument('--baseline-16k',action='store_true')
     parser.add_argument('--durability-pressure',action='store_true')
+    parser.add_argument('--target-tp',default='0,1,2,3')
+    parser.add_argument('--batch-prefill',action='store_true')
     parsed = parser.parse_args()
     raise SystemExit(worker(parsed) if parsed.worker else main(parsed))
