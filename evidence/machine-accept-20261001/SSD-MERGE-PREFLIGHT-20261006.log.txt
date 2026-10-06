@@ -1,0 +1,67 @@
+{
+  "master": "ec832fe9d433918d43e3c937edfb0ace2af46750",
+  "ssd": "c25c9d8c74bda1e391503e12e2297358280765c8",
+  "base": "9cc7d06953dbe8ba9a2438e3cceb3c5897253d47",
+  "three_way_text_checks": [
+    {
+      "path": "CMakeLists.txt",
+      "conflict_hunks": 0,
+      "stderr": ""
+    },
+    {
+      "path": "include/devices/cuda/fastllm-cuda.cuh",
+      "conflict_hunks": 0,
+      "stderr": ""
+    },
+    {
+      "path": "include/fastllm.h",
+      "conflict_hunks": 0,
+      "stderr": ""
+    },
+    {
+      "path": "include/models/basellm.h",
+      "conflict_hunks": 0,
+      "stderr": ""
+    },
+    {
+      "path": "include/models/qwen3_5.h",
+      "conflict_hunks": 1,
+      "stderr": ""
+    },
+    {
+      "path": "src/devices/cuda/fastllm-cuda.cu",
+      "conflict_hunks": 0,
+      "stderr": ""
+    },
+    {
+      "path": "src/fastllm.cpp",
+      "conflict_hunks": 0,
+      "stderr": ""
+    },
+    {
+      "path": "src/models/basellm.cpp",
+      "conflict_hunks": 1,
+      "stderr": ""
+    },
+    {
+      "path": "src/models/qwen3_5.cpp",
+      "conflict_hunks": 1,
+      "stderr": ""
+    },
+    {
+      "path": "tools/fastllm_pytools/llm.py",
+      "conflict_hunks": 0,
+      "stderr": ""
+    },
+    {
+      "path": "tools/fastllm_pytools/util.py",
+      "conflict_hunks": 0,
+      "stderr": ""
+    },
+    {
+      "path": "tools/src/pytools.cpp",
+      "conflict_hunks": 1,
+      "stderr": ""
+    }
+  ]
+}

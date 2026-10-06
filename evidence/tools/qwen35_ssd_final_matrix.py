@@ -82,7 +82,7 @@ def worker(args):
     rd = args.run_dir
     corpus = json.loads((rd.parent / 'corpus.json').read_text())
     argv = [MODEL, '--tp', '0,1,2,3', '--gpu_mem_ratio', '0.96',
-        '--kv_cache_dtype', 'fp8_e4m3', '--prefix_cache', 'true', '--tokens', '8192',
+        '--kv_cache_dtype', 'fp8_e4m3', '--prefix_cache', 'true', '--tokens', str(args.pool_tokens),
         '--speculative_algorithm', 'dflash', '--speculative_draft_model_path', DRAFT,
         '--image_embedding_cache', '2g', '--max_batch', '8', '--low_gpu_mem']
     if args.worker != 'off':
@@ -135,6 +135,13 @@ def worker(args):
             infer('hot-A', corpus['A'])
             infer('cold-B', corpus['B'])
             infer('ram-A', corpus['A'])
+            if args.baseline_16k:
+                # Exact historical 16K prompt, bounded pool, no debug long run.
+                # This group also exercises the product's default collective.
+                result['drain_ok'] = model.wait_persistent_prefix_cache(30)
+                if not result['drain_ok']: raise RuntimeError('persistent writer did not drain')
+                result['success'] = True
+                return 0
             # A genuinely long deterministic output checks generated token IDs.
             quality = [{'role':'user','content': corpus['quality']}]
             infer('quality-cold', quality, 512, 512)
@@ -196,13 +203,23 @@ def main(args):
     raw = (REPO.parent/'测试/prompt.txt').read_bytes()
     try: source = raw.decode('utf-8')
     except UnicodeDecodeError: source = raw.decode('gbk')
-    a,_ = base.request_body(tokenizer,source,1006,5120,variant=0)
-    b,_ = base.request_body(tokenizer,source,1006,5120,variant=1)
+    if args.baseline_16k:
+        historical = REPO/'build-rewrite/ssd-throughput-v4/ledger-l2async-20261005'
+        a = json.loads((historical/'body-turn1.json').read_text())
+        b = json.loads((historical/'body-turn2.json').read_text())
+        for messages in (a['messages'],b['messages']):
+            ids = tokenizer.apply_chat_template(messages,tokenize=True,
+                add_generation_prompt=True,enable_thinking=False)
+            count = len(ids['input_ids']) if hasattr(ids,'keys') else len(ids)
+            if count+64 > args.pool_tokens*4//5: raise RuntimeError('16K group exceeds bounded pool')
+    else:
+        a,_ = base.request_body(tokenizer,source,1006,5120,variant=0)
+        b,_ = base.request_body(tokenizer,source,1006,5120,variant=1)
     quality = a['messages'][0]['content'] + '\n请连续输出至少600行编号说明。不要省略，不要提前结束。'
     quality_ids = tokenizer.apply_chat_template([{'role':'user','content':quality}],
         tokenize=True,add_generation_prompt=True,enable_thinking=False)
     quality_count = len(quality_ids['input_ids']) if hasattr(quality_ids,'keys') else len(quality_ids)
-    if quality_count + 512 > 8192 * 4 // 5:
+    if quality_count + 512 > args.pool_tokens * 4 // 5:
         raise RuntimeError('quality request exceeds compressed budget')
     content = a['messages'][0]['content']
     thirds = [content[:len(content)//3],content[len(content)//3:2*len(content)//3],
@@ -223,10 +240,10 @@ def main(args):
     lib = REPO/'build-rewrite/tools/ftllm/libfastllm_tools.so'
     write(rd/'manifest.json', {'library_sha256': base.sha256_file(lib),
         'head': base._git_output(REPO,'rev-parse','HEAD'), 'tier':'T1',
-        'tokens':8192, 'T0_applicable':False,
+        'tokens':args.pool_tokens, 'T0_applicable':False,
         'reason':'real KV transport, restart and outputs require CUDA',
         'roles':['off','on','restart'], 'prefix_cache':True,
-        'ssd_read_on_request':False,'collective_control':'NCCL for all roles',
+        'ssd_read_on_request':False,'collective_control':'default auto' if args.baseline_16k else 'NCCL for all roles',
         'gpu_sample_ms':100})
     verdict = {'all_pass': False, 'roles': {}, 'failures': []}
     sampler = None
@@ -256,13 +273,16 @@ def main(args):
                 'FASTLLM_CUDA_CUSTOM_ALLREDUCE':'off',
                 'FASTLLM_PREFIX_CACHE_SPILL_STATS':'1',
                 'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1'})
+            if args.baseline_16k: env.pop('FASTLLM_CUDA_CUSTOM_ALLREDUCE',None)
             for key, directory in [('TMPDIR','tmp'),('CUDA_CACHE_PATH','cuda-cache'),
                 ('XDG_CACHE_HOME','xdg-cache'),('TRITON_CACHE_DIR','triton-cache')]:
                 (phase/directory).mkdir()
                 env[key] = str(phase/directory)
             with (phase/'worker.log.txt').open('x') as log:
-                proc = subprocess.Popen([PY,'-B',str(Path(__file__).resolve()),'--worker',role,
-                    '--run-dir',str(phase)],env=env,cwd=REPO,stdout=log,stderr=subprocess.STDOUT)
+                command = [PY,'-B',str(Path(__file__).resolve()),'--worker',role,
+                    '--run-dir',str(phase),'--pool-tokens',str(args.pool_tokens)]
+                if args.baseline_16k: command.append('--baseline-16k')
+                proc = subprocess.Popen(command,env=env,cwd=REPO,stdout=log,stderr=subprocess.STDOUT)
             print('phase=%s pid=%d' % (role,proc.pid),flush=True)
             try:
                 proc.wait(timeout=360)
@@ -279,14 +299,14 @@ def main(args):
         gates = {
             'all_workers_succeeded':all(x.get('success') and x.get('drain_ok') for x in (off,on,restart)),
             'cold_token_ids_equal':o['cold-A']['token_ids'] == n['cold-A']['token_ids'],
-            '512_output_ids_equal':o['quality-cold']['token_ids'] == n['quality-cold']['token_ids']
-                and len(n['quality-cold']['token_ids']) == 512,
-            '512_repeat_ids_equal':n['quality-cold']['token_ids'] == n['quality-repeat']['token_ids'],
             'primary_hot_reused':n['hot-A']['statistics']['cached_input_tokens'] > 0,
             'ram_reused':n['ram-A']['statistics']['cached_input_tokens'] > 0,
             'restart_reused':r['restart-first']['statistics']['cached_input_tokens'] > 0,
             'restart_ids_equal':r['restart-first']['token_ids'] == o['cold-A']['token_ids'],
-            'pool_compressed':all(x['pool_tokens'] == 8192 for x in (off,on,restart))}
+            'pool_compressed':all(x['pool_tokens'] == args.pool_tokens for x in (off,on,restart))}
+        if not args.baseline_16k:
+            gates['512_output_ids_equal'] = o['quality-cold']['token_ids'] == n['quality-cold']['token_ids'] and len(n['quality-cold']['token_ids']) == 512
+            gates['512_repeat_ids_equal'] = n['quality-cold']['token_ids'] == n['quality-repeat']['token_ids']
         logs = {role:(rd/role/'worker.log.txt').read_text(errors='replace') for role in ('off','on','restart')}
         failure_markers = ('write_skipped:','capture skipped:','drain timeout:','drain failed:',
             'prefetch hint skipped:','preserved-not-published:','previous commit failed:',
@@ -300,19 +320,23 @@ def main(args):
             for key in ('on_record_page','spill_success_pages','lru_evicted_pages','spill_pool_bytes','restore_hit_pages')}
         gates['ram_spill_transport'] = 'spill restore:' in logs['on'] and all(
             verdict['spill_counters'][key] > 0 for key in ('on_record_page','spill_success_pages','restore_hit_pages'))
-        for scene in media:
-            gates[scene+'_ids_equal'] = o[scene+'-cold']['token_ids'] == n[scene+'-cold']['token_ids'] == n[scene+'-hot']['token_ids']
-            gates[scene+'_hot_reused'] = n[scene+'-hot']['statistics']['cached_input_tokens'] > 0
-        gates['concurrent_ids_equal'] = all(o['concurrent-'+str(i)]['token_ids'] == n['concurrent-'+str(i)]['token_ids']
+        if not args.baseline_16k:
+            for scene in media:
+                gates[scene+'_ids_equal'] = o[scene+'-cold']['token_ids'] == n[scene+'-cold']['token_ids'] == n[scene+'-hot']['token_ids']
+                gates[scene+'_hot_reused'] = n[scene+'-hot']['statistics']['cached_input_tokens'] > 0
+            gates['concurrent_ids_equal'] = all(o['concurrent-'+str(i)]['token_ids'] == n['concurrent-'+str(i)]['token_ids']
                                             and len(n['concurrent-'+str(i)]['token_ids']) == 32 for i in range(2))
         verdict['gpu_idle'] = idle_windows(rd/'gpu-samples.log.txt',verdict['roles'])
         idle = verdict['gpu_idle']
         gates['cold_idle_not_added'] = idle['on']['cold-A']['sample_count'] > 0 and idle['on']['cold-A']['max_zero_busy_seconds'] <= max(0.25,idle['off']['cold-A']['max_zero_busy_seconds']+0.15)
         gates['cold_latency_not_regressed'] = n['cold-A']['seconds'] <= o['cold-A']['seconds']*1.1+0.2
         gates['hot_latency_not_regressed'] = n['hot-A']['seconds'] <= o['hot-A']['seconds']*1.1+0.1
+        gates['hot_idle_not_added'] = idle['on']['hot-A']['max_zero_busy_seconds'] <= max(0.25,idle['off']['hot-A']['max_zero_busy_seconds']+0.15)
+        gates['restart_idle_bounded'] = idle['restart']['restart-first']['max_zero_busy_seconds'] <= 0.25
         import numpy as np
-        for label, left, right in [('on_repeat_logits',rd/'on/logits-cold.f32',rd/'on/logits-repeat.f32'),
-                                  ('off_on_logits',rd/'off/logits-cold.f32',rd/'on/logits-cold.f32')]:
+        for label, left, right in ([] if args.baseline_16k else
+                [('on_repeat_logits',rd/'on/logits-cold.f32',rd/'on/logits-repeat.f32'),
+                 ('off_on_logits',rd/'off/logits-cold.f32',rd/'on/logits-cold.f32')]):
             x,y = np.fromfile(left,dtype=np.float32),np.fromfile(right,dtype=np.float32)
             delta = float(np.max(np.abs(x-y)))
             gates[label] = bool(np.argmax(x) == np.argmax(y) and delta <= 0.02)
@@ -338,5 +362,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--run-dir',type=Path,required=True)
     parser.add_argument('--worker',choices=['off','on','restart'])
+    parser.add_argument('--pool-tokens',type=int,default=8192)
+    parser.add_argument('--baseline-16k',action='store_true')
     parsed = parser.parse_args()
     raise SystemExit(worker(parsed) if parsed.worker else main(parsed))
