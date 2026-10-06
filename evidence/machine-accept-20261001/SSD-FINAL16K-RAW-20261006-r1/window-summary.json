@@ -1,0 +1,27 @@
+{
+  "run": "final16k-20261006-r1",
+  "product_commit": "d255fcb4",
+  "all_pass": false,
+  "failed_gates": {
+    "restart_ids_equal": false
+  },
+  "historical_window_seconds": 3.94,
+  "all_five_zero_utilization_sample_seconds": 0.10619974136352539,
+  "all_five_sample_count": 24,
+  "cuda_no_kernel": {
+    "max_idle_seconds": 0.395657046,
+    "longest_gap_request_start_seconds": 0.0,
+    "first_activity_seconds": 0.395657046,
+    "interval_count": 188787
+  },
+  "cuda_no_kernel_or_transfer": {
+    "max_idle_seconds": 0.103037278,
+    "longest_gap_request_start_seconds": 0.0,
+    "first_activity_seconds": 0.103037278,
+    "interval_count": 218648
+  },
+  "restart_ttft_seconds": 0.5408563613891602,
+  "restart_seconds": 2.7546651363372803,
+  "restart_cached_tokens": 16000,
+  "measurement_limitation": "Historical X uses utilization sampling; CUDA profiler affected startup all-reduce autotune and is reported separately."
+}
