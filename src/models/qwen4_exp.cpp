@@ -2870,6 +2870,32 @@ namespace fastllm {
         std::vector<int> candidateTokens;
         std::vector<int> candidatePositions;
         bool verifying = false;
+        // ForwardBatch applies this capacity policy before target verification.
+        // PP must do it before Stage 0 builds its hidden rows, then publish the
+        // identical proposal count to every Stage 1 rank. Otherwise the hidden
+        // handoff has two rows while Stage 1 silently trims to an anchor only.
+        if (GetFastllmEnv().cudaGraph && inputIds.dims[1] == 1) {
+            int draftCount = -1;
+            for (size_t r = 0; r < stage1.ranks.size(); ++r) {
+                auto &rankModel = *stage1.ranks[r];
+                auto &cache = r == 0 ? pastKeyValues : stage1Entry->ranks[r];
+                auto local = rankModel.requestStates.find(&cache.front().first);
+                if (local == rankModel.requestStates.end() || !local->second.mtpState) {
+                    continue;
+                }
+                auto &mtp = *local->second.mtpState;
+                if (mtp.proposals.empty()) continue;
+                const int count = qwen4_pipeline::VerificationDraftCount(
+                    (int)mtp.proposals.size(),
+                    cache[rankModel.kvCacheId].first.dims[1],
+                    local->second.denseGraphWidth, rankModel.indexerBudget, true);
+                AssertInFastLLM(draftCount < 0 || draftCount == count,
+                    "Qwen4 PP2 ranks disagree on the dense verifier boundary.");
+                draftCount = count;
+                mtp.proposals.resize(count);
+                if (count == 0) mtp.targetCheckpointPrepared = false;
+            }
+        }
         if (!stage1.ranks.empty()) {
             auto stateIt = stage1.ranks[0]->requestStates.find(key);
             if (stateIt != stage1.ranks[0]->requestStates.end() &&

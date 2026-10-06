@@ -763,6 +763,11 @@ if (UNIT_TEST)
     target_link_libraries(qwen4_pipeline_layout_test PRIVATE Threads::Threads)
     add_test(NAME qwen4_pipeline_layout COMMAND qwen4_pipeline_layout_test)
 
+    add_executable(qwen4_pipeline_graph_boundary_test test/basic/test_qwen4_pipeline_graph_boundary.cpp)
+    target_include_directories(qwen4_pipeline_graph_boundary_test PRIVATE include)
+    target_compile_features(qwen4_pipeline_graph_boundary_test PRIVATE cxx_std_17)
+    add_test(NAME qwen4_pipeline_graph_boundary COMMAND qwen4_pipeline_graph_boundary_test)
+
     add_executable(qwen4_shared_embedding_test test/basic/test_qwen4_shared_embedding.cpp)
     target_compile_features(qwen4_shared_embedding_test PRIVATE cxx_std_17)
     target_link_libraries(qwen4_shared_embedding_test PRIVATE fastllm)
