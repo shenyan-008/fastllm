@@ -97,6 +97,7 @@ def worker(args):
     result_lock = Lock()
 
     def infer(name, messages, maximum=8, minimum=0, image=None):
+        start_monotonic_ns = time.monotonic_ns()
         start = time.time()
         first_token = None
         cap = (ctypes.c_int * 64)()
@@ -115,7 +116,10 @@ def worker(args):
             if first_token is None: first_token = time.time()
             tokens += [int(cap[i]) for i in range(count)]
             stats = model.get_response_statistics(handle) or stats
+        end_monotonic_ns = time.monotonic_ns()
         row = {'name': name, 'start_epoch': start, 'end_epoch': time.time(),
+               'start_monotonic_ns': start_monotonic_ns,
+               'end_monotonic_ns': end_monotonic_ns,
                'seconds': time.time()-start, 'token_ids': tokens, 'statistics': stats,
                'text': model.hf_tokenizer.decode(tokens),
                'first_token_epoch':first_token, 'ttft_seconds':first_token-start if first_token else None}
