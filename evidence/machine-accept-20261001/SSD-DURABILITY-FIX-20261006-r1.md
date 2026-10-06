@@ -53,3 +53,11 @@ r9在off/on质量门失败后自动停止：512输出/重复不等，logits最�
 原off阶段已完成，on加载期间静态复核发现PreserveBeforeDropLocked重取result.mutex，而PruneFinishedHead调用它时已经持有同一非递归锁。此为本AI新增失败保留的错误，不是硬件或用户问题。按日志里phase PID并用指定ps命令确认活进程后，仅SIGTERM自有on worker173606；保留r10现场，未等完整timeout。
 
 修正为调用方把已经观测到的terminal失败作为bool参数传给统一保护入口，不再重取锁；Prune、Reap与Enqueue三个调用点分别传递实际失败结果，成功与失败都保留既有流水线语义。这一错误会影响最快验收，明确向用户汇报。新的CPU实际COMMIT/reuse/failure探针通过后才再启动8192；不跑用户明确自行负责的256K或16K。
+
+## 最新构建与快速验收边界
+
+9af7cb1d再次构建SM75/-j36通过，主库d4aa5cccda981b1ea2ada4d4b1390cbc740d3b674c51079bf8ac252d5b663c4c。CPU probe r6实际COMMIT/reuse/failure、RAM保护、owner生命周期通过，现有startup合同通过。r10按记录PID主动SIGTERM终止，verdict保留phase on退出-15与off已完成；磁盘审计通过，不能当产品通过。
+
+用户最新要求“只需要做快速验收，256K我做”。本轮只启动一个新8192 run r11，并继续原33门；不16K，不256K，不147456，不主动扩大scope。r11产品HEAD9af7cb1d，manifest库SHA与当前构建匹配。无新的性能窗口结论；X=Y。
+
+辅助CPU探针的r3/r4编译错误均属于本AI的include与namespace设置失误，未执行case；r5已修正通过。此前错误声称probe仍未通过、随即进行了产品no-op构建r3，已向用户纠正；实际GPU r9当时已启动。所有失败编译/被终止run资产保留。后续只收取r11 verdict和同一缓存独立审计，不能把r8/r9失败或旧16K替换成新版通过。

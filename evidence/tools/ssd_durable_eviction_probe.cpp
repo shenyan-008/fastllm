@@ -1,4 +1,5 @@
 #include "fastllm.h"
+#include "models/qwen3_5.h"
 #include "utils/disk_prefix_cache.h"
 #include <atomic>
 #include <filesystem>
@@ -19,12 +20,14 @@ using Json = DiskPrefixCache::Json;
 
 // The build script extracts this fragment verbatim from the current product:
 // real host-LRU admission, no model or CUDA allocation.
+namespace fastllm {
 struct Qwen35PrefixWriteStatus { std::atomic<int> state{0}; };
 struct Qwen35TestStats { std::atomic<uint64_t> poolBytes{0}, lruEvictedPages{0}; };
 static bool Qwen35SpillStatsEnabled() { return false; }
 static Qwen35TestStats &Qwen35SpillStatsRef() { static Qwen35TestStats stats; return stats; }
 static uint64_t Qwen35L2HostKVPoolLimitBytes() { return 64; }
 #include "qwen35_spill_eviction_fragment.inc"
+}
 
 static void Require(bool value, const char *message) {
     if (!value) throw std::runtime_error(message);
@@ -52,7 +55,8 @@ static bool RootExists(const std::filesystem::path &directory, const std::string
 int main(int argc, char **argv) {
     if (argc != 2 || std::filesystem::exists(argv[1])) return 2;
     try {
-        Qwen35SpillState ram;
+        auto ramOwner = std::make_shared<Qwen35SpillState>();
+        auto &ram = *ramOwner;
         std::vector<std::shared_ptr<Qwen35PrefixWriteStatus>> statuses;
         for (int i = 0; i < 4; ++i) {
             Qwen35SpillKey key{uint64_t(i + 1), 0, 0, 0};
@@ -85,7 +89,7 @@ int main(int argc, char **argv) {
         auto acknowledge = [&](bool durable) {
             if (durable && !RootExists(directory,key)) premature.store(true);
             if (std::this_thread::get_id() == caller) onCaller.store(true);
-            statuses[1]->state.store(durable ? 1 : -1);
+            Qwen35FinishSpillWrite(ramOwner, {statuses[1]}, durable, {});
             ++callbacks;
         };
         Require(store->SubmitStaged(key,identity,identity,state,true,{{hash,payload}},error,acknowledge),
@@ -101,19 +105,26 @@ int main(int argc, char **argv) {
         Require(store->ReapCheckpoint(nullptr,error) && callbacks.load() == 2,
                 "durable reuse did not acknowledge exactly once");
         const auto bad = DiskPrefixCache::Digest("invalid-checkpoint");
+        auto failedOwner = std::make_shared<std::vector<uint8_t>>(64, uint8_t(17));
+        std::weak_ptr<std::vector<uint8_t>> ownerWeak = failedOwner;
         Require(store->SubmitStaged(bad,identity,identity,
             Json::object{{"kind","prefix"},{"length",128},{"family_identity",identity},{"kv","invalid"}},
-            false,{},error,[&](bool durable) { statuses[2]->state.store(durable ? 1 : -1); ++callbacks; }),
+            false,{},error,[&, owner = failedOwner](bool durable) {
+                Qwen35FinishSpillWrite(ramOwner, {statuses[2]}, durable, {owner}); ++callbacks;
+            }),
             error.c_str());
+        failedOwner.reset();
         Require(!store->ReapCheckpoint(nullptr,error) && callbacks.load() == 3 &&
                 statuses[2]->state.load() == -1 && !RootExists(directory,bad),
                 "failed accepted write was marked durable");
+        Require(!ownerWeak.expired() && ram.failedWriteOwners.size() == 1 &&
+                ownerWeak.lock()->at(0) == 17, "failed completion discarded its state owner");
         Require(!Qwen35SpillEvictFor(ram,32) && ram.pool.count({3,0,0,0}),
                 "RAM eviction discarded a failed write's last copy");
         std::vector<std::string> data;
         Require(store->Load(key,static_cast<const std::string &>(identity),data,error),error.c_str());
         Require(std::find(data.begin(),data.end(),payload) != data.end(),"durable payload differs");
-        std::cout << "T0 actual commit/reuse/failure acknowledgement and protected RAM eviction: PASS\n";
+        std::cout << "T0 actual commit/reuse/failure acknowledgement, state retention and protected RAM eviction: PASS\n";
         return 0;
     } catch (const std::exception &error) {
         std::cerr << "T0 durability: FAIL " << error.what() << '\n';

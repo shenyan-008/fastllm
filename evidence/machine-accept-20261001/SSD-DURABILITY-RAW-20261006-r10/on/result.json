@@ -1,0 +1,66 @@
+{
+  "role": "on",
+  "requests": [
+    {
+      "name": "cold-A",
+      "start_epoch": 1791297613.2466125,
+      "end_epoch": 1791297616.6411798,
+      "start_monotonic_ns": 8978629811212,
+      "end_monotonic_ns": 8982024378473,
+      "seconds": 3.3945682048797607,
+      "token_ids": [
+        100669,
+        1710
+      ],
+      "statistics": {
+        "cached_input_tokens": 0,
+        "missed_input_tokens": 4842,
+        "output_tokens": 2
+      },
+      "text": "收到。",
+      "first_token_epoch": 1791297616.533522,
+      "ttft_seconds": 3.286909341812134
+    },
+    {
+      "name": "hot-A",
+      "start_epoch": 1791297616.6419754,
+      "end_epoch": 1791297616.897497,
+      "start_monotonic_ns": 8982025174617,
+      "end_monotonic_ns": 8982280696171,
+      "seconds": 0.2555220127105713,
+      "token_ids": [
+        100669,
+        1710
+      ],
+      "statistics": {
+        "cached_input_tokens": 4736,
+        "missed_input_tokens": 106,
+        "output_tokens": 2
+      },
+      "text": "收到。",
+      "first_token_epoch": 1791297616.8192656,
+      "ttft_seconds": 0.1772902011871338
+    },
+    {
+      "name": "cold-B",
+      "start_epoch": 1791297616.898232,
+      "end_epoch": 1791297620.200836,
+      "start_monotonic_ns": 8982281431706,
+      "end_monotonic_ns": 8985584034640,
+      "seconds": 3.3026046752929688,
+      "token_ids": [
+        100669,
+        1710
+      ],
+      "statistics": {
+        "cached_input_tokens": 0,
+        "missed_input_tokens": 4842,
+        "output_tokens": 2
+      },
+      "text": "收到。",
+      "first_token_epoch": 1791297619.9873416,
+      "ttft_seconds": 3.0891096591949463
+    }
+  ],
+  "pool_tokens": 8192
+}

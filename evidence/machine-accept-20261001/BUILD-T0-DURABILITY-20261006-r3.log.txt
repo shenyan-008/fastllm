@@ -1,0 +1,8 @@
+/usr/bin/c++ -std=c++17 -O2 -pthread -DUSE_CUDA -DUSE_NUMAS -DFASTLLM_DISK_PREFIX_CACHE -I/mnt/nvme/LLM/0925/fastllm/include -I/mnt/nvme/LLM/0925/fastllm/third_party/json11 -I/mnt/nvme/LLM/0925/fastllm/third_party/gguf -I/mnt/nvme/LLM/0925/fastllm/build-fastllm/t0-durability-20261006-r3 -I/home/sy/miniconda3/include /mnt/nvme/LLM/0925/fastllm/evidence/tools/ssd_durable_eviction_probe.cpp -L/mnt/nvme/LLM/0925/fastllm/build-fastllm/tools/ftllm -lfastllm_tools -L/home/sy/miniconda3/lib -lsqlite3 -Wl,-rpath,/home/sy/miniconda3/lib -Wl,-rpath,/mnt/nvme/LLM/0925/fastllm/build-fastllm/tools/ftllm -o /mnt/nvme/LLM/0925/fastllm/build-fastllm/t0-durability-20261006-r3/probe
+In file included from /mnt/nvme/LLM/0925/fastllm/include/models/qwen3_5.h:7,
+                 from /mnt/nvme/LLM/0925/fastllm/evidence/tools/ssd_durable_eviction_probe.cpp:2:
+/mnt/nvme/LLM/0925/fastllm/include/models/basellm.h:8:10: fatal error: baseblock.h: No such file or directory
+    8 | #include "baseblock.h"
+      |          ^~~~~~~~~~~~~
+compilation terminated.
+make: *** [build-fastllm/t0-durability-20261006-r3/Makefile:6: /mnt/nvme/LLM/0925/fastllm/build-fastllm/t0-durability-20261006-r3/probe] Error 1
