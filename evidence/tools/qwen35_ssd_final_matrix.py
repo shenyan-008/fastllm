@@ -266,7 +266,7 @@ def main(args):
         'tokens':args.pool_tokens, 'T0_applicable':False,
         'reason':'real KV transport, restart and outputs require CUDA',
         'roles':['off','on','restart'], 'prefix_cache':True,
-        'ssd_read_on_request':False,'collective_control':'default auto' if args.baseline_16k else 'NCCL for all roles',
+        'ssd_read_on_request':False,'collective_control':'product default',
         'gpu_sample_ms':100,
         'historical_body_sha256':base.sha256_file(historical/'body-turn1.json') if args.baseline_16k else None})
     verdict = {'all_pass': False, 'roles': {}, 'failures': []}
@@ -291,13 +291,10 @@ def main(args):
                 'FASTLLM_ACTIVATE_NUMA':'ON','FASTLLM_NUMA_THREADS':'27',
                 'FASTLLM_DFLASH_DRAFT_DEVICE':'4','FASTLLM_CUDA_DFLASH_TP_BACKBONE':'force',
                 'FASTLLM_MULTIMODAL_PREFIX_CACHE':'1','FASTLLM_CUDA_SERVING_WARMUP':'1',
-                # Keep all three roles on the same collective implementation;
-                # startup auto-tests can otherwise choose different paths and
-                # make a false output-difference gate.
-                'FASTLLM_CUDA_CUSTOM_ALLREDUCE':'off',
                 'FASTLLM_PREFIX_CACHE_SPILL_STATS':'1',
                 'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1'})
-            if args.baseline_16k: env.pop('FASTLLM_CUDA_CUSTOM_ALLREDUCE',None)
+            # Exercise the product default; no test-side NCCL override.
+            env.pop('FASTLLM_CUDA_CUSTOM_ALLREDUCE',None)
             for key, directory in [('TMPDIR','tmp'),('CUDA_CACHE_PATH','cuda-cache'),
                 ('XDG_CACHE_HOME','xdg-cache'),('TRITON_CACHE_DIR','triton-cache')]:
                 (phase/directory).mkdir()
