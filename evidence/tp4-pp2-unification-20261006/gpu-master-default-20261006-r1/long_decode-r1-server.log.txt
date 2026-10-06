@@ -1,0 +1,86 @@
+INFO:     127.0.0.1:34268 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[Prompt] Long Prefill ... (128/6835, 1%). Speed: 139.58 tokens / s.
+[Prompt] Long Prefill ... (256/6835, 3%). Speed: 318.23 tokens / s.
+[Prompt] Long Prefill ... (384/6835, 5%). Speed: 315.29 tokens / s.
+[Prompt] Long Prefill ... (512/6835, 7%). Speed: 338.11 tokens / s.
+[Prompt] Long Prefill ... (640/6835, 9%). Speed: 249.07 tokens / s.
+[Prompt] Long Prefill ... (768/6835, 11%). Speed: 312.35 tokens / s.
+[Prompt] Long Prefill ... (896/6835, 13%). Speed: 322.12 tokens / s.
+CUDA_ARCH: 750
+USE_TENSOR_CORE: 1
+CUDA_ARCH: 750
+USE_TENSOR_CORE: 1
+CUDA_ARCH: 750
+USE_TENSOR_CORE: 1
+CUDA_ARCH: 750
+USE_TENSOR_CORE: 1
+[Prompt] Long Prefill ... (1024/6835, 14%). Speed: 326.83 tokens / s.
+[Prompt] Long Prefill ... (1152/6835, 16%). Speed: 301.41 tokens / s.
+[Prompt] Long Prefill ... (1280/6835, 18%). Speed: 188.57 tokens / s.
+[Prompt] Long Prefill ... (1408/6835, 20%). Speed: 328.36 tokens / s.
+[Prompt] Long Prefill ... (1536/6835, 22%). Speed: 328.30 tokens / s.
+[Prompt] Long Prefill ... (1664/6835, 24%). Speed: 327.19 tokens / s.
+[Prompt] Long Prefill ... (1792/6835, 26%). Speed: 328.51 tokens / s.
+[Prompt] Long Prefill ... (1920/6835, 28%). Speed: 321.73 tokens / s.
+[Prompt] Long Prefill ... (2048/6835, 29%). Speed: 143.74 tokens / s.
+[Prompt] Long Prefill ... (2176/6835, 31%). Speed: 321.78 tokens / s.
+[Prompt] Long Prefill ... (2304/6835, 33%). Speed: 330.81 tokens / s.
+[Prompt] Long Prefill ... (2432/6835, 35%). Speed: 318.09 tokens / s.
+[Prompt] Long Prefill ... (2560/6835, 37%). Speed: 212.24 tokens / s.
+[Prompt] Long Prefill ... (2688/6835, 39%). Speed: 301.96 tokens / s.
+[Prompt] Long Prefill ... (2816/6835, 41%). Speed: 269.86 tokens / s.
+[Prompt] Long Prefill ... (2944/6835, 43%). Speed: 315.15 tokens / s.
+[Prompt] Long Prefill ... (3072/6835, 44%). Speed: 315.17 tokens / s.
+[Prompt] Long Prefill ... (3200/6835, 46%). Speed: 194.89 tokens / s.
+[Prompt] Long Prefill ... (3328/6835, 48%). Speed: 224.37 tokens / s.
+[Prompt] Long Prefill ... (3456/6835, 50%). Speed: 300.48 tokens / s.
+[Prompt] Long Prefill ... (3584/6835, 52%). Speed: 238.44 tokens / s.
+[Prompt] Long Prefill ... (3712/6835, 54%). Speed: 312.85 tokens / s.
+[Prompt] Long Prefill ... (3840/6835, 56%). Speed: 326.78 tokens / s.
+[Prompt] Long Prefill ... (3968/6835, 58%). Speed: 281.13 tokens / s.
+[Prompt] Long Prefill ... (4096/6835, 59%). Speed: 304.43 tokens / s.
+[Prompt] Long Prefill ... (4224/6835, 61%). Speed: 72.15 tokens / s.
+[Prompt] Long Prefill ... (4352/6835, 63%). Speed: 196.34 tokens / s.
+[Prompt] Long Prefill ... (4480/6835, 65%). Speed: 239.41 tokens / s.
+[Prompt] Long Prefill ... (4608/6835, 67%). Speed: 319.81 tokens / s.
+[Prompt] Long Prefill ... (4736/6835, 69%). Speed: 319.81 tokens / s.
+[Prompt] Long Prefill ... (4864/6835, 71%). Speed: 226.45 tokens / s.
+[Prompt] Long Prefill ... (4992/6835, 73%). Speed: 121.59 tokens / s.
+[Prompt] Long Prefill ... (5120/6835, 74%). Speed: 330.01 tokens / s.
+[Prompt] Long Prefill ... (5248/6835, 76%). Speed: 226.32 tokens / s.
+[Prompt] Long Prefill ... (5376/6835, 78%). Speed: 320.73 tokens / s.
+[Prompt] Long Prefill ... (5504/6835, 80%). Speed: 325.69 tokens / s.
+[Prompt] Long Prefill ... (5632/6835, 82%). Speed: 307.92 tokens / s.
+[Prompt] Long Prefill ... (5760/6835, 84%). Speed: 320.89 tokens / s.
+[Prompt] Long Prefill ... (5888/6835, 86%). Speed: 316.74 tokens / s.
+[Prompt] Long Prefill ... (6016/6835, 88%). Speed: 325.68 tokens / s.
+[Prompt] Long Prefill ... (6144/6835, 89%). Speed: 334.35 tokens / s.
+[Prompt] Long Prefill ... (6272/6835, 91%). Speed: 304.25 tokens / s.
+[Prompt] Long Prefill ... (6400/6835, 93%). Speed: 259.94 tokens / s.
+[Prompt] Long Prefill ... (6528/6835, 95%). Speed: 336.77 tokens / s.
+[Prompt] Long Prefill ... (6656/6835, 97%). Speed: 330.68 tokens / s.
+[Prompt] Long Prefill ... (6784/6835, 99%). Speed: 238.85 tokens / s.
+[Prompt] Long Prefill ... (6835/6835, 100%). Speed: 146.40 tokens / s.
+[Prompt] 6835 Tokens. Time: 26.823 s. Speed: 254.82 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 15.704151 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 22.828287 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 21.842882 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 20.275408 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 20.302670 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 21.812466 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 21.235968 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 16.659719 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 20.083971 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 21.740091 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 24.297340 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 22.179691 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 23.913063 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 23.308981 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 23.380341 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 23.992823 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 21.370523 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 21.812136 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 23.392948 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 23.308186 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 23.018913 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 7552, Speed: 23.037699 tokens / s.

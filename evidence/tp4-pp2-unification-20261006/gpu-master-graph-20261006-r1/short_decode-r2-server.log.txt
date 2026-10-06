@@ -1,0 +1,24 @@
+INFO:     127.0.0.1:38598 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[Prompt] 17 Tokens. Time: 0.934 s. Speed: 18.21 tokens / s.
+[Qwen4 GRAPH] stage=0 gpu=0 start=1 end=24 rows=2 capture=1
+[Qwen4 GRAPH] stage=1 gpu=4 start=27 end=48 rows=2 capture=1
+[Qwen4 GRAPH] stage=0 gpu=0 start=1 end=24 rows=2 replay=1
+[Qwen4 GRAPH] stage=1 gpu=4 start=27 end=48 rows=2 replay=1
+[Decode] alive = 1, pending = 0, contextLen = 128, Speed: 39.240601 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 128, Speed: 50.090385 tokens / s.
+[Qwen4 GRAPH] stage=0 gpu=0 start=1 end=24 rows=2 capture=1
+[Qwen4 GRAPH] stage=1 gpu=4 start=27 end=48 rows=2 capture=1
+[Qwen4 GRAPH] stage=0 gpu=0 start=1 end=24 rows=2 replay=1
+[Qwen4 GRAPH] stage=1 gpu=4 start=27 end=48 rows=2 replay=1
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 35.016315 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 50.465931 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 50.547180 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 51.421883 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 384, Speed: 52.115047 tokens / s.
+[Qwen4 GRAPH] stage=0 gpu=0 start=1 end=24 rows=2 capture=1
+[Qwen4 GRAPH] stage=1 gpu=4 start=27 end=48 rows=2 capture=1
+[Qwen4 GRAPH] stage=0 gpu=0 start=1 end=24 rows=2 replay=1
+[Qwen4 GRAPH] stage=1 gpu=4 start=27 end=48 rows=2 replay=1
+[Decode] alive = 1, pending = 0, contextLen = 640, Speed: 39.081196 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 640, Speed: 53.364601 tokens / s.
+[Decode] alive = 1, pending = 0, contextLen = 640, Speed: 53.309982 tokens / s.

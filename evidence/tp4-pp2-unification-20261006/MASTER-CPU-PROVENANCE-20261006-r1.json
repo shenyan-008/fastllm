@@ -1,0 +1,11 @@
+{
+  "gguf_source": "test/basic/test_qwen4_gguf.cpp",
+  "original_sha256": "859aaba3ab2a7461eecf3156feaeea09d5ac2540739be56d8c48e8b81bee97d2",
+  "scratch_sha256": "c285d7ba2b8ce892a643ff3a2139554af92aea59f98eab0a7be441d3283a8c85",
+  "only_fixture_temp_path_changed": true,
+  "norm_source": "test/basic/test_qwen4_streaming_norm.cpp",
+  "norm_sha256": "607843ff0c91a44946a0f415b934e35912b3345e59376670e51f4616d6abdab2",
+  "library": "build-fastllm/tools/ftllm/libfastllm_tools.so",
+  "cuda_visible_devices": "",
+  "purpose": "Recheck official GGUF load/norm semantics on the current master library; no real model or GPU."
+}

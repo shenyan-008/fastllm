@@ -1,0 +1,12 @@
+{
+  "runtime_source_head": "d41a323c3c315e47f2fe72a5f0fcd8e9ecb856ef",
+  "product_source_head": "3a43a690134bec4d3d4d0f809aebe12c92310e2e",
+  "library": "/mnt/nvme/LLM/0925/fastllm/build-fastllm/tools/ftllm/libfastllm_tools.so",
+  "sha256": "35b08ef8b94f868b871ff9d1a46eb8d56ff7d79c1d25045e8a115fb8f05472da",
+  "architecture": 75,
+  "threads": 36,
+  "built_target": true,
+  "errors": 0,
+  "cmake_log": "CMAKE-MASTER-SM75-20261006.log.txt",
+  "build_log": "BUILD-MASTER-SM75-20261006.log.txt"
+}

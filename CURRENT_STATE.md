@@ -1,27 +1,30 @@
-# 当前生效状态：已在fastllm内新分支完成合并
+# 当前状态：master 为唯一统一源码（2026-10-07）
 
-开发仓库：/mnt/nvme/LLM/0925/fastllm。当前分支：feat/qwen38-tp4-pp2-unified-master-in-fastllm。代码合并提交：e6591380c6fb3427afbf1f53836b9a52c45b6c2e。本分支从当时master=44bf7e60建立；master引用仍为44bf7e60006e5bd1e8f682acac4706f39959e494，没有直接把master快进。原本同名未跟踪方案已在1de58fca保存，保留其它未跟踪备份和嵌套工作区。
+仓库 `/mnt/nvme/LLM/0925/fastllm`，分支 `master`。全部本地分支 tip 和 detached worktree `5e81c371` 均为 master 祖先；Flash-Next 的 `ac192d73` 已合入，随后补合并 `e4a9604e`（草稿卡共享显存预留）与 `3a43a690`（实验批预填，默认关闭），没有遗漏本地分支。
 
-已核验8eb81f11（384附近MTP崩溃修复）、da5c8955（Flash-Next部署加载优化）、c461d435（全部来源交接点）均是本合并提交祖先，无未解决冲突。src/models/qwen3_5_persistent.inc等master持久化核心文件保持master版本。后续就在fastllm此分支开发；独立unified目录和旧tp5目录仅历史备份。用户要求是“master新建分支再合入”，该操作已完成，不能再说尚待合入此分支；将新分支进一步合进master仍由用户的总统一流程处理。
+已验产品源码 HEAD：`3a43a690134bec4d3d4d0f809aebe12c92310e2e`。构建/运行 HEAD：`d41a323c3c315e47f2fe72a5f0fcd8e9ecb856ef`；当前最终 HEAD 随文档证据归档推进，用 `git rev-parse master` 获取，产品源码不变。父提交完整记录见 [MASTER-INTEGRATION](evidence/tp4-pp2-unification-20261006/MASTER-INTEGRATION-20261006-r1.json)。
 
-当前合并后的fastllm库尚未重新构建/运行回归。历史来源的8个完整512请求PASS和GGUF补丁2CPU通过是来源版本证据，不能冒充e6591380在本工作区已验收或借原build-fastllm库测速。下一步用本分支自己的build-unified-sm75（SM75/-j36）编译、核验库SHA/maps，再短17/长6835各完整512的默认与双stagegraph回归。当前2000/100目标仍未达到。
+当前库：`build-fastllm/tools/ftllm/libfastllm_tools.so`。
 
-正式续接入口：evidence/tp4-pp2-unification-20261006/CONTINUE-PROMPT.md。合并事实：IN-FASTLLM-MERGE.json。下方继承文字仅参考技术与历史证据，若提到旧来源开发目录/未合入状态/旧库SHA作当前库，以上本段优先。
+SHA256：`35b08ef8b94f868b871ff9d1a46eb8d56ff7d79c1d25045e8a115fb8f05472da`
 
-## 用户纠正后的最终仓库目标（2026-10-06）
+SM75、`make -j36 fastllm_tools` 构建通过；Built target、error=0、compute_75/sm_75 已核验。当前库的官方 GGUF 与 streaming norm 两项 CPU 回归通过。
 
-最终统一仓库与后续开发基准是 `/mnt/nvme/LLM/0925/fastllm` 的 master。`/mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006` 是待合入来源仓库，不是最终唯一开发仓库。此前独立分支内已合并，并不表示进入总 master。来源交接点e2930717已完成代码、证据和文档提交；本次纠正提交需一并接收。
+当前库 TP4×PP2 默认和双 stage graph 共8个完整512-token请求 PASS。每模式两轮，短17/长6835输入；原生token IDs、文本、usage、finish_reason 全部匹配历史基线；库 maps/SHA、资源门禁及清理通过。固定 MTP1/chunk128/FP8 KV/greedy/8K/prefix_cache=false，没有改变比较口径。
 
-目标仓库正由用户指定的统一AI处理其它分支，因此本会话不并发改动其master。先让该AI从来源分支 `feat/qwen38-tp4-pp2-unified-master` 完成正常合并并核验；成功后后续开发切到 `/mnt/nvme/LLM/0925/fastllm`，来源独立目录和旧目录保留备份。不能把“待合入”说成“已经合入”，也不能继续以独立目录为永久开发基准。
+| 模式 | 轮次 | 长预填充 tok/s | 长输出 tok/s |
+|---|---:|---:|---:|
+| default | 1 | 254.82 | 21.76 |
+| default | 2 | 347.51 | 22.09 |
+| graph | 1 | 258.08 | 42.73 |
+| graph | 2 | 365.63 | 44.32 |
 
-# 当前开发基准：Qwen3.8-Flash-Next-NVFP4 TP4×PP2
+默认/graph 就绪时间112.309/111.129秒。完整结果见 [MASTER-GPU-REGRESSION](evidence/tp4-pp2-unification-20261006/MASTER-GPU-REGRESSION-20261006-r1.json)，本轮两个 run 禁止复跑。
 
-2026-10-06版本统一交接。待合入来源仓库 `/mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006`，分支 `feat/qwen38-tp4-pp2-unified-master`。Git合并完成，可继续开发；原fastllm由其他AI处理统一master，本分支尚不能冒称master。旧分支停止开发，只留备份。
+SSD persistent/spill/prefetch/store/header/Python identity 核心文件保留 `ac192d73` 版本。官方 GGUF、纯 TP、排空关闭、TP5/PP2/MTP/图加速与部署成果已在统一历史中；没有用旧分支整文件覆盖主线。
 
-当前核心代码提交99a3ca79；实际库 `build-unified-sm75/tools/ftllm/libfastllm_tools.so`，SHA256 `0d8a1abfd304a720a272a2c6b0f68f8d2a99210fd691fcbc4c1e1d3457b023c0`。当前库构建及2项CPU检查通过，GPU完整输出尚需补验。不要套用旧27B库、fastllm5、build-sm75/fastllm-defense路径。
+本轮没有重跑当前库的 SSD GPU 无损矩阵、SSD 16K 空闲窗口或纯 TP 全矩阵。SSD r11 的 33/33 属于旧库证据，不能冒充当前库的新验收；本轮 GPU 回归的 `prefix_cache=false` 是 TP/PP 历史比较口径，不能作为 SSD 验收。SSD 目标仍为「SSD不应该影响缓存,不应该让用户干等」；本轮空闲窗口报告为 `X = Y`（未新增实测），不宣称绝对零等待或断电时在途写入不丢失。
 
-前一库f229d65b（源码774b4f9d、运行HEAD40f89d67）默认与图加速各两轮，共8次完整512输出，原生token/文本/usage/finish完全匹配历史基线。默认长prefill首轮255.89/热轮349.92tok/s、长decode21.59/21.76；graph长prefill254.88/347.99、长decode42.23/45.10。当前2000/100目标未达到。
+继承未完成项：真实 GGUF+PP2 端到端及内存峰值、PP2 paged servingCache 双 stage 适配、SSD-disabled CloseAdmission stub 兼容、Triton 3.2 独立依赖、有效 Nsight kernel breakdown、早期 Xid 79 的根因。Flash-Next 2000 prefill / 100 decode tok/s 目标尚未达到。256K 由用户验收，本轮未运行。它们不属于本轮统一合并的新增实现范围。
 
-99a3ca79之后只更新证据/文档，不改变库；需用git log核实后续是否有源码变动。首次工作是按冻结ch128/MTP1/8K/prefixfalse/greedy补当前库两配置完整输出，然后profile首轮慢与target/draft/collective等成本。详见AGENT_HANDOFF.md、TASK_STATUS.md和evidence/tp4-pp2-unification-20261006/CONTINUE-PROMPT.md。
-
-历史27B与部署加载任务文档归档在documents-before-final-handoff/；Flash-Next旧调研和测速索引已复制到historical-research/并有SHA。历史成绩不等于当前合并版。真实GGUF+PP2、PP2 paged servingCache、SSD-disabled stub仍是单独待办，不能用NVFP4输出证据声称通过。
+旧分支/工作区、模型、证据和两份未跟踪 TP5 备份保留。统一合并任务完成；功能范围及旧来源研究见 [AGENT_HANDOFF.md](AGENT_HANDOFF.md)。不 push、不重写历史、不删除资产。
