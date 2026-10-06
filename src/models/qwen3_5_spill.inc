@@ -327,35 +327,28 @@ void Qwen3_5Model::RecordPagedSpillEvents() {
 // Publish only fully verified CPU pages. This function is called by the SSD
 // read worker after Import has validated complete KV coverage for every rank.
 static bool Qwen35StoreHostKV(Qwen3_5Model *model, ResponseContext *context, int length,
-                              int layer, int side, int rank, const std::vector<uint8_t> &bytes) {
+                              int layer, int side, int rank, const std::vector<uint8_t> &bytes,
+                              DataType type, int pageLen, int heads, int dim) {
     auto state = model->pagedSpillState;
     if (!state) return false;
-    PagedCacheManager *manager = nullptr;
-    for (auto ref : model->GetPagedKVCacheManagers(layer, side == 0))
-        if (ref.first == rank) manager = ref.second;
-    if (!manager || !manager->cudaData || manager->maxPages <= 0) return false;
-    const size_t pageBytes = manager->GetBytes() / (size_t)manager->maxPages;
-    const int pages = length / manager->pageLen;
+    const size_t pageBytes = (size_t)pageLen*heads*dim*(type == DataType::FP8_E4M3 ? 1 : 2);
+    const int pages = length / pageLen;
     if (!pageBytes || bytes.size() != (size_t)pages * pageBytes ||
         bytes.size() > Qwen35L2HostKVPoolLimitBytes()) return false;
-#ifdef USE_CUDA
-    const int device = GetPointerDeviceId(manager->cudaData);
-#else
     const int device = rank;
-#endif
     uint64_t identity = 0;
     auto extra = context->PrefixCachePageKeys();
     for (int p = 0; p < pages; ++p) {
         if (extra && p >= (int)extra->size()) return false;
         identity = PagedCacheManager::HashTokenPrefixPage(identity,
-            context->allTokens.data() + p * manager->pageLen, manager->pageLen,
+            context->allTokens.data() + p * pageLen, pageLen,
             extra ? (*extra)[p] : std::string());
         const Qwen35SpillKey key{identity, layer, side, device};
         auto copy = std::make_shared<Qwen35SpilledPage>();
-        copy->dataType = manager->dataType;
-        copy->pageLen = manager->pageLen;
-        copy->heads = manager->dims[2];
-        copy->dim = manager->dims[3];
+        copy->dataType = type;
+        copy->pageLen = pageLen;
+        copy->heads = heads;
+        copy->dim = dim;
         copy->hostBytes.assign(bytes.begin() + (size_t)p * pageBytes,
                                bytes.begin() + (size_t)(p + 1) * pageBytes);
         std::lock_guard<std::mutex> lock(state->poolMutex);

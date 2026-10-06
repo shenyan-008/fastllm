@@ -70,7 +70,8 @@ namespace fastllm {
     static bool Qwen35L2HostKVEnabled();
     static uint64_t Qwen35L2HostKVPoolLimitBytes();
     static bool Qwen35StoreHostKV(Qwen3_5Model *model, ResponseContext *context, int length,
-                                  int layer, int side, int rank, const std::vector<uint8_t> &bytes);
+                                  int layer, int side, int rank, const std::vector<uint8_t> &bytes,
+                                  DataType type, int pageLen, int heads, int dim);
 
 #ifdef USE_CUDA
     // Query the existing SM70 backend without including CUDA runtime types in
@@ -9852,6 +9853,9 @@ namespace fastllm {
     }
 
     void Qwen3_5Model::WarmupCudaRuntimeBuffers(int batch) {
+        // The TP layout and collective auto-test are complete. Start auxiliary
+        // storage work here so it cannot perturb the auto-test selection.
+        if (persistentPrefixCache) persistentPrefixCache->StartPrefetch();
 #ifdef USE_CUDA
         if (batch <= 0) {
             return;
@@ -27207,7 +27211,8 @@ namespace fastllm {
     }
 
     void Qwen3_5Model::Prepare() {
-        if (persistentPrefixCache) persistentPrefixCache->StartPrefetch();
+        if (persistentPrefixCache && Qwen35L2HostKVEnabled() && !pagedSpillState)
+            pagedSpillState = std::make_shared<Qwen35SpillState>();
         const char *patchBudget = std::getenv("FASTLLM_QWEN35_MM_MAX_PATCHES");
         const int maxPatches = patchBudget == nullptr ? 0 : std::atoi(patchBudget);
         if (multimodalWarmedUp || maxPatches <= 0) return;

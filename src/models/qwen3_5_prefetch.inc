@@ -16,7 +16,9 @@ void Qwen35PersistentCache::PrefetchWork() {
     };
     auto ready = [&]() {
         std::unique_lock<std::mutex> lock(prefetchMutex);
-        prefetchChanged.wait(lock,[&] { return prefetchReady || prefetchStopping; });
+        while (!prefetchReady && !prefetchStopping &&
+               !model->threadTpWeightsPrepared.load(std::memory_order_acquire))
+            prefetchChanged.wait_for(lock,std::chrono::milliseconds(10));
         return !prefetchStopping;
     };
     auto load = [&](ResponseContext &ctx, const DiskPrefixCache::Checkpoint &row, bool startup) {
@@ -34,11 +36,22 @@ void Qwen35PersistentCache::PrefetchWork() {
                     (unsigned long long)prefetchQueued.load(),
                     (unsigned long long)prefetchCompleted.load());
         std::fflush(stdout);
+        // Startup warms the host tier while GPU warmup continues. A user
+        // request can promote from ready RAM immediately; do not serialize
+        // subsequent CPU hints behind the final GPU-pool readiness signal.
+        if (startup) return true;
         // Promotion is best effort: only genuinely free GPU pages are used.
         // The request path's try-lock falls through to its normal cache query.
         if ((int)ctx.currentTokens.size() <= row.length) {
             ctx.currentTokens.push_back(0);
             ctx.allTokens.push_back(0);
+        }
+        // CPU payloads may be ready during provisional GPU warmup. Actual
+        // promotion waits on the final-pool signal, outside any request.
+        {
+            std::unique_lock<std::mutex> lock(prefetchMutex);
+            prefetchChanged.wait(lock,[&] { return prefetchReady || prefetchStopping; });
+            if (prefetchStopping) return false;
         }
         model->PreparePagedSpillPrefix(&ctx,true);
         return true;

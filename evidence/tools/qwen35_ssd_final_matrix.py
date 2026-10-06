@@ -71,15 +71,7 @@ def worker(args):
 
     try:
         if args.worker == 'restart':
-            gate = os.environ.get('SSD_RESTART_PREFETCH_GATE')
-            if gate:
-                deadline = time.monotonic() + 240
-                while not Path(gate).exists():
-                    if time.monotonic() > deadline:
-                        raise RuntimeError('startup prefetch gate timeout')
-                    time.sleep(0.2)
-            # The wait above is outside request handling: it verifies the
-            # restart warmup contract without making a user request wait.
+            # No artificial wait: the product must warm before serving.
             infer('restart-first', corpus['A'])
             infer('restart-hot', corpus['A'])
         else:
@@ -187,20 +179,6 @@ def main(args):
                 proc = subprocess.Popen([PY,'-B',str(Path(__file__).resolve()),'--worker',role,
                     '--run-dir',str(phase)],env=env,cwd=REPO,stdout=log,stderr=subprocess.STDOUT)
             print('phase=%s pid=%d' % (role,proc.pid),flush=True)
-            if role == 'restart':
-                gate = phase / 'prefetch-ready'
-                env['SSD_RESTART_PREFETCH_GATE'] = str(gate)
-                deadline = time.monotonic() + 300
-                while True:
-                    text = (phase/'worker.log.txt').read_text(errors='replace')
-                    if 'startup prefetch dispatched: warmed=2' in text:
-                        gate.touch()
-                        break
-                    if time.monotonic() > deadline:
-                        proc.send_signal(signal.SIGTERM)
-                        proc.wait(timeout=30)
-                        raise RuntimeError('startup prefetch did not warm two hints')
-                    time.sleep(0.5)
             try:
                 proc.wait(timeout=360)
             except subprocess.TimeoutExpired:

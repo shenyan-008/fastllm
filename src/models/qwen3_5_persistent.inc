@@ -272,6 +272,8 @@ class Qwen35PersistentCache {
         std::vector<int> ids;
         std::vector<std::pair<int,int>> ranges;
         std::vector<uint8_t> hostBytes; // CPU-only prefetch, never a GPU lease.
+        int hostHeads = 0, hostDim = 0, hostPageLen = 0;
+        size_t hostUnit = 0;
         void *ready = nullptr;
         // S4-C（2026-10-04）：本 lease 中**已经被 Pick 保护过**的前缀页数（keepalive 引用）。
         // 方案 C：Capture 对整段导出范围 Pick 一次（自己持一份引用，补上"请求提前结束、
@@ -3101,6 +3103,34 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
             (size_t)model->block_cnt * 2);
         for (int layer = 0; layer < model->block_cnt; ++layer) {
             if (Qwen35LayerIsLinearAttention(model,layer)) continue;
+            if (hostOnly) {
+                // CPU assembly uses the immutable TP head layout, not a
+                // provisional GPU pool that AutoWarmup may resize/delete.
+                auto devices = model->threadTpPreparedDevices;
+                if (devices.empty()) {
+                    std::map<int,int> ratios;
+                    Check(GetQwen35GPUForwardDevices(model->deviceMap,devices,ratios),"ssd_prefetch_devices");
+                }
+                for (int side = 0; side < 2; ++side) for (int device : devices) {
+                    auto lease = std::make_shared<Pages>();
+                    lease->layer = layer; lease->side = side; lease->rank = device;
+                    if (devices.size() > 1) {
+                        Check(layer < (int)model->threadTpAttentionKVHeadSchemes.size(),"ssd_prefetch_scheme");
+                        auto scheme = model->threadTpAttentionKVHeadSchemes[layer].find(device);
+                        Check(scheme != model->threadTpAttentionKVHeadSchemes[layer].end(),"ssd_prefetch_scheme");
+                        lease->ranges = scheme->second;
+                    } else lease->ranges.push_back({0,model->num_key_value_heads});
+                    for (auto range : lease->ranges) lease->hostHeads += range.second-range.first;
+                    if (!lease->hostHeads) continue;
+                    lease->hostDim = model->head_dim;
+                    lease->hostPageLen = fastllm::GetPageLen();
+                    lease->hostUnit = model->kvCacheDataType == DataType::FP8_E4M3 ? 1 : 2;
+                    lease->pageBytes = (size_t)lease->hostPageLen*lease->hostHeads*lease->hostDim*lease->hostUnit;
+                    lease->hostBytes.resize((size_t)length*lease->hostHeads*lease->hostDim*lease->hostUnit);
+                    pools[{layer,side,device}] = std::move(lease);
+                }
+                continue;
+            }
             auto keyRefs = model->GetPagedKVCacheManagers(layer,true);
             auto valueRefs = model->GetPagedKVCacheManagers(layer,false);
             Check(!keyRefs.empty() && keyRefs.size() == valueRefs.size(),
@@ -3204,8 +3234,9 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                 const int layer = std::get<0>(targetKey), side = std::get<1>(targetKey);
                 Check(layer >= 0 && layer < model->block_cnt && side >= 0 && side <= 1 &&
                       coverage[targetKey] == begin, "ssd_kv_layout");
-                const int targetHeads = lease.pool->dims[2], targetDim = lease.pool->dims[3];
-                const size_t targetUnit = lease.pool->unitSize;
+                const int targetHeads = hostOnly ? lease.hostHeads : lease.pool->dims[2];
+                const int targetDim = hostOnly ? lease.hostDim : lease.pool->dims[3];
+                const size_t targetUnit = hostOnly ? lease.hostUnit : lease.pool->unitSize;
                 Check(targetDim == dim &&
                       (targetUnit == sourceUnit || (convert && sourceType == DataType::FLOAT16)),
                       "ssd_kv_dtype");
@@ -3330,7 +3361,8 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
             for (auto &entry : pools) {
                 auto &lease = *entry.second;
                 Check(Qwen35StoreHostKV(model,ctx,length,lease.layer,lease.side,lease.rank,
-                                        lease.hostBytes),"ssd_prefetch_host_publish");
+                    lease.hostBytes,model->kvCacheDataType,lease.hostPageLen,lease.hostHeads,lease.hostDim),
+                    "ssd_prefetch_host_publish");
             }
         }
         if (!ctx->prefixCachePageKeys.empty()) snapshot->mediaPageKeys.assign(ctx->prefixCachePageKeys.begin(),
