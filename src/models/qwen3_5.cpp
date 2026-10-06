@@ -9755,8 +9755,10 @@ namespace fastllm {
         }
 
         const bool dflash = HasDFlashWeights();
-        if (dflash && Qwen35DFlashDraftDevice() < 0 &&
-            deviceId == devices.front() && dflashSlidingWindow > 0) {
+        // 草稿卡（显式指定或默认 target 根卡）承接草稿自身的滑动窗口缓存；
+        // 指定草稿卡时这笔预留要记到草稿卡，而不是 target 根卡。
+        if (dflash && deviceId == Qwen35DFlashDraftDeviceOr(devices) &&
+            dflashSlidingWindow > 0) {
             // Draft attention keeps its own FP16 window on the root GPU even
             // when its linear layers use TP. These per-request caches are not
             // target paged KV and were previously absent from auto budgeting.
@@ -9942,6 +9944,10 @@ namespace fastllm {
             // 实测导致 GPU0 预留暴涨、KV 页数腰斩并 OOM）。
             // 草稿卡自身的开销由 PrepareMtpCudaServingWarmup 的余量打印核对。
             const bool draftOwnDevice = Qwen35DFlashDraftDevice() >= 0;
+            // 本函数只对 target 组内各卡调用，故该条件等价于"显式指定的草稿卡
+            // 就是本卡"（TP5：草稿卡同时兼任 target 分片卡，草稿不再分片）。
+            const bool draftOnThisCard = draftOwnDevice &&
+                Qwen35DFlashDraftDevice() == deviceId;
             for (const auto &item : weight.weight) {
                 if (item.first.rfind("dflash.", 0) != 0 ||
                     item.first ==
@@ -9969,13 +9975,22 @@ namespace fastllm {
                         largestFallbackSource = std::max(
                             largestFallbackSource, bytes);
                     }
-                } else if (!draftOwnDevice && deviceId == devices.front()) {
+                } else if ((!draftOwnDevice && deviceId == devices.front()) ||
+                           draftOnThisCard) {
                     reserveBytes += bytes;
                 }
             }
             if (!draftOwnDevice && deviceId == devices.front()) {
                 reserveBytes += largestFallbackSource;
                 reserveBytes += (long long)(dflashHeadDim / 2) * sizeof(float);
+            }
+            if (draftOnThisCard) {
+                // 草稿权重本身已按 weight map 全额计入；这里补的是派生 FP4
+                // 副本与草稿运行期工作区。来源：build-fastllm/diag-gpu4.log
+                // 第 52/88 行实测——准备阶段净增 4.070 GB = BF16 权重 2.071
+                // + FP4 增量 0.157 + 工作区 1.842，扣除上方已单列的草稿窗口
+                // 缓存约 0.44 GB 后取 1.6 GB（偏保守）。
+                reserveBytes += 1600LL * 1024 * 1024;
             }
         }
         return reserveBytes;
