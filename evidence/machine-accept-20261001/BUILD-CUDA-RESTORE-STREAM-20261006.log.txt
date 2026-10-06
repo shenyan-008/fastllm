@@ -1,0 +1,10 @@
+/usr/local/cuda/bin/nvcc -std=c++17 --default-stream=per-thread -arch=sm_75 -O2 -Xcompiler=-pthread -I/mnt/nvme/LLM/0925/fastllm/include evidence/tools/cuda_restore_stream_probe.cu -L/mnt/nvme/LLM/0925/fastllm/build-fastllm/tools/ftllm -lfastllm_tools -Xlinker -rpath -Xlinker /mnt/nvme/LLM/0925/fastllm/build-fastllm/tools/ftllm -o build-fastllm/t0-cuda-restore-stream-20261006/probe
+/usr/bin/ld: /tmp/tmpxft_0001ba47_00000000-11_cuda_restore_stream_probe.o: in function `std::_Function_handler<void (int), main::{lambda(int)#1}>::_M_invoke(std::_Any_data const&, int&&)':
+tmpxft_0001ba47_00000000-6_cuda_restore_stream_probe.cudafe1.cpp:(.text+0x368): undefined reference to `FastllmCudaCurrentThreadStreamWaitEvent(void*)'
+/usr/bin/ld: /tmp/tmpxft_0001ba47_00000000-11_cuda_restore_stream_probe.o: in function `main':
+tmpxft_0001ba47_00000000-6_cuda_restore_stream_probe.cudafe1.cpp:(.text.startup+0x137): undefined reference to `FastllmCudaEventCreate()'
+/usr/bin/ld: tmpxft_0001ba47_00000000-6_cuda_restore_stream_probe.cudafe1.cpp:(.text.startup+0x2ce): undefined reference to `FastllmCudaCopyFromHostToDevice(void*, void*, unsigned long)'
+/usr/bin/ld: tmpxft_0001ba47_00000000-6_cuda_restore_stream_probe.cudafe1.cpp:(.text.startup+0x2e0): undefined reference to `FastllmCudaEventRecordCurrentThread(void*)'
+/usr/bin/ld: tmpxft_0001ba47_00000000-6_cuda_restore_stream_probe.cudafe1.cpp:(.text.startup+0x4e8): undefined reference to `FastllmCudaEventDestroy(void*)'
+collect2: error: ld returned 1 exit status
+make: *** [build-fastllm/t0-cuda-restore-stream-20261006/Makefile:3: build-fastllm/t0-cuda-restore-stream-20261006/probe] Error 1

@@ -1,0 +1,2 @@
+CPU Instruction Info: [AVX2: ON] [AVX512F: OFF] [AVX512_VNNI: OFF] [AVX512_BF16: OFF] [AMX: OFF] 
+restore-copy actual helper: without_event_failures=0 with_event_failures=0 rounds=20
