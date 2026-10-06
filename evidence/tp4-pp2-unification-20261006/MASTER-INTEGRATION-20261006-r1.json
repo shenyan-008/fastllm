@@ -1,0 +1,94 @@
+{
+  "source_head": "3a43a690134bec4d3d4d0f809aebe12c92310e2e",
+  "parents": [
+    "e4a9604eaf9228f9e8569e9044793a2125a4e5bc",
+    "047c552846092f8485e3afb43348292619af7925"
+  ],
+  "previous_merge_head": "e4a9604eaf9228f9e8569e9044793a2125a4e5bc",
+  "previous_merge_parents": [
+    "ac192d73e633838d14ea2ad58ff7b38ef8f5a7eb",
+    "05ae3ea557b4bea2ce7dd0bb66a9a22de818b36b"
+  ],
+  "branch_inventory": [
+    {
+      "branch": "exp/batch-prefill-dflash",
+      "head": "047c552846092f8485e3afb43348292619af7925",
+      "included": true
+    },
+    {
+      "branch": "feat/dflash-draft-gpu4",
+      "head": "05ae3ea557b4bea2ce7dd0bb66a9a22de818b36b",
+      "included": true
+    },
+    {
+      "branch": "feat/qwen38-tp4-pp2-unified-master-in-fastllm",
+      "head": "ac192d73e633838d14ea2ad58ff7b38ef8f5a7eb",
+      "included": true
+    },
+    {
+      "branch": "feat/ssd-durable-backup-verified",
+      "head": "4fd239297dca5edf682d14753088bbab621efeaf",
+      "included": true
+    },
+    {
+      "branch": "feat/ssd-prefix-cache",
+      "head": "bb1d41f5149f3e772ddd1c2b06ad7b942e144114",
+      "included": true
+    },
+    {
+      "branch": "feat/ssd-write-core-v4",
+      "head": "8843444365d7a220bc7e32ba6042a011866429fc",
+      "included": true
+    },
+    {
+      "branch": "fix/multimodal-prefix-cache",
+      "head": "2d17ab94b2c65e69c26d8df0681e0195ed1ba626",
+      "included": true
+    },
+    {
+      "branch": "master",
+      "head": "3a43a690134bec4d3d4d0f809aebe12c92310e2e",
+      "included": true
+    },
+    {
+      "branch": "official/master",
+      "head": "b5765324d55df527780265a0c404e3f42e7743a6",
+      "included": true
+    }
+  ],
+  "ssd_core_files_preserved_from_ac192d73": [
+    "src/models/qwen3_5_persistent.inc",
+    "src/models/qwen3_5_spill.inc",
+    "src/models/qwen3_5_prefetch.inc",
+    "src/utils/disk_prefix_cache.cpp",
+    "include/utils/disk_prefix_cache.h",
+    "tools/fastllm_pytools/persistent_prefix.py"
+  ],
+  "preserved_feature_commits": {
+    "8eb81f11": true,
+    "da5c8955": true,
+    "e6591380": true,
+    "ac192d73": true,
+    "047c5528": true,
+    "05ae3ea5": true,
+    "88434443": true,
+    "4fd23929": true,
+    "5e81c371": true
+  },
+  "gpu_test_scope": {
+    "inputs": [
+      17,
+      6835
+    ],
+    "output_tokens": 512,
+    "rounds": 2,
+    "modes": [
+      "default",
+      "graph-stage0-and-stage1"
+    ],
+    "source_root": "/mnt/nvme/LLM/0925/fastllm",
+    "package": "/mnt/nvme/LLM/0925/fastllm/build-fastllm/tools",
+    "T0_applicable": false,
+    "reason": "MTP CUDA commit, NCCL/PP stages and graph replay require the real GPU execution path; 8K context covers the known >384-token failure without a 256K run."
+  }
+}

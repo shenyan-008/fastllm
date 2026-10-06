@@ -52,10 +52,18 @@ def gate(out):
             (x['memory_mib'] != 0 or x['util_percent'] != 0)]
     if state['apps'] or busy:
         raise RuntimeError('GPU admission refused: ' + json.dumps(state, ensure_ascii=False))
-    if any(line for line in subprocess.check_output(['ps', '-eo', 'pid,args'], text=True).splitlines()
-           if ('ftllm.cli server' in line or 'ftllm.server' in line)
-           and 'audit_tp4.py' not in line):
-        raise RuntimeError('another ftllm service is present')
+    # Use the required process listing; cmdline is read only for identity,
+    # retaining the existing check for an unrelated Python ftllm service.
+    for line in subprocess.check_output(['ps', '-eo', 'pid,etimes,comm'], text=True).splitlines()[1:]:
+        fields = line.split()
+        if not fields:
+            continue
+        try:
+            command = Path('/proc', fields[0], 'cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace')
+        except OSError:
+            continue
+        if ('ftllm.cli server' in command or 'ftllm.server' in command) and 'audit_tp4.py' not in command:
+            raise RuntimeError('another ftllm service is present')
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', PORT))
     return state
@@ -248,7 +256,7 @@ def run(args):
     save(out / 'command.json', {'command': command, 'environment': {k: env[k] for k in env if
          k.startswith(('CUDA_', 'FASTLLM_', 'NCCL_', 'PYTHONPATH'))}})
     save(out / 'gate-immediately-before-start.json', gate(out))
-    (out / 'server.log').touch(); log = (out / 'server.log').open('w')
+    (out / 'server.log.txt').touch(); log = (out / 'server.log.txt').open('w')
     process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
                                start_new_session=True)
     save(out / 'process.json', {'pid': process.pid, 'pgid': os.getpgid(process.pid)})
@@ -305,7 +313,7 @@ def run(args):
                 raise RuntimeError('server exited %s' % process.returncode)
             if invalid:
                 raise RuntimeError(invalid[-1])
-            text = (out / 'server.log').read_text(errors='replace')
+            text = (out / 'server.log.txt').read_text(errors='replace')
             if time.monotonic() > progress:
                 print(json.dumps({'startup':'loading','pid':process.pid,'tail':text[-300:]},ensure_ascii=False),flush=True)
                 progress = time.monotonic()+30
@@ -338,14 +346,14 @@ def run(args):
                 case = cases[case_name]
                 tag = '%s-r%d' % (case_name, round_id)
                 save(out / (tag + '-request.json'), case['body'])
-                marker = (out / 'server.log').stat().st_size
+                marker = (out / 'server.log.txt').stat().st_size
                 native_before = len((out / 'native-tokens.jsonl').read_text().splitlines()) if (out / 'native-tokens.jsonl').exists() else 0
                 result = request_stream(case['body'])
                 save(out / (tag + '-response.json'), result)
                 time.sleep(.2)
-                with (out / 'server.log').open('rb') as f:
+                with (out / 'server.log.txt').open('rb') as f:
                     f.seek(marker); request_log = f.read().decode(errors='replace')
-                (out / (tag + '-server.log')).write_text(request_log)
+                (out / (tag + '-server.log.txt')).write_text(request_log)
                 native_rows = [json.loads(x) for x in (out / 'native-tokens.jsonl').read_text().splitlines()][native_before:]
                 if len(native_rows) != 1:
                     raise RuntimeError('Incomplete native response: streams=%d usage=%s service_exit=%s; server_log_tail=%s' %
@@ -370,7 +378,7 @@ def run(args):
                 print(json.dumps({k:row[k] for k in ('case','round','wall_seconds','ttft_seconds','native_decode_tokens_per_second','prefill','text_sha256','usage')},ensure_ascii=False),flush=True)
         rows = report['requests']
         log.flush()
-        logtext = (out / 'server.log').read_text(errors='replace')
+        logtext = (out / 'server.log.txt').read_text(errors='replace')
         save(out / 'summary.json', {'decode': rows,
             'prefill_log_lines': re.findall(r'\[Prompt\][^\n]*', logtext),
             'decode_log_lines': re.findall(r'\[Decode\][^\n]*', logtext),
