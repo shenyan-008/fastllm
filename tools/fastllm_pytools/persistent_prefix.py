@@ -51,7 +51,7 @@ _DERIVED_ENV = tuple("FASTLLM_PREFIX_CACHE_" + suffix for suffix in (
 # reserve the vision workspace before KV sizing; including it split otherwise
 # compatible text and image checkpoints into separate SSD namespaces.
 SCOPE_VERSION = 1
-TARGET_MATH_VERSION = "qwen35-target-v1"
+TARGET_MATH_VERSION = "qwen35-target-v2"
 STATE_ABI = {"version": 4, "target": "ordinary_kv+linear_state+speculative"}
 
 
@@ -810,10 +810,13 @@ def build_identity(model_path, execution, library_path, draft_path=None, *, prog
     precision = _weight_precision(target_weights, execution)
     if derived_head:
         precision["lm_head.weight"] = atype
+    reduction = str(execution.get("env", {}).get("FASTLLM_CUDA_CUSTOM_ALLREDUCE", "off")).strip().lower()
+    reduction = "custom" if reduction in ("1", "true", "on", "yes") else "nccl"
+    math_version = TARGET_MATH_VERSION + "-" + reduction
     target = {"tensors": target_weights, "config": geometry,
               "weight_precision": precision,
               "activation_precision": atype, "rope": _effective_rope(text_config, execution),
-              "math_version": TARGET_MATH_VERSION}
+              "math_version": math_version}
     vision = _classified(config.get("vision_config") or {}, "vision_config")
     # The real preprocessing routine supplies effective defaults; whitespace,
     # irrelevant processor metadata and tokenizer files cannot split identities.
@@ -865,7 +868,7 @@ def build_identity(model_path, execution, library_path, draft_path=None, *, prog
         "target.tensors": ("base", 1, _digest(target_weights), "Canonical target tensor names and complete bytes"),
         "target.config": ("base", 1, target["config"], "Native effective geometry"),
         "target.precision": ("base", 2, {"weights": target["weight_precision"], "activation": atype}, "Effective computation precision"),
-        "target.math_version": ("base", 2, TARGET_MATH_VERSION, "Explicit mathematical compatibility revision"),
+        "target.math_version": ("base", 2, math_version, "Target arithmetic revision and TP summation order"),
         "target.rope": ("base", 3, target["rope"], "Effective RoPE/MRoPE arithmetic"),
         "state_abi": ("base", 4, manifest["state_abi"], "Semantic state ABI"),
         "encoding": ("encoding", 4, manifest["encoding"], "Explicit storage/conversion variant"),

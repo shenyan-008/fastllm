@@ -9194,6 +9194,17 @@ namespace fastllm {
     #include "qwen3_5_persistent.inc"
 
     Qwen3_5Model::Qwen3_5Model() {
+#ifdef USE_CUDA
+        // Match the Python entry point for native API callers. An automatic
+        // timing decision must not change cached-state arithmetic on restart.
+        const char *reduction = std::getenv("FASTLLM_CUDA_CUSTOM_ALLREDUCE");
+        std::string reductionMode = reduction == nullptr ? "auto" : reduction;
+        std::transform(reductionMode.begin(), reductionMode.end(), reductionMode.begin(),
+                       [](unsigned char c) { return (char)std::tolower(c); });
+        if (reductionMode.empty() || reductionMode == "auto") {
+            ::setenv("FASTLLM_CUDA_CUSTOM_ALLREDUCE", "off", 1);
+        }
+#endif
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
         persistentPrefixCache = Qwen35PersistentCache::Create(this);
 #endif

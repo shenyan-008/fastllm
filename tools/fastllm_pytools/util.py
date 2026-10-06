@@ -687,6 +687,14 @@ def _configure_qwen35_auto_fast_paths(args, is_qwen35_model: bool, mtp: int):
         getattr(args, "speculative_algorithm", "") or "").strip().lower()
     cuda_execution = (_uses_thread_tp(tp_arg) or
                       _uses_single_cuda_device(device))
+    # Startup timing can select different FP16 summation orders after a
+    # restart. Keep Qwen3.5 target arithmetic stable with SSD off or on.
+    reduction_flag = "FASTLLM_CUDA_CUSTOM_ALLREDUCE"
+    if is_qwen35_model and cuda_execution and os.environ.get(
+            reduction_flag, "auto").strip().lower() in ("", "auto"):
+        os.environ[reduction_flag] = "off"
+        print("[Fastllm] Qwen3.5 automatic TP reduction: fixed NCCL for reproducible cached state.",
+              flush=True)
     eligible = (is_qwen35_model and mtp == 0 and
                 speculative_algorithm != "dflash" and
                 not bool(getattr(args, "low", False)) and
