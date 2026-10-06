@@ -1,6 +1,6 @@
 # fastllm/master 最终合并与验收（2026-10-07）
 
-当前仓库分支 `master`，最终 HEAD `87e8516264abdb001df9110af3e467da67962d63`；产品修复提交为 `87e85162`，父提交 `0b0a80bf`。全部本地分支 tip 均为 master 祖先；没有未解决 Git index 冲突或产品源码冲突标记。
+当前仓库分支 `master`，最终归档 HEAD `a05cb75b13a30eccedd2d798c2482f220107fb8a`；产品源码/修复提交 `87e8516264abdb001df9110af3e467da67962d63`，父提交 `0b0a80bf`。全部本地分支 tip 均为 master 祖先；没有未解决 Git index 冲突或产品源码冲突标记。
 
 ## 构建
 

@@ -1,5 +1,5 @@
 {
-  "final_head": "87e8516264abdb001df9110af3e467da67962d63",
+  "final_head": "a05cb75b13a30eccedd2d798c2482f220107fb8a",
   "product_fix_commit": "87e8516264abdb001df9110af3e467da67962d63",
   "product_base": "0b0a80bf",
   "library": "/mnt/nvme/LLM/0925/fastllm/build-fastllm/tools/ftllm/libfastllm_tools.so",
@@ -198,5 +198,7 @@
     "code_and_commits_ready": true,
     "deletion_performed": false,
     "reason": "用户禁止擅自删除文件；旧 worktree/证据/未跟踪资产保留等待下一步指令"
-  }
+  },
+  "archive_head": "a05cb75b13a30eccedd2d798c2482f220107fb8a",
+  "product_source_head": "87e8516264abdb001df9110af3e467da67962d63"
 }

@@ -1,7 +1,7 @@
 # 当前状态：fastllm/master 已统一并完成必要验收（2026-10-07）
 
 - 分支：`master`
-- HEAD：`87e8516264abdb001df9110af3e467da67962d63`
+- 归档 HEAD：`a05cb75b13a30eccedd2d798c2482f220107fb8a`；产品源码 HEAD：`87e8516264abdb001df9110af3e467da67962d63`
 - 产品修复：`87e85162`（批预填开启时，多模态待处理请求回退完整预填，避免 image/video embeddings 部分消费）
 - 库：`build-fastllm/tools/ftllm/libfastllm_tools.so`
 - 库 SHA256：`7cc73ab5dc246f7bc0b6a32afa14522219cb3fd93a5aa48f7cb0bb074d081bf5`

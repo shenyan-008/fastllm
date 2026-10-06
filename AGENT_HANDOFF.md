@@ -1,6 +1,6 @@
 # fastllm/master 最终交接（2026-10-07）
 
-唯一源码基准：`/mnt/nvme/LLM/0925/fastllm` 的 `master`。最终 HEAD `87e8516264abdb001df9110af3e467da67962d63`；产品修复提交 `87e85162`；父提交 `0b0a80bf`。全部本地分支 tip 均已合入 master，SSD、官方 GGUF、纯 TP、排空关闭、Flash-Next TP/PP/MTP/graph、草稿卡预留及批预填提交均在历史中。
+唯一源码基准：`/mnt/nvme/LLM/0925/fastllm` 的 `master`。最终归档 HEAD `a05cb75b13a30eccedd2d798c2482f220107fb8a`；产品源码 HEAD `87e8516264abdb001df9110af3e467da67962d63`；产品修复提交 `87e85162`；父提交 `0b0a80bf`。全部本地分支 tip 均已合入 master，SSD、官方 GGUF、纯 TP、排空关闭、Flash-Next TP/PP/MTP/graph、草稿卡预留及批预填提交均在历史中。
 
 当前库：`build-fastllm/tools/ftllm/libfastllm_tools.so`，SHA256 `7cc73ab5dc246f7bc0b6a32afa14522219cb3fd93a5aa48f7cb0bb074d081bf5`。严格 SM75、`-j36`、`UNIT_TEST=OFF` 构建通过，Built target、error=0。
 

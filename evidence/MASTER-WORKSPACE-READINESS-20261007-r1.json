@@ -1,5 +1,5 @@
 {
-  "master": "87e8516264abdb001df9110af3e467da67962d63",
+  "master": "a05cb75b13a30eccedd2d798c2482f220107fb8a",
   "local_branches": [
     {
       "name": "exp/batch-prefill-dflash",
@@ -81,5 +81,7 @@
   ],
   "all_code_tips_ancestors": true,
   "deletion_performed": false,
-  "protected_assets_preserved": true
+  "protected_assets_preserved": true,
+  "archive_head": "a05cb75b13a30eccedd2d798c2482f220107fb8a",
+  "product_source_head": "87e8516264abdb001df9110af3e467da67962d63"
 }
