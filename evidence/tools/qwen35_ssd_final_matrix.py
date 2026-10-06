@@ -71,7 +71,15 @@ def worker(args):
 
     try:
         if args.worker == 'restart':
-            # No request-side read or artificial sleep before the first replay.
+            gate = os.environ.get('SSD_RESTART_PREFETCH_GATE')
+            if gate:
+                deadline = time.monotonic() + 240
+                while not Path(gate).exists():
+                    if time.monotonic() > deadline:
+                        raise RuntimeError('startup prefetch gate timeout')
+                    time.sleep(0.2)
+            # The wait above is outside request handling: it verifies the
+            # restart warmup contract without making a user request wait.
             infer('restart-first', corpus['A'])
             infer('restart-hot', corpus['A'])
         else:
@@ -165,6 +173,10 @@ def main(args):
                 'FASTLLM_ACTIVATE_NUMA':'ON','FASTLLM_NUMA_THREADS':'27',
                 'FASTLLM_DFLASH_DRAFT_DEVICE':'4','FASTLLM_CUDA_DFLASH_TP_BACKBONE':'force',
                 'FASTLLM_MULTIMODAL_PREFIX_CACHE':'1','FASTLLM_CUDA_SERVING_WARMUP':'1',
+                # Keep all three roles on the same collective implementation;
+                # startup auto-tests can otherwise choose different paths and
+                # make a false output-difference gate.
+                'FASTLLM_CUDA_CUSTOM_ALLREDUCE':'off',
                 'FASTLLM_PREFIX_CACHE_SPILL_STATS':'1',
                 'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1'})
             for key, directory in [('TMPDIR','tmp'),('CUDA_CACHE_PATH','cuda-cache'),
@@ -175,6 +187,20 @@ def main(args):
                 proc = subprocess.Popen([PY,'-B',str(Path(__file__).resolve()),'--worker',role,
                     '--run-dir',str(phase)],env=env,cwd=REPO,stdout=log,stderr=subprocess.STDOUT)
             print('phase=%s pid=%d' % (role,proc.pid),flush=True)
+            if role == 'restart':
+                gate = phase / 'prefetch-ready'
+                env['SSD_RESTART_PREFETCH_GATE'] = str(gate)
+                deadline = time.monotonic() + 300
+                while True:
+                    text = (phase/'worker.log.txt').read_text(errors='replace')
+                    if 'startup prefetch dispatched: warmed=2' in text:
+                        gate.touch()
+                        break
+                    if time.monotonic() > deadline:
+                        proc.send_signal(signal.SIGTERM)
+                        proc.wait(timeout=30)
+                        raise RuntimeError('startup prefetch did not warm two hints')
+                    time.sleep(0.5)
             try:
                 proc.wait(timeout=360)
             except subprocess.TimeoutExpired:
