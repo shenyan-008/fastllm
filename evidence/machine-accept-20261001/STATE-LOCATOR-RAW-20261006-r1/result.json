@@ -1,0 +1,244 @@
+{
+  "requests": [
+    {
+      "name": "seed-A",
+      "seconds": 3.4015982151031494,
+      "token_ids": [
+        100669,
+        1710
+      ],
+      "statistics": {
+        "cached_input_tokens": 0,
+        "missed_input_tokens": 4842,
+        "output_tokens": 2
+      }
+    },
+    {
+      "name": "quality-before-output",
+      "seconds": 0.5607240200042725,
+      "token_ids": [
+        100669,
+        1710,
+        271,
+        16,
+        13,
+        220,
+        96221,
+        97075,
+        96490,
+        97404,
+        116119,
+        96621,
+        1710,
+        198,
+        17,
+        13,
+        220,
+        96221,
+        97075,
+        96490,
+        97404,
+        115850,
+        96621,
+        1710,
+        198,
+        18,
+        13,
+        220,
+        96221,
+        97075,
+        96490,
+        97404
+      ],
+      "statistics": {
+        "cached_input_tokens": 4736,
+        "missed_input_tokens": 125,
+        "output_tokens": 32
+      }
+    },
+    {
+      "name": "evict-with-B",
+      "seconds": 3.1288139820098877,
+      "token_ids": [
+        100669,
+        1710
+      ],
+      "statistics": {
+        "cached_input_tokens": 0,
+        "missed_input_tokens": 4842,
+        "output_tokens": 2
+      }
+    },
+    {
+      "name": "restore-A",
+      "seconds": 0.2725093364715576,
+      "token_ids": [
+        100669,
+        1710
+      ],
+      "statistics": {
+        "cached_input_tokens": 4736,
+        "missed_input_tokens": 106,
+        "output_tokens": 2
+      }
+    },
+    {
+      "name": "quality-after-output",
+      "seconds": 0.552577018737793,
+      "token_ids": [
+        100669,
+        1710,
+        271,
+        16,
+        13,
+        220,
+        96221,
+        97075,
+        96490,
+        97404,
+        116119,
+        96621,
+        1710,
+        198,
+        17,
+        13,
+        220,
+        96221,
+        97075,
+        96490,
+        97404,
+        115850,
+        96621,
+        1710,
+        198,
+        18,
+        13,
+        220,
+        96221,
+        97075,
+        96490,
+        97404
+      ],
+      "statistics": {
+        "cached_input_tokens": 4736,
+        "missed_input_tokens": 125,
+        "output_tokens": 32
+      }
+    },
+    {
+      "name": "quality-repeat-output",
+      "seconds": 0.5563795566558838,
+      "token_ids": [
+        100669,
+        1710,
+        271,
+        16,
+        13,
+        220,
+        96221,
+        97075,
+        96490,
+        97404,
+        116119,
+        96621,
+        1710,
+        198,
+        17,
+        13,
+        220,
+        96221,
+        97075,
+        96490,
+        97404,
+        115850,
+        96621,
+        1710,
+        198,
+        18,
+        13,
+        220,
+        96221,
+        97075,
+        96490,
+        97404
+      ],
+      "statistics": {
+        "cached_input_tokens": 4736,
+        "missed_input_tokens": 125,
+        "output_tokens": 32
+      }
+    }
+  ],
+  "logits": {
+    "A-before": {
+      "token": 100669,
+      "statistics": {
+        "cached_input_tokens": 4736,
+        "missed_input_tokens": 106,
+        "output_tokens": 1
+      }
+    },
+    "A-hot": {
+      "token": 100669,
+      "statistics": {
+        "cached_input_tokens": 4736,
+        "missed_input_tokens": 106,
+        "output_tokens": 1
+      }
+    },
+    "quality-before": {
+      "token": 100669,
+      "statistics": {
+        "cached_input_tokens": 4736,
+        "missed_input_tokens": 125,
+        "output_tokens": 1
+      }
+    },
+    "A-after-RAM": {
+      "token": 100669,
+      "statistics": {
+        "cached_input_tokens": 4736,
+        "missed_input_tokens": 106,
+        "output_tokens": 1
+      }
+    },
+    "A-after-repeat": {
+      "token": 100669,
+      "statistics": {
+        "cached_input_tokens": 4736,
+        "missed_input_tokens": 106,
+        "output_tokens": 1
+      }
+    },
+    "quality-after": {
+      "token": 100669,
+      "statistics": {
+        "cached_input_tokens": 4736,
+        "missed_input_tokens": 125,
+        "output_tokens": 1
+      }
+    }
+  },
+  "pool_tokens": 8192,
+  "comparisons": {
+    "A_hot": {
+      "max_abs": 0.0,
+      "argmax_equal": true
+    },
+    "A_RAM": {
+      "max_abs": 0.0,
+      "argmax_equal": true
+    },
+    "A_RAM_repeat": {
+      "max_abs": 0.0,
+      "argmax_equal": true
+    },
+    "quality_RAM": {
+      "max_abs": 0.0,
+      "argmax_equal": true
+    },
+    "quality_output_equal": true
+  },
+  "drain_ok": true,
+  "completed": true
+}
