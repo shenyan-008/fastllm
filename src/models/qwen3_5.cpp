@@ -10764,16 +10764,19 @@ namespace fastllm {
                     }
                     DFlashContext &dflashCache =
                         dflashContexts[context];
+                    // Match every draft append/decode entry point, including
+                    // deployments with a dedicated draft GPU.
+                    const int draftDevice = Qwen35DFlashDraftDeviceOr(devices);
                     dflashCache.draftKeyValues.resize(dflashLayers);
                     for (int layer = 0; layer < dflashLayers; layer++) {
                         if (!Qwen35RestoreDraftSnapshotTensor(
                                 snapshot->dflashKeyValues[layer].first,
                                 dflashCache.draftKeyValues[layer].first,
-                                devices[0]) ||
+                                draftDevice) ||
                             !Qwen35RestoreDraftSnapshotTensor(
                                 snapshot->dflashKeyValues[layer].second,
                                 dflashCache.draftKeyValues[layer].second,
-                                devices[0])) {
+                                draftDevice)) {
                             dflashContexts.erase(context);
                             return false;
                         }
