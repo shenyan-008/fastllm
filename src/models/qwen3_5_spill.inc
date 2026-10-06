@@ -33,6 +33,7 @@ struct Qwen35SpillState {
     std::set<PagedCacheManager*> managers;
     std::list<Qwen35SpillKey> lru;
     std::map<uint64_t, std::shared_ptr<Qwen35PrefixWriteStatus>> writeStatuses;
+    std::vector<std::shared_ptr<void>> failedWriteOwners;
     std::mutex promoteMutex;
     std::map<int, void*> storeStreams, loadStreams;
     std::map<int, std::shared_ptr<void>> producerReady;
@@ -109,10 +110,15 @@ static std::vector<std::shared_ptr<Qwen35PrefixWriteStatus>> Qwen35ProtectSpillP
 }
 
 static void Qwen35FinishSpillWrite(const std::shared_ptr<Qwen35SpillState> &spill,
-        const std::vector<std::shared_ptr<Qwen35PrefixWriteStatus>> &statuses, bool durable) {
+        const std::vector<std::shared_ptr<Qwen35PrefixWriteStatus>> &statuses, bool durable,
+        std::vector<std::shared_ptr<void>> owners) {
     for (const auto &status : statuses) {
         if (durable) status->state.store(1, std::memory_order_release);
         else { int pending = 0; status->state.compare_exchange_strong(pending, -1); }
+    }
+    if (!durable && spill && !owners.empty()) {
+        std::lock_guard<std::mutex> lock(spill->poolMutex);
+        spill->failedWriteOwners.insert(spill->failedWriteOwners.end(), owners.begin(), owners.end());
     }
     if (spill) spill->poolChanged.notify_all();
 }

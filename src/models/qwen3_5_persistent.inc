@@ -274,6 +274,8 @@ class Qwen35PersistentCache {
         Json adoptContext;
         int adoptLength = 0;
         int length = 0;
+        std::string hintWallNs;
+        bool hintOnly = false;
         // S4：本笔导出的窗口页数（一次 Pick 的页数上界）。0 = 未窗口化（整段一次）。
         int windowPages = 0;
         // Capture retains sources; all window budget is reserved in Work.
@@ -1228,6 +1230,30 @@ class Qwen35PersistentCache {
 
     void Work(size_t lane);
     void Export(Job &job, void *buffer, size_t lane);
+    void UpdatePrefetchHint(const Job &job) {
+        if (!job.prefetchContext.is_object()) return;
+        std::lock_guard<std::mutex> guard(prefetchHintMutex);
+        const std::string metadataKey = "restart-prefix-v1:" + identity;
+        auto hints = store->GetMetadata(metadataKey)["hints"].array_items();
+        const auto &newTokens = job.prefetchContext["tokens"].array_items();
+        const auto &newKeys = job.prefetchContext["keys"].array_items();
+        hints.erase(std::remove_if(hints.begin(), hints.end(), [&](const Json &old) {
+            const auto &oldTokens = old["context"]["tokens"].array_items();
+            const auto &oldKeys = old["context"]["keys"].array_items();
+            return oldTokens.size() <= newTokens.size() && oldKeys.size() <= newKeys.size() &&
+                std::equal(oldTokens.begin(),oldTokens.end(),newTokens.begin()) &&
+                std::equal(oldKeys.begin(),oldKeys.end(),newKeys.begin()) &&
+                old["wall_ns"].string_value() <= job.hintWallNs;
+        }), hints.end());
+        hints.emplace_back(Json::object{{"key",job.key},{"length",job.length},{"identity",identity},
+            {"context",job.prefetchContext},{"wall_ns",job.hintWallNs}});
+        std::stable_sort(hints.begin(), hints.end(), [](const Json &a, const Json &b) {
+            return a["wall_ns"].string_value() > b["wall_ns"].string_value();
+        });
+        if (hints.size() > 8) hints.resize(8);
+        while (hints.size() > 1 && Json(hints).dump().size() > (8 << 20)) hints.pop_back();
+        store->PutMetadata(metadataKey, Json::object{{"hints",hints}});
+    }
     bool Import(ResponseContext *ctx, const DiskPrefixCache::Checkpoint &candidate,
                 bool hostOnly = false, DiskPrefixCache::ReadSession *preloaded = nullptr,
                 const Json *loadedState = nullptr);
@@ -1555,6 +1581,21 @@ public:
     }
     void Restored(ResponseContext *ctx) {
         if (ctx->cacheLen <= 0) return;
+        // A hot request updates existing restart metadata through the same
+        // background lane, without reading/writing SSD on the request.
+        Job hint;
+        hint.hintOnly = true; hint.length = ctx->cacheLen;
+        hint.prefetchContext = SavePrefetchContext(ctx, ctx->cacheLen);
+        hint.key = DiskPrefixCache::Digest(Prefix(ctx,ctx->cacheLen) + ctx->prefixCacheProvenance);
+        hint.hintWallNs = std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!stopping && !admissionClosed.load()) {
+                laneQueues[nextLane++ % size_t(writeWorkerCount)].push_back(std::move(hint));
+                ++queuedJobs; changed.notify_all();
+            }
+        }
         const bool converted = ctx->intParams["ssd_loaded_len"] > 0 && ctx->intParams["ssd_source_fp16"] &&
             model->kvCacheDataType == DataType::FP8_E4M3;
         if (ctx->intParams["ssd_loaded_len"] <= 0 || converted) {
@@ -1672,6 +1713,8 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
     // existing page/chunk geometry; never discard a completed prefill state.
     const bool checkpoint = true;
     Job job; job.state = state; job.length = length;
+    job.hintWallNs = std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
     if (state->issued == 0 && ctx->cacheLen > 0) {
         job.adoptLength = std::min(ctx->cacheLen,length);
         job.adoptContext = SavePrefetchContext(ctx);
@@ -1982,6 +2025,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
     // R1：本函数只被本 lane 的 worker 线程调用；WriteLane 的所有字段因此无需加锁。
     WriteLane &lane = *writeLanes[laneIndex];
     (void)buffer;   // 旧签名遗留的 pinned 缓冲仅在 Work() 做非空校验，D2 走 lane.d2SlotMemory
+    if (job.hintOnly) { UpdatePrefetchHint(job); return; }
     if (job.image) {
         auto writer = imageStore->BeginWrite(job.stateBytes + (1<<20));
         auto chunks = writer.StoreBytes(job.stateBytes,[&](size_t offset,char *out,size_t count) {
@@ -2288,39 +2332,19 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
             {"linear_chunks",linearChunks},{"speculative",speculative},
             {"speculative_bytes",(double)speculativeBytes},
             {"speculative_chunks",speculativeChunks}},true,
-            [spill = model->pagedSpillState, statuses = job.writeStatuses](bool durable) {
-                Qwen35FinishSpillWrite(spill, statuses, durable);
+            [spill = model->pagedSpillState, statuses = job.writeStatuses,
+             snapshot = job.snapshot, owner = job.state](bool durable) {
+                if (!durable) owner->failed.store(true);
+                // Keep recurrent/draft state until the actual commit ack.
+                Qwen35FinishSpillWrite(spill, statuses, durable, {snapshot, owner});
             });
         exCommit += exMs(commitStart, exNow());
         if (published) ++committed;
-        if (published && job.prefetchContext.is_object()) {
-          try {
-            // Reuse the existing metadata API; KV format and checkpoint keys
-            // stay unchanged. A dangling hint is a safe background miss.
-            std::lock_guard<std::mutex> hintGuard(prefetchHintMutex);
-            static const std::string hintPrefix = "restart-prefix-v1:";
-            Json hint = Json::object{{"key",job.key},{"length",job.length},{"identity",identity},
-                {"context",job.prefetchContext},{"wall_ns",std::to_string(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count())}};
-            auto hints = store->GetMetadata(hintPrefix + identity)["hints"].array_items();
-            const auto &newTokens = job.prefetchContext["tokens"].array_items();
-            const auto &newKeys = job.prefetchContext["keys"].array_items();
-            hints.erase(std::remove_if(hints.begin(), hints.end(), [&](const Json &old) {
-                const auto &oldTokens = old["context"]["tokens"].array_items();
-                const auto &oldKeys = old["context"]["keys"].array_items();
-                return oldTokens.size() <= newTokens.size() && oldKeys.size() <= newKeys.size() &&
-                    std::equal(oldTokens.begin(),oldTokens.end(),newTokens.begin()) &&
-                    std::equal(oldKeys.begin(),oldKeys.end(),newKeys.begin());
-            }), hints.end());
-            hints.insert(hints.begin(), std::move(hint));
-            if (hints.size() > 8) hints.resize(8);
-            while (hints.size() > 1 && Json(hints).dump().size() > (8 << 20)) hints.pop_back();
-            store->PutMetadata(hintPrefix + identity, Json::object{{"hints",hints}});
-          } catch (const std::exception &error) {
-            // A restart hint supplements an already accepted checkpoint. It
-            // must never mark its immutable KV/chain writer failed.
-            fprintf(stderr,"[Prefix SSD] prefetch hint skipped: %s.\n",error.what());
-          }
+        if (published) {
+            try { UpdatePrefetchHint(job); }
+            catch (const std::exception &error) {
+                fprintf(stderr,"[Prefix SSD] prefetch hint skipped: %s.\n",error.what());
+            }
         }
         // §⑥ 备菜流水线口径：这里的 true 只代表"已受理"（状态 Json + 暂存分块已移交
         // 后台唯一备菜线程），落盘结果在下一次 reap / 读侧收尾 / 关闭时上报。
@@ -2623,7 +2647,7 @@ void Qwen35PersistentCache::Work(size_t laneIndex) {
                                            ? exportProtectedBytes - heldBytes : 0;
             }
             queuedStateBytes -= job.stateBytes; checkpointJobs -= job.snapshot != nullptr;
-            pendingCheckpointKeys.erase(job.key);
+            if (!job.hintOnly) pendingCheckpointKeys.erase(job.key);
             if (failed) failedJobs.push_back(std::move(job));
             // A successful export transferred all bytes to the existing store.
             job = Job(); --activeWorkers;

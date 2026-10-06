@@ -53,7 +53,11 @@ void Qwen35PersistentCache::PrefetchWork() {
             prefetchChanged.wait(lock,[&] { return prefetchReady || prefetchStopping; });
             if (prefetchStopping) return false;
         }
-        model->PreparePagedSpillPrefix(&ctx,true);
+        // Reuse the model's existing forward lock. Publishing extra GPU pages
+        // during a live prefill must not race its page/graph metadata. Busy
+        // compute keeps running; the verified RAM copy remains immediately usable.
+        std::unique_lock<std::mutex> forward(model->forwardLocker, std::try_to_lock);
+        if (forward.owns_lock()) model->PreparePagedSpillPrefix(&ctx,true);
         return true;
     };
     // Recent canonical contexts are hints in the existing metadata table.
