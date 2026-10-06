@@ -6,6 +6,7 @@ logs/scratch; only the SSD store is reused by the intentional restart.
 """
 import argparse
 import ctypes
+import ctypes.util
 import csv
 import datetime
 import importlib.util
@@ -129,7 +130,23 @@ def worker(args):
         maximum = corpus.get('historical_max_tokens', 8) if args.baseline_16k else 8
         if args.worker == 'restart':
             # No artificial wait: the product must warm before serving.
-            infer('restart-first', corpus['A'], maximum)
+            profiler = None
+            if args.baseline_16k:
+                profiler = ctypes.CDLL(ctypes.util.find_library('cudart'))
+                profiler.cudaProfilerStart.restype = ctypes.c_int
+                profiler.cudaProfilerStop.restype = ctypes.c_int
+                if profiler.cudaProfilerStart() != 0:
+                    raise RuntimeError('CUDA timeline capture did not start')
+                result['cuda_timeline'] = {'start_epoch':time.time(),
+                    'start_monotonic_ns':time.monotonic_ns()}
+            try:
+                infer('restart-first', corpus['A'], maximum)
+            finally:
+                if profiler:
+                    result['cuda_timeline']['stop_epoch'] = time.time()
+                    result['cuda_timeline']['stop_monotonic_ns'] = time.monotonic_ns()
+                    if profiler.cudaProfilerStop() != 0:
+                        raise RuntimeError('CUDA timeline capture did not stop')
             infer('restart-hot', corpus['A'], maximum)
         else:
             infer('cold-A', corpus['A'], maximum)
@@ -289,6 +306,13 @@ def main(args):
                 command = [PY,'-B',str(Path(__file__).resolve()),'--worker',role,
                     '--run-dir',str(phase),'--pool-tokens',str(args.pool_tokens)]
                 if args.baseline_16k: command.append('--baseline-16k')
+                if args.baseline_16k and role == 'restart':
+                    # Capture only the first real post-restart request in this
+                    # same final run. CPU perf sampling is unnecessary.
+                    command = ['/usr/local/cuda-13.4/bin/nsys', 'profile',
+                        '--trace=cuda', '--sample=none', '--cpuctxsw=none',
+                        '--capture-range=cudaProfilerApi', '--capture-range-end=stop',
+                        '--force-overwrite=false', '--output='+str(phase/'cuda-timeline')] + command
                 proc = subprocess.Popen(command,env=env,cwd=REPO,stdout=log,stderr=subprocess.STDOUT)
             print('phase=%s pid=%d' % (role,proc.pid),flush=True)
             try:

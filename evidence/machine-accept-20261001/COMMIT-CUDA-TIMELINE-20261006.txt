@@ -1,0 +1,5 @@
+最终16K采样CUDA时间线
+
+最终历史16K run在重启首请求上使用Nsight CUDA trace，
+通过cudaProfilerApi精确包围请求，直接测GPU activity间隙。
+不改变产品逻辑，不增加调试长跑。
