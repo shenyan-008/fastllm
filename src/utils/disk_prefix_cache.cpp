@@ -2829,14 +2829,14 @@ struct DiskPrefixV4Store::Impl {
     // 在被移出 FIFO 之前都必须把字节交给 actor（actor 认领时写入日志与索引、不发布 root）。
     // 真机 t1b 实证：取消后仍有 64 个分片永久丢失 ⇒ 说明确实存在"未保字节就出队"的路径；
     // 本函数把这条守卫收敛到唯一入口，并在抢救失败时**点名 + 计数**（unpreservedDrops）。
-    bool PreserveBeforeDropLocked(const std::shared_ptr<PrepJob> &job, const char *where) {
+    bool PreserveBeforeDropLocked(const std::shared_ptr<PrepJob> &job, const char *where,
+                                  bool failed = false) {
         if (!job) return true;
-        {
-            std::lock_guard<std::mutex> result(job->result->mutex);
-            if (job->result->finished && !job->result->ok && !job->failureRetained) {
-                failedRetainedJobs.push_back(job);
-                job->failureRetained = true;
-            }
+        // The caller already observed a terminal result, sometimes while
+        // owning result.mutex. Never reacquire that non-recursive mutex here.
+        if (failed && !job->failureRetained) {
+            failedRetainedJobs.push_back(job);
+            job->failureRetained = true;
         }
         if (job->staged.empty() && job->objects.empty()) return true;   // 不持字节
         if (job->preserveSubmitted) return true;                       // 已交过 actor，不重复投递
@@ -2884,7 +2884,7 @@ struct DiskPrefixV4Store::Impl {
                     head->bytesReleased = true;
                 }
                 // 3-c（2026-10-03，真机 r19-a1 实证补漏）+ 1c：出队前一律先保字节（收敛到统一入口）。
-                PreserveBeforeDropLocked(head, "prune-finished-head");
+                PreserveBeforeDropLocked(head, "prune-finished-head", !head->result->ok);
                 pipeline.pop_front();
                 popped = true;
             }
@@ -2915,7 +2915,7 @@ struct DiskPrefixV4Store::Impl {
                         head->bytesReleased = true;
                     }
                     // 1c（2026-10-03）：收尾出队同样必须先保字节（t1b 实证存在未保字节就出队的路径）。
-                    PreserveBeforeDropLocked(head, "reap-pending");
+                    PreserveBeforeDropLocked(head, "reap-pending", !done);
                     pipeline.pop_front();
                 }
             }
@@ -2954,7 +2954,7 @@ struct DiskPrefixV4Store::Impl {
                 // 1c（2026-10-03）：**背压出队**也必须先保字节。真机 t1b 实证：取消把"尚未开工"的
                 // 作业标成 finished 后，模型线程的下一次受理会在这里把它 pop 掉；旧代码不保字节
                 // ⇒ 该作业的 KV 分片永久丢失、后续检查点引用不到（64 个分片 0/64 命中）。
-                PreserveBeforeDropLocked(head, "enqueue-backpressure");
+                PreserveBeforeDropLocked(head, "enqueue-backpressure", !headDone);
                 pipeline.pop_front();
             }
             pipelineCv.notify_all();

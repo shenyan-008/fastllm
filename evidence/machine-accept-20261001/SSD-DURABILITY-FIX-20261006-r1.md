@@ -47,3 +47,9 @@ r9在off/on质量门失败后自动停止：512输出/重复不等，logits最�
 针对已明确代码问题一起修：Capture注册持久状态时普通文本用了canonical额外键，而真实PagedCacheManager文本Query/Record使用nullptr，因此RAM状态关联失败；改用真实页池同一键。后台GPUpromotion不仅须避开forward，还须try-lock现有dictLocker确认无活请求，防止计算块之间插入整段GPU缓存。最后，actor回执不再持有和释放CUDA snapshot/ExportState，已有存储PrepJob本就拥有完整packed linear/DFlash/KV；失败保留该实际storage作业。避免CUDA tensor在SSD actor线程异步销毁。r10仍同33门压力矩阵，无放宽、无人工等盘。
 
 当前明确不能保证整体目标完成；本轮没有新16K窗口，X=Y。已发生两次产品验证失败并逐次汇报，不随机重跑，只有本段直接对应的最小修复后才新目录验收。
+
+## r10及时停止与自锁修正
+
+原off阶段已完成，on加载期间静态复核发现PreserveBeforeDropLocked重取result.mutex，而PruneFinishedHead调用它时已经持有同一非递归锁。此为本AI新增失败保留的错误，不是硬件或用户问题。按日志里phase PID并用指定ps命令确认活进程后，仅SIGTERM自有on worker173606；保留r10现场，未等完整timeout。
+
+修正为调用方把已经观测到的terminal失败作为bool参数传给统一保护入口，不再重取锁；Prune、Reap与Enqueue三个调用点分别传递实际失败结果，成功与失败都保留既有流水线语义。这一错误会影响最快验收，明确向用户汇报。新的CPU实际COMMIT/reuse/failure探针通过后才再启动8192；不跑用户明确自行负责的256K或16K。
