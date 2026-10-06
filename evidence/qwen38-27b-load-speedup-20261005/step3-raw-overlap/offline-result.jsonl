@@ -1,0 +1,4 @@
+{"layer":1,"tensors":6,"bytes":382730240,"background_read_ms":196.869,"GB_per_s":1.94409,"verified_bytes":382730240,"mismatches":0,"budget_peak":382730240}
+{"layer":32,"tensors":6,"bytes":382730240,"background_read_ms":176.672,"GB_per_s":2.16633,"verified_bytes":382730240,"mismatches":0,"budget_peak":382730240}
+{"layer":63,"tensors":7,"bytes":372244480,"background_read_ms":154.344,"GB_per_s":2.41178,"verified_bytes":372244480,"mismatches":0,"budget_peak":382730240}
+{"status":"PASS","budget_inflight_after":0}

@@ -1,0 +1,25 @@
+-- USE_NUMAS: ON
+-- USE_CUDA: ON
+-- USE_ROCM: OFF
+-- CUDA_ARCH: 75
+-- USE_TFACC: OFF
+-- For legacy CUDA GPUs: OFF
+-- CUDA_MEM_DEBUG: OFF
+-- PYTHON_API: OFF
+-- BUILD_CLI: OFF
+-- USE_SENTENCEPIECE: OFF
+-- USE_IVCOREX: OFF
+-- MAKE_WHL_X86: 
+-- CMAKE_SYSTEM_PROCESSOR: x86_64
+-- AMX support enabled (g++ >= 11)
+-- SSD prefix cache: OpenSSL + SQLite3 found -> disk_prefix_cache enabled
+-- CMAKE_CXX_FLAGS:  -pthread --std=c++17 -O2 -march=native
+-- Effective CUDA architectures: 75
+-- CUTLASS FP8 kernels: OFF (/mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006/third_party/cutlass)
+-- DeepSeek-V4 SM120 sparse MLA kernel: OFF
+-- DeepSeek-V4 SM120 DeepGEMM MoE kernel: OFF
+-- DeepSeek-V4 SM120 DeepGEMM WoA kernel: OFF
+-- GLM53 FlashInfer sparse prefill: OFF (BF16 DSA fallback)
+-- Configuring done (0.1s)
+-- Generating done (0.8s)
+-- Build files have been written to: /mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006/build-unified-sm75

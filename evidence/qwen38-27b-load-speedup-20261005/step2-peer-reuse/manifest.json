@@ -1,0 +1,7 @@
+{
+  "date": "2026-10-05T21:20:59.025754+08:00",
+  "head": "df30a235783bd31f37738f121ee2c98983efe993",
+  "sha256": "044f21b6cb772c7631c4d0a9743e576872ecc0f373899e348fc0d0baf6128e0d",
+  "baseline_ready_ms": 68703,
+  "change": "per-layer reuse of completed peer-access preparation, no context reset during local scope"
+}

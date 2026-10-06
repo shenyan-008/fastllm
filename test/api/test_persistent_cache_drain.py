@@ -25,6 +25,7 @@ CPython 依赖：transformers（与验收脚本同环境）。CPU-only 机器上
     python3 test/api/test_persistent_cache_drain.py -v
 """
 import importlib.util
+import ast
 import json
 import os
 import re
@@ -318,6 +319,37 @@ class ShutdownWiringContractTest(unittest.TestCase):
         # §13 第 6 条 + S1-3：超时必须 fail closed（退出码 3），不能只打 warning。
         self.assertIn('drain timed out', source)
         self.assertRegex(source, r'_exit\(3\)')
+
+
+
+
+def method_source(path, class_name, method_name):
+    tree = ast.parse(path.read_text())
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == class_name)
+    method = next(n for n in cls.body
+                  if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == method_name)
+    return ast.get_source_segment(path.read_text(), method) or ''
+
+
+class NativeDrainBridgeTests(unittest.TestCase):
+    def test_model_exposes_native_drain_and_stats(self):
+        source = REPO / 'tools/fastllm_pytools/llm.py'
+        wait = method_source(source, 'model', 'wait_persistent_prefix_cache')
+        stats = method_source(source, 'model', 'persistent_prefix_cache_statistics')
+        self.assertIn('wait_persistent_prefix_cache', wait)
+        self.assertIn('ctypes.c_bool', wait)
+        self.assertIn('get_persistent_prefix_cache_statistics', stats)
+        self.assertIn('json.loads', stats)
+
+    def test_server_shutdown_calls_drain(self):
+        source = (REPO / 'tools/fastllm_pytools/server.py').read_text()
+        method = method_source(REPO / 'tools/fastllm_pytools/server.py',
+                              'FastLLMUvicornServer', 'shutdown')
+        self.assertIn('wait_persistent_prefix_cache', method)
+        self.assertIn('30.0', method)
+        self.assertIn('SSD prefix cache drain timed out', source)
+
+
 
 
 if __name__ == '__main__':

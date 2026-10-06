@@ -58,3 +58,26 @@ CLAUDE.md
 /evidence/s1-hole-a1/
 # 2026-10-04 用户令"全部纳入版本控制"：以下为一次性运行目录/缓存（单目录最大 34GB），
 # 提交进 git 会永久膨胀仓库，故排除。要恢复"全提交"：删掉本段与上面的路径行即可。
+
+# ---- TP5 x PP2 任务：只提交源码/脚本/文档/文本证据 ----
+# 第三方编译产物与缓存
+/external/nccl-tests/build/
+/external/**/build/
+/external/fastllm-upstream/
+/task-cache/
+*.so
+*.a
+
+# tools 下的二进制副本（官方工具可执行文件，保留在磁盘不进历史）
+/tools/p2p_quick/bin/
+/tools/p2p-kit/bin/
+
+# 与 external/ 重复的官方源码副本
+/tools/p2p-kit/src/nccl-tests/
+/tools/p2p-kit/src/nvbandwidth/
+
+# 大体积动态库备份（evidence 下的库快照）
+/evidence/**/prechange/
+
+# 自研探针的编译产物（源码 p2p_bandwidth.cu 照常提交）
+tools/p2p_bandwidth/run-*/p2p_bandwidth

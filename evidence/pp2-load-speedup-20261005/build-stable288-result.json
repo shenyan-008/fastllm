@@ -1,0 +1,15 @@
+{
+  "date": "2026-10-05T16:24:16.800434+08:00",
+  "lib_sha256": "8372adbda666a282f8d6c7ea2afc35322aad38c3771104d7beac99810f5524c1",
+  "built": true,
+  "errors": 0,
+  "make_j": 36,
+  "sm": 75,
+  "arena_mib": 288,
+  "payload_per_rank_layer_mib": 270,
+  "total_arena_mib_per_rank_layer": 288,
+  "prior_64_total_mib": 320,
+  "malloc_count_prediction": 2880,
+  "free_count_prediction": 480,
+  "guard_container_nodes": true
+}

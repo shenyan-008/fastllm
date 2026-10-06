@@ -1,0 +1,25 @@
+[
+  {
+    "step": "layout-green-build",
+    "returncode": 0,
+    "command": [
+      "cmake",
+      "--build",
+      "build-sm75/p1-cpu",
+      "--parallel",
+      "36"
+    ],
+    "log": "logs/layout-green-build-20261001.log"
+  },
+  {
+    "step": "layout-green-test",
+    "returncode": 0,
+    "command": [
+      "ctest",
+      "--test-dir",
+      "build-sm75/p1-cpu",
+      "--output-on-failure"
+    ],
+    "log": "logs/layout-green-test-20261001.log"
+  }
+]

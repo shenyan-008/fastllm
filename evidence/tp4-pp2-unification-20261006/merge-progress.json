@@ -1,0 +1,9 @@
+{
+  "source_master_at_creation": "d255fcb42ef92b3e0fc7931f3601ff860e58a969",
+  "branch": "feat/qwen38-tp4-pp2-unified-master",
+  "current_head": "774b4f9d218f5a7d851ba51986a991b929c3611e",
+  "merged_tp5_base": true,
+  "merged_inference_tip": true,
+  "progress": "compile SM75 in final ptxas; no errors",
+  "new_workspace_only": true
+}

@@ -1,0 +1,28 @@
+{
+  "label": "raw-layer-overlap-r1",
+  "functional_status": "PASS",
+  "ready_ms": 74020,
+  "previous_best_ms": 68703,
+  "slower_ms": 5317,
+  "adopted": false,
+  "decision": "REJECTED_SLOWER",
+  "sha256": "5e41fbae33f69bf52c9cfb524dffc82d04954e1af2ed3def71a39a418e27a211",
+  "allreduce_selection_equal": true,
+  "prefetch_stats": {
+    "windows": 63,
+    "read_calls": 394,
+    "read_bytes": 23944232960,
+    "read_us": 20344093,
+    "join_wait_us": 8107548,
+    "adopted_calls": 394,
+    "adopted_bytes": 23944232960,
+    "read_failures": 0,
+    "skipped_windows": 0,
+    "max_window_bytes": 382730240
+  },
+  "concurrent_pass": true,
+  "budget_peak_bytes": 3937574912,
+  "rss_peak_kib": 9814412,
+  "swap_peak_kib": 0,
+  "date": "2026-10-05T14:31:42.386481+00:00"
+}

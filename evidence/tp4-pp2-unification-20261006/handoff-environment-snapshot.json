@@ -1,0 +1,12 @@
+{
+  "checked_utc": "2026-10-06T14:19:10.140088+00:00",
+  "workspace": "/mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006",
+  "branch": "feat/qwen38-tp4-pp2-unified-master",
+  "head_before_document_update": "04610889916918a5191f1792ccc6e779b5b928c9",
+  "core_build_source": "99a3ca7989cf669c534dbe08f85697e9c14265e6",
+  "library_sha256": "0d8a1abfd304a720a272a2c6b0f68f8d2a99210fd691fcbc4c1e1d3457b023c0",
+  "gpu_query": "0, 0, 0\n1, 0, 0\n2, 0, 0\n3, 0, 0\n4, 0, 0\n5, 0, 0\n6, 0, 0\n7, 0, 0\n8, 0, 0\n9, 0, 0\n",
+  "compute_apps": "",
+  "historical_triton32_dependency_in_new_workspace": false,
+  "notes": "Read-only snapshot; recheck resources before execution. Documentation update does not perform GPU regression."
+}

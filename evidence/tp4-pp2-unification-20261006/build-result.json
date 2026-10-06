@@ -1,0 +1,8 @@
+{
+  "library": "/mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006/build-unified-sm75/tools/ftllm/libfastllm_tools.so",
+  "sha256": "f229d65bd90ed9ebfcf93f6742a71a40fd15ed3b56d1cd63fd3b79026610f198",
+  "source_head": "774b4f9d218f5a7d851ba51986a991b929c3611e",
+  "errors": 0,
+  "sm75": true,
+  "ldd": "\tlinux-vdso.so.1 (0x00007ffee7314000)\n\tlibcrypto.so.3 => /home/sy/miniconda3/envs/fastllm6/lib/libcrypto.so.3 (0x00007eba5a400000)\n\tlibsqlite3.so.0 => /home/sy/miniconda3/envs/fastllm6/lib/libsqlite3.so.0 (0x00007eba64c87000)\n\tlibcublasLt.so.13 => /usr/local/cuda-13.4/lib64/libcublasLt.so.13 (0x00007eba33200000)\n\tlibcublas.so.13 => /usr/local/cuda-13.4/lib64/libcublas.so.13 (0x00007eba2f800000)\n\tlibnccl.so.2 => /lib/x86_64-linux-gnu/libnccl.so.2 (0x00007eba21400000)\n\tlibcuda.so.1 => /lib/x86_64-linux-gnu/libcuda.so.1 (0x00007eba1a800000)\n\tlibnuma.so.1 => /lib/x86_64-linux-gnu/libnuma.so.1 (0x00007eba64c6b000)\n\tlibstdc++.so.6 => /home/sy/miniconda3/envs/fastllm6/lib/libstdc++.so.6 (0x00007eba1a60b000)\n\tlibm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007eba2f717000)\n\tlibgcc_s.so.1 => /home/sy/miniconda3/envs/fastllm6/lib/libgcc_s.so.1 (0x00007eba64c4b000)\n\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007eba1a200000)\n\t/lib64/ld-linux-x86-64.so.2 (0x00007eba64de2000)\n\tlibdl.so.2 => /lib/x86_64-linux-gnu/libdl.so.2 (0x00007eba64c44000)\n\tlibpthread.so.0 => /lib/x86_64-linux-gnu/libpthread.so.0 (0x00007eba64c3f000)\n\tlibrt.so.1 => /lib/x86_64-linux-gnu/librt.so.1 (0x00007eba64c3a000)\n"
+}

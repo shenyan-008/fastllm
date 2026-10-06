@@ -123,6 +123,7 @@ class FastLLMUvicornServer(uvicorn.Server):
         if model is not None and hasattr(model, "close_persistent_prefix_admission"):
             model.close_persistent_prefix_admission()
         if model is not None and hasattr(model, "wait_persistent_prefix_cache"):
+            logging.info("SSD prefix cache drain started (timeout=30s)")
             finished = await asyncio.to_thread(model.wait_persistent_prefix_cache, 30.0)
             if not finished:
                 # S1-3 修复（2026-10-02，对标审计 P0-C）：关停排空超时**不得静默成功**。
@@ -134,6 +135,8 @@ class FastLLMUvicornServer(uvicorn.Server):
                 import atexit
                 import os as _os
                 atexit.register(lambda: _os._exit(3))
+            else:
+                logging.info("SSD prefix cache drain complete")
 
     async def startup(self, sockets = None):
         global request_executor

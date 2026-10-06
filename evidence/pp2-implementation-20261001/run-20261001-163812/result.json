@@ -1,0 +1,271 @@
+{
+  "physical_gpus": "0,1,2,3,4,5,6,7,8,9",
+  "library": "/mnt/nvme/LLM/0925/fastllm-tp5-pp2/build-sm75/fastllm-defense/tools/ftllm/libfastllm_tools.so",
+  "library_sha256": "b7ca9a891b4315036cebf3e8c0b39a6edb651edf14b7658bf176d71583bfa84b",
+  "rss_limit_kb": 25165824,
+  "available_min_kb": 8388608,
+  "context": 8192,
+  "mtp": 1,
+  "status": "FAIL",
+  "preflight": "{\"cpu_busy_percent\": 5.03, \"cpu_limit_percent\": 50, \"gpus\": [{\"compute_pids\": [], \"index\": 0, \"memory_mib\": 0, \"utilization_percent\": 0, \"uuid\": \"GPU-1087634a-a22a-9380-b46a-112452c99e29\"}, {\"compute_pids\": [], \"index\": 1, \"memory_mib\": 0, \"utilization_percent\": 0, \"uuid\": \"GPU-be80b52c-a714-3d20-1bc9-784077bccea6\"}, {\"compute_pids\": [], \"index\": 2, \"memory_mib\": 0, \"utilization_percent\": 0, \"uuid\": \"GPU-e8d5c00b-e81c-1680-50c0-b75a2b505026\"}, {\"compute_pids\": [], \"index\": 3, \"memory_mib\": 0, \"utilization_percent\": 0, \"uuid\": \"GPU-af201705-3bd5-04c8-7d4f-6f51bb080666\"}, {\"compute_pids\": [], \"index\": 4, \"memory_mib\": 0, \"utilization_percent\": 0, \"uuid\": \"GPU-f57dafff-9123-c316-e67c-012583f758b0\"}, {\"compute_pids\": [], \"index\": 5, \"memory_mib\": 0, \"utilization_percent\": 0, \"uuid\": \"GPU-5336f54f-64af-f720-e300-ad5678aca14b\"}, {\"compute_pids\": [], \"index\": 6, \"memory_mib\": 0, \"utilization_percent\": 0, \"uuid\": \"GPU-0980fe73-c290-459e-d554-699483f51d5d\"}, {\"compute_pids\": [], \"index\": 7, \"memory_mib\": 0, \"utilization_percent\": 0, \"uuid\": \"GPU-b28aa509-49fa-c8cf-7194-aee199a63b31\"}, {\"compute_pids\": [], \"index\": 8, \"memory_mib\": 0, \"utilization_percent\": 0, \"uuid\": \"GPU-c342e7fc-5c5e-ef70-8306-cab5dfbcd8c3\"}, {\"compute_pids\": [], \"index\": 9, \"memory_mib\": 0, \"utilization_percent\": 0, \"uuid\": \"GPU-2fbe6b78-2dd3-7525-ef21-071c4d072131\"}], \"read_only\": true, \"reasons\": [], \"required_gpus\": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], \"snapshot_only\": true, \"status\": \"READY\"}",
+  "command": [
+    "/home/sy/miniconda3/envs/fastllm6/bin/python",
+    "-B",
+    "-m",
+    "ftllm.cli",
+    "server",
+    "/mnt/nvme/Qwen/Qwen3.8-Flash-Next-NVFP4",
+    "--tp",
+    "0,1,2,3,4,5,6,7,8,9",
+    "--low_gpu_mem",
+    "--gpu_mem_ratio",
+    "0.9",
+    "--kv_cache_dtype",
+    "fp8_e4m3",
+    "--max_batch",
+    "1",
+    "--chunked_prefill_size",
+    "128",
+    "--mtp",
+    "1",
+    "--ngram_device",
+    "disk",
+    "--prefix_cache",
+    "false",
+    "--enable_thinking",
+    "false",
+    "--startup-progress",
+    "ndjson",
+    "--model_name",
+    "qwen38-8k-pp2",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "18100"
+  ],
+  "transport_environment": {
+    "NCCL_SHM_DISABLE": "1",
+    "NCCL_P2P_DISABLE": "0",
+    "NCCL_P2P_LEVEL": "PHB"
+  },
+  "rss_peak_kb": 9015904,
+  "swap_peak_kb": 0,
+  "server_pid": 243044,
+  "load_seconds": 405.54,
+  "stop_reason": "runner exit",
+  "child_returncode": null,
+  "tests": {
+    "models": {
+      "data": [
+        {
+          "slug": "qwen38-8k-pp2",
+          "id": "qwen38-8k-pp2",
+          "display_name": "qwen38-8k-pp2",
+          "displayName": "qwen38-8k-pp2",
+          "description": "Local FastLLM model.",
+          "app_ids": [],
+          "hidden": false,
+          "default_reasoning_level": "xhigh",
+          "supported_reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "xhigh"
+          ],
+          "supported_reasoning_efforts": [
+            "none",
+            "low",
+            "medium",
+            "xhigh"
+          ],
+          "supportedReasoningEfforts": [
+            "none",
+            "low",
+            "medium",
+            "xhigh"
+          ],
+          "default_reasoning_effort": "xhigh",
+          "defaultReasoningEffort": "xhigh",
+          "shell_type": "shell_command",
+          "visibility": "list",
+          "minimal_client_version": "0.0.0",
+          "supported_in_api": true,
+          "available_in_plans": [],
+          "priority": 0,
+          "input_modalities": [
+            "text"
+          ],
+          "inputModalities": [
+            "text"
+          ],
+          "supports_personality": false,
+          "supportsPersonality": false,
+          "additional_speed_tiers": [],
+          "additionalSpeedTiers": [],
+          "service_tiers": [
+            {
+              "id": "default",
+              "name": "Default",
+              "display_name": "Default",
+              "description": "Default local service tier."
+            }
+          ],
+          "serviceTiers": [
+            {
+              "id": "default",
+              "name": "Default",
+              "displayName": "Default",
+              "description": "Default local service tier."
+            }
+          ],
+          "default_service_tier": "default",
+          "defaultServiceTier": "default",
+          "upgrade": null,
+          "base_instructions": "You are Codex, a coding agent running in a local workspace.\nUse the available tools to complete the user's coding task end to end before sending a final answer.\n\nOperational rules:\n- For tasks that require creating or editing files, compiling, running commands, inspecting the system, testing, or verifying results, you MUST call the available tools. Do not only describe what you will do.\n- If you say you will run, compile, test, inspect, or check something, your next action must be a tool call that does it.\n- Do not send standalone progress messages while work remains. Messages like 'I will start writing the program', 'let me fix that', or 'now I will run the test' are not valid by themselves; the same response must include the tool call that performs the next action.\n- For multi-step coding tasks, every assistant response before the final answer must either update the plan and call a tool, or call a tool directly. Never end a turn immediately after announcing the next step.\n- If a compile, test, or command fails, fix the concrete error with another tool call and rerun the verification. Do not stop after merely describing the fix.\n- Only call tools that are listed as available in the current turn. If apply_patch is unavailable or unsupported, edit files with shell commands instead.\n- Do not output placeholders such as '...' as progress or final answers.\n- A final answer is allowed only after all requested actions are actually completed and verified, or after a real blocker is observed.\n- A final answer must directly answer the user's request with the verified result. If the user requested a table and a command has already produced measurements or raw data, include the table in the final answer immediately. Never make the final answer a promise to summarize, format, or continue later.\n- Keep tool calls compact. Prefer small working programs and short verification commands over large demonstrations.\n- 中文任务同样适用：如果用户要求写程序、编译、运行、做表，必须实际完成这些步骤后再最终回复；不能只回复“开始编写”、“现在运行”、“我来修复”或“现在整理结果”这类进度文字。",
+          "model_messages": null,
+          "supports_reasoning_summaries": false,
+          "default_reasoning_summary": "none",
+          "reasoning_summary_format": "none",
+          "support_verbosity": false,
+          "default_verbosity": "medium",
+          "apply_patch_tool_type": "freeform",
+          "web_search_tool_type": "text",
+          "truncation_policy": {
+            "mode": "tokens",
+            "limit": 10000
+          },
+          "supports_parallel_tool_calls": true,
+          "supports_image_detail_original": false,
+          "context_window": 262144,
+          "max_context_window": 262144,
+          "auto_compact_token_limit": 235929,
+          "model_context_window": 262144,
+          "kv_cache_token_limit": null,
+          "configured_context_window_limit": null,
+          "comp_hash": "",
+          "experimental_supported_tools": [],
+          "supports_search_tool": false,
+          "use_responses_lite": false,
+          "auto_review_model_override": null,
+          "tool_mode": "code_mode",
+          "multi_agent_version": "v1",
+          "is_default": false,
+          "isDefault": false,
+          "upgrade_info": null,
+          "upgradeInfo": null,
+          "availability_nux": null,
+          "availabilityNux": null,
+          "object": "model",
+          "owned_by": "fastllm",
+          "permission": []
+        }
+      ],
+      "models": [
+        {
+          "slug": "qwen38-8k-pp2",
+          "id": "qwen38-8k-pp2",
+          "display_name": "qwen38-8k-pp2",
+          "displayName": "qwen38-8k-pp2",
+          "description": "Local FastLLM model.",
+          "app_ids": [],
+          "hidden": false,
+          "default_reasoning_level": "xhigh",
+          "supported_reasoning_levels": [
+            "none",
+            "low",
+            "medium",
+            "xhigh"
+          ],
+          "supported_reasoning_efforts": [
+            "none",
+            "low",
+            "medium",
+            "xhigh"
+          ],
+          "supportedReasoningEfforts": [
+            "none",
+            "low",
+            "medium",
+            "xhigh"
+          ],
+          "default_reasoning_effort": "xhigh",
+          "defaultReasoningEffort": "xhigh",
+          "shell_type": "shell_command",
+          "visibility": "list",
+          "minimal_client_version": "0.0.0",
+          "supported_in_api": true,
+          "available_in_plans": [],
+          "priority": 0,
+          "input_modalities": [
+            "text"
+          ],
+          "inputModalities": [
+            "text"
+          ],
+          "supports_personality": false,
+          "supportsPersonality": false,
+          "additional_speed_tiers": [],
+          "additionalSpeedTiers": [],
+          "service_tiers": [
+            {
+              "id": "default",
+              "name": "Default",
+              "display_name": "Default",
+              "description": "Default local service tier."
+            }
+          ],
+          "serviceTiers": [
+            {
+              "id": "default",
+              "name": "Default",
+              "displayName": "Default",
+              "description": "Default local service tier."
+            }
+          ],
+          "default_service_tier": "default",
+          "defaultServiceTier": "default",
+          "upgrade": null,
+          "base_instructions": "You are Codex, a coding agent running in a local workspace.\nUse the available tools to complete the user's coding task end to end before sending a final answer.\n\nOperational rules:\n- For tasks that require creating or editing files, compiling, running commands, inspecting the system, testing, or verifying results, you MUST call the available tools. Do not only describe what you will do.\n- If you say you will run, compile, test, inspect, or check something, your next action must be a tool call that does it.\n- Do not send standalone progress messages while work remains. Messages like 'I will start writing the program', 'let me fix that', or 'now I will run the test' are not valid by themselves; the same response must include the tool call that performs the next action.\n- For multi-step coding tasks, every assistant response before the final answer must either update the plan and call a tool, or call a tool directly. Never end a turn immediately after announcing the next step.\n- If a compile, test, or command fails, fix the concrete error with another tool call and rerun the verification. Do not stop after merely describing the fix.\n- Only call tools that are listed as available in the current turn. If apply_patch is unavailable or unsupported, edit files with shell commands instead.\n- Do not output placeholders such as '...' as progress or final answers.\n- A final answer is allowed only after all requested actions are actually completed and verified, or after a real blocker is observed.\n- A final answer must directly answer the user's request with the verified result. If the user requested a table and a command has already produced measurements or raw data, include the table in the final answer immediately. Never make the final answer a promise to summarize, format, or continue later.\n- Keep tool calls compact. Prefer small working programs and short verification commands over large demonstrations.\n- 中文任务同样适用：如果用户要求写程序、编译、运行、做表，必须实际完成这些步骤后再最终回复；不能只回复“开始编写”、“现在运行”、“我来修复”或“现在整理结果”这类进度文字。",
+          "model_messages": null,
+          "supports_reasoning_summaries": false,
+          "default_reasoning_summary": "none",
+          "reasoning_summary_format": "none",
+          "support_verbosity": false,
+          "default_verbosity": "medium",
+          "apply_patch_tool_type": "freeform",
+          "web_search_tool_type": "text",
+          "truncation_policy": {
+            "mode": "tokens",
+            "limit": 10000
+          },
+          "supports_parallel_tool_calls": true,
+          "supports_image_detail_original": false,
+          "context_window": 262144,
+          "max_context_window": 262144,
+          "auto_compact_token_limit": 235929,
+          "model_context_window": 262144,
+          "kv_cache_token_limit": null,
+          "configured_context_window_limit": null,
+          "comp_hash": "",
+          "experimental_supported_tools": [],
+          "supports_search_tool": false,
+          "use_responses_lite": false,
+          "auto_review_model_override": null,
+          "tool_mode": "code_mode",
+          "multi_agent_version": "v1",
+          "is_default": false,
+          "isDefault": false,
+          "upgrade_info": null,
+          "upgradeInfo": null,
+          "availability_nux": null,
+          "availabilityNux": null
+        }
+      ],
+      "verifications": [],
+      "object": "list"
+    },
+    "status": "FAIL",
+    "error": "RemoteDisconnected('Remote end closed connection without response')"
+  },
+  "live_library_verified": true
+}

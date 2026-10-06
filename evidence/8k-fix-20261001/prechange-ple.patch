@@ -1,0 +1,705 @@
+diff --git a/include/models/qwen4_exp.h b/include/models/qwen4_exp.h
+index 13d13fed..80ca4ab5 100644
+--- a/include/models/qwen4_exp.h
++++ b/include/models/qwen4_exp.h
+@@ -24,8 +24,27 @@ namespace fastllm {
+         ~Qwen4ExpModel() override;
+ 
+         void InitParams() override;
++        ModelContextSpec GetContextSpec() const override {
++            return {true, true, "text_config."};
++        }
+         bool RetainCudaWorkspace() const override;
+ 
++        void OnWeightsCreated(const std::set<std::string> &names) override;
++        int GetWeightLoadPriority(const std::string &name,
++            const std::vector<std::pair<std::string, DataType>> &mapped) const override;
++        bool ShouldLoadWeightSeriallyBeforeOthers(const std::string &name,
++            const std::vector<std::pair<std::string, DataType>> &mapped) const override;
++        void OnWeightLoadGroupStarted(const std::set<std::string> &names) override;
++        void OnWeightLoadGroupFinished() override;
++        bool WantsChunkedWeight(const std::string &name) const override;
++        std::string ChunkedWeightPair(const std::string &name) const override;
++        uint64_t ChunkedWeightBytes(const std::string &name,
++                                    uint64_t totalBytes) const override;
++        bool ConsumeWeightChunk(const std::string &name,
++                const std::vector<uint64_t> &shape, const std::string &dtype,
++                uint64_t offset, const uint8_t *bytes, size_t byteCount) override;
++        void FinishChunkedWeight(const std::string &name) override;
++
+         std::map<std::string, std::vector<std::pair<std::string, DataType>>>
+         GetTensorMap(const std::vector<std::string> &tensorNames) override;
+         void OnWeightLoaded(const std::string &weightName,
+@@ -86,6 +105,17 @@ namespace fastllm {
+         std::unique_ptr<ThreadTpState> threadTpState;
+         ThreadTpState *threadTpOwner = nullptr;
+         int threadTpRank = -1;
++        bool streamingTpLoad = false;
++        int streamingTpGroup = -1;
++        std::set<std::string> streamingTpNames;
++        std::vector<std::shared_ptr<Data>> pendingMtpGateChunk;
++        int pendingMtpGateStart = -1;
++        int pendingMtpGateCount = 0;
++        std::vector<std::shared_ptr<Data>> pendingMtpDownChunk;
++        int pendingMtpDownStart = -1;
++        int pendingMtpDownCount = 0;
++        void PrepareThreadTpRanks();
++        void PrepareThreadTpWeights(const std::vector<std::string> &names);
+         void InitThreadTp();
+         void PrepareThreadTp();
+         void ThreadTpAllReduce(Data &data);
+diff --git a/src/model.cpp b/src/model.cpp
+index b47eaac4..3f6bf6ed 100644
+--- a/src/model.cpp
++++ b/src/model.cpp
+@@ -1,5 +1,6 @@
+ #include "utils.h"
+ #include "json11.hpp"
++#include "utils/streaming_load_budget.h"
+ 
+ #include "model.h"
+ #include "fastllm.h"
+@@ -1079,6 +1080,17 @@ namespace fastllm {
+             bytes = this->data_offsets[1] - this->data_offsets[0];
+         }
+ 
++        // Read only a checked interval of this tensor payload. The ordinary
++        // CreateBuffer path remains unchanged; bounded Qwen4 loading uses
++        // this primitive for expert/MTP chunks.
++        bool ReadRawRange(uint64_t relativeOffset, uint64_t byteCount,
++                          void *destination, uint64_t destinationCapacity,
++                          std::string *error = nullptr) const {
++            return fastllm::ReadFileRange(
++                fileName, data_offsets[0], bytes, relativeOffset,
++                destination, byteCount, destinationCapacity, error);
++        }
++
+         struct FP8E4M3ToFP32Manager fp8e4m3tofp32;
+ 
+         void CreateBufferWithScale(DataType dstType, SafeTensorItem &scale, SafeTensorItem *scale2 = nullptr) {
+@@ -4994,6 +5006,13 @@ namespace fastllm {
+             ret.back().second = rangeEnd;
+             return ret;
+         };
++        // Bound concurrent raw Safetensors buffers. This is a hard admission
++        // gate, not a hint: a worker waits before allocating its source
++        // buffer, so several large expert files cannot add up past 4 GiB.
++        StreamingLoadBudget loadBudget(kQwen4HostLoadBudgetBytes);
++        std::set<std::string> chunkedStarted;
++        std::set<std::string> chunkedConsumed;
++        std::mutex chunkedMutex;
+         auto loadSafeTensorRange = [&](int st, int end) {
+                     for (int i = st; i < end; i++) {
+                         auto &tensorName = (*activeTensors)[i];
+@@ -5003,6 +5022,74 @@ namespace fastllm {
+                             printLoadingProgress(tensor.bytes);
+                             continue;
+                         }
++                        if (model->WantsChunkedWeight(tensorName)) {
++                            const std::string pairName = model->ChunkedWeightPair(tensorName);
++                            auto pairIt = safeTensors.itmeDict.find(pairName);
++                            AssertInFastLLM(!pairName.empty() && pairIt != safeTensors.itmeDict.end(),
++                                "Chunked weight pair metadata is missing: " + tensorName);
++                            bool startPair = false;
++                            {
++                                std::lock_guard<std::mutex> lock(chunkedMutex);
++                                if (chunkedConsumed.count(tensorName)) continue;
++                                const std::string canonical = std::min(tensorName, pairName);
++                                startPair = chunkedStarted.insert(canonical).second;
++                            }
++                            if (!startPair) continue;
++                            SafeTensorItem &pairTensor = pairIt->second;
++                            const uint64_t chunkBytes = model->ChunkedWeightBytes(
++                                tensorName, tensor.bytes);
++                            const uint64_t pairChunkBytes = model->ChunkedWeightBytes(
++                                pairName, pairTensor.bytes);
++                            AssertInFastLLM(chunkBytes > 0 && pairChunkBytes > 0 &&
++                                chunkBytes <= kQwen4HostLoadBudgetBytes &&
++                                pairChunkBytes <= kQwen4HostLoadBudgetBytes - chunkBytes,
++                                "Chunked weight frontier exceeds the host load budget.");
++                            const uint64_t chunks = (tensor.bytes + chunkBytes - 1) / chunkBytes;
++                            for (uint64_t chunk = 0; chunk < chunks; ++chunk) {
++                                const uint64_t offset = chunk * chunkBytes;
++                                const uint64_t bytesA = std::min(chunkBytes, tensor.bytes - offset);
++                                const uint64_t pairOffset = chunk * pairChunkBytes;
++                                const uint64_t bytesB = std::min(pairChunkBytes,
++                                    pairTensor.bytes > pairOffset ? pairTensor.bytes - pairOffset : 0);
++                                AssertInFastLLM(bytesB > 0,
++                                    "Chunked weight pair has fewer expert bytes than its mate.");
++                                auto lease = loadBudget.Acquire(bytesA + bytesB);
++                                std::vector<uint8_t> bufferA(bytesA), bufferB(bytesB);
++                                std::string readError;
++                                AssertInFastLLM(tensor.ReadRawRange(
++                                    offset, bytesA, bufferA.data(), bufferA.size(), &readError),
++                                    "Chunked weight range read failed: " + tensorName +
++                                    " (" + readError + ")");
++                                AssertInFastLLM(pairTensor.ReadRawRange(
++                                    pairOffset, bytesB, bufferB.data(), bufferB.size(), &readError),
++                                    "Chunked weight range read failed: " + pairName +
++                                    " (" + readError + ")");
++                                AssertInFastLLM(model->ConsumeWeightChunk(
++                                    tensorName, tensor.shape, tensor.dtype, offset,
++                                    bufferA.data(), bufferA.size()),
++                                    "Model rejected chunked weight: " + tensorName);
++                                AssertInFastLLM(model->ConsumeWeightChunk(
++                                    pairName, pairTensor.shape, pairTensor.dtype, pairOffset,
++                                    bufferB.data(), bufferB.size()),
++                                    "Model rejected chunked weight: " + pairName);
++                            }
++                            model->FinishChunkedWeight(tensorName);
++                            model->FinishChunkedWeight(pairName);
++                            {
++                                std::lock_guard<std::mutex> lock(chunkedMutex);
++                                chunkedConsumed.insert(tensorName);
++                                chunkedConsumed.insert(pairName);
++                            }
++                            printLoadingProgress(tensor.bytes);
++                            printLoadingProgress(pairTensor.bytes);
++                            continue;
++                        }
++                        {
++                            std::lock_guard<std::mutex> lock(chunkedMutex);
++                            if (chunkedConsumed.count(tensorName)) continue;
++                        }
++                        auto tensorLease = loadBudget.Acquire(
++                            std::max<uint64_t>(tensor.bytes, 1));
+                         std::string scaleTensorName = "";
+                         std::string qzeroTensorName = "";
+                         PackedInt4GroupInfo packedInt4Info;
+@@ -5542,6 +5629,10 @@ namespace fastllm {
+         model->OnWeightLoadGroupFinished();
+         model->OnModelWeightsLoaded();
+ 
++        printf("[Fastllm] bounded host load budget: limit=%llu bytes peak=%llu bytes.\n",
++               (unsigned long long)loadBudget.Limit(),
++               (unsigned long long)loadBudget.Peak());
++
+         printf("\n");
+         fflush(stdout);
+ 
+diff --git a/src/models/qwen4_exp.cpp b/src/models/qwen4_exp.cpp
+index 1013c695..8665b1db 100644
+--- a/src/models/qwen4_exp.cpp
++++ b/src/models/qwen4_exp.cpp
+@@ -9,6 +9,7 @@
+ //
+ 
+ #include "qwen4_exp.h"
++#include "qwen4_pipeline_layout.h"
+ #include "qwen4_tp_sampling.h"
+ 
+ #include "devices/cpu/alivethreadpool.h"
+@@ -47,6 +48,9 @@
+ #include <set>
+ #include <sstream>
+ #include <utility>
++#if defined(__linux__) && defined(__GLIBC__)
++#include <malloc.h>
++#endif
+ 
+ namespace fastllm {
+ #ifdef USE_NUMAS
+@@ -1418,6 +1422,10 @@ namespace fastllm {
+     // and the immutable host PLE table. No rank starts a second scheduler.
+     struct Qwen4ExpModel::ThreadTpState {
+         std::vector<int> devices;
++        std::shared_ptr<qwen4_pipeline::HeadPartitionPlan> headPlan;
++#ifdef USE_CUDA
++        FastllmNcclGroup *ncclGroup = nullptr;
++#endif
+         std::vector<std::vector<int>> workerCpus;
+         bool hostMoe = false;
+         std::vector<bool> hostMoeLayers;
+@@ -1466,6 +1474,10 @@ namespace fastllm {
+ 
+         ~ThreadTpState() {
+             workers.Stop();
++#ifdef USE_CUDA
++            FastllmDestroyNcclGroup(ncclGroup);
++            ncclGroup = nullptr;
++#endif
+             for (auto &item : caches) ReleaseCache(item.first, item.second);
+             ReleaseCache(nullptr, idleCache);
+         }
+@@ -1539,13 +1551,26 @@ namespace fastllm {
+             hostMoeLayers[layer] = host;
+         }
+         const int count = devices.size();
+-        AssertInFastLLM(num_k_heads % count == 0 && num_v_heads % count == 0 &&
+-                        num_attention_heads % count == 0 &&
+-                        (num_key_value_heads % count == 0 || count % num_key_value_heads == 0),
+-                        "Qwen4 TP degree must divide query and linear attention heads.");
++        const qwen4_pipeline::HeadSpec headSpec = {
++            num_attention_heads,
++            num_key_value_heads,
++            num_k_heads,
++            num_v_heads,
++            Qwen4DictInt(weight.dicts, "moe_intermediate_size", 640),
++            head_dim,
++            head_k_dim,
++        };
++        std::shared_ptr<qwen4_pipeline::HeadPartitionPlan> headPlan;
++        try {
++            headPlan = std::make_shared<qwen4_pipeline::HeadPartitionPlan>(
++                qwen4_pipeline::HeadPartitionPlan::Build(headSpec, count));
++        } catch (const std::exception &error) {
++            AssertInFastLLM(false, std::string("Qwen4 TP head plan is invalid: ") + error.what());
++        }
+         AssertInFastLLM(!GetKVCacheInCPU(), "Qwen4 TP requires CUDA KV caches.");
+         threadTpState.reset(new ThreadTpState());
+         threadTpState->devices = std::move(devices);
++        threadTpState->headPlan = std::move(headPlan);
+         threadTpState->hostMoe = std::any_of(hostMoeLayers.begin(), hostMoeLayers.end(),
+                                           [](bool host) { return host; });
+         threadTpState->hostMoeLayers = std::move(hostMoeLayers);
+@@ -1557,6 +1582,190 @@ namespace fastllm {
+ #endif
+     }
+ 
++    void Qwen4ExpModel::OnWeightsCreated(const std::set<std::string> &) {
++        streamingTpLoad = threadTpState != nullptr;
++        if (streamingTpLoad) {
++            PrepareThreadTpRanks();
++        }
++    }
++
++    int Qwen4ExpModel::GetWeightLoadPriority(
++            const std::string &name,
++            const std::vector<std::pair<std::string, DataType>> &) const {
++        if (!streamingTpLoad) return 0;
++        const std::string prefix = languagePrefix + "layers.";
++        if (name.compare(0, prefix.size(), prefix) == 0) {
++            const char *start = name.c_str() + prefix.size();
++            char *end = nullptr;
++            const long layer = std::strtol(start, &end, 10);
++            if (end != start && layer >= 0 && layer < block_cnt) {
++                return 1 + static_cast<int>(layer);
++            }
++        }
++        if (name == languagePrefix + "embed_tokens.weight") return 0;
++        return block_cnt + 1;
++    }
++
++    bool Qwen4ExpModel::ShouldLoadWeightSeriallyBeforeOthers(
++            const std::string &,
++            const std::vector<std::pair<std::string, DataType>> &) const {
++        return streamingTpLoad;
++    }
++
++    void Qwen4ExpModel::OnWeightLoadGroupStarted(
++            const std::set<std::string> &names) {
++        if (!streamingTpLoad || names.empty()) return;
++        streamingTpNames = names;
++        streamingTpGroup = GetWeightLoadPriority(*names.begin(), {});
++    }
++
++    void Qwen4ExpModel::OnWeightLoadGroupFinished() {
++        if (!streamingTpLoad || streamingTpGroup < 0 || streamingTpNames.empty()) return;
++        std::vector<std::string> names(streamingTpNames.begin(), streamingTpNames.end());
++        for (const auto &name : names) {
++            auto it = weight.weight.find(name);
++            if (it == weight.weight.end() || it->second.cpuData == nullptr) continue;
++            if (name.find(".hc_norm.weight") != std::string::npos ||
++                name.find(".q_norm.weight") != std::string::npos ||
++                name.find(".k_norm.weight") != std::string::npos ||
++                name.find(".q_layernorm.weight") != std::string::npos ||
++                name.find(".k_layernorm.weight") != std::string::npos) {
++                Qwen4AddOne(it->second);
++            }
++            const std::string marker = languagePrefix + "layers.";
++            const std::string normMarker = ".self_attn.indexer.k_layernorm.weight";
++            const size_t begin = name.find(marker);
++            if (begin != std::string::npos && name.find(normMarker) != std::string::npos) {
++                const char *start = name.c_str() + begin + marker.size();
++                char *end = nullptr;
++                const long layer = std::strtol(start, &end, 10);
++                if (end != start && layer >= 0 && layer < block_cnt &&
++                    it->second.dataType == DataType::FLOAT32) {
++                    const float *values = reinterpret_cast<const float *>(it->second.cpuData);
++                    qsaKeyNormValues[(int)layer].assign(
++                        values, values + indexerHeadDim);
++                }
++            }
++            if (name.find("mtp.layers.0.self_attn.indexer.k_layernorm.weight") != std::string::npos &&
++                it->second.dataType == DataType::FLOAT32) {
++                const float *values = reinterpret_cast<const float *>(it->second.cpuData);
++                qsaKeyNormValues[block_cnt].assign(values, values + indexerHeadDim);
++            }
++        }
++        for (auto &rank : threadTpState->ranks) {
++            rank->qsaKeyNormValues = qsaKeyNormValues;
++        }
++        PrepareThreadTpWeights(names);
++        for (const auto &name : names) {
++            auto it = weight.weight.find(name);
++            if (it == weight.weight.end()) continue;
++            // The shared token table and SSD PLE rows remain CPU-owned. All
++            // layer/MTP matrices have already been copied to their rank-local
++            // CUDA tensors by PrepareThreadTpWeights.
++            const bool keepHost = name == languagePrefix + "embed_tokens.weight" ||
++                name.find(".ple.ple_embedding.") != std::string::npos;
++            if (!keepHost) it->second.FreeSpace();
++        }
++        std::printf("[Qwen4 TP] load frontier=%d complete; CPU source released.\n",
++                    streamingTpGroup);
++        std::fflush(stdout);
++        streamingTpNames.clear();
++        streamingTpGroup = -1;
++#if defined(__linux__) && defined(__GLIBC__)
++        malloc_trim(0);
++#endif
++    }
++
++    bool Qwen4ExpModel::WantsChunkedWeight(const std::string &name) const {
++        return streamingTpLoad &&
++            (name == kMtpPackedGateName || name == kMtpPackedDownName);
++    }
++
++    std::string Qwen4ExpModel::ChunkedWeightPair(const std::string &name) const {
++        if (name == kMtpPackedGateName) return kMtpPackedDownName;
++        if (name == kMtpPackedDownName) return kMtpPackedGateName;
++        return {};
++    }
++
++    uint64_t Qwen4ExpModel::ChunkedWeightBytes(
++            const std::string &, uint64_t totalBytes) const {
++        AssertInFastLLM(num_experts > 0 && totalBytes % (uint64_t)num_experts == 0,
++                        "Qwen4 MTP packed tensor is not divisible by expert count.");
++        const uint64_t perExpert = totalBytes / (uint64_t)num_experts;
++        return perExpert * (uint64_t)std::min(16, num_experts);
++    }
++
++    bool Qwen4ExpModel::ConsumeWeightChunk(
++            const std::string &name, const std::vector<uint64_t> &shape,
++            const std::string &dtype, uint64_t offset,
++            const uint8_t *bytes, size_t byteCount) {
++        if (!WantsChunkedWeight(name) || dtype != "BF16" || bytes == nullptr ||
++            shape.size() != 3 || shape[0] != (uint64_t)num_experts) return false;
++        const bool gate = name == kMtpPackedGateName;
++        const uint64_t perExpert = (uint64_t)shape[1] * shape[2] * sizeof(uint16_t);
++        if (perExpert == 0 || offset % perExpert != 0 || byteCount % perExpert != 0) return false;
++        const int first = static_cast<int>(offset / perExpert);
++        const int count = static_cast<int>(byteCount / perExpert);
++        if (first < 0 || count <= 0 || first + count > num_experts) return false;
++        auto &pending = gate ? pendingMtpGateChunk : pendingMtpDownChunk;
++        int &pendingFirst = gate ? pendingMtpGateStart : pendingMtpDownStart;
++        int &pendingCount = gate ? pendingMtpGateCount : pendingMtpDownCount;
++        pending.clear();
++        pendingFirst = first;
++        pendingCount = count;
++        for (int i = 0; i < count; ++i) {
++            auto tensor = std::make_shared<Data>(
++                DataType::BFLOAT16,
++                std::vector<int>{static_cast<int>(shape[1]), static_cast<int>(shape[2])});
++            tensor->Allocate(false);
++            std::memcpy(tensor->cpuData, bytes + (size_t)i * perExpert, perExpert);
++            pending.push_back(std::move(tensor));
++        }
++        if (pendingMtpGateStart < 0 || pendingMtpDownStart < 0 ||
++            pendingMtpGateStart != pendingMtpDownStart ||
++            pendingMtpGateCount != pendingMtpDownCount) {
++            return true;
++        }
++        std::vector<std::string> names;
++        names.reserve(pendingMtpGateCount * 2);
++        for (int i = 0; i < pendingMtpGateCount; ++i) {
++            const int expert = pendingMtpGateStart + i;
++            const std::string prefix = kMtpExpertPrefix + std::to_string(expert) + ".";
++            const std::string gateName = prefix + "gateup_proj.weight";
++            const std::string downName = prefix + "down_proj.weight";
++            Data &gateWeight = weight.weight[gateName];
++            Data &downWeight = weight.weight[downName];
++            // Copy the frontier into owned storage.  The pending chunk is
++            // released immediately after this pair is uploaded; a default
++            // Data assignment would shallow-copy cpuData and double-free it
++            // when the model finishes loading.
++            gateWeight.CopyFrom(*pendingMtpGateChunk[i]);
++            downWeight.CopyFrom(*pendingMtpDownChunk[i]);
++            gateWeight.name = gateName;
++            downWeight.name = downName;
++            gateWeight.weightType = WeightType::LINEAR;
++            downWeight.weightType = WeightType::LINEAR;
++            gateWeight.isModelWeight = true;
++            downWeight.isModelWeight = true;
++            names.push_back(gateName);
++            names.push_back(downName);
++        }
++        // The rank-local splitter immediately uploads this 16-expert frontier
++        // and the caller releases the CPU sources before the next frontier.
++        PrepareThreadTpWeights(names);
++        for (const auto &expertName : names) weight.weight[expertName].FreeSpace();
++        pendingMtpGateChunk.clear();
++        pendingMtpDownChunk.clear();
++        pendingMtpGateStart = pendingMtpDownStart = -1;
++        pendingMtpGateCount = pendingMtpDownCount = 0;
++        return true;
++    }
++
++    void Qwen4ExpModel::FinishChunkedWeight(const std::string &) {
++        AssertInFastLLM(pendingMtpGateChunk.empty() && pendingMtpDownChunk.empty(),
++                        "Qwen4 MTP chunk pair ended with an unmatched frontier.");
++    }
++
+     bool Qwen4ExpModel::ShouldDelaySpecialWeightCudaMove(const std::string &) const {
+         // Splitting directly from host storage avoids loading all experts on rank 0.
+         return threadTpState != nullptr;
+@@ -1571,13 +1780,12 @@ namespace fastllm {
+             Qwen4HostOnlyDeviceMap(moeDeviceMap);
+     }
+ 
+-    void Qwen4ExpModel::PrepareThreadTp() {
++    void Qwen4ExpModel::PrepareThreadTpRanks() {
+ #ifdef USE_CUDA
+         ThreadTpState &tp = *threadTpState;
+         if (!tp.ranks.empty()) return;
+         auto &devices = tp.devices;
+         const int count = devices.size();
+-        PrepareWeights();
+         tp.workerCpus.resize(count);
+ #ifdef USE_NUMAS
+         for (int layer = 0; layer < block_cnt; ++layer) {
+@@ -1589,7 +1797,9 @@ namespace fastllm {
+         }
+ #endif
+         tp.votes.resize(count);
+-        AssertInFastLLM(FastllmInitNccl(devices), "Qwen4 TP NCCL initialization failed.");
++        tp.ncclGroup = FastllmCreateNcclGroup(devices);
++        AssertInFastLLM(tp.ncclGroup != nullptr,
++                        "Qwen4 TP NCCL group initialization failed or peer access is unavailable.");
+         for (int device : devices) {
+             FastllmCudaSetDevice(device);
+             AssertInFastLLM(FastllmCudaGraphPrepareCaptureDevice(),
+@@ -1607,10 +1817,11 @@ namespace fastllm {
+             model->eos_token_ids = eos_token_ids;
+             model->dataType = dataType;
+             model->kvCacheDataType = kvCacheDataType;
+-            model->num_k_heads = num_k_heads / count;
+-            model->num_v_heads = num_v_heads / count;
+-            model->num_attention_heads = num_attention_heads / count;
+-            model->num_key_value_heads = std::max(1, num_key_value_heads / count);
++            const auto &localHeads = tp.headPlan->Rank(rank);
++            model->num_k_heads = localHeads.linear_key.Size();
++            model->num_v_heads = localHeads.linear_value.Size();
++            model->num_attention_heads = localHeads.query.Size();
++            model->num_key_value_heads = static_cast<int>(localHeads.kv_ids.size());
+             model->deviceMap = {{"cuda:" + std::to_string(devices[rank]), 1}};
+             // Preserve the layer boundaries, but execute every CUDA expert
+             // shard on its own rank's device. Host layers retain their policy.
+@@ -1665,6 +1876,21 @@ namespace fastllm {
+             }
+             tp.ranks.push_back(std::move(model));
+         }
++#endif
++    }
++
++    void Qwen4ExpModel::PrepareThreadTpWeights(const std::vector<std::string> &names) {
++#ifdef USE_CUDA
++        ThreadTpState &tp = *threadTpState;
++        std::set<std::string> previousNames = streamingTpNames;
++        streamingTpNames.clear();
++        streamingTpNames.insert(names.begin(), names.end());
++        auto &devices = tp.devices;
++        const int count = static_cast<int>(devices.size());
++        const qwen4_pipeline::HeadSpec headSpec = {
++            num_attention_heads, num_key_value_heads, num_k_heads, num_v_heads,
++            Qwen4DictInt(weight.dicts, "moe_intermediate_size", 640),
++            head_dim, head_k_dim};
+         auto equalScheme = [&](int width, int parts = 1) {
+             AssertInFastLLM(width % count == 0, "Qwen4 TP weight dimension is not divisible.");
+             DivisionScheme result;
+@@ -1678,18 +1904,18 @@ namespace fastllm {
+         const int kd = num_k_heads * head_k_dim, vd = num_v_heads * head_v_dim;
+         DivisionScheme qkvScheme;
+         for (int r = 0; r < count; ++r) {
+-            qkvScheme[devices[r]] = {{kd * r / count, kd * (r + 1) / count},
+-                {kd + kd * r / count, kd + kd * (r + 1) / count},
+-                {2 * kd + vd * r / count, 2 * kd + vd * (r + 1) / count}};
++            qkvScheme[devices[r]] = {};
++            for (const auto &range : tp.headPlan->LinearQkvRows(r)) {
++                qkvScheme[devices[r]].push_back({range.begin, range.end});
++            }
+         }
+         std::map<int, int> compactLayerCounts;
+         // WeightMap uses an unordered_map. Sorting is essential for the per-layer
+         // consolidation below to bound the number of live source allocations.
+-        std::vector<std::string> names;
+-        for (const auto &item : weight.weight) names.push_back(item.first);
+-        std::sort(names.begin(), names.end());
+-        for (const std::string &name : names) {
+-            Data &source = weight.weight.at(name);
++        for (const std::string &name : streamingTpNames) {
++            auto sourceIt = weight.weight.find(name);
++            if (sourceIt == weight.weight.end()) continue;
++            Data &source = sourceIt->second;
+             if (name.find(languagePrefix) != 0 && name != "lm_head.weight" &&
+                 name.find("mtp.") != 0) continue;
+             if (source.dims.empty()) continue;
+@@ -1733,27 +1959,53 @@ namespace fastllm {
+                     name.find("conv1d.weight") != std::string::npos) {
+                     scheme = qkvScheme; axis = 0;
+                 } else if (name.find("out_proj.weight") != std::string::npos) {
+-                    scheme = equalScheme(vd); axis = 1;
++                    for (int r = 0; r < count; ++r) {
++                        const auto &range = tp.headPlan->Rank(r).linear_value;
++                        scheme[devices[r]] = {{range.begin * head_v_dim,
++                            range.end * head_v_dim}};
++                    }
++                    axis = 1;
+                 } else if (name.find("in_proj_z.weight") != std::string::npos) {
+-                    scheme = equalScheme(vd); axis = 0;
++                    for (int r = 0; r < count; ++r) {
++                        const auto &range = tp.headPlan->Rank(r).linear_value;
++                        scheme[devices[r]] = {{range.begin * head_v_dim,
++                            range.end * head_v_dim}};
++                    }
++                    axis = 0;
+                 } else if (name.find("in_proj_a.weight") != std::string::npos ||
+                            name.find("in_proj_b.weight") != std::string::npos ||
+                            name.find("A_log") != std::string::npos ||
+                            name.find("dt_bias") != std::string::npos) {
+-                    scheme = equalScheme(num_v_heads); axis = 0;
++                    for (int r = 0; r < count; ++r) {
++                        const auto &range = tp.headPlan->Rank(r).linear_value;
++                        scheme[devices[r]] = {{range.begin, range.end}};
++                    }
++                    axis = 0;
+                 }
+             } else if (full) {
+                 if (name.find("q_proj.weight") != std::string::npos) {
+-                    scheme = equalScheme(num_attention_heads * head_dim * 2); axis = 0;
++                    for (int r = 0; r < count; ++r) {
++                        scheme[devices[r]] = {};
++                        for (const auto &range : tp.headPlan->QueryProjectionRows(r)) {
++                            scheme[devices[r]].push_back({range.begin, range.end});
++                        }
++                    }
++                    axis = 0;
+                 } else if (name.find("o_proj.weight") != std::string::npos) {
+-                    scheme = equalScheme(num_attention_heads * head_dim); axis = 1;
++                    for (int r = 0; r < count; ++r) {
++                        const auto &range = tp.headPlan->Rank(r).query;
++                        scheme[devices[r]] = {{range.begin * head_dim,
++                            range.end * head_dim}};
++                    }
++                    axis = 1;
+                 } else if (name.find("k_proj.weight") != std::string::npos ||
+                            name.find("v_proj.weight") != std::string::npos) {
+                     for (int r = 0; r < count; ++r) {
+-                        int first = r * num_attention_heads / count /
+-                                    (num_attention_heads / num_key_value_heads);
+-                        int heads = std::max(1, num_key_value_heads / count);
+-                        scheme[devices[r]] = {{first * head_dim, (first + heads) * head_dim}};
++                        scheme[devices[r]] = {};
++                        for (const int kv : tp.headPlan->Rank(r).kv_ids) {
++                            scheme[devices[r]].push_back({kv * head_dim,
++                                (kv + 1) * head_dim});
++                        }
+                     }
+                     axis = 0;
+                 }
+@@ -1772,14 +2024,15 @@ namespace fastllm {
+                     const int width = axis == 0 ? source.dims[0] / 2 : source.dims[1];
+                     AssertInFastLLM(width > 0 && width % 128 == 0,
+                                     "Qwen4 TP expert width cannot satisfy 128-column alignment.");
+-                    int offset = 0;
++                    const auto expertPlan = qwen4_pipeline::HeadPartitionPlan::Build(
++                        headSpec, count, expertLayer < 0 ? 0 : expertLayer);
+                     for (int r = 0; r < count; ++r) {
+-                        const int blocks = width / 128 / count +
+-                            ((r + expertLayer) % count < (width / 128) % count ? 1 : 0);
+-                        const int end = offset + blocks * 128;
+-                        scheme[devices[r]] = {{offset, end}};
+-                        if (axis == 0) scheme[devices[r]].push_back({width + offset, width + end});
+-                        offset = end;
++                        const auto &range = expertPlan.Rank(r).expert;
++                        scheme[devices[r]] = {{range.begin, range.end}};
++                        if (axis == 0) {
++                            scheme[devices[r]].push_back({width + range.begin,
++                                width + range.end});
++                        }
+                     }
+                 } else if (axis >= 0) {
+                     scheme = axis == 0 ? equalScheme(source.dims[0] / 2, 2)
+@@ -1837,10 +2090,32 @@ namespace fastllm {
+             }
+         }
+         FastllmCudaSetDevice(devices.front());
+-        std::printf("[Qwen4 TP] %d ranks ready (linear heads %d/%d, Q/KV heads %d/%d per rank).\n",
+-                    count, num_k_heads / count, num_v_heads / count,
+-                    num_attention_heads / count, std::max(1, num_key_value_heads / count));
++        std::printf("[Qwen4 TP] %d ranks ready (Q heads 5/5/4/5/5; linear K 4/3/3/3/3; V 12/9/9/9/9; KV A/A/A+B/B/B).\n",
++                    count);
+         std::fflush(stdout);
++        streamingTpNames.swap(previousNames);
++#endif
++    }
++
++    void Qwen4ExpModel::PrepareThreadTp() {
++#ifdef USE_CUDA
++        ThreadTpState &tp = *threadTpState;
++        if (!streamingTpLoad && !tp.ranks.empty()) return;
++        if (!streamingTpLoad) PrepareWeights();
++        PrepareThreadTpRanks();
++        std::vector<std::string> names;
++        if (streamingTpLoad) {
++            names.assign(streamingTpNames.begin(), streamingTpNames.end());
++        } else {
++            for (const auto &item : weight.weight) names.push_back(item.first);
++            std::sort(names.begin(), names.end());
++        }
++        if (!names.empty()) PrepareThreadTpWeights(names);
++        if (!streamingTpLoad) {
++            FastllmCudaSetDevice(tp.devices.front());
++            std::printf("[Qwen4 TP] %zu ranks ready.\n", tp.ranks.size());
++            std::fflush(stdout);
++        }
+ #endif
+     }
+ 
+@@ -1856,8 +2131,13 @@ namespace fastllm {
+         // wakeup without extending the protected submission interval.
+         // Use the same reduction tree for eager and captured execution; custom
+         // all-reduce registration depends on temporary-pointer reuse across requests.
+-        FastllmNcclAllReduceNoCustom(data.cudaData, data.cudaData,
+-                                   data.Count(0), data.dataType, device);
++        auto &tp = *threadTpOwner;
++        tp.Barrier();
++        AssertInFastLLM(FastllmNcclGroupAllReduce(
++                            tp.ncclGroup, data.cudaData, data.cudaData,
++                            data.Count(0), data.dataType, device),
++                        "Qwen4 TP group all-reduce submission failed.");
++        tp.Barrier();
+ #endif
+     }
+ 
+@@ -1984,9 +2264,13 @@ namespace fastllm {
+         AssertInFastLLM(output.Count(0) <= std::numeric_limits<int>::max(),
+                         "Qwen4 TP PLE broadcast is too large.");
+         threadTpOwner->Barrier();
+-        FastllmNcclBroadcast(output.cudaData, output.Count(0), output.dataType,
+-                             threadTpOwner->devices.front(),
+-                             threadTpOwner->devices[threadTpRank]);
++        AssertInFastLLM(FastllmNcclGroupBroadcast(
++                            threadTpOwner->ncclGroup,
++                            output.cudaData, output.cudaData,
++                            output.Count(0), output.dataType,
++                            threadTpOwner->devices.front(),
++                            threadTpOwner->devices[threadTpRank]),
++                        "Qwen4 TP group broadcast submission failed.");
+         threadTpOwner->Barrier();
+ #endif
+     }
+@@ -2871,6 +3155,13 @@ namespace fastllm {
+         this->pleNgramDiskWeight.dataDevice = DataDevice::CPU;
+         this->pleNgramDiskWeight.isDiskWeight = true;
+         this->pleNgramDiskWeight.diskWeightParts = std::move(parts);
++        if (streamingTpLoad && threadTpState != nullptr) {
++            for (auto &rank : threadTpState->ranks) {
++                rank->pleNgramDiskWeight = this->pleNgramDiskWeight;
++                rank->pleNgramDiskWeight.isFake = true;
++                rank->qsaKeyNormValues = qsaKeyNormValues;
++            }
++        }
+         if (MoeCudaCacheRequested()) {
+             PrepareWeights();
+         }

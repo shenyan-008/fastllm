@@ -1,0 +1,43 @@
+{
+  "status": "PASS",
+  "comparisons": [
+    {
+      "case": "short_decode",
+      "round": 1,
+      "native_ids_equal": true,
+      "bytes_equal": true,
+      "usage_equal": true,
+      "finish_equal": true,
+      "output_tokens": 512
+    },
+    {
+      "case": "long_decode",
+      "round": 1,
+      "native_ids_equal": true,
+      "bytes_equal": true,
+      "usage_equal": true,
+      "finish_equal": true,
+      "output_tokens": 512
+    },
+    {
+      "case": "short_decode",
+      "round": 2,
+      "native_ids_equal": true,
+      "bytes_equal": true,
+      "usage_equal": true,
+      "finish_equal": true,
+      "output_tokens": 512
+    },
+    {
+      "case": "long_decode",
+      "round": 2,
+      "native_ids_equal": true,
+      "bytes_equal": true,
+      "usage_equal": true,
+      "finish_equal": true,
+      "output_tokens": 512
+    }
+  ],
+  "all_equal": true,
+  "resource_errors": []
+}

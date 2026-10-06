@@ -1,0 +1,15 @@
+[
+  "tools/tp5/deploy_pp2_locked.sh",
+  "tools/tp5/run_snake_test.sh",
+  "tools/tp5/prefill_random200_test.sh",
+  "tools/tp5/wait_and_run_tp4_chunk2048.sh",
+  "tools/tp5/deploy_tp4_chunk2048.sh",
+  "tools/tp5/deploy_tp5_chunk2048.sh",
+  "tools/tp5/send_prefill_test.sh",
+  "tools/tp5/deploy_tp4_pp2_locked.sh",
+  "tools/tp5/deploy_tp4_chunk2048_fp16accum.sh",
+  "tools/tp5/prefill_random50_test.sh",
+  "tools/tp5/deploy_tp5_pp2_chunk4096.sh",
+  "tools/tp5/validate_load_candidate.py",
+  "tools/qwen38_27b_load/run.py"
+]

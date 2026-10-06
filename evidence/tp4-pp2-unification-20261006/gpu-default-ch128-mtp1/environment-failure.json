@@ -1,0 +1,25 @@
+{
+  "status": "FAIL_ENVIRONMENT",
+  "reason": "NVIDIA driver/device failure during long prefill after short request passed",
+  "errors": [
+    "FastLLM Qwen4-Exp failed to stage its CUDA QSA host mirror",
+    "FastLLM FP16 cuBLAS GEMM status=14 shape n=128,m=2560,k=256",
+    "cudaErrorLaunchFailure / cuda malloc failed",
+    "nvidia-smi Unknown Error GPU0-4 and kernel NVRM rpcSendMessage failed status 0x0000000f"
+  ],
+  "short_request_passed": true,
+  "long_request_passed": false,
+  "source_head": "774b4f9d218f5a7d851ba51986a991b929c3611e",
+  "library_sha256": "f229d65bd90ed9ebfcf93f6742a71a40fd15ed3b56d1cd63fd3b79026610f198",
+  "gpu_state_after": "5, 0, 0\n6, 0, 0\n7, 0, 0\n8, 0, 0\n9, 0, 0\n",
+  "cleanup": {
+    "sigterm_pids": [],
+    "remaining": []
+  },
+  "kernel_evidence": "journalctl -k --since 10 minutes showed NVRM RPC assertion failures",
+  "root_cause": "UNDETERMINED",
+  "observed_failure": "Xid 79 GPU has fallen off the bus",
+  "kernel_first_failure": "2026-10-06 19:34:34",
+  "kernel_log": "kernel-first-failure.log",
+  "classification_note": "Device failure observed; cannot prove whether application path, driver, PCIe/PEX or power caused it. Long-context merge verification incomplete."
+}

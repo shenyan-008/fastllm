@@ -1,0 +1,52 @@
+[
+  {
+    "file": "src/models/qwen4_exp.cpp",
+    "sha256": "f0b41e8b2d158c9287bda87d2589bb3aefddf56d8547f9454d356f8e17768b05",
+    "backup": "evidence/pp2-implementation-20261001/cpu-review/prechange-20261001-181104/src/models/qwen4_exp.cpp"
+  },
+  {
+    "file": "include/models/qwen4_exp.h",
+    "sha256": "6fc27998b1bcaaf27b4ba61d8ba663b2d5bfb201d42d59dc0d2d46cd7bb88c43",
+    "backup": "evidence/pp2-implementation-20261001/cpu-review/prechange-20261001-181104/include/models/qwen4_exp.h"
+  },
+  {
+    "file": "CMakeLists.txt",
+    "sha256": "7f276c93db0563b935b50d1611a04e49cbc2d5895db6bb21c580c4308e2c1ead",
+    "backup": "evidence/pp2-implementation-20261001/cpu-review/prechange-20261001-181104/CMakeLists.txt"
+  },
+  {
+    "file": "test/basic/test_qwen4_stage_checkpoints.cpp",
+    "sha256": "59419afcf067345222f9ce36366d9bf32edc5db1d3739e084577274e702a444a",
+    "backup": "evidence/pp2-implementation-20261001/cpu-review/prechange-20261001-181104/test/basic/test_qwen4_stage_checkpoints.cpp"
+  },
+  {
+    "file": "CURRENT_STATE.md",
+    "sha256": "b8d585f1fc653fb30651d8ad994851372abf87aa003b2e780532fd9b3da07e70",
+    "backup": "evidence/pp2-implementation-20261001/cpu-review/prechange-20261001-181104/CURRENT_STATE.md"
+  },
+  {
+    "file": "TASK_STATUS.md",
+    "sha256": "9709d7ba6cf2723d9ead3df60e501895459dfa264fe57ed6265e7ceb2d53ce5a",
+    "backup": "evidence/pp2-implementation-20261001/cpu-review/prechange-20261001-181104/TASK_STATUS.md"
+  },
+  {
+    "file": "TASK_BOUNDARY.md",
+    "sha256": "059fb2b1ce4a418ffe80654fd43037ca56dc9c564f3dd74de777b45a55441d05",
+    "backup": "evidence/pp2-implementation-20261001/cpu-review/prechange-20261001-181104/TASK_BOUNDARY.md"
+  },
+  {
+    "file": "AGENT_HANDOFF.md",
+    "sha256": "ddb467e1083c6cecc9ca2862536724092a4a13b23a770cbbc3e3568a12869631",
+    "backup": "evidence/pp2-implementation-20261001/cpu-review/prechange-20261001-181104/AGENT_HANDOFF.md"
+  },
+  {
+    "file": "EXPERIENCE.md",
+    "sha256": "cf90337c40ed630792674ab5ba021ede6baa761bc1f46b2e5d86049106bfc8da",
+    "backup": "evidence/pp2-implementation-20261001/cpu-review/prechange-20261001-181104/EXPERIENCE.md"
+  },
+  {
+    "file": "evidence/pp2-implementation-20261001/retest_pp2_8k.py",
+    "sha256": "1bdd238d66aa430abf48b94d2ac81138f3d493db7cacc04821abff9ac1eefc44",
+    "backup": "evidence/pp2-implementation-20261001/cpu-review/prechange-20261001-181104/evidence/pp2-implementation-20261001/retest_pp2_8k.py"
+  }
+]

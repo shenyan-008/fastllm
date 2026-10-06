@@ -1,0 +1,112 @@
+{
+  "pairs": [
+    {
+      "src": 0,
+      "dst": 1,
+      "can_peer": true,
+      "memcpy_peer_gb_s": 13.41,
+      "kernel_read_gb_s": 13.41,
+      "error": ""
+    },
+    {
+      "src": 1,
+      "dst": 0,
+      "can_peer": true,
+      "memcpy_peer_gb_s": 13.41,
+      "kernel_read_gb_s": 13.41,
+      "error": ""
+    },
+    {
+      "src": 0,
+      "dst": 2,
+      "can_peer": true,
+      "memcpy_peer_gb_s": 13.41,
+      "kernel_read_gb_s": 13.41,
+      "error": ""
+    },
+    {
+      "src": 0,
+      "dst": 4,
+      "can_peer": true,
+      "memcpy_peer_gb_s": 13.41,
+      "kernel_read_gb_s": 13.41,
+      "error": ""
+    },
+    {
+      "src": 5,
+      "dst": 6,
+      "can_peer": true,
+      "memcpy_peer_gb_s": 13.41,
+      "kernel_read_gb_s": 13.41,
+      "error": ""
+    },
+    {
+      "src": 6,
+      "dst": 5,
+      "can_peer": true,
+      "memcpy_peer_gb_s": 13.41,
+      "kernel_read_gb_s": 13.41,
+      "error": ""
+    },
+    {
+      "src": 5,
+      "dst": 9,
+      "can_peer": true,
+      "memcpy_peer_gb_s": 13.41,
+      "kernel_read_gb_s": 13.41,
+      "error": ""
+    },
+    {
+      "src": 0,
+      "dst": 5,
+      "can_peer": true,
+      "memcpy_peer_gb_s": 10.19,
+      "kernel_read_gb_s": 10.18,
+      "error": ""
+    },
+    {
+      "src": 5,
+      "dst": 0,
+      "can_peer": true,
+      "memcpy_peer_gb_s": 10.2,
+      "kernel_read_gb_s": 10.17,
+      "error": ""
+    },
+    {
+      "src": 4,
+      "dst": 9,
+      "can_peer": true,
+      "memcpy_peer_gb_s": 7.11,
+      "kernel_read_gb_s": 7.05,
+      "error": ""
+    },
+    {
+      "src": 9,
+      "dst": 4,
+      "can_peer": true,
+      "memcpy_peer_gb_s": 7.11,
+      "kernel_read_gb_s": 7.09,
+      "error": ""
+    }
+  ],
+  "intra_group_memcpy_gb_s": [
+    13.41,
+    13.41
+  ],
+  "cross_group_memcpy_gb_s": [
+    7.11,
+    10.2
+  ],
+  "intra_group_kernel_gb_s": [
+    13.41,
+    13.41
+  ],
+  "cross_group_kernel_gb_s": [
+    7.05,
+    10.18
+  ],
+  "reference_range_gb_s": [
+    49.91,
+    51.93
+  ]
+}

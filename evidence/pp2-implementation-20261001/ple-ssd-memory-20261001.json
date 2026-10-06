@@ -1,0 +1,76 @@
+{
+  "sequence_tokens": 8154,
+  "ngram_heads": 16,
+  "chunk_tokens": 128,
+  "logical_row_requests": 130464,
+  "shards": 128,
+  "full_ple_bytes": 51200245760,
+  "full_ple_gib": 47.68394470214844,
+  "row_bytes": 160,
+  "ssd": {
+    "mode": "per-row pread, first process pass; OS cache not flushed",
+    "seconds": 10.609183612999914,
+    "rows": 130464,
+    "checksum": 225
+  },
+  "ssd_warm": [
+    {
+      "seconds": 0.25490907600033097,
+      "rows": 130464,
+      "checksum": 225
+    },
+    {
+      "seconds": 0.24079281900048954,
+      "rows": 130464,
+      "checksum": 225
+    }
+  ],
+  "full_memory_attempt": {
+    "loaded_gib": 45.44875979423523,
+    "available_gib_at_guard": 11.801078796386719,
+    "seconds": 47.3591634780023,
+    "full_table_loaded": false,
+    "guard": "stop before MemAvailable < 12 GiB; RLIMIT_AS=58 GiB"
+  },
+  "hot_row_memory_upper_bound": {
+    "requested_unique_rows": 130445,
+    "cache_bytes": 20871200,
+    "load_seconds": 9.347867051998037,
+    "lookup_seconds": [
+      0.05354208800417837,
+      0.042224611999699846,
+      0.04203079499711748
+    ],
+    "full_table_resident": false
+  },
+  "formal_model_prefill_reference": {
+    "run": "evidence/pp2-implementation-20261001/run-20261001-204855",
+    "seconds": 24.844,
+    "tokens": 8154,
+    "tokens_per_second": 328.21
+  },
+  "interpretation": "完整PLE驻留内存的行查找明显快于SSD首次逐行读取；这只证明PLE子路径提速，不等于整模端到端速度按同倍数提升。",
+  "full_memory_actual": {
+    "full_table_loaded": true,
+    "loaded_gib": 47.68394470214844,
+    "available_gib_after_load": 10.603813171386719,
+    "load_seconds": 25.657921256002737,
+    "lookup_seconds": [
+      0.12683308999839937,
+      0.10323353800049517,
+      0.10369509999873124
+    ],
+    "lookup_rows": 130445,
+    "speedup_vs_ssd_first_pass": [
+      83.64681183068079,
+      102.76876893388102,
+      102.31133017017895
+    ],
+    "speedup_vs_ssd_warm": [
+      2.0097994616668875,
+      2.4692467287046607,
+      2.4582557517515284
+    ],
+    "guard": "RLIMIT_AS=60 GiB; stop before MemAvailable<8 GiB"
+  }
+}

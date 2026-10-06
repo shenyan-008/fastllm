@@ -1035,6 +1035,79 @@ if (UNIT_TEST)
     target_include_directories(qwen4_mtp_confidence_test PRIVATE include)
     add_test(NAME qwen4_mtp_confidence COMMAND qwen4_mtp_confidence_test)
 
+    add_executable(qwen4_ple_ssd_load_test test/basic/test_qwen4_ple_ssd_load.cpp)
+    target_link_libraries(qwen4_ple_ssd_load_test PRIVATE fastllm)
+    add_test(NAME qwen4_merged_load_frontier COMMAND qwen4_ple_ssd_load_test --group)
+    set_tests_properties(qwen4_merged_load_frontier PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
+
+    add_executable(qwen4_pipeline_layout_test test/basic/test_qwen4_pipeline_layout.cpp)
+    target_include_directories(qwen4_pipeline_layout_test PRIVATE include)
+    target_compile_features(qwen4_pipeline_layout_test PRIVATE cxx_std_17)
+    target_link_libraries(qwen4_pipeline_layout_test PRIVATE Threads::Threads)
+    add_test(NAME qwen4_pipeline_layout COMMAND qwen4_pipeline_layout_test)
+
+    add_executable(qwen4_pipeline_graph_boundary_test test/basic/test_qwen4_pipeline_graph_boundary.cpp)
+    target_include_directories(qwen4_pipeline_graph_boundary_test PRIVATE include)
+    target_compile_features(qwen4_pipeline_graph_boundary_test PRIVATE cxx_std_17)
+    add_test(NAME qwen4_pipeline_graph_boundary COMMAND qwen4_pipeline_graph_boundary_test)
+    add_executable(infer_stage_checkpoints_test test/basic/test_qwen4_stage_checkpoints.cpp)
+    target_link_libraries(infer_stage_checkpoints_test PRIVATE fastllm_tools)
+    if (USE_CUDA)
+        target_link_directories(infer_stage_checkpoints_test PRIVATE ${CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES})
+    endif()
+    add_executable(infer_pipeline_boundary_test test/basic/test_qwen4_pipeline_boundary.cpp)
+    target_link_libraries(infer_pipeline_boundary_test PRIVATE fastllm_tools)
+    if (USE_CUDA)
+        target_link_directories(infer_pipeline_boundary_test PRIVATE ${CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES})
+    endif()
+
+    add_executable(qwen4_shared_embedding_test test/basic/test_qwen4_shared_embedding.cpp)
+    target_compile_features(qwen4_shared_embedding_test PRIVATE cxx_std_17)
+    target_link_libraries(qwen4_shared_embedding_test PRIVATE fastllm)
+    add_test(NAME qwen4_shared_embedding COMMAND qwen4_shared_embedding_test)
+    set_tests_properties(qwen4_shared_embedding PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
+
+    add_executable(qwen4_stage_checkpoints_test test/basic/test_qwen4_stage_checkpoints.cpp)
+    target_link_libraries(qwen4_stage_checkpoints_test PRIVATE fastllm)
+    add_test(NAME qwen4_stage_checkpoints COMMAND qwen4_stage_checkpoints_test)
+    set_tests_properties(qwen4_stage_checkpoints PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
+
+    add_executable(qwen4_pipeline_boundary_test test/basic/test_qwen4_pipeline_boundary.cpp)
+    target_link_libraries(qwen4_pipeline_boundary_test PRIVATE fastllm)
+    fastllm_add_checked_test(qwen4_pipeline_boundary qwen4_pipeline_boundary_test
+        "PASS real ForwardTarget boundary" 30)
+    set_tests_properties(qwen4_pipeline_boundary PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
+
+    add_executable(qwen4_pipeline_inputs_test test/basic/test_qwen4_pipeline_inputs.cpp)
+    target_link_libraries(qwen4_pipeline_inputs_test PRIVATE fastllm)
+    fastllm_add_checked_test(qwen4_pipeline_inputs qwen4_pipeline_inputs_test
+        "PASS owned MTP candidate inputs" 30)
+    set_tests_properties(qwen4_pipeline_inputs PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
+
+    add_executable(qwen4_stage1_commit_test test/basic/test_qwen4_stage1_commit.cpp)
+    target_link_libraries(qwen4_stage1_commit_test PRIVATE fastllm)
+    fastllm_add_checked_test(qwen4_stage1_commit qwen4_stage1_commit_test
+        "PASS stage 1 rejected suffix" 30)
+    set_tests_properties(qwen4_stage1_commit PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
+
+    add_executable(qwen4_pipeline_warmup_test test/basic/test_qwen4_pipeline_warmup.cpp)
+    target_link_libraries(qwen4_pipeline_warmup_test PRIVATE fastllm)
+    fastllm_add_checked_test(qwen4_pipeline_warmup qwen4_pipeline_warmup_test
+        "PASS PP2 warmup requires executable greedy MTP" 30)
+    set_tests_properties(qwen4_pipeline_warmup PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
+
+    add_executable(qwen4_streaming_norm_test test/basic/test_qwen4_streaming_norm.cpp)
+    target_link_libraries(qwen4_streaming_norm_test PRIVATE fastllm)
+    fastllm_add_checked_test(qwen4_streaming_norm qwen4_streaming_norm_test
+        "PASS streamed MTP/PLE norm values" 30)
+    set_tests_properties(qwen4_streaming_norm PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
+
+    add_executable(streaming_load_budget_test test/basic/test_streaming_load_budget.cpp)
+    target_include_directories(streaming_load_budget_test PRIVATE include)
+    target_compile_features(streaming_load_budget_test PRIVATE cxx_std_17)
+    target_link_libraries(streaming_load_budget_test PRIVATE Threads::Threads)
+    add_test(NAME streaming_load_budget COMMAND streaming_load_budget_test)
+
     add_executable(qwen35_paged_cache_test test/basic/test_qwen35_paged_cache.cpp)
     add_test(NAME qwen35_paged_cache COMMAND qwen35_paged_cache_test)
 

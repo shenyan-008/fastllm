@@ -1,0 +1,11 @@
+{
+  "time": "2026-10-05T16:15:24.699736+08:00",
+  "lib_sha256": "91831536ace270883cfae8c1bfb82a70ee206089214b22f83333224599494a45",
+  "make_j": 36,
+  "sm": 75,
+  "built": true,
+  "errors": 0,
+  "semantic_change": "Qwen4 streaming group predeclares merged/MTP nodes; payloads free immediately; erase only after worker join",
+  "tested_contract": "node-stability/green-contract.log",
+  "timing_global_definitions": 1
+}

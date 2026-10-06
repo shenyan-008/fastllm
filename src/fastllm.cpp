@@ -6,6 +6,8 @@
 
 #include "fastllm.h"
 #include "kvmem.h"
+
+#include "utils/load_stage_timing.h"
 #ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda-native-prefill.h"
 #endif
@@ -114,8 +116,19 @@ namespace fastllm {
 
 #ifdef USE_CUDA
         static void *CudaMallocForData(const Data &data, uint64_t bytes) {
+            fastllm::LoadStageTiming &allocTiming = fastllm::GetLoadStageTiming();
+            allocTiming.allocForDataCalls.fetch_add(1, std::memory_order_relaxed);
+            fastllm::ScopedLoadTimer _allocTimer(allocTiming.allocForDataUs);
             if (data.isModelWeight && !data.directMemory) {
                 return FastllmCudaMallocModelWeight(bytes, data.name);
+            }
+            if (data.directMemory) {
+                // 与下面走 FastllmCudaDirectMalloc 的分支条件严格一致：compact NVFP4
+                // 专家分片由 split 显式置 directMemory=true，数量极大；优先走按层竞技场
+                // （用户态切片），避免每专家一次 cudaMalloc 在满载卡上约 240us 的代价。
+                if (void *arenaSlice = TryAllocateFromCudaWeightArena(bytes)) {
+                    return arenaSlice;
+                }
             }
             return data.directMemory ? FastllmCudaDirectMalloc(bytes) : FastllmCudaMalloc(bytes);
         }
@@ -2440,6 +2453,28 @@ namespace fastllm {
                 int input0Stride = this->Count(axis);
                 int inner = this->strides[axis];
                 int unitSize = this->unitSize;
+                if (getenv("FASTLLM_2DCOPY_TRACE") != nullptr) {
+                    // 诊断（默认关闭，仅 FASTLLM_2DCOPY_TRACE=1 时打印）：
+                    // 这次扩容拷贝的全部几何参数，用于判断是否 width > 行距。
+                    printf("[EXPANSION] axis=%d outer=%d inner=%d unitSize=%d unitSizeDiv=%d "
+                           "width=%llu dstPitch=%llu srcPitch=%llu width>dstPitch=%d width>srcPitch=%d\n",
+                           axis, outer, inner, unitSize, this->unitSizeDiv,
+                           (unsigned long long)((size_t)this->dims[axis] * inner * unitSize),
+                           (unsigned long long)((size_t)input0Stride * unitSize),
+                           (unsigned long long)((size_t)input1Stride * unitSize),
+                           (int)((size_t)this->dims[axis] * inner * unitSize > (size_t)input0Stride * unitSize),
+                           (int)((size_t)this->dims[axis] * inner * unitSize > (size_t)input1Stride * unitSize));
+                    printf("            dims=[");
+                    for (int di = 0; di < (int)this->dims.size(); di++) printf("%d%s", this->dims[di], di + 1 < (int)this->dims.size() ? "," : "");
+                    printf("] target=[");
+                    for (int di = 0; di < (int)dims.size(); di++) printf("%d%s", dims[di], di + 1 < (int)dims.size() ? "," : "");
+                    printf("] strides=[");
+                    for (int di = 0; di < (int)this->strides.size(); di++) printf("%d%s", this->strides[di], di + 1 < (int)this->strides.size() ? "," : "");
+                    printf("] expansionDims=[");
+                    for (int di = 0; di < (int)this->expansionDims.size(); di++) printf("%d%s", this->expansionDims[di], di + 1 < (int)this->expansionDims.size() ? "," : "");
+                    printf("] device=%d dataType=%d\n", (int)this->dataDevice, (int)this->dataType);
+                    fflush(stdout);
+                }
                 FastllmCudaMemcpy2DDeviceToDevice((uint8_t*)this->cudaData, input0Stride * unitSize,
                                             (uint8_t*)old, input1Stride * unitSize, this->dims[axis] * inner * unitSize, outer);
                 if (!oldBorrowed) {
@@ -3972,34 +4007,77 @@ namespace fastllm {
         this->peftDict[name][key] = value;
     }
 
+    // 通配匹配（零分配、线性时间）。语义与下面的 DpLinearNameMatch 一致：
+    // 模式里的 '*' 匹配任意长度（含空）的子串。
+    static bool FastLinearNameMatch(const char *s, const char *p) {
+        const size_t n = strlen(s), m = strlen(p);
+        size_t si = 0, pi = 0;
+        size_t star = (size_t)-1, retry = 0;
+        while (si < n) {
+            if (pi < m && p[pi] == '*') {
+                star = pi++;
+                retry = si;
+            } else if (pi < m && p[pi] == s[si]) {
+                ++pi;
+                ++si;
+            } else if (star != (size_t)-1) {
+                pi = star + 1;
+                si = ++retry;
+            } else {
+                return false;
+            }
+        }
+        while (pi < m && p[pi] == '*') ++pi;
+        return pi == m;
+    }
+
+    // 原实现（DP + 每次分配 (n+1)x(m+1) 的二维表）。
+    // 仅在 key 自身含 '*' 这种非常规输入时作为兜底使用 —— 原实现对 key 里的 '*'
+    // 也按通配处理，与标准 glob 语义不同，不能改动这类输入的行为。
+    static bool DpLinearNameMatch(const std::string &key, const std::string &linearName) {
+        int n = key.size(), m = linearName.size();
+        std::vector <std::vector <bool> > f = std::vector <std::vector <bool> > (n + 1, std::vector <bool>(m + 1, 0));
+        f[0][0] = 1;
+        for (int i = 0; i <= n; i++) {
+            for (int j = 0; j <= m; j++) {
+                if (f[i][j]) {
+                    if (i + 1 <= n && key[i] == '*') {
+                        for (int l = j; l <= m; l++) {
+                            f[i + 1][l] = 1;
+                        }
+                    }
+                    if (j + 1 <= m && linearName[j] == '*') {
+                        for (int l = i; l <= n; l++) {
+                            f[l][j + 1] = 1;
+                        }
+                    }
+                    if (i + 1 <= n && j + 1 <= m && key[i] == linearName[j]) {
+                        f[i + 1][j + 1] = 1;
+                    }
+                }
+            }
+        }
+        return f[n][m] != 0;
+    }
+
     WeightType WeightMap::GetWeightType(const std::string &key) {
         if (this->embeddingNames.find(key) != this->embeddingNames.end()) {
             return WeightType::EMBEDDING;
         }
+        // 原来这里对每条模式都新建一张二维表做 DP，逐个名字的开销是 525 微秒；
+        // 换成下面的比法后实测 2.8 微秒（离线核对：对全部 149,019 个真实名字，
+        // 新旧结果逐名完全一致；见 tools/tp5/weighttype_probe.cpp）。
+        const bool keyHasStar = key.find('*') != std::string::npos;
         for (auto &linearName : this->linearNames) {
-            int n = key.size(), m = linearName.size();
-            std::vector <std::vector <bool> > f = std::vector <std::vector <bool> > (n + 1, std::vector <bool>(m + 1, 0));
-            f[0][0] = 1;
-            for (int i = 0; i <= n; i++) {
-                for (int j = 0; j <= m; j++) {
-                    if (f[i][j]) {
-                        if (i + 1 <= n && key[i] == '*') {
-                            for (int l = j; l <= m; l++) {
-                                f[i + 1][l] = 1;
-                            }
-                        }
-                        if (j + 1 <= m && linearName[j] == '*') {
-                            for (int l = i; l <= n; l++) {
-                                f[l][j + 1] = 1;
-                            }
-                        }
-                        if (i + 1 <= n && j + 1 <= m && key[i] == linearName[j]) {
-                            f[i + 1][j + 1] = 1;
-                        }
-                    }
-                }
+            bool matched;
+            if (keyHasStar) {
+                matched = DpLinearNameMatch(key, linearName);      // 兜底：保持原语义
+            } else if (linearName.find('*') == std::string::npos) {
+                matched = (linearName == key);                     // 无通配：直接比
+            } else {
+                matched = FastLinearNameMatch(key.c_str(), linearName.c_str());
             }
-            if (f[n][m]) {
+            if (matched) {
                 return WeightType::LINEAR;
             }
         }

@@ -1,0 +1,12 @@
+{
+  "head": "df30a235783bd31f37738f121ee2c98983efe993",
+  "best_ready_ms": 68703,
+  "best_lib_sha256": "044f21b6cb772c7631c4d0a9743e576872ecc0f373899e348fc0d0baf6128e0d",
+  "files_to_change": [
+    "src/model.cpp",
+    "include/utils/layer_raw_prefetch.h",
+    "test/test_layer_raw_prefetch.cpp"
+  ],
+  "offline": "offline-result.jsonl",
+  "model_directory_read_only": true
+}
