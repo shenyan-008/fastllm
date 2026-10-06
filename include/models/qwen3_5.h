@@ -22,6 +22,8 @@
 namespace fastllm {
     class CudaWorkspace;
     struct Qwen35VisionTPState;
+    struct Qwen35DFlashTpMlpWorkspace;
+
     class Qwen3_5Model: public basellm {
     public:
     Qwen3_5Model (); // 构造函数
@@ -111,6 +113,10 @@ namespace fastllm {
         virtual void WarmUp(); // 预热
         void Prepare() override; // 在 KV cache 定容前预分配视觉工作区
 
+        bool SupportsKvMem() const override { return true; }
+        uint64_t KvMemLayerBytesPerToken(int) const override { return 4ULL * num_key_value_heads * head_dim; }
+        bool KvMemLayerEligible(int layer) const override;
+        void ValidateKvMemModel(const KvMemConfig &config) const override;
         virtual bool CanUseGPUForward() const override;
 
         virtual void OnAutoWarmupFinished() override;
@@ -324,6 +330,10 @@ namespace fastllm {
         // prepared before TP workers run; workers never mutate the map itself.
         struct DFlashLinearReplay {
             Data input, conv, ba;
+            // Eager verification writes these owned scratch states, then swaps
+            // their buffers with the live states. Scratch retains the originals.
+            std::vector<Data*> stateOutputs;
+            bool statesExchanged = false;
             Data *norm = nullptr, *aLog = nullptr, *dtBias = nullptr;
             int keyHeads = 0, valueHeads = 0;
             bool ready = false;
@@ -428,7 +438,7 @@ namespace fastllm {
         bool dflashEnabled = false;
         bool dflashWeightsPrepared = false;
         Data dflashNvfp4DraftLmHead;
-        std::unordered_map<int, Data> dflashNvfp4TpLmHeads;
+        std::unordered_map<int, Data> dflashDraftLmHeads;
         // Logical IDs only: aligned duplicate rows are removed before top-k.
         std::unordered_map<int, std::vector<int>> dflashDraftTokenIds;
         std::unordered_map<std::string, Data> dflashNvfp4ViewWeights;
@@ -526,7 +536,8 @@ namespace fastllm {
                                    Data &linearWeight, Data &output);
         bool RunDFlashTensorParallelMlp(int device, Data &input,
                                        Data &gateupWeight,
-                                       Data &downWeight, Data &output);
+                                       Data &downWeight, Data &output,
+                                       Qwen35DFlashTpMlpWorkspace *workspace = nullptr);
         void RunDFlashDynamicConvolutionFallback(
                 const Data &source, Data &dynamicProjection,
                 Data &baseKernel, int side, int blockSize, Data &output);

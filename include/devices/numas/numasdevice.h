@@ -7,8 +7,19 @@
 
 #include "device.h"
 #include "devices/cpu/cpudevice.h"
+#include <functional>
 
 namespace fastllm {
+    // Thread-TP models carry their own device set, independently of the
+    // process-wide executor map. Borrow it for one synchronous MoE call.
+    class NumasMoeCudaAssistScope {
+        const std::vector<int> *previous;
+    public:
+        explicit NumasMoeCudaAssistScope(const std::vector<int> *devices);
+        ~NumasMoeCudaAssistScope();
+        NumasMoeCudaAssistScope(const NumasMoeCudaAssistScope &) = delete;
+        NumasMoeCudaAssistScope &operator=(const NumasMoeCudaAssistScope &) = delete;
+    };
     // Plan local CPU sets for CUDA submission, excluding expert-worker cores
     // and respecting the caller's affinity. Empty sets preserve OS placement.
     std::vector<std::vector<int>> GetNumasCudaWorkerCpuSets(
@@ -59,6 +70,8 @@ namespace fastllm {
     void RegisterNumasLinearWeightBatch(const std::vector<Data*> &weights);
     bool IsNumasLinearWeightSupported(const Data *weight);
     bool IsNumasLinearWeightRegistered(const Data *weight);
+    // CUDA can borrow expert shards only when NUMA registration pins them.
+    bool NumasMoeWeightsArePinned();
 
     // Single-token SwiGLU subsets using already registered NUMA shards. Each
     // selected route writes its unweighted FP32 result at route * hidden.
@@ -67,13 +80,32 @@ namespace fastllm {
     void NumasMoeDecodeExperts(const float *input, float *output,
         Data **weights, const int32_t *indices, const int32_t *gpuIndices,
         int topk, int layer, const float *routeScores = nullptr,
-        float swigluLimit = 0.0f);
+        float swigluLimit = 0.0f, int activationQuantBlock = 32);
+
+    // Submit independent GPU work while the single-row gate/up CPU jobs run.
+    // The callback must not reuse this layer's MoE workspace or submit work
+    // to the shared CPU pool. All expert workers finish before return/throw.
+    void NumasMoeDecodeExpertsWithOverlap(const float *input, float *output,
+        Data **weights, const int32_t *indices, const int32_t *gpuIndices,
+        int topk, int layer, const std::function<void()> &submitGpu);
+    // Scored BF16 models retain their clamp, route-score and activation boundaries.
+    void NumasMoeDecodeExpertsWithOverlap(const float *input, float *output,
+        Data **weights, const int32_t *indices, const int32_t *gpuIndices,
+        int topk, int layer, const std::function<void()> &submitGpu,
+        const float *routeScores, float swigluLimit, int activationQuantBlock);
 
     // FP32 verifier subset, returning unweighted [row, route, hidden] values.
     // An expert must have the same CPU/GPU ownership in every input row.
     void NumasMoeDecodeExpertsBatch(const float *input, float *output, int rows,
         Data **weights, int weightsBatch, const int32_t *indices,
         const int32_t *gpuIndices, const float *scores, int topk, int layer);
+
+    // Same arithmetic and callback contract as the single-row overlap API.
+    // GGUF submits GPU work while the first CPU row's workers are active.
+    void NumasMoeDecodeExpertsBatchWithOverlap(const float *input, float *output, int rows,
+        Data **weights, int weightsBatch, const int32_t *indices,
+        const int32_t *gpuIndices, const float *scores, int topk, int layer,
+        const std::function<void()> &submitGpu);
 
     // V4.1 verifier: keep all rows for a CPU expert in one grouped GEMM.
     // perRoute returns BF16-rounded FP32 expert outputs at [row, route, hidden];
@@ -82,6 +114,12 @@ namespace fastllm {
         Data **weights, int weightsBatch, const int32_t *indices,
         const int32_t *gpuIndices, const float *scores, int topk, int layer,
         float swigluLimit, bool perRoute);
+    // GLM uses block 128 semantics: GGUF activations retain BF16/Q8 rounding
+    // without the V4.1 block-32 FP8 boundary. Keep the original ABI above.
+    void NumasMoeVerifyExperts(const uint16_t *input, void *output, int rows,
+        Data **weights, int weightsBatch, const int32_t *indices,
+        const int32_t *gpuIndices, const float *scores, int topk, int layer,
+        float swigluLimit, bool perRoute, int activationQuantBlock);
 
     // NUMA MoE keeps reusable host/CUDA staging buffers outside the model.
     // Release them explicitly while the CUDA allocator is still alive.

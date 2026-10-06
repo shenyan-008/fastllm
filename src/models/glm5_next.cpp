@@ -1,11 +1,17 @@
 #include "glm5_next.h"
+#include "glm5_next_mla_prefill.h"
+#include "glm5_next_dsa.h"
+#include "glm5_next_gguf.h"
 
 #include "blocks/baseblock.h"
 #include "gguf.h"
+#include "executor.h"
 #include "utils.h"
 
 #ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-moe-policy.h"
+#include "utils/cuda_chunked_prefill.h"
 #endif
 #ifdef USE_NUMAS
 #include "devices/numas/numasdevice.h"
@@ -26,6 +32,43 @@ namespace fastllm {
         "model.language_model.";
 
     namespace {
+        // Activations are contiguous [1, rows, ...]; these views never own
+        // request state and remain valid for their parent tensor's lifetime.
+        void ViewGlm5NextRows(const Data &source, int first, int rows, Data &view) {
+            AssertInFastLLM(source.dims.size() >= 2 && source.dims[0] == 1 &&
+                first >= 0 && rows > 0 && first + rows <= source.dims[1],
+                "GLM-5.3 activation row view is out of range.");
+            view.FakeFrom(source, first * (source.GetBytes() / source.dims[1]));
+            auto dims = source.dims;
+            dims[1] = rows;
+            view.Resize(dims);
+        }
+
+        void AppendGlm5NextRows(Data &output, const Data &rows, int totalRows) {
+            if (output.dims.empty()) {
+                output.CopyFrom(rows);
+                auto dims = rows.dims;
+                dims[1] = totalRows;
+                if (totalRows != rows.dims[1]) output.Expansion(dims);
+            } else {
+                CatDirect(output, rows, 1);
+            }
+            if (output.dims[1] == totalRows) output.expansionDims.clear();
+        }
+
+        void InitializeGlm5NextPagedDescriptor(Data &cache, const Data &current) {
+            if (cache.dims.empty() && cache.pageIndex.empty() &&
+                cache.pagedKVCacheData == nullptr) {
+                cache.dataType = current.dataType;
+                cache.UpdateUnitSize();
+                cache.dataDevice = current.dataDevice;
+                cache.dataDeviceIds = current.dataDeviceIds;
+                cache.SetKVCache();
+            }
+            AssertInFastLLM(cache.dataType == current.dataType,
+                "GLM-5.3 paged-cache descriptor dtype mismatch.");
+        }
+
         void FlattenGlm5NextTextConfig(
                 std::map<std::string, std::string> &dicts) {
             const std::string prefix = "text_config.";
@@ -175,6 +218,29 @@ namespace fastllm {
                 Glm5NextWriteFloat(data, index, value);
             }
             data.ToDevice(originalDevice, originalDeviceIds);
+        }
+
+        void Glm5NextHcPreNorm(Data &input, Data &fn, Data &scale,
+                Data &base, Data &norm, int hcMult, int sinkhornIters,
+                float eps, float normEps, Data &output, Data &post, Data &comb) {
+#ifdef USE_CUDA
+            auto *executor = static_cast<Executor*>(GetExecutor());
+            if (input.dims.size() == 4 && input.dims[0] == 1 &&
+                input.dims[1] >= 1 && input.dims[1] <= 8 &&
+                input.dims[2] == 4 && input.dims[3] == 4096 &&
+                executor->GetFirstDeviceType() == "cuda") {
+                const auto devices = executor->GetDeviceIds("cuda");
+                for (Data *x : {&input, &fn, &scale, &base, &norm})
+                    x->ToDevice(DataDevice::CUDA, devices);
+                FastllmCudaSetDevice(GetPointerDeviceId(input.cudaData));
+                if (FastllmCudaGlm5NextHcPreNorm(input, fn, scale, base, norm,
+                        hcMult, sinkhornIters, eps, normEps, output, post, comb)) return;
+            }
+#endif
+            Data mixed;
+            DeepSeekV4HcPre(input, fn, scale, base, hcMult, sinkhornIters,
+                eps, normEps, mixed, post, comb);
+            KimiK3RMSNorm(mixed, norm, normEps, output);
         }
 
         void Glm5NextHcMean(const Data &input, Data &output) {
@@ -369,7 +435,7 @@ namespace fastllm {
     Glm5NextModel::Glm5NextModel() {
         model_type = "glm5_next";
         model_struct = "glm5_next";
-        canDoBatchForward = false;
+        canDoBatchForward = true;
         dataType = DataType::BFLOAT16;
         kvCacheDataType = DataType::BFLOAT16;
         moeAtype = DataType::BFLOAT16;
@@ -388,6 +454,10 @@ namespace fastllm {
             languagePrefix + "layers.*.self_attn.g_a_proj.weight",
             languagePrefix + "layers.*.self_attn.g_b_proj.weight",
             languagePrefix + "layers.*.self_attn.o_proj.weight",
+            languagePrefix + "layers.*.self_attn.indexer.wq_b.weight",
+            languagePrefix + "layers.*.self_attn.indexer.wk.weight",
+            languagePrefix + "layers.*.self_attn.indexer.weights_proj.weight",
+            languagePrefix + "layers.*.self_attn.indexer.index_kpool_compress_gate",
             languagePrefix + "layers.*.self_attn.q_a_proj.weight",
             languagePrefix + "layers.*.self_attn.q_b_proj.weight",
             languagePrefix + "layers.*.self_attn.kv_a_proj_with_mqa.weight",
@@ -411,6 +481,10 @@ namespace fastllm {
 
     Glm5NextModel::~Glm5NextModel() {
         ShutdownRuntime();
+#ifdef USE_CUDA
+        prefillPipeline.reset();
+#endif
+        ReleaseMoeCudaCache(expertWeights);
         {
             std::lock_guard<std::mutex> guard(historyCacheMutex);
             pendingHistoryCache.reset();
@@ -424,6 +498,10 @@ namespace fastllm {
         {
             std::lock_guard<std::mutex> guard(mtpStatesMutex);
             mtpStates.clear();
+        }
+        {
+            std::lock_guard<std::mutex> guard(indexerCachesMutex);
+            indexerCaches.clear();
         }
         ClearAllPagedCacheManagers();
     }
@@ -483,12 +561,28 @@ namespace fastllm {
         rms_norm_eps = requiredFloat("rms_norm_eps");
 
         indexTopK = requiredInt("index_topk");
+        const char *backendEnv = std::getenv("FASTLLM_GLM5_NEXT_DSA_BACKEND");
+        const std::string backend = backendEnv && backendEnv[0] ? backendEnv : "auto";
+        AssertInFastLLM(backend == "auto" || backend == "bf16" || backend == "dense",
+            "FASTLLM_GLM5_NEXT_DSA_BACKEND must be auto, bf16 or dense.");
+        dsaBackend = backend == "dense" ? DsaBackend::Dense :
+            backend == "bf16" ? DsaBackend::BFloat16 : DsaBackend::Auto;
+        if (UsesDsa()) {
+            AssertInFastLLM(requiredInt("index_n_heads") == 32 &&
+                requiredInt("index_head_dim") == 128 && requiredInt("index_kpool") == 4,
+                "GLM DSA requires the 32-head, 128-dim, KPool-4 configuration.");
+        }
         max_positions = requiredInt("max_position_embeddings");
         useCompressedMla = !Glm5NextEnvEnabled(
             "FASTLLM_GLM5_NEXT_EXPANDED_DSA");
         mtpDraftsPerStep = Glm5NextEnvInt(
             "FASTLLM_GLM5_NEXT_ENABLE_MTP", 0, 0, 8);
         mtpEnabled = mtpDraftsPerStep > 0;
+        AssertInFastLLM(weight.dicts["gguf_architecture"] != "glm5next" || !mtpEnabled,
+            "GLM-5.3 GGUF currently requires --mtp 0.");
+        AssertInFastLLM(!UsesDsa() || (!mtpEnabled && useCompressedMla),
+            "GLM DSA requires compressed MLA and --mtp 0; "
+            "FASTLLM_GLM5_NEXT_DSA_BACKEND=dense restores the legacy dense path.");
         const int nextnLayers = requiredInt("num_nextn_predict_layers");
         AssertInFastLLM(
             !mtpEnabled || nextnLayers == 1,
@@ -569,7 +663,7 @@ namespace fastllm {
             if (!kdaLayers[layer]) {
                 if (useCompressedMla) {
                     elementsInKVCachePerToken +=
-                        kvLoraRank + mlaPaddedPeHeadDim;
+                        kvLoraRank + mlaPaddedPeHeadDim + (UsesDsa() ? 128 / 4 : 0);
                 } else {
                     elementsInKVCachePerToken +=
                         (long long)num_attention_heads *
@@ -639,7 +733,7 @@ namespace fastllm {
             << "42 MoE layers, BF16 activations.\n"
             << "[GLM-5.3] Context window restored to " << max_positions
             << " tokens. DSA above Top-" << indexTopK
-            << (useCompressedMla ?
+            << (UsesDsa() ? " uses KPool-4 learned sparse MLA. " : useCompressedMla ?
                 " uses exact compressed paged MLA with " :
                 " uses legacy expanded paged attention with ")
             << fastllm::GetPageLen() << "-token cache pages.\n";
@@ -659,6 +753,8 @@ namespace fastllm {
         std::map<std::string,
                  std::vector<std::pair<std::string, DataType>>> result;
         const std::string layersPrefix = languagePrefix + "layers.";
+        const std::set<std::string> tensorNameSet(
+            tensorNames.begin(), tensorNames.end());
 
         for (const std::string &name : tensorNames) {
             if (name == languagePrefix + "embed_tokens.weight") {
@@ -694,8 +790,16 @@ namespace fastllm {
             }
             const std::string suffix = name.substr(position + 1);
 
-            if (suffix.rfind("self_attn.indexer.", 0) == 0 ||
-                Glm5NextEndsWith(suffix, ".weight_scale_inv")) {
+            if (suffix.rfind("self_attn.indexer.", 0) == 0) {
+                if (UsesDsa() && !isMtpLayer && !kdaLayers[layer]) {
+                    const bool fp32 = suffix.find("k_norm.") != std::string::npos ||
+                        suffix.find("weights_proj.") != std::string::npos ||
+                        Glm5NextEndsWith(suffix, "index_kpool_compress_ape");
+                    result[name].emplace_back(name, fp32 ? DataType::FLOAT32 : DataType::BFLOAT16);
+                }
+                continue;
+            }
+            if (Glm5NextEndsWith(suffix, ".weight_scale_inv")) {
                 continue;
             }
             if (isMtpLayer &&
@@ -744,8 +848,26 @@ namespace fastllm {
                  Glm5NextEndsWith(suffix, ".weight")) ||
                 (suffix.rfind("mlp.experts.", 0) == 0 &&
                  Glm5NextEndsWith(suffix, ".weight"))) {
-                result[name].emplace_back(
-                    name, DataType::DATA_AUTO_LINEAR);
+                DataType type = DataType::DATA_AUTO_LINEAR;
+                if (suffix.rfind("mlp.experts.", 0) == 0) {
+                    const std::string base = name.substr(
+                        0, name.size() - std::strlen(".weight"));
+                    const std::string device = SelectMoeDeviceForLayer(
+                        std::min(layer, block_cnt - 1));
+                    // Preserve ModelOpt's E4M3 block scales and separate
+                    // gate/up globals on CUDA and NUMA experts. The loader
+                    // validates the source dtype before accepting this marker.
+                    // NUMA consumes the packed scales directly, including
+                    // the CUDA hybrid-prefill path.
+                    // Scalar weight_scale_2 is absent from tensorNames;
+                    // the generic loader reads it from the safetensors index.
+                    if ((device.rfind("cuda", 0) == 0 ||
+                         device == "numa" || device.rfind("numa:", 0) == 0) &&
+                        tensorNameSet.count(base + ".weight_scale")) {
+                        type = DataType::NVFP4_BLOCK_16_E4M3_PACKED;
+                    }
+                }
+                result[name].emplace_back(name, type);
                 continue;
             }
 
@@ -778,6 +900,10 @@ namespace fastllm {
     }
 
     void Glm5NextModel::OnModelWeightsLoaded() {
+        if (weight.dicts["gguf_architecture"] == "glm5next") {
+            glm5_next_detail::RestoreGgufWeights(weight, block_cnt,
+                num_attention_heads, qkNopeHeadDim, valueHeadDim, kvLoraRank);
+        }
         auto require = [&](const std::string &name) -> Data& {
             auto it = weight.weight.find(name);
             AssertInFastLLM(
@@ -790,6 +916,13 @@ namespace fastllm {
         require(languagePrefix + "norm.weight");
         require("lm_head.weight");
 
+        if (UsesDsa()) {
+            for (int layer = 0; layer < block_cnt; ++layer) if (!kdaLayers[layer]) {
+                const std::string prefix = languagePrefix + "layers." + std::to_string(layer) + ".self_attn.indexer.";
+                for (const char *suffix : {"wq_b.weight", "wk.weight", "k_norm.weight", "k_norm.bias",
+                        "weights_proj.weight", "index_kpool_compress_gate", "index_kpool_compress_ape"}) require(prefix + suffix);
+            }
+        }
         expertWeights.assign(block_cnt, {});
         expertBiases.assign(block_cnt, {});
         mtpExpertWeights.clear();
@@ -912,6 +1045,26 @@ namespace fastllm {
                 "GLM-5.3 MTP eh_proj has an invalid shape.");
             mtpWeightsReady = true;
         }
+#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
+        if (FastllmCudaMoeCacheRequested()) {
+            std::vector<FastllmCudaMoeCacheLayer> layers;
+            for (int layer = 0; layer < block_cnt; ++layer) {
+                const std::string device = SelectMoeDeviceForLayer(layer);
+                const auto &experts = expertWeights[layer];
+                if ((device == "numa" || device.rfind("numa:", 0) == 0) &&
+                    experts.size() >= 4 && experts[2] &&
+                    (experts[2]->dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED ||
+                     experts[2]->dataType == DataType::DATA_GGUF_FORMAT)) {
+                    layers.push_back({experts.data(), (int)experts.size(),
+                                      false, swigluLimit, true});
+                }
+            }
+            if (!layers.empty()) {
+                FastllmCudaPrepareMoeCache(layers.data(), (int)layers.size(),
+                    [this] { WarmupNumaMoeWeights(); });
+            }
+        }
+#endif
     }
 
     int Glm5NextModel::GetHistoryCacheSequenceLength(
@@ -962,7 +1115,8 @@ namespace fastllm {
         if (memory.sequenceLength <= 0 ||
             memory.sequenceLength != (int)memory.tokens.size() ||
             (int)memory.pastKeyValues.size() < block_cnt ||
-            (int)kdaLayers.size() < block_cnt) {
+            (int)kdaLayers.size() < block_cnt ||
+            (UsesDsa() && (int)memory.indexer.size() != block_cnt)) {
             return false;
         }
         for (int layer = 0; layer < block_cnt; layer++) {
@@ -987,6 +1141,11 @@ namespace fastllm {
                     return false;
                 }
                 continue;
+            }
+            if (UsesDsa()) {
+                const auto &cache = memory.indexer[layer];
+                if (cache.tokens != memory.sequenceLength ||
+                    cache.keys.dims != std::vector<int>({1, memory.sequenceLength / 4, 128})) return false;
             }
             auto validPaged = [&](const Data &cache, int cacheHeads,
                                   int headDim) {
@@ -1072,6 +1231,10 @@ namespace fastllm {
         {
             std::lock_guard<std::mutex> guard(mtpStatesMutex);
             mtpStates.erase(&context->pastKeyValues);
+        }
+        {
+            std::lock_guard<std::mutex> guard(indexerCachesMutex);
+            indexerCaches.erase(&context->pastKeyValues);
         }
         std::lock_guard<std::mutex> guard(responseContextsMutex);
         responseContexts.erase(&context->pastKeyValues);
@@ -1265,8 +1428,23 @@ namespace fastllm {
             }
         }
 
+        if (UsesDsa()) {
+            std::lock_guard<std::mutex> guard(indexerCachesMutex);
+            auto it = indexerCaches.find(&pastKeyValues);
+            if (it == indexerCaches.end() || (int)it->second.size() != block_cnt) return;
+            for (int layer = 0; layer < block_cnt; ++layer) if (!kdaLayers[layer]) {
+                const auto &cache = it->second[layer];
+                if (cache.tokens != sequenceLength) return;
+                for (const Data *data : {&cache.keys, &cache.tailKeys, &cache.tailGates}) {
+                    const uint64_t bytes = data->dims.empty() ? 0 : data->GetBytes();
+                    estimatedBytes += bytes;
+                    recurrentBytes += bytes;
+                }
+            }
+        }
+
         // DSA pages remain in their runtime pools and are retained by reference;
-        // only the fixed-size KDA recurrent state needs a physical snapshot.
+        // KDA recurrent state and the pooled Indexer state need physical snapshots.
         bool storeOnCpu = GetHistoryCacheInCPU() ||
             !recurrentSourcesOnCuda ||
             recurrentBytes > historyCacheGpuStateLimitBytes;
@@ -1419,6 +1597,24 @@ namespace fastllm {
                     memory->pastKeyValues[layer].second);
             }
         }
+        if (UsesDsa()) {
+            std::lock_guard<std::mutex> guard(indexerCachesMutex);
+            const auto &sources = indexerCaches.at(&pastKeyValues);
+            memory->indexer.resize(block_cnt);
+            for (int layer = 0; layer < block_cnt; ++layer) if (!kdaLayers[layer]) {
+                auto &target = memory->indexer[layer];
+                const auto &source = sources[layer];
+                target.tokens = source.tokens;
+                for (auto pair : {std::make_pair(&source.keys, &target.keys),
+                                  std::make_pair(&source.tailKeys, &target.tailKeys),
+                                  std::make_pair(&source.tailGates, &target.tailGates)}) {
+                    if (!pair.first->dims.empty()) {
+                        copyTensor(*pair.first, *pair.second);
+                        memory->bytes += pair.second->expansionBytes;
+                    }
+                }
+            }
+        }
         if (!CanRestoreHistoryCache(*memory)) {
             for (int layer = 0; layer < block_cnt; layer++) {
                 DebugGlm5NextCacheDescriptor(
@@ -1514,6 +1710,24 @@ namespace fastllm {
                     context->pastKeyValues[layer].second);
             }
         }
+        if (UsesDsa()) {
+            std::lock_guard<std::mutex> guard(indexerCachesMutex);
+            auto &targets = indexerCaches[&context->pastKeyValues];
+            targets.clear(); targets.resize(block_cnt);
+            for (int layer = 0; layer < block_cnt; ++layer) if (!kdaLayers[layer]) {
+                const auto &source = memory.indexer[layer];
+                auto &target = targets[layer];
+                target.tokens = source.tokens;
+                for (auto pair : {std::make_pair(&source.keys, &target.keys),
+                                  std::make_pair(&source.tailKeys, &target.tailKeys),
+                                  std::make_pair(&source.tailGates, &target.tailGates)}) {
+                    if (!pair.first->dims.empty()) {
+                        restoreTensor(*pair.first, *pair.second);
+                        pair.second->lockInCPU = false;
+                    }
+                }
+            }
+        }
         AssertInFastLLM(
             GetHistoryCacheSequenceLength(context->pastKeyValues) ==
                 memory.sequenceLength,
@@ -1529,93 +1743,106 @@ namespace fastllm {
 
     void Glm5NextModel::RunKdaAttention(
             int layerIndex, Data &input, int sequence,
-            std::vector<std::pair<Data, Data>> &pastKeyValues,
-            Data &output,
-            KdaReplayCapture *replayCapture) {
+            const std::vector<std::vector<std::pair<Data, Data>>*> &requestCaches,
+            Data &output, KdaReplayCapture *replayCapture) {
+        const int batch = (int)requestCaches.size();
+        AssertInFastLLM(batch == 1 || (batch == sequence && replayCapture == nullptr),
+            "GLM-5.3 KDA batch requires one token per request.");
         const std::string prefix = languagePrefix + "layers." +
             std::to_string(layerIndex) + ".self_attn.";
-        Data qCache, kCache, vCache;
-        BindGlm5NextConvCacheViews(
-            pastKeyValues[layerIndex].first,
-            input,
-            shortConvKernel - 1, kdaHeads * kdaHeadDim,
-            qCache, kCache, vCache);
-        Data &state = pastKeyValues[layerIndex].second;
 
-        auto runChunk = [&](Data &chunkInput, int chunkSequence,
-                            Data &chunkOutput) {
+        auto runChunk = [&](Data &chunkInput, int chunkSequence, Data &chunkOutput) {
             Data qProjected, kProjected, vProjected;
-            Linear(chunkInput, weight[prefix + "q_proj.weight"],
-                   Data(), qProjected);
-            Linear(chunkInput, weight[prefix + "k_proj.weight"],
-                   Data(), kProjected);
-            Linear(chunkInput, weight[prefix + "v_proj.weight"],
-                   Data(), vProjected);
-            if (replayCapture != nullptr) {
-                replayCapture->qProjected.CopyFrom(qProjected);
-                replayCapture->kProjected.CopyFrom(kProjected);
-                replayCapture->vProjected.CopyFrom(vProjected);
-            }
-
-            Data q, k, v;
-            KimiK3CausalConv1D(
-                qProjected, weight[prefix + "q_conv1d.weight"],
-                shortConvKernel, qCache, q);
-            KimiK3CausalConv1D(
-                kProjected, weight[prefix + "k_conv1d.weight"],
-                shortConvKernel, kCache, k);
-            KimiK3CausalConv1D(
-                vProjected, weight[prefix + "v_conv1d.weight"],
-                shortConvKernel, vCache, v);
-            q.Reshape({1, chunkSequence, kdaHeads, kdaHeadDim});
-            k.Reshape({1, chunkSequence, kdaHeads, kdaHeadDim});
-            v.Reshape({1, chunkSequence, kdaHeads, kdaHeadDim});
-
-            Data gateLowRank, rawGate;
-            Linear(chunkInput, weight[prefix + "f_a_proj.weight"],
-                   Data(), gateLowRank);
-            Linear(gateLowRank, weight[prefix + "f_b_proj.weight"],
-                   Data(), rawGate);
-            rawGate.Reshape(
-                {1, chunkSequence, kdaHeads, kdaHeadDim});
-
-            Data rawBetaBfloat16, rawBeta;
-            Linear(chunkInput, weight[prefix + "b_proj.weight"],
-                   Data(), rawBetaBfloat16);
+            Linear(chunkInput, weight[prefix + "q_proj.weight"], Data(), qProjected);
+            Linear(chunkInput, weight[prefix + "k_proj.weight"], Data(), kProjected);
+            Linear(chunkInput, weight[prefix + "v_proj.weight"], Data(), vProjected);
+            Data gateLowRank, rawGate, rawBetaBfloat16, rawBeta;
+            Linear(chunkInput, weight[prefix + "f_a_proj.weight"], Data(), gateLowRank);
+            Linear(gateLowRank, weight[prefix + "f_b_proj.weight"], Data(), rawGate);
+            Linear(chunkInput, weight[prefix + "b_proj.weight"], Data(), rawBetaBfloat16);
             ToDataType(rawBetaBfloat16, rawBeta, DataType::FLOAT32);
-            if (replayCapture != nullptr) {
-                replayCapture->k.CopyFrom(k);
-                replayCapture->v.CopyFrom(v);
-                replayCapture->rawGate.CopyFrom(rawGate);
-                replayCapture->rawBeta.CopyFrom(rawBeta);
-            }
+
+            auto runState = [&](Data &projectedQ, Data &projectedK, Data &projectedV,
+                                Data &stateGate, Data &stateBeta,
+                                std::pair<Data, Data> &cache, Data &attention) {
+                const int rows = projectedQ.dims[1];
+                Data qCache, kCache, vCache;
+                BindGlm5NextConvCacheViews(cache.first, projectedQ,
+                    shortConvKernel - 1, kdaHeads * kdaHeadDim, qCache, kCache, vCache);
+                if (replayCapture != nullptr) {
+                    replayCapture->qProjected.CopyFrom(projectedQ);
+                    replayCapture->kProjected.CopyFrom(projectedK);
+                    replayCapture->vProjected.CopyFrom(projectedV);
+                }
+                Data q, k, v;
+                KimiK3CausalConv1D(projectedQ, weight[prefix + "q_conv1d.weight"],
+                                  shortConvKernel, qCache, q);
+                KimiK3CausalConv1D(projectedK, weight[prefix + "k_conv1d.weight"],
+                                  shortConvKernel, kCache, k);
+                KimiK3CausalConv1D(projectedV, weight[prefix + "v_conv1d.weight"],
+                                  shortConvKernel, vCache, v);
+                q.Reshape({1, rows, kdaHeads, kdaHeadDim});
+                k.Reshape({1, rows, kdaHeads, kdaHeadDim});
+                v.Reshape({1, rows, kdaHeads, kdaHeadDim});
+                stateGate.Reshape({1, rows, kdaHeads, kdaHeadDim});
+                if (replayCapture != nullptr) {
+                    replayCapture->k.CopyFrom(k);
+                    replayCapture->v.CopyFrom(v);
+                    replayCapture->rawGate.CopyFrom(stateGate);
+                    replayCapture->rawBeta.CopyFrom(stateBeta);
+                }
+                KimiK3RecurrentKDAOutputOnly(q, k, v, stateGate, stateBeta,
+                    weight[prefix + "A_log"], weight[prefix + "dt_bias"],
+                    gateLowerBound, cache.second, attention, true, true);
+                cache.second.SetKVCache();
+                cache.second.isLinearAttention = true;
+            };
 
             Data attention;
-            KimiK3RecurrentKDAOutputOnly(
-                q, k, v, rawGate, rawBeta,
-                weight[prefix + "A_log"],
-                weight[prefix + "dt_bias"], gateLowerBound,
-                state, attention, true, true);
-
+            bool batchedState = false;
+#ifdef USE_CUDA
+            if (batch > 1) {
+                std::vector<Data*> convCaches, states;
+                for (auto *request : requestCaches) {
+                    convCaches.push_back(&(*request)[layerIndex].first);
+                    states.push_back(&(*request)[layerIndex].second);
+                }
+                batchedState = FastllmCudaKimiK3KdaBatchDecode(
+                    qProjected, kProjected, vProjected, rawGate, rawBeta,
+                    weight[prefix + "q_conv1d.weight"], weight[prefix + "k_conv1d.weight"],
+                    weight[prefix + "v_conv1d.weight"], weight[prefix + "A_log"], weight[prefix + "dt_bias"],
+                    convCaches, states, kdaHeads, kdaHeadDim, shortConvKernel, gateLowerBound, attention);
+            }
+#endif
+            if (batch == 1) {
+                runState(qProjected, kProjected, vProjected, rawGate, rawBeta,
+                         (*requestCaches[0])[layerIndex], attention);
+            } else if (!batchedState) {
+                for (int row = 0; row < batch; ++row) {
+                    Data q, k, v, gate, beta, rowAttention;
+                    ViewGlm5NextRows(qProjected, row, 1, q);
+                    ViewGlm5NextRows(kProjected, row, 1, k);
+                    ViewGlm5NextRows(vProjected, row, 1, v);
+                    ViewGlm5NextRows(rawGate, row, 1, gate);
+                    ViewGlm5NextRows(rawBeta, row, 1, beta);
+                    runState(q, k, v, gate, beta,
+                             (*requestCaches[row])[layerIndex], rowAttention);
+                    AppendGlm5NextRows(attention, rowAttention, batch);
+                }
+            }
             Data gateLow, gate;
-            Linear(chunkInput, weight[prefix + "g_a_proj.weight"],
-                   Data(), gateLow);
-            Linear(gateLow, weight[prefix + "g_b_proj.weight"],
-                   Data(), gate);
-            gate.Reshape(
-                {1, chunkSequence, kdaHeads, kdaHeadDim});
+            Linear(chunkInput, weight[prefix + "g_a_proj.weight"], Data(), gateLow);
+            Linear(gateLow, weight[prefix + "g_b_proj.weight"], Data(), gate);
+            gate.Reshape({1, chunkSequence, kdaHeads, kdaHeadDim});
             Data gatedAttention;
-            KimiK3RMSNormSigmoidGate(
-                attention, gate, weight[prefix + "o_norm.weight"],
-                rms_norm_eps, gatedAttention);
-            gatedAttention.Reshape(
-                {1, chunkSequence, kdaHeads * kdaHeadDim});
-            Linear(gatedAttention, weight[prefix + "o_proj.weight"],
-                   Data(), chunkOutput);
+            KimiK3RMSNormSigmoidGate(attention, gate, weight[prefix + "o_norm.weight"],
+                                   rms_norm_eps, gatedAttention);
+            gatedAttention.Reshape({1, chunkSequence, kdaHeads * kdaHeadDim});
+            Linear(gatedAttention, weight[prefix + "o_proj.weight"], Data(), chunkOutput);
         };
 
         const int chunkSize = 1024;
-        if (sequence <= chunkSize) {
+        if (batch > 1 || sequence <= chunkSize) {
             runChunk(input, sequence, output);
         } else {
             for (int start = 0; start < sequence; start += chunkSize) {
@@ -1623,39 +1850,76 @@ namespace fastllm {
                 Data chunkInput, chunkOutput;
                 Split(input, 1, start, end, chunkInput);
                 runChunk(chunkInput, end - start, chunkOutput);
-                if (start == 0) {
-                    Copy(chunkOutput, output);
-                    output.Expansion(input.dims);
-                } else {
-                    CatDirect(output, chunkOutput, 1);
-                }
+                AppendGlm5NextRows(output, chunkOutput, sequence);
             }
-            output.expansionDims.clear();
         }
-        state.SetKVCache();
-        // The KDA recurrent matrix is also a fixed-size state.  Keeping both
-        // members marked makes schedulers and cache accounting consistently
-        // skip token-length handling for KDA layers.
-        state.isLinearAttention = true;
     }
 
     void Glm5NextModel::RunSparseAttention(
             int layerIndex, Data &input, int sequence,
             std::vector<std::pair<Data, Data>> &pastKeyValues,
-            Data &output) {
+            Data &output, Glm5NextIndexerCache *indexer) {
         if (useCompressedMla) {
             RunCompressedMlaAttention(
-                layerIndex, input, sequence, pastKeyValues, output);
+                layerIndex, input, sequence, {&pastKeyValues}, output, indexer);
         } else {
             RunExpandedSparseAttention(
                 layerIndex, input, sequence, pastKeyValues, output);
         }
     }
 
+    std::pair<Data &, Data &> Glm5NextModel::PrepareMlaWeights(int layerIndex) {
+        const std::string kvWeightName = languagePrefix + "layers." +
+            std::to_string(layerIndex) + ".self_attn.kv_b_proj.weight";
+        const std::string keyWeightName = kvWeightName + "__mla_key";
+        const std::string valueWeightName = kvWeightName + "__mla_value";
+        auto combined = weight.weight.find(kvWeightName);
+        if (combined != weight.weight.end()) {
+            // References survive insertions that rehash the weight map.
+            Data &kvWeight = combined->second;
+            Data &keyWeight = weight.weight.try_emplace(keyWeightName).first->second;
+            Data &valueWeight = weight.weight.try_emplace(valueWeightName).first->second;
+            AssertInFastLLM(
+                kvWeight.Count(0) ==
+                    (uint64_t)num_attention_heads *
+                    (qkNopeHeadDim + valueHeadDim) * kvLoraRank,
+                "GLM-5.3 KV-B projection weight has an invalid size.");
+            kvWeight.Reshape({num_attention_heads,
+                qkNopeHeadDim + valueHeadDim, kvLoraRank});
+            Split(kvWeight, 1, 0, qkNopeHeadDim, keyWeight);
+            Split(kvWeight, 1, qkNopeHeadDim,
+                  qkNopeHeadDim + valueHeadDim, valueWeight);
+            weight.weight.erase(kvWeightName);
+        }
+        auto keyWeight = weight.weight.find(keyWeightName);
+        auto valueWeight = weight.weight.find(valueWeightName);
+        AssertInFastLLM(keyWeight != weight.weight.end() &&
+            valueWeight != weight.weight.end(),
+            "GLM-5.3 compressed MLA split weights are missing.");
+        if (keyWeight->second.dims == std::vector<int>({
+                num_attention_heads, kvLoraRank, qkNopeHeadDim})) {
+            PermuteSelf(keyWeight->second, {0, 2, 1});
+        }
+        if (valueWeight->second.dims == std::vector<int>({
+                num_attention_heads, kvLoraRank, valueHeadDim})) {
+            PermuteSelf(valueWeight->second, {0, 2, 1});
+        }
+        AssertInFastLLM(
+            keyWeight->second.dims == std::vector<int>({
+                num_attention_heads, qkNopeHeadDim, kvLoraRank}) &&
+            valueWeight->second.dims == std::vector<int>({
+                num_attention_heads, valueHeadDim, kvLoraRank}),
+            "GLM-5.3 compressed MLA split weights have invalid shapes.");
+        return {keyWeight->second, valueWeight->second};
+    }
+
     void Glm5NextModel::RunCompressedMlaAttention(
             int layerIndex, Data &input, int sequence,
-            std::vector<std::pair<Data, Data>> &pastKeyValues,
-            Data &output) {
+            const std::vector<std::vector<std::pair<Data, Data>>*> &requestCaches,
+            Data &output, Glm5NextIndexerCache *indexer) {
+        const int batch = (int)requestCaches.size();
+        AssertInFastLLM(batch == 1 || (batch == sequence && indexer == nullptr),
+            "GLM-5.3 MLA batch requires one token per request.");
         AssertInFastLLM(
             qkRopeHeadDim == 0 && qkHeadDim == qkNopeHeadDim &&
             kvLoraRank == 512 && mlaPaddedPeHeadDim == 64,
@@ -1671,8 +1935,6 @@ namespace fastllm {
             rms_norm_eps, qNormalized);
         Linear(qNormalized, weight[prefix + "q_b_proj.weight"],
                Data(), query);
-        qResidual.FreeSpace();
-        qNormalized.FreeSpace();
         ToDataType(query, DataType::BFLOAT16);
         query.Reshape(
             {1, sequence, num_attention_heads, qkNopeHeadDim});
@@ -1697,144 +1959,192 @@ namespace fastllm {
         keyPe.Resize({1, sequence, mlaPaddedPeHeadDim});
         keyPe.Allocate(0.0f);
 
-        Data &keyPeCache = pastKeyValues[layerIndex].first;
-        Data &latentKvCache = pastKeyValues[layerIndex].second;
-        auto initializePagedDescriptor = [](Data &cache,
-                                             const Data &current) {
-            if (cache.dims.empty() && cache.pageIndex.empty() &&
-                cache.pagedKVCacheData == nullptr) {
-                cache.dataType = current.dataType;
-                cache.UpdateUnitSize();
-                cache.dataDevice = current.dataDevice;
-                cache.dataDeviceIds = current.dataDeviceIds;
-                cache.SetKVCache();
-            }
-            AssertInFastLLM(
-                cache.dataType == current.dataType,
-                "GLM-5.3 MLA paged-cache descriptor dtype mismatch.");
-        };
-        initializePagedDescriptor(keyPeCache, keyPe);
-        initializePagedDescriptor(latentKvCache, latentKv);
-        PagedCacheManager *keyPeManager = AllocatePagedCacheManager(
-            layerIndex * 2,
-            PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_MLP_CACHE,
-            keyPe);
-        PagedCacheManager *latentKvManager = AllocatePagedCacheManager(
-            layerIndex * 2 + 1,
-            PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_MLP_CACHE,
-            latentKv);
-        AssertInFastLLM(
-            keyPeManager != nullptr && latentKvManager != nullptr,
-            "GLM-5.3 failed to allocate compressed MLA cache managers.");
-        AppendPagedCache(*keyPeManager, keyPeCache, keyPe);
-        AppendPagedCache(*latentKvManager, latentKvCache, latentKv);
-        keyPe.FreeSpace();
-        latentKv.FreeSpace();
-        AssertInFastLLM(
-            Glm5NextPagedCacheLength(keyPeCache) == keyPeCache.dims[1] &&
-            Glm5NextPagedCacheLength(latentKvCache) ==
-                latentKvCache.dims[1] &&
-            keyPeCache.dims[1] == latentKvCache.dims[1] &&
-            keyPeCache.pageLen == latentKvCache.pageLen &&
-            keyPeCache.lastPageLen == latentKvCache.lastPageLen &&
-            keyPeCache.pageIndex == latentKvCache.pageIndex,
-            "GLM-5.3 compressed MLA caches are out of sync.");
+        auto mlaWeights = PrepareMlaWeights(layerIndex);
+        Data &keyWeight = mlaWeights.first;
+        Data &valueWeight = mlaWeights.second;
 
-        const std::string kvWeightName = prefix + "kv_b_proj.weight";
-        const std::string keyWeightName = kvWeightName + "__mla_key";
-        const std::string valueWeightName = kvWeightName + "__mla_value";
-        auto combined = weight.weight.find(kvWeightName);
-        if (combined != weight.weight.end()) {
-            weight.weight.try_emplace(keyWeightName);
-            weight.weight.try_emplace(valueWeightName);
-            combined = weight.weight.find(kvWeightName);
-            auto keyWeight = weight.weight.find(keyWeightName);
-            auto valueWeight = weight.weight.find(valueWeightName);
-            AssertInFastLLM(
-                combined->second.Count(0) ==
-                    (uint64_t)num_attention_heads *
-                    (qkNopeHeadDim + valueHeadDim) * kvLoraRank,
-                "GLM-5.3 KV-B projection weight has an invalid size.");
-            combined->second.Reshape({
-                num_attention_heads,
-                qkNopeHeadDim + valueHeadDim,
-                kvLoraRank});
-            Split(combined->second, 1, 0, qkNopeHeadDim,
-                  keyWeight->second);
-            Split(combined->second, 1, qkNopeHeadDim,
-                  qkNopeHeadDim + valueHeadDim,
-                  valueWeight->second);
-            weight.weight.erase(combined);
-        }
-        auto keyWeightIt = weight.weight.find(keyWeightName);
-        auto valueWeightIt = weight.weight.find(valueWeightName);
-        AssertInFastLLM(
-            keyWeightIt != weight.weight.end() &&
-            valueWeightIt != weight.weight.end(),
-            "GLM-5.3 compressed MLA split weights are missing.");
-        Data &keyWeight = keyWeightIt->second;
-        Data &valueWeight = valueWeightIt->second;
-        if (keyWeight.dims == std::vector<int>({
-                num_attention_heads, kvLoraRank, qkNopeHeadDim})) {
-            PermuteSelf(keyWeight, {0, 2, 1});
-        }
-        if (valueWeight.dims == std::vector<int>({
-                num_attention_heads, kvLoraRank, valueHeadDim})) {
-            PermuteSelf(valueWeight, {0, 2, 1});
-        }
-        AssertInFastLLM(
-            keyWeight.dims == std::vector<int>({
-                num_attention_heads, qkNopeHeadDim, kvLoraRank}) &&
-            valueWeight.dims == std::vector<int>({
-                num_attention_heads, valueHeadDim, kvLoraRank}),
-            "GLM-5.3 compressed MLA split weights have invalid shapes.");
-
-        PermuteSelf(query, {0, 2, 1, 3});
-        Data queryPe(DataType::BFLOAT16);
-        queryPe.dataDevice = query.dataDevice;
-        queryPe.dataDeviceIds = query.dataDeviceIds;
-        queryPe.Resize({
-            1, sequence, num_attention_heads, mlaPaddedPeHeadDim});
-        queryPe.Allocate(0.0f);
-        PermuteSelf(query, {2, 0, 1, 3});
-        query.Reshape({
-            num_attention_heads, sequence, qkNopeHeadDim});
-
-        Data absorbedQuery;
+        query.Reshape({num_attention_heads, sequence, qkNopeHeadDim});
         bool exactSmallBatchMatmul = false;
 #ifdef USE_CUDA
         exactSmallBatchMatmul = sequence > 1 &&
             FastllmCudaGetLinearExactBatchThreshold() >= sequence;
 #endif
-        auto appendAttentionRow = [](Data &destination,
-                                     const Data &row) {
-            if (destination.dims.empty()) {
-                destination.CopyFrom(row);
-                return;
+#ifdef USE_CUDA
+        std::unique_lock<std::mutex> indexerGuard(indexerCachesMutex, std::defer_lock);
+        if (UsesDsa() && indexer == nullptr) indexerGuard.lock();
+        glm5_next_detail::DsaProjections projections;
+        if (batch > 1 && UsesDsa()) {
+            glm5_next_detail::ProjectDsaKeys(input, weight, prefix + "indexer.", projections);
+            bool needQueries = false;
+            for (const auto *cache : requestCaches) {
+                const auto &kv = (*cache)[layerIndex].second;
+                needQueries |= !kv.dims.empty() && kv.dims[1] + 1 > indexTopK;
             }
-            Data combined;
-            Cat(destination, row, 1, combined);
-            destination.CopyFrom(combined);
-        };
+            if (needQueries) glm5_next_detail::ProjectDsaQueries(
+                input, qNormalized, weight, prefix + "indexer.", projections);
+        }
+#else
+        AssertInFastLLM(!UsesDsa(), "GLM DSA requires a CUDA build.");
+#endif
+        Data absorbedQuery, latentAttention;
+        std::vector<Data> requestIndices(batch);
+        for (int request = 0; request < batch; ++request) {
+            auto &pastKeyValues = *requestCaches[request];
+            const int rows = batch == 1 ? sequence : 1;
+            const int first = batch == 1 ? 0 : request;
+            Data rowKeyPe, rowLatentKv, rowInput, rowNormalized;
+            ViewGlm5NextRows(keyPe, first, rows, rowKeyPe);
+            ViewGlm5NextRows(latentKv, first, rows, rowLatentKv);
+            ViewGlm5NextRows(input, first, rows, rowInput);
+            ViewGlm5NextRows(qNormalized, first, rows, rowNormalized);
+            Data &keyPeCache = pastKeyValues[layerIndex].first;
+            Data &latentKvCache = pastKeyValues[layerIndex].second;
+            InitializeGlm5NextPagedDescriptor(keyPeCache, rowKeyPe);
+            InitializeGlm5NextPagedDescriptor(latentKvCache, rowLatentKv);
+            PagedCacheManager *keyPeManager = AllocatePagedCacheManager(
+                layerIndex * 2,
+                PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_MLP_CACHE,
+                rowKeyPe);
+            PagedCacheManager *latentKvManager = AllocatePagedCacheManager(
+                layerIndex * 2 + 1,
+                PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_MLP_CACHE,
+                rowLatentKv);
+            AssertInFastLLM(
+                keyPeManager != nullptr && latentKvManager != nullptr,
+                "GLM-5.3 failed to allocate compressed MLA cache managers.");
+            AppendPagedCache(*keyPeManager, keyPeCache, rowKeyPe);
+            AppendPagedCache(*latentKvManager, latentKvCache, rowLatentKv);
+            AssertInFastLLM(
+                Glm5NextPagedCacheLength(keyPeCache) == keyPeCache.dims[1] &&
+                Glm5NextPagedCacheLength(latentKvCache) ==
+                    latentKvCache.dims[1] &&
+                keyPeCache.dims[1] == latentKvCache.dims[1] &&
+                keyPeCache.pageLen == latentKvCache.pageLen &&
+                keyPeCache.lastPageLen == latentKvCache.lastPageLen &&
+                keyPeCache.pageIndex == latentKvCache.pageIndex,
+                "GLM-5.3 compressed MLA caches are out of sync.");
+
+            Data &dsaIndices = requestIndices[request];
+#ifdef USE_CUDA
+            if (UsesDsa()) {
+                auto *requestIndexer = indexer;
+                if (requestIndexer == nullptr) {
+                    auto &caches = indexerCaches[&pastKeyValues];
+                    if (caches.empty()) caches.resize(block_cnt);
+                    requestIndexer = &caches[layerIndex];
+                }
+                glm5_next_detail::DsaProjections rowProjections;
+                if (batch > 1) {
+                    ViewGlm5NextRows(projections.keys, request, 1, rowProjections.keys);
+                    ViewGlm5NextRows(projections.gates, request, 1, rowProjections.gates);
+                    if (!projections.query.dims.empty()) {
+                        ViewGlm5NextRows(projections.query, request, 1, rowProjections.query);
+                        ViewGlm5NextRows(projections.headWeights, request, 1, rowProjections.headWeights);
+                    }
+                }
+                glm5_next_detail::BuildDsaIndices(rowInput, rowNormalized, weight,
+                    prefix + "indexer.", latentKvCache.dims[1] - rows, indexTopK,
+                    *requestIndexer, dsaIndices, rows == 1 ? &latentKvCache : nullptr,
+                    batch > 1 ? &rowProjections : nullptr);
+            }
+            if (batch == 1 && dsaIndices.dims.empty() && sequence >= 64 &&
+                FastllmCudaGetLinearExactBatchThreshold() < sequence) {
+                Data prefillOutput;
+                if (glm5_next_detail::TryMhaPrefill(query, latentKvCache, keyWeight,
+                        valueWeight, prefillOutput, 1.0f / std::sqrt((float)qkHeadDim))) {
+                    PermuteSelf(prefillOutput, {1, 0, 2});
+                    prefillOutput.Reshape({1, sequence, num_attention_heads * valueHeadDim});
+                    Linear(prefillOutput, weight[prefix + "o_proj.weight"], Data(), output);
+                    return;
+                }
+            }
+#endif
+        }
         if (exactSmallBatchMatmul) {
             for (int row = 0; row < sequence; row++) {
                 Data rowQuery, rowAbsorbed;
                 Split(query, 1, row, row + 1, rowQuery);
                 MatMul(rowQuery, keyWeight, rowAbsorbed);
-                appendAttentionRow(absorbedQuery, rowAbsorbed);
+                AppendGlm5NextRows(absorbedQuery, rowAbsorbed, sequence);
             }
         } else {
             MatMul(query, keyWeight, absorbedQuery);
         }
         query.FreeSpace();
         ToDataType(absorbedQuery, DataType::BFLOAT16);
-        Data latentAttention;
-        MergeMLAPaged(
-            absorbedQuery, queryPe, keyPeCache, latentKvCache,
-            latentAttention,
-            1.0f / std::sqrt((float)qkHeadDim));
+        bool batchedAttention = false;
+#ifdef USE_CUDA
+        const bool hasSparse = std::any_of(requestIndices.begin(), requestIndices.end(),
+            [](const Data &indices) { return !indices.dims.empty(); });
+        if (batch > 1 && (!hasSparse || dsaBackend == DsaBackend::Auto)) {
+            std::vector<const Data*> peCaches, latentCaches, indices;
+            std::vector<int> lengths;
+            for (int request = 0; request < batch; ++request) {
+                const auto &cache = (*requestCaches[request])[layerIndex];
+                peCaches.push_back(&cache.first);
+                latentCaches.push_back(&cache.second);
+                const bool sparse = !requestIndices[request].dims.empty();
+                indices.push_back(sparse ? &requestIndices[request] : nullptr);
+                const int tokens = cache.second.dims[1];
+                lengths.push_back(sparse ? std::min(tokens / 4, 512) * 4 + tokens % 4 : tokens);
+            }
+            Data queryPe(DataType::BFLOAT16);
+            queryPe.Resize({1, batch, num_attention_heads, mlaPaddedPeHeadDim});
+            queryPe.ToDevice(absorbedQuery.dataDevice, absorbedQuery.dataDeviceIds, false);
+            queryPe.Allocate(0.0f);
+            latentAttention.dataType = absorbedQuery.dataType;
+            latentAttention.Resize(absorbedQuery.dims);
+            latentAttention.ToDevice(absorbedQuery.dataDevice, absorbedQuery.dataDeviceIds, false);
+            latentAttention.Allocate();
+            batchedAttention = FastllmCudaMLAPagedBatch(absorbedQuery, queryPe, peCaches, latentCaches,
+                lengths, indices, latentAttention, 1.0f / std::sqrt((float)qkHeadDim));
+            if (!batchedAttention) {
+                latentAttention.FreeSpace();
+                latentAttention.Resize({});
+            }
+        }
+#endif
+        for (int request = 0; !batchedAttention && request < batch; ++request) {
+            const int rows = batch == 1 ? sequence : 1;
+            auto &keyPeCache = (*requestCaches[request])[layerIndex].first;
+            auto &latentKvCache = (*requestCaches[request])[layerIndex].second;
+            auto &dsaIndices = requestIndices[request];
+            Data rowQuery, rowAttention;
+            Data *attentionQuery = &absorbedQuery;
+            Data *attentionResult = &latentAttention;
+            if (batch > 1) {
+                // HND rows are strided across heads, so gather only the small
+                // query tensor; the much larger KV pages remain in place.
+                Split(absorbedQuery, 1, request, request + 1, rowQuery);
+                attentionQuery = &rowQuery;
+                attentionResult = &rowAttention;
+            }
+#ifdef USE_CUDA
+            if (!dsaIndices.dims.empty()) {
+                glm5_next_detail::SparseLatentAttention(*attentionQuery, latentKvCache,
+                    dsaIndices, 1.0f / std::sqrt((float)qkHeadDim), *attentionResult,
+                    dsaBackend == DsaBackend::Auto, rows == 1 ? &keyPeCache : nullptr);
+            } else
+#endif
+            {
+                Data queryPe(DataType::BFLOAT16);
+                queryPe.dataDevice = attentionQuery->dataDevice;
+                queryPe.dataDeviceIds = attentionQuery->dataDeviceIds;
+                queryPe.Resize({1, rows, num_attention_heads, mlaPaddedPeHeadDim});
+                queryPe.Allocate(0.0f);
+                MergeMLAPaged(*attentionQuery, queryPe, keyPeCache, latentKvCache,
+                    *attentionResult, 1.0f / std::sqrt((float)qkHeadDim));
+            }
+            if (batch > 1) AppendGlm5NextRows(latentAttention, rowAttention, batch);
+        }
+#ifdef USE_CUDA
+        if (indexerGuard.owns_lock()) indexerGuard.unlock();
+#endif
         absorbedQuery.FreeSpace();
-        queryPe.FreeSpace();
+        keyPe.FreeSpace();
+        latentKv.FreeSpace();
+        qResidual.FreeSpace();
+        qNormalized.FreeSpace();
 
         Data attentionHeads;
         if (exactSmallBatchMatmul) {
@@ -1843,7 +2153,7 @@ namespace fastllm {
                 Split(latentAttention, 1, row, row + 1,
                       rowAttention);
                 MatMulTransB(rowAttention, valueWeight, rowHeads);
-                appendAttentionRow(attentionHeads, rowHeads);
+                AppendGlm5NextRows(attentionHeads, rowHeads, sequence);
             }
         } else {
             MatMulTransB(
@@ -1911,22 +2221,8 @@ namespace fastllm {
 
         Data &keyCache = pastKeyValues[layerIndex].first;
         Data &valueCache = pastKeyValues[layerIndex].second;
-        auto initializePagedDescriptor = [](Data &cache,
-                                             const Data &current) {
-            if (cache.dims.empty() && cache.pageIndex.empty() &&
-                cache.pagedKVCacheData == nullptr) {
-                cache.dataType = current.dataType;
-                cache.UpdateUnitSize();
-                cache.dataDevice = current.dataDevice;
-                cache.dataDeviceIds = current.dataDeviceIds;
-                cache.SetKVCache();
-            }
-            AssertInFastLLM(
-                cache.dataType == current.dataType,
-                "GLM-5.3 DSA paged-cache descriptor dtype mismatch.");
-        };
-        initializePagedDescriptor(keyCache, key);
-        initializePagedDescriptor(valueCache, value);
+        InitializeGlm5NextPagedDescriptor(keyCache, key);
+        InitializeGlm5NextPagedDescriptor(valueCache, value);
         PagedCacheManager *keyManager = AllocatePagedCacheManager(
             layerIndex * 2,
             PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE,
@@ -2017,9 +2313,33 @@ namespace fastllm {
             routed_scaling_factor,
             &weight[mlp + "gate.e_score_correction_bias"]);
 
+        auto runShared = [&] {
+            if (GetCudaSharedExpert()) {
+                ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
+            } else {
+                ApplyMoeDeviceMapForLayer(deviceLayer);
+            }
+            RunClampedMlp(input,
+                weight[mlp + "shared_experts.gateup_proj.weight"],
+                weight[mlp + "shared_experts.down_proj.weight"], output);
+        };
+        Data routedOutput;
 #if defined(USE_CUDA) && defined(USE_NUMAS)
         const std::string routedDevice =
             SelectMoeDeviceForLayer(deviceLayer);
+#ifndef USE_ROCM
+        if (sequence == 1 && input.dataType == DataType::BFLOAT16 &&
+            moeAtype == DataType::BFLOAT16 &&
+            (routedDevice == "numa" || routedDevice.rfind("numa:", 0) == 0) &&
+            FastllmCudaMergeMOEHybrid(input, expertIndex, expertScore, routedOutput,
+                weights.data(), (int)weights.size(), deviceLayer, runShared)) {
+            ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
+            AddTo(output, routedOutput);
+            input.Reshape(outputDims);
+            output.Reshape(outputDims);
+            return;
+        }
+#endif
         const bool prefetchNumasSmallBatch =
             sequence >= 1 &&
             sequence <= kNumasMoePrefetchMaxRows &&
@@ -2034,19 +2354,10 @@ namespace fastllm {
         }
 #endif
 
-        if (GetCudaSharedExpert()) {
-            ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
-        } else {
-            ApplyMoeDeviceMapForLayer(deviceLayer);
-        }
-        RunClampedMlp(
-            input,
-            weight[mlp + "shared_experts.gateup_proj.weight"],
-            weight[mlp + "shared_experts.down_proj.weight"],
-            output);
+        runShared();
 
         Data w1, w2, w3, tempInput, tempOutput;
-        Data moeInputTemp, moeOutputTemp, routedOutput;
+        Data moeInputTemp, moeOutputTemp;
         ApplyMoeDeviceMapForLayer(deviceLayer);
         MergeMOEBlock(
             &input, &expertIndex, &expertScore,
@@ -2085,6 +2396,14 @@ namespace fastllm {
         Linear(*lastHidden, weight["lm_head.weight"],
                Data(), outputLogits);
         ToDataType(outputLogits, DataType::FLOAT32);
+        return SampleLogits(outputLogits, generationConfig, lastTokens, logits);
+    }
+
+    int Glm5NextModel::SampleLogits(
+            Data &outputLogits,
+            const GenerationConfig &generationConfig,
+            const LastTokensManager &lastTokens,
+            std::vector<float> *logits) {
         if (generationConfig.output_logits && logits != nullptr) {
             outputLogits.ToDevice(DataDevice::CPU);
             const int vocabulary = outputLogits.dims.back();
@@ -2924,6 +3243,190 @@ namespace fastllm {
             generationConfig, lastTokens, logits, true);
     }
 
+    std::vector<int> Glm5NextModel::ForwardBatch(
+            int batch, const Data &inputIds,
+            const std::vector<Data*> &attentionMasks,
+            const std::vector<Data*> &positionIds,
+            const std::vector<int> &seqLens,
+            std::vector<std::pair<Data*, Data*>> &pastKeyValues,
+            const std::vector<GenerationConfig> &generationConfigs,
+            const LastTokensManager &lastTokens,
+            std::vector<std::vector<float>*> *logits) {
+        AssertInFastLLM(
+            batch > 0 && (int)seqLens.size() == batch &&
+            (int)attentionMasks.size() == batch &&
+            (int)positionIds.size() == batch &&
+            (int)generationConfigs.size() == batch &&
+            (int)pastKeyValues.size() == batch * block_cnt &&
+            (logits == nullptr || (int)logits->size() == batch),
+            "GLM-5.3 ForwardBatch received inconsistent arguments.");
+        int total = 0;
+        bool decodeBatch = batch > 1 && !(mtpEnabled && mtpWeightsReady);
+        for (int length : seqLens) {
+            AssertInFastLLM(length > 0, "GLM-5.3 batch contains an empty request.");
+            total += length;
+            decodeBatch = decodeBatch && length == 1;
+        }
+        AssertInFastLLM(
+            inputIds.dims == std::vector<int>({1, total}),
+            "GLM-5.3 ForwardBatch input does not match seqLens.");
+
+        // Keep the original cache vector identity: DSA indexer and MTP state
+        // are keyed by it. Copying individual KV tensors loses that state.
+        std::vector<std::vector<std::pair<Data, Data>>*> requestCaches(batch, nullptr);
+        {
+            std::lock_guard<std::mutex> guard(responseContextsMutex);
+            for (int row = 0; row < batch; ++row) {
+                for (const auto &entry : responseContexts) {
+                    auto &cache = entry.second->pastKeyValues;
+                    if ((int)cache.size() >= block_cnt &&
+                        &cache[0].first == pastKeyValues[row * block_cnt].first) {
+                        requestCaches[row] = &cache;
+                        break;
+                    }
+                }
+                AssertInFastLLM(requestCaches[row] != nullptr,
+                    "GLM-5.3 ForwardBatch requires request-owned KV caches.");
+                for (int layer = 0; layer < block_cnt; ++layer) {
+                    const auto &cache = (*requestCaches[row])[layer];
+                    const auto &pointers = pastKeyValues[row * block_cnt + layer];
+                    AssertInFastLLM(pointers.first == &cache.first &&
+                        pointers.second == &cache.second,
+                        "GLM-5.3 batch KV caches belong to different requests.");
+                }
+            }
+        }
+
+        Data hiddenStates, batchLogits;
+        if (decodeBatch) {
+            ForwardEmbedding(inputIds, hiddenStates);
+            ForwardLayers(hiddenStates, 0, block_cnt, requestCaches);
+            Data finalHidden;
+            ForwardOutput(hiddenStates, generationConfigs[0], lastTokens,
+                          nullptr, false, &finalHidden);
+            Linear(finalHidden, weight["lm_head.weight"], Data(), batchLogits);
+            ToDataType(batchLogits, DataType::FLOAT32);
+        }
+        std::vector<int> result;
+        result.reserve(batch);
+        int offset = 0;
+        for (int row = 0; row < batch; ++row) {
+            LastTokensManager tokens;
+            if (row < (int)lastTokens.units.size()) {
+                tokens.units.push_back(lastTokens.units[row]);
+            }
+            auto *rowLogits = logits == nullptr ? nullptr : (*logits)[row];
+            if (decodeBatch) {
+                // Sampling may move or modify logits, so give it an owned
+                // row while sharing the expensive vocabulary projection.
+                Data scores;
+                Split(batchLogits, 1, row, row + 1, scores);
+                result.push_back(SampleLogits(scores, generationConfigs[row],
+                                             tokens, rowLogits));
+            } else {
+                // Preserve prompt/history checkpointing and per-request MTP.
+                Data input;
+                Split(inputIds, 1, offset, offset + seqLens[row], input);
+                result.push_back(Forward(input,
+                    attentionMasks[row] == nullptr ? Data() : *attentionMasks[row],
+                    positionIds[row] == nullptr ? Data() : *positionIds[row],
+                    *requestCaches[row], generationConfigs[row], tokens, rowLogits));
+            }
+            offset += seqLens[row];
+        }
+        return result;
+    }
+
+    bool Glm5NextModel::TryForwardChunkedPrefill(
+            const Data &inputIds, const Data &attentionMask,
+            const Data &positionIds,
+            std::vector<std::pair<Data, Data>> &pastKeyValues,
+            const GenerationConfig &generationConfig,
+            const LastTokensManager &lastTokens,
+            std::vector<float> *logits, int &outputToken) {
+        (void)positionIds; // This model derives causal positions from its caches.
+#ifdef USE_CUDA
+        const int chunkSize = GetChunkedPrefillSize();
+        // Skipping discarded intermediate samples must not change the random
+        // generator's consumption for sampling-based generation.
+        if (!generationConfig.IsSimpleGreedy() ||
+            mtpEnabled || saveHistoryChat || !useCompressedMla ||
+            GetKVCacheInCPU() || GetHistoryCacheInCPU() ||
+            GetLowMemMode() || MoeCudaCacheRequested() ||
+            GetFastllmEnv().printProfile || FastllmCudaGraphIsCapturingFast() ||
+            inputIds.dataDevice != DataDevice::CPU ||
+            inputIds.dataType != DataType::FLOAT32 || inputIds.cpuData == nullptr ||
+            inputIds.dims.size() != 2 || inputIds.dims[0] != 1 ||
+            chunkSize <= 0 || inputIds.dims[1] <= chunkSize ||
+            !attentionMask.dims.empty()) {
+            return false;
+        }
+        // Prefix/history restoration and continuation prefill retain their
+        // existing path. No partially populated recurrent state is admitted.
+        for (const auto &cache : pastKeyValues) {
+            if (!cache.first.dims.empty() || !cache.second.dims.empty() ||
+                !cache.first.pageIndex.empty() || !cache.second.pageIndex.empty()) {
+                return false;
+            }
+        }
+        std::vector<CudaPrefillStage> stages;
+        if (!BuildCudaPrefillStages(deviceMap, block_cnt, stages)) return false;
+        for (int layer = 0; layer < block_cnt; ++layer) {
+            if (!denseMlpLayers[layer] && SelectMoeDeviceForLayer(layer) !=
+                    SelectDeviceFromMap(deviceMap, layer + 1, block_cnt)) {
+                return false;
+            }
+        }
+
+        // All eligibility checks precede mutation. After work starts, errors
+        // propagate after draining the workers; never retry partially appended
+        // KV/KDA state through the serial fallback.
+        for (int layer = 0; layer < block_cnt; ++layer) {
+            if (!kdaLayers[layer]) {
+                ApplyDeviceMap(deviceMap, layer + 1, block_cnt);
+                PrepareMlaWeights(layer);
+            }
+        }
+        if ((int)pastKeyValues.size() < block_cnt) pastKeyValues.resize(block_cnt);
+        // Keep the registry stable while workers access distinct layer entries.
+        // This also prevents request removal from freeing an in-flight indexer.
+        std::lock_guard<std::mutex> indexerGuard(indexerCachesMutex);
+        auto &indexer = indexerCaches[&pastKeyValues];
+        if (indexer.empty()) indexer.resize(block_cnt);
+        if (!prefillPipeline) prefillPipeline.reset(new CudaChunkedPrefillPipeline());
+        std::vector<int> devices;
+        for (const auto &stage : stages) devices.push_back(stage.device);
+        const int sequence = inputIds.dims[1];
+        const int chunks = 1 + (sequence - 1) / chunkSize;
+        const float *tokens = reinterpret_cast<const float *>(inputIds.cpuData);
+        if (verbose) {
+            printf("[Prompt] Pipelined prefill: %zu CUDA stages, %d chunks (%d tokens/chunk).\n",
+                   stages.size(), chunks, chunkSize);
+            fflush(stdout);
+        }
+        prefillPipeline->Run(devices, chunks, DataType::BFLOAT16,
+            {1, chunkSize, hcMult, embed_dim},
+            [&](int rank, int chunk, Data &hiddenStates) {
+                if (rank == 0) {
+                    const int start = chunk * chunkSize;
+                    const int length = std::min(chunkSize, sequence - start);
+                    Data chunkInput(DataType::FLOAT32, {1, length},
+                        std::vector<float>(tokens + start, tokens + start + length));
+                    ForwardEmbedding(chunkInput, hiddenStates);
+                }
+                ForwardLayers(hiddenStates, stages[rank].firstLayer,
+                    stages[rank].endLayer, {&pastKeyValues}, nullptr, &indexer);
+                if (rank + 1 == (int)stages.size() && chunk + 1 == chunks) {
+                    outputToken = ForwardOutput(hiddenStates, generationConfig,
+                                                lastTokens, logits, true);
+                }
+            });
+        return true;
+#else
+        return false;
+#endif
+    }
+
     int Glm5NextModel::ForwardImpl(
             const Data &inputIds,
             const Data &attentionMask,
@@ -2944,69 +3447,102 @@ namespace fastllm {
         if ((int)pastKeyValues.size() < block_cnt) {
             pastKeyValues.resize(block_cnt);
         }
-        const int sequence = inputIds.dims[1];
-
         if (kdaReplay != nullptr) {
             kdaReplay->clear();
             kdaReplay->resize(block_cnt);
         }
+        Data hiddenStates;
+        ForwardEmbedding(inputIds, hiddenStates);
+        ForwardLayers(hiddenStates, 0, block_cnt, {&pastKeyValues}, kdaReplay);
+        return ForwardOutput(hiddenStates, generationConfig, lastTokens,
+                             logits, sampleOutput, targetHiddenStates);
+    }
+
+    void Glm5NextModel::ForwardEmbedding(
+            const Data &inputIds, Data &hiddenStates) {
+        const int sequence = inputIds.dims[1];
         ApplyDeviceMap(deviceMap, 0, block_cnt);
-        Data embedding, hiddenStates, hiddenStatesTemp;
+        Data embedding;
         Embedding(
             inputIds, weight[languagePrefix + "embed_tokens.weight"],
             embedding);
         ToDataType(embedding, DataType::BFLOAT16);
         embedding.Reshape({1, sequence, 1, embed_dim});
         Repeat(embedding, 2, hcMult, hiddenStates);
+    }
 
+    void Glm5NextModel::ForwardLayers(
+            Data &hiddenStates, int firstLayer, int endLayer,
+            const std::vector<std::vector<std::pair<Data, Data>>*> &requestCaches,
+            std::vector<KdaReplayCapture> *kdaReplay,
+            std::vector<Glm5NextIndexerCache> *indexer) {
+        const int sequence = hiddenStates.dims[1];
+        const int batch = (int)requestCaches.size();
+        AssertInFastLLM(batch == 1 || (batch == sequence &&
+            kdaReplay == nullptr && indexer == nullptr),
+            "GLM-5.3 batched layers require one decode token per request.");
+        Data hiddenStatesTemp;
         Data *current = &hiddenStates;
         Data *next = &hiddenStatesTemp;
-        for (int layer = 0; layer < block_cnt; layer++) {
+#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
+        // A layer-partitioned model owns one cache on each GPU. Advance each
+        // cache once per ordinary decode token and close it on every exit.
+        struct DecodeCaches {
+            std::map<int, void *> states;
+            ~DecodeCaches() {
+                for (const auto &state : states) FastllmCudaEndMoeDecode(state.second);
+            }
+        } decodeCaches;
+        const bool frequencyDecode = sequence == 1 && !(mtpEnabled && mtpWeightsReady) &&
+                                     kdaReplay == nullptr;
+#endif
+        for (int layer = firstLayer; layer < endLayer; layer++) {
             ApplyDeviceMap(deviceMap, layer + 1, block_cnt);
             const std::string prefix = languagePrefix + "layers." +
                 std::to_string(layer) + ".";
 
-            Data attentionInput, attentionPost, attentionComb;
-            DeepSeekV4HcPre(
+            Data normalizedAttention, attentionPost, attentionComb;
+            Glm5NextHcPreNorm(
                 *current, weight[prefix + "hc_attn_fn"],
                 weight[prefix + "hc_attn_scale"],
-                weight[prefix + "hc_attn_base"], hcMult,
+                weight[prefix + "hc_attn_base"],
+                weight[prefix + "input_layernorm.weight"], hcMult,
                 hcSinkhornIters, hcEps, rms_norm_eps,
-                attentionInput, attentionPost, attentionComb);
-            Data normalizedAttention;
-            KimiK3RMSNorm(
-                attentionInput,
-                weight[prefix + "input_layernorm.weight"],
-                rms_norm_eps, normalizedAttention);
+                normalizedAttention, attentionPost, attentionComb);
             Data attentionOutput;
             if (kdaLayers[layer]) {
-                RunKdaAttention(
-                    layer, normalizedAttention, sequence,
-                    pastKeyValues, attentionOutput,
-                    kdaReplay == nullptr ? nullptr :
-                        &(*kdaReplay)[layer]);
+                RunKdaAttention(layer, normalizedAttention, sequence, requestCaches,
+                    attentionOutput, kdaReplay == nullptr ? nullptr : &(*kdaReplay)[layer]);
+            } else if (batch > 1 && useCompressedMla) {
+                RunCompressedMlaAttention(layer, normalizedAttention, sequence,
+                                          requestCaches, attentionOutput);
+            } else if (batch > 1) {
+                // The optional expanded-cache backend retains its existing
+                // request-local attention implementation.
+                for (int row = 0; row < batch; ++row) {
+                    Data input, output;
+                    ViewGlm5NextRows(normalizedAttention, row, 1, input);
+                    RunSparseAttention(layer, input, 1, *requestCaches[row], output);
+                    AppendGlm5NextRows(attentionOutput, output, batch);
+                }
             } else {
-                RunSparseAttention(
-                    layer, normalizedAttention, sequence,
-                    pastKeyValues, attentionOutput);
+                RunSparseAttention(layer, normalizedAttention, sequence,
+                    *requestCaches[0], attentionOutput,
+                    indexer == nullptr ? nullptr : &(*indexer)[layer]);
             }
             DeepSeekV4HcPost(
                 attentionOutput, *current,
                 attentionPost, attentionComb, *next);
             std::swap(current, next);
 
-            Data ffnInput, ffnPost, ffnComb;
-            DeepSeekV4HcPre(
+            Data normalizedFfn, ffnPost, ffnComb;
+            Glm5NextHcPreNorm(
                 *current, weight[prefix + "hc_ffn_fn"],
                 weight[prefix + "hc_ffn_scale"],
-                weight[prefix + "hc_ffn_base"], hcMult,
+                weight[prefix + "hc_ffn_base"],
+                weight[prefix + "post_attention_layernorm.weight"], hcMult,
                 hcSinkhornIters, hcEps, rms_norm_eps,
-                ffnInput, ffnPost, ffnComb);
-            Data normalizedFfn;
-            KimiK3RMSNorm(
-                ffnInput,
-                weight[prefix + "post_attention_layernorm.weight"],
-                rms_norm_eps, normalizedFfn);
+                normalizedFfn, ffnPost, ffnComb);
             Data ffnOutput;
             if (denseMlpLayers[layer]) {
                 RunClampedMlp(
@@ -3015,20 +3551,44 @@ namespace fastllm {
                     weight[prefix + "mlp.down_proj.weight"],
                     ffnOutput);
             } else {
+#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
+                auto &experts = expertWeights[layer];
+                if (frequencyDecode && normalizedFfn.dataDevice == DataDevice::CUDA &&
+                    !normalizedFfn.dataDeviceIds.empty() && experts.size() >= 4 && experts[2] &&
+                    experts[2]->dataType == DataType::DATA_GGUF_FORMAT) {
+                    const int device = normalizedFfn.dataDeviceIds[0];
+                    if (decodeCaches.states.count(device) == 0) {
+                        FastllmCudaSetDevice(device);
+                        if (void *state = FastllmCudaBeginMoeDecode(
+                                experts.data(), experts.size(), num_experts_per_tok)) {
+                            decodeCaches.states.emplace(device, state);
+                        }
+                    }
+                }
+#endif
                 RunMoe(layer, normalizedFfn, sequence, ffnOutput);
             }
             DeepSeekV4HcPost(
                 ffnOutput, *current, ffnPost, ffnComb, *next);
             std::swap(current, next);
         }
+        // Each layer swaps twice, so the final residual remains in the
+        // caller-owned buffer. No tensor ownership crosses a worker boundary.
+    }
 
+    int Glm5NextModel::ForwardOutput(
+            Data &hiddenStates,
+            const GenerationConfig &generationConfig,
+            const LastTokensManager &lastTokens,
+            std::vector<float> *logits, bool sampleOutput,
+            Data *targetHiddenStates) {
         if (!sampleOutput && targetHiddenStates == nullptr) {
             return 0;
         }
 
         ApplyDeviceMap(deviceMap, block_cnt, block_cnt);
         Data collapsed, finalHidden;
-        Glm5NextHcMean(*current, collapsed);
+        Glm5NextHcMean(hiddenStates, collapsed);
         KimiK3RMSNorm(
             collapsed, weight[languagePrefix + "norm.weight"],
             rms_norm_eps, finalHidden);

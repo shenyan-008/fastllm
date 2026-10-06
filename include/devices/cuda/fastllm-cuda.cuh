@@ -2,6 +2,7 @@
 #define FASTLLM_CUDA_CUH
 
 #include "fastllm.h"
+#include <unordered_set>
 
 // Device-resident request/chunk offsets shared by the ragged GDN frontend,
 // recurrent kernels, and output layout conversion.  The backing storage is
@@ -473,7 +474,15 @@ bool FastllmCudaMLA(const fastllm::Data &qNope, const fastllm::Data &qPe, const 
                     fastllm::Data &score, fastllm::Data &output, float softmaxScale);
 
 bool FastllmCudaMLAPaged(const fastllm::Data &qNope, const fastllm::Data &qPe, const fastllm::Data &kvCachePaged, const fastllm::Data &peCachePaged,
-                         fastllm::Data &output, float softmaxScale, int kvLen = -1);
+                         fastllm::Data &output, float softmaxScale, int kvLen = -1,
+                         const fastllm::Data *physicalTokenIndices = nullptr);
+// HND queries/output, one query per request; descriptors share the same KV pools.
+bool FastllmCudaMLAPagedBatch(const fastllm::Data &qNope, const fastllm::Data &qPe,
+        const std::vector<const fastllm::Data*> &peCaches,
+        const std::vector<const fastllm::Data*> &latentCaches,
+        const std::vector<int> &kvLengths,
+        const std::vector<const fastllm::Data*> &physicalTokenIndices,
+        fastllm::Data &output, float softmaxScale);
 
 bool FastllmCudaEmbedding(const fastllm::Data &input, const fastllm::Data &weight, fastllm::Data &output);
 bool FastllmCudaEmbeddingDirect(const fastllm::Data &input, const fastllm::Data &weight, fastllm::Data &output);
@@ -584,6 +593,17 @@ bool FastllmCudaKimiK3UpdatePackedConvCache(
         const fastllm::Data &q, const fastllm::Data &k,
         const fastllm::Data &v, fastllm::Data &cache,
         int history, int tokens);
+// One token per request, with independently owned convolution/recurrent caches.
+bool FastllmCudaKimiK3KdaBatchDecode(
+        const fastllm::Data &q, const fastllm::Data &k, const fastllm::Data &v,
+        const fastllm::Data &rawGate, const fastllm::Data &rawBeta,
+        const fastllm::Data &qWeight, const fastllm::Data &kWeight,
+        const fastllm::Data &vWeight, const fastllm::Data &aLog,
+        const fastllm::Data &dtBias,
+        const std::vector<fastllm::Data*> &convCaches,
+        const std::vector<fastllm::Data*> &states,
+        int heads, int dimension, int kernelSize, float lowerBound,
+        fastllm::Data &output);
 bool FastllmCudaKimiK3L2Norm(const fastllm::Data &input,
                              fastllm::Data &output, float eps);
 bool FastllmCudaKimiK3RecurrentKDA(
@@ -671,6 +691,10 @@ bool FastllmCudaQwen4HyperCombineRMSNorm(
 // Merges rank-major TopK(..., 1) pairs using Qwen4's existing tie order.
 bool FastllmCudaQwen4MergeTpGreedy(const float *candidates, int *output,
                                  float *floatOutput, int vocabulary, int ranks);
+// Single-row FP32 MTP confidence; maxLogit comes from the existing greedy
+// selection. Output is one device float, without materializing a softmax row.
+bool FastllmCudaQwen4TopProbability(const float *logits, float *output,
+                                   int vocabulary, float maxLogit);
 bool FastllmCudaQwen4QSASelect(const fastllm::Data &query,
                                const fastllm::Data &compressedKeys,
                                fastllm::Data &indices, int keyLength,
@@ -778,6 +802,16 @@ bool FastllmCudaQwen4GatedDeltaRuleDecode(
     fastllm::Data &state, fastllm::Data &output,
     int keyHeads, int valueHeads, int keyDim, int valueDim,
     float recurrentEps, fastllm::Data *stateOutput = nullptr);
+// Single-token FP16 decode with the exact output norm/gate in the same kernel.
+// tiledOutput writes the local GGUF [value-within-group, key-head] layout.
+// Unsupported inputs return false before modifying recurrent state.
+bool FastllmCudaQwen4GatedDeltaRuleDecodeOutput(
+        const fastllm::Data &qkv, const fastllm::Data &alpha,
+        const fastllm::Data &beta, const fastllm::Data &aLog,
+        const fastllm::Data &dtBias, const fastllm::Data &normWeight,
+        const fastllm::Data &gate, fastllm::Data &state,
+        fastllm::Data &output, int keyHeads, int valueHeads,
+        float recurrentEps, float normEps, bool tiledOutput);
 // Exact verifier tail for Qwen4 GDN: FP32->FP16 (round-to-zero), RMSNorm,
 // FP16 sigmoid and FP16 multiply retain the same boundaries as the four
 // standard operations while sharing one launch. Unsupported layouts return
@@ -1081,6 +1115,17 @@ bool FastllmCudaDeepSeekV4BuildIndexerTopKGraph(
                                                       int betaSlow,
                                                       fastllm::Data &indices,
                                                       fastllm::Data &lengths);
+
+// Host adapters for existing kernels, shared by GLM's KPool indexer.
+bool FastllmCudaLayerNormWithEpsilon(const fastllm::Data &input,
+    const fastllm::Data &gamma, const fastllm::Data &beta,
+    fastllm::Data &output, float epsilon);
+bool FastllmCudaQwen4ExpandSelectedBlocks(const fastllm::Data &selected,
+        int keyLength, int queryStart, int compressRatio, fastllm::Data &indices,
+        const fastllm::Data *pageTable = nullptr, int pageLen = 0);
+bool FastllmCudaQwen4SelectBlocks(const fastllm::Data &scores,
+        int selectedK, int queryStart, int compressRatio, fastllm::Data &selected);
+
 // Dots3-Note DSA indexer. Q RoPE/NoPE halves are FP32 after leading-RoPE,
 // K is BF16 after LayerNorm + leading-RoPE, and weights are the 64 projected
 // coefficients. Quantized Q/K tensors use INT8 storage for raw E4M3 bytes;
@@ -1697,9 +1742,17 @@ bool FastllmCudaMergeMOENVFP4E4M3MarlinIndexed(
         fastllm::Data **weights, int weightsBatch,
         const int32_t *indices, const float *scores,
         int batch, int topk);
+bool FastllmCudaMergeMOENVFP4E4M3MarlinIndexedClamped(
+        const fastllm::Data &input, fastllm::Data &gateOutput,
+        fastllm::Data &activation, fastllm::Data &output,
+        fastllm::Data **weights, int weightsBatch,
+        const int32_t *indices, const float *scores,
+        int batch, int topk, float swigluLimit);
+bool FastllmCudaSwigluClamped(
+        const fastllm::Data &input, float limit, fastllm::Data &output);
 #ifndef USE_ROCM
 // Model-facing interface for the opt-in GPU expert cache. Preparation validates
-// compact NVFP4 or FP8 SwiGLU weights behind this format-independent interface.
+// compact GGUF, NVFP4 or FP8 SwiGLU weights behind this format-independent interface.
 struct FastllmCudaMoeCacheLayer {
     fastllm::Data *const *weights = nullptr;
     int weightsBatch = 0;
@@ -1707,6 +1760,9 @@ struct FastllmCudaMoeCacheLayer {
     // quantization and requires BF16 rounding at both projections.
     bool deepSeekV41 = false;
     float swigluLimit = 0.0f;
+    // GLM: BF16 projections, scores before block-128 FP8 down activation,
+    // without V4.1's block-32 quantization of the incoming activation.
+    bool glm5 = false;
 };
 // One anchor plus up to eight speculative tokens. Larger prefill batches
 // keep using the configured MoE backend.
@@ -1724,6 +1780,114 @@ bool FastllmCudaPrepareMoeCache(
         const std::function<void()> &registerNumaWeights = {});
 bool FastllmCudaCanRunMoeCache(
         fastllm::Data **weights, int weightsBatch);
+
+// Read-only snapshot of existing canonical GGUF cache records on this GPU.
+// No admission/eviction or allocation is performed. The caller must finish
+// using these pointers before the next decode/cache mutation or cache release.
+struct FastllmCudaMoeGGUFResidents {
+    std::vector<const void *> weights; // gate/down pairs, zero-based expert IDs
+    int gateType = -1, downType = -1, hidden = 0, inter = 0;
+};
+bool FastllmCudaGetMoeGGUFResidents(fastllm::Data **weights, int experts,
+                                  FastllmCudaMoeGGUFResidents &view);
+
+// Reservations exclude all currently active resident experts. Upload directly
+// into these canonical gate/down destinations, then publish on the same stream
+// after both projections are ready. The model serializes calls on each device.
+struct FastllmCudaMoeGGUFPrefillPlan {
+    std::vector<void *> weights;
+    std::vector<int> keys, slots;
+    void *cache = nullptr;
+};
+void FastllmCudaPlanMoeGGUFPrefill(fastllm::Data **weights, int experts,
+    const int32_t *indices, const float *scores, int rows, int topk,
+    const std::unordered_set<int> &selected, FastllmCudaMoeGGUFPrefillPlan &plan);
+void FastllmCudaPublishMoeGGUFPrefill(const FastllmCudaMoeGGUFPrefillPlan &plan);
+
+struct FastllmCudaMoeGGUFCacheView {
+    const uint8_t *records;
+    const int32_t *routeSlots;
+    size_t recordStride, downOffset;
+    int gateType, downType, hidden, inter;
+    void *workspace = nullptr;
+    size_t workspaceBytes = 0;
+    const uint64_t *slotOffsets = nullptr;
+    // Reuse the Q8_1 input prefix produced by an earlier call on this stream.
+    // Only valid for the same input/shape and workspace within one MoE call.
+    // Gate/down scratch may change; the input prefix must remain untouched.
+    bool q8InputPrepared = false;
+    // Optional compact list of active routes into the original [rows, topk]
+    // batch. Input rows and perExpert destinations use this mapping; slots
+    // and activation scratch use compact order. Entries must be distinct.
+    const int32_t *routeMap = nullptr;
+    int routeCount = 0;
+    // Temporary DMA records can retain NUMA's cross-interleaved gate/up and
+    // R4 packing. -1 means canonical GGUF; cache admission stays canonical.
+    int numaGateType = -1, numaDownType = -1;
+};
+bool FastllmCudaMoeGGUFCacheSupported(int type, int columns);
+bool FastllmCudaMoeGGUFCacheNumaSupported(int gateType, int downType,
+    int hidden, int inter, int rows);
+bool FastllmCudaMoeGlm5GGUFCacheSupported(int gateType, int downType, int hidden, int inter);
+// Ordinary IQ2 gate/up + IQ3/IQ4 down records. Match GLM GGUF's Q8_K
+// activations, asymmetric clamp, score placement and BF16 boundaries.
+bool FastllmCudaMoeGlm5GGUFCacheCompute(
+        const fastllm::Data &input, fastllm::Data &activation,
+        const FastllmCudaMoeGGUFCacheView &view,
+        const float *scores, int topk, float swigluLimit, float *perExpert);
+// V4.1 cache records borrow NUMA's cross-interleaved Q2_K/Q4_K R4 blocks.
+// Input already has the model's block-32 FP8 boundary. Scores precede
+// down-input quantization, and per-expert outputs are rounded to BF16.
+bool FastllmCudaMoeV41GGUFCacheCompute(
+        const fastllm::Data &input, fastllm::Data &activation,
+        const FastllmCudaMoeGGUFCacheView &view,
+        const float *scores, int topk, float swigluLimit, float *perExpert);
+// Q8_1 input/mid activations and per-expert down results, reused on one stream.
+size_t FastllmCudaMoeGGUFCacheWorkspaceBytes(int hidden, int inter);
+size_t FastllmCudaMoeGGUFCacheBatchWorkspaceBytes(int hidden, int inter, int rows, int topk);
+// True when both stages support Q8 for single-token decode. Each supported
+// stage can run independently for decode/verifier rows. Large prefill batches
+// retain their existing grouped MMQ or legacy dispatch.
+bool FastllmCudaMoeGGUFCacheQ8Supported(int gateType, int downType, int hidden, int inter);
+bool FastllmCudaMoeGGUFCacheCompute(
+        const fastllm::Data &input, fastllm::Data &gateOutput,
+        fastllm::Data &output, const FastllmCudaMoeGGUFCacheView &view,
+        const float *scores, int topk, float *perExpert = nullptr);
+// perExpert, when provided, receives unweighted FP32 [rows, topk, hidden]
+// results; missing route slots write zero. The caller owns the final reduction.
+// Use the same fused kernels with immutable GPU weight pointers. Routing stays
+// on CUDA; only a pointer table is uploaded, without copying/repacking weights.
+// Accepts 1..32 rows with the decode kernels; larger batches use grouped MMQ
+// when supported. Indices/scores are contiguous [rows, topk]. Decode rows
+// retain the single-token expert order and rounding. Scratch is caller-owned.
+bool FastllmCudaMergeMOEGGUFResidentIndexed(
+        const fastllm::Data &input, fastllm::Data &gateOutput,
+        fastllm::Data &workspace, fastllm::Data &output,
+        fastllm::Data **weights, int weightsBatch,
+        const int32_t *indices, const float *scores, int topk);
+// Invalidate pointer tables before any participating weight changes storage.
+void FastllmCudaReleaseMoeGGUFResident(const fastllm::Data *weight);
+
+// GPU route grouping and packed expert MMQ for prefill. Workspace sizing also
+// checks type, shape and device support; zero leaves the ordinary path intact.
+size_t FastllmCudaMoeGGUFGroupedWorkspaceBytes(
+    int gateType, int downType, int rows, int hidden, int inter,
+    int experts, int topk, bool deepSeekV41 = false);
+bool FastllmCudaMoeGGUFGrouped(
+    const fastllm::Data &input, fastllm::Data &gate, fastllm::Data &output,
+    const void *weightPointers, const int32_t *indices, const float *scores,
+    void *workspace, int gateType, int downType, int hidden, int inter,
+    int experts, int topk, bool deepSeekV41 = false, float swigluLimit = 0.0f);
+// NUMA GPU-assisted prefill: reuse resident experts and stream the worker's
+// misses through upload, layout restoration and grouped MMQ. Ordinary GGUF
+// can retain uploaded weights in the cache; host weights stay immutable.
+// Caller serializes and retains scratch on this GPU.
+bool FastllmCudaMergeMOEGGUFHost(const fastllm::Data &input,
+    fastllm::Data &gate, fastllm::Data &workspace, fastllm::Data &output,
+    fastllm::Data **weights, int expertCount, const int32_t *indices,
+    const float *scores, int topk, const std::unordered_set<int> &experts,
+    bool crossSwiglu, bool deepSeekV4Mode = false, float swigluLimit = 0.0f,
+    int activationQuantBlock = 128);
 // Eager single-token decode: generic FP32 or explicitly registered V4.1
 // BF16 math. Adapters execute disjoint CPU/CUDA subsets with shared scheduling.
 bool FastllmCudaCanRunMoeHybrid(fastllm::Data **weights, int weightsBatch);
@@ -1743,6 +1907,8 @@ struct FastllmCudaMoeExpertParallel;
 struct FastllmCudaMoeExpertParallelStats {
     uint64_t steps = 0, cpuRoutes = 0, multiGpuSteps = 0;
     std::vector<uint64_t> gpuRoutes, admissions;
+    // gpuRoutes includes temporary uploads; the difference is streamed work.
+    std::vector<uint64_t> residentRoutes;
 };
 std::shared_ptr<FastllmCudaMoeExpertParallel> FastllmCudaCreateMoeExpertParallel(int ranks);
 // Read only between calls, after all ranks have finished expert dispatch.
@@ -1848,6 +2014,9 @@ bool FastllmCudaHalfMatMulFloatNVFP4(const fastllm::Data &input, fastllm::Data &
 bool FastllmCudaHalfMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
 bool FastllmCudaHalfMatMulFloatNVFP4Block16E8M0(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
 bool FastllmCudaHalfMatMulGGUF(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
+bool FastllmCudaFloatMatMulGGUFMMQ(const void *input, const void *weight,
+                                void *output, int weight_type,
+                                int n, int m, int k, void *stream);
 bool FastllmCudaHalfMatMulGGUFMMQ(const void *input, const void *weight,
                                  void *output, int ggmlType,
                                  int n, int m, int k, void *stream);
@@ -2188,6 +2357,17 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnaps
     const std::vector<fastllm::Data*> &tokenStates, int numTokenStates,
     int numKHeads, int numVHeads, int headKDim, int headVDim,
     float eps, float qScale = 1.0f);
+// Optional distinct, preallocated output states preserve the input states.
+// Snapshot and output arithmetic are identical to the in-place sequence.
+bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnapshotsWithOutput(
+    fastllm::Data &convOutput, fastllm::Data &ba, fastllm::Data &normWeight,
+    fastllm::Data &aLog, fastllm::Data &dtBias,
+    const std::vector<fastllm::Data*> &lastRecurrentStates,
+    fastllm::Data &coreAttnOut,
+    const std::vector<fastllm::Data*> &tokenStates, int numTokenStates,
+    int numKHeads, int numVHeads, int headKDim, int headVDim,
+    float eps, float qScale,
+    const std::vector<fastllm::Data*> &outputStates);
 void FastllmRecurrentGatedDeltaRuleBatch(fastllm::Data &q, fastllm::Data &k, fastllm::Data &v, fastllm::Data &g, fastllm::Data &b, std::vector<fastllm::Data*> &last_recurrent_states, fastllm::Data &core_attn_out, float qScale = 1.0f);
 bool FastllmRecurrentGatedDeltaRuleBatchDevicePointers(
     fastllm::Data &q, fastllm::Data &k, fastllm::Data &v, fastllm::Data &g, fastllm::Data &b,
@@ -2287,5 +2467,10 @@ bool FastllmCudaQwen4SharedExpert(
     fastllm::Data &downWeight, fastllm::Data &gateWeight,
     fastllm::Data &gateUp, fastllm::Data &hidden,
     fastllm::Data &gate, fastllm::Data &output);
+
+
+// Snapshot completed GPU cache counters. values: hits, misses, payload bytes,
+// slots, host records. Synchronizes the device; call outside timed inference.
+extern "C" bool fastllm_moe_cuda_cache_stats(int device, uint64_t *values, bool reset);
 
 #endif // FASTLLM_CUDA_CUH

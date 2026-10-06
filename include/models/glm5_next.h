@@ -12,6 +12,16 @@
 #include <vector>
 
 namespace fastllm {
+    class CudaChunkedPrefillPipeline;
+
+    struct Glm5NextIndexerCache {
+        Data keys, tailKeys, tailGates;
+        Data hadamard; // immutable workspace, not part of prefix snapshots
+        Data pageTable; // derived GPU page map; rebuild after page/history changes
+        std::vector<int> pageTableIds;
+        int tokens = 0;
+    };
+
     class Glm5NextModel : public basellm {
     public:
         Glm5NextModel();
@@ -39,6 +49,8 @@ namespace fastllm {
         // model-specific snapshots below.
         bool UseGenericHistoryCache() const override { return false; }
 
+        bool RetainCudaWorkspace() const override { return true; }
+
         int Forward(
                 const Data &inputIds,
                 const Data &attentionMask,
@@ -48,7 +60,25 @@ namespace fastllm {
                 const LastTokensManager &lastTokens = LastTokensManager(),
                 std::vector<float> *logits = nullptr) override;
 
+        std::vector<int> ForwardBatch(
+                int batch, const Data &inputIds,
+                const std::vector<Data*> &attentionMasks,
+                const std::vector<Data*> &positionIds,
+                const std::vector<int> &seqLens,
+                std::vector<std::pair<Data*, Data*>> &pastKeyValues,
+                const std::vector<GenerationConfig> &generationConfigs,
+                const LastTokensManager &lastTokens = LastTokensManager(),
+                std::vector<std::vector<float>*> *logits = nullptr) override;
+
         bool NeedAttentionMask(int qlen, int klen) override;
+
+        bool TryForwardChunkedPrefill(
+                const Data &inputIds, const Data &attentionMask,
+                const Data &positionIds,
+                std::vector<std::pair<Data, Data>> &pastKeyValues,
+                const GenerationConfig &generationConfig,
+                const LastTokensManager &lastTokens,
+                std::vector<float> *logits, int &outputToken) override;
 
         std::string MakeInput(
                 const std::string &history,
@@ -97,6 +127,7 @@ namespace fastllm {
         struct HistoryCacheMemory {
             std::vector<int> tokens;
             std::vector<std::pair<Data, Data>> pastKeyValues;
+            std::vector<Glm5NextIndexerCache> indexer;
             int sequenceLength = 0;
             uint64_t bytes = 0;
             bool recurrentStateOnCpu = false;
@@ -124,6 +155,24 @@ namespace fastllm {
                 const LastTokensManager &lastTokens,
                 std::vector<float> *logits,
                 MtpRuntimeState &state);
+
+        void ForwardEmbedding(const Data &inputIds, Data &hiddenStates);
+
+        void ForwardLayers(
+                Data &hiddenStates, int firstLayer, int endLayer,
+                const std::vector<std::vector<std::pair<Data, Data>>*>
+                    &requestCaches,
+                std::vector<KdaReplayCapture> *kdaReplay = nullptr,
+                std::vector<Glm5NextIndexerCache> *indexer = nullptr);
+
+        int ForwardOutput(
+                Data &hiddenStates,
+                const GenerationConfig &generationConfig,
+                const LastTokensManager &lastTokens,
+                std::vector<float> *logits, bool sampleOutput,
+                Data *targetHiddenStates = nullptr);
+
+        std::pair<Data &, Data &> PrepareMlaWeights(int layerIndex);
 
         bool MtpSupportsGenerationConfig(
                 const GenerationConfig &generationConfig) const;
@@ -180,19 +229,19 @@ namespace fastllm {
 
         void RunKdaAttention(
                 int layerIndex, Data &input, int sequence,
-                std::vector<std::pair<Data, Data>> &pastKeyValues,
+                const std::vector<std::vector<std::pair<Data, Data>>*> &requestCaches,
                 Data &output,
                 KdaReplayCapture *replayCapture = nullptr);
 
         void RunSparseAttention(
                 int layerIndex, Data &input, int sequence,
                 std::vector<std::pair<Data, Data>> &pastKeyValues,
-                Data &output);
+                Data &output, Glm5NextIndexerCache *indexer = nullptr);
 
         void RunCompressedMlaAttention(
                 int layerIndex, Data &input, int sequence,
-                std::vector<std::pair<Data, Data>> &pastKeyValues,
-                Data &output);
+                const std::vector<std::vector<std::pair<Data, Data>>*> &requestCaches,
+                Data &output, Glm5NextIndexerCache *indexer = nullptr);
 
         void RunExpandedSparseAttention(
                 int layerIndex, Data &input, int sequence,
@@ -214,6 +263,12 @@ namespace fastllm {
 
         int Sample(
                 Data &hiddenStates,
+                const GenerationConfig &generationConfig,
+                const LastTokensManager &lastTokens,
+                std::vector<float> *logits);
+
+        int SampleLogits(
+                Data &outputLogits,
                 const GenerationConfig &generationConfig,
                 const LastTokensManager &lastTokens,
                 std::vector<float> *logits);
@@ -246,8 +301,17 @@ namespace fastllm {
         float hcEps = 1e-6f;
 
         int indexTopK = 0;
+        enum class DsaBackend { Auto, BFloat16, Dense };
+        DsaBackend dsaBackend = DsaBackend::Auto;
+        bool UsesDsa() const { return dsaBackend != DsaBackend::Dense; }
+        std::map<const std::vector<std::pair<Data, Data>> *,
+                 std::vector<Glm5NextIndexerCache>> indexerCaches;
+        std::mutex indexerCachesMutex;
+#ifdef USE_CUDA
+        std::unique_ptr<CudaChunkedPrefillPipeline> prefillPipeline;
+#endif
         // DSA history is retained by page reference rather than copied.  This
-        // limit therefore applies only to the fixed-size KDA recurrent state;
+        // limit covers KDA recurrent state and the pooled Indexer cache;
         // larger state snapshots are tiered to host memory.
         uint64_t historyCacheGpuStateLimitBytes =
             1024ULL * 1024ULL * 1024ULL;

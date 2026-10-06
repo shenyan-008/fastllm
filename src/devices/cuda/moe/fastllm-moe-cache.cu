@@ -1,5 +1,5 @@
 //
-// Graph-capturable FP8 and compact NVFP4 expert cache.
+// Graph-capturable GGUF, FP8 and compact NVFP4 expert cache.
 //
 // Host records retain quantized weights and their format-specific scales.
 // A device LRU cache stores complete expert records in that same compact
@@ -9,12 +9,17 @@
 //
 
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-moe-cache-stats.h"
 #include "fastllm-cuda-expert-cache.cuh"
+#include "fastllm-cuda-cache-layout.h"
 #include "fastllm-cuda-record-copy.cuh"
 #include "fastllm-cuda-shared-weight.cuh"
 #include "fastllm.h"
 #include "utils.h"
+#include "gguf.h"
+#include "fastllm-moe-gguf-restore.cuh"
 #include "devices/moe_decode_scheduler.h"
+#include "devices/moe_frequency_policy.h"
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
 #ifdef USE_NUMAS
 #include "devices/numas/numasdevice.h"
@@ -38,6 +43,7 @@
 
 #include <cuda_bf16.h>
 #include "fastllm-moe-deepseekv41-cache.cuh"
+#include "fastllm-moe-glm5-cache.cuh"
 
 namespace {
 
@@ -68,8 +74,10 @@ size_t AlignUp(size_t value, size_t alignment) {
 
 struct OffloadLayout {
     bool deepSeekV41 = false;
+    bool glm5 = false;
     float swigluLimit = 0.0f;
     fastllm::DataType weightType = fastllm::DataType::NVFP4_BLOCK_16_E4M3;
+    int gateGgmlType = -1, downGgmlType = -1;
     int experts = 0;
     int hidden = 0;
     int inter = 0;
@@ -89,6 +97,7 @@ struct OffloadLayout {
 };
 
 const char *FormatName(fastllm::DataType type) {
+    if (type == fastllm::DataType::DATA_GGUF_FORMAT) return "GGUF";
     if (type == fastllm::DataType::NVFP4_BLOCK_32_E8M0) return "DeepSeek-V4.1 NVFP4 block32";
     if (type == fastllm::DataType::FP8_E4M3) return "FP8 E4M3";
     if (type == fastllm::DataType::FP8_E4M3_BLOCK_128) return "FP8 block128";
@@ -99,6 +108,101 @@ int Fp8PointerTableCount(fastllm::DataType type) {
     return type == fastllm::DataType::FP8_E4M3 ? 4 :
         type == fastllm::DataType::FP8_E4M3_BLOCK_128 ? 2 : 0;
 }
+
+struct OffloadGroup;
+
+struct DecodeOverlapWorkspace {
+    cudaStream_t copyStream = nullptr;
+    cudaEvent_t copyStart = nullptr, copyDone = nullptr;
+    cudaEvent_t metadataReady = nullptr;
+    cudaEvent_t residentStart = nullptr, residentDone = nullptr;
+    std::vector<cudaEvent_t> expertReady, stagedStart, stagedDone;
+    uint8_t *records = nullptr, *upload = nullptr;
+    int32_t *slots = nullptr, *hostSlots = nullptr;
+    std::vector<fastllm::MoeDecodeOverlapScheduler> layers;
+    int previousLayer = -1, previousHits = 0, previousMisses = 0, previousStagedRoutes = 0;
+    int numaGateType = -1, numaDownType = -1;
+
+    void ConfigureLayout(const OffloadGroup &group, int table, int rows);
+    void SetLayout(FastllmCudaMoeGGUFCacheView &view) const {
+        view.numaGateType = numaGateType;
+        view.numaDownType = numaDownType;
+    }
+
+    bool Init(size_t stride, int layerCount, int capacity = kMaxTopK, bool restore = false) {
+        expertReady.resize(capacity); stagedStart.resize(capacity); stagedDone.resize(capacity);
+        const size_t recordBytes = (capacity + int(restore)) * stride;
+        if (cudaStreamCreateWithFlags(&copyStream, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaMalloc(&records, recordBytes + capacity * sizeof(int32_t)) != cudaSuccess ||
+            cudaMallocHost(&hostSlots, capacity * sizeof(int32_t)) != cudaSuccess) return false;
+        slots = reinterpret_cast<int32_t *>(records + recordBytes);
+        if (restore) upload = records + capacity * stride;
+        if (cudaEventCreateWithFlags(&metadataReady, cudaEventDisableTiming) != cudaSuccess) return false;
+        for (auto *event : {&copyStart, &copyDone, &residentStart, &residentDone})
+            if (cudaEventCreate(event) != cudaSuccess) return false;
+        for (int i = 0; i < capacity; ++i) {
+            if (cudaEventCreateWithFlags(&expertReady[i], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreate(&stagedStart[i]) != cudaSuccess ||
+                cudaEventCreate(&stagedDone[i]) != cudaSuccess) return false;
+        }
+        layers.resize(layerCount);
+        return true;
+    }
+    void PrepareCopy(int slotCount) {
+        // Small routing uploads on the compute stream must land before bulk
+        // DMA can monopolize the copy engine. Otherwise even resident experts
+        // wait for every staged record, despite using independent streams.
+        checkCudaErrors("MoE metadata ready", cudaEventRecord(metadataReady, cudaStreamPerThread));
+        checkCudaErrors("MoE DMA metadata", cudaStreamWaitEvent(copyStream, metadataReady, 0));
+        if (slotCount) checkCudaErrors("MoE staged slots", cudaMemcpyAsync(slots, hostSlots,
+            slotCount * sizeof(int32_t), cudaMemcpyHostToDevice, copyStream));
+    }
+    // Publish each record separately. Callers may submit its computation
+    // before queuing the next DMA, without waiting on the host.
+    void CopyExpert(const OffloadGroup &group, int table, int expert, int i, int count);
+    // Sources are immutable pinned weights; hostSlots stays alive until done.
+    void CopyExperts(const OffloadGroup &group, int table, const int *experts,
+                     int count, int slotCount) {
+        PrepareCopy(slotCount);
+        for (int i = 0; i < count; ++i) {
+            CopyExpert(group, table, experts[i], i, count);
+        }
+    }
+    // Called only after the compute completion event (which also joins DMA).
+    void Observe() {
+        if (previousLayer < 0) return;
+        auto &timing = layers[previousLayer];
+        float ms;
+        if (previousHits > 0) {
+            checkCudaErrors("Decode resident timing", cudaEventElapsedTime(&ms, residentStart, residentDone));
+            timing.residentExpert.Observe(ms * 1000 / previousHits);
+        }
+        if (previousMisses > 0) {
+            checkCudaErrors("Decode PCIe timing", cudaEventElapsedTime(&ms, copyStart, copyDone));
+            timing.copiedExpert.Observe(ms * 1000 / previousMisses);
+            // Exclude waits for the next expert's DMA from compute cost.
+            double computeMs = 0;
+            for (int i = 0; i < previousMisses; ++i) {
+                checkCudaErrors("Decode staged timing", cudaEventElapsedTime(
+                    &ms, stagedStart[i], stagedDone[i]));
+                computeMs += ms;
+            }
+            timing.stagedExpert.Observe(computeMs * 1000 / previousStagedRoutes);
+        }
+        previousLayer = -1;
+    }
+    ~DecodeOverlapWorkspace() {
+        if (copyStream) cudaStreamSynchronize(copyStream);
+        cudaFree(records);
+        cudaFreeHost(hostSlots);
+        for (auto event : {copyStart, copyDone, residentStart, residentDone, metadataReady})
+            if (event) cudaEventDestroy(event);
+        for (size_t i = 0; i < expertReady.size(); ++i)
+            for (auto event : {expertReady[i], stagedStart[i], stagedDone[i]})
+                if (event) cudaEventDestroy(event);
+        if (copyStream) cudaStreamDestroy(copyStream);
+    }
+};
 
 struct HybridWorkspace {
     fastllm::Data gateOutput, quantizedInput;
@@ -115,9 +219,13 @@ struct HybridWorkspace {
     uint64_t pureCalls = 0, pureRoutes = 0, pureBaseHits = 0, pureBaseMisses = 0;
     bool pureActive = false;
     bool previousPrefetch = false;
+    bool previousFrequency = false;
     bool pending = false;
+    bool overlapAttempted = false;
+    std::unique_ptr<DecodeOverlapWorkspace> overlap;
     ~HybridWorkspace() {
         if (pending) cudaEventSynchronize(done);
+        overlap.reset();
         cudaFreeHost(host);
         cudaFree(device);
         if (start) cudaEventDestroy(start);
@@ -133,8 +241,20 @@ struct DecodePolicyState {
     fastllm::MoeDecodePolicy policy;
     int layers, topk;
     double startUs = 0;
-    DecodePolicyState(int records, int slots, int layers, int topk)
-        : policy(records, slots), layers(layers), topk(topk) {}
+    DecodePolicyState(int records, int slots, int layers, int topk,
+                      const std::vector<fastllm::cuda::CacheSlotSpan> &spans)
+        : policy(records, slots), layers(layers), topk(topk) {
+        if (spans.empty()) return;
+        std::unordered_map<int, int> ids;
+        std::vector<int> keys(records), capacities;
+        const int experts = records / layers;
+        for (int layer = 0; layer < layers; ++layer) {
+            auto inserted = ids.emplace(spans[layer].begin, capacities.size());
+            if (inserted.second) capacities.push_back(spans[layer].count);
+            std::fill_n(keys.begin() + layer * experts, experts, inserted.first->second);
+        }
+        policy = fastllm::MoeDecodePolicy(keys, capacities);
+    }
 };
 
 // Independent buffers/estimates: verify has more routes and must not teach
@@ -179,7 +299,24 @@ struct DeviceCache {
     fastllm::cuda::RecordCopyLaunch copyLaunch{0, 0};
     int ensureThreads = 0;
     uint8_t *records = nullptr;
+    size_t recordBytes = 0;
+    uint64_t *slotOffsets = nullptr;
+    std::vector<fastllm::cuda::CacheSlotSpan> layerSlots;
+    std::vector<uint64_t> hostSlotOffsets;
+    std::unique_ptr<fastllm::MoeFrequencyPolicy> frequency;
+    OffloadGroup *frequencyGroup = nullptr;
+    fastllm::Data frequencyChanges;
+    int32_t *frequencyHostChanges = nullptr;
+    size_t frequencyChangeCapacity = 0;
+    cudaEvent_t frequencyReadersDone = nullptr;
+    cudaStream_t admissionStream = nullptr;
+    cudaEvent_t admissionDone = nullptr;
+    bool frequencyActive = false;
+    bool frequencyResidencyDirty = true;
+    int prefillOwnerRank = 0, prefillOwnerCount = 1;
+    fastllm::Data prefillChanges;
     int32_t *keyToSlot = nullptr;
+    int32_t *hostKeyToSlot = nullptr, *mappedKeyToSlot = nullptr;
     int32_t *slotKeys = nullptr;
     unsigned long long *lastUsed = nullptr;
     unsigned long long *step = nullptr;
@@ -193,13 +330,20 @@ struct DeviceCache {
     // for native E4M3. Packed block128 needs only the two weight tables.
     void **fp8Pointers = nullptr;
     void **numaPointers = nullptr;
+    void *ggufWorkspace = nullptr;
+    size_t ggufWorkspaceBytes = 0;
     std::unique_ptr<HybridWorkspace> hybrid;
     std::unique_ptr<VerifyWorkspace> verify;
+    std::shared_ptr<FastllmCudaMoeExpertParallel> batchHybrid;
     std::unique_ptr<DecodePolicyState> decode;
 };
 
 struct OffloadGroup {
     OffloadLayout layout;
+    // GGUF layers keep their actual record size in host storage and share
+    // GPU slot partitions with other layers of the same size.
+    std::vector<OffloadLayout> layerLayouts;
+    std::vector<size_t> layerHostOffsets;
     size_t totalRecords = 0;
     uint8_t *hostRecords = nullptr;
     uint8_t *deviceHostRecords = nullptr;
@@ -209,9 +353,62 @@ struct OffloadGroup {
     std::vector<void *> numaPointers;
     bool cpuDecodeReady = false;
     fastllm::cuda::SharedExpertLayout sharedLayout;
+    // Ordinary GGUF kernels receive canonical records restored on the GPU
+    // from these borrowed CPU layouts, without a second full host snapshot.
+    std::vector<fastllm_gguf_restore::Record> ggufSources;
     std::unordered_map<int, std::unique_ptr<DeviceCache> > deviceCaches;
     std::mutex mutex;
+
+    const OffloadLayout &LayerLayout(int tableId) const {
+        return layerLayouts.empty() ? layout : layerLayouts[tableId];
+    }
 };
+
+void DecodeOverlapWorkspace::ConfigureLayout(const OffloadGroup &group, int table, int rows) {
+    numaGateType = numaDownType = -1;
+    const auto &layout = group.LayerLayout(table);
+    if (group.ggufSources.empty() || layout.glm5 || layout.deepSeekV41) return;
+    const auto &source = group.ggufSources[table];
+    if (FastllmCudaMoeGGUFCacheNumaSupported(source.weights[0].type,
+            source.weights[1].type, layout.hidden, layout.inter, rows)) {
+        numaGateType = source.weights[0].type;
+        numaDownType = source.weights[1].type;
+    }
+}
+
+void DecodeOverlapWorkspace::CopyExpert(const OffloadGroup &group, int table,
+        int expert, int i, int count) {
+    const auto &layout = group.LayerLayout(table);
+    auto *destination = records + size_t(i) * layout.recordStride;
+    if (i == 0) checkCudaErrors("MoE PCIe start", cudaEventRecord(copyStart, copyStream));
+    if (group.ggufSources.empty()) {
+        checkCudaErrors("MoE expert DMA", cudaMemcpyAsync(destination,
+            group.hostRecords + group.layerHostOffsets[table] + size_t(expert) * layout.recordStride,
+            layout.recordStride, cudaMemcpyHostToDevice, copyStream));
+    } else {
+        const auto &source = group.ggufSources[table];
+        // Direct kernels consume CPU packing in registers. Other formats
+        // retain the lossless restore path and its separate upload scratch.
+        auto *target = numaGateType >= 0 ? destination : upload;
+        // Leave bulk PCIe traffic on the DMA engine so resident expert
+        // kernels can occupy the SMs while this expert is in flight.
+        const size_t base = (size_t(table) * layout.experts + expert) * 2 * source.shards;
+        for (int part = 0; part < 2; ++part) {
+            const auto &weight = source.weights[part];
+            const size_t bytes = weight.rows * weight.rowBytes / source.shards;
+            for (int node = 0; node < source.shards; ++node)
+                checkCudaErrors("MoE NUMA expert DMA", cudaMemcpyAsync(
+                    target + (part ? source.downOffset : 0) + node * bytes,
+                    group.numaPointers[base + part * source.shards + node],
+                    bytes, cudaMemcpyHostToDevice, copyStream));
+        }
+        if (numaGateType < 0) checkCudaErrors("MoE restore expert", fastllm_gguf_restore::CopyRecords(
+            source, nullptr, destination, copyStream, nullptr, nullptr, nullptr, nullptr,
+            0, nullptr, -1, upload));
+    }
+    if (i + 1 == count) checkCudaErrors("MoE PCIe done", cudaEventRecord(copyDone, copyStream));
+    checkCudaErrors("MoE expert ready", cudaEventRecord(expertReady[i], copyStream));
+}
 
 struct CachedTable {
     OffloadGroup *group;
@@ -287,6 +484,19 @@ bool BindSharedNVFP4(const OffloadLayout &l, const fastllm::Data &w, int part,
 bool PlanSharedV41(const OffloadLayout &l, fastllm::cuda::SharedExpertLayout &) {
     return l.deepSeekV41 && !(l.hidden % 32) && !(l.inter % 32);
 }
+
+bool PlanSharedGlm5(const OffloadLayout &l, fastllm::cuda::SharedExpertLayout &) {
+    return l.glm5 && l.weightType == fastllm::DataType::NVFP4_BLOCK_16_E4M3_PACKED &&
+        l.hidden % 128 == 0 && l.inter % 128 == 0;
+}
+bool BindSharedGlm5(const OffloadLayout &l, const fastllm::Data &w, int,
+                   fastllm::cuda::SharedWeightView &view) {
+    if (w.dataType != fastllm::DataType::NVFP4_BLOCK_16_E4M3_PACKED ||
+        w.numasData.empty() || l.inter % (128 * w.numasData.size())) return false;
+    view.rowBytes = fastllm::GetDataBytes(w.dataType, 1, w.dims[1]);
+    view.rowStride = view.tileStride = view.blockBytes = view.blockStride = view.rowBytes;
+    return true;
+}
 void SnapshotV41(const OffloadLayout &, const fastllm::Data &, const fastllm::Data &, uint8_t *) {}
 bool BindSharedV41(const OffloadLayout &l, const fastllm::Data &w, int,
                    fastllm::cuda::SharedWeightView &view) {
@@ -294,6 +504,25 @@ bool BindSharedV41(const OffloadLayout &l, const fastllm::Data &w, int,
     if (w.dataType != fastllm::DataType::NVFP4_BLOCK_32_E8M0 || w.numasData.empty() ||
         l.inter % (32 * w.numasData.size())) return false;
     view.rowBytes = fastllm::GetDataBytes(w.dataType, 1, w.dims[1]);
+    view.tileStride = view.rowStride = view.blockBytes = view.blockStride = view.rowBytes;
+    return true;
+}
+
+bool PlanSharedV41GGUF(const OffloadLayout &l, fastllm::cuda::SharedExpertLayout &) {
+    return l.deepSeekV41 && l.gateGgmlType == GGML_TYPE_Q2_K_R4 &&
+        l.downGgmlType == GGML_TYPE_Q4_K_R4 && !(l.hidden % 256) && !(l.inter % 256);
+}
+void SnapshotV41GGUF(const OffloadLayout &, const fastllm::Data &, const fastllm::Data &, uint8_t *) {}
+bool BindSharedV41GGUF(const OffloadLayout &l, const fastllm::Data &w, int part,
+                       fastllm::cuda::SharedWeightView &view) {
+    if (w.dataType != fastllm::DATA_GGUF_FORMAT || w.numasData.empty() ||
+        w.ggmlType != (part ? l.downGgmlType : l.gateGgmlType) ||
+        w.dims[0] % (4 * w.numasData.size())) return false;
+    // Copy R4 bytes as a contiguous blob. Row-group restoration would corrupt
+    // its four-row packing; the V4.1 GPU kernel reads the cross-interleaved rows.
+    view.rowGroups = 1;
+    view.rowBytes = fastllm::GetDataBytes(static_cast<fastllm::DataType>(
+        int(fastllm::DATA_GGUF_FORMAT) + w.ggmlType), 1, w.dims[1]);
     view.tileStride = view.rowStride = view.blockBytes = view.blockStride = view.rowBytes;
     return true;
 }
@@ -338,6 +567,19 @@ bool BindSharedFP8(const OffloadLayout &l, const fastllm::Data &w, int part,
     return true;
 }
 
+bool AppendMappedNumaPointers(const fastllm::Data &weight, std::vector<void *> &pointers) {
+    for (uint8_t *source : weight.numasData) {
+        void *mapped = nullptr;
+        if (!source || (reinterpret_cast<uintptr_t>(source) & 15) ||
+            cudaHostGetDevicePointer(&mapped, source, 0) != cudaSuccess || !mapped) {
+            cudaGetLastError();
+            return false;
+        }
+        pointers.push_back(source);
+    }
+    return true;
+}
+
 bool BindNumaWeights(OffloadGroup &group, const std::vector<fastllm::Data *> &weights,
                      const SharedCacheStorage &storage) {
     const OffloadLayout &layout = group.layout;
@@ -368,17 +610,63 @@ bool BindNumaWeights(OffloadGroup &group, const std::vector<fastllm::Data *> &we
             weight.dataDevice != fastllm::DataDevice::CPU ||
             !weight.isPinned || weight.cpuData != nullptr ||
             weight.numasData.size() != size_t(nodes)) return false;
-        for (uint8_t *source : weight.numasData) {
-            void *mapped = nullptr;
-            if (source == nullptr || (reinterpret_cast<uintptr_t>(source) & 15) != 0 ||
-                cudaHostGetDevicePointer(&mapped, source, 0) != cudaSuccess || !mapped) {
-                cudaGetLastError();
-                return false;
-            }
-            pointers.push_back(source);
-        }
+        if (!AppendMappedNumaPointers(weight, pointers)) return false;
     }
     group.numaPointers = std::move(pointers);
+    return true;
+}
+
+bool CanShareGGUFWeights(const FastllmCudaMoeCacheLayer *layers, int count) {
+#ifdef USE_NUMAS
+    if (!fastllm::NumasMoeWeightsArePinned()) return false;
+    for (int layer = 0; layer < count; ++layer) {
+        for (int index = 2; index < layers[layer].weightsBatch; ++index) {
+            const auto &weight = *layers[layer].weights[index];
+            int type = weight.ggmlType;
+            if (!weight.IsRepacked && !weight.disableGGUFRepack &&
+                !fastllm::GetEnableAMX()) {
+                if (auto *repack = get_repack_info(static_cast<ggml_type>(type))) type = repack->new_type;
+            }
+            // Unsupported CPU packing keeps the existing snapshot fallback.
+            if (fastllm_gguf_restore::Ordinary(type) != weight.ggmlType) return false;
+        }
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool BindGGUFWeights(OffloadGroup &group, const std::vector<fastllm::Data *> &weights) {
+    const int nodes = weights.front()->numasData.size();
+    if (nodes <= 0) return false;
+    group.numaPointers.reserve(weights.size() * nodes);
+    for (int layer = 0; layer < int(group.layerLayouts.size()); ++layer) {
+        const auto &layout = group.LayerLayout(layer);
+        fastllm_gguf_restore::Record source;
+        source.shards = nodes;
+        source.downOffset = layout.downOffset;
+        source.stride = layout.recordStride;
+        for (int expert = 0; expert < layout.experts; ++expert) {
+            for (int part = 0; part < 2; ++part) {
+                const auto &weight = *weights[(size_t(layer) * layout.experts + expert) * 2 + part];
+                const int rows = part ? layout.hidden : 2 * layout.inter;
+                const int columns = part ? layout.inter : layout.hidden;
+                const size_t bytes = part ? layout.downBytes : layout.gateBytes;
+                if (weight.numasData.size() != size_t(nodes) || rows % nodes ||
+                    weight.cpuData || !weight.isPinned || weight.GetBytes() != bytes ||
+                    weight.dims.size() != 2 || weight.dims[0] != rows || weight.dims[1] != columns ||
+                    fastllm_gguf_restore::Ordinary(weight.ggmlType) !=
+                        (part ? layout.downGgmlType : layout.gateGgmlType)) return false;
+                if (fastllm_gguf_restore::Ordinary(weight.ggmlType) != weight.ggmlType &&
+                    (rows % (4 * nodes) || columns % 256)) return false;
+                if (!expert) source.weights[part] = {weight.ggmlType, rows, columns, bytes / rows};
+                else if (source.weights[part].type != weight.ggmlType) return false;
+                if (!AppendMappedNumaPointers(weight, group.numaPointers)) return false;
+            }
+        }
+        group.ggufSources.push_back(source);
+    }
     return true;
 }
 
@@ -401,11 +689,83 @@ std::unordered_map<const fastllm::Data *, CachedTable> &TableRegistry() {
     return *registry;
 }
 
+int GGUFCacheType(const fastllm::Data *weight) {
+    if (!weight) return -1;
+    if (weight->dataType == fastllm::DataType::DATA_GGUF_FORMAT) return weight->ggmlType;
+    // The GGUF loader exposes F32/F16 payloads as native floating Data. Preserve
+    // their source-format identity so mixed floating/quantized pairs still work.
+    if (!weight->isGGUFData) return -1;
+    switch (weight->dataType) {
+        case fastllm::DataType::FLOAT32: return GGML_TYPE_F32;
+        case fastllm::DataType::FLOAT16: return GGML_TYPE_F16;
+        case fastllm::DataType::BFLOAT16: return GGML_TYPE_BF16;
+        default: return -1;
+    }
+}
+
+bool ValidateV41GGUFPair(fastllm::Data *gate, fastllm::Data *down,
+                         const OffloadLayout *expected, OffloadLayout &observed) {
+    if (!gate || !down || gate->dataType != fastllm::DATA_GGUF_FORMAT ||
+        down->dataType != fastllm::DATA_GGUF_FORMAT ||
+        gate->ggmlType != GGML_TYPE_Q2_K_R4 || down->ggmlType != GGML_TYPE_Q4_K_R4 ||
+        !gate->IsRepacked || !down->IsRepacked || gate->numasData.empty() || down->numasData.empty() ||
+        gate->dataDevice != fastllm::DataDevice::CPU || down->dataDevice != fastllm::DataDevice::CPU ||
+        gate->dims.size() != 2 || down->dims.size() != 2 ||
+        down->dims[0] <= 0 || down->dims[1] <= 0 || down->dims[1] > INT_MAX / 2 ||
+        gate->dims[0] != 2 * down->dims[1] || gate->dims[1] != down->dims[0] ||
+        gate->dims[1] % 256 || down->dims[1] % 256) return false;
+    observed.weightType = fastllm::DATA_GGUF_FORMAT;
+    observed.deepSeekV41 = true;
+    observed.gateGgmlType = gate->ggmlType;
+    observed.downGgmlType = down->ggmlType;
+    observed.hidden = gate->dims[1]; observed.inter = down->dims[1];
+    observed.gateBytes = gate->GetBytes(); observed.downBytes = down->GetBytes();
+    observed.downOffset = AlignUp(observed.gateBytes, 16);
+    observed.scalesOffset = AlignUp(observed.downOffset + observed.downBytes, 16);
+    observed.recordStride = AlignUp(observed.scalesOffset, 128);
+    return !expected || (expected->weightType == observed.weightType && expected->deepSeekV41 &&
+        expected->gateGgmlType == observed.gateGgmlType && expected->downGgmlType == observed.downGgmlType &&
+        expected->hidden == observed.hidden && expected->inter == observed.inter &&
+        expected->gateBytes == observed.gateBytes && expected->downBytes == observed.downBytes);
+}
+
 bool ValidateWeightPair(fastllm::Data *gate, fastllm::Data *down,
                         const OffloadLayout *expected,
                         OffloadLayout &observed) {
+    const int gateType = GGUFCacheType(gate), downType = GGUFCacheType(down);
+    if (gateType >= 0 && downType >= 0) {
+        if (gate->dataDevice != fastllm::DataDevice::CPU ||
+            down->dataDevice != fastllm::DataDevice::CPU ||
+            !gate->cpuData || !down->cpuData ||
+            (gate->dataType == fastllm::DataType::DATA_GGUF_FORMAT && !gate->ggmlTensor) ||
+            (down->dataType == fastllm::DataType::DATA_GGUF_FORMAT && !down->ggmlTensor) ||
+            gate->IsRepacked || down->IsRepacked ||
+            gate->dims.size() != 2 || down->dims.size() != 2 ||
+            down->dims[0] <= 0 || down->dims[1] <= 0 || down->dims[1] > INT_MAX / 2 ||
+            gate->dims[0] != 2 * down->dims[1] || gate->dims[1] != down->dims[0] ||
+            !FastllmCudaMoeGGUFCacheSupported(gateType, gate->dims[1]) ||
+            !FastllmCudaMoeGGUFCacheSupported(downType, down->dims[1])) return false;
+        observed.weightType = fastllm::DataType::DATA_GGUF_FORMAT;
+        observed.gateGgmlType = gateType;
+        observed.downGgmlType = downType;
+        observed.hidden = gate->dims[1];
+        observed.inter = down->dims[1];
+        observed.gateBytes = gate->GetBytes();
+        observed.downBytes = down->GetBytes();
+        observed.downOffset = AlignUp(observed.gateBytes, 16);
+        observed.scalesOffset = AlignUp(observed.downOffset + observed.downBytes, 16);
+        observed.recordStride = AlignUp(observed.scalesOffset, 128);
+        return observed.gateBytes == size_t(gate->dims[0]) * ggml_row_size(static_cast<ggml_type>(gateType), gate->dims[1]) &&
+            observed.downBytes == size_t(down->dims[0]) * ggml_row_size(static_cast<ggml_type>(downType), down->dims[1]) &&
+            (!expected || (expected->weightType == observed.weightType &&
+             expected->gateGgmlType == observed.gateGgmlType &&
+             expected->downGgmlType == observed.downGgmlType &&
+             expected->hidden == observed.hidden && expected->inter == observed.inter &&
+             expected->gateBytes == observed.gateBytes && expected->downBytes == observed.downBytes));
+    }
     if (gate == nullptr || down == nullptr ||
         (gate->dataType != fastllm::DataType::NVFP4_BLOCK_16_E4M3 &&
+         gate->dataType != fastllm::DataType::NVFP4_BLOCK_16_E4M3_PACKED &&
          gate->dataType != fastllm::DataType::FP8_E4M3 &&
          gate->dataType != fastllm::DataType::FP8_E4M3_BLOCK_128 &&
          gate->dataType != fastllm::DataType::NVFP4_BLOCK_32_E8M0) ||
@@ -413,7 +773,8 @@ bool ValidateWeightPair(fastllm::Data *gate, fastllm::Data *down,
         gate->dataDevice != fastllm::DataDevice::CPU ||
         down->dataDevice != fastllm::DataDevice::CPU ||
         ((gate->cpuData == nullptr || down->cpuData == nullptr) &&
-         (gate->dataType != fastllm::DataType::NVFP4_BLOCK_32_E8M0 ||
+         ((gate->dataType != fastllm::DataType::NVFP4_BLOCK_32_E8M0 &&
+           gate->dataType != fastllm::DataType::NVFP4_BLOCK_16_E4M3_PACKED) ||
           gate->numasData.empty() || down->numasData.empty())) ||
         gate->dims.size() != 2 || down->dims.size() != 2 ||
         gate->dims[0] <= 0 || gate->dims[1] <= 0 ||
@@ -535,11 +896,15 @@ void ReleaseDeviceCache(DeviceCache &cache) {
     if (cache.device >= 0) {
         cudaSetDevice(cache.device);
     }
+    if (cache.admissionStream) cudaStreamSynchronize(cache.admissionStream);
     cache.hybrid.reset();
     cache.verify.reset();
+    cache.batchHybrid.reset();
     cache.decode.reset();
     cudaFree(cache.records);
+    cudaFree(cache.slotOffsets);
     cudaFree(cache.keyToSlot);
+    cudaFreeHost(cache.hostKeyToSlot);
     cudaFree(cache.slotKeys);
     cudaFree(cache.lastUsed);
     cudaFree(cache.step);
@@ -551,6 +916,11 @@ void ReleaseDeviceCache(DeviceCache &cache) {
     cudaFree(cache.totalMissCount);
     cudaFree(cache.fp8Pointers);
     cudaFree(cache.numaPointers);
+    cudaFree(cache.ggufWorkspace);
+    if (cache.admissionDone) cudaEventDestroy(cache.admissionDone);
+    if (cache.frequencyReadersDone) cudaEventDestroy(cache.frequencyReadersDone);
+    cudaFreeHost(cache.frequencyHostChanges);
+    if (cache.admissionStream) cudaStreamDestroy(cache.admissionStream);
     cache = DeviceCache();
 }
 
@@ -625,15 +995,29 @@ DeviceCache *GetDeviceCache(OffloadGroup &group) {
     }
     DeviceCache &cache = *entry;
     if (cache.ready || cache.attempted) {
+        // Cache payload and metadata become visible together. An external
+        // event dependency also makes later captured cache users wait safely.
+        if (cache.admissionDone) {
+            cudaStreamCaptureStatus capture;
+            checkCudaErrors("MoE cache update capture", cudaStreamIsCapturing(cudaStreamPerThread, &capture));
+            checkCudaErrors("MoE cache update dependency", cudaStreamWaitEvent(
+                cudaStreamPerThread, cache.admissionDone,
+                capture == cudaStreamCaptureStatusActive ? cudaEventWaitExternal : cudaEventWaitDefault));
+        }
         return cache.ready ? &cache : nullptr;
     }
     cache.attempted = true;
 
     const uint64_t budgetBytes = DeviceCacheBudgetBytes(device);
-    if (budgetBytes == 0) return nullptr;
+    // A zero per-device budget can still execute streamed decode misses. No
+    // resident payload or slots are allocated; all route lookups miss.
+    const bool streamOnly = budgetBytes == 0 && group.cpuDecodeReady &&
+        group.layout.weightType == fastllm::DataType::DATA_GGUF_FORMAT &&
+        group.sharedLayout.shards == 0;
+    if (budgetBytes == 0 && !streamOnly) return nullptr;
     size_t slots = RequestedSlots(
         group.layout.recordStride, group.totalRecords, budgetBytes);
-    if (slots < kMaxTopK) {
+    if (!streamOnly && slots < kMaxTopK) {
         std::fprintf(stderr,
             "[Fastllm] CUDA expert cache needs at least %d slots; "
             "requested %zu.\n", kMaxTopK, slots);
@@ -646,17 +1030,40 @@ DeviceCache *GetDeviceCache(OffloadGroup &group) {
     }
     const size_t reserveBytes = std::min(
         freeBytes, DeviceMemoryReserveBytes(totalBytes));
+    if (group.layout.weightType == fastllm::DataType::DATA_GGUF_FORMAT) {
+        // Allocate before capture; heterogeneous layers share the largest workspace.
+        for (const auto &layout : group.layerLayouts) {
+            cache.ggufWorkspaceBytes = std::max(cache.ggufWorkspaceBytes,
+                FastllmCudaMoeGGUFCacheWorkspaceBytes(layout.hidden, layout.inter));
+        }
+    }
     const size_t metadataBytes =
         group.totalRecords * sizeof(int32_t) +
         group.numaPointers.size() * sizeof(void *) +
-        slots * (sizeof(int32_t) + sizeof(unsigned long long) +
-            Fp8PointerTableCount(group.layout.weightType) * sizeof(void *)) + 4096;
+        group.totalRecords * (sizeof(int32_t) + sizeof(unsigned long long) + sizeof(uint64_t) +
+            Fp8PointerTableCount(group.layout.weightType) * sizeof(void *)) + 4096 +
+        cache.ggufWorkspaceBytes;
     size_t usableBytes = freeBytes > reserveBytes
         ? freeBytes - reserveBytes : 0;
     usableBytes = usableBytes > metadataBytes
         ? usableBytes - metadataBytes : 0;
-    slots = std::min(slots, usableBytes / group.layout.recordStride);
-    if (slots < kMaxTopK) {
+    fastllm::cuda::CacheSlotPlan slotPlan;
+    if (streamOnly) {
+        cache.layerSlots.resize(group.layerLayouts.size(), {0, 0});
+    } else if (!group.layerLayouts.empty()) {
+        std::vector<size_t> strides;
+        for (const auto &layout : group.layerLayouts) strides.push_back(layout.recordStride);
+        slotPlan = fastllm::cuda::PlanCacheSlots(strides, group.layout.experts,
+            std::min(uint64_t(usableBytes), budgetBytes), kMaxTopK);
+        slots = slotPlan.offsets.size();
+        cache.recordBytes = slotPlan.bytes;
+        cache.layerSlots = slotPlan.layers;
+        cache.hostSlotOffsets = slotPlan.offsets;
+    } else {
+        slots = std::min(slots, usableBytes / group.layout.recordStride);
+        cache.recordBytes = slots * group.layout.recordStride;
+    }
+    if (!streamOnly && slots < kMaxTopK) {
         std::fprintf(stderr,
             "[Fastllm] CUDA expert cache has insufficient free GPU "
             "memory after reserving %.3f GiB for runtime allocations.\n",
@@ -676,14 +1083,16 @@ DeviceCache *GetDeviceCache(OffloadGroup &group) {
         group.layout.recordStride, kMaxTopK, properties);
 
     bool initialized =
-        AllocateOne(reinterpret_cast<void **>(&cache.records),
-                    slots * group.layout.recordStride) &&
+        (cache.ggufWorkspaceBytes == 0 ||
+            AllocateOne(&cache.ggufWorkspace, cache.ggufWorkspaceBytes)) &&
+        (streamOnly || AllocateOne(reinterpret_cast<void **>(&cache.records),
+                    cache.recordBytes)) &&
         AllocateOne(reinterpret_cast<void **>(&cache.keyToSlot),
                     group.totalRecords * sizeof(int32_t)) &&
-        AllocateOne(reinterpret_cast<void **>(&cache.slotKeys),
-                    slots * sizeof(int32_t)) &&
-        AllocateOne(reinterpret_cast<void **>(&cache.lastUsed),
-                    slots * sizeof(unsigned long long)) &&
+        (streamOnly || AllocateOne(reinterpret_cast<void **>(&cache.slotKeys),
+                    slots * sizeof(int32_t))) &&
+        (streamOnly || AllocateOne(reinterpret_cast<void **>(&cache.lastUsed),
+                    slots * sizeof(unsigned long long))) &&
         AllocateOne(reinterpret_cast<void **>(&cache.step),
                     sizeof(unsigned long long)) &&
         AllocateOne(reinterpret_cast<void **>(&cache.routeSlots),
@@ -700,10 +1109,10 @@ DeviceCache *GetDeviceCache(OffloadGroup &group) {
                     sizeof(unsigned long long)) &&
         cudaMemsetAsync(cache.keyToSlot, 0xff,
             group.totalRecords * sizeof(int32_t), cudaStreamPerThread) == cudaSuccess &&
-        cudaMemsetAsync(cache.slotKeys, 0xff,
-            slots * sizeof(int32_t), cudaStreamPerThread) == cudaSuccess &&
-        cudaMemsetAsync(cache.lastUsed, 0,
-            slots * sizeof(unsigned long long), cudaStreamPerThread) == cudaSuccess &&
+        (streamOnly || cudaMemsetAsync(cache.slotKeys, 0xff,
+            slots * sizeof(int32_t), cudaStreamPerThread) == cudaSuccess) &&
+        (streamOnly || cudaMemsetAsync(cache.lastUsed, 0,
+            slots * sizeof(unsigned long long), cudaStreamPerThread) == cudaSuccess) &&
         cudaMemsetAsync(cache.step, 0,
             sizeof(unsigned long long), cudaStreamPerThread) == cudaSuccess &&
         cudaMemsetAsync(cache.hitCount, 0,
@@ -711,6 +1120,11 @@ DeviceCache *GetDeviceCache(OffloadGroup &group) {
         cudaMemsetAsync(cache.totalMissCount, 0,
             sizeof(unsigned long long), cudaStreamPerThread) == cudaSuccess &&
         PrepareFp8SlotPointers(cache, group.layout);
+    if (initialized && !slotPlan.offsets.empty()) {
+        const size_t bytes = slots * sizeof(uint64_t);
+        initialized = AllocateOne(reinterpret_cast<void **>(&cache.slotOffsets), bytes) &&
+            cudaMemcpy(cache.slotOffsets, slotPlan.offsets.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+    }
     if (initialized && !group.numaPointers.empty()) {
         std::vector<void *> pointers(group.numaPointers.size());
         for (size_t i = 0; initialized && i < pointers.size(); ++i) {
@@ -723,6 +1137,13 @@ DeviceCache *GetDeviceCache(OffloadGroup &group) {
             cudaMemcpy(cache.numaPointers, pointers.data(), bytes,
                        cudaMemcpyHostToDevice) == cudaSuccess;
     }
+    if (initialized && group.cpuDecodeReady) {
+        // Create the fence before any graph can capture this cache. A graph
+        // captured before the first asynchronous admission must wait on later
+        // admissions too, rather than retaining a fence-free cache path.
+        initialized = cudaEventCreateWithFlags(&cache.admissionDone, cudaEventDisableTiming) == cudaSuccess &&
+            cudaEventRecord(cache.admissionDone, cudaStreamPerThread) == cudaSuccess;
+    }
     if (!initialized) {
         std::fprintf(stderr,
             "[Fastllm] CUDA expert cache allocation or initialization failed: "
@@ -733,13 +1154,26 @@ DeviceCache *GetDeviceCache(OffloadGroup &group) {
         return nullptr;
     }
 
+    // Keep residency coherent for eager CPU planning, including mutations by
+    // ordinary cache calls and captured graphs. Failure only disables this
+    // optimization; the device lookup path remains available.
+    if (properties.canMapHostMemory &&
+        cudaHostAlloc(&cache.hostKeyToSlot, group.totalRecords * sizeof(int32_t),
+                      cudaHostAllocMapped) == cudaSuccess &&
+        cudaHostGetDevicePointer(&cache.mappedKeyToSlot, cache.hostKeyToSlot, 0) == cudaSuccess) {
+        std::fill_n(cache.hostKeyToSlot, group.totalRecords, -1);
+    } else {
+        cudaGetLastError();
+        cudaFreeHost(cache.hostKeyToSlot);
+        cache.hostKeyToSlot = cache.mappedKeyToSlot = nullptr;
+    }
     cache.ready = true;
 
     std::fprintf(stderr,
         "[Fastllm] %s GPU expert cache: %d slots, %.3f GiB, "
         "%zu records in mapped host storage; refill grid %d x %d.\n",
         FormatName(group.layout.weightType), cache.slots,
-        static_cast<double>(slots * group.layout.recordStride) /
+        static_cast<double>(cache.recordBytes) /
             (1024.0 * 1024.0 * 1024.0),
         group.totalRecords, cache.copyLaunch.blocks, cache.copyLaunch.threads);
     return &cache;
@@ -1254,56 +1688,91 @@ bool FastllmCudaPrepareMoeCache(
         return true;
     }
 
-    // V4.1 has no separate host snapshot: its compact representation is
-    // produced by NUMA registration and remains owned by the model.
-    if (layers[0].deepSeekV41) {
-        if (!registerNumaWeights) return false;
+    // Shared compact layouts come from NUMA registration. Ordinary GLM GGUF
+    // must instead be snapshotted before NUMA repacks the original blocks.
+    const bool canonicalGlmGGUF = layers[0].glm5 && layers[0].weights[2] &&
+        layers[0].weights[2]->dataType == fastllm::DataType::DATA_GGUF_FORMAT;
+    if ((layers[0].deepSeekV41 || layers[0].glm5) && !registerNumaWeights) return false;
+    const bool registerBeforeSnapshot = layers[0].deepSeekV41 ||
+        (layers[0].glm5 && !canonicalGlmGGUF);
+    if (registerBeforeSnapshot) {
         registerNumaWeights();
     }
     OffloadLayout layout;
     layout.experts = experts;
+    std::vector<OffloadLayout> layerLayouts;
+    layerLayouts.reserve(layerCount);
     bool first = true;
     for (int layer = 0; layer < layerCount; ++layer) {
         if (layers[layer].weights == nullptr ||
             layers[layer].weightsBatch != (experts + 1) * 2 ||
             layers[layer].deepSeekV41 != layers[0].deepSeekV41 ||
+            layers[layer].glm5 != layers[0].glm5 ||
             layers[layer].swigluLimit != layers[0].swigluLimit) {
             return false;
         }
+        OffloadLayout layerLayout;
         for (int expert = 0; expert < experts; ++expert) {
             const int position = (expert + 1) * 2;
             OffloadLayout observed;
-            if (!ValidateWeightPair(
+            const bool v41GGUF = layers[0].deepSeekV41 && layers[layer].weights[position] &&
+                layers[layer].weights[position]->dataType == fastllm::DATA_GGUF_FORMAT;
+            if (!(v41GGUF ? ValidateV41GGUFPair : ValidateWeightPair)(
                     layers[layer].weights[position],
                     layers[layer].weights[position + 1],
-                    first ? nullptr : &layout, observed)) {
+                    expert == 0 ? nullptr : &layerLayout, observed)) {
                 const fastllm::Data *gate =
                     layers[layer].weights[position];
                 const fastllm::Data *down =
                     layers[layer].weights[position + 1];
                 std::fprintf(stderr,
                     "[Fastllm] CUDA expert cache rejected layer %d expert %d: "
-                    "requires matching host-resident NVFP4 or FP8 weights "
-                    "and valid scales (gate dtype=%d, down dtype=%d).\n",
+                    "requires supported host-resident GGUF, NVFP4 or FP8 weights "
+                    "with matching layer layouts (gate dtype=%d, down dtype=%d).\n",
                     layer, expert,
                     gate == nullptr ? -1 : static_cast<int>(gate->dataType),
                     down == nullptr ? -1 : static_cast<int>(down->dataType));
                 return false;
             }
             if (layers[0].deepSeekV41 !=
-                (observed.weightType == fastllm::DataType::NVFP4_BLOCK_32_E8M0)) return false;
+                (observed.weightType == fastllm::DataType::NVFP4_BLOCK_32_E8M0 || v41GGUF)) return false;
+            const bool glmGGUF = layers[0].glm5 &&
+                observed.weightType == fastllm::DataType::DATA_GGUF_FORMAT;
+            if (layers[0].glm5 !=
+                (observed.weightType == fastllm::DataType::NVFP4_BLOCK_16_E4M3_PACKED || glmGGUF)) return false;
+            if (glmGGUF && !FastllmCudaMoeGlm5GGUFCacheSupported(
+                    observed.gateGgmlType, observed.downGgmlType, observed.hidden, observed.inter)) return false;
+            if (expert == 0) {
+                layerLayout = observed;
+                layerLayout.experts = experts;
+                layerLayout.deepSeekV41 = layers[0].deepSeekV41;
+                layerLayout.glm5 = layers[0].glm5;
+                layerLayout.swigluLimit = layers[0].swigluLimit;
+            }
             if (first) {
                 observed.experts = experts;
                 observed.deepSeekV41 = layers[0].deepSeekV41;
+                observed.glm5 = layers[0].glm5;
                 observed.swigluLimit = layers[0].swigluLimit;
                 layout = observed;
                 first = false;
+            } else if (observed.weightType == fastllm::DataType::DATA_GGUF_FORMAT && !layers[0].deepSeekV41) {
+                if (layout.weightType != observed.weightType) return false;
+                layout.recordStride = std::max(layout.recordStride, observed.recordStride);
+            } else {
+                OffloadLayout checked;
+                if (!(v41GGUF ? ValidateV41GGUFPair : ValidateWeightPair)(layers[layer].weights[position],
+                                        layers[layer].weights[position + 1], &layout, checked)) return false;
             }
         }
+        layerLayouts.push_back(layerLayout);
     }
 
     std::unique_ptr<OffloadGroup> group(new OffloadGroup());
     group->layout = layout;
+    if (layout.weightType == fastllm::DataType::DATA_GGUF_FORMAT) {
+        group->layerLayouts = std::move(layerLayouts);
+    }
     if (static_cast<size_t>(layerCount) >
             static_cast<size_t>(INT_MAX) /
                 static_cast<size_t>(experts)) {
@@ -1328,11 +1797,22 @@ bool FastllmCudaPrepareMoeCache(
     // including transiently during load; registration retains sole ownership.
     const auto *backend = FindExpertCacheBackend(layout.weightType);
     const auto *storage = backend ? backend->storage : nullptr;
-    const bool shareNuma = bool(registerNumaWeights);
+    // Borrow supported NUMA layouts; snapshot only formats whose CPU packing
+    // cannot yet be restored. GPU records always retain canonical GGUF bytes.
+    const bool shareNuma = bool(registerNumaWeights) &&
+                          (layout.weightType != fastllm::DataType::DATA_GGUF_FORMAT || layout.deepSeekV41);
+    const bool shareGGUF = bool(registerNumaWeights) &&
+        layout.weightType == fastllm::DATA_GGUF_FORMAT && !layout.deepSeekV41 && !layout.glm5 &&
+        CanShareGGUFWeights(layers, layerCount);
     if (shareNuma && (!storage || layout.recordStride > UINT32_MAX / kMaxTopK ||
                       !storage->plan(layout, group->sharedLayout))) return false;
     const size_t hostStride = shareNuma ? group->sharedLayout.auxiliaryBytes : layout.recordStride;
-    const size_t hostBytes = group->totalRecords * hostStride;
+    size_t hostBytes = 0;
+    for (int layer = 0; layer < layerCount; ++layer) {
+        group->layerHostOffsets.push_back(hostBytes);
+        hostBytes += size_t(experts) * (shareGGUF ? 0 :
+            (shareNuma ? hostStride : group->LayerLayout(layer).recordStride));
+    }
     void *host = nullptr;
     std::unique_ptr<void, decltype(&cudaFreeHost)> hostOwner(nullptr, cudaFreeHost);
     if (hostBytes) {
@@ -1355,22 +1835,25 @@ bool FastllmCudaPrepareMoeCache(
     }
     group->tableKeys.reserve(layerCount);
     std::vector<fastllm::Data *> expertWeights;
-    if (shareNuma) expertWeights.reserve(group->totalRecords * 2);
+    if (shareNuma || shareGGUF) expertWeights.reserve(group->totalRecords * 2);
     for (int layer = 0; layer < layerCount; ++layer) {
         group->tableKeys.push_back(layers[layer].weights[2]);
+        const auto &recordLayout = group->LayerLayout(layer);
         for (int expert = 0; expert < experts; ++expert) {
             const int position = (expert + 1) * 2;
             fastllm::Data *gate = layers[layer].weights[position];
             fastllm::Data *down = layers[layer].weights[position + 1];
             uint8_t *record = hostBytes ? group->hostRecords +
-                (size_t(layer) * experts + expert) * hostStride : nullptr;
-            if (shareNuma) {
+                group->layerHostOffsets[layer] + size_t(expert) *
+                    (shareNuma ? hostStride : recordLayout.recordStride) : nullptr;
+            if (shareNuma || shareGGUF) {
                 expertWeights.push_back(gate);
                 expertWeights.push_back(down);
-                storage->snapshot(layout, *gate, *down, record);
+                if (shareNuma) storage->snapshot(layout, *gate, *down, record);
             } else {
-                memcpy(record, gate->cpuData, layout.gateBytes);
-                memcpy(record + layout.downOffset, down->cpuData, layout.downBytes);
+                if (!group->layerLayouts.empty()) memset(record, 0, recordLayout.recordStride);
+                memcpy(record, gate->cpuData, recordLayout.gateBytes);
+                memcpy(record + recordLayout.downOffset, down->cpuData, recordLayout.downBytes);
                 if (layout.gateScaleBytes) {
                     memcpy(record + layout.scalesOffset, gate->scales.data(), layout.gateScaleBytes);
                     memcpy(record + layout.scalesOffset + layout.gateScaleBytes,
@@ -1379,24 +1862,38 @@ bool FastllmCudaPrepareMoeCache(
             }
         }
     }
-    if (shareNuma) {
+    if (shareGGUF) {
         registerNumaWeights();
+        if (!BindGGUFWeights(*group, expertWeights)) return false;
+        size_t sharedBytes = 0;
+        for (const auto &l : group->layerLayouts) sharedBytes += size_t(experts) * l.recordStride;
+        std::fprintf(stderr, "[Fastllm] GGUF expert cache shares %d NUMA shards per weight; "
+            "avoiding a %.3f GiB host weight snapshot.\n",
+            group->ggufSources.front().shards, double(sharedBytes) / (1ULL << 30));
+    }
+    if (shareNuma) {
+        if (!registerBeforeSnapshot) registerNumaWeights();
         if (!BindNumaWeights(*group, expertWeights, *storage)) {
             std::fprintf(stderr, "[Fastllm] CUDA expert cache requires matching pinned NUMA "
                          "shards after registration; using the configured MoE backend.\n");
             return false;
         }
-#ifdef USE_NUMAS
-        group->cpuDecodeReady = true;
-        for (int layer = 0; layer < layerCount; ++layer)
-            group->cpuDecodeReady &= fastllm::CanRunNumasMoeDecodeExperts(
-                layers[layer].weights, layers[layer].weightsBatch);
-#endif
         std::fprintf(stderr, "[Fastllm] %s expert cache shares %d NUMA shards per weight; "
                      "metadata uses %.3f GiB, avoiding a %.3f GiB host weight snapshot.\n",
                      FormatName(layout.weightType), group->sharedLayout.shards, double(hostBytes) / (1ULL << 30),
                      double(group->totalRecords * (layout.recordStride - hostStride)) / (1ULL << 30));
     }
+#ifdef USE_NUMAS
+    // Both shared shards and snapshot fallbacks must be ready before hybrid lookup.
+    if (registerNumaWeights) {
+        if (!shareNuma && !shareGGUF && layout.weightType == fastllm::DataType::DATA_GGUF_FORMAT)
+            registerNumaWeights();
+        group->cpuDecodeReady = true;
+        for (int layer = 0; layer < layerCount; ++layer)
+            group->cpuDecodeReady &= fastllm::CanRunNumasMoeDecodeExperts(
+                layers[layer].weights, layers[layer].weightsBatch);
+    }
+#endif
     OffloadGroup *rawGroup = group.get();
     for (int layer = 0; layer < layerCount; ++layer) {
         TableRegistry()[group->tableKeys[layer]] = {rawGroup, layer};
@@ -1419,18 +1916,60 @@ bool FastllmCudaCanRunMoeCache(
         return false;
     }
     OffloadGroup *group = FindGroup(weights, weightsBatch);
-    return group != nullptr && !group->layout.deepSeekV41 && GetDeviceCache(*group) != nullptr;
+    if (!group || group->layout.deepSeekV41 || group->layout.glm5) return false;
+    auto *cache = GetDeviceCache(*group);
+    return cache && cache->slots > 0;
 }
 
 bool FastllmCudaCanRunMoeHybrid(fastllm::Data **weights, int weightsBatch) {
     return FindHybridGroup(weights, weightsBatch) != nullptr;
 }
 
+bool FastllmCudaGetMoeGGUFResidents(fastllm::Data **weights, int experts,
+                                  FastllmCudaMoeGGUFResidents &view) {
+    view = {};
+    if (!weights || experts <= 0 || !weights[2]) return false;
+    OffloadGroup *group = nullptr;
+    int table = -1;
+    {
+        std::lock_guard<std::mutex> lock(RegistryMutex());
+        auto it = TableRegistry().find(weights[2]);
+        if (it == TableRegistry().end()) return false;
+        group = it->second.group;
+        table = it->second.layer;
+    }
+    const auto &layout = group->LayerLayout(table);
+    if (layout.weightType != fastllm::DATA_GGUF_FORMAT || layout.deepSeekV41 ||
+        layout.glm5 || experts > layout.experts) return false;
+    const int device = FastllmCudaGetDevice();
+    std::lock_guard<std::mutex> lock(group->mutex);
+    const auto it = group->deviceCaches.find(device);
+    if (it == group->deviceCaches.end() || !it->second) return false;
+    const auto &cache = *it->second;
+    if (!cache.ready || !cache.slots || !cache.hostKeyToSlot) return false;
+    // Both the mapped residency mirror and its payload must be visible to
+    // the host planner. The owning model has drained its preceding kernels.
+    if (cache.admissionDone) checkCudaErrors("MoE prefill cache residency",
+        cudaEventSynchronize(cache.admissionDone));
+    view.weights.assign(2*experts, nullptr);
+    view.gateType = layout.gateGgmlType; view.downType = layout.downGgmlType;
+    view.hidden = layout.hidden; view.inter = layout.inter;
+    const auto span = cache.layerSlots[table];
+    for (int e = 0; e < experts; ++e) {
+        const int slot = cache.hostKeyToSlot[table*layout.experts+e];
+        if (slot < span.begin || slot >= span.begin+span.count) continue;
+        const auto *record = cache.records + cache.hostSlotOffsets[slot];
+        view.weights[2*e] = record;
+        view.weights[2*e+1] = record+layout.downOffset;
+    }
+    return true;
+}
+
 bool FastllmCudaUseMoeHybrid(fastllm::Data **weights, int weightsBatch) {
     auto *group = FindHybridGroup(weights, weightsBatch);
     if (!group) return false;
     auto *cache = GetDeviceCache(*group);
-    return cache && (!cache->decode || !cache->decode->policy.UseGpu());
+    return cache && (cache->frequency || !cache->decode || !cache->decode->policy.UseGpu());
 }
 
 bool FastllmCudaCanRunMoeCacheSmallBatch(
@@ -1451,11 +1990,16 @@ bool FastllmCudaCanRunMoeCacheSmallBatch(
     if (!supportedInput) {
         return false;
     }
-    OffloadGroup *group = FindGroup(weights, weightsBatch);
-    return group != nullptr && (!group->layout.deepSeekV41 ||
+    int tableId = -1;
+    OffloadGroup *group = FindGroup(weights, weightsBatch, &tableId);
+    if (!group) return false;
+    const auto &layout = group->LayerLayout(tableId);
+    auto *cache = GetDeviceCache(*group);
+    return cache && (cache->slots > 0 ||
+           (cache->frequencyActive && group->cpuDecodeReady && input.dims[0] == 1)) &&
+           (!(layout.deepSeekV41 || layout.glm5) ||
            (input.dims[0] == 1 && input.dataType == fastllm::DataType::BFLOAT16)) &&
-           input.dims[1] == group->layout.hidden &&
-           GetDeviceCache(*group) != nullptr;
+           input.dims[1] == layout.hidden;
 }
 
 void FastllmCudaReleaseMoeCache(
@@ -1513,6 +2057,22 @@ void FastllmCudaReleaseMoeCache(
 }
 
 namespace {
+bool Glm5HybridShape(const OffloadLayout &l) {
+    return l.glm5 && l.hidden % 128 == 0 && l.inter % 128 == 0;
+}
+bool ComputeGlm5Cache(const fastllm::Data &input, fastllm::Data &gateOutput,
+        fastllm::Data &, const OffloadLayout &layout, const DeviceCache &cache,
+        const float *scores, int topk, float *perExpert) {
+    if (!Glm5HybridShape(layout) || input.dataType != fastllm::DataType::BFLOAT16 || !perExpert)
+        return false;
+    fastllm::cuda::glm5_cache::Gate<<<dim3(layout.inter / 128, topk), 1024, 0, cudaStreamPerThread>>>(
+        (const __nv_bfloat16 *)input.cudaData, cache.routeSlots, cache.records, scores,
+        (__nv_bfloat16 *)gateOutput.cudaData, layout.hidden, layout.inter, layout.recordStride, layout.swigluLimit);
+    fastllm::cuda::glm5_cache::Down<<<dim3(layout.hidden / 16, topk), 128, 0, cudaStreamPerThread>>>(
+        (const __nv_bfloat16 *)gateOutput.cudaData, cache.routeSlots, cache.records, perExpert,
+        layout.hidden, layout.inter, layout.recordStride, layout.downOffset);
+    return cudaGetLastError() == cudaSuccess;
+}
 bool ComputeNVFP4Cache(const fastllm::Data &input, fastllm::Data &gateOutput,
         fastllm::Data &output, const OffloadLayout &layout, const DeviceCache &cache,
         const float *scores, int topk, float *perExpert) {
@@ -1560,14 +2120,51 @@ bool ComputeV41Cache(const fastllm::Data &input, fastllm::Data &activation,
 }
 
 bool FP8HybridShape(const OffloadLayout &) { return true; }
+bool GGUFHybridShape(const OffloadLayout &layout) {
+    if (layout.glm5)
+        return FastllmCudaMoeGlm5GGUFCacheSupported(
+            layout.gateGgmlType, layout.downGgmlType, layout.hidden, layout.inter);
+    if (layout.deepSeekV41) {
+        fastllm::cuda::SharedExpertLayout plan;
+        return PlanSharedV41GGUF(layout, plan);
+    }
+    return FastllmCudaMoeGGUFCacheSupported(layout.gateGgmlType, layout.hidden) &&
+           FastllmCudaMoeGGUFCacheSupported(layout.downGgmlType, layout.inter);
+}
+
+bool ComputeGGUFExperts(const fastllm::Data &input, fastllm::Data &gateOutput,
+        fastllm::Data &output, const OffloadLayout &layout, const FastllmCudaMoeGGUFCacheView &view,
+        const float *scores, int topk, float *perExpert) {
+    if (layout.deepSeekV41)
+        return FastllmCudaMoeV41GGUFCacheCompute(input, gateOutput, view,
+            scores, topk, layout.swigluLimit, perExpert);
+    if (layout.glm5)
+        return FastllmCudaMoeGlm5GGUFCacheCompute(input, gateOutput, view,
+            scores, topk, layout.swigluLimit, perExpert);
+    return FastllmCudaMoeGGUFCacheCompute(input, gateOutput, output, view, scores, topk, perExpert);
+}
+
+bool ComputeGGUFCache(const fastllm::Data &input, fastllm::Data &gateOutput,
+        fastllm::Data &output, const OffloadLayout &layout, const DeviceCache &cache,
+        const float *scores, int topk, float *perExpert) {
+    const FastllmCudaMoeGGUFCacheView view{
+        cache.records, cache.routeSlots, layout.recordStride, layout.downOffset,
+        layout.gateGgmlType, layout.downGgmlType, layout.hidden, layout.inter,
+        cache.ggufWorkspace, cache.ggufWorkspaceBytes, cache.slotOffsets};
+    return ComputeGGUFExperts(input, gateOutput, output, layout, view, scores, topk, perExpert);
+}
 
 const ExpertCacheBackend *FindExpertCacheBackend(fastllm::DataType type) {
     static const SharedCacheStorage nvfp4{PlanSharedNVFP4, SnapshotNVFP4Metadata, BindSharedNVFP4};
     static const SharedCacheStorage v41{PlanSharedV41, SnapshotV41, BindSharedV41};
+    static const SharedCacheStorage glm5{PlanSharedGlm5, SnapshotV41, BindSharedGlm5};
     static const SharedCacheStorage fp8{PlanSharedFP8, SnapshotFP8Metadata, BindSharedFP8};
+    static const SharedCacheStorage v41GGUF{PlanSharedV41GGUF, SnapshotV41GGUF, BindSharedV41GGUF};
     static const ExpertCacheBackend backends[] = {
+        {fastllm::DataType::DATA_GGUF_FORMAT, GGUFHybridShape, &v41GGUF, ComputeGGUFCache},
         {fastllm::DataType::NVFP4_BLOCK_32_E8M0, FP8HybridShape, &v41, ComputeV41Cache},
         {fastllm::DataType::NVFP4_BLOCK_16_E4M3, SupportsNVFP4WideDecode, &nvfp4, ComputeNVFP4Cache},
+        {fastllm::DataType::NVFP4_BLOCK_16_E4M3_PACKED, Glm5HybridShape, &glm5, ComputeGlm5Cache},
         {fastllm::DataType::FP8_E4M3, FP8HybridShape, &fp8, ComputeFP8Cache},
         {fastllm::DataType::FP8_E4M3_BLOCK_128, FP8HybridShape, &fp8, ComputeFP8Cache},
     };
@@ -1576,16 +2173,30 @@ const ExpertCacheBackend *FindExpertCacheBackend(fastllm::DataType type) {
 }
 
 bool EnsureCachedExperts(OffloadGroup *group, DeviceCache *cache, int tableId,
-                         const int32_t *indices, int topk) {
+                         const int32_t *indices, int topk, cudaStream_t stream = cudaStreamPerThread,
+                         const uint8_t *stagedRecord = nullptr, int stagedExpert = -1,
+                         bool stagedNuma = false) {
+    if (cache->slots == 0) return false;
+    cache->frequencyResidencyDirty = true;
     const auto &layout = group->layout;
+    const auto span = cache->layerSlots.empty() ? fastllm::cuda::CacheSlotSpan{0, cache->slots} :
+        cache->layerSlots[tableId];
     const fastllm::cuda::ExpertCacheView metadata{
         cache->keyToSlot, cache->slotKeys, cache->lastUsed, cache->step,
-        cache->hitCount, cache->totalMissCount, cache->slots};
+        cache->hitCount, cache->totalMissCount, cache->slots, cache->mappedKeyToSlot,
+        span.begin, span.count};
     if (!fastllm::cuda::EnsureExpertCache<kMaxTopK>(
             metadata, indices, tableId * layout.experts, layout.experts, topk,
             cache->routeSlots, cache->missExperts, cache->missSlots, cache->missCount,
-            cache->ensureThreads, cudaStreamPerThread)) return false;
+            cache->ensureThreads, stream)) return false;
     const auto &shared = group->sharedLayout;
+    if (!group->ggufSources.empty()) {
+        const auto &source = group->ggufSources[tableId];
+        return fastllm_gguf_restore::CopyRecords(source,
+            cache->numaPointers + size_t(tableId) * layout.experts * 2 * source.shards,
+            cache->records, stream, cache->missExperts, cache->missSlots,
+            cache->missCount, cache->slotOffsets, 0, stagedRecord, stagedExpert, nullptr, stagedNuma) == cudaSuccess;
+    }
     if (shared.shards > 0) {
         void *const *pointers = cache->numaPointers +
             size_t(tableId) * layout.experts * 2 * shared.shards;
@@ -1593,15 +2204,15 @@ bool EnsureCachedExperts(OffloadGroup *group, DeviceCache *cache, int tableId,
             size_t(tableId) * layout.experts * shared.auxiliaryBytes : nullptr;
         return fastllm::cuda::CopySharedExpertRecords(shared, pointers, metadata,
             cache->records, cache->missExperts, cache->missSlots, cache->missCount,
-            topk, cache->copyLaunch, cudaStreamPerThread);
+            topk, cache->copyLaunch, stream);
     }
-    const uint8_t *sourceTable = group->deviceHostRecords +
-        size_t(tableId) * layout.experts * layout.recordStride;
+    const auto &recordLayout = group->LayerLayout(tableId);
+    const uint8_t *sourceTable = group->deviceHostRecords + group->layerHostOffsets[tableId];
     if (!fastllm::cuda::CopyRecords(
-            {sourceTable, cache->records, layout.recordStride,
-             layout.recordStride, layout.recordStride},
+            {sourceTable, cache->records, recordLayout.recordStride,
+             layout.recordStride, recordLayout.recordStride, cache->slotOffsets, stagedRecord, stagedExpert},
             cache->missExperts, cache->missSlots, cache->missCount, topk,
-            cache->copyLaunch, cudaStreamPerThread)) return false;
+            cache->copyLaunch, stream)) return false;
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -1616,6 +2227,70 @@ __global__ void LookupHybridRoutes(const int32_t *indices, const int32_t *keys,
         result[r] = expert;
         result[resultStride + r] = slot >= 0 && slotKeys[slot] == key ? slot : -1;
     }
+}
+
+// Residency is resolved on the GPU; CPU misses never demand-fill a slot.
+__global__ void LookupFrequencyRoutes(const int32_t *indices, const int32_t *keys,
+        const int32_t *slotKeys, int32_t *result, int32_t *gpuIndices, int32_t *routeSlots,
+        unsigned long long *hits, unsigned long long *misses, int base, int experts, int topk) {
+    const int r = threadIdx.x;
+    const int expert = r < topk ? indices[r] : -1;
+    const int key = base + expert;
+    const int slot = expert >= 0 && expert < experts ? keys[key] : -1;
+    const bool resident = slot >= 0 && slotKeys[slot] == key;
+    const unsigned mask = __ballot_sync(0xffffffff, r < topk && resident);
+    if (r == 0) {
+        *hits += __popc(mask);
+        *misses += topk - __popc(mask);
+    }
+    if (r < topk) {
+        result[r] = expert;
+        result[kMaxTopK + r] = resident ? slot : -1;
+        gpuIndices[r] = resident ? expert : -1;
+        routeSlots[r] = resident ? slot : -1;
+    }
+}
+
+// Host residency was synchronized before planning. Touch the compact hit list
+// without a demand-fill lookup or an empty record-copy launch for each row.
+// Row-ordered ages preserve LRU ordering even for repeated expert slots.
+__global__ void TouchResidentRoutes(const int32_t *slots, const int32_t *routes,
+        unsigned long long *lastUsed, unsigned long long *step,
+        unsigned long long *hitCount, int hits, int rows, int topk) {
+    __shared__ unsigned long long base;
+    if (threadIdx.x == 0) {
+        base = *step;
+        *step = base + rows;
+        *hitCount += hits;
+    }
+    __syncthreads();
+    for (int r = threadIdx.x; r < hits; r += blockDim.x)
+        atomicMax(lastUsed + slots[r], base + routes[r] / topk + 1);
+}
+
+// Update the device mapping and its host-visible mirror together. Call only
+// after the admitted payload and all readers of the previous record are done.
+__device__ void PublishAdmission(int32_t *keys, int32_t *slotKeys,
+        int32_t *mappedKeys, unsigned long long *lastUsed,
+        int key, int slot, unsigned long long age) {
+    const int old = slotKeys[slot];
+    if (old >= 0) {
+        keys[old] = -1;
+        if (mappedKeys) mappedKeys[old] = -1;
+    }
+    keys[key] = slot;
+    slotKeys[slot] = key;
+    lastUsed[slot] = age;
+    if (mappedKeys) mappedKeys[key] = slot;
+}
+
+__global__ void PublishCacheAdmissions(int32_t *keys, int32_t *slotKeys,
+        int32_t *mappedKeys, unsigned long long *lastUsed, unsigned long long *step,
+        const int32_t *changes, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    PublishAdmission(keys, slotKeys, mappedKeys, lastUsed,
+        changes[i], changes[count + i], atomicAdd(step, 1ULL) + 1);
 }
 
 // Run after current GPU experts finish reading their slots. Protect/touch
@@ -1674,11 +2349,125 @@ double HybridNowUs() {
 
 } // namespace
 
+static void PrepareFrequencyPolicy(OffloadGroup *group, DeviceCache *cache) {
+    if (!cache->frequency) {
+        std::vector<int> keys(group->totalRecords), slots(cache->slots);
+        std::vector<uint64_t> recordBytes(group->totalRecords);
+        std::unordered_map<int, int> partitions;
+        for (int layer = 0; layer < int(group->tableKeys.size()); ++layer) {
+            const auto span = cache->layerSlots[layer];
+            const auto bytes = group->LayerLayout(layer).recordStride;
+            const int id = partitions.emplace(span.begin, partitions.size()).first->second;
+            std::fill_n(recordBytes.begin() + layer * group->layout.experts, group->layout.experts, bytes);
+            std::fill_n(keys.begin() + layer * group->layout.experts, group->layout.experts, id);
+            std::fill_n(slots.begin() + span.begin, span.count, id);
+        }
+        const auto config = fastllm::GetMoeCacheConfig();
+        cache->frequency = std::make_unique<fastllm::MoeFrequencyPolicy>(
+            std::move(keys), std::move(slots), group->tableKeys.size(), config, std::move(recordBytes));
+        cache->frequencyGroup = group;
+        std::fprintf(stderr, "[Fastllm] MoE global frequency cuda:%d: half-life %.3g, interval %d, "
+            "max replacements %d, max bytes %llu, min heat %.3g, margin %.3g, factor %.3g, "
+            "residence %d, prefill prior %.3g, rank by bytes %d.\n",
+            cache->device, config.halfLife, config.updateInterval, config.maxReplacements,
+            (unsigned long long)config.maxBytes, config.minHeat, config.replacementMargin,
+            config.replacementFactor, config.minimumResidence, config.prefillPrior, int(config.rankByBytes));
+    }
+    if (cache->frequencyResidencyDirty) {
+        std::vector<int> owners(cache->slots);
+        if (!owners.empty()) checkCudaErrors("MoE frequency residency", cudaMemcpyAsync(owners.data(), cache->slotKeys,
+            owners.size() * sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+        checkCudaErrors("MoE frequency residency", cudaStreamSynchronize(cudaStreamPerThread));
+        cache->frequency->SetResidents(owners.data());
+        cache->frequencyResidencyDirty = false;
+    }
+}
+
+void FastllmCudaPlanMoeGGUFPrefill(fastllm::Data **weights, int experts,
+        const int32_t *indices, const float *scores, int rows, int topk,
+        const std::unordered_set<int> &selected, FastllmCudaMoeGGUFPrefillPlan &plan) {
+    plan = {};
+    if (!weights || experts <= 0 || !weights[2] || !indices || !scores || rows <= 0 || topk <= 0) return;
+    OffloadGroup *group = nullptr;
+    int table = -1;
+    {
+        std::lock_guard<std::mutex> lock(RegistryMutex());
+        const auto it = TableRegistry().find(weights[2]);
+        if (it == TableRegistry().end()) return;
+        group = it->second.group; table = it->second.layer;
+    }
+    const auto &layout = group->LayerLayout(table);
+    if (layout.weightType != fastllm::DATA_GGUF_FORMAT || layout.deepSeekV41 ||
+        layout.glm5 || experts > layout.experts) return;
+    std::lock_guard<std::mutex> lock(group->mutex);
+    const auto it = group->deviceCaches.find(FastllmCudaGetDevice());
+    if (it == group->deviceCaches.end() || !it->second) return;
+    auto *cache = it->second.get();
+    if (!cache->ready || !cache->slots || !cache->hostKeyToSlot) return;
+    PrepareFrequencyPolicy(group, cache);
+    const int base = table * layout.experts;
+    std::vector<int> counts(layout.experts, 0), active(layout.experts, 0), lastRow(layout.experts, -1);
+    for (int row = 0; row < rows; ++row) for (int k = 0; k < topk; ++k) {
+        const int r = row * topk + k, e = indices[r];
+        if (e < 0 || e >= experts) continue;
+        active[e] = 1;
+        if (scores[r] == 0 || lastRow[e] == row) continue;
+        lastRow[e] = row; ++counts[e];
+    }
+    auto &policy = *cache->frequency;
+    policy.ObservePrefill(base, counts, rows);
+    std::vector<int> candidates;
+    for (int e : selected) {
+        --e;
+        // EP decode reads each expert on its designated rank. A dynamic
+        // prefill worker may compute another rank's miss, but must not fill
+        // a cache slot that subsequent decode cannot find.
+        if (e >= 0 && e < experts && counts[e] &&
+            e % cache->prefillOwnerCount == cache->prefillOwnerRank)
+            candidates.push_back(e);
+    }
+    std::sort(candidates.begin(), candidates.end(), [&](int a, int b) {
+        const float left = policy.Score(base + a), right = policy.Score(base + b);
+        return left != right ? left > right : a < b;
+    });
+    plan.weights.assign(2 * experts, nullptr);
+    plan.cache = cache;
+    for (int e : candidates) {
+        const auto admission = policy.SelectPrefill(base + e, base, active);
+        if (admission.key < 0) continue;
+        policy.Admit(table, admission);
+        auto *record = cache->records + cache->hostSlotOffsets[admission.slot];
+        plan.weights[2 * e] = record;
+        plan.weights[2 * e + 1] = record + layout.downOffset;
+        plan.keys.push_back(admission.key); plan.slots.push_back(admission.slot);
+    }
+}
+
+void FastllmCudaPublishMoeGGUFPrefill(const FastllmCudaMoeGGUFPrefillPlan &plan) {
+    if (plan.keys.empty()) return;
+    auto &cache = *static_cast<DeviceCache *>(plan.cache);
+    auto &buffer = cache.prefillChanges;
+    const int count = plan.keys.size();
+    buffer.dataType = fastllm::INT32;
+    buffer.Resize({2, count}); buffer.ToDevice(fastllm::CUDA, {cache.device}, false); buffer.Allocate(false);
+    auto *changes = static_cast<int32_t *>(buffer.cudaData);
+    checkCudaErrors("MoE prefill admission keys", cudaMemcpyAsync(changes, plan.keys.data(),
+        count * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
+    checkCudaErrors("MoE prefill admission slots", cudaMemcpyAsync(changes + count, plan.slots.data(),
+        count * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
+    PublishCacheAdmissions<<<(count + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+        cache.keyToSlot, cache.slotKeys, cache.mappedKeyToSlot, cache.lastUsed, cache.step, changes, count);
+    checkCudaErrors("MoE prefill admission", cudaGetLastError());
+    if (cache.admissionDone) checkCudaErrors("MoE prefill admission fence",
+        cudaEventRecord(cache.admissionDone, cudaStreamPerThread));
+}
+
 struct FastllmCudaMoeExpertParallel {
     static constexpr int maxRows = FASTLLM_CUDA_MOE_CACHE_MAX_BATCH;
     static constexpr int maxRoutes = maxRows * kMaxTopK;
     struct Rank {
-        fastllm::Data ids, selected, scores, owners, lookup, gate;
+        fastllm::Data ids, selected, scores, owners, lookup, gate, inputFloat;
+        fastllm::Data batchSlots, batchRoutes, batchWorkspace;
         float *host = nullptr, *device = nullptr;
         int32_t *routes = nullptr;
         cudaEvent_t done = nullptr, copyStart = nullptr, copyEnd = nullptr;
@@ -1688,7 +2477,11 @@ struct FastllmCudaMoeExpertParallel {
         DeviceCache *cache = nullptr;
         std::vector<unsigned> heat;
         fastllm::MoeDecodeScheduler::Estimate refill;
-        uint64_t calls = 0, gpuRoutes = 0, admissions = 0;
+        uint64_t calls = 0, gpuRoutes = 0, admissions = 0, residentRoutes = 0;
+        std::unique_ptr<DecodeOverlapWorkspace> overlap;
+        int overlapAttempted = 0;
+        std::vector<int> missedExperts, reuse;
+        std::array<int, maxRoutes> stagedSlots;
 
         float *CpuOutput() { return host + maxRows * hidden; }
         float *GpuOutput() { return device + size_t(maxRoutes) * hidden; }
@@ -1697,14 +2490,22 @@ struct FastllmCudaMoeExpertParallel {
         float *Scores() { return reinterpret_cast<float *>(Resident() + maxRoutes); }
         int32_t *Selected() { return reinterpret_cast<int32_t *>(Scores() + maxRoutes); }
         int32_t *Owners() { return Selected() + maxRoutes; }
+        int32_t *PrefetchIds() { return Owners() + maxRoutes; }
+        int32_t *BatchSlots() { return PrefetchIds() + maxRoutes; }
+        int32_t *BatchRoutes() { return BatchSlots() + maxRoutes; }
 
         ~Rank() {
             int previous = 0;
             cudaGetDevice(&previous);
             if (cudaDevice >= 0) cudaSetDevice(cudaDevice);
-            if (pending) cudaEventSynchronize(done);
+            if (pending) {
+                cudaEventSynchronize(done);
+                if (admitted) cudaEventSynchronize(copyEnd);
+            }
+            overlap.reset();
             ids.FreeSpace(); selected.FreeSpace(); scores.FreeSpace();
-            owners.FreeSpace(); lookup.FreeSpace(); gate.FreeSpace();
+            owners.FreeSpace(); lookup.FreeSpace(); gate.FreeSpace(); inputFloat.FreeSpace();
+            batchSlots.FreeSpace(); batchRoutes.FreeSpace(); batchWorkspace.FreeSpace();
             cudaFreeHost(host); cudaFreeHost(routes); cudaFree(device);
             if (done) cudaEventDestroy(done);
             if (copyStart) cudaEventDestroy(copyStart);
@@ -1715,7 +2516,9 @@ struct FastllmCudaMoeExpertParallel {
         bool Prepare(int width) {
             if (pending) {
                 checkCudaErrors("EP completion", cudaEventSynchronize(done));
+                if (overlap) overlap->Observe();
                 if (admitted) {
+                    checkCudaErrors("EP admission completion", cudaEventSynchronize(copyEnd));
                     float ms = 0;
                     checkCudaErrors("EP refill timing", cudaEventElapsedTime(&ms, copyStart, copyEnd));
                     refill.Observe(ms * 1000);
@@ -1724,7 +2527,7 @@ struct FastllmCudaMoeExpertParallel {
             }
             // Peers read Selected() until the next routing rendezvous. Keep
             // routing storage stable when activation workspaces change size.
-            if (!routes && cudaMallocHost(&routes, 5 * maxRoutes * sizeof(int32_t)) != cudaSuccess)
+            if (!routes && cudaMallocHost(&routes, 8 * maxRoutes * sizeof(int32_t)) != cudaSuccess)
                 return false;
             if (hidden == width && host && device && done && copyStart && copyEnd) return true;
             cudaFreeHost(host); host = nullptr;
@@ -1745,8 +2548,10 @@ struct FastllmCudaMoeExpertParallel {
     int arrived = 0;
     uint64_t steps = 0, cpuRoutes = 0, multiGpuSteps = 0;
     fastllm::MoeDecodeScheduler::Estimate cpuTime;
+    std::vector<fastllm::MoeDecodeScheduler::Estimate> cpuExpert;
+    std::vector<fastllm::MoeDecodeOverlapScheduler::RankPlan> plans;
 
-    explicit FastllmCudaMoeExpertParallel(int count) {
+    explicit FastllmCudaMoeExpertParallel(int count) : plans(count) {
         for (int r = 0; r < count; ++r) ranks.emplace_back(new Rank());
     }
     void Barrier() {
@@ -1785,6 +2590,7 @@ FastllmCudaMoeExpertParallelStats FastllmCudaGetMoeExpertParallelStats(
     for (const auto &rank : state.ranks) {
         result.gpuRoutes.push_back(rank->gpuRoutes);
         result.admissions.push_back(rank->admissions);
+        result.residentRoutes.push_back(rank->residentRoutes);
     }
     return result;
 }
@@ -1804,19 +2610,35 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
     int device = -1;
     cudaGetDevice(&device);
     work.ready = FastllmCudaMoeCacheRequested() && SupportedCacheInput(input) &&
-        input.dataType == FLOAT32 &&
         cudaStreamIsCapturing(cudaStreamPerThread, &capture) == cudaSuccess &&
         capture == cudaStreamCaptureStatusNone;
     work.group = work.ready ? FindHybridGroup(weights, weightsBatch, &work.table) : nullptr;
-    work.ready = work.ready && work.group && !work.group->layout.deepSeekV41 &&
-        input.dims[1] == work.group->layout.hidden &&
+    work.ready = work.ready && work.group && !work.group->layout.deepSeekV41 && !work.group->layout.glm5 &&
+        input.dims[1] == work.group->LayerLayout(work.table).hidden &&
         (work.cudaDevice < 0 || work.cudaDevice == device);
     if (work.ready) {
         work.cudaDevice = device;
         work.rows = input.dims[0];
         work.ready = work.Prepare(input.dims[1]);
     }
+    // CPU experts and the per-expert reduction consume FP32. Convert the
+    // small activation batch once per rank, retaining the buffer until its
+    // completion event; both CPU and GPU experts then see the same values.
+    const Data *expertInput = &input;
+    if (work.ready && input.dataType != FLOAT32) {
+        work.inputFloat.Resize(input.dims);
+        work.inputFloat.ToDevice(CUDA, std::vector<int>{device}, false);
+        work.inputFloat.Allocate(false);
+        work.ready = input.dataType == FLOAT16
+            ? FastllmHalfToFloat(input.cudaData, work.inputFloat.cudaData, input.Count(0))
+            : FastllmBF16ToFloat(input.cudaData, work.inputFloat.cudaData, input.Count(0));
+        expertInput = &work.inputFloat;
+    }
     work.cache = work.ready ? GetDeviceCache(*work.group) : nullptr;
+    if (work.cache) {
+        work.cache->prefillOwnerRank = rank;
+        work.cache->prefillOwnerCount = count;
+    }
     if (rank == 0 && work.ready) {
         work.ready = PackedCacheRows(index) && PackedCacheRows(score) &&
             index.dims[0] == work.rows && index.dims == score.dims &&
@@ -1830,12 +2652,18 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
                 routes * sizeof(int32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread));
             checkCudaErrors("EP scores", cudaMemcpyAsync(work.Scores(), score.cudaData,
                 routes * sizeof(float), cudaMemcpyDeviceToHost, cudaStreamPerThread));
-            checkCudaErrors("EP input", cudaMemcpyAsync(work.host, input.cudaData,
+            checkCudaErrors("EP input", cudaMemcpyAsync(work.host, expertInput->cudaData,
                 work.rows * work.hidden * sizeof(float), cudaMemcpyDeviceToHost, cudaStreamPerThread));
             checkCudaErrors("EP routing", cudaStreamSynchronize(cudaStreamPerThread));
             for (int r = 0; r < routes; ++r)
                 work.ready &= work.Indices()[r] >= 0 && work.Indices()[r] < work.group->layout.experts;
         }
+    }
+    if (rank != 0 && work.cache && work.cache->hostKeyToSlot) {
+        // The last EP event alone is insufficient: prefill or a replayed
+        // ordinary cache graph may have changed residency since that event.
+        // Rank 0 already drains this stream with the input/route readback.
+        checkCudaErrors("EP host residency", cudaStreamSynchronize(cudaStreamPerThread));
     }
     state.Barrier();
     bool ready = root.ready, anyCache = false;
@@ -1848,10 +2676,18 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
     }
     // A second rendezvous protects the shared validation fields from the next
     // layer when one rank rejects before the others have inspected them.
-    if (!ready || !anyCache) { state.Barrier(); return false; }
+    if (!ready || !anyCache) {
+        // A peer or invalid route tensor can reject after this rank queued
+        // its conversion. Finish it before fallback may recycle the input.
+        if (expertInput != &input)
+            checkCudaErrors("EP rejected input", cudaStreamSynchronize(cudaStreamPerThread));
+        state.Barrier();
+        return false;
+    }
     const int topk = root.topk, hidden = root.hidden;
     const int rows = root.rows, routes = rows * topk;
-    const auto &layout = root.group->layout;
+    const auto &layout = root.group->LayerLayout(root.table);
+    const bool batchGGUF = layout.weightType == DATA_GGUF_FORMAT;
     const double cpuBudget = state.cpuTime.us;
     auto allocate = [&](Data &tensor, DataType type, std::vector<int> shape) {
         tensor.dataType = type;
@@ -1860,7 +2696,7 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
         tensor.Allocate(false);
     };
     allocate(work.ids, INT32, {rows, topk});
-    allocate(work.selected, INT32, {rows, topk});
+    if (!batchGGUF) allocate(work.selected, INT32, {rows, topk});
     allocate(work.scores, FLOAT32, {rows, topk});
     allocate(work.owners, INT32, {rows, topk});
     allocate(work.lookup, INT32, {2 * maxRoutes});
@@ -1875,15 +2711,27 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
         routes * sizeof(float), cudaMemcpyHostToDevice, cudaStreamPerThread));
     int candidate = -1;
     if (work.cache) {
-        checkCudaErrors("EP route upload", cudaMemcpyAsync(work.ids.cudaData, work.Selected(),
+        // Selected() is changed below as misses are assigned to the CPU.
+        // Its upload used to be drained by the residency round trip; retain
+        // a stable staging copy now that planning no longer waits for it.
+        std::copy_n(work.Selected(), routes, work.PrefetchIds());
+        checkCudaErrors("EP route upload", cudaMemcpyAsync(work.ids.cudaData, work.PrefetchIds(),
             routes * sizeof(int32_t), cudaMemcpyHostToDevice, cudaStreamPerThread));
-        LookupHybridRoutes<<<1, 256, 0, cudaStreamPerThread>>>(
-            static_cast<int32_t *>(work.ids.cudaData), work.cache->keyToSlot, work.cache->slotKeys,
-            static_cast<int32_t *>(work.lookup.cudaData), work.table * layout.experts, layout.experts, routes, maxRoutes);
-        checkCudaErrors("EP residency", cudaMemcpyAsync(work.Resident(),
-            static_cast<int32_t *>(work.lookup.cudaData) + maxRoutes,
-            routes * sizeof(int32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread));
-        checkCudaErrors("EP residency", cudaStreamSynchronize(cudaStreamPerThread));
+        if (work.cache->hostKeyToSlot) {
+            for (int r = 0; r < routes; ++r) {
+                const int expert = work.Selected()[r];
+                work.Resident()[r] = expert < 0 ? -1 :
+                    work.cache->hostKeyToSlot[work.table * layout.experts + expert];
+            }
+        } else {
+            LookupHybridRoutes<<<1, 256, 0, cudaStreamPerThread>>>(
+                static_cast<int32_t *>(work.ids.cudaData), work.cache->keyToSlot, work.cache->slotKeys,
+                static_cast<int32_t *>(work.lookup.cudaData), work.table * layout.experts, layout.experts, routes, maxRoutes);
+            checkCudaErrors("EP residency", cudaMemcpyAsync(work.Resident(),
+                static_cast<int32_t *>(work.lookup.cudaData) + maxRoutes,
+                routes * sizeof(int32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+            checkCudaErrors("EP residency", cudaStreamSynchronize(cudaStreamPerThread));
+        }
         if (work.heat.size() != work.group->totalRecords) work.heat.assign(work.group->totalRecords, 0);
         unsigned bestHeat = 0;
         for (int r = 0; r < routes; ++r) {
@@ -1906,67 +2754,230 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
     } else {
         std::fill_n(work.Selected(), routes, -1);
     }
+    // Ordinary GGUF verification borrows immutable pinned weights, restoring
+    // CPU layouts during upload. Admission is separate from execution.
+    // One decision per unique expert gives every row the same CPU/GPU owner.
+    DecodeOverlapWorkspace *overlap = nullptr;
+    const int capacity = std::min(routes, (layout.experts + count - 1 - rank) / count);
+    if (capacity > 0 && work.cache &&
+        layout.weightType == DATA_GGUF_FORMAT && work.group->sharedLayout.shards == 0) {
+        if (work.overlapAttempted < capacity) {
+            work.overlapAttempted = capacity;
+            size_t stride = 0;
+            for (const auto &l : work.group->layerLayouts)
+                stride = std::max(stride, l.recordStride);
+            auto next = std::make_unique<DecodeOverlapWorkspace>();
+            if (next->Init(stride, work.group->tableKeys.size() *
+                    FastllmCudaMoeExpertParallel::maxRows, capacity, !work.group->ggufSources.empty())) {
+                if (work.overlap) next->layers = std::move(work.overlap->layers);
+                work.overlap = std::move(next);
+            } else (void)cudaGetLastError(); // Retain resident GPU + CPU fallback.
+        }
+        if (work.overlap && int(work.overlap->expertReady.size()) >= capacity)
+            overlap = work.overlap.get();
+    }
+    const int timingLayer = (rows - 1) * work.group->tableKeys.size() + work.table;
+    if (overlap) overlap->ConfigureLayout(*work.group, work.table, rows);
+    const int hits = std::count_if(work.Selected(), work.Selected() + routes,
+        [](int expert) { return expert >= 0; });
+    auto &missedExperts = work.missedExperts;
+    auto &reuse = work.reuse;
+    auto &stagedSlot = work.stagedSlots;
+    missedExperts.clear(); reuse.clear();
+    stagedSlot.fill(-1);
+    if (batchGGUF) {
+        for (int r = 0; r < routes; ++r) {
+            if (work.Selected()[r] >= 0) continue;
+            const int expert = work.Indices()[r];
+            if (expert % count != rank) continue;
+            auto found = std::find(missedExperts.begin(), missedExperts.end(), expert);
+            if (found == missedExperts.end()) { missedExperts.push_back(expert); reuse.push_back(1); }
+            else ++reuse[found - missedExperts.begin()];
+        }
+        // Spend PCIe bytes first on experts reused by the most verifier rows.
+        for (int i = 0; i < int(reuse.size()); ++i)
+            for (int j = i + 1; j < int(reuse.size()); ++j)
+                if (reuse[j] > reuse[i]) {
+                    std::swap(reuse[i], reuse[j]);
+                    std::swap(missedExperts[i], missedExperts[j]);
+                }
+    }
+    // Each rank publishes its own inputs; rank 0 fills selected after the
+    // rendezvous. The fixed-size plan vector is also used for single-rank EP.
+    auto &plan = state.plans[rank];
+    plan = {overlap ? &overlap->layers[timingLayer] : nullptr,
+        hits, int(reuse.size()), reuse.data(), 0};
+    // Submit the independent shared branch before either rank starts CPU
+    // expert jobs. Callbacks may lazily prepare CPU-side state, so do not run
+    // arbitrary callbacks while the shared NUMA worker pool is active.
+    if (launchParallel) launchParallel();
+    checkCudaErrors("EP restore device", cudaSetDevice(device));
     state.Barrier();
+    if (batchGGUF) {
+        if (rank == 0) {
+            if (count == 1) {
+                if (overlap) plan.selected = overlap->layers[timingLayer].SelectMisses(reuse.size(), hits, reuse.data());
+            } else {
+                state.cpuExpert.resize(root.group->tableKeys.size() * FastllmCudaMoeExpertParallel::maxRows);
+                fastllm::MoeDecodeOverlapScheduler::SelectParallelMisses(state.plans, state.cpuExpert[timingLayer]);
+            }
+            for (int owner = 0; owner < count; ++owner) {
+                auto &other = *state.ranks[owner];
+                for (int i = 0; i < state.plans[owner].selected; ++i)
+                    for (int r = 0; r < routes; ++r)
+                        if (other.Indices()[r] == other.missedExperts[i]) other.stagedSlots[r] = i;
+            }
+        }
+        // Publish one ownership plan before either GPU or the shared NUMA
+        // pool starts. No expert is uploaded or computed on both ranks.
+        if (count > 1) state.Barrier();
+    }
+    const int staged = plan.selected;
+    const int stagedRoutes = std::count_if(stagedSlot.begin(), stagedSlot.begin() + routes,
+        [](int slot) { return slot >= 0; });
     int cpuCount = 0, activeRanks = 0;
     if (rank == 0) {
-        for (const auto &other : state.ranks) {
-            activeRanks += std::any_of(other->Selected(), other->Selected() + routes,
-                [](int expert) { return expert >= 0; });
-        }
+        for (const auto &other : state.plans)
+            activeRanks += other.hits > 0 || other.selected > 0;
     }
     for (int r = 0; r < routes; ++r) {
         const int owner = work.Indices()[r] % count;
-        work.Owners()[r] = state.ranks[owner]->Selected()[r] >= 0 ? owner : -1;
+        auto &assigned = *state.ranks[owner];
+        work.Owners()[r] = assigned.Selected()[r] >= 0 || assigned.stagedSlots[r] >= 0 ? owner : -1;
         cpuCount += work.Owners()[r] < 0;
     }
-    allocate(output, FLOAT32, {rows, hidden});
-    checkCudaErrors("EP selected upload", cudaMemcpyAsync(work.selected.cudaData, work.Selected(),
-        routes * sizeof(int32_t), cudaMemcpyHostToDevice, cudaStreamPerThread));
-    checkCudaErrors("EP owner upload", cudaMemcpyAsync(work.owners.cudaData, work.Owners(),
-        routes * sizeof(int32_t), cudaMemcpyHostToDevice, cudaStreamPerThread));
-    const int gpuCount = std::count_if(work.Selected(), work.Selected() + routes,
-        [](int expert) { return expert >= 0; });
-    if (gpuCount) {
-        allocate(work.gate, FLOAT32, {topk, layout.inter});
-        // Snapshot residency for the entire verifier before any admission.
-        // Repeated experts consequently keep one owner across all rows and
-        // CPU rows can share weight reads in the grouped NUMA path.
-        for (int row = 0; row < rows; ++row) {
-            if (std::none_of(work.Selected() + row * topk,
-                    work.Selected() + (row + 1) * topk, [](int expert) { return expert >= 0; })) continue;
-            Data inputRow, outputRow;
-            inputRow.FakeFrom(input, size_t(row) * hidden * sizeof(float));
-            inputRow.Resize({1, hidden}); inputRow.dataDeviceIds = input.dataDeviceIds;
-            outputRow.FakeFrom(output, size_t(row) * hidden * sizeof(float));
-            outputRow.Resize({1, hidden}); outputRow.dataDeviceIds = output.dataDeviceIds;
-            AssertInFastLLM(EnsureCachedExperts(work.group, work.cache, work.table,
-                static_cast<int32_t *>(work.selected.cudaData) + row * topk, topk), "EP resident lookup failed.\n");
-            AssertInFastLLM(FindExpertCacheBackend(layout.weightType)->compute(inputRow, work.gate, outputRow,
-                layout, *work.cache, static_cast<float *>(work.scores.cudaData) + row * topk, topk,
-                work.GpuOutput() + size_t(row) * topk * hidden), "EP expert compute failed.\n");
+    const int gpuCount = hits + stagedRoutes;
+    std::array<int, maxRoutes + 1> stagedOffsets;
+    stagedOffsets[0] = hits;
+    if (batchGGUF && gpuCount) {
+        // Group resident routes by slot so neighboring CTAs reuse weight
+        // cache lines. Staged routes are grouped by their individual DMA.
+        int at = 0;
+        for (int r = 0; r < routes; ++r)
+            if (work.Selected()[r] >= 0) work.BatchRoutes()[at++] = r;
+        std::sort(work.BatchRoutes(), work.BatchRoutes() + hits, [&](int a, int b) {
+            const int left = work.Resident()[a], right = work.Resident()[b];
+            return left != right ? left < right : a < b;
+        });
+        for (int i = 0; i < hits; ++i) work.BatchSlots()[i] = work.Resident()[work.BatchRoutes()[i]];
+        for (int i = 0; i < staged; ++i) {
+            for (int r = 0; r < routes; ++r) if (stagedSlot[r] == i) {
+                work.BatchSlots()[at] = i;
+                work.BatchRoutes()[at++] = r;
+            }
+            stagedOffsets[i + 1] = at;
         }
+        allocate(work.batchSlots, INT32, {routes});
+        allocate(work.batchRoutes, INT32, {routes});
+        const size_t bytes = FastllmCudaMoeGGUFCacheBatchWorkspaceBytes(hidden, layout.inter, rows, topk);
+        if (bytes) allocate(work.batchWorkspace, INT8, {int(bytes)});
     }
-    work.admitted = candidate >= 0 && cpuCount > 0;
-    if (work.admitted) {
-        checkCudaErrors("EP refill start", cudaEventRecord(work.copyStart, cudaStreamPerThread));
-        BuildHybridPrefetchRoutes<<<1, 32, 0, cudaStreamPerThread>>>(
-            static_cast<int32_t *>(work.ids.cudaData) + (candidate / topk) * topk,
-            work.cache->keyToSlot, work.cache->slotKeys,
-            static_cast<int32_t *>(work.lookup.cudaData), work.table * layout.experts,
-            layout.experts, topk, candidate % topk);
-        AssertInFastLLM(EnsureCachedExperts(work.group, work.cache, work.table,
-            static_cast<int32_t *>(work.lookup.cudaData), topk), "EP cache admission failed.\n");
-        checkCudaErrors("EP refill end", cudaEventRecord(work.copyEnd, cudaStreamPerThread));
-        ++work.admissions;
+    work.admitted = candidate >= 0 && work.cache->slots > 0 && cpuCount + stagedRoutes > 0;
+    if (work.admitted && !work.cache->admissionStream) {
+        checkCudaErrors("EP admission stream", cudaStreamCreateWithFlags(
+            &work.cache->admissionStream, cudaStreamNonBlocking));
     }
-    if (launchParallel) launchParallel();
-    checkCudaErrors("EP restore device", cudaSetDevice(device));
+    auto submitGpu = [&] {
+        const double dispatchStart = HybridNowUs();
+        allocate(output, FLOAT32, {rows, hidden});
+        if (!batchGGUF)
+            checkCudaErrors("EP selected upload", cudaMemcpyAsync(work.selected.cudaData, work.Selected(),
+                routes * sizeof(int32_t), cudaMemcpyHostToDevice, cudaStreamPerThread));
+        checkCudaErrors("EP owner upload", cudaMemcpyAsync(work.owners.cudaData, work.Owners(),
+            routes * sizeof(int32_t), cudaMemcpyHostToDevice, cudaStreamPerThread));
+        FastllmCudaMoeGGUFCacheView batchView{};
+        if (batchGGUF && gpuCount) {
+            checkCudaErrors("Verify slot upload", cudaMemcpyAsync(work.batchSlots.cudaData, work.BatchSlots(),
+                gpuCount * sizeof(int32_t), cudaMemcpyHostToDevice, cudaStreamPerThread));
+            checkCudaErrors("Verify row upload", cudaMemcpyAsync(work.batchRoutes.cudaData, work.BatchRoutes(),
+                gpuCount * sizeof(int32_t), cudaMemcpyHostToDevice, cudaStreamPerThread));
+            // An EP rank without a usable cache contributes CPU routes only.
+            batchView = {work.cache->records, static_cast<int32_t *>(work.batchSlots.cudaData),
+                layout.recordStride, layout.downOffset,
+                layout.gateGgmlType, layout.downGgmlType, hidden, layout.inter,
+                work.batchWorkspace.cudaData, size_t(work.batchWorkspace.GetBytes()), work.cache->slotOffsets};
+            batchView.routeMap = static_cast<int32_t *>(work.batchRoutes.cudaData);
+            batchView.routeCount = hits;
+        }
+        // Allocate before starting DMA: a growing scratch buffer may call
+        // cudaMalloc, which must not turn the first batch into a serial copy.
+        if (gpuCount) allocate(work.gate, FLOAT32, {batchGGUF ? routes : topk, layout.inter});
+        if (staged) overlap->PrepareCopy(0);
+        if (hits) {
+            if (overlap) checkCudaErrors("Verify resident start", cudaEventRecord(overlap->residentStart, cudaStreamPerThread));
+            if (batchGGUF) {
+                TouchResidentRoutes<<<1, 256, 0, cudaStreamPerThread>>>(
+                    batchView.routeSlots, batchView.routeMap, work.cache->lastUsed,
+                    work.cache->step, work.cache->hitCount, hits, rows, topk);
+                AssertInFastLLM(ComputeGGUFExperts(*expertInput, work.gate, output,
+                    layout, batchView, static_cast<float *>(work.scores.cudaData), topk,
+                    work.GpuOutput()), "Verify resident batch failed.\n");
+            } else {
+                // Snapshot residency for the entire verifier before any admission.
+                // Repeated experts consequently keep one owner across all rows and
+                // CPU rows can share weight reads in the grouped NUMA path.
+                for (int row = 0; row < rows; ++row) {
+                    if (std::none_of(work.Selected() + row * topk,
+                            work.Selected() + (row + 1) * topk, [](int expert) { return expert >= 0; })) continue;
+                    Data inputRow, outputRow;
+                    inputRow.FakeFrom(*expertInput, size_t(row) * hidden * sizeof(float));
+                    inputRow.Resize({1, hidden}); inputRow.dataDeviceIds = expertInput->dataDeviceIds;
+                    outputRow.FakeFrom(output, size_t(row) * hidden * sizeof(float));
+                    outputRow.Resize({1, hidden}); outputRow.dataDeviceIds = output.dataDeviceIds;
+                    AssertInFastLLM(EnsureCachedExperts(work.group, work.cache, work.table,
+                        static_cast<int32_t *>(work.selected.cudaData) + row * topk, topk), "EP resident lookup failed.\n");
+                    AssertInFastLLM(FindExpertCacheBackend(layout.weightType)->compute(inputRow, work.gate, outputRow,
+                        layout, *work.cache, static_cast<float *>(work.scores.cudaData) + row * topk, topk,
+                        work.GpuOutput() + size_t(row) * topk * hidden), "EP expert compute failed.\n");
+                }
+            }
+        }
+        if (hits && overlap)
+            checkCudaErrors("Verify resident done", cudaEventRecord(overlap->residentDone, cudaStreamPerThread));
+        if (staged) {
+            FastllmCudaMoeGGUFCacheView temporary{
+                overlap->records, nullptr, layout.recordStride, layout.downOffset,
+                layout.gateGgmlType, layout.downGgmlType, layout.hidden, layout.inter,
+                batchView.workspace, batchView.workspaceBytes};
+            // All calls retain the same input-row layout and Q8 prefix, even
+            // when each expert serves a different number of verifier rows.
+            temporary.q8InputPrepared = hits > 0;
+            overlap->SetLayout(temporary);
+            for (int i = 0; i < staged; ++i) {
+                overlap->CopyExpert(*work.group, work.table, missedExperts[i], i, staged);
+                checkCudaErrors("Verify wait expert", cudaStreamWaitEvent(cudaStreamPerThread, overlap->expertReady[i], 0));
+                checkCudaErrors("Verify staged start", cudaEventRecord(overlap->stagedStart[i], cudaStreamPerThread));
+                temporary.routeSlots = batchView.routeSlots + stagedOffsets[i];
+                temporary.routeMap = batchView.routeMap + stagedOffsets[i];
+                temporary.routeCount = stagedOffsets[i + 1] - stagedOffsets[i];
+                AssertInFastLLM(ComputeGGUFExperts(*expertInput, work.gate, output, layout, temporary,
+                    static_cast<float *>(work.scores.cudaData), topk, work.GpuOutput()),
+                    "Verify staged expert batch failed.\n");
+                temporary.q8InputPrepared = true;
+                checkCudaErrors("Verify staged done", cudaEventRecord(overlap->stagedDone[i], cudaStreamPerThread));
+            }
+            overlap->layers[timingLayer].dispatch.Observe(HybridNowUs() - dispatchStart);
+        }
+    };
+    const bool overlapCpu = rank == 0 && cpuCount > 0 && (rows == 1 || batchGGUF);
+    double cpuStart = 0;
+    if (overlapCpu) {
+        cpuStart = HybridNowUs();
+        NumasMoeDecodeExpertsBatchWithOverlap(root.host, root.CpuOutput(), rows, weights, weightsBatch,
+            root.Indices(), root.Owners(), root.Scores(), topk, layer, submitGpu);
+    } else {
+        submitGpu();
+    }
     if (rank == 0) {
         const double start = HybridNowUs();
         if (cpuCount) {
-            NumasMoeDecodeExpertsBatch(root.host, root.CpuOutput(), rows, weights, weightsBatch,
-                root.Indices(), root.Owners(), root.Scores(), topk, layer);
-            state.cpuTime.Observe(HybridNowUs() - start);
+            if (!overlapCpu)
+                NumasMoeDecodeExpertsBatch(root.host, root.CpuOutput(), rows, weights, weightsBatch,
+                    root.Indices(), root.Owners(), root.Scores(), topk, layer);
+            const double cpuUs = HybridNowUs() - (overlapCpu ? cpuStart : start);
+            state.cpuTime.Observe(cpuUs);
+            if (batchGGUF && count > 1) state.cpuExpert[timingLayer].Observe(cpuUs / cpuCount);
+            else if (overlap) overlap->layers[timingLayer].cpuExpert.Observe(cpuUs / cpuCount);
             checkCudaErrors("EP CPU output", cudaMemcpyAsync(work.device, root.CpuOutput(),
                 size_t(routes) * hidden * sizeof(float), cudaMemcpyHostToDevice, cudaStreamPerThread));
         }
@@ -1980,8 +2991,39 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
         static_cast<float *>(output.cudaData), hidden, topk, rank);
     checkCudaErrors("EP reduction", cudaGetLastError());
     checkCudaErrors("EP done", cudaEventRecord(work.done, cudaStreamPerThread));
+    if (work.admitted) {
+        // The decision is unchanged; execute it after this layer has finished
+        // reading its slots, beside the following layer's attention/dense work.
+        const auto stream = work.cache->admissionStream;
+        checkCudaErrors("EP admission dependency", cudaStreamWaitEvent(stream, work.done, 0));
+        checkCudaErrors("EP refill start", cudaEventRecord(work.copyStart, stream));
+        BuildHybridPrefetchRoutes<<<1, 32, 0, stream>>>(
+            static_cast<int32_t *>(work.ids.cudaData) + (candidate / topk) * topk,
+            work.cache->keyToSlot, work.cache->slotKeys,
+            static_cast<int32_t *>(work.lookup.cudaData), work.table * layout.experts,
+            layout.experts, topk, candidate % topk);
+        // Reuse the staged VRAM record for admission. NUMA records are restored
+        // only when admitted, so persistent cache slots retain canonical bytes.
+        const int stagedIndex = stagedSlot[candidate];
+        const uint8_t *record = stagedIndex >= 0
+            ? overlap->records + size_t(stagedIndex) * layout.recordStride : nullptr;
+        AssertInFastLLM(EnsureCachedExperts(work.group, work.cache, work.table,
+            static_cast<int32_t *>(work.lookup.cudaData), topk, stream,
+            record, work.Indices()[candidate], record && overlap->numaGateType >= 0), "EP cache admission failed.\n");
+        checkCudaErrors("EP refill end", cudaEventRecord(work.copyEnd, stream));
+        checkCudaErrors("EP publish admission", cudaEventRecord(work.cache->admissionDone, stream));
+        ++work.admissions;
+    }
     work.pending = true;
     work.gpuRoutes += gpuCount;
+    work.residentRoutes += hits;
+    if (overlap) {
+        overlap->previousLayer = timingLayer;
+        overlap->previousHits = hits;
+        overlap->previousMisses = staged;
+        overlap->previousStagedRoutes = stagedRoutes;
+        ++overlap->layers[timingLayer].calls;
+    }
     ++work.calls;
     // Each rank has its own copy of the authoritative routes. GPU decisions
     // are overwritten only after the next call's first rendezvous, so peers
@@ -1998,9 +3040,18 @@ void *FastllmCudaBeginMoeDecode(fastllm::Data **weights, int weightsBatch, int t
     if (!group) return nullptr;
     auto *cache = GetDeviceCache(*group);
     if (!cache) return nullptr;
+    if (group->layout.weightType == fastllm::DataType::DATA_GGUF_FORMAT &&
+        cache->slots < int(group->totalRecords)) {
+        PrepareFrequencyPolicy(group, cache);
+        cache->frequency->BeginStep();
+        cache->frequencyActive = true;
+        return cache;
+    }
+    // GLM's full-resident and non-GGUF caches retain their existing scheduler.
+    if (group->layout.glm5) return nullptr;
     if (!cache->decode) {
         cache->decode = std::make_unique<DecodePolicyState>(
-            group->totalRecords, cache->slots, group->tableKeys.size(), topk);
+            group->totalRecords, cache->slots, group->tableKeys.size(), topk, cache->layerSlots);
     }
     cache->decode->startUs = HybridNowUs();
     return cache;
@@ -2009,6 +3060,67 @@ void *FastllmCudaBeginMoeDecode(fastllm::Data **weights, int weightsBatch, int t
 void FastllmCudaEndMoeDecode(void *state) {
     if (!state) return;
     auto &cache = *static_cast<DeviceCache *>(state);
+    if (cache.frequency) {
+        cache.frequencyActive = false;
+        const auto admissions = cache.frequency->EndStep();
+        if (admissions.empty()) return;
+        auto &group = *cache.frequencyGroup;
+        int previousDevice = -1;
+        checkCudaErrors("MoE admission device", cudaGetDevice(&previousDevice));
+        checkCudaErrors("MoE admission device", cudaSetDevice(cache.device));
+        // Reuse stable pinned metadata only after its preceding async copy has
+        // completed. Usually the current token's routing already waited for it.
+        checkCudaErrors("MoE previous admission", cudaEventSynchronize(cache.admissionDone));
+        if (!cache.admissionStream)
+            checkCudaErrors("MoE admission stream", cudaStreamCreateWithFlags(
+                &cache.admissionStream, cudaStreamNonBlocking));
+        if (!cache.frequencyReadersDone)
+            checkCudaErrors("MoE admission readers", cudaEventCreateWithFlags(
+                &cache.frequencyReadersDone, cudaEventDisableTiming));
+        const int count = admissions.size();
+        if (cache.frequencyChangeCapacity < size_t(count)) {
+            cudaFreeHost(cache.frequencyHostChanges);
+            cache.frequencyHostChanges = nullptr;
+            checkCudaErrors("MoE admission metadata", cudaHostAlloc(&cache.frequencyHostChanges,
+                2 * count * sizeof(int32_t), cudaHostAllocDefault));
+            cache.frequencyChangeCapacity = count;
+            cache.frequencyChanges.dataType = fastllm::INT32;
+            cache.frequencyChanges.Resize({2, count});
+            cache.frequencyChanges.ToDevice(fastllm::CUDA, {cache.device}, false);
+            cache.frequencyChanges.Allocate(false);
+        }
+        const auto stream = cache.admissionStream;
+        checkCudaErrors("MoE admission readers", cudaEventRecord(cache.frequencyReadersDone, cudaStreamPerThread));
+        checkCudaErrors("MoE admission readers", cudaStreamWaitEvent(stream, cache.frequencyReadersDone, 0));
+        for (int i = 0; i < count; ++i) {
+            const auto a = admissions[i];
+            const int table = a.key / group.layout.experts, expert = a.key % group.layout.experts;
+            const auto &layout = group.LayerLayout(table);
+            auto *destination = cache.records + cache.hostSlotOffsets[a.slot];
+            if (group.ggufSources.empty()) {
+                checkCudaErrors("MoE global admission", cudaMemcpyAsync(destination,
+                    group.hostRecords + group.layerHostOffsets[table] + size_t(expert) * layout.recordStride,
+                    layout.recordStride, cudaMemcpyHostToDevice, stream));
+            } else {
+                const auto &source = group.ggufSources[table];
+                checkCudaErrors("MoE global admission", fastllm_gguf_restore::CopyRecords(source,
+                    cache.numaPointers + size_t(table) * layout.experts * 2 * source.shards,
+                    destination, stream, nullptr, nullptr, nullptr, nullptr, expert));
+            }
+            cache.frequencyHostChanges[i] = a.key;
+            cache.frequencyHostChanges[count + i] = a.slot;
+        }
+        auto *changes = static_cast<int32_t *>(cache.frequencyChanges.cudaData);
+        checkCudaErrors("MoE admission metadata", cudaMemcpyAsync(changes, cache.frequencyHostChanges,
+            2 * count * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        PublishCacheAdmissions<<<(count + 255) / 256, 256, 0, stream>>>(
+            cache.keyToSlot, cache.slotKeys, cache.mappedKeyToSlot, cache.lastUsed, cache.step, changes, count);
+        checkCudaErrors("MoE global admission publish", cudaGetLastError());
+        // GetDeviceCache also installs this dependency in captured cache users.
+        checkCudaErrors("MoE global admission fence", cudaEventRecord(cache.admissionDone, stream));
+        checkCudaErrors("MoE admission restore device", cudaSetDevice(previousDevice));
+        return;
+    }
     auto &decode = *cache.decode;
     auto &policy = decode.policy;
     const auto before = policy.GetMode();
@@ -2244,13 +3356,22 @@ bool TryV41VerifyHybrid(const fastllm::Data &input, const fastllm::Data &index, 
         w.activation.Allocate(false);
         checkCudaErrors("Verify GPU start", cudaEventRecord(w.start, cudaStreamPerThread));
         using namespace fastllm::cuda::dsv41_cache;
-        Gate<true><<<dim3(layout.inter / 32, routes), 512, 0, cudaStreamPerThread>>>(
-            (const __nv_bfloat16 *)w.quantizedInput.cudaData, dSlots, cache->records, (const float *)score.cudaData,
-            (__nv_bfloat16 *)w.activation.cudaData, hidden, layout.inter, layout.recordStride, layout.swigluLimit,
-            topk);
-        Down<<<dim3(hidden / 8, routes), 128, 0, cudaStreamPerThread>>>(
-            (const __nv_bfloat16 *)w.activation.cudaData, dSlots, cache->records, dGpu, hidden, layout.inter,
-            layout.recordStride, layout.downOffset);
+        if (layout.weightType == fastllm::DATA_GGUF_FORMAT) {
+            const FastllmCudaMoeGGUFCacheView view{cache->records, dSlots, layout.recordStride, layout.downOffset,
+                layout.gateGgmlType, layout.downGgmlType, hidden, layout.inter,
+                cache->ggufWorkspace, cache->ggufWorkspaceBytes};
+            fastllm::AssertInFastLLM(FastllmCudaMoeV41GGUFCacheCompute(w.quantizedInput, w.activation,
+                view, (const float *)score.cudaData, topk, layout.swigluLimit, dGpu),
+                "Verify Q2 CUDA experts failed.\n");
+        } else {
+            Gate<true><<<dim3(layout.inter / 32, routes), 512, 0, cudaStreamPerThread>>>(
+                (const __nv_bfloat16 *)w.quantizedInput.cudaData, dSlots, cache->records, (const float *)score.cudaData,
+                (__nv_bfloat16 *)w.activation.cudaData, hidden, layout.inter, layout.recordStride, layout.swigluLimit,
+                topk);
+            Down<<<dim3(hidden / 8, routes), 128, 0, cudaStreamPerThread>>>(
+                (const __nv_bfloat16 *)w.activation.cudaData, dSlots, cache->records, dGpu, hidden, layout.inter,
+                layout.recordStride, layout.downOffset);
+        }
         checkCudaErrors("Verify CUDA experts", cudaGetLastError());
         checkCudaErrors("Verify GPU finish", cudaEventRecord(w.computed, cudaStreamPerThread));
         w.previousGpuRoutes = gpuRoutes;
@@ -2308,8 +3429,22 @@ bool FastllmCudaMergeMOEHybrid(const fastllm::Data &input,
         fastllm::Data &output, fastllm::Data **weights, int weightsBatch, int layer,
         const std::function<void()> &launchParallel) {
 #ifdef USE_NUMAS
-    if (input.dims.size() == 2 && input.dims[0] > 1)
-        return TryV41VerifyHybrid(input, index, score, output, weights, weightsBatch, layer, launchParallel);
+    if (input.dims.size() == 2 && input.dims[0] > 1) {
+        if (input.dataType == fastllm::DataType::BFLOAT16)
+            return TryV41VerifyHybrid(input, index, score, output, weights, weightsBatch, layer, launchParallel);
+        if (input.dataType != fastllm::DataType::FLOAT32 || !SupportedCacheInput(input)) return false;
+        auto *group = FindHybridGroup(weights, weightsBatch);
+        if (!group || group->layout.deepSeekV41 || group->layout.glm5) return false;
+        auto *cache = GetDeviceCache(*group);
+        if (!cache) return false;
+        // Keep resident experts on GPU and dynamically split GGUF misses
+        // between NUMA and streamed GPU execution, deduplicating weight DMA
+        // across verifier rows. Other layouts retain the resident/NUMA path.
+        if (!cache->batchHybrid)
+            cache->batchHybrid = std::make_shared<FastllmCudaMoeExpertParallel>(1);
+        return FastllmCudaMergeMOEExpertParallel(*cache->batchHybrid, 0,
+            input, index, score, output, weights, weightsBatch, layer, launchParallel);
+    }
     cudaStreamCaptureStatus capturing;
     if (cudaStreamIsCapturing(cudaStreamPerThread, &capturing) != cudaSuccess ||
         capturing != cudaStreamCaptureStatusNone) return false;
@@ -2321,15 +3456,22 @@ bool FastllmCudaMergeMOEHybrid(const fastllm::Data &input,
     int tableId;
     auto *group = FindGroup(weights, weightsBatch, &tableId);
     auto *cache = GetDeviceCache(*group);
-    const auto &layout = group->layout;
-    if (cache->decode && cache->decode->policy.UseGpu()) return false;
-    if (layout.deepSeekV41 != (input.dataType == fastllm::DataType::BFLOAT16)) return false;
+    const auto &layout = group->LayerLayout(tableId);
+    auto *frequency = cache->frequencyActive ? cache->frequency.get() : nullptr;
+    if (!frequency && cache->decode && cache->decode->policy.UseGpu()) return false;
+    const bool scoredBfloat = layout.deepSeekV41 || layout.glm5;
+    if (scoredBfloat != (input.dataType == fastllm::DataType::BFLOAT16)) return false;
     const int hidden = layout.hidden, topk = index.dims[1];
     if (!cache->hybrid) {
         auto work = std::make_unique<HybridWorkspace>();
+        // GGUF layers can have different hidden widths in the same pool.
+        // Each call uses its layer's offsets within this maximum-sized buffer.
+        int workspaceHidden = hidden;
+        for (const auto &layerLayout : group->layerLayouts)
+            workspaceHidden = std::max(workspaceHidden, layerLayout.hidden);
         const size_t metaBytes = 4 * kMaxTopK * sizeof(int32_t);
-        if (cudaMallocHost(&work->host, (kMaxTopK + 1) * hidden * sizeof(float) + metaBytes) != cudaSuccess ||
-            cudaMalloc(&work->device, 2 * kMaxTopK * hidden * sizeof(float) + metaBytes) != cudaSuccess ||
+        if (cudaMallocHost(&work->host, (kMaxTopK + 1) * workspaceHidden * sizeof(float) + metaBytes) != cudaSuccess ||
+            cudaMalloc(&work->device, 2 * kMaxTopK * workspaceHidden * sizeof(float) + metaBytes) != cudaSuccess ||
             cudaEventCreate(&work->start) != cudaSuccess ||
             cudaEventCreate(&work->copied) != cudaSuccess ||
             cudaEventCreate(&work->computed) != cudaSuccess ||
@@ -2414,7 +3556,8 @@ bool FastllmCudaMergeMOEHybrid(const fastllm::Data &input,
     if (work.pending) {
         fastllm::AssertInFastLLM(cudaEventSynchronize(work.done) == cudaSuccess,
                                "Hybrid MoE completion failed.\n");
-        if (work.previousGpu > 0) {
+        if (work.overlap) work.overlap->Observe();
+        if (!work.previousFrequency && work.previousGpu > 0) {
             float copyMs, computeMs;
             checkCudaErrors("Hybrid MoE", cudaEventElapsedTime(&copyMs, work.start, work.copied));
             checkCudaErrors("Hybrid MoE", cudaEventElapsedTime(&computeMs, work.copied, work.computed));
@@ -2429,6 +3572,20 @@ bool FastllmCudaMergeMOEHybrid(const fastllm::Data &input,
             work.prefetchCost.Observe(elapsedMs * 1000);
         }
     }
+    // Stream GGUF from pinned canonical records or the sole NUMA copy.
+    // Scratch allocation failure retains the resident GPU + CPU fallback.
+    if (frequency && !work.overlapAttempted && group->sharedLayout.shards == 0) {
+        work.overlapAttempted = true;
+        size_t maxStride = layout.recordStride;
+        for (const auto &l : group->layerLayouts)
+            maxStride = std::max(maxStride, l.recordStride);
+        auto stream = std::make_unique<DecodeOverlapWorkspace>();
+        if (stream->Init(maxStride, group->tableKeys.size(), kMaxTopK, !group->ggufSources.empty()))
+            work.overlap = std::move(stream);
+        else (void)cudaGetLastError();
+    }
+    auto *overlap = frequency ? work.overlap.get() : nullptr;
+    if (overlap) overlap->ConfigureLayout(*group, tableId, 1);
     work.previousPrefetch = false;
     auto *hostIndices = reinterpret_cast<int32_t *>(work.host + (kMaxTopK + 1) * hidden);
     auto *resident = hostIndices + kMaxTopK;
@@ -2439,20 +3596,25 @@ bool FastllmCudaMergeMOEHybrid(const fastllm::Data &input,
     float *cpuOutput = work.host + hidden;
     float *deviceCpuOutput = work.device;
     float *deviceGpuOutput = work.device + kMaxTopK * hidden;
-    LookupHybridRoutes<<<1, 32, 0, cudaStreamPerThread>>>(
+    if (frequency) {
+        LookupFrequencyRoutes<<<1, 32, 0, cudaStreamPerThread>>>(
+            static_cast<const int32_t *>(index.cudaData), cache->keyToSlot, cache->slotKeys,
+            deviceMeta, deviceGpuIndices, cache->routeSlots, cache->hitCount, cache->totalMissCount,
+            tableId * layout.experts, layout.experts, topk);
+    } else LookupHybridRoutes<<<1, 32, 0, cudaStreamPerThread>>>(
         static_cast<const int32_t *>(index.cudaData), cache->keyToSlot, cache->slotKeys,
         deviceMeta, tableId * layout.experts, layout.experts, topk);
     checkCudaErrors("Hybrid MoE", cudaMemcpyAsync(hostIndices, deviceMeta, 2 * kMaxTopK * sizeof(int32_t),
                     cudaMemcpyDeviceToHost, cudaStreamPerThread));
     checkCudaErrors("Hybrid MoE", cudaMemcpyAsync(work.host, input.cudaData, hidden * input.unitSize,
                     cudaMemcpyDeviceToHost, cudaStreamPerThread));
-    if (layout.deepSeekV41) {
+    if (scoredBfloat) {
         checkCudaErrors("Hybrid MoE scores", cudaMemcpyAsync(hostScores, score.cudaData, topk * sizeof(float),
                         cudaMemcpyDeviceToHost, cudaStreamPerThread));
     }
     fastllm::AssertInFastLLM(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess,
                            "Hybrid MoE routing copy failed.\n");
-    if (layout.deepSeekV41) {
+    if (scoredBfloat) {
         // Expand backwards in the same pinned allocation.
         const uint16_t *bits = reinterpret_cast<const uint16_t *>(work.host);
         for (int col = hidden - 1; col >= 0; --col) {
@@ -2468,20 +3630,31 @@ bool FastllmCudaMergeMOEHybrid(const fastllm::Data &input,
         hits += resident[r] >= 0;
         gpuIndices[r] = -1;
     }
-    if (cache->decode) cache->decode->policy.ObserveRoutes(tableId * layout.experts, hostIndices, topk);
+    if (frequency) {
+        frequency->Observe(tableId * layout.experts, hostIndices, topk);
+    } else if (cache->decode) {
+        cache->decode->policy.ObserveRoutes(tableId * layout.experts, hostIndices, topk);
+    }
     int next = 0;
     for (int r = 0; r < topk; ++r) if (resident[r] >= 0) order[next++] = r;
     for (int r = 0; r < topk; ++r) if (resident[r] < 0) order[next++] = r;
-    int gpu = work.scheduler.SelectGpuCount(topk, hits, group->tableKeys.size());
-    if (layout.deepSeekV41) {
+    const int staged = overlap ? overlap->layers[tableId].SelectMisses(topk - hits, hits) : 0;
+    int gpu = frequency ? hits + staged : work.scheduler.SelectGpuCount(topk, hits, group->tableKeys.size());
+    if (scoredBfloat && !frequency) {
         // Optional calibration override; unset uses the measured scheduler.
-        const int count = V41CacheOption("FASTLLM_DSV41_MOE_CACHE_GPU_EXPERTS", topk + 1);
+        const int count = V41CacheOption(layout.glm5 ? "FASTLLM_GLM5_MOE_CACHE_GPU_EXPERTS" :
+                                         "FASTLLM_DSV41_MOE_CACHE_GPU_EXPERTS", topk + 1);
         if (count <= topk) gpu = count;
     }
     for (int i = 0; i < gpu; ++i) gpuIndices[order[i]] = hostIndices[order[i]];
+    if (staged) {
+        std::fill_n(overlap->hostSlots, topk, -1);
+        for (int i = 0; i < staged; ++i) overlap->hostSlots[order[hits + i]] = i;
+    }
     int prefetchRoute = -1;
-    if (layout.deepSeekV41) {
-        const int requested = V41CacheOption("FASTLLM_DSV41_MOE_CACHE_PREFETCH", 31);
+    if (scoredBfloat && !frequency) {
+        const int requested = V41CacheOption(layout.glm5 ? "FASTLLM_GLM5_MOE_CACHE_PREFETCH" :
+                                             "FASTLLM_DSV41_MOE_CACHE_PREFETCH", 31);
         if (requested > 0) {
             const int layers = group->tableKeys.size();
             int interval = requested;
@@ -2518,65 +3691,120 @@ bool FastllmCudaMergeMOEHybrid(const fastllm::Data &input,
     // would leave a pointer owned by the previous GPU. No old output is used.
     output.ToDevice(fastllm::DataDevice::CUDA, {cache->device}, false);
     output.Allocate(false);
-    checkCudaErrors("Hybrid MoE", cudaMemcpyAsync(deviceGpuIndices, gpuIndices, topk * sizeof(int32_t),
+    if (!frequency || staged) checkCudaErrors("Hybrid MoE", cudaMemcpyAsync(deviceGpuIndices, gpuIndices, topk * sizeof(int32_t),
                     cudaMemcpyHostToDevice, cudaStreamPerThread));
-    auto &gateOutput = work.gateOutput;
-    if (gpu > 0) {
-        if (layout.deepSeekV41) {
-            work.quantizedInput.dataType = input.dataType;
-            work.quantizedInput.dataDevice = input.dataDevice;
-            work.quantizedInput.dataDeviceIds = input.dataDeviceIds;
-            work.quantizedInput.Resize(input.dims);
-            fastllm::AssertInFastLLM(FastllmCudaDeepSeekV41QuantizeActivation(input, work.quantizedInput),
-                                   "V4.1 cache input quantization failed.\n");
+    auto submitGpu = [&]() {
+        double stagedDispatchUs = 0;
+        if (staged) {
+            const double begin = HybridNowUs();
+            // The NUMA gate/up workers are already running when this callback
+            // executes. DMA starts before resident kernels and does not wait
+            // for them. The packed temporary records do not alter residency.
+            std::array<int, kMaxTopK> experts;
+            for (int i = 0; i < staged; ++i) experts[i] = hostIndices[order[hits + i]];
+            overlap->CopyExperts(*group, tableId, experts.data(), staged, topk);
+            stagedDispatchUs += HybridNowUs() - begin;
         }
-        const double dispatchStart = HybridNowUs();
-        gateOutput.dataType = input.dataType;
-        gateOutput.dataDevice = input.dataDevice;
-        gateOutput.dataDeviceIds = input.dataDeviceIds;
-        gateOutput.Resize({topk, layout.inter});
-        gateOutput.Allocate(false);
-        checkCudaErrors("Hybrid MoE", cudaEventRecord(work.start, cudaStreamPerThread));
-        fastllm::AssertInFastLLM(EnsureCachedExperts(group, cache, tableId, deviceGpuIndices, topk),
-                               "Hybrid MoE refill failed.\n");
-        checkCudaErrors("Hybrid MoE", cudaEventRecord(work.copied, cudaStreamPerThread));
-        fastllm::AssertInFastLLM(FindExpertCacheBackend(layout.weightType)->compute(
-            layout.deepSeekV41 ? work.quantizedInput : input, gateOutput, output, layout, *cache,
-            static_cast<const float *>(score.cudaData), topk, deviceGpuOutput),
-            "Hybrid MoE CUDA experts failed.\n");
-        checkCudaErrors("Hybrid MoE", cudaEventRecord(work.computed, cudaStreamPerThread));
-        work.scheduler.dispatch.Observe(HybridNowUs() - dispatchStart);
-    }
-    if (prefetchRoute >= 0) {
-        int32_t *prefetchIndices = deviceGpuIndices + kMaxTopK;
-        checkCudaErrors("Hybrid MoE prefetch", cudaEventRecord(work.prefetchStart, cudaStreamPerThread));
-        BuildHybridPrefetchRoutes<<<1, 32, 0, cudaStreamPerThread>>>(
-            (const int32_t*)index.cudaData, cache->keyToSlot, cache->slotKeys, prefetchIndices,
-            tableId * layout.experts, layout.experts, topk, prefetchRoute);
-        fastllm::AssertInFastLLM(EnsureCachedExperts(group, cache, tableId, prefetchIndices, topk),
-                               "Hybrid MoE prefetch failed.\n");
-        checkCudaErrors("Hybrid MoE prefetch", cudaEventRecord(work.prefetchDone, cudaStreamPerThread));
-        work.previousPrefetch = true;
-        ++work.prefetchedExperts;
-    }
-    // All cache rejection and host routing reads precede this handoff. The
-    // callback may enqueue a TP graph on other devices, so restore our device
-    // before recording the CPU subset and uploading its result.
-    if (launchParallel) {
-        launchParallel();
-        checkCudaErrors("Hybrid MoE restore device", cudaSetDevice(cache->device));
-    }
+        // The frequency path has already started NUMA workers and staged DMA.
+        // Launch the shared expert before waiting for any staged expert.
+        // All rejection and host routing reads precede this callback. It may
+        // submit a TP graph on another device, so restore our device afterward.
+        if (launchParallel) {
+            launchParallel();
+            checkCudaErrors("Hybrid MoE restore device", cudaSetDevice(cache->device));
+        }
+        auto &gateOutput = work.gateOutput;
+        if ((frequency ? hits : gpu) > 0 || staged > 0) {
+            if (layout.deepSeekV41) {
+                work.quantizedInput.dataType = input.dataType;
+                work.quantizedInput.dataDevice = input.dataDevice;
+                work.quantizedInput.dataDeviceIds = input.dataDeviceIds;
+                work.quantizedInput.Resize(input.dims);
+                fastllm::AssertInFastLLM(FastllmCudaDeepSeekV41QuantizeActivation(input, work.quantizedInput),
+                                       "V4.1 cache input quantization failed.\n");
+            }
+            const double dispatchStart = frequency ? 0 : HybridNowUs();
+            gateOutput.dataType = input.dataType;
+            gateOutput.dataDevice = input.dataDevice;
+            gateOutput.dataDeviceIds = input.dataDeviceIds;
+            gateOutput.Resize({topk, layout.inter});
+            gateOutput.Allocate(false);
+            if (!frequency) {
+                checkCudaErrors("Hybrid MoE", cudaEventRecord(work.start, cudaStreamPerThread));
+                fastllm::AssertInFastLLM(EnsureCachedExperts(group, cache, tableId, deviceGpuIndices, topk),
+                                       "Hybrid MoE refill failed.\n");
+                checkCudaErrors("Hybrid MoE", cudaEventRecord(work.copied, cudaStreamPerThread));
+            }
+            if (!frequency || hits > 0) {
+                if (overlap) checkCudaErrors("Decode resident start", cudaEventRecord(overlap->residentStart, cudaStreamPerThread));
+                fastllm::AssertInFastLLM(FindExpertCacheBackend(layout.weightType)->compute(
+                    layout.deepSeekV41 ? work.quantizedInput : input, gateOutput, output, layout, *cache,
+                    static_cast<const float *>(score.cudaData), topk, deviceGpuOutput),
+                    "Hybrid MoE CUDA experts failed.\n");
+                if (overlap) checkCudaErrors("Decode resident end", cudaEventRecord(overlap->residentDone, cudaStreamPerThread));
+            }
+            if (!frequency) checkCudaErrors("Hybrid MoE", cudaEventRecord(work.computed, cudaStreamPerThread));
+            if (!frequency) work.scheduler.dispatch.Observe(HybridNowUs() - dispatchStart);
+        }
+        if (prefetchRoute >= 0) {
+            int32_t *prefetchIndices = deviceGpuIndices + kMaxTopK;
+            checkCudaErrors("Hybrid MoE prefetch", cudaEventRecord(work.prefetchStart, cudaStreamPerThread));
+            BuildHybridPrefetchRoutes<<<1, 32, 0, cudaStreamPerThread>>>(
+                (const int32_t*)index.cudaData, cache->keyToSlot, cache->slotKeys, prefetchIndices,
+                tableId * layout.experts, layout.experts, topk, prefetchRoute);
+            fastllm::AssertInFastLLM(EnsureCachedExperts(group, cache, tableId, prefetchIndices, topk),
+                                   "Hybrid MoE prefetch failed.\n");
+            checkCudaErrors("Hybrid MoE prefetch", cudaEventRecord(work.prefetchDone, cudaStreamPerThread));
+            work.previousPrefetch = true;
+            ++work.prefetchedExperts;
+        }
+        if (staged) {
+            const double begin = HybridNowUs();
+            FastllmCudaMoeGGUFCacheView temporary{
+                overlap->records, nullptr, layout.recordStride, layout.downOffset,
+                layout.gateGgmlType, layout.downGgmlType, layout.hidden, layout.inter,
+                cache->ggufWorkspace, cache->ggufWorkspaceBytes};
+            // A resident call, if present, has already prepared this input.
+            // All staged calls use the same prefix and disjoint output rows.
+            temporary.q8InputPrepared = hits > 0;
+            overlap->SetLayout(temporary);
+            for (int i = 0; i < staged; ++i) {
+                const int route = order[hits + i];
+                checkCudaErrors("Decode wait expert", cudaStreamWaitEvent(cudaStreamPerThread, overlap->expertReady[i], 0));
+                checkCudaErrors("Decode staged start", cudaEventRecord(overlap->stagedStart[i], cudaStreamPerThread));
+                // The compute stream reuses activation scratch serially, while
+                // the copy stream fills disjoint records for subsequent experts.
+                // Write each result in original route order for the final sum.
+                temporary.routeSlots = overlap->slots + route;
+                fastllm::AssertInFastLLM(ComputeGGUFExperts(
+                    input, gateOutput, output, layout, temporary,
+                    static_cast<const float *>(score.cudaData) + route, 1, deviceGpuOutput + size_t(route) * hidden),
+                    "Staged decode CUDA expert failed.\n");
+                temporary.q8InputPrepared = true;
+                checkCudaErrors("Decode staged end", cudaEventRecord(overlap->stagedDone[i], cudaStreamPerThread));
+            }
+            stagedDispatchUs += HybridNowUs() - begin;
+            overlap->layers[tableId].dispatch.Observe(stagedDispatchUs);
+        }
+    };
+    if (!frequency) submitGpu();
     const double cpuStart = HybridNowUs();
-    fastllm::NumasMoeDecodeExperts(work.host, cpuOutput, weights,
-        hostIndices, gpuIndices, topk, layer,
-        layout.deepSeekV41 ? hostScores : nullptr, layout.swigluLimit);
-    const double cpuEnd = HybridNowUs();
+    if (frequency) {
+        fastllm::NumasMoeDecodeExpertsWithOverlap(work.host, cpuOutput, weights,
+            hostIndices, gpuIndices, topk, layer, submitGpu,
+            scoredBfloat ? hostScores : nullptr, layout.swigluLimit, layout.glm5 ? 128 : 32);
+    } else {
+        fastllm::NumasMoeDecodeExperts(work.host, cpuOutput, weights,
+            hostIndices, gpuIndices, topk, layer,
+            scoredBfloat ? hostScores : nullptr, layout.swigluLimit, layout.glm5 ? 128 : 32);
+    }
     if (gpu < topk) {
-        work.scheduler.cpu[topk - gpu].Observe(cpuEnd - cpuStart);
+        if (!frequency) work.scheduler.cpu[topk - gpu].Observe(HybridNowUs() - cpuStart);
+        if (overlap) overlap->layers[tableId].cpuExpert.Observe((HybridNowUs() - cpuStart) / (topk - gpu));
         checkCudaErrors("Hybrid MoE", cudaMemcpyAsync(deviceCpuOutput, cpuOutput, topk * hidden * sizeof(float),
                         cudaMemcpyHostToDevice, cudaStreamPerThread));
     }
-    if (layout.deepSeekV41) {
+    if (scoredBfloat) {
         fastllm::cuda::dsv41_cache::Reduce<<<(hidden + 255) / 256, 256, 0, cudaStreamPerThread>>>(
             deviceCpuOutput, deviceGpuOutput, deviceGpuIndices, (const int32_t*)index.cudaData,
             (__nv_bfloat16*)output.cudaData, hidden, topk);
@@ -2586,6 +3814,14 @@ bool FastllmCudaMergeMOEHybrid(const fastllm::Data &input,
     checkCudaErrors("Hybrid MoE reduction", cudaGetLastError());
     checkCudaErrors("Hybrid MoE completion", cudaEventRecord(work.done, cudaStreamPerThread));
     work.pending = true;
+    work.previousFrequency = frequency != nullptr;
+    if (overlap) {
+        overlap->previousLayer = tableId;
+        overlap->previousHits = hits;
+        overlap->previousMisses = staged;
+        overlap->previousStagedRoutes = staged;
+        ++overlap->layers[tableId].calls;
+    }
     work.previousGpu = gpu;
     work.previousMisses = std::max(0, gpu - hits);
     ++work.scheduler.calls;
@@ -2593,12 +3829,14 @@ bool FastllmCudaMergeMOEHybrid(const fastllm::Data &input,
     work.gpuRoutes += gpu;
     work.residentRoutes += std::min(gpu, hits);
     work.allResidentRoutes += hits;
-    if (layout.deepSeekV41 && V41CacheOption("FASTLLM_DSV41_MOE_CACHE_TRACE", 0) &&
+    if (scoredBfloat && V41CacheOption(layout.glm5 ? "FASTLLM_GLM5_MOE_CACHE_TRACE" :
+                                                 "FASTLLM_DSV41_MOE_CACHE_TRACE", 0) &&
         (work.scheduler.calls == 1 || work.scheduler.calls % 1024 == 0 ||
          (work.previousPrefetch && work.prefetchedExperts == 1))) {
-        std::fprintf(stderr, "[Fastllm] V4.1 expert cache: %llu layers, %llu CPU routes, %llu GPU routes, "
+        std::fprintf(stderr, "[Fastllm] %s expert cache: %llu layers, %llu CPU routes, %llu GPU routes, "
             "%llu resident GPU routes, %d slots; current GPU split %d/%d; device %d; "
             "%llu all resident routes; %llu prefetched experts, %.3f us/prefetch.\n",
+            layout.glm5 ? "GLM" : "V4.1",
             (unsigned long long)work.scheduler.calls, (unsigned long long)work.cpuRoutes,
             (unsigned long long)work.gpuRoutes, (unsigned long long)work.residentRoutes, cache->slots, gpu, topk, cache->device,
             (unsigned long long)work.allResidentRoutes, (unsigned long long)work.prefetchedExperts, work.prefetchCost.us);
@@ -2619,14 +3857,13 @@ bool FastllmCudaMergeMOECache(
     }
     int tableId = -1;
     OffloadGroup *group = FindGroup(weights, weightsBatch, &tableId);
-    if (group == nullptr || group->layout.deepSeekV41 || input.dims.back() != group->layout.hidden) {
-        return false;
-    }
+    if (group == nullptr || group->layout.deepSeekV41 || group->layout.glm5) return false;
+    const auto &layout = group->LayerLayout(tableId);
+    if (input.dims.back() != layout.hidden) return false;
     DeviceCache *cache = GetDeviceCache(*group);
     if (cache == nullptr) {
         return false;
     }
-    const OffloadLayout &layout = group->layout;
     gateOutput.dataType = input.dataType;
     gateOutput.dataDevice = input.dataDevice;
     gateOutput.dataDeviceIds = input.dataDeviceIds;
@@ -2673,4 +3910,71 @@ bool FastllmCudaMergeMOECache(
         }
     }
     return true;
+}
+
+extern "C" bool fastllm_moe_cuda_cache_route_stats(int device, uint64_t *values) {
+    if (!values || device < 0) return false;
+    std::fill_n(values, 8, uint64_t(0));
+    int previous = 0;
+    if (cudaGetDevice(&previous) != cudaSuccess || cudaSetDevice(device) != cudaSuccess) return false;
+    bool ok = cudaDeviceSynchronize() == cudaSuccess;
+    std::lock_guard<std::mutex> guard(RegistryMutex());
+    for (const auto &group : Groups()) {
+        std::lock_guard<std::mutex> lock(group->mutex);
+        auto it = group->deviceCaches.find(device);
+        if (it == group->deviceCaches.end() || !it->second || !it->second->ready) continue;
+        if (it->second->batchHybrid) {
+            const auto &batch = *it->second->batchHybrid;
+            const auto &rank = *batch.ranks[0];
+            const uint64_t routes = batch.cpuRoutes + rank.gpuRoutes;
+            values[0] += batch.steps;
+            values[1] += routes;
+            values[2] += rank.residentRoutes;
+            values[3] += routes - rank.residentRoutes;
+            values[4] += rank.gpuRoutes;
+            values[5] += batch.cpuRoutes;
+            values[6] += rank.residentRoutes;
+            values[7] += rank.admissions;
+        }
+        if (!it->second->hybrid) continue;
+        const auto &work = *it->second->hybrid;
+        const uint64_t routes = work.cpuRoutes + work.gpuRoutes;
+        values[0] += work.scheduler.calls;
+        values[1] += routes;
+        values[2] += work.allResidentRoutes;
+        values[3] += routes - work.allResidentRoutes;
+        values[4] += work.gpuRoutes;
+        values[5] += work.cpuRoutes;
+        values[6] += work.residentRoutes;
+        values[7] += work.prefetchedExperts;
+    }
+    ok &= cudaSetDevice(previous) == cudaSuccess;
+    return ok;
+}
+
+extern "C" bool fastllm_moe_cuda_cache_stats(int device, uint64_t *values, bool reset) {
+    if (!values || device < 0) return false;
+    std::fill_n(values, 5, uint64_t(0));
+    int previous = 0;
+    if (cudaGetDevice(&previous) != cudaSuccess || cudaSetDevice(device) != cudaSuccess) return false;
+    bool ok = cudaDeviceSynchronize() == cudaSuccess;
+    std::lock_guard<std::mutex> guard(RegistryMutex());
+    for (const auto &group : Groups()) {
+        std::lock_guard<std::mutex> lock(group->mutex);
+        auto it = group->deviceCaches.find(device);
+        if (it == group->deviceCaches.end() || !it->second || !it->second->ready) continue;
+        const auto &cache = *it->second;
+        unsigned long long counts[2] = {};
+        ok &= cudaMemcpy(counts, cache.hitCount, sizeof(counts[0]), cudaMemcpyDeviceToHost) == cudaSuccess;
+        ok &= cudaMemcpy(counts + 1, cache.totalMissCount, sizeof(counts[1]), cudaMemcpyDeviceToHost) == cudaSuccess;
+        values[0] += counts[0]; values[1] += counts[1];
+        values[2] += cache.recordBytes;
+        values[3] += cache.slots; values[4] += group->totalRecords;
+        if (reset) {
+            ok &= cudaMemset(cache.hitCount, 0, sizeof(counts[0])) == cudaSuccess;
+            ok &= cudaMemset(cache.totalMissCount, 0, sizeof(counts[1])) == cudaSuccess;
+        }
+    }
+    ok &= cudaSetDevice(previous) == cudaSuccess;
+    return ok;
 }

@@ -13,6 +13,7 @@
 #ifndef USE_ROCM
 #include "fastllm-cuda-ordered-reduce.cuh"
 #include "fastllm-rmsnorm-decode.cuh"
+#include "attention/fastllm-kda-prefill.cuh"
 #endif
 #include "fastllm.h"
 #include "utils/utils.h"
@@ -4058,7 +4059,7 @@ __global__ __launch_bounds__(256) void FastllmRMSNormBFloat16Hidden3072ExactKern
 #endif
 
 template <int THREAD_PER_BLOCK>
-__global__ void FastllmLayerNormKernelInner1(float *input, float *gamma, float *beta, float *output, int outer, int channels) {
+__global__ void FastllmLayerNormKernelInner1(float *input, float *gamma, float *beta, float *output, int outer, int channels, double epsilon = 1e-10) {
     int o = blockIdx.x;
     input = input + o * channels;
     output = output + o * channels;
@@ -4093,7 +4094,7 @@ __global__ void FastllmLayerNormKernelInner1(float *input, float *gamma, float *
     if (tid == 0) {
         mean = sdata[0] / channels;
         var = sdata2[0] + mean * mean * channels - 2 * mean * channels * mean;
-        var = sqrt(var / channels + 1e-10);
+        var = sqrt(var / channels + epsilon);
     }
     __syncthreads();
 
@@ -8511,6 +8512,41 @@ namespace {
         }
     }
 
+#ifndef USE_ROCM
+    // Cache one decode row while preserving the generic kernel's accumulation
+    // order and the BF16 rounding before and after applying the FP32 weight.
+    __global__ void KimiK3RMSNorm4096Kernel(
+            const __nv_bfloat16 *input, const float *weight,
+            __nv_bfloat16 *output, float eps) {
+        constexpr int CHANNELS = 4096;
+        constexpr int VALUES_PER_THREAD = CHANNELS / KIMI_K3_CUDA_THREADS;
+        __shared__ float warpSums[KIMI_K3_CUDA_THREADS / 32];
+        float values[VALUES_PER_THREAD];
+        float weights[VALUES_PER_THREAD];
+#pragma unroll
+        for (int part = 0; part < VALUES_PER_THREAD; ++part) {
+            int channel = threadIdx.x + part * KIMI_K3_CUDA_THREADS;
+            values[part] = __bfloat162float(input[channel]);
+            weights[part] = weight[channel];
+        }
+        float partial = 0.0f;
+#pragma unroll
+        for (int part = 0; part < VALUES_PER_THREAD; ++part) {
+            partial += values[part] * values[part];
+        }
+        float squareSum =
+            KimiK3BlockReduceSum<KIMI_K3_CUDA_THREADS>(partial, warpSums);
+        float scale = rsqrtf(squareSum / CHANNELS + eps);
+#pragma unroll
+        for (int part = 0; part < VALUES_PER_THREAD; ++part) {
+            float normalized = __bfloat162float(
+                __float2bfloat16_rn(values[part] * scale));
+            output[threadIdx.x + part * KIMI_K3_CUDA_THREADS] =
+                __float2bfloat16_rn(normalized * weights[part]);
+        }
+    }
+#endif
+
     __global__ void KimiK3L2NormKernel(
             const __nv_bfloat16 *input, __nv_bfloat16 *output,
             int rows, int channels, float eps) {
@@ -8586,7 +8622,8 @@ namespace {
     __global__ void KimiK3CausalConv1DKernel(
             const __nv_bfloat16 *input, const float *weight,
             const __nv_bfloat16 *cache, __nv_bfloat16 *output,
-            int batch, int sequence, int channels, int kernelSize) {
+            int batch, int sequence, int channels, int kernelSize,
+            __nv_bfloat16 *const *cachePointers = nullptr) {
         int item = blockIdx.x * blockDim.x + threadIdx.x;
         if (item >= batch * channels) {
             return;
@@ -8594,7 +8631,11 @@ namespace {
         int batchIndex = item / channels;
         int channel = item % channels;
         int history = kernelSize - 1;
-        for (int token = 0; token < sequence; token++) {
+        if (cachePointers) cache = cachePointers[batchIndex];
+        else if (cache) cache += (size_t)batchIndex * history * channels;
+        // Each output reads only the input and the initial history. Split tokens
+        // across blocks while preserving the original tap accumulation order.
+        for (int token = blockIdx.y; token < sequence; token += gridDim.y) {
             float value = 0.0f;
             for (int kernel = 0; kernel < kernelSize; kernel++) {
                 int sourceToken = token - history + kernel;
@@ -8607,8 +8648,7 @@ namespace {
                 } else if (cache != nullptr) {
                     int cacheToken = history + sourceToken;
                     size_t cacheIndex =
-                        ((size_t)batchIndex * history + cacheToken) *
-                        channels + channel;
+                        (size_t)cacheToken * channels + channel;
                     sourceValue = __bfloat162float(cache[cacheIndex]);
                 }
                 value += sourceValue *
@@ -8655,7 +8695,7 @@ namespace {
             const __nv_bfloat16 *q, const __nv_bfloat16 *k,
             const __nv_bfloat16 *v, __nv_bfloat16 *cache,
             int batch, int sequence, int channels, int history,
-            int tokens) {
+            int tokens, __nv_bfloat16 *const *cachePointers = nullptr) {
         int item = blockIdx.x * blockDim.x + threadIdx.x;
         if (item >= 3 * batch * channels) {
             return;
@@ -8668,6 +8708,10 @@ namespace {
             (stream == 1 ? k : v);
         size_t cacheBase =
             ((size_t)stream * batch + batchIndex) * history * channels;
+        if (cachePointers) {
+            cache = cachePointers[stream * batch + batchIndex];
+            cacheBase = 0;
+        }
         // `tokens` is positive, so any retained cache slot is read from a
         // strictly higher index.  Ascending writes are therefore safe in
         // place and need no temporary history buffer.
@@ -8929,10 +8973,19 @@ bool FastllmCudaKimiK3RMSNorm(
     }
     int channels = input.dims.back();
     int rows = (int)(input.Count(0) / channels);
-    KimiK3RMSNormKernel<<<rows, KIMI_K3_CUDA_THREADS>>>(
-        (const __nv_bfloat16*)input.cudaData,
-        (const float*)weight.cudaData,
-        (__nv_bfloat16*)output.cudaData, rows, channels, eps);
+#ifndef USE_ROCM
+    if (rows == 1 && channels == 4096) {
+        KimiK3RMSNorm4096Kernel<<<1, KIMI_K3_CUDA_THREADS>>>(
+            (const __nv_bfloat16 *)input.cudaData, (const float *)weight.cudaData,
+            (__nv_bfloat16 *)output.cudaData, eps);
+    } else
+#endif
+    {
+        KimiK3RMSNormKernel<<<rows, KIMI_K3_CUDA_THREADS>>>(
+            (const __nv_bfloat16*)input.cudaData,
+            (const float*)weight.cudaData,
+            (__nv_bfloat16*)output.cudaData, rows, channels, eps);
+    }
     return KimiK3CudaLastError("KimiK3RMSNorm CUDA kernel failed.");
 }
 
@@ -9019,7 +9072,10 @@ bool FastllmCudaKimiK3CausalConv1D(
     int items = batch * channels;
     int blocks = (items + KIMI_K3_CUDA_THREADS - 1) /
                  KIMI_K3_CUDA_THREADS;
-    KimiK3CausalConv1DKernel<<<blocks, KIMI_K3_CUDA_THREADS>>>(
+    // About eight tokens per block amortizes weight loads without serializing
+    // the entire prefill. Keep grid.y valid even for unusually long sequences.
+    int tokenBlocks = std::min(65535, std::max(1, sequence / 8 + (sequence % 8 != 0)));
+    KimiK3CausalConv1DKernel<<<dim3(blocks, tokenBlocks), KIMI_K3_CUDA_THREADS>>>(
         (const __nv_bfloat16*)input.cudaData,
         (const float*)weight.cudaData,
         cache == nullptr ? nullptr :
@@ -9070,6 +9126,96 @@ bool FastllmCudaKimiK3UpdatePackedConvCache(
             batch, sequence, channels, history, tokens);
     return KimiK3CudaLastError(
         "KimiK3UpdatePackedConvCache CUDA kernel failed.");
+}
+
+bool FastllmCudaKimiK3KdaBatchDecode(
+        const fastllm::Data &q, const fastllm::Data &k, const fastllm::Data &v,
+        const fastllm::Data &rawGate, const fastllm::Data &rawBeta,
+        const fastllm::Data &qWeight, const fastllm::Data &kWeight,
+        const fastllm::Data &vWeight, const fastllm::Data &aLog,
+        const fastllm::Data &dtBias,
+        const std::vector<fastllm::Data*> &convCaches,
+        const std::vector<fastllm::Data*> &states,
+        int heads, int dimension, int kernelSize, float lowerBound,
+        fastllm::Data &output) {
+#ifdef USE_ROCM
+    return false;
+#else
+    const int batch = (int)states.size();
+    const int channels = heads * dimension, history = kernelSize - 1;
+    if (batch <= 1 || heads <= 0 || dimension != KIMI_K3_KDA_DIMENSION ||
+        history <= 0 || convCaches.size() != states.size() ||
+        q.dims != std::vector<int>({1, batch, channels}) ||
+        k.dims != q.dims || v.dims != q.dims || rawGate.dims != q.dims ||
+        rawBeta.dims != std::vector<int>({1, batch, heads}) ||
+        aLog.Count(0) != (uint64_t)heads || dtBias.Count(0) != (uint64_t)channels ||
+        FastllmCudaGraphIsCapturing()) return false;
+    auto ready = [&](const fastllm::Data &data, fastllm::DataType type) {
+        return KimiK3CudaDataReady(data, type) && data.dataDeviceIds == q.dataDeviceIds;
+    };
+    for (const auto *data : {&q, &k, &v, &rawGate})
+        if (!ready(*data, fastllm::DataType::BFLOAT16)) return false;
+    for (const auto *data : {&rawBeta, &aLog, &dtBias})
+        if (!ready(*data, fastllm::DataType::FLOAT32)) return false;
+    for (const auto *weight : {&qWeight, &kWeight, &vWeight})
+        if (!ready(*weight, fastllm::DataType::FLOAT32) ||
+            weight->dims != std::vector<int>({channels, 1, kernelSize})) return false;
+    std::vector<void*> pointers(4 * batch);
+    for (int row = 0; row < batch; ++row) {
+        const auto *conv = convCaches[row];
+        const auto *state = states[row];
+        if (!conv || !state || conv->lockInCPU || state->lockInCPU ||
+            !ready(*conv, fastllm::DataType::BFLOAT16) ||
+            !ready(*state, fastllm::DataType::FLOAT32) ||
+            conv->dims != std::vector<int>({3, history, channels}) ||
+            state->dims != std::vector<int>({1, heads, dimension, dimension})) return false;
+        for (int stream = 0; stream < 3; ++stream)
+            pointers[stream * batch + row] = (uint8_t*)conv->cudaData +
+                (size_t)stream * history * channels * sizeof(__nv_bfloat16);
+        pointers[3 * batch + row] = state->cudaData;
+    }
+    // Only pointer metadata is gathered. Request-owned states stay in place
+    // through batch growth, shrinking, reordering and history-cache snapshots.
+    const size_t tableBytes = pointers.size() * sizeof(void*);
+    const size_t convBytes = (size_t)batch * channels * sizeof(__nv_bfloat16);
+    const size_t scanOffset = (tableBytes + 3 * convBytes + 255) & ~size_t(255);
+    const size_t scratchBytes = scanOffset +
+        (size_t)batch * heads * (3 * dimension + 1) * sizeof(float);
+    size_t borrowedBytes = 0;
+    bool own = false;
+    void *scratch = FastllmBorrowCudaTempBuffer(scratchBytes, &borrowedBytes, &own);
+    if (!scratch || borrowedBytes < scratchBytes) {
+        FastllmReleaseCudaTempBuffer(scratch, own);
+        return false;
+    }
+    output.dataType = fastllm::DataType::BFLOAT16;
+    output.Resize({1, batch, heads, dimension});
+    output.ToDevice(q.dataDevice, q.dataDeviceIds, false);
+    output.Allocate();
+    checkCudaErrors("KDA cache pointer upload", cudaMemcpyAsync(scratch, pointers.data(),
+        tableBytes, cudaMemcpyHostToDevice, cudaStreamPerThread));
+    auto cachePointers = (__nv_bfloat16**)scratch;
+    __nv_bfloat16 *convolved[3];
+    const fastllm::Data *inputs[] = {&q, &k, &v};
+    const fastllm::Data *weights[] = {&qWeight, &kWeight, &vWeight};
+    const int blocks = (batch * channels + KIMI_K3_CUDA_THREADS - 1) / KIMI_K3_CUDA_THREADS;
+    for (int stream = 0; stream < 3; ++stream) {
+        convolved[stream] = (__nv_bfloat16*)((uint8_t*)scratch + tableBytes + stream * convBytes);
+        KimiK3CausalConv1DKernel<<<blocks, KIMI_K3_CUDA_THREADS, 0, cudaStreamPerThread>>>(
+            (const __nv_bfloat16*)inputs[stream]->cudaData, (const float*)weights[stream]->cudaData,
+            nullptr, convolved[stream], batch, 1, channels, kernelSize, cachePointers + stream * batch);
+    }
+    KimiK3UpdatePackedConvCacheKernel<<<3 * blocks, KIMI_K3_CUDA_THREADS, 0, cudaStreamPerThread>>>(
+        (const __nv_bfloat16*)q.cudaData, (const __nv_bfloat16*)k.cudaData,
+        (const __nv_bfloat16*)v.cudaData, nullptr, batch, 1, channels, history, 1, cachePointers);
+    KimiK3LaunchKdaPrefill(convolved[0], convolved[1], convolved[2], rawGate.cudaData,
+        (const float*)rawBeta.cudaData, (const float*)aLog.cudaData, (const float*)dtBias.cudaData,
+        nullptr, output.cudaData, (float*)((uint8_t*)scratch + scanOffset),
+        batch, 1, heads, dimension, lowerBound, (float**)(cachePointers + 3 * batch));
+    bool success = KimiK3CudaLastError("KimiK3 batched KDA decode failed.");
+    FastllmReleaseCudaTempBuffer(scratch, own);
+    return success;
+#endif
 }
 
 bool FastllmCudaKimiK3RecurrentKDA(
@@ -9124,6 +9270,32 @@ bool FastllmCudaKimiK3RecurrentKDA(
     if (initializeState) {
         FastllmCudaMemset0(state.cudaData, state.GetBytes());
     }
+#ifndef USE_ROCM
+    // Ordinary decode and prefill reuse register scan with shared CUDA scratch.
+    // Auxiliary/state replay and graph capture keep the allocation-free path.
+    if (dimension == KIMI_K3_KDA_DIMENSION && batch > 0 && heads > 0 &&
+        (sequence == 1 || sequence >= 64) && !stateOnly && !outputAux &&
+        normalizeQKInFp32 && roundBetaToBfloat16 &&
+        aLog.Count(0) == (uint64_t)heads && !FastllmCudaGraphIsCapturing()) {
+        size_t rows = (size_t)batch * sequence * heads;
+        if (rows <= (size_t)std::numeric_limits<int>::max() - 3) {
+            size_t scratchBytes = rows * (3 * dimension + 1) * sizeof(float);
+            size_t borrowedBytes = 0;
+            bool own = false;
+            void *scratch = FastllmBorrowCudaTempBuffer(scratchBytes, &borrowedBytes, &own);
+            if (scratch != nullptr && borrowedBytes >= scratchBytes) {
+                KimiK3LaunchKdaPrefill(q.cudaData, k.cudaData, v.cudaData, rawGate.cudaData,
+                    (const float*)rawBeta.cudaData, (const float*)aLog.cudaData,
+                    (const float*)dtBias.cudaData, (float*)state.cudaData, output.cudaData,
+                    (float*)scratch, batch, sequence, heads, dimension, lowerBound);
+                bool success = KimiK3CudaLastError("KimiK3 KDA prefill CUDA kernel failed.");
+                FastllmReleaseCudaTempBuffer(scratch, own);
+                return success;
+            }
+            FastllmReleaseCudaTempBuffer(scratch, own);
+        }
+    }
+#endif
     // Vector reductions retain one owner per state column, while all threads
     // cooperate on the row-major decay and rank-one update passes.
     int threads = KIMI_K3_CUDA_THREADS;
@@ -10350,6 +10522,23 @@ bool FastllmCudaRMSNormPartApply(const fastllm::Data &input, fastllm::Data &weig
     return true;
 }
 
+bool FastllmCudaLayerNormWithEpsilon(const fastllm::Data &input,
+        const fastllm::Data &gamma, const fastllm::Data &beta,
+        fastllm::Data &output, float epsilon) {
+    using namespace fastllm;
+    if (input.dataType != FLOAT32 || gamma.dataType != FLOAT32 ||
+        beta.dataType != FLOAT32 || output.dataType != FLOAT32 ||
+        input.dataDevice != DataDevice::CUDA || gamma.dataDevice != DataDevice::CUDA ||
+        beta.dataDevice != DataDevice::CUDA || output.dataDevice != DataDevice::CUDA ||
+        input.dims.empty() || input.dims.back() != 128 || output.dims != input.dims ||
+        gamma.Count(0) != 128 || beta.Count(0) != 128 || epsilon <= 0 ||
+        !input.cudaData || !gamma.cudaData || !beta.cudaData || !output.cudaData) return false;
+    FastllmLayerNormKernelInner1<64><<<input.Count(0) / 128, 64>>>(
+        (float *)input.cudaData, (float *)gamma.cudaData, (float *)beta.cudaData,
+        (float *)output.cudaData, input.Count(0) / 128, 128, epsilon);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool FastllmCudaLayerNorm(const fastllm::Data &input, fastllm::Data &gamma, fastllm::Data &beta, fastllm::Data &output, int axis) {
     float *cudaInput = (float *) FastllmCudaPrepareInput(input);
     float *cudaOutput = (float *) FastllmCudaPrepareInput(output);
@@ -10880,17 +11069,16 @@ __global__ void FastllmFusedSigmoidSelectExpert256Top10Kernel(
     }
 }
 
-// Shape specialization for 512 experts and top-10, independent of model name.
+// Fixed-shape selection for 512/top-10 and single-row 256/top-8 decode.
 // APPLY_SOFTMAX joins the established 256-thread FP32 softmax with
 // selection while reproducing its max/sum/division order exactly. One warp
 // then performs TopK; exact ties rebuild the original 64-thread lists and
 // merge tree so both instantiations remain compatible with the legacy path.
-template <bool APPLY_SOFTMAX>
-__global__ void FastllmSelectExpert512Top10Kernel(
+template <bool APPLY_SOFTMAX, int EXPERTS, int TOPK>
+__global__ void FastllmSelectExpertFixedTopKKernel(
         const float *logits, const float *bias, int32_t *index, float *score,
         int hasBias, int needNorm, float routeScale) {
-    constexpr int TOPK = 10;
-    constexpr int VALUES_PER_LANE = 16;
+    constexpr int VALUES_PER_LANE = EXPERTS / 32;
     constexpr int LEGACY_THREADS = 64;
     constexpr float NEG_INF = -FLT_MAX;
     constexpr unsigned int FULL_WARP_MASK = 0xffffffffu;
@@ -10901,24 +11089,27 @@ __global__ void FastllmSelectExpert512Top10Kernel(
     __shared__ float legacyKeys[LEGACY_THREADS][TOPK];
     __shared__ float legacyIds[LEGACY_THREADS][TOPK];
     __shared__ float softmaxReduce[257];
-    __shared__ __align__(16) float softmaxProbabilities[512];
+    __shared__ __align__(16) float softmaxProbabilities[EXPERTS];
 
+    static_assert((EXPERTS == 256 && TOPK == 8) ||
+                  (EXPERTS == 512 && TOPK == 10) ||
+                  (!APPLY_SOFTMAX && EXPERTS == 288 && TOPK == 8));
     int token = blockIdx.x;
-    const float *tokenLogits = logits + (size_t)token * 512;
+    const float *tokenLogits = logits + (size_t)token * EXPERTS;
     index += (size_t)token * TOPK;
     score += (size_t)token * TOPK;
     int tid = threadIdx.x;
     const float *probabilityLogits = tokenLogits;
     if constexpr (APPLY_SOFTMAX) {
         float maxValue = -1e100;
-        for (int expert = tid; expert < 512; expert += blockDim.x) {
+        for (int expert = tid; expert < EXPERTS; expert += blockDim.x) {
             maxValue = max(maxValue, tokenLogits[expert]);
         }
         float softmaxMaximum = fastllm::cuda::OrderedBlockReduce<256>(
             maxValue, softmaxReduce, fastllm::cuda::OrderedMax{});
 
         float sum = 0.0f;
-        for (int expert = tid; expert < 512; expert += blockDim.x) {
+        for (int expert = tid; expert < EXPERTS; expert += blockDim.x) {
             softmaxProbabilities[expert] =
                 exp(tokenLogits[expert] - softmaxMaximum);
             sum += softmaxProbabilities[expert];
@@ -10926,7 +11117,7 @@ __global__ void FastllmSelectExpert512Top10Kernel(
         float denominator = fastllm::cuda::OrderedBlockReduce<256>(
             sum, softmaxReduce, fastllm::cuda::OrderedSum{});
         if (fabs(denominator) < 1e-6) denominator = 0.0001f;
-        for (int expert = tid; expert < 512; expert += blockDim.x) {
+        for (int expert = tid; expert < EXPERTS; expert += blockDim.x) {
             softmaxProbabilities[expert] /= denominator;
         }
         __syncthreads();
@@ -10938,34 +11129,34 @@ __global__ void FastllmSelectExpert512Top10Kernel(
     int lane = tid;
     int firstExpert = lane * VALUES_PER_LANE;
     float choiceKeys[VALUES_PER_LANE];
-    float firstProbabilities[8];
-    float secondProbabilities[8];
-    FastllmRouterLoad8(
-        probabilityLogits + firstExpert, firstProbabilities);
-    FastllmRouterLoad8(
-        probabilityLogits + firstExpert + 8, secondProbabilities);
+    float firstProbabilities[8], secondProbabilities[8];
+    if constexpr (EXPERTS != 288) {
+        FastllmRouterLoad8(probabilityLogits + firstExpert, firstProbabilities);
+        if constexpr (VALUES_PER_LANE > 8)
+            FastllmRouterLoad8(probabilityLogits + firstExpert + 8, secondProbabilities);
+    }
 #pragma unroll
     for (int part = 0; part < VALUES_PER_LANE; ++part) {
         int expert = firstExpert + part;
-        float probability = part < 8 ? firstProbabilities[part]
-                                    : secondProbabilities[part - 8];
+        float probability;
+        if constexpr (EXPERTS == 288) probability = probabilityLogits[expert];
+        else probability = part < 8 ? firstProbabilities[part] : secondProbabilities[part - 8];
         float key = probability + (hasBias ? bias[expert] : 0.0f);
         choiceKeys[part] = isfinite(key) ? key : NEG_INF;
     }
 
 #pragma unroll
     for (int rank = 0; rank < TOPK; ++rank) {
-        auto winner = fastllm::cuda::WarpArgMax(choiceKeys, firstExpert, 512);
-        FastllmRouterCandidate best{winner.value, winner.index};
+        auto winner = fastllm::cuda::WarpArgMax(choiceKeys, firstExpert, EXPERTS);
 
-        int owner = best.id / VALUES_PER_LANE;
-        int ownerPart = best.id % VALUES_PER_LANE;
+        int owner = winner.index / VALUES_PER_LANE;
+        int ownerPart = winner.index % VALUES_PER_LANE;
         // The selected row is already available in shared/global storage.
         // A dynamic index into a per-thread array forces a local-memory stack.
-        float probability = probabilityLogits[best.id];
+        float probability = probabilityLogits[winner.index];
         if (lane == 0) {
-            selectedKeys[rank] = best.key;
-            selectedIds[rank] = best.id;
+            selectedKeys[rank] = winner.value;
+            selectedIds[rank] = winner.index;
             selectedProbabilities[rank] =
                 isfinite(probability) ? probability : 0.0f;
         }
@@ -11048,7 +11239,7 @@ __global__ void FastllmSelectExpert512Top10Kernel(
             legacyIds[virtualTid][rank] = -1.0f;
         }
 #pragma unroll
-        for (int part = 0; part < 8; ++part) {
+        for (int part = 0; part < (EXPERTS + LEGACY_THREADS - 1) / LEGACY_THREADS; ++part) {
             int expert = virtualTid + part * LEGACY_THREADS;
             int owner = expert / VALUES_PER_LANE;
             int ownerPart = expert % VALUES_PER_LANE;
@@ -11064,7 +11255,7 @@ __global__ void FastllmSelectExpert512Top10Kernel(
             }
 #pragma unroll
             for (int rank = 0; rank < TOPK; ++rank) {
-                if (key > legacyKeys[virtualTid][rank]) {
+                if (expert < EXPERTS && key > legacyKeys[virtualTid][rank]) {
 #pragma unroll
                     for (int shift = TOPK - 1; shift > rank; --shift) {
                         legacyKeys[virtualTid][shift] =
@@ -12098,7 +12289,7 @@ bool FastllmCudaFusedSoftmaxSelectExpert(
             return false;
         }
         const int tokens = (int)(logits.Count(0) / 512);
-        FastllmSelectExpert512Top10Kernel<true><<<tokens, 256>>>(
+        FastllmSelectExpertFixedTopKKernel<true, 512, 10><<<tokens, 256>>>(
             cudaLogits, cudaBias, cudaIndex, cudaScore,
             hasBias ? 1 : 0, needNorm ? 1 : 0, routeScale);
         const cudaError_t state = cudaGetLastError();
@@ -12298,16 +12489,24 @@ bool FastllmCudaSelectExpert(const fastllm::Data &logits, const fastllm::Data *g
         return false;
     }
 
-    // The NVIDIA-only single-row specialization covers Qwen4 decode. Preserve
-    // the generic kernel's original MAXK=50 instantiation exactly: changing
+    // Keep decode specializations narrow and preserve the generic kernel's
+    // original MAXK=50 instantiation exactly: changing
     // its shared-memory row stride changes legacy merge behavior for prefill.
 #ifdef USE_ROCM
     FastllmSelectExpertKernel<64, 50><<<n, 64>>>(
         cudaLogits, cudaBias, cudaIndex, cudaScore, n, numExperts,
         topk, hasBias, needNorm, routeScale);
 #else
-    if (n <= 9 && numExperts == 512 && topk == 10) {
-        FastllmSelectExpert512Top10Kernel<false><<<n, 32>>>(
+    if (n <= 8 && numExperts == 256 && topk == 8) {
+        FastllmSelectExpertFixedTopKKernel<false, 256, 8><<<n, 32>>>(
+            cudaLogits, cudaBias, cudaIndex, cudaScore,
+            hasBias, needNorm, routeScale);
+    } else if (n <= 8 && numExperts == 288 && topk == 8) {
+        FastllmSelectExpertFixedTopKKernel<false, 288, 8><<<n, 32>>>(
+            cudaLogits, cudaBias, cudaIndex, cudaScore,
+            hasBias, needNorm, routeScale);
+    } else if (n <= 9 && numExperts == 512 && topk == 10) {
+        FastllmSelectExpertFixedTopKKernel<false, 512, 10><<<n, 32>>>(
             cudaLogits, cudaBias, cudaIndex, cudaScore,
             hasBias, needNorm, routeScale);
     } else {
@@ -18506,7 +18705,12 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16BatchPointers(
         !FastllmCudaDataCanShareDevice(first, output)) {
         return false;
     }
-    if (batch == 1 && tokenMajorInput && numTokenCaches > 0 &&
+    // A short eager sequence can pass its one cache pointer as a launch
+    // argument and update the cache in the convolution kernel. Graph pointer
+    // scopes keep their refreshable device tables for the snapshot-free path.
+    const bool inlineSingleCache = numTokenCaches > 0 ||
+        (fastllmCudaGraphPointerTableScopes.empty() && !FastllmCudaGraphIsCapturingFast());
+    if (batch == 1 && tokenMajorInput && inlineSingleCache &&
         numTokens <= FASTLLM_CUDA_MTP_FAST_SEQ_MAX && pointers.size() <= 8) {
         FastllmInlineConvCachePointers inlinePointers = {};
         for (size_t i = 0; i < pointers.size(); ++i) {
@@ -21050,7 +21254,8 @@ __global__ void FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedHalfWa
     half *snap5, half *snap6,
     half **snapshotPointers, int numSnaps,
     void **prefixLengths = nullptr, half **initialStates = nullptr,
-    const float *preparedQk = nullptr, const float *preparedBa = nullptr) {
+    const float *preparedQk = nullptr, const float *preparedBa = nullptr,
+    half **outputStates = nullptr, half *singleOutputState = nullptr) {
     int head_idx = blockIdx.x;
     int v_base = blockIdx.y * TILE_V;
     if (head_idx >= numVHeads || v_base >= headVDim) {
@@ -21237,9 +21442,14 @@ __global__ void FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedHalfWa
                 core_attn_out[outBase + v_col] = __float2half_rn(sumQ);
             }
         }
+        // Verification can keep its original state intact and write the final
+        // state to a second owned buffer. No preliminary matrix copy is needed.
+        half *finalState = outputStates != nullptr ? outputStates[batchIndex] : singleOutputState;
+        half *finalRow = finalState != nullptr ?
+            finalState + stateHeadBase + (size_t)v_col * headKDim : state_row;
 #pragma unroll
         for (int j = 0; j < 4; j++) {
-            state_row[lane_id + j * 32] = stateValues[j];
+            finalRow[lane_id + j * 32] = stateValues[j];
         }
     }
 }
@@ -21754,14 +21964,15 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16Snapshots(
     return true;
 }
 
-bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnapshots(
+bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnapshotsWithOutput(
     fastllm::Data &convOutput, fastllm::Data &ba, fastllm::Data &normWeight,
     fastllm::Data &aLog, fastllm::Data &dtBias,
     const std::vector<fastllm::Data*> &lastRecurrentStates,
     fastllm::Data &coreAttnOut,
     const std::vector<fastllm::Data*> &tokenStates, int numTokenStates,
     int numKHeads, int numVHeads, int headKDim, int headVDim,
-    float eps, float qScale) {
+    float eps, float qScale,
+    const std::vector<fastllm::Data*> &outputStates) {
     if (lastRecurrentStates.empty() || lastRecurrentStates[0] == nullptr ||
         numTokenStates < 0 ||
         numTokenStates > FASTLLM_CUDA_MTP_PREFIX_SNAPSHOT_MAX ||
@@ -21817,8 +22028,11 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnaps
         return false;
     }
 
+    if (!outputStates.empty() && outputStates.size() != lastRecurrentStates.size()) {
+        return false;
+    }
     std::vector<void*> pointers;
-    pointers.reserve(batch * (1 + numTokenStates));
+    pointers.reserve(batch * (1 + numTokenStates) + outputStates.size());
     for (fastllm::Data *state : lastRecurrentStates) {
         if (state == nullptr || state->dims != first.dims ||
             state->dataType != first.dataType ||
@@ -21855,7 +22069,35 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnaps
             pointers.push_back(snapshot->cudaData);
         }
     }
-    void **devicePointers = FastllmCudaStagePointers(pointers);
+    // Separate destinations must already be allocated and must not alias any
+    // input, snapshot or other destination. Validate before launching work.
+    for (fastllm::Data *state : outputStates) {
+        int outputDevice = -1;
+        if (state == nullptr || state->cudaData == nullptr ||
+            state->isFake || state->cudaDataBorrowed ||
+            state->isPagedKVCache || state->multiDeviceData ||
+            state->dims != first.dims || state->dataType != first.dataType ||
+            !state->isLinearAttentionTransposed ||
+            !FastllmCudaDataHasDenseStrides(*state) ||
+            !FastllmCudaResolveDataDeviceId(*state, outputDevice) || outputDevice != device ||
+            !tensors.insert(state).second ||
+            std::find(pointers.begin(), pointers.end(), state->cudaData) != pointers.end()) {
+            return false;
+        }
+        pointers.push_back(state->cudaData);
+    }
+    // Single-request compact verification needs only an input and optional
+    // output state pointer. Pass them directly instead of uploading a table
+    // every layer; graph scopes retain their dynamically refreshed tables.
+    const bool inlineSingleState = batch == 1 && numTokenStates == 0 &&
+        fastllmCudaGraphPointerTableScopes.empty() && !FastllmCudaGraphIsCapturingFast();
+    void **devicePointers = inlineSingleState ? nullptr : FastllmCudaStagePointers(pointers);
+    half **outputPointers = inlineSingleState || outputStates.empty() ? nullptr :
+        (half**)(devicePointers + batch * (1 + numTokenStates));
+    half **snapshotPointers = devicePointers == nullptr ? nullptr : (half**)(devicePointers + batch);
+    half *singleInputState = inlineSingleState ? (half*)first.cudaData : nullptr;
+    half *singleOutputState = inlineSingleState && !outputStates.empty() ?
+        (half*)outputStates[0]->cudaData : nullptr;
 
     coreAttnOut.dataType = first.dataType;
     coreAttnOut.Resize({batch, seqLen, numVHeads, headVDim});
@@ -21898,7 +22140,7 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnaps
                     seqLen, numKHeads, numVHeads, headKDim, headVDim, eps, qScale,
                     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                     (half**)(devicePointers + batch), numTokenStates,
-                    nullptr, nullptr, prepared, prepared + qkCount);
+                    nullptr, nullptr, prepared, prepared + qkCount, outputPointers);
             checkCudaErrors("Error: CUDA error in prepared batched GDN sequence.", cudaGetLastError());
             return true;
         }
@@ -21914,11 +22156,12 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnaps
             (const float*)normWeight.cudaData,
             (const float*)aLog.cudaData,
             (const float*)dtBias.cudaData,
-            nullptr, (half**)devicePointers,
+            singleInputState, (half**)devicePointers,
             (half*)coreAttnOut.cudaData,
             seqLen, numKHeads, numVHeads, headKDim, headVDim, eps, qScale,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-            (half**)(devicePointers + batch), numTokenStates);
+            snapshotPointers, numTokenStates,
+            nullptr, nullptr, nullptr, nullptr, outputPointers, singleOutputState);
     cudaError_t launchState = cudaGetLastError();
     if (launchState != cudaSuccess) {
         checkCudaErrors(
@@ -21927,6 +22170,20 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnaps
         return false;
     }
     return true;
+}
+
+// Preserve the original CUDA entry point and its argument ABI.
+bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnapshots(
+    fastllm::Data &convOutput, fastllm::Data &ba, fastllm::Data &normWeight,
+    fastllm::Data &aLog, fastllm::Data &dtBias,
+    const std::vector<fastllm::Data*> &lastRecurrentStates,
+    fastllm::Data &coreAttnOut,
+    const std::vector<fastllm::Data*> &tokenStates, int numTokenStates,
+    int numKHeads, int numVHeads, int headKDim, int headVDim,
+    float eps, float qScale) {
+    return FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnapshotsWithOutput(convOutput, ba, normWeight, aLog, dtBias,
+        lastRecurrentStates, coreAttnOut, tokenStates, numTokenStates,
+        numKHeads, numVHeads, headKDim, headVDim, eps, qScale, {});
 }
 
 bool FastllmRecurrentGatedDeltaRuleBatchFromConvBaTransposedSlots(

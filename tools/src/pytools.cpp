@@ -4,6 +4,7 @@
 
 #include "model.h"
 #include "devices/disk/diskdevice.h"
+#include "moe_cache_config.h"
 
 #include <cstring>
 #include <csignal>
@@ -99,6 +100,28 @@ extern "C" {
 
     DLL_EXPORT void set_moe_cuda_cache(uint64_t bytes) {
         fastllm::SetMoeCudaCacheBytes(bytes);
+    }
+
+    DLL_EXPORT bool set_moe_cache_policy(float halfLife, int updateInterval,
+            int maxReplacements, uint64_t maxBytes, float minHeat, float margin,
+            float factor, int minimumResidence, float prefillPrior, bool rankByBytes) {
+        fastllm::MoeCacheConfig config;
+        config.halfLife = halfLife;
+        config.updateInterval = updateInterval;
+        config.maxReplacements = maxReplacements;
+        config.maxBytes = maxBytes;
+        config.minHeat = minHeat;
+        config.replacementMargin = margin;
+        config.replacementFactor = factor;
+        config.minimumResidence = minimumResidence;
+        config.prefillPrior = prefillPrior;
+        config.rankByBytes = rankByBytes;
+        try {
+            fastllm::SetMoeCacheConfig(config);
+            return true;
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
     }
 
     DLL_EXPORT void set_moe_cpu_cache(uint64_t bytes) {
@@ -496,6 +519,29 @@ extern "C" {
         return -1;
     }
 
+    DLL_EXPORT int create_llm_model_from_gguf_with_context(
+            char *path, char *oriPath, char *mtpPath, char *mmprojPath,
+            int maxLength, char *ropeScaling) {
+        fastllmPytoolsContextResult.clear();
+        try {
+            std::lock_guard<std::mutex> guard(models.locker);
+            auto model = fastllm::CreateLLMModelFromGGUFFile(
+                path, oriPath, mtpPath == nullptr ? "" : mtpPath,
+                mmprojPath == nullptr ? "" : mmprojPath,
+                {maxLength, ropeScaling == nullptr ? "" : ropeScaling});
+            int id = models.models.size();
+            models.models[id] = std::move(model);
+            return id;
+        } catch (const std::exception &error) {
+            fastllmPytoolsContextResult = error.what();
+        } catch (const char *error) {
+            fastllmPytoolsContextResult = error == nullptr ? "unknown model initialization error" : error;
+        } catch (...) {
+            fastllmPytoolsContextResult = "unknown model initialization error";
+        }
+        return -1;
+    }
+
     DLL_EXPORT int create_llm_model_from_gguf(char *path, char *oriPath) {
         models.locker.lock();
         int id = models.models.size();
@@ -669,7 +715,8 @@ extern "C" {
 #else
             if (model->model_type == "laguna" ||
                 model->model_type == "kimi_k3" ||
-                model->model_type == "dots3_note") {
+                model->model_type == "dots3_note" ||
+                model->model_type == "naive_n05_flash") {
                 // Laguna's late-layer activations exceed the finite FP16
                 // range, while Kimi-K3's dedicated CUDA kernels and the
                 // Dots3-Note reference path consume BF16. Preserve BF16 in
@@ -1129,6 +1176,28 @@ extern "C" {
         }
         auto model = models.GetModel(modelId);
         model->AddPromptCache(input);
+    }
+
+    DLL_EXPORT const char *set_kvmem_llm_model(int modelId, bool enabled, int maxTokens,
+            int residentTokens, int sinkTokens, int recentTokens, int retrievalTokens,
+            int prefillTokens, unsigned long long hostBytes, int retrievalInterval) {
+        fastllmPytoolsContextResult.clear();
+        try {
+            fastllm::KvMemConfig config;
+            config.enabled = enabled;
+            config.maxTokens = maxTokens;
+            config.residentTokens = residentTokens;
+            config.sinkTokens = sinkTokens;
+            config.recentTokens = recentTokens;
+            config.retrievalTokens = retrievalTokens;
+            config.prefillTokens = prefillTokens;
+            config.retrievalInterval = retrievalInterval;
+            config.hostBytes = hostBytes;
+            models.GetModel(modelId)->ConfigureKvMem(config);
+        } catch (const std::exception &error) {
+            fastllmPytoolsContextResult = error.what();
+        }
+        return fastllmPytoolsContextResult.c_str();
     }
 
     DLL_EXPORT void set_kv_cache_limit_llm_model(int modelId, long long bytes) {

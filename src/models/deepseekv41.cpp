@@ -1465,13 +1465,33 @@ namespace fastllm {
         // FASTLLM_DSV41_ENGRAM_WKV_FP8=0 可退回解量化。
         static const bool wkvFp8 = V41EnvFlagOn("FASTLLM_DSV41_ENGRAM_WKV_FP8") && !V41EnvFlag("FASTLLM_DSV41_REFERENCE_MATH");
         std::set<std::string> tensorNameSet(tensorNames.begin(), tensorNames.end());
+        auto markQuantizedLinear = [&](const std::string &name) {
+            quantizedLinearNames.insert(name);
+            if (V41EndsWith(name, ".w1.weight")) {
+                quantizedLinearNames.insert(name.substr(0, name.size() - strlen("w1.weight")) + "gateup.weight");
+            }
+        };
+        // FastLLM exports keep scales inside each quantized weight. Preserve
+        // the source activation boundaries even when the separate .scale
+        // tensors are absent, or weights were requantized to Q2/Q4.
+        auto activationNames = this->weight.dicts.find("fastllm_activation_quantized_linears");
+        if (activationNames != this->weight.dicts.end()) {
+            std::string error;
+            auto names = json11::Json::parse(activationNames->second, error);
+            AssertInFastLLM(error.empty() && names.is_array(),
+                            "DeepSeekV41: invalid exported activation quantization metadata.");
+            for (const auto &name : names.array_items()) {
+                AssertInFastLLM(name.is_string(),
+                                "DeepSeekV41: exported activation quantization names must be strings.");
+                if (tensorNameSet.count(name.string_value())) {
+                    markQuantizedLinear(name.string_value());
+                }
+            }
+        }
         for (const std::string &name : tensorNames) {
             if (V41EndsWith(name, ".weight") &&
                 tensorNameSet.count(name.substr(0, name.size() - strlen("weight")) + "scale")) {
-                quantizedLinearNames.insert(name);
-                if (V41EndsWith(name, ".w1.weight")) {
-                    quantizedLinearNames.insert(name.substr(0, name.size() - strlen("w1.weight")) + "gateup.weight");
-                }
+                markQuantizedLinear(name);
             }
         }
         for (const std::string &name : tensorNames) {
@@ -3367,9 +3387,32 @@ namespace fastllm {
                 }
             }
         }
-        // Multi-token graph workspaces also retain asynchronous TP operands.
-        // Eager prefill keeps synchronous dispatch and may release temporaries.
-        ScopedTpDispatch tpDecodeDispatch(tp && single && (seqlen == 1 || graphActive), tpDevices);
+        bool tpVerifyWorkspaceActive = false;
+        if (!graphActive && tp && dsparkVerify && seqlen > 1 && seqlen <= 8 &&
+            segments[0].spec->deferWindow && segments[0].startPos > 0 &&
+            inputEmbeds == nullptr && !hasImageTokens &&
+            std::getenv("FASTLLM_DSV41_DUMP_DIR") == nullptr &&
+            !GetFastllmEnv().cudaSync && !GetFastllmEnv().printProfile &&
+            !V41ReferenceMathEnabled() &&
+            !V41EnvFlag("FASTLLM_DSV41_DISABLE_TP_VERIFY_ASYNC")) {
+            if (!graphLock.owns_lock()) {
+                graphLock = std::unique_lock<std::mutex>(v41CudaGraphMutex, std::try_to_lock);
+            }
+            if (graphLock.owns_lock()) {
+                if (!v41TpVerifyWorkspace || v41TpVerifyDevices != tpDevices) {
+                    v41TpVerifyWorkspace = std::make_shared<DeepSeekV41DecodeWorkspace>();
+                    v41TpVerifyDevices = tpDevices;
+                }
+                ws = v41TpVerifyWorkspace.get();
+                tpVerifyWorkspaceActive = true;
+            }
+        }
+        // Eager verification retains per-weight quantization buffers just as
+        // graph execution does. Event-ordered dispatch can then avoid a device
+        // synchronization after every operator. Drain the ranks before releasing
+        // the workspace lock; long prefill still uses synchronous dispatch.
+        ScopedTpDispatch tpDecodeDispatch(
+            tp && single && (seqlen == 1 || graphActive || tpVerifyWorkspaceActive), tpDevices);
         bool graphPoolOpen = false;
         auto graphGiveUp = [&](const char *stage) {
             if (!graphState) {
@@ -3501,7 +3544,7 @@ namespace fastllm {
             }
             if (!supported || !FastllmCudaPrepareMoeCache(cacheLayers.data(), block_cnt,
                     [this] { WarmupNumaMoeWeights(); })) {
-                fprintf(stderr, "[Fastllm] V4.1 expert cache requires NUMA NVFP4 block32 experts, "
+                fprintf(stderr, "[Fastllm] V4.1 expert cache requires NUMA NVFP4 block32 or Q2_K/Q4_K R4 experts, "
                     "CUDA shared experts and ordinary math; using the configured backend.\n");
             }
         }

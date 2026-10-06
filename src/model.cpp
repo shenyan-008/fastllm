@@ -38,6 +38,7 @@
 #include "deepseekv4.h"
 #include "deepseekv41.h"
 #include "dots3_note.h"
+#include "naive_n05_flash.h"
 #include "glm5_moe_dsa.h"
 #include "glm5_next.h"
 #include "qwen.h"
@@ -847,7 +848,8 @@ namespace fastllm {
         if (deviceIds.size() > 1) {
             deviceIds = {deviceIds[0]};
         }
-        if (data.dataType == DataType::NVFP4_BLOCK_16_E4M3) {
+        if (data.dataType == DataType::NVFP4_BLOCK_16_E4M3 ||
+            data.dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) {
             // Marlin replaces this source allocation with its consolidated
             // layout during warmup, so it must be independently releasable.
             data.directMemory = true;
@@ -933,6 +935,8 @@ namespace fastllm {
         } else if (modelType == "deepseek_v41" || modelType == "deepseek_v41_text") {
             model = (basellm*)(new DeepSeekV41Model());
             model->model_type = modelType;
+        } else if (modelType == "naive_n05_flash") {
+            model = new NaiveN05FlashModel();
         } else if (modelType == "dots3_note") {
             model = (basellm*)(new Dots3NoteModel());
         } else if (modelType == "qwen2") {
@@ -1129,7 +1133,8 @@ namespace fastllm {
             if (dstType == DataType::FP8_E4M3 || dstType == DataType::NVFP4 ||
                 dstType == DataType::NVFP4_BLOCK_16 ||
                 dstType == DataType::NVFP4_BLOCK_16_E8M0 ||
-                dstType == DataType::NVFP4_BLOCK_16_E4M3) {
+                dstType == DataType::NVFP4_BLOCK_16_E4M3 ||
+                dstType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) {
                 if (dstType == DataType::FP8_E4M3 && !isFp8) {
                     ErrorInFastLLM("CreateBufferWithScale error: packed FP4 cannot be loaded as FP8_E4M3.");
                 }
@@ -1144,7 +1149,8 @@ namespace fastllm {
                 }
                 if ((dstType == DataType::NVFP4_BLOCK_16 ||
                      dstType == DataType::NVFP4_BLOCK_16_E8M0 ||
-                     dstType == DataType::NVFP4_BLOCK_16_E4M3) && !isPackedFp4) {
+                     dstType == DataType::NVFP4_BLOCK_16_E4M3 ||
+                     dstType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) && !isPackedFp4) {
                     ErrorInFastLLM("CreateBufferWithScale error: only packed FP4 I8/U8 can be loaded as NVFP4_BLOCK_16.");
                 }
                 if (isScalarScale && dstType != DataType::FP8_E4M3) {
@@ -1154,13 +1160,15 @@ namespace fastllm {
                 this->blockM = blockM;
                 if (dstType == DataType::NVFP4_BLOCK_16 ||
                     dstType == DataType::NVFP4_BLOCK_16_E8M0 ||
-                    dstType == DataType::NVFP4_BLOCK_16_E4M3) {
+                    dstType == DataType::NVFP4_BLOCK_16_E4M3 ||
+                    dstType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) {
                     AssertInFastLLM(blockM == 16,
                                     "CreateBufferWithScale error: NVFP4_BLOCK_16 requires blockM = 16.");
                     AssertInFastLLM(scale.bytes == (size_t)ns * ms,
                                     "CreateBufferWithScale error: NVFP4_BLOCK_16 scale bytes mismatch.");
                     if ((dstType == DataType::NVFP4_BLOCK_16 ||
-                         dstType == DataType::NVFP4_BLOCK_16_E4M3) && scale.dtype != "F8_E4M3") {
+                         dstType == DataType::NVFP4_BLOCK_16_E4M3 ||
+                         dstType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) && scale.dtype != "F8_E4M3") {
                         ErrorInFastLLM("CreateBufferWithScale error: NVFP4_BLOCK_16 scale should be F8_E4M3.");
                     }
                     if (dstType == DataType::NVFP4_BLOCK_16_E8M0 && scale.dtype != "F8_E8M0") {
@@ -1188,7 +1196,8 @@ namespace fastllm {
                     // append this vector, allowing the Marlin preparation path
                     // to choose a common multiplier for all merged partitions.
                     if (dstType == DataType::NVFP4_BLOCK_16 ||
-                        dstType == DataType::NVFP4_BLOCK_16_E4M3) {
+                        dstType == DataType::NVFP4_BLOCK_16_E4M3 ||
+                        dstType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) {
                         scalesBuffer = new float[1];
                         scalesBuffer[0] = scale2Value;
                     }
@@ -1255,6 +1264,12 @@ namespace fastllm {
                                     "CreateBufferWithScale error: read NVFP4_BLOCK_16 scale failed.");
 
                     buffer = new uint8_t[outputBytes];
+                    if (dstType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) {
+                        PackCompactE4M3NVFP4Block16Rows(
+                            n, m, packed.data(), scaleBytes.data(), {scale2Value},
+                            blockN, blockM, buffer, 0, n, false, false, true);
+                        return;
+                    }
                     memset(buffer, 0, outputBytes);
                     for (int i = 0; i < n; i++) {
                         const uint8_t *srcRow = packed.data() + (size_t)i * packedM;
@@ -1971,9 +1986,10 @@ namespace fastllm {
                                          DataType &dataType) {
         DataType packedDataType;
         if (TryGetPackedFP4DataType(safeTensors, name, packedDataType)) {
-            // A model mapper may explicitly request the lossless planar E4M3
+            // A model mapper may request the lossless planar or packed E4M3
             // representation for an E4M3 block-16 source tensor.
-            if (!(dataType == DataType::NVFP4_BLOCK_16_E4M3 &&
+            if (!((dataType == DataType::NVFP4_BLOCK_16_E4M3 ||
+                   dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) &&
                   packedDataType == DataType::NVFP4_BLOCK_16)) {
                 dataType = packedDataType;
             }
@@ -1983,7 +1999,8 @@ namespace fastllm {
     static void ValidateCompactE4M3NVFP4Request(
             const SafeTensors &safeTensors, const std::string &name,
             DataType &dataType) {
-        if (dataType != DataType::NVFP4_BLOCK_16_E4M3) {
+        if (dataType != DataType::NVFP4_BLOCK_16_E4M3 &&
+            dataType != DataType::NVFP4_BLOCK_16_E4M3_PACKED) {
             return;
         }
         DataType packedDataType;
@@ -3113,8 +3130,10 @@ namespace fastllm {
             {"qwen3moe", "qwen3_moe"}, {"qwen3_moe", "qwen3_moe"}, // qwen3_moe
             {"qwen35", "qwen3_5"}, {"qwen3_5", "qwen3_5"}, // qwen3.5
             {"qwen35moe", "qwen3_5_moe"}, {"qwen3_5_moe", "qwen3_5_moe"},
+            {"qwen4exp", "qwen4_exp"},
             {"glm4_moe", "glm4_moe"}, // glm4_moe
             {"glm-dsa", "glm_moe_dsa"}, {"glm_moe_dsa", "glm_moe_dsa"}, // glm_moe_dsa
+            {"glm5next", "glm5_next"},
             {"minimax_m2", "minimax_m2"}, // minimax_m2
             {"deepseek2", "deepseek_v2"}, {"deepseek_v2", "deepseek_v2"},  {"deepseek_v3", "deepseek_v2"} // deepseek_v2
         };
@@ -3168,6 +3187,8 @@ namespace fastllm {
 
         AddGGUFDictIfMissing(model, "model_type",
                              ConvertGGUFTypeToFastllmType(arch));
+        AddGGUFDictIfMissing(model, "gguf_architecture",
+                             params["general.architecture"].string_value());
 
         auto addAlias = [&](const std::string &dictKey,
                             const std::string &ggufSuffix) {
@@ -3211,6 +3232,43 @@ namespace fastllm {
             addAlias(alias.first, alias.second);
         }
 
+        if (model->model_struct == "qwen4_exp") {
+            for (const auto &alias : std::vector<std::pair<std::string, std::string>>{
+                     {"hc_count", "hyper_connection.count"}, {"hc_lowrank", "hyper_connection.low_rank"},
+                     {"indexer_n_heads", "attention.indexer.head_count"},
+                     {"indexer_head_dim", "attention.indexer.key_length"},
+                     {"indexer_budget", "attention.indexer.top_k"},
+                     {"ngram_size", "ple.ngram_size"}, {"heads_per_ngram", "ple.heads_per_ngram"},
+                     {"ple_conv_kernel_size", "ple.conv_kernel"}, {"ple_eos_token_id", "ple.eos_token_id"},
+                     {"image_token_id", "ple.image_token_id"},
+                     {"ple_layer_multipliers", "ple.layer_multipliers"},
+                     {"ple_head_offsets", "ple.head_offsets"}, {"ple_head_vocab_sizes", "ple.head_vocab_sizes"}}) {
+                addAlias(alias.first, alias.second);
+            }
+            const auto pleLayers = GetGGUFArchParam(params, arch, "ple.layers").array_items();
+            AssertInFastLLM(pleLayers.size() == 1, "Qwen4 GGUF requires exactly one PLE layer.");
+            AddGGUFDictIfMissing(model, "ple_layer_ids", "[" + std::to_string(pleLayers[0].int_value() + 1) + "]");
+            AddGGUFDictIfMissing(model, "split_ngram_parts", "1");
+            const int heads = (GetGGUFArchParam(params, arch, "ple.ngram_size").int_value() - 1) *
+                GetGGUFArchParam(params, arch, "ple.heads_per_ngram").int_value();
+            AddGGUFDictIfMissing(model, "ple_embed_dim", std::to_string(heads *
+                GetGGUFArchParam(params, arch, "embedding_length_per_layer_input").int_value()));
+            const auto ratios = GetGGUFArchParam(params, arch, "attention.compress_ratios").array_items();
+            AssertInFastLLM(ratios.size() == (size_t)GetGGUFArchParam(params, arch, "block_count").int_value(),
+                            "Qwen4 GGUF attention layout is incomplete.");
+            std::vector<json11::Json> types;
+            int ratio = 0;
+            for (const auto &item : ratios) {
+                const int current = item.int_value();
+                AssertInFastLLM(current >= 0 && (current == 0 || ratio == 0 || current == ratio),
+                                "Qwen4 GGUF has incompatible QSA compression ratios.");
+                if (current > 0) ratio = current;
+                types.emplace_back(current == 0 ? "linear_attention" : "full_attention");
+            }
+            AddGGUFDictIfMissing(model, "layer_types", json11::Json(types).dump());
+            if (ratio > 0) AddGGUFDictIfMissing(model, "indexer_compress_ratio", std::to_string(ratio));
+        }
+
         int blockCount = GetGGUFArchParam(params, arch, "block_count").int_value();
         int nextnLayers = GetGGUFArchParam(
             params, arch, "nextn_predict_layers").int_value();
@@ -3222,6 +3280,52 @@ namespace fastllm {
             AddGGUFDictIfMissing(model, "num_hidden_layers",
                                  std::to_string(mainLayerCount));
             model->block_cnt = mainLayerCount;
+        }
+
+        if (model->model_struct == "glm5_next") {
+            for (const auto &alias : std::vector<std::pair<std::string, std::string>>{
+                    {"hc_mult", "hyper_connection.count"},
+                    {"hc_sinkhorn_iters", "hyper_connection.sinkhorn_iterations"},
+                    {"hc_eps", "hyper_connection.epsilon"},
+                    {"linear_attn_config.num_heads", "attention.head_count"},
+                    {"linear_attn_config.head_dim", "kda.head_dim"},
+                    {"linear_attn_config.short_conv_kernel_size", "ssm.conv_kernel"},
+                    {"linear_attn_config.gate_lower_bound", "kda.gate_lower_bound"},
+                    {"index_n_heads", "attention.indexer.head_count"},
+                    {"index_head_dim", "attention.indexer.key_length"},
+                    {"index_topk", "attention.indexer.top_k"},
+                    {"index_kpool", "attention.indexer.kpool"}}) {
+                addAlias(alias.first, alias.second);
+            }
+            AddGGUFDictIfMissing(model, "num_nextn_predict_layers", std::to_string(nextnLayers));
+            // This GGUF uses the per-layer KV-head array as its KDA/MLA mask,
+            // including an appended NextN block. It is not a scalar GQA count.
+            const auto heads = GetGGUFArchParam(params, arch, "attention.head_count_kv").array_items();
+            AssertInFastLLM(heads.size() == (size_t)blockCount,
+                "GLM-5.3 GGUF attention layer mask is incomplete.");
+            std::vector<json11::Json> kda;
+            for (int layer = 0; layer < mainLayerCount; ++layer) {
+                AssertInFastLLM(heads[layer].is_number() &&
+                    (heads[layer].int_value() == 0 || heads[layer].int_value() == 1),
+                    "GLM-5.3 GGUF attention layer mask must contain 0 or 1.");
+                if (heads[layer].int_value() == 0) kda.emplace_back(layer);
+            }
+            AddGGUFDictIfMissing(model, "linear_attn_config.kda_layers", json11::Json(kda).dump());
+            if (model->weight.dicts["num_key_value_heads"].find('[') != std::string::npos) {
+                model->weight.AddDict("num_key_value_heads", model->weight.dicts["num_attention_heads"]);
+            }
+            double clamp = -1;
+            for (const char *key : {"swiglu_clamp_exp", "swiglu_clamp_shexp"}) {
+                const auto values = GetGGUFArchParam(params, arch, key).array_items();
+                AssertInFastLLM(values.size() == (size_t)blockCount,
+                    "GLM-5.3 GGUF SwiGLU limits are incomplete.");
+                for (const auto &value : values) {
+                    if (clamp < 0) clamp = value.number_value();
+                    AssertInFastLLM(value.is_number() && clamp > 0 && value.number_value() == clamp,
+                        "GLM-5.3 GGUF requires a common positive SwiGLU limit.");
+                }
+            }
+            AddGGUFDictIfMissing(model, "swiglu_limit", json11::Json(clamp).dump());
         }
 
         const auto &tokens = params["tokenizer.ggml.tokens"].array_items();
@@ -3241,6 +3345,10 @@ namespace fastllm {
             const std::string sections = json11::Json(ropeSections).dump();
             AddGGUFDictIfMissing(model, "mrope_section", sections);
             AddGGUFDictIfMissing(model, "rope_parameters.mrope_section", sections);
+            // Qwen3.5's GGUF sections use the interleaved three-axis layout.
+            if (model->model_struct == "qwen3_5") {
+                AddGGUFDictIfMissing(model, "rope_parameters.mrope_interleaved", "true");
+            }
         }
 
         int rotaryDim = GetGGUFArchParam(
@@ -3697,10 +3805,73 @@ namespace fastllm {
         requireShape("mtp.layers.0.mlp.down_proj.weight", {hidden, intermediate});
     }
 
+    static void ValidateDFlashContextExtension(const basellm &model) {
+        // Draft Q/K interact only with draft K inside its local window. Their
+        // RoPE need not match the target's partial M-RoPE/YaRN. Keep the draft
+        // checkpoint frequencies; target verification uses the target plan.
+        auto require = [](bool ok, const std::string &reason) {
+            if (!ok) throw std::invalid_argument("DFlash context extension: " + reason);
+        };
+        auto read = [&](const std::string &key) {
+            auto it = model.weight.dicts.find("dflash." + key);
+            if (it == model.weight.dicts.end()) return json11::Json();
+            std::string error;
+            auto value = json11::Json::parse(it->second, error);
+            return error.empty() ? value : json11::Json(it->second);
+        };
+        auto integer = [&](const std::string &key) {
+            auto value = read(key);
+            require(value.is_number() && value.int_value() > 0 &&
+                        value.number_value() == value.int_value(),
+                    key + " must be a positive integer");
+            return value.int_value();
+        };
+        require(model.model_struct == "qwen3_5", "requires a Qwen3.5 target");
+        const int layers = integer("num_hidden_layers");
+        const int window = integer("sliding_window");
+        require(window <= integer("max_position_embeddings"),
+                "sliding_window exceeds the draft's native context");
+        auto types = read("layer_types");
+        require(types.is_array() && (int)types.array_items().size() == layers,
+                "requires an explicit sliding-attention layout for every draft layer");
+        for (const auto &type : types.array_items()) {
+            require(type.string_value() == "sliding_attention",
+                    "full-attention draft layers are not supported with target YaRN");
+        }
+        auto sliding = read("use_sliding_window");
+        require(sliding.is_null() || (sliding.is_bool() && sliding.bool_value()),
+                "sliding attention must be enabled");
+        for (const std::string &prefix : {"rope_parameters.", "rope_scaling."}) {
+            for (const std::string &key : {"rope_type", "type"}) {
+                auto value = read(prefix + key);
+                require(value.is_null() || value.string_value() == "default",
+                        "only the draft's native default RoPE is supported");
+            }
+            for (const std::string &key : {"factor", "partial_rotary_factor"}) {
+                auto value = read(prefix + key);
+                require(value.is_null() || (value.is_number() && value.number_value() == 1),
+                        "scaled or partial draft RoPE is not supported");
+            }
+            require(read(prefix + "mrope_section").is_null(),
+                    "draft M-RoPE is not supported");
+        }
+        auto partial = read("partial_rotary_factor");
+        require(partial.is_null() || (partial.is_number() && partial.number_value() == 1),
+                "partial draft RoPE is not supported");
+    }
+
     std::unique_ptr<basellm> CreateLLMModelFromGGUFFile(
             const std::string &fileName, const std::string &originalPath,
             const std::string &externalMtpPath,
             const std::string &mmprojPath) {
+        return CreateLLMModelFromGGUFFile(fileName, originalPath, externalMtpPath,
+                                          mmprojPath, {});
+    }
+
+    std::unique_ptr<basellm> CreateLLMModelFromGGUFFile(
+            const std::string &fileName, const std::string &originalPath,
+            const std::string &externalMtpPath, const std::string &mmprojPath,
+            const ContextOptions &contextOptions) {
         std::vector <ReadGGUFTask> readGGUFTasks;
         std::map <std::string, ReadGGUFTask*> readGGUFTaskDict;
         std::unique_ptr<SafeTensors> dflashSafeTensors;
@@ -3719,7 +3890,8 @@ namespace fastllm {
         json11::Json params = config["params"];
         std::string arch = params["general.architecture"].string_value();        
 
-        basellm *model = nullptr; 
+        std::unique_ptr<basellm> modelOwner;
+        basellm *model = nullptr;
         std::string path = originalPath;
         std::vector <std::string> tensors;
         if (path != "") {
@@ -3740,6 +3912,7 @@ namespace fastllm {
             }
             arch = modelType;
             model = CreateModelWithType(modelType);
+            modelOwner.reset(model);
             AddDictRecursion(model, "", config);
             // 设置eos_token_id
             if (config["eos_token_id"].is_null()) {
@@ -3791,6 +3964,7 @@ namespace fastllm {
             printf("general.architecture = %s\n", arch.c_str());
             printf("general.name = %s\n", params["general.name"].string_value().c_str());
             model = CreateLLMModelFromGGUFMetadata(params, arch);
+            modelOwner.reset(model);
             if (!mmprojPath.empty() && model->model_struct == "qwen3_5") {
                 const size_t slash = fileName.find_last_of("/\\");
                 const std::string ggufDir =
@@ -3820,7 +3994,27 @@ namespace fastllm {
         }
 
         json11::Json externalMtpTextConfig;
-        if (!externalMtpPath.empty()) {
+        const bool externalMtpGGUF = !externalMtpPath.empty() &&
+            StringEndWith(externalMtpPath, ".gguf");
+        if (externalMtpGGUF) {
+            AssertInFastLLM(model->model_struct == "qwen4_exp",
+                "External MTP GGUF requires a Qwen4-Exp target.");
+            json11::Json mtpMetadata;
+            ReadGGUFMetaData(externalMtpPath, mtpMetadata);
+            AssertInFastLLM(mtpMetadata["params"]["general.architecture"].string_value() == "qwen4exp-mtp",
+                "External Qwen4 MTP GGUF has an incompatible architecture.");
+            // These files are auxiliary weights, not another target shard.
+            // Validate names before appending so they cannot replace target weights.
+            std::vector<ReadGGUFTask> mtpTasks;
+            AppendGGUFTasks(model->model_struct, externalMtpPath, mtpTasks);
+            AssertInFastLLM(!mtpTasks.empty(), "External MTP GGUF has no tensors.");
+            for (const auto &task : mtpTasks) {
+                AssertInFastLLM(task.name.compare(0, 4, "mtp.") == 0,
+                    "External MTP GGUF contains a non-MTP tensor: " + task.name);
+            }
+            ggufFileNames.push_back(externalMtpPath);
+            printf("[Fastllm] GGUF target: loading Qwen4 MTP GGUF from %s\n", externalMtpPath.c_str());
+        } else if (!externalMtpPath.empty()) {
             AssertInFastLLM(
                 model->model_struct == "qwen3_5" ||
                     ConvertGGUFTypeToFastllmType(arch) == "qwen3_5",
@@ -3902,28 +4096,39 @@ namespace fastllm {
         }
 
         arch = ConvertGGUFTypeToFastllmType(arch);
-        const int ggufFileType = params["general.file_type"].int_value();
-        // The new mixed-GGUF MMQ/MMVQ CUDA fast paths are not numerically
-        // correct yet for these primary quantization families. Mark this
-        // model's GGUF weights for the established dequant + cuBLAS path;
-        // higher-bit models stay on the low-memory fast path.
-        const bool forceSafeGgufDequant =
-            arch == "qwen3_5" &&
-            (ggufFileType == 10 || // Q2_K
-             (ggufFileType >= 11 && ggufFileType <= 13) || // Q3_K S/M/L
-             ggufFileType == 23 || // IQ3_XXS
-             ggufFileType == 26 || // IQ3_S
-             ggufFileType == 30);  // IQ4_XS
-        if (forceSafeGgufDequant) {
-            printf("[Fastllm] Qwen3.5 GGUF file type %d: use safe CUDA dequant path.\n",
-                   ggufFileType);
+        // Preserve the source-format marker with --ori too: GLM's GGUF
+        // decay and split MLA projections still need layout restoration.
+        if (arch == "glm5_next") {
+            model->weight.AddDict("gguf_architecture", params["general.architecture"].string_value());
         }
         int ggufMainLayerCount = GetGGUFMainLayerCount(params, arch, model);
         int ggufMtpLayerCount = GetGGUFArchParam(
             params, arch, "nextn_predict_layers").int_value();
 
+        // Preserve the legacy GGUF path unless context options were requested.
+        if (contextOptions.maxLength > 0 || !contextOptions.ropeScaling.empty()) {
+            if (originalPath.empty()) {
+                for (const auto &alias : std::vector<std::pair<std::string, std::string>>{
+                         {"rope_parameters.rope_type", "rope.scaling.type"},
+                         {"rope_parameters.factor", "rope.scaling.factor"},
+                         {"rope_parameters.original_max_position_embeddings", "rope.scaling.original_context_length"}}) {
+                    auto value = GetGGUFArchParam(params, arch, alias.second);
+                    if (!value.is_null()) {
+                        model->weight.AddDict(alias.first, GGUFJsonToDictValue(value));
+                    }
+                }
+            }
+            model->ConfigureContext(contextOptions);
+            if (model->YarnConfig() && !dflashPath.empty()) {
+                ValidateDFlashContextExtension(*model);
+            }
+        }
+
         // 3.0 更新模型信息
         model->InitParams();
+        if (model->contextPlan.configured) {
+            model->max_positions = model->contextPlan.effectiveLength;
+        }
         if (externalMtpSafeTensors != nullptr) {
             ValidateExternalMtpCheckpoint(
                 model, externalMtpTextConfig, *externalMtpSafeTensors);
@@ -3953,6 +4158,13 @@ namespace fastllm {
         }
         uint64_t totalLoadBytes = 0;
         for (int i = 0; i < readGGUFTasks.size(); i++) {
+            if (model->model_struct == "qwen4_exp" &&
+                readGGUFTasks[i].name == "model.language_model.ple_embedding.weight") {
+                const auto layers = GetGGUFArchParam(params, arch, "ple.layers").array_items();
+                readGGUFTasks[i].name = "model.language_model.layers." +
+                    std::to_string(layers[0].int_value()) + ".ple.ple_embedding.ngram_embedding.shard_0.weight";
+                model->ngramWeights.insert(readGGUFTasks[i].name);
+            }
             bool isEmbeddedMtpTask = false;
             if (arch == "qwen3_5") {
                 isEmbeddedMtpTask = RemapQwen35GGUFMtpTask(
@@ -4112,16 +4324,15 @@ namespace fastllm {
                         if (readGGUFTaskDict.find(weightName) != readGGUFTaskDict.end()) {
                             auto *task = readGGUFTaskDict[weightName];
                             tensorBytes = ggml_nbytes(&task->tensor);
-                            if (IsDiskMoeWeight(model, weightName) &&
+                            const WeightType diskType = GetDiskLazyWeightType(model, weightName, tensorBytes);
+                            if (diskType != WeightType::NONE &&
                                 task->replaceType == GGUFWeightReplaceRule::GGUFWeightReplaceDirect) {
                                 SetDiskGGUFWeightMeta(*task->weight, task->tensor, task->fileName, task->offset);
+                                task->weight->weightType = diskType;
                             } else {
                                 WeightImportGGUFTensor(task->weight, &task->tensor, task->fileName,
                                                        task->offset, task->replaceType);
                             }
-                            // TP shards inherit this flag at split time, before
-                            // the final model-wide postprocessing pass.
-                            task->weight->forceGGUFFp32Dequant = forceSafeGgufDequant;
                         } else if (externalMtpReadTaskDict.find(weightName) !=
                                    externalMtpReadTaskDict.end()) {
                             auto &task = externalMtpReadTaskDict[weightName];
@@ -4419,11 +4630,14 @@ namespace fastllm {
         }
         loadGGUFWeights(parallelTensors);
         model->OnWeightLoadGroupFinished();
-        if (forceSafeGgufDequant) {
+        if (externalMtpGGUF) {
+            // qwen4exp-mtp stores raw HF norm weights, unlike target GGUF's
+            // effective gamma. Let Qwen4 PrepareWeights apply the HF +1 once.
             for (auto &item : model->weight.weight) {
-                if (item.second.isGGUFData ||
-                    item.second.dataType == DataType::DATA_GGUF_FORMAT) {
-                    item.second.forceGGUFFp32Dequant = true;
+                if (StartWith(item.first, "mtp.") &&
+                    item.first.find("norm") != std::string::npos &&
+                    item.second.dataType == DataType::FLOAT32) {
+                    item.second.isGGUFData = false;
                 }
             }
         }
@@ -4432,7 +4646,7 @@ namespace fastllm {
         printf("\n");
         fflush(stdout);
 
-        return std::unique_ptr<fastllm::basellm> (model);
+        return modelOwner;
     }
 
     std::unique_ptr<fastllm::basellm> CreateLLMModelFromFile(const std::string &fileName) {
@@ -4512,7 +4726,28 @@ namespace fastllm {
         std::string stIndexFile = path + "model.safetensors.index.json";
         std::string error;
         if (!FileExists(stIndexFile)) {
-            stFiles.insert(path + "model.safetensors");
+            if (FileExists(path + "model.safetensors")) {
+                stFiles.insert(path + "model.safetensors");
+            } else {
+                // Some checkpoints ship all numbered shards without an index.
+                // Accept only a complete, unambiguous canonical shard set.
+                std::regex shardPattern(R"(^model-(\d{5})-of-(\d{5})\.safetensors$)");
+                int shardCount = 0;
+                for (const auto &entry : fs::directory_iterator(modelPath)) {
+                    std::smatch match;
+                    std::string name = entry.path().filename().string();
+                    if (!fs::is_regular_file(entry) || !std::regex_match(name, match, shardPattern)) continue;
+                    int count = std::stoi(match[2]);
+                    int index = std::stoi(match[1]);
+                    AssertInFastLLM(count > 0 && index > 0 && index <= count &&
+                                    (shardCount == 0 || shardCount == count),
+                                    "Inconsistent safetensors shard set in " + modelPath);
+                    shardCount = count;
+                    stFiles.insert(entry.path().string());
+                }
+                AssertInFastLLM(shardCount > 0 && (int)stFiles.size() == shardCount,
+                                "Missing safetensors weights or incomplete shard set in " + modelPath);
+            }
         } else {
             auto stIndex = json11::Json::parse(ReadAllFile(stIndexFile), error)["weight_map"];
             for (auto it : stIndex.object_items()) {
@@ -4611,8 +4846,9 @@ namespace fastllm {
         AddDictRecursion(model, "", config);
         if (!dsparkPath.empty()) {
             AssertInFastLLM(
-                model->model_type == "kimi_k3" || modelType == "kimi_k3",
-                "The current DSpark integration requires a Kimi-K3 target model.");
+                model->model_type == "kimi_k3" || modelType == "kimi_k3" ||
+                model->model_type == "naive_n05_flash",
+                "DSpark requires a supported Kimi-K3 or Naive-N0.5 target model.");
             std::string dsparkConfigError;
             auto dsparkConfig = json11::Json::parse(
                 ReadAllFile(dsparkPath + "config.json"),
@@ -4699,8 +4935,11 @@ namespace fastllm {
 
         // 4.0 更新模型信息
         model->ConfigureContext(contextOptions);
-        if (model->YarnConfig() && (!dsparkPath.empty() || !dflashPath.empty())) {
-            throw std::invalid_argument("Context extension with an external DSpark/DFlash draft is not implemented; disable the external draft.");
+        if (model->YarnConfig() && !dsparkPath.empty()) {
+            throw std::invalid_argument("Context extension with an external DSpark draft is not implemented; disable the external draft.");
+        }
+        if (model->YarnConfig() && !dflashPath.empty()) {
+            ValidateDFlashContextExtension(*model);
         }
         // 记录模型目录，供需要自行读取超大张量的模型（如 DeepSeek-V4.1 Engram 表）使用
         model->weight.AddDict("model_directory", path);
@@ -5082,7 +5321,8 @@ namespace fastllm {
                             DataType packedFp4DataType;
                             if (TryGetPackedFP4DataType(safeTensors, tensorName, packedFp4DataType)) {
                                 oriDataType =
-                                    dataType == DataType::NVFP4_BLOCK_16_E4M3 &&
+                                    (dataType == DataType::NVFP4_BLOCK_16_E4M3 ||
+                                     dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) &&
                                     packedFp4DataType == DataType::NVFP4_BLOCK_16
                                         ? dataType : packedFp4DataType;
                                 scaleTensorName = FindSafeTensorScaleTensorName(safeTensors, tensorName);
@@ -5144,7 +5384,8 @@ namespace fastllm {
                                                  diskLazyWeightType == WeightType::EMBEDDING)) &&
                                                (scaleTensor->dtype == "F8_E8M0" || scaleTensor->dtype == "U8")) ||
                                               ((diskDataType == DataType::NVFP4_BLOCK_16 ||
-                                                diskDataType == DataType::NVFP4_BLOCK_16_E4M3) && scaleTensor->dtype == "F8_E4M3"))) {
+                                                diskDataType == DataType::NVFP4_BLOCK_16_E4M3 ||
+                                                diskDataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) && scaleTensor->dtype == "F8_E4M3"))) {
                                             scaleTensor->CreateBuffer(DataType::FLOAT32);
                                         }
                                     }
@@ -5181,7 +5422,8 @@ namespace fastllm {
                                     bool keepScalePacked = (oriDataType == DataType::NVFP4 &&
                                                             (scaleTensor.dtype == "F8_E8M0" || scaleTensor.dtype == "U8")) ||
                                                            ((oriDataType == DataType::NVFP4_BLOCK_16 ||
-                                                             oriDataType == DataType::NVFP4_BLOCK_16_E4M3) &&
+                                                             oriDataType == DataType::NVFP4_BLOCK_16_E4M3 ||
+                                                             oriDataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) &&
                                                             scaleTensor.dtype == "F8_E4M3") ||
                                                            packedInt4Info.dataType == DataType::INT4_GROUP32;
                                     if (!keepScalePacked) {
@@ -5192,7 +5434,8 @@ namespace fastllm {
                                     SafeTensorItem *scale2Tensor = nullptr;
                                     std::string scale2TensorName = FindSafeTensorScale2TensorName(safeTensors, tensorName);
                                     if ((oriDataType == DataType::NVFP4_BLOCK_16 ||
-                                         oriDataType == DataType::NVFP4_BLOCK_16_E4M3) && scale2TensorName != "") {
+                                         oriDataType == DataType::NVFP4_BLOCK_16_E4M3 ||
+                                         oriDataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) && scale2TensorName != "") {
                                         scale2Tensor = &safeTensors.itmeDict[scale2TensorName];
                                     }
                                     if (isPackedInt4Group) {
