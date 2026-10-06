@@ -30025,14 +30025,8 @@ namespace fastllm {
             // 草稿独占设备：草稿是单卡，直接用这份完整头，
             // 不进目标 lm_head 的分片/短表通路。
             head = &dflashNvfp4DraftLmHead;
-        } else {
-            auto tpHead = dflashNvfp4TpLmHeads.find(device);
-            if (tpHead != dflashNvfp4TpLmHeads.end() &&
-                (selected == dflashDraftTokenIds.end() || compact)) {
-                head = &tpHead->second;
-            } else if (!weight["lm_head.weight"].multiDeviceData && !dflashNvfp4DraftLmHead.dims.empty()) {
-                head = &dflashNvfp4DraftLmHead;
-            }
+        } else if (!weight["lm_head.weight"].multiDeviceData && !dflashNvfp4DraftLmHead.dims.empty()) {
+            head = &dflashNvfp4DraftLmHead;
         }
         Qwen3CudaDirectRunner &runner = Qwen35DFlashThreadLocalRunner(device);
         Data halfInput;
