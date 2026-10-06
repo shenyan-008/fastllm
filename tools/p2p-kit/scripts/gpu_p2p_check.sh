@@ -15,7 +15,7 @@
 set -u
 
 GPUS="${1:-0,1,2,3,4}"
-HERE="/mnt/nvme/LLM/0925/fastllm-tp5-pp2/tools/p2p-kit"
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_DIR="${2:-$HERE/bin}"
 NV="$BIN_DIR/nvbandwidth"
 NCCL="$BIN_DIR/all_reduce_perf"

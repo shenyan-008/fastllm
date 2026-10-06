@@ -7,7 +7,7 @@
 # 只做测量，不改源码、不动别人的进程。任一所测显卡非空闲即等待。
 set -u
 
-ROOT=/mnt/nvme/LLM/0925/fastllm-tp5-pp2
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 QUICK=$ROOT/tools/p2p_quick/p2p_quick_check.sh
 BIN=$ROOT/tools/p2p_quick/bin/nvbandwidth
 NCCL=$ROOT/tools/p2p_quick/bin/all_reduce_perf

@@ -2,17 +2,17 @@
 # P2P 总复查：两组一次跑完，全部用绝对路径，输出只落项目内，禁止 /tmp。
 #
 # 用法（路径可省略，默认即绝对路径）:
-#   /mnt/nvme/LLM/0925/fastllm-tp5-pp2/tools/p2p-kit/scripts/run_full_check.sh
+#   $ROOT/tools/p2p-kit/scripts/run_full_check.sh
 #
 # 只做测量，不改源码、不动别人的进程。任一所测显卡非空闲即等待。
 set -u
 
-ROOT=/mnt/nvme/LLM/0925/fastllm-tp5-pp2
-QUICK=/mnt/nvme/LLM/0925/fastllm-tp5-pp2/tools/p2p-kit/scripts/p2p_quick_check.sh
-BIN=/mnt/nvme/LLM/0925/fastllm-tp5-pp2/tools/p2p-kit/bin/nvbandwidth
-NCCL=/mnt/nvme/LLM/0925/fastllm-tp5-pp2/tools/p2p-kit/bin/all_reduce_perf
-DIRECT=/mnt/nvme/LLM/0925/fastllm-tp5-pp2/tools/p2p-kit/bin/direct_vs_cpu_staged
-OUT=/mnt/nvme/LLM/0925/fastllm-tp5-pp2/tools/p2p-kit/evidence
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
+QUICK=$ROOT/tools/p2p-kit/scripts/p2p_quick_check.sh
+BIN=$ROOT/tools/p2p-kit/bin/nvbandwidth
+NCCL=$ROOT/tools/p2p-kit/bin/all_reduce_perf
+DIRECT=$ROOT/tools/p2p-kit/bin/direct_vs_cpu_staged
+OUT=$ROOT/tools/p2p-kit/evidence
 STAMP=$(date -u +%Y%m%d-%H%M%S)
 REPORT=$OUT/full-check-$STAMP.txt
 WORK=$OUT/.work-$STAMP

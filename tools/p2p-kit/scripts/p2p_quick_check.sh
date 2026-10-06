@@ -18,8 +18,9 @@
 #   * 自己拼多进程的并发会低估（约 46-47），不作为验收口径。
 set -u
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 GPUS="${1:-0,1,2,3,4}"
-BIN="${2:-/mnt/nvme/LLM/0925/fastllm-tp5-pp2/tools/p2p-kit/bin/nvbandwidth}"
+BIN="${2:-$SCRIPT_DIR/../bin/nvbandwidth}"
 BUF="${3:-64}"      # MiB，64 以下会低估并发聚合
 ITERS="${4:-2}"
 REF_LOW=49.91
@@ -82,7 +83,8 @@ echo "  平均单对=$per_pair GB/s（PCIe3 x16 实测上限约 13.2）"
 
 echo "=== [3/4] 并发聚合（相邻对同时跑，官方工具多进程）==="
 UUID=$(nvidia-smi --query-gpu=index,uuid --format=csv,noheader,nounits | tr -d ' ')
-tmp=$(mktemp -d /mnt/nvme/LLM/0925/fastllm-tp5-pp2/tools/p2p-kit/evidence/.conc-XXXXXX)
+mkdir -p "$SCRIPT_DIR/../evidence"
+tmp=$(mktemp -d "$SCRIPT_DIR/../evidence/.conc-XXXXXX")
 for ((i=0;i<${#want[@]}-1;i++)); do
     a=$(echo "${want[$i]}" | tr -d ' ')
     b=$(echo "${want[$((i+1))]}" | tr -d ' ')

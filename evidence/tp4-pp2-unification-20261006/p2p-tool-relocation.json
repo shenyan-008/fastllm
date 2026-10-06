@@ -1,0 +1,22 @@
+{
+  "purpose": "Independent local copies of historical P2P diagnostic binaries; not run in current inference regression",
+  "sha256": {
+    "tools/p2p-kit/bin/all_reduce_perf": "016d816f6aed82d844ced8a7ae3ca47488fa0685389a1086dc96e26757c952ff",
+    "tools/p2p-kit/bin/direct_vs_cpu_staged": "0e3dfe61f35c12fa89e18d4846cf84bea698cddf4189f9812eeefccc9aff2238",
+    "tools/p2p-kit/bin/peer_probe": "35dfd418e2f4576ab1f87990f474b21dd50335f3ab77e24c8460a86223b08fea",
+    "tools/p2p-kit/bin/nvbandwidth": "8ddfc5871dac1d728ec0d8cf95a718087151c1e76a5ec2c9f1354862bd10d3aa",
+    "tools/p2p_quick/bin/all_reduce_perf": "016d816f6aed82d844ced8a7ae3ca47488fa0685389a1086dc96e26757c952ff",
+    "tools/p2p_quick/bin/direct_vs_cpu_staged": "0e3dfe61f35c12fa89e18d4846cf84bea698cddf4189f9812eeefccc9aff2238",
+    "tools/p2p_quick/bin/peer_probe": "35dfd418e2f4576ab1f87990f474b21dd50335f3ab77e24c8460a86223b08fea",
+    "tools/p2p_quick/bin/nvbandwidth": "8ddfc5871dac1d728ec0d8cf95a718087151c1e76a5ec2c9f1354862bd10d3aa"
+  },
+  "relocated_scripts": [
+    "tools/p2p-kit/scripts/p2p_quick_check.sh",
+    "tools/p2p-kit/scripts/gpu_p2p_check.sh",
+    "tools/p2p-kit/scripts/run_full_check.sh",
+    "tools/p2p_quick/p2p_quick_check.sh",
+    "tools/p2p_quick/run_full_check.sh"
+  ],
+  "bash_syntax": "PASS",
+  "source": "/mnt/nvme/LLM/0925/fastllm-tp5-pp2"
+}
