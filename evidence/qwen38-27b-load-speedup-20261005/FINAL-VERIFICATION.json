@@ -1,0 +1,26 @@
+{
+  "status": "PASS",
+  "checks": {
+    "src/model.cpp": true,
+    "include/utils/layer_raw_prefetch.h": true,
+    "test/test_layer_raw_prefetch.cpp": true,
+    "src/devices/cuda/linear/fastllm-linear-fp8-marlin.cu": true,
+    "tools/qwen38_27b_load/run.py": true,
+    "tools/qwen38_27b_load/deploy.py": true,
+    "library": true,
+    "raw-layer-overlap-r2": true,
+    "raw-layer-overlap-r3": true,
+    "CURRENT_STATE.md": true,
+    "TASK_STATUS.md": true,
+    "AGENT_HANDOFF.md": true
+  },
+  "current_sha256": "1d4869ecb5273e4e139f9882dc994539c7509e585d601ffe46f845cad98f410e",
+  "head": "bd18486b2eb0b5b478abc6f40bed35d769b158fc",
+  "branch": "feat/qwen38-tp5-pp2-mtp",
+  "two_real_runs": [
+    66202,
+    65106
+  ],
+  "long_duration_verified": false,
+  "mixed_long_concurrency_verified": false
+}

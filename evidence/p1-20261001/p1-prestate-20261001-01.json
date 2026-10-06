@@ -1,0 +1,41 @@
+{
+  "time": "2026-10-01T00:01:49.094315+00:00",
+  "root": "/mnt/nvme/LLM/0925/fastllm-tp5-pp2",
+  "HEAD": "bb1d41f5149f3e772ddd1c2b06ad7b942e144114",
+  "branch": "feat/qwen38-tp5-pp2-mtp",
+  "status": " M EXPERIENCE.md\n?? AGENT_HANDOFF.md\n?? TASK_BOUNDARY.md\n?? TASK_STATUS.md\n?? TP5_PP2_QWEN38_FLASH_NEXT_PLAN.md\n?? evidence/\n?? task-cache/\n?? test/basic/test_tp5_resource_check.py\n?? tools/tp5_resource_check.py\n",
+  "files": {
+    "AGENT_HANDOFF.md": {
+      "sha256": "cd73f8fee910d5998e6ab18e5da8bf9b49dde20d49ecc98131dfefe718876b17",
+      "bytes": 3083
+    },
+    "TASK_BOUNDARY.md": {
+      "sha256": "059fb2b1ce4a418ffe80654fd43037ca56dc9c564f3dd74de777b45a55441d05",
+      "bytes": 3441
+    },
+    "TASK_STATUS.md": {
+      "sha256": "5d15e128fc9b47d95b9f455904df7f4fa925c78b54ea1092256c42e9491683a4",
+      "bytes": 1303
+    },
+    "EXPERIENCE.md": {
+      "sha256": "3f608a753086c25390e8ad22eb220094a9ca29ec65b6aad8507b595802008a5a",
+      "bytes": 1321
+    },
+    "CMakeLists.txt": {
+      "sha256": "b339e13ed347c916c92d3f80901ac8be9fd6fc56811525a422bb03ff278ce544",
+      "bytes": 82772
+    },
+    "TP5_PP2_QWEN38_FLASH_NEXT_PLAN.md": {
+      "sha256": "3a04997db3624002426fc8bba886c67100b196d74271d221bce621054fd08aff",
+      "bytes": 48216
+    }
+  },
+  "backup": "evidence/p1-20261001/p1-prestate-20261001-01.tar",
+  "backup_sha256": "b9acafe0143b9b7e695e7cddcb0c405846838aef1aa894b007031b74207a9ee5",
+  "new_files": [
+    "include/models/qwen4_pipeline_layout.h",
+    "test/basic/test_qwen4_pipeline_layout.cpp",
+    "test/tp5_p1/CMakeLists.txt"
+  ],
+  "rollback_scope": "Only this isolated checkout; no reset, delete, master operation or SSD modification is performed."
+}

@@ -1,0 +1,65 @@
+{
+  "library": "/mnt/nvme/LLM/0925/fastllm-tp5-pp2/build-sm75/fastllm-defense/tools/ftllm/libfastllm_tools.so",
+  "library_sha256": "585e0246fc68c9c9d859bd55053fcc3a54b932b2ffc4a4e3fb2f77b3211b6a92",
+  "query_dir": "/mnt/nvme/LLM/0925/fastllm-tp5-pp2/evidence/pp2-perf-timing-20261001",
+  "status": "WAIT_OTHER_FASTLLM",
+  "gpu_state": [
+    [
+      "0",
+      "0",
+      "0"
+    ],
+    [
+      "1",
+      "0",
+      "0"
+    ],
+    [
+      "2",
+      "0",
+      "0"
+    ],
+    [
+      "3",
+      "0",
+      "0"
+    ],
+    [
+      "4",
+      "0",
+      "0"
+    ],
+    [
+      "5",
+      "0",
+      "0"
+    ],
+    [
+      "6",
+      "0",
+      "0"
+    ],
+    [
+      "7",
+      "0",
+      "0"
+    ],
+    [
+      "8",
+      "0",
+      "0"
+    ],
+    [
+      "9",
+      "0",
+      "0"
+    ]
+  ],
+  "compute_apps": [],
+  "other_fastllm_processes": [
+    [
+      544367,
+      "bash -c cd /mnt/nvme/LLM/0925/fastllm-tp5-pp2 && nohup /home/sy/miniconda3/envs/fastllm6/bin/python -B evidence/pp2-perf-timing-20261001/timing_probe.py > logs/"
+    ]
+  ]
+}

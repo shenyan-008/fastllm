@@ -5,6 +5,7 @@
 #include "basellm.h"
 #include "utils.h"
 #include "utils/cuda_cache_budget.h"
+#include "utils/load_stage_timing.h"
 #include <sstream>
 #include <cstring>
 #include <cstdlib>
@@ -4258,14 +4259,30 @@ namespace fastllm {
                                     std::vector <std::pair <Data*, Data*> > &warmupPastKeyValues,
                                     const std::vector <GenerationConfig> &warmupGenerationConfigs,
                                     const LastTokensManager &warmupLastTokens) -> std::vector<int> {
+            const bool timed = LoadStageTimingEnabled();
+            const auto start = timed ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
+            auto finish = [&]() {
+                if (timed) {
+                    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - start).count();
+                    printf("[Fastllm] AutoWarmup forward timing: batch=%d tokens=%llu time=%lld us.\n",
+                           batch, (unsigned long long)warmupInputIds.Count(0), (long long)us);
+                    fflush(stdout);
+                }
+            };
             if (useGPUForwardForWarmup) {
-                return ForwardGPU(batch, warmupInputIds, warmupAttentionMasks, warmupPositionIds,
-                                  warmupSeqLens, warmupPastKeyValues, warmupGenerationConfigs,
-                                  warmupLastTokens, nullptr);
+                auto result = ForwardGPU(batch, warmupInputIds, warmupAttentionMasks, warmupPositionIds,
+                                         warmupSeqLens, warmupPastKeyValues, warmupGenerationConfigs,
+                                         warmupLastTokens, nullptr);
+                finish();
+                return result;
             }
-            return ForwardV2(batch, warmupInputIds, warmupAttentionMasks, warmupPositionIds,
-                             warmupSeqLens, warmupPastKeyValues, warmupGenerationConfigs,
-                             warmupLastTokens, nullptr);
+            auto result = ForwardV2(batch, warmupInputIds, warmupAttentionMasks, warmupPositionIds,
+                                    warmupSeqLens, warmupPastKeyValues, warmupGenerationConfigs,
+                                    warmupLastTokens, nullptr);
+            finish();
+            return result;
         };
 
         auto captureWarmupPagedCacheManager = [&](std::vector <std::pair <Data, Data> > &storage) {

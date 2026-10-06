@@ -1,0 +1,12 @@
+{
+  "status": "PASS",
+  "make": "make -j36 fastllm_tools",
+  "sm_arch": 75,
+  "sha256": "5e41fbae33f69bf52c9cfb524dffc82d04954e1af2ed3def71a39a418e27a211",
+  "error_lines": 0,
+  "rebuilt_tus": 18,
+  "contract": "PASS",
+  "asan_ubsan": "PASS",
+  "new_field_in_so": true,
+  "date": "2026-10-05T14:18:26.781304+00:00"
+}

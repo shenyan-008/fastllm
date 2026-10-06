@@ -1,0 +1,16 @@
+{
+  "official_fastllm": "2faae1d993f2df589a246dce8d2e3e5fda4f9e82",
+  "vllm_local": "e30bf70c5dfb90fd9b31a8f4692b49df9b223704",
+  "onecat_local": "b711d5304525dfc0cca6bc8a0bb005f33fe1bbf8",
+  "sglang_remote": "63321e3693599a1718644c425be92c519effac46",
+  "vllm_remote": "21c08ac4589493291afa9c1471d08fb8a07a901a",
+  "official_fastllm_status": [
+    "## master...origin/master"
+  ],
+  "vllm_local_status": [
+    "## main...origin/main"
+  ],
+  "onecat_local_status": [
+    "## main...origin/main"
+  ]
+}

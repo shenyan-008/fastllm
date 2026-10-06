@@ -1,0 +1,12 @@
+{
+  "restored_files": {
+    "include/devices/multicuda/fastllm-multicuda.cuh": true,
+    "src/devices/multicuda/fastllm-multicuda.cu": true,
+    "src/models/qwen3_5.cpp": true
+  },
+  "restored_lib_sha256": "044f21b6cb772c7631c4d0a9743e576872ecc0f373899e348fc0d0baf6128e0d",
+  "git_diff_code": "",
+  "history_rewritten": false,
+  "test_repeated": false,
+  "note": "Restored previously fully validated source and exact binary. Object files will rebuild from fresh source mtimes on next make; no fresh GPU run needed for byte-identical restoration."
+}

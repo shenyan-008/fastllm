@@ -17,6 +17,7 @@
 #endif
 #include "fastllm.h"
 #include "utils/utils.h"
+#include "utils/load_stage_timing.h"
 
 #include <cstdlib>
 #include <algorithm>
@@ -4894,7 +4895,134 @@ static void CudaMemDebugRemove(void *ptr) {
 }
 #endif // CUDA_MEM_DEBUG
 
+namespace {
+
+struct CudaWeightArenaBlock {
+    int device = -1;
+    void *base = nullptr;
+    size_t capacity = 0;
+    size_t used = 0;
+};
+
+std::mutex &CudaWeightArenaMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::map<std::pair<int, int>, std::vector<CudaWeightArenaBlock> > &
+CudaWeightArenaChains() {
+    static std::map<std::pair<int, int>, std::vector<CudaWeightArenaBlock> > chains;
+    return chains;
+}
+
+// 竞技场块基址 -> 容量：释放拦截用（块内指针不真释放，统一由 ReleaseCudaWeightArena 释放）
+std::map<uintptr_t, size_t> &CudaWeightArenaRanges() {
+    static std::map<uintptr_t, size_t> ranges;
+    return ranges;
+}
+
+thread_local int cudaWeightArenaLayer = -1;
+
+constexpr size_t kCudaWeightArenaBlockBytes = 288ull << 20;
+constexpr size_t kCudaWeightArenaAlign = 256;
+
+}  // namespace
+
+void SetCudaWeightArenaLayer(int layer) {
+    cudaWeightArenaLayer = layer;
+}
+
+void *TryAllocateFromCudaWeightArena(size_t bytes) {
+    if (bytes == 0 || cudaWeightArenaLayer < 0) {
+        return nullptr;
+    }
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    const size_t aligned = (bytes + kCudaWeightArenaAlign - 1) /
+                           kCudaWeightArenaAlign * kCudaWeightArenaAlign;
+    std::lock_guard<std::mutex> guard(CudaWeightArenaMutex());
+    std::vector<CudaWeightArenaBlock> &chain =
+        CudaWeightArenaChains()[std::make_pair(device, cudaWeightArenaLayer)];
+    if (!chain.empty()) {
+        CudaWeightArenaBlock &block = chain.back();
+        if (block.capacity - block.used >= aligned) {
+            void *slice = (uint8_t *)block.base + block.used;
+            block.used += aligned;
+            return slice;
+        }
+    }
+    const size_t capacity = std::max(kCudaWeightArenaBlockBytes, aligned);
+    void *base = FastllmCudaDirectMalloc(capacity);
+    if (base == nullptr) {
+        return nullptr;  // 回退：调用方走普通分配，释放路径不受影响
+    }
+    CudaWeightArenaBlock block;
+    block.device = device;
+    block.base = base;
+    block.capacity = capacity;
+    block.used = aligned;
+    chain.push_back(block);
+    CudaWeightArenaRanges()[(uintptr_t)base] = capacity;
+    return base;
+}
+
+bool FreeCudaWeightArenaPointer(void *pointer) {
+    if (pointer == nullptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> guard(CudaWeightArenaMutex());
+    std::map<uintptr_t, size_t> &ranges = CudaWeightArenaRanges();
+    if (ranges.empty()) {
+        return false;
+    }
+    const uintptr_t address = (uintptr_t)pointer;
+    std::map<uintptr_t, size_t>::iterator it = ranges.upper_bound(address);
+    if (it == ranges.begin()) {
+        return false;
+    }
+    --it;
+    return address < it->first + it->second;
+}
+
+void ReleaseCudaWeightArena(int layer) {
+    std::vector<CudaWeightArenaBlock> blocks;
+    {
+        std::lock_guard<std::mutex> guard(CudaWeightArenaMutex());
+        std::map<std::pair<int, int>, std::vector<CudaWeightArenaBlock> > &chains =
+            CudaWeightArenaChains();
+        std::map<uintptr_t, size_t> &ranges = CudaWeightArenaRanges();
+        for (std::map<std::pair<int, int>, std::vector<CudaWeightArenaBlock> >::iterator
+                 it = chains.begin(); it != chains.end();) {
+            if (it->first.second == layer) {
+                for (size_t i = 0; i < it->second.size(); i++) {
+                    ranges.erase((uintptr_t)it->second[i].base);
+                    blocks.push_back(it->second[i]);
+                }
+                it = chains.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (size_t i = 0; i < blocks.size(); i++) {
+        int previous = -1;
+        const bool havePrevious = cudaGetDevice(&previous) == cudaSuccess;
+        if (cudaSetDevice(blocks[i].device) == cudaSuccess) {
+            FastllmCudaDirectFree(blocks[i].base);
+        }
+        if (havePrevious) {
+            cudaSetDevice(previous);
+        }
+    }
+}
+
 void * FastllmCudaDirectMalloc(size_t size) {
+    fastllm::LoadStageTiming &allocTiming = fastllm::GetLoadStageTiming();
+    allocTiming.directMallocCalls.fetch_add(1, std::memory_order_relaxed);
+    fastllm::ScopedLoadTimer _mallocTimer(allocTiming.directMallocUs);
     if (FastllmCudaGraphIsCapturingFast()) {
         FastllmCudaSetThreadError();
         return nullptr;
@@ -4905,7 +5033,10 @@ void * FastllmCudaDirectMalloc(size_t size) {
     checkCudaErrors("Error: CUDA error when find device!", state);
     FastllmCudaMemPoolView view = FastllmGetCudaMemPoolView(id);
     std::lock_guard<std::mutex> lock(*view.lock);
-    state = FastllmCudaCheckedMallocWithIdlePoolRetry(&ret, size, id, view, __FILE__, __LINE__);
+    {
+        fastllm::ScopedLoadTimer _inner(allocTiming.directMallocInnerUs);
+        state = FastllmCudaCheckedMallocWithIdlePoolRetry(&ret, size, id, view, __FILE__, __LINE__);
+    }
     if (cudaSuccess != state) {
         printf("Error: CUDA error when allocating %lu kB memory! maybe there's no enough memory left on device.", size >> 10);
         checkCudaErrors("", state);
@@ -4974,11 +5105,24 @@ FastllmCudaTryMallocResult FastllmCudaTryDirectMalloc(
 }
 
 void FastllmCudaDirectFree(void *ret) {
-    if (fastllm::TryFreeCudaWorkspace(ret)) return;
+    if (FreeCudaWeightArenaPointer(ret)) {
+        return;  // 竞技场切片：整层结束后由 ReleaseCudaWeightArena 统一释放
+    }
+    fastllm::LoadStageTiming &freeTiming = fastllm::GetLoadStageTiming();
+    freeTiming.directFreeCalls.fetch_add(1, std::memory_order_relaxed);
+    fastllm::ScopedLoadTimer _freeTimer(freeTiming.directFreeUs);
+    {
+        fastllm::ScopedLoadTimer _ws(freeTiming.directFreeWsUs);
+        if (fastllm::TryFreeCudaWorkspace(ret)) return;
+    }
 #ifdef CUDA_MEM_DEBUG
     CudaMemDebugRemove(ret);
 #endif
-    cudaError_t state = cudaFree(ret);
+    cudaError_t state;
+    {
+        fastllm::ScopedLoadTimer _inner(freeTiming.directFreeInnerUs);
+        state = cudaFree(ret);
+    }
     //checkCudaErrors("Error: CUDA error when release memory!", state);
 }
 
@@ -6445,6 +6589,30 @@ void FastllmCudaMemcpy2DDeviceToDevice(void * 	dst, size_t 	dpitch, const void *
     }
 
     state = cudaMemcpy2D(dst, dpitch, src, spitch, width, height, cudaMemcpyDeviceToDevice);
+    if (state != cudaSuccess) {
+        // 诊断（只在失败时打印，不影响任何成功路径）：打印"当前卡 / 两个指针各自所属卡 /
+        // 全部几何参数 / 调用点回栈"，用于判定是"跨设备拷贝"还是"几何尺寸非法"。
+        const int diagCurrentDevice = FastllmCudaGetDevice();
+        const int diagDstDevice = GetPointerDeviceId(dst);
+        const int diagSrcDevice = GetPointerDeviceId(const_cast<void *>(src));
+        printf("[2DCOPY-FAIL] cur_dev=%d dst_dev=%d src_dev=%d width=%llu height=%llu "
+               "dpitch=%llu spitch=%llu width>dpitch=%d width>spitch=%d dst=%p src=%p\n",
+               diagCurrentDevice, diagDstDevice, diagSrcDevice,
+               (unsigned long long)width, (unsigned long long)height,
+               (unsigned long long)dpitch, (unsigned long long)spitch,
+               (int)(width > dpitch), (int)(width > spitch),
+               dst, src);
+        void *diagFrames[16];
+        const int diagFramesNum = backtrace(diagFrames, 16);
+        char **diagSymbols = backtrace_symbols(diagFrames, diagFramesNum);
+        for (int di = 0; di < diagFramesNum; di++) {
+            printf("    #%d %s\n", di, diagSymbols == nullptr ? "?" : diagSymbols[di]);
+        }
+        if (diagSymbols != nullptr) {
+            free(diagSymbols);
+        }
+        fflush(stdout);
+    }
     checkCudaErrors("Error: CUDA error when 2D copy on GPU!", state);
     DeviceSync();
 }

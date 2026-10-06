@@ -3,6 +3,7 @@
 //
 
 #include "utils.h"
+#include "utils/load_stage_timing.h"
 
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
 #include "utils/disk_prefix_cache.h"
@@ -66,6 +67,38 @@
 #endif
 
 namespace fastllm {
+
+    namespace {
+        struct Qwen35LoadProfile {
+            std::atomic<uint64_t> streamLayerUs{0}, streamGroupUs{0};
+            std::atomic<uint64_t> draftPrepareUs{0}, draftRotaryUs{0};
+            std::atomic<uint64_t> mtpWarmupUs{0}, fp8WarmupUs{0};
+            std::atomic<uint64_t> servingUs{0}, servingForwardUs{0};
+            std::atomic<uint64_t> finishUs{0};
+        };
+        Qwen35LoadProfile &Qwen35StartupProfile() {
+            static Qwen35LoadProfile profile;
+            return profile;
+        }
+        void PrintQwen35StartupProfile() {
+            if (!LoadStageTimingEnabled()) return;
+            auto &t = Qwen35StartupProfile();
+            printf("[Fastllm] Qwen35 startup timing (us, nested wall scopes): "
+                   "stream_layer=%llu stream_group=%llu draft_prepare=%llu "
+                   "draft_rotary=%llu mtp_warmup=%llu fp8_layout=%llu "
+                   "serving=%llu serving_forward=%llu auto_finish=%llu.\n",
+                   (unsigned long long)t.streamLayerUs.load(),
+                   (unsigned long long)t.streamGroupUs.load(),
+                   (unsigned long long)t.draftPrepareUs.load(),
+                   (unsigned long long)t.draftRotaryUs.load(),
+                   (unsigned long long)t.mtpWarmupUs.load(),
+                   (unsigned long long)t.fp8WarmupUs.load(),
+                   (unsigned long long)t.servingUs.load(),
+                   (unsigned long long)t.servingForwardUs.load(),
+                   (unsigned long long)t.finishUs.load());
+            fflush(stdout);
+        }
+    }
 
     static void Qwen35StopSpillWorker(Qwen3_5Model *model);
     static void Qwen35EnsureSpillState(Qwen3_5Model *model);
@@ -9982,6 +10015,7 @@ namespace fastllm {
         if (mtpCudaServingWarmupPrepared) {
             return;
         }
+        ScopedLoadTimer _mtpWarmup(Qwen35StartupProfile().mtpWarmupUs);
         if (HasDFlashWeights()) {
             std::vector<int> devices;
             std::map<int, int> ratios;
@@ -10025,7 +10059,8 @@ namespace fastllm {
                 qwen35DraftDiag("(1)before-prep");
                 PrepareDFlashWeightsForDevice(device);
                 qwen35DraftDiag("(2)after-prep-device");
-                PrepareDFlashRotary(device);
+                { ScopedLoadTimer _rotary(Qwen35StartupProfile().draftRotaryUs);
+                  PrepareDFlashRotary(device); }
                 qwen35DraftDiag("(3)after-rotary");
                 printf("[Qwen3.5 DFlash2] warmup: weights and RoPE frequencies on cuda:%d.\n",
                        device);
@@ -10186,6 +10221,7 @@ namespace fastllm {
 
     void Qwen3_5Model::OnAutoWarmupFinished() {
         if (kvMemConfig.enabled) return;
+        ScopedLoadTimer _autoFinish(Qwen35StartupProfile().finishUs);
 #ifdef USE_CUDA
         PrepareMtpCudaServingWarmup();
         std::vector<int> fp8Devices;
@@ -10193,6 +10229,7 @@ namespace fastllm {
         if (HasDFlashWeights() && !GetFastllmEnv().cudaGraph &&
             GetQwen35GPUForwardDevices(this->deviceMap, fp8Devices, fp8Ratios) &&
             !fp8Devices.empty()) {
+            ScopedLoadTimer _fp8Layout(Qwen35StartupProfile().fp8WarmupUs);
             // DFlash repeatedly verifies multiple rows. Fix the eligible FP8
             // weight layouts before any real prefill builds recurrent/KV state.
             // Startup still uses synchronous NCCL and all TP workers are idle.
@@ -10263,6 +10300,8 @@ namespace fastllm {
         if (persistentPrefixCache) InitializePersistentPrefixCache();
         else InstallPagedSpillHooks();
         if (persistentPrefixCache) persistentPrefixCache->PrefetchReady();
+        _autoFinish.Stop();
+        PrintQwen35StartupProfile();
     }
 
     PagedCacheManager* Qwen3_5Model::GetPagedKVCacheManager(int layerIndex, bool isKey) const {
@@ -11094,6 +11133,7 @@ namespace fastllm {
     void Qwen3_5Model::PrepareCudaServingAfterWarmup(
             bool highWaterOnly, bool allowDuringAutoWarmup) {
 #ifdef USE_CUDA
+        ScopedLoadTimer _serving(Qwen35StartupProfile().servingUs);
         if (cudaServingPrepared ||
             (highWaterOnly && cudaServingHighWaterPrepared)) {
             return;
@@ -11327,9 +11367,10 @@ namespace fastllm {
                     Data(DataType::FLOAT32, {1, seqLens[b]}, positions));
                 positionIds.push_back(&positionIdsStorage.back());
             }
-            ForwardGPU(eagerWarmupBatch, inputIds, attentionMasks, positionIds,
-                       seqLens, pastKeyValues, generationConfigs, lastTokens,
-                       nullptr);
+            { ScopedLoadTimer _forward(Qwen35StartupProfile().servingForwardUs);
+              ForwardGPU(eagerWarmupBatch, inputIds, attentionMasks, positionIds,
+                         seqLens, pastKeyValues, generationConfigs, lastTokens,
+                         nullptr); }
             printf("[Fastllm] Qwen3.5 serving eager prefill warmup (%s): "
                    "batch %d, total tokens %d.\n",
                    reason, eagerWarmupBatch, eagerWarmupTokens);
@@ -13362,8 +13403,9 @@ namespace fastllm {
                 qwen35GpuTokenHandoffControl->inputTokenSlot, gpuId);
         }
         Qwen3CudaDirectRunner cudaRunner(gpuId);
-        int mtpWorkerProfileInterval = speculativeCollectAllLogits ?
-            Qwen35MtpWorkerProfileInterval() : 0;
+        int mtpWorkerProfileInterval =
+            (autoWarmupRunning.load() && LoadStageTimingEnabled()) ? 1 :
+            (speculativeCollectAllLogits ? Qwen35MtpWorkerProfileInterval() : 0);
         bool mtpWorkerProfileEnabled = mtpWorkerProfileInterval > 0;
         int mtpWorkerProfileSeqTokens = 0;
         for (int len : seqLens) {
@@ -16358,8 +16400,9 @@ namespace fastllm {
                          pastKeyValues, generationConfigs, lastTokens, retLogits);
 #else
         (void)attentionMask;
-        int mtpTargetProfileInterval = speculativeCollectAllLogits ?
-            Qwen35MtpProfileInterval() : 0;
+        int mtpTargetProfileInterval =
+            (autoWarmupRunning.load() && LoadStageTimingEnabled()) ? 1 :
+            (speculativeCollectAllLogits ? Qwen35MtpProfileInterval() : 0);
         bool mtpTargetProfileEnabled = mtpTargetProfileInterval > 0;
         int mtpTargetProfileSeqTokens = 0;
         for (int len : seqLens) {
@@ -26553,6 +26596,7 @@ namespace fastllm {
             devices.size() <= 1) {
             return;
         }
+        ScopedLoadTimer _streamLayer(Qwen35StartupProfile().streamLayerUs);
 
         const std::string prefix = language_prefix + "layers." +
                                    std::to_string(layer) + ".";
@@ -27134,6 +27178,7 @@ namespace fastllm {
     }
 
     void Qwen3_5Model::OnWeightLoadGroupFinished() {
+        ScopedLoadTimer _streamGroup(Qwen35StartupProfile().streamGroupUs);
         if (!consumedFusedMoeSourceWeights.empty()) {
             for (auto &weightName : consumedFusedMoeSourceWeights) {
                 this->weight.weight.erase(weightName);
@@ -29789,6 +29834,7 @@ namespace fastllm {
             PrepareDFlashBackboneTensorParallelWeights(device);
             return;
         }
+        ScopedLoadTimer _draftPrepare(Qwen35StartupProfile().draftPrepareUs);
         if (!dflashDraftTokenIds.empty()) {
             dflashDraftLmHeads.clear();
             dflashDraftTokenIds.clear();

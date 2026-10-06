@@ -1,0 +1,106 @@
+{
+  "best": {
+    "version": "raw-layer-overlap-r3",
+    "status": "PASS",
+    "adopted": true,
+    "ready_ms": 65106,
+    "baseline_ms": 74036,
+    "same_group_baseline_ms": 74015,
+    "previous_best_ms": 68703,
+    "saved_ms": 8930,
+    "improved_percent": 12.061699713652818,
+    "saved_vs_previous_ms": 3597,
+    "saved_vs_previous_percent": 5.235579232347932,
+    "confirmation_same_code_ready_ms": [
+      66202,
+      65106
+    ],
+    "lib_sha256": "1d4869ecb5273e4e139f9882dc994539c7509e585d601ffe46f845cad98f410e",
+    "code_commit": "43bc249250523c7efbf0343ad7c87d84b5e359d7",
+    "validation_tool_commit": "bd18486b2eb0b5b478abc6f40bed35d769b158fc",
+    "physical_gpus": [
+      5,
+      6,
+      7,
+      8,
+      9
+    ],
+    "evidence": "evidence/qwen38-27b-load-speedup-20261005/raw-layer-overlap-r3",
+    "snapshot": "evidence/qwen38-27b-load-speedup-20261005/best-raw-layer-overlap4",
+    "host_budget_peak_bytes": 3937574912,
+    "prefetch_stats": {
+      "windows": 63,
+      "read_calls": 394,
+      "read_bytes": 23944232960,
+      "read_us": 4514144,
+      "join_wait_us": 94,
+      "adopted_calls": 394,
+      "adopted_bytes": 23944232960,
+      "read_failures": 0,
+      "skipped_windows": 0,
+      "max_window_bytes": 382730240,
+      "reader_workers": 252
+    },
+    "rss_peak_kib": 9908364,
+    "swap_peak_kib": 0,
+    "gpu_peak_mib": {
+      "5": 14619,
+      "6": 14429,
+      "7": 14429,
+      "8": 14427,
+      "9": 5323
+    },
+    "concurrent_short_requests": 8,
+    "dflash_positive_accept": true,
+    "prefix_cache_hits": [
+      "6144"
+    ],
+    "allreduce_selection": [
+      [
+        "FP16",
+        "small",
+        "custom enabled"
+      ],
+      [
+        "FP16",
+        "large",
+        "NCCL retained"
+      ],
+      [
+        "BF16",
+        "small",
+        "custom enabled"
+      ],
+      [
+        "BF16",
+        "large",
+        "NCCL retained"
+      ],
+      [
+        "FP32",
+        "small",
+        "custom enabled"
+      ],
+      [
+        "FP32",
+        "large",
+        "NCCL retained"
+      ]
+    ],
+    "allreduce_selection_matches_baseline": true,
+    "scope": "two same-binary starts, four fixed requests plus eight concurrent short requests each; no long-duration/mixed-long-concurrency guarantee"
+  },
+  "source_sha256": {
+    "src/model.cpp": "0be801bc972651457160fc1b5ec72cad53763ff335bb2be9ee91956a710a8fe8",
+    "include/utils/layer_raw_prefetch.h": "1076feb245aa0db39a45838acdf6cc44be79f063b049c3d3a1d98bc3c12bbe00",
+    "test/test_layer_raw_prefetch.cpp": "7fc21bee769818cfea5c834db31ca141f0387ee6937b2052f678d6de4f6caa5d",
+    "src/devices/cuda/linear/fastllm-linear-fp8-marlin.cu": "86bde202aa6c55421ca958694cc7e86476c372320e67f56f5d75471dddc05900",
+    "tools/qwen38_27b_load/run.py": "e950c01a1a9f50abf9f18c027f712c1d1f0ee420c23c2dbef95dba6c0ed455ae",
+    "tools/qwen38_27b_load/deploy.py": "265e9236930e0998c61b49c3735787d847ab02385f9f261667f196bd39d2a460"
+  },
+  "rollback_code_parent": "df30a235783bd31f37738f121ee2c98983efe993",
+  "rollback_source": "step3-raw-overlap/prechange/src/model.cpp",
+  "rollback_lib_sha256": "044f21b6cb772c7631c4d0a9743e576872ecc0f373899e348fc0d0baf6128e0d",
+  "rollback_lib": "step3-raw-overlap/prechange/libfastllm_tools.so",
+  "recorded_at": "2026-10-05T15:05:19.269215+00:00"
+}

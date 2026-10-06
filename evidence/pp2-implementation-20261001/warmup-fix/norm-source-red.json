@@ -1,0 +1,17 @@
+{
+  "scope": "旧版实际源码偏移匹配判定，只读源码合同；尚非 C++ 数值执行",
+  "old_offset_suffixes": [
+    ".hc_norm.weight",
+    ".q_norm.weight",
+    ".k_norm.weight",
+    ".q_layernorm.weight",
+    ".k_layernorm.weight"
+  ],
+  "missing_required_offsets": [
+    "mtp.pre_fc_norm_embedding.weight",
+    "mtp.pre_fc_norm_hidden.weight",
+    "model.language_model.layers.1.ple.norm_key.weight",
+    "model.language_model.layers.1.ple.norm_query.weight",
+    "model.language_model.layers.1.ple.norm_conv.weight"
+  ]
+}

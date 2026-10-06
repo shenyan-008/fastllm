@@ -1,0 +1,14 @@
+{
+  "layers": 64,
+  "prefetch_layers": 63,
+  "fp8_tensors": 394,
+  "fp8_bytes": 23944232960,
+  "largest_window_bytes": 382730240,
+  "max_adjacent_windows_bytes": 766593088,
+  "hard_budget_bytes": 4294967296,
+  "same_model_baseline_budget_peak_bytes": 3937574912,
+  "baseline_stream_layer_wall_us": 14569516,
+  "baseline_per_layer_average_us": 227648.6875,
+  "baseline_disk_bytes_delta": 298012672,
+  "baseline_disk_delta_gib": 0.2775459289550781
+}

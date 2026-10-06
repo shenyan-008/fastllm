@@ -1,0 +1,88 @@
+{
+  "status": "PASS",
+  "requests": {
+    "snake": {
+      "content_sha256": "26f841a309f64d3cbd1f61218381e85326087e0e7284b53ca935db8481639196",
+      "content_characters": 1560,
+      "usage": {
+        "prompt_tokens": 17,
+        "total_tokens": 529,
+        "completion_tokens": 512,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "missed_tokens": 17
+        }
+      },
+      "finish_reason": "length",
+      "status": "PASS",
+      "wall_seconds": 30.287106038002094
+    },
+    "short": {
+      "content_sha256": "a934c244755c66aebb0d6f9f5687038ffae8f00b00b28b4e17521016393f38b9",
+      "content_characters": 3,
+      "usage": {
+        "prompt_tokens": 24,
+        "total_tokens": 27,
+        "completion_tokens": 3,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "missed_tokens": 24
+        }
+      },
+      "finish_reason": "stop",
+      "status": "PASS",
+      "wall_seconds": 1.3702385809992847
+    },
+    "long": {
+      "content_sha256": "687df6879dd107017d22eab9189372fac05a867fb650116e268ddd87e2d7e350",
+      "content_characters": 19,
+      "usage": {
+        "prompt_tokens": 8000,
+        "total_tokens": 8012,
+        "completion_tokens": 12,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "missed_tokens": 8000
+        }
+      },
+      "finish_reason": "stop",
+      "status": "PASS",
+      "wall_seconds": 34.85234371200204
+    }
+  },
+  "errors": [],
+  "run_pid": 139490,
+  "run_starttime": "3140601",
+  "ready_ms": 119758,
+  "load_stage_timing_raw": "[Fastllm] load stage timing (enabled=1): headers=1526ms sorted=2282ms tensorMap=3059ms filter=3094ms prepare=4028ms load=107159ms | buffer_calls=148886 buffer_total=210857518 us file_io=203507152 us convert=13860 us pack=0 us alloc_other=7336506 us | upload_calls=82 upload=53522632 us upload_cpu_split=1448429 us upload_h2d=1454043 us upload_split=38106416 us upload_repack=10308304 us buffer_alloc=157923 us | split_calls=50615 split_segments=748146 split_bytes=80341251584 avg_seg_bytes=107387 split_alloc=3998682 us split_peer=3493662 us split_copy_other=30614072 us | CB=75158/28227379 us WS=73728/182647700 us AWQ=0/0 us I4=0/0 us AI4=0/0 us | compact_read=180478189 us | repack: builds=240 experts=122880 stage_builds=0 stage_MiB=0 stage_in=0 us stage_h2d=0 us loop_cpu=3901316 us sync=1892882 us prologue=141992 us alloc=4257671 us release=61224 us other=53219 us | load_other=-161249150 us | load3: worker_sum=346177130 us serial_groups=94681164 us parallel_parts=1111 us budget_wait=2686 us | alloc: for_data=256110/1307155 us d_malloc=2880/5237917 us inner=5231738 us d_free=480/1021825 us inner=1021589 us ws=12 us.",
+  "load_ms": 107159,
+  "upload_us": 53522632,
+  "host_budget_limit_bytes": 4294967296,
+  "host_budget_peak_bytes": 1481068544,
+  "runtime_error_lines": [],
+  "lib_sha256_before": "8372adbda666a282f8d6c7ea2afc35322aad38c3771104d7beac99810f5524c1",
+  "lib_sha256_after": "8372adbda666a282f8d6c7ea2afc35322aad38c3771104d7beac99810f5524c1",
+  "gpu_peak_mib_by_index": {
+    "0": 8889,
+    "1": 8627,
+    "2": 8957,
+    "3": 8627,
+    "4": 8627,
+    "5": 10421,
+    "6": 10409,
+    "7": 10723,
+    "8": 10409,
+    "9": 10409
+  },
+  "service_rss_peak_kib": 9113964,
+  "service_swap_peak_kib": 0,
+  "external_compute_pids": [],
+  "resource_sample_errors": [],
+  "loaded_library_maps": [
+    "718585200000-7185853db000 r--p 00000000 103:01 130565059                 /mnt/nvme/LLM/0925/fastllm-tp5-pp2/build-sm75/fastllm-defense/tools/ftllm/libfastllm_tools.so",
+    "7185853db000-71858688b000 r-xp 001db000 103:01 130565059                 /mnt/nvme/LLM/0925/fastllm-tp5-pp2/build-sm75/fastllm-defense/tools/ftllm/libfastllm_tools.so",
+    "71858688b000-71858b8b4000 r--p 0168b000 103:01 130565059                 /mnt/nvme/LLM/0925/fastllm-tp5-pp2/build-sm75/fastllm-defense/tools/ftllm/libfastllm_tools.so",
+    "71858b8b4000-71858b8d4000 r--p 066b4000 103:01 130565059                 /mnt/nvme/LLM/0925/fastllm-tp5-pp2/build-sm75/fastllm-defense/tools/ftllm/libfastllm_tools.so",
+    "71858b8d4000-71858b8e0000 rw-p 066d4000 103:01 130565059                 /mnt/nvme/LLM/0925/fastllm-tp5-pp2/build-sm75/fastllm-defense/tools/ftllm/libfastllm_tools.so"
+  ]
+}
