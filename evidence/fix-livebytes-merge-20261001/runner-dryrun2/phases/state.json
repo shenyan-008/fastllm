@@ -1,0 +1,15 @@
+{
+  "updated_at": "2026-10-01T16:37:52",
+  "phases": {
+    "audit": "dry-run",
+    "conc-2": "dry-run",
+    "conc-4": "dry-run",
+    "conc-8": "dry-run",
+    "erase-compact": "dry-run",
+    "kill9": "dry-run",
+    "preflight": "passed",
+    "serial-2048": "dry-run",
+    "serial-4096": "dry-run",
+    "shutdown": "dry-run"
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "head": "e054c9535a8dec08c92fa03d3bcd6e71860bf847",
+  "branch": "feat/ssd-write-core-v4",
+  "status": "?? evidence/list-fix-20260930/disk_prefix_cache.cpp.postfix\n",
+  "files": {
+    "src/utils/disk_prefix_cache.cpp": {
+      "sha256": "8869a75b67e78c8a3727a1d7d323319405fdfcdc0aa0ad6e5e6a7d81deb8cb31",
+      "mtime_ns": 1790764083442545350
+    },
+    "src/utils/disk_prefix_format_v4.cpp": {
+      "sha256": "073d973309e94988824d6bdc220fd7f4c8f24bf231d05b8604b75797b3b989cc",
+      "mtime_ns": 1790747937982928415
+    },
+    "include/utils/disk_prefix_cache.h": {
+      "sha256": "46d1259d81e449181578f5750f15a5206a58732f06f141ed26b9e3bbba001083",
+      "mtime_ns": 1790764072627601764
+    },
+    "test/basic/test_disk_prefix_store_v4.cpp": {
+      "sha256": "03136bc192b21166c376d8adc26e3da555740b68c6adcd069c3550006ad3500b",
+      "mtime_ns": 1790764104870434453
+    },
+    "src/models/qwen3_5_persistent.inc": {
+      "sha256": "a26d704c061a34ff60ad5dd5f45c877e60effc9413aa3f9858077673c1b5bf9d",
+      "mtime_ns": 1790747672446828756
+    },
+    "CMakeLists.txt": {
+      "sha256": "e16349d488146ff982166e19ce4b5da834c1c220e6697021940ee6181ce3f3de",
+      "mtime_ns": 1790764670467804404
+    },
+    "build-rewrite/tools/ftllm/libfastllm_tools.so": {
+      "sha256": "9fc4477a8fa1a0a60ba65e28dd4e94fbe4b6847c8b9c53fe83f863d50b3c8235",
+      "mtime_ns": 1790764233171792587
+    }
+  },
+  "authorization": "批准实施上述计划",
+  "baseline_ab": "blocked: expected 2486388a... not found in inspected build locations",
+  "collector": "current4096-20260930; PID 68489; library 9fc4477a..."
+}

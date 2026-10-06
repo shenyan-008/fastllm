@@ -38,3 +38,23 @@ CLAUDE.md
 /vllm/
 /test/multimodal/*_probe*.png
 /test/multimodal/*_probe*.gif
+
+# 测试夹具 scratch（禁止把 mkdtemp 产物提交进仓库）
+/.scratch-*/
+# 证据目录里的中间 scratch（注入脚本的 TMPDIR，动辄十几 MB；只提交报告/脚本/最终日志）
+/evidence/*/scratch/
+/evidence/*/scratch-*/
+
+# 本轮：runner 与编译/测试临时目录（绝不入库）
+/evidence/*/buildtmp/
+/evidence/*/testtmp*/
+/evidence/*/runner-dryrun/
+/evidence/closeout-p3-20260930/
+/evidence/t0-cancel-publish-probe-20261003/
+/evidence/closeout-20260930/docs-backup-20260930/
+/evidence/closeout-faults-20260930/
+/evidence/stress-overload-20261001/
+/evidence/s1-verify-a1/
+/evidence/s1-hole-a1/
+# 2026-10-04 用户令"全部纳入版本控制"：以下为一次性运行目录/缓存（单目录最大 34GB），
+# 提交进 git 会永久膨胀仓库，故排除。要恢复"全提交"：删掉本段与上面的路径行即可。

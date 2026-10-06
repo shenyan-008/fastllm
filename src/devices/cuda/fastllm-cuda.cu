@@ -663,6 +663,16 @@ void *FastllmCudaStreamCreate(bool nonBlocking) {
     return (void*)stream;
 }
 
+void *FastllmCudaStreamCreateLowestPriority() {
+    int lowest = 0, highest = 0;
+    checkCudaErrors("Error: CUDA stream priority range!",
+                    cudaDeviceGetStreamPriorityRange(&lowest, &highest));
+    cudaStream_t stream;
+    checkCudaErrors("Error: CUDA low priority stream!",
+                    cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, lowest));
+    return (void*)stream;
+}
+
 void FastllmCudaStreamDestroy(void *stream) {
     cudaError_t state = cudaStreamDestroy((cudaStream_t)stream);
     checkCudaErrors("Error: CUDA error when destroying stream!", state);
@@ -723,6 +733,21 @@ void FastllmCudaStreamWaitEvent(void *stream, void *event) {
 void FastllmCudaCurrentThreadStreamWaitEvent(void *event) {
     cudaError_t state = cudaStreamWaitEvent(cudaStreamPerThread, (cudaEvent_t)event, 0);
     checkCudaErrors("Error: CUDA error when the per-thread stream is waiting for event!", state);
+}
+
+// §④：非阻塞就绪查询。cudaErrorNotReady 是"还没好"的正常返回，不是故障；但 CUDA 会把它
+// 记进 last error，所以这里先 cudaGetLastError() 清掉，避免后续 checkCudaErrors() 误报。
+int FastllmCudaEventQuery(void *event) {
+    const cudaError_t state = cudaEventQuery((cudaEvent_t)event);
+    if (state == cudaSuccess) {
+        return 1;
+    }
+    if (state == cudaErrorNotReady) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    checkCudaErrors("Error: CUDA error when querying event readiness!", state);
+    return -1;
 }
 
 static thread_local std::string fastllmCudaGraphLastError;

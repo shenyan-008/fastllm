@@ -1,0 +1,20 @@
+# 八条硬门槛汇总（含 S4e 追加细项 ①附/⑨/⑩/⑪ 与修复5 追加 ⑫/⑬）
+logdir=evidence/machine-accept-20261001/t1-i256-a4
+rundir=build-rewrite/ssd-throughput-v4/one-session-t1-i256-a4
+
+- ① 零丢点（write_skipped=0）: **PASS** | count=0  | 取数: server.log
+- ② 可持续（μ≤λ/1.2）: **FAIL** | [10:29:48..10:31:25] Δtok=32619 cps=127 λ=0.764s/点；μ n=20 p50=2577.6 p95=6292.5 max=6292.5 ms；限=636.5ms | 取数: lane B 窗口 + 窗口内 v4-durable
+- ③ 重启命中（对齐零缺口，自算，共 2 条重放）: **PASS** | G=2048；#1 cached=38912 all=40179 gap=1267 ratio=0.9685 ok=True；#2 cached=8192 all=9034 gap=842 ratio=0.9068 ok=True（ratio≥0.99 仅作附注） | 取数: server-restart.log
+- ④ 输出逐字节一致（H vs prefix_cache=false）: **FAIL** | FAIL | 取数: output-ab-compare.log
+- ⑤ 按链恢复逐字节一致: **PASS** | PROBE PASS + kv_byte_identical=1 | 取数: routeb-probe.log
+- ⑥ 独立审计: **PASS** | 1/1 个目录通过；状态=['OK'] | 取数: audit.log
+- ⑦ SELFCHECK unrestorable=0: **未取得** | checkpoints=0 checked=0 restorable=0 unrestorable=0（空检查：0 个检查点，不构成有效覆盖） | 取数: server.log+server-restart.log 末条 SELFCHECK
+- ⑧ 资源清零: **PASS** | ftllm=[无]（OK） 8081监听=0（OK） GPU5-9=[5, 0 6, 0 7, 0 8, 0 9, 0]（OK） | 取数: ps/ss/nvidia-smi（只读）
+- ①附 检查点账目 expected==durable: **PASS** | expected=72 durable(v4-durable 行)=72 store快照durable=70 | 取数: server.log expected_checkpoints / v4-durable
+- ⑨ 发布后引用不可读=0: **PASS** | object_unreadable/publish_refused/withheld=0 audit_unreadable_refs=0 | 取数: server.log 标志位 + audit.log published_refs_unreadable
+- ⑩ drain 未超时（次数=0）: **PASS** | drain timeout/timed out 出现 0 次；本轮 server.log 无 drain timeout | 取数: server.log drain timeout / drain timed out
+- ⑪ degraded=0: **PASS** | 出现行数=216 max=0 | 取数: server.log ssd-watermark/export-profile/v4-store-cum
+- ⑫ 配额淘汰=0: **PASS** | v4 admission eviction 行数=0 | 取数: server.log+server-restart.log
+- ⑬ 停服 exit code（人工判定）: **-15** | 停服 exit=-15 | 取数: t1-i256-a4-main.log
+
+（缺失项一律标“未取得”，不得猜测；②需人工对照当轮 λ 计算 μ≤λ/1.2）

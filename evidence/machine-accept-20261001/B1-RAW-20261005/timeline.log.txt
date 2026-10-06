@@ -1,0 +1,11 @@
+11:59:57.950 | [Prefix SSD] import-profile: load_ms=3685.6 state_ms=122.1 kv_ms=569.5 copy_ms=3.9 total_ms=4381.1.
+11:59:57.950 | [Prefix SSD] CACHE-HIT: cached_tokens=14336 max_checkpoint_tokens=14336 checkpoint_key=bbe51e48212c7be4 identity=efeae2631b7e6dd5.
+11:59:57.950 | [Prefix SSD] lookup: result=hit memory_tokens=0 candidates=7 prefix_mismatch=0 incompatible=0 deferred=0 failed=0 stateless=0.
+11:59:57.950 | [Qwen3.5 DFlash2] prefix cache restored: tokens=14336, draft_kv_tokens=2047.
+11:59:57.950 | [Prefix SSD] restored: tokens=14336 total_cached_tokens=14336 source_dtype=fp8_e4m3 target_dtype=fp8_e4m3.
+11:59:59.352 | [Prompt] 1673 Tokens. Speed: 1295.596069 tokens / s.
+12:00:01.556 | [Prefix SSD] lookup: result=not_needed reason=memory_prefix_available memory_tokens=14336 candidates=0 prefix_mismatch=0 incompatible=0 deferred=0 failed=0 stateless=0.
+12:00:01.556 | [Prefix SSD] CACHE-MISS: cached_tokens=0 reason=memory_prefix_available candidates=0.
+12:00:01.556 | [Qwen3.5 DFlash2] prefix cache restored: tokens=14336, draft_kv_tokens=2047.
+12:00:02.157 | [PrefixCache] restored: tokens=14336 source=memory target_state=complete.
+12:00:03.158 | [Prompt] 1673 Tokens. Speed: 1615.725586 tokens / s.

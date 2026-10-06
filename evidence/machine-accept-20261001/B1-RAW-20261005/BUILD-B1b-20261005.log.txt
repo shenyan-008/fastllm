@@ -1,0 +1,24 @@
+[  0%] Building CXX object CMakeFiles/fastllm_tools.dir/src/utils/disk_prefix_cache.cpp.o
+[  0%] Linking CXX shared library tools/ftllm/libfastllm_tools.so
+[100%] Built target fastllm_tools
+[100%] Building CXX object CMakeFiles/disk_prefix_store_test.dir/src/utils/disk_prefix_cache.cpp.o
+[100%] Linking CXX executable disk_prefix_store_test
+[100%] Built target disk_prefix_store_test
+[ 50%] Building CXX object CMakeFiles/disk_prefix_cache_test.dir/src/utils/disk_prefix_cache.cpp.o
+[100%] Linking CXX executable disk_prefix_cache_test
+[100%] Built target disk_prefix_cache_test
+[100%] Built target disk_prefix_format_test
+[  0%] Building CXX object CMakeFiles/disk_prefix_hostlimit_test.dir/src/utils/disk_prefix_cache.cpp.o
+[  0%] Linking CXX executable disk_prefix_hostlimit_test
+[100%] Built target disk_prefix_hostlimit_test
+[100%] Built target disk_prefix_storage_test
+Built target disk_prefix_coordinator_contract_test
+MAKE_RC=0
+[build] 2026-10-05 12:03:41 make -j36 -f /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/Makefile
+/usr/bin/c++ -DFASTLLM_DISK_PREFIX_CACHE -DUSE_CUDA -DUSE_NUMAS  -I/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/include -I/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/include/utils -I/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/include/models -I/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/include/blocks  -I/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/include/devices/cpu -I/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/include/devices/disk  -I/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/third_party/json11 -I/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/third_party/gguf -I/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/third_party/flashinfer  -I/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/include/devices/cuda -I/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/include/devices/multicuda -I/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/include/devices/numas  -isystem /home/sy/miniconda3/include -pthread --std=c++17 -O2 -march=native -O3 -DNDEBUG -c /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/src/utils/disk_prefix_cache.cpp -o /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/obj/disk_prefix_cache.cpp.o
+/usr/bin/c++  /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/obj/ssd_load_split_probe.cpp.o /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/obj/disk_prefix_write_coordinator.cpp.o /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/obj/disk_prefix_cache.cpp.o /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/obj/disk_prefix_format_v4.cpp.o /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/obj/disk_prefix_legacy_v3_reader.cpp.o /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/obj/disk_prefix_storage_config.cpp.o /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/obj/json11.cpp.o -L/home/sy/miniconda3/lib -lssl -lcrypto -lsqlite3 -Wl,-rpath,/home/sy/miniconda3/lib -o /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/ssd_load_split_probe
+[build] 2026-10-05 12:03:58 rc=0 产物：/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/ssd_load_split_probe
+-rwxrwxr-x 1 sy sy 1143880 Oct  5 12:03 /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/ssd_load_split_probe
+509979b1f5a59d66fc14949bec2e73beb6ba9d54f0be15ab42e0cd7f0a4fdab1  /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/ssd_load_split_probe
+PROBE_RC=0
+ALL_DONE

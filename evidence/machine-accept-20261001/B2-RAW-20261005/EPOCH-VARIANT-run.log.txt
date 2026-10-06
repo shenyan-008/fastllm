@@ -1,0 +1,97 @@
+[2026-10-05 17:08:58] ledger-ab：第1轮(新前缀 A) → 第2轮(A+固定尾巴) 串行两条；判定第2轮 lookup 的 memory_tokens
+[2026-10-05 17:08:58] prefix_cache_dir=--prefix_cache_dir /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/store
+[2026-10-05 17:08:58] 硬约束：只用 kill -TERM；未使用 pkill/pgrep -f/SIGKILL
+[2026-10-05 17:08:58] LEDGER_INTER_TURN_SLEEP=0s（轮间额外等待，默认 0）
+[2026-10-05 17:08:58] 生成两轮请求体（gen-bodies.py）
+[2026-10-05 17:08:59]   gen| [方法] token 计数方法：精确：tokenizers.Tokenizer.from_file('/mnt/nvme/Qwen/Qwen3.8-27B-FP8/tokenizer.json').encode(text, add_special_tokens=False).ids 的长度；只数 content 文本，不含服务端 chat template 开销
+[2026-10-05 17:08:59]   gen| [方法] 计数对象：请求体里单条 user 消息的 content 字符串（不含 chat template 开销）
+[2026-10-05 17:08:59]   gen| [方法] 页对齐：align=128（src/fastllm.cpp:301 defaultPageLen=128 是后端默认页长）；--tokens=16000 对齐后 = 16000
+[2026-10-05 17:08:59]   gen| [方法] 服务端真实 prompt token 数请以 server.log 的 `[Prompt] N Tokens.` 行为准（src/models/qwen3_5.cpp:24973）
+[2026-10-05 17:08:59]   gen| [body-turn1.json] run_id=20261005-170859-6705be34 seed=195322028 max_tokens=8
+[2026-10-05 17:08:59]   gen| [body-turn1.json] content token 数 = 16000（目标 16000，余 0）
+[2026-10-05 17:08:59]   gen| [body-turn2.json] content token 数 = 16257 = 第 1 轮 16000 + 尾巴 256（含 1 个空行分隔）
+[2026-10-05 17:08:59]   gen| [body-turn2.json] 尾巴是否为固定常量：是（TAIL_POOL 常量，按 256 token 截断）
+[2026-10-05 17:08:59]   gen| [输出] /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/ledger-ab-20261005/body-turn1.json (76669 bytes)
+[2026-10-05 17:08:59]   gen| [输出] /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/ledger-ab-20261005/body-turn2.json (77970 bytes)
+[2026-10-05 17:08:59] 启动服务：setsid nohup bash start.sh > server.log
+[2026-10-05 17:10:50] 就绪（110s）
+[2026-10-05 17:10:50] server.pid=158321
+[2026-10-05 17:10:50] 启动 watcher
+[2026-10-05 17:10:50] 启动采样器（0.5s 粒度）
+[2026-10-05 17:10:53] 发第 1 轮（新前缀）→ 第 2 轮（+固定尾巴），串行两条，max_tokens=8
+[2026-10-05 17:10:53] client_start_wall=2026-10-05 17:10:53.406
+[2026-10-05 17:11:07] client rc=0 client_end_wall=2026-10-05 17:11:07.399
+[2026-10-05 17:11:07] --- 轮间 wall clock（wallclock.txt 原样）---
+[2026-10-05 17:11:07]   wall| turn1: sent=2026-10-05 17:10:53.475 done=2026-10-05 17:11:03.980 seconds_sent_to_done=10.506 http_status=200 prompt_tokens=16012 cached_tokens=0
+[2026-10-05 17:11:07]   wall| turn2: sent=2026-10-05 17:11:03.981 done=2026-10-05 17:11:07.388 seconds_sent_to_done=3.406 http_status=200 prompt_tokens=16269 cached_tokens=16000
+[2026-10-05 17:11:07]   wall| inter_turn_sleep_configured_s=0.000
+[2026-10-05 17:11:07]   wall| wallclock_turn1_done_to_turn2_sent_s=0.000
+[2026-10-05 17:11:07]   wall| wallclock_turn1_sent_to_turn2_done_s=13.914
+[2026-10-05 17:11:07]   wall| wallclock_turn1_duration_s=10.506
+[2026-10-05 17:11:07]   wall| wallclock_turn2_duration_s=3.407
+[2026-10-05 17:11:07] 请求后继续采样 5s
+[2026-10-05 17:11:12] === 收尾（先停采样器/watcher，再 SIGTERM 服务；全程只用 kill -TERM）===
+[2026-10-05 17:11:12] 已 kill -TERM sampler pid=159629
+[2026-10-05 17:11:12] 已 kill -TERM watcher pid=159627
+[2026-10-05 17:11:16] 已 kill -TERM 服务 pid=158321
+[2026-10-05 17:11:18] 自检-服务存活=否
+[2026-10-05 17:11:18] 自检-8080 监听数=0
+[2026-10-05 17:11:18] 自检-python3 进程数=0
+[2026-10-05 17:11:18] 自检-GPU5-9 显存=0 MiB 0 MiB 0 MiB 0 MiB 0 MiB 
+[2026-10-05 17:11:18] 自检-lookup 行数=2
+[2026-10-05 17:11:18] 自检-snapshot recorded 行数=8
+[2026-10-05 17:11:18] 自检-CACHE-HIT 行数=0
+[2026-10-05 17:11:18] 自检-samples 行数=44
+[2026-10-05 17:11:18] --- judge.py 判定开始 ---
+==============================================================================
+[judge] 日志：/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/ledger-ab-20261005/server.log（共 3670 行）
+[judge] 找到 `[Prefix SSD] lookup: result=` 行 2 条；`snapshot recorded` 行 8 条
+
+---- 证据：全部 lookup 行（原样）----
+  L3454   [Prefix SSD] lookup: result=miss reason=prefix_mismatch memory_tokens=0 candidates=0 prefix_mismatch=41 incompatible=0 deferred=0 failed=0 stateless=0.
+  L3659   [Prefix SSD] lookup: result=not_needed reason=memory_prefix_available memory_tokens=16000 candidates=0 prefix_mismatch=2 incompatible=0 deferred=0 failed=0 stateless=0.  <== 第 2 轮判定对象
+
+---- 证据：全部 snapshot recorded 行（原样）----
+  L3472   [PrefixCache] snapshot recorded: tokens=2048 multimodal=0 dflash=1.
+  L3495   [PrefixCache] snapshot recorded: tokens=4096 multimodal=0 dflash=1.
+  L3519   [PrefixCache] snapshot recorded: tokens=6144 multimodal=0 dflash=1.
+  L3543   [PrefixCache] snapshot recorded: tokens=8192 multimodal=0 dflash=1.
+  L3567   [PrefixCache] snapshot recorded: tokens=10240 multimodal=0 dflash=1.
+  L3591   [PrefixCache] snapshot recorded: tokens=12288 multimodal=0 dflash=1.
+  L3615   [PrefixCache] snapshot recorded: tokens=14336 multimodal=0 dflash=1.
+  L3638   [PrefixCache] snapshot recorded: tokens=16000 multimodal=0 dflash=1.
+
+---- 证据：CACHE-HIT / CACHE-MISS / [PrefixCache] restored: ... source=memory / import-profile 行（原样）----
+  L3455   [Prefix SSD] CACHE-MISS: cached_tokens=0 reason=prefix_mismatch candidates=0.
+  L3660   [Prefix SSD] CACHE-MISS: cached_tokens=0 reason=memory_prefix_available candidates=0.
+  L3662   [PrefixCache] restored: tokens=16000 source=memory target_state=complete.
+
+---- 证据：全部 [Prompt] 行（原样；用于核对每轮的真实 prompt token 数）----
+  L3473   [Prompt] Long Prefill ... (2048/16012, 12%). Speed: 1331.266602 tokens / s.
+  L3496   [Prompt] Long Prefill ... (4096/16012, 25%). Speed: 1694.100830 tokens / s.
+  L3520   [Prompt] Long Prefill ... (6144/16012, 38%). Speed: 1646.827759 tokens / s.
+  L3544   [Prompt] Long Prefill ... (8192/16012, 51%). Speed: 1658.132812 tokens / s.
+  L3568   [Prompt] Long Prefill ... (10240/16012, 63%). Speed: 1631.096802 tokens / s.
+  L3592   [Prompt] Long Prefill ... (12288/16012, 76%). Speed: 1696.299194 tokens / s.
+  L3616   [Prompt] Long Prefill ... (14336/16012, 89%). Speed: 1673.490356 tokens / s.
+  L3639   [Prompt] Long Prefill ... (16000/16012, 99%). Speed: 1592.792236 tokens / s.
+  L3641   [Prompt] Long Prefill ... (16012/16012, 100%). Speed: 147.615356 tokens / s.
+  L3665   [Prompt] 269 Tokens. Speed: 764.316956 tokens / s.
+
+---- 证据：write_gated / retrieve_gated 行（原样；用于排除「被门槛拦掉」这种解释）----
+  （无）
+
+==============================================================================
+[judge] 第 2 轮 lookup 行：L3659
+[judge] result=not_needed reason=memory_prefix_available memory_tokens=16000
+[judge] 第 1 轮 lookup 之前出现的 snapshot recorded 行数：0
+[judge] 第 2 轮 lookup 之前出现的 snapshot recorded 行数：8（用于三判据）
+------------------------------------------------------------------------------
+【判定】记账没缺口
+        理由：第 2 轮 lookup 的 memory_tokens=16000 > 0，页池 trie 与线性状态快照同时命中。
+
+---- 补充提示（不改上面的三判据结论）----
+  * result=not_needed reason=memory_prefix_available 是**显存命中**的正常形态：不需要读 SSD，所以 result 不是 hit。
+==============================================================================
+[2026-10-05 17:11:18] --- judge.py 判定结束 ---
+[2026-10-05 17:11:18] === 完成 ===

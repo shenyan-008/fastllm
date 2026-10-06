@@ -1,0 +1,19 @@
+[transformers] PyTorch was not found. Models won't be available and only tokenizers, configuration and file/data utilities can be used.
+[10:22:21] 服务就绪 pid=53238
+[10:22:24] 实时命中监控已启动（hit-monitor.jsonl / hit-monitor-summary.json）
+[10:22:24] lane A 随机流量 2 条
+[10:22:36] A01 目标=8967 实际=9034 命中=0 7.2s enq=5 commit=5 skip=0
+[10:22:49] A02 目标=9493 实际=9767 命中=0 7.6s enq=10 commit=10 skip=0
+[10:22:49] lane C 混合并发 1 条
+[10:23:06] C01 目标=16354 实际=16379 命中=0 12.2s
+[10:23:06] lane B 随机分段累积 → 约 8000 token（段数由累积量决定，上限 200 轮）
+[10:23:15] B01 累积=4348 实际=4600 命中=0 3.4s skip=0
+[10:23:26] B02 累积=8000 实际=8101 命中=4096 5.7s skip=0
+[10:23:28] 停服 exit=-15，开始独立审计
+[10:23:44] 审计 returncode=0
+[10:25:29] 服务就绪 pid=55845
+[10:25:41] 重启重放 B-final: prompt=8101 cached=6144 9.7s
+[10:25:51] 重启重放 A-1: prompt=9034 cached=8192 10.6s
+[10:25:55] 跳过/脏状态口径: 严格(strict, 默认)：write_skipped/capture_skipped/degraded 全 0
+[10:25:55] 判据: {"附加:prompt≤上限-256": true, "合同①零丢点": true, "合同①附:expected==durable": true, "合同②可持续(μ≤λ/1.2且p99≤10s)": true, "合同③重启命中≥99%": false, "合同④输出一致(H/M)": null, "合同⑤按链恢复字节一致": null, "合同⑥独立审计(四字段)": true, "合同⑦自检SELFCHECK": true, "合同⑧资源清零": true, "附:实时命中监控": true, "附加:发布后引用不可读=0": true, "附:drain 未超时(次数=0)": true, "附:lane B 达标≥目标 token": true, "附:配额淘汰=0": true, "not_covered_by_driver": ["合同④输出一致(H/M)", "合同⑤按链恢复字节一致"]}
+[10:25:55] COMPLETE /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/grain-probe-t1-i256-a4/t1-i256-a4-grain all_pass=False

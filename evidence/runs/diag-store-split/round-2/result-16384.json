@@ -1,0 +1,38 @@
+{
+  "enqueued": 7,
+  "committed": 7,
+  "lengths": [
+    2048,
+    4096,
+    6144,
+    8192,
+    10240,
+    12288,
+    14336
+  ],
+  "keys": [
+    "de5ffad1f7270645735c4b8ec97f3fa68f6ad191fd887b4b017455c029cb77d2",
+    "9b9d0f0ff79d242b15c99ae5bef289a5921bc4467a65d7680a116c59707e94da",
+    "15c4c39b510639af888ed87fb29dd13f77c09b3a80614f1001a78e5a1a0e080e",
+    "48802a63f763ac7fafcd3cd2a0504934c9af21696b4fb94a594067cc5d88efe4",
+    "54bd731e3caecc0f502a2f8c2bd696a249c5822bc6aa95b11b53487ffaa04b9d",
+    "0def948271db36c65719e85b1427366c2dfcde3be2a5d32ea02beb04381eae17",
+    "dfe1ab2ba161b0d748619bcb6e753a151905d05bfe6e6ec818f20344a6182642"
+  ],
+  "write_skipped": [],
+  "capture_skipped": [],
+  "already_present": 0,
+  "size_limit": 16384,
+  "usage": {
+    "prompt_tokens": 15926,
+    "total_tokens": 15927,
+    "completion_tokens": 1,
+    "prompt_tokens_details": {
+      "cached_tokens": 0,
+      "missed_tokens": 15926
+    }
+  },
+  "response_seconds": 9.945722684999964,
+  "total_with_drain_seconds": 13.468000891999964,
+  "expected_tokenizer_tokens": 15926
+}

@@ -1,0 +1,54 @@
+{
+  "enqueued": 14,
+  "committed": 14,
+  "lengths": [
+    2048,
+    4096,
+    6144,
+    8192,
+    10240,
+    12288,
+    14336,
+    16384,
+    18432,
+    20480,
+    22528,
+    24576,
+    28672,
+    30720
+  ],
+  "keys": [
+    "31ca11ce57d5c5d1b2a71efcf19bb85afe5a72af8f8c97f5a66b4157febd400c",
+    "34c7a2dd1baa1511f4a638afa8310f012e19c53ac30db43bf677d37103719eb8",
+    "ae5c53f245db7b7e9a647a2fdbbfba46c5576cb47971cb2d4c8d07098e30ecdd",
+    "234e3bcd552dc1286af775d3102375d6817bdb4ef3bef4c2455b2cef56ae258f",
+    "e5d83c70f793e60c2c933d2fd10b5a4a59dfe78dd2c55020c68356cdd679afd9",
+    "f5d7f1e07319ebae58b44728bfef3968824d9df2f928d82bdbc8362020da160e",
+    "8711391d971e08c5c173305969c097e8645c07dc034198152baffa90896bc55f",
+    "d0807fc923b3970de2c64273a8dd9177da87448cef413eddeead54dc618f1bd7",
+    "1a7d2dad38b537be4dd004ca1cbf676dd2bf47e9756a2aff3a400cab2b4353be",
+    "14425577b01a8e9a0d76820f33023fcd2bd15e1fa0d5bdd86563b7f576b32d83",
+    "6ff7e337f3c3a39994d5e6b2fc5505069de6b7471155a7a23a9178dee7e2174f",
+    "399de29a89def91b222d04e3e80d8843dede6ef3d6f38e746010ce994068d718",
+    "f6f94d11db0997500d2c0ceb6f411b2a569343affe1e72112c24fe87b96744d2",
+    "1039fdcf8df9d5c175691ff812d784bdcdb43de3ce70a71b6e3b135fc879ec34"
+  ],
+  "write_skipped": [
+    "tokens=26624 reason=host_budget queued_jobs=3 queue_limit=16 checkpoint_jobs=4 checkpoint_limit=8 state_bytes=121352192 queued_state_bytes=485408768 host_limit=2147483648."
+  ],
+  "capture_skipped": [],
+  "already_present": 0,
+  "size_limit": 32768,
+  "usage": {
+    "prompt_tokens": 32530,
+    "total_tokens": 32531,
+    "completion_tokens": 1,
+    "prompt_tokens_details": {
+      "cached_tokens": 0,
+      "missed_tokens": 32530
+    }
+  },
+  "response_seconds": 20.76972974199998,
+  "total_with_drain_seconds": 27.33272371499993,
+  "expected_tokenizer_tokens": 32530
+}

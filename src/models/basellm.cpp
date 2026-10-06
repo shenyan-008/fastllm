@@ -1933,6 +1933,14 @@ namespace fastllm {
                     }
 
                     if (isPrompt) {
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                        // kvMemConfig 模式独占 KV 管理，不做分页/持久前缀缓存；
+                        // 与本文件其余 kvMemConfig 门控及 qwen3_5.cpp 的
+                        // tryRestorePrefixCache 守卫保持一致。
+                        if (!model->kvMemConfig.enabled) {
+                            model->PreparePersistentPrefixCache(ctx);
+                        }
+#endif
                         if (!model->kvMemConfig.enabled && ctx->cacheLen == 0 && ctx->CanUsePagedPrefixCache() &&
                             ctx->intParams.find("paged_prefix_restore_disabled") ==
                                 ctx->intParams.end()) {
@@ -1963,11 +1971,17 @@ namespace fastllm {
                             }
                             if (probeManager != nullptr) {
                                 std::map<PagedCacheManager*, std::vector<int> > queriedPages;
+                                struct QueryLeases {
+                                    decltype(queriedPages) &pages;
+                                    ~QueryLeases() {
+                                        for (auto &entry : pages) entry.first->ReleasePageIndices(entry.second);
+                                    }
+                                } queryLeases{queriedPages};
                                 auto queryManager = [&](PagedCacheManager *manager) -> std::vector<int>& {
                                     auto it = queriedPages.find(manager);
                                     if (it == queriedPages.end()) {
                                         std::vector<int> pages;
-                                        manager->Query(ctx->currentTokens, pages, ctx->PrefixCachePageKeys());
+                                        manager->Query(ctx->currentTokens, pages, ctx->PrefixCachePageKeys(), nullptr, true);
                                         it = queriedPages.insert(std::make_pair(manager, std::move(pages))).first;
                                     }
                                     return it->second;
@@ -2221,6 +2235,9 @@ namespace fastllm {
                                             ctx->currentTokens.begin(),
                                             ctx->currentTokens.begin() + cachedLen);
                                         ctx->cacheLen = cachedLen;
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                                        model->OnPersistentPrefixRestored(ctx);
+#endif
                                     } else {
                                         // A prefix hit is useful only when its
                                         // complete model state can be restored.
@@ -4103,6 +4120,9 @@ namespace fastllm {
             if (contextPlan.requestedLength > 0) {
                 throw std::runtime_error("Explicit context length requires warmup to validate KV capacity.");
             }
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+            InitializePersistentPrefixCache();
+#endif
             ReportModelLoadProgress("warmup", 1, 1);
             return;
         }

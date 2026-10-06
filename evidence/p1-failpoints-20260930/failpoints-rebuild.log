@@ -1,0 +1,10 @@
+[failpoint] v4_data_write_before     durable=0 visible_on_open=0 visible_after_rebuild=0 error=v4_root_missing
+[failpoint] v4_data_synced           durable=0 visible_on_open=0 visible_after_rebuild=0 error=v4_root_missing
+[failpoint] v4_prepare_before        durable=0 visible_on_open=0 visible_after_rebuild=0 error=v4_root_missing
+[failpoint] v4_prepare_after         durable=0 visible_on_open=0 visible_after_rebuild=0 error=v4_root_missing
+[failpoint] v4_commit_before         durable=0 visible_on_open=0 visible_after_rebuild=0 error=v4_root_missing
+[failpoint] v4_commit_after          durable=1 visible_on_open=0 visible_after_rebuild=1 error=v4_root_missing
+[failpoint] v4_sqlite_commit_before  durable=1 visible_on_open=0 visible_after_rebuild=1 error=v4_root_missing
+[failpoint] v4_sqlite_commit_after   durable=1 visible_on_open=1 visible_after_rebuild=1 error=
+[failpoint] v4_ack_before            durable=1 visible_on_open=1 visible_after_rebuild=1 error=
+PASS failpoints-only

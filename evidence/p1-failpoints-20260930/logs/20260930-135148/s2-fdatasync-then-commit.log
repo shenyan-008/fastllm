@@ -1,0 +1,20 @@
+[p1] setup commit_early1=1 seq=4 error=
+[p1] setup commit_early2=1 seq=8 error=
+[p1] stats tag=after-setup live_checkpoints=2 live_bytes=5120
+rc=0
+[inject] armed fn=fdatasync errno=28 skip=0 count=1 path~control.log
+[inject] FAIL fdatasync fd=8 seen=1 errno=28
+[p1] attack commit_target_ok=0 seq=0 error=v4_control_sync
+[p1] stats tag=after-attack live_checkpoints=2 live_bytes=5120
+rc=0
+[p1] commit_after ok=1 seq=12 error=
+rc=0
+[p1] rebuild ok=0 error=v4_control_sequence
+[p1] load name=rebuild_e1 ok=1 objects=1 set=1ef37f7e088766f67720175e831ffae45ab507a9b4bcf4c5d61efc9bc951d139 expect=1ef37f7e088766f67720175e831ffae45ab507a9b4bcf4c5d61efc9bc951d139 match=1 error=
+[p1] load name=rebuild_e2 ok=1 objects=1 set=7dfa2e215a620f5afa16ad6a5b7decc2a7e03201280e68ab9ce9d7307b0e7fa9 expect=7dfa2e215a620f5afa16ad6a5b7decc2a7e03201280e68ab9ce9d7307b0e7fa9 match=1 error=
+rc=0
+[p1] reopen open_ok=1 error=
+[p1] load name=reopen_e1 ok=1 objects=1 set=1ef37f7e088766f67720175e831ffae45ab507a9b4bcf4c5d61efc9bc951d139 expect=1ef37f7e088766f67720175e831ffae45ab507a9b4bcf4c5d61efc9bc951d139 match=1 error=
+[p1] load name=reopen_e2 ok=1 objects=1 set=7dfa2e215a620f5afa16ad6a5b7decc2a7e03201280e68ab9ce9d7307b0e7fa9 expect=7dfa2e215a620f5afa16ad6a5b7decc2a7e03201280e68ab9ce9d7307b0e7fa9 match=1 error=
+[p1] stats tag=reopen live_checkpoints=3 live_bytes=8192
+rc=0

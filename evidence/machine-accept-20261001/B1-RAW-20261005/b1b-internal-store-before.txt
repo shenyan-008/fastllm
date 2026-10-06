@@ -1,0 +1,6 @@
+# B1b T1 运行前 store 状态（2026-10-05 12:04:17）
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/store|inode=131341257|size=4096|mtime=2026-10-05 00:49:50.689640234 +0800
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/store/v4|inode=131341258|size=4096|mtime=2026-10-05 12:04:07.821510547 +0800
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/store/v4/catalog.sqlite3|inode=131341275|size=2363392|mtime=2026-10-05 12:04:07.820510550 +0800
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/store/v4/control.log|inode=131341262|size=17516605440|mtime=2026-10-05 12:00:11.302185753 +0800
+live_roots=93

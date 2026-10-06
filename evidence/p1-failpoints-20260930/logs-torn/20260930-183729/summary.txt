@@ -1,0 +1,148 @@
+== 编译注入器 shortwrite-inject.c ==
+   shim rc=0 sha256=19e23bcaf47fc71a
+== 链接夹具 shortwrite-fixture（源码复用现成 p1-store-failpoint-fixture.cpp）==
+   fixture rc=0 sha256=2bca6c2336f219b8
+   被验证的产品目标文件（build-rewrite/disk_prefix_store_test.dir，可能与工作区源码不同步）：
+     69c93544a29222f4b4024cf209db8005d7dfd7bb8ea410137938772a10ab1eb1  /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/CMakeFiles/disk_prefix_store_test.dir/src/utils/disk_prefix_cache.cpp.o
+     e21b69cf6d1f9e8f9e639437842b56582a13f9397d2fb2f55b4ca6248defa57f  /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/CMakeFiles/disk_prefix_store_test.dir/src/utils/disk_prefix_format_v4.cpp.o
+RUN_ID=20260930-183729
+夹具: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/shortwrite-fixture
+注入器: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/libinject-shortwrite.so
+临时夹具目录: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/scratch-torn/20260930-183729（TMPDIR=/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/scratch-torn/20260930-183729/buildtmp）
+日志目录: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183729
+
+===== 场景 C0 对照组：同流程但**不注入**（逐字节一致 + rebuild ok）=====
+  [judge] PASS  C0 目标提交成功
+  [judge] PASS  C0 重开 target 逐字节一致（objects=2）
+  [judge] PASS  C0 重开 e1 逐字节一致
+  [judge] PASS  C0 重开 e2 逐字节一致
+  [judge] PASS  C0 重开 after 逐字节一致
+  [judge] PASS  C0 显式重建成功
+  [judge] PASS  C0 无任何注入命中
+  [judge] PASS  c0-control 控制日志记录条数（期望 16，半截记录已截回） (=16)
+  [judge] PASS  c0-control 控制日志无尾部残字节
+  记录清单: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183729/dump-c0-control.txt
+  日志: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183729/c0-control.log
+
+===== 场景 S0 真实短写：第 1 次 write 只写 64 字节并返回 64（不报错）=====
+  [judge] PASS  S0 注入确实命中（真实短写 wrote=64 ret=64）
+  [judge] PASS  S0 调用方重试补齐，提交成功
+  [judge] PASS  S0 target 逐字节一致（短写未造成半截）
+  [judge] PASS  S0 e2 逐字节一致
+  [judge] PASS  S0 RebuildIndex 成功
+  [judge] PASS  s0-short-only 控制日志记录条数（期望 12，半截记录已截回） (=12)
+  [judge] PASS  s0-short-only 控制日志无尾部残字节
+  记录清单: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183729/dump-s0-short-only.txt
+  日志: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183729/s0-short-only.log
+
+===== 场景 S1 半截记录 @ OBJECT_BATCH（写 64 字节后 EIO，修复①应截回）=====
+  控制日志大小: 写前=36864 写后=36864（期望相等=已截回）
+  [judge] PASS  S1 ftruncate 已把文件截回写前长度 (=36864)
+  [judge] PASS  S1 注入确实命中（短写+报错，seen=1）
+  [judge] PASS  S1 半截字节确实已落盘（fstat：pre=36864 → post=36928，多出 64 字节）
+  [judge] PASS  S1 提交失败且可点名（v4_control_write）
+  [judge] PASS  S1 失败的检查点未混入 live 集合
+  [judge] FAIL  S1 目标检查点未发布（读不到=v4_root_missing）  (want=present got=absent pat='\[p1\] load name=target ok=0 .*error=v4_root_missing')
+  [judge] FAIL  S1 已提交 e1 不受连坐（逐字节一致）  (want=present got=absent pat='\[p1\] load name=e1 ok=1 .*match=1')
+  [judge] FAIL  S1 已提交 e2 不受连坐（逐字节一致）  (want=present got=absent pat='\[p1\] load name=e2 ok=1 .*match=1')
+  [judge] FAIL  S1 RebuildIndex 成功（不得 CorruptControl/序号错）  (want=present got=absent pat='\[p1\] rebuild_after_inject ok=1')
+  [judge] FAIL  S1 重建后目标仍不发布（不复活）  (want=present got=absent pat='\[p1\] load name=target_rebuild ok=0')
+  [judge] FAIL  S1 重建后已提交 e2 仍逐字节一致  (want=present got=absent pat='\[p1\] load name=e2_rebuild ok=1 .*match=1')
+  [judge] PASS  S1 无 CorruptControl / v4_control_sequence
+  [judge] PASS  s1-torn-object 控制日志记录条数（期望 8，半截记录已截回） (=8)
+  [judge] PASS  s1-torn-object 控制日志无尾部残字节
+  记录清单: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183729/dump-s1-torn-object.txt
+  [judge] PASS  S1 其后新提交成功（序号不冲突）
+  [judge] PASS  S1 其后再次 RebuildIndex 成功
+  [judge] PASS  S1 重建后旧检查点仍可读
+  [judge] PASS  S1 重开后旧检查点仍可读
+  [judge] PASS  s1-torn-object-chain 控制日志记录条数（期望 12，半截记录已截回） (=12)
+  [judge] PASS  s1-torn-object-chain 控制日志无尾部残字节
+  记录清单: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183729/dump-s1-torn-object-chain.txt
+  日志: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183729/s1-torn-object.log
+
+===== 场景 S2 半截记录 @ OBJECT_BATCH：短写 64 字节成功 + 续写失败 =====
+  控制日志大小: 写前=36864 写后=36864（期望相等=已截回）
+  [judge] PASS  S2 第 1 次命中是真实短写（wrote=64 ret=64）
+  [judge] PASS  S2 第 2 次命中（续写）直接 EIO
+  [judge] FAIL  S2 无法证明字节落盘（pre='36928' post='36928'）
+  [judge] PASS  S2 提交失败且可点名（v4_control_write）
+  [judge] PASS  S2 失败的检查点未混入 live 集合
+  [judge] PASS  S2 ftruncate 已把文件截回写前长度 (=36864)
+  [judge] PASS  S2 目标检查点未发布
+  [judge] PASS  S2 已提交 e1/e2 不受连坐
+  [judge] PASS  S2 RebuildIndex 成功
+  [judge] PASS  S2 无 CorruptControl / v4_control_sequence
+  [judge] PASS  s2-torn-retry 控制日志记录条数（期望 8，半截记录已截回） (=8)
+  [judge] PASS  s2-torn-retry 控制日志无尾部残字节
+  记录清单: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183729/dump-s2-torn-retry.txt
+  日志: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183729/s2-torn-retry.log
+
+===== 场景 S3 半截记录 @ COMMIT 记录（最危险：对象与 PREPARE 已落盘）=====
+  控制日志大小: 写前=36864 写后=45056（期望 45056 = 保留 OBJ+PREPARE 两条完整记录，COMMIT 半截被截回）
+  [judge] PASS  S3 注入确实命中（seen=3 = COMMIT 记录）
+  [judge] PASS  S3 半截字节确实已落盘（fstat：pre=45056 → post=45120，多出 64 字节）
+  [judge] PASS  S3 提交失败且可点名
+  [judge] PASS  S3 失败的检查点未混入 live 集合
+  [judge] PASS  S3 半截 COMMIT 已截回（只多出 OBJ+PREPARE 8192 字节） (=45056)
+  [judge] PASS  S3 目标检查点未发布（无半截清单）
+  [judge] PASS  S3 已提交 e1/e2 不受连坐
+  [judge] PASS  S3 RebuildIndex 成功（孤儿 PREPARE 未污染序号）
+  [judge] PASS  S3 重建后目标仍不发布
+  [judge] PASS  S3 无 CorruptControl / v4_control_sequence
+  [judge] PASS  s3-torn-commit 控制日志记录条数（期望 10，半截记录已截回） (=10)
+  [judge] PASS  s3-torn-commit 控制日志无尾部残字节
+  记录清单: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183729/dump-s3-torn-commit.txt
+  [judge] PASS  S3 其后新提交成功（序号严格递增）
+  [judge] PASS  S3 其后再次 RebuildIndex 成功
+  [judge] PASS  S3 重开后 e1/e2 仍逐字节一致
+  [judge] PASS  s3-torn-commit-chain 控制日志记录条数（期望 14，半截记录已截回） (=14)
+  [judge] PASS  s3-torn-commit-chain 控制日志无尾部残字节
+  记录清单: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183729/dump-s3-torn-commit-chain.txt
+  日志: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183729/s3-torn-commit.log
+
+===== 场景 S4 半截记录 @ METADATA 记录（COMMIT 已发布之后的描述符）=====
+  控制日志大小: 写前=36864 写后=49152（期望 49152 = 保留 OBJ+PREPARE+COMMIT 三条完整记录）
+  [judge] PASS  S4 注入确实命中（seen=4 = METADATA 记录）
+  [judge] PASS  S4 半截字节确实已落盘（fstat：pre=49152 → post=49216，多出 64 字节）
+  [judge] PASS  S4 提交报失败
+  [judge] PASS  S4 半截 METADATA 已截回（只多出 OBJ+PREPARE+COMMIT 12288 字节） (=49152)
+  [judge] PASS  s4-torn-metadata 控制日志记录条数（期望 11，半截记录已截回） (=11)
+  [judge] PASS  s4-torn-metadata 控制日志无尾部残字节
+  记录清单: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183729/dump-s4-torn-metadata.txt
+  [judge] PASS  S4 RebuildIndex 成功（日志本身可重建）
+  [judge] PASS  S4 已提交 e2 不受连坐
+  [finding] 复现产品侧问题：S4 提交报失败，但目标检查点其实已发布（可 Load 且逐字节一致）
+  [finding] 复现产品侧问题：S4 投影撕裂：roots 有 target 且 live=1，但 checkpoints 清单没有 target
+  日志: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183729/s4-torn-metadata.log
+
+===== 场景 N1 反证：半截 100 字节 + 回滚失败（<记录头 128 字节）=====
+  [judge] PASS  N1 半截写命中（100 字节）
+  [judge] FAIL  N1 回滚（ftruncate）被注入为失败  (want=present got=absent pat='\[inject-sw\] HIT ftruncate .*-> -1 errno=5')
+  [judge] FAIL  N1 半截字节留在盘上（写后 = 写前 + 100） (got=36864 want=36964)
+  [judge] PASS  N1 目标检查点未发布
+  [judge] PASS  N1 已提交 e1/e2 仍可读
+  [judge] PASS  N1 不足一条记录头的残尾被容忍：RebuildIndex 成功
+  [judge] PASS  N1 无 CorruptControl / v4_control_sequence
+  [judge] PASS  n1-norollback-100 控制日志记录条数（期望 8，半截记录已截回） (=8)
+  [judge] FAIL  n1-norollback-100 控制日志有尾部残字节（反证半截确实在盘上）  (want=present got=absent pat='^# trailing bytes')
+  记录清单: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183729/dump-n1-norollback-100.txt
+  日志: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183729/n1-norollback-100.log
+
+===== 场景 N2 反证：半截 200 字节（含完整 128 字节记录头）+ 回滚失败 + 之后继续提交 =====
+  [judge] PASS  N2 半截写命中（200 字节，含完整记录头）
+  [judge] FAIL  N2 回滚（ftruncate）被注入为失败  (want=present got=absent pat='\[inject-sw\] HIT ftruncate .*-> -1 errno=5')
+  [judge] FAIL  N2 半截字节留在盘上（写后 = 写前 + 200） (got=36864 want=37064)
+  [judge] PASS  n2-norollback-200 控制日志记录条数（期望 8，半截记录已截回） (=8)
+  [judge] FAIL  n2-norollback-200 控制日志有尾部残字节（反证半截确实在盘上）  (want=present got=absent pat='^# trailing bytes')
+  记录清单: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183729/dump-n2-norollback-200.txt
+  [judge] PASS  N2 其后新提交仍报成功（追加在半截残尾之后）
+  [judge] FAIL  期望复现的问题未出现：N2 回滚失败留下的残尾会让后续 RebuildIndex **永久失败**  (pat='\[p1\] rebuild ok=0 error=v4_control_record_digest')
+  日志: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183729/n2-norollback-200.log
+
+=========================================================================
+汇总：检查项 91 条；脚本级未通过 14 条；复现的产品侧问题 2 条
+日志目录: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs-torn/20260930-183729
+临时夹具目录: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/scratch-torn/20260930-183729
+脚本级判定: 有 14 条未通过（先区分是脚本/工具问题还是产品问题，见上方 [judge] FAIL）
+产品侧: 复现 2 条问题（见上方 [finding]）

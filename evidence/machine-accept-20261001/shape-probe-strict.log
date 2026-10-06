@@ -1,0 +1,74 @@
+[Prefix SSD] v4-durable: key=d730e19d24ac9860a086860d7fc081123bf22dad7313613288be0b1499d1a562 seq=23 objects_bytes=188088197 accept_to_durable_ms=383.28 wall=2026-10-02T10:19:09.946
+[Prefix SSD] v4-durable: key=fdd915feebba3c44aaa8d5b7421c0c20bac0d9d77ac9d1cd9ba28ef9e5b99869 seq=46 objects_bytes=188088197 accept_to_durable_ms=352.49 wall=2026-10-02T10:19:10.783
+[Prefix SSD] v4-durable: key=4d513a4108010b5f86b2a8aebaee62dee8e836a81deec566fab7281cad143277 seq=69 objects_bytes=188088197 accept_to_durable_ms=358.82 wall=2026-10-02T10:19:11.556
+[Prefix SSD] v4-durable: key=a14c9b19ba57c3276d62142d811ad1c86d91f581cb28d905c780c77f93acd94d seq=92 objects_bytes=188088197 accept_to_durable_ms=354.24 wall=2026-10-02T10:19:12.332
+[Prefix SSD] v4-durable: key=3049538aeb2895947430530b9953c3dafc01b3f26ba923bee8a205cd8d863c15 seq=115 objects_bytes=188088197 accept_to_durable_ms=349.21 wall=2026-10-02T10:19:13.095
+[Prefix SSD] v4-durable: key=a3f0e4059db1cf081c37a1aac3d5a6809cffff20c3be5179eee40b3e0d0ee59c seq=138 objects_bytes=188088197 accept_to_durable_ms=349.23 wall=2026-10-02T10:19:13.854
+[Prefix SSD] v4-durable: key=65d512aca3432a92751b1880529865007b1133523985e0099e8fafbbc19b262b seq=161 objects_bytes=188088197 accept_to_durable_ms=351.64 wall=2026-10-02T10:19:14.625
+[Prefix SSD] v4-durable: key=bd92aafd32879fc600d6024c2407dce55d3210cd981a6203e08749a49f80fe3f seq=184 objects_bytes=188088197 accept_to_durable_ms=355.99 wall=2026-10-02T10:19:15.396
+[Prefix SSD] v4-durable: key=8f675d8152ba22542f9e0baaa2c7e8b3424c264208b41ac8eecc543f4d8b329b seq=207 objects_bytes=188088197 accept_to_durable_ms=360.92 wall=2026-10-02T10:19:16.174
+[Prefix SSD] v4-durable: key=1ff6bd55a2a1fe74dd5d075ce26c4cbd4e873d4191935d66b98f2f3b389cdc5c seq=230 objects_bytes=188088197 accept_to_durable_ms=361.21 wall=2026-10-02T10:19:16.946
+[Prefix SSD] v4-durable: key=47e319032055f67d01e7c64c56917d589095efdd3ea834a703230b6fbe565f36 seq=253 objects_bytes=188088197 accept_to_durable_ms=347.67 wall=2026-10-02T10:19:17.708
+[Prefix SSD] v4-durable: key=5c64643f64896d4b43be82c3ef4874a0938673b56d7e5396910f319e40707d44 seq=276 objects_bytes=188088197 accept_to_durable_ms=353.01 wall=2026-10-02T10:19:18.479
+shape_probe strict=1 checkpoints=12 bytes=2257058364 per_cp=188.1MB elapsed=9.395s window=8.532s rate_total=240.2MB/s rate_window=264.5MB/s cp_ms_p50=354.3 cp_ms_max=383.4 capacity_at_0.70s=530.8MB/s
+store_profile={
+	"actor_cpu_ms": 2167.622288000000,
+	"actor_exec_ms": 4282.550447000000,
+	"actor_inline_calls": 0,
+	"actor_queue_ms": 0.941334000000,
+	"actor_queued_calls": 13,
+	"actor_wait_ms": 0.000000000000,
+	"assemble_ms": 284.212964000000,
+	"catalog_apply_ms": 60.057011000000,
+	"commit_lock_ms": 1.628065000000,
+	"commit_reap_ms": 4278.565456000000,
+	"commit_record_ms": 1.650348000000,
+	"commit_submit_ms": 0.116120000000,
+	"control_sync_count": 36,
+	"control_sync_ms": 4.348669000000,
+	"data_sync_count": 240,
+	"data_sync_ms": 1041.808291000000,
+	"dir_sync_ms": 0.011091000000,
+	"dir_syncs": 1,
+	"durable_checkpoints_cum": 12,
+	"evict_ms": 0.464352000000,
+	"flush_objects_ms": 109.330896000000,
+	"inflight_bytes": 0,
+	"journal_bytes": 2257797120,
+	"journal_calls": 276,
+	"journal_sync_ms": 1046.156960000000,
+	"journal_write_ms": 1054.673610000000,
+	"live_bytes": 2257058364,
+	"live_checkpoints": 12,
+	"lookup_ms": 10.151531000000,
+	"metadata_bytes": 0,
+	"metadata_encode_ms": 0.000000000000,
+	"metadata_hash_ms": 0.000000000000,
+	"object_count": 972,
+	"object_pack_ms": 284.186887000000,
+	"object_verify_bytes": 2257058364,
+	"object_verify_ms": 1409.728214000000,
+	"object_write_ms": 2739.811776000000,
+	"pending_scan_ms": 0.105010000000,
+	"pending_scan_steps": 1932,
+	"precheck_scan_ms": 0.000000000000,
+	"prep_exec_ms": 0.175387000000,
+	"prep_jobs": 12,
+	"prep_max_depth": 1,
+	"prep_queue_ms": 0.748096000000,
+	"prepare_ms": 2.069259000000,
+	"quota_check_ms": 3.276721000000,
+	"reap_wait_count": 12,
+	"reap_wait_ms": 4278.565456000000,
+	"rebuild_corrupt_control": 0,
+	"rebuild_excluded_roots": 0,
+	"rebuild_uncommitted_tail": 0,
+	"rebuild_valid": 1,
+	"record_hash_bytes": 2257238124,
+	"record_hash_ms": 1.924516000000,
+	"ref_walk_ms": 0.000000000000,
+	"root_list_ms": 0.437591000000,
+	"root_tx_ms": 4.903238000000,
+	"sqlite_sync": "2",
+	"stage_ms": 0.856325000000
+}

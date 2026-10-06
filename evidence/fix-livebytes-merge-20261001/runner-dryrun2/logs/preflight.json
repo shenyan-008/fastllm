@@ -1,0 +1,52 @@
+{
+  "checked_at": "2026-10-01T16:37:50",
+  "problems": [],
+  "gpus": {
+    "0": {
+      "mem": "0 MiB",
+      "util": "0 %"
+    },
+    "1": {
+      "mem": "0 MiB",
+      "util": "0 %"
+    },
+    "2": {
+      "mem": "0 MiB",
+      "util": "0 %"
+    },
+    "3": {
+      "mem": "0 MiB",
+      "util": "0 %"
+    },
+    "4": {
+      "mem": "0 MiB",
+      "util": "0 %"
+    },
+    "5": {
+      "mem": "0 MiB",
+      "util": "0 %"
+    },
+    "6": {
+      "mem": "0 MiB",
+      "util": "0 %"
+    },
+    "7": {
+      "mem": "0 MiB",
+      "util": "0 %"
+    },
+    "8": {
+      "mem": "0 MiB",
+      "util": "0 %"
+    },
+    "9": {
+      "mem": "0 MiB",
+      "util": "0 %"
+    }
+  },
+  "gpu5_9_compute_apps": [],
+  "loadavg": "5.06 5.27 3.06 2/746 242973",
+  "mem_available_mib": 58526,
+  "port_busy": false,
+  "ftllm_pids": [],
+  "library_exists": true
+}

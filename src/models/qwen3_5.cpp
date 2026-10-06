@@ -4,6 +4,14 @@
 
 #include "utils.h"
 
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+#include "utils/disk_prefix_cache.h"
+#include "utils/disk_prefix_storage_config.h"
+#include "utils/disk_prefix_legacy_v3_reader.h"
+#include "utils/disk_prefix_write_coordinator.h"
+#include "utils/disk_prefix_format_v4.h"
+#endif
+
 #include "qwen3_5.h"
 #include "models/qwen3_5_paged_cache.h"
 #include "models/qwen3_5_mtp_shortlist.h"
@@ -14,12 +22,14 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <deque>
 #include <condition_variable>
 #include <thread>
 #include <exception>
 #include <initializer_list>
 #include <fstream>
 #include <limits>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -56,6 +66,14 @@
 #endif
 
 namespace fastllm {
+
+    static void Qwen35StopSpillWorker(Qwen3_5Model *model);
+    static void Qwen35EnsureSpillState(Qwen3_5Model *model);
+    static bool Qwen35L2HostKVEnabled();
+    static uint64_t Qwen35L2HostKVPoolLimitBytes();
+    static bool Qwen35StoreHostKV(Qwen3_5Model *model, ResponseContext *context, int length,
+                                  int layer, int side, int rank, const std::vector<uint8_t> &bytes,
+                                  DataType type, int pageLen, int heads, int dim);
 
 #ifdef USE_CUDA
     // Query the existing SM70 backend without including CUDA runtime types in
@@ -4853,6 +4871,7 @@ namespace fastllm {
             bool transposed = false;
         };
 
+
         struct Qwen35LinearPrefixSnapshotLayer {
             bool linear = false;
             Qwen35LinearPrefixSnapshotCache first;
@@ -4870,9 +4889,13 @@ namespace fastllm {
             int mtpTokens = 0;
             Data mtpKey;
             Data mtpValue;
+            std::vector<int> mtpProposalTokens;
             bool dflashValid = false;
             int dflashTokens = 0;
             std::vector<std::pair<Data, Data> > dflashKeyValues;
+            std::vector<int> dflashProposalTokens;
+            std::vector<int> dflashProposalCandidateIds;
+            std::vector<float> dflashProposalCandidateProbs;
         };
 
         static std::mutex &Qwen35LinearPrefixSnapshotsMutex() {
@@ -4880,10 +4903,10 @@ namespace fastllm {
             return *mutex;
         }
 
-        static std::map<const Qwen3_5Model*, std::vector<std::unique_ptr<Qwen35LinearPrefixSnapshot> > >
+        static std::map<const Qwen3_5Model*, std::vector<std::shared_ptr<Qwen35LinearPrefixSnapshot> > >
                 &Qwen35LinearPrefixSnapshots() {
             static auto *snapshots =
-                new std::map<const Qwen3_5Model*, std::vector<std::unique_ptr<Qwen35LinearPrefixSnapshot> > >();
+                new std::map<const Qwen3_5Model*, std::vector<std::shared_ptr<Qwen35LinearPrefixSnapshot> > >();
             return *snapshots;
         }
 
@@ -4919,6 +4942,23 @@ namespace fastllm {
             int pages = Qwen35EnvInt("FASTLLM_PREFIX_CACHE_SNAPSHOT_INTERVAL_PAGES", 16);
             pages = std::max(1, pages);
             return pages * fastllm::GetPageLen();
+        }
+
+        // 【一本账·本地账记全 2026-10-05，用户批准】**记账门**必须与**预填块大小**解耦。
+        //
+        // 背景（读码 + 实测）：`GetChunkedPrefillSize()`（本文件 10601-10611）把预填块钳成
+        //   `max(pageLen, min(base, interval))`。此前为了"让每个页对齐点都能记账"，我把
+        //   `FASTLLM_PREFIX_CACHE_SNAPSHOT_INTERVAL_PAGES` 从 16 改成 1 —— 结果**连带把预填块
+        //   从 2048 压成 128**（一次 16012 token 的预填：8 块 → 125 块），而每一块都真的拷贝了
+        //   一份 ≈151 MiB 的线性注意力状态快照 ⇒ 实测净亏 3.6 倍（Turn1 19.77 s / Turn2 14.57 s）。
+        //   该改动已回退。
+        //
+        // ⇒ 正确做法：**块大小继续由 `SNAPSHOT_INTERVAL_PAGES`（16 页 = 2048）决定**；
+        //   **记账门单独放宽到"页对齐即可"**；再配合长预填尾块"在最后一个页边界切一刀"
+        //   （本文件 24578 一带），使**恰好一次 forward 结束在页对齐长度**上
+        //   ⇒ 那一点能记账，且**只多一次 forward**（不是 125 块）。
+        static int Qwen35LinearPrefixSnapshotGateTokens() {
+            return fastllm::GetPageLen();
         }
 
         static int Qwen35LinearPrefixSnapshotMaxPerRequest() {
@@ -8191,9 +8231,13 @@ namespace fastllm {
             int mtpTokens = 0;
             Data mtpKey;
             Data mtpValue;
+            std::vector<int> mtpProposalTokens;
             bool dflashValid = false;
             int dflashTokens = 0;
             std::vector<std::pair<Data, Data> > dflashKeyValues;
+            std::vector<int> dflashProposalTokens;
+            std::vector<int> dflashProposalCandidateIds;
+            std::vector<float> dflashProposalCandidateProbs;
         };
 
         static std::mutex &Qwen35LinearPrefixSnapshotsMutex() {
@@ -8201,10 +8245,10 @@ namespace fastllm {
             return *mutex;
         }
 
-        static std::map<const Qwen3_5Model*, std::vector<std::unique_ptr<Qwen35LinearPrefixSnapshot> > >
+        static std::map<const Qwen3_5Model*, std::vector<std::shared_ptr<Qwen35LinearPrefixSnapshot> > >
                 &Qwen35LinearPrefixSnapshots() {
             static auto *snapshots =
-                new std::map<const Qwen3_5Model*, std::vector<std::unique_ptr<Qwen35LinearPrefixSnapshot> > >();
+                new std::map<const Qwen3_5Model*, std::vector<std::shared_ptr<Qwen35LinearPrefixSnapshot> > >();
             return *snapshots;
         }
 
@@ -9145,7 +9189,12 @@ namespace fastllm {
                          pagedPastKeyValues, generationConfigs, lastTokens, &batchLogits)[0];
     }
 
+    #include "qwen3_5_persistent.inc"
+
     Qwen3_5Model::Qwen3_5Model() {
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+        persistentPrefixCache = Qwen35PersistentCache::Create(this);
+#endif
         this->model_struct = "qwen3_5";
         this->model_type = "qwen3_5";
         this->use_new_engine = true;
@@ -9305,6 +9354,15 @@ namespace fastllm {
         // Linear slot Data objects keep raw PagedCacheManager pointers. Stop
         // model work and destroy all request contexts before deleting pools.
         ShutdownRuntime();
+        // 方案 §13 第 5 条：必须先停掉持久缓存的 worker（及其内部的协调器/
+        // 哈希池），再销毁 CUDA/model。persistentPrefixCache 是 shared_ptr 成员，
+        // 若只靠成员析构，Stop() 会发生在下面 CUDA 拆解**之后**，后台线程可能
+        // 在设备已拆解的情况下仍去访问 CUDA。
+        if (persistentPrefixCache) {
+            persistentPrefixCache->Stop();
+            persistentPrefixCache.reset();
+        }
+        Qwen35StopSpillWorker(this);
         mtpCaches.clear();
         mtpPagedCachePools.clear();
         if (threadTpWorkerGroup.HasWorkers()) {
@@ -9871,6 +9929,9 @@ namespace fastllm {
     }
 
     void Qwen3_5Model::WarmupCudaRuntimeBuffers(int batch) {
+        // The TP layout and collective auto-test are complete. Start auxiliary
+        // storage work here so it cannot perturb the auto-test selection.
+        if (persistentPrefixCache) persistentPrefixCache->StartPrefetch();
 #ifdef USE_CUDA
         if (batch <= 0) {
             return;
@@ -10067,6 +10128,13 @@ namespace fastllm {
             return;
         }
         PrepareMtpCudaServingWarmup();
+        // Pool shapes are final in eager serving. Let the already-running
+        // storage worker decode while serving scratch warmup continues.
+        if (!GetFastllmEnv().cudaGraph && persistentPrefixCache)
+        {
+            if (Qwen35L2HostKVEnabled()) Qwen35EnsureSpillState(this);
+            persistentPrefixCache->PrefetchReady();
+        }
         PrepareCudaServingAfterWarmup(true);
 #endif
     }
@@ -10188,6 +10256,11 @@ namespace fastllm {
             }
         }
 #endif
+        // Register only after the final serving warmup/possible pool resize.
+        // The normal AutoWarmup path never called the old Initialize hook.
+        if (persistentPrefixCache) InitializePersistentPrefixCache();
+        else InstallPagedSpillHooks();
+        if (persistentPrefixCache) persistentPrefixCache->PrefetchReady();
     }
 
     PagedCacheManager* Qwen3_5Model::GetPagedKVCacheManager(int layerIndex, bool isKey) const {
@@ -10279,7 +10352,98 @@ namespace fastllm {
                Qwen35MtpSupportsGenerationConfig(context->generationConfig);
     }
 
+    static uint64_t Qwen35L2HostKVPoolLimitBytes() {
+        static const uint64_t value =
+            (uint64_t)std::max(0, Qwen35EnvInt("FASTLLM_PREFIX_CACHE_L2_HOST_KV_MB", 512)) << 20;
+        return value;
+    }
+
+    // 【L2：显存 → 内存溢出，2026-10-05 用户令】开关（默认关 ⇒ 零行为变更）。
+    static bool Qwen35L2HostKVEnabled() {
+        static const bool enabled = [] {
+            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_L2_HOST_KV");
+            return text != nullptr && text[0] != '0';
+        }();
+        return enabled;
+    }
+
+    // Opt-in observation only: FASTLLM_PREFIX_CACHE_SPILL_STATS=1. Unset, empty
+    // and false values disable counters/logging and do not enable L2 host KV.
+    // Reuse the relaxed atomic aggregates used by Qwen35MtpProfileStats above.
+    // Page counts are physical (layer, K/V, device) copies, not token positions.
+    // Registration/worker/queue/restore-call counts distinguish an unreachable
+    // path from a zero-hit path. Registrations include repeated installations.
+    struct Qwen35SpillStats {
+        std::atomic<uint64_t> hookRegistrations{0};
+        std::atomic<uint64_t> onRecordPageCalls{0};
+        std::atomic<uint64_t> workerTasks{0};
+        std::atomic<uint64_t> spillSuccessPages{0};
+        std::atomic<uint64_t> lruEvictedPages{0};
+        std::atomic<uint64_t> poolBytes{0};
+        std::atomic<uint64_t> queueDroppedTasks{0};
+        std::atomic<uint64_t> restoreCalls{0};
+        std::atomic<uint64_t> restoreHitPages{0};
+    };
+    static bool Qwen35SpillStatsEnabled() {
+        static const bool enabled = Qwen35MoeIsTrueString(
+            std::getenv("FASTLLM_PREFIX_CACHE_SPILL_STATS"));
+        return enabled;
+    }
+    static Qwen35SpillStats &Qwen35SpillStatsRef() {
+        // The existing spill worker/pool have process lifetime.
+        static auto *stats = new Qwen35SpillStats();
+        return *stats;
+    }
+    static void Qwen35PrintSpillStats(const char *event, bool force = false) {
+        if (!Qwen35SpillStatsEnabled()) return;
+        // Fields are sampled independently; worker_idle is the useful settled
+        // snapshot. Observation does not wait for copies or take cache locks.
+        static auto *printMutex = new std::mutex();
+        std::unique_lock<std::mutex> lock(*printMutex, std::try_to_lock);
+        if (!lock.owns_lock()) return;
+        static auto lastPrint = std::chrono::steady_clock::time_point();
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && now - lastPrint < std::chrono::seconds(1)) return;
+        lastPrint = now;
+        const auto &stats = Qwen35SpillStatsRef();
+        printf("[PrefixCache] spill stats: event=%s l2_enabled=%d "
+               "hook_registrations=%llu on_record_page=%llu worker_tasks=%llu "
+               "spill_success_pages=%llu lru_evicted_pages=%llu spill_pool_bytes=%llu "
+               "queue_dropped_tasks=%llu restore_calls=%llu restore_hit_pages=%llu.\n",
+               event, Qwen35L2HostKVEnabled() ? 1 : 0,
+               (unsigned long long)stats.hookRegistrations.load(std::memory_order_relaxed),
+               (unsigned long long)stats.onRecordPageCalls.load(std::memory_order_relaxed),
+               (unsigned long long)stats.workerTasks.load(std::memory_order_relaxed),
+               (unsigned long long)stats.spillSuccessPages.load(std::memory_order_relaxed),
+               (unsigned long long)stats.lruEvictedPages.load(std::memory_order_relaxed),
+               (unsigned long long)stats.poolBytes.load(std::memory_order_relaxed),
+               (unsigned long long)stats.queueDroppedTasks.load(std::memory_order_relaxed),
+               (unsigned long long)stats.restoreCalls.load(std::memory_order_relaxed),
+               (unsigned long long)stats.restoreHitPages.load(std::memory_order_relaxed));
+        fflush(stdout);
+    }
+
+    #include "qwen3_5_spill.inc"
+
     bool Qwen3_5Model::TryRecordPagedPrefixCacheExtra(ResponseContext *context) {
+    // 【最快可用·关键修正 2026-10-04】门槛必须早于"做快照"。
+    // 实测（H 与 M 两个服务日志的消息签名对比，tag=fastgate-ensurefirst）：
+    //   H（缓存开着、短请求已被门槛拦掉写盘）：`snapshot recorded` **12 条**、`write_gated` 12 条；
+    //   M（完全不开缓存）：`snapshot recorded` **0 条**。
+    // ⇒ 被拦下的短请求**照样执行了状态快照拷贝**（下面 for 循环里 48 个线性层的卷积缓存
+    //   {1,9216,4} + 循环状态 {1,48,128,128}，按单层 ≈3.14 MiB 计、48 层 ≈151 MiB/次），
+    //   而 M 从不做。这正是"读侧/Ensure 侧怎么拦都无效"的原因：代价在**写侧的拍快照**上。
+    // 因此：长度不够 ⇒ **连快照都不做**（既不读也不拍），让短请求与 `--prefix_cache false` 同路径。
+    // 与读/写门槛同源：同一个 env `FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS`（**默认 0 = 门槛关闭**，短请求照常读写；设 >0 才开启）。
+    {
+        static const int minContextTokens = [] {
+            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS");
+            if (text == nullptr) return 0;              // 【2026-10-04 用户令】默认关闭门槛：短请求照常读写缓存
+            const int parsed = std::atoi(text);
+            return parsed > 0 ? parsed : 0;
+        }();
+        if (minContextTokens > 0 && (int)context->allTokens.size() < minContextTokens) return false;
+    }
         if (context == nullptr ||
             !context->CanUsePagedPrefixCache() ||
             !Qwen35LinearPrefixCacheEnabled() ||
@@ -10303,12 +10467,19 @@ namespace fastllm {
             currentLen % pageLen != 0) {
             return false;
         }
+        // Also cover skip-warmup/lazily allocated pools before Record executes.
+        if (Qwen35L2HostKVEnabled() && !pagedSpillState) InstallPagedSpillHooks();
         int lastSnapshotLen = context->intParams["qwen35_linear_prefix_last_len"];
         int snapshotCount = context->intParams["qwen35_linear_prefix_count"];
         if (currentLen <= lastSnapshotLen) {
             return false;
         }
-        int interval = Qwen35LinearPrefixSnapshotIntervalTokens();
+        // 【一本账·本地账记全 2026-10-05，用户批准】记账门改用**独立**的门限函数
+        // （`Qwen35LinearPrefixSnapshotGateTokens()` = 一页），**不再复用 interval**。
+        // 原因见该函数定义处的完整说明：复用 interval 会经 `GetChunkedPrefillSize()`
+        // 把预填块一起压小（实测净亏 3.6 倍）。此处只放宽**记账**，不动**块大小**。
+        // 保留 `snapshotCount > 0` 的形式不变，只是把门限从 interval 换成 gate。
+        int interval = Qwen35LinearPrefixSnapshotGateTokens();
         if (snapshotCount > 0 && currentLen % interval != 0) {
             return false;
         }
@@ -10322,7 +10493,7 @@ namespace fastllm {
             context->intParams["qwen35_linear_prefix_request_id"] = requestId;
         }
 
-        std::unique_ptr<Qwen35LinearPrefixSnapshot> snapshot(new Qwen35LinearPrefixSnapshot());
+        std::shared_ptr<Qwen35LinearPrefixSnapshot> snapshot(new Qwen35LinearPrefixSnapshot());
         snapshot->cachedLen = currentLen;
         snapshot->requestId = requestId;
         snapshot->tokens.assign(context->allTokens.begin(), context->allTokens.begin() + currentLen);
@@ -10343,6 +10514,9 @@ namespace fastllm {
                 return false;
             }
         }
+
+        // Full-attention host KV is backed up once per page by onRecordPage.
+        // Keep only the matching recurrent/draft state in this snapshot.
 
         bool requireMtp = RequiresMtpPrefixSnapshot(context);
         bool requireDFlash = RequiresDFlashPrefixSnapshot(context);
@@ -10400,6 +10574,12 @@ namespace fastllm {
 #endif
         }
 
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+        // 方案 §7.1/§3：Capture 不得在全局快照锁内运行。这里先在锁内取一个
+        // 强引用（发布之后），等锁释放后再登记持久化；被淘汰的条目由该引用
+        // 保活，因此 Capture 看到的数据与入队时完全一致。
+        std::shared_ptr<Qwen35LinearPrefixSnapshot> publishedSnapshot;
+#endif
         {
             std::lock_guard<std::mutex> guard(Qwen35LinearPrefixSnapshotsMutex());
             auto &items = Qwen35LinearPrefixSnapshots()[this];
@@ -10421,6 +10601,10 @@ namespace fastllm {
             snapshot->requestId = requestId;
             snapshot->timestamp = ++Qwen35LinearPrefixSnapshotTimestamp();
             items.push_back(std::move(snapshot));
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+            // 只取强引用；真正的 Capture 调用在全局锁之外。
+            if (persistentPrefixCache && !items.empty()) publishedSnapshot = items.back();
+#endif
             int maxPerRequest = Qwen35LinearPrefixSnapshotMaxPerRequest();
             int requestRecords = 0;
             for (auto &item : items) {
@@ -10451,6 +10635,12 @@ namespace fastllm {
                 items.erase(items.begin());
             }
         }
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+        // 全局锁已释放：Capture 只做短临界区的身份登记与入队（§7.1）。
+        if (persistentPrefixCache && publishedSnapshot) {
+            persistentPrefixCache->Capture(context, publishedSnapshot);
+        }
+#endif
         context->intParams["qwen35_linear_prefix_last_len"] = currentLen;
         context->intParams["qwen35_linear_prefix_count"] = snapshotCount + 1;
         if (verbose) {
@@ -10458,6 +10648,7 @@ namespace fastllm {
                    currentLen, !context->multimodalInput.empty(), requireDFlash);
             fflush(stdout);
         }
+        RecordPagedSpillEvents();
         return true;
     }
 
@@ -10504,7 +10695,10 @@ namespace fastllm {
                 this, context->currentTokens, context->prefixCachePageKeys, maxCachedLen, -1,
                 requireMtp, requireDFlash, dflashLayers,
                 dflashKvHeads, dflashHeadDim);
-        return snapshot == nullptr ? 0 : snapshot->cachedLen;
+        if (snapshot == nullptr) {
+            return 0;
+        }
+        return snapshot->cachedLen;
     }
 
     bool Qwen3_5Model::RestorePagedPrefixCacheExtra(ResponseContext *context, int cachedLen) const {
@@ -10548,6 +10742,8 @@ namespace fastllm {
                     return false;
                 }
             }
+            // Paged KV promotion happens before the scheduler queries/pins
+            // pages. This hook restores only the matching recurrent/draft state.
             if (requireMtp || requireDFlash) {
 #ifdef USE_CUDA
                 std::vector<int> devices;
@@ -10712,6 +10908,11 @@ namespace fastllm {
             return;
         }
         PrepareMultimodalPrefixCache(context);
+        // 移植自源仓库 qwen3_5.cpp:10830：把本次请求的页键锚定为基准页键。
+        // 缺此行会导致 prefixCacheBasePageKeys 恒空，SSD 读盘成功后
+        // SetProvenance(.inc:409-411) 用空值覆盖页键 -> CanUsePagedPrefixCache()
+        // 变假 -> 恢复被拒（实测 canUse=0）。
+        if (persistentPrefixCache) persistentPrefixCache->Created(context);
         // Paged-prefix restore runs before the first forward.  Mark recurrent
         // state slots now so the generic atomic TP restore plan does not treat
         // linear-attention layers (which deliberately have no paged managers)
@@ -23465,6 +23666,9 @@ namespace fastllm {
                 ctx->cacheLen != 0 || ctx->currentTokens.empty()) {
                 return 0;
             }
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+            model->PreparePersistentPrefixCache(ctx);
+#endif
             auto probeRefs = model->GetPagedKVCacheManagers(model->kvCacheId, true);
             PagedCacheManager *probeManager = nullptr;
             for (auto &ref : probeRefs) {
@@ -23478,11 +23682,17 @@ namespace fastllm {
             }
 
             std::map<PagedCacheManager*, std::vector<int> > queriedPages;
+            struct QueryLeases {
+                decltype(queriedPages) &pages;
+                ~QueryLeases() {
+                    for (auto &entry : pages) entry.first->ReleasePageIndices(entry.second);
+                }
+            } queryLeases{queriedPages};
             auto queryManager = [&](PagedCacheManager *manager) -> std::vector<int>& {
                 auto it = queriedPages.find(manager);
                 if (it == queriedPages.end()) {
                     std::vector<int> pages;
-                    manager->Query(ctx->currentTokens, pages, ctx->PrefixCachePageKeys());
+                    manager->Query(ctx->currentTokens, pages, ctx->PrefixCachePageKeys(), nullptr, true);
                     it = queriedPages.emplace(manager, std::move(pages)).first;
                 }
                 return it->second;
@@ -23645,9 +23855,15 @@ namespace fastllm {
                 ctx->currentTokens.begin(),
                 ctx->currentTokens.begin() + cachedLen);
             ctx->cacheLen = cachedLen;
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+            model->OnPersistentPrefixRestored(ctx);
+#endif
             {
                 const int inputTokens = std::max(1, ctx->inputTokens);
-                printf("[PrefixCache] hit: tokens=%d input=%d rate=%.1f%% image=%d.\n",
+                // 【监控口径统一 2026-10-05，用户令"终端直接打印命中来自哪一层"】
+                // tier=L1(GPU) = 显存页池命中：不碰主机内存、不碰 SSD。
+                // 同格式另见 L2（`qwen3_5_persistent.inc:1485`）与 L3（同文件 `:1492`）。
+                printf("[PrefixCache] hit: tier=L1(GPU) tokens=%d input=%d rate=%.1f%% image=%d.\n",
                        cachedLen, ctx->inputTokens, 100.0 * cachedLen / inputTokens,
                        ctx->multimodalInput.empty() ? 0 : 1);
                 fflush(stdout);
@@ -24816,8 +25032,35 @@ namespace fastllm {
                         for (int st = 0; st < len; ) {
                             int curLen = std::min(
                                 longPrefillChunkSize, len - st);
-                            if (model->kvMemConfig.enabled && curLen > 1 && st + curLen == len) {
-                                --curLen;
+                            if (model->kvMemConfig.enabled) {
+                                // kvMemConfig 模式：尾块减 1，避免单 token 尾块。
+                                if (curLen > 1 && st + curLen == len) {
+                                    --curLen;
+                                }
+                            }
+                            // 【一本账·本地账记全 2026-10-05，用户批准】把**最后一块**在
+                            // **最后一个页边界**处切开，使"恰好一次 forward 结束在页对齐长度"上。
+                            //
+                            // 为什么必须这样（读码 + 实测）：
+                            //   本地账（页池 trie ∩ 线性状态快照）只在 `cachedTokens % pageLen == 0`
+                            //   时记（本文件 24753 一带），而快照里的线性状态**必须对应一次真的
+                            //   结束在那个长度的 forward**。chunk=2048 时最后一块的结束长度是 `len`，
+                            //   通常不是页对齐 ⇒ 那个点**永远记不上账** ⇒ 下一轮只能命中
+                            //   "≤len 的最大 2048 整数倍"。
+                            //   实测证据（evidence/machine-accept-20261001/t1-i256-a4/output-ab-H2.log）：
+                            //     prompt 4102→cached 4096（无损失）、6385→6144（−128）、
+                            //     16379→14336（−1920）、**60587→49152（−11392）**。
+                            // 反面教训：曾用"把 interval 压到 1 页"实现同一目的，结果连带把 chunk
+                            //   也压成 128（8 块→125 块）+ 每块各拷 ~151MiB 快照 ⇒ 实测净亏 3.6 倍。已回退。
+                            // 本改法**只多切一次**（尾块拆成 页对齐段 + <pageLen 的残段），
+                            //   `longPrefillChunkSize` 仍是 2048。
+                            if (!model->kvMemConfig.enabled && st + curLen == len) {
+                                const int pageLen = (int)fastllm::GetPageLen();
+                                const int end = st + curLen;
+                                if (pageLen > 0 && end % pageLen != 0) {
+                                    const int boundary = end / pageLen * pageLen;
+                                    if (boundary > st) curLen = boundary - st;
+                                }
                             }
                             bool isLastChunk = st + curLen == len;
                             auto chunkStartTime = std::chrono::system_clock::now();
@@ -24964,6 +25207,10 @@ namespace fastllm {
                                     longPrefillDFlashSeeded = true;
                                 }
                             }
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                            model->ObservePersistentPrefill(curLen,
+                                std::chrono::duration<double,std::milli>(std::chrono::system_clock::now()-chunkStartTime).count());
+#endif
                             st += curLen;
                             int cachedTokens = longPrefillBaseTokens + st;
                             if (cachedTokens % pageLen == 0) {
@@ -25188,6 +25435,15 @@ namespace fastllm {
                             float prefillSpeed = batchSpend > 0 ? prefillTokens / batchSpend : 0;
                             printf("[Prompt] %d Tokens. Speed: %f tokens / s.\n",
                                    prefillTokens, prefillSpeed);
+                            fflush(stdout);
+                            // 口径修正（2026-10-04，用户批准）：[Decode] 的计时秒表在服务循环入口
+                            // 起算，会把**本请求自己的 SSD 导入 + prefill** 一起算进第一个窗口
+                            // ⇒ 首窗"速度"被严重低估。真机铁证：重启重放 40k 上下文的窗口反算
+                            // = 1 token / 215.2 s（打出 0.004646 tok/s），而同配置导入 18.0 s +
+                            // prefill 1.3 s 只有 19.3 s；改前同位置是 0.049978（= 1/20.0 s）。
+                            // 修法：prefill 打印即重置秒表 ⇒ 第一个 [Decode] 窗口只度量真正的 decode。
+                            lastRecordTime = std::chrono::system_clock::now();
+                            genTokens = 0;
                         }
                     }
                 }
@@ -25249,6 +25505,7 @@ namespace fastllm {
                         printf("[Decode] alive = %d, pending = %d, context usages: %.1f%%, Speed: %f tokens / s.\n",
                                currentActivate, logPending, kvUsage,
                                spend > 0 ? (float)genTokens / spend : 0.0f);
+                        fflush(stdout);
                         lastRecordTime = nowTime;
                         genTokens = 0;
                     }
@@ -27260,6 +27517,8 @@ namespace fastllm {
     }
 
     void Qwen3_5Model::Prepare() {
+        if (persistentPrefixCache && Qwen35L2HostKVEnabled() && !pagedSpillState)
+            pagedSpillState = std::make_shared<Qwen35SpillState>();
         const char *patchBudget = std::getenv("FASTLLM_QWEN35_MM_MAX_PATCHES");
         const int maxPatches = patchBudget == nullptr ? 0 : std::atoi(patchBudget);
         if (multimodalWarmedUp || maxPatches <= 0) return;
@@ -35966,6 +36225,9 @@ namespace fastllm {
                     // solely to create another checkpoint (FP8/GDN is shape-sensitive).
                     const int curLen = std::min(chunkSize, totalLen - st);
                     const bool isLastChunk = st + curLen == totalLen;
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                    auto persistentChunkStarted = std::chrono::steady_clock::now();
+#endif
                     Data curInputIds, curPositionIds, curHiddenStates;
                     Split(inputIds, 1, st, st + curLen, curInputIds);
                     Split(mropePositionIds, 1, st, st + curLen,
@@ -36065,6 +36327,10 @@ namespace fastllm {
                             seedDFlash = false;
                         }
                     }
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                    ObservePersistentPrefill(curLen,std::chrono::duration<double,std::milli>(
+                        std::chrono::steady_clock::now()-persistentChunkStarted).count());
+#endif
                     st += curLen;
                     if ((prefixTokens + st) % fastllm::GetPageLen() == 0) {
                         context->TryRecordPagedCache(this);
@@ -36133,6 +36399,9 @@ namespace fastllm {
                     isIntermediateChunkedPrefill =
                         st + curLen < totalLen &&
                         generationConfig.IsSimpleGreedy();
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                    auto persistentChunkStarted = std::chrono::steady_clock::now();
+#endif
                     try {
                         chunkRet = ForwardGPUWithHiddenStates(
                             1, curInputIds, curAttentionMasks,
@@ -36146,6 +36415,10 @@ namespace fastllm {
                     }
                     isIntermediateChunkedPrefill =
                         oldIntermediateChunkedPrefill;
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                    ObservePersistentPrefill(curLen,std::chrono::duration<double,std::milli>(
+                        std::chrono::steady_clock::now()-persistentChunkStarted).count());
+#endif
                     st += curLen;
                     if (context != nullptr && (prefixTokens + st) % fastllm::GetPageLen() == 0) {
                         context->TryRecordPagedCache(this);

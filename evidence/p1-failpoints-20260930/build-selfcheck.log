@@ -1,0 +1,16 @@
+[  3%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/qwen3_5.cpp.o
+In file included from /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/src/models/qwen3_5.cpp:9089:
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/src/models/qwen3_5_persistent.inc:82:12: warning: ‘fastllm::Qwen35PersistentCache::Job’ has a field ‘std::shared_ptr<fastllm::{anonymous}::Qwen35LinearPrefixSnapshot> fastllm::Qwen35PersistentCache::Job::snapshot’ whose type has internal linkage [-Wsubobject-linkage]
+   82 |     struct Job {
+      |            ^~~
+[  3%] Linking CXX shared library tools/ftllm/libfastllm_tools.so
+[100%] Built target fastllm_tools
+[  0%] Building CXX object CMakeFiles/disk_prefix_store_test.dir/test/basic/test_disk_prefix_store_v4.cpp.o
+[  0%] Building CXX object CMakeFiles/disk_prefix_store_test.dir/src/utils/disk_prefix_cache.cpp.o
+[  0%] Linking CXX executable disk_prefix_store_test
+[100%] Built target disk_prefix_store_test
+[  0%] Building CXX object CMakeFiles/disk_prefix_cache_test.dir/test/basic/test_disk_prefix_cache.cpp.o
+[  0%] Building CXX object CMakeFiles/disk_prefix_cache_test.dir/src/utils/disk_prefix_cache.cpp.o
+[  0%] Linking CXX executable disk_prefix_cache_test
+[100%] Built target disk_prefix_cache_test
+make_exit=0

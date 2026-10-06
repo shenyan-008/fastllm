@@ -1,0 +1,4 @@
+[  0%] Building CXX object CMakeFiles/disk_prefix_store_test.dir/test/basic/test_disk_prefix_store_v4.cpp.o
+[100%] Building CXX object CMakeFiles/disk_prefix_store_test.dir/src/utils/disk_prefix_cache.cpp.o
+[100%] Linking CXX executable disk_prefix_store_test
+[100%] Built target disk_prefix_store_test

@@ -1,0 +1,3 @@
+[口径] write_skipped 判定档位=严格(strict, 默认)（严格=任何 reason 的 write_skipped 都算失败）
+[失败] RuntimeError: 输入预校验失败，拒绝启动:
+  - GPU 组 5,6,7,8,9 非空闲: total=34461 MiB used={5: 7073, 6: 6847, 7: 6847, 8: 6847, 9: 6847}

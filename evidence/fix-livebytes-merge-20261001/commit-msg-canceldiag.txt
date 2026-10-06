@@ -1,0 +1,8 @@
+SSD 诊断：取消失败时打印 FIFO 现场（队列几个/几个已过不可逆点/持有字节）
+
+- 三次真机复跑都返回 host_budget_no_victim，但没有留下现场，无法判定原因是队列空还是全部已过不可逆点。
+- 现在 CancelOldestPending 返回 false 时打印一行：fifo/committing/started/cancelled/held_bytes，
+  供下一次真机复跑定位（不改变任何行为，仅 stderr 诊断）。
+- 编译：make_exit=0、0 错误、2 目标；库
+  65d7791da88fd83e0829eaede55a537cd57c5bbd70410b3d232d84223e0829ee；CANCEL 用例仍 PASS
+  且该诊断行确实被触发过一次（证明可用）。

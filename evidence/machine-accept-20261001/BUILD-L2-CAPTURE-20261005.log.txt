@@ -1,0 +1,28 @@
+[  0%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/qwen3_5.cpp.o
+In file included from /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/src/models/qwen3_5.cpp:9128:
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/src/models/qwen3_5_persistent.inc:299:12: warning: ‘fastllm::Qwen35PersistentCache::Job’ has a field ‘std::shared_ptr<fastllm::{anonymous}::Qwen35LinearPrefixSnapshot> fastllm::Qwen35PersistentCache::Job::snapshot’ whose type has internal linkage [-Wsubobject-linkage]
+  299 |     struct Job {
+      |            ^~~
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/src/models/qwen3_5.cpp: In member function ‘virtual bool fastllm::Qwen3_5Model::TryRecordPagedPrefixCacheExtra(fastllm::ResponseContext*)’:
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/src/models/qwen3_5.cpp:10405:63: error: ‘class fastllm::PagedCacheManager’ has no member named ‘pageBytes’
+10405 |                             manager->pageLen <= 0 || manager->pageBytes <= 0) {
+      |                                                               ^~~~~~~~~
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/src/models/qwen3_5.cpp:10408:85: error: ‘class fastllm::PagedCacheManager’ has no member named ‘pageBytes’
+10408 |                         const uint64_t copyBytes = (uint64_t)cachedPages * manager->pageBytes;
+      |                                                                                     ^~~~~~~~~
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/src/models/qwen3_5.cpp:10416:51: error: ‘class fastllm::PagedCacheManager’ has no member named ‘pageBytes’
+10416 |                         copy.pageBytes = manager->pageBytes;
+      |                                                   ^~~~~~~~~
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/src/models/qwen3_5.cpp:10427:87: error: ‘class fastllm::PagedCacheManager’ has no member named ‘pageBytes’
+10427 |                                 (uint8_t *)copy.host.cpuData + (uint64_t)p * manager->pageBytes,
+      |                                                                                       ^~~~~~~~~
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/src/models/qwen3_5.cpp:10428:95: error: ‘class fastllm::PagedCacheManager’ has no member named ‘pageBytes’
+10428 |                                 (const uint8_t *)manager->cudaData + (uint64_t)pid * manager->pageBytes,
+      |                                                                                               ^~~~~~~~~
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/src/models/qwen3_5.cpp:10429:50: error: ‘class fastllm::PagedCacheManager’ has no member named ‘pageBytes’
+10429 |                                 (size_t)manager->pageBytes);
+      |                                                  ^~~~~~~~~
+make[3]: *** [CMakeFiles/fastllm_tools.dir/build.make:720: CMakeFiles/fastllm_tools.dir/src/models/qwen3_5.cpp.o] Error 1
+make[2]: *** [CMakeFiles/Makefile2:2995: CMakeFiles/fastllm_tools.dir/all] Error 2
+make[1]: *** [CMakeFiles/Makefile2:3002: CMakeFiles/fastllm_tools.dir/rule] Error 2
+make: *** [Makefile:1486: fastllm_tools] Error 2

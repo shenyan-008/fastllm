@@ -1,0 +1,7 @@
+[Prefix SSD] v4 rebuild excluded 1 checkpoint(s) with unverifiable objects.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+[Prefix SSD] catalog rebuild: scanning self-describing containers; GC disabled.
+[Prefix SSD] catalog rebuild complete: 0.00 GiB; checksums verified.
+v4 store test root: "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/.scratch-d2/fastllm-v4store-test-oSxuf5"
+PASS disk_prefix_store_v4

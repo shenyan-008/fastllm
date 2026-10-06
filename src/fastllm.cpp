@@ -5955,6 +5955,8 @@ namespace fastllm {
             // 简单起见，不递归删除旧树节点（在生命周期内 SetMaxPages 通常只调用一次）
         }
         this->trieRoot = new CacheTrieNode();
+        // 【一本账·淘汰世代】整池重置 = 全部前缀一次性消失
+        this->evictionEpoch++;
     }
 
     // 从 Trie 中移除一个叶子节点，断开父子关系并清理映射
@@ -5969,6 +5971,8 @@ namespace fastllm {
 
     // 递归删除 Trie 子树中所有节点，将其关联的页面迁移回 freePages
     void PagedCacheManager::EvictTrieSubtree(CacheTrieNode *node) {
+        // 【一本账·淘汰世代】子树里每个带页的节点都让一段前缀消失
+        if (node != nullptr && node->pageId >= 0) this->evictionEpoch++;
         // 先递归处理所有子节点
         for (auto &kv : node->children) {
             EvictTrieSubtree(kv.second);
@@ -5985,8 +5989,11 @@ namespace fastllm {
         delete node;
     }
 
-    int PagedCacheManager::GetUnusedPageIndex(bool pick) {
+    int PagedCacheManager::GetUnusedPageIndex(bool pick, bool onlyFree) {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+        // Background prefetch may use spare pages but must never evict the
+        // primary GPU cache. Admission and reservation are atomic here.
+        if (onlyFree && this->freePages.empty()) return -1;
 
         // 尝试将 triePages 中已不在 Trie 中的 stale 条目迁移到 freePages
         while (this->freePages.empty() && !this->triePages.empty()) {
@@ -6039,7 +6046,18 @@ namespace fastllm {
                     this->triePages[i] = this->triePages.back();
                     this->triePages.pop_back();
                     this->triePagesSet.erase(pageIndex);
+                    // 【回收前钩子，2026-10-05 用户令第 2 步】在内容被丢弃之前问一声。
+                    // 位置照抄 vLLM `OffloadingManager`（vllm/v1/kv_offload/base.py:234）
+                    // 与 SGLang `_evict_device_leaf`（unified_radix_cache.py:796-808）：
+                    // **回收点触发搬运**，不是另起一套异步扫描。
+                    // 身份取自已留下的 `pageHash`（SGLang node.rs:166 `pub key: K` 的同位物）。
+                    // 未注册回调 ⇒ 什么都不做 ⇒ 行为与既有实现逐字节相同。
+                    if (this->onRecyclePage) {
+                        this->onRecyclePage(pageIndex, it->second->pageHash);
+                    }
                     RemoveTrieLeaf(it->second, pageIndex, this->pageToTrieNode);
+                    // 【一本账·淘汰世代】淘汰了一个叶子 ⇒ 一段前缀从账本上消失
+                    this->evictionEpoch++;
                     break;
                 }
             }
@@ -6049,6 +6067,8 @@ namespace fastllm {
                 pageIndex = this->triePages.back();
                 this->triePages.pop_back();
                 this->triePagesSet.erase(pageIndex);
+                // 【一本账·淘汰世代】连根摘掉一棵子树（EvictTrieSubtree 内部还会再各自 +1）
+                this->evictionEpoch++;
                 auto it = this->pageToTrieNode.find(pageIndex);
                 if (it != this->pageToTrieNode.end()) {
                     CacheTrieNode *node = it->second;
@@ -6120,6 +6140,10 @@ namespace fastllm {
 
     void PagedCacheManager::Pick(std::vector<int> &pageIds) {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+        PickLocked(pageIds);
+    }
+
+    void PagedCacheManager::PickLocked(const std::vector<int> &pageIds) {
         bool needRebuildFree = false, needRebuildTrie = false;
         for (int pageIndex : pageIds) {
             this->pageRefCount[pageIndex]++;
@@ -6165,6 +6189,18 @@ namespace fastllm {
         return hash;
     }
 
+    uint64_t PagedCacheManager::HashTokenPrefixPage(uint64_t parentHash, const int *tokens,
+                                                   int len, const std::string &extraKey) {
+        // vLLM kv_cache_utils.py:685-715: block identity includes its parent
+        // prefix, tokens and extra/media keys. Reuse this manager's existing
+        // rolling token hash, seeded by the complete preceding prefix.
+        const uint64_t P = 1000000007ULL;
+        parentHash = parentHash * P + (uint64_t)len;
+        for (int i = 0; i < len; ++i) parentHash = parentHash * P + (uint64_t)tokens[i];
+        parentHash = parentHash * P + extraKey.size();
+        return HashPrefixExtra(parentHash, extraKey);
+    }
+
     void PagedCacheManager::Record(const std::vector<int> &tokens, const std::vector<int> &pages,
                                    const std::vector<std::string> *extraKeys) {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
@@ -6178,6 +6214,7 @@ namespace fastllm {
         if (extraKeys != nullptr) numPages = std::min(numPages, (int)extraKeys->size());
 
         CacheTrieNode *cur = this->trieRoot;
+        uint64_t prefixHash = 0;
         for (int i = 0; i < numPages; i++) {
             uint64_t h = HashTokenPage(tokens.data() + i * this->pageLen, this->pageLen);
             const std::string extra = extraKeys == nullptr ? std::string() : (*extraKeys)[i];
@@ -6233,17 +6270,39 @@ namespace fastllm {
 
             child->pageId = pid;
             child->timestamp = ts;
+            // 【页的身份，2026-10-05 用户令"直接用业界成熟方案"】留下这一页的页键。
+            // 照抄 SGLang `rust/sglang-radix-tree/src/node.rs:166` 的 `pub key: K`
+            // （身份挂在节点上，使回收/搬运时能反问"这一页是谁"）。
+            // 纯新增写入，不参与任何既有判断 ⇒ 零行为变更。
+            if (this->onRecordPage || this->onRecyclePage) {
+                prefixHash = HashTokenPrefixPage(prefixHash, tokens.data() + i * this->pageLen,
+                                                this->pageLen, extra);
+                child->pageHash = prefixHash;
+            } else {
+                child->pageHash = h;
+            }
             this->pageTimestamp[pid] = ts;
             this->pageToTrieNode[pid] = child;
+
+            // 【页写好就通知，2026-10-05 用户令"立刻马上修正"】此刻内容确定、页还没被人拿走。
+            // 未注册回调 ⇒ 什么都不做 ⇒ 行为与既有实现逐字节相同。
+            if (this->onRecordPage) {
+                this->onRecordPage(pid, prefixHash);
+            }
 
             cur = child;
         }
     }
 
     void PagedCacheManager::Query(const std::vector<int> &tokens, std::vector<int> &cachedPageIds,
-                                  const std::vector<std::string> *extraKeys) {
+                                  const std::vector<std::string> *extraKeys,
+                                  QueryResult *out, bool pick) {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
         cachedPageIds.clear();
+        // 【一本账·截断可观测 2026-10-05，用户批准】out 默认 nullptr ⇒ 零行为变更。
+        // 下面每个 break 都标出原因，让调用方能区分"本来就没有"与"被回收截断"。
+        if (out != nullptr) { out->matchedPages = 0; out->truncated = false;
+                              out->reason = ""; out->evictionEpoch = this->evictionEpoch; }
 
         int numPages = (int)tokens.size() / this->pageLen;
         if (extraKeys != nullptr) numPages = std::min(numPages, (int)extraKeys->size());
@@ -6256,22 +6315,32 @@ namespace fastllm {
 
             auto it = cur->children.find(h);
             if (it == cur->children.end()) {
+                if (out != nullptr) { out->truncated = false; out->reason = "not_in_trie"; }
                 break;
             }
 
             CacheTrieNode *child = it->second;
-            if (child->extraKey != extra) break;
+            if (child->extraKey != extra) {
+                if (out != nullptr) { out->truncated = false; out->reason = "extra_key_mismatch"; }
+                break;
+            }
             if (child->pageId == -1) {
+                if (out != nullptr) { out->truncated = true; out->reason = "page_released"; }
                 break;
             }
 
             // 验证时间戳：页面未被覆盖
             if (this->pageTimestamp[child->pageId] != child->timestamp) {
+                if (out != nullptr) { out->truncated = true; out->reason = "page_overwritten"; }
                 break;
             }
 
             cachedPageIds.push_back(child->pageId);
             cur = child;
         }
+        if (out != nullptr) out->matchedPages = (int)cachedPageIds.size();
+        // vLLM prepare_load / SGLang inc_lock_ref: lookup and protection must
+        // be atomic with eviction when a background promotion can allocate.
+        if (pick) PickLocked(cachedPageIds);
     }
 }

@@ -1,0 +1,71 @@
+{
+  "tag": "current4096-20260930",
+  "interval": 4096,
+  "rounds": [
+    {
+      "round": "round-1",
+      "library_sha256": "9fc4477a8fa1a0a60ba65e28dd4e94fbe4b6847c8b9c53fe83f863d50b3c8235",
+      "unique_objects": 1612,
+      "unique_bytes": 2965902520,
+      "decimal_MB": 2965.90252,
+      "profile_n": 12,
+      "total_median_ms": 551.45,
+      "total_p95_ms": 587.4,
+      "total_max_ms": 614.3,
+      "unique_bytes_over_profile_MBps": 449.1205851176595,
+      "records": {
+        "5": 14,
+        "1": 356,
+        "2": 12,
+        "3": 12
+      },
+      "audit": "[v4-audit] 1/1 个目录通过"
+    },
+    {
+      "round": "round-2",
+      "library_sha256": "9fc4477a8fa1a0a60ba65e28dd4e94fbe4b6847c8b9c53fe83f863d50b3c8235",
+      "unique_objects": 1612,
+      "unique_bytes": 2965902520,
+      "decimal_MB": 2965.90252,
+      "profile_n": 12,
+      "total_median_ms": 539.5,
+      "total_p95_ms": 608.1,
+      "total_max_ms": 747.2,
+      "unique_bytes_over_profile_MBps": 449.01179640899875,
+      "records": {
+        "5": 14,
+        "1": 356,
+        "2": 12,
+        "3": 12
+      },
+      "audit": "[v4-audit] 1/1 个目录通过"
+    },
+    {
+      "round": "round-3",
+      "library_sha256": "9fc4477a8fa1a0a60ba65e28dd4e94fbe4b6847c8b9c53fe83f863d50b3c8235",
+      "unique_objects": 1612,
+      "unique_bytes": 2965902520,
+      "decimal_MB": 2965.90252,
+      "profile_n": 12,
+      "total_median_ms": 538.85,
+      "total_p95_ms": 562.3,
+      "total_max_ms": 604.8,
+      "unique_bytes_over_profile_MBps": 458.2313665507918,
+      "records": {
+        "5": 14,
+        "1": 356,
+        "2": 12,
+        "3": 12
+      },
+      "audit": "[v4-audit] 1/1 个目录通过"
+    }
+  ],
+  "aggregate": {
+    "profile_n": 36,
+    "total_median_ms": 544.5,
+    "throughput_median_MBps": 449.1205851176595,
+    "all_write_skipped": 0,
+    "all_capture_skipped": 0,
+    "all_audits_passed": true
+  }
+}

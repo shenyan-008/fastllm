@@ -1,0 +1,76 @@
+[
+  {
+    "round": 1,
+    "enqueued": 4,
+    "committed": 4,
+    "lengths": [
+      4096,
+      8192,
+      12288,
+      14336
+    ],
+    "keys": [
+      "6a9cc4d7ee668cb9971a769a6cd3e95903efd1e1a1c13bdb8d0bb52f4843e86b",
+      "4b2b218671a2477bda13ee6c0b5a8777a9d141c2cb12c2a16e83be814dcdb962",
+      "fd40cc52c07ec7d3831230be7cf4ffa78cabf1768daa01272a3eb9ed5e32b1c3",
+      "218e6ec02517b10110237ae38222ff25e01192d174f9c9553790850077c982d7"
+    ],
+    "write_skipped": [],
+    "capture_skipped": [],
+    "already_present": 0,
+    "size_limit": 16384,
+    "usage": {
+      "prompt_tokens": 15927,
+      "total_tokens": 15929,
+      "completion_tokens": 2,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "missed_tokens": 15927
+      }
+    },
+    "response_seconds": 10.0730156110003,
+    "total_with_drain_seconds": 11.334226037000008,
+    "expected_tokenizer_tokens": 15927
+  },
+  {
+    "round": 1,
+    "enqueued": 8,
+    "committed": 8,
+    "lengths": [
+      4096,
+      8192,
+      12288,
+      16384,
+      20480,
+      24576,
+      28672,
+      30720
+    ],
+    "keys": [
+      "4f07e5d12544270a8427536533c919e74234efedf58f1c8967da24963842754e",
+      "da10896d250d1f439c7331888dd9d967ba398a29fe31cda1c9ef0a5d0909d4a7",
+      "96c3635537b273648d50866f379d54771a7672ab2d3cf632e6e29faa1aa22312",
+      "00f994590c5a43721d244077a8c9c3e5d49433268f48e63b3e04548929ba98a9",
+      "2862a9f147f233d946fe38e91c3323da38118d1f26655e834068b94a3a3fd957",
+      "3123b5eaaa53896c0de69a960ac2c0e5551e4de46a80f178bc2aafbe6891c90c",
+      "14a1b1d1cecf3b3b9a60eab0ae50c0abf56d2f415302f88b8ab55e2a07ae957d",
+      "634b05cff4a34b703661fa65883c84209a73be0a02e8d5c48a019048d28379b2"
+    ],
+    "write_skipped": [],
+    "capture_skipped": [],
+    "already_present": 0,
+    "size_limit": 32768,
+    "usage": {
+      "prompt_tokens": 32530,
+      "total_tokens": 32531,
+      "completion_tokens": 1,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "missed_tokens": 32530
+      }
+    },
+    "response_seconds": 20.535875341000065,
+    "total_with_drain_seconds": 22.05004005000046,
+    "expected_tokenizer_tokens": 32530
+  }
+]

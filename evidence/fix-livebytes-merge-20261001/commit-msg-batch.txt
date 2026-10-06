@@ -1,0 +1,22 @@
+SSD：写侧复算默认打开、B7 索引库损坏可重建、文档补录用户红线与规则
+
+- 写侧复算默认打开：新增 StrictWriteVerifyEnabled()（默认开，显式设
+  FASTLLM_PREFIX_CACHE_STRICT_VERIFY=0 才关），v4 提交路径与 v3 IndexPacked 写侧改用它；
+  v3 读路径的"整条记录严格校验"（StrictVerifyEnabled，13.4× 读放大）**保持默认关**，两者分离。
+- 翻默认暴露并修掉一个潜伏缺陷：复算把"只引用条目"（bytes 为空）也算 SHA256，空串摘要必然
+  对不上，导致合法的只引用提交被误判 v4_object_checksum（referenceOnlyObjectsAppearInListing
+  实测抓到）。修法：复算跳过 bytes 为空的条目。
+- B7：索引库（SQLite）**确认损坏**时不再"打不开"——只对 not a database/code=26/code=11/
+  malformed/file is encrypted 降级：把 catalog(+wal/shm) 改名为 *.corrupt-<ts> 留证（不删），
+  再照控制日志重建；EIO/ENOSPC 等保持 fail-closed（§17.1 B6）。实测 FASTLLM_TEST_ONLY_B7=1
+  → PASS，日志含 "catalog was corrupt (…code=26); renamed to *.corrupt-… and rebuilding"。
+- 同步三处旧断言（默认由"关"改"开"）：:293/:492 断言 >0；:554 显式 setenv("0")。
+- 文档：新增 evidence/decision-ledger-20261001.md（从持久化会话历史提取 66 条用户决定 +
+  4 条疑似遗漏）；交接单 §9.4 的 GPU 规则改为用户放宽后的版本，并新增 §11 补录
+  缓存完整性红线、"407ms 激进版不做"、汇报规则、常驻授权、子代理措辞；
+  经验记录追加红线 1 条 + 经验 2 条 + 错误 2 条（编译/测量互锁、相对日志路径）。
+- runner：evidence/tools/run_write_core_acceptance.py 增加每阶段前等 GPU5-9 显存回落。
+
+库指纹 d2d93a9db4bb74a8e47482f4b115112cf806a9034763a2984e7e95d1e02e6340：
+make_exit=0、0 错误、7 Built target；ctest -R disk_prefix = 5/6（唯一失败为基线既有
+packedReadReuse）；B7 实跑 PASS。真机（GPU）尚未重跑。

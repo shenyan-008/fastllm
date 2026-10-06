@@ -1,0 +1,14 @@
+{
+  "source": "current4096-summary.json",
+  "source_sha256": "6c1bd93c870d49d9c4306b4667d20449080349bce04b393da18aad3dd7039c50",
+  "historical_library": "9fc4477a8fa1a0a60ba65e28dd4e94fbe4b6847c8b9c53fe83f863d50b3c8235",
+  "current_library": "77a4b2987e756309320c3bfc9c06a8d22a4346a0e1a352318b73db097136edc9",
+  "original_analysis_MBps": [
+    449.1205851176595,
+    449.01179640899875,
+    458.2313665507918
+  ],
+  "gate_status": "UNVERIFIED",
+  "reason": "export-profile total_ms ends at asynchronous acceptance and does not cover all prep/actor durability completion time; current product changed",
+  "requirement": "current-library durable completion timestamps and true delta bytes; do not inherit historical gate result"
+}

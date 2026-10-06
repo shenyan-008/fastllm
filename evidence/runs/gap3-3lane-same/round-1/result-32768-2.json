@@ -1,0 +1,22 @@
+{
+  "enqueued": 0,
+  "committed": 0,
+  "lengths": [],
+  "keys": [],
+  "write_skipped": [],
+  "capture_skipped": [],
+  "already_present": 0,
+  "size_limit": 32768,
+  "usage": {
+    "prompt_tokens": 32530,
+    "total_tokens": 32532,
+    "completion_tokens": 2,
+    "prompt_tokens_details": {
+      "cached_tokens": 30720,
+      "missed_tokens": 1810
+    }
+  },
+  "response_seconds": 12.963078522999922,
+  "total_with_drain_seconds": 12.964794589999883,
+  "expected_tokenizer_tokens": 32530
+}

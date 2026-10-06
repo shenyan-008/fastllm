@@ -1,0 +1,6 @@
+# B1 T1 运行前，项目内 store 副本状态（2026-10-05 11:57:54）
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/store|inode=131341257|size=4096|mtime=2026-10-05 00:49:50.689640234 +0800
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/store/v4|inode=131341258|size=4096|mtime=2026-10-05 11:57:34.689472249 +0800
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/store/v4/catalog.sqlite3|inode=131341275|size=2363392|mtime=2026-10-05 11:57:10.090502126 +0800
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/store/v4/control.log|inode=131341262|size=17516224512|mtime=2026-10-05 11:23:50.375065531 +0800
+live_roots=93

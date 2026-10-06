@@ -201,6 +201,22 @@ else()
 endif()
 
 
+# ---- SSD 前缀缓存依赖（移植自源仓库；OpenSSL + SQLite3 都存在才启用）----
+find_package(OpenSSL QUIET)
+find_package(SQLite3 QUIET HINTS "$ENV{CONDA_PREFIX}")
+if (NOT SQLite3_FOUND)
+    find_path(SQLite3_INCLUDE_DIR sqlite3.h HINTS "$ENV{CONDA_PREFIX}/include")
+    find_library(SQLite3_LIBRARY sqlite3 HINTS "$ENV{CONDA_PREFIX}/lib")
+    find_package(SQLite3 QUIET)
+endif()
+if (OpenSSL_FOUND AND SQLite3_FOUND)
+    message(STATUS "SSD prefix cache: OpenSSL + SQLite3 found -> disk_prefix_cache enabled")
+    add_compile_definitions(FASTLLM_DISK_PREFIX_CACHE)
+    list(APPEND FASTLLM_LINKED_LIBS OpenSSL::Crypto SQLite::SQLite3)
+else()
+    message(STATUS "SSD prefix cache: OpenSSL or SQLite3 missing -> disk_prefix_cache disabled")
+endif()
+
 message(STATUS "CMAKE_CXX_FLAGS: ${CMAKE_CXX_FLAGS}")
 file(GLOB GRAPH_MODEL_FILES "src/models/graph/*.cpp")
 file(GLOB BLOCK_FILES "src/blocks/*.cpp")
@@ -219,6 +235,17 @@ set(FASTLLM_CXX_SOURCES src/fastllm.cpp src/device.cpp src/model.cpp src/context
         ${CPU_DEVICE_FILES}
         ${BLOCK_FILES}
         ${GRAPH_MODEL_FILES})
+
+if (OpenSSL_FOUND AND SQLite3_FOUND AND UNIX AND NOT APPLE)
+    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_cache.cpp)
+    # v3/v4 存储版本协商 + legacy v3 只读挂载（SSD_CACHE_REWRITE_PLAN.md §10.1.1/§12/§13.1）
+    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_storage_config.cpp)
+    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_legacy_v3_reader.cpp)
+    # v4 记录/对象表/manifest 节点编解码（SSD_CACHE_REWRITE_PLAN.md §10.1/§10.2）
+    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_format_v4.cpp)
+    # 写盘协调器：非阻塞准入、固定哈希池、按序消费、预算/生命周期（§6/§7）
+    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_write_coordinator.cpp)
+endif()
 
 include_directories(include)
 include_directories(include/utils)
@@ -913,6 +940,76 @@ if (UNIT_TEST)
             set_tests_properties(disk_moe_cache_cuda disk_moe_cache_cuda_prefill
                                  PROPERTIES LABELS cuda RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
         endif()
+    endif()
+    # ---- SSD 持久前缀缓存单测（移植自源仓库）----
+    if (OpenSSL_FOUND AND SQLite3_FOUND AND UNIX AND NOT APPLE)
+        add_executable(disk_prefix_cache_test test/basic/test_disk_prefix_cache.cpp
+            src/utils/disk_prefix_cache.cpp
+            src/utils/disk_prefix_format_v4.cpp
+            src/utils/disk_prefix_legacy_v3_reader.cpp
+            src/utils/disk_prefix_storage_config.cpp
+            third_party/json11/json11.cpp)
+        target_link_libraries(disk_prefix_cache_test PRIVATE OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
+        target_compile_definitions(disk_prefix_cache_test PRIVATE FASTLLM_DISK_PREFIX_CACHE_TESTING=1)
+        add_test(NAME disk_prefix_cache COMMAND disk_prefix_cache_test)
+        set_tests_properties(disk_prefix_cache PROPERTIES TIMEOUT 90)
+
+        # v3/v4 存储版本协商层（capability/config、legacy v3 只读、预检顺序）。
+        # 纯 CPU，不依赖 CUDA/模型/服务，是 P2/P3 接线前的硬门测试。
+        add_executable(disk_prefix_storage_test test/basic/test_disk_prefix_storage.cpp
+            src/utils/disk_prefix_storage_config.cpp
+            src/utils/disk_prefix_legacy_v3_reader.cpp
+            third_party/json11/json11.cpp)
+        target_include_directories(disk_prefix_storage_test PRIVATE include)
+        target_link_libraries(disk_prefix_storage_test PRIVATE OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
+        add_test(NAME disk_prefix_storage COMMAND disk_prefix_storage_test)
+        set_tests_properties(disk_prefix_storage PROPERTIES TIMEOUT 60)
+
+        # 写盘协调器接口与失败合同（P1 先冻结接口；纯头文件，无实现依赖）。
+        add_executable(disk_prefix_coordinator_contract_test
+            test/basic/test_disk_prefix_coordinator_contract.cpp
+            src/utils/disk_prefix_write_coordinator.cpp)
+        target_include_directories(disk_prefix_coordinator_contract_test PRIVATE include)
+        target_link_libraries(disk_prefix_coordinator_contract_test PRIVATE OpenSSL::Crypto Threads::Threads)
+        add_test(NAME disk_prefix_coordinator_contract COMMAND disk_prefix_coordinator_contract_test)
+        set_tests_properties(disk_prefix_coordinator_contract PROPERTIES TIMEOUT 60)
+
+        # v4 存储核心：真实写盘、断电恢复、索引重建、空间回收（纯 CPU）。
+        add_executable(disk_prefix_store_test test/basic/test_disk_prefix_store_v4.cpp
+            src/utils/disk_prefix_write_coordinator.cpp
+            src/utils/disk_prefix_cache.cpp
+            src/utils/disk_prefix_format_v4.cpp
+            src/utils/disk_prefix_legacy_v3_reader.cpp
+            src/utils/disk_prefix_storage_config.cpp
+            third_party/json11/json11.cpp)
+        target_include_directories(disk_prefix_store_test PRIVATE include)
+        target_link_libraries(disk_prefix_store_test PRIVATE OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
+        target_compile_definitions(disk_prefix_store_test PRIVATE FASTLLM_DISK_PREFIX_CACHE_TESTING=1)
+        add_test(NAME disk_prefix_store COMMAND disk_prefix_store_test)
+        set_tests_properties(disk_prefix_store PROPERTIES TIMEOUT 120)
+
+        # §17.1（P1 收口，2026-09-30）HostLimit/预算贴近下限：不卡死、拒绝必须可见、
+        # 已受理的最终能完成、计数/内存峰值有界（纯 CPU，无 CUDA/模型/服务）。
+        add_executable(disk_prefix_hostlimit_test test/basic/test_disk_prefix_hostlimit.cpp
+            src/utils/disk_prefix_write_coordinator.cpp
+            src/utils/disk_prefix_cache.cpp
+            src/utils/disk_prefix_format_v4.cpp
+            src/utils/disk_prefix_legacy_v3_reader.cpp
+            src/utils/disk_prefix_storage_config.cpp
+            third_party/json11/json11.cpp)
+        target_include_directories(disk_prefix_hostlimit_test PRIVATE include)
+        target_link_libraries(disk_prefix_hostlimit_test PRIVATE OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
+        target_compile_definitions(disk_prefix_hostlimit_test PRIVATE FASTLLM_DISK_PREFIX_CACHE_TESTING=1)
+        add_test(NAME disk_prefix_hostlimit COMMAND disk_prefix_hostlimit_test)
+        set_tests_properties(disk_prefix_hostlimit PROPERTIES TIMEOUT 180)
+
+        # v4 编解码黄金字节/边界/溢出/重叠测试（纯 CPU，无 CUDA/模型/服务）。
+        add_executable(disk_prefix_format_test test/basic/test_disk_prefix_format_v4.cpp
+            src/utils/disk_prefix_format_v4.cpp)
+        target_include_directories(disk_prefix_format_test PRIVATE include)
+        target_link_libraries(disk_prefix_format_test PRIVATE OpenSSL::Crypto Threads::Threads)
+        add_test(NAME disk_prefix_format COMMAND disk_prefix_format_test)
+        set_tests_properties(disk_prefix_format PROPERTIES TIMEOUT 60)
     endif()
     find_package(Threads REQUIRED)
     add_executable(ncclSubmitRendezvousRegression test/ops/ncclSubmitRendezvousRegression.cpp)

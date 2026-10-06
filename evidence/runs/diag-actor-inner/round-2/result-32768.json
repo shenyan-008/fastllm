@@ -1,0 +1,52 @@
+{
+  "enqueued": 12,
+  "committed": 12,
+  "lengths": [
+    2048,
+    4096,
+    6144,
+    8192,
+    10240,
+    12288,
+    14336,
+    16384,
+    20480,
+    24576,
+    28672,
+    30720
+  ],
+  "keys": [
+    "108221d976fca27ebf4d4c75924232ff26f7900117bb28840fb2aca06901a720",
+    "32d17378cf2cfcaa95650d0f1424392d7bf5504d603706681144526ae4aa0711",
+    "30746357c281c62239c3858d2fffc0efdd92590275e50abc7b633932d7176c39",
+    "47c46a6ac3983cc11f3f1ad9add2875041df736f8408652ad13f2df21966e41a",
+    "038eb01c5d25543c1b23e8b4617b04859bc4850d7a6c82c0eaaefde6e4849b7d",
+    "a6dfb62453fe14b021f43307eef63b9296447fdabc90f1c0165a08eab8737a64",
+    "7816664e71507310d301cb57d2f47109ba31aeb396e1d2da44bc2dd9f98fa157",
+    "347349de57e35c68bb258ef8e3a5f461bd3fe333a6fdfba97d25c9089eb30966",
+    "4b63a275829e2d1b7dd0f3ce6f3fbbbe3e95cd57e861dac30800123b24ce6eb4",
+    "73e8050f95a1d69cd0ee6f76e22a6aaa2999ff2c24dcbe29b4708469b384997e",
+    "74d9cd6e0ca822cb5ad62452738a3f70b22a450e630a0595480f2f99b3ec6e47",
+    "663803735f79917f4cebb6da4c0cb95854d394d02f6f858f8c51a2d1bb821fe3"
+  ],
+  "write_skipped": [
+    "tokens=18432 reason=host_budget queued_jobs=3 queue_limit=16 checkpoint_jobs=4 checkpoint_limit=8 state_bytes=121352192 queued_state_bytes=485408768 host_limit=2147483648.",
+    "tokens=22528 reason=host_budget queued_jobs=3 queue_limit=16 checkpoint_jobs=4 checkpoint_limit=8 state_bytes=121352192 queued_state_bytes=485408768 host_limit=2147483648.",
+    "tokens=26624 reason=host_budget queued_jobs=3 queue_limit=16 checkpoint_jobs=4 checkpoint_limit=8 state_bytes=121352192 queued_state_bytes=485408768 host_limit=2147483648."
+  ],
+  "capture_skipped": [],
+  "already_present": 0,
+  "size_limit": 32768,
+  "usage": {
+    "prompt_tokens": 32530,
+    "total_tokens": 32532,
+    "completion_tokens": 2,
+    "prompt_tokens_details": {
+      "cached_tokens": 0,
+      "missed_tokens": 32530
+    }
+  },
+  "response_seconds": 20.855924163000964,
+  "total_with_drain_seconds": 31.192802760999257,
+  "expected_tokenizer_tokens": 32530
+}

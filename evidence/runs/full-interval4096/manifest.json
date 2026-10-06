@@ -1,0 +1,31 @@
+{
+  "gpu_group": "0",
+  "hash_mode": "library-default",
+  "cpu_sampled": false,
+  "library": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+  "sha256": "23e1703646796a2a1887dba3a094518ba53e4d0e68b8d7a2c28513b90c986a62",
+  "storage_version": 4,
+  "git_head": "0441b65488593cac08b628b4e4d4191acbaf72cc",
+  "sizes": [
+    16384,
+    32768
+  ],
+  "rounds": 1,
+  "env_overrides": {
+    "CUDA_VISIBLE_DEVICES": "0,1,2,3,4",
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "FT_TOOLCALL_FORWARD_UNKNOWN_TOOLS": "1",
+    "FT_TOOLCALL_COMPAT_MODE": "1",
+    "FASTLLM_ACTIVATE_NUMA": "ON",
+    "FASTLLM_NUMA_THREADS": "27",
+    "FASTLLM_DFLASH_DRAFT_DEVICE": "4",
+    "FASTLLM_CUDA_DFLASH_TP_BACKBONE": "force",
+    "FASTLLM_MULTIMODAL_PREFIX_CACHE": "1",
+    "FASTLLM_CUDA_SERVING_WARMUP": "1",
+    "FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL": "4096",
+    "FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS": "8",
+    "FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB": "2048",
+    "CUDA_CACHE_PATH": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/cuda-cache"
+  },
+  "source_sha256": "3374356b160d51116578159403702246083b07d175541564dcab554ae763a890"
+}

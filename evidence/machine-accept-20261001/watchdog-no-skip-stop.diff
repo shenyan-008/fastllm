@@ -1,0 +1,17 @@
+--- evidence/tools/stop_on_trigger.sh	2026-10-03 14:05:41.668203498 +0800
++++ build-rewrite/tmp-scratch/stop_on_trigger.nowd.sh	2026-10-03 14:40:23.235126086 +0800
+@@ -223,11 +223,14 @@
+   # ② 注定失败：任何 write_skipped ⇒ 判据①零丢点（ONE-RUN-CONTRACT §1）不可能达标
+   server_logs=$(find "$RUN_DIR" -name server.log 2>/dev/null)
+   for f in $server_logs; do
++    if [ "${WATCHDOG_NO_SKIP_STOP:-0}" != "1" ]; then
++
+     if [ -f "$f" ] && grep -q "write_skipped" "$f" 2>/dev/null; then
+       proof=$(grep -m1 "write_skipped" "$f" | cut -c1-200)
+       stop_tree "已注定失败：出现 write_skipped（判据①零丢点（ONE-RUN-CONTRACT §1）不可能达标）" "$proof"
+       exit 0
+     fi
++    fi
+   done
+ 
+   # ① 拿到关键数据：驱动日志出现 compare 结果

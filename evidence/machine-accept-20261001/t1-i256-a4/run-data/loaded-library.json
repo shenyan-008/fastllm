@@ -1,0 +1,124 @@
+{
+  "pid": 61376,
+  "checked_at": "2026-10-04T10:34:15.419+08:00",
+  "expected_library": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+  "expected_realpath": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+  "expected_inode": 130813809,
+  "expected_sha256": "fe2105529d9c57cf476d89bab6b644f6e95a9c35aeb9029ea256927ffda39d94",
+  "matched": true,
+  "maps_error": null,
+  "mapped_entries": [
+    {
+      "line": "724813200000-7248133e7000 r--p 00000000 103:01 130813809                 /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+      "device": "103:01",
+      "inode": 130813809,
+      "path": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+      "path_realpath": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+      "sha256": "fe2105529d9c57cf476d89bab6b644f6e95a9c35aeb9029ea256927ffda39d94"
+    },
+    {
+      "line": "7248133e7000-7248148fb000 r-xp 001e7000 103:01 130813809                 /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+      "device": "103:01",
+      "inode": 130813809,
+      "path": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+      "path_realpath": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+      "sha256": "fe2105529d9c57cf476d89bab6b644f6e95a9c35aeb9029ea256927ffda39d94"
+    },
+    {
+      "line": "7248148fb000-724819932000 r--p 016fb000 103:01 130813809                 /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+      "device": "103:01",
+      "inode": 130813809,
+      "path": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+      "path_realpath": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+      "sha256": "fe2105529d9c57cf476d89bab6b644f6e95a9c35aeb9029ea256927ffda39d94"
+    },
+    {
+      "line": "724819932000-724819952000 r--p 06732000 103:01 130813809                 /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+      "device": "103:01",
+      "inode": 130813809,
+      "path": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+      "path_realpath": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+      "sha256": "fe2105529d9c57cf476d89bab6b644f6e95a9c35aeb9029ea256927ffda39d94"
+    },
+    {
+      "line": "724819952000-72481995e000 rw-p 06752000 103:01 130813809                 /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+      "device": "103:01",
+      "inode": 130813809,
+      "path": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+      "path_realpath": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+      "sha256": "fe2105529d9c57cf476d89bab6b644f6e95a9c35aeb9029ea256927ffda39d94"
+    }
+  ],
+  "maps_lines": [
+    "724813200000-7248133e7000 r--p 00000000 103:01 130813809                 /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+    "7248133e7000-7248148fb000 r-xp 001e7000 103:01 130813809                 /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+    "7248148fb000-724819932000 r--p 016fb000 103:01 130813809                 /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+    "724819932000-724819952000 r--p 06732000 103:01 130813809                 /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+    "724819952000-72481995e000 rw-p 06752000 103:01 130813809                 /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so"
+  ],
+  "maps_sha256": "839bc8545d4f99cd2a65adc71957516d318e50772501561cee654e805844f23e",
+  "python_side": {
+    "sys_path": [
+      "/mnt/nvme/LLM/0925/测试",
+      "/home/sy/miniconda3/envs/fastllm5/lib/python310.zip",
+      "/home/sy/miniconda3/envs/fastllm5/lib/python3.10",
+      "/home/sy/miniconda3/envs/fastllm5/lib/python3.10/lib-dynload",
+      "/home/sy/miniconda3/envs/fastllm5/lib/python3.10/site-packages"
+    ],
+    "module_files": {
+      "fastllm_pytools": "import-failed: ModuleNotFoundError(\"No module named 'fastllm_pytools'\")",
+      "fastllm_pytools.llm": "import-failed: ModuleNotFoundError(\"No module named 'fastllm_pytools'\")",
+      "fastllm_pytools.server": "import-failed: ModuleNotFoundError(\"No module named 'fastllm_pytools'\")",
+      "fastllm_pytools.persistent_prefix": "import-failed: ModuleNotFoundError(\"No module named 'fastllm_pytools'\")"
+    }
+  },
+  "child_env_subset": {
+    "LD_LIBRARY_PATH": "/usr/local/cuda-13.4/lib64:",
+    "PATH": "/home/sy/.local/bin:/home/sy/.local/bin:/home/sy/miniconda3/bin:/home/sy/miniconda3/condabin:/usr/local/cuda-13.4/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin",
+    "PYTHONPATH": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools:/home/sy/miniconda3/envs/fastllm5/lib/python3.10/site-packages"
+  },
+  "server_cmd": [
+    "/home/sy/miniconda3/envs/fastllm5/bin/ftllm",
+    "server",
+    "/mnt/nvme/Qwen/Qwen3.8-27B-FP8",
+    "--tp",
+    "0,1,2,3",
+    "--gpu_mem_ratio",
+    "0.96",
+    "--kv_cache_dtype",
+    "fp8_e4m3",
+    "--prefix_cache",
+    "true",
+    "--prefix_cache_dir",
+    "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/one-session-t1-i256-a4/t1-i256-a4/cache",
+    "--prefix_cache_disk_gb",
+    "16.0",
+    "--prefix_cache_restore_policy",
+    "always",
+    "--prefix_cache_checkpoint_interval",
+    "256",
+    "--prefix_cache_checkpoint_jobs",
+    "8",
+    "--speculative_algorithm",
+    "dflash",
+    "--speculative_draft_model_path",
+    "/mnt/nvme/z-lab/Qwen3.8-27B-DFlash2",
+    "--image_embedding_cache",
+    "2g",
+    "--max_batch",
+    "8",
+    "--model_name",
+    "Qwen3.8-27B-FP8",
+    "--low_gpu_mem",
+    "--host",
+    "0.0.0.0",
+    "--port",
+    "8081",
+    "--chunked_prefill_size",
+    "256",
+    "--prefix_cache_host_limit_mb",
+    "600",
+    "--prefix_cache_storage_version",
+    "4"
+  ]
+}

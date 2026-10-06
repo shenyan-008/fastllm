@@ -1,0 +1,18 @@
+[2026-10-05 10:29:16] === ① 两份 util.py 一致性 ===
+  相同 ✅
+[2026-10-05 10:29:16] === ② 残留旧文案检查（都应为 0） ===
+  「夹在 [2048, 8192] MiB」= 0
+  「FASTLLM_PREFIX_CACHE_WRITE_MIN_CONTEXT_TOKENS」= 0
+  「建议值 10900」= 0
+  「一键回退」在 .inc 剩余 = 3（应为 1，即 :1672 那处正确用法）
+
+[2026-10-05 10:29:16] === ③ 编译（cmake + make -j36） ===
+  起构建前 make 进程数=0
+  cmake rc=0
+  make rc=0
+  error: 计数 = 0
+  [100%] Built target fastllm_tools
+
+[2026-10-05 10:30:41] === ④ 库指纹（必须 == 冻结值 c82282b1…） ===
+  实际: c82282b1a9397b99d01f28174fadf3a870daf2e97de4c31dc27640197130349f  tools/ftllm/libfastllm_tools.so
+  冻结: c82282b1a9397b99d01f28174fadf3a870daf2e97de4c31dc27640197130349f

@@ -1,0 +1,11 @@
+SSD 模型层：默认主机预算 512→2048、407ms 安全版（spec 打包与 linear 段并行）
+
+- HostLimit() 默认 512 MiB → **2048 MiB**（可用 FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB 覆盖）。
+  实测依据（目标负载 interval=2048、C=1）：512 MiB 会丢 5 个检查点，且丢的正是**最新 5 个**
+  （缓存前缀停在 20480 而非 30720）；2048 MiB 同一负载丢 0。
+- 407 ms 安全版：spec 打包是纯 CPU（只读不可变快照 + 本地缓冲），此前排在 linear 段之后串行；
+  现改为独立线程并行，语义不变（存储/池的提交与取回顺序未动）。新增 export-profile 计数
+  spec_hidden_ms（被 linear 段遮住的墙钟）。真机实测 97 样本：spec_hidden 中位 51.6 ms、
+  写路径墙钟 ≈547→487.5 ms（约 −11%），linear 段未被拖慢（+1.6 ms），零丢点。
+- 用户已裁定 **407 ms 激进版不做**（安全版已拿到约 61% 的可重叠空间；激进版要动热路径
+  顺序不变量，端到端收益约 0.5%），分析存档于 evidence/fix-livebytes-merge-20261001/。

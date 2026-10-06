@@ -1,0 +1,39 @@
+# ab-gate4-b1 关键证据抽提（机械过滤，未加工）  2026-10-04 11:38:13
+
+## 1) pin 预算：默认口径下零超时（对照上一跑 pin=29MiB 各 1 次）
+  H2/hit/server.log            pin超时=0  ssd_pin_window_budget=0
+  H/hit/server.log             pin超时=0  ssd_pin_window_budget=0
+  H/warm/server.log            pin超时=0  ssd_pin_window_budget=0
+  M/server.log                 pin超时=0  ssd_pin_window_budget=0
+  pin 环境行：[AB] GPU pin limit env = <unset>（正式口径：默认）
+
+## 2) trace 生效证明 + adopt 段零进入（主#4）
+  各 stage 出现次数（全部 server.log 汇总）：
+         41 stage=split_done
+         41 stage=slot_ready
+         41 stage=record_done
+         41 stage=range_ready
+         41 stage=plan_done
+         41 stage=plan_begin
+         41 stage=lock_wait
+         41 stage=lock_held
+         41 stage=keepalive_done
+         41 stage=keepalive_begin
+         41 stage=enter
+         41 stage=enqueue_begin
+         41 stage=budget_ok
+         41 stage=admission_ok
+         41 stage=
+  adopt_begin/adopt_done/adopt_failed 计数：0 / 0 / 0
+  parent-adopt fallback 行数：0
+
+## 3) H/hit 真命中恢复行（adopt 段前提 cacheLen>0 确已满足）
+    [Prefix SSD] lookup: result=hit memory_tokens=0 candidates=2 prefix_mismatch=0 incompatible=0 deferred=0 failed=0 stateless=0.
+    [Qwen3.5 DFlash2] prefix cache restored: tokens=4096, draft_kv_tokens=2047.
+    [Prefix SSD] restored: tokens=4096 total_cached_tokens=4096 source_dtype=fp8_e4m3 target_dtype=fp8_e4m3.
+    [PrefixCache] restore: cached=4096 need_recompute=6 all=4102 pos_ids=0.
+    [Prefix SSD] lookup: result=hit memory_tokens=0 candidates=3 prefix_mismatch=0 incompatible=0 deferred=0 failed=0 stateless=0.
+    [Qwen3.5 DFlash2] prefix cache restored: tokens=6144, draft_kv_tokens=2047.
+    [Prefix SSD] restored: tokens=6144 total_cached_tokens=6144 source_dtype=fp8_e4m3 target_dtype=fp8_e4m3.
+    [PrefixCache] restore: cached=6144 need_recompute=241 all=6385 pos_ids=0.
+    [Prefix SSD] lookup: result=hit memory_tokens=0 candidates=7 prefix_mismatch=0 incompatible=0 deferred=0 failed=0 stateless=0.

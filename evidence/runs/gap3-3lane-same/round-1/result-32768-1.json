@@ -1,0 +1,26 @@
+{
+  "enqueued": 1,
+  "committed": 1,
+  "lengths": [
+    30720
+  ],
+  "keys": [
+    "782f995ebdab1c3179612271fe03fd1b7c647e4acc0c4279b9313ef9c1f27088"
+  ],
+  "write_skipped": [],
+  "capture_skipped": [],
+  "already_present": 0,
+  "size_limit": 32768,
+  "usage": {
+    "prompt_tokens": 32530,
+    "total_tokens": 32532,
+    "completion_tokens": 2,
+    "prompt_tokens_details": {
+      "cached_tokens": 30720,
+      "missed_tokens": 1810
+    }
+  },
+  "response_seconds": 1.752365329999975,
+  "total_with_drain_seconds": 6.793645638000044,
+  "expected_tokenizer_tokens": 32530
+}

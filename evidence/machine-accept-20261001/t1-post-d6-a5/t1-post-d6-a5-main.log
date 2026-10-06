@@ -1,0 +1,28 @@
+[transformers] PyTorch was not found. Models won't be available and only tokenizers, configuration and file/data utilities can be used.
+[08:29:17] 服务就绪 pid=6821
+[08:29:19] 实时命中监控已启动（hit-monitor.jsonl / hit-monitor-summary.json）
+[08:29:19] lane A 随机流量 6 条
+[08:29:31] A01 目标=8967 实际=9034 命中=0 6.0s enq=4 commit=4 skip=0
+[08:29:42] A02 目标=9493 实际=9767 命中=0 6.0s enq=8 commit=8 skip=0
+[08:29:57] A03 目标=16354 实际=16379 命中=0 9.7s enq=15 commit=15 skip=0
+[08:30:05] A04 目标=4348 实际=4624 命中=0 2.8s enq=17 commit=17 skip=0
+[08:30:15] A05 目标=6130 实际=6385 命中=0 3.9s enq=20 commit=20 skip=0
+[08:30:26] A06 目标=8651 实际=8669 命中=0 5.1s enq=24 commit=24 skip=0
+[08:30:26] lane C 混合并发 3 条
+[08:30:54] C01 目标=7457 实际=7715 命中=0 23.1s
+[08:30:54] C02 目标=18946 实际=18959 命中=0 23.1s
+[08:30:54] C03 目标=6856 实际=7107 命中=0 23.1s
+[08:30:54] lane B 随机分段累积 → 约 40000 token（段数由累积量决定，上限 200 轮）
+[08:31:04] B01 累积=7381 实际=7627 命中=0 4.5s skip=0
+[08:31:20] B02 累积=16353 实际=16375 命中=6144 9.9s skip=0
+[08:31:36] B03 累积=20354 实际=20423 命中=14336 10.5s skip=0
+[08:32:04] B04 累积=31417 实际=31769 命中=18432 16.9s skip=0
+[08:32:36] B05 累积=40000 实际=40179 命中=30720 20.1s skip=0
+[08:32:38] 停服 exit=-15，开始独立审计
+[08:33:28] 审计 returncode=0
+[08:35:11] 服务就绪 pid=9222
+[08:35:34] 重启重放 B-final: prompt=40179 cached=38912 21.3s
+[08:35:40] 重启重放 A-1: prompt=9034 cached=8192 5.5s
+[08:35:42] 跳过/脏状态口径: 严格(strict, 默认)：write_skipped/capture_skipped/degraded 全 0
+[08:35:42] 判据: {"附加:prompt≤上限-256": true, "合同①零丢点": true, "合同①附:expected==durable": true, "合同②可持续(μ≤λ/1.2且p99≤10s)": true, "合同③重启命中≥99%": false, "合同④输出一致(H/M)": null, "合同⑤按链恢复字节一致": null, "合同⑥独立审计(四字段)": true, "合同⑦自检SELFCHECK": true, "合同⑧资源清零": true, "附:实时命中监控": true, "附加:发布后引用不可读=0": true, "附:drain 未超时(次数=0)": true, "附:lane B 达标≥目标 token": true, "附:配额淘汰=0": true, "not_covered_by_driver": ["合同④输出一致(H/M)", "合同⑤按链恢复字节一致"]}
+[08:35:42] COMPLETE /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/one-session-t1-post-d6-a5/t1-post-d6-a5 all_pass=False

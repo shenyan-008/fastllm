@@ -1,0 +1,37 @@
+{
+  "name": "audit",
+  "description": "独立审计：对每个阶段的缓存目录逐对象核对",
+  "status": "dry-run",
+  "started_at": "2026-10-01T16:37:52",
+  "library_sha256": "72019c03794b44e92b6eda0f6259c4acf4024fda63cda0a2f1f856efaa6ff59b",
+  "source_sha256": "891635d406599852ecd2447134b8ec24342ab1f7fbd652a4e68f433dbb7577c7",
+  "command": [
+    "/home/sy/miniconda3/envs/fastllm5/bin/python",
+    "/mnt/nvme/LLM/0925/测试/ssd_audit_cache_v4.py",
+    "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/fix-livebytes-merge-20261001/runner-dryrun2/collect/runner-serial-2048/round-1/cache",
+    "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/fix-livebytes-merge-20261001/runner-dryrun2/collect/runner-serial-2048/round-2/cache",
+    "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/fix-livebytes-merge-20261001/runner-dryrun2/collect/runner-serial-2048/round-3/cache",
+    "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/fix-livebytes-merge-20261001/runner-dryrun2/collect/runner-serial-4096/round-1/cache",
+    "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/fix-livebytes-merge-20261001/runner-dryrun2/collect/runner-serial-4096/round-2/cache",
+    "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/fix-livebytes-merge-20261001/runner-dryrun2/collect/runner-serial-4096/round-3/cache",
+    "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/fix-livebytes-merge-20261001/runner-dryrun2/collect/runner-kill9/round-1/cache",
+    "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/fix-livebytes-merge-20261001/runner-dryrun2/collect/runner-kill9/round-2/cache",
+    "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/fix-livebytes-merge-20261001/runner-dryrun2/collect/runner-kill9/round-3/cache",
+    "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/fix-livebytes-merge-20261001/runner-dryrun2/collect/runner-erase/round-1/cache",
+    "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/fix-livebytes-merge-20261001/runner-dryrun2/collect/runner-erase/round-2/cache",
+    "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/fix-livebytes-merge-20261001/runner-dryrun2/collect/runner-erase/round-3/cache"
+  ],
+  "env_overrides": {
+    "SSD_RUN": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/fix-livebytes-merge-20261001/runner-dryrun2/collect",
+    "SSD_LIB": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/tools/ftllm/libfastllm_tools.so",
+    "SSD_GPU_GROUP": "1",
+    "SSD_PORT": "8081",
+    "SSD_HASH_MODE": "pool4",
+    "SSD_CPU_SAMPLE": "0",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "TMPDIR": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/fix-livebytes-merge-20261001/runner-dryrun2/tmp"
+  },
+  "log": "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/fix-livebytes-merge-20261001/runner-dryrun2/logs/audit.log",
+  "finished_at": "2026-10-01T16:37:52",
+  "exit_code": null
+}

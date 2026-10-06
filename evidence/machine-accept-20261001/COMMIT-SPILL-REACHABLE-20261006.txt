@@ -1,0 +1,11 @@
+修复页溢出备份与恢复接入
+
+正常预热完成后安装页记录钩子，备份期间持有源页引用，完成后释放。
+按完整前缀、媒体身份、层、K/V、设备和模型池区分备份并正确记账。
+worker 随模型停止，替代无引用保护的全快照副本与脱离实际消费的恢复。
+主机命中先回填分页 trie，再由原调度器 Query/Pick 接管正确 TP 数据。
+
+实现参考 vLLM prepare_store/prepare_load，SGLang deferred demote
+与 LMCache 下层命中回填上层，复用既有页池分配器和滚动页哈希。
+构建 SM75、make -j36 fastllm_tools 完成，error: 数为 0。
+T0 页保护/上下文/媒体身份探针通过；T1 与性能尚未验证。

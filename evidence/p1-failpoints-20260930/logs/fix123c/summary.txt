@@ -1,0 +1,121 @@
+== 编译夹具 p1-store-failpoint-fixture ==
+   build rc=0  45f9f2ccb475b266
+   被验证的产品目标文件（build-rewrite/disk_prefix_store_test.dir，可能与工作区源码不同步，因为别的子代理在改）：
+     931267058002ca867640d53fd28fbe6706b11367f61afee7770adf988bbf1865  /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/CMakeFiles/disk_prefix_store_test.dir/src/utils/disk_prefix_cache.cpp.o
+     e21b69cf6d1f9e8f9e639437842b56582a13f9397d2fb2f55b4ca6248defa57f  /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/CMakeFiles/disk_prefix_store_test.dir/src/utils/disk_prefix_format_v4.cpp.o
+RUN_ID=fix123c
+夹具: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/p1-store-failpoint-fixture
+注入器: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/async-commit-20260930/libinject-io.so
+临时夹具目录: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/scratch/fix123c
+日志目录: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs/fix123c
+
+===== 场景 C0 对照组：同流程但**不注入**（基线）=====
+  [judge] PASS  对照组：目标检查点提交成功
+  [judge] PASS  对照组：重开 e1 逐字节一致
+  [judge] PASS  对照组：重开 e2 逐字节一致
+  [judge] PASS  对照组：重开 target 逐字节一致（无半截）
+  [judge] PASS  对照组：显式重建成功
+  [judge] PASS  对照组：重建后 target 仍逐字节一致
+  [judge] PASS  对照组：重建后还能继续提交并读回
+  日志: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs/fix123c/c0-control.log（可 grep 'inject' 确认本场景无注入行）
+
+===== 场景 C1 对照组：Compact（不注入）=====
+  [judge] PASS  对照组：Compact 成功
+  [judge] PASS  对照组：Compact 后 e1 仍逐字节一致
+  [judge] PASS  对照组：Compact 后 e2 仍逐字节一致
+  [judge] PASS  对照组：重开后 e1/e2 仍逐字节一致
+  日志: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs/fix123c/c1-control-compact.log
+
+===== 场景 W1 write()=ENOSPC（数据批次写失败）=====
+  [judge] PASS  W1 注入确实命中（[inject] FAIL write, seen=1）
+  [judge] PASS  W1 提交失败且可点名（v4_control_write）
+  [judge] PASS  W1 目标检查点未发布
+  [judge] PASS  W1 live 检查点数=2（未混入失败项）
+  [judge] PASS  W1 已提交 e1 不受连坐（逐字节一致）
+  [judge] PASS  W1 已提交 e2 不受连坐（逐字节一致）
+  [judge] PASS  W1 显式重建成功
+  [judge] PASS  W1 重建后目标仍不发布（不复活）
+  [judge] PASS  W1 重建后 e1/e2 仍可读
+  日志: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs/fix123c/w1-write.log
+
+===== 场景 W2 对照：write()=ENOSPC 后**先继续提交**再重建 =====
+  [judge] PASS  W2 注入命中
+  [judge] PASS  W2 后续提交成功
+  [judge] PASS  W2 其后重建成功（无序号污染）
+  [judge] PASS  W2 重建后 e1/e2 仍可读
+  日志: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs/fix123c/w2-write-then-commit.log
+
+===== 场景 S1 fdatasync()=ENOSPC（数据批次同步失败，紧跟显式重建）=====
+  [judge] PASS  S1 注入确实命中（[inject] FAIL fdatasync, seen=1）
+  [judge] PASS  S1 提交失败且可点名（v4_control_sync）
+  [judge] PASS  S1 重开后目标未发布（无半截清单）
+  [judge] PASS  S1 已提交 e1 不受连坐
+  [judge] PASS  S1 已提交 e2 不受连坐
+  [judge] PASS  S1 live 检查点数=2（未混入失败项）
+  [judge] PASS  S1 紧跟显式重建成功
+  [judge] PASS  S1 重建后目标仍不发布（不复活）
+  日志: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs/fix123c/s1-fdatasync.log
+
+===== 场景 S2 缺陷探针：fdatasync 失败后**先继续提交**再重建 =====
+  [judge] PASS  S2 注入命中
+  [judge] PASS  S2 目标提交失败
+  [judge] PASS  S2 其后提交仍报成功
+  [judge] PASS  S2 【缺陷判据】其后重建必须成功=失败即缺陷
+  [judge] PASS  S2 已提交 e1 仍可读（旧索引未坏）
+  日志: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs/fix123c/s2-fdatasync-then-commit.log ；控制日志记录序列: # magic=b'FLKV4R01'|rec[0] off=0 type=OBJECT_BATCH(1) seq=1 payload=4376 physical=8192|rec[1] off=8192 type=PREPARE(2) seq=2 payload=220 physical=4096|rec[2] off=12288 type=COMMIT(3) seq=3 payload=152 physical=4096|rec[3] off=16384 type=METADATA(5) seq=4 payload=232 physical=4096|rec[4] off=20480 type=OBJECT_BATCH(1) seq=5 payload=1304 physical=4096|rec[5] off=24576 type=PREPARE(2) seq=6 payload=220 physical=4096|rec[6] off=28672 type=COMMIT(3) seq=7 payload=152 physical=4096|rec[7] off=32768 type=METADATA(5) seq=8 payload=232 physical=4096|rec[8] off=36864 type=OBJECT_BATCH(1) seq=9 payload=3352 physical=4096|rec[9] off=40960 type=PREPARE(2) seq=10 payload=220 physical=4096|
+
+===== 场景 S3 变体：ENOSPC 打在 COMMIT 记录的 fdatasync（skip=2）=====
+  [judge] PASS  S3 注入确实命中（seen=3）
+  [judge] PASS  S3 提交报失败（可见）
+  [judge] PASS  S3 开库即读：目标未发布（无半截）
+  [judge] PASS  S3 已提交 e1/e2 不受连坐
+  [judge] PASS  S3 修复①后：报失败的提交不得因重建而复活
+  [judge] PASS  S3 重建后已提交 e1/e2 仍逐字节完整
+  注：修复①（2026-09-30）后，fdatasync 失败会把记录截回写前长度，因此该提交不再占用序号、
+      也不会在显式重建后复活——这是新的正确语义（旧判据曾期望「重建后能读回」）。日志: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs/fix123c/s3-commit-sync.log
+
+===== 场景 D1 fsync(目录)=ENOSPC：首次 Open 创建 FORMAT 后同步目录 =====
+  [judge] PASS  D1 注入确实命中（[inject] FAIL fsync, seen=1）
+  [judge] PASS  D1 首次 Open 必须失败（可见，fail-closed）
+  [judge] PASS  D1 不注入重开成功（无半残目录）
+  [judge] PASS  D1 之后可正常提交/读回
+  日志: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs/fix123c/d1-open-dir-fsync.log
+
+===== 场景 D2 fsync(目录)=ENOSPC：首次创建 control.log 时同步父目录 =====
+  [judge] PASS  D2 注入确实命中（seen=1）
+  [judge] PASS  D2 提交失败且点名（v4_control_dir_sync）
+  [judge] PASS  D2 目标检查点未发布（live=0）
+  [judge] PASS  D2 重开后目标未发布
+  [judge] PASS  D2 紧跟显式重建成功、目标仍不发布
+  [judge] PASS  D2 重建后目标仍不发布（不复活）
+  日志: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs/fix123c/d2-firstlog-dir-fsync.log
+
+===== 场景 D3 缺陷探针：首次建日志目录同步失败后**先继续提交**再重建 =====
+  [judge] PASS  D3 注入命中
+  [judge] PASS  D3 目标提交失败
+  [judge] PASS  D3 其后提交报成功
+  [judge] PASS  D3 【缺陷判据】其后重建必须成功=失败即缺陷
+  日志: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs/fix123c/d3-firstlog-then-commit.log ；控制日志记录序列: # magic=b'FLKV4R01'|rec[0] off=0 type=OBJECT_BATCH(1) seq=1 payload=3352 physical=4096|rec[1] off=4096 type=PREPARE(2) seq=2 payload=220 physical=4096|rec[2] off=8192 type=COMMIT(3) seq=3 payload=152 physical=4096|rec[3] off=12288 type=METADATA(5) seq=4 payload=232 physical=4096|
+
+===== 场景 D4 fsync(目录)=ENOSPC：Compact 建新日志(.tmp)时同步父目录（skip=0）=====
+  [judge] PASS  D4 注入确实命中（seen=1）
+  [judge] PASS  D4 Compact 报失败且点名（v4_control_dir_sync）
+  [judge] PASS  D4 Compact 失败后同进程 e1/e2 仍可读
+  [judge] PASS  D4 重开后 e1/e2 仍可读（旧日志完好）
+  [judge] PASS  D4 其后重建成功
+  日志: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs/fix123c/d4-compact-tmpdir.log
+
+===== 场景 D5 缺陷探针：Compact rename 之后目录 fsync 失败（skip=1）=====
+  [judge] PASS  D5 注入确实命中（seen=2，rename 后的目录同步）
+  [judge] PASS  D5 Compact 报失败（可见）
+  [judge] PASS  D5 失败原因仍点名目录同步
+  [judge] PASS  D5 【缺陷判据】Compact 失败后旧检查点仍可读=不可读即连坐缺陷
+  [judge] PASS  D5 【缺陷判据】重开（无重建）后旧检查点仍可读
+  [judge] PASS  D5 显式重建可修复（恢复入口仍在）
+  日志: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs/fix123c/d5-compact-postrename.log ；同进程读失败原因: 
+
+=========================================================================
+汇总：检查项 68 条，未通过（缺陷/异常） 0 条
+日志目录: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/logs/fix123c
+临时夹具目录: /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/p1-failpoints-20260930/scratch/fix123c
+总判定: 全部通过

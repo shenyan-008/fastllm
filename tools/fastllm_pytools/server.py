@@ -114,6 +114,27 @@ class FastLLMUvicornServer(uvicorn.Server):
         super().__init__(config)
         self.startup_progress = startup_progress
 
+    async def shutdown(self, sockets=None):
+        # SSD 持久前缀缓存：关停前等待后台提交完成（最多 30 秒）
+        await super().shutdown(sockets)
+        completion = globals().get("fastllm_completion")
+        model = getattr(completion, "model", None)
+        # §13 第 2 条：关闭准入必须在排空之前（第 1 条已由 super().shutdown() 完成）。
+        if model is not None and hasattr(model, "close_persistent_prefix_admission"):
+            model.close_persistent_prefix_admission()
+        if model is not None and hasattr(model, "wait_persistent_prefix_cache"):
+            finished = await asyncio.to_thread(model.wait_persistent_prefix_cache, 30.0)
+            if not finished:
+                # S1-3 修复（2026-10-02，对标审计 P0-C）：关停排空超时**不得静默成功**。
+                # 旧代码只打 warning，且进程照常以 0 退出 ⇒ 编排层看不出"缓存里还有已受理未落盘的数据"。
+                # 现在：打 ERROR 日志 + 注册退出码 3（atexit 里 os._exit，避免与 uvicorn 的退出流程打架），
+                # 让容器/编排层能识别"这次关停不完整"。
+                logging.error("SSD prefix cache drain timed out; only committed checkpoints survive restart "
+                              "(process will exit with code 3)")
+                import atexit
+                import os as _os
+                atexit.register(lambda: _os._exit(3))
+
     async def startup(self, sockets = None):
         global request_executor
         loop = asyncio.get_running_loop()
@@ -341,7 +362,19 @@ def _fastllm_server(args, startup_progress):
         api_thread_pool_workers = default_workers
     api_thread_pool_workers = max(1, min(256, api_thread_pool_workers))
     set_ulimit()
-    config = uvicorn.Config(app, host = args.host, port = args.port)
+    # RCA 2（2026-10-03，真机 merge-verify-a1 实证）：uvicorn 默认 `timeout_graceful_shutdown=None`
+    # ⇒ `await super().shutdown()` 会**无限期**等在途请求连接；而"客户端是否断开"是**逐 token**
+    # 检查的（fastllm_completion.py 的 is_disconnected），一旦生成长时间不出 token，
+    # 关服就会一直挂住并继续占显存。实测：SIGTERM 14:49:00 → Finished 14:52:37 = **217s**。
+    # 业界做法就是给 uvicorn 设一个**有界的优雅关服超时**：到点取消在途任务，继续 lifespan
+    # shutdown 并退出（客户端会收到中断，但进程必然释放显存）。
+    # 可用环境变量覆盖（秒），便于现场调配；默认 20s。
+    try:
+        graceful_shutdown_timeout = int(os.getenv("FASTLLM_SHUTDOWN_GRACEFUL_TIMEOUT_S", "20"))
+    except ValueError:
+        graceful_shutdown_timeout = 20
+    config = uvicorn.Config(app, host = args.host, port = args.port,
+                            timeout_graceful_shutdown=max(1, graceful_shutdown_timeout))
     startup_progress.progress("server_starting", 1, 1)
     FastLLMUvicornServer(config, startup_progress = startup_progress).run()
 

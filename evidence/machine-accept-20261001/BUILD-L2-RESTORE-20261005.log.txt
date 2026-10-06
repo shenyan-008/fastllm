@@ -1,0 +1,20 @@
+[  0%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/qwen3_5.cpp.o
+In file included from /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/src/models/qwen3_5.cpp:9134:
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/src/models/qwen3_5_persistent.inc:299:12: warning: ‘fastllm::Qwen35PersistentCache::Job’ has a field ‘std::shared_ptr<fastllm::{anonymous}::Qwen35LinearPrefixSnapshot> fastllm::Qwen35PersistentCache::Job::snapshot’ whose type has internal linkage [-Wsubobject-linkage]
+  299 |     struct Job {
+      |            ^~~
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/src/models/qwen3_5.cpp: In member function ‘virtual bool fastllm::Qwen3_5Model::RestorePagedPrefixCacheExtra(fastllm::ResponseContext*, int) const’:
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/src/models/qwen3_5.cpp:10760:64: error: invalid conversion from ‘const void*’ to ‘void*’ [-fpermissive]
+10760 |                             (const uint8_t *)copy.host.cpuData + (uint64_t)p * pageBytes,
+      |                             ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~
+      |                                                                |
+      |                                                                const void*
+In file included from /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/include/models/qwen3_cuda_common.h:13,
+                 from /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/src/models/qwen3_5.cpp:50:
+/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/include/devices/cuda/fastllm-cuda.cuh:382:55: note:   initializing argument 2 of ‘void FastllmCudaCopyFromHostToDevice(void*, void*, size_t)’
+  382 | void FastllmCudaCopyFromHostToDevice(void *dst, void *src, size_t size);
+      |                                                 ~~~~~~^~~
+make[3]: *** [CMakeFiles/fastllm_tools.dir/build.make:720: CMakeFiles/fastllm_tools.dir/src/models/qwen3_5.cpp.o] Error 1
+make[2]: *** [CMakeFiles/Makefile2:2995: CMakeFiles/fastllm_tools.dir/all] Error 2
+make[1]: *** [CMakeFiles/Makefile2:3002: CMakeFiles/fastllm_tools.dir/rule] Error 2
+make: *** [Makefile:1486: fastllm_tools] Error 2

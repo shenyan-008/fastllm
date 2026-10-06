@@ -1,0 +1,7 @@
+SSD 清理：修正 PrepJob 状态位注释（posted 不是不可取消边界，committing 才是）
+
+- 子代理复核指出：posted 现在只写不读，且旧注释写着'posted 此后不可取消'，会误导后续审计。
+- 改为按状态位语义逐条说明：posted=已交接；committing=actor 已开始写盘（真正的不可取消边界，
+  由 actor 在写第一条记录前、同一把 pipelineMutex 下认领）；cancelled=协作式取消；
+  bytesReleased=额度归还守卫（取消/ReapPending/背压三处共用）。
+- 纯注释改动，字段与行为未变；重新编译：make_exit=0、0 错误，库指纹与改动前一致。

@@ -713,6 +713,13 @@ namespace fastllm {
         std::unordered_map<uint64_t, CacheTrieNode*> children;
         CacheTrieNode *parent = nullptr;
         uint64_t edgeHash = 0;
+        // 【页的身份，2026-10-05 用户令"直接用业界成熟方案"】这一页的**页键**，与
+        // 包含当前页及此前所有页的身份，不能只用 children 的单页 edgeHash。
+        // 照抄 SGLang `rust/sglang-radix-tree/src/node.rs:166` 的 `pub key: K` 与
+        // `:177` 的 `pub hash_value: Option<Vec<String>>`：**身份挂在节点上**，
+        // 使"页被回收/搬走/搬回"时能反问出这一页是谁。
+        // 纯新增字段 + 纯新增写入，不参与任何既有判断 ⇒ 零行为变更。
+        uint64_t pageHash = 0;
     };
 
     // 一个带PageCache功能的Data，可以管理多个PageCache
@@ -748,22 +755,62 @@ namespace fastllm {
             // 每个页面的引用计数
             std::vector<int> pageRefCount;
 
+            // 【回收前钩子，2026-10-05 用户令"一步一步脚踏实地 + 允许参考业界成熟方案"】
+            // 位置与职责照抄 vLLM 的 `OffloadingManager`（vllm/v1/kv_offload/base.py:234）：
+            // 页池不认识模型、也不认识"内存层"，所以**只负责在回收一页之前问一声**；
+            // 由模型层（qwen3_5）注册进来的回调去决定要不要把内容搬走、搬到哪。
+            // 用户要求第 2 步 = "显存腾位置时搬进内存（不许扔）"，这里就是那个"腾位置"的出口。
+            // **未注册时什么都不做** ⇒ 行为与既有实现逐字节相同（零行为变更）。
+            // 参数：(页号, 该页身份 pageHash)。页内容由注册方自行从 cudaData 取。
+            std::function<void(int, uint64_t)> onRecyclePage;
+
+            // 【页写好就通知，2026-10-05 用户令"立刻马上修正"】
+            // 为什么必须在这个时刻、而不是回收时刻：<br>
+            //   回收那一刻页可能已经"回到空闲池"，随时会被别人重写 ⇒ 那时再读显存
+            //   拿到的内容不可靠。页**刚写进 trie** 时内容才确定、且还没可能被人拿走。
+            //   SGLang 的物理前提同此：节点上的 `host_value` 是在写入该节点时备份的。
+            // 全程只读、不改任何既有判断；未注册 ⇒ 零行为变更。
+            std::function<void(int, uint64_t)> onRecordPage;
+
             // Trie树缓存管理
             CacheTrieNode *trieRoot = nullptr;
             std::unordered_map<int, CacheTrieNode*> pageToTrieNode;
 
             void SetMaxPages(int maxPages);
-            int GetUnusedPageIndex(bool pick);
+            int GetUnusedPageIndex(bool pick, bool onlyFree = false);
             void EvictTrieSubtree(CacheTrieNode *node);
             void ReleasePageIndex(int pageIndex);
             void ReleasePageIndices(const std::vector<int> &pageIndices);
             void Pick(std::vector<int> &pageIds);
+            // Same protection as Pick; caller already holds pageIndexLocker
+            // (onRecordPage runs inside Record's critical section).
+            void PickLocked(const std::vector<int> &pageIds);
 
             static uint64_t HashTokenPage(const int *tokens, int len);
+            static uint64_t HashTokenPrefixPage(uint64_t parentHash, const int *tokens,
+                                                int len, const std::string &extraKey = "");
             void Record(const std::vector<int> &tokens, const std::vector<int> &pages,
                         const std::vector<std::string> *extraKeys = nullptr);
+            // 【一本账·截断可观测 2026-10-05，用户批准】Query 的可选出参。
+            //   默认 nullptr ⇒ **零行为变更**。
+            //   为什么需要它：Query 遇到"哈希不命中 / extraKey 不符 / page 已释放 /
+            //   页被覆盖"时都是**静默 break**（见 fastllm.cpp 里的 Query 实现），
+            //   调用方只拿到"命中了几页"，**无法区分"本来就只有这么多"还是"被回收截断"**
+            //   ⇒ 命中变短时日志里一个字都没有（这正是"两本账各管一层"留下的盲区）。
+            struct QueryResult {
+                int matchedPages = 0;
+                bool truncated = false;        // 是否提前停（还有页没走到就断了）
+                const char *reason = "";       // 断链原因（静态字符串，便于日志直接用）
+                uint64_t evictionEpoch = 0;    // 本次查询时页账本的"淘汰世代"
+            };
             void Query(const std::vector<int> &tokens, std::vector<int> &cachedPageIds,
-                       const std::vector<std::string> *extraKeys = nullptr);
+                       const std::vector<std::string> *extraKeys = nullptr,
+                       QueryResult *out = nullptr, bool pick = false);
+            // 页账本的"淘汰世代"：任何时候有页因为"给别的请求腾地方"而离开 Trie 就 +1
+            // （叶子淘汰、子树淘汰、整池重置）。只在 pageIndexLocker 内自增，单向前进。
+            // 用途：让模型侧能说清"这份快照写完之后，页账本被淘汰过几次"（**只观测、不作废**
+            // —— 精确性已由 maxCachedLen 夹取保证）。
+            uint64_t evictionEpoch = 0;
     };
 
     struct PartitionLinkNode {
