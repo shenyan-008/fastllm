@@ -1,0 +1,44 @@
+{
+  "role": "restart",
+  "requests": [
+    {
+      "name": "restart-first",
+      "start_epoch": 1791289258.518937,
+      "end_epoch": 1791289258.908967,
+      "seconds": 0.3900303840637207,
+      "token_ids": [
+        100669,
+        1710
+      ],
+      "statistics": {
+        "cached_input_tokens": 4736,
+        "missed_input_tokens": 106,
+        "output_tokens": 2
+      },
+      "text": "收到。",
+      "first_token_epoch": 1791289258.8269079,
+      "ttft_seconds": 0.3079707622528076
+    },
+    {
+      "name": "restart-hot",
+      "start_epoch": 1791289258.9094706,
+      "end_epoch": 1791289259.1507761,
+      "seconds": 0.24130654335021973,
+      "token_ids": [
+        100669,
+        1710
+      ],
+      "statistics": {
+        "cached_input_tokens": 4736,
+        "missed_input_tokens": 106,
+        "output_tokens": 2
+      },
+      "text": "收到。",
+      "first_token_epoch": 1791289259.0749116,
+      "ttft_seconds": 0.16544103622436523
+    }
+  ],
+  "pool_tokens": 8192,
+  "drain_ok": true,
+  "success": true
+}
