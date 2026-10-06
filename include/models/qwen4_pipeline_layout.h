@@ -12,6 +12,18 @@
 
 namespace fastllm::qwen4_pipeline {
 
+// A dense CUDA verifier must use the same attention capacity boundary as
+// one-token decoding. Apply this before either PP stage consumes the rows.
+inline int VerificationDraftCount(int drafts, int previous, int dense_width,
+                                  int indexer_budget, bool cuda_graph) {
+    if (!cuda_graph || drafts <= 0) return drafts;
+    const int remaining = std::min(dense_width, indexer_budget) - previous;
+    if (previous < indexer_budget && remaining > 0 && remaining <= drafts) {
+        return remaining - 1;
+    }
+    return drafts;
+}
+
 struct Range {
     int begin = 0;
     int end = 0;
