@@ -48,6 +48,20 @@ int main() {
     manager.ReleasePageIndex(source); // Worker complete_store.
     Require(manager.pageRefCount[source] == 0 && manager.triePagesSet.count(source),
             "completed backup did not return its source to eviction eligibility");
+    manager.Query(prefix, found, nullptr, nullptr, true);
+    Require(found == std::vector<int>{source} && manager.pageRefCount[source] == 1,
+            "lookup did not atomically acquire its read protection");
+    const auto epoch = manager.evictionEpoch;
+    std::vector<int> spare;
+    for (;;) {
+        int id = manager.GetUnusedPageIndex(true, true);
+        if (id < 0) break;
+        spare.push_back(id);
+    }
+    Require(manager.evictionEpoch == epoch && manager.pageRefCount[source] == 1,
+            "background allocation displaced the primary prefix cache");
+    manager.ReleasePageIndices(spare);
+    manager.ReleasePageIndices(found);
 
     const int page[]{17, 18, 19, 20};
     const int left[]{1, 1, 1, 1}, right[]{2, 2, 2, 2};

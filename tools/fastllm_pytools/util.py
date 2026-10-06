@@ -548,6 +548,11 @@ def apply_prefix_cache_env(args):
     prefix_cache = getattr(args, "prefix_cache", "")
     if (prefix_cache != ""):
         os.environ["FASTLLM_PREFIX_CACHE"] = str(prefix_cache)
+    # A configured SSD backend supplements the normal prefix cache with its
+    # bounded host tier. Keep explicit 0 overrides; native unset still means off.
+    cache_dir = getattr(args, "prefix_cache_dir", None) or os.environ.get("FASTLLM_PREFIX_CACHE_DIR")
+    if cache_dir and str(prefix_cache).lower() not in ("false", "0", "off"):
+        os.environ.setdefault("FASTLLM_PREFIX_CACHE_L2_HOST_KV", "1")
 
     env_args = [
         ("prefix_cache_snapshot_interval_pages", "FASTLLM_PREFIX_CACHE_SNAPSHOT_INTERVAL_PAGES"),

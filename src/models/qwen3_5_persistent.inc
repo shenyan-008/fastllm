@@ -271,6 +271,7 @@ class Qwen35PersistentCache {
         // lifetime. Capture is also called by Restored without a following Wait.
         std::vector<int> ids;
         std::vector<std::pair<int,int>> ranges;
+        std::vector<uint8_t> hostBytes; // CPU-only prefetch, never a GPU lease.
         void *ready = nullptr;
         // S4-C（2026-10-04）：本 lease 中**已经被 Pick 保护过**的前缀页数（keepalive 引用）。
         // 方案 C：Capture 对整段导出范围 Pick 一次（自己持一份引用，补上"请求提前结束、
@@ -304,6 +305,7 @@ class Qwen35PersistentCache {
         std::vector<std::shared_ptr<Pages>> pages;
         std::shared_ptr<Qwen35LinearPrefixSnapshot> snapshot;
         std::string prefix, key;
+        Json prefetchContext;
         int length = 0;
         // S4：本笔导出的窗口页数（一次 Pick 的页数上界）。0 = 未窗口化（整段一次）。
         int windowPages = 0;
@@ -346,6 +348,16 @@ class Qwen35PersistentCache {
     int writeWorkerCount = 1;
     size_t queuedJobs = 0;          // 原 queue.size()：全局排队作业数（mutex 保护）
     int activeWorkers = 0;          // 原 working：正在 Export 的 worker 数（mutex 保护）
+    // SGLang cache_controller.py:1260-1274 / prefetch queues: reads have
+    // their own worker; the request path never calls the storage backend.
+    std::mutex prefetchMutex;
+    std::mutex prefetchHintMutex;
+    std::condition_variable prefetchChanged;
+    std::thread prefetchWorker;
+    std::deque<Json> prefetchQueue;
+    std::set<std::string> prefetchPending;
+    bool prefetchStopping = false, prefetchReady = false;
+    std::atomic<uint64_t> prefetchQueued{0}, prefetchCompleted{0}, prefetchMisses{0};
     size_t nextLane = 0;            // 无 state 的作业（图片）用的轮转 lane（mutex 保护）
     bool stopping = false;
     size_t queuedStateBytes = 0;
@@ -1245,7 +1257,74 @@ class Qwen35PersistentCache {
 
     void Work(size_t lane);
     void Export(Job &job, void *buffer, size_t lane);
-    bool Import(ResponseContext *ctx, const DiskPrefixCache::Checkpoint &candidate);
+    bool Import(ResponseContext *ctx, const DiskPrefixCache::Checkpoint &candidate,
+                bool hostOnly = false, DiskPrefixCache::ReadSession *preloaded = nullptr,
+                const Json *loadedState = nullptr);
+    void PrefetchWork();
+    static std::string EncodeKey(const std::string &key) {
+        static const char *hex = "0123456789abcdef";
+        std::string out; out.reserve(key.size()*2);
+        for (unsigned char c : key) { out.push_back(hex[c >> 4]); out.push_back(hex[c & 15]); }
+        return out;
+    }
+    static std::string DecodeKey(const std::string &key) {
+        Check(key.size()%2 == 0,"ssd_prefetch_key_encoding");
+        auto nibble = [](char c) { return c >= '0' && c <= '9' ? c-'0' :
+            c >= 'a' && c <= 'f' ? c-'a'+10 : -1; };
+        std::string out; out.reserve(key.size()/2);
+        for (size_t i = 0; i < key.size(); i += 2) {
+            const int a = nibble(key[i]), b = nibble(key[i+1]);
+            Check(a >= 0 && b >= 0,"ssd_prefetch_key_encoding");
+            out.push_back(char(a*16+b));
+        }
+        return out;
+    }
+    static Json SavePrefetchContext(const ResponseContext *ctx, int length = -1) {
+        if (length < 0) length = ctx->allTokens.size();
+        Json::array keys, baseKeys, spans;
+        for (int p = 0; p < length / fastllm::GetPageLen() && p < (int)ctx->prefixCachePageKeys.size(); ++p)
+            keys.emplace_back(EncodeKey(ctx->prefixCachePageKeys[p]));
+        for (int p = 0; p < length / fastllm::GetPageLen() && p < (int)ctx->prefixCacheBasePageKeys.size(); ++p)
+            baseKeys.emplace_back(EncodeKey(ctx->prefixCacheBasePageKeys[p]));
+        for (auto &span : ctx->multimodalPrefixSpans) {
+            if (span.begin >= length) continue;
+            Json::array digest;
+            for (auto byte : span.digest) digest.emplace_back((int)byte);
+            spans.emplace_back(Json::object{{"begin",span.begin},{"end",std::min(span.end,length)},{"digest",digest}});
+        }
+        std::vector<int> positions;
+        const int positionLength = ctx->prefixCachePositionIds.size() / 3;
+        if (positionLength > 0) for (int axis = 0; axis < 3; ++axis)
+            positions.insert(positions.end(), ctx->prefixCachePositionIds.begin() + axis * positionLength,
+                ctx->prefixCachePositionIds.begin() + axis * positionLength + std::min(length,positionLength));
+        std::vector<int> tokens(ctx->allTokens.begin(),ctx->allTokens.begin()+length);
+        return Json::object{{"tokens",IntArray(tokens)},
+            {"keys",keys},{"base_keys",baseKeys},{"positions",IntArray(positions)},
+            {"spans",spans},{"media",!ctx->multimodalInput.empty()},
+            {"provenance",ctx->prefixCacheProvenance},{"output_logits",ctx->generationConfig.output_logits}};
+    }
+    static void LoadPrefetchContext(const Json &value, ResponseContext &ctx) {
+        ctx.allTokens = Ints(value["tokens"]);
+        ctx.currentTokens = ctx.allTokens;
+        ctx.inputTokens = ctx.allTokens.size();
+        for (auto &key : value["keys"].array_items()) ctx.prefixCachePageKeys.push_back(DecodeKey(key.string_value()));
+        for (auto &key : value["base_keys"].array_items()) ctx.prefixCacheBasePageKeys.push_back(DecodeKey(key.string_value()));
+        ctx.prefixCachePositionIds = Ints(value["positions"]);
+        ctx.prefixCacheProvenance = value["provenance"].string_value();
+        ctx.generationConfig.output_logits = value["output_logits"].bool_value();
+        for (auto &row : value["spans"].array_items()) {
+            MultimodalPrefixSpan span;
+            span.begin = row["begin"].int_value(); span.end = row["end"].int_value();
+            auto digest = Ints(row["digest"]);
+            Check(digest.size() == span.digest.size(),"ssd_prefetch_media_identity");
+            for (size_t i = 0; i < digest.size(); ++i) {
+                Check(digest[i] >= 0 && digest[i] <= 255,"ssd_prefetch_media_identity");
+                span.digest[i] = digest[i];
+            }
+            ctx.multimodalPrefixSpans.push_back(span);
+        }
+        if (value["media"].bool_value()) ctx.multimodalInput["cache_identity"] = {};
+    }
 public:
     const std::string &EncoderIdentity() const { return encoderIdentity; }
     void Initialize() {
@@ -1254,6 +1333,15 @@ public:
         // 页池不认识内存层，模型层把自己的搬运函数注册进去（照 vLLM OffloadingManager 摆位）。
         // 开关关 ⇒ 不注册 ⇒ 零行为变更。
         model->InstallPagedSpillHooks();    }
+    void StartPrefetch() {
+        if (policy != "never" || !Qwen35L2HostKVEnabled() || !Qwen35LinearPrefixCacheEnabled() ||
+            !Ensure() || prefetchWorker.joinable()) return;
+        prefetchWorker = std::thread(&Qwen35PersistentCache::PrefetchWork, this);
+    }
+    void PrefetchReady() {
+        { std::lock_guard<std::mutex> lock(prefetchMutex); prefetchReady = true; }
+        prefetchChanged.notify_all();
+    }
     void ObservePrefill(int tokens, double ms) {
         if (tokens <= 0 || ms <= 0 || !std::isfinite(ms)) return;
         std::lock_guard<std::mutex> lock(mutex);
@@ -1341,6 +1429,9 @@ public:
         std::lock_guard<std::mutex> lock(mutex); exports.erase(ctx);
     }
     void Stop() {
+        { std::lock_guard<std::mutex> lock(prefetchMutex); prefetchStopping = true; }
+        prefetchChanged.notify_all();
+        if (prefetchWorker.joinable()) prefetchWorker.join();
         { std::lock_guard<std::mutex> lock(mutex); exports.clear(); stopping = true; }
         changed.notify_all();
         // R1：停止要覆盖**全部** worker（每个 lane 一条线程）。每条线程只在自己 lane 的
@@ -1430,7 +1521,10 @@ public:
         }
         return Json(Json::object{{"written_bytes",(double)writes.load()},{"read_bytes",(double)reads.load()},
             {"committed",(double)committed.load()},{"restored_tokens",(double)restored.load()},
-            {"skipped",(double)skipped.load()},{"storage",capacity}}).dump();
+            {"skipped",(double)skipped.load()},{"storage",capacity},
+            {"prefetch_queued",(double)prefetchQueued.load()},
+            {"prefetch_completed",(double)prefetchCompleted.load()},
+            {"prefetch_misses",(double)prefetchMisses.load()}}).dump();
     }
     void Capture(ResponseContext *ctx, const std::shared_ptr<Qwen35LinearPrefixSnapshot> &snapshot);
     void Prepare(ResponseContext *ctx);
@@ -1690,7 +1784,10 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
     Job job; job.state = state; job.length = length;
     job.prefix = Prefix(ctx,length);
     job.key = DiskPrefixCache::Digest(job.prefix + state->provenance);
-    if (checkpoint) { job.snapshot = snapshot; job.stateBytes = SnapshotBytes(*snapshot); }
+    if (checkpoint) {
+        job.snapshot = snapshot; job.stateBytes = SnapshotBytes(*snapshot);
+        job.prefetchContext = SavePrefetchContext(ctx,length);
+    }
     std::map<int,size_t> need;
     const int previousDevice = FastllmCudaGetDevice();
     struct RestoreDevice { int previous; ~RestoreDevice() { FastllmCudaSetDevice(previous); } } restore{previousDevice};
@@ -2113,7 +2210,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
     try {
         for (auto &rank : ranks) {
             FastllmCudaSetDevice(rank.first);
-            void *copyStream = FastllmCudaStreamCreate();
+            void *copyStream = FastllmCudaStreamCreateLowestPriority();
             lane.d2CopyStreams[rank.first] = copyStream;
             std::vector<void *> events;
             for (auto &lease : rank.second) events.push_back(lease->ready);
@@ -2338,6 +2435,29 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
             {"speculative_chunks",speculativeChunks}},true);
         exCommit += exMs(commitStart, exNow());
         if (published) ++committed;
+        if (published && job.prefetchContext.is_object()) {
+            // Reuse the existing metadata API; KV format and checkpoint keys
+            // stay unchanged. A dangling hint is a safe background miss.
+            std::lock_guard<std::mutex> hintGuard(prefetchHintMutex);
+            static const std::string hintPrefix = "restart-prefix-v1:";
+            Json hint = Json::object{{"key",job.key},{"length",job.length},{"identity",identity},
+                {"context",job.prefetchContext},{"wall_ns",std::to_string(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count())}};
+            auto hints = store->GetMetadata(hintPrefix + identity).array_items();
+            const auto &newTokens = job.prefetchContext["tokens"].array_items();
+            const auto &newKeys = job.prefetchContext["keys"].array_items();
+            hints.erase(std::remove_if(hints.begin(), hints.end(), [&](const Json &old) {
+                const auto &oldTokens = old["context"]["tokens"].array_items();
+                const auto &oldKeys = old["context"]["keys"].array_items();
+                return oldTokens.size() <= newTokens.size() && oldKeys.size() <= newKeys.size() &&
+                    std::equal(oldTokens.begin(),oldTokens.end(),newTokens.begin()) &&
+                    std::equal(oldKeys.begin(),oldKeys.end(),newKeys.begin());
+            }), hints.end());
+            hints.insert(hints.begin(), std::move(hint));
+            if (hints.size() > 8) hints.resize(8);
+            while (hints.size() > 1 && Json(hints).dump().size() > (8 << 20)) hints.pop_back();
+            store->PutMetadata(hintPrefix + identity, hints);
+        }
         // §⑥ 备菜流水线口径：这里的 true 只代表"已受理"（状态 Json + 暂存分块已移交
         // 后台唯一备菜线程），落盘结果在下一次 reap / 读侧收尾 / 关闭时上报。
         // 因此 published 现在恒为 true；"内容已在库里"的去重命中改由备菜线程识别为
@@ -2693,7 +2813,31 @@ std::string Qwen35PersistentCache::D2CopyIntoSlot(
 
 void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
     if (!ctx || ctx->cacheLen || !ctx->CanUsePagedPrefixCache() || !Qwen35LinearPrefixCacheEnabled() ||
-        ctx->intParams["ssd_lookup_done"] || policy == "never") return;
+        ctx->intParams["ssd_lookup_done"]) return;
+    if (policy == "never") {
+        ctx->intParams["ssd_lookup_done"] = 1;
+        // Check the primary cache first. A ready local prefix never triggers
+        // a disk lookup, and this path only queues a value-owned CPU context.
+        int cachedPages = INT_MAX;
+        for (int layer = 0; layer < model->block_cnt; ++layer)
+            for (bool key : {true, false}) for (auto ref : model->GetPagedKVCacheManagers(layer,key)) {
+                std::vector<int> pages;
+                ref.second->Query(ctx->currentTokens,pages,ctx->PrefixCachePageKeys());
+                cachedPages = std::min(cachedPages,(int)pages.size());
+            }
+        if (cachedPages != INT_MAX && model->QueryPagedPrefixCacheExtra(ctx,
+                cachedPages * fastllm::GetPageLen()) > 0) return;
+        if (!prefetchWorker.joinable()) return;
+        const Json copy = SavePrefetchContext(ctx);
+        const std::string key = DiskPrefixCache::Digest(copy["tokens"].dump() + copy["keys"].dump());
+        std::unique_lock<std::mutex> lock(prefetchMutex,std::try_to_lock);
+        if (!lock.owns_lock() || prefetchStopping || prefetchPending.count(key) || prefetchQueue.size() >= 16) return;
+        prefetchPending.insert(key);
+        prefetchQueue.push_back(Json::object{{"request_key",key},{"context",copy}});
+        ++prefetchQueued;
+        prefetchChanged.notify_one();
+        return;
+    }
     // 【最快可用·核心】读路径长度门槛——**必须放在 `Ensure()` 之前**（2026-10-04 关键修正）。
     // 实测反证（本轮 AB，tag=fastgate-b1）：门槛原先放在 `Ensure()` **之后**，3 个短请求
     // （prompt 4102/6385/16379）已 `cached_tokens=0`（确实没读缓存），**却仍比"完全不开缓存"慢
@@ -2880,8 +3024,10 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
     }
 }
 
-bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::Checkpoint &candidate) {
-    const int oldDevice = FastllmCudaGetDevice();
+bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::Checkpoint &candidate,
+                                  bool hostOnly, DiskPrefixCache::ReadSession *preloaded,
+                                  const Json *loadedState) {
+    const int oldDevice = hostOnly ? -1 : FastllmCudaGetDevice();
     const int length = candidate.length;
     const bool convert = candidate.kvDtype == "float16" && model->kvCacheDataType == DataType::FP8_E4M3;
     std::map<std::tuple<int,int,int>,std::shared_ptr<Pages>> pools;
@@ -2892,8 +3038,11 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         return std::chrono::duration<double,std::milli>(Clock::now()-started).count();
     };
     try {
-        auto reader = store->BeginRead();
-        auto state = reader.Load(candidate.key,candidate.identity);
+        Check(!hostOnly || !convert,"ssd_prefetch_native_encoding");
+        std::optional<DiskPrefixCache::ReadSession> owned;
+        if (!preloaded) owned.emplace(store->BeginRead());
+        auto &reader = preloaded ? *preloaded : *owned;
+        auto state = loadedState ? *loadedState : reader.Load(candidate.key,candidate.identity);
         tLoad = importMark();
         Check(state["prefix"].string_value() == Prefix(ctx,length) &&
             state["layout"].dump() == RuntimeLayout().dump(),"ssd_checkpoint_identity");
@@ -2963,7 +3112,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                     Check(length % pool->pageLen == 0,"ssd_checkpoint_page_boundary");
                     int pages = length / pool->pageLen;
                     int suffixPages = ((int)ctx->allTokens.size() - length + 16 + pool->pageLen-1) / pool->pageLen;
-                    { std::lock_guard<std::mutex> lock(pool->pageIndexLocker);
+                    if (!hostOnly) { std::lock_guard<std::mutex> lock(pool->pageIndexLocker);
                       Check(pool->FreePageCount() >= pages + suffixPages,"ssd_gpu_capacity"); }
                     auto lease = std::make_shared<Pages>(); lease->pool = pool; lease->rank = ref.first;
                     lease->layer = layer; lease->side = side;
@@ -2974,7 +3123,11 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                             lease->ranges = scheme->second;
                     }
                     if (lease->ranges.empty()) lease->ranges.push_back({0, pool->dims[2]});
-                    for (int p = 0; p < pages; ++p) lease->ids.push_back(pool->GetUnusedPageIndex(true));
+                    if (hostOnly) lease->hostBytes.resize((size_t)pages * lease->pageBytes);
+                    else {
+                        for (int p = 0; p < pages; ++p) lease->ids.push_back(pool->GetUnusedPageIndex(true));
+                        lease->pickedPages = lease->ids.size();
+                    }
                     pools[{layer,side,ref.first}] = std::move(lease);
                 }
             }
@@ -3116,8 +3269,11 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                 }
                 Check(std::all_of(filled.begin(),filled.end(),[](uint8_t v){return v != 0;}),
                       "ssd_kv_missing_range");
-                FastllmCudaSetDevice(lease.rank);
-                if (convert) {
+                if (hostOnly) {
+                    const size_t tokenBytes = targetHeads*targetDim*targetUnit;
+                    memcpy(lease.hostBytes.data()+(size_t)begin*tokenBytes,output.data(),output.size());
+                } else if (convert) {
+                    FastllmCudaSetDevice(lease.rank);
                     Data source(DataType::FLOAT16,std::vector<int>{targetHeads,tokens,targetDim});
                     source.Allocate();
                     for (int token = 0; token < tokens; ++token) for (int head = 0; head < targetHeads; ++head)
@@ -3132,6 +3288,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                         (uint8_t*)source.cudaData,source.dataType,tokens),"ssd_kv_convert");
                     FastllmCudaSyncCurrentThreadStream();
                 } else {
+                    FastllmCudaSetDevice(lease.rank);
                     const size_t tokenBytes = targetHeads*targetDim*targetUnit;
                     for (int copied = 0; copied < tokens;) {
                         const int page = (begin+copied)/lease.pool->pageLen;
@@ -3160,6 +3317,16 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                 {"parent_provenance",candidate.provenance}}) : state["source"];
         }
         SetProvenance(ctx,provenance);
+        if (hostOnly) {
+            size_t total = 0;
+            for (auto &entry : pools) total += entry.second->hostBytes.size();
+            Check(total <= Qwen35L2HostKVPoolLimitBytes(),"ssd_prefetch_host_budget");
+            for (auto &entry : pools) {
+                auto &lease = *entry.second;
+                Check(Qwen35StoreHostKV(model,ctx,length,lease.layer,lease.side,lease.rank,
+                                        lease.hostBytes),"ssd_prefetch_host_publish");
+            }
+        }
         if (!ctx->prefixCachePageKeys.empty()) snapshot->mediaPageKeys.assign(ctx->prefixCachePageKeys.begin(),
             ctx->prefixCachePageKeys.begin()+length/fastllm::GetPageLen());
         // Publish only verified complete data. No active request tensor has
@@ -3168,8 +3335,10 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
           snapshot->timestamp = ++Qwen35LinearPrefixSnapshotTimestamp();
           auto &items = Qwen35LinearPrefixSnapshots()[model]; items.push_back(snapshot);
           while ((int)items.size() > Qwen35LinearPrefixSnapshotMaxRecords()) items.erase(items.begin()); }
-        for (auto &entry : pools) entry.second->pool->Record(snapshot->tokens,entry.second->ids,ctx->PrefixCachePageKeys());
-        ctx->intParams["ssd_loaded_len"] = length;
+        if (!hostOnly) {
+            for (auto &entry : pools) entry.second->pool->Record(snapshot->tokens,entry.second->ids,ctx->PrefixCachePageKeys());
+            ctx->intParams["ssd_loaded_len"] = length;
+        }
         ctx->intParams["ssd_source_fp16"] = candidate.kvDtype == "float16";
         // 0925 适配撤回（2026-09-26）：直接接管 ctx->cacheLen 会让回调/打印正确，但绕过模型侧
         // 采纳流程（currentTokens 裁剪、分页缓存接管）导致 Aborted。恢复长度必须由模型侧
@@ -3184,21 +3353,25 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         printf("[Prefix SSD] loaded: tokens=%d source_dtype=%s target_dtype=%s ms=%.3f read_bytes=%llu tok_s=%.0f.\n",length,
             candidate.kvDtype.c_str(),Dtype(model->kvCacheDataType).c_str(),loadedMs,
             (unsigned long long)reader.ReadBytesCount(),loadedMs > 0 ? length*1000.0/loadedMs : 0.0); fflush(stdout);
-        FastllmCudaSetDevice(oldDevice);
+        if (!hostOnly) FastllmCudaSetDevice(oldDevice);
         return true;
     } catch (const std::exception &e) {
         SetProvenance(ctx,""); ++skipped;
         std::fprintf(stderr,"[Prefix SSD] restore miss: tokens=%d reason=%s.\n",length,e.what());
-        FastllmCudaSetDevice(oldDevice);
+        if (!hostOnly) FastllmCudaSetDevice(oldDevice);
         return false;
     }
 }
+
+    #include "qwen3_5_prefetch.inc"
 
 #else
 class Qwen35PersistentCache {
 public:
     const std::string &EncoderIdentity() const { static const std::string empty; return empty; }
     void Initialize() {}
+    void StartPrefetch() {}
+    void PrefetchReady() {}
     static std::shared_ptr<Qwen35PersistentCache> Create(Qwen3_5Model*) { return {}; }
     void Created(ResponseContext*) {}
     void Replanned(ResponseContext*) {}

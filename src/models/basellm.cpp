@@ -1956,11 +1956,17 @@ namespace fastllm {
                             }
                             if (probeManager != nullptr) {
                                 std::map<PagedCacheManager*, std::vector<int> > queriedPages;
+                                struct QueryLeases {
+                                    decltype(queriedPages) &pages;
+                                    ~QueryLeases() {
+                                        for (auto &entry : pages) entry.first->ReleasePageIndices(entry.second);
+                                    }
+                                } queryLeases{queriedPages};
                                 auto queryManager = [&](PagedCacheManager *manager) -> std::vector<int>& {
                                     auto it = queriedPages.find(manager);
                                     if (it == queriedPages.end()) {
                                         std::vector<int> pages;
-                                        manager->Query(ctx->currentTokens, pages, ctx->PrefixCachePageKeys());
+                                        manager->Query(ctx->currentTokens, pages, ctx->PrefixCachePageKeys(), nullptr, true);
                                         it = queriedPages.insert(std::make_pair(manager, std::move(pages))).first;
                                     }
                                     return it->second;

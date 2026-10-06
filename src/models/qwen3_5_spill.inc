@@ -9,6 +9,7 @@ struct Qwen35SpilledPage {
     DataType dataType = DataType::FLOAT16;
     int pageLen = 0, heads = 0, dim = 0;
     std::vector<uint8_t> hostBytes;
+    std::list<Qwen35SpillKey>::iterator lruPosition;
 };
 
 struct Qwen35SpillTask {
@@ -16,6 +17,7 @@ struct Qwen35SpillTask {
     Qwen35SpillKey key;
     int pageId = -1;
     int device = -1;
+    std::shared_ptr<void> producerReady;
 };
 
 struct Qwen35SpillState {
@@ -25,6 +27,12 @@ struct Qwen35SpillState {
     std::set<Qwen35SpillKey> pending;
     std::deque<Qwen35SpillTask> queue;
     std::set<PagedCacheManager*> managers;
+    std::list<Qwen35SpillKey> lru;
+    std::mutex promoteMutex;
+    std::map<int, void*> storeStreams, loadStreams;
+    std::map<int, std::shared_ptr<void>> producerReady;
+    void *storeHost = nullptr, *loadHost = nullptr;
+    size_t stagingBytes = 0;
     uint64_t bytes = 0, clock = 0;
     bool stopping = false;
     std::thread worker;
@@ -43,11 +51,11 @@ static void Qwen35SpillEvictFor(Qwen35SpillState &state, uint64_t bytes) {
     const uint64_t limit = Qwen35L2HostKVPoolLimitBytes();
     if (limit == 0) return;
     while (state.bytes + bytes > limit && !state.pool.empty()) {
-        auto oldest = std::min_element(state.pool.begin(), state.pool.end(),
-            [](const auto &a, const auto &b) { return a.second->lastUse < b.second->lastUse; });
+        auto oldest = state.pool.find(state.lru.front());
         const uint64_t removed = oldest->second->hostBytes.size();
         state.bytes -= removed;
         state.pool.erase(oldest);
+        state.lru.pop_front();
         if (Qwen35SpillStatsEnabled()) {
             auto &stats = Qwen35SpillStatsRef();
             stats.poolBytes.fetch_sub(removed, std::memory_order_relaxed);
@@ -56,48 +64,70 @@ static void Qwen35SpillEvictFor(Qwen35SpillState &state, uint64_t bytes) {
     }
 }
 
-static void Qwen35SpillWorkerOnce(Qwen35SpillState &state, const Qwen35SpillTask &task) {
-    auto manager = task.manager;
-    struct ReleaseLease {
-        PagedCacheManager *manager;
-        int id;
-        ~ReleaseLease() { manager->ReleasePageIndex(id); }
-    } lease{manager, task.pageId};
+static void Qwen35SpillWorkerOnce(Qwen35SpillState &state, const std::vector<Qwen35SpillTask> &tasks) {
+    struct ReleaseLeases {
+        const std::vector<Qwen35SpillTask> &tasks;
+        ~ReleaseLeases() { for (auto &task : tasks) task.manager->ReleasePageIndex(task.pageId); }
+    } leases{tasks};
     if (Qwen35SpillStatsEnabled())
-        Qwen35SpillStatsRef().workerTasks.fetch_add(1, std::memory_order_relaxed);
+        Qwen35SpillStatsRef().workerTasks.fetch_add(tasks.size(), std::memory_order_relaxed);
 #ifdef USE_CUDA
-    const uint64_t pageBytes = manager->GetBytes() / (size_t)manager->maxPages;
-    auto copy = std::make_shared<Qwen35SpilledPage>();
-    copy->dataType = manager->dataType;
-    copy->pageLen = manager->pageLen;
-    copy->heads = manager->dims[2];
-    copy->dim = manager->dims[3];
-    copy->hostBytes.resize(pageBytes);
+    std::vector<std::shared_ptr<Qwen35SpilledPage>> copies;
+    std::vector<size_t> offsets;
+    size_t total = 0;
+    for (auto &task : tasks) {
+        auto manager = task.manager;
+        auto copy = std::make_shared<Qwen35SpilledPage>();
+        copy->dataType = manager->dataType;
+        copy->pageLen = manager->pageLen;
+        copy->heads = manager->dims[2];
+        copy->dim = manager->dims[3];
+        copy->hostBytes.resize(manager->GetBytes() / (size_t)manager->maxPages);
+        offsets.push_back(total);
+        total += copy->hostBytes.size();
+        copies.push_back(std::move(copy));
+    }
     const int oldDevice = FastllmCudaGetDevice();
-    if (task.device >= 0) FastllmCudaSetDevice(task.device);
-    FastllmCudaCopyFromDeviceToHost(copy->hostBytes.data(),
-        (uint8_t *)manager->cudaData + (uint64_t)task.pageId * pageBytes, pageBytes);
-    FastllmCudaSyncCurrentThreadStream();
-    FastllmCudaSetDevice(oldDevice);
-    {
+    struct RestoreDevice { int old; ~RestoreDevice() { FastllmCudaSetDevice(old); } } restore{oldDevice};
+    FastllmCudaSetDevice(tasks.front().device);
+    void *stream = state.storeStreams.at(tasks.front().device);
+    std::set<void*> events;
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        const auto &task = tasks[i];
+        const size_t bytes = copies[i]->hostBytes.size();
+        if (task.producerReady && events.insert(task.producerReady.get()).second)
+            FastllmCudaStreamWaitEvent(stream, task.producerReady.get());
+        if (!FastllmCudaCopyFromDeviceToPinnedHostAsync(
+                (uint8_t *)state.storeHost + offsets[i],
+                (uint8_t *)task.manager->cudaData + (uint64_t)task.pageId * bytes, bytes, stream)) {
+            FastllmCudaStreamSynchronize(stream);
+            throw std::runtime_error("spill async D2H submission failed");
+        }
+    }
+    FastllmCudaStreamSynchronize(stream); // Only this background transfer stream.
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        auto &copy = copies[i];
+        const uint64_t bytes = copy->hostBytes.size();
+        memcpy(copy->hostBytes.data(), (uint8_t *)state.storeHost + offsets[i], bytes);
         std::lock_guard<std::mutex> lock(state.poolMutex);
-        // Each key is admitted once while pending, so replacement should be
-        // rare. Account it explicitly rather than increasing bytes twice.
-        auto old = state.pool.find(task.key);
+        auto old = state.pool.find(tasks[i].key);
         if (old != state.pool.end()) {
             const uint64_t removed = old->second->hostBytes.size();
             state.bytes -= removed;
+            state.lru.erase(old->second->lruPosition);
             state.pool.erase(old);
             if (Qwen35SpillStatsEnabled())
                 Qwen35SpillStatsRef().poolBytes.fetch_sub(removed, std::memory_order_relaxed);
         }
-        Qwen35SpillEvictFor(state, pageBytes);
+        Qwen35SpillEvictFor(state, bytes);
         copy->lastUse = ++state.clock;
-        state.pool.emplace(task.key, std::move(copy));
-        state.bytes += pageBytes;
+        state.lru.push_back(tasks[i].key);
+        copy->lruPosition = std::prev(state.lru.end());
+        state.pool.emplace(tasks[i].key, std::move(copy));
+        state.bytes += bytes;
         if (Qwen35SpillStatsEnabled()) {
             auto &stats = Qwen35SpillStatsRef();
-            stats.poolBytes.fetch_add(pageBytes, std::memory_order_relaxed);
+            stats.poolBytes.fetch_add(bytes, std::memory_order_relaxed);
             stats.spillSuccessPages.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -106,7 +136,7 @@ static void Qwen35SpillWorkerOnce(Qwen35SpillState &state, const Qwen35SpillTask
 
 static void Qwen35SpillWorkerMain(std::shared_ptr<Qwen35SpillState> state) {
     for (;;) {
-        Qwen35SpillTask task;
+        std::vector<Qwen35SpillTask> tasks;
         {
             std::unique_lock<std::mutex> lock(state->queueMutex);
             auto ready = [&] { return state->stopping || !state->queue.empty(); };
@@ -120,17 +150,25 @@ static void Qwen35SpillWorkerMain(std::shared_ptr<Qwen35SpillState> state) {
                 state->queueCond.wait(lock, ready);
             }
             if (state->queue.empty() && state->stopping) break;
-            task = state->queue.front();
-            state->queue.pop_front();
+            const int device = state->queue.front().device;
+            size_t bytes = 0;
+            while (!state->queue.empty() && state->queue.front().device == device && tasks.size() < 128) {
+                const auto &task = state->queue.front();
+                size_t pageBytes = task.manager->GetBytes() / (size_t)task.manager->maxPages;
+                if (!tasks.empty() && bytes + pageBytes > state->stagingBytes) break;
+                bytes += pageBytes;
+                tasks.push_back(std::move(state->queue.front()));
+                state->queue.pop_front();
+            }
         }
         try {
-            Qwen35SpillWorkerOnce(*state, task);
+            Qwen35SpillWorkerOnce(*state, tasks);
         } catch (const std::exception &error) {
             fprintf(stderr, "[PrefixCache] spill failed: %s.\n", error.what());
         }
         {
             std::lock_guard<std::mutex> lock(state->queueMutex);
-            state->pending.erase(task.key);
+            for (auto &task : tasks) state->pending.erase(task.key);
         }
         Qwen35PrintSpillStats("worker");
     }
@@ -157,18 +195,55 @@ static void Qwen35StopSpillWorker(Qwen3_5Model *model) {
     }
     if (Qwen35SpillStatsEnabled())
         Qwen35SpillStatsRef().poolBytes.fetch_sub(state->bytes, std::memory_order_relaxed);
+#ifdef USE_CUDA
+    const int old = FastllmCudaGetDevice();
+    for (auto &entry : state->storeStreams) {
+        FastllmCudaSetDevice(entry.first);
+        FastllmCudaStreamDestroy(entry.second);
+        FastllmCudaStreamDestroy(state->loadStreams.at(entry.first));
+    }
+    FastllmCudaHostFree(state->storeHost);
+    FastllmCudaHostFree(state->loadHost);
+    FastllmCudaSetDevice(old);
+#endif
     model->pagedSpillState.reset();
+}
+
+static void Qwen35EnsureSpillState(Qwen3_5Model *model) {
+#ifdef USE_CUDA
+    if (!model->pagedSpillState) model->pagedSpillState = std::make_shared<Qwen35SpillState>();
+    auto state = model->pagedSpillState;
+    if (!state->storeHost && !state->worker.joinable()) {
+        size_t maxPageBytes = 0;
+        const int old = FastllmCudaGetDevice();
+        for (int layer = 0; layer < model->block_cnt; ++layer) {
+            for (bool key : {true, false}) for (auto ref : model->GetPagedKVCacheManagers(layer, key)) {
+                if (!ref.second || !ref.second->cudaData) continue;
+                maxPageBytes = std::max(maxPageBytes, ref.second->GetBytes() / (size_t)ref.second->maxPages);
+                const int device = GetPointerDeviceId(ref.second->cudaData);
+                if (device < 0 || state->storeStreams.count(device)) continue;
+                FastllmCudaSetDevice(device);
+                state->storeStreams[device] = FastllmCudaStreamCreateLowestPriority();
+                state->loadStreams[device] = FastllmCudaStreamCreateLowestPriority();
+            }
+        }
+        if (maxPageBytes) {
+            state->stagingBytes = maxPageBytes * std::max<size_t>(1,
+                std::min<size_t>(128, (8 << 20) / maxPageBytes));
+            state->storeHost = FastllmCudaHostMalloc(state->stagingBytes);
+            state->loadHost = FastllmCudaHostMalloc(state->stagingBytes);
+        }
+        FastllmCudaSetDevice(old);
+    }
+#endif
 }
 
 static void Qwen35InstallSpillHooks(Qwen3_5Model *model) {
     if (model == nullptr || !Qwen35L2HostKVEnabled()) return;
 #ifdef USE_CUDA
-    if (!model->pagedSpillState) {
-        auto state = std::make_shared<Qwen35SpillState>();
-        state->worker = std::thread(Qwen35SpillWorkerMain, state);
-        model->pagedSpillState = std::move(state);
-    }
+    Qwen35EnsureSpillState(model);
     auto state = model->pagedSpillState;
+    if (!state->worker.joinable()) state->worker = std::thread(Qwen35SpillWorkerMain, state);
     for (int layer = 0; layer < model->block_cnt; ++layer) {
         for (int side = 0; side < 2; ++side) {
             for (auto ref : model->GetPagedKVCacheManagers(layer, side == 0)) {
@@ -187,7 +262,10 @@ static void Qwen35InstallSpillHooks(Qwen3_5Model *model) {
                     {
                         std::lock_guard<std::mutex> guard(state->poolMutex);
                         auto it = state->pool.find(key);
-                        if (it != state->pool.end() && Qwen35SpillPageMatches(*it->second, manager)) return;
+                        if (it != state->pool.end() && Qwen35SpillPageMatches(*it->second, manager)) {
+                            state->lru.splice(state->lru.end(), state->lru, it->second->lruPosition);
+                            return;
+                        }
                     }
                     std::lock_guard<std::mutex> guard(state->queueMutex);
                     if (state->stopping || state->pending.count(key)) return;
@@ -201,7 +279,7 @@ static void Qwen35InstallSpillHooks(Qwen3_5Model *model) {
                     // worker completes; never wait for D2H on the request path.
                     manager->PickLocked(std::vector<int>{id});
                     state->pending.insert(key);
-                    state->queue.push_back({manager, key, id, device});
+                    state->queue.push_back({manager, key, id, device, state->producerReady[device]});
                     state->queueCond.notify_one();
                 };
                 if (Qwen35SpillStatsEnabled())
@@ -215,8 +293,94 @@ static void Qwen35InstallSpillHooks(Qwen3_5Model *model) {
 
 void Qwen3_5Model::InstallPagedSpillHooks() { Qwen35InstallSpillHooks(this); }
 
+void Qwen3_5Model::RecordPagedSpillEvents() {
+#ifdef USE_CUDA
+    auto state = pagedSpillState;
+    if (!state || !Qwen35L2HostKVEnabled()) return;
+    std::map<int,std::shared_ptr<void>> events;
+    std::mutex eventMutex;
+    auto record = [&](int device) {
+        const int old = FastllmCudaGetDevice();
+        FastllmCudaSetDevice(device);
+        auto event = std::shared_ptr<void>(FastllmCudaEventCreate(),[device](void *event) {
+            const int old = FastllmCudaGetDevice();
+            FastllmCudaSetDevice(device); FastllmCudaEventDestroy(event); FastllmCudaSetDevice(old);
+        });
+        FastllmCudaEventRecordCurrentThread(event.get());
+        FastllmCudaSetDevice(old);
+        std::lock_guard<std::mutex> lock(eventMutex); events[device] = std::move(event);
+    };
+    // Copy the existing persistent exporter protocol: record on the actual TP
+    // producer threads, never on an unrelated scheduler stream.
+    if (threadTpPreparedDevices.size() > 1 && threadTpWorkerGroup.HasWorkers()) {
+        std::vector<std::exception_ptr> errors(threadTpPreparedDevices.size());
+        threadTpWorkerGroup.RunWithCaller(threadTpPreparedDevices,[&](int rank) {
+            record(threadTpPreparedDevices[rank]);
+        },errors);
+        for (auto &error : errors) if (error) std::rethrow_exception(error);
+    } else for (auto &stream : state->storeStreams) record(stream.first);
+    std::lock_guard<std::mutex> lock(state->queueMutex);
+    state->producerReady = std::move(events);
+#endif
+}
+
+// Publish only fully verified CPU pages. This function is called by the SSD
+// read worker after Import has validated complete KV coverage for every rank.
+static bool Qwen35StoreHostKV(Qwen3_5Model *model, ResponseContext *context, int length,
+                              int layer, int side, int rank, const std::vector<uint8_t> &bytes) {
+    auto state = model->pagedSpillState;
+    if (!state) return false;
+    PagedCacheManager *manager = nullptr;
+    for (auto ref : model->GetPagedKVCacheManagers(layer, side == 0))
+        if (ref.first == rank) manager = ref.second;
+    if (!manager || !manager->cudaData || manager->maxPages <= 0) return false;
+    const size_t pageBytes = manager->GetBytes() / (size_t)manager->maxPages;
+    const int pages = length / manager->pageLen;
+    if (!pageBytes || bytes.size() != (size_t)pages * pageBytes ||
+        bytes.size() > Qwen35L2HostKVPoolLimitBytes()) return false;
+#ifdef USE_CUDA
+    const int device = GetPointerDeviceId(manager->cudaData);
+#else
+    const int device = rank;
+#endif
+    uint64_t identity = 0;
+    auto extra = context->PrefixCachePageKeys();
+    for (int p = 0; p < pages; ++p) {
+        if (extra && p >= (int)extra->size()) return false;
+        identity = PagedCacheManager::HashTokenPrefixPage(identity,
+            context->allTokens.data() + p * manager->pageLen, manager->pageLen,
+            extra ? (*extra)[p] : std::string());
+        const Qwen35SpillKey key{identity, layer, side, device};
+        auto copy = std::make_shared<Qwen35SpilledPage>();
+        copy->dataType = manager->dataType;
+        copy->pageLen = manager->pageLen;
+        copy->heads = manager->dims[2];
+        copy->dim = manager->dims[3];
+        copy->hostBytes.assign(bytes.begin() + (size_t)p * pageBytes,
+                               bytes.begin() + (size_t)(p + 1) * pageBytes);
+        std::lock_guard<std::mutex> lock(state->poolMutex);
+        auto old = state->pool.find(key);
+        if (old != state->pool.end()) {
+            const uint64_t removed = old->second->hostBytes.size();
+            state->bytes -= removed;
+            state->lru.erase(old->second->lruPosition);
+            state->pool.erase(old);
+            if (Qwen35SpillStatsEnabled())
+                Qwen35SpillStatsRef().poolBytes.fetch_sub(removed, std::memory_order_relaxed);
+        }
+        Qwen35SpillEvictFor(*state, pageBytes);
+        state->lru.push_back(key);
+        copy->lruPosition = std::prev(state->lru.end());
+        state->pool.emplace(key, std::move(copy));
+        state->bytes += pageBytes;
+        if (Qwen35SpillStatsEnabled())
+            Qwen35SpillStatsRef().poolBytes.fetch_add(pageBytes, std::memory_order_relaxed);
+    }
+    return true;
+}
+
 static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *context,
-                                    int wantTokens, int maxTokens) {
+                                    int wantTokens, int maxTokens, bool background) {
     if (Qwen35SpillStatsEnabled())
         Qwen35SpillStatsRef().restoreCalls.fetch_add(1, std::memory_order_relaxed);
     auto state = model->pagedSpillState;
@@ -241,9 +405,11 @@ static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *conte
         std::vector<std::shared_ptr<Qwen35SpilledPage>> host;
     };
     std::vector<Plan> plans;
+    struct Leases {
+        std::vector<Plan> &plans;
+        ~Leases() { for (auto &plan : plans) plan.manager->ReleasePageIndices(plan.ids); }
+    } leases{plans};
     int missingPages = 0;
-    // Resolve and protect every source before allocating/copying anything.
-    // The GPU fast hit does no H2D. A partial host hit remains a miss.
     for (int layer = 0; layer < model->block_cnt; ++layer) {
         if (Qwen35LayerIsLinearAttention(model, layer)) continue;
         for (int side = 0; side < 2; ++side) {
@@ -252,57 +418,68 @@ static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *conte
             for (auto ref : refs) {
                 auto manager = ref.second;
                 if (!manager || !manager->cudaData || manager->pageLen != pageLen) return 0;
-                Plan plan{manager, GetPointerDeviceId(manager->cudaData), {}, {}};
-                manager->Query(context->currentTokens, plan.ids, extraKeys);
-                if ((int)plan.ids.size() > wantPages) plan.ids.resize(wantPages);
+                plans.push_back({manager, ref.first, {}, {}});
+                auto &plan = plans.back();
+                manager->Query(context->currentTokens, plan.ids, extraKeys, nullptr, true);
+                if ((int)plan.ids.size() > wantPages) {
+                    std::vector<int> unused(plan.ids.begin() + wantPages, plan.ids.end());
+                    manager->ReleasePageIndices(unused);
+                    plan.ids.resize(wantPages);
+                }
                 {
                     std::lock_guard<std::mutex> lock(manager->pageIndexLocker);
                     const int missing = wantPages - (int)plan.ids.size();
                     const int suffix = (maxTokens - wantTokens + pageLen - 1) / pageLen + 1;
-                    if (manager->FreePageCount() < missing + suffix) return 0;
+                    // A background warmup must not displace resident hot KV.
+                    const int available = background ? (int)manager->freePages.size() : manager->FreePageCount();
+                    if (available < missing + suffix) return 0;
                 }
                 {
-                    std::lock_guard<std::mutex> lock(state->poolMutex);
+                    std::unique_lock<std::mutex> lock(state->poolMutex, std::try_to_lock);
+                    if (!lock.owns_lock()) return 0;
                     for (int p = plan.ids.size(); p < wantPages; ++p) {
                         auto it = state->pool.find({identities[p], layer, side, plan.device});
                         if (it == state->pool.end() || !Qwen35SpillPageMatches(*it->second, manager)) return 0;
-                        it->second->lastUse = ++state->clock;
+                        state->lru.splice(state->lru.end(), state->lru, it->second->lruPosition);
                         plan.host.push_back(it->second);
                         ++missingPages;
                     }
                 }
-                plans.push_back(std::move(plan));
             }
         }
     }
     if (!missingPages) return 0;
-    // Hold both the resident prefix and newly allocated destination pages until
-    // every pool has been filled/recorded. The scheduler then uses its normal
-    // Query/Pick path, including correct per-device Data objects and shapes.
-    struct Leases {
-        std::vector<Plan> &plans;
-        ~Leases() { for (auto &plan : plans) plan.manager->ReleasePageIndices(plan.ids); }
-    };
-    for (auto &plan : plans) plan.manager->Pick(plan.ids);
-    Leases leases{plans};
     const int oldDevice = FastllmCudaGetDevice();
+    struct RestoreDevice { int old; ~RestoreDevice() { FastllmCudaSetDevice(old); } } restore{oldDevice};
     for (auto &plan : plans) {
         FastllmCudaSetDevice(plan.device);
-        const uint64_t bytes = plan.manager->GetBytes() / (size_t)plan.manager->maxPages;
-        for (auto &host : plan.host) {
-            int id = plan.manager->GetUnusedPageIndex(true);
-            plan.ids.push_back(id);
-            FastllmCudaCopyFromHostToDevice((uint8_t *)plan.manager->cudaData + (uint64_t)id * bytes,
-                                          host->hostBytes.data(), bytes);
+        void *stream = state->loadStreams.at(plan.device);
+        const size_t bytes = plan.manager->GetBytes() / (size_t)plan.manager->maxPages;
+        for (size_t begin = 0; begin < plan.host.size();) {
+            const size_t count = std::min(plan.host.size() - begin, state->stagingBytes / bytes);
+            if (!count) return 0;
+            for (size_t p = 0; p < count; ++p) {
+                memcpy((uint8_t *)state->loadHost + p * bytes,
+                       plan.host[begin + p]->hostBytes.data(), bytes);
+                int id = plan.manager->GetUnusedPageIndex(true, background);
+                if (id < 0) {
+                    FastllmCudaStreamSynchronize(stream);
+                    return 0;
+                }
+                plan.ids.push_back(id);
+                FastllmCudaCopyFromPinnedHostToDeviceAsync(
+                    (uint8_t *)plan.manager->cudaData + (uint64_t)id * bytes,
+                    (uint8_t *)state->loadHost + p * bytes, bytes, stream);
+            }
+            FastllmCudaStreamSynchronize(stream);
+            begin += count;
         }
-        FastllmCudaSyncCurrentThreadStream();
         plan.manager->Record(context->currentTokens, plan.ids, extraKeys);
     }
-    FastllmCudaSetDevice(oldDevice);
     if (Qwen35SpillStatsEnabled())
         Qwen35SpillStatsRef().restoreHitPages.fetch_add(missingPages, std::memory_order_relaxed);
-    printf("[PrefixCache] spill restore: tokens=%d copies=%d want_pages=%d.\n",
-           wantTokens, missingPages, wantPages);
+    printf("[PrefixCache] spill restore: tokens=%d copies=%d want_pages=%d background=%d.\n",
+           wantTokens, missingPages, wantPages, background ? 1 : 0);
     fflush(stdout);
     Qwen35PrintSpillStats("restore", true);
     return missingPages;
@@ -311,10 +488,12 @@ static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *conte
 #endif
 }
 
-void Qwen3_5Model::PreparePagedSpillPrefix(ResponseContext *context) {
-    auto model = this;
-    if (!Qwen35L2HostKVEnabled() || !context || context->cacheLen ||
-        !context->CanUsePagedPrefixCache() || !model->pagedSpillState) return;
+void Qwen3_5Model::PreparePagedSpillPrefix(ResponseContext *context, bool background) {
+    if (!context || context->cacheLen || !context->CanUsePagedPrefixCache() || !pagedSpillState) return;
+    auto state = pagedSpillState;
+    // Never make the scheduler wait for an ongoing background promotion.
+    std::unique_lock<std::mutex> promotion(state->promoteMutex, std::try_to_lock);
+    if (!promotion.owns_lock()) return;
     const int maxTokens = context->currentTokens.size();
     const int pageLen = fastllm::GetPageLen();
     int maxCached = (maxTokens - 1) / pageLen * pageLen;
@@ -322,14 +501,14 @@ void Qwen3_5Model::PreparePagedSpillPrefix(ResponseContext *context) {
         int length = 0;
         {
             std::lock_guard<std::mutex> lock(Qwen35LinearPrefixSnapshotsMutex());
-            auto snapshot = Qwen35FindLinearPrefixSnapshotLocked(model, context->currentTokens,
+            auto snapshot = Qwen35FindLinearPrefixSnapshotLocked(this, context->currentTokens,
                 context->prefixCachePageKeys, maxCached, -1,
-                model->RequiresMtpPrefixSnapshot(context), model->RequiresDFlashPrefixSnapshot(context),
-                model->dflashLayers, model->dflashKvHeads, model->dflashHeadDim);
+                RequiresMtpPrefixSnapshot(context), RequiresDFlashPrefixSnapshot(context),
+                dflashLayers, dflashKvHeads, dflashHeadDim);
             if (!snapshot) return;
             length = snapshot->cachedLen;
         }
-        if (Qwen35RestoreSpilledPages(model, context, length, maxTokens) > 0) return;
+        if (Qwen35RestoreSpilledPages(this, context, length, maxTokens, background) > 0) return;
         maxCached = length - pageLen;
     }
 }

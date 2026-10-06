@@ -662,6 +662,16 @@ void *FastllmCudaStreamCreate(bool nonBlocking) {
     return (void*)stream;
 }
 
+void *FastllmCudaStreamCreateLowestPriority() {
+    int lowest = 0, highest = 0;
+    checkCudaErrors("Error: CUDA stream priority range!",
+                    cudaDeviceGetStreamPriorityRange(&lowest, &highest));
+    cudaStream_t stream;
+    checkCudaErrors("Error: CUDA low priority stream!",
+                    cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, lowest));
+    return (void*)stream;
+}
+
 void FastllmCudaStreamDestroy(void *stream) {
     cudaError_t state = cudaStreamDestroy((cudaStream_t)stream);
     checkCudaErrors("Error: CUDA error when destroying stream!", state);

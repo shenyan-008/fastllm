@@ -29,6 +29,7 @@
 #include <initializer_list>
 #include <fstream>
 #include <limits>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -65,6 +66,11 @@
 namespace fastllm {
 
     static void Qwen35StopSpillWorker(Qwen3_5Model *model);
+    static void Qwen35EnsureSpillState(Qwen3_5Model *model);
+    static bool Qwen35L2HostKVEnabled();
+    static uint64_t Qwen35L2HostKVPoolLimitBytes();
+    static bool Qwen35StoreHostKV(Qwen3_5Model *model, ResponseContext *context, int length,
+                                  int layer, int side, int rank, const std::vector<uint8_t> &bytes);
 
 #ifdef USE_CUDA
     // Query the existing SM70 backend without including CUDA runtime types in
@@ -9272,7 +9278,6 @@ namespace fastllm {
         // Linear slot Data objects keep raw PagedCacheManager pointers. Stop
         // model work and destroy all request contexts before deleting pools.
         ShutdownRuntime();
-        Qwen35StopSpillWorker(this);
         // 方案 §13 第 5 条：必须先停掉持久缓存的 worker（及其内部的协调器/
         // 哈希池），再销毁 CUDA/model。persistentPrefixCache 是 shared_ptr 成员，
         // 若只靠成员析构，Stop() 会发生在下面 CUDA 拆解**之后**，后台线程可能
@@ -9281,6 +9286,7 @@ namespace fastllm {
             persistentPrefixCache->Stop();
             persistentPrefixCache.reset();
         }
+        Qwen35StopSpillWorker(this);
         mtpCaches.clear();
         mtpPagedCachePools.clear();
         if (threadTpWorkerGroup.HasWorkers()) {
@@ -10042,6 +10048,13 @@ namespace fastllm {
             return;
         }
         PrepareMtpCudaServingWarmup();
+        // Pool shapes are final in eager serving. Let the already-running
+        // storage worker decode while serving scratch warmup continues.
+        if (!GetFastllmEnv().cudaGraph && persistentPrefixCache)
+        {
+            if (Qwen35L2HostKVEnabled()) Qwen35EnsureSpillState(this);
+            persistentPrefixCache->PrefetchReady();
+        }
         PrepareCudaServingAfterWarmup(true);
 #endif
     }
@@ -10164,7 +10177,9 @@ namespace fastllm {
 #endif
         // Register only after the final serving warmup/possible pool resize.
         // The normal AutoWarmup path never called the old Initialize hook.
-        InstallPagedSpillHooks();
+        if (persistentPrefixCache) InitializePersistentPrefixCache();
+        else InstallPagedSpillHooks();
+        if (persistentPrefixCache) persistentPrefixCache->PrefetchReady();
     }
 
     PagedCacheManager* Qwen3_5Model::GetPagedKVCacheManager(int layerIndex, bool isKey) const {
@@ -10552,6 +10567,7 @@ namespace fastllm {
                    currentLen, !context->multimodalInput.empty(), requireDFlash);
             fflush(stdout);
         }
+        RecordPagedSpillEvents();
         return true;
     }
 
@@ -23353,11 +23369,17 @@ namespace fastllm {
             }
 
             std::map<PagedCacheManager*, std::vector<int> > queriedPages;
+            struct QueryLeases {
+                decltype(queriedPages) &pages;
+                ~QueryLeases() {
+                    for (auto &entry : pages) entry.first->ReleasePageIndices(entry.second);
+                }
+            } queryLeases{queriedPages};
             auto queryManager = [&](PagedCacheManager *manager) -> std::vector<int>& {
                 auto it = queriedPages.find(manager);
                 if (it == queriedPages.end()) {
                     std::vector<int> pages;
-                    manager->Query(ctx->currentTokens, pages, ctx->PrefixCachePageKeys());
+                    manager->Query(ctx->currentTokens, pages, ctx->PrefixCachePageKeys(), nullptr, true);
                     it = queriedPages.emplace(manager, std::move(pages)).first;
                 }
                 return it->second;
@@ -27185,6 +27207,7 @@ namespace fastllm {
     }
 
     void Qwen3_5Model::Prepare() {
+        if (persistentPrefixCache) persistentPrefixCache->StartPrefetch();
         const char *patchBudget = std::getenv("FASTLLM_QWEN35_MM_MAX_PATCHES");
         const int maxPatches = patchBudget == nullptr ? 0 : std::atoi(patchBudget);
         if (multimodalWarmedUp || maxPatches <= 0) return;

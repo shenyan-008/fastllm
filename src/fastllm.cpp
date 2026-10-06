@@ -5901,8 +5901,11 @@ namespace fastllm {
         delete node;
     }
 
-    int PagedCacheManager::GetUnusedPageIndex(bool pick) {
+    int PagedCacheManager::GetUnusedPageIndex(bool pick, bool onlyFree) {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+        // Background prefetch may use spare pages but must never evict the
+        // primary GPU cache. Admission and reservation are atomic here.
+        if (onlyFree && this->freePages.empty()) return -1;
 
         // 尝试将 triePages 中已不在 Trie 中的 stale 条目迁移到 freePages
         while (this->freePages.empty() && !this->triePages.empty()) {
@@ -6205,7 +6208,7 @@ namespace fastllm {
 
     void PagedCacheManager::Query(const std::vector<int> &tokens, std::vector<int> &cachedPageIds,
                                   const std::vector<std::string> *extraKeys,
-                                  QueryResult *out) {
+                                  QueryResult *out, bool pick) {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
         cachedPageIds.clear();
         // 【一本账·截断可观测 2026-10-05，用户批准】out 默认 nullptr ⇒ 零行为变更。
@@ -6248,5 +6251,8 @@ namespace fastllm {
             cur = child;
         }
         if (out != nullptr) out->matchedPages = (int)cachedPageIds.size();
+        // vLLM prepare_load / SGLang inc_lock_ref: lookup and protection must
+        // be atomic with eviction when a background promotion can allocate.
+        if (pick) PickLocked(cachedPageIds);
     }
 }

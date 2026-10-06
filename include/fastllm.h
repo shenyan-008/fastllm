@@ -772,7 +772,7 @@ namespace fastllm {
             std::unordered_map<int, CacheTrieNode*> pageToTrieNode;
 
             void SetMaxPages(int maxPages);
-            int GetUnusedPageIndex(bool pick);
+            int GetUnusedPageIndex(bool pick, bool onlyFree = false);
             void EvictTrieSubtree(CacheTrieNode *node);
             void ReleasePageIndex(int pageIndex);
             void ReleasePageIndices(const std::vector<int> &pageIndices);
@@ -800,7 +800,7 @@ namespace fastllm {
             };
             void Query(const std::vector<int> &tokens, std::vector<int> &cachedPageIds,
                        const std::vector<std::string> *extraKeys = nullptr,
-                       QueryResult *out = nullptr);
+                       QueryResult *out = nullptr, bool pick = false);
             // 页账本的"淘汰世代"：任何时候有页因为"给别的请求腾地方"而离开 Trie 就 +1
             // （叶子淘汰、子树淘汰、整池重置）。只在 pageIndexLocker 内自增，单向前进。
             // 用途：让模型侧能说清"这份快照写完之后，页账本被淘汰过几次"（**只观测、不作废**
