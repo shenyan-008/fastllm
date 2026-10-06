@@ -1,0 +1,24 @@
+{
+  "wall_seconds": 1.7427199820012902,
+  "ttft_seconds": null,
+  "events": [
+    {
+      "id": "fastllm-qwen38-8k-pp2-a276f254de7e43149a8cf91951c8f915",
+      "object": "chat.completion.chunk",
+      "created": 1791286472,
+      "model": "qwen38-8k-pp2",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "role": "assistant"
+          },
+          "logprobs": null,
+          "finish_reason": null
+        }
+      ]
+    }
+  ],
+  "text": "",
+  "usage": null
+}

@@ -1,0 +1,32 @@
+[
+  {
+    "test": "qwen4_pipeline_graph_boundary_test",
+    "exit": 0,
+    "stdout": "PASS PP2 graph candidate boundaries, MTP1-8 and idempotence\n",
+    "stderr": ""
+  },
+  {
+    "test": "qwen4_pipeline_layout_test",
+    "exit": 0,
+    "stdout": "PASS TP5 projections, KV mapping, expert reconstruction, TP2/4/8, MTP and PP2 layers\n",
+    "stderr": ""
+  },
+  {
+    "test": "streaming_load_budget_test",
+    "exit": 0,
+    "stdout": "PASS bounded Safetensors range reads and 4GiB-style budget gate\n",
+    "stderr": ""
+  },
+  {
+    "test": "infer_stage_checkpoints_test",
+    "exit": 0,
+    "stdout": "CPU Instruction Info: [AVX2: ON] [AVX512F: OFF] [AVX512_VNNI: OFF] [AVX512_BF16: OFF] [AMX: OFF] \nPASS stage-local checkpoints and recurrent commits\n",
+    "stderr": ""
+  },
+  {
+    "test": "infer_pipeline_boundary_test",
+    "exit": 0,
+    "stdout": "CPU Instruction Info: [AVX2: ON] [AVX512F: OFF] [AVX512_VNNI: OFF] [AVX512_BF16: OFF] [AMX: OFF] \nPASS real ForwardTarget boundary: leader publishes; four followers exit without a destination\n",
+    "stderr": ""
+  }
+]

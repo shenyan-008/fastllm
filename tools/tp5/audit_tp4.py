@@ -287,6 +287,11 @@ def run(args):
                                 pass
                 except Exception as e:
                     invalid.append('monitor failed ' + str(e))
+                    for pid in previous.owned(process.pid, start_identity, registry):
+                        try:
+                            os.kill(pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
                 stop_monitor.wait(2)
     mon = threading.Thread(target=monitor, daemon=True); mon.start()
     report = {'status':'RUNNING', 'requests':[], 'errors':[]}
@@ -343,7 +348,8 @@ def run(args):
                 (out / (tag + '-server.log')).write_text(request_log)
                 native_rows = [json.loads(x) for x in (out / 'native-tokens.jsonl').read_text().splitlines()][native_before:]
                 if len(native_rows) != 1:
-                    raise RuntimeError('expected one native token stream, got %d' % len(native_rows))
+                    raise RuntimeError('Incomplete native response: streams=%d usage=%s service_exit=%s; server_log_tail=%s' %
+                        (len(native_rows), result.get('usage'), process.poll(), request_log[-1800:]))
                 native = native_rows[0]
                 batches = native['batches']; total = sum(len(x['ids']) for x in batches)
                 span = batches[-1]['monotonic'] - batches[0]['monotonic']
@@ -390,10 +396,17 @@ def run(args):
         except Exception as e:
             report['status']='FAIL_CLEANUP'; report['errors'].append(str(e))
         report['resource_errors']=invalid
+        if invalid and report['status'] != 'FAIL_CLEANUP':
+            report['status'] = 'INVALID_RESOURCE'
         report['library_sha256_after']=sha(LIB)
         save(out / 'report.json', report)
         time.sleep(2)
-        save(out / 'resources-after.json', gpu_state())
+        try:
+            after = gpu_state()
+            after['query_status'] = 'COMPLETE'
+        except Exception as exc:
+            after = {'query_status': 'UNKNOWN', 'error': str(exc)}
+        save(out / 'resources-after.json', after)
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()

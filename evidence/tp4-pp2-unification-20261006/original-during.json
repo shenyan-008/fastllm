@@ -1,0 +1,5 @@
+{
+  "head": "d255fcb42ef92b3e0fc7931f3601ff860e58a969",
+  "status": " M evidence/tools/paged_spill_ownership_probe.cpp\n M evidence/tools/qwen35_ssd_final_matrix.py\n",
+  "diff_sha256": "e85cd9aa89c8abd2b137520556d5458ecf61abd7bf96ec834fb51ad598ee87b7"
+}

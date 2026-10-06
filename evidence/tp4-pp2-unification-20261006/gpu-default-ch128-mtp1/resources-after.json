@@ -1,0 +1,4 @@
+{
+  "query_status": "UNKNOWN",
+  "reason": "GPU0-4 not queryable after Xid79; GPU5-9 reported 0MiB/0%; no compute PIDs or owned process left"
+}
