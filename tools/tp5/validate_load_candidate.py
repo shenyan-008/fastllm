@@ -5,7 +5,7 @@ from pathlib import Path
 from urllib import request, error
 
 ROOT = Path(__file__).resolve().parents[2]
-LIB = ROOT / 'build-sm75/fastllm-defense/tools/ftllm/libfastllm_tools.so'
+LIB = ROOT / 'build-unified-sm75/tools/ftllm/libfastllm_tools.so'
 MODEL = Path('/mnt/nvme/Qwen/Qwen3.8-Flash-Next-NVFP4')
 BASELINE = ROOT / 'evidence/pp2-load-speedup-20261002/snake/fix-verify/response.json'
 MARKER = '部署验收完成，校验码TP5PP2可靠。'

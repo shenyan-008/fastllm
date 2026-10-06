@@ -30,7 +30,7 @@ def main():
                 'FASTLLM_ACTIVATE_NUMA': 'ON', 'FASTLLM_NUMA_THREADS': '27',
                 'FASTLLM_DFLASH_DRAFT_DEVICE': '4', 'FASTLLM_CUDA_DFLASH_TP_BACKBONE': 'force',
                 'FASTLLM_MULTIMODAL_PREFIX_CACHE': '1', 'FASTLLM_CUDA_SERVING_WARMUP': '1'})
-    env['PYTHONPATH'] = str(gate.ROOT / 'build-sm75/fastllm-defense/tools') + os.pathsep + '/home/sy/miniconda3/envs/fastllm5/lib/python3.10/site-packages'
+    env['PYTHONPATH'] = str(gate.ROOT / 'build-unified-sm75/tools') + os.pathsep + '/home/sy/miniconda3/envs/fastllm5/lib/python3.10/site-packages'
     cmd = [str(gate.PY), '-B', '-m', 'ftllm.cli', 'server', str(gate.MODEL),
            '--tp', '0,1,2,3', '--gpu_mem_ratio', '0.96', '--kv_cache_dtype', 'fp8_e4m3',
            '--prefix_cache', 'true', '--speculative_algorithm', 'dflash',

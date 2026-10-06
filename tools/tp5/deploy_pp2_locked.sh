@@ -8,8 +8,8 @@
 #
 # 锁死项（任一不符即拒绝启动）:
 #   1. Python  : /home/sy/miniconda3/envs/fastllm6/bin/python
-#   2. 构建包  : <项目>/build-sm75/fastllm-defense/tools   (本项目的构建，禁止借用其他项目)
-#   3. 动态库  : <项目>/build-sm75/fastllm-defense/tools/ftllm/libfastllm_tools.so
+#   2. 构建包  : <项目>/build-unified-sm75/tools   (本项目的构建，禁止借用其他项目)
+#   3. 动态库  : <项目>/build-unified-sm75/tools/ftllm/libfastllm_tools.so
 #   4. 十卡    : 按 UUID 锁死 0-9，顺序固定
 #   5. 模型    : /mnt/nvme/Qwen/Qwen3.8-Flash-Next-NVFP4（只读）
 #   6. 参数    : 下方固定，禁止临时改
@@ -25,7 +25,7 @@ set -u
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 PYTHON=/home/sy/miniconda3/envs/fastllm6/bin/python
-BUILD_TOOLS="$ROOT/build-sm75/fastllm-defense/tools"
+BUILD_TOOLS="$ROOT/build-unified-sm75/tools"
 LIB="$BUILD_TOOLS/ftllm/libfastllm_tools.so"
 MODEL=/mnt/nvme/Qwen/Qwen3.8-Flash-Next-NVFP4
 PORT=18100

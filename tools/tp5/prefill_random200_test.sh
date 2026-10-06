@@ -10,7 +10,7 @@ set -u
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 PYTHON=/home/sy/miniconda3/envs/fastllm6/bin/python
-BUILD_TOOLS="$ROOT/build-sm75/fastllm-defense/tools"
+BUILD_TOOLS="$ROOT/build-unified-sm75/tools"
 LIB="$BUILD_TOOLS/ftllm/libfastllm_tools.so"
 MODEL=/mnt/nvme/Qwen/Qwen3.8-Flash-Next-NVFP4
 PROMPT="$ROOT/evidence/pp2-prefill-random200/prompt-random200.txt"

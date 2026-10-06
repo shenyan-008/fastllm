@@ -5,7 +5,7 @@ from urllib import request
 from concurrent.futures import ThreadPoolExecutor,as_completed
 ROOT=Path(__file__).resolve().parents[2]; OUTROOT=ROOT/"evidence/qwen38-27b-load-speedup-20261005"
 MODEL=Path("/mnt/nvme/Qwen/Qwen3.8-27B-FP8"); DRAFT=Path("/mnt/nvme/z-lab/Qwen3.8-27B-DFlash2")
-PY=Path("/home/sy/miniconda3/envs/fastllm5/bin/python"); LIB=ROOT/"build-sm75/fastllm-defense/tools/ftllm/libfastllm_tools.so"
+PY=Path("/home/sy/miniconda3/envs/fastllm5/bin/python"); LIB=ROOT/"build-unified-sm75/tools/ftllm/libfastllm_tools.so"
 PROMPT=ROOT.parent/"测试/prompt.txt"; MARK="部署验收完成，校验码27B-DFlash2可靠。"; MIN_AVAIL=8*1024*1024; MAX_RSS=24*1024*1024
 def digest(p):
  h=hashlib.sha256()
@@ -140,7 +140,7 @@ def run(a,group):
  if any(x["mem"] or x["util"] for x in second["gpus"]) or second["compute"] or memavail()<MIN_AVAIL or portbusy():
   dump(out/"report.json",{"status":"INVALID_GATE","second_gate":second}); return 3
  env=os.environ.copy(); env.update({"CUDA_VISIBLE_DEVICES":",".join(map(str,group)),"CUDA_DEVICE_ORDER":"PCI_BUS_ID","PYTHONUNBUFFERED":"1","FT_TOOLCALL_FORWARD_UNKNOWN_TOOLS":"1","FT_TOOLCALL_COMPAT_MODE":"1","FASTLLM_ACTIVATE_NUMA":"ON","FASTLLM_NUMA_THREADS":"27","FASTLLM_DFLASH_DRAFT_DEVICE":"4","FASTLLM_CUDA_DFLASH_TP_BACKBONE":"force","FASTLLM_MULTIMODAL_PREFIX_CACHE":"1","FASTLLM_CUDA_SERVING_WARMUP":"1","FASTLLM_LOAD_TIMING":"1"})
- env["PYTHONPATH"]=os.pathsep.join([str(ROOT/"build-sm75/fastllm-defense/tools"),"/home/sy/miniconda3/envs/fastllm5/lib/python3.10/site-packages",env.get("PYTHONPATH","")])
+ env["PYTHONPATH"]=os.pathsep.join([str(ROOT/"build-unified-sm75/tools"),"/home/sy/miniconda3/envs/fastllm5/lib/python3.10/site-packages",env.get("PYTHONPATH","")])
  cmd=[str(PY),"-B","-m","ftllm.cli","server",str(MODEL),"--tp","0,1,2,3","--gpu_mem_ratio","0.96","--kv_cache_dtype","fp8_e4m3","--prefix_cache","true","--speculative_algorithm","dflash","--speculative_draft_model_path",str(DRAFT),"--image_embedding_cache","2g","--max_batch","8","--model_name","Qwen3.8-27B-FP8","--low_gpu_mem","--host","0.0.0.0","--port","8080","--startup-progress","ndjson"]
  dump(out/"command.json",{"cmd":cmd,"physical_gpus":group,"lib_sha256":lib_before,"env":{k:env[k] for k in env if k.startswith("FASTLLM_") or k.startswith("FT_TOOLCALL_") or k in ("CUDA_VISIBLE_DEVICES","CUDA_DEVICE_ORDER","PYTHONPATH","PYTHONUNBUFFERED")}})
  log=out/"server.log"; f=log.open("wb"); p=subprocess.Popen(cmd,cwd=ROOT,env=env,stdout=f,stderr=subprocess.STDOUT,start_new_session=True); start=pinfo(p.pid)["start"]; known={str(p.pid):start}; stop=threading.Event(); samples=[]; fatal=[]
