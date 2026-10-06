@@ -2436,6 +2436,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
         exCommit += exMs(commitStart, exNow());
         if (published) ++committed;
         if (published && job.prefetchContext.is_object()) {
+          try {
             // Reuse the existing metadata API; KV format and checkpoint keys
             // stay unchanged. A dangling hint is a safe background miss.
             std::lock_guard<std::mutex> hintGuard(prefetchHintMutex);
@@ -2443,7 +2444,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
             Json hint = Json::object{{"key",job.key},{"length",job.length},{"identity",identity},
                 {"context",job.prefetchContext},{"wall_ns",std::to_string(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count())}};
-            auto hints = store->GetMetadata(hintPrefix + identity).array_items();
+            auto hints = store->GetMetadata(hintPrefix + identity)["hints"].array_items();
             const auto &newTokens = job.prefetchContext["tokens"].array_items();
             const auto &newKeys = job.prefetchContext["keys"].array_items();
             hints.erase(std::remove_if(hints.begin(), hints.end(), [&](const Json &old) {
@@ -2456,7 +2457,12 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
             hints.insert(hints.begin(), std::move(hint));
             if (hints.size() > 8) hints.resize(8);
             while (hints.size() > 1 && Json(hints).dump().size() > (8 << 20)) hints.pop_back();
-            store->PutMetadata(hintPrefix + identity, hints);
+            store->PutMetadata(hintPrefix + identity, Json::object{{"hints",hints}});
+          } catch (const std::exception &error) {
+            // A restart hint supplements an already accepted checkpoint. It
+            // must never mark its immutable KV/chain writer failed.
+            fprintf(stderr,"[Prefix SSD] prefetch hint skipped: %s.\n",error.what());
+          }
         }
         // §⑥ 备菜流水线口径：这里的 true 只代表"已受理"（状态 Json + 暂存分块已移交
         // 后台唯一备菜线程），落盘结果在下一次 reap / 读侧收尾 / 关闭时上报。

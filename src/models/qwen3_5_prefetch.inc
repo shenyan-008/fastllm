@@ -50,7 +50,7 @@ void Qwen35PersistentCache::PrefetchWork() {
     int warmed = 0;
     try {
         const auto hints = store->GetMetadata("restart-prefix-v1:" + identity);
-        for (const auto &hint : hints.array_items()) {
+        for (const auto &hint : hints["hints"].array_items()) {
             { std::lock_guard<std::mutex> lock(prefetchMutex); if (prefetchStopping) break; }
             ResponseContext ctx;
             LoadPrefetchContext(hint["context"],ctx);

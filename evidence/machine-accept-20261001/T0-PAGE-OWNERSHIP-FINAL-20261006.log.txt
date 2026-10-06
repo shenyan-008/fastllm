@@ -1,0 +1,2 @@
+CPU Instruction Info: [AVX2: ON] [AVX512F: OFF] [AVX512_VNNI: OFF] [AVX512_BF16: OFF] [AMX: OFF] 
+T0 page backup ownership/context/media identity: PASS

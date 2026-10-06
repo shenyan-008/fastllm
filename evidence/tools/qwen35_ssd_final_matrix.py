@@ -198,6 +198,10 @@ def main(args):
             'restart_reused':r['restart-first']['statistics']['cached_input_tokens'] > 0,
             'restart_ids_equal':r['restart-first']['token_ids'] == o['cold-A']['token_ids'],
             'pool_compressed':all(x['pool_tokens'] == 8192 for x in (off,on,restart))}
+        logs = {role:(rd/role/'worker.log.txt').read_text(errors='replace') for role in ('off','on','restart')}
+        gates['zero_write_failures'] = all('write_skipped:' not in log and 'drain timeout:' not in log
+            and 'prefetch hint skipped:' not in log for log in logs.values())
+        gates['background_prefetch_used'] = 'prefetch: result=ready' in logs['restart']
         import numpy as np
         for label, left, right in [('on_repeat_logits',rd/'on/logits-cold.f32',rd/'on/logits-repeat.f32'),
                                   ('off_on_logits',rd/'off/logits-cold.f32',rd/'on/logits-cold.f32')]:
