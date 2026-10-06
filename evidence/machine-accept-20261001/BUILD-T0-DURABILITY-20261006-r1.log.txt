@@ -1,0 +1,6 @@
+/usr/bin/c++ -std=c++17 -O2 -pthread -DUSE_CUDA -DUSE_NUMAS -DFASTLLM_DISK_PREFIX_CACHE -I/mnt/nvme/LLM/0925/fastllm/include -I/mnt/nvme/LLM/0925/fastllm/third_party/json11 -I/mnt/nvme/LLM/0925/fastllm/third_party/gguf -I/mnt/nvme/LLM/0925/fastllm/build-fastllm/t0-durability-20261006-r1 /mnt/nvme/LLM/0925/fastllm/evidence/tools/ssd_durable_eviction_probe.cpp -L/mnt/nvme/LLM/0925/fastllm/build-fastllm/tools/ftllm -lfastllm_tools -lsqlite3 -Wl,-rpath,/mnt/nvme/LLM/0925/fastllm/build-fastllm/tools/ftllm -o /mnt/nvme/LLM/0925/fastllm/build-fastllm/t0-durability-20261006-r1/probe
+/mnt/nvme/LLM/0925/fastllm/evidence/tools/ssd_durable_eviction_probe.cpp:15:10: fatal error: sqlite3.h: No such file or directory
+   15 | #include <sqlite3.h>
+      |          ^~~~~~~~~~~
+compilation terminated.
+make: *** [build-fastllm/t0-durability-20261006-r1/Makefile:6: /mnt/nvme/LLM/0925/fastllm/build-fastllm/t0-durability-20261006-r1/probe] Error 1

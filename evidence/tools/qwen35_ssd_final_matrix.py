@@ -199,6 +199,13 @@ def worker(args):
                 # Put the short replay's complete draft-aware checkpoint last
                 # in restart hints, without adding a new test or a new store.
                 infer('restart-seed', corpus['A'])
+                # The previous requests overflowed RAM. Exercise the same
+                # prefix's on-demand disk import, then reclaim its GPU pages
+                # with B and verify SSD-origin RAM promotion on the next A.
+                if args.durability_pressure:
+                    infer('disk-turnover-B', corpus['B'])
+                    infer('disk-revisit-A', corpus['A'])
+                    infer('disk-hot-A', corpus['A'])
         result['drain_ok'] = model.wait_persistent_prefix_cache(30)
         if not result['drain_ok']: raise RuntimeError('persistent writer did not drain')
         result['success'] = True
@@ -299,6 +306,11 @@ def main(args):
                 'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1'})
             # Exercise the product default; no test-side NCCL override.
             env.pop('FASTLLM_CUDA_CUSTOM_ALLREDUCE',None)
+            if args.durability_pressure and role != 'off':
+                # One recurrent snapshot fits, several do not. Temporary
+                # pressure must defer existing writers without request waits.
+                env['FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB'] = '128'
+                env['FASTLLM_PREFIX_CACHE_GPU_PIN_LIMIT_MB'] = '2'
             for key, directory in [('TMPDIR','tmp'),('CUDA_CACHE_PATH','cuda-cache'),
                 ('XDG_CACHE_HOME','xdg-cache'),('TRITON_CACHE_DIR','triton-cache')]:
                 (phase/directory).mkdir()
@@ -307,6 +319,7 @@ def main(args):
                 command = [PY,'-B',str(Path(__file__).resolve()),'--worker',role,
                     '--run-dir',str(phase),'--pool-tokens',str(args.pool_tokens)]
                 if args.baseline_16k: command.append('--baseline-16k')
+                if args.durability_pressure: command.append('--durability-pressure')
                 if args.baseline_16k and role == 'restart':
                     # Capture only the first real post-restart request in this
                     # same final run. CPU perf sampling is unnecessary.
@@ -359,6 +372,7 @@ def main(args):
             gates['512_repeat_ids_equal'] = n['quality-cold']['token_ids'] == n['quality-repeat']['token_ids']
         logs = {role:(rd/role/'worker.log.txt').read_text(errors='replace') for role in ('off','on','restart')}
         failure_markers = ('write_skipped:','capture skipped:','drain timeout:','drain failed:',
+            'write_failed_retained:',
             'prefetch hint skipped:','preserved-not-published:','previous commit failed:',
             'pending commit failed','checkpoint withheld','PRESERVE-FAILED','PRESERVE-FLUSH-FAILED',
             'RESCUE-FLUSH-FAILED','spill failed:')
@@ -382,6 +396,16 @@ def main(args):
                 gates[scene+'_hot_reused'] = n[scene+'-hot']['statistics']['cached_input_tokens'] > 0
             gates['concurrent_ids_equal'] = all(o['concurrent-'+str(i)]['token_ids'] == n['concurrent-'+str(i)]['token_ids']
                                             and len(n['concurrent-'+str(i)]['token_ids']) == 32 for i in range(2))
+            if args.durability_pressure:
+                gates['ram_overflow_observed'] = verdict['spill_counters']['lru_evicted_pages'] > 0
+                gates['same_process_disk_read'] = bool(re.search(
+                    r'prefetch: result=ready tokens=4736 startup=0', logs['on']))
+                gates['ssd_origin_ram_promoted'] = any(int(value) > 0 for value in
+                    re.findall(r'ssd_copies=(\d+)', logs['on']))
+                gates['disk_revisit_ids_equal'] = all(n[name]['token_ids'] == o['cold-A']['token_ids']
+                    for name in ('disk-revisit-A', 'disk-hot-A'))
+                gates['disk_revisit_reused'] = n['disk-revisit-A']['statistics']['cached_input_tokens'] >= 4736
+                gates['disk_hot_reused'] = n['disk-hot-A']['statistics']['cached_input_tokens'] >= 4736
         verdict['gpu_idle'] = idle_windows(rd/'gpu-samples.log.txt',verdict['roles'])
         idle = verdict['gpu_idle']
         gates['cold_idle_not_added'] = idle['on']['cold-A']['sample_count'] > 0 and idle['on']['cold-A']['max_zero_busy_seconds'] <= max(0.25,idle['off']['cold-A']['max_zero_busy_seconds']+0.15)
@@ -420,5 +444,6 @@ if __name__ == '__main__':
     parser.add_argument('--worker',choices=['off','on','restart'])
     parser.add_argument('--pool-tokens',type=int,default=8192)
     parser.add_argument('--baseline-16k',action='store_true')
+    parser.add_argument('--durability-pressure',action='store_true')
     parsed = parser.parse_args()
     raise SystemExit(worker(parsed) if parsed.worker else main(parsed))
