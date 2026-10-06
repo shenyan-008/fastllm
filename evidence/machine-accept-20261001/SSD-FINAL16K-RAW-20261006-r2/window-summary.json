@@ -1,0 +1,80 @@
+{
+  "run": "final16k-20261006-r2-default-reduction",
+  "head": "5af95fcfaedc7760509cb82b37ddd7e143174683\n",
+  "library_sha256": "857342f4e79ff4f53e02ae13a2a508da42650c5de36950fc3ad4a9a5b54de983",
+  "all_pass": true,
+  "failed_gates": {},
+  "historical_window_seconds": 3.94,
+  "all_five_zero_utilization_sample_seconds": 0.0,
+  "all_five_sample_count": 26,
+  "all_five_request_windows": {
+    "off": {
+      "cold-A": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 102
+      },
+      "hot-A": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 17
+      },
+      "cold-B": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 17
+      },
+      "ram-A": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 17
+      }
+    },
+    "on": {
+      "cold-A": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 104
+      },
+      "hot-A": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 18
+      },
+      "cold-B": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 17
+      },
+      "ram-A": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 17
+      }
+    },
+    "restart": {
+      "restart-first": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 26
+      },
+      "restart-hot": {
+        "max_zero_busy_seconds": 0.0,
+        "sample_count": 19
+      }
+    }
+  },
+  "cuda_no_kernel": {
+    "max_idle_seconds": 0.356430063,
+    "longest_gap_request_start_seconds": 0.0,
+    "first_activity_seconds": 0.356430063,
+    "interval_count": 188787
+  },
+  "cuda_no_kernel_or_transfer": {
+    "max_idle_seconds": 0.107138775,
+    "longest_gap_request_start_seconds": 0.0,
+    "first_activity_seconds": 0.107138775,
+    "interval_count": 218648
+  },
+  "restart_ttft_seconds": 0.5160746574401855,
+  "restart_seconds": 3.0431430339813232,
+  "restart_cached_tokens": 16000,
+  "timeline_clock": {
+    "session_monotonic_ns": 1114326641947,
+    "request_start_ns": 48209583,
+    "request_end_ns": 3091350519,
+    "direct_request_monotonic": true
+  },
+  "measurement_limitation": "Utilization sampling and CUDA activity gaps have different resolutions; profiling may affect timing."
+}
