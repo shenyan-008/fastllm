@@ -1,0 +1,177 @@
+[  4%] Building CXX object CMakeFiles/fastllm_tools.dir/src/fastllm.cpp.o
+[  4%] Building CXX object CMakeFiles/fastllm_tools.dir/src/model.cpp.o
+[  4%] Building CXX object CMakeFiles/fastllm_tools.dir/src/contextconfig.cpp.o
+[  4%] Building CXX object CMakeFiles/fastllm_tools.dir/src/devices/disk/diskdevice.cpp.o
+[  8%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/graphllm.cpp.o
+[  8%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/chatglm.cpp.o
+[  8%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/llama.cpp.o
+[  8%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/qwen.cpp.o
+[  8%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/basellm.cpp.o
+[  8%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/moss.cpp.o
+[ 12%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/basellmkvmem.cpp.o
+[ 12%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/glm.cpp.o
+[ 12%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/minicpm.cpp.o
+[ 12%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/internlm2.cpp.o
+[ 12%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/minicpm3.cpp.o
+[ 12%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/moe.cpp.o
+[ 16%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/deepseekv2.cpp.o
+[ 16%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/deepseekv4.cpp.o
+[ 16%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/bert.cpp.o
+[ 16%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/deepseekv41.cpp.o
+[ 16%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/deepseekv41_vision.cpp.o
+[ 16%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/deepseekv41_dspark.cpp.o
+[ 16%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/phi3.cpp.o
+[ 16%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/dots3_note.cpp.o
+[ 20%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/xlmroberta.cpp.o
+[ 20%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/cogvlm.cpp.o
+[ 20%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/qwen3.cpp.o
+[ 20%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/qwen3_moe.cpp.o
+[ 20%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/qwen3_next.cpp.o
+[ 20%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/qwen4_exp.cpp.o
+[ 24%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/kimi_k3.cpp.o
+[ 24%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/hy_v3.cpp.o
+[ 24%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/naive_n05_history.cpp.o
+[ 24%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/naive_n05_draft.cpp.o
+[ 24%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/minimax.cpp.o
+[ 24%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/naive_n05_flash.cpp.o
+/mnt/nvme/LLM/0925/fastllm/src/fastllm.cpp: In member function ‘void fastllm::Data::Expansion(const std::vector<int>&)’:
+/mnt/nvme/LLM/0925/fastllm/src/fastllm.cpp:2472:85: warning: format ‘%d’ expects argument of type ‘int’, but argument 2 has type ‘__gnu_cxx::__alloc_traits<std::allocator<long unsigned int>, long unsigned int>::value_type’ {aka ‘long unsigned int’} [-Wformat=]
+ 2472 |                     for (int di = 0; di < (int)this->strides.size(); di++) printf("%d%s", this->strides[di], di + 1 < (int)this->strides.size() ? "," : "");
+      |                                                                                    ~^
+      |                                                                                     |
+      |                                                                                     int
+      |                                                                                    %ld
+[ 24%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/hunyuan.cpp.o
+[ 24%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/ernie4_5.cpp.o
+[ 24%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/pangu_moe.cpp.o
+[ 28%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/glm4_moe.cpp.o
+[ 28%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/glm5_moe_dsa.cpp.o
+[ 28%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/glm5_next.cpp.o
+[ 28%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/gpt_oss.cpp.o
+[ 28%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/minimax_m2.cpp.o
+[ 28%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/qwen2.cpp.o
+[ 28%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/qwen3_5.cpp.o
+[ 32%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/gemma4.cpp.o
+[ 32%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/step3p5.cpp.o
+[ 32%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/laguna.cpp.o
+[ 32%] Building CXX object CMakeFiles/fastllm_tools.dir/third_party/gguf/gguf.cpp.o
+[ 32%] Building CXX object CMakeFiles/fastllm_tools.dir/third_party/gguf/ggml-quant.cpp.o
+[ 32%] Building CXX object CMakeFiles/fastllm_tools.dir/third_party/gguf/ggml-iqk.cpp.o
+[ 36%] Building CXX object CMakeFiles/fastllm_tools.dir/third_party/gguf/ggml-dequantize.cpp.o
+[ 36%] Building CXX object CMakeFiles/fastllm_tools.dir/third_party/gguf/gguf-adapter.cpp.o
+[ 36%] Building CXX object CMakeFiles/fastllm_tools.dir/src/devices/cpu/avx512bf16.cpp.o
+[ 40%] Building CXX object CMakeFiles/fastllm_tools.dir/src/devices/cpu/cpudevice.cpp.o
+In file included from /mnt/nvme/LLM/0925/fastllm/src/models/qwen3_5.cpp:9245:
+/mnt/nvme/LLM/0925/fastllm/src/models/qwen3_5_persistent.inc:278:12: warning: ‘fastllm::Qwen35PersistentCache::Job’ has a field ‘std::shared_ptr<fastllm::{anonymous}::Qwen35LinearPrefixSnapshot> fastllm::Qwen35PersistentCache::Job::snapshot’ whose type has internal linkage [-Wsubobject-linkage]
+  278 |     struct Job {
+      |            ^~~
+[ 40%] Building CXX object CMakeFiles/fastllm_tools.dir/src/devices/cpu/kimi_k3_ops.cpp.o
+[ 40%] Building CXX object CMakeFiles/fastllm_tools.dir/src/devices/cpu/linear.cpp.o
+[ 44%] Building CXX object CMakeFiles/fastllm_tools.dir/src/blocks/attentionpagedblock.cpp.o
+[ 48%] Building CXX object CMakeFiles/fastllm_tools.dir/src/blocks/llmsamplingblock.cpp.o
+[ 48%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/graph/fastllmjson.cpp.o
+[ 48%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/graph/gemma2.cpp.o
+[ 48%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/graph/minicpm3.cpp.o
+[ 48%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/graph/phi3.cpp.o
+[ 48%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/graph/qwen2.cpp.o
+[ 52%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/graph/telechat.cpp.o
+[ 52%] Building CXX object CMakeFiles/fastllm_tools.dir/src/utils/disk_prefix_cache.cpp.o
+[ 52%] Building CXX object CMakeFiles/fastllm_tools.dir/src/devices/numas/numasdevice.cpp.o
+[ 52%] Building CUDA object CMakeFiles/fastllm_tools.dir/src/devices/cuda/fastllm-ggml-cuda.cu.o
+[ 52%] Building CUDA object CMakeFiles/fastllm_tools.dir/src/devices/cuda/fastllm-gguf-t8-extended.cu.o
+[ 52%] Building CUDA object CMakeFiles/fastllm_tools.dir/src/devices/cuda/fastllm-gguf-t8-tiled.cu.o
+[ 52%] Building CUDA object CMakeFiles/fastllm_tools.dir/src/devices/cuda/fastllm-gguf-planar-t8.cu.o
+[ 52%] Building CUDA object CMakeFiles/fastllm_tools.dir/src/devices/cuda/fastllm-gguf-planar.cu.o
+[ 52%] Building CUDA object CMakeFiles/fastllm_tools.dir/src/devices/cuda/fastllm-gguf-planar-mixed.cu.o
+[ 56%] Building CUDA object CMakeFiles/fastllm_tools.dir/src/devices/cuda/gguf_mmq/fastllm-gguf-mmq.cu.o
+[ 56%] Building CUDA object CMakeFiles/fastllm_tools.dir/src/devices/cuda/gguf_mmq/fastllm-gguf-moe-stream.cu.o
+[ 60%] Building CUDA object CMakeFiles/fastllm_tools.dir/src/devices/cuda/linear/fastllm-rmsnorm-small-linear.cu.o
+[ 64%] Building CUDA object CMakeFiles/fastllm_tools.dir/src/devices/cuda/moe/fastllm-moe-cache.cu.o
+[ 64%] Building CUDA object CMakeFiles/fastllm_tools.dir/src/devices/cuda/moe/fastllm-moe-gguf-cache.cu.o
+[ 68%] Building CUDA object CMakeFiles/fastllm_tools.dir/src/devices/multicuda/fastllm-multicuda.cu.o
+[ 68%] Building CXX object CMakeFiles/fastllm_tools.dir/src/devices/multicuda/multicudadevice.cpp.o
+[ 68%] Building CXX object CMakeFiles/fastllm_tools.dir/tools/src/pytools.cpp.o
+/mnt/nvme/LLM/0925/fastllm/include/devices/numas/numasdevice.h(29): warning #611-D: overloaded virtual function "fastllm::BaseDevice::Malloc" is only partially overridden in class "fastllm::NumasDevice"
+      class NumasDevice : BaseDevice {
+            ^
+
+Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+
+/mnt/nvme/LLM/0925/fastllm/include/devices/numas/numasdevice.h(29): warning #611-D: overloaded virtual function "fastllm::BaseDevice::CopyDataToCPU" is only partially overridden in class "fastllm::NumasDevice"
+      class NumasDevice : BaseDevice {
+            ^
+
+/mnt/nvme/LLM/0925/fastllm/include/devices/numas/numasdevice.h(29): warning #611-D: overloaded virtual function "fastllm::BaseDevice::CopyDataFromCPU" is only partially overridden in class "fastllm::NumasDevice"
+      class NumasDevice : BaseDevice {
+            ^
+
+/mnt/nvme/LLM/0925/fastllm/src/devices/multicuda/fastllm-multicuda.cu(1661): warning #177-D: variable "cudaScales" was declared but never referenced
+              float *cudaScales;
+                     ^
+
+Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+
+/mnt/nvme/LLM/0925/fastllm/src/devices/multicuda/fastllm-multicuda.cu(1662): warning #177-D: variable "cudaMins" was declared but never referenced
+              float *cudaMins;
+                     ^
+
+/mnt/nvme/LLM/0925/fastllm/src/devices/multicuda/fastllm-multicuda.cu(1663): warning #177-D: variable "cudaZeropoints" was declared but never referenced
+              uint8_t *cudaZeropoints;
+                       ^
+
+/mnt/nvme/LLM/0925/fastllm/src/devices/multicuda/fastllm-multicuda.cu(1789): warning #177-D: variable "cudaScales" was declared but never referenced
+                  float *cudaScales;
+                         ^
+
+/mnt/nvme/LLM/0925/fastllm/src/devices/multicuda/fastllm-multicuda.cu(1790): warning #177-D: variable "cudaMins" was declared but never referenced
+                  float *cudaMins;
+                         ^
+
+/mnt/nvme/LLM/0925/fastllm/src/devices/multicuda/fastllm-multicuda.cu(1791): warning #177-D: variable "cudaZeropoints" was declared but never referenced
+                  uint8_t *cudaZeropoints;
+                           ^
+
+/mnt/nvme/LLM/0925/fastllm/src/devices/multicuda/fastllm-multicuda.cu(2087): warning #177-D: variable "deviceWeightData" was declared but never referenced
+          void *deviceWeightData;
+                ^
+
+/mnt/nvme/LLM/0925/fastllm/include/devices/numas/numasdevice.h(29): warning #611-D: overloaded virtual function "fastllm::BaseDevice::Malloc" is only partially overridden in class "fastllm::NumasDevice"
+      class NumasDevice : BaseDevice {
+            ^
+
+Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+
+/mnt/nvme/LLM/0925/fastllm/include/devices/numas/numasdevice.h(29): warning #611-D: overloaded virtual function "fastllm::BaseDevice::CopyDataToCPU" is only partially overridden in class "fastllm::NumasDevice"
+      class NumasDevice : BaseDevice {
+            ^
+
+/mnt/nvme/LLM/0925/fastllm/include/devices/numas/numasdevice.h(29): warning #611-D: overloaded virtual function "fastllm::BaseDevice::CopyDataFromCPU" is only partially overridden in class "fastllm::NumasDevice"
+      class NumasDevice : BaseDevice {
+            ^
+
+[ 68%] Linking CXX shared library tools/ftllm/libfastllm_tools.so
+[100%] Built target fastllm_tools
+Building CXX object CMakeFiles/disk_prefix_coordinator_contract_test.dir/test/basic/test_disk_prefix_coordinator_contract.cpp.o
+Building CXX object CMakeFiles/disk_prefix_coordinator_contract_test.dir/src/utils/disk_prefix_write_coordinator.cpp.o
+Linking CXX executable disk_prefix_coordinator_contract_test
+Built target disk_prefix_coordinator_contract_test
+[  0%] Building CXX object CMakeFiles/disk_prefix_store_test.dir/test/basic/test_disk_prefix_store_v4.cpp.o
+[  0%] Building CXX object CMakeFiles/disk_prefix_store_test.dir/src/utils/disk_prefix_write_coordinator.cpp.o
+[  0%] Building CXX object CMakeFiles/disk_prefix_store_test.dir/src/utils/disk_prefix_format_v4.cpp.o
+[  0%] Building CXX object CMakeFiles/disk_prefix_store_test.dir/src/utils/disk_prefix_cache.cpp.o
+[  0%] Building CXX object CMakeFiles/disk_prefix_store_test.dir/src/utils/disk_prefix_storage_config.cpp.o
+[100%] Building CXX object CMakeFiles/disk_prefix_store_test.dir/third_party/json11/json11.cpp.o
+[100%] Linking CXX executable disk_prefix_store_test
+[100%] Built target disk_prefix_store_test
+[  0%] Building CXX object CMakeFiles/disk_prefix_hostlimit_test.dir/test/basic/test_disk_prefix_hostlimit.cpp.o
+[  0%] Building CXX object CMakeFiles/disk_prefix_hostlimit_test.dir/src/utils/disk_prefix_write_coordinator.cpp.o
+[  0%] Building CXX object CMakeFiles/disk_prefix_hostlimit_test.dir/src/utils/disk_prefix_format_v4.cpp.o
+[100%] Building CXX object CMakeFiles/disk_prefix_hostlimit_test.dir/third_party/json11/json11.cpp.o
+[100%] Building CXX object CMakeFiles/disk_prefix_hostlimit_test.dir/src/utils/disk_prefix_storage_config.cpp.o
+[100%] Building CXX object CMakeFiles/disk_prefix_hostlimit_test.dir/src/utils/disk_prefix_cache.cpp.o
+[100%] Linking CXX executable disk_prefix_hostlimit_test
+[100%] Built target disk_prefix_hostlimit_test
+[  0%] Building CXX object CMakeFiles/disk_prefix_format_test.dir/test/basic/test_disk_prefix_format_v4.cpp.o
+[100%] Building CXX object CMakeFiles/disk_prefix_format_test.dir/src/utils/disk_prefix_format_v4.cpp.o
+[100%] Linking CXX executable disk_prefix_format_test
+[100%] Built target disk_prefix_format_test

@@ -1,0 +1,2 @@
+cmake -DCMAKE_CUDA_ARCHITECTURES=75 -DUSE_CUDA=ON -DUSE_NUMAS=ON -DUNIT_TEST=ON ..
+make -j36 fastllm_tools disk_prefix_coordinator_contract_test disk_prefix_store_test disk_prefix_hostlimit_test disk_prefix_format_test
