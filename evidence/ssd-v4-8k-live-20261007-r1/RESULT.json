@@ -1,0 +1,94 @@
+{
+  "branch": "codex/v4-only-ssd-8k-live",
+  "head": "d0114ffabb1c67f3f4648345fa9ca84506b096a7",
+  "library": "/mnt/nvme/LLM/0925/fastllm/build-v4-only-8k-sm75/tools/ftllm/libfastllm_tools.so",
+  "library_sha256": "23fa8fced0dea6b005b3deb92fe3542af46b6ed7a8537d99bfe4ac09802fbc31",
+  "build": {
+    "cuda": true,
+    "sm75": true,
+    "parallel": 36,
+    "target": "fastllm_tools",
+    "error_count": 0
+  },
+  "service": {
+    "unit": "fastllm-v4-8k-live-20261007-105246.service",
+    "monitor_unit": "fastllm-v4-8k-live-20261007-105246-monitor.service",
+    "api": "http://127.0.0.1:8080/v1",
+    "storage_version": 4,
+    "format_file": "fastllm-prefix-v4 manifest-tree-1",
+    "context_tokens": 262144,
+    "test_prompt_content_tokens": 8198,
+    "api_prompt_tokens": 8210,
+    "cache_root": "/mnt/nvme/LLM/0925/fastllm/evidence/ssd-v4-8k-live-20261007-r1/cache/v4",
+    "disk_quota_gib": 256,
+    "ready_event": true
+  },
+  "cold": {
+    "usage": {
+      "prompt_tokens": 8210,
+      "total_tokens": 8212,
+      "completion_tokens": 2,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "missed_tokens": 8210
+      }
+    },
+    "choice": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "收到。",
+          "reasoning_content": null,
+          "tool_calls": null
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "http_status": 200,
+    "elapsed_seconds": 4.96
+  },
+  "hot": {
+    "usage": {
+      "prompt_tokens": 8210,
+      "total_tokens": 8212,
+      "completion_tokens": 2,
+      "prompt_tokens_details": {
+        "cached_tokens": 8192,
+        "missed_tokens": 18
+      }
+    },
+    "choice": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "收到。",
+          "reasoning_content": null,
+          "tool_calls": null
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "http_status": 200,
+    "elapsed_seconds": 0.25
+  },
+  "assertions": {
+    "cold_ok": true,
+    "hot_ok": true,
+    "output_equal": true,
+    "hot_cached_tokens": 8192,
+    "hot_missed_tokens": 18,
+    "post_count": 2,
+    "log_errors": []
+  },
+  "cache_sizes": {
+    "catalog.sqlite3": 69632,
+    ".append": 0,
+    "FORMAT": 34,
+    "catalog.sqlite3-wal": 2105352,
+    "control.log": 588582912,
+    "catalog.sqlite3-shm": 32768,
+    ".lifecycle": 0
+  }
+}

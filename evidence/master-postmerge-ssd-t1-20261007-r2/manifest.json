@@ -1,0 +1,20 @@
+{
+  "library_sha256": "7cc73ab5dc246f7bc0b6a32afa14522219cb3fd93a5aa48f7cb0bb074d081bf5",
+  "head": "0b0a80bfb350d31b15ecad820064d362c6896c3e\n",
+  "tier": "T1",
+  "tokens": 8192,
+  "target_tp": "0,1,2,3",
+  "batch_prefill": false,
+  "T0_applicable": false,
+  "reason": "real KV transport, restart and outputs require CUDA",
+  "roles": [
+    "off",
+    "on",
+    "restart"
+  ],
+  "prefix_cache": true,
+  "ssd_read_on_request": false,
+  "collective_control": "product default",
+  "gpu_sample_ms": 100,
+  "historical_body_sha256": null
+}

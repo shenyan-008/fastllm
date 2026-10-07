@@ -1,0 +1,3390 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3950f7e5..574665d9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -238,9 +238,8 @@ set(FASTLLM_CXX_SOURCES src/fastllm.cpp src/device.cpp src/model.cpp src/context
+ 
+ if (OpenSSL_FOUND AND SQLite3_FOUND AND UNIX AND NOT APPLE)
+     list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_cache.cpp)
+-    # v3/v4 存储版本协商 + legacy v3 只读挂载（SSD_CACHE_REWRITE_PLAN.md §10.1.1/§12/§13.1）
++    # v4-only storage configuration and capability negotiation.
+     list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_storage_config.cpp)
+-    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_legacy_v3_reader.cpp)
+     # v4 记录/对象表/manifest 节点编解码（SSD_CACHE_REWRITE_PLAN.md §10.1/§10.2）
+     list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_format_v4.cpp)
+     # 写盘协调器：非阻塞准入、固定哈希池、按序消费、预算/生命周期（§6/§7）
+@@ -943,28 +942,6 @@ if (UNIT_TEST)
+     endif()
+     # ---- SSD 持久前缀缓存单测（移植自源仓库）----
+     if (OpenSSL_FOUND AND SQLite3_FOUND AND UNIX AND NOT APPLE)
+-        add_executable(disk_prefix_cache_test test/basic/test_disk_prefix_cache.cpp
+-            src/utils/disk_prefix_cache.cpp
+-            src/utils/disk_prefix_format_v4.cpp
+-            src/utils/disk_prefix_legacy_v3_reader.cpp
+-            src/utils/disk_prefix_storage_config.cpp
+-            third_party/json11/json11.cpp)
+-        target_link_libraries(disk_prefix_cache_test PRIVATE OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
+-        target_compile_definitions(disk_prefix_cache_test PRIVATE FASTLLM_DISK_PREFIX_CACHE_TESTING=1)
+-        add_test(NAME disk_prefix_cache COMMAND disk_prefix_cache_test)
+-        set_tests_properties(disk_prefix_cache PROPERTIES TIMEOUT 90)
+-
+-        # v3/v4 存储版本协商层（capability/config、legacy v3 只读、预检顺序）。
+-        # 纯 CPU，不依赖 CUDA/模型/服务，是 P2/P3 接线前的硬门测试。
+-        add_executable(disk_prefix_storage_test test/basic/test_disk_prefix_storage.cpp
+-            src/utils/disk_prefix_storage_config.cpp
+-            src/utils/disk_prefix_legacy_v3_reader.cpp
+-            third_party/json11/json11.cpp)
+-        target_include_directories(disk_prefix_storage_test PRIVATE include)
+-        target_link_libraries(disk_prefix_storage_test PRIVATE OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
+-        add_test(NAME disk_prefix_storage COMMAND disk_prefix_storage_test)
+-        set_tests_properties(disk_prefix_storage PROPERTIES TIMEOUT 60)
+-
+         # 写盘协调器接口与失败合同（P1 先冻结接口；纯头文件，无实现依赖）。
+         add_executable(disk_prefix_coordinator_contract_test
+             test/basic/test_disk_prefix_coordinator_contract.cpp
+@@ -979,7 +956,6 @@ if (UNIT_TEST)
+             src/utils/disk_prefix_write_coordinator.cpp
+             src/utils/disk_prefix_cache.cpp
+             src/utils/disk_prefix_format_v4.cpp
+-            src/utils/disk_prefix_legacy_v3_reader.cpp
+             src/utils/disk_prefix_storage_config.cpp
+             third_party/json11/json11.cpp)
+         target_include_directories(disk_prefix_store_test PRIVATE include)
+@@ -994,7 +970,6 @@ if (UNIT_TEST)
+             src/utils/disk_prefix_write_coordinator.cpp
+             src/utils/disk_prefix_cache.cpp
+             src/utils/disk_prefix_format_v4.cpp
+-            src/utils/disk_prefix_legacy_v3_reader.cpp
+             src/utils/disk_prefix_storage_config.cpp
+             third_party/json11/json11.cpp)
+         target_include_directories(disk_prefix_hostlimit_test PRIVATE include)
+diff --git a/include/utils/disk_prefix_cache.h b/include/utils/disk_prefix_cache.h
+index c1b631e2..1039be33 100644
+--- a/include/utils/disk_prefix_cache.h
++++ b/include/utils/disk_prefix_cache.h
+@@ -3,7 +3,6 @@
+ 
+ #ifdef FASTLLM_DISK_PREFIX_CACHE
+ #include "json11.hpp"
+-#include "utils/disk_prefix_legacy_v3_reader.h"
+ #include "utils/disk_prefix_write_coordinator.h"
+ #include <climits>
+ #include <cstddef>
+@@ -16,20 +15,17 @@
+ #include <vector>
+ 
+ namespace fastllm {
+-// Immutable checksummed prefix records and complete atomic checkpoints. v3 keeps
+-// payloads in append-only, offset-addressed container files; SQLite is only the
+-// compact catalog and can be rebuilt/removed without creating one inode per
+-// tensor.
++// Immutable checksummed prefix records and complete atomic checkpoints backed by
++// the v4 manifest-tree store.
+ class DiskPrefixCache {
+     struct Impl;
+ public:
+     using Json = json11::Json;
+-    static constexpr int Version = 3;
++    static constexpr int Version = 4;
+     static constexpr size_t ChunkBytes = 8 << 20;
+-    static constexpr size_t DefaultContainerBytes = size_t(2) << 30;
+     static constexpr size_t MaxMetadataBytes = 64 << 20;
+-    // Independent of FILE_BYTES and checkpoint size. All packing/read workers
+-    // share this bound rather than allocating a whole container.
++    // All packing/read workers share this bound rather than allocating a whole
++    // checkpoint payload at once.
+     static constexpr size_t BatchBytes = 32 << 20;
+     struct Checkpoint {
+         std::string key, identity, familyIdentity, kind, kvDtype, provenance;
+@@ -104,19 +100,15 @@ public:
+         // unpublished state and rolls back if a subsequent chunk fails.
+         void ReadBytes(const Json &chunks, size_t expected,
+             const std::function<void(size_t, const char *, size_t)> &write);
+-        // Sorts all extents by container/offset, coalesces bounded ranges, and
+-        // verifies on bounded I/O workers. Callbacks run on the calling thread.
++        // Verifies bounded object reads on I/O workers. Callbacks run on the
++        // calling thread.
+         void ReadMany(const std::vector<Request> &requests);
+         uint64_t ReadBytesCount() const;
+     };
+     DiskPrefixCache(const std::string &directory, const std::string &identity,
+                     uint64_t limitBytes = uint64_t(256) << 30,
+                     const std::string &familyIdentity = "",
+-                    uint64_t containerBytes = DefaultContainerBytes,
+-                    int ioThreads = 4,
+-                    // v4 mode backs this exact public interface with the v4
+-                    // manifest-tree store instead of the legacy v3 containers.
+-                    bool storageV4 = false);
++                    int ioThreads = 4);
+     ~DiskPrefixCache();
+     DiskPrefixCache(const DiskPrefixCache &) = delete;
+     DiskPrefixCache &operator=(const DiskPrefixCache &) = delete;
+@@ -149,8 +141,6 @@ public:
+     // 启动自检转发（v4 模式生效）：报告"写了但恢复不了"的检查点。
+     void SelfCheckStorage();
+     std::filesystem::path Directory() const;
+-    uint64_t ContainerLimitBytes() const;
+-    uint64_t ContainerCount() const;
+     void PutMetadata(const std::string &key, const Json &value);
+     Json GetMetadata(const std::string &key) const;
+     Json CapacityStatus() const;
+@@ -169,11 +159,11 @@ public:
+     // 从不清零全局计数；调用方自行与上一次快照做差，避免并行任务互相清零。
+     static Json StoreProfileSnapshot();
+     // §14：v4 存储层结构化诊断（对象打包/索引事务/目录同步耗时、重建分类计数、
+-    // 运行时 sqlite 同步档位）。v3 模式返回空对象；纯只读诊断，不影响写入。
++    // 运行时 sqlite 同步档位）。纯只读诊断，不影响写入。
+     // drain=true（默认）先做读侧收尾，保证计数与 live_* 覆盖已受理的提交；
+     // 热路径（模型每检查点的 export-profile）传 false，避免把刚建立的后台重叠抵消。
+     Json StorageProfile(bool drain = true) const;
+-    // P3 修复 B（2026-10-01）：v4 存储“已受理未持久化”的在途字节（v3 模式返回 0）。
++    // v4 存储“已受理未持久化”的在途字节。
+     uint64_t InFlightBytes() const;
+     // §保最新（2026-10-01，2026-10-05 修正语义）：**只归还主机额度（会计），不丢弃作业**。
+     // 选中最老的一个"已受理未持久化、且额度尚未归还"的作业，归还其 heldBytes 让最新检查点
+@@ -190,8 +180,7 @@ private:
+ 
+ // v4 manifest-tree store (SSD_CACHE_REWRITE_PLAN.md §10/§11).
+ //
+-// Independent of the legacy v3 container implementation: objects and control
+-// records are appended to one v4 control log and the SQLite catalog is only a
++// Objects and control records are appended to one v4 control log and the SQLite catalog is only a
+ // projection that can be rebuilt from that log. Nothing becomes visible until
+ // the COMMIT record is durable, and an unfinished tail is never published.
+ class DiskPrefixV4Store {
+@@ -236,7 +225,7 @@ public:
+     // “不过滤 identity”，等价于历史行为。
+     bool Load(const std::string &key, std::string &identity,
+               std::vector<std::string> &objectBytes, std::string &error);
+-    // S2-4（对标业界：v3 的查询本来就走 SQL 过滤，v4 一度退化成“全表遍历 + 逐条
++    // S2-4：v4 查询走 SQL 过滤，不退化成“全表遍历 + 逐条
+     // Json::parse”）：带期望 identity 的加载重载。旧签名只按 key 取“最新 sequence”的
+     // root，同一 key 属于不同 identity 时会解析到别人的 root；新代码必须把 identity
+     // 传下来（ReadSession::Load 的 id）。
+@@ -279,7 +268,7 @@ public:
+     // 差额见 Profile() 的 resident_quota_released_bytes；准入语义不变（取消本就是为了让最新
+     // 检查点能进，不因此收紧）。
+     bool CancelOldestPending(uint64_t *freedBytes, std::string &error);
+-    // §14：提交段分项计时入口（供 v3 外壳在同一次提交里累加）。
++    // §14：提交段分项计时入口。
+     void AddMetadataTiming(uint64_t refWalkNs, uint64_t encodeNs, uint64_t hashNs, size_t bytes);
+     void AddPrecheckTiming(uint64_t scanNs);
+     void AddActorWaitTiming(uint64_t waitNs);
+@@ -301,7 +290,7 @@ public:
+         int length = 0;
+         uint64_t createdNs = 0;
+     };
+-    // S2-4：v4 查询改走 SQL（JOIN roots 限定 live），与 v3 的 SQL 过滤口径一致。
++    // S2-4：v4 查询改走 SQL（JOIN roots 限定 live）。
+     std::vector<int> CheckpointLengths(const std::string &familyIdentity, int maxLength,
+                                        const std::string &kind) const;
+     std::vector<CheckpointRow> ListCheckpoints(const std::string &exactIdentity,
+@@ -353,7 +342,7 @@ public:
+     // 引用遍历(CollectRefs)、摘要(Digest)、描述符构造、预检扫描、对象装配与
+     // root 清单登记（含只引用对象）全部在后台备菜线程上按受理顺序完成，再投递给
+     // 唯一的写盘 actor。磁盘格式、记录布局、清单语义一律不变。
+-    // defaultFamily：状态 Json 缺 family_identity 时使用的家族名（v3 外壳传入）。
++    // defaultFamily：状态 Json 缺 family_identity 时使用的家族名。
+     // 语义：true 只代表"已受理"，持久化结果在 ReapCheckpoint / 读侧收尾 / 关服收尾上报。
+     bool SubmitStaged(const std::string &key, const std::string &identity,
+                       const std::string &defaultFamily, DiskPrefixCache::Json state,
+@@ -425,11 +414,6 @@ private:
+ public:
+     // Durable key/value metadata (startup identity, cost profile, ...).
+     bool PutMetadata(const std::string &key, const std::string &value, std::string &error);
+-    // §12：把旧 v3 检查点迁移进本 v4 存储——通过 LegacyV3Reader 逐对象校验后，
+-    // 在**本 v4 目录**重新提交。旧目录全程只读；迁移中断只会留下 v4 未引用对象，
+-    // 不会改变旧目录的命中结果。
+-    bool ImportLegacy(const LegacyV3Reader &reader, const std::string &key,
+-                      const std::string &identity, std::string &error);
+     bool GetMetadata(const std::string &key, std::string &value, std::string &error);
+ };
+ } // namespace fastllm
+diff --git a/include/utils/disk_prefix_legacy_v3_reader.h b/include/utils/disk_prefix_legacy_v3_reader.h
+deleted file mode 100644
+index 96e388cf..00000000
+--- a/include/utils/disk_prefix_legacy_v3_reader.h
++++ /dev/null
+@@ -1,58 +0,0 @@
+-#ifndef FASTLLM_DISK_PREFIX_LEGACY_V3_READER_H
+-#define FASTLLM_DISK_PREFIX_LEGACY_V3_READER_H
+-
+-#include <cstdint>
+-#include <map>
+-#include <memory>
+-#include <string>
+-#include <vector>
+-
+-namespace fastllm {
+-
+-// Read-only facade over a legacy v3 prefix-cache root.
+-//
+-// It exists so that mounting an old v3 directory for hits never reaches the
+-// writing DiskPrefixCache implementation: no PrivateDirectory, no FORMAT
+-// creation, no Recover, no ReapDeadWriters, no PutMetadata, no reservation or
+-// pin bookkeeping. The catalog is opened with SQLITE_OPEN_READONLY, so every
+-// write path fails inside SQLite itself rather than by convention.
+-//
+-// It deliberately does not scan a parent directory for candidates: the caller
+-// must name one exact root, taken from the user-approved legacy_roots config.
+-class LegacyV3Reader {
+-    struct Impl;
+-    std::unique_ptr<Impl> impl;
+-    explicit LegacyV3Reader(std::unique_ptr<Impl> impl);
+-public:
+-    struct Checkpoint {
+-        std::string key, identity, family, kind, dtype, provenance, prefix;
+-        int length = 0;
+-        uint64_t bytes = 0, createdNs = 0;
+-    };
+-
+-    // Opens `root` read-only. `expectedFamily` is the current model's family
+-    // identity digest; the legacy catalog must not hold any checkpoint for a
+-    // different family, otherwise the mount is refused with
+-    // legacy_identity_mismatch. Never creates or repairs anything; a missing or
+-    // damaged catalog is reported as legacy_catalog_open / legacy_catalog_query
+-    // and must be rebuilt on an authorised copy, not in place.
+-    static std::unique_ptr<LegacyV3Reader> Open(const std::string &root,
+-                                                const std::string &expectedFamily,
+-                                                std::string &error);
+-    ~LegacyV3Reader();
+-    LegacyV3Reader(const LegacyV3Reader &) = delete;
+-    LegacyV3Reader &operator=(const LegacyV3Reader &) = delete;
+-
+-    const std::string &Root() const;
+-    uint64_t CheckpointCount() const;
+-    std::vector<Checkpoint> ListCheckpoints(int maxLength,
+-                                            const std::string &kind = "prefix") const;
+-    // 读取并**逐对象重算 SHA256** 校验一个旧检查点（§12：后台按需读取并验证旧 refs）。
+-    // descriptor 是 catalog 中保存的 state 描述；objects 为 hash→已校验字节。
+-    // 全程只读：不写 catalog/pins/metadata，也不改动容器文件。
+-    bool ReadCheckpoint(const std::string &key, std::string &descriptor,
+-                        std::map<std::string, std::string> &objects, std::string &error) const;
+-};
+-
+-} // namespace fastllm
+-#endif
+diff --git a/include/utils/disk_prefix_storage_config.h b/include/utils/disk_prefix_storage_config.h
+index bfc0d7dd..01f8dbc2 100644
+--- a/include/utils/disk_prefix_storage_config.h
++++ b/include/utils/disk_prefix_storage_config.h
+@@ -3,28 +3,19 @@
+ 
+ #include <cstdint>
+ #include <string>
+-#include <vector>
+ 
+ namespace fastllm {
+ 
+ // Storage capability bitmask reported to Python by
+ // get_persistent_prefix_cache_storage_capabilities().
+ //
+-// Contract (SSD_CACHE_REWRITE_PLAN.md §13.1): the legacy single-value
+-// get_persistent_prefix_cache_version() ABI keeps meaning "legacy v3
+-// persistent-cache ABI" and is NOT replaced by this bitmask. New Python asks
+-// for the bitmask; old Python keeps asking for the single value.
+ enum PersistentPrefixStorageCapability : uint32_t {
+-    STORAGE_READ_V3  = 1u << 0,
+-    STORAGE_WRITE_V3 = 1u << 1,
+     STORAGE_READ_V4  = 1u << 2,
+     STORAGE_WRITE_V4 = 1u << 3,
+     STORAGE_CONFIG   = 1u << 4,
+ };
+ 
+-// v3 is the legacy on-disk container format (FLKV3P01 / FLKV3L01).
+-// v4 is the new manifest-tree format written under <prefix_cache_dir>/v4.
+-constexpr int kStorageFormatV3 = 3;
++// v4 is the only supported format and is written under <prefix_cache_dir>/v4.
+ constexpr int kStorageFormatV4 = 4;
+ // v4 manifest schema version. This is a third, independent version axis:
+ // storage format != manifest schema != model state ABI.
+@@ -34,15 +25,10 @@ constexpr int kStorageManifestSchemaV4 = 2;
+ constexpr int kStateAbiVersion = 4;
+ 
+ struct PersistentPrefixStorageConfig {
+-    int writerFormat = kStorageFormatV3;
+-    // Exact v3 root directories explicitly allowed for read-only mounting.
+-    // Never a parent directory that would have to be scanned.
+-    std::vector<std::string> legacyRoots;
++    int writerFormat = kStorageFormatV4;
+ };
+ 
+-// Strict JSON parse of {"writer_format":4,"legacy_roots":["/exact/v3/root"]}.
+-// Rejects unknown fields, wrong field types, duplicate roots and any
+-// writer_format other than 3 or 4. Never touches the filesystem.
++// Strict JSON parse of {"writer_format":4}. Never touches the filesystem.
+ bool ParsePersistentPrefixStorageConfig(const std::string &text,
+                                         PersistentPrefixStorageConfig &out,
+                                         std::string &error);
+@@ -50,8 +36,7 @@ bool ParsePersistentPrefixStorageConfig(const std::string &text,
+ // Process-wide storage configuration, set once by Python before the model
+ // opens the cache. Storage config is runtime-only: it must never enter
+ // identity_keys(), family_identity or the model math hash.
+-// Fails closed (returns false) for writer_format values this build cannot
+-// actually write, and for legacy roots that fail structural validation.
++// Fails closed for any writer format other than v4.
+ bool SetPersistentPrefixStorageConfig(const PersistentPrefixStorageConfig &config,
+                                       std::string &error);
+ bool PersistentPrefixStorageConfigSet();
+@@ -62,23 +47,14 @@ PersistentPrefixStorageConfig GetPersistentPrefixStorageConfig();
+ // silently believe a v4 request succeeded.
+ uint32_t PersistentPrefixStorageCapabilities();
+ 
+-// Format of the manifest a request asked for, including the v3 fallback path.
+ struct PersistentPrefixStoragePlan {
+-    int writerFormat = kStorageFormatV3;
+-    bool v4Writer = false;
+-    std::vector<std::string> legacyRoots;
+-    std::string writerRoot;   // <prefix_cache_dir>/v4 when v4Writer
++    int writerFormat = kStorageFormatV4;
++    bool v4Writer = true;
++    std::string writerRoot;   // <prefix_cache_dir>/v4
+ };
+ bool PlanPersistentPrefixStorage(const std::string &prefixCacheDir,
+                                  PersistentPrefixStoragePlan &out,
+                                  std::string &error);
+ 
+-// Structural, read-only validation of one legacy v3 root. Requires an existing
+-// real (non-symlink) directory holding a v3 FORMAT file and a catalog. Refuses
+-// the v4 writer root and any overlap with it. Never creates, recovers or
+-// rewrites anything, and never scans a parent directory for candidates.
+-bool ValidateLegacyV3Root(const std::string &root, const std::string &writerRoot,
+-                          std::string &error);
+-
+ } // namespace fastllm
+ #endif
+diff --git a/src/models/qwen3_5.cpp b/src/models/qwen3_5.cpp
+index 03af0b2e..e5c0f897 100644
+--- a/src/models/qwen3_5.cpp
++++ b/src/models/qwen3_5.cpp
+@@ -8,7 +8,6 @@
+ #if defined(FASTLLM_DISK_PREFIX_CACHE)
+ #include "utils/disk_prefix_cache.h"
+ #include "utils/disk_prefix_storage_config.h"
+-#include "utils/disk_prefix_legacy_v3_reader.h"
+ #include "utils/disk_prefix_write_coordinator.h"
+ #include "utils/disk_prefix_format_v4.h"
+ #endif
+diff --git a/src/models/qwen3_5_persistent.inc b/src/models/qwen3_5_persistent.inc
+index 382ca007..c8b8a4ab 100644
+--- a/src/models/qwen3_5_persistent.inc
++++ b/src/models/qwen3_5_persistent.inc
+@@ -288,7 +288,6 @@ class Qwen35PersistentCache {
+     Qwen3_5Model *model;
+     std::string directory, baseFamily, encoderIdentity, configuredIdentity, draftIdentity, policy, startupManifest;
+     uint64_t diskLimit = uint64_t(256) << 30;
+-    uint64_t containerLimit = DiskPrefixCache::DefaultContainerBytes;
+     std::shared_ptr<DiskPrefixCache> store;
+     std::shared_ptr<DiskPrefixCache> imageStore;
+     std::string identity, family;
+@@ -878,11 +877,9 @@ class Qwen35PersistentCache {
+                 Check(planned, detail.c_str());
+             }
+             markEnsure("plan_done");
+-            const bool useV4 = storagePlan.v4Writer;
+-            // storage_manifest_schema_version 与 storage_format_version 只出现在
+-            // v4 manifest 里；v3 manifest 必须保持原样（format_version=3）。
+-            const int expectedFormat = useV4 ? 4 : 3;
+-            const int expectedManifestSchema = useV4 ? 2 : 1;
++            const bool useV4 = true;
++            const int expectedFormat = 4;
++            const int expectedManifestSchema = 2;
+             Json startup;
+             bool hasStartup = false;
+             if (!startupManifest.empty()) {
+@@ -894,12 +891,10 @@ class Qwen35PersistentCache {
+                           startup["state_abi"]["target"].string_value() ==
+                               "ordinary_kv+linear_state+speculative",
+                       "ssd_startup_abi");
+-                if (useV4) {
+-                    Check(startup["storage_format_version"].int_value() == 4 &&
+-                              startup["storage_manifest_schema_version"].int_value() ==
+-                                  expectedManifestSchema,
+-                          "ssd_startup_storage_manifest");
+-                }
++                Check(startup["storage_format_version"].int_value() == 4 &&
++                          startup["storage_manifest_schema_version"].int_value() ==
++                              expectedManifestSchema,
++                      "ssd_startup_storage_manifest");
+                 Check(startup["draft_identity"].string_value() == draftIdentity,
+                       "ssd_startup_draft_identity");
+                 const auto &encoding = startup["encoding"];
+@@ -915,10 +910,10 @@ class Qwen35PersistentCache {
+             // 因此捕获/恢复路径无需分叉。
+             markEnsure("store_target_begin");
+             auto targetStore = std::make_shared<DiskPrefixCache>(directory, identity, diskLimit, family,
+-                                                                  containerLimit, ioThreads, useV4);
++                                                                  ioThreads);
+             markEnsure("store_target_done");
+             auto featuresStore = std::make_shared<DiskPrefixCache>(directory,encoderIdentity,diskLimit,
+-                                                                     encoderIdentity,containerLimit,1,useV4);
++                                                                     encoderIdentity,1);
+             markEnsure("store_features_done");
+             store = std::move(targetStore); imageStore = std::move(featuresStore);
+             // 用户要求（2026-09-30）：可选启动自检——把"写了但恢复不了"的检查点直接打出来。
+@@ -1021,7 +1016,7 @@ class Qwen35PersistentCache {
+         }
+     }
+     std::string Prefix(const ResponseContext *ctx, int length) const {
+-        std::string extra("fastllm-prefix-media-v3");
++        std::string extra("fastllm-prefix-media-v4");
+         const auto &positions = ctx->prefixCachePositionIds;
+         if (!positions.empty()) {
+             Check(positions.size() % 3 == 0, "ssd_position_identity");
+@@ -1358,14 +1353,9 @@ public:
+     }
+     static std::shared_ptr<Qwen35PersistentCache> Create(Qwen3_5Model *model) {
+         if (Env("FASTLLM_PREFIX_CACHE_DIR").empty()) return {};
+-        // 旧环境变量只属于 v3 兼容路径（旧 Python/旧库仍靠它握手）。v4 走
+-        // storage-config ABI，不能再把 FASTLLM_PREFIX_CACHE_MANIFEST_VERSION
+-        // 当成 storage version；未配置 storage config 时按旧 v3 路径校验。
+-        const bool v4Requested = PersistentPrefixStorageConfigSet() &&
+-            GetPersistentPrefixStorageConfig().writerFormat == kStorageFormatV4;
+-        if (!v4Requested) {
+-            Check(Env("FASTLLM_PREFIX_CACHE_MANIFEST_VERSION") == "3", "ssd_identity_not_configured");
+-        }
++        Check(PersistentPrefixStorageConfigSet() &&
++                  GetPersistentPrefixStorageConfig().writerFormat == kStorageFormatV4,
++              "ssd_v4_config_missing");
+         return std::shared_ptr<Qwen35PersistentCache>(new Qwen35PersistentCache(model));
+     }
+     explicit Qwen35PersistentCache(Qwen3_5Model *model) : model(model),
+@@ -1378,8 +1368,6 @@ public:
+         Check(DiskPrefixCache::IsDigest(baseFamily), "ssd_invalid_family");
+         auto quota = Env("FASTLLM_PREFIX_CACHE_DISK_BYTES");
+         if (!quota.empty()) diskLimit = std::stoull(quota);
+-        auto fileBytes = Env("FASTLLM_PREFIX_CACHE_FILE_BYTES");
+-        if (!fileBytes.empty()) containerLimit = std::stoull(fileBytes);
+         // Legacy policy names control background restoration only.  Requests
+         // always use local GPU/RAM state or compute while SSD prefetch runs.
+         if (policy.empty()) policy = "auto";
+@@ -2477,7 +2465,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
+                    (journal.syncNs - lane.lastJournalStats.syncNs) / 1e6);
+             lane.lastJournalStats = journal;
+         }
+-        // §14：v4 存储层计数（累计值，不是增量）。v3 模式下 store 返回空对象，不打印。
++        // §14：v4 存储层计数（累计值，不是增量）。
+         {
+             // §⑥ 热路径：drain=false —— 本行每检查点都打，若在此排空备菜流水线，就会把
+             // "请求线程只交出状态就返回、后台备菜与写盘重叠"的收益全部抵消。
+diff --git a/src/utils/disk_prefix_cache.cpp b/src/utils/disk_prefix_cache.cpp
+index 3d4967ec..3c691c43 100644
+--- a/src/utils/disk_prefix_cache.cpp
++++ b/src/utils/disk_prefix_cache.cpp
+@@ -669,10 +669,15 @@ struct DiskPrefixCache::Impl {
+         :root(directory),base(root/"v3"),containers(base/"containers"),dbPath(base/"catalog.sqlite3"),
+          identity(identity_),family(family_.empty()?identity_:family_),limit(limit_),fileLimit(fileLimit_),
+          ioThreads(threads),v4Mode(v4Mode_) {
++        Check(v4Mode, "persistent_cache_v4_required");
+         Check(DiskPrefixCache::IsDigest(identity) && DiskPrefixCache::IsDigest(family) &&
+-              limit>0 && limit<=uint64_t(INT64_MAX) && fileLimit>=ContainerHeaderBytes+3*Alignment &&
+-              fileLimit<=uint64_t(INT64_MAX) && fileLimit%Alignment==0 && threads>0 && threads<=64,
++              limit>0 && limit<=uint64_t(INT64_MAX) && threads>0 && threads<=64,
+               "invalid_cache_config");
++        if (!v4Mode) {
++            Check(fileLimit>=ContainerHeaderBytes+3*Alignment &&
++                  fileLimit<=uint64_t(INT64_MAX) && fileLimit%Alignment==0,
++                  "invalid_cache_config");
++        }
+         if (v4Mode) {
+             // v4 mode must never create the legacy layout: no PrivateDirectory,
+             // no v3 FORMAT, no Recover and no v3 maintenance thread.
+@@ -1554,7 +1559,7 @@ bool DiskPrefixCache::IsDigest(const std::string &value) {
+ }
+ std::string DiskPrefixCache::PrefixKey(const std::vector<int> &tokens,int length,const std::string &media) {
+     Check(length>0 && size_t(length)<=tokens.size(),"invalid_prefix_length");
+-    std::string bytes="fastllm-prefix-v3";
++    std::string bytes="fastllm-prefix-v4";
+     for (int i=0;i<8;++i) bytes.push_back(char(uint64_t(media.size())>>(i*8)));
+     bytes+=media;
+     for (int index=0;index<length;++index) {
+@@ -1564,8 +1569,8 @@ std::string DiskPrefixCache::PrefixKey(const std::vector<int> &tokens,int length
+     return Digest(bytes);
+ }
+ DiskPrefixCache::DiskPrefixCache(const std::string &directory,const std::string &identity,uint64_t limitBytes,
+-        const std::string &familyIdentity,uint64_t containerBytes,int ioThreads,bool storageV4)
+-    :impl(std::make_shared<Impl>(directory,identity,limitBytes,familyIdentity,containerBytes,ioThreads,storageV4)) {}
++        const std::string &familyIdentity,int ioThreads)
++    :impl(std::make_shared<Impl>(directory,identity,limitBytes,familyIdentity,0,ioThreads,true)) {}
+ DiskPrefixCache::~DiskPrefixCache()=default;
+ DiskPrefixCache::WriteSession::WriteSession(std::unique_ptr<State> value):state(std::move(value)) {}
+ DiskPrefixCache::WriteSession::WriteSession(WriteSession &&) noexcept=default;
+@@ -2296,8 +2301,6 @@ void DiskPrefixCache::RebuildIndex() {
+       Impl::SetMeta(db,"configured_file_limit",std::to_string(impl->fileLimit)); }
+ }
+ fs::path DiskPrefixCache::Directory() const { return impl->v4Mode?fs::path(impl->v4->Root()):impl->base; }
+-uint64_t DiskPrefixCache::ContainerLimitBytes() const { return impl->fileLimit; }
+-uint64_t DiskPrefixCache::ContainerCount() const { return impl->ContainerIds().size(); }
+ void DiskPrefixCache::PutMetadata(const std::string &key,const Json &value) {
+     Check(!key.empty() && key.size()<=1024 && value.is_object(),"invalid_cache_metadata");
+     if (impl->v4Mode) {
+@@ -5895,48 +5898,6 @@ bool DiskPrefixV4Store::CommitDescriptor(const std::string &key, const std::stri
+     return done;
+ }
+ 
+-bool DiskPrefixV4Store::ImportLegacy(const LegacyV3Reader &reader, const std::string &key,
+-                                     const std::string &identity, std::string &error) {
+-    error.clear();
+-    if (!prefix_v4::IsDigest(key) || !prefix_v4::IsDigest(identity)) {
+-        error = "v4_import_argument";
+-        return false;
+-    }
+-    std::string descriptor;
+-    std::map<std::string, std::string> legacyObjects;
+-    if (!reader.ReadCheckpoint(key, descriptor, legacyObjects, error)) return false;
+-    std::vector<Object> imported;
+-    imported.reserve(legacyObjects.size() + 1);
+-    for (const auto &entry : legacyObjects) {
+-        Object object;
+-        object.hash = entry.first;
+-        object.kind = prefix_v4::kObjectData;
+-        object.bytes = entry.second;
+-        imported.push_back(std::move(object));
+-    }
+-    const std::string stateHash = DiskPrefixCache::Digest(descriptor);
+-    Object state;
+-    state.hash = stateHash;
+-    state.kind = prefix_v4::kObjectStateNode;
+-    state.bytes = descriptor;
+-    imported.push_back(std::move(state));
+-    // 描述沿用旧 catalog 里的元数据，仅把 state 指向新目录里的 state 对象。
+-    std::string kind = "prefix", family = identity, dtype, provenance, prefix;
+-    int length = 0;
+-    for (const auto &row : reader.ListCheckpoints(INT_MAX)) {
+-        if (row.key != key) continue;
+-        kind = row.kind; family = row.family; dtype = row.dtype;
+-        provenance = row.provenance; prefix = row.prefix; length = row.length;
+-        break;
+-    }
+-    const std::string metadata =
+-        Json(Json::object{{"family",family},{"kind",kind},{"length",double(length)},
+-                          {"dtype",dtype},{"provenance",provenance},{"prefix",prefix},
+-                          {"created",double(0)},{"state",stateHash}}).dump();
+-    uint64_t sequence = 0;
+-    return CommitCheckpoint(key, identity, imported, metadata, &sequence, error);
+-}
+-
+ void DiskPrefixV4Store::AddMetadataTiming(uint64_t refWalkNs, uint64_t encodeNs, uint64_t hashNs,
+                                           size_t bytes) {
+     impl->refWalkNs += refWalkNs;
+diff --git a/src/utils/disk_prefix_legacy_v3_reader.cpp b/src/utils/disk_prefix_legacy_v3_reader.cpp
+deleted file mode 100644
+index f306247e..00000000
+--- a/src/utils/disk_prefix_legacy_v3_reader.cpp
++++ /dev/null
+@@ -1,267 +0,0 @@
+-#include "utils/disk_prefix_legacy_v3_reader.h"
+-
+-#include "utils/disk_prefix_storage_config.h"
+-
+-#include "json11.hpp"
+-#include <openssl/evp.h>
+-#include <sqlite3.h>
+-#include <fcntl.h>
+-#include <unistd.h>
+-
+-#include <cstdio>
+-#include <filesystem>
+-#include <map>
+-#include <string>
+-#include <vector>
+-
+-namespace fastllm {
+-namespace {
+-namespace fs = std::filesystem;
+-
+-struct Statement {
+-    sqlite3_stmt *value = nullptr;
+-    Statement(sqlite3 *database, const char *sql) {
+-        sqlite3_prepare_v2(database, sql, -1, &value, nullptr);
+-    }
+-    ~Statement() { if (value) sqlite3_finalize(value); }
+-    Statement(const Statement &) = delete;
+-    Statement &operator=(const Statement &) = delete;
+-    void Text(int index, const std::string &text) {
+-        sqlite3_bind_text(value, index, text.data(), int(text.size()), SQLITE_TRANSIENT);
+-    }
+-    void Number(int index, int64_t number) { sqlite3_bind_int64(value, index, number); }
+-    bool Row() { return sqlite3_step(value) == SQLITE_ROW; }
+-    std::string Text(int column) const {
+-        const auto *text = sqlite3_column_text(value, column);
+-        return text ? std::string(reinterpret_cast<const char *>(text),
+-                                  size_t(sqlite3_column_bytes(value, column))) : "";
+-    }
+-    uint64_t Number(int column) const { return uint64_t(sqlite3_column_int64(value, column)); }
+-};
+-bool IsV3Digest(const std::string &value) {
+-    if (value.size() != 64) return false;
+-    for (const char c : value) {
+-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+-    }
+-    return true;
+-}
+-
+-std::string V3Sha256Hex(const std::string &payload) {
+-    unsigned char raw[EVP_MAX_MD_SIZE];
+-    unsigned int count = 0;
+-    if (EVP_Digest(payload.data(), payload.size(), raw, &count, EVP_sha256(), nullptr) != 1 ||
+-        count != 32) {
+-        return std::string();
+-    }
+-    static const char digits[] = "0123456789abcdef";
+-    std::string text;
+-    for (unsigned i = 0; i < count; ++i) { text += digits[raw[i] >> 4]; text += digits[raw[i] & 15]; }
+-    return text;
+-}
+-
+-// 与 v3 提交期同规则：递归收集 {sha256,bytes} 引用，并拒绝 raw tokens 落盘。
+-void CollectV3Refs(const json11::Json &node, std::map<std::string, uint64_t> &refs, int depth,
+-                   std::string &error) {
+-    if (depth > 64) { if (error.empty()) error = "legacy_metadata_depth"; return; }
+-    if (node.is_array()) {
+-        for (const auto &child : node.array_items()) {
+-            CollectV3Refs(child, refs, depth + 1, error);
+-            if (!error.empty()) return;
+-        }
+-        return;
+-    }
+-    if (!node.is_object()) return;
+-    const auto &object = node.object_items();
+-    if (object.count("sha256") && object.count("bytes")) {
+-        const std::string hash = node["sha256"].string_value();
+-        const double raw = node["bytes"].number_value();
+-        if (!IsV3Digest(hash)) { if (error.empty()) error = "legacy_invalid_digest"; return; }
+-        if (!(raw > 0) || raw > double(8 << 20)) {
+-            if (error.empty()) error = "legacy_invalid_object_size";
+-            return;
+-        }
+-        refs[hash] = uint64_t(raw);
+-        return;
+-    }
+-    for (const auto &entry : object) {
+-        if ((entry.first == "tokens" || entry.first == "token_ids" || entry.first == "input_ids") &&
+-            entry.second.is_array()) {
+-            if (error.empty()) error = "legacy_raw_tokens_in_commit";
+-            return;
+-        }
+-        CollectV3Refs(entry.second, refs, depth + 1, error);
+-        if (!error.empty()) return;
+-    }
+-}
+-} // namespace
+-
+-struct LegacyV3Reader::Impl {
+-    std::string root, family, catalogPath;
+-    sqlite3 *db = nullptr;
+-    ~Impl() { if (db) sqlite3_close(db); }
+-};
+-
+-LegacyV3Reader::LegacyV3Reader(std::unique_ptr<Impl> value) : impl(std::move(value)) {}
+-LegacyV3Reader::~LegacyV3Reader() = default;
+-
+-std::unique_ptr<LegacyV3Reader> LegacyV3Reader::Open(const std::string &root,
+-                                                     const std::string &expectedFamily,
+-                                                     std::string &error) {
+-    if (expectedFamily.empty()) { error = "legacy_identity_required"; return nullptr; }
+-    // Structural validation first: FORMAT v3 packed-log-1 + catalog present.
+-    if (!ValidateLegacyV3Root(root, "", error)) return nullptr;
+-    auto impl = std::make_unique<Impl>();
+-    impl->root = fs::path(root).lexically_normal().string();
+-    impl->family = expectedFamily;
+-    impl->catalogPath = (fs::path(impl->root) / "catalog.sqlite3").string();
+-    // SQLITE_OPEN_READONLY is the real enforcement, not a convention: any write
+-    // attempt made through this handle fails inside SQLite. This is what keeps
+-    // "read-only mount" from silently becoming "Recover/PutMetadata".
+-    if (sqlite3_open_v2(impl->catalogPath.c_str(), &impl->db,
+-                        SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
+-        if (impl->db) { sqlite3_close(impl->db); impl->db = nullptr; }
+-        error = "legacy_catalog_open";
+-        return nullptr;
+-    }
+-    sqlite3_busy_timeout(impl->db, 5000);
+-    // Identity gate at the checkpoint level: a catalog holding checkpoints for
+-    // another model family must never be mounted as this model's prefix cache.
+-    {
+-        Statement query(impl->db, "SELECT COUNT(*) FROM checkpoints WHERE family<>?");
+-        if (query.value == nullptr) { error = "legacy_catalog_query"; return nullptr; }
+-        query.Text(1, expectedFamily);
+-        if (!query.Row()) { error = "legacy_catalog_query"; return nullptr; }
+-        if (query.Number(0) != 0) { error = "legacy_identity_mismatch"; return nullptr; }
+-    }
+-    return std::unique_ptr<LegacyV3Reader>(new LegacyV3Reader(std::move(impl)));
+-}
+-
+-const std::string &LegacyV3Reader::Root() const { return impl->root; }
+-
+-uint64_t LegacyV3Reader::CheckpointCount() const {
+-    Statement query(impl->db, "SELECT COUNT(*) FROM checkpoints");
+-    if (query.value == nullptr || !query.Row()) return 0;
+-    return query.Number(0);
+-}
+-
+-std::vector<LegacyV3Reader::Checkpoint>
+-LegacyV3Reader::ListCheckpoints(int maxLength, const std::string &kind) const {
+-    std::vector<Checkpoint> result;
+-    Statement query(impl->db,
+-        "SELECT key,identity,family,kind,length,dtype,provenance,created,bytes,prefix "
+-        "FROM checkpoints WHERE kind=? AND length<=? ORDER BY length DESC,created ASC");
+-    if (query.value == nullptr) return result;
+-    query.Text(1, kind);
+-    query.Number(2, maxLength);
+-    while (query.Row()) {
+-        Checkpoint value;
+-        value.key = query.Text(0);
+-        value.identity = query.Text(1);
+-        value.family = query.Text(2);
+-        value.kind = query.Text(3);
+-        value.length = int(query.Number(4));
+-        value.dtype = query.Text(5);
+-        value.provenance = query.Text(6);
+-        value.createdNs = query.Number(7);
+-        value.bytes = query.Number(8);
+-        value.prefix = query.Text(9);
+-        result.push_back(std::move(value));
+-    }
+-    return result;
+-}
+-
+-bool LegacyV3Reader::ReadCheckpoint(const std::string &key, std::string &descriptor,
+-                                    std::map<std::string, std::string> &objects,
+-                                    std::string &error) const {
+-    objects.clear();
+-    descriptor.clear();
+-    if (key.empty()) { error = "legacy_key_required"; return false; }
+-    // impl->root 已经是"精确 v3 根"（即 <prefix_cache_dir>/v3），容器就在它下面。
+-    const fs::path containers = fs::path(impl->root) / "containers";
+-    // v3 的 checkpoints.state 保存的是**指向 state 记录的清单**（chunks 数组），
+-    // state 正文本身是另一个对象：先按清单取出并校验 state 正文，再解析它。
+-    auto readOne = [&](const std::string &hash, uint64_t expected, std::string &out) {
+-        Statement query(impl->db,
+-                        "SELECT container,offset,payload_offset,bytes FROM objects WHERE hash=?");
+-        if (query.value == nullptr) { error = "legacy_catalog_query"; return false; }
+-        query.Text(1, hash);
+-        if (!query.Row()) { error = "legacy_object_missing"; return false; }
+-        const uint64_t containerId = query.Number(0);
+-        const uint64_t offset = query.Number(1);
+-        const uint64_t payloadOffset = query.Number(2);
+-        const uint64_t bytes = query.Number(3);
+-        if (bytes != expected) { error = "legacy_object_size"; return false; }
+-        char name[64];
+-        std::snprintf(name, sizeof(name), "container-%012llu.data", (unsigned long long)containerId);
+-        const int fd = open((containers / name).c_str(), O_RDONLY | O_CLOEXEC);
+-        if (fd < 0) { error = "legacy_container_open"; return false; }
+-        std::string body(size_t(bytes), '\0');
+-        size_t done = 0;
+-        bool ok = true;
+-        while (done < body.size()) {
+-            const ssize_t got = pread(fd, body.data() + done, body.size() - done,
+-                                      off_t(offset + payloadOffset + done));
+-            if (got < 0) {
+-                if (errno == EINTR) continue;
+-                ok = false;
+-                break;
+-            }
+-            if (got == 0) { ok = false; break; }
+-            done += size_t(got);
+-        }
+-        close(fd);
+-        if (!ok) { error = "legacy_container_short_read"; return false; }
+-        if (V3Sha256Hex(body) != hash) { error = "legacy_object_checksum"; return false; }
+-        out = std::move(body);
+-        return true;
+-    };
+-    auto readChunks = [&](const json11::Json &chunks, std::string &out) {
+-        if (!chunks.is_array() || chunks.array_items().empty()) {
+-            error = "legacy_state_descriptor";
+-            return false;
+-        }
+-        out.clear();
+-        for (const auto &chunk : chunks.array_items()) {
+-            if (!chunk.is_object()) { error = "legacy_state_descriptor"; return false; }
+-            const std::string hash = chunk["sha256"].string_value();
+-            const double raw = chunk["bytes"].number_value();
+-            if (!IsV3Digest(hash) || !(raw > 0) || raw > double(8 << 20)) {
+-                error = "legacy_state_descriptor";
+-                return false;
+-            }
+-            std::string body;
+-            if (!readOne(hash, uint64_t(raw), body)) return false;
+-            out += body;
+-        }
+-        return true;
+-    };
+-    std::string stateDescriptor;
+-    {
+-        Statement query(impl->db, "SELECT state FROM checkpoints WHERE family=? AND key=?");
+-        if (query.value == nullptr) { error = "legacy_catalog_query"; return false; }
+-        query.Text(1, impl->family);
+-        query.Text(2, key);
+-        if (!query.Row()) { error = "legacy_checkpoint_missing"; return false; }
+-        stateDescriptor = query.Text(0);
+-    }
+-    std::string parseError;
+-    const auto chunkList = json11::Json::parse(stateDescriptor, parseError);
+-    if (!parseError.empty()) { error = "legacy_state_descriptor"; return false; }
+-    std::string stateText;
+-    if (!readChunks(chunkList, stateText)) return false;
+-    std::string stateError;
+-    const auto parsed = json11::Json::parse(stateText, stateError);
+-    if (!stateError.empty() || !parsed.is_object()) { error = "legacy_state_json"; return false; }
+-    std::map<std::string, uint64_t> refs;
+-    CollectV3Refs(parsed, refs, 0, error);
+-    if (!error.empty()) return false;
+-    for (const auto &reference : refs) {
+-        std::string body;
+-        if (!readOne(reference.first, reference.second, body)) return false;
+-        objects[reference.first] = std::move(body);
+-    }
+-    descriptor = stateText;
+-    return true;
+-}
+-
+-} // namespace fastllm
+diff --git a/src/utils/disk_prefix_storage_config.cpp b/src/utils/disk_prefix_storage_config.cpp
+index 11ad5b0d..ce85431f 100644
+--- a/src/utils/disk_prefix_storage_config.cpp
++++ b/src/utils/disk_prefix_storage_config.cpp
+@@ -2,21 +2,11 @@
+ 
+ #include "json11.hpp"
+ 
+-#include <algorithm>
+ #include <filesystem>
+-#include <fstream>
+ #include <mutex>
+-#include <string>
+ 
+ namespace fastllm {
+ namespace {
+-namespace fs = std::filesystem;
+-
+-// Kept in sync with src/utils/disk_prefix_cache.cpp. This module deliberately
+-// does not include or link the writing cache implementation, so that opening a
+-// v3 root for read-only mounting can never reach PrivateDirectory/Recover.
+-constexpr const char *kLegacyFormatText = "fastllm-prefix-v3 packed-log-1\n";
+-
+ std::mutex g_configMutex;
+ PersistentPrefixStorageConfig g_config;
+ bool g_configSet = false;
+@@ -25,212 +15,75 @@ bool Fail(std::string &error, const char *message) {
+     error = message;
+     return false;
+ }
+-
+-// Absolute, lexically normalised path. Does not require the path to exist:
+-// existence is a separate, explicit check so that a missing root reports a
+-// different error than a malformed one.
+-bool NormalizeRoot(const std::string &raw, std::string &out, std::string &error) {
+-    if (raw.empty()) return Fail(error, "storage_config_empty_legacy_root");
+-    std::error_code ec;
+-    fs::path path(raw);
+-    if (!path.is_absolute()) return Fail(error, "storage_config_legacy_root_not_absolute");
+-    fs::path normalized = path.lexically_normal();
+-    // Strip a trailing separator so "/a/b" and "/a/b/" compare equal.
+-    const std::string text = normalized.string();
+-    if (text == "/") return Fail(error, "storage_config_legacy_root_is_filesystem_root");
+-    out = text.size() > 1 && text.back() == '/' ? text.substr(0, text.size() - 1) : text;
+-    return true;
+-}
+-
+-bool IsPrefixOf(const std::string &parent, const std::string &child) {
+-    if (parent.empty() || parent.size() >= child.size()) return false;
+-    if (child.compare(0, parent.size(), parent) != 0) return false;
+-    return child[parent.size()] == '/';
+-}
+-
+-bool Overlaps(const std::string &left, const std::string &right) {
+-    return left == right || IsPrefixOf(left, right) || IsPrefixOf(right, left);
+-}
+-
+-bool ReadWholeFile(const fs::path &path, std::string &out) {
+-    std::ifstream stream(path, std::ios::binary);
+-    if (!stream) return false;
+-    out.assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+-    return true;
+-}
+ } // namespace
+ 
+ bool ParsePersistentPrefixStorageConfig(const std::string &text,
+                                         PersistentPrefixStorageConfig &out,
+                                         std::string &error) {
+     std::string parseError;
+-    const json11::Json parsed = json11::Json::parse(text, parseError);
+-    if (!parseError.empty() || !parsed.is_object()) {
++    const auto parsed = json11::Json::parse(text, parseError);
++    if (!parseError.empty() || !parsed.is_object())
+         return Fail(error, "storage_config_invalid_json");
+-    }
+-    PersistentPrefixStorageConfig result;
+-    bool sawWriterFormat = false;
++    bool sawFormat = false;
++    int writerFormat = 0;
+     for (const auto &entry : parsed.object_items()) {
+-        if (entry.first == "writer_format") {
+-            if (!entry.second.is_number()) return Fail(error, "storage_config_writer_format_type");
+-            const double value = entry.second.number_value();
+-            if (value != double(int(value))) return Fail(error, "storage_config_writer_format_range");
+-            result.writerFormat = int(value);
+-            sawWriterFormat = true;
+-        } else if (entry.first == "legacy_roots") {
+-            if (!entry.second.is_array()) return Fail(error, "storage_config_legacy_roots_type");
+-            for (const auto &item : entry.second.array_items()) {
+-                if (!item.is_string()) return Fail(error, "storage_config_legacy_root_type");
+-                std::string normalized;
+-                if (!NormalizeRoot(item.string_value(), normalized, error)) return false;
+-                if (std::find(result.legacyRoots.begin(), result.legacyRoots.end(), normalized) !=
+-                    result.legacyRoots.end()) {
+-                    return Fail(error, "storage_config_duplicate_legacy_root");
+-                }
+-                result.legacyRoots.push_back(normalized);
+-            }
+-        } else {
+-            // Unknown fields must fail before any writer is created: a typo
+-            // silently ignored here would change durability expectations.
++        if (entry.first != "writer_format")
+             return Fail(error, "storage_config_unknown_field");
+-        }
++        if (!entry.second.is_number())
++            return Fail(error, "storage_config_writer_format_type");
++        const double value = entry.second.number_value();
++        if (value != double(int(value)))
++            return Fail(error, "storage_config_writer_format_range");
++        writerFormat = int(value);
++        sawFormat = true;
+     }
+-    if (!sawWriterFormat) return Fail(error, "storage_config_missing_writer_format");
+-    if (result.writerFormat != kStorageFormatV3 && result.writerFormat != kStorageFormatV4) {
+-        return Fail(error, "storage_config_unsupported_writer_format");
+-    }
+-    out = result;
++    if (!sawFormat) return Fail(error, "storage_config_missing_writer_format");
++    if (writerFormat != kStorageFormatV4)
++        return Fail(error, "storage_config_only_v4_supported");
++    out.writerFormat = kStorageFormatV4;
+     return true;
+ }
+ 
+ bool SetPersistentPrefixStorageConfig(const PersistentPrefixStorageConfig &config,
+                                       std::string &error) {
+-    if (config.writerFormat != kStorageFormatV3 && config.writerFormat != kStorageFormatV4) {
+-        return Fail(error, "storage_config_unsupported_writer_format");
+-    }
+-    const uint32_t caps = PersistentPrefixStorageCapabilities();
+-    if (config.writerFormat == kStorageFormatV4 && (caps & STORAGE_WRITE_V4) == 0) {
+-        // Fail closed: never accept a v4 request and then quietly write v3.
++    if (config.writerFormat != kStorageFormatV4)
++        return Fail(error, "storage_config_only_v4_supported");
++    if ((PersistentPrefixStorageCapabilities() & STORAGE_WRITE_V4) == 0)
+         return Fail(error, "storage_config_writer_format_unavailable");
+-    }
+-    if (config.writerFormat == kStorageFormatV3 && !config.legacyRoots.empty()) {
+-        // A v3 writer already owns its single root; extra legacy v3 roots are a
+-        // v4-only concept.
+-        return Fail(error, "storage_config_legacy_roots_require_v4");
+-    }
+-    std::vector<std::string> normalized;
+-    for (const auto &raw : config.legacyRoots) {
+-        std::string root;
+-        if (!NormalizeRoot(raw, root, error)) return false;
+-        if (std::find(normalized.begin(), normalized.end(), root) != normalized.end()) {
+-            return Fail(error, "storage_config_duplicate_legacy_root");
+-        }
+-        normalized.push_back(root);
+-    }
+     std::lock_guard<std::mutex> lock(g_configMutex);
+-    g_config.writerFormat = config.writerFormat;
+-    g_config.legacyRoots = normalized;
++    g_config = config;
+     g_configSet = true;
+     return true;
+ }
+ 
+-bool PersistentPrefixStorageConfigSet() {
+-    std::lock_guard<std::mutex> lock(g_configMutex);
+-    return g_configSet;
+-}
+-
+ PersistentPrefixStorageConfig GetPersistentPrefixStorageConfig() {
+     std::lock_guard<std::mutex> lock(g_configMutex);
+     return g_config;
+ }
+ 
+-uint32_t PersistentPrefixStorageCapabilities() {
+-    // v4 读写已经落地：DiskPrefixCache 的公开接口可由 v4 后端承载
+-    // （disk_prefix_cache.cpp 的 v4Mode）。能力位只声明真实实现。
+-    return STORAGE_READ_V3 | STORAGE_WRITE_V3 | STORAGE_READ_V4 | STORAGE_WRITE_V4 |
+-           STORAGE_CONFIG;
++bool PersistentPrefixStorageConfigSet() {
++    std::lock_guard<std::mutex> lock(g_configMutex);
++    return g_configSet;
+ }
+ 
+-bool ValidateLegacyV3Root(const std::string &raw, const std::string &writerRoot,
+-                          std::string &error) {
+-    std::string root;
+-    if (!NormalizeRoot(raw, root, error)) return false;
+-    std::error_code ec;
+-    const fs::path path(root);
+-    if (fs::is_symlink(path, ec)) return Fail(error, "legacy_root_symlink");
+-    if (!fs::exists(path, ec) || !fs::is_directory(path, ec)) {
+-        return Fail(error, "legacy_root_missing");
+-    }
+-    const fs::path format = path / "FORMAT";
+-    if (fs::is_symlink(format, ec)) return Fail(error, "legacy_root_format_symlink");
+-    if (!fs::is_regular_file(format, ec)) return Fail(error, "legacy_root_format_missing");
+-    std::string text;
+-    if (!ReadWholeFile(format, text)) return Fail(error, "legacy_root_format_unreadable");
+-    if (text != kLegacyFormatText) return Fail(error, "legacy_root_format_unsupported");
+-    const fs::path catalog = path / "catalog.sqlite3";
+-    if (fs::is_symlink(catalog, ec)) return Fail(error, "legacy_root_catalog_symlink");
+-    if (!fs::is_regular_file(catalog, ec)) return Fail(error, "legacy_root_catalog_missing");
+-    if (!writerRoot.empty()) {
+-        std::string normalizedWriter;
+-        std::error_code ignored;
+-        fs::path writer(writerRoot);
+-        normalizedWriter = writer.lexically_normal().string();
+-        if (!normalizedWriter.empty() && normalizedWriter.back() == '/' && normalizedWriter != "/") {
+-            normalizedWriter.pop_back();
+-        }
+-        if (Overlaps(root, normalizedWriter)) {
+-            return Fail(error, "legacy_root_overlaps_writer_root");
+-        }
+-    }
+-    return true;
++uint32_t PersistentPrefixStorageCapabilities() {
++    return STORAGE_READ_V4 | STORAGE_WRITE_V4 | STORAGE_CONFIG;
+ }
+ 
+ bool PlanPersistentPrefixStorage(const std::string &prefixCacheDir,
+                                  PersistentPrefixStoragePlan &out,
+                                  std::string &error) {
++    error.clear();
+     if (prefixCacheDir.empty()) return Fail(error, "storage_plan_empty_prefix_cache_dir");
+-    std::error_code ec;
+-    fs::path directory(prefixCacheDir);
++    const std::filesystem::path directory(prefixCacheDir);
+     if (!directory.is_absolute()) return Fail(error, "storage_plan_prefix_cache_dir_not_absolute");
+-    directory = directory.lexically_normal();
+-    std::string directoryText = directory.string();
+-    if (directoryText.size() > 1 && directoryText.back() == '/') directoryText.pop_back();
+-
+-    PersistentPrefixStorageConfig config;
+-    bool configured = false;
+-    {
+-        std::lock_guard<std::mutex> lock(g_configMutex);
+-        config = g_config;
+-        configured = g_configSet;
+-    }
+-
+     PersistentPrefixStoragePlan plan;
+-    plan.writerFormat = configured ? config.writerFormat : kStorageFormatV3;
+-    plan.legacyRoots = config.legacyRoots;
+-    plan.v4Writer = plan.writerFormat == kStorageFormatV4;
+-    if (plan.v4Writer) {
+-        const uint32_t caps = PersistentPrefixStorageCapabilities();
+-        if ((caps & STORAGE_WRITE_V4) == 0) {
+-            return Fail(error, "storage_config_writer_format_unavailable");
+-        }
+-        plan.writerRoot = directoryText + "/v4";
+-    } else {
+-        // The legacy v3 writer already owns <prefix_cache_dir> and writes into
+-        // its own /v3 subdirectory, so its writer root is the directory itself.
+-        plan.writerRoot = directoryText;
+-    }
+-    // Every allowed legacy root is revalidated against the concrete writer
+-    // root, and against the other legacy roots, before anything is opened.
+-    for (size_t i = 0; i < plan.legacyRoots.size(); ++i) {
+-        if (!ValidateLegacyV3Root(plan.legacyRoots[i], plan.writerRoot, error)) return false;
+-        for (size_t j = i + 1; j < plan.legacyRoots.size(); ++j) {
+-            std::string left, right;
+-            if (!NormalizeRoot(plan.legacyRoots[i], left, error)) return false;
+-            if (!NormalizeRoot(plan.legacyRoots[j], right, error)) return false;
+-            if (Overlaps(left, right)) return Fail(error, "legacy_roots_overlap");
+-        }
+-    }
+-    out = plan;
++    plan.writerFormat = kStorageFormatV4;
++    plan.v4Writer = true;
++    if ((PersistentPrefixStorageCapabilities() & STORAGE_WRITE_V4) == 0)
++        return Fail(error, "storage_config_writer_format_unavailable");
++    plan.writerRoot = (directory.lexically_normal() / "v4").string();
++    out = std::move(plan);
+     return true;
+ }
+ 
+diff --git a/test/api/test_persistent_cache_capability.py b/test/api/test_persistent_cache_capability.py
+index 2c03528f..26232391 100644
+--- a/test/api/test_persistent_cache_capability.py
++++ b/test/api/test_persistent_cache_capability.py
+@@ -1,16 +1,8 @@
+ #!/usr/bin/env python3
+-"""CPU tests for the Python side of the v3/v4 storage negotiation contract.
+-
+-Covers SSD_CACHE_REWRITE_PLAN.md §13.1 items 3-4 and the identity rule of
+-§10.1.1: the legacy single-value ABI still means "v3", a v4 request against an
+-old or incapable library fails closed instead of silently degrading to v3, and
+-the storage format never enters the model math identity.
+-
+-Runs standalone (no pytest needed):
+-    python3 test/api/test_persistent_cache_capability.py
+-"""
+-import ctypes
++"""CPU checks for the v4-only persistent-prefix startup contract."""
+ import copy
++import contextlib
++import io
+ import os
+ from pathlib import Path
+ import sys
+@@ -19,9 +11,8 @@ from unittest.mock import patch
+ 
+ REPO = Path(__file__).resolve().parents[2]
+ sys.path.insert(0, str(REPO / "tools" / "fastllm_pytools"))
+-
+ import persistent_prefix as pp  # noqa: E402
+-import util  # noqa: E402; parser is dependency-free, no model/CUDA import
++import util  # noqa: E402
+ 
+ FAILURES = []
+ 
+@@ -36,255 +27,104 @@ def check(condition, label):
+ 
+ def expect_error(label, action, fragment):
+     try:
+-        action()
+-    except RuntimeError as error:
+-        check(fragment in str(error), "%s -> %s" % (label, error))
++        with contextlib.redirect_stderr(io.StringIO()):
++            action()
++    except SystemExit as error:
++        check(error.code != 0, "%s -> argparse rejected obsolete option" % label)
+         return
+-    except ValueError as error:
++    except (RuntimeError, ValueError) as error:
+         check(fragment in str(error), "%s -> %s" % (label, error))
+         return
+     check(False, "%s (no error raised)" % label)
+ 
+ 
+-# --- fake native libraries -------------------------------------------------
+-# A plain function accepts attribute assignment, so these stand in for the
+-# ctypes function objects persistent_prefix configures.
+-def _version_v3():
+-    return 3
+-
+-
+-def _caps_v3_only():
+-    return pp.STORAGE_CAP_READ_V3 | pp.STORAGE_CAP_WRITE_V3 | pp.STORAGE_CAP_CONFIG
+-
+-
+-def _caps_all():
+-    return (_CAPS_V3_ONLY_VALUE | pp.STORAGE_CAP_READ_V4 | pp.STORAGE_CAP_WRITE_V4)
+-
+-
+-def _config_ok(text):
+-    # Mirrors ctypes c_char_p: a str argument must be rejected here too, or the
+-    # real service fails with ctypes.ArgumentError at startup.
+-    if not isinstance(text, bytes):
+-        raise TypeError("expected bytes, got %s" % type(text).__name__)
+-    _LAST_CONFIG.append(text)
+-    return 1
+-
+-
+-def _config_reject(text):
+-    _LAST_CONFIG.append(text)
+-    return 0
+-
+-
+-_CAPS_V3_ONLY_VALUE = pp.STORAGE_CAP_READ_V3 | pp.STORAGE_CAP_WRITE_V3 | pp.STORAGE_CAP_CONFIG
+-_LAST_CONFIG = []
+-
+-
+-def _function(function, argtypes, restype):
+-    function.argtypes = argtypes
+-    function.restype = restype
+-    return function
+-
+-
+-def old_native():
+-    """Pre-negotiation library: only the legacy single-value version ABI."""
+-    library = types.SimpleNamespace()
+-    library.get_persistent_prefix_cache_version = _function(_version_v3, [], ctypes.c_int)
+-    library.set_persistent_prefix_manifest = _function(lambda text: 1, [ctypes.c_char_p], ctypes.c_int)
+-    return library
++def native(capabilities=pp.STORAGE_CAP_READ_V4 | pp.STORAGE_CAP_WRITE_V4 | pp.STORAGE_CAP_CONFIG):
++    def capability():
++        return capabilities
+ 
++    def config(value):
++        return 1
+ 
+-def new_native(capabilities):
+-    library = types.SimpleNamespace()
+-    library.get_persistent_prefix_cache_version = _function(_version_v3, [], ctypes.c_int)
+-    library.set_persistent_prefix_manifest = _function(lambda text: 1, [ctypes.c_char_p], ctypes.c_int)
+-    library.get_persistent_prefix_cache_storage_capabilities = _function(
+-        capabilities, [], ctypes.c_uint32)
+-    library.set_persistent_prefix_cache_storage_config = _function(
+-        _config_ok, [ctypes.c_char_p], ctypes.c_int)
+-    library.get_persistent_prefix_cache_storage_config_error = _function(
+-        lambda: b"", [], ctypes.c_char_p)
+-    return library
++    return types.SimpleNamespace(
++        get_persistent_prefix_cache_storage_capabilities=capability,
++        set_persistent_prefix_cache_storage_config=config,
++    )
+ 
+ 
+-def args(storage_version=None, legacy_roots=None):
+-    return types.SimpleNamespace(prefix_cache_storage_version=storage_version,
+-                                 prefix_cache_legacy_root=legacy_roots)
++def args(storage_version=4):
++    return types.SimpleNamespace(prefix_cache_storage_version=storage_version)
+ 
+ 
+ def negotiation_rules():
+-    old = old_native()
+-    # New Python + old native + single-root v3: allowed, falls back to the old
+-    # single-value ABI.
+-    version, roots, caps = pp._negotiate_storage(args(), old)
+-    check(version == 3 and roots == [] and caps == 0, "old native accepts single-root v3 fallback")
+-    # New Python + old native + v4: must fail closed, never downgrade silently.
+-    expect_error("old native refuses v4",
+-                 lambda: pp._negotiate_storage(args(pp.STORAGE_FORMAT_V4), old),
+-                 "does not support the v4 prefix-cache writer")
+-    # New Python + old native + legacy roots: must fail closed.
+-    expect_error("old native refuses legacy roots",
+-                 lambda: pp._negotiate_storage(args(3, ["/srv/old/v3"]), old),
+-                 "prefix_cache_legacy_root")
+-
+-    incapable = new_native(_caps_v3_only)
+-    # New native that does not implement the v4 writer must refuse a v4 request
+-    # even though it understands the capability protocol.
+-    expect_error("capable-but-v3 library refuses v4",
+-                 lambda: pp._negotiate_storage(args(pp.STORAGE_FORMAT_V4), incapable),
+-                 "does not support the v4 prefix-cache writer")
+-    # v3 with legacy roots is a valid request for a capable library.
+-    version, roots, caps = pp._negotiate_storage(args(3, ["/srv/old/v3"]), incapable)
+-    check(version == 3 and roots == ["/srv/old/v3"] and caps == _CAPS_V3_ONLY_VALUE,
+-          "capable library accepts v3 with legacy roots")
+-
+-    capable = new_native(_caps_all)
+-    version, roots, caps = pp._negotiate_storage(args(pp.STORAGE_FORMAT_V4, ["/srv/old/v3"]), capable)
+-    check(version == 4 and roots == ["/srv/old/v3"], "capable library accepts v4")
+-
+-
+-def request_validation():
+-    expect_error("rejects unknown storage version",
+-                 lambda: pp._requested_storage(args(5)), "must be 3 or 4")
+-    expect_error("rejects duplicate legacy roots",
+-                 lambda: pp._requested_storage(args(4, ["/srv/a", "/srv/a/"])),
+-                 "must not repeat")
+-    version, roots = pp._requested_storage(args(4, ["/srv/a/"]))
+-    check(version == 4 and roots == ["/srv/a"], "normalises a legacy root")
++    capable = native()
++    version, capabilities = pp._negotiate_storage(args(), capable)
++    check(version == 4 and capabilities == 0x1c, "capable native accepts v4")
++    expect_error("v3 request rejected", lambda: pp._negotiate_storage(args(3), capable),
++                 "only v4")
++    expect_error("v3-only native rejected", lambda: pp._negotiate_storage(args(), native(0x13)),
++                 "v4 prefix-cache writer")
++    expect_error("old native rejected", lambda: pp._negotiate_storage(args(), types.SimpleNamespace()),
++                 "v4 prefix-cache writer")
++
++
++def parser_defaults():
++    parser = util.make_normal_parser("v4-only SSD")
++    parsed = parser.parse_args(["unused-model"])
++    check(parsed.prefix_cache_storage_version == 4, "storage format defaults to v4")
++    check(parsed.prefix_cache_disk_gb == 256.0, "SSD quota defaults to 256 GiB")
++    check(parsed.prefix_cache_restore_policy == "auto", "restore policy defaults to auto")
++    check(parsed.prefix_cache_checkpoint_interval == 1024, "checkpoint interval defaults to 1024")
++    check(parsed.prefix_cache_checkpoint_jobs == 2, "checkpoint jobs defaults to 2")
++    check(parsed.prefix_cache_host_limit_mb == 0, "host budget defaults to automatic")
++    for argv in (("--prefix_cache_storage_version", "3"),
++                 ("--prefix_cache_file_gb", "2"),
++                 ("--prefix_cache_legacy_root", "/old/v3")):
++        expect_error("obsolete CLI rejected %s" % (argv[0],),
++                     lambda argv=argv: parser.parse_args(["unused-model", *argv]),
++                     "unrecognized arguments" if argv[0] != "--prefix_cache_storage_version"
++                     else "invalid choice")
++
++
++def storage_config_fields():
++    record = {"prefix_cache_storage_version": 4, "kv_cache_dtype": "fp8_e4m3"}
++    pp._group_storage_config(record)
++    check(record.get("storage_config") == {"prefix_cache_storage_version": 4},
++          "storage config contains only v4 format")
++    check("prefix_cache_storage_version" not in record,
++          "storage format is nested in execution record")
+ 
+ 
+ def identity_is_storage_free():
+     base = {
+-        "target": {"math_version": "qwen35-target-v1"},
+-        "state_abi": {"version": 4, "target": "ordinary_kv+linear_state+speculative"},
++        "target": {"math_version": "qwen35-target-v2"},
++        "state_abi": copy.deepcopy(pp.STATE_ABI),
+         "encoding": {"kv_dtype": "fp8_e4m3"},
+         "target_identity": "a" * 64,
+         "encoder_identity": "b" * 64,
+         "draft_identity": "none",
+     }
+-    v3 = dict(base)
+-    v4 = dict(base)
+-    v4 = dict(v4, encoding={"kv_dtype": "fp8_e4m3"})
+-    v4["storage_format_version"] = 4
+-    v4["storage_manifest_schema_version"] = 2
+-    check(pp.identity_keys(v3) == pp.identity_keys(v4),
++    v4 = dict(base, storage_format_version=4, storage_manifest_schema_version=2)
++    check(pp.identity_keys(base) == pp.identity_keys(v4),
+           "storage format does not enter identity_keys")
+ 
+ 
+-def constants_separated():
+-    check(pp.FORMAT_VERSION == pp.STORAGE_FORMAT_V3 == 3, "FORMAT_VERSION still means v3")
+-    check(pp.STORAGE_FORMAT_V4 == 4, "STORAGE_FORMAT_V4 is a separate constant")
+-    check(pp.STORAGE_MANIFEST_SCHEMA_V4 == 2, "v4 manifest schema is its own axis")
+-    check(pp.STATE_ABI["version"] == 4, "state ABI stays 4 across a storage upgrade")
+-    # The new CLI fields must be registered in the closed execution schema, or
+-    # the service refuses to start.
+-    for name in ("prefix_cache_storage_version", "prefix_cache_legacy_root"):
+-        entry = pp.EXECUTION_FIELDS.get(name)
+-        check(entry is not None and entry["scope"] == "runtime-only" and entry["category"] is None,
+-              "%s classified runtime-only/None" % name)
+-
+-
+-def storage_config_subgroup():
+-    # §13.1 item 2: the two fields are recorded under a storage-config subgroup
+-    # inside the execution record, and are absent from the flat option list.
+-    record = {"prefix_cache_storage_version": 4, "prefix_cache_legacy_root": ["/srv/old/v3"],
+-              "kv_cache_dtype": "fp8_e4m3"}
+-    pp._group_storage_config(record)
+-    subgroup = record.get("storage_config")
+-    check(subgroup == {"prefix_cache_storage_version": 4,
+-                       "prefix_cache_legacy_root": ["/srv/old/v3"]},
+-          "storage-config subgroup holds both fields")
+-    check("prefix_cache_storage_version" not in record and "prefix_cache_legacy_root" not in record,
+-          "storage fields removed from the flat execution options")
+-    check(record.get("kv_cache_dtype") == "fp8_e4m3", "unrelated execution fields untouched")
+-    # Regression: the grouped record is re-classified inside build_identity, so
+-    # the subgroup key itself must be a registered execution field. Missing it
+-    # made the service fail at startup with "Unclassified ... storage_config".
+-    try:
+-        pp._classified(record, "execution")
+-    except ValueError as error:
+-        check(False, "grouped execution record is re-classifiable (%s)" % error)
+-    else:
+-        check(True, "grouped execution record is re-classifiable")
+-
+-
+-def unified_startup_arguments():
+-    # Exercise the real shared parser, including argument groups and defaults.
+-    # Hand-written Namespaces and a mocked _execution_record missed this exact
+-    # integration failure after the official and SSD histories were merged.
+-    parser = util.make_normal_parser("SSD unified startup contract")
+-    parsed = parser.parse_args(["unused-model", "--prefix_cache_dir", "/unused/cache",
+-                                "--prefix_cache_storage_version", "4"])
+-    check(set(vars(parsed)) <= pp.EXECUTION_FIELDS.keys(),
+-          "all real parser fields are explicitly classified")
+-    try:
+-        record = pp._execution_record(parsed)
+-        pp._classified(record, "execution")
+-    except ValueError as error:
+-        check(False, "unified parser reaches SSD startup (%s)" % error)
+-        return
+-    check(record.get("kvmem") is None and record.get("mtp_min_p") is None,
+-          "disabled defaults accepted without changing target state")
+-    check(record.get("moe_cache_half_life") == 128. and
+-          record.get("moe_cache_max_replacements") == 96,
+-          "expert cache defaults retained for diagnostics")
+-    check("api_key" not in record, "startup record excludes API credentials")
+-    # Keep the closed schema: never replace the missing fields with an unknown
+-    # argument catch-all, which would hide future mathematical incompatibility.
+-    unknown = copy.deepcopy(parsed)
+-    unknown.future_target_math = 1
+-    expect_error("unknown future option still rejected",
+-                 lambda: pp._execution_record(unknown), "future_target_math")
+-    for value in ("{}", '{"retrieval_tokens":128}', '{"enabled":true}'):
+-        enabled = copy.deepcopy(parsed)
+-        enabled.kvmem = value
+-        expect_error("sparse attention cannot reuse ordinary SSD state " + value,
+-                     lambda: pp._execution_record(enabled), "enabled --kvmem")
+-    disabled = copy.deepcopy(parsed)
+-    disabled.kvmem = '{"enabled":false}'
+-    check(pp._execution_record(disabled)["kvmem"] == disabled.kvmem,
+-          "explicitly disabled KVMem remains accepted and recorded")
+-
+-    # The actual configure/export path must consume the real parser record.
+-    # Only model contents/native construction are replaced; no GPU or model
+-    # files are touched, and the original identity function is used.
+-    manifest = {"target":{"math_version":"qwen35-target-v1"},
+-                "state_abi":copy.deepcopy(pp.STATE_ABI),
+-                "encoding":{"kv_dtype":"fp8_e4m3"},
+-                "target_identity":"a"*64,"encoder_identity":"b"*64,"draft_identity":"none"}
+-    seen = []
+-    def contents(path, execution, library, draft_path, **kwargs):
+-        seen.append(execution)
+-        pp._classified(execution, "execution")
+-        check("moe_cache_rank_by_bytes" in execution and "kvmem" in execution,
+-              "real exporter forwards classified merged defaults")
+-        return dict(manifest, execution={"options":execution})
+-    variant = parser.parse_args(["unused-model", "--prefix_cache_dir", "/unused/cache",
+-        "--prefix_cache_storage_version", "4", "--moe-cache-half-life", "0",
+-        "--moe-cache-max-bytes", "32m", "--moe-cache-rank-by-bytes", "--mtp-min-p", "0",
+-        "--kvmem", '{"enabled":false}'])
+-    exported = []
+-    with patch.object(pp,"build_identity",side_effect=contents), \
+-         patch.object(pp,"_native_manifest_function",return_value=lambda value: True):
+-        for candidate in (parsed, variant):
+-            with patch.dict(os.environ,{},clear=True):
+-                exported.append(pp.configure_persistent_prefix(candidate,True,"unused-library",
+-                                                                new_native(_caps_all)))
+-    check(len(seen) == 2 and seen[1]["moe_cache_max_bytes"] == 32 << 20,
+-          "non-default runtime options retained through actual startup")
+-    check(exported[0]["FASTLLM_PREFIX_CACHE_IDENTITY"] ==
+-          exported[1]["FASTLLM_PREFIX_CACHE_IDENTITY"],
+-          "runtime-only merged options do not split the semantic identity")
+-    check(all(row["FASTLLM_PREFIX_CACHE_RESTORE_POLICY"] == "auto" for row in exported),
+-          "unified real startup preserves default background restore policy")
++def configure_rejects_old_environment_without_hashing():
++    parser = util.make_normal_parser("v4-only SSD")
++    parsed = parser.parse_args(["unused-model", "--prefix_cache_dir", "/unused/cache"])
++    with patch.object(pp, "build_identity") as hashing:
++        with patch.dict(os.environ, {"FASTLLM_PREFIX_CACHE_FILE_BYTES": "2147483648"}, clear=True):
++            expect_error("v3 file quota environment rejected",
++                         lambda: pp.configure_persistent_prefix(parsed, True, "unused", native()),
++                         "FILE_BYTES")
++        hashing.assert_not_called()
+ 
+ 
+ def main():
+-    constants_separated()
+-    storage_config_subgroup()
+-    request_validation()
+     negotiation_rules()
++    parser_defaults()
++    storage_config_fields()
+     identity_is_storage_free()
+-    unified_startup_arguments()
++    configure_rejects_old_environment_without_hashing()
+     if FAILURES:
+         print("FAILED: %d check(s)" % len(FAILURES))
+         return 1
+@@ -293,4 +133,4 @@ def main():
+ 
+ 
+ if __name__ == "__main__":
+-    sys.exit(main())
++    raise SystemExit(main())
+diff --git a/test/basic/test_disk_prefix_cache.cpp b/test/basic/test_disk_prefix_cache.cpp
+deleted file mode 100644
+index 902df63f..00000000
+--- a/test/basic/test_disk_prefix_cache.cpp
++++ /dev/null
+@@ -1,755 +0,0 @@
+-#ifdef NDEBUG
+-#undef NDEBUG
+-#endif
+-#include "utils/disk_prefix_cache.h"
+-#include <sqlite3.h>
+-#include <cassert>
+-#include <csignal>
+-#include <cstring>
+-#include <cstdlib>
+-#include <filesystem>
+-#include <fstream>
+-#include <iostream>
+-#include <map>
+-#include <algorithm>
+-#include <thread>
+-#include <chrono>
+-#include <sys/stat.h>
+-#include <sys/wait.h>
+-#include <unistd.h>
+-
+-using Cache=fastllm::DiskPrefixCache;
+-using Json=Cache::Json;
+-namespace fs=std::filesystem;
+-static const uint64_t MiB=uint64_t(1)<<20;
+-static const std::string identity=Cache::Digest("storage-test-target");
+-static const std::string family=Cache::Digest("storage-test-family");
+-static std::string key(const std::string &name) { return Cache::Digest(name); }
+-template<class F> static bool fails(F fn) { try { fn(); return false; } catch (const std::exception &) { return true; } }
+-static Json save(Cache &cache,const std::string &name,const std::string &data,int length=8192,const Json &shared=Json()) {
+-    auto writer=cache.BeginWrite(data.size()+MiB);
+-    auto chunks=writer.StoreBytes(data.size(),[&](size_t offset,char *out,size_t bytes) { memcpy(out,data.data()+offset,bytes); });
+-    Json state=Json::object{{"kind","prefix"},{"length",length},{"kv_dtype","fp8_e4m3"},{"chunks",chunks},{"shared",shared}};
+-    writer.Commit(key(name),state); return state;
+-}
+-static std::string load(Cache &cache,const std::string &name,size_t bytes) {
+-    auto reader=cache.BeginRead(); const auto state=reader.Load(key(name));
+-    std::string result(bytes,'\0');
+-    reader.ReadBytes(state["chunks"],bytes,[&](size_t offset,const char *data,size_t count) { memcpy(result.data()+offset,data,count); });
+-    return result;
+-}
+-static uint64_t scalar(const fs::path &root,const std::string &sql) {
+-    sqlite3 *db=nullptr; assert(sqlite3_open_v2((root/"v3/catalog.sqlite3").c_str(),&db,SQLITE_OPEN_READONLY,nullptr)==SQLITE_OK);
+-    sqlite3_stmt *stmt=nullptr; assert(sqlite3_prepare_v2(db,sql.c_str(),-1,&stmt,nullptr)==SQLITE_OK);
+-    assert(sqlite3_step(stmt)==SQLITE_ROW); uint64_t value=sqlite3_column_int64(stmt,0);
+-    sqlite3_finalize(stmt); sqlite3_close(db); return value;
+-}
+-static void sql(const fs::path &root,const std::string &command) {
+-    sqlite3 *db=nullptr; assert(sqlite3_open_v2((root/"v3/catalog.sqlite3").c_str(),&db,SQLITE_OPEN_READWRITE,nullptr)==SQLITE_OK);
+-    assert(sqlite3_exec(db,command.c_str(),nullptr,nullptr,nullptr)==SQLITE_OK); sqlite3_close(db);
+-}
+-static fs::path container(const fs::path &root,uint64_t id) {
+-    char name[64]; snprintf(name,sizeof(name),"container-%012llu.data",(unsigned long long)id);
+-    return root/"v3/containers"/name;
+-}
+-static uint64_t diskBytes(const fs::path &root) {
+-    uint64_t total=0;
+-    for (auto &entry:fs::recursive_directory_iterator(root)) if (entry.is_regular_file()) total+=entry.file_size();
+-    return total;
+-}
+-static void checkChild(pid_t pid,int exitCode) {
+-    int status=0; assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && WEXITSTATUS(status)==exitCode);
+-}
+-static void quota(Cache &cache,uint64_t limit) {
+-    auto status=cache.CapacityStatus();
+-    assert(std::stoull(status["physical_bytes"].string_value())+
+-           std::stoull(status["reserved_bytes"].string_value())<=limit);
+-}
+-static void crashPublication(const fs::path &root,const char *point,bool committed) {
+-    pid_t pid=fork(); assert(pid>=0);
+-    if (!pid) {
+-        try {
+-            Cache cache(root.string(),identity,128*MiB,family);
+-            setenv("FASTLLM_DISK_CACHE_FAILPOINT",point,1);
+-            save(cache,"crash",std::string(2*MiB,'q'));
+-            _exit(88);
+-        } catch (...) { _exit(89); }
+-    }
+-    checkChild(pid,87);
+-    Cache cache(root.string(),identity,128*MiB,family);
+-    if (committed) assert(load(cache,"crash",2*MiB)==std::string(2*MiB,'q'));
+-    else assert(fails([&] { load(cache,"crash",2*MiB); }));
+-    save(cache,"after-crash","new complete checkpoint");
+-    assert(load(cache,"after-crash",23)=="new complete checkpoint");
+-}
+-// A checksummed table alone cannot prove that every object reached storage.
+-// Both formats must exclude a damaged payload when rebuilding the catalog.
+-static void manifestRecovery(const fs::path &root,bool legacy) {
+-    fs::create_directories(root/"v3");
+-    if (legacy) { std::ofstream f(root/"v3/FORMAT"); f<<"fastllm-prefix-v3 packed-log-1\n"; }
+-    const std::string payload(MiB,'p');
+-    {
+-        Cache cache(root.string(),identity,128*MiB,family);
+-        save(cache,"bad",payload);
+-        save(cache,"good","safe");
+-    }
+-    const auto c=scalar(root,"SELECT container FROM objects WHERE hash='"+Cache::Digest(payload)+"'");
+-    const auto off=scalar(root,"SELECT offset+payload_offset+bytes-1 FROM objects WHERE hash='"+Cache::Digest(payload)+"'");
+-    { std::fstream f(container(root,c),std::ios::binary|std::ios::in|std::ios::out); f.seekp(off); f.put('x'); }
+-    {
+-        Cache cache(root.string(),identity,128*MiB,family);
+-        assert(fails([&]{load(cache,"bad",payload.size());}));
+-        cache.RebuildIndex();
+-        assert(cache.ListCheckpoints().size()==1);
+-        assert(load(cache,"good",4)=="safe");
+-        assert(fails([&]{load(cache,"bad",payload.size());}));
+-    }
+-}
+-
+-static void parallelChunks(const fs::path &root) {
+-    const std::string payload(3*Cache::ChunkBytes+123,'h');
+-    {
+-        Cache cache(root.string(),identity,256*MiB,family);
+-        auto writer=cache.BeginWrite(payload.size());
+-        // 适配 S1 API：StoreBytes 已经按 ChunkBytes 切分并返回逐个 chunk 描述，
+-        // 所以大于 ChunkBytes 的 payload 同样得到 4 个 chunk。
+-        auto chunks=writer.StoreBytes(payload.size(),[&](size_t off,char* p,size_t n){memcpy(p,payload.data()+off,n);});
+-        assert(chunks.size()==4);
+-        writer.Commit(key("parallel"),Json::object{{"kind","prefix"},{"length",32768},{"chunks",chunks}});
+-    }
+-    Cache cache(root.string(),identity,256*MiB,family);
+-    assert(load(cache,"parallel",payload.size())==payload);
+-    cache.RebuildIndex();
+-    assert(load(cache,"parallel",payload.size())==payload);
+-}
+-static void crashCompaction(const fs::path &path,const char *point) {
+-    {
+-        // Multiple partially live containers force the bounded compaction path
+-        // after FIFO retires the oldest checkpoint.
+-        Cache cache(path.string(),identity,256*MiB,family,4*MiB);
+-        for (int i=0;i<8;++i) save(cache,"old-"+std::to_string(i),std::string(MiB,char('a'+i)),2048*(i+1));
+-        cache.PutMetadata("manifest",Json::object{{"contents",std::string(300000,'m')}});
+-    }
+-    pid_t child=fork(); assert(child>=0);
+-    if (!child) {
+-        setenv("FASTLLM_DISK_CACHE_FAILPOINT",point,1);
+-        try { Cache cache(path.string(),identity,12*MiB,family,4*MiB);
+-              save(cache,"incoming",std::string(MiB,'z'));
+-              _exit(88); }
+-        catch (...) { _exit(89); }
+-    }
+-    checkChild(child,87);
+-    Cache recovered(path.string(),identity,256*MiB,family,16*MiB);
+-    const auto before=recovered.ListCheckpoints();
+-    for (const auto &checkpoint:before) for (int i=0;i<8;++i)
+-        if (checkpoint.key==key("old-"+std::to_string(i)))
+-            assert(load(recovered,"old-"+std::to_string(i),MiB)==std::string(MiB,char('a'+i)));
+-    recovered.RebuildIndex();
+-    const auto after=recovered.ListCheckpoints(); assert(before.size()==after.size());
+-    for (const auto &checkpoint:before) {
+-        bool found=false; for (const auto &other:after) found|=checkpoint.key==other.key; assert(found);
+-    }
+-    assert(recovered.GetMetadata("manifest")["contents"].string_value()==std::string(300000,'m'));
+-}
+-static void longContextMetadata(const fs::path &path) {
+-    const std::string text=" \t\n\r"+std::string(R"(quote " backslash \ escaped \" pair \\ 中文)")+" \t\n";
+-    const Json strings=Json::object{{"text",text},{"key \" \\ \t",text},
+-        {"number",0.125},{"integer",-17},{"boolean",true},{"null",Json()}};
+-    Json expected; uint64_t prettyBytes=0,storedBytes=0;
+-    {
+-        Cache cache(path.string(),identity,512*MiB,family);
+-        auto writer=cache.BeginWrite(MiB);
+-        const auto chunks=writer.StoreBytes(1,[](size_t,char *out,size_t) { *out='x'; });
+-        Json::array kv; kv.reserve(262144/128*4);
+-        // Match the 256K/TP4 manifest geometry: 2,048 token ranges, four
+-        // ranks, 16 ordinary-attention layers and K/V => 262,144 segments.
+-        // Only serialization is under test; bundles share a one-byte fixture
+-        // instead of allocating the real GPU tensors described by the fields.
+-        for (int begin=0;begin<262144;begin+=128) for (int rank=0;rank<4;++rank) {
+-            Json::array segments; segments.reserve(32);
+-            for (int layer=0;layer<16;++layer) for (int side=0;side<2;++side)
+-                segments.emplace_back(Json::object{{"layer",layer*4+3},{"side",side},{"rank",rank},
+-                    {"begin",begin},{"tokens",128},{"page",128},{"heads",1},{"dim",256},{"dtype",3},
+-                    {"ranges",Json::array{Json::array{rank,rank+1}}},
+-                    {"bytes",double(32768)},{"offset",double((layer*2+side)*32768)}});
+-            kv.emplace_back(Json::object{{"bytes",double(MiB)},{"segments",std::move(segments)},{"chunks",chunks}});
+-        }
+-        expected=Json::object{{"kind","prefix"},{"length",262144},{"kv_dtype","fp8_e4m3"},
+-            {"kv",std::move(kv)},{"strings",strings}};
+-        prettyBytes=expected.dump().size();
+-        assert(prettyBytes>Cache::MaxMetadataBytes);
+-        assert(writer.Commit(key("long-metadata"),expected));
+-        storedBytes=scalar(path,"SELECT bytes FROM checkpoints WHERE key='"+key("long-metadata")+"'");
+-        assert(storedBytes>0 && storedBytes<=Cache::MaxMetadataBytes && storedBytes<prettyBytes);
+-    }
+-    {
+-        Cache cache(path.string(),identity,512*MiB,family);
+-        cache.PutMetadata("escaped-strings",strings);
+-        const Json tooLarge=Json::object{{"kind","prefix"},{"length",262144},
+-            {"contents",std::string(Cache::MaxMetadataBytes+1,'x')}};
+-        auto rejectsContent=[&](auto action) {
+-            try { action(); assert(false); }
+-            catch (const std::exception &error) { assert(std::string(error.what())=="manifest_too_large"); }
+-        };
+-        rejectsContent([&] { auto writer=cache.BeginWrite(MiB); writer.Commit(key("too-large"),tooLarge); });
+-        rejectsContent([&] { cache.PutMetadata("too-large",tooLarge); });
+-        assert(cache.ListCheckpoints().size()==1 && cache.GetMetadata("too-large").is_null());
+-    }
+-    const pid_t child=fork(); assert(child>=0);
+-    if (!child) {
+-        try {
+-            Cache reopened(path.string(),identity,512*MiB,family);
+-            auto reader=reopened.BeginRead(); const auto actual=reader.Load(key("long-metadata"));
+-            assert(actual==expected && actual["strings"]==strings);
+-            assert(reopened.GetMetadata("escaped-strings")==strings);
+-            reader.ReadBytes(actual["kv"][0]["chunks"],1,[](size_t,const char *data,size_t count) {
+-                assert(count==1 && *data=='x');
+-            });
+-            _exit(0);
+-        } catch (...) { _exit(2); }
+-    }
+-    checkChild(child,0);
+-    std::cout<<"SSD 256K TP4 metadata: segments=262144 pretty_bytes="<<prettyBytes
+-             <<" stored_bytes="<<storedBytes<<" reopen/escapes/size-bound: PASS\n";
+-}
+-// Reusable large-cache benchmark. Run write and open as separate processes;
+-// neither phase deletes its fixture, and write refuses an existing directory.
+-// rchar counts reads including the page cache; read_bytes is Linux physical I/O
+-// accounting. A process restart alone does not establish a physically cold SSD.
+-struct BenchmarkIo {
+-    uint64_t rchar=0,readBytes=0,writeBytes=0,readCalls=0;
+-};
+-static BenchmarkIo benchmarkIo() {
+-    std::ifstream input("/proc/self/io");
+-    if (!input) throw std::runtime_error("cannot read /proc/self/io");
+-    BenchmarkIo result; std::string name; uint64_t value;
+-    while (input>>name>>value) {
+-        if (name=="rchar:") result.rchar=value;
+-        else if (name=="read_bytes:") result.readBytes=value;
+-        else if (name=="write_bytes:") result.writeBytes=value;
+-        else if (name=="syscr:") result.readCalls=value;
+-    }
+-    return result;
+-}
+-static Json benchmarkIoDelta(const BenchmarkIo &before,const BenchmarkIo &after) {
+-    return Json::object{{"rchar",std::to_string(after.rchar-before.rchar)},
+-        {"read_bytes",std::to_string(after.readBytes-before.readBytes)},
+-        {"write_bytes",std::to_string(after.writeBytes-before.writeBytes)},
+-        {"read_syscalls",std::to_string(after.readCalls-before.readCalls)}};
+-}
+-static void packedReadReuse(const fs::path &path) {
+-    std::vector<std::string> values;
+-    for (int i=0;i<5;++i) values.emplace_back(MiB,char('a'+i));
+-    // Embed a valid record header with an intentionally wrong payload SHA in
+-    // arbitrary object bytes. The real outer PackedRecord remains valid. A
+-    // later catalog fault selects this previously unchecked inner offset.
+-    const size_t fake=4096-(128+8+3*72); // outer header + three object entries
+-    auto number=[&](size_t offset,uint64_t value) {
+-        for (int i=0;i<8;++i) values[0][fake+offset+i]=char(value>>(8*i));
+-    };
+-    std::fill(values[0].begin()+fake,values[0].begin()+fake+128,0);
+-    memcpy(values[0].data()+fake,"FLKV3L01",8);
+-    number(8,1); number(16,1); number(24,1); number(96,4096);
+-    memcpy(values[0].data()+fake+32,Cache::Digest("b").data(),64);
+-    uint32_t crc=~uint32_t(0);
+-    for (size_t i=0;i<104;++i) {
+-        crc^=uint8_t(values[0][fake+i]);
+-        for (int bit=0;bit<8;++bit) crc=(crc>>1)^(0xedb88320U & (0U-(crc&1)));
+-    }
+-    number(104,~crc);
+-    {
+-        Cache cache(path.string(),identity,128*MiB,family);
+-        for (int i=0;i<5;++i) {
+-            auto writer=cache.BeginWrite(3*MiB);
+-            const auto left=writer.StoreBytes(MiB,[&](size_t off,char *out,size_t n) { memcpy(out,values[i].data()+off,n); });
+-            const auto right=writer.StoreBytes(MiB,[&](size_t,char *out,size_t n) { memset(out,'A'+i,n); });
+-            const auto tiny=writer.StoreBytes(1,[&](size_t,char *out,size_t) { *out=char('a'+i); });
+-            writer.Commit(key("read-group-"+std::to_string(i)),Json::object{
+-                {"kind","prefix"},{"length",8192},{"left",left},{"right",right},{"tiny",tiny}});
+-        }
+-    }
+-    Cache cache(path.string(),identity,128*MiB,family);
+-    auto reader=cache.BeginRead(); std::vector<Json> states;
+-    for (int i=0;i<5;++i) states.push_back(reader.Load(key("read-group-"+std::to_string(i))));
+-    const auto leftHash=Cache::Digest(values[0]),rightHash=Cache::Digest(std::string(MiB,'A'));
+-    const auto tinyHash=Cache::Digest("a");
+-    const auto physical=scalar(path,"SELECT physical FROM objects WHERE hash='"+leftHash+"'");
+-    const auto offset=scalar(path,"SELECT offset FROM objects WHERE hash='"+leftHash+"'");
+-    const auto leftOffset=scalar(path,"SELECT payload_offset FROM objects WHERE hash='"+leftHash+"'");
+-    const auto rightOffset=scalar(path,"SELECT payload_offset FROM objects WHERE hash='"+rightHash+"'");
+-    const auto tinyOffset=scalar(path,"SELECT payload_offset FROM objects WHERE hash='"+tinyHash+"'");
+-    auto read=[&](const Json &chunks,const std::string &expected) {
+-        reader.ReadBytes(chunks,expected.size(),[&](size_t off,const char *data,size_t n) {
+-            assert(memcmp(data,expected.data()+off,n)==0);
+-        });
+-    };
+-    auto rejects=[&](const char *reason,auto action) {
+-        try { action(); assert(false); }
+-        catch (const std::exception &error) { assert(std::string(error.what())==reason); }
+-    };
+-    const auto before=benchmarkIo(); read(states[0]["left"],values[0]); const auto first=benchmarkIo();
+-    read(states[0]["right"],std::string(MiB,'A')); const auto second=benchmarkIo();
+-    assert(first.rchar-before.rchar>=physical && second.rchar-first.rchar<physical/2);
+-    rejects("invalid_chunk_reference",[&] {
+-        read(Json::array{Json::object{{"sha256",key("unallowed-read")},{"bytes",1}}},"a");
+-    });
+-    // A cached group does not make every possible record offset verified.
+-    sql(path,"UPDATE objects SET offset="+std::to_string(offset+4096)+",physical=4096,payload_offset=128 WHERE hash='"+tinyHash+"'");
+-    rejects("cache_record_checksum",[&] {
+-        reader.ReadMany({{states[0]["left"],MiB,[](size_t,const char *,size_t){}},
+-                         {states[0]["tiny"],1,[](size_t,const char *,size_t){}}});
+-    });
+-    sql(path,"UPDATE objects SET offset="+std::to_string(offset)+",physical="+std::to_string(physical)+
+-        ",payload_offset="+std::to_string(tinyOffset)+" WHERE hash='"+tinyHash+"'");
+-    // Even a verified record must still validate each selected object hash.
+-    sql(path,"UPDATE objects SET payload_offset="+std::to_string(leftOffset)+" WHERE hash='"+rightHash+"'");
+-    rejects("cache_object_checksum",[&] { read(states[0]["right"],std::string(MiB,'A')); });
+-    sql(path,"UPDATE objects SET payload_offset="+std::to_string(rightOffset)+" WHERE hash='"+rightHash+"'");
+-    for (int i=1;i<4;++i) read(states[i]["left"],values[i]);
+-    const auto hitBefore=benchmarkIo(); read(states[0]["left"],values[0]); const auto hitAfter=benchmarkIo();
+-    assert(hitAfter.rchar-hitBefore.rchar<physical/2);
+-    read(states[4]["left"],values[4]); // Fifth group evicts the first; hits do not refresh FIFO.
+-    const auto evictedBefore=benchmarkIo(); read(states[0]["left"],values[0]); const auto evictedAfter=benchmarkIo();
+-    assert(evictedAfter.rchar-evictedBefore.rchar>=physical);
+-    std::cout<<"SSD packed read reuse: first_rchar="<<first.rchar-before.rchar
+-        <<" second_rchar="<<second.rchar-first.rchar<<" evicted_rchar="<<evictedAfter.rchar-evictedBefore.rchar
+-        <<" FIFO/record/object/reference checks: PASS\n";
+-}
+-static void benchmarkPayload(uint64_t offset,char *out,size_t count) {
+-    // SplitMix64 of each global word index: deterministic, nonzero data with
+-    // unique chunks. Real StoreBytes writes are required; no truncate/fallocate.
+-    while (count) {
+-        uint64_t word=offset/8+0x9e3779b97f4a7c15ULL;
+-        word=(word^(word>>30))*0xbf58476d1ce4e5b9ULL;
+-        word=(word^(word>>27))*0x94d049bb133111ebULL;
+-        word^=word>>31;
+-        const size_t skip=offset%8,n=std::min(count,8-skip);
+-        for (size_t i=0;i<n;++i) out[i]=char(word>>(8*(skip+i)));
+-        out+=n; count-=n; offset+=n;
+-    }
+-}
+-static Json benchmarkFiles(const fs::path &root) {
+-    uint64_t containers=0,containerBytes=0,allocated=0,files=0,bytes=0;
+-    for (const auto &entry:fs::recursive_directory_iterator(root)) if (entry.is_regular_file()) {
+-        struct stat info{};
+-        if (stat(entry.path().c_str(),&info)!=0) throw std::runtime_error("benchmark stat failed");
+-        ++files; bytes+=uint64_t(info.st_size);
+-        if (entry.path().parent_path()==root/"v3/containers") {
+-            ++containers; containerBytes+=uint64_t(info.st_size); allocated+=uint64_t(info.st_blocks)*512;
+-        }
+-    }
+-    return Json::object{{"files",std::to_string(files)},{"file_bytes",std::to_string(bytes)},
+-        {"containers",std::to_string(containers)},{"container_file_bytes",std::to_string(containerBytes)},
+-        {"container_allocated_bytes",std::to_string(allocated)}};
+-}
+-static uint64_t benchmarkNumber(const std::string &value) {
+-    if (value.empty() || value.find_first_not_of("0123456789")!=std::string::npos)
+-        throw std::runtime_error("benchmark sizes must be positive decimal bytes");
+-    const uint64_t number=std::stoull(value);
+-    if (!number || number>uint64_t(INT64_MAX)) throw std::runtime_error("invalid benchmark size");
+-    return number;
+-}
+-static int benchmarkStartup(int argc,char **argv) {
+-    std::string phase; fs::path root;
+-    uint64_t payloadBytes=uint64_t(28)<<30,objectBytes=600*1024,checkpointBytes=256*MiB;
+-    uint64_t fileBytes=Cache::DefaultContainerBytes,quotaBytes=uint64_t(256)<<30;
+-    try {
+-        for (int i=1;i<argc;++i) {
+-            const std::string option=argv[i];
+-            if (option=="--benchmark-startup") continue;
+-            if (option=="--help") {
+-                std::cout<<"SSD startup benchmark (no GPU; preserves all files)\n"
+-                    "  disk_prefix_cache_test --benchmark-startup --phase write --directory NEW_PATH\n"
+-                    "    [--payload-bytes 30064771072] [--object-bytes 614400]\n"
+-                    "    [--checkpoint-bytes 268435456] [--file-bytes 2147483648]\n"
+-                    "    [--quota-bytes 274877906944]\n"
+-                    "  disk_prefix_cache_test --benchmark-startup --phase open --directory SAME_PATH\n"
+-                    "Open uses the recorded write configuration and verifies one payload after timing startup.\n"
+-                    "JSON output distinguishes logical rchar from physical read_bytes; OS caches are not cleared.\n";
+-                return 0;
+-            }
+-            if (++i==argc) throw std::runtime_error("missing benchmark argument");
+-            const std::string value=argv[i];
+-            if (option=="--phase") phase=value;
+-            else if (option=="--directory") root=value;
+-            else if (option=="--payload-bytes") payloadBytes=benchmarkNumber(value);
+-            else if (option=="--object-bytes") objectBytes=benchmarkNumber(value);
+-            else if (option=="--checkpoint-bytes") checkpointBytes=benchmarkNumber(value);
+-            else if (option=="--file-bytes") fileBytes=benchmarkNumber(value);
+-            else if (option=="--quota-bytes") quotaBytes=benchmarkNumber(value);
+-            else throw std::runtime_error("unknown benchmark option: "+option);
+-        }
+-        if (root.empty() || (phase!="write" && phase!="open"))
+-            throw std::runtime_error("provide --phase write|open and --directory; see --help");
+-        const auto marker=root/"STARTUP_BENCHMARK.json";
+-        Json configuration;
+-        if (phase=="open") {
+-            std::ifstream input(marker); std::string error;
+-            if (!input) throw std::runtime_error("not a completed startup benchmark directory");
+-            configuration=Json::parse(std::string(std::istreambuf_iterator<char>(input),{}),error);
+-            if (!error.empty() || configuration["generator"].string_value()!="splitmix64-le-v1")
+-                throw std::runtime_error("invalid startup benchmark marker");
+-            payloadBytes=benchmarkNumber(configuration["payload_bytes"].string_value());
+-            objectBytes=benchmarkNumber(configuration["object_bytes"].string_value());
+-            checkpointBytes=benchmarkNumber(configuration["checkpoint_bytes"].string_value());
+-            fileBytes=benchmarkNumber(configuration["file_bytes"].string_value());
+-            quotaBytes=benchmarkNumber(configuration["quota_bytes"].string_value());
+-        }
+-        if (objectBytes>Cache::ChunkBytes ||
+-            payloadBytes>uint64_t(INT64_MAX)-64*MiB || quotaBytes<payloadBytes+64*MiB ||
+-            fileBytes<objectBytes+16384 || fileBytes%4096)
+-            throw std::runtime_error("invalid benchmark geometry/quota");
+-        Json::object result{{"benchmark","ssd_healthy_startup"},{"phase",phase},{"directory",root.string()},
+-            {"cache_state","OS page cache uncontrolled; process restart is not a physical cold read"},
+-            {"payload_bytes",std::to_string(payloadBytes)}};
+-        using Clock=std::chrono::steady_clock;
+-        if (phase=="write") {
+-            if (!fs::create_directory(root)) throw std::runtime_error("write requires a new directory");
+-            const auto before=benchmarkIo(); const auto started=Clock::now();
+-            uint64_t written=0,count=0,nextProgress=uint64_t(1)<<30;
+-            {
+-                Cache cache(root.string(),identity,quotaBytes,family,fileBytes);
+-                while (written<payloadBytes) {
+-                    const uint64_t end=written+std::min(checkpointBytes,payloadBytes-written);
+-                    auto writer=cache.BeginWrite(end-written); Json::array chunks;
+-                    while (written<end) {
+-                        const size_t bytes=static_cast<size_t>(std::min(objectBytes,end-written));
+-                        auto part=writer.StoreBytes(bytes,[&](size_t offset,char *out,size_t n) {
+-                            benchmarkPayload(written+offset,out,n);
+-                        });
+-                        chunks.insert(chunks.end(),part.begin(),part.end()); written+=bytes;
+-                    }
+-                    writer.Commit(key("startup-"+std::to_string(count)),Json::object{
+-                        {"kind","prefix"},{"length",8192},{"chunks",chunks}});
+-                    ++count;
+-                    if (written>=nextProgress || written==payloadBytes) {
+-                        std::cerr<<"SSD benchmark written="<<written<<"/"<<payloadBytes<<" bytes\n";
+-                        nextProgress=written+(uint64_t(1)<<30);
+-                    }
+-                }
+-                result["capacity"]=cache.CapacityStatus();
+-            }
+-            result["write_seconds"]=std::chrono::duration<double>(Clock::now()-started).count();
+-            result["write_io"]=benchmarkIoDelta(before,benchmarkIo());
+-            configuration=Json::object{{"generator","splitmix64-le-v1"},{"payload_bytes",std::to_string(written)},
+-                {"object_bytes",std::to_string(objectBytes)},{"checkpoint_bytes",std::to_string(checkpointBytes)},
+-                {"checkpoints",std::to_string(count)},{"file_bytes",std::to_string(fileBytes)},
+-                {"quota_bytes",std::to_string(quotaBytes)}};
+-            std::ofstream output(marker); output<<configuration.dump()<<'\n'; output.close();
+-            if (!output) throw std::runtime_error("cannot write startup benchmark marker");
+-        } else {
+-#ifdef FASTLLM_DISK_PREFIX_CACHE_TESTING
+-            setenv("FASTLLM_DISK_CACHE_FAILPOINT","recovery_payload_read",1);
+-#endif
+-            const auto before=benchmarkIo(); const auto started=Clock::now();
+-            Cache cache(root.string(),identity,quotaBytes,family,fileBytes);
+-            result["open_seconds"]=std::chrono::duration<double>(Clock::now()-started).count();
+-            result["open_io"]=benchmarkIoDelta(before,benchmarkIo());
+-#ifdef FASTLLM_DISK_PREFIX_CACHE_TESTING
+-            unsetenv("FASTLLM_DISK_CACHE_FAILPOINT");
+-            result["recovery_payload_scan_guard"]=true;
+-#endif
+-            // Emit open results before any selected payload read or catalog scan.
+-            result["status"]="opened"; std::cout<<Json(result).dump()<<std::endl;
+-            const auto readBefore=benchmarkIo(); const auto readStarted=Clock::now();
+-            {
+-                auto reader=cache.BeginRead(); const auto state=reader.Load(key("startup-0"));
+-                if (state["chunks"].array_items().empty()) throw std::runtime_error("missing benchmark payload");
+-                const auto &chunk=state["chunks"][0];
+-                const size_t bytes=static_cast<size_t>(chunk["bytes"].number_value());
+-                if (!bytes || bytes>Cache::ChunkBytes) throw std::runtime_error("invalid sample payload size");
+-                std::vector<char> expected(bytes); benchmarkPayload(0,expected.data(),bytes);
+-                reader.ReadBytes(Json::array{chunk},bytes,[&](size_t offset,const char *data,size_t n) {
+-                    if (memcmp(expected.data()+offset,data,n)) throw std::runtime_error("sample payload differs");
+-                });
+-                result["sample_verified_bytes"]=std::to_string(bytes);
+-            }
+-            result["sample_read_seconds"]=std::chrono::duration<double>(Clock::now()-readStarted).count();
+-            result["sample_read_io"]=benchmarkIoDelta(readBefore,benchmarkIo());
+-            result["capacity"]=cache.CapacityStatus();
+-        }
+-        result["files"]=benchmarkFiles(root);
+-        result["object_catalog_bytes"]=std::to_string(scalar(root,"SELECT COALESCE(SUM(bytes),0) FROM objects"));
+-        result["objects"]=std::to_string(scalar(root,"SELECT COUNT(*) FROM objects"));
+-        result["checkpoints"]=std::to_string(scalar(root,"SELECT COUNT(*) FROM checkpoints"));
+-        if (benchmarkNumber(result["files"]["container_allocated_bytes"].string_value())<payloadBytes ||
+-            benchmarkNumber(result["object_catalog_bytes"].string_value())<payloadBytes ||
+-            result["checkpoints"]!=configuration["checkpoints"])
+-            throw std::runtime_error("payload was not fully allocated/preserved");
+-        result["status"]="ok"; std::cout<<Json(result).dump()<<std::endl; return 0;
+-    } catch (const std::exception &error) {
+-        std::cerr<<"SSD startup benchmark failed; files preserved at "<<root<<": "<<error.what()<<'\n'; return 1;
+-    }
+-}
+-// 用户硬性要求：禁止写 /tmp，所有夹具必须落在项目内。
+-// 这里把规则写成**可执行约束**：TMPDIR 指向 /tmp 时直接拒绝运行，而不是默默照做。
+-static fs::path VerifiedTempBase(const char *tag) {
+-    const char *tmp = std::getenv("TMPDIR");
+-    if (tmp != nullptr && std::string(tmp).rfind("/tmp", 0) == 0) {
+-        std::cerr << "REFUSED: TMPDIR points at " << tmp
+-                  << " but this project forbids writing under /tmp (" << tag << ")\n";
+-        std::exit(2);
+-    }
+-    return tmp ? fs::path(tmp) : fs::current_path();
+-}
+-
+-int main(int argc,char **argv) {
+-    if (argc>1) return benchmarkStartup(argc,argv);
+-
+-    std::string pattern=(VerifiedTempBase("v3cache")/"fastllm-ssd-v3-test-XXXXXX").string();
+-    char *name=mkdtemp(pattern.data()); assert(name); const fs::path root(name);
+-    try {
+-        manifestRecovery(root/"manifest-recovery",false);
+-        manifestRecovery(root/"legacy-recovery",true);
+-        parallelChunks(root/"parallel-chunks");
+-        // Old experimental v3 has no authoritative recovery log. Refuse it byte-for-byte.
+-        {
+-            const auto old=root/"old"; fs::create_directories(old/"v3/containers");
+-            { std::ofstream file(old/"v3/containers/legacy.data"); file<<"must not be deleted"; }
+-            const auto before=diskBytes(old);
+-            assert(fails([&] { Cache cache(old.string(),identity); }));
+-            assert(diskBytes(old)==before && !fs::exists(old/"v3/FORMAT"));
+-        }
+-        // PB-scale limits do not preallocate, and FILE_BYTES may exceed quota.
+-        {
+-            Cache cache((root/"sparse").string(),identity,uint64_t(1)<<50,family,uint64_t(256)<<30,3);
+-            assert(cache.ContainerCount()==0);
+-            save(cache,"tiny","tiny");
+-            assert(cache.ContainerCount()==1 && diskBytes(root/"sparse")<8*MiB);
+-            quota(cache,uint64_t(1)<<50);
+-        }
+-        const auto basic=root/"basic";
+-        const std::string data(2*MiB+7,'a'); Json trunk;
+-        {
+-            Cache cache(basic.string(),identity,128*MiB,family);
+-            trunk=save(cache,"A",data);
+-            const auto created=cache.ListCheckpoints(identity,"",10000)[0].createdNs;
+-            save(cache,"A",data);
+-            assert(cache.ListCheckpoints(identity,"",10000)[0].createdNs==created);
+-            assert(fails([&] { save(cache,"A","different"); }));
+-            save(cache,"B","branch",16384,trunk["chunks"]);
+-            assert(load(cache,"A",data.size())==data && load(cache,"B",6)=="branch");
+-            // Startup identity and cost profiles share the durable metadata catalog.
+-            const Json metadata=Json::object{{"manifest",std::string(300000,'m')},{"sha256","diagnostic-only"},{"bytes",12}};
+-            cache.PutMetadata("identity/test",metadata);
+-            assert(cache.GetMetadata("identity/test")==metadata);
+-            assert(scalar(basic,"SELECT MAX(length(state)) FROM checkpoints")<4096);
+-            quota(cache,128*MiB);
+-        }
+-        // Healthy reopen must not enter the payload scanner.
+-        {
+-            pid_t pid=fork(); assert(pid>=0);
+-            if (!pid) {
+-                setenv("FASTLLM_DISK_CACHE_FAILPOINT","recovery_payload_read",1);
+-                try { Cache cache(basic.string(),identity,128*MiB,family); _exit(cache.ListCheckpoints().size()==2?0:1); }
+-                catch (...) { _exit(2); }
+-            }
+-            checkChild(pid,0);
+-        }
+-        // Corruption in one packed data record is detected; rewriting identical
+-        // data repairs it without changing the immutable checkpoint/FIFO identity.
+-        {
+-            Cache cache(basic.string(),identity,128*MiB,family);
+-            const auto hash=Cache::Digest(data);
+-            const auto id=scalar(basic,"SELECT container FROM objects WHERE hash='"+hash+"'");
+-            const auto offset=scalar(basic,"SELECT offset+payload_offset+bytes-1 FROM objects WHERE hash='"+hash+"'");
+-            { std::fstream file(container(basic,id),std::ios::binary|std::ios::in|std::ios::out);
+-              file.seekp(offset); const char bad='b'; file.write(&bad,1); }
+-            assert(fails([&] { load(cache,"A",data.size()); }));
+-            save(cache,"A",data); assert(load(cache,"A",data.size())==data);
+-        }
+-        // A corrupt SQLite header never authorizes deleting payload. Full rebuild
+-        // recovers shared branches and metadata from the synced publication log.
+-        {
+-            const auto containersBefore=diskBytes(basic/"v3/containers");
+-            { std::fstream file(basic/"v3/catalog.sqlite3",std::ios::binary|std::ios::in|std::ios::out);
+-              file.write("not a sqlite db!",16); }
+-            Cache cache(basic.string(),identity,128*MiB,family);
+-            assert(load(cache,"A",data.size())==data && load(cache,"B",6)=="branch");
+-            auto reader=cache.BeginRead(); auto branch=reader.Load(key("B"));
+-            std::string shared(data.size(),'\0');
+-            reader.ReadBytes(branch["shared"],shared.size(),[&](size_t off,const char *ptr,size_t n) { memcpy(shared.data()+off,ptr,n); });
+-            assert(shared==data && diskBytes(basic/"v3/containers")==containersBefore);
+-            assert(cache.GetMetadata("identity/test")["manifest"].string_value().size()==300000);
+-        }
+-#ifdef FASTLLM_DISK_PREFIX_CACHE_TESTING
+-        // An I/O error is not proof of corruption and must never publish a
+-        // destructive rebuild that forgets valid checkpoint references.
+-        {
+-            Cache cache(basic.string(),identity,128*MiB,family);
+-            const auto count=cache.ContainerCount();
+-            setenv("FASTLLM_DISK_CACHE_READ_ERROR","EIO",1);
+-            assert(fails([&] { cache.RebuildIndex(); }));
+-            unsetenv("FASTLLM_DISK_CACHE_READ_ERROR");
+-            assert(cache.ContainerCount()==count && load(cache,"A",data.size())==data);
+-            assert(!fs::exists(basic/"v3/catalog.rebuild.sqlite3"));
+-        }
+-#endif
+-        // Damaged catalog extents are rejected before allocating or parsing an
+-        // undersized buffer, even when the data file itself remains healthy.
+-        {
+-            const auto path=root/"extent-bounds"; Cache cache(path.string(),identity,128*MiB,family);
+-            save(cache,"bounds","payload"); auto reader=cache.BeginRead(); auto state=reader.Load(key("bounds"));
+-            const auto hash=Cache::Digest("payload");
+-            const auto physical=scalar(path,"SELECT physical FROM objects WHERE hash='"+hash+"'");
+-            for (const auto invalid:{uint64_t(0),uint64_t(64),uint64_t(1)<<40}) {
+-                sql(path,"UPDATE objects SET physical="+std::to_string(invalid)+" WHERE hash='"+hash+"'");
+-                assert(fails([&] { reader.ReadBytes(state["chunks"],7,[](size_t,const char *,size_t){}); }));
+-            }
+-            sql(path,"UPDATE objects SET physical="+std::to_string(physical)+" WHERE hash='"+hash+"'");
+-        }
+-        // Encoding layout may differ across TP while canonical target semantics
+-        // stay equal. Opt-in keeps the first immutable checkpoint; default stays strict.
+-        {
+-            Cache cache((root/"equivalent").string(),identity,128*MiB,family);
+-            Json original;
+-            for (int variant=0;variant<2;++variant) {
+-                auto writer=cache.BeginWrite(MiB);
+-                auto chunks=writer.StoreBytes(4,[&](size_t,char *ptr,size_t n){ memset(ptr,'a'+variant,n); });
+-                auto fields=Json::object{{"kind","prefix"},{"length",8192},{"family_identity",family},
+-                    {"kv_dtype","float16"},{"provenance",""},{"prefix",key("semantic-prefix")},
+-                    {"layout",Json::object{{"abi",4},{"layers",2}}},{"encoding_tp",variant?2:4},{"chunks",chunks}};
+-                const Json value(fields);
+-                if (!variant) { assert(writer.Commit(key("equivalent"),value)); original=value; }
+-                else {
+-                    assert(!writer.Commit(key("equivalent"),value,true));
+-                    assert(fails([&] { writer.Commit(key("equivalent"),value); }));
+-                    fields["length"]=4096;
+-                    assert(fails([&] { writer.Commit(key("equivalent"),Json(fields),true); }));
+-                }
+-            }
+-            auto reader=cache.BeginRead(); assert(reader.Load(key("equivalent"))==original);
+-        }
+-        // Old live instances cannot write using a superseded larger quota/file
+-        // policy. Existing compatible records stay readable on either instance.
+-        {
+-            const auto path=root/"new-config";
+-            Cache old(path.string(),identity,128*MiB,family,8*MiB); save(old,"before","before");
+-            Cache current(path.string(),identity,64*MiB,family,4*MiB);
+-            assert(fails([&] { save(old,"stale","stale"); }));
+-            assert(load(old,"before",6)=="before"); save(current,"after","after");
+-            assert(load(current,"after",5)=="after");
+-        }
+-        // Small tensors are one physical batch, and read planning is independent
+-        // of callers' tensor ordering and descriptor order.
+-        {
+-            const auto path=root/"packed"; Cache cache(path.string(),identity,256*MiB,family,64*MiB,4);
+-            Json::array tensors; std::vector<std::string> values;
+-            {
+-                auto writer=cache.BeginWrite(4*MiB);
+-                for (int i=0;i<100;++i) {
+-                    values.push_back(std::string(20000,char(i)));
+-                    tensors.emplace_back(writer.StoreBytes(values.back().size(),[&](size_t off,char *out,size_t n) {
+-                        memcpy(out,values.back().data()+off,n);
+-                    }));
+-                }
+-                writer.Commit(key("packed"),Json::object{{"length",8192},{"tensors",tensors}});
+-            }
+-            assert(scalar(path,"SELECT COUNT(*) FROM records WHERE kind=1")<10);
+-            auto reader=cache.BeginRead(); auto state=reader.Load(key("packed"));
+-            std::vector<std::string> actual(100,std::string(20000,'\0'));
+-            std::vector<Cache::ReadSession::Request> requests;
+-            for (int i=99;i>=0;--i) requests.push_back({state["tensors"][i],20000,
+-                [&,i](size_t off,const char *ptr,size_t n) { memcpy(actual[i].data()+off,ptr,n); }});
+-            reader.ReadMany(requests); assert(actual==values);
+-        }
+-        // Payloads stream before the whole logical blob is supplied. This would
+-        // fail the old implementation that retained an entire checkpoint in RAM.
+-        {
+-            const auto path=root/"stream"; Cache cache(path.string(),identity,512*MiB,family,uint64_t(64)<<30);
+-            auto writer=cache.BeginWrite(uint64_t(1)<<40); bool streamed=false;
+-            auto chunks=writer.StoreBytes(10*Cache::ChunkBytes,[&](size_t offset,char *ptr,size_t n) {
+-                if (offset>=2*Cache::ChunkBytes) streamed|=cache.ContainerCount()>0;
+-                memset(ptr,int(offset/Cache::ChunkBytes)+1,n);
+-            });
+-            assert(streamed); writer.Commit(key("large"),Json::object{{"length",8192},{"chunks",chunks}});
+-        }
+-        // FILE_BYTES changes only affect future appends; older sealed lengths
+-        // and all logical identities remain readable.
+-        {
+-            const auto path=root/"rotation";
+-            std::map<fs::path,uint64_t> sealed;
+-            {
+-                Cache cache(path.string(),identity,128*MiB,family,MiB);
+-                save(cache,"wide",std::string(3*MiB,'w'));
+-                for (const auto &entry:fs::directory_iterator(path/"v3/containers")) sealed[entry.path()]=entry.file_size();
+-            }
+-            {
+-                Cache cache(path.string(),identity,256*MiB,family,2*MiB);
+-                assert(load(cache,"wide",3*MiB)==std::string(3*MiB,'w'));
+-                save(cache,"next",std::string(2*MiB,'n'));
+-                // Completed old containers at/near the previous cap stay intact.
+-                for (const auto &entry:sealed) if (entry.second>MiB/2) assert(fs::file_size(entry.first)==entry.second);
+-            }
+-        }
+-#ifdef FASTLLM_DISK_PREFIX_CACHE_TESTING
+-        crashPublication(root/"crash-payload","payload_synced",false);
+-        crashPublication(root/"crash-commit","commit_synced",true);
+-        crashPublication(root/"crash-catalog","catalog_published",true);
+-        crashCompaction(root/"compact-data","compaction_synced");
+-        crashCompaction(root/"compact-index","compaction_published");
+-        crashCompaction(root/"compact-unlink","before_unlink");
+-#endif
+-        // FIFO order is not renewed by reads. Shrink plus new-write pressure is
+-        // allowed to evict extra oldest checkpoints, never resurrecting them.
+-        {
+-            const auto path=root/"fifo"; std::vector<std::string> evicted;
+-            {
+-                Cache cache(path.string(),identity,256*MiB,family,4*MiB);
+-                for (int i=0;i<8;++i) save(cache,"fifo-"+std::to_string(i),std::string(2*MiB,char('a'+i)),2048*(i+1));
+-                assert(load(cache,"fifo-0",2*MiB)==std::string(2*MiB,'a'));
+-            }
+-            {
+-                Cache cache(path.string(),identity,24*MiB,family,4*MiB);
+-                save(cache,"newest",std::string(2*MiB,'z'),20000);
+-                const auto live=cache.ListCheckpoints();
+-                assert(!live.empty());
+-                for (int i=0;i<8;++i) {
+-                    const auto name="fifo-"+std::to_string(i); bool found=false;
+-                    for (auto &item:live) found|=item.key==key(name);
+-                    if (!found) evicted.push_back(name);
+-                }
+-                assert(!evicted.empty() && load(cache,"newest",2*MiB)==std::string(2*MiB,'z'));
+-                quota(cache,24*MiB);
+-            }
+-            {
+-                Cache cache(path.string(),identity,24*MiB,family,4*MiB);
+-                cache.RebuildIndex();
+-                for (const auto &name:evicted) assert(fails([&] { load(cache,name,2*MiB); }));
+-                assert(load(cache,"newest",2*MiB)==std::string(2*MiB,'z'));
+-            }
+-        }
+-        // Two independent processes initialized before either publishes cannot
+-        // expose half a checkpoint or replace an immutable conflicting key.
+-        {
+-            int ready[2],start[2]; assert(pipe(ready)==0 && pipe(start)==0); pid_t children[2];
+-            const auto path=root/"concurrent";
+-            for (int i=0;i<2;++i) {
+-                children[i]=fork(); assert(children[i]>=0);
+-                if (!children[i]) {
+-                    close(ready[0]); close(start[1]);
+-                    try {
+-                        Cache cache(path.string(),identity,128*MiB,family);
+-                        assert(write(ready[1],"r",1)==1); char go; assert(read(start[0],&go,1)==1);
+-                        save(cache,"same",data); _exit(0);
+-                    } catch (...) { _exit(2); }
+-                }
+-            }
+-            close(ready[1]); close(start[0]); char go;
+-            for (int i=0;i<2;++i) assert(read(ready[0],&go,1)==1);
+-            assert(write(start[1],"gg",2)==2); close(ready[0]); close(start[1]);
+-            for (auto pid:children) checkChild(pid,0);
+-            Cache cache(path.string(),identity,128*MiB,family);
+-            assert(cache.ListCheckpoints().size()==1 && load(cache,"same",data.size())==data);
+-        }
+-        Cache::SetStartupManifest(std::string(300000,'m'));
+-        assert(Cache::StartupManifest().size()==300000); Cache::SetStartupManifest(""); assert(Cache::StartupManifest().empty());
+-        packedReadReuse(root/"packed-read-reuse");
+-        longContextMetadata(root/"long-context-metadata");
+-        fs::remove_all(root);
+-        std::cout<<"SSD packed log: format guard, bounded I/O, rebuild, publication crashes, FIFO, shared refs, concurrency: PASS\n";
+-        return 0;
+-    } catch (const std::exception &error) {
+-        std::cerr<<"SSD test failed; fixtures preserved at "<<root<<": "<<error.what()<<'\n'; return 1;
+-    }
+-}
+diff --git a/test/basic/test_disk_prefix_storage.cpp b/test/basic/test_disk_prefix_storage.cpp
+deleted file mode 100644
+index 77f80908..00000000
+--- a/test/basic/test_disk_prefix_storage.cpp
++++ /dev/null
+@@ -1,272 +0,0 @@
+-// CPU tests for the v3/v4 storage negotiation layer (SSD_CACHE_REWRITE_PLAN.md
+-// §10.1.1 / §12 / §13.1). No CUDA, no model, no service: these tests pin the
+-// contract that native must never advertise a storage version it cannot write,
+-// must never silently downgrade a v4 request, and must never touch a legacy v3
+-// root beyond reading it.
+-//
+-// All fixtures live under TMPDIR; this test never writes outside the project.
+-#include "utils/disk_prefix_legacy_v3_reader.h"
+-#include "utils/disk_prefix_storage_config.h"
+-
+-#include <sqlite3.h>
+-
+-#include <cassert>
+-#include <cstdlib>
+-#include <filesystem>
+-#include <fstream>
+-#include <iostream>
+-#include <iterator>
+-#include <string>
+-
+-namespace fs = std::filesystem;
+-using namespace fastllm;
+-
+-static int failures = 0;
+-#define CHECK(condition)                                                        \
+-    do {                                                                        \
+-        if (!(condition)) {                                                     \
+-            std::cerr << "FAIL line " << __LINE__ << ": " #condition << "\n";    \
+-            ++failures;                                                         \
+-        }                                                                       \
+-    } while (0)
+-
+-static std::string ReadAll(const fs::path &path) {
+-    std::ifstream stream(path, std::ios::binary);
+-    return std::string((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+-}
+-
+-
+-// 用户硬性要求：禁止写 /tmp，所有夹具必须落在项目内。
+-// 这里把规则写成**可执行约束**：TMPDIR 指向 /tmp 时直接拒绝运行，而不是默默照做。
+-static fs::path VerifiedTempBase(const char *tag) {
+-    const char *tmp = std::getenv("TMPDIR");
+-    if (tmp != nullptr && std::string(tmp).rfind("/tmp", 0) == 0) {
+-        std::cerr << "REFUSED: TMPDIR points at " << tmp
+-                  << " but this project forbids writing under /tmp (" << tag << ")\n";
+-        std::exit(2);
+-    }
+-    return tmp ? fs::path(tmp) : fs::current_path();
+-}
+-
+-static fs::path TempRoot() {
+-    std::string pattern = (VerifiedTempBase("storage") / "fastllm-storage-test-XXXXXX").string();
+-    char *name = mkdtemp(pattern.data());
+-    assert(name != nullptr);
+-    return fs::path(name);
+-}
+-
+-// Creates an exact v3 root: FORMAT + a catalog holding `checkpoints` rows for
+-// `family`. Mirrors the v3 on-disk contract without linking the writing cache.
+-static void MakeV3Root(const fs::path &root, const std::string &family) {
+-    fs::create_directories(root);
+-    { std::ofstream format(root / "FORMAT"); format << "fastllm-prefix-v3 packed-log-1\n"; }
+-    sqlite3 *db = nullptr;
+-    // NOTE: never put a side effect inside assert(): this build defines NDEBUG,
+-    // so the expression would not be evaluated at all.
+-    const int opened = sqlite3_open((root / "catalog.sqlite3").string().c_str(), &db);
+-    CHECK(opened == SQLITE_OK && db != nullptr);
+-    const int created = sqlite3_exec(db,
+-        "CREATE TABLE checkpoints(identity TEXT,key TEXT,family TEXT,kind TEXT,"
+-        "length INTEGER,dtype TEXT,provenance TEXT,created INTEGER,bytes INTEGER,"
+-        "state TEXT,control_bytes INTEGER,prefix TEXT);",
+-        nullptr, nullptr, nullptr);
+-    CHECK(created == SQLITE_OK);
+-    const std::string sql =
+-        "INSERT INTO checkpoints VALUES('id','k','" + family +
+-        "','prefix',2048,'fp8_e4m3','native',1,100,'{}',0,'p');";
+-    CHECK(sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+-    sqlite3_close(db);
+-}
+-
+-static void parseRules() {
+-    PersistentPrefixStorageConfig config;
+-    std::string error;
+-    CHECK(ParsePersistentPrefixStorageConfig(
+-        R"({"writer_format":3,"legacy_roots":[]})", config, error));
+-    CHECK(config.writerFormat == kStorageFormatV3 && config.legacyRoots.empty());
+-    CHECK(ParsePersistentPrefixStorageConfig(
+-        R"({"writer_format":4,"legacy_roots":["/srv/old/v3"]})", config, error));
+-    CHECK(config.writerFormat == kStorageFormatV4);
+-    CHECK(config.legacyRoots.size() == 1 && config.legacyRoots[0] == "/srv/old/v3");
+-    // Trailing separators normalise so duplicates cannot hide behind them.
+-    CHECK(ParsePersistentPrefixStorageConfig(
+-        R"({"writer_format":4,"legacy_roots":["/srv/old/v3/"]})", config, error));
+-    CHECK(config.legacyRoots[0] == "/srv/old/v3");
+-
+-    // Unknown fields fail before anything is opened: a typo must not silently
+-    // change durability expectations.
+-    CHECK(!ParsePersistentPrefixStorageConfig(
+-        R"({"writer_format":4,"legacy_root":["/srv/old/v3"]})", config, error));
+-    CHECK(error == "storage_config_unknown_field");
+-    CHECK(!ParsePersistentPrefixStorageConfig(R"({"writer_format":"4"})", config, error));
+-    CHECK(error == "storage_config_writer_format_type");
+-    CHECK(!ParsePersistentPrefixStorageConfig(R"({"writer_format":5})", config, error));
+-    CHECK(error == "storage_config_unsupported_writer_format");
+-    CHECK(!ParsePersistentPrefixStorageConfig(R"({"legacy_roots":[]})", config, error));
+-    CHECK(error == "storage_config_missing_writer_format");
+-    CHECK(!ParsePersistentPrefixStorageConfig(
+-        R"({"writer_format":4,"legacy_roots":["/srv/old/v3","/srv/old/v3/"]})", config, error));
+-    CHECK(error == "storage_config_duplicate_legacy_root");
+-    // A relative or scanned parent root is refused: legacy roots are exact.
+-    CHECK(!ParsePersistentPrefixStorageConfig(
+-        R"({"writer_format":4,"legacy_roots":["old/v3"]})", config, error));
+-    CHECK(error == "storage_config_legacy_root_not_absolute");
+-    CHECK(!ParsePersistentPrefixStorageConfig(
+-        R"({"writer_format":4,"legacy_roots":["/"]})", config, error));
+-    CHECK(error == "storage_config_legacy_root_is_filesystem_root");
+-}
+-
+-// The capability mask must match what SetPersistentPrefixStorageConfig accepts.
+-// This is the invariant that stops Python from believing an unimplemented v4
+-// request succeeded.
+-static void capabilityConsistency() {
+-    const uint32_t caps = PersistentPrefixStorageCapabilities();
+-    CHECK((caps & STORAGE_READ_V3) != 0);
+-    CHECK((caps & STORAGE_WRITE_V3) != 0);
+-    CHECK((caps & STORAGE_CONFIG) != 0);
+-    std::string error;
+-    PersistentPrefixStorageConfig v4;
+-    v4.writerFormat = kStorageFormatV4;
+-    const bool accepted = SetPersistentPrefixStorageConfig(v4, error);
+-    CHECK(accepted == ((caps & STORAGE_WRITE_V4) != 0));
+-    if (!accepted) CHECK(error == "storage_config_writer_format_unavailable");
+-    // v3 cannot carry extra legacy roots: it owns its single root.
+-    PersistentPrefixStorageConfig mixed;
+-    mixed.writerFormat = kStorageFormatV3;
+-    mixed.legacyRoots = {"/srv/old/v3"};
+-    CHECK(!SetPersistentPrefixStorageConfig(mixed, error));
+-    CHECK(error == "storage_config_legacy_roots_require_v4");
+-    PersistentPrefixStorageConfig v3;
+-    CHECK(SetPersistentPrefixStorageConfig(v3, error));
+-    CHECK(PersistentPrefixStorageConfigSet());
+-}
+-
+-static void legacyRootValidation(const fs::path &tmp) {
+-    const fs::path good = tmp / "good-v3";
+-    MakeV3Root(good, "family");
+-    std::string error;
+-    CHECK(ValidateLegacyV3Root(good.string(), "/new/root/v4", error));
+-
+-    // Wrong FORMAT text is refused rather than "migrated".
+-    const fs::path wrongFormat = tmp / "wrong-format";
+-    MakeV3Root(wrongFormat, "family");
+-    { std::ofstream format(wrongFormat / "FORMAT"); format << "fastllm-prefix-v4\n"; }
+-    CHECK(!ValidateLegacyV3Root(wrongFormat.string(), "", error));
+-    CHECK(error == "legacy_root_format_unsupported");
+-
+-    // Missing catalog is reported, never rebuilt in place.
+-    const fs::path noCatalog = tmp / "no-catalog";
+-    fs::create_directories(noCatalog);
+-    { std::ofstream format(noCatalog / "FORMAT"); format << "fastllm-prefix-v3 packed-log-1\n"; }
+-    CHECK(!ValidateLegacyV3Root(noCatalog.string(), "", error));
+-    CHECK(error == "legacy_root_catalog_missing");
+-
+-    // Overlap with the writer root is refused in both directions.
+-    CHECK(!ValidateLegacyV3Root(good.string(), good.string(), error));
+-    CHECK(error == "legacy_root_overlaps_writer_root");
+-    CHECK(!ValidateLegacyV3Root(good.string(), (tmp / "good-v3" / "v4").string(), error));
+-    CHECK(error == "legacy_root_overlaps_writer_root");
+-
+-    CHECK(!ValidateLegacyV3Root((tmp / "absent").string(), "", error));
+-    CHECK(error == "legacy_root_missing");
+-}
+-
+-static void planRules(const fs::path &tmp) {
+-    std::string error;
+-    PersistentPrefixStoragePlan plan;
+-    const fs::path cache = tmp / "cache";
+-    // With no storage config (old Python + new library) the legacy v3 path is
+-    // the default and its writer root is the directory itself.
+-    CHECK(SetPersistentPrefixStorageConfig(PersistentPrefixStorageConfig{}, error));
+-    CHECK(PlanPersistentPrefixStorage(cache.string(), plan, error));
+-    CHECK(!plan.v4Writer && plan.writerFormat == kStorageFormatV3);
+-    CHECK(plan.writerRoot == cache.string());
+-    // Relative prefix_cache_dir is refused before any directory is touched.
+-    CHECK(!PlanPersistentPrefixStorage("relative/cache", plan, error));
+-    CHECK(error == "storage_plan_prefix_cache_dir_not_absolute");
+-}
+-
+-// The legacy reader must be read-only in substance, not by convention: it must
+-// not create a missing catalog and must refuse a foreign-family catalog.
+-static void legacyReader(const fs::path &tmp) {
+-    const fs::path good = tmp / "reader-v3";
+-    MakeV3Root(good, "family");
+-    const fs::path before = tmp / "reader-v3-before.sqlite3";
+-    fs::copy_file(good / "catalog.sqlite3", before);
+-    std::string error;
+-    {
+-        auto reader = LegacyV3Reader::Open(good.string(), "family", error);
+-        CHECK(reader != nullptr);
+-        if (reader) {
+-            CHECK(reader->CheckpointCount() == 1);
+-            const auto checkpoints = reader->ListCheckpoints(4096);
+-            CHECK(checkpoints.size() == 1);
+-            if (!checkpoints.empty()) {
+-                CHECK(checkpoints[0].length == 2048);
+-                CHECK(checkpoints[0].family == "family");
+-                CHECK(checkpoints[0].dtype == "fp8_e4m3");
+-            }
+-        }
+-    }
+-    // Opening never rewrites the catalog: byte-identical after the open. A
+-    // read-only mount that repaired or journalled the file would differ here.
+-    CHECK(ReadAll(good / "catalog.sqlite3") == ReadAll(before));
+-    // A read-only handle must reject writes inside SQLite itself. This is the
+-    // guarantee that no code path can Recover/PutMetadata through this facade.
+-    {
+-        sqlite3 *handle = nullptr;
+-        CHECK(sqlite3_open_v2((good / "catalog.sqlite3").string().c_str(), &handle,
+-                              SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr) == SQLITE_OK);
+-        const int result = sqlite3_exec(handle, "INSERT INTO checkpoints(key) VALUES('x');",
+-                                        nullptr, nullptr, nullptr);
+-        CHECK(result != SQLITE_OK);
+-        sqlite3_close(handle);
+-    }
+-
+-    // A catalog belonging to another model family must never be mounted.
+-    const fs::path foreign = tmp / "foreign-v3";
+-    MakeV3Root(foreign, "another-family");
+-    {
+-        auto reader = LegacyV3Reader::Open(foreign.string(), "family", error);
+-        CHECK(reader == nullptr);
+-        CHECK(error == "legacy_identity_mismatch");
+-    }
+-    // A missing catalog must be reported, and must NOT be created in place.
+-    const fs::path noCatalog = tmp / "reader-no-catalog";
+-    fs::create_directories(noCatalog);
+-    { std::ofstream format(noCatalog / "FORMAT"); format << "fastllm-prefix-v3 packed-log-1\n"; }
+-    {
+-        auto reader = LegacyV3Reader::Open(noCatalog.string(), "family", error);
+-        CHECK(reader == nullptr);
+-        CHECK(error == "legacy_root_catalog_missing");
+-    }
+-    CHECK(!fs::exists(noCatalog / "catalog.sqlite3"));
+-    // Mounting refuses overlapping roots, so a v4 writer root can never be
+-    // opened as a legacy reader.
+-    {
+-        auto reader = LegacyV3Reader::Open(good.string(), "", error);
+-        CHECK(reader == nullptr);
+-        CHECK(error == "legacy_identity_required");
+-    }
+-}
+-
+-int main() {
+-    const fs::path tmp = TempRoot();
+-    std::cout << "storage test root: " << tmp << "\n";
+-    try {
+-        parseRules();
+-        capabilityConsistency();
+-        legacyRootValidation(tmp);
+-        planRules(tmp);
+-        legacyReader(tmp);
+-    } catch (const std::exception &error) {
+-        std::cerr << "FAIL exception: " << error.what() << "\n";
+-        ++failures;
+-    }
+-    if (failures != 0) {
+-        std::cerr << "FAILED: " << failures << " check(s)\n";
+-        return 1;
+-    }
+-    std::cout << "PASS disk_prefix_storage\n";
+-    return 0;
+-}
+diff --git a/test/basic/test_disk_prefix_store_v4.cpp b/test/basic/test_disk_prefix_store_v4.cpp
+index 330983ed..343d8222 100644
+--- a/test/basic/test_disk_prefix_store_v4.cpp
++++ b/test/basic/test_disk_prefix_store_v4.cpp
+@@ -2,7 +2,6 @@
+ // real write path, recovery from the control log, index rebuild and space
+ // reclamation. No CUDA, no model, no service; all fixtures live under TMPDIR.
+ #include "utils/disk_prefix_cache.h"
+-#include "utils/disk_prefix_legacy_v3_reader.h"
+ #include "utils/disk_prefix_format_v4.h"
+ #include "utils/disk_prefix_write_coordinator.h"
+ 
+@@ -308,7 +307,7 @@ static void v4CacheInterface(const fs::path &root) {
+     const std::string payload(300000, 'V');
+     const std::string key = Cache::Digest("key-v4");
+     {
+-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
++        Cache cache(root.string(), identity, 1ull << 30, family, 4);
+         // v4 mode must not create the legacy layout at all.
+         CHECK(!fs::exists(fs::path(root) / "v3"));
+         auto writer = cache.BeginWrite(payload.size());
+@@ -352,7 +351,7 @@ static void v4CacheInterface(const fs::path &root) {
+         CHECK(profile["metadata_bytes"].number_value() > 0);
+     }
+     {
+-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
++        Cache cache(root.string(), identity, 1ull << 30, family, 4);
+         auto reader = cache.BeginRead();
+         const auto loaded = reader.Load(key);
+         CHECK(loaded["kind"].string_value() == "prefix");
+@@ -380,7 +379,7 @@ static void v4CacheInterface(const fs::path &root) {
+         CHECK(cache.GetMetadata("identity:" + family)["m"].string_value() == "1");
+     }
+     {
+-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
++        Cache cache(root.string(), identity, 1ull << 30, family, 4);
+         auto reader = cache.BeginRead();
+         const auto loaded = reader.Load(key);
+         std::string got(payload.size(), '\0');
+@@ -528,7 +527,7 @@ static void storeVerifiedUsesHashPool(const fs::path &root) {
+     CHECK(pool != nullptr);
+     if (!pool) return;
+     {
+-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
++        Cache cache(root.string(), identity, 1ull << 30, family, 4);
+         auto writer = cache.BeginWrite(payload.size());
+         CHECK(pool->Submit(TicketId{1, 0}, payload));
+         TicketId ticket;
+@@ -549,7 +548,7 @@ static void storeVerifiedUsesHashPool(const fs::path &root) {
+         CHECK(profile["object_verify_bytes"].number_value() > 0);
+     }
+     {
+-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
++        Cache cache(root.string(), identity, 1ull << 30, family, 4);
+         auto reader = cache.BeginRead();
+         const auto loaded = reader.Load(key);
+         CHECK(!loaded.is_null());
+@@ -820,7 +819,7 @@ static void rebuildRejectsCorruptPayload(const fs::path &root) {
+ static void v4RejectsInvalidState(const fs::path &root) {
+     using Cache = DiskPrefixCache;
+     const std::string identity = Cache::Digest("v4-state-identity");
+-    Cache cache(root.string(), identity, 1ull << 30, identity, Cache::DefaultContainerBytes, 4, true);
++    Cache cache(root.string(), identity, 1ull << 30, identity, 4);
+     auto commit = [&](const Cache::Json &state) {
+         auto writer = cache.BeginWrite(4096);
+         writer.StoreBytes(64, [](size_t, char *out, size_t count) { memset(out, 'x', count); });
+@@ -944,100 +943,6 @@ static void missingCommitIsNotPublished(const fs::path &root) {
+ }
+ 
+ 
+-// §12：LegacyV3Reader 必须能**按需读取并逐对象校验**旧检查点，且全程只读
+-static void legacyV3ReaderReadsAndVerifies(const fs::path &root) {
+-    using Cache = DiskPrefixCache;
+-    const std::string identity = Cache::Digest("legacy-target");
+-    const std::string family = Cache::Digest("legacy-family");
+-    const std::string payload(5000, 'L');
+-    const std::string key = Cache::Digest("legacy-key");
+-    {
+-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4);
+-        auto writer = cache.BeginWrite(payload.size());
+-        const auto chunks = writer.StoreBytes(payload.size(),
+-            [&](size_t offset, char *out, size_t bytes) { memcpy(out, payload.data() + offset, bytes); });
+-        CHECK(chunks.size() == 1);
+-        CHECK(writer.Commit(key, Cache::Json::object{{"kind", "prefix"}, {"length", double(2048)},
+-                                                     {"kv_dtype", "fp8_e4m3"},
+-                                                     {"provenance", "native"},
+-                                                     {"prefix", Cache::Digest("lp")},
+-                                                     {"chunks", chunks}}));
+-    }
+-    // 只读断言范围：catalog 与容器文件的内容必须一字不变。
+-    // （SQLITE_OPEN_READONLY 打开 WAL 库时 SQLite 仍可能创建 -shm 记账文件，
+-    //   故 -shm/-wal 这类 SQLite 自身记账文件不纳入内容比对；冻结根应使用
+-    //   §12 提到的 immutable 模式。）
+-    auto snapshotContent = [&]() {
+-        std::map<std::string, std::string> out;
+-        const fs::path containers = root / "v3" / "containers";
+-        for (const auto &entry : fs::directory_iterator(containers)) {
+-            if (entry.is_regular_file()) out[entry.path().string()] = Cache::Digest(ReadAll(entry.path()));
+-        }
+-        const fs::path catalog = root / "v3" / "catalog.sqlite3";
+-        if (fs::exists(catalog)) out[catalog.string()] = Cache::Digest(ReadAll(catalog));
+-        return out;
+-    };
+-    const auto before = snapshotContent();
+-    std::string error;
+-    // v3 的精确根是 <prefix_cache_dir>/v3（FORMAT 与 catalog 都在那里）
+-    const std::string exactRoot = (root / "v3").string();
+-    auto reader = fastllm::LegacyV3Reader::Open(exactRoot, family, error);
+-    CHECK(reader != nullptr);
+-    if (!reader) { std::cerr << "legacy open: " << error << "\n"; return; }
+-    std::string descriptor;
+-    std::map<std::string, std::string> objects;
+-    CHECK(reader->ReadCheckpoint(key, descriptor, objects, error));
+-    CHECK(!descriptor.empty());
+-    CHECK(objects.size() == 1);
+-    CHECK(objects.begin()->second == payload);
+-    // 未知 key 必须明确失败
+-    CHECK(!reader->ReadCheckpoint(Cache::Digest("absent-legacy-key"), descriptor, objects, error));
+-    CHECK(error == "legacy_checkpoint_missing");
+-    // 只读：读取之后旧目录所有文件字节不变
+-    CHECK(before == snapshotContent());
+-}
+-
+-
+-// §12：旧 v3 → 新 v4 迁移（逐对象验 hash 后在新的 v4 目录重新提交；旧目录只读）
+-static void migrateLegacyToV4(const fs::path &root) {
+-    using Cache = DiskPrefixCache;
+-    const std::string identity = Cache::Digest("migrate-target");
+-    const std::string family = Cache::Digest("migrate-family");
+-    const std::string payload(4096, 'M');
+-    const std::string key = Cache::Digest("migrate-key");
+-    {
+-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4);
+-        auto writer = cache.BeginWrite(payload.size());
+-        const auto chunks = writer.StoreBytes(payload.size(),
+-            [&](size_t offset, char *out, size_t bytes) { memcpy(out, payload.data() + offset, bytes); });
+-        CHECK(writer.Commit(key, Cache::Json::object{{"kind", "prefix"}, {"length", double(1024)},
+-                                                     {"kv_dtype", "fp8_e4m3"},
+-                                                     {"provenance", "native"},
+-                                                     {"prefix", Cache::Digest("mp")},
+-                                                     {"chunks", chunks}}));
+-    }
+-    std::string error;
+-    auto reader = fastllm::LegacyV3Reader::Open((root / "v3").string(), family, error);
+-    CHECK(reader != nullptr);
+-    if (!reader) { std::cerr << "migrate open: " << error << "\n"; return; }
+-    auto v4 = DiskPrefixV4Store::Open((root / "migrated").string(), 1ull << 30, error);
+-    CHECK(v4 != nullptr);
+-    if (!v4) return;
+-    CHECK(v4->ImportLegacy(*reader, key, identity, error));
+-    std::vector<std::string> objects;
+-    std::string loadedIdentity;
+-    CHECK(v4->Load(key, loadedIdentity, objects, error));
+-    bool found = false;
+-    for (const auto &object : objects) if (object == payload) found = true;
+-    CHECK(found);
+-    // 迁移后旧目录仍可读且内容不变（只读保证）
+-    std::string descriptor;
+-    std::map<std::string, std::string> again;
+-    CHECK(reader->ReadCheckpoint(key, descriptor, again, error));
+-    CHECK(again.size() == 1 && again.begin()->second == payload);
+-}
+-
+-
+ // §11.2：同一 root 的两个实例（各自 flock fd）并发提交必须串行化且不丢
+ static void crossProcessAppendLease(const fs::path &root) {
+     std::string error;
+@@ -1173,9 +1078,8 @@ static void cacheNamespacesShareOneStore(const fs::path &root) {
+     const std::string encoderIdentity = Cache::Digest("ns-encoder");
+     const std::string family = Cache::Digest("ns-family");
+     const uint64_t limit = 1ull << 30;
+-    Cache target(root.string(), targetIdentity, limit, family, Cache::DefaultContainerBytes, 2, true);
+-    Cache encoder(root.string(), encoderIdentity, limit, encoderIdentity, Cache::DefaultContainerBytes,
+-                  1, true);
++    Cache target(root.string(), targetIdentity, limit, family, 2);
++    Cache encoder(root.string(), encoderIdentity, limit, encoderIdentity, 1);
+     std::string error;
+     auto shared = DiskPrefixV4Store::OpenShared(root.string(), limit, error);
+     CHECK(shared != nullptr);
+@@ -1479,7 +1383,7 @@ static void cacheLevelCascadeAfterInjectedFailure(const fs::path &root) {
+     }
+     std::vector<std::pair<std::string, size_t>> committed;   // key -> payload index
+     {
+-        Cache cache(dataRoot.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
++        Cache cache(dataRoot.string(), identity, 1ull << 30, family, 4);
+         for (size_t i = 0; i < payloads.size(); ++i) {
+             const std::string key = Cache::Digest("cascade-key-" + std::to_string(i));   // 必须是合法摘要
+             bool ok = false;
+@@ -1500,7 +1404,7 @@ static void cacheLevelCascadeAfterInjectedFailure(const fs::path &root) {
+         }
+     }
+     {
+-        Cache cache(dataRoot.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
++        Cache cache(dataRoot.string(), identity, 1ull << 30, family, 4);
+         auto reader = cache.BeginRead();
+         for (const auto &entry : committed) {
+             try {
+@@ -1539,7 +1443,7 @@ static void secondCheckpointSharesFirstChunk(const fs::path &root) {
+     std::string first = base;
+     std::string second = base + std::string(4096, 'y');
+     auto commit = [&](const std::string &keyText, const std::string &payload, double length) {
+-        Cache cache(dataRoot.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
++        Cache cache(dataRoot.string(), identity, 1ull << 30, family, 4);
+         auto writer = cache.BeginWrite(payload.size());
+         auto chunks = writer.StoreBytes(payload.size(), [&](size_t off, char *out, size_t n) {
+             memcpy(out, payload.data() + off, n);
+@@ -1555,7 +1459,7 @@ static void secondCheckpointSharesFirstChunk(const fs::path &root) {
+     const std::string key1 = commit("dedup-key-1", first, 2048);
+     const std::string key2 = commit("dedup-key-2", second, 4096);   // 与第一笔共享第一块 → 去重
+     {
+-        Cache cache(dataRoot.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
++        Cache cache(dataRoot.string(), identity, 1ull << 30, family, 4);
+         auto reader = cache.BeginRead();
+         for (const auto &pair : std::vector<std::pair<std::string,std::string>>{{key1,first},{key2,second}}) {
+             try {
+@@ -2998,7 +2902,7 @@ static void routeBMultiBlockChainRestoresByteExact(const fs::path &root) {
+     const int bundles = 32;   // 4096 token = 16 块
+     Cache::Json::array original;
+     {
+-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
++        Cache cache(root.string(), identity, 1ull << 30, family, 4);
+         auto writer = cache.BeginWrite(8u << 20);
+         for (int i = 0; i < bundles; ++i) {
+             original.push_back(MakeCacheRouteBBundle(writer, i * kRouteBBundleTokens, "routeb-restore"));
+@@ -3007,7 +2911,7 @@ static void routeBMultiBlockChainRestoresByteExact(const fs::path &root) {
+                                                  "routeb-restore-prefix", original)));
+     }   // 关闭 = 模拟进程重启
+     {
+-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
++        Cache cache(root.string(), identity, 1ull << 30, family, 4);
+         auto reader = cache.BeginRead();
+         const Cache::Json restored = reader.Load(key, identity);
+         const auto restoredKv = restored["kv"].array_items();
+@@ -3062,7 +2966,7 @@ static void routeBParentBlockMissingFailsClosed(const fs::path &root) {
+     // 先提交一条完整链
+     const std::string key = Cache::Digest("routeb-parent-load-key");
+     {
+-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
++        Cache cache(root.string(), identity, 1ull << 30, family, 4);
+         auto writer = cache.BeginWrite(8u << 20);
+         Cache::Json::array kv;
+         for (int i = 0; i < 16; ++i) {
+@@ -3091,7 +2995,7 @@ static void routeBParentBlockMissingFailsClosed(const fs::path &root) {
+     CHECK(!middle.empty());
+     CHECK(RouteBDeleteBlockRow(catalog, middle));
+     {
+-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
++        Cache cache(root.string(), identity, 1ull << 30, family, 4);
+         auto reader = cache.BeginRead();
+         bool threw = false;
+         std::string message;
+@@ -3165,7 +3069,7 @@ static void routeBRebuildIndexRestoresBlocksProjection(const fs::path &root) {
+         CHECK(store->Load(key16, identity, objects, error));
+     }
+     {
+-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
++        Cache cache(root.string(), identity, 1ull << 30, family, 4);
+         auto reader = cache.BeginRead();
+         const Cache::Json restored = reader.Load(key16, identity);
+         CHECK(restored["kv"].array_items().size() == large.kv.size());
+@@ -3453,143 +3357,6 @@ static void enospcWriteFailureFailsClosed(const fs::path &root) {
+     }
+ }
+ 
+-// A3-3：packed-log-1（v3）黄金记录读取（方案 §17.1："v3 log-1/log-2/v4 黄金记录读取；
+-// 未知格式拒绝且原文件不变"）。
+-//
+-// 黄金字节来源：真实产品写出的 v3 legacy-read 夹具（build-rewrite/fastllm-v4store-test-*/
+-// legacy-read/v3），只把**非确定性**的 4096 字节容器头替换为全零（LegacyV3Reader 不校验
+-// 容器头），两个 208 字节 packed-log-1 记录头与对象正文原样冻结在下方常量里。
+-// 用例做三件事：①独立核对冻结记录头的结构/CRC；②用 LegacyV3Reader 读出精确字节；
+-// ③未知 FORMAT 必须拒绝且文件字节不变。
+-static const char *kGoldenRecordHeader1 =
+-    "464c4b56334c30310100000000000000d81300000000000000000000000000006530303163636665656261343739316362633666333736343134396563306436"
+-    "64386262303330353630353731653436323538353062656536393235376631370020000000000000ea4989dd0000000000000000000000000000000000000000"
+-    "01000000000000003937353231393936616534336435333333346462636563326639346634646265303262383164353161313138656462643733346434393939"
+-    "35353331363837628813000000000000";
+-static const char *kGoldenRecordHeader2 =
+-    "464c4b56334c30310100000000000000670100000000000000000000000000003663326632393138363632623931653931386164373138333039626139656237"
+-    "3836333361633732376633646639313331303163633334313436363932613236001000000000000086f9e3100000000000000000000000000000000000000000"
+-    "01000000000000006133336362656535363837353837326134663262393265356339373430393863373230303438663039373362333861393532363333376563"
+-    "38393637383561331701000000000000";
+-// 状态对象正文（279 B），json11 紧凑输出，逐字节冻结。
+-static const char *kGoldenStateBody =
+-    "{\"chunks\":[{\"bytes\":5000.000000000000,\"sha256\":\"97521996ae43d53334dbcec2f94f4dbe02b81d51a118edbd734d49995531687b\"}],"
+-    "\"kind\":\"prefix\",\"kv_dtype\":\"fp8_e4m3\",\"length\":2048.000000000000,"
+-    "\"prefix\":\"0a7aacae9b43f934498185566d2a865ef93d4f4c4488c60d085f5b268c949825\","
+-    "\"provenance\":\"native\"}";
+-static const char *kGoldenFamily =
+-    "c481985644ea2fc809935c4e6583aa57cc21400a80fd8ca8edb6b4a69e1de4cd";
+-static const char *kGoldenKey =
+-    "94eeb7bbe979dd0d2f0bb085172b76a1bc9e61789839480834a9bcb5aaf9c6ef";
+-static const char *kGoldenKvHash =
+-    "97521996ae43d53334dbcec2f94f4dbe02b81d51a118edbd734d49995531687b";
+-static const char *kGoldenStateHash =
+-    "a33cbee56875872a4f2b92e5c974098c720048f0973b38a9526337ec896785a3";
+-
+-static void legacyPackedLogGoldenRead(const fs::path &root) {
+-    using Cache = DiskPrefixCache;
+-    const std::string header1 = FromHex(kGoldenRecordHeader1);
+-    const std::string header2 = FromHex(kGoldenRecordHeader2);
+-    const std::string stateBody = kGoldenStateBody;
+-    const std::string kvPayload(5000, 'L');
+-    CHECK(header1.size() == 208);
+-    CHECK(header2.size() == 208);
+-    CHECK(stateBody.size() == 279);
+-    if (header1.size() != 208 || header2.size() != 208 || stateBody.size() != 279) return;
+-
+-    // ① 独立核对冻结记录头：magic/字段/CRC/对象描述（不依赖产品解码器）。
+-    CHECK(header1.compare(0, 8, "FLKV3L01") == 0);       // packed-log-1 record magic
+-    CHECK(LittleEndianU64(header1, 8) == 1);             // kind = PackedRecord
+-    CHECK(LittleEndianU64(header1, 16) == 5080);         // 记录载荷 = 5000 对象 + 80 保留
+-    CHECK(LittleEndianU64(header1, 96) == 8192);         // physical
+-    CHECK(LittleEndianU64(header1, 104) == LegacyRecordCrc32(header1.data(), 104));
+-    CHECK(header1.substr(136, 64) == kGoldenKvHash);
+-    CHECK(LittleEndianU64(header1, 200) == 5000);
+-    CHECK(header2.compare(0, 8, "FLKV3L01") == 0);
+-    CHECK(LittleEndianU64(header2, 16) == 359);
+-    CHECK(LittleEndianU64(header2, 96) == 4096);
+-    CHECK(LittleEndianU64(header2, 104) == LegacyRecordCrc32(header2.data(), 104));
+-    CHECK(header2.substr(136, 64) == kGoldenStateHash);
+-    CHECK(LittleEndianU64(header2, 200) == 279);
+-    CHECK(Cache::Digest(kvPayload) == kGoldenKvHash);
+-    CHECK(Cache::Digest(stateBody) == kGoldenStateHash);
+-
+-    // 组夹具：FORMAT + 全零容器头 + 两个冻结记录（对象正文 + 80 B 保留零）。
+-    const fs::path v3 = root / "v3";
+-    fs::create_directories(v3 / "containers");
+-    { std::ofstream format(v3 / "FORMAT"); format << "fastllm-prefix-v3 packed-log-1\n"; }
+-    const std::string container =
+-        std::string(4096, '\0') + header1 + kvPayload + std::string(80, '\0') +
+-        std::string(8192 - 208 - 5080, '\0') +
+-        header2 + stateBody + std::string(80, '\0') +
+-        std::string(4096 - 208 - 359, '\0');
+-    {
+-        std::ofstream data(v3 / "containers" / "container-000000000000.data", std::ios::binary);
+-        data.write(container.data(), std::streamsize(container.size()));
+-    }
+-    sqlite3 *db = nullptr;
+-    CHECK(sqlite3_open((v3 / "catalog.sqlite3").string().c_str(), &db) == SQLITE_OK);
+-    if (db == nullptr) return;
+-    const int created = sqlite3_exec(db,
+-        "CREATE TABLE checkpoints(identity TEXT,key TEXT,family TEXT,kind TEXT,length INTEGER,"
+-        "dtype TEXT,provenance TEXT,created INTEGER,bytes INTEGER,state TEXT,"
+-        "control_bytes INTEGER,prefix TEXT);"
+-        "CREATE TABLE objects(hash TEXT,container INTEGER,offset INTEGER,"
+-        "payload_offset INTEGER,bytes INTEGER,physical INTEGER);",
+-        nullptr, nullptr, nullptr);
+-    CHECK(created == SQLITE_OK);
+-    const std::string checkpointSql =
+-        std::string("INSERT INTO checkpoints VALUES('id','") + kGoldenKey + "','" + kGoldenFamily +
+-        "','prefix',2048,'fp8_e4m3','native',1,279,'[{\"bytes\":279,\"sha256\":\"" +
+-        kGoldenStateHash + "\"}]',0,'p');"
+-        "INSERT INTO objects VALUES('" + kGoldenKvHash + "',0,4096,208,5000,8192);"
+-        "INSERT INTO objects VALUES('" + kGoldenStateHash + "',0,12288,208,279,4096);";
+-    CHECK(sqlite3_exec(db, checkpointSql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+-    sqlite3_close(db);
+-
+-    const auto snapshot = [&]() {
+-        std::map<std::string, std::string> out;
+-        out["FORMAT"] = Cache::Digest(ReadAll(v3 / "FORMAT"));
+-        out["container"] = Cache::Digest(ReadAll(v3 / "containers" / "container-000000000000.data"));
+-        out["catalog"] = Cache::Digest(ReadAll(v3 / "catalog.sqlite3"));
+-        return out;
+-    };
+-    const auto before = snapshot();
+-
+-    // ② 黄金读取：LegacyV3Reader 必须读出精确冻结字节。
+-    std::string error;
+-    auto reader = fastllm::LegacyV3Reader::Open(v3.string(), kGoldenFamily, error);
+-    CHECK(reader != nullptr);
+-    if (reader) {
+-        CHECK(reader->CheckpointCount() == 1);
+-        std::string descriptor;
+-        std::map<std::string, std::string> objects;
+-        CHECK(reader->ReadCheckpoint(kGoldenKey, descriptor, objects, error));
+-        CHECK(descriptor == stateBody);
+-        CHECK(objects.size() == 1);
+-        if (objects.size() == 1) {
+-            CHECK(objects.begin()->first == kGoldenKvHash);
+-            CHECK(objects.begin()->second == kvPayload);
+-        }
+-        // 只读：读取不得改动旧目录任何文件字节。
+-        CHECK(before == snapshot());
+-    }
+-
+-    // ③ 未知 FORMAT 必须拒绝且原文件不变。
+-    {
+-        const fs::path unknown = root / "unknown-format";
+-        fs::create_directories(unknown);
+-        { std::ofstream format(unknown / "FORMAT"); format << "fastllm-prefix-v3 packed-log-9\n"; }
+-        { std::ofstream catalog(unknown / "catalog.sqlite3"); catalog << "not-a-catalog"; }
+-        const std::string formatBefore = ReadAll(unknown / "FORMAT");
+-        std::string unknownError;
+-        auto rejected = fastllm::LegacyV3Reader::Open(unknown.string(), kGoldenFamily, unknownError);
+-        CHECK(rejected == nullptr);
+-        CHECK(unknownError == "legacy_root_format_unsupported");
+-        CHECK(ReadAll(unknown / "FORMAT") == formatBefore);
+-    }
+-}
+-
+ // A3-4：方案 §17.1"Capture 调用栈没有持模型锁等后台"。
+ //
+ // 本文件是纯 CPU store 测试，够不到模型侧互斥量（glm5_next.cpp CaptureTargetRuntimeCheckpoint），
+@@ -3981,7 +3748,6 @@ int main() {
+     if (std::getenv("FASTLLM_TEST_ONLY_A3")) {   // A3 四连：BUSY/LOCKED 骨架 / ENOSPC / 黄金读 / Capture 不等后台
+         sqliteBusyAndLockedAreDiagnosedSeparately(tmp / "a3-sqlite-diag");
+         enospcWriteFailureFailsClosed(tmp / "a3-enospc");
+-        legacyPackedLogGoldenRead(tmp / "a3-golden-log1");
+         captureCallStackDoesNotWaitOnBackground(tmp / "a3-capture");
+         std::cout << (failures ? "FAILED a3\n" : "PASS a3\n");
+         return failures ? 1 : 0;
+@@ -4014,8 +3780,6 @@ int main() {
+         selfCheckManifestDetectsMissingEntries(tmp / "selfcheck-manifest");
+         selfCheckFunctionalDetectsStateMismatch(tmp / "selfcheck-functional");
+         missingCommitIsNotPublished(tmp / "truncate-commit");
+-        legacyV3ReaderReadsAndVerifies(tmp / "legacy-read");
+-        migrateLegacyToV4(tmp / "legacy-migrate");
+         asyncCommitPipeline(tmp / "async-commit");
+         cancelOldestPendingFreesBudget(tmp / "cancel-oldest");
+         writeRestartReadBackExact(tmp / "readback-exact");
+@@ -4040,7 +3804,6 @@ int main() {
+         // A3（2026-10-02）：§17.1 要求的四项 CPU 故障/兼容用例（只增）
+         sqliteBusyAndLockedAreDiagnosedSeparately(tmp / "a3-sqlite-diag");
+         enospcWriteFailureFailsClosed(tmp / "a3-enospc");
+-        legacyPackedLogGoldenRead(tmp / "a3-golden-log1");
+         captureCallStackDoesNotWaitOnBackground(tmp / "a3-capture");
+         // S4b（2026-10-04）：有界导出窗口切分纯函数（无 GPU / 纯算术）
+         splitExportWindowsIsBoundedAndComplete();
+diff --git a/tools/fastllm_pytools/persistent_prefix.py b/tools/fastllm_pytools/persistent_prefix.py
+index 269148f0..22a43baf 100644
+--- a/tools/fastllm_pytools/persistent_prefix.py
++++ b/tools/fastllm_pytools/persistent_prefix.py
+@@ -19,33 +19,27 @@ import struct
+ import threading
+ import time
+ 
+-FORMAT_VERSION = 3
++FORMAT_VERSION = 4
+ # Storage-format axes are independent and must never share one constant
+ # (SSD_CACHE_REWRITE_PLAN.md §10.1.1 / §13.1):
+-#   storage_format_version   = on-disk container/record format (v3 / v4)
++#   storage_format_version   = on-disk v4 record format
+ #   storage_manifest_schema  = startup manifest structure version
+ #   STATE_ABI["version"]     = model state semantics (stays 4)
+-# FORMAT_VERSION is retained only for legacy v3 serialization compatibility.
+-STORAGE_FORMAT_V3 = 3
+ STORAGE_FORMAT_V4 = 4
+-STORAGE_MANIFEST_SCHEMA_V3 = 1
+ STORAGE_MANIFEST_SCHEMA_V4 = 2
+-STORAGE_CAP_READ_V3 = 1 << 0
+-STORAGE_CAP_WRITE_V3 = 1 << 1
++# Bits 0-1 are retired; do not reuse them for a different capability.
+ STORAGE_CAP_READ_V4 = 1 << 2
+ STORAGE_CAP_WRITE_V4 = 1 << 3
+ STORAGE_CAP_CONFIG = 1 << 4
+ DEFAULT_DISK_BYTES = 256 << 30
+-DEFAULT_FILE_BYTES = 2 << 30
+ _READ_BYTES = 8 << 20
+ _HASH_WORKERS = 8
+ _ENV_LOCK = threading.RLock()
+ _INPUT_ENV = ("FASTLLM_PREFIX_CACHE_DIR", "FASTLLM_PREFIX_CACHE_DISK_BYTES",
+-              "FASTLLM_PREFIX_CACHE_FILE_BYTES",
+               "FASTLLM_PREFIX_CACHE_RESTORE_POLICY")
+ _DERIVED_ENV = tuple("FASTLLM_PREFIX_CACHE_" + suffix for suffix in (
+     "IDENTITY", "FAMILY_IDENTITY", "TARGET_IDENTITY", "ENCODER_IDENTITY",
+-    "DRAFT_IDENTITY", "MANIFEST_VERSION"))
++    "DRAFT_IDENTITY"))
+ # Startup capacity controls do not change model math or the bytes represented by
+ # a prefix checkpoint.  In particular, --multimodal only uses this budget to
+ # reserve the vision workspace before KV sizing; including it split otherwise
+@@ -72,7 +66,7 @@ EXECUTION_FIELDS = {
+     # storage-config 子组本身必须登记，否则 execution 记录被再次分类时会报
+     # “Unclassified ... storage_config”。它只装 §13.1 的两个 runtime-only 参数。
+     **_fields("storage_config", "runtime-only",
+-             "Storage version and legacy read-only roots; subgroup of execution", None),
++             "Storage version; subgroup of execution", None),
+     **_fields("moe_cache_half_life moe_cache_update_interval moe_cache_max_replacements "
+               "moe_cache_max_bytes moe_cache_min_heat moe_cache_margin moe_cache_factor "
+               "moe_cache_min_residence moe_cache_prefill_prior moe_cache_rank_by_bytes",
+@@ -85,11 +79,11 @@ EXECUTION_FIELDS = {
+               "kv_cache_limit max_batch chunked_prefill_size fast_prefill device vision_device multimodal "
+               "tp pp moe_device moe_device_layers moe_cuda_cache moe_cpu_cache image_embedding_cache "
+               "ngram_device moe_experts cache_history cache_fast cuda_shared_expert enable_amx tokens "
+-              "page_size prefix_cache prefix_cache_dir prefix_cache_disk_gb prefix_cache_file_gb "
++              "page_size prefix_cache prefix_cache_dir prefix_cache_disk_gb "
+               "prefix_cache_restore_policy prefix_cache_snapshot_interval_pages "
+               "prefix_cache_snapshot_max_per_request prefix_cache_snapshot_max_records "
+               "prefix_cache_checkpoint_interval prefix_cache_checkpoint_jobs prefix_cache_host_limit_mb "
+-              "prefix_cache_storage_version prefix_cache_legacy_root "
++              "prefix_cache_storage_version "
+               "gpu_mem_ratio cuda_slab mtp mtp_fp8_draft_head dspark speculative_algorithm "
+               "speculative_draft_model_path draft_tokens speculative_num_draft_tokens "
+               "speculative_dspark_block_size speculative_dspark_confidence_threshold triton cache_dir "
+@@ -748,7 +742,9 @@ def _runtime_record(library_path):
+ 
+ 
+ def build_identity(model_path, execution, library_path, draft_path=None, *, progress=False,
+-                   storage_format=STORAGE_FORMAT_V3):
++                   storage_format=STORAGE_FORMAT_V4):
++    if storage_format != STORAGE_FORMAT_V4:
++        raise ValueError("Persistent prefix cache supports only storage format v4")
+     target_plan = _model_plan(model_path)
+     config = _classified(target_plan["config"], "model_config")
+     text_config = config.get("text_config", config)
+@@ -756,7 +752,7 @@ def build_identity(model_path, execution, library_path, draft_path=None, *, prog
+             not isinstance(text_config, dict) or
+             any(scope.get(key, 0) for scope in (config, text_config)
+                 for key in ("num_experts", "num_local_experts"))):
+-        raise ValueError("Persistent prefix v3 currently requires dense Qwen3.5/Qwen3.8 layout")
++        raise ValueError("Persistent prefix v4 requires dense Qwen3.5/Qwen3.8 layout")
+     execution = copy.deepcopy(_classified(execution, "execution"))
+     _classified(execution.get("env", {}), "env")
+     for key in ("lora", "custom", "ori", "mmproj"):
+@@ -844,23 +840,18 @@ def build_identity(model_path, execution, library_path, draft_path=None, *, prog
+     }
+     manifest = {
+         "scope_version": SCOPE_VERSION,
+-        "format_version": (STORAGE_FORMAT_V3 if storage_format == STORAGE_FORMAT_V3
+-                           else STORAGE_FORMAT_V4),
++        "format_version": STORAGE_FORMAT_V4,
+         "target": target, "encoder": encoder,
+         "draft": None if draft_identity == "none" else {"identity": draft_identity},
+         "execution": {"runtime": runtime,
+             "options": {key: value for key, value in execution.items() if key != "api_key"}},
+         "encoding": {"kv_dtype": kv_dtype,
+-                     "container_version": (STORAGE_FORMAT_V3 if storage_format == STORAGE_FORMAT_V3
+-                                           else STORAGE_FORMAT_V4),
++                     "container_version": STORAGE_FORMAT_V4,
+                      "conversion_version": "fp16-to-fp8-v1"},
+         "state_abi": copy.deepcopy(STATE_ABI),
+     }
+-    # v4 adds an explicit manifest-schema and storage-format axis. The legacy v3
+-    # manifest stays byte-for-byte as before: no extra key when writing v3.
+-    if storage_format != STORAGE_FORMAT_V3:
+-        manifest["storage_manifest_schema_version"] = STORAGE_MANIFEST_SCHEMA_V4
+-        manifest["storage_format_version"] = storage_format
++    manifest["storage_manifest_schema_version"] = STORAGE_MANIFEST_SCHEMA_V4
++    manifest["storage_format_version"] = STORAGE_FORMAT_V4
+     manifest["target_identity"] = _digest(target)
+     manifest["encoder_identity"] = _digest(encoder)
+     manifest["draft_identity"] = draft_identity
+@@ -901,13 +892,13 @@ def identity_keys(manifest):
+             "draft_identity": manifest["draft_identity"]}
+ 
+ 
+-STORAGE_CONFIG_FIELDS = ("prefix_cache_storage_version", "prefix_cache_legacy_root")
++STORAGE_CONFIG_FIELDS = ("prefix_cache_storage_version",)
+ 
+ 
+ def _group_storage_config(execution):
+     """归入 storage-config 子组（SSD_CACHE_REWRITE_PLAN.md §13.1 第 2 条）。
+ 
+-    存储版本与 legacy roots 是 runtime-only 配置：它们必须出现在 execution
++    存储版本是 runtime-only 配置：它必须出现在 execution
+     记录里可审计，但不进入 identity_keys()/family_identity/模型数学 hash。
+     """
+     subgroup = {}
+@@ -945,19 +936,10 @@ def _execution_record(args):
+     return _group_storage_config(execution)
+ 
+ 
+-def _legacy_version_function(native_library):
+-    function = getattr(native_library, "get_persistent_prefix_cache_version", None)
+-    if function is None:
+-        raise RuntimeError("SSD prefix cache requested, but the loaded native runtime lacks persistent-cache v3 support")
+-    function.argtypes = []
+-    function.restype = ctypes.c_int
+-    return function
+-
+-
+ def _native_manifest_function(native_library):
+     function = getattr(native_library, "set_persistent_prefix_manifest", None)
+     if function is None:
+-        raise RuntimeError("Native persistent-cache v3 manifest metadata support is required")
++        raise RuntimeError("Native persistent-cache v4 manifest metadata support is required")
+     function.argtypes = [ctypes.c_char_p]
+     function.restype = ctypes.c_int
+     return function
+@@ -993,60 +975,26 @@ def _storage_config_error(native_library):
+ 
+ def _requested_storage(args):
+     raw = getattr(args, "prefix_cache_storage_version", None)
+-    version = STORAGE_FORMAT_V3 if raw is None else int(raw)
+-    if version not in (STORAGE_FORMAT_V3, STORAGE_FORMAT_V4):
+-        raise ValueError("prefix_cache_storage_version must be 3 or 4")
+-    roots = getattr(args, "prefix_cache_legacy_root", None) or []
+-    if isinstance(roots, str):
+-        roots = [roots]
+-    normalized = [str(Path(root).expanduser().resolve()) for root in roots]
+-    if any(not root for root in normalized):
+-        raise ValueError("prefix_cache_legacy_root must not be empty")
+-    if len(set(normalized)) != len(normalized):
+-        raise ValueError("prefix_cache_legacy_root must not repeat the same root")
+-    return version, normalized
++    version = STORAGE_FORMAT_V4 if raw is None else int(raw)
++    if version != STORAGE_FORMAT_V4:
++        raise ValueError("prefix_cache_storage_version supports only v4")
++    return version
+ 
+ 
+ def _negotiate_storage(args, native_library):
+-    """Capability/config preflight (SSD_CACHE_REWRITE_PLAN.md §13.1).
+-
+-    Runs before the semantic manifest is built and before any native writer or
+-    directory is opened. An old native library (no capability symbol) is only
+-    acceptable for a single-root v3 request; a v4 request or any legacy root
+-    fails closed instead of being silently downgraded to v3.
+-    """
+-    version, legacy_roots = _requested_storage(args)
++    """Require a v4 writer before hashing weights or opening a cache directory."""
++    version = _requested_storage(args)
+     capability = _storage_capability_function(native_library)
+     config_function = _storage_config_function(native_library)
+     if capability is None or config_function is None:
+-        if version == STORAGE_FORMAT_V4:
+-            raise RuntimeError(
+-                "the loaded native library does not support the v4 prefix-cache writer "
+-                "(missing get_persistent_prefix_cache_storage_capabilities); refusing to "
+-                "silently fall back to v3")
+-        if legacy_roots:
+-            raise RuntimeError(
+-                "the loaded native library does not support prefix_cache_legacy_root "
+-                "(missing the storage-config ABI); refusing to mount legacy v3 roots")
+-        if _legacy_version_function(native_library)() != FORMAT_VERSION:
+-            raise RuntimeError("SSD prefix cache requires native persistent-cache v3 container storage")
+-        return STORAGE_FORMAT_V3, [], 0
++        raise RuntimeError("the loaded native library does not support the v4 prefix-cache writer "
++                           "(missing storage capability/config ABI)")
+     capabilities = int(capability())
+-    if version == STORAGE_FORMAT_V4:
+-        required = STORAGE_CAP_WRITE_V4 | STORAGE_CAP_CONFIG
+-        if capabilities & required != required:
+-            raise RuntimeError(
+-                "the loaded native library does not support the v4 prefix-cache writer "
+-                "(storage capabilities=0x%x, need WRITE_V4|STORAGE_CONFIG); refusing to "
+-                "silently fall back to v3" % capabilities)
+-    else:
+-        if not capabilities & STORAGE_CAP_WRITE_V3:
+-            raise RuntimeError("the loaded native library cannot write v3 prefix-cache storage")
+-        if legacy_roots and not capabilities & STORAGE_CAP_CONFIG:
+-            raise RuntimeError(
+-                "the loaded native library does not support storage configuration; "
+-                "refusing to mount legacy v3 roots")
+-    return version, legacy_roots, capabilities
++    required = STORAGE_CAP_READ_V4 | STORAGE_CAP_WRITE_V4 | STORAGE_CAP_CONFIG
++    if capabilities & required != required:
++        raise RuntimeError("the loaded native library does not support the v4 prefix-cache writer "
++                           "(storage capabilities=0x%x, need READ_V4|WRITE_V4|STORAGE_CONFIG)" % capabilities)
++    return version, capabilities
+ 
+ 
+ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_library=None):
+@@ -1059,15 +1007,23 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
+     if not directory:
+         os.environ.pop("FASTLLM_PREFIX_CACHE_DIR", None)
+         return None
++    prefix_cache = str(getattr(args, "prefix_cache", "") or
++                       os.environ.get("FASTLLM_PREFIX_CACHE", "true")).lower()
++    if prefix_cache in ("0", "off", "false"):
++        # A cache-off control must not be forced through the persistent backend
++        # merely because the parser supplied its default directory.
++        os.environ.pop("FASTLLM_PREFIX_CACHE_DIR", None)
++        return None
+     if not is_qwen35_model:
+-        raise ValueError("Persistent prefix v3 currently requires dense Qwen3.5/Qwen3.8 target weights")
++        raise ValueError("Persistent prefix v4 requires dense Qwen3.5/Qwen3.8 target weights")
++    if "FASTLLM_PREFIX_CACHE_FILE_BYTES" in os.environ:
++        raise ValueError("FASTLLM_PREFIX_CACHE_FILE_BYTES is removed: v4 has no container file limit")
++    storage_format, capabilities = _negotiate_storage(args, native_library)
++    # Reject programmatic callers that bypass the CLI with removed v3 fields.
++    execution = _execution_record(args)
+     for name in ("lora", "custom", "ori", "mmproj"):
+         if getattr(args, name, None):
+             raise ValueError("Persistent cache cannot safely identify this weight/graph override: " + name)
+-    prefix_cache = str(getattr(args, "prefix_cache", "") or
+-                       os.environ.get("FASTLLM_PREFIX_CACHE", "true")).lower()
+-    if prefix_cache in ("0", "off", "false"):
+-        raise ValueError("Persistent prefix cache requires prefix_cache=true")
+     disk_gb = getattr(args, "prefix_cache_disk_gb", None)
+     if disk_gb is not None:
+         if (not math.isfinite(disk_gb) or disk_gb <= 0 or
+@@ -1081,20 +1037,6 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
+             raise ValueError("FASTLLM_PREFIX_CACHE_DISK_BYTES must be a positive integer") from error
+     if not 0 < disk_bytes <= (1 << 63) - 1:
+         raise ValueError("Persistent cache quota must fit a positive signed 64-bit byte count")
+-    file_gb = getattr(args, "prefix_cache_file_gb", None)
+-    if file_gb is not None:
+-        if (not math.isfinite(file_gb) or file_gb <= 0 or
+-                file_gb > ((1 << 63) - 1) / (1 << 30)):
+-            raise ValueError("prefix_cache_file_gb must fit a finite positive signed 64-bit byte quota")
+-        file_bytes = int(file_gb * (1 << 30))
+-    else:
+-        try:
+-            file_bytes = int(os.environ.get("FASTLLM_PREFIX_CACHE_FILE_BYTES", DEFAULT_FILE_BYTES))
+-        except ValueError as error:
+-            raise ValueError("FASTLLM_PREFIX_CACHE_FILE_BYTES must be a positive integer") from error
+-    if (not 0 < file_bytes <= (1 << 63) - 1 or file_bytes % 4096 or
+-            file_bytes < 4096 * 3):
+-        raise ValueError("Persistent cache container size must be a positive 4 KiB-aligned byte count")
+     policy = getattr(args, "prefix_cache_restore_policy", None)
+     if policy is None:
+         policy = os.environ.get("FASTLLM_PREFIX_CACHE_RESTORE_POLICY", "auto")
+@@ -1104,19 +1046,17 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
+     # §13.1 order: capability/config preflight first, then the semantic manifest,
+     # then the manifest setter and the storage-config setter. Native must not
+     # open, recover or create any directory before all three have been accepted.
+-    storage_format, legacy_roots, capabilities = _negotiate_storage(args, native_library)
+     config_function = _storage_config_function(native_library)
+     root = Path(directory).expanduser().resolve()
+     print("[Prefix SSD] hashing target and speculative semantic contents for storage format v%d..." %
+           storage_format, flush=True)
+-    manifest = build_identity(args.path, _execution_record(args), library_path, draft_path,
++    manifest = build_identity(args.path, execution, library_path, draft_path,
+                               progress=True, storage_format=storage_format)
+     keys = identity_keys(manifest)
+     if not _native_manifest_function(native_library)(_canonical(manifest)):
+         raise RuntimeError("Native persistent-cache manifest initialization failed")
+     if config_function is not None:
+-        storage_config = json.dumps({"writer_format": storage_format,
+-                                     "legacy_roots": legacy_roots})
++        storage_config = json.dumps({"writer_format": storage_format})
+         # ctypes c_char_p 需要 bytes；传 str 会直接抛 ArgumentError。
+         if not config_function(storage_config.encode("utf-8")):
+             raise RuntimeError(
+@@ -1125,17 +1065,12 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
+     exported = {"FASTLLM_PREFIX_CACHE_" + name.upper(): value for name, value in keys.items()}
+     exported.update({"FASTLLM_PREFIX_CACHE_DIR": str(root),
+                      "FASTLLM_PREFIX_CACHE_DISK_BYTES": str(disk_bytes),
+-                     "FASTLLM_PREFIX_CACHE_FILE_BYTES": str(file_bytes),
+                      "FASTLLM_PREFIX_CACHE_RESTORE_POLICY": policy})
+-    if storage_format == STORAGE_FORMAT_V3:
+-        # Legacy env var: only the v3 compatibility path may use it. It is NOT a
+-        # v4 storage version.
+-        exported["FASTLLM_PREFIX_CACHE_MANIFEST_VERSION"] = str(STORAGE_FORMAT_V3)
+     os.environ.update(exported)
+-    print("[Prefix SSD] identity=%s, family=%s, format=v%d, directory=%s, quota=%d, file=%d, "
+-          "restore=%s, read=background, legacy_roots=%d, capabilities=0x%x" %
++    print("[Prefix SSD] identity=%s, family=%s, format=v%d, directory=%s, quota=%d, "
++          "restore=%s, read=background, capabilities=0x%x" %
+           (keys["identity"], keys["family_identity"], storage_format, root, disk_bytes,
+-           file_bytes, policy, len(legacy_roots), capabilities), flush=True)
++           policy, capabilities), flush=True)
+     return exported
+ 
+ 
+diff --git a/tools/fastllm_pytools/util.py b/tools/fastllm_pytools/util.py
+index c478edb3..90dda434 100644
+--- a/tools/fastllm_pytools/util.py
++++ b/tools/fastllm_pytools/util.py
+@@ -5,6 +5,7 @@ import sys
+ import subprocess
+ import glob
+ import math
++from pathlib import Path
+ from decimal import Decimal, InvalidOperation, localcontext
+ 
+ try:
+@@ -30,6 +31,16 @@ def _probability(value: str) -> float:
+         raise argparse.ArgumentTypeError("must be a probability in [0, 1]")
+     return result
+ 
++def _default_prefix_cache_dir() -> str:
++    """Default v4 root; callers can override it with FASTLLM_PREFIX_CACHE_DIR."""
++    override = os.environ.get("FASTLLM_PREFIX_CACHE_DIR")
++    if override:
++        return override
++    cache_home = os.environ.get("XDG_CACHE_HOME")
++    if not cache_home:
++        cache_home = os.path.join(os.path.expanduser("~"), ".cache")
++    return str(Path(cache_home) / "fastllm" / "prefix-v4")
++
+ def _moe_cache_int(value: str) -> int:
+     try:
+         result = int(value)
+@@ -966,24 +977,21 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
+                         help = "是否启用前缀缓存（true/false），对应 FASTLLM_PREFIX_CACHE")
+     # ---- SSD 持久前缀缓存（移植自源仓库）----
+     parser.add_argument("--prefix_cache_dir", "--prefix-cache-dir", default=None,
+-                        help="Qwen3.5/Qwen3.8 SSD cache directory; defaults to FASTLLM_PREFIX_CACHE_DIR")
++                        help="Qwen3.5/Qwen3.8 SSD cache directory; Qwen targets default to the v4 XDG cache root")
+     parser.add_argument("--prefix_cache_disk_gb", "--prefix-cache-disk-gb",
+-                        type=float, default=None,
+-                        help="SSD quota in GiB; overrides FASTLLM_PREFIX_CACHE_DISK_BYTES (default 256 GiB)")
+-    parser.add_argument("--prefix_cache_file_gb", "--prefix-cache-file-gb",
+-                        type=float, default=None,
+-                        help="maximum v3 container size in GiB; overrides FASTLLM_PREFIX_CACHE_FILE_BYTES (default 2 GiB)")
++                        type=float, default=256.0,
++                        help="SSD quota in GiB (default 256 GiB)")
+     parser.add_argument("--prefix_cache_restore_policy", "--prefix-cache-restore-policy",
+-                        choices=("auto", "always", "never"), default=None,
++                        choices=("auto", "always", "never"), default="auto",
+                         help="SSD 后台预热策略（auto/always/never 均不在请求线程读盘）；默认 auto，GPU/RAM 未命中时后台读取")
+     parser.add_argument("--prefix_cache_checkpoint_interval", "--prefix-cache-checkpoint-interval",
+-                        dest = "prefix_cache_checkpoint_interval", type = int, default = -1,
++                        dest = "prefix_cache_checkpoint_interval", type = int, default = 1024,
+                         help = "可恢复检查点的长度间隔(token)，默认 1024；对应 FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL")
+     parser.add_argument("--prefix_cache_host_limit_mb", "--prefix-cache-host-limit-mb",
+-                        dest = "prefix_cache_host_limit_mb", type = int, default = -1,
+-                        help = "主机侧内存预算(MiB)；显式设置则精确使用该值。不设置时按可用内存动态扩张：下界 2048 MiB，上界由机器可用内存决定（MemAvailable−4096 MiB），可能超过 8192 MiB（实测 25748 MiB）；FASTLLM_PREFIX_CACHE_HOST_LIMIT_MAX_MB 只夹 base、不夹该上界。对应 FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB")
++                        dest = "prefix_cache_host_limit_mb", type = int, default = 0,
++                        help = "主机侧内存预算(MiB)；0 表示按可用内存动态扩张")
+     parser.add_argument("--prefix_cache_checkpoint_jobs", "--prefix-cache-checkpoint-jobs",
+-                        dest = "prefix_cache_checkpoint_jobs", type = int, default = -1,
++                        dest = "prefix_cache_checkpoint_jobs", type = int, default = 2,
+                         help = "同时排队的完整快照上限，默认 2；对应 FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS")
+     parser.add_argument("--prefix_cache_snapshot_interval_pages", "--prefix-cache-snapshot-interval-pages",
+                         dest = "prefix_cache_snapshot_interval_pages", type = int, default = -1,
+@@ -995,12 +1003,8 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
+                         dest = "prefix_cache_snapshot_max_records", type = int, default = -1,
+                         help = "全局最多保留的前缀缓存快照数，对应 FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS")
+     parser.add_argument("--prefix_cache_storage_version", "--prefix-cache-storage-version",
+-                        dest = "prefix_cache_storage_version", type = int, choices = (3, 4), default = None,
+-                        help = "持久前缀缓存的磁盘存储格式版本；默认沿用旧 v3 单根路径，4 需要库支持 WRITE_V4")
+-    parser.add_argument("--prefix_cache_legacy_root", "--prefix-cache-legacy-root",
+-                        dest = "prefix_cache_legacy_root", action = "append", default = None,
+-                        metavar = "PATH",
+-                        help = "只读挂载的旧 v3 精确根目录（可重复）；不扫描父目录，v3 写入根不能与它重叠")
++                        dest = "prefix_cache_storage_version", type = int, choices = (4,), default = 4,
++                        help = "持久前缀缓存仅支持 v4（默认）；不读写或迁移旧 v3 缓存")
+     parser.add_argument("--gpu_mem_ratio", type = float, default = 0.9, help = "GPU显存使用比例，如0.9表示使用90%%的显存")
+     parser.add_argument("--cuda_slab", type = int, default = None,
+                         help = "CUDA模型权重slab大小（MiB）；默认按模型选择，0表示关闭")
+@@ -1410,6 +1414,24 @@ def make_normal_llm_model(args, startup_progress = None):
+                 model_type in ("qwen3_8_flash_next", "qwen4_exp") or
+                 text_model_type in ("qwen3_8_flash_next_text", "qwen4_exp_text")
+             )
++            if is_qwen35_model or is_qwen38_flash_next_model:
++                # The v4 backend has a complete default profile. Explicit
++                # --prefix_cache false remains the opt-out for controls.
++                if str(getattr(args, "prefix_cache", "") or "").lower() not in (
++                        "false", "0", "off"):
++                    args.prefix_cache = "true"
++                    if not getattr(args, "prefix_cache_dir", None):
++                        args.prefix_cache_dir = _default_prefix_cache_dir()
++                    if getattr(args, "prefix_cache_disk_gb", None) is None:
++                        args.prefix_cache_disk_gb = 256.0
++                    if getattr(args, "prefix_cache_restore_policy", None) is None:
++                        args.prefix_cache_restore_policy = "auto"
++                    if getattr(args, "prefix_cache_checkpoint_interval", -1) <= 0:
++                        args.prefix_cache_checkpoint_interval = 1024
++                    if getattr(args, "prefix_cache_checkpoint_jobs", -1) <= 0:
++                        args.prefix_cache_checkpoint_jobs = 2
++                    if getattr(args, "prefix_cache_host_limit_mb", -1) < 0:
++                        args.prefix_cache_host_limit_mb = 0
+             is_glm5_next_model = (
+                 architecture == "Glm5NextForConditionalGeneration" or
+                 model_type == "glm5_next" or
+diff --git a/tools/src/pytools.cpp b/tools/src/pytools.cpp
+index 0c020b67..35154334 100644
+--- a/tools/src/pytools.cpp
++++ b/tools/src/pytools.cpp
+@@ -961,17 +961,14 @@ extern "C" {
+ 
+     DLL_EXPORT int get_persistent_prefix_cache_version() {
+ #if defined(FASTLLM_DISK_PREFIX_CACHE) && defined(USE_CUDA)
+-        return 3;
++        return 4;
+ #else
+         return 0;
+ #endif
+     }
+ 
+     // SSD_CACHE_REWRITE_PLAN.md §13.1 版本协商合同。
+-    // 旧单值 ABI 的语义保持不变（3 = legacy v3 persistent-cache ABI），
+-    // 这里新增 capability 位图 + storage-config 设置接口，供新 Python 查询
+-    // 本库实际支持哪些存储版本。能力位只反映真实实现：没有 v4 writer 时
+-    // 不得声称 WRITE_V4，否则 Python 会把未实现的 v4 请求当成成功。
++    // Retained symbol for ABI compatibility; this v4-only build reports 4.
+     static thread_local std::string persistentPrefixStorageConfigError;
+ 
+     DLL_EXPORT uint32_t get_persistent_prefix_cache_storage_capabilities() {

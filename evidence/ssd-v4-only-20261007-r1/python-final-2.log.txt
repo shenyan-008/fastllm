@@ -1,0 +1,23 @@
+......
+----------------------------------------------------------------------
+Ran 6 tests in 0.009s
+
+OK
+PASS capable native accepts v4
+PASS v3 request rejected -> prefix_cache_storage_version supports only v4
+PASS v3-only native rejected -> the loaded native library does not support the v4 prefix-cache writer (storage capabilities=0x13, need READ_V4|WRITE_V4|STORAGE_CONFIG)
+PASS old native rejected -> the loaded native library does not support the v4 prefix-cache writer (missing storage capability/config ABI)
+PASS storage format defaults to v4
+PASS SSD quota defaults to 256 GiB
+PASS restore policy defaults to auto
+PASS checkpoint interval defaults to 1024
+PASS checkpoint jobs defaults to 2
+PASS host budget defaults to automatic
+PASS obsolete CLI rejected --prefix_cache_storage_version -> argparse rejected obsolete option
+PASS obsolete CLI rejected --prefix_cache_file_gb -> argparse rejected obsolete option
+PASS obsolete CLI rejected --prefix_cache_legacy_root -> argparse rejected obsolete option
+PASS storage config contains only v4 format
+PASS storage format is nested in execution record
+PASS storage format does not enter identity_keys
+PASS v3 file quota environment rejected -> FASTLLM_PREFIX_CACHE_FILE_BYTES is removed: v4 has no container file limit
+PASS test_persistent_cache_capability

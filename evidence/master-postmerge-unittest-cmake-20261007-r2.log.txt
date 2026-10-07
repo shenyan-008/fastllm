@@ -1,0 +1,1737 @@
+-- USE_NUMAS: ON
+-- USE_CUDA: ON
+-- USE_ROCM: OFF
+-- CUDA_ARCH: 75
+-- USE_TFACC: OFF
+-- For legacy CUDA GPUs: OFF
+-- CUDA_MEM_DEBUG: OFF
+-- PYTHON_API: OFF
+-- BUILD_CLI: OFF
+-- USE_SENTENCEPIECE: OFF
+-- USE_IVCOREX: OFF
+-- MAKE_WHL_X86: 
+-- CMAKE_SYSTEM_PROCESSOR: x86_64
+-- AMX support enabled (g++ >= 11)
+-- SSD prefix cache: OpenSSL + SQLite3 found -> disk_prefix_cache enabled
+-- CMAKE_CXX_FLAGS:  -pthread --std=c++17 -O2 -march=native
+-- Effective CUDA architectures: 75
+-- CUTLASS FP8 kernels: OFF (/mnt/nvme/LLM/0925/fastllm/third_party/cutlass)
+-- DeepSeek-V4 SM120 sparse MLA kernel: OFF
+-- DeepSeek-V4 SM120 DeepGEMM MoE kernel: OFF
+-- DeepSeek-V4 SM120 DeepGEMM WoA kernel: OFF
+-- GLM53 FlashInfer sparse prefill: OFF (BF16 DSA fallback)
+-- Configuring done (0.1s)
+CMake Warning at CMakeLists.txt:724 (add_executable):
+  Cannot generate a safe runtime search path for target main because files in
+  some directories may conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:727 (add_executable):
+  Cannot generate a safe runtime search path for target quant because files
+  in some directories may conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:754 (add_executable):
+  Cannot generate a safe runtime search path for target cuda_kvmem_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:759 (add_executable):
+  Cannot generate a safe runtime search path for target cuda_gguf_iq_r4_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:765 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_gguf_moe_cache_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:801 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_gguf_tp_shards_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:807 (add_executable):
+  Cannot generate a safe runtime search path for target cuda_tp2_reduce_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:812 (add_executable):
+  Cannot generate a safe runtime search path for target cuda_data_device_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:817 (add_executable):
+  Cannot generate a safe runtime search path for target cuda_gguf_q3_k_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:823 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_gguf_mmq_alignment_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:828 (add_executable):
+  Cannot generate a safe runtime search path for target cuda_gguf_q6_k_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:833 (add_executable):
+  Cannot generate a safe runtime search path for target cuda_gguf_q2_0_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:839 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen35_dflash_shortlist_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:845 (add_executable):
+  Cannot generate a safe runtime search path for target cpu_isa_compat_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:849 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cpu_gguf_iq_native_test because files in some directories may conflict with
+  libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:853 (add_executable):
+  Cannot generate a safe runtime search path for target cpu_gguf_iq4_nl_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:856 (add_executable):
+  Cannot generate a safe runtime search path for target cpu_gguf_q2_0_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:859 (add_executable):
+  Cannot generate a safe runtime search path for target cpu_gguf_iq2_s_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:862 (add_executable):
+  Cannot generate a safe runtime search path for target cpu_gguf_iq3_s_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:865 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cpu_gguf_iq4_xs_native_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:868 (add_executable):
+  Cannot generate a safe runtime search path for target cpu_gguf_repack_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:873 (add_executable):
+  Cannot generate a safe runtime search path for target cpu_swiglu_q8_0_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:877 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cpu_gguf_moe_decode_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:894 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cpu_cuda_embedding_policy_test because files in some directories may
+  conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:905 (add_executable):
+  Cannot generate a safe runtime search path for target
+  device_operator_lifetime_test because files in some directories may
+  conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:910 (add_executable):
+  Cannot generate a safe runtime search path for target glm5_next_gguf_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:914 (add_executable):
+  Cannot generate a safe runtime search path for target cpu_gguf_iq4_xs_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:918 (add_executable):
+  Cannot generate a safe runtime search path for target
+  numas_gguf_fallback_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:925 (add_executable):
+  Cannot generate a safe runtime search path for target qwen4_gguf_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:934 (add_executable):
+  Cannot generate a safe runtime search path for target disk_moe_cache_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:946 (add_executable):
+  Cannot generate a safe runtime search path for target
+  disk_prefix_cache_test because files in some directories may conflict with
+  libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:959 (add_executable):
+  Cannot generate a safe runtime search path for target
+  disk_prefix_storage_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:978 (add_executable):
+  Cannot generate a safe runtime search path for target
+  disk_prefix_store_test because files in some directories may conflict with
+  libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:993 (add_executable):
+  Cannot generate a safe runtime search path for target
+  disk_prefix_hostlimit_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1021 (add_executable):
+  Cannot generate a safe runtime search path for target optest because files
+  in some directories may conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1027 (add_executable):
+  Cannot generate a safe runtime search path for target testTokenizer because
+  files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1030 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen4_mtp_weights_test because files in some directories may conflict with
+  libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1038 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen4_ple_ssd_load_test because files in some directories may conflict with
+  libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1959 (add_library):
+  Cannot generate a safe runtime search path for target fastllm_tools because
+  files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1053 (add_executable):
+  Cannot generate a safe runtime search path for target
+  infer_stage_checkpoints_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1058 (add_executable):
+  Cannot generate a safe runtime search path for target
+  infer_pipeline_boundary_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1064 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen4_shared_embedding_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1070 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen4_stage_checkpoints_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1075 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen4_pipeline_boundary_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1081 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen4_pipeline_inputs_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1087 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen4_stage1_commit_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1093 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen4_pipeline_warmup_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1099 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen4_streaming_norm_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1114 (add_executable):
+  Cannot generate a safe runtime search path for target
+  multimodal_history_cache_test because files in some directories may
+  conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1118 (add_executable):
+  Cannot generate a safe runtime search path for target
+  legacy_paged_scheduler_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1123 (add_executable):
+  Cannot generate a safe runtime search path for target
+  speculative_sampling_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1126 (add_executable):
+  Cannot generate a safe runtime search path for target
+  naive_n05_history_test because files in some directories may conflict with
+  libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1131 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen4_multimodal_cache_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1135 (add_executable):
+  Cannot generate a safe runtime search path for target nvfp4_planar_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1139 (add_executable):
+  Cannot generate a safe runtime search path for target reduce_batch_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1145 (add_executable):
+  Cannot generate a safe runtime search path for target numas_v41_q2_moe_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1185 (add_executable):
+  Cannot generate a safe runtime search path for target numas_fp8_moe_bench
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1187 (add_executable):
+  Cannot generate a safe runtime search path for target
+  numas_fp8_eager_moe_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1202 (add_executable):
+  Cannot generate a safe runtime search path for target numas_nvfp4_moe_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1210 (add_executable):
+  Cannot generate a safe runtime search path for target
+  numas_nvfp4_hybrid_cold_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1220 (add_executable):
+  Cannot generate a safe runtime search path for target regressionOps because
+  files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1222 (add_executable):
+  Cannot generate a safe runtime search path for target
+  deepseekV41BoundedReplayRegression because files in some directories may
+  conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1224 (add_executable):
+  Cannot generate a safe runtime search path for target
+  deepseekV41PrecisionRegression because files in some directories may
+  conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1234 (add_executable):
+  Cannot generate a safe runtime search path for target
+  deepseekV41TpRegression because files in some directories may conflict with
+  libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1239 (add_executable):
+  Cannot generate a safe runtime search path for target
+  deepseekV41TpGraphRegression because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1242 (add_executable):
+  Cannot generate a safe runtime search path for target
+  deepseekV41DecodeOptimizationRegression because files in some directories
+  may conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1248 (add_executable):
+  Cannot generate a safe runtime search path for target
+  nvfp4Block32GemmRegression because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1252 (add_executable):
+  Cannot generate a safe runtime search path for target
+  deepseekV41OpsRegression because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1259 (add_executable):
+  Cannot generate a safe runtime search path for target
+  contextExtensionRegression because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1263 (add_executable):
+  Cannot generate a safe runtime search path for target
+  multimodal_workspace_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1267 (add_executable):
+  Cannot generate a safe runtime search path for target qwen35_vision_tp_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1271 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen35_prefix_managers_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1276 (add_executable):
+  Cannot generate a safe runtime search path for target
+  deepseekV41SamplingRegression because files in some directories may
+  conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1282 (add_executable):
+  Cannot generate a safe runtime search path for target qwen35_mtp_tp_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1287 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen35_mtp_tp_wide_test because files in some directories may conflict with
+  libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1294 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen35_dflash_batch_snapshots_test because files in some directories may
+  conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1299 (add_executable):
+  Cannot generate a safe runtime search path for target cuda_mtp_gumbel_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1305 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_fp8_marlin_prepare_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1311 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_mtp_rejection_test because files in some directories may conflict with
+  libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1317 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen35_mtp_sample_row_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1328 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen35_mtp_sampling_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1335 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen35_streaming_weights_test because files in some directories may
+  conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1342 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen4_streaming_weights_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1355 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_data_transfer_test because files in some directories may conflict with
+  libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1361 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_prefill_paths_test because files in some directories may conflict with
+  libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1376 (add_executable):
+  Cannot generate a safe runtime search path for target cuda_swiglu_fp8_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1383 (add_executable):
+  Cannot generate a safe runtime search path for target cuda_fp8_verify_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1405 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_fp8_cache_tp_test because files in some directories may conflict with
+  libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1412 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_single_query_attention_test because files in some directories may
+  conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1418 (add_executable):
+  Cannot generate a safe runtime search path for target glm5_next_dsa_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1424 (add_executable):
+  Cannot generate a safe runtime search path for target
+  glm5_next_flashinfer_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1434 (add_executable):
+  Cannot generate a safe runtime search path for target
+  glm5_next_mla_prefill_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1441 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_paged_fragmented_attention_test because files in some directories may
+  conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1450 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_masked_attention_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1456 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_qwen4_gdn_sequence_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1462 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_qwen4_attention_fusion_test because files in some directories may
+  conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1468 (add_executable):
+  Cannot generate a safe runtime search path for target
+  naive_n05_speculative_bench because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1470 (add_executable):
+  Cannot generate a safe runtime search path for target naive_n05_draft_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1473 (add_executable):
+  Cannot generate a safe runtime search path for target
+  naive_n05_attention_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1479 (add_executable):
+  Cannot generate a safe runtime search path for target naive_n05_decode_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1485 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_qwen4_paged_cache_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1491 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_qwen4_gdn_output_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1497 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_qwen4_shared_expert_test because files in some directories may
+  conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1504 (add_executable):
+  Cannot generate a safe runtime search path for target
+  numas_cuda_affinity_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1511 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_bf16_bias_multigpu_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1534 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cudaFp8Sm75PrefillRegression because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1556 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cudaFp8MarlinMultiRowRegression because files in some directories may
+  conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1564 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cudaNvfp4Sm75PrefillRegression because files in some directories may
+  conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1586 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cudaGgufChunkedDequantRegression because files in some directories may
+  conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1604 (add_executable):
+  Cannot generate a safe runtime search path for target cuda_kda_conv_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1604 (add_executable):
+  Cannot generate a safe runtime search path for target cuda_kda_prefill_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1613 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_nvfp4_marlin_moe_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1622 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_nvfp4_compact_moe_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1629 (add_executable):
+  Cannot generate a safe runtime search path for target cuda_moe_cache_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1639 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_dsv41_moe_cache_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1644 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_glm5_moe_cache_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1650 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_glm5_gguf_cache_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1662 (add_executable):
+  Cannot generate a safe runtime search path for target cuda_fp8_row_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1667 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_rmsnorm_small_linear_test because files in some directories may
+  conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1672 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_rmsnorm_decode_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1678 (add_executable):
+  Cannot generate a safe runtime search path for target cuda_nvfp4_fused_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1681 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_nvfp4_sm75_decode_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1684 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_greedy_typed_test because files in some directories may conflict with
+  libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1690 (add_executable):
+  Cannot generate a safe runtime search path for target cuda_dflash_sm75_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1698 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_dflash_attention_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1698 (add_executable):
+  Cannot generate a safe runtime search path for target cuda_dflash_rope_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1710 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_dflash_graph_test because files in some directories may conflict with
+  libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1739 (add_executable):
+  Cannot generate a safe runtime search path for target cuda_q6_mmvq_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1745 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_qwen4_confidence_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1751 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_gguf_t8_extended_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1756 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_gguf_t8_tiled_test because files in some directories may conflict with
+  libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1762 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_gguf_t8_register_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1768 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_gguf_decode_fusions_test because files in some directories may
+  conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1774 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_gguf_planar_t8_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1780 (add_executable):
+  Cannot generate a safe runtime search path for target cuda_gguf_planar_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1786 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_gguf_linear_add_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1792 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_fp8_linear_add_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1797 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_gdn_input_conv_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1803 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cuda_quantized_kv_graph_test because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1811 (add_executable):
+  Cannot generate a safe runtime search path for target cuda_fp4_kv_test
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1827 (add_executable):
+  Cannot generate a safe runtime search path for target
+  cudaGraphPoolMissRegression because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1834 (add_executable):
+  Cannot generate a safe runtime search path for target
+  marlinGraphScratchRegression because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1844 (add_executable):
+  Cannot generate a safe runtime search path for target
+  customAllReduceRegression because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1849 (add_executable):
+  Cannot generate a safe runtime search path for target
+  customArRegistrationRegression because files in some directories may
+  conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1858 (add_executable):
+  Cannot generate a safe runtime search path for target
+  fp8TpRepackDeadlockRegression because files in some directories may
+  conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1862 (add_executable):
+  Cannot generate a safe runtime search path for target
+  nvfp4TpSplitRegression because files in some directories may conflict with
+  libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1868 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen4QSASelectRegression because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1874 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen4TpSamplingRegression because files in some directories may conflict
+  with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1880 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen4TpMtpCollectiveRegression because files in some directories may
+  conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1887 (add_executable):
+  Cannot generate a safe runtime search path for target bf16MoeRegression
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1893 (add_executable):
+  Cannot generate a safe runtime search path for target
+  qwen4HyperMixRegression because files in some directories may conflict with
+  libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1901 (add_executable):
+  Cannot generate a safe runtime search path for target ncclOddTpRegression
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1907 (add_executable):
+  Cannot generate a safe runtime search path for target ncclInitRegression
+  because files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1939 (add_executable):
+  Cannot generate a safe runtime search path for target webui because files
+  in some directories may conflict with libraries in implicit directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1948 (add_executable):
+  Cannot generate a safe runtime search path for target benchmark because
+  files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+CMake Warning at CMakeLists.txt:1951 (add_executable):
+  Cannot generate a safe runtime search path for target apiserver because
+  files in some directories may conflict with libraries in implicit
+  directories:
+
+    runtime library [libcrypto.so.3] in /usr/lib/x86_64-linux-gnu may be hidden by files in:
+      /home/sy/miniconda3/lib
+
+  Some of these libraries may not be found correctly.
+
+
+-- Generating done (0.7s)
+-- Build files have been written to: /mnt/nvme/LLM/0925/fastllm/build-fastllm

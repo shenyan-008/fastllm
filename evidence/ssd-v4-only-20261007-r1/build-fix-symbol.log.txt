@@ -1,0 +1,3 @@
+[  0%] Building CXX object CMakeFiles/fastllm_tools.dir/src/utils/disk_prefix_storage_config.cpp.o
+[  0%] Linking CXX shared library tools/ftllm/libfastllm_tools.so
+[100%] Built target fastllm_tools
