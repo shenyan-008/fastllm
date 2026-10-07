@@ -577,6 +577,8 @@ static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *conte
         context->prefixRestore.phase = PrefixCacheRestoreStatus::Ready;
         context->prefixRestore.candidateTokens = wantTokens;
         context->prefixRestore.loadedBytes = transferBytes;
+        context->prefixRestore.hostComponents = context->prefixRestore.requiredComponents;
+        context->prefixRestore.loadingState = PrefixCacheRecord::Ready;
         context->prefixRestore.restoreMs = context->prefixRestore.totalMs = restoreMs;
     }
     std::printf("[PrefixCache] restore-ready: tier=L2(HOST) candidate_tokens=%d payload_bytes=%llu "

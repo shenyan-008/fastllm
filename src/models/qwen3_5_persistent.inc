@@ -344,6 +344,46 @@ class Qwen35PersistentCache {
     };
     std::deque<std::shared_ptr<ReadTicket>> requestReads;
     std::map<ResponseContext *,std::shared_ptr<ReadTicket>> restoreTickets;
+    // Shared by requests, background imports and the existing durable callback.
+    // This stores metadata only. A tier hit still needs a fresh physical probe;
+    // bookkeeping must never keep a GPU page or an SSD root alive by accident.
+    struct PrefixLedger {
+        std::mutex mutex;
+        std::map<std::string, PrefixCacheRecord> records;
+        PrefixCacheRecord Observe(const PrefixCacheRecord &record) {
+            if (record.key.empty()) return record;
+            std::lock_guard<std::mutex> lock(mutex);
+            auto found = records.find(record.identity+":"+record.key);
+            if (found == records.end()) {
+                records.emplace(record.identity+":"+record.key,record);
+            } else {
+                PrefixCacheRecord &current = found->second;
+                current.length = record.length;
+                current.provenance = record.provenance;
+                current.requiredComponents = record.requiredComponents;
+                // Residency is a fresh observation, not an OR of every tier
+                // ever seen. Evicted pages must not remain labelled ready.
+                current.gpuComponents = record.gpuComponents;
+                current.hostComponents = record.hostComponents;
+                current.ssdComponents = record.ssdComponents;
+                current.loadingState = record.loadingState;
+            }
+            const PrefixCacheRecord resolved = records.at(record.identity+":"+record.key);
+            if (records.size() > 4096) records.erase(records.begin());
+            return resolved;
+        }
+        void Durable(const PrefixCacheRecord &record, bool durable) {
+            std::lock_guard<std::mutex> lock(mutex);
+            const std::string key = record.identity+":"+record.key;
+            auto found = records.find(key);
+            if (found == records.end()) found = records.emplace(key,record).first;
+            if (durable) found->second.ssdComponents = record.requiredComponents;
+            if (found->second.loadingState == PrefixCacheRecord::Unknown)
+                found->second.loadingState = durable ? PrefixCacheRecord::Ready : PrefixCacheRecord::Failed;
+            if (records.size() > 4096) records.erase(records.begin());
+        }
+    };
+    std::shared_ptr<PrefixLedger> prefixLedger = std::make_shared<PrefixLedger>();
     // Startup/background hints remain a separate queue.  The same worker
     // services both queues so the existing startup warmup path is preserved
     // without adding another SSD reader or writer.
@@ -1586,6 +1626,11 @@ public:
         if (model->RequiresMtpPrefixSnapshot(ctx) || model->RequiresDFlashPrefixSnapshot(ctx))
             record.requiredComponents |= PrefixCacheRecord::SpeculativeState;
     }
+    void PublishPrefixRecord(ResponseContext *ctx) {
+        if (ctx == nullptr || ctx->prefixRestore.key.empty()) return;
+        static_cast<PrefixCacheRecord&>(ctx->prefixRestore) =
+            prefixLedger->Observe(static_cast<const PrefixCacheRecord&>(ctx->prefixRestore));
+    }
     size_t LoadImage(const std::string &key, size_t expected, std::vector<float> &output) {
         if (policy == "never" || !Ensure()) return 0;
         try {
@@ -1673,19 +1718,27 @@ public:
         status.tier = tier; status.phase = PrefixCacheRestoreStatus::Adopted;
         DescribePrefix(ctx,ctx->cacheLen);
         status.gpuComponents = status.requiredComponents;
+        status.loadingState = PrefixCacheRecord::Resident;
+        PublishPrefixRecord(ctx);
+        Check(status.gpuReady(),"ssd_adopt_incomplete_components");
         status.cachedTokens = ctx->cacheLen;
         const int used = loaded > 0 ? std::min(ctx->cacheLen,loaded) : 0;
         if (used > 0) restored += used;
         const int copies = loaded > 0 ?
             int(int64_t(ctx->intParams["ssd_restore_copies"])*used/loaded) : 0;
-        std::printf("[PrefixCache] CACHE-HIT: request=%llu tier=%s cached_tokens=%d "
+        const char *hitLabel = tier == PrefixCacheRestoreStatus::SSD ?
+            "[Prefix SSD] CACHE-HIT" : "[PrefixCache] CACHE-HIT";
+        std::printf("%s: request=%llu tier=%s cached_tokens=%d requested_tokens=%d "
                     "input_tokens=%d need_recompute=%zu gpu_adopted=1 ssd_copies=%d "
-                    "verified_payload_bytes=%llu read_ms=%.1f payload_mib_s=%.1f "
-                    "restore_ms=%.1f total_ms=%.1f.\n",
-                    (unsigned long long)status.requestId,name,ctx->cacheLen,ctx->inputTokens,
-                    ctx->currentTokens.size(),copies,(unsigned long long)status.loadedBytes,
+                    "verified_payload_bytes=%llu read_ms=%.1f speed_mib_s=%.1f "
+                    "gpu_restore_ms=%.1f total_ms=%.1f required_components=%u gpu_components=%u "
+                    "host_components=%u ssd_components=%u.\n",
+                    hitLabel,(unsigned long long)status.requestId,name,ctx->cacheLen,
+                    status.candidateTokens,ctx->inputTokens,ctx->currentTokens.size(),copies,
+                    (unsigned long long)status.loadedBytes,
                     status.readMs,status.readMs > 0 ? status.loadedBytes/1048576.0*1000/status.readMs : 0,
-                    status.restoreMs,status.totalMs);
+                    status.restoreMs,status.totalMs,status.requiredComponents,status.gpuComponents,
+                    status.hostComponents,status.ssdComponents);
         if (!ctx->multimodalInput.empty() && used > 0)
             std::printf("[Prefix SSD] multimodal restore: spans=%zu restored_tokens=%d base_page_keys=%zu.\n",
                         ctx->multimodalPrefixSpans.size(),used,ctx->prefixCacheBasePageKeys.size());
@@ -2377,6 +2430,12 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
         // exSpec 仍表示 spec 自己的工作量（打包 + 进池取回），不含被并行遮住的 linear 段墙钟。
         exSpec += specPackMs + exMs(specStoreStart, exNow());
         const auto commitStart = exNow();
+        PrefixCacheRecord durableRecord;
+        durableRecord.key = job.key; durableRecord.identity = identity;
+        durableRecord.provenance = state.provenance; durableRecord.length = job.length;
+        durableRecord.requiredComponents = PrefixCacheRecord::FullAttentionKV | PrefixCacheRecord::LinearState;
+        if (job.snapshot->mtpValid || job.snapshot->dflashValid)
+            durableRecord.requiredComponents |= PrefixCacheRecord::SpeculativeState;
         const bool published = writer.CommitTracked(job.key,Json::object{{"kind","prefix"},{"length",job.length},
             {"family_identity",family},{"kv_dtype",Dtype(model->kvCacheDataType)},
             {"provenance",state.provenance},{"source",state.source},{"prefix",job.prefix},{"layout",RuntimeLayout()},
@@ -2384,10 +2443,14 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
             {"linear_chunks",linearChunks},{"speculative",speculative},
             {"speculative_bytes",(double)speculativeBytes},
             {"speculative_chunks",speculativeChunks}},true,
-            [spill = model->pagedSpillState, statuses = job.writeStatuses](bool durable) {
+            [spill = model->pagedSpillState, statuses = job.writeStatuses,
+             ledger = prefixLedger, durableRecord](bool durable) {
                 // The existing PrepJob already owns all packed state and KV
                 // until durability; no model tensor lifetime extends into actor.
                 Qwen35FinishSpillWrite(spill, statuses, durable);
+                // Already admitted writes keep the same actors, bytes and
+                // acknowledgement point. Only their logical SSD state changes.
+                ledger->Durable(durableRecord,durable);
             });
         exCommit += exMs(commitStart, exNow());
         if (published) ++committed;
@@ -2803,6 +2866,8 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         if (elapsed >= timeoutMs) {
             ticket->cancelled.store(true);
             status.phase = Status::TimedOut; status.reason = "ssd_restore_timeout";
+            status.loadingState = PrefixCacheRecord::Failed;
+            PublishPrefixRecord(ctx);
             std::printf("[PrefixCache] CACHE-MISS: request=%llu tier=L3(SSD) reason=%s wait_ms=%.1f fallback=compute.\n",
                         (unsigned long long)ticket->id,status.reason.c_str(),elapsed);
             std::fflush(stdout); consume(); return;
@@ -2822,6 +2887,8 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         status.readMs = ticket->readMs; status.loadedBytes = ticket->loadedBytes;
         if (!ticket->ok) {
             status.phase = Status::Failed; status.reason = ticket->error;
+            status.loadingState = PrefixCacheRecord::Failed;
+            PublishPrefixRecord(ctx);
             std::fprintf(stderr,"[PrefixCache] CACHE-RESTORE-FAILED: request=%llu tier=L3(SSD) reason=%s fallback=compute.\n",
                          (unsigned long long)ticket->id,status.reason.c_str());
             consume(); return;
@@ -2838,8 +2905,12 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         if (!imported) status.reason = "gpu_restore_failed";
         if (imported) {
             DescribePrefix(ctx,ticket->candidate.length);
-            status.gpuComponents = status.requiredComponents;
             status.ssdComponents = status.requiredComponents;
+            status.loadingState = PrefixCacheRecord::Ready;
+            PublishPrefixRecord(ctx);
+        } else {
+            status.loadingState = PrefixCacheRecord::Failed;
+            PublishPrefixRecord(ctx);
         }
         std::printf("[PrefixCache] restore-ready: request=%llu tier=L3(SSD) candidate_tokens=%d "
                     "verified_payload_bytes=%llu read_ms=%.1f payload_mib_s=%.1f restore_ms=%.1f "
@@ -2869,7 +2940,9 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         status.tier = Status::GPU; status.phase = Status::Ready; status.candidateTokens = length;
         DescribePrefix(ctx,length);
         status.gpuComponents = status.requiredComponents;
-        std::printf("[PrefixCache] lookup: tier=L1(GPU) state=HIT candidate_tokens=%d components=%u.\n",
+        status.loadingState = PrefixCacheRecord::Resident;
+        PublishPrefixRecord(ctx);
+        std::printf("[PrefixCache] lookup: tier=L1(GPU) state=HIT cached_tokens=%d components=%u.\n",
                     length,status.gpuComponents);
         std::fflush(stdout);
         return; // a usable L1 prefix must not be replaced by a longer SSD hit
@@ -2881,15 +2954,18 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             status.tier = Status::Host; status.phase = Status::Ready; status.candidateTokens = length;
             DescribePrefix(ctx,length);
             status.hostComponents = status.requiredComponents;
-            status.gpuComponents = status.requiredComponents;
-            std::printf("[PrefixCache] lookup: tier=L2(HOST) state=HIT candidate_tokens=%d components=%u.\n",
+            status.loadingState = PrefixCacheRecord::Ready;
+            PublishPrefixRecord(ctx);
+            std::printf("[PrefixCache] lookup: tier=L2(HOST) state=HIT cached_tokens=%d components=%u.\n",
                         length,status.hostComponents);
             std::fflush(stdout);
             return;
         }
     }
     if (policy == "never" || !Ensure()) {
-        status.phase = Status::Miss; status.reason = "ssd_retrieval_disabled"; return;
+        status.phase = Status::Miss; status.reason = "ssd_retrieval_disabled";
+        status.loadingState = PrefixCacheRecord::Failed;
+        PublishPrefixRecord(ctx); return;
     }
     StartPrefetch();
     try {
@@ -2923,16 +2999,22 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             DescribePrefix(ctx,candidate.length);
             status.key = candidate.key; status.identity = candidate.identity;
             status.provenance = candidate.provenance;
+            status.loadingState = PrefixCacheRecord::Loading;
+            PublishPrefixRecord(ctx);
             std::printf("[PrefixCache] lookup: request=%llu tier=L3(SSD) state=HIT candidate_tokens=%d components=%u.\n",
                         (unsigned long long)ticket->id,candidate.length,status.requiredComponents);
-            std::printf("[Prefix SSD] request-restore-begin: request=%llu tier=L3(SSD) candidate_tokens=%d "
+            std::printf("[Prefix SSD] request-restore-begin: request=%llu key=%s tier=L3(SSD) candidate_tokens=%d "
                         "timeout_ms=%d route=SSD_to_GPU.\n",
-                        (unsigned long long)ticket->id,candidate.length,timeoutMs);
+                        (unsigned long long)ticket->id,candidate.key.c_str(),candidate.length,timeoutMs);
             std::fflush(stdout); prefetchChanged.notify_one(); return;
         }
         status.phase = Status::Miss; status.reason = "no_published_checkpoint";
+        status.loadingState = PrefixCacheRecord::Failed;
+        PublishPrefixRecord(ctx);
     } catch (const std::exception &error) {
         status.phase = Status::Miss; status.reason = error.what();
+        status.loadingState = PrefixCacheRecord::Failed;
+        PublishPrefixRecord(ctx);
     }
     std::printf("[PrefixCache] CACHE-MISS: tier=L3(SSD) cached_tokens=0 reason=%s wait_ms=0.\n",
                 status.reason.c_str());
@@ -3286,6 +3368,13 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
             int copies = 0;
             for (const auto &entry : pools) copies += (int)entry.second->ids.size();
             ctx->intParams["ssd_restore_copies"] = copies;
+        }
+        if (hostOnly) {
+            DescribePrefix(ctx,length);
+            ctx->prefixRestore.hostComponents = ctx->prefixRestore.requiredComponents;
+            ctx->prefixRestore.ssdComponents = ctx->prefixRestore.requiredComponents;
+            ctx->prefixRestore.loadingState = PrefixCacheRecord::Ready;
+            PublishPrefixRecord(ctx);
         }
         ctx->intParams["ssd_source_fp16"] = candidate.kvDtype == "float16";
         // 0925 适配撤回（2026-09-26）：直接接管 ctx->cacheLen 会让回调/打印正确，但绕过模型侧

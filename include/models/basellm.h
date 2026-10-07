@@ -38,10 +38,13 @@ namespace fastllm {
     // page that may already have been evicted. Only the scheduler updates it.
     struct PrefixCacheRecord {
         enum Component : unsigned { FullAttentionKV = 1, LinearState = 2, SpeculativeState = 4 };
+        enum LoadState : unsigned { Unknown = 0, Loading = 1, Ready = 2,
+                                    Resident = 3, Failed = 4 };
         std::string key, identity, provenance;
         int length = 0;
         unsigned requiredComponents = FullAttentionKV;
         unsigned gpuComponents = 0, hostComponents = 0, ssdComponents = 0;
+        LoadState loadingState = Unknown;
         bool gpuReady() const { return (gpuComponents & requiredComponents) == requiredComponents; }
         bool hostReady() const { return (hostComponents & requiredComponents) == requiredComponents; }
         bool ssdReady() const { return (ssdComponents & requiredComponents) == requiredComponents; }
