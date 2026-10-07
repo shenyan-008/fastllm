@@ -860,7 +860,7 @@ def build_identity(model_path, execution, library_path, draft_path=None, *, prog
     manifest["storage_manifest_schema_version"] = STORAGE_MANIFEST_SCHEMA_V4
     manifest["storage_format_version"] = STORAGE_FORMAT_V4
     manifest["target_identity"] = _digest(target)
-    manifest["encoder_identity"] = _digest(encoder)
+    manifest["encoder_identity"] = _digest({"encoder": encoder, "cache_namespace": CACHE_NAMESPACE})
     manifest["draft_identity"] = draft_identity
     effective_fields = {
         "target.tensors": ("base", 1, _digest(target_weights), "Canonical target tensor names and complete bytes"),
@@ -1057,8 +1057,8 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
         restore_timeout_ms = int(restore_timeout_ms)
     except (TypeError, ValueError) as error:
         raise ValueError("prefix_cache_restore_timeout_ms must be a positive integer") from error
-    if restore_timeout_ms <= 0:
-        raise ValueError("prefix_cache_restore_timeout_ms must be a positive integer")
+    if not 0 < restore_timeout_ms <= 2147483647:
+        raise ValueError("prefix_cache_restore_timeout_ms must fit a positive native 32-bit millisecond value")
     l2_mode = str(getattr(args, "prefix_cache_l2", "off") or "off").lower()
     l2_gb = float(getattr(args, "prefix_cache_l2_gb", 4.0))
     if l2_mode not in ("on", "off") or not math.isfinite(l2_gb) or not (1 / 1024 <= l2_gb <= 2097151):

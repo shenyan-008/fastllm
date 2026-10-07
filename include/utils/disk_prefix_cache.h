@@ -21,9 +21,10 @@ class DiskPrefixCache {
     struct Impl;
 public:
     using Json = json11::Json;
-    // Reports verified object bytes. Returning false cancels at an object
-    // boundary; optional observers never alter the writer's read contract.
-    using ReadProgress = std::function<bool(uint64_t)>;
+    // (verified-byte delta, discovered-byte delta). Total becomes exact when
+    // the complete manifest has been visited. Returning false cancels at an
+    // object boundary; an absent observer leaves writer/adopt reads unchanged.
+    using ReadProgress = std::function<bool(uint64_t, uint64_t)>;
     static constexpr int Version = 4;
     static constexpr size_t ChunkBytes = 8 << 20;
     static constexpr size_t MaxMetadataBytes = 64 << 20;

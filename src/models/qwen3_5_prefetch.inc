@@ -26,7 +26,7 @@ void Qwen35PersistentCache::PrefetchWork() {
                             bool startup) {
         const auto start = Clock::now();
         auto reader = store->BeginRead();
-        const auto allowHint = [&](uint64_t) {
+        const auto allowHint = [&](uint64_t,uint64_t) {
             std::lock_guard<std::mutex> lock(prefetchMutex);
             return !prefetchStopping && requestReads.empty();
         };
@@ -139,7 +139,8 @@ void Qwen35PersistentCache::PrefetchWork() {
                 const auto begin = Clock::now();
                 try {
                     ticket->reader = std::make_unique<DiskPrefixCache::ReadSession>(store->BeginRead());
-                    const auto progress = [ticket](uint64_t bytes) {
+                    const auto progress = [ticket](uint64_t bytes,uint64_t discovered) {
+                        ticket->discoveredBytes.fetch_add(discovered,std::memory_order_relaxed);
                         ticket->verifiedBytes.fetch_add(bytes,std::memory_order_relaxed);
                         return !ticket->cancelled.load(std::memory_order_acquire) &&
                                Clock::now() < ticket->deadline;
@@ -147,11 +148,20 @@ void Qwen35PersistentCache::PrefetchWork() {
                     ticket->state = ticket->reader->Load(ticket->candidate.key,
                                                          ticket->candidate.identity,true,progress);
                     ticket->loadedBytes = ticket->reader->LoadedBytesCount();
-                    ticket->ok = !ticket->cancelled.load();
+                    ticket->ok = !ticket->cancelled.load() && Clock::now() < ticket->deadline;
                 } catch (const std::exception &error) {
                     ticket->error = error.what();
                 }
                 ticket->readMs = std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
+                if (ticket->error.empty() && !ticket->ok) ticket->error = "ssd_read_cancelled_or_timeout";
+                std::printf("[Prefix SSD] request-read-complete: request=%llu bytes=%llu/%llu "
+                            "total_state=%s read_ms=%.1f speed_mib_s=%.1f adopted=0 result=%s.\n",
+                            (unsigned long long)ticket->id,(unsigned long long)ticket->verifiedBytes.load(),
+                            (unsigned long long)ticket->discoveredBytes.load(),ticket->ok ? "complete" : "incomplete",
+                            ticket->readMs,ticket->readMs > 0 ?
+                                ticket->verifiedBytes.load()/1048576.0*1000/ticket->readMs : 0,
+                            ticket->ok ? "ready" : "failed");
+                std::fflush(stdout);
                 if (ticket->ok) ++prefetchCompleted; else ++prefetchMisses;
             }
             ticket->done.store(true,std::memory_order_release);

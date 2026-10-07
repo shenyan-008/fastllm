@@ -4860,7 +4860,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
         objectBytes.clear();
         if (outHashes != nullptr) outHashes->clear();
         auto cancelled = [&]() {
-            if (progress && !progress(0)) { error = "ssd_read_cancelled"; return true; }
+            if (progress && !progress(0,0)) { error = "ssd_read_cancelled"; return true; }
             return false;
         };
         if (cancelled()) return false;
@@ -4879,18 +4879,19 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
         { V4Timer catalogTimer(gV4LoadProfile.catalogNs, profile);
           gV4LoadProfile.catalogCount++;
           if (!impl->ObjectBytes(rootHash, rootText, error, catalog)) return false; }
-        if (progress && !progress(rootText.size())) { error = "ssd_read_cancelled"; return false; }
+        if (progress && !progress(rootText.size(),rootText.size())) { error = "ssd_read_cancelled"; return false; }
         std::vector<ObjectListEntry> list;
         std::string listError;
         if (DecodeObjectList(rootText.data(), rootText.size(), list, listError)) {
             // 旧扁平路径（已装配对象 / encoder）：语义与字节完全不变。
             for (const auto &entry : list) {
                 if (cancelled()) return false;
+                if (progress && !progress(0,entry.bytes)) { error = "ssd_read_cancelled"; return false; }
                 std::string bytes;
                 { V4Timer objectTimer(gV4LoadProfile.objectNs, profile);
                   gV4LoadProfile.objectCount++;
                   if (!impl->ObjectBytes(entry.hash, bytes, error, catalog)) return false; }
-                if (progress && !progress(bytes.size())) { error = "ssd_read_cancelled"; return false; }
+                if (progress && !progress(bytes.size(),0)) { error = "ssd_read_cancelled"; return false; }
                 if (bytes.size() != entry.bytes) { error = "v4_object_size"; return false; }
                 if (outHashes != nullptr) outHashes->push_back(entry.hash);   // A2：同序回传摘要
                 gV4LoadProfile.objectBytes += bytes.size();
@@ -4940,7 +4941,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                   gV4LoadProfile.objectCount++;
                   readOk = impl->ObjectBytes(hash, out, attemptError, catalog); }
                 if (readOk) {
-                    if (progress && !progress(out.size())) { error = "ssd_read_cancelled"; return false; }
+                    if (progress && !progress(out.size(),out.size())) { error = "ssd_read_cancelled"; return false; }
                     if (outHashes != nullptr) outHashes->push_back(hash);   // A2：同序回传摘要
                     gV4LoadProfile.objectBytes += out.size();
                     objectBytes.push_back(out);
@@ -4978,6 +4979,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                 if (fetched.insert(ref.first).second) {
                     item.claimed = true;
                     item.read = !manifestOnly;
+                    if (progress && !progress(0,ref.second)) { error = "ssd_read_cancelled"; return false; }
                 }
                 items.push_back(std::move(item));
             }
@@ -4993,7 +4995,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                             if (index >= items.size()) break;
                             V4LoadInFlight &item = items[index];
                             if (!item.read) continue;   // 去重命中或清单-only：不需要读盘
-                            if (progress && !progress(0)) {
+                            if (progress && !progress(0,0)) {
                                 item.error = "ssd_read_cancelled";
                                 continue;
                             }
@@ -5005,7 +5007,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                                   gV4LoadProfile.objectCount++;
                                   ok = impl->ObjectBytes(item.hash, item.bytes, attemptError, catalog); }
                                 if (ok) {
-                                    item.ok = !progress || progress(item.bytes.size());
+                                    item.ok = !progress || progress(item.bytes.size(),0);
                                     if (!item.ok) item.error = "ssd_read_cancelled";
                                     break;
                                 }
@@ -5032,7 +5034,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                           gV4LoadProfile.objectCount++;
                           ok = impl->ObjectBytes(item.hash, item.bytes, attemptError, catalog); }
                         if (ok) {
-                            item.ok = !progress || progress(item.bytes.size());
+                            item.ok = !progress || progress(item.bytes.size(),0);
                             if (!item.ok) item.error = "ssd_read_cancelled";
                             break;
                         }

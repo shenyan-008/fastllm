@@ -23376,6 +23376,7 @@ namespace fastllm {
             if (ctx == nullptr) {
                 return;
             }
+            model->OnResponseContextRemoved(ctx);
             for (int i = 0; i < model->block_cnt && i < (int)ctx->pastKeyValues.size(); i++) {
                 releasePagedCachePages(ctx->pastKeyValues[i].first, true);
                 releasePagedCachePages(ctx->pastKeyValues[i].second, true);
@@ -23385,6 +23386,7 @@ namespace fastllm {
             ctx->preTokens = 0;
             ctx->prefillRemain = (int)ctx->allTokens.size();
             ctx->cacheLen = 0;
+            ctx->prefixRestore = PrefixCacheRestoreStatus{};
             ctx->intParams.clear();
         };
 

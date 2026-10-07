@@ -12,6 +12,20 @@ static inline bool SsdColorEnabled() {
 
 // Included inside namespace fastllm after the native snapshot helpers. This
 // adapter deliberately shares those helpers and the existing paged KV writers.
+static int Qwen35ReadyPagedPrefix(Qwen3_5Model *model, ResponseContext *ctx) {
+    if (!ctx || ctx->currentTokens.empty() || !ctx->CanUsePagedPrefixCache()) return 0;
+    int pages = INT_MAX;
+    for (int layer = 0; layer < model->block_cnt; ++layer)
+        for (bool key : {true,false}) for (auto ref : model->GetPagedKVCacheManagers(layer,key)) {
+            if (!ref.second) return 0;
+            std::vector<int> ids;
+            ref.second->Query(ctx->currentTokens,ids,ctx->PrefixCachePageKeys());
+            pages = std::min(pages,(int)ids.size());
+        }
+    const int maximum = ((int)ctx->currentTokens.size()-1)/fastllm::GetPageLen()*fastllm::GetPageLen();
+    return pages == INT_MAX || maximum <= 0 ? 0 :
+        model->QueryPagedPrefixCacheExtra(ctx,std::min(maximum,pages*fastllm::GetPageLen()));
+}
 #if defined(FASTLLM_DISK_PREFIX_CACHE) && defined(USE_CUDA)
 // 0925 适配：本 .inc 用到 POSIX struct stat / stat()，而 qwen3_5.cpp 侧只包含
 // disk_prefix_cache.h（该头不含 <sys/stat.h>），故在此显式引入。
@@ -338,6 +352,7 @@ class Qwen35PersistentCache {
         std::string error;
         uint64_t id = 0, loadedBytes = 0;
         std::atomic<uint64_t> verifiedBytes{0};
+        std::atomic<uint64_t> discoveredBytes{0};
         double readMs = 0;
         bool ok = false;
         std::atomic<bool> done{false}, cancelled{false}, consumed{false};
@@ -365,6 +380,8 @@ class Qwen35PersistentCache {
                 // ever seen. Evicted pages must not remain labelled ready.
                 current.gpuComponents = record.gpuComponents;
                 current.hostComponents = record.hostComponents;
+                // The SSD catalog is queried on demand. An earlier COMMIT is
+                // not evidence that a root survived a later quota eviction.
                 current.ssdComponents = record.ssdComponents;
                 current.loadingState = record.loadingState;
             }
@@ -1313,7 +1330,8 @@ class Qwen35PersistentCache {
     }
     bool Import(ResponseContext *ctx, const DiskPrefixCache::Checkpoint &candidate,
                 bool hostOnly = false, DiskPrefixCache::ReadSession *preloaded = nullptr,
-                const Json *loadedState = nullptr);
+                const Json *loadedState = nullptr,
+                const std::function<bool()> &keepGoing = {});
     void PrefetchWork();
     static std::string EncodeKey(const std::string &key) {
         static const char *hex = "0123456789abcdef";
@@ -1628,8 +1646,14 @@ public:
     }
     void PublishPrefixRecord(ResponseContext *ctx) {
         if (ctx == nullptr || ctx->prefixRestore.key.empty()) return;
-        static_cast<PrefixCacheRecord&>(ctx->prefixRestore) =
-            prefixLedger->Observe(static_cast<const PrefixCacheRecord&>(ctx->prefixRestore));
+        try {
+            static_cast<PrefixCacheRecord&>(ctx->prefixRestore) =
+                prefixLedger->Observe(static_cast<const PrefixCacheRecord&>(ctx->prefixRestore));
+        } catch (const std::exception &error) {
+            // A metadata bookkeeping failure must not damage already verified
+            // model state or abort an otherwise usable inference request.
+            std::fprintf(stderr,"[PrefixCache] ledger update failed: reason=%s.\n",error.what());
+        }
     }
     size_t LoadImage(const std::string &key, size_t expected, std::vector<float> &output) {
         if (policy == "never" || !Ensure()) return 0;
@@ -1728,13 +1752,13 @@ public:
             int(int64_t(ctx->intParams["ssd_restore_copies"])*used/loaded) : 0;
         const char *hitLabel = tier == PrefixCacheRestoreStatus::SSD ?
             "[Prefix SSD] CACHE-HIT" : "[PrefixCache] CACHE-HIT";
-        std::printf("%s: request=%llu tier=%s cached_tokens=%d requested_tokens=%d "
+        std::printf("%s: request=%llu tier=%s cached_tokens=%d candidate_tokens=%d requested_tokens=%d "
                     "input_tokens=%d need_recompute=%zu gpu_adopted=1 ssd_copies=%d "
                     "verified_payload_bytes=%llu read_ms=%.1f speed_mib_s=%.1f "
                     "gpu_restore_ms=%.1f total_ms=%.1f required_components=%u gpu_components=%u "
                     "host_components=%u ssd_components=%u.\n",
                     hitLabel,(unsigned long long)status.requestId,name,ctx->cacheLen,
-                    status.candidateTokens,ctx->inputTokens,ctx->currentTokens.size(),copies,
+                    status.candidateTokens,ctx->inputTokens,ctx->inputTokens,ctx->currentTokens.size(),copies,
                     (unsigned long long)status.loadedBytes,
                     status.readMs,status.readMs > 0 ? status.loadedBytes/1048576.0*1000/status.readMs : 0,
                     status.restoreMs,status.totalMs,status.requiredComponents,status.gpuComponents,
@@ -2450,7 +2474,10 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
                 Qwen35FinishSpillWrite(spill, statuses, durable);
                 // Already admitted writes keep the same actors, bytes and
                 // acknowledgement point. Only their logical SSD state changes.
-                ledger->Durable(durableRecord,durable);
+                try { ledger->Durable(durableRecord,durable); }
+                catch (const std::exception &error) {
+                    std::fprintf(stderr,"[PrefixCache] durable ledger update failed: reason=%s.\n",error.what());
+                }
             });
         exCommit += exMs(commitStart, exNow());
         if (published) ++committed;
@@ -2876,9 +2903,11 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             if (std::chrono::duration<double,std::milli>(now-ticket->lastProgress).count() >= 1000) {
                 ticket->lastProgress = now;
                 const uint64_t verified = ticket->verifiedBytes.load(std::memory_order_relaxed);
-                std::printf("[PrefixCache] restore-progress: request=%llu tier=L3(SSD) phase=read "
-                            "verified_payload_bytes=%llu elapsed_ms=%.1f payload_mib_s=%.1f.\n",
-                            (unsigned long long)ticket->id,(unsigned long long)verified,elapsed,
+                const uint64_t discovered = ticket->discoveredBytes.load(std::memory_order_relaxed);
+                std::printf("[Prefix SSD] request-restore-progress: request=%llu tier=L3(SSD) phase=read "
+                            "bytes=%llu/%llu total_state=manifest_in_progress elapsed_ms=%.1f speed_mib_s=%.1f.\n",
+                            (unsigned long long)ticket->id,(unsigned long long)verified,
+                            (unsigned long long)discovered,elapsed,
                             elapsed > 0 ? verified/1048576.0*1000/elapsed : 0);
                 std::fflush(stdout);
             }
@@ -2898,11 +2927,29 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         std::unique_lock<std::mutex> forward(model->forwardLocker,std::try_to_lock);
         if (!forward.owns_lock()) return;
         const auto gpuBegin = Clock::now();
-        const bool imported = Import(ctx,ticket->candidate,false,ticket->reader.get(),&ticket->state);
+        auto lastGpuProgress = gpuBegin;
+        const auto keepGoing = [ticket]() {
+            return !ticket->cancelled.load(std::memory_order_acquire) && Clock::now() < ticket->deadline;
+        };
+        const auto restoreProgress = [&]() {
+            const auto now = Clock::now();
+            if (std::chrono::duration<double,std::milli>(now-lastGpuProgress).count() >= 1000) {
+                lastGpuProgress = now;
+                std::printf("[Prefix SSD] request-restore-progress: request=%llu phase=gpu_restore "
+                            "bytes=%llu/%llu total_state=complete elapsed_ms=%.1f.\n",
+                            (unsigned long long)ticket->id,(unsigned long long)ticket->loadedBytes,
+                            (unsigned long long)ticket->loadedBytes,
+                            std::chrono::duration<double,std::milli>(now-ticket->started).count());
+                std::fflush(stdout);
+            }
+            return keepGoing();
+        };
+        const bool imported = Import(ctx,ticket->candidate,false,ticket->reader.get(),&ticket->state,restoreProgress);
         status.restoreMs = std::chrono::duration<double,std::milli>(Clock::now()-gpuBegin).count();
         status.totalMs = std::chrono::duration<double,std::milli>(Clock::now()-ticket->started).count();
-        status.phase = imported ? Status::Ready : Status::Failed;
-        if (!imported) status.reason = "gpu_restore_failed";
+        status.phase = imported ? Status::Ready :
+            Clock::now() >= ticket->deadline ? Status::TimedOut : Status::Failed;
+        if (!imported) status.reason = status.phase == Status::TimedOut ? "ssd_restore_timeout" : "gpu_restore_failed";
         if (imported) {
             DescribePrefix(ctx,ticket->candidate.length);
             status.ssdComponents = status.requiredComponents;
@@ -2923,24 +2970,12 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
     }
     if (ctx->intParams["ssd_lookup_done"]) return;
     ctx->intParams["ssd_lookup_done"] = 1;
-    auto localLength = [&]() {
-        int pages = INT_MAX;
-        for (int layer = 0; layer < model->block_cnt; ++layer)
-            for (bool key : {true,false}) for (auto ref : model->GetPagedKVCacheManagers(layer,key)) {
-                std::vector<int> ids;
-                ref.second->Query(ctx->currentTokens,ids,ctx->PrefixCachePageKeys());
-                pages = std::min(pages,(int)ids.size());
-            }
-        const int maximum = ((int)ctx->currentTokens.size()-1)/fastllm::GetPageLen()*fastllm::GetPageLen();
-        return pages == INT_MAX || maximum <= 0 ? 0 :
-            model->QueryPagedPrefixCacheExtra(ctx,std::min(maximum,pages*fastllm::GetPageLen()));
-    };
-    int length = localLength();
+    int length = Qwen35ReadyPagedPrefix(model,ctx);
     if (length > 0) {
         status.tier = Status::GPU; status.phase = Status::Ready; status.candidateTokens = length;
         DescribePrefix(ctx,length);
         status.gpuComponents = status.requiredComponents;
-        status.loadingState = PrefixCacheRecord::Resident;
+        status.loadingState = PrefixCacheRecord::Ready;
         PublishPrefixRecord(ctx);
         std::printf("[PrefixCache] lookup: tier=L1(GPU) state=HIT cached_tokens=%d components=%u.\n",
                     length,status.gpuComponents);
@@ -2949,7 +2984,7 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
     }
     if (Qwen35L2HostKVEnabled()) {
         model->PreparePagedSpillPrefix(ctx);
-        length = localLength();
+        length = Qwen35ReadyPagedPrefix(model,ctx);
         if (length > 0) {
             status.tier = Status::Host; status.phase = Status::Ready; status.candidateTokens = length;
             DescribePrefix(ctx,length);
@@ -3023,18 +3058,20 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
 
 bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::Checkpoint &candidate,
                                   bool hostOnly, DiskPrefixCache::ReadSession *preloaded,
-                                  const Json *loadedState) {
+                                  const Json *loadedState,const std::function<bool()> &keepGoing) {
     const int oldDevice = hostOnly ? -1 : FastllmCudaGetDevice();
     const int length = candidate.length;
     const bool convert = candidate.kvDtype == "float16" && model->kvCacheDataType == DataType::FP8_E4M3;
     std::map<std::tuple<int,int,int>,std::shared_ptr<Pages>> pools;
     const auto started = Clock::now();
+    const std::string previousProvenance = ctx->prefixCacheProvenance;
     // [import-profile] 分段计时：定位 ReadMany 之外约 1.6s 的耗时
     double tLoad=0, tState=0, tKv=0, tCopy=0;
     auto importMark = [&]() {
         return std::chrono::duration<double,std::milli>(Clock::now()-started).count();
     };
     try {
+        Check(!keepGoing || keepGoing(),"ssd_restore_cancelled_or_timeout");
         Check(!hostOnly || !convert,"ssd_prefetch_native_encoding");
         std::optional<DiskPrefixCache::ReadSession> owned;
         if (!preloaded) owned.emplace(store->BeginRead());
@@ -3055,6 +3092,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         });
         size_t stateBytes = 0;
         for (auto &entry : state["linear"].array_items()) {
+            Check(!keepGoing || keepGoing(),"ssd_restore_cancelled_or_timeout");
             int layer = entry["layer"].int_value();
             Check(layer >= 0 && layer < model->block_cnt && Qwen35LayerIsLinearAttention(model,layer) &&
                 !snapshot->layers[layer].linear,"ssd_linear_layer");
@@ -3092,6 +3130,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
             (size_t)model->block_cnt * 2);
         for (int layer = 0; layer < model->block_cnt; ++layer) {
             if (Qwen35LayerIsLinearAttention(model,layer)) continue;
+            Check(!keepGoing || keepGoing(),"ssd_restore_cancelled_or_timeout");
             if (hostOnly) {
                 // CPU assembly uses the immutable TP head layout, not a
                 // provisional GPU pool that AutoWarmup may resize/delete.
@@ -3150,8 +3189,12 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                     if (lease->ranges.empty()) lease->ranges.push_back({0, pool->dims[2]});
                     if (hostOnly) lease->hostBytes.resize((size_t)pages * lease->pageBytes);
                     else {
-                        for (int p = 0; p < pages; ++p) lease->ids.push_back(pool->GetUnusedPageIndex(true));
-                        lease->pickedPages = lease->ids.size();
+                        for (int p = 0; p < pages; ++p) {
+                            const int page = pool->GetUnusedPageIndex(true);
+                            Check(page >= 0,"ssd_gpu_capacity");
+                            lease->ids.push_back(page);
+                            lease->pickedPages = lease->ids.size();
+                        }
                     }
                     pools[{layer,side,ref.first}] = std::move(lease);
                 }
@@ -3169,6 +3212,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         struct LoadedBundle { Json::array segments; std::vector<char> data; };
         std::map<std::tuple<int,int,int>,int> coverage;
         for (const auto &group : bundlesByBegin) {
+            Check(!keepGoing || keepGoing(),"ssd_restore_cancelled_or_timeout");
             const int begin = group.first;
             int tokens = -1, dim = -1;
             DataType sourceType = DataType::FLOAT16;
@@ -3330,6 +3374,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
             }
         }
         for (auto &entry : pools) Check(coverage[entry.first] == length,"ssd_incomplete_kv");
+        Check(!keepGoing || keepGoing(),"ssd_restore_cancelled_or_timeout");
         tCopy = importMark();
         printf("[Prefix SSD] import-profile: load_ms=%.1f state_ms=%.1f kv_ms=%.1f copy_ms=%.1f total_ms=%.1f.\n",
                tLoad, tState-tLoad, tKv-tState, tCopy-tKv, importMark()); fflush(stdout);
@@ -3387,13 +3432,18 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
           rate = rate > 0 ? 0.8*rate + 0.2*elapsedMs/length : elapsedMs/length; }
         if (hostOnly) SaveCost();
         const double loadedMs = std::chrono::duration<double,std::milli>(Clock::now()-started).count();
-        printf("[Prefix SSD] loaded: tokens=%d source_dtype=%s target_dtype=%s ms=%.3f read_bytes=%llu tok_s=%.0f.\n",length,
+        printf("[Prefix SSD] loaded: tokens=%d source_dtype=%s target_dtype=%s ms=%.3f "
+               "read_bytes=%llu tok_s=%.0f phase=%s adopted=0.\n",length,
             candidate.kvDtype.c_str(),Dtype(model->kvCacheDataType).c_str(),loadedMs,
-            (unsigned long long)reader.ReadBytesCount(),loadedMs > 0 ? length*1000.0/loadedMs : 0.0); fflush(stdout);
+            (unsigned long long)reader.ReadBytesCount(),loadedMs > 0 ? length*1000.0/loadedMs : 0.0,
+            hostOnly ? "background" : "request_gpu_restore"); fflush(stdout);
         if (!hostOnly) FastllmCudaSetDevice(oldDevice);
         return true;
     } catch (const std::exception &e) {
-        SetProvenance(ctx,""); ++skipped;
+        SetProvenance(ctx,previousProvenance);
+        ctx->intParams["ssd_loaded_len"] = 0;
+        ctx->intParams["ssd_restore_copies"] = 0;
+        ++skipped;
         std::fprintf(stderr,"[Prefix SSD] restore miss: tokens=%d reason=%s.\n",length,e.what());
         if (!hostOnly) FastllmCudaSetDevice(oldDevice);
         return false;
@@ -3430,7 +3480,8 @@ void Qwen3_5Model::InitializePersistentPrefixCache() {
 }
 void Qwen3_5Model::PreparePersistentPrefixCache(ResponseContext *context) {
     if (persistentPrefixCache) persistentPrefixCache->Prepare(context);
-    else PreparePagedSpillPrefix(context);
+    else if (context && context->cacheLen == 0 && Qwen35ReadyPagedPrefix(this,context) == 0)
+        PreparePagedSpillPrefix(context);
 }
 void Qwen3_5Model::OnPersistentPrefixRestored(ResponseContext *context) {
     if (persistentPrefixCache) persistentPrefixCache->Restored(context);
