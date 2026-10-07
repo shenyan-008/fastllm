@@ -961,17 +961,14 @@ extern "C" {
 
     DLL_EXPORT int get_persistent_prefix_cache_version() {
 #if defined(FASTLLM_DISK_PREFIX_CACHE) && defined(USE_CUDA)
-        return 3;
+        return 4;
 #else
         return 0;
 #endif
     }
 
     // SSD_CACHE_REWRITE_PLAN.md §13.1 版本协商合同。
-    // 旧单值 ABI 的语义保持不变（3 = legacy v3 persistent-cache ABI），
-    // 这里新增 capability 位图 + storage-config 设置接口，供新 Python 查询
-    // 本库实际支持哪些存储版本。能力位只反映真实实现：没有 v4 writer 时
-    // 不得声称 WRITE_V4，否则 Python 会把未实现的 v4 请求当成成功。
+    // Retained symbol for ABI compatibility; this v4-only build reports 4.
     static thread_local std::string persistentPrefixStorageConfigError;
 
     DLL_EXPORT uint32_t get_persistent_prefix_cache_storage_capabilities() {

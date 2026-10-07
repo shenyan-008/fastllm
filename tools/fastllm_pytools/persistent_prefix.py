@@ -19,33 +19,27 @@ import struct
 import threading
 import time
 
-FORMAT_VERSION = 3
+FORMAT_VERSION = 4
 # Storage-format axes are independent and must never share one constant
 # (SSD_CACHE_REWRITE_PLAN.md §10.1.1 / §13.1):
-#   storage_format_version   = on-disk container/record format (v3 / v4)
+#   storage_format_version   = on-disk v4 record format
 #   storage_manifest_schema  = startup manifest structure version
 #   STATE_ABI["version"]     = model state semantics (stays 4)
-# FORMAT_VERSION is retained only for legacy v3 serialization compatibility.
-STORAGE_FORMAT_V3 = 3
 STORAGE_FORMAT_V4 = 4
-STORAGE_MANIFEST_SCHEMA_V3 = 1
 STORAGE_MANIFEST_SCHEMA_V4 = 2
-STORAGE_CAP_READ_V3 = 1 << 0
-STORAGE_CAP_WRITE_V3 = 1 << 1
+# Bits 0-1 are retired; do not reuse them for a different capability.
 STORAGE_CAP_READ_V4 = 1 << 2
 STORAGE_CAP_WRITE_V4 = 1 << 3
 STORAGE_CAP_CONFIG = 1 << 4
 DEFAULT_DISK_BYTES = 256 << 30
-DEFAULT_FILE_BYTES = 2 << 30
 _READ_BYTES = 8 << 20
 _HASH_WORKERS = 8
 _ENV_LOCK = threading.RLock()
 _INPUT_ENV = ("FASTLLM_PREFIX_CACHE_DIR", "FASTLLM_PREFIX_CACHE_DISK_BYTES",
-              "FASTLLM_PREFIX_CACHE_FILE_BYTES",
               "FASTLLM_PREFIX_CACHE_RESTORE_POLICY")
 _DERIVED_ENV = tuple("FASTLLM_PREFIX_CACHE_" + suffix for suffix in (
     "IDENTITY", "FAMILY_IDENTITY", "TARGET_IDENTITY", "ENCODER_IDENTITY",
-    "DRAFT_IDENTITY", "MANIFEST_VERSION"))
+    "DRAFT_IDENTITY"))
 # Startup capacity controls do not change model math or the bytes represented by
 # a prefix checkpoint.  In particular, --multimodal only uses this budget to
 # reserve the vision workspace before KV sizing; including it split otherwise
@@ -72,7 +66,7 @@ EXECUTION_FIELDS = {
     # storage-config 子组本身必须登记，否则 execution 记录被再次分类时会报
     # “Unclassified ... storage_config”。它只装 §13.1 的两个 runtime-only 参数。
     **_fields("storage_config", "runtime-only",
-             "Storage version and legacy read-only roots; subgroup of execution", None),
+             "Storage version; subgroup of execution", None),
     **_fields("moe_cache_half_life moe_cache_update_interval moe_cache_max_replacements "
               "moe_cache_max_bytes moe_cache_min_heat moe_cache_margin moe_cache_factor "
               "moe_cache_min_residence moe_cache_prefill_prior moe_cache_rank_by_bytes",
@@ -85,11 +79,11 @@ EXECUTION_FIELDS = {
               "kv_cache_limit max_batch chunked_prefill_size fast_prefill device vision_device multimodal "
               "tp pp moe_device moe_device_layers moe_cuda_cache moe_cpu_cache image_embedding_cache "
               "ngram_device moe_experts cache_history cache_fast cuda_shared_expert enable_amx tokens "
-              "page_size prefix_cache prefix_cache_dir prefix_cache_disk_gb prefix_cache_file_gb "
+              "page_size prefix_cache prefix_cache_dir prefix_cache_disk_gb "
               "prefix_cache_restore_policy prefix_cache_snapshot_interval_pages "
               "prefix_cache_snapshot_max_per_request prefix_cache_snapshot_max_records "
               "prefix_cache_checkpoint_interval prefix_cache_checkpoint_jobs prefix_cache_host_limit_mb "
-              "prefix_cache_storage_version prefix_cache_legacy_root "
+              "prefix_cache_storage_version "
               "gpu_mem_ratio cuda_slab mtp mtp_fp8_draft_head dspark speculative_algorithm "
               "speculative_draft_model_path draft_tokens speculative_num_draft_tokens "
               "speculative_dspark_block_size speculative_dspark_confidence_threshold triton cache_dir "
@@ -748,7 +742,9 @@ def _runtime_record(library_path):
 
 
 def build_identity(model_path, execution, library_path, draft_path=None, *, progress=False,
-                   storage_format=STORAGE_FORMAT_V3):
+                   storage_format=STORAGE_FORMAT_V4):
+    if storage_format != STORAGE_FORMAT_V4:
+        raise ValueError("Persistent prefix cache supports only storage format v4")
     target_plan = _model_plan(model_path)
     config = _classified(target_plan["config"], "model_config")
     text_config = config.get("text_config", config)
@@ -756,7 +752,7 @@ def build_identity(model_path, execution, library_path, draft_path=None, *, prog
             not isinstance(text_config, dict) or
             any(scope.get(key, 0) for scope in (config, text_config)
                 for key in ("num_experts", "num_local_experts"))):
-        raise ValueError("Persistent prefix v3 currently requires dense Qwen3.5/Qwen3.8 layout")
+        raise ValueError("Persistent prefix v4 requires dense Qwen3.5/Qwen3.8 layout")
     execution = copy.deepcopy(_classified(execution, "execution"))
     _classified(execution.get("env", {}), "env")
     for key in ("lora", "custom", "ori", "mmproj"):
@@ -844,23 +840,18 @@ def build_identity(model_path, execution, library_path, draft_path=None, *, prog
     }
     manifest = {
         "scope_version": SCOPE_VERSION,
-        "format_version": (STORAGE_FORMAT_V3 if storage_format == STORAGE_FORMAT_V3
-                           else STORAGE_FORMAT_V4),
+        "format_version": STORAGE_FORMAT_V4,
         "target": target, "encoder": encoder,
         "draft": None if draft_identity == "none" else {"identity": draft_identity},
         "execution": {"runtime": runtime,
             "options": {key: value for key, value in execution.items() if key != "api_key"}},
         "encoding": {"kv_dtype": kv_dtype,
-                     "container_version": (STORAGE_FORMAT_V3 if storage_format == STORAGE_FORMAT_V3
-                                           else STORAGE_FORMAT_V4),
+                     "container_version": STORAGE_FORMAT_V4,
                      "conversion_version": "fp16-to-fp8-v1"},
         "state_abi": copy.deepcopy(STATE_ABI),
     }
-    # v4 adds an explicit manifest-schema and storage-format axis. The legacy v3
-    # manifest stays byte-for-byte as before: no extra key when writing v3.
-    if storage_format != STORAGE_FORMAT_V3:
-        manifest["storage_manifest_schema_version"] = STORAGE_MANIFEST_SCHEMA_V4
-        manifest["storage_format_version"] = storage_format
+    manifest["storage_manifest_schema_version"] = STORAGE_MANIFEST_SCHEMA_V4
+    manifest["storage_format_version"] = STORAGE_FORMAT_V4
     manifest["target_identity"] = _digest(target)
     manifest["encoder_identity"] = _digest(encoder)
     manifest["draft_identity"] = draft_identity
@@ -901,13 +892,13 @@ def identity_keys(manifest):
             "draft_identity": manifest["draft_identity"]}
 
 
-STORAGE_CONFIG_FIELDS = ("prefix_cache_storage_version", "prefix_cache_legacy_root")
+STORAGE_CONFIG_FIELDS = ("prefix_cache_storage_version",)
 
 
 def _group_storage_config(execution):
     """归入 storage-config 子组（SSD_CACHE_REWRITE_PLAN.md §13.1 第 2 条）。
 
-    存储版本与 legacy roots 是 runtime-only 配置：它们必须出现在 execution
+    存储版本是 runtime-only 配置：它必须出现在 execution
     记录里可审计，但不进入 identity_keys()/family_identity/模型数学 hash。
     """
     subgroup = {}
@@ -945,19 +936,10 @@ def _execution_record(args):
     return _group_storage_config(execution)
 
 
-def _legacy_version_function(native_library):
-    function = getattr(native_library, "get_persistent_prefix_cache_version", None)
-    if function is None:
-        raise RuntimeError("SSD prefix cache requested, but the loaded native runtime lacks persistent-cache v3 support")
-    function.argtypes = []
-    function.restype = ctypes.c_int
-    return function
-
-
 def _native_manifest_function(native_library):
     function = getattr(native_library, "set_persistent_prefix_manifest", None)
     if function is None:
-        raise RuntimeError("Native persistent-cache v3 manifest metadata support is required")
+        raise RuntimeError("Native persistent-cache v4 manifest metadata support is required")
     function.argtypes = [ctypes.c_char_p]
     function.restype = ctypes.c_int
     return function
@@ -993,60 +975,26 @@ def _storage_config_error(native_library):
 
 def _requested_storage(args):
     raw = getattr(args, "prefix_cache_storage_version", None)
-    version = STORAGE_FORMAT_V3 if raw is None else int(raw)
-    if version not in (STORAGE_FORMAT_V3, STORAGE_FORMAT_V4):
-        raise ValueError("prefix_cache_storage_version must be 3 or 4")
-    roots = getattr(args, "prefix_cache_legacy_root", None) or []
-    if isinstance(roots, str):
-        roots = [roots]
-    normalized = [str(Path(root).expanduser().resolve()) for root in roots]
-    if any(not root for root in normalized):
-        raise ValueError("prefix_cache_legacy_root must not be empty")
-    if len(set(normalized)) != len(normalized):
-        raise ValueError("prefix_cache_legacy_root must not repeat the same root")
-    return version, normalized
+    version = STORAGE_FORMAT_V4 if raw is None else int(raw)
+    if version != STORAGE_FORMAT_V4:
+        raise ValueError("prefix_cache_storage_version supports only v4")
+    return version
 
 
 def _negotiate_storage(args, native_library):
-    """Capability/config preflight (SSD_CACHE_REWRITE_PLAN.md §13.1).
-
-    Runs before the semantic manifest is built and before any native writer or
-    directory is opened. An old native library (no capability symbol) is only
-    acceptable for a single-root v3 request; a v4 request or any legacy root
-    fails closed instead of being silently downgraded to v3.
-    """
-    version, legacy_roots = _requested_storage(args)
+    """Require a v4 writer before hashing weights or opening a cache directory."""
+    version = _requested_storage(args)
     capability = _storage_capability_function(native_library)
     config_function = _storage_config_function(native_library)
     if capability is None or config_function is None:
-        if version == STORAGE_FORMAT_V4:
-            raise RuntimeError(
-                "the loaded native library does not support the v4 prefix-cache writer "
-                "(missing get_persistent_prefix_cache_storage_capabilities); refusing to "
-                "silently fall back to v3")
-        if legacy_roots:
-            raise RuntimeError(
-                "the loaded native library does not support prefix_cache_legacy_root "
-                "(missing the storage-config ABI); refusing to mount legacy v3 roots")
-        if _legacy_version_function(native_library)() != FORMAT_VERSION:
-            raise RuntimeError("SSD prefix cache requires native persistent-cache v3 container storage")
-        return STORAGE_FORMAT_V3, [], 0
+        raise RuntimeError("the loaded native library does not support the v4 prefix-cache writer "
+                           "(missing storage capability/config ABI)")
     capabilities = int(capability())
-    if version == STORAGE_FORMAT_V4:
-        required = STORAGE_CAP_WRITE_V4 | STORAGE_CAP_CONFIG
-        if capabilities & required != required:
-            raise RuntimeError(
-                "the loaded native library does not support the v4 prefix-cache writer "
-                "(storage capabilities=0x%x, need WRITE_V4|STORAGE_CONFIG); refusing to "
-                "silently fall back to v3" % capabilities)
-    else:
-        if not capabilities & STORAGE_CAP_WRITE_V3:
-            raise RuntimeError("the loaded native library cannot write v3 prefix-cache storage")
-        if legacy_roots and not capabilities & STORAGE_CAP_CONFIG:
-            raise RuntimeError(
-                "the loaded native library does not support storage configuration; "
-                "refusing to mount legacy v3 roots")
-    return version, legacy_roots, capabilities
+    required = STORAGE_CAP_READ_V4 | STORAGE_CAP_WRITE_V4 | STORAGE_CAP_CONFIG
+    if capabilities & required != required:
+        raise RuntimeError("the loaded native library does not support the v4 prefix-cache writer "
+                           "(storage capabilities=0x%x, need READ_V4|WRITE_V4|STORAGE_CONFIG)" % capabilities)
+    return version, capabilities
 
 
 def configure_persistent_prefix(args, is_qwen35_model, library_path, native_library=None):
@@ -1059,15 +1007,23 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
     if not directory:
         os.environ.pop("FASTLLM_PREFIX_CACHE_DIR", None)
         return None
-    if not is_qwen35_model:
-        raise ValueError("Persistent prefix v3 currently requires dense Qwen3.5/Qwen3.8 target weights")
-    for name in ("lora", "custom", "ori", "mmproj"):
-        if getattr(args, name, None):
-            raise ValueError("Persistent cache cannot safely identify this weight/graph override: " + name)
     prefix_cache = str(getattr(args, "prefix_cache", "") or
                        os.environ.get("FASTLLM_PREFIX_CACHE", "true")).lower()
     if prefix_cache in ("0", "off", "false"):
-        raise ValueError("Persistent prefix cache requires prefix_cache=true")
+        # A cache-off control must not be forced through the persistent backend
+        # merely because the parser supplied its default directory.
+        os.environ.pop("FASTLLM_PREFIX_CACHE_DIR", None)
+        return None
+    if not is_qwen35_model:
+        raise ValueError("Persistent prefix v4 requires dense Qwen3.5/Qwen3.8 target weights")
+    if "FASTLLM_PREFIX_CACHE_FILE_BYTES" in os.environ:
+        raise ValueError("FASTLLM_PREFIX_CACHE_FILE_BYTES is removed: v4 has no container file limit")
+    storage_format, capabilities = _negotiate_storage(args, native_library)
+    # Reject programmatic callers that bypass the CLI with removed v3 fields.
+    execution = _execution_record(args)
+    for name in ("lora", "custom", "ori", "mmproj"):
+        if getattr(args, name, None):
+            raise ValueError("Persistent cache cannot safely identify this weight/graph override: " + name)
     disk_gb = getattr(args, "prefix_cache_disk_gb", None)
     if disk_gb is not None:
         if (not math.isfinite(disk_gb) or disk_gb <= 0 or
@@ -1081,20 +1037,6 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
             raise ValueError("FASTLLM_PREFIX_CACHE_DISK_BYTES must be a positive integer") from error
     if not 0 < disk_bytes <= (1 << 63) - 1:
         raise ValueError("Persistent cache quota must fit a positive signed 64-bit byte count")
-    file_gb = getattr(args, "prefix_cache_file_gb", None)
-    if file_gb is not None:
-        if (not math.isfinite(file_gb) or file_gb <= 0 or
-                file_gb > ((1 << 63) - 1) / (1 << 30)):
-            raise ValueError("prefix_cache_file_gb must fit a finite positive signed 64-bit byte quota")
-        file_bytes = int(file_gb * (1 << 30))
-    else:
-        try:
-            file_bytes = int(os.environ.get("FASTLLM_PREFIX_CACHE_FILE_BYTES", DEFAULT_FILE_BYTES))
-        except ValueError as error:
-            raise ValueError("FASTLLM_PREFIX_CACHE_FILE_BYTES must be a positive integer") from error
-    if (not 0 < file_bytes <= (1 << 63) - 1 or file_bytes % 4096 or
-            file_bytes < 4096 * 3):
-        raise ValueError("Persistent cache container size must be a positive 4 KiB-aligned byte count")
     policy = getattr(args, "prefix_cache_restore_policy", None)
     if policy is None:
         policy = os.environ.get("FASTLLM_PREFIX_CACHE_RESTORE_POLICY", "auto")
@@ -1104,19 +1046,17 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
     # §13.1 order: capability/config preflight first, then the semantic manifest,
     # then the manifest setter and the storage-config setter. Native must not
     # open, recover or create any directory before all three have been accepted.
-    storage_format, legacy_roots, capabilities = _negotiate_storage(args, native_library)
     config_function = _storage_config_function(native_library)
     root = Path(directory).expanduser().resolve()
     print("[Prefix SSD] hashing target and speculative semantic contents for storage format v%d..." %
           storage_format, flush=True)
-    manifest = build_identity(args.path, _execution_record(args), library_path, draft_path,
+    manifest = build_identity(args.path, execution, library_path, draft_path,
                               progress=True, storage_format=storage_format)
     keys = identity_keys(manifest)
     if not _native_manifest_function(native_library)(_canonical(manifest)):
         raise RuntimeError("Native persistent-cache manifest initialization failed")
     if config_function is not None:
-        storage_config = json.dumps({"writer_format": storage_format,
-                                     "legacy_roots": legacy_roots})
+        storage_config = json.dumps({"writer_format": storage_format})
         # ctypes c_char_p 需要 bytes；传 str 会直接抛 ArgumentError。
         if not config_function(storage_config.encode("utf-8")):
             raise RuntimeError(
@@ -1125,17 +1065,12 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
     exported = {"FASTLLM_PREFIX_CACHE_" + name.upper(): value for name, value in keys.items()}
     exported.update({"FASTLLM_PREFIX_CACHE_DIR": str(root),
                      "FASTLLM_PREFIX_CACHE_DISK_BYTES": str(disk_bytes),
-                     "FASTLLM_PREFIX_CACHE_FILE_BYTES": str(file_bytes),
                      "FASTLLM_PREFIX_CACHE_RESTORE_POLICY": policy})
-    if storage_format == STORAGE_FORMAT_V3:
-        # Legacy env var: only the v3 compatibility path may use it. It is NOT a
-        # v4 storage version.
-        exported["FASTLLM_PREFIX_CACHE_MANIFEST_VERSION"] = str(STORAGE_FORMAT_V3)
     os.environ.update(exported)
-    print("[Prefix SSD] identity=%s, family=%s, format=v%d, directory=%s, quota=%d, file=%d, "
-          "restore=%s, read=background, legacy_roots=%d, capabilities=0x%x" %
+    print("[Prefix SSD] identity=%s, family=%s, format=v%d, directory=%s, quota=%d, "
+          "restore=%s, read=background, capabilities=0x%x" %
           (keys["identity"], keys["family_identity"], storage_format, root, disk_bytes,
-           file_bytes, policy, len(legacy_roots), capabilities), flush=True)
+           policy, capabilities), flush=True)
     return exported
 
 

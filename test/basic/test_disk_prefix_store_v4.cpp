@@ -2,7 +2,6 @@
 // real write path, recovery from the control log, index rebuild and space
 // reclamation. No CUDA, no model, no service; all fixtures live under TMPDIR.
 #include "utils/disk_prefix_cache.h"
-#include "utils/disk_prefix_legacy_v3_reader.h"
 #include "utils/disk_prefix_format_v4.h"
 #include "utils/disk_prefix_write_coordinator.h"
 
@@ -308,7 +307,7 @@ static void v4CacheInterface(const fs::path &root) {
     const std::string payload(300000, 'V');
     const std::string key = Cache::Digest("key-v4");
     {
-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        Cache cache(root.string(), identity, 1ull << 30, family, 4);
         // v4 mode must not create the legacy layout at all.
         CHECK(!fs::exists(fs::path(root) / "v3"));
         auto writer = cache.BeginWrite(payload.size());
@@ -352,7 +351,7 @@ static void v4CacheInterface(const fs::path &root) {
         CHECK(profile["metadata_bytes"].number_value() > 0);
     }
     {
-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        Cache cache(root.string(), identity, 1ull << 30, family, 4);
         auto reader = cache.BeginRead();
         const auto loaded = reader.Load(key);
         CHECK(loaded["kind"].string_value() == "prefix");
@@ -380,7 +379,7 @@ static void v4CacheInterface(const fs::path &root) {
         CHECK(cache.GetMetadata("identity:" + family)["m"].string_value() == "1");
     }
     {
-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        Cache cache(root.string(), identity, 1ull << 30, family, 4);
         auto reader = cache.BeginRead();
         const auto loaded = reader.Load(key);
         std::string got(payload.size(), '\0');
@@ -528,7 +527,7 @@ static void storeVerifiedUsesHashPool(const fs::path &root) {
     CHECK(pool != nullptr);
     if (!pool) return;
     {
-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        Cache cache(root.string(), identity, 1ull << 30, family, 4);
         auto writer = cache.BeginWrite(payload.size());
         CHECK(pool->Submit(TicketId{1, 0}, payload));
         TicketId ticket;
@@ -549,7 +548,7 @@ static void storeVerifiedUsesHashPool(const fs::path &root) {
         CHECK(profile["object_verify_bytes"].number_value() > 0);
     }
     {
-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        Cache cache(root.string(), identity, 1ull << 30, family, 4);
         auto reader = cache.BeginRead();
         const auto loaded = reader.Load(key);
         CHECK(!loaded.is_null());
@@ -820,7 +819,7 @@ static void rebuildRejectsCorruptPayload(const fs::path &root) {
 static void v4RejectsInvalidState(const fs::path &root) {
     using Cache = DiskPrefixCache;
     const std::string identity = Cache::Digest("v4-state-identity");
-    Cache cache(root.string(), identity, 1ull << 30, identity, Cache::DefaultContainerBytes, 4, true);
+    Cache cache(root.string(), identity, 1ull << 30, identity, 4);
     auto commit = [&](const Cache::Json &state) {
         auto writer = cache.BeginWrite(4096);
         writer.StoreBytes(64, [](size_t, char *out, size_t count) { memset(out, 'x', count); });
@@ -941,100 +940,6 @@ static void missingCommitIsNotPublished(const fs::path &root) {
     CHECK(error == "v4_root_missing");
     CHECK(store->Load(k1, loadedIdentity, objects, error));
     CHECK(objects.size() == 1 && objects[0] == first.bytes);
-}
-
-
-// §12：LegacyV3Reader 必须能**按需读取并逐对象校验**旧检查点，且全程只读
-static void legacyV3ReaderReadsAndVerifies(const fs::path &root) {
-    using Cache = DiskPrefixCache;
-    const std::string identity = Cache::Digest("legacy-target");
-    const std::string family = Cache::Digest("legacy-family");
-    const std::string payload(5000, 'L');
-    const std::string key = Cache::Digest("legacy-key");
-    {
-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4);
-        auto writer = cache.BeginWrite(payload.size());
-        const auto chunks = writer.StoreBytes(payload.size(),
-            [&](size_t offset, char *out, size_t bytes) { memcpy(out, payload.data() + offset, bytes); });
-        CHECK(chunks.size() == 1);
-        CHECK(writer.Commit(key, Cache::Json::object{{"kind", "prefix"}, {"length", double(2048)},
-                                                     {"kv_dtype", "fp8_e4m3"},
-                                                     {"provenance", "native"},
-                                                     {"prefix", Cache::Digest("lp")},
-                                                     {"chunks", chunks}}));
-    }
-    // 只读断言范围：catalog 与容器文件的内容必须一字不变。
-    // （SQLITE_OPEN_READONLY 打开 WAL 库时 SQLite 仍可能创建 -shm 记账文件，
-    //   故 -shm/-wal 这类 SQLite 自身记账文件不纳入内容比对；冻结根应使用
-    //   §12 提到的 immutable 模式。）
-    auto snapshotContent = [&]() {
-        std::map<std::string, std::string> out;
-        const fs::path containers = root / "v3" / "containers";
-        for (const auto &entry : fs::directory_iterator(containers)) {
-            if (entry.is_regular_file()) out[entry.path().string()] = Cache::Digest(ReadAll(entry.path()));
-        }
-        const fs::path catalog = root / "v3" / "catalog.sqlite3";
-        if (fs::exists(catalog)) out[catalog.string()] = Cache::Digest(ReadAll(catalog));
-        return out;
-    };
-    const auto before = snapshotContent();
-    std::string error;
-    // v3 的精确根是 <prefix_cache_dir>/v3（FORMAT 与 catalog 都在那里）
-    const std::string exactRoot = (root / "v3").string();
-    auto reader = fastllm::LegacyV3Reader::Open(exactRoot, family, error);
-    CHECK(reader != nullptr);
-    if (!reader) { std::cerr << "legacy open: " << error << "\n"; return; }
-    std::string descriptor;
-    std::map<std::string, std::string> objects;
-    CHECK(reader->ReadCheckpoint(key, descriptor, objects, error));
-    CHECK(!descriptor.empty());
-    CHECK(objects.size() == 1);
-    CHECK(objects.begin()->second == payload);
-    // 未知 key 必须明确失败
-    CHECK(!reader->ReadCheckpoint(Cache::Digest("absent-legacy-key"), descriptor, objects, error));
-    CHECK(error == "legacy_checkpoint_missing");
-    // 只读：读取之后旧目录所有文件字节不变
-    CHECK(before == snapshotContent());
-}
-
-
-// §12：旧 v3 → 新 v4 迁移（逐对象验 hash 后在新的 v4 目录重新提交；旧目录只读）
-static void migrateLegacyToV4(const fs::path &root) {
-    using Cache = DiskPrefixCache;
-    const std::string identity = Cache::Digest("migrate-target");
-    const std::string family = Cache::Digest("migrate-family");
-    const std::string payload(4096, 'M');
-    const std::string key = Cache::Digest("migrate-key");
-    {
-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4);
-        auto writer = cache.BeginWrite(payload.size());
-        const auto chunks = writer.StoreBytes(payload.size(),
-            [&](size_t offset, char *out, size_t bytes) { memcpy(out, payload.data() + offset, bytes); });
-        CHECK(writer.Commit(key, Cache::Json::object{{"kind", "prefix"}, {"length", double(1024)},
-                                                     {"kv_dtype", "fp8_e4m3"},
-                                                     {"provenance", "native"},
-                                                     {"prefix", Cache::Digest("mp")},
-                                                     {"chunks", chunks}}));
-    }
-    std::string error;
-    auto reader = fastllm::LegacyV3Reader::Open((root / "v3").string(), family, error);
-    CHECK(reader != nullptr);
-    if (!reader) { std::cerr << "migrate open: " << error << "\n"; return; }
-    auto v4 = DiskPrefixV4Store::Open((root / "migrated").string(), 1ull << 30, error);
-    CHECK(v4 != nullptr);
-    if (!v4) return;
-    CHECK(v4->ImportLegacy(*reader, key, identity, error));
-    std::vector<std::string> objects;
-    std::string loadedIdentity;
-    CHECK(v4->Load(key, loadedIdentity, objects, error));
-    bool found = false;
-    for (const auto &object : objects) if (object == payload) found = true;
-    CHECK(found);
-    // 迁移后旧目录仍可读且内容不变（只读保证）
-    std::string descriptor;
-    std::map<std::string, std::string> again;
-    CHECK(reader->ReadCheckpoint(key, descriptor, again, error));
-    CHECK(again.size() == 1 && again.begin()->second == payload);
 }
 
 
@@ -1173,9 +1078,8 @@ static void cacheNamespacesShareOneStore(const fs::path &root) {
     const std::string encoderIdentity = Cache::Digest("ns-encoder");
     const std::string family = Cache::Digest("ns-family");
     const uint64_t limit = 1ull << 30;
-    Cache target(root.string(), targetIdentity, limit, family, Cache::DefaultContainerBytes, 2, true);
-    Cache encoder(root.string(), encoderIdentity, limit, encoderIdentity, Cache::DefaultContainerBytes,
-                  1, true);
+    Cache target(root.string(), targetIdentity, limit, family, 2);
+    Cache encoder(root.string(), encoderIdentity, limit, encoderIdentity, 1);
     std::string error;
     auto shared = DiskPrefixV4Store::OpenShared(root.string(), limit, error);
     CHECK(shared != nullptr);
@@ -1479,7 +1383,7 @@ static void cacheLevelCascadeAfterInjectedFailure(const fs::path &root) {
     }
     std::vector<std::pair<std::string, size_t>> committed;   // key -> payload index
     {
-        Cache cache(dataRoot.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        Cache cache(dataRoot.string(), identity, 1ull << 30, family, 4);
         for (size_t i = 0; i < payloads.size(); ++i) {
             const std::string key = Cache::Digest("cascade-key-" + std::to_string(i));   // 必须是合法摘要
             bool ok = false;
@@ -1500,7 +1404,7 @@ static void cacheLevelCascadeAfterInjectedFailure(const fs::path &root) {
         }
     }
     {
-        Cache cache(dataRoot.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        Cache cache(dataRoot.string(), identity, 1ull << 30, family, 4);
         auto reader = cache.BeginRead();
         for (const auto &entry : committed) {
             try {
@@ -1539,7 +1443,7 @@ static void secondCheckpointSharesFirstChunk(const fs::path &root) {
     std::string first = base;
     std::string second = base + std::string(4096, 'y');
     auto commit = [&](const std::string &keyText, const std::string &payload, double length) {
-        Cache cache(dataRoot.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        Cache cache(dataRoot.string(), identity, 1ull << 30, family, 4);
         auto writer = cache.BeginWrite(payload.size());
         auto chunks = writer.StoreBytes(payload.size(), [&](size_t off, char *out, size_t n) {
             memcpy(out, payload.data() + off, n);
@@ -1555,7 +1459,7 @@ static void secondCheckpointSharesFirstChunk(const fs::path &root) {
     const std::string key1 = commit("dedup-key-1", first, 2048);
     const std::string key2 = commit("dedup-key-2", second, 4096);   // 与第一笔共享第一块 → 去重
     {
-        Cache cache(dataRoot.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        Cache cache(dataRoot.string(), identity, 1ull << 30, family, 4);
         auto reader = cache.BeginRead();
         for (const auto &pair : std::vector<std::pair<std::string,std::string>>{{key1,first},{key2,second}}) {
             try {
@@ -2998,7 +2902,7 @@ static void routeBMultiBlockChainRestoresByteExact(const fs::path &root) {
     const int bundles = 32;   // 4096 token = 16 块
     Cache::Json::array original;
     {
-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        Cache cache(root.string(), identity, 1ull << 30, family, 4);
         auto writer = cache.BeginWrite(8u << 20);
         for (int i = 0; i < bundles; ++i) {
             original.push_back(MakeCacheRouteBBundle(writer, i * kRouteBBundleTokens, "routeb-restore"));
@@ -3007,7 +2911,7 @@ static void routeBMultiBlockChainRestoresByteExact(const fs::path &root) {
                                                  "routeb-restore-prefix", original)));
     }   // 关闭 = 模拟进程重启
     {
-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        Cache cache(root.string(), identity, 1ull << 30, family, 4);
         auto reader = cache.BeginRead();
         const Cache::Json restored = reader.Load(key, identity);
         const auto restoredKv = restored["kv"].array_items();
@@ -3062,7 +2966,7 @@ static void routeBParentBlockMissingFailsClosed(const fs::path &root) {
     // 先提交一条完整链
     const std::string key = Cache::Digest("routeb-parent-load-key");
     {
-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        Cache cache(root.string(), identity, 1ull << 30, family, 4);
         auto writer = cache.BeginWrite(8u << 20);
         Cache::Json::array kv;
         for (int i = 0; i < 16; ++i) {
@@ -3091,7 +2995,7 @@ static void routeBParentBlockMissingFailsClosed(const fs::path &root) {
     CHECK(!middle.empty());
     CHECK(RouteBDeleteBlockRow(catalog, middle));
     {
-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        Cache cache(root.string(), identity, 1ull << 30, family, 4);
         auto reader = cache.BeginRead();
         bool threw = false;
         std::string message;
@@ -3165,7 +3069,7 @@ static void routeBRebuildIndexRestoresBlocksProjection(const fs::path &root) {
         CHECK(store->Load(key16, identity, objects, error));
     }
     {
-        Cache cache(root.string(), identity, 1ull << 30, family, Cache::DefaultContainerBytes, 4, true);
+        Cache cache(root.string(), identity, 1ull << 30, family, 4);
         auto reader = cache.BeginRead();
         const Cache::Json restored = reader.Load(key16, identity);
         CHECK(restored["kv"].array_items().size() == large.kv.size());
@@ -3450,143 +3354,6 @@ static void enospcWriteFailureFailsClosed(const fs::path &root) {
             CHECK(!reopened->Load("enospc-big", identityOut, loaded, error));
             CHECK(error == "v4_root_missing");
         }
-    }
-}
-
-// A3-3：packed-log-1（v3）黄金记录读取（方案 §17.1："v3 log-1/log-2/v4 黄金记录读取；
-// 未知格式拒绝且原文件不变"）。
-//
-// 黄金字节来源：真实产品写出的 v3 legacy-read 夹具（build-rewrite/fastllm-v4store-test-*/
-// legacy-read/v3），只把**非确定性**的 4096 字节容器头替换为全零（LegacyV3Reader 不校验
-// 容器头），两个 208 字节 packed-log-1 记录头与对象正文原样冻结在下方常量里。
-// 用例做三件事：①独立核对冻结记录头的结构/CRC；②用 LegacyV3Reader 读出精确字节；
-// ③未知 FORMAT 必须拒绝且文件字节不变。
-static const char *kGoldenRecordHeader1 =
-    "464c4b56334c30310100000000000000d81300000000000000000000000000006530303163636665656261343739316362633666333736343134396563306436"
-    "64386262303330353630353731653436323538353062656536393235376631370020000000000000ea4989dd0000000000000000000000000000000000000000"
-    "01000000000000003937353231393936616534336435333333346462636563326639346634646265303262383164353161313138656462643733346434393939"
-    "35353331363837628813000000000000";
-static const char *kGoldenRecordHeader2 =
-    "464c4b56334c30310100000000000000670100000000000000000000000000003663326632393138363632623931653931386164373138333039626139656237"
-    "3836333361633732376633646639313331303163633334313436363932613236001000000000000086f9e3100000000000000000000000000000000000000000"
-    "01000000000000006133336362656535363837353837326134663262393265356339373430393863373230303438663039373362333861393532363333376563"
-    "38393637383561331701000000000000";
-// 状态对象正文（279 B），json11 紧凑输出，逐字节冻结。
-static const char *kGoldenStateBody =
-    "{\"chunks\":[{\"bytes\":5000.000000000000,\"sha256\":\"97521996ae43d53334dbcec2f94f4dbe02b81d51a118edbd734d49995531687b\"}],"
-    "\"kind\":\"prefix\",\"kv_dtype\":\"fp8_e4m3\",\"length\":2048.000000000000,"
-    "\"prefix\":\"0a7aacae9b43f934498185566d2a865ef93d4f4c4488c60d085f5b268c949825\","
-    "\"provenance\":\"native\"}";
-static const char *kGoldenFamily =
-    "c481985644ea2fc809935c4e6583aa57cc21400a80fd8ca8edb6b4a69e1de4cd";
-static const char *kGoldenKey =
-    "94eeb7bbe979dd0d2f0bb085172b76a1bc9e61789839480834a9bcb5aaf9c6ef";
-static const char *kGoldenKvHash =
-    "97521996ae43d53334dbcec2f94f4dbe02b81d51a118edbd734d49995531687b";
-static const char *kGoldenStateHash =
-    "a33cbee56875872a4f2b92e5c974098c720048f0973b38a9526337ec896785a3";
-
-static void legacyPackedLogGoldenRead(const fs::path &root) {
-    using Cache = DiskPrefixCache;
-    const std::string header1 = FromHex(kGoldenRecordHeader1);
-    const std::string header2 = FromHex(kGoldenRecordHeader2);
-    const std::string stateBody = kGoldenStateBody;
-    const std::string kvPayload(5000, 'L');
-    CHECK(header1.size() == 208);
-    CHECK(header2.size() == 208);
-    CHECK(stateBody.size() == 279);
-    if (header1.size() != 208 || header2.size() != 208 || stateBody.size() != 279) return;
-
-    // ① 独立核对冻结记录头：magic/字段/CRC/对象描述（不依赖产品解码器）。
-    CHECK(header1.compare(0, 8, "FLKV3L01") == 0);       // packed-log-1 record magic
-    CHECK(LittleEndianU64(header1, 8) == 1);             // kind = PackedRecord
-    CHECK(LittleEndianU64(header1, 16) == 5080);         // 记录载荷 = 5000 对象 + 80 保留
-    CHECK(LittleEndianU64(header1, 96) == 8192);         // physical
-    CHECK(LittleEndianU64(header1, 104) == LegacyRecordCrc32(header1.data(), 104));
-    CHECK(header1.substr(136, 64) == kGoldenKvHash);
-    CHECK(LittleEndianU64(header1, 200) == 5000);
-    CHECK(header2.compare(0, 8, "FLKV3L01") == 0);
-    CHECK(LittleEndianU64(header2, 16) == 359);
-    CHECK(LittleEndianU64(header2, 96) == 4096);
-    CHECK(LittleEndianU64(header2, 104) == LegacyRecordCrc32(header2.data(), 104));
-    CHECK(header2.substr(136, 64) == kGoldenStateHash);
-    CHECK(LittleEndianU64(header2, 200) == 279);
-    CHECK(Cache::Digest(kvPayload) == kGoldenKvHash);
-    CHECK(Cache::Digest(stateBody) == kGoldenStateHash);
-
-    // 组夹具：FORMAT + 全零容器头 + 两个冻结记录（对象正文 + 80 B 保留零）。
-    const fs::path v3 = root / "v3";
-    fs::create_directories(v3 / "containers");
-    { std::ofstream format(v3 / "FORMAT"); format << "fastllm-prefix-v3 packed-log-1\n"; }
-    const std::string container =
-        std::string(4096, '\0') + header1 + kvPayload + std::string(80, '\0') +
-        std::string(8192 - 208 - 5080, '\0') +
-        header2 + stateBody + std::string(80, '\0') +
-        std::string(4096 - 208 - 359, '\0');
-    {
-        std::ofstream data(v3 / "containers" / "container-000000000000.data", std::ios::binary);
-        data.write(container.data(), std::streamsize(container.size()));
-    }
-    sqlite3 *db = nullptr;
-    CHECK(sqlite3_open((v3 / "catalog.sqlite3").string().c_str(), &db) == SQLITE_OK);
-    if (db == nullptr) return;
-    const int created = sqlite3_exec(db,
-        "CREATE TABLE checkpoints(identity TEXT,key TEXT,family TEXT,kind TEXT,length INTEGER,"
-        "dtype TEXT,provenance TEXT,created INTEGER,bytes INTEGER,state TEXT,"
-        "control_bytes INTEGER,prefix TEXT);"
-        "CREATE TABLE objects(hash TEXT,container INTEGER,offset INTEGER,"
-        "payload_offset INTEGER,bytes INTEGER,physical INTEGER);",
-        nullptr, nullptr, nullptr);
-    CHECK(created == SQLITE_OK);
-    const std::string checkpointSql =
-        std::string("INSERT INTO checkpoints VALUES('id','") + kGoldenKey + "','" + kGoldenFamily +
-        "','prefix',2048,'fp8_e4m3','native',1,279,'[{\"bytes\":279,\"sha256\":\"" +
-        kGoldenStateHash + "\"}]',0,'p');"
-        "INSERT INTO objects VALUES('" + kGoldenKvHash + "',0,4096,208,5000,8192);"
-        "INSERT INTO objects VALUES('" + kGoldenStateHash + "',0,12288,208,279,4096);";
-    CHECK(sqlite3_exec(db, checkpointSql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
-    sqlite3_close(db);
-
-    const auto snapshot = [&]() {
-        std::map<std::string, std::string> out;
-        out["FORMAT"] = Cache::Digest(ReadAll(v3 / "FORMAT"));
-        out["container"] = Cache::Digest(ReadAll(v3 / "containers" / "container-000000000000.data"));
-        out["catalog"] = Cache::Digest(ReadAll(v3 / "catalog.sqlite3"));
-        return out;
-    };
-    const auto before = snapshot();
-
-    // ② 黄金读取：LegacyV3Reader 必须读出精确冻结字节。
-    std::string error;
-    auto reader = fastllm::LegacyV3Reader::Open(v3.string(), kGoldenFamily, error);
-    CHECK(reader != nullptr);
-    if (reader) {
-        CHECK(reader->CheckpointCount() == 1);
-        std::string descriptor;
-        std::map<std::string, std::string> objects;
-        CHECK(reader->ReadCheckpoint(kGoldenKey, descriptor, objects, error));
-        CHECK(descriptor == stateBody);
-        CHECK(objects.size() == 1);
-        if (objects.size() == 1) {
-            CHECK(objects.begin()->first == kGoldenKvHash);
-            CHECK(objects.begin()->second == kvPayload);
-        }
-        // 只读：读取不得改动旧目录任何文件字节。
-        CHECK(before == snapshot());
-    }
-
-    // ③ 未知 FORMAT 必须拒绝且原文件不变。
-    {
-        const fs::path unknown = root / "unknown-format";
-        fs::create_directories(unknown);
-        { std::ofstream format(unknown / "FORMAT"); format << "fastllm-prefix-v3 packed-log-9\n"; }
-        { std::ofstream catalog(unknown / "catalog.sqlite3"); catalog << "not-a-catalog"; }
-        const std::string formatBefore = ReadAll(unknown / "FORMAT");
-        std::string unknownError;
-        auto rejected = fastllm::LegacyV3Reader::Open(unknown.string(), kGoldenFamily, unknownError);
-        CHECK(rejected == nullptr);
-        CHECK(unknownError == "legacy_root_format_unsupported");
-        CHECK(ReadAll(unknown / "FORMAT") == formatBefore);
     }
 }
 
@@ -3981,7 +3748,6 @@ int main() {
     if (std::getenv("FASTLLM_TEST_ONLY_A3")) {   // A3 四连：BUSY/LOCKED 骨架 / ENOSPC / 黄金读 / Capture 不等后台
         sqliteBusyAndLockedAreDiagnosedSeparately(tmp / "a3-sqlite-diag");
         enospcWriteFailureFailsClosed(tmp / "a3-enospc");
-        legacyPackedLogGoldenRead(tmp / "a3-golden-log1");
         captureCallStackDoesNotWaitOnBackground(tmp / "a3-capture");
         std::cout << (failures ? "FAILED a3\n" : "PASS a3\n");
         return failures ? 1 : 0;
@@ -4014,8 +3780,6 @@ int main() {
         selfCheckManifestDetectsMissingEntries(tmp / "selfcheck-manifest");
         selfCheckFunctionalDetectsStateMismatch(tmp / "selfcheck-functional");
         missingCommitIsNotPublished(tmp / "truncate-commit");
-        legacyV3ReaderReadsAndVerifies(tmp / "legacy-read");
-        migrateLegacyToV4(tmp / "legacy-migrate");
         asyncCommitPipeline(tmp / "async-commit");
         cancelOldestPendingFreesBudget(tmp / "cancel-oldest");
         writeRestartReadBackExact(tmp / "readback-exact");
@@ -4040,7 +3804,6 @@ int main() {
         // A3（2026-10-02）：§17.1 要求的四项 CPU 故障/兼容用例（只增）
         sqliteBusyAndLockedAreDiagnosedSeparately(tmp / "a3-sqlite-diag");
         enospcWriteFailureFailsClosed(tmp / "a3-enospc");
-        legacyPackedLogGoldenRead(tmp / "a3-golden-log1");
         captureCallStackDoesNotWaitOnBackground(tmp / "a3-capture");
         // S4b（2026-10-04）：有界导出窗口切分纯函数（无 GPU / 纯算术）
         splitExportWindowsIsBoundedAndComplete();

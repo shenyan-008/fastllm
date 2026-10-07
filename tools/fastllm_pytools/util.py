@@ -5,6 +5,7 @@ import sys
 import subprocess
 import glob
 import math
+from pathlib import Path
 from decimal import Decimal, InvalidOperation, localcontext
 
 try:
@@ -29,6 +30,16 @@ def _probability(value: str) -> float:
     if not 0.0 <= result <= 1.0:
         raise argparse.ArgumentTypeError("must be a probability in [0, 1]")
     return result
+
+def _default_prefix_cache_dir() -> str:
+    """Default v4 root; callers can override it with FASTLLM_PREFIX_CACHE_DIR."""
+    override = os.environ.get("FASTLLM_PREFIX_CACHE_DIR")
+    if override:
+        return override
+    cache_home = os.environ.get("XDG_CACHE_HOME")
+    if not cache_home:
+        cache_home = os.path.join(os.path.expanduser("~"), ".cache")
+    return str(Path(cache_home) / "fastllm" / "prefix-v4")
 
 def _moe_cache_int(value: str) -> int:
     try:
@@ -966,24 +977,21 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help = "是否启用前缀缓存（true/false），对应 FASTLLM_PREFIX_CACHE")
     # ---- SSD 持久前缀缓存（移植自源仓库）----
     parser.add_argument("--prefix_cache_dir", "--prefix-cache-dir", default=None,
-                        help="Qwen3.5/Qwen3.8 SSD cache directory; defaults to FASTLLM_PREFIX_CACHE_DIR")
+                        help="Qwen3.5/Qwen3.8 SSD cache directory; Qwen targets default to the v4 XDG cache root")
     parser.add_argument("--prefix_cache_disk_gb", "--prefix-cache-disk-gb",
-                        type=float, default=None,
-                        help="SSD quota in GiB; overrides FASTLLM_PREFIX_CACHE_DISK_BYTES (default 256 GiB)")
-    parser.add_argument("--prefix_cache_file_gb", "--prefix-cache-file-gb",
-                        type=float, default=None,
-                        help="maximum v3 container size in GiB; overrides FASTLLM_PREFIX_CACHE_FILE_BYTES (default 2 GiB)")
+                        type=float, default=256.0,
+                        help="SSD quota in GiB (default 256 GiB)")
     parser.add_argument("--prefix_cache_restore_policy", "--prefix-cache-restore-policy",
-                        choices=("auto", "always", "never"), default=None,
+                        choices=("auto", "always", "never"), default="auto",
                         help="SSD 后台预热策略（auto/always/never 均不在请求线程读盘）；默认 auto，GPU/RAM 未命中时后台读取")
     parser.add_argument("--prefix_cache_checkpoint_interval", "--prefix-cache-checkpoint-interval",
-                        dest = "prefix_cache_checkpoint_interval", type = int, default = -1,
+                        dest = "prefix_cache_checkpoint_interval", type = int, default = 1024,
                         help = "可恢复检查点的长度间隔(token)，默认 1024；对应 FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL")
     parser.add_argument("--prefix_cache_host_limit_mb", "--prefix-cache-host-limit-mb",
-                        dest = "prefix_cache_host_limit_mb", type = int, default = -1,
-                        help = "主机侧内存预算(MiB)；显式设置则精确使用该值。不设置时按可用内存动态扩张：下界 2048 MiB，上界由机器可用内存决定（MemAvailable−4096 MiB），可能超过 8192 MiB（实测 25748 MiB）；FASTLLM_PREFIX_CACHE_HOST_LIMIT_MAX_MB 只夹 base、不夹该上界。对应 FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB")
+                        dest = "prefix_cache_host_limit_mb", type = int, default = 0,
+                        help = "主机侧内存预算(MiB)；0 表示按可用内存动态扩张")
     parser.add_argument("--prefix_cache_checkpoint_jobs", "--prefix-cache-checkpoint-jobs",
-                        dest = "prefix_cache_checkpoint_jobs", type = int, default = -1,
+                        dest = "prefix_cache_checkpoint_jobs", type = int, default = 2,
                         help = "同时排队的完整快照上限，默认 2；对应 FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS")
     parser.add_argument("--prefix_cache_snapshot_interval_pages", "--prefix-cache-snapshot-interval-pages",
                         dest = "prefix_cache_snapshot_interval_pages", type = int, default = -1,
@@ -995,12 +1003,8 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         dest = "prefix_cache_snapshot_max_records", type = int, default = -1,
                         help = "全局最多保留的前缀缓存快照数，对应 FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS")
     parser.add_argument("--prefix_cache_storage_version", "--prefix-cache-storage-version",
-                        dest = "prefix_cache_storage_version", type = int, choices = (3, 4), default = None,
-                        help = "持久前缀缓存的磁盘存储格式版本；默认沿用旧 v3 单根路径，4 需要库支持 WRITE_V4")
-    parser.add_argument("--prefix_cache_legacy_root", "--prefix-cache-legacy-root",
-                        dest = "prefix_cache_legacy_root", action = "append", default = None,
-                        metavar = "PATH",
-                        help = "只读挂载的旧 v3 精确根目录（可重复）；不扫描父目录，v3 写入根不能与它重叠")
+                        dest = "prefix_cache_storage_version", type = int, choices = (4,), default = 4,
+                        help = "持久前缀缓存仅支持 v4（默认）；不读写或迁移旧 v3 缓存")
     parser.add_argument("--gpu_mem_ratio", type = float, default = 0.9, help = "GPU显存使用比例，如0.9表示使用90%%的显存")
     parser.add_argument("--cuda_slab", type = int, default = None,
                         help = "CUDA模型权重slab大小（MiB）；默认按模型选择，0表示关闭")
@@ -1410,6 +1414,24 @@ def make_normal_llm_model(args, startup_progress = None):
                 model_type in ("qwen3_8_flash_next", "qwen4_exp") or
                 text_model_type in ("qwen3_8_flash_next_text", "qwen4_exp_text")
             )
+            if is_qwen35_model or is_qwen38_flash_next_model:
+                # The v4 backend has a complete default profile. Explicit
+                # --prefix_cache false remains the opt-out for controls.
+                if str(getattr(args, "prefix_cache", "") or "").lower() not in (
+                        "false", "0", "off"):
+                    args.prefix_cache = "true"
+                    if not getattr(args, "prefix_cache_dir", None):
+                        args.prefix_cache_dir = _default_prefix_cache_dir()
+                    if getattr(args, "prefix_cache_disk_gb", None) is None:
+                        args.prefix_cache_disk_gb = 256.0
+                    if getattr(args, "prefix_cache_restore_policy", None) is None:
+                        args.prefix_cache_restore_policy = "auto"
+                    if getattr(args, "prefix_cache_checkpoint_interval", -1) <= 0:
+                        args.prefix_cache_checkpoint_interval = 1024
+                    if getattr(args, "prefix_cache_checkpoint_jobs", -1) <= 0:
+                        args.prefix_cache_checkpoint_jobs = 2
+                    if getattr(args, "prefix_cache_host_limit_mb", -1) < 0:
+                        args.prefix_cache_host_limit_mb = 0
             is_glm5_next_model = (
                 architecture == "Glm5NextForConditionalGeneration" or
                 model_type == "glm5_next" or
