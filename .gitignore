@@ -81,3 +81,15 @@ CLAUDE.md
 
 # 自研探针的编译产物（源码 p2p_bandwidth.cu 照常提交）
 tools/p2p_bandwidth/run-*/p2p_bandwidth
+
+# ---- 2026-10-07 归档：SSD v4 一次性运行目录只提交报告/日志/脚本 ----
+# 运行期缓存（v4 catalog / container 数据，单目录可达数 GB）绝不入库
+/evidence/**/cache/
+# 测试 runner 的临时目录与 scratch（内含 nsys/nvidia 锁文件、临时 store）
+/evidence/**/tmp/
+/evidence/**/scratch/
+# Nsight Systems 分析器产物（二进制，几十 MB）
+/evidence/**/cuda-timeline.sqlite
+/evidence/**/cuda-timeline.nsys-rep
+# 仓库内遗留的 build/测试输出副本（源码在仓库根）
+/fastllm-ssd-rewrite/
