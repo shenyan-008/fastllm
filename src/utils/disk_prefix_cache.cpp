@@ -4995,28 +4995,36 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                             if (index >= items.size()) break;
                             V4LoadInFlight &item = items[index];
                             if (!item.read) continue;   // 去重命中或清单-only：不需要读盘
-                            if (progress && !progress(0,0)) {
-                                item.error = "ssd_read_cancelled";
-                                continue;
-                            }
-                            const uint64_t deadline = NowNs() + kObjectReadRetryMs * 1000000ull;
-                            for (;;) {
-                                std::string attemptError;
-                                bool ok = false;
-                                { V4Timer objectTimer(gV4LoadProfile.objectNs, profile);
-                                  gV4LoadProfile.objectCount++;
-                                  ok = impl->ObjectBytes(item.hash, item.bytes, attemptError, catalog); }
-                                if (ok) {
-                                    item.ok = !progress || progress(item.bytes.size(),0);
-                                    if (!item.ok) item.error = "ssd_read_cancelled";
-                                    break;
+                            try {
+                                if (progress && !progress(0,0)) {
+                                    item.error = "ssd_read_cancelled";
+                                    continue;
                                 }
-                                if (publishedOnly || NowNs() >= deadline) {
-                                    item.error = attemptError;
-                                    break;      // 由装配线程统一打印，避免多线程交错
+                                const uint64_t deadline = NowNs() + kObjectReadRetryMs * 1000000ull;
+                                for (;;) {
+                                    std::string attemptError;
+                                    bool ok = false;
+                                    { V4Timer objectTimer(gV4LoadProfile.objectNs, profile);
+                                      gV4LoadProfile.objectCount++;
+                                      ok = impl->ObjectBytes(item.hash, item.bytes, attemptError, catalog); }
+                                    if (ok) {
+                                        item.ok = !progress || progress(item.bytes.size(),0);
+                                        if (!item.ok) item.error = "ssd_read_cancelled";
+                                        break;
+                                    }
+                                    if (publishedOnly || NowNs() >= deadline) {
+                                        item.error = attemptError;
+                                        break;
+                                    }
+                                    if (!publishedOnly) impl->DrainForRead();
+                                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
                                 }
-                                if (!publishedOnly) impl->DrainForRead();
-                                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                            } catch (const std::exception &exception) {
+                                item.ok = false;
+                                item.error = exception.what();
+                            } catch (...) {
+                                item.ok = false;
+                                item.error = "v4_read_worker_exception";
                             }
                         }
                     });

@@ -1456,8 +1456,10 @@ public:
         const std::string timeout = Env("FASTLLM_PREFIX_CACHE_RESTORE_TIMEOUT_MS");
         if (!timeout.empty()) {
             try {
-                const long long parsed = std::stoll(timeout);
-                Check(parsed > 0 && parsed <= INT_MAX, "ssd_invalid_restore_timeout");
+                size_t parsedChars = 0;
+                const long long parsed = std::stoll(timeout,&parsedChars);
+                Check(parsedChars == timeout.size() && parsed > 0 && parsed <= INT_MAX,
+                      "ssd_invalid_restore_timeout");
                 restoreTimeoutMs = (int)parsed;
             } catch (const std::exception &) {
                 Check(false, "ssd_invalid_restore_timeout");
@@ -1495,6 +1497,10 @@ public:
             std::fprintf(stderr,"[Prefix SSD] restore not adopted: loaded_tokens=%d cached_tokens=%d reason=scheduler_did_not_confirm.\n",
                          ctx->intParams["ssd_loaded_len"],ctx->cacheLen);
         }
+        CancelRead(ctx);
+        std::lock_guard<std::mutex> lock(mutex); exports.erase(ctx);
+    }
+    void CancelRead(ResponseContext *ctx) {
         {
             std::lock_guard<std::mutex> lock(prefetchMutex);
             auto found = restoreTickets.find(ctx);
@@ -1505,7 +1511,6 @@ public:
             }
         }
         prefetchChanged.notify_all();
-        std::lock_guard<std::mutex> lock(mutex); exports.erase(ctx);
     }
     void Stop() {
         // Wake any host-only prefetch waiting for protected RAM capacity before
@@ -2936,10 +2941,11 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             if (std::chrono::duration<double,std::milli>(now-lastGpuProgress).count() >= 1000) {
                 lastGpuProgress = now;
                 std::printf("[Prefix SSD] request-restore-progress: request=%llu phase=gpu_restore "
-                            "bytes=%llu/%llu total_state=complete elapsed_ms=%.1f.\n",
+                            "read_bytes=%llu total_read_bytes=%llu read_complete=1 "
+                            "gpu_restore_elapsed_ms=%.1f adopted=0.\n",
                             (unsigned long long)ticket->id,(unsigned long long)ticket->loadedBytes,
                             (unsigned long long)ticket->loadedBytes,
-                            std::chrono::duration<double,std::milli>(now-ticket->started).count());
+                            std::chrono::duration<double,std::milli>(now-gpuBegin).count());
                 std::fflush(stdout);
             }
             return keepGoing();
@@ -3189,6 +3195,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                     if (lease->ranges.empty()) lease->ranges.push_back({0, pool->dims[2]});
                     if (hostOnly) lease->hostBytes.resize((size_t)pages * lease->pageBytes);
                     else {
+                        lease->ids.reserve(pages);
                         for (int p = 0; p < pages; ++p) {
                             const int page = pool->GetUnusedPageIndex(true);
                             Check(page >= 0,"ssd_gpu_capacity");
@@ -3463,6 +3470,7 @@ public:
     void Created(ResponseContext*) {}
     void Replanned(ResponseContext*) {}
     void Removed(ResponseContext*) {}
+    void CancelRead(ResponseContext*) {}
     void Stop() {}
     void ObservePrefill(int,double) {}
     bool Wait(int) { return true; }
@@ -3482,6 +3490,11 @@ void Qwen3_5Model::PreparePersistentPrefixCache(ResponseContext *context) {
     if (persistentPrefixCache) persistentPrefixCache->Prepare(context);
     else if (context && context->cacheLen == 0 && Qwen35ReadyPagedPrefix(this,context) == 0)
         PreparePagedSpillPrefix(context);
+}
+void Qwen3_5Model::ResetPersistentPrefixRestore(ResponseContext *context) {
+    if (!context) return;
+    if (persistentPrefixCache) persistentPrefixCache->CancelRead(context);
+    context->prefixRestore = PrefixCacheRestoreStatus{};
 }
 void Qwen3_5Model::OnPersistentPrefixRestored(ResponseContext *context) {
     if (persistentPrefixCache) persistentPrefixCache->Restored(context);

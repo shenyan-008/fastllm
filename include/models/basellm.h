@@ -540,6 +540,9 @@ namespace fastllm {
         virtual void InitializePersistentPrefixCache() {}
         virtual void PreparePersistentPrefixCache(ResponseContext *context) {}
         virtual bool PersistentPrefixRestorePending(const ResponseContext *context) const { return false; }
+        virtual void ResetPersistentPrefixRestore(ResponseContext *context) {
+            if (context) context->prefixRestore = PrefixCacheRestoreStatus{};
+        }
         virtual void OnPersistentPrefixRestored(ResponseContext *context) {}
         virtual bool WaitPersistentPrefixCache(int timeoutMs) { return true; }
         // §13 第 2 条：关停时先关闭准入，再做排空，避免排空期间产生新检查点。

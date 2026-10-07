@@ -1378,7 +1378,7 @@ namespace fastllm {
 
         // 辅助lambda：释放一个请求占用的所有KV Cache分页，并以allTokens重新初始化为pending prefill状态
         auto releaseAndReinitRequest = [&](ResponseContext *ctx) {
-            model->OnResponseContextRemoved(ctx);
+            model->ResetPersistentPrefixRestore(ctx);
             for (int i = 0; i < model->block_cnt; i++) {
                 auto &kvFirst = ctx->pastKeyValues[i].first;
                 auto &kvSecond = ctx->pastKeyValues[i].second;
@@ -1389,7 +1389,6 @@ namespace fastllm {
             ctx->preTokens = 0;
             ctx->prefillRemain = (int)ctx->allTokens.size();
             ctx->cacheLen = 0;
-            ctx->prefixRestore = PrefixCacheRestoreStatus{};
             ctx->intParams.clear();
         };
 
