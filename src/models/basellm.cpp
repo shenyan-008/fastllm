@@ -1941,6 +1941,7 @@ namespace fastllm {
                         // tryRestorePrefixCache 守卫保持一致。
                         if (!model->kvMemConfig.enabled) {
                             model->PreparePersistentPrefixCache(ctx);
+                            if (model->PersistentPrefixRestorePending(ctx)) continue;
                         }
 #endif
                         if (!model->kvMemConfig.enabled && ctx->cacheLen == 0 && ctx->CanUsePagedPrefixCache() &&

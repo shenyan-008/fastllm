@@ -33,6 +33,31 @@ namespace fastllm {
 
     class basellm;
 
+    // One prefix decision record for the three physical tiers. Readiness is
+    // filled from a live tier query, not inferred from an old disk load or a
+    // page that may already have been evicted. Only the scheduler updates it.
+    struct PrefixCacheRecord {
+        enum Component : unsigned { FullAttentionKV = 1, LinearState = 2, SpeculativeState = 4 };
+        std::string key, identity, provenance;
+        int length = 0;
+        unsigned requiredComponents = FullAttentionKV;
+        unsigned gpuComponents = 0, hostComponents = 0, ssdComponents = 0;
+        bool gpuReady() const { return (gpuComponents & requiredComponents) == requiredComponents; }
+        bool hostReady() const { return (hostComponents & requiredComponents) == requiredComponents; }
+        bool ssdReady() const { return (ssdComponents & requiredComponents) == requiredComponents; }
+    };
+
+    struct PrefixCacheRestoreStatus : PrefixCacheRecord {
+        enum Phase { Unqueried, Reading, Ready, Adopted, Miss, Failed, TimedOut };
+        enum Tier { None, GPU, Host, SSD };
+        Phase phase = Unqueried;
+        Tier tier = None;
+        uint64_t requestId = 0, loadedBytes = 0;
+        int candidateTokens = 0, cachedTokens = 0;
+        double readMs = 0, restoreMs = 0, totalMs = 0;
+        std::string reason;
+    };
+
     struct ResponseContext {
         bool isEnding = false; // 代表这个请求已经处理完成了，不需要再forward了，但生成的token可能还没有被fetch
         bool isAbort = false; // 代表这个请求被中断了，也就是说不会再有人来fetch它了，那么推理完之后就可以删除这个请求了
@@ -69,6 +94,7 @@ namespace fastllm {
         std::map <std::string, int> intParams;
 
         int cacheLen = 0;
+        PrefixCacheRestoreStatus prefixRestore;
 
         ~ResponseContext();
 
@@ -510,6 +536,7 @@ namespace fastllm {
         // ---- SSD 持久前缀缓存虚接口（移植自源仓库；默认空实现，由 Qwen3.5 覆写）----
         virtual void InitializePersistentPrefixCache() {}
         virtual void PreparePersistentPrefixCache(ResponseContext *context) {}
+        virtual bool PersistentPrefixRestorePending(const ResponseContext *context) const { return false; }
         virtual void OnPersistentPrefixRestored(ResponseContext *context) {}
         virtual bool WaitPersistentPrefixCache(int timeoutMs) { return true; }
         // §13 第 2 条：关停时先关闭准入，再做排空，避免排空期间产生新检查点。

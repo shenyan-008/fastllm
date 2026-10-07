@@ -36,7 +36,8 @@ _READ_BYTES = 8 << 20
 _HASH_WORKERS = 8
 _ENV_LOCK = threading.RLock()
 _INPUT_ENV = ("FASTLLM_PREFIX_CACHE_DIR", "FASTLLM_PREFIX_CACHE_DISK_BYTES",
-              "FASTLLM_PREFIX_CACHE_RESTORE_POLICY")
+              "FASTLLM_PREFIX_CACHE_RESTORE_POLICY", "FASTLLM_PREFIX_CACHE_RESTORE_TIMEOUT_MS",
+              "FASTLLM_PREFIX_CACHE_L2_HOST_KV", "FASTLLM_PREFIX_CACHE_L2_HOST_KV_MB")
 _DERIVED_ENV = tuple("FASTLLM_PREFIX_CACHE_" + suffix for suffix in (
     "IDENTITY", "FAMILY_IDENTITY", "TARGET_IDENTITY", "ENCODER_IDENTITY",
     "DRAFT_IDENTITY"))
@@ -47,6 +48,10 @@ _DERIVED_ENV = tuple("FASTLLM_PREFIX_CACHE_" + suffix for suffix in (
 SCOPE_VERSION = 1
 TARGET_MATH_VERSION = "qwen35-target-v2"
 STATE_ABI = {"version": 4, "target": "ordinary_kv+linear_state+speculative"}
+# Development namespace for the request-gated restore contract.  It keeps
+# pre-repair checkpoints out of the new lookup family without deleting or
+# migrating the old data in the existing directory.
+CACHE_NAMESPACE = "qwen35-ssd-request-restore-v1"
 
 
 def _fields(names, scope, reason, category=None):
@@ -80,7 +85,9 @@ EXECUTION_FIELDS = {
               "tp pp moe_device moe_device_layers moe_cuda_cache moe_cpu_cache image_embedding_cache "
               "ngram_device moe_experts cache_history cache_fast cuda_shared_expert enable_amx tokens "
               "page_size prefix_cache prefix_cache_dir prefix_cache_disk_gb "
-              "prefix_cache_restore_policy prefix_cache_snapshot_interval_pages "
+              "prefix_cache_restore_policy prefix_cache_restore_timeout_ms "
+              "prefix_cache_l2 prefix_cache_l2_gb "
+              "prefix_cache_snapshot_interval_pages "
               "prefix_cache_snapshot_max_per_request prefix_cache_snapshot_max_records "
               "prefix_cache_checkpoint_interval prefix_cache_checkpoint_jobs prefix_cache_host_limit_mb "
               "prefix_cache_storage_version "
@@ -876,6 +883,7 @@ def identity_keys(manifest):
     semantic = {
         "target": manifest["target"],
         "state_abi": manifest["state_abi"],
+        "cache_namespace": CACHE_NAMESPACE,
     }
     family_identity = _digest(semantic)
     # The native Qwen3.5 adapter derives its concrete target-store identity
@@ -1042,6 +1050,19 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
         policy = os.environ.get("FASTLLM_PREFIX_CACHE_RESTORE_POLICY", "auto")
     if policy not in ("auto", "always", "never"):
         raise ValueError("prefix_cache_restore_policy must be auto, always or never")
+    restore_timeout_ms = getattr(args, "prefix_cache_restore_timeout_ms", None)
+    if restore_timeout_ms is None:
+        restore_timeout_ms = os.environ.get("FASTLLM_PREFIX_CACHE_RESTORE_TIMEOUT_MS", "100000")
+    try:
+        restore_timeout_ms = int(restore_timeout_ms)
+    except (TypeError, ValueError) as error:
+        raise ValueError("prefix_cache_restore_timeout_ms must be a positive integer") from error
+    if restore_timeout_ms <= 0:
+        raise ValueError("prefix_cache_restore_timeout_ms must be a positive integer")
+    l2_mode = str(getattr(args, "prefix_cache_l2", "off") or "off").lower()
+    l2_gb = float(getattr(args, "prefix_cache_l2_gb", 4.0))
+    if l2_mode not in ("on", "off") or not math.isfinite(l2_gb) or not (1 / 1024 <= l2_gb <= 2097151):
+        raise ValueError("prefix_cache_l2 must be on/off and prefix_cache_l2_gb must be finite and between 1 MiB and 2097151 GiB")
     draft_path = getattr(args, "speculative_draft_model_path", "") or None
     # §13.1 order: capability/config preflight first, then the semantic manifest,
     # then the manifest setter and the storage-config setter. Native must not
@@ -1065,12 +1086,15 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
     exported = {"FASTLLM_PREFIX_CACHE_" + name.upper(): value for name, value in keys.items()}
     exported.update({"FASTLLM_PREFIX_CACHE_DIR": str(root),
                      "FASTLLM_PREFIX_CACHE_DISK_BYTES": str(disk_bytes),
-                     "FASTLLM_PREFIX_CACHE_RESTORE_POLICY": policy})
+                     "FASTLLM_PREFIX_CACHE_RESTORE_POLICY": policy,
+                     "FASTLLM_PREFIX_CACHE_RESTORE_TIMEOUT_MS": str(restore_timeout_ms),
+                     "FASTLLM_PREFIX_CACHE_L2_HOST_KV": "1" if l2_mode == "on" else "0",
+                     "FASTLLM_PREFIX_CACHE_L2_HOST_KV_MB": str(int(l2_gb * 1024))})
     os.environ.update(exported)
     print("[Prefix SSD] identity=%s, family=%s, format=v%d, directory=%s, quota=%d, "
-          "restore=%s, read=background, capabilities=0x%x" %
+          "restore=%s, restore_timeout_ms=%d, read=request_gated_background, capabilities=0x%x" %
           (keys["identity"], keys["family_identity"], storage_format, root, disk_bytes,
-           policy, capabilities), flush=True)
+           policy, restore_timeout_ms, capabilities), flush=True)
     return exported
 
 

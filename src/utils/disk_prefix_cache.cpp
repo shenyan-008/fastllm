@@ -270,14 +270,19 @@ struct Statement {
 
 struct Database {
     sqlite3 *value = nullptr;
-    explicit Database(const fs::path &path) {
+    explicit Database(const fs::path &path, bool readOnly = false) {
         int result = sqlite3_open_v2(path.c_str(), &value,
-            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr);
+            (readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) |
+                SQLITE_OPEN_FULLMUTEX, nullptr);
         if (result != SQLITE_OK) {
             if (value) sqlite3_close(value);
             value = nullptr;
         }
         Check(result == SQLITE_OK, "cache_sql_open");
+        if (readOnly) {
+            sqlite3_busy_timeout(value, 0);
+            return; // committed WAL snapshot, no chmod/PRAGMA/writer drain
+        }
         // ⑨（2026-10-02 用户批准）：busy_timeout 可用 env 覆盖，**默认仍是 10000 ms**（行为不变）；
         // 目的：让"BUSY 必须被诊断且不得永久破坏提交"这条契约能被做成快速、可复现的 CPU 用例
         // （测试把窗口设成 50 ms 并短暂持锁即可触发，无需真等 10 s）。
@@ -1863,8 +1868,9 @@ bool DiskPrefixCache::WriteSession::CommitTracked(const std::string &key,const J
     return published;
 }
 uint64_t DiskPrefixCache::WriteSession::WrittenBytes() const { return state?state->written:0; }
-Json DiskPrefixCache::ReadSession::Load(const std::string &key,const std::string &sourceIdentity) {
-    return LoadInternal(key,sourceIdentity,false);
+Json DiskPrefixCache::ReadSession::Load(const std::string &key,const std::string &sourceIdentity,
+                                      bool publishedOnly,const ReadProgress &progress) {
+    return LoadInternal(key,sourceIdentity,false,publishedOnly,progress);
 }
 // B1（2026-10-05，用户批准）：清单-only 加载。只用于「父检查点继承」（adopt），
 // 那条路径只读元数据、从不取载荷（详见头文件声明处的完整说明与证据）。
@@ -1872,7 +1878,8 @@ Json DiskPrefixCache::ReadSession::LoadManifest(const std::string &key,const std
     return LoadInternal(key,sourceIdentity,true);
 }
 Json DiskPrefixCache::ReadSession::LoadInternal(const std::string &key,const std::string &sourceIdentity,
-                                                bool manifestOnly) {
+                                                bool manifestOnly,bool publishedOnly,
+                                                const ReadProgress &progress) {
     Check(state && IsDigest(key),"closed_read_session");
     const auto id=sourceIdentity.empty()?state->owner->identity:sourceIdentity;
     Check(IsDigest(id),"invalid_checkpoint_identity");
@@ -1887,7 +1894,7 @@ Json DiskPrefixCache::ReadSession::LoadInternal(const std::string &key,const std
         // 不再对同一份字节重算一遍 SHA-256（T0 实测省 1525 ms）。
         // B1（2026-10-05，用户批准）：manifestOnly=true 时只取状态对象 + 块对象，
         // 跳过块引用的 KV 分片载荷（实测 463/520 个对象、566.2 MiB 在此处被白读）。
-        if (!state->owner->v4->Load(key,id,objects,objectHashes,v4Error,manifestOnly)) {
+        if (!state->owner->v4->Load(key,id,objects,objectHashes,v4Error,manifestOnly,publishedOnly,progress)) {
             Check(false,v4Error.empty()?"v4_load_failed":v4Error.c_str());
             return Json();
         }
@@ -1897,7 +1904,7 @@ Json DiskPrefixCache::ReadSession::LoadInternal(const std::string &key,const std
         // S2-4：改为按 (identity,key) 点查描述符，替代旧的“遍历全部 live 检查点、
         // 逐条 Json::parse”全表路径（r7 实测每次 lookup 约 4300 次 parse）。
         std::string metadata,v4MetaError;
-        if (!state->owner->v4->Descriptor(id,key,metadata,v4MetaError)) {
+        if (!state->owner->v4->Descriptor(id,key,metadata,v4MetaError,publishedOnly)) {
             Check(false,v4MetaError.empty()?"v4_root_missing":v4MetaError.c_str());
             return Json();
         }
@@ -1916,7 +1923,7 @@ Json DiskPrefixCache::ReadSession::LoadInternal(const std::string &key,const std
             std::vector<DiskPrefixV4Store::BlockRow> blocks;
             std::string chainError;
             if (!state->owner->v4->ChainBlocks(value["chain_tip"].string_value(),
-                    uint64_t(value["block_count"].number_value()), blocks, chainError)) {
+                    uint64_t(value["block_count"].number_value()), blocks, chainError,publishedOnly)) {
                 Check(false,chainError.empty()?"v4_block_missing":chainError.c_str());
                 return Json();
             }
@@ -2181,12 +2188,18 @@ void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) 
     }
 }
 uint64_t DiskPrefixCache::ReadSession::ReadBytesCount() const { return state?state->read:0; }
-std::vector<int> DiskPrefixCache::CheckpointLengths(const std::string &family,int maximum,const std::string &kind) const {
+uint64_t DiskPrefixCache::ReadSession::LoadedBytesCount() const {
+    uint64_t bytes = 0;
+    if (state) for (const auto &object : state->v4Objects) bytes += object.second.size();
+    return bytes;
+}
+
+std::vector<int> DiskPrefixCache::CheckpointLengths(const std::string &family,int maximum,const std::string &kind,bool publishedOnly) const {
     Check(IsDigest(family) && maximum>=0 && (kind=="prefix" || kind=="encoder"),"invalid_checkpoint_query");
     if (impl->v4Mode) {
         // S2-4：v4 此前走 ListCheckpoints 的“全表遍历 + 逐条 Json::parse”。改为与 v3
         // 同款的 SQL 过滤（DISTINCT length + kind/family 索引 + JOIN roots 限定 live）。
-        return impl->v4->CheckpointLengths(family,maximum,kind);
+        return impl->v4->CheckpointLengths(family,maximum,kind,publishedOnly);
     }
     Lease lease(impl->root/".lease",LOCK_SH); Database db(impl->dbPath);
     Statement query(db.value,"SELECT DISTINCT length FROM checkpoints WHERE family=? AND kind=? AND length<=? ORDER BY length DESC");
@@ -2239,7 +2252,7 @@ std::vector<DiskPrefixCache::Checkpoint> DiskPrefixCache::ListCheckpoints(const 
 }
 std::vector<DiskPrefixCache::Checkpoint> DiskPrefixCache::MatchPrefixes(
         const std::string &family,const std::vector<std::pair<int,std::string> > &prefixes,
-        const std::string &kind) const {
+        const std::string &kind,bool publishedOnly) const {
     // 【业界式「L3 实时问一次」2026-10-05，用户批准】见头文件说明。
     // 语义与"逐长度 ListCheckpoints"**逐条等价**，由 T0 探针逐条对拍验证。
     Check(IsDigest(family) && (kind=="prefix" || kind=="encoder"),"invalid_checkpoint_query");
@@ -2248,7 +2261,7 @@ std::vector<DiskPrefixCache::Checkpoint> DiskPrefixCache::MatchPrefixes(
     if (prefixes.empty()) return std::vector<Checkpoint>();
     if (impl->v4Mode) {
         std::vector<Checkpoint> result;
-        for (const auto &row:impl->v4->MatchPrefixes(family,prefixes,kind)) {
+        for (const auto &row:impl->v4->MatchPrefixes(family,prefixes,kind,publishedOnly)) {
             Checkpoint value;
             value.key=row.key; value.identity=row.identity;
             value.familyIdentity=row.familyIdentity; value.kind=row.kind;
@@ -3739,13 +3752,16 @@ struct DiskPrefixV4Store::Impl {
         query.Text(1, key);
         return query.Row() ? query.Text(0) : "";
     }
-    bool HasObject(const std::string &hash) {
-        Statement query(database->value, "SELECT 1 FROM objects WHERE hash=?");
+    bool HasObject(const std::string &hash, sqlite3 *catalog = nullptr) {
+        Statement query(catalog != nullptr ? catalog : database->value,
+                        "SELECT 1 FROM objects WHERE hash=?");
         query.Text(1, hash);
         return query.Row();
     }
-    bool ObjectBytes(const std::string &hash, std::string &out, std::string &error) {
-        Statement query(database->value, "SELECT kind,bytes,offset FROM objects WHERE hash=?");
+    bool ObjectBytes(const std::string &hash, std::string &out, std::string &error,
+                     sqlite3 *catalog = nullptr) {
+        Statement query(catalog != nullptr ? catalog : database->value,
+                        "SELECT kind,bytes,offset FROM objects WHERE hash=?");
         query.Text(1, hash);
         if (!query.Row()) { error = "v4_object_missing"; return false; }
         // 根因修复（2026-10-04，用户批准）：改用记录级读缓存——同一条 16 MiB 记录内的多个
@@ -4730,12 +4746,13 @@ bool DiskPrefixV4Store::Load(const std::string &key, const std::string &expected
 bool DiskPrefixV4Store::Load(const std::string &key, const std::string &expectedIdentity,
                              std::vector<std::string> &objectBytes,
                              std::vector<std::string> &objectHashes, std::string &error,
-                             bool manifestOnly) {
+                             bool manifestOnly,bool publishedOnly,
+                             const DiskPrefixCache::ReadProgress &progress) {
     // A2（2026-10-05，用户批准）：多回传对象摘要，供调用方免去重算 SHA-256。
     objectHashes.clear();
     std::string observedIdentity;
     if (!LoadWithIdentity(key, expectedIdentity, observedIdentity, objectBytes, &objectHashes, error,
-                          manifestOnly)) {
+                          manifestOnly,publishedOnly,progress)) {
         objectHashes.clear();
         return false;
     }
@@ -4827,20 +4844,32 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                                          std::vector<std::string> &objectBytes,
                                          std::vector<std::string> *outHashes,
                                          std::string &error,
-                                         bool manifestOnly) {
+                                         bool manifestOnly,bool publishedOnly,
+                                         const DiskPrefixCache::ReadProgress &progress) {
     const bool profile = gV4LoadProfileEnabled;
     gV4LoadProfile = V4LoadProfile();
-    impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
+    if (!publishedOnly) impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
     error.clear();
     try {
+        std::unique_ptr<Database> published;
+        sqlite3 *catalog = impl->database->value;
+        if (publishedOnly) {
+            published = std::make_unique<Database>(impl->dbPath,true);
+            catalog = published->value;
+        }
         objectBytes.clear();
         if (outHashes != nullptr) outHashes->clear();
+        auto cancelled = [&]() {
+            if (progress && !progress(0)) { error = "ssd_read_cancelled"; return true; }
+            return false;
+        };
+        if (cancelled()) return false;
         // S2-4：旧实现只按 key 取 "sequence 最新" 的 root，同一 key 属于不同 identity 时
         // 会解析到别人的 root（错误命中）。带 expectedIdentity 时把 identity 加进 WHERE。
         std::string sql = "SELECT identity,root FROM roots WHERE key=? AND live=1";
         if (!expectedIdentity.empty()) sql += " AND identity=?";
         sql += " ORDER BY sequence DESC LIMIT 1";
-        Statement query(impl->database->value, sql.c_str());
+        Statement query(catalog, sql.c_str());
         query.Text(1, key);
         if (!expectedIdentity.empty()) query.Text(2, expectedIdentity);
         if (!query.Row()) { error = "v4_root_missing"; return false; }
@@ -4849,16 +4878,19 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
         std::string rootText;
         { V4Timer catalogTimer(gV4LoadProfile.catalogNs, profile);
           gV4LoadProfile.catalogCount++;
-          if (!impl->ObjectBytes(rootHash, rootText, error)) return false; }
+          if (!impl->ObjectBytes(rootHash, rootText, error, catalog)) return false; }
+        if (progress && !progress(rootText.size())) { error = "ssd_read_cancelled"; return false; }
         std::vector<ObjectListEntry> list;
         std::string listError;
         if (DecodeObjectList(rootText.data(), rootText.size(), list, listError)) {
             // 旧扁平路径（已装配对象 / encoder）：语义与字节完全不变。
             for (const auto &entry : list) {
+                if (cancelled()) return false;
                 std::string bytes;
                 { V4Timer objectTimer(gV4LoadProfile.objectNs, profile);
                   gV4LoadProfile.objectCount++;
-                  if (!impl->ObjectBytes(entry.hash, bytes, error)) return false; }
+                  if (!impl->ObjectBytes(entry.hash, bytes, error, catalog)) return false; }
+                if (progress && !progress(bytes.size())) { error = "ssd_read_cancelled"; return false; }
                 if (bytes.size() != entry.bytes) { error = "v4_object_size"; return false; }
                 if (outHashes != nullptr) outHashes->push_back(entry.hash);   // A2：同序回传摘要
                 gV4LoadProfile.objectBytes += bytes.size();
@@ -4897,6 +4929,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
         // 并按原样返回通用错误串（错误码与既有测试口径不变）。绝不无限等待（SGLang #28429 的教训）。
         constexpr uint64_t kObjectReadRetryMs = 2000;   // 对齐 pin defer 默认 2000ms
         auto pushObject = [&](const std::string &hash, std::string &out, const char *missing) {
+            if (cancelled()) return false;
             if (!prefix_v4::IsDigest(hash)) { error = missing; return false; }
             if (!fetched.insert(hash).second) { out.clear(); return true; }
             const uint64_t deadline = NowNs() + kObjectReadRetryMs * 1000000ull;
@@ -4905,20 +4938,21 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                 bool readOk = false;
                 { V4Timer objectTimer(gV4LoadProfile.objectNs, profile);
                   gV4LoadProfile.objectCount++;
-                  readOk = impl->ObjectBytes(hash, out, attemptError); }
+                  readOk = impl->ObjectBytes(hash, out, attemptError, catalog); }
                 if (readOk) {
+                    if (progress && !progress(out.size())) { error = "ssd_read_cancelled"; return false; }
                     if (outHashes != nullptr) outHashes->push_back(hash);   // A2：同序回传摘要
                     gV4LoadProfile.objectBytes += out.size();
                     objectBytes.push_back(out);
                     return true;
                 }
-                if (NowNs() >= deadline) {
+                if (publishedOnly || NowNs() >= deadline) {
                     std::fprintf(stderr, "[Prefix SSD] v4 object unreadable: hash=%s error=%s.\n",
                                  hash.c_str(), attemptError.c_str());
                     error = missing;
                     return false;
                 }
-                impl->DrainForRead();
+                if (!publishedOnly) impl->DrainForRead();
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
         };
@@ -4934,6 +4968,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
         // - manifestOnly：只做存在性校验（原 requireObject 语义，`missing` 用调用方给的错误串）；
         // - 否则：读回字节（原 pushObject 语义，不可读时保留原样的 `v4 object unreadable` 诊断行）。
         auto dispatchObjectReads = [&](const Refs &refs, const char *missing) -> bool {
+            if (cancelled()) return false;
             std::vector<V4LoadInFlight> items;
             items.reserve(refs.size());
             for (const auto &ref : refs) {
@@ -4958,19 +4993,27 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                             if (index >= items.size()) break;
                             V4LoadInFlight &item = items[index];
                             if (!item.read) continue;   // 去重命中或清单-only：不需要读盘
+                            if (progress && !progress(0)) {
+                                item.error = "ssd_read_cancelled";
+                                continue;
+                            }
                             const uint64_t deadline = NowNs() + kObjectReadRetryMs * 1000000ull;
                             for (;;) {
                                 std::string attemptError;
                                 bool ok = false;
                                 { V4Timer objectTimer(gV4LoadProfile.objectNs, profile);
                                   gV4LoadProfile.objectCount++;
-                                  ok = impl->ObjectBytes(item.hash, item.bytes, attemptError); }
-                                if (ok) { item.ok = true; break; }
-                                if (NowNs() >= deadline) {
+                                  ok = impl->ObjectBytes(item.hash, item.bytes, attemptError, catalog); }
+                                if (ok) {
+                                    item.ok = !progress || progress(item.bytes.size());
+                                    if (!item.ok) item.error = "ssd_read_cancelled";
+                                    break;
+                                }
+                                if (publishedOnly || NowNs() >= deadline) {
                                     item.error = attemptError;
                                     break;      // 由装配线程统一打印，避免多线程交错
                                 }
-                                impl->DrainForRead();
+                                if (!publishedOnly) impl->DrainForRead();
                                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
                             }
                         }
@@ -4980,16 +5023,21 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
             } else {
                 for (auto &item : items) {
                     if (!item.read) continue;
+                    if (cancelled()) return false;
                     const uint64_t deadline = NowNs() + kObjectReadRetryMs * 1000000ull;
                     for (;;) {
                         std::string attemptError;
                         bool ok = false;
                         { V4Timer objectTimer(gV4LoadProfile.objectNs, profile);
                           gV4LoadProfile.objectCount++;
-                          ok = impl->ObjectBytes(item.hash, item.bytes, attemptError); }
-                        if (ok) { item.ok = true; break; }
-                        if (NowNs() >= deadline) { item.error = attemptError; break; }
-                        impl->DrainForRead();
+                          ok = impl->ObjectBytes(item.hash, item.bytes, attemptError, catalog); }
+                        if (ok) {
+                            item.ok = !progress || progress(item.bytes.size());
+                            if (!item.ok) item.error = "ssd_read_cancelled";
+                            break;
+                        }
+                        if (publishedOnly || NowNs() >= deadline) { item.error = attemptError; break; }
+                        if (!publishedOnly) impl->DrainForRead();
                         std::this_thread::sleep_for(std::chrono::milliseconds(20));
                     }
                 }
@@ -5004,9 +5052,9 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                     const uint64_t deadline = NowNs() + kObjectReadRetryMs * 1000000ull;
                     bool present = false;
                     for (;;) {
-                        if (impl->HasObject(item.hash)) { present = true; break; }
-                        if (NowNs() >= deadline) break;
-                        impl->DrainForRead();
+                        if (impl->HasObject(item.hash,catalog)) { present = true; break; }
+                        if (publishedOnly || NowNs() >= deadline) break;
+                        if (!publishedOnly) impl->DrainForRead();
                         std::this_thread::sleep_for(std::chrono::milliseconds(20));
                     }
                     if (!present) {
@@ -5020,7 +5068,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                 if (!item.ok) {
                     std::fprintf(stderr, "[Prefix SSD] v4 object unreadable: hash=%s error=%s.\n",
                                  item.hash.c_str(), item.error.c_str());
-                    error = missing;
+                    error = item.error == "ssd_read_cancelled" ? item.error : missing;
                     return false;
                 }
                 if (outHashes != nullptr) outHashes->push_back(item.hash);
@@ -5042,7 +5090,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
         bool chainOk = false;
         { V4Timer chainTimer(gV4LoadProfile.chainNs, profile);
           chainOk = ChainBlocks(state["chain_tip"].string_value(),
-                                uint64_t(state["block_count"].number_value()), blocks, chainError); }
+                                uint64_t(state["block_count"].number_value()), blocks, chainError,publishedOnly); }
         if (!chainOk) {
             error = chainError.empty() ? "v4_block_missing" : chainError;
             return false;
@@ -5088,8 +5136,8 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
 }
 
 bool DiskPrefixV4Store::ChainBlocks(const std::string &chainTip, uint64_t count,
-                                    std::vector<BlockRow> &out, std::string &error) const {
-    impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
+                                    std::vector<BlockRow> &out, std::string &error,bool publishedOnly) const {
+    if (!publishedOnly) impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
     error.clear();
     out.clear();
     if (!prefix_v4::IsDigest(chainTip) || count == 0 || count > prefix_v4::kMaxBlockCount) {
@@ -5097,11 +5145,17 @@ bool DiskPrefixV4Store::ChainBlocks(const std::string &chainTip, uint64_t count,
         return false;
     }
     try {
+        std::unique_ptr<Database> published;
+        sqlite3 *catalog = impl->database->value;
+        if (publishedOnly) {
+            published = std::make_unique<Database>(impl->dbPath,true);
+            catalog = published->value;
+        }
         std::vector<BlockRow> reversed;
         reversed.reserve(size_t(count));
         std::string cursor = chainTip;
         for (uint64_t step = 0; step < count; ++step) {
-            Statement query(impl->database->value,
+            Statement query(catalog,
                             "SELECT chain_key,parent,object_hash,identity,key,block_index,"
                             "token_start,token_end,bytes FROM blocks WHERE chain_key=?");
             query.Text(1, cursor);
@@ -5156,15 +5210,19 @@ bool DiskPrefixV4Store::ChainBlocks(const std::string &chainTip, uint64_t count,
 }
 
 bool DiskPrefixV4Store::Descriptor(const std::string &identity, const std::string &key,
-                                   std::string &metadata, std::string &error) const {
-    impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
+                                   std::string &metadata, std::string &error, bool publishedOnly) const {
+    std::unique_ptr<Database> published;
+    if (publishedOnly) published = std::make_unique<Database>(impl->dbPath,true);
+    sqlite3 *catalog = published ? published->value : impl->database->value;
+
+    if (!publishedOnly) impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
     error.clear();
     metadata.clear();
     try {
         // S2-4：按 (identity,key) 点查描述符（JOIN roots 保证是 live root），替代
         // ReadSession::Load 里"遍历全部 live 检查点、逐条 Json::parse"的全表路径。
         // 复合主键 (identity,key) 让这是一次索引点查。
-        Statement query(impl->database->value,
+        Statement query(catalog,
                         "SELECT c.metadata FROM checkpoints c "
                         "JOIN roots r ON r.identity=c.identity AND r.key=c.key "
                         "WHERE c.identity=? AND c.key=? AND r.live=1");
@@ -5181,13 +5239,17 @@ bool DiskPrefixV4Store::Descriptor(const std::string &identity, const std::strin
 
 std::vector<int> DiskPrefixV4Store::CheckpointLengths(const std::string &family,
                                                       int maximum,
-                                                      const std::string &kind) const {
-    impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
+                                                      const std::string &kind, bool publishedOnly) const {
+    std::unique_ptr<Database> published;
+    if (publishedOnly) published = std::make_unique<Database>(impl->dbPath,true);
+    sqlite3 *catalog = published ? published->value : impl->database->value;
+
+    if (!publishedOnly) impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
     // S2-4：v4 此前走 ListCheckpoints 的"全表遍历 + 逐条 Json::parse"（r7 实测每次
     // lookup ≈ 23 个长度 × 186 行 ≈ 4300 次 parse ≈ 5–10 ms/请求）。改为与 v3 同款的
     // SQL 过滤：DISTINCT 直接用投影列 length，kind/family 走 checkpoints_lookup 索引，
     // JOIN roots 限定 live root（等价于旧 Checkpoints() 的语义）。
-    Statement query(impl->database->value,
+    Statement query(catalog,
                     "SELECT DISTINCT c.length FROM checkpoints c "
                     "JOIN roots r ON r.identity=c.identity AND r.key=c.key "
                     "WHERE r.live=1 AND c.kind=? AND c.family=? AND c.length<=? "
@@ -5246,7 +5308,11 @@ DiskPrefixV4Store::ListCheckpoints(const std::string &exact, const std::string &
 std::vector<DiskPrefixV4Store::CheckpointRow> DiskPrefixV4Store::MatchPrefixes(
         const std::string &familyIdentity,
         const std::vector<std::pair<int, std::string>> &prefixes,
-        const std::string &kind) const {
+        const std::string &kind, bool publishedOnly) const {
+    std::unique_ptr<Database> published;
+    if (publishedOnly) published = std::make_unique<Database>(impl->dbPath,true);
+    sqlite3 *catalog = published ? published->value : impl->database->value;
+
     // 【业界式「L3 实时问一次」2026-10-05，用户批准】对标 SGLang HiCache 官方原文
     // "it queries the backend in real time"。本函数把"逐长度各发一条 SQL"（1+N≈24 条）
     // 收成**一条 SQL**。
@@ -5260,7 +5326,7 @@ std::vector<DiskPrefixV4Store::CheckpointRow> DiskPrefixV4Store::MatchPrefixes(
     // 不同长度撞同一摘要不可能，故等价于精确匹配）。
     std::vector<CheckpointRow> result;
     if (prefixes.empty()) return result;
-    impl->DrainForRead();   // 与 ListCheckpoints/CheckpointLengths 同口径：必须先看到已受理的提交
+    if (!publishedOnly) impl->DrainForRead();   // 与 ListCheckpoints/CheckpointLengths 同口径：必须先看到已受理的提交
     std::string sql = "SELECT c.key,c.identity,c.metadata,c.sequence,c.family,c.kind,"
                       "c.length,c.dtype,c.provenance,c.created,c.prefix "
                       "FROM checkpoints c "
@@ -5270,7 +5336,7 @@ std::vector<DiskPrefixV4Store::CheckpointRow> DiskPrefixV4Store::MatchPrefixes(
     sql += ") ORDER BY c.length DESC,c.created ASC";
     std::set<std::pair<int, std::string>> wanted;
     for (const auto &entry : prefixes) wanted.insert(entry);
-    Statement query(impl->database->value, sql.c_str());
+    Statement query(catalog, sql.c_str());
     int parameter = 1;
     query.Text(parameter++, kind);
     query.Text(parameter++, familyIdentity);

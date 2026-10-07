@@ -39,6 +39,7 @@ namespace fastllm {
         // ---- SSD 持久前缀缓存覆写（移植自源仓库 qwen3_5.h:126-131）----
         void InitializePersistentPrefixCache() override;
         void PreparePersistentPrefixCache(ResponseContext *context) override;
+        bool PersistentPrefixRestorePending(const ResponseContext *context) const override;
         void OnPersistentPrefixRestored(ResponseContext *context) override;
         bool WaitPersistentPrefixCache(int timeoutMs) override;
         void ClosePersistentPrefixAdmission() override;

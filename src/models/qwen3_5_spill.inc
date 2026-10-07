@@ -536,6 +536,13 @@ static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *conte
         }
     }
     if (!missingPages) return 0;
+    uint64_t transferBytes = 0;
+    for (const auto &plan : plans)
+        transferBytes += plan.host.size() * (plan.manager->GetBytes() / (size_t)plan.manager->maxPages);
+    const auto restoreBegin = std::chrono::steady_clock::now();
+    std::printf("[PrefixCache] restore-begin: tier=L2(HOST) candidate_tokens=%d payload_bytes=%llu background=%d.\n",
+                wantTokens,(unsigned long long)transferBytes,background ? 1 : 0);
+    std::fflush(stdout);
     const int oldDevice = FastllmCudaGetDevice();
     struct RestoreDevice { int old; ~RestoreDevice() { FastllmCudaSetDevice(old); } } restore{oldDevice};
     for (auto &plan : plans) {
@@ -563,6 +570,20 @@ static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *conte
         }
         plan.manager->Record(context->currentTokens, plan.ids, extraKeys);
     }
+    const double restoreMs = std::chrono::duration<double,std::milli>(
+        std::chrono::steady_clock::now()-restoreBegin).count();
+    if (!background) {
+        context->prefixRestore.tier = PrefixCacheRestoreStatus::Host;
+        context->prefixRestore.phase = PrefixCacheRestoreStatus::Ready;
+        context->prefixRestore.candidateTokens = wantTokens;
+        context->prefixRestore.loadedBytes = transferBytes;
+        context->prefixRestore.restoreMs = context->prefixRestore.totalMs = restoreMs;
+    }
+    std::printf("[PrefixCache] restore-ready: tier=L2(HOST) candidate_tokens=%d payload_bytes=%llu "
+                "restore_ms=%.1f transfer_mib_s=%.1f adopted=0 background=%d.\n",
+                wantTokens,(unsigned long long)transferBytes,restoreMs,
+                restoreMs > 0 ? transferBytes/1048576.0*1000/restoreMs : 0,background ? 1 : 0);
+    std::fflush(stdout);
     if (Qwen35SpillStatsEnabled())
         Qwen35SpillStatsRef().restoreHitPages.fetch_add(missingPages, std::memory_order_relaxed);
     printf("[PrefixCache] spill restore: tokens=%d copies=%d want_pages=%d background=%d ssd_copies=%d.\n",

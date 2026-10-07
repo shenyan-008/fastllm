@@ -1,6 +1,7 @@
-// Included after Qwen35PersistentCache's declaration. Storage reads reuse its
-// verified Import parser; no private disk format or second allocator is added.
-// SGLang's best_effort prefetch policy allows the active request to compute.
+// The worker retains the original startup/background prefetch path and adds
+// request-scoped SSD reads.  Startup/background imports are hostOnly and never
+// claim that the active request hit SSD; request tickets are published only
+// after the scheduler calls Import(..., hostOnly=false) and adopts the pages.
 void Qwen35PersistentCache::PrefetchWork() {
     const std::string native = Dtype(model->kvCacheDataType);
     const uint64_t limit = Qwen35L2HostKVPoolLimitBytes();
@@ -21,100 +22,166 @@ void Qwen35PersistentCache::PrefetchWork() {
             prefetchChanged.wait_for(lock,std::chrono::milliseconds(10));
         return !prefetchStopping;
     };
-    auto load = [&](ResponseContext &ctx, const DiskPrefixCache::Checkpoint &row, bool startup) {
+    auto loadHostHint = [&](ResponseContext &ctx, const DiskPrefixCache::Checkpoint &row,
+                            bool startup) {
         const auto start = Clock::now();
         auto reader = store->BeginRead();
-        auto descriptor = reader.Load(row.key,row.identity);
+        const auto allowHint = [&](uint64_t) {
+            std::lock_guard<std::mutex> lock(prefetchMutex);
+            return !prefetchStopping && requestReads.empty();
+        };
+        auto descriptor = reader.Load(row.key,row.identity,true,allowHint);
         if (!ready()) return false;
-        // Only CPU host pages and immutable snapshots become visible. The
-        // active request's tensors, cacheLen and token position never change.
         if (!Import(&ctx,row,true,&reader,&descriptor)) return false;
         ++prefetchCompleted;
-        std::printf("[Prefix SSD] prefetch: result=ready tokens=%d startup=%d ms=%.1f "
+        std::printf("[Prefix SSD] prefetch: phase=background result=ready tokens=%d startup=%d ms=%.1f "
                     "queued=%llu completed=%llu.\n",row.length,startup ? 1 : 0,
                     std::chrono::duration<double,std::milli>(Clock::now()-start).count(),
                     (unsigned long long)prefetchQueued.load(),
                     (unsigned long long)prefetchCompleted.load());
         std::fflush(stdout);
-        // Startup warms the host tier while GPU warmup continues. A user
-        // request can promote from ready RAM immediately; do not serialize
-        // subsequent CPU hints behind the final GPU-pool readiness signal.
         if (startup) return true;
-        // Promotion is best effort: only genuinely free GPU pages are used.
-        // The request path's try-lock falls through to its normal cache query.
         if ((int)ctx.currentTokens.size() <= row.length) {
             ctx.currentTokens.push_back(0);
             ctx.allTokens.push_back(0);
         }
-        // CPU payloads may be ready during provisional GPU warmup. Actual
-        // promotion waits on the final-pool signal, outside any request.
         {
             std::unique_lock<std::mutex> lock(prefetchMutex);
             prefetchChanged.wait(lock,[&] { return prefetchReady || prefetchStopping; });
             if (prefetchStopping) return false;
         }
-        // Reuse the model's existing forward lock. Publishing extra GPU pages
-        // during a live prefill must not race its page/graph metadata. Busy
-        // compute keeps running; the verified RAM copy remains immediately usable.
-        std::unique_lock<std::mutex> contexts(model->dictLocker, std::try_to_lock);
+        std::unique_lock<std::mutex> contexts(model->dictLocker,std::try_to_lock);
         if (contexts.owns_lock()) {
             const bool active = std::any_of(model->responseContextDict.dicts.begin(),
                 model->responseContextDict.dicts.end(), [](const auto &entry) {
                     return entry.second && !entry.second->isEnding && !entry.second->isAbort;
                 });
-            std::unique_lock<std::mutex> forward(model->forwardLocker, std::try_to_lock);
+            std::unique_lock<std::mutex> forward(model->forwardLocker,std::try_to_lock);
             if (!active && forward.owns_lock()) model->PreparePagedSpillPrefix(&ctx,true);
         }
         return true;
     };
-    // Recent canonical contexts are hints in the existing metadata table.
-    // Root integrity is still checked by Load; old caches without hints remain
-    // available through on-demand background lookup.
+
+    // Preserve the established startup warmup contract.  L2 is optional: if
+    // disabled, skip host warmup but keep this worker alive for request reads.
     uint64_t startupBytes = 0;
     int warmed = 0;
-    try {
-        const auto hints = store->GetMetadata("restart-prefix-v1:" + identity);
-        for (const auto &hint : hints["hints"].array_items()) {
-            { std::lock_guard<std::mutex> lock(prefetchMutex); if (prefetchStopping) break; }
-            ResponseContext ctx;
-            LoadPrefetchContext(hint["context"],ctx);
-            const int length = hint["length"].int_value();
-            if (length <= 0 || length > (int)ctx.allTokens.size()) continue;
-            auto rows = store->ListCheckpoints(identity,family,length,"prefix",Prefix(&ctx,length));
-            auto found = std::find_if(rows.begin(),rows.end(),[&](const auto &row) {
-                return row.key == hint["key"].string_value() && row.length == length && eligible(row);
+    if (Qwen35L2HostKVEnabled() && tokenBytes > 0) {
+        try {
+            const auto hints = store->GetMetadata("restart-prefix-v1:" + identity);
+            const auto lengths = store->CheckpointLengths(family,
+                (int)std::min<uint64_t>(INT_MAX,limit/tokenBytes),"prefix",true);
+            struct StartupCandidate { DiskPrefixCache::Checkpoint row; Json context; };
+            std::vector<StartupCandidate> candidates;
+            std::set<std::string> seen;
+            for (const auto &hint : hints["hints"].array_items()) {
+                { std::lock_guard<std::mutex> lock(prefetchMutex);
+                  if (prefetchStopping || !requestReads.empty()) break; }
+                ResponseContext ctx;
+                LoadPrefetchContext(hint["context"],ctx);
+                // Hints carry the canonical token context, but their recorded
+                // length may exceed the host budget. Search every committed
+                // checkpoint for that context and choose the longest eligible
+                // one that fits the current L2 capacity.
+                std::vector<std::pair<int,std::string>> wanted;
+                for (int length : lengths) {
+                    if (length > 0 && length <= (int)ctx.allTokens.size())
+                        wanted.push_back({length,Prefix(&ctx,length)});
+                }
+                for (const auto &row : store->MatchPrefixes(family,wanted,"prefix",true))
+                    if (eligible(row) && seen.insert(row.key).second)
+                        candidates.push_back({row,hint["context"]});
+            }
+            std::stable_sort(candidates.begin(),candidates.end(),[](const auto &a,const auto &b) {
+                return a.row.length > b.row.length;
             });
-            if (found == rows.end() || (uint64_t)length*tokenBytes > limit-startupBytes) continue;
-            if (load(ctx,*found,true)) { startupBytes += (uint64_t)length*tokenBytes; ++warmed; }
-            if (warmed >= 2) break;
+            for (const auto &candidate : candidates) {
+                { std::lock_guard<std::mutex> lock(prefetchMutex);
+                  if (prefetchStopping || !requestReads.empty()) break; }
+                if ((uint64_t)candidate.row.length*tokenBytes > limit-startupBytes) continue;
+                ResponseContext ctx;
+                LoadPrefetchContext(candidate.context,ctx);
+                if (loadHostHint(ctx,candidate.row,true)) {
+                    startupBytes += (uint64_t)candidate.row.length*tokenBytes; ++warmed;
+                }
+                if (warmed >= 2) break;
+            }
+        } catch (const std::exception &error) {
+            std::fprintf(stderr,"[Prefix SSD] startup prefetch miss: %s.\n",error.what());
         }
-    } catch (const std::exception &error) {
-        std::fprintf(stderr,"[Prefix SSD] startup prefetch miss: %s.\n",error.what());
     }
-    std::printf("[Prefix SSD] startup prefetch dispatched: warmed=%d host_bytes=%llu.\n",
-                warmed,(unsigned long long)startupBytes);
+    std::printf("[Prefix SSD] startup prefetch dispatched: warmed=%d host_bytes=%llu l2=%s.\n",
+                warmed,(unsigned long long)startupBytes,Qwen35L2HostKVEnabled() ? "on" : "off");
     std::fflush(stdout);
+
     for (;;) {
+        std::shared_ptr<ReadTicket> ticket;
         Json request;
+        bool isRequestRead = false;
         {
             std::unique_lock<std::mutex> lock(prefetchMutex);
-            prefetchChanged.wait(lock,[&] { return prefetchStopping || !prefetchQueue.empty(); });
+            prefetchChanged.wait(lock,[&] {
+                return prefetchStopping || !requestReads.empty() || !prefetchQueue.empty();
+            });
             if (prefetchStopping) break;
-            request = std::move(prefetchQueue.front());
-            prefetchQueue.pop_front();
+            // Request-scoped reads have priority over queued best-effort hints.
+            if (!requestReads.empty()) {
+                ticket = requestReads.front(); requestReads.pop_front();
+                isRequestRead = true;
+            } else {
+                request = std::move(prefetchQueue.front());
+                prefetchQueue.pop_front();
+            }
         }
+
+        if (isRequestRead) {
+            if (!ticket->cancelled.load()) {
+                const auto begin = Clock::now();
+                try {
+                    ticket->reader = std::make_unique<DiskPrefixCache::ReadSession>(store->BeginRead());
+                    const auto progress = [ticket](uint64_t bytes) {
+                        ticket->verifiedBytes.fetch_add(bytes,std::memory_order_relaxed);
+                        return !ticket->cancelled.load(std::memory_order_acquire) &&
+                               Clock::now() < ticket->deadline;
+                    };
+                    ticket->state = ticket->reader->Load(ticket->candidate.key,
+                                                         ticket->candidate.identity,true,progress);
+                    ticket->loadedBytes = ticket->reader->LoadedBytesCount();
+                    ticket->ok = !ticket->cancelled.load();
+                } catch (const std::exception &error) {
+                    ticket->error = error.what();
+                }
+                ticket->readMs = std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
+                if (ticket->ok) ++prefetchCompleted; else ++prefetchMisses;
+            }
+            ticket->done.store(true,std::memory_order_release);
+            model->dictCV.notify_all();
+            // Keep at most one full request payload alive until the scheduler
+            // has either adopted it or cancelled/timed it out.
+            {
+                std::unique_lock<std::mutex> lock(prefetchMutex);
+                prefetchChanged.wait(lock,[&] {
+                    return prefetchStopping || ticket->consumed.load();
+                });
+                if (prefetchStopping) break;
+            }
+            continue;
+        }
+
         bool loaded = false;
+        const std::string requestKey = request["request_key"].string_value();
         try {
             ResponseContext ctx;
             LoadPrefetchContext(request["context"],ctx);
-            auto lengths = store->CheckpointLengths(family,ctx.allTokens.size()-1);
+            auto lengths = store->CheckpointLengths(family,ctx.allTokens.size()-1,"prefix",true);
             std::vector<std::pair<int,std::string>> wanted;
-            for (int length : lengths) if (length > 0 && (uint64_t)length <= limit / std::max<uint64_t>(1,tokenBytes))
-                wanted.push_back({length,Prefix(&ctx,length)});
-            auto rows = store->MatchPrefixes(family,wanted);
+            for (int length : lengths)
+                if (length > 0 && tokenBytes > 0 && (uint64_t)length <= limit/tokenBytes)
+                    wanted.push_back({length,Prefix(&ctx,length)});
+            auto rows = store->MatchPrefixes(family,wanted,"prefix",true);
             for (const auto &row : rows) {
                 if (!eligible(row)) continue;
-                if (load(ctx,row,false)) { loaded = true; break; }
+                if (loadHostHint(ctx,row,false)) { loaded = true; break; }
             }
         } catch (const std::exception &error) {
             std::fprintf(stderr,"[Prefix SSD] prefetch miss: %s.\n",error.what());
@@ -122,7 +189,7 @@ void Qwen35PersistentCache::PrefetchWork() {
         if (!loaded) ++prefetchMisses;
         {
             std::lock_guard<std::mutex> lock(prefetchMutex);
-            prefetchPending.erase(request["request_key"].string_value());
+            prefetchPending.erase(requestKey);
         }
     }
 }

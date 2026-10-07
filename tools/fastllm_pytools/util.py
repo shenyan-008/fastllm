@@ -598,11 +598,13 @@ def apply_prefix_cache_env(args):
     prefix_cache = getattr(args, "prefix_cache", "")
     if (prefix_cache != ""):
         os.environ["FASTLLM_PREFIX_CACHE"] = str(prefix_cache)
-    # A configured SSD backend supplements the normal prefix cache with its
-    # bounded host tier. Keep explicit 0 overrides; native unset still means off.
-    cache_dir = getattr(args, "prefix_cache_dir", None) or os.environ.get("FASTLLM_PREFIX_CACHE_DIR")
-    if cache_dir and str(prefix_cache).lower() not in ("false", "0", "off"):
-        os.environ.setdefault("FASTLLM_PREFIX_CACHE_L2_HOST_KV", "1")
+    # L2 host KV is explicit. SSD persistence/read does not depend on L2.
+    l2_mode = str(getattr(args, "prefix_cache_l2", "off") or "off").lower()
+    l2_gb = float(getattr(args, "prefix_cache_l2_gb", 4.0))
+    if l2_mode not in ("on", "off") or not (1 / 1024 <= l2_gb <= 2097151):
+        raise ValueError("prefix_cache_l2 must be on/off and prefix_cache_l2_gb must be finite and between 1 MiB and 2097151 GiB")
+    os.environ["FASTLLM_PREFIX_CACHE_L2_HOST_KV"] = "1" if l2_mode == "on" else "0"
+    os.environ["FASTLLM_PREFIX_CACHE_L2_HOST_KV_MB"] = str(int(l2_gb * 1024))
 
     env_args = [
         ("prefix_cache_snapshot_interval_pages", "FASTLLM_PREFIX_CACHE_SNAPSHOT_INTERVAL_PAGES"),
@@ -615,6 +617,8 @@ def apply_prefix_cache_env(args):
         ("prefix_cache_host_limit_mb", "FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB"),
         # 同时排队的完整快照上限：默认 2（与源码 CheckpointJobsLimit() 一致）
         ("prefix_cache_checkpoint_jobs", "FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS"),
+        # SSD 请求等待上限：默认 100 秒；部署命令显式传值时覆盖默认值
+        ("prefix_cache_restore_timeout_ms", "FASTLLM_PREFIX_CACHE_RESTORE_TIMEOUT_MS"),
     ]
     for arg_name, env_name in env_args:
         value = getattr(args, arg_name, -1)
@@ -983,7 +987,14 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help="SSD quota in GiB (default 256 GiB)")
     parser.add_argument("--prefix_cache_restore_policy", "--prefix-cache-restore-policy",
                         choices=("auto", "always", "never"), default="auto",
-                        help="SSD 后台预热策略（auto/always/never 均不在请求线程读盘）；默认 auto，GPU/RAM 未命中时后台读取")
+                        help="SSD 恢复策略：auto/always 在本地未命中且 SSD 明确命中时挂起请求、后台读取；never 禁止 SSD 读取（不影响写入）")
+    parser.add_argument("--prefix_cache_restore_timeout_ms", "--prefix-cache-restore-timeout-ms",
+                        dest="prefix_cache_restore_timeout_ms", type=_positive_int, default=100000,
+                        help="SSD 请求恢复等待上限（毫秒），默认 100000；显式部署参数优先")
+    parser.add_argument("--prefix_cache_l2", "--prefix-cache-l2", choices=("off", "on"), default="off",
+                        help="主机 L2 KV 溢出层；默认关闭，开启后默认 4 GiB")
+    parser.add_argument("--prefix_cache_l2_gb", "--prefix-cache-l2-gb", type=float, default=4.0,
+                        help="L2 主机 KV 容量（GiB），仅在 --prefix_cache_l2 on 时使用")
     parser.add_argument("--prefix_cache_checkpoint_interval", "--prefix-cache-checkpoint-interval",
                         dest = "prefix_cache_checkpoint_interval", type = int, default = 1024,
                         help = "可恢复检查点的长度间隔(token)，默认 1024；对应 FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL")

@@ -9468,6 +9468,10 @@ namespace fastllm {
 #endif
     }
 
+    bool Qwen3_5Model::PersistentPrefixRestorePending(const ResponseContext *context) const {
+        return context && context->prefixRestore.phase == PrefixCacheRestoreStatus::Reading;
+    }
+
     bool Qwen3_5Model::ShouldEnforceAutoWarmupRuntimeBatchLimit() const {
         return !Qwen35MtpDisabledByEnv() &&
                Qwen35MtpDraftsPerStep() > 0 && HasMtpWeights();
@@ -10439,7 +10443,7 @@ namespace fastllm {
 
     static uint64_t Qwen35L2HostKVPoolLimitBytes() {
         static const uint64_t value =
-            (uint64_t)std::max(0, Qwen35EnvInt("FASTLLM_PREFIX_CACHE_L2_HOST_KV_MB", 512)) << 20;
+            (uint64_t)std::max(0, Qwen35EnvInt("FASTLLM_PREFIX_CACHE_L2_HOST_KV_MB", 4096)) << 20;
         return value;
     }
 
@@ -11049,6 +11053,10 @@ namespace fastllm {
         if (context == nullptr) {
             return;
         }
+        // Cancel the value-owned read ticket before deleting the context.
+        // A worker never dereferences the context and cannot publish after
+        // cancellation; already admitted background writes retain their owners.
+        if (persistentPrefixCache) persistentPrefixCache->Removed(context);
         std::lock_guard<std::mutex> guard(mtpCacheMutex);
         mtpCaches.erase(context);
         dflashContexts.erase(context);
@@ -23787,6 +23795,7 @@ namespace fastllm {
             }
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
             model->PreparePersistentPrefixCache(ctx);
+            if (model->PersistentPrefixRestorePending(ctx)) return -2;
 #endif
             auto probeRefs = model->GetPagedKVCacheManagers(model->kvCacheId, true);
             PagedCacheManager *probeManager = nullptr;
@@ -23983,9 +23992,11 @@ namespace fastllm {
                 // 【监控口径统一 2026-10-05，用户令"终端直接打印命中来自哪一层"】
                 // tier=L1(GPU) = 显存页池命中：不碰主机内存、不碰 SSD。
                 // 同格式另见 L2（`qwen3_5_persistent.inc:1485`）与 L3（同文件 `:1492`）。
-                printf("[PrefixCache] hit: tier=L1(GPU) tokens=%d input=%d rate=%.1f%% image=%d.\n",
-                       cachedLen, ctx->inputTokens, 100.0 * cachedLen / inputTokens,
-                       ctx->multimodalInput.empty() ? 0 : 1);
+                if (ctx->prefixRestore.tier != PrefixCacheRestoreStatus::Host &&
+                    ctx->prefixRestore.tier != PrefixCacheRestoreStatus::SSD)
+                    printf("[PrefixCache] hit: tier=L1(GPU) tokens=%d input=%d rate=%.1f%% image=%d.\n",
+                           cachedLen, ctx->inputTokens, 100.0 * cachedLen / inputTokens,
+                           ctx->multimodalInput.empty() ? 0 : 1);
                 fflush(stdout);
             }
             if (model->verbose) {
@@ -24637,6 +24648,13 @@ namespace fastllm {
                         continue;
                     }
 
+                    if (isPrompt && model->PersistentPrefixRestorePending(ctx)) {
+                        model->PreparePersistentPrefixCache(ctx);
+                        if (model->PersistentPrefixRestorePending(ctx)) {
+                            prefillPageCapacityBlocked = true;
+                            continue;
+                        }
+                    }
                     if (isPrompt) {
                         int cachedAndScheduled =
                             ctx->cacheLen + scheduledTokens;
@@ -24663,9 +24681,13 @@ namespace fastllm {
                             prefillPageCapacityBlocked = true;
                             continue;
                         }
-                        if (ctx->cacheLen == 0 &&
-                            tryRestorePrefixCache(ctx) < 0) {
-                            releaseAndReinitRequest(ctx);
+                        if (ctx->cacheLen == 0) {
+                            const int restoreResult = tryRestorePrefixCache(ctx);
+                            if (restoreResult == -2) {
+                                prefillPageCapacityBlocked = true;
+                                continue;
+                            }
+                            if (restoreResult < 0) releaseAndReinitRequest(ctx);
                         }
                         scheduledTokens =
                             (int)ctx->currentTokens.size();

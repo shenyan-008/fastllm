@@ -21,6 +21,9 @@ class DiskPrefixCache {
     struct Impl;
 public:
     using Json = json11::Json;
+    // Reports verified object bytes. Returning false cancels at an object
+    // boundary; optional observers never alter the writer's read contract.
+    using ReadProgress = std::function<bool(uint64_t)>;
     static constexpr int Version = 4;
     static constexpr size_t ChunkBytes = 8 << 20;
     static constexpr size_t MaxMetadataBytes = 64 << 20;
@@ -70,7 +73,8 @@ public:
         friend class DiskPrefixCache;
         // B1（2026-10-05，用户批准）：Load / LoadManifest 的公共实现体。
         // manifestOnly=true ⇒ 走清单-only 加载（见 LoadManifest 的说明）。
-        Json LoadInternal(const std::string &key, const std::string &sourceIdentity, bool manifestOnly);
+        Json LoadInternal(const std::string &key, const std::string &sourceIdentity, bool manifestOnly,
+                          bool publishedOnly = false, const ReadProgress &progress = {});
     public:
         struct Request {
             Json chunks;
@@ -82,7 +86,8 @@ public:
         ~ReadSession();
         ReadSession(const ReadSession &) = delete;
         ReadSession &operator=(const ReadSession &) = delete;
-        Json Load(const std::string &key, const std::string &sourceIdentity = "");
+        Json Load(const std::string &key, const std::string &sourceIdentity = "",
+                  bool publishedOnly = false, const ReadProgress &progress = {});
         // B1（2026-10-05，用户批准）：**清单-only 加载**。只取「状态对象 + 块对象」——
         // 也就是合成 state["kv"] 所需的全部 JSON 元数据 —— 而**跳过块所引用的 KV 分片载荷**
         // （T0 实测：一次 Load 共 520 个对象，其中 463 个是载荷、共 566.2 MiB）。
@@ -104,6 +109,7 @@ public:
         // calling thread.
         void ReadMany(const std::vector<Request> &requests);
         uint64_t ReadBytesCount() const;
+        uint64_t LoadedBytesCount() const;
     };
     DiskPrefixCache(const std::string &directory, const std::string &identity,
                     uint64_t limitBytes = uint64_t(256) << 30,
@@ -119,7 +125,7 @@ public:
         const std::string &familyIdentity = "", int maxLength = INT_MAX,
         const std::string &kind = "prefix", const std::string &prefix = "") const;
     std::vector<int> CheckpointLengths(const std::string &familyIdentity, int maxLength,
-        const std::string &kind = "prefix") const;
+        const std::string &kind = "prefix", bool publishedOnly = false) const;
     // 【业界式「L3 实时问一次」2026-10-05，用户批准】对标 SGLang HiCache 官方设计原文：
     //   "HiRadixTree does **not** store or continuously synchronize metadata for L3 KV cache.
     //    Instead, when accessing L3 data, it **queries the backend in real time**."
@@ -134,7 +140,7 @@ public:
     // 空 `prefixes` ⇒ 返回空。base/derived 与 `Checkpoint` 同构，便于调用方零改动接排序逻辑。
     std::vector<Checkpoint> MatchPrefixes(const std::string &familyIdentity,
         const std::vector<std::pair<int, std::string>> &prefixes,
-        const std::string &kind = "prefix") const;
+        const std::string &kind = "prefix", bool publishedOnly = false) const;
     // Calling thread must not hold sessions. Reconstructs references from
     // commits and reclaims interrupted writes and unreachable objects.
     void RebuildIndex();
@@ -239,12 +245,13 @@ public:
     // 并有 size 相等的兜底（不符即 fail-closed，报 v4_object_hash_count_mismatch）。
     bool Load(const std::string &key, const std::string &expectedIdentity,
               std::vector<std::string> &objectBytes, std::vector<std::string> &objectHashes,
-              std::string &error, bool manifestOnly = false);
+              std::string &error, bool manifestOnly = false, bool publishedOnly = false,
+              const DiskPrefixCache::ReadProgress &progress = {});
     // S2-4：按 (identity,key) 点查该 live root 的描述符 JSON 原文，替代
     // ReadSession::Load 里的“遍历全部 live 检查点逐条 JSON parse”；缺行返回 false
     // （error=v4_root_missing）。
     bool Descriptor(const std::string &identity, const std::string &key,
-                    std::string &metadata, std::string &error) const;
+                    std::string &metadata, std::string &error, bool publishedOnly = false) const;
     // Deletes the projection and rebuilds it from the control log, publishing
     // only complete PREPARE/COMMIT pairs (plan §10.4).
     bool RebuildIndex(std::string &error);
@@ -292,7 +299,7 @@ public:
     };
     // S2-4：v4 查询改走 SQL（JOIN roots 限定 live）。
     std::vector<int> CheckpointLengths(const std::string &familyIdentity, int maxLength,
-                                       const std::string &kind) const;
+        const std::string &kind, bool publishedOnly = false) const;
     std::vector<CheckpointRow> ListCheckpoints(const std::string &exactIdentity,
         const std::string &familyIdentity, int maxLength, const std::string &kind,
         const std::string &prefix) const;
@@ -301,7 +308,7 @@ public:
     // **要求 SQLite ≥ 3.15**（行值支持）；本项目 CMake 用系统 sqlite（实测 CLI 3.53.2）。
     std::vector<CheckpointRow> MatchPrefixes(const std::string &familyIdentity,
         const std::vector<std::pair<int, std::string>> &prefixes,
-        const std::string &kind) const;
+        const std::string &kind, bool publishedOnly = false) const;
     // -----------------------------------------------------------------------
     // Route B（2026-10-02）：按块索引/恢复。
     // 每个 256-token 块一条 `blocks` 行（catalog 投影，重建时从控制日志里的块对象复原）：
@@ -316,7 +323,7 @@ public:
     // fail-closed：链尾块缺失返回 v4_block_missing；需要父块而父块缺失返回
     // v4_block_parent_missing（绝不静默拼出一条错误链）。
     bool ChainBlocks(const std::string &chainTip, uint64_t count,
-                     std::vector<BlockRow> &out, std::string &error) const;
+                     std::vector<BlockRow> &out, std::string &error, bool publishedOnly = false) const;
     bool CommitCheckpoint(const std::string &key, const std::string &identity,
                           const std::vector<Object> &objects, const std::string &metadata,
                           uint64_t *outSequence, std::string &error);
@@ -403,7 +410,8 @@ private:
     bool LoadWithIdentity(const std::string &key, const std::string &expectedIdentity,
                           std::string &outIdentity, std::vector<std::string> &objectBytes,
                           std::vector<std::string> *outHashes, std::string &error,
-                          bool manifestOnly = false);
+                          bool manifestOnly = false, bool publishedOnly = false,
+                          const DiskPrefixCache::ReadProgress &progress = {});
     // 持有 root 租约后的实现体（§11.2 锁序：先 lifecycle，再 append）。
     bool CommitBareLocked(const std::string &key, const std::string &identity,
                           std::vector<Object> &objects, uint64_t *outSequence,
