@@ -783,6 +783,13 @@ bool FastllmCudaQwen4GatherKV(const fastllm::Data &key,
                              const fastllm::Data &indices,
                              fastllm::Data &compactKey,
                              fastllm::Data &compactValue);
+// Indexed FP16 prefill without expanded KV tensors. Returns false for
+// unsupported layouts, devices, or graph capture so the caller can fall back.
+bool FastllmCudaQwen4SparsePrefill(
+    const fastllm::Data &query, const fastllm::Data &key,
+    const fastllm::Data &value, const fastllm::Data &indices,
+    fastllm::Data &output, int groups, float scale);
+
 bool FastllmCudaQwen4PrepareSparseBatch(
         const fastllm::Data &query, const fastllm::Data &key,
         const fastllm::Data &value, const fastllm::Data &indices,
@@ -1865,6 +1872,17 @@ bool FastllmCudaMoeGGUFCacheCompute(
         const fastllm::Data &input, fastllm::Data &gateOutput,
         fastllm::Data &output, const FastllmCudaMoeGGUFCacheView &view,
         const float *scores, int topk, float *perExpert = nullptr);
+// Gate weights are already ready on the calling stream. Down weights may
+// still be uploading; optional timing events exclude that wait from compute.
+struct FastllmCudaMoeGGUFStageEvents {
+    // Keep this host-facing header independent of CUDA runtime types.
+    void *downReady = nullptr, *gateDone = nullptr, *downStart = nullptr;
+};
+bool FastllmCudaMoeGGUFCacheComputeStaged(
+        const fastllm::Data &input, fastllm::Data &gateOutput,
+        fastllm::Data &output, const FastllmCudaMoeGGUFCacheView &view,
+        const float *scores, int topk, float *perExpert,
+        const FastllmCudaMoeGGUFStageEvents &events);
 // perExpert, when provided, receives unweighted FP32 [rows, topk, hidden]
 // results; missing route slots write zero. The caller owns the final reduction.
 // Use the same fused kernels with immutable GPU weight pointers. Routing stays

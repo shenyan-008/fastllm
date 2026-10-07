@@ -125,6 +125,19 @@ __device__ __forceinline__ float ProjectionDot(const uint8_t *record,
         record + size_t(row)*rowBytes, x, columns, grid);
 }
 
+template<ggml_type Type>
+__device__ __forceinline__ float2 ProjectionDotPair(const uint8_t *record,
+        int gateRow, int upRow, size_t rowBytes, int storageType,
+        const block_q8_1 *x, int columns, const uint64_t *grid) {
+    // Keep the packing branch outside the accumulation loop, as in RowDot.
+    if (storageType >= 0 && storageType != Type)
+        return gguf_cache_q8::RowDotPair<Type, true>(
+            record + size_t(gateRow/4)*4*rowBytes, record + size_t(upRow/4)*4*rowBytes,
+            x, columns, grid, gateRow%4, upRow%4);
+    return gguf_cache_q8::RowDotPair<Type>(record + size_t(gateRow)*rowBytes,
+        record + size_t(upRow)*rowBytes, x, columns, grid, 0, 0);
+}
+
 template<bool IsGate>
 __device__ __forceinline__ const uint8_t *ExpertWeight(
         const FastllmCudaMoeGGUFCacheView &view, int route) {
@@ -180,12 +193,22 @@ __global__ void Q8Projection(const block_q8_1 *input, T *gate, float *partial,
         const auto *sharedX = reinterpret_cast<const block_q8_1 *>(activation);
         const int storageType = NumaType<IsGate>(view);
         const int physicalRow = IsGate && storageType >= 0 ? 2*row : row;
-        value = ProjectionDot<Type, ThreadsPerRow>(record, physicalRow, rowBytes,
-            storageType, sharedX, columns, grid);
+        float up = 0;
+        const int upRow = storageType >= 0 ? 2*row+1 : row+view.inter;
+        if constexpr (IsGate && (Type == GGML_TYPE_IQ2_S || Type == GGML_TYPE_IQ3_XXS)) {
+            const float2 values = ProjectionDotPair<Type>(record, physicalRow, upRow,
+                rowBytes, storageType, sharedX, columns, grid);
+            value = values.x;
+            up = values.y;
+        } else {
+            value = ProjectionDot<Type, ThreadsPerRow>(record, physicalRow, rowBytes,
+                storageType, sharedX, columns, grid);
+            if constexpr (IsGate)
+                up = ProjectionDot<Type, ThreadsPerRow>(record, upRow, rowBytes,
+                    storageType, sharedX, columns, grid);
+        }
         if constexpr (IsGate) {
-            const int upRow = storageType >= 0 ? 2*row+1 : row+view.inter;
-            const float up = float(DequantizeCast<T>::cast(ProjectionDot<Type, ThreadsPerRow>(
-                record, upRow, rowBytes, storageType, sharedX, columns, grid)));
+            up = float(DequantizeCast<T>::cast(up));
             value = float(DequantizeCast<T>::cast(value));
             value = value / (1.0f + expf(-value)) * up;
         }
@@ -325,7 +348,7 @@ __global__ void Down(const T *gateOutput, T *output, View view,
 template<typename T, typename View>
 bool Compute(const fastllm::Data &input, fastllm::Data &gate, fastllm::Data &output,
              const View &view, const float *scores, int topk, float *perExpert = nullptr,
-             bool q8InputPrepared = false) {
+             bool q8InputPrepared = false, const FastllmCudaMoeGGUFStageEvents *events = nullptr) {
     const int rows = input.dims[0], routes = ActiveRoutes(view, rows * topk);
     const int stages = view.workspace && view.workspaceBytes >= Q8WorkspaceBytes(rows, view.hidden, view.inter, topk)
         ? Q8Stages(view.gateType, view.downType, view.hidden, view.inter, rows) : 0;
@@ -364,9 +387,17 @@ bool Compute(const fastllm::Data &input, fastllm::Data &gate, fastllm::Data &out
             default: return false;
         }
     }
-    if (stages & 2) {
+    if (stages & 2)
         QuantizeQ8<<<dim3((view.inter+255)/256, routes), 256, 0, cudaStreamPerThread>>>(
             static_cast<const T *>(gate.cudaData), qGate, view.inter);
+    // Gate/up and activation quantization do not read down weights. Run them
+    // during the remaining DMA, and keep its wait out of scheduler timings.
+    if (events) {
+        if (events->gateDone && cudaEventRecord(static_cast<cudaEvent_t>(events->gateDone), cudaStreamPerThread) != cudaSuccess) return false;
+        if (events->downReady && cudaStreamWaitEvent(cudaStreamPerThread, static_cast<cudaEvent_t>(events->downReady), 0) != cudaSuccess) return false;
+        if (events->downStart && cudaEventRecord(static_cast<cudaEvent_t>(events->downStart), cudaStreamPerThread) != cudaSuccess) return false;
+    }
+    if (stages & 2) {
         switch (downType) {
 #define Q8_DOWN(name) case GGML_TYPE_##name: \
             LaunchQ8Down<GGML_TYPE_##name>(qGate, static_cast<T *>(gate.cudaData), \
@@ -524,6 +555,13 @@ bool FastllmCudaMoeGGUFCacheSupported(int type, int columns) {
 bool FastllmCudaMoeGGUFCacheCompute(const fastllm::Data &input, fastllm::Data &gate,
         fastllm::Data &output, const FastllmCudaMoeGGUFCacheView &view,
         const float *scores, int topk, float *perExpert) {
+    return FastllmCudaMoeGGUFCacheComputeStaged(input, gate, output, view, scores, topk, perExpert, {});
+}
+
+bool FastllmCudaMoeGGUFCacheComputeStaged(const fastllm::Data &input, fastllm::Data &gate,
+        fastllm::Data &output, const FastllmCudaMoeGGUFCacheView &view,
+        const float *scores, int topk, float *perExpert,
+        const FastllmCudaMoeGGUFStageEvents &events) {
     if (input.dims.size() != 2 || input.dims[0] <= 0 || input.dims[1] != view.hidden ||
         topk <= 0 || topk > 32 || input.dims[0] > INT_MAX / topk ||
         !scores || !view.records || !view.routeSlots ||
@@ -536,9 +574,9 @@ bool FastllmCudaMoeGGUFCacheCompute(const fastllm::Data &input, fastllm::Data &g
          !FastllmCudaMoeGGUFCacheNumaSupported(view.numaGateType, view.numaDownType,
              view.hidden, view.inter, input.dims[0]))) return false;
     switch (input.dataType) {
-        case fastllm::FLOAT32: return Compute<float>(input, gate, output, view, scores, topk, perExpert, view.q8InputPrepared);
-        case fastllm::FLOAT16: return Compute<half>(input, gate, output, view, scores, topk, perExpert, view.q8InputPrepared);
-        case fastllm::BFLOAT16: return Compute<__nv_bfloat16>(input, gate, output, view, scores, topk, perExpert, view.q8InputPrepared);
+        case fastllm::FLOAT32: return Compute<float>(input, gate, output, view, scores, topk, perExpert, view.q8InputPrepared, &events);
+        case fastllm::FLOAT16: return Compute<half>(input, gate, output, view, scores, topk, perExpert, view.q8InputPrepared, &events);
+        case fastllm::BFLOAT16: return Compute<__nv_bfloat16>(input, gate, output, view, scores, topk, perExpert, view.q8InputPrepared, &events);
         default: return false;
     }
 }
