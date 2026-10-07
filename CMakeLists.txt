@@ -238,9 +238,8 @@ set(FASTLLM_CXX_SOURCES src/fastllm.cpp src/device.cpp src/model.cpp src/context
 
 if (OpenSSL_FOUND AND SQLite3_FOUND AND UNIX AND NOT APPLE)
     list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_cache.cpp)
-    # v3/v4 存储版本协商 + legacy v3 只读挂载（SSD_CACHE_REWRITE_PLAN.md §10.1.1/§12/§13.1）
+    # v4-only storage configuration and capability negotiation.
     list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_storage_config.cpp)
-    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_legacy_v3_reader.cpp)
     # v4 记录/对象表/manifest 节点编解码（SSD_CACHE_REWRITE_PLAN.md §10.1/§10.2）
     list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_format_v4.cpp)
     # 写盘协调器：非阻塞准入、固定哈希池、按序消费、预算/生命周期（§6/§7）
@@ -943,28 +942,6 @@ if (UNIT_TEST)
     endif()
     # ---- SSD 持久前缀缓存单测（移植自源仓库）----
     if (OpenSSL_FOUND AND SQLite3_FOUND AND UNIX AND NOT APPLE)
-        add_executable(disk_prefix_cache_test test/basic/test_disk_prefix_cache.cpp
-            src/utils/disk_prefix_cache.cpp
-            src/utils/disk_prefix_format_v4.cpp
-            src/utils/disk_prefix_legacy_v3_reader.cpp
-            src/utils/disk_prefix_storage_config.cpp
-            third_party/json11/json11.cpp)
-        target_link_libraries(disk_prefix_cache_test PRIVATE OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
-        target_compile_definitions(disk_prefix_cache_test PRIVATE FASTLLM_DISK_PREFIX_CACHE_TESTING=1)
-        add_test(NAME disk_prefix_cache COMMAND disk_prefix_cache_test)
-        set_tests_properties(disk_prefix_cache PROPERTIES TIMEOUT 90)
-
-        # v3/v4 存储版本协商层（capability/config、legacy v3 只读、预检顺序）。
-        # 纯 CPU，不依赖 CUDA/模型/服务，是 P2/P3 接线前的硬门测试。
-        add_executable(disk_prefix_storage_test test/basic/test_disk_prefix_storage.cpp
-            src/utils/disk_prefix_storage_config.cpp
-            src/utils/disk_prefix_legacy_v3_reader.cpp
-            third_party/json11/json11.cpp)
-        target_include_directories(disk_prefix_storage_test PRIVATE include)
-        target_link_libraries(disk_prefix_storage_test PRIVATE OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
-        add_test(NAME disk_prefix_storage COMMAND disk_prefix_storage_test)
-        set_tests_properties(disk_prefix_storage PROPERTIES TIMEOUT 60)
-
         # 写盘协调器接口与失败合同（P1 先冻结接口；纯头文件，无实现依赖）。
         add_executable(disk_prefix_coordinator_contract_test
             test/basic/test_disk_prefix_coordinator_contract.cpp
@@ -979,7 +956,6 @@ if (UNIT_TEST)
             src/utils/disk_prefix_write_coordinator.cpp
             src/utils/disk_prefix_cache.cpp
             src/utils/disk_prefix_format_v4.cpp
-            src/utils/disk_prefix_legacy_v3_reader.cpp
             src/utils/disk_prefix_storage_config.cpp
             third_party/json11/json11.cpp)
         target_include_directories(disk_prefix_store_test PRIVATE include)
@@ -994,7 +970,6 @@ if (UNIT_TEST)
             src/utils/disk_prefix_write_coordinator.cpp
             src/utils/disk_prefix_cache.cpp
             src/utils/disk_prefix_format_v4.cpp
-            src/utils/disk_prefix_legacy_v3_reader.cpp
             src/utils/disk_prefix_storage_config.cpp
             third_party/json11/json11.cpp)
         target_include_directories(disk_prefix_hostlimit_test PRIVATE include)

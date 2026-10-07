@@ -288,7 +288,6 @@ class Qwen35PersistentCache {
     Qwen3_5Model *model;
     std::string directory, baseFamily, encoderIdentity, configuredIdentity, draftIdentity, policy, startupManifest;
     uint64_t diskLimit = uint64_t(256) << 30;
-    uint64_t containerLimit = DiskPrefixCache::DefaultContainerBytes;
     std::shared_ptr<DiskPrefixCache> store;
     std::shared_ptr<DiskPrefixCache> imageStore;
     std::string identity, family;
@@ -878,11 +877,9 @@ class Qwen35PersistentCache {
                 Check(planned, detail.c_str());
             }
             markEnsure("plan_done");
-            const bool useV4 = storagePlan.v4Writer;
-            // storage_manifest_schema_version 与 storage_format_version 只出现在
-            // v4 manifest 里；v3 manifest 必须保持原样（format_version=3）。
-            const int expectedFormat = useV4 ? 4 : 3;
-            const int expectedManifestSchema = useV4 ? 2 : 1;
+            const bool useV4 = true;
+            const int expectedFormat = 4;
+            const int expectedManifestSchema = 2;
             Json startup;
             bool hasStartup = false;
             if (!startupManifest.empty()) {
@@ -894,12 +891,10 @@ class Qwen35PersistentCache {
                           startup["state_abi"]["target"].string_value() ==
                               "ordinary_kv+linear_state+speculative",
                       "ssd_startup_abi");
-                if (useV4) {
-                    Check(startup["storage_format_version"].int_value() == 4 &&
-                              startup["storage_manifest_schema_version"].int_value() ==
-                                  expectedManifestSchema,
-                          "ssd_startup_storage_manifest");
-                }
+                Check(startup["storage_format_version"].int_value() == 4 &&
+                          startup["storage_manifest_schema_version"].int_value() ==
+                              expectedManifestSchema,
+                      "ssd_startup_storage_manifest");
                 Check(startup["draft_identity"].string_value() == draftIdentity,
                       "ssd_startup_draft_identity");
                 const auto &encoding = startup["encoding"];
@@ -915,10 +910,10 @@ class Qwen35PersistentCache {
             // 因此捕获/恢复路径无需分叉。
             markEnsure("store_target_begin");
             auto targetStore = std::make_shared<DiskPrefixCache>(directory, identity, diskLimit, family,
-                                                                  containerLimit, ioThreads, useV4);
+                                                                  ioThreads);
             markEnsure("store_target_done");
             auto featuresStore = std::make_shared<DiskPrefixCache>(directory,encoderIdentity,diskLimit,
-                                                                     encoderIdentity,containerLimit,1,useV4);
+                                                                     encoderIdentity,1);
             markEnsure("store_features_done");
             store = std::move(targetStore); imageStore = std::move(featuresStore);
             // 用户要求（2026-09-30）：可选启动自检——把"写了但恢复不了"的检查点直接打出来。
@@ -1021,7 +1016,7 @@ class Qwen35PersistentCache {
         }
     }
     std::string Prefix(const ResponseContext *ctx, int length) const {
-        std::string extra("fastllm-prefix-media-v3");
+        std::string extra("fastllm-prefix-media-v4");
         const auto &positions = ctx->prefixCachePositionIds;
         if (!positions.empty()) {
             Check(positions.size() % 3 == 0, "ssd_position_identity");
@@ -1358,14 +1353,9 @@ public:
     }
     static std::shared_ptr<Qwen35PersistentCache> Create(Qwen3_5Model *model) {
         if (Env("FASTLLM_PREFIX_CACHE_DIR").empty()) return {};
-        // 旧环境变量只属于 v3 兼容路径（旧 Python/旧库仍靠它握手）。v4 走
-        // storage-config ABI，不能再把 FASTLLM_PREFIX_CACHE_MANIFEST_VERSION
-        // 当成 storage version；未配置 storage config 时按旧 v3 路径校验。
-        const bool v4Requested = PersistentPrefixStorageConfigSet() &&
-            GetPersistentPrefixStorageConfig().writerFormat == kStorageFormatV4;
-        if (!v4Requested) {
-            Check(Env("FASTLLM_PREFIX_CACHE_MANIFEST_VERSION") == "3", "ssd_identity_not_configured");
-        }
+        Check(PersistentPrefixStorageConfigSet() &&
+                  GetPersistentPrefixStorageConfig().writerFormat == kStorageFormatV4,
+              "ssd_v4_config_missing");
         return std::shared_ptr<Qwen35PersistentCache>(new Qwen35PersistentCache(model));
     }
     explicit Qwen35PersistentCache(Qwen3_5Model *model) : model(model),
@@ -1378,8 +1368,6 @@ public:
         Check(DiskPrefixCache::IsDigest(baseFamily), "ssd_invalid_family");
         auto quota = Env("FASTLLM_PREFIX_CACHE_DISK_BYTES");
         if (!quota.empty()) diskLimit = std::stoull(quota);
-        auto fileBytes = Env("FASTLLM_PREFIX_CACHE_FILE_BYTES");
-        if (!fileBytes.empty()) containerLimit = std::stoull(fileBytes);
         // Legacy policy names control background restoration only.  Requests
         // always use local GPU/RAM state or compute while SSD prefetch runs.
         if (policy.empty()) policy = "auto";
@@ -2477,7 +2465,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
                    (journal.syncNs - lane.lastJournalStats.syncNs) / 1e6);
             lane.lastJournalStats = journal;
         }
-        // §14：v4 存储层计数（累计值，不是增量）。v3 模式下 store 返回空对象，不打印。
+        // §14：v4 存储层计数（累计值，不是增量）。
         {
             // §⑥ 热路径：drain=false —— 本行每检查点都打，若在此排空备菜流水线，就会把
             // "请求线程只交出状态就返回、后台备菜与写盘重叠"的收益全部抵消。

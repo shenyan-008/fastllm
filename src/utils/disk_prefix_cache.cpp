@@ -669,10 +669,15 @@ struct DiskPrefixCache::Impl {
         :root(directory),base(root/"v3"),containers(base/"containers"),dbPath(base/"catalog.sqlite3"),
          identity(identity_),family(family_.empty()?identity_:family_),limit(limit_),fileLimit(fileLimit_),
          ioThreads(threads),v4Mode(v4Mode_) {
+        Check(v4Mode, "persistent_cache_v4_required");
         Check(DiskPrefixCache::IsDigest(identity) && DiskPrefixCache::IsDigest(family) &&
-              limit>0 && limit<=uint64_t(INT64_MAX) && fileLimit>=ContainerHeaderBytes+3*Alignment &&
-              fileLimit<=uint64_t(INT64_MAX) && fileLimit%Alignment==0 && threads>0 && threads<=64,
+              limit>0 && limit<=uint64_t(INT64_MAX) && threads>0 && threads<=64,
               "invalid_cache_config");
+        if (!v4Mode) {
+            Check(fileLimit>=ContainerHeaderBytes+3*Alignment &&
+                  fileLimit<=uint64_t(INT64_MAX) && fileLimit%Alignment==0,
+                  "invalid_cache_config");
+        }
         if (v4Mode) {
             // v4 mode must never create the legacy layout: no PrivateDirectory,
             // no v3 FORMAT, no Recover and no v3 maintenance thread.
@@ -1554,7 +1559,7 @@ bool DiskPrefixCache::IsDigest(const std::string &value) {
 }
 std::string DiskPrefixCache::PrefixKey(const std::vector<int> &tokens,int length,const std::string &media) {
     Check(length>0 && size_t(length)<=tokens.size(),"invalid_prefix_length");
-    std::string bytes="fastllm-prefix-v3";
+    std::string bytes="fastllm-prefix-v4";
     for (int i=0;i<8;++i) bytes.push_back(char(uint64_t(media.size())>>(i*8)));
     bytes+=media;
     for (int index=0;index<length;++index) {
@@ -1564,8 +1569,8 @@ std::string DiskPrefixCache::PrefixKey(const std::vector<int> &tokens,int length
     return Digest(bytes);
 }
 DiskPrefixCache::DiskPrefixCache(const std::string &directory,const std::string &identity,uint64_t limitBytes,
-        const std::string &familyIdentity,uint64_t containerBytes,int ioThreads,bool storageV4)
-    :impl(std::make_shared<Impl>(directory,identity,limitBytes,familyIdentity,containerBytes,ioThreads,storageV4)) {}
+        const std::string &familyIdentity,int ioThreads)
+    :impl(std::make_shared<Impl>(directory,identity,limitBytes,familyIdentity,0,ioThreads,true)) {}
 DiskPrefixCache::~DiskPrefixCache()=default;
 DiskPrefixCache::WriteSession::WriteSession(std::unique_ptr<State> value):state(std::move(value)) {}
 DiskPrefixCache::WriteSession::WriteSession(WriteSession &&) noexcept=default;
@@ -2296,8 +2301,6 @@ void DiskPrefixCache::RebuildIndex() {
       Impl::SetMeta(db,"configured_file_limit",std::to_string(impl->fileLimit)); }
 }
 fs::path DiskPrefixCache::Directory() const { return impl->v4Mode?fs::path(impl->v4->Root()):impl->base; }
-uint64_t DiskPrefixCache::ContainerLimitBytes() const { return impl->fileLimit; }
-uint64_t DiskPrefixCache::ContainerCount() const { return impl->ContainerIds().size(); }
 void DiskPrefixCache::PutMetadata(const std::string &key,const Json &value) {
     Check(!key.empty() && key.size()<=1024 && value.is_object(),"invalid_cache_metadata");
     if (impl->v4Mode) {
@@ -5893,48 +5896,6 @@ bool DiskPrefixV4Store::CommitDescriptor(const std::string &key, const std::stri
     impl->actorWaitNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - waitStart).count());
     return done;
-}
-
-bool DiskPrefixV4Store::ImportLegacy(const LegacyV3Reader &reader, const std::string &key,
-                                     const std::string &identity, std::string &error) {
-    error.clear();
-    if (!prefix_v4::IsDigest(key) || !prefix_v4::IsDigest(identity)) {
-        error = "v4_import_argument";
-        return false;
-    }
-    std::string descriptor;
-    std::map<std::string, std::string> legacyObjects;
-    if (!reader.ReadCheckpoint(key, descriptor, legacyObjects, error)) return false;
-    std::vector<Object> imported;
-    imported.reserve(legacyObjects.size() + 1);
-    for (const auto &entry : legacyObjects) {
-        Object object;
-        object.hash = entry.first;
-        object.kind = prefix_v4::kObjectData;
-        object.bytes = entry.second;
-        imported.push_back(std::move(object));
-    }
-    const std::string stateHash = DiskPrefixCache::Digest(descriptor);
-    Object state;
-    state.hash = stateHash;
-    state.kind = prefix_v4::kObjectStateNode;
-    state.bytes = descriptor;
-    imported.push_back(std::move(state));
-    // 描述沿用旧 catalog 里的元数据，仅把 state 指向新目录里的 state 对象。
-    std::string kind = "prefix", family = identity, dtype, provenance, prefix;
-    int length = 0;
-    for (const auto &row : reader.ListCheckpoints(INT_MAX)) {
-        if (row.key != key) continue;
-        kind = row.kind; family = row.family; dtype = row.dtype;
-        provenance = row.provenance; prefix = row.prefix; length = row.length;
-        break;
-    }
-    const std::string metadata =
-        Json(Json::object{{"family",family},{"kind",kind},{"length",double(length)},
-                          {"dtype",dtype},{"provenance",provenance},{"prefix",prefix},
-                          {"created",double(0)},{"state",stateHash}}).dump();
-    uint64_t sequence = 0;
-    return CommitCheckpoint(key, identity, imported, metadata, &sequence, error);
 }
 
 void DiskPrefixV4Store::AddMetadataTiming(uint64_t refWalkNs, uint64_t encodeNs, uint64_t hashNs,

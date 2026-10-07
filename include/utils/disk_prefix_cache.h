@@ -3,7 +3,6 @@
 
 #ifdef FASTLLM_DISK_PREFIX_CACHE
 #include "json11.hpp"
-#include "utils/disk_prefix_legacy_v3_reader.h"
 #include "utils/disk_prefix_write_coordinator.h"
 #include <climits>
 #include <cstddef>
@@ -16,20 +15,17 @@
 #include <vector>
 
 namespace fastllm {
-// Immutable checksummed prefix records and complete atomic checkpoints. v3 keeps
-// payloads in append-only, offset-addressed container files; SQLite is only the
-// compact catalog and can be rebuilt/removed without creating one inode per
-// tensor.
+// Immutable checksummed prefix records and complete atomic checkpoints backed by
+// the v4 manifest-tree store.
 class DiskPrefixCache {
     struct Impl;
 public:
     using Json = json11::Json;
-    static constexpr int Version = 3;
+    static constexpr int Version = 4;
     static constexpr size_t ChunkBytes = 8 << 20;
-    static constexpr size_t DefaultContainerBytes = size_t(2) << 30;
     static constexpr size_t MaxMetadataBytes = 64 << 20;
-    // Independent of FILE_BYTES and checkpoint size. All packing/read workers
-    // share this bound rather than allocating a whole container.
+    // All packing/read workers share this bound rather than allocating a whole
+    // checkpoint payload at once.
     static constexpr size_t BatchBytes = 32 << 20;
     struct Checkpoint {
         std::string key, identity, familyIdentity, kind, kvDtype, provenance;
@@ -104,19 +100,15 @@ public:
         // unpublished state and rolls back if a subsequent chunk fails.
         void ReadBytes(const Json &chunks, size_t expected,
             const std::function<void(size_t, const char *, size_t)> &write);
-        // Sorts all extents by container/offset, coalesces bounded ranges, and
-        // verifies on bounded I/O workers. Callbacks run on the calling thread.
+        // Verifies bounded object reads on I/O workers. Callbacks run on the
+        // calling thread.
         void ReadMany(const std::vector<Request> &requests);
         uint64_t ReadBytesCount() const;
     };
     DiskPrefixCache(const std::string &directory, const std::string &identity,
                     uint64_t limitBytes = uint64_t(256) << 30,
                     const std::string &familyIdentity = "",
-                    uint64_t containerBytes = DefaultContainerBytes,
-                    int ioThreads = 4,
-                    // v4 mode backs this exact public interface with the v4
-                    // manifest-tree store instead of the legacy v3 containers.
-                    bool storageV4 = false);
+                    int ioThreads = 4);
     ~DiskPrefixCache();
     DiskPrefixCache(const DiskPrefixCache &) = delete;
     DiskPrefixCache &operator=(const DiskPrefixCache &) = delete;
@@ -149,8 +141,6 @@ public:
     // 启动自检转发（v4 模式生效）：报告"写了但恢复不了"的检查点。
     void SelfCheckStorage();
     std::filesystem::path Directory() const;
-    uint64_t ContainerLimitBytes() const;
-    uint64_t ContainerCount() const;
     void PutMetadata(const std::string &key, const Json &value);
     Json GetMetadata(const std::string &key) const;
     Json CapacityStatus() const;
@@ -169,11 +159,11 @@ public:
     // 从不清零全局计数；调用方自行与上一次快照做差，避免并行任务互相清零。
     static Json StoreProfileSnapshot();
     // §14：v4 存储层结构化诊断（对象打包/索引事务/目录同步耗时、重建分类计数、
-    // 运行时 sqlite 同步档位）。v3 模式返回空对象；纯只读诊断，不影响写入。
+    // 运行时 sqlite 同步档位）。纯只读诊断，不影响写入。
     // drain=true（默认）先做读侧收尾，保证计数与 live_* 覆盖已受理的提交；
     // 热路径（模型每检查点的 export-profile）传 false，避免把刚建立的后台重叠抵消。
     Json StorageProfile(bool drain = true) const;
-    // P3 修复 B（2026-10-01）：v4 存储“已受理未持久化”的在途字节（v3 模式返回 0）。
+    // v4 存储“已受理未持久化”的在途字节。
     uint64_t InFlightBytes() const;
     // §保最新（2026-10-01，2026-10-05 修正语义）：**只归还主机额度（会计），不丢弃作业**。
     // 选中最老的一个"已受理未持久化、且额度尚未归还"的作业，归还其 heldBytes 让最新检查点
@@ -190,8 +180,7 @@ private:
 
 // v4 manifest-tree store (SSD_CACHE_REWRITE_PLAN.md §10/§11).
 //
-// Independent of the legacy v3 container implementation: objects and control
-// records are appended to one v4 control log and the SQLite catalog is only a
+// Objects and control records are appended to one v4 control log and the SQLite catalog is only a
 // projection that can be rebuilt from that log. Nothing becomes visible until
 // the COMMIT record is durable, and an unfinished tail is never published.
 class DiskPrefixV4Store {
@@ -236,7 +225,7 @@ public:
     // “不过滤 identity”，等价于历史行为。
     bool Load(const std::string &key, std::string &identity,
               std::vector<std::string> &objectBytes, std::string &error);
-    // S2-4（对标业界：v3 的查询本来就走 SQL 过滤，v4 一度退化成“全表遍历 + 逐条
+    // S2-4：v4 查询走 SQL 过滤，不退化成“全表遍历 + 逐条
     // Json::parse”）：带期望 identity 的加载重载。旧签名只按 key 取“最新 sequence”的
     // root，同一 key 属于不同 identity 时会解析到别人的 root；新代码必须把 identity
     // 传下来（ReadSession::Load 的 id）。
@@ -279,7 +268,7 @@ public:
     // 差额见 Profile() 的 resident_quota_released_bytes；准入语义不变（取消本就是为了让最新
     // 检查点能进，不因此收紧）。
     bool CancelOldestPending(uint64_t *freedBytes, std::string &error);
-    // §14：提交段分项计时入口（供 v3 外壳在同一次提交里累加）。
+    // §14：提交段分项计时入口。
     void AddMetadataTiming(uint64_t refWalkNs, uint64_t encodeNs, uint64_t hashNs, size_t bytes);
     void AddPrecheckTiming(uint64_t scanNs);
     void AddActorWaitTiming(uint64_t waitNs);
@@ -301,7 +290,7 @@ public:
         int length = 0;
         uint64_t createdNs = 0;
     };
-    // S2-4：v4 查询改走 SQL（JOIN roots 限定 live），与 v3 的 SQL 过滤口径一致。
+    // S2-4：v4 查询改走 SQL（JOIN roots 限定 live）。
     std::vector<int> CheckpointLengths(const std::string &familyIdentity, int maxLength,
                                        const std::string &kind) const;
     std::vector<CheckpointRow> ListCheckpoints(const std::string &exactIdentity,
@@ -353,7 +342,7 @@ public:
     // 引用遍历(CollectRefs)、摘要(Digest)、描述符构造、预检扫描、对象装配与
     // root 清单登记（含只引用对象）全部在后台备菜线程上按受理顺序完成，再投递给
     // 唯一的写盘 actor。磁盘格式、记录布局、清单语义一律不变。
-    // defaultFamily：状态 Json 缺 family_identity 时使用的家族名（v3 外壳传入）。
+    // defaultFamily：状态 Json 缺 family_identity 时使用的家族名。
     // 语义：true 只代表"已受理"，持久化结果在 ReapCheckpoint / 读侧收尾 / 关服收尾上报。
     bool SubmitStaged(const std::string &key, const std::string &identity,
                       const std::string &defaultFamily, DiskPrefixCache::Json state,
@@ -425,11 +414,6 @@ private:
 public:
     // Durable key/value metadata (startup identity, cost profile, ...).
     bool PutMetadata(const std::string &key, const std::string &value, std::string &error);
-    // §12：把旧 v3 检查点迁移进本 v4 存储——通过 LegacyV3Reader 逐对象校验后，
-    // 在**本 v4 目录**重新提交。旧目录全程只读；迁移中断只会留下 v4 未引用对象，
-    // 不会改变旧目录的命中结果。
-    bool ImportLegacy(const LegacyV3Reader &reader, const std::string &key,
-                      const std::string &identity, std::string &error);
     bool GetMetadata(const std::string &key, std::string &value, std::string &error);
 };
 } // namespace fastllm
