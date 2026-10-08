@@ -10,8 +10,8 @@ from pathlib import Path
 
 
 EVENT_RE = re.compile(
-    r"(?:CACHE-HIT|CACHE-MISS|request-restore|request-read-complete|"
-    r"request-restore-progress|write workers|commit-submitted|write_failed|"
+    r"(?:CACHE-HIT|CACHE-MISS|request-restore-(?:begin|progress)|request-read-complete|"
+    r"restore-ready|write workers|commit-submitted|write_failed|"
     r"drain timeout|degraded=|spill|startup prefetch|lookup:|restore-ready|"
     r"v4-store-cum)"
 )
@@ -109,13 +109,14 @@ def main():
     ap.add_argument("--gpus", default="0,1,2,3,4")
     ap.add_argument("--interval", type=float, default=1.0)
     ap.add_argument("--max-seconds", type=float, default=21600.0)
+    ap.add_argument("--suffix", default="", help="输出文件后缀，便于替换监控实例")
     args = ap.parse_args()
     run = Path(args.run_dir)
-    samples = run / "resource-monitor.jsonl"
-    events = run / "event-monitor.jsonl"
-    summary_path = run / "resource-monitor-summary.json"
+    samples = run / ("resource-monitor%s.jsonl" % args.suffix)
+    events = run / ("event-monitor%s.jsonl" % args.suffix)
+    summary_path = run / ("resource-monitor-summary%s.json" % args.suffix)
     log_offsets = {}
-    previous_proc = None
+    previous_proc_ticks = None
     previous_total = None
     previous_disk = None
     start = time.monotonic()
@@ -125,12 +126,12 @@ def main():
         now = time.time()
         proc = proc_sample(pid)
         total = total_ticks()
-        if previous_proc and previous_total and proc.get("proc_ticks") is not None:
-            proc_delta = proc["proc_ticks"] - previous_proc
+        if previous_proc_ticks is not None and previous_total and proc.get("proc_ticks") is not None:
+            proc_delta = proc["proc_ticks"] - previous_proc_ticks
             total_delta = total - previous_total
             if total_delta > 0:
                 proc["cpu_percent_all_cores"] = round(100.0 * proc_delta / total_delta * os.cpu_count(), 2)
-        previous_proc, previous_total = proc, total
+        previous_proc_ticks, previous_total = proc.get("proc_ticks"), total
         disk = disk_sample(args.device)
         if previous_disk and disk.get("sectors_read") is not None:
             dt = max(args.interval, 0.001)

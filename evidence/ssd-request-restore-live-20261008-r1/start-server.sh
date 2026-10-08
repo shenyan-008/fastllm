@@ -47,4 +47,4 @@ exec /home/sy/miniconda3/envs/fastllm5/bin/python -B -m ftllm.cli server \
   --low_gpu_mem \
   --host 0.0.0.0 \
   --port 8080 \
-  --startup-progress ndjson
+  --startup-progress ndjson >"$RUN_DIR/server.log" 2>&1
