@@ -1,0 +1,21 @@
+阶段启动 short-timeout PID=61457 监控=61458
+  运行中 short-timeout 已完成请求=0 用时=0s
+阶段就绪 short-timeout KV=818688
+阶段结束 short-timeout code=0 requests=3
+阶段启动 long-seed PID=63932 监控=63933
+  运行中 long-seed 已完成请求=0 用时=0s
+阶段就绪 long-seed KV=818688
+  运行中 long-seed 已完成请求=0 用时=120s
+  运行中 long-seed 已完成请求=0 用时=240s
+  运行中 long-seed 已完成请求=0 用时=360s
+  运行中 long-seed 已完成请求=0 用时=480s
+  运行中 long-seed 已完成请求=0 用时=600s
+  运行中 long-seed 已完成请求=0 用时=720s
+阶段结束 long-seed code=0 requests=2
+阶段启动 long-restore PID=76468 监控=76469
+  运行中 long-restore 已完成请求=0 用时=0s
+阶段就绪 long-restore KV=818688
+  运行中 long-restore 已完成请求=0 用时=120s
+  运行中 long-restore 已完成请求=0 用时=240s
+阶段结束 long-restore code=0 requests=2
+全部指定阶段已结束；待逐项判定，不提前宣布通过

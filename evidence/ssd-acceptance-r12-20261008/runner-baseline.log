@@ -1,0 +1,11 @@
+阶段启动 long-seed PID=89155 监控=89156
+  运行中 long-seed 已完成请求=0 用时=0s
+阶段就绪 long-seed KV=818688
+  运行中 long-seed 已完成请求=0 用时=120s
+  运行中 long-seed 已完成请求=0 用时=240s
+阶段结束 long-seed code=0 requests=2
+阶段启动 short-seed PID=99706 监控=99707
+  运行中 short-seed 已完成请求=0 用时=0s
+阶段就绪 short-seed KV=818688
+阶段结束 short-seed code=0 requests=7
+全部指定阶段已结束；待逐项判定，不提前宣布通过

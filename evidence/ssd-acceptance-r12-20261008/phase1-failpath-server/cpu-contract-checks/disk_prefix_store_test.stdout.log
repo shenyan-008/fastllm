@@ -1,0 +1,22 @@
+[Prefix SSD] v4-durable: key=tail-good seq=4 objects_bytes=1024 accept_to_durable_ms=3.34 wall=2026-10-08T19:24:26.007
+[Prefix SSD] v4-durable: key=tail-new seq=7 objects_bytes=1024 accept_to_durable_ms=1.21 wall=2026-10-08T19:24:26.017
+[Prefix SSD] v4-durable: key=tail-new-again seq=10 objects_bytes=1024 accept_to_durable_ms=1.46 wall=2026-10-08T19:24:26.027
+[Prefix SSD] v4-durable: key=cbf27a6d7083d58518871839665f0bdf4d3ff291cba6694b10792e45aa692cd8 seq=4 objects_bytes=2048 accept_to_durable_ms=1.41 wall=2026-10-08T19:24:26.040
+[Prefix SSD] v4-durable: key=f89ef3c0a42f4de486607098b0078533fb05b2331aafd83fa0844bd915441c12 seq=8 objects_bytes=3072 accept_to_durable_ms=1.86 wall=2026-10-08T19:24:26.046
+[Prefix SSD] v4-durable: key=cbf27a6d7083d58518871839665f0bdf4d3ff291cba6694b10792e45aa692cd8 seq=4 objects_bytes=2048 accept_to_durable_ms=1.47 wall=2026-10-08T19:24:26.061
+[Prefix SSD] v4-durable: key=f89ef3c0a42f4de486607098b0078533fb05b2331aafd83fa0844bd915441c12 seq=9 objects_bytes=3072 accept_to_durable_ms=2.81 wall=2026-10-08T19:24:26.075
+[Prefix SSD] v4-durable: key=cbf27a6d7083d58518871839665f0bdf4d3ff291cba6694b10792e45aa692cd8 seq=4 objects_bytes=2048 accept_to_durable_ms=1.39 wall=2026-10-08T19:24:26.088
+[Prefix SSD] v4-durable: key=f89ef3c0a42f4de486607098b0078533fb05b2331aafd83fa0844bd915441c12 seq=9 objects_bytes=3072 accept_to_durable_ms=1.55 wall=2026-10-08T19:24:26.105
+[Prefix SSD] v4-durable: key=cbf27a6d7083d58518871839665f0bdf4d3ff291cba6694b10792e45aa692cd8 seq=4 objects_bytes=2048 accept_to_durable_ms=1.38 wall=2026-10-08T19:24:26.120
+[Prefix SSD] v4-durable: key=f89ef3c0a42f4de486607098b0078533fb05b2331aafd83fa0844bd915441c12 seq=10 objects_bytes=3072 accept_to_durable_ms=2.98 wall=2026-10-08T19:24:26.135
+[Prefix SSD] v4-durable: key=cbf27a6d7083d58518871839665f0bdf4d3ff291cba6694b10792e45aa692cd8 seq=4 objects_bytes=2048 accept_to_durable_ms=3.29 wall=2026-10-08T19:24:26.151
+[Prefix SSD] v4-durable: key=f89ef3c0a42f4de486607098b0078533fb05b2331aafd83fa0844bd915441c12 seq=11 objects_bytes=3072 accept_to_durable_ms=3.50 wall=2026-10-08T19:24:26.167
+[Prefix SSD] v4-durable: key=cbf27a6d7083d58518871839665f0bdf4d3ff291cba6694b10792e45aa692cd8 seq=4 objects_bytes=2048 accept_to_durable_ms=1.45 wall=2026-10-08T19:24:26.180
+[Prefix SSD] v4-durable: key=f89ef3c0a42f4de486607098b0078533fb05b2331aafd83fa0844bd915441c12 seq=12 objects_bytes=3072 accept_to_durable_ms=1.43 wall=2026-10-08T19:24:26.193
+[Prefix SSD] v4-durable: key=cbf27a6d7083d58518871839665f0bdf4d3ff291cba6694b10792e45aa692cd8 seq=4 objects_bytes=2048 accept_to_durable_ms=1.34 wall=2026-10-08T19:24:26.206
+[Prefix SSD] v4-durable: key=f89ef3c0a42f4de486607098b0078533fb05b2331aafd83fa0844bd915441c12 seq=12 objects_bytes=3072 accept_to_durable_ms=1.47 wall=2026-10-08T19:24:26.223
+[Prefix SSD] v4-durable: key=cbf27a6d7083d58518871839665f0bdf4d3ff291cba6694b10792e45aa692cd8 seq=4 objects_bytes=2048 accept_to_durable_ms=2.96 wall=2026-10-08T19:24:26.239
+[Prefix SSD] v4-durable: key=f89ef3c0a42f4de486607098b0078533fb05b2331aafd83fa0844bd915441c12 seq=12 objects_bytes=3072 accept_to_durable_ms=3.46 wall=2026-10-08T19:24:26.250
+[Prefix SSD] v4-durable: key=cbf27a6d7083d58518871839665f0bdf4d3ff291cba6694b10792e45aa692cd8 seq=4 objects_bytes=2048 accept_to_durable_ms=1.71 wall=2026-10-08T19:24:26.266
+[Prefix SSD] v4-durable: key=f89ef3c0a42f4de486607098b0078533fb05b2331aafd83fa0844bd915441c12 seq=12 objects_bytes=3072 accept_to_durable_ms=1.65 wall=2026-10-08T19:24:26.275
+PASS closeout

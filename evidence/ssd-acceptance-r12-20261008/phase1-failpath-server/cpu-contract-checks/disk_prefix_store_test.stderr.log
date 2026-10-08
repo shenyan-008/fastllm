@@ -1,0 +1,19 @@
+[Prefix SSD] v4 open: projection was behind the control log; rebuilt.
+[Prefix SSD] control log torn tail truncated: 16584 -> 16384 bytes (append unblocked).
+[Prefix SSD] v4 open: projection was behind the control log; rebuilt.
+[failpoint] v4_data_write_before     durable=0 visible_on_open=0 visible_after_rebuild=0 error=v4_root_missing
+[Prefix SSD] v4 open: projection was behind the control log; rebuilt.
+[failpoint] v4_data_synced           durable=0 visible_on_open=0 visible_after_rebuild=0 error=v4_root_missing
+[Prefix SSD] v4 open: projection was behind the control log; rebuilt.
+[failpoint] v4_prepare_before        durable=0 visible_on_open=0 visible_after_rebuild=0 error=v4_root_missing
+[Prefix SSD] v4 open: projection was behind the control log; rebuilt.
+[failpoint] v4_prepare_after         durable=0 visible_on_open=0 visible_after_rebuild=0 error=v4_root_missing
+[Prefix SSD] v4 open: projection was behind the control log; rebuilt.
+[failpoint] v4_commit_before         durable=0 visible_on_open=0 visible_after_rebuild=0 error=v4_root_missing
+[Prefix SSD] v4 open: projection was behind the control log; rebuilt.
+[failpoint] v4_commit_after          durable=1 visible_on_open=1 visible_after_rebuild=1 error=
+[Prefix SSD] v4 open: projection was behind the control log; rebuilt.
+[failpoint] v4_sqlite_commit_before  durable=1 visible_on_open=1 visible_after_rebuild=1 error=
+[failpoint] v4_sqlite_commit_after   durable=1 visible_on_open=1 visible_after_rebuild=1 error=
+[failpoint] v4_ack_before            durable=1 visible_on_open=1 visible_after_rebuild=1 error=
+0.32 s
