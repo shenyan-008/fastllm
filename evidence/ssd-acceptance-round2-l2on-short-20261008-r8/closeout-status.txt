@@ -1,0 +1,5 @@
+status=STOPPED
+recorded_at=2026-10-08T12:53:28+08:00
+service_pid=21784
+monitor_pid=23878
+short_probe=PASSED_L2_hit_6912_tokens

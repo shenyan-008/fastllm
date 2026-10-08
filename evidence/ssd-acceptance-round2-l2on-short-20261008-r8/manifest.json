@@ -1,0 +1,1 @@
+{"round":2,"attempt":"r8","short_probe":true,"tokens":8192,"max_context_length":8192,"l2":"on","l2_gb":4,"reason":"修正r7启动时上下文容量校验；只改短测参数，源码/库不变","previous_attempt":"/mnt/nvme/LLM/0925/fastllm/evidence/ssd-acceptance-round2-l2on-short-20261008-r7"}

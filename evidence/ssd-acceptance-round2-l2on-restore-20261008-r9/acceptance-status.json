@@ -1,0 +1,23 @@
+{
+  "round": 2,
+  "state": "PARTIAL_PASS_CORE_L2",
+  "recorded_at": "2026-10-08T13:03:14+08:00",
+  "service_stopped": true,
+  "core_verified": {
+    "L1_GPU_hit": "short r8 hot-A 5248 tokens and r9 hot-A 5248 tokens",
+    "L2_HOST_spill": "r6/r8 spill_success_pages>0",
+    "L2_HOST_request_hit": "r6 restored-A cached_tokens=5248; host_components=7; gpu_adopted=1; ssd_copies=0; restore_ms=51.9; r8 pressure revisit cached_tokens=6912; restore_ms=64.6",
+    "SSD_miss": "r6 cold-B wait_ms=0 cached_tokens=0",
+    "outputs": "control outputs all OK and short-batch hashes equal"
+  },
+  "not_verified": {
+    "L2_on_SSD_direct_GPU": "r9 restart startup prefetch warmed both available 5248-token prefixes; no tier=L3 ssd_copies>0 request was executed",
+    "full_performance_A_B": "not measured against baseline",
+    "timeout_failure_cleanup": "not executed",
+    "native_token_ids": "API sample did not return token IDs",
+    "CPU_function_root_cause": "not a round2 cache verdict"
+  },
+  "short_probe_failure_r7": "tokens=8192 with max_context_length=262144 rejected at warmup; recorded separately; r8 corrected both to 8192 and passed L2 pressure hit",
+  "system_shutdown_r5": "host system poweroff at 10:55 before requests; recorded separately",
+  "next": "第3轮空闲CPU/资源与横向性能、故障项；SSD-direct requires a dedicated subcase if still required"
+}

@@ -1,0 +1,6 @@
+phase=restart
+status=READY
+started_at=2026-10-08T12:57:45+08:00
+ready_at=2026-10-08T12:59:15+08:00
+service_pid=36700
+monitor_pid=39156

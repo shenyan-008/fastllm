@@ -1,0 +1,12 @@
+{
+  "case": "initial",
+  "recorded_at": "2026-10-08T12:24:34+08:00",
+  "service_pid": 4435,
+  "request_count": 3,
+  "outputs_text_equal": true,
+  "native_generated_token_ids_available": false,
+  "durable_checkpoints": 6,
+  "enqueued_checkpoints": 6,
+  "durable_count_settled": true,
+  "test_scope": "控制样本；不能替代原配置性能基线与800K容量压力验收"
+}

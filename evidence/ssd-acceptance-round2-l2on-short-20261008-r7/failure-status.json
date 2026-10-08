@@ -1,0 +1,10 @@
+{
+  "attempt": "r7",
+  "state": "FAILED_BEFORE_REQUESTS",
+  "recorded_at": "2026-10-08T12:40:40+08:00",
+  "reason": "--tokens 8192 与 --max_context_length 262144 冲突，warmup 报 Context capacity insufficient",
+  "service_pid": 14403,
+  "requests_sent": 0,
+  "evidence_log": "/mnt/nvme/LLM/0925/fastllm/evidence/ssd-acceptance-round2-l2on-short-20261008-r7/server.log",
+  "next": "r8 将把 max_context_length 一并压到 8192，仅为短测启动约束；产品源码不变"
+}

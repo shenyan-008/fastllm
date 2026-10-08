@@ -1,0 +1,9 @@
+phase=restart-for-L2
+state=PASSED
+service_pid=8374
+monitor_pid=10819
+startup_prefetch=warmed=2
+L2_HIT=cached_tokens_5248 host_components_7 ssd_copies_0 gpu_adopted_1 restore_ms_51.9
+following_L1_HIT=cached_tokens_5248
+outputs_equal=true
+next=short_probe_8192_tokens

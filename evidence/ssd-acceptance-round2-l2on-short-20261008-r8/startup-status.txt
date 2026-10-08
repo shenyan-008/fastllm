@@ -1,0 +1,9 @@
+status=READY
+started_at=2026-10-08T12:41:07+08:00
+ready_at=2026-10-08T12:42:33+08:00
+service_pid=21784
+monitor_pid=23878
+tokens=8192
+max_context_length=8192
+l2=on
+l2_gb=4

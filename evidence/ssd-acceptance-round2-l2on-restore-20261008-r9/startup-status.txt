@@ -1,0 +1,10 @@
+status=READY
+started_at=2026-10-08T12:54:09+08:00
+ready_at=2026-10-08T12:55:39+08:00
+service_pid=32852
+monitor_pid=34987
+tokens=-1
+max_context_length=262144
+l2=on
+l2_gb=4
+kv_capacity=auto
