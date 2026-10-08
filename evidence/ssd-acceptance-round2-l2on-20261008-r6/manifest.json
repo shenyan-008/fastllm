@@ -1,0 +1,18 @@
+{
+  "round": 2,
+  "attempt": "r6",
+  "prepared_at": "2026-10-08T12:22:08+08:00",
+  "reason": "前一次 r5 在请求验收前被整机 10:55 关机终止，此次恢复原 L2-on 配置",
+  "source_head": "8eb069eb03e7f98f4308516763bc4652f67e5fe4",
+  "source_branch": "fix/ssd-request-restore-20261007",
+  "original_head": "8eb069eb03e7f98f4308516763bc4652f67e5fe4",
+  "native_library": "build-master-7541-sm75-unit-20261007/tools/ftllm/libfastllm_tools.so",
+  "cache_dir": "/mnt/nvme/LLM/0925/fastllm/evidence/ssd-acceptance-round2-l2on-20261008-r6/cache",
+  "L2": "on",
+  "L2_GiB": 4,
+  "GPU_tokens_parameter": -1,
+  "restore_timeout_ms": 100000,
+  "short_probe_GPU_tokens": "pending_user_decision_8192",
+  "product_edits": false,
+  "build_performed": false
+}
