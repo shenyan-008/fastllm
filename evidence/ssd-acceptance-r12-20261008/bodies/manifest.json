@@ -1,0 +1,44 @@
+{
+  "short_target_tokens": 5332,
+  "control_target_tokens": 1600,
+  "long_target_tokens": 250000,
+  "note": "approx_tokens 为生成估算；精确 token 数以运行时 requested_tokens 日志为准",
+  "bodies": {
+    "short-A": {
+      "chars": 6651,
+      "approx_tokens": 5332
+    },
+    "short-B": {
+      "chars": 6651,
+      "approx_tokens": 5332
+    },
+    "short-C": {
+      "chars": 6651,
+      "approx_tokens": 5332
+    },
+    "short-D": {
+      "chars": 6651,
+      "approx_tokens": 5332
+    },
+    "short-E": {
+      "chars": 6651,
+      "approx_tokens": 5332
+    },
+    "short-F": {
+      "chars": 6651,
+      "approx_tokens": 5332
+    },
+    "short-G": {
+      "chars": 6651,
+      "approx_tokens": 5332
+    },
+    "control-C1": {
+      "chars": 1946,
+      "approx_tokens": 1600
+    },
+    "long-L1": {
+      "chars": 325330,
+      "approx_tokens": 250000
+    }
+  }
+}
