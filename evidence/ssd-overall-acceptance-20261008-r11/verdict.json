@@ -1,0 +1,535 @@
+{
+  "schema": "fastllm-ssd-overall-acceptance-verdict/v1",
+  "generated_by": "make_overall_reports.py（离线收口，未启动服务、未重跑、未改产品代码）",
+  "evidence_dir": "evidence/ssd-overall-acceptance-20261008-r11",
+  "git": {
+    "repo": "/mnt/nvme/LLM/0925/fastllm",
+    "branch": "fix/ssd-request-restore-20261007",
+    "head": "00e7045409b368de4591dbcf523993647119cb0a",
+    "master": "0ac6b7f4a9bca91e8e97038133fa95f740984080",
+    "note": "修复在 fix 分支，未合并、未推送 master"
+  },
+  "libraries": {
+    "candidate": {
+      "path": "build-master-7541-sm75-unit-20261007/tools/ftllm/libfastllm_tools.so",
+      "expected_sha256": "33fd626e26e1354630f7729ff69793bbf1b9a4e0ec03308c146a59010cb84467",
+      "actual_sha256": "33fd626e26e1354630f7729ff69793bbf1b9a4e0ec03308c146a59010cb84467",
+      "match": true
+    },
+    "baseline": {
+      "path": "evidence/ssd-request-restore-build-4d054984-20261008-r1/baseline/libfastllm_tools.so",
+      "expected_sha256": "dbb4d060ab144e597804f18f43066cb166ba0cf4b0e59df4a8e2069fce294b3e",
+      "actual_sha256": "dbb4d060ab144e597804f18f43066cb166ba0cf4b0e59df4a8e2069fce294b3e",
+      "match": true
+    }
+  },
+  "scope": {
+    "matrix": "r11 五阶段小规模确定性矩阵，每阶段 5 个请求、每个 300 个 native token IDs",
+    "reused_evidence": {
+      "r3_l2off_ssd_hit": "ssd-request-restore-restart-20261008-r3",
+      "r4_l2off_ssd_miss": "ssd-acceptance-round1-off-20261008-r4",
+      "r8_l1_to_l2_spill": "ssd-acceptance-round2-l2on-short-20261008-r8",
+      "r10_l2on_ssd_direct_gpu": "ssd-acceptance-round2-l2on-restore-final-20261008-r10"
+    },
+    "not_covered": [
+      "256K 全量压力",
+      "所有负载下完全无性能回退",
+      "CPU 空闲高负载精确根因"
+    ]
+  },
+  "phases": {
+    "baseline-seed": {
+      "exit_code": 0,
+      "state": "FINISHED",
+      "native_state": "FINISHED",
+      "native_error": null,
+      "request_count": 5,
+      "drain_ok": true,
+      "library_sha256": "dbb4d060ab144e597804f18f43066cb166ba0cf4b0e59df4a8e2069fce294b3e",
+      "effective_args": {
+        "prefix_cache_restore_timeout_ms": 100000,
+        "prefix_cache_l2": "on",
+        "prefix_cache_l2_gb": 4.0,
+        "prefix_cache_dir": "/mnt/nvme/LLM/0925/fastllm/evidence/ssd-overall-acceptance-20261008-r11/baseline-cache",
+        "prefix_cache_checkpoint_interval": 1024,
+        "prefix_cache_checkpoint_jobs": 2,
+        "prefix_cache_restore_policy": "auto",
+        "prefix_cache_disk_gb": 256.0
+      },
+      "deployment_args": {
+        "prefix_cache_restore_timeout_ms": "100000",
+        "prefix_cache_l2": "on",
+        "prefix_cache_l2_gb": "4"
+      },
+      "durable": {
+        "durable_checkpoints": 12,
+        "first_seq": 28,
+        "last_seq": 310,
+        "accept_to_durable_ms": [
+          811.34,
+          793.31,
+          958.1,
+          754.22,
+          793.12,
+          932.1,
+          755.09,
+          795.62,
+          936.96,
+          768.03,
+          808.21,
+          1076.49
+        ],
+        "accept_to_durable_ms_median": 801.915,
+        "accept_to_durable_ms_min": 754.22,
+        "accept_to_durable_ms_max": 1076.49,
+        "drain_complete_line": "[Prefix SSD] drain complete: durable=12 reused=0 failed=0 write_failures=0 degraded=0.",
+        "write_shutdown_line": "[Prefix SSD] write-shutdown: admitted=12 terminal=12 credit_balance=0 degraded=0 expected_checkpoints=12 workers=4."
+      },
+      "audit": {
+        "object_fingerprint": "ab7b57879e93003c44200cb1c1c3a1e8",
+        "records": {
+          "OBJECT_BATCH": 260,
+          "PREPARE": 12,
+          "COMMIT": 12,
+          "ERASE": 0,
+          "METADATA": 46
+        },
+        "objects": 932,
+        "object_bytes": 2148081156,
+        "live_roots": 12,
+        "log_bytes": 2152767488,
+        "manifest_coverage": {
+          "roots_checked": 0,
+          "refs": 0,
+          "manifest_entries": 0,
+          "missing_refs": 0
+        },
+        "published_refs_unreadable": 0,
+        "orphan_descriptors": 0,
+        "orphan_leaked": 0,
+        "legacy_descriptors": 0,
+        "catalog_live_roots": 12,
+        "catalog_checkpoints": 12,
+        "catalog_live_checkpoints": 12,
+        "catalog_journal_consistent": true,
+        "orphan_absent_from_catalog": true,
+        "block_chain": {
+          "route_b_roots": 12,
+          "flat_roots": 0,
+          "blocks_checked": 180,
+          "catalog_block_edges_checked": 180
+        }
+      }
+    },
+    "candidate-seed": {
+      "exit_code": 0,
+      "state": "FINISHED",
+      "native_state": "FINISHED",
+      "native_error": null,
+      "request_count": 5,
+      "drain_ok": true,
+      "library_sha256": "33fd626e26e1354630f7729ff69793bbf1b9a4e0ec03308c146a59010cb84467",
+      "effective_args": {
+        "prefix_cache_restore_timeout_ms": 100000,
+        "prefix_cache_l2": "on",
+        "prefix_cache_l2_gb": 4.0,
+        "prefix_cache_dir": "/mnt/nvme/LLM/0925/fastllm/evidence/ssd-overall-acceptance-20261008-r11/candidate-cache",
+        "prefix_cache_checkpoint_interval": 1024,
+        "prefix_cache_checkpoint_jobs": 2,
+        "prefix_cache_restore_policy": "auto",
+        "prefix_cache_disk_gb": 256.0
+      },
+      "deployment_args": {
+        "prefix_cache_restore_timeout_ms": "100000",
+        "prefix_cache_l2": "on",
+        "prefix_cache_l2_gb": "4"
+      },
+      "durable": {
+        "durable_checkpoints": 12,
+        "first_seq": 28,
+        "last_seq": 310,
+        "accept_to_durable_ms": [
+          781.39,
+          776.73,
+          932.22,
+          776.88,
+          802.61,
+          920.86,
+          752.39,
+          820.99,
+          955.43,
+          759.52,
+          817.37,
+          1064.54
+        ],
+        "accept_to_durable_ms_median": 809.99,
+        "accept_to_durable_ms_min": 752.39,
+        "accept_to_durable_ms_max": 1064.54,
+        "drain_complete_line": "[Prefix SSD] drain complete: durable=12 reused=0 failed=0 write_failures=0 degraded=0.",
+        "write_shutdown_line": "[Prefix SSD] write-shutdown: admitted=12 terminal=12 credit_balance=0 degraded=0 expected_checkpoints=12 workers=4."
+      },
+      "audit": {
+        "object_fingerprint": "ab7b57879e93003c44200cb1c1c3a1e8",
+        "records": {
+          "OBJECT_BATCH": 260,
+          "PREPARE": 12,
+          "COMMIT": 12,
+          "ERASE": 0,
+          "METADATA": 55
+        },
+        "objects": 932,
+        "object_bytes": 2148081156,
+        "live_roots": 12,
+        "log_bytes": 2153975808,
+        "manifest_coverage": {
+          "roots_checked": 0,
+          "refs": 0,
+          "manifest_entries": 0,
+          "missing_refs": 0
+        },
+        "published_refs_unreadable": 0,
+        "orphan_descriptors": 0,
+        "orphan_leaked": 0,
+        "legacy_descriptors": 0,
+        "catalog_live_roots": 12,
+        "catalog_checkpoints": 12,
+        "catalog_live_checkpoints": 12,
+        "catalog_journal_consistent": true,
+        "orphan_absent_from_catalog": true,
+        "block_chain": {
+          "route_b_roots": 12,
+          "flat_roots": 0,
+          "blocks_checked": 180,
+          "catalog_block_edges_checked": 180
+        }
+      }
+    },
+    "candidate-restore": {
+      "exit_code": 0,
+      "state": "FINISHED",
+      "native_state": "FINISHED",
+      "native_error": null,
+      "request_count": 5,
+      "drain_ok": true,
+      "library_sha256": "33fd626e26e1354630f7729ff69793bbf1b9a4e0ec03308c146a59010cb84467",
+      "effective_args": {
+        "prefix_cache_restore_timeout_ms": 100000,
+        "prefix_cache_l2": "on",
+        "prefix_cache_l2_gb": 4.0,
+        "prefix_cache_dir": "/mnt/nvme/LLM/0925/fastllm/evidence/ssd-overall-acceptance-20261008-r11/candidate-cache",
+        "prefix_cache_checkpoint_interval": 1024,
+        "prefix_cache_checkpoint_jobs": 2,
+        "prefix_cache_restore_policy": "auto",
+        "prefix_cache_disk_gb": 256.0
+      },
+      "deployment_args": {
+        "prefix_cache_restore_timeout_ms": "100000",
+        "prefix_cache_l2": "on",
+        "prefix_cache_l2_gb": "4"
+      },
+      "durable": null,
+      "audit": null
+    },
+    "candidate-timeout": {
+      "exit_code": 0,
+      "state": "FINISHED",
+      "native_state": "FINISHED",
+      "native_error": null,
+      "request_count": 5,
+      "drain_ok": true,
+      "library_sha256": "33fd626e26e1354630f7729ff69793bbf1b9a4e0ec03308c146a59010cb84467",
+      "effective_args": {
+        "prefix_cache_restore_timeout_ms": 1,
+        "prefix_cache_l2": "on",
+        "prefix_cache_l2_gb": 4.0,
+        "prefix_cache_dir": "/mnt/nvme/LLM/0925/fastllm/evidence/ssd-overall-acceptance-20261008-r11/candidate-cache",
+        "prefix_cache_checkpoint_interval": 1024,
+        "prefix_cache_checkpoint_jobs": 2,
+        "prefix_cache_restore_policy": "auto",
+        "prefix_cache_disk_gb": 256.0
+      },
+      "deployment_args": {
+        "prefix_cache_restore_timeout_ms": "100000",
+        "prefix_cache_l2": "on",
+        "prefix_cache_l2_gb": "4"
+      },
+      "durable": null,
+      "audit": null
+    },
+    "baseline-restore": {
+      "exit_code": 0,
+      "state": "FINISHED",
+      "native_state": "FINISHED",
+      "native_error": null,
+      "request_count": 5,
+      "drain_ok": true,
+      "library_sha256": "dbb4d060ab144e597804f18f43066cb166ba0cf4b0e59df4a8e2069fce294b3e",
+      "effective_args": {
+        "prefix_cache_restore_timeout_ms": 100000,
+        "prefix_cache_l2": "on",
+        "prefix_cache_l2_gb": 4.0,
+        "prefix_cache_dir": "/mnt/nvme/LLM/0925/fastllm/evidence/ssd-overall-acceptance-20261008-r11/baseline-cache",
+        "prefix_cache_checkpoint_interval": 1024,
+        "prefix_cache_checkpoint_jobs": 2,
+        "prefix_cache_restore_policy": "auto",
+        "prefix_cache_disk_gb": 256.0
+      },
+      "deployment_args": {
+        "prefix_cache_restore_timeout_ms": "100000",
+        "prefix_cache_l2": "on",
+        "prefix_cache_l2_gb": "4"
+      },
+      "durable": null,
+      "audit": null
+    }
+  },
+  "token_determinism": {
+    "all_pairs_identical": true,
+    "pairs": {
+      "candidate-seed:cold-A == candidate-restore:restored-A": true,
+      "candidate-seed:cold-B == candidate-restore:restored-B": true,
+      "candidate-seed:cold-C == candidate-restore:restored-C": true,
+      "candidate-seed:cold-D == candidate-restore:restored-D": true,
+      "candidate-seed:hot-A == candidate-restore:restored-hot-A": true,
+      "candidate-restore:restored-A == candidate-timeout:restored-A": true,
+      "candidate-restore:restored-B == candidate-timeout:restored-B": true,
+      "candidate-restore:restored-C == candidate-timeout:restored-C": true,
+      "candidate-restore:restored-D == candidate-timeout:restored-D": true,
+      "baseline-seed:cold-A == candidate-seed:cold-A": true,
+      "baseline-seed:cold-B == candidate-seed:cold-B": true,
+      "baseline-seed:cold-C == candidate-seed:cold-C": true,
+      "baseline-seed:cold-D == candidate-seed:cold-D": true,
+      "baseline-restore:restored-A == candidate-restore:restored-A": true,
+      "baseline-restore:restored-B == candidate-restore:restored-B": true,
+      "baseline-restore:restored-C == candidate-restore:restored-C": true,
+      "baseline-restore:restored-D == candidate-restore:restored-D": true
+    },
+    "per_phase_token_counts": {
+      "baseline-seed": [
+        300
+      ],
+      "candidate-seed": [
+        300
+      ],
+      "candidate-restore": [
+        300
+      ],
+      "candidate-timeout": [
+        300
+      ],
+      "baseline-restore": [
+        300
+      ]
+    },
+    "per_phase_text_sha256": {
+      "baseline-seed": [
+        "1ce25783b4c931ce59114ae0cd7dd395491bddbf718c2881a166ae6c464ca994",
+        "2aa692a8e97f0b2768df233209624949a38c1767f59978b8ea274752d53677c6",
+        "3a12847701208f1c2190c43e92bca0335193667283f1d90494ea5d9f308f2124",
+        "c4f84e5feb7710ce95028a6a1d3fd021e7d070921db98be5eb07c76b3cfdd17b"
+      ],
+      "candidate-seed": [
+        "1ce25783b4c931ce59114ae0cd7dd395491bddbf718c2881a166ae6c464ca994",
+        "2aa692a8e97f0b2768df233209624949a38c1767f59978b8ea274752d53677c6",
+        "3a12847701208f1c2190c43e92bca0335193667283f1d90494ea5d9f308f2124",
+        "c4f84e5feb7710ce95028a6a1d3fd021e7d070921db98be5eb07c76b3cfdd17b"
+      ],
+      "candidate-restore": [
+        "1ce25783b4c931ce59114ae0cd7dd395491bddbf718c2881a166ae6c464ca994",
+        "2aa692a8e97f0b2768df233209624949a38c1767f59978b8ea274752d53677c6",
+        "3a12847701208f1c2190c43e92bca0335193667283f1d90494ea5d9f308f2124",
+        "c4f84e5feb7710ce95028a6a1d3fd021e7d070921db98be5eb07c76b3cfdd17b"
+      ],
+      "candidate-timeout": [
+        "1ce25783b4c931ce59114ae0cd7dd395491bddbf718c2881a166ae6c464ca994",
+        "2aa692a8e97f0b2768df233209624949a38c1767f59978b8ea274752d53677c6",
+        "3a12847701208f1c2190c43e92bca0335193667283f1d90494ea5d9f308f2124",
+        "c4f84e5feb7710ce95028a6a1d3fd021e7d070921db98be5eb07c76b3cfdd17b"
+      ],
+      "baseline-restore": [
+        "1ce25783b4c931ce59114ae0cd7dd395491bddbf718c2881a166ae6c464ca994",
+        "2aa692a8e97f0b2768df233209624949a38c1767f59978b8ea274752d53677c6",
+        "3a12847701208f1c2190c43e92bca0335193667283f1d90494ea5d9f308f2124",
+        "c4f84e5feb7710ce95028a6a1d3fd021e7d070921db98be5eb07c76b3cfdd17b"
+      ]
+    }
+  },
+  "checks": [
+    {
+      "id": "L2_DEFAULT_OFF",
+      "status": "UNVERIFIED_IN_THIS_MATRIX",
+      "detail": "r11 五个阶段全部 --prefix_cache_l2 on（L2 关闭仅在更早 r3/r4 证据中覆盖）",
+      "evidence": [
+        "exit-status.json deployment_argv"
+      ]
+    },
+    {
+      "id": "L2_DEFAULT_CAPACITY_4GIB",
+      "status": "VERIFIED",
+      "detail": "--prefix_cache_l2_gb 4，有效参数 4.0 GiB；脚本/CLI 默认值本身未在本轮复测",
+      "evidence": [
+        "effective_args.prefix_cache_l2_gb=4.0"
+      ]
+    },
+    {
+      "id": "L1_TO_L2_SPILL",
+      "status": "VERIFIED",
+      "detail": "candidate-restore restored-C/D：spill restore ssd_copies=0 + CACHE-HIT tier=L2(HOST)，恢复 47.3/54.0 ms",
+      "evidence": [
+        "candidate-restore result.json"
+      ]
+    },
+    {
+      "id": "SSD_DIRECT_TO_GPU",
+      "status": "VERIFIED",
+      "detail": "candidate-restore restored-A/B：tier=L3(SSD)、gpu_adopted=1、ssd_copies=5248、host_components=0",
+      "evidence": [
+        "candidate-restore result.json"
+      ]
+    },
+    {
+      "id": "SSD_HIT_DEFAULT_WAIT_100S",
+      "status": "VERIFIED",
+      "detail": "request-restore-begin timeout_ms=100000（部署参数与有效参数一致）",
+      "evidence": [
+        "candidate-restore cache_events"
+      ]
+    },
+    {
+      "id": "EXPLICIT_WAIT_PARAM_PRIORITY",
+      "status": "VERIFIED",
+      "detail": "candidate-timeout：部署仍 100000，worker 有效参数覆盖为 1，日志 timeout_ms=1，实际 wait_ms=1.5",
+      "evidence": [
+        "candidate-timeout cache_events"
+      ]
+    },
+    {
+      "id": "SSD_MISS_NO_WAIT_FALLBACK",
+      "status": "VERIFIED",
+      "detail": "1 ms 超时请求 reason=ssd_restore_timeout fallback=compute，HTTP 请求正常完成",
+      "evidence": [
+        "candidate-timeout result.json"
+      ]
+    },
+    {
+      "id": "NO_WAIT_ON_UNPUBLISHED_PREFIX",
+      "status": "VERIFIED",
+      "detail": "candidate-seed 冷请求 CACHE-MISS reason=no_published_checkpoint wait_ms=0；另见 r4（cached=0 missed=67 wait_ms=0）",
+      "evidence": [
+        "candidate-seed result.json",
+        "r4/server.log"
+      ]
+    },
+    {
+      "id": "SSD_BACKGROUND_WRITE_COMPLETES",
+      "status": "VERIFIED",
+      "detail": "baseline/candidate seed 各 12 durable checkpoint、0 failed、0 write_failures、drain complete、write-shutdown",
+      "evidence": [
+        "*-seed/server.log",
+        "*-audit.log"
+      ]
+    },
+    {
+      "id": "CACHE_LOG_FIELDS_PRESENT",
+      "status": "VERIFIED",
+      "detail": "命中日志含 token 数/层级/读取时间/速度/GPU 恢复时间/total；未命中含 reason/wait_ms/fallback",
+      "evidence": [
+        "各阶段 cache_events"
+      ]
+    },
+    {
+      "id": "OUTPUT_CORRECTNESS_SMALL_MATRIX",
+      "status": "VERIFIED",
+      "detail": "当前库与旧库、冷/热、重启、超时各阶段 300 个 native token IDs 逐个相同、text_sha256 一致",
+      "evidence": [
+        "token_determinism"
+      ]
+    },
+    {
+      "id": "SSD_WRITE_PERF_EQUAL_OR_BETTER",
+      "status": "VERIFIED_LIMITED",
+      "detail": "本次观察：中位写盘 candidate 809.99 ms vs baseline 801.915 ms（12 样本各一），无一致性回退；样本小，不能外推所有负载",
+      "evidence": [
+        "*-seed/server.log v4-durable"
+      ]
+    },
+    {
+      "id": "SSD_READ_PERF",
+      "status": "VERIFIED_LIMITED",
+      "detail": "r11 restored-A/B 读盘 905.8/922.7 ms、309.8/304.1 MiB/s；r10 900.8 ms、311.5 MiB/s；均单次或极少样本",
+      "evidence": [
+        "candidate-restore cache_events",
+        "r10/server.log"
+      ]
+    },
+    {
+      "id": "256K_FULL_PRESSURE",
+      "status": "UNVERIFIED",
+      "detail": "本矩阵为 5332-token 前缀 + 300 token 输出的小规模确定性验收，不等价 256K 全量负载",
+      "evidence": [
+        "settings.json sample_scope"
+      ]
+    },
+    {
+      "id": "NO_PERF_REGRESSION_ALL_LOAD",
+      "status": "UNVERIFIED",
+      "detail": "仅本轮观察范围内无一致性回退",
+      "evidence": []
+    },
+    {
+      "id": "CPU_IDLE_HIGH_LOAD_EXISTS",
+      "status": "VERIFIED",
+      "detail": "3.046 s 空闲窗口 154 线程合计约 278.75% CPU，最高单线程约 10.507%",
+      "evidence": [
+        "candidate-restore/idle-thread-sample.json"
+      ]
+    },
+    {
+      "id": "CPU_ROOT_CAUSE",
+      "status": "UNVERIFIED",
+      "detail": "cuda-gdb exit code=1，日志 0 行有效栈帧、3 行 Selected thread is running；源码 alivethreadpool.h:56-77 为强关联推断",
+      "evidence": [
+        "candidate-restore/idle-thread-stacks.log.txt",
+        "include/devices/cpu/alivethreadpool.h:56-77"
+      ]
+    }
+  ],
+  "cpu_idle": {
+    "sample_file": "candidate-restore/idle-thread-sample.json",
+    "window_seconds": 3.046,
+    "thread_count": 154,
+    "cpu_percent_sum": 278.75,
+    "cpu_percent_max_single_thread": 10.507,
+    "cpu_percent_max_tid": 5425,
+    "threads_at_or_above_8pct": 26,
+    "wchan_histogram": {
+      "hrtimer_nanosleep": 26,
+      "0": 7,
+      "do_poll.constprop.0": 16,
+      "futex_wait_queue": 105
+    },
+    "state_histogram": {
+      "S": 148,
+      "R": 6
+    },
+    "debugger": {
+      "file": "candidate-restore/idle-thread-stacks.log.txt",
+      "debugger_exit_code": 1,
+      "lines": 199,
+      "selected_thread_running_lines": 3,
+      "stack_frame_lines": 0,
+      "usable_full_stack": false
+    },
+    "classification": "已验证：空闲窗口存在明显 CPU 负载；未验证：精确根因（无有效线程调用栈）",
+    "source_hint": {
+      "status": "verified_in_source",
+      "file": "include/devices/cpu/alivethreadpool.h",
+      "lines": "56-77",
+      "busy_poll_no_task": true,
+      "time_check_every_65536_rounds": true,
+      "sleep_2000us_after_3s_gap": true,
+      "classification": "强关联推断，非完整调用栈证明"
+    }
+  },
+  "overall_conclusion": "缓存功能验收通过（覆盖既有 8K/5K 证据和 r11 小规模确定性矩阵）；256K 全量性能与 CPU 根因仍属于未验证范围，因此不能宣称整机所有场景完全验收通过。"
+}

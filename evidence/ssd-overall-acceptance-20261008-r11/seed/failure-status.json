@@ -1,0 +1,8 @@
+{
+  "state": "INVALID_BEFORE_MODEL_LOAD",
+  "recorded_at": "2026-10-08T18:04:38+08:00",
+  "worker_error": "Python 3.10 lacks hashlib.file_digest; patched to streaming SHA256 only in v2 evidence worker",
+  "monitor_error": "monitor script path missing; copied into r11",
+  "requests_sent": 0,
+  "replacement": "native_worker-v2.py, preserved failed attempt under seed/"
+}

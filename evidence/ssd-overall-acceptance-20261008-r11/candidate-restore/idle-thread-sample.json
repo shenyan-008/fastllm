@@ -1,0 +1,930 @@
+{
+  "epoch_start": 1791454335.7505403,
+  "epoch_end": 1791454338.796524,
+  "threads": [
+    {
+      "tid": 5425,
+      "cpu_percent": 10.506502133508889,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5420,
+      "cpu_percent": 10.178173941836736,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5406,
+      "cpu_percent": 9.849845750164581,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5412,
+      "cpu_percent": 9.849845750164581,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5416,
+      "cpu_percent": 9.849845750164581,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5429,
+      "cpu_percent": 9.849845750164581,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5407,
+      "cpu_percent": 9.521517558492429,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5421,
+      "cpu_percent": 9.521517558492429,
+      "state": "R",
+      "wchan": "0"
+    },
+    {
+      "tid": 5430,
+      "cpu_percent": 9.521517558492429,
+      "state": "R",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5435,
+      "cpu_percent": 9.521517558492429,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5405,
+      "cpu_percent": 9.19318936682028,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5428,
+      "cpu_percent": 9.19318936682028,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5408,
+      "cpu_percent": 8.864861175148125,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5409,
+      "cpu_percent": 8.864861175148125,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5410,
+      "cpu_percent": 8.864861175148125,
+      "state": "S",
+      "wchan": "0"
+    },
+    {
+      "tid": 5413,
+      "cpu_percent": 8.864861175148125,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5433,
+      "cpu_percent": 8.864861175148125,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5422,
+      "cpu_percent": 8.536532983475972,
+      "state": "R",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5411,
+      "cpu_percent": 8.20820479180382,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5417,
+      "cpu_percent": 8.20820479180382,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5418,
+      "cpu_percent": 8.20820479180382,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5419,
+      "cpu_percent": 8.20820479180382,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5423,
+      "cpu_percent": 8.20820479180382,
+      "state": "R",
+      "wchan": "0"
+    },
+    {
+      "tid": 5424,
+      "cpu_percent": 8.20820479180382,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5434,
+      "cpu_percent": 8.20820479180382,
+      "state": "S",
+      "wchan": "0"
+    },
+    {
+      "tid": 5437,
+      "cpu_percent": 8.20820479180382,
+      "state": "S",
+      "wchan": "0"
+    },
+    {
+      "tid": 5404,
+      "cpu_percent": 7.551548408459515,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5436,
+      "cpu_percent": 7.551548408459515,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5426,
+      "cpu_percent": 7.223220216787361,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5427,
+      "cpu_percent": 7.223220216787361,
+      "state": "R",
+      "wchan": "0"
+    },
+    {
+      "tid": 5415,
+      "cpu_percent": 6.894892025115208,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5414,
+      "cpu_percent": 6.238235641770903,
+      "state": "S",
+      "wchan": "hrtimer_nanosleep"
+    },
+    {
+      "tid": 5349,
+      "cpu_percent": 0.6566563833443055,
+      "state": "R",
+      "wchan": "0"
+    },
+    {
+      "tid": 5504,
+      "cpu_percent": 0.32832819167215277,
+      "state": "S",
+      "wchan": "do_poll.constprop.0"
+    },
+    {
+      "tid": 5353,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5354,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5355,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5356,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5357,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5358,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5359,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5360,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5361,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5362,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5363,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5364,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5365,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5366,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5367,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5368,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5369,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5370,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5371,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5372,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5373,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5374,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5375,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5376,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5377,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5378,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5379,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5380,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5381,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5382,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5383,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5384,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5385,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5386,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5387,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 5388,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "do_poll.constprop.0"
+    },
+    {
+      "tid": 5503,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "do_poll.constprop.0"
+    },
+    {
+      "tid": 5517,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "do_poll.constprop.0"
+    },
+    {
+      "tid": 5518,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "do_poll.constprop.0"
+    },
+    {
+      "tid": 5519,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "do_poll.constprop.0"
+    },
+    {
+      "tid": 6229,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "do_poll.constprop.0"
+    },
+    {
+      "tid": 6262,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "do_poll.constprop.0"
+    },
+    {
+      "tid": 6263,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "do_poll.constprop.0"
+    },
+    {
+      "tid": 6264,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "do_poll.constprop.0"
+    },
+    {
+      "tid": 6265,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "do_poll.constprop.0"
+    },
+    {
+      "tid": 6266,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "do_poll.constprop.0"
+    },
+    {
+      "tid": 6267,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "do_poll.constprop.0"
+    },
+    {
+      "tid": 6268,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "do_poll.constprop.0"
+    },
+    {
+      "tid": 6269,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "do_poll.constprop.0"
+    },
+    {
+      "tid": 6270,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "do_poll.constprop.0"
+    },
+    {
+      "tid": 6275,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6276,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6277,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6278,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6338,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6339,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6340,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6341,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6342,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6343,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6344,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6345,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6346,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6347,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6348,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6349,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6350,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6351,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6352,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6353,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6354,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6355,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6356,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6357,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6358,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6359,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6360,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6361,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6362,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6363,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6364,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6365,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6720,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6721,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6722,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6723,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6724,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6725,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6726,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6727,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6728,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6729,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6730,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6731,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6732,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6733,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6734,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6735,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6736,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6737,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6738,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6739,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6740,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6741,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6742,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6743,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6744,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6745,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6746,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6747,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6748,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6749,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6750,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6751,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6752,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6753,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6754,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6755,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6756,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    },
+    {
+      "tid": 6757,
+      "cpu_percent": 0.0,
+      "state": "S",
+      "wchan": "futex_wait_queue"
+    }
+  ]
+}
