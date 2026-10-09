@@ -27732,6 +27732,12 @@ namespace fastllm {
     }
 
     void Qwen3_5Model::Prepare() {
+        if (pagedCacheModelIdentity.empty()) pagedCacheModelIdentity = "qwen3.5";
+        if (pagedCacheFamilyIdentity.empty()) {
+            const char *family = std::getenv("FASTLLM_PREFIX_CACHE_FAMILY_IDENTITY");
+            pagedCacheFamilyIdentity = family && *family ? family : "qwen3.5";
+        }
+        if (pagedCacheLayout.empty()) pagedCacheLayout = "paged-kv-v4";
         if (persistentPrefixCache && Qwen35L2HostKVEnabled() && !pagedSpillState)
             pagedSpillState = std::make_shared<Qwen35SpillState>();
         const char *patchBudget = std::getenv("FASTLLM_QWEN35_MM_MAX_PATCHES");

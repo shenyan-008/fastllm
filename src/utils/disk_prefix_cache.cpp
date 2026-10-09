@@ -4396,6 +4396,7 @@ struct DiskPrefixV4Store::Impl {
         result = Add(result, RecordPhysicalBytes(8 + 72 * (objects.size() + 1) + 16));
         result = Add(result, RecordPhysicalBytes(256));
         result = Add(result, RecordPhysicalBytes(256));
+        result = Add(result, RecordPhysicalBytes(256));
         return result;
     }
 };
@@ -6399,6 +6400,11 @@ bool DiskPrefixV4Store::CommitDescriptorLocked(const std::string &key, const std
     record.key = "checkpoint:" + key;
     record.value = identity + "\n" + metadata;
     const std::vector<char> payload = EncodeMetadata(record);
+    if (impl->quota > 0 && Add(impl->PhysicalBytes(), RecordPhysicalBytes(payload.size())) > impl->quota) {
+        impl->RequestCompact();
+        error = "capacity_unavailable";
+        return false;
+    }
     if (!impl->AppendLiveRecord(kRecordMetadata, ++impl->sequence,
                                 std::string(payload.data(), payload.size()), nullptr, error)) {
         --impl->sequence;
@@ -6937,6 +6943,11 @@ bool DiskPrefixV4Store::PutMetadataLocked(const std::string &key, const std::str
     record.key = "kv:" + key;
     record.value = value;
     const std::vector<char> payload = EncodeMetadata(record);
+    if (impl->quota > 0 && Add(impl->PhysicalBytes(), RecordPhysicalBytes(payload.size())) > impl->quota) {
+        impl->RequestCompact();
+        error = "capacity_unavailable";
+        return false;
+    }
     if (!impl->AppendLiveRecord(kRecordMetadata, ++impl->sequence,
                                 std::string(payload.data(), payload.size()), nullptr, error)) {
         --impl->sequence;

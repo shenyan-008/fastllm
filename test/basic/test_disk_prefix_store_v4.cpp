@@ -274,6 +274,9 @@ static void fifoEraseCompactSafety(const fs::path &root) {
     DiskPrefixCache cache(root.string(), identity, 10000, identity, 1);
     cache.SetCheckpointEraseCallback(
         [&](const std::string &, const std::string &) { cacheObserverCalled = true; });
+    bool reclaimAllowed = false;
+    cache.SetCheckpointReclaimPredicate(
+        [&](const std::string &, const std::string &) { return reclaimAllowed; });
     CHECK(store->Commit("shared-old", identity, {shared, retiredOnly}, nullptr, error));
     // A second root references the same content-addressed object. Compact must
     // retain that object after the first root is retired.
@@ -287,11 +290,12 @@ static void fifoEraseCompactSafety(const fs::path &root) {
     // The pinned root is the only safe FIFO victim. Admission fails closed;
     // it must not retire the active reader or silently accept an over-quota log.
     CHECK(!store->Commit("blocked", identity, {newer}, nullptr, error));
-    CHECK(error == "v4_quota_exceeded");
+    CHECK(error == "capacity_unavailable");
     CHECK(store->LiveCheckpoints() == 2);
     CHECK(erased.empty());
     pin.reset();
     pinNew.reset();
+    reclaimAllowed = true;
     CHECK(store->Commit("blocked", identity, {newer}, nullptr, error));
     CHECK(!erased.empty());
     CHECK(erased.front().first == "shared-old");
@@ -313,6 +317,35 @@ static void fifoEraseCompactSafety(const fs::path &root) {
     CHECK(store->Load("shared-new", observedIdentity, bytes, error));
     CHECK(bytes.size() == 1 && bytes[0] == shared.bytes);
     observer.reset();
+}
+
+// Physical-capacity guard: logical roots and physical log bytes are separate
+// counters. An active writer owns a manifest lease while a newer checkpoint is
+// admitted; the new checkpoint must remain readable after background Compact.
+static void physicalCapacityAndActiveWriter(const fs::path &root) {
+    std::string error;
+    const std::string identity = DiskPrefixCache::Digest("physical-capacity");
+    const std::string keyOld = DiskPrefixCache::Digest("physical-old");
+    const std::string keyNew = DiskPrefixCache::Digest("physical-new");
+    const std::string payload(4096, 'W');
+    auto store = DiskPrefixV4Store::OpenShared(root.string(), 1ull << 20, error);
+    CHECK(store != nullptr);
+    if (!store) return;
+    DiskPrefixCache cache(root.string(), identity, 1ull << 20, identity, 1);
+    auto writer = cache.BeginWrite(payload.size());
+    const auto chunks = writer.StoreBytes(payload.size(),
+        [&](size_t offset, char *out, size_t bytes) { memcpy(out, payload.data() + offset, bytes); });
+    CHECK(store->Commit(keyOld, identity, {MakeObject(payload, 1)}, nullptr, error));
+    const uint64_t physicalBefore = store->PhysicalBytes();
+    CHECK(physicalBefore >= store->LiveBytes());
+    CHECK(store->Commit(keyNew, identity, {MakeObject(std::string(4096, 'N'), 1)}, nullptr, error));
+    CHECK(store->Compact(error));
+    CHECK(store->PhysicalBytes() <= physicalBefore + (1ull << 20));
+    std::vector<std::string> loaded;
+    std::string observed;
+    CHECK(store->Load(keyNew, observed, loaded, error));
+    CHECK(loaded.size() == 1 && loaded[0] == std::string(4096, 'N'));
+    (void)chunks;
 }
 
 
@@ -1207,7 +1240,7 @@ static void quotaReservationFailsClosed(const fs::path &root) {
         // 配额够大时允许成功；这里刻意用极小配额，成功即视为口径不符
         CHECK(store->LiveBytes() <= 1024);
     } else {
-        CHECK(error == "v4_quota_exceeded");
+        CHECK(error == "capacity_unavailable");
     }
     CHECK(store->Checkpoints().empty());
 }
@@ -3821,6 +3854,7 @@ int main() {
         corruptLogFailsClosed(tmp / "corrupt");
         quotaEvictionAndCompaction(tmp / "quota");
         fifoEraseCompactSafety(tmp / "fifo-erase-compact-safety");
+        physicalCapacityAndActiveWriter(tmp / "physical-capacity-active-writer");
         // R3（2026-10-02 用户批准的 W4 批次）：准入路径“淘汰旧检查点而非丢新写”+ 可观测计数
         admissionEvictionKeepsNewestAndCounts(tmp / "admission-eviction");
         quotaReservationFailsClosed(tmp / "quota-reserve");
