@@ -147,6 +147,7 @@ public:
         int64_t page = -1;
         uint64_t generation = 0;
         std::shared_ptr<void> h2dEvent;
+        std::shared_ptr<void> producerEvent;
     };
 
     enum class CheckpointState { WRITE_PENDING, DURABLE, FAILED, ERASED };
@@ -370,6 +371,7 @@ public:
         record->l1Page = page;
         record->l1Generation = generation;
         record->h2dEvent = std::move(h2dEvent);
+        record->producerEvent = record->h2dEvent;
         record->l2HostAllocation = 0;
         ConsumeLeaseLocked(*record);
         return true;
@@ -418,6 +420,7 @@ public:
             record.l1Page = adoption.page;
             record.l1Generation = adoption.generation;
             record.h2dEvent = adoption.h2dEvent;
+            record.producerEvent = adoption.producerEvent ? adoption.producerEvent : adoption.h2dEvent;
             record.d2hEvent.reset();
             record.l2HostAllocation = 0;
             ConsumeLeaseLocked(record);

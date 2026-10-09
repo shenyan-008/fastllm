@@ -10603,8 +10603,8 @@ namespace fastllm {
             }
         }
 
-        // Full-attention host KV is backed up once per page by onRecordPage.
-        // Keep only the matching recurrent/draft state in this snapshot.
+        // Full-attention KV enters L2 only on deferred recycle. Keep the
+        // matching recurrent/draft state in this snapshot.
 
         bool requireMtp = RequiresMtpPrefixSnapshot(context);
         bool requireDFlash = RequiresDFlashPrefixSnapshot(context);
@@ -10742,7 +10742,6 @@ namespace fastllm {
                    currentLen, !context->multimodalInput.empty(), requireDFlash);
             fflush(stdout);
         }
-        RecordPagedSpillEvents();
         return true;
     }
 

@@ -545,6 +545,7 @@ namespace fastllm {
         virtual PagedCacheManager* GetPagedKVCacheManager(int layerIndex, bool isKey) const;
         virtual std::vector<std::pair<int, PagedCacheManager*> > GetPagedKVCacheManagers(int layerIndex, bool isKey) const;
         virtual bool TryRecordPagedPrefixCacheExtra(ResponseContext *context);
+        virtual void RecordPagedPrefixProducerEvents();
         virtual int QueryPagedPrefixCacheExtra(ResponseContext *context, int maxCachedLen) const;
         virtual bool RestorePagedPrefixCacheExtra(ResponseContext *context, int cachedLen) const;
 

@@ -676,6 +676,9 @@ namespace fastllm {
             reusablePrefixLen = 0;
         }
 
+        // Record the ready event on the model's persistent producer streams,
+        // before any page is made recyclable in the trie.
+        model->RecordPagedPrefixProducerEvents();
         std::function<void(Data&)> recordPagedCache = [&](Data &cache) {
             if (cache.multiDeviceData && !cache.multiDeviceDatas.empty()) {
                 bool recordedLocal = false;
@@ -740,6 +743,8 @@ namespace fastllm {
         (void)context;
         return false;
     }
+
+    void basellm::RecordPagedPrefixProducerEvents() {}
 
     int basellm::QueryPagedPrefixCacheExtra(ResponseContext *context, int maxCachedLen) const {
         (void)context;

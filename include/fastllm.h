@@ -720,6 +720,8 @@ namespace fastllm {
         // 使"页被回收/搬走/搬回"时能反问出这一页是谁。
         // 纯新增字段 + 纯新增写入，不参与任何既有判断 ⇒ 零行为变更。
         uint64_t pageHash = 0;
+        // Owned event recorded after the writes on this page's producer stream.
+        std::shared_ptr<void> producerEvent;
     };
 
     // 一个带PageCache功能的Data，可以管理多个PageCache
@@ -763,6 +765,9 @@ namespace fastllm {
 
             // 每个页面的引用计数
             std::vector<int> pageRefCount;
+            // Set by the model on its actual producer threads before Record.
+            // Each trie node retains the event for its own recorded contents.
+            std::shared_ptr<void> recordProducerEvent;
 
             // Deferred recycle transfers a victim out of the GPU cache while
             // retaining a migration lease until the spill owner completes.

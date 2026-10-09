@@ -6042,6 +6042,7 @@ namespace fastllm {
         this->pageTimestamp.assign(maxPages, 0);
         this->pageRefCount.assign(maxPages, 0);
         this->currentTimestamp = 0;
+        this->recordProducerEvent.reset();
         this->pageToTrieNode.clear();
         for (int page : preservedQuarantine) {
             if (page >= 0 && page < maxPages) {
@@ -6210,6 +6211,7 @@ namespace fastllm {
                 ticket->parentHash = node->parent == nullptr ? 0 : node->parent->pageHash;
                 ticket->extraKey = node->extraKey;
                 ticket->generation = (uint64_t)this->pageTimestamp[pageIndex];
+                ticket->producerEvent = node->producerEvent;
                 uint64_t pageOrdinal = 0;
                 for (CacheTrieNode *cursor = node; cursor != nullptr && cursor->parent != nullptr;
                      cursor = cursor->parent) ++pageOrdinal;
@@ -6373,6 +6375,7 @@ namespace fastllm {
                 ticket->parentHash = node->parent == nullptr ? 0 : node->parent->pageHash;
                 ticket->extraKey = node->extraKey;
                 ticket->generation = (uint64_t)this->pageTimestamp[pageIndex];
+                ticket->producerEvent = node->producerEvent;
                 uint64_t pageOrdinal = 0;
                 for (CacheTrieNode *cursor = node; cursor != nullptr && cursor->parent != nullptr;
                      cursor = cursor->parent) ++pageOrdinal;
@@ -6582,6 +6585,7 @@ namespace fastllm {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
         this->currentTimestamp++;
         long long ts = this->currentTimestamp;
+        const auto producerEvent = std::move(this->recordProducerEvent);
 
         int numPages = (int)tokens.size() / this->pageLen;
         if ((int)pages.size() < numPages) {
@@ -6653,6 +6657,7 @@ namespace fastllm {
 
             child->pageId = pid;
             child->timestamp = ts;
+            child->producerEvent = producerEvent;
             // 【页的身份，2026-10-05 用户令"直接用业界成熟方案"】留下这一页的页键。
             // 照抄 SGLang `rust/sglang-radix-tree/src/node.rs:166` 的 `pub key: K`
             // （身份挂在节点上，使回收/搬运时能反问"这一页是谁"）。

@@ -39,7 +39,11 @@ int main() {
         pending.push_back(ticket); // simulated producer promise: not completed yet
     };
     manager.EnableDeferredRecycle();
+    const auto producer = std::make_shared<int>(17);
+    manager.recordProducerEvent = producer;
     FillTrie(manager, 4, {"rank0", "rank0", "rank0", "rank0"});
+    // A later scheduling event must never replace a recorded victim's event.
+    manager.recordProducerEvent = std::make_shared<int>(99);
     Require(manager.ReadyFreePageCount() == 1,
             "deferred ready count included trie pages");
     Require(!manager.PrepareFreePages(3),
@@ -50,6 +54,8 @@ int main() {
     Require(firstPending != secondPending, "two recycle tickets share a victim page");
     Require(pending[0]->generation > 0 && !pending[0]->extraKey.empty(),
             "ticket did not retain immutable node identity");
+    Require(pending[0]->producerEvent == producer && pending[1]->producerEvent == producer,
+            "recycle ticket used a later scheduling event");
     const int replacement = manager.GetUnusedPageIndex(true);
     Require(replacement >= 0 && replacement != firstPending && replacement != secondPending,
             "allocator reused an outstanding migration victim");

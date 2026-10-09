@@ -145,6 +145,47 @@ void TestConcurrentReadLease() {
     for (auto &worker : workers) worker.join();
     assert(ledger.BeginReclaim(page, 1).Valid());
 }
+
+void TestAtomicMultiPoolAdoption() {
+    PrefixCachePageLedger ledger;
+    int managerA = 0, managerB = 0;
+    auto first = Page("batch", 0, "", "batch-0");
+    auto second = Page("batch", 1, "batch-0", "batch-1");
+    second.layer = 5;
+    second.side = "value";
+    second.rank = 1;
+    assert(ledger.ObserveL1(first, &managerA, 1, 1));
+    assert(ledger.ObserveL1(second, &managerB, 2, 1));
+    auto reclaimA = ledger.BeginReclaim(first, 10);
+    auto reclaimB = ledger.BeginReclaim(second, 11);
+    assert(reclaimA.Valid() && reclaimB.Valid());
+    assert(ledger.CommitL2(reclaimA, 101));
+    assert(ledger.CommitL2(reclaimB, 102));
+    auto promoteA = ledger.BeginPromotion(first);
+    auto promoteB = ledger.BeginPromotion(second);
+    assert(promoteA.Valid() && promoteB.Valid());
+
+    auto staleB = promoteB;
+    ++staleB.serial;
+    std::vector<PrefixCachePageLedger::L1Adoption> failed = {
+        {first, promoteA, &managerA, 21, 2, {}, {}},
+        {second, staleB, &managerB, 22, 2, {}, {}}};
+    assert(!ledger.CommitL1Batch(failed));
+    PrefixCachePageSnapshot snapshot;
+    assert(ledger.Snapshot(first, snapshot));
+    assert(snapshot.runtimeTier == PrefixCacheRuntimeTier::MIGRATING);
+    assert(ledger.Snapshot(second, snapshot));
+    assert(snapshot.runtimeTier == PrefixCacheRuntimeTier::MIGRATING);
+
+    std::vector<PrefixCachePageLedger::L1Adoption> committed = {
+        {first, promoteA, &managerA, 21, 2, {}, {}},
+        {second, promoteB, &managerB, 22, 2, {}, {}}};
+    assert(ledger.CommitL1Batch(committed));
+    assert(ledger.Snapshot(first, snapshot));
+    assert(snapshot.runtimeTier == PrefixCacheRuntimeTier::L1 && snapshot.l1Page == 21);
+    assert(ledger.Snapshot(second, snapshot));
+    assert(snapshot.runtimeTier == PrefixCacheRuntimeTier::L1 && snapshot.l1Page == 22);
+}
 } // namespace
 
 int main() {
@@ -153,5 +194,6 @@ int main() {
     TestDurableRootsAndFifo();
     TestLongestCandidateDirectRestore();
     TestConcurrentReadLease();
+    TestAtomicMultiPoolAdoption();
     return 0;
 }

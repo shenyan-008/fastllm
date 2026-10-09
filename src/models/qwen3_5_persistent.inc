@@ -256,6 +256,7 @@ class Qwen35PersistentCache {
         // 析构/异常路径只归还 [0,pickedPages) 里仍未拷贝（id>=0）的页：未 Pick 的页从未
         // 加过引用，归还会造成引用计数下溢。
         int pickedPages = 0;
+        std::vector<uint8_t> reused;
         // S4-C：已计入 pinnedGpuBytes、尚未被 D2CopyIntoSlot 扣回的页数。
         // 保护是整段的，但**预算记账只按"当前窗口"**（拷贝并发/预算是窗口粒度），
         // 因此这里与 pickedPages 分离，Work() 结束只能按 accountedPages 扣账。
@@ -3244,7 +3245,9 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                     int pages = length / pool->pageLen;
                     int suffixPages = ((int)ctx->allTokens.size() - length + 16 + pool->pageLen-1) / pool->pageLen;
                     { std::lock_guard<std::mutex> lock(pool->pageIndexLocker);
-                      Check(pool->FreePageCount() >= pages + suffixPages,"ssd_gpu_capacity"); }
+                      // Existing L1 positions are pinned and reused below;
+                      // only the request suffix is a hard upfront reserve.
+                      Check(pool->FreePageCount() >= suffixPages,"ssd_gpu_capacity"); }
                     auto lease = std::make_shared<Pages>(); lease->pool = pool; lease->rank = ref.first;
                     lease->layer = layer; lease->side = side;
                     lease->pageBytes = (size_t)pool->pageLen*pool->dims[2]*pool->dims[3]*pool->unitSize;
@@ -3255,12 +3258,24 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                     }
                     if (lease->ranges.empty()) lease->ranges.push_back({0, pool->dims[2]});
                     lease->ids.reserve(pages);
+                    lease->reused.assign(pages, 0);
+                    // Atomically protect any already resident prefix pages
+                    // while the SSD payload is assembled. Missing positions
+                    // remain -1 and receive fresh GPU pages below.
+                    std::vector<int> existing;
+                    if (!convert) {
+                        pool->QueryPagePositions(ctx->currentTokens, existing,
+                                                  ctx->PrefixCachePageKeys(), pages, true);
+                    }
+                    existing.resize(pages, -1);
                     for (int p = 0; p < pages; ++p) {
-                        const int page = pool->GetUnusedPageIndex(true);
+                        const int page = existing[p] >= 0 ? existing[p] :
+                            pool->GetUnusedPageIndex(true);
                         Check(page >= 0,"ssd_gpu_capacity");
                         lease->ids.push_back(page);
-                        lease->pickedPages = lease->ids.size();
+                        lease->reused[p] = existing[p] >= 0 ? 1 : 0;
                     }
+                    lease->pickedPages = lease->ids.size();
                     pools[{layer,side,ref.first}] = std::move(lease);
                 }
             }
@@ -3426,6 +3441,11 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                         const int page = (begin+copied)/lease.pool->pageLen;
                         const int within = (begin+copied)%lease.pool->pageLen;
                         const int count = std::min(tokens-copied,lease.pool->pageLen-within);
+                        if (page >= 0 && page < (int)lease.reused.size() &&
+                            lease.reused[page]) {
+                            copied += count;
+                            continue;
+                        }
                         FastllmCudaCopyFromHostToDevice(
                             (char*)lease.pool->cudaData+(size_t)lease.ids[page]*lease.pageBytes+within*tokenBytes,
                             output.data()+(size_t)copied*tokenBytes,count*tokenBytes);
@@ -3452,14 +3472,22 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         SetProvenance(ctx,provenance);
         if (!ctx->prefixCachePageKeys.empty()) snapshot->mediaPageKeys.assign(ctx->prefixCachePageKeys.begin(),
             ctx->prefixCachePageKeys.begin()+length/fastllm::GetPageLen());
-        // Publish only verified complete data. No active request tensor has
-        // changed; both schedulers now use their existing restore protocol.
+        // The H2D work above is the producer for the newly adopted L1 pages.
+        // Record its real stream events before the atomic ledger publication.
+        model->RecordPagedPrefixProducerEventsOnCurrentThread();
+        Check(model->PublishDirectPagedPrefix(ctx, length, [&]() {
+            for (auto &entry : pools)
+                entry.second->pool->Record(snapshot->tokens, entry.second->ids,
+                                           ctx->PrefixCachePageKeys());
+            return true;
+        }), "ssd_direct_l1_adoption_failed");
+        // Publish only after every page/layer/rank has passed the unified
+        // ledger adoption.  A failed import therefore cannot leave a GPU/L2
+        // pair visible to a later request.
         { std::lock_guard<std::mutex> lock(Qwen35LinearPrefixSnapshotsMutex());
           snapshot->timestamp = ++Qwen35LinearPrefixSnapshotTimestamp();
           auto &items = Qwen35LinearPrefixSnapshots()[model]; items.push_back(snapshot);
           while ((int)items.size() > Qwen35LinearPrefixSnapshotMaxRecords()) items.erase(items.begin()); }
-        for (auto &entry : pools)
-            entry.second->pool->Record(snapshot->tokens,entry.second->ids,ctx->PrefixCachePageKeys());
         ctx->intParams["ssd_loaded_len"] = length;
         int copies = 0;
         for (const auto &entry : pools) copies += (int)entry.second->ids.size();
