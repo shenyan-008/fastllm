@@ -45,7 +45,8 @@ namespace fastllm {
         const std::vector<int> &tokens, const std::vector<std::string> &keys,
         int length) const;
     bool PublishDirectPagedPrefix(ResponseContext *context, int length,
-                                  const std::function<bool()> &publish);
+                                  const std::function<bool()> &publish,
+                                  const std::function<void()> &rollback = {});
     void RecordPagedPrefixProducerEvents() override;
     void RecordPagedPrefixProducerEventsOnCurrentThread();
         virtual ~Qwen3_5Model();

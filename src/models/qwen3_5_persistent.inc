@@ -3263,10 +3263,14 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                     // while the SSD payload is assembled. Missing positions
                     // remain -1 and receive fresh GPU pages below.
                     std::vector<int> existing;
-                    if (!convert) {
-                        pool->QueryPagePositions(ctx->currentTokens, existing,
-                                                  ctx->PrefixCachePageKeys(), pages, true);
-                    }
+                    // Conversion changes the payload dtype, not the logical
+                    // page identity. Reuse and pin overlapping L1 pages for
+                    // both native and FP16->FP8 restores; allocating a second
+                    // page for convert=true would make Record replace the old
+                    // trie owner and leave the ledger pointing at a stale GPU
+                    // page if later adoption failed.
+                    pool->QueryPagePositions(ctx->currentTokens, existing,
+                                             ctx->PrefixCachePageKeys(), pages, true);
                     existing.resize(pages, -1);
                     for (int p = 0; p < pages; ++p) {
                         const int page = existing[p] >= 0 ? existing[p] :
@@ -3475,24 +3479,57 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         // The H2D work above is the producer for the newly adopted L1 pages.
         // Record its real stream events before the atomic ledger publication.
         model->RecordPagedPrefixProducerEventsOnCurrentThread();
+        auto rollbackDirectPages = [&]() {
+            // PublishDirectPagedPrefix rolls back trie/ledger state, while the
+            // Import-owned Pages objects own the allocator references. Release
+            // every picked or newly allocated page exactly once and mark it so
+            // ~Pages cannot decrement the same reference again.
+            for (auto &entry : pools) {
+                auto &lease = *entry.second;
+                std::vector<int> held;
+                for (int id : lease.ids) if (id >= 0) held.push_back(id);
+                if (!held.empty()) lease.pool->ReleasePageIndices(held);
+                std::fill(lease.ids.begin(), lease.ids.end(), -1);
+            }
+        };
+        // Reserve the post-adoption snapshot slot before touching GPU/L1.
+        // Once the ledger commits, vector growth must not turn a successful
+        // adoption into an exception that the outer Import catch reports as a
+        // failed restore.
+        {
+            std::lock_guard<std::mutex> lock(Qwen35LinearPrefixSnapshotsMutex());
+            auto &items = Qwen35LinearPrefixSnapshots()[model];
+            items.reserve(Qwen35LinearPrefixSnapshotMaxRecords() + 1);
+        }
         Check(model->PublishDirectPagedPrefix(ctx, length, [&]() {
             for (auto &entry : pools)
                 entry.second->pool->Record(snapshot->tokens, entry.second->ids,
                                            ctx->PrefixCachePageKeys());
             return true;
-        }), "ssd_direct_l1_adoption_failed");
+        }, rollbackDirectPages), "ssd_direct_l1_adoption_failed");
         // Publish only after every page/layer/rank has passed the unified
         // ledger adoption.  A failed import therefore cannot leave a GPU/L2
         // pair visible to a later request.
-        { std::lock_guard<std::mutex> lock(Qwen35LinearPrefixSnapshotsMutex());
-          snapshot->timestamp = ++Qwen35LinearPrefixSnapshotTimestamp();
-          auto &items = Qwen35LinearPrefixSnapshots()[model]; items.push_back(snapshot);
-          while ((int)items.size() > Qwen35LinearPrefixSnapshotMaxRecords()) items.erase(items.begin()); }
-        ctx->intParams["ssd_loaded_len"] = length;
-        int copies = 0;
-        for (const auto &entry : pools) copies += (int)entry.second->ids.size();
-        ctx->intParams["ssd_restore_copies"] = copies;
-        ctx->intParams["ssd_source_fp16"] = candidate.kvDtype == "float16";
+        {
+            std::lock_guard<std::mutex> lock(Qwen35LinearPrefixSnapshotsMutex());
+            snapshot->timestamp = ++Qwen35LinearPrefixSnapshotTimestamp();
+            auto &items = Qwen35LinearPrefixSnapshots()[model];
+            items.push_back(snapshot);
+            while ((int)items.size() > Qwen35LinearPrefixSnapshotMaxRecords())
+                items.erase(items.begin());
+        }
+        try {
+            ctx->intParams["ssd_loaded_len"] = length;
+            int copies = 0;
+            for (const auto &entry : pools) copies += (int)entry.second->ids.size();
+            ctx->intParams["ssd_restore_copies"] = copies;
+            ctx->intParams["ssd_source_fp16"] = candidate.kvDtype == "float16";
+        } catch (const std::exception &postCommitError) {
+            // The GPU/L1 adoption is already durable in the runtime ledger;
+            // metadata bookkeeping must not roll it back into a false miss.
+            std::fprintf(stderr, "[Prefix SSD] direct restore metadata warning: %s.\n",
+                         postCommitError.what());
+        }
         // 0925 适配撤回（2026-09-26）：直接接管 ctx->cacheLen 会让回调/打印正确，但绕过模型侧
         // 采纳流程（currentTokens 裁剪、分页缓存接管）导致 Aborted。恢复长度必须由模型侧
         // tryRestorePrefixCache 正常认下来，故此处不再接管。

@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -384,10 +385,13 @@ public:
         if (adoptions.empty()) return false;
         std::lock_guard<std::mutex> lock(mu_);
         std::unordered_set<std::string> seen;
+        std::set<std::pair<const void *, int64_t>> owners;
         std::vector<std::shared_ptr<PageRecord>> records;
         records.reserve(adoptions.size());
         for (const auto &adoption : adoptions) {
             if (!adoption.identity.HasCanonicalFields() || !adoption.manager || adoption.page < 0)
+                return false;
+            if (!owners.insert({adoption.manager, adoption.page}).second)
                 return false;
             const auto key = adoption.identity.CanonicalKey();
             if (!seen.insert(key).second) return false;

@@ -1,9 +1,16 @@
 #include "utils/prefix_cache_page_ledger.h"
 
 #include <cassert>
+#include <stdexcept>
 #include <memory>
 #include <thread>
 #include <vector>
+
+#ifdef assert
+#undef assert
+#endif
+#define assert(condition) \
+    do { if (!(condition)) throw std::runtime_error("page ledger assertion failed: " #condition); } while (0)
 
 using namespace fastllm;
 
@@ -185,6 +192,12 @@ void TestAtomicMultiPoolAdoption() {
     assert(snapshot.runtimeTier == PrefixCacheRuntimeTier::L1 && snapshot.l1Page == 21);
     assert(ledger.Snapshot(second, snapshot));
     assert(snapshot.runtimeTier == PrefixCacheRuntimeTier::L1 && snapshot.l1Page == 22);
+
+    // Two logical pages must never claim the same physical manager/page pair.
+    std::vector<PrefixCachePageLedger::L1Adoption> duplicateOwner = {
+        {first, {}, &managerA, 21, 3, {}, {}},
+        {second, {}, &managerA, 21, 3, {}, {}}};
+    assert(!ledger.CommitL1Batch(duplicateOwner));
 }
 } // namespace
 

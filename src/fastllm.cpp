@@ -6179,7 +6179,13 @@ namespace fastllm {
             if (!this->onRecyclePage) return false;
             callback = this->onRecyclePage;
 
-            while (ready() < count) {
+            // An outstanding ticket is a possible future free page, but it is
+            // not allocatable until its host owner acknowledges the transfer.
+            // Account for both already-pending tickets and tickets dispatched
+            // by this call so one preflight does not evict the whole trie when
+            // only a small number of pages is missing.
+            int inFlight = (int)this->pendingRecycleTickets.size();
+            while (ready() + inFlight < count) {
                 int victim = -1;
                 bool victimIsLeaf = false;
                 for (int i = 0; i < (int)this->triePages.size(); ++i) {
@@ -6235,6 +6241,7 @@ namespace fastllm {
                 ++this->evictionEpoch;
                 this->pageRefCount[pageIndex] = 1; // migration lease
                 callbacks.emplace_back(pageIndex, ticket->pageHash, std::move(ticket));
+                ++inFlight;
             }
         }
         for (auto &entry : callbacks) {
