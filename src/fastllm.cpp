@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cfloat>
 #include <climits>
+#include <stdexcept>
 #include <thread>
 #include <algorithm>
 #include <atomic>
@@ -6014,7 +6015,17 @@ namespace fastllm {
 
     void PagedCacheManager::SetMaxPages(int maxPages) {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+        if (!this->pendingRecycleTickets.empty()) {
+            throw std::runtime_error("PagedCacheManager::SetMaxPages: recycle still pending");
+        }
         this->maxPages = maxPages;
+        this->deferredRecycleEnabled = false;
+        this->recycleReservePage = -1;
+        this->nextRecycleSerial = 0;
+        this->pendingRecycleTickets.clear();
+        this->pendingRecyclePages.clear();
+        this->quarantinedRecyclePages.clear();
+        this->failedRecycleSerials.clear();
         this->freePages.clear();
         this->triePages.clear();
         this->freePagesSet.clear();
@@ -6035,6 +6046,73 @@ namespace fastllm {
         this->trieRoot = new CacheTrieNode();
         // 【一本账·淘汰世代】整池重置 = 全部前缀一次性消失
         this->evictionEpoch++;
+    }
+
+    void PagedCacheManager::EnableDeferredRecycle() {
+        std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+        if (this->deferredRecycleEnabled) return;
+
+        this->deferredRecycleEnabled = true;
+        if (this->recycleReservePage < 0 && !this->freePages.empty()) {
+            this->recycleReservePage = this->freePages.back();
+            this->freePages.pop_back();
+            this->freePagesSet.erase(this->recycleReservePage);
+            this->pageRefCount[this->recycleReservePage] = 0;
+        }
+    }
+
+    void PagedCacheManager::DisableDeferredRecycle() {
+        std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+        this->deferredRecycleEnabled = false;
+        // A migration ticket may still be in flight.  It owns its victim
+        // page until CompleteRecyclePage; only the unused replacement reserve
+        // can safely return to the ordinary free pool here.
+        if (this->recycleReservePage >= 0) {
+            const int reserve = this->recycleReservePage;
+            this->recycleReservePage = -1;
+            if (!this->pendingRecyclePages.count(reserve) &&
+                !this->quarantinedRecyclePages.count(reserve) &&
+                this->freePagesSet.insert(reserve).second) {
+                this->freePages.push_back(reserve);
+            }
+        }
+    }
+
+    void PagedCacheManager::CompleteRecyclePage(
+            const std::shared_ptr<RecycleTicket> &ticket, bool success) {
+        if (!ticket) return;
+        std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+
+        auto it = this->pendingRecycleTickets.find(ticket->serial);
+        if (it == this->pendingRecycleTickets.end() ||
+            it->second.ticket != ticket || it->second.pageIndex != ticket->pageIndex ||
+            it->second.pageHash != ticket->pageHash ||
+            ticket->pageIndex < 0 || ticket->pageIndex >= this->maxPages) {
+            // Completion is deliberately idempotent.  A stale/duplicate
+            // ticket must never alter a page that has since been reused.
+            return;
+        }
+        const int pageIndex = ticket->pageIndex;
+        this->pendingRecycleTickets.erase(it);
+        this->pendingRecyclePages.erase(pageIndex);
+
+        // The victim's refcount is the migration lease installed by
+        // GetUnusedPageIndex.  It must be released only after the host owner
+        // has acknowledged the D2H transfer.
+        this->pageRefCount[pageIndex] = 0;
+        if (!success) {
+            this->quarantinedRecyclePages.insert(pageIndex);
+            this->failedRecycleSerials.insert(ticket->serial);
+            return;
+        }
+
+        if (this->deferredRecycleEnabled && this->recycleReservePage < 0) {
+            this->recycleReservePage = pageIndex;
+            return;
+        }
+        if (this->freePagesSet.insert(pageIndex).second) {
+            this->freePages.push_back(pageIndex);
+        }
     }
 
     // 从 Trie 中移除一个叶子节点，断开父子关系并清理映射
@@ -6068,16 +6146,20 @@ namespace fastllm {
     }
 
     int PagedCacheManager::GetUnusedPageIndex(bool pick, bool onlyFree) {
-        std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+        std::unique_lock<std::mutex> guard(this->pageIndexLocker);
         // Background prefetch may use spare pages but must never evict the
         // primary GPU cache. Admission and reservation are atomic here.
         if (onlyFree && this->freePages.empty()) return -1;
+        const bool deferredProtocol = this->deferredRecycleEnabled &&
+                                      (bool)this->onRecyclePage;
 
         // 尝试将 triePages 中已不在 Trie 中的 stale 条目迁移到 freePages
         while (this->freePages.empty() && !this->triePages.empty()) {
             int candidate = this->triePages.back();
             auto it = this->pageToTrieNode.find(candidate);
-            if (it == this->pageToTrieNode.end()) {
+            if (it == this->pageToTrieNode.end() &&
+                !this->pendingRecyclePages.count(candidate) &&
+                !this->quarantinedRecyclePages.count(candidate)) {
                 // 页面已不在 Trie 中，迁移到 freePages
                 this->triePages.pop_back();
                 this->triePagesSet.erase(candidate);
@@ -6088,18 +6170,30 @@ namespace fastllm {
             }
         }
 
+        if (this->freePages.empty() && this->triePages.empty() &&
+            this->deferredRecycleEnabled && this->recycleReservePage >= 0) {
+            const int pageIndex = this->recycleReservePage;
+            if (!pick) return pageIndex;
+            this->recycleReservePage = -1;
+            this->pageRefCount[pageIndex] = 1;
+            return pageIndex;
+        }
         if (this->freePages.empty() && this->triePages.empty()) {
+            if (deferredProtocol) {
+                throw std::runtime_error(
+                    "capacity_unavailable: paged recycle has no replacement page");
+            }
             ErrorInFastLLM("PagedCacheManager::GetUnusedPageIndex: no page can be use.\n");
         }
 
-        int pageIndex;
         if (!this->freePages.empty()) {
-            pageIndex = this->freePages.back();
+            const int pageIndex = this->freePages.back();
             if (pick) {
                 this->freePages.pop_back();
                 this->freePagesSet.erase(pageIndex);
                 this->pageRefCount[pageIndex] = 1;
             }
+            return pageIndex;
         } else {
             // Reuse the existing trie and timestamps: reclaim the least
             // recently used eligible leaf (SGLang radix-cache LRU). A read
@@ -6108,9 +6202,13 @@ namespace fastllm {
             bool victimIsLeaf = false;
             for (int i = 0; i < (int)this->triePages.size(); ++i) {
                 const int candidate = this->triePages[i];
-                if (this->pageRefCount[candidate] != 0 ||
-                    !this->triePagesSet.count(candidate)) continue;
+                if (candidate < 0 || candidate >= this->maxPages ||
+                    this->pageRefCount[candidate] != 0 ||
+                    !this->triePagesSet.count(candidate) ||
+                    this->pendingRecyclePages.count(candidate) ||
+                    this->quarantinedRecyclePages.count(candidate)) continue;
                 auto found = this->pageToTrieNode.find(candidate);
+                if (deferredProtocol && found == this->pageToTrieNode.end()) continue;
                 const bool leaf = found == this->pageToTrieNode.end() ||
                                   found->second->children.empty();
                 if (victim == -1 || (leaf && !victimIsLeaf) ||
@@ -6121,17 +6219,39 @@ namespace fastllm {
                 }
             }
             if (victim == -1) {
+                if (deferredProtocol) {
+                    throw std::runtime_error(
+                        "capacity_unavailable: paged recycle has no replacement page");
+                }
                 ErrorInFastLLM("PagedCacheManager::GetUnusedPageIndex: all pages are pinned.\n");
             }
-            pageIndex = this->triePages[victim];
+            const int pageIndex = this->triePages[victim];
             if (!pick) return pageIndex;
-            this->triePages[victim] = this->triePages.back();
-            this->triePages.pop_back();
-            this->triePagesSet.erase(pageIndex);
             auto found = this->pageToTrieNode.find(pageIndex);
-            if (found != this->pageToTrieNode.end()) {
+            if (found != this->pageToTrieNode.end() && deferredProtocol) {
                 CacheTrieNode *node = found->second;
-                if (this->onRecyclePage) this->onRecyclePage(pageIndex, node->pageHash);
+                const uint64_t pageHash = node->pageHash;
+                std::function<void(int, uint64_t,
+                                   const std::shared_ptr<RecycleTicket>&)> callback =
+                    this->onRecyclePage;
+                auto ticket = std::make_shared<RecycleTicket>();
+                ticket->pageIndex = pageIndex;
+                ticket->pageHash = pageHash;
+                ticket->parentHash = node->parent == nullptr ? 0 : node->parent->pageHash;
+                uint64_t pageOrdinal = 0;
+                for (CacheTrieNode *cursor = node; cursor != nullptr && cursor->parent != nullptr;
+                     cursor = cursor->parent) ++pageOrdinal;
+                ticket->pageOrdinal = pageOrdinal == 0 ? 0 : pageOrdinal - 1;
+                ticket->serial = ++this->nextRecycleSerial;
+                PendingRecycle pending;
+                pending.ticket = ticket;
+                pending.pageIndex = pageIndex;
+                pending.pageHash = pageHash;
+                this->pendingRecycleTickets.emplace(ticket->serial, pending);
+                this->pendingRecyclePages.insert(pageIndex);
+                this->triePages[victim] = this->triePages.back();
+                this->triePages.pop_back();
+                this->triePagesSet.erase(pageIndex);
                 if (node->children.empty()) {
                     RemoveTrieLeaf(node, pageIndex, this->pageToTrieNode);
                 } else {
@@ -6141,15 +6261,69 @@ namespace fastllm {
                     this->pageToTrieNode.erase(found);
                 }
                 ++this->evictionEpoch;
+                this->pageRefCount[pageIndex] = 1; // migration lease
+                const int replacement = this->recycleReservePage;
+                if (replacement >= 0) {
+                    this->recycleReservePage = -1;
+                    this->pageRefCount[replacement] = 1;
+                }
+                guard.unlock();
+                bool callbackFailed = false;
+                try {
+                    callback(pageIndex, pageHash, ticket);
+                } catch (...) {
+                    callbackFailed = true;
+                    this->CompleteRecyclePage(ticket, false);
+                    if (replacement >= 0) this->ReleasePageIndex(replacement);
+                }
+                if (replacement < 0) {
+                    throw std::runtime_error(
+                        "capacity_unavailable: paged recycle has no replacement page");
+                }
+                if (callbackFailed) {
+                    throw std::runtime_error(
+                        "capacity_unavailable: paged recycle callback failed");
+                }
+                bool completedFailure = false;
+                {
+                    std::lock_guard<std::mutex> stateGuard(this->pageIndexLocker);
+                    completedFailure = this->failedRecycleSerials.count(ticket->serial) != 0;
+                }
+                if (completedFailure) {
+                    this->ReleasePageIndex(replacement);
+                    throw std::runtime_error(
+                        "capacity_unavailable: paged recycle failed");
+                }
+                return replacement;
+            } else {
+                this->triePages[victim] = this->triePages.back();
+                this->triePages.pop_back();
+                this->triePagesSet.erase(pageIndex);
+                if (found != this->pageToTrieNode.end()) {
+                    CacheTrieNode *node = found->second;
+                    if (node->children.empty()) {
+                        RemoveTrieLeaf(node, pageIndex, this->pageToTrieNode);
+                    } else {
+                        // Descendants can have independent active read/store
+                        // leases. Release only this page; preserve their nodes.
+                        node->pageId = -1;
+                        this->pageToTrieNode.erase(found);
+                    }
+                    ++this->evictionEpoch;
+                }
+                this->pageRefCount[pageIndex] = 1;
+                return pageIndex;
             }
-
-            this->pageRefCount[pageIndex] = 1;
         }
-        return pageIndex;
+        return -1;
     }
 
     void PagedCacheManager::ReleasePageIndex(int pageIndex) {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+        if (pageIndex < 0 || pageIndex >= this->maxPages ||
+            this->pendingRecyclePages.count(pageIndex) ||
+            this->quarantinedRecyclePages.count(pageIndex) ||
+            this->recycleReservePage == pageIndex) return;
         this->pageRefCount[pageIndex]--;
         if (this->pageRefCount[pageIndex] <= 0) {
             this->pageRefCount[pageIndex] = 0;
@@ -6170,6 +6344,10 @@ namespace fastllm {
     void PagedCacheManager::ReleasePageIndices(const std::vector<int> &pageIndices) {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
         for (int pageIndex : pageIndices) {
+            if (pageIndex < 0 || pageIndex >= this->maxPages ||
+                this->pendingRecyclePages.count(pageIndex) ||
+                this->quarantinedRecyclePages.count(pageIndex) ||
+                this->recycleReservePage == pageIndex) continue;
             this->pageRefCount[pageIndex]--;
             if (this->pageRefCount[pageIndex] <= 0) {
                 this->pageRefCount[pageIndex] = 0;
@@ -6194,6 +6372,19 @@ namespace fastllm {
     }
 
     void PagedCacheManager::PickLocked(const std::vector<int> &pageIds) {
+        for (int pageIndex : pageIds) {
+            if (pageIndex < 0 || pageIndex >= this->maxPages ||
+                this->pendingRecyclePages.count(pageIndex) ||
+                this->quarantinedRecyclePages.count(pageIndex) ||
+                this->recycleReservePage == pageIndex ||
+                (this->pageRefCount[pageIndex] == 0 &&
+                 !this->freePagesSet.count(pageIndex) &&
+                 !this->triePagesSet.count(pageIndex) &&
+                 this->pageToTrieNode.find(pageIndex) == this->pageToTrieNode.end())) {
+                throw std::runtime_error(
+                    "capacity_unavailable: paged cache page is no longer available");
+            }
+        }
         bool needRebuildFree = false, needRebuildTrie = false;
         for (int pageIndex : pageIds) {
             this->pageRefCount[pageIndex]++;
@@ -6270,6 +6461,13 @@ namespace fastllm {
             const std::string extra = extraKeys == nullptr ? std::string() : (*extraKeys)[i];
             h = HashPrefixExtra(h, extra);
             int pid = pages[i];
+            if (pid < 0 || pid >= this->maxPages ||
+                this->pendingRecyclePages.count(pid) ||
+                this->quarantinedRecyclePages.count(pid) ||
+                this->recycleReservePage == pid) {
+                throw std::runtime_error(
+                    "capacity_unavailable: paged cache page is no longer available");
+            }
 
             auto it = cur->children.find(h);
             CacheTrieNode *child;

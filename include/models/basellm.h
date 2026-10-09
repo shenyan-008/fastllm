@@ -40,10 +40,22 @@ namespace fastllm {
         enum Component : unsigned { FullAttentionKV = 1, LinearState = 2, SpeculativeState = 4 };
         enum LoadState : unsigned { Unknown = 0, Loading = 1, Ready = 2,
                                     Resident = 3, Failed = 4 };
+        enum RuntimeTier : unsigned { TierNone = 0, TierL1 = 1, TierL2 = 2,
+                                      TierMigrating = 3 };
+        enum RuntimeState : unsigned { RuntimeUnknown = 0, RuntimeResident = 1,
+                                       RuntimeReclaimPending = 2,
+                                       RuntimePromotePending = 3,
+                                       RuntimeEvictPending = 4 };
+        enum DurableState : unsigned { DurableNone = 0, DurableWritePending = 1,
+                                       DurableReady = 2, DurableFailed = 3 };
         std::string key, identity, provenance;
         int length = 0;
         unsigned requiredComponents = FullAttentionKV;
         unsigned gpuComponents = 0, hostComponents = 0, ssdComponents = 0;
+        RuntimeTier runtimeTier = TierNone;
+        RuntimeState runtimeState = RuntimeUnknown;
+        DurableState durableState = DurableNone;
+        uint64_t runtimeLease = 0;
         LoadState loadingState = Unknown;
         bool gpuReady() const { return (gpuComponents & requiredComponents) == requiredComponents; }
         bool hostReady() const { return (hostComponents & requiredComponents) == requiredComponents; }

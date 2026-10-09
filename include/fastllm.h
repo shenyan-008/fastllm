@@ -755,14 +755,46 @@ namespace fastllm {
             // 每个页面的引用计数
             std::vector<int> pageRefCount;
 
+            // Deferred recycle transfers a victim out of the GPU cache while
+            // retaining a migration lease until the spill owner completes.
+            struct RecycleTicket {
+                int pageIndex = -1;
+                uint64_t pageHash = 0;
+                uint64_t parentHash = 0;
+                uint64_t pageOrdinal = 0;
+                uint64_t serial = 0;
+            };
+
+            bool deferredRecycleEnabled = false;
+            int recycleReservePage = -1;
+            uint64_t nextRecycleSerial = 0;
+            struct PendingRecycle {
+                std::shared_ptr<RecycleTicket> ticket;
+                int pageIndex = -1;
+                uint64_t pageHash = 0;
+            };
+            std::unordered_map<uint64_t, PendingRecycle> pendingRecycleTickets;
+            std::unordered_set<int> pendingRecyclePages;
+            std::unordered_set<int> quarantinedRecyclePages;
+            std::unordered_set<uint64_t> failedRecycleSerials;
+
             // 【回收前钩子，2026-10-05 用户令"一步一步脚踏实地 + 允许参考业界成熟方案"】
             // 位置与职责照抄 vLLM 的 `OffloadingManager`（vllm/v1/kv_offload/base.py:234）：
             // 页池不认识模型、也不认识"内存层"，所以**只负责在回收一页之前问一声**；
             // 由模型层（qwen3_5）注册进来的回调去决定要不要把内容搬走、搬到哪。
             // 用户要求第 2 步 = "显存腾位置时搬进内存（不许扔）"，这里就是那个"腾位置"的出口。
             // **未注册时什么都不做** ⇒ 行为与既有实现逐字节相同（零行为变更）。
-            // 参数：(页号, 该页身份 pageHash)。页内容由注册方自行从 cudaData 取。
-            std::function<void(int, uint64_t)> onRecyclePage;
+            // 参数：(页号, 该页身份 pageHash, 迁移 ticket)。页内容由注册方
+            // 自行从 cudaData 取；迁移完成后必须调用 CompleteRecyclePage。
+            std::function<void(int, uint64_t, const std::shared_ptr<RecycleTicket>&)> onRecyclePage;
+
+            // EnableDeferredRecycle reserves one GPU page for the next victim
+            // migration.  The reserve is intentionally absent from freePages
+            // and therefore absent from FreePageCount().
+            void EnableDeferredRecycle();
+            void DisableDeferredRecycle();
+            void CompleteRecyclePage(const std::shared_ptr<RecycleTicket> &ticket,
+                                     bool success);
 
             // 【页写好就通知，2026-10-05 用户令"立刻马上修正"】
             // 为什么必须在这个时刻、而不是回收时刻：<br>

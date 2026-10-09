@@ -115,9 +115,6 @@ namespace fastllm {
     static void Qwen35FinishSpillWrite(const std::shared_ptr<Qwen35SpillState> &spill,
         const std::vector<std::shared_ptr<Qwen35PrefixWriteStatus>> &statuses, bool durable,
         std::vector<std::shared_ptr<void>> owners = {});
-    static bool Qwen35StoreHostKV(Qwen3_5Model *model, ResponseContext *context, int length,
-                                  int layer, int side, int rank, const std::vector<uint8_t> &bytes,
-                                  DataType type, int pageLen, int heads, int dim);
 
 #ifdef USE_CUDA
     // Query the existing SM70 backend without including CUDA runtime types in

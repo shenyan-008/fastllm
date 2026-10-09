@@ -8,6 +8,7 @@
 #include "cmath"
 #include "utils/persistent_worker_group.h"
 #include "utils/image_embedding_cache.h"
+#include "utils/prefix_cache_page_ledger.h"
 
 #include <array>
 #include <atomic>
@@ -30,10 +31,15 @@ namespace fastllm {
     std::shared_ptr<Qwen35PersistentCache> persistentPrefixCache;
     public:
     std::shared_ptr<Qwen35SpillState> pagedSpillState;
+    std::shared_ptr<PrefixCachePageLedger> pagedPageLedger =
+        std::make_shared<PrefixCachePageLedger>();
     Qwen3_5Model (); // 构造函数
     // 第 2 步-2：把"回收前搬进内存"的搬运函数挂到各个 KV 页池上（实现在 qwen3_5.cpp）。
     void InstallPagedSpillHooks();
     void PreparePagedSpillPrefix(ResponseContext *context, bool background = false);
+    int QueryPagedSpillPrefix(ResponseContext *context, int maxTokens) const;
+    bool PromotePagedSpillPrefix(ResponseContext *context, int wantTokens,
+                                 bool background = false);
     void RecordPagedSpillEvents();
         virtual ~Qwen3_5Model();
         // ---- SSD 持久前缀缓存覆写（移植自源仓库 qwen3_5.h:126-131）----

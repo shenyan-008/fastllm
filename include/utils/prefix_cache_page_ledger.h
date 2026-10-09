@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -197,6 +198,46 @@ public:
         return it == pages_.end() ? RecordHandle() : RecordHandle(it->second);
     }
 
+    // Read-only runtime query. It returns only resident, contiguous pages in a
+    // single identity stream; no promotion, lease, or SSD import is triggered.
+    std::vector<RecordHandle> Query(const PrefixCachePageIdentity &first,
+                                    size_t maxPages = std::numeric_limits<size_t>::max()) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        std::vector<RecordHandle> result;
+        if (maxPages == 0) return result;
+        PrefixCachePageIdentity expected = first;
+        for (size_t count = 0; count < maxPages; ++count) {
+            auto it = pages_.find(expected.CanonicalKey());
+            if (it == pages_.end()) break;
+            const auto &record = *it->second;
+            if (record.runtimeState != PrefixCacheRuntimeState::RESIDENT ||
+                (record.runtimeTier != PrefixCacheRuntimeTier::L1 &&
+                 record.runtimeTier != PrefixCacheRuntimeTier::L2)) break;
+            result.emplace_back(it->second);
+            PrefixCachePageIdentity next;
+            bool found = false;
+            for (const auto &entry : pages_) {
+                const auto &candidate = *entry.second;
+                const bool ordinalContiguous =
+                    record.identity.pageOrdinal == 0 || candidate.identity.pageOrdinal == 0 ||
+                    candidate.identity.pageOrdinal == record.identity.pageOrdinal + 1;
+                if (candidate.identity.SameStream(first) &&
+                    ordinalContiguous &&
+                    candidate.identity.parentHash == record.identity.pageHash &&
+                    candidate.runtimeState == PrefixCacheRuntimeState::RESIDENT &&
+                    (candidate.runtimeTier == PrefixCacheRuntimeTier::L1 ||
+                     candidate.runtimeTier == PrefixCacheRuntimeTier::L2)) {
+                    next = candidate.identity;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) break;
+            expected = std::move(next);
+        }
+        return result;
+    }
+
     bool Snapshot(const PrefixCachePageIdentity &identity, PrefixCachePageSnapshot &out) const {
         auto handle = Find(identity);
         if (!handle) return false;
@@ -373,12 +414,17 @@ public:
         root.identity = checkpointIdentity;
         root.generation = existing == checkpoints_.end() ? 1 : existing->second.generation + 1;
         root.sequence = sequence == 0 ? nextCheckpointSequence_++ : sequence;
+        if (sequence != 0 && sequence >= nextCheckpointSequence_) nextCheckpointSequence_ = sequence + 1;
         root.state = CheckpointState::WRITE_PENDING;
         root.writerActive = true;
         std::unordered_set<std::string> seen;
         for (const auto &identity : pages) {
             if (!identity.HasCanonicalFields() || !seen.insert(identity.CanonicalKey()).second) return 0;
             root.pages.push_back(identity);
+        }
+        // Validate the complete list before creating any page records. A failed
+        // registration must not leave behind write-pending entries.
+        for (const auto &identity : root.pages) {
             auto it = pages_.find(identity.CanonicalKey());
             if (it == pages_.end()) {
                 auto record = std::make_shared<PageRecord>();
@@ -393,6 +439,13 @@ public:
         }
         checkpoints_[key] = std::move(root);
         return checkpoints_[key].generation;
+    }
+
+    uint64_t RegisterCheckpoint(const std::string &key,
+                                const PrefixCachePageIdentity &checkpointIdentity,
+                                const std::vector<PrefixCachePageIdentity> &pages,
+                                uint64_t sequence = 0) {
+        return RegisterCheckpoint(key, checkpointIdentity.CanonicalKey(), pages, sequence);
     }
 
     bool FinishCheckpoint(const std::string &key, const std::string &checkpointIdentity,
@@ -422,6 +475,13 @@ public:
         return true;
     }
 
+    bool FinishCheckpoint(const std::string &key,
+                          const PrefixCachePageIdentity &checkpointIdentity,
+                          uint64_t generation, bool success,
+                          const std::string &reason = std::string()) {
+        return FinishCheckpoint(key, checkpointIdentity.CanonicalKey(), generation, success, reason);
+    }
+
     bool EraseCheckpoint(const std::string &key, const std::string &checkpointIdentity) {
         std::lock_guard<std::mutex> lock(mu_);
         auto it = checkpoints_.find(key);
@@ -439,6 +499,11 @@ public:
             }
         }
         return true;
+    }
+
+    bool EraseCheckpoint(const std::string &key,
+                         const PrefixCachePageIdentity &checkpointIdentity) {
+        return EraseCheckpoint(key, checkpointIdentity.CanonicalKey());
     }
 
     bool SetCheckpointActivity(const std::string &key, const std::string &checkpointIdentity,
