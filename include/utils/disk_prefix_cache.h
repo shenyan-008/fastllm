@@ -25,6 +25,8 @@ public:
     // the complete manifest has been visited. Returning false cancels at an
     // object boundary; an absent observer leaves writer/adopt reads unchanged.
     using ReadProgress = std::function<bool(uint64_t, uint64_t)>;
+    using CheckpointReclaimPredicate =
+        std::function<bool(const std::string &key, const std::string &identity)>;
     static constexpr int Version = 4;
     static constexpr size_t ChunkBytes = 8 << 20;
     static constexpr size_t MaxMetadataBytes = 64 << 20;
@@ -158,6 +160,10 @@ public:
     // unregisters this instance. Capture external owners weakly.
     void SetCheckpointEraseCallback(
         std::function<void(const std::string &key, const std::string &identity)> callback);
+    // Metadata-only safety gate used by the unified page ledger. Returning
+    // false keeps a live checkpoint out of FIFO retirement; callbacks must not
+    // perform I/O or reenter this store. Empty unregisters this cache instance.
+    void SetCheckpointReclaimPredicate(CheckpointReclaimPredicate predicate);
     // The Python/C API passes the startup identity through thread-local memory,
     // not environment variables (large manifests would exceed execve limits).
     static void SetStartupManifest(const std::string &manifest);
@@ -267,15 +273,22 @@ public:
     // and live roots, then atomically replacing the old one.
     bool Compact(std::string &error);
     // Opaque read lease: protects this checkpoint from FIFO retirement until
-    // released. The token holds a per-root shared lease; callers should also
-    // hold the store lifecycle lease while accessing object bytes.
+    // released. The token holds per-root and store lifecycle shared leases.
     std::shared_ptr<void> PinCheckpoint(const std::string &key,
                                       const std::string &identity, std::string &error,
                                       bool drain = true) const;
-    // The subscription expires with the returned token or its weak lifetime.
+    // The subscription expires with the returned token or store lifetime.
     // Same callback restrictions as DiskPrefixCache::SetCheckpointEraseCallback.
     std::shared_ptr<void> ObserveCheckpointErases(
         std::function<void(const std::string &, const std::string &)> callback);
+    std::shared_ptr<void> ObserveCheckpointReclaims(
+        DiskPrefixCache::CheckpointReclaimPredicate predicate);
+    // Compact copies these exact existing objects even if no live root owns
+    // them yet. The lease is cross-process and does not pin the entire store.
+    class ObjectLease;
+    std::shared_ptr<ObjectLease> BeginObjectLease(std::string &error) const;
+    bool ExtendObjectLease(const std::shared_ptr<ObjectLease> &lease,
+                           const std::vector<std::string> &hashes, std::string &error) const;
     uint64_t LiveCheckpoints() const;
     uint64_t LiveBytes() const;
     // S2-5a：control.log 的**真实物理占用字节数**（此前 CapacityStatus 拿 live 冒充
@@ -379,6 +392,12 @@ public:
                       bool keepEquivalent,
                       std::vector<std::pair<std::string, std::string>> &&staged,
                       std::string &error, std::function<void(bool)> completion);
+    bool SubmitStaged(const std::string &key, const std::string &identity,
+                      const std::string &defaultFamily, DiskPrefixCache::Json state,
+                      bool keepEquivalent,
+                      std::vector<std::pair<std::string, std::string>> &&staged,
+                      std::string &error, std::function<void(bool)> completion,
+                      std::shared_ptr<ObjectLease> objectLease);
     // 诊断用（只读）：某个对象摘要是否已在对象表里。用于区分
     // "对象从未落盘" 与 "对象在库里、只是本次 Load 的清单没带它"。
     bool HasObject(const std::string &hash) const;
@@ -437,6 +456,9 @@ private:
                           const std::string *checkpointMetadata = nullptr);
     bool RebuildIndexBareLocked(std::string &error);
     bool CompactLocked(std::string &error);
+    bool PreparePhysicalCapacityLocked(const std::string &key, const std::string &identity,
+        const std::vector<Object> &objects, const std::string *metadata,
+        std::string &error);
 public:
     // Durable key/value metadata (startup identity, cost profile, ...).
     bool PutMetadata(const std::string &key, const std::string &value, std::string &error);

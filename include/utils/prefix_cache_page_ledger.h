@@ -9,7 +9,6 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
-#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -72,7 +71,8 @@ struct PrefixCachePageIdentity {
 
     bool HasCanonicalFields() const {
         return !model.empty() && !family.empty() && !provenance.empty() &&
-               !dtype.empty() && !layout.empty() && !pageHash.empty();
+               !dtype.empty() && !layout.empty() && !pageHash.empty() &&
+               !side.empty();
     }
 
     bool SameStream(const PrefixCachePageIdentity &other) const {
@@ -140,6 +140,15 @@ public:
         bool Valid() const { return ledgerId != 0 && serial != 0; }
     };
 
+    struct L1Adoption {
+        PrefixCachePageIdentity identity;
+        Lease lease;
+        const void *manager = nullptr;
+        int64_t page = -1;
+        uint64_t generation = 0;
+        std::shared_ptr<void> h2dEvent;
+    };
+
     enum class CheckpointState { WRITE_PENDING, DURABLE, FAILED, ERASED };
     struct CheckpointSnapshot {
         std::string key;
@@ -153,7 +162,8 @@ public:
         std::string failureReason;
     };
 
-    PrefixCachePageLedger() : ledgerId_(NextLedgerId()) {}
+    explicit PrefixCachePageLedger(size_t maxRecords = 262144)
+        : ledgerId_(NextLedgerId()), maxRecords_(std::max<size_t>(1, maxRecords)) {}
     PrefixCachePageLedger(const PrefixCachePageLedger &) = delete;
     PrefixCachePageLedger &operator=(const PrefixCachePageLedger &) = delete;
 
@@ -189,13 +199,18 @@ public:
         record->activeLeaseSerial = 0;
         record->activeLeaseKind = PrefixCacheLeaseKind::NONE;
         record->failureReason.clear();
+        TrimInactiveLocked();
         return true;
     }
 
     RecordHandle Find(const PrefixCachePageIdentity &identity) const {
         std::lock_guard<std::mutex> lock(mu_);
         auto it = pages_.find(identity.CanonicalKey());
-        return it == pages_.end() ? RecordHandle() : RecordHandle(it->second);
+        // Return an immutable snapshot copy.  Returning the mutable backing
+        // object through shared_ptr<const> would still race with a writer after
+        // the mutex is released.
+        return it == pages_.end() ? RecordHandle() :
+            std::make_shared<PageRecord>(*it->second);
     }
 
     // Read-only runtime query. It returns only resident, contiguous pages in a
@@ -213,7 +228,7 @@ public:
             if (record.runtimeState != PrefixCacheRuntimeState::RESIDENT ||
                 (record.runtimeTier != PrefixCacheRuntimeTier::L1 &&
                  record.runtimeTier != PrefixCacheRuntimeTier::L2)) break;
-            result.emplace_back(it->second);
+            result.emplace_back(std::make_shared<PageRecord>(*it->second));
             PrefixCachePageIdentity next;
             bool found = false;
             for (const auto &entry : pages_) {
@@ -360,6 +375,58 @@ public:
         return true;
     }
 
+    // Validate the complete publication before changing any record.  Multiple
+    // pools/layers must not leave the first page committed when a later lease
+    // is stale or an H2D/Record verification has failed.
+    bool CommitL1Batch(const std::vector<L1Adoption> &adoptions) {
+        if (adoptions.empty()) return false;
+        std::lock_guard<std::mutex> lock(mu_);
+        std::unordered_set<std::string> seen;
+        std::vector<std::shared_ptr<PageRecord>> records;
+        records.reserve(adoptions.size());
+        for (const auto &adoption : adoptions) {
+            if (!adoption.identity.HasCanonicalFields() || !adoption.manager || adoption.page < 0)
+                return false;
+            const auto key = adoption.identity.CanonicalKey();
+            if (!seen.insert(key).second) return false;
+            auto it = pages_.find(key);
+            std::shared_ptr<PageRecord> record;
+            if (adoption.lease.Valid()) {
+                if (adoption.lease.key != key ||
+                    !ValidateLeaseLocked(adoption.lease, PrefixCacheLeaseKind::PROMOTION, record))
+                    return false;
+            } else if (it != pages_.end()) {
+                record = it->second;
+                if (record->failureQuarantined || record->activeLeaseSerial != 0 ||
+                    record->runtimeTier == PrefixCacheRuntimeTier::L2 ||
+                    record->runtimeTier == PrefixCacheRuntimeTier::MIGRATING ||
+                    (record->runtimeTier == PrefixCacheRuntimeTier::L1 &&
+                     (record->l1Manager != adoption.manager || record->l1Page != adoption.page)))
+                    return false;
+            } else {
+                record = std::make_shared<PageRecord>();
+                record->identity = adoption.identity;
+            }
+            records.emplace_back(std::move(record));
+        }
+        for (size_t index = 0; index < adoptions.size(); ++index) {
+            const auto &adoption = adoptions[index];
+            auto &record = *records[index];
+            record.runtimeTier = PrefixCacheRuntimeTier::L1;
+            record.runtimeState = PrefixCacheRuntimeState::RESIDENT;
+            record.l1Manager = adoption.manager;
+            record.l1Page = adoption.page;
+            record.l1Generation = adoption.generation;
+            record.h2dEvent = adoption.h2dEvent;
+            record.d2hEvent.reset();
+            record.l2HostAllocation = 0;
+            ConsumeLeaseLocked(record);
+            pages_[adoption.identity.CanonicalKey()] = records[index];
+        }
+        TrimInactiveLocked();
+        return true;
+    }
+
     bool AbortPromotion(const Lease &lease, const std::string &reason = std::string()) {
         std::lock_guard<std::mutex> lock(mu_);
         std::shared_ptr<PageRecord> record;
@@ -375,6 +442,33 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         auto it = pages_.find(identity.CanonicalKey());
         return it != pages_.end() && CanEvictLocked(*it->second);
+    }
+
+    // The storage layer owns object reachability/reader handles.  The ledger
+    // only vetoes an ERASE when this root is still actively writing/reading or
+    // is the sole durable recovery root for a resident-less page.
+    bool CanEraseCheckpoint(const std::string &key, const std::string &checkpointIdentity) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = checkpoints_.find(key);
+        if (it == checkpoints_.end() || it->second.identity != checkpointIdentity ||
+            it->second.state != CheckpointState::DURABLE || it->second.writerActive ||
+            it->second.activeReaders != 0) return false;
+        for (const auto &identity : it->second.pages) {
+            auto pageIt = pages_.find(identity.CanonicalKey());
+            if (pageIt == pages_.end()) continue;
+            const auto &record = *pageIt->second;
+            if (record.activeLeaseSerial != 0 || record.runtimeRefCount != 0 ||
+                record.runtimeTier == PrefixCacheRuntimeTier::MIGRATING ||
+                record.failureQuarantined) return false;
+            if (record.runtimeTier == PrefixCacheRuntimeTier::NONE &&
+                record.durableCheckpointRoots.size() <= 1) return false;
+        }
+        return true;
+    }
+
+    bool CanEraseCheckpoint(const std::string &key,
+                            const PrefixCachePageIdentity &checkpointIdentity) const {
+        return CanEraseCheckpoint(key, checkpointIdentity.CanonicalKey());
     }
 
     Lease BeginEviction(const PrefixCachePageIdentity &identity) {
@@ -438,6 +532,8 @@ public:
             }
         }
         checkpoints_[key] = std::move(root);
+        TrimInactiveLocked();
+        TrimCheckpointRecordsLocked();
         return checkpoints_[key].generation;
     }
 
@@ -466,12 +562,14 @@ public:
             if (pageIt == pages_.end()) continue;
             auto &record = *pageIt->second;
             if (success) {
-                record.durableCheckpointRoots.insert(key);
+                if (std::find(record.durableCheckpointRoots.begin(), record.durableCheckpointRoots.end(), key) ==
+                    record.durableCheckpointRoots.end()) record.durableCheckpointRoots.push_back(key);
             } else if (record.durableCheckpointRoots.empty()) {
                 record.durableState = PrefixCacheDurableState::FAILED;
             }
             RefreshDurableStateLocked(record);
         }
+        TrimCheckpointRecordsLocked();
         return true;
     }
 
@@ -494,10 +592,12 @@ public:
         for (const auto &identity : it->second.pages) {
             auto pageIt = pages_.find(identity.CanonicalKey());
             if (pageIt != pages_.end()) {
-                pageIt->second->durableCheckpointRoots.erase(key);
+                auto &roots = pageIt->second->durableCheckpointRoots;
+                roots.erase(std::remove(roots.begin(), roots.end(), key), roots.end());
                 RefreshDurableStateLocked(*pageIt->second);
             }
         }
+        TrimCheckpointRecordsLocked();
         return true;
     }
 
@@ -544,6 +644,14 @@ public:
             if (safe && (best == nullptr || root.sequence < best->sequence)) best = &root;
         }
         return best == nullptr ? std::string() : best->key;
+    }
+
+    // Drop only records with no runtime owner, lease, reference, durable root,
+    // or quarantine.  This keeps the identity index bounded without erasing a
+    // page that could still be recovered or is still referenced in flight.
+    size_t TrimInactive(size_t target = 0) {
+        std::lock_guard<std::mutex> lock(mu_);
+        return TrimInactiveLocked(target);
     }
 
 private:
@@ -613,6 +721,47 @@ private:
         return false;
     }
 
+    size_t TrimInactiveLocked(size_t target = 0) {
+        const size_t limit = target == 0 ? maxRecords_ : std::max<size_t>(1, target);
+        size_t removed = 0;
+        while (pages_.size() > limit) {
+            auto victim = pages_.end();
+            for (auto it = pages_.begin(); it != pages_.end(); ++it) {
+                const auto &record = *it->second;
+                if (record.runtimeTier == PrefixCacheRuntimeTier::NONE &&
+                    record.runtimeRefCount == 0 && record.activeLeaseSerial == 0 &&
+                    !record.failureQuarantined && record.durableCheckpointRoots.empty() &&
+                    record.durableState != PrefixCacheDurableState::WRITE_PENDING) {
+                    victim = it;
+                    break;
+                }
+            }
+            if (victim == pages_.end()) break;
+            pages_.erase(victim);
+            ++removed;
+        }
+        return removed;
+    }
+
+    size_t TrimCheckpointRecordsLocked() {
+        size_t removed = 0;
+        while (checkpoints_.size() > maxCheckpoints_) {
+            auto victim = checkpoints_.end();
+            for (auto it = checkpoints_.begin(); it != checkpoints_.end(); ++it) {
+                if ((it->second.state == CheckpointState::ERASED ||
+                     it->second.state == CheckpointState::FAILED) &&
+                    !it->second.writerActive && it->second.activeReaders == 0) {
+                    victim = it;
+                    break;
+                }
+            }
+            if (victim == checkpoints_.end()) break;
+            checkpoints_.erase(victim);
+            ++removed;
+        }
+        return removed;
+    }
+
     static CheckpointSnapshot ToSnapshot(const CheckpointRecord &record) {
         CheckpointSnapshot out;
         out.key = record.key;
@@ -632,6 +781,8 @@ private:
     uint64_t nextLease_ = 0;
     uint64_t nextToken_ = 0;
     uint64_t nextCheckpointSequence_ = 1;
+    size_t maxRecords_ = 262144;
+    size_t maxCheckpoints_ = 65536;
     std::unordered_map<std::string, std::shared_ptr<PageRecord>> pages_;
     std::unordered_map<uint64_t, std::string> runtimeTokens_;
     std::unordered_map<std::string, CheckpointRecord> checkpoints_;

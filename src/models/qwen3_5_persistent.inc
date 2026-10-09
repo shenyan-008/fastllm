@@ -938,6 +938,9 @@ class Qwen35PersistentCache {
             Check(Dtype(model->kvCacheDataType) != "unsupported","ssd_unsupported_kv_encoding");
             family = baseFamily;
             identity = DiskPrefixCache::Digest(baseFamily + ":target-state-v4:" + Dtype(model->kvCacheDataType));
+            model->pagedCacheModelIdentity = identity;
+            model->pagedCacheFamilyIdentity = family;
+            model->pagedCacheLayout = RuntimeLayout().dump();
             if (!configuredIdentity.empty()) {
                 Check(DiskPrefixCache::IsDigest(configuredIdentity) &&
                           configuredIdentity == identity,

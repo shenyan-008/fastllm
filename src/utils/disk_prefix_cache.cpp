@@ -225,6 +225,78 @@ struct Lease {
     Lease &operator=(const Lease &) = delete;
 };
 
+// One locked manifest per active writer, rather than a lifecycle lock held for
+// an entire long request or one fd per KV object. Compact reads active manifests
+// under the short lifecycle exclusion and preserves exactly their hashes.
+struct V4ObjectLeaseState {
+    fs::path path;
+    int fd = -1;
+    std::mutex mutex;
+    std::set<std::string> hashes;
+    explicit V4ObjectLeaseState(const fs::path &root) {
+        path = root / (".object-lease-" + Unique());
+        fd = open(path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+        Check(fd >= 0, "v4_object_lease_open");
+        if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            close(fd); fd = -1;
+            throw std::runtime_error("v4_object_lease_lock");
+        }
+    }
+    ~V4ObjectLeaseState() {
+        if (fd >= 0) { flock(fd, LOCK_UN); close(fd); }
+        std::error_code ignored;
+        fs::remove(path, ignored);
+    }
+    void Add(const std::vector<std::string> &incoming) {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (const auto &hash : incoming) {
+            Check(DiskPrefixCache::IsDigest(hash), "v4_object_lease_digest");
+            if (!hashes.insert(hash).second) continue;
+            const std::string line = hash + "\n";
+            const off_t end = lseek(fd, 0, SEEK_END);
+            Check(end >= 0, "v4_object_lease_seek");
+            WriteExact(fd, line.data(), line.size(), uint64_t(end));
+        }
+    }
+};
+
+bool V4CollectObjectLeases(const fs::path &root, std::set<std::string> &keep,
+                          std::string &error) {
+    for (const auto &entry : fs::directory_iterator(root)) {
+        if (entry.path().filename().string().rfind(".object-lease-", 0) != 0) continue;
+        const int fd = open(entry.path().c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) { if (errno == ENOENT) continue; error = "v4_object_lease_open"; return false; }
+        const int locked = flock(fd, LOCK_EX | LOCK_NB);
+        if (locked == 0) { flock(fd, LOCK_UN); close(fd); continue; } // no active owner
+        if (errno != EWOULDBLOCK && errno != EAGAIN) {
+            close(fd); error = "v4_object_lease_lock"; return false;
+        }
+        struct stat info{};
+        if (fstat(fd, &info) != 0 || info.st_size < 0) {
+            close(fd); error = "v4_object_lease_stat"; return false;
+        }
+        // Manifest growth is serialized by the lifecycle lease. Read bounded
+        // batches so a long writer never needs a checkpoint-sized allocation.
+        char block[65 * 256];
+        uint64_t offset = 0;
+        while (offset < uint64_t(info.st_size)) {
+            const size_t count = size_t(std::min<uint64_t>(sizeof(block), uint64_t(info.st_size)-offset));
+            if (count % 65 != 0) { close(fd); error = "v4_object_lease_torn"; return false; }
+            ReadExact(fd, block, count, offset);
+            for (size_t cursor = 0; cursor < count; cursor += 65) {
+                const std::string hash(block + cursor, 64);
+                if (block[cursor+64] != '\n' || !DiskPrefixCache::IsDigest(hash)) {
+                    close(fd); error = "v4_object_lease_digest"; return false;
+                }
+                keep.insert(hash);
+            }
+            offset += count;
+        }
+        close(fd);
+    }
+    return true;
+}
+
 struct Statement {
     sqlite3_stmt *value = nullptr;
     sqlite3 *db = nullptr;
@@ -664,6 +736,7 @@ struct DiskPrefixCache::Impl {
     bool v4Mode = false;
     std::shared_ptr<DiskPrefixV4Store> v4;
     std::shared_ptr<void> eraseObserver;
+    std::shared_ptr<void> reclaimPredicate;
     std::atomic<bool> healthy{true},stopping{false},needsMaintenance{false};
     std::thread maintenance;
     std::mutex maintenanceMutex;
@@ -1458,6 +1531,7 @@ struct DiskPrefixCache::WriteSession::State {
     std::set<std::string> pendingHashes;
     Refs verified,pinsToPublish;
     std::vector<std::pair<std::string,std::string>> v4Chunks;
+    std::shared_ptr<DiskPrefixV4Store::ObjectLease> objectLease;
     explicit State(std::shared_ptr<Impl> owner_):owner(std::move(owner_)) {}
     void Flush();
     void EnsureBudget(uint64_t required);
@@ -1477,10 +1551,9 @@ struct DiskPrefixCache::ReadSession::State {
         std::set<uint64_t> verifiedRecords;
     };
     std::shared_ptr<Impl> owner;
-    Lease lease;
+    std::unique_ptr<Lease> lease;
     std::unique_ptr<Database> database;
     std::map<std::string,std::string> v4Objects;
-    std::shared_ptr<void> checkpointLease;
     // B1（2026-10-05，用户批准）：本会话是否走的是「清单-only」加载。
     // 只有元数据、没有载荷 ⇒ 一旦有人拿它去 ReadMany，必须**当场 fail-closed**，
     // 而不是抛出含义模糊的 invalid_chunk_reference（见 ReadMany 的守卫）。
@@ -1492,9 +1565,14 @@ struct DiskPrefixCache::ReadSession::State {
     std::vector<std::shared_ptr<CachedGroup>> cachedGroups;
     // v4 mode has no v3 catalog and no v3 lease file; opening them would fail
     // (or wrongly create the legacy layout), so both are conditional.
-    explicit State(std::shared_ptr<Impl> owner_):owner(std::move(owner_)),
-        lease(owner->v4Mode?(fs::path(owner->v4->Root())/".lifecycle"):(owner->root/".lease"),LOCK_SH) {
-        if (!owner->v4Mode) database.reset(new Database(owner->dbPath));
+    explicit State(std::shared_ptr<Impl> owner_):owner(std::move(owner_)) {
+        // v4 readers acquire short lifecycle/root leases through PinCheckpoint
+        // only after resolving a root. Keeping a session-wide lifecycle lock
+        // would prevent background Compact indefinitely.
+        if (!owner->v4Mode) {
+            lease.reset(new Lease(owner->root/".lease", LOCK_SH));
+            database.reset(new Database(owner->dbPath));
+        }
     }
 };
 void DiskPrefixCache::Require(bool condition,const char *message) { if (!condition) throw std::runtime_error(message); }
@@ -1594,7 +1672,10 @@ DiskPrefixCache::WriteSession DiskPrefixCache::BeginWrite(uint64_t estimate) {
     // A v4 writer must protect referenced bytes with the same lifecycle file
     // used by Compact, and must not create legacy reservations or lease files.
     if (impl->v4Mode) {
-        state->lease.reset(new Lease(fs::path(impl->v4->Root())/".lifecycle",LOCK_SH));
+        std::string leaseError;
+        state->objectLease = impl->v4->BeginObjectLease(leaseError);
+        Check(state->objectLease != nullptr,
+              leaseError.empty()?"v4_object_lease":leaseError.c_str());
         return WriteSession(std::move(state));
     }
     state->writerGate = std::shared_lock<std::shared_mutex>(impl->writerGate);
@@ -1642,6 +1723,11 @@ Json::array DiskPrefixCache::WriteSession::StoreVerified(prefix_write::HashedChu
     Check(chunk.Take(digest,payload),"store_verified_invalid_chunk");
     const size_t count = payload.size();
     state->v4Chunks.push_back({digest,std::move(payload)});
+    if (state->objectLease) {
+        std::string leaseError;
+        Check(state->owner->v4->ExtendObjectLease(state->objectLease, {digest}, leaseError),
+              leaseError.empty()?"v4_object_lease":leaseError.c_str());
+    }
     state->written += count;
     Json::array chunks;
     chunks.emplace_back(Json::object{{"sha256",digest},{"bytes",double(count)}});
@@ -1659,6 +1745,11 @@ Json::array DiskPrefixCache::WriteSession::StoreBytes(size_t bytes,
             read(offset,payload.data(),count);
             const std::string hash=Digest(payload.data(),payload.size());
             state->v4Chunks.push_back({hash,std::move(payload)});
+            if (state->objectLease) {
+                std::string leaseError;
+                Check(state->owner->v4->ExtendObjectLease(state->objectLease, {hash}, leaseError),
+                      leaseError.empty()?"v4_object_lease":leaseError.c_str());
+            }
             state->written+=count;
             chunks.emplace_back(Json::object{{"sha256",hash},{"bytes",double(count)}});
             offset+=count;
@@ -1823,7 +1914,8 @@ bool DiskPrefixCache::WriteSession::CommitTracked(const std::string &key,const J
         staged.swap(state->v4Chunks);
         std::string v4Error;
         if (!owner->v4->SubmitStaged(key,owner->identity,owner->family,value,keepEquivalent,
-                                     std::move(staged),v4Error,std::move(completion))) {
+                                     std::move(staged),v4Error,std::move(completion),
+                                     std::move(state->objectLease))) {
             Check(false,v4Error.empty()?"v4_commit_submit_failed":v4Error.c_str());
         }
         return true;
@@ -1893,8 +1985,9 @@ Json DiskPrefixCache::ReadSession::LoadInternal(const std::string &key,const std
     Check(IsDigest(id),"invalid_checkpoint_identity");
     if (state->owner->v4Mode) {
         std::string leaseError;
-        state->checkpointLease=state->owner->v4->PinCheckpoint(key,id,leaseError,!publishedOnly);
-        Check(state->checkpointLease != nullptr,
+        std::shared_ptr<void> checkpointLease =
+            state->owner->v4->PinCheckpoint(key,id,leaseError,!publishedOnly);
+        Check(checkpointLease != nullptr,
               leaseError.empty()?"v4_checkpoint_lease":leaseError.c_str());
         state->v4Objects.clear();
         // B1：记下本会话的加载口径，供 ReadMany 守卫使用（防止把清单当字节用）。
@@ -2333,6 +2426,14 @@ void DiskPrefixCache::SetCheckpointEraseCallback(
     impl->eraseObserver=callback
         ? impl->v4->ObserveCheckpointErases(std::move(callback)) : nullptr;
 }
+void DiskPrefixCache::SetCheckpointReclaimPredicate(CheckpointReclaimPredicate predicate) {
+    if (!impl->v4Mode || !impl->v4) {
+        impl->reclaimPredicate.reset();
+        return;
+    }
+    impl->reclaimPredicate=predicate
+        ? impl->v4->ObserveCheckpointReclaims(std::move(predicate)) : nullptr;
+}
 void DiskPrefixCache::PutMetadata(const std::string &key,const Json &value) {
     Check(!key.empty() && key.size()<=1024 && value.is_object(),"invalid_cache_metadata");
     if (impl->v4Mode) {
@@ -2372,9 +2473,8 @@ Json DiskPrefixCache::CapacityStatus() const {
         // S2-5a：physical_bytes 必须是 control.log 的**真实物理占用**（旧实现把 live 当
         // physical 上报，掩盖了日志里已淘汰/未引用对象的垃圾）。同时新增 live_bytes
         // （沿用原 LiveBytes() 值）与 garbage_bytes（physical−live，负数取 0）。
-        // 注意 phase 仍按 live 判定配额，因为当前写路径的配额判据就是 LiveBytes()；
-        // 本期**刻意不把物理配额接进写路径**（Compact/GC 未接线前会导致超配额且无回收
-        // ⇒ fail-closed 打死缓存）。
+        // 写路径同时检查 live admission 与真实 control.log physical bytes；
+        // physical 超限会请求后台 Compact，并向当前请求返回 capacity_unavailable。
         const uint64_t live=impl->v4->LiveBytes();
         const uint64_t physical=impl->v4->PhysicalBytes();
         return Json::object{{"limit_bytes",std::to_string(impl->limit)},
@@ -2382,7 +2482,8 @@ Json DiskPrefixCache::CapacityStatus() const {
             {"live_bytes",std::to_string(live)},
             {"garbage_bytes",std::to_string(physical>live?physical-live:0)},
             {"reserved_bytes","0"},{"shrink_debt","0"},
-            {"phase",live>impl->limit?"shrinking":"ready"},{"policy","fifo-new-write-first"},
+            {"phase",physical>impl->limit?"capacity_unavailable":(live>impl->limit?"shrinking":"ready")},
+            {"policy","fifo-new-write-first"},
             {"storage_format","4"},{"live_checkpoints",std::to_string(impl->v4->LiveCheckpoints())}};
     }
     Lease lease(impl->root/".lease",LOCK_SH); Database db(impl->dbPath);
@@ -2582,14 +2683,25 @@ struct DiskPrefixV4Store::Impl {
     std::unique_ptr<Database> database;
     uint64_t sequence = 0;
     // Runtime readers pin a published checkpoint while its bytes are being
-    // assembled. Admission FIFO skips pinned roots; Compact is additionally
-    // serialized by the lifecycle lease. These are process-local counts since
-    // the lifecycle flock provides the cross-process exclusion boundary.
-    std::mutex pinMutex;
-    std::map<std::string, uint64_t> checkpointPins;
-    uint64_t nextObserver = 1;
-    std::mutex observerMutex;
-    std::map<uint64_t, std::function<void(const std::string &, const std::string &)>> eraseObservers;
+    // assembled. Admission FIFO skips pinned roots; per-root flock files add
+    // the cross-process boundary, while lifecycle protects Compact.
+    struct PinState {
+        std::mutex mutex;
+        std::map<std::string, uint64_t> checkpoints;
+    };
+    struct ObserverState {
+        uint64_t next = 1;
+        std::mutex mutex;
+        std::map<uint64_t, std::function<void(const std::string &, const std::string &)>> callbacks;
+        std::map<uint64_t, DiskPrefixCache::CheckpointReclaimPredicate> predicates;
+    };
+    std::shared_ptr<PinState> pins = std::make_shared<PinState>();
+    std::shared_ptr<ObserverState> observers = std::make_shared<ObserverState>();
+    std::thread compactor;
+    std::mutex compactMutex;
+    std::condition_variable compactCv;
+    bool compactRequested = false;
+    bool compactStopping = false;
     // A recoverable short tail may be read after rebuild, but appending after
     // it can turn a failed rollback into a permanently bad control log.
     // Rebuild sets this flag; live-log writers then fail closed.
@@ -2603,16 +2715,24 @@ struct DiskPrefixV4Store::Impl {
     }
     bool IsPinnedLocked(const std::string &key, const std::string &identity) const {
         const std::string pin = PinKey(key, identity);
-        auto found = checkpointPins.find(pin);
-        return found != checkpointPins.end() && found->second != 0;
+        auto found = pins->checkpoints.find(pin);
+        return found != pins->checkpoints.end() && found->second != 0;
     }
-    void RemovePin(const std::string &key, const std::string &identity) {
-        std::lock_guard<std::mutex> lock(pinMutex);
-        const std::string pin = PinKey(key, identity);
-        auto found = checkpointPins.find(pin);
-        if (found == checkpointPins.end()) return;
-        if (found->second > 1) --found->second;
-        else checkpointPins.erase(found);
+    bool ReclaimAllowed(const std::string &key, const std::string &identity) const {
+        std::vector<DiskPrefixCache::CheckpointReclaimPredicate> predicates;
+        {
+            std::lock_guard<std::mutex> lock(observers->mutex);
+            for (const auto &entry : observers->predicates) predicates.push_back(entry.second);
+        }
+        for (const auto &predicate : predicates) {
+            try {
+                if (predicate && !predicate(key, identity)) return false;
+            } catch (...) {
+                // A failed safety observer must fail closed.
+                return false;
+            }
+        }
+        return true;
     }
     bool OldestUnpinnedRoot(std::string &identity, std::string &key,
                             std::unique_ptr<Lease> &rootLease) {
@@ -2623,6 +2743,7 @@ struct DiskPrefixV4Store::Impl {
             const std::string candidateIdentity = oldest.Text(0);
             const std::string candidateKey = oldest.Text(1);
             if (IsPinnedLocked(candidateKey, candidateIdentity)) continue;
+            if (!ReclaimAllowed(candidateKey, candidateIdentity)) continue;
             try {
                 // Cross-process reader protection: keep the exclusive root
                 // lease until ERASE has updated the catalog. A reader takes
@@ -2732,11 +2853,11 @@ struct DiskPrefixV4Store::Impl {
     void NotifyCheckpointErased(const std::string &key, const std::string &identity) {
         std::vector<std::function<void(const std::string &, const std::string &)>> callbacks;
         {
-            std::lock_guard<std::mutex> lock(observerMutex);
-            for (const auto &entry : eraseObservers) callbacks.push_back(entry.second);
+            std::lock_guard<std::mutex> lock(observers->mutex);
+            for (const auto &entry : observers->callbacks) callbacks.push_back(entry.second);
         }
         // Metadata-only callbacks execute after the catalog mutation and after
-        // observerMutex is released. They must never perform store I/O or
+        // the observer mutex is released. They must never perform store I/O or
         // re-enter the actor; a throwing observer is isolated from durability.
         for (const auto &callback : callbacks) {
             try { if (callback) callback(key, identity); }
@@ -2860,6 +2981,7 @@ struct DiskPrefixV4Store::Impl {
         std::vector<std::pair<std::string,std::string>> staged;  // false：本次暂存对象
         std::string metadata;                     // true：描述符 / false：备菜产出
         std::vector<Object> objects;              // true：已装配对象 / false：备菜产出
+        std::shared_ptr<DiskPrefixV4Store::ObjectLease> objectLease;
         std::shared_ptr<CommitResult> result;     // 受理时即创建（"已受理 ≠ 已持久化"）
         uint64_t acceptNs = 0;
         bool started = false;                     // 备菜线程已开工
@@ -2910,9 +3032,29 @@ struct DiskPrefixV4Store::Impl {
             job();
         }
     }
+    void RequestCompact() {
+        {
+            std::lock_guard<std::mutex> lock(compactMutex);
+            compactRequested = true;
+        }
+        compactCv.notify_one();
+    }
+    void CompactLoop() {
+        std::unique_lock<std::mutex> lock(compactMutex);
+        for (;;) {
+            compactCv.wait(lock, [this] { return compactStopping || compactRequested; });
+            if (compactStopping) return;
+            compactRequested = false;
+            lock.unlock();
+            std::string compactError;
+            RunActor([&] { return owner->CompactLocked(compactError); }, compactError);
+            lock.lock();
+        }
+    }
     void StartActor() {
         actor = std::thread([this] { ActorLoop(); });
         prep = std::thread([this] { PrepLoop(); });   // §⑥ 唯一备菜线程
+        compactor = std::thread([this] { CompactLoop(); });
     }
     void StopActor() {
         // §⑥/§④ 关闭前必须收尾：备菜线程先把"已受理但还没投递"的作业全部备完并投递给
@@ -2925,6 +3067,12 @@ struct DiskPrefixV4Store::Impl {
         }
         actorCv.notify_all();
         if (actor.joinable()) actor.join();
+        {
+            std::lock_guard<std::mutex> lock(compactMutex);
+            compactStopping = true;
+        }
+        compactCv.notify_all();
+        if (compactor.joinable()) compactor.join();
     }
     // 已在 actor 线程上就直接执行（例如 Open 里的重建），否则投递并等待。
     bool RunActor(const std::function<bool()> &job, std::string &error) {
@@ -3126,6 +3274,18 @@ struct DiskPrefixV4Store::Impl {
     // §⑥ 受理：按受理顺序入 FIFO。深度上限 2 —— 满了就先等队首完成并把它收掉腾槽位
     // （这一步同时把队首的失败原样上报，与旧实现在提交入口处抛错的行为一致）。
     bool EnqueuePipeline(const std::shared_ptr<PrepJob> &job, std::string &error) {
+        if (!job->objectLease) {
+            job->objectLease = owner->BeginObjectLease(error);
+            if (!job->objectLease) return false;
+        }
+        std::vector<std::string> leaseHashes;
+        for (const auto &object : job->objects) leaseHashes.push_back(object.hash);
+        for (const auto &item : job->staged) leaseHashes.push_back(item.first);
+        if (!job->state.is_null()) {
+            Refs refs; CollectRefs(job->state, refs);
+            for (const auto &ref : refs) leaseHashes.push_back(ref.first);
+        }
+        if (!owner->ExtendObjectLease(job->objectLease, leaseHashes, error)) return false;
         std::unique_lock<std::mutex> lock(pipelineMutex);
         for (;;) {
             if (pipelineStopping) { error = "v4_prep_stopping"; return false; }
@@ -4210,6 +4370,39 @@ struct DiskPrefixV4Store::Impl {
         const uint64_t bytes = uint64_t(fs::file_size(logPath, sizeError));
         return sizeError ? 0 : bytes;
     }
+    uint64_t ProjectedPhysicalBytes(const std::vector<DiskPrefixV4Store::Object> &objects,
+                                    const std::set<std::string> &existing) const {
+        uint64_t result = PhysicalBytes();
+        uint64_t region = 0;
+        size_t count = 0;
+        auto flush = [&] {
+            if (count == 0) return;
+            result = Add(result, RecordPhysicalBytes(8 + 72 * count + region));
+            region = 0; count = 0;
+        };
+        for (const auto &object : objects) {
+            if (existing.count(object.hash) || object.bytes.empty()) continue;
+            const uint64_t offset = region + ((region % 8) ? (8 - region % 8) : 0);
+            const uint64_t next = offset + object.bytes.size();
+            if (count != 0 && next + 72 * (count + 1) + 16 > kBatchPayloadBudget) flush();
+            const uint64_t aligned = region + ((region % 8) ? (8 - region % 8) : 0);
+            region = aligned + object.bytes.size();
+            ++count;
+        }
+        flush();
+        // Root list/state plus PREPARE, optional metadata, and COMMIT. The
+        // fixed control-record bounds are conservative and never hide physical
+        // growth behind roots.bytes accounting.
+        result = Add(result, RecordPhysicalBytes(8 + 72 * (objects.size() + 1) + 16));
+        result = Add(result, RecordPhysicalBytes(256));
+        result = Add(result, RecordPhysicalBytes(256));
+        return result;
+    }
+};
+
+class DiskPrefixV4Store::ObjectLease : public V4ObjectLeaseState {
+public:
+    explicit ObjectLease(const fs::path &root) : V4ObjectLeaseState(root) {}
 };
 
 DiskPrefixV4Store::DiskPrefixV4Store(std::unique_ptr<Impl> value) : impl(std::move(value)) {
@@ -4526,7 +4719,8 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                 incoming += object.bytes.size() + 128 + 88 + 8;   // 记录头 + 表项 + 对齐
             }
             // R3（W4 批次，2026-10-02 用户批准）：配额压力下**先按 FIFO 淘汰最旧的存活检查点、
-            // 腾出空间再接收新写**，只有在没有可淘汰对象时才 fail-closed（v4_quota_exceeded）。
+            // 腾出空间再接收新写**，只有在没有安全可回收对象时才
+            // fail-closed（capacity_unavailable）。
             // 引用保护（为什么在途检查点不会被误伤）：
             //   · 候选集合是 `roots WHERE live=1`——已经 COMMIT 的存活检查点；本次正在提交的
             //     检查点还没写入 root，根本不在候选里；
@@ -4541,7 +4735,7 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             {
             // Keep pin selection and the ERASE/catalog mutation atomic with
             // respect to a reader acquiring a new checkpoint pin.
-            std::lock_guard<std::mutex> pinLock(impl->pinMutex);
+            std::lock_guard<std::mutex> pinLock(impl->pins->mutex);
             // A retired root can own bytes shared by a newer live root. If
             // the cheap accounting says this write is over quota, repair that
             // cold index before choosing a victim; this prevents shared data
@@ -4567,7 +4761,7 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                             (unsigned long long)impl->quota);
                         std::fflush(stderr);
                     }
-                    error = "v4_quota_exceeded";
+                    error = "capacity_unavailable";
                     evictionNoVictim = true;
                     break;
                 }
@@ -4614,6 +4808,16 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                     (unsigned long long)incoming, (unsigned long long)LiveBytes(),
                     (unsigned long long)impl->quota);
                 std::fflush(stderr);
+            }
+            const uint64_t projectedPhysical = impl->ProjectedPhysicalBytes(objects, existing);
+            if (projectedPhysical > impl->quota) {
+                // Logical ERASE above is allowed on the admission path, but
+                // physical unlink/rewrite belongs to the background compactor.
+                // Do not make the request thread wait for it; retry later after
+                // the durable log has been compacted.
+                impl->RequestCompact();
+                error = "capacity_unavailable";
+                return false;
             }
         }
         impl->quotaNs += NowNs() - quotaStart;
@@ -4904,7 +5108,7 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         std::vector<std::pair<std::string, std::string>> erasedAfterCommit;
         bool evictionAppendFailed = false;
         {
-        std::lock_guard<std::mutex> pinLock(impl->pinMutex);
+        std::lock_guard<std::mutex> pinLock(impl->pins->mutex);
         if (impl->quota > 0 && LiveBytes() > impl->quota) {
             std::string accountingError;
             if (!impl->RecomputeLiveBytesForQuota(accountingError)) {
@@ -6109,6 +6313,15 @@ bool DiskPrefixV4Store::SubmitStaged(const std::string &key, const std::string &
                                      bool keepEquivalent,
                                      std::vector<std::pair<std::string,std::string>> &&staged,
                                      std::string &error, std::function<void(bool)> completion) {
+    return SubmitStaged(key, identity, defaultFamily, std::move(state), keepEquivalent,
+                        std::move(staged), error, std::move(completion), {});
+}
+bool DiskPrefixV4Store::SubmitStaged(const std::string &key, const std::string &identity,
+                                     const std::string &defaultFamily, DiskPrefixCache::Json state,
+                                     bool keepEquivalent,
+                                     std::vector<std::pair<std::string,std::string>> &&staged,
+                                     std::string &error, std::function<void(bool)> completion,
+                                     std::shared_ptr<ObjectLease> objectLease) {
     error.clear();
     // §⑥ 请求线程只做移交：状态 Json 与暂存分块入 FIFO 后立即返回"已受理"。
     std::lock_guard<std::mutex> pipeline(impl->commitPipeline);
@@ -6120,6 +6333,7 @@ bool DiskPrefixV4Store::SubmitStaged(const std::string &key, const std::string &
     job->prepared = false;
     job->state = std::move(state);
     job->staged = std::move(staged);
+    job->objectLease = std::move(objectLease);
     job->result = std::make_shared<Impl::CommitResult>();
     job->result->completion = std::move(completion);
     return impl->EnqueuePipeline(job, error);
@@ -6322,6 +6536,8 @@ std::string DiskPrefixV4Store::Profile(bool drain) const {
         {"sqlite_sync", impl->database ? impl->database->ScalarText("PRAGMA synchronous") : ""},
         {"live_checkpoints", (long long)impl->Scalar("SELECT COUNT(*) FROM roots WHERE live=1")},
         {"live_bytes", (long long)impl->Scalar("SELECT COALESCE(SUM(bytes),0) FROM roots WHERE live=1")},
+        {"physical_bytes", (long long)impl->PhysicalBytes()},
+        {"physical_over_quota", impl->quota > 0 && impl->PhysicalBytes() > impl->quota},
         {"durable_checkpoints_cum", (long long)impl->durableCommits},   // A2：本进程累计落盘检查点数
         {"reused_checkpoints_cum", (long long)impl->reusedCheckpoints.load()},
         {"failed_checkpoints_cum", (long long)impl->failedCheckpoints.load()},
@@ -6772,25 +6988,32 @@ std::shared_ptr<void> DiskPrefixV4Store::PinCheckpoint(const std::string &key,
     std::unique_ptr<Lease> lifecycleLease(new Lease(impl->root / ".lifecycle", LOCK_SH));
     std::unique_ptr<Lease> rootLease;
     {
-        std::lock_guard<std::mutex> pinLock(impl->pinMutex);
+        std::lock_guard<std::mutex> pinLock(impl->pins->mutex);
         rootLease.reset(new Lease(impl->RootLeasePath(key, identity), LOCK_SH));
         Statement query(impl->database->value,
                          "SELECT 1 FROM roots WHERE identity=? AND key=? AND live=1 LIMIT 1");
         query.Text(1, identity); query.Text(2, key);
         if (!query.Row()) { error = "v4_root_missing"; return nullptr; }
-        ++impl->checkpointPins[Impl::PinKey(key, identity)];
+        ++impl->pins->checkpoints[Impl::PinKey(key, identity)];
     }
     struct Guard {
-        std::shared_ptr<Impl> owner;
+        std::shared_ptr<Impl::PinState> pins;
         std::string key, identity;
         std::unique_ptr<Lease> lifecycleLease;
         std::unique_ptr<Lease> rootLease;
     };
-    auto guard = std::shared_ptr<Guard>(new Guard{impl, key, identity,
+    auto guard = std::shared_ptr<Guard>(new Guard{impl->pins, key, identity,
                                                   std::move(lifecycleLease), std::move(rootLease)},
         [](Guard *value) {
             if (value != nullptr) {
-                if (value->owner) value->owner->RemovePin(value->key, value->identity);
+                if (value->pins) {
+                    std::lock_guard<std::mutex> lock(value->pins->mutex);
+                    auto found = value->pins->checkpoints.find(Impl::PinKey(value->key, value->identity));
+                    if (found != value->pins->checkpoints.end()) {
+                        if (found->second > 1) --found->second;
+                        else value->pins->checkpoints.erase(found);
+                    }
+                }
                 delete value;
             }
         });
@@ -6802,21 +7025,71 @@ std::shared_ptr<void> DiskPrefixV4Store::ObserveCheckpointErases(
     if (!callback) return nullptr;
     uint64_t id = 0;
     {
-        std::lock_guard<std::mutex> lock(impl->observerMutex);
-        id = impl->nextObserver++;
-        impl->eraseObservers.emplace(id, std::move(callback));
+        std::lock_guard<std::mutex> lock(impl->observers->mutex);
+        id = impl->observers->next++;
+        impl->observers->callbacks.emplace(id, std::move(callback));
     }
-    struct Guard { std::weak_ptr<Impl> owner; uint64_t id; };
-    auto guard = std::shared_ptr<Guard>(new Guard{impl, id}, [](Guard *value) {
+    struct Guard { std::weak_ptr<Impl::ObserverState> observers; uint64_t id; };
+    auto guard = std::shared_ptr<Guard>(new Guard{impl->observers, id}, [](Guard *value) {
         if (value != nullptr) {
-            if (auto owner = value->owner.lock()) {
-                std::lock_guard<std::mutex> lock(owner->observerMutex);
-                owner->eraseObservers.erase(value->id);
+            if (auto observers = value->observers.lock()) {
+                std::lock_guard<std::mutex> lock(observers->mutex);
+                observers->callbacks.erase(value->id);
             }
             delete value;
         }
     });
     return std::static_pointer_cast<void>(guard);
+}
+
+std::shared_ptr<void> DiskPrefixV4Store::ObserveCheckpointReclaims(
+        DiskPrefixCache::CheckpointReclaimPredicate predicate) {
+    if (!predicate) return nullptr;
+    uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(impl->observers->mutex);
+        id = impl->observers->next++;
+        impl->observers->predicates.emplace(id, std::move(predicate));
+    }
+    struct Guard { std::weak_ptr<Impl::ObserverState> observers; uint64_t id; };
+    auto guard = std::shared_ptr<Guard>(new Guard{impl->observers, id}, [](Guard *value) {
+        if (value != nullptr) {
+            if (auto observers = value->observers.lock()) {
+                std::lock_guard<std::mutex> lock(observers->mutex);
+                observers->predicates.erase(value->id);
+            }
+            delete value;
+        }
+    });
+    return std::static_pointer_cast<void>(guard);
+}
+
+std::shared_ptr<DiskPrefixV4Store::ObjectLease>
+DiskPrefixV4Store::BeginObjectLease(std::string &error) const {
+    error.clear();
+    try {
+        // Only the short manifest mutation excludes Compact. The returned
+        // owner pins its hashes, not every byte in the canonical store.
+        Lease lifecycle(impl->root / ".lifecycle", LOCK_SH);
+        return std::make_shared<ObjectLease>(impl->root);
+    } catch (const std::exception &exception) {
+        error = exception.what();
+        return nullptr;
+    }
+}
+
+bool DiskPrefixV4Store::ExtendObjectLease(const std::shared_ptr<ObjectLease> &lease,
+        const std::vector<std::string> &hashes, std::string &error) const {
+    error.clear();
+    if (!lease) { error = "v4_object_lease_missing"; return false; }
+    try {
+        Lease lifecycle(impl->root / ".lifecycle", LOCK_SH);
+        lease->Add(hashes);
+        return true;
+    } catch (const std::exception &exception) {
+        error = exception.what();
+        return false;
+    }
 }
 
 bool DiskPrefixV4Store::CompactLocked(std::string &error) {
@@ -6826,37 +7099,21 @@ bool DiskPrefixV4Store::CompactLocked(std::string &error) {
         error = "v4_control_uncommitted_tail";
         return false;
     }
-    // Compact must never race an unpublished writer-owned object batch. The
-    // actor serializes catalog writes, but staged bytes can live in the prep
-    // FIFO or in a failed ticket without a live root yet. Refuse the reclaim
-    // operation until those tickets are drained; deleting their hashes would
-    // turn a still-active write into a dangling checkpoint.
-    if (!impl->pendingObjects.empty()) {
-        error = "v4_compact_objects_inflight";
-        return false;
-    }
-    {
-        std::lock_guard<std::mutex> pipelineLock(impl->pipelineMutex);
-        for (const auto &job : impl->pipeline) {
-            if (!job) continue;
-            if (!job->staged.empty() || !job->objects.empty() ||
-                (job->result && !job->result->finished)) {
-                error = "v4_compact_write_inflight";
-                return false;
-            }
-        }
-        for (const auto &job : impl->failedRetainedJobs) {
-            if (job && (!job->staged.empty() || !job->objects.empty())) {
-                error = "v4_compact_failed_write_retained";
-                return false;
-            }
-        }
-    }
     Impl::RootLocks locks;
     if (!impl->AcquireLocks(locks, true, false, error)) return false;
     try {
         // Collect every object reachable from a live root.
         std::set<std::string> keep;
+        // Keep precisely the existing objects leased by active writers,
+        // including jobs with a terminal durable failure. They must not block
+        // reclaiming unrelated retired data for the lifetime of the request.
+        // Nonexistent hashes remain owned in RAM and need no physical copy.
+        if (!V4CollectObjectLeases(impl->root, keep, error)) return false;
+        for (const auto &pending : impl->pendingObjects) keep.insert(pending.hash);
+        for (auto entry = keep.begin(); entry != keep.end();) {
+            if (!impl->HasObject(*entry)) entry = keep.erase(entry);
+            else ++entry;
+        }
         {
             // S2-5a 缺陷修复：压缩会从 0 重排 sequence（见下方 newSequence），若这里不按
             // 旧 sequence 排序，重排后的 FIFO 淘汰顺序就变成任意顺序（等价于随机淘汰）。
@@ -7032,7 +7289,8 @@ bool DiskPrefixV4Store::CompactLocked(std::string &error) {
         // 以 METADATA 记录带过去，否则重建后投影为空（下方投影就丢光了）。
         {
             Statement rows(impl->database->value,
-                           "SELECT identity,key,metadata FROM checkpoints");
+                           "SELECT c.identity,c.key,c.metadata FROM checkpoints c "
+                           "JOIN roots r ON r.identity=c.identity AND r.key=c.key WHERE r.live=1");
             while (rows.Row()) {
                 prefix_v4::MetadataRecord record;
                 record.sequence = ++newSequence;

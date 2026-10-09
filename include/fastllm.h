@@ -746,7 +746,16 @@ namespace fastllm {
             std::unordered_set<int> triePagesSet;
             std::mutex pageIndexLocker;
 
-            int FreePageCount() const { return (int)freePages.size() + (int)triePages.size(); }
+            int FreePageCount() const {
+                if (deferredRecycleEnabled) {
+                    // Trie pages still require a completed D2H/host-owner
+                    // transfer.  The replacement reserve is already a safe
+                    // physical page and is immediately allocatable.
+                    return (int)freePages.size() + (recycleReservePage >= 0 ? 1 : 0);
+                }
+                return (int)freePages.size() + (int)triePages.size();
+            }
+            int ReadyFreePageCount() const { return FreePageCount(); }
 
             // 每个页面的使用时间戳
             std::vector<long long> pageTimestamp;
@@ -762,7 +771,13 @@ namespace fastllm {
                 uint64_t pageHash = 0;
                 uint64_t parentHash = 0;
                 uint64_t pageOrdinal = 0;
+                std::string extraKey;
+                uint64_t generation = 0;
+                std::shared_ptr<void> producerEvent;
                 uint64_t serial = 0;
+                bool terminal = false;
+                bool success = false;
+                std::string failureReason;
             };
 
             bool deferredRecycleEnabled = false;
@@ -777,6 +792,7 @@ namespace fastllm {
             std::unordered_set<int> pendingRecyclePages;
             std::unordered_set<int> quarantinedRecyclePages;
             std::unordered_set<uint64_t> failedRecycleSerials;
+            std::unordered_map<uint64_t, std::shared_ptr<RecycleTicket>> failedRecycleTickets;
 
             // 【回收前钩子，2026-10-05 用户令"一步一步脚踏实地 + 允许参考业界成熟方案"】
             // 位置与职责照抄 vLLM 的 `OffloadingManager`（vllm/v1/kv_offload/base.py:234）：
@@ -789,12 +805,16 @@ namespace fastllm {
             std::function<void(int, uint64_t, const std::shared_ptr<RecycleTicket>&)> onRecyclePage;
 
             // EnableDeferredRecycle reserves one GPU page for the next victim
-            // migration.  The reserve is intentionally absent from freePages
-            // and therefore absent from FreePageCount().
+            // migration. The reserve is absent from freePages but counted by
+            // deferred FreePageCount because it is safe to allocate.
             void EnableDeferredRecycle();
             void DisableDeferredRecycle();
             void CompleteRecyclePage(const std::shared_ptr<RecycleTicket> &ticket,
-                                     bool success);
+                                     bool success, const char *failureReason = nullptr);
+            // Dispatch only the missing number of victim transfers.  No
+            // condition-variable wait occurs here: false requires scheduler
+            // retry after the worker completes host ownership.
+            bool PrepareFreePages(int count);
 
             // 【页写好就通知，2026-10-05 用户令"立刻马上修正"】
             // 为什么必须在这个时刻、而不是回收时刻：<br>
@@ -838,6 +858,10 @@ namespace fastllm {
             void Query(const std::vector<int> &tokens, std::vector<int> &cachedPageIds,
                        const std::vector<std::string> *extraKeys = nullptr,
                        QueryResult *out = nullptr, bool pick = false);
+            void QueryPagePositions(const std::vector<int> &tokens,
+                                    std::vector<int> &pageIds,
+                                    const std::vector<std::string> *extraKeys = nullptr,
+                                    int maxPages = -1, bool pick = false);
             // 页账本的"淘汰世代"：任何时候有页因为"给别的请求腾地方"而离开 Trie 就 +1
             // （叶子淘汰、子树淘汰、整池重置）。只在 pageIndexLocker 内自增，单向前进。
             // 用途：让模型侧能说清"这份快照写完之后，页账本被淘汰过几次"（**只观测、不作废**

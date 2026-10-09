@@ -33,6 +33,7 @@ namespace fastllm {
     std::shared_ptr<Qwen35SpillState> pagedSpillState;
     std::shared_ptr<PrefixCachePageLedger> pagedPageLedger =
         std::make_shared<PrefixCachePageLedger>();
+    std::string pagedCacheModelIdentity, pagedCacheFamilyIdentity, pagedCacheLayout;
     Qwen3_5Model (); // 构造函数
     // 第 2 步-2：把"回收前搬进内存"的搬运函数挂到各个 KV 页池上（实现在 qwen3_5.cpp）。
     void InstallPagedSpillHooks();
@@ -40,6 +41,11 @@ namespace fastllm {
     int QueryPagedSpillPrefix(ResponseContext *context, int maxTokens) const;
     bool PromotePagedSpillPrefix(ResponseContext *context, int wantTokens,
                                  bool background = false);
+    std::vector<PrefixCachePageIdentity> DescribePagedPrefixPages(
+        const std::vector<int> &tokens, const std::vector<std::string> &keys,
+        int length) const;
+    bool PublishDirectPagedPrefix(ResponseContext *context, int length,
+                                  const std::function<bool()> &publish);
     void RecordPagedSpillEvents();
         virtual ~Qwen3_5Model();
         // ---- SSD 持久前缀缓存覆写（移植自源仓库 qwen3_5.h:126-131）----
