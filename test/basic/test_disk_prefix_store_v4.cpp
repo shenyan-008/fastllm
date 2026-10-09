@@ -1029,8 +1029,11 @@ static void eraseTombstoneCorruptionFailsClosed(const fs::path &root) {
     const std::string identity = DiskPrefixCache::Digest("erase-identity");
     const std::string ka = DiskPrefixCache::Digest("erase-ka");
     const std::string kb = DiskPrefixCache::Digest("erase-kb");
-    const uint64_t quota = MeasureTwoCompactedPhysical(
-        root / "erase-sizing", {a}, {b}, true) + 4096;
+    // Size the quota for the newest root only. Measuring two live roots would
+    // leave enough physical room for the second commit and would never emit
+    // the ERASE record this test is intended to corrupt.
+    const uint64_t quota = MeasureCompactedPhysical(
+        root / "erase-sizing", {b}, true) + 4096;
     {
         auto store = DiskPrefixV4Store::Open(root.string(), quota, error);
         CHECK(store != nullptr);
@@ -3259,7 +3262,7 @@ static void routeBRebuildIndexRestoresBlocksProjection(const fs::path &root) {
 
 // 用例 6：Compact 保留链可达块、回收未引用块。
 // 配额刻意只装得下一个检查点：A（8 块）先提交，B（16 块、与 A 不共享）提交时把 A FIFO 淘汰；
-// 此后 A 的块不再被任何检查点引用，Compact 必须回收它们，而 B 的链仍逐块可达。
+// 物理配额压力先撤销 A，再 Compact 回收 A 的块；重试写入 B 后，B 的链仍逐块可达。
 static void routeBCompactKeepsReachableBlocksReclaimsUnreferenced(const fs::path &root) {
     RouteBAssumeDefaultBlockTokens();
     const std::string identity = DiskPrefixCache::Digest("routeb-compact-identity");
@@ -3269,31 +3272,24 @@ static void routeBCompactKeepsReachableBlocksReclaimsUnreferenced(const fs::path
     const RouteBPayload payloadA = MakeRouteBPayload(16, "routeb-compact-a");   // 8 块
     const RouteBPayload payloadB = MakeRouteBPayload(32, "routeb-compact-b");   // 16 块（不共享）
 
-    // 先在隔离目录量出两个检查点各自的 LiveBytes（= roots.bytes = 本次新写对象字节和），
-    // 再据此选“只装得下一个”的配额：quota = S_B + S_A/4。提交按 LiveBytes+incoming 预约，
-    // 于是第二次提交必然淘汰 A，而对象表开销（216B/条）远小于 S_A/4，B 不会被自己挤掉。
-    uint64_t bytesA = 0, bytesB = 0;
+    // 物理配额必须按一个已 Compact 的 B 检查点量取；LiveBytes 只代表
+    // 可达对象字节，不能用来推导 control.log 的真实占用。
+    uint64_t quota = 0;
     {
         std::string error;
-        auto sizing = DiskPrefixV4Store::Open((root / "sizing").string(), 1ull << 40, error);
+        auto sizing = DiskPrefixV4Store::Open((root / "routeb-b-sizing").string(), 1ull << 40, error);
         CHECK(sizing != nullptr);
         if (!sizing) return;
         uint64_t sequence = 0;
-        CHECK(SubmitRouteBCheckpoint(*sizing, keyA, identity, family,
-                                     MakeRouteBState(family, payloadA.length, "routeb-compact-a", payloadA.kv),
-                                     payloadA.staged, &sequence, error));
-        bytesA = sizing->LiveBytes();
         CHECK(SubmitRouteBCheckpoint(*sizing, keyB, identity, family,
                                      MakeRouteBState(family, payloadB.length, "routeb-compact-b", payloadB.kv),
                                      payloadB.staged, &sequence, error));
-        const uint64_t total = sizing->LiveBytes();
-        CHECK(total > bytesA);
-        bytesB = total - bytesA;
+        CHECK(sizing->Compact(error));
+        quota = sizing->PhysicalBytes() + 4096;
     }
-    CHECK(bytesA > 0 && bytesB > 0);
-    const uint64_t quota = bytesB + bytesA / 4;
-    std::fprintf(stderr, "[routeb-compact] measured S_A=%llu S_B=%llu quota=%llu\n",
-                 (unsigned long long)bytesA, (unsigned long long)bytesB, (unsigned long long)quota);
+    CHECK(quota > 0);
+    std::fprintf(stderr, "[routeb-compact] measured B_physical_quota=%llu\n",
+                 (unsigned long long)quota);
 
     const fs::path catalog = root / "v4" / "catalog.sqlite3";
     const fs::path log = root / "v4" / "control.log";
@@ -3314,22 +3310,28 @@ static void routeBCompactKeepsReachableBlocksReclaimsUnreferenced(const fs::path
         CHECK(tipA == ExpectedRouteBChainTip(payloadA.kv));
         CHECK(RouteBCountBlockRows(catalog) == 8);
 
-        CHECK(SubmitRouteBCheckpoint(*store, keyB, identity, family,
-                                     MakeRouteBState(family, payloadB.length, "routeb-compact-b", payloadB.kv),
-                                     payloadB.staged, &sequence, error));
-        CHECK(store->LiveCheckpoints() == 1);   // A 已被 FIFO 淘汰
+        CHECK(!SubmitRouteBCheckpoint(*store, keyB, identity, family,
+                                      MakeRouteBState(family, payloadB.length, "routeb-compact-b", payloadB.kv),
+                                      payloadB.staged, &sequence, error));
+        CHECK(error == "capacity_unavailable");
+        CHECK(store->LiveCheckpoints() == 0);   // A 已被 ERASE，物理空间待 Compact
         std::vector<std::string> objects;
         CHECK(!store->Load(keyA, identity, objects, error));
         CHECK(error == "v4_root_missing");
-        int blocksB = 0;
-        CHECK(RouteBStateObjectBytes(*store, identity, keyB, &tipB, &blocksB) > 0);
-        CHECK(blocksB == 16);
-        CHECK(RouteBCountBlockRows(catalog) == 24);   // A 的 8 行此刻仍在投影里
-
         const uint64_t beforeCompact = uint64_t(fs::file_size(log));
         CHECK(store->Compact(error));
         const uint64_t afterCompact = uint64_t(fs::file_size(log));
-        CHECK(afterCompact < beforeCompact);          // 未引用块被回收 ⇒ 日志变小
+        CHECK(afterCompact < beforeCompact);          // A 的未引用块被物理回收
+
+        CHECK(SubmitRouteBCheckpoint(*store, keyB, identity, family,
+                                     MakeRouteBState(family, payloadB.length, "routeb-compact-b", payloadB.kv),
+                                     payloadB.staged, &sequence, error));
+        CHECK(store->LiveCheckpoints() == 1);
+        int blocksB = 0;
+        CHECK(RouteBStateObjectBytes(*store, identity, keyB, &tipB, &blocksB) > 0);
+        CHECK(blocksB == 16);
+        CHECK(RouteBCountBlockRows(catalog) == 16);
+
         std::string details;
         CHECK(store->SelfCheckManifest(details) == 0);
         CHECK(RouteBCountBlockRows(catalog) == 16);   // 只剩 B 的 16 块

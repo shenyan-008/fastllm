@@ -33,6 +33,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <limits>
 #include <set>
 #include <shared_mutex>
 #include <stdexcept>
@@ -4143,9 +4144,12 @@ struct DiskPrefixV4Store::Impl {
     static constexpr uint64_t kBatchPayloadBudget =
         fastllm::prefix_v4::kMaxPackedPayloadBytes - (1ull << 20);
 
-    // 保守上界：对象表按 72 B/条（与 v4 编码器逐条开销一致），对象之间 8 B 对齐补位，末尾再留 16 B。
+    // 物理预估与 v4 对象表编码保持一致：每项 88 B，表和对象区域按格式对齐。
     static uint64_t ProjectedBatchPayload(uint64_t bytes, size_t count) {
-        return bytes + 72ull * (count + 1) + 8ull * (count + 1) + 16ull;
+        // EncodeObjectTable uses 16 + 88 * count bytes. Keep the estimate in
+        // lockstep with the format encoder; the old 72-byte estimate could
+        // admit an over-sized batch and fail only after objects were staged.
+        return bytes + 88ull * count + 8ull * count + 32ull;
     }
 
     // 把 batch[begin, begin+count) 对应的对象写成**一条** OBJECT_BATCH 记录，并登记 catalog。
@@ -4371,32 +4375,71 @@ struct DiskPrefixV4Store::Impl {
         return sizeError ? 0 : bytes;
     }
     uint64_t ProjectedPhysicalBytes(const std::vector<DiskPrefixV4Store::Object> &objects,
-                                    const std::set<std::string> &existing) const {
+                                    const std::set<std::string> &existing,
+                                    const std::string &key,
+                                    const std::string *checkpointMetadata) const {
         uint64_t result = PhysicalBytes();
+        std::vector<uint64_t> objectPayloads;
+        std::set<std::string> accounted;
+        auto addObject = [&](const std::string &hash, uint64_t bytes) {
+            if (hash.empty() || bytes == 0 || existing.count(hash) ||
+                !accounted.insert(hash).second) return;
+            objectPayloads.push_back(bytes);
+        };
+        for (const auto &pending : pendingObjects)
+            addObject(pending.hash, pending.bytes.size());
+        for (const auto &object : objects) {
+            if (!object.bytes.empty()) addObject(object.hash, object.bytes.size());
+        }
+        // The normal format stores an object-list root as one more object;
+        // Route B's state object is already part of `objects` and needs no
+        // synthetic root allocation.
+        const bool chainRoot = checkpointMetadata != nullptr &&
+            checkpointMetadata->find("\"chain_tip\"") != std::string::npos;
+        if (!chainRoot) {
+            std::vector<ObjectListEntry> list;
+            list.reserve(objects.size());
+            for (const auto &object : objects) {
+                const uint64_t bytes = object.bytes.empty() ? object.bytesSize : object.bytes.size();
+                if (bytes == 0) return std::numeric_limits<uint64_t>::max();
+                list.push_back({object.kind, bytes, object.hash});
+            }
+            const std::vector<char> encoded = EncodeObjectList(list);
+            const std::string rootText(encoded.data(), encoded.size());
+            addObject(DiskPrefixCache::Digest(rootText), rootText.size());
+        }
         uint64_t region = 0;
         size_t count = 0;
+        const auto align8 = [](uint64_t value) {
+            return value + ((value % 8) ? (8 - value % 8) : 0);
+        };
         auto flush = [&] {
             if (count == 0) return;
-            result = Add(result, RecordPhysicalBytes(8 + 72 * count + region));
+            const uint64_t table = 16ull + 88ull * count;
+            result = Add(result, RecordPhysicalBytes(
+                align8(table) + region));
             region = 0; count = 0;
         };
-        for (const auto &object : objects) {
-            if (existing.count(object.hash) || object.bytes.empty()) continue;
+        for (const uint64_t bytes : objectPayloads) {
             const uint64_t offset = region + ((region % 8) ? (8 - region % 8) : 0);
-            const uint64_t next = offset + object.bytes.size();
-            if (count != 0 && next + 72 * (count + 1) + 16 > kBatchPayloadBudget) flush();
-            const uint64_t aligned = region + ((region % 8) ? (8 - region % 8) : 0);
-            region = aligned + object.bytes.size();
+            const uint64_t next = offset + bytes;
+            if (count != 0 &&
+                align8(16ull + 88ull * (count + 1)) + next >
+                    kBatchPayloadBudget) flush();
+            region = region + ((region % 8) ? (8 - region % 8) : 0);
+            region += bytes;
             ++count;
         }
         flush();
-        // Root list/state plus PREPARE, optional metadata, and COMMIT. The
-        // fixed control-record bounds are conservative and never hide physical
-        // growth behind roots.bytes accounting.
-        result = Add(result, RecordPhysicalBytes(8 + 72 * (objects.size() + 1) + 16));
-        result = Add(result, RecordPhysicalBytes(256));
-        result = Add(result, RecordPhysicalBytes(256));
-        result = Add(result, RecordPhysicalBytes(256));
+        // PREPARE, optional checkpoint metadata, and COMMIT have fixed-format
+        // payloads. Estimating their actual sizes avoids rejecting a write
+        // that fits the physical quota merely because of a generic 3*256B
+        // placeholder.
+        result = Add(result, RecordPhysicalBytes(156ull + key.size()));
+        if (checkpointMetadata != nullptr)
+            result = Add(result, RecordPhysicalBytes(
+                92ull + key.size() + checkpointMetadata->size()));
+        result = Add(result, RecordPhysicalBytes(152));
         return result;
     }
 };
@@ -4738,7 +4781,7 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             // only changes roots.live; retire one safe FIFO root and let the
             // background compactor reclaim its bytes before retrying.
             bool physicalPressure =
-                impl->ProjectedPhysicalBytes(objects, existing) > impl->quota;
+                impl->ProjectedPhysicalBytes(objects, existing, key, checkpointMetadata) > impl->quota;
             {
             // Keep pin selection and the ERASE/catalog mutation atomic with
             // respect to a reader acquiring a new checkpoint pin.
@@ -4817,7 +4860,8 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                     (unsigned long long)impl->quota);
                 std::fflush(stderr);
             }
-            const uint64_t projectedPhysical = impl->ProjectedPhysicalBytes(objects, existing);
+            const uint64_t projectedPhysical =
+                impl->ProjectedPhysicalBytes(objects, existing, key, checkpointMetadata);
             if (projectedPhysical > impl->quota) {
                 // Logical ERASE above is allowed on the admission path, but
                 // physical unlink/rewrite belongs to the background compactor.
@@ -7255,11 +7299,11 @@ bool DiskPrefixV4Store::CompactLocked(std::string &error) {
                     query.Text(1, hash);
                     if (query.Row()) kind = uint32_t(query.Number(0));
                 }
-                // 预算检查与 Impl::ProjectedBatchPayload 同口径（72 B/表项 + 8 B 对齐 + 16 B 余量）。
+                // 预算检查与 Impl::ProjectedBatchPayload 同口径（88 B/表项 + 8 B 对齐）。
                 if (!entries.empty()) {
                     const uint64_t candidate = paddedStart(regionBytes) + bytes.size();
-                    const uint64_t projected = candidate + 72ull * (entries.size() + 1) +
-                                               8ull * (entries.size() + 1) + 16ull;
+                    const uint64_t projected = candidate + 88ull * (entries.size() + 1) +
+                                               8ull * (entries.size() + 1) + 32ull;
                     if (projected > budget && !flushBatch()) return false;
                 }
                 const uint64_t offset = paddedStart(regionBytes);
