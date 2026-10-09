@@ -10,8 +10,10 @@ from decimal import Decimal, InvalidOperation, localcontext
 
 try:
     from .gguf_metadata import get_gguf_model_config, read_gguf_metadata, read_gguf_tensor_names
+    from .prefix_cache_logging import configure_prefix_cache_logging
 except ImportError:
     from gguf_metadata import get_gguf_model_config, read_gguf_metadata, read_gguf_tensor_names
+    from prefix_cache_logging import configure_prefix_cache_logging
 
 def _positive_int(value: str) -> int:
     try:
@@ -595,6 +597,7 @@ def _vision_device(value):
 
 
 def apply_prefix_cache_env(args):
+    configure_prefix_cache_logging(args)
     prefix_cache = getattr(args, "prefix_cache", "")
     if (prefix_cache != ""):
         os.environ["FASTLLM_PREFIX_CACHE"] = str(prefix_cache)
@@ -979,6 +982,10 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument("--page_size", type = int, default = -1, help = "设置paged cache每页的大小（token数），默认multicuda为16，其它设备使用后端默认值")
     parser.add_argument("--prefix_cache", "--prefix-cache", dest = "prefix_cache", type = str, default = "",
                         help = "是否启用前缀缓存（true/false），对应 FASTLLM_PREFIX_CACHE")
+    parser.add_argument("--prefix_cache_log_level", "--prefix-cache-log-level",
+                        choices = ("off", "info", "debug"),
+                        default = os.environ.get("FASTLLM_PREFIX_CACHE_LOG_LEVEL", "info").strip().lower(),
+                        help = "前缀缓存日志：info（默认）显示简洁状态；debug 显示检查点和性能诊断；off 关闭普通日志，警告和错误始终保留；对应 FASTLLM_PREFIX_CACHE_LOG_LEVEL")
     # ---- SSD 持久前缀缓存（移植自源仓库）----
     parser.add_argument("--prefix_cache_dir", "--prefix-cache-dir", default=None,
                         help="Qwen3.5/Qwen3.8 SSD cache directory; Qwen targets default to the v4 XDG cache root")

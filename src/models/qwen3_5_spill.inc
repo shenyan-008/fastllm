@@ -540,9 +540,8 @@ static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *conte
     for (const auto &plan : plans)
         transferBytes += plan.host.size() * (plan.manager->GetBytes() / (size_t)plan.manager->maxPages);
     const auto restoreBegin = std::chrono::steady_clock::now();
-    std::printf("[PrefixCache] restore-begin: tier=L2(HOST) candidate_tokens=%d payload_bytes=%llu background=%d.\n",
+    PrefixCacheDebug("[PrefixCache] restore-begin: tier=L2(HOST) candidate_tokens=%d payload_bytes=%llu background=%d.\n",
                 wantTokens,(unsigned long long)transferBytes,background ? 1 : 0);
-    std::fflush(stdout);
     const int oldDevice = FastllmCudaGetDevice();
     struct RestoreDevice { int old; ~RestoreDevice() { FastllmCudaSetDevice(old); } } restore{oldDevice};
     for (auto &plan : plans) {
@@ -581,16 +580,14 @@ static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *conte
         context->prefixRestore.loadingState = PrefixCacheRecord::Ready;
         context->prefixRestore.restoreMs = context->prefixRestore.totalMs = restoreMs;
     }
-    std::printf("[PrefixCache] restore-ready: tier=L2(HOST) candidate_tokens=%d payload_bytes=%llu "
+    PrefixCacheDebug("[PrefixCache] restore-ready: tier=L2(HOST) candidate_tokens=%d payload_bytes=%llu "
                 "restore_ms=%.1f transfer_mib_s=%.1f adopted=0 background=%d.\n",
                 wantTokens,(unsigned long long)transferBytes,restoreMs,
                 restoreMs > 0 ? transferBytes/1048576.0*1000/restoreMs : 0,background ? 1 : 0);
-    std::fflush(stdout);
     if (Qwen35SpillStatsEnabled())
         Qwen35SpillStatsRef().restoreHitPages.fetch_add(missingPages, std::memory_order_relaxed);
-    printf("[PrefixCache] spill restore: tokens=%d copies=%d want_pages=%d background=%d ssd_copies=%d.\n",
+    PrefixCacheDebug("[PrefixCache] spill restore: tokens=%d copies=%d want_pages=%d background=%d ssd_copies=%d.\n",
            wantTokens, missingPages, wantPages, background ? 1 : 0, ssdPages);
-    fflush(stdout);
     Qwen35PrintSpillStats("restore", true);
     return missingPages;
 #else

@@ -208,6 +208,7 @@ class Qwen35PersistentCache {
     // 用途：真机重启重放后 Capture 内出现约 195 s 无日志悬停（服务进程 394% CPU、GPU 空闲），
     // 悬停时**最后一条 stage 行**即出问题的工段（无需专业 profiler，本机无 root 无法用 perf）。
     static bool CaptureTraceEnabled() {
+        if (!PrefixCacheDebugEnabled()) return false;
         static const bool value = [] {
             const char *text = std::getenv("FASTLLM_PREFIX_CACHE_CAPTURE_TRACE");
             return text != nullptr && text[0] != '\0' && text[0] != '0';
@@ -217,6 +218,7 @@ class Qwen35PersistentCache {
     // 定位用（2026-10-04，用户批准）：Ensure() 各步时间戳。默认关闭；
     // FASTLLM_PREFIX_CACHE_SELFCHECK_TRACE=1 打开。纯观测：只新增 stderr 行并 flush。
     static bool SelfCheckTraceEnabled() {
+        if (!PrefixCacheDebugEnabled()) return false;
         static const bool value = [] {
             const char *text = std::getenv("FASTLLM_PREFIX_CACHE_SELFCHECK_TRACE");
             return text != nullptr && text[0] != '\0' && text[0] != '0';
@@ -943,8 +945,8 @@ class Qwen35PersistentCache {
             { const std::string text = Env("FASTLLM_PREFIX_CACHE_IO_THREADS");
               if (!text.empty()) { const int parsed = std::atoi(text.c_str()); if (parsed > 0) ioThreads = parsed; } }
             ioThreads = std::max(1, std::min(64, ioThreads));
-            printf("[Prefix SSD] io threads = %d (read parallelism; env FASTLLM_PREFIX_CACHE_IO_THREADS).\n",
-                   ioThreads); fflush(stdout);
+            PrefixCacheDebug("[Prefix SSD] io threads = %d (read parallelism; env FASTLLM_PREFIX_CACHE_IO_THREADS).\n",
+                             ioThreads);
             // §13.1/§10.1.1：先做 storage 规划，再校验启动 manifest，最后才构造
             // writer。任何一步失败都必须在打开目录之前发生。
             markEnsure("plan_begin");
@@ -1077,17 +1079,16 @@ class Qwen35PersistentCache {
             }
             for (int laneIndex = 0; laneIndex < writeWorkerCount; ++laneIndex)
                 workers.emplace_back([this, laneIndex] { Work(size_t(laneIndex)); });
-            printf("[Prefix SSD] write workers = %d (env FASTLLM_PREFIX_CACHE_WRITE_WORKERS, "
+            PrefixCacheDebug("[Prefix SSD] write workers = %d (env FASTLLM_PREFIX_CACHE_WRITE_WORKERS, "
                    "serial=%s).\n", writeWorkerCount,
                    writeWorkerCount == 1 ? "yes" : "no");
             // A2（2026-10-04）：把 D2 pinned 槽位数的**生效值**打进日志，供跑后核对——
             // 原硬编码 4 时 t2-256k-a1 实测 slot_waits/slot_acquires = 11585/12224（94.8% 获取失败）。
-            printf("[Prefix SSD] pinned slots = %d (env FASTLLM_PREFIX_CACHE_PINNED_SLOTS, default %d "
+            PrefixCacheDebug("[Prefix SSD] pinned slots = %d (env FASTLLM_PREFIX_CACHE_PINNED_SLOTS, default %d "
                    "=kPinnedSlots 冻结契约; per-lane %d x %.0f MiB).\n",
                    fastllm::prefix_write::PinnedSlots(), fastllm::prefix_write::kPinnedSlots,
                    fastllm::prefix_write::PinnedSlots(),
                    double(BufferBytes) / (1024.0 * 1024.0));
-            fflush(stdout);
             return true;
         } catch (const std::exception &e) {
             std::fprintf(stderr,"[Prefix SSD] unavailable: %s.\n", e.what());
@@ -1539,11 +1540,14 @@ public:
         }
         // A2 关停口径：admitted=已发票数、terminal=已归还票数、credit_balance=仍未归还的信用字节。
         // 正常排空后 admitted==terminal 且 credit_balance==0；不相等的差额即"泄漏或未完成"的证据。
+        const uint64_t remainingCredits = coordinator ? coordinator->HostCreditsInUse() : 0;
+        if (PrefixCacheDebugEnabled() || admittedCheckpoints.load() != terminalCheckpoints.load() ||
+            remainingCredits != 0 || degraded.load() != 0)
         std::fprintf(stderr,"[Prefix SSD] write-shutdown: admitted=%llu terminal=%llu "
                      "credit_balance=%llu degraded=%llu expected_checkpoints=%llu workers=%d.\n",
                      (unsigned long long)admittedCheckpoints.load(),
                      (unsigned long long)terminalCheckpoints.load(),
-                     (unsigned long long)(coordinator ? coordinator->HostCreditsInUse() : 0),
+                     (unsigned long long)remainingCredits,
                      (unsigned long long)degraded.load(),
                      (unsigned long long)expectedCheckpoints.load(), writeWorkerCount);
         fflush(stderr);
@@ -1592,7 +1596,9 @@ public:
             const Json profile = store ? store->StorageProfile(false) : Json(Json::object{});
             const uint64_t failed = (uint64_t)profile["failed_checkpoints_cum"].number_value();
             const bool ok = writeFailures.load() == 0 && degraded.load() == 0 && failed == 0;
-            std::printf("[Prefix SSD] drain %s: durable=%.0f reused=%.0f failed=%llu "
+            if (ok) PrefixCacheInfo("[Prefix SSD] pending writes saved.\n");
+            if (!ok || PrefixCacheDebugEnabled())
+            std::fprintf(stderr,"[Prefix SSD] drain %s: durable=%.0f reused=%.0f failed=%llu "
                         "write_failures=%llu degraded=%llu.\n",ok ? "complete" : "failed",
                         profile["durable_checkpoints_cum"].number_value(),
                         profile["reused_checkpoints_cum"].number_value(),
@@ -1671,7 +1677,7 @@ public:
                 memcpy((char*)data.data()+offset,p,n);
             });
             output.insert(output.end(),data.begin(),data.end()); reads += reader.ReadBytesCount();
-            printf("[Vision] Image SSD cache hit (%zu bytes).\n",expected*sizeof(float)); fflush(stdout);
+            PrefixCacheInfo("[Vision] Image SSD cache hit (%zu bytes).\n",expected*sizeof(float));
             return expected;
         } catch (const std::exception &) { return 0; }
     }
@@ -1757,7 +1763,11 @@ public:
             int(int64_t(ctx->intParams["ssd_restore_copies"])*used/loaded) : 0;
         const char *hitLabel = tier == PrefixCacheRestoreStatus::SSD ?
             "[Prefix SSD] CACHE-HIT" : "[PrefixCache] CACHE-HIT";
-        std::printf("%s: request=%llu tier=%s cached_tokens=%d candidate_tokens=%d requested_tokens=%d "
+        if (!PrefixCacheDebugEnabled()) {
+            PrefixCacheInfo("[PrefixCache] hit: tier=%s reused_tokens=%d.\n",
+                            name,ctx->cacheLen);
+        }
+        PrefixCacheDebug("%s: request=%llu tier=%s cached_tokens=%d candidate_tokens=%d requested_tokens=%d "
                     "input_tokens=%d need_recompute=%zu gpu_adopted=1 ssd_copies=%d "
                     "verified_payload_bytes=%llu read_ms=%.1f speed_mib_s=%.1f "
                     "gpu_restore_ms=%.1f total_ms=%.1f required_components=%u gpu_components=%u "
@@ -1769,11 +1779,11 @@ public:
                     status.restoreMs,status.totalMs,status.requiredComponents,status.gpuComponents,
                     status.hostComponents,status.ssdComponents);
         if (!ctx->multimodalInput.empty() && used > 0)
-            std::printf("[Prefix SSD] multimodal restore: spans=%zu restored_tokens=%d base_page_keys=%zu.\n",
+            PrefixCacheDebug("[Prefix SSD] multimodal restore: spans=%zu restored_tokens=%d base_page_keys=%zu.\n",
                         ctx->multimodalPrefixSpans.size(),used,ctx->prefixCacheBasePageKeys.size());
-        std::printf("[PrefixCache] restore: cached=%d need_recompute=%zu all=%zu pos_ids=%zu.\n",
+        PrefixCacheDebug("[PrefixCache] restore: cached=%d need_recompute=%zu all=%zu pos_ids=%zu.\n",
                     ctx->cacheLen,ctx->currentTokens.size(),ctx->allTokens.size(),ctx->prefixCachePositionIds.size());
-        std::fflush(stdout); ctx->intParams["ssd_loaded_len"] = 0;
+        ctx->intParams["ssd_loaded_len"] = 0;
     }
 };
 
@@ -1836,7 +1846,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
     traceStage("slot_ready");
     if (length <= state->issued) {
         if (length < state->issued)
-            std::fprintf(stderr,"[PrefixCache] capture skip: length=%d issued=%d.\n",length,state->issued);
+            PrefixCacheDebug("[PrefixCache] capture skip: length=%d issued=%d.\n",length,state->issued);
         traceStage("skip_range");
         return;
     }
@@ -1895,7 +1905,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
             }
             if (gated) {
                 ++writeGated;
-                std::fprintf(stderr,"[Prefix SSD] write_gated: tokens=%d reason=%s context_tokens=%d min_context=%d min_reuse=%d gated=%llu (刻意不写，不计入丢点).\n",
+                PrefixCacheDebug("[Prefix SSD] write_gated: tokens=%d reason=%s context_tokens=%d min_context=%d min_reuse=%d gated=%llu (刻意不写，不计入丢点).\n",
                              length,gatedReason,ctx->inputTokens,WriteMinContextTokens(),WriteMinReuse(),
                              (unsigned long long)writeGated.load(std::memory_order_relaxed));
                 return;
@@ -2032,9 +2042,9 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         traceStage("enqueue_begin");
         const size_t laneIndex = LaneForState(job.state.get(), writeWorkerCount);
         job.enqueuedAt = Clock::now();
-        printf("[PrefixCache] enqueue: tokens=%d checkpoint=%s issued=%d queued=%zu lane=%zu snap_mb=%.2f.\n",
+        PrefixCacheDebug("[PrefixCache] enqueue: tokens=%d checkpoint=%s issued=%d queued=%zu lane=%zu snap_mb=%.2f.\n",
                length, checkpoint ? "yes" : "no", state->issued, queuedJobs + 1, laneIndex,
-               job.stateBytes / 1048576.0); fflush(stdout);
+               job.stateBytes / 1048576.0);
         // Match the actual paged-trie identity: ordinary text uses no extra
         // keys even though persistent identity retains canonical text keys.
         job.writeStatuses = Qwen35ProtectSpillPrefix(model, snapshot->tokens,
@@ -2207,7 +2217,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
             pageLeaseReleases.fetch_add(count,std::memory_order_relaxed);
         }
         job.deferredPin = true; // Account the suffix's first window in Export.
-        std::printf("[Prefix SSD] parent-adopt: tokens=%d background=1.\n",adoptedLength);
+        PrefixCacheDebug("[Prefix SSD] parent-adopt: tokens=%d background=1.\n",adoptedLength);
     }
     if (!state.writer) state.writer = std::make_unique<DiskPrefixCache::WriteSession>(store->BeginWrite(state.reservation));
     state.inherited.reset(); // The writer's shared lease now protects all refs.
@@ -2496,7 +2506,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
         // 后台唯一备菜线程），落盘结果在下一次 reap / 读侧收尾 / 关闭时上报。
         // 因此 published 现在恒为 true；"内容已在库里"的去重命中改由备菜线程识别为
         // no-op（结果仍回报成功），日志不再出现 already_present。文案必须如实反映"已受理"。
-        printf("[Prefix SSD] %s: tokens=%d key=%s.\n",
+        PrefixCacheDebug("[Prefix SSD] %s: tokens=%d key=%s.\n",
                published ? "commit-submitted" : "already_present",job.length,job.key.c_str());
         double hashSubmitMs = 0, hashWaitMs = 0, hashWaitLinear = 0, hashWaitSpec = 0;
         for (int i = 0; i < 3; ++i) {
@@ -2534,7 +2544,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
         // 容量压力（与 pinnedGpuBytes 的窗口记账是两回事）。全局计数，读时持 mutex。
         uint64_t exportProtectedPeakBytes = 0;
         { std::lock_guard<std::mutex> lock(mutex); exportProtectedPeakBytes = exportProtectedPeak; }
-        printf("[Prefix SSD] export-profile: tokens=%d d2h_ms=%.1f store_ms=%.1f linear_ms=%.1f spec_ms=%.1f commit_ms=%.1f total_ms=%.1f setup_ms=%.1f linear_pack_ms=%.1f linear_store_ms=%.1f spec_pack_ms=%.1f spec_store_ms=%.1f hash_submit_ms=%.1f hash_wait_ms=%.1f hash_wait_store_ms=%.1f hash_wait_linear_ms=%.1f hash_wait_spec_ms=%.1f spec_hidden_ms=%.1f hash_mode=%s service_ms=%.1f end_to_end_ms=%.1f capture_cpu_ms=%.1f capture_background_wait_ms=%.1f hash_cpu_sum_ms=%.1f hash_critical_wall_ms=%.1f export_protected_bytes=%llu expected_checkpoints=%llu degraded=%llu lane=%zu.\n",
+        PrefixCacheDebug("[Prefix SSD] export-profile: tokens=%d d2h_ms=%.1f store_ms=%.1f linear_ms=%.1f spec_ms=%.1f commit_ms=%.1f total_ms=%.1f setup_ms=%.1f linear_pack_ms=%.1f linear_store_ms=%.1f spec_pack_ms=%.1f spec_store_ms=%.1f hash_submit_ms=%.1f hash_wait_ms=%.1f hash_wait_store_ms=%.1f hash_wait_linear_ms=%.1f hash_wait_spec_ms=%.1f spec_hidden_ms=%.1f hash_mode=%s service_ms=%.1f end_to_end_ms=%.1f capture_cpu_ms=%.1f capture_background_wait_ms=%.1f hash_cpu_sum_ms=%.1f hash_critical_wall_ms=%.1f export_protected_bytes=%llu expected_checkpoints=%llu degraded=%llu lane=%zu.\n",
                job.length,exD2h,exStore,exLinear,exSpec,exCommit,
                exD2h+exStore+exLinear+exSpec+exCommit,
                exSetup,
@@ -2548,13 +2558,12 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
                (unsigned long long)exportProtectedPeakBytes,
                (unsigned long long)expectedCheckpoints.load(),
                (unsigned long long)degraded.load(),laneIndex);
-        fflush(stdout);
         // S4（计划 §17.3 要求）：每检查点采一次高水位相关量——队列、主机信用、池在途字节、
         // D2-stream 待拷贝/占槽。峰值由离线分析取 max，避免"只有均值、看不到尖峰"。
         // R1：当前快照量对全部 lane 求和（各 stream/pool 的查询都自带锁，跨 lane 读安全）；
         // **峰值只报本 lane**（d2PendingMax/d2SlotsMax 是本 lane 独占的非原子字段，跨 lane 读会
         // 形成数据竞争，故不做跨 lane 聚合；全局 pinned 槽峰值由协调器的 slot_peak 提供）。
-        {
+        if (PrefixCacheDebugEnabled()) {
             std::lock_guard<std::mutex> lock(mutex);
             const uint64_t credits = coordinator ? coordinator->HostCreditsInUse() : 0;
             const uint64_t storeInflight = store ? store->InFlightBytes() : 0;
@@ -2608,11 +2617,11 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
             fflush(stdout);
             // 峰值按检查点重置：只重置**本 lane** 的峰值，本 lane 下一次打印的仍是"下一张检查点"
             // 的峰值；全局 pinned 槽峰值看 slot_peak。
-            lane.poolInflightMax = lane.d2PendingMax = lane.d2SlotsMax = 0;
         }
+        lane.poolInflightMax = lane.d2PendingMax = lane.d2SlotsMax = 0;
     }
     // [store-profile] 写盘路径子项计数：验证"同一批字节被 SHA256 算了 3 遍"
-    {
+    if (PrefixCacheDebugEnabled()) {
         {
             const auto journal = fastllm::prefix_v4::JournalStatsSnapshot();
             printf("[Prefix SSD] v4-journal: calls=%llu bytes=%.2fMiB write_ms=%.1f sync_ms=%.1f.\n",
@@ -2900,21 +2909,20 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             status.phase = Status::TimedOut; status.reason = "ssd_restore_timeout";
             status.loadingState = PrefixCacheRecord::Failed;
             PublishPrefixRecord(ctx);
-            std::printf("[PrefixCache] CACHE-MISS: request=%llu tier=L3(SSD) reason=%s wait_ms=%.1f fallback=compute.\n",
+            std::fprintf(stderr,"[PrefixCache] restore timed out: request=%llu tier=L3(SSD) reason=%s wait_ms=%.1f fallback=compute.\n",
                         (unsigned long long)ticket->id,status.reason.c_str(),elapsed);
-            std::fflush(stdout); consume(); return;
+            std::fflush(stderr); consume(); return;
         }
         if (!ticket->done.load(std::memory_order_acquire)) {
             if (std::chrono::duration<double,std::milli>(now-ticket->lastProgress).count() >= 1000) {
                 ticket->lastProgress = now;
                 const uint64_t verified = ticket->verifiedBytes.load(std::memory_order_relaxed);
                 const uint64_t discovered = ticket->discoveredBytes.load(std::memory_order_relaxed);
-                std::printf("[Prefix SSD] request-restore-progress: request=%llu tier=L3(SSD) phase=read "
+                PrefixCacheDebug("[Prefix SSD] request-restore-progress: request=%llu tier=L3(SSD) phase=read "
                             "bytes=%llu/%llu total_state=manifest_in_progress elapsed_ms=%.1f speed_mib_s=%.1f.\n",
                             (unsigned long long)ticket->id,(unsigned long long)verified,
                             (unsigned long long)discovered,elapsed,
                             elapsed > 0 ? verified/1048576.0*1000/elapsed : 0);
-                std::fflush(stdout);
             }
             return;
         }
@@ -2940,13 +2948,12 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             const auto now = Clock::now();
             if (std::chrono::duration<double,std::milli>(now-lastGpuProgress).count() >= 1000) {
                 lastGpuProgress = now;
-                std::printf("[Prefix SSD] request-restore-progress: request=%llu phase=gpu_restore "
+                PrefixCacheDebug("[Prefix SSD] request-restore-progress: request=%llu phase=gpu_restore "
                             "read_bytes=%llu total_read_bytes=%llu read_complete=1 "
                             "gpu_restore_elapsed_ms=%.1f adopted=0.\n",
                             (unsigned long long)ticket->id,(unsigned long long)ticket->loadedBytes,
                             (unsigned long long)ticket->loadedBytes,
                             std::chrono::duration<double,std::milli>(now-gpuBegin).count());
-                std::fflush(stdout);
             }
             return keepGoing();
         };
@@ -2965,14 +2972,14 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             status.loadingState = PrefixCacheRecord::Failed;
             PublishPrefixRecord(ctx);
         }
-        std::printf("[PrefixCache] restore-ready: request=%llu tier=L3(SSD) candidate_tokens=%d "
+        PrefixCacheDebug("[PrefixCache] restore-ready: request=%llu tier=L3(SSD) candidate_tokens=%d "
                     "verified_payload_bytes=%llu read_ms=%.1f payload_mib_s=%.1f restore_ms=%.1f "
                     "total_ms=%.1f adopted=0 result=%s.\n",
                     (unsigned long long)ticket->id,status.candidateTokens,
                     (unsigned long long)status.loadedBytes,status.readMs,
                     status.readMs > 0 ? status.loadedBytes/1048576.0*1000/status.readMs : 0,
                     status.restoreMs,status.totalMs, imported ? "ready" : "failed");
-        std::fflush(stdout); consume(); return;
+        consume(); return;
     }
     if (ctx->intParams["ssd_lookup_done"]) return;
     ctx->intParams["ssd_lookup_done"] = 1;
@@ -2983,9 +2990,8 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         status.gpuComponents = status.requiredComponents;
         status.loadingState = PrefixCacheRecord::Ready;
         PublishPrefixRecord(ctx);
-        std::printf("[PrefixCache] lookup: tier=L1(GPU) state=HIT cached_tokens=%d components=%u.\n",
+        PrefixCacheDebug("[PrefixCache] lookup: tier=L1(GPU) state=HIT cached_tokens=%d components=%u.\n",
                     length,status.gpuComponents);
-        std::fflush(stdout);
         return; // a usable L1 prefix must not be replaced by a longer SSD hit
     }
     if (Qwen35L2HostKVEnabled()) {
@@ -2997,9 +3003,8 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             status.hostComponents = status.requiredComponents;
             status.loadingState = PrefixCacheRecord::Ready;
             PublishPrefixRecord(ctx);
-            std::printf("[PrefixCache] lookup: tier=L2(HOST) state=HIT cached_tokens=%d components=%u.\n",
+            PrefixCacheDebug("[PrefixCache] lookup: tier=L2(HOST) state=HIT cached_tokens=%d components=%u.\n",
                         length,status.hostComponents);
-            std::fflush(stdout);
             return;
         }
     }
@@ -3042,12 +3047,12 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             status.provenance = candidate.provenance;
             status.loadingState = PrefixCacheRecord::Loading;
             PublishPrefixRecord(ctx);
-            std::printf("[PrefixCache] lookup: request=%llu tier=L3(SSD) state=HIT candidate_tokens=%d components=%u.\n",
+            PrefixCacheDebug("[PrefixCache] lookup: request=%llu tier=L3(SSD) state=HIT candidate_tokens=%d components=%u.\n",
                         (unsigned long long)ticket->id,candidate.length,status.requiredComponents);
-            std::printf("[Prefix SSD] request-restore-begin: request=%llu key=%s tier=L3(SSD) candidate_tokens=%d "
+            PrefixCacheDebug("[Prefix SSD] request-restore-begin: request=%llu key=%s tier=L3(SSD) candidate_tokens=%d "
                         "timeout_ms=%d route=SSD_to_GPU.\n",
                         (unsigned long long)ticket->id,candidate.key.c_str(),candidate.length,timeoutMs);
-            std::fflush(stdout); prefetchChanged.notify_one(); return;
+            prefetchChanged.notify_one(); return;
         }
         status.phase = Status::Miss; status.reason = "no_published_checkpoint";
         status.loadingState = PrefixCacheRecord::Failed;
@@ -3057,9 +3062,8 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         status.loadingState = PrefixCacheRecord::Failed;
         PublishPrefixRecord(ctx);
     }
-    std::printf("[PrefixCache] CACHE-MISS: tier=L3(SSD) cached_tokens=0 reason=%s wait_ms=0.\n",
+    PrefixCacheInfo("[PrefixCache] miss: tier=L3(SSD) reason=%s.\n",
                 status.reason.c_str());
-    std::fflush(stdout);
 }
 
 bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::Checkpoint &candidate,
@@ -3383,8 +3387,8 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         for (auto &entry : pools) Check(coverage[entry.first] == length,"ssd_incomplete_kv");
         Check(!keepGoing || keepGoing(),"ssd_restore_cancelled_or_timeout");
         tCopy = importMark();
-        printf("[Prefix SSD] import-profile: load_ms=%.1f state_ms=%.1f kv_ms=%.1f copy_ms=%.1f total_ms=%.1f.\n",
-               tLoad, tState-tLoad, tKv-tState, tCopy-tKv, importMark()); fflush(stdout);
+        PrefixCacheDebug("[Prefix SSD] import-profile: load_ms=%.1f state_ms=%.1f kv_ms=%.1f copy_ms=%.1f total_ms=%.1f.\n",
+                         tLoad, tState-tLoad, tKv-tState, tCopy-tKv, importMark());
         std::string provenance = candidate.provenance;
         if (convert) provenance = DiskPrefixCache::Digest("fp16-to-fp8-v1:"+candidate.identity+candidate.key+provenance);
         if (!provenance.empty()) {
@@ -3439,11 +3443,11 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
           rate = rate > 0 ? 0.8*rate + 0.2*elapsedMs/length : elapsedMs/length; }
         if (hostOnly) SaveCost();
         const double loadedMs = std::chrono::duration<double,std::milli>(Clock::now()-started).count();
-        printf("[Prefix SSD] loaded: tokens=%d source_dtype=%s target_dtype=%s ms=%.3f "
+        PrefixCacheDebug("[Prefix SSD] loaded: tokens=%d source_dtype=%s target_dtype=%s ms=%.3f "
                "read_bytes=%llu tok_s=%.0f phase=%s adopted=0.\n",length,
             candidate.kvDtype.c_str(),Dtype(model->kvCacheDataType).c_str(),loadedMs,
             (unsigned long long)reader.ReadBytesCount(),loadedMs > 0 ? length*1000.0/loadedMs : 0.0,
-            hostOnly ? "background" : "request_gpu_restore"); fflush(stdout);
+            hostOnly ? "background" : "request_gpu_restore");
         if (!hostOnly) FastllmCudaSetDevice(oldDevice);
         return true;
     } catch (const std::exception &e) {

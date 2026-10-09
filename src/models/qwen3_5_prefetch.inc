@@ -34,12 +34,11 @@ void Qwen35PersistentCache::PrefetchWork() {
         if (!ready()) return false;
         if (!Import(&ctx,row,true,&reader,&descriptor)) return false;
         ++prefetchCompleted;
-        std::printf("[Prefix SSD] prefetch: phase=background result=ready tokens=%d startup=%d ms=%.1f "
+        PrefixCacheDebug("[Prefix SSD] prefetch: phase=background result=ready tokens=%d startup=%d ms=%.1f "
                     "queued=%llu completed=%llu.\n",row.length,startup ? 1 : 0,
                     std::chrono::duration<double,std::milli>(Clock::now()-start).count(),
                     (unsigned long long)prefetchQueued.load(),
                     (unsigned long long)prefetchCompleted.load());
-        std::fflush(stdout);
         if (startup) return true;
         if ((int)ctx.currentTokens.size() <= row.length) {
             ctx.currentTokens.push_back(0);
@@ -110,9 +109,10 @@ void Qwen35PersistentCache::PrefetchWork() {
             std::fprintf(stderr,"[Prefix SSD] startup prefetch miss: %s.\n",error.what());
         }
     }
-    std::printf("[Prefix SSD] startup prefetch dispatched: warmed=%d host_bytes=%llu l2=%s.\n",
+    PrefixCacheInfo("[Prefix SSD] startup prefetch complete: prefixes=%d host_cache=%.2f GiB L2=%s.\n",
+                    warmed,startupBytes / 1073741824.0,Qwen35L2HostKVEnabled() ? "on" : "off");
+    PrefixCacheDebug("[Prefix SSD] startup prefetch dispatched: warmed=%d host_bytes=%llu l2=%s.\n",
                 warmed,(unsigned long long)startupBytes,Qwen35L2HostKVEnabled() ? "on" : "off");
-    std::fflush(stdout);
 
     for (;;) {
         std::shared_ptr<ReadTicket> ticket;
@@ -154,14 +154,13 @@ void Qwen35PersistentCache::PrefetchWork() {
                 }
                 ticket->readMs = std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
                 if (ticket->error.empty() && !ticket->ok) ticket->error = "ssd_read_cancelled_or_timeout";
-                std::printf("[Prefix SSD] request-read-complete: request=%llu bytes=%llu/%llu "
+                PrefixCacheDebug("[Prefix SSD] request-read-complete: request=%llu bytes=%llu/%llu "
                             "total_state=%s read_ms=%.1f speed_mib_s=%.1f adopted=0 result=%s.\n",
                             (unsigned long long)ticket->id,(unsigned long long)ticket->verifiedBytes.load(),
                             (unsigned long long)ticket->discoveredBytes.load(),ticket->ok ? "complete" : "incomplete",
                             ticket->readMs,ticket->readMs > 0 ?
                                 ticket->verifiedBytes.load()/1048576.0*1000/ticket->readMs : 0,
                             ticket->ok ? "ready" : "failed");
-                std::fflush(stdout);
                 if (ticket->ok) ++prefetchCompleted; else ++prefetchMisses;
             }
             ticket->done.store(true,std::memory_order_release);

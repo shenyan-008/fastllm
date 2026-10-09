@@ -4,6 +4,7 @@
 
 #include "utils.h"
 #include "utils/load_stage_timing.h"
+#include "utils/prefix_cache_logging.h"
 
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
 #include "utils/disk_prefix_cache.h"
@@ -10474,6 +10475,7 @@ namespace fastllm {
         std::atomic<uint64_t> restoreHitPages{0};
     };
     static bool Qwen35SpillStatsEnabled() {
+        if (!PrefixCacheDebugEnabled()) return false;
         static const bool enabled = Qwen35MoeIsTrueString(
             std::getenv("FASTLLM_PREFIX_CACHE_SPILL_STATS"));
         return enabled;
@@ -10738,7 +10740,7 @@ namespace fastllm {
 #endif
         context->intParams["qwen35_linear_prefix_last_len"] = currentLen;
         context->intParams["qwen35_linear_prefix_count"] = snapshotCount + 1;
-        if (verbose) {
+        if (verbose && PrefixCacheDebugEnabled()) {
             printf("[PrefixCache] snapshot recorded: tokens=%d multimodal=%d dflash=%d.\n",
                    currentLen, !context->multimodalInput.empty(), requireDFlash);
             fflush(stdout);
@@ -10904,9 +10906,8 @@ namespace fastllm {
             }
         }
         if (requireDFlash) {
-            printf("[Qwen3.5 DFlash2] prefix cache restored: tokens=%d, draft_kv_tokens=%d.\n",
+            PrefixCacheDebug("[Qwen3.5 DFlash2] prefix cache restored: tokens=%d, draft_kv_tokens=%d.\n",
                    cachedLen, restoredDFlashCacheTokens);
-            fflush(stdout);
         }
         return true;
     }
@@ -11005,7 +11006,7 @@ namespace fastllm {
         for (int i = 0; i < (int)positions.Count(0); ++i) positionValues.push_back((int)p[i]);
         context->prefixCachePageKeys = BuildMultimodalPrefixPageKeys(
             tokens, positionValues, context->multimodalPrefixSpans, fastllm::GetPageLen());
-        if (verbose) {
+        if (verbose && PrefixCacheDebugEnabled()) {
             printf("[PrefixCache] image layout: tokens=%zu spans=", tokens.size());
             for (const auto &span : context->multimodalPrefixSpans) printf("[%d,%d)", span.begin, span.end);
             printf("\n");
@@ -23993,16 +23994,19 @@ namespace fastllm {
                 // 【监控口径统一 2026-10-05，用户令"终端直接打印命中来自哪一层"】
                 // tier=L1(GPU) = 显存页池命中：不碰主机内存、不碰 SSD。
                 // 同格式另见 L2（`qwen3_5_persistent.inc:1485`）与 L3（同文件 `:1492`）。
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                // The persistent adapter already reports the actual adopted
+                // tier once. Report here only when that adapter is absent.
+                if (!model->persistentPrefixCache)
+#endif
                 if (ctx->prefixRestore.tier != PrefixCacheRestoreStatus::Host &&
                     ctx->prefixRestore.tier != PrefixCacheRestoreStatus::SSD)
-                    printf("[PrefixCache] hit: tier=L1(GPU) tokens=%d input=%d rate=%.1f%% image=%d.\n",
+                    PrefixCacheInfo("[PrefixCache] hit: tier=L1(GPU) tokens=%d input=%d rate=%.1f%% image=%d.\n",
                            cachedLen, ctx->inputTokens, 100.0 * cachedLen / inputTokens,
                            ctx->multimodalInput.empty() ? 0 : 1);
-                fflush(stdout);
             }
             if (model->verbose) {
-                printf("[Qwen3.5 MTP] prefix cache hit: tokens=%d.\n", cachedLen);
-                fflush(stdout);
+                PrefixCacheDebug("[Qwen3.5 MTP] prefix cache hit: tokens=%d.\n", cachedLen);
             }
             return cachedLen;
         };

@@ -123,6 +123,9 @@ class DrainHarness:
         logfile = Path(logfile or self.logfile)
         logfile.parent.mkdir(parents=True, exist_ok=True)
         env = self.acc.environment()
+        # This acceptance test inspects checkpoint diagnostics that are
+        # intentionally hidden from normal user-facing `info` logs.
+        env['FASTLLM_PREFIX_CACHE_LOG_LEVEL'] = 'debug'
         os.environ.update(env)
         command = self.acc.server_cmd(str(self.cache), 4)
         with logfile.open('x') as handle:

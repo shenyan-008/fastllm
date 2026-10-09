@@ -1,4 +1,5 @@
 #include "utils/disk_prefix_cache.h"
+#include "utils/prefix_cache_logging.h"
 #ifdef FASTLLM_DISK_PREFIX_CACHE
 #include "utils/disk_prefix_format_v4.h"
 #include <openssl/evp.h>
@@ -2092,12 +2093,11 @@ void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) 
         }
         const double wallMs=std::chrono::duration<double,std::milli>(
             std::chrono::steady_clock::now()-profileStart).count();
-        printf("[Prefix SSD] read-profile(ondemand): pieces=%zu groups=%zu payload_bytes=%.1fMiB "
+        PrefixCacheDebug("[Prefix SSD] read-profile(ondemand): pieces=%zu groups=%zu payload_bytes=%.1fMiB "
                "io_ms=%.1f verify_ms=%.1f wall_ms=%.1f payload_MBps=%.1f.\n",
                pieces.size(),groups.size(),profilePayloadBytes/1048576.0,
                profileIoNs.load()/1e6,profileVerifyNs.load()/1e6,wallMs,
                wallMs>0?profilePayloadBytes/1e6/(wallMs/1000):0.0);
-        fflush(stdout);
         return;
     }
     for (size_t first=0;first<groups.size();) {
@@ -2179,12 +2179,11 @@ void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) 
     {
         const double wallMs = std::chrono::duration<double,std::milli>(
             std::chrono::steady_clock::now()-profileStart).count();
-        printf("[Prefix SSD] read-profile: pieces=%zu groups=%zu group_bytes=%.1fMiB payload_bytes=%.1fMiB "
+        PrefixCacheDebug("[Prefix SSD] read-profile: pieces=%zu groups=%zu group_bytes=%.1fMiB payload_bytes=%.1fMiB "
                "io_ms=%.1f verify_ms=%.1f wall_ms=%.1f payload_MBps=%.1f.\n",
                pieces.size(),groups.size(),profileGroupBytes/1048576.0,profilePayloadBytes/1048576.0,
                profileIoNs.load()/1e6,profileVerifyNs.load()/1e6,wallMs,
                wallMs>0?profilePayloadBytes/1e6/(wallMs/1000):0.0);
-        fflush(stdout);
     }
 }
 uint64_t DiskPrefixCache::ReadSession::ReadBytesCount() const { return state?state->read:0; }
@@ -3549,7 +3548,7 @@ struct DiskPrefixV4Store::Impl {
                 result->withheld = true;
             }
             // 真正的"落盘完成"时刻：仅成功时打印；不持任何锁，且早于取 result->mutex。
-            if (ok) {
+            if (ok && PrefixCacheDebugEnabled()) {
                 struct timespec wallTs {};
                 clock_gettime(CLOCK_REALTIME, &wallTs);
                 struct tm wallTm {};
@@ -3561,10 +3560,9 @@ struct DiskPrefixV4Store::Impl {
                               wallTm.tm_hour, wallTm.tm_min, wallTm.tm_sec,
                               int(wallTs.tv_nsec / 1000000));
                 const double acceptToDurableMs = double(NowNs() - job->acceptNs) / 1e6;
-                std::printf("[Prefix SSD] v4-durable: key=%s seq=%llu objects_bytes=%llu accept_to_durable_ms=%.2f wall=%s\n",
+                PrefixCacheDebug("[Prefix SSD] v4-durable: key=%s seq=%llu objects_bytes=%llu accept_to_durable_ms=%.2f wall=%s\n",
                             job->key.c_str(), (unsigned long long)sequence,
                             (unsigned long long)objectsBytes, acceptToDurableMs, wallText);
-                std::fflush(stdout);
             }
             std::lock_guard<std::mutex> lock(result->mutex);
             if (!ok) ++failedCheckpoints;
@@ -4783,17 +4781,22 @@ struct V4LoadProfile {
     uint64_t objectBytes = 0;
 };
 thread_local V4LoadProfile gV4LoadProfile;
-// 不需要单独的类型标签：thread_local 的 lambda 初始化式由 C++ 保证每个线程最多初始化一次。
-static const bool gV4LoadProfileEnabled = [] {
-    const char *text = std::getenv("FASTLLM_PREFIX_CACHE_CAPTURE_TRACE");
-    const bool enabled = text != nullptr && text[0] != '0';
-    if (enabled) {
-        std::fprintf(stderr, "[Prefix SSD][load-profile] enabled=1 pid=%d tid=%llu.\n",
-                     (int)getpid(), (unsigned long long)std::hash<std::thread::id>()(std::this_thread::get_id()));
-        std::fflush(stderr);
-    }
+// Read the policy on first use, after Python has exported CLI options. A global
+// initializer runs during dlopen and would freeze the default before parsing.
+static bool V4LoadProfileEnabled() {
+    static const bool enabled = [] {
+        const char *text = std::getenv("FASTLLM_PREFIX_CACHE_CAPTURE_TRACE");
+        const bool active = PrefixCacheDebugEnabled() && text != nullptr &&
+                            text[0] != '\0' && text[0] != '0';
+        if (active) {
+            std::fprintf(stderr, "[Prefix SSD][load-profile] enabled=1 pid=%d tid=%llu.\n",
+                         (int)getpid(), (unsigned long long)std::hash<std::thread::id>()(std::this_thread::get_id()));
+            std::fflush(stderr);
+        }
+        return active;
+    }();
     return enabled;
-}();
+}
 // RAII：把一段区间累加到某个计数器上（只在开关打开时计时）。
 struct V4Timer {
     uint64_t &target;
@@ -4846,7 +4849,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                                          std::string &error,
                                          bool manifestOnly,bool publishedOnly,
                                          const DiskPrefixCache::ReadProgress &progress) {
-    const bool profile = gV4LoadProfileEnabled;
+    const bool profile = V4LoadProfileEnabled();
     gV4LoadProfile = V4LoadProfile();
     if (!publishedOnly) impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
     error.clear();
@@ -6380,7 +6383,7 @@ void DiskPrefixV4Store::SelfCheck() {
     // 与"在等"（标记停住），并指出是哪一步慢。纯观测，语义不变。
     static const bool trace = [] {
         const char *text = std::getenv("FASTLLM_PREFIX_CACHE_SELFCHECK_TRACE");
-        return text != nullptr && text[0] != '\0' && text[0] != '0';
+        return PrefixCacheDebugEnabled() && text != nullptr && text[0] != '\0' && text[0] != '0';
     }();
     const uint64_t traceStart = NowNs();
     auto mark = [&](const char *stage, size_t n) {

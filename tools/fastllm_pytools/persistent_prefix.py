@@ -13,6 +13,17 @@ from importlib import metadata
 import json
 import math
 import os
+
+try:
+    from .prefix_cache_logging import (
+        configure_prefix_cache_logging, prefix_cache_log_level,
+        prefix_cache_info, prefix_cache_debug,
+    )
+except ImportError:
+    from prefix_cache_logging import (
+        configure_prefix_cache_logging, prefix_cache_log_level,
+        prefix_cache_info, prefix_cache_debug,
+    )
 from pathlib import Path
 import re
 import struct
@@ -37,7 +48,8 @@ _HASH_WORKERS = 8
 _ENV_LOCK = threading.RLock()
 _INPUT_ENV = ("FASTLLM_PREFIX_CACHE_DIR", "FASTLLM_PREFIX_CACHE_DISK_BYTES",
               "FASTLLM_PREFIX_CACHE_RESTORE_POLICY", "FASTLLM_PREFIX_CACHE_RESTORE_TIMEOUT_MS",
-              "FASTLLM_PREFIX_CACHE_L2_HOST_KV", "FASTLLM_PREFIX_CACHE_L2_HOST_KV_MB")
+              "FASTLLM_PREFIX_CACHE_L2_HOST_KV", "FASTLLM_PREFIX_CACHE_L2_HOST_KV_MB",
+              "FASTLLM_PREFIX_CACHE_LOG_LEVEL")
 _DERIVED_ENV = tuple("FASTLLM_PREFIX_CACHE_" + suffix for suffix in (
     "IDENTITY", "FAMILY_IDENTITY", "TARGET_IDENTITY", "ENCODER_IDENTITY",
     "DRAFT_IDENTITY"))
@@ -84,7 +96,7 @@ EXECUTION_FIELDS = {
               "kv_cache_limit max_batch chunked_prefill_size fast_prefill device vision_device multimodal "
               "tp pp moe_device moe_device_layers moe_cuda_cache moe_cpu_cache image_embedding_cache "
               "ngram_device moe_experts cache_history cache_fast cuda_shared_expert enable_amx tokens "
-              "page_size prefix_cache prefix_cache_dir prefix_cache_disk_gb "
+              "page_size prefix_cache prefix_cache_log_level prefix_cache_dir prefix_cache_disk_gb "
               "prefix_cache_restore_policy prefix_cache_restore_timeout_ms "
               "prefix_cache_l2 prefix_cache_l2_gb "
               "prefix_cache_snapshot_interval_pages "
@@ -166,6 +178,7 @@ FASTLLM_CUDA_DFLASH_TP_BACKBONE FASTLLM_DFLASH_BLOCK_SIZE FASTLLM_DFLASH_MODEL_P
 FASTLLM_DSPARK_MODEL_PATH FASTLLM_QWEN35_ENABLE_MTP FASTLLM_QWEN35_MM_MAX_PATCHES
 FASTLLM_CUDA_GRAPH FASTLLM_CUDA_TRITON FASTLLM_CUDA_SERVING_WARMUP
 FASTLLM_PREFIX_CACHE FASTLLM_MULTIMODAL_PREFIX_CACHE FASTLLM_IMAGE_EMBEDDING_CACHE_BYTES
+FASTLLM_PREFIX_CACHE_LOG_LEVEL
 FASTLLM_PREFIX_CACHE_ENCODER_IDENTITY
 FASTLLM_PREFIX_CACHE_SNAPSHOT_INTERVAL_PAGES FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_PER_REQUEST
 FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS FASTLLM_QWEN35_VISION_DEVICE
@@ -668,14 +681,14 @@ def _hash_models(plans, *, progress=False):
             now = time.monotonic()
             if force or now - last_report >= 5:
                 for index, plan in enumerate(plans):
-                    print("[Prefix SSD] hashing %s: %.2f GiB read, tensors=%d/%d, elapsed=%.1fs" %
+                    prefix_cache_debug("[Prefix SSD] hashing %s: %.2f GiB read, tensors=%d/%d, elapsed=%.1fs" %
                           (plan["root"].name, hashed_bytes[index] / (1 << 30), completed[index],
-                           totals[index], now - started), flush=True)
+                           totals[index], now - started))
                 last_report = now
 
     if progress:
-        print("[Prefix SSD] tensor hashing: models=%d, workers=%d, max_in_flight=%d, read_buffers=%.2f MiB" %
-              (len(plans), workers, 2 * workers, workers * buffer_bytes / (1 << 20)), flush=True)
+        prefix_cache_debug("[Prefix SSD] tensor hashing: models=%d, workers=%d, max_in_flight=%d, read_buffers=%.2f MiB" %
+                           (len(plans), workers, 2 * workers, workers * buffer_bytes / (1 << 20)))
     iterator, pending = iter(tasks), set()
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="prefix-hash") as pool:
         def submit_next():
@@ -1069,10 +1082,12 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
     # open, recover or create any directory before all three have been accepted.
     config_function = _storage_config_function(native_library)
     root = Path(directory).expanduser().resolve()
-    print("[Prefix SSD] hashing target and speculative semantic contents for storage format v%d..." %
-          storage_format, flush=True)
+    configure_prefix_cache_logging(args)
+    prefix_cache_info("[Prefix SSD] Checking model files for prefix-cache compatibility...")
+    prefix_cache_debug("[Prefix SSD] hashing target and speculative semantic contents for storage format v%d..." %
+                       storage_format)
     manifest = build_identity(args.path, execution, library_path, draft_path,
-                              progress=True, storage_format=storage_format)
+                              progress=prefix_cache_log_level() == "debug", storage_format=storage_format)
     keys = identity_keys(manifest)
     if not _native_manifest_function(native_library)(_canonical(manifest)):
         raise RuntimeError("Native persistent-cache manifest initialization failed")
@@ -1091,10 +1106,12 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
                      "FASTLLM_PREFIX_CACHE_L2_HOST_KV": "1" if l2_mode == "on" else "0",
                      "FASTLLM_PREFIX_CACHE_L2_HOST_KV_MB": str(int(l2_gb * 1024))})
     os.environ.update(exported)
-    print("[Prefix SSD] identity=%s, family=%s, format=v%d, directory=%s, quota=%d, "
+    prefix_cache_info("[Prefix SSD] configured: directory=%s quota=%.1f GiB restore=%s L2=%s log_level=%s." %
+                      (root, disk_bytes / (1 << 30), policy, l2_mode, prefix_cache_log_level()))
+    prefix_cache_debug("[Prefix SSD] identity=%s, family=%s, format=v%d, directory=%s, quota=%d, "
           "restore=%s, restore_timeout_ms=%d, read=request_gated_background, capabilities=0x%x" %
           (keys["identity"], keys["family_identity"], storage_format, root, disk_bytes,
-           policy, restore_timeout_ms, capabilities), flush=True)
+           policy, restore_timeout_ms, capabilities))
     return exported
 
 
