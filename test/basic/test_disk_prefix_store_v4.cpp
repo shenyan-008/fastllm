@@ -76,6 +76,63 @@ static DiskPrefixV4Store::Object MakeObject(const std::string &bytes, uint32_t k
     return object;
 }
 
+// Quotas are physical-log quotas.  Small logical payloads still consume
+// aligned OBJECT/PREPARE/COMMIT records, so fixtures size their one-root
+// budget from a compacted control log instead of guessing payload+512.
+static uint64_t MeasureCompactedPhysical(const fs::path &root,
+                                         const std::vector<DiskPrefixV4Store::Object> &objects,
+                                         bool checkpoint) {
+    std::string error;
+    auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(store != nullptr);
+    if (!store) return 0;
+    const std::string identity = DiskPrefixCache::Digest("quota-sizing-identity");
+    bool committed = false;
+    if (checkpoint) {
+        committed = store->CommitCheckpoint(
+            DiskPrefixCache::Digest("quota-sizing-key"), identity, objects,
+            "{\"state\":\"" + DiskPrefixCache::Digest("quota-sizing-state") + "\"}",
+            nullptr, error);
+    } else {
+        committed = store->Commit("quota-sizing-key", identity, objects, nullptr, error);
+    }
+    CHECK(committed);
+    if (!committed) return 0;
+    CHECK(store->Compact(error));
+    return store->PhysicalBytes();
+}
+
+static uint64_t MeasureTwoCompactedPhysical(
+        const fs::path &root,
+        const std::vector<DiskPrefixV4Store::Object> &first,
+        const std::vector<DiskPrefixV4Store::Object> &second,
+        bool checkpoint) {
+    std::string error;
+    auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(store != nullptr);
+    if (!store) return 0;
+    const std::string identity = DiskPrefixCache::Digest("quota-sizing-two-identity");
+    bool firstCommitted = false, secondCommitted = false;
+    if (checkpoint) {
+        firstCommitted = store->CommitCheckpoint(
+            DiskPrefixCache::Digest("quota-sizing-first"), identity, first,
+            "{\"state\":\"" + DiskPrefixCache::Digest("quota-sizing-first-state") + "\"}",
+            nullptr, error);
+        secondCommitted = firstCommitted && store->CommitCheckpoint(
+            DiskPrefixCache::Digest("quota-sizing-second"), identity, second,
+            "{\"state\":\"" + DiskPrefixCache::Digest("quota-sizing-second-state") + "\"}",
+            nullptr, error);
+    } else {
+        firstCommitted = store->Commit("quota-sizing-first", identity, first, nullptr, error);
+        secondCommitted = firstCommitted && store->Commit("quota-sizing-second", identity,
+                                                          second, nullptr, error);
+    }
+    CHECK(firstCommitted && secondCommitted);
+    if (!firstCommitted || !secondCommitted) return 0;
+    CHECK(store->Compact(error));
+    return store->PhysicalBytes();
+}
+
 static void writeReadRecover(const fs::path &root) {
     const std::string identity1 = DiskPrefixCache::Digest("identity-1");
     const auto first = MakeObject(std::string(4096, 'A'), 1);
@@ -216,14 +273,27 @@ static void quotaEvictionAndCompaction(const fs::path &root) {
     std::string error;
     const auto small = MakeObject(std::string(1024, 'E'), 1);
     const auto large = MakeObject(std::string(8192, 'F'), 1);
-    // Quota fits only the newest checkpoint, forcing FIFO eviction of the first.
-    auto store = DiskPrefixV4Store::Open(root.string(), large.bytes.size() + 512, error);
+    // The physical budget fits one compacted newest root.  Admission first
+    // writes ERASE (logical retirement), then the background Compact frees the
+    // old bytes before the retry; roots.live=0 alone is not physical reclaim.
+    const uint64_t quota = MeasureCompactedPhysical(
+        root / "quota-sizing", {large}, false) + 4096;
+    auto store = DiskPrefixV4Store::Open(root.string(), quota, error);
     CHECK(store != nullptr);
     if (!store) { std::cerr << "quota open: " << error << "\n"; return; }
     CHECK(store->Commit("old", identity4, {small}, nullptr, error));
     CHECK(store->LiveCheckpoints() == 1);
+    CHECK(!store->Commit("new", identity4, {large}, nullptr, error));
+    CHECK(error == "capacity_unavailable");
+    CHECK(store->LiveCheckpoints() == 0);      // old is logically retired
+    const uint64_t logicalAfterErase = store->LiveBytes();
+    const uint64_t physicalBefore = store->PhysicalBytes();
+    CHECK(physicalBefore > logicalAfterErase);
+    CHECK(store->Compact(error));
+    const uint64_t physicalAfter = store->PhysicalBytes();
+    CHECK(physicalAfter < physicalBefore);
     CHECK(store->Commit("new", identity4, {large}, nullptr, error));
-    CHECK(store->LiveCheckpoints() == 1);      // "old" was retired
+    CHECK(store->LiveCheckpoints() == 1);
     CHECK(store->LiveBytes() <= large.bytes.size());
     std::string identity;
     std::vector<std::string> loaded;
@@ -233,19 +303,14 @@ static void quotaEvictionAndCompaction(const fs::path &root) {
     CHECK(loaded.size() == 1 && loaded[0] == large.bytes);
 
     const fs::path log = fs::path(root) / "v4" / "control.log";
-    const auto beforeCompaction = fs::file_size(log);
-    const bool compacted = store->Compact(error);
-    if (!compacted) std::cerr << "compact: " << error << "\n";
-    CHECK(compacted);
-    const auto afterCompaction = fs::file_size(log);
-    // Compaction drops the retired checkpoint's object, so the log shrinks.
-    CHECK(afterCompaction < beforeCompaction);
+    const auto afterRetry = fs::file_size(log);
+    CHECK(afterRetry >= physicalAfter);
     CHECK(store->LiveCheckpoints() == 1);
     CHECK(store->Load("new", identity, loaded, error));
     CHECK(loaded.size() == 1 && loaded[0] == large.bytes);
     // Still readable after a reopen, i.e. the compacted log rebuilds correctly.
     store.reset();
-    auto reopened = DiskPrefixV4Store::Open(root.string(), large.bytes.size() + 512, error);
+    auto reopened = DiskPrefixV4Store::Open(root.string(), quota, error);
     CHECK(reopened != nullptr);
     if (reopened) {
         CHECK(reopened->LiveCheckpoints() == 1);
@@ -263,7 +328,9 @@ static void fifoEraseCompactSafety(const fs::path &root) {
     const auto shared = MakeObject(std::string(4096, 'Q'), 1);
     const auto retiredOnly = MakeObject(std::string(4096, 'P'), 1);
     const auto newer = MakeObject(std::string(4096, 'R'), 1);
-    auto store = DiskPrefixV4Store::OpenShared(root.string(), 10000, error);
+    const uint64_t quota = MeasureTwoCompactedPhysical(
+        root / "fifo-sizing", {shared, retiredOnly}, {shared}, false) + 4096;
+    auto store = DiskPrefixV4Store::OpenShared(root.string(), quota, error);
     CHECK(store != nullptr);
     if (!store) return;
     std::vector<std::pair<std::string, std::string>> erased;
@@ -271,7 +338,7 @@ static void fifoEraseCompactSafety(const fs::path &root) {
         [&](const std::string &key, const std::string &id) { erased.emplace_back(key, id); });
     CHECK(observer != nullptr);
     bool cacheObserverCalled = false;
-    DiskPrefixCache cache(root.string(), identity, 10000, identity, 1);
+    DiskPrefixCache cache(root.string(), identity, quota, identity, 1);
     cache.SetCheckpointEraseCallback(
         [&](const std::string &, const std::string &) { cacheObserverCalled = true; });
     bool reclaimAllowed = false;
@@ -296,11 +363,14 @@ static void fifoEraseCompactSafety(const fs::path &root) {
     pin.reset();
     pinNew.reset();
     reclaimAllowed = true;
-    CHECK(store->Commit("blocked", identity, {newer}, nullptr, error));
+    CHECK(!store->Commit("blocked", identity, {newer}, nullptr, error));
+    CHECK(error == "capacity_unavailable");
     CHECK(!erased.empty());
     CHECK(erased.front().first == "shared-old");
     CHECK(erased.front().second == identity);
     CHECK(cacheObserverCalled);
+    CHECK(store->Compact(error));
+    CHECK(store->Commit("blocked", identity, {newer}, nullptr, error));
     std::string observedIdentity;
     std::vector<std::string> bytes;
     CHECK(!store->Load("shared-old", observedIdentity, bytes, error));
@@ -360,8 +430,11 @@ static void admissionEvictionKeepsNewestAndCounts(const fs::path &root) {
     const std::string newKey = DiskPrefixCache::Digest("admission-evict-new");
     const auto small = MakeObject(std::string(1024, 'R'), 1);
     const auto large = MakeObject(std::string(8192, 'S'), 1);
-    // 配额只够放 newest 一个检查点，写第二个时必然触发准入淘汰。
-    auto store = DiskPrefixV4Store::Open(root.string(), large.bytes.size() + 512, error);
+    // 物理配额只够放一个压缩后的 newest 检查点；第二次提交先追加
+    // ERASE 并请求后台 Compact，再由调用方重试。
+    const uint64_t quota = MeasureCompactedPhysical(
+        root / "admission-sizing", {large}, true) + 4096;
+    auto store = DiskPrefixV4Store::Open(root.string(), quota, error);
     CHECK(store != nullptr);
     if (!store) { std::cerr << "admission eviction open: " << error << "\n"; return; }
     const std::string before = store->Profile();
@@ -371,7 +444,12 @@ static void admissionEvictionKeepsNewestAndCounts(const fs::path &root) {
                                   "{\"state\":\"" + DiskPrefixCache::Digest("old-state") + "\"}",
                                   &sequence, error));
     CHECK(store->LiveCheckpoints() == 1);
-    // 新检查点放不下：必须淘汰最旧的 oldKey 后**接受**它（返回 true = 没有被丢）。
+    // 新检查点先淘汰最旧 oldKey，但物理字节要等 Compact 才释放。
+    CHECK(!store->CommitCheckpoint(newKey, identity, {large},
+                                   "{\"state\":\"" + DiskPrefixCache::Digest("new-state") + "\"}",
+                                   &sequence, error));
+    CHECK(error == "capacity_unavailable");
+    CHECK(store->Compact(error));
     CHECK(store->CommitCheckpoint(newKey, identity, {large},
                                   "{\"state\":\"" + DiskPrefixCache::Digest("new-state") + "\"}",
                                   &sequence, error));
@@ -529,9 +607,11 @@ static void batchingAndFifo(const fs::path &root) {
         const auto small = MakeObject(std::string(1024, 'x'), 1);
         const auto medium = MakeObject(std::string(2048, 'y'), 1);
         const auto large = MakeObject(std::string(4096, 'z'), 1);
-        // 配额必须覆盖"对象字节 + 记录头/表项/对齐开销"（§11.4 的配额口径）
-        auto store = DiskPrefixV4Store::Open(fifo.string(),
-                                             medium.bytes.size() + large.bytes.size() + 512, error);
+        // The third write first retires the oldest root and then waits for
+        // Compact to reclaim physical log bytes.
+        const uint64_t quota = MeasureTwoCompactedPhysical(
+            fifo / "sizing", {medium}, {large}, true) + 4096;
+        auto store = DiskPrefixV4Store::Open(fifo.string(), quota, error);
         CHECK(store != nullptr);
         if (!store) return;
         const auto descriptor = [](char fill) {
@@ -544,7 +624,10 @@ static void batchingAndFifo(const fs::path &root) {
         CHECK(store->CommitCheckpoint(k1, identity, {small}, descriptor('1'), &sequence, error));
         CHECK(store->CommitCheckpoint(k2, identity, {medium}, descriptor('2'), &sequence, error));
         CHECK(store->LiveCheckpoints() == 2);
-        // 第 3 个放不下 → 必须退掉最老的 k1，而不是拒绝或丢弃
+        // 第 3 个先追加 ERASE；Compact 后重试才进入可见集合。
+        CHECK(!store->CommitCheckpoint(k3, identity, {large}, descriptor('3'), &sequence, error));
+        CHECK(error == "capacity_unavailable");
+        CHECK(store->Compact(error));
         CHECK(store->CommitCheckpoint(k3, identity, {large}, descriptor('3'), &sequence, error));
         CHECK(store->LiveCheckpoints() == 2);
         const auto rows = store->Checkpoints();
@@ -946,18 +1029,21 @@ static void eraseTombstoneCorruptionFailsClosed(const fs::path &root) {
     const std::string identity = DiskPrefixCache::Digest("erase-identity");
     const std::string ka = DiskPrefixCache::Digest("erase-ka");
     const std::string kb = DiskPrefixCache::Digest("erase-kb");
+    const uint64_t quota = MeasureTwoCompactedPhysical(
+        root / "erase-sizing", {a}, {b}, true) + 4096;
     {
-        auto store = DiskPrefixV4Store::Open(root.string(), 2048 + 512, error);   // 只够一个检查点（含记录开销）
+        auto store = DiskPrefixV4Store::Open(root.string(), quota, error);
         CHECK(store != nullptr);
         if (!store) return;
         uint64_t sequence = 0;
         CHECK(store->CommitCheckpoint(ka, identity, {a},
                                       "{\"state\":\"" + DiskPrefixCache::Digest("as") + "\"}",
                                       &sequence, error));
-        CHECK(store->CommitCheckpoint(kb, identity, {b},
-                                      "{\"state\":\"" + DiskPrefixCache::Digest("bs") + "\"}",
-                                      &sequence, error));
-        CHECK(store->Checkpoints().size() == 1);   // ka 已被 ERASE 退掉
+        CHECK(!store->CommitCheckpoint(kb, identity, {b},
+                                       "{\"state\":\"" + DiskPrefixCache::Digest("bs") + "\"}",
+                                       &sequence, error));
+        CHECK(error == "capacity_unavailable");
+        CHECK(store->Checkpoints().empty());   // ka 已被 ERASE 退掉，kb 尚未发布
     }
     const fs::path log = fs::path(root) / "v4" / "control.log";
     std::string bytes = ReadAll(log);
@@ -979,7 +1065,7 @@ static void eraseTombstoneCorruptionFailsClosed(const fs::path &root) {
     fs::remove(fs::path(root) / "v4" / "catalog.sqlite3-shm", ignored);
     const auto sizeBefore = fs::file_size(log);
     // fail closed：不得静默跳过坏墓碑把 ka 复活，也不得改写原文件
-    auto store = DiskPrefixV4Store::Open(root.string(), 2048 + 512, error);
+    auto store = DiskPrefixV4Store::Open(root.string(), quota, error);
     CHECK(store == nullptr);
     CHECK(!error.empty());
     CHECK(fs::file_size(log) == sizeBefore);

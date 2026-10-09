@@ -4733,6 +4733,12 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             std::vector<std::pair<std::string, std::string>> erasedForAdmission;
             bool evictionAppendFailed = false;
             bool evictionNoVictim = false;
+            // The quota is physical.  A live-root sum can fit while the
+            // append would still exceed the control log quota because ERASE
+            // only changes roots.live; retire one safe FIFO root and let the
+            // background compactor reclaim its bytes before retrying.
+            bool physicalPressure =
+                impl->ProjectedPhysicalBytes(objects, existing) > impl->quota;
             {
             // Keep pin selection and the ERASE/catalog mutation atomic with
             // respect to a reader acquiring a new checkpoint pin.
@@ -4748,7 +4754,7 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                     return false;
                 }
             }
-            while (LiveBytes() + incoming > impl->quota) {
+            while (LiveBytes() + incoming > impl->quota || physicalPressure) {
                 std::string victimIdentity, victimKey;
                 std::unique_ptr<Lease> victimLease;
                 if (!impl->OldestUnpinnedRoot(victimIdentity, victimKey, victimLease)) {
@@ -4792,6 +4798,7 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                 }
                 ++evictedForAdmission;
                 ++impl->evictedForAdmission;
+                if (physicalPressure) break;
             }
             }
             // ERASE is durable and the projection is already retired. Notify

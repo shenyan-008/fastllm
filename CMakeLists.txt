@@ -741,6 +741,22 @@ if (UNIT_TEST)
         set_tests_properties(${name} PROPERTIES TIMEOUT ${outer_timeout}
             SKIP_REGULAR_EXPRESSION "FASTLLM_TEST_SKIP_NO_DEVICE")
     endfunction()
+
+    # T0 prefix-cache ownership/ledger regressions.  These tests do not start
+    # a model or require a GPU; keep them in the normal unit-test graph so the
+    # recycle/adoption contracts cannot silently drift out of CI.
+    find_package(Threads REQUIRED)
+    add_executable(prefix_cache_page_ledger_test
+        test/basic/test_prefix_cache_page_ledger.cpp)
+    target_include_directories(prefix_cache_page_ledger_test PRIVATE include)
+    target_link_libraries(prefix_cache_page_ledger_test PRIVATE Threads::Threads)
+    add_test(NAME prefix_cache_page_ledger COMMAND prefix_cache_page_ledger_test)
+
+    add_executable(paged_cache_deferred_recycle_test
+        test/basic/test_paged_cache_deferred_recycle.cpp)
+    target_link_libraries(paged_cache_deferred_recycle_test PRIVATE fastllm)
+    add_test(NAME paged_cache_deferred_recycle COMMAND paged_cache_deferred_recycle_test)
+
     add_executable(kvmem_pages_test test/basic/test_kvmem_pages.cpp src/kvmem.cpp)
     target_include_directories(kvmem_pages_test PRIVATE include)
     set_target_properties(kvmem_pages_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
