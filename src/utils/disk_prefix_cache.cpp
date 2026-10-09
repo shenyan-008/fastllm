@@ -7206,6 +7206,16 @@ bool DiskPrefixV4Store::CompactLocked(std::string &error) {
             std::error_code ignored;
             fs::remove(temporary, ignored);
         }
+        // A store with no live roots may have no OBJECT/PREPARE/COMMIT or
+        // METADATA records to append.  Still create an empty replacement log;
+        // otherwise the final rename fails with ENOENT and Compact reports a
+        // false capacity failure.
+        {
+            const int fd = open(temporary.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+            Check(fd >= 0, "v4_compact_temp_create");
+            Check(fdatasync(fd) == 0, "v4_compact_temp_sync");
+            close(fd);
+        }
         // Rewrite only reachable data. Records are read back from the live log,
         // so a torn record can never be copied into the compacted log.
         //
