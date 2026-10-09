@@ -903,9 +903,9 @@ static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *conte
                 if (id < 0) return 0;
                 plan.ids[p] = id; plan.newIds.push_back(id);
                 memcpy(state->loadHost, plan.host[p]->hostBytes.data(), bytes);
-                if (!FastllmCudaCopyFromPinnedHostToDeviceAsync(
-                        (uint8_t *)plan.manager->cudaData + (uint64_t)id * bytes,
-                        state->loadHost, bytes, stream)) return 0;
+                FastllmCudaCopyFromPinnedHostToDeviceAsync(
+                    (uint8_t *)plan.manager->cudaData + (uint64_t)id * bytes,
+                    state->loadHost, bytes, stream);
                 FastllmCudaStreamSynchronize(stream);
             }
             void *h2dEvent = FastllmCudaEventCreate();
