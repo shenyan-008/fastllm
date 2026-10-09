@@ -254,6 +254,67 @@ static void quotaEvictionAndCompaction(const fs::path &root) {
     }
 }
 
+// Three-tier storage contract guards: ERASE is observable, an active reader
+// cannot be selected by FIFO, shared content remains reachable, and logical
+// retirement is distinct from physical log reclamation.
+static void fifoEraseCompactSafety(const fs::path &root) {
+    std::string error;
+    const std::string identity = DiskPrefixCache::Digest("fifo-safety-identity");
+    const auto shared = MakeObject(std::string(4096, 'Q'), 1);
+    const auto retiredOnly = MakeObject(std::string(4096, 'P'), 1);
+    const auto newer = MakeObject(std::string(4096, 'R'), 1);
+    auto store = DiskPrefixV4Store::OpenShared(root.string(), 10000, error);
+    CHECK(store != nullptr);
+    if (!store) return;
+    std::vector<std::pair<std::string, std::string>> erased;
+    auto observer = store->ObserveCheckpointErases(
+        [&](const std::string &key, const std::string &id) { erased.emplace_back(key, id); });
+    CHECK(observer != nullptr);
+    bool cacheObserverCalled = false;
+    DiskPrefixCache cache(root.string(), identity, 10000, identity, 1);
+    cache.SetCheckpointEraseCallback(
+        [&](const std::string &, const std::string &) { cacheObserverCalled = true; });
+    CHECK(store->Commit("shared-old", identity, {shared, retiredOnly}, nullptr, error));
+    // A second root references the same content-addressed object. Compact must
+    // retain that object after the first root is retired.
+    CHECK(store->Commit("shared-new", identity, {shared}, nullptr, error));
+    CHECK(store->LiveCheckpoints() == 2);
+    std::string pinError;
+    auto pin = store->PinCheckpoint("shared-old", identity, pinError);
+    CHECK(pin != nullptr);
+    auto pinNew = store->PinCheckpoint("shared-new", identity, pinError);
+    CHECK(pinNew != nullptr);
+    // The pinned root is the only safe FIFO victim. Admission fails closed;
+    // it must not retire the active reader or silently accept an over-quota log.
+    CHECK(!store->Commit("blocked", identity, {newer}, nullptr, error));
+    CHECK(error == "v4_quota_exceeded");
+    CHECK(store->LiveCheckpoints() == 2);
+    CHECK(erased.empty());
+    pin.reset();
+    pinNew.reset();
+    CHECK(store->Commit("blocked", identity, {newer}, nullptr, error));
+    CHECK(!erased.empty());
+    CHECK(erased.front().first == "shared-old");
+    CHECK(erased.front().second == identity);
+    CHECK(cacheObserverCalled);
+    std::string observedIdentity;
+    std::vector<std::string> bytes;
+    CHECK(!store->Load("shared-old", observedIdentity, bytes, error));
+    CHECK(error == "v4_root_missing");
+    CHECK(store->Load("shared-new", observedIdentity, bytes, error));
+    CHECK(bytes.size() == 1 && bytes[0] == shared.bytes);
+    const uint64_t logicalBefore = store->LiveBytes();
+    const uint64_t physicalBefore = store->PhysicalBytes();
+    CHECK(physicalBefore > logicalBefore);  // ERASE only changes visibility.
+    CHECK(store->Compact(error));
+    const uint64_t physicalAfter = store->PhysicalBytes();
+    CHECK(physicalAfter < physicalBefore);
+    CHECK(store->LiveBytes() == logicalBefore);
+    CHECK(store->Load("shared-new", observedIdentity, bytes, error));
+    CHECK(bytes.size() == 1 && bytes[0] == shared.bytes);
+    observer.reset();
+}
+
 
 // R3（2026-10-02 用户批准的 W4 批次）：磁盘配额压力下**先淘汰最旧的存活检查点、再接收新写**，
 // 而不是把新检查点丢掉；淘汰必须可观测（Profile 的 evicted_for_admission）。
@@ -3759,6 +3820,7 @@ int main() {
         unfinishedTailPublishesNothing(tmp / "tail");
         corruptLogFailsClosed(tmp / "corrupt");
         quotaEvictionAndCompaction(tmp / "quota");
+        fifoEraseCompactSafety(tmp / "fifo-erase-compact-safety");
         // R3（2026-10-02 用户批准的 W4 批次）：准入路径“淘汰旧检查点而非丢新写”+ 可观测计数
         admissionEvictionKeepsNewestAndCounts(tmp / "admission-eviction");
         quotaReservationFailsClosed(tmp / "quota-reserve");

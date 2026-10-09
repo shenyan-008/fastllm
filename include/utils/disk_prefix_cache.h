@@ -151,6 +151,13 @@ public:
     void PutMetadata(const std::string &key, const Json &value);
     Json GetMetadata(const std::string &key) const;
     Json CapacityStatus() const;
+    // Metadata invalidation after a durable ERASE and catalog retirement. Each
+    // cache instance subscribes independently to its shared canonical store.
+    // Called on the CommitActor without an actor-queue mutex or SQL transaction;
+    // callbacks must not perform I/O or reenter the store. An empty callback
+    // unregisters this instance. Capture external owners weakly.
+    void SetCheckpointEraseCallback(
+        std::function<void(const std::string &key, const std::string &identity)> callback);
     // The Python/C API passes the startup identity through thread-local memory,
     // not environment variables (large manifests would exceed execve limits).
     static void SetStartupManifest(const std::string &manifest);
@@ -259,6 +266,16 @@ public:
     // Reclaims space by rewriting a fresh log containing only reachable objects
     // and live roots, then atomically replacing the old one.
     bool Compact(std::string &error);
+    // Opaque read lease: protects this checkpoint from FIFO retirement until
+    // released. The token holds a per-root shared lease; callers should also
+    // hold the store lifecycle lease while accessing object bytes.
+    std::shared_ptr<void> PinCheckpoint(const std::string &key,
+                                      const std::string &identity, std::string &error,
+                                      bool drain = true) const;
+    // The subscription expires with the returned token or its weak lifetime.
+    // Same callback restrictions as DiskPrefixCache::SetCheckpointEraseCallback.
+    std::shared_ptr<void> ObserveCheckpointErases(
+        std::function<void(const std::string &, const std::string &)> callback);
     uint64_t LiveCheckpoints() const;
     uint64_t LiveBytes() const;
     // S2-5a：control.log 的**真实物理占用字节数**（此前 CapacityStatus 拿 live 冒充
