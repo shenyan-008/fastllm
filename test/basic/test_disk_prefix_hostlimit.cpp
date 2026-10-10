@@ -516,7 +516,9 @@ static void physicalBatchBoundary(const fs::path &root) {
         auto store = DiskPrefixV4Store::Open((root / "sizing").string(), 1ull << 30, error);
         CHECK(store != nullptr);
         if (!store) return;
-        CHECK(store->CommitCheckpoint("batch-root", identity, objects, metadata, &sequence, error));
+        CHECK(store->CommitCheckpoint("batch-root", identity,
+                                      std::vector<DiskPrefixV4Store::Object>(objects),
+                                      metadata, &sequence, error));
         physical = store->PhysicalBytes(); // Actual writer boundaries, before Compact.
     }
     CHECK(physical > 16ull << 20);
@@ -525,7 +527,9 @@ static void physicalBatchBoundary(const fs::path &root) {
         auto store = DiskPrefixV4Store::Open((root / "fits").string(), quota, error);
         CHECK(store != nullptr);
         if (!store) return;
-        CHECK(store->CommitCheckpoint("batch-root", identity, objects, metadata, &sequence, error));
+        CHECK(store->CommitCheckpoint("batch-root", identity,
+                                      std::vector<DiskPrefixV4Store::Object>(objects),
+                                      metadata, &sequence, error));
         CHECK(store->PhysicalBytes() == physical);
         CHECK(store->PhysicalBytes() <= quota);
         std::vector<std::string> loaded;
@@ -541,7 +545,9 @@ static void physicalBatchBoundary(const fs::path &root) {
         CHECK(store != nullptr);
         if (!store) return;
         const uint64_t before = store->PhysicalBytes();
-        CHECK(!store->CommitCheckpoint("batch-root", identity, objects, metadata, &sequence, error));
+        CHECK(!store->CommitCheckpoint("batch-root", identity,
+                                       std::vector<DiskPrefixV4Store::Object>(objects),
+                                       metadata, &sequence, error));
         CHECK(error == "capacity_unavailable");
         CHECK(store->LiveCheckpoints() == 0);
         CHECK(store->PhysicalBytes() == before);
