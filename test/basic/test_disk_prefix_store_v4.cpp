@@ -1034,7 +1034,6 @@ static void eraseTombstoneCorruptionFailsClosed(const fs::path &root) {
     // second commit to fit and make the tombstone path nondeterministic.
     const uint64_t quota = MeasureCompactedPhysical(
         root / "erase-sizing", {a}, true) + 512;
-    std::fprintf(stderr, "[erase-tombstone] quota=%llu\n", (unsigned long long)quota);
     {
         auto store = DiskPrefixV4Store::Open(root.string(), quota, error);
         CHECK(store != nullptr);
@@ -1043,15 +1042,12 @@ static void eraseTombstoneCorruptionFailsClosed(const fs::path &root) {
         CHECK(store->CommitCheckpoint(ka, identity, {a},
                                       "{\"state\":\"" + DiskPrefixCache::Digest("as") + "\"}",
                                       &sequence, error));
-        std::fprintf(stderr, "[erase-tombstone] after_a live=%d physical=%llu error=%s\n",
-                     store->LiveCheckpoints(), (unsigned long long)store->PhysicalBytes(), error.c_str());
+        setenv("FASTLLM_DISK_CACHE_DISABLE_BACKGROUND_COMPACT", "1", 1);
         const bool second = store->CommitCheckpoint(
             kb, identity, {b},
             "{\"state\":\"" + DiskPrefixCache::Digest("bs") + "\"}",
             &sequence, error);
-        std::fprintf(stderr, "[erase-tombstone] second=%d live=%d physical=%llu error=%s\n",
-                     int(second), store->LiveCheckpoints(),
-                     (unsigned long long)store->PhysicalBytes(), error.c_str());
+        unsetenv("FASTLLM_DISK_CACHE_DISABLE_BACKGROUND_COMPACT");
         CHECK(!second);
         CHECK(error == "capacity_unavailable");
         CHECK(store->Checkpoints().empty());   // ka 已被 ERASE 退掉，kb 尚未发布

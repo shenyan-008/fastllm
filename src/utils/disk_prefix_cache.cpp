@@ -3034,6 +3034,13 @@ struct DiskPrefixV4Store::Impl {
         }
     }
     void RequestCompact() {
+#ifdef FASTLLM_DISK_PREFIX_CACHE_TESTING
+        // Some fail-closed tests need to inspect the durable ERASE record
+        // before the asynchronous compactor rewrites the log. Production
+        // builds never define this test-only escape hatch.
+        const char *disabled = std::getenv("FASTLLM_DISK_CACHE_DISABLE_BACKGROUND_COMPACT");
+        if (disabled != nullptr && disabled[0] != '\0' && disabled[0] != '0') return;
+#endif
         {
             std::lock_guard<std::mutex> lock(compactMutex);
             compactRequested = true;
