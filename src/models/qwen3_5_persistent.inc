@@ -3304,14 +3304,20 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                     pool->QueryPagePositions(ctx->currentTokens, existing,
                                              ctx->PrefixCachePageKeys(), pages, true);
                     existing.resize(pages, -1);
+                    // Register every reference acquired by the atomic query
+                    // before allocating any hole. If a later fresh-page
+                    // allocation fails, the guard must already own all
+                    // resident pins returned by QueryPagePositions.
                     for (int p = 0; p < pages; ++p) {
                         if (existing[p] >= 0) {
                             lease->ids[p] = existing[p];
                             lease->reused[p] = 1;
                             guard.held.push_back(existing[p]);
                             ++lease->pickedPages;
-                            continue;
                         }
+                    }
+                    for (int p = 0; p < pages; ++p) {
+                        if (existing[p] >= 0) continue;
                         const int page = pool->GetUnusedPageIndex(true);
                         Check(page >= 0,"ssd_gpu_capacity");
                         lease->ids[p] = page;

@@ -6686,10 +6686,9 @@ namespace fastllm {
                     this->onRecordPage(pid, prefixHash);
                 } catch (...) {
                     // The optional ledger hook may reject this physical page.
-                    // Roll back the node and the page reference while the
-                    // page-index lock is still held; otherwise a rejected
-                    // observation would leak one picked page outside both
-                    // the trie and the free pool.
+                    // Roll back only the trie publication. Record never
+                    // acquired an allocator reference: the request still owns
+                    // pid in its pageIndex and must release it itself.
                     auto current = this->pageToTrieNode.find(pid);
                     if (current != this->pageToTrieNode.end() &&
                         current->second == child) {
@@ -6702,17 +6701,17 @@ namespace fastllm {
                         }
                         ++this->evictionEpoch;
                     }
-                    if (pid >= 0 && pid < this->maxPages &&
-                        this->pageRefCount[pid] > 0) {
-                        --this->pageRefCount[pid];
-                        if (this->pageRefCount[pid] == 0 &&
-                            this->pageToTrieNode.find(pid) == this->pageToTrieNode.end() &&
-                            this->pendingRecyclePages.count(pid) == 0 &&
-                            this->quarantinedRecyclePages.count(pid) == 0 &&
-                            this->recycleReservePage != pid &&
-                            this->freePagesSet.insert(pid).second) {
+                    if (this->pageRefCount[pid] == 0 &&
+                        this->pageToTrieNode.find(pid) == this->pageToTrieNode.end() &&
+                        this->pendingRecyclePages.count(pid) == 0 &&
+                        this->quarantinedRecyclePages.count(pid) == 0 &&
+                        this->recycleReservePage != pid) {
+                        this->triePagesSet.erase(pid);
+                        this->triePages.erase(std::remove(this->triePages.begin(),
+                                                        this->triePages.end(), pid),
+                                             this->triePages.end());
+                        if (this->freePagesSet.insert(pid).second)
                             this->freePages.push_back(pid);
-                        }
                     }
                     return;
                 }
