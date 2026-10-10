@@ -3224,6 +3224,22 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         std::vector<char>().swap(speculativePacked);
         std::vector<std::vector<std::pair<int,PagedCacheManager*>>> attentionRefs(
             (size_t)model->block_cnt * 2);
+        struct ImportPageRefsGuard {
+            PagedCacheManager *pool = nullptr;
+            std::shared_ptr<Pages> lease;
+            std::vector<int> held;
+            bool committed = false;
+
+            ~ImportPageRefsGuard() {
+                if (committed) return;
+                if (pool != nullptr && !held.empty()) pool->ReleasePageIndices(held);
+                if (lease) {
+                    std::fill(lease->ids.begin(), lease->ids.end(), -1);
+                    lease->pickedPages = 0;
+                }
+            }
+        };
+        std::vector<std::unique_ptr<ImportPageRefsGuard>> importPageGuards;
         for (int layer = 0; layer < model->block_cnt; ++layer) {
             if (Qwen35LayerIsLinearAttention(model,layer)) continue;
             Check(!keepGoing || keepGoing(),"ssd_restore_cancelled_or_timeout");
@@ -3248,7 +3264,11 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                       // Existing L1 positions are pinned and reused below;
                       // only the request suffix is a hard upfront reserve.
                       Check(pool->FreePageCount() >= suffixPages,"ssd_gpu_capacity"); }
-                    auto lease = std::make_shared<Pages>(); lease->pool = pool; lease->rank = ref.first;
+                    // Atomically protect any already resident prefix pages
+                    // while the SSD payload is assembled. Missing positions
+                    // remain -1 and receive fresh GPU pages below.
+                    auto lease = std::make_shared<Pages>();
+                    lease->pool = pool; lease->rank = ref.first;
                     lease->layer = layer; lease->side = side;
                     lease->pageBytes = (size_t)pool->pageLen*pool->dims[2]*pool->dims[3]*pool->unitSize;
                     if (layer >= 0 && layer < (int)model->threadTpAttentionKVHeadSchemes.size()) {
@@ -3258,11 +3278,23 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                     }
                     if (lease->ranges.empty()) lease->ranges.push_back({0, pool->dims[2]});
                     lease->ids.reserve(pages);
+                    lease->ids.resize(pages, -1);
                     lease->reused.assign(pages, 0);
-                    // Atomically protect any already resident prefix pages
-                    // while the SSD payload is assembled. Missing positions
-                    // remain -1 and receive fresh GPU pages below.
+                    lease->pickedPages = 0;
+                    const auto poolKey = std::make_tuple(layer, side, ref.first);
+                    Check(pools.emplace(poolKey, lease).second, "ssd_duplicate_pool");
+                    auto refsGuard = std::make_unique<ImportPageRefsGuard>();
+                    refsGuard->pool = pool;
+                    refsGuard->lease = lease;
+                    refsGuard->held.reserve((size_t)pages);
+                    importPageGuards.push_back(std::move(refsGuard));
+                    ImportPageRefsGuard &guard = *importPageGuards.back();
+
                     std::vector<int> existing;
+                    // QueryPagePositions pins resident pages before returning;
+                    // reserve its result storage first so a later resize
+                    // cannot throw with untracked references already held.
+                    existing.reserve((size_t)pages);
                     // Conversion changes the payload dtype, not the logical
                     // page identity. Reuse and pin overlapping L1 pages for
                     // both native and FP16->FP8 restores; allocating a second
@@ -3273,14 +3305,20 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                                              ctx->PrefixCachePageKeys(), pages, true);
                     existing.resize(pages, -1);
                     for (int p = 0; p < pages; ++p) {
-                        const int page = existing[p] >= 0 ? existing[p] :
-                            pool->GetUnusedPageIndex(true);
+                        if (existing[p] >= 0) {
+                            lease->ids[p] = existing[p];
+                            lease->reused[p] = 1;
+                            guard.held.push_back(existing[p]);
+                            ++lease->pickedPages;
+                            continue;
+                        }
+                        const int page = pool->GetUnusedPageIndex(true);
                         Check(page >= 0,"ssd_gpu_capacity");
-                        lease->ids.push_back(page);
-                        lease->reused[p] = existing[p] >= 0 ? 1 : 0;
+                        lease->ids[p] = page;
+                        guard.held.push_back(page);
+                        ++lease->pickedPages;
                     }
-                    lease->pickedPages = lease->ids.size();
-                    pools[{layer,side,ref.first}] = std::move(lease);
+                    guard.committed = true;
                 }
             }
         }
@@ -3431,12 +3469,56 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                         memcpy(source.cpuData+((size_t)head*tokens+token)*rowBytes,
                                output.data()+((size_t)token*targetHeads+head)*rowBytes,rowBytes);
                     source.ToDevice(DataDevice::CUDA,{lease.rank},true);
-                    Check(FastllmCudaPagedCacheCopyMultiPage((uint8_t*)lease.pool->cudaData,
-                        lease.ids.data()+begin/lease.pool->pageLen,
-                        (begin%lease.pool->pageLen+tokens+lease.pool->pageLen-1)/lease.pool->pageLen,
-                        begin%lease.pool->pageLen,
-                        lease.pool->pageLen,targetHeads,targetDim,lease.pool->dataType,
-                        (uint8_t*)source.cudaData,source.dataType,tokens),"ssd_kv_convert");
+                    bool hasReused = false;
+                    const int firstPage = begin / lease.pool->pageLen;
+                    const int lastPage = (begin + tokens - 1) / lease.pool->pageLen;
+                    for (int page = firstPage; page <= lastPage; ++page)
+                        if (page >= 0 && page < (int)lease.reused.size() && lease.reused[page]) {
+                            hasReused = true;
+                            break;
+                        }
+                    if (!hasReused) {
+                        Check(FastllmCudaPagedCacheCopyMultiPage((uint8_t*)lease.pool->cudaData,
+                            lease.ids.data()+begin/lease.pool->pageLen,
+                            (begin%lease.pool->pageLen+tokens+lease.pool->pageLen-1)/lease.pool->pageLen,
+                            begin%lease.pool->pageLen,
+                            lease.pool->pageLen,targetHeads,targetDim,lease.pool->dataType,
+                            (uint8_t*)source.cudaData,source.dataType,tokens),"ssd_kv_convert");
+                    } else {
+                        // A reused L1 page is already visible to other readers.
+                        // Convert only fresh pages; never overwrite a pinned page
+                        // while assembling a failing SSD import.
+                        for (int copied = 0; copied < tokens; ) {
+                            const int page = (begin+copied) / lease.pool->pageLen;
+                            const int within = (begin+copied) % lease.pool->pageLen;
+                            const int count = std::min(tokens-copied,lease.pool->pageLen-within);
+                            if (page >= 0 && page < (int)lease.reused.size() && lease.reused[page]) {
+                                copied += count;
+                                continue;
+                            }
+                            Data pageSource(DataType::FLOAT16,
+                                std::vector<int>{targetHeads,count,targetDim});
+                            pageSource.Allocate();
+                            for (int token = 0; token < count; ++token) {
+                                for (int head = 0; head < targetHeads; ++head) {
+                                    memcpy(pageSource.cpuData+
+                                               ((size_t)head*count+token)*rowBytes,
+                                           output.data()+
+                                               ((size_t)(copied+token)*targetHeads+head)*rowBytes,
+                                           rowBytes);
+                                }
+                            }
+                            pageSource.ToDevice(DataDevice::CUDA,{lease.rank},true);
+                            Check(FastllmCudaPagedCacheCopyMultiPage(
+                                (uint8_t*)lease.pool->cudaData,
+                                lease.ids.data()+page, 1, within,
+                                lease.pool->pageLen,targetHeads,targetDim,
+                                lease.pool->dataType,(uint8_t*)pageSource.cudaData,
+                                pageSource.dataType,count),"ssd_kv_convert");
+                            FastllmCudaSyncCurrentThreadStream();
+                            copied += count;
+                        }
+                    }
                     FastllmCudaSyncCurrentThreadStream();
                 } else {
                     FastllmCudaSetDevice(lease.rank);
@@ -3461,6 +3543,9 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         }
         for (auto &entry : pools) Check(coverage[entry.first] == length,"ssd_incomplete_kv");
         Check(!keepGoing || keepGoing(),"ssd_restore_cancelled_or_timeout");
+        // Make every native/conversion H2D write complete before recording the
+        // producer events consumed by the direct L1 publication transaction.
+        FastllmCudaSyncCurrentThreadStream();
         tCopy = importMark();
         PrefixCacheDebug("[Prefix SSD] import-profile: load_ms=%.1f state_ms=%.1f kv_ms=%.1f copy_ms=%.1f total_ms=%.1f.\n",
                          tLoad, tState-tLoad, tKv-tState, tCopy-tKv, importMark());
@@ -3479,17 +3564,19 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         // The H2D work above is the producer for the newly adopted L1 pages.
         // Record its real stream events before the atomic ledger publication.
         model->RecordPagedPrefixProducerEventsOnCurrentThread();
+        bool directPagesRolledBack = false;
         auto rollbackDirectPages = [&]() {
+            if (directPagesRolledBack) return;
+            directPagesRolledBack = true;
             // PublishDirectPagedPrefix rolls back trie/ledger state, while the
             // Import-owned Pages objects own the allocator references. Release
             // every picked or newly allocated page exactly once and mark it so
             // ~Pages cannot decrement the same reference again.
             for (auto &entry : pools) {
                 auto &lease = *entry.second;
-                std::vector<int> held;
-                for (int id : lease.ids) if (id >= 0) held.push_back(id);
-                if (!held.empty()) lease.pool->ReleasePageIndices(held);
+                if (!lease.ids.empty()) lease.pool->ReleasePageIndices(lease.ids);
                 std::fill(lease.ids.begin(), lease.ids.end(), -1);
+                lease.pickedPages = 0;
             }
         };
         // Reserve the post-adoption snapshot slot before touching GPU/L1.

@@ -6682,7 +6682,15 @@ namespace fastllm {
             // 【页写好就通知，2026-10-05 用户令"立刻马上修正"】此刻内容确定、页还没被人拿走。
             // 未注册回调 ⇒ 什么都不做 ⇒ 行为与既有实现逐字节相同。
             if (this->onRecordPage) {
-                this->onRecordPage(pid, prefixHash);
+                try {
+                    this->onRecordPage(pid, prefixHash);
+                } catch (...) {
+                    // The optional ledger hook may reject this physical page
+                    // after removing the just-published node. Stop the batch
+                    // at that boundary; earlier pages remain valid and the
+                    // rejected page is no longer visible through the trie.
+                    return;
+                }
             }
 
             cur = child;

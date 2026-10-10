@@ -381,20 +381,37 @@ public:
     // Validate the complete publication before changing any record.  Multiple
     // pools/layers must not leave the first page committed when a later lease
     // is stale or an H2D/Record verification has failed.
-    bool CommitL1Batch(const std::vector<L1Adoption> &adoptions) {
+    bool CommitL1Batch(const std::vector<L1Adoption> &adoptions,
+                       const std::vector<PrefixCachePageIdentity> *expected = nullptr) {
         if (adoptions.empty()) return false;
         std::lock_guard<std::mutex> lock(mu_);
+        // Prepare every key, new map entry and record copy before modifying an
+        // existing owner. Allocation failure must leave all promotion leases
+        // and all L1/L2 records unchanged, just like a stale-lease rejection.
         std::unordered_set<std::string> seen;
+        if (expected != nullptr) {
+            if (expected->size() != adoptions.size()) return false;
+            for (const auto &identity : *expected)
+                if (!identity.HasCanonicalFields() || !seen.insert(identity.CanonicalKey()).second)
+                    return false;
+        }
         std::set<std::pair<const void *, int64_t>> owners;
         std::vector<std::shared_ptr<PageRecord>> records;
+        std::vector<std::string> keys;
+        std::vector<uint8_t> newRecords;
         records.reserve(adoptions.size());
+        keys.reserve(adoptions.size());
+        newRecords.reserve(adoptions.size());
+        size_t newCount = 0;
+        std::unordered_set<std::string> adoptedKeys;
         for (const auto &adoption : adoptions) {
             if (!adoption.identity.HasCanonicalFields() || !adoption.manager || adoption.page < 0)
                 return false;
             if (!owners.insert({adoption.manager, adoption.page}).second)
                 return false;
             const auto key = adoption.identity.CanonicalKey();
-            if (!seen.insert(key).second) return false;
+            if (!adoptedKeys.insert(key).second ||
+                (expected != nullptr && !seen.count(key))) return false;
             auto it = pages_.find(key);
             std::shared_ptr<PageRecord> record;
             if (adoption.lease.Valid()) {
@@ -413,6 +430,11 @@ public:
                 record = std::make_shared<PageRecord>();
                 record->identity = adoption.identity;
             }
+            // Never change a backing record while preparing the transaction.
+            if (it != pages_.end()) record = std::make_shared<PageRecord>(*record);
+            keys.push_back(key);
+            newRecords.push_back(it == pages_.end() ? 1 : 0);
+            if (it == pages_.end()) ++newCount;
             records.emplace_back(std::move(record));
         }
         for (size_t index = 0; index < adoptions.size(); ++index) {
@@ -428,8 +450,26 @@ public:
             record.d2hEvent.reset();
             record.l2HostAllocation = 0;
             ConsumeLeaseLocked(record);
-            pages_[adoption.identity.CanonicalKey()] = records[index];
         }
+        // reserve/emplace may allocate. No old owner has changed yet, and the
+        // mutex prevents readers from observing temporary new entries.
+        try {
+            pages_.reserve(pages_.size() + newCount);
+            for (size_t index = 0; index < records.size(); ++index)
+                if (newRecords[index]) pages_.emplace(keys[index], records[index]);
+        } catch (...) {
+            for (size_t index = 0; index < records.size(); ++index) {
+                if (!newRecords[index]) continue;
+                auto inserted = pages_.find(keys[index]);
+                if (inserted != pages_.end() && inserted->second == records[index])
+                    pages_.erase(inserted);
+            }
+            return false;
+        }
+        // All remaining publication operations are shared_ptr swaps/erases;
+        // no allocation occurs after the first existing owner is replaced.
+        for (size_t index = 0; index < records.size(); ++index)
+            if (!newRecords[index]) pages_.find(keys[index])->second.swap(records[index]);
         TrimInactiveLocked();
         return true;
     }
@@ -670,14 +710,16 @@ private:
     }
 
     Lease MakeLeaseLocked(PageRecord &record, const std::string &key, PrefixCacheLeaseKind kind) {
-        const uint64_t serial = ++nextLease_;
-        record.activeLeaseSerial = serial;
-        record.activeLeaseKind = kind;
         Lease lease;
         lease.ledgerId = ledgerId_;
+        // Finish all potentially-throwing fields before publishing the active
+        // lease into the page record. An allocation failure must not strand a
+        // record in MIGRATING with no Lease object available to abort it.
         lease.key = key;
-        lease.serial = serial;
+        lease.serial = ++nextLease_;
         lease.kind = kind;
+        record.activeLeaseSerial = lease.serial;
+        record.activeLeaseKind = kind;
         return lease;
     }
 

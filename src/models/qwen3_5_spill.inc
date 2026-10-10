@@ -414,15 +414,31 @@ static void Qwen35SpillWorkerOnce(Qwen35SpillState &state, const std::vector<Qwe
             if (Qwen35SpillPageMatches(*old->second, tasks[i].manager)) {
                 // The verified immutable page is already backed up. Retain a
                 // ready SSD import instead of replacing it with a duplicate.
+                const auto oldPage = old->second;
                 state.lru.splice(state.lru.end(), state.lru, old->second->lruPosition);
-                leases.Complete(i, true);
+                lock.unlock();
+                // CompleteRecyclePage takes the manager's page-index lock;
+                // never acquire it while poolMutex is held (promotion and
+                // restore can take the two locks in the opposite order).
+                if (!leases.Complete(i, true)) {
+                    // CommitL2 failure quarantines the GPU victim. Do not leave
+                    // the duplicate host object advertising a usable L2 copy
+                    // for the same failed ledger identity.
+                    std::lock_guard<std::mutex> rollbackLock(state.poolMutex);
+                    oldPage->ledgerPublished.store(false, std::memory_order_release);
+                    if (oldPage->promotionRefs.load(std::memory_order_acquire) == 0)
+                        Qwen35RemoveSpilledPageLocked(state, tasks[i].key, oldPage);
+                }
                 continue;
             }
             if (old->second->promotionRefs.load(std::memory_order_acquire) != 0) {
                 // A promotion owns this host copy.  Do not replace it with a
                 // concurrent recycle payload; the canonical page remains
                 // available to the request until GPU adoption finishes.
-                leases.Complete(i, true);
+                const auto oldPage = old->second;
+                lock.unlock();
+                if (!leases.Complete(i, true))
+                    oldPage->ledgerPublished.store(false, std::memory_order_release);
                 continue;
             }
             Qwen35RemoveSpilledPageLocked(state, tasks[i].key, old->second);
@@ -442,12 +458,14 @@ static void Qwen35SpillWorkerOnce(Qwen35SpillState &state, const std::vector<Qwe
             if (!inserted.second) {
                 copy->promotionRefs.store(0, std::memory_order_release);
                 state.lru.erase(copy->lruPosition);
+                lock.unlock();
                 leases.Complete(i, false);
                 continue;
             }
         } catch (...) {
             copy->promotionRefs.store(0, std::memory_order_release);
             state.lru.erase(copy->lruPosition);
+            lock.unlock();
             leases.Complete(i, false);
             throw;
         }
@@ -626,8 +644,31 @@ static void Qwen35InstallSpillHooks(Qwen3_5Model *model) {
                     // This hook is metadata-only. The actual producer event is
                     // attached to the recycle ticket, never a stale scheduler
                     // event sampled here.
-                    model->pagedPageLedger->ObserveL1(
+                    const bool observed = model->pagedPageLedger->ObserveL1(
                         identity, manager, id, generation, node->producerEvent);
+                    if (!observed) {
+                        // Record has already attached this physical page to the
+                        // trie, but the unified ledger rejected the identity
+                        // (for example an existing L2/MIGRATING owner). Remove
+                        // that just-published node before aborting the record;
+                        // otherwise the GPU trie would advertise an L1 copy
+                        // that the ledger explicitly refused.
+                        auto current = manager->pageToTrieNode.find(id);
+                        if (current != manager->pageToTrieNode.end() &&
+                            current->second == node) {
+                            manager->pageToTrieNode.erase(current);
+                            if (node->children.empty()) {
+                                if (node->parent)
+                                    node->parent->children.erase(node->edgeHash);
+                                delete node;
+                            } else {
+                                node->pageId = -1;
+                            }
+                            ++manager->evictionEpoch;
+                        }
+                        throw std::runtime_error(
+                            "paged cache ledger rejected L1 observation");
+                    }
                 };
                 manager->onRecyclePage = [state, model, manager, layer, side, device](
                         int id, uint64_t hash,
@@ -870,6 +911,10 @@ static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *conte
                 else if (p < plan.ledgerLeases.size() && plan.ledgerLeases[p].Valid())
                     state.ownerModel->pagedPageLedger->AbortPromotion(
                         plan.ledgerLeases[p], "promotion failed");
+                if (!host->ledgerPublished.load(std::memory_order_acquire) &&
+                    host->promotionRefs.load(std::memory_order_acquire) == 0)
+                    Qwen35RemoveSpilledPageLocked(
+                        state, {identities[p], plan.layer, plan.side, plan.device}, host);
             }
         }
     } owners{*state, plans, identities, adopted};
@@ -955,31 +1000,54 @@ static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *conte
             FastllmCudaEventRecord(plan.h2dComplete.get(), stream);
             FastllmCudaStreamSynchronize(stream);
         }
+        // L2 promotion already owns the ledger promotion leases. Suppress the
+        // observation hook while Record publishes the GPU trie; the atomic
+        // CommitL1Batch below is the sole L1 adoption point.
+        struct RecordLedgerGuard {
+            Qwen35SpillState &state;
+            bool previous;
+            explicit RecordLedgerGuard(Qwen35SpillState &value)
+                : state(value),
+                  previous(state.directPublishActive.exchange(
+                      true, std::memory_order_acq_rel)) {}
+            ~RecordLedgerGuard() {
+                state.directPublishActive.store(
+                    previous, std::memory_order_release);
+            }
+        };
         std::vector<PrefixCachePageLedger::L1Adoption> adoptions;
-        for (auto &plan : plans) {
-            for (int id : plan.ids) if (id < 0) return 0;
-            {
-                std::lock_guard<std::mutex> lock(plan.manager->pageIndexLocker);
-                plan.manager->recordProducerEvent = plan.h2dComplete;
-            }
-            plan.manager->Record(context->currentTokens, plan.ids, extraKeys);
-            auto got = Qwen35QuerySpillL1Pages(
-                plan.manager, context->currentTokens, extraKeys, wantPages);
-            if ((int)got.size() < wantPages) return 0;
-            for (int p = 0; p < wantPages; ++p) if (got[p] != plan.ids[p]) return 0;
-            for (int p = 0; p < wantPages; ++p) {
-                if (!plan.host[p]) continue;
-                uint64_t generation = 0;
+        std::vector<PrefixCachePageIdentity> expectedAdoptions;
+        bool committedBatch = false;
+        {
+            RecordLedgerGuard recordLedgerGuard(*state);
+            for (auto &plan : plans) {
+                for (int id : plan.ids) if (id < 0) return 0;
                 {
-                    std::lock_guard<std::mutex> managerLock(plan.manager->pageIndexLocker);
-                    if (plan.ids[p] < 0 || plan.ids[p] >= plan.manager->maxPages) return 0;
-                    generation = (uint64_t)plan.manager->pageTimestamp[plan.ids[p]];
+                    std::lock_guard<std::mutex> lock(plan.manager->pageIndexLocker);
+                    plan.manager->recordProducerEvent = plan.h2dComplete;
                 }
-                adoptions.push_back({plan.host[p]->ledgerIdentity, plan.ledgerLeases[p],
-                    plan.manager, plan.ids[p], generation, plan.h2dComplete});
+                plan.manager->Record(context->currentTokens, plan.ids, extraKeys);
+                auto got = Qwen35QuerySpillL1Pages(
+                    plan.manager, context->currentTokens, extraKeys, wantPages);
+                if ((int)got.size() < wantPages) return 0;
+                for (int p = 0; p < wantPages; ++p) if (got[p] != plan.ids[p]) return 0;
+                for (int p = 0; p < wantPages; ++p) {
+                    if (!plan.host[p]) continue;
+                    uint64_t generation = 0;
+                    {
+                        std::lock_guard<std::mutex> managerLock(plan.manager->pageIndexLocker);
+                        if (plan.ids[p] < 0 || plan.ids[p] >= plan.manager->maxPages) return 0;
+                        generation = (uint64_t)plan.manager->pageTimestamp[plan.ids[p]];
+                    }
+                    expectedAdoptions.push_back(plan.host[p]->ledgerIdentity);
+                    adoptions.push_back({plan.host[p]->ledgerIdentity, plan.ledgerLeases[p],
+                        plan.manager, plan.ids[p], generation, plan.h2dComplete});
+                }
             }
+            committedBatch = state->ownerModel->pagedPageLedger->CommitL1Batch(
+                adoptions, &expectedAdoptions);
         }
-        if (!state->ownerModel->pagedPageLedger->CommitL1Batch(adoptions)) return 0;
+        if (!committedBatch) return 0;
         adopted = true;
         if (!background) {
             context->prefixRestore.tier = PrefixCacheRestoreStatus::Host;
@@ -1108,22 +1176,24 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
         int previousGpu = -1;
     };
     std::vector<Plan> plans;
+    plans.reserve(identities.size());
+    std::vector<PrefixCachePageLedger::L1Adoption> adoptions;
+    adoptions.reserve(identities.size());
     auto rollbackGpu = [&]() {
         for (auto &plan : plans) {
-            auto gpu = Qwen35QuerySpillL1Pages(
-                plan.manager, context->currentTokens, extraKeys, pageCount);
-            if ((int)gpu.size() > plan.ordinal && gpu[plan.ordinal] >= 0 &&
-                gpu[plan.ordinal] != plan.previousGpu) {
-                Qwen35DropPromotedGpuPage(plan.manager, gpu[plan.ordinal]);
-                Qwen35RestoreSpillTrieHole(plan.manager, context->currentTokens, extraKeys, pageCount);
+            try {
+                auto gpu = Qwen35QuerySpillL1Pages(
+                    plan.manager, context->currentTokens, extraKeys, pageCount);
+                if ((int)gpu.size() > plan.ordinal && gpu[plan.ordinal] >= 0 &&
+                    gpu[plan.ordinal] != plan.previousGpu) {
+                    Qwen35DropPromotedGpuPage(plan.manager, gpu[plan.ordinal]);
+                    Qwen35RestoreSpillTrieHole(plan.manager, context->currentTokens, extraKeys, pageCount);
+                }
+            } catch (...) {
+                // Continue cleaning the remaining managers; the ledger abort
+                // below still prevents a failed host promotion from staying
+                // in PROMOTE_PENDING.
             }
-        }
-        // The caller owns the allocation IDs used by the publication
-        // callback. It must release IDs for pages that were allocated before
-        // a later layer/rank failed, including IDs that were never recorded in
-        // the trie and therefore cannot be found by rollbackGpu.
-        if (rollback) {
-            try { rollback(); } catch (...) {}
         }
     };
     auto abortPlansLocked = [&]() {
@@ -1143,6 +1213,25 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
         abortPlansLocked();
     };
 
+    bool publicationAttempted = false;
+    bool committed = false;
+    auto cleanup = [&]() noexcept {
+        if (publicationAttempted) {
+            rollbackGpu();
+            if (rollback) {
+                try { rollback(); } catch (...) {}
+            }
+        }
+        try { abortPlans(); } catch (...) {}
+    };
+    struct DirectTransactionGuard {
+        const std::function<void()> &cleanup;
+        bool &committed;
+        ~DirectTransactionGuard() {
+            if (!committed) cleanup();
+        }
+    } transaction{cleanup, committed};
+
     // Acquire L2 leases before the callback publishes GPU pages.  Every page
     // is also included in the batch so a new SSD-direct page is adopted by the
     // ledger atomically with all layers, K/V sides and TP ranks.
@@ -1151,13 +1240,13 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
         for (const auto &identity : identities) {
             uint64_t hash = 0;
             try { hash = std::stoull(identity.pageHash); }
-            catch (...) { abortPlansLocked(); return false; }
+            catch (...) { return false; }
             const int side = identity.side == "key" ? 0 : 1;
             PagedCacheManager *manager = nullptr;
             for (const auto &ref : GetPagedKVCacheManagers(identity.layer, side == 0)) {
                 if (ref.first == identity.rank) { manager = ref.second; break; }
             }
-            if (!manager) { abortPlansLocked(); return false; }
+            if (!manager) return false;
             auto gpu = Qwen35QuerySpillL1Pages(
                 manager, context->currentTokens, extraKeys, pageCount);
             gpu.resize(pageCount, -1);
@@ -1166,26 +1255,31 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
             if (it != state->pool.end() && previousGpu >= 0) {
                 // A host+GPU duplicate is an invalid candidate, never publish
                 // over it or delete either owner.
-                abortPlansLocked();
                 return false;
             }
-            std::shared_ptr<Qwen35SpilledPage> host;
-            PrefixCachePageLedger::Lease lease;
+            plans.emplace_back();
+            Plan &plan = plans.back();
+            // Populate all potentially-allocating fields before acquiring a
+            // promotion lease. The placeholder then owns that lease through
+            // every subsequent failure path.
+            plan.identity = identity;
+            plan.manager = manager;
+            plan.layer = identity.layer;
+            plan.side = side;
+            plan.rank = identity.rank;
+            plan.ordinal = (int)identity.pageOrdinal;
+            plan.hash = hash;
+            plan.previousGpu = previousGpu;
             if (it != state->pool.end()) {
-                if (!Qwen35SpillPageUsable(*it->second, manager)) {
-                    abortPlansLocked();
-                    return false;
-                }
-                lease = state->ownerModel->pagedPageLedger->BeginPromotion(identity);
-                if (!lease.Valid()) { abortPlansLocked(); return false; }
+                if (!Qwen35SpillPageUsable(*it->second, manager)) return false;
+                plan.lease = state->ownerModel->pagedPageLedger->BeginPromotion(identity);
+                if (!plan.lease.Valid()) return false;
                 it->second->promotionRefs.fetch_add(1, std::memory_order_acq_rel);
-                host = it->second;
+                plan.host = it->second;
             }
-            plans.push_back({identity, manager, std::move(host), std::move(lease),
-                             identity.layer, side, identity.rank,
-                             (int)identity.pageOrdinal, hash, previousGpu});
         }
     }
+    if (plans.size() != identities.size()) return false;
 
     bool published = false;
     struct DirectPublicationGuard {
@@ -1197,20 +1291,15 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
             state.directPublishActive.store(false, std::memory_order_release);
         }
     } publicationGuard(*state);
+    publicationAttempted = true;
     try { published = publish(); }
     catch (...) { published = false; }
-    if (!published) { rollbackGpu(); abortPlans(); return false; }
+    if (!published) return false;
 
-    std::vector<PrefixCachePageLedger::L1Adoption> adoptions;
-    adoptions.reserve(plans.size());
     for (auto &plan : plans) {
         auto gpu = Qwen35QuerySpillL1Pages(
             plan.manager, context->currentTokens, extraKeys, pageCount);
-        if ((int)gpu.size() <= plan.ordinal || gpu[plan.ordinal] < 0) {
-            rollbackGpu();
-            abortPlans();
-            return false;
-        }
+        if ((int)gpu.size() <= plan.ordinal || gpu[plan.ordinal] < 0) return false;
         uint64_t generation = 0;
         std::shared_ptr<void> producerEvent;
         bool invalidPage = false;
@@ -1225,29 +1314,18 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
                     producerEvent = node->second->producerEvent;
             }
         }
-        if (invalidPage) {
-            // The page was published but failed the ownership check; roll
-            // back the whole callback before releasing leases.
-            rollbackGpu();
-            abortPlans();
-            return false;
-        }
-        if (!producerEvent) {
+        if (invalidPage || !producerEvent) {
             // A direct SSD restore is only publishable after Record has left a
             // producer-stream event on every adopted GPU page. Falling back to
             // a scheduler event would make a later recycle race the producer.
-            rollbackGpu();
-            abortPlans();
             return false;
         }
         adoptions.push_back({plan.identity, plan.lease, plan.manager,
                              gpu[plan.ordinal], generation, producerEvent, producerEvent});
     }
-    if (!adoptions.empty() && !state->ownerModel->pagedPageLedger->CommitL1Batch(adoptions)) {
-        rollbackGpu();
-        abortPlans();
-        return false;
-    }
+    if (adoptions.size() != identities.size() ||
+        !state->ownerModel->pagedPageLedger->CommitL1Batch(adoptions, &identities)) return false;
+    committed = true;
     for (auto &plan : plans) plan.lease = PrefixCachePageLedger::Lease();
 
     // Only after every ledger record is committed may the host owners be
