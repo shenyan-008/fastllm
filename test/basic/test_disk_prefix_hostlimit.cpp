@@ -379,7 +379,9 @@ static void budgetFloorStillHasCompletionWindow(const fs::path &root) {
     const auto probe = MakeStagedFixture(0, identity, family, chunkBytes, chunksPer, padBytes);
     const Budget budget = Measure(probe, chunkBytes, chunksPer);
     const uint64_t onePhysical = MeasurePhysical(root / "sizing", probe, family);
-    const uint64_t quota = onePhysical + 4096;   // 只够一笔紧凑后的物理日志
+    const uint64_t quota = onePhysical + (64ull << 10);
+    // The extra headroom admits one aligned ERASE record, while the next full
+    // checkpoint still requires Compact before it can be retried.
     std::fprintf(stderr, "[budget] case2 total=%llu one_physical=%llu quota=%llu (MiB: %.2f)\n",
                  (unsigned long long)budget.total, (unsigned long long)onePhysical,
                  (unsigned long long)quota, double(quota) / 1048576.0);
@@ -399,6 +401,7 @@ static void budgetFloorStillHasCompletionWindow(const fs::path &root) {
         if (!first) {
             std::fprintf(stderr, "[floor] first attempt %d: %s\n", i, error.c_str());
             CHECK(error == "capacity_unavailable");
+            CHECK(store->PhysicalBytes() <= quota);
             CHECK(store->Compact(error));
             ++explicitRetries;
             fixture = MakeStagedFixture(i, identity, family, chunkBytes, chunksPer, padBytes);
@@ -454,6 +457,9 @@ static void hardRejectIsVisibleNeverFakeSuccess(const fs::path &root) {
     CHECK(!reaped);
     CHECK(!error.empty());
     CHECK(error == "capacity_unavailable");
+    // Check before Compact: a refused checkpoint must not rescue-flush its
+    // unreserved payload and exceed the physical quota even temporarily.
+    CHECK(store->PhysicalBytes() <= quota);
     CHECK(store->LiveCheckpoints() == 0);
     CHECK(store->Checkpoints().empty());
     {
@@ -491,6 +497,56 @@ static void hardRejectIsVisibleNeverFakeSuccess(const fs::path &root) {
     std::fprintf(stderr, "[reject] sync commit=%d error=%s\n", int(syncOk), error.c_str());
     CHECK(!syncOk);
     CHECK(error == "capacity_unavailable");
+    CHECK(store->PhysicalBytes() <= quota);
+}
+
+// Four 4 MiB payloads cross the writer's 8 MiB flush threshold twice. The
+// synthetic root needs a third OBJECT_BATCH. Admission must account for all
+// three aligned records, not just group objects by the 15 MiB payload cap.
+static void physicalBatchBoundary(const fs::path &root) {
+    Watchdog wd("physical-batch-boundary", 45);
+    const auto identity = DiskPrefixCache::Digest("batch-boundary-id");
+    std::vector<DiskPrefixV4Store::Object> objects;
+    for (int i = 0; i < 4; ++i)
+        objects.push_back(MakeObject(std::string(4u << 20, char('a' + i)), 1));
+    const std::string metadata = "{\"state\":\"" + objects.front().hash + "\"}";
+    std::string error;
+    uint64_t physical = 0, sequence = 0;
+    {
+        auto store = DiskPrefixV4Store::Open((root / "sizing").string(), 1ull << 30, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        CHECK(store->CommitCheckpoint("batch-root", identity, objects, metadata, &sequence, error));
+        physical = store->PhysicalBytes(); // Actual writer boundaries, before Compact.
+    }
+    CHECK(physical > 16ull << 20);
+    {
+        const uint64_t quota = physical + 4096; // One ERASE completion window.
+        auto store = DiskPrefixV4Store::Open((root / "fits").string(), quota, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        CHECK(store->CommitCheckpoint("batch-root", identity, objects, metadata, &sequence, error));
+        CHECK(store->PhysicalBytes() == physical);
+        CHECK(store->PhysicalBytes() <= quota);
+        std::vector<std::string> loaded;
+        std::string loadedIdentity;
+        CHECK(store->Load("batch-root", loadedIdentity, loaded, error));
+        CHECK(loadedIdentity == identity && loaded.size() == objects.size());
+        for (size_t i = 0; i < loaded.size() && i < objects.size(); ++i)
+            CHECK(loaded[i] == objects[i].bytes);
+    }
+    {
+        const uint64_t quota = physical - 4096;
+        auto store = DiskPrefixV4Store::Open((root / "refused").string(), quota, error);
+        CHECK(store != nullptr);
+        if (!store) return;
+        const uint64_t before = store->PhysicalBytes();
+        CHECK(!store->CommitCheckpoint("batch-root", identity, objects, metadata, &sequence, error));
+        CHECK(error == "capacity_unavailable");
+        CHECK(store->LiveCheckpoints() == 0);
+        CHECK(store->PhysicalBytes() == before);
+        CHECK(store->PhysicalBytes() <= quota);
+    }
 }
 
 // ===========================================================================
@@ -557,6 +613,7 @@ int main() {
         hostPipelineDepthTwoNoDeadlock(tmp / "pipeline");
         budgetFloorStillHasCompletionWindow(tmp / "floor");
         hardRejectIsVisibleNeverFakeSuccess(tmp / "reject");
+        physicalBatchBoundary(tmp / "batch-boundary");
         pipelineReportsPriorFailureAtAdmission(tmp / "backpressure");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";

@@ -3325,6 +3325,7 @@ static void routeBCompactKeepsReachableBlocksReclaimsUnreferenced(const fs::path
                                       MakeRouteBState(family, payloadB.length, "routeb-compact-b", payloadB.kv),
                                       payloadB.staged, &sequence, error));
         CHECK(error == "capacity_unavailable");
+        CHECK(store->PhysicalBytes() <= quota);
         CHECK(store->LiveCheckpoints() == 0);   // A 已被 ERASE，物理空间待 Compact
         std::vector<std::string> objects;
         CHECK(!store->Load(keyA, identity, objects, error));
@@ -3333,13 +3334,11 @@ static void routeBCompactKeepsReachableBlocksReclaimsUnreferenced(const fs::path
         const uint64_t beforeCompact = uint64_t(fs::file_size(log));
         CHECK(store->Compact(error));
         const uint64_t afterCompact = uint64_t(fs::file_size(log));
-        // The failed B submission retains its uncommitted objects through an
-        // object lease, so the first Compact may preserve those bytes. It
-        // must never grow the log; reclaim is asserted after retry/publish.
-        CHECK(afterCompact <= beforeCompact);
+        CHECK(afterCompact < beforeCompact); // only A/tombstone bytes remain after failed B
         CHECK(SubmitRouteBCheckpoint(*store, keyB, identity, family,
                                      MakeRouteBState(family, payloadB.length, "routeb-compact-b", payloadB.kv),
                                      payloadB.staged, &sequence, error));
+        CHECK(store->PhysicalBytes() <= quota);
         CHECK(store->LiveCheckpoints() == 1);
         int blocksB = 0;
         CHECK(RouteBStateObjectBytes(*store, identity, keyB, &tipB, &blocksB) > 0);

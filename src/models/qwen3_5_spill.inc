@@ -282,12 +282,11 @@ static void Qwen35DropPromotedGpuPage(PagedCacheManager *manager, int page) {
     if (it == manager->pageToTrieNode.end() || !it->second) return;
     CacheTrieNode *node = it->second;
     manager->pageToTrieNode.erase(it);
-    if (node->children.empty()) {
-        if (node->parent) node->parent->children.erase(node->edgeHash);
-        delete node;
-    } else {
-        node->pageId = -1;
-    }
+    // Keep the identity path as a hole. L2 may still own this logical page or
+    // a descendant after rollback; rebuilding it would allocate in a failure
+    // destructor and could strand the GPU owner under memory pressure.
+    node->pageId = -1;
+    node->producerEvent.reset();
     ++manager->evictionEpoch;
 }
 
@@ -866,27 +865,16 @@ static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *conte
     };
     std::vector<Plan> plans;
     bool adopted = false;
-    struct LeaseGuard {
-        std::vector<Plan> &plans; bool &adopted;
-        const std::vector<int> &tokens;
-        const std::vector<std::string> *extraKeys;
-        int pages;
-        ~LeaseGuard() {
-            for (auto &plan : plans) {
-                if (!adopted) {
-                    for (int id : plan.newIds) Qwen35DropPromotedGpuPage(plan.manager, id);
-                    Qwen35RestoreSpillTrieHole(plan.manager, tokens, extraKeys, pages);
-                }
-                std::vector<int> ids;
-                for (int id : plan.ids) if (id >= 0) ids.push_back(id);
-                if (!ids.empty()) plan.manager->ReleasePageIndices(ids);
-            }
-        }
-    } leases{plans, adopted, context->currentTokens, extraKeys, wantPages};
     struct PromotionOwners {
         Qwen35SpillState &state; std::vector<Plan> &plans;
         const std::vector<uint64_t> &identities; bool &adopted;
         ~PromotionOwners() {
+            // Revoke failed GPU publications before returning the ledger and
+            // host objects to L2 RESIDENT. A lookup must never see both owners.
+            if (!adopted)
+                for (auto &plan : plans)
+                    for (int id : plan.newIds) Qwen35DropPromotedGpuPage(plan.manager, id);
+            {
             std::lock_guard<std::mutex> lock(state.poolMutex);
             for (auto &plan : plans) for (size_t p = 0; p < plan.host.size(); ++p) {
                 auto &host = plan.host[p]; if (!host) continue;
@@ -896,12 +884,15 @@ static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *conte
                     {identities[p], plan.layer, plan.side, plan.device}, host);
                 else if (p < plan.ledgerLeases.size() && plan.ledgerLeases[p].Valid())
                     state.ownerModel->pagedPageLedger->AbortPromotion(
-                        plan.ledgerLeases[p], "promotion failed");
+                        plan.ledgerLeases[p]);
                 if (!host->ledgerPublished.load(std::memory_order_acquire) &&
                     host->promotionRefs.load(std::memory_order_acquire) == 0)
                     Qwen35RemoveSpilledPageLocked(
                         state, {identities[p], plan.layer, plan.side, plan.device}, host);
             }
+            }
+            for (auto &plan : plans)
+                if (!plan.ids.empty()) plan.manager->ReleasePageIndices(plan.ids);
         }
     } owners{*state, plans, identities, adopted};
     int missingPages = 0; uint64_t transferBytes = 0;
@@ -918,17 +909,20 @@ static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *conte
                     Plan &plan = plans.back();
                     plan.manager = manager; plan.layer = layer;
                     plan.side = side; plan.device = ref.first;
-                    std::vector<int> gpu = Qwen35QuerySpillL1Pages(
-                        manager, context->currentTokens, extraKeys, wantPages, true);
-                    gpu.resize(wantPages, -1); plan.ids.assign(wantPages, -1);
                     plan.host.assign(wantPages, nullptr);
                     plan.ledgerLeases.resize(wantPages);
-                    std::vector<int> resident;
-                    for (int p = 0; p < wantPages; ++p)
-                        if (gpu[p] >= 0) { plan.ids[p] = gpu[p]; resident.push_back(gpu[p]); }
+                    plan.ids.reserve(wantPages);
+                    plan.newIds.reserve(wantPages);
+                    // Allocate every owner container before the atomic Pick;
+                    // from its return onward plan.ids itself owns all pins.
+                    manager->QueryPagePositions(context->currentTokens, plan.ids,
+                                                extraKeys, wantPages, true);
+                    plan.ids.resize(wantPages, -1);
+                    const int resident = (int)std::count_if(plan.ids.begin(), plan.ids.end(),
+                                                           [](int id) { return id >= 0; });
                     {
                         std::lock_guard<std::mutex> lock(manager->pageIndexLocker);
-                        const int missing = wantPages - (int)resident.size();
+                        const int missing = wantPages - resident;
                         const int available = background ? (int)manager->freePages.size() :
                             manager->FreePageCount();
                         if (available < missing) return 0;
@@ -938,7 +932,7 @@ static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *conte
                         if (!lock.owns_lock()) return 0;
                         for (int p = 0; p < wantPages; ++p) {
                             auto it = state->pool.find({identities[p], layer, side, plan.device});
-                            if (gpu[p] >= 0) { if (it != state->pool.end()) return 0; continue; }
+                            if (plan.ids[p] >= 0) { if (it != state->pool.end()) return 0; continue; }
                             if (it == state->pool.end() ||
                                 !Qwen35SpillPageUsable(*it->second, manager)) return 0;
                             auto ledgerLease = state->ownerModel->pagedPageLedger->BeginPromotion(

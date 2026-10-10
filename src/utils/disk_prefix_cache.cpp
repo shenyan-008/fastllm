@@ -2874,6 +2874,15 @@ struct DiskPrefixV4Store::Impl {
             error = "v4_control_uncommitted_tail";
             return false;
         }
+        // Every normal append, including an admission ERASE, must obey the
+        // physical quota itself. Higher-level projection is an optimization;
+        // this final gate prevents a stale estimate or a record boundary from
+        // writing past quota.
+        if (quota > 0 && Add(PhysicalBytes(), RecordPhysicalBytes(payload.size())) > quota) {
+            error = "capacity_unavailable";
+            RequestCompact();
+            return false;
+        }
         const bool ok = AppendRecordToFile(logPath.string(), type, recordSequence,
                                            payload, outOffset, error);
         if (!ok && error == "v4_control_rollback") {
@@ -3871,7 +3880,29 @@ struct DiskPrefixV4Store::Impl {
                                                    &sequence, localError);
             } catch (const std::exception &e) { localError = e.what(); ok = false; }
             catch (...) { localError = "v4_commit_exception"; ok = false; }
-            if (!ok) {
+            if (!ok && localError == "capacity_unavailable") {
+                // Admission failure is a terminal failure, not permission to
+                // write the unreserved payload through the rescue path. Keep
+                // bytes with this failed job in RAM; do not put them in the
+                // global pending queue where they could poison a later small
+                // commit. No checkpoint or durable acknowledgement is issued.
+                for (auto &pending : pendingObjects) {
+                    Object retained;
+                    retained.hash = pending.hash;
+                    retained.kind = pending.kind;
+                    retained.bytes = std::move(pending.bytes);
+                    owned.push_back(std::move(retained));
+                }
+                pendingObjects.clear();
+                pendingHashSet.clear();
+                pendingBytes = 0;
+                job->objects = std::move(owned);
+                job->preserveSubmitted = true;
+                job->objectLease.reset();
+                std::fprintf(stderr,
+                    "[Prefix SSD] v4 capacity-unavailable: key=%s "
+                    "checkpoint withheld without rescue flush.\n", job->key.c_str());
+            } else if (!ok) {
                 size_t rescued = 0;
                 uint64_t rescuedBytes = 0;
                 for (auto &object : owned) {
@@ -4416,6 +4447,15 @@ struct DiskPrefixV4Store::Impl {
         const uint64_t bytes = uint64_t(fs::file_size(logPath, sizeError));
         return sizeError ? 0 : bytes;
     }
+    uint64_t ReclaimHeadroomBytes(const std::string &incomingKey = std::string()) const {
+        // Leave room for one durable FIFO tombstone. Filling the log exactly
+        // to quota would otherwise make even a safe root impossible to retire.
+        Statement query(database->value,
+            "SELECT COALESCE(MAX(length(CAST(key AS BLOB))),0) FROM roots WHERE live=1");
+        const uint64_t longest = std::max<uint64_t>(incomingKey.size(),
+                                                   query.Row() ? query.Number(0) : 0);
+        return RecordPhysicalBytes(76ull + longest);
+    }
     uint64_t ProjectedPhysicalBytes(const std::vector<DiskPrefixV4Store::Object> &objects,
                                     const std::set<std::string> &existing,
                                     const std::string &key,
@@ -4450,7 +4490,7 @@ struct DiskPrefixV4Store::Impl {
             const std::string rootText(encoded.data(), encoded.size());
             addObject(DiskPrefixCache::Digest(rootText), rootText.size());
         }
-        uint64_t region = 0;
+        uint64_t region = 0, rawBytes = 0;
         size_t count = 0;
         const auto align8 = [](uint64_t value) {
             return value + ((value % 8) ? (8 - value % 8) : 0);
@@ -4460,17 +4500,18 @@ struct DiskPrefixV4Store::Impl {
             const uint64_t table = 16ull + 88ull * count;
             result = Add(result, RecordPhysicalBytes(
                 align8(table) + region));
-            region = 0; count = 0;
+            region = 0; rawBytes = 0; count = 0;
         };
         for (const uint64_t bytes : objectPayloads) {
-            const uint64_t offset = region + ((region % 8) ? (8 - region % 8) : 0);
-            const uint64_t next = offset + bytes;
-            if (count != 0 &&
-                align8(16ull + 88ull * (count + 1)) + next >
-                    kBatchPayloadBudget) flush();
+            // Mirror WriteObjectOwned/WriteObject's admission and 8 MiB
+            // automatic flush boundaries, including the synthetic root.
+            if (count != 0 && ProjectedBatchPayload(
+                    rawBytes + bytes + 8, count + 1) > kBatchPayloadBudget) flush();
             region = region + ((region % 8) ? (8 - region % 8) : 0);
             region += bytes;
+            rawBytes += bytes;
             ++count;
+            if (rawBytes >= (uint64_t(8) << 20)) flush();
         }
         flush();
         // PREPARE, optional checkpoint metadata, and COMMIT have fixed-format
@@ -4482,6 +4523,7 @@ struct DiskPrefixV4Store::Impl {
             result = Add(result, RecordPhysicalBytes(
                 92ull + key.size() + checkpointMetadata->size()));
         result = Add(result, RecordPhysicalBytes(152));
+        result = Add(result, ReclaimHeadroomBytes(key));
         return result;
     }
 };
@@ -4890,7 +4932,10 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             // only after pin/catalog mutation and the pin mutex are released.
             for (const auto &entry : erasedForAdmission)
                 impl->NotifyCheckpointErased(entry.first, entry.second);
-            if (evictionAppendFailed || evictionNoVictim) return false;
+            if (evictionAppendFailed || evictionNoVictim) {
+                if (physicalPressure) impl->RequestCompact();
+                return false;
+            }
             if (evictedForAdmission > 0) {
                 // R3：一行可观测日志（每次“为新写让路”的准入淘汰打一次），便于真机上把
                 // “为什么旧检查点没了”直接归因到准入，而不是事后猜。
@@ -6493,7 +6538,8 @@ bool DiskPrefixV4Store::CommitDescriptorLocked(const std::string &key, const std
     record.key = "checkpoint:" + key;
     record.value = identity + "\n" + metadata;
     const std::vector<char> payload = EncodeMetadata(record);
-    if (impl->quota > 0 && Add(impl->PhysicalBytes(), RecordPhysicalBytes(payload.size())) > impl->quota) {
+    if (impl->quota > 0 && Add(Add(impl->PhysicalBytes(), RecordPhysicalBytes(payload.size())),
+                              impl->ReclaimHeadroomBytes(key)) > impl->quota) {
         impl->RequestCompact();
         error = "capacity_unavailable";
         return false;
@@ -7036,7 +7082,8 @@ bool DiskPrefixV4Store::PutMetadataLocked(const std::string &key, const std::str
     record.key = "kv:" + key;
     record.value = value;
     const std::vector<char> payload = EncodeMetadata(record);
-    if (impl->quota > 0 && Add(impl->PhysicalBytes(), RecordPhysicalBytes(payload.size())) > impl->quota) {
+    if (impl->quota > 0 && Add(Add(impl->PhysicalBytes(), RecordPhysicalBytes(payload.size())),
+                              impl->ReclaimHeadroomBytes()) > impl->quota) {
         impl->RequestCompact();
         error = "capacity_unavailable";
         return false;
