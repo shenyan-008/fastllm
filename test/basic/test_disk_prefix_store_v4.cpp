@@ -1033,7 +1033,7 @@ static void eraseTombstoneCorruptionFailsClosed(const fs::path &root) {
     // leave enough physical room for the second commit and would never emit
     // the ERASE record this test is intended to corrupt.
     const uint64_t quota = MeasureCompactedPhysical(
-        root / "erase-sizing", {b}, true) + 512;
+        root / "erase-sizing", {b}, true);
     {
         auto store = DiskPrefixV4Store::Open(root.string(), quota, error);
         CHECK(store != nullptr);
@@ -3317,22 +3317,34 @@ static void routeBCompactKeepsReachableBlocksReclaimsUnreferenced(const fs::path
         CHECK(tipA == ExpectedRouteBChainTip(payloadA.kv));
         CHECK(RouteBCountBlockRows(catalog) == 8);
 
-        CHECK(SubmitRouteBCheckpoint(*store, keyB, identity, family,
-                                     MakeRouteBState(family, payloadB.length, "routeb-compact-b", payloadB.kv),
-                                     payloadB.staged, &sequence, error));
-        CHECK(store->LiveCheckpoints() == 1);   // A 已被 FIFO 淘汰
+        CHECK(!SubmitRouteBCheckpoint(*store, keyB, identity, family,
+                                      MakeRouteBState(family, payloadB.length, "routeb-compact-b", payloadB.kv),
+                                      payloadB.staged, &sequence, error));
+        CHECK(error == "capacity_unavailable");
+        CHECK(store->LiveCheckpoints() == 0);   // A 已被 ERASE，物理空间待 Compact
         std::vector<std::string> objects;
         CHECK(!store->Load(keyA, identity, objects, error));
         CHECK(error == "v4_root_missing");
-        int blocksB = 0;
-        CHECK(RouteBStateObjectBytes(*store, identity, keyB, &tipB, &blocksB) > 0);
-        CHECK(blocksB == 16);
-        CHECK(RouteBCountBlockRows(catalog) == 24);   // A 的 8 行此刻仍在投影里
 
         const uint64_t beforeCompact = uint64_t(fs::file_size(log));
         CHECK(store->Compact(error));
         const uint64_t afterCompact = uint64_t(fs::file_size(log));
-        CHECK(afterCompact < beforeCompact);          // 未引用块被回收 ⇒ 日志变小
+        // The failed B submission retains its uncommitted objects through an
+        // object lease, so the first Compact may preserve those bytes. It
+        // must never grow the log; reclaim is asserted after retry/publish.
+        CHECK(afterCompact <= beforeCompact);
+        CHECK(SubmitRouteBCheckpoint(*store, keyB, identity, family,
+                                     MakeRouteBState(family, payloadB.length, "routeb-compact-b", payloadB.kv),
+                                     payloadB.staged, &sequence, error));
+        CHECK(store->LiveCheckpoints() == 1);
+        int blocksB = 0;
+        CHECK(RouteBStateObjectBytes(*store, identity, keyB, &tipB, &blocksB) > 0);
+        CHECK(blocksB == 16);
+        CHECK(RouteBCountBlockRows(catalog) == 24);
+        const uint64_t beforeFinalCompact = uint64_t(fs::file_size(log));
+        CHECK(store->Compact(error));
+        const uint64_t afterFinalCompact = uint64_t(fs::file_size(log));
+        CHECK(afterFinalCompact < beforeFinalCompact);
         std::string details;
         CHECK(store->SelfCheckManifest(details) == 0);
         CHECK(RouteBCountBlockRows(catalog) == 16);   // 只剩 B 的 16 块
