@@ -4447,15 +4447,6 @@ struct DiskPrefixV4Store::Impl {
         const uint64_t bytes = uint64_t(fs::file_size(logPath, sizeError));
         return sizeError ? 0 : bytes;
     }
-    uint64_t ReclaimHeadroomBytes(const std::string &incomingKey = std::string()) const {
-        // Leave room for one durable FIFO tombstone. Filling the log exactly
-        // to quota would otherwise make even a safe root impossible to retire.
-        Statement query(database->value,
-            "SELECT COALESCE(MAX(length(CAST(key AS BLOB))),0) FROM roots WHERE live=1");
-        const uint64_t longest = std::max<uint64_t>(incomingKey.size(),
-                                                   query.Row() ? query.Number(0) : 0);
-        return RecordPhysicalBytes(76ull + longest);
-    }
     uint64_t ProjectedPhysicalBytes(const std::vector<DiskPrefixV4Store::Object> &objects,
                                     const std::set<std::string> &existing,
                                     const std::string &key,
@@ -4523,7 +4514,6 @@ struct DiskPrefixV4Store::Impl {
             result = Add(result, RecordPhysicalBytes(
                 92ull + key.size() + checkpointMetadata->size()));
         result = Add(result, RecordPhysicalBytes(152));
-        result = Add(result, ReclaimHeadroomBytes(key));
         return result;
     }
 };
@@ -6538,8 +6528,7 @@ bool DiskPrefixV4Store::CommitDescriptorLocked(const std::string &key, const std
     record.key = "checkpoint:" + key;
     record.value = identity + "\n" + metadata;
     const std::vector<char> payload = EncodeMetadata(record);
-    if (impl->quota > 0 && Add(Add(impl->PhysicalBytes(), RecordPhysicalBytes(payload.size())),
-                              impl->ReclaimHeadroomBytes(key)) > impl->quota) {
+    if (impl->quota > 0 && Add(impl->PhysicalBytes(), RecordPhysicalBytes(payload.size())) > impl->quota) {
         impl->RequestCompact();
         error = "capacity_unavailable";
         return false;
@@ -7082,8 +7071,7 @@ bool DiskPrefixV4Store::PutMetadataLocked(const std::string &key, const std::str
     record.key = "kv:" + key;
     record.value = value;
     const std::vector<char> payload = EncodeMetadata(record);
-    if (impl->quota > 0 && Add(Add(impl->PhysicalBytes(), RecordPhysicalBytes(payload.size())),
-                              impl->ReclaimHeadroomBytes()) > impl->quota) {
+    if (impl->quota > 0 && Add(impl->PhysicalBytes(), RecordPhysicalBytes(payload.size())) > impl->quota) {
         impl->RequestCompact();
         error = "capacity_unavailable";
         return false;
