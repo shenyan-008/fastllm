@@ -328,11 +328,19 @@ static void fifoEraseCompactSafety(const fs::path &root) {
     const auto shared = MakeObject(std::string(4096, 'Q'), 1);
     const auto retiredOnly = MakeObject(std::string(4096, 'P'), 1);
     const auto newer = MakeObject(std::string(4096, 'R'), 1);
+    // Leave one aligned record for the durable ERASE that retires the FIFO
+    // victim.  The measured two-root compacted size is not the same as the
+    // live append size, and a physical quota must account for that control
+    // record without reserving an unconditional reclaim cushion elsewhere.
     const uint64_t quota = MeasureTwoCompactedPhysical(
-        root / "fifo-sizing", {shared, retiredOnly}, {shared}, false) + 4096;
+        root / "fifo-sizing", {shared, retiredOnly}, {shared}, false) + 8192;
     auto store = DiskPrefixV4Store::OpenShared(root.string(), quota, error);
     CHECK(store != nullptr);
     if (!store) return;
+    // Keep FIFO admission and the explicit Compact below in a deterministic
+    // order.  A background Compact racing the second admission can rewrite
+    // the log before the observer sees the ERASE and change which roots fit.
+    setenv("FASTLLM_DISK_CACHE_DISABLE_BACKGROUND_COMPACT", "1", 1);
     std::vector<std::pair<std::string, std::string>> erased;
     auto observer = store->ObserveCheckpointErases(
         [&](const std::string &key, const std::string &id) { erased.emplace_back(key, id); });
@@ -366,8 +374,10 @@ static void fifoEraseCompactSafety(const fs::path &root) {
     CHECK(!store->Commit("blocked", identity, {newer}, nullptr, error));
     CHECK(error == "capacity_unavailable");
     CHECK(!erased.empty());
-    CHECK(erased.front().first == "shared-old");
-    CHECK(erased.front().second == identity);
+    if (!erased.empty()) {
+        CHECK(erased.front().first == "shared-old");
+        CHECK(erased.front().second == identity);
+    }
     CHECK(cacheObserverCalled);
     CHECK(store->Compact(error));
     CHECK(store->Commit("blocked", identity, {newer}, nullptr, error));
@@ -387,6 +397,7 @@ static void fifoEraseCompactSafety(const fs::path &root) {
     CHECK(store->Load("shared-new", observedIdentity, bytes, error));
     CHECK(bytes.size() == 1 && bytes[0] == shared.bytes);
     observer.reset();
+    unsetenv("FASTLLM_DISK_CACHE_DISABLE_BACKGROUND_COMPACT");
 }
 
 // Physical-capacity guard: logical roots and physical log bytes are separate
@@ -1025,15 +1036,15 @@ static void v4RejectsInvalidState(const fs::path &root) {
 static void eraseTombstoneCorruptionFailsClosed(const fs::path &root) {
     std::string error;
     const auto a = MakeObject(std::string(1024, 'a'), 1);
-    const auto b = MakeObject(std::string(2048, 'b'), 1);
+    const auto b = MakeObject(std::string(16384, 'b'), 1);
     const std::string identity = DiskPrefixCache::Digest("erase-identity");
     const std::string ka = DiskPrefixCache::Digest("erase-ka");
     const std::string kb = DiskPrefixCache::Digest("erase-kb");
-    // Size the quota for A only. B is deliberately larger, so admission must
-    // append ERASE for A before failing closed; measuring B would allow the
-    // second commit to fit and make the tombstone path nondeterministic.
+    // Leave one aligned ERASE record after A. B is deliberately larger than
+    // the remaining physical quota, so admission retires A but cannot publish
+    // B. The tombstone must remain available for the corruption check.
     const uint64_t quota = MeasureCompactedPhysical(
-        root / "erase-sizing", {a}, true) + 512;
+        root / "erase-sizing", {a}, true) + 4096;
     {
         auto store = DiskPrefixV4Store::Open(root.string(), quota, error);
         CHECK(store != nullptr);
@@ -1042,6 +1053,7 @@ static void eraseTombstoneCorruptionFailsClosed(const fs::path &root) {
         CHECK(store->CommitCheckpoint(ka, identity, {a},
                                       "{\"state\":\"" + DiskPrefixCache::Digest("as") + "\"}",
                                       &sequence, error));
+        CHECK(store->PhysicalBytes() + 4096 <= quota);
         setenv("FASTLLM_DISK_CACHE_DISABLE_BACKGROUND_COMPACT", "1", 1);
         const bool second = store->CommitCheckpoint(
             kb, identity, {b},
@@ -1050,6 +1062,7 @@ static void eraseTombstoneCorruptionFailsClosed(const fs::path &root) {
         unsetenv("FASTLLM_DISK_CACHE_DISABLE_BACKGROUND_COMPACT");
         CHECK(!second);
         CHECK(error == "capacity_unavailable");
+        CHECK(store->PhysicalBytes() <= quota);
         CHECK(store->Checkpoints().empty());   // ka 已被 ERASE 退掉，kb 尚未发布
     }
     const fs::path log = fs::path(root) / "v4" / "control.log";
@@ -3321,6 +3334,9 @@ static void routeBCompactKeepsReachableBlocksReclaimsUnreferenced(const fs::path
         CHECK(tipA == ExpectedRouteBChainTip(payloadA.kv));
         CHECK(RouteBCountBlockRows(catalog) == 8);
 
+        // Keep the retired bytes until the explicit Compact below; otherwise
+        // the background request may finish before the before/after sample.
+        setenv("FASTLLM_DISK_CACHE_DISABLE_BACKGROUND_COMPACT", "1", 1);
         CHECK(!SubmitRouteBCheckpoint(*store, keyB, identity, family,
                                       MakeRouteBState(family, payloadB.length, "routeb-compact-b", payloadB.kv),
                                       payloadB.staged, &sequence, error));
@@ -3334,6 +3350,10 @@ static void routeBCompactKeepsReachableBlocksReclaimsUnreferenced(const fs::path
         const uint64_t beforeCompact = uint64_t(fs::file_size(log));
         CHECK(store->Compact(error));
         const uint64_t afterCompact = uint64_t(fs::file_size(log));
+        unsetenv("FASTLLM_DISK_CACHE_DISABLE_BACKGROUND_COMPACT");
+        std::fprintf(stderr, "[routeb-compact] physical_before=%llu physical_after=%llu quota=%llu\n",
+                     (unsigned long long)beforeCompact, (unsigned long long)afterCompact,
+                     (unsigned long long)quota);
         CHECK(afterCompact < beforeCompact); // only A/tombstone bytes remain after failed B
         CHECK(SubmitRouteBCheckpoint(*store, keyB, identity, family,
                                      MakeRouteBState(family, payloadB.length, "routeb-compact-b", payloadB.kv),
