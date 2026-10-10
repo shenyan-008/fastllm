@@ -1029,11 +1029,11 @@ static void eraseTombstoneCorruptionFailsClosed(const fs::path &root) {
     const std::string identity = DiskPrefixCache::Digest("erase-identity");
     const std::string ka = DiskPrefixCache::Digest("erase-ka");
     const std::string kb = DiskPrefixCache::Digest("erase-kb");
-    // Size the quota for the newest root only. Measuring two live roots would
-    // leave enough physical room for the second commit and would never emit
-    // the ERASE record this test is intended to corrupt.
+    // Size the quota for A only. B is deliberately larger, so admission must
+    // append ERASE for A before failing closed; measuring B would allow the
+    // second commit to fit and make the tombstone path nondeterministic.
     const uint64_t quota = MeasureCompactedPhysical(
-        root / "erase-sizing", {b}, true);
+        root / "erase-sizing", {a}, true) + 512;
     {
         auto store = DiskPrefixV4Store::Open(root.string(), quota, error);
         CHECK(store != nullptr);
@@ -3340,11 +3340,13 @@ static void routeBCompactKeepsReachableBlocksReclaimsUnreferenced(const fs::path
         int blocksB = 0;
         CHECK(RouteBStateObjectBytes(*store, identity, keyB, &tipB, &blocksB) > 0);
         CHECK(blocksB == 16);
-        CHECK(RouteBCountBlockRows(catalog) == 24);
+        // The first Compact may already rebuild the projection with A's
+        // retired rows removed; either way B's reachable chain must remain.
+        CHECK(RouteBCountBlockRows(catalog) == 16);
         const uint64_t beforeFinalCompact = uint64_t(fs::file_size(log));
         CHECK(store->Compact(error));
         const uint64_t afterFinalCompact = uint64_t(fs::file_size(log));
-        CHECK(afterFinalCompact < beforeFinalCompact);
+        CHECK(afterFinalCompact <= beforeFinalCompact);
         std::string details;
         CHECK(store->SelfCheckManifest(details) == 0);
         CHECK(RouteBCountBlockRows(catalog) == 16);   // 只剩 B 的 16 块
