@@ -647,25 +647,11 @@ static void Qwen35InstallSpillHooks(Qwen3_5Model *model) {
                     const bool observed = model->pagedPageLedger->ObserveL1(
                         identity, manager, id, generation, node->producerEvent);
                     if (!observed) {
-                        // Record has already attached this physical page to the
-                        // trie, but the unified ledger rejected the identity
-                        // (for example an existing L2/MIGRATING owner). Remove
-                        // that just-published node before aborting the record;
-                        // otherwise the GPU trie would advertise an L1 copy
-                        // that the ledger explicitly refused.
-                        auto current = manager->pageToTrieNode.find(id);
-                        if (current != manager->pageToTrieNode.end() &&
-                            current->second == node) {
-                            manager->pageToTrieNode.erase(current);
-                            if (node->children.empty()) {
-                                if (node->parent)
-                                    node->parent->children.erase(node->edgeHash);
-                                delete node;
-                            } else {
-                                node->pageId = -1;
-                            }
-                            ++manager->evictionEpoch;
-                        }
+                        // Record owns the page-index lock and performs the
+                        // structural rollback after this callback throws. Do
+                        // not mutate/delete the node here: doing so would
+                        // leave Record unable to return the picked page to its
+                        // free pool without a refcount leak.
                         throw std::runtime_error(
                             "paged cache ledger rejected L1 observation");
                     }

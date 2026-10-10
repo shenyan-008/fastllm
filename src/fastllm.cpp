@@ -6685,10 +6685,35 @@ namespace fastllm {
                 try {
                     this->onRecordPage(pid, prefixHash);
                 } catch (...) {
-                    // The optional ledger hook may reject this physical page
-                    // after removing the just-published node. Stop the batch
-                    // at that boundary; earlier pages remain valid and the
-                    // rejected page is no longer visible through the trie.
+                    // The optional ledger hook may reject this physical page.
+                    // Roll back the node and the page reference while the
+                    // page-index lock is still held; otherwise a rejected
+                    // observation would leak one picked page outside both
+                    // the trie and the free pool.
+                    auto current = this->pageToTrieNode.find(pid);
+                    if (current != this->pageToTrieNode.end() &&
+                        current->second == child) {
+                        this->pageToTrieNode.erase(current);
+                        if (child->children.empty()) {
+                            if (child->parent) child->parent->children.erase(child->edgeHash);
+                            delete child;
+                        } else {
+                            child->pageId = -1;
+                        }
+                        ++this->evictionEpoch;
+                    }
+                    if (pid >= 0 && pid < this->maxPages &&
+                        this->pageRefCount[pid] > 0) {
+                        --this->pageRefCount[pid];
+                        if (this->pageRefCount[pid] == 0 &&
+                            this->pageToTrieNode.find(pid) == this->pageToTrieNode.end() &&
+                            this->pendingRecyclePages.count(pid) == 0 &&
+                            this->quarantinedRecyclePages.count(pid) == 0 &&
+                            this->recycleReservePage != pid &&
+                            this->freePagesSet.insert(pid).second) {
+                            this->freePages.push_back(pid);
+                        }
+                    }
                     return;
                 }
             }
