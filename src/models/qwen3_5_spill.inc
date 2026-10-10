@@ -282,6 +282,10 @@ static void Qwen35DropPromotedGpuPage(PagedCacheManager *manager, int page) {
     if (it == manager->pageToTrieNode.end() || !it->second) return;
     CacheTrieNode *node = it->second;
     manager->pageToTrieNode.erase(it);
+    if (manager->triePagesSet.erase(page))
+        manager->triePages.erase(std::remove(manager->triePages.begin(),
+                                              manager->triePages.end(), page),
+                                 manager->triePages.end());
     // Keep the identity path as a hole. L2 may still own this logical page or
     // a descendant after rollback; rebuilding it would allocate in a failure
     // destructor and could strand the GPU owner under memory pressure.
