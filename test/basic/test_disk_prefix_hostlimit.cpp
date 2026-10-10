@@ -16,9 +16,9 @@
 //   CPU 单测也起不了模型/服务。因此本文件用 store 自己**真实存在**的两个资源下限
 //   来覆盖同一条件的两条分支（映射关系写清楚，不含糊）：
 //     · 持久化预算下限 = `Open(dir, quotaBytes, ...)` 的 quotaBytes。它是 store
-//       唯一自己强制的资源底；贴下限时 store 会先按 FIFO 退掉最老的检查点
-//       （disk_prefix_cache.cpp:2914-2943 写前预约 + :3067-3088 写后淘汰），
-//       退无可退才 `v4_quota_exceeded` 明确失败。
+//       真实物理日志预算；贴下限时先按 FIFO 追加 ERASE 退掉最老的检查点，
+//       以 `capacity_unavailable` 明确报告本次未持久化。Compact 回收物理字节后
+//       调用方显式重试；roots.live=0 不等于物理空间已释放。
 //     · 主机暂存下限 = 备菜 FIFO 的深度上限 2（disk_prefix_cache.cpp:2124
 //       `kPipelineDepth = 2`、:2288-2310 `EnqueuePipeline` 背压）。队列满时受理方
 //       会**等队首完成**（把队首失败原样上报），这正是「排队后完成 / 不静默丢点」
@@ -184,14 +184,10 @@ static StagedFixture MakeStagedFixture(int index, const std::string &identity,
 // 用它算准预算，也用它做 Load 的逐字节比对。
 static std::string StateText(const StagedFixture &f) { return f.state.dump_compact(); }
 
-// 预算三件套（全部由实际尺寸算出，不写死魔数）：
-//   total    = 该笔新写对象字节（3 分块 + 状态本体）—— 正是 roots.bytes 记的数
-//   incoming = store 写前预约口径 = total + 224/对象（记录头+表项+对齐，
-//              disk_prefix_cache.cpp:2918）
-//   quota    = 由调用方按「想让它刚好装几笔」选
+// 对象载荷与物理日志字节分开。quota 由下面的公开接口实测，
+// 不用 total+224/object 代替对齐的 OBJECT/PREPARE/METADATA/COMMIT 记录。
 struct Budget {
     uint64_t total = 0;
-    uint64_t incoming = 0;
     uint64_t stateTextBytes = 0;
 };
 
@@ -199,8 +195,46 @@ static Budget Measure(const StagedFixture &f, size_t chunkBytes, int chunksPer) 
     Budget b;
     b.stateTextBytes = StateText(f).size();
     b.total = uint64_t(chunksPer) * chunkBytes + b.stateTextBytes;
-    b.incoming = b.total + uint64_t(chunksPer + 1) * 224ull;
     return b;
+}
+
+static uint64_t MeasurePhysical(const fs::path &root, const StagedFixture &fixture,
+                                const std::string &family) {
+    std::string error;
+    auto store = DiskPrefixV4Store::Open(root.string(), 1ull << 30, error);
+    CHECK(store != nullptr);
+    if (!store) return 0;
+    auto copy = fixture;
+    CHECK(store->SubmitStaged(copy.key, copy.identity, family, copy.state, false,
+                              std::move(copy.staged), error));
+    CHECK(store->ReapCheckpoint(nullptr, error));
+    CHECK(store->Compact(error));
+    return store->PhysicalBytes();
+}
+
+// One accepted attempt must acknowledge exactly one terminal result. A capacity
+// failure is retryable only after explicit physical reclamation; it is never
+// counted as durable merely because the FIFO accepted the job.
+static bool SubmitAndReap(DiskPrefixV4Store &store, StagedFixture fixture,
+                           const std::string &family, uint64_t *sequence,
+                           std::string &error) {
+    std::atomic<int> acknowledgements{0}, durable{0};
+    error.clear();
+    const bool accepted = store.SubmitStaged(fixture.key, fixture.identity, family,
+        fixture.state, false, std::move(fixture.staged), error,
+        [&](bool ok) { if (ok) ++durable; ++acknowledgements; });
+    CHECK(accepted);
+    if (!accepted) {
+        CHECK(!error.empty());
+        CHECK(acknowledgements.load() == 0);
+        return false;
+    }
+    error.clear();
+    const bool reaped = store.ReapCheckpoint(sequence, error);
+    CHECK(acknowledgements.load() == 1);
+    CHECK(durable.load() == (reaped ? 1 : 0));
+    CHECK(store.InFlightBytes() == 0);
+    return reaped;
 }
 
 // Load 必须原样取回「3 个分块 + 状态本体」，一个不少、一个不多、逐字节一致。
@@ -224,7 +258,7 @@ static bool LoadExact(DiskPrefixV4Store &store, const StagedFixture &f, std::str
 // ===========================================================================
 // 用例 1：主机暂存贴下限（备菜 FIFO 深度上限 2）+ 排队后完成 + 无死锁
 //
-// 设计：quota 正好够 2 笔共存（T+I <= quota < 2T+I），但**连续提交 5 笔且中途不
+// 设计：物理 quota 先按真实 Compact 后单检查点占用放大到足够覆盖 5 笔；**连续提交 5 笔且中途不
 // Reap**，把备菜 FIFO 顶到深度 2，从第 3 笔起受理方必然走 EnqueuePipeline 的
 // 「等队首完成」背压分支。若这条路径会死锁（例如队首的备菜需要受理线程做点什么），
 // 用例就会在看门狗处超时并打印卡在第几笔。
@@ -240,16 +274,16 @@ static void hostPipelineDepthTwoNoDeadlock(const fs::path &root) {
 
     const auto probe = MakeStagedFixture(0, identity, family, chunkBytes, chunksPer, padBytes);
     const Budget budget = Measure(probe, chunkBytes, chunksPer);
-    // 贴下限：2 笔刚好装得下（T+I <= quota），第 3 笔必须先退最老的（2T+I > quota）。
-    const uint64_t quota = budget.total + budget.incoming + (1ull << 20);
+    // 这一用例只测试 FIFO 深度2和背压，不把物理磁盘配额失败混入调度断言。
+    // 先用真实紧凑后的单检查点物理占用给出有界但足够的总配额。
+    const uint64_t onePhysical = MeasurePhysical(root / "sizing", probe, family);
+    const uint64_t quota = onePhysical * uint64_t(commits) + (1ull << 20);
     std::fprintf(stderr,
-                 "[budget] case1 total=%llu incoming=%llu stateText=%llu quota=%llu (MiB: %.2f)\n",
-                 (unsigned long long)budget.total, (unsigned long long)budget.incoming,
+                 "[budget] case1 total=%llu one_physical=%llu stateText=%llu quota=%llu (MiB: %.2f)\n",
+                 (unsigned long long)budget.total, (unsigned long long)onePhysical,
                  (unsigned long long)budget.stateTextBytes, (unsigned long long)quota,
                  double(quota) / 1048576.0);
-    // 参数自检：如果尺寸漂移到「装不下 2 笔」或「装得下 3 笔」，用例前提就不成立。
-    CHECK(budget.total + budget.incoming <= quota);
-    CHECK(2 * budget.total + budget.incoming > quota);
+    CHECK(onePhysical > budget.total);
 
     std::string error;
     auto store = DiskPrefixV4Store::Open(root.string(), quota, error);
@@ -305,27 +339,20 @@ static void hostPipelineDepthTwoNoDeadlock(const fs::path &root) {
     const std::string hot = store->Profile(false);
     CHECK(ProfileInt(hot, "live_checkpoints") == ProfileInt(profile, "live_checkpoints"));
 
-    // ④ 预算贴下限 → 只保留最近 2 笔；被 FIFO 退掉的必须**可见地**读不到（v4_root_missing），
-    //    绝不允许"静默返回空成功"。
-    wd.Step(32, "verify quota-bounded liveness: newest loadable, evicted report explicitly");
-    CHECK(store->LiveCheckpoints() == 2);
+    // ④ 在物理配额足够时，所有已受理作业都必须可读；此用例的配额断言不替代 FIFO 淘汰用例。
+    wd.Step(32, "verify accepted jobs remain loadable");
+    CHECK(store->LiveCheckpoints() == uint64_t(commits));
     CHECK(store->LiveBytes() <= quota);
     for (int i = 0; i < commits; ++i) {
         std::string identityOut;
         std::vector<std::string> loaded;
         std::string loadError;
         const bool visible = store->Load(fixtures[i].key, identityOut, loaded, loadError);
-        const bool expectLive = (i >= commits - 2);
         std::fprintf(stderr, "[budget] key %d visible=%d error=%s\n", i, int(visible),
                      loadError.c_str());
-        if (expectLive) {
-            CHECK(visible);
-            CHECK(LoadExact(*store, fixtures[i], loadError));
-            CHECK(loadError.empty());
-        } else {
-            CHECK(!visible);
-            CHECK(loadError == "v4_root_missing");   // 明确报告，绝不静默
-        }
+        CHECK(visible);
+        CHECK(LoadExact(*store, fixtures[i], loadError));
+        CHECK(loadError.empty());
     }
     // ⑤ 清单完整性（P0 历史缺陷的回归护栏）：被保留的检查点缺失条目必须为 0。
     std::string details;
@@ -351,46 +378,47 @@ static void budgetFloorStillHasCompletionWindow(const fs::path &root) {
 
     const auto probe = MakeStagedFixture(0, identity, family, chunkBytes, chunksPer, padBytes);
     const Budget budget = Measure(probe, chunkBytes, chunksPer);
-    const uint64_t quota = budget.incoming + 4096;   // 只够预约一笔，不够两笔
-    std::fprintf(stderr, "[budget] case2 total=%llu incoming=%llu quota=%llu (MiB: %.2f)\n",
-                 (unsigned long long)budget.total, (unsigned long long)budget.incoming,
+    const uint64_t onePhysical = MeasurePhysical(root / "sizing", probe, family);
+    const uint64_t quota = onePhysical + 4096;   // 只够一笔紧凑后的物理日志
+    std::fprintf(stderr, "[budget] case2 total=%llu one_physical=%llu quota=%llu (MiB: %.2f)\n",
+                 (unsigned long long)budget.total, (unsigned long long)onePhysical,
                  (unsigned long long)quota, double(quota) / 1048576.0);
-    CHECK(budget.incoming <= quota);
-    CHECK(budget.total + budget.incoming > quota);   // 明确"只够一笔"
+    CHECK(onePhysical > budget.total);
 
     std::string error;
     auto store = DiskPrefixV4Store::Open(root.string(), quota, error);
     CHECK(store != nullptr);
     if (!store) { std::cerr << "open: " << error << "\n"; return; }
 
+    int explicitRetries = 0;
     for (int i = 0; i < rounds; ++i) {
         auto fixture = MakeStagedFixture(i, identity, family, chunkBytes, chunksPer, padBytes);
-        wd.Step(1 + i * 2, "SubmitStaged at quota floor");
-        error.clear();
-        const bool accepted = store->SubmitStaged(fixture.key, fixture.identity, family,
-                                                  fixture.state, false,
-                                                  std::move(fixture.staged), error);
-        CHECK(accepted);
-        if (!accepted) { std::fprintf(stderr, "[floor] submit %d: %s\n", i, error.c_str()); continue; }
-        wd.Step(2 + i * 2, "ReapCheckpoint+Load must complete despite the floor");
-        error.clear();
+        wd.Step(1 + i * 3, "SubmitStaged at quota floor");
         uint64_t sequence = 0;
-        const bool reaped = store->ReapCheckpoint(&sequence, error);
-        if (!reaped) std::fprintf(stderr, "[floor] reap %d: %s\n", i, error.c_str());
-        CHECK(reaped);
+        const bool first = SubmitAndReap(*store, fixture, family, &sequence, error);
+        if (!first) {
+            std::fprintf(stderr, "[floor] first attempt %d: %s\n", i, error.c_str());
+            CHECK(error == "capacity_unavailable");
+            CHECK(store->Compact(error));
+            ++explicitRetries;
+            fixture = MakeStagedFixture(i, identity, family, chunkBytes, chunksPer, padBytes);
+            wd.Step(2 + i * 3, "Compact then explicitly retry");
+            CHECK(SubmitAndReap(*store, fixture, family, &sequence, error));
+        }
         CHECK(sequence > 0);
-        CHECK(store->LiveCheckpoints() == 1);        // 每笔正好把上一笔按 FIFO 退掉
+        CHECK(store->LiveCheckpoints() == 1);
         CHECK(store->LiveBytes() <= quota);
         std::string loadError;
         CHECK(LoadExact(*store, fixture, loadError));
         CHECK(loadError.empty());
     }
+    CHECK(explicitRetries > 0);
 }
 
 // ===========================================================================
 // 用例 3：预算连一笔都不够 —— 必须「明确拒绝并报告」，绝不伪造成功
 // 反例不能停在"没崩"：要逐条确认
-//   (a) 受理后 Reap 明确失败，错误串 = v4_quota_exceeded；
+//   (a) 受理后 Reap 明确失败，错误串 = capacity_unavailable；
 //   (b) 库里真的没有这个检查点（LiveCheckpoints==0），Load 也失败且带错误串；
 //   (c) 拒绝之后 store 未被带坏：一笔装得下的小检查点仍能提交并取回；
 //   (d) 同步入口 CommitCheckpoint 同样明确失败（不静默返回 true）。
@@ -402,13 +430,15 @@ static void hardRejectIsVisibleNeverFakeSuccess(const fs::path &root) {
     const uint64_t quota = 64ull << 10;              // 64 KiB，远小于一笔
     const auto fixture = MakeStagedFixture(0, identity, family, 1u << 20, 1, 0);
     const Budget budget = Measure(fixture, 1u << 20, 1);
-    CHECK(budget.incoming > quota);                  // 前提：连一笔都不够
 
     std::string error;
     auto store = DiskPrefixV4Store::Open(root.string(), quota, error);
     CHECK(store != nullptr);
     if (!store) { std::cerr << "open: " << error << "\n"; return; }
 
+    const uint64_t onePhysical = MeasurePhysical(root / "sizing", fixture, family);
+    CHECK(onePhysical > quota);                     // 前提：连一笔都不够
+    CHECK(onePhysical > budget.total);
     // (a)+(b) 受理 ≠ 成功：Reap 必须把拒绝原样报出来。
     wd.Step(1, "SubmitStaged a checkpoint larger than the whole budget");
     error.clear();
@@ -416,14 +446,14 @@ static void hardRejectIsVisibleNeverFakeSuccess(const fs::path &root) {
     const bool accepted = store->SubmitStaged(copy.key, copy.identity, family, copy.state, false,
                                               std::move(copy.staged), error);
     CHECK(accepted);
-    wd.Step(2, "ReapCheckpoint must fail visibly with v4_quota_exceeded");
+    wd.Step(2, "ReapCheckpoint must fail visibly with capacity_unavailable");
     error.clear();
     uint64_t sequence = 0;
     const bool reaped = store->ReapCheckpoint(&sequence, error);
     std::fprintf(stderr, "[reject] reap=%d error=%s\n", int(reaped), error.c_str());
     CHECK(!reaped);
     CHECK(!error.empty());
-    CHECK(error == "v4_quota_exceeded");
+    CHECK(error == "capacity_unavailable");
     CHECK(store->LiveCheckpoints() == 0);
     CHECK(store->Checkpoints().empty());
     {
@@ -435,7 +465,9 @@ static void hardRejectIsVisibleNeverFakeSuccess(const fs::path &root) {
     }
 
     // (c) 拒绝不得把 store 带坏（无中毒/无死锁）：装得下的小检查点仍能提交并取回。
-    wd.Step(3, "a checkpoint that does fit must still commit and load");
+    wd.Step(3, "Compact then a checkpoint that does fit must still commit and load");
+    CHECK(store->Compact(error));
+    CHECK(store->PhysicalBytes() <= quota);
     const auto small = MakeObject(std::string(16u << 10, 'S'), 1);
     const std::string smallMeta = "{\"state\":\"" + DiskPrefixCache::Digest("reject-small") + "\"}";
     error.clear();
@@ -458,7 +490,7 @@ static void hardRejectIsVisibleNeverFakeSuccess(const fs::path &root) {
                                                 &sequence, error);
     std::fprintf(stderr, "[reject] sync commit=%d error=%s\n", int(syncOk), error.c_str());
     CHECK(!syncOk);
-    CHECK(error == "v4_quota_exceeded");
+    CHECK(error == "capacity_unavailable");
 }
 
 // ===========================================================================

@@ -3210,6 +3210,24 @@ struct DiskPrefixV4Store::Impl {
                      (unsigned long long)preservedOnDrop);
         return true;
     }
+    // A failed job may retain an object lease while its bytes are being rescued
+    // into the content-addressed store. Once the handoff has consumed all
+    // staged/owned bytes, keeping the lease would make Compact preserve an
+    // otherwise unreachable object forever and turn one capacity failure into
+    // permanent capacity_unavailable responses. The pending object queue is
+    // already protected independently by CompactLocked, so the job lease can
+    // be released at this point.
+    void ReleaseFailureRetentionIfEmptyLocked(const std::shared_ptr<PrepJob> &job) {
+        if (!job || !job->failureRetained || !job->staged.empty() || !job->objects.empty()) return;
+        job->objectLease.reset();
+        for (auto it = failedRetainedJobs.begin(); it != failedRetainedJobs.end(); ++it) {
+            if (*it == job) {
+                failedRetainedJobs.erase(it);
+                break;
+            }
+        }
+        job->failureRetained = false;
+    }
     void PruneFinishedHead() {
         // RCA 1（2026-10-03，真机 merge-verify-a1 实证）：旧实现**每次只弹 1 个已完成队首**，
         // 而 `InFlight()` 每次只调一次 ⇒ FIFO 深度上限为 2（kPipelineDepth）时，
@@ -3235,6 +3253,7 @@ struct DiskPrefixV4Store::Impl {
                 }
                 // 3-c（2026-10-03，真机 r19-a1 实证补漏）+ 1c：出队前一律先保字节（收敛到统一入口）。
                 PreserveBeforeDropLocked(head, "prune-finished-head", !head->result->ok);
+                ReleaseFailureRetentionIfEmptyLocked(head);
                 pipeline.pop_front();
                 popped = true;
             }
@@ -3266,6 +3285,7 @@ struct DiskPrefixV4Store::Impl {
                     }
                     // 1c（2026-10-03）：收尾出队同样必须先保字节（t1b 实证存在未保字节就出队的路径）。
                     PreserveBeforeDropLocked(head, "reap-pending", !done);
+                    ReleaseFailureRetentionIfEmptyLocked(head);
                     pipeline.pop_front();
                 }
             }
@@ -3317,6 +3337,7 @@ struct DiskPrefixV4Store::Impl {
                 // 作业标成 finished 后，模型线程的下一次受理会在这里把它 pop 掉；旧代码不保字节
                 // ⇒ 该作业的 KV 分片永久丢失、后续检查点引用不到（64 个分片 0/64 命中）。
                 PreserveBeforeDropLocked(head, "enqueue-backpressure", !headDone);
+                ReleaseFailureRetentionIfEmptyLocked(head);
                 pipeline.pop_front();
             }
             pipelineCv.notify_all();
@@ -3810,6 +3831,10 @@ struct DiskPrefixV4Store::Impl {
                                      stagedCount, objectsCount,
                                      preserveOnly ? "unprepared-staged" : "cancelled");
                     }
+                    // claimLock already owns pipelineMutex here; the helper
+                    // deliberately assumes that lock and must not reacquire
+                    // it on this terminal preservation path.
+                    ReleaseFailureRetentionIfEmptyLocked(job);
                     std::lock_guard<std::mutex> doneLock(result->mutex);
                     ++failedCheckpoints;
                     result->finished = true;
@@ -3859,6 +3884,7 @@ struct DiskPrefixV4Store::Impl {
                                                            std::move(object.bytes)});
                     ++rescued;
                 }
+                bool rescueCompleted = (rescued == 0);
                 if (rescued > 0) {
                     std::string rescueError;
                     if (!FlushObjects(rescueError)) {
@@ -3874,8 +3900,17 @@ struct DiskPrefixV4Store::Impl {
                                      "[Prefix SSD] v4 rescued-uncommitted-bytes: key=%s objects=%zu "
                                      "bytes=%llu (checkpoint NOT published).\n",
                                      job->key.c_str(), rescued, (unsigned long long)rescuedBytes);
+                        rescueCompleted = true;
                     }
                 }
+                // A terminally failed checkpoint has no live root. Once its
+                // owned bytes are either already durable or successfully
+                // rescued into the canonical object log, its request lease
+                // must not keep those unreferenced objects alive forever:
+                // Compact must be able to reclaim them before the next
+                // physical-quota admission. Keep the lease only when the
+                // rescue write itself failed.
+                if (rescueCompleted) job->objectLease.reset();
             }
             // S2（2026-10-03 用户批准）：**被扣下的检查点不得伪装成"已落盘"**。
             // 复核实证（t1b server.log:824/890）：旧写法在这里 ok=true 收尾，于是控制流落进下面
