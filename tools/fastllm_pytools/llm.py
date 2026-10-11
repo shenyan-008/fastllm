@@ -17,9 +17,9 @@ from collections import OrderedDict
 from typing import Optional, Tuple, Union, List, Callable, Dict, Any;
 
 try:
-    from .generation_errors import PromptTooLongError
+    from .generation_errors import PromptTooLongError, CapacityUnavailableError
 except ImportError:
-    from generation_errors import PromptTooLongError
+    from generation_errors import PromptTooLongError, CapacityUnavailableError
 
 try:
     from .gguf_metadata import get_gguf_model_config, try_load_gguf_tokenizer
@@ -2946,6 +2946,11 @@ class model:
             self.current_tokenizer_cache.pop(handle, None)
         raise PromptTooLongError()
 
+    def _raise_capacity_unavailable(self, handle):
+        if self.save_history:
+            self.current_tokenizer_cache.pop(handle, None)
+        raise CapacityUnavailableError()
+
     def stream_response_handle(self, handle):
         if (self._can_apply_hf_chat_template() or
                 self._uses_hf_deepseek_v4_tokenizer()):
@@ -2958,6 +2963,8 @@ class model:
                 if (cur <= -1):
                     if (cur == -2):
                         self._raise_prompt_too_long(handle)
+                    if (cur == -3):
+                        self._raise_capacity_unavailable(handle)
                     break
                 tokens.append(cur)
                 ret = tokenizer.decode(tokens)
@@ -2979,6 +2986,8 @@ class model:
                 token = fastllm_lib.fetch_response_llm_model(self.model, handle)
                 if token == -2:
                     self._raise_prompt_too_long(handle)
+                if token == -3:
+                    self._raise_capacity_unavailable(handle)
                 if (self.save_history and handle in self.current_tokenizer_cache):
                     if (token <= -1):
                         try:
@@ -3056,6 +3065,8 @@ class model:
                 if count <= -1:
                     if count == -2:
                         self._raise_prompt_too_long(handle)
+                    if count == -3:
+                        self._raise_capacity_unavailable(handle)
                     if (self.save_history):
                         try:
                             cur = self.current_tokenizer_cache.pop(handle)
@@ -3098,6 +3109,8 @@ class model:
                 if count <= -1:
                     if count == -2:
                         self._raise_prompt_too_long(handle)
+                    if count == -3:
+                        self._raise_capacity_unavailable(handle)
                     if (self.save_history and
                             handle in self.current_tokenizer_cache):
                         try:
