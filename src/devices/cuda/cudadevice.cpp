@@ -7812,8 +7812,9 @@ namespace fastllm {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16, 
-                "Exp error: Data's type should be float32 or float16\n");
+        AssertInFastLLM(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16 ||
+                        input.dataType == DataType::BFLOAT16,
+                "Exp error: Data's type should be float32, float16 or bfloat16\n");
         FastllmCudaExp(input, output);
     }
 
@@ -7930,8 +7931,9 @@ namespace fastllm {
         Data &aLogData = *(datas.find("aLog")->second);
         Data &dtBiasData = *(datas.find("dtBias")->second);
         output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16,
-                        "CudaMambaSoftplusOp error: Data's type should be float32 or float16.\n");
+        AssertInFastLLM(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16 ||
+                        input.dataType == DataType::BFLOAT16,
+                        "CudaMambaSoftplusOp error: Data's type should be float32, float16 or bfloat16.\n");
         AssertInFastLLM(aLogData.dataType == DataType::FLOAT32 && dtBiasData.dataType == DataType::FLOAT32,
                         "CudaMambaSoftplusOp error: alog's type and dtbias's type should be float32.\n");
         
@@ -7948,8 +7950,9 @@ namespace fastllm {
         Data &aLogData = *(datas.find("aLog")->second);
         Data &dtBiasData = *(datas.find("dtBias")->second);
         AssertInFastLLM(sigmoidInputOutput.dataType == DataType::FLOAT32 ||
-                        sigmoidInputOutput.dataType == DataType::FLOAT16,
-                        "CudaSigmoidMambaSoftplusOp error: input type should be float32 or float16.\n");
+                        sigmoidInputOutput.dataType == DataType::FLOAT16 ||
+                        sigmoidInputOutput.dataType == DataType::BFLOAT16,
+                        "CudaSigmoidMambaSoftplusOp error: input type should be float32, float16 or bfloat16.\n");
         AssertInFastLLM(softplusInput.dataType == sigmoidInputOutput.dataType,
                         "CudaSigmoidMambaSoftplusOp error: sigmoid and softplus input types should match.\n");
         AssertInFastLLM(aLogData.dataType == DataType::FLOAT32 && dtBiasData.dataType == DataType::FLOAT32,
@@ -8202,9 +8205,15 @@ namespace fastllm {
             logits.dataType == DataType::FLOAT16 ||
             logits.dataType == DataType::BFLOAT16 ||
             logits.dataType == DataType::FLOAT32;
+#ifdef USE_ROCM
+        const bool sigmoidTop8 = false;
+#else
+        const bool sigmoidTop8 = sigmoid && topk == 8 &&
+            logits.dataType == DataType::FLOAT32;
+#endif
         const bool supported256 =
             !logits.dims.empty() && logits.dims.back() == 256 &&
-            topk == (sigmoid ? 10 : 8) && validType;
+            (topk == (sigmoid ? 10 : 8) || sigmoidTop8) && validType;
         const bool supportedQwen4 =
             !sigmoid && !logits.dims.empty() &&
             logits.dims.back() == 512 && topk == 10 &&
@@ -8217,7 +8226,7 @@ namespace fastllm {
         auto biasIt = datas.find("gateBias");
         if (biasIt != datas.end() && biasIt->second != nullptr && !biasIt->second->dims.empty()) {
             const Data &bias = *biasIt->second;
-            const bool validBiasType = supportedQwen4
+            const bool validBiasType = (supportedQwen4 || sigmoidTop8)
                 ? bias.dataType == DataType::FLOAT32
                 : (bias.dataType == DataType::FLOAT32 ||
                    bias.dataType == DataType::FLOAT16 ||
@@ -8669,6 +8678,20 @@ namespace fastllm {
         FastllmCudaCausalMask(input, base, maskValue);
     }
 
+    void CudaMakeDecayMaskOp::Reshape(const std::string &opType, const DataDict &datas,
+                                     const FloatDict &floatParams, const IntDict &intParams) {
+        Data &input = *datas.find("input")->second;
+        Data &output = *datas.find("output")->second;
+        // CUDA supports BF16; the inherited CPU reshape only permits FP32/FP16.
+        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+                       input.dataType == DataType::FLOAT16 || input.dataType == DataType::BFLOAT16,
+                       "CudaMakeDecayMaskOp input must be float32, float16 or bfloat16.\n");
+        std::vector<int> dims = input.dims;
+        dims.push_back(dims.back());
+        output.dataType = input.dataType;
+        output.Resize(dims);
+    }
+
     void CudaMakeDecayMaskOp::Run(const std::string &opType, const fastllm::DataDict &datas,
                                  const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
@@ -8872,7 +8895,7 @@ namespace fastllm {
     void DoCudaMergeMOEFromCPU (Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3, 
         Data **weights, Data **biass, float sharedScale, bool setZero, const std::unordered_set<int> &experts, bool isCrossSwiglu,
         MoeGateType gateType, bool deepSeekV4Mode, float swigluLimit,
-        int activationQuantBlock, bool quantizeSharedExpert) {
+        int activationQuantBlock, bool quantizeSharedExpert, bool cacheAdmission) {
         const bool deepSeekV41Mode = deepSeekV4Mode && activationQuantBlock == 32;
         int curDeviceId = FastllmCudaGetDevice();
         CudaMergeMoeFromCpuWorkspace &workspace =
@@ -8946,6 +8969,60 @@ namespace fastllm {
                 expertTasks[expertIdx + 1].push_back(std::make_pair(b, value));
             }
         }
+
+        // The existing multi-row GLM kernels consume the same compact NUMA
+        // layout as decode. Borrow resident/admission records without changing
+        // the source weights shared by CPU and CUDA assist workers.
+        Data **sourceWeights = weights;
+        std::vector<Data *> cachedWeights;
+        std::vector<std::unique_ptr<Data>> cacheAliases;
+#ifndef USE_ROCM
+        FastllmCudaMoePrefillPlan admission;
+        FastllmCudaMoePrefillResidents resident;
+        if (setZero && isCrossSwiglu && gateType == MoeGateSwiglu &&
+            deepSeekV4Mode && activationQuantBlock == 128 &&
+            input.dataType == BFLOAT16 && output.dataType == BFLOAT16 &&
+            weights[2] && (weights[2]->dataType == NVFP4_BLOCK_16_E4M3_PACKED ||
+                           weights[2]->dataType == DATA_GGUF_FORMAT) &&
+            FastllmCudaGetMoePrefillResidents(weights, m, resident, cacheAdmission) &&
+            resident.nativeGlm) {
+            // Layer-partitioned models admit only on the root GPU. With
+            // expert ownership, every GPU admits its own experts instead.
+            if (cacheAdmission || resident.ownerCount > 1) FastllmCudaPlanMoePrefill(weights, m, indexData,
+                scoreData, batch, topk, experts, admission);
+            cachedWeights.assign(weights, weights + 2 * (m + 1));
+            for (int e : experts) {
+                if (e <= 0 || e > m || expertTasks[e].empty()) continue;
+                for (int part = 0; part < 2; ++part) {
+                    const int at = 2 * (e - 1) + part;
+                    const void *pointer = resident.weights[at];
+                    if (!pointer && at < int(admission.weights.size())) pointer = admission.weights[at];
+                    if (!pointer) continue;
+                    const Data &source = *weights[2 * e + part];
+                    auto alias = std::make_unique<Data>(source.dataType);
+                    alias->isFake = true;
+                    alias->dims = source.dims;
+                    alias->strides = source.strides;
+                    alias->ggmlType = source.ggmlType;
+                    alias->ggmlTensor = source.ggmlTensor;
+                    alias->isGGUFData = source.isGGUFData;
+                    alias->IsRepacked = source.IsRepacked;
+                    alias->disableGGUFRepack = source.disableGGUFRepack;
+                    alias->forceGGUFFp32Dequant = source.forceGGUFFp32Dequant;
+                    alias->expansionSize = source.Count(0);
+                    alias->UpdateUnitSize();
+                    alias->dataDevice = DataDevice::CUDA;
+                    alias->cudaData = const_cast<void *>(pointer);
+                    alias->cudaDataBorrowed = true;
+                    alias->dataDeviceIds = {curDeviceId};
+                    alias->blockK = source.blockK; alias->blockM = source.blockM;
+                    cachedWeights[2 * e + part] = alias.get();
+                    cacheAliases.push_back(std::move(alias));
+                }
+            }
+            weights = cachedWeights.data();
+        }
+#endif
 
         // Match the NUMA CPU path's FP32 projection outputs and expert
         // reduction only for the ordinary packed-FP8 BF16 MoE path.
@@ -9128,7 +9205,24 @@ namespace fastllm {
 
         // Temporary uploads preserve host storage; disk-cache residents have
         // none and must keep their device allocation after this invocation.
-        auto uploadWeight = [](Data *weight, void *stream = nullptr) {
+        auto uploadWeight = [&](int slot, void *stream = nullptr) {
+            Data *weight = weights[slot];
+#ifndef USE_ROCM
+            if (weight != sourceWeights[slot]) {
+                if (slot - 2 < int(admission.weights.size()) && admission.weights[slot - 2]) {
+                    const auto &source = *sourceWeights[slot];
+                    const size_t bytes = source.GetBytes() / source.numasData.size();
+                    for (size_t node = 0; node < source.numasData.size(); ++node) {
+                        auto *target = static_cast<uint8_t *>(weight->cudaData) + node * bytes;
+                        if (stream) FastllmCudaCopyFromPinnedHostToDeviceAsync(
+                            target, source.numasData[node], bytes, stream);
+                        else AssertInFastLLM(FastllmCudaCopyFromPinnedHostToDeviceAsyncCurrentThread(
+                            target, source.numasData[node], bytes), "GLM prefill cache upload failed.");
+                    }
+                }
+                return;
+            }
+#endif
             if (weight->cpuData || !weight->numasData.empty()) weight->ToCudaTemporary({}, true, stream);
         };
         auto releaseWeight = [](Data *weight) {
@@ -9139,7 +9233,6 @@ namespace fastllm {
         int curExpert = findNextValidExpert(-1);
 
 #ifndef USE_ROCM
-        FastllmCudaMoePrefillPlan admission;
         // GGUF cache admission belongs to the packed host-prefill backend.
         // Its generic fallback does not have the native NUMA byte layout.
         if (setZero && isCrossSwiglu && !deepSeekV4Mode && gateType == MoeGateSwiglu &&
@@ -9148,8 +9241,8 @@ namespace fastllm {
 #endif
 
         if (curExpert >= 0) {
-            uploadWeight(weights[curExpert * 2]);
-            uploadWeight(weights[curExpert * 2 + 1]);
+            uploadWeight(curExpert * 2);
+            uploadWeight(curExpert * 2 + 1);
         }
 
         int prevExpert = -1;
@@ -9157,8 +9250,8 @@ namespace fastllm {
             int nextExpert = findNextValidExpert(curExpert);
 
             if (nextExpert >= 0) {
-                uploadWeight(weights[nextExpert * 2], copyStream);
-                uploadWeight(weights[nextExpert * 2 + 1], copyStream);
+                uploadWeight(nextExpert * 2, copyStream);
+                uploadWeight(nextExpert * 2 + 1, copyStream);
             }
 
             int i = curExpert;
@@ -9259,7 +9352,8 @@ namespace fastllm {
             }
 
 #ifndef USE_ROCM
-            FastllmCudaStoreMoePrefillExpert(admission, i - 1, *weights[i * 2], *weights[i * 2 + 1]);
+            if (!resident.nativeGlm)
+                FastllmCudaStoreMoePrefillExpert(admission, i - 1, *weights[i * 2], *weights[i * 2 + 1]);
 #endif
             FastllmCudaEventRecord(computeDoneEvent);
             FastllmCudaStreamWaitEvent(copyStream, computeDoneEvent);

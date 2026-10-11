@@ -122,7 +122,10 @@ namespace fastllm {
             allocTiming.allocForDataCalls.fetch_add(1, std::memory_order_relaxed);
             fastllm::ScopedLoadTimer _allocTimer(allocTiming.allocForDataUs);
             if (data.isModelWeight && !data.directMemory) {
-                return FastllmCudaMallocModelWeight(bytes, data.name);
+                // TP NVFP4 sources are retired after each layer is repacked.
+                bool transientExpert = data.dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED &&
+                    (data.tpLinearType == TP_LINEAR_ROW || data.tpLinearType == TP_LINEAR_COLUMN);
+                return FastllmCudaMallocModelWeightGrouped(bytes, data.name, transientExpert);
             }
             if (data.directMemory) {
                 // 与下面走 FastllmCudaDirectMalloc 的分支条件严格一致：compact NVFP4
