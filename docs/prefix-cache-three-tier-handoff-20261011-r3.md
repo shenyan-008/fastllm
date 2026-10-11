@@ -17,6 +17,8 @@
 - 当前库 SHA256：`be7317deaa7e46524bf9634c397751367d868e29787c38ad4d8415fefaa20672`。
 - 构建日志：`/mnt/nvme/LLM/0925/make-ledger-rollback-diag-r2-j36.log`；真实 `make` 退出码 0，`error:` 计数 0。
 - 最新 T0：`/mnt/nvme/LLM/0925/t0-ledger-rollback-diag-r2-20261011/`，五项真实退出码均 0。
+- 当前工作区文件 SHA256：`src/fastllm.cpp=69cbd5a821af8dab3176d7ea35f5a2cb672a3ba0ffa5eef09838dd69a174a5c1`、`src/models/qwen3_5_persistent.inc=dae527aebcf0abfc42c6fecefdc975038a70cc4112d581f861e1ed347cd418be`、`test/basic/test_paged_cache_deferred_recycle.cpp=80b12ca87e54d41c8750c25116a9963bb061ac19ee96d1f8a1619067b821bc2f`。
+- T1 驱动 SHA256：`test/ssd/run_three_tier_t1_gpu0_4.py=74c8ac4230c79de150943ca806cd43e0cebf1d08134fd7dfa12df06d4732d5a8`、`test/ssd/run_three_tier_t1_gpu5_9.py=86dfdb9ce72e6b77a8dd5b9b1ea6219eb095247499c09bcd6754f7ca0d8aad09`。
 
 本轮没有把旧 index 或 evidence 删除标记整批提交。合并前的 index 已备份到 `/mnt/nvme/LLM/0925/index-backup-before-master-merge-20261011`，校验记录在同名 `.sha256`；旧 evidence 目录不作恢复、删除或覆盖。
 
