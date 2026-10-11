@@ -123,8 +123,21 @@ class FastLLMUvicornServer(uvicorn.Server):
         if model is not None and hasattr(model, "close_persistent_prefix_admission"):
             model.close_persistent_prefix_admission()
         if model is not None and hasattr(model, "wait_persistent_prefix_cache"):
-            logging.info("SSD prefix cache drain started (timeout=30s)")
-            finished = await asyncio.to_thread(model.wait_persistent_prefix_cache, 30.0)
+            # Large, valid workloads can have hundreds of accepted v4 writes
+            # still in the store pipeline when the API receives SIGTERM.  A
+            # fixed 30-second budget turns that normal backlog into a false
+            # loss report and exits before the accepted tickets are durable.
+            # Keep the timeout bounded and configurable for deployment; the
+            # default covers the production-sized drain while preserving the
+            # fail-closed exit on a genuinely stuck pipeline.
+            try:
+                drain_timeout_s = max(
+                    1.0, float(os.environ.get("FASTLLM_PREFIX_CACHE_DRAIN_TIMEOUT_S", "300")))
+            except ValueError:
+                drain_timeout_s = 300.0
+            logging.info("SSD prefix cache drain started (timeout=%ss)", drain_timeout_s)
+            finished = await asyncio.to_thread(model.wait_persistent_prefix_cache,
+                                                drain_timeout_s)
             if not finished:
                 # S1-3 修复（2026-10-02，对标审计 P0-C）：关停排空超时**不得静默成功**。
                 # 旧代码只打 warning，且进程照常以 0 退出 ⇒ 编排层看不出"缓存里还有已受理未落盘的数据"。
