@@ -47,6 +47,10 @@ namespace fastllm {
     bool PublishDirectPagedPrefix(ResponseContext *context, int length,
                                   const std::function<bool()> &publish,
                                   const std::function<void()> &rollback = {});
+    void ReleasePagedPrefixRestoreOwners(ResponseContext *context);
+    void ReleasePagedSpillRetryHolds(ResponseContext *context);
+    void AdoptPagedPrefixRestoreOwners(ResponseContext *context,
+        std::vector<std::pair<PagedCacheManager *, std::vector<int>>> pages);
     void RecordPagedPrefixProducerEvents() override;
     void RecordPagedPrefixProducerEventsOnCurrentThread();
         virtual ~Qwen3_5Model();

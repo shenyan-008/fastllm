@@ -6134,6 +6134,11 @@ namespace fastllm {
             ticket->failureReason = failureReason == nullptr ?
                 "recycle_failed" : failureReason;
             this->failedRecycleTickets[ticket->serial] = ticket;
+            std::fprintf(stderr,
+                         "[PrefixCache] recycle-quarantine: serial=%llu page=%d ref=1 "
+                         "reason=%s.\n",
+                         (unsigned long long)ticket->serial, pageIndex,
+                         ticket->failureReason.c_str());
             return;
         }
 
@@ -6172,8 +6177,7 @@ namespace fastllm {
                 return this->FreePageCount() >= count;
             }
             auto ready = [&]() {
-                return (int)this->freePages.size() +
-                    (this->recycleReservePage >= 0 ? 1 : 0);
+                return (int)this->freePages.size();
             };
             if (ready() >= count) return true;
             if (!this->onRecyclePage) return false;
@@ -6256,6 +6260,29 @@ namespace fastllm {
         return this->ReadyFreePageCount() >= count;
     }
 
+    bool PagedCacheManager::DeferredRecycleCapacityUnavailable(int count) {
+        if (count <= 0) return false;
+        std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+        if (!this->deferredRecycleEnabled ||
+            (int)this->freePages.size() >= count ||
+            !this->pendingRecycleTickets.empty()) return false;
+        for (int candidate : this->triePages) {
+            if (candidate < 0 || candidate >= this->maxPages ||
+                this->pageRefCount[candidate] != 0 ||
+                !this->triePagesSet.count(candidate) ||
+                this->pendingRecyclePages.count(candidate) ||
+                this->quarantinedRecyclePages.count(candidate)) continue;
+            if (this->pageToTrieNode.find(candidate) != this->pageToTrieNode.end())
+                return false;
+        }
+        std::fprintf(stderr,
+                     "[PrefixCache] capacity_unavailable: deferred recycle has no eligible replacement "
+                     "page requested=%d free=%zu pending=%zu trie=%zu quarantined=%zu.\n",
+                     count, this->freePages.size(), this->pendingRecycleTickets.size(),
+                     this->triePages.size(), this->quarantinedRecyclePages.size());
+        return true;
+    }
+
     // 递归删除 Trie 子树中所有节点，将其关联的页面迁移回 freePages
     void PagedCacheManager::EvictTrieSubtree(CacheTrieNode *node) {
         // 【一本账·淘汰世代】子树里每个带页的节点都让一段前缀消失
@@ -6300,14 +6327,12 @@ namespace fastllm {
             }
         }
 
-        if (this->freePages.empty() && this->triePages.empty() &&
-            this->deferredRecycleEnabled && this->recycleReservePage >= 0) {
-            const int pageIndex = this->recycleReservePage;
-            if (!pick) return pageIndex;
-            this->recycleReservePage = -1;
-            this->pageRefCount[pageIndex] = 1;
-            return pageIndex;
-        }
+        // The deferred-recycle reserve is a replacement page for the next
+        // victim migration.  It must never be consumed as an ordinary free
+        // page: doing so leaves no destination for the following recycle and
+        // makes the real allocator fail before invoking onRecyclePage.
+        // Keep it protected; if there is no eligible victim, report bounded
+        // capacity failure rather than violating the migration contract.
         if (this->freePages.empty() && this->triePages.empty()) {
             if (deferredProtocol) {
                 throw std::runtime_error(

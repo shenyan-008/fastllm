@@ -1,4 +1,12 @@
-# 当前接手入口（2026-10-10）
+# 当前接手入口（2026-10-11 r3）
+
+当前唯一有效的三层缓存接手文档是
+[docs/prefix-cache-three-tier-handoff-20261011-r3.md](docs/prefix-cache-three-tier-handoff-20261011-r3.md)，
+新窗口提示词是
+[docs/prefix-cache-three-tier-next-window-prompt-20261011.md](docs/prefix-cache-three-tier-next-window-prompt-20261011.md)。
+本轮已经把当前工作区的产品修复、T1 夹具和接手文档合并到 `master`；旧 index 中的历史暂存内容和
+evidence 删除标记没有整批提交。当前库核心三层 T1/T0 已有证据，但正式 T2 失败且真正 vLLM 式多并发仍未验证，
+因此不能把项目写成最终完成。
 
 本轮三层缓存产品源码冻结 `69160d4d`，回归夹具修复冻结 `f6dfcd42`；六目标构建退出码 0，五项 T0 完整通过，T1 尚未启动。当前证据、失败历史、同步指纹和剩余执行步骤以 [2026-10-10 接手状态](docs/prefix-cache-three-tier-handoff-20261010.md) 为准；[新窗口提示词](docs/prefix-cache-three-tier-next-window-prompt-20261010.md) 可直接使用。下文 2026-10-07/09 记录为历史，不能当作三层合同的新库验收。
 

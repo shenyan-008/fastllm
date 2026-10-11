@@ -750,10 +750,11 @@ namespace fastllm {
 
             int FreePageCount() const {
                 if (deferredRecycleEnabled) {
-                    // Trie pages still require a completed D2H/host-owner
-                    // transfer.  The replacement reserve is already a safe
-                    // physical page and is immediately allocatable.
-                    return (int)freePages.size() + (recycleReservePage >= 0 ? 1 : 0);
+                    // Trie pages require a completed D2H/host-owner transfer.
+                    // The reserve is protected for a victim replacement, not
+                    // ordinary allocation; counting it would admit a request
+                    // even when every other page is pinned.
+                    return (int)freePages.size();
                 }
                 return (int)freePages.size() + (int)triePages.size();
             }
@@ -810,16 +811,20 @@ namespace fastllm {
             std::function<void(int, uint64_t, const std::shared_ptr<RecycleTicket>&)> onRecyclePage;
 
             // EnableDeferredRecycle reserves one GPU page for the next victim
-            // migration. The reserve is absent from freePages but counted by
-            // deferred FreePageCount because it is safe to allocate.
+            // migration. The reserve is absent from freePages and excluded from
+            // deferred FreePageCount because it is reserved for migration.
             void EnableDeferredRecycle();
             void DisableDeferredRecycle();
             void CompleteRecyclePage(const std::shared_ptr<RecycleTicket> &ticket,
                                      bool success, const char *failureReason = nullptr);
-            // Dispatch only the missing number of victim transfers.  No
-            // condition-variable wait occurs here: false requires scheduler
-            // retry after the worker completes host ownership.
+            // Dispatch victim transfers until the manager can provide this
+            // absolute ready-page target. No condition-variable wait occurs
+            // here: false requires scheduler retry after the worker completes
+            // host ownership.
             bool PrepareFreePages(int count);
+            // True only when no ready page, in-flight migration, or eligible
+            // trie victim remains. Pending D2H/host work is still recoverable.
+            bool DeferredRecycleCapacityUnavailable(int count);
 
             // 【页写好就通知，2026-10-05 用户令"立刻马上修正"】
             // 为什么必须在这个时刻、而不是回收时刻：<br>

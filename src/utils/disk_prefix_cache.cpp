@@ -3524,6 +3524,91 @@ struct DiskPrefixV4Store::Impl {
             if (job) RunPrep(job);
         }
     }
+    // Hydrate only retained objects referenced by the next Route-B commit.
+    // Capacity failures keep bytes on failedRetainedJobs; treating them as
+    // reachable without writing them would publish an unreadable root, while
+    // putting all of them in pendingObjects bypasses quota admission.
+    void HydrateFailedRetention(std::vector<DiskPrefixV4Store::Object> &objects,
+                                std::set<std::string> &hydrated) {
+        std::map<std::string, DiskPrefixV4Store::Object> retained;
+        {
+            std::lock_guard<std::mutex> lock(pipelineMutex);
+            for (const auto &job : failedRetainedJobs) {
+                if (!job) continue;
+                for (const auto &item : job->staged) {
+                    if (item.second.empty()) continue;
+                    DiskPrefixV4Store::Object object;
+                    object.hash = item.first;
+                    object.kind = prefix_v4::kObjectData;
+                    object.bytes = item.second;
+                    retained.emplace(object.hash, std::move(object));
+                }
+                for (const auto &object : job->objects) {
+                    if (!object.bytes.empty()) retained.emplace(object.hash, object);
+                }
+            }
+        }
+        if (retained.empty()) return;
+        std::set<std::string> needed;
+        std::set<std::string> ownedBytes;
+        for (const auto &object : objects) {
+            if (object.bytes.empty()) {
+                needed.insert(object.hash);
+                continue;
+            }
+            ownedBytes.insert(object.hash);
+            if (object.kind != prefix_v4::kObjectBlock) continue;
+            std::string parseError;
+            const Json block = Json::parse(object.bytes, parseError);
+            if (parseError.empty() && block.is_object()) {
+                Refs refs;
+                CollectRefs(block["kv"], refs);
+                for (const auto &ref : refs) needed.insert(ref.first);
+            }
+        }
+        for (const auto &hash : needed) {
+            if (hash.empty() || ownedBytes.count(hash) || HasObject(hash) || IsPending(hash)) continue;
+            const auto found = retained.find(hash);
+            if (found == retained.end()) continue;
+            bool replaced = false;
+            for (auto &object : objects) {
+                if (object.hash != hash || !object.bytes.empty()) continue;
+                object.kind = found->second.kind;
+                object.bytesSize = 0;
+                object.bytes = found->second.bytes;
+                replaced = true;
+                break;
+            }
+            if (!replaced) objects.push_back(found->second);
+            ownedBytes.insert(hash);
+            hydrated.insert(hash);
+        }
+    }
+
+    void ReleaseHydratedRetention(const std::set<std::string> &hydrated) {
+        if (hydrated.empty()) return;
+        std::lock_guard<std::mutex> lock(pipelineMutex);
+        for (auto &job : failedRetainedJobs) {
+            if (!job) continue;
+            job->staged.erase(std::remove_if(job->staged.begin(), job->staged.end(),
+                [&](const auto &item) { return hydrated.count(item.first) != 0; }),
+                job->staged.end());
+            job->objects.erase(std::remove_if(job->objects.begin(), job->objects.end(),
+                [&](const auto &object) { return hydrated.count(object.hash) != 0; }),
+                job->objects.end());
+        }
+        for (auto it = failedRetainedJobs.begin(); it != failedRetainedJobs.end();) {
+            const auto &job = *it;
+            if (job && job->staged.empty() && job->objects.empty()) {
+                job->objectLease.reset();
+                job->failureRetained = false;
+                it = failedRetainedJobs.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     void RunPrep(const std::shared_ptr<PrepJob> &job) {
         const uint64_t start = NowNs();
         prepQueueNs += start - job->acceptNs;
@@ -3873,11 +3958,14 @@ struct DiskPrefixV4Store::Impl {
             // pendingObjects 并 Flush；**检查点仍不发布**（保持 ok=false）——语义是
             // "字节必须落地，记录可以不放行"。
             std::vector<Object> owned;
+            std::set<std::string> hydratedRetention;
             try {
                 for (const auto &object : job->objects) objectsBytes += object.bytes.size() + object.bytesSize;
                 owned = std::move(job->objects);
+                HydrateFailedRetention(owned, hydratedRetention);
                 ok = owner->CommitCheckpointLocked(job->key, job->identity, owned, job->metadata,
                                                    &sequence, localError);
+                if (ok) ReleaseHydratedRetention(hydratedRetention);
             } catch (const std::exception &e) { localError = e.what(); ok = false; }
             catch (...) { localError = "v4_commit_exception"; ok = false; }
             if (!ok && localError == "capacity_unavailable") {

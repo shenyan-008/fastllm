@@ -283,7 +283,14 @@ class Qwen35PersistentCache {
         std::shared_ptr<ExportState> state;
         std::vector<std::shared_ptr<Pages>> pages;
         std::shared_ptr<Qwen35LinearPrefixSnapshot> snapshot;
+        bool runtimeUsesPageKeys = false;
         std::string prefix, key;
+        // Runtime page-ledger checkpoint ownership for the v4 durable root.
+        // The store callback completes this root only after the v4 commit
+        // reaches its durable terminal state.
+        std::string pagedCheckpointIdentity;
+        std::vector<PrefixCachePageIdentity> pagedCheckpointPages;
+        uint64_t pagedCheckpointGeneration = 0;
         Json prefetchContext;
         Json adoptContext;
         int adoptLength = 0;
@@ -1007,6 +1014,23 @@ class Qwen35PersistentCache {
                                                                      encoderIdentity,1);
             markEnsure("store_features_done");
             store = std::move(targetStore); imageStore = std::move(featuresStore);
+            // v4 FIFO retirement must consult the same runtime page ledger as
+            // L1/L2 migration.  The predicate is metadata-only and therefore
+            // safe on the store actor thread; the erase callback removes the
+            // durable root only after the store has durably appended ERASE.
+            if (store && model->pagedPageLedger) {
+                std::weak_ptr<PrefixCachePageLedger> weakLedger = model->pagedPageLedger;
+                store->SetCheckpointReclaimPredicate(
+                    [weakLedger](const std::string &key, const std::string &checkpointIdentity) {
+                        auto ledger = weakLedger.lock();
+                        return ledger && ledger->CanEraseCheckpoint(key, checkpointIdentity);
+                    });
+                store->SetCheckpointEraseCallback(
+                    [weakLedger](const std::string &key, const std::string &checkpointIdentity) {
+                        auto ledger = weakLedger.lock();
+                        if (ledger) ledger->EraseCheckpoint(key, checkpointIdentity);
+                    });
+            }
             // 用户要求（2026-09-30）：可选启动自检——把"写了但恢复不了"的检查点直接打出来。
             if (store && std::getenv("FASTLLM_PREFIX_CACHE_SELFCHECK") != nullptr) {
                 markEnsure("selfcheck_begin");
@@ -1564,6 +1588,41 @@ public:
         SaveCost();
     }
     void CloseAdmission() { admissionClosed = true; }
+    // Called only with mutex held and debug logging enabled. Unlike the
+    // export-profile sample (taken before the current job releases its credit),
+    // this idle sample reports current ownership after worker completion.
+    void PrintIdleWatermarkLocked() const {
+        uint64_t pinned = 0, poolInflight = 0, d2Pending = 0, d2Slots = 0;
+        for (const auto &entry : pinnedGpuBytes) pinned += entry.second;
+        for (const auto &lane : writeLanes) {
+            if (!lane) continue;
+            if (lane->hashPool) poolInflight += lane->hashPool->InFlightBytes();
+            if (lane->d2Stream) {
+                d2Pending += lane->d2Stream->Pending();
+                d2Slots += lane->d2Stream->SlotsInUse();
+            }
+        }
+        const uint64_t credits = coordinator ? coordinator->HostCreditsInUse() : 0;
+        const uint64_t storeInflight = store ? store->InFlightBytes() : 0;
+        PrefixCacheDebug("[Prefix SSD] ssd-watermark: event=idle_sample queued=%zu "
+                         "working=%d host_credits=%llu pinned_gpu_bytes=%llu "
+                         "export_protected_current_bytes=%llu queued_state_bytes=%zu "
+                         "pool_inflight=%llu d2_pending=%llu d2_slots=%llu "
+                         "store_inflight=%llu admitted=%llu terminal=%llu "
+                         "credit_balance=%llu expected_checkpoints=%llu degraded=%llu.\n",
+                         queuedJobs, activeWorkers,
+                         (unsigned long long)credits, (unsigned long long)pinned,
+                         (unsigned long long)exportProtectedBytes, queuedStateBytes,
+                         (unsigned long long)poolInflight,
+                         (unsigned long long)d2Pending, (unsigned long long)d2Slots,
+                         (unsigned long long)storeInflight,
+                         (unsigned long long)admittedCheckpoints.load(),
+                         (unsigned long long)terminalCheckpoints.load(),
+                         (unsigned long long)credits,
+                         (unsigned long long)expectedCheckpoints.load(),
+                         (unsigned long long)degraded.load());
+        fflush(stdout);
+    }
     bool Wait(int timeoutMs) {
         // §13 第 4 条：drain 必须等到队列、GPU lease、host 信用全部归零；
         // 第 6 条：超时显式失败并保留证据，不无限等、不打印成功。
@@ -1869,6 +1928,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
     // existing page/chunk geometry; never discard a completed prefill state.
     const bool checkpoint = true;
     Job job; job.state = state; job.length = length;
+    job.runtimeUsesPageKeys = ctx->PrefixCachePageKeys() != nullptr;
     job.hintWallNs = std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count());
     if (state->issued == 0 && ctx->cacheLen > 0) {
@@ -2489,6 +2549,30 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
         durableRecord.requiredComponents = PrefixCacheRecord::FullAttentionKV | PrefixCacheRecord::LinearState;
         if (job.snapshot->mtpValid || job.snapshot->dflashValid)
             durableRecord.requiredComponents |= PrefixCacheRecord::SpeculativeState;
+        // Bind the durable v4 checkpoint to the same canonical page identities
+        // used by L1/L2 migration.  Without this registration the runtime page
+        // ledger can never prove that an L2 page has an SSD recovery root, so
+        // safe L2 eviction is permanently disabled.
+        if (model->pagedPageLedger && job.pagedCheckpointGeneration == 0) {
+            job.pagedCheckpointIdentity = identity;
+            job.pagedCheckpointPages = model->DescribePagedPrefixPages(
+                job.snapshot->tokens,
+                job.runtimeUsesPageKeys ? job.snapshot->mediaPageKeys :
+                                          std::vector<std::string>(),
+                job.length);
+            if (!job.pagedCheckpointPages.empty()) {
+                job.pagedCheckpointGeneration = model->pagedPageLedger->RegisterCheckpoint(
+                    job.key, job.pagedCheckpointIdentity, job.pagedCheckpointPages);
+                PrefixCacheDebug("[PrefixCache] paged-checkpoint-register: key=%s "
+                                 "pages=%zu generation=%llu.\n",
+                                 job.key.c_str(), job.pagedCheckpointPages.size(),
+                                 (unsigned long long)job.pagedCheckpointGeneration);
+            }
+        }
+        const auto pagedLedger = model->pagedPageLedger;
+        const std::string pagedKey = job.key;
+        const std::string pagedIdentity = job.pagedCheckpointIdentity;
+        const uint64_t pagedGeneration = job.pagedCheckpointGeneration;
         const bool published = writer.CommitTracked(job.key,Json::object{{"kind","prefix"},{"length",job.length},
             {"family_identity",family},{"kv_dtype",Dtype(model->kvCacheDataType)},
             {"provenance",state.provenance},{"source",state.source},{"prefix",job.prefix},{"layout",RuntimeLayout()},
@@ -2497,10 +2581,27 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
             {"speculative_bytes",(double)speculativeBytes},
             {"speculative_chunks",speculativeChunks}},true,
             [spill = model->pagedSpillState, statuses = job.writeStatuses,
-             ledger = prefixLedger, durableRecord](bool durable) {
+             ledger = prefixLedger, durableRecord, pagedLedger, pagedKey,
+             pagedIdentity, pagedGeneration](bool durable) {
                 // The existing PrepJob already owns all packed state and KV
                 // until durability; no model tensor lifetime extends into actor.
                 Qwen35FinishSpillWrite(spill, statuses, durable);
+                if (pagedLedger && pagedGeneration != 0) {
+                    try {
+                        const bool finished = pagedLedger->FinishCheckpoint(
+                            pagedKey, pagedIdentity, pagedGeneration, durable,
+                            durable ? std::string() : "v4 checkpoint commit failed");
+                        PrefixCacheDebug("[PrefixCache] paged-checkpoint-finish: key=%s "
+                                         "generation=%llu durable=%d result=%d.\n",
+                                         pagedKey.c_str(),
+                                         (unsigned long long)pagedGeneration,
+                                         durable ? 1 : 0, finished ? 1 : 0);
+                    } catch (const std::exception &error) {
+                        std::fprintf(stderr,
+                                     "[PrefixCache] paged durable ledger update failed: reason=%s.\n",
+                                     error.what());
+                    }
+                }
                 // Already admitted writes keep the same actors, bytes and
                 // acknowledgement point. Only their logical SSD state changes.
                 try { ledger->Durable(durableRecord,durable); }
@@ -2754,7 +2855,15 @@ void Qwen35PersistentCache::Work(size_t laneIndex) {
         Job job;
         {
             std::unique_lock<std::mutex> lock(mutex);
-            changed.wait(lock,[&] { return stopping || !laneQueues[laneIndex].empty(); });
+            auto ready = [&] { return stopping || !laneQueues[laneIndex].empty(); };
+            if (laneIndex == 0 && PrefixCacheDebugEnabled()) {
+                while (!ready()) {
+                    if (!changed.wait_for(lock, std::chrono::milliseconds(500), ready))
+                        PrintIdleWatermarkLocked();
+                }
+            } else {
+                changed.wait(lock, ready);
+            }
             if (laneQueues[laneIndex].empty() && stopping) break;
             job = std::move(laneQueues[laneIndex].front()); laneQueues[laneIndex].pop_front();
             --queuedJobs; ++activeWorkers;
@@ -2790,6 +2899,17 @@ void Qwen35PersistentCache::Work(size_t laneIndex) {
             }
             ++skipped;
             if (job.snapshot) ++degraded; // Failed I/O is retained and reported.
+            if (job.pagedCheckpointGeneration != 0 && model->pagedPageLedger) {
+                try {
+                    model->pagedPageLedger->FinishCheckpoint(
+                        job.key, job.pagedCheckpointIdentity,
+                        job.pagedCheckpointGeneration, false,
+                        "v4 export failed before durable completion");
+                } catch (...) {
+                    // Preserve the original export failure; the ledger remains
+                    // fail-closed if its terminal update itself fails.
+                }
+            }
             Qwen35FinishSpillWrite(model->pagedSpillState, job.writeStatuses, false);
             std::fprintf(stderr,"[Prefix SSD] write_failed_retained: tokens=%d reason=%s lane=%zu.\n",
                          job.length,e.what(),laneIndex);
@@ -3009,6 +3129,48 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
                     status.restoreMs,status.totalMs, imported ? "ready" : "failed");
         consume(); return;
     }
+    // Foreground L2 promotion may have dispatched deferred GPU victims and
+    // retained host-owner holds. Retry that exact prefix before the lookup
+    // gate; re-querying local tiers would treat the held host/GPU transaction
+    // as a duplicate and lose the pending candidate.
+    const int promotionState = ctx->intParams["qwen35_l2_promotion_pending"];
+    if (promotionState == 2) {
+        // No safe GPU capacity became available within the bounded
+        // preflight. Clear the retry gate and let ordinary prefill continue.
+        ctx->intParams["qwen35_l2_promotion_pending"] = 0;
+        ctx->intParams["qwen35_l2_promotion_tokens"] = 0;
+        model->ReleasePagedSpillRetryHolds(ctx);
+        status.runtimeTier = PrefixCacheRecord::TierNone;
+        status.runtimeState = PrefixCacheRecord::RuntimeUnknown;
+        status.hostComponents = 0;
+        status.phase = Status::Failed;
+        status.reason = "capacity_unavailable";
+        status.loadingState = PrefixCacheRecord::Failed;
+        PublishPrefixRecord(ctx);
+        return;
+    }
+    if (promotionState == 1) {
+        const int pendingTokens = ctx->intParams["qwen35_l2_promotion_tokens"];
+        if (pendingTokens > 0 && model->PromotePagedSpillPrefix(ctx, pendingTokens)) {
+            ctx->intParams["qwen35_l2_promotion_pending"] = 0;
+            ctx->intParams["qwen35_l2_promotion_tokens"] = 0;
+            status.runtimeTier = PrefixCacheRecord::TierL1;
+            status.runtimeState = PrefixCacheRecord::RuntimeResident;
+            status.runtimeLease = 0;
+            status.gpuComponents = status.requiredComponents;
+            status.hostComponents = 0;
+            status.phase = Status::Ready;
+            status.loadingState = PrefixCacheRecord::Ready;
+            PublishPrefixRecord(ctx);
+        } else if (ctx->intParams["qwen35_l2_promotion_pending"] != 1) {
+            // No ticket was dispatched and no progress is possible. A retry
+            // with pending tickets remains state=1 and is revisited on the
+            // next scheduler iteration without blocking this one.
+            ctx->intParams["qwen35_l2_promotion_pending"] = 2;
+            ctx->intParams["qwen35_l2_promotion_reason"] = 1;
+        }
+        return;
+    }
     if (ctx->intParams["ssd_lookup_done"]) return;
     ctx->intParams["ssd_lookup_done"] = 1;
     const int pageLen = fastllm::GetPageLen();
@@ -3039,6 +3201,13 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             PublishPrefixRecord(ctx);
             if (useL2) {
                 if (!model->PromotePagedSpillPrefix(ctx,localLength)) {
+                    if (ctx->intParams["qwen35_l2_promotion_pending"]) {
+                        status.phase = Status::Ready;
+                        status.reason = "l2_promotion_pending";
+                        status.loadingState = PrefixCacheRecord::Ready;
+                        PublishPrefixRecord(ctx);
+                        return;
+                    }
                     status.phase = Status::Failed;
                     status.reason = "l2_promotion_failed";
                     status.loadingState = PrefixCacheRecord::Failed;
@@ -3126,6 +3295,13 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             PublishPrefixRecord(ctx);
             if (useL2) {
                 if (!model->PromotePagedSpillPrefix(ctx,localLength)) {
+                    if (ctx->intParams["qwen35_l2_promotion_pending"]) {
+                        status.phase = Status::Ready;
+                        status.reason = "l2_promotion_pending";
+                        status.loadingState = PrefixCacheRecord::Ready;
+                        PublishPrefixRecord(ctx);
+                        return;
+                    }
                     status.phase = Status::Failed;
                     status.reason = "l2_promotion_failed";
                     status.loadingState = PrefixCacheRecord::Failed;
@@ -3240,6 +3416,41 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
             }
         };
         std::vector<std::unique_ptr<ImportPageRefsGuard>> importPageGuards;
+        // A direct SSD restore may need to replace many L1 pages while the
+        // requested prefix is imported. Deferred recycle exposes one reserve
+        // page at a time, but PrepareFreePages can dispatch a whole batch.
+        // Prepare once per pool and wait at the transaction level; the old
+        // per-page GetUnusedPageIndex/10ms loop made a 2048-token restore
+        // spend about 20 seconds sleeping in the scheduler thread.
+        auto prepareImportCapacity = [&](PagedCacheManager *pool, int missing) {
+            if (pool == nullptr || missing <= 0) return;
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::seconds(30);
+            for (;;) {
+                {
+                    std::lock_guard<std::mutex> lock(pool->pageIndexLocker);
+                    if (pool->FreePageCount() >= missing) return;
+                    if (!keepGoing || !keepGoing())
+                        throw std::runtime_error("ssd_restore_cancelled_or_timeout");
+                    if (pool->pendingRecycleTickets.empty()) {
+                        // No worker ticket can make progress. One bounded
+                        // dispatch attempt below may still find a victim.
+                    }
+                }
+                try { pool->PrepareFreePages(missing); } catch (...) {}
+                {
+                    std::lock_guard<std::mutex> lock(pool->pageIndexLocker);
+                    if (pool->FreePageCount() >= missing) return;
+                    if (pool->pendingRecycleTickets.empty())
+                        throw std::runtime_error("ssd_gpu_capacity");
+                }
+                if (std::chrono::steady_clock::now() >= deadline)
+                    throw std::runtime_error("ssd_gpu_capacity");
+                if (!keepGoing || !keepGoing())
+                    throw std::runtime_error("ssd_restore_cancelled_or_timeout");
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        };
         for (int layer = 0; layer < model->block_cnt; ++layer) {
             if (Qwen35LayerIsLinearAttention(model,layer)) continue;
             Check(!keepGoing || keepGoing(),"ssd_restore_cancelled_or_timeout");
@@ -3259,11 +3470,6 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                     auto pool = ref.second;
                     Check(length % pool->pageLen == 0,"ssd_checkpoint_page_boundary");
                     int pages = length / pool->pageLen;
-                    int suffixPages = ((int)ctx->allTokens.size() - length + 16 + pool->pageLen-1) / pool->pageLen;
-                    { std::lock_guard<std::mutex> lock(pool->pageIndexLocker);
-                      // Existing L1 positions are pinned and reused below;
-                      // only the request suffix is a hard upfront reserve.
-                      Check(pool->FreePageCount() >= suffixPages,"ssd_gpu_capacity"); }
                     // Atomically protect any already resident prefix pages
                     // while the SSD payload is assembled. Missing positions
                     // remain -1 and receive fresh GPU pages below.
@@ -3304,6 +3510,8 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                     pool->QueryPagePositions(ctx->currentTokens, existing,
                                              ctx->PrefixCachePageKeys(), pages, true);
                     existing.resize(pages, -1);
+                    const int missingPages = (int)std::count(existing.begin(), existing.end(), -1);
+                    prepareImportCapacity(pool, missingPages);
                     // Register every reference acquired by the atomic query
                     // before allocating any hole. If a later fresh-page
                     // allocation fails, the guard must already own all
@@ -3318,7 +3526,9 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                     }
                     for (int p = 0; p < pages; ++p) {
                         if (existing[p] >= 0) continue;
-                        const int page = pool->GetUnusedPageIndex(true);
+                        int page = -1;
+                        try { page = pool->GetUnusedPageIndex(true); }
+                        catch (...) { throw std::runtime_error("ssd_gpu_capacity"); }
                         Check(page >= 0,"ssd_gpu_capacity");
                         lease->ids[p] = page;
                         guard.held.push_back(page);
@@ -3600,6 +3810,20 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                                            ctx->PrefixCachePageKeys());
             return true;
         }, rollbackDirectPages), "ssd_direct_l1_adoption_failed");
+        // Keep the imported GPU references alive until the scheduler installs
+        // the pages into ctx->pastKeyValues and Pick() takes its normal owner.
+        if (model->pagedSpillState) {
+            std::vector<std::pair<PagedCacheManager *, std::vector<int>>> ownerPages;
+            for (auto &entry : pools) {
+                auto &lease = *entry.second;
+                if (!lease.ids.empty()) {
+                    ownerPages.emplace_back(lease.pool, lease.ids);
+                    std::fill(lease.ids.begin(), lease.ids.end(), -1);
+                    lease.pickedPages = 0;
+                }
+            }
+            model->AdoptPagedPrefixRestoreOwners(ctx, std::move(ownerPages));
+        }
         // Publish only after every page/layer/rank has passed the unified
         // ledger adoption.  A failed import therefore cannot leave a GPU/L2
         // pair visible to a later request.
@@ -3686,6 +3910,8 @@ void Qwen3_5Model::PreparePersistentPrefixCache(ResponseContext *context) {
 }
 void Qwen3_5Model::ResetPersistentPrefixRestore(ResponseContext *context) {
     if (!context) return;
+    ReleasePagedPrefixRestoreOwners(context);
+    ReleasePagedSpillRetryHolds(context);
     if (persistentPrefixCache) persistentPrefixCache->CancelRead(context);
     context->prefixRestore = PrefixCacheRestoreStatus{};
 }

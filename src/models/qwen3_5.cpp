@@ -9467,7 +9467,12 @@ namespace fastllm {
     }
 
     bool Qwen3_5Model::PersistentPrefixRestorePending(const ResponseContext *context) const {
-        return context && context->prefixRestore.phase == PrefixCacheRestoreStatus::Reading;
+        const bool pending = context != nullptr &&
+            context->intParams.find("qwen35_l2_promotion_pending") !=
+                context->intParams.end() &&
+            context->intParams.at("qwen35_l2_promotion_pending") != 0;
+        return context && (context->prefixRestore.phase == PrefixCacheRestoreStatus::Reading ||
+                           pending);
     }
 
     bool Qwen3_5Model::ShouldEnforceAutoWarmupRuntimeBatchLimit() const {
@@ -11050,6 +11055,8 @@ namespace fastllm {
         if (context == nullptr) {
             return;
         }
+        ReleasePagedPrefixRestoreOwners(context);
+        ReleasePagedSpillRetryHolds(context);
         // Cancel the value-owned read ticket before deleting the context.
         // A worker never dereferences the context and cannot publish after
         // cancellation; already admitted background writes retain their owners.
@@ -23670,7 +23677,9 @@ namespace fastllm {
             return needs;
         };
 
-        auto hasPagedManagerShortage = [](const std::map<PagedCacheManager*, int> &needs) -> bool {
+        auto hasPagedManagerShortage = [&](const std::map<PagedCacheManager*, int> &needs,
+                                           bool *capacityUnavailable = nullptr) -> bool {
+            if (capacityUnavailable) *capacityUnavailable = false;
             for (auto &it : needs) {
                 PagedCacheManager *manager = it.first;
                 if (manager == nullptr || it.second <= 0) {
@@ -23682,7 +23691,32 @@ namespace fastllm {
                     freePages = manager->FreePageCount();
                 }
                 if (freePages < it.second) {
-                    return true;
+                    // A deferred-recycle pool cannot make progress by merely
+                    // observing FreePageCount: trie pages are deliberately
+                    // excluded until their migration lease is acknowledged.
+                    // Dispatch the missing victim transfers here, then retry
+                    // the scheduler after the spill worker completes D2H and
+                    // CommitL2.  PrepareFreePages is idempotent while tickets
+                    // are in flight and never waits while holding the manager
+                    // lock.
+                    try {
+                        manager->PrepareFreePages(it.second);
+                    } catch (...) {
+                        // Keep the original shortage semantics.  The next
+                        // scheduler iteration may observe a completed ticket
+                        // or a fail-closed capacity condition.
+                    }
+                    {
+                        std::lock_guard<std::mutex> guard(manager->pageIndexLocker);
+                        freePages = manager->FreePageCount();
+                    }
+                    if (freePages < it.second) {
+                        if (capacityUnavailable &&
+                            manager->DeferredRecycleCapacityUnavailable(it.second)) {
+                            *capacityUnavailable = true;
+                        }
+                        return true;
+                    }
                 }
             }
             return false;
@@ -23977,6 +24011,10 @@ namespace fastllm {
                     return -1;
                 }
             }
+            // The restore/promotion transaction held temporary refs until the
+            // scheduler Pick calls above completed. Release only now, after
+            // every K/V layer and rank has its request-owned page references.
+            model->ReleasePagedPrefixRestoreOwners(ctx);
             ctx->currentTokens.erase(
                 ctx->currentTokens.begin(),
                 ctx->currentTokens.begin() + cachedLen);
@@ -24546,10 +24584,13 @@ namespace fastllm {
                 std::chrono::steady_clock::time_point();
             handoffIdlePrefillBatchObservedSize = 0;
 
+            bool deferredSpillAdmission = false;
             if (totalPages > 0) {
                 PagedCacheManager *probeManager = findRuntimePagedManager();
                 if (probeManager != nullptr) {
                     std::lock_guard<std::mutex> guard(probeManager->pageIndexLocker);
+                    deferredSpillAdmission = probeManager->deferredRecycleEnabled &&
+                        static_cast<bool>(probeManager->onRecyclePage);
                     busyPages = probeManager->maxPages - probeManager->FreePageCount();
                     totalPages = probeManager->maxPages;
                     pageLen = probeManager->pageLen;
@@ -24564,8 +24605,15 @@ namespace fastllm {
             // Keep excess requests pending before prefill so the number of
             // resident request states cannot exceed the startup-validated MTP
             // scheduler capacity.
+            // The generic 80% soft throttle is useful when the page pool is
+            // the only tier, but it prevents a pending request from reaching
+            // the deferred-recycle admission path once L1 is intentionally
+            // full. With L2 enabled, let the request enter the per-manager
+            // capacity check; PrepareFreePages will migrate safe victims and
+            // keep the hard pool bound.
             bool canAddPrefill = currentActivate < mtpSchedulerLanes &&
-                ((pagesLimit > 0) ? (busyPages < pagesLimit) : true);
+                (deferredSpillAdmission || currentActivate == 0 ||
+                 pagesLimit <= 0 || busyPages < pagesLimit);
             bool gpuTokenHandoffAllRunnable =
                 !orders.empty() &&
                 (int)orders.size() <= mtpSchedulerLanes;
@@ -24657,6 +24705,28 @@ namespace fastllm {
                         }
                     }
                     if (isPrompt) {
+                        // Resolve an SSD/L2 prefix before budgeting the
+                        // remaining prefill pages.  A direct L3 restore
+                        // publishes those pages into L1 and shrinks
+                        // currentTokens; checking the full cold prompt first
+                        // would see a shortage, skip this context forever, and
+                        // never reach tryRestorePrefixCache.
+                        if (ctx->cacheLen == 0) {
+                            const int restoreResult = tryRestorePrefixCache(ctx);
+                            if (restoreResult == -2) {
+                                prefillPageCapacityBlocked = true;
+                                continue;
+                            }
+                            if (restoreResult < 0) {
+                                releaseAndReinitRequest(ctx);
+                                continue;
+                            }
+                            scheduledTokens = (int)ctx->currentTokens.size();
+                            if (batchPrefillResume) {
+                                scheduledTokens = std::max(1, std::min(
+                                    scheduledTokens, batchPrefillChunkCap));
+                            }
+                        }
                         int cachedAndScheduled =
                             ctx->cacheLen + scheduledTokens;
                         int remainingCapacity =
@@ -24673,28 +24743,19 @@ namespace fastllm {
                             ctx, scheduledTokens + reserveTokens);
                         auto combinedPageNeeds = selectedPrefillPageNeeds;
                         accumulatePagedManagerNeeds(combinedPageNeeds, pageNeeds);
-                        if (hasPagedManagerShortage(combinedPageNeeds)) {
-                            // A decode request can temporarily leave too few
-                            // pages to rebuild an evicted long context. Keep
-                            // the prefill pending until that request releases
-                            // its cache; restoring a prefix here would consume
-                            // every free page and fail on the first append.
+                        bool capacityUnavailable = false;
+                        if (hasPagedManagerShortage(combinedPageNeeds,
+                                                    &capacityUnavailable)) {
+                            if (capacityUnavailable) {
+                                ctx->error = ResponseContextErrorCapacityUnavailable;
+                                ctx->isEnding = true;
+                            }
+                            // Keep the remaining prefill pending until safe
+                            // victim transfers complete or active decode
+                            // requests release their pages. Never overcommit
+                            // the hard pool bound to bypass this check.
                             prefillPageCapacityBlocked = true;
                             continue;
-                        }
-                        if (ctx->cacheLen == 0) {
-                            const int restoreResult = tryRestorePrefixCache(ctx);
-                            if (restoreResult == -2) {
-                                prefillPageCapacityBlocked = true;
-                                continue;
-                            }
-                            if (restoreResult < 0) releaseAndReinitRequest(ctx);
-                        }
-                        scheduledTokens =
-                            (int)ctx->currentTokens.size();
-                        if (batchPrefillResume) {
-                            scheduledTokens = std::max(1, std::min(
-                                scheduledTokens, batchPrefillChunkCap));
                         }
                         // Prefix restore has already acquired its pages.
                         // Keep only still-unallocated needs for this batch.
@@ -24705,14 +24766,27 @@ namespace fastllm {
                     if (!isPrompt &&
                         forcedGpuTokenHandoffHandles.empty()) {
                         auto pageNeeds = collectDecodePageNeeds(ctx);
-                        if (!pageNeeds.empty() && hasPagedManagerShortage(pageNeeds)) {
-                            releaseAndReinitRequest(ctx);
+                        bool capacityUnavailable = false;
+                        if (!pageNeeds.empty() &&
+                            hasPagedManagerShortage(pageNeeds, &capacityUnavailable)) {
+                            if (capacityUnavailable) {
+                                ctx->error = ResponseContextErrorCapacityUnavailable;
+                                ctx->isEnding = true;
+                            } else {
+                                releaseAndReinitRequest(ctx);
+                            }
                             continue;
                         }
                         if (!pageNeeds.empty()) {
                             auto combinedPageNeeds = selectedDecodePageNeeds;
                             accumulatePagedManagerNeeds(combinedPageNeeds, pageNeeds);
-                            if (hasPagedManagerShortage(combinedPageNeeds)) {
+                            bool capacityUnavailable = false;
+                            if (hasPagedManagerShortage(combinedPageNeeds,
+                                                        &capacityUnavailable)) {
+                                if (capacityUnavailable) {
+                                    ctx->error = ResponseContextErrorCapacityUnavailable;
+                                    ctx->isEnding = true;
+                                }
                                 // This request fits by itself, but not together
                                 // with the requests already selected for this
                                 // forward. Leave it untouched for the next

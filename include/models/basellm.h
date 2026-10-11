@@ -28,7 +28,9 @@ namespace fastllm {
     using ChatMessages = std::vector <std::pair <std::string, std::string> >;
 
     enum ResponseContextError {
-        ResponseContextErrorNone = 0, ResponseContextErrorPromptTooLong
+        ResponseContextErrorNone = 0,
+        ResponseContextErrorPromptTooLong,
+        ResponseContextErrorCapacityUnavailable
     };
 
     class basellm;
