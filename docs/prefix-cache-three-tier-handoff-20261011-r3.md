@@ -12,7 +12,7 @@
 
 - 唯一源码：`/mnt/nvme/LLM/0925/fastllm`，分支目标为 `master`。
 - 服务器原始 HEAD：`0fe7268d6d8d4fb0edb74d62a77e76e418766fe1`。
-- 修复基线对象：`93406d16773219108035473657a25292d6f94517`；本轮合并提交：`3d9aa2feb036edffbaceea2c58a7fc8b079d9605`（`master` 当前 HEAD）。
+- 修复基线对象：`93406d16773219108035473657a25292d6f94517`；产品与交接首次合并提交：`3d9aa2feb036edffbaceea2c58a7fc8b079d9605`；当前 `master` HEAD：`0955ae08eb4b2be141af45ad2a9b16fbfb1ac4c7`。
 - 当前验收库：`/mnt/nvme/LLM/0925/build-three-tier-534490f2-unit/tools/ftllm/libfastllm_tools.so`。
 - 当前库 SHA256：`be7317deaa7e46524bf9634c397751367d868e29787c38ad4d8415fefaa20672`。
 - 构建日志：`/mnt/nvme/LLM/0925/make-ledger-rollback-diag-r2-j36.log`；真实 `make` 退出码 0，`error:` 计数 0。
