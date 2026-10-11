@@ -3,7 +3,7 @@
 """SSD 持久前缀缓存「正常停服 → native drain 自己排空」的可执行验收（方案 §15.2 / §13 关闭顺序）。
 
 本文件验证三件事（§13 第 1–6 条、§15.2）：
-  ① 正常 SIGTERM 后，native `CloseAdmission → Wait(timeout=30s)` 自己把「已受理但未落盘」的
+  ① 正常 SIGTERM 后，native `CloseAdmission → Wait(timeout=300s，支持配置)` 自己把「已受理但未落盘」的
      检查点排空；进程退出码为 0，日志里**没有** `drain timeout`；
   ② 排空失败（store 仍有在途）时**必须 fail closed**：日志打印 `drain timeout`，进程以
      退出码 3 退出，编排层能识别"这次关停不完整"；不得静默成功；
@@ -26,7 +26,9 @@ CPython 依赖：transformers（与验收脚本同环境）。CPU-only 机器上
 """
 import importlib.util
 import ast
+import asyncio
 import json
+import logging
 import os
 import re
 import shutil
@@ -37,6 +39,8 @@ import time
 import unittest
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
 ROOT = REPO.parent
@@ -349,8 +353,74 @@ class NativeDrainBridgeTests(unittest.TestCase):
         method = method_source(REPO / 'tools/fastllm_pytools/server.py',
                               'FastLLMUvicornServer', 'shutdown')
         self.assertIn('wait_persistent_prefix_cache', method)
-        self.assertIn('30.0', method)
+        self.assertIn('FASTLLM_PREFIX_CACHE_DRAIN_TIMEOUT_S', method)
         self.assertIn('SSD prefix cache drain timed out', source)
+
+
+class ShutdownTimeoutBehaviorTest(unittest.IsolatedAsyncioTestCase):
+    """Run the real shutdown method with a fake native backend and no model/GPU."""
+
+    async def run_shutdown(self, configured_timeout=None, finished=True):
+        events = []
+
+        async def to_thread(func, *args):
+            return func(*args)
+
+        class ParentServer:
+            async def shutdown(self, sockets=None):
+                events.append(('server', sockets))
+
+        class Backend:
+            def close_persistent_prefix_admission(self):
+                events.append(('close', None))
+
+            def wait_persistent_prefix_cache(self, timeout):
+                events.append(('wait', timeout))
+                return finished
+
+        path = REPO / 'tools/fastllm_pytools/server.py'
+        tree = ast.parse(path.read_text())
+        cls = next(node for node in tree.body
+                   if isinstance(node, ast.ClassDef) and node.name == 'FastLLMUvicornServer')
+        cls.body = [node for node in cls.body
+                    if isinstance(node, ast.AsyncFunctionDef) and node.name == 'shutdown']
+        cls.bases = [ast.Name(id='ParentServer', ctx=ast.Load())]
+        module = ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[]))
+        namespace = {'ParentServer': ParentServer,
+                     'asyncio': SimpleNamespace(to_thread=to_thread),
+                     'logging': logging, 'os': os,
+                     'fastllm_completion': SimpleNamespace(model=Backend())}
+        exec(compile(module, str(path), 'exec'), namespace)
+        environment = dict(os.environ)
+        environment.pop('FASTLLM_PREFIX_CACHE_DRAIN_TIMEOUT_S', None)
+        if configured_timeout is not None:
+            environment['FASTLLM_PREFIX_CACHE_DRAIN_TIMEOUT_S'] = configured_timeout
+        with patch.dict(os.environ, environment, clear=True), \
+                patch('atexit.register') as register, patch('os._exit') as exit_process:
+            await namespace['FastLLMUvicornServer']().shutdown(sockets=['listener'])
+            if finished:
+                register.assert_not_called()
+            else:
+                register.assert_called_once()
+                register.call_args.args[0]()
+                exit_process.assert_called_once_with(DRAIN_TIMEOUT_EXIT_CODE)
+        self.assertEqual([event[0] for event in events], ['server', 'close', 'wait'])
+        self.assertEqual(events[0][1], ['listener'])
+        return events[-1][1]
+
+    async def test_default_timeout_and_successful_drain(self):
+        self.assertEqual(await self.run_shutdown(), 300.0)
+
+    async def test_configured_timeout_reaches_native_backend(self):
+        self.assertEqual(await self.run_shutdown('45.5'), 45.5)
+
+    async def test_invalid_timeout_falls_back_and_small_timeout_is_clamped(self):
+        for value, expected in [('invalid', 300.0), ('0', 1.0), ('-10', 1.0)]:
+            with self.subTest(value=value):
+                self.assertEqual(await self.run_shutdown(value), expected)
+
+    async def test_failed_drain_registers_exit_code_three(self):
+        self.assertEqual(await self.run_shutdown('2', finished=False), 2.0)
 
 
 

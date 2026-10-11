@@ -115,7 +115,7 @@ class FastLLMUvicornServer(uvicorn.Server):
         self.startup_progress = startup_progress
 
     async def shutdown(self, sockets=None):
-        # SSD 持久前缀缓存：关停前等待后台提交完成（最多 30 秒）
+        # SSD 持久前缀缓存：关停前等待后台提交完成（默认 300 秒，可配置）。
         await super().shutdown(sockets)
         completion = globals().get("fastllm_completion")
         model = getattr(completion, "model", None)
