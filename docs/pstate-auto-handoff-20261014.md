@@ -6,7 +6,7 @@ FastLLM 在模型和 CUDA context 常驻显存时，空闲自动进入 P8；请�
 
 ## 当前实现
 
-- 分支：`master`；当前提交：`5f18773c`；功能合并提交：`d8c9a78f2`。
+- 分支：`master`；功能合并提交：`d8c9a78f2`；当前文档快照以 `git log -5` 的 HEAD 为准。
 - `tools/fastllm_pytools/pstate_controller.py` 通过 `ctypes` 加载 `libnvidia-api.so.1`。
 - 使用 NVAPI function IDs：枚举 GPU、读取 Bus ID、调用 `NvAPI_GPU_SetForcePstate`、卸载 NVAPI。
 - 使用 `nvidia-smi --query-gpu=index,pci.bus_id` 把 FastLLM 的 GPU 列表映射到 NVAPI handles。
