@@ -2277,6 +2277,29 @@ endif()
 add_library(fastllm_tools SHARED tools/src/pytools.cpp)
 target_link_libraries(fastllm_tools PRIVATE fastllm)
 
+# Python serving changes must reach the packaged tools directory even when the
+# native fastllm_tools shared library is already up to date.  Keep the
+# P-State controller and its server integration as explicit build outputs.
+set(FASTLLM_PSTATE_PYTOOLS_DIR "${CMAKE_BINARY_DIR}/tools/ftllm")
+set(FASTLLM_PSTATE_PYTOOLS_OUTPUTS
+    "${FASTLLM_PSTATE_PYTOOLS_DIR}/server.py"
+    "${FASTLLM_PSTATE_PYTOOLS_DIR}/pstate_controller.py")
+add_custom_command(
+    OUTPUT ${FASTLLM_PSTATE_PYTOOLS_OUTPUTS}
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${FASTLLM_PSTATE_PYTOOLS_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/server.py"
+            "${FASTLLM_PSTATE_PYTOOLS_DIR}/server.py"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/pstate_controller.py"
+            "${FASTLLM_PSTATE_PYTOOLS_DIR}/pstate_controller.py"
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/server.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/pstate_controller.py")
+add_custom_target(fastllm_pstate_pytools_copy
+    DEPENDS ${FASTLLM_PSTATE_PYTOOLS_OUTPUTS})
+add_dependencies(fastllm_tools fastllm_pstate_pytools_copy)
+
 set(BUILD_INFO_USE_CUDA "false")
 set(BUILD_INFO_USE_ROCM "false")
 set(BUILD_INFO_USE_NUMAS "false")
