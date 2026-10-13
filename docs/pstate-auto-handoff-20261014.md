@@ -6,7 +6,7 @@ FastLLM 在模型和 CUDA context 常驻显存时，空闲自动进入 P8；请�
 
 ## 当前实现
 
-- 分支：`master`；合并提交：`d8c9a78f2`。
+- 分支：`master`；合并提交：`d4a83047`（包含合并提交 `d8c9a78f2`）。
 - `tools/fastllm_pytools/pstate_controller.py` 通过 `ctypes` 加载 `libnvidia-api.so.1`。
 - 使用 NVAPI function IDs：枚举 GPU、读取 Bus ID、调用 `NvAPI_GPU_SetForcePstate`、卸载 NVAPI。
 - 使用 `nvidia-smi --query-gpu=index,pci.bus_id` 把 FastLLM 的 GPU 列表映射到 NVAPI handles。
@@ -21,12 +21,14 @@ FastLLM 运行时需要宿主 NVIDIA 驱动的 `libnvidia-api.so.1` 和可用的
 
 ## 构建与实测证据
 
-- 最新合并后构建目录：`/mnt/nvme/LLM/0925/build/fastllm-master-pstate-20261014`。
+- 最终构建目录：`/mnt/nvme/LLM/0925/build/fastllm-master-pstate-20261014`。
 - 配置：`-DUSE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75`。
-- 构建：`make -j36 fastllm_tools`，`Built target fastllm_tools`。
+- 构建：`cmake -DCMAKE_CUDA_ARCHITECTURES=75 /mnt/nvme/LLM/0925/fastllm`、`make -j36 fastllm_tools`；日志显示 `[100%] Built target fastllm_tools`，`error:` 数量为 0。
+- 最终构建日志：`/mnt/nvme/LLM/0925/logs/pstate-auto-20261014/merged-master-acceptance/final-build-retry-20261014.log`。
 - 直接 NVAPI T1 历史证据：`/mnt/nvme/LLM/0925/logs/pstate-auto-20261013/20261013T170531-direct-nvapi-t1-acceptance-2e4f37.log`。
-- 直接 FastLLM Qwen3.8-27B-FP8 E2E 历史证据：`/mnt/nvme/LLM/0925/logs/pstate-auto-20261013/20261013T171728-direct-fastllm-live-pstate-acceptance-2a6913.log`。
-- E2E 观察：模型显存约 13.7 GiB；ready=P0；idle=P8；请求 HTTP 200 后恢复 P0；请求结束后回 P8；结束无服务残留。
+- 直接 FastLLM Qwen3.8-27B-FP8 E2E 最终证据：`/mnt/nvme/LLM/0925/logs/pstate-auto-20261014/merged-master-final-acceptance/acceptance.log`。
+- 最终重构建后 E2E 观察：模型显存约 13.7 GiB；ready=P0；idle=P8；请求 HTTP 200 后恢复 P0；请求结束后回 P8；服务退出后显存归零；无 `nvidia-pstated` 残留。
+- 最终验收输入：`/mnt/nvme/LLM/0925/测试/prompt.txt`，15903922 bytes，GB18030 strict，SHA256 `3374356b160d51116578159403702246083b07d175541564dcab554ae763a890`。
 
 ## 部署命令
 
