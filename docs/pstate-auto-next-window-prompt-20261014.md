@@ -25,8 +25,8 @@
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3 \
 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
-PYTHONPATH=/mnt/nvme/LLM/0925/build/fastllm-pstate-7d64cb8-20261013/tools \
-LD_LIBRARY_PATH=/mnt/nvme/LLM/0925/build/fastllm-pstate-7d64cb8-20261013/tools/ftllm:$LD_LIBRARY_PATH \
+PYTHONPATH=/mnt/nvme/LLM/0925/build/fastllm-master-pstate-20261014/tools \
+LD_LIBRARY_PATH=/mnt/nvme/LLM/0925/build/fastllm-master-pstate-20261014/tools/ftllm:$LD_LIBRARY_PATH \
 FASTLLM_PSTATE_ENABLE=1 FASTLLM_PSTATE_REQUIRED=1 \
 FASTLLM_PSTATE_GPUS=0,1,2,3 \
 FASTLLM_PSTATE_NVAPI_LIB=/lib/x86_64-linux-gnu/libnvidia-api.so.1 \

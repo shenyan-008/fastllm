@@ -13,14 +13,14 @@ FastLLM 可以在模型和 CUDA context 常驻显存时自动管理 GPU 性能�
 
 ## 部署命令
 
-下面是本次真实验收使用的 FastLLM Qwen3.8-27B-FP8 命令。构建产物位于固定的 `build` 根目录，GPU0–3 做 TP4，GPU4 未使用：
+下面是本次合并后验收使用的 FastLLM Qwen3.8-27B-FP8 命令。构建产物位于固定的 `build` 根目录，GPU0–3 做 TP4，GPU4 未使用：
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3 \
 PYTHONUNBUFFERED=1 \
 PYTHONDONTWRITEBYTECODE=1 \
-PYTHONPATH=/mnt/nvme/LLM/0925/build/fastllm-pstate-7d64cb8-20261013/tools \
-LD_LIBRARY_PATH=/mnt/nvme/LLM/0925/build/fastllm-pstate-7d64cb8-20261013/tools/ftllm:$LD_LIBRARY_PATH \
+PYTHONPATH=/mnt/nvme/LLM/0925/build/fastllm-master-pstate-20261014/tools \
+LD_LIBRARY_PATH=/mnt/nvme/LLM/0925/build/fastllm-master-pstate-20261014/tools/ftllm:$LD_LIBRARY_PATH \
 FASTLLM_PSTATE_ENABLE=1 \
 FASTLLM_PSTATE_REQUIRED=1 \
 FASTLLM_PSTATE_GPUS=0,1,2,3 \
@@ -77,9 +77,9 @@ FastLLM API 中间件记录：
 
 本轮直接 NVAPI 实机验收使用 Qwen3.8-27B-FP8、GPU0–3：模型常驻显存约 13.7 GiB；ready 时 GPU 为 P0；空闲后四卡为 P8；请求返回 HTTP 200 并恢复 P0；请求结束后再次回到 P8。整个验收过程没有启动 `nvidia-pstated`。
 
-- 实机日志：`/mnt/nvme/LLM/0925/logs/pstate-auto-20261013/20261013T171728-direct-fastllm-live-pstate-acceptance-2a6913.log`
-- 服务日志：`/mnt/nvme/LLM/0925/logs/pstate-auto-20261013/fastllm-live-acceptance/server.log`
-- 新构建目录：`/mnt/nvme/LLM/0925/build/fastllm-pstate-7d64cb8-20261013`
+- 实机日志（本次合并后验收）：`/mnt/nvme/LLM/0925/logs/pstate-auto-20261014/merged-master-acceptance/acceptance.log`
+- 服务日志（本次合并后验收）：`/mnt/nvme/LLM/0925/logs/pstate-auto-20261014/merged-master-acceptance/server.log`
+- 新构建目录：`/mnt/nvme/LLM/0925/build/fastllm-master-pstate-20261014`
 - 构建命令：`cmake -DUSE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 ...`、`make -j36 fastllm_tools`
 
 本功能只依赖 NVIDIA 驱动的 NVAPI/NVML 能力。`/mnt/nvme/LLM/0925/nvidia-pstated` 是独立的 GPL 项目，仅用于对照和历史验证，不属于 FastLLM 运行时依赖，也不应把其 GPL 源码链接进 FastLLM 核心。
