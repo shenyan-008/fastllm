@@ -9,7 +9,7 @@ import threading
 import time
 import uvicorn
 from fastapi import Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from .openai_server.protocal.openai_protocol import *
@@ -30,6 +30,7 @@ global fastllm_model
 global dev_mode_enabled
 global api_thread_pool_workers
 global request_executor
+global pstate_controller
 
 # Adapted from: https://github.com/sgl-project/sglang/blob/v0.4.1/python/sglang/srt/utils.py#L630
 def set_ulimit(target_soft_limit: int = 65535):
@@ -83,6 +84,67 @@ fastllm_model:FastLLmModel
 dev_mode_enabled:bool = False
 api_thread_pool_workers:int = 32
 request_executor = None
+pstate_controller = None
+
+_PSTATE_INFERENCE_PATHS = frozenset({
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1/responses",
+    "/v1/response",
+    "/v1/messages",
+    "/v1/embed",
+    "/v1/rerank",
+})
+_request_activity = None
+
+
+def _get_request_activity():
+    global _request_activity
+    if _request_activity is None:
+        from .pstate_controller import RequestActivity
+        _request_activity = RequestActivity()
+    return _request_activity
+
+
+@app.middleware("http")
+async def pstate_activity_middleware(request: Request, call_next):
+    tracked = request.method == "POST" and request.url.path in _PSTATE_INFERENCE_PATHS
+    activity = _get_request_activity() if tracked else None
+    if activity is not None:
+        activity.begin()
+        controller = globals().get("pstate_controller")
+        if controller is not None:
+            controller.notify_request()
+    try:
+        response = await call_next(request)
+    except BaseException:
+        if activity is not None:
+            activity.end()
+        raise
+    if activity is None:
+        return response
+
+    # StreamingResponse returns before the body is drained. Keep the active
+    # count until the final chunk so a long stream cannot be classified idle.
+    body_iterator = getattr(response, "body_iterator", None)
+    if body_iterator is None:
+        activity.end()
+        return response
+
+    async def tracked_body():
+        try:
+            async for chunk in body_iterator:
+                yield chunk
+        finally:
+            activity.end()
+
+    response.body_iterator = tracked_body()
+    return response
+
+
+@app.get("/metrics")
+async def pstate_metrics():
+    return PlainTextResponse(_get_request_activity().render_prometheus())
 
 def _prewarm_request_executor(executor, workers: int) -> int:
     started = 0
@@ -308,6 +370,21 @@ def apply_default_generation_config_overrides(model, args):
     if overrides:
         logging.info("Override default generation config from cli: %s", overrides)
 
+
+def _start_pstate_controller(port: int):
+    """Start the opt-in driver controller after the model is ready."""
+
+    from .pstate_controller import PStateConfig, PStateController
+
+    config = PStateConfig.from_env(f"http://127.0.0.1:{port}/metrics")
+    if config is None:
+        return None
+    controller = PStateController(config)
+    if controller.start():
+        return controller
+    return None
+
+
 def _fastllm_server(args, startup_progress):
     if args.api_key:
         @app.middleware("http")
@@ -392,7 +469,16 @@ def _fastllm_server(args, startup_progress):
     config = uvicorn.Config(app, host = args.host, port = args.port,
                             timeout_graceful_shutdown=max(1, graceful_shutdown_timeout))
     startup_progress.progress("server_starting", 1, 1)
-    FastLLMUvicornServer(config, startup_progress = startup_progress).run()
+    global pstate_controller
+    pstate_controller = None
+    try:
+        pstate_controller = _start_pstate_controller(args.port)
+        FastLLMUvicornServer(config, startup_progress = startup_progress).run()
+    finally:
+        controller = pstate_controller
+        pstate_controller = None
+        if controller is not None:
+            controller.stop()
 
 def fastllm_server(args):
     startup_progress = StartupProgressReporter(
