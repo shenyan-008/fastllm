@@ -6,7 +6,7 @@
 2. `/mnt/nvme/LLM/0925/fastllm/docs/pstate.md`；
 3. `/mnt/nvme/LLM/0925/fastllm/docs/pstate-auto-handoff-20261014.md`；
 4. `/mnt/nvme/LLM/0925/logs/pstate-auto-20261014/` 下最终直接 NVAPI 构建与验收日志；
-5. 当前 `git status --short` 和 `git log --oneline --decorate -5`。当前最终文档提交为 `d4a83047`，功能合并提交为 `d8c9a78f2`。
+5. 当前 `git status --short` 和 `git log --oneline --decorate -5`。当前最终文档提交为 `5f18773c`，功能合并提交为 `d8c9a78f2`。
 
 目标已经确定：FastLLM 自己直接调用 `libnvidia-api.so.1` 的 NVAPI 设置 P-State；运行时不依赖 `nvidia-pstated`。不要把 GPL 项目源码链接或复制进 FastLLM 核心，也不要恢复外部 helper 作为必需依赖。
 
