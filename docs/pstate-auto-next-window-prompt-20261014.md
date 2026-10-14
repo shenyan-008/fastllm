@@ -18,7 +18,7 @@
 
 ## 不可改变的事实
 
-- 当前本地 `master`：`034be8faccc7dbd364a56e24f5436c93127c7370`。
+- 官方合并分析基线：`034be8faccc7dbd364a56e24f5436c93127c7370`；接手时必须执行 `git rev-parse HEAD` 获取当前 HEAD。
 - 直接 NVAPI P-State 功能合并提交：`d8c9a78f2c13495138142f15c9643dc27d376f7b`。
 - 官方本地分支：`codex/official-master-20261014`。
 - 官方分支 HEAD：`e3da9ac538128a7871c147295c2c0e434dd225fb`。
