@@ -85,3 +85,81 @@ FastLLM API 中间件记录：
 - 最终构建日志：`/mnt/nvme/LLM/0925/logs/pstate-auto-20261014/merged-master-acceptance/final-build-retry-20261014.log`。
 
 本功能只依赖 NVIDIA 驱动的 NVAPI/NVML 能力。`/mnt/nvme/LLM/0925/nvidia-pstated` 是独立的 GPL 项目，仅用于对照和历史验证，不属于 FastLLM 运行时依赖，也不应把其 GPL 源码链接进 FastLLM 核心。
+
+## 2026-10-14 当前五卡业务部署与交接状态
+
+当前业务服务使用 GPU0–3 做 TP，GPU4 做 DFlash 草稿卡；SSD 前缀缓存根目录固定在 `/mnt/nvme/LLM/0925/SSD`。下面是生产空闲时间参数（1800/60/5）的部署命令：
+
+```bash
+cd /mnt/nvme/LLM/0925/fastllm && env \
+  CUDA_VISIBLE_DEVICES=0,1,2,3,4 \
+  CUDA_DEVICE_ORDER=PCI_BUS_ID \
+  PYTHONUNBUFFERED=1 \
+  PYTHONPATH=/mnt/nvme/LLM/0925/build/fastllm-master-pstate-20261014/tools:/home/sy/miniconda3/envs/fastllm5/lib/python3.10/site-packages \
+  LD_LIBRARY_PATH=/mnt/nvme/LLM/0925/build/fastllm-master-pstate-20261014/tools/ftllm:$LD_LIBRARY_PATH \
+  FT_TOOLCALL_FORWARD_UNKNOWN_TOOLS=1 \
+  FT_TOOLCALL_COMPAT_MODE=1 \
+  FASTLLM_ACTIVATE_NUMA=ON \
+  FASTLLM_NUMA_THREADS=27 \
+  FASTLLM_DFLASH_DRAFT_DEVICE=4 \
+  FASTLLM_CUDA_DFLASH_TP_BACKBONE=force \
+  FASTLLM_MULTIMODAL_PREFIX_CACHE=1 \
+  FASTLLM_CUDA_SERVING_WARMUP=1 \
+  FASTLLM_PSTATE_ENABLE=1 \
+  FASTLLM_PSTATE_REQUIRED=1 \
+  FASTLLM_PSTATE_GPUS=0,1,2,3,4 \
+  FASTLLM_PSTATE_NVAPI_LIB=/lib/x86_64-linux-gnu/libnvidia-api.so.1 \
+  FASTLLM_PSTATE_IDLE_TIMEOUT_S=1800 \
+  FASTLLM_PSTATE_CONFIRM_S=60 \
+  FASTLLM_PSTATE_POLL_S=5 \
+  FASTLLM_PSTATE_UTIL_THRESHOLD=5 \
+  /home/sy/miniconda3/envs/fastllm5/bin/python -B -m ftllm.cli server \
+  /mnt/nvme/Qwen/Qwen3.8-27B-FP8 \
+  --tp 0,1,2,3 \
+  --gpu_mem_ratio 0.96 \
+  --kv_cache_dtype fp8_e4m3 \
+  --prefix_cache true \
+  --prefix_cache_dir /mnt/nvme/LLM/0925/SSD/qwen38-master-pstate-deploy-20261014 \
+  --prefix_cache_disk_gb 128 \
+  --prefix_cache_restore_policy always \
+  --prefix_cache_l2 on \
+  --prefix_cache_l2_gb 4 \
+  --prefix_cache_storage_version 4 \
+  --prefix_cache_checkpoint_interval 256 \
+  --prefix_cache_checkpoint_jobs 8 \
+  --chunked_prefill_size 2048 \
+  --speculative_algorithm dflash \
+  --speculative_draft_model_path /mnt/nvme/z-lab/Qwen3.8-27B-DFlash2 \
+  --speculative_num_draft_tokens 8 \
+  --image_embedding_cache 2g \
+  --max_batch 8 \
+  --model_name Qwen3.8-27B-FP8 \
+  --low_gpu_mem \
+  --host 0.0.0.0 \
+  --port 8080
+```
+
+当前后台五卡服务使用同一套业务参数，验收阶段只把 P-State 时间压缩为 `FASTLLM_PSTATE_IDLE_TIMEOUT_S=3`、`FASTLLM_PSTATE_CONFIRM_S=2`、`FASTLLM_PSTATE_POLL_S=1`。独立 `tmux` 会话和证据目录如下：
+
+- 服务/持续采样会话：`fastllm-pstate-dflash-r2`。
+- 独立 watchdog 会话：`fastllm-pstate-watchdog-r2`。
+- 服务日志：`/mnt/nvme/LLM/0925/logs/pstate-auto-20261014/dflash-five-gpu-acceptance-20261014-r2/server.log`。
+- 每秒 GPU、进程和 `/metrics` 记录：`/mnt/nvme/LLM/0925/logs/pstate-auto-20261014/dflash-five-gpu-acceptance-20261014-r2/monitor.jsonl`。
+- 独立 watchdog 记录：`/mnt/nvme/LLM/0925/logs/pstate-auto-20261014/dflash-five-gpu-acceptance-20261014-r2/watchdog.jsonl`。
+- watchdog 告警历史：`/mnt/nvme/LLM/0925/logs/pstate-auto-20261014/dflash-five-gpu-acceptance-20261014-r2/watchdog-alerts.jsonl`。
+- 验收摘要：`/mnt/nvme/LLM/0925/logs/pstate-auto-20261014/dflash-five-gpu-acceptance-20261014-r2/summary.json`。
+
+五卡 DFlash + SSD + L2 + P-State 短验收已经通过：DFlash GPU4 已识别，HTTP 200，空闲前后五卡均 P8，请求期间恢复 P0，请求结束后回 P8，服务持续运行。历史 watchdog 在 `03:48:14` 记录过一次单采样窗口告警；原始时间线显示下一秒已恢复 P0 并返回 HTTP 200。watchdog 现已改为连续三个采样点才告警，历史记录保留不覆盖。
+
+## 官方更新合并状态
+
+- 本地 `master`：`034be8fac`。
+- 功能合并提交：`d8c9a78f2`。
+- 官方最新分支已拉到本地：`codex/official-master-20261014`，提交 `e3da9ac538128a7871c147295c2c0e434dd225fb`。
+- 合并基线：`a2ff521f61820e1972a84e494cda58c0c2572c5f`。
+- 官方分支比旧官方基线新增 23 个提交；尚未合并回本地 `master`。
+- `git merge-tree` 只报告两个真实冲突文件：`src/model.cpp` 和 `src/models/qwen4_exp.cpp`。
+- 冲突集中在模型加载/计时/预取和 Qwen4 推理路径；P-State 文件 `pstate_controller.py`、`server.py`、测试文件没有冲突。
+- 合并必须在独立干净 worktree 完成，不能在当前有历史脏改动且有服务运行的目录直接 merge。
+
+相关冲突交接见 [`pstate-official-merge-handoff-20261014.md`](pstate-official-merge-handoff-20261014.md)。

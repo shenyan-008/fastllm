@@ -41,3 +41,27 @@ FastLLM 运行时需要宿主 NVIDIA 驱动的 `libnvidia-api.so.1` 和可用的
 - 构建只使用 `/mnt/nvme/LLM/0925/build`，日志只写 `/mnt/nvme/LLM/0925/logs`。
 - 任何新的实机测试先记录 GPU、进程、端口、模型、输入来源和 SHA256；短验收优先，禁止为定位重复长跑。
 - 合并前只提交本功能文件，保留工作区中其他历史改动。
+
+## 2026-10-14 官方更新与当前运行窗口
+
+官方远端 `origin/master` 已抓取到 `e3da9ac538128a7871c147295c2c0e434dd225fb`，本地分支为 `codex/official-master-20261014`。它尚未合并到本地 `master` `034be8fac`。
+
+共同基线是 `a2ff521f61820e1972a84e494cda58c0c2572c5f`。无写入冲突分析报告显示只有以下两个文件冲突：
+
+- `src/model.cpp`：本地有加载计时、流式加载、原始区间读取和预取改动；官方也修改了同一加载与模型执行路径。以官方代码为基础，逐块恢复本地仍需要的加载/计时/预取逻辑。
+- `src/models/qwen4_exp.cpp`：本地与官方都修改了 Qwen4 的预填充、CUDA Graph、GDN、MoE 和缓存路径。必须按函数和数据流逐块合并，不能整文件选择一侧。
+
+`tools/fastllm_pytools/pstate_controller.py`、`tools/fastllm_pytools/server.py`、`CMakeLists.txt` 和 `test/api/test_pstate_controller.py` 不在冲突文件中，但合并后仍需检查官方 CMake/运行时改动是否保持 Python 文件复制和直接 NVAPI 初始化。
+
+当前五卡业务服务由 `tmux` 会话 `fastllm-pstate-dflash-r2` 保持运行，端口 `8080`；独立 watchdog 由 `fastllm-pstate-watchdog-r2` 保持运行。合并前不要 checkout、merge、rebase、重启服务或改写 SSD 缓存目录。
+
+当前服务验收摘要：`summary.json` 为 `pass_monitoring`，`direct_nvapi_enabled=true`、`active_mode=true`、`idle_mode=true`、`http_200=true`、`dflash_seen=true`。后续随机请求产生的原始日志都在 `logs/pstate-auto-20261014/dflash-five-gpu-acceptance-20261014-r2/`。
+
+## 交接后的唯一工作顺序
+
+1. 先读取 `AGENTS.md`、本文件、`docs/pstate.md`、`docs/pstate-official-merge-handoff-20261014.md` 和 `docs/pstate-auto-next-window-prompt-20261014.md`。
+2. 核对服务和 watchdog 两个 `tmux` 会话、端口 8080、GPU0–4 显存、`monitor.jsonl` 和 `watchdog.jsonl` 的最新 mtime。
+3. 使用独立干净 worktree 从本地 `master` 开始，合并 `codex/official-master-20261014`；只处理 `src/model.cpp` 和 `src/models/qwen4_exp.cpp` 两个冲突。
+4. 先做源码静态检查和单元测试，再在 `/mnt/nvme/LLM/0925/build` 下新建 SM75 构建目录，使用 `cmake -DCMAKE_CUDA_ARCHITECTURES=75` 和 `make -j36 fastllm_tools`。
+5. 先 T0/T1 复现，再做一次最终五卡 DFlash + SSD + L2 + 直接 NVAPI 验收；不得为了定位重复长跑。
+6. 合并后通过构建、单测和实机验收，再将合并提交带回本地 `master`；当前运行服务在新构建验收通过前继续使用旧构建。
