@@ -153,7 +153,7 @@ cd /mnt/nvme/LLM/0925/fastllm && env \
 
 ## 官方更新合并状态
 
-- 本地 `master`：`034be8fac`。
+- 官方合并分析基线：`034be8fac`；当前 HEAD 以 `git log -5` 为准。
 - 功能合并提交：`d8c9a78f2`。
 - 官方最新分支已拉到本地：`codex/official-master-20261014`，提交 `e3da9ac538128a7871c147295c2c0e434dd225fb`。
 - 合并基线：`a2ff521f61820e1972a84e494cda58c0c2572c5f`。
