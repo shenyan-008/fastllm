@@ -8272,6 +8272,24 @@ namespace fastllm {
     }
 #else
     namespace {
+        // The CPU build still compiles the common prefix-cache accounting
+        // paths below.  Keep the CUDA-side helpers' small environment API
+        // available when their CUDA implementation is excluded.
+        static int Qwen35EnvInt(const char *name, int fallback) {
+            const char *value = std::getenv(name);
+            if (value == nullptr || value[0] == 0) return fallback;
+            char *end = nullptr;
+            long parsed = std::strtol(value, &end, 10);
+            return end == value ? fallback : (int)parsed;
+        }
+        static bool Qwen35BatchPrefillEnabled() {
+            const char *value = std::getenv("FASTLLM_QWEN35_BATCH_PREFILL");
+            return value != nullptr && value[0] != 0 && value[0] != '0';
+        }
+        static int Qwen35LinearPrefixSnapshotGateTokens() {
+            return fastllm::GetPageLen();
+        }
+
         struct Qwen35LinearPrefixSnapshotCache {
             bool valid = false;
         };

@@ -3889,6 +3889,7 @@ public:
     void Removed(ResponseContext*) {}
     void CancelRead(ResponseContext*) {}
     void Stop() {}
+    void CloseAdmission() {}
     void ObservePrefill(int,double) {}
     bool Wait(int) { return true; }
     std::string Stats() const { return "{}"; }
