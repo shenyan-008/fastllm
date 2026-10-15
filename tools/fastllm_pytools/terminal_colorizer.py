@@ -114,13 +114,20 @@ def _main(argv: list[str] | None = None) -> int:
         # A detached service still gets a complete plain log.  Do not inject
         # ANSI into stdout, because callers may be collecting it as a file.
         terminal = None
+    interrupted = False
     try:
         with open(args.log, "a", encoding="utf-8", buffering=1) as log:
-            process_lines(sys.stdin, log, terminal)
+            try:
+                process_lines(sys.stdin, log, terminal)
+            except KeyboardInterrupt:
+                # SIGINT is expected when the foreground server is stopped.
+                # Return its conventional status without printing a traceback
+                # into the user's terminal or plain-text server.log.
+                interrupted = True
     finally:
         if terminal is not None:
             terminal.close()
-    return 0
+    return 130 if interrupted else 0
 
 
 if __name__ == "__main__":
