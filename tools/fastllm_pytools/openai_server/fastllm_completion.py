@@ -31,7 +31,7 @@ from .protocal.anthropic_protocol import *
 from .structured_output import (prepare_structured_output,
                                 responses_response_format,
                                 validate_structured_output)
-from ..request_progress import RequestProgressReporter
+from ..request_progress import RequestProgressReporter, observability_mode
 
 try:
     from ..generation_errors import PromptTooLongError
@@ -3079,6 +3079,9 @@ class FastLLmCompletion:
       finally:
           self._cleanup_temp_paths(media.temp_paths)
       self.conversation_handles[request_id] = handle
+      register = getattr(self.model, "register_request_observation", None)
+      if callable(register):
+          register(handle, request_id)
       response_statistics: Dict[str, int] = {}
       result_generator = self._stream_response_handle_with_statistics(
           handle, response_statistics)
@@ -3188,9 +3191,6 @@ class FastLLmCompletion:
       request_id = f"fastllm-{self.model_name}-{random_uuid()}"
       request_path = getattr(getattr(raw_request, "url", None), "path",
                              "/v1/chat/completions")
-      logging.info(
-          "[fastllm-event] category=startup request=%s event=request_received path=%s",
-          request_id, request_path)
       
       default_gen = self.model.default_generation_config
       top_p = request.top_p if request.top_p is not None else default_gen['top_p']
@@ -3253,22 +3253,6 @@ class FastLLmCompletion:
           return self.create_error_response(str(error))
       effective_request = self._with_effective_tool_choice(
           request, tool_choice)
-
-      if tools:
-          try:
-              parser_name = self._resolve_tool_parser_class().__name__
-          except Exception:
-              parser_name = getattr(self.model, "tool_call_parser", "auto")
-          logging.info(
-              "[fastllm-event] category=tool request=%s event=tool_parser_selected parser=%s",
-              request_id, parser_name)
-      logging.info(
-          "[fastllm-event] category=cache request=%s event=prefix_cache_lookup phase=begin",
-          request_id)
-      if model_images or model_videos:
-          logging.info(
-              "[fastllm-event] category=vision request=%s event=vision_cache_lookup phase=begin",
-              request_id)
 
       launch_kwargs = {
           "max_length": max_length,
@@ -3335,6 +3319,9 @@ class FastLLmCompletion:
           self._cleanup_temp_paths(media.temp_paths)
       # Store the mapping between conversation ID and handle
       self.conversation_handles[request_id] = handle
+      register = getattr(self.model, "register_request_observation", None)
+      if callable(register):
+          register(handle, request_id)
       # logging.info(f"Created conversation: {request_id}, handle: {handle}")
       response_statistics: Dict[str, int] = {}
       result_generator = self._stream_response_handle_with_statistics(
@@ -3374,7 +3361,21 @@ class FastLLmCompletion:
     if handle is None or self.conversation_handles.get(request_id) != handle:
       return False
     self.conversation_handles.pop(request_id, None)
+    unregister = getattr(self.model, "unregister_request_observation", None)
+    if callable(unregister):
+      unregister(handle)
     return True
+
+  def _new_request_reporter(self, request_id: str, handle: Optional[int]):
+    provider = getattr(self.model, "next_observation_sequence", None)
+    return RequestProgressReporter(
+        request_id,
+        native_handle=handle,
+        mode=observability_mode(),
+        sequence_provider=provider if callable(provider) else None,
+        # Native cache_result is the authoritative user event. Python keeps
+        # the statistics for completion/usage but must not duplicate it.
+        emit_cache_events=False)
 
   def _abort_conversation_handle(
       self, request_id: str, handle: Optional[int]
@@ -3408,7 +3409,8 @@ class FastLLmCompletion:
       created_time = int(time.time())
       result = "" if emit_reasoning_content else ("<think>\n" if think else "")
       completion_tokens = 0
-      reporter = RequestProgressReporter(request_id)
+      reporter = self._new_request_reporter(request_id, handle)
+      reporter.received(path="/v1/chat/completions")
       async for res in result_generator:
         res = self._normalize_model_delta(res)
         result += res
@@ -3559,7 +3561,8 @@ class FastLLmCompletion:
       stop_strings = self._normalize_stop_strings(request.stop)
       stop_filter_state = {"buffer": ""}
       stopped_by_stop_string = False
-      reporter = RequestProgressReporter(request_id)
+      reporter = self._new_request_reporter(request_id, handle)
+      reporter.received(path="/v1/chat/completions")
 
       # TODO: 支持request.n 和 request.echo配置
       first_iteration = True

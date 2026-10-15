@@ -418,7 +418,6 @@ def _fastllm_server(args, startup_progress):
     
     apply_page_size_default(args)
     init_logging()
-    logging.info("[fastllm-event] category=startup request=server event=server_starting")
     logging.info(args)
     # Materialize API serving high-water scratch before automatic KV sizing.
     # Real CUDA allocations are frozen only when FASTLLM_CUDA_MEM_CHECK is

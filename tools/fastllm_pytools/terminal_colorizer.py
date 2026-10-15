@@ -15,22 +15,34 @@ from typing import Iterable, TextIO
 
 
 ANSI_RESET = "\033[0m"
+def _ansi256(code: int) -> str:
+    return f"\033[38;5;{code}m"
+
+
 COLORS = {
-    "cache": "\033[36m",       # cyan: Prefix/L1/L2/L3/SSD
-    "vision": "\033[36m",
-    "prefill": "\033[36m",
-    "decode": "\033[32m",      # green
-    "output": "\033[32m",
-    "tool": "\033[35m",        # purple
-    "pstate": "\033[33m",      # yellow
-    "warning": "\033[33m",
-    "error": "\033[31m",
-    "startup": "\033[37m",    # white/gray
-    "progress": "\033[36m",
+    "cache": _ansi256(51),       # L1; L2/L3/MISS are selected below
+    "vision": _ansi256(45),
+    "prefill": _ansi256(117),
+    "decode": "\033[32m" + _ansi256(46),
+    "output": _ansi256(40),
+    "tool": _ansi256(201),
+    "pstate": _ansi256(129),
+    "warning": _ansi256(220),
+    "error": "\033[31m" + _ansi256(196),
+    "startup": _ansi256(250),
+    "progress": _ansi256(82),
+}
+
+CACHE_COLORS = {
+    "L1": _ansi256(51),
+    "L2": _ansi256(45),
+    "L3": _ansi256(39),
+    "MISS": _ansi256(33),
 }
 
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _EVENT_RE = re.compile(r"\[fastllm-event\]\s+category=(?P<category>[^\s]+)")
+_SOURCE_TIER_RE = re.compile(r"\bsource_tier=(?P<tier>L1|L2|L3|MISS)\b")
 
 
 def strip_ansi(text: str) -> str:
@@ -77,7 +89,11 @@ def colorize_line(line: str) -> str:
 
     plain = strip_ansi(line)
     category = category_for_line(plain)
-    color = COLORS.get(category or "")
+    color = None
+    if category == "cache":
+        source = _SOURCE_TIER_RE.search(plain)
+        color = CACHE_COLORS.get(source.group("tier")) if source else None
+    color = color or COLORS.get(category or "")
     if not color:
         return plain
     body = plain[:-1] if plain.endswith("\n") else plain

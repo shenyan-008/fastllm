@@ -445,6 +445,33 @@ fastllm_lib.get_response_statistics_llm_model.argtypes = [
 ]
 fastllm_lib.get_response_statistics_llm_model.restype = ctypes.c_bool
 
+_get_response_observation = getattr(
+    fastllm_lib, "get_response_observation_llm_model", None)
+if _get_response_observation is not None:
+    _get_response_observation.argtypes = [
+        ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulonglong),
+        ctypes.c_char_p, ctypes.c_int]
+    _get_response_observation.restype = ctypes.c_bool
+
+_register_request_observation = getattr(
+    fastllm_lib, "register_request_observation_llm_model", None)
+if _register_request_observation is not None:
+    _register_request_observation.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p]
+    _register_request_observation.restype = None
+
+_unregister_request_observation = getattr(
+    fastllm_lib, "unregister_request_observation_llm_model", None)
+if _unregister_request_observation is not None:
+    _unregister_request_observation.argtypes = [ctypes.c_int, ctypes.c_int]
+    _unregister_request_observation.restype = None
+
+_next_observation_seq = getattr(fastllm_lib, "next_fastllm_observation_seq", None)
+if _next_observation_seq is not None:
+    _next_observation_seq.argtypes = []
+    _next_observation_seq.restype = ctypes.c_ulonglong
+
 fastllm_lib.abort_response_llm_model.argtypes = [ctypes.c_int, ctypes.c_int]
 
 fastllm_lib.make_history_llm_model.argtype = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p]
@@ -2935,11 +2962,76 @@ class model:
             ctypes.byref(output_tokens))
         if not found:
             return None
-        return {
+        result = {
             "cached_input_tokens": cached_input_tokens.value,
             "missed_input_tokens": missed_input_tokens.value,
             "output_tokens": output_tokens.value,
         }
+        observation = self.get_response_observation(handle)
+        if observation is not None:
+            result.update(observation)
+        return result
+
+    def get_response_observation(self, handle):
+        if _get_response_observation is None:
+            return None
+        cached = ctypes.c_int(0)
+        missed = ctypes.c_int(0)
+        output = ctypes.c_int(0)
+        native_handle = ctypes.c_ulonglong(0)
+        segment_buffer = ctypes.create_string_buffer(16384)
+        found = _get_response_observation(
+            self.model, handle, ctypes.byref(cached), ctypes.byref(missed),
+            ctypes.byref(output), ctypes.byref(native_handle),
+            segment_buffer, ctypes.sizeof(segment_buffer))
+        if not found:
+            return None
+        segments = []
+        encoded = segment_buffer.value.decode("utf-8", errors="replace")
+        for row in filter(None, encoded.split(";")):
+            values = {}
+            for item in row.split(","):
+                key, separator, value = item.partition("=")
+                if not separator:
+                    continue
+                if key in {"source_tokens", "effective_reused_tokens"}:
+                    try:
+                        values[key] = int(value)
+                    except ValueError:
+                        continue
+                elif key in {"lookup_ms", "restore_ms", "read_mib_s", "restore_tokens_s"}:
+                    try:
+                        values[key] = float(value)
+                    except ValueError:
+                        continue
+                else:
+                    values[key] = value
+            if values:
+                segments.append(values)
+        return {
+            "native_handle": int(native_handle.value),
+            "effective_reused_tokens": sum(
+                max(0, int(row.get("effective_reused_tokens", 0))) for row in segments),
+            "cache_segments": segments,
+            "cached_input_tokens": cached.value,
+            "missed_input_tokens": missed.value,
+            "output_tokens": output.value,
+        }
+
+    def register_request_observation(self, handle, public_request_id):
+        if _register_request_observation is not None:
+            _register_request_observation(
+                self.model, handle, str(public_request_id).encode("utf-8"))
+
+    def unregister_request_observation(self, handle):
+        if _unregister_request_observation is not None:
+            _unregister_request_observation(self.model, handle)
+
+    @staticmethod
+    def next_observation_sequence():
+        if _next_observation_seq is None:
+            return None
+        return int(_next_observation_seq())
     
     def _raise_prompt_too_long(self, handle):
         if self.save_history:
