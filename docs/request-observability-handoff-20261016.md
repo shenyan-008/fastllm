@@ -1,0 +1,64 @@
+# 请求观测可靠性重构交接（2026-10-16）
+
+## 当前身份
+
+- 源码：`/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015`
+- 分支：`fix/pstate-accesslog-silent-20261015`
+- 基点：`eff034157332565b4a9e845159bd784b908a7b9f`
+- HEAD：`4308753214eb8f756c85140c2d905764692c74dd`
+- 工作区：最后核对为干净；未推送，未修改 `fastllm/master`。
+
+## 已提交内容
+
+1. `26b559b5d2cbd102036e6d85ac407294f3bdf32`：原生 request/cache/progress 事件原型。
+2. `74738a0c8911d7605bda5ad839e0561f0768af54`：Python 请求级 progress/lifecycle 原型。
+3. `bde0fb41fe63a3903b5d76771dbab2ad8f7b679e`：终端着色和 P-State 轮询 access-log 静默。
+4. `790a4ccb393a145092e69250bd9b87f1ce17dde7`：Python 模块增量打包和 Ctrl-C 收尾。
+5. `4308753214eb8f756c85140c2d905764692c74dd`：用户观测与三层缓存日志合同及文档交接。
+
+## 构建和证据
+
+- 新 build：`/mnt/nvme/LLM/0925/build/fastllm-master-pstate-color-progress-20261015`。
+- CMake：`CMAKE_CUDA_ARCHITECTURES=75`。
+- 构建：`make -j36 fastllm_tools`，目标通过，错误计数为 0。
+- 动态库：`tools/ftllm/libfastllm_tools.so`，SHA256
+  `a4fbc9a31f0168c6c86531be6b09f092b1601603f5023858fa5e30ea779f842b`。
+- 单测、CPU HTTP P-State 回归和短实机 smoke 已通过。
+- 短实机证据目录：`/mnt/nvme/LLM/0925/logs/t1-color-progress-20261016`。
+- 最小实机请求：输入来自 `/mnt/nvme/LLM/0925/测试/prompt.txt`，GB18030，字节范围 `0:32768`，切片 SHA256
+  `16d81f271aee4b831774bd315fb59a04017625d576630aa535ffba06a1fd4dc9`。
+- `server.log` 的 ANSI 数量为 0，终端转录观察到 ANSI；旧部署逐项哈希保持不变。
+- 最后一次收尾检查：8080 已释放，GPU 显存为 0；没有留下新服务。
+
+## 当前真实状态
+
+这不是“用户观测已完成”的状态，而是“原型已构建、可靠性重构待执行”：
+
+- Python 当前把通用 `cached_input_tokens` 误放在 `l1_reused_tokens` 名下，不能证明 L1。
+- 原生 handle 与公开 request id 尚未稳定关联。
+- C++、Python、旧 `[Decode]`、DFlash 输出没有统一序号和单写入通道，显示顺序不具备语义保证。
+- L1/L2/L3 需要按来源段记录 `source_tier`、`promoted_to`、`effective_reused_tokens`，不能重复计数。
+- SSD lookup/read/restore/promote 真实耗时和速度还没有形成可靠的用户字段。
+- 用户/ debug 模式门尚未实现；当前颜色和 progress 仍属于原型展示。
+
+唯一合同见 [`request-observability-contract-20261016.md`](request-observability-contract-20261016.md)。
+三层存储合同见 [`prefix-cache-three-tier-contract.md`](prefix-cache-three-tier-contract.md)。
+
+## 下一步唯一顺序
+
+1. 增加 `FASTLLM_OBSERVABILITY_MODE=off|user|debug`，默认 `off`。
+2. 建立公开 request id、原生 handle 映射、全局 `seq` 和单写入事件记录器。
+3. 按缓存段实现 L1/L2/L3/MISS 的来源、提升目标和有效复用 token。
+4. 采集 SSD lookup/read/restore/promote 的真实计时、MiB/s 和 tokens/s；未知字段省略。
+5. 统一一条用户 progress，隐藏旧 Decode、DFlash 和 scheduler 细节到 debug/metrics。
+6. 更新 256 色层级；颜色只做展示，不能承担语义。
+7. T0 覆盖各缓存层和混合分段；T1 压缩配置覆盖慢 SSD/恢复失败；最后做一次最小实机验收。
+
+## 强制边界
+
+- 不要修改 `fastllm/master`。
+- 不要 `reset`、`clean` 或覆盖 `/mnt/nvme/LLM/0925/build/fastllm-master-pstate-20261014`。
+- 构建只写 `/mnt/nvme/LLM/0925/build`，日志只写 `/mnt/nvme/LLM/0925/logs`。
+- 实机输入只来自 `/mnt/nvme/LLM/0925/测试`，SSD 只使用 `/mnt/nvme/LLM/0925/SSD`。
+- 任何行动先写 `logs/actions.jsonl`；实机前必须先写 T0/T1 判定。
+- 禁止为定位直接跑 147456/256000 长跑。

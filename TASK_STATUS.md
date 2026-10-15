@@ -1,13 +1,29 @@
-# 任务状态：统一合并、构建与必要验收完成（2026-10-07）
+# 任务状态：请求观测可靠性重构待执行（2026-10-16）
 
-- [x] 所有本地分支提交合入 `fastllm/master`，未解决 Git 冲突为0。
-- [x] SSD、Flash-Next、TP/PP/MTP、官方 GGUF、纯 TP、排空关闭等成果保留。
-- [x] SM75、`-j36`、`UNIT_TEST=OFF` 构建通过；最终库 SHA `7cc73ab5dc246f7bc0b6a32afa14522219cb3fd93a5aa48f7cb0bb074d081bf5`。
-- [x] SSD 8192 压缩无损/后台落盘/spill/restore/prefetch/重启/多模态/并发验收通过。
-- [x] SSD 16K 最终验收通过：历史3.940秒窗口当前 CUDA gap 0.374055秒（含传输 0.137072秒）。
-- [x] 当前最终库 TP4×PP2 默认与双 stage graph 共8个完整512输出通过。
-- [x] 根交接文档和最终验收证据已更新。
+## 已完成
 
-已知边界：UNIT_TEST 批次中4项既有/专项测试失败；显式 `FASTLLM_QWEN35_BATCH_PREFILL=1` 实验路径的多模态崩溃已修复但重启首请求复用仍未通过，因此默认关闭；256K由用户验收。本轮不删除分支、worktree、证据或保护资产。
+- [x] 保留 P-State 两文件静默修复；成功本机 `/metrics` 轮询不污染 access-log。
+- [x] 原生 request/cache/progress 事件原型、Python 请求 progress、终端着色器已提交。
+- [x] CMake 增量构建显式打包 `request_progress.py` 和 `terminal_colorizer.py`。
+- [x] 新增用户观测与三层缓存日志合同：`docs/request-observability-contract-20261016.md`。
+- [x] SM75、`make -j36 fastllm_tools` 通过，构建错误为 0。
+- [x] 单测、CPU HTTP 回归、短实机 smoke 通过；旧部署哈希未变。
+- [x] 用户模式/ debug 模式/ 默认 off 的文档边界已写入合同和交接文档。
 
-用户目标：「SSD不应该影响缓存,不应该让用户干等」。当前工作已完成并等待下一步指令。
+## 未完成，禁止提前宣称完成
+
+- [ ] 实现 `FASTLLM_OBSERVABILITY_MODE=off|user|debug`，默认不改变 FastLLM 终端。
+- [ ] 建立公开 request id 与原生 handle 的稳定映射。
+- [ ] 建立统一事件序号和单写入通道，消除 C++/Python/旧 Decode/DFlash 混流。
+- [ ] 把缓存恢复改为按段记录 `source_tier/promoted_to/effective_reused_tokens`，禁止 L1/L2/L3 重复计数。
+- [ ] 真实测量 SSD lookup/read/restore/promote 的耗时、MiB/s 和 tokens/s；未知字段不打印 0。
+- [ ] 将 Python 的通用 `cached_input_tokens` 从 `l1_reused_tokens` 中纠正出来。
+- [ ] 只在可靠性门通过后启用用户级 L1/L2/L3/SSD 命中展示和 256 色细分。
+- [ ] T0 覆盖 L1-only/L2-only/L3-only/L1+L2 分段/MISS/慢 SSD/恢复失败；再做压缩 T1 和一次最小实机验收。
+
+## 保护边界
+
+不得修改 `fastllm/master`，不得 reset/clean，不能覆盖
+`/mnt/nvme/LLM/0925/build/fastllm-master-pstate-20261014`，构建只进
+`/mnt/nvme/LLM/0925/build`，日志只进 `/mnt/nvme/LLM/0925/logs`，实机输入只来自
+`/mnt/nvme/LLM/0925/测试`，SSD 只使用 `/mnt/nvme/LLM/0925/SSD`。

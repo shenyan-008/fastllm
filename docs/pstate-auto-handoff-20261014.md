@@ -1,3 +1,5 @@
+> **历史快照提示（2026-10-16）**：本文记录 2026-10-14 的 P-State 交接，部署路径和 master 状态均为历史证据。当前分支、观测模式、请求日志合同和下一步以 [request-observability-handoff-20261016.md](request-observability-handoff-20261016.md) 与 [request-observability-next-window-prompt-20261016.md](request-observability-next-window-prompt-20261016.md) 为准。
+
 # FastLLM P-State 直接 NVAPI 交接
 
 ## 当前目标

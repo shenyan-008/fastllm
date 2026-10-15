@@ -1,3 +1,36 @@
+# 当前接手入口（2026-10-16）
+
+本页顶部和以下两份文件是当前唯一有效的接手入口：
+
+- 当前交接：[`docs/request-observability-handoff-20261016.md`](docs/request-observability-handoff-20261016.md)
+- 新窗口提示词：[`docs/request-observability-next-window-prompt-20261016.md`](docs/request-observability-next-window-prompt-20261016.md)
+- 观测合同：[`docs/request-observability-contract-20261016.md`](docs/request-observability-contract-20261016.md)
+
+当前源码：`/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015`
+当前分支：`fix/pstate-accesslog-silent-20261015`
+当前 HEAD：`4308753214eb8f756c85140c2d905764692c74dd`
+基点：`eff034157332565b4a9e845159bd784b908a7b9f`
+
+当前状态是“功能原型已提交、观测可靠性重构待执行”。P-State 静默、事件原型、请求 progress、
+终端着色、SM75 构建、CPU HTTP 回归和短实机 smoke 已有证据；L1/L2/L3/SSD 的来源分段、
+SSD 速度、公开 request id、统一序号和 user/debug 模式尚未完成，不能把现有 progress 字段当作产品事实。
+
+下一步必须按顺序执行：
+
+1. 实现 `FASTLLM_OBSERVABILITY_MODE=off|user|debug`，默认 `off`，不改变普通 FastLLM 终端。
+2. 建立公开 request id、原生 handle 映射、统一事件序号和单写入通道。
+3. 按缓存来源段记录 L1/L2/L3/MISS、提升目标、有效复用 token，禁止重复计数。
+4. 在 SSD lookup/read/restore/promote 边界采集真实耗时和速度，未知值省略而不是打印 0。
+5. 合并成一条用户 progress；旧 `[Decode]`、DFlash 接受率和 scheduler 统计只进 debug。
+6. 通过 T0、压缩 T1 和一次最小实机验收后，才更新 256 色用户展示。
+
+保护：不得修改 `fastllm/master`，不得 reset/clean，不得覆盖旧 build 或旧 SSD 缓存；所有行动先写
+`/mnt/nvme/LLM/0925/logs/actions.jsonl`。
+
+下方旧内容只保留作历史背景，不能覆盖本页当前状态。
+
+---
+
 # 当前接手入口（2026-10-11 r3）
 
 当前唯一有效的三层缓存接手文档是

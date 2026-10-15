@@ -4,6 +4,11 @@
 `SSD_CACHE_REWRITE_PLAN.md` 的最长前缀、分层恢复和持久性约束，以及交接记录中
 “一本账＋三层数据”的要求。
 
+用户可见的命中来源、提升目标、有效复用 token、SSD 读取/恢复速度和 user/debug 输出边界
+由 [`request-observability-contract-20261016.md`](request-observability-contract-20261016.md)
+补充定义；三层存储语义和用户观测语义必须同时满足，不能用一个模糊 `tier` 字符串代替
+来源段账本。
+
 ## 产品合同
 
 前缀缓存有三个物理层：

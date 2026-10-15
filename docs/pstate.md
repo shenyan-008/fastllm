@@ -4,6 +4,23 @@ FastLLM 可以在模型和 CUDA context 常驻显存时自动管理 GPU 性能�
 
 当前实现直接通过 `ctypes` 加载宿主 NVIDIA 驱动的 `libnvidia-api.so.1`，调用 NVAPI 的 `NvAPI_GPU_SetForcePstate`。运行时**不依赖 `nvidia-pstated`**，也不会启动外部 P-State 守护进程。
 
+## 2026-10-16 当前观测模式边界
+
+当前工作区是 `fix/pstate-accesslog-silent-20261015`，请求观测合同见
+[`request-observability-contract-20261016.md`](request-observability-contract-20261016.md)。
+
+P-State 自轮询的成功本机 `/metrics` access-log 静默是内部行为，默认保持启用；它不等于把
+所有 P-State、scheduler 或 DFlash 诊断刷到用户终端。用户观测必须显式设置：
+
+```bash
+export FASTLLM_OBSERVABILITY_MODE=user
+```
+
+可选值为 `off`（默认，保持既有终端行为）、`user`（统一请求/缓存/速度事件）和 `debug`
+（详细诊断写 debug 日志）。颜色只属于 `user` 模式的展示层，`server.log` 始终是纯文本。
+L1/L2/L3 命中来源、提升目标、有效复用 token 和 SSD 读取/恢复速度在可靠性合同通过前不能
+作为产品事实显示。
+
 启用前准备：
 
 - 宿主 NVIDIA 驱动提供 `libnvidia-api.so.1`；
@@ -11,7 +28,7 @@ FastLLM 可以在模型和 CUDA context 常驻显存时自动管理 GPU 性能�
 - 同一张 GPU 只运行一个 P-State 控制实例；
 - 进程需要驱动允许的 NVAPI 控制权限。
 
-## 部署命令
+## 历史部署命令（2026-10-14，保留作证据）
 
 下面是本次合并后验收使用的 FastLLM Qwen3.8-27B-FP8 命令。构建产物位于固定的 `build` 根目录，GPU0–3 做 TP4，GPU4 未使用：
 
@@ -86,7 +103,7 @@ FastLLM API 中间件记录：
 
 本功能只依赖 NVIDIA 驱动的 NVAPI/NVML 能力。`/mnt/nvme/LLM/0925/nvidia-pstated` 是独立的 GPL 项目，仅用于对照和历史验证，不属于 FastLLM 运行时依赖，也不应把其 GPL 源码链接进 FastLLM 核心。
 
-## 2026-10-14 当前五卡业务部署与交接状态
+## 历史五卡业务部署与交接状态（2026-10-14）
 
 当前业务服务使用 GPU0–3 做 TP，GPU4 做 DFlash 草稿卡；SSD 前缀缓存根目录固定在 `/mnt/nvme/LLM/0925/SSD`。下面是生产空闲时间参数（1800/60/5）的部署命令：
 

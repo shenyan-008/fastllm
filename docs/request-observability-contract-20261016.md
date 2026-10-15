@@ -19,6 +19,23 @@
 
 内部 scheduler、DFlash 草稿接受率、页池占用、`alive/pending`、旧版 `[Decode]` 行和逐检查点 SSD tracing 属于 debug 或 metrics，不进入默认用户终端。
 
+## 模式边界
+
+请求观测必须是显式选择的模式，不能改变普通 FastLLM 的默认终端输出：
+
+```text
+FASTLLM_OBSERVABILITY_MODE=off    # 默认，保持既有 FastLLM 输出
+FASTLLM_OBSERVABILITY_MODE=user   # 部署时启用，输出统一用户事件并允许终端着色
+FASTLLM_OBSERVABILITY_MODE=debug  # 输出详细诊断到 debug 文件，不刷用户终端
+```
+
+`off` 不产生新的用户 progress/cache 事件，也不启动颜色管线。`user` 只输出本合同中
+列出的请求、缓存、耗时、速度、完成和错误信息。`debug` 才能输出 DFlash 接受率、scheduler
+状态、页池、迁移、ticket 和逐阶段 SSD tracing。`server.log` 在所有模式下都必须是纯文本。
+
+P-State 自轮询的成功本机 `/metrics` access-log 静默属于内部行为，与观测模式独立；P-State
+状态变化只有在 `user` 或 `debug` 模式下才作为事件展示。
+
 ## 三层缓存的真实含义
 
 | 名称 | 位置 | 对请求的含义 |
@@ -161,11 +178,12 @@ event
 
 ## 实现顺序
 
-1. 先建立原生 handle 到公开 request id 的映射和统一事件序号。
-2. 将缓存恢复结果改成按段记录 `source_tier/promoted_to/effective_reused_tokens`。
-3. 在 SSD lookup、read、restore、GPU promote 的真实边界采集耗时和吞吐。
-4. 将 Python 的 `cached_input_tokens` 改名为不带层级含义的字段，禁止伪称 L1。
-5. 合并 C++、Python 和旧 scheduler 的用户进度，只保留一条统一 progress 事件。
-6. 把旧 Decode、DFlash 和内部统计移到 debug/metrics。
-7. 按上面的 ANSI 256 色层级更新终端展示，并保持日志纯文本。
-8. 先做 CPU/T0 分层合同测试，再做压缩 T1，最后做一次最小实机验收；未通过可靠性门前，不宣称 L1/L2/L3 命中数据已对用户可用。
+1. 先增加 `off/user/debug` 模式门，默认不改变 FastLLM 终端行为。
+2. 建立原生 handle 到公开 request id 的映射和统一事件序号。
+3. 将缓存恢复结果改成按段记录 `source_tier/promoted_to/effective_reused_tokens`。
+4. 在 SSD lookup、read、restore、GPU promote 的真实边界采集耗时和吞吐。
+5. 将 Python 的 `cached_input_tokens` 改名为不带层级含义的字段，禁止伪称 L1。
+6. 合并 C++、Python 和旧 scheduler 的用户进度，只保留一条统一 progress 事件。
+7. 把旧 Decode、DFlash 和内部统计移到 debug/metrics。
+8. 按上面的 ANSI 256 色层级更新终端展示，并保持日志纯文本。
+9. 先做 CPU/T0 分层合同测试，再做压缩 T1，最后做一次最小实机验收；未通过可靠性门前，不宣称 L1/L2/L3 命中数据已对用户可用。
