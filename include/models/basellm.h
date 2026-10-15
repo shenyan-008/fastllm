@@ -72,8 +72,29 @@ namespace fastllm {
         Tier tier = None;
         uint64_t requestId = 0, loadedBytes = 0;
         int candidateTokens = 0, cachedTokens = 0;
-        double readMs = 0, restoreMs = 0, totalMs = 0;
+        double lookupMs = 0, readMs = 0, restoreMs = 0, totalMs = 0;
         std::string reason;
+    };
+
+    // Request-visible cache accounting. A segment is one source interval;
+    // promotion never creates a second effective hit for the same tokens.
+    struct PrefixCacheObservationSegment {
+        std::string sourceTier = "unknown";
+        std::string promotedTo = "NONE";
+        int sourceTokens = 0;
+        int effectiveReusedTokens = 0;
+        double lookupMs = -1.0;
+        double restoreMs = -1.0;
+        double readMiBS = -1.0;
+        double restoreTokensS = -1.0;
+    };
+
+    struct ResponseObservation {
+        uint64_t nativeHandle = 0;
+        int cachedInputTokens = 0;
+        int missedInputTokens = 0;
+        int outputTokens = 0;
+        std::vector<PrefixCacheObservationSegment> cacheSegments;
     };
 
     struct ResponseContext {
@@ -131,6 +152,7 @@ namespace fastllm {
         double progressSsdReadMiBS = 0.0;
         double progressSsdRestoreTokensS = 0.0;
         double progressVisionSsdMiBS = 0.0;
+        std::vector<PrefixCacheObservationSegment> cacheSegments;
 
         ~ResponseContext();
 
@@ -471,6 +493,7 @@ namespace fastllm {
 
         virtual bool GetResponseStatistics(int handleId, int &cachedInputTokens,
                                            int &missedInputTokens, int &outputTokens);
+        virtual bool GetResponseObservation(int handleId, ResponseObservation &observation);
 
         virtual void AbortResponse(int handleId); // 中断handleId的请求
 

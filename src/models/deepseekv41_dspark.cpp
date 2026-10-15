@@ -33,6 +33,7 @@
 #include "baseblock.h"
 #include "executor.h"
 #include "utils.h"
+#include "utils/prefix_cache_logging.h"
 #include "json11.hpp"
 
 #ifdef USE_CUDA
@@ -389,7 +390,7 @@ namespace fastllm {
                 if (accepted >= 0 && accepted < (int)stat.acceptHist.size()) {
                     stat.acceptHist[accepted]++;
                 }
-                if (level >= 2) {
+                if (level >= 2 && FastllmObservabilityDebugEnabled()) {
                     printf("[DSpark] round %llu：候选 %d 接受 %d，校验前向 %.3f ms，回滚 %.3f ms\n",
                            (unsigned long long)stat.verifyRounds, drafts, accepted, forwardMs, commitMs);
                     fflush(stdout);
@@ -410,7 +411,8 @@ namespace fastllm {
                 if (s.verifyRounds == 0 && s.plainRounds == 0 && s.draftCalls == 0) {
                     return;
                 }
-                if (level == 1) {
+                if (!FastllmObservabilityDebugEnabled()) return;
+                if (level == 1 && FastllmObservabilityDebugEnabled()) {
                     printf("[DeepSeek-V4.1 DSpark] accept_rate=%.2f%% (%llu/%llu), pos_accept_rate=[",
                            s.proposed > 0 ? 100.0 * (double)s.accepted / (double)s.proposed : 0.0,
                            (unsigned long long)s.accepted, (unsigned long long)s.proposed);

@@ -20,6 +20,7 @@
 #include "devices/cpu/computeutils.h"
 #include "executor.h"
 #include "utils.h"
+#include "utils/prefix_cache_logging.h"
 
 #include <sstream>
 #include <random>
@@ -6481,7 +6482,7 @@ namespace fastllm {
             return ctx->cacheLen + ctx->preTokens;
         };
 
-        if (model->verbose) {
+        if (model->verbose && !FastllmObservabilityUserEnabled()) {
             printf("Fastllm KV Cache Limit: %f MB.\n", (double)kvCacheLimit / 1e6);
             printf("Fastllm KV Cache Token limit: %d tokens.\n", maxTotalLens);
             printf("Fastllm Prompt Token limit: %d tokens.\n", std::min(model->max_positions, model->promptLimit));
@@ -6875,7 +6876,7 @@ namespace fastllm {
                         }
                     }
                 }
-                if (model->verbose) {
+                if (model->verbose && !FastllmObservabilityUserEnabled()) {
                     auto nowTime = std::chrono::system_clock::now();
                     float spend = GetSpan(lastRecordTime, nowTime);
                     if (spend > 1) {
@@ -10690,7 +10691,8 @@ namespace fastllm {
             context.speculativeWindowCommitted = 0;
             context.speculativeWindowRounds = 0;
         }
-        if (validations % DEEPSEEK_V4_DSPARK_LOG_INTERVAL == 0) {
+        if (FastllmObservabilityDebugEnabled() &&
+            validations % DEEPSEEK_V4_DSPARK_LOG_INTERVAL == 0) {
             const long long proposed = dsparkProposedTokenCount.load(
                 std::memory_order_relaxed);
             const long long acceptedTotal = dsparkAcceptedTokenCount.load(

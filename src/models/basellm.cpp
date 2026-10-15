@@ -45,20 +45,34 @@ namespace fastllm {
             now - context->progressLastReport).count();
         if (!force && elapsed < 1.0) return;
         const double safeElapsed = std::max(elapsed, 1e-9);
-        FastllmEvent(
-            "progress", context->requestId, "progress",
-            "phase=%s elapsed_s=%.3f prefill_tokens_s=%.2f decode_tokens_s=%.2f "
-            "l1_reused_tokens=%d l2_reused_tokens=%d l3_reused_tokens=%d "
-            "prefix_lookup_ms=%.1f prefix_restore_ms=%.1f ssd_read_mib_s=%.2f "
-            "ssd_restore_tokens_s=%.2f vision_ssd_load_mib_s=%.2f",
-            phase != nullptr ? phase : "unknown", safeElapsed,
-            context->progressPrefillTokens / safeElapsed,
-            context->progressDecodeTokens / safeElapsed,
-            context->progressL1Tokens, context->progressL2Tokens,
-            context->progressL3Tokens, context->progressPrefixLookupMs,
-            context->progressPrefixRestoreMs, context->progressSsdReadMiBS,
-            context->progressSsdRestoreTokensS,
-            context->progressVisionSsdMiBS);
+        int effectiveReused = 0;
+        for (const auto &segment : context->cacheSegments)
+            effectiveReused += std::max(0, segment.effectiveReusedTokens);
+        if (FastllmObservabilityDebugEnabled()) {
+            FastllmEvent(
+                "progress", context->requestId, "progress",
+                "phase=%s elapsed_s=%.3f prefill_tokens_s=%.2f decode_tokens_s=%.2f "
+                "l1_reused_tokens=%d l2_reused_tokens=%d l3_reused_tokens=%d "
+                "effective_reused_tokens=%d prefix_lookup_ms=%.1f prefix_restore_ms=%.1f "
+                "ssd_read_mib_s=%.2f ssd_restore_tokens_s=%.2f vision_ssd_load_mib_s=%.2f",
+                phase != nullptr ? phase : "unknown", safeElapsed,
+                context->progressPrefillTokens / safeElapsed,
+                context->progressDecodeTokens / safeElapsed,
+                context->progressL1Tokens, context->progressL2Tokens,
+                context->progressL3Tokens, effectiveReused,
+                context->progressPrefixLookupMs,
+                context->progressPrefixRestoreMs, context->progressSsdReadMiBS,
+                context->progressSsdRestoreTokensS,
+                context->progressVisionSsdMiBS);
+        } else {
+            FastllmEvent(
+                "progress", context->requestId, "progress",
+                "phase=%s elapsed_s=%.3f prefill_tokens_s=%.2f output_tokens_s=%.2f "
+                "effective_reused_tokens=%d",
+                phase != nullptr ? phase : "unknown", safeElapsed,
+                context->progressPrefillTokens / safeElapsed,
+                context->progressDecodeTokens / safeElapsed, effectiveReused);
+        }
         context->progressPrefillTokens = 0;
         context->progressDecodeTokens = 0;
         context->progressLastReport = now;
@@ -2691,7 +2705,7 @@ namespace fastllm {
                             }
                             dictLocker.unlock();
                         }
-                        if (model->verbose) {
+                        if (model->verbose && !FastllmObservabilityUserEnabled()) {
                             auto chunkEndTime = std::chrono::system_clock::now();
                             float chunkSpend = GetSpan(chunkStartTime, chunkEndTime);
                             float totalSpend = GetSpan(prefillStartTime, chunkEndTime);
@@ -2763,7 +2777,7 @@ namespace fastllm {
                     }
                 }
 
-                if (model->verbose) {
+                if (model->verbose && !FastllmObservabilityUserEnabled()) {
                     genTokens += seqLens.size();
                     auto nowTime = std::chrono::system_clock::now();
                     float spend = GetSpan(lastRecordTime, nowTime);
@@ -3298,7 +3312,7 @@ namespace fastllm {
                                     }
                                 }
                             }
-                            if (model->verbose && prefillTokens > 0) {
+                            if (model->verbose && !FastllmObservabilityUserEnabled() && prefillTokens > 0) {
                                 double spend = std::chrono::duration<double>(
                                     std::chrono::steady_clock::now() - prefillStartTime).count();
                                 printf("[Prompt] %d Tokens. Time: %.3f s. Speed: %.2f tokens / s. request=%d\n",
@@ -3312,7 +3326,7 @@ namespace fastllm {
                             forwardLocker.unlock();
                             dictLocker.lock();
 
-                            if (model->verbose) {
+                            if (model->verbose && !FastllmObservabilityUserEnabled()) {
                                 auto nowTime = std::chrono::system_clock::now();
                                 if (prefillTokens > 0) {
                                     lastRecordTime = nowTime;
@@ -3505,6 +3519,20 @@ namespace fastllm {
         cachedInputTokens = std::min(inputTokens, std::max(0, context->cacheLen));
         missedInputTokens = inputTokens - cachedInputTokens;
         outputTokens = std::max(0, context->curTokens);
+        return true;
+    }
+
+    bool basellm::GetResponseObservation(int handleId, ResponseObservation &observation) {
+        std::unique_lock<std::mutex> dictLocker(this->dictLocker);
+        ResponseContext *context = responseContextDict.GetHandle(handleId);
+        observation = ResponseObservation{};
+        if (context == nullptr) return false;
+        observation.nativeHandle = context->requestId;
+        const int inputTokens = std::max(0, context->inputTokens);
+        observation.cachedInputTokens = std::min(inputTokens, std::max(0, context->cacheLen));
+        observation.missedInputTokens = inputTokens - observation.cachedInputTokens;
+        observation.outputTokens = std::max(0, context->curTokens);
+        observation.cacheSegments = context->cacheSegments;
         return true;
     }
 

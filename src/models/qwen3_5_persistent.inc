@@ -1832,7 +1832,7 @@ public:
         Check(status.gpuReady(),"ssd_adopt_incomplete_components");
         status.cachedTokens = ctx->cacheLen;
         ctx->progressPrefixLookupMs = std::max(ctx->progressPrefixLookupMs,
-                                               status.totalMs);
+                                               status.lookupMs > 0 ? status.lookupMs : status.totalMs);
         ctx->progressPrefixRestoreMs = std::max(ctx->progressPrefixRestoreMs,
                                                 status.restoreMs);
         const double ssdReadMiBS = status.readMs > 0 ?
@@ -1875,12 +1875,40 @@ public:
                         ctx->multimodalPrefixSpans.size(),used,ctx->prefixCacheBasePageKeys.size());
         PrefixCacheDebug("[PrefixCache] restore: cached=%d need_recompute=%zu all=%zu pos_ids=%zu.\n",
                     ctx->cacheLen,ctx->currentTokens.size(),ctx->allTokens.size(),ctx->prefixCachePositionIds.size());
-        FastllmEvent("cache", ctx->requestId, "prefix_cache_restore",
-                     "tier=%s reused_tokens=%d prefix_lookup_ms=%.1f prefix_restore_ms=%.1f "
-                     "ssd_read_mib_s=%.2f ssd_restore_tokens_s=%.2f",
-                     name, ctx->cacheLen, ctx->progressPrefixLookupMs,
-                     ctx->progressPrefixRestoreMs, ctx->progressSsdReadMiBS,
-                     ctx->progressSsdRestoreTokensS);
+        ctx->cacheSegments.clear();
+        PrefixCacheObservationSegment segment;
+        segment.sourceTier = tier == PrefixCacheRestoreStatus::SSD ? "L3" :
+            tier == PrefixCacheRestoreStatus::Host ? "L2" : "L1";
+        segment.promotedTo = segment.sourceTier == "L1" ? "NONE" : "L1";
+        segment.sourceTokens = used > 0 ? used : ctx->cacheLen;
+        segment.effectiveReusedTokens = segment.sourceTokens;
+        segment.lookupMs = status.lookupMs > 0 ? status.lookupMs : status.totalMs;
+        segment.restoreMs = status.restoreMs > 0 ? status.restoreMs : -1.0;
+        segment.readMiBS = ssdReadMiBS > 0 ? ssdReadMiBS : -1.0;
+        segment.restoreTokensS = ssdRestoreTokensS > 0 ? ssdRestoreTokensS : -1.0;
+        ctx->cacheSegments.push_back(segment);
+        if (tier == PrefixCacheRestoreStatus::SSD) {
+            FastllmEvent("cache", ctx->requestId, "cache_result",
+                         "source_tier=L3 promoted_to=L1 source_tokens=%d effective_reused_tokens=%d "
+                         "lookup_ms=%.3f restore_ms=%.3f read_mib_s=%.3f restore_tokens_s=%.3f",
+                         segment.sourceTokens, segment.effectiveReusedTokens,
+                         segment.lookupMs, segment.restoreMs, segment.readMiBS,
+                         segment.restoreTokensS);
+        } else if (segment.restoreMs > 0) {
+            FastllmEvent("cache", ctx->requestId, "cache_result",
+                         "source_tier=%s promoted_to=%s source_tokens=%d effective_reused_tokens=%d "
+                         "lookup_ms=%.3f restore_ms=%.3f",
+                         segment.sourceTier.c_str(), segment.promotedTo.c_str(),
+                         segment.sourceTokens, segment.effectiveReusedTokens,
+                         segment.lookupMs, segment.restoreMs);
+        } else {
+            FastllmEvent("cache", ctx->requestId, "cache_result",
+                         "source_tier=%s promoted_to=%s source_tokens=%d effective_reused_tokens=%d "
+                         "lookup_ms=%.3f",
+                         segment.sourceTier.c_str(), segment.promotedTo.c_str(),
+                         segment.sourceTokens, segment.effectiveReusedTokens,
+                         segment.lookupMs);
+        }
         ctx->intParams["ssd_loaded_len"] = 0;
     }
 };
@@ -3208,7 +3236,8 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
     }
     if (ctx->intParams["ssd_lookup_done"]) return;
     ctx->intParams["ssd_lookup_done"] = 1;
-    FastllmEvent("cache", ctx->requestId, "prefix_cache_lookup",
+    const auto lookupBegin = Clock::now();
+    FastllmEvent("cache", ctx->requestId, "cache_lookup",
                  "phase=begin current_tokens=%zu", ctx->currentTokens.size());
     const int pageLen = fastllm::GetPageLen();
     const int maxCandidate = ((int)ctx->currentTokens.size() - 1) / pageLen * pageLen;
@@ -3218,6 +3247,7 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
     const int localLength = std::max(l1Length,l2Length);
     PrefixCacheDebug("[PrefixCache] request=%llu candidates: l1=%d l2=%d max=%d.\n",
                      (unsigned long long)ctx->requestId, l1Length,l2Length,maxCandidate);
+    status.lookupMs = std::chrono::duration<double,std::milli>(Clock::now()-lookupBegin).count();
     if (policy == "never" || !Ensure()) {
         if (localLength > 0) {
             const bool useL2 = l2Length > l1Length;
@@ -3241,10 +3271,16 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             } else {
                 ctx->progressL1Tokens = std::max(ctx->progressL1Tokens, localLength);
             }
-            FastllmEvent("cache", ctx->requestId, "prefix_cache_restore",
-                         "tier=%s reused_tokens=%d prefix_lookup_ms=0 prefix_restore_ms=0",
-                         useL2 ? "L2(HOST)" : "L1(GPU)", localLength);
+            ctx->cacheSegments.clear();
+            PrefixCacheObservationSegment segment;
+            segment.sourceTier = useL2 ? "L2" : "L1";
+            segment.promotedTo = useL2 ? "L1" : "NONE";
+            segment.sourceTokens = localLength;
+            segment.effectiveReusedTokens = localLength;
+            segment.lookupMs = status.lookupMs;
+            ctx->cacheSegments.push_back(segment);
             if (useL2) {
+                const auto promoteBegin = Clock::now();
                 if (!model->PromotePagedSpillPrefix(ctx,localLength)) {
                     if (ctx->intParams["qwen35_l2_promotion_pending"]) {
                         status.phase = Status::Ready;
@@ -3258,6 +3294,9 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
                     status.loadingState = PrefixCacheRecord::Failed;
                     PublishPrefixRecord(ctx);
                 } else {
+                    segment.restoreMs = std::chrono::duration<double,std::milli>(
+                        Clock::now()-promoteBegin).count();
+                    ctx->cacheSegments.back().restoreMs = segment.restoreMs;
                     status.runtimeTier = PrefixCacheRecord::TierL1;
                     status.runtimeState = PrefixCacheRecord::RuntimeResident;
                     status.runtimeLease = 0;
@@ -3265,6 +3304,17 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
                     status.hostComponents = 0;
                     PublishPrefixRecord(ctx);
                 }
+            }
+            if (useL2 && segment.restoreMs > 0) {
+                FastllmEvent("cache", ctx->requestId, "cache_result",
+                             "source_tier=L2 promoted_to=L1 source_tokens=%d effective_reused_tokens=%d "
+                             "lookup_ms=%.3f restore_ms=%.3f",
+                             localLength, localLength, status.lookupMs, segment.restoreMs);
+            } else if (!useL2) {
+                FastllmEvent("cache", ctx->requestId, "cache_result",
+                             "source_tier=L1 promoted_to=NONE source_tokens=%d effective_reused_tokens=%d "
+                             "lookup_ms=%.3f",
+                             localLength, localLength, status.lookupMs);
             }
             return;
         }
@@ -3281,6 +3331,7 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         for (int candidateLength : lengths)
             if (candidateLength > 0) wanted.push_back({candidateLength,Prefix(ctx,candidateLength)});
         auto candidates = store->MatchPrefixes(family,wanted,"prefix",true);
+        status.lookupMs = std::chrono::duration<double,std::milli>(Clock::now()-lookupBegin).count();
         std::stable_sort(candidates.begin(),candidates.end(),
                          [](const auto &a,const auto &b) { return a.length > b.length; });
         for (const auto &candidate : candidates) {
@@ -3323,7 +3374,7 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
                         (unsigned long long)ticket->id,
                         (unsigned long long)ctx->requestId,
                         candidate.key.c_str(),candidate.length,timeoutMs);
-            FastllmEvent("cache", ctx->requestId, "prefix_cache_restore",
+            FastllmEvent("cache", ctx->requestId, "cache_restore_begin",
                          "tier=L3(SSD) phase=read candidate_tokens=%d ticket=%llu",
                          candidate.length, (unsigned long long)ticket->id);
             prefetchChanged.notify_one(); return;
@@ -3379,8 +3430,9 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
     }
     PrefixCacheInfo("[PrefixCache] request=%llu miss: tier=L3(SSD) reason=%s.\n",
                     (unsigned long long)ctx->requestId, status.reason.c_str());
-    FastllmEvent("cache", ctx->requestId, "prefix_cache_lookup",
-                 "phase=miss tier=L3(SSD) reason=%s", status.reason.c_str());
+    FastllmEvent("cache", ctx->requestId, "cache_result",
+                 "source_tier=MISS promoted_to=NONE source_tokens=0 effective_reused_tokens=0 "
+                 "lookup_ms=%.3f reason=%s", status.lookupMs, status.reason.c_str());
 }
 
 bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::Checkpoint &candidate,

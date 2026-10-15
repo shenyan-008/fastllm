@@ -5,14 +5,103 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <chrono>
+#include <map>
 #include <mutex>
 #include <string>
+#include <atomic>
 
 namespace fastllm {
 
 // Runtime observation only. Never include this setting in a cache identity or
 // use it to change checkpoint admission, restoration, durability or counters.
 enum class PrefixCacheLogLevel { Off, Info, Debug };
+
+enum class FastllmObservabilityMode { Off, User, Debug };
+
+inline FastllmObservabilityMode GetFastllmObservabilityMode() {
+    static const FastllmObservabilityMode mode = [] {
+        const char *text = std::getenv("FASTLLM_OBSERVABILITY_MODE");
+        if (text == nullptr) return FastllmObservabilityMode::Off;
+        std::string value(text);
+        const auto first = value.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) value.clear();
+        else value = value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
+        for (char &c : value) c = char(std::tolower(static_cast<unsigned char>(c)));
+        if (value == "user") return FastllmObservabilityMode::User;
+        if (value == "debug") return FastllmObservabilityMode::Debug;
+        if (!value.empty() && value != "off") {
+            std::fprintf(stderr, "[fastllm-observability] invalid FASTLLM_OBSERVABILITY_MODE; "
+                                 "expected off, user or debug; using off.\n");
+        }
+        return FastllmObservabilityMode::Off;
+    }();
+    return mode;
+}
+
+inline bool FastllmObservabilityUserEnabled() {
+    return GetFastllmObservabilityMode() == FastllmObservabilityMode::User;
+}
+
+inline bool FastllmObservabilityDebugEnabled() {
+    return GetFastllmObservabilityMode() == FastllmObservabilityMode::Debug;
+}
+
+inline std::atomic<uint64_t> &FastllmObservationSequence() {
+    static std::atomic<uint64_t> sequence{0};
+    return sequence;
+}
+
+inline uint64_t FastllmNextObservationSequence() {
+    return FastllmObservationSequence().fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+inline uint64_t FastllmObservationTimestampNs() {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+inline std::map<uint64_t, std::string> &FastllmPublicRequestIds() {
+    static std::map<uint64_t, std::string> ids;
+    return ids;
+}
+
+inline std::mutex &FastllmPublicRequestIdsMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+inline void RegisterFastllmPublicRequestId(uint64_t nativeHandle, const char *publicId) {
+    if (publicId == nullptr || publicId[0] == '\0') return;
+    std::lock_guard<std::mutex> guard(FastllmPublicRequestIdsMutex());
+    FastllmPublicRequestIds()[nativeHandle] = publicId;
+}
+
+inline void UnregisterFastllmPublicRequestId(uint64_t nativeHandle) {
+    std::lock_guard<std::mutex> guard(FastllmPublicRequestIdsMutex());
+    FastllmPublicRequestIds().erase(nativeHandle);
+}
+
+inline std::string FastllmPublicRequestId(uint64_t nativeHandle) {
+    std::lock_guard<std::mutex> guard(FastllmPublicRequestIdsMutex());
+    const auto found = FastllmPublicRequestIds().find(nativeHandle);
+    return found == FastllmPublicRequestIds().end() ? std::string() : found->second;
+}
+
+inline bool FastllmUserEventAllowed(const char *category, const char *event) {
+    if (!FastllmObservabilityUserEnabled()) return false;
+    const std::string c = category == nullptr ? "" : category;
+    const std::string e = event == nullptr ? "" : event;
+    if (c == "decode") return false;
+    if (c == "cache") return e == "cache_result";
+    if (c == "progress") return e == "progress";
+    if (c == "prefill") return e == "prefill";
+    if (c == "output") return e == "first_token" || e == "output" || e == "request_finished";
+    if (c == "tool") return e == "tool_parser_selected" || e == "tool_call";
+    if (c == "startup") return e == "request_received";
+    if (c == "warning" || c == "error") return true;
+    return c == "vision" && e == "vision_cache_restore";
+}
 
 inline PrefixCacheLogLevel GetPrefixCacheLogLevel() {
     // Python exports the resolved CLI setting before constructing the model.
@@ -68,11 +157,21 @@ inline void PrefixCacheDebug(const char *format, ...) {
 // their request identifiers and measurements.
 inline void FastllmEvent(const char *category, uint64_t requestId,
                          const char *event, const char *format = nullptr, ...) {
+    if (GetFastllmObservabilityMode() == FastllmObservabilityMode::Off) return;
+    if (!FastllmObservabilityDebugEnabled() && !FastllmUserEventAllowed(category, event)) return;
     static std::mutex mutex;
     std::lock_guard<std::mutex> guard(mutex);
-    std::fprintf(stdout, "[fastllm-event] category=%s request=%llu event=%s",
+    const uint64_t seq = FastllmNextObservationSequence();
+    const uint64_t timestamp = FastllmObservationTimestampNs();
+    const std::string publicId = FastllmPublicRequestId(requestId);
+    std::fprintf(stdout, "[fastllm-event] seq=%llu timestamp_monotonic_ns=%llu "
+                         "category=%s request=%llu native_handle=%llu",
+                 (unsigned long long)seq, (unsigned long long)timestamp,
                  category != nullptr ? category : "startup",
                  (unsigned long long)requestId,
+                 (unsigned long long)requestId);
+    if (!publicId.empty()) std::fprintf(stdout, " public_request=%s", publicId.c_str());
+    std::fprintf(stdout, " event=%s",
                  event != nullptr ? event : "log");
     if (format != nullptr && format[0] != '\0') {
         std::fputc(' ', stdout);

@@ -19001,7 +19001,7 @@ namespace fastllm {
         if (mtpDraftsPerStep <= 0) {
             return false;
         }
-        if (!mtpLogPrinted.exchange(true)) {
+        if (FastllmObservabilityDebugEnabled() && !mtpLogPrinted.exchange(true)) {
             const char *acceptance = useDFlash ?
                 "exact(greedy)/rejection(selector_q,target_p)(sampling)" :
                 "exact(greedy)/rejection(proposal_q,target_p)(sampling)";
@@ -19018,7 +19018,7 @@ namespace fastllm {
             if (validations <= 0) {
                 return;
             }
-            if (validations % logInterval != 0) {
+            if (!FastllmObservabilityDebugEnabled() || validations % logInterval != 0) {
                 return;
             }
             printf("[Qwen3.5 %s] pos_accept_rate=[",
@@ -23334,7 +23334,8 @@ namespace fastllm {
         }
 
         long long validations = mtpValidationCount.load(std::memory_order_relaxed);
-        if (validations > 0 && validations % QWEN35_MTP_LOG_INTERVAL == 0) {
+        if (FastllmObservabilityDebugEnabled() && validations > 0 &&
+            validations % QWEN35_MTP_LOG_INTERVAL == 0) {
             printf("[Qwen3.5 %s] pos_accept_rate=[",
                    useDFlash ? "DFlash2" : "MTP");
             for (int pos = 0; pos < draftsPerStep; pos++) {
@@ -24121,11 +24122,19 @@ namespace fastllm {
                            100.0 * cachedLen / inputTokens,
                            ctx->multimodalInput.empty() ? 0 : 1);
                     ctx->progressL1Tokens = std::max(ctx->progressL1Tokens, cachedLen);
-                    FastllmEvent("cache", ctx->requestId, "prefix_cache_restore",
-                                 "tier=L1(GPU) reused_tokens=%d", cachedLen);
+                    ctx->cacheSegments.clear();
+                    PrefixCacheObservationSegment segment;
+                    segment.sourceTier = "L1";
+                    segment.promotedTo = "NONE";
+                    segment.sourceTokens = cachedLen;
+                    segment.effectiveReusedTokens = cachedLen;
+                    ctx->cacheSegments.push_back(segment);
+                    FastllmEvent("cache", ctx->requestId, "cache_result",
+                                 "source_tier=L1 promoted_to=NONE source_tokens=%d "
+                                 "effective_reused_tokens=%d", cachedLen, cachedLen);
                 }
             }
-            if (model->verbose) {
+            if (model->verbose && !FastllmObservabilityUserEnabled()) {
                 PrefixCacheDebug("[Qwen3.5 MTP] prefix cache hit: tokens=%d.\n", cachedLen);
             }
             return cachedLen;
@@ -24163,7 +24172,7 @@ namespace fastllm {
             pagesLimit = totalPages * 4 / 5;
             model->tokensLimit = maxTotalLens;
             model->promptLimit = pagesLimit * pageLen;
-            if (model->verbose) {
+            if (model->verbose && !FastllmObservabilityUserEnabled()) {
                 printf("Fastllm KV Cache Token limit: %d tokens (totalPages=%d, pageLen=%d).\n",
                        maxTotalLens, totalPages, pageLen);
                 printf("Fastllm AddPrefill Pages limit: %d pages (80%% of %d).\n",
@@ -24179,16 +24188,16 @@ namespace fastllm {
             if (model->promptLimit <= 0) {
                 model->promptLimit = pagesLimit * pageLen;
             }
-            if (model->verbose) {
+            if (model->verbose && !FastllmObservabilityUserEnabled()) {
                 printf("Fastllm KV Cache Token limit: %d tokens (pageLen=%d).\n",
                        maxTotalLens, pageLen);
                 printf("Fastllm AddPrefill Pages limit: %d pages.\n", pagesLimit);
                 printf("Fastllm Scheduler: Qwen3.5 MTP (lane=%d).\n", mtpSchedulerLanes);
             }
-        } else if (model->verbose) {
+        } else if (model->verbose && !FastllmObservabilityUserEnabled()) {
             printf("Fastllm Scheduler: Qwen3.5 MTP (lane=%d).\n", mtpSchedulerLanes);
         }
-        if (model->verbose && useMtpBatchScheduling &&
+        if (model->verbose && !FastllmObservabilityUserEnabled() && useMtpBatchScheduling &&
             mtpDraftsPerStep + 1 > QWEN35_MTP_FAST_SEQ_MAX) {
             printf("[Qwen3.5 MTP] batched validation uses %d of %d configured drafts per step.\n",
                    mtpBatchDecodeTokens - 1, mtpDraftsPerStep);
@@ -25789,7 +25798,7 @@ namespace fastllm {
                         }
                     }
 
-                    if (model->verbose && selectedIsPrompt) {
+                    if (model->verbose && !FastllmObservabilityUserEnabled() && selectedIsPrompt) {
                         int prefillTokens = 0;
                         for (int len : seqLens) {
                             if (len > 1) {
@@ -25893,7 +25902,7 @@ namespace fastllm {
                     ReportRequestProgress(ctx, prefillTokens > 0 ? "prefill" : "decode");
                 }
 
-                if (model->verbose) {
+                if (model->verbose && !FastllmObservabilityUserEnabled()) {
                     for (auto &tokens : acceptedTokenLists) {
                         genTokens += (int)tokens.size();
                     }
@@ -32183,7 +32192,7 @@ namespace fastllm {
             }
         }
 
-        if (compute && !compute->logged && std::all_of(
+        if (FastllmObservabilityDebugEnabled() && compute && !compute->logged && std::all_of(
                 compute->layers.begin(), compute->layers.end(), [&](const auto &layer) {
                     return layer.prefix.exec != nullptr && layer.tail.exec != nullptr &&
                         (!compute->tpBackbone || layer.mlpTail.exec != nullptr);
@@ -32248,7 +32257,7 @@ namespace fastllm {
             qwen3cuda::Qwen3CudaToDataType(runner, selectorHidden, DataType::FLOAT32);
             selectorProjected = true; // rank 0 only; read after WorkerGroup joins.
             static thread_local bool loggedTpSelector = false;
-            if (!loggedTpSelector) {
+            if (FastllmObservabilityDebugEnabled() && !loggedTpSelector) {
                 printf("[DFlash] TP selector projection queued on rank 0 before top-k readback\n");
                 loggedTpSelector = true;
             }

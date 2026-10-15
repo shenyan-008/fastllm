@@ -5,6 +5,7 @@
 #include "model.h"
 #include "devices/disk/diskdevice.h"
 #include "moe_cache_config.h"
+#include "utils/prefix_cache_logging.h"
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
 #include "utils/disk_prefix_cache.h"
 #include "utils/disk_prefix_storage_config.h"
@@ -941,6 +942,54 @@ extern "C" {
             *outputTokens = output;
         }
         return ret;
+    }
+
+    DLL_EXPORT bool get_response_observation_llm_model(
+            int modelId, int handleId, int *cachedInputTokens,
+            int *missedInputTokens, int *outputTokens,
+            unsigned long long *nativeHandle, char *segments,
+            int segmentsCapacity) {
+        auto model = models.GetModel(modelId);
+        fastllm::ResponseObservation observation;
+        const bool ret = model->GetResponseObservation(handleId, observation);
+        if (!ret) return false;
+        if (cachedInputTokens != nullptr) *cachedInputTokens = observation.cachedInputTokens;
+        if (missedInputTokens != nullptr) *missedInputTokens = observation.missedInputTokens;
+        if (outputTokens != nullptr) *outputTokens = observation.outputTokens;
+        if (nativeHandle != nullptr) *nativeHandle = observation.nativeHandle;
+        if (segments != nullptr && segmentsCapacity > 0) {
+            int used = 0;
+            segments[0] = '\0';
+            for (const auto &segment : observation.cacheSegments) {
+                if (used >= segmentsCapacity - 1) break;
+                const int written = std::snprintf(
+                    segments + used, size_t(segmentsCapacity - used),
+                    "%ssource_tier=%s,promoted_to=%s,source_tokens=%d,effective_reused_tokens=%d"
+                    ",lookup_ms=%.3f,restore_ms=%.3f,read_mib_s=%.3f,restore_tokens_s=%.3f",
+                    used == 0 ? "" : ";", segment.sourceTier.c_str(),
+                    segment.promotedTo.c_str(), segment.sourceTokens,
+                    segment.effectiveReusedTokens, segment.lookupMs,
+                    segment.restoreMs, segment.readMiBS, segment.restoreTokensS);
+                if (written <= 0 || written >= segmentsCapacity - used) break;
+                used += written;
+            }
+        }
+        return true;
+    }
+
+    DLL_EXPORT void register_request_observation_llm_model(
+            int, int handleId, const char *publicRequestId) {
+        fastllm::RegisterFastllmPublicRequestId(
+            static_cast<uint64_t>(static_cast<int64_t>(handleId)), publicRequestId);
+    }
+
+    DLL_EXPORT void unregister_request_observation_llm_model(int, int handleId) {
+        fastllm::UnregisterFastllmPublicRequestId(
+            static_cast<uint64_t>(static_cast<int64_t>(handleId)));
+    }
+
+    DLL_EXPORT unsigned long long next_fastllm_observation_seq() {
+        return static_cast<unsigned long long>(fastllm::FastllmNextObservationSequence());
     }
 
     // 终止handleId的请求
