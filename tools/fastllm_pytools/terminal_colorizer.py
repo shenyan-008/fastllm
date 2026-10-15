@@ -9,6 +9,7 @@ plain-text log file and writes a separately colorized copy to ``/dev/tty``.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 from typing import Iterable, TextIO
@@ -41,8 +42,29 @@ CACHE_COLORS = {
 }
 
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-_EVENT_RE = re.compile(r"\[fastllm-event\]\s+category=(?P<category>[^\s]+)")
+_EVENT_RE = re.compile(r"\[fastllm-event\].*?\bcategory=(?P<category>[^\s]+)")
+_EVENT_NAME_RE = re.compile(r"\bevent=(?P<event>[^\s]+)")
 _SOURCE_TIER_RE = re.compile(r"\bsource_tier=(?P<tier>L1|L2|L3|MISS)\b")
+
+_USER_EVENTS = {
+    ("startup", "request_received"),
+    ("cache", "cache_result"),
+    ("prefill", "prefill"),
+    ("progress", "progress"),
+    ("output", "first_token"),
+    ("output", "output"),
+    ("output", "request_finished"),
+    ("tool", "tool_parser_selected"),
+    ("tool", "tool_call"),
+}
+
+
+def observability_mode(value: str | None = None) -> str:
+    """Resolve the presentation mode without changing the server itself."""
+
+    value = os.environ.get("FASTLLM_OBSERVABILITY_MODE", "off") if value is None else value
+    value = str(value).strip().lower()
+    return value if value in {"off", "user", "debug"} else "off"
 
 
 def strip_ansi(text: str) -> str:
@@ -84,6 +106,31 @@ def category_for_line(line: str) -> str | None:
     return _legacy_category(line)
 
 
+def user_line_allowed(line: str) -> bool:
+    """Return whether a line belongs in the user-facing stream.
+
+    The server still has legacy C++/loader writers.  In user mode the
+    presentation process is the final boundary that prevents those internal
+    lines from contaminating the terminal and the plain-text user log.
+    """
+
+    plain = strip_ansi(line)
+    match = _EVENT_RE.search(plain)
+    if match:
+        category = match.group("category")
+        event_match = _EVENT_NAME_RE.search(plain)
+        event = event_match.group("event") if event_match else ""
+        return (category, event) in _USER_EVENTS or category in {"warning", "error"}
+    upper = plain.upper()
+    if any(marker in upper for marker in ("ERROR", "FATAL", "TRACEBACK", "EXCEPTION")):
+        return True
+    if "Application startup complete" in plain or "Uvicorn running on" in plain:
+        return True
+    if '" 200 ' in plain and ("/v1/" in plain or "/health" in plain):
+        return True
+    return False
+
+
 def colorize_line(line: str) -> str:
     """Add ANSI color to one line, leaving unknown lines unchanged."""
 
@@ -105,11 +152,15 @@ def process_lines(
     lines: Iterable[str],
     log_stream: TextIO,
     terminal_stream: TextIO | None = None,
+    mode: str | None = None,
 ) -> None:
     """Write plain lines to *log_stream* and colored lines to the terminal."""
 
+    mode = observability_mode(mode)
     for line in lines:
         plain = strip_ansi(line)
+        if mode == "user" and not user_line_allowed(plain):
+            continue
         log_stream.write(plain)
         log_stream.flush()
         if terminal_stream is not None:
@@ -121,6 +172,12 @@ def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--log", required=True, help="plain-text log path")
     parser.add_argument("--tty", default="/dev/tty", help="terminal device (default: /dev/tty)")
+    parser.add_argument(
+        "--mode",
+        choices=("off", "user", "debug"),
+        default=None,
+        help="presentation mode (default: FASTLLM_OBSERVABILITY_MODE or off)",
+    )
     args = parser.parse_args(argv)
 
     terminal: TextIO | None = None
@@ -134,7 +191,7 @@ def _main(argv: list[str] | None = None) -> int:
     try:
         with open(args.log, "a", encoding="utf-8", buffering=1) as log:
             try:
-                process_lines(sys.stdin, log, terminal)
+                process_lines(sys.stdin, log, terminal, args.mode)
             except KeyboardInterrupt:
                 # SIGINT is expected when the foreground server is stopped.
                 # Return its conventional status without printing a traceback

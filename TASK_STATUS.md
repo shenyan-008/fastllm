@@ -1,4 +1,4 @@
-# 任务状态：请求观测可靠性重构待执行（2026-10-16）
+# 任务状态：新窗口实现已追加，指定 build/user 模式待验收（2026-10-16）
 
 ## 已完成
 
@@ -12,13 +12,13 @@
 
 ## 未完成，禁止提前宣称完成
 
-- [ ] 实现 `FASTLLM_OBSERVABILITY_MODE=off|user|debug`，默认不改变 FastLLM 终端。
-- [ ] 建立公开 request id 与原生 handle 的稳定映射。
-- [ ] 建立统一事件序号和单写入通道，消除 C++/Python/旧 Decode/DFlash 混流。
-- [ ] 把缓存恢复改为按段记录 `source_tier/promoted_to/effective_reused_tokens`，禁止 L1/L2/L3 重复计数。
+- [x] 新窗口已追加 `FASTLLM_OBSERVABILITY_MODE=off|user|debug` 代码门；[ ] 指定 build 和运行行为尚未验收。
+- [x] 新窗口已追加公开 request id 与原生 handle 映射；[ ] 尚未在指定 build/runtime 证实。
+- [x] 新窗口已追加序号/用户过滤；[ ] stdout/stderr 和旧日志混入仍需现场审计。
+- [x] 新窗口已追加缓存段 API；[ ] fallback 分支完整性和真实层级仍需 T0/T1 验证。
 - [ ] 真实测量 SSD lookup/read/restore/promote 的耗时、MiB/s 和 tokens/s；未知字段不打印 0。
 - [ ] 将 Python 的通用 `cached_input_tokens` 从 `l1_reused_tokens` 中纠正出来。
-- [ ] 只在可靠性门通过后启用用户级 L1/L2/L3/SSD 命中展示和 256 色细分。
+- [ ] 通过可靠性门后才启用用户级 L1/L2/L3/SSD 命中展示和 256 色细分。
 - [ ] T0 覆盖 L1-only/L2-only/L3-only/L1+L2 分段/MISS/慢 SSD/恢复失败；再做压缩 T1 和一次最小实机验收。
 
 ## 保护边界

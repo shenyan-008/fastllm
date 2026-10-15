@@ -1,9 +1,9 @@
-# 当前状态：请求观测原型已构建，可靠性重构待执行（2026-10-16）
+# 当前状态：新窗口已追加观测实现，指定 build 与 user 模式待验收（2026-10-16）
 
 - 源码：`/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015`
 - 分支：`fix/pstate-accesslog-silent-20261015`
 - 基点：`eff034157332565b4a9e845159bd784b908a7b9f`
-- HEAD：`4308753214eb8f756c85140c2d905764692c74dd`
+- HEAD：`052b954e74bcd470ba8465ee73d3b85860f471f2`
 - 当前工作区：干净；未修改 `fastllm/master`，未推送。
 
 ## 已完成
@@ -11,7 +11,7 @@
 - P-State 自轮询成功本机 `/metrics` access-log 静默修复。
 - `[fastllm-event]` 原型、请求进度、终端着色器和 Python 模块增量打包修复。
 - 四个功能提交和一个观测合同文档提交已经落盘。
-- 新 build：`/mnt/nvme/LLM/0925/build/fastllm-master-pstate-color-progress-20261015`。
+- 新 build：`/mnt/nvme/LLM/0925/build/request-observability-20261016`。
 - SM75、`make -j36 fastllm_tools` 通过，`error_count=0`。
 - 单测、CPU HTTP 回归和一次短实机 smoke 已通过；旧部署逐项哈希保持不变。
 
@@ -30,7 +30,7 @@ C++/Python/旧 Decode/DFlash 输出没有统一 request id 和全局序号，L1/
 
 ## 下一步
 
-先实现 `off/user/debug` 观测模式门，再建立公开 request id、统一序号、按来源段统计的缓存账本，
-补齐 SSD lookup/read/restore/promote 计时，统一用户 progress，最后才更新 256 色展示并做
+先在指定 build 验证已追加的 `off/user/debug`、公开 request id、统一序号和缓存账本，修正 fallback/event 缺口，
+再验证 SSD lookup/read/restore/promote 计时、用户 progress 和 256 色展示，并做
 T0/T1/一次最小实机验收。旧 build `/mnt/nvme/LLM/0925/build/fastllm-master-pstate-20261014`
 和旧 SSD 缓存不得覆盖。

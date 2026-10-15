@@ -5,7 +5,7 @@
 - 源码：`/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015`
 - 分支：`fix/pstate-accesslog-silent-20261015`
 - 基点：`eff034157332565b4a9e845159bd784b908a7b9f`
-- HEAD：`4308753214eb8f756c85140c2d905764692c74dd`
+- HEAD：`052b954e74bcd470ba8465ee73d3b85860f471f2`
 - 工作区：最后核对为干净；未推送，未修改 `fastllm/master`。
 
 ## 已提交内容
@@ -15,10 +15,12 @@
 3. `bde0fb41fe63a3903b5d76771dbab2ad8f7b679e`：终端着色和 P-State 轮询 access-log 静默。
 4. `790a4ccb393a145092e69250bd9b87f1ce17dde7`：Python 模块增量打包和 Ctrl-C 收尾。
 5. `4308753214eb8f756c85140c2d905764692c74dd`：用户观测与三层缓存日志合同及文档交接。
+6. `d91adab57c930271bea9381c0eb297e9f069bb7d`（父提交）：重构原生请求观测与缓存账本。
+7. `052b954e74bcd470ba8465ee73d3b85860f471f2`（当前 HEAD）：完善 Python 用户观测与终端展示。
 
 ## 构建和证据
 
-- 新 build：`/mnt/nvme/LLM/0925/build/fastllm-master-pstate-color-progress-20261015`。
+- 新 build：`/mnt/nvme/LLM/0925/build/request-observability-20261016`。
 - CMake：`CMAKE_CUDA_ARCHITECTURES=75`。
 - 构建：`make -j36 fastllm_tools`，目标通过，错误计数为 0。
 - 动态库：`tools/ftllm/libfastllm_tools.so`，SHA256
@@ -32,7 +34,7 @@
 
 ## 当前真实状态
 
-这不是“用户观测已完成”的状态，而是“原型已构建、可靠性重构待执行”：
+新窗口已经追加了原生账本和 Python user/debug 实现，但指定 build 和 user 模式仍未完成验收；当前状态是“代码已追加、实现待验证和收口”，不是“用户观测已完成”：
 
 - Python 当前把通用 `cached_input_tokens` 误放在 `l1_reused_tokens` 名下，不能证明 L1。
 - 原生 handle 与公开 request id 尚未稳定关联。
@@ -46,7 +48,14 @@
 
 ## 下一步唯一顺序
 
-1. 增加 `FASTLLM_OBSERVABILITY_MODE=off|user|debug`，默认 `off`。
+1. 在 `/mnt/nvme/LLM/0925/build/request-observability-20261016` 用当前 HEAD 重新配置并构建，保存原始日志和产物哈希。
+2. 运行 `FASTLLM_OBSERVABILITY_MODE=off` 的回归，确认默认终端没有新用户事件。
+3. 运行 `FASTLLM_OBSERVABILITY_MODE=user`，确认只剩用户事件、缓存颜色和纯文本 server.log。
+4. 修正审计发现的缓存 fallback/event 缺口后，再做 T0/T1 和一次最小实机验收。
+
+其后唯一顺序：
+
+5. 保持 `FASTLLM_OBSERVABILITY_MODE=off|user|debug` 三态合同。
 2. 建立公开 request id、原生 handle 映射、全局 `seq` 和单写入事件记录器。
 3. 按缓存段实现 L1/L2/L3/MISS 的来源、提升目标和有效复用 token。
 4. 采集 SSD lookup/read/restore/promote 的真实计时、MiB/s 和 tokens/s；未知字段省略。
