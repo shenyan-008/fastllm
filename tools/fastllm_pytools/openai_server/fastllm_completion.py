@@ -31,6 +31,7 @@ from .protocal.anthropic_protocol import *
 from .structured_output import (prepare_structured_output,
                                 responses_response_format,
                                 validate_structured_output)
+from ..request_progress import RequestProgressReporter
 
 try:
     from ..generation_errors import PromptTooLongError
@@ -3185,6 +3186,11 @@ class FastLLmCompletion:
           return self.create_error_response(str(e))
 
       request_id = f"fastllm-{self.model_name}-{random_uuid()}"
+      request_path = getattr(getattr(raw_request, "url", None), "path",
+                             "/v1/chat/completions")
+      logging.info(
+          "[fastllm-event] category=startup request=%s event=request_received path=%s",
+          request_id, request_path)
       
       default_gen = self.model.default_generation_config
       top_p = request.top_p if request.top_p is not None else default_gen['top_p']
@@ -3247,6 +3253,22 @@ class FastLLmCompletion:
           return self.create_error_response(str(error))
       effective_request = self._with_effective_tool_choice(
           request, tool_choice)
+
+      if tools:
+          try:
+              parser_name = self._resolve_tool_parser_class().__name__
+          except Exception:
+              parser_name = getattr(self.model, "tool_call_parser", "auto")
+          logging.info(
+              "[fastllm-event] category=tool request=%s event=tool_parser_selected parser=%s",
+              request_id, parser_name)
+      logging.info(
+          "[fastllm-event] category=cache request=%s event=prefix_cache_lookup phase=begin",
+          request_id)
+      if model_images or model_videos:
+          logging.info(
+              "[fastllm-event] category=vision request=%s event=vision_cache_lookup phase=begin",
+              request_id)
 
       launch_kwargs = {
           "max_length": max_length,
@@ -3386,10 +3408,14 @@ class FastLLmCompletion:
       created_time = int(time.time())
       result = "" if emit_reasoning_content else ("<think>\n" if think else "")
       completion_tokens = 0
+      reporter = RequestProgressReporter(request_id)
       async for res in result_generator:
         res = self._normalize_model_delta(res)
         result += res
         completion_tokens += 1
+        reporter.observe_cache(response_statistics)
+        if res:
+            reporter.output(1)
         if await raw_request.is_disconnected():
            print("is_disconnected!!!")
            self.model.abort_handle(handle)
@@ -3428,11 +3454,13 @@ class FastLLmCompletion:
       tool_call_info = self._parse_non_stream_tool_calls(
           result, request, finish_reason=finish_reason)
       if isinstance(tool_call_info, ErrorResponse):
+          reporter.finish(status="tool_parse_error")
           if request_id in self.conversation_handles:
               del self.conversation_handles[request_id]
           return tool_call_info
 
       if tool_call_info.tools_called:
+          reporter.tool_call(len(tool_call_info.tool_calls))
           remember = getattr(self.model, "remember_deepseek_v41_tool_output", None)
           if callable(remember):
               remember(history_raw if emit_reasoning_content else result, tool_call_info.content,
@@ -3482,6 +3510,8 @@ class FastLLmCompletion:
           del self.conversation_handles[request_id]
           # logging.info(f"Removed completed conversation from tracking: {request_id}")
 
+      reporter.finish(status="ok")
+
       return response
 
   async def _structured_output_stream(self, stream, format_spec):
@@ -3529,6 +3559,7 @@ class FastLLmCompletion:
       stop_strings = self._normalize_stop_strings(request.stop)
       stop_filter_state = {"buffer": ""}
       stopped_by_stop_string = False
+      reporter = RequestProgressReporter(request_id)
 
       # TODO: 支持request.n 和 request.echo配置
       first_iteration = True
@@ -3589,6 +3620,8 @@ class FastLLmCompletion:
         tool_call_parser = (
             self._create_function_call_parser(request) if request.tools else None
         )
+        if tool_call_parser is not None:
+            reporter.tool_parser_selected(type(tool_call_parser).__name__)
         
         completion_tokens = 0
 
@@ -3620,6 +3653,9 @@ class FastLLmCompletion:
         async for res in result_generator:
             res = self._normalize_model_delta(res)
             completion_tokens += 1
+            reporter.observe_cache(response_statistics)
+            if res:
+                reporter.output(1)
             if remember:
                 history_raw_parts.append(res)
             delta_text = res
@@ -3682,6 +3718,8 @@ class FastLLmCompletion:
                         parse_result.diagnostics)
                     logging.warning("Invalid stream tool call suppressed: %s",
                                     diagnostics)
+                if parse_result.valid_tool_calls:
+                    reporter.tool_call(len(parse_result.valid_tool_calls))
                 if parse_result.content or parse_result.valid_tool_calls:
                     delta_message = DeltaMessage(
                         content = parse_result.content,
@@ -3886,9 +3924,11 @@ class FastLLmCompletion:
           logging.info(f"Abort failed streaming request: {request_id}")
         data = self.create_streaming_error_response(
             str(e), err_type = "context_length_exceeded" if isinstance(e, PromptTooLongError) else "BadRequestError")
+        reporter.finish(status="error")
         yield f"data: {data}\n\n"
         await asyncio.sleep(0)
 
+      reporter.finish(status="ok")
       yield "data: [DONE]\n\n"
       await asyncio.sleep(0)
 
