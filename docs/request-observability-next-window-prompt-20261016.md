@@ -6,7 +6,7 @@
 
 - 源码：`/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015`
 - 分支：`fix/pstate-accesslog-silent-20261015`
-- 当前 HEAD：`052b954e74bcd470ba8465ee73d3b85860f471f2`
+- 当前 HEAD：`4ce755fe`
 - 基点：`eff034157332565b4a9e845159bd784b908a7b9f`
 - 禁止修改 `fastllm/master`，禁止 reset/clean，禁止覆盖旧 build
   `/mnt/nvme/LLM/0925/build/fastllm-master-pstate-20261014`。
