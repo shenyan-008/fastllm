@@ -6,6 +6,7 @@
 #include "utils.h"
 #include "utils/cuda_cache_budget.h"
 #include "utils/load_stage_timing.h"
+#include "utils/prefix_cache_logging.h"
 #include <sstream>
 #include <cstring>
 #include <cstdlib>
@@ -21,6 +22,48 @@
 #endif
 
 namespace fastllm {
+    void RecordRequestPrefillProgress(ResponseContext *context, int tokens) {
+        if (context != nullptr && tokens > 0) {
+            context->progressPrefillTokens += tokens;
+        }
+    }
+
+    void RecordRequestDecodeProgress(ResponseContext *context, int tokens) {
+        if (context != nullptr && tokens > 0) {
+            context->progressDecodeTokens += tokens;
+        }
+    }
+
+    void ReportRequestProgress(ResponseContext *context, const char *phase,
+                               bool force) {
+        if (context == nullptr) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (context->progressLastReport == std::chrono::steady_clock::time_point()) {
+            context->progressLastReport = now;
+        }
+        const double elapsed = std::chrono::duration<double>(
+            now - context->progressLastReport).count();
+        if (!force && elapsed < 1.0) return;
+        const double safeElapsed = std::max(elapsed, 1e-9);
+        FastllmEvent(
+            "progress", context->requestId, "progress",
+            "phase=%s elapsed_s=%.3f prefill_tokens_s=%.2f decode_tokens_s=%.2f "
+            "l1_reused_tokens=%d l2_reused_tokens=%d l3_reused_tokens=%d "
+            "prefix_lookup_ms=%.1f prefix_restore_ms=%.1f ssd_read_mib_s=%.2f "
+            "ssd_restore_tokens_s=%.2f vision_ssd_load_mib_s=%.2f",
+            phase != nullptr ? phase : "unknown", safeElapsed,
+            context->progressPrefillTokens / safeElapsed,
+            context->progressDecodeTokens / safeElapsed,
+            context->progressL1Tokens, context->progressL2Tokens,
+            context->progressL3Tokens, context->progressPrefixLookupMs,
+            context->progressPrefixRestoreMs, context->progressSsdReadMiBS,
+            context->progressSsdRestoreTokensS,
+            context->progressVisionSsdMiBS);
+        context->progressPrefillTokens = 0;
+        context->progressDecodeTokens = 0;
+        context->progressLastReport = now;
+    }
+
     namespace {
         static bool NeedRepeatPenalty(const GenerationConfig &config) {
             float diff = config.repeat_penalty - 1.0f;
@@ -441,6 +484,8 @@ namespace fastllm {
             newId++;
         }
         dicts[newId] = new ResponseContext();
+        dicts[newId]->requestId = (uint64_t)newId;
+        dicts[newId]->progressLastReport = std::chrono::steady_clock::now();
         locker.unlock();
         return newId;
     }
@@ -2652,8 +2697,9 @@ namespace fastllm {
                             float totalSpend = GetSpan(prefillStartTime, chunkEndTime);
                             float chunkSpeed = chunkSpend > 0 ? curLen / chunkSpend : 0;
                             float avgSpeed = totalSpend > 0 ? st / totalSpend : 0;
-                            printf("[Prompt] Long Prefill ... (%d/%d, %d%%). Speed: %f tokens / s.\n",
-                                   st, len, st * 100 / len, chunkSpeed);
+                            printf("[Prompt] Long Prefill ... (%d/%d, %d%%). Speed: %f tokens / s. request=%d\n",
+                                   st, len, st * 100 / len, chunkSpeed,
+                                   handles.empty() ? -1 : handles[0]);
                         }
                     }
                 } else {
@@ -2678,7 +2724,9 @@ namespace fastllm {
                             auto batchEndTime = std::chrono::system_clock::now();
                             float batchSpend = GetSpan(batchStartTime, batchEndTime);
                             float prefillSpeed = batchSpend > 0 ? prefillTokens / batchSpend : 0;
-                            printf("[Prompt] %d Tokens. Speed: %f tokens / s.\n", prefillTokens, prefillSpeed);
+                            printf("[Prompt] %d Tokens. Speed: %f tokens / s. request=%d\n",
+                                   prefillTokens, prefillSpeed,
+                                   handles.empty() ? -1 : handles[0]);
                         }
                     }
                 }
@@ -2691,10 +2739,26 @@ namespace fastllm {
 
                 // Prefill完成后立即Record，使其他请求可以尽早命中Prefix Cache
                 for (int i = 0; i < (int)handles.size(); i++) {
+                    ResponseContext *ctx = model->responseContextDict.dicts[handles[i]];
                     if (seqLens[i] > 1) {
-                        auto &ctx = *model->responseContextDict.dicts[handles[i]];
-                        if ((int)ctx.allTokens.size() >= pageLen) {
-                            ctx.TryRecordPagedCache(model);
+                        RecordRequestPrefillProgress(ctx, seqLens[i]);
+                        if (ctx->intParams["event_prefill"] == 0) {
+                            FastllmEvent("prefill", ctx->requestId, "prefill",
+                                         "tokens=%d", seqLens[i]);
+                            ctx->intParams["event_prefill"] = 1;
+                        }
+                    } else {
+                        RecordRequestDecodeProgress(ctx, std::max(1, seqLens[i]));
+                        if (ctx->intParams["event_decode"] == 0) {
+                            FastllmEvent("decode", ctx->requestId, "decode",
+                                         "phase=output");
+                            ctx->intParams["event_decode"] = 1;
+                        }
+                    }
+                    ReportRequestProgress(ctx, seqLens[i] > 1 ? "prefill" : "decode");
+                    if (seqLens[i] > 1) {
+                        if ((int)ctx->allTokens.size() >= pageLen) {
+                            ctx->TryRecordPagedCache(model);
                         }
                     }
                 }
@@ -2706,7 +2770,9 @@ namespace fastllm {
                     if (spend > 1) {
                         int logPending = (int)orders.size() - currentActivate;
                         float kvUsage = totalPages > 0 ? busyPages * 100.0f / totalPages : 0;
-                        printf("[Decode] alive = %d, pending = %d, context usages: %.1f%%, Speed: %f tokens / s.\n", currentActivate, logPending, kvUsage, (float)genTokens / spend);
+                        printf("[Decode] alive = %d, pending = %d, context usages: %.1f%%, Speed: %f tokens / s. request=%d\n",
+                               currentActivate, logPending, kvUsage, (float)genTokens / spend,
+                               handles.empty() ? -1 : handles[0]);
                         lastRecordTime = nowTime;
                         genTokens = 0;
                     }
@@ -2718,12 +2784,16 @@ namespace fastllm {
                     if (curRet == model->eos_token_id || model->eos_token_ids.find(curRet) != model->eos_token_ids.end()) {
                         ctx->isEnding = true;
                         ctx->TryRecordPagedCache(model);
+                        FastllmEvent("output", ctx->requestId, "request_finished",
+                                     "reason=eos output_tokens=%d", ctx->curTokens);
                         // printf("[Handle %d] Finished. Reason: eos token (token_id=%d), total tokens: %d.\n", handles[i], curRet, it.second->curTokens);
                     } else {
                         auto itStopTk = ctx->generationConfig.stop_token_ids.find(curRet);
                         if (itStopTk != ctx->generationConfig.stop_token_ids.end()) {
                             ctx->isEnding = true;
                             ctx->TryRecordPagedCache(model);
+                            FastllmEvent("output", ctx->requestId, "request_finished",
+                                         "reason=stop output_tokens=%d", ctx->curTokens);
                             // printf("[Handle %d] Finished. Reason: stop token (token_id=%d), total tokens: %d.\n", handles[i], curRet, it.second->curTokens);
                         }
                     }
@@ -2744,12 +2814,16 @@ namespace fastllm {
                         if (ctx->curTokens == ctx->generationConfig.output_token_limit) {
                             ctx->isEnding = true;
                             ctx->TryRecordPagedCache(model);
+                            FastllmEvent("output", ctx->requestId, "request_finished",
+                                         "reason=output_limit output_tokens=%d", ctx->curTokens);
                             // printf("[Handle %d] Finished. Reason: output token limit reached (curTokens=%d, limit=%d).\n",
                                    // handles[i], it.second->curTokens, it.second->generationConfig.output_token_limit);
                         } else if ((maxTotalLens > 0 && (int)ctx->allTokens.size() >= maxTotalLens) ||
                                    ctx->allTokens.size() >= model->max_positions) {
                             ctx->isEnding = true;
                             ctx->TryRecordPagedCache(model);
+                            FastllmEvent("output", ctx->requestId, "request_finished",
+                                         "reason=context_limit output_tokens=%d", ctx->curTokens);
                             // printf("[Handle %d] Finished. Reason: max positions reached (allTokens=%d, max_positions=%d).\n",
                                    //handles[i], (int)it.second->allTokens.size(), model->max_positions);
                         }
@@ -3203,8 +3277,9 @@ namespace fastllm {
                                         if (model->verbose) {
                                             double spend = std::chrono::duration<double>(
                                                 std::chrono::steady_clock::now() - chunkStartTime).count();
-                                            printf("[Prompt] Long Prefill ... (%d/%d, %d%%). Speed: %.2f tokens / s.\n",
-                                                   st, len, st * 100 / len, spend > 0 ? curLen / spend : 0);
+                                            printf("[Prompt] Long Prefill ... (%d/%d, %d%%). Speed: %.2f tokens / s. request=%d\n",
+                                                   st, len, st * 100 / len, spend > 0 ? curLen / spend : 0,
+                                                   handles.empty() ? -1 : handles[0]);
                                             fflush(stdout);
                                         }
                                     }
@@ -3226,8 +3301,9 @@ namespace fastllm {
                             if (model->verbose && prefillTokens > 0) {
                                 double spend = std::chrono::duration<double>(
                                     std::chrono::steady_clock::now() - prefillStartTime).count();
-                                printf("[Prompt] %d Tokens. Time: %.3f s. Speed: %.2f tokens / s.\n",
-                                       prefillTokens, spend, spend > 0 ? prefillTokens / spend : 0);
+                                printf("[Prompt] %d Tokens. Time: %.3f s. Speed: %.2f tokens / s. request=%d\n",
+                                       prefillTokens, spend, spend > 0 ? prefillTokens / spend : 0,
+                                       handles.empty() ? -1 : handles[0]);
                                 fflush(stdout);
                             }
                             if (printProfile) {
@@ -3258,7 +3334,9 @@ namespace fastllm {
                                             pending++;
                                         }
                                     }
-                                    printf("[Decode] alive = %d, pending = %d, contextLen = %d, Speed: %f tokens / s.\n", alive, pending, aliveLen, (float)genTokens / spend);
+                                    printf("[Decode] alive = %d, pending = %d, contextLen = %d, Speed: %f tokens / s. request=%d\n",
+                                           alive, pending, aliveLen, (float)genTokens / spend,
+                                           handles.empty() ? -1 : handles[0]);
                                     lastRecordTime = nowTime;
                                     genTokens = 0;
                                 }

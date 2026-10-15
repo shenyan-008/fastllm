@@ -10,6 +10,7 @@
 #include "utils/multimodal_prefix_cache.h"
 
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -76,6 +77,10 @@ namespace fastllm {
     };
 
     struct ResponseContext {
+        // Integer handle is the native request correlation id used by the
+        // scheduler logs.  Python adds its public request id to the same
+        // lifecycle, so concurrent requests remain distinguishable.
+        uint64_t requestId = 0;
         bool isEnding = false; // 代表这个请求已经处理完成了，不需要再forward了，但生成的token可能还没有被fetch
         bool isAbort = false; // 代表这个请求被中断了，也就是说不会再有人来fetch它了，那么推理完之后就可以删除这个请求了
         
@@ -113,12 +118,31 @@ namespace fastllm {
         int cacheLen = 0;
         PrefixCacheRestoreStatus prefixRestore;
 
+        // One-second progress reporter state.  These counters are diagnostic
+        // only and never participate in scheduling or cache identity.
+        std::chrono::steady_clock::time_point progressLastReport;
+        int progressPrefillTokens = 0;
+        int progressDecodeTokens = 0;
+        int progressL1Tokens = 0;
+        int progressL2Tokens = 0;
+        int progressL3Tokens = 0;
+        double progressPrefixLookupMs = 0.0;
+        double progressPrefixRestoreMs = 0.0;
+        double progressSsdReadMiBS = 0.0;
+        double progressSsdRestoreTokensS = 0.0;
+        double progressVisionSsdMiBS = 0.0;
+
         ~ResponseContext();
 
         void Init(int blocks, DataType dataType, DataType kvCacheDataType);
         void TryRecord(basellm *model);
         void TryRecordPagedCache(basellm *model);
     };
+
+    void RecordRequestPrefillProgress(ResponseContext *context, int tokens);
+    void RecordRequestDecodeProgress(ResponseContext *context, int tokens);
+    void ReportRequestProgress(ResponseContext *context, const char *phase,
+                               bool force = false);
 
     struct ResponseContextDict {
         std::mutex locker;

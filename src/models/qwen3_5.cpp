@@ -10944,6 +10944,10 @@ namespace fastllm {
         if (requireDFlash) {
             PrefixCacheDebug("[Qwen3.5 DFlash2] prefix cache restored: tokens=%d, draft_kv_tokens=%d.\n",
                    cachedLen, restoredDFlashCacheTokens);
+            FastllmEvent("cache", context != nullptr ? context->requestId : 0,
+                         "dflash_cache_seeded",
+                         "tokens=%d draft_kv_tokens=%d", cachedLen,
+                         restoredDFlashCacheTokens);
         }
         return true;
     }
@@ -24103,16 +24107,23 @@ namespace fastllm {
                 // 【监控口径统一 2026-10-05，用户令"终端直接打印命中来自哪一层"】
                 // tier=L1(GPU) = 显存页池命中：不碰主机内存、不碰 SSD。
                 // 同格式另见 L2（`qwen3_5_persistent.inc:1485`）与 L3（同文件 `:1492`）。
+                bool reportL1 =
+                    ctx->prefixRestore.tier != PrefixCacheRestoreStatus::Host &&
+                    ctx->prefixRestore.tier != PrefixCacheRestoreStatus::SSD;
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
                 // The persistent adapter already reports the actual adopted
                 // tier once. Report here only when that adapter is absent.
-                if (!model->persistentPrefixCache)
+                reportL1 = reportL1 && !model->persistentPrefixCache;
 #endif
-                if (ctx->prefixRestore.tier != PrefixCacheRestoreStatus::Host &&
-                    ctx->prefixRestore.tier != PrefixCacheRestoreStatus::SSD)
-                    PrefixCacheInfo("[PrefixCache] hit: tier=L1(GPU) tokens=%d input=%d rate=%.1f%% image=%d.\n",
-                           cachedLen, ctx->inputTokens, 100.0 * cachedLen / inputTokens,
+                if (reportL1) {
+                    PrefixCacheInfo("[PrefixCache] request=%llu hit: tier=L1(GPU) tokens=%d input=%d rate=%.1f%% image=%d.\n",
+                           (unsigned long long)ctx->requestId, cachedLen, ctx->inputTokens,
+                           100.0 * cachedLen / inputTokens,
                            ctx->multimodalInput.empty() ? 0 : 1);
+                    ctx->progressL1Tokens = std::max(ctx->progressL1Tokens, cachedLen);
+                    FastllmEvent("cache", ctx->requestId, "prefix_cache_restore",
+                                 "tier=L1(GPU) reused_tokens=%d", cachedLen);
+                }
             }
             if (model->verbose) {
                 PrefixCacheDebug("[Qwen3.5 MTP] prefix cache hit: tokens=%d.\n", cachedLen);
@@ -25577,8 +25588,9 @@ namespace fastllm {
                                 float totalSpend = GetSpan(prefillStartTime, chunkEndTime);
                                 float chunkSpeed = chunkSpend > 0 ? curLen / chunkSpend : 0;
                                 (void)totalSpend;
-                                printf("[Prompt] Long Prefill ... (%d/%d, %d%%). Speed: %f tokens / s.\n",
-                                       st, len, st * 100 / len, chunkSpeed);
+                                printf("[Prompt] Long Prefill ... (%d/%d, %d%%). Speed: %f tokens / s. request=%d\n",
+                                       st, len, st * 100 / len, chunkSpeed,
+                                       handles.empty() ? -1 : handles[0]);
                             }
                         }
                         if (longPrefillDFlashSeeded) {
@@ -25788,8 +25800,9 @@ namespace fastllm {
                             auto batchEndTime = std::chrono::system_clock::now();
                             float batchSpend = GetSpan(batchStartTime, batchEndTime);
                             float prefillSpeed = batchSpend > 0 ? prefillTokens / batchSpend : 0;
-                            printf("[Prompt] %d Tokens. Speed: %f tokens / s.\n",
-                                   prefillTokens, prefillSpeed);
+                            printf("[Prompt] %d Tokens. Speed: %f tokens / s. request=%d\n",
+                                   prefillTokens, prefillSpeed,
+                                   handles.empty() ? -1 : handles[0]);
                             fflush(stdout);
                             // 口径修正（2026-10-04，用户批准）：[Decode] 的计时秒表在服务循环入口
                             // 起算，会把**本请求自己的 SSD 导入 + prefill** 一起算进第一个窗口
@@ -25848,6 +25861,38 @@ namespace fastllm {
                     }
                 }
 
+                // Correlated per-request progress is emitted independently of
+                // Uvicorn's response headers.  The counters are diagnostic
+                // only; scheduler decisions remain unchanged.
+                for (int i = 0; i < (int)handles.size(); i++) {
+                    auto contextIt = model->responseContextDict.dicts.find(handles[i]);
+                    if (contextIt == model->responseContextDict.dicts.end()) continue;
+                    ResponseContext *ctx = contextIt->second;
+                    const int prefillTokens = i < (int)seqLens.size() && seqLens[i] > 1 ?
+                        seqLens[i] : 0;
+                    int decodeTokens = 0;
+                    if (i < (int)acceptedTokenLists.size()) {
+                        decodeTokens = (int)acceptedTokenLists[i].size();
+                    }
+                    if (prefillTokens > 0) {
+                        RecordRequestPrefillProgress(ctx, prefillTokens);
+                        if (ctx->intParams["event_prefill"] == 0) {
+                            FastllmEvent("prefill", ctx->requestId, "prefill",
+                                         "tokens=%d", prefillTokens);
+                            ctx->intParams["event_prefill"] = 1;
+                        }
+                    }
+                    if (decodeTokens > 0) {
+                        RecordRequestDecodeProgress(ctx, decodeTokens);
+                        if (ctx->intParams["event_decode"] == 0) {
+                            FastllmEvent("decode", ctx->requestId, "decode",
+                                         "phase=output");
+                            ctx->intParams["event_decode"] = 1;
+                        }
+                    }
+                    ReportRequestProgress(ctx, prefillTokens > 0 ? "prefill" : "decode");
+                }
+
                 if (model->verbose) {
                     for (auto &tokens : acceptedTokenLists) {
                         genTokens += (int)tokens.size();
@@ -25857,9 +25902,10 @@ namespace fastllm {
                     if (spend > 1) {
                         int logPending = (int)orders.size() - currentActivate;
                         float kvUsage = totalPages > 0 ? busyPages * 100.0f / totalPages : 0;
-                        printf("[Decode] alive = %d, pending = %d, context usages: %.1f%%, Speed: %f tokens / s.\n",
+                        printf("[Decode] alive = %d, pending = %d, context usages: %.1f%%, Speed: %f tokens / s. request=%d\n",
                                currentActivate, logPending, kvUsage,
-                               spend > 0 ? (float)genTokens / spend : 0.0f);
+                               spend > 0 ? (float)genTokens / spend : 0.0f,
+                               handles.empty() ? -1 : handles[0]);
                         fflush(stdout);
                         lastRecordTime = nowTime;
                         genTokens = 0;
@@ -25899,6 +25945,8 @@ namespace fastllm {
                                 ctx->TryRecordPagedCache(model);
                             }
                             eraseMtpCache(ctx);
+                            FastllmEvent("output", ctx->requestId, "request_finished",
+                                         "reason=eos output_tokens=%d", ctx->curTokens);
                             break;
                         }
                         auto itStopTk = ctx->generationConfig.stop_token_ids.find(curRet);
@@ -25908,6 +25956,8 @@ namespace fastllm {
                                 ctx->TryRecordPagedCache(model);
                             }
                             eraseMtpCache(ctx);
+                            FastllmEvent("output", ctx->requestId, "request_finished",
+                                         "reason=stop output_tokens=%d", ctx->curTokens);
                             break;
                         }
 
@@ -25926,6 +25976,8 @@ namespace fastllm {
                                 ctx->TryRecordPagedCache(model);
                             }
                             eraseMtpCache(ctx);
+                            FastllmEvent("output", ctx->requestId, "request_finished",
+                                         "reason=output_limit output_tokens=%d", ctx->curTokens);
                         } else if (ctx->allTokens.size() >= model->max_positions ||
                                    (model->kvMemConfig.enabled && ctx->allTokens.size() >= (size_t)maxTotalLens)) {
                             ctx->isEnding = true;
@@ -25933,6 +25985,8 @@ namespace fastllm {
                                 ctx->TryRecordPagedCache(model);
                             }
                             eraseMtpCache(ctx);
+                            FastllmEvent("output", ctx->requestId, "request_finished",
+                                         "reason=context_limit output_tokens=%d", ctx->curTokens);
                         }
                         if (ctx->isEnding) {
                             break;
@@ -28253,7 +28307,8 @@ namespace fastllm {
                                          bool isVideo,
                                          Data &features,
                                          std::vector<std::vector<int>> &gridThwList,
-                                         const Data *imageCacheKeys) {
+                                         const Data *imageCacheKeys,
+                                         ResponseContext *context) {
         gridThwList.clear();
         features = Data();
         if (rawInputs.empty()) {
@@ -28308,6 +28363,10 @@ namespace fastllm {
         int totalFeatureCount = 0;
 
         ImageEmbeddingCache *imageCache = nullptr;
+        if (context != nullptr) {
+            FastllmEvent("vision", context->requestId, "vision_cache_lookup",
+                         "phase=begin images=%zu", rawInputs.size());
+        }
         if (!isVideo && imageCacheKeys != nullptr && imageCacheKeys->cpuData != nullptr &&
             imageCacheKeys->dataType == DataType::INT32 &&
             imageCacheKeys->dims == std::vector<int>({(int)rawInputs.size(), 8})) {
@@ -28344,7 +28403,13 @@ namespace fastllm {
                 if (cached > 0) {
                     totalFeatureCount += (int)(cached / vision_out_hidden_size);
                     if (this->verbose) {
-                        printf("[Vision] Image embedding cache hit (%zu bytes).\n", cached * sizeof(float));
+                        printf("[Vision] request=%llu Image embedding cache hit (%zu bytes).\n",
+                               context != nullptr ? (unsigned long long)context->requestId : 0ULL,
+                               cached * sizeof(float));
+                    }
+                    if (context != nullptr) {
+                        FastllmEvent("vision", context->requestId, "vision_cache_restore",
+                                     "tier=L1(GPU/RAM) bytes=%zu", cached * sizeof(float));
                     }
                     continue;
                 }
@@ -29312,7 +29377,8 @@ namespace fastllm {
                 bool stored = imageCache->Put(
                     imageCacheKey, mergedFeatures.data() + featureStart, count);
                 if (this->verbose) {
-                    printf("[Vision] Image embedding cache miss (%s; %zu/%zu bytes).\n",
+                    printf("[Vision] request=%llu Image embedding cache miss (%s; %zu/%zu bytes).\n",
+                           context != nullptr ? (unsigned long long)context->requestId : 0ULL,
                            stored ? "stored" : "uncached",
                            imageCache->SizeBytes(), imageCache->Capacity());
                 }
@@ -36300,7 +36366,8 @@ namespace fastllm {
                 Data key(DataType::INT32, {1, 8}, DataDevice::CPU, allKeys->cpuData + item * 32);
                 Data itemFeatures;
                 std::vector<std::vector<int>> itemGrids;
-                EncodeVisualItems({rawImageIt->second[item]}, &grid, false, itemFeatures, itemGrids, &key);
+                EncodeVisualItems({rawImageIt->second[item]}, &grid, false, itemFeatures, itemGrids, &key,
+                                  context);
                 itemFeatures.ToDevice(DataDevice::CPU);
                 const int skip = std::max(0, prefixTokens - span.begin);
                 const float *rows = (const float*)itemFeatures.cpuData;
@@ -36324,14 +36391,17 @@ namespace fastllm {
                 imageFeatures,
                 imageGridThwList,
                 (imageCacheIt != multimodalInput.end() && !imageCacheIt->second.empty()) ?
-                    imageCacheIt->second[0] : nullptr
+                    imageCacheIt->second[0] : nullptr,
+                context
             );
             EncodeVisualItems(
                 rawVideoIt != multimodalInput.end() ? rawVideoIt->second : std::vector<Data*>(),
                 (videoGridIt != multimodalInput.end() && !videoGridIt->second.empty()) ? videoGridIt->second[0] : nullptr,
                 true,
                 videoFeatures,
-                videoGridThwList
+                videoGridThwList,
+                nullptr,
+                context
             );
 
             Data computedMmTokenTypeIds, computedMropePositionIds, computedMropePositionDelta;

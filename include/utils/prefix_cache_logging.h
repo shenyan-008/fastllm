@@ -4,6 +4,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
+#include <mutex>
 #include <string>
 
 namespace fastllm {
@@ -56,6 +58,30 @@ inline void PrefixCacheDebug(const char *format, ...) {
     va_start(args, format);
     std::vfprintf(stdout, format, args);
     va_end(args);
+    std::fflush(stdout);
+}
+
+// Structured event lines stay plain text on stdout.  The optional terminal
+// colorizer consumes the category marker on a separate channel, so server.log
+// never receives ANSI escape sequences.  Keeping the whole line under one
+// mutex also prevents concurrent scheduler/read-worker writes from interleaving
+// their request identifiers and measurements.
+inline void FastllmEvent(const char *category, uint64_t requestId,
+                         const char *event, const char *format = nullptr, ...) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> guard(mutex);
+    std::fprintf(stdout, "[fastllm-event] category=%s request=%llu event=%s",
+                 category != nullptr ? category : "startup",
+                 (unsigned long long)requestId,
+                 event != nullptr ? event : "log");
+    if (format != nullptr && format[0] != '\0') {
+        std::fputc(' ', stdout);
+        va_list args;
+        va_start(args, format);
+        std::vfprintf(stdout, format, args);
+        va_end(args);
+    }
+    std::fputc('\n', stdout);
     std::fflush(stdout);
 }
 
