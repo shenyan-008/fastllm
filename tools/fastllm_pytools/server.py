@@ -23,6 +23,7 @@ from .util import make_normal_parser
 from .util import add_server_args
 from .util import apply_page_size_default
 from .startup_progress import StartupProgressReporter
+from .pstate_controller import PStateAccessLogMiddleware, install_pstate_access_log_filter
 global fastllm_completion
 global fastllm_embed
 global fastllm_reranker
@@ -417,6 +418,7 @@ def _fastllm_server(args, startup_progress):
     
     apply_page_size_default(args)
     init_logging()
+    logging.info("[fastllm-event] category=startup request=server event=server_starting")
     logging.info(args)
     # Materialize API serving high-water scratch before automatic KV sizing.
     # Real CUDA allocations are frozen only when FASTLLM_CUDA_MEM_CHECK is
@@ -466,8 +468,11 @@ def _fastllm_server(args, startup_progress):
         graceful_shutdown_timeout = int(os.getenv("FASTLLM_SHUTDOWN_GRACEFUL_TIMEOUT_S", "20"))
     except ValueError:
         graceful_shutdown_timeout = 20
-    config = uvicorn.Config(app, host = args.host, port = args.port,
+    # Wrap outside FastAPI's middleware stack: Uvicorn emits access logs
+    # synchronously when this outer ASGI send forwards response headers.
+    config = uvicorn.Config(PStateAccessLogMiddleware(app), host = args.host, port = args.port,
                             timeout_graceful_shutdown=max(1, graceful_shutdown_timeout))
+    install_pstate_access_log_filter()
     startup_progress.progress("server_starting", 1, 1)
     global pstate_controller
     pstate_controller = None
