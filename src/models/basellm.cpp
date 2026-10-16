@@ -3302,10 +3302,23 @@ namespace fastllm {
                                 } else {
                                     auto context = model->responseContextDict.dicts.begin()->second;
                                     if (context->multimodalInput.size() > 0) {
+                                        const auto multimodalForwardBegin =
+                                            std::chrono::steady_clock::now();
+                                        FastllmEvent(
+                                            "prefill", context->requestId,
+                                            "multimodal_forward_begin",
+                                            "input_tokens=%d", (int)inputIds.Count(0));
                                         ret = model->ForwardMultimodal(inputIds,
                                                             attentionMasks[0] == nullptr ? Data() : *attentionMasks[0],
                                                             *positionIds[0], *pastKeyValue1, context->multimodalInput,
                                                            context->generationConfig, tokensManager, &logits);
+                                        FastllmEvent(
+                                            "prefill", context->requestId,
+                                            "multimodal_forward_end",
+                                            "elapsed_ms=%.3f output_rows=%zu",
+                                            std::chrono::duration<double, std::milli>(
+                                                std::chrono::steady_clock::now() - multimodalForwardBegin).count(),
+                                            ret.size());
                                     } else {
                                         ret = std::vector <int> {model->Forward(inputIds,
                                                                         attentionMasks[0] == nullptr ? Data() : *attentionMasks[0],

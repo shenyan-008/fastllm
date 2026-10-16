@@ -28319,6 +28319,11 @@ namespace fastllm {
         if (rawInputs.empty()) {
             return;
         }
+        const auto visionStageBegin = std::chrono::steady_clock::now();
+        if (context != nullptr) {
+            FastllmEvent("vision", context->requestId, "vision_encode_begin",
+                         "images=%zu video=%d", rawInputs.size(), isVideo ? 1 : 0);
+        }
         // Isolate both CPU and explicit CUDA vision from the text executor.
         // Restore the calling thread's CUDA device after initial weight moves
         // and encoding as well, including exceptional exits.
@@ -28336,7 +28341,14 @@ namespace fastllm {
 #endif
             }
         } visionExecutorScope;
+        const auto visionPrepareBegin = std::chrono::steady_clock::now();
         PrepareVision();
+        if (context != nullptr) {
+            const double prepareMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - visionPrepareBegin).count();
+            FastllmEvent("vision", context->requestId, "vision_prepare_end",
+                         "elapsed_ms=%.3f", prepareMs);
+        }
 #ifdef USE_CUDA
         CudaWorkspaceScope workspaceScope(visionWorkspace);
 #endif
@@ -28366,6 +28378,8 @@ namespace fastllm {
         const float attnScale = powf((float) vision_head_dim, -0.5f);
         std::vector<float> mergedFeatures;
         int totalFeatureCount = 0;
+        int visionCacheHits = 0;
+        int visionCacheMisses = 0;
 
         ImageEmbeddingCache *imageCache = nullptr;
         if (context != nullptr) {
@@ -28404,8 +28418,10 @@ namespace fastllm {
                 // and processor settings. Keep all 256 bits, outside token IDs.
                 imageCacheKey.assign((const char*)imageCacheKeys->cpuData + mediaIndex * 32, 32);
                 imageCacheKey += std::to_string((int)this->dataType);
+                const auto visionLookupBegin = std::chrono::steady_clock::now();
                 size_t cached = imageCache->Append(imageCacheKey, mergedFeatures);
                 if (cached > 0) {
+                    visionCacheHits++;
                     totalFeatureCount += (int)(cached / vision_out_hidden_size);
                     if (this->verbose) {
                         printf("[Vision] Image embedding cache hit (%zu bytes).\n", cached * sizeof(float));
@@ -28413,8 +28429,22 @@ namespace fastllm {
                     if (context != nullptr) {
                         FastllmEvent("vision", context->requestId, "vision_cache_restore",
                                      "tier=L1(GPU/RAM) bytes=%zu", cached * sizeof(float));
+                        FastllmEvent(
+                            "vision", context->requestId, "vision_cache_lookup_result",
+                            "hit=1 lookup_ms=%.3f bytes=%zu",
+                            std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - visionLookupBegin).count(),
+                            cached * sizeof(float));
                     }
                     continue;
+                }
+                visionCacheMisses++;
+                if (context != nullptr) {
+                    FastllmEvent(
+                        "vision", context->requestId, "vision_cache_lookup_result",
+                        "hit=0 lookup_ms=%.3f",
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - visionLookupBegin).count());
                 }
             }
             size_t featureStart = mergedFeatures.size();
@@ -29415,6 +29445,14 @@ namespace fastllm {
             fflush(stdout);
         }
 #endif
+        if (context != nullptr) {
+            FastllmEvent(
+                "vision", context->requestId, "vision_encode_end",
+                "elapsed_ms=%.3f features=%d cache_hits=%d cache_misses=%d",
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - visionStageBegin).count(),
+                totalFeatureCount, visionCacheHits, visionCacheMisses);
+        }
     }
 
     void Qwen3_5Model::BuildMultimodalPositionData(const Data &inputIds,
