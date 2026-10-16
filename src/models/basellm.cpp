@@ -45,6 +45,14 @@ namespace fastllm {
             now - context->progressLastReport).count();
         if (!force && elapsed < 1.0) return;
         const double safeElapsed = std::max(elapsed, 1e-9);
+        const char *effectivePhase = phase != nullptr ? phase : "unknown";
+        if (context->progressPrefillTokens > 0 && context->progressDecodeTokens > 0) {
+            effectivePhase = "mixed";
+        } else if (context->progressDecodeTokens > 0) {
+            effectivePhase = "decode";
+        } else if (context->progressPrefillTokens > 0) {
+            effectivePhase = "prefill";
+        }
         int effectiveReused = 0;
         for (const auto &segment : context->cacheSegments)
             effectiveReused += std::max(0, segment.effectiveReusedTokens);
@@ -55,7 +63,7 @@ namespace fastllm {
                 "l1_reused_tokens=%d l2_reused_tokens=%d l3_reused_tokens=%d "
                 "effective_reused_tokens=%d prefix_lookup_ms=%.1f prefix_restore_ms=%.1f "
                 "ssd_read_mib_s=%.2f ssd_restore_tokens_s=%.2f vision_ssd_load_mib_s=%.2f",
-                phase != nullptr ? phase : "unknown", safeElapsed,
+                effectivePhase, safeElapsed,
                 context->progressPrefillTokens / safeElapsed,
                 context->progressDecodeTokens / safeElapsed,
                 context->progressL1Tokens, context->progressL2Tokens,
@@ -69,7 +77,7 @@ namespace fastllm {
                 "progress", context->requestId, "progress",
                 "phase=%s elapsed_s=%.3f prefill_tokens_s=%.2f output_tokens_s=%.2f "
                 "effective_reused_tokens=%d",
-                phase != nullptr ? phase : "unknown", safeElapsed,
+                effectivePhase, safeElapsed,
                 context->progressPrefillTokens / safeElapsed,
                 context->progressDecodeTokens / safeElapsed, effectiveReused);
         }
