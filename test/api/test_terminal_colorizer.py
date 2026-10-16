@@ -48,6 +48,31 @@ class TerminalColorizerTest(unittest.TestCase):
         self.assertEqual(log.getvalue(), "".join(source))
         self.assertEqual(terminal.getvalue(), "".join(source))
 
+    def test_debug_keeps_startup_plain_until_uvicorn_ready(self):
+        source = [
+            "[Fastllm] loading model\n",
+            "INFO:     Uvicorn running on http://0.0.0.0:8080 (Press CTRL+C to quit)\n",
+            "[fastllm-event] category=error request=9 event=failed\n",
+        ]
+        log = io.StringIO()
+        terminal = io.StringIO()
+        process_lines(source, log, terminal, "debug")
+        self.assertEqual(strip_ansi(terminal.getvalue()), log.getvalue())
+        self.assertNotIn("\033[", terminal.getvalue().split(source[1])[0])
+        self.assertIn("\033[", terminal.getvalue().split(source[1], 1)[1])
+
+    def test_raw_stream_preserves_input_before_plain_projection(self):
+        source = [
+            "startup\033[31m-red\033[0m\n",
+            "INFO:     Uvicorn running on http://0.0.0.0:8080\n",
+            "[fastllm-event] source=native category=output request=1 event=request_finished\n",
+        ]
+        log = io.StringIO()
+        raw = io.StringIO()
+        process_lines(source, log, None, "debug", raw)
+        self.assertEqual(raw.getvalue(), "".join(source))
+        self.assertNotIn("\033[", log.getvalue())
+
     def test_user_mode_filters_internal_lines(self):
         self.assertTrue(user_line_allowed(
             "[fastllm-event] category=cache request=1 event=cache_result source_tier=L1\n"))

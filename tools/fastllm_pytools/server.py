@@ -231,6 +231,9 @@ class FastLLMUvicornServer(uvicorn.Server):
         if self.started and not self.should_exit:
             from .llm import disable_cuda_malloc
             disable_cuda_malloc()
+            controller = globals().get("pstate_controller")
+            if controller is not None:
+                controller.mark_ready()
             if self.startup_progress is not None:
                 self.startup_progress.ready()
 
@@ -380,7 +383,11 @@ def _start_pstate_controller(port: int):
     config = PStateConfig.from_env(f"http://127.0.0.1:{port}/metrics")
     if config is None:
         return None
-    controller = PStateController(config)
+    completion = globals().get("fastllm_completion")
+    native_model = getattr(completion, "model", None)
+    provider = getattr(native_model, "next_observation_sequence", None)
+    controller = PStateController(
+        config, sequence_provider=provider if callable(provider) else None)
     if controller.start():
         return controller
     return None

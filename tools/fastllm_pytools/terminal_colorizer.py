@@ -153,12 +153,29 @@ def process_lines(
     log_stream: TextIO,
     terminal_stream: TextIO | None = None,
     mode: str | None = None,
+    raw_stream: TextIO | None = None,
 ) -> None:
-    """Write plain lines to *log_stream* and colored lines to the terminal."""
+    """Write plain lines, an optional exact raw stream, and terminal output."""
 
     mode = observability_mode(mode)
+    ready = False
     for line in lines:
+        if raw_stream is not None:
+            raw_stream.write(line)
+            raw_stream.flush()
         plain = strip_ansi(line)
+        if mode == "debug" and not ready:
+            # Startup is an untouched FastLLM stream. Uvicorn logs this marker
+            # from Server.startup before the subclass startup hook returns;
+            # only subsequent lines belong to the debug presentation channel.
+            log_stream.write(plain)
+            log_stream.flush()
+            if terminal_stream is not None:
+                terminal_stream.write(plain)
+                terminal_stream.flush()
+            if "Uvicorn running on " in plain:
+                ready = True
+            continue
         if mode == "user" and not user_line_allowed(plain):
             continue
         log_stream.write(plain)
@@ -171,6 +188,11 @@ def process_lines(
 def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--log", required=True, help="plain-text log path")
+    parser.add_argument(
+        "--raw-log",
+        default=None,
+        help="optional raw input stream; preserves every incoming line before ANSI stripping",
+    )
     parser.add_argument("--tty", default="/dev/tty", help="terminal device (default: /dev/tty)")
     parser.add_argument(
         "--mode",
@@ -190,13 +212,20 @@ def _main(argv: list[str] | None = None) -> int:
     interrupted = False
     try:
         with open(args.log, "a", encoding="utf-8", buffering=1) as log:
+            raw = (
+                open(args.raw_log, "a", encoding="utf-8", buffering=1)
+                if args.raw_log else None
+            )
             try:
-                process_lines(sys.stdin, log, terminal, args.mode)
+                process_lines(sys.stdin, log, terminal, args.mode, raw)
             except KeyboardInterrupt:
                 # SIGINT is expected when the foreground server is stopped.
                 # Return its conventional status without printing a traceback
                 # into the user's terminal or plain-text server.log.
                 interrupted = True
+            finally:
+                if raw is not None:
+                    raw.close()
     finally:
         if terminal is not None:
             terminal.close()

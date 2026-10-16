@@ -14,6 +14,7 @@ class RequestProgressTest(unittest.TestCase):
         reporter = RequestProgressReporter(
             "req-1", emit=events.append, clock=lambda: now[0], interval_s=1.0)
         reporter.received(path="/v1/chat/completions")
+        self.assertIn("source=python", events[0])
         reporter.prefill(100)
         now[0] = 1.0
         reporter.output(4)

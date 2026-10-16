@@ -42,6 +42,7 @@
 - `FASTLLM_OBSERVABILITY_MODE=off` 为默认，保持既有 FastLLM 行为、字段和输出顺序；运行时终端/日志文案统一使用英文，用户输入和模型对话模板不翻译。
 - `user` 是基于 raw/debug 原始时间线的显示投影，只提取真实缓存来源/命中 token、SSD 速度、预填充、解码/输出、工具、完成和错误数据并着色；不得自行推算、合并或伪造数值。
 - `debug` 必须保存并显示完整原始底层时间线，用于后续所有问题排查；原始事件不得被 user 过滤器提前删除、重排或改写。
+- `debug` 只从 `INFO:     Uvicorn running on ...` 行之后启用推理诊断；该行之前的模型加载、warmup、DFlash、KV、Prefix/SSD 和启动日志必须原样透传且不着色。
 - 加载阶段（模型、GPU、warmup、DFlash、KV、Prefix/SSD 初始化）在所有模式下原样透传；只在 ready 后生成 user 推理投影。
 - raw 事件必须保留 `seq`、单调时间、source、public request id、native handle（如有）和原始字段。
 - L1/L2/L3/MISS 必须显示真实来源、提升目标、有效复用 token；同一 token 不得重复计数；SSD 必须记录真实 lookup/read/restore/promote 耗时和速度。

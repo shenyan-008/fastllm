@@ -165,7 +165,7 @@ inline void FastllmEvent(const char *category, uint64_t requestId,
     const uint64_t timestamp = FastllmObservationTimestampNs();
     const std::string publicId = FastllmPublicRequestId(requestId);
     std::fprintf(stdout, "[fastllm-event] seq=%llu timestamp_monotonic_ns=%llu "
-                         "category=%s request=%llu native_handle=%llu",
+                         "source=native category=%s request=%llu native_handle=%llu",
                  (unsigned long long)seq, (unsigned long long)timestamp,
                  category != nullptr ? category : "startup",
                  (unsigned long long)requestId,

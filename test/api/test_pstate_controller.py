@@ -72,6 +72,26 @@ class PStateControllerTest(unittest.TestCase):
         self.assertEqual(controller.pstate_for_mode("idle"), 8)
         self.assertEqual(controller.pstate_for_mode("active"), 16)
 
+    def test_debug_pstate_events_start_after_ready(self):
+        config = PStateConfig(gpu_ids="0", low=8, high=16)
+        controller = PStateController(config)
+        backend = type("FakeBackend", (), {
+            "set_pstate": lambda self, pstate: None,
+            "close": lambda self: None,
+        })()
+        with patch.dict(os.environ, {"FASTLLM_OBSERVABILITY_MODE": "debug"}, clear=False), \
+             patch("fastllm_pytools.pstate_controller.NvApiPStateBackend", return_value=backend):
+            with self.assertLogs("fastllm_pytools.pstate_controller", level="INFO") as startup_logs:
+                self.assertTrue(controller.start())
+            self.assertTrue(any("FastLLM P-State controller enabled" in line for line in startup_logs.output))
+            controller.mark_ready()
+            with self.assertLogs("fastllm_pytools.pstate_controller", level="INFO") as ready_logs:
+                controller._set_mode("idle")
+            self.assertTrue(any("[fastllm-event] seq=" in line for line in ready_logs.output))
+            self.assertTrue(any("timestamp_monotonic_ns=" in line for line in ready_logs.output))
+            self.assertTrue(any("native_handle=none" in line for line in ready_logs.output))
+        controller.stop()
+
     def test_idle_mode_returns_to_active_on_request(self):
         class FakeBackend:
             def __init__(self):

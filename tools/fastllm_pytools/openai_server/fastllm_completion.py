@@ -3416,8 +3416,9 @@ class FastLLmCompletion:
         result += res
         completion_tokens += 1
         reporter.observe_cache(response_statistics)
-        if res:
-            reporter.output(1)
+        # Count every backend token delta, including an empty text delta.
+        # API usage and native output accounting use the same contract.
+        reporter.output(1)
         if await raw_request.is_disconnected():
            print("is_disconnected!!!")
            self.model.abort_handle(handle)
@@ -3456,7 +3457,9 @@ class FastLLmCompletion:
       tool_call_info = self._parse_non_stream_tool_calls(
           result, request, finish_reason=finish_reason)
       if isinstance(tool_call_info, ErrorResponse):
-          reporter.finish(status="tool_parse_error")
+          reporter.finish(
+              status="tool_parse_error",
+              output_tokens=usage.completion_tokens or 0)
           if request_id in self.conversation_handles:
               del self.conversation_handles[request_id]
           return tool_call_info
@@ -3512,7 +3515,8 @@ class FastLLmCompletion:
           del self.conversation_handles[request_id]
           # logging.info(f"Removed completed conversation from tracking: {request_id}")
 
-      reporter.finish(status="ok")
+      reporter.finish(
+          status="ok", output_tokens=usage.completion_tokens or 0)
 
       return response
 
@@ -3657,8 +3661,8 @@ class FastLLmCompletion:
             res = self._normalize_model_delta(res)
             completion_tokens += 1
             reporter.observe_cache(response_statistics)
-            if res:
-                reporter.output(1)
+            # Count every backend token delta, including an empty text delta.
+            reporter.output(1)
             if remember:
                 history_raw_parts.append(res)
             delta_text = res
@@ -3927,11 +3931,14 @@ class FastLLmCompletion:
           logging.info(f"Abort failed streaming request: {request_id}")
         data = self.create_streaming_error_response(
             str(e), err_type = "context_length_exceeded" if isinstance(e, PromptTooLongError) else "BadRequestError")
-        reporter.finish(status="error")
+        reporter.finish(
+            status="error",
+            output_tokens=int(response_statistics.get("output_tokens", 0) or 0))
         yield f"data: {data}\n\n"
         await asyncio.sleep(0)
 
-      reporter.finish(status="ok")
+      reporter.finish(
+          status="ok", output_tokens=usage.completion_tokens or 0)
       yield "data: [DONE]\n\n"
       await asyncio.sleep(0)
 

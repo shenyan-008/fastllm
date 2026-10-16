@@ -129,6 +129,8 @@ FASTLLM_OBSERVABILITY_MODE=debug  # 加载原样；推理原始底层数据原�
 
 `off` 保持原有行为、字段和输出顺序；所有 FastLLM 运行时终端与日志文案统一使用英文。用户输入、模型输出和对话模板中的中文属于数据，不在此规则内。
 
+`debug` 的终端诊断边界是 `INFO:     Uvicorn running on ...`：该行之前只原样透传启动日志，不过滤、不重排、不着色；该行之后才显示完整推理 raw timeline。
+
 `user` 模式不是另一套数据源，而是 raw timeline 的展示投影。它可以提取缓存命中 token、SSD 速度、prefill/output 速度和完成状态，但所有数字必须能追溯到一条原始事件。
 
 `debug` 模式显示完整原始事件，包括 `seq`、时间戳、native handle、scheduler、DFlash 和所有底层字段。

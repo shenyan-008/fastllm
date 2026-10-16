@@ -18,7 +18,9 @@ import subprocess
 import threading
 import time
 import urllib.request
-from typing import Mapping
+from typing import Callable, Mapping
+
+from .request_progress import next_observation_sequence
 
 logger = logging.getLogger(__name__)
 
@@ -339,8 +341,13 @@ class NvApiPStateBackend:
 class PStateController:
     """Switch between driver-auto and an idle P8-capable state range."""
 
-    def __init__(self, config: PStateConfig) -> None:
+    def __init__(
+        self,
+        config: PStateConfig,
+        sequence_provider: Callable[[], int | None] | None = None,
+    ) -> None:
         self.config = config
+        self._sequence_provider = sequence_provider
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._backend: NvApiPStateBackend | None = None
@@ -354,6 +361,7 @@ class PStateController:
         self._warned_metrics = False
         self._warned_util = False
         self._started = False
+        self._ready = False
 
     @property
     def started(self) -> bool:
@@ -362,6 +370,24 @@ class PStateController:
     @property
     def mode(self) -> str | None:
         return self._mode
+
+    @property
+    def ready(self) -> bool:
+        return self._ready
+
+    def mark_ready(self) -> None:
+        """Allow structured P-State events after Uvicorn announces readiness."""
+
+        self._ready = True
+
+    def _structured_event(self, event: str, fields: str) -> str:
+        seq = next_observation_sequence(self._sequence_provider)
+        return (
+            f"[fastllm-event] seq={seq} "
+            f"timestamp_monotonic_ns={time.monotonic_ns()} "
+            "source=python category=pstate request=controller native_handle=none "
+            f"event={event} {fields}"
+        )
 
     def pstate_for_mode(self, mode: str) -> int:
         if mode not in ("active", "idle"):
@@ -393,7 +419,7 @@ class PStateController:
         )
         self._thread.start()
         self._started = True
-        if _observability_mode() == "off":
+        if not self._ready or _observability_mode() == "off":
             logger.info(
                 "FastLLM P-State controller enabled: gpus=%s idle=%ss confirm=%ss util<%s%%",
                 self.config.gpu_ids,
@@ -402,13 +428,14 @@ class PStateController:
                 self.config.util_threshold,
             )
         else:
-            logger.info(
-                "[fastllm-event] category=pstate request=controller event=pstate_enabled gpus=%s idle=%ss confirm=%ss util<%s%%",
-                self.config.gpu_ids,
-                self.config.idle_timeout_s,
-                self.config.confirm_s,
-                self.config.util_threshold,
-            )
+            logger.info(self._structured_event(
+                "pstate_enabled",
+                "gpus=%s idle=%ss confirm=%ss util<%s%%" % (
+                    self.config.gpu_ids,
+                    self.config.idle_timeout_s,
+                    self.config.confirm_s,
+                    self.config.util_threshold,
+                )))
         return True
 
     def stop(self) -> None:
@@ -425,6 +452,7 @@ class PStateController:
                     backend.close()
             self._mode = None
         self._started = False
+        self._ready = False
 
     def notify_request(self) -> None:
         """Reset idle state and synchronously restore driver-auto mode."""
@@ -445,12 +473,11 @@ class PStateController:
             pstate = self.pstate_for_mode(mode)
             self._backend.set_pstate(pstate)
             self._mode = mode
-            if _observability_mode() == "off":
+            if not self._ready or _observability_mode() == "off":
                 logger.info("FastLLM P-State mode=%s pstate=%s", mode, pstate)
             else:
-                logger.info(
-                    "[fastllm-event] category=pstate request=controller event=pstate_mode mode=%s pstate=%s",
-                    mode, pstate)
+                logger.info(self._structured_event(
+                    "pstate_mode", "mode=%s pstate=%s" % (mode, pstate)))
 
     def _run(self) -> None:
         while not self._stop.wait(self.config.poll_s):

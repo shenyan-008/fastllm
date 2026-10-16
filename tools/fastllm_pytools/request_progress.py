@@ -99,6 +99,7 @@ class RequestProgressReporter:
             "[fastllm-event]",
             f"seq={next_observation_sequence(self.sequence_provider)}",
             f"timestamp_monotonic_ns={time.monotonic_ns()}",
+            "source=python",
             f"category={category}",
             f"request={self.request_id}",
             f"request_id={self.request_id}",
@@ -254,9 +255,19 @@ class RequestProgressReporter:
         self._last_report = now
         return True
 
-    def finish(self, *, status: str = "ok") -> None:
+    def finish(
+        self,
+        *,
+        status: str = "ok",
+        output_tokens: int | None = None,
+    ) -> None:
         if self._finished:
             return
+        if output_tokens is not None and output_tokens >= 0:
+            # Native response statistics are authoritative at terminal state;
+            # Python chunk iteration can coalesce or omit empty token deltas.
+            self._output_tokens = max(self._output_tokens, int(output_tokens))
+            self._last_output_tokens = self._output_tokens
         self._emit_cache_segments()
         self.maybe(force=True)
         elapsed_ms = (self.clock() - self._started_at) * 1000
