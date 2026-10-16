@@ -23,6 +23,8 @@ C++/Python/旧 Decode/DFlash 输出没有统一 request id 和全局序号，L1/
 
 ## 唯一有效的当前合同和交接
 
+- 最终合同：[`docs/request-observability-final-contract-20261016.md`](docs/request-observability-final-contract-20261016.md)
+
 - 观测合同：[`docs/request-observability-contract-20261016.md`](docs/request-observability-contract-20261016.md)
 - 当前交接：[`docs/request-observability-handoff-20261016.md`](docs/request-observability-handoff-20261016.md)
 - 新窗口提示词：[`docs/request-observability-next-window-prompt-20261016.md`](docs/request-observability-next-window-prompt-20261016.md)

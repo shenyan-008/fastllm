@@ -34,14 +34,14 @@
 
 ## 当前真实状态
 
-新窗口已经追加了原生账本和 Python user/debug 实现，但指定 build 和 user 模式仍未完成验收；当前状态是“代码已追加、实现待验证和收口”，不是“用户观测已完成”：
+新窗口已经追加了原生账本和 Python user/debug 实现，但指定 build 和 user 模式仍未完成验收；当前状态是“代码已追加、raw timeline/user projection 待收口和验证”，不是“用户观测已完成”：
 
 - Python 当前把通用 `cached_input_tokens` 误放在 `l1_reused_tokens` 名下，不能证明 L1。
 - 原生 handle 与公开 request id 尚未稳定关联。
 - C++、Python、旧 `[Decode]`、DFlash 输出没有统一序号和单写入通道，显示顺序不具备语义保证。
 - L1/L2/L3 需要按来源段记录 `source_tier`、`promoted_to`、`effective_reused_tokens`，不能重复计数。
 - SSD lookup/read/restore/promote 真实耗时和速度还没有形成可靠的用户字段。
-- 用户/ debug 模式门尚未实现；当前颜色和 progress 仍属于原型展示。
+- 用户/debug 模式门代码已追加，但 raw timeline 与 user projection 尚未收口；当前颜色和 progress 仍属于未验收原型。
 
 唯一合同见 [`request-observability-contract-20261016.md`](request-observability-contract-20261016.md)。
 三层存储合同见 [`prefix-cache-three-tier-contract.md`](prefix-cache-three-tier-contract.md)。

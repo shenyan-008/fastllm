@@ -4,14 +4,15 @@
 
 - 当前交接：[`docs/request-observability-handoff-20261016.md`](docs/request-observability-handoff-20261016.md)
 - 新窗口提示词：[`docs/request-observability-next-window-prompt-20261016.md`](docs/request-observability-next-window-prompt-20261016.md)
-- 观测合同：[`docs/request-observability-contract-20261016.md`](docs/request-observability-contract-20261016.md)
+- 观测合同：[`docs/request-observability-final-contract-20261016.md
+- docs/request-observability-contract-20261016.md`](docs/request-observability-contract-20261016.md)
 
 当前源码：`/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015`
 当前分支：`fix/pstate-accesslog-silent-20261015`
 当前 HEAD：`4ce755fe`
 基点：`eff034157332565b4a9e845159bd784b908a7b9f`
 
-当前状态是“功能原型已提交、观测可靠性重构待执行”。P-State 静默、事件原型、请求 progress、
+当前状态是“功能原型已提交、无损原始推理时间线和 user projection 待收口”。原始时间线是不可修改的事实源；加载阶段必须原样透传。P-State 静默、事件原型、请求 progress、
 终端着色、SM75 构建、CPU HTTP 回归和短实机 smoke 已有证据；L1/L2/L3/SSD 的来源分段、
 SSD 速度、公开 request id、统一序号和 user/debug 模式尚未完成，不能把现有 progress 字段当作产品事实。
 

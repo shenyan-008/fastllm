@@ -18,7 +18,8 @@
 3. `CURRENT_STATE.md`
 4. `TASK_STATUS.md`
 5. `docs/request-observability-handoff-20261016.md`
-6. `docs/request-observability-contract-20261016.md`
+6. `docs/request-observability-final-contract-20261016.md
+- docs/request-observability-contract-20261016.md`
 7. `docs/prefix-cache-three-tier-contract.md`
 8. `docs/prefix-cache-logging.md`
 
@@ -60,3 +61,11 @@
 - 任何新提交使用中文提交信息，保持拆分。
 
 先完成文档读取和 `git status/diff --check`，再从第 1 步开始；不要重复已经通过的旧 smoke，除非新改动改变了对应路径。
+
+## 新增不可违反约束（必须优先于旧提示）
+
+- 原始加载/推理时间线先完整保存，user 模式不能先过滤再写日志。
+- 加载阶段原样透传；ready 之后 user 只做原始事件投影，debug 显示完整原始底层数据。
+- 真实 prefill/decode/output/SSD 速度必须来自原始事件，不能合并猜测。
+- `tool_call` 必须在 `request_finished` 之前；发现 mismatch 时记录 mismatch，不隐藏。
+- 先修 raw tee/状态机，再做任何颜色或用户摘要；完整合同见 `docs/request-observability-final-contract-20261016.md`。

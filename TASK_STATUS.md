@@ -1,5 +1,9 @@
 # 任务状态：新窗口实现已追加，指定 build/user 模式待验收（2026-10-16）
 
+## 最终合同
+
+- [`docs/request-observability-final-contract-20261016.md`](docs/request-observability-final-contract-20261016.md)：raw timeline 不可过滤，加载阶段原样，user 只做投影，debug 保存原始底层数据。
+
 ## 已完成
 
 - [x] 保留 P-State 两文件静默修复；成功本机 `/metrics` 轮询不污染 access-log。

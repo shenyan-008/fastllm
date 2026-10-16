@@ -4,6 +4,8 @@
 
 本文是后续实现和验收的口径。当前分支已经有事件格式、请求进度和终端着色的原型，但现有进度字段仍有口径缺陷；在本合同的可靠性门通过之前，不能把当前 `l1_reused_tokens/l2_reused_tokens/l3_reused_tokens` 当作产品事实。
 
+> **最终合同指针（2026-10-16）**：无损原始推理时间线、加载原样透传、user 投影和 debug 原始数据显示以 [`request-observability-final-contract-20261016.md`](request-observability-final-contract-20261016.md) 为准。
+
 ## 目标
 
 用户默认只需要一条有顺序、可读、能帮助判断请求是否卡住的事件流：
