@@ -1812,7 +1812,7 @@ bool FastllmCudaDFlashAttention(
                                          cudaGetErrorString(state));
             }
             static thread_local std::map<int, bool> loggedSm75;
-            if (fastllm::FastllmObservabilityDebugEnabled() && useSm75Tile && !loggedSm75[device]) {
+            if (!fastllm::FastllmObservabilityUserEnabled() && useSm75Tile && !loggedSm75[device]) {
                 printf("[DFlash attention] SM75 FP16 tileQ=32 on GPU %d, queries=%d heads=%d\n",
                     device, queries, heads);
                 loggedSm75[device] = true;

@@ -10691,7 +10691,7 @@ namespace fastllm {
             context.speculativeWindowCommitted = 0;
             context.speculativeWindowRounds = 0;
         }
-        if (FastllmObservabilityDebugEnabled() &&
+        if (!FastllmObservabilityUserEnabled() &&
             validations % DEEPSEEK_V4_DSPARK_LOG_INTERVAL == 0) {
             const long long proposed = dsparkProposedTokenCount.load(
                 std::memory_order_relaxed);

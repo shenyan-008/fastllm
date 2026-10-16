@@ -39,7 +39,7 @@
 
 当前 FastLLM 请求观测必须遵守：
 
-- `FASTLLM_OBSERVABILITY_MODE=off` 为默认，保持既有 FastLLM 终端行为。
+- `FASTLLM_OBSERVABILITY_MODE=off` 为默认，保持既有 FastLLM 行为、字段和输出顺序；运行时终端/日志文案统一使用英文，用户输入和模型对话模板不翻译。
 - `user` 是基于 raw/debug 原始时间线的显示投影，只提取真实缓存来源/命中 token、SSD 速度、预填充、解码/输出、工具、完成和错误数据并着色；不得自行推算、合并或伪造数值。
 - `debug` 必须保存并显示完整原始底层时间线，用于后续所有问题排查；原始事件不得被 user 过滤器提前删除、重排或改写。
 - 加载阶段（模型、GPU、warmup、DFlash、KV、Prefix/SSD 初始化）在所有模式下原样透传；只在 ready 后生成 user 推理投影。
@@ -47,6 +47,7 @@
 - L1/L2/L3/MISS 必须显示真实来源、提升目标、有效复用 token；同一 token 不得重复计数；SSD 必须记录真实 lookup/read/restore/promote 耗时和速度。
 - prefill、native decode、API output、DFlash 和 scheduler 数据必须分开标注来源；tool_call 必须先于 request_finished。
 - 终端只改变颜色，`server.log`/raw 日志不得写入 ANSI。
+- 所有 FastLLM 运行时终端和日志文案必须为英文；中文只允许作为用户输入、模型输出或对话模板数据。
 
 完整合同：`docs/request-observability-final-contract-20261016.md`。
 

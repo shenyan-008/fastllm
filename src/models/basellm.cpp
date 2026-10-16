@@ -2711,9 +2711,8 @@ namespace fastllm {
                             float totalSpend = GetSpan(prefillStartTime, chunkEndTime);
                             float chunkSpeed = chunkSpend > 0 ? curLen / chunkSpend : 0;
                             float avgSpeed = totalSpend > 0 ? st / totalSpend : 0;
-                            printf("[Prompt] Long Prefill ... (%d/%d, %d%%). Speed: %f tokens / s. request=%d\n",
-                                   st, len, st * 100 / len, chunkSpeed,
-                                   handles.empty() ? -1 : handles[0]);
+                            printf("[Prompt] Long Prefill ... (%d/%d, %d%%). Speed: %f tokens / s.\n",
+                                   st, len, st * 100 / len, chunkSpeed);
                         }
                     }
                 } else {
@@ -2738,9 +2737,7 @@ namespace fastllm {
                             auto batchEndTime = std::chrono::system_clock::now();
                             float batchSpend = GetSpan(batchStartTime, batchEndTime);
                             float prefillSpeed = batchSpend > 0 ? prefillTokens / batchSpend : 0;
-                            printf("[Prompt] %d Tokens. Speed: %f tokens / s. request=%d\n",
-                                   prefillTokens, prefillSpeed,
-                                   handles.empty() ? -1 : handles[0]);
+                            printf("[Prompt] %d Tokens. Speed: %f tokens / s.\n", prefillTokens, prefillSpeed);
                         }
                     }
                 }
@@ -2784,9 +2781,7 @@ namespace fastllm {
                     if (spend > 1) {
                         int logPending = (int)orders.size() - currentActivate;
                         float kvUsage = totalPages > 0 ? busyPages * 100.0f / totalPages : 0;
-                        printf("[Decode] alive = %d, pending = %d, context usages: %.1f%%, Speed: %f tokens / s. request=%d\n",
-                               currentActivate, logPending, kvUsage, (float)genTokens / spend,
-                               handles.empty() ? -1 : handles[0]);
+                        printf("[Decode] alive = %d, pending = %d, context usages: %.1f%%, Speed: %f tokens / s.\n", currentActivate, logPending, kvUsage, (float)genTokens / spend);
                         lastRecordTime = nowTime;
                         genTokens = 0;
                     }
@@ -3291,9 +3286,8 @@ namespace fastllm {
                                         if (model->verbose) {
                                             double spend = std::chrono::duration<double>(
                                                 std::chrono::steady_clock::now() - chunkStartTime).count();
-                                            printf("[Prompt] Long Prefill ... (%d/%d, %d%%). Speed: %.2f tokens / s. request=%d\n",
-                                                   st, len, st * 100 / len, spend > 0 ? curLen / spend : 0,
-                                                   handles.empty() ? -1 : handles[0]);
+                                            printf("[Prompt] Long Prefill ... (%d/%d, %d%%). Speed: %.2f tokens / s.\n",
+                                                   st, len, st * 100 / len, spend > 0 ? curLen / spend : 0);
                                             fflush(stdout);
                                         }
                                     }
@@ -3315,9 +3309,8 @@ namespace fastllm {
                             if (model->verbose && !FastllmObservabilityUserEnabled() && prefillTokens > 0) {
                                 double spend = std::chrono::duration<double>(
                                     std::chrono::steady_clock::now() - prefillStartTime).count();
-                                printf("[Prompt] %d Tokens. Time: %.3f s. Speed: %.2f tokens / s. request=%d\n",
-                                       prefillTokens, spend, spend > 0 ? prefillTokens / spend : 0,
-                                       handles.empty() ? -1 : handles[0]);
+                                printf("[Prompt] %d Tokens. Time: %.3f s. Speed: %.2f tokens / s.\n",
+                                       prefillTokens, spend, spend > 0 ? prefillTokens / spend : 0);
                                 fflush(stdout);
                             }
                             if (printProfile) {
@@ -3348,9 +3341,8 @@ namespace fastllm {
                                             pending++;
                                         }
                                     }
-                                    printf("[Decode] alive = %d, pending = %d, contextLen = %d, Speed: %f tokens / s. request=%d\n",
-                                           alive, pending, aliveLen, (float)genTokens / spend,
-                                           handles.empty() ? -1 : handles[0]);
+                                    printf("[Decode] alive = %d, pending = %d, contextLen = %d, Speed: %f tokens / s.\n",
+                                           alive, pending, aliveLen, (float)genTokens / spend);
                                     lastRecordTime = nowTime;
                                     genTokens = 0;
                                 }

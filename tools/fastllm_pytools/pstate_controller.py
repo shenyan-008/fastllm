@@ -22,6 +22,11 @@ from typing import Mapping
 
 logger = logging.getLogger(__name__)
 
+
+def _observability_mode() -> str:
+    value = os.environ.get("FASTLLM_OBSERVABILITY_MODE", "off").strip().lower()
+    return value if value in {"off", "user", "debug"} else "off"
+
 _PSTATE_POLL_HEADER = "X-Fastllm-Pstate-Poll"
 # A per-process marker distinguishes our poll from other localhost clients.
 _PSTATE_POLL_TOKEN = secrets.token_hex(32)
@@ -388,13 +393,22 @@ class PStateController:
         )
         self._thread.start()
         self._started = True
-        logger.info(
-            "[fastllm-event] category=pstate request=controller event=pstate_enabled gpus=%s idle=%ss confirm=%ss util<%s%%",
-            self.config.gpu_ids,
-            self.config.idle_timeout_s,
-            self.config.confirm_s,
-            self.config.util_threshold,
-        )
+        if _observability_mode() == "off":
+            logger.info(
+                "FastLLM P-State controller enabled: gpus=%s idle=%ss confirm=%ss util<%s%%",
+                self.config.gpu_ids,
+                self.config.idle_timeout_s,
+                self.config.confirm_s,
+                self.config.util_threshold,
+            )
+        else:
+            logger.info(
+                "[fastllm-event] category=pstate request=controller event=pstate_enabled gpus=%s idle=%ss confirm=%ss util<%s%%",
+                self.config.gpu_ids,
+                self.config.idle_timeout_s,
+                self.config.confirm_s,
+                self.config.util_threshold,
+            )
         return True
 
     def stop(self) -> None:
@@ -431,7 +445,12 @@ class PStateController:
             pstate = self.pstate_for_mode(mode)
             self._backend.set_pstate(pstate)
             self._mode = mode
-            logger.info("[fastllm-event] category=pstate request=controller event=pstate_mode mode=%s pstate=%s", mode, pstate)
+            if _observability_mode() == "off":
+                logger.info("FastLLM P-State mode=%s pstate=%s", mode, pstate)
+            else:
+                logger.info(
+                    "[fastllm-event] category=pstate request=controller event=pstate_mode mode=%s pstate=%s",
+                    mode, pstate)
 
     def _run(self) -> None:
         while not self._stop.wait(self.config.poll_s):

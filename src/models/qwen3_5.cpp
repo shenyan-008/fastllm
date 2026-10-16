@@ -10135,7 +10135,7 @@ namespace fastllm {
                     for (const auto &kv : dflashNvfp4ViewWeights) {
                         cBytes += kv.second.GetBytes();
                     }
-                    printf("[TEMP-DIAG] %s cuda:%d used=%.3f GB | dflash权重 %d个 %.3f GB | fp4副本(含lm_head) %.3f GB | 其它 %.3f GB\n",
+                    printf("[TEMP-DIAG] %s cuda:%d used=%.3f GB | dflash weights %d %.3f GB | fp4 copies (including lm_head) %.3f GB | other %.3f GB\n",
                            tag, device, (totalB - freeB) / 1e9, wCount, wBytes / 1e9,
                            cBytes / 1e9,
                            (totalB - freeB - (long long)wBytes - (long long)cBytes) / 1e9);
@@ -19001,7 +19001,7 @@ namespace fastllm {
         if (mtpDraftsPerStep <= 0) {
             return false;
         }
-        if (FastllmObservabilityDebugEnabled() && !mtpLogPrinted.exchange(true)) {
+        if (!FastllmObservabilityUserEnabled() && !mtpLogPrinted.exchange(true)) {
             const char *acceptance = useDFlash ?
                 "exact(greedy)/rejection(selector_q,target_p)(sampling)" :
                 "exact(greedy)/rejection(proposal_q,target_p)(sampling)";
@@ -19018,7 +19018,7 @@ namespace fastllm {
             if (validations <= 0) {
                 return;
             }
-            if (!FastllmObservabilityDebugEnabled() || validations % logInterval != 0) {
+            if (FastllmObservabilityUserEnabled() || validations % logInterval != 0) {
                 return;
             }
             printf("[Qwen3.5 %s] pos_accept_rate=[",
@@ -23334,7 +23334,7 @@ namespace fastllm {
         }
 
         long long validations = mtpValidationCount.load(std::memory_order_relaxed);
-        if (FastllmObservabilityDebugEnabled() && validations > 0 &&
+        if (!FastllmObservabilityUserEnabled() && validations > 0 &&
             validations % QWEN35_MTP_LOG_INTERVAL == 0) {
             printf("[Qwen3.5 %s] pos_accept_rate=[",
                    useDFlash ? "DFlash2" : "MTP");
@@ -24117,9 +24117,8 @@ namespace fastllm {
                 reportL1 = reportL1 && !model->persistentPrefixCache;
 #endif
                 if (reportL1) {
-                    PrefixCacheInfo("[PrefixCache] request=%llu hit: tier=L1(GPU) tokens=%d input=%d rate=%.1f%% image=%d.\n",
-                           (unsigned long long)ctx->requestId, cachedLen, ctx->inputTokens,
-                           100.0 * cachedLen / inputTokens,
+                    PrefixCacheInfo("[PrefixCache] hit: tier=L1(GPU) tokens=%d input=%d rate=%.1f%% image=%d.\n",
+                           cachedLen, ctx->inputTokens, 100.0 * cachedLen / inputTokens,
                            ctx->multimodalInput.empty() ? 0 : 1);
                     ctx->progressL1Tokens = std::max(ctx->progressL1Tokens, cachedLen);
                     ctx->cacheSegments.clear();
@@ -25597,9 +25596,8 @@ namespace fastllm {
                                 float totalSpend = GetSpan(prefillStartTime, chunkEndTime);
                                 float chunkSpeed = chunkSpend > 0 ? curLen / chunkSpend : 0;
                                 (void)totalSpend;
-                                printf("[Prompt] Long Prefill ... (%d/%d, %d%%). Speed: %f tokens / s. request=%d\n",
-                                       st, len, st * 100 / len, chunkSpeed,
-                                       handles.empty() ? -1 : handles[0]);
+                                printf("[Prompt] Long Prefill ... (%d/%d, %d%%). Speed: %f tokens / s.\n",
+                                       st, len, st * 100 / len, chunkSpeed);
                             }
                         }
                         if (longPrefillDFlashSeeded) {
@@ -25809,9 +25807,8 @@ namespace fastllm {
                             auto batchEndTime = std::chrono::system_clock::now();
                             float batchSpend = GetSpan(batchStartTime, batchEndTime);
                             float prefillSpeed = batchSpend > 0 ? prefillTokens / batchSpend : 0;
-                            printf("[Prompt] %d Tokens. Speed: %f tokens / s. request=%d\n",
-                                   prefillTokens, prefillSpeed,
-                                   handles.empty() ? -1 : handles[0]);
+                            printf("[Prompt] %d Tokens. Speed: %f tokens / s.\n",
+                                   prefillTokens, prefillSpeed);
                             fflush(stdout);
                             // 口径修正（2026-10-04，用户批准）：[Decode] 的计时秒表在服务循环入口
                             // 起算，会把**本请求自己的 SSD 导入 + prefill** 一起算进第一个窗口
@@ -25911,10 +25908,9 @@ namespace fastllm {
                     if (spend > 1) {
                         int logPending = (int)orders.size() - currentActivate;
                         float kvUsage = totalPages > 0 ? busyPages * 100.0f / totalPages : 0;
-                        printf("[Decode] alive = %d, pending = %d, context usages: %.1f%%, Speed: %f tokens / s. request=%d\n",
+                        printf("[Decode] alive = %d, pending = %d, context usages: %.1f%%, Speed: %f tokens / s.\n",
                                currentActivate, logPending, kvUsage,
-                               spend > 0 ? (float)genTokens / spend : 0.0f,
-                               handles.empty() ? -1 : handles[0]);
+                               spend > 0 ? (float)genTokens / spend : 0.0f);
                         fflush(stdout);
                         lastRecordTime = nowTime;
                         genTokens = 0;
@@ -28412,9 +28408,7 @@ namespace fastllm {
                 if (cached > 0) {
                     totalFeatureCount += (int)(cached / vision_out_hidden_size);
                     if (this->verbose) {
-                        printf("[Vision] request=%llu Image embedding cache hit (%zu bytes).\n",
-                               context != nullptr ? (unsigned long long)context->requestId : 0ULL,
-                               cached * sizeof(float));
+                        printf("[Vision] Image embedding cache hit (%zu bytes).\n", cached * sizeof(float));
                     }
                     if (context != nullptr) {
                         FastllmEvent("vision", context->requestId, "vision_cache_restore",
@@ -29386,8 +29380,7 @@ namespace fastllm {
                 bool stored = imageCache->Put(
                     imageCacheKey, mergedFeatures.data() + featureStart, count);
                 if (this->verbose) {
-                    printf("[Vision] request=%llu Image embedding cache miss (%s; %zu/%zu bytes).\n",
-                           context != nullptr ? (unsigned long long)context->requestId : 0ULL,
+                    printf("[Vision] Image embedding cache miss (%s; %zu/%zu bytes).\n",
                            stored ? "stored" : "uncached",
                            imageCache->SizeBytes(), imageCache->Capacity());
                 }
@@ -32192,7 +32185,7 @@ namespace fastllm {
             }
         }
 
-        if (FastllmObservabilityDebugEnabled() && compute && !compute->logged && std::all_of(
+        if (!FastllmObservabilityUserEnabled() && compute && !compute->logged && std::all_of(
                 compute->layers.begin(), compute->layers.end(), [&](const auto &layer) {
                     return layer.prefix.exec != nullptr && layer.tail.exec != nullptr &&
                         (!compute->tpBackbone || layer.mlpTail.exec != nullptr);
@@ -32257,7 +32250,7 @@ namespace fastllm {
             qwen3cuda::Qwen3CudaToDataType(runner, selectorHidden, DataType::FLOAT32);
             selectorProjected = true; // rank 0 only; read after WorkerGroup joins.
             static thread_local bool loggedTpSelector = false;
-            if (FastllmObservabilityDebugEnabled() && !loggedTpSelector) {
+            if (!FastllmObservabilityUserEnabled() && !loggedTpSelector) {
                 printf("[DFlash] TP selector projection queued on rank 0 before top-k readback\n");
                 loggedTpSelector = true;
             }

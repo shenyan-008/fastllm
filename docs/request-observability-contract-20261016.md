@@ -31,7 +31,7 @@ FASTLLM_OBSERVABILITY_MODE=user   # 部署时启用，输出统一用户事件�
 FASTLLM_OBSERVABILITY_MODE=debug  # 输出详细诊断到 debug 文件，不刷用户终端
 ```
 
-`off` 不产生新的用户 progress/cache 事件，也不启动颜色管线。`user` 只输出本合同中
+`off` 不产生新的用户 progress/cache 事件，也不启动颜色管线；它保持原有行为、字段和输出顺序，运行时文案统一为英文。`user` 只输出本合同中
 列出的请求、缓存、耗时、速度、完成和错误信息。`debug` 才能输出 DFlash 接受率、scheduler
 状态、页池、迁移、ticket 和逐阶段 SSD tracing。`server.log` 在所有模式下都必须是纯文本。
 

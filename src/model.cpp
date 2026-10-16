@@ -6235,7 +6235,7 @@ namespace fastllm {
         }
         // 检查源目录是否存在
         if (!fs::exists(modelPath) || !fs::is_directory(modelPath)) {
-            std::cerr << "源目录不存在或不是一个目录: " << modelPath << std::endl;
+            std::cerr << "Source directory does not exist or is not a directory: " << modelPath << std::endl;
             return;
         }
 

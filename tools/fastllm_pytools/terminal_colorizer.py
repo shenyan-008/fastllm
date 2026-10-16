@@ -164,7 +164,7 @@ def process_lines(
         log_stream.write(plain)
         log_stream.flush()
         if terminal_stream is not None:
-            terminal_stream.write(colorize_line(plain))
+            terminal_stream.write(plain if mode == "off" else colorize_line(plain))
             terminal_stream.flush()
 
 

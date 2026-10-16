@@ -32,10 +32,21 @@ class TerminalColorizerTest(unittest.TestCase):
         ]
         log = io.StringIO()
         terminal = io.StringIO()
-        process_lines(source, log, terminal)
+        process_lines(source, log, terminal, "user")
         self.assertNotIn("\033[", log.getvalue())
         self.assertIn("\033[31m", terminal.getvalue())
         self.assertEqual(strip_ansi(terminal.getvalue()), log.getvalue())
+
+    def test_off_mode_is_plain_passthrough(self):
+        source = [
+            "[fastllm-event] category=error request=9 event=failed\n",
+            "plain\n",
+        ]
+        log = io.StringIO()
+        terminal = io.StringIO()
+        process_lines(source, log, terminal, "off")
+        self.assertEqual(log.getvalue(), "".join(source))
+        self.assertEqual(terminal.getvalue(), "".join(source))
 
     def test_user_mode_filters_internal_lines(self):
         self.assertTrue(user_line_allowed(
