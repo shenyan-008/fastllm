@@ -35,4 +35,18 @@
 - **禁止**为了调试/定位/回归去跑 147456 / 256000 这类长跑（浪费机时与电）。
 - 长跑（真实配置完整跑）**只允许用于最终验收，且只允许一次**；若验收失败，先回 T0/T1 复现定位，不许直接再跑一次长跑。
 - 详细配方与来历见 `/mnt/nvme/LLM/0925/EXPERIENCE.md`（`死点可前移公式` / `死点压缩配方` / `分层测试策略`）。
+## 请求观测最终合同（强制）
+
+当前 FastLLM 请求观测必须遵守：
+
+- `FASTLLM_OBSERVABILITY_MODE=off` 为默认，保持既有 FastLLM 终端行为。
+- `user` 是基于 raw/debug 原始时间线的显示投影，只提取真实缓存来源/命中 token、SSD 速度、预填充、解码/输出、工具、完成和错误数据并着色；不得自行推算、合并或伪造数值。
+- `debug` 必须保存并显示完整原始底层时间线，用于后续所有问题排查；原始事件不得被 user 过滤器提前删除、重排或改写。
+- 加载阶段（模型、GPU、warmup、DFlash、KV、Prefix/SSD 初始化）在所有模式下原样透传；只在 ready 后生成 user 推理投影。
+- raw 事件必须保留 `seq`、单调时间、source、public request id、native handle（如有）和原始字段。
+- L1/L2/L3/MISS 必须显示真实来源、提升目标、有效复用 token；同一 token 不得重复计数；SSD 必须记录真实 lookup/read/restore/promote 耗时和速度。
+- prefill、native decode、API output、DFlash 和 scheduler 数据必须分开标注来源；tool_call 必须先于 request_finished。
+- 终端只改变颜色，`server.log`/raw 日志不得写入 ANSI。
+
+完整合同：`docs/request-observability-final-contract-20261016.md`。
 
