@@ -62,8 +62,7 @@ ready 后 user 终端显示以下真实信息：
 - SSD `read_mib_s` 和 `restore_tokens_s`；
 - prefill token 数、耗时、速度；
 - first token/TTFT；
-- native decode 速度和 API 输出速度，分来源显示；
-- 服务器 SSE 写出边界速度；
+- 原生推理生成速度，明确标为 native decode；
 - 工具调用；
 - 完成状态、EOS/失败原因、输出 token 数、总耗时；
 - 警告和错误。
@@ -80,7 +79,7 @@ debug 必须保留并显示上述全部 raw 信息，以及：
 - L1/L2 candidate、busy、duplicate owner、first gap；
 - SSD manifest、checkpoint、read/import profile；
 - 原生 handle、ticket 和底层 tracing；
-- reasoning/answer 分账的原始来源和 mismatch。
+- Python callback 速率和请求总平均速率，明确标注各自来源与窗口。
 
 ## 6. 缓存语义与分段账本
 
@@ -148,33 +147,29 @@ try-lock busy 不能伪装成 0 命中或 MISS。duplicate owner 不能计入有
 
 ## 8. 速度口径
 
-不得把以下数值混为一个速度：
+用户最新明确：真实输出速度是模型在推理时实际生成 token 的速度。用户终端显示底层 native decode 数据。
+
+原生推理输出速度的来源要求：
+
+- 计数来自底层实际提交的生成 token；DFlash/MTP 只计最终接受并提交的 token；
+- 未接受的草稿、EOS/停止控制 token、未完成预填的占位采样结果不能混入输出 token 数；
+- 时间来自原生生成阶段的单调时钟窗口；SSD 恢复、模型加载和 prefill 单独记录；
+- 保留原始窗口、token 数和耗时，投影只显示原始记录；
+- 没有可靠的原始计数或耗时就省略或显示 `unknown`，不能猜测或打印伪造的 0。
+
+以下数据必须分开：
 
 - native decode tokens/s；
 - Python callback tokens/s；
-- request total average tokens/s；
-- server-side SSE/write-boundary tokens/s。
+- request total average tokens/s。
 
-用户已拍板：用户终端显示服务器 SSE 写出边界速度。字段必须明确标注 server-side SSE/write-boundary，不能冒称客户端网络 ACK 速度。
-
-如果没有真实边界数据，显示 `unknown`，不能猜测或打印伪造的 0。
+Python callback 和请求总平均速率只作为单独标注的诊断字段，不能冒充 native decode。此前的 SSE 写出边界测速方案已按用户最新定义取消；不实现 `server_sse_write_tokens_s`。
 
 ## 9. 思考 token 与回答 token
 
-最终必须分别显示：
+用户已明确：只有模型/后端直接提供可靠的原生思考/回答分账数据才做。当前源码路径只提供一条生成 token-ID 流，没有独立的原生分账字段，因此本功能标记为不做，不再作为验收阻断项或询问用户 A/B 选择。
 
-```text
-reasoning_tokens
-answer_tokens
-total_output_tokens
-```
-
-当前用户尚未选择统计口径。必须在以下两者中先拍板：
-
-- 原生 token-ID 分账：没有底层真实边界就显示 `unknown`；
-- `reasoning_content` 重新 tokenize：这是文本 token 数，不得称为原生生成 token 数。
-
-在用户选择前，不得实现、显示或估算 reasoning token 数；默认 `reasoning_tokens=0` 不是真实测量。
+不自定义 `<think>`/`</think>` 边界计数、不重新 tokenize、不用总数相减、不新增 `reasoning_tokens`/`answer_tokens`，也不把现有协议默认的 `reasoning_tokens=0` 当成测量事实。已有模型输出文本及对话模板功能保持原有用途。
 
 ## 10. 颜色
 
@@ -182,7 +177,7 @@ total_output_tokens
 
 - L1/L2/L3/MISS/Vision：同一缓存色系不同颜色；
 - Prefill：蓝色系；
-- Native decode/SSE output：绿色系；
+- Native decode：绿色系；
 - Tool：洋红色；
 - Finished：白/绿色；
 - Warning：橙黄色；
@@ -195,7 +190,7 @@ total_output_tokens
 - 源码：`/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015`
 - 分支：`fix/pstate-accesslog-silent-20261015`
 - 源码阶段 checkpoint：`1c137a7a`
-- 文档 checkpoint：`fac3fd3e`
+- 文档合并 checkpoint：`a4bf096f`；本节后的最新口径以当前用户修订为准。
 - build：`/mnt/nvme/LLM/0925/build/request-observability-20261016`
 - 最新动态库 SHA256：`6a972472dc84906844b0a50a503165c7b5c64d7159e2eb7e5db09f64d18c14a8`
 - 构建：SM75、`make -j36 fastllm_tools`、目标通过、error_count=0。
@@ -212,8 +207,10 @@ total_output_tokens
 尚未完成：
 
 - 新库重启后的图片实机验收；
-- SSE 写出边界速度实现和验收；
-- reasoning/answer token 分账，等待用户口径选择。
+- native decode 计数、计时窗口和 user/debug 原始字段一致性审计与验收；
+- 当前审计已发现：Qwen3.5 进度在 EOS/停止控制 token 过滤和部分预填提交判断之前统计 `acceptedTokenLists.size()`；Python callback 进度仍将自身速率别名为 `decode_tokens_s`。这些缺口未修复，不能宣称当前速度真实可靠。
+
+已取消：SSE 写出测速、reasoning/answer token 分账。当前服务未重启；本次 SSE 未提交改动已撤回，未进入动态库。
 
 ## 12. 一次性实施与验收顺序
 
@@ -222,10 +219,12 @@ total_output_tokens
 下一窗口必须按此顺序：
 
 1. 读取本文件、AGENTS、TASK_STATUS、handoff、next-window prompt 和 actions.jsonl；
-2. 若用户尚未选择 reasoning token 口径，立即询问并停止；
-3. 选择后，将 SSE 边界速度和 reasoning 分账作为同一批最小改动实现；
-4. 一次性运行 host tests、T0、压缩 T1 和最小图片实机验收矩阵；
+2. 依据用户最新定义，只审计和修复原生推理输出速度及缓存真实来源显示；reasoning/answer 与 SSE 测速不做；
+3. 在同一批最小改动中完成原生计数/计时、Python 诊断来源区分及 user/debug 投影；
+4. 一次性安排 host tests、T0、压缩 T1 和最小图片实机验收矩阵；实机前先记录可提前复现判定；
 5. 阶段汇报并提交中文 Git checkpoint；
 6. 失败、无有效进度或预见性失败立即汇报并停止。
 
 禁止 reset、clean、push、修改 `fastllm/master`、覆盖旧 build/SSD、跑 147456/256000 长跑或扩展无关功能。
+
+验收矩阵必须一起覆盖：off/user/debug、L1 GPU、L2 主机、L3 SSD、MISS、L1 前段 + L2 后段、token 不重复、多模态前置 L1、Vision L1 命中/未命中、SSD 恢复耗时与速度、原生推理输出速度。每项分别记录源码状态、host/T0/T1 证据和新库实机证据，缺一项不能称为最终完成。
