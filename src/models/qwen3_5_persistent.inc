@@ -1399,7 +1399,7 @@ class Qwen35PersistentCache {
         std::vector<int> tokens(ctx->allTokens.begin(),ctx->allTokens.begin()+length);
         return Json::object{{"tokens",IntArray(tokens)},
             {"keys",keys},{"base_keys",baseKeys},{"positions",IntArray(positions)},
-            {"spans",spans},{"media",!ctx->multimodalInput.empty()},
+            {"spans",spans},{"media",ctx->HasMultimodalPrefixIdentity()},
             {"provenance",ctx->prefixCacheProvenance},{"output_logits",ctx->generationConfig.output_logits}};
     }
     static void LoadPrefetchContext(const Json &value, ResponseContext &ctx) {
@@ -1499,7 +1499,7 @@ public:
         // canonical positions and page keys.  Do not erase them here: doing so
         // used to drop MRoPE coordinates immediately after they were built and
         // made the SSD key disagree with the in-memory key.
-        if (ctx->multimodalInput.empty() && ctx->prefixCachePageKeys.empty()) {
+        if (!ctx->HasMultimodalPrefixIdentity() && ctx->prefixCachePageKeys.empty()) {
             // Keep the historical text-only RAM trie key as a compatibility
             // fallback for callers that do not run the common planner.
             std::string parent = "qwen35-text-prefix-v2";
@@ -1803,9 +1803,7 @@ public:
               for (auto &item : items) {
                   if (item->cachedLen != ctx->cacheLen || item->tokens.size() > ctx->allTokens.size() ||
                       !std::equal(item->tokens.begin(),item->tokens.end(),ctx->allTokens.begin())) continue;
-                  if (item->mediaPageKeys.empty() != ctx->prefixCachePageKeys.empty() ||
-                      item->mediaPageKeys.size() > ctx->prefixCachePageKeys.size() ||
-                      !std::equal(item->mediaPageKeys.begin(),item->mediaPageKeys.end(),ctx->prefixCachePageKeys.begin())) continue;
+                  if (!Qwen35SnapshotMatchesContext(*item, ctx)) continue;
                   snapshot = item; break;
               }
             }
@@ -3911,6 +3909,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         SetProvenance(ctx,provenance);
         if (!ctx->prefixCachePageKeys.empty()) snapshot->mediaPageKeys.assign(ctx->prefixCachePageKeys.begin(),
             ctx->prefixCachePageKeys.begin()+length/fastllm::GetPageLen());
+        Check(Qwen35SetSnapshotMatchIdentity(ctx, *snapshot), "ssd_snapshot_prefix_identity");
         // The H2D work above is the producer for the newly adopted L1 pages.
         // Record its real stream events before the atomic ledger publication.
         model->RecordPagedPrefixProducerEventsOnCurrentThread();

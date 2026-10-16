@@ -1465,7 +1465,7 @@ int Qwen3_5Model::QueryPagedSpillPrefix(ResponseContext *context, int maxTokens)
     const bool requireDFlash = RequiresDFlashPrefixSnapshot(context);
     std::lock_guard<std::mutex> lock(Qwen35LinearPrefixSnapshotsMutex());
     const Qwen35LinearPrefixSnapshot *snapshot = Qwen35FindLinearPrefixSnapshotLocked(
-        this, context->currentTokens, context->prefixCachePageKeys, result, -1,
+        this, context->currentTokens, context, result, -1,
         requireMtp, requireDFlash, dflashLayers, dflashKvHeads, dflashHeadDim);
     const int finalResult = snapshot ? std::min(result, snapshot->cachedLen) : 0;
     recordSummary(finalResult, snapshot ? (duplicateOwners > 0 ? 4 : 1) : 5);
@@ -1758,7 +1758,7 @@ void Qwen3_5Model::PreparePagedSpillPrefix(ResponseContext *context, bool backgr
         {
             std::lock_guard<std::mutex> lock(Qwen35LinearPrefixSnapshotsMutex());
             auto snapshot = Qwen35FindLinearPrefixSnapshotLocked(this, context->currentTokens,
-                context->prefixCachePageKeys, maxCached, -1,
+                context, maxCached, -1,
                 RequiresMtpPrefixSnapshot(context), RequiresDFlashPrefixSnapshot(context),
                 dflashLayers, dflashKvHeads, dflashHeadDim);
             if (!snapshot) return;

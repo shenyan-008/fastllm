@@ -115,11 +115,14 @@ namespace fastllm {
         std::vector<int> prefixCachePositionIds;
         std::vector<std::string> prefixCacheBasePageKeys;
         std::string prefixCacheProvenance;
+        bool HasMultimodalPrefixIdentity() const {
+            return !multimodalInput.empty() || !multimodalPrefixSpans.empty();
+        }
         bool CanUsePagedPrefixCache() const {
-            return multimodalInput.empty() || !prefixCachePageKeys.empty();
+            return !HasMultimodalPrefixIdentity() || !prefixCachePageKeys.empty();
         }
         const std::vector<std::string> *PrefixCachePageKeys() const {
-            return multimodalInput.empty() ? nullptr : &prefixCachePageKeys;
+            return HasMultimodalPrefixIdentity() ? &prefixCachePageKeys : nullptr;
         }
         std::queue <int> resultTokenQueue;
         std::queue <std::vector <float>*> resultLogits;

@@ -5,6 +5,7 @@
 #include "utils.h"
 #include "utils/load_stage_timing.h"
 #include "utils/prefix_cache_logging.h"
+#include "utils/snapshot_prefix_identity.h"
 
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
 #include "utils/disk_prefix_cache.h"
@@ -69,6 +70,35 @@
 namespace fastllm {
 
     namespace {
+        static const std::vector<std::string> *Qwen35SnapshotBaseKeys(
+                const ResponseContext *context) {
+            if (context == nullptr || !context->HasMultimodalPrefixIdentity()) return nullptr;
+            // With no SSD adapter the planner's keys already are base keys.
+            // A nonempty provenance requires the separately retained base.
+            if (context->prefixCacheBasePageKeys.empty() &&
+                context->prefixCacheProvenance.empty()) return &context->prefixCachePageKeys;
+            return &context->prefixCacheBasePageKeys;
+        }
+
+        template<class Snapshot>
+        static bool Qwen35SetSnapshotMatchIdentity(const ResponseContext *context,
+                                                   Snapshot &snapshot) {
+            const int pageLen = fastllm::GetPageLen();
+            if (context == nullptr || pageLen <= 0 || snapshot.cachedLen <= 0 ||
+                snapshot.cachedLen % pageLen != 0) return false;
+            return BuildSnapshotPrefixIdentity(snapshot.mediaPageKeys,
+                Qwen35SnapshotBaseKeys(context), context->prefixCacheProvenance,
+                snapshot.cachedLen / pageLen, snapshot.matchIdentity);
+        }
+
+        template<class Snapshot>
+        static bool Qwen35SnapshotMatchesContext(const Snapshot &snapshot,
+                                                 const ResponseContext *context) {
+            return context != nullptr && SnapshotPrefixIdentityMatches(
+                snapshot.matchIdentity, snapshot.mediaPageKeys,
+                Qwen35SnapshotBaseKeys(context), context->prefixCacheProvenance);
+        }
+
         struct Qwen35LoadProfile {
             std::atomic<uint64_t> streamLayerUs{0}, streamGroupUs{0};
             std::atomic<uint64_t> draftPrepareUs{0}, draftRotaryUs{0};
@@ -4937,6 +4967,7 @@ namespace fastllm {
             long long timestamp = 0;
             std::vector<int> tokens;
             std::vector<std::string> mediaPageKeys;
+            SnapshotPrefixIdentity matchIdentity;
             std::vector<Qwen35LinearPrefixSnapshotLayer> layers;
             bool mtpValid = false;
             int mtpTokens = 0;
@@ -5420,7 +5451,7 @@ namespace fastllm {
         static const Qwen35LinearPrefixSnapshot *Qwen35FindLinearPrefixSnapshotLocked(
                 const Qwen3_5Model *model,
                 const std::vector<int> &tokens,
-                const std::vector<std::string> &mediaPageKeys,
+                const ResponseContext *context,
                 int maxCachedLen,
                 int exactLen = -1,
                 bool requireMtp = false,
@@ -5448,10 +5479,7 @@ namespace fastllm {
                     !std::equal(snapshot->tokens.begin(), snapshot->tokens.end(), tokens.begin())) {
                     continue;
                 }
-                if (snapshot->mediaPageKeys.size() > mediaPageKeys.size() ||
-                    snapshot->mediaPageKeys.empty() != mediaPageKeys.empty() ||
-                    !std::equal(snapshot->mediaPageKeys.begin(), snapshot->mediaPageKeys.end(),
-                                mediaPageKeys.begin())) {
+                if (!Qwen35SnapshotMatchesContext(*snapshot, context)) {
                     continue;
                 }
                 if (requireMtp &&
@@ -8306,6 +8334,7 @@ namespace fastllm {
             long long timestamp = 0;
             std::vector<int> tokens;
             std::vector<std::string> mediaPageKeys;
+            SnapshotPrefixIdentity matchIdentity;
             std::vector<Qwen35LinearPrefixSnapshotLayer> layers;
             bool mtpValid = false;
             int mtpTokens = 0;
@@ -8401,7 +8430,7 @@ namespace fastllm {
         static const Qwen35LinearPrefixSnapshot *Qwen35FindLinearPrefixSnapshotLocked(
                 const Qwen3_5Model *model,
                 const std::vector<int> &tokens,
-                const std::vector<std::string> &mediaPageKeys,
+                const ResponseContext *context,
                 int maxCachedLen,
                 int exactLen = -1,
                 bool requireMtp = false,
@@ -8411,6 +8440,7 @@ namespace fastllm {
                 int dflashHeadDim = 0) {
             (void)model;
             (void)tokens;
+            (void)context;
             (void)maxCachedLen;
             (void)exactLen;
             (void)requireMtp;
@@ -10630,6 +10660,7 @@ namespace fastllm {
             snapshot->mediaPageKeys.assign(context->prefixCachePageKeys.begin(),
                 context->prefixCachePageKeys.begin() + currentLen / pageLen);
         }
+        if (!Qwen35SetSnapshotMatchIdentity(context, *snapshot)) return false;
         snapshot->layers.resize(this->block_cnt);
         for (int i = 0; i < this->block_cnt; i++) {
             if (!Qwen35LayerIsLinearAttention(this, i)) {
@@ -10720,7 +10751,7 @@ namespace fastllm {
             for (auto it = items.begin(); it != items.end(); ) {
                 Qwen35LinearPrefixSnapshot *old = it->get();
                 if (old != nullptr && old->cachedLen == snapshot->cachedLen &&
-                    old->tokens == snapshot->tokens && old->mediaPageKeys == snapshot->mediaPageKeys) {
+                    old->tokens == snapshot->tokens && Qwen35SnapshotMatchesContext(*old, context)) {
                     // A draft-aware snapshot also contains everything needed
                     // by requests that do not use speculative decoding.
                     if ((old->mtpValid && !snapshot->mtpValid) ||
@@ -10825,7 +10856,7 @@ namespace fastllm {
         std::lock_guard<std::mutex> guard(Qwen35LinearPrefixSnapshotsMutex());
         const Qwen35LinearPrefixSnapshot *snapshot =
             Qwen35FindLinearPrefixSnapshotLocked(
-                this, context->currentTokens, context->prefixCachePageKeys, maxCachedLen, -1,
+                this, context->currentTokens, context, maxCachedLen, -1,
                 requireMtp, requireDFlash, dflashLayers,
                 dflashKvHeads, dflashHeadDim);
         if (snapshot == nullptr) {
@@ -10847,7 +10878,7 @@ namespace fastllm {
         {
             std::lock_guard<std::mutex> guard(Qwen35LinearPrefixSnapshotsMutex());
             snapshot = Qwen35FindLinearPrefixSnapshotLocked(
-                this, context->currentTokens, context->prefixCachePageKeys, cachedLen, cachedLen,
+                this, context->currentTokens, context, cachedLen, cachedLen,
                 requireMtp, requireDFlash, dflashLayers,
                 dflashKvHeads, dflashHeadDim);
             if (snapshot == nullptr || (int)snapshot->layers.size() < this->block_cnt) {
