@@ -198,3 +198,40 @@ event
 - 当前 L2 是 L1 扩展；混合前缀必须拆出 L1 resident、L2 host、combined 和 promoted，不能用“较大的一层”替代。
 - 当前没有客户端实际接收速度，也没有真实思考 token 分账；这些必须列为 `unknown`/未完成，不得用 callback 或默认 0 冒充。
 - SSD 恢复已有底层 `read_mib_s` 和 `restore_tokens_s` 时，user 可以同时展示两个真实字段；不能自行从字节速度推算 token 速度。
+
+## 新窗口权威交接修订（2026-10-16 r2）
+
+本节覆盖本文此前的旧原型状态，必须作为新窗口的当前事实源。
+
+### 当前版本与构建
+
+- 源码：`/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015`
+- 分支：`fix/pstate-accesslog-silent-20261015`
+- 阶段 checkpoint：`1c137a7a`（保存当前请求观测修复快照，未声明最终验收）
+- 构建：`/mnt/nvme/LLM/0925/build/request-observability-20261016`
+- 构建约束：`CMAKE_CUDA_ARCHITECTURES=75`、`make -j36 fastllm_tools`
+- 最新动态库 SHA256：`6a972472dc84906844b0a50a503165c7b5c64d7159e2eb7e5db09f64d18c14a8`
+- 构建目标通过，`error_count=0`；当前运行服务尚未重启，不能把新库行为当成已实机验收。
+
+### 当前 checkpoint 已实现
+
+1. 图片位于缓存前缀之后且位置仍是普通文本位置时，前置页使用纯文本 L1 key；图片页及其后续页保留多模态 key。
+2. L1/L2 查询记录 `l1_resident_tokens`、`l2_host_tokens`、`combined_local_tokens`、`l2_query_status`、duplicate page 和 first gap；合并长度不再直接冒充纯 L2。
+3. native/Python raw event 在产生时增加 `timestamp_utc`，保留 monotonic 时间。
+4. user 投影放行 Vision encode、lookup、hit/miss、restore、encode-end 真实事件。
+5. 无 GPU 多模态 key probe、terminal colorizer、request progress、P-State、prefix-cache host tests 已通过。
+
+### 已拍板与仍待拍板
+
+- **已拍板**：输出速度采用服务器 SSE 写出边界统计。字段必须明确标为 server-side SSE/write-boundary，不能声称是客户端网络 ACK 速度；当前 native 52–99、Python callback 约24、request total average 73.98 仍不得混称。
+- **仍待拍板**：思考 token/回答 token统计口径。必须在原生 token-ID 分账与 `reasoning_content` tokenizer 文本计数之间由用户选择；在选择前不得实现或显示 reasoning 数字。
+
+### 下一步唯一顺序
+
+1. 新窗口先读本节及 `AGENTS.md`、`TASK_STATUS.md`、final contract、handoff、next-window prompt。
+2. 先向用户确认 reasoning token 口径；没有选择就停止，不改代码。
+3. 选择确定后，把 SSE 写出边界和 reasoning/answer 分账作为同一批最小改动实现。
+4. 一次性完成 host tests、T0/T1、最小图片实机验收和 raw/user/debug/off 矩阵；不拆成可合并却分散的多轮验收。
+5. 阶段性汇报并提交新的中文 Git checkpoint；未通过就停止并汇报，不重复预见性失败。
+
+禁止：重启当前旧服务、直接长跑 147456/256000、修改 `fastllm/master`、reset/clean、扩展无关功能、把未知速度或 reasoning token 猜成 0。
