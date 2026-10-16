@@ -1339,25 +1339,50 @@ static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *conte
 }
 
 int Qwen3_5Model::QueryPagedSpillPrefix(ResponseContext *context, int maxTokens) const {
-    if (!context || !context->CanUsePagedPrefixCache() || !pagedSpillState ||
-        maxTokens <= 0 || context->currentTokens.empty()) return 0;
+    if (!context) return 0;
+    auto setQueryStatus = [&](int status, int l1Tokens = 0, int l2Tokens = 0,
+                              int combinedTokens = 0, int duplicatePages = 0,
+                              int firstGapPage = -1) {
+        context->intParams["qwen35_l2_query_status"] = status;
+        context->intParams["qwen35_l1_resident_tokens"] = l1Tokens;
+        context->intParams["qwen35_l2_host_tokens"] = l2Tokens;
+        context->intParams["qwen35_combined_local_tokens"] = combinedTokens;
+        context->intParams["qwen35_l2_duplicate_pages"] = duplicatePages;
+        context->intParams["qwen35_l2_first_gap_page"] = firstGapPage;
+    };
+    if (!context->CanUsePagedPrefixCache() || !pagedSpillState ||
+        maxTokens <= 0 || context->currentTokens.empty()) {
+        setQueryStatus(3);
+        return 0;
+    }
     std::unique_lock<std::mutex> publication(pagedSpillState->promoteMutex,
                                              std::try_to_lock);
-    if (!publication.owns_lock()) return 0;
+    if (!publication.owns_lock()) {
+        setQueryStatus(2);
+        return 0;
+    }
     const int pageLen = fastllm::GetPageLen();
     const int pages = std::min(maxTokens, (int)context->currentTokens.size()) / pageLen;
-    if (pages <= 0) return 0;
+    if (pages <= 0) {
+        setQueryStatus(3);
+        return 0;
+    }
     const auto extraKeys = context->PrefixCachePageKeys();
     std::vector<uint64_t> identities;
     uint64_t hash = 0;
     for (int p = 0; p < pages; ++p) {
-        if (extraKeys && p >= (int)extraKeys->size()) return 0;
+        if (extraKeys && p >= (int)extraKeys->size()) {
+            setQueryStatus(5);
+            return 0;
+        }
         hash = PagedCacheManager::HashTokenPrefixPage(hash,
             context->currentTokens.data() + p * pageLen, pageLen,
             extraKeys ? (*extraKeys)[p] : std::string());
         identities.push_back(hash);
     }
     std::vector<uint8_t> complete(pages, 1);
+    std::vector<uint8_t> pageL1(pages, 1), pageL2(pages, 1);
+    std::vector<uint8_t> duplicate(pages, 0);
     bool sawManager = false;
     uint64_t hostHits = 0, hostMisses = 0, hostUnusable = 0, duplicateOwners = 0;
     uint64_t l1Hits = 0;
@@ -1365,10 +1390,16 @@ int Qwen3_5Model::QueryPagedSpillPrefix(ResponseContext *context, int maxTokens)
         if (Qwen35LayerIsLinearAttention(this, layer)) continue;
         for (int side = 0; side < 2; ++side) {
             auto refs = GetPagedKVCacheManagers(layer, side == 0);
-            if (refs.empty()) return 0;
+            if (refs.empty()) {
+                setQueryStatus(5);
+                return 0;
+            }
             for (auto ref : refs) {
                 auto manager = ref.second;
-                if (!manager || manager->pageLen != pageLen) return 0;
+                if (!manager || manager->pageLen != pageLen) {
+                    setQueryStatus(5);
+                    return 0;
+                }
                 sawManager = true;
                 auto gpu = Qwen35QuerySpillL1Pages(
                     manager, context->currentTokens, extraKeys, pages);
@@ -1384,10 +1415,13 @@ int Qwen3_5Model::QueryPagedSpillPrefix(ResponseContext *context, int maxTokens)
                     if (hasHost) ++hostHits;
                     else if (!foundHost) ++hostMisses;
                     else ++hostUnusable;
+                    if (gpu[p] < 0) pageL1[p] = 0;
+                    if (!hasHost) pageL2[p] = 0;
                     // A duplicate L1/L2 owner is an invalid publication.  A
                     // missing host payload is also a miss for this component.
                     if (gpu[p] >= 0 && hasHost) {
                         ++duplicateOwners;
+                        duplicate[p] = 1;
                         complete[p] = 0;
                     } else if (gpu[p] < 0 && !hasHost) {
                         complete[p] = 0;
@@ -1396,11 +1430,27 @@ int Qwen3_5Model::QueryPagedSpillPrefix(ResponseContext *context, int maxTokens)
             }
         }
     }
-    if (!sawManager) return 0;
+    if (!sawManager) {
+        setQueryStatus(5);
+        return 0;
+    }
     int result = 0;
     while (result < pages && complete[result]) result += 1;
+    const int firstGapPage = result < pages ? result : -1;
     result *= pageLen;
+    auto recordSummary = [&](int finalTokens, int status) {
+        const int summaryPages = std::max(0, finalTokens / pageLen);
+        int l1Tokens = 0, l2Tokens = 0;
+        for (int p = 0; p < summaryPages; ++p) {
+            if (duplicate[p]) continue;
+            if (pageL1[p]) l1Tokens += pageLen;
+            else if (pageL2[p]) l2Tokens += pageLen;
+        }
+        setQueryStatus(status, l1Tokens, l2Tokens, finalTokens,
+                       (int)duplicateOwners, firstGapPage);
+    };
     if (result <= 0 || !Qwen35HasLinearAttentionLayers(this, block_cnt)) {
+        recordSummary(result, duplicateOwners > 0 ? 4 : 1);
         PrefixCacheDebug("[PrefixCache] l2-query: pages=%d result_tokens=%d l1_hits=%llu "
                          "host_hits=%llu host_misses=%llu host_unusable=%llu "
                          "duplicate_owners=%llu linear_required=%d.\n",
@@ -1418,6 +1468,7 @@ int Qwen3_5Model::QueryPagedSpillPrefix(ResponseContext *context, int maxTokens)
         this, context->currentTokens, context->prefixCachePageKeys, result, -1,
         requireMtp, requireDFlash, dflashLayers, dflashKvHeads, dflashHeadDim);
     const int finalResult = snapshot ? std::min(result, snapshot->cachedLen) : 0;
+    recordSummary(finalResult, snapshot ? (duplicateOwners > 0 ? 4 : 1) : 5);
     PrefixCacheDebug("[PrefixCache] l2-query: pages=%d result_tokens=%d final_tokens=%d "
                      "l1_hits=%llu host_hits=%llu host_misses=%llu host_unusable=%llu "
                      "duplicate_owners=%llu linear_snapshot=%d.\n",

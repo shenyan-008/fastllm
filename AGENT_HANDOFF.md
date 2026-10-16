@@ -1,3 +1,11 @@
+## 权威修订：2026-10-16 请求观测当前状态
+
+本节优先于本文件下方所有历史快照。当前源码 HEAD 以仓库实际 `git rev-parse HEAD` 为准；本次核对为 `412c9d49e1400a03b08e8df5eccd45f4530551d2`。off/user/debug 方案以 `docs/request-observability-final-contract-20261016.md` 和 `docs/request-observability-contract-20261016.md` 为唯一合同。
+
+当前不是最终完成状态。已完成的是 raw/debug 事件原型、P-State 静默、颜色管线和多模态阶段事件；尚未完成的是可靠的 L1/L2 混合账本、候选层级诊断、多模态 L1 与 SSD key 一致性、客户端实际接收速度、思考 token 分账和完整 user 投影验收。
+
+本次实测确认：纯文本 L1 页使用普通页键；多模态请求会使用 `qwen35-image-prefix-v1` 页键命名空间，而 SSD 前缀候选在图片 span 之前时仍可匹配纯文本 key。因此“同一对话加图后从 L1 变成 L3”是当前多模态 L1 页键与 SSD key 规则不一致造成的额外 SSD 恢复，不能解释为 L1/L2 忙碌。
+
 # 当前接手入口（2026-10-16）
 
 本页顶部和以下两份文件是当前唯一有效的接手入口：

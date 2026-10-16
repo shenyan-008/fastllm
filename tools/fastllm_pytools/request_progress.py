@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import itertools
 import logging
 import os
@@ -99,6 +100,7 @@ class RequestProgressReporter:
             "[fastllm-event]",
             f"seq={next_observation_sequence(self.sequence_provider)}",
             f"timestamp_monotonic_ns={time.monotonic_ns()}",
+            f"timestamp_utc={datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')}",
             "source=python",
             f"category={category}",
             f"request={self.request_id}",

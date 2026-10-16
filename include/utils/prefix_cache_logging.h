@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <chrono>
+#include <ctime>
 #include <map>
 #include <mutex>
 #include <string>
@@ -61,6 +62,25 @@ inline uint64_t FastllmObservationTimestampNs() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+inline std::string FastllmObservationWallTimestamp() {
+    const auto now = std::chrono::system_clock::now();
+    const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now.time_since_epoch()) % 1000;
+    const std::time_t seconds = std::chrono::system_clock::to_time_t(now);
+    std::tm utc{};
+#if defined(_WIN32)
+    gmtime_s(&utc, &seconds);
+#else
+    gmtime_r(&seconds, &utc);
+#endif
+    char buffer[32] = {};
+    std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%S", &utc);
+    char result[40] = {};
+    std::snprintf(result, sizeof(result), "%s.%03lldZ", buffer,
+                  static_cast<long long>(millis.count()));
+    return result;
+}
+
 inline std::map<uint64_t, std::string> &FastllmPublicRequestIds() {
     static std::map<uint64_t, std::string> ids;
     return ids;
@@ -100,7 +120,12 @@ inline bool FastllmUserEventAllowed(const char *category, const char *event) {
     if (c == "tool") return e == "tool_parser_selected" || e == "tool_call";
     if (c == "startup") return e == "request_received";
     if (c == "warning" || c == "error") return true;
-    return c == "vision" && e == "vision_cache_restore";
+    if (c == "vision") {
+        return e == "vision_encode_begin" || e == "vision_prepare_end" ||
+               e == "vision_cache_lookup" || e == "vision_cache_lookup_result" ||
+               e == "vision_cache_restore" || e == "vision_encode_end";
+    }
+    return false;
 }
 
 inline PrefixCacheLogLevel GetPrefixCacheLogLevel() {
@@ -163,10 +188,13 @@ inline void FastllmEvent(const char *category, uint64_t requestId,
     std::lock_guard<std::mutex> guard(mutex);
     const uint64_t seq = FastllmNextObservationSequence();
     const uint64_t timestamp = FastllmObservationTimestampNs();
+    const std::string wallTimestamp = FastllmObservationWallTimestamp();
     const std::string publicId = FastllmPublicRequestId(requestId);
     std::fprintf(stdout, "[fastllm-event] seq=%llu timestamp_monotonic_ns=%llu "
+                         "timestamp_utc=%s "
                          "source=native category=%s request=%llu native_handle=%llu",
                  (unsigned long long)seq, (unsigned long long)timestamp,
+                 wallTimestamp.c_str(),
                  category != nullptr ? category : "startup",
                  (unsigned long long)requestId,
                  (unsigned long long)requestId);

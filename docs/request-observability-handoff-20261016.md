@@ -1,3 +1,17 @@
+## 权威修订：当前交接状态
+
+本节优先于本文件下方历史交接内容。off/user/debug 方案不是已验收成品，而是已构建、已实测并暴露出可靠性缺口的原型。
+
+当前实测的关键事实：
+
+- 长等待图片请求的 `L3=31360` 不是已证实的 L1/L2 忙碌；原始事件只证明 SSD 被选中。
+- 多模态请求的 GPU 页键使用 `qwen35-image-prefix-v1`，纯文本 L1 页使用另一命名空间；SSD key 对图片 span 在候选长度之后的情况仍可匹配，因此同一文本前缀可能出现 L1 不命中、L3 命中的组合。
+- 当前 raw 日志没有客户端实际接收速度；native 52–99、Python callback 约24、request finished 的 73.98 是不同口径。
+- 当前没有真实思考 token 分账；`reasoning_tokens` 默认值不能使用。
+- 当前 L2 观测未拆分 L1 resident、L2 host、combined 和 promoted 数量。
+
+下一步必须先修正这些口径，再做 build/T0/T1/最小实机验收；不能只增加颜色或摘要来掩盖缺失数据。
+
 # 请求观测可靠性重构交接（2026-10-16）
 
 ## 当前身份
@@ -71,3 +85,9 @@
 - 实机输入只来自 `/mnt/nvme/LLM/0925/测试`，SSD 只使用 `/mnt/nvme/LLM/0925/SSD`。
 - 任何行动先写 `logs/actions.jsonl`；实机前必须先写 T0/T1 判定。
 - 禁止为定位直接跑 147456/256000 长跑。
+
+## 实施进度追加（2026-10-16）
+
+源码已追加多模态前缀 key 修复、L1/L2 分段账本与候选状态、UTC 事件时间和 user Vision allowlist；指定 build 已按 SM75/`-j36` 构建通过，最新动态库 SHA256 为 `6a972472dc84906844b0a50a503165c7b5c64d7159e2eb7e5db09f64d18c14a8`。当前正在运行的旧服务没有重启，因此这些修复尚未进入用户实测。
+
+下一步必须先重启新库做最小图片验收，核对：前置纯文本 L1、图片后的多模态页、L2 host/promoted 分段、`cache_candidates` debug 字段、UTC 时间和 user Vision 事件。客户端实际接收速率与 reasoning/answer token 分账仍是未完成门禁。

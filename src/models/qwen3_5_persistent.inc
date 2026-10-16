@@ -3234,12 +3234,71 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
     const int l2Length = Qwen35L2HostKVEnabled() ?
         model->QueryPagedSpillPrefix(ctx,maxCandidate) : 0;
     const int localLength = std::max(l1Length,l2Length);
+    int l1ResidentTokens = ctx->intParams["qwen35_l1_resident_tokens"];
+    int l2HostTokens = ctx->intParams["qwen35_l2_host_tokens"];
+    int combinedLocalTokens = ctx->intParams["qwen35_combined_local_tokens"];
+    const int l2QueryStatus = ctx->intParams["qwen35_l2_query_status"];
+    if (l1ResidentTokens <= 0 && l2HostTokens <= 0 && l1Length > 0)
+        l1ResidentTokens = l1Length;
+    if (combinedLocalTokens <= 0) combinedLocalTokens = localLength;
+    const char *l2QueryStatusText =
+        l2QueryStatus == 1 ? "ok" : l2QueryStatus == 2 ? "busy" :
+        l2QueryStatus == 3 ? "disabled" : l2QueryStatus == 4 ? "duplicate" :
+        l2QueryStatus == 5 ? "incomplete" : "unknown";
+    FastllmEvent("cache", ctx->requestId, "cache_candidates",
+                 "l1_resident_tokens=%d l2_host_tokens=%d combined_local_tokens=%d "
+                 "l2_query_status=%s duplicate_pages=%d first_gap_page=%d "
+                 "max_candidate_tokens=%d",
+                 l1ResidentTokens, l2HostTokens, combinedLocalTokens,
+                 l2QueryStatusText, ctx->intParams["qwen35_l2_duplicate_pages"],
+                 ctx->intParams["qwen35_l2_first_gap_page"], maxCandidate);
+    int l2SegmentIndex = -1;
+    auto recordLocalSegments = [&]() {
+        ctx->progressL1Tokens = std::max(ctx->progressL1Tokens, l1ResidentTokens);
+        ctx->progressL2Tokens = std::max(ctx->progressL2Tokens, l2HostTokens);
+        ctx->cacheSegments.clear();
+        if (l1ResidentTokens > 0) {
+            PrefixCacheObservationSegment segment;
+            segment.sourceTier = "L1";
+            segment.promotedTo = "NONE";
+            segment.sourceTokens = l1ResidentTokens;
+            segment.effectiveReusedTokens = l1ResidentTokens;
+            segment.lookupMs = status.lookupMs;
+            ctx->cacheSegments.push_back(segment);
+        }
+        if (l2HostTokens > 0) {
+            PrefixCacheObservationSegment segment;
+            segment.sourceTier = "L2";
+            segment.promotedTo = "L1";
+            segment.sourceTokens = l2HostTokens;
+            segment.effectiveReusedTokens = l2HostTokens;
+            segment.lookupMs = status.lookupMs;
+            ctx->cacheSegments.push_back(segment);
+            l2SegmentIndex = (int)ctx->cacheSegments.size() - 1;
+        }
+    };
+    auto emitLocalCacheEvents = [&]() {
+        if (l1ResidentTokens > 0) {
+            FastllmEvent("cache", ctx->requestId, "cache_result",
+                         "source_tier=L1 promoted_to=NONE source_tokens=%d "
+                         "effective_reused_tokens=%d lookup_ms=%.3f",
+                         l1ResidentTokens, l1ResidentTokens, status.lookupMs);
+        }
+        if (l2HostTokens > 0 && l2SegmentIndex >= 0 &&
+            ctx->cacheSegments[l2SegmentIndex].restoreMs > 0) {
+            FastllmEvent("cache", ctx->requestId, "cache_result",
+                         "source_tier=L2 promoted_to=L1 source_tokens=%d "
+                         "effective_reused_tokens=%d lookup_ms=%.3f restore_ms=%.3f",
+                         l2HostTokens, l2HostTokens, status.lookupMs,
+                         ctx->cacheSegments[l2SegmentIndex].restoreMs);
+        }
+    };
     PrefixCacheDebug("[PrefixCache] candidates: l1=%d l2=%d max=%d.\n",
                      l1Length,l2Length,maxCandidate);
     status.lookupMs = std::chrono::duration<double,std::milli>(Clock::now()-lookupBegin).count();
     if (policy == "never" || !Ensure()) {
         if (localLength > 0) {
-            const bool useL2 = l2Length > l1Length;
+            const bool useL2 = l2HostTokens > 0;
             status.tier = useL2 ? Status::Host : Status::GPU;
             status.phase = Status::Ready;
             status.candidateTokens = localLength;
@@ -3255,19 +3314,7 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             }
             status.loadingState = PrefixCacheRecord::Ready;
             PublishPrefixRecord(ctx);
-            if (useL2) {
-                ctx->progressL2Tokens = std::max(ctx->progressL2Tokens, localLength);
-            } else {
-                ctx->progressL1Tokens = std::max(ctx->progressL1Tokens, localLength);
-            }
-            ctx->cacheSegments.clear();
-            PrefixCacheObservationSegment segment;
-            segment.sourceTier = useL2 ? "L2" : "L1";
-            segment.promotedTo = useL2 ? "L1" : "NONE";
-            segment.sourceTokens = localLength;
-            segment.effectiveReusedTokens = localLength;
-            segment.lookupMs = status.lookupMs;
-            ctx->cacheSegments.push_back(segment);
+            recordLocalSegments();
             if (useL2) {
                 const auto promoteBegin = Clock::now();
                 if (!model->PromotePagedSpillPrefix(ctx,localLength)) {
@@ -3283,9 +3330,9 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
                     status.loadingState = PrefixCacheRecord::Failed;
                     PublishPrefixRecord(ctx);
                 } else {
-                    segment.restoreMs = std::chrono::duration<double,std::milli>(
+                    const double restoreMs = std::chrono::duration<double,std::milli>(
                         Clock::now()-promoteBegin).count();
-                    ctx->cacheSegments.back().restoreMs = segment.restoreMs;
+                    ctx->cacheSegments[l2SegmentIndex].restoreMs = restoreMs;
                     status.runtimeTier = PrefixCacheRecord::TierL1;
                     status.runtimeState = PrefixCacheRecord::RuntimeResident;
                     status.runtimeLease = 0;
@@ -3294,17 +3341,7 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
                     PublishPrefixRecord(ctx);
                 }
             }
-            if (useL2 && segment.restoreMs > 0) {
-                FastllmEvent("cache", ctx->requestId, "cache_result",
-                             "source_tier=L2 promoted_to=L1 source_tokens=%d effective_reused_tokens=%d "
-                             "lookup_ms=%.3f restore_ms=%.3f",
-                             localLength, localLength, status.lookupMs, segment.restoreMs);
-            } else if (!useL2) {
-                FastllmEvent("cache", ctx->requestId, "cache_result",
-                             "source_tier=L1 promoted_to=NONE source_tokens=%d effective_reused_tokens=%d "
-                             "lookup_ms=%.3f",
-                             localLength, localLength, status.lookupMs);
-            }
+            emitLocalCacheEvents();
             return;
         }
         status.phase = Status::Miss; status.reason = "ssd_retrieval_disabled";
@@ -3365,7 +3402,7 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             prefetchChanged.notify_one(); return;
         }
         if (localLength > 0) {
-            const bool useL2 = l2Length > l1Length;
+            const bool useL2 = l2HostTokens > 0;
             status.tier = useL2 ? Status::Host : Status::GPU;
             status.phase = Status::Ready;
             status.candidateTokens = localLength;
@@ -3381,7 +3418,9 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             }
             status.loadingState = PrefixCacheRecord::Ready;
             PublishPrefixRecord(ctx);
+            recordLocalSegments();
             if (useL2) {
+                const auto promoteBegin = Clock::now();
                 if (!model->PromotePagedSpillPrefix(ctx,localLength)) {
                     if (ctx->intParams["qwen35_l2_promotion_pending"]) {
                         status.phase = Status::Ready;
@@ -3395,6 +3434,9 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
                     status.loadingState = PrefixCacheRecord::Failed;
                     PublishPrefixRecord(ctx);
                 } else {
+                    const double restoreMs = std::chrono::duration<double,std::milli>(
+                        Clock::now()-promoteBegin).count();
+                    ctx->cacheSegments[l2SegmentIndex].restoreMs = restoreMs;
                     status.runtimeTier = PrefixCacheRecord::TierL1;
                     status.runtimeState = PrefixCacheRecord::RuntimeResident;
                     status.runtimeLease = 0;
@@ -3403,6 +3445,7 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
                     PublishPrefixRecord(ctx);
                 }
             }
+            emitLocalCacheEvents();
             return;
         }
         status.phase = Status::Miss; status.reason = "no_published_checkpoint";

@@ -52,3 +52,15 @@
 
 完整合同：`docs/request-observability-final-contract-20261016.md`。
 
+## 当前修订：多模态、缓存账本和速度口径（2026-10-16）
+
+以下规则是当前用户修正后的强制合同，覆盖旧原型中的含糊说法：
+
+- `off` 默认关闭，保持原 FastLLM 行为、字段和顺序；不得因观测功能改变加载或推理。
+- `user` 是 debug/raw 的严格投影；`debug` 保存 ready 之后完整 raw timeline；加载阶段三态均原样透传。
+- L2 是 L1 的容量扩展。L1 前段 + L2 后段必须按来源段记录；`combined_local_tokens` 不能冒充 `l2_host_tokens`，提升到 L1 不能重复计数。
+- L2 查询必须记录 `ok|busy|disabled`、duplicate owner 和 first gap；try-lock 返回 0 不能被解释为真实未命中。
+- 多模态 L1 页键与纯文本 L1 页键当前存在 namespace 差异；SSD 候选可能仍匹配图片 span 之前的纯文本前缀。修复前不得把 L3 选择解释为 L1/L2 忙碌，必须记录 key namespace 和选择原因。
+- native decode、Python callback、请求总平均和 HTTP/SSE 实际发送速度必须分开；当前 52–99、约24、73.98 不能标为同一种“用户输出速度”。
+- 思考 token、回答 token、总输出 token必须有真实分段来源；当前 `reasoning_tokens=0` 不是已测量事实，不能显示为真实思考 token数。
+- native 事件要在产生时记录墙上 UTC 时间，同时保留 monotonic 时间；colorizer 不得用到达时间冒充事件时间。

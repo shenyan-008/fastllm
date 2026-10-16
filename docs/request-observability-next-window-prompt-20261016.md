@@ -1,3 +1,18 @@
+## 权威修订：新窗口必须先处理的真实问题
+
+先读 `docs/request-observability-final-contract-20261016.md` 的“当前修订与未完成门禁”，再工作。不要把下方旧 prompt 中“原型已完成”的文字当成当前状态。
+
+必须优先完成：
+
+1. 多模态页键/SSD key 一致性：图片在可复用前缀之后时，保留前置纯文本 L1 命中；记录 key namespace、span、candidate length 和选择原因。
+2. L1/L2 混合账本：记录 `l1_resident_tokens`、`l2_host_tokens`、`combined_local_tokens`、`l2_promoted_tokens`，同一 token 只计一次。
+3. L2 查询状态和 duplicate owner/first gap 诊断；不能把 try-lock busy 当成 0。
+4. 真实 HTTP/SSE 客户端接收 token 速度；不得把 native、callback、全请求平均三个数字混为输出速度。
+5. reasoning/answer token 分账；没有真实分段数据就显示 unknown，不显示伪造 0。
+6. native 事件产生时记录 `timestamp_utc`，保留 `timestamp_monotonic_ns`。
+
+off 默认兼容、加载原样、user 是 debug/raw 子集、debug 是 ready 后完整原始时间线，这些合同不能退回。
+
 # 新窗口接手提示词：FastLLM 请求观测可靠性重构（2026-10-16）
 
 你接手 `/mnt/nvme/LLM/0925` 中的 FastLLM 任务。

@@ -29,6 +29,33 @@ namespace fastllm {
         if (pageLen <= 0 || positions.size() != tokens.size() * 3) return keys;
         const int length = static_cast<int>(tokens.size());
         for (int start = 0; start + pageLen <= length; start += pageLen) {
+            bool defaultTextPositions = positions.size() == tokens.size() * 3;
+            if (defaultTextPositions) {
+                for (int i = start; i < start + pageLen && defaultTextPositions; ++i) {
+                    for (int axis = 0; axis < 3; ++axis) {
+                        if (positions[axis * length + i] != i) {
+                            defaultTextPositions = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            bool imageAffectsPage = false;
+            for (const auto &span : spans) {
+                // An image changes the KV identity of its own page and every
+                // page after it.  Pages strictly before the first image can
+                // reuse the ordinary text-only L1 key when their positions
+                // are unchanged.  This keeps a text prefix resident in L1
+                // usable when an image is appended later in the request.
+                if (span.begin < start + pageLen) {
+                    imageAffectsPage = true;
+                    break;
+                }
+            }
+            if (!imageAffectsPage && defaultTextPositions) {
+                keys.emplace_back();
+                continue;
+            }
             std::string key("qwen35-image-prefix-v1");
             for (int i = start; i < start + pageLen; ++i) {
                 AppendPrefixKeyInt(key, tokens[i]);

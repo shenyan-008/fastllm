@@ -202,3 +202,39 @@ SSD 命中示例：
 4. debug 保存原始底层数据；
 5. 修复 cache fallback、工具完成顺序和多来源 mismatch；
 6. T0/T1/一次最小实机验收。
+
+## 当前修订：真实缺口与实现门禁（2026-10-16）
+
+本节是当前权威修订，覆盖本文早先把原型描述成“待收口但字段已足够”的表述。
+
+### 多模态缓存身份
+
+纯文本 GPU 页使用普通页键；`PrepareMultimodalPrefixCache()` 为图片请求构造 `qwen35-image-prefix-v1` 页键。SSD `Prefix()` 对候选长度之后的图片 span 不加入图片摘要，因此同一文本前缀可能出现纯文本 L1 不命中、L3 SSD 命中的结果。当前 `L3=31360` 实测只能证明 SSD 选择成功，不能证明 L1/L2 忙碌。修复目标是在图片位于缓存前缀之后时复用前置纯文本 L1 页，并在事件中记录 `key_namespace`、`candidate_tokens`、`selected_tier` 和 `selection_reason`。
+
+### L1/L2 混合账本
+
+L2 是 L1 的溢出扩展。一个连续前缀可以由 L1 前段和 L2 后段组成；必须记录：
+
+```text
+l1_resident_tokens
+l2_host_tokens
+combined_local_tokens
+l2_promoted_tokens
+l2_query_status=ok|busy|disabled
+duplicate_pages
+first_gap_page
+```
+
+当前实现的 `QueryPagedSpillPrefix()` 是按页面合并 L1/L2，但外层进度字段可能把 combined 长度标成 L2；这在修复前不能作为用户事实。
+
+### 速度与时间
+
+当前 raw 事件中的 native `decode_tokens_s`、Python callback `output_tokens_s` 和 `request_finished output_tokens_s` 分别是不同窗口/分母；当前没有 HTTP/SSE 写出边界的客户端实际接收速率。因此 user/debug 必须标注来源，不能称其中任何一个为唯一“用户收到速度”。native 事件还只有 monotonic 时间；必须在事件产生点增加 `timestamp_utc`，不能由 colorizer 的接收时刻补造。
+
+### 思考 token
+
+当前 API 虽有 `reasoning_content` 解析路径，但观测账本没有真实 `reasoning_tokens`/`answer_tokens` 分账，usage 默认 `reasoning_tokens=0` 不能使用。必须从真实 reasoning/answer 边界统计；无法取得真实分段时显示 `unknown`，不能估算。
+
+### 当前验收阻断项
+
+上述四项完成前，不得宣称 L1/L2/L3 用户数字、客户端实际输出速度或思考 token 数已完成。off 兼容、加载原样、raw/debug 无损和 user 子集合同继续有效。

@@ -56,6 +56,12 @@ _USER_EVENTS = {
     ("output", "request_finished"),
     ("tool", "tool_parser_selected"),
     ("tool", "tool_call"),
+    ("vision", "vision_encode_begin"),
+    ("vision", "vision_prepare_end"),
+    ("vision", "vision_cache_lookup"),
+    ("vision", "vision_cache_lookup_result"),
+    ("vision", "vision_cache_restore"),
+    ("vision", "vision_encode_end"),
 }
 
 
