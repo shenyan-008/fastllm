@@ -125,6 +125,6 @@ int main(int argc, char **argv) {
         CpuMs(usage1, false) - CpuMs(usage0, false),
         usage1.ru_maxrss, threads != nullptr ? threads : "(default)", root.c_str());
 
-    if (evict) EvictFromPageCache(root + "/control.log");
+    if (evict) EvictFromPageCache(root + "/v4/control.log");
     return ok ? 0 : 1;
 }
