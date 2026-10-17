@@ -1510,12 +1510,49 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
     std::unique_lock<std::mutex> publication(state->promoteMutex);
     const int pageLen = fastllm::GetPageLen();
     if (pageLen <= 0 || length % pageLen != 0 || length > (int)context->currentTokens.size()) return false;
+    // 发布分段计时（2026-10-17，B21）：只观测，不改发布语义、顺序、锁或回滚路径。
+    // 真实 l1_publication_ms=5769–5793 无法用 fake 页表 T0 复现（T0 仅约 90 ms），
+    // 这里把 identities 构造 / L2 lease / 发布回调 / 采用校验 / ledger 提交 /
+    // host 回收 / 末尾逐页诊断拆成原生毫秒字段，成功后随 raw 事件输出。
+    struct PublishProfile {
+        uint64_t requestId = 0;
+        int identities = 0;
+        int pages = 0;
+        double identitiesMs = 0, leaseMs = 0, callbackMs = 0, adoptMs = 0,
+               commitMs = 0, hostMs = 0, diagMs = 0;
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        ~PublishProfile() {
+            const double totalMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+            FastllmEvent("cache", requestId, "cache_publish_profile",
+                         "measurement=native_publish timing_scope=through_l1_commit "
+                         "identities=%d pages=%d identities_ms=%.3f lease_ms=%.3f "
+                         "callback_ms=%.3f adopt_ms=%.3f commit_ms=%.3f host_ms=%.3f "
+                         "diag_ms=%.3f total_ms=%.3f",
+                         identities, pages, identitiesMs, leaseMs, callbackMs, adoptMs,
+                         commitMs, hostMs, diagMs, totalMs);
+        }
+    } publishProfile;
+    publishProfile.requestId = context->requestId;
+    auto pubMark = [] { return std::chrono::steady_clock::now(); };
+    auto pubMs = [](std::chrono::steady_clock::time_point from,
+                    std::chrono::steady_clock::time_point to) {
+        return std::chrono::duration<double, std::milli>(to - from).count();
+    };
+    auto pubPrev = publishProfile.start;
     const auto extraKeys = context->PrefixCachePageKeys();
     const std::vector<std::string> noKeys;
     const auto &keys = extraKeys ? *extraKeys : noKeys;
     const auto identities = DescribePagedPrefixPages(context->currentTokens, keys, length);
     if (identities.empty()) return false;
     const int pageCount = length / pageLen;
+    {
+        const auto now = pubMark();
+        publishProfile.identitiesMs = pubMs(pubPrev, now);
+        publishProfile.identities = (int)identities.size();
+        publishProfile.pages = pageCount;
+        pubPrev = now;
+    }
 
     struct Plan {
         PrefixCachePageIdentity identity;
@@ -1662,6 +1699,7 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
             }
         }
     }
+    { const auto now = pubMark(); publishProfile.leaseMs = pubMs(pubPrev, now); pubPrev = now; }
     if (plans.size() != identities.size()) return false;
 
     bool published = false;
@@ -1677,6 +1715,7 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
     publicationAttempted = true;
     try { published = publish(); }
     catch (...) { published = false; }
+    { const auto now = pubMark(); publishProfile.callbackMs = pubMs(pubPrev, now); pubPrev = now; }
     if (!published) return false;
 
     // The publication callback records every page while the promotion mutex
@@ -1720,6 +1759,7 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
         adoptions.push_back({plan.identity, plan.lease, plan.manager,
                              gpu[plan.ordinal], generation, producerEvent, producerEvent});
     }
+    { const auto now = pubMark(); publishProfile.adoptMs = pubMs(pubPrev, now); pubPrev = now; }
     const int rejectIndex = Qwen35InjectedL1RejectIndex();
     if (rejectIndex >= 0 && rejectIndex < (int)adoptions.size()) {
         adoptions[(size_t)rejectIndex].lease.serial++;
@@ -1741,6 +1781,7 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
         return false;
     }
     committed = true;
+    { const auto now = pubMark(); publishProfile.commitMs = pubMs(pubPrev, now); pubPrev = now; }
     for (auto &plan : plans) plan.lease = PrefixCachePageLedger::Lease();
 
     // Only after every ledger record is committed may the host owners be
@@ -1763,6 +1804,7 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
                          adoptions.size(), directPoolBytesBefore, state->bytes,
                          directHostObjectsBefore, state->pool.size(), directHostRemoved);
     }
+    { const auto now = pubMark(); publishProfile.hostMs = pubMs(pubPrev, now); pubPrev = now; }
     for (size_t i = 0; i < adoptions.size() && i < identities.size(); ++i) {
         const auto &adoption = adoptions[i];
         const auto &identity = identities[i];
@@ -1786,6 +1828,7 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
                              ledger->failureQuarantined ? 1 : 0);
         }
     }
+    { const auto now = pubMark(); publishProfile.diagMs = pubMs(pubPrev, now); }
     return true;
 }
 

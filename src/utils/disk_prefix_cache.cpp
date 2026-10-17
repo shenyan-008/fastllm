@@ -5505,12 +5505,14 @@ struct V4LoadInFlight {
 //   ③ 最后在调用线程按①的顺序装配 objectBytes / outHashes。
 // 线程安全依据：`V4ReadRecordCached` 是 thread_local 的 16 槽记录缓存
 // （本文件 :2502 `V4RecordCacheSlot()`），各线程各持一份，无共享可变状态。
-// 线程数：`FASTLLM_PREFIX_CACHE_LOAD_THREADS`，默认 8，夹在 [1,32]；=1 时保持原串行行为。
+// 线程数：`FASTLLM_PREFIX_CACHE_LOAD_THREADS`，默认 16，夹在 [1,32]；=1 时保持原串行行为。
+// 默认从 8 提到 16（2026-10-17，B21 T0）：同一 357.5 MB 检查点 load 690 ms -> 538 ms，
+// rchar/payload 与内容摘要不变；16/24/32 为 538/522/516 ms，16 已吃到大部分收益且内存更稳。
 size_t V4LoadThreads() {
     static const size_t value = [] {
         const char *text = std::getenv("FASTLLM_PREFIX_CACHE_LOAD_THREADS");
         long parsed = text != nullptr ? std::atol(text) : 0;
-        if (parsed <= 0) parsed = 8;
+        if (parsed <= 0) parsed = 16;
         if (parsed > 32) parsed = 32;
         return size_t(parsed);
     }();
