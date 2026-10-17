@@ -6482,7 +6482,7 @@ namespace fastllm {
             return ctx->cacheLen + ctx->preTokens;
         };
 
-        if (model->verbose && !FastllmObservabilityUserEnabled()) {
+        if (model->verbose) {
             printf("Fastllm KV Cache Limit: %f MB.\n", (double)kvCacheLimit / 1e6);
             printf("Fastllm KV Cache Token limit: %d tokens.\n", maxTotalLens);
             printf("Fastllm Prompt Token limit: %d tokens.\n", std::min(model->max_positions, model->promptLimit));
@@ -6876,7 +6876,7 @@ namespace fastllm {
                         }
                     }
                 }
-                if (model->verbose && !FastllmObservabilityUserEnabled()) {
+                if (model->verbose) {
                     auto nowTime = std::chrono::system_clock::now();
                     float spend = GetSpan(lastRecordTime, nowTime);
                     if (spend > 1) {

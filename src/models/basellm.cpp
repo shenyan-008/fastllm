@@ -56,7 +56,7 @@ namespace fastllm {
         int effectiveReused = 0;
         for (const auto &segment : context->cacheSegments)
             effectiveReused += std::max(0, segment.effectiveReusedTokens);
-        if (FastllmObservabilityDebugEnabled()) {
+        if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off) {
             FastllmEvent(
                 "progress", context->requestId, "progress",
                 "phase=%s elapsed_s=%.3f prefill_tokens_s=%.2f decode_tokens_s=%.2f "
@@ -2713,7 +2713,7 @@ namespace fastllm {
                             }
                             dictLocker.unlock();
                         }
-                        if (model->verbose && !FastllmObservabilityUserEnabled()) {
+                        if (model->verbose) {
                             auto chunkEndTime = std::chrono::system_clock::now();
                             float chunkSpend = GetSpan(chunkStartTime, chunkEndTime);
                             float totalSpend = GetSpan(prefillStartTime, chunkEndTime);
@@ -2782,7 +2782,7 @@ namespace fastllm {
                     }
                 }
 
-                if (model->verbose && !FastllmObservabilityUserEnabled()) {
+                if (model->verbose) {
                     genTokens += seqLens.size();
                     auto nowTime = std::chrono::system_clock::now();
                     float spend = GetSpan(lastRecordTime, nowTime);
@@ -3327,7 +3327,7 @@ namespace fastllm {
                                     }
                                 }
                             }
-                            if (model->verbose && !FastllmObservabilityUserEnabled() && prefillTokens > 0) {
+                            if (model->verbose && prefillTokens > 0) {
                                 double spend = std::chrono::duration<double>(
                                     std::chrono::steady_clock::now() - prefillStartTime).count();
                                 printf("[Prompt] %d Tokens. Time: %.3f s. Speed: %.2f tokens / s.\n",
@@ -3340,7 +3340,7 @@ namespace fastllm {
                             forwardLocker.unlock();
                             dictLocker.lock();
 
-                            if (model->verbose && !FastllmObservabilityUserEnabled()) {
+                            if (model->verbose) {
                                 auto nowTime = std::chrono::system_clock::now();
                                 if (prefillTokens > 0) {
                                     lastRecordTime = nowTime;

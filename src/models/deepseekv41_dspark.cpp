@@ -390,7 +390,7 @@ namespace fastllm {
                 if (accepted >= 0 && accepted < (int)stat.acceptHist.size()) {
                     stat.acceptHist[accepted]++;
                 }
-                if (level >= 2 && !FastllmObservabilityUserEnabled()) {
+                if (level >= 2) {
                     printf("[DSpark] round %llu: proposed %d accepted %d, verify forward %.3f ms, rollback %.3f ms\n",
                            (unsigned long long)stat.verifyRounds, drafts, accepted, forwardMs, commitMs);
                     fflush(stdout);
@@ -411,7 +411,6 @@ namespace fastllm {
                 if (s.verifyRounds == 0 && s.plainRounds == 0 && s.draftCalls == 0) {
                     return;
                 }
-                if (FastllmObservabilityUserEnabled()) return;
                 if (level == 1) {
                     printf("[DeepSeek-V4.1 DSpark] accept_rate=%.2f%% (%llu/%llu), pos_accept_rate=[",
                            s.proposed > 0 ? 100.0 * (double)s.accepted / (double)s.proposed : 0.0,

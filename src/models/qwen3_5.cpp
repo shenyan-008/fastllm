@@ -19032,7 +19032,7 @@ namespace fastllm {
         if (mtpDraftsPerStep <= 0) {
             return false;
         }
-        if (!FastllmObservabilityUserEnabled() && !mtpLogPrinted.exchange(true)) {
+        if (!mtpLogPrinted.exchange(true)) {
             const char *acceptance = useDFlash ?
                 "exact(greedy)/rejection(selector_q,target_p)(sampling)" :
                 "exact(greedy)/rejection(proposal_q,target_p)(sampling)";
@@ -19049,7 +19049,7 @@ namespace fastllm {
             if (validations <= 0) {
                 return;
             }
-            if (FastllmObservabilityUserEnabled() || validations % logInterval != 0) {
+            if (validations % logInterval != 0) {
                 return;
             }
             printf("[Qwen3.5 %s] pos_accept_rate=[",
@@ -23365,7 +23365,7 @@ namespace fastllm {
         }
 
         long long validations = mtpValidationCount.load(std::memory_order_relaxed);
-        if (!FastllmObservabilityUserEnabled() && validations > 0 &&
+        if (validations > 0 &&
             validations % QWEN35_MTP_LOG_INTERVAL == 0) {
             printf("[Qwen3.5 %s] pos_accept_rate=[",
                    useDFlash ? "DFlash2" : "MTP");
@@ -24164,7 +24164,7 @@ namespace fastllm {
                                  "effective_reused_tokens=%d", cachedLen, cachedLen);
                 }
             }
-            if (model->verbose && !FastllmObservabilityUserEnabled()) {
+            if (model->verbose) {
                 PrefixCacheDebug("[Qwen3.5 MTP] prefix cache hit: tokens=%d.\n", cachedLen);
             }
             return cachedLen;
@@ -24202,7 +24202,7 @@ namespace fastllm {
             pagesLimit = totalPages * 4 / 5;
             model->tokensLimit = maxTotalLens;
             model->promptLimit = pagesLimit * pageLen;
-            if (model->verbose && !FastllmObservabilityUserEnabled()) {
+            if (model->verbose) {
                 printf("Fastllm KV Cache Token limit: %d tokens (totalPages=%d, pageLen=%d).\n",
                        maxTotalLens, totalPages, pageLen);
                 printf("Fastllm AddPrefill Pages limit: %d pages (80%% of %d).\n",
@@ -24218,16 +24218,16 @@ namespace fastllm {
             if (model->promptLimit <= 0) {
                 model->promptLimit = pagesLimit * pageLen;
             }
-            if (model->verbose && !FastllmObservabilityUserEnabled()) {
+            if (model->verbose) {
                 printf("Fastllm KV Cache Token limit: %d tokens (pageLen=%d).\n",
                        maxTotalLens, pageLen);
                 printf("Fastllm AddPrefill Pages limit: %d pages.\n", pagesLimit);
                 printf("Fastllm Scheduler: Qwen3.5 MTP (lane=%d).\n", mtpSchedulerLanes);
             }
-        } else if (model->verbose && !FastllmObservabilityUserEnabled()) {
+        } else if (model->verbose) {
             printf("Fastllm Scheduler: Qwen3.5 MTP (lane=%d).\n", mtpSchedulerLanes);
         }
-        if (model->verbose && !FastllmObservabilityUserEnabled() && useMtpBatchScheduling &&
+        if (model->verbose && useMtpBatchScheduling &&
             mtpDraftsPerStep + 1 > QWEN35_MTP_FAST_SEQ_MAX) {
             printf("[Qwen3.5 MTP] batched validation uses %d of %d configured drafts per step.\n",
                    mtpBatchDecodeTokens - 1, mtpDraftsPerStep);
@@ -25827,7 +25827,7 @@ namespace fastllm {
                         }
                     }
 
-                    if (model->verbose && !FastllmObservabilityUserEnabled() && selectedIsPrompt) {
+                    if (model->verbose && selectedIsPrompt) {
                         int prefillTokens = 0;
                         for (int len : seqLens) {
                             if (len > 1) {
@@ -25930,7 +25930,7 @@ namespace fastllm {
                     ReportRequestProgress(ctx, prefillTokens > 0 ? "prefill" : "decode");
                 }
 
-                if (model->verbose && !FastllmObservabilityUserEnabled()) {
+                if (model->verbose) {
                     for (auto &tokens : acceptedTokenLists) {
                         genTokens += (int)tokens.size();
                     }
@@ -32254,7 +32254,7 @@ namespace fastllm {
             }
         }
 
-        if (!FastllmObservabilityUserEnabled() && compute && !compute->logged && std::all_of(
+        if (compute && !compute->logged && std::all_of(
                 compute->layers.begin(), compute->layers.end(), [&](const auto &layer) {
                     return layer.prefix.exec != nullptr && layer.tail.exec != nullptr &&
                         (!compute->tpBackbone || layer.mlpTail.exec != nullptr);
@@ -32319,7 +32319,7 @@ namespace fastllm {
             qwen3cuda::Qwen3CudaToDataType(runner, selectorHidden, DataType::FLOAT32);
             selectorProjected = true; // rank 0 only; read after WorkerGroup joins.
             static thread_local bool loggedTpSelector = false;
-            if (!FastllmObservabilityUserEnabled() && !loggedTpSelector) {
+            if (!loggedTpSelector) {
                 printf("[DFlash] TP selector projection queued on rank 0 before top-k readback\n");
                 loggedTpSelector = true;
             }

@@ -119,11 +119,11 @@ class RequestProgressReporter:
         self._event("tool", "tool_parser_selected", parser=parser_name)
 
     def cache_lookup(self) -> None:
-        if self.mode == "debug":
+        if self.enabled:
             self._event("cache", "cache_lookup", phase="begin")
 
     def vision_lookup(self) -> None:
-        if self.mode == "debug":
+        if self.enabled:
             self._event("vision", "vision_cache_lookup", phase="begin")
 
     def _emit_cache_segments(self) -> None:
@@ -238,7 +238,7 @@ class RequestProgressReporter:
             "output_tokens_s": f"{delta_output / elapsed:.2f}",
             "effective_reused_tokens": self._effective_reused_tokens,
         }
-        if self.mode == "debug":
+        if self.enabled:
             fields["cached_input_tokens"] = self._cached_input_tokens
             fields["missed_input_tokens"] = self._missed_tokens
             fields["decode_tokens_s"] = fields["output_tokens_s"]

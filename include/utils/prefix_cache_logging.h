@@ -108,26 +108,6 @@ inline std::string FastllmPublicRequestId(uint64_t nativeHandle) {
     return found == FastllmPublicRequestIds().end() ? std::string() : found->second;
 }
 
-inline bool FastllmUserEventAllowed(const char *category, const char *event) {
-    if (!FastllmObservabilityUserEnabled()) return false;
-    const std::string c = category == nullptr ? "" : category;
-    const std::string e = event == nullptr ? "" : event;
-    if (c == "decode") return false;
-    if (c == "cache") return e == "cache_result";
-    if (c == "progress") return e == "progress";
-    if (c == "prefill") return e == "prefill";
-    if (c == "output") return e == "first_token" || e == "output" || e == "request_finished";
-    if (c == "tool") return e == "tool_parser_selected" || e == "tool_call";
-    if (c == "startup") return e == "request_received";
-    if (c == "warning" || c == "error") return true;
-    if (c == "vision") {
-        return e == "vision_encode_begin" || e == "vision_prepare_end" ||
-               e == "vision_cache_lookup" || e == "vision_cache_lookup_result" ||
-               e == "vision_cache_restore" || e == "vision_encode_end";
-    }
-    return false;
-}
-
 inline PrefixCacheLogLevel GetPrefixCacheLogLevel() {
     // Python exports the resolved CLI setting before constructing the model.
     // Native callers get the same default; changing the level requires restart.
@@ -183,7 +163,7 @@ inline void PrefixCacheDebug(const char *format, ...) {
 inline void FastllmEvent(const char *category, uint64_t requestId,
                          const char *event, const char *format = nullptr, ...) {
     if (GetFastllmObservabilityMode() == FastllmObservabilityMode::Off) return;
-    if (!FastllmObservabilityDebugEnabled() && !FastllmUserEventAllowed(category, event)) return;
+    // User is a terminal projection of the complete debug/raw stream.
     static std::mutex mutex;
     std::lock_guard<std::mutex> guard(mutex);
     const uint64_t seq = FastllmNextObservationSequence();

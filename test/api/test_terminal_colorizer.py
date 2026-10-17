@@ -14,6 +14,9 @@ from terminal_colorizer import (
 )
 
 
+READY = "INFO:     Uvicorn running on http://0.0.0.0:8080\n"
+
+
 class TerminalColorizerTest(unittest.TestCase):
     def test_event_line_is_colored_without_changing_plain_text(self):
         line = "[fastllm-event] category=decode request=7 event=progress decode_tokens_s=3\n"
@@ -27,6 +30,7 @@ class TerminalColorizerTest(unittest.TestCase):
 
     def test_log_stream_never_receives_ansi(self):
         source = [
+            READY,
             "[fastllm-event] category=error request=9 event=failed\n",
             "plain\n",
         ]
@@ -61,7 +65,7 @@ class TerminalColorizerTest(unittest.TestCase):
         self.assertNotIn("\033[", terminal.getvalue().split(source[1])[0])
         self.assertIn("\033[", terminal.getvalue().split(source[1], 1)[1])
 
-    def test_raw_stream_preserves_input_before_plain_projection(self):
+    def test_raw_stream_preserves_every_plain_line(self):
         source = [
             "startup\033[31m-red\033[0m\n",
             "INFO:     Uvicorn running on http://0.0.0.0:8080\n",
@@ -70,7 +74,7 @@ class TerminalColorizerTest(unittest.TestCase):
         log = io.StringIO()
         raw = io.StringIO()
         process_lines(source, log, None, "debug", raw)
-        self.assertEqual(raw.getvalue(), "".join(source))
+        self.assertEqual(raw.getvalue(), strip_ansi("".join(source)))
         self.assertNotIn("\033[", log.getvalue())
 
     def test_user_mode_filters_internal_lines(self):
@@ -84,15 +88,17 @@ class TerminalColorizerTest(unittest.TestCase):
         self.assertFalse(user_line_allowed("[Qwen3.5 DFlash2] pos_accept_rate=[80%]\n"))
         self.assertFalse(user_line_allowed("[Decode] alive = 1, pending = 0\n"))
 
-    def test_user_mode_writes_only_user_lines(self):
+    def test_user_mode_projects_only_terminal(self):
         source = [
+            READY,
             "[Qwen3.5 DFlash2] pos_accept_rate=[80%]\n",
             "[fastllm-event] category=output request=1 event=first_token ttft_ms=10\n",
         ]
         log = io.StringIO()
         terminal = io.StringIO()
         process_lines(source, log, terminal, "user")
-        self.assertNotIn("pos_accept_rate", log.getvalue())
+        self.assertIn("pos_accept_rate", log.getvalue())
+        self.assertNotIn("pos_accept_rate", terminal.getvalue())
         self.assertIn("event=first_token", log.getvalue())
         self.assertIn("\033[", terminal.getvalue())
 
