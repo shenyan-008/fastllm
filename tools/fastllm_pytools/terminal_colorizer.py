@@ -54,6 +54,7 @@ _USER_EVENT_FIELDS = {
     ("cache", "cache_candidates"): {
         "l1_resident_tokens", "l2_host_tokens", "combined_local_tokens", "l2_query_status",
     },
+    ("cache", "cache_restore_begin"): {"tier", "phase", "candidate_tokens"},
     ("cache", "cache_result"): {
         "source_tier", "promoted_to", "source_tokens", "effective_reused_tokens",
         "missed_input_tokens", "lookup_ms", "read_ms", "restore_ms", "promote_ms",
@@ -228,8 +229,6 @@ class UserTerminalView:
         body = selected.split("[fastllm-event]", 1)[1].rstrip()
         fields = {match[1]: match[2] for match in _FIELD_RE.finditer(body)}
         category, event = fields.get("category"), fields.get("event")
-        if event == "cache_candidates" and fields.get("l2_query_status") not in {"busy", "incomplete"}:
-            return None
         # Callback first-token and first-chunk prefill are diagnostics. The
         # native events below carry actual committed output and complete counts.
         if event in {"first_token", "prefill"}:
@@ -243,15 +242,32 @@ class UserTerminalView:
         elif event == "request_received":
             output.append("Request started" + (f" | ID: {public}" if public else ""))
         elif event == "cache_candidates":
-            output.append(f"Prefix cache check: {fields['l2_query_status']}")
+            status = fields.get("l2_query_status", "unknown")
+            l1 = fields.get("l1_resident_tokens")
+            l2 = fields.get("l2_host_tokens")
+            if l1 is not None:
+                output.append(f"L1 cache: {l1} tokens available")
+            if status == "ok" and l2 is not None:
+                output.append(f"L2 cache: {l2} tokens available")
+            elif status != "ok":
+                output.append(f"L2 cache: {status}")
+            elif l2 is None:
+                output.append("L2 cache: unknown")
+        elif event == "cache_restore_begin":
+            tier = fields.get("tier", "")
+            tokens = fields.get("candidate_tokens")
+            if tier.startswith("L3"):
+                output.append("SSD cache: reading" + (f" {tokens} tokens" if tokens else ""))
+            elif tier.startswith("L2"):
+                output.append("L2 cache: restoring" + (f" {tokens} tokens" if tokens else ""))
         elif event == "cache_result":
             fingerprint = tuple(fields.get(k) for k in (
                 "source_tier", "promoted_to", "source_tokens", "effective_reused_tokens",
                 "read_mib_s", "restore_tokens_s", "restore_ms"))
+            tier = fields.get("source_tier", "unknown")
             if fingerprint in state["cache_seen"]:
                 return None
             state["cache_seen"].add(fingerprint)
-            tier = fields.get("source_tier", "unknown")
             label = {"L1": "L1 cache", "L2": "L2 cache", "L3": "SSD cache"}.get(tier)
             tokens = fields.get("effective_reused_tokens")
             if tier == "MISS":

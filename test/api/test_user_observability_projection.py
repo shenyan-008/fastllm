@@ -51,9 +51,42 @@ class HumanUserTest(unittest.TestCase):
         self.assertEqual(log,READY+line+line);self.assertEqual(raw,log)
         self.assertEqual(strip_ansi(tty).count("L1 cache: hit 128 tokens"),1)
 
-    def test_normal_candidates_hidden_busy_not_miss(self):
-        v=UserTerminalView();self.assertIsNone(v.line(event("cache","cache_candidates","l2_query_status=ok l1_resident_tokens=0 l2_host_tokens=0")))
-        line=v.line(event("cache","cache_candidates","l2_query_status=busy"));self.assertIn("busy",line);self.assertNotIn("MISS",line)
+    def test_zero_local_queries_are_visible_before_ssd_restore(self):
+        lines=[READY,
+               event("startup","request_received",source="python"),
+               event("cache","cache_candidates","l2_query_status=ok l1_resident_tokens=0 l2_host_tokens=0 combined_local_tokens=0"),
+               event("cache","cache_restore_begin","tier=L3(SSD) phase=read candidate_tokens=39936 ticket=1"),
+               event("cache","cache_result","source_tier=L3 promoted_to=L1 effective_reused_tokens=39936 read_mib_s=222.196 restore_tokens_s=3782.248 restore_ms=4355.928")]
+        log,raw,tty=render(lines,"user");plain=strip_ansi(tty)
+        stages=["Request started","L1 cache: 0 tokens available","L2 cache: 0 tokens available","SSD cache: reading 39936 tokens","SSD cache: hit 39936 tokens -> L1","read: 222.196 MiB/s","restore: 3782.248 tokens/s"]
+        positions=[plain.index(x) for x in stages];self.assertEqual(positions,sorted(positions))
+        self.assertEqual(log,"".join(lines));self.assertEqual(raw,log)
+        self.assertNotIn("ticket",plain);self.assertNotIn("category=",plain)
+
+    def test_local_candidate_counts_do_not_claim_effective_reuse(self):
+        lines=[READY,event("cache","cache_candidates","l2_query_status=ok l1_resident_tokens=128 l2_host_tokens=256 combined_local_tokens=384"),
+               event("cache","cache_result","source_tier=L3 promoted_to=L1 effective_reused_tokens=1024")]
+        plain=strip_ansi(render(lines,"user")[2])
+        self.assertIn("L1 cache: 128 tokens available",plain);self.assertIn("L2 cache: 256 tokens available",plain)
+        self.assertIn("SSD cache: hit 1024 tokens",plain);self.assertNotIn("L1 cache: hit 128",plain)
+        self.assertNotIn("1408",plain)
+
+    def test_l2_non_ok_state_is_not_synthetic_zero_or_miss(self):
+        for status in ("busy","disabled","duplicate","incomplete","unknown"):
+            v=UserTerminalView();line=v.line(event("cache","cache_candidates",f"l2_query_status={status} l1_resident_tokens=128 l2_host_tokens=0"))
+            self.assertIn("L1 cache: 128 tokens available",line);self.assertIn(f"L2 cache: {status}",line)
+            self.assertNotIn("L2 cache: 0",line);self.assertNotIn("MISS",line)
+
+    def test_missing_local_count_is_not_filled_with_zero(self):
+        v=UserTerminalView();line=v.line(event("cache","cache_candidates","l2_query_status=ok"))
+        self.assertNotIn("0 tokens",line);self.assertIn("L2 cache: unknown",line)
+
+    def test_ssd_restore_visibility_is_immediate(self):
+        lines=iter([READY,event("cache","cache_candidates","l2_query_status=ok l1_resident_tokens=0 l2_host_tokens=0"),
+                    event("cache","cache_restore_begin","tier=L3(SSD) phase=read candidate_tokens=39936")])
+        log,raw,tty=render(lines,"user");self.assertIn("SSD cache: reading 39936 tokens",strip_ansi(tty))
+        self.assertNotIn("SSD cache: hit",strip_ansi(tty));self.assertEqual(log,raw)
+
     def test_uncached_prefill_and_native_speed_come_from_native_events(self):
         v=UserTerminalView()
         self.assertIn("Uncached: 2630 tokens",v.line(event("prefill","prefill_summary","missed_input_tokens=2630 prefill_tokens=2630")))
