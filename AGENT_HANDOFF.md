@@ -1,13 +1,9 @@
 # 请求观测交接入口（2026-10-17）
 
-唯一权威方案：[`docs/request-observability-contract-20261016.md`](docs/request-observability-contract-20261016.md)。完整问题账见22节，B02最新完成状态与全部证据见23节。
+唯一权威方案：[`docs/request-observability-contract-20261016.md`](docs/request-observability-contract-20261016.md)。历史问题账见22节，P0修复与隔离证据见23节，用户原配置第二→第三命中观察见24节，当前未闭环总数见25节。
 
-- 当前分支不变；实现/测试f5d11ca4修复多模态恢复后快照发布停滞。B01修复22611e85保持。
-- R3有效矩阵13个HTTP200：前段3072→后段7168，换图3072，SSD重启L3→L1恢复7168；无L2压力或性能全矩阵声明。
-- 库SHA256 9ffe67bbadb453df0f0fd2a5e1a25e95cd4ade8c894c02ab4a28e6e2ccc52abb，固定build；构建、host/T0/T1、原始日志与完整直接user命令见23节。
-- B02是多模态扩展的发布门错误；官方独立调研目录与归因见23.1。
-- 仍待：prefill实时进度、SSD共享raw状态、图片可读性、L2混合/压力、早期ID/生命周期与旧性能门禁。user严格来自debug/raw，颜色不改。
-- 本代理只启停隔离18080服务，未操作用户8080/原SSD/r8日志。现场必须重新检查，不能沿用历史PID。
-- 每次行动先留痕；固定build/logs/测试/SSD目录；源码自审后SM75/make-j36；禁止重试旧失败性能、无变化P0、长跑定位或push/reset/clean。
-
-最新用户原配置观察见方案第24节：隔离R3通过不等于原配置第二请求立即命中；第二→第三命中109568的原始事件待核对，不能宣称B02生产现场完全闭环。
+- 当前分支：`fix/pstate-accesslog-silent-20261015`。核心代码/测试 `f5d11ca4`，文档最新checkpoint以HEAD为准。
+- B01已修；B02绝对分块发布门已修并通过T0/R3，但用户原配置后台发布/查询时序仍未闭环。当前未闭环共15项：确认9、待核查5、性能门禁1。
+- 固定build库SHA256：`9ffe67bbadb453df0f0fd2a5e1a25e95cd4ade8c894c02ab4a28e6e2ccc52abb`。
+- user严格来自debug/raw，颜色不变；仍待prefill实时进度、SSD共享raw状态、图片文案、L2混合/压力、生命周期和早期ID。
+- 本代理只启停过隔离18080服务，未操作用户8080/原SSD/r8日志；接手必须重新检查现场。
