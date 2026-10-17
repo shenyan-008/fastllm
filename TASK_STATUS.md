@@ -1,21 +1,15 @@
-# 当前任务状态（2026-10-17）
+# 当前请求观测状态（2026-10-17）
 
-唯一权威方案：[`docs/request-observability-contract-20261016.md`](docs/request-observability-contract-20261016.md)，最新严格子集核验见第21节；历史实现与证据仍保留在原章节。
+唯一权威方案：[`docs/request-observability-contract-20261016.md`](docs/request-observability-contract-20261016.md)。问题账第22节；最新P0结果第23节。
 
-| 工作项 | 当前状态 |
+| 工作项 | 状态 |
 | --- | --- |
-| user友好显示与严格子集 | 已完成当前范围：已有raw事件筛选/标签/终端格式；不独立采集或统计，颜色不变 |
-| L1/L2零值与SSD顺序 | native候选真实显示；实测0/0→SSD3072，重放L1=3072 |
-| 原生速度与callback分源 | a43dd401已实现；本次32=1prefill+31decode与API一致 |
-| 当前host/T0 | 28投影含native emitter+8颜色通过；原生用probe单独完成 |
-| 当前实机 | 两HTTP200，实际ANSI终端与同源raw投影逐字一致；server/raw完整无ANSI |
-| L2混合/压力及完整观测矩阵 | 未完成；旧+0.734%性能门禁仍失败，不重试/放宽 |
+| B01追加图前置文本L1错退SSD | 已修复22611e85，原验收保持 |
+| B02图片后段prefill无法复用、停在39936 | 已修复f5d11ca4；生产T0、R3三配置及SSD重启通过本批范围 |
+| user严格debug/raw子集、native计数来源 | 既有实现保持；本次未改投影/颜色，四组真实终端同源一致 |
+| prefill实时进度、decode呈现、SSD共享raw状态、图片可读性 | 仍未完成 |
+| L2混合/压力、早期ID/完整生命周期、全字段矩阵 | 仍未完成 |
+| 旧严格HTTP性能门禁 | 约+0.734%失败保持，不重试/放宽 |
 | SSE测速、reasoning/answer分账 | 已取消 |
 
-实现2727f5df/3028a522；测试ee2077c9；规则f615f3eb；最新文档以HEAD为准。
-固定build、库SHA256、完整构建/证据/输入清单/直接user命令见方案21节。
-当前原配置user server419532/colorizer419533保留8080运行，GPU0–4、原SSD/r8日志、818688池；这是时点快照，接手重新检查。
-
-当前新增P0与完整问题账以唯一方案第22节为准：已完成后段prefill续聊仍只复用39936；prefill实时进度、SSD后台落盘和多模态可读性尚未修复。当前只读服务快照server466617/colorizer466618，不能沿用第21节旧PID；接手重新检查。第21节子集通过不等于这些问题已修。
-
-严重等级以唯一方案第22.4节为准：已确认P0为B01（已修）与B02（未修）；B12/R01/R02仅在实际提交/账本错误证实后升级。
+固定build新库SHA256：9ffe67bbadb453df0f0fd2a5e1a25e95cd4ade8c894c02ab4a28e6e2ccc52abb。实现/测试f5d11ca4，文档以HEAD为准。全量证据、失败/取消、真实服务操作和保留现场的完整直接user命令见方案23节。

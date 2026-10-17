@@ -724,3 +724,39 @@ SSE写出测速和reasoning/answer token分账已取消，不列为待实现或�
 - **发布门禁单列**：P01约+0.734%严格耗时门禁失败；这是发布/性能阻断风险，未授权前不改称P0、不重试、不放宽阈值。
 
 P0修复顺序固定为：先证明B02的snapshot/page发布与下一请求查询链路，再核对B12后台writer实际入队/提交和R01/R02真实账本；P1投影和文案不能掩盖或替代P0修复。
+
+## 23. B02多模态续聊快照发布修复与验收（2026-10-17，已完成当前范围）
+
+B02根因已定位并修复。多模态请求恢复已有前缀时，`context->cacheLen=39936`，页长仍为128；后续预填充以2048为块。原代码在 `TryRecordPagedPrefixCacheExtra()` 用 `currentLen % chunkSize` 检查绝对总长度。39936 % 2048 = 1024，因此后续每个完整2048块都被拒绝发布，后续请求只能继续命中39936。该门位于多模态快照发布路径，L1/L2/SSD共用；任何恢复前缀只要与2048网格错位，都可能暴露此门槛错误；不能把根因归为L2/SSD功能本身。
+
+- 修复提交：`f5d11ca4`，改为检查 `(currentLen - restored_cache_len) % chunkSize`，保留 `currentLen > restored_cache_len`、输入上界、128页对齐、DFlash状态和snapshot identity检查；没有改chunk大小、额外forward、GPU同步、SSD读取、数据搬运或换图身份规则。
+- 生产代码T0：`/mnt/nvme/LLM/0925/logs/native-prefill-progress-20261017-c8vrt886/20261017T060250Z-run-production-offset-checkpoint-t0-b2ff28.log`，39936恢复偏移后33个完整2048块全部接受；页/部分块/越界仍拒绝。实际snapshot finder T0 `/mnt/nvme/LLM/0925/logs/native-prefill-progress-20261017-c8vrt886/20261017T060250Z-run-snapshot-source-t0-offset-regression-106032.log`通过。
+- 固定build：`/mnt/nvme/LLM/0925/build/request-observability-20261016`，显式SM75，`make -j36 fastllm_tools`成功，error_count=0；库SHA256 `9ffe67bbadb453df0f0fd2a5e1a25e95cd4ade8c894c02ab4a28e6e2ccc52abb`。
+- R3压缩GPU实测仅用GPU5–9、18080，三个显式独立SSD根为 `SSD/offset-cache-matrix-r3-l1-only`、`SSD/offset-cache-matrix-r3-l2-enabled`、`SSD/offset-cache-native-prefill-progress-20261017-c8vrt886-matrix-r3`；未触碰用户8080、原SSD或r8日志。
+  - L2 off + restore=never：3072→7168，换图3072；
+  - L2 on + restore=never：3072→7168，换图3072；
+  - L2 on + SSD always：3072→7168，换图3072；
+  - 停止后同一SSD重启：真实 `source_tier=L3 promoted_to=L1 source_tokens=7168 effective_reused_tokens=7168`，恢复后仍7168。
+- 13次HTTP请求均成功；native `generated_tokens` 与API completion一致；三组raw/server逐字一致、无ANSI；实际user终端与打包投影逐字一致。完整verdict：`logs/native-prefill-progress-20261017-c8vrt886/matrix-r3/final-offset-p0-verdict.json`。
+- R2矩阵因自动默认SSD目录污染控制变量，已作废并保留 `matrix-r2/invalid-control-verdict.json`；不能把R2结果混入验收。
+
+### 23.1 官方源码调研归因
+
+- 官方仓库 `https://github.com/ztxz16/fastllm.git` 已通过授权代理拉取到独立目录 `/mnt/nvme/LLM/0925/fastllm-official-upstream-20261017`，分支 `research/official-master-5b65a445`，HEAD `5b65a445b8a4d3bcfe923403d61d80b120528756`。直连超时记录保留，代理只用于该独立调研clone。
+- 官方版本没有当前产品的 `qwen3_5_persistent.inc` / `qwen3_5_spill.inc`适配文件；当前B02门由本地多模态扩展提交 `56fe5e6ca`引入。官方对比用于归因，不覆盖当前产品源码。
+
+B02已从当前P0未修复项移入已完成范围；仍未完成的是L2压力/混合账本全矩阵、prefill实时进度、SSD共享raw状态事件、多模态user文案收敛、早期request ID顺序和旧+0.734%性能门禁。
+
+### 23.2 可复查的交付收据与限制
+
+- 原错误生产门槛的CPU复现：`logs/native-prefill-progress-20261017-c8vrt886/offset-baseline-t0.json`，冷起52个可接受边界、39936恢复后0个；修复后的生产门槛T0共576个配置/偏移边界通过，其中39936对应33个完整chunk接受，任意partial尾块、非128页对齐、超输入或没有新增chunk仍拒绝。
+- 实现与测试同一逻辑提交 `f5d11ca404a66996197a04d06658d6ca3ccb7dcf`：仅共享多模态snapshot门与生产抽取回归。没有改user/raw/debug字段或颜色，user并未独立修正计数/缓存判断。
+- 配置/构建收据：`logs/native-prefill-progress-20261017-c8vrt886/offset-build-receipt.json`；完整构建日志 `20261017T060410Z-build-p0-offset-fix-j36-a580e3.log`，配置日志 `20261017T060353Z-configure-p0-offset-sm75-f768cf.log`。这次是单个巨大qwen3_5.cpp的增量编译，make上限为36，观察到1个cc1plus；没有为制造并行计数无故全量重编。
+- R3实际加载映射/库inode和SHA、完整启动命令与环境在每组 `loaded-library.json`；最终13个HTTP200、每个16个committed输出计数与API一致，四个真实终端文件均与打包user对同份raw投影逐字一致；最终判据 `matrix-r3/final-offset-p0-verdict.json`。native/缓存显示仍直接来自原始事件和API usage，没有修改投影。
+- 前两控制组的准确口径是“L2 off/on且SSD restore=never”：正常后台写仍保留，不能称完全禁用SSD后端；每组目录在启动前为空，ready后解析原生实际生效目录和policy再发请求。未做L2压力/溢出推广归因。新后段成功提交的durable回调三组各7条；重启后原图真实L3→L1复用7168、未命中1549。
+- 16384-token池仅用于隔离T1，部署命令没有这个限制。历史完整100K请求只读分析，没有由代理重发。新增输入只从测试目录既有text-A/append-image-1/append-image-2/text-MISS派生；图片后追加4份text-MISS原文，续聊追加真实assistant响应和既有user文本。大小/mtime/SHA/解析范围均在actions、输入计划和每次HTTP前记录；派生输入保存在 `/mnt/nvme/LLM/0925/测试/offset-cache-native-prefill-progress-20261017-c8vrt886-matrix-r3`。
+- 未计算的尾部不是任意可以按128截断的线性/DFlash状态：本修复只发布原有forward已完成的完整chunk，不为了凑页边界切块或多跑forward；因此下轮仍可能重算不足一个2048块的旧尾部加新消息。不能把7168伪报成8717。
+- 原始失败/取消全部保留：直连GitHub超时后走授权代理；官方同名适配文件不存在的读取脚本停止；一次已知包导入路径误用停止、改成测试文件直接运行；R1在加载阶段因验证脚本问题取消、无HTTP；R2因SDK隐式默认SSD污染被作废。R2默认SSD落在build/xdg-cache下违反目录规范，已停止使用，历史字节保留不删除/搬迁；只有显式隔离SSD根的R3用于最终验收。文档EOF格式检查失败已纠正，不等于产品测试失败。
+- 所有隔离服务由本代理启动并已优雅停止，18080已无监听。原8080用户服务在本批期间由用户多次自行变化，代理未向其发信号或重启；最终只读快照 `matrix-r3/final-service-scene.json` 记录用户PID542341监听8080。时间快照不代替未来现场检查。
+- 完整直接user部署命令：`/mnt/nvme/LLM/0925/logs/native-prefill-progress-20261017-c8vrt886/matrix-r3/complete-direct-user-command.txt`；与第13节原命令只差两处mode=user，保持GPU0–4、8080、原SSD/r8日志及容量，不带T1限制，不是包装脚本。
+- B02当前范围已完成，禁止因此宣称所有请求观测或零性能回退完成。B05/B10/B11/B12/B14/B15/B20及R01–R05中未完成项仍按第22节问题账处理；旧+0.734%性能门禁不重试、不放宽，SSE/思考分账保持取消。
