@@ -8,6 +8,7 @@
 #include "baseblock.h"
 #include "template.h"
 #include "utils/multimodal_prefix_cache.h"
+#include "utils/native_generation_metrics.h"
 
 #include <atomic>
 #include <chrono>
@@ -147,6 +148,7 @@ namespace fastllm {
         std::chrono::steady_clock::time_point progressLastReport;
         int progressPrefillTokens = 0;
         int progressDecodeTokens = 0;
+        NativeGenerationMetrics nativeGeneration;
         int progressL1Tokens = 0;
         int progressL2Tokens = 0;
         int progressL3Tokens = 0;
@@ -164,6 +166,10 @@ namespace fastllm {
         void TryRecordPagedCache(basellm *model);
     };
 
+    void RecordRequestNativeCommit(ResponseContext *context, bool prompt);
+    void RecordRequestNativeStep(ResponseContext *context, bool prompt, bool partial,
+                                 int tokens, uint64_t beginNs, uint64_t endNs,
+                                 uint64_t visionNs = 0);
     void RecordRequestPrefillProgress(ResponseContext *context, int tokens);
     void RecordRequestDecodeProgress(ResponseContext *context, int tokens);
     void ReportRequestProgress(ResponseContext *context, const char *phase,
