@@ -614,3 +614,10 @@ SSE 写出测速与 reasoning/answer 分账仍取消，原 SSD/GPU/容量/日志
 ### 范围边界
 
 本批完成“同一 debug/raw 数据源 + 用户友好核心显示 + 原生 committed token/单调速度计量”的实现和验收。仍未完成：L2 busy/混合来源完整压力矩阵、缓存底层重复/ledger 全部收尾、早期 request ID 注册顺序、工具与 raw native finish 全合同矩阵、历史严格性能门禁（约 +0.734% 失败）。本批未重试或放宽性能门禁，没有宣称零回退。SSE 写出测速和 reasoning/answer 分账继续取消。
+
+
+## 20. native 窗口边界复核（2026-10-17）
+
+最终原配置 user 实测后复核了首个已提交 token 的归类：该 token 是真实 committed output，总数必须计入 `generated_tokens`；它在 prefill forward 的最后一步产生，因此记录为 `prefill_generated_tokens=1`，后续 `31` 个进入 `post_prefill_native_generation` 窗口。native tokens/s 的分子只使用该单调窗口内的 `native_decode_tokens=31`，不会把 prefill 时间或 Vision 时间除入，也不会把这 31 个重复加入总数。
+
+两条最终请求均满足：`generated_tokens=32 = prefill_generated_tokens=1 + native_decode_tokens=31 = API completion_tokens`；文本 native `51.291 tokens/s`，图片 native `27.962 tokens/s`。这不是漏计；把首 token再加进 post-prefill 分子会错误夸大速度。复核收据：`logs/user-mode-20261017T013751Z/core-readable-live/original-user-deployment/native-window-final-audit.json`。没有因此修改源码、库或正在运行的服务。
