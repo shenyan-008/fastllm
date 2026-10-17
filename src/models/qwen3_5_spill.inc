@@ -1519,7 +1519,7 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
         int identities = 0;
         int pages = 0;
         double identitiesMs = 0, leaseMs = 0, callbackMs = 0, adoptMs = 0,
-               commitMs = 0, hostMs = 0, diagMs = 0;
+               commitMs = 0, hostMs = 0, diagMs = 0, commitWaitMs = 0, commitWorkMs = 0;
         std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
         ~PublishProfile() {
             const double totalMs = std::chrono::duration<double, std::milli>(
@@ -1527,10 +1527,11 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
             FastllmEvent("cache", requestId, "cache_publish_profile",
                          "measurement=native_publish timing_scope=through_l1_commit "
                          "identities=%d pages=%d identities_ms=%.3f lease_ms=%.3f "
-                         "callback_ms=%.3f adopt_ms=%.3f commit_ms=%.3f host_ms=%.3f "
+                         "callback_ms=%.3f adopt_ms=%.3f commit_ms=%.3f "
+                         "commit_wait_ms=%.3f commit_work_ms=%.3f host_ms=%.3f "
                          "diag_ms=%.3f total_ms=%.3f",
                          identities, pages, identitiesMs, leaseMs, callbackMs, adoptMs,
-                         commitMs, hostMs, diagMs, totalMs);
+                         commitMs, commitWaitMs, commitWorkMs, hostMs, diagMs, totalMs);
         }
     } publishProfile;
     publishProfile.requestId = context->requestId;
@@ -1781,6 +1782,11 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
         return false;
     }
     committed = true;
+    {
+        const auto timing = state->ownerModel->pagedPageLedger->LastCommitTiming();
+        publishProfile.commitWaitMs = timing.waitMs;
+        publishProfile.commitWorkMs = timing.workMs;
+    }
     { const auto now = pubMark(); publishProfile.commitMs = pubMs(pubPrev, now); pubPrev = now; }
     for (auto &plan : plans) plan.lease = PrefixCachePageLedger::Lease();
 

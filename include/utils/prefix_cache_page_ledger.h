@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -48,7 +49,12 @@ struct PrefixCachePageIdentity {
     // Length-prefixing prevents an ambiguous concatenation from becoming an
     // identity collision.  This is intentionally more than a single hash.
     std::string CanonicalKey() const {
+        // 2026-10-17（B21）：12 万身份时每次构造要 12 次 append，未预留容量会反复
+        // 扩容（1→2→4…→256）。按字段总长一次性预留，内容/字节序列完全不变。
         std::string out;
+        out.reserve(model.size() + family.size() + provenance.size() + dtype.size() +
+                    layout.size() + media.size() + parentHash.size() + pageHash.size() +
+                    side.size() + 96);
         const auto add = [&out](const std::string &value) {
             out += std::to_string(value.size());
             out.push_back(':');
@@ -164,6 +170,16 @@ public:
         std::string failureReason;
     };
 
+    // 最近一次 CommitL1Batch 的“等锁 / 持锁工作”拆分（2026-10-17，B21）。
+    // 线上 commit_ms=2796，而 T0 同规模算法只要 655–777 ms；先分辨是等锁还是工作本身。
+    struct CommitTiming {
+        double waitMs = 0;
+        double workMs = 0;
+    };
+    static CommitTiming &LastCommitTiming() {
+        static thread_local CommitTiming timing;
+        return timing;
+    }
     explicit PrefixCachePageLedger(size_t maxRecords = 262144)
         : ledgerId_(NextLedgerId()), maxRecords_(std::max<size_t>(1, maxRecords)) {}
     PrefixCachePageLedger(const PrefixCachePageLedger &) = delete;
@@ -384,7 +400,20 @@ public:
     bool CommitL1Batch(const std::vector<L1Adoption> &adoptions,
                        const std::vector<PrefixCachePageIdentity> *expected = nullptr) {
         if (adoptions.empty()) return false;
+        const auto commitQueueStart = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lock(mu_);
+        const auto commitLockedAt = std::chrono::steady_clock::now();
+        struct CommitTimingGuard {
+            std::chrono::steady_clock::time_point queueStart;
+            std::chrono::steady_clock::time_point lockedAt;
+            ~CommitTimingGuard() {
+                CommitTiming &timing = PrefixCachePageLedger::LastCommitTiming();
+                timing.waitMs = std::chrono::duration<double, std::milli>(
+                    lockedAt - queueStart).count();
+                timing.workMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - lockedAt).count();
+            }
+        } commitTimingGuard{commitQueueStart, commitLockedAt};
         // Prepare every key, new map entry and record copy before modifying an
         // existing owner. Allocation failure must leave all promotion leases
         // and all L1/L2 records unchanged, just like a stale-lease rejection.
