@@ -193,7 +193,7 @@ Python callback 和请求总平均速率只作为单独标注的诊断字段，�
 - 文档口径 checkpoint：`5050fc30`；更早合并 checkpoint 为 `a4bf096f`。
 - build：`/mnt/nvme/LLM/0925/build/request-observability-20261016`
 - P0 动态库 SHA256：`cb5e0bf05ee483f4477e46e227295f0d74ea08333586cd4d3fe621c030a2e440`
-- 完整构建日志：`/mnt/nvme/LLM/0925/logs/build-p0-identity-only-20261017.log`。
+- 最新完整构建日志：`/mnt/nvme/LLM/0925/logs/build-multimodal-p0-20261017T004350Z.log`；构建收据为同名 `.json`。用户明确要求在原目录再次构建，本次是增量构建，库 SHA256 不变；没有需要重编译的源码。
 - 构建：SM75、`make -j36 fastllm_tools`、`[100%] Built target fastllm_tools`、`error_count=0`。
 
 当前用户限定的批次只处理多模态 P0：追加图片后，仍在 L1 的前置文本不得因图片加入而错误退到 SSD；不得以额外预填充、SSD 读、GPU 同步或大块复制换取命中。不在本批次扩展速度或其他观测功能。
@@ -207,13 +207,37 @@ P0 已实现并通过原有无 GPU 验证：
 
 本轮自审纠正：现有 `Prepare()` 已先查询本地 L1/L2，排除长度不超过本地候选的 SSD；导致本次 P0 的是有效 L1 长度被身份检查错误归零。更长 SSD 的 Import 会 pin 并复用重叠 L1 页、跳过重叠 H2D。不能把 `localLength > 0` 改成无条件提前返回，否则可能把 SSD 可恢复的后段变为额外 prefill。该粗暴策略未实施；不将现状宣称为“任意短 L1 都禁止更长 SSD”的严格顺序验收通过。
 
-尚未完成及本轮停止原因：
+最新授权执行结果（2026-10-17）：用户明确要求在原目录构建，然后启动之前 debug 实测命令。修正第三方编译配置后的无 GPU T0 通过，随后执行一次隔离 debug 短跑；没有重跑旧性能失败路径。
 
-- 图片实机验收尚未完成，不能声明 P0 已解决。此前只完成 text seed；`/mnt/nvme/LLM/0925/SSD/p0-live-remaining-20261017-candidate` 的 3072-token checkpoint 已 durable，原始关停日志为 `durable=3 failed=0`。只读 immutable SQLite 会忽略 WAL，不能据空表判断 seed 不存在。
-- 既有配对 HTTP 墙钟中位耗时增加约 0.734%，严格门禁失败，不能据此证明 native decode 因果退化，也不能宣称零性能损失；原始证据：`/mnt/nvme/LLM/0925/logs/p0-precise-scope-20261017/strict-performance-gate.json`。没有重跑该失败路径。
-- 新增 Save/Load 序列化往返、张量消费后保留 spans 的无 GPU 探针，首次编译失败：测试配置把第三方 json11 的 `range-loop-construct` 警告升级为错误，退出码 2。原始日志：`/mnt/nvme/LLM/0925/logs/t0-snapshot-source-compile-20261017T003908Z-028bb01f.log`。
-- 已将第三方编译与探针自身的 `-Werror` 分开，未重新编译或运行；增补探针状态为待验证。按失败即停规则，本轮未重试、未重建产品库、未启动 GPU 实测。
-- 本轮未启动服务；此前自有验收服务已停止。未修改 `fastllm/master`、旧 build 或旧 SSD。
+- host/T0 日志：`/mnt/nvme/LLM/0925/logs/p0-roundtrip-authorized-20261017T004423Z-8d14a5.log`；同名 `.json` 收据 `passed=true`、`exit_code=0`。覆盖实际 finder、张量消费后 spans 身份、真实 Save/LoadPrefetchContext 序列化往返和错误身份拒绝。
+- 可提前复现判定：身份、finder 和序列化在 CPU 完成；真实 Capture/Import、GPU 页消费及追加图片复用才进入实机。小规模配置为 8192-token 池、checkpoint interval 256、每请求 32 个输出 token；没有跑长上下文或 L2 压力矩阵。
+- debug 实测目录：`/mnt/nvme/LLM/0925/logs/p0-restart-only-20261017-r1`；总命令日志：`/mnt/nvme/LLM/0925/logs/p0-restart-only-20261017-r1-command.log`；完整判据：目录内 `restart-only-verdict.json`，`passed=true`。
+- 复用已有专用 SSD seed：`/mnt/nvme/LLM/0925/SSD/p0-live-remaining-20261017-candidate`；无重新 seed 请求。GPU 0–3 为 backbone TP，GPU 4 为 DFlash，端口 18080，`FASTLLM_OBSERVABILITY_MODE=debug`。
+- `/proc/<pid>/maps` 和库 SHA256 已核对：实际加载本节指定的 build 动态库。
+
+本批五个 HTTP 请求均为 200，底层记录和 API usage 一致：
+
+| 请求 | Prefix 来源 | cached_tokens | missed_tokens | Vision |
+| --- | --- | ---: | ---: | --- |
+| 重启后 text-A | L3 → L1 | 3072 | 12 | 无 |
+| 同一 text-A 重放 | L1 | 3072 | 12 | 无 |
+| 同一真实 assistant 历史追加图片 1 | L1 | 3072 | 1590 | MISS |
+| 重复图片 1 | L1 | 4096 | 566 | HIT |
+| 更换图片 2 | L1 | 3072 | 1590 | MISS |
+
+三个图片请求均无 `request-restore-begin`，没有重新读取 SSD 恢复前缀。换图没有复用包含旧图片的页，按真实 image span 页边界验证。首次 L3 记录为 `source_tier=L3 promoted_to=L1 source_tokens=3072 effective_reused_tokens=3072 lookup_ms=1.435 restore_ms=415.423 read_mib_s=375.731 restore_tokens_s=3132.587`。
+
+原始证据在实测目录的 `candidate/` 下：`candidate-restart-only-raw.log`、`candidate-restart-only-server.log`、`candidate-restart-only-terminal.log`、`candidate-restart-only-loaded-library.json`、逐请求 `p0-restart-*-result.json`。raw/server 均无 ANSI。隔离自有服务已停止，显存全部释放；用户生产服务未操作。
+
+状态边界及历史记录：
+
+- 多模态追加图片 P0 的本批 debug 功能验收通过。未把该结果扩展为 off/user/debug 全矩阵、L2 压力、完整观测合同或全配置验收通过。
+- 既有配对 HTTP 墙钟中位耗时增加约 0.734%，严格门禁失败。不能据此证明 native decode 因果退化，也不能宣称零性能损失；原始证据：`/mnt/nvme/LLM/0925/logs/p0-precise-scope-20261017/strict-performance-gate.json`。本次没有重跑该路径或擅自放宽阈值。
+- 新增往返 T0 的首次失败日志保留：`/mnt/nvme/LLM/0925/logs/t0-snapshot-source-compile-20261017T003908Z-028bb01f.log`。原因是测试将第三方 json11 警告升级为错误；第三方选项已分离，在本轮新授权下验证通过。
+- raw 中 L1 `cache_result` 仍有 Prepare/Restored 重复事件，表中只引用 API usage 和每次实际采用的前缀长度，没有将重复事件求和。Vision restore 原文仍为 `L1(GPU/RAM)`，不把该旧文案当成 GPU 驻留证明。这些显示缺口未混入 P0 修复。
+- 未修改 `fastllm/master`、旧受保护 build，未覆盖既有原始日志；本轮没有新增产品源码改动。
+
+供用户自行部署的完整命令脚本：`/mnt/nvme/LLM/0925/logs/p0-precise-scope-20261017/deploy-p0-22611e85.sh`。执行 `FASTLLM_OBSERVABILITY_MODE=debug bash /mnt/nvme/LLM/0925/logs/p0-precise-scope-20261017/deploy-p0-22611e85.sh` 使用原容量配置、端口 8080、新建独立日志与 SSD 目录，并核对本节库 SHA256；不会带上短跑的 8192-token 限制。
 
 完整请求观测任务仍有 native decode 计数/计时、缓存显示等缺口，未纳入当前 P0 批次。SSE 写出测速、reasoning/answer 分账保持取消。
 
@@ -224,9 +248,9 @@ P0 已实现并通过原有无 GPU 验证：
 下一窗口必须按此顺序：
 
 1. 读取本文件、AGENTS、TASK_STATUS、handoff、next-window prompt 和 actions.jsonl；
-2. 以用户最新限定的多模态 P0 为范围；先处理第 11 节真实停止状态，不能重复旧性能失败路径或默认重跑完整矩阵；
-3. 增补探针的第三方编译配置已修正但未验证。产品源码仍为已构建的 `22611e85`；无产品变化不重复构建，不将待验证测试算作通过；
-4. 获准继续验收后，合并不冲突的必要 host/T0 与最小图片短跑。实机前记录提前复现判定：身份/finder/序列化应先在 CPU 复现，真实 Import、页池和恢复后追加图片才需要 GPU；最小顺序为隔离重启、同一 text-A 从 SSD 恢复、同一真实 assistant 历史追加图 1、重复图 1、更换图 2。保留独立 raw、终端、加载库映射和 SHA256，证明原文本命中 L1 且同段不再 SSD 恢复；
+2. 当前多模态 P0 的 debug 功能短跑已经通过，先读取第 11 节证据，不重复已完成的同一路径；
+3. 产品源码仍为 `22611e85`，新增往返 T0 已在最新授权下通过；无产品变化不重复构建；
+4. 用户下一步自行实测可使用第 11 节部署命令。其他观测功能或性能门禁需按用户后续明确范围处理，不自动扩展；不重复旧性能失败路径、不放宽阈值，不把当前短跑称为零性能损失证明；
 5. 阶段汇报并提交中文 Git checkpoint；
 6. 失败、无有效进度或预见性失败立即汇报并停止。
 
