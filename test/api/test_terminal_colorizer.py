@@ -39,7 +39,9 @@ class TerminalColorizerTest(unittest.TestCase):
         process_lines(source, log, terminal, "user")
         self.assertNotIn("\033[", log.getvalue())
         self.assertIn("\033[31m", terminal.getvalue())
-        self.assertEqual(strip_ansi(terminal.getvalue()), log.getvalue())
+        self.assertEqual(log.getvalue(), "".join(source))
+        self.assertEqual(strip_ansi(terminal.getvalue()), "".join(source[:2]))
+        self.assertNotIn("plain\n", terminal.getvalue())
 
     def test_off_mode_is_plain_passthrough(self):
         source = [
