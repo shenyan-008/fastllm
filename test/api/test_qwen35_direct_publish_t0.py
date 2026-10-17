@@ -90,6 +90,7 @@ struct PagedCacheManager {
     uint64_t queries = 0, scanned = 0, restoredHoles = 0;
 };
 struct ResponseContext {
+    uint64_t requestId = 0;
     std::vector<int> currentTokens;
     std::vector<std::string> keys;
     const std::vector<std::string> *PrefixCachePageKeys() const {
@@ -111,7 +112,10 @@ struct Qwen35SpillState {
 };
 static int rejectIndex = -1;
 static int Qwen35InjectedL1RejectIndex() { return rejectIndex; }
+static bool PrefixCacheDebugEnabled() { return false; }
 template<typename... Args> static void PrefixCacheDebug(const char *, Args...) {}
+// 生产发布函数现在输出 cache_publish_profile；T0 只需保证可编译，不影响断言。
+template<typename... Args> static void FastllmEvent(const char *, uint64_t, const char *, const char *, Args...) {}
 static std::vector<int> Qwen35QuerySpillL1Pages(PagedCacheManager *manager,
         const std::vector<int> &, const std::vector<std::string> *, int) {
     ++manager->queries;

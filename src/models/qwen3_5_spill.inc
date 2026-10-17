@@ -1805,7 +1805,11 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
                          directHostObjectsBefore, state->pool.size(), directHostRemoved);
     }
     { const auto now = pubMark(); publishProfile.hostMs = pubMs(pubPrev, now); pubPrev = now; }
-    for (size_t i = 0; i < adoptions.size() && i < identities.size(); ++i) {
+    // 逐页诊断只在 debug 日志开启时执行（2026-10-17，B21）：这段每页都会
+    // CanonicalKey + Find（Find 还会深拷贝 PageRecord），12 万页实测 523 ms，
+    // 而 user/info 模式下 PrefixCacheDebug 本来就不会输出。判定条件与
+    // PrefixCacheDebug 内部完全一致，因此输出内容/顺序在 debug 下不变。
+    for (size_t i = 0; PrefixCacheDebugEnabled() && i < adoptions.size() && i < identities.size(); ++i) {
         const auto &adoption = adoptions[i];
         const auto &identity = identities[i];
         PrefixCacheDebug("[PrefixCache] direct-l1-page: layer=%d side=%d rank=%d "

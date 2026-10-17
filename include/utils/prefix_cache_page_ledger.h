@@ -389,21 +389,37 @@ public:
         // existing owner. Allocation failure must leave all promotion leases
         // and all L1/L2 records unchanged, just like a stale-lease rejection.
         std::unordered_set<std::string> seen;
+        seen.reserve(adoptions.size() * 2 + 1);
         if (expected != nullptr) {
             if (expected->size() != adoptions.size()) return false;
             for (const auto &identity : *expected)
                 if (!identity.HasCanonicalFields() || !seen.insert(identity.CanonicalKey()).second)
                     return false;
         }
-        std::set<std::pair<const void *, int64_t>> owners;
+        // 2026-10-17（B21 发布 3.10 s）：两处与条目数平方级无关但每个身份都很贵的开销被去掉：
+        // ① owners 从 std::set 改哈希集并预留；② 既有记录不再无条件深拷贝
+        // （PageRecord 含 12 个字符串 + vector，12 万身份时拷贝本身是主要成本）。
+        // 仍然保证"先分配、后修改"：新条目 reserve/emplace 与写时复制都排在第一次
+        // 修改记录之前；任何分配失败只回滚本次新插入的条目，既有记录与租约不变。
+        struct OwnerHash {
+            size_t operator()(const std::pair<const void *, int64_t> &value) const {
+                return std::hash<const void *>()(value.first) ^
+                       (std::hash<int64_t>()(value.second) << 1);
+            }
+        };
+        std::unordered_set<std::pair<const void *, int64_t>, OwnerHash> owners;
+        owners.reserve(adoptions.size() * 2 + 1);
         std::vector<std::shared_ptr<PageRecord>> records;
         std::vector<std::string> keys;
         std::vector<uint8_t> newRecords;
+        std::vector<uint8_t> copied;
         records.reserve(adoptions.size());
         keys.reserve(adoptions.size());
         newRecords.reserve(adoptions.size());
+        copied.reserve(adoptions.size());
         size_t newCount = 0;
         std::unordered_set<std::string> adoptedKeys;
+        adoptedKeys.reserve(adoptions.size() * 2 + 1);
         for (const auto &adoption : adoptions) {
             if (!adoption.identity.HasCanonicalFields() || !adoption.manager || adoption.page < 0)
                 return false;
@@ -430,13 +446,43 @@ public:
                 record = std::make_shared<PageRecord>();
                 record->identity = adoption.identity;
             }
-            // Never change a backing record while preparing the transaction.
-            if (it != pages_.end()) record = std::make_shared<PageRecord>(*record);
             keys.push_back(key);
             newRecords.push_back(it == pages_.end() ? 1 : 0);
             if (it == pages_.end()) ++newCount;
             records.emplace_back(std::move(record));
         }
+        auto rollbackNewEntries = [this, &records, &keys, &newRecords]() {
+            for (size_t index = 0; index < records.size(); ++index) {
+                if (!newRecords[index]) continue;
+                auto inserted = pages_.find(keys[index]);
+                if (inserted != pages_.end() && inserted->second == records[index])
+                    pages_.erase(inserted);
+            }
+        };
+        // reserve/emplace may allocate. No old owner has changed yet, and the
+        // mutex prevents readers from observing temporary new entries.
+        try {
+            pages_.reserve(pages_.size() + newCount);
+            for (size_t index = 0; index < records.size(); ++index)
+                if (newRecords[index]) pages_.emplace(keys[index], records[index]);
+        } catch (...) {
+            rollbackNewEntries();
+            return false;
+        }
+        // 写时复制：只复制仍被他人共享的既有记录。仍没有任何既有记录被修改，
+        // 因此这里的分配失败只需回滚新条目。
+        try {
+            copied.assign(records.size(), 0);
+            for (size_t index = 0; index < records.size(); ++index) {
+                if (newRecords[index] || records[index].use_count() <= 1) continue;
+                records[index] = std::make_shared<PageRecord>(*records[index]);
+                copied[index] = 1;
+            }
+        } catch (...) {
+            rollbackNewEntries();
+            return false;
+        }
+        // 从这里开始不再分配：原地修改未共享的记录、复制品随后 swap 进 map。
         for (size_t index = 0; index < adoptions.size(); ++index) {
             const auto &adoption = adoptions[index];
             auto &record = *records[index];
@@ -451,25 +497,8 @@ public:
             record.l2HostAllocation = 0;
             ConsumeLeaseLocked(record);
         }
-        // reserve/emplace may allocate. No old owner has changed yet, and the
-        // mutex prevents readers from observing temporary new entries.
-        try {
-            pages_.reserve(pages_.size() + newCount);
-            for (size_t index = 0; index < records.size(); ++index)
-                if (newRecords[index]) pages_.emplace(keys[index], records[index]);
-        } catch (...) {
-            for (size_t index = 0; index < records.size(); ++index) {
-                if (!newRecords[index]) continue;
-                auto inserted = pages_.find(keys[index]);
-                if (inserted != pages_.end() && inserted->second == records[index])
-                    pages_.erase(inserted);
-            }
-            return false;
-        }
-        // All remaining publication operations are shared_ptr swaps/erases;
-        // no allocation occurs after the first existing owner is replaced.
         for (size_t index = 0; index < records.size(); ++index)
-            if (!newRecords[index]) pages_.find(keys[index])->second.swap(records[index]);
+            if (copied[index]) pages_.find(keys[index])->second.swap(records[index]);
         TrimInactiveLocked();
         return true;
     }
