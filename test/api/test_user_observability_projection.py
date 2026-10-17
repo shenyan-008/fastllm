@@ -45,6 +45,12 @@ class HumanUserTest(unittest.TestCase):
         self.assertNotIn("lookup_ms",result)
         missing=UserTerminalView().line(event("cache","cache_result","source_tier=L3 effective_reused_tokens=128"))
         self.assertNotIn("MiB/s",missing);self.assertNotIn("tokens/s",missing)
+    def test_duplicate_cache_result_hidden_only_in_user_terminal(self):
+        line=event("cache","cache_result","source_tier=L1 promoted_to=NONE source_tokens=128 effective_reused_tokens=128 lookup_ms=0.500")
+        log,raw,tty=render([READY,line,line],"user")
+        self.assertEqual(log,READY+line+line);self.assertEqual(raw,log)
+        self.assertEqual(strip_ansi(tty).count("L1 cache: hit 128 tokens"),1)
+
     def test_normal_candidates_hidden_busy_not_miss(self):
         v=UserTerminalView();self.assertIsNone(v.line(event("cache","cache_candidates","l2_query_status=ok l1_resident_tokens=0 l2_host_tokens=0")))
         line=v.line(event("cache","cache_candidates","l2_query_status=busy"));self.assertIn("busy",line);self.assertNotIn("MISS",line)

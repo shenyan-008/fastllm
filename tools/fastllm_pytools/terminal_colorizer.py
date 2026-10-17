@@ -213,7 +213,7 @@ class UserTerminalView:
         handle = fields.get("native_handle")
         key = public or self._handles.get(handle) or "native:" + fields.get("request", "unknown")
         if key not in self._requests:
-            self._requests[key] = {"number": self._next, "kind": "Image", "uncached": False}
+            self._requests[key] = {"number": self._next, "kind": "Image", "uncached": False, "cache_seen": set()}
             self._next += 1
         if public and handle and handle != "unknown":
             self._handles[handle] = public
@@ -245,6 +245,12 @@ class UserTerminalView:
         elif event == "cache_candidates":
             output.append(f"Prefix cache check: {fields['l2_query_status']}")
         elif event == "cache_result":
+            fingerprint = tuple(fields.get(k) for k in (
+                "source_tier", "promoted_to", "source_tokens", "effective_reused_tokens",
+                "read_mib_s", "restore_tokens_s", "restore_ms"))
+            if fingerprint in state["cache_seen"]:
+                return None
+            state["cache_seen"].add(fingerprint)
             tier = fields.get("source_tier", "unknown")
             label = {"L1": "L1 cache", "L2": "L2 cache", "L3": "SSD cache"}.get(tier)
             tokens = fields.get("effective_reused_tokens")
