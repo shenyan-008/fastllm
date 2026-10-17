@@ -1,19 +1,15 @@
 # FastLLM 请求观测接手入口（2026-10-17）
 
-唯一权威方案：[`docs/request-observability-contract-20261016.md`](docs/request-observability-contract-20261016.md)。
+唯一权威方案与最新证据：[`docs/request-observability-contract-20261016.md`](docs/request-observability-contract-20261016.md)，当前批次见第 16 节，历史失败见第 15 节，完整原部署命令见第 13 节。
 
-先读父级与本目录 `AGENTS.md`，再读唯一方案及 [`TASK_STATUS.md`](TASK_STATUS.md)、[交接状态](docs/request-observability-handoff-20261016.md)、[新窗口提示词](docs/request-observability-next-window-prompt-20261016.md) 和 `/mnt/nvme/LLM/0925/logs/actions.jsonl`；每次行动先实时留痕。
+源码 `/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015`，分支 `fix/pstate-accesslog-silent-20261015`。
 
-源码：`/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015`；分支：`fix/pstate-accesslog-silent-20261015`。
+- user 精简投影实现/关联测试：`2357cfbd`；旧断言修正：`b782b26e`；最新文档提交以 Git HEAD 为准。
+- 用户要求 user 是 debug/raw 的精简显示子集，现有颜色不动。本批已构建，27 项 host/T0 全通过；新库真实 debug 请求两次 HTTP 200，各输出 32 token，同源 raw 的 user 投影检查通过。
+- 新库 SHA256：`3194cae73d2cf9a9d9578111f71870b344a86ca36e7ed2eb9a89254505f33f44`；真实加载 maps/inode 证据见第 16 节。
+- 原命令 debug 服务 PID `310801`、colorizer `310802` 在本批结束时保留运行，8080、GPU 0–4、原 SSD/r8 日志和 818688-token 容量保持。接手再查现场，不能据历史快照自动启停。
+- 没有另起 user 环境 GPU 服务；native 速度未修复，完整缓存矩阵/性能合同未验收，不能将本批投影通过说成全部完成。
+- 多模态 P0 `22611e85` 与此前验收继续有效，没有重复无变化的图片验收。
+- SSE 测速、reasoning/answer 分账仍取消；旧严格性能门禁仍失败，未重试或放宽。
 
-- 产品实现：`22611e85`；测试：`561950d1`；此前回退点：`11aa3628`。最新交接提交以 `git log -1` 为准，不能把文档提交说成新增产品修复。
-- 已完成：多模态追加图片 P0，含受控短跑与用户真实单图片请求的前置 L1 复用。
-- 下一待办：原生推理速度的可靠计数、计时、callback/native 来源区分，尚未修复；其他实现及验收缺口见唯一方案第 11、14 节。
-- 已取消：SSE 测速、reasoning/answer 分账；不再询问 A/B。
-- 本轮只更新文档，没有新增产品修改、构建、推理请求或服务启停。
-
-最新窗口优先项已改为 user 精简显示，颜色不动。源码与测试 WIP `2357cfbd`；新增 host/T0 18 项通过，旧 colorizer 测试 1 项失败后停止；未重建产品库、未做实机或启停用户服务。继续前先读唯一方案第 15 节，不能把本批当作已完成。
-
-必须区分历史实测服务与当前服务现场：读唯一方案第 11 节最新带时间的现场快照，接手时再检查；不要自动运行旧 supervisor、重试旧性能门禁或更换用户 SSD。
-
-完整原部署命令在唯一方案第 13 节；后续实施顺序在第 12 节，源码锚点与证据复用限制在第 14 节。其他入口只记录指针和状态，不另行定义方案。
+先读父级/源码 AGENTS.md、唯一方案、TASK_STATUS、handoff、next-window prompt 和流式定位的 actions。所有行动先实时落盘；先核对 Git，不覆盖用户改动。没有新源码不重复构建或实测，后续范围以新用户指令为准。

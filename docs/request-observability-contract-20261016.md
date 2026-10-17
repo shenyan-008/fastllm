@@ -422,3 +422,70 @@ XDG_CACHE_HOME=/mnt/nvme/LLM/0925/build/request-observability-20261016/xdg-cache
 本窗口只读宿主机快照（2026-10-17 01:46:49 UTC / 09:46:49 Asia/Taipei）发现用户服务 PID `221327`、colorizer PID `221328` 正在运行，8080 有监听，GPU 0–4 在使用；与此前 09:19 快照属于不同时间事实。证据 `logs/user-mode-20261017T013751Z/20261017T014649Z-scene-host-read-only-660962.log`。没有启停、重启或向该服务发请求，也没有取得该进程的实际库映射，不能拿磁盘库哈希充当映射证据。
 
 用户原 SSD、r8 日志与部署现场未改动；第 13 节完整直接命令保持原样。当前运行服务没有加载本批修改。缓存重复事件、L1/L2 混合账本、request ID 早期注册、raw native finish/tool 顺序、native 速度和完整合同矩阵仍未完成；旧严格性能门禁仍失败。SSE 写出测速和 reasoning/answer 分账继续取消。
+
+
+## 16. 用户新授权后的构建与短实测（2026-10-17，通过本批有限范围）
+
+用户在第 15 节失败停止之后明确重新授权“立刻马上构建并且实测”，并给出第 13 节完整原 debug 命令。本批先修正已定位的旧断言，再构建和实测，不是无变化重试原失败。历史失败证据保留。
+
+- 实现/关联测试：`2357cfbd`；旧断言修正测试提交：`b782b26e`。用户要求的颜色没有改，产品源码没有在构建后继续修改。
+- 源码/分支：仍为本方案指定目录与 `fix/pstate-accesslog-silent-20261015`；恢复时工作区干净，无新增用户改动被覆盖。
+- 先完成 27 项 host/T0（8 colorizer + 18 user/native emitter + 1 request progress），全部通过。最后一项的旧 callback 别名测试不代表 native 速度正确。host/T0 不能替代后面的新库实机证明。
+- 预复现判定：显示筛选、原值/顺序不变、完整日志、ready 门和原颜色都先用 host/T0 复现。真实请求只验证打包新库的生产发射链和同源 user 投影，输入短、每次输出上限 32；不做长跑或多模态 P0 重验。
+
+构建：
+
+```bash
+cd /mnt/nvme/LLM/0925/build/request-observability-20261016
+cmake -DCMAKE_CUDA_ARCHITECTURES=75 /mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015
+make -j36 fastllm_tools
+```
+
+- 起构建前确认没有其他构建。沿用原 Cache，`CMAKE_CUDA_ARCHITECTURES:UNINITIALIZED=75`；实际 CUDA 命令只含 compute_75/sm_75。
+- 增量重编 6 个 fastllm 翻译单元及 pytools，`-j36`；本次可运行编译单元数量有限，后段只剩单个依赖编译，未声称存在 36 个并行编译器。没有为了增加进程数强制清理重编。
+- 产品构建退出 0，`[100%] Built target fastllm_tools`，`error_count=0`。
+- 日志：`/mnt/nvme/LLM/0925/logs/user-mode-20261017T013751Z/20261017T020335Z-product-build-j36-149f97.log`；收据：同目录 `product-build-receipt.json`。
+- 新动态库：`/mnt/nvme/LLM/0925/build/request-observability-20261016/tools/ftllm/libfastllm_tools.so`。
+- 新库 SHA256：`3194cae73d2cf9a9d9578111f71870b344a86ca36e7ed2eb9a89254505f33f44`。它替代本方案先前的 P0 磁盘库哈希；历史 P0 证据仍使用原哈希。
+- 已核对打包 `terminal_colorizer.py`、`request_progress.py` 与源码逐字节一致。
+
+实机与服务操作：
+
+- 构建前及启动前均重新只读确认没有 FastLLM/colorizer、8080 空闲、GPU 0–4 空闲。没有停止任何此前用户服务。
+- 随后直接执行第 13 节原命令，未改 SSD、r8 日志、GPU、端口或容量；直接命令完整副本在 `logs/user-mode-20261017T013751Z/authorized-direct-deployment-command.txt`，不是包装启动脚本。原始 r8 日志只追加，历史内容保留。
+- 新 server PID `310801`、debug colorizer PID `310802`；2026-10-17 02:07:40 UTC / 10:07:40 Asia/Taipei ready。实际 KV 池仍为 `818688` token；没有添加 8192 限制。
+- `/proc/310801/maps` 已取得，映射到本次 build 指定库，并校验映射 inode 与新库一致；结合新库 SHA256，属于真实进程加载证明，未用磁盘哈希替代映射证据。
+- 用户要求的原命令是 debug，保持 debug。user 的实测为同一份新库真实 raw 的精简投影检查，没有另起 `FASTLLM_OBSERVABILITY_MODE=user` GPU 服务，不能写成三模式独立 GPU 全矩阵通过。
+- 本批结束保留该授权部署运行，没有测试后停止它。服务状态仍以最新现场收据为时间快照。
+
+实机输入在请求前已记录大小、mtime、SHA256、UTF-8 JSON 解析方式和使用范围：
+
+`/mnt/nvme/LLM/0925/测试/p0-inputs-20261017/text-MISS.json`，4789 字节，mtime_ns `1792191690779109698`，SHA256 `7b3ac8a2635a0213ef9072cb4c087045c195cbc1708dda1ee697073e185ad186`。请求 1 使用原 JSON；请求 2 只把 `stream` 设为 true，全部消息内容不变。生成请求清单及哈希见 `authorized-live-plan.json`。没有临时生成其他提示词，没有使用旧 supervisor、重新 seed 或更换用户 SSD。
+
+| 请求 | 真实结果 | API input / cached / missed | API output |
+| --- | --- | --- | --- |
+| `fastllm-Qwen3.8-27B-FP8-311ca04e9873443482c2b335ed9bebc3` | HTTP 200，普通响应，length 完成 | 1036 / 0 / 1036 | 32 |
+| `fastllm-Qwen3.8-27B-FP8-794a7d376e2e4200b78b66e1424af9fc` | HTTP 200，SSE 正常 DONE，length 完成 | 1036 / 0 / 1036 | 32 |
+
+两次均实际 MISS，native prefill 均为 1036。没有把重复输入猜成 L1 命中，没有追加请求去强行补齐 L1 验收。完整响应及逐请求退出状态见 `live-short-results.json` 与 `live-request-*-result.json`。
+
+user 投影的真实字段与来源：
+
+- native：`cache_candidates` 的 L1/L2/combined 数及 l2_query_status；`cache_result` 的 source_tier/promoted_to/source_tokens/effective_reused_tokens/lookup_ms/reason；`prefill` 的 tokens。
+- Python API：request_received/path、first_token/ttft_ms、request_finished 的 status/output_tokens/cached_input_tokens/effective_reused_tokens/missed_input_tokens/elapsed_ms。
+- 本次未产生 Vision、SSD 恢复或 tool_call，相关选择器只有 host/T0 证据，不扩展宣称本次 GPU 已验证。
+- `decode_tokens_s`、callback/output_tokens_s 和请求全程平均没有投影为 native；本批仍没有修复 native 速度计数/计时，也没有新的可靠 native decode 速度显示。
+- 到达顺序保持原样；本次 raw 的部分 cache 事件先于 Python request_received，属于已知注册/生命周期时序缺口，没有在 user 中重排伪装解决。
+
+本批投影判据全部通过：新追加 server/raw 逐字节一致、无 ANSI；off/user/debug 对同一份输入均保留完整原始纯文本日志；ready 前含 ready 行完全透传；user 保留的每个标量均来自同一个原事件，既不合计也不补数字；每个 API 完成只在 user 显示一次；DFlash/scheduler/混合速度留在完整 raw/debug。调色板与着色函数没改，真实 user/debug 回放共用打包后的同一函数。
+
+完整证据目录：`/mnt/nvme/LLM/0925/logs/user-mode-20261017T013751Z`。
+
+- 27 项 host/T0：`20261017T020259Z-host-colorizer-corrected-137d56.log`、`20261017T020259Z-host-user-t0-authorized-e6b6e1.log`、`20261017T020259Z-host-python-progress-authorized-859c66.log`。
+- 计划/数据：`authorized-live-plan.json`；实际请求：`live-short-results.json`。
+- 本次原始切片：`new-deployment-server-slice.log`、`new-deployment-raw-slice.log`；完整历史仍保存在原 r8 两个路径。
+- 终端证据：`user-terminal.capture.txt`、`user-terminal.plain.txt`、`debug-terminal.capture.txt`；capture 是终端副本，原 server/raw 无 ANSI。
+- 实机/投影 verdict：`live-user-projection-verdict.json`，`passed=true`，明确有限范围与未验证项；实际加载映射也在该收据。
+- 所有命令、输入来源、退出码和服务行动实时记录在 `logs/actions.jsonl`；未覆盖历史失败或停机记录。
+
+本批满足“现在构建并做真实短请求及 user 同源显示验证”，不等于请求观测全部完成。native 速度、缓存重复/混合账本、早期请求 ID 与 raw native finish/tool 顺序、L1/L2/L3 全压力矩阵仍待办。旧严格性能门禁约 +0.734% 仍失败，不能宣称零性能回退；未重跑或放宽该门禁。SSE 写出测速、reasoning/answer 分账仍取消。

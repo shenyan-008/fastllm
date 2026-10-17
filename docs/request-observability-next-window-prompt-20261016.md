@@ -1,34 +1,25 @@
-# 可直接复制的新窗口提示词
+# 新窗口入口（2026-10-17）
 
-最新 user 精简显示 WIP 与失败停止状态以[唯一方案第 15 节](request-observability-contract-20261016.md#15-user-精简显示批次2026-10-17未验收失败即停)为准；本批未构建、未验收，恢复时先处理记录的旧测试断言。
+唯一方案：[`request-observability-contract-20261016.md`](request-observability-contract-20261016.md)。最新批次状态在第 16 节；其余文件只保留指针和当前状态。
 
 ```text
-接手 /mnt/nvme/LLM/0925 的 FastLLM 请求观测任务，继续当前分支和未完成进度。
-
+接手 /mnt/nvme/LLM/0925 的 FastLLM 请求观测任务。
 源码：/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015
 分支：fix/pstate-accesslog-silent-20261015
-产品实现：22611e85；相关测试：561950d1；此前回退点：11aa3628。
-本次最终交接文档以当前分支 HEAD 为准，先核对 git，不回退、清理或覆盖任何现有改动。
 
-必须先读唯一权威方案：
-/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015/docs/request-observability-contract-20261016.md
-再读父级和本目录 AGENTS.md、AGENT_HANDOFF.md、TASK_STATUS.md、docs/request-observability-handoff-20261016.md、本提示词文件及 /mnt/nvme/LLM/0925/logs/actions.jsonl。
+先读父级/源码 AGENTS.md、唯一方案全文、AGENT_HANDOFF.md、TASK_STATUS.md、handoff、本入口及流式定位的 logs/actions.jsonl。每次行动先实时留痕；核对 git status --short --branch、git diff --check、git log -5 --oneline，不覆盖现有改动。
 
-actions 文件很大，流式定位本任务相关历史和最新记录，不整份输出。每次行动先写 actions.jsonl。读取后执行 git status --short --branch、git diff --check、git log -5 --oneline；再只读核对服务、端口、GPU和库路径，不能依赖历史服务状态。
+最新用户要求：user 是 debug/raw 精简显示的子集，现有颜色不能动。实现/关联测试2357cfbd，旧断言修正b782b26e；最新文档以当前HEAD为准。
+本批已经构建并真实短测：27项host/T0全通过，原命令debug服务两个真实请求均HTTP200、各输出32token；同源user投影通过。详细输入哈希、build日志、实际加载maps/inode、raw切片与终端证据见唯一方案第16节。
 
-已经修复并验证：追加图片导致前置文本从L1错误退到SSD的P0。用户真实单图片请求输入42566，L1复用39936，未命中2630，Vision MISS，无SSD恢复，正常完成。已有受控追加图/重复图/换图验收，不重复无变化的已通过测试。
+build仍为 /mnt/nvme/LLM/0925/build/request-observability-20261016
+新库SHA256：3194cae73d2cf9a9d9578111f71870b344a86ca36e7ed2eb9a89254505f33f44
+阶段结束保留原命令debug服务PID310801、colorizer310802；8080、GPU0–4、原SSD/r8日志、818688-token容量不变。接手必须重新检查，不自动启停，不将快照当成永久状态。
 
-尚未完成：原生推理速度的真实提交token计数、生成阶段计时、Python callback/native字段分离；这三项尚未实施修复和验收，是下一待办。其他缓存显示、raw/user/debug和完整验收缺口及源码锚点见唯一方案第11、14节。先自审，收敛为可合并且不冲突的一批最小改动，再一次性实现和验收。旧测试通过不能证明速度正确。
+本批没有另起native user环境GPU服务，没有修native速度，也没有完成所有缓存/性能合同。不要把投影通过写成全任务完成。后续范围按新用户指令收敛；没有新源码不重复构建或验收。
+多模态追加图片P0既有实现22611e85与验收有效，不重复无变化的图片矩阵。SSE写出测速、reasoning/answer分账取消，不问A/B、不猜数。
 
-SSE写出测速、reasoning/answer分账已取消，不做，不再问A/B，不自定义边界、不猜数。
-
-build固定：/mnt/nvme/LLM/0925/build/request-observability-20261016
-当前磁盘库SHA256：cb5e0bf05ee483f4477e46e227295f0d74ea08333586cd4d3fe621c030a2e440
-需要构建时先完成源码自审、查同目录无其他构建，显式SM75，make -j36 fastllm_tools；无源码变化不重复构建。实机前先判定能否T0/压缩T1提前复现，输入只用 /mnt/nvme/LLM/0925/测试，日志只进logs，SSD只进SSD。
-
-用户部署必须使用唯一方案第13节完整直接命令，保留 SSD/qwen38-observability-off-compat-20261016 和 debug-user-deploy-20261016-r8.server.log/.raw.log、GPU0–4、8080及原容量配置。不要改成脚本、换SSD或带入8192短跑限制；隔离测试现场与用户部署现场分开记录。
-
-旧严格HTTP耗时门禁+0.734%仍未通过，不能宣称零性能回退，不能原样重试该失败路径或擅自放宽阈值。不要直接执行旧p0_supervisor.py的main，它会重跑perf/seed。
-
-禁止修改 fastllm/master、覆盖 build/fastllm-master-pstate-20261014、push/reset/clean、覆盖旧日志/SSD、147456/256000长跑定位及牺牲其他性能换命中。可合并的不冲突改动和测试一次完成；阶段汇报、中文本地Git checkpoint。失败、重复失败、无有效进度或预见性失败立即汇报并停止；真正需要用户拍板时停下来。
+完整部署直接命令只用唯一方案第13节，不换用户SSD/r8日志/GPU/端口/容量、不改包装脚本。旧严格性能门禁+0.734%仍失败，不原样重试、不放宽。不要运行旧p0_supervisor.py的main。
+禁止改fastllm/master或受保护旧build、push/reset/clean、覆盖历史日志/SSD、长跑定位或增加模型计算/同步/SSD读取来换命中。
+源码自审后才构建，沿用固定build与Cache，显式SM75、make -j36；实机前先host/T0提前复现，输入只读测试目录并实时记录来源。阶段结束中文本地checkpoint，失败即报即停，不重试同一失败路径。
 ```
