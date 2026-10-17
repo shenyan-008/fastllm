@@ -3416,9 +3416,9 @@ class FastLLmCompletion:
         result += res
         completion_tokens += 1
         reporter.observe_cache(response_statistics)
-        # Count every backend token delta, including an empty text delta.
-        # API usage and native output accounting use the same contract.
-        reporter.output(1)
+        # Observe actual native counts; text deltas may contain multiple tokens
+        # or be a five-second prefill heartbeat with no generated token.
+        reporter.callback(response_statistics)
         if await raw_request.is_disconnected():
            print("is_disconnected!!!")
            self.model.abort_handle(handle)
@@ -3661,8 +3661,8 @@ class FastLLmCompletion:
             res = self._normalize_model_delta(res)
             completion_tokens += 1
             reporter.observe_cache(response_statistics)
-            # Count every backend token delta, including an empty text delta.
-            reporter.output(1)
+            # Use native counts; empty prefill heartbeats are not output tokens.
+            reporter.callback(response_statistics)
             if remember:
                 history_raw_parts.append(res)
             delta_text = res

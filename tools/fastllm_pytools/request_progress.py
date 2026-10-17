@@ -59,6 +59,9 @@ class RequestProgressReporter:
     _last_output_tokens: int = field(default=0, init=False)
     _output_tokens: int = field(default=0, init=False)
     _prefill_tokens: int = field(default=0, init=False)
+    _callback_events: int = field(default=0, init=False)
+    _last_callback_events: int = field(default=0, init=False)
+    _output_count_known: bool = field(default=False, init=False)
     _cached_input_tokens: int = field(default=0, init=False)
     _missed_tokens: int = field(default=0, init=False)
     _effective_reused_tokens: int = field(default=0, init=False)
@@ -178,22 +181,31 @@ class RequestProgressReporter:
             )
         self._emit_cache_segments()
 
+    def callback(self, statistics: Mapping[str, object] | None = None) -> None:
+        """Observe callback delivery; an empty heartbeat is not a generated token."""
+        self._callback_events += 1
+        now = self.clock()
+        count = statistics.get("output_tokens") if statistics else None
+        if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+            self._output_count_known = True
+            delta = count - self._output_tokens
+            if delta > 0:
+                self.output(delta, now=now)
+                return
+        self.maybe(now=now)
+
     def output(self, count: int = 1, *, now: float | None = None) -> None:
+        """Observe an explicitly counted backend-token delta, never a text chunk."""
         if count <= 0:
             return
+        self._output_count_known = True
         self._output_tokens += count
         current = self.clock() if now is None else now
         if self._first_token_at is None:
             self._first_token_at = current
-            if self._prefill_tokens > 0:
-                elapsed = max(current - self._started_at, 1e-9)
-                self._event(
-                    "prefill", "prefill", tokens=self._prefill_tokens,
-                    elapsed_ms=f"{elapsed * 1000:.1f}",
-                    speed_tokens_s=f"{self._prefill_tokens / elapsed:.2f}")
             self._event(
-                "output", "first_token",
-                ttft_ms=f"{(self._first_token_at - self._started_at) * 1000:.1f}",
+                "output", "first_token", measurement="api_observed_native_tokens",
+                ttft_ms=f"{(current - self._started_at) * 1000:.1f}",
             )
         self.maybe(now=current)
 
@@ -232,29 +244,34 @@ class RequestProgressReporter:
             return False
         elapsed = max(elapsed, 1e-9)
         delta_output = self._output_tokens - self._last_output_tokens
+        delta_callbacks = self._callback_events - self._last_callback_events
         fields: dict[str, object] = {
+            "measurement": "python_callback_interval",
             "elapsed_s": f"{elapsed:.3f}",
-            "prefill_tokens_s": f"{self._prefill_tokens / elapsed:.2f}",
-            "output_tokens_s": f"{delta_output / elapsed:.2f}",
+            "callback_events": delta_callbacks,
+            "python_callback_events_s": f"{delta_callbacks / elapsed:.2f}",
+            "reported_prefill_tokens": self._prefill_tokens,
+            "cached_input_tokens": self._cached_input_tokens,
+            "missed_input_tokens": self._missed_tokens,
             "effective_reused_tokens": self._effective_reused_tokens,
         }
-        if self.enabled:
-            fields["cached_input_tokens"] = self._cached_input_tokens
-            fields["missed_input_tokens"] = self._missed_tokens
-            fields["decode_tokens_s"] = fields["output_tokens_s"]
-            for key, value in (
-                ("prefix_lookup_ms", self._cache_lookup_ms),
-                ("prefix_restore_ms", self._restore_elapsed_ms),
-                ("ssd_read_mib_s", self._ssd_read_mib_s),
-                ("ssd_restore_tokens_s", self._ssd_restore_tokens_s),
-                ("vision_ssd_load_mib_s", self._vision_ssd_mib_s),
-            ):
-                if value is not None:
-                    fields[key] = f"{value:.3f}"
+        if self._output_count_known:
+            fields["observed_output_tokens"] = self._output_tokens
+            fields["python_callback_tokens_s"] = f"{delta_output / elapsed:.2f}"
+        for key, value in (
+            ("prefix_lookup_ms", self._cache_lookup_ms),
+            ("prefix_restore_ms", self._restore_elapsed_ms),
+            ("ssd_read_mib_s", self._ssd_read_mib_s),
+            ("ssd_restore_tokens_s", self._ssd_restore_tokens_s),
+            ("vision_ssd_load_mib_s", self._vision_ssd_mib_s),
+        ):
+            if value is not None:
+                fields[key] = f"{value:.3f}"
         self._event("progress", "progress", **fields)
         self._prefill_tokens = 0
         self._last_output_tokens = self._output_tokens
         self._last_report = now
+        self._last_callback_events = self._callback_events
         return True
 
     def finish(
@@ -268,8 +285,8 @@ class RequestProgressReporter:
         if output_tokens is not None and output_tokens >= 0:
             # Native response statistics are authoritative at terminal state;
             # Python chunk iteration can coalesce or omit empty token deltas.
-            self._output_tokens = max(self._output_tokens, int(output_tokens))
-            self._last_output_tokens = self._output_tokens
+            self._output_tokens = int(output_tokens)
+            self._output_count_known = True
         self._emit_cache_segments()
         self.maybe(force=True)
         elapsed_ms = (self.clock() - self._started_at) * 1000
@@ -281,7 +298,7 @@ class RequestProgressReporter:
             "missed_input_tokens": self._missed_tokens,
             "elapsed_ms": f"{elapsed_ms:.1f}",
         }
-        if self._output_tokens > 0 and elapsed_ms > 0:
-            fields["output_tokens_s"] = f"{self._output_tokens / (elapsed_ms / 1000):.2f}"
+        if self._output_count_known and self._output_tokens > 0 and elapsed_ms > 0:
+            fields["request_total_average_tokens_s"] = f"{self._output_tokens / (elapsed_ms / 1000):.2f}"
         self._event("output", "request_finished", **fields)
         self._finished = True

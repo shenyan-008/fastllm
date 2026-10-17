@@ -25112,6 +25112,8 @@ namespace fastllm {
                 std::vector<int> keptInputLens;
                 bool usedMtpForward = false;
                 std::set<int> gpuTokenHandoffSpeculatedHandles;
+                const uint64_t nativeStepBeginNs = GetFastllmObservabilityMode() == FastllmObservabilityMode::Off ? 0 : FastllmObservationTimestampNs();
+                const uint64_t nativeVisionBeforeNs = singleContext ? singleContext->nativeGeneration.visionElapsedNs : 0;
                 bool consumeGpuTokenHandoff = gpuTokenHandoffPending &&
                     !handles.empty() && seqLens.size() == handles.size() &&
                     tokenContexts.size() == handles.size();
@@ -25865,6 +25867,7 @@ namespace fastllm {
                     }
                 }
 
+                const uint64_t nativeStepEndNs = nativeStepBeginNs ? FastllmObservationTimestampNs() : 0;
                 forwardLocker.unlock();
                 dictLocker.lock();
 
@@ -25898,36 +25901,19 @@ namespace fastllm {
                     }
                 }
 
-                // Correlated per-request progress is emitted independently of
-                // Uvicorn's response headers.  The counters are diagnostic
-                // only; scheduler decisions remain unchanged.
-                for (int i = 0; i < (int)handles.size(); i++) {
-                    auto contextIt = model->responseContextDict.dicts.find(handles[i]);
-                    if (contextIt == model->responseContextDict.dicts.end()) continue;
-                    ResponseContext *ctx = contextIt->second;
-                    const int prefillTokens = i < (int)seqLens.size() && seqLens[i] > 1 ?
-                        seqLens[i] : 0;
-                    int decodeTokens = 0;
-                    if (i < (int)acceptedTokenLists.size()) {
-                        decodeTokens = (int)acceptedTokenLists[i].size();
-                    }
-                    if (prefillTokens > 0) {
-                        RecordRequestPrefillProgress(ctx, prefillTokens);
-                        if (ctx->intParams["event_prefill"] == 0) {
-                            FastllmEvent("prefill", ctx->requestId, "prefill",
-                                         "tokens=%d", prefillTokens);
+                // Prompt input accounting is separate from committed generation.
+                if (selectedIsPrompt) {
+                    for (int i = 0; i < (int)handles.size(); ++i) {
+                        auto it = model->responseContextDict.dicts.find(handles[i]);
+                        if (it == model->responseContextDict.dicts.end()) continue;
+                        ResponseContext *ctx = it->second;
+                        const int count = i < (int)seqLens.size() ? seqLens[i] : 0;
+                        RecordRequestPrefillProgress(ctx, count);
+                        if (count > 0 && ctx->intParams["event_prefill"] == 0) {
+                            FastllmEvent("prefill", ctx->requestId, "prefill", "tokens=%d", count);
                             ctx->intParams["event_prefill"] = 1;
                         }
                     }
-                    if (decodeTokens > 0) {
-                        RecordRequestDecodeProgress(ctx, decodeTokens);
-                        if (ctx->intParams["event_decode"] == 0) {
-                            FastllmEvent("decode", ctx->requestId, "decode",
-                                         "phase=output");
-                            ctx->intParams["event_decode"] = 1;
-                        }
-                    }
-                    ReportRequestProgress(ctx, prefillTokens > 0 ? "prefill" : "decode");
                 }
 
                 if (model->verbose) {
@@ -25963,6 +25949,7 @@ namespace fastllm {
                         ctx->preTokens -= seqLens[i] - keptInputLens[i];
                     }
 
+                    const bool nativePromptStep = selectedIsPrompt || ctx->curTokens == 0;
                     static const std::vector<int> emptyAcceptedTokens;
                     const std::vector<int> &curAcceptedTokens =
                         i < (int)acceptedTokenLists.size() ?
@@ -25981,7 +25968,7 @@ namespace fastllm {
                                 ctx->TryRecordPagedCache(model);
                             }
                             eraseMtpCache(ctx);
-                            FastllmEvent("output", ctx->requestId, "request_finished",
+                            FastllmEvent("output", ctx->requestId, "native_generation_finished",
                                          "reason=eos output_tokens=%d", ctx->curTokens);
                             break;
                         }
@@ -25992,7 +25979,7 @@ namespace fastllm {
                                 ctx->TryRecordPagedCache(model);
                             }
                             eraseMtpCache(ctx);
-                            FastllmEvent("output", ctx->requestId, "request_finished",
+                            FastllmEvent("output", ctx->requestId, "native_generation_finished",
                                          "reason=stop output_tokens=%d", ctx->curTokens);
                             break;
                         }
@@ -26006,13 +25993,14 @@ namespace fastllm {
                             ctx->tokens.Push(curRet);
                         }
                         ctx->curTokens++;
+                        RecordRequestNativeCommit(ctx, nativePromptStep);
                         if (ctx->curTokens == ctx->generationConfig.output_token_limit) {
                             ctx->isEnding = true;
                             if (!skipPagedCacheRecord) {
                                 ctx->TryRecordPagedCache(model);
                             }
                             eraseMtpCache(ctx);
-                            FastllmEvent("output", ctx->requestId, "request_finished",
+                            FastllmEvent("output", ctx->requestId, "native_generation_finished",
                                          "reason=output_limit output_tokens=%d", ctx->curTokens);
                         } else if (ctx->allTokens.size() >= model->max_positions ||
                                    (model->kvMemConfig.enabled && ctx->allTokens.size() >= (size_t)maxTotalLens)) {
@@ -26021,7 +26009,7 @@ namespace fastllm {
                                 ctx->TryRecordPagedCache(model);
                             }
                             eraseMtpCache(ctx);
-                            FastllmEvent("output", ctx->requestId, "request_finished",
+                            FastllmEvent("output", ctx->requestId, "native_generation_finished",
                                          "reason=context_limit output_tokens=%d", ctx->curTokens);
                         }
                         if (ctx->isEnding) {
@@ -26037,6 +26025,11 @@ namespace fastllm {
                         }
                     }
                     }
+                    RecordRequestNativeStep(ctx, nativePromptStep, partialPrefill,
+                                            nativePromptStep && i < (int)seqLens.size() ? seqLens[i] : 0,
+                                            nativeStepBeginNs, nativeStepEndNs,
+                                            singleContext == ctx ? ctx->nativeGeneration.visionElapsedNs - nativeVisionBeforeNs : 0);
+                    ReportRequestProgress(ctx, selectedIsPrompt ? "prefill" : "decode", ctx->isEnding);
                 }
                 model->dictCV.notify_all();
                 releasePendingResultLogits(logits);
@@ -29477,6 +29470,10 @@ namespace fastllm {
         }
 #endif
         if (context != nullptr) {
+            if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off) {
+                context->nativeGeneration.visionElapsedNs += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - visionStageBegin).count();
+            }
             FastllmEvent(
                 "vision", context->requestId, "vision_encode_end",
                 "elapsed_ms=%.3f features=%d cache_hits=%d cache_misses=%d",

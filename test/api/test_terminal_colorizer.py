@@ -40,7 +40,8 @@ class TerminalColorizerTest(unittest.TestCase):
         self.assertNotIn("\033[", log.getvalue())
         self.assertIn("\033[31m", terminal.getvalue())
         self.assertEqual(log.getvalue(), "".join(source))
-        self.assertEqual(strip_ansi(terminal.getvalue()), "".join(source[:2]))
+        self.assertTrue(terminal.getvalue().startswith(READY))
+        self.assertIn("Error: failed", strip_ansi(terminal.getvalue()))
         self.assertNotIn("plain\n", terminal.getvalue())
 
     def test_off_mode_is_plain_passthrough(self):
@@ -94,14 +95,14 @@ class TerminalColorizerTest(unittest.TestCase):
         source = [
             READY,
             "[Qwen3.5 DFlash2] pos_accept_rate=[80%]\n",
-            "[fastllm-event] category=output request=1 event=first_token ttft_ms=10\n",
+            "[fastllm-event] source=native category=output request=1 event=native_first_token ttft_ms=10\n",
         ]
         log = io.StringIO()
         terminal = io.StringIO()
         process_lines(source, log, terminal, "user")
         self.assertIn("pos_accept_rate", log.getvalue())
         self.assertNotIn("pos_accept_rate", terminal.getvalue())
-        self.assertIn("event=first_token", log.getvalue())
+        self.assertIn("event=native_first_token", log.getvalue())
         self.assertIn("\033[", terminal.getvalue())
 
 

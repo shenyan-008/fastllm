@@ -73,6 +73,14 @@ _USER_EVENT_FIELDS = {
         "elapsed_ms", "features", "cache_hits", "cache_misses",
     },
 }
+_USER_EVENT_FIELDS.update({
+    ("prefill", "prefill_summary"): {"missed_input_tokens", "prefill_tokens"},
+    ("prefill", "prefill_speed"): {"prefill_tokens", "elapsed_ms", "prefill_tokens_s"},
+    ("decode", "native_decode"): {"native_decode_tokens", "native_tokens_s", "elapsed_ms"},
+    ("output", "native_first_token"): {"ttft_ms"},
+    ("output", "native_generation_summary"): {"native_rate_available"},
+    ("vision", "vision_encode_begin"): {"images", "video"},
+})
 _USER_ID_FIELDS = {"source", "category", "request", "request_id", "public_request",
                    "public_request_id", "event"}
 _FIELD_RE = re.compile(
@@ -140,7 +148,7 @@ def project_user_line(line: str) -> str | None:
                 or any(word in upper for word in ("FATAL", "TRACEBACK", "EXCEPTION"))):
             return plain
         return None
-    body = plain[plain.index("[fastllm-event]") + len("[fastllm-event]"):].rstrip("\r\n")
+    body = plain[plain.index("[fastllm-event]") + len("[fastllm-event]"):].rstrip()
     fields = list(_FIELD_RE.finditer(body))
     values = {item[1]: item[2] for item in fields}
     category, event = values.get("category"), values.get("event")
@@ -189,6 +197,141 @@ def colorize_line(line: str) -> str:
     return f"{color}{body}{ANSI_RESET}{suffix}"
 
 
+class UserTerminalView:
+    """Readable labels over raw values; numbering is presentation identity only."""
+
+    def __init__(self):
+        self._next = 1
+        self._requests = {}
+        self._handles = {}
+
+    def _request(self, fields):
+        public = next((fields.get(key) for key in
+                       ("public_request_id", "public_request", "request_id") if fields.get(key)), None)
+        if not public and fields.get("request", "").isdigit() is False:
+            public = fields.get("request")
+        handle = fields.get("native_handle")
+        key = public or self._handles.get(handle) or "native:" + fields.get("request", "unknown")
+        if key not in self._requests:
+            self._requests[key] = {"number": self._next, "kind": "Image", "uncached": False}
+            self._next += 1
+        if public and handle and handle != "unknown":
+            self._handles[handle] = public
+        return key, self._requests[key], public
+
+    def line(self, original):
+        selected = project_user_line(original)
+        if selected is None:
+            return None
+        if "[fastllm-event]" not in selected:
+            return selected
+        body = selected.split("[fastllm-event]", 1)[1].rstrip()
+        fields = {match[1]: match[2] for match in _FIELD_RE.finditer(body)}
+        category, event = fields.get("category"), fields.get("event")
+        if event == "cache_candidates" and fields.get("l2_query_status") not in {"busy", "incomplete"}:
+            return None
+        # Callback first-token and first-chunk prefill are diagnostics. The
+        # native events below carry actual committed output and complete counts.
+        if event in {"first_token", "prefill"}:
+            return None
+        key, state, public = self._request(fields)
+        prefix = f"[{state['number']}] "
+        output = []
+        if category in {"warning", "error"}:
+            message = fields.get("message") or fields.get("reason") or (event or category).replace("_", " ")
+            output.append(f"{category.title()}: {message}")
+        elif event == "request_received":
+            output.append("Request started" + (f" | ID: {public}" if public else ""))
+        elif event == "cache_candidates":
+            output.append(f"Prefix cache check: {fields['l2_query_status']}")
+        elif event == "cache_result":
+            tier = fields.get("source_tier", "unknown")
+            label = {"L1": "L1 cache", "L2": "L2 cache", "L3": "SSD cache"}.get(tier)
+            tokens = fields.get("effective_reused_tokens")
+            if tier == "MISS":
+                output.append("Prefix cache: MISS")
+            elif label and tokens is not None:
+                line = f"{label}: hit {tokens} tokens"
+                if fields.get("promoted_to") and fields["promoted_to"] != "NONE":
+                    line += f" -> {fields['promoted_to']}"
+                output.append(line)
+            speed = []
+            for name, title, unit in (("read_mib_s", "read", "MiB/s"),
+                                      ("restore_tokens_s", "restore", "tokens/s"),
+                                      ("restore_ms", "restore time", "ms")):
+                if name in fields and not fields[name].startswith("-"):
+                    speed.append(f"{title}: {fields[name]} {unit}")
+            if speed:
+                output.append(("SSD " if tier == "L3" else "Cache ") + " | ".join(speed))
+        elif event == "prefill_summary":
+            if "missed_input_tokens" in fields:
+                output.append(f"Uncached: {fields['missed_input_tokens']} tokens")
+                state["uncached"] = True
+        elif event == "prefill_speed":
+            parts = []
+            if "prefill_tokens" in fields:
+                parts.append(f"{fields['prefill_tokens']} tokens")
+            if "prefill_tokens_s" in fields:
+                parts.append(f"{fields['prefill_tokens_s']} tokens/s")
+            if "elapsed_ms" in fields:
+                parts.append(f"{fields['elapsed_ms']} ms")
+            if parts:
+                output.append("Prefill: " + " | ".join(parts))
+        elif event == "native_first_token":
+            if "ttft_ms" in fields:
+                output.append(f"First token: {fields['ttft_ms']} ms")
+        elif event == "native_decode":
+            if "native_tokens_s" in fields:
+                output.append(f"Native decode: {fields['native_tokens_s']} tokens/s")
+        elif event == "native_generation_summary":
+            if fields.get("native_rate_available") == "0":
+                output.append("Native decode: unknown")
+        elif event == "vision_encode_begin":
+            state["kind"] = "Video" if fields.get("video") == "1" else "Image"
+            output.append(state["kind"] + " processing started")
+        elif event == "vision_cache_lookup_result":
+            hit = {"0": "MISS", "1": "HIT"}.get(fields.get("hit"))
+            if hit:
+                output.append(f"{state['kind']} cache: {hit}")
+        elif event == "vision_cache_restore":
+            line = state["kind"] + " cache restored"
+            if "vision_ssd_load_mib_s" in fields:
+                line += f" | SSD: {fields['vision_ssd_load_mib_s']} MiB/s"
+            output.append(line)
+        elif event == "vision_encode_end":
+            if "elapsed_ms" in fields:
+                output.append(f"{state['kind']} processing: {fields['elapsed_ms']} ms")
+        elif event == "tool_call":
+            line = "Tool call"
+            if fields.get("name"):
+                line += ": " + fields["name"]
+            if "count" in fields:
+                line += f" | count: {fields['count']}"
+            output.append(line)
+        elif event == "request_finished":
+            if not state["uncached"] and "missed_input_tokens" in fields:
+                output.append(f"Uncached: {fields['missed_input_tokens']} tokens")
+            parts = [fields["status"]] if "status" in fields else []
+            if "output_tokens" in fields:
+                parts.append(f"{fields['output_tokens']} output tokens")
+            if "elapsed_ms" in fields:
+                parts.append(f"{fields['elapsed_ms']} ms")
+            if fields.get("reason"):
+                parts.append(fields["reason"])
+            output.append("Finished" + (": " + " | ".join(parts) if parts else ""))
+            self._requests.pop(key, None)
+            self._handles = {h: request for h, request in self._handles.items() if request != key}
+        return "".join(prefix + line + "\n" for line in output) or None
+
+
+def colorize_user_line(original, visible):
+    """Reuse the exact original event's existing color; change text only."""
+    plain = strip_ansi(original)
+    body = plain[:-1] if plain.endswith("\n") else plain
+    replacement = visible[:-1] if visible.endswith("\n") else visible
+    return colorize_line(plain).replace(body, replacement, 1)
+
+
 def process_lines(
     lines: Iterable[str],
     log_stream: TextIO,
@@ -201,6 +344,7 @@ def process_lines(
     mode = observability_mode(mode)
     ready = False
     traceback_active = False
+    user_view = UserTerminalView()
     for line in lines:
         plain = strip_ansi(line)
         log_stream.write(plain)
@@ -222,11 +366,11 @@ def process_lines(
                 not plain.strip() or _TRACEBACK_CONTINUATION_RE.match(plain))
             if not continuation:
                 traceback_active = "Traceback (most recent call last):" in plain
-                visible = project_user_line(plain)
+                visible = user_view.line(plain)
             if visible is None:
                 continue
         if terminal_stream is not None:
-            terminal_stream.write(colorize_line(visible))
+            terminal_stream.write(colorize_user_line(plain, visible) if mode == "user" else colorize_line(visible))
             terminal_stream.flush()
 
 

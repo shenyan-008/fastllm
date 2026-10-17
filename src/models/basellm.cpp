@@ -22,6 +22,75 @@
 #endif
 
 namespace fastllm {
+    void RecordRequestNativeCommit(ResponseContext *context, bool prompt) {
+        if (context == nullptr || GetFastllmObservabilityMode() == FastllmObservabilityMode::Off) return;
+        auto &m = context->nativeGeneration;
+        const bool first = m.generatedTokens == 0;
+        const uint64_t firstNs = first ? FastllmObservationTimestampNs() : 0;
+        m.Commit(prompt, firstNs);
+        RecordRequestDecodeProgress(context, 1); // committed queue entries only
+    }
+
+    void RecordRequestNativeStep(ResponseContext *context, bool prompt, bool partial,
+                                 int tokens, uint64_t beginNs, uint64_t endNs,
+                                 uint64_t visionNs) {
+        if (context == nullptr || GetFastllmObservabilityMode() == FastllmObservabilityMode::Off) return;
+        auto &m = context->nativeGeneration;
+        if (prompt) {
+            m.Prefill(std::max(0, tokens), beginNs, endNs, visionNs);
+            if (!partial) {
+                m.Ready(FastllmObservationTimestampNs());
+                if (!m.prefillReported) {
+                    const int input = std::max(0, context->inputTokens);
+                    const int cached = std::min(input, std::max(0, context->cacheLen));
+                    FastllmEvent("prefill", context->requestId, "prefill_summary",
+                                 "measurement=native_forward_excluding_vision input_tokens=%d cached_input_tokens=%d "
+                                 "missed_input_tokens=%d prefill_tokens=%llu elapsed_ns=%llu excluded_vision_ns=%llu",
+                                 input, cached, input - cached, (unsigned long long)m.prefillTokens,
+                                 (unsigned long long)m.prefillElapsedNs, (unsigned long long)m.excludedVisionNs);
+                    if (m.prefillClockValid && m.prefillTokens > 0 && m.prefillElapsedNs > 0) {
+                        FastllmEvent("prefill", context->requestId, "prefill_speed",
+                                     "measurement=native_forward_excluding_vision prefill_tokens=%llu elapsed_ns=%llu "
+                                     "elapsed_ms=%.3f prefill_tokens_s=%.3f",
+                                     (unsigned long long)m.prefillTokens, (unsigned long long)m.prefillElapsedNs,
+                                     double(m.prefillElapsedNs) / 1e6,
+                                     double(m.prefillTokens) * 1e9 / double(m.prefillElapsedNs));
+                    }
+                    m.prefillReported = true;
+                }
+            }
+        } else {
+            m.DecodeEnd(endNs);
+            if (m.HasDecodeRate() && (context->isEnding || endNs - m.lastReportNs >= 1000000000ULL)) {
+                FastllmEvent("decode", context->requestId, "native_decode",
+                             "measurement=committed_tokens_after_prefill timing_scope=post_prefill_native_generation "
+                             "generated_tokens=%llu prefill_generated_tokens=%llu native_decode_tokens=%llu "
+                             "window_start_ns=%llu window_end_ns=%llu elapsed_ns=%llu elapsed_ms=%.3f native_tokens_s=%.3f",
+                             (unsigned long long)m.generatedTokens, (unsigned long long)m.prefillGeneratedTokens,
+                             (unsigned long long)m.decodeTokens, (unsigned long long)m.generationStartNs,
+                             (unsigned long long)m.generationEndNs,
+                             (unsigned long long)(m.generationEndNs - m.generationStartNs),
+                             double(m.generationEndNs - m.generationStartNs) / 1e6, m.DecodeTokensPerSecond());
+                m.lastReportNs = endNs;
+            }
+        }
+        if (!m.firstTokenReported && m.createdNs > 0 && m.firstCommitNs >= m.createdNs && m.firstCommitNs > 0) {
+            FastllmEvent("output", context->requestId, "native_first_token",
+                         "measurement=native_committed_token window_start_ns=%llu window_end_ns=%llu ttft_ms=%.3f",
+                         (unsigned long long)m.createdNs, (unsigned long long)m.firstCommitNs,
+                         double(m.firstCommitNs - m.createdNs) / 1e6);
+            m.firstTokenReported = true;
+        }
+        if (context->isEnding && !m.finishedReported) {
+            FastllmEvent("output", context->requestId, "native_generation_summary",
+                         "generated_tokens=%llu prefill_generated_tokens=%llu native_decode_tokens=%llu "
+                         "counter_source=committed_output_queue native_rate_available=%d",
+                         (unsigned long long)m.generatedTokens, (unsigned long long)m.prefillGeneratedTokens,
+                         (unsigned long long)m.decodeTokens, m.HasDecodeRate() ? 1 : 0);
+            m.finishedReported = true;
+        }
+    }
+
     void RecordRequestPrefillProgress(ResponseContext *context, int tokens) {
         if (context != nullptr && tokens > 0) {
             context->progressPrefillTokens += tokens;
@@ -59,7 +128,7 @@ namespace fastllm {
         if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off) {
             FastllmEvent(
                 "progress", context->requestId, "progress",
-                "phase=%s elapsed_s=%.3f prefill_tokens_s=%.2f decode_tokens_s=%.2f "
+                "phase=%s elapsed_s=%.3f prefill_interval_tokens_s=%.2f committed_interval_tokens_s=%.2f "
                 "l1_reused_tokens=%d l2_reused_tokens=%d l3_reused_tokens=%d "
                 "effective_reused_tokens=%d prefix_lookup_ms=%.1f prefix_restore_ms=%.1f "
                 "ssd_read_mib_s=%.2f ssd_restore_tokens_s=%.2f vision_ssd_load_mib_s=%.2f",
@@ -507,6 +576,8 @@ namespace fastllm {
         }
         dicts[newId] = new ResponseContext();
         dicts[newId]->requestId = (uint64_t)newId;
+        if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off)
+            dicts[newId]->nativeGeneration.createdNs = FastllmObservationTimestampNs();
         dicts[newId]->progressLastReport = std::chrono::steady_clock::now();
         locker.unlock();
         return newId;
@@ -2617,6 +2688,8 @@ namespace fastllm {
                 Data inputIds = Data(DataType::FLOAT32, {1, (int) ids.size()}, ids);
                 std::vector<int> ret;
                 int chunkedPrefillToken = -1;
+                const uint64_t nativeStepBeginNs = GetFastllmObservabilityMode() == FastllmObservabilityMode::Off ? 0 : FastllmObservationTimestampNs();
+                const uint64_t nativeVisionBeforeNs = singleContext ? singleContext->nativeGeneration.visionElapsedNs : 0;
                 std::chrono::system_clock::time_point profileStartTime;
                 if (printProfile) {
                     profileStartTime = std::chrono::system_clock::now();
@@ -2753,6 +2826,7 @@ namespace fastllm {
                     PrintLoopProfile("new", seqLens, (int)ret.size(), profileStartTime);
                 }
 
+                const uint64_t nativeStepEndNs = nativeStepBeginNs ? FastllmObservationTimestampNs() : 0;
                 forwardLocker.unlock();
                 dictLocker.lock();
 
@@ -2767,14 +2841,12 @@ namespace fastllm {
                             ctx->intParams["event_prefill"] = 1;
                         }
                     } else {
-                        RecordRequestDecodeProgress(ctx, std::max(1, seqLens[i]));
                         if (ctx->intParams["event_decode"] == 0) {
                             FastllmEvent("decode", ctx->requestId, "decode",
                                          "phase=output");
                             ctx->intParams["event_decode"] = 1;
                         }
                     }
-                    ReportRequestProgress(ctx, seqLens[i] > 1 ? "prefill" : "decode");
                     if (seqLens[i] > 1) {
                         if ((int)ctx->allTokens.size() >= pageLen) {
                             ctx->TryRecordPagedCache(model);
@@ -2797,11 +2869,12 @@ namespace fastllm {
 
                 for (int i = 0; i < handles.size(); i++) {
                     ResponseContext *ctx = tokenContexts[i];
+                    const bool nativePrompt = ctx->curTokens == 0;
                     int curRet = ret[i];
                     if (curRet == model->eos_token_id || model->eos_token_ids.find(curRet) != model->eos_token_ids.end()) {
                         ctx->isEnding = true;
                         ctx->TryRecordPagedCache(model);
-                        FastllmEvent("output", ctx->requestId, "request_finished",
+                        FastllmEvent("output", ctx->requestId, "native_generation_finished",
                                      "reason=eos output_tokens=%d", ctx->curTokens);
                         // printf("[Handle %d] Finished. Reason: eos token (token_id=%d), total tokens: %d.\n", handles[i], curRet, it.second->curTokens);
                     } else {
@@ -2809,7 +2882,7 @@ namespace fastllm {
                         if (itStopTk != ctx->generationConfig.stop_token_ids.end()) {
                             ctx->isEnding = true;
                             ctx->TryRecordPagedCache(model);
-                            FastllmEvent("output", ctx->requestId, "request_finished",
+                            FastllmEvent("output", ctx->requestId, "native_generation_finished",
                                          "reason=stop output_tokens=%d", ctx->curTokens);
                             // printf("[Handle %d] Finished. Reason: stop token (token_id=%d), total tokens: %d.\n", handles[i], curRet, it.second->curTokens);
                         }
@@ -2828,10 +2901,11 @@ namespace fastllm {
                             ctx->tokens.Push(curRet);
                         }
                         ctx->curTokens++;
+                        RecordRequestNativeCommit(ctx, nativePrompt);
                         if (ctx->curTokens == ctx->generationConfig.output_token_limit) {
                             ctx->isEnding = true;
                             ctx->TryRecordPagedCache(model);
-                            FastllmEvent("output", ctx->requestId, "request_finished",
+                            FastllmEvent("output", ctx->requestId, "native_generation_finished",
                                          "reason=output_limit output_tokens=%d", ctx->curTokens);
                             // printf("[Handle %d] Finished. Reason: output token limit reached (curTokens=%d, limit=%d).\n",
                                    // handles[i], it.second->curTokens, it.second->generationConfig.output_token_limit);
@@ -2839,12 +2913,16 @@ namespace fastllm {
                                    ctx->allTokens.size() >= model->max_positions) {
                             ctx->isEnding = true;
                             ctx->TryRecordPagedCache(model);
-                            FastllmEvent("output", ctx->requestId, "request_finished",
+                            FastllmEvent("output", ctx->requestId, "native_generation_finished",
                                          "reason=context_limit output_tokens=%d", ctx->curTokens);
                             // printf("[Handle %d] Finished. Reason: max positions reached (allTokens=%d, max_positions=%d).\n",
                                    //handles[i], (int)it.second->allTokens.size(), model->max_positions);
                         }
                     }
+                    RecordRequestNativeStep(ctx, nativePrompt, false, nativePrompt ? seqLens[i] : 0,
+                                            nativeStepBeginNs, nativeStepEndNs,
+                                            singleContext == ctx ? ctx->nativeGeneration.visionElapsedNs - nativeVisionBeforeNs : 0);
+                    ReportRequestProgress(ctx, nativePrompt ? "prefill" : "decode", ctx->isEnding);
                 }
                 model->dictCV.notify_all();
                 ReleasePendingResultLogits(logits);

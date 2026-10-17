@@ -11,7 +11,7 @@ struct NativeGenerationMetrics {
     uint64_t prefillTokens = 0, prefillElapsedNs = 0, visionElapsedNs = 0;
     uint64_t excludedVisionNs = 0;
     bool prefillClockValid = true, generationClockValid = true;
-    bool prefillReported = false, finishedReported = false;
+    bool prefillReported = false, finishedReported = false, firstTokenReported = false;
 
     void Commit(bool prompt, uint64_t firstTimestamp = 0) {
         ++generatedTokens;
