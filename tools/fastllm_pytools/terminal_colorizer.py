@@ -57,16 +57,15 @@ _USER_EVENT_FIELDS = {
     ("cache", "cache_restore_begin"): {"tier", "phase", "candidate_tokens"},
     ("cache", "cache_result"): {
         "source_tier", "promoted_to", "source_tokens", "effective_reused_tokens",
-        "missed_input_tokens", "lookup_ms", "read_ms", "restore_ms", "promote_ms",
-        "read_mib_s", "restore_tokens_s", "reason", "l2_query_status",
+        "lookup_ms", "restore_ms", "read_mib_s", "restore_tokens_s", "reason",
     },
-    ("prefill", "prefill"): {"tokens", "elapsed_ms", "speed_tokens_s"},
+    ("prefill", "prefill"): {"tokens"},
     ("output", "first_token"): {"ttft_ms"},
     ("output", "request_finished"): {
-        "status", "reason", "output_tokens", "cached_input_tokens",
+        "status", "output_tokens", "cached_input_tokens",
         "effective_reused_tokens", "missed_input_tokens", "elapsed_ms",
     },
-    ("tool", "tool_call"): {"count", "name"},
+    ("tool", "tool_call"): {"count"},
     ("vision", "vision_cache_lookup_result"): {"hit", "lookup_ms", "bytes"},
     # The existing mixed GPU/RAM tier label is not evidence of GPU residency.
     ("vision", "vision_cache_restore"): {"bytes", "vision_ssd_load_mib_s"},
@@ -214,7 +213,7 @@ class UserTerminalView:
         handle = fields.get("native_handle")
         key = public or self._handles.get(handle) or "native:" + fields.get("request", "unknown")
         if key not in self._requests:
-            self._requests[key] = {"number": self._next, "kind": "Image", "uncached": False, "cache_seen": set()}
+            self._requests[key] = {"number": self._next, "kind": "Vision", "uncached": False, "cache_seen": set()}
             self._next += 1
         if public and handle and handle != "unknown":
             self._handles[handle] = public
@@ -309,7 +308,7 @@ class UserTerminalView:
             if fields.get("native_rate_available") == "0":
                 output.append("Native decode: unknown")
         elif event == "vision_encode_begin":
-            state["kind"] = "Video" if fields.get("video") == "1" else "Image"
+            state["kind"] = {"0": "Image", "1": "Video"}.get(fields.get("video"), "Vision")
             output.append(state["kind"] + " processing started")
         elif event == "vision_cache_lookup_result":
             hit = {"0": "MISS", "1": "HIT"}.get(fields.get("hit"))
@@ -325,8 +324,6 @@ class UserTerminalView:
                 output.append(f"{state['kind']} processing: {fields['elapsed_ms']} ms")
         elif event == "tool_call":
             line = "Tool call"
-            if fields.get("name"):
-                line += ": " + fields["name"]
             if "count" in fields:
                 line += f" | count: {fields['count']}"
             output.append(line)
@@ -338,8 +335,6 @@ class UserTerminalView:
                 parts.append(f"{fields['output_tokens']} output tokens")
             if "elapsed_ms" in fields:
                 parts.append(f"{fields['elapsed_ms']} ms")
-            if fields.get("reason"):
-                parts.append(fields["reason"])
             output.append("Finished" + (": " + " | ".join(parts) if parts else ""))
             self._requests.pop(key, None)
             self._handles = {h: request for h, request in self._handles.items() if request != key}

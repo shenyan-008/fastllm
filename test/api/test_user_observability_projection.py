@@ -111,7 +111,7 @@ class HumanUserTest(unittest.TestCase):
     def test_public_id_once_and_concurrent_requests_keep_short_ids(self):
         lines=[event("startup","request_received",source="python",rid="public-a"),event("startup","request_received",source="python",rid="public-b"),event("cache","cache_result","source_tier=L1 effective_reused_tokens=128",rid="public-a"),event("vision","vision_cache_lookup_result","hit=0",rid="public-b")]
         plain=strip_ansi(render([READY]+lines,"user")[2]);self.assertEqual(plain.count("public-a"),1);self.assertEqual(plain.count("public-b"),1)
-        self.assertIn("[1] L1 cache",plain);self.assertIn("[2] Image cache",plain)
+        self.assertIn("[1] L1 cache",plain);self.assertIn("[2] Vision cache",plain)
     def test_native_finish_stays_raw_and_tool_precedes_api_finish(self):
         lines=[READY,event("output","native_generation_finished","reason=eos output_tokens=12"),event("tool","tool_call","count=1",source="python"),event("output","request_finished","status=ok output_tokens=12 elapsed_ms=500",source="python")]
         log,raw,tty=render(lines,"user");plain=strip_ansi(tty);self.assertEqual(log,raw);self.assertIn("native_generation_finished",raw)
@@ -120,20 +120,63 @@ class HumanUserTest(unittest.TestCase):
         line=event("cache","cache_result","source_tier=L3 effective_reused_tokens=3072 read_mib_s=375.731 restore_tokens_s=3132.587")
         log,raw,tty=render([READY,line],"user");self.assertEqual(raw,READY+line);self.assertEqual(log,raw)
         for number in ("3072","375.731","3132.587"):self.assertIn(number,tty)
-    def test_every_user_event_is_present_in_debug_or_raw_producers(self):
+    def test_user_fields_are_strict_subset_of_actual_debug_raw_producers(self):
+        from collections import defaultdict
         from terminal_colorizer import _USER_EVENT_FIELDS
-        producer_files = [
-            Path("include/utils/prefix_cache_logging.h"),
-            Path("src/models/basellm.cpp"),
-            Path("src/models/qwen3_5.cpp"),
-            Path("src/models/qwen3_5_persistent.inc"),
-            Path("tools/fastllm_pytools/request_progress.py"),
-        ]
-        producer_source = "\n".join(path.read_text() for path in producer_files)
-        for category, event_name in _USER_EVENT_FIELDS:
-            with self.subTest(category=category, event=event_name):
-                self.assertIn(event_name, producer_source,
-                              "user event is missing from debug/raw producers")
+        repo = Path(__file__).resolve().parents[2]
+        schema = defaultdict(set)
+        # Extract category/event and key=value format names from the actual
+        # C++ emitter calls, including adjacent C++ string literals.
+        emitter = re.compile(
+            r'FastllmEvent\s*\(\s*"([^"\n]+)"\s*,\s*[^,;]+,\s*"([^"\n]+)"\s*'
+            r'(?:,\s*((?:"(?:\\.|[^"\\])*"\s*)+))?', re.S)
+        for name in ("src/models/basellm.cpp", "src/models/qwen3_5.cpp",
+                     "src/models/qwen3_5_persistent.inc"):
+            for match in emitter.finditer((repo / name).read_text()):
+                schema[(match[1], match[2])].update(
+                    re.findall(r'\b([A-Za-z_]\w*)=', match[3] or ""))
+        # Python literal event kwargs and method-local field dictionaries are
+        # also facts exposed by the shared raw producer, not a user schema copy.
+        tree = ast.parse((repo / "tools/fastllm_pytools/request_progress.py").read_text())
+        for func in (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)):
+            local_fields = set()
+            for node in ast.walk(func):
+                if isinstance(node, ast.Dict):
+                    local_fields.update(k.value for k in node.keys
+                                        if isinstance(k, ast.Constant) and isinstance(k.value, str))
+                if (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
+                        and isinstance(node.slice.value, str)):
+                    local_fields.add(node.slice.value)
+            for node in ast.walk(func):
+                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr == "_event" and len(node.args) >= 2
+                        and all(isinstance(x, ast.Constant) and isinstance(x.value, str)
+                                for x in node.args[:2])):
+                    key = tuple(n.value for n in node.args[:2])
+                    schema[key].update(k.arg for k in node.keywords if k.arg)
+                    if any(k.arg is None for k in node.keywords):
+                        schema[key].update(local_fields)
+        for key, fields in _USER_EVENT_FIELDS.items():
+            with self.subTest(event=key):
+                self.assertIn(key, schema, "user-only event has no raw/debug producer")
+                self.assertTrue(fields <= schema[key],
+                                (key, "user-only fields", fields - schema[key]))
+
+    def test_untyped_vision_event_does_not_invent_image_or_video_kind(self):
+        view=UserTerminalView()
+        line=view.line(event("vision","vision_cache_lookup_result","hit=0"))
+        self.assertIn("Vision cache: MISS",line)
+        self.assertNotIn("Image",line);self.assertNotIn("Video",line)
+        line=view.line(event("vision","vision_encode_begin","images=1"))
+        self.assertIn("Vision processing started",line)
+
+    def test_user_does_not_predeclare_unsupported_debug_fields(self):
+        view=UserTerminalView()
+        line=view.line(event("cache","cache_result","source_tier=L3 effective_reused_tokens=128 read_mib_s=22.123 promote_ms=777 read_ms=888"))
+        self.assertIn("read: 22.123 MiB/s",line)
+        self.assertNotIn("777",line);self.assertNotIn("888",line)
+        tool=view.line(event("tool","tool_call","count=1 name=not_in_raw_producer",source="python"))
+        self.assertIn("count: 1",tool);self.assertNotIn("not_in_raw_producer",tool)
 
     def test_original_color_definitions_and_functions_are_unchanged(self):
         path=Path(__file__).resolve().parents[2]/"tools/fastllm_pytools/terminal_colorizer.py"
