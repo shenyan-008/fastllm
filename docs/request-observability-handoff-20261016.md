@@ -1,9 +1,9 @@
 # 请求观测交接（2026-10-17）
 
-唯一方案：[`request-observability-contract-20261016.md`](request-observability-contract-20261016.md)。最新实现和验收在第19节；本文件不重复方案正文。
+唯一方案：[`request-observability-contract-20261016.md`](request-observability-contract-20261016.md)。最新严格debug/raw子集核验与所有证据在第21节；本文件不重复方案正文。
 
-核心实现/测试 `a43dd401`；显示去重 `e7e4d89d`。人类可读user、native committed计数/单调窗口、prefill排除Vision、Python来源区分完成；33项host/T0、隔离5请求、原配置2请求通过。
+当前实现2727f5df/3028a522，核心native计量a43dd401保持；测试ee2077c9，规则f615f3eb。36项host/T0通过；两原配置短请求HTTP200；实际终端与同源raw投影逐字一致。
 
-当前新库SHA256 `8aee93d6a4599497a7293a120eacf12daf444b0733daad3c16b037fed401f560`，原配置user服务 `372864` / `372865` 保留8080运行，GPU/SSD/r8日志/容量不变。实际maps、输入来源、原始终端与完整构建证据均在唯一方案第19节。
+user server419532/colorizer419533保留8080；GPU0–4、原SSD、r8日志、818688池保持。SHA256、maps/inode、完整build/host/T0/短跑和直接user部署命令均见方案21节。接手先重新检查现场。
 
-L2混合压力、全缓存与性能合同未完成，旧严格性能失败保留；取消功能不恢复。接手实时留痕、核对Git和现场、无源码变化不重复验收，不自动启停用户服务。
+L2混合压力、完整缓存/生命周期矩阵、旧严格性能门禁未完成；不重跑P0、不重试旧失败性能路径。取消功能不恢复，动作先留痕，阶段中文本地checkpoint。

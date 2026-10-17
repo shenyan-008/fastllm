@@ -621,3 +621,29 @@ SSE 写出测速与 reasoning/answer 分账仍取消，原 SSD/GPU/容量/日志
 最终原配置 user 实测后复核了首个已提交 token 的归类：该 token 是真实 committed output，总数必须计入 `generated_tokens`；它在 prefill forward 的最后一步产生，因此记录为 `prefill_generated_tokens=1`，后续 `31` 个进入 `post_prefill_native_generation` 窗口。native tokens/s 的分子只使用该单调窗口内的 `native_decode_tokens=31`，不会把 prefill 时间或 Vision 时间除入，也不会把这 31 个重复加入总数。
 
 两条最终请求均满足：`generated_tokens=32 = prefill_generated_tokens=1 + native_decode_tokens=31 = API completion_tokens`；文本 native `51.291 tokens/s`，图片 native `27.962 tokens/s`。这不是漏计；把首 token再加进 post-prefill 分子会错误夸大速度。复核收据：`logs/user-mode-20261017T013751Z/core-readable-live/original-user-deployment/native-window-final-audit.json`。没有因此修改源码、库或正在运行的服务。
+
+## 21. 严格 debug/raw 子集最终复核（2026-10-17）
+
+当前实现 `2727f5df` 恢复已有 native `cache_candidates` 与 `cache_restore_begin` 的 user 投影，让真实 L1/L2 零值和 SSD 恢复顺序可见；`3028a522` 移除 user 独立请求计数器，直接使用原始 request ID 后缀。本次接续复核未再改变产品源码、缓存语义或颜色。测试 `21e47dc3`、`ccd93f58` 约束事件/字段来自真实 producer；`ee2077c9` 增加禁止独立计量/数值计算的检查；`f615f3eb` 保存 active AGENTS 维护规则。
+
+- host/T0：用户投影 28 项（含 native emitter T0）、颜色 8 项；native T0 在单独启用 probe 后通过。user 不使用独立计数器、计时器、缓存查询、重新 tokenize、数值运算或补数；白名单事件和字段均能在 native/Python raw producer 中找到。
+- 当前 build 内 `terminal_colorizer.py` 与源码逐字节一致，SHA256 `5ab6fe7aca3b29b82ace9527f66b7960e6fb06878ca550ec54ef0e6894126ab7`；动态库 SHA256 `8aee93d6a4599497a7293a120eacf12daf444b0733daad3c16b037fed401f560`。
+- 当前原配置 user 进程为 server `419532`、colorizer `419533`，8080、GPU0–4、原 SSD `/mnt/nvme/LLM/0925/SSD/qwen38-observability-off-compat-20261016`、r8 server/raw 日志和 818688-token 容量保留。
+- `/mnt/nvme/LLM/0925/测试/user-readable-20261017T0310/text-native.json` 已记录大小、mtime、SHA256 和全量 JSON 解析范围；两次普通 HTTP 请求均 200、32 output tokens。首请求 raw 为 L1=0、L2=0 → L3 SSD→L1，显示真实 SSD `363.728 MiB/s`、恢复 `3322.705 tokens/s`；第二请求 raw 为 L1 3072。两次 native `generated_tokens=32=1 prefill + 31 post-prefill decode`，user 显示的 native decode 速度分别为 `38.547`、`40.194 tokens/s`。
+- 实际 PTY user 输出去除了结构化 debug 字段；按完整 raw（含 ready 行）回放与实际 PTY 逐字一致。server/raw 逐字一致、无 ANSI；debug 回放无损保留同一原始事件顺序。
+- 原始失败验证器因从 ready 后切片回放而未恢复 ready 状态，已保留失败日志并用完整原始 ready 上下文修正；没有重发请求，也没有改变服务现场。
+
+证据目录：`/mnt/nvme/LLM/0925/logs/user-strict-subset-final-20261017T0421`；完整 verdict 为 `strict-subset-live-verdict.json`。这次复核不扩展 L2 混合/压力矩阵、Vision 新实测或旧严格性能门禁；约 +0.734% 性能失败仍未重试。
+
+本批完整证据与限制：
+
+- 固定 build：`/mnt/nvme/LLM/0925/build/request-observability-20261016`。最近 native 完整构建为第19节 `20261017T030759Z-build-native-readable-j36-f0584b.log`；最新 Python 打包增量为 `logs/user-mode-20261017T013751Z/20261017T041159Z-rebuild-strict-debug-subset-package-1087d7.log`。沿用 Cache，显式 `CMAKE_CUDA_ARCHITECTURES=75`，`make -j36 fastllm_tools` 成功，error 数为0。此后只有测试/文档变化，不重复构建。
+- 当前新增 host/T0 证据：`logs/user-mode-20261017T013751Z/20261017T042259Z-test-current-strict-subset-66f723.log`（27投影+8颜色通过，native一项初次缺probe跳过），`20261017T042337Z-complete-native-subset-t0-d2d427.log`（补启实际native emitter的一项通过）。总计36项通过，无待执行项。此前 native metrics host/T0、GPU压缩短跑和Vision实测在第19节，未无变化重复。
+- 输入 `/测试/user-readable-20261017T0310/text-native.json`，14133字节，mtime_ns `1792206587516171890`，SHA256 `677413ed373fb85899b6e3f7359fce4183b24a239fb161ba7c1461dee1a99292`；UTF-8 JSON整份body保持不变，两个32-token短请求。manifest、原响应、请求前后记录都在本节证据目录/actions。
+- 实际字段来源：L1/L2候选与查询状态来自native `cache_candidates`；SSD读取开始来自native `cache_restore_begin`；实际来源/提升目标/复用数与速度来自native `cache_result`；未命中、prefill速度来自native `prefill_summary`/`prefill_speed`；首token和native速度来自native `native_first_token`/`native_decode`；生成计数核验来自native `native_generation_summary`；开始/工具/最终状态与API输出数来自Python原事件。Vision类型/命中/耗时来自native `vision_*`，当前两请求没有Vision，不补数或宣称新Vision覆盖。
+- Python callback与请求总平均保持debug诊断，user不把它们当native；当前native窗口明确为post-prefill，32总输出=1 prefill生成+31 decode生成。
+- 当前服务 maps/inode 与库路径核对见 `current-service.json`；不能把单独磁盘SHA当历史进程映射。此前在04:15 UTC以原直接user命令重启到419532/419533；本次接续没有启停服务，发送两短请求后保留原服务运行，r8日志只追加，原SSD保持。
+- 严格子集维护规则已在 `/mnt/nvme/LLM/0925/fastllm/AGENTS.md` 与active checkout的AGENTS中落盘。前一仓库大量原有修改/已暂存修改全部保留，本次不混合提交；active规则已提交 `f615f3eb`。
+- 当前仍有首请求native候选可能早于Python request_received的注册/生命周期时序缺口；user保留真实顺序，不在显示端重排。L2混合/压力、完整缓存账本/工具生命周期矩阵和历史严格性能门禁未完成；不宣称全任务完成或零性能回退。SSE测速和reasoning/answer分账保持取消。
+- 完整直接user部署命令：`/mnt/nvme/LLM/0925/logs/user-strict-subset-final-20261017T0421/complete-direct-user-command.txt`。它是第13节原命令仅将两处mode改user，GPU/8080/原SSD/原r8日志/容量原样保留，不是包装脚本。
+- 失败原始记录：接手核验曾使用不存在的源码路径 `tools/ftllm/terminal_colorizer.py` 而停止，实际路径为 `tools/fastllm_pytools/terminal_colorizer.py`；初次终端比较遗漏ready上下文；旧文案精确替换保护断言停止。均保留actions/原日志，修正各自验证或文档入口后完成，未重发请求、未改验收阈值。
