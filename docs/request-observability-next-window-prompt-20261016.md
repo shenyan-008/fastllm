@@ -1,13 +1,13 @@
 # 新窗口入口（2026-10-17）
 
-唯一权威方案：[`docs/request-observability-contract-20261016.md`](request-observability-contract-20261016.md)，当前未闭环总数与分类看第25节。
+唯一权威方案：[docs/request-observability-contract-20261016.md](request-observability-contract-20261016.md)，当前未闭环计数见25节，最新B21状态和证据见26节。
 
 ```text
-接手续作FastLLM请求观测。先读父级/源码AGENTS、唯一方案、handoff/status/本入口和流式actions，动作先留痕，核对Git与现场。
-B01已修；B02绝对分块门已修并通过T0/R3，但用户原配置第二请求未新增命中、第三请求才命中109568，需第二/第三raw继续定位。
-当前未闭环16项=确认10+待核查5+性能门禁1。不要把隔离R3通过说成全任务完成。
-user严格是debug/raw子集；仍待prefill进度、SSD共享raw状态、图片文案、L2压力/账本、生命周期/ID和性能门禁。
-固定build库SHA256 9ffe67bbadb453df0f0fd2a5e1a25e95cd4ade8c894c02ab4a28e6e2ccc52abb；不要自动启停8080，不重试旧性能、P0或长跑，不push/reset/clean。
+接续FastLLM请求观测，先读父级/源码AGENTS、唯一方案和交接指针，流式定位actions；每个动作先留痕，核对Git及实际现场，保留已有修改。
+当前分支fix/pstate-accesslog-silent-20261015；最新实现/测试5e4b53c6，文档HEAD为准。B01、B02绝对分块门已修；B02原配置第二→第三请求时序未闭环。
+新增B21 SSD恢复性能P0：发布逐页重扫整段前缀已修，生产抽取T0、固定build和7168-token隔离GPU通过，原生profile区分read/import/L1 publication。用户109568-token收益及读取侧未关闭；不外推4GB/s或零性能回退。
+当前未闭环16项=确认10+待核查5+性能门禁1。user必须为debug/raw严格投影，颜色不动；SSE测速与reasoning/answer分账保持取消。
+固定build /mnt/nvme/LLM/0925/build/request-observability-20261016；动态库SHA256 a90cebed2c262d2c057133028076a1b338cb33622676bdc4df850891eb10257b。
+最新证据 /mnt/nvme/LLM/0925/logs/ssd-publication-fix-20261017；完整原user命令为该目录complete-direct-user-command.txt，保留GPU0–4/8080/原SSD/r8日志/容量，没有T1限制。
+本批只启停自有GPU5–9/18080隔离服务，已优雅停止；未向用户8080发请求或信号。必须再次检查现场，不自动启停，不push/reset/clean，不重试旧性能或长跑。
 ```
-
-B21最小修复/测试5e4b53c6已构建；库SHA256 a90cebed2c262d2c057133028076a1b338cb33622676bdc4df850891eb10257b。T0及7168-token隔离GPU通过：read1256.756ms、import795.407ms、L1发布432.379ms、总恢复3492.264tokens/s；不外推109568或4GB/s，保持16项未闭环。唯一方案26节和logs/ssd-publication-fix-20261017为入口。只启停自有隔离18080，用户8080/原SSD/r8日志未操作。
