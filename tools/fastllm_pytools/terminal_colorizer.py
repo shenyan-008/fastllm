@@ -82,7 +82,7 @@ _USER_EVENT_FIELDS.update({
     ("vision", "vision_encode_begin"): {"images", "video"},
 })
 _USER_ID_FIELDS = {"source", "category", "request", "request_id", "public_request",
-                   "public_request_id", "event"}
+                   "public_request_id", "native_handle", "event"}
 _FIELD_RE = re.compile(
     r"(?<!\S)([A-Za-z_][A-Za-z0-9_]*)=(.*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)")
 _READY_RE = re.compile(r"^INFO:\s+Uvicorn running on ")
@@ -201,7 +201,6 @@ class UserTerminalView:
     """Readable labels over raw values; numbering is presentation identity only."""
 
     def __init__(self):
-        self._next = 1
         self._requests = {}
         self._handles = {}
 
@@ -211,10 +210,15 @@ class UserTerminalView:
         if not public and fields.get("request", "").isdigit() is False:
             public = fields.get("request")
         handle = fields.get("native_handle")
-        key = public or self._handles.get(handle) or "native:" + fields.get("request", "unknown")
+        native_key = "native:" + (handle or fields.get("request", "unknown"))
+        key = public or self._handles.get(handle) or native_key
+        if public and key not in self._requests and native_key in self._requests:
+            self._requests[key] = self._requests.pop(native_key)
         if key not in self._requests:
-            self._requests[key] = {"number": self._next, "kind": "Vision", "uncached": False, "cache_seen": set()}
-            self._next += 1
+            self._requests[key] = {"kind": "Vision", "uncached": False, "cache_seen": set()}
+        # A raw ID substring is a display label, not a separately counted request.
+        label = public[-8:] if public else (handle or fields.get("request", "unknown"))
+        self._requests[key]["label"] = label
         if public and handle and handle != "unknown":
             self._handles[handle] = public
         return key, self._requests[key], public
@@ -233,7 +237,7 @@ class UserTerminalView:
         if event in {"first_token", "prefill"}:
             return None
         key, state, public = self._request(fields)
-        prefix = f"[{state['number']}] "
+        prefix = f"[{state['label']}] "
         output = []
         if category in {"warning", "error"}:
             message = fields.get("message") or fields.get("reason") or (event or category).replace("_", " ")

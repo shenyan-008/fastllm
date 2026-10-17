@@ -109,9 +109,17 @@ class HumanUserTest(unittest.TestCase):
         restore=v.line(event("vision","vision_cache_restore","tier=L1(GPU/RAM) bytes=1024"));self.assertNotIn("GPU",restore)
         v.line(event("vision","vision_encode_begin","images=1 video=1"));self.assertIn("Video cache: HIT",v.line(event("vision","vision_cache_lookup_result","hit=1")))
     def test_public_id_once_and_concurrent_requests_keep_short_ids(self):
-        lines=[event("startup","request_received",source="python",rid="public-a"),event("startup","request_received",source="python",rid="public-b"),event("cache","cache_result","source_tier=L1 effective_reused_tokens=128",rid="public-a"),event("vision","vision_cache_lookup_result","hit=0",rid="public-b")]
-        plain=strip_ansi(render([READY]+lines,"user")[2]);self.assertEqual(plain.count("public-a"),1);self.assertEqual(plain.count("public-b"),1)
-        self.assertIn("[1] L1 cache",plain);self.assertIn("[2] Vision cache",plain)
+        first="fastllm-request-alpha-0000000a";second="fastllm-request-beta-0000000b"
+        lines=[event("startup","request_received",source="python",rid=first),
+               event("startup","request_received",source="python",rid=second),
+               event("cache","cache_result","source_tier=L1 effective_reused_tokens=128",rid=first),
+               event("vision","vision_cache_lookup_result","hit=0",rid=second)]
+        plain=strip_ansi(render([READY]+lines,"user")[2])
+        self.assertEqual(plain.count("ID: "+first),1);self.assertEqual(plain.count("ID: "+second),1)
+        self.assertEqual(plain.count(first),1);self.assertEqual(plain.count(second),1)
+        self.assertIn("["+first[-8:]+"] L1 cache",plain)
+        self.assertIn("["+second[-8:]+"] Vision cache",plain)
+
     def test_native_finish_stays_raw_and_tool_precedes_api_finish(self):
         lines=[READY,event("output","native_generation_finished","reason=eos output_tokens=12"),event("tool","tool_call","count=1",source="python"),event("output","request_finished","status=ok output_tokens=12 elapsed_ms=500",source="python")]
         log,raw,tty=render(lines,"user");plain=strip_ansi(tty);self.assertEqual(log,raw);self.assertIn("native_generation_finished",raw)
@@ -120,6 +128,16 @@ class HumanUserTest(unittest.TestCase):
         line=event("cache","cache_result","source_tier=L3 effective_reused_tokens=3072 read_mib_s=375.731 restore_tokens_s=3132.587")
         log,raw,tty=render([READY,line],"user");self.assertEqual(raw,READY+line);self.assertEqual(log,raw)
         for number in ("3072","375.731","3132.587"):self.assertIn(number,tty)
+    def test_request_label_is_raw_id_suffix_with_no_user_counter(self):
+        view=UserTerminalView();rid="fastllm-Qwen3.8-27B-FP8-3470492af4514d4d9ff55fa47e39a3c2"
+        line=view.line(event("startup","request_received",source="python",rid=rid))
+        self.assertTrue(line.startswith("["+rid[-8:]+"] "))
+        self.assertIn("ID: "+rid,line)
+        self.assertFalse(hasattr(view,"_next"))
+        nextline=view.line(event("cache","cache_candidates","l2_query_status=ok l1_resident_tokens=0 l2_host_tokens=0",rid=rid))
+        self.assertTrue(nextline.startswith("["+rid[-8:]+"] "))
+        self.assertNotIn(rid,nextline)
+
     def test_user_fields_are_strict_subset_of_actual_debug_raw_producers(self):
         from collections import defaultdict
         from terminal_colorizer import _USER_EVENT_FIELDS
