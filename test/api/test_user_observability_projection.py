@@ -138,6 +138,24 @@ class HumanUserTest(unittest.TestCase):
         self.assertTrue(nextline.startswith("["+rid[-8:]+"] "))
         self.assertNotIn(rid,nextline)
 
+    def test_user_view_has_no_independent_measurements_or_numeric_arithmetic(self):
+        repo=Path(__file__).resolve().parents[2]
+        module=ast.parse((repo/"tools/fastllm_pytools/terminal_colorizer.py").read_text())
+        view=next(n for n in module.body if isinstance(n,ast.ClassDef) and n.name=="UserTerminalView")
+        forbidden_calls={"int","float","sum","max","min","round","monotonic","monotonic_ns","perf_counter","perf_counter_ns","time","tokenize"}
+        for node in ast.walk(view):
+            if isinstance(node,ast.AugAssign):
+                string_rhs = isinstance(node.value,ast.JoinedStr) or (
+                    isinstance(node.value,ast.Constant) and isinstance(node.value.value,str))
+                self.assertTrue(isinstance(node.op,ast.Add) and string_rhs,
+                                "user counters and numeric updates are forbidden; literal string formatting is allowed")
+            if isinstance(node,ast.BinOp):
+                self.assertNotIsInstance(node.op,(ast.Sub,ast.Mult,ast.Div,ast.FloorDiv,ast.Mod,ast.Pow),
+                                         "user must copy raw values, not calculate measurements")
+            if isinstance(node,ast.Call):
+                name=node.func.id if isinstance(node.func,ast.Name) else node.func.attr if isinstance(node.func,ast.Attribute) else None
+                self.assertNotIn(name,forbidden_calls,"user must not count, time, retokenize, or calculate metrics")
+
     def test_user_fields_are_strict_subset_of_actual_debug_raw_producers(self):
         from collections import defaultdict
         from terminal_colorizer import _USER_EVENT_FIELDS
