@@ -125,25 +125,28 @@ first_gap_page
 
 try-lock busy 不能伪装成 0 命中或 MISS。duplicate owner 不能计入有效缓存。
 
-## 7. 多模态缓存规则
+## 7. 多模态缓存规则与已修根因
 
 多模态有两套独立缓存：
 
 1. 文本/KV Prefix：L1/L2/L3/MISS；
 2. Vision embedding：Vision L1 命中/未命中/恢复/编码。
 
-当前已确认的根因：
+以下是已定位并修复的历史根因，不能当作当前 P0 仍未完成：
 
 - 纯文本 L1 页使用普通页 key；
 - 多模态页使用 `qwen35-image-prefix-v1`；
 - 图片位于候选缓存前缀之后时，SSD `Prefix()` 不把后续 image span 加入候选 key；
 - 因此同一文本前缀可能出现纯文本 L1 不命中、L3 SSD 命中。
+- 页 key 修正后，Qwen3.5 线性状态 snapshot 仍按完整 `mediaPageKeys` 向量身份比较；尾部追加图片会使前置文本快照被拒绝，导致可用 L1 长度误归零。`22611e85` 增加独立 snapshot prefix identity，将捕获、L1/L2 finder、SSD Import 接到同一规则。
 
 实现要求：
 
 - 图片在缓存前缀之后、位置仍是普通文本位置时，前置页继续使用纯文本 L1 key；
 - 图片页及图片之后继续使用多模态 key；
 - user/debug 显示 Prefix 层命中和 Vision 层命中，不能合并成一个“图片命中”。
+
+本项实现已在 `22611e85` 完成，受控短跑及用户真实图片请求证据见第 11 节。它没有修复第 8 节的速度统计，也不代表全部缓存分层/观测显示合同已验收。
 
 ## 8. 速度口径
 
@@ -190,13 +193,14 @@ Python callback 和请求总平均速率只作为单独标注的诊断字段，�
 - 源码：`/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015`
 - 分支：`fix/pstate-accesslog-silent-20261015`
 - 多模态 P0 实现 checkpoint：`22611e85`（修正多模态前置文本快照身份）。
-- 文档口径 checkpoint：`5050fc30`；更早合并 checkpoint 为 `a4bf096f`。
+- 相关测试 checkpoint：`561950d1`；此前完整回退 checkpoint：`11aa3628`。
+- 最新交接文档提交以当前分支 `git log -1 --oneline` 为准；文档提交不代表新的产品实现。父基点为 `eff034157332565b4a9e845159bd784b908a7b9f`。
 - build：`/mnt/nvme/LLM/0925/build/request-observability-20261016`
 - P0 动态库 SHA256：`cb5e0bf05ee483f4477e46e227295f0d74ea08333586cd4d3fe621c030a2e440`
 - 最新完整构建日志：`/mnt/nvme/LLM/0925/logs/build-multimodal-p0-20261017T004350Z.log`；构建收据为同名 `.json`。用户明确要求在原目录再次构建，本次是增量构建，库 SHA256 不变；没有需要重编译的源码。
 - 构建：SM75、`make -j36 fastllm_tools`、`[100%] Built target fastllm_tools`、`error_count=0`。
 
-当前用户限定的批次只处理多模态 P0：追加图片后，仍在 L1 的前置文本不得因图片加入而错误退到 SSD；不得以额外预填充、SSD 读、GPU 同步或大块复制换取命中。不在本批次扩展速度或其他观测功能。
+已完成的 P0 批次只处理多模态追加图片后前置文本误走 SSD；不得以额外预填充、SSD 读、GPU 同步或大块复制换取命中。本轮仅更新交接文档。原生推理速度仍是未完成的下一待办，不得把 P0 阶段的临时范围限制当作永久禁止继续速度修复；具体接续按第 12、14 节和新窗口用户指令执行。
 
 P0 已实现并通过原有无 GPU 验证：
 
@@ -227,7 +231,7 @@ P0 已实现并通过原有无 GPU 验证：
 
 三个图片请求均无 `request-restore-begin`，没有重新读取 SSD 恢复前缀。换图没有复用包含旧图片的页，按真实 image span 页边界验证。首次 L3 记录为 `source_tier=L3 promoted_to=L1 source_tokens=3072 effective_reused_tokens=3072 lookup_ms=1.435 restore_ms=415.423 read_mib_s=375.731 restore_tokens_s=3132.587`。
 
-原始证据在实测目录的 `candidate/` 下：`candidate-restart-only-raw.log`、`candidate-restart-only-server.log`、`candidate-restart-only-terminal.log`、`candidate-restart-only-loaded-library.json`、逐请求 `p0-restart-*-result.json`。raw/server 均无 ANSI。隔离自有服务已停止，显存全部释放；用户生产服务未操作。
+原始证据在实测目录的 `candidate/` 下：`candidate-restart-only-raw.log`、`candidate-restart-only-server.log`、`candidate-restart-only-terminal.log`、`candidate-restart-only-loaded-library.json`、逐请求 `p0-restart-*-result.json`。受控 raw/server/colorizer raw 逐字节一致且无 ANSI，终端副本有颜色。隔离自有服务在该次验收结束时已停止；这不代表之后用户没有自行启动服务。总命令日志没有 stdout 时，应查 actions、子进程原始日志、exit code 和 verdict，不得用空文件推断未执行。
 
 用户自行部署后的真实图片请求证据：
 
@@ -238,6 +242,14 @@ P0 已实现并通过原有无 GPU 验证：
 - Vision `hit=0`，图片处理耗时 3121.867 ms；前置文本继续命中 L1。请求正常 EOS，`status=ok output_tokens=521 elapsed_ms=11533.9`。
 - 同一 L1 结果重复打印两次属于已知日志缺口，实际复用仍为 39936，不将其累加。
 - 本轮只核对用户已有日志并保存本地 Git checkpoint，没有新推理、构建、服务操作或产品代码修改。
+
+最新服务现场只读快照（2026-10-17 01:19 UTC / 09:19 Asia/Taipei）：
+
+- 用户原日志证明 PID 185227 曾于 08:59:51 ready，使用 818688-token 池和第 13 节原 SSD；用户服务实际曾启动/重启，不能继续沿用初始交接的“服务未重启”。
+- 现场检查时 `/proc/185227` 已不存在，没有检测到 FastLLM server/colorizer，8080/18080 无监听，GPU 0–9 显存与利用率均为 0。
+- 用户日志最后修改为 09:07:53，未见正常 shutdown 尾行，停止原因未知；不能写成已证实崩溃或由本代理停止。
+- 磁盘动态库 SHA256 仍为本节值。受控验收进程有加载映射证据；用户进程已退出，无法补查其历史映射，不能用磁盘文件哈希冒充历史进程映射。
+- 证据：`/mnt/nvme/LLM/0925/logs/handoff-scene-audit-20261017/scene-read-only.log`、`artifact-integrity-and-recent-logs.json`、`latest-user-debug-log-audit.json`。以上是时间快照，接手必须重新只读检查，不自动启动/停止服务。
 
 状态边界及历史记录：
 
@@ -263,14 +275,17 @@ P0 已实现并通过原有无 GPU 验证：
 
 用户要求：可合并的不冲突改动必须一次完成；可合并的测试/控制/变量必须一次验收；不得一点一点拆分浪费 token。
 
-下一窗口必须按此顺序：
+本轮只完成文档交接，不进行剩余功能实现或验证。下一窗口接续时按此顺序：
 
-1. 读取本文件、AGENTS、TASK_STATUS、handoff、next-window prompt 和 actions.jsonl；
-2. 当前多模态 P0 的 debug 功能短跑已经通过，先读取第 11 节证据，不重复已完成的同一路径；
-3. 产品源码仍为 `22611e85`，新增往返 T0 已在最新授权下通过；无产品变化不重复构建；
-4. 用户自行部署使用第 13 节原命令，保留同一 SSD 根目录和原日志路径。其他观测功能或性能门禁需按用户后续明确范围处理，不自动扩展；不重复旧性能失败路径、不放宽阈值，不把当前短跑称为零性能损失证明；
-5. 阶段汇报并提交中文 Git checkpoint；
-6. 失败、无有效进度或预见性失败立即汇报并停止。
+1. 先读父级/源码 `AGENTS.md`、本文件、`AGENT_HANDOFF.md`、`TASK_STATUS.md`、handoff、next-window prompt 和 actions；actions 文件很大，应流式定位本任务相关历史与最新记录，不能将整份输出消耗上下文。每次读取/命令/写入都先落盘留痕。
+2. 执行 `git status --short --branch`、`git diff --check`、`git log -5 --oneline`，核对源码、分支、已有提交和用户改动。只读检查实际服务/端口/GPU/库路径，区分历史快照与当前现场，不自动重启或停止进程。
+3. 多模态 P0 视为已有实现和证据；除后续源码变化触及相关路径，不重复该批测试。优先接续用户明确尚未完成的原生推理速度显示；具体锚点和关联测试陷阱见第 14 节。其他待办依新窗口用户指令收敛，不能把交接本身当作授权一次改完所有未完成项。
+4. 源码自审查先确定完整且最小的可合并批次；可一起完成且不冲突的实现/测试不得拆成多轮。真实提交 token 计数、单调生成窗口、Python/native 字段分离及必要关联测试应作为同一逻辑变更。不得为命中或显示增加额外模型计算、GPU 同步、SSD 读取或大块复制。
+5. 自审确认后才构建：使用既有 build，起构建前确认同目录无其他构建，显式 SM75，`make -j36 fastllm_tools`；保留完整日志、错误计数、真实重编/增量状态和库 SHA256。无源码变化不重复构建。
+6. 实机前记录可提前复现判定；可在 host/T0 复现的先做，必要 GPU 路径采用压缩 T1/最小短跑。测试输入只从 `/mnt/nvme/LLM/0925/测试` 读取并先记录哈希/大小/mtime/解析范围；各根目录用途不得混用。完成获准范围内不冲突的一次性验收，逐项区分“已实现/已验证/未验证”。
+7. 用户部署只用第 13 节原命令。隔离验证命令、8192 容量和专用 SSD 都不是用户部署命令；不得换用户 SSD、改原 r8 路径或用包装脚本替代直接命令。
+8. 阶段性汇报并保存中文本地 Git checkpoint，不 push。失败、重复失败、无有效进度或预见性失败立即汇报并停止；不重试同一失败路径。真正存在需要用户决定的口径/阈值/性能冲突时停下来，不能自行拍板；已经授权和取消的事项不重复询问。
+9. 旧 `+0.734%` 严格性能门禁仍失败，不能原样重跑或降低阈值，不能将新功能短跑通过写成零性能损失。后续需要性能验证时，先明确验证方案；如需改变用户既定门禁，必须由用户决定。
 
 禁止 reset、clean、push、修改 `fastllm/master`、覆盖旧 build/SSD、跑 147456/256000 长跑或扩展无关功能。
 
@@ -340,3 +355,39 @@ XDG_CACHE_HOME=/mnt/nvme/LLM/0925/build/request-observability-20261016/xdg-cache
   --raw-log /mnt/nvme/LLM/0925/logs/debug-user-deploy-20261016-r8.raw.log \
   --tty /dev/tty
 ```
+
+## 14. 未完成工作的源码锚点与证据复用
+
+以下位置基于产品 `22611e85`，行号只作定位提示，接手后用 `rg` 确认实际代码。这里记录问题与约束，不表示本轮已经修复。
+
+### 14.1 下一待办：原生推理速度显示
+
+| 源码位置 | 已确认缺口 |
+| --- | --- |
+| `src/models/qwen3_5.cpp:25901` 附近 | 在 partial prefill 和 EOS/stop/output-limit 过滤前按 `acceptedTokenLists.size()` 统计，不能当真实提交输出数；实际入队、写 allTokens/curTokens 的路径在约 26000 行 |
+| `src/models/basellm.cpp:31`、37–86、510 附近 | 现有进度计数/报告与 prefill 共用窗口，handle 创建即起表；生成阶段计时尚未独立 |
+| `src/models/basellm.cpp:2770` 附近 | 通用路径也在后续 EOS 过滤之前统计 |
+| `tools/fastllm_pytools/request_progress.py:244` 附近 | Python callback `output_tokens_s` 仍别名为 `decode_tokens_s` |
+| `tools/fastllm_pytools/request_progress.py:285` 附近 | 完成时的 `output_tokens_s` 是全请求平均，不能当 native decode |
+| `test/api/test_request_progress.py:25` 附近 | 旧测试仍断言错误别名，通过不代表原生速度正确；实现修正必须同步正确的测试预期 |
+
+修复必须符合第 8 节：只计真实接受并提交的 token，排除未接受草稿、EOS/停止控制及未完成 prefill 占位结果；保留同源原始计数和单调时间窗口；prefill/SSD/加载分开；Python callback、native decode、请求平均各自明确来源。不能靠改名字掩盖 native 底层计数/计时问题，也不能自行恢复 SSE 方案。边界真相不明时先定位，不猜测或打印伪造的 0。
+
+### 14.2 其余已知实现缺口
+
+- `src/models/qwen3_5_persistent.inc` 的 Prepare/Restored：L1 结果重复事件、混合来源账本被旧路径覆盖及状态传播，仍需收尾；不能粗暴禁用更长 SSD 而增加后段 prefill。
+- `src/models/qwen3_5_spill.inc`：busy/disabled/incomplete、分段来源、duplicate/gap 和提升重试的完整链路仍需核对；同页不同组件分处 L1/L2 时，不能把不一致账本宣称为精确来源分账。
+- `include/utils/prefix_cache_logging.h`：user 白名单位于 native 事件产生侧，完整 raw/user 投影合同仍有缺口；公开 ID 字段名和早期请求注册时序也待统一。
+- `tools/fastllm_pytools/terminal_colorizer.py`：user 的加载阶段 ready gate 和三态透传待收尾。
+- `tools/fastllm_pytools/openai_server/fastllm_completion.py`：native launch 与 request ID 注册时序、tool_call/request_finished 顺序待核对。
+- Vision restore 旧文案 `L1(GPU/RAM)` 不能证明 GPU 驻留；实际 embedding host cache 应按真实来源命名，不能为了显示修改计算或搬运路径。
+
+### 14.3 已有验证及不能直接复用的命令
+
+- 五组 host 文件测试：`test_terminal_colorizer.py`、`test_request_progress.py`、`test_pstate_controller.py`、`test_prefix_cache_logging.py`、`test_image_embedding_cache.py`；收据在第 11 节。原先逐文件运行通过；`unittest test.api...` 的包导入方式曾失败，不重试该导入路径。旧测试预期不覆盖新的速度合同。
+- 实际 finder / SaveLoad 往返 T0 命令（仅在相关源码变化后需要重验时使用）：`/home/sy/miniconda3/envs/fastllm5/bin/python -B test/api/test_qwen35_snapshot_source_t0.py`，工作目录为当前源码。脚本内部使用 `make -j36`，产物位于固定 build 的 `host-probes/source-finder/<唯一tag>`，日志使用唯一 tag，不覆盖历史文件。
+- 往返 T0 首次 json11 `-Werror` 失败已经修正并在新授权下通过；目前仅第三方 `json11.o` 移除 `-Werror`，实际抽取生产代码的 probe 仍保留。成功编译日志：`/mnt/nvme/LLM/0925/logs/t0-snapshot-source-compile-20261017T004423Z-e7498dd6.log`；断言程序成功时 run 日志可为空，以 exit code 和第 11 节通过收据为准，不再把它描述为待复验。
+- `/mnt/nvme/LLM/0925/logs/validation-finish-20261017/p0_supervisor.py` 的 main 会自动启动 baseline/candidate perf、seed/restart 并新建 SSD，**不得直接作为新窗口入口运行**。已经通过的最小 P0 wrapper 为 `/mnt/nvme/LLM/0925/logs/validation-finish-20261017/p0_restart_only_20261017.py`，同样不能无变化重复执行；它也不能替代原用户部署命令。
+- 受控 P0 SSD 是 `SSD/p0-live-remaining-20261017-candidate`，用户部署 SSD 是第 13 节的 `SSD/qwen38-observability-off-compat-20261016`。二者不能混用，不能因测试便利切换用户缓存现场。
+
+最终阶段交付要分别给出产品/测试/文档 commit、build 与动态库 SHA256、完整构建日志、host/T0/T1/实机证据、真实字段及来源、未完成项、实际服务操作情况和完整直接部署命令。不将取消功能列为待拍板，不将文档更新或旧通过记录写成新实现/新验收。

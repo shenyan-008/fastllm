@@ -1,7 +1,9 @@
 # 观测合同指针
 
-唯一权威的 off/user/debug 方案、实施计划和验收合同已合并到：
+唯一权威的方案、实施计划、验收合同和最新事实：
 
-[`docs/request-observability-contract-20261016.md`](request-observability-contract-20261016.md)
+[`request-observability-contract-20261016.md`](request-observability-contract-20261016.md)
 
-本文件不再重复定义方案；历史内容保留在 Git 历史中。
+当前状态见第 11 节，后续顺序见第 12 节，用户确认的完整原部署命令见第 13 节，未完成源码锚点与证据复用规则见第 14 节。
+
+本文件不重复定义合同；历史原型不作为当前状态。尤其不能恢复旧 SSE 方案或 reasoning A/B 选择。多模态 P0 已验证，原生推理速度修复仍未完成。

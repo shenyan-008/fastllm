@@ -1,11 +1,17 @@
-# 当前接手入口
+# FastLLM 请求观测接手入口（2026-10-17）
 
-唯一权威方案、计划、模式合同和验收门禁：
+唯一权威方案：[`docs/request-observability-contract-20261016.md`](docs/request-observability-contract-20261016.md)。
 
-[`docs/request-observability-contract-20261016.md`](docs/request-observability-contract-20261016.md)
+先读父级与本目录 `AGENTS.md`，再读唯一方案及 [`TASK_STATUS.md`](TASK_STATUS.md)、[交接状态](docs/request-observability-handoff-20261016.md)、[新窗口提示词](docs/request-observability-next-window-prompt-20261016.md) 和 `/mnt/nvme/LLM/0925/logs/actions.jsonl`；每次行动先实时留痕。
 
-当前实现 checkpoint：`22611e85`；用户最新限定范围为多模态缓存 P0。
+源码：`/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015`；分支：`fix/pstate-accesslog-silent-20261015`。
 
-新窗口提示词：[`docs/request-observability-next-window-prompt-20261016.md`](docs/request-observability-next-window-prompt-20261016.md)。
+- 产品实现：`22611e85`；测试：`561950d1`；此前回退点：`11aa3628`。最新交接提交以 `git log -1` 为准，不能把文档提交说成新增产品修复。
+- 已完成：多模态追加图片 P0，含受控短跑与用户真实单图片请求的前置 L1 复用。
+- 下一待办：原生推理速度的可靠计数、计时、callback/native 来源区分，尚未修复；其他实现及验收缺口见唯一方案第 11、14 节。
+- 已取消：SSE 测速、reasoning/answer 分账；不再询问 A/B。
+- 本轮只更新文档，没有新增产品修改、构建、推理请求或服务启停。
 
-当前状态：最新授权下已在原目录构建，往返 T0 和多模态 P0 debug 最小实机通过；隔离服务已停止。零性能损失尚未证明，其他观测功能未扩展。具体证据、部署命令及范围只读取唯一方案第 11、12 节。
+必须区分历史实测服务与当前服务现场：读唯一方案第 11 节最新带时间的现场快照，接手时再检查；不要自动运行旧 supervisor、重试旧性能门禁或更换用户 SSD。
+
+完整原部署命令在唯一方案第 13 节；后续实施顺序在第 12 节，源码锚点与证据复用限制在第 14 节。其他入口只记录指针和状态，不另行定义方案。

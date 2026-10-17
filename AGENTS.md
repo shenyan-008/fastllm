@@ -4,7 +4,7 @@
 
 ### Available skills
 
-- git-commit-zh-split: 当用户要求提交代码、整理提交、准备 commit、拆分 commit、push，或指定提交与推送规范时使用。默认使用中文提交信息，将差异较大的改动拆分为多个提交；推送前先执行 fetch、stash、rebase、stash pop，再 push。 (file: /home/tf/codexworkspace/fastllm3/fastllm/.codex/skills/git-commit-zh-split/SKILL.md)
+- git-commit-zh-split: 当用户要求提交代码、整理提交、准备 commit、拆分 commit、push，或指定提交与推送规范时使用。默认使用中文提交信息，将差异较大的改动拆分为多个提交；推送前先执行 fetch、stash、rebase、stash pop，再 push。 (file: /mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015/.codex/skills/git-commit-zh-split/SKILL.md)
 - fastllm-triton-ops: 当需要在 FastLLM CUDA 后端添加、扩展、调试、验证或测速 Triton 生成的算子时使用，覆盖 Python 编译服务、cubin 缓存、C++ fallback 接入和验证流程。 (file: /root/github/newgit2/fastllm/.codex/skills/fastllm-triton-ops/SKILL.md)
 
 ### How to use skills
@@ -35,69 +35,42 @@
 - **禁止**为了调试/定位/回归去跑 147456 / 256000 这类长跑（浪费机时与电）。
 - 长跑（真实配置完整跑）**只允许用于最终验收，且只允许一次**；若验收失败，先回 T0/T1 复现定位，不许直接再跑一次长跑。
 - 详细配方与来历见 `/mnt/nvme/LLM/0925/EXPERIENCE.md`（`死点可前移公式` / `死点压缩配方` / `分层测试策略`）。
-## 请求观测最终合同（强制）
+## 固定目录规范（强制，用户 2026-10-13 指定）
 
-当前 FastLLM 请求观测必须遵守：
+- **构建目录固定为** `/mnt/nvme/LLM/0925/build`。所有 CMake build tree、编译产物和构建临时文件都必须位于该目录下；不得在 `fastllm` 源码目录或其他路径创建、复用构建目录。
+- **日志目录固定为** `/mnt/nvme/LLM/0925/logs`。构建日志、服务日志、测试日志、监控输出、命令记录和验收报告等运行产物统一写入该目录或其子目录；不得把新日志写入源码树、`build` 或其他临时位置。
+- **实机测试数据固定使用** `/mnt/nvme/LLM/0925/测试` 下的数据。实机测试的 prompt、样本、请求输入和基准数据必须从该目录读取；不得临时改用其他目录中的同类数据替代。
+- **启用 SSD 缓存时，缓存根目录固定为** `/mnt/nvme/LLM/0925/SSD`。`--prefix_cache_dir` 以及其他 SSD/磁盘缓存路径必须指向该目录或其专用子目录（例如 `/mnt/nvme/LLM/0925/SSD/<run-name>`）；不得使用 `runtime`、`/tmp`、源码树、`build` 或项目外路径存放启用中的 SSD 缓存。
+- 新建运行目录时应保留四个根目录的用途边界：构建只进 `build`，日志只进 `logs`，实机输入只从 `测试` 取，SSD 缓存只进 `SSD`。已有历史证据不迁移、不覆盖；后续命令和脚本按本规范执行。
 
-- `FASTLLM_OBSERVABILITY_MODE=off` 为默认，保持既有 FastLLM 行为、字段和输出顺序；运行时终端/日志文案统一使用英文，用户输入和模型对话模板不翻译。
-- `user` 是基于 raw/debug 原始时间线的显示投影，只提取真实缓存来源/命中 token、SSD 速度、预填充、解码/输出、工具、完成和错误数据并着色；不得自行推算、合并或伪造数值。
-- `debug` 必须保存并显示完整原始底层时间线，用于后续所有问题排查；原始事件不得被 user 过滤器提前删除、重排或改写。
-- `debug` 只从 `INFO:     Uvicorn running on ...` 行之后启用推理诊断；该行之前的模型加载、warmup、DFlash、KV、Prefix/SSD 和启动日志必须原样透传且不着色。
-- 加载阶段（模型、GPU、warmup、DFlash、KV、Prefix/SSD 初始化）在所有模式下原样透传；只在 ready 后生成 user 推理投影。
-- raw 事件必须保留 `seq`、单调时间、source、public request id、native handle（如有）和原始字段。
-- L1/L2/L3/MISS 必须显示真实来源、提升目标、有效复用 token；同一 token 不得重复计数；SSD 必须记录真实 lookup/read/restore/promote 耗时和速度。
-- prefill、native decode、API output、DFlash 和 scheduler 数据必须分开标注来源；tool_call 必须先于 request_finished。
-- 终端只改变颜色，`server.log`/raw 日志不得写入 ANSI。
-- 所有 FastLLM 运行时终端和日志文案必须为英文；中文只允许作为用户输入、模型输出或对话模板数据。
+## 行动留痕规范（强制，用户 2026-10-13 指定）
 
-完整合同：`docs/request-observability-final-contract-20261016.md`。
+- **每一次行动都必须实时落盘留痕**：执行命令、读取或修改文件、构建、启动或停止服务、测试、监控、清理和失败退出，都必须在行动发生时写入 `/mnt/nvme/LLM/0925/logs` 下对应的日志或 `actions.jsonl`；禁止事后补记、补造、回填或凭记忆重建记录。
+- **先记录、后执行**：涉及实机测试、构建、服务启动、缓存读写或任何会改变现场的操作，必须先落盘记录完整命令、工作目录、时间、分支/提交、构建目录、日志路径、GPU 映射、环境变量和预期结果，再执行；执行结束后立即追加真实退出码、停止原因、结果和资源收尾状态。
+- **测试数据必须单独记录来源**：每次测试都要实时记录实际读取的 `/mnt/nvme/LLM/0925/测试` 文件路径、文件大小、修改时间、SHA256、编码或解析方式、请求/样本范围及生成的输入清单。禁止先运行测试再补记数据来源，禁止用未记录或其他目录的数据替代。
+- **证据只认原始记录**：日志、命令记录、输入哈希、stdout/stderr、退出码和资源快照必须保留原始内容；失败、取消、中断、超时和未完成动作也必须即时记录，不得删除、覆盖或改写以后的历史记录。
+- **记录失败即停止相关动作**：如果动作前的留痕写入失败、日志路径不可用、测试数据哈希无法取得或记录与实际命令不一致，必须拒绝执行该动作，先修复记录链路；不得执行后再补救。
+## 请求观测任务：唯一权威入口（2026-10-17）
 
-## 当前修订：多模态、缓存账本和速度口径（2026-10-16）
+唯一方案、实现范围、验收合同与最新状态：
 
-以下规则是当前用户修正后的强制合同，覆盖旧原型中的含糊说法：
+[`docs/request-observability-contract-20261016.md`](docs/request-observability-contract-20261016.md)
 
-- `off` 默认关闭，保持原 FastLLM 行为、字段和顺序；不得因观测功能改变加载或推理。
-- `user` 是 debug/raw 的严格投影；`debug` 保存 ready 之后完整 raw timeline；加载阶段三态均原样透传。
-- L2 是 L1 的容量扩展。L1 前段 + L2 后段必须按来源段记录；`combined_local_tokens` 不能冒充 `l2_host_tokens`，提升到 L1 不能重复计数。
-- L2 查询必须记录 `ok|busy|disabled`、duplicate owner 和 first gap；try-lock 返回 0 不能被解释为真实未命中。
-- 多模态 L1 页键与纯文本 L1 页键当前存在 namespace 差异；SSD 候选可能仍匹配图片 span 之前的纯文本前缀。修复前不得把 L3 选择解释为 L1/L2 忙碌，必须记录 key namespace 和选择原因。
-- native decode、Python callback、请求总平均和 HTTP/SSE 实际发送速度必须分开；当前 52–99、约24、73.98 不能标为同一种“用户输出速度”。
-- 思考 token、回答 token、总输出 token必须有真实分段来源；当前 `reasoning_tokens=0` 不是已测量事实，不能显示为真实思考 token数。
-- native 事件要在产生时记录墙上 UTC 时间，同时保留 monotonic 时间；colorizer 不得用到达时间冒充事件时间。
+- 产品实现 checkpoint：`22611e85`；此前完整回退 checkpoint：`11aa3628`。最新交接文档以当前分支 HEAD 为准。
+- 多模态追加图片导致前置文本误走 SSD 的 P0 已修复，受控短跑和用户真实图片请求均已验证。
+- 原生推理速度显示的计数、计时和 Python callback 字段分离**尚未实现、尚未验收**；它是待继续工作，不能把多模态阶段的临时范围限制解释为永久取消速度修复。
+- SSE 写出测速、reasoning/answer token 分账已按用户要求取消；不得再次要求 A/B 选择，不得自定义边界或伪造数值。
+- 本轮仅文档交接；接手工作按新窗口用户指令和唯一方案第 12、14 节进行，不因读到旧说明自动构建、测试或重启。
+- 完整原部署命令只在唯一方案第 13 节。保留原 SSD、原 r8 日志、GPU 映射和 8080 端口；直接提供命令，不改为包装脚本，不更换缓存现场。
+- 服务状态必须重新只读检查。历史隔离服务停止、用户曾自行启动、当前检查未运行是不同时间的事实；不能混写。
+- 禁止修改 `/mnt/nvme/LLM/0925/fastllm/master`、覆盖 `/mnt/nvme/LLM/0925/build/fastllm-master-pstate-20261014`、覆盖历史证据、reset、clean、push 或长跑定位。
 
-## 新窗口权威交接修订（2026-10-16 r2）
+当前源码与构建目录分离，构建时必须显式指定当前源码路径，沿用既有 Cache：
 
-本节覆盖本文此前的旧原型状态，必须作为新窗口的当前事实源。
+```bash
+cd /mnt/nvme/LLM/0925/build/request-observability-20261016
+cmake -DCMAKE_CUDA_ARCHITECTURES=75 /mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015
+make -j36 fastllm_tools
+```
 
-### 当前版本与构建
-
-- 源码：`/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015`
-- 分支：`fix/pstate-accesslog-silent-20261015`
-- 阶段 checkpoint：`1c137a7a`（保存当前请求观测修复快照，未声明最终验收）
-- 构建：`/mnt/nvme/LLM/0925/build/request-observability-20261016`
-- 构建约束：`CMAKE_CUDA_ARCHITECTURES=75`、`make -j36 fastllm_tools`
-- 最新动态库 SHA256：`6a972472dc84906844b0a50a503165c7b5c64d7159e2eb7e5db09f64d18c14a8`
-- 构建目标通过，`error_count=0`；当前运行服务尚未重启，不能把新库行为当成已实机验收。
-
-### 当前 checkpoint 已实现
-
-1. 图片位于缓存前缀之后且位置仍是普通文本位置时，前置页使用纯文本 L1 key；图片页及其后续页保留多模态 key。
-2. L1/L2 查询记录 `l1_resident_tokens`、`l2_host_tokens`、`combined_local_tokens`、`l2_query_status`、duplicate page 和 first gap；合并长度不再直接冒充纯 L2。
-3. native/Python raw event 在产生时增加 `timestamp_utc`，保留 monotonic 时间。
-4. user 投影放行 Vision encode、lookup、hit/miss、restore、encode-end 真实事件。
-5. 无 GPU 多模态 key probe、terminal colorizer、request progress、P-State、prefix-cache host tests 已通过。
-
-### 已拍板与仍待拍板
-
-- **已拍板**：输出速度采用服务器 SSE 写出边界统计。字段必须明确标为 server-side SSE/write-boundary，不能声称是客户端网络 ACK 速度；当前 native 52–99、Python callback 约24、request total average 73.98 仍不得混称。
-- **仍待拍板**：思考 token/回答 token统计口径。必须在原生 token-ID 分账与 `reasoning_content` tokenizer 文本计数之间由用户选择；在选择前不得实现或显示 reasoning 数字。
-
-### 下一步唯一顺序
-
-1. 新窗口先读本节及 `AGENTS.md`、`TASK_STATUS.md`、final contract、handoff、next-window prompt。
-2. 先向用户确认 reasoning token 口径；没有选择就停止，不改代码。
-3. 选择确定后，把 SSE 写出边界和 reasoning/answer 分账作为同一批最小改动实现。
-4. 一次性完成 host tests、T0/T1、最小图片实机验收和 raw/user/debug/off 矩阵；不拆成可合并却分散的多轮验收。
-5. 阶段性汇报并提交新的中文 Git checkpoint；未通过就停止并汇报，不重复预见性失败。
-
-禁止：重启当前旧服务、直接长跑 147456/256000、修改 `fastllm/master`、reset/clean、扩展无关功能、把未知速度或 reasoning token 猜成 0。
+任何动作先写 `/mnt/nvme/LLM/0925/logs/actions.jsonl`，源码自审查完成后才构建，失败或预见性失败立即报告并停止，不重试同一失败路径；阶段结束保存中文本地 Git checkpoint。
