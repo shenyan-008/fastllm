@@ -4,10 +4,8 @@
 
 [`docs/request-observability-contract-20261016.md`](docs/request-observability-contract-20261016.md)
 
-当前 checkpoint：源码 `1c137a7a`，文档合并 `a4bf096f`。
+当前实现 checkpoint：`22611e85`；用户最新限定范围为多模态缓存 P0。
 
 新窗口提示词：[`docs/request-observability-next-window-prompt-20261016.md`](docs/request-observability-next-window-prompt-20261016.md)。
 
-当前未完成：原生推理输出速度的计数/计时与投影修复、缓存分层显示的完整验收、新库最小实机验收。审计已发现原生进度统计位置和 Python decode 别名缺口，尚未修复。
-
-用户最新口径、已取消功能和失败即停规则以唯一方案为准。本次审计停止于缺口记录；没有构建或重启服务。
+当前停止状态：身份修复已构建且原 host/T0 通过；新增持久化往返探针编译配置错误已修正但未重跑，追加图片实机验收未完成。具体证据及下一步只读取唯一方案第 11、12 节。本轮没有重建产品库或启动服务。

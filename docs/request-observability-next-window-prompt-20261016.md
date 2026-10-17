@@ -8,8 +8,8 @@
 
 再读：`AGENTS.md`、`TASK_STATUS.md`、`docs/request-observability-handoff-20261016.md` 和 `/mnt/nvme/LLM/0925/logs/actions.jsonl`。
 
-当前源码 checkpoint：`1c137a7a`；文档合并 checkpoint：`a4bf096f`；build：`/mnt/nvme/LLM/0925/build/request-observability-20261016`；库 SHA256：`6a972472dc84906844b0a50a503165c7b5c64d7159e2eb7e5db09f64d18c14a8`。
+当前实现 checkpoint：`22611e85`；用户限定当前只处理多模态追加图片后前置文本 L1 错误退到 SSD 的 P0。
 
-用户最新功能范围和速度定义以唯一方案第 8、9 节为准。不要再问 reasoning token A/B 选择，不要继续 SSE 测速。当前任务停在原生进度统计位置和 Python decode 别名缺口，尚未修复，尚无新构建或服务重启。
+先读唯一方案第 11 节的真实停止状态：身份修复已构建，原 host/T0 通过，新增持久化往返探针首次编译失败、配置已修正但未重跑，图片实机验收未完成。不要将更长 SSD 补后段一概改为额外 prefill；不要重复旧性能失败路径。
 
-后续实施与一次性验收矩阵按唯一方案第 12 节执行。禁止拆分可合并的改动/验收，禁止重试预见性失败，禁止修改 `fastllm/master`、reset、clean、push、长跑和无关扩展。
+build、SHA256、日志及后续最小验收以唯一方案第 11、12 节为准。禁止扩展速度、SSE 或 reasoning/answer 功能，禁止修改 `fastllm/master`、reset、clean、push 和长跑。

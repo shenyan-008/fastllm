@@ -189,28 +189,33 @@ Python callback 和请求总平均速率只作为单独标注的诊断字段，�
 
 - 源码：`/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015`
 - 分支：`fix/pstate-accesslog-silent-20261015`
-- 源码阶段 checkpoint：`1c137a7a`
-- 文档合并 checkpoint：`a4bf096f`；本节后的最新口径以当前用户修订为准。
+- 多模态 P0 实现 checkpoint：`22611e85`（修正多模态前置文本快照身份）。
+- 文档口径 checkpoint：`5050fc30`；更早合并 checkpoint 为 `a4bf096f`。
 - build：`/mnt/nvme/LLM/0925/build/request-observability-20261016`
-- 最新动态库 SHA256：`6a972472dc84906844b0a50a503165c7b5c64d7159e2eb7e5db09f64d18c14a8`
-- 构建：SM75、`make -j36 fastllm_tools`、目标通过、error_count=0。
+- P0 动态库 SHA256：`cb5e0bf05ee483f4477e46e227295f0d74ea08333586cd4d3fe621c030a2e440`
+- 完整构建日志：`/mnt/nvme/LLM/0925/logs/build-p0-identity-only-20261017.log`。
+- 构建：SM75、`make -j36 fastllm_tools`、`[100%] Built target fastllm_tools`、`error_count=0`。
 
-已实现并构建：
+当前用户限定的批次只处理多模态 P0：追加图片后，仍在 L1 的前置文本不得因图片加入而错误退到 SSD；不得以额外预填充、SSD 读、GPU 同步或大块复制换取命中。不在本批次扩展速度或其他观测功能。
 
-- 多模态前置 L1 key 修复；
-- L1/L2 candidate 和分段账本；
-- L2 busy/duplicate/gap 状态；
-- native/Python UTC 时间；
-- Vision user 事件投影；
-- 相关 host tests 和无 GPU key probe。
+P0 已实现并通过原有无 GPU 验证：
 
-尚未完成：
+- 独立 snapshot identity 使图片位于候选之后时匹配已有文本快照。
+- 图片在候选内时仍严格匹配图片 key、位置、摘要、token、provenance 和 MTP/DFlash 状态。
+- 捕获、L1 finder、L2 finder 和 SSD Import 使用同一身份规则；查询不重新哈希、不分配、不读 SSD、不增加 GPU 同步或大块复制。
+- identity host probe、实际生产 finder 抽取 T0、既有五组 host 文件测试通过；收据：`/mnt/nvme/LLM/0925/logs/host-p0-batch-receipt-20261017.json`。
 
-- 新库重启后的图片实机验收；
-- native decode 计数、计时窗口和 user/debug 原始字段一致性审计与验收；
-- 当前审计已发现：Qwen3.5 进度在 EOS/停止控制 token 过滤和部分预填提交判断之前统计 `acceptedTokenLists.size()`；Python callback 进度仍将自身速率别名为 `decode_tokens_s`。这些缺口未修复，不能宣称当前速度真实可靠。
+本轮自审纠正：现有 `Prepare()` 已先查询本地 L1/L2，排除长度不超过本地候选的 SSD；导致本次 P0 的是有效 L1 长度被身份检查错误归零。更长 SSD 的 Import 会 pin 并复用重叠 L1 页、跳过重叠 H2D。不能把 `localLength > 0` 改成无条件提前返回，否则可能把 SSD 可恢复的后段变为额外 prefill。该粗暴策略未实施；不将现状宣称为“任意短 L1 都禁止更长 SSD”的严格顺序验收通过。
 
-已取消：SSE 写出测速、reasoning/answer token 分账。当前服务未重启；本次 SSE 未提交改动已撤回，未进入动态库。
+尚未完成及本轮停止原因：
+
+- 图片实机验收尚未完成，不能声明 P0 已解决。此前只完成 text seed；`/mnt/nvme/LLM/0925/SSD/p0-live-remaining-20261017-candidate` 的 3072-token checkpoint 已 durable，原始关停日志为 `durable=3 failed=0`。只读 immutable SQLite 会忽略 WAL，不能据空表判断 seed 不存在。
+- 既有配对 HTTP 墙钟中位耗时增加约 0.734%，严格门禁失败，不能据此证明 native decode 因果退化，也不能宣称零性能损失；原始证据：`/mnt/nvme/LLM/0925/logs/p0-precise-scope-20261017/strict-performance-gate.json`。没有重跑该失败路径。
+- 新增 Save/Load 序列化往返、张量消费后保留 spans 的无 GPU 探针，首次编译失败：测试配置把第三方 json11 的 `range-loop-construct` 警告升级为错误，退出码 2。原始日志：`/mnt/nvme/LLM/0925/logs/t0-snapshot-source-compile-20261017T003908Z-028bb01f.log`。
+- 已将第三方编译与探针自身的 `-Werror` 分开，未重新编译或运行；增补探针状态为待验证。按失败即停规则，本轮未重试、未重建产品库、未启动 GPU 实测。
+- 本轮未启动服务；此前自有验收服务已停止。未修改 `fastllm/master`、旧 build 或旧 SSD。
+
+完整请求观测任务仍有 native decode 计数/计时、缓存显示等缺口，未纳入当前 P0 批次。SSE 写出测速、reasoning/answer 分账保持取消。
 
 ## 12. 一次性实施与验收顺序
 
@@ -219,9 +224,9 @@ Python callback 和请求总平均速率只作为单独标注的诊断字段，�
 下一窗口必须按此顺序：
 
 1. 读取本文件、AGENTS、TASK_STATUS、handoff、next-window prompt 和 actions.jsonl；
-2. 依据用户最新定义，只审计和修复原生推理输出速度及缓存真实来源显示；reasoning/answer 与 SSE 测速不做；
-3. 在同一批最小改动中完成原生计数/计时、Python 诊断来源区分及 user/debug 投影；
-4. 一次性安排 host tests、T0、压缩 T1 和最小图片实机验收矩阵；实机前先记录可提前复现判定；
+2. 以用户最新限定的多模态 P0 为范围；先处理第 11 节真实停止状态，不能重复旧性能失败路径或默认重跑完整矩阵；
+3. 增补探针的第三方编译配置已修正但未验证。产品源码仍为已构建的 `22611e85`；无产品变化不重复构建，不将待验证测试算作通过；
+4. 获准继续验收后，合并不冲突的必要 host/T0 与最小图片短跑。实机前记录提前复现判定：身份/finder/序列化应先在 CPU 复现，真实 Import、页池和恢复后追加图片才需要 GPU；最小顺序为隔离重启、同一 text-A 从 SSD 恢复、同一真实 assistant 历史追加图 1、重复图 1、更换图 2。保留独立 raw、终端、加载库映射和 SHA256，证明原文本命中 L1 且同段不再 SSD 恢复；
 5. 阶段汇报并提交中文 Git checkpoint；
 6. 失败、无有效进度或预见性失败立即汇报并停止。
 
