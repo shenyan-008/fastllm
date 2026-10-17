@@ -1,5 +1,7 @@
 # FastLLM 请求观测接手入口（2026-10-17）
 
+最新接续先读[唯一方案第 18 节](docs/request-observability-contract-20261016.md)：用户拒绝结构化调试行，要求人类友好的核心显示；该 formatter 未实现。`965e48ea` 仅未接入原生计量头文件草稿，源码定位断言失败后停止，未构建/测试/启停服务。此前投影机制通过不能写成可读性通过；本批只读看到用户 PID330941/330942，旧 PID 只作历史。
+
 唯一权威方案与最新证据：[`docs/request-observability-contract-20261016.md`](docs/request-observability-contract-20261016.md)，当前实际 user 服务批次见第 17 节，构建见第 16 节，历史失败见第 15 节，完整原部署命令见第 13 节。
 
 源码 `/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015`，分支 `fix/pstate-accesslog-silent-20261015`。

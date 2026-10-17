@@ -522,3 +522,22 @@ user 投影的真实字段与来源：
 完整本批证据目录：`/mnt/nvme/LLM/0925/logs/user-mode-20261017T013751Z/native-user-live`。核心文件为 `authorized-live-plan.json`、`native-user-ready.json`、`native-user-loaded-processes.json`、`live-short-results.json`、`native-user-raw-slice.log`、`native-user-server-slice.log`、`actual-user-terminal.capture.txt`、`actual-user-terminal.plain.txt`、`actual-native-user-verdict.json`、完整直接 user 命令。每次操作仍先记 actions，退出码和主动 SIGTERM 原始记录保留。
 
 阶段结束保留 user server `319645` / colorizer `319646` 在 8080 运行，没有切回 debug。本批实测补齐“独立原生 user 环境没有启动”的缺口；native 速度计数/计时修复、L1/L2/L3 压力与多模态完整矩阵、早期 request ID 与 raw finish/tool 顺序仍未完成，不能宣称全部合同或零性能回退通过。旧严格性能失败不重试、不放宽；取消功能不恢复。
+
+
+## 18. 用户可读性纠正与原生速度草稿停止点（2026-10-17，未完成）
+
+用户在查看真实输出后指出，第 15–17 节实现仍暴露 `[fastllm-event]`、source/category/event、长 ID、候选诊断与 snake_case 字段，普通用户无法阅读。此前“投影验证通过”只证明选择/日志/颜色/原生 user 启动机制正确，不代表人类可读性已满足。当前用户要求已经明确：user 的数值仍全部来自同一套 debug/raw，但终端必须是人类友好的简短英文提示，保留原颜色；不能继续直接展示结构化调试行。
+
+用户指定核心内容为 L1/L2/SSD 实际命中 token、未命中 token、prefill/native tokens/s、SSD 读取 MiB/s 与恢复 tokens/s，以及独立的图片/视频缓存 HIT/MISS 和真实处理/恢复耗时。只显示实际记录的来源和数值，缺失值省略或 unknown；不能根据缺失事件补 0、合计、猜数或重新 tokenize。多模态与 Prefix 分开；候选查询、原始字段名、source/category/event 留在 raw/debug。完整公开 ID 可在开始显示一次，后续并发区分只用显示短编号，不把编号当成新指标。
+
+原生速度与必要显示作为同一批次规划。自审再次确认：native 计数仍在部分 prefill、EOS/stop/输出上限过滤之前；Python 按 callback 计数，`llm.py:3150` 附近 5 秒空 heartbeat 会被 `reporter.output(1)` 误记为首 token。用户给出的请求 `fastllm-Qwen3.8-27B-FP8-fbb25a6396254110b78c1825647dbc25` 中 Python first_token 先于实际 SSD 恢复和 Vision 处理，不能作为可靠 native 首 token。该问题尚未修复。
+
+本批试图写入源代码时，定位保护断言在 `int chunkedPrefillToken = -1` 必须唯一的检查上失败，立即停止，无重试、无构建、无测试、无服务启停。失败不是推理或编译结果；是源码编辑保护中止，不能记成新功能完成。原始日志 `logs/user-mode-20261017T013751Z/20261017T024541Z-implement-native-generation-metrics-b736d2.log`，完整脚本实时保存在 actions 的 action_stdin，收据 `core-display-native-edit-failure.json`。
+
+- 未完成草稿 checkpoint：`965e48ea`，只增加 `include/utils/native_generation_metrics.h` 与 `basellm.h` 内状态/函数声明，未接入 cpp 或任何执行路径，未验证，不能部署。
+- 人类友好 formatter 尚未实现；原生速度尚未接入或验收。当前停止于此，不把头文件草稿说成实现。
+- 当前磁盘/运行库仍为上一已构建库 `3194cae73d2cf9a9d9578111f71870b344a86ca36e7ed2eb9a89254505f33f44`。本批没有将草稿构建或复制到用户服务。
+- 本批只读现场看到用户另行启动的 server `330941` / user colorizer `330942`（8080，原 SSD/r8 日志）；此前本代理 `319645` 只是历史快照，不能继续写成当前 PID。本批没有操作任何服务。
+- 接续必须先检查 Git、定位当前函数内的精确修改边界，按用户新授权恢复；避免再次用不唯一的全文件文本锚点。先完整自审再一次性实现 user 可读显示、原生真实提交计数/计时和 callback 来源区分，host/T0 先行，不重复 P0 或旧性能失败路径。
+
+SSE 写出测速与 reasoning/answer 分账仍取消，原 SSD/GPU/容量/日志和颜色规则保留。当前 user 的人类可读显示与 native 速度仍未完成。
