@@ -108,6 +108,11 @@ int main(int argc, char **argv) {
 
     unsigned long long payload = 0;
     for (const std::string &object : objects) payload += object.size();
+    // 顺序/内容指纹：把 outHashes 按序拼起来再取摘要，用于基线与候选逐字节比对。
+    std::string joinedHashes;
+    joinedHashes.reserve(hashes.size() * 64);
+    for (const std::string &hash : hashes) joinedHashes += hash;
+    const std::string hashOrderDigest = fastllm::DiskPrefixCache::Digest(joinedHashes);
 
     const char *threads = std::getenv("FASTLLM_PREFIX_CACHE_LOAD_THREADS");
     std::printf(
@@ -116,14 +121,15 @@ int main(int argc, char **argv) {
         "\"rchar_open\":%llu,\"rchar_load\":%llu,"
         "\"read_bytes_open\":%llu,\"read_bytes_load\":%llu,"
         "\"cpu_user_ms\":%.3f,\"cpu_sys_ms\":%.3f,\"maxrss_kb\":%ld,"
-        "\"load_threads\":\"%s\",\"store\":\"%s\"}\n",
+        "\"load_threads\":\"%s\",\"store\":\"%s\",\"hash_order_digest\":\"%s\"}\n",
         ok ? "true" : "false", error.c_str(), objects.size(), hashes.size(), payload,
         t1 - t0, t2 - t1,
         ioOpen.rchar - io0.rchar, ioLoad.rchar - ioOpen.rchar,
         ioOpen.read_bytes - io0.read_bytes, ioLoad.read_bytes - ioOpen.read_bytes,
         CpuMs(usage1, true) - CpuMs(usage0, true),
         CpuMs(usage1, false) - CpuMs(usage0, false),
-        usage1.ru_maxrss, threads != nullptr ? threads : "(default)", root.c_str());
+        usage1.ru_maxrss, threads != nullptr ? threads : "(default)", root.c_str(),
+        hashOrderDigest.c_str());
 
     if (evict) EvictFromPageCache(root + "/v4/control.log");
     return ok ? 0 : 1;
