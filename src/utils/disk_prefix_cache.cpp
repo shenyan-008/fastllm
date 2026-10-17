@@ -5881,8 +5881,12 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                     std::vector<Want> wants;
                     wants.reserve(hashes.size());
                     for (const std::string &hash : hashes) {
-                        if (fetched.count(hash) != 0) continue;
-                        if (prefetchedBytes.count(hash) != 0) continue;
+                        // 预取运行在独立线程：不能读主线程的 fetched/progress（有竞争）。
+                        // 只跳过已经预取过的对象；重复预取最多浪费一次读，语义不受影响。
+                        {
+                            std::lock_guard<std::mutex> lock(prefetchedMutex);
+                            if (prefetchedBytes.count(hash) != 0) continue;
+                        }
                         uint64_t offset = 0;
                         std::string locateError;
                         if (!impl->ObjectOffset(hash, &offset, locateError, catalog)) continue;  // 交给既有路径报错
@@ -5929,7 +5933,6 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                         for (auto &entry : map) out.emplace(entry.first, std::move(entry.second));
                     }
                 };
-                if (cancelled()) return;
                 std::vector<std::string> blockHashes;
                 blockHashes.reserve(end - begin);
                 for (size_t index = begin; index < end; ++index) blockHashes.push_back(blocks[index].objectHash);
@@ -5958,12 +5961,26 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                 // 预取只是加速：任何异常都不改变 Load 的语义与错误码。
             }
         };
-        size_t nextPrefetch = 0;
+        // 预取流水线（2026-10-17，B21）：消费窗口 N 的同时预取窗口 N+1。
+        // 原来"预取整窗 -> 消费整窗"串行，读取 6.69 s 里约一半是预取空等。
+        // 预取线程只写 prefetchedBytes（互斥保护），不读 fetched/progress。
+        std::thread prefetchThread;
+        size_t windowStart = 0;
+        auto schedulePrefetch = [&](size_t begin) {
+            if (begin >= blocks.size()) return;
+            const size_t end = std::min(blocks.size(), begin + prefetchWindowBlocks);
+            prefetchThread = std::thread([&, begin, end]() { prefetchRecords(begin, end); });
+        };
+        struct PrefetchJoinGuard {
+            std::thread &thread;
+            ~PrefetchJoinGuard() { if (thread.joinable()) thread.join(); }
+        } prefetchJoin{prefetchThread};
+        schedulePrefetch(0);
         for (size_t blockIndex = 0; blockIndex < blocks.size(); ++blockIndex) {
-            if (blockIndex == nextPrefetch) {
-                const size_t end = std::min(blocks.size(), blockIndex + prefetchWindowBlocks);
-                prefetchRecords(blockIndex, end);
-                nextPrefetch = end;
+            if (blockIndex == windowStart) {
+                if (prefetchThread.joinable()) prefetchThread.join();   // 本窗数据就绪
+                schedulePrefetch(blockIndex + prefetchWindowBlocks);    // 与消费重叠
+                windowStart = blockIndex + prefetchWindowBlocks;
             }
             const auto &block = blocks[blockIndex];
             std::string blockText;
