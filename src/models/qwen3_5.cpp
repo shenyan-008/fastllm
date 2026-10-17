@@ -10615,11 +10615,17 @@ namespace fastllm {
             if (RequiresDFlashPrefixSnapshot(context)) {
                 chunkSize = std::min(chunkSize, QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE);
             }
-            // A page-aligned prompt tail is not necessarily a prefill chunk
-            // boundary. Reusing it in a longer conversation would change the
-            // chunk shapes (and FP8/GDN rounding) compared with a cold request.
-            if (currentLen > context->inputTokens || chunkSize <= 0 ||
-                currentLen % chunkSize != 0) return false;
+            // Preserve the actual prefill chunk boundaries; a page-aligned
+            // tail alone is not a complete chunk (FP8/GDN is shape-sensitive).
+            // A restored prefix can end halfway through the cold-request
+            // chunk grid (for example 39936 % 2048 == 1024).  The new
+            // prefill chunks are still complete; their boundary is relative
+            // to the restored cache, not to token zero.  Checking the
+            // absolute length rejects every later checkpoint and pins
+            // reuse at the restored length.
+            const int restoredLen = std::max(0, context->cacheLen);
+            if (currentLen <= restoredLen || currentLen > context->inputTokens ||
+                chunkSize <= 0 || (currentLen - restoredLen) % chunkSize != 0) return false;
         }
         if (currentLen <= 0 || currentLen > (int)context->allTokens.size() ||
             currentLen % pageLen != 0) {
