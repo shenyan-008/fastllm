@@ -779,9 +779,9 @@ B02已从当前P0未修复项移入已完成范围；仍未完成的是L2压力/
 
 ## 25. 当前未闭环问题总数（2026-10-17，当前状态）
 
-按独立问题计算，当前还有 **15项** 未完全闭环；B01和B02的绝对分块门已修复，不再把已修复核心根因重复计数。
+按独立问题计算，当前还有 **16项** 未完全闭环；B01和B02的绝对分块门已修复，不再把已修复核心根因重复计数。新增B21为SSD恢复性能P0，见第26节。
 
-### 25.1 已确认但仍未闭环：9项
+### 25.1 已确认但仍未闭环：10项
 
 1. **B02残余生产时序**：核心快照发布门已修复，但用户原配置报告第二请求未新增命中、第三请求才命中约109568；缺第二/第三完整raw，后台发布/查询时序未定案。
 2. **B04**：raw底层Prepare/Restored重复事件仍未收尾。
@@ -792,6 +792,7 @@ B02已从当前P0未修复项移入已完成范围；仍未完成的是L2压力/
 7. **B14**：多图片的编号/来源、恢复、HIT和重新编码仍不够清楚。
 8. **B15**：Vision HOST/GPU真实层级文案和raw旧标签仍待纠正。
 9. **B20**：早期native事件的公开request ID注册顺序仍有缺口。
+10. **B21（P0性能）**：109568-token SSD总恢复仅522.233 tokens/s；直接L1发布重复扫描已修，生产抽取T0、产品构建和7168-token隔离GPU通过；用户长上下文端到端收益及读取侧瓶颈仍未闭环。
 
 B03、B06、B07、B08、B09、B13主体、B16、B17、B18、B19已在当前范围完成或受约束；B13的残余可读性归入B05/B11/B12/B14，不重复计数。
 
@@ -807,4 +808,87 @@ B03、B06、B07、B08、B09、B13主体、B16、B17、B18、B19已在当前范�
 
 - P01：旧严格HTTP耗时门禁约+0.734%失败；不重试、不放宽，不能宣称零性能回退。
 
-合计：**9 + 5 + 1 = 15项**。SSE写出测速、reasoning/answer分账保持取消，不计入未完成数量。当前完整证据和历史时态见第22–24节；本节是接手和汇报使用的唯一当前计数。
+合计：**10 + 5 + 1 = 16项**。SSE写出测速、reasoning/answer分账保持取消，不计入未完成数量。当前完整证据和历史时态见第22–24、26节；本节是接手和汇报使用的唯一当前计数。
+
+## 26. B21：SSD恢复性能P0（2026-10-17，最小修复进行中）
+
+### 26.1 事实与口径
+
+- 原请求为 `fastllm-Qwen3.8-27B-FP8-a2b4aaff55034db7809a9f656b5edd7c`，用户r8 raw日志本轮定位60017–60063行。原生结果为 `source_tokens=109568 read_mib_s=214.397 restore_ms=193207.231 restore_tokens_s=522.233`。
+- 总恢复速率反推约209.8秒，193.207秒属于读取结束后的Import窗口。剩余约16.6秒还可能包含调度等待，不能冒充裸SSD顺序读取测试。缓存命中不等于性能收益，不能用旧P0通过关闭B21。
+- 已核对PCIe Gen3 x4；约3.94 GB/s为编码后理论链路上限，有效带宽更低。未测裸盘持续速度，不能承诺4 GB/s，也不能把应用层214 MiB/s当SSD本体上限。
+- GDS改变搬运路径，不自动免除完整性校验；先前“校验全部移到后台”或“用了GDS就无需校验”的表述不作为方案。当前完整校验、身份、原子性和旧SSD兼容性全部保留。
+
+### 26.2 已定位根因与本批范围
+
+`src/models/qwen3_5_spill.inc::PublishDirectPagedPrefix()`原来在发布前、发布后及失败回滚时，按每个page/layer/side/rank身份重查整段前缀。P页、M个manager的成功路径有2×M×P次查询，每次最多遍历P页，形成O(M×P²)扫描，多模态额外页键还会放大哈希和字符串复制。
+
+本批最小修复：
+
+- 发布前、发布后分别每manager查询一次，结果仅在本次受锁保护的阶段使用，不跨请求缓存；逐页真实GPU页、generation、producer event和lease验证保留。
+- 回滚每manager查询一次，删除新页后每manager只重建一次trie hole；保留原GPU引用释放、L2租约回滚和原子CommitL1Batch。
+- cleanup guard直接引用实际lambda类型，避免临时std::function转换；没有禁用编译告警。此前T0因GCC maybe-uninitialized/Werror停止，原日志 `logs/direct-publish-t0-20261017T090759Z-608af5-compile.log` 保留，未执行其断言程序。
+- 新增native共享raw事件 `cache_import_profile`：pre_publication_ms、l1_publication_ms、elapsed_ms；`cache_restore_profile`：read_ms、import_ms、total_ms、verified_payload_bytes、imported。字段由原生单调窗口实测产生，user不增加独立统计或投影，颜色不改。
+- 不改存储格式、对象去重、checkpoint身份、校验、GPU容量、模型forward或用户SSD。没有增加payload拷贝、SSD额外读或GPU同步；新增缓存只有页ID元数据。
+
+### 26.3 提前复现与T0证据
+
+重复查询和事务回滚可在CPU元数据层提前复现，因此先T0；不重放100K/147456/256000，不重试旧+0.734%门禁。真实H2D、producer event和恢复窗口须后续最小压缩GPU验证。
+
+新增 `test/api/test_qwen35_direct_publish_t0.py` 抽取完整生产发布函数，页表/GPU是带查询计数的metadata fake，ownership ledger使用生产头文件。控制组取已提交c238b4a1的原查询算法，只把cleanup guard声明改成与candidate同样的lambda引用，查询算法不变；两组都以完整Werror编译，没有关闭告警。
+
+- candidate：`logs/ssd-publication-fix-20261017/100049-b197d5d6.log`，退出0。
+- baseline：`logs/ssd-publication-fix-20261017/100053-df183537.log`，退出0。
+- CPU探针用make -j36，产物仅在固定build的host-probes/direct-publish；不加载模型、不用GPU、不读用户SSD。
+
+| 前缀 | manager | 原查询次数 | 新查询次数 | 原页位置访问 | 新页位置访问 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 7168 token / 56页 | 8 | 896 | 16 | 25088 | 448 |
+| 16384 token / 128页 | 8 | 2048 | 16 | 131072 | 1024 |
+| 32768 token / 256页 | 8 | 4096 | 16 | 524288 | 2048 |
+
+同时通过已有L1前段复用、L2→L1成功、最后一条stale lease拒绝且无部分提交、publish false/throw、rollback callback throw、缺producer event、L1/L2重复owner拒绝和host promotion refs归零。回滚最多每manager三阶段查询、一次hole重建。mock墙钟不能作为实际trie/GPU加速倍数。
+
+当前源码和T0、产品构建、隔离GPU已完成，具体见26.5节；B21保持未闭环，读取侧214 MiB/s没有宣称已修。
+
+### 26.4 官方成熟实现参考与后续边界
+
+- vLLM：固定block、前缀及extra key身份、引用计数；不是“SSD hit自动零拷贝”的证明。官方：https://docs.vllm.ai/en/latest/design/prefix_caching/
+- SGLang HiCache：GPU/host/storage分层、page-first/page-first-direct、异步预取、GPU-assisted传输和层间重叠；其direct I/O backend指CUDA搬运，不能误写为默认GDS。官方：https://docs.sglang.ai/docs/advanced_features/hicache_design
+- LMCache：pinned host tier、异步落盘/预取与可选GDS路径；项目内部L1/L2命名不能直接套到本合同。官方：https://docs.lmcache.ai/developer_guide/architecture.html 与 https://docs.lmcache.ai/mp/l2_storage/index.html
+- NVIDIA GDS/cuFile：满足硬件、文件系统、拓扑和对齐条件时支持storage到GPU DMA；compatibility仍可能经CPU内存，也可能存在GPU bounce buffer。官方：https://docs.nvidia.com/gpudirect-storage/overview-guide/index.html 与 https://docs.nvidia.com/gpudirect-storage/best-practices-guide/index.html
+
+原始抓取在 `logs/ssd-official-research-20261017T094214Z-296d4b`、`...T094307Z-e5dffe`、`...T094335Z-57f5d6`，失败URL与stderr保留。没有安装驱动、启用GDS或切换缓存格式。
+
+本批之后若仍慢，依据真实profile再确定物理区间合并、减少重复记录校验、预分配/批量异步H2D或可选GDS的独立范围。禁止取消校验、跳过命中、额外前缀计算或伪造速度换取表面收益。
+
+### 26.5 本批交付、构建与短GPU证据
+
+- 实现/测试提交：`5e4b53c6`。唯一build仍为 `/mnt/nvme/LLM/0925/build/request-observability-20261016`；没有改原SSD格式、user投影或颜色。
+- 配置：`logs/ssd-publication-fix-20261017/100455-b9c7cfdc.log`；构建：同目录 `100509-38e3ae08.log`，实际make退出0、目标 `[100%] Built target fastllm_tools`、error_count=0。Cache为 `CMAKE_CUDA_ARCHITECTURES:UNINITIALIZED=75`，命令make -j36；此次增量只重编一个qwen3_5.cpp，实际观察1个cc1plus，没有强制清理全量编译。
+- 动态库 `/mnt/nvme/LLM/0925/build/request-observability-20261016/tools/ftllm/libfastllm_tools.so`，SHA256 `a90cebed2c262d2c057133028076a1b338cb33622676bdc4df850891eb10257b`；完整收据 `logs/ssd-publication-fix-20261017/build-receipt.json`。
+- 最终candidate T0在页ordinal前置校验后重新验证：`logs/ssd-publication-fix-20261017/100451-1062aae2.log`。历史控制组使用26.3节证据，未无变化重跑。
+- Host：user投影28项，其中既有native-emitter环境项skip 1，实际执行27；颜色8、request progress 5、prefix logging 3，总计43通过、1 skip。该skip未冒充通过；本批生产发布T0和新库GPU原生事件另有真实证据。日志 `101137-bc7c4d54.log`、`101137-6860f411.log`、`101138-4cf1342f.log`、`101138-d377952f.log`。prefix logging的非法verbose参数输出是预期拒绝测试，unittest退出0。
+
+跑前判定和现场：CPU可提前验证重复查询/回滚，只有真实KV搬运、producer event与计时字段进入压缩GPU。复用已有专用测试SSD `SSD/offset-cache-native-prefill-progress-20261017-c8vrt886-matrix-r3`，无新seed；GPU5–9、18080、16384-token池、最多16输出，完整命令和环境在 `live-100843/plan.json`。不是用户部署配置，未向8080发请求/信号或改原SSD/r8日志。
+
+输入仅为 `/mnt/nvme/LLM/0925/测试/offset-cache-native-prefill-progress-20261017-c8vrt886-matrix-r3/image-long.json`，整份UTF-8 JSON，消息未改；大小/mtime/SHA和请求前范围均实时记在actions及plan，两个请求均复核输入来源。没有100K/147456/256000定位或旧严格性能重试。
+
+隔离server PID59185在2026-10-17 10:10 UTC前后ready，实际maps/inode与新库SHA逐项核对，见 `live-100843/loaded-library.json`。两个请求均HTTP200、8717 input / 7168 cached / 1549 missed / 16 output，native generated与API completion一致：
+
+| 请求 | 实际来源 | 原生阶段耗时/速度 |
+| --- | --- | --- |
+| d798ff49e55241ec80428ba8274d946b | L3→L1 7168 | read_ms=1256.756；import_ms=795.407；total_ms=2052.537；read_mib_s=271.302；restore_tokens_s=3492.264 |
+| 556f71f740fc4275b7becbef029f721f | L1 7168 | 无cache_restore_begin，不再SSD恢复 |
+
+第一请求真实 `cache_import_profile`：pre_publication_ms=362.828、l1_publication_ms=432.379、elapsed_ms=795.207，scope为through_l1_publication，不能把pre_publication_ms进一步编造成纯H2D/CPU分项。`cache_restore_profile`直接记录read/import/total及verified_payload_bytes=357523500。
+
+本次snapshot元数据下仍有432.379ms花在L1发布，读取仍为271.302MiB/s，未达到裸盘上限。历史R3同7168导入约1478.8ms可作背景参考，但不是本轮配对严格性能比较；不宣称固定加速倍数、109568性能已通过、零回退或4GB/s。
+
+原始证据目录 `logs/ssd-publication-fix-20261017/live-100843`：完整raw/server/terminal、逐请求response/result、maps、启动计划、`verdict.json`；总收据同父目录 `live-receipt.json`，passed=true。raw/server逐字一致且无ANSI，新字段全部native同源；user未独立修复/添加任何指标。
+
+隔离服务已SIGTERM优雅停止，看到pending writes saved/drain complete/Finished server process；只停止本代理启动的PID，未操作用户8080。当前现场仍须交付前只读复核，不凭历史PID自动启停。
+
+保留原现场的完整直接user部署命令为 `logs/ssd-publication-fix-20261017/complete-direct-user-command.txt`，与已有原命令保持一致：GPU0–4、8080、原SSD/r8日志、0.96、L2 4GiB、max_batch8、chunk2048，没有T1池限制；不是包装脚本。本批没有自动启动用户部署。
+
+下一步以用户原配置新库实测的cache_import_profile/cache_restore_profile判断长上下文收益；B21仍计入16项。若仍慢，先回CPU/T0或压缩T1定位剩余发布、读取、校验或搬运瓶颈，不直接重跑长请求或降低校验/性能标准。
