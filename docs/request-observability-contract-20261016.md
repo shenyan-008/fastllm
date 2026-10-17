@@ -2,6 +2,8 @@
 
 本文是本任务唯一权威方案文档。所有实现、验收、交接和新窗口工作都以本文为准；其他相关文档只记录当前 checkpoint 或引用本文，不重复定义方案。
 
+当前接续先看27节：用户117760-token实测4269.352 tokens/s仍未达标，B21保持P0；25节维护16项未闭环。早期章节保留历史时态，不能取代27节最新事实。
+
 ## 1. 最终目标
 
 在既有 P-State 静默修复上增加可选请求观测，不污染默认 FastLLM：
@@ -293,7 +295,7 @@ P0 已实现并通过原有无 GPU 验证：
 
 ## 13. 用户确认的完整原部署命令
 
-使用已构建的 `22611e85` 修复库，保留用户原 SSD 缓存现场和日志路径，不新增 8192-token 短跑限制。只提供直接命令，不改为包装脚本：
+本节保留用户确认的完整原始debug命令。当前产品5e4b53c6的原配置user部署、实际库和完整user命令见27节；原SSD、日志、GPU、端口和容量保持，以下历史命令正文不变。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3,4 \
@@ -792,7 +794,7 @@ B02已从当前P0未修复项移入已完成范围；仍未完成的是L2压力/
 7. **B14**：多图片的编号/来源、恢复、HIT和重新编码仍不够清楚。
 8. **B15**：Vision HOST/GPU真实层级文案和raw旧标签仍待纠正。
 9. **B20**：早期native事件的公开request ID注册顺序仍有缺口。
-10. **B21（P0性能）**：109568-token SSD总恢复仅522.233 tokens/s；直接L1发布重复扫描已修，生产抽取T0、产品构建和7168-token隔离GPU通过；用户长上下文端到端收益及读取侧瓶颈仍未闭环。
+10. **B21（P0性能）**：旧109568-token总恢复522.233 tokens/s；发布重复扫描修复后，用户117760-token已实测4269.352 tokens/s，但用户明确仍不够。读取206.509MiB/s/18.478s、Import9.103s、L1发布5.769s仍待优化，B21不关闭；最新现场与下一步见第27节。
 
 B03、B06、B07、B08、B09、B13主体、B16、B17、B18、B19已在当前范围完成或受约束；B13的残余可读性归入B05/B11/B12/B14，不重复计数。
 
@@ -891,4 +893,155 @@ B03、B06、B07、B08、B09、B13主体、B16、B17、B18、B19已在当前范�
 
 保留原现场的完整直接user部署命令为 `logs/ssd-publication-fix-20261017/complete-direct-user-command.txt`，与已有原命令保持一致：GPU0–4、8080、原SSD/r8日志、0.96、L2 4GiB、max_batch8、chunk2048，没有T1池限制；不是包装脚本。本批没有自动启动用户部署。
 
-下一步以用户原配置新库实测的cache_import_profile/cache_restore_profile判断长上下文收益；B21仍计入16项。若仍慢，先回CPU/T0或压缩T1定位剩余发布、读取、校验或搬运瓶颈，不直接重跑长请求或降低校验/性能标准。
+最新用户117760-token实测已在27节取得。4269.352 tokens/s仍未达标，下一步回CPU/T0或压缩T1定位读取与L1发布剩余开销，不重跑长请求或降低校验/性能标准。
+
+### 26.6 用户授权原配置部署与同步监控（2026-10-17）
+
+用户明确要求“部署完成后，我自己实测，同时给我部署命令，你同时监控”。本批只部署与监控，没有代理HTTP推理请求，没有重建产品库。
+
+- 起服务前核对：Git干净、HEAD 0b430d2e；实际FastLLM进程为空、8080无监听、GPU0–4空闲。原r8 server/raw均为2345480字节，inode130449539/130449540，日志边界实时记录，没有覆盖或清理。
+- 使用第13节原始直接命令，只保留最新授权的两处mode=user；GPU0–4、8080、原SSD、r8路径、0.96、L2 4GiB、chunk2048、max_batch8与原容量不变，没有kv_cache_limit/T1短跑限制，未改成服务包装脚本。
+- server PID70894、user colorizer PID70895；2026-10-17 10:23:06 UTC / 18:23:06 Asia/Taipei ready。真实KV池818688 token，监听0.0.0.0:8080。
+- /proc/70894/maps路径、inode131754989、磁盘新库SHA256逐项核对一致；实际user环境和GPU映射也已核对。SHA256 a90cebed2c262d2c057133028076a1b338cb33622676bdc4df850891eb10257b，不以磁盘SHA冒充历史进程映射。
+- 独立监控PID72284，每2秒记录GPU0–4、server /proc/io/stat/status和NVMe diskstats；按启动前偏移保存新raw字节和原事件，不查询缓存载荷、不发HTTP、不发服务信号。持续至服务退出、主动停止监控或启动后3600秒；监控结束不停止用户服务。
+- 完整直接部署命令与ready/maps/环境证据：/mnt/nvme/LLM/0925/logs/user-deploy-monitor-20261017T102123Z，其中complete-direct-user-command.txt、predeploy-log-boundaries.json、ready-loaded-service.json。采样为resource-samples.jsonl，事件为native-events.jsonl，原始增量为new-raw-since-deploy.log。
+- 用户已获告知可以开始实测。真实请求的读取/Import/L1 publication只引用native原字段，B21及其他未闭环状态不因服务ready自动关闭。
+
+## 27. 新窗口接续：117760-token 用户实测仍未达标（2026-10-17）
+
+本节是当前接续状态和下一步入口；第25节是唯一未闭环计数，第26节保存最小发布修复/构建/部署经过。第11–24节及第26节较早的“尚未用户实测”“未操作8080”等描述属于对应历史阶段，不覆盖本节新事实。用户最新明确：**4269.352 tokens/s仍然不够，B21继续按性能P0处理**。没有授权新的数值门槛，不得自行降低标准或因相对旧版改善就宣布通过。
+
+### 27.1 当前版本和已做/未做
+
+- 源码 `/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015`，分支 `fix/pstate-accesslog-silent-20261015`。产品实现/测试 `5e4b53c6`；本次交接文档commit以最新HEAD为准，不把文档提交当新产品库。
+- `5e4b53c6`只消除了PublishDirectPagedPrefix按页重复查询全前缀，以及回滚反复重建hole；补native共享raw计时。保留真实页/多模态身份、producer event、generation、pin、L2 lease、原子CommitL1Batch、完整回滚和校验。没有独立user修复。
+- B01 `22611e85`、B02核心门 `f5d11ca4`保持；B02原配置第二→第三请求时序仍未闭环，不能把其他受控请求冒充用户本轮续聊证据。
+- 当前v4格式、CPU读/校验/拼装、普通H2D仍在；没有接GDS，没有改为GPU-native连续extent，也没有证明本机GDS兼容。GDS不会自动消除校验，不能因追求速度取消完整性。
+- 当前仍16项未闭环（确认10、待核查5、性能门禁1）。native计数/单调窗口/来源分离在19–20节已完成当前范围，不能沿用14节旧锚点误称尚未实施；完整L2/压力/生命周期与旧性能门禁仍未通过。
+
+### 27.2 用户原配置真实请求与速度对照
+
+请求 `fastllm-Qwen3.8-27B-FP8-9323f59421b949d89a873118d03381f7`，2026-10-17 10:24:23–10:25:06 UTC / 18:24:23–18:25:06 Asia/Taipei；由用户自行发送，本代理没有代发或重放。原HTTP body/响应/状态码未单独采集，不把前述会话中的“HTTP200”当作本请求已有原始HTTP证据；已证实的是native EOS和Python request_finished status=ok。
+
+| 项目 | 旧用户请求a2b4aaff… | 新用户请求9323f594… |
+| --- | ---: | ---: |
+| 复用token | 109568 | 117760 |
+| 总恢复速度 | 522.233 tokens/s | 4269.352 tokens/s |
+| 总恢复耗时 | 约209.8s（由原速率反推） | 27582.640ms（native字段） |
+| Import | 193207.231ms | 9102.611ms |
+| 应用层读取 | 214.397MiB/s | 206.509MiB/s |
+
+约8.18倍只是两条不同长度/内容请求的日志对比，不是严格配对基准；读取没有改善，不能宣称4GB/s或零回退。用户明确不接受4269作为完成状态。
+
+新请求的native事实：
+
+- input_tokens=121256，L3→L1 source/effective_reused_tokens=117760，missed/prefill_tokens=3496；L1/L2候选均0。
+- cache_restore_profile：read_ms=18478.005，import_ms=9102.611，total_ms=27582.640，verified_payload_bytes=4001236655，imported=1。
+- cache_import_profile：pre_publication_ms=3239.330，l1_publication_ms=5769.274，elapsed_ms=9008.604，timing_scope=through_l1_publication。不能把pre_publication_ms再伪拆成纯CPU拼装/纯H2D。
+- prefill_speed=647.980 tokens/s，elapsed_ms=5395.226；只代表3496-token未命中尾部，不代表整117760-token无缓存反事实速度。
+- native generated_tokens=647=1 prefill生成+646 post-prefill decode；最终native_tokens_s=70.173；Python完成事件output_tokens=647、status=ok、elapsed_ms=42969.2、request_total_average_tokens_s=15.06。三种来源/窗口不能混用。
+- 截至本节快照仅发现这一条用户请求。没有本轮用户第二请求的完成证据，不外推续聊缓存增长或Vision矩阵已验收。
+
+原始r8日志 `/mnt/nvme/LLM/0925/logs/debug-user-deploy-20261016-r8.raw.log` 和同名server日志保持原路径、追加历史。部署后独立采集目录 `/mnt/nvme/LLM/0925/logs/user-deploy-monitor-20261017T102123Z`：native-events.jsonl逐条保留raw和原字段，new-raw-since-deploy.log为原日志启动后偏移增量，resource-samples.jsonl每2秒采样。
+
+最新handoff证据 `/mnt/nvme/LLM/0925/logs/ssd-handoff-20261017T105140Z`：user-request-events.json、restore-resource-bracket.json、latest-resource-sample.json、verified-process-scene.json。scene.json保留了原检测把外层检查shell算入的原始结果；实际进程认定用verified-process-scene.json的精确argv匹配，不覆盖历史快照。
+
+既有资源采样括窗10:24:21.716–10:24:51.634 UTC，29.918351385秒，覆盖read+Import并可能含邻近工作：server rchar增31656104218 bytes，read_bytes增4615098368，而verified payload4001236655。约31.66GB逻辑系统调用读对约4.00GB有效载荷是重复读取/校验的强线索，尚未归因；rchar是逻辑读，read_bytes是进程计账物理读，NVMe全机计数又是另一口径，不能互相冒充或声称测得裸盘带宽。
+
+### 27.3 用户服务、监控和原完整直接命令
+
+只读快照：2026-10-17 10:52:53 UTC / 18:52:53 Asia/Taipei，server70894、user colorizer70895仍在，8080监听；GPU0–4模型显存分别14805/14675/14675/14675/5343MiB，空闲P8。GPU5–9当时空闲。maps/inode131754989与下列磁盘库一致；这些都是时间快照，接手必须重新核对，禁止自动重启/停止服务或假定GPU空闲。
+
+- build `/mnt/nvme/LLM/0925/build/request-observability-20261016`。
+- 库 `/mnt/nvme/LLM/0925/build/request-observability-20261016/tools/ftllm/libfastllm_tools.so`。
+- SHA256 `a90cebed2c262d2c057133028076a1b338cb33622676bdc4df850891eb10257b`。用户服务有实际maps/inode证据，不能仅以磁盘SHA替代映射。
+- 用户SSD `/mnt/nvme/LLM/0925/SSD/qwen38-observability-off-compat-20261016`；原r8日志；GPU0–4、8080、user、KV池818688，原容量和其余参数保持。
+- 监控72284，每2秒，启动后最多3600秒（约19:22 Asia/Taipei到期；以真实monitor_start/monitor_finished为准）。监控到期只退出监控，不停止服务。检查进程精确argv及最新采样，不能凭PID存在或历史话术宣称持续监控。
+- 上一代理曾让采样持续，却没有及时主动读取用户完成请求，直到催促才分析。接手应立即查看最新请求并阶段汇报；不能把后台采样等同于AI实时分析。不要依赖上一代理的工具PTY/session id。
+
+本次实际执行的完整直接user命令（与13节原始debug命令仅两处mode不同；本节正文与部署目录complete-direct-user-command.txt一致；不是启动包装脚本）：
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3,4 \
+CUDA_DEVICE_ORDER=PCI_BUS_ID \
+PYTHONUNBUFFERED=1 \
+PYTHONDONTWRITEBYTECODE=1 \
+PYTHONPATH=/mnt/nvme/LLM/0925/build/request-observability-20261016/tools:/home/sy/miniconda3/envs/fastllm5/lib/python3.10/site-packages \
+LD_LIBRARY_PATH=/mnt/nvme/LLM/0925/build/request-observability-20261016/tools/ftllm:/usr/local/cuda-13.4/lib64:${LD_LIBRARY_PATH:-} \
+FASTLLM_OBSERVABILITY_MODE=user \
+FT_TOOLCALL_FORWARD_UNKNOWN_TOOLS=1 \
+FT_TOOLCALL_COMPAT_MODE=1 \
+FASTLLM_ACTIVATE_NUMA=ON \
+FASTLLM_NUMA_THREADS=27 \
+FASTLLM_DFLASH_DRAFT_DEVICE=4 \
+FASTLLM_CUDA_DFLASH_TP_BACKBONE=force \
+FASTLLM_MULTIMODAL_PREFIX_CACHE=1 \
+FASTLLM_CUDA_SERVING_WARMUP=1 \
+FASTLLM_PSTATE_ENABLE=1 \
+FASTLLM_PSTATE_REQUIRED=1 \
+FASTLLM_PSTATE_GPUS=0,1,2,3,4 \
+FASTLLM_PSTATE_NVAPI_LIB=/lib/x86_64-linux-gnu/libnvidia-api.so.1 \
+FASTLLM_PSTATE_IDLE_TIMEOUT_S=5 \
+FASTLLM_PSTATE_CONFIRM_S=5 \
+FASTLLM_PSTATE_POLL_S=5 \
+FASTLLM_PSTATE_UTIL_THRESHOLD=5 \
+TMPDIR=/mnt/nvme/LLM/0925/build/request-observability-20261016/tmp \
+CUDA_CACHE_PATH=/mnt/nvme/LLM/0925/build/request-observability-20261016/cuda-cache \
+TRITON_CACHE_DIR=/mnt/nvme/LLM/0925/build/request-observability-20261016/triton-cache \
+XDG_CACHE_HOME=/mnt/nvme/LLM/0925/build/request-observability-20261016/xdg-cache \
+/home/sy/miniconda3/envs/fastllm5/bin/python -B -m ftllm.cli server \
+  /mnt/nvme/Qwen/Qwen3.8-27B-FP8 \
+  --tp 0,1,2,3 \
+  --gpu_mem_ratio 0.96 \
+  --kv_cache_dtype fp8_e4m3 \
+  --prefix_cache true \
+  --prefix_cache_dir /mnt/nvme/LLM/0925/SSD/qwen38-observability-off-compat-20261016 \
+  --prefix_cache_disk_gb 128 \
+  --prefix_cache_restore_policy always \
+  --prefix_cache_l2 on \
+  --prefix_cache_l2_gb 4 \
+  --prefix_cache_storage_version 4 \
+  --prefix_cache_checkpoint_interval 256 \
+  --prefix_cache_checkpoint_jobs 8 \
+  --chunked_prefill_size 2048 \
+  --speculative_algorithm dflash \
+  --speculative_draft_model_path /mnt/nvme/z-lab/Qwen3.8-27B-DFlash2 \
+  --speculative_num_draft_tokens 8 \
+  --image_embedding_cache 2g \
+  --max_batch 8 \
+  --model_name Qwen3.8-27B-FP8 \
+  --low_gpu_mem \
+  --host 0.0.0.0 \
+  --port 8080 \
+  2>&1 | \
+/home/sy/miniconda3/envs/fastllm5/bin/python -B \
+  /mnt/nvme/LLM/0925/build/request-observability-20261016/tools/ftllm/terminal_colorizer.py \
+  --mode user \
+  --log /mnt/nvme/LLM/0925/logs/debug-user-deploy-20261016-r8.server.log \
+  --raw-log /mnt/nvme/LLM/0925/logs/debug-user-deploy-20261016-r8.raw.log \
+  --tty /dev/tty
+```
+
+服务已由用户授权启动并保持运行；此处给的是交接/复现命令，不代表新窗口应再起一个同端口进程。隔离18080测试服务已停止。当前文档更新未构建、未发推理请求、未操作服务或缓存。
+
+### 27.4 下一AI的最小调研与修复批次
+
+本次仅交接，不实施以下待办。先自审和CPU/T0，再收敛一批可合并改动；不因4269仍不足就直接重复长跑。
+
+1. 读取18.478秒优先：src/utils/disk_prefix_cache.cpp::V4ReadRecordCached约2649、Impl::ObjectBytes约4260、V4LoadThreads约5485、LoadWithIdentity约5495、dispatchObjectReads约5642。核对按物理record/offset合并、跨对象/worker重复整记录读和SHA、thread_local 16槽缓存生命周期、每块创建线程、共用catalog/SQL点查、JSON/对象表解析。31.66GB逻辑读提供线索，但不能未测即认定所有项都是根因。
+2. L1发布5.769秒同批自审：src/models/qwen3_5_spill.inc::DescribePagedPrefixPages约137、PublishDirectPagedPrefix约1497；include/utils/prefix_cache_page_ledger.h::CanonicalKey与CommitL1Batch约384。检查canonical key/完整多模态extra key反复构造复制、分配与ledger副本，以及末尾Find(identity)诊断副本开销；原全前缀查询重扫已修，不要重新发明第二套身份或取消原子性。
+3. 搬运3.239秒前置段仅为聚合窗口：src/models/qwen3_5_persistent.inc Import约3889页级H2D；新raw计时在约3153/3954。没有细分证据前不把它全归H2D，不添加GPU同步计时或额外payload复制来测量。
+4. v4使用FASTLLM_PREFIX_CACHE_LOAD_THREADS（默认8）；FASTLLM_PREFIX_CACHE_IO_THREADS不是所有v4读的并发控制。CAPTURE_TRACE与prefix log level两个开关要分别核对；worker thread_local profile若未聚合，不能当全链路分项总耗时。当前用户prefix_cache_log_level=info，结构化native profile在user仍保存，部分旧PrefixCacheDebug文本未启用；不能声称raw已有所有底层分项。
+5. 官方成熟方案参考在26.4；可研究批量连续extent、预分配/异步传输、GDS，但当前尚未实施/兼容性未证，不能简单宣称“只接GDS就4GB/s”。PCIe3.0x4编码后理论上限约3.94GB/s，有效带宽更低。不得取消校验、绕过命中、多算prefill或改restore policy掩盖性能。
+
+复现先用host/T0：现存store探针evidence/tools、生产发布抽取test/api/test_qwen35_direct_publish_t0.py等按实际触及路径选择，后者页表为fake、ledger真实，只能证明事务和查询次数，不是SSD吞吐基准。必要GPU验证使用压缩T1、独立SSD与短输入；输入只从测试目录取并先记录大小/mtime/SHA/解析范围。已有用户117760-token请求只读复用，不要求用户再发相同长请求，也不由代理重放100K/147456/256000来定位。用户后续主动测试可以按原事件观察，不能伪造输入来源。
+
+源码自审完成后才构建：同build无并发构建，沿用Cache，显式SM75，make -j36 fastllm_tools；无源码变化不重建。新库构建/host/T0/T1、同源debug/raw、完整性、故障回滚与隔离效果必须区分证据范围，失败立即汇报并停止同一路径，不无效重试。测试/控制变量合并一次完成，阶段中文本地checkpoint。
+
+### 27.5 已有证据与不可恢复的取消项
+
+构建/host/T0/隔离完整证据仍为 `/mnt/nvme/LLM/0925/logs/ssd-publication-fix-20261017`：build-receipt.json、100509-38e3ae08.log、最终T0 100451-1062aae2.log、baseline 100053-df183537.log、live-100843/verdict.json、delivery-receipt.json。SM75、-j36、目标成功、error_count=0；本次增量1个大cpp实测1个cc1plus，不以无故全量重编制造36个编译器。Host43通过/1既有skip；两隔离请求与用户请求不能混为同一数据源。
+
+user必须是debug/raw严格投影，新增/修复先native/debug/raw，再user；无独立计数/计时/合计/猜数/补0/重新tokenize，颜色不动，ready前原样透传，raw/server无ANSI；Vision与Prefix KV分别处理。SSE写出测速、reasoning/answer分账取消，不再询问A/B。旧+0.734%严格门禁仍失败、不重试、不放宽；不能用本次改善宣称零性能回退。禁止修改受保护master/旧build、push/reset/clean、覆盖历史日志/SSD或直接运行旧p0_supervisor.py main。
+
+本次完整可复制接续提示词见 `docs/request-observability-next-window-prompt-20261016.md`；同份纯文本保存在交接证据目录NEXT-WINDOW-PROMPT-20261017.txt。其他入口只维护状态和指针，本文件仍为唯一方案。

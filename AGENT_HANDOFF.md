@@ -1,10 +1,12 @@
 # 请求观测交接入口（2026-10-17）
 
-唯一权威方案：[docs/request-observability-contract-20261016.md](docs/request-observability-contract-20261016.md)。当前计数见25节，最新SSD恢复性能修复与证据见26节；历史B01/B02见22–24节。
+唯一权威方案：[docs/request-observability-contract-20261016.md](docs/request-observability-contract-20261016.md)。**当前接续看27节，未闭环计数看25节，最小修复/构建看26节。**
 
-- 分支：`fix/pstate-accesslog-silent-20261015`。最新实现/测试 `5e4b53c6`；B02修复 `f5d11ca4` 保持。文档checkpoint以HEAD为准。
-- 当前未闭环16项：确认10、待核查5、性能门禁1。B21只完成发布重复扫描修复、T0、构建和7168-token隔离GPU，用户109568-token收益及读取瓶颈尚未闭环。
-- 固定build：`/mnt/nvme/LLM/0925/build/request-observability-20261016`；库SHA256 `a90cebed2c262d2c057133028076a1b338cb33622676bdc4df850891eb10257b`。
-- 完整证据：`/mnt/nvme/LLM/0925/logs/ssd-publication-fix-20261017`；实机 `live-100843/verdict.json`。user仍为debug/raw严格子集，颜色未改。
-- 本批只启停自有GPU5–9/18080隔离服务，已优雅停止；未操作用户8080、原SSD或r8日志。接手必须重新检查现场，不能用磁盘SHA冒充历史进程映射。
-- 完整直接user部署命令：上述证据目录的 `complete-direct-user-command.txt`，保留GPU0–4、8080、原SSD/r8日志及容量；无T1池限制。
+- 源码/分支：本目录，`fix/pstate-accesslog-silent-20261015`；产品/测试 `5e4b53c6`，文档checkpoint以最新HEAD为准。
+- 当前优先B21性能P0：已有用户117760-token恢复实测4269.352 tokens/s，**用户明确仍不够，不能关闭**。读取206.509MiB/s/18.478s，Import9.103s，其中L1发布5.769s，下一步按27.4自审CPU/T0读取放大与发布剩余开销。
+- 未闭环仍16项（确认10、待核查5、性能门禁1）；B01/B02核心已修范围保持，其他完整矩阵未因本次改善自动通过。
+- 固定build `/mnt/nvme/LLM/0925/build/request-observability-20261016`；库SHA256 `a90cebed2c262d2c057133028076a1b338cb33622676bdc4df850891eb10257b`。
+- 用户原配置server70894/colorizer70895、8080、GPU0–4、原SSD/r8日志、818688池，在18:52:53 Asia/Taipei快照仍运行；监控72284每2秒、最多3600秒（约19:22到期），必须重新只读核对，不自动启停。
+- 原始用户/监控证据 `/mnt/nvme/LLM/0925/logs/user-deploy-monitor-20261017T102123Z`；本次交接快照/请求证据 `/mnt/nvme/LLM/0925/logs/ssd-handoff-20261017T105140Z`；旧构建/T0/隔离证据 `logs/ssd-publication-fix-20261017`。
+- 原完整直接user命令在唯一方案27.3及用户证据目录complete-direct-user-command.txt；不换SSD/日志/端口/GPU或加T1限制，不替换包装脚本。
+- 新窗口复制入口：[docs/request-observability-next-window-prompt-20261016.md](docs/request-observability-next-window-prompt-20261016.md)。先记录actions再读取/命令；不把后台采样当AI实时分析，不重发已完成长请求来定位。
