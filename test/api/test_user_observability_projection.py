@@ -120,6 +120,21 @@ class HumanUserTest(unittest.TestCase):
         line=event("cache","cache_result","source_tier=L3 effective_reused_tokens=3072 read_mib_s=375.731 restore_tokens_s=3132.587")
         log,raw,tty=render([READY,line],"user");self.assertEqual(raw,READY+line);self.assertEqual(log,raw)
         for number in ("3072","375.731","3132.587"):self.assertIn(number,tty)
+    def test_every_user_event_is_present_in_debug_or_raw_producers(self):
+        from terminal_colorizer import _USER_EVENT_FIELDS
+        producer_files = [
+            Path("include/utils/prefix_cache_logging.h"),
+            Path("src/models/basellm.cpp"),
+            Path("src/models/qwen3_5.cpp"),
+            Path("src/models/qwen3_5_persistent.inc"),
+            Path("tools/fastllm_pytools/request_progress.py"),
+        ]
+        producer_source = "\n".join(path.read_text() for path in producer_files)
+        for category, event_name in _USER_EVENT_FIELDS:
+            with self.subTest(category=category, event=event_name):
+                self.assertIn(event_name, producer_source,
+                              "user event is missing from debug/raw producers")
+
     def test_original_color_definitions_and_functions_are_unchanged(self):
         path=Path(__file__).resolve().parents[2]/"tools/fastllm_pytools/terminal_colorizer.py"
         before=subprocess.run(["git","show","bf0bb92d:tools/fastllm_pytools/terminal_colorizer.py"],cwd=path.parents[2],text=True,capture_output=True,check=True).stdout
