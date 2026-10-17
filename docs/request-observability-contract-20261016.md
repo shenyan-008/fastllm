@@ -229,6 +229,16 @@ P0 已实现并通过原有无 GPU 验证：
 
 原始证据在实测目录的 `candidate/` 下：`candidate-restart-only-raw.log`、`candidate-restart-only-server.log`、`candidate-restart-only-terminal.log`、`candidate-restart-only-loaded-library.json`、逐请求 `p0-restart-*-result.json`。raw/server 均无 ANSI。隔离自有服务已停止，显存全部释放；用户生产服务未操作。
 
+用户自行部署后的真实图片请求证据：
+
+- 请求：`fastllm-Qwen3.8-27B-FP8-d910568d86354fd49c736f0f02c974a4`，2026-10-17 09:07:36–09:07:48（Asia/Taipei）。
+- 原始日志：`/mnt/nvme/LLM/0925/logs/debug-user-deploy-20261016-r8.raw.log`，本轮核对位置为 8074–8115 行；请求 ID 是持续追加日志中的定位依据。
+- `images=1 video=0`，输入 42566 token；`l1_resident_tokens=39936 l2_host_tokens=0 combined_local_tokens=39936 l2_query_status=ok duplicate_pages=0`。
+- 实际来源 `source_tier=L1 promoted_to=NONE effective_reused_tokens=39936`；未命中输入与实际 prefill 均为 2630 token；该请求无 SSD restore，L3 复用为 0。
+- Vision `hit=0`，图片处理耗时 3121.867 ms；前置文本继续命中 L1。请求正常 EOS，`status=ok output_tokens=521 elapsed_ms=11533.9`。
+- 同一 L1 结果重复打印两次属于已知日志缺口，实际复用仍为 39936，不将其累加。
+- 本轮只核对用户已有日志并保存本地 Git checkpoint，没有新推理、构建、服务操作或产品代码修改。
+
 状态边界及历史记录：
 
 - 多模态追加图片 P0 的本批 debug 功能验收通过。未把该结果扩展为 off/user/debug 全矩阵、L2 压力、完整观测合同或全配置验收通过。
@@ -237,9 +247,17 @@ P0 已实现并通过原有无 GPU 验证：
 - raw 中 L1 `cache_result` 仍有 Prepare/Restored 重复事件，表中只引用 API usage 和每次实际采用的前缀长度，没有将重复事件求和。Vision restore 原文仍为 `L1(GPU/RAM)`，不把该旧文案当成 GPU 驻留证明。这些显示缺口未混入 P0 修复。
 - 未修改 `fastllm/master`、旧受保护 build，未覆盖既有原始日志；本轮没有新增产品源码改动。
 
-供用户自行部署的完整命令脚本：`/mnt/nvme/LLM/0925/logs/p0-precise-scope-20261017/deploy-p0-22611e85.sh`。执行 `FASTLLM_OBSERVABILITY_MODE=debug bash /mnt/nvme/LLM/0925/logs/p0-precise-scope-20261017/deploy-p0-22611e85.sh` 使用原容量配置、端口 8080、新建独立日志与 SSD 目录，并核对本节库 SHA256；不会带上短跑的 8192-token 限制。
+当前部署必须使用用户确认的第 13 节完整原命令，保留原 SSD 和日志路径。此前给出的 `deploy-p0-22611e85.sh` 会新建 SSD 目录，已经被用户纠正，不再作为当前部署入口；不得在新窗口重复建议更换缓存现场。
 
 完整请求观测任务仍有 native decode 计数/计时、缓存显示等缺口，未纳入当前 P0 批次。SSE 写出测速、reasoning/answer 分账保持取消。
+
+尚未完成的工作分为实现缺口与验收缺口，不由当前 P0 成功推定通过：
+
+- 实现：native 提交 token 计数及生成阶段计时、Python callback/native 字段来源分离。
+- 实现：同一 L1 命中重复事件、L1+L2 混合来源账本在 Restored 路径被覆盖的风险、L2 busy/disabled 的真实状态传播、Vision CPU/HOST 缓存的准确层级文案。
+- 实现/合同核对：user 加载阶段透传、native user 侧提前过滤原始事件、请求 ID 注册时序及字段、tool_call 与 request_finished 的先后顺序。
+- 验收：off/user/debug 完整矩阵、L2 压力及混合分层、MISS/duplicate/gap、SSD 完整字段；已有单次 L3 恢复成功不等于全矩阵完成。
+- 性能：此前严格门禁未通过，零性能损失尚未证明；不得重复失败路径或擅自放宽阈值。
 
 ## 12. 一次性实施与验收顺序
 
@@ -250,10 +268,75 @@ P0 已实现并通过原有无 GPU 验证：
 1. 读取本文件、AGENTS、TASK_STATUS、handoff、next-window prompt 和 actions.jsonl；
 2. 当前多模态 P0 的 debug 功能短跑已经通过，先读取第 11 节证据，不重复已完成的同一路径；
 3. 产品源码仍为 `22611e85`，新增往返 T0 已在最新授权下通过；无产品变化不重复构建；
-4. 用户下一步自行实测可使用第 11 节部署命令。其他观测功能或性能门禁需按用户后续明确范围处理，不自动扩展；不重复旧性能失败路径、不放宽阈值，不把当前短跑称为零性能损失证明；
+4. 用户自行部署使用第 13 节原命令，保留同一 SSD 根目录和原日志路径。其他观测功能或性能门禁需按用户后续明确范围处理，不自动扩展；不重复旧性能失败路径、不放宽阈值，不把当前短跑称为零性能损失证明；
 5. 阶段汇报并提交中文 Git checkpoint；
 6. 失败、无有效进度或预见性失败立即汇报并停止。
 
 禁止 reset、clean、push、修改 `fastllm/master`、覆盖旧 build/SSD、跑 147456/256000 长跑或扩展无关功能。
 
 验收矩阵必须一起覆盖：off/user/debug、L1 GPU、L2 主机、L3 SSD、MISS、L1 前段 + L2 后段、token 不重复、多模态前置 L1、Vision L1 命中/未命中、SSD 恢复耗时与速度、原生推理输出速度。每项分别记录源码状态、host/T0/T1 证据和新库实机证据，缺一项不能称为最终完成。
+
+## 13. 用户确认的完整原部署命令
+
+使用已构建的 `22611e85` 修复库，保留用户原 SSD 缓存现场和日志路径，不新增 8192-token 短跑限制。只提供直接命令，不改为包装脚本：
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3,4 \
+CUDA_DEVICE_ORDER=PCI_BUS_ID \
+PYTHONUNBUFFERED=1 \
+PYTHONDONTWRITEBYTECODE=1 \
+PYTHONPATH=/mnt/nvme/LLM/0925/build/request-observability-20261016/tools:/home/sy/miniconda3/envs/fastllm5/lib/python3.10/site-packages \
+LD_LIBRARY_PATH=/mnt/nvme/LLM/0925/build/request-observability-20261016/tools/ftllm:/usr/local/cuda-13.4/lib64:${LD_LIBRARY_PATH:-} \
+FASTLLM_OBSERVABILITY_MODE=debug \
+FT_TOOLCALL_FORWARD_UNKNOWN_TOOLS=1 \
+FT_TOOLCALL_COMPAT_MODE=1 \
+FASTLLM_ACTIVATE_NUMA=ON \
+FASTLLM_NUMA_THREADS=27 \
+FASTLLM_DFLASH_DRAFT_DEVICE=4 \
+FASTLLM_CUDA_DFLASH_TP_BACKBONE=force \
+FASTLLM_MULTIMODAL_PREFIX_CACHE=1 \
+FASTLLM_CUDA_SERVING_WARMUP=1 \
+FASTLLM_PSTATE_ENABLE=1 \
+FASTLLM_PSTATE_REQUIRED=1 \
+FASTLLM_PSTATE_GPUS=0,1,2,3,4 \
+FASTLLM_PSTATE_NVAPI_LIB=/lib/x86_64-linux-gnu/libnvidia-api.so.1 \
+FASTLLM_PSTATE_IDLE_TIMEOUT_S=5 \
+FASTLLM_PSTATE_CONFIRM_S=5 \
+FASTLLM_PSTATE_POLL_S=5 \
+FASTLLM_PSTATE_UTIL_THRESHOLD=5 \
+TMPDIR=/mnt/nvme/LLM/0925/build/request-observability-20261016/tmp \
+CUDA_CACHE_PATH=/mnt/nvme/LLM/0925/build/request-observability-20261016/cuda-cache \
+TRITON_CACHE_DIR=/mnt/nvme/LLM/0925/build/request-observability-20261016/triton-cache \
+XDG_CACHE_HOME=/mnt/nvme/LLM/0925/build/request-observability-20261016/xdg-cache \
+/home/sy/miniconda3/envs/fastllm5/bin/python -B -m ftllm.cli server \
+  /mnt/nvme/Qwen/Qwen3.8-27B-FP8 \
+  --tp 0,1,2,3 \
+  --gpu_mem_ratio 0.96 \
+  --kv_cache_dtype fp8_e4m3 \
+  --prefix_cache true \
+  --prefix_cache_dir /mnt/nvme/LLM/0925/SSD/qwen38-observability-off-compat-20261016 \
+  --prefix_cache_disk_gb 128 \
+  --prefix_cache_restore_policy always \
+  --prefix_cache_l2 on \
+  --prefix_cache_l2_gb 4 \
+  --prefix_cache_storage_version 4 \
+  --prefix_cache_checkpoint_interval 256 \
+  --prefix_cache_checkpoint_jobs 8 \
+  --chunked_prefill_size 2048 \
+  --speculative_algorithm dflash \
+  --speculative_draft_model_path /mnt/nvme/z-lab/Qwen3.8-27B-DFlash2 \
+  --speculative_num_draft_tokens 8 \
+  --image_embedding_cache 2g \
+  --max_batch 8 \
+  --model_name Qwen3.8-27B-FP8 \
+  --low_gpu_mem \
+  --host 0.0.0.0 \
+  --port 8080 \
+  2>&1 | \
+/home/sy/miniconda3/envs/fastllm5/bin/python -B \
+  /mnt/nvme/LLM/0925/build/request-observability-20261016/tools/ftllm/terminal_colorizer.py \
+  --mode debug \
+  --log /mnt/nvme/LLM/0925/logs/debug-user-deploy-20261016-r8.server.log \
+  --raw-log /mnt/nvme/LLM/0925/logs/debug-user-deploy-20261016-r8.raw.log \
+  --tty /dev/tty
+```
