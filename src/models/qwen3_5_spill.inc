@@ -92,11 +92,22 @@ static PrefixCachePageIdentity Qwen35LedgerPageIdentity(
         model->pagedCacheModelIdentity : runtimeNamespace;
     identity.family = model && !model->pagedCacheFamilyIdentity.empty() ?
         model->pagedCacheFamilyIdentity : runtimeNamespace;
+    // 2026-10-17（B21）：extraKey 是「每页一枚、被该页全部 manager 共享」的长语义键。
+    // 实测 CanonicalKey 平均 3966 B（provenance 与 media 各放一次原键），12.8 万身份的
+    // 提交准备阶段要 1.39 s。这里把 extraKey 固定成 SHA-256（64 hex）：256-bit 抗碰撞，
+    // 不同页/不同多模态 span 仍严格区分，只用于身份相等与键构造，不承载载荷语义。
+    // 用 thread_local 记忆化：Describe 里同一页连续 128 次调用只算一次摘要。
+    static thread_local std::string cachedExtraKey;
+    static thread_local std::string cachedExtraTag;
+    if (extraKey != cachedExtraKey) {
+        cachedExtraKey = extraKey;
+        cachedExtraTag = extraKey.empty() ? std::string() : DiskPrefixCache::Digest(extraKey);
+    }
     // Preserve the complete media/provenance key.  A node key is semantic
     // identity metadata, not payload; collapsing it to a node/base bit would
     // allow two multimodal spans to alias the same runtime page.
-    identity.provenance = extraKey.empty() ?
-        "runtime-paged-kv:base" : std::string("runtime-paged-kv:") + extraKey;
+    identity.provenance = cachedExtraTag.empty() ?
+        "runtime-paged-kv:base" : std::string("runtime-paged-kv:") + cachedExtraTag;
     identity.dtype = manager ? GetDataTypeName(manager->dataType) : "unknown";
     if (model && !model->pagedCacheLayout.empty()) {
         identity.layout = model->pagedCacheLayout;
@@ -107,7 +118,7 @@ static PrefixCachePageIdentity Qwen35LedgerPageIdentity(
         identity.layout = "paged-kv-v4:unknown";
     }
     // Empty extraKey is a real base/text namespace, not a missing identity.
-    identity.media = extraKey.empty() ? "__base__" : extraKey;
+    identity.media = cachedExtraTag.empty() ? "__base__" : cachedExtraTag;
     identity.parentHash = std::to_string(parentHash);
     identity.pageHash = std::to_string(pageHash);
     identity.layer = layer;
@@ -1520,6 +1531,10 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
         int pages = 0;
         double identitiesMs = 0, leaseMs = 0, callbackMs = 0, adoptMs = 0,
                commitMs = 0, hostMs = 0, diagMs = 0, commitWaitMs = 0, commitWorkMs = 0;
+        double commitPrepareMs = 0, commitAllocMs = 0, commitMutateMs = 0, commitTrimMs = 0;
+        double commitExpectedMs = 0, commitAdoptionMs = 0;
+        size_t commitPagesBefore = 0, commitPagesAfter = 0;
+        size_t commitKeyCount = 0, commitKeyChars = 0;
         std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
         ~PublishProfile() {
             const double totalMs = std::chrono::duration<double, std::milli>(
@@ -1528,10 +1543,20 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
                          "measurement=native_publish timing_scope=through_l1_commit "
                          "identities=%d pages=%d identities_ms=%.3f lease_ms=%.3f "
                          "callback_ms=%.3f adopt_ms=%.3f commit_ms=%.3f "
-                         "commit_wait_ms=%.3f commit_work_ms=%.3f host_ms=%.3f "
+                         "commit_wait_ms=%.3f commit_work_ms=%.3f "
+                         "commit_prepare_ms=%.3f commit_alloc_ms=%.3f "
+                         "commit_mutate_ms=%.3f commit_trim_ms=%.3f "
+                         "commit_expected_ms=%.3f commit_adoption_ms=%.3f "
+                         "key_count=%zu key_avg_len=%.1f "
+                         "pages_before=%zu pages_after=%zu host_ms=%.3f "
                          "diag_ms=%.3f total_ms=%.3f",
                          identities, pages, identitiesMs, leaseMs, callbackMs, adoptMs,
-                         commitMs, commitWaitMs, commitWorkMs, hostMs, diagMs, totalMs);
+                         commitMs, commitWaitMs, commitWorkMs, commitPrepareMs,
+                         commitAllocMs, commitMutateMs, commitTrimMs, commitExpectedMs,
+                         commitAdoptionMs, commitKeyCount,
+                         commitKeyCount == 0 ? 0.0
+                             : double(commitKeyChars) / double(commitKeyCount) / 2.0,
+                         commitPagesBefore, commitPagesAfter, hostMs, diagMs, totalMs);
         }
     } publishProfile;
     publishProfile.requestId = context->requestId;
@@ -1786,6 +1811,16 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
         const auto timing = state->ownerModel->pagedPageLedger->LastCommitTiming();
         publishProfile.commitWaitMs = timing.waitMs;
         publishProfile.commitWorkMs = timing.workMs;
+        publishProfile.commitPrepareMs = timing.prepareMs;
+        publishProfile.commitAllocMs = timing.allocMs;
+        publishProfile.commitMutateMs = timing.mutateMs;
+        publishProfile.commitTrimMs = timing.trimMs;
+        publishProfile.commitPagesBefore = timing.pagesBefore;
+        publishProfile.commitPagesAfter = timing.pagesAfter;
+        publishProfile.commitExpectedMs = timing.expectedMs;
+        publishProfile.commitAdoptionMs = timing.adoptionMs;
+        publishProfile.commitKeyCount = timing.keyCount;
+        publishProfile.commitKeyChars = timing.keyChars;
     }
     { const auto now = pubMark(); publishProfile.commitMs = pubMs(pubPrev, now); pubPrev = now; }
     for (auto &plan : plans) plan.lease = PrefixCachePageLedger::Lease();

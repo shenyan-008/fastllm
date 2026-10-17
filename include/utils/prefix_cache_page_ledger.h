@@ -175,6 +175,17 @@ public:
     struct CommitTiming {
         double waitMs = 0;
         double workMs = 0;
+        double prepareMs = 0;
+        double allocMs = 0;
+        double mutateMs = 0;
+        double trimMs = 0;
+        size_t pagesBefore = 0;
+        size_t pagesAfter = 0;
+        size_t trimmed = 0;
+        double expectedMs = 0;
+        double adoptionMs = 0;
+        size_t keyCount = 0;
+        size_t keyChars = 0;
     };
     static CommitTiming &LastCommitTiming() {
         static thread_local CommitTiming timing;
@@ -403,6 +414,18 @@ public:
         const auto commitQueueStart = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lock(mu_);
         const auto commitLockedAt = std::chrono::steady_clock::now();
+        {
+            CommitTiming &timing = LastCommitTiming();
+            timing = CommitTiming();
+            timing.pagesBefore = pages_.size();
+        }
+        const auto commitWorkStart = std::chrono::steady_clock::now();
+        auto commitMark = [] { return std::chrono::steady_clock::now(); };
+        auto commitSpanMs = [](std::chrono::steady_clock::time_point from,
+                               std::chrono::steady_clock::time_point to) {
+            return std::chrono::duration<double, std::milli>(to - from).count();
+        };
+        auto commitPrev = commitWorkStart;
         struct CommitTimingGuard {
             std::chrono::steady_clock::time_point queueStart;
             std::chrono::steady_clock::time_point lockedAt;
@@ -421,9 +444,15 @@ public:
         seen.reserve(adoptions.size() * 2 + 1);
         if (expected != nullptr) {
             if (expected->size() != adoptions.size()) return false;
-            for (const auto &identity : *expected)
-                if (!identity.HasCanonicalFields() || !seen.insert(identity.CanonicalKey()).second)
-                    return false;
+            const auto expectedStart = std::chrono::steady_clock::now();
+            for (const auto &identity : *expected) {
+                if (!identity.HasCanonicalFields()) return false;
+                const std::string expectedKey = identity.CanonicalKey();
+                LastCommitTiming().keyChars += expectedKey.size();
+                if (!seen.insert(expectedKey).second) return false;
+            }
+            LastCommitTiming().expectedMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - expectedStart).count();
         }
         // 2026-10-17（B21 发布 3.10 s）：两处与条目数平方级无关但每个身份都很贵的开销被去掉：
         // ① owners 从 std::set 改哈希集并预留；② 既有记录不再无条件深拷贝
@@ -449,14 +478,26 @@ public:
         size_t newCount = 0;
         std::unordered_set<std::string> adoptedKeys;
         adoptedKeys.reserve(adoptions.size() * 2 + 1);
+        const auto adoptionStart = std::chrono::steady_clock::now();
+        size_t adoptionKeyCount = 0;
+        size_t adoptionKeyChars = 0;
         for (const auto &adoption : adoptions) {
             if (!adoption.identity.HasCanonicalFields() || !adoption.manager || adoption.page < 0)
                 return false;
             if (!owners.insert({adoption.manager, adoption.page}).second)
                 return false;
             const auto key = adoption.identity.CanonicalKey();
-            if (!adoptedKeys.insert(key).second ||
-                (expected != nullptr && !seen.count(key))) return false;
+            ++adoptionKeyCount;
+            adoptionKeyChars += key.size();
+            if (expected != nullptr) {
+                // expected 提供了完整集合：成员检查用 erase 同时保证唯一性，
+                // 不需要第二份 12.8 万条的字符串集（adoptedKeys）。
+                auto found = seen.find(key);
+                if (found == seen.end()) return false;
+                seen.erase(found);
+            } else if (!adoptedKeys.insert(key).second) {
+                return false;
+            }
             auto it = pages_.find(key);
             std::shared_ptr<PageRecord> record;
             if (adoption.lease.Valid()) {
@@ -479,6 +520,15 @@ public:
             newRecords.push_back(it == pages_.end() ? 1 : 0);
             if (it == pages_.end()) ++newCount;
             records.emplace_back(std::move(record));
+        }
+        {
+            const auto now = commitMark();
+            CommitTiming &timing = LastCommitTiming();
+            timing.prepareMs = commitSpanMs(commitPrev, now);
+            timing.adoptionMs = commitSpanMs(adoptionStart, now);
+            timing.keyCount = adoptionKeyCount;
+            timing.keyChars = timing.keyChars + adoptionKeyChars;
+            commitPrev = now;
         }
         auto rollbackNewEntries = [this, &records, &keys, &newRecords]() {
             for (size_t index = 0; index < records.size(); ++index) {
@@ -511,6 +561,12 @@ public:
             rollbackNewEntries();
             return false;
         }
+        {
+            const auto now = commitMark();
+            CommitTiming &timing = LastCommitTiming();
+            timing.allocMs = commitSpanMs(commitPrev, now);
+            commitPrev = now;
+        }
         // 从这里开始不再分配：原地修改未共享的记录、复制品随后 swap 进 map。
         for (size_t index = 0; index < adoptions.size(); ++index) {
             const auto &adoption = adoptions[index];
@@ -526,9 +582,21 @@ public:
             record.l2HostAllocation = 0;
             ConsumeLeaseLocked(record);
         }
+        {
+            const auto now = commitMark();
+            CommitTiming &timing = LastCommitTiming();
+            timing.mutateMs = commitSpanMs(commitPrev, now);
+            commitPrev = now;
+        }
         for (size_t index = 0; index < records.size(); ++index)
             if (copied[index]) pages_.find(keys[index])->second.swap(records[index]);
         TrimInactiveLocked();
+        {
+            const auto now = commitMark();
+            CommitTiming &timing = LastCommitTiming();
+            timing.trimMs = commitSpanMs(commitPrev, now);
+            timing.pagesAfter = pages_.size();
+        }
         return true;
     }
 
