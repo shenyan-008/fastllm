@@ -391,3 +391,34 @@ XDG_CACHE_HOME=/mnt/nvme/LLM/0925/build/request-observability-20261016/xdg-cache
 - 受控 P0 SSD 是 `SSD/p0-live-remaining-20261017-candidate`，用户部署 SSD 是第 13 节的 `SSD/qwen38-observability-off-compat-20261016`。二者不能混用，不能因测试便利切换用户缓存现场。
 
 最终阶段交付要分别给出产品/测试/文档 commit、build 与动态库 SHA256、完整构建日志、host/T0/T1/实机证据、真实字段及来源、未完成项、实际服务操作情况和完整直接部署命令。不将取消功能列为待拍板，不将文档更新或旧通过记录写成新实现/新验收。
+
+
+## 15. user 精简显示批次（2026-10-17，未验收，失败即停）
+
+用户在本窗口将优先项改为 user 模式，并再次明确：user 是 debug/raw 的精简显示子集，只显示核心数据，现有颜色不能改。当前优先级以本节和最新用户指令为准；第 12、14 节中的“原生速度下一待办”是此前交接次序，本批没有实施原生速度修复。
+
+本地实现与关联测试 checkpoint：`2357cfbd`（WIP，不是可部署的通过版本）。源码接手基点 `b6befcd8`，接手工作区干净，无覆盖用户改动。本批改动仅处理显示链路：
+
+- native/Python 的 user 模式保留与 debug 相同的原始诊断事件和字段；删除产生端的 user 专用过滤。原有 verbose/log-level 开关仍按原值生效。
+- server.log 与 raw 保留完整纯文本；user 筛选只作用于 ready 之后的终端。模型加载、warmup、KV/SSD 和 Uvicorn ready 行原样透传。
+- 投影按事件/字段白名单从单个原始事件直接选值，保持到达顺序，不合计、不重算、不补数字；现有颜色表、分类/着色函数经过 AST 对比确认未改。
+- user 保留请求开始、缓存结果与本地候选状态、native prefill、TTFT、Vision 结果、工具调用、API 完成及警告/错误。native 结束事件保留在 raw/debug，避免在 user 中冒充工具解析之前的 API 完成。
+- 当前 native decode 计数/计时仍不可靠；Python callback、全请求平均速度和 scheduler 混合窗口速率留在 raw/debug，本批没有将它们放进 user 作为 native 速度。不存在新实现或新验收的 native 速度字段。
+- Vision 旧 `L1(GPU/RAM)` 字段保留在 raw；user 不展示该模糊驻留标签，只选真实 hit/bytes/耗时。未修改 embedding、KV、SSD、采样、调度、缓存身份或搬运逻辑。
+
+提前复现判定与证据：
+
+- host 足以复现 ready 门、精简字段、数值/顺序不变、颜色不变和日志完整性；T0 可直接编译生产 `FastllmEvent` 头文件并比较 off/user/debug，无需 GPU。
+- 源码自审收据：`/mnt/nvme/LLM/0925/logs/user-mode-20261017T013751Z/source-self-audit.json`。
+- T0 编译命令为 `make -j36`，目录 `/mnt/nvme/LLM/0925/build/request-observability-20261016/host-probes/user-subset-20261017T015751Z`；只有一个 CPU 翻译单元，不涉及 CUDA 架构或模型。编译退出 0，日志 `logs/user-mode-20261017T013751Z/20261017T015740Z-t0-native-compile-3d513b.log`。
+- 新增 `test_user_observability_projection.py` 的 18 项 host/T0 全部通过，含生产 native 发射器的 user/debug 无损对比、off 无新事件；日志 `logs/user-mode-20261017T013751Z/20261017T015749Z-host-user-t0-5d8048.log`。
+- 既有 request progress 文件测试 1 项通过；它仍含旧 callback 别名断言，不能用它证明 native 速度正确。
+- 既有 colorizer 文件测试 8 项中 1 项失败：`test_log_stream_never_receives_ansi` 仍断言精简后的 user 终端等于完整日志，遗漏同步这条旧预期。实际失败为完整日志多保留 `plain` 行；不是 ANSI 或原始事件丢失。原始失败日志 `logs/user-mode-20261017T013751Z/20261017T015749Z-host-colorizer-f97680.log`。
+- 按用户“失败立即汇报并停止”要求，已停止后续构建、T1/实机和部署，没有修正断言后重试。下一次恢复时必须先修正这条测试为“日志完整、终端是子集”，不得将本批写成全绿或 user 已验收。
+- 完整失败收据：`/mnt/nvme/LLM/0925/logs/user-mode-20261017T013751Z/failed-stage-receipt.json`；完整命令、源码操作和退出码实时保存在 `logs/actions.jsonl` 与同目录命令日志。
+
+产品 build `/mnt/nvme/LLM/0925/build/request-observability-20261016` 未执行新的 CMake/make，磁盘动态库仍为原 P0 库，SHA256 `cb5e0bf05ee483f4477e46e227295f0d74ea08333586cd4d3fe621c030a2e440`。host/T0 产物不代表产品库已经重建。没有 T1、没有新库实机证据、没有性能门禁重试。
+
+本窗口只读宿主机快照（2026-10-17 01:46:49 UTC / 09:46:49 Asia/Taipei）发现用户服务 PID `221327`、colorizer PID `221328` 正在运行，8080 有监听，GPU 0–4 在使用；与此前 09:19 快照属于不同时间事实。证据 `logs/user-mode-20261017T013751Z/20261017T014649Z-scene-host-read-only-660962.log`。没有启停、重启或向该服务发请求，也没有取得该进程的实际库映射，不能拿磁盘库哈希充当映射证据。
+
+用户原 SSD、r8 日志与部署现场未改动；第 13 节完整直接命令保持原样。当前运行服务没有加载本批修改。缓存重复事件、L1/L2 混合账本、request ID 早期注册、raw native finish/tool 顺序、native 速度和完整合同矩阵仍未完成；旧严格性能门禁仍失败。SSE 写出测速和 reasoning/answer 分账继续取消。

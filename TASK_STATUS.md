@@ -2,10 +2,13 @@
 
 唯一权威方案、全部证据和完整部署命令：[`docs/request-observability-contract-20261016.md`](docs/request-observability-contract-20261016.md)。
 
+最新窗口已按用户指令优先 user 精简显示；实现/测试 WIP checkpoint `2357cfbd`。新增 18 项 host/T0 通过，但旧 colorizer 断言 1 项失败，已按要求停止，未重建产品库、未做 T1/实机、未操作用户服务。当前未验收；详细证据与恢复入口见唯一方案第 15 节。
+
 | 工作项 | 真实状态 |
 | --- | --- |
 | 多模态追加图片后前置文本误走 SSD 的 P0 | 已修复；受控图片短跑及用户真实请求验证通过 |
-| 原生推理速度：计数、计时、callback/native 字段区分 | 未实现修复，未验收；下一待办 |
+| user 精简显示 | 已有 WIP 源码；旧测试 1 项失败后停止，未构建或验收 |
+| 原生推理速度：计数、计时、callback/native 字段区分 | 未实现修复，未验收；本批不实施 |
 | 缓存重复事件、L1/L2 混合账本、busy/disabled、Vision 层级文案 | 仍有实现缺口 |
 | raw/user/debug 合同、加载透传、request ID 与事件顺序 | 仍有实现/核对缺口 |
 | 全模式/完整分层矩阵、L2 压力和零性能回退 | 未完整验收；旧严格性能门禁未通过 |

@@ -1,5 +1,7 @@
 # 请求观测交接（2026-10-17）
 
+最新 user 精简显示 WIP 与失败停止状态以[唯一方案第 15 节](request-observability-contract-20261016.md#15-user-精简显示批次2026-10-17未验收失败即停)为准；本批未构建、未验收，恢复时先处理记录的旧测试断言。
+
 唯一事实源：[`request-observability-contract-20261016.md`](request-observability-contract-20261016.md)。完整规则不在本文件重复定义。
 
 源码：`/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015`；分支：`fix/pstate-accesslog-silent-20261015`。
