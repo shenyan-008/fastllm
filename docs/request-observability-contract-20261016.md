@@ -1045,3 +1045,15 @@ XDG_CACHE_HOME=/mnt/nvme/LLM/0925/build/request-observability-20261016/xdg-cache
 user必须是debug/raw严格投影，新增/修复先native/debug/raw，再user；无独立计数/计时/合计/猜数/补0/重新tokenize，颜色不动，ready前原样透传，raw/server无ANSI；Vision与Prefix KV分别处理。SSE写出测速、reasoning/answer分账取消，不再询问A/B。旧+0.734%严格门禁仍失败、不重试、不放宽；不能用本次改善宣称零性能回退。禁止修改受保护master/旧build、push/reset/clean、覆盖历史日志/SSD或直接运行旧p0_supervisor.py main。
 
 本次完整可复制接续提示词见 `docs/request-observability-next-window-prompt-20261016.md`；同份纯文本保存在交接证据目录NEXT-WINDOW-PROMPT-20261017.txt。其他入口只维护状态和指针，本文件仍为唯一方案。
+
+## 27.6 B21 记录级预取最小修复（2026-10-17，尚未用户实测）
+
+- 实现/测试提交 `6aaaa367`；源码分支 `fix/pstate-accesslog-silent-20261015`。只改读路径：`src/utils/disk_prefix_cache.cpp` 按块窗口（线程数×3，至少 8）先取块对象、解析 kv 引用，再按 catalog 记录偏移分组，**每条记录只读一次、只校验一次记录摘要、只解析一次对象表**，逐对象仍各自校验摘要；预取结果由既有块循环、装配顺序、`fetched` 去重、进度回调和 `v4 object unreadable` 诊断原样消费。未改 v4 格式、未取消任何校验、未动发布/ledger/lease。
+
+- 根因（T0，隔离 store 副本，357.5 MB 检查点）：块循环按块调用 dispatchObjectReads，每次只有 8 个分片对象且都在同一条记录里；8 个 worker 各自读整条记录、各算一遍 SHA-256。rchar/payload 基线 **5.71x**（2.04 GB / 357.5 MB），strace 按 offset 计数 80 条记录中 50 条被重复读，最坏 16 次、8 个 worker 同读一条。
+
+- T0 验收（同一 store 副本，8 worker，7 个 live root 全部对比基线）：payload、对象数、`hash_order_digest` 逐项一致；rchar/payload **1.07–1.11x**（424.9 MB 检查点 6.09x → 1.11x）；357.5 MB 检查点 load **1030 ms → 671–714 ms**。错误路径（错误 identity、不存在 key）错误码与基线一致；`test/basic/test_disk_prefix_hostlimit` 通过。证据 `logs/ssd-read-amp-t0-20261017T1145Z`（report.json、report-v2-reliability.json、all-roots/、prod-*.json、test-hostlimit.log）。
+
+- 构建：唯一 build `/mnt/nvme/LLM/0925/build/request-observability-20261016`；`cmake -DCMAKE_CUDA_ARCHITECTURES=75`、`make -j36 fastllm_tools`，退出 0、error_count=0、`[100%] Built target fastllm_tools`。新库 SHA256 `f8fb93e205a1f528451d7d1baf5f2d4f7df8c2e39558a543aa398e4d70b92ea2`（与独立候选库逐字节一致）。构建前把旧库 `a90ceb…257b` 移到 `logs/ssd-read-amp-t0-20261017T1145Z/libfastllm_tools.a90ceb-moved.so`，**先保留旧 inode 再链接**，避免截断正在运行的映射；服务 70894 仍在运行旧库（maps inode 131754989），新库需用户决定重启后才生效。
+
+- 仍未完成：用户原配置 117760-token 未重跑，B21 不因本次 T0 改善关闭；按 T0 线性外推读取 18.5 s → 约 6–9 s（±40%），总恢复 27.6 s → 约 15–18 s，恢复速率约 6.5k–7.8k tokens/s，均为估算。剩余串行段（每块 JSON 解析/装配约 190 ms/28 块）与发布 5.769 s 未在本批处理。
