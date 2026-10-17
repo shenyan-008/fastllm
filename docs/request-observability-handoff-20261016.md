@@ -1,15 +1,9 @@
 # 请求观测交接（2026-10-17）
 
-最新接续先读[唯一方案第 18 节](request-observability-contract-20261016.md)：用户拒绝结构化调试行，要求人类友好的核心显示；该 formatter 未实现。`965e48ea` 仅未接入原生计量头文件草稿，源码定位断言失败后停止，未构建/测试/启停服务。此前投影机制通过不能写成可读性通过；本批只读看到用户 PID330941/330942，旧 PID 只作历史。
+唯一方案：[`request-observability-contract-20261016.md`](request-observability-contract-20261016.md)。最新实现和验收在第19节；本文件不重复方案正文。
 
-唯一权威方案：[`request-observability-contract-20261016.md`](request-observability-contract-20261016.md)。本文件只保留状态与指针，不另行定义方案。
+核心实现/测试 `a43dd401`；显示去重 `e7e4d89d`。人类可读user、native committed计数/单调窗口、prefill排除Vision、Python来源区分完成；33项host/T0、隔离5请求、原配置2请求通过。
 
-当前源码和分支见方案第 11 节；最新实际 user 服务批次见第 17 节，构建见第 16 节，历史失败见第 15 节，完整原命令见第 13 节。
+当前新库SHA256 `8aee93d6a4599497a7293a120eacf12daf444b0733daad3c16b037fed401f560`，原配置user服务 `372864` / `372865` 保留8080运行，GPU/SSD/r8日志/容量不变。实际maps、输入来源、原始终端与完整构建证据均在唯一方案第19节。
 
-- user 实现/关联测试 `2357cfbd`，断言修正 `b782b26e`；27 项 host/T0 全绿。
-- 新库已按 SM75、make -j36 构建；原命令 debug 下两个真实短请求均 HTTP 200，32 token；同源 user 投影检查通过，颜色不动。
-- 新库 SHA256 `3194cae73d2cf9a9d9578111f71870b344a86ca36e7ed2eb9a89254505f33f44`，实际加载 maps/inode 已证实。
-- 用户新授权后，主动 SIGTERM 旧 debug `310801`，正常 drain；现 user 服务 `319645` / `319646` 保留运行。只改两个模式参数，SSD/r8 路径/GPU/端口/容量保留。
-- 独立原生 user GPU 服务及实际终端验证已通过（第 17 节）；native 速度、全合同仍未完成，旧严格性能门禁仍失败。SSE 与 reasoning/answer 分账仍取消。
-
-接手先读父级/源码 AGENTS.md、唯一方案、AGENT_HANDOFF、TASK_STATUS、next-window prompt 与流式定位的 actions。每次行动先实时留痕，核对当前 Git 和真实服务现场；无源码变化不重复构建或 P0 验收。
+L2混合压力、全缓存与性能合同未完成，旧严格性能失败保留；取消功能不恢复。接手实时留痕、核对Git和现场、无源码变化不重复验收，不自动启停用户服务。

@@ -1,24 +1,20 @@
 # 当前任务状态（2026-10-17）
 
-唯一权威方案、完整证据和部署命令：[`docs/request-observability-contract-20261016.md`](docs/request-observability-contract-20261016.md)。最新实际 user 服务与真实终端实测见第 17 节；构建/此前 debug 实测见第 16 节，第 15 节保留此前失败。
-
-最新纠正与失败停止状态见唯一方案第 18 节：用户明确拒绝直接显示结构化调试行；人类友好 formatter 尚未实现。原生速度只留下未接入头文件草稿 `965e48ea`，源码定位保护断言失败后停止，未构建/测试/操作服务。第 17 节的通过只属于先前启动和结构化子集机制，不代表可读性达标。
+唯一方案与最新证据：[`docs/request-observability-contract-20261016.md`](docs/request-observability-contract-20261016.md)，当前完成批次见第 19 节；第 15–18 节保留旧失败/旧结构化版本历史。
 
 | 工作项 | 真实状态 |
 | --- | --- |
-| 先前结构化字段子集显示 | `2357cfbd` 已构建并验证机制；用户认为过于复杂，可读性不接受 |
-| 人类友好核心显示 | 未实现；核心口径见第 18 节 |
-| 旧 colorizer 断言 | 测试提交 `b782b26e` 修正；27 项 host/T0 全通过 |
-| user/debug 原始事件一致、ready 前透传、完整纯文本日志 | 本批修复；host/T0 及真实 debug raw 投影验证 |
-| 新库真实请求 | 原命令 debug 服务，两个请求均 HTTP 200，输入 1036、缓存 0、输出 32 |
-| 独立 native user 环境 GPU 实测 | 已启动 user 原生进程及 colorizer；普通/流式均 HTTP 200，真实终端捕获验证通过 |
-| 原生速度：提交计数、生成计时、callback 别名 | 仍未修复；不可靠速度未进入 user 投影 |
-| 缓存重复、L1/L2 混合账本、状态传播、Vision 层级 | 仍有底层缺口，未扩展到本批修复 |
-| 早期 public request ID、raw native finish/tool 顺序 | 仍待办；投影未重排 raw |
-| 多模态追加图片前置文本 P0 | `22611e85` 已修并验收；本批不重复图片矩阵 |
-| 完整分层压力与零性能回退 | 未完整验收；历史严格门禁约 +0.734% 仍失败 |
-| SSE 测速、reasoning/answer 分账 | 用户已取消，不做 |
+| 用户友好核心显示 | 已实现：L1/L2/SSD 实际命中、未命中、prefill/native tokens/s、图片/视频缓存与耗时；颜色不变 |
+| 同源 debug/raw | user 数值全部选取 raw；完整 raw/server 保留，无 ANSI |
+| native 计量 | committed queue 计数、post-prefill 单调窗口、Vision 单独计时已实现并验证 |
+| Python 来源 | heartbeat 不触发首 token，callback/请求平均单独诊断，不冒充 native |
+| host/T0 | 人类可读 19、颜色 8、Python 来源 5、production native T0 1；均通过 |
+| 隔离 GPU | 5 个 HTTP 200；1-token unknown、普通/流式32、图片 MISS/HIT；native总数=API |
+| 原配置 user | text/image 两个 HTTP200，实际终端与同源投影一致；仅一个 L1 显示，native数与API一致 |
+| L2混合压力/完整缓存与性能矩阵 | 未完成；历史严格性能门禁仍失败，不重跑或放宽 |
+| SSE测速、reasoning/answer分账 | 取消，不做 |
 
-build：`/mnt/nvme/LLM/0925/build/request-observability-20261016`；新库 SHA256 `3194cae73d2cf9a9d9578111f71870b344a86ca36e7ed2eb9a89254505f33f44`。
+实现/测试 `a43dd401`；显示去重 `e7e4d89d`；最新文档以当前 Git HEAD 为准。
+build `/mnt/nvme/LLM/0925/build/request-observability-20261016`；库 SHA256 `8aee93d6a4599497a7293a120eacf12daf444b0733daad3c16b037fed401f560`。
 
-最新按用户授权切换并保留 user 服务 PID `319645` / colorizer `319646`，8080、GPU 0–4、原 SSD/r8 日志、818688-token 池未改。真实 maps/inode 证据、输入哈希、原始日志与明确的验收边界均见唯一方案第 17 节（构建在第 16 节）。接手再查现场，不自动启停、不重复无变化的构建/验收。
+当前原配置 user server PID `372864` / colorizer `372865` 保留运行：8080、GPU0–4、原 SSD/r8 路径、818688-token 池。实际加载 maps/inode 证明、完整构建日志、数据哈希、原始输出、退出码与范围限制见唯一方案第 19 节。接手必须再次检查现场；无源码变化不重复构建/验收。

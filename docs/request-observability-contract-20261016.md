@@ -541,3 +541,76 @@ user 投影的真实字段与来源：
 - 接续必须先检查 Git、定位当前函数内的精确修改边界，按用户新授权恢复；避免再次用不唯一的全文件文本锚点。先完整自审再一次性实现 user 可读显示、原生真实提交计数/计时和 callback 来源区分，host/T0 先行，不重复 P0 或旧性能失败路径。
 
 SSE 写出测速与 reasoning/answer 分账仍取消，原 SSD/GPU/容量/日志和颜色规则保留。当前 user 的人类可读显示与 native 速度仍未完成。
+
+
+## 19. 人类可读 user 核心显示与原生计量完成（2026-10-17，通过本批范围）
+
+用户要求立即修复“把 debug 结构化行直接显示给用户”的问题，并明确要求 L1/L2/SSD 命中 token、未命中 token、prefill/native tokens/s、SSD 速度和多模态图片数据均来自同一套 debug/raw 原始数据，终端使用用户友好文案。该批实现和验收已完成。
+
+源码与测试：
+
+- 核心实现/测试：`a43dd401`（native committed-token 计数、单调窗口、Python callback 来源区分、人类可读投影及测试）。
+- 显示去重：`e7e4d89d`（仅 user 终端去除同一请求重复 cache_result，raw/debug 保持两条原始事实）。
+- 先前不完整头文件草稿：`965e48ea` 已被核心实现接入；不可把它单独当成完成状态。
+- 文档 checkpoint 以本节完成提交为准。
+
+### 实现口径
+
+- native 计数在 EOS/stop/partial-prefill 过滤后、token 实际进入 `resultTokenQueue`、`allTokens` 并递增 `curTokens` 后记录；DFlash/MTP 未接受草稿不计入。
+- prefill 和生成阶段使用 monotonic clock；生成速度窗口从 prefill 完成后开始，Vision encode 时间单独记录并从 native prefill elapsed 中排除。
+- raw/debug 保留 `native_generation_summary`、`native_decode`、`prefill_speed`、`vision_*`、Python callback 和 request average 的完整字段。Python 空 heartbeat 不再触发首 token；Python 字段明确为 callback/total average，不能冒充 native。
+- user 只输出人类可读提示，数值直接复制对应 raw 事件：`L1 cache: hit N tokens`、`L2 cache: hit N tokens`、`SSD cache: hit N tokens`、`Uncached: N tokens`、`SSD read: N MiB/s | restore: N tokens/s`、`Prefill: N tokens | N tokens/s`、`Native decode: N tokens/s`、`Image/Video cache: HIT|MISS`、`Image/Video processing: N ms`、`Finished: status | output tokens | elapsed`。可靠数据缺失时显示 `unknown` 或省略，不补 0。
+- user 去掉 `[fastllm-event]`、source/category/event、native handle、调试 ticket、候选页和内部 scheduler 字段；完整 raw/server 仍纯文本、无 ANSI。ready 前加载日志仍原样透传。现有 palette、颜色函数未改。
+- 多请求用短的终端编号；公开 request ID 只在开始显示一次。Prefix 与 Vision 分开；相同 cache_result 只在 user 终端去重，raw/debug 不去重。
+
+### 构建
+
+固定目录 `/mnt/nvme/LLM/0925/build/request-observability-20261016`，显式 SM75，命令 `make -j36 fastllm_tools`；CMake Cache 保持 `CMAKE_CUDA_ARCHITECTURES:UNINITIALIZED=75`。本次完整依赖重编观察到 62 个编译/驱动进程，构建退出 0，`[100%] Built target fastllm_tools`，`error_count=0`。
+
+- 构建日志：`/mnt/nvme/LLM/0925/logs/user-mode-20261017T013751Z/20261017T030759Z-build-native-readable-j36-f0584b.log`。
+- 动态库：`/mnt/nvme/LLM/0925/build/request-observability-20261016/tools/ftllm/libfastllm_tools.so`。
+- SHA256：`8aee93d6a4599497a7293a120eacf12daf444b0733daad3c16b037fed401f560`。
+- Python 打包文件与源码逐字节一致；最后一次显示去重是 Python-only 增量构建，native 库哈希不变。
+
+### Host/T0 证据
+
+- 人类可读投影：19 项（含真实 native emitter T0；无 skip）通过。
+- colorizer：8 项通过。
+- Python callback/heartbeat/provenance：5 项通过。
+- production native metrics T0：1 项通过，实际使用生产 helper；验证 committed queue 计数、prefill 过滤、Vision 排除、单调窗口、unknown 边界和真实 hook 位置。
+- 总 host/T0 证据日志：`logs/user-mode-20261017T013751Z/20261017T030711Z-host-human-readable-final-a9a5ae.log`、`.../20261017T030711Z-host-colorizer-final-3201a6.log`、`.../20261017T030711Z-host-progress-final-d7bbc7.log`、`.../20261017T030711Z-host-native-t0-final-8484be.log`。
+
+### 隔离 GPU 实测
+
+为避免干扰用户现场，先用 GPU5–9、18080、独立 `SSD/user-readable-native-20261017T0310`、8192-token 压缩池完成一次短验收；用户 GPU0–4/8080 服务未被操作。5 个请求均 HTTP 200：1-token 边界、普通 32、流式 32、图片冷、图片重复。五个 raw/server 完整相同且无 ANSI；native summary 的 `generated_tokens` 与 API completion 一致；图片分别 MISS/HIT，Vision 排除时间真实记录；1-token native rate 是 unknown。隔离完整证据：`logs/user-mode-20261017T013751Z/core-readable-live`，verdict `core-live-verdict.json`。
+
+本隔离批没有新 SSD L3 restore；因此没有伪造 SSD 速度或 0。SSD 命中/读取速度的人类可读映射已用 host 真实事件及此前用户 raw 实测字段验证；完整 L3 新库 GPU restore 仍不是本批新增验收项。
+
+### 原配置最终 user 实测
+
+隔离通过后，按第 13 节原命令只使用 `FASTLLM_OBSERVABILITY_MODE=user` 与 `--mode user`，恢复 GPU0–4、8080、原 SSD、r8 日志和完整容量。此前 PID `330941` 已在接手现场前消失，原因未知；本代理没有停止它。随后新启动 PID `372864` / colorizer `372865`，实际 maps/inode 指向本次新库，ready 时池为 `818688` token。服务在最终验证后保留运行。
+
+最终请求输入仍从已记录的固定 `/mnt/nvme/LLM/0925/测试/p0-inputs-20261017/text-A.json` 与 `append-image-1.json` 派生，未改消息内容；请求上限 32。两请求均 HTTP 200、length、输出 32 token：
+
+| 请求 | API input / cached / missed | 实际 user 核心显示 | native summary |
+| --- | --- | --- | --- |
+| text-native | 3084 / 0 / 3084 | `Uncached: 3084 tokens`; `Prefill: 3084 tokens | 1473.180 tokens/s`; `Native decode: 51.291 tokens/s` | generated 32 = prefill 1 + decode 31 |
+| image-cold | 4621 / 3072 / 1549 | `L1 cache: hit 3072 tokens`; `Image cache: MISS`; `Image processing: 3039.505 ms`; `Uncached: 1549 tokens`; `Prefill: 1549 tokens | 1359.798 tokens/s`; `Native decode: 27.962 tokens/s` | generated 32 = prefill 1 + decode 31; vision excluded 3039.505 ms |
+
+最终真实终端捕获与同一份 raw 按打包 colorizer 的 user 投影逐字一致；实际 plain 终端证据 `core-readable-live/original-user-deployment/actual-human-inference.plain.txt`，原始捕获 `actual-terminal.capture.txt`，raw slice `raw-slice.log`。完整最终 verdict：`core-readable-live/original-user-deployment/final-verdict.json`。用户部署完整直接命令：`core-readable-live/original-user-deployment/complete-direct-user-command.txt`。
+
+最终 user 终端示例：
+
+```text
+[1] L1 cache: hit 3072 tokens
+[2] Image cache: MISS
+[2] Image processing: 3039.505 ms
+[2] Uncached: 1549 tokens
+[2] Prefill: 1549 tokens | 1359.798 tokens/s | 1139.140 ms
+[2] Native decode: 27.962 tokens/s
+[2] Finished: ok | 32 output tokens | 5352.7 ms
+```
+
+### 范围边界
+
+本批完成“同一 debug/raw 数据源 + 用户友好核心显示 + 原生 committed token/单调速度计量”的实现和验收。仍未完成：L2 busy/混合来源完整压力矩阵、缓存底层重复/ledger 全部收尾、早期 request ID 注册顺序、工具与 raw native finish 全合同矩阵、历史严格性能门禁（约 +0.734% 失败）。本批未重试或放宽性能门禁，没有宣称零回退。SSE 写出测速和 reasoning/answer 分账继续取消。
