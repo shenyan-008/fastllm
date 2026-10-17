@@ -3150,6 +3150,12 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         const bool imported = Import(ctx,ticket->candidate,ticket->reader.get(),&ticket->state,restoreProgress);
         status.restoreMs = std::chrono::duration<double,std::milli>(Clock::now()-gpuBegin).count();
         status.totalMs = std::chrono::duration<double,std::milli>(Clock::now()-ticket->started).count();
+        FastllmEvent("cache", ctx->requestId, "cache_restore_profile",
+                     "measurement=native_ssd_restore tokens=%d "
+                     "read_ms=%.3f import_ms=%.3f total_ms=%.3f "
+                     "verified_payload_bytes=%llu imported=%d",
+                     ticket->candidate.length, status.readMs, status.restoreMs, status.totalMs,
+                     (unsigned long long)status.loadedBytes, imported ? 1 : 0);
         status.phase = imported ? Status::Ready :
             Clock::now() >= ticket->deadline ? Status::TimedOut : Status::Failed;
         if (!imported) status.reason = status.phase == Status::TimedOut ? "ssd_restore_timeout" : "gpu_restore_failed";
@@ -3937,12 +3943,19 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
             auto &items = Qwen35LinearPrefixSnapshots()[model];
             items.reserve(Qwen35LinearPrefixSnapshotMaxRecords() + 1);
         }
+        const double publishBeginMs = importMark();
         Check(model->PublishDirectPagedPrefix(ctx, length, [&]() {
             for (auto &entry : pools)
                 entry.second->pool->Record(snapshot->tokens, entry.second->ids,
                                            ctx->PrefixCachePageKeys());
             return true;
         }, rollbackDirectPages), "ssd_direct_l1_adoption_failed");
+        const double publishEndMs = importMark();
+        FastllmEvent("cache", ctx->requestId, "cache_import_profile",
+                     "measurement=native_ssd_import timing_scope=through_l1_publication tokens=%d "
+                     "pre_publication_ms=%.3f l1_publication_ms=%.3f "
+                     "elapsed_ms=%.3f",
+                     length, publishBeginMs, publishEndMs-publishBeginMs, publishEndMs);
         // Keep the imported GPU references alive until the scheduler installs
         // the pages into ctx->pastKeyValues and Pick() takes its normal owner.
         if (model->pagedSpillState) {

@@ -1532,19 +1532,36 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
     std::vector<PrefixCachePageLedger::L1Adoption> adoptions;
     adoptions.reserve(identities.size());
     auto rollbackGpu = [&]() {
+        std::map<PagedCacheManager *, std::pair<std::vector<int>, bool>> gpuPagesByManager;
         for (auto &plan : plans) {
             try {
-                auto gpu = Qwen35QuerySpillL1Pages(
-                    plan.manager, context->currentTokens, extraKeys, pageCount);
-                if ((int)gpu.size() > plan.ordinal && gpu[plan.ordinal] >= 0 &&
-                    gpu[plan.ordinal] != plan.previousGpu) {
+                auto found = gpuPagesByManager.find(plan.manager);
+                if (found == gpuPagesByManager.end()) {
+                    auto gpu = Qwen35QuerySpillL1Pages(
+                        plan.manager, context->currentTokens, extraKeys, pageCount);
+                    gpu.resize(pageCount, -1);
+                    found = gpuPagesByManager.emplace(
+                        plan.manager, std::make_pair(std::move(gpu), false)).first;
+                }
+                const auto &gpu = found->second.first;
+                if (plan.ordinal >= 0 && plan.ordinal < (int)gpu.size() &&
+                    gpu[plan.ordinal] >= 0 && gpu[plan.ordinal] != plan.previousGpu) {
+                    found->second.second = true;
                     Qwen35DropPromotedGpuPage(plan.manager, gpu[plan.ordinal]);
-                    Qwen35RestoreSpillTrieHole(plan.manager, context->currentTokens, extraKeys, pageCount);
                 }
             } catch (...) {
                 // Continue cleaning the remaining managers; the ledger abort
                 // below still prevents a failed host promotion from staying
                 // in PROMOTE_PENDING.
+            }
+        }
+        for (const auto &entry : gpuPagesByManager) {
+            if (!entry.second.second) continue;
+            try {
+                Qwen35RestoreSpillTrieHole(
+                    entry.first, context->currentTokens, extraKeys, pageCount);
+            } catch (...) {
+                // Abort every remaining lease even if hole reconstruction fails.
             }
         }
     };
@@ -1577,12 +1594,27 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
         try { abortPlans(); } catch (...) {}
     };
     struct DirectTransactionGuard {
-        const std::function<void()> &cleanup;
+        decltype(cleanup) &callback;
         bool &committed;
         ~DirectTransactionGuard() {
-            if (!committed) cleanup();
+            if (!committed) callback();
         }
     } transaction{cleanup, committed};
+
+    // Query each manager once before publication.  Every manager owns all
+    // page ordinals for its layer/side/rank; querying the full prefix once per
+    // identity made long SSD restores rescan the same trie thousands of times.
+    std::map<PagedCacheManager *, std::vector<int>> prePublishGpuPages;
+    auto queryPrePublishGpu = [&](PagedCacheManager *manager) -> const std::vector<int> & {
+        auto found = prePublishGpuPages.find(manager);
+        if (found == prePublishGpuPages.end()) {
+            auto gpu = Qwen35QuerySpillL1Pages(
+                manager, context->currentTokens, extraKeys, pageCount);
+            gpu.resize(pageCount, -1);
+            found = prePublishGpuPages.emplace(manager, std::move(gpu)).first;
+        }
+        return found->second;
+    };
 
     // Acquire L2 leases before the callback publishes GPU pages.  Every page
     // is also included in the batch so a new SSD-direct page is adopted by the
@@ -1599,9 +1631,8 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
                 if (ref.first == identity.rank) { manager = ref.second; break; }
             }
             if (!manager) return false;
-            auto gpu = Qwen35QuerySpillL1Pages(
-                manager, context->currentTokens, extraKeys, pageCount);
-            gpu.resize(pageCount, -1);
+            const auto &gpu = queryPrePublishGpu(manager);
+            if (identity.pageOrdinal >= gpu.size()) return false;
             const int previousGpu = gpu[(size_t)identity.pageOrdinal];
             auto it = state->pool.find({hash, identity.layer, side, identity.rank});
             if (it != state->pool.end() && previousGpu >= 0) {
@@ -1648,10 +1679,24 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
     catch (...) { published = false; }
     if (!published) return false;
 
+    // The publication callback records every page while the promotion mutex
+    // is held.  Reuse one post-publication query per manager when collecting
+    // producer events and generations for the atomic ledger commit.
+    std::map<PagedCacheManager *, std::vector<int>> postPublishGpuPages;
+    auto queryPostPublishGpu = [&](PagedCacheManager *manager) -> const std::vector<int> & {
+        auto found = postPublishGpuPages.find(manager);
+        if (found == postPublishGpuPages.end()) {
+            auto gpu = Qwen35QuerySpillL1Pages(
+                manager, context->currentTokens, extraKeys, pageCount);
+            gpu.resize(pageCount, -1);
+            found = postPublishGpuPages.emplace(manager, std::move(gpu)).first;
+        }
+        return found->second;
+    };
     for (auto &plan : plans) {
-        auto gpu = Qwen35QuerySpillL1Pages(
-            plan.manager, context->currentTokens, extraKeys, pageCount);
-        if ((int)gpu.size() <= plan.ordinal || gpu[plan.ordinal] < 0) return false;
+        const auto &gpu = queryPostPublishGpu(plan.manager);
+        if (plan.ordinal < 0 || plan.ordinal >= (int)gpu.size() ||
+            gpu[plan.ordinal] < 0) return false;
         uint64_t generation = 0;
         std::shared_ptr<void> producerEvent;
         bool invalidPage = false;
