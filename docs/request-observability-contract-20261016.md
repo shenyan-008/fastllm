@@ -647,3 +647,67 @@ SSE 写出测速与 reasoning/answer 分账仍取消，原 SSD/GPU/容量/日志
 - 当前仍有首请求native候选可能早于Python request_received的注册/生命周期时序缺口；user保留真实顺序，不在显示端重排。L2混合/压力、完整缓存账本/工具生命周期矩阵和历史严格性能门禁未完成；不宣称全任务完成或零性能回退。SSE测速和reasoning/answer分账保持取消。
 - 完整直接user部署命令：`/mnt/nvme/LLM/0925/logs/user-strict-subset-final-20261017T0421/complete-direct-user-command.txt`。它是第13节原命令仅将两处mode改user，GPU/8080/原SSD/原r8日志/容量原样保留，不是包装脚本。
 - 失败原始记录：接手核验曾使用不存在的源码路径 `tools/ftllm/terminal_colorizer.py` 而停止，实际路径为 `tools/fastllm_pytools/terminal_colorizer.py`；初次终端比较遗漏ready上下文；旧文案精确替换保护断言停止。均保留actions/原日志，修正各自验证或文档入口后完成，未重发请求、未改验收阈值。
+
+## 22. 完整问题账与本次真实长上下文缺口（2026-10-17，尚未修复本批新问题）
+
+用户纠正：第21节的user严格子集验收只证明已选事件的来源、值、颜色和日志保全；不能证明整个缓存生命周期、长多模态续聊或SSD后台落盘正确。此前只列9项不完整。以下逐项记录当前对话、源码和交接已暴露的问题；“已修”限列明范围，“待核查”不能冒充已确认根因。历史章节和失败证据继续保留。
+
+### 22.1 已暴露问题逐项账本
+
+| ID | 问题 | 当前状态／证据边界 |
+| --- | --- | --- |
+| B01 | 追加图片使前置文本L1错误退到SSD | 22611e85已修并完成原受控验收；不是B02已修的证明 |
+| B02 | 上轮已完成的后段prefill，下轮仍重复计算，前缀复用长期停在39936 | 当前P0优先项，尚未修复；本节两真实请求已证明现象，尚需压缩复现和定位 |
+| B03 | user隐藏L1/L2零值与SSD之前的候选查询结果 | 2727f5df已投影已有native事件；不代表底层命中全面正确 |
+| B04 | 同一次cache_result重复显示／重复底层事件 | user终端已去重；raw底层Prepare/Restored重复事件仍待收尾，不能累加 |
+| B05 | 总输入、已复用与待预填的数量和时间点显示不清 | 108333/39936/68397在native summary已有真实字段；user缺少及时说明，待改 |
+| B06 | native计数在实际提交之前，混入草稿、EOS/stop或partial-prefill占位 | a43dd401接入committed queue之后计数，已有host/T0和短GPU证据 |
+| B07 | native生成计时混入prefill等非生成阶段 | a43dd401按post-prefill单调窗口分离；仍需保持真实边界 |
+| B08 | Python callback／全请求平均被别名为native decode | a43dd401分源；user不采纳callback或总平均冒充native |
+| B09 | 空heartbeat触发虚假的首token／TTFT | a43dd401已修，已有对应测试 |
+| B10 | 长多模态prefill执行中没有真实进度，结束后才显示速度和未命中数 | 尚未修复；底层内部分块执行时没有同源prefill进度事件；必须debug/raw先实现再投影 |
+| B11 | user按每秒输出native累计速度，形成多行刷屏，显示策略未收敛 | 当前行为真实但显示缺口未收尾；用户询问DFlash口径不代表授权取消实时速度，不能擅自改为只显示最终值 |
+| B12 | SSD后台同步落盘的排队、开始、提交和失败不可见 | 尚未完成；已有部分文本被PrefixCacheDebug开关控制，FASTLLM_OBSERVABILITY_MODE=debug不等于prefix_cache_log_level=debug；需真实共享raw事件 |
+| B13 | user直接暴露结构化debug字段，普通用户无法阅读 | a43dd401主体已改为简短英文，但B05/B11/B12/B14等可读性缺口仍存在 |
+| B14 | 图片未明确区分，恢复/HIT/processing分多行，无法判断是否重新编码 | 尚未修复清楚；需要原生事件明确图片标识、命中来源、是否执行编码与各耗时，user只做友好投影 |
+| B15 | Vision HOST embedding缓存被描述成L1(GPU/RAM)，真实层级不清 | user已不声称GPU驻留，raw旧标签仍待纠正；Vision缓存与Prefix KV严格分开 |
+| B16 | user曾有独立请求编号计数器 | 3028a522已移除，改取raw公开ID后缀 |
+| B17 | user白名单含producer不提供字段，或缺失Vision类型时猜Image/Video | 当前白名单按producer/schema约束；缺失类型为Vision/unknown；字段缺失不补0 |
+| B18 | user在native产生端提前过滤原始事件，raw不完整 | 已改为user/debug产生相同完整原始流；production emitter T0已验证现有范围 |
+| B19 | 加载阶段原样透传与ready后投影边界缺口 | 当前host/实际PTY验证通过；颜色不改，raw/server无ANSI |
+| B20 | 早期native事件公开request ID注册时序不完整 | 仍待收尾；部分cache_lookup早于Python received并缺公开ID，user禁止重排伪装修复 |
+
+以下是既有合同中的待核查／未验收缺口，不以假设冒充已确认根因：
+
+| ID | 待核查项目 | 边界 |
+| --- | --- | --- |
+| R01 | L1前段+L2后段的混合来源账本在Restored路径被覆盖 | 保留真实来源，禁止同token重复记入L1和L2 |
+| R02 | L2 busy/disabled/incomplete与duplicate/gap传播 | busy不能伪装0或MISS，需完整压力矩阵 |
+| R03 | SSD lookup/read/restore/promote完整窗口与速度来源 | 已有read_mib_s/restore_tokens_s不等于所有阶段耗时合同完成 |
+| R04 | tool_call与native/API完成事件顺序的完整生命周期矩阵 | native生成结束不等于API请求完成；不能仅终端遮盖顺序问题 |
+| R05 | 所有raw事件的seq、单调/UTC时间、source、public ID、native handle完整性 | 当前部分事件通过不代表全生产者元数据全部完成 |
+| P01 | 旧严格HTTP耗时门禁约+0.734%失败 | 仍失败，不能宣称零性能回退，不原样重试或放宽阈值 |
+
+SSE写出测速和reasoning/answer token分账已取消，不列为待实现或待用户拍板。用户反复追问构建/实测暴露的是此前验收覆盖不足，不以旧测试通过替代新问题验收。
+
+### 22.2 两次真实请求证据与目前可确认的结论
+
+原始日志保持 `/mnt/nvme/LLM/0925/logs/debug-user-deploy-20261016-r8.raw.log` 和同名server日志。独立证据目录 `/mnt/nvme/LLM/0925/logs/native-prefill-progress-20261017-c8vrt886`；按request ID流式摘录，未重发长请求。
+
+| 原请求ID末尾 | 输入 | 实际Prefix复用 | 未命中／prefill | Vision | 请求输出与耗时 |
+| --- | ---: | ---: | ---: | --- | --- |
+| 971e6a28974d48e1a167c7b4ab8865b0 | 108333 | L3→L1 39936 | 68397；1174.264 tokens/s，58246.689ms | 两项MISS，2931.860ms/282.271ms | EOS950；86916.2ms |
+| d31882dc020a465bbfa55c403e8d73a6 | 109306 | L1 39936，L2=0 | 69370；1182.370 tokens/s，58670.292ms | 两项HIT，47.384ms/1.843ms | EOS549；67524.3ms |
+
+因此问题不是把39936改写成100K，而是查明已完成的后段计算为何没有形成下次可复用的前缀。Vision HIT仅表示embedding复用，不证明对应Prefix KV被缓存。首请求SSD速度225.326MiB/s，restore3825.517tokens/s、restore_ms4322.657；最终native generated950=1prefill生成+949post-prefill decode，最终累计速度64.019tokens/s。native速度包含DFlash最终接受并提交的输出，不包含未接受草稿，也不是acceptance rate。
+
+源码自审强线索（未完成host/GPU验证，不能先当作根因已验收）：多模态内部分块从恢复长度39936开始，每步2048；TryRecordPagedPrefixCacheExtra却以绝对currentLen%2048==0过滤。39936%2048=1024，该偏移在每个完整chunk后不变，可能使后续全部checkpoint被拒；预填尾部与decode记录也有额外安全门。需从生产代码抽取T0验证，再确定不改变模型chunk形状、不额外forward/同步/SSD读取/大块搬运的最小修复。不要粗暴删除安全门或伪造cache_result。
+
+### 22.3 当前执行顺序与验收要求
+
+1. P0先查本地页发布、线性/DFlash snapshot一致性、下一请求查询与SSD后台队列/提交；先host/T0及压缩复现，不重放100K、147456或256000定位。
+2. 一次自审收敛可合并批次：缓存发布修复、native分块prefill真实进度、SSD后台真实状态事件及必要多模态字段；debug/raw先实现和验证，user后投影，不能在user独立修复统计。
+3. 多模态user应清楚表达哪张图片/视频、缓存命中来源、复用的visual token和是否编码；没有原生标识/字段必须先补raw，不独立编号/计时/推算。decode当前是累计窗口；实时输出策略不得仅凭代理偏好取消，先保持既有事实源。
+4. 已读源码和真实日志后才实现，合并必要的host/T0/压缩GPU控制变量一次验收。必须覆盖恢复前缀不是chunk倍数、同图片续聊后段增长、换图拒绝、DFlash状态与计数、缓存入队/提交/失败和prefill过程先于first-token。旧P0无变化通过不能替代这些新场景。
+5. 显式SM75、make-j36、同build无其他构建；用户服务现为466617/colorizer466618，不再沿用419532旧快照，8080/GPU0–4/原SSD/r8日志/818688池保持。当前尚未启停服务或修改产品/构建，GPU5–9只读快照为空闲，实机前仍需再查。
+6. 阶段保存中文本地checkpoint；本节是新问题记录，不是实现/构建/验收完成声明。失败记录原样保留，禁止重复同一失败路径。

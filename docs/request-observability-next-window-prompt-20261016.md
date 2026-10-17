@@ -12,3 +12,5 @@ build /mnt/nvme/LLM/0925/build/request-observability-20261016；库SHA256 8aee93
 未完成：L2混合/压力、完整缓存账本/工具生命周期矩阵、早期request注册时序、旧严格+0.734%性能门禁。P0无变化不重验，旧性能失败不重试、不放宽；SSE测速和reasoning/answer分账取消。
 无源码变化不重复构建/验收，构建SM75/-j36固定build。实机前host/T0判定，输入只从测试读取先记录哈希。保护原SSD/历史日志；不push/reset/clean、不改受保护master/旧build。
 ```
+
+当前新增P0与完整问题账以唯一方案第22节为准：已完成后段prefill续聊仍只复用39936；prefill实时进度、SSD后台落盘和多模态可读性尚未修复。当前只读服务快照server466617/colorizer466618，不能沿用第21节旧PID；接手重新检查。第21节子集通过不等于这些问题已修。
