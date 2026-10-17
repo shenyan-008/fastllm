@@ -70,3 +70,17 @@ make -j36 fastllm_tools
 ```
 
 任何动作先写 `/mnt/nvme/LLM/0925/logs/actions.jsonl`，源码自审查完成后才构建，失败或预见性失败立即报告并停止，不重试同一失败路径；阶段结束保存中文本地 Git checkpoint。
+
+## 请求观测 debug/raw-first 与 user 子集维护规则（2026-10-17）
+
+请求观测必须先维护唯一的 debug/raw 原始事实源，再维护 user 显示子集。`user` 永远是 `debug/raw` 的严格投影，不是第二套采集或统计实现。
+
+- 任何新增事件、字段、计数、计时、缓存层状态、Vision 状态、prefill、native decode、SSD 速度或错误信息，必须先在 native/Python debug/raw 中产生并验证；只有该字段已经出现在 debug/raw、来源和口径明确后，才允许把它加入 user 白名单。
+- 禁止在 user 侧新增独立事件、独立计数器、独立计时器、缓存查询、重新 tokenize、合计、推算、补零、猜测或 fallback。user 只能筛选已有事件和字段、改写标签并格式化终端副本；数值必须逐项复制对应 debug/raw 事件，事件先后顺序和既有颜色规则必须保留。
+- **禁止 user 独立修复/添加底层事件、数据或统计口径。新增必须先加 debug/raw，再加 user；修复必须先核对原生底层与 debug/raw，数据或计量错误先在该事实源修正和验证，禁止在 user 里另写修正逻辑。**
+- 如果用户要求的数值在 debug/raw 中不存在或不可靠，先停止 user 显示改动，先补 debug/raw 的真实产生和验证；数据不可用时 user 省略或显示 `unknown`，不得伪造。
+- debug/raw 必须无损保留完整事件、字段、来源、时间、公开 request id 和 native handle；user 可以隐藏调试字段，但不得删除、重排或改写 raw/debug 事实。相同事件的 user 去重只能发生在终端投影，不能改变 raw/debug。
+- user 的可读性改动必须同时补充“debug/raw 事件存在性、来源、原值、顺序、缺失值和颜色不变”测试；先通过 host/T0，再进行实机验证。禁止只测试 user 文本而不验证对应 debug/raw 原始事件。
+- 加载阶段在 off/user/debug 中都原样透传；ready 后 user 才启用投影。颜色只改变终端副本，server.log/raw 必须保持无 ANSI。
+- 维护顺序固定为：debug/raw 事件与字段实现 → debug/raw host/T0 验证 → user 严格子集投影 → user host/T0 验证 → 新库构建与实机验证。任何 user 新增显示都必须能在 debug/raw 中找到同源证据。
+- 完整合同：`/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015/docs/request-observability-contract-20261016.md`；本规则不能被 user 临时显示需求绕过。
