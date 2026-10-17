@@ -489,3 +489,36 @@ user 投影的真实字段与来源：
 - 所有命令、输入来源、退出码和服务行动实时记录在 `logs/actions.jsonl`；未覆盖历史失败或停机记录。
 
 本批满足“现在构建并做真实短请求及 user 同源显示验证”，不等于请求观测全部完成。native 速度、缓存重复/混合账本、早期请求 ID 与 raw native finish/tool 顺序、L1/L2/L3 全压力矩阵仍待办。旧严格性能门禁约 +0.734% 仍失败，不能宣称零性能回退；未重跑或放宽该门禁。SSE 写出测速、reasoning/answer 分账仍取消。
+
+
+## 17. 原生 user 服务真实启动与终端实测（2026-10-17，通过本批范围）
+
+第 16 节之后，用户明确要求“立刻马上启动 user 模式服务实测”。该新授权包含在原 GPU/8080 现场由此前 debug 服务切换到 user；本节是最新运行状态，第 16 节“尚未独立启动 user”只保留为当时的历史事实。
+
+- 没有产品源码变化，没有重复构建；继续使用第 16 节实际构建的新库，SHA256 `3194cae73d2cf9a9d9578111f71870b344a86ca36e7ed2eb9a89254505f33f44`。产品实现 `2357cfbd`、测试修正 `b782b26e` 不变。
+- 提前复现判定：已有 27 项 host/T0 与真实 debug raw 投影已覆盖筛选、字段/顺序、颜色和完整日志；原生进程的 user 环境及真正 user 终端不能由回放替代，因此执行一次实际切换和两个短请求。未重验多模态 P0、未跑长上下文或旧性能路径。
+- 先核对旧 debug `310801` / `310802`、8080 与 GPU 现场，再只向确认的 server `310801` 发送 SIGTERM。看到 `pending writes saved`、`SSD prefix cache drain complete`、`Finished server process`，colorizer 随 EOF 退出，未强杀。旧管线实际退出 143（本次主动 SIGTERM 的预期状态），不是推理测试失败；证据 `native-user-live/debug-stop-receipt.json`、`debug-pipeline-exit-status.json`。
+- 完整启动命令只在第 13 节原命令上改变两处：`FASTLLM_OBSERVABILITY_MODE=user`、colorizer `--mode user`。完整直接命令文件 `/mnt/nvme/LLM/0925/logs/user-mode-20261017T013751Z/native-user-live/complete-direct-user-command.txt`；反向替换这两处后与原命令逐字节一致，不是包装启动脚本。
+- 保留 GPU 0–4、8080、原 SSD、原 r8 server/raw 路径和所有容量参数，实际自动标定 KV 池仍为 `818688` token。原日志继续追加，启动前偏移实时记在 `launch-log-boundaries.json`，包含此前 debug 和关闭记录的历史未覆盖。
+- 新原生 user server PID `319645`、user colorizer PID `319646`；2026-10-17 02:19:43 UTC / 10:19:43 Asia/Taipei ready。两个进程的实际环境均为 user，colorizer 参数也确认为 user。server 的 maps/inode 与已构建新库逐项核对，证据 `native-user-loaded-processes.json`。
+
+输入仍只从第 16 节同一 `/测试/p0-inputs-20261017/text-MISS.json` 读取；本次请求前重新记录 4789 字节、mtime_ns `1792191690779109698`、SHA256 `7b3ac8a2635a0213ef9072cb4c087045c195cbc1708dda1ee697073e185ad186`、UTF-8 JSON、全部 messages 范围及生成清单。只改变第二请求的 stream=true；每次最多 32 个输出 token。
+
+| 请求 ID | 请求类型 | 结果 | input / cached / missed | output / finish |
+| --- | --- | --- | --- | --- |
+| `fastllm-Qwen3.8-27B-FP8-8f05b7ea573842e288071b4bd0f12f9a` | 普通响应 | HTTP 200 | 1036 / 0 / 1036 | 32 / length |
+| `fastllm-Qwen3.8-27B-FP8-e9e8b1b921ed424180e3d966e1582f25` | stream=true | HTTP 200 | 1036 / 0 / 1036 | 32 / length |
+
+本次是实际 native user 环境下的 GPU 请求，覆盖普通响应与流式 DONE。两次均真实 MISS，native prefill=1036；未把重复输入猜成 L1 命中。实际字段来源仍按第 16 节：native cache/prefill，Python API lifecycle/TTFT/output/status/elapsed；没有将 callback 或请求均速冒充 native decode。
+
+实际终端证据不是事后回放：启动与运行中的工具 PTY 输出分四段读取后立即落盘为 `tty-000.capture.txt` 到 `tty-003.capture.txt`，保留 ANSI 与 CRLF。合并后的 `actual-user-terminal.capture.txt` 仅在验证比较时把 CRLF 归一为 LF，与对同一份完整 raw 按打包 user 投影得到的结果逐字一致。
+
+- 新追加 server/raw 逐字节一致、无 ANSI；user 原生环境中的 `cache_lookup`、`progress` 等诊断仍保留在 raw，未在产生端删掉。
+- ready 前 3443 行含 ready 行完全透传且无颜色；ready 后实际 user 终端为 12 行核心事件，未展示 raw 内部 progress/cache_lookup 或不可靠速率。
+- 每个投影标量来自同一原事件；没有合计、换算、补数或重排；每个请求只显示一次 API request_finished。
+- 现有颜色不变；实际终端 ANSI 与原函数输出完全一致，raw/server 无 ANSI。
+- 原生 user 进程环境、真实新库加载映射、HTTP 状态/usage、实际终端捕获全部成立，`actual-native-user-verdict.json` 的 `passed=true`。
+
+完整本批证据目录：`/mnt/nvme/LLM/0925/logs/user-mode-20261017T013751Z/native-user-live`。核心文件为 `authorized-live-plan.json`、`native-user-ready.json`、`native-user-loaded-processes.json`、`live-short-results.json`、`native-user-raw-slice.log`、`native-user-server-slice.log`、`actual-user-terminal.capture.txt`、`actual-user-terminal.plain.txt`、`actual-native-user-verdict.json`、完整直接 user 命令。每次操作仍先记 actions，退出码和主动 SIGTERM 原始记录保留。
+
+阶段结束保留 user server `319645` / colorizer `319646` 在 8080 运行，没有切回 debug。本批实测补齐“独立原生 user 环境没有启动”的缺口；native 速度计数/计时修复、L1/L2/L3 压力与多模态完整矩阵、早期 request ID 与 raw finish/tool 顺序仍未完成，不能宣称全部合同或零性能回退通过。旧严格性能失败不重试、不放宽；取消功能不恢复。

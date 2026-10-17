@@ -1,6 +1,6 @@
 # FastLLM 请求观测接手入口（2026-10-17）
 
-唯一权威方案与最新证据：[`docs/request-observability-contract-20261016.md`](docs/request-observability-contract-20261016.md)，当前批次见第 16 节，历史失败见第 15 节，完整原部署命令见第 13 节。
+唯一权威方案与最新证据：[`docs/request-observability-contract-20261016.md`](docs/request-observability-contract-20261016.md)，当前实际 user 服务批次见第 17 节，构建见第 16 节，历史失败见第 15 节，完整原部署命令见第 13 节。
 
 源码 `/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015`，分支 `fix/pstate-accesslog-silent-20261015`。
 
@@ -8,7 +8,7 @@
 - 用户要求 user 是 debug/raw 的精简显示子集，现有颜色不动。本批已构建，27 项 host/T0 全通过；新库真实 debug 请求两次 HTTP 200，各输出 32 token，同源 raw 的 user 投影检查通过。
 - 新库 SHA256：`3194cae73d2cf9a9d9578111f71870b344a86ca36e7ed2eb9a89254505f33f44`；真实加载 maps/inode 证据见第 16 节。
 - 原命令 debug 服务 PID `310801`、colorizer `310802` 在本批结束时保留运行，8080、GPU 0–4、原 SSD/r8 日志和 818688-token 容量保持。接手再查现场，不能据历史快照自动启停。
-- 没有另起 user 环境 GPU 服务；native 速度未修复，完整缓存矩阵/性能合同未验收，不能将本批投影通过说成全部完成。
+- 已实际启动原生 user 环境 GPU 服务，普通/流式均 HTTP 200，真实终端捕获与同源投影逐字一致；native 速度未修复，完整缓存矩阵/性能合同未验收。
 - 多模态 P0 `22611e85` 与此前验收继续有效，没有重复无变化的图片验收。
 - SSE 测速、reasoning/answer 分账仍取消；旧严格性能门禁仍失败，未重试或放宽。
 
