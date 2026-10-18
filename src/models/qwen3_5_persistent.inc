@@ -3694,6 +3694,11 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         // 以及源/目标 head 布局差异；只计数，不改变装配结果。
         uint64_t h2dSpanCopies = 0, h2dHeadCopies = 0;
         int h2dEntryHeads = -1, h2dTargetHeads = -1;
+        // 装配缓冲复用（2026-10-18，B21）：原来每个 target pool 都 new 一块
+        // tokens*heads*rowBytes（25k 次、每次 128 KB），首次写入的缺页占满 assemble。
+        // 改成整次 Import 复用一块只增不减的 scratch。
+        std::unique_ptr<char[]> assembleScratch;
+        size_t assembleScratchBytes = 0;
         // 按 group 累加的三段计时（2026-10-18，B21）：原来的 tKv 在 group 循环里被覆盖，
         // 导致 kv_ms 把 chunk 拷贝、拼装和 H2D 混在一起。这里分别累计。
         double h2dReadManyMs = 0, h2dAssembleMs = 0, h2dCopyMs = 0;
@@ -3780,7 +3785,11 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                 // 置零 3.3 GB 是纯浪费（2026-10-18，B21）。
                 const auto assembleStart = std::chrono::steady_clock::now();
                 const size_t outputBytes = (size_t)tokens * targetHeads * rowBytes;
-                std::unique_ptr<char[]> output(new char[outputBytes]);
+                if (outputBytes > assembleScratchBytes) {
+                    assembleScratch.reset(new char[outputBytes]);
+                    assembleScratchBytes = outputBytes;
+                }
+                char *outputPtr = assembleScratch.get();
                 std::vector<uint8_t> filled(targetHeads, 0);
                 for (const auto &item : loaded) for (const auto &entry : item.segments) {
                     if (entry["layer"].int_value() != layer || entry["side"].int_value() != side) continue;
@@ -3810,7 +3819,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                         lease.ranges.size() == 1 &&
                         lease.ranges[0].second - lease.ranges[0].first == targetHeads;
                     if (identityLayout) {
-                        memcpy(output.get(), source, (size_t)tokens * entryHeads * rowBytes);
+                        memcpy(outputPtr, source, (size_t)tokens * entryHeads * rowBytes);
                         std::fill(filled.begin(), filled.end(), uint8_t(1));
                         sourceHeadBase += targetHeads;
                         h2dSpanCopies += (uint64_t)tokens;
@@ -3841,7 +3850,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                                     // 替代原来每 head 一次的小拷贝（2026-10-18，B21）。
                                     const size_t spanBytes = (size_t)spanHeads*rowBytes;
                                     for (int token = 0; token < tokens; ++token) {
-                                        memcpy(output.get()+
+                                        memcpy(outputPtr+
                                                    ((size_t)token*targetHeads+targetHeadStart)*rowBytes,
                                                source+
                                                    ((size_t)token*entryHeads+sourceHeadStart)*rowBytes,
@@ -3858,7 +3867,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                                         const int sourceHead = sourceHeadBase+globalHead-sourceRange.first;
                                         const int targetHead = targetHeadBase+globalHead-targetRange.first;
                                         for (int token = 0; token < tokens; ++token) {
-                                            char *destination = output.get()+
+                                            char *destination = outputPtr+
                                                 ((size_t)token*targetHeads+targetHead)*rowBytes;
                                             const char *sourceRow = source+
                                                 ((size_t)token*entryHeads+sourceHead)*rowBytes;
@@ -3892,7 +3901,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                     source.Allocate();
                     for (int token = 0; token < tokens; ++token) for (int head = 0; head < targetHeads; ++head)
                         memcpy(source.cpuData+((size_t)head*tokens+token)*rowBytes,
-                               output.get()+((size_t)token*targetHeads+head)*rowBytes,rowBytes);
+                               outputPtr+((size_t)token*targetHeads+head)*rowBytes,rowBytes);
                     source.ToDevice(DataDevice::CUDA,{lease.rank},true);
                     bool hasReused = false;
                     const int firstPage = begin / lease.pool->pageLen;
@@ -3928,7 +3937,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                                 for (int head = 0; head < targetHeads; ++head) {
                                     memcpy(pageSource.cpuData+
                                                ((size_t)head*count+token)*rowBytes,
-                                           output.get()+
+                                           outputPtr+
                                                ((size_t)(copied+token)*targetHeads+head)*rowBytes,
                                            rowBytes);
                                 }
@@ -3959,7 +3968,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                         }
                         FastllmCudaCopyFromHostToDevice(
                             (char*)lease.pool->cudaData+(size_t)lease.ids[page]*lease.pageBytes+within*tokenBytes,
-                            output.get()+(size_t)copied*tokenBytes,count*tokenBytes);
+                            outputPtr+(size_t)copied*tokenBytes,count*tokenBytes);
                         copied += count;
                     }
                 }
