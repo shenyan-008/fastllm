@@ -17,3 +17,16 @@
 这些是实际发布函数+ledger的CPU适配器结果，不能直接叠加到线上19728.365tokens/s或宣称20K达成，prefill/decode/GPU/并发写盘尚无本轮全模型证据。原始JOINT-RESULT.json和所有stdout/stderr、预先输入hash在本run。
 
 构建前git submodule status因external两个测试gitlink没有.gitmodules映射退出128，已停止该检查并报告；实际CMake fastllm_tools、PY_API=OFF不使用这些外部测试或pybind子模块，未运行update/init或下载。改为核对CMake实际依赖再进行独立source tree构建。
+
+
+## 2026-10-19 后续实际验收与当前保留决策
+
+构建代码10f167b2，生产独立构建目录build/request-observability-adoption-view-20261019；库491f619314dc10ea011d19f83d7c61ec8a8ff0e15d8cdf49b1ef3f64b23bbbee已安装标准tools/ftllm路径，inode131759047，服务481968，监控486412（2秒，3600秒，始于UTC16:27:39）。后台SM75/-j36构建成功，error0，compiler峰69（nvcc及子进程重复层级计数，不代表69并行job）。
+
+用户实际请求5bf201267ec24dc490b3b102a3b5c2e6：input124734，SSD→L1有效复用122880，miss1854，status=ok、output250。总恢复6311.238ms、19470.032tokens/s；20K需≤6144ms，差167.238ms，未达标。读取2733.016、导入3576.081、发布1670.770ms，adopt325.543ms；上版6228.595ms/19728.365tokens/s，读取2335.043、导入3891.498、发布2027.633、adopt564.725ms。相同恢复规模/载荷字节，完整prompt不同：总+82.643、read+397.973、import−315.417、publish−356.863、adopt−239.182ms；不把局部收益称整体达标。
+
+恢复宽包围的进程physical reads为3406733312B，上版98304B；NVMe3406876672B（设备与分区同一I/O不得相加）。本次大量物理SSD读取，上版近乎页缓存；不是等冷热A/B，不能把82.643ms全部归因于代码。原始read_profile.disk_ns含分配/初始化等调用区间，不等于纯pread等待；extract_ms含查找、复制和SHA，不是纯SHA；后续归因必须按真实源码边界。
+
+部署控制器因/proc stat的带空格comm解析失败，native已经启动一次但monitor未接；第一次monitor复制了旧RAW绝对路径且依赖缺失predeploy边界文件而退出。失败原文保留，修正新monitor-attached.py后仅挂接同一native，未第二次启停。监控从实际挂接边界开始，启动采样缺口不回填。ready收据、失败记录、实际请求证据均在logs/b21-adoption-view-deploy-20261019T0018。不得再运行该目录原deploy_once.py，避免重复部署。
+
+三个19728回退tag均解引用到f948e5b7，99bd5a4b旧库copy和原inode均已SHA验证保留。用户询问是否回退后选择“继续”：保留发布候选继续读取优化，无自动回退。实际请求证据路径是logs/b21-adoption-view-deploy-20261019T0018/adoption-view-request-1-result.json，上一回复误链至T0目录，此处更正。当前分支不含原目录1553a6d4身份模板实验或262f0a78借extraKey实验。
