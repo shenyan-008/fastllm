@@ -1,6 +1,6 @@
 # B21 局部优化与后续重写依据（2026-10-18）
 
-> 当前部署：5fb9a761/ac560cb1，服务245447，监控246359。21:24用户实测106496token：13030.583tokens/s、8172.773ms，20K未达成；详见局部优化阶段证据末节。后续成功构建直接部署监控。
+> 当前部署：a8e397b6/68557a2f，服务276244，监控276247；21:51已ready，HTTP200，KV池818688。全局head映射已修复，23项独立参考T0通过，等待用户新版实测；旧版13K不证明映射正确。后续成功构建直接部署监控。
 
 用户指令：重写放最后；先优化现有实现，实时留痕，总结可复用的经验和失败。最终门槛仍为20000 tokens/s。本阶段不是“优化到极致”或端到端达标声明。
 
@@ -97,3 +97,14 @@ T0实际memcpy字节13958643712→13958643712不变，segment检查13631488→42
 计时归因纠正：state_ms在tState=importMark()处结束，发生在sourceSegments构建之前。上一节和user-request-1-result.json所写“新增索引准备计入state”不成立，+442.838ms尚未归因；保留旧数值，不能拿它证明索引变慢。已在首次发现时向用户报告。完整导入/总恢复是直接墙钟，不受该归因纠正影响；后续独立拆分线性状态读取/还原后再判断。
 
 剩余局部候选：读/校验3.870s、线性状态state542ms、Record callback514ms、adopt478ms。此轮不混改这些路径，不重复线程翻倍或8+8流水。后台SM75/-j36生产构建中；旧库已cp验SHA后mv保inode，原服务仍运行旧库。构建成功后按持续授权部署一次、监控并通知用户实测；20K尚未达成。
+
+
+## 2026-10-18 21:51 +08 修复版部署完成
+
+当前代码a8e397b6ed69d548bba00b7beaef5195ff5f0a89，部署库SHA256 68557a2ff26cc5fb56cabb7ee5505e1a61161932dccb85108b8a6e73393ec1ab，inode131758452；服务276244、监控276247（2秒采样，3600秒），8080 LISTEN、/v1/models HTTP200、KV池818688。ready收据logs/b21-head-range-deploy-20261018T1345Z/ready-loaded-service.json，启动参数与上一版逐项相同；原始raw/server无ANSI。已通知用户可实测，代理未发推理请求。新版性能未知，不能沿用旧版13030.583tokens/s作为修复版实测。
+
+构建后台SM75/-j36成功，Built target fastllm_tools，error_lines=0；本轮只重编一个运行时翻译单元，实际编译器峰值1，不把-j36写成36个编译器同时运行。构建前旧库cp验SHA再mv保inode；备份与运行时证据在logs/b21-next-local-20261018T1331Z，回退标签checkpoint/b21-13k-local-opt-20261018T1331Z指向历史基线3584833d（含已知映射错误，仅作用户指定历史回退，不自动回退）。
+
+部署工具曾失败：复制的supervisor保留旧相对RUN目录，创建旧launch-console.log时FileExistsError，在Popen前退出；因此原服务停止后未立即起来，首次PID检查失败。已立即汇报并保留失败脚本/日志，按已授权的同次部署修正为Path(__file__).resolve().parent，完成首次native启动和监控。原服务停止1次，新native实际启动1次；未循环重启、未回退、未修改或删除SSD缓存。详见prelaunch-failure-and-correction.json及supervisor.log，不能把监督器prelaunch记录误算为模型实际启动。
+
+下一步只观察用户实际请求，核对正确范围映射后的assemble_bytes应随恢复规模约为旧路径的四分之一，以及总恢复/read/import/发布与物理I/O条件；字节预期以实际元数据为准。后续局部空间仍有读/校验、线性状态、Record/adopt；本轮未改这些路径，重写仍放最后，20K门槛不变。
