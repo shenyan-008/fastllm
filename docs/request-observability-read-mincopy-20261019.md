@@ -13,3 +13,12 @@
 原始证据logs/b21-read-mincopy-20261019T0040/COMPLETION-RESULT.json、001-record-source-controls.stdout.log、所有逐进程stdout/stderr、冻结输入manifest与SHA（测试/b21-read-mincopy-20261019-r1）。准备阶段曾有一次直接源码读取未经过行动记录包装，已停止该未记录方式，此后使用落盘audit.py；该事实不能补记成先记录。
 
 本轮最新现场核对UTC22:48：旧481968/486412不可见、8080无LISTEN；没有服务启停动作，退出原因未知，不能沿用旧ready或通知可实测。当前安装库仍491f6193。19728回退tag/99bd5a4b双备份保持；19470前读优化tag为checkpoint/b21-19470-before-read-20261019。
+
+
+## 2026-10-19 驻留内存残差定位
+
+用户选择先定位大 manifest 结束驻留内存中位数 +40 KiB，暂不部署。针对同一大 manifest 做两轮交错 A/B，在 P（进程初始）、B（Load前）、L（Load后）、C（关闭cache后）四个暂停点读取 /proc/<pid>/smaps、smaps_rollup、status、maps、task syscall；只冻结自有CPU诊断子进程，无服务信号。输入与输出state/manifest guard一致。
+
+原始四组结束RSS +40 KiB来自不同启动布局：Load前RSS本身已有差异。精确快照显示候选在L点总RSS相对基线 −56/−20 KiB，PSS −25/−61 KiB；C点总RSS −8/−24 KiB。两轮均见[heap]约−25.45 MiB、anonymous_other约+25.46 MiB相互抵消，属于分配器/匿名映射布局变化；候选没有可归因的稳定RSS增长。候选二进制仅比基线text增加592 B，不能解释40 KiB。该残差已定位为测量布局噪声，未发现本改动的内存牺牲。
+
+证据：logs/b21-read-mincopy-20261019T0040/rss-diagnostic/RESULT.json及各stage smaps/status/maps/task文件。该诊断没有新增性能矩阵、生产构建或服务动作；用户此前选择“先定位40 KiB，暂不部署”仍有效。运行时收益/正确性结果见本run COMPLETION-RESULT.json：记录94控制、ReadSession 74子进程通过，冷/热load分别节省16.728/33.028ms，候选CPU和peakRSS下降；这仍不是整机20K证明。
