@@ -1,6 +1,6 @@
 # 当前请求观测状态（2026-10-18 18:15）
 
-> 当前部署7d9ae33c/0e901bd8，服务348849、监控348852，KV池818688。22:34实际请求120832token：18871.140tokens/s、6403.005ms；20K还差361.405ms，未自动回退，等用户决定。证据logs/b21-json-trial-20261018T1425Z/user-request-1-result.json。
+> 当前部署候选a90ac85a/99bd5a4b，服务420430、监控420433，23:17 ready/HTTP200，KV池818688；等待用户实际请求，20K未验。3版CPU time/CPU/RSS所测均不比18.8K留档版本差，preJSON约0.6MiB元数据peak残差仍保留。证据logs/b21-metadata-deploy-20261018T1511Z/ready-loaded-service.json。
 > 上一版参考：a8e397b6/68557a2f，108544token为14878.902tokens/s、7295.162ms；已由本轮候选替换，不能当候选实测结果。
 
 > 当前以[局部优化阶段证据](docs/request-observability-local-opt-20261018.md)末节及本页顶部现场为准；下文旧现场仅作对应时点历史。

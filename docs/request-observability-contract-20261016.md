@@ -1376,3 +1376,12 @@ T0 结果（357.5 MB 隔离副本，只读）：读取 `load_ms` 基线 478.2 �
 测试计数证明正常28块由legacy/current各56次ParseBlockRow降为candidate28次（每块一次），同样缺字段/错误链/错误内容均fail closed；state指纹/顺序和每个载荷SHA逐项一致。输入测试/b21-metadata-validation-20261018-r1/manifest-with-pipeline.json；原始证据logs/b21-metadata-validation-20261018T1453Z/及manifest-lifetime/，最终JOINT-RESULT.json与CPU-DELIVERY.json。探针后台SM75/-j36，测试无GPU/模型请求、无线上cache操作。
 
 准备清单曾因多余括号SyntaxError在执行前失败，已报告，未开始测试或改现场；原始stdout/stderr保留。源码自审/三版CPU范围通过后按用户持续授权构建最新版本、部署一次并监控通知实测；不得因CPU比例直接报生产tokens/s。
+
+
+## 2026-10-18 23:17 +08 元数据验证/存活候选已部署
+
+当前代码a90ac85a（含a4893674），源码构建HEAD5b52b106；库SHA256 99bd5a4bc78234243dc0defad0ad3b5c0dfa16386cca5c515440a3ab935e7fe6，inode131758730。生产后台SM75/-j36构建成功，Built target fastllm_tools、error0；本轮增量编译器峰值1，如实记录，不为制造36编译器做无意义全量重编。旧库0e901bd8已cp验SHA后mv保inode，回退点checkpoint/b21-18871-before-audit-20261018T144931Z保持。
+
+服务420430、监控420433（每2秒，3600秒），ready/8080、/v1/models HTTP200、KV池818688、实际映射新库、raw/server无ANSI。旧server348849停止1次，新native启动1次，监督器无失败，无自动回退；服务argv与原版逐项相同。代理没有推理请求，只有model-list readiness读取。已立即通知用户现在可实际请求。
+
+完整run logs/b21-metadata-deploy-20261018T1511Z/，ready-loaded-service.json、PRODUCTION-BUILD-RESULT.json、deployment-command.json保留对应原始收据；最终CPU证据logs/b21-metadata-validation-20261018T1453Z/manifest-lifetime/JOINT-RESULT.json。CPU联合范围通过、相对当前18.8K所测全部time/CPU/RSS不更差，不等于全GPU/预填充/解码/并发/写盘无退化证明；preJSON约0.6MiBmanifestpeak残差及full阶段peak差值已记入前节，不删改。新版端到端尚无用户实测，不能把旧18871.140或CPU百分比当新版速度。
