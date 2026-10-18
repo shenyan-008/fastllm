@@ -3899,8 +3899,19 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         Check(!keepGoing || keepGoing(),"ssd_restore_cancelled_or_timeout");
         // Make every native/conversion H2D write complete before recording the
         // producer events consumed by the direct L1 publication transaction.
+        const auto h2dSyncStart = std::chrono::steady_clock::now();
         FastllmCudaSyncCurrentThreadStream();
+        const double h2dSyncMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - h2dSyncStart).count();
         tCopy = importMark();
+        // 2026-10-18（B21）：H2D 窗口的原生分段。copy_ms 是 tKv→sync 完成的整段
+        // （含拷贝调用与最后一次全流同步），sync_ms 单独量最后一个同步的等待；
+        // 两者都是在既有同步点上计时，不新增任何同步或拷贝。
+        FastllmEvent("cache", ctx->requestId, "cache_h2d_profile",
+                     "tokens=%d load_ms=%.3f state_ms=%.3f kv_ms=%.3f copy_ms=%.3f "
+                     "sync_ms=%.3f total_ms=%.3f",
+                     length, tLoad, tState-tLoad, tKv-tState, tCopy-tKv, h2dSyncMs,
+                     importMark());
         PrefixCacheDebug("[Prefix SSD] import-profile: load_ms=%.1f state_ms=%.1f kv_ms=%.1f copy_ms=%.1f total_ms=%.1f.\n",
                          tLoad, tState-tLoad, tKv-tState, tCopy-tKv, importMark());
         std::string provenance = candidate.provenance;
