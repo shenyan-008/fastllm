@@ -3694,6 +3694,9 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         // 以及源/目标 head 布局差异；只计数，不改变装配结果。
         uint64_t h2dSpanCopies = 0, h2dHeadCopies = 0;
         int h2dEntryHeads = -1, h2dTargetHeads = -1;
+        // 按 group 累加的三段计时（2026-10-18，B21）：原来的 tKv 在 group 循环里被覆盖，
+        // 导致 kv_ms 把 chunk 拷贝、拼装和 H2D 混在一起。这里分别累计。
+        double h2dReadManyMs = 0, h2dAssembleMs = 0, h2dCopyMs = 0;
         for (const auto &group : bundlesByBegin) {
             Check(!keepGoing || keepGoing(),"ssd_restore_cancelled_or_timeout");
             const int begin = group.first;
@@ -3741,7 +3744,12 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                         memcpy(loaded[index].data.get()+offset,p,n);
                     }});
             }
-            reader.ReadMany(requests);
+            {
+                const auto readManyStart = std::chrono::steady_clock::now();
+                reader.ReadMany(requests);
+                h2dReadManyMs += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - readManyStart).count();
+            }
             tKv = importMark();
             Check(tokens > 0 && begin >= 0 && begin + tokens <= length, "ssd_kv_token_range");
             for (auto &target : pools) {
@@ -3767,6 +3775,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                 const size_t rowBytes = (size_t)targetDim * sourceUnit;
                 // 不零初始化：下面按 head/token 完整覆盖，并由 all_of(filled) 兜底；
                 // 置零 3.3 GB 是纯浪费（2026-10-18，B21）。
+                const auto assembleStart = std::chrono::steady_clock::now();
                 const size_t outputBytes = (size_t)tokens * targetHeads * rowBytes;
                 std::unique_ptr<char[]> output(new char[outputBytes]);
                 std::vector<uint8_t> filled(targetHeads, 0);
@@ -3866,6 +3875,9 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                 }
                 Check(std::all_of(filled.begin(),filled.end(),[](uint8_t v){return v != 0;}),
                       "ssd_kv_missing_range");
+                h2dAssembleMs += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - assembleStart).count();
+                const auto copyStart = std::chrono::steady_clock::now();
                 if (convert) {
                     FastllmCudaSetDevice(lease.rank);
                     Data source(DataType::FLOAT16,std::vector<int>{targetHeads,tokens,targetDim});
@@ -3943,6 +3955,8 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                         copied += count;
                     }
                 }
+                h2dCopyMs += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - copyStart).count();
                 coverage[targetKey] += tokens;
             }
         }
@@ -3961,10 +3975,12 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         FastllmEvent("cache", ctx->requestId, "cache_h2d_profile",
                      "tokens=%d load_ms=%.3f state_ms=%.3f kv_ms=%.3f copy_ms=%.3f "
                      "sync_ms=%.3f span_copies=%llu head_copies=%llu entry_heads=%d "
-                     "target_heads=%d total_ms=%.3f",
+                     "target_heads=%d readmany_ms=%.3f assemble_ms=%.3f h2d_ms=%.3f "
+                     "total_ms=%.3f",
                      length, tLoad, tState-tLoad, tKv-tState, tCopy-tKv, h2dSyncMs,
                      (unsigned long long)h2dSpanCopies, (unsigned long long)h2dHeadCopies,
-                     h2dEntryHeads, h2dTargetHeads, importMark());
+                     h2dEntryHeads, h2dTargetHeads, h2dReadManyMs, h2dAssembleMs, h2dCopyMs,
+                     importMark());
         PrefixCacheDebug("[Prefix SSD] import-profile: load_ms=%.1f state_ms=%.1f kv_ms=%.1f copy_ms=%.1f total_ms=%.1f.\n",
                          tLoad, tState-tLoad, tKv-tState, tCopy-tKv, importMark());
         std::string provenance = candidate.provenance;
