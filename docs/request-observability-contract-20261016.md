@@ -1114,3 +1114,54 @@ user必须是debug/raw严格投影，新增/修复先native/debug/raw，再user�
 | L1 发布 | 2.91 s | 1.5 s | commit 0.90（prepare 0.66、alloc 0.19）、adopt 0.53、callback 0.62、lease 0.37；继续压 prepare/alloc 与 adopt |
 
 禁止：取消/弱化记录或对象摘要、改用格式不兼容的哈希、跳过命中、额外模型 forward/GPU 同步、长跑定位。20K 若在所有管道优化后仍不可达，必须先给出实测上限，再由用户决定是否改校验/格式，不得自行放宽。
+
+## 28. 2026-10-18 回退窗口：候选优化回退与真实命中复核
+
+### 28.1 当前现场（2026-10-18 11:00 +08）
+
+- 源码 HEAD `1967522f`（docs-only；代码 `4c2ce5fa`）；**无代码改动**，本窗口交接文档有未提交更新（勿 checkout/reset 丢弃）；分支 `fix/pstate-accesslog-silent-20261015`。
+- 库 `ac98f7b3dd903c2de9a8d566c6f066b62e33626edd70f7840187166bbc7c73d4`；用回退后的源码重新构建，产物与交接库**逐字节一致**。
+- 服务 8080 LISTEN，pid 88386（旧库 `ac98f7b3`）；监控 pid 91713（2 s 采样，run `logs/user-deploy-monitor-20261018T1015Z`，10:15 起 3600 s，约 11:15 到期）。
+- GPU0–4 已加载：14465 / 14355 / 14355 / 14355 / 4927 MiB（10:17 快照）。
+
+### 28.2 本窗口尝试过的候选（已回退，补丁留档）
+
+候选库 `bfc5a01b` 的改动（全部在 `logs/t0-window-20261018/rollback-bfc5a01b.patch`，5 个文件）：
+
+1. 读取：记录级读取改一次 pread 进未初始化缓冲、按对象直接拷出；block JSON 预取阶段并行解析一次、消费端复用；state refs 与 chunk 预取重叠；默认读取线程保持 16（T0 实测 32 更慢）。
+2. pre_publication：`cache_import_profile` 增加 native 字段 `load/state/kv/copy/assemble/h2d/h2d_sync/import_direct_groups`；去掉 `output` 的 4.34 GB 零初始化；布局同构时按页直接从 bundle 字节 H2D（首组逐池 memcmp，不一致全局回退）。
+3. 发布：`Record()` 按 pool 并行；adopt 循环每 manager 取一次锁。
+4. 尝试过 commit key 复用，T0（123904 身份：682/693 ms vs 716/704 ms）**无收益，已回退该子项**。
+
+T0 结果（357.5 MB 隔离副本，只读）：读取 `load_ms` 基线 478.2 → 候选 203.4/217.0（约 2.2x）；`hash_order_digest=3d4518b7…1989`、哈希字节 358,806,249 与基线**完全一致**；`test_disk_prefix_hostlimit` PASS、direct-publish T0 PASS。
+
+### 28.3 回退原因与 MISS 取证（重要，避免重复误判）
+
+- 用户 2026-10-18 10:2x 明确要求“立刻马上回退”，已回退到 `4c2ce5fa` + `ac98f7b3`。
+- 回退前候选库进程（10:02）首条请求 A（91808 token）MISS，`reason=no_published_checkpoint`。取证结论：
+  - lookup 只按 `Prefix(ctx,length)`（token + media/position 键）匹配，**不看 KV 内容链**；chain_tip 不同不等于 MISS。
+  - v9 检查点是 128000/130048/132096，**比 A 长**，A 不可能使用；A 可用的 ≤91808 检查点（91776 等）是 10-16 另一段，key 不同。
+  - A 与 v9 的链：block 0/1 相同，block 2（token 512–768）不同；说明前缀内容在该处已不同。
+  - A 在 prefill 中写出 2048–90112；10:30 的 B（92534 token）前缀覆盖 90112，回退后的旧库直接 L3 命中该检查点 ⇒ **候选库写路径/身份键与旧库兼容**，没有证据表明候选改坏缓存。
+  - 结论：MISS 的直接原因是“token 长度/前缀对不上”，不是缓存损坏。冷启动后第一条请求若库里没有同前缀检查点，整段重导属正常行为。
+
+### 28.4 回退后真实命中实测（旧库 ac98f7b3）
+
+请求 `fastllm-Qwen3.8-27B-FP8-2999df08dbef41faa2afadd610ac09d7`，输入 92534 token，L3(SSD)→L1 恢复 90112：
+
+- `read_ms=3767.888`、`read_mib_s=782.171`、`import_ms=4758.969`、`total_ms=8528.494`、`restore_tokens_s=10565.992`、`verified_payload_bytes=3090294253`。
+- `pre_publication_ms=2824.366`、`l1_publication_ms=1920.651`。
+- publish：identities 176.951 / lease 206.305 / callback 401.966 / adopt 347.094 / commit 637.424（prepare 467.601、alloc 139.668、mutate 6.697、trim 0.051）。
+- TTFT 12674.659 ms。
+- 证据：`logs/user-deploy-monitor-20261018T1015Z/new-raw-since-deploy.log`。
+
+### 28.5 经验教训（已写入 EXPERIENCE.md 8 条）
+
+包含：未逐字获令启停、启动链整体后台化、无 GPU 沙箱启动、反复 kill、`git checkout --` 丢弃改动；命中判定只看 token/media 前缀、检查点长度上限、冷启动首条必 MISS、跨库兼容验证、只读 SQL/链走查、监控前置条件、真实命中数据、后续硬性纪律与当前现场。接手方务必先读 `EXPERIENCE.md` 末尾 2026-10-18 的 8 条。
+
+### 28.6 下一步（由用户决定）
+
+1. 是否重试候选 `bfc5a01b`：若重试，必须后台构建、先跑 read-amp T0（摘要/哈希字节一致）+ hostlimit + direct-publish，再由用户逐字下令部署一次；部署后用“与已发布检查点同前缀且长度 ≥ 该检查点”的请求验证命中，而不是用短于检查点的新请求判断。
+2. 20K 预算不变：读取 5.37→2.5 s、pre_publication 3.84→2.0 s、L1 发布 2.91→1.5 s，总恢复需 ≤6.40 s。
+3. 任何部署/重启必须先拿到用户对该次动作的逐字指令；不再用选项代替授权。
+4. 新窗口提示词：`docs/request-observability-next-window-prompt-20261018b.md`（纯文本同份在 `logs/ssd-handoff-20261018T1100Z/NEXT-WINDOW-PROMPT-20261018b.txt`）。

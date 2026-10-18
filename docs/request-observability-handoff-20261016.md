@@ -1,11 +1,11 @@
-# 请求观测交接（2026-10-18）
+# 请求观测交接（2026-10-18 11:00）
 
-唯一权威方案：[request-observability-contract-20261016.md](request-observability-contract-20261016.md)，**当前接续看 27.7 节**，计数 25 节，历史批次与证据 26 节。
+唯一权威方案：[request-observability-contract-20261016.md](request-observability-contract-20261016.md)，**当前接续看 28 节**（本窗口回退与真实命中），计数 25 节，历史批次 26 节，10K 演进 27.7 节。
 
-最新提交 `4c2ce5fa`，库 SHA256 `ac98f7b3dd903c2de9a8d566c6f066b62e33626edd70f7840187166bbc7c73d4`。
+当前状态：源码 `4c2ce5fa`（HEAD `1967522f` docs-only），无代码改动，本窗口交接文档有未提交更新；库 `ac98f7b3…c73d4`；服务 8080 pid 88386；监控 pid 91713（约 11:15 到期）。
 
-B21 性能：**10K 已达成**——128000-token 用户实测 `restore_tokens_s=10545.411`、总恢复 12.138 s、读取 5369.6 ms、发布 2905.3 ms（commit 895.5 ms）。原始 4269.352 的 2.47x。**B21 仍 P0**：用户最终要求 20K，需要总恢复 ≤6.40 s；剩余 读取 5.37 s / pre_publication 3.84 s / 发布 2.91 s。
+B21：**10K 已达成**（最近真实 L3 命中 90112 token：10565.992 tokens/s、总恢复 8528.494 ms、read 3767.888 ms / 782.171 MiB/s）。**20K 未达成**，需总恢复 ≤6.40 s；预算 读取 5.37→2.5 / pre_publication 3.84→2.0 / 发布 2.91→1.5。
 
-2026-10-18 08:48 +08 快照：**8080 无监听、server/colorizer 已退出、GPU 全空、监控已退出**；原服务 320245 在 22:36 后消失，原因未采集。新窗口不得自动重启；部署/重启由用户决定。
+候选库 `bfc5a01b` 已按用户指令回退；5 个文件改动在 `logs/t0-window-20261018/rollback-bfc5a01b.patch`。回退原因与 MISS 取证见 28.3：lookup 只看 token/media 前缀；v9 检查点 128000+ 比首条请求 91808 长；91776 是另一段；候选库写出的 90112 被旧库命中，说明写路径兼容。
 
-证据：`logs/ssd-read-amp-t0-20261017T1145Z`（T0/strace/sweep）、`logs/user-deploy-monitor-20261017T2035Z…2205Z`（逐次部署与请求证据）、`logs/debug-user-deploy-20261016-r8.*`。完整直接 user 命令见唯一方案 27.3 及 `logs/user-deploy-monitor-20261017T102123Z/complete-direct-user-command.txt`。新窗口入口：[request-observability-next-window-prompt-20261018.md](request-observability-next-window-prompt-20261018.md)。
+**不要自动启停/部署**；任何 restart/deploy 必须先拿到用户对该次动作的逐字指令。新窗口入口：[request-observability-next-window-prompt-20261018b.md](request-observability-next-window-prompt-20261018b.md)。经验教训：`/mnt/nvme/LLM/0925/EXPERIENCE.md` 末尾 2026-10-18 的 8 条。
