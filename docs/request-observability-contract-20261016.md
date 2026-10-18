@@ -1267,10 +1267,25 @@ T0 结果（357.5 MB 隔离副本，只读）：读取 `load_ms` 基线 478.2 �
 
 与上一版同106496token的实际记录相比：速度11410.068→13030.583tokens/s（+14.203%），总恢复9333.511→8172.773ms（-1160.738ms）；read3744.738→3869.889（+125.151ms），import5586.885→4300.850（-1286.035ms）。这是一条对一条实测记录对照，不是受控重复全模型A/B。
 
-装配2013.772→631.510ms，但新增索引准备计入state：99.530→542.368ms（+442.838ms）；完整host导入至H2D计时3619.223→2592.004ms，不能只报内圈下降。发布1867.603→1677.939ms，lease273.470→24.296ms；callback513.531、adopt478.354、commit316.800ms。commit包含在publish/import中，不重复加总。
+装配2013.772→631.510ms，state99.530→542.368ms（+442.838ms，原因未定位；state计时在索引构建前结束）；完整host导入至H2D计时3619.223→2592.004ms，不能只报内圈下降。发布1867.603→1677.939ms，lease273.470→24.296ms；callback513.531、adopt478.354、commit316.800ms。commit包含在publish/import中，不重复加总。
 
 新增native计数已实机确认：assemble_bytes=13958643712（13GiB），compare_bytes=0，assemble_segment_visits=425984；复制量未消除。read/校验、索引准备、真实Record/adopt及复制冗余仍需按完整路径归因，不能宣布优化到极致或硬件到顶。
 
 恢复宽包围采样13:24:13.122712Z→13:24:24.003072Z：进程read_bytes增量0B、NVMe读取扇区增量0，约4.11GB逻辑读取来自系统页缓存；不可当冷SSD实测吞吐。之后seq27/28的后台读取不并入本次恢复。
 
 原始证据logs/b21-local-deploy-20261018T131442Z/user-request-1-result.json及user-request-1-events.jsonl；原raw/server与2秒监控持续保留。服务245447、监控246359在本次验收仍运行；未重启、未代发推理。后续成功构建按持续授权部署监控；重写继续放最后。
+
+
+## 2026-10-18 21:40 +08 全局head映射修复与剩余空间
+
+开始前源码/实测记录已提交，基线3584833d，新增本地回退标签checkpoint/b21-13k-local-opt-20261018T1331Z。修复代码a8e397b6，仅运行时src/models/qwen3_5_persistent.inc一处快速路径条件：全局head范围必须完全相等，且目标尚未填充，才能整块拷贝；否则走原有按范围交集/重复head比较路径。缓冲所有权、H2D、同步、摘要、存储格式与发布事务不变。
+
+发现并离线复现的正确性问题：旧identityLayout只比较head数量和range长度，真实四个TP分片的绝对范围分别不同，等长分片都会覆盖同一目标。git blame定位该条件源自c4b801aa/3a6a9371，并非5fb9a761新增；此前A/B都含该错误，仅比较两版一致会漏检。独立逐全局head参考实现证明旧版输出与预期不同，候选与参考逐字节一致。旧版status=ok/吞吐数字只证明运行完成，不能证明恢复的head内容正确。没有对历史线上对象的语义完整性作保证，也未删除/清理/重写任何SSD缓存。
+
+一次联合CPU T0：23项正确性控制全部通过，包含真实元数据配不同分片字节、FP8/FP16、同head重复内容相同/冲突、空ranges默认、等长不相交目标、缺覆盖、偏移/dtype/范围错误和取消。四组交错性能配对（106496token形状）完整host装配中位数974.8965→535.5680ms（-45.0641%），实际memcpy13958643712→3489660928B（13→3.25GiB）。修复的是映射语义，性能对照的旧版不能作为正确性参考；T0不能外推生产端到端tokens/s。
+
+输入测试/b21-local-opt-20261018-r1/representative-block.json，45620B，SHA256 ca7e975dfc31d4453767d8a6d431078df594f920f400b2fe9fcf9aecadcf772e；只用真实元数据和确定性合成字节，无GPU/推理请求/线上SSD载荷读写。复现test/api/ssd_import_head_mapping_t0.cpp；证据logs/b21-next-local-20261018T1331Z/JOINT-HEAD-MAPPING-RESULT.json、HEAD-MAPPING-PLAN.json及逐进程原始日志。
+
+计时归因纠正：state_ms在tState=importMark()处结束，发生在sourceSegments构建之前。上一节和user-request-1-result.json所写“新增索引准备计入state”不成立，+442.838ms尚未归因；保留旧数值，不能拿它证明索引变慢。已在首次发现时向用户报告。完整导入/总恢复是直接墙钟，不受该归因纠正影响；后续独立拆分线性状态读取/还原后再判断。
+
+剩余局部候选：读/校验3.870s、线性状态state542ms、Record callback514ms、adopt478ms。此轮不混改这些路径，不重复线程翻倍或8+8流水。后台SM75/-j36生产构建中；旧库已cp验SHA后mv保inode，原服务仍运行旧库。构建成功后按持续授权部署一次、监控并通知用户实测；20K尚未达成。
