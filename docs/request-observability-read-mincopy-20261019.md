@@ -22,3 +22,8 @@
 原始四组结束RSS +40 KiB来自不同启动布局：Load前RSS本身已有差异。精确快照显示候选在L点总RSS相对基线 −56/−20 KiB，PSS −25/−61 KiB；C点总RSS −8/−24 KiB。两轮均见[heap]约−25.45 MiB、anonymous_other约+25.46 MiB相互抵消，属于分配器/匿名映射布局变化；候选没有可归因的稳定RSS增长。候选二进制仅比基线text增加592 B，不能解释40 KiB。该残差已定位为测量布局噪声，未发现本改动的内存牺牲。
 
 证据：logs/b21-read-mincopy-20261019T0040/rss-diagnostic/RESULT.json及各stage smaps/status/maps/task文件。该诊断没有新增性能矩阵、生产构建或服务动作；用户此前选择“先定位40 KiB，暂不部署”仍有效。运行时收益/正确性结果见本run COMPLETION-RESULT.json：记录94控制、ReadSession 74子进程通过，冷/热load分别节省16.728/33.028ms，候选CPU和peakRSS下降；这仍不是整机20K证明。
+
+
+### 定位结论范围更正
+
+上一节“测量布局噪声/未发现内存牺牲”表述过强，应以原始数值为准：两次快照仅未复现总RSS+40KiB，不能据此排除代价。Load后候选Anonymous仍较base增加4/16KiB；减去Load前差异，Load自身Anonymous增量增加8/20KiB。文件RSS、探针镜像和allocator布局的差异会掩盖/放大总RSS，不能把总RSS下降等同私有分配零增加。继续检查已保存映射及必要的allocator元数据，不删除原快照、不重跑性能矩阵；不生产构建/部署。

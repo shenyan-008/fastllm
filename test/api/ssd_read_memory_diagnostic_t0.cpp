@@ -3,6 +3,8 @@
 #include <cstdlib>
 #include <cerrno>
 #include <unistd.h>
+#include <malloc.h>
+#include <cstdint>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -18,6 +20,21 @@ static void MemoryCheckpoint(char stage) {
     const char *out = std::getenv("B21_DIAG_NOTIFY_FD");
     const char *in = std::getenv("B21_DIAG_ACK_FD");
     if (!out || !in) throw std::runtime_error("missing_memory_diagnostic_pipe");
+    // Optional allocator counters are written as fixed native uint64 fields;
+    // no formatted output or heap allocation is added to the checkpoint.
+    if (const char *allocatorFd = std::getenv("B21_DIAG_ALLOC_FD")) {
+        const auto m = mallinfo2();
+        const uint64_t fields[] = {uint64_t(stage),m.arena,m.ordblks,m.smblks,
+            m.hblks,m.hblkhd,m.usmblks,m.fsmblks,m.uordblks,m.fordblks,m.keepcost};
+        size_t done = 0;
+        while (done < sizeof(fields)) {
+            const ssize_t n = write(std::atoi(allocatorFd),
+                reinterpret_cast<const char *>(fields) + done, sizeof(fields) - done);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) throw std::runtime_error("memory_diagnostic_allocator");
+            done += size_t(n);
+        }
+    }
     ssize_t count;
     do { count = write(std::atoi(out), &stage, 1); } while (count < 0 && errno == EINTR);
     if (count != 1) throw std::runtime_error("memory_diagnostic_notify");
