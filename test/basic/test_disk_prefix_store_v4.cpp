@@ -3354,7 +3354,8 @@ static void routeBCompactKeepsReachableBlocksReclaimsUnreferenced(const fs::path
         std::fprintf(stderr, "[routeb-compact] physical_before=%llu physical_after=%llu quota=%llu\n",
                      (unsigned long long)beforeCompact, (unsigned long long)afterCompact,
                      (unsigned long long)quota);
-        CHECK(afterCompact < beforeCompact); // only A/tombstone bytes remain after failed B
+        // Admission may already have compacted the empty log before this call.
+        CHECK(beforeCompact == 0 ? afterCompact == 0 : afterCompact < beforeCompact);
         CHECK(SubmitRouteBCheckpoint(*store, keyB, identity, family,
                                      MakeRouteBState(family, payloadB.length, "routeb-compact-b", payloadB.kv),
                                      payloadB.staged, &sequence, error));
