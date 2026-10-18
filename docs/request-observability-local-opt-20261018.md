@@ -123,3 +123,18 @@ T0实际memcpy字节13958643712→13958643712不变，segment检查13631488→42
 当前重点：read3952.559ms（总恢复约54.2%）；publish1646.986ms（callback514.165/adopt490.989/commit301.413/identities215.651/lease23.502）。publish包含在import中，commit又包含在publish中，不重复加总。assemble174.115ms与state130.019ms已相对较小，后续先评估读取/校验和Record/adopt的重复工作，不重复已否决的线程翻倍或8+8流水，不开始整体重写。
 
 原始证据logs/b21-head-range-deploy-20261018T1345Z/user-request-1-result.json、user-request-1-events.jsonl、raw.log及2秒采样。代理未发推理，未构建/启停/重启服务。服务276244、监控276247持续运行，代码未变。此处只证明原生恢复计量与CPU参考所覆盖的映射转换，不声称历史SSD缓存语义或完整模型输出已逐条验真。
+
+
+## 2026-10-18 22:21 +08 JSON交接实验：未通过收益门槛、未部署
+
+开始前代码与实测已提交，基线e2c5329f；本地回退标签checkpoint/b21-14k9-20261018T1402Z。当前实验提交7d9ae33c，标签experiment/b21-json-handoff-20261018T1421Z：保留已校验块JSON，在同一次Load内按原块顺序组装kv，ReadSession复用结果；根描述符仍解析、chain_tip/block_count仍比对，旧fallback保留，摘要/字节/线程/发布事务不变。新增cache_read_json_profile及cache_read_session_profile为native原始计量，未改user投影。
+
+一次实际联合CPU验收共54个进程：7个真实root各full/manifest的14项配对、5项错误/取消/损坏配对，共19项正确性控制全部通过；另冷/热各4组交错配对，返回完整state指纹、bundle顺序和每个载荷摘要一致。冷缓存415.996181→396.816924ms（-4.6104%），热362.0524885→338.942527ms（-6.3830%）。冷样本物理读取375554048B、热样本0B。未同时满足本轮预设的冷热均至少5%收益，因此不采用部署，不调参、不补跑，不把门槛改为“有一点收益就算通过”。该5%仅本轮离线实验筛选标准，不替代用户20000tokens/s目标。
+
+候选确实复用28块JSON（reused_blocks28/parsed_blocks0），session build约0.5ms；但较多既有行验证/元数据收尾工作仍在store段，主循环从约2ms增至126–137ms。工作移到store不等于工作消失，完整会话才是正确计时边界。本轮不足以归因生产read中约1.88s差额，更不能外推端到端达标。根5单次full控制190.860→216.380ms，属于非配对性能控制的波动，不隐瞒、不拿它独立定性生产回归。
+
+准备阶段工具错误均保留并即时报告：批量读行越界；源码匹配空格检查失败；日志命令提取误选；既有actions.jsonl非标准行导致解析失败。均未写入源码，随后停止该脚本链，改直接补丁。首次联合调度因守卫漏认真实客户端断连而拒绝，0测试执行；依据原raw的Abort disconnected request与空闲GPU样本修正守卫后才执行上述唯一测量联合验收。没有反复性能重试或模型推理。
+
+输入测试/b21-json-handoff-20261018-r1/manifest.json，SHA256 396e7f14dbaeb4648c3ab298f41e4bd706a9e1d237cf53dfa01419810fcedd9d。源为历史SSD/t0-read-amp-20261017T1145Z的独立inode副本；所有实际读取/输入hash、冷/热控制、stdout/stderr、错误均先记后做。探针构建后台SM75/-j36成功。证据logs/b21-publish-hash-20261018T1402Z/JOINT-SESSION-MEASURED-RESULT.json与EXPERIMENT-CLOSEOUT.json；SESSION-T0-BUILD.json为构建收据。
+
+本轮未构建生产库、未部署、未启停、未回退源码、未发任何模型请求。线上仍a8e397b6/68557a2f，服务276244、监控276247（到期另核对），最新用户验收仍108544token/14878.902tokens/s、7295.162ms。当前源码HEAD包含未达本轮收益门槛的实验，绝不能把它当已部署/已验收通过版本。用户要求失败即停、回退须明确指令，因此实验仅提交封存；是否回退源码后继续发布Record/adopt方向需用户决定，不擅自reset/clean或丢弃改动。
