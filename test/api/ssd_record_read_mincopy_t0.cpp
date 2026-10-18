@@ -24,7 +24,8 @@ static bool Inject(size_t n){if(fault.error&&!fault.fired&&n>128){fault.fired=tr
 extern "C" ssize_t __wrap_pread(int fd,void*out,size_t n,off_t at){if(Inject(n))return -1;return __real_pread(fd,out,fault.cap?std::min(n,fault.cap):n,at);}
 extern "C" ssize_t __wrap_preadv(int fd,const iovec*v,int count,off_t at){
  size_t total=0;for(int i=0;i<count;++i)total+=v[i].iov_len;if(Inject(total))return -1;
- if(!fault.cap)return __real_preadv(fd,v,count,at);iovec limited[3];int n=0;size_t left=fault.cap;
+ if(!fault.cap)return __real_preadv(fd,v,count,at);
+ iovec limited[3];int n=0;size_t left=fault.cap;
  for(int i=0;i<count&&left;++i){limited[n]=v[i];limited[n].iov_len=std::min(left,v[i].iov_len);left-=limited[n].iov_len;++n;}
  return __real_preadv(fd,limited,n,at);
 }

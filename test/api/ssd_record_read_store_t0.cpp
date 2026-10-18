@@ -13,5 +13,6 @@ int main(){
   routeBRebuildIndexRestoresBlocksProjection(tmp/"routeb-index");
   routeBCompactKeepsReachableBlocksReclaimsUnreferenced(tmp/"routeb-compact");
  }catch(const std::exception&e){std::cerr<<"FAIL store-read controls: "<<e.what()<<"\n";return 1;}
- if(failures)return 1;std::puts("PASS 13 relevant real store read/write/rebuild/compact controls");return 0;
+ if(failures)return 1;
+ std::puts("PASS 13 relevant real store read/write/rebuild/compact controls");return 0;
 }
