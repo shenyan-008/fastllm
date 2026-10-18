@@ -6194,7 +6194,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                 if (prefetchThread.joinable()) {
                     const auto join0 = std::chrono::steady_clock::now();
                     prefetchThread.join();   // 本窗数据就绪
-                    if (loadPhaseTiming) joinWaitMs += std::chrono::duration<double, std::milli>(
+                    joinWaitMs += std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - join0).count();
                 }
                 schedulePrefetch(blockIndex + prefetchWindowBlocks);    // 与消费重叠
@@ -6204,7 +6204,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
             std::string blockText;
             const auto phasePush0 = phaseMark();
             if (!pushObject(block.objectHash, blockText, "v4_block_missing")) return false;
-            if (loadPhaseTiming) phasePushMs += phaseMs(phasePush0, phaseMark());
+            phasePushMs += phaseMs(phasePush0, phaseMark());
             if (blockText.empty()) continue;   // 已取回（同一对象被多处引用）
             Refs refs;
             if (blockIndex < blockPlans.size() && blockPlans[blockIndex].ready) {
@@ -6217,7 +6217,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                 { V4Timer parseTimer(gV4LoadProfile.parseNs, profile);
                   gV4LoadProfile.parseCount++;
                   blockObject = Json::parse(blockText, blockError); }
-                if (loadPhaseTiming) phaseParseMs += phaseMs(phaseParse0, phaseMark());
+                phaseParseMs += phaseMs(phaseParse0, phaseMark());
                 BlockRow parsed;
                 if (!blockError.empty() || !ParseBlockRow(blockObject, parsed, blockError)) {
                     error = blockError.empty() ? "v4_block_object" : blockError;
@@ -6233,7 +6233,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
             {
                 const auto phaseDispatch0 = phaseMark();
                 const bool dispatched = dispatchObjectReads(refs, "v4_block_chunk_missing");
-                if (loadPhaseTiming) phaseDispatchMs += phaseMs(phaseDispatch0, phaseMark());
+                phaseDispatchMs += phaseMs(phaseDispatch0, phaseMark());
                 if (!dispatched) return false;
             }
         }
@@ -6262,6 +6262,13 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                 double(p.chainNs)/1e6);
             std::fflush(stderr);
         }
+        FastllmEvent("cache", 0, "cache_load_phase",
+                     "blocks=%zu push_ms=%.1f parse_ms=%.1f dispatch_ms=%.1f join_ms=%.1f "
+                     "loop_ms=%.1f prefetch_window=%zu",
+                     blocks.size(), phasePushMs, phaseParseMs, phaseDispatchMs, joinWaitMs,
+                     std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - loadWallBeforeLoop).count(),
+                     prefetchWindowBlocks);
         emitReadSplit(1);
         return true;
     } catch (const std::exception &exception) {
