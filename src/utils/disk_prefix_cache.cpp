@@ -6027,64 +6027,92 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                         uint64_t regionBytes = 0;
                     };
                     std::vector<UnitState> unitsState(units.size());
+                    std::vector<std::map<std::string, std::string>> local(workers);
                     const auto phaseA0 = std::chrono::steady_clock::now();
-                    {
-                        std::atomic<size_t> readCursor{0};
-                        std::vector<std::thread> readers;
-                        readers.reserve(workers);
-                        for (size_t worker = 0; worker < workers; ++worker) {
-                            readers.emplace_back([&]() {
-                                for (;;) {
-                                    const size_t unitIndex = readCursor.fetch_add(1, std::memory_order_relaxed);
-                                    if (unitIndex >= units.size()) break;
-                                    UnitState &slot = unitsState[unitIndex];
-                                    std::string attemptError;
-                                    if (!impl->ReadRecordForLoad(units[unitIndex].first, slot.payload, attemptError)) continue;
-                                    if (!DecodeObjectBatchPayloadView(slot.payload.data(), slot.payload.size(),
+                    // A（读记录+记录摘要）与 B（对象取字节+对象摘要）重叠：输入输出全在内存，
+                    // 盘与哈希本来就是两条独立资源，原实现却让 B 等 A 全部结束才开始。
+                    // 生产实测 read 3.63 s ≈ 盘 2.3 s + 哈希 1.2 s（串行），重叠后目标 ~2.4 s。
+                    std::mutex readyMutex;
+                    std::condition_variable readyCv;
+                    std::vector<uint8_t> unitPhase(units.size(), 0);   // 0 未就绪 / 1 就绪 / 2 已认领或失败
+                    std::atomic<size_t> unitsLeft{units.size()};
+                    std::atomic<size_t> readCursor{0};
+                    constexpr size_t kNoUnit = static_cast<size_t>(-1);
+                    std::vector<std::thread> readers;
+                    readers.reserve(workers);
+                    for (size_t worker = 0; worker < workers; ++worker) {
+                        readers.emplace_back([&]() {
+                            for (;;) {
+                                const size_t unitIndex = readCursor.fetch_add(1, std::memory_order_relaxed);
+                                if (unitIndex >= units.size()) break;
+                                UnitState &slot = unitsState[unitIndex];
+                                std::string attemptError;
+                                bool ok = impl->ReadRecordForLoad(units[unitIndex].first, slot.payload, attemptError);
+                                if (ok) {
+                                    ok = DecodeObjectBatchPayloadView(slot.payload.data(), slot.payload.size(),
                                                                       slot.entries, slot.regionStart,
-                                                                      slot.regionBytes, attemptError)) {
-                                        slot.payload.clear();
-                                        slot.entries.clear();
-                                        continue;
-                                    }
+                                                                      slot.regionBytes, attemptError);
+                                }
+                                if (!ok) {
+                                    slot.payload.clear();
+                                    slot.entries.clear();
+                                } else {
                                     slot.ok = true;
                                 }
-                            });
-                        }
-                        for (std::thread &thread : readers) if (thread.joinable()) thread.join();
+                                {
+                                    std::lock_guard<std::mutex> lock(readyMutex);
+                                    unitPhase[unitIndex] = ok ? 1 : 2;
+                                    if (!ok) --unitsLeft;
+                                }
+                                readyCv.notify_all();
+                            }
+                        });
                     }
-                    const auto phaseA1 = std::chrono::steady_clock::now();
-                    std::vector<std::map<std::string, std::string>> local(workers);
-                    {
-                        struct Task { size_t unit; size_t index; };
-                        std::vector<Task> tasks;
-                        tasks.reserve(wants.size());
-                        for (size_t unitIndex = 0; unitIndex < units.size(); ++unitIndex) {
-                            if (!unitsState[unitIndex].ok) continue;
-                            for (size_t index : units[unitIndex].second) tasks.push_back({unitIndex, index});
-                        }
-                        std::atomic<size_t> objectCursor{0};
-                        std::vector<std::thread> extractors;
-                        extractors.reserve(workers);
-                        for (size_t worker = 0; worker < workers; ++worker) {
-                            extractors.emplace_back([&, worker]() {
-                                for (;;) {
-                                    const size_t taskIndex = objectCursor.fetch_add(1, std::memory_order_relaxed);
-                                    if (taskIndex >= tasks.size()) break;
-                                    const Task &task = tasks[taskIndex];
-                                    const UnitState &slot = unitsState[task.unit];
+                    std::vector<std::thread> extractors;
+                    extractors.reserve(workers);
+                    for (size_t worker = 0; worker < workers; ++worker) {
+                        extractors.emplace_back([&, worker]() {
+                            for (;;) {
+                                size_t unitIndex = kNoUnit;
+                                {
+                                    std::unique_lock<std::mutex> lock(readyMutex);
+                                    readyCv.wait(lock, [&]() {
+                                        if (unitsLeft.load(std::memory_order_acquire) == 0) return true;
+                                        for (uint8_t phase : unitPhase) if (phase == 1) return true;
+                                        return false;
+                                    });
+                                    if (unitsLeft.load(std::memory_order_acquire) == 0) break;
+                                    for (size_t index = 0; index < unitPhase.size(); ++index) {
+                                        if (unitPhase[index] == 1) {
+                                            unitIndex = index;
+                                            unitPhase[index] = 2;
+                                            break;
+                                        }
+                                    }
+                                    if (unitIndex == kNoUnit) continue;
+                                }
+                                const UnitState &slot = unitsState[unitIndex];
+                                for (size_t index : units[unitIndex].second) {
                                     std::string body, attemptError;
                                     if (!impl->ExtractObjectFromView(slot.payload, slot.entries, slot.regionStart,
-                                                                     slot.regionBytes, wants[task.index].hash, body,
+                                                                     slot.regionBytes, wants[index].hash, body,
                                                                      attemptError)) {
                                         continue;
                                     }
-                                    local[worker].emplace(wants[task.index].hash, std::move(body));
+                                    local[worker].emplace(wants[index].hash, std::move(body));
                                 }
-                            });
-                        }
-                        for (std::thread &thread : extractors) if (thread.joinable()) thread.join();
+                                {
+                                    std::lock_guard<std::mutex> lock(readyMutex);
+                                    --unitsLeft;
+                                }
+                                readyCv.notify_all();
+                            }
+                        });
                     }
+                    for (std::thread &thread : readers) if (thread.joinable()) thread.join();
+                    const auto phaseA1 = std::chrono::steady_clock::now();
+                    readyCv.notify_all();
+                    for (std::thread &thread : extractors) if (thread.joinable()) thread.join();
                     if (phaseOn) {
                         phaseAMs += std::chrono::duration<double, std::milli>(
                             phaseA1 - phaseA0).count();
