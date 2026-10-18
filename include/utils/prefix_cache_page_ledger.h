@@ -159,6 +159,19 @@ public:
         std::shared_ptr<void> producerEvent;
     };
 
+    // Synchronous publication may borrow identities already owned by its
+    // complete expected set. Commit still stores owning PageRecord copies;
+    // no pointer from this view survives CommitL1BatchView.
+    struct L1AdoptionView {
+        const PrefixCachePageIdentity *identity = nullptr;
+        Lease lease;
+        const void *manager = nullptr;
+        int64_t page = -1;
+        uint64_t generation = 0;
+        std::shared_ptr<void> h2dEvent;
+        std::shared_ptr<void> producerEvent;
+    };
+
     enum class CheckpointState { WRITE_PENDING, DURABLE, FAILED, ERASED };
     struct CheckpointSnapshot {
         std::string key;
@@ -412,6 +425,27 @@ public:
     // is stale or an H2D/Record verification has failed.
     bool CommitL1Batch(const std::vector<L1Adoption> &adoptions,
                        const std::vector<PrefixCachePageIdentity> *expected = nullptr) {
+        return CommitL1BatchImpl(adoptions, expected);
+    }
+
+    bool CommitL1BatchView(const std::vector<L1AdoptionView> &adoptions,
+                           const std::vector<PrefixCachePageIdentity> *expected) {
+        for (const auto &adoption : adoptions)
+            if (adoption.identity == nullptr) return false;
+        return CommitL1BatchImpl(adoptions, expected);
+    }
+
+private:
+    static const PrefixCachePageIdentity &AdoptionIdentity(const L1Adoption &adoption) {
+        return adoption.identity;
+    }
+    static const PrefixCachePageIdentity &AdoptionIdentity(const L1AdoptionView &adoption) {
+        return *adoption.identity;
+    }
+
+    template<class Adoption>
+    bool CommitL1BatchImpl(const std::vector<Adoption> &adoptions,
+                           const std::vector<PrefixCachePageIdentity> *expected) {
         if (adoptions.empty()) return false;
         const auto commitQueueStart = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lock(mu_);
@@ -455,7 +489,7 @@ public:
         };
         if (expected && expected->size() != adoptions.size()) return false;
         for (size_t i = 0; i < adoptions.size(); ++i)
-            adoptionGroups[shardOf(adoptions[i].identity)].push_back(i);
+            adoptionGroups[shardOf(AdoptionIdentity(adoptions[i]))].push_back(i);
         if (expected)
             for (size_t i = 0; i < expected->size(); ++i)
                 expectedGroups[shardOf((*expected)[i])].push_back(i);
@@ -505,7 +539,7 @@ public:
         std::unordered_set<std::pair<const void *, int64_t>, OwnerHash> owners;
         owners.reserve(adoptions.size() * 2 + 1);
         for (const auto &adoption : adoptions) {
-            if (!adoption.identity.HasCanonicalFields() || !adoption.manager || adoption.page < 0 ||
+            if (!AdoptionIdentity(adoption).HasCanonicalFields() || !adoption.manager || adoption.page < 0 ||
                 !owners.insert({adoption.manager, adoption.page}).second) return false;
         }
         std::vector<std::shared_ptr<PageRecord>> records(adoptions.size());
@@ -519,7 +553,7 @@ public:
             size_t chars = 0, fresh = 0;
             for (size_t index : adoptionGroups[shard]) {
                 const auto &adoption = adoptions[index];
-                auto key = adoption.identity.CanonicalKey();
+                auto key = AdoptionIdentity(adoption).CanonicalKey();
                 chars += key.size();
                 if (expected) {
                     auto found = unique.find(key);
@@ -542,7 +576,7 @@ public:
                         return false;
                 } else {
                     record = std::make_shared<PageRecord>();
-                    record->identity = adoption.identity;
+                    record->identity = AdoptionIdentity(adoption);
                 }
                 keys[index] = std::move(key);
                 newRecords[index] = it == readPages.end() ? 1 : 0;
@@ -635,6 +669,8 @@ public:
         }
         return true;
     }
+
+public:
 
     bool AbortPromotion(const Lease &lease, const std::string &reason = std::string()) {
         std::lock_guard<std::mutex> lock(mu_);

@@ -1592,7 +1592,7 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
     };
     std::vector<Plan> plans;
     plans.reserve(identities.size());
-    std::vector<PrefixCachePageLedger::L1Adoption> adoptions;
+    std::vector<PrefixCachePageLedger::L1AdoptionView> adoptions;
     adoptions.reserve(identities.size());
     auto rollbackGpu = [&]() {
         std::map<PagedCacheManager *, std::pair<std::vector<int>, bool>> gpuPagesByManager;
@@ -1775,7 +1775,7 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
             if (node == manager->pageToTrieNode.end() || !node->second ||
                 !node->second->producerEvent) return false;
             auto producerEvent = node->second->producerEvent;
-            adoptions[index] = {*plan.identity,plan.lease,manager,page,generation,
+            adoptions[index] = {plan.identity,plan.lease,manager,page,generation,
                                 producerEvent,producerEvent};
         }
     }
@@ -1795,7 +1795,7 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
         directHostObjectsBefore = state->pool.size();
     }
     if (adoptions.size() != identities.size() ||
-        !state->ownerModel->pagedPageLedger->CommitL1Batch(adoptions, &identities)) {
+        !state->ownerModel->pagedPageLedger->CommitL1BatchView(adoptions, &identities)) {
         PrefixCacheDebug("[PrefixCache] commit-l1-batch: result=failed adoptions=%zu.\n",
                          adoptions.size());
         return false;
