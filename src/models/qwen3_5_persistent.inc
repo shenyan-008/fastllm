@@ -3687,6 +3687,10 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         }
         struct LoadedBundle { Json::array segments; std::vector<char> data; };
         std::map<std::tuple<int,int,int>,int> coverage;
+        // H2D 组装路径的实测计数（2026-10-18，B21）：证明整段 span 拷贝是否真的命中，
+        // 以及源/目标 head 布局差异；只计数，不改变装配结果。
+        uint64_t h2dSpanCopies = 0, h2dHeadCopies = 0;
+        int h2dEntryHeads = -1, h2dTargetHeads = -1;
         for (const auto &group : bundlesByBegin) {
             Check(!keepGoing || keepGoing(),"ssd_restore_cancelled_or_timeout");
             const int begin = group.first;
@@ -3789,6 +3793,9 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                         memcpy(output.data(), source, (size_t)tokens * entryHeads * rowBytes);
                         std::fill(filled.begin(), filled.end(), uint8_t(1));
                         sourceHeadBase += targetHeads;
+                        h2dSpanCopies += (uint64_t)tokens;
+                        h2dEntryHeads = entryHeads;
+                        h2dTargetHeads = targetHeads;
                     } else
                     for (auto sourceRange : sourceRanges) {
                         Check(sourceRange.first >= 0 && sourceRange.second > sourceRange.first &&
@@ -3798,30 +3805,52 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                         for (auto targetRange : lease.ranges) {
                             const int lo = std::max(sourceRange.first,targetRange.first);
                             const int hi = std::min(sourceRange.second,targetRange.second);
-                            for (int globalHead = lo; globalHead < hi; ++globalHead) {
-                                const int sourceHead = sourceHeadBase+globalHead-sourceRange.first;
-                                const int targetHead = targetHeadBase+globalHead-targetRange.first;
-                                Check(targetHead >= 0 && targetHead < targetHeads &&
-                                          sourceHead >= 0 && sourceHead < entryHeads,
+                            const int spanHeads = hi - lo;
+                            if (spanHeads > 0) {
+                                const int sourceHeadStart = sourceHeadBase+lo-sourceRange.first;
+                                const int targetHeadStart = targetHeadBase+lo-targetRange.first;
+                                Check(targetHeadStart >= 0 && targetHeadStart+spanHeads <= targetHeads &&
+                                          sourceHeadStart >= 0 && sourceHeadStart+spanHeads <= entryHeads,
                                       "ssd_kv_range_bounds");
-                                for (int token = 0; token < tokens; ++token) {
-                                    char *destination = output.data()+
-                                        ((size_t)token*targetHeads+targetHead)*rowBytes;
-                                    const char *sourceRow = source+
-                                        ((size_t)token*entryHeads+sourceHead)*rowBytes;
-                                    if (filled[targetHead]) {
-                                        // TP schemes may intentionally replicate
-                                        // a KV head.  Redundant copies are safe
-                                        // only when their bytes agree; silently
-                                        // accepting a conflict would restore an
-                                        // order-dependent cache.
-                                        Check(memcmp(destination,sourceRow,rowBytes) == 0,
-                                              "ssd_kv_replicated_conflict");
-                                    } else {
-                                        memcpy(destination,sourceRow,rowBytes);
+                                bool anyFilled = false;
+                                for (int head = 0; head < spanHeads; ++head)
+                                    if (filled[targetHeadStart+head]) { anyFilled = true; break; }
+                                if (!anyFilled) {
+                                    // 连续 span：每个 token 一次 memcpy 覆盖整段 head，
+                                    // 替代原来每 head 一次的小拷贝（2026-10-18，B21）。
+                                    const size_t spanBytes = (size_t)spanHeads*rowBytes;
+                                    for (int token = 0; token < tokens; ++token) {
+                                        memcpy(output.data()+
+                                                   ((size_t)token*targetHeads+targetHeadStart)*rowBytes,
+                                               source+
+                                                   ((size_t)token*entryHeads+sourceHeadStart)*rowBytes,
+                                               spanBytes);
                                     }
+                                    for (int head = 0; head < spanHeads; ++head)
+                                        filled[targetHeadStart+head] = 1;
+                                    h2dSpanCopies += (uint64_t)tokens;
+                                    h2dEntryHeads = entryHeads;
+                                    h2dTargetHeads = targetHeads;
+                                } else {
+                                    for (int globalHead = lo; globalHead < hi; ++globalHead) {
+                                        const int sourceHead = sourceHeadBase+globalHead-sourceRange.first;
+                                        const int targetHead = targetHeadBase+globalHead-targetRange.first;
+                                        for (int token = 0; token < tokens; ++token) {
+                                            char *destination = output.data()+
+                                                ((size_t)token*targetHeads+targetHead)*rowBytes;
+                                            const char *sourceRow = source+
+                                                ((size_t)token*entryHeads+sourceHead)*rowBytes;
+                                            // TP schemes may intentionally replicate a
+                                            // KV head; redundant copies are safe only when
+                                            // their bytes agree.
+                                            Check(memcmp(destination,sourceRow,rowBytes) == 0,
+                                                  "ssd_kv_replicated_conflict");
+                                        }
+                                    }
+                                    for (int head = 0; head < spanHeads; ++head)
+                                        filled[targetHeadStart+head] = 1;
+                                    h2dHeadCopies += (uint64_t)spanHeads * tokens;
                                 }
-                                filled[targetHead] = 1;
                             }
                             targetHeadBase += targetRange.second-targetRange.first;
                         }
@@ -3925,9 +3954,11 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         // 两者都是在既有同步点上计时，不新增任何同步或拷贝。
         FastllmEvent("cache", ctx->requestId, "cache_h2d_profile",
                      "tokens=%d load_ms=%.3f state_ms=%.3f kv_ms=%.3f copy_ms=%.3f "
-                     "sync_ms=%.3f total_ms=%.3f",
+                     "sync_ms=%.3f span_copies=%llu head_copies=%llu entry_heads=%d "
+                     "target_heads=%d total_ms=%.3f",
                      length, tLoad, tState-tLoad, tKv-tState, tCopy-tKv, h2dSyncMs,
-                     importMark());
+                     (unsigned long long)h2dSpanCopies, (unsigned long long)h2dHeadCopies,
+                     h2dEntryHeads, h2dTargetHeads, importMark());
         PrefixCacheDebug("[Prefix SSD] import-profile: load_ms=%.1f state_ms=%.1f kv_ms=%.1f copy_ms=%.1f total_ms=%.1f.\n",
                          tLoad, tState-tLoad, tKv-tState, tCopy-tKv, importMark());
         std::string provenance = candidate.provenance;
