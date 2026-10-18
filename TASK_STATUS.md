@@ -66,4 +66,6 @@
 
 
 21:51 +08：a8e397b6已构建并部署，服务276244/监控276247，库68557a2f…ec1ab，ready收据logs/b21-head-range-deploy-20261018T1345Z/ready-loaded-service.json；等待用户实测。启动器旧路径导致一次prelaunch失败已修正、留痕并向用户报告；实际native仅启动1次。当前以本文顶部部署及局部优化文档末节为准。
-\n\n21:58 +08 新版用户实测：108544token，14878.902tokens/s、总7295.162ms；read3952.559/import3340.598/assemble174.115/publish1646.986ms。实际复制3556769792B，按token降75%；物理读取216KiB，载荷主要页缓存。status=ok，输出6901token。20K还需省1867.962ms，下一步重点读取/校验和Record/adopt；详见局部优化证据末节。\n
+
+
+21:58 +08 新版用户实测：108544token，14878.902tokens/s、总7295.162ms；read3952.559/import3340.598/assemble174.115/publish1646.986ms。实际复制3556769792B，按token降75%；物理读取216KiB，载荷主要页缓存。status=ok，输出6901token。20K还需省1867.962ms，下一步重点读取/校验和Record/adopt；详见局部优化证据末节。
