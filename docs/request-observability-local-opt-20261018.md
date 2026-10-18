@@ -1,6 +1,6 @@
 # B21 局部优化与后续重写依据（2026-10-18）
 
-> 当前部署：a8e397b6/68557a2f，服务276244，监控276247；21:51已ready，HTTP200，KV池818688。全局head映射已修复，23项独立参考T0通过，等待用户新版实测；旧版13K不证明映射正确。后续成功构建直接部署监控。
+> 当前部署：a8e397b6/68557a2f，服务276244、监控276247；KV池818688。新版实测108544token：14878.902tokens/s、7295.162ms，复制3556769792B，status=ok；20K未达成。后续成功构建直接部署监控。
 
 用户指令：重写放最后；先优化现有实现，实时留痕，总结可复用的经验和失败。最终门槛仍为20000 tokens/s。本阶段不是“优化到极致”或端到端达标声明。
 
@@ -108,3 +108,18 @@ T0实际memcpy字节13958643712→13958643712不变，segment检查13631488→42
 部署工具曾失败：复制的supervisor保留旧相对RUN目录，创建旧launch-console.log时FileExistsError，在Popen前退出；因此原服务停止后未立即起来，首次PID检查失败。已立即汇报并保留失败脚本/日志，按已授权的同次部署修正为Path(__file__).resolve().parent，完成首次native启动和监控。原服务停止1次，新native实际启动1次；未循环重启、未回退、未修改或删除SSD缓存。详见prelaunch-failure-and-correction.json及supervisor.log，不能把监督器prelaunch记录误算为模型实际启动。
 
 下一步只观察用户实际请求，核对正确范围映射后的assemble_bytes应随恢复规模约为旧路径的四分之一，以及总恢复/read/import/发布与物理I/O条件；字节预期以实际元数据为准。后续局部空间仍有读/校验、线性状态、Record/adopt；本轮未改这些路径，重写仍放最后，20K门槛不变。
+
+
+## 2026-10-18 21:56–21:58 +08 映射修复版实际请求
+
+代码a8e397b6，库68557a2f，用户请求23328f5f39fe4b32b7e714486deb4fee：输入109504token，L3→L1有效复用108544token，miss960token；请求status=ok，输出6901token，tool_call在request_finished之前。原生恢复速度14878.902tokens/s，总恢复7295.162ms（read3952.559、import3340.598ms）。20K仍未达成；本规模需≤5427.200ms，还需减少1867.962ms。
+
+新增计数已由实机确认：assemble_bytes3556769792B，32768B/恢复token，对比旧错误路径131072B/token减少75%；compare_bytes0，segment_visits434176。assemble631.510→174.115ms、完整host至H2D2592.004→1662.205ms，H2D725.273ms。索引仍有遍历但复制已降到实际所需的四分之一，不能再把assemble当最大热点。
+
+上一条恢复106496token，本次108544token，非严格A/B：速度13030.583→14878.902（+14.184%），总恢复8172.773→7295.162ms（-877.611ms），read+82.670ms、import-960.252ms。state542.368→130.019ms（-412.349ms）原因未定，不能把整个收益归于快速路径修复；旧版独立参考已证实存在映射错误，不能将旧输出当正确性标准。
+
+恢复宽包围样本13:56:54.935092Z→13:57:03.584939Z：进程read_bytes221184B，NVMe432扇区=221184B，逻辑rchar4188095507B，verified_payload3697585835B。载荷主要来自系统页缓存；这次不是冷SSD速度验收，不据此宣布物理SSD到顶。
+
+当前重点：read3952.559ms（总恢复约54.2%）；publish1646.986ms（callback514.165/adopt490.989/commit301.413/identities215.651/lease23.502）。publish包含在import中，commit又包含在publish中，不重复加总。assemble174.115ms与state130.019ms已相对较小，后续先评估读取/校验和Record/adopt的重复工作，不重复已否决的线程翻倍或8+8流水，不开始整体重写。
+
+原始证据logs/b21-head-range-deploy-20261018T1345Z/user-request-1-result.json、user-request-1-events.jsonl、raw.log及2秒采样。代理未发推理，未构建/启停/重启服务。服务276244、监控276247持续运行，代码未变。此处只证明原生恢复计量与CPU参考所覆盖的映射转换，不声称历史SSD缓存语义或完整模型输出已逐条验真。
