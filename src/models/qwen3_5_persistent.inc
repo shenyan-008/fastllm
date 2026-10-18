@@ -3799,11 +3799,13 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                     // memcpy 完成，替代逐 head/逐 token 的小拷贝。真实请求里 KV 组装
                     // 2.58 s 只跑到约 1.25 GB/s，瓶颈就是这种小拷贝。非 identity 布局仍走
                     // 原逐 head 路径（含 replicated head 的 memcmp 校验）。
+                    // 单段且长度等于全部 head 时，局部 head 索引就是 0..heads-1，
+                    // 与绝对 head 编号无关（TP 分片从非 0 head 开始也成立）。
                     const bool identityLayout =
                         entryHeads == targetHeads && sourceRanges.size() == 1 &&
-                        sourceRanges[0].first == 0 && sourceRanges[0].second == targetHeads &&
-                        lease.ranges.size() == 1 && lease.ranges[0].first == 0 &&
-                        lease.ranges[0].second == targetHeads;
+                        sourceRanges[0].second - sourceRanges[0].first == entryHeads &&
+                        lease.ranges.size() == 1 &&
+                        lease.ranges[0].second - lease.ranges[0].first == targetHeads;
                     if (identityLayout) {
                         memcpy(output.get(), source, (size_t)tokens * entryHeads * rowBytes);
                         std::fill(filled.begin(), filled.end(), uint8_t(1));
