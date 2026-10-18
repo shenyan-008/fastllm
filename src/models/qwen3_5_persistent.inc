@@ -3697,6 +3697,9 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         // 按 group 累加的三段计时（2026-10-18，B21）：原来的 tKv 在 group 循环里被覆盖，
         // 导致 kv_ms 把 chunk 拷贝、拼装和 H2D 混在一起。这里分别累计。
         double h2dReadManyMs = 0, h2dAssembleMs = 0, h2dCopyMs = 0;
+        // span 拷贝的单次字节直方图（2026-10-18，B21）：64 B vs 256 B 是本次变慢的直接
+        // 可疑点，先统计每次 memcpy 的字节数分布，再决定合并策略。
+        std::map<size_t, uint64_t> h2dSpanBytes;
         for (const auto &group : bundlesByBegin) {
             Check(!keepGoing || keepGoing(),"ssd_restore_cancelled_or_timeout");
             const int begin = group.first;
@@ -3811,6 +3814,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                         std::fill(filled.begin(), filled.end(), uint8_t(1));
                         sourceHeadBase += targetHeads;
                         h2dSpanCopies += (uint64_t)tokens;
+                        h2dSpanBytes[(size_t)tokens * entryHeads * rowBytes] += 1;
                         h2dEntryHeads = entryHeads;
                         h2dTargetHeads = targetHeads;
                     } else
@@ -3846,6 +3850,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                                     for (int head = 0; head < spanHeads; ++head)
                                         filled[targetHeadStart+head] = 1;
                                     h2dSpanCopies += (uint64_t)tokens;
+                                    h2dSpanBytes[spanBytes] += (uint64_t)tokens;
                                     h2dEntryHeads = entryHeads;
                                     h2dTargetHeads = targetHeads;
                                 } else {
@@ -3867,6 +3872,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                                     for (int head = 0; head < spanHeads; ++head)
                                         filled[targetHeadStart+head] = 1;
                                     h2dHeadCopies += (uint64_t)spanHeads * tokens;
+                                    h2dSpanBytes[rowBytes] += (uint64_t)spanHeads * tokens;
                                 }
                             }
                             targetHeadBase += targetRange.second-targetRange.first;
@@ -3971,6 +3977,17 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         const double h2dSyncMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - h2dSyncStart).count();
         tCopy = importMark();
+        char spanHistText[256]; spanHistText[0] = 0;
+        {
+            size_t used = 0; int shown = 0;
+            for (const auto &entry : h2dSpanBytes) {
+                if (shown++ >= 6) break;
+                used += (size_t)std::snprintf(spanHistText+used, sizeof(spanHistText)-used,
+                                              "%s%zu:%llu", used ? "," : "", entry.first,
+                                              (unsigned long long)entry.second);
+                if (used + 32 >= sizeof(spanHistText)) break;
+            }
+        }
         // 2026-10-18（B21）：H2D 窗口的原生分段。copy_ms 是 tKv→sync 完成的整段
         // （含拷贝调用与最后一次全流同步），sync_ms 单独量最后一个同步的等待；
         // 两者都是在既有同步点上计时，不新增任何同步或拷贝。
@@ -3978,11 +3995,11 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                      "tokens=%d load_ms=%.3f state_ms=%.3f kv_ms=%.3f copy_ms=%.3f "
                      "sync_ms=%.3f span_copies=%llu head_copies=%llu entry_heads=%d "
                      "target_heads=%d readmany_ms=%.3f assemble_ms=%.3f h2d_ms=%.3f "
-                     "total_ms=%.3f",
+                     "span_bytes=%s total_ms=%.3f",
                      length, tLoad, tState-tLoad, tKv-tState, tCopy-tKv, h2dSyncMs,
                      (unsigned long long)h2dSpanCopies, (unsigned long long)h2dHeadCopies,
                      h2dEntryHeads, h2dTargetHeads, h2dReadManyMs, h2dAssembleMs, h2dCopyMs,
-                     importMark());
+                     spanHistText, importMark());
         PrefixCacheDebug("[Prefix SSD] import-profile: load_ms=%.1f state_ms=%.1f kv_ms=%.1f copy_ms=%.1f total_ms=%.1f.\n",
                          tLoad, tState-tLoad, tKv-tState, tCopy-tKv, importMark());
         std::string provenance = candidate.provenance;
