@@ -2029,8 +2029,10 @@ Json DiskPrefixCache::ReadSession::LoadInternal(const std::string &key,const std
         // Route B（2026-10-02）：紧凑状态对象只带 chain_tip/block_count，不含累计 kv 数组。
         // 这里按块链取回各块对象，把它们的 kv 数组按块顺序**合成回旧形态的 state["kv"]**，
         // 使模型侧 Import / 父检查点继承路径零改动。块对象已由 Load 一并取回。
-        if (assembledState.is_object() && value["chain_tip"] == assembledState["chain_tip"] &&
-            value["block_count"] == assembledState["block_count"]) {
+        const bool verifiedChain = assembledState.is_object() &&
+            value["chain_tip"] == assembledState["chain_tip"] &&
+            value["block_count"] == assembledState["block_count"];
+        if (verifiedChain && assembledState["kv"].is_array()) {
             auto fields = value.object_items();
             fields["kv"] = assembledState["kv"];
             value = Json(std::move(fields));
@@ -2052,7 +2054,9 @@ Json DiskPrefixCache::ReadSession::LoadInternal(const std::string &key,const std
                     Check(false,"v4_block_object");
                 DiskPrefixV4Store::BlockRow parsed;
                 std::string rowError;
-                if (!ParseBlockRow(blockObject,parsed,rowError)) {
+                // A successful same-chain store load already validated these
+                // immutable block bytes. Other callers retain the original check.
+                if (!verifiedChain && !ParseBlockRow(blockObject,parsed,rowError)) {
                     Check(false,rowError.empty()?"v4_block_object":rowError.c_str());
                     return Json();
                 }
@@ -6251,10 +6255,10 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                     return false;
                 }
                 CollectRefs(blockObject["kv"], refs);
-                if (assembledState != nullptr) blockKv = blockObject["kv"];
+                if (assembledState != nullptr && !manifestOnly) blockKv = blockObject["kv"];
                 ++parsedBlockJson;
             }
-            if (assembledState != nullptr) {
+            if (assembledState != nullptr && !manifestOnly) {
                 // Both producers above already ran ParseBlockRow successfully.
                 // Json is immutable: keep its verified KV value, not a second
                 // serialization/hash or the consumed block/Refs wrappers.
@@ -6312,7 +6316,10 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
         emitReadSplit(1);
         if (assembledState != nullptr) {
             auto fields = state.object_items();
-            fields["kv"] = Json(std::move(assembledKv));
+            // Manifest readers assemble JSON after record/prefetch temporaries
+            // are released. The same-chain state carries validation, not payload.
+            if (manifestOnly) fields.erase("kv");
+            else fields["kv"] = Json(std::move(assembledKv));
             *assembledState = Json(std::move(fields));
             FastllmEvent("cache", 0, "cache_read_json_profile",
                          "reused_blocks=%zu parsed_blocks=%zu",reusedBlockJson,parsedBlockJson);
