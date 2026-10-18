@@ -26,9 +26,10 @@ for name in ["src/models/qwen3_5_persistent.inc","src/models/qwen3_5_spill.inc"]
     p.write_text(text)
 (B/"assembly_t0.cpp").write_bytes((repo/"test/api/ssd_import_assembly_local_t0.cpp").read_bytes())
 (B/"publication_t0.cpp").write_bytes((repo/"test/api/ssd_direct_publication_local_t0.cpp").read_bytes())
+(B/"head_mapping_t0.cpp").write_bytes((repo/"test/api/ssd_import_head_mapping_t0.cpp").read_bytes())
 for variant,root in [("base",B/"base"),("candidate",repo)]:
  s=(root/"src/models/qwen3_5_persistent.inc").read_text()
- if variant=="base":
+ if variant=="base" and "uint64_t h2dAssembleBytes" not in s:
   s=s.replace("uint64_t h2dSpanCopies = 0, h2dHeadCopies = 0;","uint64_t h2dSpanCopies = 0, h2dHeadCopies = 0;\n        uint64_t h2dAssembleBytes=0,h2dCompareBytes=0,h2dSegmentVisits=0;",1)
   s=s.replace("for (const auto &item : loaded) for (const auto &entry : item.segments) {","for (const auto &item : loaded) for (const auto &entry : item.segments) {\n                    ++h2dSegmentVisits;",1)
   s=s.replace("memcpy(outputPtr, source, (size_t)tokens * entryHeads * rowBytes);","memcpy(outputPtr, source, (size_t)tokens * entryHeads * rowBytes);\n                        h2dAssembleBytes += (size_t)tokens*entryHeads*rowBytes;",1)
@@ -85,6 +86,9 @@ find_package(Threads REQUIRED)
 add_executable(assembly_t0 assembly_t0.cpp {repo}/third_party/json11/json11.cpp)
 target_include_directories(assembly_t0 PRIVATE {B} {repo}/third_party/json11)
 target_compile_options(assembly_t0 PRIVATE -O3 -march=native -Wall -Wextra)
+add_executable(head_mapping_t0 head_mapping_t0.cpp {repo}/third_party/json11/json11.cpp)
+target_include_directories(head_mapping_t0 PRIVATE {B} {repo}/third_party/json11)
+target_compile_options(head_mapping_t0 PRIVATE -O3 -march=native -Wall -Wextra)
 """
 for variant in ["base","candidate"]:
  cmake+=f"""add_executable(publication_{variant} publication_t0.cpp)
