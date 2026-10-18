@@ -99,3 +99,6 @@ read 3.63 s ≈ 盘 2.3 s（线程累加 7.6 s ÷ 16）+ 哈希 1.2 s（11.6 s �
 ### 纪律
 
 不自动启停/部署；任何 restart/deploy 需用户逐字指令；动作先写 logs/actions.jsonl；构建 -j36+SM75；没实测不报数字。
+
+
+证据总包（所有原始数字与来源路径）：docs/request-observability-b21-evidence-20261018.md。

@@ -22,6 +22,8 @@
 
 ## 二、必读
 
+0. docs/request-observability-b21-evidence-20261018.md（证据总包：现场、实测序列、逐段原始事件、实验台账、掉卡事故、硬件数据、未证实项）
+
 1. docs/request-observability-contract-20261016.md 的 29 节（当前事实）、28 节（上一窗口回退）、27.7（10K 达成）
 2. AGENT_HANDOFF.md 末尾 2026-10-18 18:15 一节
 3. TASK_STATUS.md

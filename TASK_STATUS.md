@@ -15,3 +15,5 @@
 | 纪律 | 不自动启停/部署；动作先写 logs/actions.jsonl；-j36+SM75；没实测不报数字 |
 
 最后核对：lib sha256 = ee86cd0c…1420，/proc/77808/maps inode 与磁盘一致，8080 LISTEN。
+
+证据总包：docs/request-observability-b21-evidence-20261018.md（现场/实测序列/逐段事件/实验台账/掉卡事故/硬件/未证实项）。
