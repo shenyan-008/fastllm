@@ -1,5 +1,7 @@
 # 当前请求观测状态（2026-10-18 18:15）
 
+> 当前接续以契约第31节和[局部优化阶段证据](docs/request-observability-local-opt-20261018.md)为准：代码5fb9a761，候选已构建、未部署，20K未验证；下文旧现场仅作对应时点历史。
+
 唯一方案：docs/request-observability-contract-20261016.md，当前接续看 29 节（读/发布实测、已回退实验、下一步），28 节上一窗口回退，25 节计数，26 节历史批次，27.7 节 10K 演进。新窗口提示词：docs/request-observability-next-window-prompt-20261018c.md。
 
 | 工作项 | 当前状态 |
@@ -38,3 +40,14 @@
 输入：测试/b21-bounded-read-t0-20261018-r1/manifest.json，SHA256 960afb44a75cc43c6fda9bcba4722748ee784a30c2d975410799fe6c957f94e1；隔离缓存SSD/b21-bounded-read-t0-20261018-r1。
 
 用户现已明确要求继续；下一项为 ledger 发布准备，保留单批原子提交，最小改动后做一轮完整联合T0。不自动启停/部署；阶段性汇报、中文本地提交，不push。
+
+
+## 2026-10-18 最新局部优化阶段接续
+
+代码5fb9a761：装配预索引/ranges一次解析+按manager批量发布，保留原子提交、回滚、摘要和同步。一次联合T0通过：完整host装配2695.2235→952.0405ms（-64.6768%）、发布函数999.375→809.506ms（-18.9988%）。这不是GPU或端到端实测。后台SM75/-j36构建成功，error=0；候选库SHA256 ac560cb1d935ae71a9c23b6954aface1d44f63bceab3c93197f5249f7b9ef56e。
+
+候选未部署：原服务202987仍映射旧库67b72e4e，监控203872，进程/到期须重查。旧版最新真实请求106496token：9333.511ms、11410.068tokens/s，payload主要OS页缓存。20K未达成，不能说优化到极致或硬件到顶。
+
+用户要求重写放最后，先优化并留痕；下一步以候选实机分段/真实字节确定剩余局部优化。不重复失败路线，不自动启停/部署。scratch“已回退”文案与源码不符已记入经验，本轮未动缓冲生命周期。
+
+详见[局部优化阶段证据与重写经验](docs/request-observability-local-opt-20261018.md)。原始证据logs/b21-local-opt-20261018T124307Z/，包括JOINT-T0-RESULT.json、DELIVERY.json、REWRITE-LESSONS.json及所有原始stdout/stderr。
