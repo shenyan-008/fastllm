@@ -3688,11 +3688,18 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         // 2026-10-18（B21）：bundle 缓冲改成不零初始化。std::vector<char>::resize
         // 会先把 3.3 GB 置零再被 ReadMany 覆盖，实测 kv_ms 2.7 s 里有相当一部分是
         // 这次多余的写（fresh page fault + 置零）。unique_ptr<char[]> 不触碰内容。
-        struct LoadedBundle { Json::array segments; std::unique_ptr<char[]> data; };
+        struct LoadedBundle { std::unique_ptr<char[]> data; };
+        struct ImportSourceSegment {
+            const char *source = nullptr;
+            int heads = 0;
+            int rangeHeads = 0;
+            std::vector<std::pair<int,int>> ranges;
+        };
         std::map<std::tuple<int,int,int>,int> coverage;
         // H2D 组装路径的实测计数（2026-10-18，B21）：证明整段 span 拷贝是否真的命中，
         // 以及源/目标 head 布局差异；只计数，不改变装配结果。
         uint64_t h2dSpanCopies = 0, h2dHeadCopies = 0;
+        uint64_t h2dAssembleBytes = 0, h2dCompareBytes = 0, h2dSegmentVisits = 0;
         int h2dEntryHeads = -1, h2dTargetHeads = -1;
         // 装配缓冲复用（2026-10-18，B21）：原来每个 target pool 都 new 一块
         // tokens*heads*rowBytes（25k 次、每次 128 KB），首次写入的缺页占满 assemble。
@@ -3712,16 +3719,19 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
             DataType sourceType = DataType::FLOAT16;
             size_t sourceUnit = 0, loadedBytes = 0;
             std::vector<LoadedBundle> loaded;
+            // Preserve segment order within each layer/side. Source storage
+            // stays owned by loaded through all target copies and H2D calls.
+            std::map<std::pair<int,int>, std::vector<ImportSourceSegment>> sourceSegments;
             std::vector<DiskPrefixCache::ReadSession::Request> requests;
             for (const auto &bundle : group.second) {
                 const size_t bundleBytes = (size_t)bundle["bytes"].number_value();
                 Check(bundleBytes > 0 && bundleBytes <= BufferBytes &&
                       loadedBytes <= HostLimit() - bundleBytes, "ssd_bundle_bytes");
                 LoadedBundle item;
-                item.segments = bundle["segments"].array_items();
+                const auto &segments = bundle["segments"].array_items();
                 item.data.reset(new char[bundleBytes]);
                 size_t nextOffset = 0;
-                for (const auto &entry : item.segments) {
+                for (const auto &entry : segments) {
                     const int entryTokens = entry["tokens"].int_value();
                     const int entryHeads = entry["heads"].int_value();
                     const int entryDim = entry["dim"].int_value();
@@ -3741,6 +3751,18 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                               sourceType == entryType && sourceUnit == entryUnit,
                               "ssd_kv_source_layout");
                     }
+                    ImportSourceSegment segment;
+                    segment.source = item.data.get() + entryOffset;
+                    segment.heads = entryHeads;
+                    for (const auto &range : entry["ranges"].array_items()) {
+                        Check(range.is_array() && range.array_items().size() == 2, "ssd_kv_ranges");
+                        segment.ranges.push_back({range[0].int_value(),range[1].int_value()});
+                    }
+                    if (segment.ranges.empty()) segment.ranges.push_back({0,entryHeads});
+                    for (auto range : segment.ranges)
+                        segment.rangeHeads += range.second-range.first;
+                    sourceSegments[{entry["layer"].int_value(),entry["side"].int_value()}]
+                        .push_back(std::move(segment));
                     nextOffset += entryBytes;
                 }
                 Check(nextOffset == bundleBytes, "ssd_bundle_coverage");
@@ -3791,20 +3813,13 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                 }
                 char *outputPtr = assembleScratch.get();
                 std::vector<uint8_t> filled(targetHeads, 0);
-                for (const auto &item : loaded) for (const auto &entry : item.segments) {
-                    if (entry["layer"].int_value() != layer || entry["side"].int_value() != side) continue;
-                    const int entryHeads = entry["heads"].int_value();
-                    const size_t entryOffset = (size_t)entry["offset"].number_value();
-                    std::vector<std::pair<int,int>> sourceRanges;
-                    for (const auto &range : entry["ranges"].array_items()) {
-                        Check(range.is_array() && range.array_items().size() == 2, "ssd_kv_ranges");
-                        sourceRanges.push_back({range[0].int_value(),range[1].int_value()});
-                    }
-                    if (sourceRanges.empty()) sourceRanges.push_back({0,entryHeads});
-                    int sourceRangeHeads = 0;
-                    for (auto range : sourceRanges) sourceRangeHeads += range.second-range.first;
-                    Check(sourceRangeHeads == entryHeads, "ssd_kv_range_heads");
-                    const char *source = item.data.get()+entryOffset;
+                const auto matching = sourceSegments.find({layer,side});
+                if (matching != sourceSegments.end()) for (const auto &entry : matching->second) {
+                    ++h2dSegmentVisits;
+                    const int entryHeads = entry.heads;
+                    const auto &sourceRanges = entry.ranges;
+                    Check(entry.rangeHeads == entryHeads, "ssd_kv_range_heads");
+                    const char *source = entry.source;
                     int sourceHeadBase = 0;
                     // 同构快速路径（2026-10-18，B21）：当本段覆盖全部 head、源/目标 head
                     // 布局一致（单 range 0..targetHeads）时，整块 tokens*heads*rowBytes 一次
@@ -3820,6 +3835,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                         lease.ranges[0].second - lease.ranges[0].first == targetHeads;
                     if (identityLayout) {
                         memcpy(outputPtr, source, (size_t)tokens * entryHeads * rowBytes);
+                        h2dAssembleBytes += (size_t)tokens * entryHeads * rowBytes;
                         std::fill(filled.begin(), filled.end(), uint8_t(1));
                         sourceHeadBase += targetHeads;
                         h2dSpanCopies += (uint64_t)tokens;
@@ -3856,6 +3872,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                                                    ((size_t)token*entryHeads+sourceHeadStart)*rowBytes,
                                                spanBytes);
                                     }
+                                    h2dAssembleBytes += (uint64_t)tokens * spanBytes;
                                     for (int head = 0; head < spanHeads; ++head)
                                         filled[targetHeadStart+head] = 1;
                                     h2dSpanCopies += (uint64_t)tokens;
@@ -3874,6 +3891,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                                             // TP schemes may intentionally replicate a
                                             // KV head; redundant copies are safe only when
                                             // their bytes agree.
+                                            h2dCompareBytes += rowBytes;
                                             Check(memcmp(destination,sourceRow,rowBytes) == 0,
                                                   "ssd_kv_replicated_conflict");
                                         }
@@ -4004,11 +4022,14 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                      "tokens=%d load_ms=%.3f state_ms=%.3f kv_ms=%.3f copy_ms=%.3f "
                      "sync_ms=%.3f span_copies=%llu head_copies=%llu entry_heads=%d "
                      "target_heads=%d readmany_ms=%.3f assemble_ms=%.3f h2d_ms=%.3f "
-                     "span_bytes=%s total_ms=%.3f",
+                     "span_bytes=%s assemble_bytes=%llu compare_bytes=%llu "
+                     "assemble_segment_visits=%llu total_ms=%.3f",
                      length, tLoad, tState-tLoad, tKv-tState, tCopy-tKv, h2dSyncMs,
                      (unsigned long long)h2dSpanCopies, (unsigned long long)h2dHeadCopies,
                      h2dEntryHeads, h2dTargetHeads, h2dReadManyMs, h2dAssembleMs, h2dCopyMs,
-                     spanHistText, importMark());
+                     spanHistText, (unsigned long long)h2dAssembleBytes,
+                     (unsigned long long)h2dCompareBytes,
+                     (unsigned long long)h2dSegmentVisits, importMark());
         PrefixCacheDebug("[Prefix SSD] import-profile: load_ms=%.1f state_ms=%.1f kv_ms=%.1f copy_ms=%.1f total_ms=%.1f.\n",
                          tLoad, tState-tLoad, tKv-tState, tCopy-tKv, importMark());
         std::string provenance = candidate.provenance;

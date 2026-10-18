@@ -1581,7 +1581,7 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
     }
 
     struct Plan {
-        PrefixCachePageIdentity identity;
+        const PrefixCachePageIdentity *identity = nullptr;
         PagedCacheManager *manager = nullptr;
         std::shared_ptr<Qwen35SpilledPage> host;
         PrefixCachePageLedger::Lease lease;
@@ -1679,6 +1679,7 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
         return found->second;
     };
 
+    std::map<std::pair<int,int>, std::vector<std::pair<int,PagedCacheManager*>>> managerRefs;
     // Acquire L2 leases before the callback publishes GPU pages.  Every page
     // is also included in the batch so a new SSD-direct page is adopted by the
     // ledger atomically with all layers, K/V sides and TP ranks.
@@ -1690,7 +1691,12 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
             catch (...) { return false; }
             const int side = identity.side == "key" ? 0 : 1;
             PagedCacheManager *manager = nullptr;
-            for (const auto &ref : GetPagedKVCacheManagers(identity.layer, side == 0)) {
+            const auto layoutKey = std::make_pair(identity.layer,side);
+            auto refs = managerRefs.find(layoutKey);
+            if (refs == managerRefs.end())
+                refs = managerRefs.emplace(layoutKey,
+                    GetPagedKVCacheManagers(identity.layer,side == 0)).first;
+            for (const auto &ref : refs->second) {
                 if (ref.first == identity.rank) { manager = ref.second; break; }
             }
             if (!manager) return false;
@@ -1708,7 +1714,7 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
             // Populate all potentially-allocating fields before acquiring a
             // promotion lease. The placeholder then owns that lease through
             // every subsequent failure path.
-            plan.identity = identity;
+            plan.identity = &identity;
             plan.manager = manager;
             plan.layer = identity.layer;
             plan.side = side;
@@ -1747,43 +1753,31 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
     // The publication callback records every page while the promotion mutex
     // is held.  Reuse one post-publication query per manager when collecting
     // producer events and generations for the atomic ledger commit.
-    std::map<PagedCacheManager *, std::vector<int>> postPublishGpuPages;
-    auto queryPostPublishGpu = [&](PagedCacheManager *manager) -> const std::vector<int> & {
-        auto found = postPublishGpuPages.find(manager);
-        if (found == postPublishGpuPages.end()) {
-            auto gpu = Qwen35QuerySpillL1Pages(
-                manager, context->currentTokens, extraKeys, pageCount);
-            gpu.resize(pageCount, -1);
-            found = postPublishGpuPages.emplace(manager, std::move(gpu)).first;
+    // Query and lock each manager once, keeping the original adoption order.
+    // All allocations/validation still precede the single ledger commit.
+    std::map<PagedCacheManager *, std::vector<size_t>> plansByManager;
+    for (size_t index = 0; index < plans.size(); ++index)
+        plansByManager[plans[index].manager].push_back(index);
+    adoptions.resize(plans.size());
+    for (const auto &group : plansByManager) {
+        auto *manager = group.first;
+        auto gpu = Qwen35QuerySpillL1Pages(
+            manager, context->currentTokens, extraKeys, pageCount);
+        gpu.resize(pageCount,-1);
+        std::lock_guard<std::mutex> lock(manager->pageIndexLocker);
+        for (size_t index : group.second) {
+            const auto &plan = plans[index];
+            if (plan.ordinal < 0 || plan.ordinal >= (int)gpu.size() ||
+                gpu[plan.ordinal] < 0 || gpu[plan.ordinal] >= manager->maxPages) return false;
+            const int page = gpu[plan.ordinal];
+            const uint64_t generation = static_cast<uint64_t>(manager->pageTimestamp[page]);
+            auto node = manager->pageToTrieNode.find(page);
+            if (node == manager->pageToTrieNode.end() || !node->second ||
+                !node->second->producerEvent) return false;
+            auto producerEvent = node->second->producerEvent;
+            adoptions[index] = {*plan.identity,plan.lease,manager,page,generation,
+                                producerEvent,producerEvent};
         }
-        return found->second;
-    };
-    for (auto &plan : plans) {
-        const auto &gpu = queryPostPublishGpu(plan.manager);
-        if (plan.ordinal < 0 || plan.ordinal >= (int)gpu.size() ||
-            gpu[plan.ordinal] < 0) return false;
-        uint64_t generation = 0;
-        std::shared_ptr<void> producerEvent;
-        bool invalidPage = false;
-        {
-            std::lock_guard<std::mutex> lock(plan.manager->pageIndexLocker);
-            invalidPage = gpu[plan.ordinal] < 0 ||
-                gpu[plan.ordinal] >= plan.manager->maxPages;
-            if (!invalidPage) {
-                generation = static_cast<uint64_t>(plan.manager->pageTimestamp[gpu[plan.ordinal]]);
-                auto node = plan.manager->pageToTrieNode.find(gpu[plan.ordinal]);
-                if (node != plan.manager->pageToTrieNode.end() && node->second)
-                    producerEvent = node->second->producerEvent;
-            }
-        }
-        if (invalidPage || !producerEvent) {
-            // A direct SSD restore is only publishable after Record has left a
-            // producer-stream event on every adopted GPU page. Falling back to
-            // a scheduler event would make a later recycle race the producer.
-            return false;
-        }
-        adoptions.push_back({plan.identity, plan.lease, plan.manager,
-                             gpu[plan.ordinal], generation, producerEvent, producerEvent});
     }
     { const auto now = pubMark(); publishProfile.adoptMs = pubMs(pubPrev, now); pubPrev = now; }
     const int rejectIndex = Qwen35InjectedL1RejectIndex();
