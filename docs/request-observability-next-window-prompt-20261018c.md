@@ -6,7 +6,7 @@
 
 - 工作目录：/mnt/nvme/LLM/0925
 - 源码：/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015
-  分支 fix/pstate-accesslog-silent-20261015，HEAD 989be2bc（Revert 重叠实验），工作区应干净。
+  分支 fix/pstate-accesslog-silent-20261015，HEAD 06b99927（docs-only；代码层 989be2bc = Revert 重叠实验），工作区应干净。
 - 构建目录：/mnt/nvme/LLM/0925/build/request-observability-20261016
   部署库 sha256 应为 ee86cd0c2f412052f1bf13438bf2be0fa3e605960d7d91b24c4cbc7e55351420。
 - 服务：8080 LISTEN，pid 77808；监控 pid 81757（run /mnt/nvme/LLM/0925/logs/user-deploy-monitor-20261018T1810Z）。
@@ -15,7 +15,7 @@
 
 核对命令：
     git -C /mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015 status --short
-    git -C /mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015 log -3 --oneline
+    git -C /mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015 log -5 --oneline
     sha256sum /mnt/nvme/LLM/0925/build/request-observability-20261016/tools/ftllm/libfastllm_tools.so
     pgrep -f 'ftllm.cli server'; ss -ltnp | grep :8080
     grep -F libfastllm_tools.so /proc/<pid>/maps
