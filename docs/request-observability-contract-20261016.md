@@ -1216,3 +1216,5 @@ T0 结果（357.5 MB 隔离副本，只读）：读取 `load_ms` 基线 478.2 �
 ### 29.6 纪律
 
 不自动启停/部署；任何 restart/deploy 需用户逐字指令；动作先写 logs/actions.jsonl；构建 -j36+SM75；先 T0 后部署；没实测不报数字。
+
+证据总包：docs/request-observability-b21-evidence-20261018.md（现场核对、今日实测序列、逐段原始事件、实验台账、掉卡事故、硬件实测、未证实项、复现命令）。

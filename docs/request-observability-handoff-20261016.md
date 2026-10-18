@@ -21,3 +21,5 @@ B21：**10K 已达成**（最近真实 L3 命中 90112 token：10565.992 tokens/
 - 硬件：E5-2696 v3 无 SHA-NI（36T，AVX2）；Digest 337 MB/s（1T）/2.86 GB/s（16T）/4.62 GB/s（32T）；SSD 2.9 GB/s（O_DIRECT）。
 - 新窗口入口：docs/request-observability-next-window-prompt-20261018c.md；契约接续 29 节。
 - 纪律：不自动启停/部署；任何 restart/deploy 需用户逐字指令；动作先写 logs/actions.jsonl；-j36+SM75；先 T0 后部署；没实测不报数字。
+
+证据总包：docs/request-observability-b21-evidence-20261018.md。
