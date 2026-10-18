@@ -2000,10 +2000,13 @@ Json DiskPrefixCache::ReadSession::LoadInternal(const std::string &key,const std
         // 不再对同一份字节重算一遍 SHA-256（T0 实测省 1525 ms）。
         // B1（2026-10-05，用户批准）：manifestOnly=true 时只取状态对象 + 块对象，
         // 跳过块引用的 KV 分片载荷（实测 463/520 个对象、566.2 MiB 在此处被白读）。
-        if (!state->owner->v4->Load(key,id,objects,objectHashes,v4Error,manifestOnly,publishedOnly,progress)) {
+        Json assembledState;
+        const auto sessionStart = std::chrono::steady_clock::now();
+        if (!state->owner->v4->Load(key,id,objects,objectHashes,v4Error,manifestOnly,publishedOnly,progress,&assembledState)) {
             Check(false,v4Error.empty()?"v4_load_failed":v4Error.c_str());
             return Json();
         }
+        const auto sessionStoreDone = std::chrono::steady_clock::now();
         for (size_t index = 0; index < objects.size(); ++index) {
             state->v4Objects[objectHashes[index]] = std::move(objects[index]);
         }
@@ -2020,12 +2023,18 @@ Json DiskPrefixCache::ReadSession::LoadInternal(const std::string &key,const std
         const auto found=state->v4Objects.find(stateHash);
         Check(found!=state->v4Objects.end(),"missing_cache_record");
         if (found==state->v4Objects.end()) return Json();
-        std::string stateError; auto value=Json::parse(found->second,stateError);
+        std::string stateError;
+        auto value = Json::parse(found->second,stateError);
         if (!stateError.empty() || !value.is_object()) Check(false,"cache_state_json");
         // Route B（2026-10-02）：紧凑状态对象只带 chain_tip/block_count，不含累计 kv 数组。
         // 这里按块链取回各块对象，把它们的 kv 数组按块顺序**合成回旧形态的 state["kv"]**，
         // 使模型侧 Import / 父检查点继承路径零改动。块对象已由 Load 一并取回。
-        if (value["chain_tip"].is_string() && value["block_count"].is_number()) {
+        if (assembledState.is_object() && value["chain_tip"] == assembledState["chain_tip"] &&
+            value["block_count"] == assembledState["block_count"]) {
+            auto fields = value.object_items();
+            fields["kv"] = assembledState["kv"];
+            value = Json(std::move(fields));
+        } else if (value["chain_tip"].is_string() && value["block_count"].is_number()) {
             std::vector<DiskPrefixV4Store::BlockRow> blocks;
             std::string chainError;
             if (!state->owner->v4->ChainBlocks(value["chain_tip"].string_value(),
@@ -2061,6 +2070,13 @@ Json DiskPrefixCache::ReadSession::LoadInternal(const std::string &key,const std
         // ⇒ 在 v4 下那两句是**只写不读的死代码**；且 `CollectRefs` 要对**整棵合成后的 value**
         // （含刚拼好的 448 个 bundle 的 kv 数组）做递归遍历，纯白干。
         // 删除**不改变任何可观测行为**：v4 的取数一律走 `state->v4Objects`（见 ReadMany 的 v4 分支）。
+        const auto sessionDone = std::chrono::steady_clock::now();
+        FastllmEvent("cache", 0, "cache_read_session_profile",
+                     "mode=%s store_ms=%.3f build_ms=%.3f total_ms=%.3f",
+                     manifestOnly ? "manifest" : "full",
+                     std::chrono::duration<double,std::milli>(sessionStoreDone-sessionStart).count(),
+                     std::chrono::duration<double,std::milli>(sessionDone-sessionStoreDone).count(),
+                     std::chrono::duration<double,std::milli>(sessionDone-sessionStart).count());
         return value;
     }
     const auto value=state->owner->LoadRecord(*state->database,id,key);
@@ -5478,12 +5494,12 @@ bool DiskPrefixV4Store::Load(const std::string &key, const std::string &expected
                              std::vector<std::string> &objectBytes,
                              std::vector<std::string> &objectHashes, std::string &error,
                              bool manifestOnly,bool publishedOnly,
-                             const DiskPrefixCache::ReadProgress &progress) {
+                             const DiskPrefixCache::ReadProgress &progress, Json *assembledState) {
     // A2（2026-10-05，用户批准）：多回传对象摘要，供调用方免去重算 SHA-256。
     objectHashes.clear();
     std::string observedIdentity;
     if (!LoadWithIdentity(key, expectedIdentity, observedIdentity, objectBytes, &objectHashes, error,
-                          manifestOnly,publishedOnly,progress)) {
+                          manifestOnly,publishedOnly,progress,assembledState)) {
         objectHashes.clear();
         return false;
     }
@@ -5583,7 +5599,8 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                                          std::vector<std::string> *outHashes,
                                          std::string &error,
                                          bool manifestOnly,bool publishedOnly,
-                                         const DiskPrefixCache::ReadProgress &progress) {
+                                         const DiskPrefixCache::ReadProgress &progress, Json *assembledState) {
+    if (assembledState != nullptr) *assembledState = Json();
     const bool profile = V4LoadProfileEnabled();
     gV4LoadProfile = V4LoadProfile();
     {
@@ -5958,6 +5975,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
         struct PrefetchedBlockPlan {
             bool ready = false;
             Refs refs;
+            Json object;
         };
         std::vector<PrefetchedBlockPlan> blockPlans(blocks.size());
         auto prefetchRecords = [&](size_t begin, size_t end,
@@ -6126,6 +6144,8 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                                 Refs refs;
                                 CollectRefs(blockObject["kv"], refs);
                                 blockPlans[index].refs = std::move(refs);
+                                if (assembledState != nullptr)
+                                    blockPlans[index].object = std::move(blockObject);
                                 blockPlans[index].ready = true;
                             }
                         });
@@ -6184,6 +6204,8 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
         schedulePrefetch(windowStart);
         const bool loadPhaseTiming = std::getenv("FASTLLM_LOAD_PHASE") != nullptr;
         double phasePushMs = 0, phaseParseMs = 0, phaseDispatchMs = 0, joinWaitMs = 0;
+        Json::array assembledKv;
+        size_t reusedBlockJson = 0, parsedBlockJson = 0;
         auto phaseMark = [] { return std::chrono::steady_clock::now(); };
         auto phaseMs = [](std::chrono::steady_clock::time_point from,
                           std::chrono::steady_clock::time_point to) {
@@ -6207,12 +6229,16 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
             phasePushMs += phaseMs(phasePush0, phaseMark());
             if (blockText.empty()) continue;   // 已取回（同一对象被多处引用）
             Refs refs;
+            Json blockObject;
             if (blockIndex < blockPlans.size() && blockPlans[blockIndex].ready) {
                 // 预取线程已并行完成 Json::parse + ParseBlockRow + CollectRefs。
                 refs = blockPlans[blockIndex].refs;
+                if (assembledState != nullptr) {
+                    blockObject = std::move(blockPlans[blockIndex].object);
+                    ++reusedBlockJson;
+                }
             } else {
                 std::string blockError;
-                Json blockObject;
                 const auto phaseParse0 = phaseMark();
                 { V4Timer parseTimer(gV4LoadProfile.parseNs, profile);
                   gV4LoadProfile.parseCount++;
@@ -6224,6 +6250,22 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                     return false;
                 }
                 CollectRefs(blockObject["kv"], refs);
+                ++parsedBlockJson;
+            }
+            if (assembledState != nullptr) {
+                // Preserve ReadSession's shape and row validation and block order.
+                if (!blockObject.is_object() || !blockObject["kv"].is_array()) {
+                    error = "v4_block_object";
+                    return false;
+                }
+                BlockRow parsed;
+                std::string rowError;
+                if (!ParseBlockRow(blockObject,parsed,rowError)) {
+                    error = rowError.empty() ? "v4_block_object" : rowError;
+                    return false;
+                }
+                for (const auto &bundle : blockObject["kv"].array_items())
+                    assembledKv.push_back(bundle);
             }
             // B1（2026-10-05，用户批准）：清单-only 模式**跳过载荷取回**。
             // ②块对象里 kv 数组引用的 KV 分片：这才是 566.2 MiB 的大头（463/520 个对象）。
@@ -6270,6 +6312,13 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                          std::chrono::steady_clock::now() - loadWallBeforeLoop).count(),
                      prefetchWindowBlocks);
         emitReadSplit(1);
+        if (assembledState != nullptr) {
+            auto fields = state.object_items();
+            fields["kv"] = Json(std::move(assembledKv));
+            *assembledState = Json(std::move(fields));
+            FastllmEvent("cache", 0, "cache_read_json_profile",
+                         "reused_blocks=%zu parsed_blocks=%zu",reusedBlockJson,parsedBlockJson);
+        }
         return true;
     } catch (const std::exception &exception) {
         error = exception.what();
