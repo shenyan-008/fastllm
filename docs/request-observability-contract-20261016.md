@@ -1057,3 +1057,60 @@ user必须是debug/raw严格投影，新增/修复先native/debug/raw，再user�
 - 构建：唯一 build `/mnt/nvme/LLM/0925/build/request-observability-20261016`；`cmake -DCMAKE_CUDA_ARCHITECTURES=75`、`make -j36 fastllm_tools`，退出 0、error_count=0、`[100%] Built target fastllm_tools`。新库 SHA256 `f8fb93e205a1f528451d7d1baf5f2d4f7df8c2e39558a543aa398e4d70b92ea2`（与独立候选库逐字节一致）。构建前把旧库 `a90ceb…257b` 移到 `logs/ssd-read-amp-t0-20261017T1145Z/libfastllm_tools.a90ceb-moved.so`，**先保留旧 inode 再链接**，避免截断正在运行的映射；服务 70894 仍在运行旧库（maps inode 131754989），新库需用户决定重启后才生效。
 
 - 仍未完成：用户原配置 117760-token 未重跑，B21 不因本次 T0 改善关闭；按 T0 线性外推读取 18.5 s → 约 6–9 s（±40%），总恢复 27.6 s → 约 15–18 s，恢复速率约 6.5k–7.8k tokens/s，均为估算。剩余串行段（每块 JSON 解析/装配约 190 ms/28 块）与发布 5.769 s 未在本批处理。
+
+
+## 27.7 B21 突破 10K（2026-10-18 交接状态）
+
+用户 2026-10-17 晚明确把阶段目标定为“先突破 10K”，并继续保留 20K 的最终要求。当前已达成 10K：**128000-token 请求 restore_tokens_s=10545.411（原始 4269.352 的 2.47x），总恢复 12.138 s**。B21 不关闭，20K 仍需把总恢复压到 **≤6.40 s**。
+
+### 27.7.1 本批提交（分支 fix/pstate-accesslog-silent-20261015）
+
+- `6aaaa367` 按物理记录预取读取：记录只读一次、记录摘要只校验一次，7 个 root 内容/顺序/错误路径与基线一致；T0 rchar/payload 5.71x→1.11x。
+- `1cfbd09f` `CommitL1Batch` 写时复制 + owners 哈希集 + 逐页诊断只在 `PrefixCacheDebugEnabled()` 时执行。
+- `c58ec2a3` 发布七段 native 计时 `cache_publish_profile`；读取默认线程 8→16。
+- `af9ebd0a` commit 等锁/持锁计时；新增 `test/api/ssd_ledger_commit_t0.cpp`（真实规模提交基准）与 `test/api/ssd_digest_parallel_t0.cpp`（哈希并行度）。
+- `22404c81` 预取流水线：消费窗口 N 时预取 N+1（读取 6694→5281 ms）。
+- `4c2ce5fa` 发布准备阶段优化（`seen.find+erase` 取代第二份 12.8 万条字符串集）+ 页身份 extraKey 改 SHA-256 摘要（CanonicalKey 3966→1238 B）；实测 commit 1958→896 ms、发布 4886→2905 ms。
+- 回退点：`checkpoint/pre-b21-t0-20261017T1144Z`（2018651f，优化前）、`checkpoint/b21-10k-20261017T2230Z`（4c2ce5fa，10K 版本）。未 push。
+
+### 27.7.2 速度演进（用户自测请求，非严格配对）
+
+| 版本 | restore_tokens_s | 总恢复 ms | 读取 ms | 发布 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 原始 5e4b53c6（117760 token） | 4269.352 | 27582.6 | 18478.0 | 5769.3 |
+| 记录级预取（119808） | 7212.412 | 16611.4 | 7382.1 | 5792.8 |
+| +16 线程（121856） | 7372.748 | 16527.9 | 6554.1 | 6241.3 |
+| +发布优化 v4（123904） | 7901.542 | 15681.0 | 6694.0 | 5349.7 |
+| +预取流水线 v6（125952） | 8750.835 | 14393.1 | 5281.1 | 5475.0 |
+| v7（128000） | 8999.362 | 14223.2 | 5341.9 | 5335.6 |
+| v8 准备阶段（128000） | 9039.327 | 14160.3 | 5500.9 | 4885.8 |
+| **v9 键压缩（128000）** | **10545.411** | **12138.0** | 5369.6 | 2905.3 |
+
+### 27.7.3 v9 实测分段（128000 token / payload 4338626455 B）
+
+- `cache_restore_profile`：read_ms=5369.602、import_ms=6766.121、total_ms=12137.981、verified_payload_bytes=4338626455；`read_mib_s=770.567`、`restore_tokens_s=10545.411`。
+- `cache_import_profile`：pre_publication_ms=3841.943、l1_publication_ms=2905.334。
+- `cache_publish_profile`：identities=128000、pages=1000；identities 274.3、lease 365.7、callback 618.9、adopt 527.8、commit 895.5（prepare 660.1 / alloc 192.5 / mutate 9.4 / trim 0.07、wait 0）、host 6.5、diag 0；key_avg_len=1238.0 B。
+- 另一条短请求（13696 token）：read 797.1 ms、import 563.3 ms、restore_tokens_s≈10064.5，量级一致。
+- 结论：读取仍以 CPU 双重 SHA-256 为主（`read_bytes≈0`、页缓存）；9.2 GB 校验在 32 线程可达 3.3 GB/s，但实际只跑出约 1.4 GB/s，瓶颈在管道并行/阶段串行，不在 SSD。
+
+### 27.7.4 当前现场与限制（交接时必须重新只读核对）
+
+- 源码 HEAD `4c2ce5fa`，工作区干净；唯一 build `/mnt/nvme/LLM/0925/build/request-observability-20261016`；库 SHA256 `ac98f7b3dd903c2de9a8d566c6f066b62e33626edd70f7840187166bbc7c73d4`。
+- 2026-10-18 08:48 +08 快照：**8080 无监听、server/colorizer 已退出、GPU0–9 显存 0、监控 324148 已退出**。原 user 服务（320245）在 22:36 后不再存在；原因未采集，不臆测。新窗口不得自动重启，部署/重启由用户决定。
+- r8 raw 最后写入 2026-10-17 22:36:33（3176245 B）；最后一组请求为 v9 的 128000-token 恢复与后续 L1 命中（130048/132096）。
+- 证据：`logs/ssd-read-amp-t0-20261017T1145Z`（T0 报告、strace、sweep）；`logs/user-deploy-monitor-20261017T2035Z…2205Z`（每次部署的边界、样本、ready 收据、publish-t0）；`logs/debug-user-deploy-20261016-r8.*`（原始时间线）。
+- 构建安全：服务运行时重建必须先 `cp`/`mv` 旧库再链接（保留运行中 inode，避免截断映射），本次已如此执行。
+- 页身份 extraKey 摘要是**进程内身份键**压缩（SHA-256 记忆化，按页一次），不改 v4 格式、不落盘；仍保留 256-bit 抗碰撞。
+
+### 27.7.5 到 20K 的剩余预算与下一步
+
+20K 需要总恢复 ≤6.40 s（128000 token），当前 12.14 s：
+
+| 段 | 当前 | 目标 | 手段 |
+| --- | ---: | ---: | --- |
+| 读取（含双重校验） | 5.37 s | 2.5 s | 读取/校验/H2D 阶段解耦 + 32 线程；已证明哈希聚合可达 3.3 GB/s |
+| pre_publication（拼装+H2D） | 3.84 s | 2.0 s | 先补 `cache_h2d_profile`（copy/sync 分段，不增加同步），再分批异步重叠 |
+| L1 发布 | 2.91 s | 1.5 s | commit 0.90（prepare 0.66、alloc 0.19）、adopt 0.53、callback 0.62、lease 0.37；继续压 prepare/alloc 与 adopt |
+
+禁止：取消/弱化记录或对象摘要、改用格式不兼容的哈希、跳过命中、额外模型 forward/GPU 同步、长跑定位。20K 若在所有管道优化后仍不可达，必须先给出实测上限，再由用户决定是否改校验/格式，不得自行放宽。

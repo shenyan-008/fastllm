@@ -1,9 +1,11 @@
-# 请求观测交接（2026-10-17）
+# 请求观测交接（2026-10-18）
 
-唯一权威方案：[request-observability-contract-20261016.md](request-observability-contract-20261016.md)，当前接续看27节，计数25节，历史批次和证据26节。
+唯一权威方案：[request-observability-contract-20261016.md](request-observability-contract-20261016.md)，**当前接续看 27.7 节**，计数 25 节，历史批次与证据 26 节。
 
-最新产品/测试 `5e4b53c6`，库SHA256 `a90cebed2c262d2c057133028076a1b338cb33622676bdc4df850891eb10257b`。用户原配置117760-token已实测：4269.352tokens/s、读取18.478s/206.509MiB/s、Import9.103s、L1发布5.769s；用户明确仍不够，B21保持P0，当前仍16项未闭环。
+最新提交 `4c2ce5fa`，库 SHA256 `ac98f7b3dd903c2de9a8d566c6f066b62e33626edd70f7840187166bbc7c73d4`。
 
-用户服务70894/colorizer70895在8080、GPU0–4、原SSD/r8日志和818688池，18:52:53 Asia/Taipei快照仍在；监控72284每2秒，约19:22到期，必须重新核对，不自动启停。当前代理有按授权启动原服务的事实，不沿用早先隔离阶段“未操作8080”的描述。
+B21 性能：**10K 已达成**——128000-token 用户实测 `restore_tokens_s=10545.411`、总恢复 12.138 s、读取 5369.6 ms、发布 2905.3 ms（commit 895.5 ms）。原始 4269.352 的 2.47x。**B21 仍 P0**：用户最终要求 20K，需要总恢复 ≤6.40 s；剩余 读取 5.37 s / pre_publication 3.84 s / 发布 2.91 s。
 
-原始部署/监控 `/mnt/nvme/LLM/0925/logs/user-deploy-monitor-20261017T102123Z`，交接证据 `/mnt/nvme/LLM/0925/logs/ssd-handoff-20261017T105140Z`。完整直接user命令见唯一方案27.3及部署目录complete-direct-user-command.txt。新窗口入口：[request-observability-next-window-prompt-20261016.md](request-observability-next-window-prompt-20261016.md)。
+2026-10-18 08:48 +08 快照：**8080 无监听、server/colorizer 已退出、GPU 全空、监控已退出**；原服务 320245 在 22:36 后消失，原因未采集。新窗口不得自动重启；部署/重启由用户决定。
+
+证据：`logs/ssd-read-amp-t0-20261017T1145Z`（T0/strace/sweep）、`logs/user-deploy-monitor-20261017T2035Z…2205Z`（逐次部署与请求证据）、`logs/debug-user-deploy-20261016-r8.*`。完整直接 user 命令见唯一方案 27.3 及 `logs/user-deploy-monitor-20261017T102123Z/complete-direct-user-command.txt`。新窗口入口：[request-observability-next-window-prompt-20261018.md](request-observability-next-window-prompt-20261018.md)。
