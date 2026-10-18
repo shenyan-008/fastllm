@@ -193,3 +193,16 @@ T0实际memcpy字节13958643712→13958643712不变，segment检查13631488→42
 服务420430、监控420433（每2秒，3600秒），ready/8080、/v1/models HTTP200、KV池818688、实际映射新库、raw/server无ANSI。旧server348849停止1次，新native启动1次，监督器无失败，无自动回退；服务argv与原版逐项相同。代理没有推理请求，只有model-list readiness读取。已立即通知用户现在可实际请求。
 
 完整run logs/b21-metadata-deploy-20261018T1511Z/，ready-loaded-service.json、PRODUCTION-BUILD-RESULT.json、deployment-command.json保留对应原始收据；最终CPU证据logs/b21-metadata-validation-20261018T1453Z/manifest-lifetime/JOINT-RESULT.json。CPU联合范围通过、相对当前18.8K所测全部time/CPU/RSS不更差，不等于全GPU/预填充/解码/并发/写盘无退化证明；preJSON约0.6MiBmanifestpeak残差及full阶段peak差值已记入前节，不删改。新版端到端尚无用户实测，不能把旧18871.140或CPU百分比当新版速度。
+
+
+## 2026-10-18 23:20 +08 元数据验证候选实际19728.365tokens/s
+
+用户请求01f7ba77c84e4bc99d3ad758933fb162，代码a90ac85a/库99bd5a4b；输入124235token，L3→L1有效复用122880token、miss1355token，status=ok，输出388token。原生恢复速度19728.365tokens/s，总恢复6228.595ms（read2335.043、import3891.498ms）。没有达到20K；本规模必须≤6144.000ms，仍差84.595ms，不能四舍五入或按接近目标算通过。
+
+上一条120832token/18871.140tokens/s/6403.005ms，本条多恢复2048token（+1.6949%），速率+4.5425%，总时间少174.410ms。read2610.388→2335.043（-275.345ms），import3790.389→3891.498（+101.109ms），其中publish1929.547→2027.633（+98.086ms）。保留增加段，不把读取下降称全局无退化；token/checkpoint/冷热不同，非严格生产A/B，不能把全部4.54%归因为代码。
+
+480块JSON全部复用，parsed_blocks0；session store2332.005/build2.192/total2334.198ms。host至H2D1819.230ms：state91.485/ReadMany447.656/assemble193.389/H2D824.000ms；assemble_bytes4026531840B（32768B/token），compare_bytes0，segment_visits491520。publish2027.633ms：identities259.187、lease28.761、callback677.395、adopt564.725、commit361.659（prepare130.737/alloc191.186）ms。publish⊂import、commit⊂publish，不能重复加总。
+
+物理读盘宽包围UTC15:20:04.634106→15:20:13.371695：进程read_bytes98304B，NVMe192扇区=98304B，rchar4762457624B、verified_payload4169931555B；载荷几乎全部系统页缓存。上一条候选物理394874880B，所以不能当相同冷/热，更不能说冷SSD已达19728。跨事件单调时间约6226.669ms与total6228.595ms计时边界略有差别，tokens/total算19728.365707与native值在显示精度内一致，未混入L1速度或输出速度。
+
+原始证据logs/b21-metadata-deploy-20261018T1511Z/user-request-1-result.json、user-request-1-events.jsonl、raw.log与2秒监控。服务420430/监控420433保持，未发额外推理、未构建/重启/回退。CPU111进程非退化范围与preJSON残差仍按上一节，不把这次status=ok当完整模型语义/预填充/解码/并发/写盘全局保证。

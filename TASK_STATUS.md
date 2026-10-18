@@ -1,6 +1,6 @@
 # 当前请求观测状态（2026-10-18 18:15）
 
-> 当前部署候选a90ac85a/99bd5a4b，服务420430、监控420433，23:17 ready/HTTP200，KV池818688；等待用户实际请求，20K未验。3版CPU time/CPU/RSS所测均不比18.8K留档版本差，preJSON约0.6MiB元数据peak残差仍保留。证据logs/b21-metadata-deploy-20261018T1511Z/ready-loaded-service.json。
+> 当前部署a90ac85a/99bd5a4b，服务420430、监控420433，KV池818688。23:20实际122880token：19728.365tokens/s、6228.595ms；20K仍差84.595ms，未通过。物理读取96KiB，载荷主要页缓存；全局无退化未证明。证据logs/b21-metadata-deploy-20261018T1511Z/user-request-1-result.json。
 > 上一版参考：a8e397b6/68557a2f，108544token为14878.902tokens/s、7295.162ms；已由本轮候选替换，不能当候选实测结果。
 
 > 当前以[局部优化阶段证据](docs/request-observability-local-opt-20261018.md)末节及本页顶部现场为准；下文旧现场仅作对应时点历史。
