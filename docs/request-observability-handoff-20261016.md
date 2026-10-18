@@ -23,3 +23,5 @@ B21：**10K 已达成**（最近真实 L3 命中 90112 token：10565.992 tokens/
 - 纪律：不自动启停/部署；任何 restart/deploy 需用户逐字指令；动作先写 logs/actions.jsonl；-j36+SM75；先 T0 后部署；没实测不报数字。
 
 证据总包：docs/request-observability-b21-evidence-20261018.md。
+
+新窗口提示词纯文本副本：logs/b21-handoff-20261018T1830Z/NEXT-WINDOW-PROMPT-20261018c.txt
