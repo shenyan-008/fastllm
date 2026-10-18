@@ -1165,3 +1165,54 @@ T0 结果（357.5 MB 隔离副本，只读）：读取 `load_ms` 基线 478.2 �
 2. 20K 预算不变：读取 5.37→2.5 s、pre_publication 3.84→2.0 s、L1 发布 2.91→1.5 s，总恢复需 ≤6.40 s。
 3. 任何部署/重启必须先拿到用户对该次动作的逐字指令；不再用选项代替授权。
 4. 新窗口提示词：`docs/request-observability-next-window-prompt-20261018b.md`（纯文本同份在 `logs/ssd-handoff-20261018T1100Z/NEXT-WINDOW-PROMPT-20261018b.txt`）。
+
+
+---
+
+## 29. 2026-10-18 晚：读/发布瓶颈实测、已回退实验与下一步
+
+### 29.1 现场
+
+- HEAD 989be2bc（Revert 重叠实验），工作区干净；部署库 ee86cd0c…1420；服务 pid 77808；监控 81757（logs/user-deploy-monitor-20261018T1810Z）。
+- 新增原生事件（只观测）：cache_read_profile（path/disk_ms/digest_ms/extract_ms/records/record_mb/extract_calls）、cache_load_phase（blocks/push/parse/dispatch/join/loop/prefetch_window）、cache_h2d_profile 增 readmany/assemble/h2d/span_bytes/span_copies。
+
+### 29.2 真实命中分解（102400 token，payload 3,495,151,955 B）
+
+| 段 | 值 |
+| --- | ---: |
+| read | 3632.959 ms（917.499 MiB/s） |
+| read_profile | disk 7608.8 / digest 14.2 / extract 11604.8（线程累加）；records 517、record_mb 3741.9、extract_calls 3616 |
+| load_phase | join 1632.7、loop 1662.1、push 20.3、dispatch 7.5、parse 0 |
+| h2d | state 135.0 / readmany 370.0 / assemble 1876.6 / h2d 800.3 |
+| publish | 2110.0（commit 710.9：prepare 526.4、alloc 151.0；callback 484.9；adopt 402.6；lease 233.1；identities 200.3） |
+| 总恢复 | 9252.266 ms，11067.559 tokens/s |
+
+判断：read = 盘（7.6 s ÷ 16 ≈ 2.3 s）+ 哈希（11.6 s ÷ 16 ≈ 1.2 s）串行；主线程 400 块仅 28 ms。
+
+### 29.3 实验结论
+
+| 实验 | 实测 | 处置 |
+| --- | --- | --- |
+| 去掉装配缓冲零初始化 | kv 2733.9→2446.9 ms | 保留（d0345a39） |
+| identity 判定放宽 | 无变化 | 观察 |
+| scratch 复用 | assemble 1756→1830 ms，无收益；库 c7699331 于 14:48 触发 unspecified launch failure，GPU0–4 掉驱动（后恢复） | 回退，不再使用 |
+| A/B 重叠（读 vs 哈希） | read 3633→5118 ms，disk 7.6→15.2 s，extract 11.6→21.1 s | 回退（989be2bc） |
+| CanonicalKey 并行预计算 | T0 2.56M 身份 14103.9→13799.1 ms（2.2%） | 未部署，改动撤回 |
+
+### 29.4 硬件实测
+
+- CPU E5-2696 v3（18C36T，AVX2，无 SHA-NI、无 AVX-512）。
+- Digest：337 MB/s（1T）/2.86 GB/s（16T）/4.62 GB/s（32T）。
+- SHA-512 666 MB/s vs SHA-256 468 MB/s（1.42×，改身份长度与格式）。
+- SSD DAPUSTOR 2.9 GB/s（O_DIRECT）；恢复时设备吞吐 1.61 GB/s。
+
+### 29.5 下一步（按证据强度）
+
+1. 读：有界 8+8 流水（总线程不变）或提高 I/O 深度；先 T0 验证线程数不翻倍。
+2. 发布：按身份分片并行提交（test/api/ssd_ledger_commit_t0.cpp 可离线验）。
+3. assemble：先加真实 memcpy 字节计数；12.8 GB（32768×409408）是推断，未证实。
+4. H2D 0.80 s 接近上限，不再压。
+
+### 29.6 纪律
+
+不自动启停/部署；任何 restart/deploy 需用户逐字指令；动作先写 logs/actions.jsonl；构建 -j36+SM75；先 T0 后部署；没实测不报数字。

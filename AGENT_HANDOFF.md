@@ -36,3 +36,66 @@
 1. 读 `docs/request-observability-contract-20261016.md` 第 28 节 + `EXPERIENCE.md` 末尾 2026-10-18 的 8 条 + `docs/request-observability-next-window-prompt-20261018b.md`。
 2. **不要自动启停/部署**；任何 restart/deploy 必须先拿到用户对该次动作的逐字指令。
 3. 是否重试候选由用户决定；重试时先后台构建、跑 read-amp T0（摘要/哈希字节一致）+ hostlimit + direct-publish，再由用户下令部署一次，并用“同前缀且长度 ≥ 检查点”的请求验证命中。
+
+
+---
+
+## 【2026-10-18 18:15 +08 B21 交接：读/发布实测、已回退实验、下一步】
+
+### 现场（先只读核对，不要自动启停）
+
+- 分支 fix/pstate-accesslog-silent-20261015，HEAD **989be2bc**（Revert 重叠实验），工作区干净。
+- 部署库 **ee86cd0c2f412052f1bf13438bf2be0fa3e605960d7d91b24c4cbc7e55351420**。
+- 服务：8080 LISTEN，pid 77808；监控 pid 81757（2 s，run logs/user-deploy-monitor-20261018T1810Z，3600 s）。
+- KV 池 818688 token；GPU0–4 已加载。
+
+### 最近一次真实命中（102400 token，payload 3,495,151,955 B）
+
+| 指标 | 值 |
+| --- | ---: |
+| read_ms / read_mib_s | 3632.959 / 917.499 |
+| cache_load_phase | blocks=400 push 20.3 parse 0 dispatch 7.5 join 1632.7 loop 1662.1 window=48 |
+| cache_read_profile | routeB disk 7608.8 / digest 14.2 / extract 11604.8；records 517，record_mb 3741.9，extract_calls 3616 |
+| cache_h2d_profile | state 135.0 / readmany 370.0 / assemble 1876.6 / h2d 800.3 / kv 3246.5 |
+| publish | 2110.0（commit 710.9：prepare 526.4、alloc 151.0；callback 484.9；adopt 402.6；lease 233.1；identities 200.3） |
+| 总恢复 / tokens/s | 9252.266 ms / 11067.559 |
+
+read 3.63 s ≈ 盘 2.3 s（线程累加 7.6 s ÷ 16）+ 哈希 1.2 s（11.6 s ÷ 16）串行；主线程 400 块仅 28 ms。
+
+### 本轮实验与结论
+
+| 实验 | 实测 | 处置 |
+| --- | --- | --- |
+| 去掉装配缓冲零初始化 | kv 2733.9→2446.9 ms | 保留（d0345a39） |
+| identity 判定放宽 | 无变化 | 观察 |
+| scratch 复用 | assemble 1756→1830 ms，无收益；库 c7699331 于 14:48 触发 unspecified launch failure，GPU0–4 掉驱动（后恢复） | 回退，不再使用 |
+| A/B 重叠（读 vs 哈希） | read 3633→5118 ms，disk 7.6→15.2 s，extract 11.6→21.1 s（线程翻倍互抢） | 回退（989be2bc） |
+| CanonicalKey 并行预计算 | T0 2.56M 身份 14103.9→13799.1 ms（2.2%） | 未部署，改动撤回 |
+
+### 硬件实测
+
+- CPU E5-2696 v3（18C36T，AVX2，无 SHA-NI、无 AVX-512）。
+- Digest：337 MB/s（1T）/2.86 GB/s（16T）/4.62 GB/s（32T）。
+- SHA-512 666 MB/s vs SHA-256 468 MB/s（1.42×，改身份长度与格式）。
+- SSD DAPUSTOR 2.9 GB/s（O_DIRECT）；恢复时设备吞吐 1.61 GB/s。
+
+### 下一步候选
+
+1. 读：有界 8+8 流水（总线程不变）或提高 I/O 深度；T0 先验证线程数不翻倍。
+2. 发布：按身份分片并行提交；离线探针 test/api/ssd_ledger_commit_t0.cpp。
+3. assemble：先加真实 memcpy 字节计数；12.8 GB（32768×409408）是推断，未证实。
+4. H2D 0.80 s 接近上限，不再压。
+
+### 复现
+
+    cd /mnt/nvme/LLM/0925/build/request-observability-20261016
+    cmake -DCMAKE_CUDA_ARCHITECTURES=75 /mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015
+    make -j36 fastllm_tools
+
+重建前必须把运行中的 tools/ftllm/libfastllm_tools.so cp 到 logs 目录保 inode，再 mv 走，不能就地覆盖。
+启动脚本：logs/user-deploy-monitor-20261017T2035Z/launch-20261017T2035Z.sh。
+监控：host-probes/user_deploy_monitor_20261017T102123.py --pid <pid> --run <dir> --duration 3600。
+
+### 纪律
+
+不自动启停/部署；任何 restart/deploy 需用户逐字指令；动作先写 logs/actions.jsonl；构建 -j36+SM75；没实测不报数字。
