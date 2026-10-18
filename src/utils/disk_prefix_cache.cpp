@@ -2563,15 +2563,34 @@ std::string V4ReadRange(const fs::path &path, uint64_t offset, size_t bytes) {
 }
 
 // Reads one record and returns its payload, verifying header and digest.
+// 读路径分段计数（2026-10-18，B21）：把 "pread 等待" 与 "记录/对象 SHA-256" 分开，
+// 用来回答 read_ms 里到底多少是盘、多少是哈希。只累加计时，不改变任何读写语义。
+struct V4ReadSplit {
+    std::atomic<uint64_t> diskNs{0}, digestNs{0}, extractNs{0};
+    std::atomic<uint64_t> records{0}, recordBytes{0}, extractCalls{0};
+    std::atomic<int> path{-1};
+};
+inline V4ReadSplit &V4Split() { static V4ReadSplit split; return split; }
+
 bool V4ReadRecord(const fs::path &path, uint64_t offset, prefix_v4::RecordHeader &header,
                   std::string &payload, std::string &error) {
+    const auto ioStart = std::chrono::steady_clock::now();
     const std::string head = V4ReadRange(path, offset, size_t(kRecordHeaderBytes));
     if (head.size() < kRecordHeaderBytes) { error = "v4_log_short_read"; return false; }
     if (!DecodeRecordHeader(head.data(), head.size(), header, error)) return false;
     const std::string physical = V4ReadRange(path, offset, size_t(header.physicalBytes));
     if (physical.size() < header.physicalBytes) { error = "v4_log_short_read"; return false; }
+    const auto ioEnd = std::chrono::steady_clock::now();
     payload.assign(physical.data() + kRecordHeaderBytes, size_t(header.payloadBytes));
-    if (RecordDigest(header.type, payload) != header.digest) {
+    const auto digestStart = std::chrono::steady_clock::now();
+    const bool digestOk = RecordDigest(header.type, payload) == header.digest;
+    const auto digestEnd = std::chrono::steady_clock::now();
+    auto &split = V4Split();
+    split.diskNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(ioEnd - ioStart).count());
+    split.digestNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(digestEnd - digestStart).count());
+    split.records += 1;
+    split.recordBytes += header.payloadBytes;
+    if (!digestOk) {
         error = "v4_control_record_digest";
         return false;
     }
@@ -4295,8 +4314,14 @@ struct DiskPrefixV4Store::Impl {
                 error = "v4_object_mismatch";
                 return false;
             }
+            const auto extractStart = std::chrono::steady_clock::now();
             std::string body(payload, size_t(regionStart + entry.offset), size_t(entry.bytes));
-            if (DiskPrefixCache::Digest(body) != hash) { error = "v4_object_checksum"; return false; }
+            const bool extractOk = DiskPrefixCache::Digest(body) == hash;
+            auto &split = V4Split();
+            split.extractNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - extractStart).count());
+            split.extractCalls += 1;
+            if (!extractOk) { error = "v4_object_checksum"; return false; }
             out = std::move(body);
             return true;
         }
@@ -5561,6 +5586,24 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                                          const DiskPrefixCache::ReadProgress &progress) {
     const bool profile = V4LoadProfileEnabled();
     gV4LoadProfile = V4LoadProfile();
+    {
+        auto &split = V4Split();
+        split.diskNs = 0; split.digestNs = 0; split.extractNs = 0;
+        split.records = 0; split.recordBytes = 0; split.extractCalls = 0;
+        split.path = -1;
+    }
+    auto emitReadSplit = [](int pathKind) {
+        auto &split = V4Split();
+        FastllmEvent("cache", 0, "cache_read_profile",
+                     "path=%s disk_ms=%.1f digest_ms=%.1f extract_ms=%.1f records=%llu "
+                     "record_mb=%.1f extract_calls=%llu",
+                     pathKind == 0 ? "flat" : "routeB",
+                     double(split.diskNs.load())/1e6, double(split.digestNs.load())/1e6,
+                     double(split.extractNs.load())/1e6,
+                     (unsigned long long)split.records.load(),
+                     double(split.recordBytes.load())/1048576.0,
+                     (unsigned long long)split.extractCalls.load());
+    };
     const auto loadWallStart = std::chrono::steady_clock::now();
     // Direct DiskPrefixV4Store::Load callers do not have a ReadSession object
     // carrying the lifecycle lease. Hold a shared lease for the entire read
@@ -5638,6 +5681,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                     double(p.chainNs)/1e6);
                 std::fflush(stderr);
             }
+            emitReadSplit(0);
             return true;
         }
         // Route B：root 是紧凑状态对象本身（JSON，含 chain_tip/block_count）。逐块走链取回
@@ -6218,6 +6262,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                 double(p.chainNs)/1e6);
             std::fflush(stderr);
         }
+        emitReadSplit(1);
         return true;
     } catch (const std::exception &exception) {
         error = exception.what();
