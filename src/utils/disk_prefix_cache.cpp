@@ -5975,7 +5975,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
         struct PrefetchedBlockPlan {
             bool ready = false;
             Refs refs;
-            Json object;
+            Json kv;
         };
         std::vector<PrefetchedBlockPlan> blockPlans(blocks.size());
         auto prefetchRecords = [&](size_t begin, size_t end,
@@ -6145,7 +6145,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                                 CollectRefs(blockObject["kv"], refs);
                                 blockPlans[index].refs = std::move(refs);
                                 if (assembledState != nullptr)
-                                    blockPlans[index].object = std::move(blockObject);
+                                    blockPlans[index].kv = blockObject["kv"];
                                 blockPlans[index].ready = true;
                             }
                         });
@@ -6229,16 +6229,17 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
             phasePushMs += phaseMs(phasePush0, phaseMark());
             if (blockText.empty()) continue;   // 已取回（同一对象被多处引用）
             Refs refs;
-            Json blockObject;
+            Json blockKv;
             if (blockIndex < blockPlans.size() && blockPlans[blockIndex].ready) {
                 // 预取线程已并行完成 Json::parse + ParseBlockRow + CollectRefs。
-                refs = blockPlans[blockIndex].refs;
+                refs = std::move(blockPlans[blockIndex].refs);
                 if (assembledState != nullptr) {
-                    blockObject = std::move(blockPlans[blockIndex].object);
+                    blockKv = std::move(blockPlans[blockIndex].kv);
                     ++reusedBlockJson;
                 }
             } else {
                 std::string blockError;
+                Json blockObject;
                 const auto phaseParse0 = phaseMark();
                 { V4Timer parseTimer(gV4LoadProfile.parseNs, profile);
                   gV4LoadProfile.parseCount++;
@@ -6250,21 +6251,18 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                     return false;
                 }
                 CollectRefs(blockObject["kv"], refs);
+                if (assembledState != nullptr) blockKv = blockObject["kv"];
                 ++parsedBlockJson;
             }
             if (assembledState != nullptr) {
-                // Preserve ReadSession's shape and row validation and block order.
-                if (!blockObject.is_object() || !blockObject["kv"].is_array()) {
+                // Both producers above already ran ParseBlockRow successfully.
+                // Json is immutable: keep its verified KV value, not a second
+                // serialization/hash or the consumed block/Refs wrappers.
+                if (!blockKv.is_array()) {
                     error = "v4_block_object";
                     return false;
                 }
-                BlockRow parsed;
-                std::string rowError;
-                if (!ParseBlockRow(blockObject,parsed,rowError)) {
-                    error = rowError.empty() ? "v4_block_object" : rowError;
-                    return false;
-                }
-                for (const auto &bundle : blockObject["kv"].array_items())
+                for (const auto &bundle : blockKv.array_items())
                     assembledKv.push_back(bundle);
             }
             // B1（2026-10-05，用户批准）：清单-only 模式**跳过载荷取回**。
