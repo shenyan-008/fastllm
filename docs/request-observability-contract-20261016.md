@@ -1361,3 +1361,18 @@ T0 结果（357.5 MB 隔离副本，只读）：读取 `load_ms` 基线 478.2 �
 经验：28块离线样本冷4.61%/热6.38%不能替代472块实际请求；此前代理5%筛选不应阻止用户指定实测，更不能取代用户20K目标。离线正确性/小样本性能/整机实测必须分开报告。原未过离线筛选数据保留，不改写；本次实际改善也不外推为全场景保证。
 
 原始证据logs/b21-json-trial-20261018T1425Z/user-request-1-result.json、user-request-1-events.jsonl、raw.log与2秒监控。服务348849/监控348852持续运行，未重新构建、启停或回退，未代发任何推理请求；已立即向用户报告速度与361.405ms差距。
+
+
+## 2026-10-18 23:10 +08 复用块验证、元数据存活与三版CPU证据
+
+已验证回退点926dac6a/tag checkpoint/b21-18871-before-audit-20261018T144931Z保持。阶段代码a4893674先消除同一immutable Json重复ParseBlockRow/内容摘要，消费后move掉预取Refs，只保留KV；最终代码a90ac85a进一步令manifest在store临时对象释放后才组装KV，复用同链已成功的验证结论；完整恢复仍复用预解析JSON。每个块仍在producer做链键/内容摘要校验，record与payload SHA256、H2D/同步/线程数/格式/发布事务不变。
+
+第一轮联合111进程证明CPU收益但旧约10MiB元数据内存增量未去掉，保留证据未部署。针对已测未解决的存活问题修改源码后，最终修订做一次完整联合111进程验证，未调参重复相同源码；包含20组会话控制（7root full/manifest、错误身份/key、取消、损坏和4线程/窗口12跨3窗口），7项块形状/链/内容摘要负控制，以及冷热各4组三版交错与两种metadata规模各4组三版交错。
+
+最终相对当前18.8K代码：cold399.408034→269.4265725ms，hot340.6151085→214.473321ms；manifest小256.9419675→197.6397225ms、大334.389252→251.627923ms。loadCPU分别2646.3705→2500.424、2857.7835→2726.252、271.6335→211.1665、353.4155→268.5955ms。full整体maxRSS720970→720842KiB、721068→720982KiB；manifest整体maxRSS59508→53510KiB、75794→65896KiB。所测time/CPU/peakRSS/residentRSS均未比用户留档18.8K版本更差。
+
+对更早preJSON e2c5329f不能称绝对零成本：大manifest整体maxRSS65318→65896KiB（+578KiB），after-loadRSS65938→66022KiB（+84KiB），原+10MiB量级已明显降低但残差保留；full load阶段peak较preJSON仍约+2MiB，而整体peak下降约6MiB。最终报告resource_cost_observed=true是对preJSON的严格差值，不等于比当前线上更差，不改写该事实，也不再以自设5%筛选阻止有证据的实测。全GPU/并发/写盘/输出正确性和20K仍需独立证据，不宣称全局无退化。
+
+测试计数证明正常28块由legacy/current各56次ParseBlockRow降为candidate28次（每块一次），同样缺字段/错误链/错误内容均fail closed；state指纹/顺序和每个载荷SHA逐项一致。输入测试/b21-metadata-validation-20261018-r1/manifest-with-pipeline.json；原始证据logs/b21-metadata-validation-20261018T1453Z/及manifest-lifetime/，最终JOINT-RESULT.json与CPU-DELIVERY.json。探针后台SM75/-j36，测试无GPU/模型请求、无线上cache操作。
+
+准备清单曾因多余括号SyntaxError在执行前失败，已报告，未开始测试或改现场；原始stdout/stderr保留。源码自审/三版CPU范围通过后按用户持续授权构建最新版本、部署一次并监控通知实测；不得因CPU比例直接报生产tokens/s。

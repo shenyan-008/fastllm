@@ -73,3 +73,6 @@
 
 
 22:21 +08：JSON复用实验冷-4.61%/热-6.38%，正确性19项通过、收益门槛未过；仅本地实验提交，未构建生产/部署/回退。详见局部优化文档末节和logs/b21-publish-hash-20261018T1402Z/EXPERIMENT-CLOSEOUT.json。
+
+
+最新CPU候选a90ac85a（含a4893674）：重复块验证和manifest存活已优化；三版联合111进程正确性通过，相对当前线上time/CPU/RSS所测均不更差，preJSON仍有约0.6MiB元数据peak残差。生产未构建/部署，下一步按持续授权构建部署监控；详见局部优化文档末节与logs/b21-metadata-validation-20261018T1453Z/manifest-lifetime/CPU-DELIVERY.json。
