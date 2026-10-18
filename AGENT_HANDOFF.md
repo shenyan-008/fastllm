@@ -1,9 +1,9 @@
 # 请求观测交接入口（2026-10-18）
 
-> 当前实测候选已部署：7d9ae33c/0e901bd8，服务348849、监控348852，22:31 ready/HTTP200，KV池818688；等待用户实际请求，20K待验。用户要求实测后再决定，不自动回退。证据logs/b21-json-trial-20261018T1425Z/ready-loaded-service.json。
+> 当前部署7d9ae33c/0e901bd8，服务348849、监控348852，KV池818688。22:34实际请求120832token：18871.140tokens/s、6403.005ms；20K还差361.405ms，未自动回退，等用户决定。证据logs/b21-json-trial-20261018T1425Z/user-request-1-result.json。
 > 上一版参考：a8e397b6/68557a2f，108544token为14878.902tokens/s、7295.162ms；已由本轮候选替换，不能当候选实测结果。
 
-> 当前接续以契约第31节和[局部优化阶段证据](docs/request-observability-local-opt-20261018.md)为准：代码a8e397b6已部署并实测14878.902tokens/s，20K未达成；下文旧现场仅作对应时点历史。
+> 当前以[局部优化阶段证据](docs/request-observability-local-opt-20261018.md)末节及本页顶部现场为准；下文旧现场仅作对应时点历史。
 
 唯一权威方案：[docs/request-observability-contract-20261016.md](docs/request-observability-contract-20261016.md)。**当前接续看 28 节（2026-10-18 回退与真实命中），未闭环计数看 25 节，历史批次看 26 节，10K 演进看 27.7。**
 

@@ -1346,3 +1346,18 @@ T0 结果（357.5 MB 隔离副本，只读）：读取 `load_ms` 基线 478.2 �
 服务348849、监控348852（每2秒，3600秒），8080已ready、/v1/models HTTP200、KV池818688；实际映射新inode、raw/server无ANSI，新增cache_read_json_profile/cache_read_session_profile格式已在新库确认。原配置argv逐项一致，原服务停止1次/新native启动1次，监督器无失败，未代发推理，未重跑离线测试，未回退或清理缓存。已通知用户现在可以实测。
 
 日志与完整命令logs/b21-json-trial-20261018T1425Z/；ready-loaded-service.json为就绪收据，PRODUCTION-BUILD-RESULT.json为构建收据，USER-AUTHORIZATION.json保留最新指令。离线cold4.61%/hot6.38%数据与未过代理5%筛选的事实保持，但不再阻止用户本轮实测。20K性能尚未证明，候选无已知实际请求结果；上一版14878.902tokens/s不移植给候选。实测不达标时先报告，由用户决定是否保留或回退，不自动启停。已验证回退标签checkpoint/b21-14k9-20261018T1402Z仍保留。
+
+
+## 2026-10-18 22:34 +08 JSON复用候选实际恢复18871.140tokens/s
+
+用户实际请求c873e2e73e5749958054ea0cdc6c2ac8，输入121265token，L3→L1有效复用120832token、miss433token，status=ok、输出409token。代码7d9ae33c/库0e901bd8。native restore_tokens_s=18871.140，总恢复6403.005ms，read2610.388、import3790.389ms。20K仍未达成：本规模需≤6041.600ms，还需减少361.405ms；不自动回退，实测结果交用户决定。
+
+472块JSON全部复用、parsed_blocks0。新native session计时store2607.664/build1.941/total2609.605ms，确认元数据交接实际生效。host至H2D1822.819ms，其中state134.310、ReadMany429.602、assemble187.136、H2D802.378ms；assemble_bytes3959422976B（每token32768B），compare_bytes0。publish1929.547ms，其中identities243.834、lease27.337、callback628.370、adopt568.859、commit341.213ms；publish包含在import中、commit包含在publish中，不重复加总。
+
+与上一版主参考108544token/14878.902tokens/s/7295.162ms相比，本次多恢复12288token（+11.32%），速度+26.8315%，总时间少892.157ms。read3952.559→2610.388（-1342.171ms），import3340.598→3790.389（+449.791ms）。checkpoint/token量/冷热不同，属于真实记录对照，不能宣称严格同输入A/B或全部收益均由一个改动造成。
+
+物理I/O宽包围UTC14:33:52.711152至14:34:01.431025：进程read_bytes394874880B，NVMe771240扇区=394874880B；rchar4690593381B、verified_payload4102453595B。是物理SSD与系统页缓存混合供数，载荷仍主要页缓存，不是全冷SSD验收。上一版物理读取216KiB，不偷换为相同冷热条件。后续a1568a298a534869b0d89e16cd80f147为L1命中，单独处理，不把其manifest后台读取算入本次SSD恢复。
+
+经验：28块离线样本冷4.61%/热6.38%不能替代472块实际请求；此前代理5%筛选不应阻止用户指定实测，更不能取代用户20K目标。离线正确性/小样本性能/整机实测必须分开报告。原未过离线筛选数据保留，不改写；本次实际改善也不外推为全场景保证。
+
+原始证据logs/b21-json-trial-20261018T1425Z/user-request-1-result.json、user-request-1-events.jsonl、raw.log与2秒监控。服务348849/监控348852持续运行，未重新构建、启停或回退，未代发任何推理请求；已立即向用户报告速度与361.405ms差距。
