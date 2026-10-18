@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/uio.h>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -2582,6 +2583,46 @@ std::string V4ReadRange(const fs::path &path, uint64_t offset, size_t bytes) {
     return out;
 }
 
+// Read the complete physical record directly into its final payload buffer.
+// Header and alignment bytes are still consumed, including short-tail checks.
+// The validated header bounds both ignored spans to fixed stack storage.
+bool V4ReadRecordPayloadRange(const fs::path &path, uint64_t offset,
+                             const prefix_v4::RecordHeader &header,
+                             std::string &payload, std::string &error) {
+    std::string fresh(size_t(header.payloadBytes), '\0');
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    Check(fd >= 0, "v4_log_open");
+    struct CloseFd { int fd; ~CloseFd() { close(fd); } } closeFd{fd};
+    char repeatedHeader[size_t(kRecordHeaderBytes)];
+    char alignmentTail[size_t(prefix_v4::kAlignment)];
+    iovec spans[3] = {
+        {repeatedHeader, size_t(kRecordHeaderBytes)},
+        {fresh.data(), fresh.size()},
+        {alignmentTail, size_t(header.physicalBytes - kRecordHeaderBytes - header.payloadBytes)}
+    };
+    size_t done = 0;
+    int first = 0;
+    while (done < header.physicalBytes) {
+        const ssize_t got = preadv(fd, spans + first, 3 - first, off_t(offset + done));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error("v4_log_read");
+        }
+        if (got == 0) { error = "v4_log_short_read"; return false; }
+        done += size_t(got);
+        size_t consumed = size_t(got);
+        while (consumed != 0) {
+            const size_t take = std::min(consumed, spans[first].iov_len);
+            spans[first].iov_base = static_cast<char *>(spans[first].iov_base) + take;
+            spans[first].iov_len -= take;
+            consumed -= take;
+            if (spans[first].iov_len == 0) ++first;
+        }
+    }
+    payload = std::move(fresh);
+    return true;
+}
+
 // Reads one record and returns its payload, verifying header and digest.
 // 读路径分段计数（2026-10-18，B21）：把 "pread 等待" 与 "记录/对象 SHA-256" 分开，
 // 用来回答 read_ms 里到底多少是盘、多少是哈希。只累加计时，不改变任何读写语义。
@@ -2598,10 +2639,8 @@ bool V4ReadRecord(const fs::path &path, uint64_t offset, prefix_v4::RecordHeader
     const std::string head = V4ReadRange(path, offset, size_t(kRecordHeaderBytes));
     if (head.size() < kRecordHeaderBytes) { error = "v4_log_short_read"; return false; }
     if (!DecodeRecordHeader(head.data(), head.size(), header, error)) return false;
-    const std::string physical = V4ReadRange(path, offset, size_t(header.physicalBytes));
-    if (physical.size() < header.physicalBytes) { error = "v4_log_short_read"; return false; }
+    if (!V4ReadRecordPayloadRange(path, offset, header, payload, error)) return false;
     const auto ioEnd = std::chrono::steady_clock::now();
-    payload.assign(physical.data() + kRecordHeaderBytes, size_t(header.payloadBytes));
     const auto digestStart = std::chrono::steady_clock::now();
     const bool digestOk = RecordDigest(header.type, payload) == header.digest;
     const auto digestEnd = std::chrono::steady_clock::now();
