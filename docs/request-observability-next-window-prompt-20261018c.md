@@ -25,7 +25,7 @@
 1. docs/request-observability-contract-20261016.md 的 29 节（当前事实）、28 节（上一窗口回退）、27.7（10K 达成）
 2. AGENT_HANDOFF.md 末尾 2026-10-18 18:15 一节
 3. TASK_STATUS.md
-4. /mnt/nvme/LLM/0925/EXPERIENCE.md 末尾 2026-10-18 的 8 条
+4. /mnt/nvme/LLM/0925/EXPERIENCE.md 末尾 2026-10-18 的全部条目（上午 8 条 + 傍晚 9 条：计时口径、计数器口径、线程翻倍、scratch 掉卡、硬件事实、commit 2.2%、零初始化、交接纪律、当前现场）
 5. docs/request-observability-next-window-prompt-20261018b.md（上一版提示词，仅历史参考）
 
 ## 三、目标
