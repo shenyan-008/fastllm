@@ -3775,6 +3775,21 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                     Check(sourceRangeHeads == entryHeads, "ssd_kv_range_heads");
                     const char *source = item.data.data()+entryOffset;
                     int sourceHeadBase = 0;
+                    // 同构快速路径（2026-10-18，B21）：当本段覆盖全部 head、源/目标 head
+                    // 布局一致（单 range 0..targetHeads）时，整块 tokens*heads*rowBytes 一次
+                    // memcpy 完成，替代逐 head/逐 token 的小拷贝。真实请求里 KV 组装
+                    // 2.58 s 只跑到约 1.25 GB/s，瓶颈就是这种小拷贝。非 identity 布局仍走
+                    // 原逐 head 路径（含 replicated head 的 memcmp 校验）。
+                    const bool identityLayout =
+                        entryHeads == targetHeads && sourceRanges.size() == 1 &&
+                        sourceRanges[0].first == 0 && sourceRanges[0].second == targetHeads &&
+                        lease.ranges.size() == 1 && lease.ranges[0].first == 0 &&
+                        lease.ranges[0].second == targetHeads;
+                    if (identityLayout) {
+                        memcpy(output.data(), source, (size_t)tokens * entryHeads * rowBytes);
+                        std::fill(filled.begin(), filled.end(), uint8_t(1));
+                        sourceHeadBase += targetHeads;
+                    } else
                     for (auto sourceRange : sourceRanges) {
                         Check(sourceRange.first >= 0 && sourceRange.second > sourceRange.first &&
                                   sourceRange.second <= model->num_key_value_heads,
@@ -3812,6 +3827,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                         }
                         sourceHeadBase += sourceRange.second-sourceRange.first;
                     }
+                    (void)sourceHeadBase;
                 }
                 Check(std::all_of(filled.begin(),filled.end(),[](uint8_t v){return v != 0;}),
                       "ssd_kv_missing_range");
