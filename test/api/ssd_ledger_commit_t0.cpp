@@ -17,6 +17,7 @@ static std::string Hex64(uint64_t a, uint64_t b) {
                   (unsigned long long)(b * 0xc2b2ae3d27d4eb4full));
     return std::string(buffer);
 }
+static size_t targetKeyChars=0;
 static PrefixCachePageIdentity MakeIdentity(int page, int manager) {
     PrefixCachePageIdentity id;
     id.model = "Qwen3.8-27B-FP8";
@@ -30,10 +31,19 @@ static PrefixCachePageIdentity MakeIdentity(int page, int manager) {
     id.side = ((manager / 4) % 2) ? "key" : "value";
     id.rank = manager % 4;
     id.pageOrdinal = page;
+    if(targetKeyChars) {
+        while(id.CanonicalKey().size()!=targetKeyChars) {
+            const size_t n=id.CanonicalKey().size();
+            if(n<targetKeyChars) id.media.append(targetKeyChars-n,'m');
+            else if(id.media.size()>=n-targetKeyChars) id.media.resize(id.media.size()-(n-targetKeyChars));
+            else std::abort();
+        }
+    }
     return id;
 }
 
 int main(int argc, char **argv) {
+    targetKeyChars=argc>5?size_t(std::atoi(argv[5])):0;
     const int pages = argc > 1 ? std::atoi(argv[1]) : 968;
     const int managers = argc > 2 ? std::atoi(argv[2]) : 128;
     const int prefill = argc > 3 ? std::atoi(argv[3]) : 0;
@@ -83,5 +93,28 @@ int main(int argc, char **argv) {
         std::chrono::steady_clock::now() - start).count();
     std::printf("identities=%zu ok=%d commit_ms=%.1f per_identity_us=%.2f\n",
                 identities.size(), ok ? 1 : 0, ms, ms * 1000.0 / identities.size());
+    uint64_t fingerprint=0;
+    if(ok) {
+        for(size_t i=0;i<adoptions.size();++i) {
+            PrefixCachePageSnapshot snapshot;
+            const auto &expected=adoptions[i];
+            if(!ledger.Snapshot(expected.identity,snapshot) || snapshot.identity!=expected.identity ||
+               snapshot.runtimeTier!=PrefixCacheRuntimeTier::L1 ||
+               snapshot.runtimeState!=PrefixCacheRuntimeState::RESIDENT ||
+               snapshot.l1Manager!=expected.manager || snapshot.l1Page!=expected.page ||
+               snapshot.l1Generation!=expected.generation || snapshot.activeLeaseSerial!=0) {
+                std::fprintf(stderr,"FAIL ledger output verification index=%zu\n",i);
+                return 3;
+            }
+            fingerprint^=std::hash<std::string>()(snapshot.identity.CanonicalKey())+
+                (uint64_t(snapshot.l1Page)*0x9e3779b97f4a7c15ull);
+        }
+    }
+    const auto timing=ledger.LastCommitTiming();
+    std::printf("verified=%zu fingerprint=%016llx prepare_ms=%.3f alloc_ms=%.3f "
+                "mutate_ms=%.3f trim_ms=%.3f key_avg_chars=%.1f\n",
+                ok?adoptions.size():0,(unsigned long long)fingerprint,timing.prepareMs,
+                timing.allocMs,timing.mutateMs,timing.trimMs,
+                timing.keyCount?double(timing.keyChars)/(2.0*timing.keyCount):0.0);
     return ok ? 0 : 1;
 }

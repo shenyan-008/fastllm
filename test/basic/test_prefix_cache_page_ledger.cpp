@@ -1,6 +1,7 @@
 #include "utils/prefix_cache_page_ledger.h"
 
 #include <cassert>
+#include <cstdio>
 #include <stdexcept>
 #include <memory>
 #include <thread>
@@ -199,6 +200,93 @@ void TestAtomicMultiPoolAdoption() {
         {second, {}, &managerA, 21, 3, {}, {}}};
     assert(!ledger.CommitL1Batch(duplicateOwner));
 }
+
+struct LargeBatch {
+    int manager = 0;
+    std::vector<PrefixCachePageIdentity> ids;
+    std::vector<PrefixCachePageLedger::L1Adoption> adoptions;
+    explicit LargeBatch(size_t n=8192) {
+        ids.reserve(n); adoptions.reserve(n);
+        for(size_t i=0;i<n;++i) {
+            const auto hash="large-"+std::to_string(i);
+            const auto parent=i?"large-"+std::to_string(i-1):"";
+            ids.push_back(Page("large-preparation",i,parent.c_str(),hash.c_str()));
+            adoptions.push_back({ids.back(),{},&manager,(int64_t)i,2,{},{}});
+        }
+    }
+};
+void TestLargeBatchInputValidation() {
+    for(int control=0;control<10;++control) {
+        PrefixCachePageLedger ledger;
+        LargeBatch batch;
+        auto expected=batch.ids;
+        if(control==0) std::reverse(expected.begin(),expected.end());
+        if(control==1) expected.back()=expected.front();
+        if(control==2 || control==9) batch.adoptions.back().identity=batch.ids.front();
+        if(control==3) batch.adoptions.back().page=0;
+        if(control==4) expected.back().pageHash="not-an-adoption";
+        if(control==5) batch.adoptions.back().identity.model.clear();
+        if(control==6) batch.adoptions.back().manager=nullptr;
+        if(control==7) batch.adoptions.back().page=-1;
+        const bool expectedSuccess=control==0 || control==8;
+        const bool ok=ledger.CommitL1Batch(batch.adoptions,control>=8?nullptr:&expected);
+        assert(ok==expectedSuccess);
+        for(size_t i=0;i<batch.ids.size();++i) {
+            PrefixCachePageSnapshot snap;
+            assert(ledger.Snapshot(batch.ids[i],snap)==expectedSuccess);
+            if(expectedSuccess) {
+                assert(snap.identity==batch.ids[i] && snap.l1Manager==&batch.manager);
+                assert(snap.runtimeTier==PrefixCacheRuntimeTier::L1 && snap.l1Page==(int64_t)i);
+            }
+        }
+    }
+}
+void TestLargeStaleLeaseIsAtomic() {
+    PrefixCachePageLedger ledger;
+    LargeBatch batch(4096);
+    for(size_t i=0;i<batch.ids.size();++i) {
+        assert(ledger.ObserveL1(batch.ids[i],&batch.manager,(int64_t)i,1));
+        const auto reclaim=ledger.BeginReclaim(batch.ids[i],i+1);
+        assert(reclaim.Valid() && ledger.CommitL2(reclaim,i+1));
+        batch.adoptions[i].lease=ledger.BeginPromotion(batch.ids[i]);
+        assert(batch.adoptions[i].lease.Valid());
+    }
+    auto invalid=batch.adoptions;
+    ++invalid.back().lease.serial;
+    assert(!ledger.CommitL1Batch(invalid,&batch.ids));
+    for(size_t i=0;i<batch.ids.size();++i) {
+        PrefixCachePageSnapshot snap;
+        assert(ledger.Snapshot(batch.ids[i],snap));
+        assert(snap.runtimeTier==PrefixCacheRuntimeTier::MIGRATING);
+        assert(snap.activeLeaseSerial==batch.adoptions[i].lease.serial);
+        assert(snap.l2HostAllocation==i+1);
+    }
+    assert(ledger.CommitL1Batch(batch.adoptions,&batch.ids));
+    for(size_t i=0;i<batch.ids.size();++i) {
+        PrefixCachePageSnapshot snap;
+        assert(ledger.Snapshot(batch.ids[i],snap));
+        assert(snap.runtimeTier==PrefixCacheRuntimeTier::L1 && snap.activeLeaseSerial==0);
+    }
+}
+void TestLargePublicationConcurrentQuery() {
+    PrefixCachePageLedger ledger;
+    LargeBatch batch;
+    std::atomic<bool> ready{false},done{false},partial{false};
+    std::thread reader([&] {
+        ready.store(true);
+        do {
+            auto view=ledger.Query(batch.ids.front(),2);
+            if(!view.empty() && view.size()!=2) partial.store(true);
+        } while(!done.load());
+    });
+    while(!ready.load()) std::this_thread::yield();
+    const bool ok=ledger.CommitL1Batch(batch.adoptions,&batch.ids);
+    done.store(true);
+    reader.join();
+    assert(ok && !partial.load());
+    assert(ledger.Query(batch.ids.front(),2).size()==2);
+}
+
 } // namespace
 
 int main() {
@@ -208,5 +296,9 @@ int main() {
     TestLongestCandidateDirectRestore();
     TestConcurrentReadLease();
     TestAtomicMultiPoolAdoption();
+    TestLargeBatchInputValidation();
+    TestLargeStaleLeaseIsAtomic();
+    TestLargePublicationConcurrentQuery();
+    std::printf("PASS ledger semantics: original controls and large-batch validation, atomic stale lease, concurrent query\n");
     return 0;
 }
