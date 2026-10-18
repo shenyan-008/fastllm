@@ -4313,6 +4313,39 @@ struct DiskPrefixV4Store::Impl {
         *offset = query.Number(0);   // 本查询只有 offset 一列
         return true;
     }
+    // 批量点查对象记录偏移（2026-10-18，B21）：逐对象构造 Statement 会把 SQL 解析/准备
+    // 摊到每个 hash 上（预取 216 个对象时占掉明显墙钟）。这里按 400 个一批用一条
+    // IN 查询，语义与逐条 SELECT offset 完全一致；查不到的项保持 found=0，交给既有路径报错。
+    size_t ObjectOffsets(const std::vector<std::string> &hashes,
+                         std::vector<uint64_t> *offsets,
+                         std::vector<uint8_t> *found,
+                         sqlite3 *catalog = nullptr) {
+        offsets->assign(hashes.size(), 0);
+        found->assign(hashes.size(), 0);
+        if (hashes.empty()) return 0;
+        std::unordered_map<std::string, size_t> indexOf;
+        indexOf.reserve(hashes.size() * 2 + 1);
+        for (size_t index = 0; index < hashes.size(); ++index) indexOf.emplace(hashes[index], index);
+        sqlite3 *db = catalog != nullptr ? catalog : database->value;
+        size_t resolved = 0;
+        constexpr size_t kChunk = 400;
+        for (size_t begin = 0; begin < hashes.size(); begin += kChunk) {
+            const size_t count = std::min(kChunk, hashes.size() - begin);
+            std::string sql = "SELECT hash,offset FROM objects WHERE hash IN (";
+            for (size_t index = 0; index < count; ++index) sql += (index == 0 ? "?" : ",?");
+            sql += ")";
+            Statement query(db, sql.c_str());
+            for (size_t index = 0; index < count; ++index) query.Text(int(index + 1), hashes[begin + index]);
+            while (query.Row()) {
+                auto it = indexOf.find(query.Text(0));
+                if (it == indexOf.end()) continue;
+                (*offsets)[it->second] = query.Number(1);
+                (*found)[it->second] = 1;
+                ++resolved;
+            }
+        }
+        return resolved;
+    }
     // 读一条记录并校验记录摘要；不经过 thread_local 16 槽缓存，避免每个 worker 常驻多份记录。
     bool ReadRecordForLoad(uint64_t offset, std::string &payload, std::string &error) const {
         prefix_v4::RecordHeader header;
@@ -5528,6 +5561,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                                          const DiskPrefixCache::ReadProgress &progress) {
     const bool profile = V4LoadProfileEnabled();
     gV4LoadProfile = V4LoadProfile();
+    const auto loadWallStart = std::chrono::steady_clock::now();
     // Direct DiskPrefixV4Store::Load callers do not have a ReadSession object
     // carrying the lifecycle lease. Hold a shared lease for the entire read
     // so Compact cannot rename/rewrite the log while an object is in flight.
@@ -5535,6 +5569,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
     if (std::this_thread::get_id() != impl->actorId)
         directReadLease.reset(new Lease(impl->root / ".lifecycle", LOCK_SH));
     if (!publishedOnly) impl->DrainForRead();   // §④ 读侧收尾：必须看到已受理的提交
+    const auto loadWallDrained = std::chrono::steady_clock::now();
     error.clear();
     try {
         std::unique_ptr<Database> published;
@@ -5848,10 +5883,10 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
         // ①状态对象自己的分片（linear/spec 的 chunks）：adopt 只读 parent["kv"]，不需要它们；
         //   Import 需要 ⇒ Import 走 Load（manifestOnly=false）。
         // 两步都只做存在性校验（不读字节），失败即 fail-closed。
-        {
-            Refs refs; CollectRefs(state, refs);
-            if (!dispatchObjectReads(refs, "v4_block_chunk_missing")) return false;
-        }
+        Refs stateRefs;
+        CollectRefs(state, stateRefs);
+        const auto setupState0 = std::chrono::steady_clock::now();
+        const auto setupState1 = std::chrono::steady_clock::now();
         std::vector<BlockRow> blocks;
         std::string chainError;
         bool chainOk = false;
@@ -5862,6 +5897,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
             error = chainError.empty() ? "v4_block_missing" : chainError;
             return false;
         }
+        const auto setupChain1 = std::chrono::steady_clock::now();
         // 记录级预取（2026-10-17，B21 读取放大修复）。
         // 事实（T0，8 worker，357 MB 检查点）：dispatchObjectReads 按块调用，每次只有 8 个
         // 分片对象且都落在同一条记录里；8 个 worker 各自把这条 7.5 MB 记录读一遍、算一遍
@@ -5871,64 +5907,146 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
         // 全部保持原样，只是消费预取结果。预取失败不改变语义：对象不进入 prefetchedBytes，
         // 仍由既有路径按原样重试并报原始错误。
         const size_t prefetchWindowBlocks = std::max<size_t>(V4LoadThreads() * 3, 8);
-        auto prefetchRecords = [&](size_t begin, size_t end) {
+        // 块对象解析结果（2026-10-18，B21）：Json::parse + ParseBlockRow + CollectRefs
+        // 原本全在主线程块循环里，T0 实测 28 块占 ~138 ms；370 块的真实请求会线性放大。
+        // 改为在预取线程内按块并行完成，主循环只消费 refs；解析/校验失败不写 ready，
+        // 主线程回退到原解析路径并按原错误串 fail-closed。
+        struct PrefetchedBlockPlan {
+            bool ready = false;
+            Refs refs;
+        };
+        std::vector<PrefetchedBlockPlan> blockPlans(blocks.size());
+        auto prefetchRecords = [&](size_t begin, size_t end,
+                                   const std::vector<std::string> *extraHashes = nullptr) {
             if (manifestOnly) return;
+            const auto prefetchWallStart = std::chrono::steady_clock::now();
+            struct PrefetchWallPrint {
+                std::chrono::steady_clock::time_point start;
+                size_t begin, end;
+                bool on;
+                ~PrefetchWallPrint() {
+                    if (!on) return;
+                    std::fprintf(stderr, "[Prefix SSD][prefetch-wall] window=[%zu,%zu) wall_ms=%.1f\n",
+                                 begin, end,
+                                 std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now() - start).count());
+                    std::fflush(stderr);
+                }
+            } prefetchWallPrint{prefetchWallStart, begin, end,
+                                std::getenv("FASTLLM_LOAD_PHASE") != nullptr};
             try {
 
                 struct Want { std::string hash; uint64_t offset = 0; };
+                double phaseAMs = 0, phaseBMs = 0;
+                const bool phaseOn = std::getenv("FASTLLM_LOAD_PHASE") != nullptr;
                 auto fetchGrouped = [&](const std::vector<std::string> &hashes,
                                         std::map<std::string, std::string> &out) {
                     std::vector<Want> wants;
                     wants.reserve(hashes.size());
-                    for (const std::string &hash : hashes) {
+                    std::vector<size_t> candidates;
+                    candidates.reserve(hashes.size());
+                    {
                         // 预取运行在独立线程：不能读主线程的 fetched/progress（有竞争）。
                         // 只跳过已经预取过的对象；重复预取最多浪费一次读，语义不受影响。
-                        {
-                            std::lock_guard<std::mutex> lock(prefetchedMutex);
-                            if (prefetchedBytes.count(hash) != 0) continue;
-                        }
-                        uint64_t offset = 0;
-                        std::string locateError;
-                        if (!impl->ObjectOffset(hash, &offset, locateError, catalog)) continue;  // 交给既有路径报错
+                        std::lock_guard<std::mutex> lock(prefetchedMutex);
+                        for (size_t index = 0; index < hashes.size(); ++index)
+                            if (prefetchedBytes.find(hashes[index]) == prefetchedBytes.end())
+                                candidates.push_back(index);
+                    }
+                    std::vector<std::string> lookupHashes;
+                    lookupHashes.reserve(candidates.size());
+                    for (size_t index : candidates) lookupHashes.push_back(hashes[index]);
+                    std::vector<uint64_t> offsets;
+                    std::vector<uint8_t> found;
+                    impl->ObjectOffsets(lookupHashes, &offsets, &found, catalog);
+                    for (size_t slot = 0; slot < candidates.size(); ++slot) {
+                        if (!found[slot]) continue;   // 交给既有路径按原样报错
                         Want want;
-                        want.hash = hash;
-                        want.offset = offset;
+                        want.hash = hashes[candidates[slot]];
+                        want.offset = offsets[slot];
                         wants.push_back(std::move(want));
                     }
                     if (wants.empty()) return;
                     std::map<uint64_t, std::vector<size_t>> byOffset;
                     for (size_t index = 0; index < wants.size(); ++index) byOffset[wants[index].offset].push_back(index);
                     std::vector<std::pair<uint64_t, std::vector<size_t>>> units(byOffset.begin(), byOffset.end());
-                    const size_t workers = std::min(V4LoadThreads(), units.size());
-                    std::vector<std::map<std::string, std::string>> local(workers);
-                    std::atomic<size_t> cursor{0};
-                    std::vector<std::thread> threads;
-                    threads.reserve(workers);
-                    for (size_t worker = 0; worker < workers; ++worker) {
-                        threads.emplace_back([&, worker]() {
-                            for (;;) {
-                                const size_t unitIndex = cursor.fetch_add(1, std::memory_order_relaxed);
-                                if (unitIndex >= units.size()) break;
-                                std::string payload, attemptError;
-                                if (!impl->ReadRecordForLoad(units[unitIndex].first, payload, attemptError)) continue;
-                                std::vector<ObjectEntry> entries;
-                                uint64_t regionStart = 0, regionBytes = 0;
-                                if (!DecodeObjectBatchPayloadView(payload.data(), payload.size(), entries,
-                                                                  regionStart, regionBytes, attemptError)) {
-                                    continue;
-                                }
-                                for (size_t index : units[unitIndex].second) {
-                                    std::string body;
-                                    if (!impl->ExtractObjectFromView(payload, entries, regionStart, regionBytes,
-                                                                     wants[index].hash, body, attemptError)) {
+                    // 两阶段（2026-10-18，B21）：A 并行读记录并校验记录摘要/解析对象表；
+                    // B 对象级并行取字节+逐对象摘要。原实现把一个记录里的 8 个对象串在
+                    // 同一个 worker 上，长记录时对象摘要无法并行，读取只跑出约 1.4 GB/s，
+                    // 而聚合 SHA-256 实测可达 3.3 GB/s。记录字节只保留一份，输出语义不变。
+                    const size_t workers = std::min(V4LoadThreads(), std::max<size_t>(units.size(), 1));
+                    struct UnitState {
+                        bool ok = false;
+                        std::string payload;
+                        std::vector<ObjectEntry> entries;
+                        uint64_t regionStart = 0;
+                        uint64_t regionBytes = 0;
+                    };
+                    std::vector<UnitState> unitsState(units.size());
+                    const auto phaseA0 = std::chrono::steady_clock::now();
+                    {
+                        std::atomic<size_t> readCursor{0};
+                        std::vector<std::thread> readers;
+                        readers.reserve(workers);
+                        for (size_t worker = 0; worker < workers; ++worker) {
+                            readers.emplace_back([&]() {
+                                for (;;) {
+                                    const size_t unitIndex = readCursor.fetch_add(1, std::memory_order_relaxed);
+                                    if (unitIndex >= units.size()) break;
+                                    UnitState &slot = unitsState[unitIndex];
+                                    std::string attemptError;
+                                    if (!impl->ReadRecordForLoad(units[unitIndex].first, slot.payload, attemptError)) continue;
+                                    if (!DecodeObjectBatchPayloadView(slot.payload.data(), slot.payload.size(),
+                                                                      slot.entries, slot.regionStart,
+                                                                      slot.regionBytes, attemptError)) {
+                                        slot.payload.clear();
+                                        slot.entries.clear();
                                         continue;
                                     }
-                                    local[worker].emplace(wants[index].hash, std::move(body));
+                                    slot.ok = true;
                                 }
-                            }
-                        });
+                            });
+                        }
+                        for (std::thread &thread : readers) if (thread.joinable()) thread.join();
                     }
-                    for (std::thread &thread : threads) if (thread.joinable()) thread.join();
+                    const auto phaseA1 = std::chrono::steady_clock::now();
+                    std::vector<std::map<std::string, std::string>> local(workers);
+                    {
+                        struct Task { size_t unit; size_t index; };
+                        std::vector<Task> tasks;
+                        tasks.reserve(wants.size());
+                        for (size_t unitIndex = 0; unitIndex < units.size(); ++unitIndex) {
+                            if (!unitsState[unitIndex].ok) continue;
+                            for (size_t index : units[unitIndex].second) tasks.push_back({unitIndex, index});
+                        }
+                        std::atomic<size_t> objectCursor{0};
+                        std::vector<std::thread> extractors;
+                        extractors.reserve(workers);
+                        for (size_t worker = 0; worker < workers; ++worker) {
+                            extractors.emplace_back([&, worker]() {
+                                for (;;) {
+                                    const size_t taskIndex = objectCursor.fetch_add(1, std::memory_order_relaxed);
+                                    if (taskIndex >= tasks.size()) break;
+                                    const Task &task = tasks[taskIndex];
+                                    const UnitState &slot = unitsState[task.unit];
+                                    std::string body, attemptError;
+                                    if (!impl->ExtractObjectFromView(slot.payload, slot.entries, slot.regionStart,
+                                                                     slot.regionBytes, wants[task.index].hash, body,
+                                                                     attemptError)) {
+                                        continue;
+                                    }
+                                    local[worker].emplace(wants[task.index].hash, std::move(body));
+                                }
+                            });
+                        }
+                        for (std::thread &thread : extractors) if (thread.joinable()) thread.join();
+                    }
+                    if (phaseOn) {
+                        phaseAMs += std::chrono::duration<double, std::milli>(
+                            phaseA1 - phaseA0).count();
+                        phaseBMs += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - phaseA1).count();
+                    }
                     for (auto &map : local) {
                         for (auto &entry : map) out.emplace(entry.first, std::move(entry.second));
                     }
@@ -5939,15 +6057,40 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                 std::map<std::string, std::string> wave;
                 fetchGrouped(blockHashes, wave);
                 std::vector<std::string> chunkHashes;
+                if (extraHashes != nullptr) chunkHashes.insert(chunkHashes.end(),
+                                                               extraHashes->begin(), extraHashes->end());
+                const size_t parseCount = end - begin;
+                if (parseCount > 0 && !wave.empty()) {
+                    const size_t parsers = std::min<size_t>(V4LoadThreads(), parseCount);
+                    std::atomic<size_t> parseCursor{0};
+                    std::vector<std::thread> parseThreads;
+                    parseThreads.reserve(parsers);
+                    for (size_t worker = 0; worker < parsers; ++worker) {
+                        parseThreads.emplace_back([&]() {
+                            for (;;) {
+                                const size_t offset = parseCursor.fetch_add(1, std::memory_order_relaxed);
+                                if (offset >= parseCount) break;
+                                const size_t index = begin + offset;
+                                auto blockBytes = wave.find(blocks[index].objectHash);
+                                if (blockBytes == wave.end()) continue;
+                                std::string parseError;
+                                Json blockObject = Json::parse(blockBytes->second, parseError);
+                                if (!parseError.empty()) continue;
+                                BlockRow parsed;
+                                std::string blockError;
+                                if (!ParseBlockRow(blockObject, parsed, blockError)) continue;
+                                Refs refs;
+                                CollectRefs(blockObject["kv"], refs);
+                                blockPlans[index].refs = std::move(refs);
+                                blockPlans[index].ready = true;
+                            }
+                        });
+                    }
+                    for (std::thread &thread : parseThreads) if (thread.joinable()) thread.join();
+                }
                 for (size_t index = begin; index < end; ++index) {
-                    auto blockBytes = wave.find(blocks[index].objectHash);
-                    if (blockBytes == wave.end()) continue;
-                    std::string parseError;
-                    Json blockObject = Json::parse(blockBytes->second, parseError);
-                    if (!parseError.empty()) continue;
-                    Refs refs;
-                    CollectRefs(blockObject["kv"], refs);
-                    for (const auto &ref : refs) chunkHashes.push_back(ref.first);
+                    if (!blockPlans[index].ready) continue;
+                    for (const auto &ref : blockPlans[index].refs) chunkHashes.push_back(ref.first);
                 }
                 {
                     std::lock_guard<std::mutex> lock(prefetchedMutex);
@@ -5957,15 +6100,33 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                 fetchGrouped(chunkHashes, wave);
                 std::lock_guard<std::mutex> lock(prefetchedMutex);
                 for (auto &entry : wave) prefetchedBytes.emplace(entry.first, std::move(entry.second));
+                if (phaseOn) {
+                    std::fprintf(stderr,
+                                 "[Prefix SSD][prefetch-phase] blocks=%zu A_ms=%.1f B_ms=%.1f\n",
+                                 end - begin, phaseAMs, phaseBMs);
+                    std::fflush(stderr);
+                }
             } catch (...) {
                 // 预取只是加速：任何异常都不改变 Load 的语义与错误码。
             }
         };
+        // 首窗与 state refs 合并预取（2026-10-18，B21）：state refs 原先在主线程单独
+        // 派发，T0 实测 setup 112 ms；现在把它们并入首窗的记录分组预取，一次并行读完。
+        // 追加顺序不变：state refs 仍先于块对象进入 objectBytes。
+        {
+            std::vector<std::string> stateHashes;
+            stateHashes.reserve(stateRefs.size());
+            for (const auto &ref : stateRefs) stateHashes.push_back(ref.first);
+            const size_t firstEnd = std::min(blocks.size(), prefetchWindowBlocks);
+            prefetchRecords(0, firstEnd, stateHashes.empty() ? nullptr : &stateHashes);
+            if (!stateRefs.empty() &&
+                !dispatchObjectReads(stateRefs, "v4_block_chunk_missing")) return false;
+        }
         // 预取流水线（2026-10-17，B21）：消费窗口 N 的同时预取窗口 N+1。
         // 原来"预取整窗 -> 消费整窗"串行，读取 6.69 s 里约一半是预取空等。
         // 预取线程只写 prefetchedBytes（互斥保护），不读 fetched/progress。
         std::thread prefetchThread;
-        size_t windowStart = 0;
+        size_t windowStart = std::min(blocks.size(), prefetchWindowBlocks);
         auto schedulePrefetch = [&](size_t begin) {
             if (begin >= blocks.size()) return;
             const size_t end = std::min(blocks.size(), begin + prefetchWindowBlocks);
@@ -5975,26 +6136,50 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
             std::thread &thread;
             ~PrefetchJoinGuard() { if (thread.joinable()) thread.join(); }
         } prefetchJoin{prefetchThread};
-        schedulePrefetch(0);
+        const auto loadWallBeforeLoop = std::chrono::steady_clock::now();
+        schedulePrefetch(windowStart);
+        const bool loadPhaseTiming = std::getenv("FASTLLM_LOAD_PHASE") != nullptr;
+        double phasePushMs = 0, phaseParseMs = 0, phaseDispatchMs = 0, joinWaitMs = 0;
+        auto phaseMark = [] { return std::chrono::steady_clock::now(); };
+        auto phaseMs = [](std::chrono::steady_clock::time_point from,
+                          std::chrono::steady_clock::time_point to) {
+            return std::chrono::duration<double, std::milli>(to - from).count();
+        };
         for (size_t blockIndex = 0; blockIndex < blocks.size(); ++blockIndex) {
             if (blockIndex == windowStart) {
-                if (prefetchThread.joinable()) prefetchThread.join();   // 本窗数据就绪
+                if (prefetchThread.joinable()) {
+                    const auto join0 = std::chrono::steady_clock::now();
+                    prefetchThread.join();   // 本窗数据就绪
+                    if (loadPhaseTiming) joinWaitMs += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - join0).count();
+                }
                 schedulePrefetch(blockIndex + prefetchWindowBlocks);    // 与消费重叠
                 windowStart = blockIndex + prefetchWindowBlocks;
             }
             const auto &block = blocks[blockIndex];
             std::string blockText;
+            const auto phasePush0 = phaseMark();
             if (!pushObject(block.objectHash, blockText, "v4_block_missing")) return false;
+            if (loadPhaseTiming) phasePushMs += phaseMs(phasePush0, phaseMark());
             if (blockText.empty()) continue;   // 已取回（同一对象被多处引用）
-            std::string blockError;
-            Json blockObject;
-            { V4Timer parseTimer(gV4LoadProfile.parseNs, profile);
-              gV4LoadProfile.parseCount++;
-              blockObject = Json::parse(blockText, blockError); }
-            BlockRow parsed;
-            if (!blockError.empty() || !ParseBlockRow(blockObject, parsed, blockError)) {
-                error = blockError.empty() ? "v4_block_object" : blockError;
-                return false;
+            Refs refs;
+            if (blockIndex < blockPlans.size() && blockPlans[blockIndex].ready) {
+                // 预取线程已并行完成 Json::parse + ParseBlockRow + CollectRefs。
+                refs = blockPlans[blockIndex].refs;
+            } else {
+                std::string blockError;
+                Json blockObject;
+                const auto phaseParse0 = phaseMark();
+                { V4Timer parseTimer(gV4LoadProfile.parseNs, profile);
+                  gV4LoadProfile.parseCount++;
+                  blockObject = Json::parse(blockText, blockError); }
+                if (loadPhaseTiming) phaseParseMs += phaseMs(phaseParse0, phaseMark());
+                BlockRow parsed;
+                if (!blockError.empty() || !ParseBlockRow(blockObject, parsed, blockError)) {
+                    error = blockError.empty() ? "v4_block_object" : blockError;
+                    return false;
+                }
+                CollectRefs(blockObject["kv"], refs);
             }
             // B1（2026-10-05，用户批准）：清单-only 模式**跳过载荷取回**。
             // ②块对象里 kv 数组引用的 KV 分片：这才是 566.2 MiB 的大头（463/520 个对象）。
@@ -6002,9 +6187,27 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
             //   adopt 只用元数据。清单-only 下只做**存在性**校验，保持"父分片可读"的
             //   fail-closed 证明发生在 adopt 这一步（不推迟到提交）。
             {
-                Refs refs; CollectRefs(blockObject["kv"], refs);
-                if (!dispatchObjectReads(refs, "v4_block_chunk_missing")) return false;
+                const auto phaseDispatch0 = phaseMark();
+                const bool dispatched = dispatchObjectReads(refs, "v4_block_chunk_missing");
+                if (loadPhaseTiming) phaseDispatchMs += phaseMs(phaseDispatch0, phaseMark());
+                if (!dispatched) return false;
             }
+        }
+        if (loadPhaseTiming) {
+            std::fprintf(stderr, "[Prefix SSD][load-phase] blocks=%zu push_ms=%.1f parse_ms=%.1f dispatch_ms=%.1f\n",
+                         blocks.size(), phasePushMs, phaseParseMs, phaseDispatchMs);
+            const auto loadWallEnd = std::chrono::steady_clock::now();
+            std::fprintf(stderr,
+                         "[Prefix SSD][load-wall] drain_ms=%.1f setup_ms=%.1f root_ms=%.1f state_ms=%.1f chain_ms=%.1f join_wait_ms=%.1f loop_ms=%.1f total_ms=%.1f\n",
+                         std::chrono::duration<double, std::milli>(loadWallDrained - loadWallStart).count(),
+                         std::chrono::duration<double, std::milli>(loadWallBeforeLoop - loadWallDrained).count(),
+                         std::chrono::duration<double, std::milli>(setupState0 - loadWallDrained).count(),
+                         std::chrono::duration<double, std::milli>(setupState1 - setupState0).count(),
+                         std::chrono::duration<double, std::milli>(setupChain1 - setupState1).count(),
+                         joinWaitMs,
+                         std::chrono::duration<double, std::milli>(loadWallEnd - loadWallBeforeLoop).count(),
+                         std::chrono::duration<double, std::milli>(loadWallEnd - loadWallStart).count());
+            std::fflush(stderr);
         }
         if (profile) {
             const V4LoadProfile &p = gV4LoadProfile;
