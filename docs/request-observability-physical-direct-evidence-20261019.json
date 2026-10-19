@@ -1147,10 +1147,21 @@
     "bundle_path": "/mnt/nvme/LLM/0925/fastllm-b21-adoption-view-20261019/docs/request-observability-user-deploy-direct-20261019.json",
     "latest_build_dir": "/mnt/nvme/LLM/0925/build/request-observability-adoption-view-20261019",
     "library_sha256": "85b6b417788eab85c62f84cc1fbd54834a3fdac74ad36e92d27792e614dc61b1",
-    "entrypoint_sha256": "8112dbcbd1a5c63b2cadb8a8487c0b601497b3f980ad19c5b4f58cebd42da45d",
-    "bundle_sha256": "f8a8e03b6e26b930e5cf78eb4518919cb00772fdb132756d36824b278d81567c",
+    "entrypoint_sha256": "eb4be1254c8e4bf0ba730bdd504532177b9cb3a7e9cf906cbf35ef84308a522e",
+    "bundle_sha256": "ea26321d384c1768dd74cfb18146a862bbec6b1778ced97386c0796b9916df1d",
     "entrypoint_executed_by_assistant": false,
-    "preexisting_service_handling": "Refuse occupied 8080; user handles own existing service; no automatic stop"
+    "preexisting_service_handling": "Refuse occupied 8080; user handles own existing service; no automatic stop",
+    "default_io_mode": "buffered",
+    "default_flag": "FASTLLM_PREFIX_CACHE_DIRECT_IO=0",
+    "explicit_direct_test_option": "--direct-io",
+    "direct_test_command": [
+      "/home/sy/miniconda3/envs/fastllm5/bin/python",
+      "-B",
+      "/mnt/nvme/LLM/0925/fastllm-b21-adoption-view-20261019/docs/request-observability-user-deploy-direct-20261019.py",
+      "--direct-io"
+    ],
+    "current_entrypoint_verification": "/mnt/nvme/LLM/0925/logs/b21-direct-mode-boundary-20261019T094359273045/DEFAULT-MODE-VERIFICATION.json",
+    "current_entrypoint_executed_by_assistant": false
   },
   "self_reference_policy": "This manifest does not hash itself or its future Git commit; Git blob/commit retain final exact contents. Mutable original log paths refer to frozen byte-prefix snapshots, not a claim their live current hashes remain unchanged.",
   "planned_local_checkpoints": {
@@ -1170,5 +1181,14 @@
     "global_nonregression_proven": false,
     "physical_20k_passed": false,
     "scope": "Read-only and document verification only; no new model/performance tests"
+  },
+  "default_mode_policy": {
+    "source_unset": "buffered",
+    "source_zero": "buffered",
+    "source_exact_one": "direct",
+    "ordinary_entrypoint": "explicit0 even with inherited1",
+    "development_direct_test": "explicit --direct-io",
+    "verification": "Pure selector and syntax only; no new model/performance test, library change or service action",
+    "evidence_path": "/mnt/nvme/LLM/0925/logs/b21-direct-mode-boundary-20261019T094359273045/DEFAULT-MODE-VERIFICATION.json"
   }
 }

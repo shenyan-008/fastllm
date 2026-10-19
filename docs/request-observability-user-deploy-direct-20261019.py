@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Human-invoked single deployment of the frozen latest O_DIRECT build.
+"""Human-invoked latest build deployment; page cache is allowed by default.
+Pass --direct-io only for an explicitly requested physical SSD development test.
 No inference/test request, existing-process stop, retry, rollback or cache purge.
 """
 from pathlib import Path
-import datetime, hashlib, json, os, subprocess, sys, time
+import argparse, datetime, hashlib, json, os, subprocess, sys, time
 BUNDLE = Path(__file__).with_suffix('.json')
 PACKAGE = json.loads(BUNDLE.read_text())
 ROOT = Path(PACKAGE['project_root'])
@@ -42,7 +43,29 @@ def digest(path):
         for b in iter(lambda:f.read(1048576), b''): h.update(b)
     return h.hexdigest()
 
+def select_io_mode(package, direct_io=False):
+    # Never infer test mode from an inherited environment or a missing flag.
+    selected=json.loads(json.dumps(package))
+    flag='1' if direct_io else '0'
+    selected['deployment_config']['environment_assignments']['FASTLLM_PREFIX_CACHE_DIRECT_IO']=flag
+    selected['deployment_config']['io_mode']='direct' if direct_io else 'buffered'
+    old=selected['files']['launch.sh']
+    prefix='FASTLLM_PREFIX_CACHE_DIRECT_IO='
+    lines=old.splitlines(keepends=True)
+    matches=[i for i,line in enumerate(lines) if line.startswith(prefix)]
+    if len(matches)!=1: raise RuntimeError('Exactly one explicit read-mode assignment is required')
+    lines[matches[0]]=prefix+flag+' '+chr(92)+'\n'
+    selected['files']['launch.sh']=''.join(lines)
+    selected['file_sha256_template']['launch.sh']=hashlib.sha256(selected['files']['launch.sh'].encode()).hexdigest()
+    return selected
+
 def main():
+    global PACKAGE, RUN
+    parser=argparse.ArgumentParser(description='Deploy latest build with system page cache by default; no inference requests')
+    parser.add_argument('--direct-io',action='store_true',help='Explicit development test: bypass Linux page cache with O_DIRECT')
+    args=parser.parse_args()
+    PACKAGE=select_io_mode(PACKAGE,args.direct_io)
+    RUN=ROOT/'logs'/('b21-user-'+('direct-' if args.direct_io else 'cached-')+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ'))
     audit('human_latest_direct_deploy_preflight', command_argv=[sys.executable,'-B',str(Path(__file__).resolve())], library_path=str(LIB))
     if 'LISTEN' in command('human_check_port', ['ss','-ltnp','sport = :8080']).stdout:
         raise RuntimeError('Port 8080 is occupied. No existing process was stopped. Stop your existing service first.')
@@ -106,7 +129,7 @@ def main():
     while time.monotonic()-started<900:
         if (RUN/'ready-loaded-service.json').exists():
             audit('human_deployment_ready','after',exit_code=0,server_pid=server,monitor_pid=monitor.pid,receipt=str(RUN/'ready-loaded-service.json'),actual_inference_requests_sent_by_entrypoint=0)
-            print('READY: O_DIRECT enabled, latest library loaded, KV 818688; monitor active. Send your own request.',flush=True)
+            print('READY: '+('O_DIRECT enabled for explicit development test' if args.direct_io else 'Buffered reads; Linux page cache allowed')+', latest library loaded, KV 818688; monitor active. Send your own request.',flush=True)
             print('Evidence: '+str(RUN/'ready-loaded-service.json'),flush=True); return
         if (RUN/'readiness-failure.json').exists() or (RUN/'launcher-exit.json').exists(): raise RuntimeError('Startup failed. No restart, rollback, or inference attempted. See '+str(RUN))
         elapsed=time.monotonic()-started
