@@ -87,6 +87,35 @@ class V4OnlyStartup(unittest.TestCase):
         self.assertEqual(self.args("--prefix_cache_disk_gb", "128").prefix_cache_disk_gb, 128.0)
 
 
+    def test_unset_ssd_directory_never_uses_user_or_xdg_cache(self):
+        args = self.parser.parse_args(["unused-model"])
+        with patch.dict(os.environ, {
+                "HOME": "/unused/home",
+                "XDG_CACHE_HOME": "/unused/xdg"}, clear=True), \
+                patch.object(pp, "build_identity") as hashing, \
+                patch.object(pp, "_negotiate_storage") as negotiation:
+            self.assertIsNone(util._configured_prefix_cache_dir())
+            self.assertIsNone(pp.configure_persistent_prefix(
+                args, True, "unused", native()))
+            self.assertNotIn("FASTLLM_PREFIX_CACHE_DIR", os.environ)
+            hashing.assert_not_called()
+            negotiation.assert_not_called()
+
+    def test_explicit_ssd_environment_and_cli_override_are_preserved(self):
+        args = self.args()
+        keys = {"identity": "a" * 64, "family_identity": "b" * 64,
+                "target_identity": "c" * 64, "encoder_identity": "d" * 64,
+                "draft_identity": "none"}
+        with patch.dict(os.environ, {
+                "FASTLLM_PREFIX_CACHE_DIR": "/unused/user-selected-env"}, clear=True), \
+                patch.object(pp, "build_identity", return_value={}), \
+                patch.object(pp, "identity_keys", return_value=keys), \
+                patch.object(pp, "_native_manifest_function", return_value=lambda _: 1):
+            self.assertEqual(
+                util._configured_prefix_cache_dir(), "/unused/user-selected-env")
+            pp.configure_persistent_prefix(args, True, "unused", native())
+            self.assertEqual(os.environ["FASTLLM_PREFIX_CACHE_DIR"], "/unused/cache")
+
     def test_defaults_match_the_explicit_source_profile(self):
         defaults = self.args()
         explicit = self.args(

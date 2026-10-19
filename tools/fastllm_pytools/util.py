@@ -33,15 +33,9 @@ def _probability(value: str) -> float:
         raise argparse.ArgumentTypeError("must be a probability in [0, 1]")
     return result
 
-def _default_prefix_cache_dir() -> str:
-    """Default v4 root; callers can override it with FASTLLM_PREFIX_CACHE_DIR."""
-    override = os.environ.get("FASTLLM_PREFIX_CACHE_DIR")
-    if override:
-        return override
-    cache_home = os.environ.get("XDG_CACHE_HOME")
-    if not cache_home:
-        cache_home = os.path.join(os.path.expanduser("~"), ".cache")
-    return str(Path(cache_home) / "fastllm" / "prefix-v4")
+def _configured_prefix_cache_dir():
+    """Only an explicitly configured SSD root; never invent a cache directory."""
+    return os.environ.get("FASTLLM_PREFIX_CACHE_DIR") or None
 
 def _moe_cache_int(value: str) -> int:
     try:
@@ -988,7 +982,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help = "前缀缓存日志：info（默认）显示简洁状态；debug 显示检查点和性能诊断；off 关闭普通日志，警告和错误始终保留；对应 FASTLLM_PREFIX_CACHE_LOG_LEVEL")
     # ---- SSD 持久前缀缓存（移植自源仓库）----
     parser.add_argument("--prefix_cache_dir", "--prefix-cache-dir", default=None,
-                        help="Qwen3.5/Qwen3.8 SSD cache directory; Qwen targets default to the v4 XDG cache root")
+                        help="SSD cache directory chosen by the user; unset disables SSD persistence (FASTLLM_PREFIX_CACHE_DIR may also specify it)")
     parser.add_argument("--prefix_cache_disk_gb", "--prefix-cache-disk-gb",
                         type=float, default=256.0,
                         help="SSD quota in GiB (default 256 GiB)")
@@ -1443,7 +1437,7 @@ def make_normal_llm_model(args, startup_progress = None):
                         "false", "0", "off"):
                     args.prefix_cache = "true"
                     if not getattr(args, "prefix_cache_dir", None):
-                        args.prefix_cache_dir = _default_prefix_cache_dir()
+                        args.prefix_cache_dir = _configured_prefix_cache_dir()
                     if getattr(args, "prefix_cache_disk_gb", None) is None:
                         args.prefix_cache_disk_gb = 256.0
                     if getattr(args, "prefix_cache_restore_policy", None) is None:

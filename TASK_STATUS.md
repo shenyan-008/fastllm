@@ -1,5 +1,7 @@
 # 当前请求观测状态（2026-10-19）
 
+> 2026-10-19 approved startup defaults: P-State 5s / 5s / 5s / 5%; SSD directory must be user-selected through CLI or explicit environment. With no SSD directory, no automatic disk cache is created. Source changes only; old frozen build is unchanged. See [default settings](docs/prefix-cache-source-defaults-20261019.md).
+
 > 2026-10-19 source defaults update: SSD 256 GiB / L2 off with 4 GiB capacity / v4 / checkpoint 256 / snapshot budget headroom 8 are source defaults; explicit CLI override remains available. See [default profile](docs/prefix-cache-source-defaults-20261019.md). The earlier d63023ef build remains a separate frozen release; a new build is required before omitting its flags.
 
 > 2026-10-19 本地主线合并：全部当前已接受改动以 9207bc9c 为合入源，主线工作树为 /mnt/nvme/LLM/0925/fastllm-master-b21-20261019（master）；原构建来源工作树保留。合并与恢复点见[主线合并记录](docs/request-observability-master-merge-20261019.md)。本次仅本地 Git，不更改运行服务。

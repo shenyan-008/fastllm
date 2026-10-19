@@ -121,8 +121,8 @@ class PStateConfig:
     """Resolved controller configuration."""
 
     gpu_ids: str
-    idle_timeout_s: float = 1800.0
-    confirm_s: float = 60.0
+    idle_timeout_s: float = 5.0
+    confirm_s: float = 5.0
     poll_s: float = 5.0
     util_threshold: float = 5.0
     low: int = 8
@@ -148,8 +148,8 @@ class PStateConfig:
 
         return cls(
             gpu_ids=gpu_ids,
-            idle_timeout_s=_env_float("FASTLLM_PSTATE_IDLE_TIMEOUT_S", 1800.0, 0.001),
-            confirm_s=_env_float("FASTLLM_PSTATE_CONFIRM_S", 60.0, 0.0),
+            idle_timeout_s=_env_float("FASTLLM_PSTATE_IDLE_TIMEOUT_S", 5.0, 0.001),
+            confirm_s=_env_float("FASTLLM_PSTATE_CONFIRM_S", 5.0, 0.0),
             poll_s=_env_float("FASTLLM_PSTATE_POLL_S", 5.0, 0.1),
             util_threshold=_env_float("FASTLLM_PSTATE_UTIL_THRESHOLD", 5.0, 0.0),
             low=low,

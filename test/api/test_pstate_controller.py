@@ -50,6 +50,7 @@ class PStateControllerTest(unittest.TestCase):
                 "FASTLLM_PSTATE_ENABLE": "1",
                 "FASTLLM_PSTATE_IDLE_TIMEOUT_S": "12",
                 "FASTLLM_PSTATE_CONFIRM_S": "4",
+                "FASTLLM_PSTATE_POLL_S": "3",
                 "FASTLLM_PSTATE_UTIL_THRESHOLD": "6",
             },
             clear=False,
@@ -60,7 +61,24 @@ class PStateControllerTest(unittest.TestCase):
         assert config is not None
         self.assertEqual(config.gpu_ids, "2,3")
         self.assertEqual(config.idle_timeout_s, 12.0)
+        self.assertEqual(config.confirm_s, 4.0)
+        self.assertEqual(config.poll_s, 3.0)
+        self.assertEqual(config.util_threshold, 6.0)
         self.assertEqual(config.metrics_url, "http://127.0.0.1:18080/metrics")
+
+    def test_approved_defaults_without_timing_overrides(self):
+        direct = PStateConfig(gpu_ids="0")
+        with patch.dict(os.environ, {
+                "FASTLLM_PSTATE_ENABLE": "1",
+                "CUDA_VISIBLE_DEVICES": "0,1,2,3,4"}, clear=True):
+            config = PStateConfig.from_env()
+        self.assertIsNotNone(config)
+        for actual in (direct, config):
+            self.assertEqual(
+                (actual.idle_timeout_s, actual.confirm_s,
+                 actual.poll_s, actual.util_threshold),
+                (5.0, 5.0, 5.0, 5.0))
+        self.assertEqual(config.gpu_ids, "0,1,2,3,4")
 
     def test_disabled_by_default(self):
         with patch.dict(os.environ, {}, clear=True):

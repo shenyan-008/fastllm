@@ -1,5 +1,13 @@
 # FastLLM 自动 P-State
 
+> 2026-10-19 approved source defaults: idle timeout 5 s, low-utilization
+> confirmation 5 s, polling 5 s, utilization threshold 5%. Explicit environment
+> overrides remain supported. P-State itself remains opt-in. Historical
+> commands and acceptance records below retain their original timing values;
+> they do not define the current defaults. This update does not rebuild,
+> deploy, query GPU hardware, or issue inference requests.
+
+
 FastLLM 可以在模型和 CUDA context 常驻显存时自动管理 GPU 性能状态。空闲阶段进入 P8；新请求到达后，FastLLM 在进入模型处理前同步恢复 active 状态。权重、KV 和 CUDA context 不会因为 P-State 切换而重载。
 
 当前实现直接通过 `ctypes` 加载宿主 NVIDIA 驱动的 `libnvidia-api.so.1`，调用 NVAPI 的 `NvAPI_GPU_SetForcePstate`。运行时**不依赖 `nvidia-pstated`**，也不会启动外部 P-State 守护进程。
@@ -61,7 +69,7 @@ FASTLLM_PSTATE_UTIL_THRESHOLD=5 \
   --port 18082
 ```
 
-功能验收可以把计时压短：`FASTLLM_PSTATE_IDLE_TIMEOUT_S=3`、`FASTLLM_PSTATE_CONFIRM_S=2`、`FASTLLM_PSTATE_POLL_S=1`。生产部署建议保留上面 1800/60/5 秒配置，避免短暂空闲造成频繁切换。
+上述 1800/60/5 秒和 3/2/1 秒命令保留为历史部署与压缩验收记录。当前源码默认由用户明确指定为 5/5/5 秒、利用率阈值 5%；显式环境变量仍可覆盖。
 
 ## 工作方式
 
@@ -83,8 +91,8 @@ FastLLM API 中间件记录：
 | `FASTLLM_PSTATE_REQUIRED` | `0` | NVAPI 缺失时是否拒绝启动 |
 | `FASTLLM_PSTATE_GPUS` | `CUDA_VISIBLE_DEVICES` 或 `0` | 要控制的 GPU 列表 |
 | `FASTLLM_PSTATE_NVAPI_LIB` | `libnvidia-api.so.1` | NVAPI 动态库路径 |
-| `FASTLLM_PSTATE_IDLE_TIMEOUT_S` | `1800` | 无请求后的空闲等待秒数 |
-| `FASTLLM_PSTATE_CONFIRM_S` | `60` | 低利用率持续确认秒数 |
+| `FASTLLM_PSTATE_IDLE_TIMEOUT_S` | `5` | 无请求后的空闲等待秒数 |
+| `FASTLLM_PSTATE_CONFIRM_S` | `5` | 低利用率持续确认秒数 |
 | `FASTLLM_PSTATE_POLL_S` | `5` | 监管轮询间隔 |
 | `FASTLLM_PSTATE_UTIL_THRESHOLD` | `5` | GPU 利用率阈值（百分比） |
 | `FASTLLM_PSTATE_LOW` / `FASTLLM_PSTATE_HIGH` | `8` / `16` | idle 与 active P-State 值 |

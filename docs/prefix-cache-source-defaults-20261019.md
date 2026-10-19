@@ -46,3 +46,19 @@ Normal serving allows Linux page cache; O_DIRECT remains explicit development
 test mode only. Supported multimodal prefix-cache paths stay enabled by default.
 
 Audit limitation: two action records from this correction have multiline JSON formatting caused by newline unescaping. Original bytes are preserved; subsequent serialization is corrected. See ACTION-RECORD-FORMAT-ISSUE.json in the correction evidence directory.
+
+
+User-approved follow-up startup settings:
+- P-State idle timeout, confirmation and polling default to 5 seconds; GPU
+  utilization threshold defaults to 5 percent. P-State remains explicitly enabled.
+- SSD roots must be explicitly chosen by --prefix_cache_dir or
+  FASTLLM_PREFIX_CACHE_DIR. There is no automatic HOME/XDG SSD directory.
+  With neither setting present, SSD persistence is disabled and no SSD root is
+  created; the ordinary in-memory prefix cache follows its existing policy.
+- Model paths, context limits and GPU placement remain deployment inputs.
+- Source, tests and documentation are updated together; the old frozen release
+  is unchanged until a separately authorized new build/deployment.
+
+Implementation clarification: checkpoint_interval currently participates in the export reservation estimate; value 256 does not enforce capture every 256 tokens. Actual snapshots follow prefill/page boundaries. No capture cadence or queue enforcement change is included in this startup-defaults update.
+
+The user has now authorized a new isolated build after the CPU verification, followed by a direct deployment command for the user. This does not authorize assistant service startup or inference requests.
