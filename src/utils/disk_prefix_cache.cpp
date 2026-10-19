@@ -2563,7 +2563,78 @@ using fastllm::prefix_v4::kRecordMetadata;
 using fastllm::prefix_v4::kRecordManifestPrepare;
 using fastllm::prefix_v4::kRecordObjectBatch;
 
+// Physical SSD test mode: unsupported direct I/O fails without buffered fallback.
+struct V4ReadSplit {
+    std::atomic<uint64_t> diskNs{0}, digestNs{0}, extractNs{0};
+    std::atomic<uint64_t> records{0}, recordBytes{0}, extractCalls{0};
+    std::atomic<uint64_t> directReadCalls{0}, directReadBytes{0};
+    std::atomic<int> path{-1};
+};
+inline V4ReadSplit &V4Split() { static V4ReadSplit split; return split; }
+
+bool V4DirectIOEnabled() {
+    static const bool enabled = [] {
+        const char *v = std::getenv("FASTLLM_PREFIX_CACHE_DIRECT_IO");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return enabled;
+}
+
+// Read into an aligned interior of one owning string, then compact the output
+// slice in place. Header/padding checks and on-disk format remain unchanged.
+std::string V4ReadDirectRange(const fs::path &path, uint64_t offset, size_t bytes,
+                             size_t outputSkip, size_t outputBytes, size_t *actualBytes) {
+    constexpr size_t alignment = size_t(prefix_v4::kAlignment);
+    static_assert((alignment & (alignment - 1)) == 0, "direct alignment must be a power of two");
+    Check(outputSkip <= bytes && outputBytes <= bytes - outputSkip, "v4_direct_io_bounds");
+    if (actualBytes != nullptr) *actualBytes = 0;
+    if (bytes == 0) return {};
+    const size_t leading = size_t(offset % alignment);
+    const uint64_t alignedOffset = offset - leading;
+    Check(bytes <= std::numeric_limits<size_t>::max() - leading - (alignment - 1),
+          "v4_direct_io_bounds");
+    const size_t span = (leading + bytes + alignment - 1) & ~(alignment - 1);
+    Check(span <= std::numeric_limits<size_t>::max() - (alignment - 1) &&
+          span <= size_t(std::numeric_limits<ssize_t>::max()) &&
+          alignedOffset <= uint64_t(std::numeric_limits<off_t>::max()) &&
+          uint64_t(span) <= uint64_t(std::numeric_limits<off_t>::max()) - alignedOffset,
+          "v4_direct_io_bounds");
+#ifdef O_DIRECT
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+#else
+    throw std::runtime_error("v4_direct_io_unsupported");
+    const int fd = -1;
+#endif
+    Check(fd >= 0, "v4_log_open");
+    struct CloseFd { int fd; ~CloseFd() { close(fd); } } closeFd{fd};
+    std::string storage(span + alignment - 1, '\0');
+    const size_t padding = (alignment - (reinterpret_cast<uintptr_t>(storage.data()) % alignment)) % alignment;
+    char *aligned = storage.data() + padding;
+    size_t done = 0;
+    while (done < span) {
+        const ssize_t got = pread(fd, aligned + done, span - done, off_t(alignedOffset + done));
+        V4Split().directReadCalls.fetch_add(1, std::memory_order_relaxed);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error("v4_log_read");
+        }
+        if (got == 0) break;
+        V4Split().directReadBytes.fetch_add(uint64_t(got), std::memory_order_relaxed);
+        done += size_t(got);
+        // Nonaligned EOF data cannot be the next direct-I/O buffer/offset.
+        if (done % alignment != 0) break;
+    }
+    const size_t available = done > leading ? std::min(bytes, done - leading) : 0;
+    if (actualBytes != nullptr) *actualBytes = available;
+    const size_t take = available > outputSkip ? std::min(outputBytes, available - outputSkip) : 0;
+    if (take != 0) std::memmove(storage.data(), aligned + leading + outputSkip, take);
+    storage.resize(take);
+    return storage;
+}
+
 std::string V4ReadRange(const fs::path &path, uint64_t offset, size_t bytes) {
+    if (V4DirectIOEnabled())
+        return V4ReadDirectRange(path, offset, bytes, 0, bytes, nullptr);
     const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     Check(fd >= 0, "v4_log_open");
     std::string out(bytes, '\0');
@@ -2589,6 +2660,15 @@ std::string V4ReadRange(const fs::path &path, uint64_t offset, size_t bytes) {
 bool V4ReadRecordPayloadRange(const fs::path &path, uint64_t offset,
                              const prefix_v4::RecordHeader &header,
                              std::string &payload, std::string &error) {
+    if (V4DirectIOEnabled()) {
+        size_t actualBytes = 0;
+        std::string fresh = V4ReadDirectRange(path, offset, size_t(header.physicalBytes),
+                                             size_t(kRecordHeaderBytes), size_t(header.payloadBytes),
+                                             &actualBytes);
+        if (actualBytes < header.physicalBytes) { error = "v4_log_short_read"; return false; }
+        payload = std::move(fresh);
+        return true;
+    }
     std::string fresh(size_t(header.payloadBytes), '\0');
     const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     Check(fd >= 0, "v4_log_open");
@@ -2626,13 +2706,6 @@ bool V4ReadRecordPayloadRange(const fs::path &path, uint64_t offset,
 // Reads one record and returns its payload, verifying header and digest.
 // 读路径分段计数（2026-10-18，B21）：把 "pread 等待" 与 "记录/对象 SHA-256" 分开，
 // 用来回答 read_ms 里到底多少是盘、多少是哈希。只累加计时，不改变任何读写语义。
-struct V4ReadSplit {
-    std::atomic<uint64_t> diskNs{0}, digestNs{0}, extractNs{0};
-    std::atomic<uint64_t> records{0}, recordBytes{0}, extractCalls{0};
-    std::atomic<int> path{-1};
-};
-inline V4ReadSplit &V4Split() { static V4ReadSplit split; return split; }
-
 bool V4ReadRecord(const fs::path &path, uint64_t offset, prefix_v4::RecordHeader &header,
                   std::string &payload, std::string &error) {
     const auto ioStart = std::chrono::steady_clock::now();
@@ -4762,6 +4835,8 @@ std::string DiskPrefixV4Store::Root() const { return impl->root.string(); }
 std::unique_ptr<DiskPrefixV4Store> DiskPrefixV4Store::Open(const std::string &prefixCacheDir,
                                                            uint64_t quotaBytes,
                                                            std::string &error) {
+    if (V4DirectIOEnabled())
+        std::fprintf(stderr, "[Prefix SSD] V4 read mode: O_DIRECT (4096-byte aligned, buffered fallback disabled).\n");
     error.clear();
     V4InvalidateRecordCache();   // [P1-a] 打开即失效本线程记录缓存（键已含文件身份，此为双保险）
     if (prefixCacheDir.empty()) { error = "v4_empty_prefix_cache_dir"; return nullptr; }
@@ -5650,19 +5725,23 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
         auto &split = V4Split();
         split.diskNs = 0; split.digestNs = 0; split.extractNs = 0;
         split.records = 0; split.recordBytes = 0; split.extractCalls = 0;
+        split.directReadCalls = 0; split.directReadBytes = 0;
         split.path = -1;
     }
     auto emitReadSplit = [](int pathKind) {
         auto &split = V4Split();
         FastllmEvent("cache", 0, "cache_read_profile",
                      "path=%s disk_ms=%.1f digest_ms=%.1f extract_ms=%.1f records=%llu "
-                     "record_mb=%.1f extract_calls=%llu",
+                     "record_mb=%.1f extract_calls=%llu io_mode=%s direct_read_calls=%llu direct_read_bytes=%llu",
                      pathKind == 0 ? "flat" : "routeB",
                      double(split.diskNs.load())/1e6, double(split.digestNs.load())/1e6,
                      double(split.extractNs.load())/1e6,
                      (unsigned long long)split.records.load(),
                      double(split.recordBytes.load())/1048576.0,
-                     (unsigned long long)split.extractCalls.load());
+                     (unsigned long long)split.extractCalls.load(),
+                     V4DirectIOEnabled() ? "direct" : "buffered",
+                     (unsigned long long)split.directReadCalls.load(),
+                     (unsigned long long)split.directReadBytes.load());
     };
     const auto loadWallStart = std::chrono::steady_clock::now();
     // Direct DiskPrefixV4Store::Load callers do not have a ReadSession object
