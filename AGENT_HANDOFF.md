@@ -199,3 +199,13 @@ read 3.63 s ≈ 盘 2.3 s（线程累加 7.6 s ÷ 16）+ 哈希 1.2 s（11.6 s �
 ## 2026-10-20 唯一源码补救进行中
 
 唯一源码为 `/mnt/nvme/LLM/0925/fastllm`，分支master，代码基线3add7de1。此前删除其他源码目录导致旧CMake来源失效；不把Git/SHA检查算成运行验收。用户当前已明确要求全新构建、一次部署和监控，推理实测只由用户发起。本次构建目录 `/mnt/nvme/LLM/0925/build/master-release-20261019T231918816497Z`，证据目录 `/mnt/nvme/LLM/0925/logs/canonical-master-rebuild-20261019T231918816497Z`。当前状态：待构建/CPU/启动验收；未宣称完成。逐条复盘见EXPERIENCE末节与运行目录INCIDENT-REVIEW.json。现存evidence删除记录不恢复、不暂存，不继续清理任何目录。
+
+
+## 2026-10-20 当前交付状态（覆盖前文旧现场指针）
+
+唯一源码 `/mnt/nvme/LLM/0925/fastllm`，master。新构建 `/mnt/nvme/LLM/0925/build/master-release-20261019T232533615525Z` 已通过构建与CPU/产物联合验收；库SHA256 `518076d2d8cf3d74947bae1631bde89fad0f13e7ffc5fdf6ffffc48c675fb482`。证据目录 `/mnt/nvme/LLM/0925/logs/canonical-master-rebuild-r2-20261019T232533615525Z`。用户已批准原路径新建空SSD缓存，服务55252/监控55589已启动，尚在加载，等待启动ready核对；GPU推理请求仍仅用户发起。旧缓存/旧二进制缺失不抹去，旧目录删除不因本次构建通过而被认定无影响。
+
+
+## 2026-10-20 最终启动收据（当前现场）
+
+构建与CPU/产物/启动检查已通过：唯一源码fastllm/master，构建 `/mnt/nvme/LLM/0925/build/master-release-20261019T232533615525Z`，证据 `/mnt/nvme/LLM/0925/logs/canonical-master-rebuild-r2-20261019T232533615525Z`。服务55252/监控55589，8080已就绪，模型列表HTTP200，KV818688，库SHA518076d2d8cf3d74947bae1631bde89fad0f13e7ffc5fdf6ffffc48c675fb482。用户明确批准新建的SSD/20261019为空缓存，历史缓存没有恢复。未代发推理，等待用户实际请求。该收据不是全部功能/未合并分支/输出/并发/性能无损验收。旧删除及首次重建失败不得被本次通过掩盖。

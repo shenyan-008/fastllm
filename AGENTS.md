@@ -4,7 +4,7 @@
 
 ### Available skills
 
-- git-commit-zh-split: 当用户要求提交代码、整理提交、准备 commit、拆分 commit、push，或指定提交与推送规范时使用。默认使用中文提交信息，将差异较大的改动拆分为多个提交；推送前先执行 fetch、stash、rebase、stash pop，再 push。 (file: /mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015/.codex/skills/git-commit-zh-split/SKILL.md)
+- git-commit-zh-split: 当用户要求提交代码、整理提交、准备 commit、拆分 commit、push，或指定提交与推送规范时使用。默认使用中文提交信息，将差异较大的改动拆分为多个提交；推送前先执行 fetch、stash、rebase、stash pop，再 push。 (file: /mnt/nvme/LLM/0925/fastllm/.codex/skills/git-commit-zh-split/SKILL.md)
 - fastllm-triton-ops: 当需要在 FastLLM CUDA 后端添加、扩展、调试、验证或测速 Triton 生成的算子时使用，覆盖 Python 编译服务、cubin 缓存、C++ fallback 接入和验证流程。 (file: /root/github/newgit2/fastllm/.codex/skills/fastllm-triton-ops/SKILL.md)
 
 ### How to use skills
@@ -63,8 +63,8 @@
 当前源码与构建目录分离，构建时必须显式指定当前源码路径，沿用既有 Cache：
 
 ```bash
-cd /mnt/nvme/LLM/0925/build/request-observability-20261016
-cmake -DCMAKE_CUDA_ARCHITECTURES=75 /mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015
+cd /mnt/nvme/LLM/0925/build/master-release-20261019T232533615525Z
+cmake -DCMAKE_CUDA_ARCHITECTURES=75 /mnt/nvme/LLM/0925/fastllm
 make -j36 fastllm_tools
 ```
 
@@ -82,4 +82,4 @@ make -j36 fastllm_tools
 - user 的可读性改动必须同时补充“debug/raw 事件存在性、来源、原值、顺序、缺失值和颜色不变”测试；先通过 host/T0，再进行实机验证。禁止只测试 user 文本而不验证对应 debug/raw 原始事件。
 - 加载阶段在 off/user/debug 中都原样透传；ready 后 user 才启用投影。颜色只改变终端副本，server.log/raw 必须保持无 ANSI。
 - 维护顺序固定为：debug/raw 事件与字段实现 → debug/raw host/T0 验证 → user 严格子集投影 → user host/T0 验证 → 新库构建与实机验证。任何 user 新增显示都必须能在 debug/raw 中找到同源证据。
-- 完整合同：`/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015/docs/request-observability-contract-20261016.md`；本规则不能被 user 临时显示需求绕过。
+- 完整合同：`/mnt/nvme/LLM/0925/fastllm/docs/request-observability-contract-20261016.md`；本规则不能被 user 临时显示需求绕过。

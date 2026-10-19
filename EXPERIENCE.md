@@ -99,3 +99,26 @@ EXP|2026-10-19|用户明确落实P-State idle/confirm/poll=5秒、util阈值5%�
 当前事实：唯一源码 `/mnt/nvme/LLM/0925/fastllm`，master 代码基线3add7de1；核心src/include/tools/test/CMakeLists与HEAD无差异。现有evidence/ple-ssd-20261001删除记录保持原状、不恢复、不暂存。旧build源码绝对路径失效，本次全新build/CPU/一次授权部署/只读监控尚未完成。不得宣称端到端性能验收通过。
 
 逐条证据与状态：`/mnt/nvme/LLM/0925/logs/canonical-master-rebuild-20261019T231918816497Z/INCIDENT-REVIEW.json`。本次没有回填历史actions或重建缺失原始日志。
+
+
+### 2026-10-20 重建失败与用户明确批准的新目录再构建
+
+记录时间：2026-10-19T23:25:33.632313+00:00。第一次新构建配置成功，编译时CMakeCache/build.make/对象目录和CUDA临时文件消失，已停止自己的构建组，未部署。旧build库路径随后也确认不存在，不能继续宣称可回退旧二进制。删除事件的具体命令/时间尚未由原始记录定位，不推给用户或其他AI。失败日志保留在/mnt/nvme/LLM/0925/logs/canonical-master-rebuild-20261019T231918816497Z。用户现明确要求“那么就重启构建，必须在新文件夹中构建”，因此在/mnt/nvme/LLM/0925/build/master-release-20261019T232533615525Z开始一次新构建，加入关键元数据存活检查；不复用失败目录、不降低-j36/SM75、不改核心源码、不发推理请求。
+
+
+### 2026-10-20 新构建通过、空缓存经用户批准重建、启动验收进行中
+
+真实记录时间：2026-10-19T23:35:55.005678+00:00. 新构建 `/mnt/nvme/LLM/0925/build/master-release-20261019T232533615525Z` 从唯一源码 `/mnt/nvme/LLM/0925/fastllm` 完成，构建提交b6afe3cf（仅文档变更，核心代码与3add7de1一致），后台make -j36，SM75，编译器进程峰值69，error行0，Built target fastllm_tools。库SHA256 `518076d2d8cf3d74947bae1631bde89fad0f13e7ffc5fdf6ffffc48c675fb482`。181个打包文件与源码一致，动态依赖无缺失，cubin仅sm75，原生缓存能力0x1c；P-State 9项/v4启动11项与缓存能力检查通过。证据：`/mnt/nvme/LLM/0925/logs/canonical-master-rebuild-r2-20261019T232533615525Z/JOINT-VERIFICATION.json`。
+
+旧构建库与原SSD/20261019缺失的事实保留；原SSD根目录核对为空。用户明确回答“允许在原路径新建空缓存，然后部署监控”，已先记录授权后创建空目录并启动一次服务55252，监控55589。没有恢复历史SSD数据，不能用空目录假称旧缓存恢复成功。当前仅模型加载/启动中，尚未声称ready或用户性能验收。没有发推理/压测请求；监控为只读进程/GPU/NVMe采样。
+
+当前指令文档中已删除源码目录的绝对指针被最小修正为唯一fastllm；历史证据文件不迁移、不覆盖。核心源码、默认参数、现有evidence删除状态未改；本段为本次真实状态追加，不回填旧日志。
+
+
+### 2026-10-20 本次重建与启动验收实际完成
+
+记录时间：2026-10-19T23:37:57.586430+00:00。/mnt/nvme/LLM/0925/build/master-release-20261019T232533615525Z 后台-j36/SM75构建成功，error行0，峰值69个编译器；181项打包文件核对、动态依赖、sm75 cubin、原生v4能力和CPU检查通过。API服务55252，监控55589（2秒/3600秒），8080 LISTEN，GET /v1/models HTTP200、模型名Qwen3.8-27B-FP8，KV818688、上下文262144，P-State gpus0-4 idle/confirm=5s util<5%；映射inode131727626，SHA256518076d2d8cf3d74947bae1631bde89fad0f13e7ffc5fdf6ffffc48c675fb482与磁盘一致，raw/server无ANSI。初始DIRECT_IO=0，NUMA未强开，L2=16GiB为显式部署覆盖。
+
+仅实际启动一次；此前端口空闲，未停止其他进程。模型自身加载/warmup属于已授权启动，没有代发任何推理/压测请求。原SSD/20261019缺失后，按用户逐字授权新建空目录；并未恢复旧缓存。启动验收不证明历史文件无损、不证明所有分支功能都在master，也不证明恢复速度/输出正确性/并发全部通过。L1G2cc5ce73和stateful-prefill168e983f仍为保留的未合并分支，不能自动合并或宣称已部署。
+
+本次详细证据：`/mnt/nvme/LLM/0925/logs/canonical-master-rebuild-r2-20261019T232533615525Z/BUILD-RESULT.json`、`JOINT-VERIFICATION.json`、`STARTUP-ACCEPTANCE.json`、`server.log`/`raw.log`/`monitor.jsonl`。首次构建失败证据完整保留，未改写为成功；实际GPU请求与性能验收等待用户。
