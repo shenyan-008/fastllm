@@ -76,18 +76,21 @@ class V4OnlyStartup(unittest.TestCase):
         args = self.args()
         self.assertEqual(args.tokens, -1)
         self.assertEqual(args.max_context_length, -1)
-        self.assertEqual(pp.DEFAULT_DISK_BYTES, 128 << 30)
-        self.assertEqual(args.prefix_cache_disk_gb, 128.0)
+        self.assertEqual(pp.DEFAULT_DISK_BYTES, 256 << 30)
+        self.assertEqual(args.prefix_cache_disk_gb, 256.0)
         self.assertEqual(args.prefix_cache_restore_policy, "auto")
         self.assertEqual(args.prefix_cache_checkpoint_interval, 256)
         self.assertEqual(args.prefix_cache_checkpoint_jobs, 8)
         self.assertEqual(args.prefix_cache_host_limit_mb, 0)
+        self.assertEqual(args.prefix_cache_l2, "off")
+        self.assertEqual(args.prefix_cache_l2_gb, 4.0)
+        self.assertEqual(self.args("--prefix_cache_disk_gb", "128").prefix_cache_disk_gb, 128.0)
 
 
-    def test_defaults_match_the_previous_explicit_deployment_profile(self):
+    def test_defaults_match_the_explicit_source_profile(self):
         defaults = self.args()
         explicit = self.args(
-            "--prefix_cache_disk_gb", "128", "--prefix_cache_l2_gb", "4",
+            "--prefix_cache_disk_gb", "256", "--prefix_cache_l2_gb", "4",
             "--prefix_cache_storage_version", "4",
             "--prefix_cache_checkpoint_interval", "256",
             "--prefix_cache_checkpoint_jobs", "8")
@@ -120,7 +123,7 @@ class V4OnlyStartup(unittest.TestCase):
         profiles = (
             self.args("--prefix_cache_l2", "on"),
             self.args(
-                "--prefix_cache_l2", "on", "--prefix_cache_disk_gb", "128",
+                "--prefix_cache_l2", "on", "--prefix_cache_disk_gb", "256",
                 "--prefix_cache_l2_gb", "4", "--prefix_cache_storage_version", "4",
                 "--prefix_cache_checkpoint_interval", "256",
                 "--prefix_cache_checkpoint_jobs", "8"),
@@ -142,7 +145,7 @@ class V4OnlyStartup(unittest.TestCase):
                     "FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS",
                     "FASTLLM_PREFIX_CACHE_L2_HOST_KV_MB")})
         self.assertEqual(exports[0], exports[1])
-        self.assertEqual(exports[0]["FASTLLM_PREFIX_CACHE_DISK_BYTES"], str(128 << 30))
+        self.assertEqual(exports[0]["FASTLLM_PREFIX_CACHE_DISK_BYTES"], str(256 << 30))
         self.assertEqual(exports[0]["FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL"], "256")
         self.assertEqual(exports[0]["FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS"], "8")
 

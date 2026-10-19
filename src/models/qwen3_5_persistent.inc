@@ -112,7 +112,7 @@ class Qwen35PersistentCache {
         }();
         return value;
     }
-    // Default maximum queued full snapshots: 8; explicit environment overrides it.
+    // Full-snapshot budget headroom: 8; this does not enforce a queue/thread limit.
     static int CheckpointJobsLimit() {
         static const int value = [] {
             const char *text = std::getenv("FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS");
@@ -293,7 +293,7 @@ class Qwen35PersistentCache {
     Qwen3_5Model *model;
     std::string directory, baseFamily, encoderIdentity, configuredIdentity, draftIdentity, policy, startupManifest;
     int restoreTimeoutMs = 100000;
-    uint64_t diskLimit = uint64_t(128) << 30;
+    uint64_t diskLimit = uint64_t(256) << 30;
     std::shared_ptr<DiskPrefixCache> store;
     std::shared_ptr<DiskPrefixCache> imageStore;
     std::string identity, family;

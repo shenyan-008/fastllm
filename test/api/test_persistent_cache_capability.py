@@ -71,7 +71,7 @@ def parser_defaults():
     parser = util.make_normal_parser("v4-only SSD")
     parsed = parser.parse_args(["unused-model"])
     check(parsed.prefix_cache_storage_version == 4, "storage format defaults to v4")
-    check(parsed.prefix_cache_disk_gb == 128.0, "SSD quota defaults to 128 GiB")
+    check(parsed.prefix_cache_disk_gb == 256.0, "SSD quota defaults to 256 GiB")
     check(parsed.prefix_cache_restore_policy == "auto", "restore policy defaults to auto")
     check(parsed.prefix_cache_checkpoint_interval == 256, "checkpoint interval defaults to 256")
     check(parsed.prefix_cache_checkpoint_jobs == 8, "checkpoint jobs defaults to 8")
