@@ -1,5 +1,7 @@
 # 请求观测交接（2026-10-18 11:00）
 
+> 2026-10-19 接续提示：本文正文保留对应时点历史；最新B21真实物理直读结果为124928token、18273.477tokens/s、6836.575ms，20K未达，全局性能无退化未证明。当前现场与执行边界见[request-observability-current-state-20261019.md](request-observability-current-state-20261019.md)，接续使用[request-observability-next-window-prompt-20261019.md](request-observability-next-window-prompt-20261019.md)。历史“当前/未部署/后续自动部署”不构成当前现场或新授权。
+
 > 当前部署：5fb9a761/ac560cb1，服务245447，监控246359；等待用户实际请求。后续构建成功直接部署监控，授权见LIMITS.md。
 
 > 当前接续以契约第31节和[局部优化阶段证据](request-observability-local-opt-20261018.md)为准：代码5fb9a761，候选已构建、未部署，20K未验证；下文旧现场仅作对应时点历史。

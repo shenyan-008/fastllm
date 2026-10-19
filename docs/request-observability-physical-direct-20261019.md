@@ -1,5 +1,7 @@
 # B21 物理 SSD 直读模式（2026-10-19）
 
+> 最新状态与留痕目录：[request-observability-current-state-20261019.md](request-observability-current-state-20261019.md)；[request-observability-actions-ledger-20261019.md](request-observability-actions-ledger-20261019.md)。
+
 用户要求重启以进行真实物理 SSD 直读实测，实际推理只能由用户发起。本分支从 ddbeb644 追加显式模式，保留10f167b2发布身份借用与005f059a载荷少拷贝优化。历史19728.365及本次22690.640tokens/s均主要由系统页缓存供数，不能计为物理SSD20K验收；不改原始事件，不把热/混合结果冒充直读。
 
 `FASTLLM_PREFIX_CACHE_DIRECT_IO=1` 在进程启动时生效，默认关闭。v4记录读取以O_RDONLY|O_CLOEXEC|O_DIRECT打开文件，按4096对齐偏移、长度和缓冲区地址。128字节记录头向外对齐读取；完整物理记录读取后在同一拥有内存的string内整理payload，头、长度、对齐尾、记录/对象摘要验证保持。支持EOF和对齐部分读取、EINTR重试；不支持或IO错误直接失败，绝不回落到buffered读取。文件格式、写入、线程数、H2D和发布事务不改；SQLite/catalog及控制日志扫描仍按既有实现，不宣称所有文件访问均为direct。
@@ -20,7 +22,7 @@
 
 用户请求后，以native完整恢复tokens/total_ms计速度，20K门槛保持。必须同时核对L3→L1、io_mode=direct、实际direct_read_bytes/calls及进程read_bytes和设备扇区；无对应证据不宣布物理验收。只复用唯一记录的内部去重机制，不强制重复读已验证记录制造IO。直读失败、启动失败或未达20K均如实报告并停下，不自动回退/重启/调参。当前运行候选67913/894a3182在生产构建和部署前保持原样。
 
-准备期间两次脚本错误已留档：先前初始化入口定位错误在写源码之前停止；更早未相关部署错误按各自原始日志保留。本阶段只有源码和CPU记录验证，尚无新生产直读实测结果。
+准备期间两次脚本错误已留档：先前初始化入口定位错误在写源码之前停止；更早未相关部署错误按各自原始日志保留。上述为生产部署前时点；后续部署和首条用户物理直读结果见本页末节。
 
 
 ## 2026-10-19 09:09 +08 显式物理直读已部署，等待用户请求
@@ -32,3 +34,14 @@
 物理20K未验收：历史19728.365及22690.640属于热/混合诊断，不能冒充物理盘速度。待用户初次L3请求后核对io_mode=direct、direct_read_calls/bytes、进程物理read_bytes与NVMe扇区，再按native完整恢复tokens/total_ms评判；不代发或自动重复测试。
 
 本轮原始证据logs/b21-physical-direct-preparation-20261019T084940803083/（CPU/BUILD-RESULT.json、deployment-command.json、ready-loaded-service.json、raw.log、resource-samples.jsonl），实现和复验范围见本页。源码runtime提交与后续docs-only HEAD须区分。
+
+
+## 2026-10-19 09:11 +08 首条真实物理直读用户实测与验证边界
+
+请求a3b171edef4b4060a1661f481a700d33：d380bf35/库85b6b417，L3→L1复用124928token，payload4237409515B；status=ok，输出206token。native restore_tokens_s=18273.477，总恢复6836.575ms（read3072.102/import3762.212）。20K需≤6246.400ms，仍需减590.175ms，未达标。
+
+实际io_mode=direct、direct_read_calls=1262、direct_read_bytes=4800638976B。lookup开始至cache_result的2秒监控宽包围中，进程read_bytes与NVMe扇区增量也均为4800638976B，三方精确一致；包含记录头/打包/对齐字节，非只算payload。运行时源码、库SHA/inode、实际direct环境均已核验。首次有相应O_DIRECT和物理盘证据，历史19.7K/22.69K缓存供数成绩不计物理验收。
+
+有效结论范围：物理直读测量真实、记录级字节/错误回归通过、用户请求成功。没有同条件完整物理A/B，不能据此保证两项优化的净收益，更不能保证预填充、解码、并发、写盘、长期内存和全模型输出均无退化。direct对齐分支需要在string内整理数据，可能增加CPU开销；buffered默认路径的字节/错误一致不等于性能全项已测。保留此候选用于版本控制，不等于全局性能验收通过。未代发推理/性能测试，未启停、回退或调整其他变量。
+
+本请求原始证据logs/b21-physical-direct-preparation-20261019T084940803083/user-request-1-result.json、user-request-1-events.jsonl、raw.log、resource-samples.jsonl。所有本轮运行文件、CPU生成片段/构建配方和经验已冻结当前完整字节前缀快照，二进制保留原inode/副本并记录SHA；Git跟踪完整[证据清单](request-observability-physical-direct-evidence-20261019.json)，原始文件不删改。10f167b2/005f059a/d380bf35的源码与测试已提交，此阶段仅提交实测、边界和回退留档。

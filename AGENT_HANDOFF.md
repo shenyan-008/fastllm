@@ -1,11 +1,27 @@
-# 请求观测交接入口（2026-10-18）
+# 请求观测交接入口（2026-10-19）
 
-> 2026-10-19 09:09 +08 最新现场：代码d380bf35已启用显式O_DIRECT并完成唯一一次部署；库85b6b417…61b1，服务110577、监控110595，8080 ready、KV818688。进程环境FASTLLM_PREFIX_CACHE_DIRECT_IO=1和英文直读启动声明均已核验；代理推理请求0，等待用户实际请求核对direct字节与物理盘。历史19.7K/22.69K由页缓存供数，不计物理SSD20K验收。详见[物理直读记录](docs/request-observability-physical-direct-20261019.md)。下文现场均为对应历史时点。
+当前接续先读[最新现场](docs/request-observability-current-state-20261019.md)、[留痕台账](docs/request-observability-actions-ledger-20261019.md)和[新窗口提示词](docs/request-observability-next-window-prompt-20261019.md)。运行时代码d380bf35，物理直读18273.477tokens/s，20K未达；全局无性能退化未证明。历史19.7K/22.69K不计物理SSD验收。
+
+| 当前项目 | 内容 |
+| --- | --- |
+| 源码 | fastllm-b21-adoption-view-20261019；fix/b21-physical-direct-io-20261019 |
+| 运行代码/库 | d380bf35；85b6b417…61b1；后续HEAD为docs-only |
+| 最近服务/监控核验 | 110577 / 110595；8080；KV818688；接续需只读重查 |
+| 真实物理恢复 | 124928token；6836.575ms；18273.477tokens/s |
+| 物理证据 | io_mode=direct；1262次；direct/proc/NVMe均4800638976B |
+| 达标预算 | 20K需≤6246.400ms；仍差590.175ms |
+| 边界 | 实测永远用户发起；不代发、不自行回退；本次仅文档/Git留档 |
+
+## 历史交接记录（以下均为对应时点原文）
+
+> 2026-10-19 09:11 +08 最新实测：显式O_DIRECT真实物理SSD→L1恢复124928token，18273.477tokens/s、6836.575ms，status=ok。direct/proc/NVMe读取三方均4800638976B；20K未达，差590.175ms。运行时代码d380bf35/库85b6b417；没有同条件完整A/B，全局无性能退化尚未证明。详见[物理直读实测与边界](docs/request-observability-physical-direct-20261019.md)及[完整证据清单](docs/request-observability-physical-direct-evidence-20261019.json)。以下为各时点历史，不作为新实测结论。
+
+> 2026-10-19 09:09 +08 部署就绪时点：代码d380bf35已启用显式O_DIRECT并完成唯一一次部署；库85b6b417…61b1，服务110577、监控110595，8080 ready、KV818688。进程环境FASTLLM_PREFIX_CACHE_DIRECT_IO=1和英文直读启动声明均已核验；代理推理请求0，等待用户实际请求核对direct字节与物理盘。历史19.7K/22.69K由页缓存供数，不计物理SSD20K验收。详见[物理直读记录](docs/request-observability-physical-direct-20261019.md)。下文现场均为对应历史时点。
 
 > 历史快照（2026-10-18）：a90ac85a/99bd5a4b，服务420430、监控420433，KV池818688。23:20实际122880token：19728.365tokens/s、6228.595ms；20K仍差84.595ms，未通过。物理读取96KiB，载荷主要页缓存；全局无退化未证明。证据logs/b21-metadata-deploy-20261018T1511Z/user-request-1-result.json。
 > 上一版参考：a8e397b6/68557a2f，108544token为14878.902tokens/s、7295.162ms；已由本轮候选替换，不能当候选实测结果。
 
-> 当前以本页顶部物理直读部署记录为准；下文旧现场与局部优化证据为对应时点历史。
+> 当前以本页顶部物理直读实测记录和验证边界为准；下文旧现场与局部优化证据为对应时点历史。
 
 唯一权威方案：[docs/request-observability-contract-20261016.md](docs/request-observability-contract-20261016.md)。**当前接续看 28 节（2026-10-18 回退与真实命中），未闭环计数看 25 节，历史批次看 26 节，10K 演进看 27.7。**
 

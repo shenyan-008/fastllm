@@ -1,5 +1,7 @@
 # B21 局部优化与后续重写依据（2026-10-18）
 
+> 2026-10-19 接续提示：本文正文保留对应时点历史；最新B21真实物理直读结果为124928token、18273.477tokens/s、6836.575ms，20K未达，全局性能无退化未证明。当前现场与执行边界见[request-observability-current-state-20261019.md](request-observability-current-state-20261019.md)，接续使用[request-observability-next-window-prompt-20261019.md](request-observability-next-window-prompt-20261019.md)。历史“当前/未部署/后续自动部署”不构成当前现场或新授权。
+
 > 当前部署：a8e397b6/68557a2f，服务276244、监控276247；KV池818688。新版实测108544token：14878.902tokens/s、7295.162ms，复制3556769792B，status=ok；20K未达成。后续成功构建直接部署监控。
 
 用户指令：重写放最后；先优化现有实现，实时留痕，总结可复用的经验和失败。最终门槛仍为20000 tokens/s。本阶段不是“优化到极致”或端到端达标声明。

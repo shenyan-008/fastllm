@@ -1,0 +1,35 @@
+# B21 操作、事故与证据留痕台账（2026-10-19）
+
+此文整理已经发生的动作和证据，不冒充当时的原始事前记录；每次动作原始条目仍在logs/actions.jsonl。本次文档更新授权不涉及服务、GPU、缓存、构建或实测。最新结果与状态见[request-observability-current-state-20261019.md](request-observability-current-state-20261019.md)。
+
+| 阶段 | 实际动作/结果 | 证据与处置 |
+| --- | --- | --- |
+| 07:34候选启动 | 005f059a连同10f167b2构建库894a3182，native53001唯一启动，warmup CUDA719后退出；无用户请求 | logs/b21-read-mincopy-deploy-20261018T233446Z/raw.log；启动故障不能判性能退化 |
+| 07:37错误回退 | 无耗时/tokens/s对照却切到f948e5b7、恢复99bd5a4b，条件未成立 | 同run ROLLBACK-RESULT/rollback-operations；提前回退属错误。旧命令保护误匹配自身在回退写入前中止，实际用switch，未reset/clean；候选未删除 |
+| 07:59明确授权基线部署 | b7076196/native25304在warmup再次CUDA719，未ready/用户请求 | logs/b21-fastest-user-redeploy-20261018T235503Z/；没有再回退/重试。内核Xid79、root00:02.0 x0已只读取证，诱因未证明 |
+| 08:27基线重启成功 | b7076196/native36718，用户恢复122880token，17549.981tokens/s | logs/b21-fastest-final-authorized-20261019T002459Z/；物理NVMe4750606336B，buffered路径，不等于严格O_DIRECT |
+| 08:41按用户还原候选 | ddbeb644/894a3182，native67913，22690.640tokens/s | logs/b21-candidate-user-restore-20261019T003846Z/；物理仅917504B，不能计物理SSD目标。没有落实用户直读前提即通知实测，是验收口径错误 |
+| 08:49–09:05显式直读实现 | d380bf35 opt-in O_DIRECT，4096对齐，不支持/IO错不回落；单批CPU110记录+36区间通过；SM75/-j36生产构建通过 | logs/b21-physical-direct-preparation-20261019T084940803083/CPU-RESULT、BUILD-RESULT；定位Open返回类型的脚本一次在源文件写入前失败并报告 |
+| 09:06–09:09用户授权重启 | 旧67913空闲后SIGTERM一次，新110577唯一启动，monitor110595；环境/声明/加载库/ready/KV核验 | 同run deployment-command、ready-loaded-service；代理推理请求0 |
+| 09:11用户真实直读 | 124928token，18273.477tokens/s、6836.575ms；三方物理4800638976B，status=ok | 同run user-request-1-result/events；20K差590.175ms。仅确认测量有效，未证全局无退化 |
+| 本地留档 | 源码/CPU测试/部署文档已在10f167b2/005f059a/d380bf35/ebaeed31；本批追加实测与全量文档、证据清单和checkpoint | 本批git提交与标签在完成收据；没有push/rebase/reset/clean、没有重建/启停 |
+
+## 行动日志完整性与已知缺口
+
+动作日志确实保留，但不能声称“每项从来没有遗漏”：read-mincopy原文记录过一次source读取未经过action包装；保留此事实，不事后补造。事故后“GPU未授权/已授权/warmup等于实测”的解释曾前后矛盾，按实际用户指令和原始动作时序判定；部署自带warmup与用户推理分开，warmup故障不能触发实测失败回退。Codex原生记忆是否启用不能用项目EXPERIENCE.md证明，先前混答已纠正。
+
+本次冻结actions.jsonl的87562090B原始前缀，SHA256=1a2f5dbd8907db01e6a28beaa1a8dc2d09ec03b9d8ff376dda2c07b3351569a4；标准JSON记录11919，79个非标准行精确分出575段，派生索引合计12494项，仍1行未完全分段。派生文件含原行号/字节范围/原行SHA；其目的只是读取历史，不是修复原文或补做事前记录。原始actions继续标准JSON追加，未覆盖、截断或重写。
+
+审计目录：/mnt/nvme/LLM/0925/logs/b21-direct-git-delivery-20261019T091428891068/。
+
+- actions.original-prefix.jsonl：精确原字节快照。
+- actions.derived-index.jsonl、actions.format-issues.json、ACTION-RETENTION-RESULT.json：派生索引、79行明细和1行未知范围。
+- evidence-snapshot/与docs/request-observability-physical-direct-evidence-20261019.json：本轮84项初始证据及后续追加清单；持续追加日志以具体冻结时间/字节前缀/SHA为准。
+- document-before-sync/：两份工作树相关文档改前逐字节备份，原历史段落只增加说明/链接，不篡改证据。
+
+用户要求全部留痕：本次同步包含当前/旧权威文档入口、交接/状态、各候选实验文档、旧提示词历史标识、新接续提示、经验/授权边界、原始证据路径/SHA与本地回退检查点。模型权重、SSD数据、服务配置/进程不在本批文档修改范围。
+
+
+## 用户自行部署命令（最新构建）
+
+用户最新要求：全部文档/Git完成后由用户自己部署实测，助手不再启停或代发请求。完整入口与参数见[用户自行部署命令](request-observability-user-deploy-direct-20261019.md)。入口只使用build/request-observability-adoption-view-20261019/tools和同目录85b6b417…61b1库；自动开启本次raw监控，遇现有8080或其他服务直接退出，不杀进程。服务自带warmup与用户实测分开；入口只做model-list GET ready，不发推理。入口已静态检查，助手未执行。

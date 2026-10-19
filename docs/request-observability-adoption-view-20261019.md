@@ -1,4 +1,6 @@
-# 同步发布身份视图（候选未部署）
+# 同步发布身份视图（历史阶段与后续直读实测）
+
+> 2026-10-19 接续提示：本文正文保留对应时点历史；最新B21真实物理直读结果为124928token、18273.477tokens/s、6836.575ms，20K未达，全局性能无退化未证明。当前现场与执行边界见[request-observability-current-state-20261019.md](request-observability-current-state-20261019.md)，接续使用[request-observability-next-window-prompt-20261019.md](request-observability-next-window-prompt-20261019.md)。历史“当前/未部署/后续自动部署”不构成当前现场或新授权。
 
 基线 f948e5b7（线上代码 a90ac85a），隔离目录 fastllm-b21-adoption-view-20261019。旧的身份模板、extraKey 借用两个实验均保留在各自分支，本候选不包含它们。
 
@@ -30,3 +32,8 @@
 部署控制器因/proc stat的带空格comm解析失败，native已经启动一次但monitor未接；第一次monitor复制了旧RAW绝对路径且依赖缺失predeploy边界文件而退出。失败原文保留，修正新monitor-attached.py后仅挂接同一native，未第二次启停。监控从实际挂接边界开始，启动采样缺口不回填。ready收据、失败记录、实际请求证据均在logs/b21-adoption-view-deploy-20261019T0018。不得再运行该目录原deploy_once.py，避免重复部署。
 
 三个19728回退tag均解引用到f948e5b7，99bd5a4b旧库copy和原inode均已SHA验证保留。用户询问是否回退后选择“继续”：保留发布候选继续读取优化，无自动回退。实际请求证据路径是logs/b21-adoption-view-deploy-20261019T0018/adoption-view-request-1-result.json，上一回复误链至T0目录，此处更正。当前分支不含原目录1553a6d4身份模板实验或262f0a78借extraKey实验。
+
+
+## 2026-10-19 当前实现与验收范围更正
+
+本文“候选未部署/暂不部署”为对应阶段历史。用户随后明确还原10f167b2/005f059a，已构建部署；进一步加入d380bf35显式O_DIRECT。用户真实物理直读为18273.477tokens/s，未达20K、全局无退化未证明。preadv少拷贝本身不是O_DIRECT；历史内存残差约13–17KiB仍保留，不因直读成功将其改写为零成本。完整后续见当前状态、物理直读文档和留痕台账。

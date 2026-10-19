@@ -1,5 +1,7 @@
 # 新窗口完整接续提示词（2026-10-18）
 
+> 2026-10-19 接续提示：本文正文保留对应时点历史；最新B21真实物理直读结果为124928token、18273.477tokens/s、6836.575ms，20K未达，全局性能无退化未证明。当前现场与执行边界见[request-observability-current-state-20261019.md](request-observability-current-state-20261019.md)，接续使用[request-observability-next-window-prompt-20261019.md](request-observability-next-window-prompt-20261019.md)。历史“当前/未部署/后续自动部署”不构成当前现场或新授权。
+
 唯一方案：[request-observability-contract-20261016.md](request-observability-contract-20261016.md)。当前状态看 27.7 节；下面代码块可完整复制给下一 AI。纯文本同份保存在 [NEXT-WINDOW-PROMPT-20261018.txt](/mnt/nvme/LLM/0925/logs/ssd-handoff-20261018T0848Z/NEXT-WINDOW-PROMPT-20261018.txt)。
 
 ~~~text

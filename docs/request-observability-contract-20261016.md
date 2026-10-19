@@ -1,5 +1,7 @@
 # FastLLM 请求观测 off/user/debug 方案、实施计划与验收合同
 
+> 2026-10-19 接续提示：本文正文保留对应时点历史；最新B21真实物理直读结果为124928token、18273.477tokens/s、6836.575ms，20K未达，全局性能无退化未证明。当前现场与执行边界见[request-observability-current-state-20261019.md](request-observability-current-state-20261019.md)，接续使用[request-observability-next-window-prompt-20261019.md](request-observability-next-window-prompt-20261019.md)。历史“当前/未部署/后续自动部署”不构成当前现场或新授权。
+
 > 当前部署：5fb9a761/ac560cb1，服务245447，监控246359；等待用户实际请求。后续构建成功直接部署监控，授权见LIMITS.md。
 
 本文是本任务唯一权威方案文档。所有实现、验收、交接和新窗口工作都以本文为准；其他相关文档只记录当前 checkpoint 或引用本文，不重复定义方案。
@@ -1409,3 +1411,14 @@ T0 结果（357.5 MB 隔离副本，只读）：读取 `load_ms` 基线 478.2 �
 物理20K未验收：历史19728.365及22690.640属于热/混合诊断，不能冒充物理盘速度。待用户初次L3请求后核对io_mode=direct、direct_read_calls/bytes、进程物理read_bytes与NVMe扇区，再按native完整恢复tokens/total_ms评判；不代发或自动重复测试。
 
 本轮原始证据logs/b21-physical-direct-preparation-20261019T084940803083/（CPU/BUILD-RESULT.json、deployment-command.json、ready-loaded-service.json、raw.log、resource-samples.jsonl），实现和复验范围见[物理直读模式](request-observability-physical-direct-20261019.md)。源码runtime提交与后续docs-only HEAD须区分。
+
+
+## 2026-10-19 09:11 +08 首条真实物理直读用户实测与验证边界
+
+请求a3b171edef4b4060a1661f481a700d33：d380bf35/库85b6b417，L3→L1复用124928token，payload4237409515B；status=ok，输出206token。native restore_tokens_s=18273.477，总恢复6836.575ms（read3072.102/import3762.212）。20K需≤6246.400ms，仍需减590.175ms，未达标。
+
+实际io_mode=direct、direct_read_calls=1262、direct_read_bytes=4800638976B。lookup开始至cache_result的2秒监控宽包围中，进程read_bytes与NVMe扇区增量也均为4800638976B，三方精确一致；包含记录头/打包/对齐字节，非只算payload。运行时源码、库SHA/inode、实际direct环境均已核验。首次有相应O_DIRECT和物理盘证据，历史19.7K/22.69K缓存供数成绩不计物理验收。
+
+有效结论范围：物理直读测量真实、记录级字节/错误回归通过、用户请求成功。没有同条件完整物理A/B，不能据此保证两项优化的净收益，更不能保证预填充、解码、并发、写盘、长期内存和全模型输出均无退化。direct对齐分支需要在string内整理数据，可能增加CPU开销；buffered默认路径的字节/错误一致不等于性能全项已测。保留此候选用于版本控制，不等于全局性能验收通过。未代发推理/性能测试，未启停、回退或调整其他变量。
+
+本请求原始证据logs/b21-physical-direct-preparation-20261019T084940803083/user-request-1-result.json、user-request-1-events.jsonl、raw.log、resource-samples.jsonl。所有本轮运行文件、CPU生成片段/构建配方和经验已冻结当前完整字节前缀快照，二进制保留原inode/副本并记录SHA；Git跟踪完整[证据清单](request-observability-physical-direct-evidence-20261019.json)，原始文件不删改。10f167b2/005f059a/d380bf35的源码与测试已提交，此阶段仅提交实测、边界和回退留档。
