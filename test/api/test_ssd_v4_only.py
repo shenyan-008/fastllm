@@ -72,16 +72,80 @@ class V4OnlyStartup(unittest.TestCase):
                 pp.build_identity("unused", {}, "unused", storage_format=3)
             model.assert_not_called()
 
-    def test_capacity_and_restore_defaults_preserved(self):
+    def test_source_defaults_keep_capacity_controls_explicit(self):
         args = self.args()
         self.assertEqual(args.tokens, -1)
         self.assertEqual(args.max_context_length, -1)
-        self.assertEqual(pp.DEFAULT_DISK_BYTES, 256 << 30)
-        self.assertEqual(args.prefix_cache_disk_gb, 256.0)
+        self.assertEqual(pp.DEFAULT_DISK_BYTES, 128 << 30)
+        self.assertEqual(args.prefix_cache_disk_gb, 128.0)
         self.assertEqual(args.prefix_cache_restore_policy, "auto")
-        self.assertEqual(args.prefix_cache_checkpoint_interval, 1024)
-        self.assertEqual(args.prefix_cache_checkpoint_jobs, 2)
+        self.assertEqual(args.prefix_cache_checkpoint_interval, 256)
+        self.assertEqual(args.prefix_cache_checkpoint_jobs, 8)
         self.assertEqual(args.prefix_cache_host_limit_mb, 0)
+
+
+    def test_defaults_match_the_previous_explicit_deployment_profile(self):
+        defaults = self.args()
+        explicit = self.args(
+            "--prefix_cache_disk_gb", "128", "--prefix_cache_l2_gb", "4",
+            "--prefix_cache_storage_version", "4",
+            "--prefix_cache_checkpoint_interval", "256",
+            "--prefix_cache_checkpoint_jobs", "8")
+        for name in ("prefix_cache_disk_gb", "prefix_cache_l2_gb",
+                     "prefix_cache_storage_version", "prefix_cache_checkpoint_interval",
+                     "prefix_cache_checkpoint_jobs"):
+            with self.subTest(option=name):
+                self.assertEqual(getattr(defaults, name), getattr(explicit, name))
+        self.assertEqual(defaults.prefix_cache_l2_gb, 4.0)
+        self.assertIsNone(self.parser.parse_args(["unused-model"]).prefix_cache_dir)
+
+    def test_cli_overrides_survive_environment_export(self):
+        args = self.args(
+            "--tokens", "16384", "--max_context_length", "8192",
+            "--prefix_cache_disk_gb", "64", "--prefix_cache_l2", "on",
+            "--prefix_cache_l2_gb", "2", "--prefix_cache_checkpoint_interval", "512",
+            "--prefix_cache_checkpoint_jobs", "3")
+        self.assertEqual((args.tokens, args.max_context_length), (16384, 8192))
+        self.assertEqual(args.prefix_cache_disk_gb, 64.0)
+        self.assertEqual(args.prefix_cache_dir, "/unused/cache")
+        with patch.dict(os.environ, {
+                "FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL": "1024",
+                "FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS": "2"}, clear=True):
+            util.apply_prefix_cache_env(args)
+            self.assertEqual(os.environ["FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL"], "512")
+            self.assertEqual(os.environ["FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS"], "3")
+            self.assertEqual(os.environ["FASTLLM_PREFIX_CACHE_L2_HOST_KV_MB"], "2048")
+
+    def test_default_and_explicit_profiles_export_the_same_storage_settings(self):
+        profiles = (
+            self.args("--prefix_cache_l2", "on"),
+            self.args(
+                "--prefix_cache_l2", "on", "--prefix_cache_disk_gb", "128",
+                "--prefix_cache_l2_gb", "4", "--prefix_cache_storage_version", "4",
+                "--prefix_cache_checkpoint_interval", "256",
+                "--prefix_cache_checkpoint_jobs", "8"),
+        )
+        exports = []
+        keys = {"identity": "a" * 64, "family_identity": "b" * 64,
+                "target_identity": "c" * 64, "encoder_identity": "d" * 64,
+                "draft_identity": "none"}
+        for args in profiles:
+            with patch.dict(os.environ, {}, clear=True), \
+                    patch.object(pp, "build_identity", return_value={}), \
+                    patch.object(pp, "identity_keys", return_value=keys), \
+                    patch.object(pp, "_native_manifest_function", return_value=lambda _: 1):
+                util.apply_prefix_cache_env(args)
+                pp.configure_persistent_prefix(args, True, "unused", native())
+                exports.append({name: os.environ[name] for name in (
+                    "FASTLLM_PREFIX_CACHE_DISK_BYTES",
+                    "FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL",
+                    "FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS",
+                    "FASTLLM_PREFIX_CACHE_L2_HOST_KV_MB")})
+        self.assertEqual(exports[0], exports[1])
+        self.assertEqual(exports[0]["FASTLLM_PREFIX_CACHE_DISK_BYTES"], str(128 << 30))
+        self.assertEqual(exports[0]["FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL"], "256")
+        self.assertEqual(exports[0]["FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS"], "8")
+
 
 
 if __name__ == "__main__":

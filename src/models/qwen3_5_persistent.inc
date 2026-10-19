@@ -102,30 +102,22 @@ class Qwen35PersistentCache {
         if (gpuFloor <= b.base) return b.base;
         return gpuFloor < b.usableCeiling ? gpuFloor : b.usableCeiling;
     }
-    // 可恢复检查点的长度间隔：**默认 1024**（2026-10-05 复核 S5 要求由 256 上调），可用
-    // FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL 覆盖。
-    // 依据（联网调研，见 evidence/machine-accept-20261001/FIX-PLAN-long-context.md 第 4 节）：
-    //   vLLM 16 token/块、TensorRT-LLM 32 token/块、SGLang HiCache page 建议 64、
-    //   LMCache 256 token/chunk（一个 chunk 一个文件）、Mooncake 512 token/块。
-    // 我方状态约 3.3–3.6 KB/token ⇒ 1024 token 一条 ≈ 3.5 MB（仍是 256-token 块网格的整数倍）：
-    //   · 远低于单条记录 16 MiB 上限（不触发 v4_record_payload_bounds）；
-    //   · 检查点数量相对 256 之间隔降为 1/4 ⇒ PREPARE/COMMIT/元数据与 fsync 次数降为 1/4，
-    //     换来更高吞吐；代价是恢复粒度变粗（一个检查点损坏最多损失 1024 token）。
-    //   · 256 是 2026-10-02 为"细粒度恢复"选的；复核判定细粒度收益不抵写放大，故上调。
+    // Default source profile: checkpoint every 256 tokens; explicit positive
+    // FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL overrides it at startup.
     static int CheckpointInterval() {
         static const int value = [] {
             const char *text = std::getenv("FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL");
             const int parsed = text != nullptr ? std::atoi(text) : 0;
-            return parsed > 0 ? parsed : 1024;
+            return parsed > 0 ? parsed : 256;
         }();
         return value;
     }
-    // 同时排队的完整快照上限：默认 2，可用 FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS 覆盖
+    // Default maximum queued full snapshots: 8; explicit environment overrides it.
     static int CheckpointJobsLimit() {
         static const int value = [] {
             const char *text = std::getenv("FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS");
             const int parsed = text != nullptr ? std::atoi(text) : 0;
-            return parsed > 0 ? parsed : 2;
+            return parsed > 0 ? parsed : 8;
         }();
         return value;
     }
@@ -301,7 +293,7 @@ class Qwen35PersistentCache {
     Qwen3_5Model *model;
     std::string directory, baseFamily, encoderIdentity, configuredIdentity, draftIdentity, policy, startupManifest;
     int restoreTimeoutMs = 100000;
-    uint64_t diskLimit = uint64_t(256) << 30;
+    uint64_t diskLimit = uint64_t(128) << 30;
     std::shared_ptr<DiskPrefixCache> store;
     std::shared_ptr<DiskPrefixCache> imageStore;
     std::string identity, family;

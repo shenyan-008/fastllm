@@ -1,5 +1,7 @@
 # 当前请求观测状态（2026-10-19）
 
+> 2026-10-19 source defaults update: SSD 128 GiB / L2 4 GiB / v4 / checkpoint 256 / jobs 8 are source defaults; explicit CLI override remains available. See [default profile](docs/prefix-cache-source-defaults-20261019.md). The earlier d63023ef build remains a separate frozen release; a new build is required before omitting its flags.
+
 > 2026-10-19 本地主线合并：全部当前已接受改动以 9207bc9c 为合入源，主线工作树为 /mnt/nvme/LLM/0925/fastllm-master-b21-20261019（master）；原构建来源工作树保留。合并与恢复点见[主线合并记录](docs/request-observability-master-merge-20261019.md)。本次仅本地 Git，不更改运行服务。
 
 > 默认策略：日常运行关闭O_DIRECT、允许系统页缓存；未设置变量等效0。开发物理直读测试才显式选择1；用户部署入口无参数强制0，--direct-io才为1。本次未变更运行中服务。

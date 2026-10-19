@@ -613,12 +613,12 @@ def apply_prefix_cache_env(args):
         ("prefix_cache_snapshot_interval_pages", "FASTLLM_PREFIX_CACHE_SNAPSHOT_INTERVAL_PAGES"),
         ("prefix_cache_snapshot_max_per_request", "FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_PER_REQUEST"),
         ("prefix_cache_snapshot_max_records", "FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS"),
-        # 可恢复检查点的长度间隔(token)：默认 1024（源码默认），传 >0 覆盖
+        # 可恢复检查点的长度间隔(token)：默认 256，传 >0 覆盖
         ("prefix_cache_checkpoint_interval", "FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL"),
         # 主机侧内存预算(MiB)：显式设置则精确使用；不设置时下界 2048 MiB，上界由机器可用内存决定
         # （MemAvailable−4096 MiB），**可能超过 8192 MiB**（实测 25748 MiB）【2026-10-05 R11 更正】
         ("prefix_cache_host_limit_mb", "FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB"),
-        # 同时排队的完整快照上限：默认 2（与源码 CheckpointJobsLimit() 一致）
+        # 同时排队的完整快照上限：默认 8（与源码 CheckpointJobsLimit() 一致）
         ("prefix_cache_checkpoint_jobs", "FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS"),
         # SSD 请求等待上限：默认 100 秒；部署命令显式传值时覆盖默认值
         ("prefix_cache_restore_timeout_ms", "FASTLLM_PREFIX_CACHE_RESTORE_TIMEOUT_MS"),
@@ -990,8 +990,8 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument("--prefix_cache_dir", "--prefix-cache-dir", default=None,
                         help="Qwen3.5/Qwen3.8 SSD cache directory; Qwen targets default to the v4 XDG cache root")
     parser.add_argument("--prefix_cache_disk_gb", "--prefix-cache-disk-gb",
-                        type=float, default=256.0,
-                        help="SSD quota in GiB (default 256 GiB)")
+                        type=float, default=128.0,
+                        help="SSD quota in GiB (default 128 GiB)")
     parser.add_argument("--prefix_cache_restore_policy", "--prefix-cache-restore-policy",
                         choices=("auto", "always", "never"), default="auto",
                         help="SSD 恢复策略：auto/always 在本地未命中且 SSD 明确命中时挂起请求、后台读取；never 禁止 SSD 读取（不影响写入）")
@@ -1003,14 +1003,14 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument("--prefix_cache_l2_gb", "--prefix-cache-l2-gb", type=float, default=4.0,
                         help="L2 主机 KV 容量（GiB），仅在 --prefix_cache_l2 on 时使用")
     parser.add_argument("--prefix_cache_checkpoint_interval", "--prefix-cache-checkpoint-interval",
-                        dest = "prefix_cache_checkpoint_interval", type = int, default = 1024,
-                        help = "可恢复检查点的长度间隔(token)，默认 1024；对应 FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL")
+                        dest = "prefix_cache_checkpoint_interval", type = int, default = 256,
+                        help = "可恢复检查点的长度间隔(token)，默认 256；对应 FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL")
     parser.add_argument("--prefix_cache_host_limit_mb", "--prefix-cache-host-limit-mb",
                         dest = "prefix_cache_host_limit_mb", type = int, default = 0,
                         help = "主机侧内存预算(MiB)；0 表示按可用内存动态扩张")
     parser.add_argument("--prefix_cache_checkpoint_jobs", "--prefix-cache-checkpoint-jobs",
-                        dest = "prefix_cache_checkpoint_jobs", type = int, default = 2,
-                        help = "同时排队的完整快照上限，默认 2；对应 FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS")
+                        dest = "prefix_cache_checkpoint_jobs", type = int, default = 8,
+                        help = "同时排队的完整快照上限，默认 8；对应 FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS")
     parser.add_argument("--prefix_cache_snapshot_interval_pages", "--prefix-cache-snapshot-interval-pages",
                         dest = "prefix_cache_snapshot_interval_pages", type = int, default = -1,
                         help = "前缀缓存快照间隔页数，对应 FASTLLM_PREFIX_CACHE_SNAPSHOT_INTERVAL_PAGES")
@@ -1445,13 +1445,13 @@ def make_normal_llm_model(args, startup_progress = None):
                     if not getattr(args, "prefix_cache_dir", None):
                         args.prefix_cache_dir = _default_prefix_cache_dir()
                     if getattr(args, "prefix_cache_disk_gb", None) is None:
-                        args.prefix_cache_disk_gb = 256.0
+                        args.prefix_cache_disk_gb = 128.0
                     if getattr(args, "prefix_cache_restore_policy", None) is None:
                         args.prefix_cache_restore_policy = "auto"
                     if getattr(args, "prefix_cache_checkpoint_interval", -1) <= 0:
-                        args.prefix_cache_checkpoint_interval = 1024
+                        args.prefix_cache_checkpoint_interval = 256
                     if getattr(args, "prefix_cache_checkpoint_jobs", -1) <= 0:
-                        args.prefix_cache_checkpoint_jobs = 2
+                        args.prefix_cache_checkpoint_jobs = 8
                     if getattr(args, "prefix_cache_host_limit_mb", -1) < 0:
                         args.prefix_cache_host_limit_mb = 0
             is_glm5_next_model = (
