@@ -21,3 +21,14 @@
 用户请求后，以native完整恢复tokens/total_ms计速度，20K门槛保持。必须同时核对L3→L1、io_mode=direct、实际direct_read_bytes/calls及进程read_bytes和设备扇区；无对应证据不宣布物理验收。只复用唯一记录的内部去重机制，不强制重复读已验证记录制造IO。直读失败、启动失败或未达20K均如实报告并停下，不自动回退/重启/调参。当前运行候选67913/894a3182在生产构建和部署前保持原样。
 
 准备期间两次脚本错误已留档：先前初始化入口定位错误在写源码之前停止；更早未相关部署错误按各自原始日志保留。本阶段只有源码和CPU记录验证，尚无新生产直读实测结果。
+
+
+## 2026-10-19 09:09 +08 显式物理直读已部署，等待用户请求
+
+用户要求“立刻马上重启，必须是直读测试”。保留10f167b2/005f059a，新增d380bf35 opt-in FASTLLM_PREFIX_CACHE_DIRECT_IO=1：v4记录O_DIRECT，4096对齐，遇错不回落buffered，摘要/格式不变。一次CPU批次110记录控制+36区间控制通过；实际FD标志/对齐/不回落/热文件物理读均核验。仅文件级探针，无GPU或模型推理测试；证据见下述run CPU-RESULT.json。
+
+后台SM75/-j36生产构建通过，error0；只重编一个单元，编译器峰值1，不全量重编制造线程数。运行时代码d380bf35fde1ea5e535041161ec2f731ea437adc，库85b6b417788eab85c62f84cc1fbd54834a3fdac74ad36e92d27792e614dc61b1。旧候选894a3182已cp验SHA并mv保inode，确认用户请求空闲后旧服务67913停止一次，新服务110577启动一次；监控110595每2秒、3600秒。8080 PID归属、/v1/models200、加载库SHA/inode、KV818688、raw/server无ANSI及环境/直读启动声明核验通过。代理推理请求0，未清页缓存，未GPU复位/重启，未自行回退。
+
+物理20K未验收：历史19728.365及22690.640属于热/混合诊断，不能冒充物理盘速度。待用户初次L3请求后核对io_mode=direct、direct_read_calls/bytes、进程物理read_bytes与NVMe扇区，再按native完整恢复tokens/total_ms评判；不代发或自动重复测试。
+
+本轮原始证据logs/b21-physical-direct-preparation-20261019T084940803083/（CPU/BUILD-RESULT.json、deployment-command.json、ready-loaded-service.json、raw.log、resource-samples.jsonl），实现和复验范围见本页。源码runtime提交与后续docs-only HEAD须区分。

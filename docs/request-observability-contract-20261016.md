@@ -1398,3 +1398,14 @@ T0 结果（357.5 MB 隔离副本，只读）：读取 `load_ms` 基线 478.2 �
 物理读盘宽包围UTC15:20:04.634106→15:20:13.371695：进程read_bytes98304B，NVMe192扇区=98304B，rchar4762457624B、verified_payload4169931555B；载荷几乎全部系统页缓存。上一条候选物理394874880B，所以不能当相同冷/热，更不能说冷SSD已达19728。跨事件单调时间约6226.669ms与total6228.595ms计时边界略有差别，tokens/total算19728.365707与native值在显示精度内一致，未混入L1速度或输出速度。
 
 原始证据logs/b21-metadata-deploy-20261018T1511Z/user-request-1-result.json、user-request-1-events.jsonl、raw.log与2秒监控。服务420430/监控420433保持，未发额外推理、未构建/重启/回退。CPU111进程非退化范围与preJSON残差仍按上一节，不把这次status=ok当完整模型语义/预填充/解码/并发/写盘全局保证。
+
+
+## 2026-10-19 09:09 +08 显式物理直读已部署，等待用户请求
+
+用户要求“立刻马上重启，必须是直读测试”。保留10f167b2/005f059a，新增d380bf35 opt-in FASTLLM_PREFIX_CACHE_DIRECT_IO=1：v4记录O_DIRECT，4096对齐，遇错不回落buffered，摘要/格式不变。一次CPU批次110记录控制+36区间控制通过；实际FD标志/对齐/不回落/热文件物理读均核验。仅文件级探针，无GPU或模型推理测试；证据见下述run CPU-RESULT.json。
+
+后台SM75/-j36生产构建通过，error0；只重编一个单元，编译器峰值1，不全量重编制造线程数。运行时代码d380bf35fde1ea5e535041161ec2f731ea437adc，库85b6b417788eab85c62f84cc1fbd54834a3fdac74ad36e92d27792e614dc61b1。旧候选894a3182已cp验SHA并mv保inode，确认用户请求空闲后旧服务67913停止一次，新服务110577启动一次；监控110595每2秒、3600秒。8080 PID归属、/v1/models200、加载库SHA/inode、KV818688、raw/server无ANSI及环境/直读启动声明核验通过。代理推理请求0，未清页缓存，未GPU复位/重启，未自行回退。
+
+物理20K未验收：历史19728.365及22690.640属于热/混合诊断，不能冒充物理盘速度。待用户初次L3请求后核对io_mode=direct、direct_read_calls/bytes、进程物理read_bytes与NVMe扇区，再按native完整恢复tokens/total_ms评判；不代发或自动重复测试。
+
+本轮原始证据logs/b21-physical-direct-preparation-20261019T084940803083/（CPU/BUILD-RESULT.json、deployment-command.json、ready-loaded-service.json、raw.log、resource-samples.jsonl），实现和复验范围见[物理直读模式](request-observability-physical-direct-20261019.md)。源码runtime提交与后续docs-only HEAD须区分。
