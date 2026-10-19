@@ -8,8 +8,10 @@
 #include "baseblock.h"
 #include "template.h"
 #include "utils/multimodal_prefix_cache.h"
+#include "utils/native_generation_metrics.h"
 
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -71,11 +73,36 @@ namespace fastllm {
         Tier tier = None;
         uint64_t requestId = 0, loadedBytes = 0;
         int candidateTokens = 0, cachedTokens = 0;
-        double readMs = 0, restoreMs = 0, totalMs = 0;
+        double lookupMs = 0, readMs = 0, restoreMs = 0, totalMs = 0;
         std::string reason;
     };
 
+    // Request-visible cache accounting. A segment is one source interval;
+    // promotion never creates a second effective hit for the same tokens.
+    struct PrefixCacheObservationSegment {
+        std::string sourceTier = "unknown";
+        std::string promotedTo = "NONE";
+        int sourceTokens = 0;
+        int effectiveReusedTokens = 0;
+        double lookupMs = -1.0;
+        double restoreMs = -1.0;
+        double readMiBS = -1.0;
+        double restoreTokensS = -1.0;
+    };
+
+    struct ResponseObservation {
+        uint64_t nativeHandle = 0;
+        int cachedInputTokens = 0;
+        int missedInputTokens = 0;
+        int outputTokens = 0;
+        std::vector<PrefixCacheObservationSegment> cacheSegments;
+    };
+
     struct ResponseContext {
+        // Integer handle is the native request correlation id used by the
+        // scheduler logs.  Python adds its public request id to the same
+        // lifecycle, so concurrent requests remain distinguishable.
+        uint64_t requestId = 0;
         bool isEnding = false; // 代表这个请求已经处理完成了，不需要再forward了，但生成的token可能还没有被fetch
         bool isAbort = false; // 代表这个请求被中断了，也就是说不会再有人来fetch它了，那么推理完之后就可以删除这个请求了
         
@@ -89,11 +116,14 @@ namespace fastllm {
         std::vector<int> prefixCachePositionIds;
         std::vector<std::string> prefixCacheBasePageKeys;
         std::string prefixCacheProvenance;
+        bool HasMultimodalPrefixIdentity() const {
+            return !multimodalInput.empty() || !multimodalPrefixSpans.empty();
+        }
         bool CanUsePagedPrefixCache() const {
-            return multimodalInput.empty() || !prefixCachePageKeys.empty();
+            return !HasMultimodalPrefixIdentity() || !prefixCachePageKeys.empty();
         }
         const std::vector<std::string> *PrefixCachePageKeys() const {
-            return multimodalInput.empty() ? nullptr : &prefixCachePageKeys;
+            return HasMultimodalPrefixIdentity() ? &prefixCachePageKeys : nullptr;
         }
         std::queue <int> resultTokenQueue;
         std::queue <std::vector <float>*> resultLogits;
@@ -113,12 +143,37 @@ namespace fastllm {
         int cacheLen = 0;
         PrefixCacheRestoreStatus prefixRestore;
 
+        // One-second progress reporter state.  These counters are diagnostic
+        // only and never participate in scheduling or cache identity.
+        std::chrono::steady_clock::time_point progressLastReport;
+        int progressPrefillTokens = 0;
+        int progressDecodeTokens = 0;
+        NativeGenerationMetrics nativeGeneration;
+        int progressL1Tokens = 0;
+        int progressL2Tokens = 0;
+        int progressL3Tokens = 0;
+        double progressPrefixLookupMs = 0.0;
+        double progressPrefixRestoreMs = 0.0;
+        double progressSsdReadMiBS = 0.0;
+        double progressSsdRestoreTokensS = 0.0;
+        double progressVisionSsdMiBS = 0.0;
+        std::vector<PrefixCacheObservationSegment> cacheSegments;
+
         ~ResponseContext();
 
         void Init(int blocks, DataType dataType, DataType kvCacheDataType);
         void TryRecord(basellm *model);
         void TryRecordPagedCache(basellm *model);
     };
+
+    void RecordRequestNativeCommit(ResponseContext *context, bool prompt);
+    void RecordRequestNativeStep(ResponseContext *context, bool prompt, bool partial,
+                                 int tokens, uint64_t beginNs, uint64_t endNs,
+                                 uint64_t visionNs = 0);
+    void RecordRequestPrefillProgress(ResponseContext *context, int tokens);
+    void RecordRequestDecodeProgress(ResponseContext *context, int tokens);
+    void ReportRequestProgress(ResponseContext *context, const char *phase,
+                               bool force = false);
 
     struct ResponseContextDict {
         std::mutex locker;
@@ -447,6 +502,7 @@ namespace fastllm {
 
         virtual bool GetResponseStatistics(int handleId, int &cachedInputTokens,
                                            int &missedInputTokens, int &outputTokens);
+        virtual bool GetResponseObservation(int handleId, ResponseObservation &observation);
 
         virtual void AbortResponse(int handleId); // 中断handleId的请求
 

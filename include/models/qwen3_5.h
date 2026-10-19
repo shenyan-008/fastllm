@@ -544,7 +544,8 @@ namespace fastllm {
                                bool isVideo,
                                Data &features,
                                std::vector<std::vector<int>> &gridThwList,
-                               const Data *imageCacheKeys = nullptr);
+                               const Data *imageCacheKeys = nullptr,
+                               ResponseContext *context = nullptr);
         // Created only when an image request supplies cache keys and caching
         // is enabled. Text-only models never construct a cache pool.
         std::unique_ptr<ImageEmbeddingCache> imageEmbeddingCache;

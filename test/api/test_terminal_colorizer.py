@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+import io
+import sys
+from pathlib import Path
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "fastllm_pytools"))
+from terminal_colorizer import (
+    ANSI_RESET,
+    colorize_line,
+    process_lines,
+    strip_ansi,
+    user_line_allowed,
+)
+
+
+READY = "INFO:     Uvicorn running on http://0.0.0.0:8080\n"
+
+
+class TerminalColorizerTest(unittest.TestCase):
+    def test_event_line_is_colored_without_changing_plain_text(self):
+        line = "[fastllm-event] category=decode request=7 event=progress decode_tokens_s=3\n"
+        colored = colorize_line(line)
+        self.assertIn("\033[32m", colored)
+        self.assertEqual(strip_ansi(colored), line)
+
+    def test_unknown_line_stays_plain(self):
+        line = "ordinary server message\n"
+        self.assertEqual(colorize_line(line), line)
+
+    def test_log_stream_never_receives_ansi(self):
+        source = [
+            READY,
+            "[fastllm-event] category=error request=9 event=failed\n",
+            "plain\n",
+        ]
+        log = io.StringIO()
+        terminal = io.StringIO()
+        process_lines(source, log, terminal, "user")
+        self.assertNotIn("\033[", log.getvalue())
+        self.assertIn("\033[31m", terminal.getvalue())
+        self.assertEqual(log.getvalue(), "".join(source))
+        self.assertTrue(terminal.getvalue().startswith(READY))
+        self.assertIn("Error: failed", strip_ansi(terminal.getvalue()))
+        self.assertNotIn("plain\n", terminal.getvalue())
+
+    def test_off_mode_is_plain_passthrough(self):
+        source = [
+            "[fastllm-event] category=error request=9 event=failed\n",
+            "plain\n",
+        ]
+        log = io.StringIO()
+        terminal = io.StringIO()
+        process_lines(source, log, terminal, "off")
+        self.assertEqual(log.getvalue(), "".join(source))
+        self.assertEqual(terminal.getvalue(), "".join(source))
+
+    def test_debug_keeps_startup_plain_until_uvicorn_ready(self):
+        source = [
+            "[Fastllm] loading model\n",
+            "INFO:     Uvicorn running on http://0.0.0.0:8080 (Press CTRL+C to quit)\n",
+            "[fastllm-event] category=error request=9 event=failed\n",
+        ]
+        log = io.StringIO()
+        terminal = io.StringIO()
+        process_lines(source, log, terminal, "debug")
+        self.assertEqual(strip_ansi(terminal.getvalue()), log.getvalue())
+        self.assertNotIn("\033[", terminal.getvalue().split(source[1])[0])
+        self.assertIn("\033[", terminal.getvalue().split(source[1], 1)[1])
+
+    def test_raw_stream_preserves_every_plain_line(self):
+        source = [
+            "startup\033[31m-red\033[0m\n",
+            "INFO:     Uvicorn running on http://0.0.0.0:8080\n",
+            "[fastllm-event] source=native category=output request=1 event=request_finished\n",
+        ]
+        log = io.StringIO()
+        raw = io.StringIO()
+        process_lines(source, log, None, "debug", raw)
+        self.assertEqual(raw.getvalue(), strip_ansi("".join(source)))
+        self.assertNotIn("\033[", log.getvalue())
+
+    def test_user_mode_filters_internal_lines(self):
+        self.assertTrue(user_line_allowed(
+            "[fastllm-event] category=cache request=1 event=cache_result source_tier=L1\n"))
+        self.assertTrue(user_line_allowed(
+            "[fastllm-event] seq=1 timestamp_monotonic_ns=2 "
+            "category=output request=1 event=first_token\n"))
+        self.assertTrue(user_line_allowed(
+            "INFO:     Uvicorn running on http://0.0.0.0:8080\n"))
+        self.assertFalse(user_line_allowed("[Qwen3.5 DFlash2] pos_accept_rate=[80%]\n"))
+        self.assertFalse(user_line_allowed("[Decode] alive = 1, pending = 0\n"))
+
+    def test_user_mode_projects_only_terminal(self):
+        source = [
+            READY,
+            "[Qwen3.5 DFlash2] pos_accept_rate=[80%]\n",
+            "[fastllm-event] source=native category=output request=1 event=native_first_token ttft_ms=10\n",
+        ]
+        log = io.StringIO()
+        terminal = io.StringIO()
+        process_lines(source, log, terminal, "user")
+        self.assertIn("pos_accept_rate", log.getvalue())
+        self.assertNotIn("pos_accept_rate", terminal.getvalue())
+        self.assertIn("event=native_first_token", log.getvalue())
+        self.assertIn("\033[", terminal.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2324,19 +2324,35 @@ target_link_libraries(fastllm_tools PRIVATE fastllm)
 set(FASTLLM_PSTATE_PYTOOLS_DIR "${CMAKE_BINARY_DIR}/tools/ftllm")
 set(FASTLLM_PSTATE_PYTOOLS_OUTPUTS
     "${FASTLLM_PSTATE_PYTOOLS_DIR}/server.py"
-    "${FASTLLM_PSTATE_PYTOOLS_DIR}/pstate_controller.py")
+    "${FASTLLM_PSTATE_PYTOOLS_DIR}/pstate_controller.py"
+    "${FASTLLM_PSTATE_PYTOOLS_DIR}/request_progress.py"
+    "${FASTLLM_PSTATE_PYTOOLS_DIR}/terminal_colorizer.py"
+    "${FASTLLM_PSTATE_PYTOOLS_DIR}/openai_server/fastllm_completion.py")
 add_custom_command(
     OUTPUT ${FASTLLM_PSTATE_PYTOOLS_OUTPUTS}
     COMMAND ${CMAKE_COMMAND} -E make_directory "${FASTLLM_PSTATE_PYTOOLS_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${FASTLLM_PSTATE_PYTOOLS_DIR}/openai_server"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/server.py"
             "${FASTLLM_PSTATE_PYTOOLS_DIR}/server.py"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/pstate_controller.py"
             "${FASTLLM_PSTATE_PYTOOLS_DIR}/pstate_controller.py"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/request_progress.py"
+            "${FASTLLM_PSTATE_PYTOOLS_DIR}/request_progress.py"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/terminal_colorizer.py"
+            "${FASTLLM_PSTATE_PYTOOLS_DIR}/terminal_colorizer.py"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/openai_server/fastllm_completion.py"
+            "${FASTLLM_PSTATE_PYTOOLS_DIR}/openai_server/fastllm_completion.py"
     DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/server.py"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/pstate_controller.py")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/pstate_controller.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/request_progress.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/terminal_colorizer.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/openai_server/fastllm_completion.py")
 add_custom_target(fastllm_pstate_pytools_copy
     DEPENDS ${FASTLLM_PSTATE_PYTOOLS_OUTPUTS})
 add_dependencies(fastllm_tools fastllm_pstate_pytools_copy)

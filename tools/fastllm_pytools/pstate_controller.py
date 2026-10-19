@@ -8,17 +8,76 @@ model and CUDA context resident. The feature is disabled unless
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import ctypes
 import logging
 import os
+import secrets
 import subprocess
 import threading
 import time
 import urllib.request
-from typing import Mapping
+from typing import Callable, Mapping
+
+from .request_progress import next_observation_sequence
 
 logger = logging.getLogger(__name__)
+
+
+def _observability_mode() -> str:
+    value = os.environ.get("FASTLLM_OBSERVABILITY_MODE", "off").strip().lower()
+    return value if value in {"off", "user", "debug"} else "off"
+
+_PSTATE_POLL_HEADER = "X-Fastllm-Pstate-Poll"
+# A per-process marker distinguishes our poll from other localhost clients.
+_PSTATE_POLL_TOKEN = secrets.token_hex(32)
+_quiet_pstate_access = contextvars.ContextVar("quiet_pstate_access", default=False)
+
+
+class _PStateAccessLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not _quiet_pstate_access.get()
+
+
+def install_pstate_access_log_filter() -> None:
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _PStateAccessLogFilter) for f in access_logger.filters):
+        access_logger.addFilter(_PStateAccessLogFilter())
+
+
+class PStateAccessLogMiddleware:
+    """Silence only successful self-polls, at Uvicorn's response-start send."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        client = scope.get("client")
+        own_poll = (
+            scope["type"] == "http"
+            and scope.get("method") == "GET"
+            and scope.get("path") == "/metrics"
+            and client is not None
+            and client[0] in ("127.0.0.1", "::1")
+            and (_PSTATE_POLL_HEADER.lower().encode("ascii"),
+                 _PSTATE_POLL_TOKEN.encode("ascii")) in scope.get("headers", ())
+        )
+        if not own_poll:
+            return await self.app(scope, receive, send)
+
+        async def quiet_send(message):
+            if message["type"] == "http.response.start" and message["status"] == 200:
+                token = _quiet_pstate_access.set(True)
+                try:
+                    await send(message)
+                finally:
+                    _quiet_pstate_access.reset(token)
+            else:
+                await send(message)
+
+        await self.app(scope, receive, quiet_send)
+
 
 _TRUE_VALUES = frozenset(("1", "true", "yes", "on", "pstate"))
 _FALSE_VALUES = frozenset(("0", "false", "no", "off", ""))
@@ -282,8 +341,13 @@ class NvApiPStateBackend:
 class PStateController:
     """Switch between driver-auto and an idle P8-capable state range."""
 
-    def __init__(self, config: PStateConfig) -> None:
+    def __init__(
+        self,
+        config: PStateConfig,
+        sequence_provider: Callable[[], int | None] | None = None,
+    ) -> None:
         self.config = config
+        self._sequence_provider = sequence_provider
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._backend: NvApiPStateBackend | None = None
@@ -297,6 +361,7 @@ class PStateController:
         self._warned_metrics = False
         self._warned_util = False
         self._started = False
+        self._ready = False
 
     @property
     def started(self) -> bool:
@@ -305,6 +370,24 @@ class PStateController:
     @property
     def mode(self) -> str | None:
         return self._mode
+
+    @property
+    def ready(self) -> bool:
+        return self._ready
+
+    def mark_ready(self) -> None:
+        """Allow structured P-State events after Uvicorn announces readiness."""
+
+        self._ready = True
+
+    def _structured_event(self, event: str, fields: str) -> str:
+        seq = next_observation_sequence(self._sequence_provider)
+        return (
+            f"[fastllm-event] seq={seq} "
+            f"timestamp_monotonic_ns={time.monotonic_ns()} "
+            "source=python category=pstate request=controller native_handle=none "
+            f"event={event} {fields}"
+        )
 
     def pstate_for_mode(self, mode: str) -> int:
         if mode not in ("active", "idle"):
@@ -336,13 +419,23 @@ class PStateController:
         )
         self._thread.start()
         self._started = True
-        logger.info(
-            "FastLLM P-State controller enabled: gpus=%s idle=%ss confirm=%ss util<%s%%",
-            self.config.gpu_ids,
-            self.config.idle_timeout_s,
-            self.config.confirm_s,
-            self.config.util_threshold,
-        )
+        if not self._ready or _observability_mode() == "off":
+            logger.info(
+                "FastLLM P-State controller enabled: gpus=%s idle=%ss confirm=%ss util<%s%%",
+                self.config.gpu_ids,
+                self.config.idle_timeout_s,
+                self.config.confirm_s,
+                self.config.util_threshold,
+            )
+        else:
+            logger.info(self._structured_event(
+                "pstate_enabled",
+                "gpus=%s idle=%ss confirm=%ss util<%s%%" % (
+                    self.config.gpu_ids,
+                    self.config.idle_timeout_s,
+                    self.config.confirm_s,
+                    self.config.util_threshold,
+                )))
         return True
 
     def stop(self) -> None:
@@ -359,6 +452,7 @@ class PStateController:
                     backend.close()
             self._mode = None
         self._started = False
+        self._ready = False
 
     def notify_request(self) -> None:
         """Reset idle state and synchronously restore driver-auto mode."""
@@ -379,7 +473,11 @@ class PStateController:
             pstate = self.pstate_for_mode(mode)
             self._backend.set_pstate(pstate)
             self._mode = mode
-            logger.info("FastLLM P-State mode=%s pstate=%s", mode, pstate)
+            if not self._ready or _observability_mode() == "off":
+                logger.info("FastLLM P-State mode=%s pstate=%s", mode, pstate)
+            else:
+                logger.info(self._structured_event(
+                    "pstate_mode", "mode=%s pstate=%s" % (mode, pstate)))
 
     def _run(self) -> None:
         while not self._stop.wait(self.config.poll_s):
@@ -449,7 +547,11 @@ class PStateController:
 
     def _fetch_metrics(self) -> dict[str, float] | None:
         try:
-            with urllib.request.urlopen(self.config.metrics_url, timeout=2.0) as response:
+            request = urllib.request.Request(
+                self.config.metrics_url,
+                headers={_PSTATE_POLL_HEADER: _PSTATE_POLL_TOKEN},
+            )
+            with urllib.request.urlopen(request, timeout=2.0) as response:
                 return parse_metrics(response.read().decode("utf-8", "replace"))
         except (OSError, ValueError):
             return None

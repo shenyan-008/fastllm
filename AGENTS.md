@@ -4,7 +4,7 @@
 
 ### Available skills
 
-- git-commit-zh-split: 当用户要求提交代码、整理提交、准备 commit、拆分 commit、push，或指定提交与推送规范时使用。默认使用中文提交信息，将差异较大的改动拆分为多个提交；推送前先执行 fetch、stash、rebase、stash pop，再 push。 (file: /home/tf/codexworkspace/fastllm3/fastllm/.codex/skills/git-commit-zh-split/SKILL.md)
+- git-commit-zh-split: 当用户要求提交代码、整理提交、准备 commit、拆分 commit、push，或指定提交与推送规范时使用。默认使用中文提交信息，将差异较大的改动拆分为多个提交；推送前先执行 fetch、stash、rebase、stash pop，再 push。 (file: /mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015/.codex/skills/git-commit-zh-split/SKILL.md)
 - fastllm-triton-ops: 当需要在 FastLLM CUDA 后端添加、扩展、调试、验证或测速 Triton 生成的算子时使用，覆盖 Python 编译服务、cubin 缓存、C++ fallback 接入和验证流程。 (file: /root/github/newgit2/fastllm/.codex/skills/fastllm-triton-ops/SKILL.md)
 
 ### How to use skills
@@ -35,4 +35,51 @@
 - **禁止**为了调试/定位/回归去跑 147456 / 256000 这类长跑（浪费机时与电）。
 - 长跑（真实配置完整跑）**只允许用于最终验收，且只允许一次**；若验收失败，先回 T0/T1 复现定位，不许直接再跑一次长跑。
 - 详细配方与来历见 `/mnt/nvme/LLM/0925/EXPERIENCE.md`（`死点可前移公式` / `死点压缩配方` / `分层测试策略`）。
+## 固定目录规范（强制，用户 2026-10-13 指定）
 
+- **构建目录固定为** `/mnt/nvme/LLM/0925/build`。所有 CMake build tree、编译产物和构建临时文件都必须位于该目录下；不得在 `fastllm` 源码目录或其他路径创建、复用构建目录。
+- **日志目录固定为** `/mnt/nvme/LLM/0925/logs`。构建日志、服务日志、测试日志、监控输出、命令记录和验收报告等运行产物统一写入该目录或其子目录；不得把新日志写入源码树、`build` 或其他临时位置。
+- **实机测试数据固定使用** `/mnt/nvme/LLM/0925/测试` 下的数据。实机测试的 prompt、样本、请求输入和基准数据必须从该目录读取；不得临时改用其他目录中的同类数据替代。
+- **启用 SSD 缓存时，缓存根目录固定为** `/mnt/nvme/LLM/0925/SSD`。`--prefix_cache_dir` 以及其他 SSD/磁盘缓存路径必须指向该目录或其专用子目录（例如 `/mnt/nvme/LLM/0925/SSD/<run-name>`）；不得使用 `runtime`、`/tmp`、源码树、`build` 或项目外路径存放启用中的 SSD 缓存。
+- 新建运行目录时应保留四个根目录的用途边界：构建只进 `build`，日志只进 `logs`，实机输入只从 `测试` 取，SSD 缓存只进 `SSD`。已有历史证据不迁移、不覆盖；后续命令和脚本按本规范执行。
+
+## 行动留痕规范（强制，用户 2026-10-13 指定）
+
+- **每一次行动都必须实时落盘留痕**：执行命令、读取或修改文件、构建、启动或停止服务、测试、监控、清理和失败退出，都必须在行动发生时写入 `/mnt/nvme/LLM/0925/logs` 下对应的日志或 `actions.jsonl`；禁止事后补记、补造、回填或凭记忆重建记录。
+- **先记录、后执行**：涉及实机测试、构建、服务启动、缓存读写或任何会改变现场的操作，必须先落盘记录完整命令、工作目录、时间、分支/提交、构建目录、日志路径、GPU 映射、环境变量和预期结果，再执行；执行结束后立即追加真实退出码、停止原因、结果和资源收尾状态。
+- **测试数据必须单独记录来源**：每次测试都要实时记录实际读取的 `/mnt/nvme/LLM/0925/测试` 文件路径、文件大小、修改时间、SHA256、编码或解析方式、请求/样本范围及生成的输入清单。禁止先运行测试再补记数据来源，禁止用未记录或其他目录的数据替代。
+- **证据只认原始记录**：日志、命令记录、输入哈希、stdout/stderr、退出码和资源快照必须保留原始内容；失败、取消、中断、超时和未完成动作也必须即时记录，不得删除、覆盖或改写以后的历史记录。
+- **记录失败即停止相关动作**：如果动作前的留痕写入失败、日志路径不可用、测试数据哈希无法取得或记录与实际命令不一致，必须拒绝执行该动作，先修复记录链路；不得执行后再补救。
+## 请求观测任务：唯一权威入口（2026-10-17）
+
+唯一方案与当前证据：[docs/request-observability-contract-20261016.md](docs/request-observability-contract-20261016.md)。当前接续看27节，未闭环计数25节，最近实现/构建26节；旧章节保留历史时态。
+
+- 当前优先B21性能P0：用户117760-token实测4269.352 tokens/s仍不够，按27节先CPU/T0自审读取和L1发布瓶颈，不因相对旧版改善关闭或自行降低阈值。
+- 产品/测试5e4b53c6已构建并有真实用户证据；B01/B02已修核心范围保持，其他完整矩阵与旧严格性能未闭环，当前总数16。
+- user来自完整debug/raw，颜色不动，native/Python callback/请求均速分源；下面严格投影规则保持。
+- 最新库、实际PID/映射、监控到期和原完整直接user命令见27节。接手再次只读核对，不自动启停；后台采样不等于AI实时分析。
+- SSE测速与reasoning/answer分账取消；旧+0.734%门禁不重试、不放宽。禁止修改受保护master/旧build、push/reset/clean、覆盖历史日志/SSD或长跑定位。
+
+当前源码与构建目录分离，构建时必须显式指定当前源码路径，沿用既有 Cache：
+
+```bash
+cd /mnt/nvme/LLM/0925/build/request-observability-20261016
+cmake -DCMAKE_CUDA_ARCHITECTURES=75 /mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015
+make -j36 fastllm_tools
+```
+
+任何动作先写 `/mnt/nvme/LLM/0925/logs/actions.jsonl`，源码自审查完成后才构建，失败或预见性失败立即报告并停止，不重试同一失败路径；阶段结束保存中文本地 Git checkpoint。
+
+## 请求观测 debug/raw-first 与 user 子集维护规则（2026-10-17）
+
+请求观测必须先维护唯一的 debug/raw 原始事实源，再维护 user 显示子集。`user` 永远是 `debug/raw` 的严格投影，不是第二套采集或统计实现。
+
+- 任何新增事件、字段、计数、计时、缓存层状态、Vision 状态、prefill、native decode、SSD 速度或错误信息，必须先在 native/Python debug/raw 中产生并验证；只有该字段已经出现在 debug/raw、来源和口径明确后，才允许把它加入 user 白名单。
+- 禁止在 user 侧新增独立事件、独立计数器、独立计时器、缓存查询、重新 tokenize、合计、推算、补零、猜测或 fallback。user 只能筛选已有事件和字段、改写标签并格式化终端副本；数值必须逐项复制对应 debug/raw 事件，事件先后顺序和既有颜色规则必须保留。
+- **禁止 user 独立修复/添加底层事件、数据或统计口径。新增必须先加 debug/raw，再加 user；修复必须先核对原生底层与 debug/raw，数据或计量错误先在该事实源修正和验证，禁止在 user 里另写修正逻辑。**
+- 如果用户要求的数值在 debug/raw 中不存在或不可靠，先停止 user 显示改动，先补 debug/raw 的真实产生和验证；数据不可用时 user 省略或显示 `unknown`，不得伪造。
+- debug/raw 必须无损保留完整事件、字段、来源、时间、公开 request id 和 native handle；user 可以隐藏调试字段，但不得删除、重排或改写 raw/debug 事实。相同事件的 user 去重只能发生在终端投影，不能改变 raw/debug。
+- user 的可读性改动必须同时补充“debug/raw 事件存在性、来源、原值、顺序、缺失值和颜色不变”测试；先通过 host/T0，再进行实机验证。禁止只测试 user 文本而不验证对应 debug/raw 原始事件。
+- 加载阶段在 off/user/debug 中都原样透传；ready 后 user 才启用投影。颜色只改变终端副本，server.log/raw 必须保持无 ANSI。
+- 维护顺序固定为：debug/raw 事件与字段实现 → debug/raw host/T0 验证 → user 严格子集投影 → user host/T0 验证 → 新库构建与实机验证。任何 user 新增显示都必须能在 debug/raw 中找到同源证据。
+- 完整合同：`/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015/docs/request-observability-contract-20261016.md`；本规则不能被 user 临时显示需求绕过。

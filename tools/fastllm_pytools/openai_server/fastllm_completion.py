@@ -31,6 +31,7 @@ from .protocal.anthropic_protocol import *
 from .structured_output import (prepare_structured_output,
                                 responses_response_format,
                                 validate_structured_output)
+from ..request_progress import RequestProgressReporter, observability_mode
 
 try:
     from ..generation_errors import PromptTooLongError
@@ -3078,6 +3079,9 @@ class FastLLmCompletion:
       finally:
           self._cleanup_temp_paths(media.temp_paths)
       self.conversation_handles[request_id] = handle
+      register = getattr(self.model, "register_request_observation", None)
+      if callable(register):
+          register(handle, request_id)
       response_statistics: Dict[str, int] = {}
       result_generator = self._stream_response_handle_with_statistics(
           handle, response_statistics)
@@ -3185,6 +3189,8 @@ class FastLLmCompletion:
           return self.create_error_response(str(e))
 
       request_id = f"fastllm-{self.model_name}-{random_uuid()}"
+      request_path = getattr(getattr(raw_request, "url", None), "path",
+                             "/v1/chat/completions")
       
       default_gen = self.model.default_generation_config
       top_p = request.top_p if request.top_p is not None else default_gen['top_p']
@@ -3313,6 +3319,9 @@ class FastLLmCompletion:
           self._cleanup_temp_paths(media.temp_paths)
       # Store the mapping between conversation ID and handle
       self.conversation_handles[request_id] = handle
+      register = getattr(self.model, "register_request_observation", None)
+      if callable(register):
+          register(handle, request_id)
       # logging.info(f"Created conversation: {request_id}, handle: {handle}")
       response_statistics: Dict[str, int] = {}
       result_generator = self._stream_response_handle_with_statistics(
@@ -3352,7 +3361,21 @@ class FastLLmCompletion:
     if handle is None or self.conversation_handles.get(request_id) != handle:
       return False
     self.conversation_handles.pop(request_id, None)
+    unregister = getattr(self.model, "unregister_request_observation", None)
+    if callable(unregister):
+      unregister(handle)
     return True
+
+  def _new_request_reporter(self, request_id: str, handle: Optional[int]):
+    provider = getattr(self.model, "next_observation_sequence", None)
+    return RequestProgressReporter(
+        request_id,
+        native_handle=handle,
+        mode=observability_mode(),
+        sequence_provider=provider if callable(provider) else None,
+        # Native cache_result is the authoritative user event. Python keeps
+        # the statistics for completion/usage but must not duplicate it.
+        emit_cache_events=False)
 
   def _abort_conversation_handle(
       self, request_id: str, handle: Optional[int]
@@ -3386,10 +3409,16 @@ class FastLLmCompletion:
       created_time = int(time.time())
       result = "" if emit_reasoning_content else ("<think>\n" if think else "")
       completion_tokens = 0
+      reporter = self._new_request_reporter(request_id, handle)
+      reporter.received(path="/v1/chat/completions")
       async for res in result_generator:
         res = self._normalize_model_delta(res)
         result += res
         completion_tokens += 1
+        reporter.observe_cache(response_statistics)
+        # Observe actual native counts; text deltas may contain multiple tokens
+        # or be a five-second prefill heartbeat with no generated token.
+        reporter.callback(response_statistics)
         if await raw_request.is_disconnected():
            print("is_disconnected!!!")
            self.model.abort_handle(handle)
@@ -3428,11 +3457,15 @@ class FastLLmCompletion:
       tool_call_info = self._parse_non_stream_tool_calls(
           result, request, finish_reason=finish_reason)
       if isinstance(tool_call_info, ErrorResponse):
+          reporter.finish(
+              status="tool_parse_error",
+              output_tokens=usage.completion_tokens or 0)
           if request_id in self.conversation_handles:
               del self.conversation_handles[request_id]
           return tool_call_info
 
       if tool_call_info.tools_called:
+          reporter.tool_call(len(tool_call_info.tool_calls))
           remember = getattr(self.model, "remember_deepseek_v41_tool_output", None)
           if callable(remember):
               remember(history_raw if emit_reasoning_content else result, tool_call_info.content,
@@ -3482,6 +3515,9 @@ class FastLLmCompletion:
           del self.conversation_handles[request_id]
           # logging.info(f"Removed completed conversation from tracking: {request_id}")
 
+      reporter.finish(
+          status="ok", output_tokens=usage.completion_tokens or 0)
+
       return response
 
   async def _structured_output_stream(self, stream, format_spec):
@@ -3529,6 +3565,8 @@ class FastLLmCompletion:
       stop_strings = self._normalize_stop_strings(request.stop)
       stop_filter_state = {"buffer": ""}
       stopped_by_stop_string = False
+      reporter = self._new_request_reporter(request_id, handle)
+      reporter.received(path="/v1/chat/completions")
 
       # TODO: 支持request.n 和 request.echo配置
       first_iteration = True
@@ -3589,6 +3627,8 @@ class FastLLmCompletion:
         tool_call_parser = (
             self._create_function_call_parser(request) if request.tools else None
         )
+        if tool_call_parser is not None:
+            reporter.tool_parser_selected(type(tool_call_parser).__name__)
         
         completion_tokens = 0
 
@@ -3620,6 +3660,9 @@ class FastLLmCompletion:
         async for res in result_generator:
             res = self._normalize_model_delta(res)
             completion_tokens += 1
+            reporter.observe_cache(response_statistics)
+            # Use native counts; empty prefill heartbeats are not output tokens.
+            reporter.callback(response_statistics)
             if remember:
                 history_raw_parts.append(res)
             delta_text = res
@@ -3682,6 +3725,8 @@ class FastLLmCompletion:
                         parse_result.diagnostics)
                     logging.warning("Invalid stream tool call suppressed: %s",
                                     diagnostics)
+                if parse_result.valid_tool_calls:
+                    reporter.tool_call(len(parse_result.valid_tool_calls))
                 if parse_result.content or parse_result.valid_tool_calls:
                     delta_message = DeltaMessage(
                         content = parse_result.content,
@@ -3886,9 +3931,14 @@ class FastLLmCompletion:
           logging.info(f"Abort failed streaming request: {request_id}")
         data = self.create_streaming_error_response(
             str(e), err_type = "context_length_exceeded" if isinstance(e, PromptTooLongError) else "BadRequestError")
+        reporter.finish(
+            status="error",
+            output_tokens=int(response_statistics.get("output_tokens", 0) or 0))
         yield f"data: {data}\n\n"
         await asyncio.sleep(0)
 
+      reporter.finish(
+          status="ok", output_tokens=usage.completion_tokens or 0)
       yield "data: [DONE]\n\n"
       await asyncio.sleep(0)
 

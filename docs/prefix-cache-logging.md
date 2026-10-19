@@ -9,6 +9,25 @@ ftllm server /path/to/model --prefix_cache_log_level info
 `--prefix-cache-log-level` 是同一参数的别名。也可以设置环境变量
 `FASTLLM_PREFIX_CACHE_LOG_LEVEL=info`；命令行参数优先。
 
+## 与请求观测模式分开
+
+`FASTLLM_PREFIX_CACHE_LOG_LEVEL` 只控制缓存内部日志；它不决定用户请求观测是否开启。
+请求观测使用独立模式：
+
+```text
+FASTLLM_OBSERVABILITY_MODE=off    # 默认，保持既有 FastLLM 终端输出
+FASTLLM_OBSERVABILITY_MODE=user   # 部署时显示统一请求/缓存/速度事件
+FASTLLM_OBSERVABILITY_MODE=debug  # 详细诊断写入 debug 日志
+```
+
+默认模式不产生新的 `[fastllm-event]` progress/cache 用户事件，也不自动启动终端着色器。
+`user` 模式只显示经过可靠性合同确认的缓存来源、有效复用 token、SSD 读取/恢复速度、预填充、
+首 token、输出、完成和错误。`debug` 模式才显示 DFlash 接受率、scheduler 状态、页池和逐阶段
+SSD tracing。无论模式如何，`server.log` 都保持纯文本、无 ANSI。
+
+在 L1/L2/L3 来源和恢复耗时完成可靠性验收之前，不能把通用的
+`cached_input_tokens` 标成 L1 命中，也不能把未知耗时打印成 `0`。
+
 | 级别 | 输出 |
 | --- | --- |
 | `info`（默认） | 简洁的缓存配置、启动预取完成、实际复用结果和未命中提示 |

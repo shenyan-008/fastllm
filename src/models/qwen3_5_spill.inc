@@ -92,11 +92,22 @@ static PrefixCachePageIdentity Qwen35LedgerPageIdentity(
         model->pagedCacheModelIdentity : runtimeNamespace;
     identity.family = model && !model->pagedCacheFamilyIdentity.empty() ?
         model->pagedCacheFamilyIdentity : runtimeNamespace;
+    // 2026-10-17（B21）：extraKey 是「每页一枚、被该页全部 manager 共享」的长语义键。
+    // 实测 CanonicalKey 平均 3966 B（provenance 与 media 各放一次原键），12.8 万身份的
+    // 提交准备阶段要 1.39 s。这里把 extraKey 固定成 SHA-256（64 hex）：256-bit 抗碰撞，
+    // 不同页/不同多模态 span 仍严格区分，只用于身份相等与键构造，不承载载荷语义。
+    // 用 thread_local 记忆化：Describe 里同一页连续 128 次调用只算一次摘要。
+    static thread_local std::string cachedExtraKey;
+    static thread_local std::string cachedExtraTag;
+    if (extraKey != cachedExtraKey) {
+        cachedExtraKey = extraKey;
+        cachedExtraTag = extraKey.empty() ? std::string() : DiskPrefixCache::Digest(extraKey);
+    }
     // Preserve the complete media/provenance key.  A node key is semantic
     // identity metadata, not payload; collapsing it to a node/base bit would
     // allow two multimodal spans to alias the same runtime page.
-    identity.provenance = extraKey.empty() ?
-        "runtime-paged-kv:base" : std::string("runtime-paged-kv:") + extraKey;
+    identity.provenance = cachedExtraTag.empty() ?
+        "runtime-paged-kv:base" : std::string("runtime-paged-kv:") + cachedExtraTag;
     identity.dtype = manager ? GetDataTypeName(manager->dataType) : "unknown";
     if (model && !model->pagedCacheLayout.empty()) {
         identity.layout = model->pagedCacheLayout;
@@ -107,7 +118,7 @@ static PrefixCachePageIdentity Qwen35LedgerPageIdentity(
         identity.layout = "paged-kv-v4:unknown";
     }
     // Empty extraKey is a real base/text namespace, not a missing identity.
-    identity.media = extraKey.empty() ? "__base__" : extraKey;
+    identity.media = cachedExtraTag.empty() ? "__base__" : cachedExtraTag;
     identity.parentHash = std::to_string(parentHash);
     identity.pageHash = std::to_string(pageHash);
     identity.layer = layer;
@@ -1339,25 +1350,50 @@ static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *conte
 }
 
 int Qwen3_5Model::QueryPagedSpillPrefix(ResponseContext *context, int maxTokens) const {
-    if (!context || !context->CanUsePagedPrefixCache() || !pagedSpillState ||
-        maxTokens <= 0 || context->currentTokens.empty()) return 0;
+    if (!context) return 0;
+    auto setQueryStatus = [&](int status, int l1Tokens = 0, int l2Tokens = 0,
+                              int combinedTokens = 0, int duplicatePages = 0,
+                              int firstGapPage = -1) {
+        context->intParams["qwen35_l2_query_status"] = status;
+        context->intParams["qwen35_l1_resident_tokens"] = l1Tokens;
+        context->intParams["qwen35_l2_host_tokens"] = l2Tokens;
+        context->intParams["qwen35_combined_local_tokens"] = combinedTokens;
+        context->intParams["qwen35_l2_duplicate_pages"] = duplicatePages;
+        context->intParams["qwen35_l2_first_gap_page"] = firstGapPage;
+    };
+    if (!context->CanUsePagedPrefixCache() || !pagedSpillState ||
+        maxTokens <= 0 || context->currentTokens.empty()) {
+        setQueryStatus(3);
+        return 0;
+    }
     std::unique_lock<std::mutex> publication(pagedSpillState->promoteMutex,
                                              std::try_to_lock);
-    if (!publication.owns_lock()) return 0;
+    if (!publication.owns_lock()) {
+        setQueryStatus(2);
+        return 0;
+    }
     const int pageLen = fastllm::GetPageLen();
     const int pages = std::min(maxTokens, (int)context->currentTokens.size()) / pageLen;
-    if (pages <= 0) return 0;
+    if (pages <= 0) {
+        setQueryStatus(3);
+        return 0;
+    }
     const auto extraKeys = context->PrefixCachePageKeys();
     std::vector<uint64_t> identities;
     uint64_t hash = 0;
     for (int p = 0; p < pages; ++p) {
-        if (extraKeys && p >= (int)extraKeys->size()) return 0;
+        if (extraKeys && p >= (int)extraKeys->size()) {
+            setQueryStatus(5);
+            return 0;
+        }
         hash = PagedCacheManager::HashTokenPrefixPage(hash,
             context->currentTokens.data() + p * pageLen, pageLen,
             extraKeys ? (*extraKeys)[p] : std::string());
         identities.push_back(hash);
     }
     std::vector<uint8_t> complete(pages, 1);
+    std::vector<uint8_t> pageL1(pages, 1), pageL2(pages, 1);
+    std::vector<uint8_t> duplicate(pages, 0);
     bool sawManager = false;
     uint64_t hostHits = 0, hostMisses = 0, hostUnusable = 0, duplicateOwners = 0;
     uint64_t l1Hits = 0;
@@ -1365,10 +1401,16 @@ int Qwen3_5Model::QueryPagedSpillPrefix(ResponseContext *context, int maxTokens)
         if (Qwen35LayerIsLinearAttention(this, layer)) continue;
         for (int side = 0; side < 2; ++side) {
             auto refs = GetPagedKVCacheManagers(layer, side == 0);
-            if (refs.empty()) return 0;
+            if (refs.empty()) {
+                setQueryStatus(5);
+                return 0;
+            }
             for (auto ref : refs) {
                 auto manager = ref.second;
-                if (!manager || manager->pageLen != pageLen) return 0;
+                if (!manager || manager->pageLen != pageLen) {
+                    setQueryStatus(5);
+                    return 0;
+                }
                 sawManager = true;
                 auto gpu = Qwen35QuerySpillL1Pages(
                     manager, context->currentTokens, extraKeys, pages);
@@ -1384,10 +1426,13 @@ int Qwen3_5Model::QueryPagedSpillPrefix(ResponseContext *context, int maxTokens)
                     if (hasHost) ++hostHits;
                     else if (!foundHost) ++hostMisses;
                     else ++hostUnusable;
+                    if (gpu[p] < 0) pageL1[p] = 0;
+                    if (!hasHost) pageL2[p] = 0;
                     // A duplicate L1/L2 owner is an invalid publication.  A
                     // missing host payload is also a miss for this component.
                     if (gpu[p] >= 0 && hasHost) {
                         ++duplicateOwners;
+                        duplicate[p] = 1;
                         complete[p] = 0;
                     } else if (gpu[p] < 0 && !hasHost) {
                         complete[p] = 0;
@@ -1396,11 +1441,27 @@ int Qwen3_5Model::QueryPagedSpillPrefix(ResponseContext *context, int maxTokens)
             }
         }
     }
-    if (!sawManager) return 0;
+    if (!sawManager) {
+        setQueryStatus(5);
+        return 0;
+    }
     int result = 0;
     while (result < pages && complete[result]) result += 1;
+    const int firstGapPage = result < pages ? result : -1;
     result *= pageLen;
+    auto recordSummary = [&](int finalTokens, int status) {
+        const int summaryPages = std::max(0, finalTokens / pageLen);
+        int l1Tokens = 0, l2Tokens = 0;
+        for (int p = 0; p < summaryPages; ++p) {
+            if (duplicate[p]) continue;
+            if (pageL1[p]) l1Tokens += pageLen;
+            else if (pageL2[p]) l2Tokens += pageLen;
+        }
+        setQueryStatus(status, l1Tokens, l2Tokens, finalTokens,
+                       (int)duplicateOwners, firstGapPage);
+    };
     if (result <= 0 || !Qwen35HasLinearAttentionLayers(this, block_cnt)) {
+        recordSummary(result, duplicateOwners > 0 ? 4 : 1);
         PrefixCacheDebug("[PrefixCache] l2-query: pages=%d result_tokens=%d l1_hits=%llu "
                          "host_hits=%llu host_misses=%llu host_unusable=%llu "
                          "duplicate_owners=%llu linear_required=%d.\n",
@@ -1415,9 +1476,10 @@ int Qwen3_5Model::QueryPagedSpillPrefix(ResponseContext *context, int maxTokens)
     const bool requireDFlash = RequiresDFlashPrefixSnapshot(context);
     std::lock_guard<std::mutex> lock(Qwen35LinearPrefixSnapshotsMutex());
     const Qwen35LinearPrefixSnapshot *snapshot = Qwen35FindLinearPrefixSnapshotLocked(
-        this, context->currentTokens, context->prefixCachePageKeys, result, -1,
+        this, context->currentTokens, context, result, -1,
         requireMtp, requireDFlash, dflashLayers, dflashKvHeads, dflashHeadDim);
     const int finalResult = snapshot ? std::min(result, snapshot->cachedLen) : 0;
+    recordSummary(finalResult, snapshot ? (duplicateOwners > 0 ? 4 : 1) : 5);
     PrefixCacheDebug("[PrefixCache] l2-query: pages=%d result_tokens=%d final_tokens=%d "
                      "l1_hits=%llu host_hits=%llu host_misses=%llu host_unusable=%llu "
                      "duplicate_owners=%llu linear_snapshot=%d.\n",
@@ -1459,15 +1521,67 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
     std::unique_lock<std::mutex> publication(state->promoteMutex);
     const int pageLen = fastllm::GetPageLen();
     if (pageLen <= 0 || length % pageLen != 0 || length > (int)context->currentTokens.size()) return false;
+    // 发布分段计时（2026-10-17，B21）：只观测，不改发布语义、顺序、锁或回滚路径。
+    // 真实 l1_publication_ms=5769–5793 无法用 fake 页表 T0 复现（T0 仅约 90 ms），
+    // 这里把 identities 构造 / L2 lease / 发布回调 / 采用校验 / ledger 提交 /
+    // host 回收 / 末尾逐页诊断拆成原生毫秒字段，成功后随 raw 事件输出。
+    struct PublishProfile {
+        uint64_t requestId = 0;
+        int identities = 0;
+        int pages = 0;
+        double identitiesMs = 0, leaseMs = 0, callbackMs = 0, adoptMs = 0,
+               commitMs = 0, hostMs = 0, diagMs = 0, commitWaitMs = 0, commitWorkMs = 0;
+        double commitPrepareMs = 0, commitAllocMs = 0, commitMutateMs = 0, commitTrimMs = 0;
+        double commitExpectedMs = 0, commitAdoptionMs = 0;
+        size_t commitPagesBefore = 0, commitPagesAfter = 0;
+        size_t commitKeyCount = 0, commitKeyChars = 0;
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        ~PublishProfile() {
+            const double totalMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+            FastllmEvent("cache", requestId, "cache_publish_profile",
+                         "measurement=native_publish timing_scope=through_l1_commit "
+                         "identities=%d pages=%d identities_ms=%.3f lease_ms=%.3f "
+                         "callback_ms=%.3f adopt_ms=%.3f commit_ms=%.3f "
+                         "commit_wait_ms=%.3f commit_work_ms=%.3f "
+                         "commit_prepare_ms=%.3f commit_alloc_ms=%.3f "
+                         "commit_mutate_ms=%.3f commit_trim_ms=%.3f "
+                         "commit_expected_ms=%.3f commit_adoption_ms=%.3f "
+                         "key_count=%zu key_avg_len=%.1f "
+                         "pages_before=%zu pages_after=%zu host_ms=%.3f "
+                         "diag_ms=%.3f total_ms=%.3f",
+                         identities, pages, identitiesMs, leaseMs, callbackMs, adoptMs,
+                         commitMs, commitWaitMs, commitWorkMs, commitPrepareMs,
+                         commitAllocMs, commitMutateMs, commitTrimMs, commitExpectedMs,
+                         commitAdoptionMs, commitKeyCount,
+                         commitKeyCount == 0 ? 0.0
+                             : double(commitKeyChars) / double(commitKeyCount) / 2.0,
+                         commitPagesBefore, commitPagesAfter, hostMs, diagMs, totalMs);
+        }
+    } publishProfile;
+    publishProfile.requestId = context->requestId;
+    auto pubMark = [] { return std::chrono::steady_clock::now(); };
+    auto pubMs = [](std::chrono::steady_clock::time_point from,
+                    std::chrono::steady_clock::time_point to) {
+        return std::chrono::duration<double, std::milli>(to - from).count();
+    };
+    auto pubPrev = publishProfile.start;
     const auto extraKeys = context->PrefixCachePageKeys();
     const std::vector<std::string> noKeys;
     const auto &keys = extraKeys ? *extraKeys : noKeys;
     const auto identities = DescribePagedPrefixPages(context->currentTokens, keys, length);
     if (identities.empty()) return false;
     const int pageCount = length / pageLen;
+    {
+        const auto now = pubMark();
+        publishProfile.identitiesMs = pubMs(pubPrev, now);
+        publishProfile.identities = (int)identities.size();
+        publishProfile.pages = pageCount;
+        pubPrev = now;
+    }
 
     struct Plan {
-        PrefixCachePageIdentity identity;
+        const PrefixCachePageIdentity *identity = nullptr;
         PagedCacheManager *manager = nullptr;
         std::shared_ptr<Qwen35SpilledPage> host;
         PrefixCachePageLedger::Lease lease;
@@ -1478,22 +1592,39 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
     };
     std::vector<Plan> plans;
     plans.reserve(identities.size());
-    std::vector<PrefixCachePageLedger::L1Adoption> adoptions;
+    std::vector<PrefixCachePageLedger::L1AdoptionView> adoptions;
     adoptions.reserve(identities.size());
     auto rollbackGpu = [&]() {
+        std::map<PagedCacheManager *, std::pair<std::vector<int>, bool>> gpuPagesByManager;
         for (auto &plan : plans) {
             try {
-                auto gpu = Qwen35QuerySpillL1Pages(
-                    plan.manager, context->currentTokens, extraKeys, pageCount);
-                if ((int)gpu.size() > plan.ordinal && gpu[plan.ordinal] >= 0 &&
-                    gpu[plan.ordinal] != plan.previousGpu) {
+                auto found = gpuPagesByManager.find(plan.manager);
+                if (found == gpuPagesByManager.end()) {
+                    auto gpu = Qwen35QuerySpillL1Pages(
+                        plan.manager, context->currentTokens, extraKeys, pageCount);
+                    gpu.resize(pageCount, -1);
+                    found = gpuPagesByManager.emplace(
+                        plan.manager, std::make_pair(std::move(gpu), false)).first;
+                }
+                const auto &gpu = found->second.first;
+                if (plan.ordinal >= 0 && plan.ordinal < (int)gpu.size() &&
+                    gpu[plan.ordinal] >= 0 && gpu[plan.ordinal] != plan.previousGpu) {
+                    found->second.second = true;
                     Qwen35DropPromotedGpuPage(plan.manager, gpu[plan.ordinal]);
-                    Qwen35RestoreSpillTrieHole(plan.manager, context->currentTokens, extraKeys, pageCount);
                 }
             } catch (...) {
                 // Continue cleaning the remaining managers; the ledger abort
                 // below still prevents a failed host promotion from staying
                 // in PROMOTE_PENDING.
+            }
+        }
+        for (const auto &entry : gpuPagesByManager) {
+            if (!entry.second.second) continue;
+            try {
+                Qwen35RestoreSpillTrieHole(
+                    entry.first, context->currentTokens, extraKeys, pageCount);
+            } catch (...) {
+                // Abort every remaining lease even if hole reconstruction fails.
             }
         }
     };
@@ -1526,13 +1657,29 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
         try { abortPlans(); } catch (...) {}
     };
     struct DirectTransactionGuard {
-        const std::function<void()> &cleanup;
+        decltype(cleanup) &callback;
         bool &committed;
         ~DirectTransactionGuard() {
-            if (!committed) cleanup();
+            if (!committed) callback();
         }
     } transaction{cleanup, committed};
 
+    // Query each manager once before publication.  Every manager owns all
+    // page ordinals for its layer/side/rank; querying the full prefix once per
+    // identity made long SSD restores rescan the same trie thousands of times.
+    std::map<PagedCacheManager *, std::vector<int>> prePublishGpuPages;
+    auto queryPrePublishGpu = [&](PagedCacheManager *manager) -> const std::vector<int> & {
+        auto found = prePublishGpuPages.find(manager);
+        if (found == prePublishGpuPages.end()) {
+            auto gpu = Qwen35QuerySpillL1Pages(
+                manager, context->currentTokens, extraKeys, pageCount);
+            gpu.resize(pageCount, -1);
+            found = prePublishGpuPages.emplace(manager, std::move(gpu)).first;
+        }
+        return found->second;
+    };
+
+    std::map<std::pair<int,int>, std::vector<std::pair<int,PagedCacheManager*>>> managerRefs;
     // Acquire L2 leases before the callback publishes GPU pages.  Every page
     // is also included in the batch so a new SSD-direct page is adopted by the
     // ledger atomically with all layers, K/V sides and TP ranks.
@@ -1544,13 +1691,17 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
             catch (...) { return false; }
             const int side = identity.side == "key" ? 0 : 1;
             PagedCacheManager *manager = nullptr;
-            for (const auto &ref : GetPagedKVCacheManagers(identity.layer, side == 0)) {
+            const auto layoutKey = std::make_pair(identity.layer,side);
+            auto refs = managerRefs.find(layoutKey);
+            if (refs == managerRefs.end())
+                refs = managerRefs.emplace(layoutKey,
+                    GetPagedKVCacheManagers(identity.layer,side == 0)).first;
+            for (const auto &ref : refs->second) {
                 if (ref.first == identity.rank) { manager = ref.second; break; }
             }
             if (!manager) return false;
-            auto gpu = Qwen35QuerySpillL1Pages(
-                manager, context->currentTokens, extraKeys, pageCount);
-            gpu.resize(pageCount, -1);
+            const auto &gpu = queryPrePublishGpu(manager);
+            if (identity.pageOrdinal >= gpu.size()) return false;
             const int previousGpu = gpu[(size_t)identity.pageOrdinal];
             auto it = state->pool.find({hash, identity.layer, side, identity.rank});
             if (it != state->pool.end() && previousGpu >= 0) {
@@ -1563,7 +1714,7 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
             // Populate all potentially-allocating fields before acquiring a
             // promotion lease. The placeholder then owns that lease through
             // every subsequent failure path.
-            plan.identity = identity;
+            plan.identity = &identity;
             plan.manager = manager;
             plan.layer = identity.layer;
             plan.side = side;
@@ -1580,6 +1731,7 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
             }
         }
     }
+    { const auto now = pubMark(); publishProfile.leaseMs = pubMs(pubPrev, now); pubPrev = now; }
     if (plans.size() != identities.size()) return false;
 
     bool published = false;
@@ -1595,35 +1747,39 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
     publicationAttempted = true;
     try { published = publish(); }
     catch (...) { published = false; }
+    { const auto now = pubMark(); publishProfile.callbackMs = pubMs(pubPrev, now); pubPrev = now; }
     if (!published) return false;
 
-    for (auto &plan : plans) {
+    // The publication callback records every page while the promotion mutex
+    // is held.  Reuse one post-publication query per manager when collecting
+    // producer events and generations for the atomic ledger commit.
+    // Query and lock each manager once, keeping the original adoption order.
+    // All allocations/validation still precede the single ledger commit.
+    std::map<PagedCacheManager *, std::vector<size_t>> plansByManager;
+    for (size_t index = 0; index < plans.size(); ++index)
+        plansByManager[plans[index].manager].push_back(index);
+    adoptions.resize(plans.size());
+    for (const auto &group : plansByManager) {
+        auto *manager = group.first;
         auto gpu = Qwen35QuerySpillL1Pages(
-            plan.manager, context->currentTokens, extraKeys, pageCount);
-        if ((int)gpu.size() <= plan.ordinal || gpu[plan.ordinal] < 0) return false;
-        uint64_t generation = 0;
-        std::shared_ptr<void> producerEvent;
-        bool invalidPage = false;
-        {
-            std::lock_guard<std::mutex> lock(plan.manager->pageIndexLocker);
-            invalidPage = gpu[plan.ordinal] < 0 ||
-                gpu[plan.ordinal] >= plan.manager->maxPages;
-            if (!invalidPage) {
-                generation = static_cast<uint64_t>(plan.manager->pageTimestamp[gpu[plan.ordinal]]);
-                auto node = plan.manager->pageToTrieNode.find(gpu[plan.ordinal]);
-                if (node != plan.manager->pageToTrieNode.end() && node->second)
-                    producerEvent = node->second->producerEvent;
-            }
+            manager, context->currentTokens, extraKeys, pageCount);
+        gpu.resize(pageCount,-1);
+        std::lock_guard<std::mutex> lock(manager->pageIndexLocker);
+        for (size_t index : group.second) {
+            const auto &plan = plans[index];
+            if (plan.ordinal < 0 || plan.ordinal >= (int)gpu.size() ||
+                gpu[plan.ordinal] < 0 || gpu[plan.ordinal] >= manager->maxPages) return false;
+            const int page = gpu[plan.ordinal];
+            const uint64_t generation = static_cast<uint64_t>(manager->pageTimestamp[page]);
+            auto node = manager->pageToTrieNode.find(page);
+            if (node == manager->pageToTrieNode.end() || !node->second ||
+                !node->second->producerEvent) return false;
+            auto producerEvent = node->second->producerEvent;
+            adoptions[index] = {plan.identity,plan.lease,manager,page,generation,
+                                producerEvent,producerEvent};
         }
-        if (invalidPage || !producerEvent) {
-            // A direct SSD restore is only publishable after Record has left a
-            // producer-stream event on every adopted GPU page. Falling back to
-            // a scheduler event would make a later recycle race the producer.
-            return false;
-        }
-        adoptions.push_back({plan.identity, plan.lease, plan.manager,
-                             gpu[plan.ordinal], generation, producerEvent, producerEvent});
     }
+    { const auto now = pubMark(); publishProfile.adoptMs = pubMs(pubPrev, now); pubPrev = now; }
     const int rejectIndex = Qwen35InjectedL1RejectIndex();
     if (rejectIndex >= 0 && rejectIndex < (int)adoptions.size()) {
         adoptions[(size_t)rejectIndex].lease.serial++;
@@ -1639,12 +1795,28 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
         directHostObjectsBefore = state->pool.size();
     }
     if (adoptions.size() != identities.size() ||
-        !state->ownerModel->pagedPageLedger->CommitL1Batch(adoptions, &identities)) {
+        !state->ownerModel->pagedPageLedger->CommitL1BatchView(adoptions, &identities)) {
         PrefixCacheDebug("[PrefixCache] commit-l1-batch: result=failed adoptions=%zu.\n",
                          adoptions.size());
         return false;
     }
     committed = true;
+    {
+        const auto timing = state->ownerModel->pagedPageLedger->LastCommitTiming();
+        publishProfile.commitWaitMs = timing.waitMs;
+        publishProfile.commitWorkMs = timing.workMs;
+        publishProfile.commitPrepareMs = timing.prepareMs;
+        publishProfile.commitAllocMs = timing.allocMs;
+        publishProfile.commitMutateMs = timing.mutateMs;
+        publishProfile.commitTrimMs = timing.trimMs;
+        publishProfile.commitPagesBefore = timing.pagesBefore;
+        publishProfile.commitPagesAfter = timing.pagesAfter;
+        publishProfile.commitExpectedMs = timing.expectedMs;
+        publishProfile.commitAdoptionMs = timing.adoptionMs;
+        publishProfile.commitKeyCount = timing.keyCount;
+        publishProfile.commitKeyChars = timing.keyChars;
+    }
+    { const auto now = pubMark(); publishProfile.commitMs = pubMs(pubPrev, now); pubPrev = now; }
     for (auto &plan : plans) plan.lease = PrefixCachePageLedger::Lease();
 
     // Only after every ledger record is committed may the host owners be
@@ -1667,7 +1839,12 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
                          adoptions.size(), directPoolBytesBefore, state->bytes,
                          directHostObjectsBefore, state->pool.size(), directHostRemoved);
     }
-    for (size_t i = 0; i < adoptions.size() && i < identities.size(); ++i) {
+    { const auto now = pubMark(); publishProfile.hostMs = pubMs(pubPrev, now); pubPrev = now; }
+    // 逐页诊断只在 debug 日志开启时执行（2026-10-17，B21）：这段每页都会
+    // CanonicalKey + Find（Find 还会深拷贝 PageRecord），12 万页实测 523 ms，
+    // 而 user/info 模式下 PrefixCacheDebug 本来就不会输出。判定条件与
+    // PrefixCacheDebug 内部完全一致，因此输出内容/顺序在 debug 下不变。
+    for (size_t i = 0; PrefixCacheDebugEnabled() && i < adoptions.size() && i < identities.size(); ++i) {
         const auto &adoption = adoptions[i];
         const auto &identity = identities[i];
         PrefixCacheDebug("[PrefixCache] direct-l1-page: layer=%d side=%d rank=%d "
@@ -1690,6 +1867,7 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
                              ledger->failureQuarantined ? 1 : 0);
         }
     }
+    { const auto now = pubMark(); publishProfile.diagMs = pubMs(pubPrev, now); }
     return true;
 }
 
@@ -1707,7 +1885,7 @@ void Qwen3_5Model::PreparePagedSpillPrefix(ResponseContext *context, bool backgr
         {
             std::lock_guard<std::mutex> lock(Qwen35LinearPrefixSnapshotsMutex());
             auto snapshot = Qwen35FindLinearPrefixSnapshotLocked(this, context->currentTokens,
-                context->prefixCachePageKeys, maxCached, -1,
+                context, maxCached, -1,
                 RequiresMtpPrefixSnapshot(context), RequiresDFlashPrefixSnapshot(context),
                 dflashLayers, dflashKvHeads, dflashHeadDim);
             if (!snapshot) return;

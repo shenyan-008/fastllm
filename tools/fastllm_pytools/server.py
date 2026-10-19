@@ -23,6 +23,7 @@ from .util import make_normal_parser
 from .util import add_server_args
 from .util import apply_page_size_default
 from .startup_progress import StartupProgressReporter
+from .pstate_controller import PStateAccessLogMiddleware, install_pstate_access_log_filter
 global fastllm_completion
 global fastllm_embed
 global fastllm_reranker
@@ -230,6 +231,9 @@ class FastLLMUvicornServer(uvicorn.Server):
         if self.started and not self.should_exit:
             from .llm import disable_cuda_malloc
             disable_cuda_malloc()
+            controller = globals().get("pstate_controller")
+            if controller is not None:
+                controller.mark_ready()
             if self.startup_progress is not None:
                 self.startup_progress.ready()
 
@@ -379,7 +383,11 @@ def _start_pstate_controller(port: int):
     config = PStateConfig.from_env(f"http://127.0.0.1:{port}/metrics")
     if config is None:
         return None
-    controller = PStateController(config)
+    completion = globals().get("fastllm_completion")
+    native_model = getattr(completion, "model", None)
+    provider = getattr(native_model, "next_observation_sequence", None)
+    controller = PStateController(
+        config, sequence_provider=provider if callable(provider) else None)
     if controller.start():
         return controller
     return None
@@ -466,8 +474,11 @@ def _fastllm_server(args, startup_progress):
         graceful_shutdown_timeout = int(os.getenv("FASTLLM_SHUTDOWN_GRACEFUL_TIMEOUT_S", "20"))
     except ValueError:
         graceful_shutdown_timeout = 20
-    config = uvicorn.Config(app, host = args.host, port = args.port,
+    # Wrap outside FastAPI's middleware stack: Uvicorn emits access logs
+    # synchronously when this outer ASGI send forwards response headers.
+    config = uvicorn.Config(PStateAccessLogMiddleware(app), host = args.host, port = args.port,
                             timeout_graceful_shutdown=max(1, graceful_shutdown_timeout))
+    install_pstate_access_log_filter()
     startup_progress.progress("server_starting", 1, 1)
     global pstate_controller
     pstate_controller = None

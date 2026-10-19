@@ -6,7 +6,10 @@
 // pools or by the SSD store and are never retained here.
 
 #include <algorithm>
+#include <array>
+#include <thread>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -48,7 +51,12 @@ struct PrefixCachePageIdentity {
     // Length-prefixing prevents an ambiguous concatenation from becoming an
     // identity collision.  This is intentionally more than a single hash.
     std::string CanonicalKey() const {
+        // 2026-10-17（B21）：12 万身份时每次构造要 12 次 append，未预留容量会反复
+        // 扩容（1→2→4…→256）。按字段总长一次性预留，内容/字节序列完全不变。
         std::string out;
+        out.reserve(model.size() + family.size() + provenance.size() + dtype.size() +
+                    layout.size() + media.size() + parentHash.size() + pageHash.size() +
+                    side.size() + 96);
         const auto add = [&out](const std::string &value) {
             out += std::to_string(value.size());
             out.push_back(':');
@@ -151,6 +159,19 @@ public:
         std::shared_ptr<void> producerEvent;
     };
 
+    // Synchronous publication may borrow identities already owned by its
+    // complete expected set. Commit still stores owning PageRecord copies;
+    // no pointer from this view survives CommitL1BatchView.
+    struct L1AdoptionView {
+        const PrefixCachePageIdentity *identity = nullptr;
+        Lease lease;
+        const void *manager = nullptr;
+        int64_t page = -1;
+        uint64_t generation = 0;
+        std::shared_ptr<void> h2dEvent;
+        std::shared_ptr<void> producerEvent;
+    };
+
     enum class CheckpointState { WRITE_PENDING, DURABLE, FAILED, ERASED };
     struct CheckpointSnapshot {
         std::string key;
@@ -164,6 +185,27 @@ public:
         std::string failureReason;
     };
 
+    // 最近一次 CommitL1Batch 的“等锁 / 持锁工作”拆分（2026-10-17，B21）。
+    // 线上 commit_ms=2796，而 T0 同规模算法只要 655–777 ms；先分辨是等锁还是工作本身。
+    struct CommitTiming {
+        double waitMs = 0;
+        double workMs = 0;
+        double prepareMs = 0;
+        double allocMs = 0;
+        double mutateMs = 0;
+        double trimMs = 0;
+        size_t pagesBefore = 0;
+        size_t pagesAfter = 0;
+        size_t trimmed = 0;
+        double expectedMs = 0;
+        double adoptionMs = 0;
+        size_t keyCount = 0;
+        size_t keyChars = 0;
+    };
+    static CommitTiming &LastCommitTiming() {
+        static thread_local CommitTiming timing;
+        return timing;
+    }
     explicit PrefixCachePageLedger(size_t maxRecords = 262144)
         : ledgerId_(NextLedgerId()), maxRecords_(std::max<size_t>(1, maxRecords)) {}
     PrefixCachePageLedger(const PrefixCachePageLedger &) = delete;
@@ -383,60 +425,219 @@ public:
     // is stale or an H2D/Record verification has failed.
     bool CommitL1Batch(const std::vector<L1Adoption> &adoptions,
                        const std::vector<PrefixCachePageIdentity> *expected = nullptr) {
+        return CommitL1BatchImpl(adoptions, expected);
+    }
+
+    bool CommitL1BatchView(const std::vector<L1AdoptionView> &adoptions,
+                           const std::vector<PrefixCachePageIdentity> *expected) {
+        for (const auto &adoption : adoptions)
+            if (adoption.identity == nullptr) return false;
+        return CommitL1BatchImpl(adoptions, expected);
+    }
+
+private:
+    static const PrefixCachePageIdentity &AdoptionIdentity(const L1Adoption &adoption) {
+        return adoption.identity;
+    }
+    static const PrefixCachePageIdentity &AdoptionIdentity(const L1AdoptionView &adoption) {
+        return *adoption.identity;
+    }
+
+    template<class Adoption>
+    bool CommitL1BatchImpl(const std::vector<Adoption> &adoptions,
+                           const std::vector<PrefixCachePageIdentity> *expected) {
         if (adoptions.empty()) return false;
+        const auto commitQueueStart = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lock(mu_);
+        const auto commitLockedAt = std::chrono::steady_clock::now();
+        {
+            CommitTiming &timing = LastCommitTiming();
+            timing = CommitTiming();
+            timing.pagesBefore = pages_.size();
+        }
+        const auto commitWorkStart = std::chrono::steady_clock::now();
+        auto commitMark = [] { return std::chrono::steady_clock::now(); };
+        auto commitSpanMs = [](std::chrono::steady_clock::time_point from,
+                               std::chrono::steady_clock::time_point to) {
+            return std::chrono::duration<double, std::milli>(to - from).count();
+        };
+        auto commitPrev = commitWorkStart;
+        struct CommitTimingGuard {
+            std::chrono::steady_clock::time_point queueStart;
+            std::chrono::steady_clock::time_point lockedAt;
+            ~CommitTimingGuard() {
+                CommitTiming &timing = PrefixCachePageLedger::LastCommitTiming();
+                timing.waitMs = std::chrono::duration<double, std::milli>(
+                    lockedAt - queueStart).count();
+                timing.workMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - lockedAt).count();
+            }
+        } commitTimingGuard{commitQueueStart, commitLockedAt};
         // Prepare every key, new map entry and record copy before modifying an
         // existing owner. Allocation failure must leave all promotion leases
         // and all L1/L2 records unchanged, just like a stale-lease rejection.
-        std::unordered_set<std::string> seen;
-        if (expected != nullptr) {
-            if (expected->size() != adoptions.size()) return false;
-            for (const auto &identity : *expected)
-                if (!identity.HasCanonicalFields() || !seen.insert(identity.CanonicalKey()).second)
-                    return false;
+        // Each shard only prepares private state while mu_ excludes all other
+        // ledger readers/writers. The map, leases and owners are still published
+        // once, below, after every shard has validated successfully.
+        constexpr size_t kCommitShards = 16;
+        const size_t shardCount = adoptions.size() >= 4096 ? kCommitShards : 1;
+        std::array<std::vector<size_t>, kCommitShards> adoptionGroups, expectedGroups;
+        auto shardOf = [shardCount](const PrefixCachePageIdentity &id) {
+            return (std::hash<std::string>()(id.pageHash) ^
+                    (std::hash<int32_t>()(id.layer) << 1) ^
+                    (std::hash<int32_t>()(id.rank) << 3)) % shardCount;
+        };
+        if (expected && expected->size() != adoptions.size()) return false;
+        for (size_t i = 0; i < adoptions.size(); ++i)
+            adoptionGroups[shardOf(AdoptionIdentity(adoptions[i]))].push_back(i);
+        if (expected)
+            for (size_t i = 0; i < expected->size(); ++i)
+                expectedGroups[shardOf((*expected)[i])].push_back(i);
+        std::array<std::unordered_set<std::string>, kCommitShards> seen;
+        std::array<size_t, kCommitShards> expectedChars{}, adoptionChars{}, newCounts{};
+        auto runShards = [shardCount](const auto &task) {
+            std::atomic<bool> valid{true};
+            auto run = [&](size_t shard) {
+                try { if (!task(shard)) valid.store(false); }
+                catch (...) { valid.store(false); }
+            };
+            std::vector<std::thread> threads;
+            try {
+                threads.reserve(shardCount - 1);
+                for (size_t shard = 1; shard < shardCount; ++shard)
+                    threads.emplace_back([&, shard] { run(shard); });
+                run(0);
+            } catch (...) { valid.store(false); }
+            for (auto &thread : threads) if (thread.joinable()) thread.join();
+            return valid.load();
+        };
+        if (expected) {
+            const auto expectedStart = commitMark();
+            if (!runShards([&](size_t shard) {
+                auto &unique = seen[shard];
+                unique.reserve(expectedGroups[shard].size() * 2 + 1);
+                size_t chars = 0;
+                for (size_t index : expectedGroups[shard]) {
+                    const auto &identity = (*expected)[index];
+                    if (!identity.HasCanonicalFields()) return false;
+                    auto key = identity.CanonicalKey();
+                    chars += key.size();
+                    if (!unique.insert(std::move(key)).second) return false;
+                }
+                expectedChars[shard] = chars;
+                return true;
+            })) return false;
+            LastCommitTiming().expectedMs = commitSpanMs(expectedStart, commitMark());
         }
-        std::set<std::pair<const void *, int64_t>> owners;
-        std::vector<std::shared_ptr<PageRecord>> records;
-        std::vector<std::string> keys;
-        std::vector<uint8_t> newRecords;
-        records.reserve(adoptions.size());
-        keys.reserve(adoptions.size());
-        newRecords.reserve(adoptions.size());
-        size_t newCount = 0;
-        std::unordered_set<std::string> adoptedKeys;
-        for (const auto &adoption : adoptions) {
-            if (!adoption.identity.HasCanonicalFields() || !adoption.manager || adoption.page < 0)
-                return false;
-            if (!owners.insert({adoption.manager, adoption.page}).second)
-                return false;
-            const auto key = adoption.identity.CanonicalKey();
-            if (!adoptedKeys.insert(key).second ||
-                (expected != nullptr && !seen.count(key))) return false;
-            auto it = pages_.find(key);
-            std::shared_ptr<PageRecord> record;
-            if (adoption.lease.Valid()) {
-                if (adoption.lease.key != key ||
-                    !ValidateLeaseLocked(adoption.lease, PrefixCacheLeaseKind::PROMOTION, record))
-                    return false;
-            } else if (it != pages_.end()) {
-                record = it->second;
-                if (record->failureQuarantined || record->activeLeaseSerial != 0 ||
-                    record->runtimeTier == PrefixCacheRuntimeTier::L2 ||
-                    record->runtimeTier == PrefixCacheRuntimeTier::MIGRATING ||
-                    (record->runtimeTier == PrefixCacheRuntimeTier::L1 &&
-                     (record->l1Manager != adoption.manager || record->l1Page != adoption.page)))
-                    return false;
-            } else {
-                record = std::make_shared<PageRecord>();
-                record->identity = adoption.identity;
+        struct OwnerHash {
+            size_t operator()(const std::pair<const void *, int64_t> &value) const {
+                return std::hash<const void *>()(value.first) ^
+                       (std::hash<int64_t>()(value.second) << 1);
             }
-            // Never change a backing record while preparing the transaction.
-            if (it != pages_.end()) record = std::make_shared<PageRecord>(*record);
-            keys.push_back(key);
-            newRecords.push_back(it == pages_.end() ? 1 : 0);
-            if (it == pages_.end()) ++newCount;
-            records.emplace_back(std::move(record));
+        };
+        const auto adoptionStart = commitMark();
+        std::unordered_set<std::pair<const void *, int64_t>, OwnerHash> owners;
+        owners.reserve(adoptions.size() * 2 + 1);
+        for (const auto &adoption : adoptions) {
+            if (!AdoptionIdentity(adoption).HasCanonicalFields() || !adoption.manager || adoption.page < 0 ||
+                !owners.insert({adoption.manager, adoption.page}).second) return false;
         }
+        std::vector<std::shared_ptr<PageRecord>> records(adoptions.size());
+        std::vector<std::string> keys(adoptions.size());
+        std::vector<uint8_t> newRecords(adoptions.size(), 0), copied;
+        copied.reserve(adoptions.size());
+        const auto &readPages = pages_;
+        if (!runShards([&](size_t shard) {
+            auto &unique = seen[shard];
+            if (!expected) unique.reserve(adoptionGroups[shard].size() * 2 + 1);
+            size_t chars = 0, fresh = 0;
+            for (size_t index : adoptionGroups[shard]) {
+                const auto &adoption = adoptions[index];
+                auto key = AdoptionIdentity(adoption).CanonicalKey();
+                chars += key.size();
+                if (expected) {
+                    auto found = unique.find(key);
+                    if (found == unique.end()) return false;
+                    unique.erase(found);
+                } else if (!unique.insert(key).second) return false;
+                const auto it = readPages.find(key);
+                std::shared_ptr<PageRecord> record;
+                if (adoption.lease.Valid()) {
+                    if (adoption.lease.key != key ||
+                        !ValidateLeaseLocked(adoption.lease, PrefixCacheLeaseKind::PROMOTION, record))
+                        return false;
+                } else if (it != readPages.end()) {
+                    record = it->second;
+                    if (record->failureQuarantined || record->activeLeaseSerial != 0 ||
+                        record->runtimeTier == PrefixCacheRuntimeTier::L2 ||
+                        record->runtimeTier == PrefixCacheRuntimeTier::MIGRATING ||
+                        (record->runtimeTier == PrefixCacheRuntimeTier::L1 &&
+                         (record->l1Manager != adoption.manager || record->l1Page != adoption.page)))
+                        return false;
+                } else {
+                    record = std::make_shared<PageRecord>();
+                    record->identity = AdoptionIdentity(adoption);
+                }
+                keys[index] = std::move(key);
+                newRecords[index] = it == readPages.end() ? 1 : 0;
+                fresh += newRecords[index];
+                records[index] = std::move(record);
+            }
+            adoptionChars[shard] = chars;
+            newCounts[shard] = fresh;
+            return true;
+        })) return false;
+        size_t newCount = 0;
+        {
+            const auto now = commitMark();
+            CommitTiming &timing = LastCommitTiming();
+            timing.prepareMs = commitSpanMs(commitPrev, now);
+            timing.adoptionMs = commitSpanMs(adoptionStart, now);
+            timing.keyCount = adoptions.size();
+            for (size_t shard = 0; shard < shardCount; ++shard) {
+                newCount += newCounts[shard];
+                timing.keyChars += expectedChars[shard] + adoptionChars[shard];
+            }
+            commitPrev = now;
+        }
+        auto rollbackNewEntries = [this, &records, &keys, &newRecords]() {
+            for (size_t index = 0; index < records.size(); ++index) {
+                if (!newRecords[index]) continue;
+                auto inserted = pages_.find(keys[index]);
+                if (inserted != pages_.end() && inserted->second == records[index])
+                    pages_.erase(inserted);
+            }
+        };
+        // reserve/emplace may allocate. No old owner has changed yet, and the
+        // mutex prevents readers from observing temporary new entries.
+        try {
+            pages_.reserve(pages_.size() + newCount);
+            for (size_t index = 0; index < records.size(); ++index)
+                if (newRecords[index]) pages_.emplace(keys[index], records[index]);
+        } catch (...) {
+            rollbackNewEntries();
+            return false;
+        }
+        // 写时复制：只复制仍被他人共享的既有记录。仍没有任何既有记录被修改，
+        // 因此这里的分配失败只需回滚新条目。
+        try {
+            copied.assign(records.size(), 0);
+            for (size_t index = 0; index < records.size(); ++index) {
+                if (newRecords[index] || records[index].use_count() <= 1) continue;
+                records[index] = std::make_shared<PageRecord>(*records[index]);
+                copied[index] = 1;
+            }
+        } catch (...) {
+            rollbackNewEntries();
+            return false;
+        }
+        {
+            const auto now = commitMark();
+            CommitTiming &timing = LastCommitTiming();
+            timing.allocMs = commitSpanMs(commitPrev, now);
+            commitPrev = now;
+        }
+        // 从这里开始不再分配：原地修改未共享的记录、复制品随后 swap 进 map。
         for (size_t index = 0; index < adoptions.size(); ++index) {
             const auto &adoption = adoptions[index];
             auto &record = *records[index];
@@ -451,28 +652,25 @@ public:
             record.l2HostAllocation = 0;
             ConsumeLeaseLocked(record);
         }
-        // reserve/emplace may allocate. No old owner has changed yet, and the
-        // mutex prevents readers from observing temporary new entries.
-        try {
-            pages_.reserve(pages_.size() + newCount);
-            for (size_t index = 0; index < records.size(); ++index)
-                if (newRecords[index]) pages_.emplace(keys[index], records[index]);
-        } catch (...) {
-            for (size_t index = 0; index < records.size(); ++index) {
-                if (!newRecords[index]) continue;
-                auto inserted = pages_.find(keys[index]);
-                if (inserted != pages_.end() && inserted->second == records[index])
-                    pages_.erase(inserted);
-            }
-            return false;
+        {
+            const auto now = commitMark();
+            CommitTiming &timing = LastCommitTiming();
+            timing.mutateMs = commitSpanMs(commitPrev, now);
+            commitPrev = now;
         }
-        // All remaining publication operations are shared_ptr swaps/erases;
-        // no allocation occurs after the first existing owner is replaced.
         for (size_t index = 0; index < records.size(); ++index)
-            if (!newRecords[index]) pages_.find(keys[index])->second.swap(records[index]);
+            if (copied[index]) pages_.find(keys[index])->second.swap(records[index]);
         TrimInactiveLocked();
+        {
+            const auto now = commitMark();
+            CommitTiming &timing = LastCommitTiming();
+            timing.trimMs = commitSpanMs(commitPrev, now);
+            timing.pagesAfter = pages_.size();
+        }
         return true;
     }
+
+public:
 
     bool AbortPromotion(const Lease &lease, const std::string &reason = std::string()) {
         std::lock_guard<std::mutex> lock(mu_);

@@ -260,7 +260,8 @@ public:
     bool Load(const std::string &key, const std::string &expectedIdentity,
               std::vector<std::string> &objectBytes, std::vector<std::string> &objectHashes,
               std::string &error, bool manifestOnly = false, bool publishedOnly = false,
-              const DiskPrefixCache::ReadProgress &progress = {});
+               const DiskPrefixCache::ReadProgress &progress = {},
+               DiskPrefixCache::Json *assembledState = nullptr);
     // S2-4：按 (identity,key) 点查该 live root 的描述符 JSON 原文，替代
     // ReadSession::Load 里的“遍历全部 live 检查点逐条 JSON parse”；缺行返回 false
     // （error=v4_root_missing）。
@@ -448,7 +449,8 @@ private:
                           std::string &outIdentity, std::vector<std::string> &objectBytes,
                           std::vector<std::string> *outHashes, std::string &error,
                           bool manifestOnly = false, bool publishedOnly = false,
-                          const DiskPrefixCache::ReadProgress &progress = {});
+                           const DiskPrefixCache::ReadProgress &progress = {},
+                           DiskPrefixCache::Json *assembledState = nullptr);
     // 持有 root 租约后的实现体（§11.2 锁序：先 lifecycle，再 append）。
     bool CommitBareLocked(const std::string &key, const std::string &identity,
                           std::vector<Object> &objects, uint64_t *outSequence,

@@ -1,14 +1,6 @@
-// ===== 终端颜色（2026-09-30 用户要求：命中/未命中/警告用颜色区分）=====
-// 只在 stdout 是**真终端**时启用；重定向到日志文件时输出纯文本，避免污染 runner/审计解析。
-#include <unistd.h>
-static inline bool SsdColorEnabled() {
-    static const bool enabled = (isatty(fileno(stdout)) != 0);
-    return enabled;
-}
-#define SSD_C_HIT   "\033[1;32m"   // 亮绿：命中
-#define SSD_C_MISS  "\033[1;33m"   // 亮黄：未命中
-#define SSD_C_WARN  "\033[1;31m"   // 亮红：警告（如"只命中一小段"）
-#define SSD_C_RESET "\033[0m"
+// Human-readable output remains plain text.  The terminal colorizer consumes
+// structured [fastllm-event] lines on a separate channel, so tee/server.log
+// never receives ANSI escape sequences.
 
 // Included inside namespace fastllm after the native snapshot helpers. This
 // adapter deliberately shares those helpers and the existing paged KV writers.
@@ -1119,7 +1111,7 @@ class Qwen35PersistentCache {
             // A2（2026-10-04）：把 D2 pinned 槽位数的**生效值**打进日志，供跑后核对——
             // 原硬编码 4 时 t2-256k-a1 实测 slot_waits/slot_acquires = 11585/12224（94.8% 获取失败）。
             PrefixCacheDebug("[Prefix SSD] pinned slots = %d (env FASTLLM_PREFIX_CACHE_PINNED_SLOTS, default %d "
-                   "=kPinnedSlots 冻结契约; per-lane %d x %.0f MiB).\n",
+                   "=kPinnedSlots frozen contract; per-lane %d x %.0f MiB).\n",
                    fastllm::prefix_write::PinnedSlots(), fastllm::prefix_write::kPinnedSlots,
                    fastllm::prefix_write::PinnedSlots(),
                    double(BufferBytes) / (1024.0 * 1024.0));
@@ -1407,7 +1399,7 @@ class Qwen35PersistentCache {
         std::vector<int> tokens(ctx->allTokens.begin(),ctx->allTokens.begin()+length);
         return Json::object{{"tokens",IntArray(tokens)},
             {"keys",keys},{"base_keys",baseKeys},{"positions",IntArray(positions)},
-            {"spans",spans},{"media",!ctx->multimodalInput.empty()},
+            {"spans",spans},{"media",ctx->HasMultimodalPrefixIdentity()},
             {"provenance",ctx->prefixCacheProvenance},{"output_logits",ctx->generationConfig.output_logits}};
     }
     static void LoadPrefetchContext(const Json &value, ResponseContext &ctx) {
@@ -1507,7 +1499,7 @@ public:
         // canonical positions and page keys.  Do not erase them here: doing so
         // used to drop MRoPE coordinates immediately after they were built and
         // made the SSD key disagree with the in-memory key.
-        if (ctx->multimodalInput.empty() && ctx->prefixCachePageKeys.empty()) {
+        if (!ctx->HasMultimodalPrefixIdentity() && ctx->prefixCachePageKeys.empty()) {
             // Keep the historical text-only RAM trie key as a compatibility
             // fallback for callers that do not run the common planner.
             std::string parent = "qwen35-text-prefix-v2";
@@ -1738,6 +1730,7 @@ public:
     size_t LoadImage(const std::string &key, size_t expected, std::vector<float> &output) {
         if (policy == "never" || !Ensure()) return 0;
         try {
+            const auto readBegin = Clock::now();
             auto reader = imageStore->BeginRead();
             auto state = reader.Load(DiskPrefixCache::Digest(encoderIdentity+key));
             Check(state["count"].number_value() == (double)expected && expected <= HostLimit()/sizeof(float),"ssd_image_shape");
@@ -1746,7 +1739,14 @@ public:
                 memcpy((char*)data.data()+offset,p,n);
             });
             output.insert(output.end(),data.begin(),data.end()); reads += reader.ReadBytesCount();
-            PrefixCacheInfo("[Vision] Image SSD cache hit (%zu bytes).\n",expected*sizeof(float));
+            const double readMs = std::chrono::duration<double,std::milli>(
+                Clock::now() - readBegin).count();
+            const double speed = readMs > 0 ? expected * sizeof(float) /
+                1048576.0 * 1000.0 / readMs : 0.0;
+            PrefixCacheInfo("[Vision] Image SSD cache hit (%zu bytes).\n", expected*sizeof(float));
+            FastllmEvent("vision", 0, "vision_cache_restore",
+                         "tier=L3(SSD) bytes=%zu vision_ssd_load_mib_s=%.2f",
+                         expected * sizeof(float), speed);
             return expected;
         } catch (const std::exception &) { return 0; }
     }
@@ -1803,9 +1803,7 @@ public:
               for (auto &item : items) {
                   if (item->cachedLen != ctx->cacheLen || item->tokens.size() > ctx->allTokens.size() ||
                       !std::equal(item->tokens.begin(),item->tokens.end(),ctx->allTokens.begin())) continue;
-                  if (item->mediaPageKeys.empty() != ctx->prefixCachePageKeys.empty() ||
-                      item->mediaPageKeys.size() > ctx->prefixCachePageKeys.size() ||
-                      !std::equal(item->mediaPageKeys.begin(),item->mediaPageKeys.end(),ctx->prefixCachePageKeys.begin())) continue;
+                  if (!Qwen35SnapshotMatchesContext(*item, ctx)) continue;
                   snapshot = item; break;
               }
             }
@@ -1830,6 +1828,24 @@ public:
         PublishPrefixRecord(ctx);
         Check(status.gpuReady(),"ssd_adopt_incomplete_components");
         status.cachedTokens = ctx->cacheLen;
+        ctx->progressPrefixLookupMs = std::max(ctx->progressPrefixLookupMs,
+                                               status.lookupMs > 0 ? status.lookupMs : status.totalMs);
+        ctx->progressPrefixRestoreMs = std::max(ctx->progressPrefixRestoreMs,
+                                                status.restoreMs);
+        const double ssdReadMiBS = status.readMs > 0 ?
+            status.loadedBytes / 1048576.0 * 1000.0 / status.readMs : 0.0;
+        const double ssdRestoreTokensS = status.totalMs > 0 ?
+            ctx->cacheLen * 1000.0 / status.totalMs : 0.0;
+        ctx->progressSsdReadMiBS = std::max(ctx->progressSsdReadMiBS, ssdReadMiBS);
+        ctx->progressSsdRestoreTokensS = std::max(
+            ctx->progressSsdRestoreTokensS, ssdRestoreTokensS);
+        if (tier == PrefixCacheRestoreStatus::SSD) {
+            ctx->progressL3Tokens = std::max(ctx->progressL3Tokens, ctx->cacheLen);
+        } else if (tier == PrefixCacheRestoreStatus::Host) {
+            ctx->progressL2Tokens = std::max(ctx->progressL2Tokens, ctx->cacheLen);
+        } else {
+            ctx->progressL1Tokens = std::max(ctx->progressL1Tokens, ctx->cacheLen);
+        }
         const int used = loaded > 0 ? std::min(ctx->cacheLen,loaded) : 0;
         if (used > 0) restored += used;
         const int copies = loaded > 0 ?
@@ -1856,6 +1872,40 @@ public:
                         ctx->multimodalPrefixSpans.size(),used,ctx->prefixCacheBasePageKeys.size());
         PrefixCacheDebug("[PrefixCache] restore: cached=%d need_recompute=%zu all=%zu pos_ids=%zu.\n",
                     ctx->cacheLen,ctx->currentTokens.size(),ctx->allTokens.size(),ctx->prefixCachePositionIds.size());
+        ctx->cacheSegments.clear();
+        PrefixCacheObservationSegment segment;
+        segment.sourceTier = tier == PrefixCacheRestoreStatus::SSD ? "L3" :
+            tier == PrefixCacheRestoreStatus::Host ? "L2" : "L1";
+        segment.promotedTo = segment.sourceTier == "L1" ? "NONE" : "L1";
+        segment.sourceTokens = used > 0 ? used : ctx->cacheLen;
+        segment.effectiveReusedTokens = segment.sourceTokens;
+        segment.lookupMs = status.lookupMs > 0 ? status.lookupMs : status.totalMs;
+        segment.restoreMs = status.restoreMs > 0 ? status.restoreMs : -1.0;
+        segment.readMiBS = ssdReadMiBS > 0 ? ssdReadMiBS : -1.0;
+        segment.restoreTokensS = ssdRestoreTokensS > 0 ? ssdRestoreTokensS : -1.0;
+        ctx->cacheSegments.push_back(segment);
+        if (tier == PrefixCacheRestoreStatus::SSD) {
+            FastllmEvent("cache", ctx->requestId, "cache_result",
+                         "source_tier=L3 promoted_to=L1 source_tokens=%d effective_reused_tokens=%d "
+                         "lookup_ms=%.3f restore_ms=%.3f read_mib_s=%.3f restore_tokens_s=%.3f",
+                         segment.sourceTokens, segment.effectiveReusedTokens,
+                         segment.lookupMs, segment.restoreMs, segment.readMiBS,
+                         segment.restoreTokensS);
+        } else if (segment.restoreMs > 0) {
+            FastllmEvent("cache", ctx->requestId, "cache_result",
+                         "source_tier=%s promoted_to=%s source_tokens=%d effective_reused_tokens=%d "
+                         "lookup_ms=%.3f restore_ms=%.3f",
+                         segment.sourceTier.c_str(), segment.promotedTo.c_str(),
+                         segment.sourceTokens, segment.effectiveReusedTokens,
+                         segment.lookupMs, segment.restoreMs);
+        } else {
+            FastllmEvent("cache", ctx->requestId, "cache_result",
+                         "source_tier=%s promoted_to=%s source_tokens=%d effective_reused_tokens=%d "
+                         "lookup_ms=%.3f",
+                         segment.sourceTier.c_str(), segment.promotedTo.c_str(),
+                         segment.sourceTokens, segment.effectiveReusedTokens,
+                         segment.lookupMs);
+        }
         ctx->intParams["ssd_loaded_len"] = 0;
     }
 };
@@ -1979,7 +2029,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
             }
             if (gated) {
                 ++writeGated;
-                PrefixCacheDebug("[Prefix SSD] write_gated: tokens=%d reason=%s context_tokens=%d min_context=%d min_reuse=%d gated=%llu (刻意不写，不计入丢点).\n",
+                PrefixCacheDebug("[Prefix SSD] write_gated: tokens=%d reason=%s context_tokens=%d min_context=%d min_reuse=%d gated=%llu (intentionally not written; not counted as a lost point).\n",
                              length,gatedReason,ctx->inputTokens,WriteMinContextTokens(),WriteMinReuse(),
                              (unsigned long long)writeGated.load(std::memory_order_relaxed));
                 return;
@@ -3100,6 +3150,12 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         const bool imported = Import(ctx,ticket->candidate,ticket->reader.get(),&ticket->state,restoreProgress);
         status.restoreMs = std::chrono::duration<double,std::milli>(Clock::now()-gpuBegin).count();
         status.totalMs = std::chrono::duration<double,std::milli>(Clock::now()-ticket->started).count();
+        FastllmEvent("cache", ctx->requestId, "cache_restore_profile",
+                     "measurement=native_ssd_restore tokens=%d "
+                     "read_ms=%.3f import_ms=%.3f total_ms=%.3f "
+                     "verified_payload_bytes=%llu imported=%d",
+                     ticket->candidate.length, status.readMs, status.restoreMs, status.totalMs,
+                     (unsigned long long)status.loadedBytes, imported ? 1 : 0);
         status.phase = imported ? Status::Ready :
             Clock::now() >= ticket->deadline ? Status::TimedOut : Status::Failed;
         if (!imported) status.reason = status.phase == Status::TimedOut ? "ssd_restore_timeout" : "gpu_restore_failed";
@@ -3173,17 +3229,80 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
     }
     if (ctx->intParams["ssd_lookup_done"]) return;
     ctx->intParams["ssd_lookup_done"] = 1;
+    const auto lookupBegin = Clock::now();
+    FastllmEvent("cache", ctx->requestId, "cache_lookup",
+                 "phase=begin current_tokens=%zu", ctx->currentTokens.size());
     const int pageLen = fastllm::GetPageLen();
     const int maxCandidate = ((int)ctx->currentTokens.size() - 1) / pageLen * pageLen;
     const int l1Length = Qwen35ReadyPagedPrefix(model,ctx);
     const int l2Length = Qwen35L2HostKVEnabled() ?
         model->QueryPagedSpillPrefix(ctx,maxCandidate) : 0;
     const int localLength = std::max(l1Length,l2Length);
+    int l1ResidentTokens = ctx->intParams["qwen35_l1_resident_tokens"];
+    int l2HostTokens = ctx->intParams["qwen35_l2_host_tokens"];
+    int combinedLocalTokens = ctx->intParams["qwen35_combined_local_tokens"];
+    const int l2QueryStatus = ctx->intParams["qwen35_l2_query_status"];
+    if (l1ResidentTokens <= 0 && l2HostTokens <= 0 && l1Length > 0)
+        l1ResidentTokens = l1Length;
+    if (combinedLocalTokens <= 0) combinedLocalTokens = localLength;
+    const char *l2QueryStatusText =
+        l2QueryStatus == 1 ? "ok" : l2QueryStatus == 2 ? "busy" :
+        l2QueryStatus == 3 ? "disabled" : l2QueryStatus == 4 ? "duplicate" :
+        l2QueryStatus == 5 ? "incomplete" : "unknown";
+    FastllmEvent("cache", ctx->requestId, "cache_candidates",
+                 "l1_resident_tokens=%d l2_host_tokens=%d combined_local_tokens=%d "
+                 "l2_query_status=%s duplicate_pages=%d first_gap_page=%d "
+                 "max_candidate_tokens=%d",
+                 l1ResidentTokens, l2HostTokens, combinedLocalTokens,
+                 l2QueryStatusText, ctx->intParams["qwen35_l2_duplicate_pages"],
+                 ctx->intParams["qwen35_l2_first_gap_page"], maxCandidate);
+    int l2SegmentIndex = -1;
+    auto recordLocalSegments = [&]() {
+        ctx->progressL1Tokens = std::max(ctx->progressL1Tokens, l1ResidentTokens);
+        ctx->progressL2Tokens = std::max(ctx->progressL2Tokens, l2HostTokens);
+        ctx->cacheSegments.clear();
+        if (l1ResidentTokens > 0) {
+            PrefixCacheObservationSegment segment;
+            segment.sourceTier = "L1";
+            segment.promotedTo = "NONE";
+            segment.sourceTokens = l1ResidentTokens;
+            segment.effectiveReusedTokens = l1ResidentTokens;
+            segment.lookupMs = status.lookupMs;
+            ctx->cacheSegments.push_back(segment);
+        }
+        if (l2HostTokens > 0) {
+            PrefixCacheObservationSegment segment;
+            segment.sourceTier = "L2";
+            segment.promotedTo = "L1";
+            segment.sourceTokens = l2HostTokens;
+            segment.effectiveReusedTokens = l2HostTokens;
+            segment.lookupMs = status.lookupMs;
+            ctx->cacheSegments.push_back(segment);
+            l2SegmentIndex = (int)ctx->cacheSegments.size() - 1;
+        }
+    };
+    auto emitLocalCacheEvents = [&]() {
+        if (l1ResidentTokens > 0) {
+            FastllmEvent("cache", ctx->requestId, "cache_result",
+                         "source_tier=L1 promoted_to=NONE source_tokens=%d "
+                         "effective_reused_tokens=%d lookup_ms=%.3f",
+                         l1ResidentTokens, l1ResidentTokens, status.lookupMs);
+        }
+        if (l2HostTokens > 0 && l2SegmentIndex >= 0 &&
+            ctx->cacheSegments[l2SegmentIndex].restoreMs > 0) {
+            FastllmEvent("cache", ctx->requestId, "cache_result",
+                         "source_tier=L2 promoted_to=L1 source_tokens=%d "
+                         "effective_reused_tokens=%d lookup_ms=%.3f restore_ms=%.3f",
+                         l2HostTokens, l2HostTokens, status.lookupMs,
+                         ctx->cacheSegments[l2SegmentIndex].restoreMs);
+        }
+    };
     PrefixCacheDebug("[PrefixCache] candidates: l1=%d l2=%d max=%d.\n",
                      l1Length,l2Length,maxCandidate);
+    status.lookupMs = std::chrono::duration<double,std::milli>(Clock::now()-lookupBegin).count();
     if (policy == "never" || !Ensure()) {
         if (localLength > 0) {
-            const bool useL2 = l2Length > l1Length;
+            const bool useL2 = l2HostTokens > 0;
             status.tier = useL2 ? Status::Host : Status::GPU;
             status.phase = Status::Ready;
             status.candidateTokens = localLength;
@@ -3199,7 +3318,9 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             }
             status.loadingState = PrefixCacheRecord::Ready;
             PublishPrefixRecord(ctx);
+            recordLocalSegments();
             if (useL2) {
+                const auto promoteBegin = Clock::now();
                 if (!model->PromotePagedSpillPrefix(ctx,localLength)) {
                     if (ctx->intParams["qwen35_l2_promotion_pending"]) {
                         status.phase = Status::Ready;
@@ -3213,6 +3334,9 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
                     status.loadingState = PrefixCacheRecord::Failed;
                     PublishPrefixRecord(ctx);
                 } else {
+                    const double restoreMs = std::chrono::duration<double,std::milli>(
+                        Clock::now()-promoteBegin).count();
+                    ctx->cacheSegments[l2SegmentIndex].restoreMs = restoreMs;
                     status.runtimeTier = PrefixCacheRecord::TierL1;
                     status.runtimeState = PrefixCacheRecord::RuntimeResident;
                     status.runtimeLease = 0;
@@ -3221,6 +3345,7 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
                     PublishPrefixRecord(ctx);
                 }
             }
+            emitLocalCacheEvents();
             return;
         }
         status.phase = Status::Miss; status.reason = "ssd_retrieval_disabled";
@@ -3236,6 +3361,7 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         for (int candidateLength : lengths)
             if (candidateLength > 0) wanted.push_back({candidateLength,Prefix(ctx,candidateLength)});
         auto candidates = store->MatchPrefixes(family,wanted,"prefix",true);
+        status.lookupMs = std::chrono::duration<double,std::milli>(Clock::now()-lookupBegin).count();
         std::stable_sort(candidates.begin(),candidates.end(),
                          [](const auto &a,const auto &b) { return a.length > b.length; });
         for (const auto &candidate : candidates) {
@@ -3274,10 +3400,13 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             PrefixCacheDebug("[Prefix SSD] request-restore-begin: request=%llu key=%s tier=L3(SSD) candidate_tokens=%d "
                         "timeout_ms=%d route=SSD_to_GPU.\n",
                         (unsigned long long)ticket->id,candidate.key.c_str(),candidate.length,timeoutMs);
+            FastllmEvent("cache", ctx->requestId, "cache_restore_begin",
+                         "tier=L3(SSD) phase=read candidate_tokens=%d ticket=%llu",
+                         candidate.length, (unsigned long long)ticket->id);
             prefetchChanged.notify_one(); return;
         }
         if (localLength > 0) {
-            const bool useL2 = l2Length > l1Length;
+            const bool useL2 = l2HostTokens > 0;
             status.tier = useL2 ? Status::Host : Status::GPU;
             status.phase = Status::Ready;
             status.candidateTokens = localLength;
@@ -3293,7 +3422,9 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             }
             status.loadingState = PrefixCacheRecord::Ready;
             PublishPrefixRecord(ctx);
+            recordLocalSegments();
             if (useL2) {
+                const auto promoteBegin = Clock::now();
                 if (!model->PromotePagedSpillPrefix(ctx,localLength)) {
                     if (ctx->intParams["qwen35_l2_promotion_pending"]) {
                         status.phase = Status::Ready;
@@ -3307,6 +3438,9 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
                     status.loadingState = PrefixCacheRecord::Failed;
                     PublishPrefixRecord(ctx);
                 } else {
+                    const double restoreMs = std::chrono::duration<double,std::milli>(
+                        Clock::now()-promoteBegin).count();
+                    ctx->cacheSegments[l2SegmentIndex].restoreMs = restoreMs;
                     status.runtimeTier = PrefixCacheRecord::TierL1;
                     status.runtimeState = PrefixCacheRecord::RuntimeResident;
                     status.runtimeLease = 0;
@@ -3315,6 +3449,7 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
                     PublishPrefixRecord(ctx);
                 }
             }
+            emitLocalCacheEvents();
             return;
         }
         status.phase = Status::Miss; status.reason = "no_published_checkpoint";
@@ -3327,6 +3462,9 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
     }
     PrefixCacheInfo("[PrefixCache] miss: tier=L3(SSD) reason=%s.\n",
                 status.reason.c_str());
+    FastllmEvent("cache", ctx->requestId, "cache_result",
+                 "source_tier=MISS promoted_to=NONE source_tokens=0 effective_reused_tokens=0 "
+                 "lookup_ms=%.3f reason=%s", status.lookupMs, status.reason.c_str());
 }
 
 bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::Checkpoint &candidate,
@@ -3547,8 +3685,33 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                 Check(entry["begin"].int_value() == begin, "ssd_mixed_bundle_range");
             bundlesByBegin[begin].push_back(bundle);
         }
-        struct LoadedBundle { Json::array segments; std::vector<char> data; };
+        // 2026-10-18（B21）：bundle 缓冲改成不零初始化。std::vector<char>::resize
+        // 会先把 3.3 GB 置零再被 ReadMany 覆盖，实测 kv_ms 2.7 s 里有相当一部分是
+        // 这次多余的写（fresh page fault + 置零）。unique_ptr<char[]> 不触碰内容。
+        struct LoadedBundle { std::unique_ptr<char[]> data; };
+        struct ImportSourceSegment {
+            const char *source = nullptr;
+            int heads = 0;
+            int rangeHeads = 0;
+            std::vector<std::pair<int,int>> ranges;
+        };
         std::map<std::tuple<int,int,int>,int> coverage;
+        // H2D 组装路径的实测计数（2026-10-18，B21）：证明整段 span 拷贝是否真的命中，
+        // 以及源/目标 head 布局差异；只计数，不改变装配结果。
+        uint64_t h2dSpanCopies = 0, h2dHeadCopies = 0;
+        uint64_t h2dAssembleBytes = 0, h2dCompareBytes = 0, h2dSegmentVisits = 0;
+        int h2dEntryHeads = -1, h2dTargetHeads = -1;
+        // 装配缓冲复用（2026-10-18，B21）：原来每个 target pool 都 new 一块
+        // tokens*heads*rowBytes（25k 次、每次 128 KB），首次写入的缺页占满 assemble。
+        // 改成整次 Import 复用一块只增不减的 scratch。
+        std::unique_ptr<char[]> assembleScratch;
+        size_t assembleScratchBytes = 0;
+        // 按 group 累加的三段计时（2026-10-18，B21）：原来的 tKv 在 group 循环里被覆盖，
+        // 导致 kv_ms 把 chunk 拷贝、拼装和 H2D 混在一起。这里分别累计。
+        double h2dReadManyMs = 0, h2dAssembleMs = 0, h2dCopyMs = 0;
+        // span 拷贝的单次字节直方图（2026-10-18，B21）：64 B vs 256 B 是本次变慢的直接
+        // 可疑点，先统计每次 memcpy 的字节数分布，再决定合并策略。
+        std::map<size_t, uint64_t> h2dSpanBytes;
         for (const auto &group : bundlesByBegin) {
             Check(!keepGoing || keepGoing(),"ssd_restore_cancelled_or_timeout");
             const int begin = group.first;
@@ -3556,16 +3719,19 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
             DataType sourceType = DataType::FLOAT16;
             size_t sourceUnit = 0, loadedBytes = 0;
             std::vector<LoadedBundle> loaded;
+            // Preserve segment order within each layer/side. Source storage
+            // stays owned by loaded through all target copies and H2D calls.
+            std::map<std::pair<int,int>, std::vector<ImportSourceSegment>> sourceSegments;
             std::vector<DiskPrefixCache::ReadSession::Request> requests;
             for (const auto &bundle : group.second) {
                 const size_t bundleBytes = (size_t)bundle["bytes"].number_value();
                 Check(bundleBytes > 0 && bundleBytes <= BufferBytes &&
                       loadedBytes <= HostLimit() - bundleBytes, "ssd_bundle_bytes");
                 LoadedBundle item;
-                item.segments = bundle["segments"].array_items();
-                item.data.resize(bundleBytes);
+                const auto &segments = bundle["segments"].array_items();
+                item.data.reset(new char[bundleBytes]);
                 size_t nextOffset = 0;
-                for (const auto &entry : item.segments) {
+                for (const auto &entry : segments) {
                     const int entryTokens = entry["tokens"].int_value();
                     const int entryHeads = entry["heads"].int_value();
                     const int entryDim = entry["dim"].int_value();
@@ -3585,6 +3751,18 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                               sourceType == entryType && sourceUnit == entryUnit,
                               "ssd_kv_source_layout");
                     }
+                    ImportSourceSegment segment;
+                    segment.source = item.data.get() + entryOffset;
+                    segment.heads = entryHeads;
+                    for (const auto &range : entry["ranges"].array_items()) {
+                        Check(range.is_array() && range.array_items().size() == 2, "ssd_kv_ranges");
+                        segment.ranges.push_back({range[0].int_value(),range[1].int_value()});
+                    }
+                    if (segment.ranges.empty()) segment.ranges.push_back({0,entryHeads});
+                    for (auto range : segment.ranges)
+                        segment.rangeHeads += range.second-range.first;
+                    sourceSegments[{entry["layer"].int_value(),entry["side"].int_value()}]
+                        .push_back(std::move(segment));
                     nextOffset += entryBytes;
                 }
                 Check(nextOffset == bundleBytes, "ssd_bundle_coverage");
@@ -3593,10 +3771,15 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                 loaded.push_back(std::move(item));
                 requests.push_back({bundle["chunks"],bundleBytes,
                     [&loaded,index](size_t offset,const char *p,size_t n) {
-                        memcpy(loaded[index].data.data()+offset,p,n);
+                        memcpy(loaded[index].data.get()+offset,p,n);
                     }});
             }
-            reader.ReadMany(requests);
+            {
+                const auto readManyStart = std::chrono::steady_clock::now();
+                reader.ReadMany(requests);
+                h2dReadManyMs += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - readManyStart).count();
+            }
             tKv = importMark();
             Check(tokens > 0 && begin >= 0 && begin + tokens <= length, "ssd_kv_token_range");
             for (auto &target : pools) {
@@ -3620,23 +3803,49 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                 }
                 Check(targetRangeHeads == targetHeads, "ssd_target_range_heads");
                 const size_t rowBytes = (size_t)targetDim * sourceUnit;
-                std::vector<char> output((size_t)tokens * targetHeads * rowBytes, 0);
+                // 不零初始化：下面按 head/token 完整覆盖，并由 all_of(filled) 兜底；
+                // 置零 3.3 GB 是纯浪费（2026-10-18，B21）。
+                const auto assembleStart = std::chrono::steady_clock::now();
+                const size_t outputBytes = (size_t)tokens * targetHeads * rowBytes;
+                if (outputBytes > assembleScratchBytes) {
+                    assembleScratch.reset(new char[outputBytes]);
+                    assembleScratchBytes = outputBytes;
+                }
+                char *outputPtr = assembleScratch.get();
                 std::vector<uint8_t> filled(targetHeads, 0);
-                for (const auto &item : loaded) for (const auto &entry : item.segments) {
-                    if (entry["layer"].int_value() != layer || entry["side"].int_value() != side) continue;
-                    const int entryHeads = entry["heads"].int_value();
-                    const size_t entryOffset = (size_t)entry["offset"].number_value();
-                    std::vector<std::pair<int,int>> sourceRanges;
-                    for (const auto &range : entry["ranges"].array_items()) {
-                        Check(range.is_array() && range.array_items().size() == 2, "ssd_kv_ranges");
-                        sourceRanges.push_back({range[0].int_value(),range[1].int_value()});
-                    }
-                    if (sourceRanges.empty()) sourceRanges.push_back({0,entryHeads});
-                    int sourceRangeHeads = 0;
-                    for (auto range : sourceRanges) sourceRangeHeads += range.second-range.first;
-                    Check(sourceRangeHeads == entryHeads, "ssd_kv_range_heads");
-                    const char *source = item.data.data()+entryOffset;
+                const auto matching = sourceSegments.find({layer,side});
+                if (matching != sourceSegments.end()) for (const auto &entry : matching->second) {
+                    ++h2dSegmentVisits;
+                    const int entryHeads = entry.heads;
+                    const auto &sourceRanges = entry.ranges;
+                    Check(entry.rangeHeads == entryHeads, "ssd_kv_range_heads");
+                    const char *source = entry.source;
                     int sourceHeadBase = 0;
+                    // 同构快速路径（2026-10-18，B21）：当本段覆盖全部 head、源/目标 head
+                    // 布局一致（单 range 0..targetHeads）时，整块 tokens*heads*rowBytes 一次
+                    // memcpy 完成，替代逐 head/逐 token 的小拷贝。真实请求里 KV 组装
+                    // 2.58 s 只跑到约 1.25 GB/s，瓶颈就是这种小拷贝。非 identity 布局仍走
+                    // 原逐 head 路径（含 replicated head 的 memcmp 校验）。
+                    // The global head range must match: equally sized TP shards
+                    // may hold different heads. An already filled replica must
+                    // take the checked comparison path below, never overwrite it.
+                    const bool identityLayout =
+                        entryHeads == targetHeads && sourceRanges.size() == 1 &&
+                        sourceRanges[0].second - sourceRanges[0].first == entryHeads &&
+                        lease.ranges.size() == 1 &&
+                        lease.ranges[0].second - lease.ranges[0].first == targetHeads &&
+                        sourceRanges[0] == lease.ranges[0] &&
+                        std::none_of(filled.begin(), filled.end(), [](uint8_t v){return v != 0;});
+                    if (identityLayout) {
+                        memcpy(outputPtr, source, (size_t)tokens * entryHeads * rowBytes);
+                        h2dAssembleBytes += (size_t)tokens * entryHeads * rowBytes;
+                        std::fill(filled.begin(), filled.end(), uint8_t(1));
+                        sourceHeadBase += targetHeads;
+                        h2dSpanCopies += (uint64_t)tokens;
+                        h2dSpanBytes[(size_t)tokens * entryHeads * rowBytes] += 1;
+                        h2dEntryHeads = entryHeads;
+                        h2dTargetHeads = targetHeads;
+                    } else
                     for (auto sourceRange : sourceRanges) {
                         Check(sourceRange.first >= 0 && sourceRange.second > sourceRange.first &&
                                   sourceRange.second <= model->num_key_value_heads,
@@ -3645,45 +3854,75 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                         for (auto targetRange : lease.ranges) {
                             const int lo = std::max(sourceRange.first,targetRange.first);
                             const int hi = std::min(sourceRange.second,targetRange.second);
-                            for (int globalHead = lo; globalHead < hi; ++globalHead) {
-                                const int sourceHead = sourceHeadBase+globalHead-sourceRange.first;
-                                const int targetHead = targetHeadBase+globalHead-targetRange.first;
-                                Check(targetHead >= 0 && targetHead < targetHeads &&
-                                          sourceHead >= 0 && sourceHead < entryHeads,
+                            const int spanHeads = hi - lo;
+                            if (spanHeads > 0) {
+                                const int sourceHeadStart = sourceHeadBase+lo-sourceRange.first;
+                                const int targetHeadStart = targetHeadBase+lo-targetRange.first;
+                                Check(targetHeadStart >= 0 && targetHeadStart+spanHeads <= targetHeads &&
+                                          sourceHeadStart >= 0 && sourceHeadStart+spanHeads <= entryHeads,
                                       "ssd_kv_range_bounds");
-                                for (int token = 0; token < tokens; ++token) {
-                                    char *destination = output.data()+
-                                        ((size_t)token*targetHeads+targetHead)*rowBytes;
-                                    const char *sourceRow = source+
-                                        ((size_t)token*entryHeads+sourceHead)*rowBytes;
-                                    if (filled[targetHead]) {
-                                        // TP schemes may intentionally replicate
-                                        // a KV head.  Redundant copies are safe
-                                        // only when their bytes agree; silently
-                                        // accepting a conflict would restore an
-                                        // order-dependent cache.
-                                        Check(memcmp(destination,sourceRow,rowBytes) == 0,
-                                              "ssd_kv_replicated_conflict");
-                                    } else {
-                                        memcpy(destination,sourceRow,rowBytes);
+                                bool anyFilled = false;
+                                for (int head = 0; head < spanHeads; ++head)
+                                    if (filled[targetHeadStart+head]) { anyFilled = true; break; }
+                                if (!anyFilled) {
+                                    // 连续 span：每个 token 一次 memcpy 覆盖整段 head，
+                                    // 替代原来每 head 一次的小拷贝（2026-10-18，B21）。
+                                    const size_t spanBytes = (size_t)spanHeads*rowBytes;
+                                    for (int token = 0; token < tokens; ++token) {
+                                        memcpy(outputPtr+
+                                                   ((size_t)token*targetHeads+targetHeadStart)*rowBytes,
+                                               source+
+                                                   ((size_t)token*entryHeads+sourceHeadStart)*rowBytes,
+                                               spanBytes);
                                     }
+                                    h2dAssembleBytes += (uint64_t)tokens * spanBytes;
+                                    for (int head = 0; head < spanHeads; ++head)
+                                        filled[targetHeadStart+head] = 1;
+                                    h2dSpanCopies += (uint64_t)tokens;
+                                    h2dSpanBytes[spanBytes] += (uint64_t)tokens;
+                                    h2dEntryHeads = entryHeads;
+                                    h2dTargetHeads = targetHeads;
+                                } else {
+                                    for (int globalHead = lo; globalHead < hi; ++globalHead) {
+                                        const int sourceHead = sourceHeadBase+globalHead-sourceRange.first;
+                                        const int targetHead = targetHeadBase+globalHead-targetRange.first;
+                                        for (int token = 0; token < tokens; ++token) {
+                                            char *destination = outputPtr+
+                                                ((size_t)token*targetHeads+targetHead)*rowBytes;
+                                            const char *sourceRow = source+
+                                                ((size_t)token*entryHeads+sourceHead)*rowBytes;
+                                            // TP schemes may intentionally replicate a
+                                            // KV head; redundant copies are safe only when
+                                            // their bytes agree.
+                                            h2dCompareBytes += rowBytes;
+                                            Check(memcmp(destination,sourceRow,rowBytes) == 0,
+                                                  "ssd_kv_replicated_conflict");
+                                        }
+                                    }
+                                    for (int head = 0; head < spanHeads; ++head)
+                                        filled[targetHeadStart+head] = 1;
+                                    h2dHeadCopies += (uint64_t)spanHeads * tokens;
+                                    h2dSpanBytes[rowBytes] += (uint64_t)spanHeads * tokens;
                                 }
-                                filled[targetHead] = 1;
                             }
                             targetHeadBase += targetRange.second-targetRange.first;
                         }
                         sourceHeadBase += sourceRange.second-sourceRange.first;
                     }
+                    (void)sourceHeadBase;
                 }
                 Check(std::all_of(filled.begin(),filled.end(),[](uint8_t v){return v != 0;}),
                       "ssd_kv_missing_range");
+                h2dAssembleMs += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - assembleStart).count();
+                const auto copyStart = std::chrono::steady_clock::now();
                 if (convert) {
                     FastllmCudaSetDevice(lease.rank);
                     Data source(DataType::FLOAT16,std::vector<int>{targetHeads,tokens,targetDim});
                     source.Allocate();
                     for (int token = 0; token < tokens; ++token) for (int head = 0; head < targetHeads; ++head)
                         memcpy(source.cpuData+((size_t)head*tokens+token)*rowBytes,
-                               output.data()+((size_t)token*targetHeads+head)*rowBytes,rowBytes);
+                               outputPtr+((size_t)token*targetHeads+head)*rowBytes,rowBytes);
                     source.ToDevice(DataDevice::CUDA,{lease.rank},true);
                     bool hasReused = false;
                     const int firstPage = begin / lease.pool->pageLen;
@@ -3719,7 +3958,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                                 for (int head = 0; head < targetHeads; ++head) {
                                     memcpy(pageSource.cpuData+
                                                ((size_t)head*count+token)*rowBytes,
-                                           output.data()+
+                                           outputPtr+
                                                ((size_t)(copied+token)*targetHeads+head)*rowBytes,
                                            rowBytes);
                                 }
@@ -3750,10 +3989,12 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                         }
                         FastllmCudaCopyFromHostToDevice(
                             (char*)lease.pool->cudaData+(size_t)lease.ids[page]*lease.pageBytes+within*tokenBytes,
-                            output.data()+(size_t)copied*tokenBytes,count*tokenBytes);
+                            outputPtr+(size_t)copied*tokenBytes,count*tokenBytes);
                         copied += count;
                     }
                 }
+                h2dCopyMs += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - copyStart).count();
                 coverage[targetKey] += tokens;
             }
         }
@@ -3761,8 +4002,37 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         Check(!keepGoing || keepGoing(),"ssd_restore_cancelled_or_timeout");
         // Make every native/conversion H2D write complete before recording the
         // producer events consumed by the direct L1 publication transaction.
+        const auto h2dSyncStart = std::chrono::steady_clock::now();
         FastllmCudaSyncCurrentThreadStream();
+        const double h2dSyncMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - h2dSyncStart).count();
         tCopy = importMark();
+        char spanHistText[256]; spanHistText[0] = 0;
+        {
+            size_t used = 0; int shown = 0;
+            for (const auto &entry : h2dSpanBytes) {
+                if (shown++ >= 6) break;
+                used += (size_t)std::snprintf(spanHistText+used, sizeof(spanHistText)-used,
+                                              "%s%zu:%llu", used ? "," : "", entry.first,
+                                              (unsigned long long)entry.second);
+                if (used + 32 >= sizeof(spanHistText)) break;
+            }
+        }
+        // 2026-10-18（B21）：H2D 窗口的原生分段。copy_ms 是 tKv→sync 完成的整段
+        // （含拷贝调用与最后一次全流同步），sync_ms 单独量最后一个同步的等待；
+        // 两者都是在既有同步点上计时，不新增任何同步或拷贝。
+        FastllmEvent("cache", ctx->requestId, "cache_h2d_profile",
+                     "tokens=%d load_ms=%.3f state_ms=%.3f kv_ms=%.3f copy_ms=%.3f "
+                     "sync_ms=%.3f span_copies=%llu head_copies=%llu entry_heads=%d "
+                     "target_heads=%d readmany_ms=%.3f assemble_ms=%.3f h2d_ms=%.3f "
+                     "span_bytes=%s assemble_bytes=%llu compare_bytes=%llu "
+                     "assemble_segment_visits=%llu total_ms=%.3f",
+                     length, tLoad, tState-tLoad, tKv-tState, tCopy-tKv, h2dSyncMs,
+                     (unsigned long long)h2dSpanCopies, (unsigned long long)h2dHeadCopies,
+                     h2dEntryHeads, h2dTargetHeads, h2dReadManyMs, h2dAssembleMs, h2dCopyMs,
+                     spanHistText, (unsigned long long)h2dAssembleBytes,
+                     (unsigned long long)h2dCompareBytes,
+                     (unsigned long long)h2dSegmentVisits, importMark());
         PrefixCacheDebug("[Prefix SSD] import-profile: load_ms=%.1f state_ms=%.1f kv_ms=%.1f copy_ms=%.1f total_ms=%.1f.\n",
                          tLoad, tState-tLoad, tKv-tState, tCopy-tKv, importMark());
         std::string provenance = candidate.provenance;
@@ -3777,6 +4047,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         SetProvenance(ctx,provenance);
         if (!ctx->prefixCachePageKeys.empty()) snapshot->mediaPageKeys.assign(ctx->prefixCachePageKeys.begin(),
             ctx->prefixCachePageKeys.begin()+length/fastllm::GetPageLen());
+        Check(Qwen35SetSnapshotMatchIdentity(ctx, *snapshot), "ssd_snapshot_prefix_identity");
         // The H2D work above is the producer for the newly adopted L1 pages.
         // Record its real stream events before the atomic ledger publication.
         model->RecordPagedPrefixProducerEventsOnCurrentThread();
@@ -3804,12 +4075,19 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
             auto &items = Qwen35LinearPrefixSnapshots()[model];
             items.reserve(Qwen35LinearPrefixSnapshotMaxRecords() + 1);
         }
+        const double publishBeginMs = importMark();
         Check(model->PublishDirectPagedPrefix(ctx, length, [&]() {
             for (auto &entry : pools)
                 entry.second->pool->Record(snapshot->tokens, entry.second->ids,
                                            ctx->PrefixCachePageKeys());
             return true;
         }, rollbackDirectPages), "ssd_direct_l1_adoption_failed");
+        const double publishEndMs = importMark();
+        FastllmEvent("cache", ctx->requestId, "cache_import_profile",
+                     "measurement=native_ssd_import timing_scope=through_l1_publication tokens=%d "
+                     "pre_publication_ms=%.3f l1_publication_ms=%.3f "
+                     "elapsed_ms=%.3f",
+                     length, publishBeginMs, publishEndMs-publishBeginMs, publishEndMs);
         // Keep the imported GPU references alive until the scheduler installs
         // the pages into ctx->pastKeyValues and Pick() takes its normal owner.
         if (model->pagedSpillState) {
