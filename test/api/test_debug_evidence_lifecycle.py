@@ -1,5 +1,7 @@
 """Production reporter and API lifecycle regressions; CPU only, no native library."""
 import asyncio
+import ast
+import ctypes
 import io
 import json
 import os
@@ -225,6 +227,111 @@ class CompletionLifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(instance.model.aborts, [101])
         self.assertTrue(any("error_type=RuntimeError" in e for e in self.events))
         self.assertTrue(any("event=request_finished " in e and "status=error" in e for e in self.events))
+
+    async def test_actual_native_terminal_tail_cancel_releases_owner_before_yield(self):
+        # Extract the actual production method, replacing only native calls and
+        # tokenizer. This reproduces the post--1 buffered tail, not a mock of
+        # the API cleanup policy.
+        tree = ast.parse((REPO / "tools/fastllm_pytools/llm.py").read_text())
+        method = next(n for owner in tree.body if isinstance(owner, ast.ClassDef) and owner.name == "model"
+                      for n in owner.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "stream_response_handle_async")
+        class Native:
+            calls = 0
+            owner = None
+            def fetch_response_tokens_batch_llm_model(self, model_id, handle, buffer, capacity):
+                self.calls += 1
+                if self.calls == 1:
+                    buffer[0] = 123
+                    return 1
+                self.owner.native_released = True
+                self.owner.instance.conversation_handles["new-request"] = handle
+                return -1
+        native = Native()
+        namespace = {"asyncio": asyncio, "ctypes": ctypes, "fastllm_lib": native}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[])),
+                     "actual-stream-method", "exec"), namespace)
+        class Tokenizer:
+            def decode(self, tokens):
+                return "\ufffd"
+        class TailModel(LifecycleModel):
+            stream_response_handle_async = namespace["stream_response_handle_async"]
+            def __init__(self):
+                super().__init__()
+                self.model = 123
+                self.save_history = False
+                self.hf_tokenizer = Tokenizer()
+                self.native_released = False
+                self.stats_after_release = 0
+            def _can_apply_hf_chat_template(self):
+                return True
+            def _uses_hf_deepseek_v4_tokenizer(self):
+                return False
+            def get_response_statistics(self, handle):
+                if self.native_released:
+                    self.stats_after_release += 1
+                return {"output_tokens": 1, "cached_input_tokens": 0, "missed_input_tokens": 17}
+        model = TailModel()
+        native.owner = model
+        instance = self.instance(model)
+        instance.enable_thinking = False
+        model.instance = instance
+        generator, background = await instance.create_chat_completion(request(stream=True), RawRequest())
+        tail_seen = False
+        for _ in range(5):
+            chunk = await anext(generator)
+            if "\ufffd" in chunk:
+                tail_seen = True
+                break
+        self.assertTrue(tail_seen)
+        self.assertTrue(model.native_released)
+        self.assertEqual(instance.conversation_handles, {"new-request": 101})
+        await generator.aclose()
+        await background()
+        self.assertEqual(model.aborts, [])
+        self.assertEqual(model.stats_after_release, 0)
+        self.assertEqual(instance.conversation_handles, {"new-request": 101})
+        await self.assert_stopped(instance)
+
+    async def test_native_capacity_error_does_not_abort_reused_handle_in_either_api(self):
+        from tools.fastllm_pytools.generation_errors import CapacityUnavailableError
+        from tools.fastllm_pytools.openai_server.protocal.anthropic_protocol import AnthropicMessageRequest
+        class ReusedCapacity(LifecycleModel):
+            instance = None
+            def stream_response_handle_async(self, handle):
+                async def generate():
+                    self.instance.conversation_handles["new-request"] = handle
+                    raise CapacityUnavailableError()
+                    yield ""
+                return generate()
+        for api in ("openai", "anthropic"):
+            for streaming in (False, True):
+                with self.subTest(api=api, stream=streaming):
+                    self.events.clear()
+                    self.reporters.clear()
+                    model = ReusedCapacity()
+                    instance = self.instance(model)
+                    model.instance = instance
+                    if api == "openai":
+                        response = await instance.create_chat_completion(request(stream=streaming), RawRequest())
+                    else:
+                        response = await instance.create_anthropic_message(
+                            AnthropicMessageRequest(model="qwen3.5", max_tokens=128,
+                                stream=streaming, messages=[{"role":"user","content":"answer"}]), RawRequest())
+                    if streaming:
+                        generator, background = response
+                        chunks = [chunk async for chunk in generator]
+                        await background()
+                        decoded_frames = []
+                        for chunk in chunks:
+                            for line in chunk.splitlines():
+                                if line.startswith("data: ") and line != "data: [DONE]":
+                                    decoded_frames.append(json.loads(line[6:]))
+                        self.assertIn("缓存容量不足", json.dumps(decoded_frames, ensure_ascii=False))
+                    else:
+                        self.assertIn("缓存容量不足", response.message)
+                    self.assertEqual(model.aborts, [])
+                    self.assertEqual(instance.conversation_handles, {"new-request": 101})
+                    await self.assert_stopped(instance)
 
     async def test_stream_value_error_finishes_error_without_success_fallthrough(self):
         class Broken(LifecycleModel):

@@ -3141,7 +3141,8 @@ class model:
                     pending_tokens.clear()
                 yield cur
 
-    async def stream_response_handle_async(self, handle, response_statistics = None):
+    async def stream_response_handle_async(self, handle, response_statistics = None,
+                                           on_native_context_released = None):
         import time
         is_prefill = True
         start_time = time.time()
@@ -3181,8 +3182,12 @@ class model:
                         yield ""
                     continue
                 is_prefill = False
-                capture_response_statistics()
                 if count <= -1:
+                    # The native fetch has already deleted this context. Retire
+                    # its API ownership before any buffered tail is yielded.
+                    # Never sample a bare handle again after native release.
+                    if on_native_context_released is not None:
+                        on_native_context_released()
                     if count == -2:
                         self._raise_prompt_too_long(handle)
                     if count == -3:
@@ -3195,6 +3200,7 @@ class model:
                             pass
                     break
 
+                capture_response_statistics()
                 # Decode at the original token boundaries and only coalesce
                 # the yielded text. This keeps byte-fallback handling and exact
                 # output text identical to the one-token streaming path.
@@ -3225,8 +3231,12 @@ class model:
                 count, ready_tokens = await asyncio.to_thread(fetch_ready_tokens)
                 if count == 0:
                     continue
-                capture_response_statistics()
                 if count <= -1:
+                    # The native fetch has already deleted this context. Retire
+                    # its API ownership before any buffered tail is yielded.
+                    # Never sample a bare handle again after native release.
+                    if on_native_context_released is not None:
+                        on_native_context_released()
                     if count == -2:
                         self._raise_prompt_too_long(handle)
                     if count == -3:
@@ -3239,6 +3249,7 @@ class model:
                         except:
                             pass
                     break
+                capture_response_statistics()
                 for token in ready_tokens:
                     ret += self._decode_fastllm_token(token)
                     if (self.save_history and

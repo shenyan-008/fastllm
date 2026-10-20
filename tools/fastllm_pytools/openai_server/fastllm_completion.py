@@ -70,7 +70,7 @@ def _observe_completion_lifecycle(function):
         except BaseException as error:
             terminal = "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
             self._record_request_error(request_id, error)
-            if isinstance(error, PromptTooLongError):
+            if isinstance(error, (PromptTooLongError, CapacityUnavailableError)):
                 self._release_conversation_handle(request_id, handle)
             raise
         finally:
@@ -79,9 +79,9 @@ def _observe_completion_lifecycle(function):
 
 
 try:
-    from ..generation_errors import PromptTooLongError
+    from ..generation_errors import PromptTooLongError, CapacityUnavailableError
 except ImportError:
-    from generation_errors import PromptTooLongError
+    from generation_errors import PromptTooLongError, CapacityUnavailableError
 
 try:
     from ..gemma4_multimodal import (
@@ -2334,6 +2334,7 @@ class FastLLmCompletion:
       self,
       handle: int,
       response_statistics: Dict[str, int],
+      request_id: Optional[str] = None,
   ) -> AsyncIterator:
       stream_fn = self.model.stream_response_handle_async
       try:
@@ -2341,20 +2342,26 @@ class FastLLmCompletion:
       except (TypeError, ValueError):
           return stream_fn(handle)
 
+      terminal_callback = {}
+      if request_id is not None and (
+              "on_native_context_released" in parameters or
+              any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())):
+          terminal_callback["on_native_context_released"] = (
+              lambda: self._release_conversation_handle(request_id, handle))
       statistics_parameter = parameters.get("response_statistics")
       if statistics_parameter is not None:
           if statistics_parameter.kind == inspect.Parameter.POSITIONAL_ONLY:
-              return stream_fn(handle, response_statistics)
+              return stream_fn(handle, response_statistics, **terminal_callback)
           return stream_fn(
-              handle, response_statistics = response_statistics)
+              handle, response_statistics = response_statistics, **terminal_callback)
       if any(parameter.kind == inspect.Parameter.VAR_KEYWORD
              for parameter in parameters.values()):
           return stream_fn(
-              handle, response_statistics = response_statistics)
+              handle, response_statistics = response_statistics, **terminal_callback)
       if any(parameter.kind == inspect.Parameter.VAR_POSITIONAL
              for parameter in parameters.values()):
-          return stream_fn(handle, response_statistics)
-      return stream_fn(handle)
+          return stream_fn(handle, response_statistics, **terminal_callback)
+      return stream_fn(handle, **terminal_callback)
 
   def _chat_usage(
       self,
@@ -3129,7 +3136,7 @@ class FastLLmCompletion:
           register(handle, request_id)
       response_statistics: Dict[str, int] = {}
       result_generator = self._stream_response_handle_with_statistics(
-          handle, response_statistics)
+          handle, response_statistics, request_id)
 
       if request.stream:
           return (self.anthropic_message_stream_generator(
@@ -3143,7 +3150,7 @@ class FastLLmCompletion:
                   request, raw_request, handle, result_generator, request_id,
                   input_token_len, parser_request,
                   response_statistics = response_statistics)
-          except PromptTooLongError as e:
+          except (PromptTooLongError, CapacityUnavailableError) as e:
               self._release_conversation_handle(request_id, handle)
               return self.create_error_response(str(e))
           except ValueError as e:
@@ -3370,7 +3377,7 @@ class FastLLmCompletion:
       # logging.info(f"Created conversation: {request_id}, handle: {handle}")
       response_statistics: Dict[str, int] = {}
       result_generator = self._stream_response_handle_with_statistics(
-          handle, response_statistics)
+          handle, response_statistics, request_id)
       # --think 是用户显式指定"在输出前补 <think>\n 起始标签"的开关，
       # 严格按用户意愿执行，与 enable_thinking（是否进入思考模式）解耦。
       need_think_prefix = self.think
@@ -3394,7 +3401,7 @@ class FastLLmCompletion:
                   input_token_len, think = need_think_prefix,
                   emit_reasoning_content = emit_reasoning_content,
                   response_statistics = response_statistics)
-          except PromptTooLongError as e:
+          except (PromptTooLongError, CapacityUnavailableError) as e:
               self._release_conversation_handle(request_id, handle)
               return self.create_error_response(str(e))
           except ValueError as e:
@@ -4034,7 +4041,7 @@ class FastLLmCompletion:
         reporter.error(e, stage="stream_generation")
         # A native context error is terminal: fetching it already freed the
         # backend handle, which another request may have reused.
-        if isinstance(e, PromptTooLongError):
+        if isinstance(e, (PromptTooLongError, CapacityUnavailableError)):
           self._release_conversation_handle(request_id, handle)
         elif self._abort_conversation_handle(request_id, handle):
           logging.info(f"Abort failed streaming request: {request_id}")
@@ -4294,7 +4301,7 @@ class FastLLmCompletion:
               "message_stop",
               MessageStopEvent())
       except ValueError as e:
-          if isinstance(e, PromptTooLongError):
+          if isinstance(e, (PromptTooLongError, CapacityUnavailableError)):
               self._release_conversation_handle(request_id, handle)
           elif self._abort_conversation_handle(request_id, handle):
               logging.info(f"Abort failed Anthropic streaming request: {request_id}")
