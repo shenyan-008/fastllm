@@ -1,3 +1,5 @@
+> **2026-10-20 当前接续入口：** [完整交接](docs/request-observability-handoff-20261020.md) · [新窗口提示](docs/request-observability-next-window-prompt-20261020.md)。用户已结束本代理，只做文档交接；不得据旧“自动部署/最新现场”条目执行动作。master未改，运行故障尚未解决。
+
 # 项目技能
 
 ## Skills

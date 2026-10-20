@@ -1,3 +1,5 @@
+> **2026-10-20 接续更新：本页旧“当前/最新/自动部署”正文仅作历史。** 当前事实与未解决的启动OOM见[最新完整交接](request-observability-handoff-20261020.md)，接手使用[新窗口提示](request-observability-next-window-prompt-20261020.md)。当前代理已被用户结束，仅更新文档；不构成构建、重启、回退、清缓存或GPU授权。推理每秒状态CPU/构建通过，实际启动未成功，master未改。
+
 # B21 物理 SSD 直读模式（2026-10-19）
 
 > 最新状态与留痕目录：[request-observability-current-state-20261019.md](request-observability-current-state-20261019.md)；[request-observability-actions-ledger-20261019.md](request-observability-actions-ledger-20261019.md)。

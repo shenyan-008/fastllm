@@ -1,3 +1,5 @@
+> **2026-10-20 当前接续入口：** [完整交接](docs/request-observability-handoff-20261020.md) · [新窗口提示](docs/request-observability-next-window-prompt-20261020.md)。用户已结束本代理，只做文档交接；不得据旧“自动部署/最新现场”条目执行动作。master未改，运行故障尚未解决。
+
 # 请求观测交接入口（2026-10-19）
 
 > 2026-10-19 approved startup defaults: P-State 5s / 5s / 5s / 5%; SSD directory must be user-selected through CLI or explicit environment. With no SSD directory, no automatic disk cache is created. Source changes only; old frozen build is unchanged. See [default settings](docs/prefix-cache-source-defaults-20261019.md).
@@ -257,3 +259,12 @@ user/debug共用同一采集和事件schema；user不另建计时、内存采样
 ## 2026-10-20 仅推理每秒显示修正交付（未部署）
 
 代码03a74c9a；77项联合CPU检查全部通过、零失败零跳过。新目录 `/mnt/nvme/LLM/0925/build/inference-only-heartbeat-20261020T024449387374Z` 后台SM75/-j36构建完成，error行0，165项打包文件与源码一致、依赖无缺失、实际库仅SM75。库SHA256 `705479ac72cfcdad2f519d2b15aec04a4b7f5df684dbaf6d1e18c2bbfd4cb3f3`。收据与原始记录：`logs/inference-only-heartbeat-20261020T024449387374Z/` 下JOINT-CPU-RESULT.json、BUILD-RESULT.json、ARTIFACT-ACCEPTANCE.json。部署时不自动启用每秒状态，原加载输出保留；每秒phase_status限推理请求，user是debug/raw投影。未启停服务或发GPU请求；OOM与卡死未确认修复。master保持5aeae878，此前代码与旧构建不覆盖。
+
+
+## 2026-10-20 最终交接状态（用户已结束本代理）
+
+最新完整交接：`docs/request-observability-handoff-20261020.md`；新窗口提示：`docs/request-observability-next-window-prompt-20261020.md`。唯一源码fastllm，修复分支fix/request-phase-heartbeat-20261020；代码03a74c9a，master仍5aeae878，未合并/回退。最新build/inference-only-heartbeat-20261020T024449387374Z，库SHA705479ac72cfcdad2f519d2b15aec04a4b7f5df684dbaf6d1e18c2bbfd4cb3f3。77项CPU/新目录SM75/-j36构建和产物检查通过；实际用户启动仍失败，推理期每秒显示未完成真实客户端验收，不能宣称全部运行验收成功。
+
+03a仅纠正误加的部署心跳联动：加载保持原样，推理每秒phase_status保留，user是debug/raw严格子集。首次启动被host OOM杀死已有内核证据；64.236GiB真实control.log的索引重建会ReadWholeFile整读，master同样有此代码；当前是否实际触发重建尚未查核，无分配栈/CPU复现/修复。一次startup原始阶段runtime_buffers明确且RSS暴涨；并行-j36构建的内存竞争未量化，不得用未排除混杂的数据断言单一根因。control.log是权威缓存记录，禁止当普通日志删除。只读快照11:03+08时无服务/8080监听，后续需再核对。
+
+用户最新只授权更新文档/交接；本代理已停止实现与调查，没有再构建、部署或GPU动作。下一AI先只读核对后等用户指定基准/回退或修复方向。所有历史“自动部署/当前PID/旧源码路径/最新构建”只属当时时点，禁止直接执行旧入口。57项历史evidence删除保持未暂存；旧损失和留痕缺口不因新提交抹去。
