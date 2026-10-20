@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import itertools
 import logging
 import os
+import subprocess
 import threading
 import time
 from typing import Callable, Mapping
@@ -40,6 +41,86 @@ def _positive(value: object) -> float | None:
     except (TypeError, ValueError):
         return None
     return parsed if parsed > 0 else None
+
+
+class _ResourceSampler:
+    """One process/host/GPU snapshot per second, shared by all live requests."""
+
+    def __init__(self, interval_s: float = 1.0) -> None:
+        self._interval = interval_s
+        self._lock = threading.Lock()
+        self._values: dict[str, str] = {}
+        self._started = False
+        self._stop = threading.Event()
+
+    def start(self) -> None:
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+        threading.Thread(target=self._loop, name="fastllm-resource-sampler", daemon=True).start()
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self._interval):
+            try:
+                self._sample()
+            except Exception:
+                continue
+
+    def _sample(self) -> None:
+        values: dict[str, str] = {}
+        try:
+            with open("/proc/meminfo", encoding="ascii") as stream:
+                for line in stream:
+                    if line.startswith("MemAvailable:"):
+                        values["host_mem_available_mib"] = str(int(line.split()[1]) // 1024)
+                        break
+        except (OSError, ValueError, IndexError):
+            pass
+        try:
+            with open("/proc/self/statm", encoding="ascii") as stream:
+                pages = int(stream.read().split()[1])
+            values["proc_rss_mib"] = str(pages * os.sysconf("SC_PAGE_SIZE") // (1024 * 1024))
+        except (OSError, ValueError, IndexError):
+            pass
+        try:
+            with open("/proc/loadavg", encoding="ascii") as stream:
+                values["cpu_load1"] = stream.read().split()[0]
+        except (OSError, IndexError):
+            pass
+        try:
+            completed = subprocess.run(
+                ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=5, check=False)
+            utils: list[int] = []
+            used = 0
+            for line in completed.stdout.strip().splitlines():
+                parts = [part.strip() for part in line.split(",")]
+                if len(parts) != 2:
+                    continue
+                utils.append(int(parts[0]))
+                used += int(parts[1])
+            if utils:
+                values["gpu_util_max_pct"] = str(max(utils))
+                values["gpu_mem_used_mib"] = str(used)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        with self._lock:
+            self._values = values
+
+    def snapshot(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self._values)
+
+
+_SAMPLER = _ResourceSampler()
+
+
+def resource_snapshot() -> dict[str, str]:
+    """Start the shared sampler on first use and return its latest values."""
+    _SAMPLER.start()
+    return _SAMPLER.snapshot()
 
 
 @dataclass
@@ -296,6 +377,22 @@ class RequestProgressReporter:
         ):
             if value is not None:
                 fields[key] = f"{value:.3f}"
+        snapshot = resource_snapshot()
+        rss = snapshot.get("proc_rss_mib")
+        if rss is not None:
+            fields["proc_rss_mib"] = rss
+        host = snapshot.get("host_mem_available_mib")
+        if host is not None:
+            fields["host_mem_available_mib"] = host
+        load = snapshot.get("cpu_load1")
+        if load is not None:
+            fields["cpu_load1"] = load
+        gpu_util = snapshot.get("gpu_util_max_pct")
+        if gpu_util is not None:
+            fields["gpu_util_max_pct"] = gpu_util
+        gpu_mem = snapshot.get("gpu_mem_used_mib")
+        if gpu_mem is not None:
+            fields["gpu_mem_used_mib"] = gpu_mem
         self._event("progress", "progress", **fields)
         self._prefill_tokens = 0
         self._last_output_tokens = self._output_tokens

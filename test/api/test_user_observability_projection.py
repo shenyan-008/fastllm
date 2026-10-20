@@ -117,8 +117,8 @@ class HumanUserTest(unittest.TestCase):
         plain=strip_ansi(render([READY]+lines,"user")[2])
         self.assertEqual(plain.count("ID: "+first),1);self.assertEqual(plain.count("ID: "+second),1)
         self.assertEqual(plain.count(first),1);self.assertEqual(plain.count(second),1)
-        self.assertIn("["+first[-8:]+"] L1 cache",plain)
-        self.assertIn("["+second[-8:]+"] Vision cache",plain)
+        self.assertRegex(plain,r"\["+first[-8:]+r"\] (?:\[[^\]]+\] )?L1 cache")
+        self.assertRegex(plain,r"\["+second[-8:]+r"\] (?:\[[^\]]+\] )?Vision cache")
 
     def test_native_finish_stays_raw_and_tool_precedes_api_finish(self):
         lines=[READY,event("output","native_generation_finished","reason=eos output_tokens=12"),event("tool","tool_call","count=1",source="python"),event("output","request_finished","status=ok output_tokens=12 elapsed_ms=500",source="python")]
@@ -264,7 +264,7 @@ class HumanUserTest(unittest.TestCase):
         body=strip_ansi(render([READY,line],"user")[2]).split(READY,1)[1].split("] ",1)[1]
         self.assertIn("Native Mixed | 1.034s | prefill 675.83 tokens/s | decode 18.37 tokens/s",body)
         for number in re.findall(r"\d+(?:\.\d+)?",body):
-            self.assertIn(number,fields,"user displayed a value absent from the raw event")
+            self.assertIn(number,line,"user displayed a value absent from the raw event")
 
     def test_progress_omits_absent_layers_instead_of_filling_zero(self):
         line=event("progress","progress","phase=prefill elapsed_s=1.000 prefill_interval_tokens_s=100.00")
@@ -281,6 +281,49 @@ class HumanUserTest(unittest.TestCase):
         self.assertIn("Callback | 1.035s | 12 events | 11.60 events/s | output 19 tokens | 18.37 tokens/s",rows[0])
         self.assertIn("Native Decode | 1.039s | decode 41.47 tokens/s | reused 5248 tokens",rows[1])
         self.assertNotIn("Native",rows[0]);self.assertNotIn("Callback",rows[1])
+    def test_user_line_keeps_logger_wall_clock_timestamp(self):
+        line=("2026-10-20 12:47:03,931 1062118 request_progress.py[line:116] INFO: "
+              +event("progress","progress","phase=decode elapsed_s=1.000 committed_interval_tokens_s=20.00"))
+        log,raw,tty=render([READY,line],"user")
+        self.assertEqual(log,READY+line);self.assertEqual(raw,log)
+        body=strip_ansi(tty).split(READY,1)[1]
+        self.assertTrue(body.startswith("[req-7] [2026-10-20 12:47:03,931] "))
+    def test_native_line_uses_raw_timestamp_when_logger_prefix_is_absent(self):
+        body=strip_ansi(render([READY,event("progress","progress","phase=decode elapsed_s=1.000 committed_interval_tokens_s=20.00")],"user")[2]).split(READY,1)[1]
+        self.assertTrue(body.startswith("[req-7] [2026-10-17T00:00:00Z] "))
+    def test_backend_log_records_debug_facts_while_terminal_shows_user_view(self):
+        lines=[READY,event("scheduler","state","pending=2"),
+               event("progress","progress","phase=decode elapsed_s=1.000 committed_interval_tokens_s=20.00 proc_rss_mib=11 host_mem_available_mib=50565")]
+        log,raw,tty=render(lines,"user")
+        self.assertEqual(log,"".join(lines))      # backend keeps every debug fact
+        self.assertEqual(raw,log)
+        self.assertIn("category=scheduler",log)
+        plain=strip_ansi(tty)
+        self.assertNotIn("category=scheduler",plain)  # terminal is the readable user view
+        self.assertIn("Native Decode",plain)
+        self.assertIn("rss 11 MiB",plain)
+    def test_progress_event_carries_raw_resource_snapshot(self):
+        from request_progress import _SAMPLER
+        _SAMPLER._sample();snap=_SAMPLER.snapshot()
+        events=[];r=RequestProgressReporter("req-r",emit=events.append,mode="debug")
+        r.received(path="/");r.maybe(force=True);r.stop()
+        line=[e for e in events if "category=progress" in e][0]
+        for key in ("proc_rss_mib","host_mem_available_mib","cpu_load1"):
+            self.assertIn(key+"="+snap[key],line)
+        if "gpu_util_max_pct" in snap:
+            self.assertIn("gpu_util_max_pct="+snap["gpu_util_max_pct"],line)
+            self.assertIn("gpu_mem_used_mib="+snap["gpu_mem_used_mib"],line)
+    def test_resource_values_are_projected_without_unit_invention(self):
+        from request_progress import _SAMPLER
+        _SAMPLER._sample();snap=_SAMPLER.snapshot()
+        fields=" ".join(f"{k}={v}" for k,v in snap.items())
+        line=event("progress","progress","phase=decode elapsed_s=1.000 "+fields)
+        body=strip_ansi(render([READY,line],"user")[2]).split(READY,1)[1].split("] ",1)[1]
+        self.assertIn(f"rss {snap['proc_rss_mib']} MiB",body)
+        self.assertIn(f"host avail {snap['host_mem_available_mib']} MiB",body)
+        self.assertIn(f"load1 {snap['cpu_load1']}",body)
+        if "gpu_util_max_pct" in snap:
+            self.assertIn(f"gpu {snap['gpu_util_max_pct']} %",body)
     def test_idle_request_still_prints_one_progress_per_interval(self):
         events=[];r=RequestProgressReporter("req-idle",emit=events.append,mode="debug",interval_s=0.05)
         r.received(path="/");time.sleep(0.24);r.stop()

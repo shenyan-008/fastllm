@@ -87,6 +87,9 @@ _USER_EVENT_FIELDS.update({
         "measurement", "callback_events", "python_callback_events_s",
         "reported_prefill_tokens", "cached_input_tokens", "missed_input_tokens",
         "observed_output_tokens", "python_callback_tokens_s",
+        # Shared process/host/GPU sampler values, produced by the same raw event.
+        "proc_rss_mib", "host_mem_available_mib", "cpu_load1",
+        "gpu_util_max_pct", "gpu_mem_used_mib",
     },
     ("prefill", "prefill_summary"): {"missed_input_tokens", "prefill_tokens"},
     ("prefill", "prefill_speed"): {"prefill_tokens", "elapsed_ms", "prefill_tokens_s"},
@@ -100,6 +103,9 @@ _USER_ID_FIELDS = {"source", "category", "request", "request_id", "public_reques
 _FIELD_RE = re.compile(
     r"(?<!\S)([A-Za-z_][A-Za-z0-9_]*)=(.*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)")
 _READY_RE = re.compile(r"^INFO:\s+Uvicorn running on ")
+# The logger prefix already carries the wall-clock time; the projected line
+# keeps it verbatim instead of dropping the only absolute timestamp.
+_PREFIX_TIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:,\d+)?)\s")
 _TRACEBACK_CONTINUATION_RE = re.compile(
     r"^(?:[ \t]+\S|(?:[A-Za-z_][\w.]*)(?:Error|Exception|Interrupt):)")
 
@@ -238,6 +244,7 @@ class UserTerminalView:
         return key, self._requests[key], public
 
     def line(self, original):
+        time_label = _PREFIX_TIME_RE.match(original)
         selected = project_user_line(original)
         if selected is None:
             return None
@@ -360,6 +367,14 @@ class UserTerminalView:
                     value = fields.get(key)
                     if value is not None and value not in {"0", "0.0", "0.00"}:
                         parts.append(f"{label} {value} {unit}")
+                for key, label, unit in (("proc_rss_mib", "rss", "MiB"),
+                                         ("host_mem_available_mib", "host avail", "MiB"),
+                                         ("cpu_load1", "load1", ""),
+                                         ("gpu_util_max_pct", "gpu", "%"),
+                                         ("gpu_mem_used_mib", "gpu mem", "MiB")):
+                    value = fields.get(key)
+                    if value is not None:
+                        parts.append(f"{label} {value} {unit}".rstrip())
                 output.append(" | ".join(parts))
         elif event == "native_generation_summary":
             if fields.get("native_rate_available") == "0":
@@ -395,7 +410,13 @@ class UserTerminalView:
             output.append("Finished" + (": " + " | ".join(parts) if parts else ""))
             self._requests.pop(key, None)
             self._handles = {h: request for h, request in self._handles.items() if request != key}
-        return "".join(prefix + line + "\n" for line in output) or None
+        if time_label:
+            stamp = f"[{time_label.group(1)}] "
+        else:
+            # Native lines carry no logger prefix; copy their raw UTC field.
+            native_stamp = re.search(r"timestamp_utc=(\S+)", original)
+            stamp = f"[{native_stamp.group(1)}] " if native_stamp else ""
+        return "".join(prefix + stamp + line + "\n" for line in output) or None
 
 
 def colorize_user_line(original, visible):
