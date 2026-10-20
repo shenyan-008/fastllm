@@ -1680,6 +1680,9 @@ public:
             changed.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(kDrainPollMs)));
         }
     }
+    Json CapacityObservation() const {
+        return store ? store->CapacityObservation() : Json::object{{"state", "disabled"}};
+    }
     std::string Stats() const {
         Json capacity;
         if (store) {

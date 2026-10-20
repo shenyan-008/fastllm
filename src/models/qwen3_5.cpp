@@ -10634,13 +10634,14 @@ namespace fastllm {
             }
         }
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
-        if (!persistentPrefixCache || !persistentPrefixCache->store)
+        if (!persistentPrefixCache)
             fields["ssd_capacity_state"] = "disabled";
         else {
             try {
-                const auto capacity = persistentPrefixCache->store->CapacityObservation();
+                const auto capacity = persistentPrefixCache->CapacityObservation();
                 fields["ssd_capacity_state"] = capacity["state"].string_value();
-                if (fields["ssd_capacity_state"] != "unsupported") {
+                if (fields["ssd_capacity_state"] == "ready" ||
+                    fields["ssd_capacity_state"] == "capacity_unavailable") {
                     const uint64_t physical = std::stoull(capacity["physical_bytes"].string_value());
                     const uint64_t limit = std::stoull(capacity["limit_bytes"].string_value());
                     ByteCapacityFields(fields, "ssd", physical, limit);

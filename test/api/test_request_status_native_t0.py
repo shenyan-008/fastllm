@@ -27,6 +27,11 @@ class NativeRequestStatusT0(unittest.TestCase):
         capacity=qwen[qwen.index("    std::map<std::string, std::string> Qwen3_5Model::GetCacheCapacityObservation() {"):
                       qwen.index("    bool Qwen3_5Model::TryRecordPagedPrefixCacheExtra(")]
         self.assertNotIn("SpillStats",capacity)
+        persistent=(REPO/"src/models/qwen3_5_persistent.inc").read_text()
+        persistent_observation=persistent[persistent.index("    Json CapacityObservation() const {"):
+                                          persistent.index("    std::string Stats() const {")]
+        self.assertGreater(persistent.index("    Json CapacityObservation() const {"),persistent.index("public:"))
+        self.assertNotIn("persistentPrefixCache->store",capacity)
         bridge=(REPO/"tools/src/pytools.cpp").read_text()
         bridge=bridge[bridge.index("    DLL_EXPORT bool get_request_status_llm_model("):
                       bridge.index("    DLL_EXPORT unsigned long long next_fastllm_observation_seq()")]
@@ -65,7 +70,12 @@ struct PagedCacheManager {
     uint64_t GetBytes()const{return 10240;}
 };
 struct Spill {std::mutex poolMutex;uint64_t bytes=2ULL<<30;};
-struct Persistent {std::shared_ptr<DiskPrefixCache> store=std::make_shared<DiskPrefixCache>();};
+class Persistent {
+    std::shared_ptr<DiskPrefixCache> store=std::make_shared<DiskPrefixCache>();
+public:
+    std::shared_ptr<DiskPrefixCache> TestStore(){return store;}
+""" + persistent_observation + r"""
+};
 static bool l2Enabled=true;
 static bool Qwen35L2HostKVEnabled(){return l2Enabled;}
 static uint64_t Qwen35L2HostKVPoolLimitBytes(){return 16ULL<<30;}
@@ -125,11 +135,11 @@ int main(){
     assert(fields.at("l1_physical_bytes")=="20480"); // bytes sum, tokens do not
     assert(fields.at("l2_used_gib")=="2.000" && fields.at("l2_available_gib")=="14.000");
     assert(fields.at("ssd_available_gib")=="246.000" && fields.at("ssd_limit_gib")=="256.000");
-    model.persistentPrefixCache->store->impl->limit=128ULL<<30;
+    model.persistentPrefixCache->TestStore()->impl->limit=128ULL<<30;
     fields=model.GetCacheCapacityObservation();assert(fields.at("ssd_available_gib")=="118.000");
-    model.persistentPrefixCache->store->impl->limit=1014ULL<<30;
+    model.persistentPrefixCache->TestStore()->impl->limit=1014ULL<<30;
     fields=model.GetCacheCapacityObservation();assert(fields.at("ssd_available_gib")=="1004.000");
-    model.persistentPrefixCache->store->impl->v4->physical=2000ULL<<30;
+    model.persistentPrefixCache->TestStore()->impl->v4->physical=2000ULL<<30;
     fields=model.GetCacheCapacityObservation();
     assert(fields.at("ssd_available_bytes")=="0" && fields.at("ssd_capacity_state")=="capacity_unavailable");
     key.pageIndexLocker.lock();
