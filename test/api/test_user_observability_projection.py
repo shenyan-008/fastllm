@@ -281,6 +281,16 @@ class HumanUserTest(unittest.TestCase):
         self.assertIn("Callback | 1.035s | 12 events | 11.60 events/s | output 19 tokens | 18.37 tokens/s",rows[0])
         self.assertIn("Native Decode | 1.039s | decode 41.47 tokens/s | reused 5248 tokens",rows[1])
         self.assertNotIn("Native",rows[0]);self.assertNotIn("Callback",rows[1])
+    def test_user_view_is_persisted_separately_from_debug_logs(self):
+        lines=[READY,event("scheduler","state","pending=2"),
+               event("progress","progress","phase=decode elapsed_s=1.000 committed_interval_tokens_s=20.00")]
+        log,raw,terminal,user=io.StringIO(),io.StringIO(),io.StringIO(),io.StringIO()
+        process_lines(lines,log,terminal,"user",raw,user)
+        self.assertEqual(log.getvalue(),"".join(lines));self.assertEqual(raw.getvalue(),log.getvalue())
+        self.assertIn("category=scheduler",log.getvalue())
+        self.assertNotIn("scheduler",user.getvalue())
+        self.assertIn("Native Decode",user.getvalue())
+        self.assertEqual(user.getvalue(),strip_ansi(terminal.getvalue()))
     def test_user_line_keeps_logger_wall_clock_timestamp(self):
         line=("2026-10-20 12:47:03,931 1062118 request_progress.py[line:116] INFO: "
               +event("progress","progress","phase=decode elapsed_s=1.000 committed_interval_tokens_s=20.00"))

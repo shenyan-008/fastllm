@@ -433,6 +433,7 @@ def process_lines(
     terminal_stream: TextIO | None = None,
     mode: str | None = None,
     raw_stream: TextIO | None = None,
+    user_stream: TextIO | None = None,
 ) -> None:
     """Keep complete plain logs; project only the ready-phase user terminal."""
 
@@ -452,6 +453,9 @@ def process_lines(
             if terminal_stream is not None:
                 terminal_stream.write(plain)
                 terminal_stream.flush()
+            if user_stream is not None and mode == "user":
+                user_stream.write(plain)
+                user_stream.flush()
             if _READY_RE.match(plain):
                 ready = True
             continue
@@ -464,6 +468,10 @@ def process_lines(
                 visible = user_view.line(plain)
             if visible is None:
                 continue
+        if user_stream is not None and mode == "user":
+            # Persist exactly the plain user view; the terminal copy keeps color.
+            user_stream.write(visible)
+            user_stream.flush()
         if terminal_stream is not None:
             terminal_stream.write(colorize_user_line(plain, visible) if mode == "user" else colorize_line(visible))
             terminal_stream.flush()
@@ -476,6 +484,11 @@ def _main(argv: list[str] | None = None) -> int:
         "--raw-log",
         default=None,
         help="optional complete plain-text stream; never filtered by presentation mode",
+    )
+    parser.add_argument(
+        "--user-log",
+        default=None,
+        help="optional plain user view; server/raw logs stay the complete debug stream",
     )
     parser.add_argument("--tty", default="/dev/tty", help="terminal device (default: /dev/tty)")
     parser.add_argument(
@@ -493,6 +506,10 @@ def _main(argv: list[str] | None = None) -> int:
         # A detached service still gets a complete plain log.  Do not inject
         # ANSI into stdout, because callers may be collecting it as a file.
         terminal = None
+    user_log = (
+        open(args.user_log, "a", encoding="utf-8", buffering=1)
+        if args.user_log else None
+    )
     interrupted = False
     try:
         with open(args.log, "a", encoding="utf-8", buffering=1) as log:
@@ -501,7 +518,7 @@ def _main(argv: list[str] | None = None) -> int:
                 if args.raw_log else None
             )
             try:
-                process_lines(sys.stdin, log, terminal, args.mode, raw)
+                process_lines(sys.stdin, log, terminal, args.mode, raw, user_log)
             except KeyboardInterrupt:
                 # SIGINT is expected when the foreground server is stopped.
                 # Return its conventional status without printing a traceback
@@ -511,6 +528,8 @@ def _main(argv: list[str] | None = None) -> int:
                 if raw is not None:
                     raw.close()
     finally:
+        if user_log is not None:
+            user_log.close()
         if terminal is not None:
             terminal.close()
     return 130 if interrupted else 0
