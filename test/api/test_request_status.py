@@ -40,9 +40,11 @@ class RequestStatusContractTest(unittest.TestCase):
         row=next(line for line in raw if "event=request_status " in line)
         for key,value in {**native,**resources}.items():self.assertIn(key+"="+value,row)
         visible=UserTerminalView().line(row)
-        for value in ("2048/8192","1024.123","256","768","1024","14.000","16.000","118.000","128.000","31000"):
+        for value in ("2048/8192","1024.123","256","768","1024","14.000","16.000","118.000","128.000"):
             self.assertIn(value,visible)
         self.assertNotIn("Callback",visible);self.assertNotIn("events/s",visible)
+        for diagnostic in ("GPUs ","GPU max","GPU memory","Process RAM","window ","sample age","31000"):
+            self.assertNotIn(diagnostic,visible)
 
     def test_unavailable_and_stale_samples_never_become_zero_or_current_speed(self):
         v=UserTerminalView()
@@ -50,7 +52,7 @@ class RequestStatusContractTest(unittest.TestCase):
         self.assertIn("speed pending",pending);self.assertIn("L1 capacity busy",pending)
         self.assertNotIn("0 tokens",pending);self.assertNotIn("0.000",pending)
         stale=v.line(event("progress","request_status","phase=decode native_rate_state=stale native_interval_tokens_s=999.888 native_sample_age_ms=4000.000 resource_sample_state=stale proc_rss_mib=123456"))
-        self.assertIn("speed stale",stale);self.assertIn("4000.000",stale)
+        self.assertIn("waiting for progress",stale);self.assertNotIn("4000.000",stale)
         self.assertNotIn("999.888",stale);self.assertNotIn("123456",stale)
 
     def test_capacity_labels_are_separate_from_prefix_matches_and_honor_quota(self):
@@ -86,6 +88,32 @@ class RequestStatusContractTest(unittest.TestCase):
             r=RequestProgressReporter("req-off",mode="off",status_provider=provider,emit=lambda _:self.fail("off emitted"))
             r.received(path="/");r.callback({"output_tokens":3});r.finish(output_tokens=3)
             self.assertIsNone(r._pump);sample.assert_not_called()
+
+    def test_capacity_is_separate_and_not_repeated_on_each_heartbeat(self):
+        view=UserTerminalView()
+        initial="phase=decode native_rate_state=fresh native_interval_tokens_s=68.570 native_output_tokens=475 l1_capacity_state=ok l1_used_tokens=87936 l1_available_tokens=730752 l1_total_tokens=818688 l2_capacity_state=ok l2_available_gib=16.000 l2_limit_gib=16.000 ssd_capacity_state=ready ssd_available_gib=244.576 ssd_limit_gib=256.000"
+        first=view.line(event("progress","request_status",initial))
+        second=view.line(event("progress","request_status",initial))
+        self.assertIn("Native decode | 68.570 tokens/s | 475 output tokens\n",first)
+        self.assertIn("Cache capacity | L1 used 87936 / free 730752 / total 818688 tokens",first)
+        self.assertEqual(len(second.strip().splitlines()),1)
+        self.assertNotIn("Cache capacity",second)
+        changed=view.line(event("progress","request_status",initial.replace("phase=decode","phase=finishing")))
+        self.assertIn("Cache capacity",changed)
+        busy=view.line(event("progress","request_status",initial.replace("l1_capacity_state=ok","l1_capacity_state=busy")))
+        self.assertIn("L1 capacity busy",busy)
+
+    def test_all_resource_and_timing_diagnostics_stay_raw_debug_only(self):
+        status=event("progress","request_status","phase=decode native_rate_state=fresh native_interval_tokens_s=68.570 native_output_tokens=475 native_interval_ms=1006.273 native_sample_age_ms=44.000 proc_rss_mib=10134 host_mem_available_mib=49285 gpu_device_indices=0,1,2,3,4 gpu_util_max_pct=74 gpu_mem_used_mib=63875 resource_sample_state=fresh resource_sample_age_ms=831")
+        for mode in ("user","debug"):
+            log,raw,tty=io.StringIO(),io.StringIO(),io.StringIO()
+            process_lines([READY,status],log,tty,mode,raw)
+            self.assertEqual(log.getvalue(),READY+status);self.assertEqual(raw.getvalue(),READY+status)
+            plain=strip_ansi(tty.getvalue()).split(READY,1)[1]
+            for text in ("10134","49285","63875","1006.273","44.000","831","0,1,2,3,4"):
+                if mode=="user":self.assertNotIn(text,plain)
+                else:self.assertIn(text,plain)
+            self.assertIn("68.570",plain)
 
 class ResourceScopeTest(unittest.TestCase):
     ROWS=[["5","GPU-c","00000000:03:00.0","99","9000"],

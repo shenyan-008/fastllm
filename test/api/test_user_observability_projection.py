@@ -266,13 +266,13 @@ class HumanUserTest(unittest.TestCase):
         self.assertEqual(log,line+READY+line);self.assertEqual(raw,log)
         before,after=strip_ansi(tty).split(READY,1)
         self.assertIn("event=request_status",before)
-        self.assertIn("Native decode | 41.47 tokens/s | window 1039.000 ms",after)
+        self.assertIn("Native decode | 41.47 tokens/s",after)
         self.assertNotIn("native_interval_tokens_s",after)
 
     def test_progress_user_values_are_copied_from_the_same_raw_event(self):
         line=event("progress","request_status","phase=prefill native_rate_state=fresh native_interval_ms=1034.000 native_interval_tokens_s=675.83 prefill_completed_tokens=699 prefill_total_tokens=2000")
         body=strip_ansi(render([READY,line],"user")[2]).split(READY,1)[1].split("] ",1)[1]
-        self.assertIn("Prefill | 699/2000 tokens completed | 675.83 tokens/s (last completed chunk)",body)
+        self.assertIn("Prefill | 699/2000 tokens completed | 675.83 tokens/s",body)
         for number in re.findall(r"\d+(?:\.\d+)?",body):
             self.assertIn(number,line,"user displayed a number absent from the same raw event")
 
@@ -290,7 +290,7 @@ class HumanUserTest(unittest.TestCase):
         log,raw,tty=render([READY,py,native,status],"user")
         self.assertEqual(log,READY+py+native+status);self.assertEqual(log,raw)
         body=strip_ansi(tty).split(READY,1)[1]
-        self.assertEqual(len(body.strip().splitlines()),1)
+        self.assertEqual(len([row for row in body.strip().splitlines() if "Cache capacity |" not in row]),1)
         self.assertIn("Native decode | 41.47 tokens/s",body)
         for diagnostic in ("Callback","events/s","18.37","99.99"):self.assertNotIn(diagnostic,body)
     def test_user_view_is_persisted_separately_from_debug_logs(self):
@@ -320,7 +320,7 @@ class HumanUserTest(unittest.TestCase):
         self.assertEqual(log,"".join(lines));self.assertEqual(raw,log)
         self.assertIn("category=scheduler",log)
         plain=strip_ansi(tty);self.assertNotIn("category=scheduler",plain)
-        self.assertIn("Native decode",plain);self.assertIn("Process RAM 11 MiB",plain)
+        self.assertIn("Native decode",plain);self.assertNotIn("Process RAM",plain)
     def test_progress_event_carries_raw_resource_snapshot(self):
         from unittest.mock import patch
         snapshot={"proc_rss_mib":"123","host_mem_available_mib":"456","cpu_load1":"7.89",
@@ -337,7 +337,7 @@ class HumanUserTest(unittest.TestCase):
         fields=" ".join(f"{key}={value}" for key,value in snapshot.items())
         line=event("progress","request_status","phase=decode native_rate_state=pending "+fields)
         body=strip_ansi(render([READY,line],"user")[2]).split(READY,1)[1]
-        for expected in ("Process RAM 123 MiB","Host available RAM 456 MiB","GPU max 77 %","GPU memory total 60001 MiB","GPUs 0,1,2,3,4"):self.assertIn(expected,body)
+        for diagnostic in ("Process RAM","Host available RAM","GPU max","GPU memory total","GPUs ","resource sample"):self.assertNotIn(diagnostic,body)
         self.assertNotIn("load1",body);self.assertNotIn("7.89",body)
     def test_idle_request_still_prints_one_progress_per_interval(self):
         events=[];r=RequestProgressReporter("req-idle",emit=events.append,mode="debug",interval_s=0.05)
@@ -367,7 +367,7 @@ class HumanUserTest(unittest.TestCase):
                event("progress","request_status","phase=decode native_rate_state=fresh native_interval_tokens_s=21.00")]
         log,raw,tty=render(lines,"user")
         self.assertEqual(log,"".join(lines));self.assertEqual(raw,log)
-        rows=strip_ansi(tty).split(READY,1)[1].strip().splitlines()
+        rows=[row for row in strip_ansi(tty).split(READY,1)[1].strip().splitlines() if "Cache capacity |" not in row]
         self.assertEqual(len(rows),4)
         for row,expected in zip(rows,("Prefill | 100.00 tokens/s","Native decode | 20.00 tokens/s","First token: 12 ms","Native decode | 21.00 tokens/s")):self.assertIn(expected,row)
 

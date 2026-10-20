@@ -77,15 +77,12 @@ _USER_EVENT_FIELDS.update({
     # One raw heartbeat contains native measurements and service capacity.
     # Internal scheduler progress and Python callback diagnostics stay raw/debug.
     ("progress", "request_status"): {
-        "measurement", "phase", "native_interval_tokens_s", "native_interval_ms",
-        "native_rate_state", "native_sample_age_ms", "prefill_completed_tokens",
+        "measurement", "phase", "native_interval_tokens_s",
+        "native_rate_state", "prefill_completed_tokens",
         "prefill_total_tokens", "native_output_tokens",
         "l1_capacity_state", "l1_used_tokens", "l1_available_tokens", "l1_total_tokens",
         "l2_capacity_state", "l2_used_gib", "l2_available_gib", "l2_limit_gib",
         "ssd_capacity_state", "ssd_used_gib", "ssd_available_gib", "ssd_limit_gib",
-        "proc_rss_mib", "host_mem_available_mib", "gpu_sample_state",
-        "gpu_device_indices", "gpu_util_max_pct", "gpu_mem_used_mib",
-        "resource_sample_state", "resource_sample_age_ms",
     },
     ("prefill", "prefill_summary"): {"missed_input_tokens", "prefill_tokens"},
     ("prefill", "prefill_speed"): {"prefill_tokens", "elapsed_ms", "prefill_tokens_s"},
@@ -212,12 +209,46 @@ def colorize_line(line: str) -> str:
     return f"{color}{body}{ANSI_RESET}{suffix}"
 
 
+# Translation applies to fixed user labels only, before raw values are inserted.
+# Debug/raw/startup and message/model payloads never pass through this table.
+_USER_ZH_LABELS = {
+    "Request started": "请求开始", "L1 prefix candidate": "L1 可复用前缀",
+    "L2 prefix candidate": "L2 可复用前缀", "L1 cache": "L1 缓存",
+    "L2 cache": "L2 缓存", "SSD cache": "SSD 缓存", "Prefix cache": "前缀缓存",
+    "reading": "正在读取", "restoring": "正在恢复", "hit": "命中",
+    "MISS": "未命中", "HIT": "命中", "read": "读取速度", "restore": "恢复速度",
+    "restore time": "恢复耗时", "Cache": "缓存", "Uncached": "未命中缓存",
+    "Prefill": "预填充", "First token": "首 token 耗时",
+    "Native decode": "原生解码", "Native decode average": "平均原生解码速度",
+    "Preparing input": "准备输入", "Image processing": "图片处理",
+    "Restoring prefix cache": "恢复前缀缓存", "Finishing": "正在收尾",
+    "Request active": "请求处理中", "speed pending": "等待速度测量",
+    "waiting for progress": "等待新的进度", "tokens completed": "tokens 已完成",
+    "output tokens": "输出 tokens", "L1 used": "L1 已用",
+    " / free ": " / 剩余 ", " / total ": " / 总量 ", " free ": " 剩余 ",
+    "L1 capacity": "L1 容量", "Cache capacity": "缓存容量", "SSD quota": "SSD 配额",
+    "capacity unavailable": "容量不可用", "unknown": "未知", "busy": "忙碌",
+    "disabled": "已关闭", "unavailable": "不可用", "unsupported": "不支持",
+    "initializing": "初始化中", "ready": "可用", "ok": "成功",
+    "Image": "图片", "Video": "视频", "Vision": "视觉",
+    "processing started": "开始处理", "processing": "处理耗时",
+    "cache restored": "缓存已恢复", "Tool call": "工具调用", "count": "数量",
+    "Finished": "完成", "Warning": "警告", "Error": "错误", "cache": "缓存",
+}
+
+
 class UserTerminalView:
     """Readable labels over raw values; numbering is presentation identity only."""
 
-    def __init__(self):
+    def __init__(self, language: str = "en"):
+        if language not in {"en", "zh"}:
+            raise ValueError("user language must be en or zh")
+        self._language = language
         self._requests = {}
         self._handles = {}
+
+    def _text(self, label):
+        return _USER_ZH_LABELS.get(label, label) if self._language == "zh" else label
 
     def _request(self, fields):
         public = next((fields.get(key) for key in
@@ -257,28 +288,28 @@ class UserTerminalView:
         output = []
         if category in {"warning", "error"}:
             message = fields.get("message") or fields.get("reason") or (event or category).replace("_", " ")
-            output.append(f"{category.title()}: {message}")
+            output.append(f"{self._text(category.title())}: {message}")
         elif event == "request_received":
-            output.append("Request started" + (f" | ID: {public}" if public else ""))
+            output.append(self._text("Request started") + (f" | ID: {public}" if public else ""))
         elif event == "cache_candidates":
             status = fields.get("l2_query_status", "unknown")
             l1 = fields.get("l1_resident_tokens")
             l2 = fields.get("l2_host_tokens")
             if l1 is not None:
-                output.append(f"L1 prefix candidate: {l1} tokens")
+                output.append(f"{self._text('L1 prefix candidate')}: {l1} tokens")
             if status == "ok" and l2 is not None:
-                output.append(f"L2 prefix candidate: {l2} tokens")
+                output.append(f"{self._text('L2 prefix candidate')}: {l2} tokens")
             elif status != "ok":
-                output.append(f"L2 cache: {status}")
+                output.append(f"{self._text('L2 cache')}: {self._text(status)}")
             elif l2 is None:
-                output.append("L2 cache: unknown")
+                output.append(self._text("L2 cache") + ": " + self._text("unknown"))
         elif event == "cache_restore_begin":
             tier = fields.get("tier", "")
             tokens = fields.get("candidate_tokens")
             if tier.startswith("L3"):
-                output.append("SSD cache: reading" + (f" {tokens} tokens" if tokens else ""))
+                output.append(self._text("SSD cache") + ": " + self._text("reading") + (f" {tokens} tokens" if tokens else ""))
             elif tier.startswith("L2"):
-                output.append("L2 cache: restoring" + (f" {tokens} tokens" if tokens else ""))
+                output.append(self._text("L2 cache") + ": " + self._text("restoring") + (f" {tokens} tokens" if tokens else ""))
         elif event == "cache_result":
             fingerprint = tuple(fields.get(k) for k in (
                 "source_tier", "promoted_to", "source_tokens", "effective_reused_tokens",
@@ -290,9 +321,9 @@ class UserTerminalView:
             label = {"L1": "L1 cache", "L2": "L2 cache", "L3": "SSD cache"}.get(tier)
             tokens = fields.get("effective_reused_tokens")
             if tier == "MISS":
-                output.append("Prefix cache: MISS")
+                output.append(self._text("Prefix cache") + ": " + self._text("MISS"))
             elif label and tokens is not None:
-                line = f"{label}: hit {tokens} tokens"
+                line = f"{self._text(label)}: {self._text('hit')} {tokens} tokens"
                 if fields.get("promoted_to") and fields["promoted_to"] != "NONE":
                     line += f" -> {fields['promoted_to']}"
                 output.append(line)
@@ -301,12 +332,12 @@ class UserTerminalView:
                                       ("restore_tokens_s", "restore", "tokens/s"),
                                       ("restore_ms", "restore time", "ms")):
                 if name in fields and not fields[name].startswith("-"):
-                    speed.append(f"{title}: {fields[name]} {unit}")
+                    speed.append(f"{self._text(title)}: {fields[name]} {unit}")
             if speed:
-                output.append(("SSD " if tier == "L3" else "Cache ") + " | ".join(speed))
+                output.append(("SSD " if tier == "L3" else self._text("Cache") + " ") + " | ".join(speed))
         elif event == "prefill_summary":
             if "missed_input_tokens" in fields:
-                output.append(f"Uncached: {fields['missed_input_tokens']} tokens")
+                output.append(f"{self._text('Uncached')}: {fields['missed_input_tokens']} tokens")
                 state["uncached"] = True
         elif event == "prefill_speed":
             parts = []
@@ -317,112 +348,103 @@ class UserTerminalView:
             if "elapsed_ms" in fields:
                 parts.append(f"{fields['elapsed_ms']} ms")
             if parts:
-                output.append("Prefill: " + " | ".join(parts))
+                output.append(self._text("Prefill") + ": " + " | ".join(parts))
         elif event == "native_first_token":
             if "ttft_ms" in fields:
-                output.append(f"First token: {fields['ttft_ms']} ms")
+                output.append(f"{self._text('First token')}: {fields['ttft_ms']} ms")
         elif event == "request_status":
             phase = fields.get("phase", "unknown")
             labels = {"preparing": "Preparing input", "vision": "Image processing",
                       "cache_restore": "Restoring prefix cache", "prefill": "Prefill",
                       "decode": "Native decode", "finishing": "Finishing",
                       "unknown": "Request active"}
-            parts = [labels.get(phase, "Request active")]
+            parts = [self._text(labels.get(phase, "Request active"))]
             if phase == "prefill":
                 if "prefill_completed_tokens" in fields:
                     done = fields["prefill_completed_tokens"]
                     total = fields.get("prefill_total_tokens")
-                    parts.append(done + ("/" + total if total else "") + " tokens completed")
+                    parts.append(done + ("/" + total if total else "") + " " + self._text("tokens completed"))
                 if fields.get("native_rate_state") == "fresh" and "native_interval_tokens_s" in fields:
-                    parts.append(fields["native_interval_tokens_s"] + " tokens/s (last completed chunk)")
+                    parts.append(fields["native_interval_tokens_s"] + " tokens/s")
                 else:
-                    parts.append("speed pending" if fields.get("native_rate_state") != "stale"
-                                 else "speed stale; waiting for completed chunk")
+                    parts.append(self._text("speed pending" if fields.get("native_rate_state") != "stale"
+                                            else "waiting for progress"))
             elif phase in {"decode", "finishing"}:
                 if fields.get("native_rate_state") == "fresh" and "native_interval_tokens_s" in fields:
                     parts.append(fields["native_interval_tokens_s"] + " tokens/s")
                 else:
-                    parts.append("speed pending" if fields.get("native_rate_state") != "stale"
-                                 else "speed stale")
+                    parts.append(self._text("speed pending" if fields.get("native_rate_state") != "stale"
+                                            else "waiting for progress"))
                 if "native_output_tokens" in fields:
-                    parts.append(fields["native_output_tokens"] + " output tokens")
-            if "native_interval_ms" in fields and fields.get("native_rate_state") == "fresh":
-                parts.append("window " + fields["native_interval_ms"] + " ms")
-            if fields.get("native_rate_state") == "stale" and "native_sample_age_ms" in fields:
-                parts.append("last measurement " + fields["native_sample_age_ms"] + " ms ago")
-
+                    parts.append(fields["native_output_tokens"] + " " + self._text("output tokens"))
+            output.append(" | ".join(parts))
+            # Capacity is a separate projection of this SAME raw event. Event
+            # identity/phase selection changes presentation frequency only.
+            capacity = []
             if fields.get("l1_capacity_state") == "ok" and all(
                     key in fields for key in ("l1_used_tokens", "l1_available_tokens", "l1_total_tokens")):
-                parts.append("L1 used " + fields["l1_used_tokens"] + " / free " +
-                             fields["l1_available_tokens"] + " / total " +
+                capacity.append(self._text("L1 used") + " " + fields["l1_used_tokens"] + self._text(" / free ") +
+                             fields["l1_available_tokens"] + self._text(" / total ") +
                              fields["l1_total_tokens"] + " tokens")
             else:
-                parts.append("L1 capacity " + fields.get("l1_capacity_state", "unknown"))
+                capacity.append(self._text("L1 capacity") + " " + self._text(fields.get("l1_capacity_state", "unknown")))
             for tier, label in (("l2", "L2"), ("ssd", "SSD quota")):
                 state_key = tier + "_capacity_state"
                 free_key, limit_key = tier + "_available_gib", tier + "_limit_gib"
                 if fields.get(state_key) in {"ok", "ready", "capacity_unavailable"} and all(
                         key in fields for key in (free_key, limit_key)):
-                    parts.append(label + " free " + fields[free_key] + " / " + fields[limit_key] + " GiB")
+                    capacity.append(self._text(label) + self._text(" free ") + fields[free_key] + " / " + fields[limit_key] + " GiB")
                     if fields[state_key] == "capacity_unavailable":
-                        parts.append(label + " capacity unavailable")
+                        capacity.append(self._text(label) + " " + self._text("capacity unavailable"))
                 else:
-                    parts.append(label + " " + fields.get(state_key, "unknown"))
+                    capacity.append(self._text(label) + " " + self._text(fields.get(state_key, "unknown")))
 
-            resource_state = fields.get("resource_sample_state", "pending")
-            if resource_state == "fresh":
-                for key, label in (("proc_rss_mib", "Process RAM"),
-                                   ("host_mem_available_mib", "Host available RAM")):
-                    if key in fields:
-                        parts.append(label + " " + fields[key] + " MiB")
-                if fields.get("gpu_sample_state") == "ok":
-                    if "gpu_device_indices" in fields:
-                        parts.append("GPUs " + fields["gpu_device_indices"])
-                    if "gpu_util_max_pct" in fields:
-                        parts.append("GPU max " + fields["gpu_util_max_pct"] + " %")
-                    if "gpu_mem_used_mib" in fields:
-                        parts.append("GPU memory total " + fields["gpu_mem_used_mib"] + " MiB")
-                else:
-                    parts.append("GPU " + fields.get("gpu_sample_state", "unknown"))
-            else:
-                parts.append("Resources " + resource_state)
-            if "resource_sample_age_ms" in fields:
-                parts.append("resource sample age " + fields["resource_sample_age_ms"] + " ms")
-            output.append(" | ".join(parts))
+            capacity_states = tuple(fields.get(tier + "_capacity_state")
+                                    for tier in ("l1", "l2", "ssd"))
+            configuration = tuple(fields.get(name) for name in
+                                  ("l1_total_tokens", "l2_limit_gib", "ssd_limit_gib"))
+            configuration_changed = state.get("capacity_configuration") != configuration
+            phase_changed = state.get("capacity_phase") != phase
+            state_changed = state.get("capacity_states") != capacity_states
+            if phase_changed or state_changed or configuration_changed:
+                output.append(self._text("Cache capacity") + " | " + " | ".join(capacity))
+            state["capacity_phase"] = phase
+            state["capacity_states"] = capacity_states
+            state["capacity_configuration"] = configuration
         elif event == "native_generation_summary":
             if fields.get("native_rate_available") == "1" and "native_average_tokens_s" in fields:
-                output.append("Native decode average: " + fields["native_average_tokens_s"] + " tokens/s")
+                output.append(self._text("Native decode average") + ": " + fields["native_average_tokens_s"] + " tokens/s")
             elif fields.get("native_rate_available") == "0":
-                output.append("Native decode: unknown")
+                output.append(self._text("Native decode") + ": " + self._text("unknown"))
         elif event == "vision_encode_begin":
             state["kind"] = {"0": "Image", "1": "Video"}.get(fields.get("video"), "Vision")
-            output.append(state["kind"] + " processing started")
+            output.append(self._text(state["kind"]) + " " + self._text("processing started"))
         elif event == "vision_cache_lookup_result":
             hit = {"0": "MISS", "1": "HIT"}.get(fields.get("hit"))
             if hit:
-                output.append(f"{state['kind']} cache: {hit}")
+                output.append(f"{self._text(state['kind'])} {self._text('cache')}: {self._text(hit)}")
         elif event == "vision_cache_restore":
-            line = state["kind"] + " cache restored"
+            line = self._text(state["kind"]) + " " + self._text("cache restored")
             if "vision_ssd_load_mib_s" in fields:
                 line += f" | SSD: {fields['vision_ssd_load_mib_s']} MiB/s"
             output.append(line)
         elif event == "vision_encode_end":
             if "elapsed_ms" in fields:
-                output.append(f"{state['kind']} processing: {fields['elapsed_ms']} ms")
+                output.append(f"{self._text(state['kind'])} {self._text('processing')}: {fields['elapsed_ms']} ms")
         elif event == "tool_call":
-            line = "Tool call"
+            line = self._text("Tool call")
             if "count" in fields:
-                line += f" | count: {fields['count']}"
+                line += f" | {self._text('count')}: {fields['count']}"
             output.append(line)
         elif event == "request_finished":
             if not state["uncached"] and "missed_input_tokens" in fields:
-                output.append(f"Uncached: {fields['missed_input_tokens']} tokens")
-            parts = [fields["status"]] if "status" in fields else []
+                output.append(f"{self._text('Uncached')}: {fields['missed_input_tokens']} tokens")
+            parts = [self._text(fields["status"])] if "status" in fields else []
             if "output_tokens" in fields:
-                parts.append(f"{fields['output_tokens']} output tokens")
+                parts.append(f"{fields['output_tokens']} {self._text('output tokens')}")
             if "elapsed_ms" in fields:
                 parts.append(f"{fields['elapsed_ms']} ms")
-            output.append("Finished" + (": " + " | ".join(parts) if parts else ""))
+            output.append(self._text("Finished") + (": " + " | ".join(parts) if parts else ""))
             self._requests.pop(key, None)
             self._handles = {h: request for h, request in self._handles.items() if request != key}
         if time_label:
@@ -449,13 +471,14 @@ def process_lines(
     mode: str | None = None,
     raw_stream: TextIO | None = None,
     user_stream: TextIO | None = None,
+    user_language: str = "en",
 ) -> None:
     """Keep complete plain logs; project only the ready-phase user terminal."""
 
     mode = observability_mode(mode)
     ready = False
     traceback_active = False
-    user_view = UserTerminalView()
+    user_view = UserTerminalView(language=user_language)
     for line in lines:
         plain = strip_ansi(line)
         log_stream.write(plain)
@@ -512,6 +535,10 @@ def _main(argv: list[str] | None = None) -> int:
         default=None,
         help="presentation mode (default: FASTLLM_OBSERVABILITY_MODE or off)",
     )
+    parser.add_argument(
+        "--user-language", choices=("en", "zh"), default="en",
+        help="language of ready-phase user labels only; debug/raw/startup remain unchanged",
+    )
     args = parser.parse_args(argv)
 
     terminal: TextIO | None = None
@@ -533,7 +560,7 @@ def _main(argv: list[str] | None = None) -> int:
                 if args.raw_log else None
             )
             try:
-                process_lines(sys.stdin, log, terminal, args.mode, raw, user_log)
+                process_lines(sys.stdin, log, terminal, args.mode, raw, user_log, args.user_language)
             except KeyboardInterrupt:
                 # SIGINT is expected when the foreground server is stopped.
                 # Return its conventional status without printing a traceback
