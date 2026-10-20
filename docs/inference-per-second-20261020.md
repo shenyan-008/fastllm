@@ -1,0 +1,83 @@
+# 推理每秒状态显示与 v4 有界重建（2026-10-20）
+
+本文记录 2026-10-20 下午在 `feat/inference-per-second-status-20261020` 上的实现、验收证据、部署方式与未闭环项。所有数字均来自当轮原始日志，路径见文末。
+
+## 1. 用户要求
+
+1. 推理请求期间每秒都要打印；**空转也必须打印**，除非请求结束。
+2. 一秒内发生多条输出时必须**全部打印**，不得拦截、截断、合并。
+3. 每行必须有**时间戳**；并带 CPU/内存/GPU 监控值，避免另开后台监控。
+4. `user` 是给用户看的视图，`debug` 是给 AI/开发看的完整事实；
+   **后端日志始终保持 debug，不受 user 影响**；user 必须是 debug 的严格子集。
+5. 终端显示 user；无终端时 user 视图也要落盘。
+6. 必须新建分支，不得复用 `fix/request-phase-heartbeat-20261020`。
+
+## 2. 分支与提交
+
+- 分支：`feat/inference-per-second-status-20261020`，从 `5aeae878`（master）新建。
+- 相对 master 只改 3 个 Python/测试文件 + 2 个 C++/头文件，C++ 其余部分零改动。
+
+| 提交 | 内容 |
+| --- | --- |
+| `22a95e4a` | 每秒状态显示（native/python 分源、不合并） |
+| `87e71268` | 时间戳 + 进程 RSS/主机可用内存/load1/GPU 利用率/显存采样 |
+| `51099ee3` | `--user-log` 用户视图独立落盘 |
+| `8c0777a8` | v4 重建改为有界流式扫描（`ControlLogReader`） |
+| `402fd3fa` | 元数据值上限写入/读取对齐 |
+
+## 3. 实现
+
+### 3.1 每秒显示
+- `tools/fastllm_pytools/terminal_colorizer.py`
+  - `_USER_EVENT_FIELDS` 增加 `("progress","progress")`，只挑选原始字段。
+  - user 行区分来源：`Native <phase>` 与 `Callback`，两者数值不混算。
+  - 行首保留原始时间戳：logger 前缀（本地时间）或事件里的 `timestamp_utc`。
+  - 新增 `--user-log`：把 user 视图单独写文件；`server.log`/`raw.log` 始终是全量 debug。
+- `tools/fastllm_pytools/request_progress.py`
+  - `RequestProgressReporter.start/stop/_pump_loop`：请求活跃期间每秒 `maybe()` 一次，
+    即使没有回调也输出一行（`callback_events=0`），用于排查“GPU 空转几十分钟”。
+  - `_ResourceSampler`：进程级单例，每秒采 `/proc/self/statm`、`/proc/meminfo`、
+    `/proc/loadavg`、`nvidia-smi`（无 pynvml），所有并发请求共用一份快照。
+  - `maybe()` 与计数自增加锁，避免 pump 与回调线程互相覆盖。
+
+### 3.2 v4 有界重建
+- 新增 `prefix_v4::ControlLogReader`（`disk_prefix_format_v4.{h,cpp}`）：
+  128 字节头 + 分块 payload 的 `pread`，增量 SHA-256（EVP），对象批次仍只覆盖对象表前缀。
+- `RebuildIndexBareLocked` 不再 `ReadWholeFile`，改为逐条扫描 + 按条读 payload。
+- 分类语义（Complete / UncommittedTail / CorruptControl）、序号严格递增、
+  torn-tail 截断、原子 rename 全部保持不变。
+- 单条 payload 上限 `kMaxPackedPayloadBytes = 16 MiB`，因此重建内存与日志大小无关。
+
+### 3.3 元数据上限
+- 原实现写入侧只受 16 MiB 记录上限约束，读取侧却限制 1 MiB，导致写入的记录读不回来。
+- 现将 `kMaxMetadataValueBytes` 统一到记录载荷上界，并在三处写入点加同上限校验。
+
+## 4. 验收证据
+
+| 项目 | 结果 |
+| --- | --- |
+| CPU 用例 | 42（projection）+ 8（colorizer）+ 5（progress）全部通过，1 skip（原生探针未提供） |
+| 真实 raw 流回放 | 208 条 progress 事件 → 208 条 user 行，source 顺序完全一致 |
+| 空转 | 图片编码 3.4 s 内 GPU 4–5%、每秒 `0 events` 仍连续打印 |
+| 生产日志扫描 | 9,694 条记录，峰值 RSS 379 MB |
+| 合成 2.1 GiB 日志 | 旧实现峰值 4,470 MB，新实现 377 MB；记录数/摘要一致 |
+| 撕裂尾/全零尾/坏摘要 | 新旧实现分类与记录完全一致 |
+
+## 5. 部署
+
+- 库：`build/inference-per-second-20261020T043919174159705Z/tools/ftllm/libfastllm_tools.so`
+- 后端 `FASTLLM_OBSERVABILITY_MODE=debug`，colorizer `--mode user --user-log ...`。
+- 全新空缓存目录启动，不依赖旧缓存。
+
+## 6. 未闭环
+
+1. **服务侧与服务外解码结果不一致**：离线探针用同一库可解码全部 9,694 条记录，
+   但服务启动重建仍报 `v4_record_length`。已加记录上下文诊断（offset/type/seq），
+   尚未取得服务侧的失败记录定位。
+2. 旧 `SSD/20261019`（68,973,019,136 B）经用户同意可舍弃，目前原样留在磁盘上，未删除。
+3. 117K/256K 长上下文性能未验收；B21 目标未关闭。
+
+## 7. 边界
+
+- 本文不构成旧缓存可安全重建的证明，也不证明所有分支功能已合并到 master。
+- 资源采样使用 `nvidia-smi` 子进程（环境无 pynvml），每秒一次、单例共享。

@@ -6828,6 +6828,7 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                 std::string region;
                 if (!DecodeObjectBatchPayload(payloadText.data(), payloadText.size(), entries,
                                               region, error)) {
+                    error = "record@" + std::to_string(record.offset) + " type=" + std::to_string(record.header.type) + " seq=" + std::to_string(record.header.sequence) + ": " + error;
                     return false;
                 }
                 for (const auto &entry : entries) {
@@ -6863,12 +6864,14 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
             } else if (record.header.type == kRecordManifestPrepare) {
                 PrepareRecord prepare;
                 if (!DecodePrepare(payloadText.data(), payloadText.size(), prepare, error)) {
+                    error = "record@" + std::to_string(record.offset) + " type=" + std::to_string(record.header.type) + " seq=" + std::to_string(record.header.sequence) + ": " + error;
                     return false;
                 }
                 pending[record.offset] = prepare;
             } else if (record.header.type == kRecordManifestCommit) {
                 prefix_v4::CommitRecord commit;
                 if (!DecodeCommit(payloadText.data(), payloadText.size(), commit, error)) {
+                    error = "record@" + std::to_string(record.offset) + " type=" + std::to_string(record.header.type) + " seq=" + std::to_string(record.header.sequence) + ": " + error;
                     return false;
                 }
                 const auto found = pending.find(commit.prepareOffset);
@@ -6877,6 +6880,7 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                 const PrepareRecord &prepare = found->second;
                 if (prepare.rootHash != commit.rootHash) {
                     error = "v4_prepare_commit_mismatch";
+                    error = "record@" + std::to_string(record.offset) + " type=" + std::to_string(record.header.type) + " seq=" + std::to_string(record.header.sequence) + ": " + error;
                     return false;
                 }
                 // 发布前检查：root 对象与其清单引用的对象都必须通过逐对象校验，
@@ -6940,6 +6944,7 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
             } else if (record.header.type == kRecordMetadata) {
                 prefix_v4::MetadataRecord metadata;
                 if (!DecodeMetadata(payloadText.data(), payloadText.size(), metadata, error)) {
+                    error = "record@" + std::to_string(record.offset) + " type=" + std::to_string(record.header.type) + " seq=" + std::to_string(record.header.sequence) + ": " + error;
                     return false;
                 }
                 // Two namespaces share the record type: "checkpoint:" carries a
@@ -6951,6 +6956,7 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                     const size_t separator = metadata.value.find('\n');
                     if (separator == std::string::npos) {
                         error = "v4_checkpoint_metadata";
+                        error = "record@" + std::to_string(record.offset) + " type=" + std::to_string(record.header.type) + " seq=" + std::to_string(record.header.sequence) + ": " + error;
                         return false;
                     }
                     bool staged = false;

@@ -209,3 +209,17 @@ read 3.63 s ≈ 盘 2.3 s（线程累加 7.6 s ÷ 16）+ 哈希 1.2 s（11.6 s �
 ## 2026-10-20 最终启动收据（当前现场）
 
 构建与CPU/产物/启动检查已通过：唯一源码fastllm/master，构建 `/mnt/nvme/LLM/0925/build/master-release-20261019T232533615525Z`，证据 `/mnt/nvme/LLM/0925/logs/canonical-master-rebuild-r2-20261019T232533615525Z`。服务55252/监控55589，8080已就绪，模型列表HTTP200，KV818688，库SHA518076d2d8cf3d74947bae1631bde89fad0f13e7ffc5fdf6ffffc48c675fb482。用户明确批准新建的SSD/20261019为空缓存，历史缓存没有恢复。未代发推理，等待用户实际请求。该收据不是全部功能/未合并分支/输出/并发/性能无损验收。旧删除及首次重建失败不得被本次通过掩盖。
+
+
+## 2026-10-20 推理每秒状态与有界重建（当前线）
+
+分支 `feat/inference-per-second-status-20261020`（从 master `5aeae878` 新建，未复用旧心跳分支），HEAD `402fd3fa`。相对 master 只改 Python 与两处 C++/头文件。
+
+已完成并有证据：
+- 每秒状态：native + python 双来源，user 行分源标注；空闲每秒 `0 events` 照样打印；一秒内多条全部输出，不去重不合并；行首时间戳（本地 logger 前缀 / native 的 timestamp_utc）；CPU/内存/GPU 由单例采样器每秒采集；`--user-log` 保证无终端时 user 视图仍落盘，`server.log`/`raw.log` 始终是 debug 全量。CPU 42+8+5 项通过；真实 raw 回放 208/208 条一一对应。
+- 有界重建：`ControlLogReader` 逐条 pread + 增量 SHA-256；生产日志 9,694 条扫描峰值 RSS 379MB；合成 2.1GiB 日志旧 4470MB → 新 377MB；撕裂尾/全零尾/坏摘要与旧实现逐字段一致。
+- 元数据上限：写入侧允许 >1MiB、读取侧拒绝，导致 `seq=1722`（1.36MB restart-prefix）报 `v4_record_length`；已统一上限并补写入校验，离线可解码全部记录。
+
+未闭环：服务启动重建仍报 `v4_record_length`，与离线探针结论不一致；已给失败加 `record@offset type seq` 上下文，尚未取到服务侧定位。旧 `SSD/20261019`（68,973,019,136B）经用户同意可舍弃，未删除。117K/256K 长上下文未验收。
+
+纪律：能后台执行的必须后台；阶段结束立即写 actions/经验/本文/任务状态，不等提醒。

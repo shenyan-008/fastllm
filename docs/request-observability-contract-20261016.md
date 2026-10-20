@@ -1429,3 +1429,12 @@ T0 结果（357.5 MB 隔离副本，只读）：读取 `load_ms` 基线 478.2 �
 默认必须允许系统页缓存。C++读取开关仅在环境变量精确为1时启用O_DIRECT，未设置或0均关闭；不会因为没有手写=0而自动变成1。日常部署入口无参数会明确写FASTLLM_PREFIX_CACHE_DIRECT_IO=0并覆盖外部遗留1；只有用户明确加--direct-io用于开发物理SSD性能测试才设1。原先给出的=1命令为特定直读测试配置，不是生产默认。Linux页缓存提升日常速度是允许的，缓存未命中仍读SSD；物理直读验收和含页缓存的实机指标分开记录。
 
 本次只修改用户自行部署入口、模板和文档，参数选择/语法检查通过；没有修改C++/库、构建、重启、热切换或运行推理。开关启动时读取；运行中的服务若曾显式=1启动，仍保持原模式，直到用户自行按所需配置重启。此前实测/运行日志不改写。
+
+
+## 2026-10-20 推理每秒状态（新分支实现，当前线）
+
+分支 `feat/inference-per-second-status-20261020`（基于 master `5aeae878`，不复用 `fix/request-phase-heartbeat-20261020`）。要求：推理期间每秒打印、空转也打印、一秒内多条全部输出、带时间戳与 CPU/内存/GPU；`user` 是 `debug/raw` 的严格投影，后端日志始终 debug，终端与 `--user-log` 才是 user 视图。
+
+实现与证据见 [inference-per-second-20261020.md](inference-per-second-20261020.md)：native `category=progress event=progress` 与 python `python_callback_interval` 两条来源分源显示；请求级 1s pump 保证空闲每秒一行；资源值由进程级单例每秒采样一次；`--user-log` 在无终端时保留 user 视图。CPU 42+8+5 项通过，真实 raw 回放 208/208 一一对应。
+
+未闭环：服务侧重建仍报 `v4_record_length`，与离线探针（可解码全部 9,694 条）不一致，已加 offset/type/seq 诊断。旧 `SSD/20261019` 经用户同意可舍弃。

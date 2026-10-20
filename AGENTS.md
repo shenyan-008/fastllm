@@ -1,3 +1,5 @@
+> **2026-10-20 13:55 +08 当前开发线：** 分支 `feat/inference-per-second-status-20261020`（HEAD `402fd3fa`，基于 master `5aeae878`）。已完成：推理每秒状态显示（native/python 分源、空转也打印、时间戳、CPU/内存/GPU、`--user-log`，提交 `22a95e4a/87e71268/51099ee3`）；v4 重建改有界流式（`8c0777a8`，2.1GiB 日志峰值 RSS 4470→377MB）；元数据上限写入/读取对齐（`402fd3fa`）。**未闭环**：服务侧重建仍报 `v4_record_length`（离线探针可解码全部 9,694 条），已加 offset/type/seq 诊断。旧 `SSD/20261019` 经用户同意可舍弃、未删除。详见 [docs/inference-per-second-20261020.md](docs/inference-per-second-20261020.md)。
+
 # 项目技能
 
 ## Skills
