@@ -21,3 +21,7 @@
 候选完整后只做一次联合CPU/T0/API生命周期/旧raw回放 gate；已有source AST/diff检查通过，正式联合尚未执行。包含Disconnect/GeneratorExit/ValueError/一般异常/并发finish/handle复用/短请求先完成后绑定/SSD stat失败/真实finder拒绝分支。CPU/T0可以提前复现，不需要GPU模型请求或长跑。
 
 证据目录 logs/debug-evidence-repair-20261020-r1；新构建根 build/debug-evidence-repair-20261020-r1，生产CMake只进其production子目录，-j36/SM75。联合通过才构建，失败保留并只修具体失败项。无部署、无实测授权继承。
+
+## 联合CPU阶段结果（2026-10-20T15:18:03.626025+00:00）
+
+首轮119项，2failure/1error/2skip；实际原生status/capacity/finder和新增断连API用例通过。已修provider有效数据未标observed的兼容错误；两处旧时间测试改为固定查询时钟/复制source时间。受影响22项定向复核全部通过，无skip，包含此前缺probe导致skip的原生raw用例。剩余1项需新native库的上下文测试待构建后定向验证。实际raw三模式/语言回放全部无损，user无资源内部字段。原始失败和修正结果分别保留，不重新跑无关通过项。新生产构建下一步，无部署/模型请求。

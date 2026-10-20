@@ -533,6 +533,7 @@ class RequestProgressReporter:
             try:
                 native = self.status_provider()
                 if native:
+                    status["native_status_state"] = "observed"
                     status.update(native)
                     self._last_native_generation = native.get("native_generation")
                 else:

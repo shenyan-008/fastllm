@@ -251,7 +251,8 @@ class HumanUserTest(unittest.TestCase):
         # wall-clock sampling ages are expected to differ across executions.
         snapshot={"resource_sample_state":"fresh","resource_sample_age_ms":"123",
                   "gpu_sample_state":"scope_unknown","proc_rss_mib":"456"}
-        with patch("request_progress.resource_snapshot",return_value=snapshot):
+        with patch("request_progress.resource_snapshot",return_value=snapshot), patch(
+                "request_progress.time.monotonic_ns",return_value=123456789):
             for mode in ("user","debug"):
                 now=[0.0];events=[]
                 r=RequestProgressReporter("req",emit=events.append,mode=mode,clock=lambda:now[0])
@@ -303,13 +304,14 @@ class HumanUserTest(unittest.TestCase):
         self.assertNotIn("scheduler",user.getvalue())
         self.assertIn("Native decode",user.getvalue())
         self.assertEqual(user.getvalue(),strip_ansi(terminal.getvalue()))
-    def test_user_line_keeps_logger_wall_clock_timestamp(self):
+    def test_user_line_copies_source_timestamp_and_preserves_logger_timestamp_in_raw(self):
         line=("2026-10-20 12:47:03,931 1062118 request_progress.py[line:116] INFO: "
               +event("progress","request_status","phase=decode native_rate_state=fresh native_interval_ms=1000.000 native_interval_tokens_s=20.00"))
         log,raw,tty=render([READY,line],"user")
         self.assertEqual(log,READY+line);self.assertEqual(raw,log)
         body=strip_ansi(tty).split(READY,1)[1]
-        self.assertTrue(body.startswith("[req-7] [2026-10-20 12:47:03,931] "))
+        self.assertTrue(body.startswith("[req-7] [2026-10-17T00:00:00Z] "))
+        self.assertIn("2026-10-20 12:47:03,931",raw)
     def test_native_line_uses_raw_timestamp_when_logger_prefix_is_absent(self):
         body=strip_ansi(render([READY,event("progress","request_status","phase=decode native_rate_state=fresh native_interval_ms=1000.000 native_interval_tokens_s=20.00")],"user")[2]).split(READY,1)[1]
         self.assertTrue(body.startswith("[req-7] [2026-10-17T00:00:00Z] "))
