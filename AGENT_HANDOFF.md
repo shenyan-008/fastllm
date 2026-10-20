@@ -1,3 +1,9 @@
+> **2026-10-20 首批修复已交付（未部署）：** [实现、验收与构建收据](docs/inference-status-capacity-repair-20261020.md)。主实现 742a2fda，修正 777f0cb9；CPU/T0 范围通过（首轮夹具失败与定向复核均保留），新 build/inference-status-repair-20261020-r1 构建/165 文件/SM75/依赖/ABI 通过。库 SHA256 4d7a66bb…3dd75102。8080 最近无监听，本轮无启停/推理；真实 GPU/性能待用户实测。下面横幅为历史阶段。
+
+> **构建状态更正：** 首次构建因容量接口访问 private store 失败，已停止；正通过公开 getter 修正并定向验证，尚无可部署新库。详见修复文档，原始失败保留。
+
+> **2026-10-20 修复进度：** [推理阶段与容量显示](docs/inference-status-capacity-repair-20261020.md)。代码 742a2fda；联合 67 项中 65 首轮通过、2 测试夹具修正后定向通过，0 skip；生产构建下一步，未部署，8080 最近无监听。
+
 > **2026-10-20 14:05 +08 当前接续入口：** [完整交接](docs/inference-per-second-handoff-20261020.md) · [新窗口提示词](docs/inference-per-second-next-window-prompt-20261020.md)。分支 `feat/inference-per-second-status-20261020` / `9965204d`；每秒状态与有界重建已完成；旧缓存已关闭；117K/256K 未验收。下文为历史时点原文。
 
 # 请求观测交接入口（2026-10-19）

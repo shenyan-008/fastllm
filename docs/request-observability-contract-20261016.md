@@ -1438,3 +1438,22 @@ T0 结果（357.5 MB 隔离副本，只读）：读取 `load_ms` 基线 478.2 �
 实现与证据见 [inference-per-second-20261020.md](inference-per-second-20261020.md)：native `category=progress event=progress` 与 python `python_callback_interval` 两条来源分源显示；请求级 1s pump 保证空闲每秒一行；资源值由进程级单例每秒采样一次；`--user-log` 在无终端时保留 user 视图。CPU 42+8+5 项通过，真实 raw 回放 208/208 一一对应。
 
 未闭环：服务侧重建仍报 `v4_record_length`，与离线探针（可解码全部 9,694 条）不一致，已加 offset/type/seq 诊断。旧 `SSD/20261019` 经用户同意可舍弃。
+
+
+## 2026-10-20 推理状态与容量首批修复补充
+
+本节对应用户本次批准的首批范围；代码 742a2fda，测试夹具 c2136f1d，持久缓存公开 getter 修正 777f0cb9。验收与构建收据见 docs/inference-status-capacity-repair-20261020.md；真实 GPU 表现尚未验收。
+
+- user 每秒主状态仅选择 raw 的 progress/request_status。该事件 measurement=native_status_snapshot，由 Python 复制原生只读快照并附进程/主机/服务 GPU 资源快照，先写入 raw/debug 后再投影。
+- progress/progress（Python Callback、events/s、python_callback_tokens_s）和 decode/native_decode 的周期累计均速完整保留在 raw/debug，不进入 user。user 在 native_generation_summary 显示 native_average_tokens_s；API request_finished 仍在 tool_call 之后。
+- prefill 按既有原生 forward 分块返回点更新完成 token、单调时间窗口和速度，排除 Vision 编码；不改变 chunk 配置、不增加 GPU 同步、不以 kernel 已提交冒充已完成。不具备新完成样本时 pending，样本过期则 stale，不能把 0 回调当 0 tokens/s。
+- L1 user 显示限制所需 K/V/TP 池的 used/free/total token 槽位。free 是未占用页；包含可回收 trie 的 allocatable_tokens 单独保留在 raw/debug，不把各层/卡副本累加成 token。
+- L2 已用量读取真实池 state.bytes，独立于 FASTLLM_PREFIX_CACHE_SPILL_STATS；按实际上限产生 GiB 字段。SSD 使用不 DrainForRead 的 CapacityObservation，显示 control.log 物理字节相对实际配额的余量，保留 inflight 账。余量不是特定 checkpoint 的写入保证。
+- 容量 busy/disabled/unavailable 与资源 pending/stale/unknown 明确显示，不把查询失败或未初始化填成 0。
+- 资源由进程单例采样，GPU 按 CUDA_VISIBLE_DEVICES 与 PCI/UUID 解析，无法确定范围则 unknown。GPU max 是服务可见卡最大利用率，GPU memory total 是这些卡的设备级已用显存合计，并非本请求独占用量。load1 仅留在 raw/debug。
+- user 不独立计时、不查询缓存、不重算容量、不合并不同来源窗口；颜色表及加载 ready 门保持，server/raw 无 ANSI。
+
+本补充不关闭多次请求缓存失效、B21、长上下文或旧缓存遗留事项，也不授权自动部署、重启或代发推理。
+
+
+2026-10-20 本补充阶段收尾：代码/CPU-T0/构建产物通过，未部署；首轮两项夹具失败和一次 private store 编译失败已实际修正，原始记录保留。最终证据与限制见 docs/inference-status-capacity-repair-20261020.md 最终交付收据，不代表真实 GPU/性能验收。

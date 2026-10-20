@@ -1,3 +1,7 @@
+> **2026-10-20 首批修复已交付（未部署）：** [实现、验收与构建收据](docs/inference-status-capacity-repair-20261020.md)。主实现 742a2fda，修正 777f0cb9；CPU/T0 范围通过（首轮夹具失败与定向复核均保留），新 build/inference-status-repair-20261020-r1 构建/165 文件/SM75/依赖/ABI 通过。库 SHA256 4d7a66bb…3dd75102。8080 最近无监听，本轮无启停/推理；真实 GPU/性能待用户实测。下面横幅为历史阶段。
+
+> **2026-10-20 当前修复进行中：** [推理状态与容量修复](docs/inference-status-capacity-repair-20261020.md)。首批完整实现 742a2fda；联合 CPU/T0 范围已有通过证据；首次生产构建 private store 访问失败，经 777f0cb9 公开 getter 修正和定向 T0 后续编译中，尚未部署。新 build/inference-status-repair-20261020-r1，证据 logs/inference-status-repair-20261020-r1。下文现场为历史。
+
 > **2026-10-20 14:05 +08 当前唯一接续入口：** [完整交接](docs/inference-per-second-handoff-20261020.md) · [新窗口提示词](docs/inference-per-second-next-window-prompt-20261020.md)。分支 `feat/inference-per-second-status-20261020`（HEAD `765bbe40`，最后一次代码提交 `5d002511`，基于 master `5aeae878`）。每秒状态显示、时间戳/CPU·内存·GPU、`--user-log`、v4 有界重建、元数据上限对齐均已完成并有证据；旧 `SSD/20261019` 经用户同意舍弃、未删除。**未闭环**：多次请求后缓存突然失效（未定位，需 T1 复现）；缓存剩余容量显示（SSD/L1 支撑现成，L2 待定开关或 getter）；117K/256K 长上下文未验收。下文旧横幅保留历史。
 
 > **2026-10-20 13:55 +08 当前开发线：** 分支 `feat/inference-per-second-status-20261020`（HEAD `402fd3fa`，基于 master `5aeae878`）。已完成：推理每秒状态显示（native/python 分源、空转也打印、时间戳、CPU/内存/GPU、`--user-log`，提交 `22a95e4a/87e71268/51099ee3`）；v4 重建改有界流式（`8c0777a8`，2.1GiB 日志峰值 RSS 4470→377MB）；元数据上限写入/读取对齐（`402fd3fa`）。**旧缓存已关闭**：用户明确旧 `SSD/20261019` 可舍弃、不再阻塞，服务侧 `v4_record_length` 差异不再追（诊断已留在代码里）；旧目录仍在磁盘上未删除。详见 [docs/inference-per-second-20261020.md](docs/inference-per-second-20261020.md)。
