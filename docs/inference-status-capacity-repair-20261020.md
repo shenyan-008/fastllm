@@ -1,3 +1,5 @@
+> **2026-10-20 最新 user 显示交付：** [终端精简与 en/zh 切换](user-terminal-compact-20261020.md)，代码23928787。68项CPU/CLI/实际raw回放通过；资源诊断全部留debug/raw，user每秒仅阶段/速度/token，容量另行。新增 --user-language en|zh，仅user固定标签生效。新独立显示脚本 build/user-view-compact-20261020-r1/terminal_colorizer.py；原生库4d7a66bb保持，运行实例未切换。
+
 # 推理阶段与缓存容量显示修复（2026-10-20）
 
 当前阶段：完整实现、CPU/T0、构建与产物检查已完成；未部署，真实 GPU 与端到端表现未验收。下文中间阶段及失败按原时点保留。

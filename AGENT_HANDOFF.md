@@ -1,3 +1,7 @@
+> **2026-10-20 最新 user 显示交付：** [终端精简与 en/zh 切换](docs/user-terminal-compact-20261020.md)，代码23928787。68项CPU/CLI/实际raw回放通过；资源诊断全部留debug/raw，user每秒仅阶段/速度/token，容量另行。新增 --user-language en|zh，仅user固定标签生效。新独立显示脚本 build/user-view-compact-20261020-r1/terminal_colorizer.py；原生库4d7a66bb保持，运行实例未切换。
+
+> **2026-10-20 user 实测反馈修正中：** [终端精简修正](docs/user-terminal-compact-20261020.md)。资源/GPU/窗口信息移至 debug/raw，user 每秒仅阶段/速度/token，容量另行显示。投影已写、验收待执行；运行服务35673不动。
+
 > **2026-10-20 首批修复已交付（未部署）：** [实现、验收与构建收据](docs/inference-status-capacity-repair-20261020.md)。主实现 742a2fda，修正 777f0cb9；CPU/T0 范围通过（首轮夹具失败与定向复核均保留），新 build/inference-status-repair-20261020-r1 构建/165 文件/SM75/依赖/ABI 通过。库 SHA256 4d7a66bb…3dd75102。8080 最近无监听，本轮无启停/推理；真实 GPU/性能待用户实测。下面横幅为历史阶段。
 
 > **构建状态更正：** 首次构建因容量接口访问 private store 失败，已停止；正通过公开 getter 修正并定向验证，尚无可部署新库。详见修复文档，原始失败保留。
