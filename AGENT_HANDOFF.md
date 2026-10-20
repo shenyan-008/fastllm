@@ -1,3 +1,5 @@
+> **2026-10-20 11:43 +08 master基准已完成：** [最新完整交接](docs/master-baseline-handoff-20261020.md) · [新窗口提示](docs/master-baseline-next-window-prompt-20261020.md)。新目录CPU/SM75/-j36构建与产物检查通过（66项含1跳过），未部署、未发GPU请求；master仍5aeae878，已回修复分支。旧正文保留历史；用户现只授权文档交接，禁止自动续建、启停、回退或清缓存。
+
 > **2026-10-20 当前接续入口：** [完整交接](docs/request-observability-handoff-20261020.md) · [新窗口提示](docs/request-observability-next-window-prompt-20261020.md)。用户已结束本代理，只做文档交接；不得据旧“自动部署/最新现场”条目执行动作。master未改，运行故障尚未解决。
 
 # 请求观测交接入口（2026-10-19）
@@ -268,3 +270,16 @@ user/debug共用同一采集和事件schema；user不另建计时、内存采样
 03a仅纠正误加的部署心跳联动：加载保持原样，推理每秒phase_status保留，user是debug/raw严格子集。首次启动被host OOM杀死已有内核证据；64.236GiB真实control.log的索引重建会ReadWholeFile整读，master同样有此代码；当前是否实际触发重建尚未查核，无分配栈/CPU复现/修复。一次startup原始阶段runtime_buffers明确且RSS暴涨；并行-j36构建的内存竞争未量化，不得用未排除混杂的数据断言单一根因。control.log是权威缓存记录，禁止当普通日志删除。只读快照11:03+08时无服务/8080监听，后续需再核对。
 
 用户最新只授权更新文档/交接；本代理已停止实现与调查，没有再构建、部署或GPU动作。下一AI先只读核对后等用户指定基准/回退或修复方向。所有历史“自动部署/当前PID/旧源码路径/最新构建”只属当时时点，禁止直接执行旧入口。57项历史evidence删除保持未暂存；旧损失和留痕缺口不因新提交抹去。
+
+
+## 2026-10-20 master新目录基准完成与本代理停止
+
+真实追加时间：2026-10-20T03:55:19.316383+00:00。本次用户已指定核查master并建立新目录基准，该CPU/构建任务于11:43:24+08完成；现用户要求更换AI，仅更新文档交接，不继续实现/构建/调查。完整事实、失败/skip、三份库及权限见 docs/master-baseline-handoff-20261020.md，新窗口使用 docs/master-baseline-next-window-prompt-20261020.md。
+
+master仍5aeae878，最近产品源码3add7de1，最近两次master提交都只有文档。Git fsck通过、源码对比无额外产品改动、旧master库SHA核对一致，但57项历史evidence删除仍在，不能保证整个项目从未受损。临时detached构建结束后已回fix/request-phase-heartbeat-20261020，文档前HEAD79be40b7，产品仍03a74c9a；master未改，删除状态未暂存。
+
+新冻结基准 /mnt/nvme/LLM/0925/build/master-baseline-20261020T033751530535Z；库SHA256 f7abab0ea103b8776baf0d2c1d645a140c76c74600e063ddf4decf278ca8524b。66项CPU无失败、1项原生事件probe缺失而skip；SM75/-j36正式编译退出0、error行0、峰值68，181文件/ldd/仅sm75/CPU能力0x1c通过。原worker869290已退出，总收据 logs/master-baseline-20261020T033751530535Z/FINAL-BASELINE.json。未部署、GPU请求0，当前64GiB缓存上的模型启动/实际基准未验收，不保证可正常部署。
+
+首次 logs/master-baseline-20261020T033618432175Z 因harness把预期skip判失败而停止，未配置/编译；修正仅logs脚本后第二目录重跑CPU并正式编译一次，原失败保留。完成后未及时反馈、首轮脚本造成重复和前期推进慢均由本代理承担，详见完整交接。新master基准未包含请求心跳修复；当前源已回修复分支，禁止直接make冻结master目录混入新代码。
+
+启动OOM、runtime_buffers内存暴涨、64GiB控制日志整读缺陷、catalog触发待核实、旧并行构建混杂、原vision之后卡死均未解决；禁止删除权威control.log。GPU启动与实测永远用户进行，下一AI先只读核对现有收据，不为接手重跑测试或构建，具体运行或修复动作待用户指定。
