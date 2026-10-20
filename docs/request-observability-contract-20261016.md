@@ -1429,3 +1429,15 @@ T0 结果（357.5 MB 隔离副本，只读）：读取 `load_ms` 基线 478.2 �
 默认必须允许系统页缓存。C++读取开关仅在环境变量精确为1时启用O_DIRECT，未设置或0均关闭；不会因为没有手写=0而自动变成1。日常部署入口无参数会明确写FASTLLM_PREFIX_CACHE_DIRECT_IO=0并覆盖外部遗留1；只有用户明确加--direct-io用于开发物理SSD性能测试才设1。原先给出的=1命令为特定直读测试配置，不是生产默认。Linux页缓存提升日常速度是允许的，缓存未命中仍读SSD；物理直读验收和含页缓存的实机指标分开记录。
 
 本次只修改用户自行部署入口、模板和文档，参数选择/语法检查通过；没有修改C++/库、构建、重启、热切换或运行推理。开关启动时读取；运行中的服务若曾显式=1启动，仍保持原模式，直到用户自行按所需配置重启。此前实测/运行日志不改写。
+
+
+## 2026-10-20 请求全阶段每秒状态修复（修复分支，未部署）
+
+修复分支 `fix/request-phase-heartbeat-20261020`，代码检查点 `0c97b019`；master 保持 `5aeae878`。每秒 phase_status 先产生 debug/raw事实，再由user复制显示；Python准备和native执行独立计时，真实阶段/计数与unknown分开。联合CPU原生三模式通过，Python首轮4个错误子用例已定位并最小修正，受影响10项复验通过；两个native context用例因源码树无库未执行。全新SM75/-j36后台构建中，未部署、未代发GPU请求。卡死根因未确认，不把观测修复当作死锁已解决。详情见[本批证据与限制](request-phase-heartbeat-20261020.md)，原始证据在 `logs/phase-progress-fix-20261020T013307419007Z/`。
+
+
+## 2026-10-20 本批新构建与产物验收完成（未部署）
+
+记录时间：2026-10-20T02:04:46.123579+00:00。代码检查点 `0c97b019`；修复分支 `fix/request-phase-heartbeat-20261020`，master 仍为 `5aeae878`。全新构建 `/mnt/nvme/LLM/0925/build/request-phase-heartbeat-20261020T015356058857Z` 已成功，后台 `make -j36 fastllm_tools`，`CMAKE_CUDA_ARCHITECTURES=75`，error行0、峰值69个编译器进程，实际库仅SM75。新库SHA256 `127aea60868925635b34affa31fe0f19ffda092371e103a886adf0b02902b512`；165项打包文件与源码逐项相同、动态依赖无缺失、按public ID注销ABI符号和直接部署命令语法检查通过。日志仅在logs，所有编译产物/临时文件均在build的新子目录。
+
+CPU验收最终范围详见 `logs/phase-progress-fix-20261020T013307419007Z/CPU-FINAL-RESULT.json`，产物收据为 `ARTIFACT-ACCEPTANCE.json`。首轮Python失败及受影响10项复验均保留，两个native context测试未执行；不写成首轮全部通过或全部功能验收。当前未部署、未启停现有服务、未发GPU推理请求，卡死根因和用户实机表现未验收。用户自行部署的完整直接命令保存在 `logs/phase-progress-fix-20261020T013307419007Z/DEPLOY-COMMAND.txt`，使用本批新构建、L2 off、系统页缓存和用户指定的SSD/20261019；未代执行。

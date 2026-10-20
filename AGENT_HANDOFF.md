@@ -209,3 +209,15 @@ read 3.63 s ≈ 盘 2.3 s（线程累加 7.6 s ÷ 16）+ 哈希 1.2 s（11.6 s �
 ## 2026-10-20 最终启动收据（当前现场）
 
 构建与CPU/产物/启动检查已通过：唯一源码fastllm/master，构建 `/mnt/nvme/LLM/0925/build/master-release-20261019T232533615525Z`，证据 `/mnt/nvme/LLM/0925/logs/canonical-master-rebuild-r2-20261019T232533615525Z`。服务55252/监控55589，8080已就绪，模型列表HTTP200，KV818688，库SHA518076d2d8cf3d74947bae1631bde89fad0f13e7ffc5fdf6ffffc48c675fb482。用户明确批准新建的SSD/20261019为空缓存，历史缓存没有恢复。未代发推理，等待用户实际请求。该收据不是全部功能/未合并分支/输出/并发/性能无损验收。旧删除及首次重建失败不得被本次通过掩盖。
+
+
+## 2026-10-20 请求全阶段每秒状态修复（修复分支，未部署）
+
+修复分支 `fix/request-phase-heartbeat-20261020`，代码检查点 `0c97b019`；master 保持 `5aeae878`。每秒 phase_status 先产生 debug/raw事实，再由user复制显示；Python准备和native执行独立计时，真实阶段/计数与unknown分开。联合CPU原生三模式通过，Python首轮4个错误子用例已定位并最小修正，受影响10项复验通过；两个native context用例因源码树无库未执行。全新SM75/-j36后台构建中，未部署、未代发GPU请求。卡死根因未确认，不把观测修复当作死锁已解决。详情见[本批证据与限制](docs/request-phase-heartbeat-20261020.md)，原始证据在 `logs/phase-progress-fix-20261020T013307419007Z/`。
+
+
+## 2026-10-20 本批新构建与产物验收完成（未部署）
+
+记录时间：2026-10-20T02:04:46.123579+00:00。代码检查点 `0c97b019`；修复分支 `fix/request-phase-heartbeat-20261020`，master 仍为 `5aeae878`。全新构建 `/mnt/nvme/LLM/0925/build/request-phase-heartbeat-20261020T015356058857Z` 已成功，后台 `make -j36 fastllm_tools`，`CMAKE_CUDA_ARCHITECTURES=75`，error行0、峰值69个编译器进程，实际库仅SM75。新库SHA256 `127aea60868925635b34affa31fe0f19ffda092371e103a886adf0b02902b512`；165项打包文件与源码逐项相同、动态依赖无缺失、按public ID注销ABI符号和直接部署命令语法检查通过。日志仅在logs，所有编译产物/临时文件均在build的新子目录。
+
+CPU验收最终范围详见 `logs/phase-progress-fix-20261020T013307419007Z/CPU-FINAL-RESULT.json`，产物收据为 `ARTIFACT-ACCEPTANCE.json`。首轮Python失败及受影响10项复验均保留，两个native context测试未执行；不写成首轮全部通过或全部功能验收。当前未部署、未启停现有服务、未发GPU推理请求，卡死根因和用户实机表现未验收。用户自行部署的完整直接命令保存在 `logs/phase-progress-fix-20261020T013307419007Z/DEPLOY-COMMAND.txt`，使用本批新构建、L2 off、系统页缓存和用户指定的SSD/20261019；未代执行。
