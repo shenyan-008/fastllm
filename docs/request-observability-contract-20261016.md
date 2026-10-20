@@ -1468,3 +1468,30 @@ T0 结果（357.5 MB 隔离副本，只读）：读取 `load_ms` 基线 478.2 �
 - --user-language en|zh默认en，仅ready后user固定标签与user.log生效。中文不进入server/raw；debug/off与加载阶段原样。数值、时间、公开ID、原始错误详情、输入/模型输出/模板不翻译。
 - 原生采集、ABI、缓存、速度计量与库不变；仅交付独立Python显示脚本，当前实例不热改。
 - 68项CPU/CLI及实际raw回放通过；用户请求68条原始状态仍有68条简短进度，容量独立5行。原始失败与修正记录保留。新脚本尚未由本代理上线，无新增模型请求。
+
+
+## 2026-10-20 断连终态与真实事实修复交付
+
+
+## 最终交付收据：构建完成，等待用户切换实测
+
+记录时间：2026-10-20T15:38:14.747142+00:00。
+- 新构建：build/debug-evidence-repair-20261020-r1/production。
+- 原生提交5a4b2d04；最终Python提交b8e46241；100个Python文件逐项SHA一致，manifest明确区分来源。
+- 库SHA256：d28cc597620a4f72a93e9b4822a16dedba663b5e4d383cc93741d90998094e7d。
+- cmake/make rc0，-j36，编译进程峰值68，error0，仅SM75；ldd无缺失、4项ABI齐全。
+- 119项联合首轮的3个问题经定向22项修正复核关闭；原生raw原skip补跑通过。独立review复现容量-3与正常-1尾片取消两种handle复用误abort，最小Python修正后受影响29项全通过；最后新包原生库依赖的2项mocknative上下文检查全通过0skip，原先待新库检查已闭合。保留所有首轮失败；不把这些当成GPU推理验收。
+- 真实raw en/zh/debug回放全部无损；user资源诊断隐藏，debug保留采样/所有权和候选拒绝事实。
+- 中文：bash /mnt/nvme/LLM/0925/logs/debug-evidence-repair-20261020-r1/deployment/DEPLOY-ZH.sh
+- 英文：bash /mnt/nvme/LLM/0925/logs/debug-evidence-repair-20261020-r1/deployment/DEPLOY-EN.sh
+- 两个脚本syntax通过，READY-RECEIPT为ready_for_user_start_not_executed。用户自行停止旧前台服务后运行；8080占用将拒绝启动，脚本不杀旧进程。新日志使用独立user-deploy-debugrepair目录，避免混多PID。
+- 终端/user.log为en/zh user投影；server.log/raw.log完整debug，启动阶段原样，prefix_cache_log_level显式debug，DIRECT_IO仍0。
+- 助手没有部署/启停/发模型请求/写生产SSD；最后只读8080为PID260000，6个保护文件SHA/inode全匹配。master5aeae878未改，57项历史删除未暂存。
+- 源码提交：ca4e4629（主候选）、5a4b2d04（首轮修正）、b8e46241（独立review终态句柄修正）；文档提交另记。
+
+### 交付边界
+
+已修复代码并完成CPU/构建/产物范围：断连终态与心跳停止；缺观察源不再伪造缓存失败；已释放native handle不误abort复用请求；阶段/容量采样时钟、SSD时间范围、bounded原始诊断来源。
+尚未验收：真实GPU请求和性能。客户端/代理为何断连（30d6bbf5约58.885秒）未归责；用户插件注入导致前部系统文本替换有实际token证据，但插件源码未查；内存增长不等于泄漏，未证明OOM。上述事项不能因本次构建通过而关闭。
+
+最终权威收据：logs/debug-evidence-repair-20261020-r1/FINAL-RECEIPT.json、build-artifact/ARTIFACT-RESULT.json、deployment/READY-RECEIPT.json。旧历史表述保留，不以其PID/验收状态覆盖本节。

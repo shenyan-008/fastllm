@@ -1,3 +1,5 @@
+> **2026-10-20 最新交付：** [断连事实源与终态修复](docs/debug-evidence-repair-20261020.md)。新build/debug-evidence-repair-20261020-r1/production已成功，SM75/-j36，库SHA d28cc597…94e7d；native5a4b2d04/Pythonb8e46241。联合失败已定向关闭、独立复核29项及新库依赖2项全过，en/zh/raw无损。中文/英文部署脚本在logs/debug-evidence-repair-20261020-r1/deployment，未执行，由用户切换实测。当前旧服务未动、master仍5aeae878，57项历史删除未暂存；真实GPU/客户端超时/插件源码归责未验收。下面均为历史阶段。
+
 > **CPU阶段更新：** 联合119项首轮3项未过已修正，受影响22项复核全过；实际raw回放无损，尚1项新native库依赖检查待构建后验证。新构建下一步；未部署、未发请求。详见debug-evidence-repair文档与CPU-ACCEPTANCE.json。
 
 > **断连收尾修复候选：** [事实源与生命周期修复](docs/debug-evidence-repair-20261020.md)。两个真实请求已证明abort后幽灵心跳和伪容量不可用；完整候选与联合用例已准备，正式联合验收/新构建待执行，无部署，运行服务不动。不能把插件改写前缀问题说成缓存数据丢失。
