@@ -4357,6 +4357,7 @@ namespace fastllm {
                 throw std::runtime_error("Explicit context length requires warmup to validate KV capacity.");
             }
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
+            ReportModelLoadProgress("warmup:ssd_initialize", 0, 0);
             InitializePersistentPrefixCache();
 #endif
             ReportModelLoadProgress("warmup", 1, 1);
@@ -4380,6 +4381,7 @@ namespace fastllm {
                 auto finishCudaWarmup = []() {};
 #endif
                 try {
+                    ReportModelLoadProgress("warmup:finalize", 0, 0);
                     model->OnAutoWarmupFinished();
                 } catch (const std::exception &error) {
                     finishCudaWarmup();
@@ -4403,6 +4405,7 @@ namespace fastllm {
                 }
                 finishCudaWarmup();
                 if (!unwinding) {
+                    ReportModelLoadProgress("warmup:context_validation", 0, 0);
                     model->ValidateContextCapacity();
                     ReportModelLoadProgress("warmup", 1, 1);
                 }
@@ -4418,17 +4421,23 @@ namespace fastllm {
             }
         } autoWarmupRunningGuard(this);
         if (!this->use_new_engine) {
+            ReportModelLoadProgress("warmup:numa_weights", 0, 0);
             WarmupNumaMoeWeights();
+            ReportModelLoadProgress("warmup:legacy_forward", 0, 0);
             WarmUp();
+            ReportModelLoadProgress("warmup:numa_weights", 0, 0);
             WarmupNumaMoeWeights();
             return;
         }
 
         printf("Warmup...\n");
         fflush(stdout);
+        ReportModelLoadProgress("warmup:prepare", 0, 0);
         Prepare();
+        ReportModelLoadProgress("warmup:numa_weights", 0, 0);
         WarmupNumaMoeWeights();
         if (kvMemConfig.enabled) {
+            ReportModelLoadProgress("warmup:kvmem", 0, 0);
             WarmupKvMem();
             return;
         }
@@ -4566,6 +4575,7 @@ namespace fastllm {
             GenerationConfig weightWarmupGenerationConfig;
             std::vector <GenerationConfig> weightWarmupGenerationConfigs = {weightWarmupGenerationConfig};
             LastTokensManager weightWarmupLastTokens;
+            ReportModelLoadProgress("warmup:weight_forward", 0, 0);
             runWarmupForward(1, weightWarmupInputIds, weightWarmupAttentionMasks, weightWarmupPositionIdsVec,
                              weightWarmupSeqLens, weightWarmupPastKeyValues, weightWarmupGenerationConfigs,
                              weightWarmupLastTokens);
@@ -4610,10 +4620,12 @@ namespace fastllm {
         GenerationConfig generationConfig;
         std::vector <GenerationConfig> generationConfigs = {generationConfig};
         LastTokensManager lastTokens;
+        ReportModelLoadProgress("warmup:initial_prefill", 0, 0);
         runWarmupForward(1, inputIds, attentionMasks, positionIdsVec, seqLens, pastKeyValues, generationConfigs, lastTokens);
         // 无 CUDA weight warmup（或模型仍有延迟权重）时在这里兜底，
         // 确保后续 batch/decode warmup 不再触发专家首次注册。
         WarmupNumaMoeWeights();
+        ReportModelLoadProgress("warmup:cache_sizing", 0, 0);
 #ifdef USE_CUDA
         printCudaWarmupPoolStats("initial prefill");
 #endif
@@ -4895,6 +4907,9 @@ namespace fastllm {
             int maxTokensPerRequest = samplingPrefillSeqLens.empty() ? 0 : samplingPrefillSeqLens[0];
             printf("[Fastllm] AutoWarmup CUDA sampling prefill warmup (%s): batch %d, total tokens %d, max tokens/request %d.\n",
                    label, samplingPrefillBatch, warmLen, maxTokensPerRequest);
+            ReportModelLoadProgress(std::string("warmup:sampling_prefill_") +
+                (std::string(label) == "max-batch" ? "max_batch" :
+                 std::string(label) == "add-prefill" ? "add_prefill" : "pre_page"), 0, 0);
             runBatchSeqWarmup(samplingPrefillSeqLens, true);
         };
 
@@ -5113,17 +5128,21 @@ namespace fastllm {
                     prePageWarmupBatches.push_back(prePageWarmupBatch);
                 }
                 for (int batch : prePageWarmupBatches) {
+                    ReportModelLoadProgress("warmup:pre_page_decode", 0, 0);
                     runUniformBatchWarmup(batch, 1, false);
                 }
+                ReportModelLoadProgress("warmup:pre_page_sampling", 0, 0);
                 runUniformBatchWarmup(prePageWarmupBatch, 1, true);
 
                 int smallPrefillLimit = std::min(len, 16);
                 for (int warmLen = 2; warmLen <= smallPrefillLimit; warmLen *= 2) {
                     printf("[Fastllm] AutoWarmup CUDA sampling small prefill warmup: tokens %d.\n", warmLen);
+                    ReportModelLoadProgress("warmup:small_prefill", 0, 0);
                     runBatchSeqWarmup({warmLen}, true);
                 }
                 runSamplingPrefillWarmup(prePageWarmupBatch, "pre-page");
 
+                ReportModelLoadProgress("warmup:cache_sizing", 0, 0);
                 pastKeyValuesStorage.clear();
                 pastKeyValues.clear();
                 autoWarmupPagedCacheManager = nullptr;
@@ -5363,9 +5382,11 @@ namespace fastllm {
                 }
 
                 for (int batch : shortWarmupBatches) {
+                    ReportModelLoadProgress("warmup:batch_decode", 0, 0);
                     runUniformBatchWarmup(batch, 1, false);
                 }
                 printf("[Fastllm] AutoWarmup CUDA sampling batch warmup at %d.\n", warmupMaxBatch);
+                ReportModelLoadProgress("warmup:batch_sampling", 0, 0);
                 runUniformBatchWarmup(warmupMaxBatch, 1, true);
                 int warmupMaxPrefillBatch = std::max(1, std::min(warmupMaxBatch, len));
                 int warmupAddPrefillEffectiveBatch = std::max(1, std::min(warmupAddPrefillBatch, len));
@@ -5469,7 +5490,9 @@ namespace fastllm {
                     printCudaWarmupPoolStats(
                         "runtime-reserved paged cache allocation");
                 };
+                ReportModelLoadProgress("warmup:runtime_cache_sizing", 0, 0);
                 shrinkCachePagesForRuntimeBuffers();
+                ReportModelLoadProgress("warmup:runtime_buffers", 0, 0);
                 this->WarmupCudaRuntimeBuffers(warmupMaxBatch);
                 printCudaWarmupPoolStats("batch and sampling warmup");
                 if (updatedPages) {
@@ -5477,6 +5500,7 @@ namespace fastllm {
                     // scratch than the generic batch warmup. Materialize that
                     // high-water mark before the last page calibration so the
                     // automatic KV budget observes its real CUDA-pool footprint.
+                    ReportModelLoadProgress("warmup:serving_high_water", 0, 0);
                     this->WarmupCudaServingHighWaterBuffers();
                     printCudaWarmupPoolStats("serving high-water warmup");
                 }
@@ -5617,6 +5641,7 @@ namespace fastllm {
                     printCudaWarmupPoolStats("calibrated paged cache allocation");
                     return true;
                 };
+                ReportModelLoadProgress("warmup:kv_calibration", 0, 0);
                 calibrateCachePagesToGpuBudget(false);
 
                 // CUDA Graph capture must see real page-backed pointers, so use
@@ -5627,15 +5652,18 @@ namespace fastllm {
                 // allocation.
                 if (updatedPages) {
                     autoWarmupPagedCacheManager = nullptr;
+                    ReportModelLoadProgress("warmup:serving_materialization", 0, 0);
                     bool servingFootprintMaterialized =
                         this->MaterializeCudaServingForFinalKvCalibration();
                     if (servingFootprintMaterialized) {
                         printCudaWarmupPoolStats(
                             "materialized CUDA serving before final KV calibration");
+                        ReportModelLoadProgress("warmup:kv_calibration", 0, 0);
                         bool resizedForServing =
                             calibrateCachePagesToGpuBudget(true);
                         if (resizedForServing) {
                             autoWarmupPagedCacheManager = nullptr;
+                            ReportModelLoadProgress("warmup:serving_rematerialization", 0, 0);
                             if (!this->MaterializeCudaServingForFinalKvCalibration()) {
                                 throw std::runtime_error(
                                     "CUDA serving resources could not be rebuilt "

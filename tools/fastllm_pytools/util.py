@@ -1948,6 +1948,9 @@ def make_normal_llm_model(args, startup_progress = None):
             args.chat_template = file.read()
     if startup_progress is not None:
         startup_progress.progress("initializing", 1, 1)
+        provider = getattr(llm.model, "next_observation_sequence", None)
+        if callable(provider):
+            startup_progress.set_sequence_provider(provider)
         llm.set_model_load_progress_callback(startup_progress.model_load_progress)
     max_context_length = getattr(args, "max_context_length", -1)
     rope_scaling = getattr(args, "rope_scaling", "")

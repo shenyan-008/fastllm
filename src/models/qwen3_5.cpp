@@ -10173,8 +10173,10 @@ namespace fastllm {
                 };
                 // ===== TEMP-DIAG 结束 =====
                 qwen35DraftDiag("(1)before-prep");
+                ReportModelLoadProgress("warmup:dflash_weights", 0, 0);
                 PrepareDFlashWeightsForDevice(device);
                 qwen35DraftDiag("(2)after-prep-device");
+                ReportModelLoadProgress("warmup:dflash_rotary", 0, 0);
                 { ScopedLoadTimer _rotary(Qwen35StartupProfile().draftRotaryUs);
                   PrepareDFlashRotary(device); }
                 qwen35DraftDiag("(3)after-rotary");
@@ -10203,6 +10205,7 @@ namespace fastllm {
             if (GetQwen35GPUForwardDevices(this->deviceMap, devices, ratios) &&
                 !devices.empty()) {
                 int device = devices[0];
+                ReportModelLoadProgress("warmup:mtp_weights", 0, 0);
                 if (UseMtpBackboneTp(devices)) PrepareMtpTpWeights(devices);
                 else PrepareMtpWeightsForDevice(device, false);
                 printf("[Qwen3.5 MTP] warmup: device=cuda:%d.\n", device);
@@ -10218,6 +10221,7 @@ namespace fastllm {
         std::map<int, int> pagedRatios;
         if (GetQwen35GPUForwardDevices(this->deviceMap, pagedDevices, pagedRatios) &&
             !pagedDevices.empty()) {
+          ReportModelLoadProgress("warmup:paged_attention_workspace", 0, 0);
           for (int device : pagedDevices) {
             const long long bytes = GetAutoWarmupCudaAdditionalCacheBytesPerToken(device);
             if (bytes == 0) continue;
@@ -10345,6 +10349,7 @@ namespace fastllm {
         if (HasDFlashWeights() && !GetFastllmEnv().cudaGraph &&
             GetQwen35GPUForwardDevices(this->deviceMap, fp8Devices, fp8Ratios) &&
             !fp8Devices.empty()) {
+            ReportModelLoadProgress("warmup:fp8_weight_layout", 0, 0);
             ScopedLoadTimer _fp8Layout(Qwen35StartupProfile().fp8WarmupUs);
             // DFlash repeatedly verifies multiple rows. Fix the eligible FP8
             // weight layouts before any real prefill builds recurrent/KV state.
@@ -10396,6 +10401,7 @@ namespace fastllm {
         // CUDA graph builds its explicit shared workspace here. Strict memcheck
         // additionally builds the reusable allocation-free pool; ordinary API
         // serving may continue to allocate normally after its high-water pass.
+        ReportModelLoadProgress("warmup:cuda_serving", 0, 0);
         PrepareCudaServingAfterWarmup();
         Qwen35ReleaseThreadLocalCudaSamplingBuffers();
         std::vector<int> mtpDevices;
@@ -10413,6 +10419,8 @@ namespace fastllm {
 #endif
         // Register only after the final serving warmup/possible pool resize.
         // The normal AutoWarmup path never called the old Initialize hook.
+        ReportModelLoadProgress(persistentPrefixCache ? "warmup:ssd_initialize" :
+                                                      "warmup:spill_hooks", 0, 0);
         if (persistentPrefixCache) InitializePersistentPrefixCache();
         else InstallPagedSpillHooks();
         if (persistentPrefixCache) persistentPrefixCache->PrefetchReady();
@@ -11448,6 +11456,8 @@ namespace fastllm {
                                          int eagerWarmupTokens,
                                          const char *reason,
                                          bool ragged) {
+            ReportModelLoadProgress(ragged ? "warmup:eager_prefill_ragged" :
+                                            "warmup:eager_prefill_batched", 0, 0);
             eagerWarmupBatch = std::max(1, eagerWarmupBatch);
             eagerWarmupTokens = std::max(eagerWarmupBatch, eagerWarmupTokens);
             std::vector<Data*> attentionMasks(eagerWarmupBatch, nullptr);
