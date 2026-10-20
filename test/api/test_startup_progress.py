@@ -1,4 +1,6 @@
 import argparse
+import ast
+import contextlib
 import io
 import json
 import os
@@ -6,6 +8,8 @@ import re
 import sys
 import threading
 import time
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -249,3 +253,36 @@ def test_startup_off_creates_no_status_thread_or_output():
     reporter.close()
     assert reporter._status.thread is None
     assert stream.getvalue() == ""
+
+
+def test_inference_observability_does_not_enable_server_startup_heartbeat():
+    # Execute the real entrypoint with a CPU fake body, without importing the
+    # serving stack or loading a model/native library. This catches accidental
+    # coupling of inference user/debug mode to deployment-stage observation.
+    source = Path(__file__).resolve().parents[2] / "tools/fastllm_pytools/server.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+    entrypoint = next(node for node in tree.body
+                      if isinstance(node, ast.FunctionDef) and node.name == "fastllm_server")
+    for mode in ("off", "user", "debug"):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        seen = []
+
+        def load(args, progress):
+            seen.append(progress)
+            assert progress._status.thread is None
+            print("[Model] Loading weights")
+            progress.model_load_progress("warmup:sampling_prefill_max_batch", 0, 0)
+            progress._status.emit_snapshot()
+            assert progress._status.thread is None
+            print("[Model] Warmup complete")
+            return "model-ready"
+
+        namespace = {"StartupProgressReporter": StartupProgressReporter,
+                     "_fastllm_server": load, "os": os}
+        exec(compile(ast.Module(body=[entrypoint], type_ignores=[]), str(source), "exec"), namespace)
+        with patch.dict(os.environ, {"FASTLLM_OBSERVABILITY_MODE": mode}), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            assert namespace["fastllm_server"](SimpleNamespace(startup_progress="off")) == "model-ready"
+        assert stdout.getvalue() == "[Model] Loading weights\n[Model] Warmup complete\n"
+        assert stderr.getvalue() == ""
+        assert len(seen) == 1
+        assert seen[0]._status.thread is None

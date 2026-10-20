@@ -500,8 +500,7 @@ def _fastllm_server(args, startup_progress):
 
 def fastllm_server(args):
     startup_progress = StartupProgressReporter(
-        getattr(args, "startup_progress", "off"),
-        observation_mode=os.getenv("FASTLLM_OBSERVABILITY_MODE", "off")
+        getattr(args, "startup_progress", "off")
     )
     startup_progress.progress("initializing", 0, 1)
     try:

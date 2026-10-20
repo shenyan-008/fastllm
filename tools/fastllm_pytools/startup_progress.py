@@ -135,7 +135,7 @@ class StartupProgressReporter:
     }
 
     def __init__(self, mode = "off", stream = None, clock = None,
-                 heartbeat_interval = 1.0, observation_mode = None,
+                 heartbeat_interval = 1.0, observation_mode = "off",
                  status_stream = None, resource_reader = None):
         if mode not in ["off", "ndjson"]:
             raise ValueError("startup progress mode must be 'off' or 'ndjson'")
