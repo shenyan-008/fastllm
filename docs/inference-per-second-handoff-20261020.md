@@ -1,0 +1,78 @@
+# 推理每秒状态与有界重建：完整交接（2026-10-20）
+
+本文是当前唯一接续入口。上一份 master 基准交接与请求观测交接保留历史，不再代表当前现场。
+
+## 1. 接手先读
+
+1. 本文。
+2. [新窗口提示词](inference-per-second-next-window-prompt-20261020.md)。
+3. [feature 文档：实现与证据](inference-per-second-20261020.md)。
+4. `fastllm/AGENTS.md`、`LIMITS.md`、`AGENT_HANDOFF.md`、`TASK_STATUS.md`。
+5. `/mnt/nvme/LLM/0925/EXPERIENCE.md` 末尾 2026-10-20 记录。
+
+## 2. 当前现场（只读核对清单）
+
+| 项 | 值 |
+| --- | --- |
+| 源码 | `/mnt/nvme/LLM/0925/fastllm`，分支 `feat/inference-per-second-status-20261020` |
+| HEAD | `9965204d`，基于 master `5aeae878`（master 未改） |
+| 工作区 | 仅 57 项 `evidence/ple-ssd-20261001/` 历史删除，未暂存 |
+| 构建 | `build/inference-per-second-20261020T043919174159705Z` |
+| 库 SHA256 | `3ce5aa795a963f8ce325f236dd981a21da91349e4751b3734c521396663a1599`（112,827,128 B） |
+| 服务 | pid 1162544，8080 LISTEN，GPU0–4 已加载 |
+| 新缓存 | `SSD/dev-20261020T054632Z`（515 MB） |
+| 旧缓存 | `SSD/20261019`（65 GB）用户已同意舍弃，**未删除** |
+
+## 3. 分支与提交
+
+| 提交 | 内容 |
+| --- | --- |
+| `22a95e4a` | 每秒状态显示（native/python 分源、不合并） |
+| `87e71268` | 时间戳 + CPU/内存/GPU 采样 |
+| `51099ee3` | `--user-log` 用户视图独立落盘 |
+| `8c0777a8` | v4 重建改有界流式（`ControlLogReader`） |
+| `402fd3fa` | 元数据上限写入/读取对齐 |
+| `5d002511` | 文档 + 重建失败带 `record@offset type seq` 上下文 |
+| `3305b475` | 全新缓存实机验证记录 |
+| `9965204d` | 关闭旧缓存遗留项 |
+
+## 4. 已实现与验收
+
+- **每秒显示**：请求活跃期间每秒至少一行；空转也打印（`0 events`）；一秒内多条全部输出，不去重不合并；行首时间戳（logger 本地时间 / native `timestamp_utc`）；进程 RSS、主机可用内存、load1、GPU 利用率、显存。
+- **user/debug 关系**：`server.log`/`raw.log` 始终 debug 全量；终端与 `--user-log` 是 user 投影；user 只复制原始字段。
+- **CPU 验收**：`test_user_observability_projection.py` 42 项、`test_terminal_colorizer.py` 8 项、`test_request_progress.py` 5 项全过，1 skip（原生探针未提供）。
+- **真实 raw 回放**：208 条 progress → 208 条 user 行，source 顺序一致。
+- **有界重建**：合成 2.1 GiB 日志峰值 RSS 4470 MB → 377 MB；生产日志 9,694 条扫描 379 MB。
+- **元数据上限**：写入侧曾允许 >1 MiB、读取侧拒绝，导致 `seq=1722` 报 `v4_record_length`；已对齐，离线可解码 9,694/9,694 条。
+- **实机**：新空缓存上 text_long 3.72 s / cached 5248；`测试/3.png` 输出正确；`user.log` 正常。
+
+## 5. 未闭环
+
+1. 117K/256K 长上下文性能与 B21 目标未验收。
+2. 旧缓存服务侧 `v4_record_length` 与离线探针不一致——**用户已决定关闭**，不再追；诊断上下文保留。
+3. 旧缓存目录 65 GB 是否删除未定。
+
+## 6. 边界与禁令
+
+- 不改 master、不 push/reset/clean、不恢复/暂存 57 项删除。
+- 不删除旧缓存与历史证据；如要释放空间需用户明确同意。
+- GPU 启动与真实推理默认由用户发起；本轮用户口头授权过部署实测，下一 AI 不得据此自动启停。
+- 构建只进 `build` 新目录/既有目录，`-j36` + 显式 SM75；日志只进 `logs`；实机输入只从 `测试`；缓存只在 `SSD`。
+- 能后台执行的必须后台，不占用用户会话。
+
+## 7. 关键路径
+
+- 证据目录：`logs/inference-per-second-20261020T043919174159705Z/`（`raw.log`、`user.log`、`server.log`、`typescript.log`、`deploy.sh`、CPU 测试输出）
+- 新缓存运行：`logs/dev-deploy-20261020T054632Z/`
+- 有界重建探针：`build/host-probes/stream-scan-20261020/probe`（`gen/old/new/replay` 四种模式）
+
+## 8. 本轮的错误与教训（不推给用户）
+
+- R26 留痕滞后：多次等用户提醒才补 actions/经验/交接；必须每阶段结束立即写。
+- 写读上限不一致：元数据写入允许到记录上限、读取限 1 MiB，全量重建必失败；上限必须同源。
+- 结论越界：曾把离线探针通过当成服务可用；也曾在未跑服务侧的情况下宣称重建可用。必须以服务侧日志为准。
+- 旧缓存问题：先把“数据残尾 + 无界重建”讲成代码版本差异，后经实测纠正；归因必须以代码与数据为准。
+
+## 9. 下一 AI 第一步
+
+只读核对第 2 节所有项；读本节列出的五份材料；确认服务是否仍在跑、8080 是否被占用。不要为“证明接手”重跑基准、重建库或启动模型。随后由用户指定方向（长上下文验收、旧目录处理、或新需求）。

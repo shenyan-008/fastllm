@@ -1,3 +1,5 @@
+> **2026-10-20 14:05 +08 当前状态：** 见[完整交接](docs/inference-per-second-handoff-20261020.md)与[新窗口提示词](docs/inference-per-second-next-window-prompt-20261020.md)。分行 `feat/inference-per-second-status-20261020` / `9965204d`；每秒状态与有界重建完成；旧缓存已关闭；长上下文未验收。下文旧表保留历史。
+
 # 当前请求观测状态（2026-10-19）
 
 > 2026-10-19 approved startup defaults: P-State 5s / 5s / 5s / 5%; SSD directory must be user-selected through CLI or explicit environment. With no SSD directory, no automatic disk cache is created. Source changes only; old frozen build is unchanged. See [default settings](docs/prefix-cache-source-defaults-20261019.md).
