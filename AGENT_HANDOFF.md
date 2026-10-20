@@ -225,3 +225,9 @@ read 3.63 s ≈ 盘 2.3 s（线程累加 7.6 s ÷ 16）+ 哈希 1.2 s（11.6 s �
 旧缓存问题已按用户决定关闭：`SSD/20261019` 可舍弃、不再追服务侧的 `v4_record_length` 差异（诊断上下文保留）；目录未删除。当前以全新空缓存运行为准。117K/256K 长上下文仍未验收。
 
 纪律：能后台执行的必须后台；阶段结束立即写 actions/经验/本文/任务状态，不等提醒。
+
+
+## 2026-10-20 交接补充：两个新未闭环项
+
+1. **多次请求后 SSD/L1/L2 缓存突然失效**：未定位、未修复。现有日志只有零散 `no_published_checkpoint`（catalog 已有 checkpoint 时仍报）与 L1/L3 零星命中，没有 `invalidat*`/`evict*`，也没有同一前缀 hit→miss 的连续记录。下一步应是 T1 受控复现（同前缀连发 N 次，逐次记录 `cache_candidates`/`cache_restore_begin`/`cache_result`/checkpoint 发布），不是长跑。
+2. **缓存剩余容量显示**：底层支撑已核实。SSD 用 `DiskPrefixCache::CapacityStatus()`（`limit_bytes`/`physical_bytes`/`live_bytes`/`garbage_bytes`/`phase`/`live_checkpoints`，现成且已有调用点）；L1 用 `manager->maxPages` 与 `FreePageCount()`；L2 容量用 `Qwen35L2HostKVPoolLimitBytes()`，已用计数 `Qwen35SpillStats.poolBytes` 受 `FASTLLM_PREFIX_CACHE_SPILL_STATS` 影响。尚未实现；L2 采用“打开统计开关”还是“补直接 getter”需用户决定。

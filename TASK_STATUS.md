@@ -142,3 +142,13 @@
 | 旧缓存 | 用户已决定舍弃，服务侧 `v4_record_length` 不再追；目录未删除 |
 | 旧缓存 | 用户已决定舍弃、不再阻塞；目录未删除 |
 | 部署 | 新空缓存目录后台部署中，结果见 `logs/dev-deploy-*` |
+
+
+## 2026-10-20 交接补充状态
+
+| 项目 | 状态 |
+| --- | --- |
+| 多次请求后缓存失效 | **未定位、未修复**；只有 `no_published_checkpoint` 等零散线索，需 T1 复现 |
+| 缓存剩余容量显示 | **未实现**；SSD `CapacityStatus()` 现成，L1 页统计现成，L2 已用计数受 `FASTLLM_PREFIX_CACHE_SPILL_STATS` 控制 |
+| 当前服务 | 8080 LISTEN，GPU0–4（pid 以核对为准） |
+| 分支/HEAD | `feat/inference-per-second-status-20261020` / `765bbe40`（代码 `5d002511`） |

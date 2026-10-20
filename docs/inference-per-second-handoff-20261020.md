@@ -15,12 +15,12 @@
 | 项 | 值 |
 | --- | --- |
 | 源码 | `/mnt/nvme/LLM/0925/fastllm`，分支 `feat/inference-per-second-status-20261020` |
-| HEAD | `9965204d`，基于 master `5aeae878`（master 未改） |
+| HEAD | `765bbe40`（最后一次代码提交 `5d002511`），基于 master `5aeae878`（master 未改） |
 | 工作区 | 仅 57 项 `evidence/ple-ssd-20261001/` 历史删除，未暂存 |
 | 构建 | `build/inference-per-second-20261020T043919174159705Z` |
 | 库 SHA256 | `3ce5aa795a963f8ce325f236dd981a21da91349e4751b3734c521396663a1599`（112,827,128 B） |
-| 服务 | pid 1162544，8080 LISTEN，GPU0–4 已加载 |
-| 新缓存 | `SSD/dev-20261020T054632Z`（515 MB） |
+| 服务 | 8080 LISTEN，GPU0–4 已加载（最近观测 pid 1170079，**以只读核对为准**） |
+| 新缓存 | `SSD/dev-20261020T054632Z`（约 516 MB） |
 | 旧缓存 | `SSD/20261019`（65 GB）用户已同意舍弃，**未删除** |
 
 ## 3. 分支与提交
@@ -48,9 +48,16 @@
 
 ## 5. 未闭环
 
-1. 117K/256K 长上下文性能与 B21 目标未验收。
-2. 旧缓存服务侧 `v4_record_length` 与离线探针不一致——**用户已决定关闭**，不再追；诊断上下文保留。
-3. 旧缓存目录 65 GB 是否删除未定。
+1. **多次请求后 SSD/L1/L2 缓存突然失效**：未定位、未修复。已知零散线索：`no_published_checkpoint`
+   出现时 catalog 里其实已有 checkpoint（5248/4736/2688/2048）；近期日志有 L1 命中、也有 MISS；
+   没有 `invalidat*`/`evict*` 记录，也没有“同一前缀 hit→miss”的连续证据。需按 T1 做受控复现。
+2. **缓存剩余容量显示**：底层支撑已核实——SSD 用 `CapacityStatus()`（limit/physical/live/garbage/phase/
+   live_checkpoints，现成）；L1 用 `manager->maxPages` 与 `FreePageCount()`；L2 容量有
+   `Qwen35L2HostKVPoolLimitBytes()`，已用计数 `Qwen35SpillStats.poolBytes` 受
+   `FASTLLM_PREFIX_CACHE_SPILL_STATS` 开关控制。尚未实现，等用户定 L2 走开关还是补 getter。
+3. 117K/256K 长上下文性能与 B21 目标未验收。
+4. 旧缓存服务侧 `v4_record_length` 与离线探针不一致——用户已决定关闭，不再追；诊断上下文保留。
+5. 旧缓存目录 65 GB 是否删除未定。
 
 ## 6. 边界与禁令
 

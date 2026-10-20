@@ -14,7 +14,7 @@
 - 源码 `/mnt/nvme/LLM/0925/fastllm`，分支 `feat/inference-per-second-status-20261020`，代码 HEAD `9965204d`（本文档提交后以 `git log -1` 为准），基于 master `5aeae878`（master 未改）。
 - 工作区只有 57 项 `evidence/ple-ssd-20261001/` 历史删除，未暂存；不得恢复、删除或暂存。
 - 构建 `build/inference-per-second-20261020T043919174159705Z`，库 SHA256 `3ce5aa795a963f8ce325f236dd981a21da91349e4751b3734c521396663a1599`。
-- 服务 pid 1162544，8080 LISTEN，GPU0–4 已加载；新缓存 `SSD/dev-20261020T054632Z`（约 515 MB）。
+- 8080 LISTEN，GPU0–4 已加载（最近观测 pid 1170079，以只读核对为准）；新缓存 `SSD/dev-20261020T054632Z`（约 516 MB）。
 - 旧缓存 `SSD/20261019`（约 65 GB）用户已同意舍弃，**未删除**；不要为它做重建或清理。
 - 旧缓存服务侧 `v4_record_length` 与离线探针不一致的问题，用户已决定关闭，不再追。
 
@@ -29,9 +29,15 @@
 
 ## 未闭环
 
-1. 117K/256K 长上下文性能与 B21 目标未验收。
-2. 旧缓存目录 65 GB 是否删除未定。
-3. 服务侧与离线探针的 `v4_record_length` 差异（用户已关闭，仅备查）。
+1. **多次请求后 SSD/L1/L2 缓存突然失效**：未定位、未修复。线索：`no_published_checkpoint` 出现时
+   catalog 已有 checkpoint；无 `invalidat*`/`evict*` 记录。需要 T1 受控复现（同前缀连发 N 次，
+   逐次记录 lookup/publish/promote），不要直接上长跑。
+2. **缓存剩余容量显示**：SSD 用 `CapacityStatus()`（现成）；L1 用 `maxPages`/`FreePageCount()`；
+   L2 容量有 `Qwen35L2HostKVPoolLimitBytes()`，已用 `Qwen35SpillStats.poolBytes` 受
+   `FASTLLM_PREFIX_CACHE_SPILL_STATS` 开关控制。等用户定 L2 走开关还是补 getter，再实现。
+3. 117K/256K 长上下文性能与 B21 目标未验收。
+4. 旧缓存目录 65 GB 是否删除未定。
+5. 服务侧与离线探针的 `v4_record_length` 差异（用户已关闭，仅备查）。
 
 ## 纪律
 
