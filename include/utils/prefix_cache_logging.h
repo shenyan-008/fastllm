@@ -12,6 +12,7 @@
 #include <string>
 #include <atomic>
 #include "utils/request_status.h"
+#include "utils/request_diagnostics.h"
 
 namespace fastllm {
 
@@ -89,22 +90,27 @@ inline void RegisterFastllmPublicRequestId(uint64_t nativeHandle, const char *pu
     FastllmPublicRequestIds()[nativeHandle] = publicId;
     if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off)
         RegisterRequestStatus(nativeHandle, publicId);
+    RegisterRequestDiagnostics(nativeHandle, publicId);
 }
 
 inline void BeginFastllmNativeRequest(uint64_t nativeHandle) {
     std::lock_guard<std::mutex> guard(FastllmPublicRequestIdsMutex());
     FastllmPublicRequestIds().erase(nativeHandle);
     CreateRequestStatus(nativeHandle);
+    CreateRequestDiagnostics(nativeHandle);
 }
 inline void UnregisterFastllmPublicRequestId(uint64_t nativeHandle, const std::string &publicId = {}) {
     std::lock_guard<std::mutex> guard(FastllmPublicRequestIdsMutex());
     const auto it = FastllmPublicRequestIds().find(nativeHandle);
     if (it == FastllmPublicRequestIds().end() || (!publicId.empty() && it->second != publicId)) return;
-    if (!DetachRequestStatus(nativeHandle, publicId)) return;
+    const bool canRemove = DetachRequestStatus(nativeHandle, publicId);
+    DetachRequestDiagnostics(nativeHandle, publicId);
+    if (!canRemove) return;
     FastllmPublicRequestIds().erase(it);
     RemoveRequestStatus(nativeHandle, publicId);
 }
 inline void EndFastllmNativeRequest(uint64_t handle) {
+    CloseRequestDiagnostics(handle);
     if (CloseRequestStatus(handle)) UnregisterFastllmPublicRequestId(handle);
 }
 

@@ -479,6 +479,12 @@ if _get_request_status is not None:
                                     ctypes.c_void_p, ctypes.c_int]
     _get_request_status.restype = ctypes.c_bool
 
+_get_request_diagnostics = getattr(fastllm_lib, "get_request_diagnostics_llm_model", None)
+if _get_request_diagnostics is not None:
+    _get_request_diagnostics.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p,
+                                        ctypes.c_void_p, ctypes.c_int]
+    _get_request_diagnostics.restype = ctypes.c_bool
+
 _next_observation_seq = getattr(fastllm_lib, "next_fastllm_observation_seq", None)
 if _next_observation_seq is not None:
     _next_observation_seq.argtypes = []
@@ -3036,6 +3042,17 @@ class model:
         buffer = ctypes.create_string_buffer(16384)
         if not _get_request_status(self.model, handle, str(public_request_id).encode("utf-8"),
                                    buffer, ctypes.sizeof(buffer)):
+            return None
+        return dict(item.split("=", 1) for item in buffer.value.decode("ascii").split()
+                    if "=" in item)
+
+    def get_request_diagnostics(self, handle, public_request_id):
+        # Independent native registry only: no normal status/capacity/model locks.
+        if _get_request_diagnostics is None or handle is None:
+            return None
+        buffer = ctypes.create_string_buffer(65536)
+        if not _get_request_diagnostics(self.model, handle,
+                str(public_request_id).encode("utf-8"), buffer, ctypes.sizeof(buffer)):
             return None
         return dict(item.split("=", 1) for item in buffer.value.decode("ascii").split()
                     if "=" in item)

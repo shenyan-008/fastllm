@@ -36,6 +36,7 @@ namespace fastllm {
                                  uint64_t visionNs) {
         if (context == nullptr || GetFastllmObservabilityMode() == FastllmObservabilityMode::Off) return;
         auto &m = context->nativeGeneration;
+        RecordRequestDiagnosticProgress(context->requestId, endNs);
         if (prompt) {
             m.Prefill(std::max(0, tokens), beginNs, endNs, visionNs);
             BeginRequestPrefillStatus(context->requestId,
@@ -1891,7 +1892,12 @@ namespace fastllm {
             decodePositionValues.reserve(reserveBatch);
             decodePositionIds.reserve(reserveBatch);
 
+            RequestDiagnosticBatchOperation diagnosticDictWait(RequestDiagnosticHandlesForModel(model),
+                "scheduler_dict_lock_wait", RequestDiagnosticResource("model.dictLocker", &model->dictLocker).c_str());
             std::unique_lock<std::mutex> dictLocker(model->dictLocker);
+            diagnosticDictWait.Finish();
+            RequestDiagnosticBatchOperation diagnosticSelect(RequestDiagnosticHandlesForModel(model),
+                "scheduler_select", RequestDiagnosticResource("model.dictLocker", &model->dictLocker).c_str());
             auto &forwardLocker = model->forwardLocker;
 
             // 单次遍历：处理abort、释放isEnding的KV cache、统计alive、构建orders、检测hasPrefill
@@ -1974,6 +1980,9 @@ namespace fastllm {
                         now + std::chrono::microseconds(idlePrefillBatchQuietUs));
                 }
                 if (now < idlePrefillBatchDeadline) {
+                    diagnosticSelect.Finish();
+                    RequestDiagnosticBatchOperation diagnosticWait(RequestDiagnosticHandlesForModel(model),
+                        "scheduler_batch_collection_wait", "model.dictCV");
                     model->dictCV.wait_until(dictLocker, idlePrefillBatchDeadline);
                     continue;
                 }
@@ -2696,8 +2705,14 @@ namespace fastllm {
                         isSingleMultimodal = !singleContext->multimodalInput.empty();
                     }
                 }
+                diagnosticSelect.Finish();
                 dictLocker.unlock();
+                RequestDiagnosticBatchOperation diagnosticForwardWait(handles, "forward_lock_wait",
+                    RequestDiagnosticResource("model.forwardLocker", &forwardLocker).c_str());
                 forwardLocker.lock();
+                diagnosticForwardWait.Finish();
+                RequestDiagnosticBatchOperation diagnosticForward(handles, "native_forward",
+                    RequestDiagnosticResource("model.forwardLocker", &forwardLocker).c_str());
 #ifdef USE_CUDA
                 // FastllmCudaClearBigBuffer();
 #endif
@@ -2843,8 +2858,12 @@ namespace fastllm {
                 }
 
                 const uint64_t nativeStepEndNs = nativeStepBeginNs ? FastllmObservationTimestampNs() : 0;
+                diagnosticForward.Finish();
                 forwardLocker.unlock();
+                RequestDiagnosticBatchOperation diagnosticPublishWait(handles, "scheduler_publish_dict_lock_wait",
+                    RequestDiagnosticResource("model.dictLocker", &model->dictLocker).c_str());
                 dictLocker.lock();
+                diagnosticPublishWait.Finish();
 
                 // Prefill完成后立即Record，使其他请求可以尽早命中Prefix Cache
                 for (int i = 0; i < (int)handles.size(); i++) {
@@ -2954,6 +2973,9 @@ namespace fastllm {
             }
 
             if (seqLens.size() == 0) {
+                diagnosticSelect.Finish();
+                RequestDiagnosticBatchOperation diagnosticWait(RequestDiagnosticHandlesForModel(model),
+                    "scheduler_condition_wait", "model.dictCV");
                 if (!orders.empty()) {
                     model->dictCV.wait_for(dictLocker, std::chrono::milliseconds(10));
                 } else {
@@ -3079,7 +3101,12 @@ namespace fastllm {
                         LastTokensManager tokensManager;
                         std::vector <std::vector <float>* > logits;
 
+                        RequestDiagnosticBatchOperation diagnosticDictWait(RequestDiagnosticHandlesForModel(model),
+                            "scheduler_dict_lock_wait", RequestDiagnosticResource("model.dictLocker", &model->dictLocker).c_str());
                         std::unique_lock<std::mutex> dictLocker(model->dictLocker);
+                        diagnosticDictWait.Finish();
+                        RequestDiagnosticBatchOperation diagnosticSelect(RequestDiagnosticHandlesForModel(model),
+                            "scheduler_select", RequestDiagnosticResource("model.dictLocker", &model->dictLocker).c_str());
                         auto &forwardLocker = model->forwardLocker;
 
                         // 首先把已经abort的请求删除掉
@@ -3326,8 +3353,14 @@ namespace fastllm {
                                 pastKeyValue1 = &context->pastKeyValues;
                                 isSingleText = context->multimodalInput.empty();
                             }
+                            diagnosticSelect.Finish();
                             dictLocker.unlock();
+                            RequestDiagnosticBatchOperation diagnosticForwardWait(handles, "forward_lock_wait",
+                                RequestDiagnosticResource("model.forwardLocker", &forwardLocker).c_str());
                             forwardLocker.lock();
+                            diagnosticForwardWait.Finish();
+                            RequestDiagnosticBatchOperation diagnosticForward(handles, "native_forward",
+                                RequestDiagnosticResource("model.forwardLocker", &forwardLocker).c_str());
 #ifdef USE_CUDA
                             if (model->RetainCudaWorkspace()) {
                                 FastllmCudaTrimBigBuffer();
@@ -3431,8 +3464,12 @@ namespace fastllm {
                             if (printProfile) {
                                 PrintLoopProfile("old", seqLens, (int)ret.size(), profileStartTime);
                             }
+                            diagnosticForward.Finish();
                             forwardLocker.unlock();
+                            RequestDiagnosticBatchOperation diagnosticPublishWait(handles, "scheduler_publish_dict_lock_wait",
+                                RequestDiagnosticResource("model.dictLocker", &model->dictLocker).c_str());
                             dictLocker.lock();
+                            diagnosticPublishWait.Finish();
 
                             if (model->verbose) {
                                 auto nowTime = std::chrono::system_clock::now();
@@ -3506,6 +3543,9 @@ namespace fastllm {
                                         return entry.second->isEnding && allocatedTokens(
                                             entry.second->pastKeyValues[model->kvCacheId].first) > 0;
                                     })) {
+                                diagnosticSelect.Finish();
+                                RequestDiagnosticBatchOperation diagnosticWait(RequestDiagnosticHandlesForModel(model),
+                                    "scheduler_kv_release_wait", "model.dictCV");
                                 model->dictCV.wait(dictLocker);
                                 continue;
                             }
@@ -3536,6 +3576,9 @@ namespace fastllm {
                         }
 
                         if (seqLens.size() == 0) {
+                            diagnosticSelect.Finish();
+                            RequestDiagnosticBatchOperation diagnosticWait(RequestDiagnosticHandlesForModel(model),
+                                "scheduler_condition_wait", "model.dictCV");
                             model->dictCV.wait(dictLocker);
                         }
                     }
@@ -3549,6 +3592,7 @@ namespace fastllm {
         dictLocker.lock();
         int handleId = responseContextDict.CreateHandle();
         ResponseContext *context = responseContextDict.GetHandle(handleId);
+        BindRequestDiagnosticModel(uint64_t(handleId), this);
         context->Init(this->block_cnt, this->dataType, this->kvCacheDataType);
         context->inputTokens = (int)inputTokens.size();
         context->currentTokens = inputTokens;
@@ -3602,6 +3646,7 @@ namespace fastllm {
     }
 
     bool basellm::CanFetchResponse(int handleId) {
+        RequestDiagnosticOperation diagnosticCall(uint64_t(handleId), "api_poll_call", "model.dictLocker_or_output_queue");
         std::unique_lock<std::mutex> dictLocker(this->dictLocker);
         ResponseContext *context = responseContextDict.GetHandle(handleId);
         if (context == nullptr) {
@@ -3630,6 +3675,7 @@ namespace fastllm {
     }
 
     bool basellm::GetResponseObservation(int handleId, ResponseObservation &observation) {
+        RequestDiagnosticOperation diagnosticCall(uint64_t(handleId), "api_observation_call", "model.dictLocker_or_output_queue");
         std::unique_lock<std::mutex> dictLocker(this->dictLocker);
         ResponseContext *context = responseContextDict.GetHandle(handleId);
         observation = ResponseObservation{};
@@ -3644,6 +3690,7 @@ namespace fastllm {
     }
 
     void basellm::AbortResponse(int handleId) {
+        RequestDiagnosticOperation diagnosticCall(uint64_t(handleId), "api_abort_call", "model.dictLocker_or_output_queue");
         std::unique_lock<std::mutex> dictLocker(this->dictLocker);
         ResponseContext *context = responseContextDict.GetHandle(handleId);
 
@@ -3655,6 +3702,7 @@ namespace fastllm {
     }
 
     int basellm::FetchResponseTokens(int handleId) {
+        RequestDiagnosticOperation diagnosticCall(uint64_t(handleId), "api_fetch_call", "model.dictLocker_or_output_queue");
         std::unique_lock<std::mutex> dictLocker(this->dictLocker);
         ResponseContext *context = responseContextDict.GetHandle(handleId);
         if (context == nullptr) {
@@ -3692,6 +3740,7 @@ namespace fastllm {
         if (output == nullptr || maxTokens <= 0) {
             return 0;
         }
+        RequestDiagnosticOperation diagnosticCall(uint64_t(handleId), "api_fetch_batch_call", "model.dictLocker_or_output_queue");
         std::unique_lock<std::mutex> dictLocker(this->dictLocker);
         ResponseContext *context = responseContextDict.GetHandle(handleId);
         if (context == nullptr) {
@@ -3723,10 +3772,13 @@ namespace fastllm {
             // speculative block.  Wait for the scheduler notification instead.
             // The bounded timeout preserves the server's periodic prefill
             // keepalive even if a legacy scheduler misses a notification.
+            RequestDiagnosticOperation diagnosticWait(uint64_t(handleId),
+                "api_output_condition_wait", "model.dictCV");
             if (dictCV.wait_for(dictLocker, std::chrono::seconds(1)) ==
                 std::cv_status::timeout) {
                 return 0;
             }
+            diagnosticWait.Finish();
             context = responseContextDict.GetHandle(handleId);
             if (context == nullptr) {
                 return -1;
@@ -3735,6 +3787,7 @@ namespace fastllm {
     }
 
     int basellm::FetchResponseLogits(int handleId, std::vector<float> &logits) {
+        RequestDiagnosticOperation diagnosticCall(uint64_t(handleId), "api_fetch_logits_call", "model.dictLocker_or_output_queue");
         std::unique_lock<std::mutex> dictLocker(this->dictLocker);
         ResponseContext *context = responseContextDict.GetHandle(handleId);
         if (context == nullptr) {

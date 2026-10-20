@@ -18,6 +18,11 @@ import threading
 import time
 from typing import Callable, Mapping
 
+try:
+    from .request_diagnostics import RequestDiagnosticWatchdog
+except ImportError:
+    from request_diagnostics import RequestDiagnosticWatchdog
+
 
 _SEQUENCE = itertools.count(1)
 _SEQUENCE_LOCK = threading.Lock()
@@ -240,6 +245,7 @@ class RequestProgressReporter:
     sequence_provider: Callable[[], int] | None = None
     emit_cache_events: bool = True
     status_provider: Callable[[], Mapping[str, object] | None] | None = None
+    diagnostics_provider: Callable[[], Mapping[str, object] | None] | None = None
     request_context: Mapping[str, object] | None = None
     _native_closed: bool = field(default=False, init=False)
     _last_native_generation: object = field(default=None, init=False)
@@ -266,6 +272,8 @@ class RequestProgressReporter:
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _pump: threading.Thread | None = field(default=None, init=False, repr=False)
     _pump_stop: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
+    _finish_requested: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
+    _diagnostics: RequestDiagnosticWatchdog | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         now = self.clock()
@@ -291,6 +299,8 @@ class RequestProgressReporter:
     def _event(self, category: str, event: str, **fields: object) -> None:
         if not self.enabled:
             return
+        if category == "progress" and (self._finish_requested.is_set() or self._pump_stop.is_set()):
+            return  # A pending/late status query cannot revive terminal progress.
         parts = [
             "[fastllm-event]",
             f"seq={next_observation_sequence(self.sequence_provider)}",
@@ -307,7 +317,26 @@ class RequestProgressReporter:
         assert self.emit is not None
         self.emit(" ".join(parts))
 
+    def _diagnostic_notice(self, event: str, fields: Mapping) -> None:
+        # Invoked only by the bounded process delivery worker, never by the
+        # capture thread; it deliberately does not acquire Reporter._lock.
+        values = {key: quote(value, safe="") if isinstance(value, str) and
+                  any(c.isspace() for c in value) else value
+                  for key, value in fields.items()}
+        self._event("diagnostic", event, **values)
+
+    def _start_diagnostics(self) -> None:
+        if self.mode != "debug" or self._diagnostics is not None or self._finished:
+            return
+        self._diagnostics = RequestDiagnosticWatchdog(
+            self.request_id, self.native_handle, native_provider=self.diagnostics_provider,
+            emit=self._diagnostic_notice, mode=self.mode)
+        self._diagnostics.start()
+
     def received(self, *, path: str) -> None:
+        # Start before logging so a blocked main logger cannot suppress the
+        # independent capture source for an already active request.
+        self._start_diagnostics()
         self._event("startup", "request_received", path=path,
                     request_context_json=_json_field(self.request_context or {}))
         if self.enabled:
@@ -321,6 +350,7 @@ class RequestProgressReporter:
         """Emit one progress line per interval even when the request is idle."""
         if not self.enabled or self._pump is not None or self._finished:
             return
+        self._start_diagnostics()
         self._pump = threading.Thread(
             target=self._pump_loop, name="fastllm-request-progress", daemon=True)
         self._pump.start()
@@ -330,12 +360,18 @@ class RequestProgressReporter:
             try:
                 self.maybe()
             except Exception as error:
+                if self._diagnostics is not None:
+                    self._diagnostics.note_lifecycle("progress_pump_failed", error_type=type(error).__name__)
                 self.error(error, stage="progress_pump")
-                self.stop()
+                self._pump_stop.set()
+                # A broken progress pump is a reason to retain its independent
+                # watcher until the actual request lifecycle completes.
                 return
 
     def stop(self) -> None:
         self._pump_stop.set()
+        if self._diagnostics is not None:
+            self._diagnostics.stop()
 
     def tool_parser_selected(self, parser_name: str) -> None:
         self._event("tool", "tool_parser_selected", parser=parser_name)
@@ -530,17 +566,24 @@ class RequestProgressReporter:
         }
         begin = time.monotonic_ns()
         if self.status_provider is not None:
+            if self._diagnostics is not None:
+                self._diagnostics.note_lifecycle("native_status_query_begin")
             try:
                 native = self.status_provider()
                 if native:
                     status["native_status_state"] = "observed"
                     status.update(native)
                     self._last_native_generation = native.get("native_generation")
+                    if self._diagnostics is not None:
+                        self._diagnostics.observe_status(native)
                 else:
                     status["native_status_state"] = "observer_missing_or_owner_changed"
             except Exception as error:
                 status["native_status_state"] = "query_failed"
                 self.error(error, stage="native_status_query")
+            finally:
+                if self._diagnostics is not None:
+                    self._diagnostics.note_lifecycle("native_status_query_end")
         status["python_query_begin_ns"] = begin
         status["python_query_end_ns"] = time.monotonic_ns()
         if resources:
@@ -549,12 +592,16 @@ class RequestProgressReporter:
 
     def close_native_observation(self, reason: str) -> None:
         """Capture a final real sample before unregister, then stop querying it."""
+        if self._diagnostics is not None:
+            self._diagnostics.note_lifecycle("native_close_requested", reason=reason)
         with self._lock:
             if self._native_closed or not self.enabled:
                 return
             self._sample_native_status(sample_kind="native_release")
             self._native_closed = True
             self.status_provider = None
+            if self._diagnostics is not None:
+                self._diagnostics.note_lifecycle("native_close_completed", reason=reason)
             self._event("lifecycle", "native_observer_closed", reason=reason,
                         native_generation=self._last_native_generation or "unknown",
                         capacity_scope="last_sample_not_cache_failure")
@@ -566,11 +613,16 @@ class RequestProgressReporter:
                         "traceback": "".join(traceback.format_exception(type(error), error, error.__traceback__))}))
 
     def lifecycle(self, event: str, **fields: object) -> None:
+        if self._diagnostics is not None:
+            self._diagnostics.note_lifecycle(event, **fields)
         self._event("lifecycle", event, **fields)
 
     def finish(
         self, *, status: str = "ok", output_tokens: int | None = None,
     ) -> None:
+        self._finish_requested.set()
+        if self._diagnostics is not None:
+            self._diagnostics.note_lifecycle("finish_requested", status=status)
         with self._lock:
             if self._finished:
                 return
@@ -596,4 +648,6 @@ class RequestProgressReporter:
                 self._event("output", "request_finished", **fields)
             finally:
                 self._finished = True
+                if self._diagnostics is not None:
+                    self._diagnostics.note_lifecycle("finish_completed", status=status)
                 self.stop()

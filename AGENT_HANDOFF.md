@@ -1,3 +1,5 @@
+> **2026-10-21 当前修复：** [活跃请求停滞诊断](docs/debug-evidence-stall-20261021.md)。用户已批准修复/fresh build/实测；本轮补原生实际等待点与独立watchdog，不把“无进度”冒充根因。新build/debug-evidence-stall-20261021-r1与GPU5–9/18081短T1，保护生产8958/8959和8080/SSD20261020。完整实现后联合CPU→新构建→最多两短请求；当前实现中，未验收。
+
 > **2026-10-20 用户授权已实际部署：** [新版本部署与监控](docs/debug-evidence-deployment-20261020.md)。23:48:55 ready，8080/server284807/colorizer284806，实际新production库d28cc597…94e7d、native5a4b2d04/Pythonb8e46241已核对。中文user与完整debug日志新目录user-deploy-debugrepair-20261020T154610621587450Z-284801；独立5秒/2小时监控。只启动一次，未停止旧服务（启动前已无服务），未发推理请求，断连实机验收待用户；master未改。下方历史“未部署”状态已过时。
 
 > **2026-10-20 最新交付：** [断连事实源与终态修复](docs/debug-evidence-repair-20261020.md)。新build/debug-evidence-repair-20261020-r1/production已成功，SM75/-j36，库SHA d28cc597…94e7d；native5a4b2d04/Pythonb8e46241。联合失败已定向关闭、独立复核29项及新库依赖2项全过，en/zh/raw无损。中文/英文部署脚本在logs/debug-evidence-repair-20261020-r1/deployment，未执行，由用户切换实测。当前旧服务未动、master仍5aeae878，57项历史删除未暂存；真实GPU/客户端超时/插件源码归责未验收。下面均为历史阶段。
@@ -261,3 +263,14 @@ read 3.63 s ≈ 盘 2.3 s（线程累加 7.6 s ÷ 16）+ 哈希 1.2 s（11.6 s �
 
 1. **多次请求后 SSD/L1/L2 缓存突然失效**：未定位、未修复。现有日志只有零散 `no_published_checkpoint`（catalog 已有 checkpoint 时仍报）与 L1/L3 零星命中，没有 `invalidat*`/`evict*`，也没有同一前缀 hit→miss 的连续记录。下一步应是 T1 受控复现（同前缀连发 N 次，逐次记录 `cache_candidates`/`cache_restore_begin`/`cache_result`/checkpoint 发布），不是长跑。
 2. **缓存剩余容量显示**：底层支撑已核实。SSD 用 `DiskPrefixCache::CapacityStatus()`（`limit_bytes`/`physical_bytes`/`live_bytes`/`garbage_bytes`/`phase`/`live_checkpoints`，现成且已有调用点）；L1 用 `manager->maxPages` 与 `FreePageCount()`；L2 容量用 `Qwen35L2HostKVPoolLimitBytes()`，已用计数 `Qwen35SpillStats.poolBytes` 受 `FASTLLM_PREFIX_CACHE_SPILL_STATS` 影响。尚未实现；L2 采用“打开统计开关”还是“补直接 getter”需用户决定。
+
+
+## 2026-10-21 活跃请求停滞诊断：CPU阶段完成
+
+已完整接入独立native try-lock诊断registry、真实operation/resource/tid/start/end、64KiB ABI及独立Python watchdog。普通status/reporting/logger阻塞仍可直接fsync诊断sidecar；实际等待线程优先于128线程上限，记录当前Python栈、/proc线程等待与maps原始证据。默认off/user不启用诊断，debug仅活跃请求启用。
+
+联合CPU/T0：140项，0失败、0错误、1跳过（源码树无原生库的NativeContextLengthTest）；新native真实mutex和18项独立watchdog均通过。原始证据logs/debug-evidence-stall-20261021-r1/joint-r1/RESULT.json。尚未构建或GPU验收，不能宣称卡顿根因已修。
+
+限制：native入口栈8帧/最多16类，可能由早期标签耗尽，明确标记label_budget_exhausted；入口栈不是当前native用户态栈。TP/L2部分后台线程未关联request operation，依赖有界进程线程证据。系统UTC同步未核验，时钟来自实际OS，不承诺外部绝对时间100%准确。
+
+下一步新build/debug-evidence-stall-20261021-r1/production，SM75/-j36并启用离线行号符号；冻结commit后不得动源，构建后一次GPU5–9隔离T1（18081，最多两请求）。生产8958/8959、8080与原build/cache不动，master保持5aeae878；57项历史删除不暂存。

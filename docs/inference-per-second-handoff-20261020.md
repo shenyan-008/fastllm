@@ -1,3 +1,5 @@
+> **2026-10-21 当前修复：** [活跃请求停滞诊断](debug-evidence-stall-20261021.md)。用户已批准修复/fresh build/实测；本轮补原生实际等待点与独立watchdog，不把“无进度”冒充根因。新build/debug-evidence-stall-20261021-r1与GPU5–9/18081短T1，保护生产8958/8959和8080/SSD20261020。完整实现后联合CPU→新构建→最多两短请求；当前实现中，未验收。
+
 > **2026-10-20 用户授权已实际部署：** [新版本部署与监控](debug-evidence-deployment-20261020.md)。23:48:55 ready，8080/server284807/colorizer284806，实际新production库d28cc597…94e7d、native5a4b2d04/Pythonb8e46241已核对。中文user与完整debug日志新目录user-deploy-debugrepair-20261020T154610621587450Z-284801；独立5秒/2小时监控。只启动一次，未停止旧服务（启动前已无服务），未发推理请求，断连实机验收待用户；master未改。下方历史“未部署”状态已过时。
 
 > **2026-10-20 最新交付：** [断连事实源与终态修复](debug-evidence-repair-20261020.md)。新build/debug-evidence-repair-20261020-r1/production已成功，SM75/-j36，库SHA d28cc597…94e7d；native5a4b2d04/Pythonb8e46241。联合失败已定向关闭、独立复核29项及新库依赖2项全过，en/zh/raw无损。中文/英文部署脚本在logs/debug-evidence-repair-20261020-r1/deployment，未执行，由用户切换实测。当前旧服务未动、master仍5aeae878，57项历史删除未暂存；真实GPU/客户端超时/插件源码归责未验收。下面均为历史阶段。
@@ -111,3 +113,14 @@
 ## 9. 下一 AI 第一步
 
 只读核对第 2 节所有项；读本节列出的五份材料；确认服务是否仍在跑、8080 是否被占用。不要为“证明接手”重跑基准、重建库或启动模型。随后由用户指定方向（长上下文验收、旧目录处理、或新需求）。
+
+
+## 2026-10-21 活跃请求停滞诊断：CPU阶段完成
+
+已完整接入独立native try-lock诊断registry、真实operation/resource/tid/start/end、64KiB ABI及独立Python watchdog。普通status/reporting/logger阻塞仍可直接fsync诊断sidecar；实际等待线程优先于128线程上限，记录当前Python栈、/proc线程等待与maps原始证据。默认off/user不启用诊断，debug仅活跃请求启用。
+
+联合CPU/T0：140项，0失败、0错误、1跳过（源码树无原生库的NativeContextLengthTest）；新native真实mutex和18项独立watchdog均通过。原始证据logs/debug-evidence-stall-20261021-r1/joint-r1/RESULT.json。尚未构建或GPU验收，不能宣称卡顿根因已修。
+
+限制：native入口栈8帧/最多16类，可能由早期标签耗尽，明确标记label_budget_exhausted；入口栈不是当前native用户态栈。TP/L2部分后台线程未关联request operation，依赖有界进程线程证据。系统UTC同步未核验，时钟来自实际OS，不承诺外部绝对时间100%准确。
+
+下一步新build/debug-evidence-stall-20261021-r1/production，SM75/-j36并启用离线行号符号；冻结commit后不得动源，构建后一次GPU5–9隔离T1（18081，最多两请求）。生产8958/8959、8080与原build/cache不动，master保持5aeae878；57项历史删除不暂存。

@@ -518,11 +518,13 @@ static void Qwen35SpillWorkerOnce(Qwen35SpillState &state, const std::vector<Qwe
         if (!FastllmCudaCopyFromDeviceToPinnedHostAsync(
                 (uint8_t *)state.storeHost + offsets[i],
                 (uint8_t *)task.manager->cudaData + (uint64_t)task.pageId * bytes, bytes, stream)) {
-            FastllmCudaStreamSynchronize(stream);
+            { RequestDiagnosticCurrentOperation diagnosticCompletion("l2_cuda_stream_completion_wait",
+                    RequestDiagnosticResource("CUDA.stream", stream).c_str()); FastllmCudaStreamSynchronize(stream); }
             throw std::runtime_error("spill async D2H submission failed");
         }
     }
-    FastllmCudaStreamSynchronize(stream); // Only this background transfer stream.
+    { RequestDiagnosticCurrentOperation diagnosticCompletion("l2_cuda_stream_completion_wait",
+                    RequestDiagnosticResource("CUDA.stream", stream).c_str()); FastllmCudaStreamSynchronize(stream); } // Only this background transfer stream.
     for (size_t i = 0; i < tasks.size(); ++i) {
         if (tasks[i].reject || tasks[i].completeOnly || injected[i] ||
             leases.IsCompleted(i)) continue;
@@ -1250,7 +1252,8 @@ static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *conte
                 FastllmCudaCopyFromPinnedHostToDeviceAsync(
                     (uint8_t *)plan.manager->cudaData + (uint64_t)id * bytes,
                     state->loadHost, bytes, stream);
-                FastllmCudaStreamSynchronize(stream);
+                { RequestDiagnosticCurrentOperation diagnosticCompletion("l2_cuda_stream_completion_wait",
+                    RequestDiagnosticResource("CUDA.stream", stream).c_str()); FastllmCudaStreamSynchronize(stream); }
             }
             void *h2dEvent = FastllmCudaEventCreate();
             if (!h2dEvent) return 0;
@@ -1261,7 +1264,8 @@ static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *conte
                 FastllmCudaSetDevice(old);
             });
             FastllmCudaEventRecord(plan.h2dComplete.get(), stream);
-            FastllmCudaStreamSynchronize(stream);
+            { RequestDiagnosticCurrentOperation diagnosticCompletion("l2_cuda_stream_completion_wait",
+                    RequestDiagnosticResource("CUDA.stream", stream).c_str()); FastllmCudaStreamSynchronize(stream); }
         }
         // L2 promotion already owns the ledger promotion leases. Suppress the
         // observation hook while Record publishes the GPU trie; the atomic
@@ -1529,7 +1533,12 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
         pagedSpillState->ownerModel = this;
     }
     auto state = pagedSpillState;
+    RequestDiagnosticOperation diagnosticPromoteWait(context->requestId, "l1_publication_promote_lock_wait",
+        RequestDiagnosticResource("spill.promoteMutex", &state->promoteMutex).c_str());
     std::unique_lock<std::mutex> publication(state->promoteMutex);
+    diagnosticPromoteWait.Finish();
+    RequestDiagnosticOperation diagnosticPromoteHeld(context->requestId, "l1_publication_promote_lock_held",
+        RequestDiagnosticResource("spill.promoteMutex", &state->promoteMutex).c_str());
     const int pageLen = fastllm::GetPageLen();
     if (pageLen <= 0 || length % pageLen != 0 || length > (int)context->currentTokens.size()) return false;
     // 发布分段计时（2026-10-17，B21）：只观测，不改发布语义、顺序、锁或回滚路径。
@@ -1805,12 +1814,15 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
         directPoolBytesBefore = state->bytes;
         directHostObjectsBefore = state->pool.size();
     }
+    RequestDiagnosticOperation diagnosticLedger(context->requestId, "l1_ledger_commit_batch",
+        RequestDiagnosticResource("PagedPageLedger", state->ownerModel->pagedPageLedger.get()).c_str());
     if (adoptions.size() != identities.size() ||
         !state->ownerModel->pagedPageLedger->CommitL1BatchView(adoptions, &identities)) {
         PrefixCacheDebug("[PrefixCache] commit-l1-batch: result=failed adoptions=%zu.\n",
                          adoptions.size());
         return false;
     }
+    diagnosticLedger.Finish();
     committed = true;
     {
         const auto timing = state->ownerModel->pagedPageLedger->LastCommitTiming();

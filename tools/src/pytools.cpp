@@ -994,6 +994,24 @@ extern "C" {
             static_cast<uint64_t>(handleId), publicId);
     }
 
+    // Independent diagnostic evidence: no model lookup, status lock, cache
+    // sampling or GPU call is allowed in this ABI, even if those are blocked.
+    DLL_EXPORT bool get_request_diagnostics_llm_model(
+            int modelId, int handleId, const char *publicId, char *buffer, int capacity) {
+        (void)modelId;
+        if (publicId == nullptr || buffer == nullptr || capacity <= 0) return false;
+        buffer[0] = '\0';
+        try {
+            fastllm::RequestDiagnosticFields fields;
+            if (!fastllm::ReadRequestDiagnostics(uint64_t(handleId), publicId, fields)) return false;
+            std::string result;
+            for (const auto &field : fields) result += field.first + "=" + field.second + "\n";
+            if (result.size() >= static_cast<size_t>(capacity)) return false;
+            std::memcpy(buffer, result.c_str(), result.size() + 1);
+            return true;
+        } catch (...) { buffer[0] = '\0'; return false; }
+    }
+
     DLL_EXPORT bool get_request_status_llm_model(
             int modelId, int handleId, const char *publicId, char *buffer, int capacity) {
         if (!publicId || !buffer || capacity <= 0) return false;
