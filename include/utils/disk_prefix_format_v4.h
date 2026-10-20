@@ -204,7 +204,11 @@ bool DecodeObjectBatchPayloadView(const char *data, size_t size,
 // validated before allocation, and the record digest covers the full payload
 // with a type-specific domain.
 constexpr uint32_t kMaxKeyBytes = 4096;
-constexpr uint32_t kMaxMetadataValueBytes = 1u << 20;
+// A metadata record's payload must fit kMaxPackedPayloadBytes, so the value
+// bound is the record bound minus the fixed prefix and the key cap. The writer
+// and the reader share this constant: previously the writer accepted values it
+// could not decode back (`v4_record_length`), which blocked every full rebuild.
+constexpr uint32_t kMaxMetadataValueBytes = (16u << 20) - 8192u;
 
 struct PrepareRecord {
     uint64_t sequence = 0;

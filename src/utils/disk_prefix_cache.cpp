@@ -5482,6 +5482,11 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             metadataRecord.sequence = impl->sequence + 1;
             metadataRecord.key = "checkpoint:" + key;
             metadataRecord.value = identity + "\n" + *checkpointMetadata;
+            if (metadataRecord.value.size() > prefix_v4::kMaxMetadataValueBytes) {
+                error = "metadata_value_too_large";
+                --impl->sequence;
+                return false;
+            }
             const std::vector<char> metadataBytes = EncodeMetadata(metadataRecord);
             if (!impl->AppendLiveRecord(kRecordMetadata, ++impl->sequence,
                                         std::string(metadataBytes.data(), metadataBytes.size()),
@@ -7247,6 +7252,10 @@ bool DiskPrefixV4Store::CommitDescriptorLocked(const std::string &key, const std
     record.sequence = impl->sequence + 1;
     record.key = "checkpoint:" + key;
     record.value = identity + "\n" + metadata;
+    if (record.value.size() > prefix_v4::kMaxMetadataValueBytes) {
+        error = "metadata_value_too_large";
+        return false;
+    }
     const std::vector<char> payload = EncodeMetadata(record);
     if (impl->quota > 0 && Add(impl->PhysicalBytes(), RecordPhysicalBytes(payload.size())) > impl->quota) {
         impl->RequestCompact();
@@ -7790,6 +7799,10 @@ bool DiskPrefixV4Store::PutMetadataLocked(const std::string &key, const std::str
     record.sequence = impl->sequence + 1;
     record.key = "kv:" + key;
     record.value = value;
+    if (record.value.size() > prefix_v4::kMaxMetadataValueBytes) {
+        error = "metadata_value_too_large";
+        return false;
+    }
     const std::vector<char> payload = EncodeMetadata(record);
     if (impl->quota > 0 && Add(impl->PhysicalBytes(), RecordPhysicalBytes(payload.size())) > impl->quota) {
         impl->RequestCompact();
