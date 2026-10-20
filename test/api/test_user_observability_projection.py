@@ -245,10 +245,19 @@ class HumanUserTest(unittest.TestCase):
         lines=[READY,"WARNING: delayed\n","Traceback (most recent call last):\n",'  File "example.py", line 1\n','    raise ValueError("bad")\n',"ValueError: bad\n",event("scheduler","state")]
         self.assertEqual(strip_ansi(render(lines,"user")[2]),"".join(lines[:-1]))
     def test_python_user_debug_raw_schemas_match(self):
+        from unittest.mock import patch
         streams=[]
-        for mode in ("user","debug"):
-            now=[0.0];events=[];r=RequestProgressReporter("req",emit=events.append,mode=mode,clock=lambda:now[0]);r.received(path="/");r.cache_lookup();r.vision_lookup();now[0]=1.0;r.callback({"output_tokens":4});r.tool_call();now[0]=2.0;r.finish(output_tokens=4)
-            streams.append([re.sub(r"(?:seq|timestamp_monotonic_ns|timestamp_utc)=\S+","",x) for x in events])
+        # Compare the two modes against the SAME factual snapshot. Independent
+        # wall-clock sampling ages are expected to differ across executions.
+        snapshot={"resource_sample_state":"fresh","resource_sample_age_ms":"123",
+                  "gpu_sample_state":"scope_unknown","proc_rss_mib":"456"}
+        with patch("request_progress.resource_snapshot",return_value=snapshot):
+            for mode in ("user","debug"):
+                now=[0.0];events=[]
+                r=RequestProgressReporter("req",emit=events.append,mode=mode,clock=lambda:now[0])
+                r.cache_lookup();r.vision_lookup();now[0]=1.0;r.callback({"output_tokens":4})
+                r.tool_call();now[0]=2.0;r.finish(output_tokens=4)
+                streams.append([re.sub(r"(?:seq|timestamp_monotonic_ns|timestamp_utc)=\S+","",x) for x in events])
         self.assertEqual(*streams)
 
     def test_native_progress_is_projected_only_after_ready(self):

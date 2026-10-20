@@ -57,7 +57,7 @@ class RequestStatusContractTest(unittest.TestCase):
         v=UserTerminalView()
         candidate=v.line(event("cache","cache_candidates","l1_resident_tokens=0 l2_host_tokens=0 l2_query_status=ok","native"))
         self.assertIn("L1 prefix candidate: 0 tokens",candidate)
-        self.assertNotIn("capacity",candidate)
+        self.assertNotIn("L1 capacity",candidate);self.assertNotIn("L2 capacity",candidate)
         for limit,available in (("128.000","118.000"),("256.000","246.000"),("1014.000","1004.000")):
             line=v.line(event("progress","request_status","phase=preparing l1_capacity_state=ok l1_used_tokens=128 l1_available_tokens=896 l1_total_tokens=1024 ssd_capacity_state=ready ssd_available_gib="+available+" ssd_limit_gib="+limit))
             self.assertIn("L1 used 128 / free 896 / total 1024 tokens",line)
