@@ -74,6 +74,20 @@ _USER_EVENT_FIELDS = {
     },
 }
 _USER_EVENT_FIELDS.update({
+    # The native scheduler emits one progress event per second per request.
+    # Every displayed value below already exists in that same event; this
+    # whitelist only selects fields, it never derives or re-measures them.
+    ("progress", "progress"): {
+        "phase", "elapsed_s", "prefill_interval_tokens_s", "committed_interval_tokens_s",
+        "l1_reused_tokens", "l2_reused_tokens", "l3_reused_tokens",
+        "effective_reused_tokens", "prefix_lookup_ms", "prefix_restore_ms",
+        "ssd_read_mib_s", "ssd_restore_tokens_s", "vision_ssd_load_mib_s",
+        # Python callback interval measurement, labelled separately from the
+        # native scheduler window and never merged into it.
+        "measurement", "callback_events", "python_callback_events_s",
+        "reported_prefill_tokens", "cached_input_tokens", "missed_input_tokens",
+        "observed_output_tokens", "python_callback_tokens_s",
+    },
     ("prefill", "prefill_summary"): {"missed_input_tokens", "prefill_tokens"},
     ("prefill", "prefill_speed"): {"prefill_tokens", "elapsed_ms", "prefill_tokens_s"},
     ("decode", "native_decode"): {"native_decode_tokens", "native_tokens_s", "elapsed_ms"},
@@ -308,6 +322,45 @@ class UserTerminalView:
         elif event == "native_decode":
             if "native_tokens_s" in fields:
                 output.append(f"Native decode: {fields['native_tokens_s']} tokens/s")
+        elif event == "progress":
+            parts = []
+            if fields.get("source") == "python":
+                # Python callback-interval measurement: a different source from
+                # the native scheduler window and never added to it.
+                details = []
+                if "elapsed_s" in fields:
+                    details.append(f"{fields['elapsed_s']}s")
+                if "callback_events" in fields:
+                    details.append(f"{fields['callback_events']} events")
+                if "python_callback_events_s" in fields:
+                    details.append(f"{fields['python_callback_events_s']} events/s")
+                if "observed_output_tokens" in fields:
+                    details.append(f"output {fields['observed_output_tokens']} tokens")
+                if "python_callback_tokens_s" in fields:
+                    details.append(f"{fields['python_callback_tokens_s']} tokens/s")
+                if details:
+                    parts = ["Callback"] + details
+            else:
+                phase = fields.get("phase")
+                parts.append("Native" + (" " + phase[:1].upper() + phase[1:] if phase else ""))
+                if "elapsed_s" in fields:
+                    parts.append(f"{fields['elapsed_s']}s")
+                for key, label in (("prefill_interval_tokens_s", "prefill"),
+                                   ("committed_interval_tokens_s", "decode")):
+                    value = fields.get(key)
+                    if value is not None and value not in {"0", "0.0", "0.00"}:
+                        parts.append(f"{label} {value} tokens/s")
+                reused = fields.get("effective_reused_tokens")
+                if reused is not None and reused != "0":
+                    parts.append(f"reused {reused} tokens")
+            if parts:
+                for key, label, unit in (("ssd_read_mib_s", "SSD read", "MiB/s"),
+                                         ("ssd_restore_tokens_s", "SSD restore", "tokens/s"),
+                                         ("vision_ssd_load_mib_s", "vision SSD", "MiB/s")):
+                    value = fields.get(key)
+                    if value is not None and value not in {"0", "0.0", "0.00"}:
+                        parts.append(f"{label} {value} {unit}")
+                output.append(" | ".join(parts))
         elif event == "native_generation_summary":
             if fields.get("native_rate_available") == "0":
                 output.append("Native decode: unknown")

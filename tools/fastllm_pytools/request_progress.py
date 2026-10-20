@@ -74,6 +74,9 @@ class RequestProgressReporter:
     _ssd_read_mib_s: float | None = field(default=None, init=False)
     _ssd_restore_tokens_s: float | None = field(default=None, init=False)
     _vision_ssd_mib_s: float | None = field(default=None, init=False)
+    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
+    _pump: threading.Thread | None = field(default=None, init=False, repr=False)
+    _pump_stop: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
 
     def __post_init__(self) -> None:
         now = self.clock()
@@ -117,6 +120,25 @@ class RequestProgressReporter:
 
     def received(self, *, path: str) -> None:
         self._event("startup", "request_received", path=path)
+        self.start()
+
+    def start(self) -> None:
+        """Emit one progress line per interval even when the request is idle."""
+        if not self.enabled or self._pump is not None or self._finished:
+            return
+        self._pump = threading.Thread(
+            target=self._pump_loop, name="fastllm-request-progress", daemon=True)
+        self._pump.start()
+
+    def _pump_loop(self) -> None:
+        while not self._pump_stop.wait(self.interval_s):
+            try:
+                self.maybe()
+            except Exception:
+                return
+
+    def stop(self) -> None:
+        self._pump_stop.set()
 
     def tool_parser_selected(self, parser_name: str) -> None:
         self._event("tool", "tool_parser_selected", parser=parser_name)
@@ -183,7 +205,8 @@ class RequestProgressReporter:
 
     def callback(self, statistics: Mapping[str, object] | None = None) -> None:
         """Observe callback delivery; an empty heartbeat is not a generated token."""
-        self._callback_events += 1
+        with self._lock:
+            self._callback_events += 1
         now = self.clock()
         count = statistics.get("output_tokens") if statistics else None
         if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
@@ -199,7 +222,8 @@ class RequestProgressReporter:
         if count <= 0:
             return
         self._output_count_known = True
-        self._output_tokens += count
+        with self._lock:
+            self._output_tokens += count
         current = self.clock() if now is None else now
         if self._first_token_at is None:
             self._first_token_at = current
@@ -211,7 +235,8 @@ class RequestProgressReporter:
 
     def prefill(self, tokens: int) -> None:
         if tokens > 0:
-            self._prefill_tokens += tokens
+            with self._lock:
+                self._prefill_tokens += tokens
 
     def tool_call(self, count: int = 1) -> None:
         self._event("tool", "tool_call", count=max(1, int(count)))
@@ -238,6 +263,10 @@ class RequestProgressReporter:
                 setattr(self, name, parsed if current is None else max(current, parsed))
 
     def maybe(self, *, now: float | None = None, force: bool = False) -> bool:
+        with self._lock:
+            return self._maybe_locked(now=now, force=force)
+
+    def _maybe_locked(self, *, now: float | None = None, force: bool = False) -> bool:
         now = self.clock() if now is None else now
         elapsed = now - self._last_report
         if not force and elapsed < self.interval_s:
@@ -302,3 +331,4 @@ class RequestProgressReporter:
             fields["request_total_average_tokens_s"] = f"{self._output_tokens / (elapsed_ms / 1000):.2f}"
         self._event("output", "request_finished", **fields)
         self._finished = True
+        self.stop()

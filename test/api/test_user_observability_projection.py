@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Human-readable terminal over the same unmodified raw events and colors."""
-import ast,io,os,re,subprocess,sys,unittest
+import ast,io,os,re,subprocess,sys,time,unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"tools/fastllm_pytools"))
 from terminal_colorizer import UserTerminalView,colorize_line,colorize_user_line,process_lines,strip_ansi
@@ -237,6 +237,83 @@ class HumanUserTest(unittest.TestCase):
             now=[0.0];events=[];r=RequestProgressReporter("req",emit=events.append,mode=mode,clock=lambda:now[0]);r.received(path="/");r.cache_lookup();r.vision_lookup();now[0]=1.0;r.callback({"output_tokens":4});r.tool_call();now[0]=2.0;r.finish(output_tokens=4)
             streams.append([re.sub(r"(?:seq|timestamp_monotonic_ns|timestamp_utc)=\S+","",x) for x in events])
         self.assertEqual(*streams)
+
+    def test_native_progress_is_projected_only_after_ready(self):
+        fields=("phase=decode elapsed_s=1.039 prefill_interval_tokens_s=0.00 "
+                "committed_interval_tokens_s=41.47 l1_reused_tokens=5248 l2_reused_tokens=0 "
+                "l3_reused_tokens=0 effective_reused_tokens=5248 prefix_lookup_ms=5.0 "
+                "prefix_restore_ms=0.0 ssd_read_mib_s=0.00 ssd_restore_tokens_s=0.00 "
+                "vision_ssd_load_mib_s=0.00")
+        line=event("progress","progress",fields)
+        log,raw,tty=render([line,READY,line],"user")
+        self.assertEqual(log,line+READY+line);self.assertEqual(raw,log)
+        plain=strip_ansi(tty);before,after=plain.split(READY,1)
+        self.assertIn("event=progress",before)      # loading phase stays verbatim
+        self.assertNotIn("Decode |",before)
+        self.assertIn("Native Decode | 1.039s | decode 41.47 tokens/s | reused 5248 tokens",after)
+        for internal in ("prefill_interval_tokens_s","effective_reused_tokens","ssd_read_mib_s"):
+            self.assertNotIn(internal,after)
+
+    def test_progress_user_values_are_copied_from_the_same_raw_event(self):
+        fields=("phase=mixed elapsed_s=1.034 prefill_interval_tokens_s=675.83 "
+                "committed_interval_tokens_s=18.37 l1_reused_tokens=0 l2_reused_tokens=0 "
+                "l3_reused_tokens=0 effective_reused_tokens=0 prefix_lookup_ms=0.0 "
+                "prefix_restore_ms=0.0 ssd_read_mib_s=0.00 ssd_restore_tokens_s=0.00 "
+                "vision_ssd_load_mib_s=0.00")
+        line=event("progress","progress",fields)
+        body=strip_ansi(render([READY,line],"user")[2]).split(READY,1)[1].split("] ",1)[1]
+        self.assertIn("Native Mixed | 1.034s | prefill 675.83 tokens/s | decode 18.37 tokens/s",body)
+        for number in re.findall(r"\d+(?:\.\d+)?",body):
+            self.assertIn(number,fields,"user displayed a value absent from the raw event")
+
+    def test_progress_omits_absent_layers_instead_of_filling_zero(self):
+        line=event("progress","progress","phase=prefill elapsed_s=1.000 prefill_interval_tokens_s=100.00")
+        body=strip_ansi(render([READY,line],"user")[2]).split(READY,1)[1].split("] ",1)[1]
+        self.assertIn("Native Prefill | 1.000s | prefill 100.00 tokens/s",body)
+        self.assertNotIn("reused",body);self.assertNotIn("SSD",body)
+
+    def test_python_callback_progress_is_labelled_as_a_separate_source(self):
+        py_line=event("progress","progress","measurement=python_callback_interval elapsed_s=1.035 callback_events=12 python_callback_events_s=11.60 reported_prefill_tokens=0 cached_input_tokens=0 missed_input_tokens=699 effective_reused_tokens=0 observed_output_tokens=19 python_callback_tokens_s=18.37",source="python")
+        native_line=event("progress","progress","phase=decode elapsed_s=1.039 prefill_interval_tokens_s=0.00 committed_interval_tokens_s=41.47 effective_reused_tokens=5248")
+        body=strip_ansi(render([READY,py_line,native_line],"user")[2]).split(READY,1)[1]
+        rows=body.strip().splitlines()
+        self.assertEqual(len(rows),2)
+        self.assertIn("Callback | 1.035s | 12 events | 11.60 events/s | output 19 tokens | 18.37 tokens/s",rows[0])
+        self.assertIn("Native Decode | 1.039s | decode 41.47 tokens/s | reused 5248 tokens",rows[1])
+        self.assertNotIn("Native",rows[0]);self.assertNotIn("Callback",rows[1])
+    def test_idle_request_still_prints_one_progress_per_interval(self):
+        events=[];r=RequestProgressReporter("req-idle",emit=events.append,mode="debug",interval_s=0.05)
+        r.received(path="/");time.sleep(0.24);r.stop()
+        progress=[e for e in events if "category=progress" in e]
+        self.assertGreaterEqual(len(progress),2,"idle request must keep printing every interval")
+        self.assertTrue(all("callback_events=0" in e for e in progress))
+        self.assertTrue(all("python_callback_events_s=0.00" in e for e in progress))
+    def test_off_mode_starts_no_pump_and_prints_progress(self):
+        events=[];r=RequestProgressReporter("req-off",emit=events.append,mode="off",interval_s=0.05)
+        r.received(path="/");time.sleep(0.16);r.stop()
+        self.assertEqual([e for e in events if "category=progress" in e],[])
+        self.assertIsNone(r._pump)
+    def test_progress_debug_keeps_every_raw_field_in_order(self):
+        line=event("progress","progress","phase=prefill elapsed_s=1.000 prefill_interval_tokens_s=100.00 committed_interval_tokens_s=0.00")
+        log,raw,tty=render([READY,line],"debug")
+        self.assertEqual(log,raw);self.assertEqual(strip_ansi(tty),log)
+        self.assertIn("prefill_interval_tokens_s=100.00 committed_interval_tokens_s=0.00",tty)
+
+    def test_every_event_in_one_second_is_printed_without_truncation(self):
+        lines=[READY,
+               event("progress","progress","phase=prefill elapsed_s=1.000 prefill_interval_tokens_s=100.00"),
+               event("progress","progress","phase=decode elapsed_s=1.000 committed_interval_tokens_s=20.00"),
+               event("output","native_first_token","ttft_ms=12"),
+               event("progress","progress","phase=decode elapsed_s=1.000 committed_interval_tokens_s=21.00")]
+        log,raw,tty=render(lines,"user")
+        self.assertEqual(log,"".join(lines));self.assertEqual(raw,log)
+        body=strip_ansi(tty).split(READY,1)[1]
+        rows=body.strip().splitlines()
+        self.assertEqual(len(rows),4)
+        self.assertIn("Native Prefill | 1.000s",rows[0])
+        self.assertIn("Native Decode | 1.000s | decode 20.00 tokens/s",rows[1])
+        self.assertIn("First token: 12 ms",rows[2])
+        self.assertIn("Native Decode | 1.000s | decode 21.00 tokens/s",rows[3])
 
 class NativeRawT0Test(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("FASTLLM_TEST_OBSERVATION_PROBE"),"production event probe not provided")
