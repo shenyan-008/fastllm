@@ -137,3 +137,23 @@
 记录时间：2026-10-20T02:04:46.123579+00:00。代码检查点 `0c97b019`；修复分支 `fix/request-phase-heartbeat-20261020`，master 仍为 `5aeae878`。全新构建 `/mnt/nvme/LLM/0925/build/request-phase-heartbeat-20261020T015356058857Z` 已成功，后台 `make -j36 fastllm_tools`，`CMAKE_CUDA_ARCHITECTURES=75`，error行0、峰值69个编译器进程，实际库仅SM75。新库SHA256 `127aea60868925635b34affa31fe0f19ffda092371e103a886adf0b02902b512`；165项打包文件与源码逐项相同、动态依赖无缺失、按public ID注销ABI符号和直接部署命令语法检查通过。日志仅在logs，所有编译产物/临时文件均在build的新子目录。
 
 CPU验收最终范围详见 `logs/phase-progress-fix-20261020T013307419007Z/CPU-FINAL-RESULT.json`，产物收据为 `ARTIFACT-ACCEPTANCE.json`。首轮Python失败及受影响10项复验均保留，两个native context测试未执行；不写成首轮全部通过或全部功能验收。当前未部署、未启停现有服务、未发GPU推理请求，卡死根因和用户实机表现未验收。用户自行部署的完整直接命令保存在 `logs/phase-progress-fix-20261020T013307419007Z/DEPLOY-COMMAND.txt`，使用本批新构建、L2 off、系统页缓存和用户指定的SSD/20261019；未代执行。
+
+
+## 2026-10-20 启动每秒状态补齐与真实 OOM（记录于 2026-10-20T02:28:32.955598+00:00）
+
+前一代码0c97b019只完成请求阶段的独立状态观测，遗漏模型部署启动；不能把当时CPU/产物通过写成启动可用。用户于10:08:59自行启动PID563449，最后可见日志为max-batch sampling prefill（batch8，总2048token），10:13:37内核global OOM杀死该进程。原始内核记录：`anon-rss:60862836kB`（约58GiB）、swap已耗尽；整机RAM约62GiB。原始证据 `logs/warmup-stall-inspect-20261020T021354051262Z/exit-inspect-1.log`。进程退出后可用内存约58GiB，当前记录不支持“旧进程kill残留”归因，但不能排除新版本引入/触发回归。具体分配点尚未定位，不把OOM现象本身冒充已定位的软件根因。
+
+用户现明确“先把每秒显示做完，user必须debug子集”。本批代码检查点1123e040，仍在fix/request-phase-heartbeat-20261020，master保持5aeae878；仅增加观测，不改batch/上下文/NUMA/L2/资源配额或算法。复用ModelLoadProgress原有回调，无新ABI；native真实操作前发布warmup:<detail>，未知进度0/0不冒充完成比例。Python共同采集器从初始化、模型/权重加载、warmup、DFlash、KV校准、SSD初始化到API/P-State/Uvicorn准备每秒产生startup_status原始事实，包括实际VmRSS和MemAvailable，失败取unknown；ready/fail/close停止安排新快照。SIGKILL无法执行进程内收尾，不能承诺被杀后该进程仍继续输出。
+
+user/debug共用同一采集和事件schema；user不另建计时、内存采样、计数或推算。加载原日志原样透传，启动新状态同样不着色；ready后仍按原投影规则。raw完整保存，颜色仅终端。启动早期Python和之后native seq的计数域交接不构成已验证的pre-ready全局递增保证，原source/seq/单调时间保留，不回填或重排。
+
+一次联合CPU验收76项全部通过（startup13、request11、preparation6、projection29、terminal8、P-State9），零失败、零跳过，包含真实一秒无callback输出、user/debug同源值、资源真实单位/unknown、off无线程、输出阻塞下callback/清理、原加载透传、raw无ANSI与原事件/工具顺序。证据 `STARTUP-JOINT-CPU-RESULT.json` 与 `startup-joint-cpu.log`（上述证据目录下）。此为CPU有限范围，未重新部署、未发GPU请求、未验证OOM已解决。
+
+本批全新构建目录 `/mnt/nvme/LLM/0925/build/startup-phase-heartbeat-20261020T022647486054Z`，后台SM75/-j36构建中，不复用或覆盖旧库。构建与产物实际完成另追加收据；本段不宣称正常部署/性能验收完成。
+
+
+## 2026-10-20 启动／请求每秒状态本批交付完成（未部署）
+
+代码1123e040已在新目录 `/mnt/nvme/LLM/0925/build/startup-phase-heartbeat-20261020T022647486054Z` 完成后台SM75/-j36构建，退出0、Built target fastllm_tools、error行0，编译器进程峰值66；165项打包文件逐项与源码一致、动态依赖无缺失、实际库仅SM75。库SHA256 `f478299853c367c0ce1d80a0d0d46b7d28dc4baaee21591be9ff570b607c7c65`。76项联合CPU检查零失败/零跳过，收据 `STARTUP-JOINT-CPU-RESULT.json`、`STARTUP-BUILD-RESULT.json`、`STARTUP-ARTIFACT-ACCEPTANCE.json` 均在 `logs/warmup-stall-inspect-20261020T021354051262Z`。
+
+启动raw每秒采集是user/debug共同事实源；终端没有新增采样或推算。启动前保留原文不着色；请求阶段仍是debug/raw严格投影。默认off不创建状态线程，原NDJSON单独维持既有行为。状态和内存显示已实现并通过本批CPU/产物检查；未启动模型、未部署、未发GPU请求，不能宣称真实启动/全部功能/性能验收通过。之前PID563449主机OOM及推理卡死都未确认解决；用户当前要求先完成每秒显示，后续不得擅自重启或降低参数试错。master保持5aeae878，旧构建和此前代码提交不覆盖、不回退。
