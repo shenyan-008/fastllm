@@ -11,7 +11,7 @@
 
 ## 当前现场（须只读重核）
 
-- 源码 `/mnt/nvme/LLM/0925/fastllm`，分支 `feat/inference-per-second-status-20261020`，代码 HEAD `9965204d`（本文档提交后以 `git log -1` 为准），基于 master `5aeae878`（master 未改）。
+- 源码 `/mnt/nvme/LLM/0925/fastllm`，分支 `feat/inference-per-second-status-20261020`，代码 HEAD `5d002511`（文档提交后以 `git log -1` 为准），基于 master `5aeae878`（master 未改）。
 - 工作区只有 57 项 `evidence/ple-ssd-20261001/` 历史删除，未暂存；不得恢复、删除或暂存。
 - 构建 `build/inference-per-second-20261020T043919174159705Z`，库 SHA256 `3ce5aa795a963f8ce325f236dd981a21da91349e4751b3734c521396663a1599`。
 - 8080 LISTEN，GPU0–4 已加载（最近观测 pid 1170079，以只读核对为准）；新缓存 `SSD/dev-20261020T054632Z`（约 516 MB）。
