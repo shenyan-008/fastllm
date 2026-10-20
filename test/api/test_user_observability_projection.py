@@ -41,7 +41,7 @@ class HumanUserTest(unittest.TestCase):
     def test_ssd_real_values_are_readable_without_rounding(self):
         line=event("cache","cache_result","source_tier=L3 promoted_to=L1 effective_reused_tokens=39936 lookup_ms=102.346 restore_ms=4340.834 read_mib_s=225.114 restore_tokens_s=3816.739")
         result=UserTerminalView().line(line)
-        for text in ("SSD cache: hit 39936 tokens -> L1","read: 225.114 MiB/s","restore: 3816.739 tokens/s","restore time: 4340.834 ms"):self.assertIn(text,result)
+        for text in ("SSD cache: hit 39936 tokens -> L1","read: 225.114 MiB/s","restore: 3816.739 tokens/s","import time: 4340.834 ms"):self.assertIn(text,result)
         self.assertNotIn("lookup_ms",result)
         missing=UserTerminalView().line(event("cache","cache_result","source_tier=L3 effective_reused_tokens=128"))
         self.assertNotIn("MiB/s",missing);self.assertNotIn("tokens/s",missing)

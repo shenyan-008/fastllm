@@ -49,15 +49,6 @@ inline bool FastllmObservabilityDebugEnabled() {
     return GetFastllmObservabilityMode() == FastllmObservabilityMode::Debug;
 }
 
-inline std::atomic<uint64_t> &FastllmObservationSequence() {
-    static std::atomic<uint64_t> sequence{0};
-    return sequence;
-}
-
-inline uint64_t FastllmNextObservationSequence() {
-    return FastllmObservationSequence().fetch_add(1, std::memory_order_relaxed) + 1;
-}
-
 inline uint64_t FastllmObservationTimestampNs() {
     return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -100,10 +91,21 @@ inline void RegisterFastllmPublicRequestId(uint64_t nativeHandle, const char *pu
         RegisterRequestStatus(nativeHandle, publicId);
 }
 
-inline void UnregisterFastllmPublicRequestId(uint64_t nativeHandle) {
+inline void BeginFastllmNativeRequest(uint64_t nativeHandle) {
     std::lock_guard<std::mutex> guard(FastllmPublicRequestIdsMutex());
     FastllmPublicRequestIds().erase(nativeHandle);
-    RemoveRequestStatus(nativeHandle);
+    CreateRequestStatus(nativeHandle);
+}
+inline void UnregisterFastllmPublicRequestId(uint64_t nativeHandle, const std::string &publicId = {}) {
+    std::lock_guard<std::mutex> guard(FastllmPublicRequestIdsMutex());
+    const auto it = FastllmPublicRequestIds().find(nativeHandle);
+    if (it == FastllmPublicRequestIds().end() || (!publicId.empty() && it->second != publicId)) return;
+    if (!DetachRequestStatus(nativeHandle, publicId)) return;
+    FastllmPublicRequestIds().erase(it);
+    RemoveRequestStatus(nativeHandle, publicId);
+}
+inline void EndFastllmNativeRequest(uint64_t handle) {
+    if (CloseRequestStatus(handle)) UnregisterFastllmPublicRequestId(handle);
 }
 
 inline std::string FastllmPublicRequestId(uint64_t nativeHandle) {
@@ -169,17 +171,18 @@ inline void FastllmEvent(const char *category, uint64_t requestId,
     if (GetFastllmObservabilityMode() == FastllmObservabilityMode::Off) return;
     if (event != nullptr) {
         const std::string name(event);
-        if (name == "vision_encode_begin") SetRequestStatusPhase(requestId, "vision");
-        else if (name == "vision_encode_end") SetRequestStatusPhase(requestId, "preparing");
-        else if (name == "cache_restore_begin") SetRequestStatusPhase(requestId, "cache_restore");
+        if (name == "vision_encode_begin") SetRequestStatusPhase(requestId, "vision", "vision_encode_begin");
+        else if (name == "vision_encode_end") SetRequestStatusPhase(requestId, "preparing", "vision_encode_end");
+        else if (name == "cache_restore_begin") SetRequestStatusPhase(requestId, "cache_restore", "cache_restore_begin");
     }
     // User is a terminal projection of the complete debug/raw stream.
-    static std::mutex mutex;
-    std::lock_guard<std::mutex> guard(mutex);
+    const std::string publicId = FastllmPublicRequestId(requestId);
+    RequestStatusFields identity;
+    ReadRequestStatus(requestId, publicId, identity);
+    std::lock_guard<std::mutex> guard(FastllmObservationOutputMutex());
     const uint64_t seq = FastllmNextObservationSequence();
     const uint64_t timestamp = FastllmObservationTimestampNs();
     const std::string wallTimestamp = FastllmObservationWallTimestamp();
-    const std::string publicId = FastllmPublicRequestId(requestId);
     std::fprintf(stdout, "[fastllm-event] seq=%llu timestamp_monotonic_ns=%llu "
                          "timestamp_utc=%s "
                          "source=native category=%s request=%llu native_handle=%llu",
@@ -189,6 +192,8 @@ inline void FastllmEvent(const char *category, uint64_t requestId,
                  (unsigned long long)requestId,
                  (unsigned long long)requestId);
     if (!publicId.empty()) std::fprintf(stdout, " public_request=%s", publicId.c_str());
+    if (identity.count("native_generation"))
+        std::fprintf(stdout, " native_generation=%s", identity["native_generation"].c_str());
     std::fprintf(stdout, " event=%s",
                  event != nullptr ? event : "log");
     if (format != nullptr && format[0] != '\0') {

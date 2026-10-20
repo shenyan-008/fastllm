@@ -988,16 +988,32 @@ extern "C" {
             static_cast<uint64_t>(static_cast<int64_t>(handleId)));
     }
 
+    DLL_EXPORT void unregister_request_observation_checked_llm_model(
+            int, int handleId, const char *publicId) {
+        if (publicId) fastllm::UnregisterFastllmPublicRequestId(
+            static_cast<uint64_t>(handleId), publicId);
+    }
+
     DLL_EXPORT bool get_request_status_llm_model(
             int modelId, int handleId, const char *publicId, char *buffer, int capacity) {
         if (!publicId || !buffer || capacity <= 0) return false;
         try {
-            fastllm::RequestStatusFields fields;
-            if (!fastllm::ReadRequestStatus(static_cast<uint64_t>(handleId), publicId, fields))
+            const auto begin = fastllm::RequestStatusNowNs();
+            fastllm::RequestStatusFields before, fields;
+            if (!fastllm::ReadRequestStatus(static_cast<uint64_t>(handleId), publicId, before))
                 return false;
             auto model = models.GetModel(modelId);
             auto cache = model->GetCacheCapacityObservation();
+            if (!fastllm::ReadRequestStatus(static_cast<uint64_t>(handleId), publicId, fields) ||
+                fields["native_generation"] != before["native_generation"]) return false;
             fields.insert(cache.begin(), cache.end());
+            fields["snapshot_begin_ns"] = std::to_string(begin);
+            fields["snapshot_end_ns"] = std::to_string(fastllm::RequestStatusNowNs());
+            fields["snapshot_timestamp_utc"] = fastllm::RequestStatusWallTimestamp(fastllm::RequestStatusWallNs());
+            fields["snapshot_phase_consistency"] =
+                fields["phase_revision"] == before["phase_revision"] ? "stable" : "changed_during_capacity_sample";
+            fields["phase_before_capacity"] = before["phase"];
+            fields["native_model_id"] = std::to_string(modelId);
             std::string encoded;
             for (const auto &field : fields) {
                 if (!encoded.empty()) encoded += " ";

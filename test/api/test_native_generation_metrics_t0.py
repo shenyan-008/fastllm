@@ -11,7 +11,7 @@ def record(event,**data):
 class NativeMetricsT0(unittest.TestCase):
     def test_actual_helpers_and_post_filter_production_hooks(self):
         tag=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+uuid.uuid4().hex[:6]
-        build=ROOT/'build/request-observability-20261016/host-probes'/('native-metrics-'+tag)
+        build=pathlib.Path(os.environ.get('FASTLLM_METRICS_ACCEPTANCE_BUILD',str(ROOT/'build/request-observability-20261016/host-probes')))/('native-metrics-'+tag)
         compile_log=ROOT/'logs'/('native-metrics-t0-'+tag+'.compile.log');run_log=ROOT/'logs'/('native-metrics-t0-'+tag+'.run.log')
         record('source_probe_prepare',cwd=str(REPO),build_dir=str(build),logs=[str(compile_log),str(run_log)],gpu_mapping='none',environment={'FASTLLM_OBSERVABILITY_MODE':'debug'},expected='compile production native metrics on CPU; verify exact counts/windows and no placeholder rates')
         base=(REPO/'src/models/basellm.cpp').read_text();qwen=(REPO/'src/models/qwen3_5.cpp').read_text()

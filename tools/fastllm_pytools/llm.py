@@ -467,6 +467,12 @@ if _unregister_request_observation is not None:
     _unregister_request_observation.argtypes = [ctypes.c_int, ctypes.c_int]
     _unregister_request_observation.restype = None
 
+_unregister_request_observation_checked = getattr(
+    fastllm_lib, "unregister_request_observation_checked_llm_model", None)
+if _unregister_request_observation_checked is not None:
+    _unregister_request_observation_checked.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p]
+    _unregister_request_observation_checked.restype = None
+
 _get_request_status = getattr(fastllm_lib, "get_request_status_llm_model", None)
 if _get_request_status is not None:
     _get_request_status.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p,
@@ -3038,6 +3044,12 @@ class model:
         if _register_request_observation is not None:
             _register_request_observation(
                 self.model, handle, str(public_request_id).encode("utf-8"))
+
+    def unregister_request_observation_scoped(self, handle, public_request_id):
+        if _unregister_request_observation_checked is not None:
+            _unregister_request_observation_checked(
+                self.model, handle, str(public_request_id).encode("utf-8"))
+        # Do not erase an unverified reused handle when paired with an older ABI.
 
     def unregister_request_observation(self, handle):
         if _unregister_request_observation is not None:

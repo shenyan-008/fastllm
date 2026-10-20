@@ -585,8 +585,10 @@ namespace fastllm {
         }
         dicts[newId] = new ResponseContext();
         dicts[newId]->requestId = (uint64_t)newId;
-        if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off)
+        if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off) {
+            BeginFastllmNativeRequest((uint64_t)newId);
             dicts[newId]->nativeGeneration.createdNs = FastllmObservationTimestampNs();
+        }
         dicts[newId]->progressLastReport = std::chrono::steady_clock::now();
         locker.unlock();
         return newId;
@@ -602,8 +604,13 @@ namespace fastllm {
     void ResponseContextDict::RemoveHandle(int handleId) {
         locker.lock();
         if (dicts.find(handleId) != dicts.end()) {
+            if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off)
+                FastllmEvent("lifecycle", handleId, "native_context_cleanup_begin",
+                             "ending=%d abort_requested=%d", dicts[handleId]->isEnding, dicts[handleId]->isAbort);
             delete dicts[handleId];
             dicts.erase(handleId);
+            if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off)
+                EndFastllmNativeRequest(handleId);
         }
         locker.unlock();
     }

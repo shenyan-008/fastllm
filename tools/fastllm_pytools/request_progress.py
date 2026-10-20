@@ -5,6 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import itertools
+import functools
+import json
+import sys
+from pathlib import Path
+from urllib.parse import quote
+import traceback
 import logging
 import os
 import subprocess
@@ -43,6 +49,40 @@ def _positive(value: object) -> float | None:
     return parsed if parsed > 0 else None
 
 
+def _json_field(value: object) -> str:
+    return quote(json.dumps(value, ensure_ascii=True, separators=(",", ":"), default=str), safe="")
+
+@functools.lru_cache(maxsize=1)
+def diagnostic_run_context() -> dict[str, object]:
+    # Allow-list configuration only. No full argv/environment/prompts/credentials.
+    flags = {"--tp", "--gpu_mem_ratio", "--kv_cache_dtype", "--prefix_cache_dir",
+             "--prefix_cache_restore_policy", "--prefix_cache_l2", "--prefix_cache_l2_gb",
+             "--max_batch", "--model_name", "--image_embedding_cache",
+             "--speculative_draft_model_path"}
+    args = sys.argv[1:]
+    config = {name: args[i + 1] for i, name in enumerate(args[:-1]) if name in flags}
+    env_keys = ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "FASTLLM_OBSERVABILITY_MODE",
+                "FASTLLM_PREFIX_CACHE_DIRECT_IO", "FASTLLM_PREFIX_CACHE_LOG_LEVEL",
+                "FASTLLM_PREFIX_CACHE_SPILL_STATS",
+                "FASTLLM_DFLASH_DRAFT_DEVICE", "FASTLLM_CUDA_DFLASH_TP_BACKBONE",
+                "FASTLLM_PREFIX_CACHE_GPU_PIN_LIMIT_MB", "FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB",
+                "FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL")
+    result: dict[str, object] = {
+        "pid": os.getpid(), "python": sys.executable,
+        "module_path": str(Path(__file__).resolve()),
+        "cli_config": config,
+        "environment": {key: os.environ[key] for key in env_keys if key in os.environ},
+        "clock": {"wall": "OS_SYSTEM_CLOCK_UTC", "duration": "CLOCK_MONOTONIC",
+                  "utc_sync": "not_verified", "timestamp_scope": "event_capture"},
+    }
+    for name in ("build_info.json", "observation_artifact.json"):
+        path = Path(__file__).with_name(name)
+        try:
+            result[name] = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            result[name] = {"state": "unavailable", "error_type": type(error).__name__}
+    return result
+
 class _ResourceSampler:
     """Shared process/host/service-GPU observations; no per-request GPU query."""
 
@@ -66,8 +106,10 @@ class _ResourceSampler:
             started = time.monotonic()
             try:
                 self._sample()
-            except Exception:
-                pass
+            except Exception as error:
+                with self._lock:
+                    self._values = {"resource_sample_state": "failed", "resource_sample_error": type(error).__name__}
+                    self._sampled_at = None
             self._stop.wait(max(0.0, self._interval - (time.monotonic() - started)))
 
     @staticmethod
@@ -96,7 +138,10 @@ class _ResourceSampler:
         return selected
 
     def _sample(self) -> None:
-        values: dict[str, str] = {}
+        begun = time.monotonic()
+        values: dict[str, str] = {"resource_sample_begin_ns": str(time.monotonic_ns()),
+                                  "resource_sample_begin_utc": datetime.now(timezone.utc).isoformat(),
+                                  "resource_scope": "process_host_and_service_device_samples"}
         try:
             with open("/proc/meminfo", encoding="ascii") as stream:
                 for line in stream:
@@ -116,12 +161,24 @@ class _ResourceSampler:
                 values["cpu_load1"] = stream.read().split()[0]
         except (OSError, IndexError):
             pass
+        try:
+            wanted = {"VmHWM": "proc_rss_peak_mib", "VmSwap": "proc_swap_mib",
+                      "RssAnon": "proc_anon_mib", "RssFile": "proc_file_mib"}
+            with open("/proc/self/status", encoding="ascii") as stream:
+                for line in stream:
+                    label, _, value = line.partition(":")
+                    if label in wanted:
+                        values[wanted[label]] = str(int(value.split()[0]) // 1024)
+        except (OSError, ValueError, IndexError) as error:
+            values["proc_memory_detail_state"] = type(error).__name__
         values["gpu_sample_state"] = "unavailable"
         try:
             completed = subprocess.run(
                 ["nvidia-smi", "--query-gpu=index,uuid,pci.bus_id,utilization.gpu,memory.used",
                  "--format=csv,noheader,nounits"],
                 capture_output=True, text=True, timeout=2, check=False)
+            values["gpu_query_exit_code"] = str(completed.returncode)
+            values["gpu_sample_source"] = "nvidia_smi_device_utilization_window"
             if completed.returncode == 0:
                 rows = [[part.strip() for part in line.split(",")]
                         for line in completed.stdout.strip().splitlines()]
@@ -137,12 +194,16 @@ class _ResourceSampler:
                     values["gpu_mem_used_mib"] = str(sum(int(row[4]) for row in selected))
                     values["gpu_device_indices"] = ",".join(row[0] for row in selected)
                     values["gpu_scope"] = "service_visible_devices"
+                    values["gpu_devices_json"] = _json_field([{"index": r[0], "uuid": r[1], "pci_bus": r[2],
+                        "util_pct": r[3], "memory_used_mib": r[4]} for r in selected])
                     values["gpu_sample_state"] = "ok"
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            values["gpu_sample_error_type"] = type(error).__name__
+        values["resource_sample_end_ns"] = str(time.monotonic_ns())
+        values["resource_sample_end_utc"] = datetime.now(timezone.utc).isoformat()
         with self._lock:
             self._values = values
-            self._sampled_at = time.monotonic()
+            self._sampled_at = begun
 
     def snapshot(self) -> dict[str, str]:
         with self._lock:
@@ -179,6 +240,9 @@ class RequestProgressReporter:
     sequence_provider: Callable[[], int] | None = None
     emit_cache_events: bool = True
     status_provider: Callable[[], Mapping[str, object] | None] | None = None
+    request_context: Mapping[str, object] | None = None
+    _native_closed: bool = field(default=False, init=False)
+    _last_native_generation: object = field(default=None, init=False)
     _started_at: float = field(init=False)
     _last_report: float = field(init=False)
     _last_output_tokens: int = field(default=0, init=False)
@@ -244,7 +308,13 @@ class RequestProgressReporter:
         self.emit(" ".join(parts))
 
     def received(self, *, path: str) -> None:
-        self._event("startup", "request_received", path=path)
+        self._event("startup", "request_received", path=path,
+                    request_context_json=_json_field(self.request_context or {}))
+        if self.enabled:
+            self._event("diagnostic", "request_context", context_json=_json_field(diagnostic_run_context()),
+                        timestamp_semantics="event_capture_wall_clock",
+                        phase_semantics="last_confirmed_native_boundary",
+                        sequence_semantics="unique_allocation_id_not_cross_thread_emission_order")
         self.start()
 
     def start(self) -> None:
@@ -259,7 +329,9 @@ class RequestProgressReporter:
         while not self._pump_stop.wait(self.interval_s):
             try:
                 self.maybe()
-            except Exception:
+            except Exception as error:
+                self.error(error, stage="progress_pump")
+                self.stop()
                 return
 
     def stop(self) -> None:
@@ -392,7 +464,7 @@ class RequestProgressReporter:
             return self._maybe_locked(now=now, force=force)
 
     def _maybe_locked(self, *, now: float | None = None, force: bool = False) -> bool:
-        if not self.enabled:
+        if not self.enabled or self._finished:
             return False
         now = self.clock() if now is None else now
         elapsed = now - self._last_report
@@ -440,57 +512,87 @@ class RequestProgressReporter:
         if gpu_mem is not None:
             fields["gpu_mem_used_mib"] = gpu_mem
         self._event("progress", "progress", **fields)
-        # This raw event is the sole per-second user status source. Callback
-        # diagnostics above remain complete in raw/debug, outside the user view.
-        status: dict[str, object] = {
-            "measurement": "native_status_snapshot",
-            "phase": "unknown",
-            "native_rate_state": "pending",
-            "l1_capacity_state": "unavailable",
-            "l2_capacity_state": "unavailable",
-            "ssd_capacity_state": "unavailable",
-        }
-        if self.status_provider is not None:
-            try:
-                native = self.status_provider()
-                if native:
-                    status.update(native)
-            except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
-                status["native_status_state"] = "unavailable"
-        status.update(snapshot)
-        self._event("progress", "request_status", **status)
+        if self._native_closed:
+            self._event("lifecycle", "api_finalizing", native_observer_state="closed")
+        else:
+            self._sample_native_status(snapshot)
         self._prefill_tokens = 0
         self._last_output_tokens = self._output_tokens
         self._last_report = now
         self._last_callback_events = self._callback_events
         return True
 
-    def finish(
-        self,
-        *,
-        status: str = "ok",
-        output_tokens: int | None = None,
-    ) -> None:
-        if self._finished:
-            return
-        if output_tokens is not None and output_tokens >= 0:
-            # Native response statistics are authoritative at terminal state;
-            # Python chunk iteration can coalesce or omit empty token deltas.
-            self._output_tokens = int(output_tokens)
-            self._output_count_known = True
-        self._emit_cache_segments()
-        self.maybe(force=True)
-        elapsed_ms = (self.clock() - self._started_at) * 1000
-        fields: dict[str, object] = {
-            "status": status,
-            "output_tokens": self._output_tokens,
-            "cached_input_tokens": self._cached_input_tokens,
-            "effective_reused_tokens": self._effective_reused_tokens,
-            "missed_input_tokens": self._missed_tokens,
-            "elapsed_ms": f"{elapsed_ms:.1f}",
+    def _sample_native_status(self, resources=None, *, sample_kind="periodic") -> None:
+        status: dict[str, object] = {
+            "measurement": "native_status_snapshot",
+            "snapshot_kind": sample_kind,
+            "native_status_state": "unsupported",
         }
-        if self._output_count_known and self._output_tokens > 0 and elapsed_ms > 0:
-            fields["request_total_average_tokens_s"] = f"{self._output_tokens / (elapsed_ms / 1000):.2f}"
-        self._event("output", "request_finished", **fields)
-        self._finished = True
-        self.stop()
+        begin = time.monotonic_ns()
+        if self.status_provider is not None:
+            try:
+                native = self.status_provider()
+                if native:
+                    status.update(native)
+                    self._last_native_generation = native.get("native_generation")
+                else:
+                    status["native_status_state"] = "observer_missing_or_owner_changed"
+            except Exception as error:
+                status["native_status_state"] = "query_failed"
+                self.error(error, stage="native_status_query")
+        status["python_query_begin_ns"] = begin
+        status["python_query_end_ns"] = time.monotonic_ns()
+        if resources:
+            status.update(resources)
+        self._event("progress", "request_status", **status)
+
+    def close_native_observation(self, reason: str) -> None:
+        """Capture a final real sample before unregister, then stop querying it."""
+        with self._lock:
+            if self._native_closed or not self.enabled:
+                return
+            self._sample_native_status(sample_kind="native_release")
+            self._native_closed = True
+            self.status_provider = None
+            self._event("lifecycle", "native_observer_closed", reason=reason,
+                        native_generation=self._last_native_generation or "unknown",
+                        capacity_scope="last_sample_not_cache_failure")
+
+    def error(self, error: BaseException, *, stage: str) -> None:
+        self._event("error", "request_error", stage=stage,
+                    error_type=type(error).__name__,
+                    error_json=_json_field({"message": str(error),
+                        "traceback": "".join(traceback.format_exception(type(error), error, error.__traceback__))}))
+
+    def lifecycle(self, event: str, **fields: object) -> None:
+        self._event("lifecycle", event, **fields)
+
+    def finish(
+        self, *, status: str = "ok", output_tokens: int | None = None,
+    ) -> None:
+        with self._lock:
+            if self._finished:
+                return
+            try:
+                if output_tokens is not None and output_tokens >= 0:
+                    self._output_tokens = int(output_tokens)
+                    self._output_count_known = True
+                self._emit_cache_segments()
+                self._maybe_locked(force=True)
+                elapsed_ms = (self.clock() - self._started_at) * 1000
+                fields: dict[str, object] = {
+                    "status": status, "output_count_state": "known" if self._output_count_known else "unknown",
+                    "cached_input_tokens": self._cached_input_tokens,
+                    "effective_reused_tokens": self._effective_reused_tokens,
+                    "missed_input_tokens": self._missed_tokens,
+                    "elapsed_ms": f"{elapsed_ms:.1f}",
+                    "native_observer_state": "closed" if self._native_closed else "attached",
+                }
+                if self._output_count_known:
+                    fields["output_tokens"] = self._output_tokens
+                if self._output_count_known and self._output_tokens > 0 and elapsed_ms > 0:
+                    fields["request_total_average_tokens_s"] = f"{self._output_tokens / (elapsed_ms / 1000):.2f}"
+                self._event("output", "request_finished", **fields)
+            finally:
+                self._finished = True
+                self.stop()

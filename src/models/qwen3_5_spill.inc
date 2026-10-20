@@ -1475,9 +1475,20 @@ int Qwen3_5Model::QueryPagedSpillPrefix(ResponseContext *context, int maxTokens)
     const bool requireMtp = RequiresMtpPrefixSnapshot(context);
     const bool requireDFlash = RequiresDFlashPrefixSnapshot(context);
     std::lock_guard<std::mutex> lock(Qwen35LinearPrefixSnapshotsMutex());
+    std::map<std::string, std::string> diagnostic;
     const Qwen35LinearPrefixSnapshot *snapshot = Qwen35FindLinearPrefixSnapshotLocked(
         this, context->currentTokens, context, result, -1,
-        requireMtp, requireDFlash, dflashLayers, dflashKvHeads, dflashHeadDim);
+        requireMtp, requireDFlash, dflashLayers, dflashKvHeads, dflashHeadDim,
+        GetFastllmObservabilityMode() == FastllmObservabilityMode::Off ? nullptr : &diagnostic);
+    if (!diagnostic.empty()) {
+        std::string fields;
+        for (const auto &entry : diagnostic) fields += entry.first + "=" + entry.second + " ";
+        FastllmEvent("cache", context->requestId, "cache_snapshot_match",
+                     "kv_prefix_tokens=%d first_gap_page=%d l1_component_hits=%llu host_component_hits=%llu "
+                     "host_component_misses=%llu host_component_unusable=%llu %s",
+                     result, firstGapPage, (unsigned long long)l1Hits, (unsigned long long)hostHits,
+                     (unsigned long long)hostMisses, (unsigned long long)hostUnusable, fields.c_str());
+    }
     const int finalResult = snapshot ? std::min(result, snapshot->cachedLen) : 0;
     recordSummary(finalResult, snapshot ? (duplicateOwners > 0 ? 4 : 1) : 5);
     PrefixCacheDebug("[PrefixCache] l2-query: pages=%d result_tokens=%d final_tokens=%d "

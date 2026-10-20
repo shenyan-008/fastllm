@@ -5458,28 +5458,43 @@ namespace fastllm {
                 bool requireDFlash = false,
                 int dflashLayers = 0,
                 int dflashKvHeads = 0,
-                int dflashHeadDim = 0) {
+                int dflashHeadDim = 0, std::map<std::string, std::string> *diagnostics = nullptr) {
+            std::map<std::string, uint64_t> rejected;
+            auto reject = [&](const char *reason) { if (diagnostics) ++rejected[reason]; };
+            struct Summary {
+                std::map<std::string, std::string> *out;
+                std::map<std::string, uint64_t> &counts;
+                ~Summary() { if (out) for (const auto &entry : counts)
+                    (*out)["snapshot_reject_" + entry.first] = std::to_string(entry.second); }
+            } summary{diagnostics, rejected};
+            if (diagnostics) (*diagnostics)["snapshot_max_tokens"] = std::to_string(maxCachedLen);
             auto &all = Qwen35LinearPrefixSnapshots();
             auto it = all.find(model);
             if (it == all.end()) {
+                reject("no_snapshot_registry");
                 return nullptr;
             }
+            if (diagnostics) (*diagnostics)["snapshot_count"] = std::to_string(it->second.size());
             const Qwen35LinearPrefixSnapshot *best = nullptr;
             for (auto &snapshotPtr : it->second) {
                 Qwen35LinearPrefixSnapshot *snapshot = snapshotPtr.get();
                 if (snapshot == nullptr || snapshot->cachedLen <= 0 ||
                     snapshot->cachedLen > maxCachedLen ||
                     snapshot->cachedLen > (int)tokens.size()) {
+                    reject("length");
                     continue;
                 }
                 if (exactLen >= 0 && snapshot->cachedLen != exactLen) {
+                    reject("exact_length");
                     continue;
                 }
                 if ((int)snapshot->tokens.size() != snapshot->cachedLen ||
                     !std::equal(snapshot->tokens.begin(), snapshot->tokens.end(), tokens.begin())) {
+                    reject("token_prefix");
                     continue;
                 }
                 if (!Qwen35SnapshotMatchesContext(*snapshot, context)) {
+                    reject("media_position_or_provenance");
                     continue;
                 }
                 if (requireMtp &&
@@ -5488,6 +5503,7 @@ namespace fastllm {
                      snapshot->mtpValue.dims.size() < 2 ||
                      snapshot->mtpKey.dims[1] != snapshot->cachedLen ||
                      snapshot->mtpValue.dims[1] != snapshot->cachedLen)) {
+                    reject("mtp_state");
                     continue;
                 }
                 if (requireDFlash &&
@@ -5495,6 +5511,7 @@ namespace fastllm {
                         *snapshot, snapshot->cachedLen,
                         dflashLayers, dflashKvHeads,
                         dflashHeadDim)) {
+                    reject("dflash_state");
                     continue;
                 }
                 if (best == nullptr ||
@@ -5504,6 +5521,7 @@ namespace fastllm {
                     best = snapshot;
                 }
             }
+            if (diagnostics) (*diagnostics)["snapshot_selected_tokens"] = std::to_string(best ? best->cachedLen : 0);
             return best;
         }
 
@@ -10604,13 +10622,26 @@ namespace fastllm {
 
     std::map<std::string, std::string> Qwen3_5Model::GetCacheCapacityObservation() {
         RequestStatusFields fields;
+        const auto stampBegin = [&](const std::string &tier) {
+            fields[tier + "_sample_begin_ns"] = std::to_string(RequestStatusNowNs());
+        };
+        const auto stampEnd = [&](const std::string &tier) {
+            fields[tier + "_sample_end_ns"] = std::to_string(RequestStatusNowNs());
+            fields[tier + "_sample_unix_ns"] = std::to_string(RequestStatusWallNs());
+        };
+        fields["capacity_scope"] = "shared_model_pools";
+        fields["capacity_consistency"] = "independent_tier_samples";
+        stampBegin("l1");
         std::unique_lock<std::mutex> layout(capacityObservationMutex, std::try_to_lock);
         if (!layout.owns_lock()) fields["l1_capacity_state"] = "busy";
         else {
             std::vector<L1CapacityPageSample> samples;
+            std::vector<std::unique_lock<std::mutex>> locks;
             for (auto *manager : capacityObservationManagers) {
-                std::unique_lock<std::mutex> lock(manager->pageIndexLocker, std::try_to_lock);
-                if (!lock.owns_lock()) { fields["l1_capacity_state"] = "busy"; break; }
+                locks.emplace_back(manager->pageIndexLocker, std::try_to_lock);
+                if (!locks.back().owns_lock()) { fields["l1_capacity_state"] = "busy"; break; }
+            }
+            if (!fields.count("l1_capacity_state")) for (auto *manager : capacityObservationManagers) {
                 L1CapacityPageSample sample;
                 sample.total = std::max(0, manager->maxPages);
                 sample.ready = std::max(0, manager->FreePageCount());
@@ -10619,8 +10650,17 @@ namespace fastllm {
                 sample.bytes = manager->GetBytes();
                 samples.push_back(sample);
             }
-            if (!fields.count("l1_capacity_state")) fields = L1CapacityFields(samples);
+            if (!fields.count("l1_capacity_state")) {
+                const auto capacity = L1CapacityFields(samples);
+                fields.insert(capacity.begin(), capacity.end());
+                fields["l1_snapshot_consistency"] = "all_required_pool_locks_held";
+                fields["l1_used_scope"] = "allocated_or_retained_including_reserve";
+                fields["l1_available_scope"] = "empty_pages_only";
+            }
         }
+        if (layout.owns_lock()) layout.unlock();
+        stampEnd("l1");
+        stampBegin("l2");
         // Capacity uses the real pool ledger, never opt-in diagnostic counters.
         if (!Qwen35L2HostKVEnabled()) fields["l2_capacity_state"] = "disabled";
         else if (!pagedSpillState) fields["l2_capacity_state"] = "initializing";
@@ -10633,13 +10673,19 @@ namespace fastllm {
                                    Qwen35L2HostKVPoolLimitBytes());
             }
         }
+        stampEnd("l2");
+        fields["l2_accounting"] = "host_kv_pool_ledger";
+        stampBegin("ssd");
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
         if (!persistentPrefixCache)
             fields["ssd_capacity_state"] = "disabled";
         else {
             try {
+                const auto memory = persistentPrefixCache->MemoryObservation();
+                fields.insert(memory.begin(), memory.end());
                 const auto capacity = persistentPrefixCache->CapacityObservation();
                 fields["ssd_capacity_state"] = capacity["state"].string_value();
+
                 if (fields["ssd_capacity_state"] == "ready" ||
                     fields["ssd_capacity_state"] == "capacity_unavailable") {
                     const uint64_t physical = std::stoull(capacity["physical_bytes"].string_value());
@@ -10653,6 +10699,7 @@ namespace fastllm {
 #else
         fields["ssd_capacity_state"] = "disabled";
 #endif
+        stampEnd("ssd");
         return fields;
     }
 
@@ -36562,6 +36609,8 @@ namespace fastllm {
                 context
             );
 
+            if (contextPrefill && GetFastllmObservabilityMode() != FastllmObservabilityMode::Off)
+                BeginRequestPrefillStatus(context->requestId, std::max(0, context->inputTokens - context->cacheLen));
             Data computedMmTokenTypeIds, computedMropePositionIds, computedMropePositionDelta;
             BuildMultimodalPositionData(
                 inputIds,

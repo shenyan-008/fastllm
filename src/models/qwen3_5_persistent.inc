@@ -1683,6 +1683,22 @@ public:
     Json CapacityObservation() const {
         return store ? store->CapacityObservation() : Json::object{{"state", "disabled"}};
     }
+    RequestStatusFields MemoryObservation() {
+        RequestStatusFields fields;
+        std::unique_lock<std::mutex> lock(mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return {{"ssd_writer_memory_state", "busy"}};
+        fields["ssd_writer_memory_state"] = "observed";
+        fields["ssd_queued_jobs"] = std::to_string(queuedJobs);
+        fields["ssd_working_jobs"] = std::to_string(activeWorkers);
+        fields["ssd_queued_state_bytes"] = std::to_string(queuedStateBytes);
+        fields["ssd_export_protected_bytes"] = std::to_string(exportProtectedBytes);
+        fields["ssd_export_contexts"] = std::to_string(exports.size());
+        fields["ssd_host_credit_bytes"] = std::to_string(coordinator ? coordinator->HostCreditsInUse() : 0);
+        fields["ssd_admitted_checkpoints"] = std::to_string(admittedCheckpoints.load());
+        fields["ssd_terminal_checkpoints"] = std::to_string(terminalCheckpoints.load());
+        fields["ssd_writer_sample_ns"] = std::to_string(RequestStatusNowNs());
+        return fields;
+    }
     std::string Stats() const {
         Json capacity;
         if (store) {
@@ -1882,10 +1898,14 @@ public:
         if (tier == PrefixCacheRestoreStatus::SSD) {
             FastllmEvent("cache", ctx->requestId, "cache_result",
                          "source_tier=L3 promoted_to=L1 source_tokens=%d effective_reused_tokens=%d "
-                         "lookup_ms=%.3f restore_ms=%.3f read_mib_s=%.3f restore_tokens_s=%.3f",
+                         "lookup_ms=%.3f restore_ms=%.3f read_mib_s=%.3f restore_tokens_s=%.3f "
+                         "read_ms=%.3f import_ms=%.3f restore_total_ms=%.3f "
+                         "verified_payload_bytes=%llu restore_ms_scope=import_l1_publish "
+                         "restore_timing_scope=ticket_start_through_import physical_io_state=not_measured",
                          segment.sourceTokens, segment.effectiveReusedTokens,
                          segment.lookupMs, segment.restoreMs, segment.readMiBS,
-                         segment.restoreTokensS);
+                         segment.restoreTokensS, status.readMs, status.restoreMs, status.totalMs,
+                         (unsigned long long)status.loadedBytes);
         } else if (segment.restoreMs > 0) {
             FastllmEvent("cache", ctx->requestId, "cache_result",
                          "source_tier=%s promoted_to=%s source_tokens=%d effective_reused_tokens=%d "
@@ -3349,6 +3369,28 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
     }
     StartPrefetch();
     try {
+        if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off) {
+            FastllmEvent("cache", ctx->requestId, "cache_lookup_identity",
+                         "family=%s identity=%s encoder_identity=%s input_tokens=%d media_spans=%zu "
+                         "page_len=%d provenance=%s",
+                         family.c_str(), identity.c_str(), encoderIdentity.c_str(), ctx->inputTokens,
+                         ctx->multimodalPrefixSpans.size(), fastllm::GetPageLen(),
+                         ctx->prefixCacheProvenance.empty() ? "none" : ctx->prefixCacheProvenance.c_str());
+            for (int length : {128, 512, 640, 768, 1024, 2048}) {
+                if (length > (int)ctx->allTokens.size()) continue;
+                const auto digest = DiskPrefixCache::PrefixKey(ctx->allTokens, length, "");
+                FastllmEvent("cache", ctx->requestId, "cache_token_fingerprint",
+                             "tokens=%d token_sha256=%s", length, digest.c_str());
+            }
+            for (size_t i = 0; i < ctx->multimodalPrefixSpans.size() && i < 8; ++i) {
+                const auto &span = ctx->multimodalPrefixSpans[i];
+                std::string raw(reinterpret_cast<const char *>(span.digest.data()), span.digest.size());
+                const auto digest = EncodeKey(raw);
+                FastllmEvent("cache", ctx->requestId, "cache_media_identity",
+                             "media_index=%zu begin_token=%d end_token=%d preprocessed_image_sha256=%s",
+                             i, span.begin, span.end, digest.c_str());
+            }
+        }
         // Only committed WAL rows are queried: a miss never waits for an
         // unrelated background write or reads its payload.
         const auto lengths = store->CheckpointLengths(family,(int)ctx->allTokens.size()-1,"prefix",true);
@@ -3357,17 +3399,35 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             if (candidateLength > 0) wanted.push_back({candidateLength,Prefix(ctx,candidateLength)});
         auto candidates = store->MatchPrefixes(family,wanted,"prefix",true);
         status.lookupMs = std::chrono::duration<double,std::milli>(Clock::now()-lookupBegin).count();
+        FastllmEvent("cache", ctx->requestId, "cache_lookup_catalog",
+                     "published_length_count=%zu matching_candidate_count=%zu "
+                     "lookup_ms=%.3f no_candidate_reason=%s",
+                     lengths.size(), candidates.size(), status.lookupMs,
+                     !lengths.empty() ? "no_matching_prefix" : "no_live_checkpoint_for_family");
+        for (size_t i = 0; i < wanted.size() && i < 32; ++i)
+            FastllmEvent("cache", ctx->requestId, "cache_checkpoint_query",
+                         "tokens=%d prefix_sha256=%s", wanted[i].first, wanted[i].second.c_str());
         std::stable_sort(candidates.begin(),candidates.end(),
                          [](const auto &a,const auto &b) { return a.length > b.length; });
+        size_t rejectedCandidates = 0;
         for (const auto &candidate : candidates) {
-            if (candidate.identity != identity || candidate.kvDtype != Dtype(model->kvCacheDataType) ||
-                candidate.length <= 0 || candidate.length % fastllm::GetPageLen() ||
-                !DiskPrefixCache::IsDigest(candidate.metadata["state"].string_value()) ||
-                (!candidate.metadata["layout"].is_null() &&
-                 candidate.metadata["layout"].dump() != RuntimeLayout().dump()) ||
-                candidate.length <= localLength ||
-                candidate.key != DiskPrefixCache::Digest(Prefix(ctx,candidate.length)+candidate.provenance))
+            const char *rejection = nullptr;
+            if (candidate.identity != identity) rejection = "model_identity";
+            else if (candidate.kvDtype != Dtype(model->kvCacheDataType)) rejection = "kv_dtype";
+            else if (candidate.length <= 0 || candidate.length % fastllm::GetPageLen()) rejection = "page_alignment";
+            else if (!DiskPrefixCache::IsDigest(candidate.metadata["state"].string_value())) rejection = "state_descriptor";
+            else if (!candidate.metadata["layout"].is_null() &&
+                     candidate.metadata["layout"].dump() != RuntimeLayout().dump()) rejection = "runtime_layout";
+            else if (candidate.length <= localLength) rejection = "not_longer_than_local";
+            else if (candidate.key != DiskPrefixCache::Digest(Prefix(ctx,candidate.length)+candidate.provenance))
+                rejection = "prefix_provenance_key";
+            if (rejection) {
+                if (rejectedCandidates++ < 32)
+                    FastllmEvent("cache", ctx->requestId, "cache_candidate_rejected",
+                                 "checkpoint=%s tokens=%d reason=%s", candidate.key.c_str(),
+                                 candidate.length, rejection);
                 continue;
+            }
             auto ticket = std::make_shared<ReadTicket>();
             ticket->candidate = candidate;
             ticket->deadline = ticket->started + std::chrono::milliseconds(timeoutMs);

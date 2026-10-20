@@ -2492,7 +2492,10 @@ Json DiskPrefixCache::GetMetadata(const std::string &key) const {
 }
 Json DiskPrefixCache::CapacityObservation() const {
     if (!impl->v4Mode) return Json::object{{"state", "unsupported"}};
-    const uint64_t physical = impl->v4->PhysicalBytes();
+    uint64_t physical = 0;
+    std::string error;
+    if (!impl->v4->ObservePhysicalBytes(physical, error))
+        return Json::object{{"state", "stat_failed"}, {"error", error}};
     return Json::object{
         {"state", physical > impl->limit ? "capacity_unavailable" : "ready"},
         {"limit_bytes", std::to_string(impl->limit)},
@@ -6693,6 +6696,16 @@ std::vector<DiskPrefixV4Store::CheckpointRow> DiskPrefixV4Store::MatchPrefixes(
 uint64_t DiskPrefixV4Store::PhysicalBytes() const {
     // S2-5a：真实物理占用（control.log 字节数），不再用 live 冒充 physical。
     return impl->PhysicalBytes();
+}
+
+bool DiskPrefixV4Store::ObservePhysicalBytes(uint64_t &bytes, std::string &error) const {
+    std::error_code ec;
+    const auto size = fs::file_size(impl->logPath, ec);
+    if (ec) {
+        error = "control_log_stat_" + std::to_string(ec.value());
+        return false;
+    }
+    bytes = uint64_t(size); error.clear(); return true;
 }
 
 bool DiskPrefixV4Store::RebuildIndex(std::string &error) {

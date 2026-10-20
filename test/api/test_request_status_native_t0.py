@@ -53,7 +53,12 @@ struct Json {
 };
 struct FakeStore {
     uint64_t physical=10ULL<<30,inflight=1ULL<<30;
+    bool statWorks=true;
     uint64_t PhysicalBytes()const{return physical;}
+    bool ObservePhysicalBytes(uint64_t &bytes,std::string &error)const{
+        if(!statWorks){error="control_log_stat_5";return false;}
+        bytes=physical;error.clear();return true;
+    }
     uint64_t InFlightBytes()const{return inflight;}
 };
 struct DiskPrefixCache {
@@ -72,6 +77,13 @@ struct PagedCacheManager {
 struct Spill {std::mutex poolMutex;uint64_t bytes=2ULL<<30;};
 class Persistent {
     std::shared_ptr<DiskPrefixCache> store=std::make_shared<DiskPrefixCache>();
+    std::mutex mutex;
+    size_t queuedJobs=1,queuedStateBytes=100,exportProtectedBytes=200;
+    int activeWorkers=2;
+    std::map<int,int> exports;
+    struct Coordinator { uint64_t HostCreditsInUse()const{return 300;} };
+    std::shared_ptr<Coordinator> coordinator=std::make_shared<Coordinator>();
+    std::atomic<uint64_t> admittedCheckpoints{3},terminalCheckpoints{2};
 public:
     std::shared_ptr<DiskPrefixCache> TestStore(){return store;}
 """ + persistent_observation + r"""
@@ -156,8 +168,37 @@ int main(){
     assert(!get_request_status_llm_model(0,7,"req-reused",buffer,2));
     assert(get_request_status_llm_model(0,7,"req-reused",buffer,sizeof(buffer)));
     assert(std::string(buffer).find("l1_available_tokens=256")!=std::string::npos);
+    assert(fields.count("snapshot_begin_ns")==0); // fields above came from the direct getter
+    const auto encoded=std::string(buffer);
+    assert(encoded.find("snapshot_phase_consistency=stable")!=std::string::npos);
+    assert(encoded.find("l1_snapshot_consistency=all_required_pool_locks_held")!=std::string::npos);
+    assert(encoded.find("ssd_queued_state_bytes=100")!=std::string::npos);
+    model.persistentPrefixCache->TestStore()->impl->v4->statWorks=false;
+    fields=model.GetCacheCapacityObservation();
+    assert(fields.at("ssd_capacity_state")=="stat_failed" && !fields.count("ssd_available_bytes"));
+    model.persistentPrefixCache->TestStore()->impl->v4->statWorks=true;
     UnregisterFastllmPublicRequestId(7);
     assert(!ReadRequestStatus(7,"req-reused",fields));
+
+    BeginFastllmNativeRequest(8);
+    BeginRequestPrefillStatus(8,4096);
+    RegisterFastllmPublicRequestId(8,"req-before-bind");
+    assert(ReadRequestStatus(8,"req-before-bind",fields) && fields.at("phase")=="prefill");
+    const auto generation=fields.at("native_generation");
+    RegisterFastllmPublicRequestId(8,"req-before-bind");
+    assert(ReadRequestStatus(8,"req-before-bind",fields) && fields.at("native_generation")==generation);
+    UnregisterFastllmPublicRequestId(8,"req-before-bind"); // detach while native still active
+    assert(ReadRequestStatus(8,"req-before-bind",fields) && fields.at("observer_detached")=="1");
+    EndFastllmNativeRequest(8); // actual cleanup retires the detached identity
+    assert(!ReadRequestStatus(8,"req-before-bind",fields));
+    BeginFastllmNativeRequest(8);
+    EndFastllmNativeRequest(8); // a short native request may close before public ID bind
+    RegisterFastllmPublicRequestId(8,"req-short");
+    assert(ReadRequestStatus(8,"req-short",fields) && fields.at("phase")=="native_closed");
+    BeginFastllmNativeRequest(8);RegisterFastllmPublicRequestId(8,"req-new-owner");
+    UnregisterFastllmPublicRequestId(8,"req-short");
+    assert(ReadRequestStatus(8,"req-new-owner",fields) && fields.at("phase")=="queued");
+    EndFastllmNativeRequest(8);UnregisterFastllmPublicRequestId(8,"req-new-owner");
     std::puts("REQUEST_STATUS_NATIVE_T0_OK");
 }
 """

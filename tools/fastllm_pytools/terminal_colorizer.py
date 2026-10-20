@@ -58,6 +58,7 @@ _USER_EVENT_FIELDS = {
     ("cache", "cache_result"): {
         "source_tier", "promoted_to", "source_tokens", "effective_reused_tokens",
         "lookup_ms", "restore_ms", "read_mib_s", "restore_tokens_s", "reason",
+        "read_ms", "import_ms", "restore_total_ms", "restore_timing_scope", "restore_ms_scope",
     },
     ("prefill", "prefill"): {"tokens"},
     ("output", "first_token"): {"ttft_ms"},
@@ -77,7 +78,7 @@ _USER_EVENT_FIELDS.update({
     # One raw heartbeat contains native measurements and service capacity.
     # Internal scheduler progress and Python callback diagnostics stay raw/debug.
     ("progress", "request_status"): {
-        "measurement", "phase", "native_interval_tokens_s",
+        "measurement", "phase", "native_interval_tokens_s", "snapshot_kind", "native_status_state",
         "native_rate_state", "prefill_completed_tokens",
         "prefill_total_tokens", "native_output_tokens",
         "l1_capacity_state", "l1_used_tokens", "l1_available_tokens", "l1_total_tokens",
@@ -91,7 +92,8 @@ _USER_EVENT_FIELDS.update({
     ("vision", "vision_encode_begin"): {"images", "video"},
 })
 _USER_ID_FIELDS = {"source", "category", "request", "request_id", "public_request",
-                   "public_request_id", "native_handle", "event"}
+                   "public_request_id", "native_handle", "native_generation", "event",
+                   "timestamp_utc", "snapshot_timestamp_utc"}
 _FIELD_RE = re.compile(
     r"(?<!\S)([A-Za-z_][A-Za-z0-9_]*)=(.*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)")
 _READY_RE = re.compile(r"^INFO:\s+Uvicorn running on ")
@@ -217,7 +219,7 @@ _USER_ZH_LABELS = {
     "L2 cache": "L2 缓存", "SSD cache": "SSD 缓存", "Prefix cache": "前缀缓存",
     "reading": "正在读取", "restoring": "正在恢复", "hit": "命中",
     "MISS": "未命中", "HIT": "命中", "read": "读取速度", "restore": "恢复速度",
-    "restore time": "恢复耗时", "Cache": "缓存", "Uncached": "未命中缓存",
+    "restore time": "恢复耗时", "total restore time": "恢复总耗时", "import time": "导入耗时", "Cache": "缓存", "Uncached": "未命中缓存",
     "Prefill": "预填充", "First token": "首 token 耗时",
     "Native decode": "原生解码", "Native decode average": "平均原生解码速度",
     "Preparing input": "准备输入", "Image processing": "图片处理",
@@ -229,7 +231,7 @@ _USER_ZH_LABELS = {
     "L1 capacity": "L1 容量", "Cache capacity": "缓存容量", "SSD quota": "SSD 配额",
     "capacity unavailable": "容量不可用", "unknown": "未知", "busy": "忙碌",
     "disabled": "已关闭", "unavailable": "不可用", "unsupported": "不支持",
-    "initializing": "初始化中", "ready": "可用", "ok": "成功",
+    "initializing": "初始化中", "queued": "排队中", "stat_failed": "容量采样失败", "ready": "可用", "ok": "成功",
     "Image": "图片", "Video": "视频", "Vision": "视觉",
     "processing started": "开始处理", "processing": "处理耗时",
     "cache restored": "缓存已恢复", "Tool call": "工具调用", "count": "数量",
@@ -328,9 +330,17 @@ class UserTerminalView:
                     line += f" -> {fields['promoted_to']}"
                 output.append(line)
             speed = []
-            for name, title, unit in (("read_mib_s", "read", "MiB/s"),
-                                      ("restore_tokens_s", "restore", "tokens/s"),
-                                      ("restore_ms", "restore time", "ms")):
+            timing_fields = (("read_mib_s", "read", "MiB/s"),
+                             ("restore_tokens_s", "restore", "tokens/s"))
+            if "restore_total_ms" in fields:
+                timing_fields = timing_fields + (("restore_total_ms", "total restore time", "ms"),)
+            elif "import_ms" in fields:
+                timing_fields = timing_fields + (("import_ms", "import time", "ms"),)
+            elif "restore_ms" in fields:
+                # Historical records lack an explicit scope; label only the
+                # actual native import timer, never the total-rate denominator.
+                timing_fields = timing_fields + (("restore_ms", "import time", "ms"),)
+            for name, title, unit in timing_fields:
                 if name in fields and not fields[name].startswith("-"):
                     speed.append(f"{self._text(title)}: {fields[name]} {unit}")
             if speed:
@@ -353,11 +363,14 @@ class UserTerminalView:
             if "ttft_ms" in fields:
                 output.append(f"{self._text('First token')}: {fields['ttft_ms']} ms")
         elif event == "request_status":
+            if fields.get("native_status_state") not in {None, "observed"}:
+                return None
             phase = fields.get("phase", "unknown")
             labels = {"preparing": "Preparing input", "vision": "Image processing",
                       "cache_restore": "Restoring prefix cache", "prefill": "Prefill",
                       "decode": "Native decode", "finishing": "Finishing",
-                      "unknown": "Request active"}
+                      "unknown": "Request active", "queued": "queued",
+                      "native_closed": "Finishing"}
             parts = [self._text(labels.get(phase, "Request active"))]
             if phase == "prefill":
                 if "prefill_completed_tokens" in fields:
@@ -406,7 +419,7 @@ class UserTerminalView:
             configuration_changed = state.get("capacity_configuration") != configuration
             phase_changed = state.get("capacity_phase") != phase
             state_changed = state.get("capacity_states") != capacity_states
-            if phase_changed or state_changed or configuration_changed:
+            if phase_changed or state_changed or configuration_changed or fields.get("snapshot_kind") == "native_release":
                 output.append(self._text("Cache capacity") + " | " + " | ".join(capacity))
             state["capacity_phase"] = phase
             state["capacity_states"] = capacity_states
@@ -447,12 +460,16 @@ class UserTerminalView:
             output.append(self._text("Finished") + (": " + " | ".join(parts) if parts else ""))
             self._requests.pop(key, None)
             self._handles = {h: request for h, request in self._handles.items() if request != key}
-        if time_label:
+        # A logger prefix is emission time. Display the source event/sample
+        # capture timestamp verbatim; do not restamp an older sample as current.
+        observed_stamp = fields.get("snapshot_timestamp_utc") if event == "request_status" else None
+        observed_stamp = observed_stamp or fields.get("timestamp_utc")
+        if observed_stamp:
+            stamp = f"[{observed_stamp}] "
+        elif time_label:
             stamp = f"[{time_label.group(1)}] "
         else:
-            # Native lines carry no logger prefix; copy their raw UTC field.
-            native_stamp = re.search(r"timestamp_utc=(\S+)", original)
-            stamp = f"[{native_stamp.group(1)}] " if native_stamp else ""
+            stamp = ""
         return "".join(prefix + stamp + line + "\n" for line in output) or None
 
 

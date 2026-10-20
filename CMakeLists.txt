@@ -2386,8 +2386,15 @@ endif()
 if (USE_IVCOREX)
     set(BUILD_INFO_USE_IVCOREX "true")
 endif()
+# Provenance is recorded at configure time; runtime does not invoke Git.
+execute_process(COMMAND git rev-parse HEAD WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                OUTPUT_VARIABLE FASTLLM_BUILD_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if (NOT FASTLLM_BUILD_COMMIT)
+    set(FASTLLM_BUILD_COMMIT "unknown")
+endif()
+string(TIMESTAMP FASTLLM_BUILD_CONFIGURED_UTC "%Y-%m-%dT%H:%M:%SZ" UTC)
 file(WRITE ${CMAKE_BINARY_DIR}/build_info.json
-"{\n  \"USE_CUDA\": ${BUILD_INFO_USE_CUDA},\n  \"USE_ROCM\": ${BUILD_INFO_USE_ROCM},\n  \"USE_NUMAS\": ${BUILD_INFO_USE_NUMAS},\n  \"USE_TFACC\": ${BUILD_INFO_USE_TFACC},\n  \"USE_TOPS\": ${BUILD_INFO_USE_TOPS},\n  \"USE_IVCOREX\": ${BUILD_INFO_USE_IVCOREX}\n}\n")
+"{\n  \"source_commit\": \"${FASTLLM_BUILD_COMMIT}\",\n  \"configured_utc\": \"${FASTLLM_BUILD_CONFIGURED_UTC}\",\n  \"cuda_architectures\": \"${CMAKE_CUDA_ARCHITECTURES}\",\n  \"USE_CUDA\": ${BUILD_INFO_USE_CUDA},\n  \"USE_ROCM\": ${BUILD_INFO_USE_ROCM},\n  \"USE_NUMAS\": ${BUILD_INFO_USE_NUMAS},\n  \"USE_TFACC\": ${BUILD_INFO_USE_TFACC},\n  \"USE_TOPS\": ${BUILD_INFO_USE_TOPS},\n  \"USE_IVCOREX\": ${BUILD_INFO_USE_IVCOREX}\n}\n")
 
 if (${CMAKE_HOST_WIN32})
     add_custom_command(

@@ -296,6 +296,8 @@ public:
     // S2-5a：control.log 的**真实物理占用字节数**（此前 CapacityStatus 拿 live 冒充
     // physical）。这是给 S2-5b 分段落盘预留的接口，本期只做单文件；只读、不做读侧收尾。
     uint64_t PhysicalBytes() const;
+    // Checked read-only diagnostic path: stat failure must never become zero use.
+    bool ObservePhysicalBytes(uint64_t &bytes, std::string &error) const;
     // P3 修复 B（2026-10-01）：已受理但未持久化的在途字节（保守上界；只读诊断/预算用）。
     uint64_t InFlightBytes() const;
     // §保最新（2026-10-01，2026-10-05 修正语义）：**只归还主机额度（会计），不丢弃作业**。
