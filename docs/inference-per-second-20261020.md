@@ -81,3 +81,10 @@
 
 - 本文不构成旧缓存可安全重建的证明，也不证明所有分支功能已合并到 master。
 - 资源采样使用 `nvidia-smi` 子进程（环境无 pynvml），每秒一次、单例共享。
+
+## 8. 2026-10-20 13:48 全新缓存实机验证
+
+- 环境：全新空缓存 `SSD/dev-20261020T054632Z`，服务 pid 1162544，8080 ready，RSS 6.5 GB。
+- `测试/.../text_long.json`：3.72 s，prompt 5366、output 128、cached 5248。
+- `测试/3.png`：prompt 1551、output 20，输出“一位金发短发的女性身着黑色西装外套和白色衬衫，手持文件夹，站在书架前。”
+- 终端每秒行：`Callback | 1.000s | 0 events | ... | rss 6969 MiB | host avail 52383 MiB | load1 4.91 | gpu 100 %`，带时间戳；`user.log` 已生成（56,953 B）。
