@@ -1,3 +1,5 @@
+> **2026-10-20 用户实测准确性核查：** [9b4b9dca计量核查](request-metric-accuracy-9b4b9dca-20261020.md)。主要token/30项速率复算一致，但SSD恢复耗时标签、收尾伪“容量不可用”、最近块速度口径和容量快照刷新存在已确认缺口，未修复；不能宣称全部显示准确。仅日志/源码核查，无新请求或产品改动。
+
 > **2026-10-20 最新 user 显示交付：** [终端精简与 en/zh 切换](user-terminal-compact-20261020.md)，代码23928787。68项CPU/CLI/实际raw回放通过；资源诊断全部留debug/raw，user每秒仅阶段/速度/token，容量另行。新增 --user-language en|zh，仅user固定标签生效。新独立显示脚本 build/user-view-compact-20261020-r1/terminal_colorizer.py；原生库4d7a66bb保持，运行实例未切换。
 
 > **2026-10-20 首批修复已交付（未部署）：** [实现、验收与构建收据](inference-status-capacity-repair-20261020.md)。主实现 742a2fda，修正 777f0cb9；CPU/T0 范围通过（首轮夹具失败与定向复核均保留），新 build/inference-status-repair-20261020-r1 构建/165 文件/SM75/依赖/ABI 通过。库 SHA256 4d7a66bb…3dd75102。8080 最近无监听，本轮无启停/推理；真实 GPU/性能待用户实测。下面横幅为历史阶段。
