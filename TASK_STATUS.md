@@ -157,3 +157,19 @@ user/debug共用同一采集和事件schema；user不另建计时、内存采样
 代码1123e040已在新目录 `/mnt/nvme/LLM/0925/build/startup-phase-heartbeat-20261020T022647486054Z` 完成后台SM75/-j36构建，退出0、Built target fastllm_tools、error行0，编译器进程峰值66；165项打包文件逐项与源码一致、动态依赖无缺失、实际库仅SM75。库SHA256 `f478299853c367c0ce1d80a0d0d46b7d28dc4baaee21591be9ff570b607c7c65`。76项联合CPU检查零失败/零跳过，收据 `STARTUP-JOINT-CPU-RESULT.json`、`STARTUP-BUILD-RESULT.json`、`STARTUP-ARTIFACT-ACCEPTANCE.json` 均在 `logs/warmup-stall-inspect-20261020T021354051262Z`。
 
 启动raw每秒采集是user/debug共同事实源；终端没有新增采样或推算。启动前保留原文不着色；请求阶段仍是debug/raw严格投影。默认off不创建状态线程，原NDJSON单独维持既有行为。状态和内存显示已实现并通过本批CPU/产物检查；未启动模型、未部署、未发GPU请求，不能宣称真实启动/全部功能/性能验收通过。之前PID563449主机OOM及推理卡死都未确认解决；用户当前要求先完成每秒显示，后续不得擅自重启或降低参数试错。master保持5aeae878，旧构建和此前代码提交不覆盖、不回退。
+
+
+## 2026-10-20 用户澄清：每秒显示仅用于推理，部署保持原样
+
+记录时间：2026-10-20T02:47:07.107136+00:00。用户指出启动时出现大量startup_status并明确要求“我要的是在推理时打印”。此前将要求扩大到模型部署每秒采样是代理的范围理解错误；不能以此前新增CPU测试通过作为需求正确的证明。以本节覆盖前文“启动心跳自动启用”的交付指针，原始历史记录保留。
+
+最小修正代码03a74c9a：server入口不再把FASTLLM_OBSERVABILITY_MODE传给StartupProgressReporter；启动观测默认明确off，不继承推理环境变量。原有--startup-progress默认off及用户主动选择的legacyNDJSON行为保留。部署原加载日志原样透传；推理请求的Python准备/native阶段独立每秒phase_status不改。user依旧是共同debug/raw原始事实的严格显示投影，不独立计时、采样或补值。本批没有回退此前请求观测优化，没有修改模型算法/缓存/批量/NUMA或其他默认参数。
+
+一次联合CPU验收77项全部通过，零失败、零跳过（startup14、request11、preparation6、projection29、terminal8、P-State9），其中新增边界用例实际调用抽出的server入口，以真实启动reporter和CPU假加载验证off/user/debug均不创建启动线程或输出且加载原文逐字保留；既有真实一秒请求状态、原始字段/顺序/无ANSI等仍通过。证据 `logs/inference-only-heartbeat-20261020T024449387374Z/JOINT-CPU-RESULT.json`、`joint-cpu.log`。
+
+仍在fix/request-phase-heartbeat-20261020分支，本批不会改master，不启停用户当前服务，不代发GPU请求，不覆盖旧库。全新SM75/-j36后台构建目录 `/mnt/nvme/LLM/0925/build/inference-only-heartbeat-20261020T024449387374Z`，构建状态随后按真实收据补充。现有已启动旧进程不会被源码修改热更新。主机OOM具体分配原因与推理卡死未确认解决，本次仅修正显示范围。
+
+
+## 2026-10-20 仅推理每秒显示修正交付（未部署）
+
+代码03a74c9a；77项联合CPU检查全部通过、零失败零跳过。新目录 `/mnt/nvme/LLM/0925/build/inference-only-heartbeat-20261020T024449387374Z` 后台SM75/-j36构建完成，error行0，165项打包文件与源码一致、依赖无缺失、实际库仅SM75。库SHA256 `705479ac72cfcdad2f519d2b15aec04a4b7f5df684dbaf6d1e18c2bbfd4cb3f3`。收据与原始记录：`logs/inference-only-heartbeat-20261020T024449387374Z/` 下JOINT-CPU-RESULT.json、BUILD-RESULT.json、ARTIFACT-ACCEPTANCE.json。部署时不自动启用每秒状态，原加载输出保留；每秒phase_status限推理请求，user是debug/raw投影。未启停服务或发GPU请求；OOM与卡死未确认修复。master保持5aeae878，此前代码与旧构建不覆盖。
