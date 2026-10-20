@@ -736,6 +736,165 @@ LogClassification ScanControlLog(const char *data, size_t size,
     return LogClassification::Complete;
 }
 
+
+ControlLogReader::~ControlLogReader() {
+    if (fd_ >= 0) close(fd_);
+}
+
+bool ControlLogReader::Open(const std::string &path, std::string &error) {
+    error.clear();
+    if (fd_ >= 0) {
+        close(fd_);
+        fd_ = -1;
+    }
+    size_ = 0;
+    fd_ = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd_ < 0) {
+        // A missing control log is an empty log, not an error.
+        if (errno == ENOENT) return true;
+        return Fail(error, "v4_control_read");
+    }
+    struct stat info {};
+    if (fstat(fd_, &info) != 0) {
+        close(fd_);
+        fd_ = -1;
+        return Fail(error, "v4_control_stat");
+    }
+    size_ = uint64_t(info.st_size);
+    return true;
+}
+
+bool ControlLogReader::ReadAt(uint64_t offset, void *out, size_t bytes,
+                              std::string &error) const {
+    if (bytes == 0) return true;
+    char *destination = static_cast<char *>(out);
+    size_t done = 0;
+    while (done < bytes) {
+        const ssize_t got = pread(fd_, destination + done, bytes - done, off_t(offset + done));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return Fail(error, "v4_control_read");
+        }
+        if (got == 0) return Fail(error, "v4_control_read_short");
+        done += size_t(got);
+    }
+    return true;
+}
+
+bool ControlLogReader::ReadPayload(const ScannedRecord &record, std::string &out,
+                                   std::string &error) const {
+    out.assign(size_t(record.header.payloadBytes), '\0');
+    return ReadAt(record.offset + kRecordHeaderBytes, out.data(), out.size(), error);
+}
+
+namespace {
+std::string HexDigestString(const unsigned char *digest, unsigned int count) {
+    static const char hex[] = "0123456789abcdef";
+    std::string out(size_t(count) * 2, '0');
+    for (unsigned int i = 0; i < count; ++i) {
+        out[2 * i] = hex[(digest[i] >> 4) & 0xF];
+        out[2 * i + 1] = hex[digest[i] & 0xF];
+    }
+    return out;
+}
+
+// Byte-for-byte equivalent of RecordDigestFor/domain digest, computed over a
+// record payload read in bounded chunks instead of a resident whole-log buffer.
+std::string StreamRecordDigest(const ControlLogReader &reader, const RecordHeader &header,
+                               uint64_t payloadOffset, std::string &error) {
+    const char *domain = header.type == kRecordObjectBatch ? "batch" : RecordDomain(header.type);
+    if (domain == nullptr) return "";
+    uint64_t covered = header.payloadBytes;
+    if (header.type == kRecordObjectBatch) {
+        char table[16];
+        if (!reader.ReadAt(payloadOffset, table, sizeof(table), error)) return "";
+        const uint32_t count = GetU32(table);
+        const uint64_t tableBytes = 16ull + uint64_t(count) * 88ull;
+        if (tableBytes > header.payloadBytes) return "";
+        covered = tableBytes;
+    }
+    EVP_MD_CTX *context = EVP_MD_CTX_new();
+    if (context == nullptr) return "";
+    const std::string prefix = std::string("fastllm-prefix-v4:") + domain + ":";
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int digestBytes = 0;
+    bool ok = EVP_DigestInit_ex(context, EVP_sha256(), nullptr) == 1 &&
+              EVP_DigestUpdate(context, prefix.data(), prefix.size()) == 1;
+    std::vector<char> chunk(1u << 20);
+    uint64_t done = 0;
+    while (ok && done < covered) {
+        const size_t want = size_t(std::min<uint64_t>(chunk.size(), covered - done));
+        ok = reader.ReadAt(payloadOffset + done, chunk.data(), want, error);
+        if (!ok) break;
+        ok = EVP_DigestUpdate(context, chunk.data(), want) == 1;
+        done += want;
+    }
+    ok = ok && EVP_DigestFinal_ex(context, digest, &digestBytes) == 1 && digestBytes == 32;
+    EVP_MD_CTX_free(context);
+    if (!ok) return "";
+    return HexDigestString(digest, digestBytes);
+}
+} // namespace
+
+LogClassification ControlLogReader::Scan(std::vector<ScannedRecord> &out, std::string &error) {
+    out.clear();
+    error.clear();
+    uint64_t previous = 0;
+    bool hasPrevious = false;
+    uint64_t cursor = 0;
+    std::vector<char> headerBytes(kRecordHeaderBytes);
+    std::vector<char> tailChunk(1u << 20);
+    while (cursor < size_) {
+        const uint64_t remaining = size_ - cursor;
+        if (remaining < kRecordHeaderBytes) return LogClassification::UncommittedTail;
+        std::string readError;
+        if (!ReadAt(cursor, headerBytes.data(), kRecordHeaderBytes, readError)) {
+            return LogClassification::UncommittedTail;
+        }
+        RecordHeader header;
+        std::string decodeError;
+        if (!DecodeRecordHeader(headerBytes.data(), kRecordHeaderBytes, header, decodeError)) {
+            if (decodeError == "v4_record_header_short") return LogClassification::UncommittedTail;
+            if (decodeError == "v4_record_magic") {
+                // A zero-filled tail is a preallocated/short-written region, not
+                // corruption; anything else is ambiguous and fails closed.
+                bool allZero = true;
+                uint64_t scan = cursor;
+                while (allZero && scan < size_) {
+                    const size_t want = size_t(std::min<uint64_t>(tailChunk.size(), size_ - scan));
+                    if (!ReadAt(scan, tailChunk.data(), want, readError)) {
+                        return LogClassification::UncommittedTail;
+                    }
+                    for (size_t i = 0; i < want && allZero; ++i) allZero = tailChunk[i] == 0;
+                    scan += want;
+                }
+                if (allZero) return LogClassification::UncommittedTail;
+            }
+            error = decodeError;
+            return LogClassification::CorruptControl;
+        }
+        if (header.physicalBytes > remaining) return LogClassification::UncommittedTail;
+        const std::string digest =
+            StreamRecordDigest(*this, header, cursor + kRecordHeaderBytes, readError);
+        if (digest.empty() || digest != header.digest) {
+            error = "v4_control_record_digest";
+            return LogClassification::CorruptControl;
+        }
+        if (hasPrevious && header.sequence <= previous) {
+            error = "v4_control_sequence";
+            return LogClassification::CorruptControl;
+        }
+        previous = header.sequence;
+        hasPrevious = true;
+        ScannedRecord record;
+        record.header = header;
+        record.offset = cursor;
+        out.push_back(std::move(record));
+        cursor += header.physicalBytes;
+    }
+    return LogClassification::Complete;
+}
+
 namespace {
 std::atomic<uint64_t> g_journalCalls{0}, g_journalBytes{0}, g_journalWriteNs{0}, g_journalSyncNs{0};
 std::atomic<uint64_t> g_journalDirSyncs{0}, g_journalDirSyncNs{0};

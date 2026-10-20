@@ -307,6 +307,29 @@ struct ScannedRecord {
 LogClassification ScanControlLog(const char *data, size_t size,
                                  std::vector<ScannedRecord> &out, std::string &error);
 
+// Streaming control-log reader used by the v4 index rebuild. Memory stays
+// bounded by one record (at most kMaxPackedPayloadBytes) plus the per-record
+// metadata, so recovery does not scale with the control-log size.
+class ControlLogReader {
+public:
+    ControlLogReader() = default;
+    ~ControlLogReader();
+    ControlLogReader(const ControlLogReader &) = delete;
+    ControlLogReader &operator=(const ControlLogReader &) = delete;
+
+    // A missing control log is an empty log, not an error.
+    bool Open(const std::string &path, std::string &error);
+    uint64_t Size() const { return size_; }
+    bool ReadAt(uint64_t offset, void *out, size_t bytes, std::string &error) const;
+    bool ReadPayload(const ScannedRecord &record, std::string &out, std::string &error) const;
+    // Same classification semantics as ScanControlLog, read record by record.
+    LogClassification Scan(std::vector<ScannedRecord> &out, std::string &error);
+
+private:
+    int fd_ = -1;
+    uint64_t size_ = 0;
+};
+
 // Appends one fully formed record (header + payload, physical length aligned)
 // and fdatasyncs before returning. The caller must only publish after this
 // returns true.

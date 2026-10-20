@@ -6771,11 +6771,10 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
             }
             return true;
         };
-        std::string text;
-        if (!prefix_v4::ReadWholeFile(impl->logPath.string(), text, error)) return false;
+        prefix_v4::ControlLogReader logReader;
+        if (!logReader.Open(impl->logPath.string(), error)) return false;
         std::vector<ScannedRecord> records;
-        const LogClassification classification =
-            ScanControlLog(text.data(), text.size(), records, error);
+        const LogClassification classification = logReader.Scan(records, error);
         // A corrupt control log must never be "repaired" by publishing a subset.
         if (classification == LogClassification::CorruptControl) {
             ++impl->rebuildCorrupt;
@@ -6796,13 +6795,13 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                 const uint64_t end = record.offset + record.header.physicalBytes;
                 if (end > goodEnd) goodEnd = end;
             }
-            if (goodEnd < uint64_t(text.size())) {
+            if (goodEnd < logReader.Size()) {
                 std::error_code trimError;
                 std::filesystem::resize_file(impl->logPath, goodEnd, trimError);
                 if (!trimError) {
                     impl->appendBlocked = false;
                     std::fprintf(stderr, "[Prefix SSD] control log torn tail truncated: %llu -> %llu bytes (append unblocked).\n",
-                                 (unsigned long long)text.size(), (unsigned long long)goodEnd);
+                                 (unsigned long long)logReader.Size(), (unsigned long long)goodEnd);
                 } else {
                     std::fprintf(stderr, "[Prefix SSD] control log truncate failed: %s (append stays blocked).\n",
                                  trimError.message().c_str());
@@ -6816,8 +6815,8 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
         uint64_t excludedRoots = 0;
         uint64_t maximum = 0;
         for (const auto &record : records) {
-            const char *payload = text.data() + record.offset + kRecordHeaderBytes;
-            const std::string payloadText(payload, size_t(record.header.payloadBytes));
+            std::string payloadText;
+            if (!logReader.ReadPayload(record, payloadText, error)) return false;
             maximum = std::max(maximum, record.header.sequence);
             if (record.header.type == kRecordObjectBatch) {
                 std::vector<ObjectEntry> entries;
