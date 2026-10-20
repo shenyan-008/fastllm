@@ -2323,6 +2323,7 @@ target_link_libraries(fastllm_tools PRIVATE fastllm)
 # P-State controller and its server integration as explicit build outputs.
 set(FASTLLM_PSTATE_PYTOOLS_DIR "${CMAKE_BINARY_DIR}/tools/ftllm")
 set(FASTLLM_PSTATE_PYTOOLS_OUTPUTS
+    "${FASTLLM_PSTATE_PYTOOLS_DIR}/llm.py"
     "${FASTLLM_PSTATE_PYTOOLS_DIR}/server.py"
     "${FASTLLM_PSTATE_PYTOOLS_DIR}/pstate_controller.py"
     "${FASTLLM_PSTATE_PYTOOLS_DIR}/request_progress.py"
@@ -2332,6 +2333,9 @@ add_custom_command(
     OUTPUT ${FASTLLM_PSTATE_PYTOOLS_OUTPUTS}
     COMMAND ${CMAKE_COMMAND} -E make_directory "${FASTLLM_PSTATE_PYTOOLS_DIR}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${FASTLLM_PSTATE_PYTOOLS_DIR}/openai_server"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/llm.py"
+            "${FASTLLM_PSTATE_PYTOOLS_DIR}/llm.py"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/server.py"
             "${FASTLLM_PSTATE_PYTOOLS_DIR}/server.py"
@@ -2348,6 +2352,7 @@ add_custom_command(
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/openai_server/fastllm_completion.py"
             "${FASTLLM_PSTATE_PYTOOLS_DIR}/openai_server/fastllm_completion.py"
     DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/llm.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/server.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/pstate_controller.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/request_progress.py"

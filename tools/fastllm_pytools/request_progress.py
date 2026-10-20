@@ -44,12 +44,13 @@ def _positive(value: object) -> float | None:
 
 
 class _ResourceSampler:
-    """One process/host/GPU snapshot per second, shared by all live requests."""
+    """Shared process/host/service-GPU observations; no per-request GPU query."""
 
     def __init__(self, interval_s: float = 1.0) -> None:
         self._interval = interval_s
         self._lock = threading.Lock()
         self._values: dict[str, str] = {}
+        self._sampled_at: float | None = None
         self._started = False
         self._stop = threading.Event()
 
@@ -61,11 +62,38 @@ class _ResourceSampler:
         threading.Thread(target=self._loop, name="fastllm-resource-sampler", daemon=True).start()
 
     def _loop(self) -> None:
-        while not self._stop.wait(self._interval):
+        while not self._stop.is_set():
+            started = time.monotonic()
             try:
                 self._sample()
             except Exception:
-                continue
+                pass
+            self._stop.wait(max(0.0, self._interval - (time.monotonic() - started)))
+
+    @staticmethod
+    def _service_gpus(rows: list[list[str]]) -> list[list[str]] | None:
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if visible is None:
+            # No resolved service device scope: do not silently report all GPUs.
+            return None
+        ids = [value.strip() for value in visible.split(",") if value.strip()]
+        if not ids or ids == ["-1"]:
+            return []
+        ordered = sorted(rows, key=lambda row: row[2])
+        selected = []
+        for value in ids:
+            if value.startswith("GPU-"):
+                matches = [row for row in rows if row[1].startswith(value)]
+            elif value.isdigit() and os.environ.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID":
+                index = int(value)
+                matches = ordered[index:index + 1]
+            else:
+                return None  # FASTEST_FIRST numeric ordinals are not NVML indices.
+            if len(matches) != 1:
+                return None
+            if matches[0] not in selected:
+                selected.append(matches[0])
+        return selected
 
     def _sample(self) -> None:
         values: dict[str, str] = {}
@@ -88,30 +116,45 @@ class _ResourceSampler:
                 values["cpu_load1"] = stream.read().split()[0]
         except (OSError, IndexError):
             pass
+        values["gpu_sample_state"] = "unavailable"
         try:
             completed = subprocess.run(
-                ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used",
+                ["nvidia-smi", "--query-gpu=index,uuid,pci.bus_id,utilization.gpu,memory.used",
                  "--format=csv,noheader,nounits"],
-                capture_output=True, text=True, timeout=5, check=False)
-            utils: list[int] = []
-            used = 0
-            for line in completed.stdout.strip().splitlines():
-                parts = [part.strip() for part in line.split(",")]
-                if len(parts) != 2:
-                    continue
-                utils.append(int(parts[0]))
-                used += int(parts[1])
-            if utils:
-                values["gpu_util_max_pct"] = str(max(utils))
-                values["gpu_mem_used_mib"] = str(used)
+                capture_output=True, text=True, timeout=2, check=False)
+            if completed.returncode == 0:
+                rows = [[part.strip() for part in line.split(",")]
+                        for line in completed.stdout.strip().splitlines()]
+                rows = [row for row in rows if len(row) == 5]
+                selected = self._service_gpus(rows)
+                if selected is None:
+                    values["gpu_sample_state"] = "scope_unknown"
+                elif not selected:
+                    values["gpu_sample_state"] = "disabled"
+                else:
+                    utils = [int(row[3]) for row in selected]
+                    values["gpu_util_max_pct"] = str(max(utils))
+                    values["gpu_mem_used_mib"] = str(sum(int(row[4]) for row in selected))
+                    values["gpu_device_indices"] = ",".join(row[0] for row in selected)
+                    values["gpu_scope"] = "service_visible_devices"
+                    values["gpu_sample_state"] = "ok"
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
         with self._lock:
             self._values = values
+            self._sampled_at = time.monotonic()
 
     def snapshot(self) -> dict[str, str]:
         with self._lock:
-            return dict(self._values)
+            values = dict(self._values)
+            sampled_at = self._sampled_at
+        if sampled_at is None:
+            values["resource_sample_state"] = "pending"
+        else:
+            age = max(0.0, time.monotonic() - sampled_at)
+            values["resource_sample_age_ms"] = f"{age * 1000:.0f}"
+            values["resource_sample_state"] = "fresh" if age <= 2.5 else "stale"
+        return values
 
 
 _SAMPLER = _ResourceSampler()
@@ -135,6 +178,7 @@ class RequestProgressReporter:
     mode: str | None = None
     sequence_provider: Callable[[], int] | None = None
     emit_cache_events: bool = True
+    status_provider: Callable[[], Mapping[str, object] | None] | None = None
     _started_at: float = field(init=False)
     _last_report: float = field(init=False)
     _last_output_tokens: int = field(default=0, init=False)
@@ -348,6 +392,8 @@ class RequestProgressReporter:
             return self._maybe_locked(now=now, force=force)
 
     def _maybe_locked(self, *, now: float | None = None, force: bool = False) -> bool:
+        if not self.enabled:
+            return False
         now = self.clock() if now is None else now
         elapsed = now - self._last_report
         if not force and elapsed < self.interval_s:
@@ -394,6 +440,25 @@ class RequestProgressReporter:
         if gpu_mem is not None:
             fields["gpu_mem_used_mib"] = gpu_mem
         self._event("progress", "progress", **fields)
+        # This raw event is the sole per-second user status source. Callback
+        # diagnostics above remain complete in raw/debug, outside the user view.
+        status: dict[str, object] = {
+            "measurement": "native_status_snapshot",
+            "phase": "unknown",
+            "native_rate_state": "pending",
+            "l1_capacity_state": "unavailable",
+            "l2_capacity_state": "unavailable",
+            "ssd_capacity_state": "unavailable",
+        }
+        if self.status_provider is not None:
+            try:
+                native = self.status_provider()
+                if native:
+                    status.update(native)
+            except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+                status["native_status_state"] = "unavailable"
+        status.update(snapshot)
+        self._event("progress", "request_status", **status)
         self._prefill_tokens = 0
         self._last_output_tokens = self._output_tokens
         self._last_report = now

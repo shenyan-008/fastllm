@@ -74,28 +74,23 @@ _USER_EVENT_FIELDS = {
     },
 }
 _USER_EVENT_FIELDS.update({
-    # The native scheduler emits one progress event per second per request.
-    # Every displayed value below already exists in that same event; this
-    # whitelist only selects fields, it never derives or re-measures them.
-    ("progress", "progress"): {
-        "phase", "elapsed_s", "prefill_interval_tokens_s", "committed_interval_tokens_s",
-        "l1_reused_tokens", "l2_reused_tokens", "l3_reused_tokens",
-        "effective_reused_tokens", "prefix_lookup_ms", "prefix_restore_ms",
-        "ssd_read_mib_s", "ssd_restore_tokens_s", "vision_ssd_load_mib_s",
-        # Python callback interval measurement, labelled separately from the
-        # native scheduler window and never merged into it.
-        "measurement", "callback_events", "python_callback_events_s",
-        "reported_prefill_tokens", "cached_input_tokens", "missed_input_tokens",
-        "observed_output_tokens", "python_callback_tokens_s",
-        # Shared process/host/GPU sampler values, produced by the same raw event.
-        "proc_rss_mib", "host_mem_available_mib", "cpu_load1",
-        "gpu_util_max_pct", "gpu_mem_used_mib",
+    # One raw heartbeat contains native measurements and service capacity.
+    # Internal scheduler progress and Python callback diagnostics stay raw/debug.
+    ("progress", "request_status"): {
+        "measurement", "phase", "native_interval_tokens_s", "native_interval_ms",
+        "native_rate_state", "native_sample_age_ms", "prefill_completed_tokens",
+        "prefill_total_tokens", "native_output_tokens",
+        "l1_capacity_state", "l1_used_tokens", "l1_available_tokens", "l1_total_tokens",
+        "l2_capacity_state", "l2_used_gib", "l2_available_gib", "l2_limit_gib",
+        "ssd_capacity_state", "ssd_used_gib", "ssd_available_gib", "ssd_limit_gib",
+        "proc_rss_mib", "host_mem_available_mib", "gpu_sample_state",
+        "gpu_device_indices", "gpu_util_max_pct", "gpu_mem_used_mib",
+        "resource_sample_state", "resource_sample_age_ms",
     },
     ("prefill", "prefill_summary"): {"missed_input_tokens", "prefill_tokens"},
     ("prefill", "prefill_speed"): {"prefill_tokens", "elapsed_ms", "prefill_tokens_s"},
-    ("decode", "native_decode"): {"native_decode_tokens", "native_tokens_s", "elapsed_ms"},
     ("output", "native_first_token"): {"ttft_ms"},
-    ("output", "native_generation_summary"): {"native_rate_available"},
+    ("output", "native_generation_summary"): {"native_rate_available", "native_average_tokens_s"},
     ("vision", "vision_encode_begin"): {"images", "video"},
 })
 _USER_ID_FIELDS = {"source", "category", "request", "request_id", "public_request",
@@ -270,9 +265,9 @@ class UserTerminalView:
             l1 = fields.get("l1_resident_tokens")
             l2 = fields.get("l2_host_tokens")
             if l1 is not None:
-                output.append(f"L1 cache: {l1} tokens available")
+                output.append(f"L1 prefix candidate: {l1} tokens")
             if status == "ok" and l2 is not None:
-                output.append(f"L2 cache: {l2} tokens available")
+                output.append(f"L2 prefix candidate: {l2} tokens")
             elif status != "ok":
                 output.append(f"L2 cache: {status}")
             elif l2 is None:
@@ -326,58 +321,78 @@ class UserTerminalView:
         elif event == "native_first_token":
             if "ttft_ms" in fields:
                 output.append(f"First token: {fields['ttft_ms']} ms")
-        elif event == "native_decode":
-            if "native_tokens_s" in fields:
-                output.append(f"Native decode: {fields['native_tokens_s']} tokens/s")
-        elif event == "progress":
-            parts = []
-            if fields.get("source") == "python":
-                # Python callback-interval measurement: a different source from
-                # the native scheduler window and never added to it.
-                details = []
-                if "elapsed_s" in fields:
-                    details.append(f"{fields['elapsed_s']}s")
-                if "callback_events" in fields:
-                    details.append(f"{fields['callback_events']} events")
-                if "python_callback_events_s" in fields:
-                    details.append(f"{fields['python_callback_events_s']} events/s")
-                if "observed_output_tokens" in fields:
-                    details.append(f"output {fields['observed_output_tokens']} tokens")
-                if "python_callback_tokens_s" in fields:
-                    details.append(f"{fields['python_callback_tokens_s']} tokens/s")
-                if details:
-                    parts = ["Callback"] + details
+        elif event == "request_status":
+            phase = fields.get("phase", "unknown")
+            labels = {"preparing": "Preparing input", "vision": "Image processing",
+                      "cache_restore": "Restoring prefix cache", "prefill": "Prefill",
+                      "decode": "Native decode", "finishing": "Finishing",
+                      "unknown": "Request active"}
+            parts = [labels.get(phase, "Request active")]
+            if phase == "prefill":
+                if "prefill_completed_tokens" in fields:
+                    done = fields["prefill_completed_tokens"]
+                    total = fields.get("prefill_total_tokens")
+                    parts.append(done + ("/" + total if total else "") + " tokens completed")
+                if fields.get("native_rate_state") == "fresh" and "native_interval_tokens_s" in fields:
+                    parts.append(fields["native_interval_tokens_s"] + " tokens/s (last completed chunk)")
+                else:
+                    parts.append("speed pending" if fields.get("native_rate_state") != "stale"
+                                 else "speed stale; waiting for completed chunk")
+            elif phase in {"decode", "finishing"}:
+                if fields.get("native_rate_state") == "fresh" and "native_interval_tokens_s" in fields:
+                    parts.append(fields["native_interval_tokens_s"] + " tokens/s")
+                else:
+                    parts.append("speed pending" if fields.get("native_rate_state") != "stale"
+                                 else "speed stale")
+                if "native_output_tokens" in fields:
+                    parts.append(fields["native_output_tokens"] + " output tokens")
+            if "native_interval_ms" in fields and fields.get("native_rate_state") == "fresh":
+                parts.append("window " + fields["native_interval_ms"] + " ms")
+            if fields.get("native_rate_state") == "stale" and "native_sample_age_ms" in fields:
+                parts.append("last measurement " + fields["native_sample_age_ms"] + " ms ago")
+
+            if fields.get("l1_capacity_state") == "ok" and all(
+                    key in fields for key in ("l1_used_tokens", "l1_available_tokens", "l1_total_tokens")):
+                parts.append("L1 used " + fields["l1_used_tokens"] + " / free " +
+                             fields["l1_available_tokens"] + " / total " +
+                             fields["l1_total_tokens"] + " tokens")
             else:
-                phase = fields.get("phase")
-                parts.append("Native" + (" " + phase[:1].upper() + phase[1:] if phase else ""))
-                if "elapsed_s" in fields:
-                    parts.append(f"{fields['elapsed_s']}s")
-                for key, label in (("prefill_interval_tokens_s", "prefill"),
-                                   ("committed_interval_tokens_s", "decode")):
-                    value = fields.get(key)
-                    if value is not None and value not in {"0", "0.0", "0.00"}:
-                        parts.append(f"{label} {value} tokens/s")
-                reused = fields.get("effective_reused_tokens")
-                if reused is not None and reused != "0":
-                    parts.append(f"reused {reused} tokens")
-            if parts:
-                for key, label, unit in (("ssd_read_mib_s", "SSD read", "MiB/s"),
-                                         ("ssd_restore_tokens_s", "SSD restore", "tokens/s"),
-                                         ("vision_ssd_load_mib_s", "vision SSD", "MiB/s")):
-                    value = fields.get(key)
-                    if value is not None and value not in {"0", "0.0", "0.00"}:
-                        parts.append(f"{label} {value} {unit}")
-                for key, label, unit in (("proc_rss_mib", "rss", "MiB"),
-                                         ("host_mem_available_mib", "host avail", "MiB"),
-                                         ("cpu_load1", "load1", ""),
-                                         ("gpu_util_max_pct", "gpu", "%"),
-                                         ("gpu_mem_used_mib", "gpu mem", "MiB")):
-                    value = fields.get(key)
-                    if value is not None:
-                        parts.append(f"{label} {value} {unit}".rstrip())
-                output.append(" | ".join(parts))
+                parts.append("L1 capacity " + fields.get("l1_capacity_state", "unknown"))
+            for tier, label in (("l2", "L2"), ("ssd", "SSD quota")):
+                state_key = tier + "_capacity_state"
+                free_key, limit_key = tier + "_available_gib", tier + "_limit_gib"
+                if fields.get(state_key) in {"ok", "ready", "capacity_unavailable"} and all(
+                        key in fields for key in (free_key, limit_key)):
+                    parts.append(label + " free " + fields[free_key] + " / " + fields[limit_key] + " GiB")
+                    if fields[state_key] == "capacity_unavailable":
+                        parts.append(label + " capacity unavailable")
+                else:
+                    parts.append(label + " " + fields.get(state_key, "unknown"))
+
+            resource_state = fields.get("resource_sample_state", "pending")
+            if resource_state == "fresh":
+                for key, label in (("proc_rss_mib", "Process RAM"),
+                                   ("host_mem_available_mib", "Host available RAM")):
+                    if key in fields:
+                        parts.append(label + " " + fields[key] + " MiB")
+                if fields.get("gpu_sample_state") == "ok":
+                    if "gpu_device_indices" in fields:
+                        parts.append("GPUs " + fields["gpu_device_indices"])
+                    if "gpu_util_max_pct" in fields:
+                        parts.append("GPU max " + fields["gpu_util_max_pct"] + " %")
+                    if "gpu_mem_used_mib" in fields:
+                        parts.append("GPU memory total " + fields["gpu_mem_used_mib"] + " MiB")
+                else:
+                    parts.append("GPU " + fields.get("gpu_sample_state", "unknown"))
+            else:
+                parts.append("Resources " + resource_state)
+            if "resource_sample_age_ms" in fields:
+                parts.append("resource sample age " + fields["resource_sample_age_ms"] + " ms")
+            output.append(" | ".join(parts))
         elif event == "native_generation_summary":
-            if fields.get("native_rate_available") == "0":
+            if fields.get("native_rate_available") == "1" and "native_average_tokens_s" in fields:
+                output.append("Native decode average: " + fields["native_average_tokens_s"] + " tokens/s")
+            elif fields.get("native_rate_available") == "0":
                 output.append("Native decode: unknown")
         elif event == "vision_encode_begin":
             state["kind"] = {"0": "Image", "1": "Video"}.get(fields.get("video"), "Vision")

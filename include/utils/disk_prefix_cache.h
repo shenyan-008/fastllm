@@ -153,6 +153,7 @@ public:
     void PutMetadata(const std::string &key, const Json &value);
     Json GetMetadata(const std::string &key) const;
     Json CapacityStatus() const;
+    Json CapacityObservation() const; // No actor drain, write or index rebuild.
     // Metadata invalidation after a durable ERASE and catalog retirement. Each
     // cache instance subscribes independently to its shared canonical store.
     // Called on the CommitActor without an actor-queue mutex or SQL transaction;

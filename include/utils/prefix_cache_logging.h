@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <atomic>
+#include "utils/request_status.h"
 
 namespace fastllm {
 
@@ -95,11 +96,14 @@ inline void RegisterFastllmPublicRequestId(uint64_t nativeHandle, const char *pu
     if (publicId == nullptr || publicId[0] == '\0') return;
     std::lock_guard<std::mutex> guard(FastllmPublicRequestIdsMutex());
     FastllmPublicRequestIds()[nativeHandle] = publicId;
+    if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off)
+        RegisterRequestStatus(nativeHandle, publicId);
 }
 
 inline void UnregisterFastllmPublicRequestId(uint64_t nativeHandle) {
     std::lock_guard<std::mutex> guard(FastllmPublicRequestIdsMutex());
     FastllmPublicRequestIds().erase(nativeHandle);
+    RemoveRequestStatus(nativeHandle);
 }
 
 inline std::string FastllmPublicRequestId(uint64_t nativeHandle) {
@@ -163,6 +167,12 @@ inline void PrefixCacheDebug(const char *format, ...) {
 inline void FastllmEvent(const char *category, uint64_t requestId,
                          const char *event, const char *format = nullptr, ...) {
     if (GetFastllmObservabilityMode() == FastllmObservabilityMode::Off) return;
+    if (event != nullptr) {
+        const std::string name(event);
+        if (name == "vision_encode_begin") SetRequestStatusPhase(requestId, "vision");
+        else if (name == "vision_encode_end") SetRequestStatusPhase(requestId, "preparing");
+        else if (name == "cache_restore_begin") SetRequestStatusPhase(requestId, "cache_restore");
+    }
     // User is a terminal projection of the complete debug/raw stream.
     static std::mutex mutex;
     std::lock_guard<std::mutex> guard(mutex);

@@ -38,6 +38,11 @@ namespace fastllm {
         auto &m = context->nativeGeneration;
         if (prompt) {
             m.Prefill(std::max(0, tokens), beginNs, endNs, visionNs);
+            BeginRequestPrefillStatus(context->requestId,
+                std::max(0, context->inputTokens - context->cacheLen));
+            const uint64_t observedBegin = endNs > beginNs && visionNs < endNs - beginNs
+                ? beginNs + visionNs : endNs;
+            RecordRequestPrefillStatus(context->requestId, m.prefillTokens, observedBegin, endNs);
             if (!partial) {
                 m.Ready(FastllmObservationTimestampNs());
                 if (!m.prefillReported) {
@@ -57,10 +62,14 @@ namespace fastllm {
                                      double(m.prefillTokens) * 1e9 / double(m.prefillElapsedNs));
                     }
                     m.prefillReported = true;
+                    RecordRequestDecodeStatus(context->requestId, m.generatedTokens, 0,
+                                              m.generationStartNs, m.generationStartNs, false);
                 }
             }
         } else {
             m.DecodeEnd(endNs);
+            RecordRequestDecodeStatus(context->requestId, m.generatedTokens, m.decodeTokens,
+                                      m.generationStartNs, endNs, context->isEnding);
             if (m.HasDecodeRate() && (context->isEnding || endNs - m.lastReportNs >= 1000000000ULL)) {
                 FastllmEvent("decode", context->requestId, "native_decode",
                              "measurement=committed_tokens_after_prefill timing_scope=post_prefill_native_generation "
@@ -84,9 +93,9 @@ namespace fastllm {
         if (context->isEnding && !m.finishedReported) {
             FastllmEvent("output", context->requestId, "native_generation_summary",
                          "generated_tokens=%llu prefill_generated_tokens=%llu native_decode_tokens=%llu "
-                         "counter_source=committed_output_queue native_rate_available=%d",
+                         "counter_source=committed_output_queue native_rate_available=%d native_average_tokens_s=%.3f",
                          (unsigned long long)m.generatedTokens, (unsigned long long)m.prefillGeneratedTokens,
-                         (unsigned long long)m.decodeTokens, m.HasDecodeRate() ? 1 : 0);
+                         (unsigned long long)m.decodeTokens, m.HasDecodeRate() ? 1 : 0, m.DecodeTokensPerSecond());
             m.finishedReported = true;
         }
     }

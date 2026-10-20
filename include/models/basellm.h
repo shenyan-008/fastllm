@@ -503,6 +503,10 @@ namespace fastllm {
         virtual bool GetResponseStatistics(int handleId, int &cachedInputTokens,
                                            int &missedInputTokens, int &outputTokens);
         virtual bool GetResponseObservation(int handleId, ResponseObservation &observation);
+        virtual std::map<std::string, std::string> GetCacheCapacityObservation() {
+            return {{"l1_capacity_state", "unsupported"}, {"l2_capacity_state", "unsupported"},
+                    {"ssd_capacity_state", "unsupported"}};
+        }
 
         virtual void AbortResponse(int handleId); // 中断handleId的请求
 

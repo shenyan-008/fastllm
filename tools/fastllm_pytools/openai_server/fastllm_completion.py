@@ -3373,6 +3373,8 @@ class FastLLmCompletion:
         native_handle=handle,
         mode=observability_mode(),
         sequence_provider=provider if callable(provider) else None,
+        status_provider=(lambda: self.model.get_request_status(handle, request_id))
+            if callable(getattr(self.model, "get_request_status", None)) else None,
         # Native cache_result is the authoritative user event. Python keeps
         # the statistics for completion/usage but must not duplicate it.
         emit_cache_events=False)

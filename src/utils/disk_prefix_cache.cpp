@@ -2490,6 +2490,17 @@ Json DiskPrefixCache::GetMetadata(const std::string &key) const {
     std::string error; const auto descriptor=Json::parse(query.Text(0),error);
     Check(error.empty(),"cache_metadata_descriptor"); return impl->ParseState(db,descriptor);
 }
+Json DiskPrefixCache::CapacityObservation() const {
+    if (!impl->v4Mode) return Json::object{{"state", "unsupported"}};
+    const uint64_t physical = impl->v4->PhysicalBytes();
+    return Json::object{
+        {"state", physical > impl->limit ? "capacity_unavailable" : "ready"},
+        {"limit_bytes", std::to_string(impl->limit)},
+        {"physical_bytes", std::to_string(physical)},
+        {"inflight_bytes", std::to_string(impl->v4->InFlightBytes())},
+        {"accounting", "physical_control_log"}};
+}
+
 Json DiskPrefixCache::CapacityStatus() const {
     if (impl->v4Mode) {
         // S2-5a：physical_bytes 必须是 control.log 的**真实物理占用**（旧实现把 live 当

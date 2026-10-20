@@ -29,6 +29,8 @@ namespace fastllm {
     class Qwen3_5Model: public basellm {
     friend class Qwen35PersistentCache;
     std::shared_ptr<Qwen35PersistentCache> persistentPrefixCache;
+    std::mutex capacityObservationMutex;
+    std::vector<PagedCacheManager*> capacityObservationManagers;
     public:
     std::shared_ptr<Qwen35SpillState> pagedSpillState;
     std::shared_ptr<PrefixCachePageLedger> pagedPageLedger =
@@ -159,6 +161,8 @@ namespace fastllm {
 
         virtual PagedCacheManager* GetPagedKVCacheManager(int layerIndex, bool isKey) const override;
         virtual std::vector<std::pair<int, PagedCacheManager*> > GetPagedKVCacheManagers(int layerIndex, bool isKey) const override;
+        void InitializeCacheCapacityObservation();
+        virtual std::map<std::string, std::string> GetCacheCapacityObservation() override;
         virtual bool TryRecordPagedPrefixCacheExtra(ResponseContext *context) override;
         virtual int QueryPagedPrefixCacheExtra(ResponseContext *context, int maxCachedLen) const override;
         virtual bool RestorePagedPrefixCacheExtra(ResponseContext *context, int cachedLen) const override;

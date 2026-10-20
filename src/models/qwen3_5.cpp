@@ -10416,6 +10416,7 @@ namespace fastllm {
         if (persistentPrefixCache) InitializePersistentPrefixCache();
         else InstallPagedSpillHooks();
         if (persistentPrefixCache) persistentPrefixCache->PrefetchReady();
+        InitializeCacheCapacityObservation();
         _autoFinish.Stop();
         PrintQwen35StartupProfile();
     }
@@ -10582,6 +10583,77 @@ namespace fastllm {
     }
 
     #include "qwen3_5_spill.inc"
+
+    void Qwen3_5Model::InitializeCacheCapacityObservation() {
+        if (GetFastllmObservabilityMode() == FastllmObservabilityMode::Off) return;
+        std::vector<PagedCacheManager*> managers;
+        std::set<PagedCacheManager*> seen;
+        for (int layer = 0; layer < block_cnt; ++layer) {
+            if (Qwen35LayerIsLinearAttention(this, layer)) continue;
+            for (bool key : {true, false}) {
+                auto refs = GetPagedKVCacheManagers(layer, key);
+                if (refs.empty()) return; // Never present a partial layout as total capacity.
+                for (const auto &ref : refs)
+                    if (ref.second && seen.insert(ref.second).second)
+                        managers.push_back(ref.second);
+            }
+        }
+        std::lock_guard<std::mutex> guard(capacityObservationMutex);
+        capacityObservationManagers = std::move(managers);
+    }
+
+    std::map<std::string, std::string> Qwen3_5Model::GetCacheCapacityObservation() {
+        RequestStatusFields fields;
+        std::unique_lock<std::mutex> layout(capacityObservationMutex, std::try_to_lock);
+        if (!layout.owns_lock()) fields["l1_capacity_state"] = "busy";
+        else {
+            std::vector<L1CapacityPageSample> samples;
+            for (auto *manager : capacityObservationManagers) {
+                std::unique_lock<std::mutex> lock(manager->pageIndexLocker, std::try_to_lock);
+                if (!lock.owns_lock()) { fields["l1_capacity_state"] = "busy"; break; }
+                L1CapacityPageSample sample;
+                sample.total = std::max(0, manager->maxPages);
+                sample.ready = std::max(0, manager->FreePageCount());
+                sample.empty = manager->freePages.size();
+                sample.pageLen = std::max(0, manager->pageLen);
+                sample.bytes = manager->GetBytes();
+                samples.push_back(sample);
+            }
+            if (!fields.count("l1_capacity_state")) fields = L1CapacityFields(samples);
+        }
+        // Capacity uses the real pool ledger, never opt-in diagnostic counters.
+        if (!Qwen35L2HostKVEnabled()) fields["l2_capacity_state"] = "disabled";
+        else if (!pagedSpillState) fields["l2_capacity_state"] = "initializing";
+        else {
+            std::unique_lock<std::mutex> lock(pagedSpillState->poolMutex, std::try_to_lock);
+            if (!lock.owns_lock()) fields["l2_capacity_state"] = "busy";
+            else {
+                fields["l2_capacity_state"] = "ok";
+                ByteCapacityFields(fields, "l2", pagedSpillState->bytes,
+                                   Qwen35L2HostKVPoolLimitBytes());
+            }
+        }
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+        if (!persistentPrefixCache || !persistentPrefixCache->store)
+            fields["ssd_capacity_state"] = "disabled";
+        else {
+            try {
+                const auto capacity = persistentPrefixCache->store->CapacityObservation();
+                fields["ssd_capacity_state"] = capacity["state"].string_value();
+                if (fields["ssd_capacity_state"] != "unsupported") {
+                    const uint64_t physical = std::stoull(capacity["physical_bytes"].string_value());
+                    const uint64_t limit = std::stoull(capacity["limit_bytes"].string_value());
+                    ByteCapacityFields(fields, "ssd", physical, limit);
+                    fields["ssd_accounting"] = capacity["accounting"].string_value();
+                    fields["ssd_inflight_bytes"] = capacity["inflight_bytes"].string_value();
+                }
+            } catch (const std::exception &) { fields["ssd_capacity_state"] = "unavailable"; }
+        }
+#else
+        fields["ssd_capacity_state"] = "disabled";
+#endif
+        return fields;
+    }
 
     bool Qwen3_5Model::TryRecordPagedPrefixCacheExtra(ResponseContext *context) {
     // 【最快可用·关键修正 2026-10-04】门槛必须早于"做快照"。
@@ -25120,6 +25192,11 @@ namespace fastllm {
                 std::set<int> gpuTokenHandoffSpeculatedHandles;
                 const uint64_t nativeStepBeginNs = GetFastllmObservabilityMode() == FastllmObservabilityMode::Off ? 0 : FastllmObservationTimestampNs();
                 const uint64_t nativeVisionBeforeNs = singleContext ? singleContext->nativeGeneration.visionElapsedNs : 0;
+                if (nativeStepBeginNs && selectedIsPrompt) {
+                    for (auto *ctx : tokenContexts)
+                        if (ctx) BeginRequestPrefillStatus(ctx->requestId,
+                            std::max(0, ctx->inputTokens - ctx->cacheLen));
+                }
                 bool consumeGpuTokenHandoff = gpuTokenHandoffPending &&
                     !handles.empty() && seqLens.size() == handles.size() &&
                     tokenContexts.size() == handles.size();
@@ -25476,6 +25553,8 @@ namespace fastllm {
                                 }
                             }
                             bool isLastChunk = st + curLen == len;
+                            const uint64_t observationChunkBeginNs =
+                                nativeStepBeginNs ? FastllmObservationTimestampNs() : 0;
                             auto chunkStartTime = std::chrono::system_clock::now();
                             Data curInput, curPositionIds;
                             Split(inputIds, 1, st, st + curLen, curInput);
@@ -25625,6 +25704,10 @@ namespace fastllm {
                                 std::chrono::duration<double,std::milli>(std::chrono::system_clock::now()-chunkStartTime).count());
 #endif
                             st += curLen;
+                            if (observationChunkBeginNs)
+                                RecordRequestPrefillStatus(singleContext->requestId,
+                                    singleContext->nativeGeneration.prefillTokens + st,
+                                    observationChunkBeginNs, FastllmObservationTimestampNs());
                             int cachedTokens = longPrefillBaseTokens + st;
                             if (cachedTokens % pageLen == 0) {
                                 singleContext->TryRecordPagedCache(model);
@@ -36739,6 +36822,10 @@ namespace fastllm {
                     // solely to create another checkpoint (FP8/GDN is shape-sensitive).
                     const int curLen = std::min(chunkSize, totalLen - st);
                     const bool isLastChunk = st + curLen == totalLen;
+                    const uint64_t observationChunkBeginNs =
+                        GetFastllmObservabilityMode() != FastllmObservabilityMode::Off && context
+                        ? FastllmObservationTimestampNs() : 0;
+                    if (observationChunkBeginNs) BeginRequestPrefillStatus(context->requestId, totalLen);
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
                     auto persistentChunkStarted = std::chrono::steady_clock::now();
 #endif
@@ -36846,6 +36933,10 @@ namespace fastllm {
                         std::chrono::steady_clock::now()-persistentChunkStarted).count());
 #endif
                     st += curLen;
+                    if (observationChunkBeginNs)
+                        RecordRequestPrefillStatus(context->requestId,
+                            context->nativeGeneration.prefillTokens + st,
+                            observationChunkBeginNs, FastllmObservationTimestampNs());
                     if ((prefixTokens + st) % fastllm::GetPageLen() == 0) {
                         context->TryRecordPagedCache(this);
                     }
@@ -36908,6 +36999,10 @@ namespace fastllm {
                     };
                     std::vector<int> curSeqLens = {curLen};
 
+                    const uint64_t observationChunkBeginNs =
+                        GetFastllmObservabilityMode() != FastllmObservabilityMode::Off && context
+                        ? FastllmObservationTimestampNs() : 0;
+                    if (observationChunkBeginNs) BeginRequestPrefillStatus(context->requestId, totalLen);
                     bool oldIntermediateChunkedPrefill =
                         isIntermediateChunkedPrefill;
                     isIntermediateChunkedPrefill =
@@ -36934,6 +37029,10 @@ namespace fastllm {
                         std::chrono::steady_clock::now()-persistentChunkStarted).count());
 #endif
                     st += curLen;
+                    if (observationChunkBeginNs)
+                        RecordRequestPrefillStatus(context->requestId,
+                            context->nativeGeneration.prefillTokens + st,
+                            observationChunkBeginNs, FastllmObservationTimestampNs());
                     if (context != nullptr && (prefixTokens + st) % fastllm::GetPageLen() == 0) {
                         context->TryRecordPagedCache(this);
                     }

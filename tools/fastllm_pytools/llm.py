@@ -467,6 +467,12 @@ if _unregister_request_observation is not None:
     _unregister_request_observation.argtypes = [ctypes.c_int, ctypes.c_int]
     _unregister_request_observation.restype = None
 
+_get_request_status = getattr(fastllm_lib, "get_request_status_llm_model", None)
+if _get_request_status is not None:
+    _get_request_status.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p,
+                                    ctypes.c_void_p, ctypes.c_int]
+    _get_request_status.restype = ctypes.c_bool
+
 _next_observation_seq = getattr(fastllm_lib, "next_fastllm_observation_seq", None)
 if _next_observation_seq is not None:
     _next_observation_seq.argtypes = []
@@ -3017,6 +3023,16 @@ class model:
             "missed_input_tokens": missed.value,
             "output_tokens": output.value,
         }
+
+    def get_request_status(self, handle, public_request_id):
+        if _get_request_status is None or handle is None:
+            return None
+        buffer = ctypes.create_string_buffer(16384)
+        if not _get_request_status(self.model, handle, str(public_request_id).encode("utf-8"),
+                                   buffer, ctypes.sizeof(buffer)):
+            return None
+        return dict(item.split("=", 1) for item in buffer.value.decode("ascii").split()
+                    if "=" in item)
 
     def register_request_observation(self, handle, public_request_id):
         if _register_request_observation is not None:

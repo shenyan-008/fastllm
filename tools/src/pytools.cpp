@@ -988,6 +988,27 @@ extern "C" {
             static_cast<uint64_t>(static_cast<int64_t>(handleId)));
     }
 
+    DLL_EXPORT bool get_request_status_llm_model(
+            int modelId, int handleId, const char *publicId, char *buffer, int capacity) {
+        if (!publicId || !buffer || capacity <= 0) return false;
+        try {
+            fastllm::RequestStatusFields fields;
+            if (!fastllm::ReadRequestStatus(static_cast<uint64_t>(handleId), publicId, fields))
+                return false;
+            auto model = models.GetModel(modelId);
+            auto cache = model->GetCacheCapacityObservation();
+            fields.insert(cache.begin(), cache.end());
+            std::string encoded;
+            for (const auto &field : fields) {
+                if (!encoded.empty()) encoded += " ";
+                encoded += field.first + "=" + field.second;
+            }
+            if (encoded.size() >= static_cast<size_t>(capacity)) return false;
+            std::memcpy(buffer, encoded.c_str(), encoded.size() + 1);
+            return true;
+        } catch (const std::exception &) { return false; }
+    }
+
     DLL_EXPORT unsigned long long next_fastllm_observation_seq() {
         return static_cast<unsigned long long>(fastllm::FastllmNextObservationSequence());
     }
