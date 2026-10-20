@@ -38,6 +38,9 @@ namespace fastllm {
         auto &m = context->nativeGeneration;
         if (prompt) {
             m.Prefill(std::max(0, tokens), beginNs, endNs, visionNs);
+            SetFastllmRequestPhase(context->requestId, "prefill", "forward_step_completed",
+                                   (int)m.prefillTokens,
+                                   std::max(0, context->inputTokens - context->cacheLen));
             if (!partial) {
                 m.Ready(FastllmObservationTimestampNs());
                 if (!m.prefillReported) {
@@ -61,6 +64,8 @@ namespace fastllm {
             }
         } else {
             m.DecodeEnd(endNs);
+            SetFastllmRequestPhase(context->requestId, "decode", "generation_step_completed",
+                                   (int)m.decodeTokens);
             if (m.HasDecodeRate() && (context->isEnding || endNs - m.lastReportNs >= 1000000000ULL)) {
                 FastllmEvent("decode", context->requestId, "native_decode",
                              "measurement=committed_tokens_after_prefill timing_scope=post_prefill_native_generation "
@@ -88,6 +93,7 @@ namespace fastllm {
                          (unsigned long long)m.generatedTokens, (unsigned long long)m.prefillGeneratedTokens,
                          (unsigned long long)m.decodeTokens, m.HasDecodeRate() ? 1 : 0);
             m.finishedReported = true;
+            FinishFastllmRequestPhase(context->requestId);
         }
     }
 
@@ -579,6 +585,7 @@ namespace fastllm {
         if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off)
             dicts[newId]->nativeGeneration.createdNs = FastllmObservationTimestampNs();
         dicts[newId]->progressLastReport = std::chrono::steady_clock::now();
+        StartFastllmRequestPhase((uint64_t)newId);
         locker.unlock();
         return newId;
     }
@@ -593,6 +600,7 @@ namespace fastllm {
     void ResponseContextDict::RemoveHandle(int handleId) {
         locker.lock();
         if (dicts.find(handleId) != dicts.end()) {
+            FinishFastllmRequestPhase((uint64_t)handleId);
             delete dicts[handleId];
             dicts.erase(handleId);
         }
@@ -2680,8 +2688,20 @@ namespace fastllm {
                         isSingleMultimodal = !singleContext->multimodalInput.empty();
                     }
                 }
+                for (size_t phaseIndex = 0; phaseIndex < tokenContexts.size(); ++phaseIndex) {
+                    const auto *phaseContext = tokenContexts[phaseIndex];
+                    if (phaseContext) SetFastllmRequestPhase(phaseContext->requestId,
+                        phaseContext->curTokens == 0 ? "prefill" : "decode",
+                        "waiting_forward_lock");
+                }
                 dictLocker.unlock();
                 forwardLocker.lock();
+                for (size_t phaseIndex = 0; phaseIndex < tokenContexts.size(); ++phaseIndex) {
+                    const auto *phaseContext = tokenContexts[phaseIndex];
+                    if (phaseContext) SetFastllmRequestPhase(phaseContext->requestId,
+                        phaseContext->curTokens == 0 ? "prefill" : "decode",
+                        "forward_execution");
+                }
 #ifdef USE_CUDA
                 // FastllmCudaClearBigBuffer();
 #endif
@@ -3535,6 +3555,8 @@ namespace fastllm {
         ResponseContext *context = responseContextDict.GetHandle(handleId);
         context->Init(this->block_cnt, this->dataType, this->kvCacheDataType);
         context->inputTokens = (int)inputTokens.size();
+        SetFastllmRequestPhase(context->requestId, "queued", "request_initialization",
+                               0, context->inputTokens);
         context->currentTokens = inputTokens;
         context->allTokens = inputTokens;
         context->prefillRemain = (int)inputTokens.size();
@@ -3628,6 +3650,8 @@ namespace fastllm {
     }
 
     void basellm::AbortResponse(int handleId) {
+        // Observation cleanup must not wait behind a stalled execution lock.
+        FinishFastllmRequestPhase((uint64_t)handleId);
         std::unique_lock<std::mutex> dictLocker(this->dictLocker);
         ResponseContext *context = responseContextDict.GetHandle(handleId);
 

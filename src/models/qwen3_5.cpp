@@ -25088,8 +25088,14 @@ namespace fastllm {
 
             if (!seqLens.empty()) {
                 ResponseContext *singleContext = tokenContexts.empty() ? nullptr : tokenContexts[0];
+                for (auto *phaseContext : tokenContexts)
+                    if (phaseContext) SetFastllmRequestPhase(phaseContext->requestId,
+                        selectedIsPrompt ? "prefill" : "decode", "waiting_forward_lock");
                 dictLocker.unlock();
                 forwardLocker.lock();
+                for (auto *phaseContext : tokenContexts)
+                    if (phaseContext) SetFastllmRequestPhase(phaseContext->requestId,
+                        selectedIsPrompt ? "prefill" : "decode", "forward_execution");
 
                 Data inputIds(DataType::FLOAT32, {1, (int)ids.size()}, ids);
                 Data multimodalAdjustedPositionIds;
@@ -28351,6 +28357,8 @@ namespace fastllm {
         }
         const auto visionStageBegin = std::chrono::steady_clock::now();
         if (context != nullptr) {
+            SetFastllmRequestPhase(context->requestId, "vision_encode",
+                                   isVideo ? "video_features" : "image_features");
             FastllmEvent("vision", context->requestId, "vision_encode_begin",
                          "images=%zu video=%d", rawInputs.size(), isVideo ? 1 : 0);
         }
@@ -29486,6 +29494,7 @@ namespace fastllm {
                 std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - visionStageBegin).count(),
                 totalFeatureCount, visionCacheHits, visionCacheMisses);
+            SetFastllmRequestPhase(context->requestId, "vision_finalize", "restore_executor");
         }
     }
 
@@ -29664,7 +29673,8 @@ namespace fastllm {
     }
 
     void Qwen3_5Model::BuildMultimodalTextEmbeddings(const Data &inputIds,
-                                                   Data &hiddenStates) {
+                                                   Data &hiddenStates,
+                                                   ResponseContext *context) {
         Data idsCpu(inputIds);
         idsCpu.ToDevice(DataDevice::CPU);
         if (idsCpu.dataType != DataType::FLOAT32) {
@@ -29710,6 +29720,8 @@ namespace fastllm {
             Data chunkIds(DataType::FLOAT32, {1, count},
                           std::vector<float>(ids + start, ids + start + count));
             Data embedding;
+            if (context) SetFastllmRequestPhase(context->requestId, "text_embedding",
+                "embedding_lookup", start, tokens);
 #ifdef USE_CUDA
             if (embedDevice >= 0) {
                 Qwen35ScopedGenericExecutor executor("cuda:" + std::to_string(embedDevice));
@@ -29730,6 +29742,8 @@ namespace fastllm {
             }
             memcpy(hiddenStates.cpuData + (size_t)start * rowBytes,
                    embedding.cpuData, (size_t)count * rowBytes);
+            if (context) SetFastllmRequestPhase(context->requestId, "text_embedding",
+                "embedding_lookup", start + count, tokens);
         }
     }
 
@@ -36442,6 +36456,8 @@ namespace fastllm {
                 std::vector<std::vector<int>> itemGrids;
                 EncodeVisualItems({rawImageIt->second[item]}, &grid, false, itemFeatures, itemGrids, &key,
                                   context);
+                if (context) SetFastllmRequestPhase(context->requestId,
+                    "vision_finalize", "copy_feature_rows");
                 itemFeatures.ToDevice(DataDevice::CPU);
                 const int skip = std::max(0, prefixTokens - span.begin);
                 const float *rows = (const float*)itemFeatures.cpuData;
@@ -36526,12 +36542,18 @@ namespace fastllm {
         }
 
         Data hiddenStates;
-        BuildMultimodalTextEmbeddings(inputIds, hiddenStates);
+        if (context) SetFastllmRequestPhase(context->requestId,
+            "text_embedding", "prepare_text_rows", 0, inputIds.dims[1]);
+        BuildMultimodalTextEmbeddings(inputIds, hiddenStates, context);
+        if (context) SetFastllmRequestPhase(context->requestId,
+            "multimodal_merge", "insert_media_features");
         MergeMultimodalFeaturesIntoText(preparedImages ? remainingMmTypes : *mmTypeIt->second[0],
                                        imageEmbeds, videoEmbeds, hiddenStates);
         imageFeatures.FreeSpace();
         videoFeatures.FreeSpace();
 
+        if (context) SetFastllmRequestPhase(context->requestId,
+            "prefill", "prepare_positions");
         Data mropePositionIds;
         mropePositionIds.CopyFrom(*mropeIt->second[0]);
         mropePositionIds.ToDevice(DataDevice::CPU);
@@ -36780,6 +36802,8 @@ namespace fastllm {
                         speculativeDFlashHiddenStates.resize(
                             dflashTargetLayerIds.size());
                     }
+                    if (context != nullptr) SetFastllmRequestPhase(context->requestId,
+                        "prefill", "forward_execution", st, totalLen);
                     try {
                         chunkRet = ForwardGPUWithHiddenStates(
                             1, curInputIds, curAttentionMasks,
@@ -36801,6 +36825,8 @@ namespace fastllm {
                     speculativeCaptureDFlashHiddenStates =
                         oldCaptureDFlashHiddenStates;
                     speculativeCacheOnlyForward = oldCacheOnlyForward;
+                    if (context != nullptr) SetFastllmRequestPhase(context->requestId,
+                        "prefill", "append_draft_state", st + curLen, totalLen);
 
                     if (isLastChunk) {
                         AssertInFastLLM(
@@ -36846,6 +36872,8 @@ namespace fastllm {
                         std::chrono::steady_clock::now()-persistentChunkStarted).count());
 #endif
                     st += curLen;
+                    if (context != nullptr) SetFastllmRequestPhase(context->requestId,
+                        "prefill", "forward_chunk_completed", st, totalLen);
                     if ((prefixTokens + st) % fastllm::GetPageLen() == 0) {
                         context->TryRecordPagedCache(this);
                     }
@@ -36916,6 +36944,8 @@ namespace fastllm {
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
                     auto persistentChunkStarted = std::chrono::steady_clock::now();
 #endif
+                    if (context != nullptr) SetFastllmRequestPhase(context->requestId,
+                        "prefill", "forward_execution", st, totalLen);
                     try {
                         chunkRet = ForwardGPUWithHiddenStates(
                             1, curInputIds, curAttentionMasks,
@@ -36934,6 +36964,8 @@ namespace fastllm {
                         std::chrono::steady_clock::now()-persistentChunkStarted).count());
 #endif
                     st += curLen;
+                    if (context != nullptr) SetFastllmRequestPhase(context->requestId,
+                        "prefill", "forward_chunk_completed", st, totalLen);
                     if (context != nullptr && (prefixTokens + st) % fastllm::GetPageLen() == 0) {
                         context->TryRecordPagedCache(this);
                     }
@@ -36942,6 +36974,8 @@ namespace fastllm {
             }
 
             std::vector <Data*> positionIds = {&mropePositionIds};
+            if (context != nullptr) SetFastllmRequestPhase(context->requestId,
+                "prefill", "forward_execution", 0, inputIds.dims[1]);
             return ForwardGPUWithHiddenStates(
                 1, inputIds, attentionMasks, positionIds, seqLens,
                 pagedPastKeyValues, generationConfigs, lastTokens,
@@ -36960,6 +36994,8 @@ namespace fastllm {
         if (hiddenStates.dataType != this->dataType) {
             ToDataType(hiddenStates, this->dataType);
         }
+        if (context != nullptr) SetFastllmRequestPhase(context->requestId,
+            "prefill", "forward_execution", 0, inputIds.dims[1]);
         return ForwardFromHiddenStates(1, inputIds, attentionMasks, mropePositionIds, seqLens,
                                        pagedPastKeyValues, generationConfigs, lastTokens,
                                        retLogits, hiddenStates, inputIds.dims[1] == 1);

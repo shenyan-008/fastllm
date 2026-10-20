@@ -74,6 +74,9 @@ _USER_EVENT_FIELDS = {
     },
 }
 _USER_EVENT_FIELDS.update({
+    ("progress", "phase_status"): {
+        "phase", "detail", "phase_elapsed_ms", "idle_ms", "completed_tokens", "total_tokens",
+    },
     ("prefill", "prefill_summary"): {"missed_input_tokens", "prefill_tokens"},
     ("prefill", "prefill_speed"): {"prefill_tokens", "elapsed_ms", "prefill_tokens_s"},
     ("decode", "native_decode"): {"native_decode_tokens", "native_tokens_s", "elapsed_ms"},
@@ -244,6 +247,20 @@ class UserTerminalView:
             output.append(f"{category.title()}: {message}")
         elif event == "request_received":
             output.append("Request started" + (f" | ID: {public}" if public else ""))
+        elif event == "phase_status":
+            phase = fields.get("phase", "unknown")
+            line = "Status: " + phase.replace("_", " ")
+            if fields.get("detail"):
+                line += f" | {fields['detail'].replace('_', ' ')}"
+            if "phase_elapsed_ms" in fields:
+                line += f" | elapsed: {fields['phase_elapsed_ms']} ms"
+            if "idle_ms" in fields:
+                line += f" | last update: {fields['idle_ms']} ms ago"
+            if "completed_tokens" in fields:
+                line += f" | completed: {fields['completed_tokens']} tokens"
+            if "total_tokens" in fields:
+                line += f" | total: {fields['total_tokens']} tokens"
+            output.append(line)
         elif event == "cache_candidates":
             status = fields.get("l2_query_status", "unknown")
             l1 = fields.get("l1_resident_tokens")

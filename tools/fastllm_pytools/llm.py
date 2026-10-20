@@ -467,6 +467,13 @@ if _unregister_request_observation is not None:
     _unregister_request_observation.argtypes = [ctypes.c_int, ctypes.c_int]
     _unregister_request_observation.restype = None
 
+_unregister_request_observation_by_id = getattr(
+    fastllm_lib, "unregister_request_observation_by_id_llm_model", None)
+if _unregister_request_observation_by_id is not None:
+    _unregister_request_observation_by_id.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_char_p]
+    _unregister_request_observation_by_id.restype = None
+
 _next_observation_seq = getattr(fastllm_lib, "next_fastllm_observation_seq", None)
 if _next_observation_seq is not None:
     _next_observation_seq.argtypes = []
@@ -3023,7 +3030,15 @@ class model:
             _register_request_observation(
                 self.model, handle, str(public_request_id).encode("utf-8"))
 
-    def unregister_request_observation(self, handle):
+    def unregister_request_observation_by_id(self, handle, public_request_id):
+        if _unregister_request_observation_by_id is not None:
+            _unregister_request_observation_by_id(
+                self.model, handle, str(public_request_id).encode("utf-8"))
+
+    def unregister_request_observation(self, handle, public_request_id=None):
+        if public_request_id is not None:
+            self.unregister_request_observation_by_id(handle, public_request_id)
+            return
         if _unregister_request_observation is not None:
             _unregister_request_observation(self.model, handle)
 
