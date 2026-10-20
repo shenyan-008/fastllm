@@ -1,0 +1,37 @@
+# Debug证据修复实际部署与监控（2026-10-20）
+
+记录时间：2026-10-20T15:51:00.731969+00:00。
+
+## 用户授权与执行
+
+用户最新连续明确命令“现在立刻马上部署并且监控”，覆盖此前仅由用户启动部署的边界，仅授权本次一次部署与监控。先只读查重：8080无监听、无FastLLM服务/显示进程、GPU0–9均无计算进程且显存0，所以没有停止任何旧进程。按已审查DEPLOY-ZH.sh只启动一次，后台不占会话，不代发用户推理请求。
+
+## 已核实运行现场
+
+- 启动日志23:48:55出现Uvicorn ready；8080 LISTEN。
+- launcher284801 / server284807 / colorizer284806。
+- 新构建：build/debug-evidence-repair-20261020-r1/production。
+- 原生5a4b2d04 / Pythonb8e46241。
+- 实际映射新库inode131741574、112907112bytes；SHA256 d28cc597620a4f72a93e9b4822a16dedba663b5e4d383cc93741d90998094e7d。
+- 实际PYTHONPATH与LD_LIBRARY_PATH指向新包，100个Python文件SHA匹配；--mode user --user-language zh；后端观测debug、缓存日志debug、DIRECT_IO0。
+- 原部署TP0–3/draft4/GPU0–4/FP8/L2 16GiB/SSD20261020/PState参数保持。
+- 日志目录：logs/user-deploy-debugrepair-20261020T154610621587450Z-284801/。server.log/raw.log完整底层英文debug，user.log中文投影。
+- 启动核验未见Traceback/CUDA error/OOM。没有助手发起的推理请求，不能称断连实机验收已完成。
+
+## 监控
+
+监控独立后台运行，每5秒、2小时，仅采样不修改服务。资源包括各GPU利用率/显存/计算PID，服务RSS/峰值/匿名页/文件页/swap/IO，主机MemAvailable/Swap/PSI/cgroup OOM，端口；增量关联raw请求阶段/终态，标记终态后心跳与15秒无进度并资源空闲的待查告警。告警不是自动死锁诊断，不自动启停/回退/清缓存。
+
+运行目录：logs/debug-evidence-deploy-20261020T154610584958Z/monitor/，PID与状态以RUNNING-RECEIPT.json/LATEST.json为准。首轮monitor曾误把pstate controller当请求产生空闲告警，原始保留，监控器正在收紧实际请求筛选，服务不受影响。最终修正收据另附，不以误告警诊断服务。
+
+## 验收与保护边界
+
+此次完成实际启动/映射/配置核验；断连后终态、心跳停止、真实GPU推理与性能仍待用户请求。客户端/代理超时来源和插件源码归责未闭环。生产SSD只由本次正常服务按配置打开，无手工清理/重建/恢复；master保持5aeae878，57项历史evidence删除保持未暂存。
+
+原始部署与核验：本次运行目录LAUNCH.json、launcher.log、verification/DEPLOYED-ARTIFACT-VERIFICATION.json；脚本内launch.jsonl和全局actions.jsonl逐项fsync。
+
+## 监控与部署阶段收尾（2026-10-20T15:51:55.482449+00:00）
+
+独立监控已修正控制器事件误分类并连续三轮成功，仅监控进程替换，服务/显示进程未动；原误告警和撤回记录保留。现监控PID289253，每5秒，截止2026-10-20T17:49:14Z（本地10月21日01:49:14）。当前记录真实用户请求0；启动核验通过，推理与断连收尾实机验收仍待用户发起。
+
+最新PID284807/284806、8080与实际库SHA再次核对通过；master仍5aeae878。最终收据 logs/debug-evidence-deploy-20261020T154610584958Z/DEPLOYMENT-RESULT.json。user日志路径 logs/user-deploy-debugrepair-20261020T154610621587450Z-284801/user.log；完整debug为同目录raw.log/server.log。

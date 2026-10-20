@@ -1495,3 +1495,13 @@ T0 结果（357.5 MB 隔离副本，只读）：读取 `load_ms` 基线 478.2 �
 尚未验收：真实GPU请求和性能。客户端/代理为何断连（30d6bbf5约58.885秒）未归责；用户插件注入导致前部系统文本替换有实际token证据，但插件源码未查；内存增长不等于泄漏，未证明OOM。上述事项不能因本次构建通过而关闭。
 
 最终权威收据：logs/debug-evidence-repair-20261020-r1/FINAL-RECEIPT.json、build-artifact/ARTIFACT-RESULT.json、deployment/READY-RECEIPT.json。旧历史表述保留，不以其PID/验收状态覆盖本节。
+
+
+## 2026-10-20 用户授权部署与监控现场
+
+
+## 监控与部署阶段收尾（2026-10-20T15:51:55.482449+00:00）
+
+独立监控已修正控制器事件误分类并连续三轮成功，仅监控进程替换，服务/显示进程未动；原误告警和撤回记录保留。现监控PID289253，每5秒，截止2026-10-20T17:49:14Z（本地10月21日01:49:14）。当前记录真实用户请求0；启动核验通过，推理与断连收尾实机验收仍待用户发起。
+
+最新PID284807/284806、8080与实际库SHA再次核对通过；master仍5aeae878。最终收据 logs/debug-evidence-deploy-20261020T154610584958Z/DEPLOYMENT-RESULT.json。user日志路径 logs/user-deploy-debugrepair-20261020T154610621587450Z-284801/user.log；完整debug为同目录raw.log/server.log。
