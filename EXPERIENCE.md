@@ -122,3 +122,17 @@ EXP|2026-10-19|用户明确落实P-State idle/confirm/poll=5秒、util阈值5%�
 仅实际启动一次；此前端口空闲，未停止其他进程。模型自身加载/warmup属于已授权启动，没有代发任何推理/压测请求。原SSD/20261019缺失后，按用户逐字授权新建空目录；并未恢复旧缓存。启动验收不证明历史文件无损、不证明所有分支功能都在master，也不证明恢复速度/输出正确性/并发全部通过。L1G2cc5ce73和stateful-prefill168e983f仍为保留的未合并分支，不能自动合并或宣称已部署。
 
 本次详细证据：`/mnt/nvme/LLM/0925/logs/canonical-master-rebuild-r2-20261019T232533615525Z/BUILD-RESULT.json`、`JOINT-VERIFICATION.json`、`STARTUP-ACCEPTANCE.json`、`server.log`/`raw.log`/`monitor.jsonl`。首次构建失败证据完整保留，未改写为成功；实际GPU请求与性能验收等待用户。
+
+## 2026-10-21 master 全新构建完成，部署命令待确认
+
+用户已要求新目录重建当前 master，并明确要求先展示完整部署命令、确认后才能部署。本轮构建完成，尚未部署，模型请求0；空转/GPU波动、取消后native不退出及性能回退仍未闭环。
+
+master 固定为 5aeae878cfdd1d2a01ef5c0bc8331ad054a0166d。新构建 /mnt/nvme/LLM/0925/build/master-rebuild-20261021T041505274202Z/production；固定 master 归档到同根/source，排除历史evidence资产，未切换工作区，未恢复/暂存57项删除，未复用旧对象。2026-10-21 12:23:12.602677(+08)完成；SM75、make -j36 fastllm_tools、exit0、error:0、100% target，编译进程峰67。165个包内Python/资源文件逐字节一致，动态依赖无缺失。库SHA256：06594ca4c456fb1510c23749b8b36f9aad6816c230a8cddcc90d8b930cd176ba。
+
+证据 logs/master-rebuild-20261021T041505274202Z/BUILD-RESULT.json、build.log、configure.log、compiler-samples.jsonl、PACKAGED-FILES.json；本次仅构建/静态产物验收，不是模型启动、GPU稳定性或性能验收。
+
+部署必须保留用户原命令：SSD/20261020、DIRECT_IO=0、OBSERVABILITY_MODE=debug、缓存环境/CLI均debug、TP0–3/draft4/GPU0–4、FP8、L2 16GiB、中文user及user/raw/server日志。此前助手自换SSD、debug改user、删中文参数的建议已作废；原始错误文件保留，纠正记录 PREVIOUS-COMMAND-RETRACTION.json。
+
+纯master显示脚本缺少 --user-language/--user-log。待审命令保留全部参数：后端.so/Python使用新master包，仅独立显示器沿用现有最新脚本 build/debug-evidence-stall-ledger-repair-20261021-r1/production/tools/ftllm/terminal_colorizer.py；不混入feature后端。历史master raw的CPU回放exit0、中文user落盘，raw/server逐字节一致且无ANSI；仅此兼容范围通过。
+
+完整待审命令 logs/master-rebuild-20261021T041505274202Z/DEPLOY-COMMAND-FOR-REVIEW.sh，bash -n与固定参数检查通过；尚未执行。必须展示命令并得到用户确认后再部署，不自动续监控或代发请求，旧两请求额度不复用。
