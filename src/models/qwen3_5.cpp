@@ -5277,34 +5277,90 @@ namespace fastllm {
             return dst.cpuData != nullptr;
         }
 
-        static bool Qwen35SnapshotCopyCache(
-                const Data &src,
-                Qwen35LinearPrefixSnapshotCache &dst) {
-            dst.valid = false;
-            dst.multiDevice = src.multiDeviceData && !src.multiDeviceDatas.empty();
-            dst.dataDeviceIds = src.dataDeviceIds;
-            dst.tpLayout = src.tpLayout;
-            dst.tpAxis = src.tpAxis;
-            dst.tpRanges = src.tpRanges;
-            dst.tpGlobalDims = src.tpGlobalDims;
-            dst.dims = src.dims;
-            dst.dataType = src.dataType;
-            dst.transposed = src.isLinearAttentionTransposed;
-            if (dst.multiDevice) {
-                for (auto &it : src.multiDeviceDatas) {
-                    if (it.second == nullptr) {
-                        continue;
-                    }
-                    Data &copied = dst.locals[it.first];
-                    if (!Qwen35SnapshotCopyTensor(*it.second, copied)) {
-                        return false;
-                    }
+        static bool Qwen35SnapshotCopyCaches(
+                const std::vector<std::pair<const Data*,
+                    Qwen35LinearPrefixSnapshotCache*> > &caches) {
+            struct Copy {
+                const Data *source;
+                Data *destination;
+            };
+            std::map<int, std::vector<Copy> > byDevice;
+            std::vector<Copy> hostCopies;
+            // Allocate destination map nodes on the scheduler thread. Workers
+            // only fill distinct Data objects while the source state is held
+            // at this exact token boundary; nothing is valid/published yet.
+            auto append = [&](const Data &source, Data &destination) {
+                if (source.dims.empty()) return false;
+                if (source.dataDevice == DataDevice::CUDA) {
+                    if (source.cudaData == nullptr) return false;
+                    const int device = source.dataDeviceIds.empty()
+                        ? GetPointerDeviceId(source.cudaData)
+                        : source.dataDeviceIds[0];
+                    if (device < 0) return false;
+                    byDevice[device].push_back({&source, &destination});
+                } else {
+                    if (source.cpuData == nullptr) return false;
+                    hostCopies.push_back({&source, &destination});
                 }
-                dst.valid = !dst.locals.empty();
-                return dst.valid;
+                return true;
+            };
+            for (const auto &entry : caches) {
+                if (entry.first == nullptr || entry.second == nullptr) return false;
+                const Data &src = *entry.first;
+                auto &dst = *entry.second;
+                dst.valid = false;
+                dst.multiDevice = src.multiDeviceData && !src.multiDeviceDatas.empty();
+                dst.dataDeviceIds = src.dataDeviceIds;
+                dst.tpLayout = src.tpLayout;
+                dst.tpAxis = src.tpAxis;
+                dst.tpRanges = src.tpRanges;
+                dst.tpGlobalDims = src.tpGlobalDims;
+                dst.dims = src.dims;
+                dst.dataType = src.dataType;
+                dst.transposed = src.isLinearAttentionTransposed;
+                if (dst.multiDevice) {
+                    bool found = false;
+                    for (const auto &local : src.multiDeviceDatas) {
+                        if (local.second == nullptr) continue;
+                        if (!append(*local.second, dst.locals[local.first])) return false;
+                        found = true;
+                    }
+                    if (!found) return false;
+                } else if (!append(src, dst.single)) {
+                    return false;
+                }
             }
-            dst.valid = Qwen35SnapshotCopyTensor(src, dst.single);
-            return dst.valid;
+            for (const auto &copy : hostCopies) {
+                if (!Qwen35SnapshotCopyTensor(*copy.source, *copy.destination)) return false;
+            }
+            std::vector<int> devices;
+            std::vector<const std::vector<Copy>*> copies;
+            for (const auto &entry : byDevice) {
+                devices.push_back(entry.first);
+                copies.push_back(&entry.second);
+            }
+            std::vector<char> copied(devices.size(), 0);
+            auto copyRank = [&](int rank, int device) {
+                (void)device;
+                for (const auto &copy : *copies[rank]) {
+                    if (!Qwen35SnapshotCopyTensor(*copy.source, *copy.destination)) return;
+                }
+                copied[rank] = 1;
+            };
+            // Reuse the existing ordered producer/worker handoff. Every copy
+            // remains synchronous on its own device; overlap only independent
+            // devices. The dispatcher joins all callbacks, including errors,
+            // before this function can publish or let the next forward run.
+            if (devices.size() == 1 || (devices.size() > 1 &&
+                !MultiCudaRunDeviceCallbacks(devices, copyRank))) {
+                for (int rank = 0; rank < (int)devices.size(); ++rank) {
+                    copyRank(rank, devices[rank]);
+                }
+            }
+            if (!std::all_of(copied.begin(), copied.end(),
+                    [](char value) { return value != 0; })) return false;
+            for (const auto &entry : caches) entry.second->valid = true;
+            return true;
         }
 
         static void Qwen35ReleasePagedReferencesNoDuplicate(
@@ -8450,11 +8506,10 @@ namespace fastllm {
             return 0;
         }
 
-        static bool Qwen35SnapshotCopyCache(
-                const Data &src,
-                Qwen35LinearPrefixSnapshotCache &dst) {
-            (void)src;
-            (void)dst;
+        static bool Qwen35SnapshotCopyCaches(
+                const std::vector<std::pair<const Data*,
+                    Qwen35LinearPrefixSnapshotCache*> > &caches) {
+            (void)caches;
             return false;
         }
 
@@ -10809,17 +10864,20 @@ namespace fastllm {
         }
         if (!Qwen35SetSnapshotMatchIdentity(context, *snapshot)) return false;
         snapshot->layers.resize(this->block_cnt);
+        std::vector<std::pair<const Data*, Qwen35LinearPrefixSnapshotCache*> > linearCopies;
+        linearCopies.reserve(this->block_cnt * 2);
         for (int i = 0; i < this->block_cnt; i++) {
             if (!Qwen35LayerIsLinearAttention(this, i)) {
                 continue;
             }
             snapshot->layers[i].linear = true;
-            if (i >= (int)context->pastKeyValues.size() ||
-                !Qwen35SnapshotCopyCache(context->pastKeyValues[i].first, snapshot->layers[i].first) ||
-                !Qwen35SnapshotCopyCache(context->pastKeyValues[i].second, snapshot->layers[i].second)) {
-                return false;
-            }
+            if (i >= (int)context->pastKeyValues.size()) return false;
+            linearCopies.push_back({&context->pastKeyValues[i].first,
+                                    &snapshot->layers[i].first});
+            linearCopies.push_back({&context->pastKeyValues[i].second,
+                                    &snapshot->layers[i].second});
         }
+        if (!Qwen35SnapshotCopyCaches(linearCopies)) return false;
 
         // Full-attention KV enters L2 only on deferred recycle. Keep the
         // matching recurrent/draft state in this snapshot.
