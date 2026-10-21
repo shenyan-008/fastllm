@@ -1,3 +1,5 @@
+> **2026-10-21 最新交接：用户仍报告空转，实机修复未闭环。** [唯一当前完整交接](inference-stall-handoff-20261021.md) · [完整新窗口提示词](inference-stall-next-window-prompt-20261021.md)。旧“已完成/已部署/唯一入口”均为历史。新AI先只读重核，不据旧授权自动运行变更。
+
 > **2026-10-20 用户授权已实际部署：** [新版本部署与监控](debug-evidence-deployment-20261020.md)。23:48:55 ready，8080/server284807/colorizer284806，实际新production库d28cc597…94e7d、native5a4b2d04/Pythonb8e46241已核对。中文user与完整debug日志新目录user-deploy-debugrepair-20261020T154610621587450Z-284801；独立5秒/2小时监控。只启动一次，未停止旧服务（启动前已无服务），未发推理请求，断连实机验收待用户；master未改。下方历史“未部署”状态已过时。
 
 # 请求观测事实与断连生命周期修复（2026-10-20）
@@ -60,3 +62,10 @@
 尚未验收：真实GPU请求和性能。客户端/代理为何断连（30d6bbf5约58.885秒）未归责；用户插件注入导致前部系统文本替换有实际token证据，但插件源码未查；内存增长不等于泄漏，未证明OOM。上述事项不能因本次构建通过而关闭。
 
 最终权威收据：logs/debug-evidence-repair-20261020-r1/FINAL-RECEIPT.json、build-artifact/ARTIFACT-RESULT.json、deployment/READY-RECEIPT.json。旧历史表述保留，不以其PID/验收状态覆盖本节。
+
+
+## 2026-10-21 用户换AI完整交接：空转未闭环
+
+唯一当前入口 docs/inference-stall-handoff-20261021.md；完整提示词 docs/inference-stall-next-window-prompt-20261021.md。用户最新仍报告空转，原故障/性能回退没有完整实机闭环。代码修复/CPU/build/ready不等原卡死根治。
+09:27:28(+08)快照：139495/139496/140878 alive，8080归139495、实际新库d1a88100…40fb489a；六请求API ok/native_closed，用户仍报告客户端空转，需同public ID/时间对齐，不能否认用户或混用旧71839。
+本轮仅只读/全部相关文档/中文本地交接提交，不再代码/构建/启停/推理。下一AI先重核，再由用户指定动作。master5aeae878未改，57历史删除不暂存；完整证据/原失败/权限/监控到期无通知/master未同条件GPU A/B均在当前入口与handoff-current快照。

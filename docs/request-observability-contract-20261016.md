@@ -1,3 +1,5 @@
+> **2026-10-21 最新交接：用户仍报告空转，实机修复未闭环。** [唯一当前完整交接](inference-stall-handoff-20261021.md) · [完整新窗口提示词](inference-stall-next-window-prompt-20261021.md)。旧“已完成/已部署/唯一入口”均为历史。新AI先只读重核，不据旧授权自动运行变更。
+
 # FastLLM 请求观测 off/user/debug 方案、实施计划与验收合同
 
 > 2026-10-19 接续提示：本文正文保留对应时点历史；最新B21真实物理直读结果为124928token、18273.477tokens/s、6836.575ms，20K未达，全局性能无退化未证明。当前现场与执行边界见[request-observability-current-state-20261019.md](request-observability-current-state-20261019.md)，接续使用[request-observability-next-window-prompt-20261019.md](request-observability-next-window-prompt-20261019.md)。历史“当前/未部署/后续自动部署”不构成当前现场或新授权。
@@ -1534,3 +1536,10 @@ API request_finished取消终态不代表已经提交的GPU/native forward可立
 实际生产复现证明不能以CPU低负载作为请求停滞告警前提：nativeCPU约100%单核、GPU全0、token不推进同样必须留痕；旧错误条件已被独立11fixture规则取代，当前monitor140878。API取消也不代表native返回，应保留nativepending及后续排队证据；原始行身份有非法追加Auto时明确拒收/留badline，不拼造新请求ID；日志来源积压/时钟旧则标记source_unreliable，不能伪报精准阶段。
 
 账本ObserveL1超限重复全表扫已actual-header CPU复现并最小有界修复，生产3ae254c1/API139495已ready。功能/源码/CPU/构建/部署和用户复现验收分开，当前真实复现仍待用户。详见cache-ledger-stall-repair-20261021.md最终节。
+
+
+## 2026-10-21 用户换AI完整交接：空转未闭环
+
+唯一当前入口 docs/inference-stall-handoff-20261021.md；完整提示词 docs/inference-stall-next-window-prompt-20261021.md。用户最新仍报告空转，原故障/性能回退没有完整实机闭环。代码修复/CPU/build/ready不等原卡死根治。
+09:27:28(+08)快照：139495/139496/140878 alive，8080归139495、实际新库d1a88100…40fb489a；六请求API ok/native_closed，用户仍报告客户端空转，需同public ID/时间对齐，不能否认用户或混用旧71839。
+本轮仅只读/全部相关文档/中文本地交接提交，不再代码/构建/启停/推理。下一AI先重核，再由用户指定动作。master5aeae878未改，57历史删除不暂存；完整证据/原失败/权限/监控到期无通知/master未同条件GPU A/B均在当前入口与handoff-current快照。
