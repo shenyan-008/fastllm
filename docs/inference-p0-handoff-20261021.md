@@ -244,12 +244,22 @@
 4. P0-3：块边界 0% 与 L3 恢复 6s 的定位。
 5. 省空间可选：存档间隔 8K/16K（代价冷恢复 3–5 秒）；FP16→FP8 需精度对比。
 
-### 16.9 纪律（不变）
+### 16.9 部署命令
+
+完整命令见 `docs/inference-p0-next-window-prompt-20261022.md` 第 6 节。要点：
+
+- `FASTLLM_BUILD=/mnt/nvme/LLM/0925/build/quiet-idle-20261021T2225Z/production`；
+- `FASTLLM_RUN` 必须**每次新目录**（本现场同一目录被 6 次启动复用，日志 146 MB）；
+- `logs/final-deploy-20261021/DEPLOY-PRODUCTION-0-4.sh` 第 5 行仍指向旧 `inference-p0-20261021T2140Z`，**直接执行会用错库**；
+- `DEPLOY-TEST-5-9.sh` 同样指向旧库，且用 `SSD/20261021-p0-test` + `--port 18081`；
+- 停服务只用 SIGTERM，先按「端口 + GPU 组 + 完整命令行」三重确认并打印 PID。
+
+### 16.10 纪律（不变）
 
 - 禁宽匹配 pgrep/killall；kill 前按端口+GPU 组+完整命令行三重确认并先打印 PID。
 - forward 块循环禁 break。
 - 复现必须图+文（`测试/3.png` + `测试/prompt.txt`）。
-- 不跑 147K/256K 长跑定位；构建只进 `build/<新目录>`，-j30，显式 SM75；日志只进 `logs`。
+- 不跑 147K/256K 长跑定位；新构建默认只进 `build/<新目录>`，-j30，显式 SM75；本轮经用户确认、服务已停且备份后做了一次**原地增量构建**（例外，见 16.2）；日志只进 `logs`。
 - 每步先写 `logs/actions.jsonl` + fsync。
 - 生产 0–4 启停/部署必须用户明确指令；停服务只用 SIGTERM。
 
