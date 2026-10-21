@@ -28,3 +28,11 @@
 - 禁宽匹配 pgrep/killall；forward 块循环禁 break；不把 CPU/build/ready 通过写成实机修复。
 - 复现必须图+文（`测试/3.png` + `测试/prompt.txt`）；不跑 147K/256K 长跑做定位。
 - 构建只进 `build/<新目录>`，-j30、显式 SM75；日志只进 `logs`。
+
+
+## 当前推荐部署包与生产状态（2026-10-21 22:40）
+
+- 推荐包：build/quiet-idle-20261021T2225Z/production（lib 2b50db0e，含中断修复/账本修复/诊断/每线程CPU/idle 静音）。
+- 仪器化包（抓卡死用）：build/instrumented-p0-20261021T2150Z/production（lib 35f69c3d，FASTLLM_TRACE_CHECKPOINTS=1）。
+- 生产 0-4 于 22:04 由用户自行部署 build/inference-p0-20261021T2140Z/production（lib 9ec03805，PID 516524，run logs/user-deploy-p0-20261021T140332060183993Z）。
+- 部署命令与原命令只差 FASTLLM_BUILD 一行。
