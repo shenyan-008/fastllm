@@ -5,6 +5,7 @@
 #include "utils.h"
 #include "utils/load_stage_timing.h"
 #include "utils/prefix_cache_logging.h"
+#include "utils/prefill_chunk_profile.h"
 #include "utils/snapshot_prefix_identity.h"
 
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
@@ -36918,6 +36919,16 @@ namespace fastllm {
                     const uint64_t observationChunkBeginNs =
                         GetFastllmObservabilityMode() != FastllmObservabilityMode::Off && context
                         ? FastllmObservationTimestampNs() : 0;
+                    // Real requests only: warmup has no observed creation time.
+                    // Keep the established prefill speed counter unchanged.
+                    PrefillChunkProfile chunkProfile(
+                        context && context->nativeGeneration.createdNs > 0 &&
+                            GetFastllmObservabilityMode() == FastllmObservabilityMode::Debug,
+                        FastllmObservationTimestampNs);
+                    using ProfilePhase = PrefillChunkProfile::Phase;
+                    chunkProfile.MarkAt(ProfilePhase::Begin, observationChunkBeginNs);
+                    const char *profileDraftKind =
+                        seedDFlash ? "dflash" : (seedMtp ? "mtp" : "none");
                     if (observationChunkBeginNs) BeginRequestPrefillStatus(context->requestId, totalLen);
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
                     auto persistentChunkStarted = std::chrono::steady_clock::now();
@@ -36960,6 +36971,7 @@ namespace fastllm {
                         speculativeDFlashHiddenStates.resize(
                             dflashTargetLayerIds.size());
                     }
+                    chunkProfile.Mark(ProfilePhase::TargetBegin);
                     try {
                         chunkRet = ForwardGPUWithHiddenStates(
                             1, curInputIds, curAttentionMasks,
@@ -36976,6 +36988,7 @@ namespace fastllm {
                         releaseDFlashHidden();
                         throw;
                     }
+                    chunkProfile.Mark(ProfilePhase::TargetEnd);
                     speculativeCaptureAllHiddenStates =
                         oldCaptureAllHiddenStates;
                     speculativeCaptureDFlashHiddenStates =
@@ -36988,6 +37001,7 @@ namespace fastllm {
                             "Qwen3.5 multimodal prefill returned no token.\n");
                     }
 
+                    chunkProfile.Mark(ProfilePhase::DraftBegin);
                     if (seedMtp) {
                         std::vector<int> mtpInputTokens(curLen);
                         for (int token = 0; token < curLen; token++) {
@@ -37021,6 +37035,7 @@ namespace fastllm {
                             seedDFlash = false;
                         }
                     }
+                    chunkProfile.Mark(ProfilePhase::DraftEnd);
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
                     ObservePersistentPrefill(curLen,std::chrono::duration<double,std::milli>(
                         std::chrono::steady_clock::now()-persistentChunkStarted).count());
@@ -37032,8 +37047,38 @@ namespace fastllm {
                             observationChunkBeginNs, FastllmObservationTimestampNs());
                     if (context != nullptr)
                         RecordRequestDiagnosticProgress(context->requestId, FastllmObservationTimestampNs());
+                    chunkProfile.Mark(ProfilePhase::CheckpointBegin);
                     if ((prefixTokens + st) % fastllm::GetPageLen() == 0) {
                         context->TryRecordPagedCache(this);
+                    }
+                    chunkProfile.Mark(ProfilePhase::CheckpointEnd);
+                    if (chunkProfile.Enabled()) {
+                        if (chunkProfile.Complete()) {
+                            FastllmEvent("prefill", context->requestId, "prefill_chunk_profile",
+                                "timing_scope=host_call_wall_without_added_cuda_sync clock_state=valid "
+                                "path=multimodal draft_kind=%s chunk_tokens=%d completed_tokens=%d "
+                                "chunk_begin_ns=%llu target_begin_ns=%llu target_end_ns=%llu "
+                                "draft_begin_ns=%llu draft_end_ns=%llu "
+                                "checkpoint_begin_ns=%llu checkpoint_end_ns=%llu "
+                                "chunk_wall_ns=%llu target_call_ns=%llu draft_call_ns=%llu checkpoint_call_ns=%llu",
+                                profileDraftKind, curLen, prefixTokens + st,
+                                (unsigned long long)chunkProfile.At(ProfilePhase::Begin),
+                                (unsigned long long)chunkProfile.At(ProfilePhase::TargetBegin),
+                                (unsigned long long)chunkProfile.At(ProfilePhase::TargetEnd),
+                                (unsigned long long)chunkProfile.At(ProfilePhase::DraftBegin),
+                                (unsigned long long)chunkProfile.At(ProfilePhase::DraftEnd),
+                                (unsigned long long)chunkProfile.At(ProfilePhase::CheckpointBegin),
+                                (unsigned long long)chunkProfile.At(ProfilePhase::CheckpointEnd),
+                                (unsigned long long)chunkProfile.Duration(ProfilePhase::Begin, ProfilePhase::CheckpointEnd),
+                                (unsigned long long)chunkProfile.Duration(ProfilePhase::TargetBegin, ProfilePhase::TargetEnd),
+                                (unsigned long long)chunkProfile.Duration(ProfilePhase::DraftBegin, ProfilePhase::DraftEnd),
+                                (unsigned long long)chunkProfile.Duration(ProfilePhase::CheckpointBegin, ProfilePhase::CheckpointEnd));
+                        } else {
+                            FastllmEvent("prefill", context->requestId, "prefill_chunk_profile",
+                                "timing_scope=host_call_wall_without_added_cuda_sync clock_state=invalid "
+                                "path=multimodal draft_kind=%s chunk_tokens=%d completed_tokens=%d",
+                                profileDraftKind, curLen, prefixTokens + st);
+                        }
                     }
                 }
             } catch (...) {
