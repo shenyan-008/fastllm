@@ -173,3 +173,4 @@ SSD落盘后台不等快照准备无同步。当前仅缩短逐卡线性状态D2
 
 
 2026-10-21 交接追问更正：此前只列助手master4K，漏扫同PID51097用户后续长请求；已核对14条>=100K且前缀复用记录，最大131521/复用126464/输出2849/APIok，另有未带publicID的116325/重算97637/预填充105449ms摘要，不能强配终态。master无69e分段profile，不能算同口径最大chunk空档。306.425ms是2048边界139.572+4096边界166.853整个TryRecordPagedCache host墙钟，含draft snapshot/Record/Capture入队及既有同步，不是纯linear D2H或后台Export20s同口径。两次旧包切换同sy/pts3/bash5093，具体执行者/授权/5613退出信号无证据；本AI未保存5613线程现场。742/ca4 L1采样try-lock失败报busy，不证明请求持续持同锁；9bb回溯/registry开销未排除；69e无新增CUDA同步但事件有锁/分配/fflush；84复用dispatcher可能有device/event同步，未GPU验收，只候选不是P0已修。45逐提交审计、probe源码与未执行重跑命令、ledger祖先与无可复用T1授权均已写docs/snapshot-copy-repair-evidence-qa-20261021.md。只读审计，无实机请求/启停/构建。
+EXP|2026-10-21|【事故与修复】误杀生产238388（宽匹配pgrep，日志/SSD无损，用户自行恢复）——规则：按端口+GPU+命令行三重确认、先打印PID、禁宽匹配、launcher.pid是bash包装器；v2在forward块循环break致崩溃——规则：块循环禁break，退出走显式部分预填收尾；v3修复中断后仍计算/排队：abort不再锁内发布前缀+块边界检查isAbort+caller尺寸保护，实测abort 0.7s、后续请求7.6s、80K正常56.2s。|事故/中断修复/进程安全
