@@ -167,3 +167,6 @@ f2010a82完整ID fastllm-Qwen3.8-27B-FP8-27038c5e9cd249059c94bcc5f2010a82：旧P
 两侧4K功能完成，但严格A/B与全现场单并发失败：candidate1346.692、master1257.450tokens/s，均MISS4096；目标/草稿/快照调用2266.562/312.335/306.425ms，master源码也有串行路径。0–4另一用户请求覆盖candidate全11.014秒；助手漏查master活跃请求，错误已记录CONCURRENCY-REVIEW，不能报性能收益，不自动重跑。不同输入片段/卡组/视觉冷热/时钟也限制归因。监控14:50:34结束，1431行，实际GPU5采样中位349ms，200ms只是请求配置。
 
 SSD落盘后台不等快照准备无同步。当前仅缩短逐卡线性状态D2H串行部分，DFlash312ms及其他156ms仍在，不保证每样本100%。master已有串行快照不代表新增诊断回退无责。pgrep非捕获正则失败和worker_v3 strip破坏git porcelain导致保护断言失败均发生在构建前、原记录保留；v4定向纠正后才首次真正构建。助手提前说“开始构建”已纠正。旧字节copy和CSV列数分析错误也保留。用户现仅要求交接，不再新增实现/构建/启停/部署/请求；下一AI先只读，部署仍展示完整命令并确认，旧额度不能复用。未来构建-j30/SM75，目录边界/57删除/master不变，不push/reset/clean。
+
+
+2026-10-21 部署命令交接补强：用户要求新AI不得重复索要本机已有数据/命令。已把GPU5–9新包完整命令逐字嵌入主交接，另增fastllm/docs/snapshot-copy-repair-operations-20261021.md，含master0–4完整命令、模型/Python/SSD、prompt.txt/3.png大小编码SHA、两份4096payload/token清单与CPU/SSE/监控脚本位置、历史PID适配与全局并发检查、精确CMake配置；所有引用输入/脚本均本机存在核验。没有部署、模型请求或新构建。

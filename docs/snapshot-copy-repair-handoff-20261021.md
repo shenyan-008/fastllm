@@ -93,3 +93,69 @@ GPU命令请求200ms，十卡共1431行CSV；实际GPU5采样间隔中位约349m
 ## 待处理BUG清单（本轮没有完成）
 
 最新2365文本长停顿；原135K单CPU100%/GPU0与取消后native不退；GPU块间0%与prefill低于历史；本分支诊断开销回退；多次请求后缓存失效与真实来源核对；长期泄漏/并发/长上下文回归；客户端SSE空转与服务端终态不一致。不要把快照局部优化等同这些问题已解决。
+
+
+## 部署命令与输入数据：完整可读附件
+
+[操作命令与全部本地输入/脚本索引](snapshot-copy-repair-operations-20261021.md) 已包含新修复GPU5–9/18081及master0–4两份完整部署命令、模型/Python/缓存路径、输入大小/编码/哈希、已有4K JSON/token清单、CPU构造/监控/SSE脚本、必须更新的旧PID与单并发防护。新AI先本机读取，不再向用户索要这些已提供内容。以下是新修复的完整命令，和保存脚本逐字一致，尚未执行：
+
+```bash
+cd /mnt/nvme/LLM/0925
+
+FASTLLM_BUILD=/mnt/nvme/LLM/0925/build/snapshot-device-copy-repair-20261021T070749289981Z/production
+FASTLLM_RUN="/mnt/nvme/LLM/0925/logs/user-deploy-debugrepair-$(date -u +%Y%m%dT%H%M%S%NZ)"
+
+mkdir -p "$FASTLLM_RUN" \
+  "$FASTLLM_BUILD/tmp" \
+  "$FASTLLM_BUILD/cuda-cache" \
+  "$FASTLLM_BUILD/triton-cache" \
+  "$FASTLLM_BUILD/xdg-cache"
+
+set -o pipefail
+unset FASTLLM_ACTIVATE_NUMA FASTLLM_NUMA_THREADS FT_THREADS
+
+CUDA_VISIBLE_DEVICES=5,6,7,8,9 \
+CUDA_DEVICE_ORDER=PCI_BUS_ID \
+PYTHONUNBUFFERED=1 \
+PYTHONDONTWRITEBYTECODE=1 \
+PYTHONNOUSERSITE=1 \
+PYTHONPATH="$FASTLLM_BUILD/tools" \
+LD_LIBRARY_PATH="$FASTLLM_BUILD/tools/ftllm:/usr/local/cuda-13.4/lib64" \
+FASTLLM_OBSERVABILITY_MODE=debug \
+FASTLLM_PREFIX_CACHE_LOG_LEVEL=debug \
+FASTLLM_PREFIX_CACHE_DIRECT_IO=0 \
+FT_TOOLCALL_FORWARD_UNKNOWN_TOOLS=1 \
+FT_TOOLCALL_COMPAT_MODE=1 \
+FASTLLM_DFLASH_DRAFT_DEVICE=4 \
+FASTLLM_CUDA_DFLASH_TP_BACKBONE=force \
+FASTLLM_PSTATE_ENABLE=1 \
+FASTLLM_PSTATE_REQUIRED=1 \
+TMPDIR="$FASTLLM_BUILD/tmp" \
+CUDA_CACHE_PATH="$FASTLLM_BUILD/cuda-cache" \
+TRITON_CACHE_DIR="$FASTLLM_BUILD/triton-cache" \
+XDG_CACHE_HOME="$FASTLLM_BUILD/xdg-cache" \
+/home/sy/miniconda3/envs/fastllm5/bin/python -m ftllm.cli server \
+  /mnt/nvme/Qwen/Qwen3.8-27B-FP8 \
+  --port 18081 \
+  --tp 0,1,2,3 \
+  --gpu_mem_ratio 0.96 \
+  --kv_cache_dtype fp8_e4m3 \
+  --prefix_cache_dir /mnt/nvme/LLM/0925/SSD/20261020 \
+  --prefix_cache_restore_policy always \
+  --prefix_cache_log_level debug \
+  --prefix_cache_l2 on \
+  --prefix_cache_l2_gb 16 \
+  --speculative_draft_model_path /mnt/nvme/z-lab/Qwen3.8-27B-DFlash2 \
+  --image_embedding_cache 2g \
+  --max_batch 8 \
+  --model_name Qwen3.8-27B-FP8 \
+  --low_gpu_mem \
+  2>&1 | \
+/home/sy/miniconda3/envs/fastllm5/bin/python -B \
+  "$FASTLLM_BUILD/tools/ftllm/terminal_colorizer.py" \
+  --mode user \
+  --user-language zh \
+  --user-log "$FASTLLM_RUN/user.log" \
+  --log "$FASTLLM_RUN/server.log" \
+  --raw-log "$FASTLLM_RUN/raw.log"
+```

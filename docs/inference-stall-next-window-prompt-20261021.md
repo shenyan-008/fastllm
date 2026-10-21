@@ -22,3 +22,6 @@
 不据旧批准自动部署84af或再发请求。用户要求先看完整部署命令确认后再部署，仍有效；待审未执行脚本/mnt/nvme/LLM/0925/logs/snapshot-device-copy-repair-20261021T070749289981Z/DEPLOY-COMMAND-FOR-REVIEW.sh。后续若获准仍GPU5–9/18081、逻辑TP0–3/draft4，0–4保留对照且当前非master，SSD20261020/debug/cachedebug/DIRECT_IO0/中文user/原参数不改，单并发4K、冻结输入与实际缓存状态/预算，不自动递增或重跑。每个动作先logs/actions.jsonl+fsync；build/logs/测试/SSD四目录边界保持。禁止147K/256K定位长跑，先T0/T1。旧SSD20261019差异已关闭，不重开/重建/清理。
 
 旧135K卡死/取消native不退/缓存失效/长期泄漏/并发/性能回退/客户端SSE分歧全部仍开放。用户还有其他BUG待修，先准确汇报当前缺口，不能把CPU/build/ready或一次4K成功说成全部根治。阶段中文本地Git、EXPERIENCE和交接即时更新。
+
+
+必须额外全文读取 /mnt/nvme/LLM/0925/fastllm/docs/snapshot-copy-repair-operations-20261021.md：里面已经写有最新新包GPU5–9/18081完整部署命令、master0–4完整历史/可审阅命令、原始输入/JSON/token清单和SHA、CPU输入构造/SSE/监控脚本、精确CMake参数。不要向用户再索要本机已有数据、模型路径或部署命令；先读清单并本地核对。历史脚本含已失效PID，必须在新日志目录按当前现场适配，不能原样执行。当前0–4不是master，不擅自替换。
