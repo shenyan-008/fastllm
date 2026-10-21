@@ -37,3 +37,10 @@ build-artifact/ARTIFACT-RESULT.json、PRODUCTION-READY.json、MASTER-COMPARISON.
 第一步只读重核branch/HEAD/master/57删除、实际maps/SHA/PID/8080、monitor时效、最新真实请求，再汇报差异和未确定点，让用户指定后续。
 后续必须最小、可不冲突的完整实现与验收一次合并；阶段汇报/中文本地Git/EXPERIENCE和交接即时更新。失败保留，禁止盲重试/无进度路线/无关扩展。
 构建只新build目录、-j36/显式SM75；日志只logs、实机输入只测试、磁盘缓存只SSD；先CPU提前复现，禁止147K/256K长跑定位。master不合并、不push/reset/clean。旧SSD20261019的v4差异已由用户关闭，不重开或清理。
+
+
+## 最终交接时点更正：监控已经到期，未自动续开
+
+2026-10-21 01:41:50.203427 UTC / 09:41:50.203427(+08)只读最终核对：API139495与中文user139496仍存活，140878进程已不存在。monitor-r2/STOPPED.json实际记录01:39:15.684070Z“Requested monitoring duration completed; API left running”；最后样本360在01:39:10.734487Z，success=true/backlog0，六个已结束请求relevant=false。本次没有续开监控，也未重启服务或发请求。此条覆盖前面09:27“监控尚在运行”的历史时点；不能再声称当前有后台5秒资源监控。服务debug/raw与请求内15秒诊断配置仍保留，但不把这等同新的实测保证。新AI若要续开只读监控，先向用户准确说明当前已到期，不能据旧30分钟授权自动续开。原始FINAL-TIME-CHECK.json保存在ledgerphase/handoff-current，旧快照未改。
+
+最终时点补充：09:41:50(+08)已确认monitor140878于09:39:15.684070到期退出，API139495仍活着，本轮未续开监控。不能沿用前文“可能到期”的旧时态，接手先重核。独立请求诊断配置与完整日志仍保留，不等于后台资源监控仍在。
