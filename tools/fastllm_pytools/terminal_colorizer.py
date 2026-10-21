@@ -25,7 +25,7 @@ COLORS = {
     "cache": _ansi256(178),      # cache fallback; L1/L2/L3/MISS are selected below
     "vision": _ansi256(45),
     "prefill": _ansi256(117),
-    "decode": "\033[32m" + _ansi256(46),
+    "decode": "\033[32m" + _ansi256(84),   # lighter green than the old 46
     "output": _ansi256(40),
     "tool": _ansi256(201),
     "pstate": _ansi256(129),
