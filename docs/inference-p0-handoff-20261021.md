@@ -1,5 +1,7 @@
 # FastLLM P0 交接：中断不退 / 半路卡死 / GPU 利用率（2026-10-21 21:40 +08）
 
+> **2026-10-22 01:00 最新状态：见文末第 16 节，覆盖前文现场。** 颜色与 idle_sample 静音已进入正在运行的包（8080/PID 724978/lib 26bd43c2）；P0-2 卡死、P0-3 GPU 100↔0 仍未修；SSD 空间构成已查清，~32 GB 未证实、不可删。
+
 > 本文件是当前唯一交接入口。旧交接（snapshot-copy-repair-handoff-20261021.md、inference-stall-handoff-20261021.md）保留为历史；本文覆盖其状态。
 
 ## 一句话状态
@@ -168,3 +170,86 @@
 | 卡死复现用旧包 | `build/debug-evidence-repair-20261020-r1/production` | `d28cc597…94e7d` |
 
 **部署**：`FASTLLM_BUILD` 换成 quiet-idle 路径即可，其余参数/SSD/colorizer 与用户原命令一致；脚本见 `logs/final-deploy-20261021/`。停服务只用 SIGTERM。
+
+## 16. 2026-10-22 01:00 接手窗口最终状态（覆盖前文）
+
+### 16.1 一句话
+
+- 颜色（预填充/解码/缓存黄/容量/收尾/TTFT）与 **idle_sample 静音** 已进入**正在运行**的包；
+- **P0-2 半路卡死、P0-3 GPU 100↔0 仍未修**；
+- SSD 空间构成已查清：KV 49.4 GB + 状态 62.5 GB（**FP16**，787×79.43 MB）+ ~32 GB **未证实**对象。
+
+### 16.2 源码与构建
+
+- 分支 `feat/inference-per-second-status-20261020`，HEAD **`d8912c2d`**；master **`5aeae878`** 未动；`git status` 57 项历史删除未暂存。
+- 本窗口提交（新→旧）：`d8912c2d` 解码 120；`1239a686` 解码 84；`fa7d6e24` 首 token 归预填充蓝；`635bc4f0` L1 亮黄/恢复浅黄/SSD 最深金；`442e2e58` 缓存统一黄色系；`7195e2eb` 逐行着色；`eae5e0cb` 恢复黄；`e36bc326` idle guard；`ee8d6772` 预填充/解码分色。
+- 构建方式：**原地增量**（服务已停、无监听时执行）在 `build/quiet-idle-20261021T2225Z/production`。
+  - 新库 **`26bd43c2ac5c7ee0…`**，mtime 23:14:32；
+  - `build_info.json` 仍写 `source_commit=ee8d6772`（配置于 23:12，早于 guard 提交 `e36bc326`），但**库实际包含 guard 修复**（23:14 从工作树编译）；不要只凭 build_info 判断。
+  - 旧库备份：`logs/inplace-update-20261021T2309Z/libfastllm_tools.so.pre-update`（`2b50db0e`，164 MB）。
+- 打包 `tools/ftllm/terminal_colorizer.py` 与仓库 HEAD 逐字节一致。
+
+### 16.3 运行现场
+
+- 8080：**PID 724978**，23:42:12 启动，run dir `logs/user-deploy-quiet-20261021T144323140183041Z`（同一目录第 6 次启动，日志累计约 146 MB）。
+- 该进程已加载 `26bd43c2` + 最终 colorizer。
+- **idle_sample**：23:43:19 之后日志不再增长；此前全零样本累计 2,566 条 → **guard 修复生效**。
+- 18081 无监听，5–9 无测试实例（本沙箱无 `/dev/nvidia`，GPU 无法直接核验）。
+- 前文 §15 的“生产 inference-p0 / PID 516524 / quiet 未部署”已过时。
+
+### 16.4 颜色方案（契约第 10 节已同步）
+
+| 行 | 色号 |
+|---|---|
+| L1 可复用前缀 / L1 缓存 | 226 亮黄 |
+| L2 可复用前缀 / L2 缓存 | 178 中金 |
+| SSD 缓存 / L3 | 136 最深金 |
+| 恢复前缀缓存 | 229 浅黄 |
+| 缓存容量 | 222 浅金 |
+| MISS / 未命中 | 214 橙黄 |
+| 预填充 / 首 token 耗时 | 117 蓝 |
+| 原生解码 / 正在收尾 | 120 浅绿 |
+| 平均原生解码速度 | 34 深绿 |
+
+- 逐行着色：同一条事件追加的「缓存容量」行不再跟随状态行颜色。
+- 仅改终端副本；`server.log`/`raw.log` 无 ANSI。
+
+### 16.5 idle_sample 修复
+
+- 原条件 `expectedCheckpoints == 0` 只在首个 checkpoint 前成立；
+- 改为 `expectedCheckpoints == terminalCheckpoints`（表示没有未完成的 checkpoint）；
+- 现场验证：运行中日志由持续刷屏变为静默。
+
+### 16.6 SSD 账本（只读 catalog.sqlite3）
+
+- 144.42 GB objects；**1,507,456** 去重 token；5,968 blocks；787 checkpoints。
+- KV：**49.4 GB**（32 KiB/token × 16 层 full attention）。
+- 状态：**62.5 GB**（787 × 79.43 MB，**FP16**）。
+- **~32 GB 未证实**：10,292 个 8 MiB 对象 vs 5,968 个 live 块；引用遍历不完整，**不能当垃圾删**。
+- 精度：KV = FP8；linear 状态 = **FP16**（`Qwen35Float16BytesForDims` 按 2 B/元素、slot 池 dtype 由 `ResolveQwen35ThreadTpComputeType` 对 FP8 模型返回 FLOAT16、快照 `dst.dataType = src.dataType`）。`config.json` 的 `mamba_ssm_dtype=float32` 是计算精度，不是缓存精度。
+- checkpoint：候选间隔 **256 token**，受预算筛选后平均 **~1.9K token/点**；不是按轮。
+- 每请求 GPU 固定状态 **79.43 MB**（四卡各 19.86 MB）。
+
+### 16.7 业界对照（已核）
+
+- **DeepInfer**（本地 `/mnt/nvme/LLM/0925/DeepInfer/doc/inference_deployment_qa.md`）：block KV 存 3FS；SWA 状态放 state cache，1,415,040 B/序列，128 token 边界，缺失时 bounded replay 只重算最近 128 token；KV TTL 3 天/7 天。
+- **DeepSeek API 文档**：缓存前缀单元、结束位置 + 固定 token 间隔落盘、完整匹配才命中。
+- **SGLang Unified Radix Cache**：状态按精确 checkpoint 挂 radix 节点，component 级独立淘汰。
+
+### 16.8 未完成 / 下一步
+
+1. 写只读校验器，确认 ~32 GB 是否可回收（按 FLKV4R01 遍历 root→checkpoint→block→chunk）。
+2. 状态 TTL/LRU 淘汰（先清最久未用的状态，再清 KV；DeepSeek 口径 3/7 天）。
+3. P0-2：旧包 + L1>262,144 复现并抓 sidecar。
+4. P0-3：块边界 0% 与 L3 恢复 6s 的定位。
+5. 省空间可选：存档间隔 8K/16K（代价冷恢复 3–5 秒）；FP16→FP8 需精度对比。
+
+### 16.9 纪律（不变）
+
+- 禁宽匹配 pgrep/killall；kill 前按端口+GPU 组+完整命令行三重确认并先打印 PID。
+- forward 块循环禁 break。
+- 复现必须图+文（`测试/3.png` + `测试/prompt.txt`）。
+- 不跑 147K/256K 长跑定位；构建只进 `build/<新目录>`，-j30，显式 SM75；日志只进 `logs`。
+- 每步先写 `logs/actions.jsonl` + fsync。
+- 生产 0–4 启停/部署必须用户明确指令；停服务只用 SIGTERM。
+

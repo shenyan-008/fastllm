@@ -1,3 +1,5 @@
+> **2026-10-22 01:00 最新交接（覆盖本页旧横幅）：** [P0 交接](docs/inference-p0-handoff-20261021.md) · [新窗口提示词](docs/inference-p0-next-window-prompt-20261022.md)。颜色（预填充 117 / 解码 120 / 缓存黄系）与 idle_sample 守卫修复（e36bc326，expected==terminal）已进入运行中的包（8080 / PID 724978 / lib 26bd43c2）；P0-2 卡死、P0-3 GPU 100↔0 仍未修；SSD ~32 GB 未证实、不可删。HEAD d8912c2d，master 5aeae878，57 项删除未暂存。
+
 > **2026-10-21 22:40 最新交接（覆盖本页旧横幅）：** [P0 交接](docs/inference-p0-handoff-20261021.md) · [新窗口提示词](docs/inference-p0-next-window-prompt-20261021.md)。仅“中断后仍计算/排队”已修（7fa8550d，5–9 实测）；半路卡死、GPU 100↔0 未修好。已加诊断（每线程CPU%、[ckpt] 打点）与 idle_sample 静音（9dbcf483）。推荐部署包 `build/quiet-idle-20261021T2225Z/production`（lib 2b50db0e）；生产 0–4 于 22:04 由用户自行部署 `inference-p0`（lib 9ec03805，PID 516524）。HEAD 以 git log -1 为准；master 5aeae878 未动，57 项删除未暂存。
 
 > **2026-10-21 最新换AI交接：未修复验收。** [完整当前交接](docs/snapshot-copy-repair-handoff-20261021.md)。代码84af5260、SM75/-j30新包构建/CPU/静态核验通过，未部署未GPU实测；最新2365文本长停顿未定位。当前运行旧包API36371/8080/GPU0–4，接手实时重核；旧master/5–9进程及监控均为历史。第一步只读核对，不据旧批准启停/部署/发请求。
