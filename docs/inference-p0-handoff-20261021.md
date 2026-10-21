@@ -147,3 +147,24 @@
 | `9dbcf483` | idle_sample 全零不打印 |
 
 回退：`git revert --no-edit 9dbcf483 50ec5a6e 40cfe60b 5a3a8b09 7fa8550d`（逆序）。master `5aeae878` 未动；`evidence/ple-ssd-20261001/` 57 项删除未暂存。
+
+## 15. 2026-10-21 22:45 最终状态（交接以此为准）
+
+**已验证**
+- idle_sample 静音：`quiet-idle` 包（lib `2b50db0e`）在 5–9 从启动到 ready，`idle_sample` **0 条**（debug 级别不变），其它 `[Prefix SSD]` 行正常。提交 `9dbcf483`。
+- 中断修复：80K 图文 20s 断开 → 0.7s 处理 abort；紧跟 4K 请求 7.6s 完成；未中断 80K 56.2s 正常；无崩溃。提交 `7fa8550d`。
+- 卡死可复现：旧包在 L1 推高后，80k-d **90s 未完成**（客户端 deadline）。
+
+**现场**
+- 生产 0–4 / 8080：`inference-p0`（lib `9ec03805`，PID 516524），22:04 用户自行部署；**未部署 quiet-idle**。
+- 5–9 / 18081：**已停止**，端口空、显存 0。
+
+**构建清单**
+| 用途 | 路径 | lib SHA |
+|---|---|---|
+| 推荐（静音） | `build/quiet-idle-20261021T2225Z/production` | `2b50db0e…e9e07c9` |
+| 追踪开 | `build/instrumented-p0-20261021T2150Z/production` | `35f69c3d…4abbb3d` |
+| 生产现用 | `build/inference-p0-20261021T2140Z/production` | `9ec03805…61db29` |
+| 卡死复现用旧包 | `build/debug-evidence-repair-20261020-r1/production` | `d28cc597…94e7d` |
+
+**部署**：`FASTLLM_BUILD` 换成 quiet-idle 路径即可，其余参数/SSD/colorizer 与用户原命令一致；脚本见 `logs/final-deploy-20261021/`。停服务只用 SIGTERM。
