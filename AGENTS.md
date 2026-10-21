@@ -1,3 +1,5 @@
+> **2026-10-21 22:40 最新交接（覆盖本页旧横幅）：** [P0 交接](docs/inference-p0-handoff-20261021.md) · [新窗口提示词](docs/inference-p0-next-window-prompt-20261021.md)。仅“中断后仍计算/排队”已修（7fa8550d，5–9 实测）；半路卡死、GPU 100↔0 未修好。已加诊断（每线程CPU%、[ckpt] 打点）与 idle_sample 静音（9dbcf483）。推荐部署包 `build/quiet-idle-20261021T2225Z/production`（lib 2b50db0e）；生产 0–4 于 22:04 由用户自行部署 `inference-p0`（lib 9ec03805，PID 516524）。HEAD 23842fcc，master 5aeae878 未动，57 项删除未暂存。
+
 > **2026-10-21 最新换AI交接：未修复验收。** [完整当前交接](docs/snapshot-copy-repair-handoff-20261021.md)。代码84af5260、SM75/-j30新包构建/CPU/静态核验通过，未部署未GPU实测；最新2365文本长停顿未定位。当前运行旧包API36371/8080/GPU0–4，接手实时重核；旧master/5–9进程及监控均为历史。第一步只读核对，不据旧批准启停/部署/发请求。
 
 > **2026-10-21 14:27（+08）状态更新：master 已部署并完成一条 4K 单并发图文实测；feature 计时包 69e2576f 已构建，尚未部署或实测，性能未修复验收。** 当前 API 51097/8080，实测监控已结束。后续开发仍在 `feat/inference-per-second-status-20261020`。详见 [预填充定位与新包状态](docs/prefill-gap-diagnosis-20261021.md)；本文下方旧 PID、未部署和监控横幅仅为历史。

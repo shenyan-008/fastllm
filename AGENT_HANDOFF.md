@@ -1,3 +1,5 @@
+> **2026-10-21 22:40 最新交接（覆盖本页旧横幅）：** [P0 交接](docs/inference-p0-handoff-20261021.md) · [新窗口提示词](docs/inference-p0-next-window-prompt-20261021.md)。仅“中断后仍计算/排队”已修（7fa8550d，5–9 实测）；半路卡死、GPU 100↔0 未修好。已加诊断（每线程CPU%、[ckpt] 打点）与 idle_sample 静音（9dbcf483）。推荐部署包 `build/quiet-idle-20261021T2225Z/production`（lib 2b50db0e）；生产 0–4 于 22:04 由用户自行部署 `inference-p0`（lib 9ec03805，PID 516524）。HEAD 23842fcc，master 5aeae878 未动，57 项删除未暂存。
+
 > 新AI追问已补齐：[证据问答与45提交静态审计](docs/snapshot-copy-repair-evidence-qa-20261021.md)。含master长输入实际覆盖、采样锁、计时范围、84顺序、未知切换归属和CPU复现源码/命令。
 
 > 最新部署命令与输入已集中：[完整操作附件](docs/snapshot-copy-repair-operations-20261021.md)。含GPU5–9新包、master0–4、全部输入SHA及SSE/监控/构建脚本索引；先本机读取，不再索要已提供内容。
