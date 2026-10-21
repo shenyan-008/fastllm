@@ -515,12 +515,40 @@ class UserTerminalView:
         return "".join(prefix + stamp + line + "\n" for line in output) or None
 
 
+def _user_line_color(plain: str) -> str | None:
+    """Pick the user-terminal color from the same raw event.
+
+    ``request_status`` carries the live phase, so prefill and native decode use
+    their reserved palette entries instead of the generic progress color.
+    Every other event keeps its existing color.
+    """
+
+    category = category_for_line(plain)
+    if category == "progress":
+        fields = {match[1]: match[2] for match in _FIELD_RE.finditer(plain)}
+        if fields.get("event") == "request_status":
+            phase = fields.get("phase", "")
+            if phase == "prefill":
+                return COLORS["prefill"]
+            if phase in {"decode", "finishing"}:
+                return COLORS["decode"]
+    color = None
+    if category == "cache":
+        source = _SOURCE_TIER_RE.search(plain)
+        color = CACHE_COLORS.get(source.group("tier")) if source else None
+    return color or COLORS.get(category or "")
+
+
 def colorize_user_line(original, visible):
-    """Reuse the exact original event's existing color; change text only."""
+    """Color the visible user line from its original event; change text only."""
+
     plain = strip_ansi(original)
-    body = plain[:-1] if plain.endswith("\n") else plain
+    suffix = "\n" if plain.endswith("\n") else ""
     replacement = visible[:-1] if visible.endswith("\n") else visible
-    return colorize_line(plain).replace(body, replacement, 1)
+    color = _user_line_color(plain)
+    if not color:
+        return replacement + suffix
+    return f"{color}{replacement}{ANSI_RESET}{suffix}"
 
 
 def process_lines(

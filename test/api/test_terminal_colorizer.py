@@ -7,6 +7,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "fastllm_pytools"))
 from terminal_colorizer import (
     ANSI_RESET,
+    COLORS,
     colorize_line,
     process_lines,
     strip_ansi,
@@ -23,6 +24,27 @@ class TerminalColorizerTest(unittest.TestCase):
         colored = colorize_line(line)
         self.assertIn("\033[32m", colored)
         self.assertEqual(strip_ansi(colored), line)
+
+    def test_prefill_and_native_decode_status_use_distinct_contract_colors(self):
+        prefill = ("[fastllm-event] seq=1 timestamp_monotonic_ns=2 category=progress "
+                   "request=req-1 native_handle=7 event=request_status phase=prefill "
+                   "native_rate_state=fresh native_interval_tokens_s=886.324 "
+                   "prefill_completed_tokens=1024 prefill_total_tokens=1280\n")
+        decode = ("[fastllm-event] seq=2 timestamp_monotonic_ns=3 category=progress "
+                  "request=req-1 native_handle=7 event=request_status phase=decode "
+                  "native_rate_state=fresh native_interval_tokens_s=68.570 "
+                  "native_output_tokens=475\n")
+        log, terminal = io.StringIO(), io.StringIO()
+        process_lines([READY, prefill, decode], log, terminal, "user")
+        tty = terminal.getvalue()
+        prefill_line = next(line for line in tty.splitlines() if "Prefill" in line)
+        decode_line = next(line for line in tty.splitlines() if "Native decode" in line)
+        self.assertTrue(prefill_line.startswith(COLORS["prefill"]))
+        self.assertTrue(decode_line.startswith(COLORS["decode"]))
+        self.assertNotIn(COLORS["progress"], tty)
+        self.assertNotEqual(COLORS["prefill"], COLORS["decode"])
+        self.assertEqual(log.getvalue(), READY + prefill + decode)
+        self.assertNotIn("\033[", log.getvalue())
 
     def test_unknown_line_stays_plain(self):
         line = "ordinary server message\n"

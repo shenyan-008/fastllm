@@ -38,7 +38,7 @@ class UserLanguageTest(unittest.TestCase):
         for value in ("req-Image-Prefill-000000ab","1024/1280","886.324","87424","731264","818688","16.000","244.576","256.000"):
             self.assertIn(value,user)
         self.assertIn("Prefill",raw);self.assertIn("request_status",raw)
-        self.assertIn(COLORS["progress"],tty);self.assertNotIn("\033[",log)
+        self.assertIn(COLORS["prefill"],tty);self.assertNotIn(COLORS["progress"],tty);self.assertNotIn("\033[",log)
 
     def test_off_debug_and_loading_are_not_translated(self):
         loading="Original loading Image Prefill GPU line\n"
