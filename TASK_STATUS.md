@@ -1,3 +1,5 @@
+> 新AI追问已补齐：[证据问答与45提交静态审计](docs/snapshot-copy-repair-evidence-qa-20261021.md)。含master长输入实际覆盖、采样锁、计时范围、84顺序、未知切换归属和CPU复现源码/命令。
+
 > 最新部署命令与输入已集中：[完整操作附件](docs/snapshot-copy-repair-operations-20261021.md)。含GPU5–9新包、master0–4、全部输入SHA及SSE/监控/构建脚本索引；先本机读取，不再索要已提供内容。
 
 > **2026-10-21 最新换AI交接：未修复验收。** [完整当前交接](docs/snapshot-copy-repair-handoff-20261021.md)。代码84af5260、SM75/-j30新包构建/CPU/静态核验通过，未部署未GPU实测；最新2365文本长停顿未定位。当前运行旧包API36371/8080/GPU0–4，接手实时重核；旧master/5–9进程及监控均为历史。第一步只读核对，不据旧批准启停/部署/发请求。

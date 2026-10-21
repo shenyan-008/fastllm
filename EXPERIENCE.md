@@ -170,3 +170,6 @@ SSD落盘后台不等快照准备无同步。当前仅缩短逐卡线性状态D2
 
 
 2026-10-21 部署命令交接补强：用户要求新AI不得重复索要本机已有数据/命令。已把GPU5–9新包完整命令逐字嵌入主交接，另增fastllm/docs/snapshot-copy-repair-operations-20261021.md，含master0–4完整命令、模型/Python/SSD、prompt.txt/3.png大小编码SHA、两份4096payload/token清单与CPU/SSE/监控脚本位置、历史PID适配与全局并发检查、精确CMake配置；所有引用输入/脚本均本机存在核验。没有部署、模型请求或新构建。
+
+
+2026-10-21 交接追问更正：此前只列助手master4K，漏扫同PID51097用户后续长请求；已核对14条>=100K且前缀复用记录，最大131521/复用126464/输出2849/APIok，另有未带publicID的116325/重算97637/预填充105449ms摘要，不能强配终态。master无69e分段profile，不能算同口径最大chunk空档。306.425ms是2048边界139.572+4096边界166.853整个TryRecordPagedCache host墙钟，含draft snapshot/Record/Capture入队及既有同步，不是纯linear D2H或后台Export20s同口径。两次旧包切换同sy/pts3/bash5093，具体执行者/授权/5613退出信号无证据；本AI未保存5613线程现场。742/ca4 L1采样try-lock失败报busy，不证明请求持续持同锁；9bb回溯/registry开销未排除；69e无新增CUDA同步但事件有锁/分配/fflush；84复用dispatcher可能有device/event同步，未GPU验收，只候选不是P0已修。45逐提交审计、probe源码与未执行重跑命令、ledger祖先与无可复用T1授权均已写docs/snapshot-copy-repair-evidence-qa-20261021.md。只读审计，无实机请求/启停/构建。

@@ -1,3 +1,5 @@
+> **追问补充与更正已单独核验：[证据问答与45提交审计](snapshot-copy-repair-evidence-qa-20261021.md)，必须先读。** master用户后续有>=100K/复用/长输出（最大131521），并非只有助手4K；306.425ms是两个边界整个TryRecordPagedCache之和，不是纯linear D2H。两次旧包切换操作者/授权/退出信号未知，5613没有本AI线程现场；不复用GPU/T1授权。
+
 # FastLLM GPU波动、长停顿与快照修复完整交接（2026-10-21）
 
 实际记录时间：2026-10-21T10:59:37.513533+00:00。本文件为本轮最新完整交接，原始历史从 [空转总交接](inference-stall-handoff-20261021.md) 继续读取。用户明确要求换AI接手；本轮交接仅只读核对、更新全部相关文档和中文本地提交，不再实现、构建、部署、启停或发请求。
@@ -67,7 +69,7 @@ GPU命令请求200ms，十卡共1431行CSV；实际GPU5采样间隔中位约349m
 
 ## 新修复84af5260：实现范围与验收状态
 
-只把线性状态快照按来源GPU分组，通过既有 `MultiCudaRunDeviceCallbacks` 并行同步复制；每个Data仍沿原复制函数处理，所有worker完成后才标valid、发布快照、做后续draft快照及下一chunk。保留同token边界、所有权、检查点数量、缓存格式/门槛、DFlash执行顺序和native速度公式；无后台延后活跃状态、无额外保留GPU快照。
+只把线性状态快照按来源GPU分组，通过既有 `MultiCudaRunDeviceCallbacks` 并行同步复制；每个Data仍沿原复制函数处理，所有linear worker完成后才标valid；随后做DFlash KV/proposal快照，再发布snapshot、Capture入队、外层paged Record，最后进入下一chunk。保留同token边界、所有权、检查点数量、缓存格式/门槛、DFlash执行顺序和native速度公式；无后台延后活跃状态、无额外保留GPU快照。
 
 变更：`src/models/qwen3_5.cpp`、`test/api/test_qwen35_snapshot_parallel_t0.py`。CPU实际生产planner抽取探针与ASan/UBSan通过：内容/元数据、设备并行/等待后发布、callback不可用fallback、非法来源、单rank失败/异常收尾。**并非实际GPU复制正确性或性能证明**，不能保证消除全部0%样本；draft312ms和其他156ms仍在。
 
