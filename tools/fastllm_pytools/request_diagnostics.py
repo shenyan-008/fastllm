@@ -234,6 +234,35 @@ def capture_thread_evidence(stop: threading.Event, priority_tids=()) -> dict:
                    if thread.native_id is not None]
     ordered_tids = list(dict.fromkeys(requested_priority + python_tids + list(by_tid)))
     selected = [by_tid[tid] for tid in ordered_tids if tid in by_tid][:128]
+    # CPU delta per thread over a short window: this is what tells a spinning
+    # native worker (CPU 100%, GPU idle) apart from a thread blocked on a lock.
+    cpu_hz = 100
+    try:
+        cpu_hz = int(os.sysconf("SC_CLK_TCK"))
+    except (ValueError, OSError, AttributeError):
+        cpu_hz = 100
+    cpu_window_s = 0.1
+
+    def _cpu_ticks(task_path):
+        try:
+            text = (task_path / "stat").read_text(errors="replace")
+            tail = text[text.rfind(")") + 2:].split()
+            return int(tail[11]) + int(tail[12])
+        except (OSError, ValueError, IndexError):
+            return None
+
+    cpu_before = {int(task.name): _cpu_ticks(task) for task in selected}
+    time.sleep(cpu_window_s)
+    cpu_after = {int(task.name): _cpu_ticks(task) for task in selected}
+    cpu_pct = {}
+    for tid, before in cpu_before.items():
+        after = cpu_after.get(tid)
+        if before is None or after is None:
+            continue
+        cpu_pct[tid] = round((after - before) * 100.0 / (cpu_hz * cpu_window_s), 1)
+    top_cpu = sorted(({"native_thread_id": tid, "cpu_pct_delta": pct}
+                      for tid, pct in cpu_pct.items() if pct >= 1.0),
+                     key=lambda row: row["cpu_pct_delta"], reverse=True)[:5]
     for task in selected:
         if stop.is_set():
             break
@@ -242,6 +271,7 @@ def capture_thread_evidence(stop: threading.Event, priority_tids=()) -> dict:
             "syscall": _read_proc(task / "syscall", 2048),
             "kernel_stack": _read_proc(task / "stack", 4096),
             "status": _read_proc(task / "status", 4096),
+            "cpu_pct_delta": cpu_pct.get(int(task.name)),
             "stack_scope": "proc_kernel_stack_not_current_userspace_native_stack"})
     return {"capture_begin": started, "capture_end": _clock(),
         "python_threads": python_rows, "python_threads_observed": len(threads),
@@ -255,6 +285,8 @@ def capture_thread_evidence(stop: threading.Event, priority_tids=()) -> dict:
             if tid in by_tid and tid not in {int(task.name) for task in selected}],
         "proc_task_selection": "running_native_operation_tids_then_python_threads_then_other_tids",
         "proc_tasks_error": task_error,
+        "top_cpu_threads": top_cpu,
+        "cpu_sample_window_s": cpu_window_s,
         "process_maps": _read_proc(Path("/proc/self/maps"), 256 * 1024),
         "process_maps_limit_bytes": 256 * 1024,
         "resources": {"process_status": _read_proc(Path("/proc/self/status"), 8192),

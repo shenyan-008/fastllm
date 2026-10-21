@@ -668,7 +668,22 @@ namespace fastllm {
         QWEN35_MTP_FAST_SEQ_MAX - 1;
     static constexpr int QWEN35_MTP_PREFIX_SNAPSHOT_BATCH_MAX = 4;
     static constexpr int QWEN35_BATCH_PREFILL_SEQ_MAX = 4096;
-    static constexpr int QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE = 2048;
+    // Long multimodal prefills are split into fixed chunks and each chunk pays a
+    // draft + checkpoint boundary. The value used to be hard-coded to 2048, which
+    // made the boundary frequency untunable from the command line. Allow an
+    // explicit opt-in override (default keeps the historical 2048 behaviour).
+    static int Qwen35PrefillChunkMax() {
+        static const int value = []() {
+            const char *env = getenv("FASTLLM_QWEN35_PREFILL_CHUNK_MAX");
+            int v = (env != nullptr) ? atoi(env) : 0;
+            if (v <= 0) return 2048;
+            if (v < 512) return 512;
+            if (v > 8192) return 8192;
+            return v;
+        }();
+        return value;
+    }
+    static const int QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE = Qwen35PrefillChunkMax();
 
     static int Qwen35DFlashCacheTrimThreshold(int slidingWindow) {
         const int keepTokens = std::max(1, slidingWindow - 1);
