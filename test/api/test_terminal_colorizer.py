@@ -7,6 +7,8 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "fastllm_pytools"))
 from terminal_colorizer import (
     ANSI_RESET,
+    CACHE_CAPACITY_COLOR,
+    CACHE_COLORS,
     CACHE_RESTORE_COLOR,
     COLORS,
     DECODE_AVERAGE_COLOR,
@@ -77,11 +79,31 @@ class TerminalColorizerTest(unittest.TestCase):
         capacity_line = next(item for item in tty.splitlines() if "Cache capacity" in item)
         average_line = next(item for item in tty.splitlines() if "Native decode average" in item)
         self.assertTrue(decode_line.startswith(COLORS["decode"]))
-        self.assertTrue(capacity_line.startswith(COLORS["cache"]))
+        self.assertTrue(capacity_line.startswith(CACHE_CAPACITY_COLOR))
         self.assertTrue(average_line.startswith(DECODE_AVERAGE_COLOR))
-        self.assertNotEqual(COLORS["cache"], COLORS["decode"])
+        self.assertNotEqual(CACHE_CAPACITY_COLOR, COLORS["decode"])
         self.assertNotEqual(DECODE_AVERAGE_COLOR, COLORS["decode"])
         self.assertEqual(log.getvalue(), READY + status + average)
+
+    def test_cache_family_is_yellow_and_tiers_get_lighter(self):
+        candidates = ("[fastllm-event] seq=7 timestamp_monotonic_ns=8 category=cache "
+                      "request=req-1 native_handle=7 event=cache_candidates "
+                      "l1_resident_tokens=14976 l2_host_tokens=0 l2_query_status=ok\n")
+        ssd = ("[fastllm-event] seq=8 timestamp_monotonic_ns=9 category=cache "
+               "request=req-1 native_handle=7 event=cache_result source_tier=L3 "
+               "effective_reused_tokens=96896 read_mib_s=2011.9\n")
+        log, terminal = io.StringIO(), io.StringIO()
+        process_lines([READY, candidates, ssd], log, terminal, "user")
+        tty = terminal.getvalue()
+        l1 = next(item for item in tty.splitlines() if "L1 prefix candidate" in item)
+        l2 = next(item for item in tty.splitlines() if "L2 prefix candidate" in item)
+        l3 = next(item for item in tty.splitlines() if "SSD cache: hit" in item)
+        self.assertTrue(l1.startswith(CACHE_COLORS["L1"]))
+        self.assertTrue(l2.startswith(CACHE_COLORS["L2"]))
+        self.assertTrue(l3.startswith(CACHE_COLORS["L3"]))
+        self.assertEqual([CACHE_COLORS[t] for t in ("L1", "L2", "L3")],
+                         ["\033[38;5;136m", "\033[38;5;178m", "\033[38;5;222m"])
+        self.assertEqual(log.getvalue(), READY + candidates + ssd)
 
     def test_unknown_line_stays_plain(self):
         line = "ordinary server message\n"

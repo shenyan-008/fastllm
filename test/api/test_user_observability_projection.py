@@ -227,16 +227,19 @@ class HumanUserTest(unittest.TestCase):
         tool=view.line(event("tool","tool_call","count=1 name=not_in_raw_producer",source="python"))
         self.assertIn("count: 1",tool);self.assertNotIn("not_in_raw_producer",tool)
 
-    def test_original_color_definitions_and_functions_are_unchanged(self):
+    def test_protected_helpers_are_unchanged_and_cache_palette_is_pinned(self):
         path=Path(__file__).resolve().parents[2]/"tools/fastllm_pytools/terminal_colorizer.py"
         before=subprocess.run(["git","show","bf0bb92d:tools/fastllm_pytools/terminal_colorizer.py"],cwd=path.parents[2],text=True,capture_output=True,check=True).stdout
         def protected(code):
             result={}
             for node in ast.parse(code).body:
                 name=node.name if isinstance(node,ast.FunctionDef) else next((t.id for t in node.targets if isinstance(t,ast.Name)),None) if isinstance(node,ast.Assign) else None
-                if name in {"COLORS","CACHE_COLORS","ANSI_RESET","_ansi256","colorize_line","category_for_line","_legacy_category"}:result[name]=ast.dump(node)
+                if name in {"ANSI_RESET","_ansi256","colorize_line","category_for_line","_legacy_category"}:result[name]=ast.dump(node)
             return result
         self.assertEqual(protected(before),protected(path.read_text()))
+        from terminal_colorizer import CACHE_COLORS
+        self.assertEqual([CACHE_COLORS[t] for t in ("L1","L2","L3","MISS")],
+                         ["\033[38;5;136m","\033[38;5;178m","\033[38;5;222m","\033[38;5;214m"])
         for tier in ("L1","L2","L3","MISS"):
             line=event("cache","cache_result",f"source_tier={tier} effective_reused_tokens=128");human=UserTerminalView().line(line)
             colored=colorize_user_line(line,human);self.assertEqual(strip_ansi(colored),human)

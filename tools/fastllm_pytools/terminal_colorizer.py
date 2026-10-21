@@ -22,7 +22,7 @@ def _ansi256(code: int) -> str:
 
 
 COLORS = {
-    "cache": _ansi256(51),       # L1; L2/L3/MISS are selected below
+    "cache": _ansi256(178),      # cache fallback; L1/L2/L3/MISS are selected below
     "vision": _ansi256(45),
     "prefill": _ansi256(117),
     "decode": "\033[32m" + _ansi256(46),
@@ -38,18 +38,20 @@ COLORS = {
 # Restoring the prefix cache is neither decode nor a warning: give it its own
 # pure yellow so the user line cannot be mistaken for the native-decode green.
 CACHE_RESTORE_COLOR = _ansi256(226)
-# Capacity is cache bookkeeping, not a decode measurement: keep it in the cache
-# colour family (L1 cyan) so it never reads as native-decode green.
-CACHE_CAPACITY_COLOR = COLORS["cache"]
+# Capacity is cache bookkeeping: palest yellow, still in the cache family.
+CACHE_CAPACITY_COLOR = _ansi256(229)
 # "Native decode average" summarises the decode phase: stay green, but a
 # clearly darker shade than the live decode line (46) at a glance.
 DECODE_AVERAGE_COLOR = _ansi256(34)
 
+# Every cache line is yellow; L1 -> L2 -> L3(SSD) gets progressively lighter so
+# the tier is readable at a glance. Search hits keep an orange-yellow so they do
+# not look like a warning (warning stays 220).
 CACHE_COLORS = {
-    "L1": _ansi256(51),
-    "L2": _ansi256(45),
-    "L3": _ansi256(39),
-    "MISS": _ansi256(33),
+    "L1": _ansi256(136),
+    "L2": _ansi256(178),
+    "L3": _ansi256(222),
+    "MISS": _ansi256(214),
 }
 
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -551,6 +553,20 @@ def _user_line_color(plain: str) -> str | None:
     return color or COLORS.get(category or "")
 
 
+def _cache_tier_color(text: str) -> str | None:
+    """Pick the cache shade named by one projected line (L1 < L2 < L3 lightness)."""
+
+    if "SSD" in text or "L3" in text:
+        return CACHE_COLORS["L3"]
+    if "L2" in text:
+        return CACHE_COLORS["L2"]
+    if "L1" in text:
+        return CACHE_COLORS["L1"]
+    if "MISS" in text or "未命中" in text:
+        return CACHE_COLORS["MISS"]
+    return None
+
+
 def colorize_user_line(original, visible):
     """Color each visible user line from its original event; change text only."""
 
@@ -558,6 +574,7 @@ def colorize_user_line(original, visible):
     suffix = "\n" if plain.endswith("\n") else ""
     replacement = visible[:-1] if visible.endswith("\n") else visible
     base = _user_line_color(plain)
+    category = category_for_line(plain)
     painted = []
     for part in replacement.split("\n"):
         if not part:
@@ -567,6 +584,8 @@ def colorize_user_line(original, visible):
             color = CACHE_CAPACITY_COLOR
         elif "平均原生解码速度" in part or "Native decode average" in part:
             color = DECODE_AVERAGE_COLOR
+        elif category == "cache":
+            color = _cache_tier_color(part) or base
         else:
             color = base
         painted.append(f"{color}{part}{ANSI_RESET}" if color else part)
