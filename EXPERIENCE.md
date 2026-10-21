@@ -156,3 +156,14 @@ master 固定为 5aeae878cfdd1d2a01ef5c0bc8331ad054a0166d。新构建 /mnt/nvme/
 后续仍在feat/inference-per-second-status-20261020开发；69e2576f仅补真实debug请求块内target/draft/checkpoint host调用墙钟，CPU/T0通过，无新增CUDA同步，不改速度公式。新包build/feature-prefill-gap-20261021T053046573166Z/production在14:15:04完成最终带诊断符号核验，SM75/166打包文件/101Python/5ABI/依赖通过，最终库SHA a5a3aa7722ae9fd83766c74fb7264567816a8b2246f013b3dfcf0859c7ac32f6；**未部署、未实测、不是性能修复**。结构发现target→draft→同边界checkpoint串行，但主耗时及整个差额归因仍缺实机分段证据。
 
 原目录存在失败、两次Python worker语法失败、编排JS解析失败和初版未开诊断符号的产物收据全部保留；不能伪装首次全通过。已跑构建36 jobs按原配置完成、无中断，后续新构建30 jobs。用户要求新候选先看完整部署命令、确认后才能替换；不据旧master批准代替新候选确认，不发新请求、不清缓存。部署脚本保留debug/中文user/SSD20261020及用户原全部参数，仅切换feature新目录。完整状态见fastllm/docs/prefill-gap-diagnosis-20261021.md（源码内相对docs/）。原135K卡死/native取消不退/泄漏及性能回退没有完整闭环。
+
+
+## 2026-10-21 用户再次换AI交接：长停顿未修复，修复包未部署
+
+真实记录时间：2026-10-21T10:59:37.513533+00:00。完整接续入口 fastllm/docs/snapshot-copy-repair-handoff-20261021.md；新窗口提示词 docs/inference-stall-next-window-prompt-20261021.md（均在fastllm）。源码84af5260为线性状态快照按卡并行复制候选；实际生产planner CPU/ASan/UBSan通过，18:45:14(+08)真正make-j30开始、18:50:51完整构建结束，SM75、symbolsON、error0/100%target，编译器父子进程峰57并不等于57jobs；18:54:53静态166包文件/5ABI/.debug_line/ldd通过。新包/mnt/nvme/LLM/0925/build/snapshot-device-copy-repair-20261021T070749289981Z/production，库SHA de5a618203346d0ab8919a41928fe2e75a12bbfda747818272c4f6b3fd6fc1a9。未部署、模型请求0、GPU/长卡死修复未验收，不能把候选当成已修复。
+
+f2010a82完整ID fastllm-Qwen3.8-27B-FP8-27038c5e9cd249059c94bcc5f2010a82：旧PID5613、旧debug-evidence-repair包、文本2365/MISS、2048处长停后只到2304；原始快照最后10:51:09.664Z仍active/prefill/GPUmax0，无API终态/native_closed。已保存190行raw、94行user、固定日志前缀及SHA于/mnt/nvme/LLM/0925/logs/snapshot-device-copy-repair-20261021T070749289981Z/handoff-current。此长停顿不能用别的4K快照306ms解释。旧PID消失后无法再采旧TID，perf热PC没有，不编造。最新可见36371/36372是18:51:30启动的同一旧包，8080/GPU0–4；旧master51097与5–9计时299295已不在，助手未执行这些现场切换，18081无监听。接手必须重核，不能把log目录等同单PID。
+
+两侧4K功能完成，但严格A/B与全现场单并发失败：candidate1346.692、master1257.450tokens/s，均MISS4096；目标/草稿/快照调用2266.562/312.335/306.425ms，master源码也有串行路径。0–4另一用户请求覆盖candidate全11.014秒；助手漏查master活跃请求，错误已记录CONCURRENCY-REVIEW，不能报性能收益，不自动重跑。不同输入片段/卡组/视觉冷热/时钟也限制归因。监控14:50:34结束，1431行，实际GPU5采样中位349ms，200ms只是请求配置。
+
+SSD落盘后台不等快照准备无同步。当前仅缩短逐卡线性状态D2H串行部分，DFlash312ms及其他156ms仍在，不保证每样本100%。master已有串行快照不代表新增诊断回退无责。pgrep非捕获正则失败和worker_v3 strip破坏git porcelain导致保护断言失败均发生在构建前、原记录保留；v4定向纠正后才首次真正构建。助手提前说“开始构建”已纠正。旧字节copy和CSV列数分析错误也保留。用户现仅要求交接，不再新增实现/构建/启停/部署/请求；下一AI先只读，部署仍展示完整命令并确认，旧额度不能复用。未来构建-j30/SM75，目录边界/57删除/master不变，不push/reset/clean。
