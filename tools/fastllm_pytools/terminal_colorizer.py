@@ -35,22 +35,21 @@ COLORS = {
     "progress": _ansi256(82),
 }
 
-# Restoring the prefix cache is neither decode nor a warning: give it its own
-# pure yellow so the user line cannot be mistaken for the native-decode green.
-CACHE_RESTORE_COLOR = _ansi256(226)
-# Capacity is cache bookkeeping: palest yellow, still in the cache family.
-CACHE_CAPACITY_COLOR = _ansi256(229)
+# Restoring the prefix cache is neither decode nor a warning: pale yellow.
+CACHE_RESTORE_COLOR = _ansi256(229)
+# Capacity is cache bookkeeping: light gold, still in the cache family.
+CACHE_CAPACITY_COLOR = _ansi256(222)
 # "Native decode average" summarises the decode phase: stay green, but a
 # clearly darker shade than the live decode line (46) at a glance.
 DECODE_AVERAGE_COLOR = _ansi256(34)
 
-# Every cache line is yellow; L1 -> L2 -> L3(SSD) gets progressively lighter so
-# the tier is readable at a glance. Search hits keep an orange-yellow so they do
-# not look like a warning (warning stays 220).
+# Every cache line is yellow; the tier is readable by shade: L1 bright, L2 mid
+# gold, L3/SSD darkest. Cache misses keep an orange-yellow so they do not look
+# like a warning (warning stays 220).
 CACHE_COLORS = {
-    "L1": _ansi256(136),
+    "L1": _ansi256(226),
     "L2": _ansi256(178),
-    "L3": _ansi256(222),
+    "L3": _ansi256(136),
     "MISS": _ansi256(214),
 }
 

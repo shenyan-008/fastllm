@@ -239,7 +239,7 @@ class HumanUserTest(unittest.TestCase):
         self.assertEqual(protected(before),protected(path.read_text()))
         from terminal_colorizer import CACHE_COLORS
         self.assertEqual([CACHE_COLORS[t] for t in ("L1","L2","L3","MISS")],
-                         ["\033[38;5;136m","\033[38;5;178m","\033[38;5;222m","\033[38;5;214m"])
+                         ["\033[38;5;226m","\033[38;5;178m","\033[38;5;136m","\033[38;5;214m"])
         for tier in ("L1","L2","L3","MISS"):
             line=event("cache","cache_result",f"source_tier={tier} effective_reused_tokens=128");human=UserTerminalView().line(line)
             colored=colorize_user_line(line,human);self.assertEqual(strip_ansi(colored),human)

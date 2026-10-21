@@ -85,7 +85,7 @@ class TerminalColorizerTest(unittest.TestCase):
         self.assertNotEqual(DECODE_AVERAGE_COLOR, COLORS["decode"])
         self.assertEqual(log.getvalue(), READY + status + average)
 
-    def test_cache_family_is_yellow_and_tiers_get_lighter(self):
+    def test_cache_family_is_yellow_and_tiers_are_distinct(self):
         candidates = ("[fastllm-event] seq=7 timestamp_monotonic_ns=8 category=cache "
                       "request=req-1 native_handle=7 event=cache_candidates "
                       "l1_resident_tokens=14976 l2_host_tokens=0 l2_query_status=ok\n")
@@ -102,7 +102,8 @@ class TerminalColorizerTest(unittest.TestCase):
         self.assertTrue(l2.startswith(CACHE_COLORS["L2"]))
         self.assertTrue(l3.startswith(CACHE_COLORS["L3"]))
         self.assertEqual([CACHE_COLORS[t] for t in ("L1", "L2", "L3")],
-                         ["\033[38;5;136m", "\033[38;5;178m", "\033[38;5;222m"])
+                         ["\033[38;5;226m", "\033[38;5;178m", "\033[38;5;136m"])
+        self.assertEqual(len(set(CACHE_COLORS.values())), 4)
         self.assertEqual(log.getvalue(), READY + candidates + ssd)
 
     def test_unknown_line_stays_plain(self):
