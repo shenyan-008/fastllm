@@ -24826,10 +24826,8 @@ namespace fastllm {
                     continue;
                 }
                 if (ctx->isAbort) {
-                    if (gpuTokenHandoffDiscardedCacheHandles.find(it.first) ==
-                        gpuTokenHandoffDiscardedCacheHandles.end()) {
-                        ctx->TryRecordPagedCache(model);
-                    }
+                    // Same rule as basellm: never publish an aborted prefix while
+                    // holding dictLocker; it can stall the scheduler for a long time.
                     abortHandles.push_back(it.first);
                     continue;
                 }
@@ -36967,8 +36965,17 @@ namespace fastllm {
             std::vector<int> chunkRet;
             std::vector<int> dflashDrafts;
             int firstMtpDraft = -1;
+            bool abortedMidPrefill = false;
             try {
                 for (int st = 0; st < totalLen; ) {
+                    // A client abort must not wait for the whole chunked prefill.
+                    // Stop at the current chunk boundary and return through the
+                    // explicit partial-prefill exit below; the scheduler drops the
+                    // context on its next iteration and releases forwardLocker.
+                    if (context != nullptr && context->isAbort) {
+                        abortedMidPrefill = true;
+                        break;
+                    }
                     // Preserve prefill arithmetic across cold and restored requests:
                     // checkpoint existing complete chunks; do not split the tail
                     // solely to create another checkpoint (FP8/GDN is shape-sensitive).
@@ -37145,6 +37152,16 @@ namespace fastllm {
                 throw;
             }
 
+            if (abortedMidPrefill) {
+                // The prefill stopped before the tail chunk. Do NOT run the
+                // MTP/DFlash epilogue: keptInputLens/nextInputTokens describe the
+                // full sequence, which was never forwarded, and committing that
+                // state is what crashed the previous attempt. Return the last
+                // completed chunk token; the scheduler discards this context.
+                releaseDFlashHidden();
+                eraseDraftCache();
+                return chunkRet;
+            }
             if (seedDFlash || (seedMtp && firstMtpDraft >= 0)) {
                 const int nextToken = chunkRet.back();
                 acceptedTokens = {{nextToken}};

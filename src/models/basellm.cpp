@@ -1915,7 +1915,11 @@ namespace fastllm {
 
             for (auto &it: model->responseContextDict.dicts) {
                 if (it.second->isAbort) {
-                    it.second->TryRecordPagedCache(model);
+                    // Do not publish an aborted prefix here. This loop runs with
+                    // dictLocker held on the scheduler thread; for long contexts the
+                    // synchronous record/publish blocks every API thread and makes
+                    // later requests look permanently queued. Dropping the partial
+                    // prefix only costs one future cache miss.
                     abortHandles.push_back(it.first);
                     continue;
                 }
@@ -2905,6 +2909,13 @@ namespace fastllm {
                 for (int i = 0; i < handles.size(); i++) {
                     ResponseContext *ctx = tokenContexts[i];
                     const bool nativePrompt = ctx->curTokens == 0;
+                    if ((int)ret.size() != (int)handles.size()) {
+                        // The forward returned a short result because the request
+                        // was aborted mid-prefill. Never index past the vector;
+                        // mark the context ending and let the abort path release it.
+                        ctx->isEnding = true;
+                        continue;
+                    }
                     int curRet = ret[i];
                     if (curRet == model->eos_token_id || model->eos_token_ids.find(curRet) != model->eos_token_ids.end()) {
                         ctx->isEnding = true;
