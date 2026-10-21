@@ -15,7 +15,7 @@
 
 ## 1. 现场（必须重核，不要照抄）
 
-- 源码 `/mnt/nvme/LLM/0925/fastllm`；分支 `feat/inference-per-second-status-20261020`；HEAD 以 `git log -1` 为准（交接时 `d8912c2d`）。
+- 源码 `/mnt/nvme/LLM/0925/fastllm`；分支 `feat/inference-per-second-status-20261020`；代码 HEAD `d8912c2d`（其后只应有交接文档提交，交接时 HEAD `62226712`）；实际以 `git log -1` 为准。
 - master 必须是 `5aeae878`；工作区只应有 `evidence/ple-ssd-20261001/` 57 项未暂存删除。
 - 生产 0–4 / 8080：交接时 PID **724978**，23:42:12 启动，run dir `logs/user-deploy-quiet-20261021T144323140183041Z`，库 `build/quiet-idle-20261021T2225Z/production`（SHA `26bd43c2…`）。
 - 5–9 / 18081：交接时无监听、无实例。
@@ -51,7 +51,7 @@
 - 禁宽匹配 `pgrep/killall`；kill 前按「端口 + GPU 组 + 完整命令行」三重确认并先打印 PID（曾误杀 238388）。
 - forward 块循环**禁 break**（v2 崩溃教训）。
 - 复现必须图+文（`测试/3.png` + `测试/prompt.txt`）；f2010a82 是纯文本变体。
-- 不跑 147K/256K 长跑定位；构建只进 `build/<新目录>`、`-j30`、显式 SM75；日志只进 `logs`。
+- 不跑 147K/256K 长跑定位；新构建默认只进 `build/<新目录>`、`-j30`、显式 SM75；本轮例外：服务已停 + 旧库备份后做过一次原地增量构建；日志只进 `logs`。
 - 每步先写 `/mnt/nvme/LLM/0925/logs/actions.jsonl` + fsync。
 - 停服务只用 SIGTERM（SIGINT 不退）；部署前展示完整命令并由用户确认。
 
@@ -110,6 +110,9 @@ kill -TERM <pid>
 ```
 
 禁止 `pgrep -f`/`killall` 宽匹配（曾误杀生产 238388）；SIGINT 不退，只用 SIGTERM。
+
+### 6.3 回退
+
 - 回退库：`logs/inplace-update-20261021T2309Z/libfastllm_tools.so.pre-update`（`2b50db0e`）。
 - 回退代码：`git revert --no-edit d8912c2d 1239a686 fa7d6e24 635bc4f0 442e2e58 7195e2eb eae5e0cb e36bc326 ee8d6772`（逆序，只在用户要求时）。
 

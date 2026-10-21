@@ -181,7 +181,7 @@
 
 ### 16.2 源码与构建
 
-- 分支 `feat/inference-per-second-status-20261020`，HEAD **`d8912c2d`**；master **`5aeae878`** 未动；`git status` 57 项历史删除未暂存。
+- 分支 `feat/inference-per-second-status-20261020`，代码 HEAD **`d8912c2d`**（HEAD 现为 `62226712`，其后仅交接文档提交）；master **`5aeae878`** 未动；`git status` 57 项历史删除未暂存。
 - 本窗口提交（新→旧）：`d8912c2d` 解码 120；`1239a686` 解码 84；`fa7d6e24` 首 token 归预填充蓝；`635bc4f0` L1 亮黄/恢复浅黄/SSD 最深金；`442e2e58` 缓存统一黄色系；`7195e2eb` 逐行着色；`eae5e0cb` 恢复黄；`e36bc326` idle guard；`ee8d6772` 预填充/解码分色。
 - 构建方式：**原地增量**（服务已停、无监听时执行）在 `build/quiet-idle-20261021T2225Z/production`。
   - 新库 **`26bd43c2ac5c7ee0…`**，mtime 23:14:32；
