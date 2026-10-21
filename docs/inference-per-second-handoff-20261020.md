@@ -1,3 +1,5 @@
+> **2026-10-21 当前：账本修复版已实际部署，待用户复现验收。** 源码3ae254c1，[修复与证据](cache-ledger-stall-repair-20261021.md)。8080/API139495、中文user139496，库SHA d1a88100…40fb489a；新build/debug-evidence-stall-ledger-repair-20261021-r1/production。原71839卡死现场已存，单次正常SIGINT退出，保留SSD/20261020。新日志logs/user-deploy-stallledger-20261021T010819740837480Z，完整debug/raw/user/diagnostics；监控140878每5秒，至09:39左右只停监控。CPU已复现/修复账本超限重复全表扫，5target所有权/发布/回归通过；当前未代发模型请求，不把startup ready报成旧卡死已实机闭环。master仍5aeae878、57历史删除未暂存。下文均为历史阶段。
+
 > **2026-10-21 当前生产故障，修复CPU验收已通过：** 生产71839仍卡在原生CPU线程，未替换。缓存账本超限全表扫描已actual-header T0复现并完成5target回归；[修复证据](cache-ledger-stall-repair-20261021.md)。下一步新目录SM75/-j36构建，不把CPU通过当线上恢复。监控126018已运行，当前热PC采样仍待用户；master5aeae878不动、57历史删除不暂存。下文旧“等待复现/已部署”状态保留历史。
 
 > **2026-10-21 当前已部署并等待用户复现：** [停滞诊断修复与验收](debug-evidence-stall-20261021.md)。完整运行包build/debug-evidence-stall-20261021-r2，native9bb1d7dc/Python61b70c2d，库SHA4b8d8aa7…bccf7a0；生产API71839/中文user71840，8080 ready、GPU0–4。保留SSD/20261020；debug/raw/user与独立diagnostics在logs/user-deploy-stalldiag-20261021T001624289280363Z。监控74364每5秒/30分钟（08:48左右只停监控，不停服务），生产模型请求由用户发起，本轮代发0。原T1失败保留，native有限收尾与user复活已分开，真实raw定向关闭；历史几十分钟GPU零负载根因待复现。master仍5aeae878，57历史删除未暂存。下文为历史阶段。
@@ -199,3 +201,29 @@
 ## 2026-10-21 缓存账本修复CPU阶段通过，尚未构建/恢复生产
 
 见docs/cache-ledger-stall-repair-20261021.md。actual-header纯CPU已复现旧问题并完成5target联合所有权/发布/性能gate，旧全扫309–1759ms降到6.5–8.0ms，原记录全保留。前三个fixture/编译失败原样保存，未降低guard。新本轮生产build即将启动；当前71839仍挂、没有把CPU通过报成实机修好。
+
+
+## 2026-10-21 09:07 新库构建成功，实机替换进行中
+
+代码checkpoint3ae254c1683aa3ba066c8f0683243f099224fd10，5target CPU联合gate通过。新build/debug-evidence-stall-ledger-repair-20261021-r1/production已配置/编译exit0，make-j36/显式SM75/error0/[100%] target，通过5ABI/依赖/.debug_line/101Python拷贝。新库SHA256 d1a88100c1fab269d3677452c11f44522cb1e0b5c4797f1d6934c1ec40fb489a。
+
+为最快最小构建，从不可变r1树复制旧对象到新目录，CMake按依赖实际只重编qwen3_5.cpp与model.cpp（实际编译进程峰2，因为仅2个变更consumer，不伪称满36个待编文件），重新链接.so。所有未改CUDA对象复用、旧build哈希不动，没有篡改依赖时间戳。来源见build-artifact/IMMUTABLE-SEED-REUSE.json/ARTIFACT-RESULT.json。
+
+CPU时间对照补充限制：旧probe -O2，新gate Release -O3/-DNDEBUG，47/205/219倍仅同输入观测，不作严格修复因果A/B收益。算法每次最多64访问边界与live/durable/所有权/发布回滚语义通过不受此差异影响。原RESULT不改，COMPARISON-SCOPE.json单独纠正；不为数字再增加重复probe。
+
+按用户既有明确部署授权，现在执行旧71839现场保存与一次正常SIGINT，若退出失败立即报告并停，不擅自循环或清缓存。成功后一次启动新库，保留生产SSD/20261020/全部原参数，中文user+完整debug+15s诊断，新run独立。当前尚未报实机修复验收；真实请求等待用户，不代发。
+
+
+## 2026-10-21 09:10 最终修复版已部署，等待用户真实复现
+
+本轮最小原生修改为include/utils/prefix_cache_page_ledger.h：ObserveL1由每页全表扫改为最多64候选增量扫描，用canonical key书签，不留失效iterator、不调大软上限、不删活/durable/lease/quarantine记录；显式清理保持完整结果且改单pass。代码提交3ae254c1683aa3ba066c8f0683243f099224fd10。新/旧5target CPU语义及观察对照通过，但old-O2/new-O3不同，时间比仅观测对照、不能称严格A/B收益。三个失败因新fixture/编译适配已精确关闭，原始记录全留，不是多次GPU盲重试。
+
+新库已在独立build/debug-evidence-stall-ledger-repair-20261021-r1/production成功配置/编译（SM75、make-j36、error0），复用不可变旧构建未改对象并实际重编2个header consumer，再链接新库。SHA256 d1a88100c1fab269d3677452c11f44522cb1e0b5c4797f1d6934c1ec40fb489a；依赖、5ABI、.debug_line及101Python/source manifest通过。源和master无合并。
+
+生产实际切换：旧71839在01:08:20.326UTC仅一次SIGINT，01:08:20.954UTC正常退出/端口空，约0.628秒，无TERM/KILL。旧卡死proc/native线程/内存/maps/环境/diagnostics清单保存在新run/OLD-HANG-SCENE.json，旧全部raw和诊断未删。perf样本未收到则仍未收到，不包装成已定位当前PC。新实例01:08:20.958UTC单次启动，API139495/中文user139496/launcher139493；8080 ready。actual mapped.so新inode131743932/SHA、全101Python、manifest提交3ae254c1、CVD0–4/TP0–3/draft4/PSTATE0–4/8080 metrics/诊断sink15s/NUMA与FT_THREADS未设置均核对。
+
+保留生产SSD/20261020、quota256GiB/L2 16GiB/checkpoint interval256及全部原生产参数，没有8192测试覆盖，没有清缓存。新日志根：/mnt/nvme/LLM/0925/logs/user-deploy-stallledger-20261021T010819740837480Z，server.log/raw.log完整原始debug，user.log中文投影，diagnostics为独立fsync快照。r2监控规则11CPUfixture通过，原样复用到新run/monitor-r2，PID140878，每5秒/30分钟，01:09:15.609UTC启动至约01:39:15.609UTC（09:39本地）只退出监控，服务诊断仍继续。
+
+验收边界：本轮新库模型请求代发0，用户现在可开始实际复现。CPU已明确修了账本过阈值扫描悬崖，当前生产复发/性能闭环尚待用户；不宣称所有卡死和GPU利用率问题已根治。当前入口栈/128线程/权限/配额限制原样，实时告警按可信来源区分不确定阶段，不替代故障根因。
+
+原始收据：本phase joint-cpu-r1-verified/RESULT.json及COMPARISON-SCOPE.json，build-artifact/ARTIFACT-RESULT.json，PRODUCTION-READY.json；生产run/READY-RECEIPT.json与ROOT-READY-REVIEW.json，monitor-r2/ACTIVATION-RECEIPT.json。阶段Git仅当前feature分支本地保存，不push/reset/clean/master合并，57项历史删除继续未暂存。

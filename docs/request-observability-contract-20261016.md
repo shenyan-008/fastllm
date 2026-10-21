@@ -1527,3 +1527,10 @@ CPU联合140项0失败0错误1源码无库skip已通过；fresh SM75/-j36构建�
 API request_finished取消终态不代表已经提交的GPU/native forward可立刻中断。实机显示取消后约1.034秒的prefill/first_token/native progress和abort cleanup仍是底层真实事实：debug/raw必须保留，不能笼统当作Python幽灵循环删掉。user已经完成的public request不得被这些事件重新激活；最近4096终态owner有界保留，warning/error不隐藏，新publicID复用handle正常，纯显示不改原字段或时间戳。
 
 生产已按用户最新授权部署，未代发推理，等待用户复现原历史长卡顿；记录能力的验收不是原卡顿根因修复验收。
+
+
+## 2026-10-21 CPU忙GPU闲停滞与账本修复交付
+
+实际生产复现证明不能以CPU低负载作为请求停滞告警前提：nativeCPU约100%单核、GPU全0、token不推进同样必须留痕；旧错误条件已被独立11fixture规则取代，当前monitor140878。API取消也不代表native返回，应保留nativepending及后续排队证据；原始行身份有非法追加Auto时明确拒收/留badline，不拼造新请求ID；日志来源积压/时钟旧则标记source_unreliable，不能伪报精准阶段。
+
+账本ObserveL1超限重复全表扫已actual-header CPU复现并最小有界修复，生产3ae254c1/API139495已ready。功能/源码/CPU/构建/部署和用户复现验收分开，当前真实复现仍待用户。详见cache-ledger-stall-repair-20261021.md最终节。
