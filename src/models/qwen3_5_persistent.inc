@@ -1597,7 +1597,8 @@ public:
             exportProtectedBytes == 0 && queuedStateBytes == 0 && poolInflight == 0 &&
             d2Pending == 0 && d2Slots == 0 && storeInflight == 0 &&
             admittedCheckpoints.load() == terminalCheckpoints.load() &&
-            expectedCheckpoints.load() == 0 && degraded.load() == 0) {
+            expectedCheckpoints.load() == terminalCheckpoints.load() &&
+            degraded.load() == 0) {
             return;
         }
         PrefixCacheDebug("[Prefix SSD] ssd-watermark: event=idle_sample queued=%zu "
