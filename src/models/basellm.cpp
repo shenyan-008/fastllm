@@ -4,6 +4,7 @@
 
 #include "basellm.h"
 #include "utils.h"
+#include "utils/checkpoint_trace.h"
 #include "utils/cuda_cache_budget.h"
 #include "utils/load_stage_timing.h"
 #include "utils/prefix_cache_logging.h"
@@ -831,9 +832,12 @@ namespace fastllm {
             reusablePrefixLen = 0;
         }
 
+        CheckpointTrace("record_begin", (long long)this->allTokens.size(),
+                        (long long)this->pastKeyValues.size());
         // Record the ready event on the model's persistent producer streams,
         // before any page is made recyclable in the trie.
         model->RecordPagedPrefixProducerEvents();
+        CheckpointTrace("record_producer_events_done");
         std::function<void(Data&)> recordPagedCache = [&](Data &cache) {
             if (cache.multiDeviceData && !cache.multiDeviceDatas.empty()) {
                 bool recordedLocal = false;
@@ -868,9 +872,12 @@ namespace fastllm {
                  pagedCacheTokenLen(kvSecond) < reusablePrefixLen)) {
                 continue;
             }
+            CheckpointTrace("record_layer", i, reusablePrefixLen);
             recordPagedCache(kvFirst);
             recordPagedCache(kvSecond);
+            CheckpointTrace("record_layer_done", i);
         }
+        CheckpointTrace("record_end", (long long)this->allTokens.size());
     }
 
     PagedCacheManager* basellm::GetPagedKVCacheManager(int layerIndex, bool isKey) const {
@@ -2714,6 +2721,7 @@ namespace fastllm {
                 RequestDiagnosticBatchOperation diagnosticForwardWait(handles, "forward_lock_wait",
                     RequestDiagnosticResource("model.forwardLocker", &forwardLocker).c_str());
                 forwardLocker.lock();
+                CheckpointTrace("forward_lock_acquired");
                 diagnosticForwardWait.Finish();
                 RequestDiagnosticBatchOperation diagnosticForward(handles, "native_forward",
                     RequestDiagnosticResource("model.forwardLocker", &forwardLocker).c_str());

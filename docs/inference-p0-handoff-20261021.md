@@ -100,3 +100,19 @@
 - 小尺度（4K/16K）测不出卡死，别在那里反复烧时间。
 - 复现必须图+文（3.png + prompt.txt）；f2010a82 是纯文本变体，不能当多模态证据。
 - 不把 CPU/build/ready 通过写成“实机修复”。
+
+## 11. 2026-10-21 21:36 复现进展（旧包 + L1 压力）
+
+在 5-9 用旧包 d28cc597 依次发送 80k-b / 80k-c / 80k-d（不同片段）后：
+- 80k-b 6.7s（复用 79,872）、80k-c 13.0s（复用 73,728 + 新算 6,431）；
+- 80k-d 90.0s 未完成（客户端 90s deadline 超时，done=false）——复现到“长请求卡住不返回”；
+- 随后 text2600 请求 7.2s 完成（复用 2,688）。
+
+结论：旧包在 L1 被推高后可以复现 90s 级卡住，可作为修复验证的测试床；但该实例是老包（无 diagnostics ABI），没有线程/栈 sidecar。下一步用带诊断的包（build/inference-p0-20261021T2140Z）在同条件复现并抓 sidecar。
+
+## 12. 原生 checkpoint 追踪（2026-10-21 21:52 实现并验证）
+
+- 新增 `include/utils/checkpoint_trace.h`：`FASTLLM_TRACE_CHECKPOINTS=1` 时按线程每 100ms 最多打一条 `[ckpt] tid= label= a= b= mono_ns=`，默认关闭、行为不变。
+- 打点位置：`TryRecordPagedCache` 的 begin / 每层 / layer_done / end；多模态块循环 `mm_chunk_begin(st,curLen)`；`forwardLocker` 获取后 `forward_lock_acquired`。
+- 5–9 实测（instrumented 包，lib `35f69c3d`）：16K 请求得到 8 条 `record_begin`；**80K 请求得到 47 条 `record_begin` + 42 条 `record_layer_done`（含层号 a=19/39/59/63）**，说明卡在登记循环时会停在具体层号。
+- 局限：只有打点处可见；若卡在两层之间、或未打点的函数内部，需要下一步的进程内采样器（SIGPROF+backtrace+addr2line）才能到“行”。

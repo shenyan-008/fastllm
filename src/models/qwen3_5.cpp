@@ -3,6 +3,7 @@
 //
 
 #include "utils.h"
+#include "utils/checkpoint_trace.h"
 #include "utils/load_stage_timing.h"
 #include "utils/prefix_cache_logging.h"
 #include "utils/prefill_chunk_profile.h"
@@ -37216,6 +37217,7 @@ namespace fastllm {
                 std::vector<int> chunkRet;
                 for (int st = 0; st < totalLen; ) {
                     const int curLen = std::min(chunkSize, totalLen - st);
+                    CheckpointTrace("mm_chunk_begin", st, curLen);
                     Data curInputIds, curPositionIds, curHiddenStates;
                     Split(inputIds, 1, st, st + curLen, curInputIds);
                     Split(mropePositionIds, 1, st, st + curLen,
