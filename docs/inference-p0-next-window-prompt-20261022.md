@@ -18,7 +18,7 @@
 - 源码 `/mnt/nvme/LLM/0925/fastllm`；分支 `feat/inference-per-second-status-20261020`；代码 HEAD `d8912c2d`（其后只应有交接文档提交，交接时 HEAD `62226712`）；实际以 `git log -1` 为准。
 - master 必须是 `5aeae878`；工作区只应有 `evidence/ple-ssd-20261001/` 57 项未暂存删除。
 - 生产 0–4 / 8080：交接时 PID **724978**，23:42:12 启动，run dir `logs/user-deploy-quiet-20261021T144323140183041Z`，库 `build/quiet-idle-20261021T2225Z/production`（SHA `26bd43c2…`）。
-- 5–9 / 18081：交接时无监听、无实例。
+- 5–9 / 18081：交接时 18081 无监听；GPU 5–9 状态无法从本沙箱直接核验（见下条）。
 - **沙箱限制**：DSH 的 bash 在 bwrap 里（`--unshare-pid`、无 `/dev/nvidia`），看不到宿主机 PID/maps，`nvidia-smi` 不可用；端口和文件可见。需要用日志/诊断侧证，或请用户提供。
 
 ## 2. 已完成（不要重复做）
