@@ -116,3 +116,34 @@
 - 打点位置：`TryRecordPagedCache` 的 begin / 每层 / layer_done / end；多模态块循环 `mm_chunk_begin(st,curLen)`；`forwardLocker` 获取后 `forward_lock_acquired`。
 - 5–9 实测（instrumented 包，lib `35f69c3d`）：16K 请求得到 8 条 `record_begin`；**80K 请求得到 47 条 `record_begin` + 42 条 `record_layer_done`（含层号 a=19/39/59/63）**，说明卡在登记循环时会停在具体层号。
 - 局限：只有打点处可见；若卡在两层之间、或未打点的函数内部，需要下一步的进程内采样器（SIGPROF+backtrace+addr2line）才能到“行”。
+
+## 13. 2026-10-21 22:35 静音修复与最新构建（以此为准）
+
+**问题**：`--prefix_cache_log_level debug` 时，写盘 lane-0 每约 500ms 打一条全零 `[Prefix SSD] ssd-watermark: event=idle_sample ...`，模型加载与空闲时刷屏（10-20 的生产日志里已有 3,780/5,296 条；18:54 快照 1,136 条，非本轮引入）。
+
+**修复**：`PrintIdleWatermarkLocked` 改为**全零不打印**（提交 `9dbcf483`）。5–9 实测（lib `2b50db0e`）：完整启动到 ready，`idle_sample` **0 条**，其它 `[Prefix SSD]` 行（12 条）正常。
+
+**最新构建（均 -j30、显式 SM75、diagnostic symbols ON）**：
+
+| 用途 | 路径 | lib SHA256 |
+|---|---|---|
+| **可部署（静音，推荐）** | `build/quiet-idle-20261021T2225Z/production` | `2b50db0e…e9e07c9` |
+| 追踪开（抓卡死） | `build/instrumented-p0-20261021T2150Z/production` | `35f69c3d…4abbb3d` |
+| 上一版（生产 22:04 已部署） | `build/inference-p0-20261021T2140Z/production` | `9ec03805…61db29` |
+
+**生产状态**：22:04 用户自行部署 `inference-p0`（PID 516524，run `logs/user-deploy-p0-20261021T140332060183993Z`），带着 `FASTLLM_TRACE_CHECKPOINTS=1`。建议换到 `quiet-idle` 并去掉 trace（除非正在抓卡死）。
+
+**诊断能力（`40cfe60b` + `50ec5a6e`）**：sidecar 新增**每线程 100ms CPU%** 与 `top_cpu_threads`；`FASTLLM_TRACE_CHECKPOINTS=1` 时打印 `[ckpt]`（`record_begin/record_layer(层号)/record_layer_done/record_end`、`mm_chunk_begin(st,curLen)`、`forward_lock_acquired`），80K 实测 47+42 条。
+
+## 14. 本轮 Git（可回退）
+
+| 提交 | 内容 |
+|---|---|
+| `7fa8550d` | 中断后仍计算/排队：5 处修复 |
+| `5a3a8b09` | 事故教训 + 修复文档 |
+| `40cfe60b` | 诊断每线程 CPU + 分块上限可配置 |
+| `50ec5a6e` | checkpoint 追踪 |
+| `b690aafc` | P0 交接文档 + 新窗口提示词 + 横幅 |
+| `9dbcf483` | idle_sample 全零不打印 |
+
+回退：`git revert --no-edit 9dbcf483 50ec5a6e 40cfe60b 5a3a8b09 7fa8550d`（逆序）。master `5aeae878` 未动；`evidence/ple-ssd-20261001/` 57 项删除未暂存。
