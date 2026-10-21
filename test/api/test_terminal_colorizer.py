@@ -7,6 +7,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "fastllm_pytools"))
 from terminal_colorizer import (
     ANSI_RESET,
+    CACHE_RESTORE_COLOR,
     COLORS,
     colorize_line,
     process_lines,
@@ -45,6 +46,19 @@ class TerminalColorizerTest(unittest.TestCase):
         self.assertNotEqual(COLORS["prefill"], COLORS["decode"])
         self.assertEqual(log.getvalue(), READY + prefill + decode)
         self.assertNotIn("\033[", log.getvalue())
+
+    def test_cache_restore_status_uses_cache_color_not_decode(self):
+        restore = ("[fastllm-event] seq=3 timestamp_monotonic_ns=4 category=progress "
+                   "request=req-1 native_handle=7 event=request_status phase=cache_restore "
+                   "native_rate_state=pending\n")
+        log, terminal = io.StringIO(), io.StringIO()
+        process_lines([READY, restore], log, terminal, "user")
+        line = next(item for item in terminal.getvalue().splitlines()
+                    if "Restoring prefix cache" in item)
+        self.assertTrue(line.startswith(CACHE_RESTORE_COLOR))
+        self.assertNotIn(COLORS["decode"], terminal.getvalue())
+        self.assertNotEqual(CACHE_RESTORE_COLOR, COLORS["decode"])
+        self.assertEqual(log.getvalue(), READY + restore)
 
     def test_unknown_line_stays_plain(self):
         line = "ordinary server message\n"

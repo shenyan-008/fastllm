@@ -35,6 +35,10 @@ COLORS = {
     "progress": _ansi256(82),
 }
 
+# Restoring the prefix cache is neither decode nor a warning: give it its own
+# pure yellow so the user line cannot be mistaken for the native-decode green.
+CACHE_RESTORE_COLOR = _ansi256(226)
+
 CACHE_COLORS = {
     "L1": _ansi256(51),
     "L2": _ansi256(45),
@@ -530,6 +534,8 @@ def _user_line_color(plain: str) -> str | None:
             phase = fields.get("phase", "")
             if phase == "prefill":
                 return COLORS["prefill"]
+            if phase == "cache_restore":
+                return CACHE_RESTORE_COLOR
             if phase in {"decode", "finishing"}:
                 return COLORS["decode"]
     color = None
