@@ -298,3 +298,17 @@ CPU时间对照补充限制：旧probe -O2，新gate Release -O3/-DNDEBUG，47/2
 验收边界：本轮新库模型请求代发0，用户现在可开始实际复现。CPU已明确修了账本过阈值扫描悬崖，当前生产复发/性能闭环尚待用户；不宣称所有卡死和GPU利用率问题已根治。当前入口栈/128线程/权限/配额限制原样，实时告警按可信来源区分不确定阶段，不替代故障根因。
 
 原始收据：本phase joint-cpu-r1-verified/RESULT.json及COMPARISON-SCOPE.json，build-artifact/ARTIFACT-RESULT.json，PRODUCTION-READY.json；生产run/READY-RECEIPT.json与ROOT-READY-REVIEW.json，monitor-r2/ACTIVATION-RECEIPT.json。阶段Git仅当前feature分支本地保存，不push/reset/clean/master合并，57项历史删除继续未暂存。
+
+
+## 2026-10-21 09:20 master对照与监控保证边界（只读复核）
+
+用户质疑本轮GPU不稳定与master差异。已实际git show master5aeae878确认：默认ledger cap262144、ObserveL1末尾full trim、无候选时每次全表扫描以及Qwen onRecordPage调用路径在master也存在。因此已T0证明的算法缺陷不是9bb首次引入；但当前真实热点未取得、相同请求/缓存/环境/编译设置性能A/B未做，不能据此排除本轮退化或责怪用户。
+
+当前分支相对master新增debug热路径：原生diagnostic registry mutex/每operation开始结束对象/时钟/TID、首次入口backtrace/dladdr、读端短持锁拷贝，以及每秒容量采样。它们有实际开销；短图片功能实测不代表长上下文/并发/性能无损验收。master未观察到该现象的原因当前未证实。当前产品源码未进一步修改，不启停、不新发模型请求。
+
+当前monitor140878已live核对至09:19:55仍success，每5秒，约09:39到期，仅落盘无external notifications。CPU热/GPU零旧漏警规则已修并11fixture过，日志来源旧/积压则分类source_unreliable；不保证对话自动通知、不把记录能力说成所有故障根因必可还原。独立watchdog15s无真实进度写诊断，仍有thread/byte/权限和预算边界。
+
+新139495的两个用户请求均已有normal native_closed/API ok；最后请求09:17:13完成、复用135168tokens、nativeavg86.436tokens/s，当前0GPU为请求结束后idle。两条新请求不能替代长期或同条件A/B验收，更不能证明之前全卡0/卡死已完全消除。原始raw与monitor样本可核对。只读对照报告MASTER-COMPARISON.json由native审查代理提供，旧所有证据不改。
+
+
+补充时间范围：上节“idle”仅指09:19:55监控样本；后续只读09:20:29 raw已见第三用户请求858794bc…75b7400d在decode，L1复用139264、未缓存2658、原生窗口86.973tokens/s，尚未据此宣称长期性能通过。任何当前状态必须带实际样本时间，不能将已过时idle描述当持续现场。
