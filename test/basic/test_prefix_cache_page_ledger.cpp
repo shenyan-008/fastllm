@@ -287,6 +287,133 @@ void TestLargePublicationConcurrentQuery() {
     assert(ledger.Query(batch.ids.front(),2).size()==2);
 }
 
+
+std::vector<PrefixCachePageIdentity> TrimPages(const char *stream, size_t count) {
+    std::vector<PrefixCachePageIdentity> pages;
+    pages.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        const auto hash = std::string(stream) + "-" + std::to_string(i);
+        pages.push_back(Page(stream, i, "", hash.c_str()));
+    }
+    return pages;
+}
+
+size_t CountRetained(PrefixCachePageLedger &ledger,
+                     const std::vector<PrefixCachePageIdentity> &pages) {
+    size_t count = 0;
+    for (const auto &page : pages) if (ledger.Find(page)) ++count;
+    return count;
+}
+
+void TestBoundedTrimProtectsOwnersAndRecovers() {
+    PrefixCachePageLedger ledger(2); // Soft inactive target; live owners exceed it.
+    int manager = 0;
+    const auto protectedPages = TrimPages("trim-protected", 6);
+    const auto &hot = protectedPages[0];
+    assert(ledger.ObserveL1(hot, &manager, 0, 1));
+    const auto durableGeneration =
+        ledger.RegisterCheckpoint("trim-durable", "identity", {protectedPages[1]});
+    assert(durableGeneration != 0);
+    assert(ledger.FinishCheckpoint("trim-durable", "identity", durableGeneration, true));
+    const auto pendingGeneration =
+        ledger.RegisterCheckpoint("trim-pending", "identity", {protectedPages[2]});
+    assert(pendingGeneration != 0);
+    assert(ledger.ObserveL1(protectedPages[3], &manager, 3, 1));
+    const auto lease = ledger.BeginReclaim(protectedPages[3], 1);
+    assert(lease.Valid()); // Must retain the live migration lease.
+    assert(ledger.ObserveL1(protectedPages[4], &manager, 4, 1));
+    const auto failing = ledger.BeginReclaim(protectedPages[4], 2);
+    assert(failing.Valid() && ledger.FailMigration(failing, "CPU expected failure"));
+    assert(ledger.ObserveL1(protectedPages[5], &manager, 5, 1));
+    const auto runtime = ledger.AcquireRuntime(protectedPages[5]);
+    assert(runtime.Valid());
+
+    for (int i = 0; i < 40; ++i) assert(ledger.ObserveL1(hot, &manager, 0, 1));
+    assert(CountRetained(ledger, protectedPages) == protectedPages.size());
+    assert(ledger.TrimInactive(1) == 0); // None of these owners is disposable.
+
+    const auto failed = TrimPages("trim-failed", 320);
+    const auto generation = ledger.RegisterCheckpoint("trim-failed-root", "identity", failed);
+    assert(generation != 0);
+    assert(ledger.FinishCheckpoint("trim-failed-root", "identity", generation, false));
+    size_t remaining = failed.size();
+    bool removedWhileStillOverLimit = false;
+    for (int i = 0; i < 32 && remaining; ++i) {
+        assert(ledger.ObserveL1(hot, &manager, 0, 1));
+        const size_t next = CountRetained(ledger, failed);
+        // A call which found disposable records must remain bounded even though
+        // six protected records already exceed the soft target of two.
+        assert(next <= remaining && remaining - next <= 64);
+        if (next < remaining) removedWhileStillOverLimit = true;
+        remaining = next;
+    }
+    assert(removedWhileStillOverLimit && remaining == 0);
+    assert(CountRetained(ledger, protectedPages) == protectedPages.size());
+
+    // Previously visited records become eligible later; no negative-result
+    // cache or one-shot cursor may hide this change forever.
+    assert(ledger.EraseCheckpoint("trim-durable", "identity"));
+    for (int i = 0; i < 8; ++i) assert(ledger.ObserveL1(hot, &manager, 0, 1));
+    assert(!ledger.Find(protectedPages[1]));
+    assert(ledger.FinishCheckpoint("trim-pending", "identity", pendingGeneration, false));
+    for (int i = 0; i < 8; ++i) assert(ledger.ObserveL1(hot, &manager, 0, 1));
+    assert(!ledger.Find(protectedPages[2]));
+    assert(ledger.Find(protectedPages[3])->activeLeaseSerial == lease.serial);
+    assert(ledger.Find(protectedPages[4])->failureQuarantined);
+    assert(ledger.Find(protectedPages[5])->runtimeRefCount == 1);
+    assert(ledger.ReleaseRuntime(runtime));
+}
+
+void TestTrimCursorSurvivesGrowthAndFullErase() {
+    PrefixCachePageLedger ledger(1);
+    int manager = 0;
+    const auto live = TrimPages("trim-growth", 2049);
+    // Insertions across a long-lived over-limit sweep force normal unordered
+    // map growth/rehash. Existing owners must never become stale iterators.
+    for (size_t i = 0; i < live.size(); ++i)
+        assert(ledger.ObserveL1(live[i], &manager, (int64_t)i, 1));
+    assert(CountRetained(ledger, live) == live.size());
+    // A batch may replace the map's shared_ptr while a reader keeps the old
+    // immutable record. Sweep progress must follow current canonical ownership,
+    // never a saved PageRecord pointer.
+    const auto heldBeforeBatch = ledger.Find(live[0]);
+    assert(heldBeforeBatch && heldBeforeBatch->l1Generation == 1);
+    const std::vector<PrefixCachePageLedger::L1Adoption> swapped = {
+        {live[0], {}, &manager, 0, 2, {}, {}}};
+    assert(ledger.CommitL1Batch(swapped));
+    assert(heldBeforeBatch->l1Generation == 1 && heldBeforeBatch->l1Page == 0);
+    assert(ledger.Find(live[0])->l1Generation == 2 &&
+           ledger.Find(live[0])->l1Page == 0);
+    const auto failed = TrimPages("trim-growth-failed", 1);
+    const auto generation = ledger.RegisterCheckpoint("trim-growth-root", "identity", failed);
+    assert(generation != 0 &&
+           ledger.FinishCheckpoint("trim-growth-root", "identity", generation, false));
+    for (int i = 0; i < 128 && ledger.Find(failed[0]); ++i)
+        assert(ledger.ObserveL1(live[0], &manager, 0, 1));
+    assert(!ledger.Find(failed[0]));
+    assert(CountRetained(ledger, live) == live.size());
+
+    // Full trim erases any key which could have been a hot sweep bookmark.
+    const auto batch = TrimPages("trim-full-erase", 1024);
+    const auto batchGeneration = ledger.RegisterCheckpoint("trim-full-root", "identity", batch);
+    assert(batchGeneration != 0 &&
+           ledger.FinishCheckpoint("trim-full-root", "identity", batchGeneration, false));
+    assert(ledger.ObserveL1(live[0], &manager, 0, 1));
+    const auto beforeFull = CountRetained(ledger, batch);
+    assert(ledger.TrimInactive(1) == beforeFull);
+    assert(CountRetained(ledger, batch) == 0);
+    assert(CountRetained(ledger, live) == live.size());
+    for (int i = 0; i < 8; ++i) assert(ledger.ObserveL1(live[0], &manager, 0, 1));
+
+    const auto after = TrimPages("trim-after-full", 1);
+    const auto afterGeneration = ledger.RegisterCheckpoint("trim-after-root", "identity", after);
+    assert(afterGeneration != 0 &&
+           ledger.FinishCheckpoint("trim-after-root", "identity", afterGeneration, false));
+    for (int i = 0; i < 128 && ledger.Find(after[0]); ++i)
+        assert(ledger.ObserveL1(live[0], &manager, 0, 1));
+    assert(!ledger.Find(after[0]));
+}
+
 } // namespace
 
 int main() {
@@ -299,6 +426,8 @@ int main() {
     TestLargeBatchInputValidation();
     TestLargeStaleLeaseIsAtomic();
     TestLargePublicationConcurrentQuery();
-    std::printf("PASS ledger semantics: original controls and large-batch validation, atomic stale lease, concurrent query\n");
+    TestBoundedTrimProtectsOwnersAndRecovers();
+    TestTrimCursorSurvivesGrowthAndFullErase();
+    std::printf("PASS ledger semantics: original controls, large-batch atomicity, concurrent query, bounded trim ownership and recovery\n");
     return 0;
 }

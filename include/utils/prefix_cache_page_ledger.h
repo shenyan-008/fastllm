@@ -243,7 +243,7 @@ public:
         record->activeLeaseSerial = 0;
         record->activeLeaseKind = PrefixCacheLeaseKind::NONE;
         record->failureReason.clear();
-        TrimInactiveLocked();
+        TrimInactiveBoundedLocked();
         return true;
     }
 
@@ -968,25 +968,57 @@ private:
         return false;
     }
 
+    static bool IsInactiveTrimCandidate(const PageRecord &record) {
+        return record.runtimeTier == PrefixCacheRuntimeTier::NONE &&
+               record.runtimeRefCount == 0 && record.activeLeaseSerial == 0 &&
+               !record.failureQuarantined && record.durableCheckpointRoots.empty() &&
+               record.durableState != PrefixCacheDurableState::WRITE_PENDING;
+    }
+
+    // ObserveL1 runs once per physical layer/K/V/TP page. A soft limit can be
+    // exceeded entirely by live or durable records; an unsuccessful full sweep
+    // on every observation then costs O(pages * observations). Resume a bounded
+    // sweep instead. A canonical key survives unordered_map rehash; never keep
+    // an iterator across calls, insertions, rollback erases or batch commits.
+    size_t TrimInactiveBoundedLocked() {
+        constexpr size_t kMaxVisits = 64;
+        if (pages_.size() <= maxRecords_) {
+            trimResumeKey_.clear();
+            return 0;
+        }
+        auto it = trimResumeKey_.empty() ? pages_.begin() : pages_.find(trimResumeKey_);
+        if (it == pages_.end()) it = pages_.begin();
+        size_t visited = 0, removed = 0;
+        while (it != pages_.end() && pages_.size() > maxRecords_ && visited < kMaxVisits) {
+            auto candidate = it++;
+            ++visited;
+            if (IsInactiveTrimCandidate(*candidate->second)) {
+                pages_.erase(candidate);
+                ++removed;
+            }
+        }
+        // Reaching the end wraps on the next observation. Inactive transitions
+        // made after an earlier unsuccessful visit must become visible again.
+        if (it == pages_.end() || pages_.size() <= maxRecords_) trimResumeKey_.clear();
+        else trimResumeKey_ = it->first;
+        return removed;
+    }
+
+    // Explicit TrimInactive and existing batch/checkpoint call sites keep the
+    // full-sweep contract. Visit each entry once rather than restarting at begin
+    // after every removal; the same eligible entries are removed in map order.
     size_t TrimInactiveLocked(size_t target = 0) {
         const size_t limit = target == 0 ? maxRecords_ : std::max<size_t>(1, target);
         size_t removed = 0;
-        while (pages_.size() > limit) {
-            auto victim = pages_.end();
-            for (auto it = pages_.begin(); it != pages_.end(); ++it) {
-                const auto &record = *it->second;
-                if (record.runtimeTier == PrefixCacheRuntimeTier::NONE &&
-                    record.runtimeRefCount == 0 && record.activeLeaseSerial == 0 &&
-                    !record.failureQuarantined && record.durableCheckpointRoots.empty() &&
-                    record.durableState != PrefixCacheDurableState::WRITE_PENDING) {
-                    victim = it;
-                    break;
-                }
+        auto it = pages_.begin();
+        while (it != pages_.end() && pages_.size() > limit) {
+            auto candidate = it++;
+            if (IsInactiveTrimCandidate(*candidate->second)) {
+                pages_.erase(candidate);
+                ++removed;
             }
-            if (victim == pages_.end()) break;
-            pages_.erase(victim);
-            ++removed;
         }
+        trimResumeKey_.clear();
         return removed;
     }
 
@@ -1029,6 +1061,7 @@ private:
     uint64_t nextToken_ = 0;
     uint64_t nextCheckpointSequence_ = 1;
     size_t maxRecords_ = 262144;
+    std::string trimResumeKey_; // One owned key only; no unbounded candidate queue.
     size_t maxCheckpoints_ = 65536;
     std::unordered_map<std::string, std::shared_ptr<PageRecord>> pages_;
     std::unordered_map<uint64_t, std::string> runtimeTokens_;

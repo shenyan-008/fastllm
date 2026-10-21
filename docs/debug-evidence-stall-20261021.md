@@ -81,3 +81,30 @@ CPU可以提前复现：真实mutex等待、provider阻塞、finish等待、sink
 验收分层：联合CPU/T0为140项0失败0错误1源码缺库skip；新包两原测试2/2关闭该skip。真实GPU5–9一次两请求完成/取消且抓3份诊断，原粗门禁因native有限收尾progress为false，原结果不改写。发现并修user取消后3条活动复活，最初61项3失败1skip保留，身份hook尾空白解析已修，4项定向0失败0错误0skip（含真实full raw和实际native probe）。最终r2真实CLI en/zh/debug与独立ABI exit0，raw/server字节一致，终态后user活动0，实机新增GPU请求0。
 
 限制：历史长卡顿根因未证实；3快照来自正常请求，入口栈不是当前native用户态栈，kernel_stack读权限错误、128线程/字节和配额边界均真实记录。不能宣称所有死锁已修、无内存泄漏，或以后永不需要复现。每次新修复仍需遵守受控T0/T1。
+
+
+## 2026-10-21 08:30 生产卡死已实证，当前只读定位
+
+用户报告100↔0及再次空转。原先普通波动不能作为结论：长请求4ff41079的37064新token预填充74.09s，18个完整块累计37.90s、块间空档33.26s。随后21530545...b1216于约08:26:52停在104448/135876，至08:29:53仍不推进，GPU全0，原生forward线程75651约100%单核CPU。独立诊断08:27:07/22/38真实保存3份no_confirmed_progress：native_forward持forwardLocker，后台ssd_export_worker和API条件等待；入口栈不能作当前PC。原日志/快照完整保留本production run。
+
+旧新prefix log debug与checkpoint interval256同值，不能归因新开启debug。98304token恢复逐页日志196607条、diag1252.934ms实存，但不等于33s完整根因；同期Capture累计466.9ms，候选区间为Capture之前同步snapshot D2H/旧对象释放以及全前缀Record。新增诊断热路径性能影响尚未做A/B，不宣称无回退。
+
+监控已记录但实时告警没有及时覆盖当前故障，正在核对raw积压与CPU忙GPU闲规则漏报，不能再声称30分钟监控自动等于AI实时定位。perf_event_paranoid=4，当前无sudo免密，gdb/eu-stack缺失；不改变系统权限或擅自暂停服务。已准备一条2秒99Hz当前CPU线程perf命令，等用户在自己终端执行以取得真实热点；不需重发请求。当前没有改源码、配置、重启、回退、清缓存或代发模型请求。
+
+
+## 2026-10-21 真实空转：缓存账本性能悬崖已T0复现，修复进行中
+
+当前生产71839未重启，实际卡住线程75651仍保留。21530545...b1216最后推进08:26:52.819到104448/135876；API08:29:59取消后native未返回，后续请求queued。独立3快照已保存，但只是入口栈，不能代替当前PC。当前perf采样普通权限被perf_event_paranoid4禁止，sudo免密检查要求密码；已给用户2秒99Hz采样命令，用户选择会执行但尚未收到完成/输出文件，不伪造已采样。
+
+监控漏警已锁定：从GPU全0开始raw已无积压，113个CPU忙/GPU0样本被CPU<=5%的错误空闲条件排除，不再归咎日志积压。本轮monitor-r2修正正在独立logs目录准备，暂未替换原monitor。
+
+发现既有PrefixCachePageLedger(maxRecords262144)中ObserveL1每页调用TrimInactiveLocked，上限外不可淘汰时每次遍历全表。实际header纯CPU T0(总6.617s、CMake/SM75标记/make-j36/probe全部rc0)已证明：4096次更新在4097条L1时1.432→309.717ms(216倍)，16385条L1时1.292→1513.619ms(1171倍)，16385 durable时1.196→1759.650ms(1471倍)；live/durable全保留、trim0，GPU/model0。原始logs/debug-evidence-stall-ledger-t0-20261021-r1/RESULT.json与header SHA b999ac6d…39be6f保留，不扩大成生产热PC已实证。
+
+生产临界映射强吻合但属于推算：64层每4层full=16full层×K/V×TP4=128物理pool，页长128，物理页记录数近似合计L1有效tokens。最后可读L1从261248(prefill100352)到263296(prefill102400)，跨262144后104448处pool锁持续busy。当前请求本身cacheMISS，前一请求L3 hit98304，因此不成立‘只有SSD命中才卡’；启用后保存/记账仍会走该路径。
+
+当前只在分支修真实T0缺陷：ObserveL1最多检查64候选、key书签恢复，explicit TrimInactive保持完整结果并改单pass；不抬cap、不删除live/durable/lease/quarantine。原生代理实施、独立代理审查，统一CPU语义/性能gate后才fresh构建。没有改当前服务配置、清缓存、回退或代发请求。当前next Forward内部同步也尚未排除，不能仅凭最后完成块误认CPU所在函数。
+
+
+## 2026-10-21 缓存账本修复CPU阶段通过，尚未构建/恢复生产
+
+见docs/cache-ledger-stall-repair-20261021.md。actual-header纯CPU已复现旧问题并完成5target联合所有权/发布/性能gate，旧全扫309–1759ms降到6.5–8.0ms，原记录全保留。前三个fixture/编译失败原样保存，未降低guard。新本轮生产build即将启动；当前71839仍挂、没有把CPU通过报成实机修好。
