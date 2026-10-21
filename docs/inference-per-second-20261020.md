@@ -98,3 +98,18 @@
 - `测试/.../text_long.json`：3.72 s，prompt 5366、output 128、cached 5248。
 - `测试/3.png`：prompt 1551、output 20，输出“一位金发短发的女性身着黑色西装外套和白色衬衫，手持文件夹，站在书架前。”
 - 终端每秒行：`Callback | 1.000s | 0 events | ... | rss 6969 MiB | host avail 52383 MiB | load1 4.91 | gpu 100 %`，带时间戳；`user.log` 已生成（56,953 B）。
+
+
+## 2026-10-21 最终部署收据（当前）
+
+用户最后明确要求立刻部署等待自己复现。00:16:24UTC对旧8958正常SIGINT，约1.7秒退出，无TERM；端口清空后00:16:25.991UTC一次启动r2。新API71839、中文user进程71840，8080 ready；实际maps路径/inode/SHA、manifest、101Python、CUDA_VISIBLE_DEVICES/PSTATE0–4、8080 metrics、NUMA/FT_THREADS未设置、SSD/20261020与原生产参数均核对。没有8192测试上下文限制，未清缓存。
+
+库SHA256：4b8d8aa73338e6252e0453b702d62cd3779fb28f44d4a78560b1ff52ebccf7a0；native提交9bb1d7dcc22f7bea58c3a1cab46fb01b23290858，Python61b70c2d77fca6be163d1b4a046a24ca0ede3031。r2是独立完整包，原生库来自本轮fresh SM75/-j36构建，纯Python显示修正后复用同一库，不伪称二次全编译。原r1/所有失败记录保留。
+
+新生产日志：/mnt/nvme/LLM/0925/logs/user-deploy-stalldiag-20261021T001624289280363Z。server.log/raw.log完整原始debug，user.log中文投影，diagnostics/request-*.json与events.jsonl为独立fsync现场证据，报障需整目录保留。FASTLLM_DIAGNOSTIC_STALL_SECONDS=15，sink真实进程env已核对。生产模型请求代发0，等待用户复现。后台monitor74364每5秒采样30分钟，UTC00:18:12起至00:48:12左右，届时只退出监控，服务debug与请求诊断继续。
+
+完整ready收据：本run/READY-RECEIPT.json、ROOT-READY-REVIEW.json，以及阶段PRODUCTION-READY-r2.json。monitor/LAUNCH-RECEIPT.json与原始资源/事件采样。
+
+验收分层：联合CPU/T0为140项0失败0错误1源码缺库skip；新包两原测试2/2关闭该skip。真实GPU5–9一次两请求完成/取消且抓3份诊断，原粗门禁因native有限收尾progress为false，原结果不改写。发现并修user取消后3条活动复活，最初61项3失败1skip保留，身份hook尾空白解析已修，4项定向0失败0错误0skip（含真实full raw和实际native probe）。最终r2真实CLI en/zh/debug与独立ABI exit0，raw/server字节一致，终态后user活动0，实机新增GPU请求0。
+
+限制：历史长卡顿根因未证实；3快照来自正常请求，入口栈不是当前native用户态栈，kernel_stack读权限错误、128线程/字节和配额边界均真实记录。不能宣称所有死锁已修、无内存泄漏，或以后永不需要复现。每次新修复仍需遵守受控T0/T1。

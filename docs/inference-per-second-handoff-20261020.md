@@ -1,3 +1,5 @@
+> **2026-10-21 当前已部署并等待用户复现：** [停滞诊断修复与验收](debug-evidence-stall-20261021.md)。完整运行包build/debug-evidence-stall-20261021-r2，native9bb1d7dc/Python61b70c2d，库SHA4b8d8aa7…bccf7a0；生产API71839/中文user71840，8080 ready、GPU0–4。保留SSD/20261020；debug/raw/user与独立diagnostics在logs/user-deploy-stalldiag-20261021T001624289280363Z。监控74364每5秒/30分钟（08:48左右只停监控，不停服务），生产模型请求由用户发起，本轮代发0。原T1失败保留，native有限收尾与user复活已分开，真实raw定向关闭；历史几十分钟GPU零负载根因待复现。master仍5aeae878，57历史删除未暂存。下文为历史阶段。
+
 > **2026-10-21 当前修复：** [活跃请求停滞诊断](debug-evidence-stall-20261021.md)。用户已批准修复/fresh build/实测；本轮补原生实际等待点与独立watchdog，不把“无进度”冒充根因。新build/debug-evidence-stall-20261021-r1与GPU5–9/18081短T1，保护生产8958/8959和8080/SSD20261020。完整实现后联合CPU→新构建→最多两短请求；当前实现中，未验收。
 
 > **2026-10-20 用户授权已实际部署：** [新版本部署与监控](debug-evidence-deployment-20261020.md)。23:48:55 ready，8080/server284807/colorizer284806，实际新production库d28cc597…94e7d、native5a4b2d04/Pythonb8e46241已核对。中文user与完整debug日志新目录user-deploy-debugrepair-20261020T154610621587450Z-284801；独立5秒/2小时监控。只启动一次，未停止旧服务（启动前已无服务），未发推理请求，断连实机验收待用户；master未改。下方历史“未部署”状态已过时。
@@ -124,3 +126,47 @@
 限制：native入口栈8帧/最多16类，可能由早期标签耗尽，明确标记label_budget_exhausted；入口栈不是当前native用户态栈。TP/L2部分后台线程未关联request operation，依赖有界进程线程证据。系统UTC同步未核验，时钟来自实际OS，不承诺外部绝对时间100%准确。
 
 下一步新build/debug-evidence-stall-20261021-r1/production，SM75/-j36并启用离线行号符号；冻结commit后不得动源，构建后一次GPU5–9隔离T1（18081，最多两请求）。生产8958/8959、8080与原build/cache不动，master保持5aeae878；57项历史删除不暂存。
+
+
+## 2026-10-21 fresh构建阶段完成（GPU实测进行中）
+
+源代码冻结9bb1d7dcc22f7bea58c3a1cab46fb01b23290858。全新build/debug-evidence-stall-20261021-r1/production配置/编译exit0，SM75/-j36，实际编译进程峰值68（含nvcc及其子编译器），error:0；[100%] Built target fastllm_tools。库SHA256 4b8d8aa73338e6252e0453b702d62cd3779fb28f44d4a78560b1ff52ebccf7a0。静态核对sm75-only、依赖、5个观测ABI、.debug_line/-g1、101个Python拷贝和manifest全部通过。构建收据logs/debug-evidence-stall-20261021-r1/build-artifact/ARTIFACT-RESULT.json。
+
+当前启动既定GPU5–9一次两请求T1，端口18081、专用SSD，1秒诊断阈值仅用于自然图像阶段留证；同时做新库定向CPU/真实raw回放，尚未宣称实机成功。生产8958/8959与8080仍保护，不替换。全部完成后才保存最终文档提交，避免构建冻结HEAD漂移。
+
+
+## 2026-10-21 一次T1原门禁失败与定向修复（不得抹去）
+
+唯一一次GPU5–9/18081实测已完成并收尾：normal1720in/16out，HTTP200/DONE，5.295s；另图role后1.001063473s断连，API终态cancelled。原runtime/RUNTIME-RESULT.json保持passed=false/exit1，不改写不重跑。精确失败为API取消终态后1.033599014s的source=native progress，随后abort_requested原生cleanup/native_closed；两API均唯一终态，终态后Python callback/progress/request_status为0。此为仍在执行的原生forward有限收尾，不是持续Python假处理中；debug必须保留。
+
+实际发现user显示缺陷：UserTerminalView完成时pop请求状态，晚到同publicID的原生prefill_summary/prefill_speed/native_first_token会重新建立状态，显示‘完成’后的活动。正在仅修user终态tombstone，用本次真实raw en/zh CPU回放验收；不删debug，不为了修纯显示重复GPU。全部native与watchdog源码保持9bb1d7dc。
+
+诊断内容门禁实际通过：3份约388–400KB真实JSON，native_forward/vision_encode及API条件等待、真实TID/resource/elapsed、Python当前帧和/proc权限错误完整；运行线程优先采集。addr2line解析入口到EncodeVisualItems/Prepare/FetchResponseTokensBatch。kernel_stack均errno13，190–195任务仅取128，不能宣称完整当前原生栈或证明死锁根因。
+
+收尾保护核对通过：自有56080/56079已结束，GPU5–9空闲，生产8958/8959、8080及库映射未变，生产SSD未动。24个5秒样本峰RSS约9.35GiB、最小HostAvailable约26.66GiB；不代表内存泄漏长期验收。失败、原始日志、独立重分类和语义审查均保留在logs/debug-evidence-stall-20261021-r1/runtime与native。
+
+
+## 2026-10-21 最终user修正、独立新包与生产部署授权
+
+本轮代码：native9bb1d7dc；user61b70c2d。user终态后不再被原生有限收尾激活（保留最多4096近期public owner，错误保留、新owner复用handle正常）。新identity hook已修尾部空白解析；原61项定向gate的3个失败/1skip保留，2个失败方法+真实完整raw+原生raw探针4项定向复核0失败0错误0skip，不重复全部CPU/GPU。真实raw修前en/zh各3条终态后活动→修后0，原debug/raw/off逐字节一致。
+
+最终完整包build/debug-evidence-stall-20261021-r2，复用本轮fresh SM75/-j36已构建实测的原生.so4b8d8aa73338e6252e0453b702d62cd3779fb28f44d4a78560b1ff52ebccf7a0，只刷新纯Python user投影。新manifest分别记录native9bb1d7dc/Python61b70c2d，原build_info保留9bb来源。101个Python/5ABI/原r1前后哈希通过；r2实际CLI en/zh/debug及独立ABI再验exit0，未为纯显示重复C++编译或GPU请求。包装收据logs/packaging-r2/PACKAGE-RESULT.json，r2-validation/RESULT.json。
+
+用户最新明确“那么就立刻马上部署等待我的实测复现”：现授权本轮一次替换生产8080/GPU0–4，保留SSD/20261020，中文user+完整debug+15s独立诊断sink，并5s后台监控30分钟；不代发模型请求、不自动重启。旧的“生产8958/8959保护不替换”边界由本次明确授权覆盖。当前由deployment_receipt代理按身份核对、fsync、正常SIGINT/有界TERM、一次启动和240s ready门限执行，尚未报告部署成功。
+
+历史几十分钟GPU零负载根因未证实，此次交付为证据能力和user终态显示修复；3份实机诊断来自正常请求，kernel_stack权限错误与128线程上限如实保留。不得把原T1 gate改成passed或宣称原死锁已根治。
+
+
+## 2026-10-21 最终部署收据（当前）
+
+用户最后明确要求立刻部署等待自己复现。00:16:24UTC对旧8958正常SIGINT，约1.7秒退出，无TERM；端口清空后00:16:25.991UTC一次启动r2。新API71839、中文user进程71840，8080 ready；实际maps路径/inode/SHA、manifest、101Python、CUDA_VISIBLE_DEVICES/PSTATE0–4、8080 metrics、NUMA/FT_THREADS未设置、SSD/20261020与原生产参数均核对。没有8192测试上下文限制，未清缓存。
+
+库SHA256：4b8d8aa73338e6252e0453b702d62cd3779fb28f44d4a78560b1ff52ebccf7a0；native提交9bb1d7dcc22f7bea58c3a1cab46fb01b23290858，Python61b70c2d77fca6be163d1b4a046a24ca0ede3031。r2是独立完整包，原生库来自本轮fresh SM75/-j36构建，纯Python显示修正后复用同一库，不伪称二次全编译。原r1/所有失败记录保留。
+
+新生产日志：/mnt/nvme/LLM/0925/logs/user-deploy-stalldiag-20261021T001624289280363Z。server.log/raw.log完整原始debug，user.log中文投影，diagnostics/request-*.json与events.jsonl为独立fsync现场证据，报障需整目录保留。FASTLLM_DIAGNOSTIC_STALL_SECONDS=15，sink真实进程env已核对。生产模型请求代发0，等待用户复现。后台monitor74364每5秒采样30分钟，UTC00:18:12起至00:48:12左右，届时只退出监控，服务debug与请求诊断继续。
+
+完整ready收据：本run/READY-RECEIPT.json、ROOT-READY-REVIEW.json，以及阶段PRODUCTION-READY-r2.json。monitor/LAUNCH-RECEIPT.json与原始资源/事件采样。
+
+验收分层：联合CPU/T0为140项0失败0错误1源码缺库skip；新包两原测试2/2关闭该skip。真实GPU5–9一次两请求完成/取消且抓3份诊断，原粗门禁因native有限收尾progress为false，原结果不改写。发现并修user取消后3条活动复活，最初61项3失败1skip保留，身份hook尾空白解析已修，4项定向0失败0错误0skip（含真实full raw和实际native probe）。最终r2真实CLI en/zh/debug与独立ABI exit0，raw/server字节一致，终态后user活动0，实机新增GPU请求0。
+
+限制：历史长卡顿根因未证实；3快照来自正常请求，入口栈不是当前native用户态栈，kernel_stack读权限错误、128线程/字节和配额边界均真实记录。不能宣称所有死锁已修、无内存泄漏，或以后永不需要复现。每次新修复仍需遵守受控T0/T1。

@@ -1505,3 +1505,25 @@ T0 结果（357.5 MB 隔离副本，只读）：读取 `load_ms` 基线 478.2 �
 独立监控已修正控制器事件误分类并连续三轮成功，仅监控进程替换，服务/显示进程未动；原误告警和撤回记录保留。现监控PID289253，每5秒，截止2026-10-20T17:49:14Z（本地10月21日01:49:14）。当前记录真实用户请求0；启动核验通过，推理与断连收尾实机验收仍待用户发起。
 
 最新PID284807/284806、8080与实际库SHA再次核对通过；master仍5aeae878。最终收据 logs/debug-evidence-deploy-20261020T154610584958Z/DEPLOYMENT-RESULT.json。user日志路径 logs/user-deploy-debugrepair-20261020T154610621587450Z-284801/user.log；完整debug为同目录raw.log/server.log。
+
+
+## 2026-10-21 活跃请求停滞证据补充（9bb1d7dc，验收进行中）
+
+旧版debug完整保存已有事件，仍不足以保证普通status查询/输出线程自身堵塞时保留现场。本次增加独立native诊断registry与Python watcher，debug请求期间运行；off/user不采集，不在启动或无请求空闲时生成诊断。user仍为原始debug/raw投影。
+
+启用新诊断必须设置FASTLLM_DIAGNOSTIC_LOG_DIR到logs下专用目录，FASTLLM_DIAGNOSTIC_STALL_SECONDS默认15秒。持续无实际phase/token/chunk完成进度或指定真实等待达到阈值时，独立写request-*.json及events.jsonl并fsync；main raw引用文件路径/SHA/字节数，logger堵塞时独立文件仍保留。主日志不是额外诊断文件的替代品，报障需一起提供。采集失败、权限错误、队列或配额到顶必须作为真实状态保存，不伪造成功。
+
+字段含public request id/native handle/各自generation、实际OS wall和monotonic时钟、native operation/resource/tid/start/end/elapsed、Python捕获时栈、/proc线程wchan/syscall/kernel_stack/status、进程与主机内存及模块maps。native operation读取与线程采集为先后观察，不能描述为同一原子时刻。OS时钟同步状态明确not_verified，未校时不承诺外部绝对时间。
+
+原生栈只是在同代次/operation/resource/tid首次入口捕获的8帧，最多16类，可能提前耗尽，后续真实等待仍有操作/资源/线程/时间并显式label_budget_exhausted；它不是当前native用户态栈。Python/proc证据也有线程/字节上限与权限限制。进程滚动10分钟最多16份/16MiB、单请求最多16份/16MiB、每段无进展最多3份；真进度恢复episode，配额到顶显式记录恢复时点，128MiB诊断目录预算不自动删除历史。
+
+CPU联合140项0失败0错误1源码无库skip已通过；fresh SM75/-j36构建和GPU5–9两请求验收尚未完成。该设计加强故障定位证据，不代表所有卡死根因已修或所有故障都无需复现。最终结果见docs/debug-evidence-stall-20261021.md和logs/debug-evidence-stall-20261021-r1。
+
+
+## 2026-10-21 最终验收与API取消后的原生收尾
+
+当前部署native9bb1d7dc/Python61b70c2d、r2完整包，8080/API71839。新独立诊断在一次GPU5–9实测实际落盘3份，已用入口地址符号化与线程优先关联核验；完整结果及失败修复证据以debug-evidence-stall-20261021.md末节为准。
+
+API request_finished取消终态不代表已经提交的GPU/native forward可立刻中断。实机显示取消后约1.034秒的prefill/first_token/native progress和abort cleanup仍是底层真实事实：debug/raw必须保留，不能笼统当作Python幽灵循环删掉。user已经完成的public request不得被这些事件重新激活；最近4096终态owner有界保留，warning/error不隐藏，新publicID复用handle正常，纯显示不改原字段或时间戳。
+
+生产已按用户最新授权部署，未代发推理，等待用户复现原历史长卡顿；记录能力的验收不是原卡顿根因修复验收。
