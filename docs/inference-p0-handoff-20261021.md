@@ -1,0 +1,102 @@
+# FastLLM P0 交接：中断不退 / 半路卡死 / GPU 利用率（2026-10-21 21:40 +08）
+
+> 本文件是当前唯一交接入口。旧交接（snapshot-copy-repair-handoff-20261021.md、inference-stall-handoff-20261021.md）保留为历史；本文覆盖其状态。
+
+## 一句话状态
+
+- **3 个 P0 只有 1 个修好**：客户端中断后仍计算/排队 → 已修并在 5–9 实测；半路卡死、GPU 100↔0 → **未修好**。
+- 生产 0–4 仍跑旧包 `d28cc597`（无账本修复、无诊断 ABI），**尚未部署任何修复**。
+- 新窗口第一件事：只读核对现场，再按第 6 节顺序做，不要重复本文件的探索。
+
+## 1. 源码与版本
+
+- 唯一源码 `/mnt/nvme/LLM/0925/fastllm`；分支 `feat/inference-per-second-status-20261020`。
+- 代码 HEAD **`40cfe60b`**（诊断每线程 CPU + 分块上限可配置）；其前 `7fa8550d`（中断修复）、`5a3a8b09`（文档/教训）。
+- `master` 必须保持 `5aeae878`，未合并、未 push；`evidence/ple-ssd-20261001/` **57 项历史删除未暂存**，不恢复、不暂存、不 reset/clean。
+- 构建统一 `-j30`、显式 `-DCMAKE_CUDA_ARCHITECTURES=75`、`FASTLLM_DIAGNOSTIC_SYMBOLS=ON`；只在 `/mnt/nvme/LLM/0925/build/<新目录>` 下建。
+
+## 2. 已修好的 P0-①：中断后仍计算 / 一直排队
+
+**根因**（已由代码+现场证据确认）：
+1. abort 只在调度循环顶部处理，且**在 `dictLocker` 内**对整段前缀做 `TryRecordPagedCache`；
+2. 多模态走 `ForwardMultimodalContext` 的 2048 块循环，**块内不检查 `isAbort`**；
+3. 结果：客户端断开后预填继续跑完（80K ≈ 50–75s），API 线程全堵在 `model.dictLocker_or_output_queue`，后续请求排队。
+
+**修复**（`7fa8550d`，5 处）：abort 分支不再发布前缀；块循环每 2048 边界检查 `isAbort`；部分预填退出（`releaseDFlashHidden/eraseDraftCache/return chunkRet`，跳过 MTP/DFlash 收尾）；caller 对 `ret.size()!=handles.size()` 保护。
+
+**实测（5–9、80,159 token 图文）**：20s 断开后 **0.7s** 处理 abort；紧跟 4K 请求 **7.6s** 完成（修复前 >75s 超时）；未中断 80K 请求 56.2s 正常完成；无崩溃。v2（块内 break）会崩溃，已否决。
+
+## 3. 未修好的 P0-②：半路卡死（f2010a82）
+
+**现场（原始证据在 logs/snapshot-device-copy-repair-.../handoff-current/）**：2365 输入、纯文本、MISS；10:49:45.567 确认 2048 → 10:50:58.652 才确认 2304（**73.085s**）→ 10:51:09.664 最后样本仍 active/2304，无 `request_finished`/`native_closed`。
+
+**73s 的三段分解**：
+- 20.0s：检查点 21 的 SSD 导出（admitted 21→terminal 21，inflight 190MB）；
+- **52.1s：SSD 全空（queued/working/inflight/credits=0）、GPU 0%（86 采样中 81 个 0）、L1 容量采样 84/86 为 busy** → 池锁被占但既不读盘也不占 GPU；
+- ~1s：256-token 块的真实计算（该秒 GPU 96%）。
+
+**最强假设（未证明到函数）**：2048 块尾的页登记/发布在池锁内做全表扫描；当时运行包 `d28cc597` **不含** `3ae254c1` 的账本有界化（T0 曾复现 216–1471 倍悬崖）。缺 native 栈/PC，不能写“卡在某函数”。
+
+**已尝试的复现**：旧包 `d28cc597` + 80K 图文 + 2,713 token 文本请求 → **未复现**（4.77s 正常）。原因：L1 只到 ~80K，而 f2010a82 当时 L1 已用 **301,184 > 账本上限 262,144**，未达触发条件。
+
+**下一步复现条件**：用 3–4 个**不同片段**的 80K 请求把 L1 推过 262,144，再发跨 2048 的文本请求；复现后同条件换含 `3ae254c1` 的包对比。
+
+## 4. 未修好的 P0-③：GPU 利用率 100↔0
+
+- decode 期无 0%（125K 请求 decode 62 个采样最低 58%）；
+- 0% 集中在：**块边界**（每 2048：target 1.06–1.17s + draft 24–43ms + checkpoint 76–110ms + 块间 30–90ms → 约 100–200ms 空档）与 **L3→L1 恢复**（实测 6.0s、0–8%）；
+- master `06594ca4` 与分支 `d28cc597` 在 4K/16K 同输入下**无差异**（每卡 1–4 个孤立 ≤5% 采样），故块边界抖动不是分支引入；
+- 速度：4K 冷 1330.8 t/s / 热 1651.9；16K 1607.7 / 1650.1；80K（复用 24,576）1102.6；2048 分块理论上限约 1680。**4K 1600+ 不稳定达标**。
+- 已加可配置分块上限 `FASTLLM_QWEN35_PREFILL_CHUNK_MAX`（默认 2048）；**仅设 CLI `--chunked_prefill_size 4096` 无效**（被 cap 2048 压住）；两者同时设的验证**未完成**，新窗口第一件实验就是它。
+
+## 5. 其余未闭环（9 项）
+
+1. 半路卡死（见 §3）；2. GPU 100↔0（见 §4）；3. 135K 卡死/取消后 native 不退（未复测）；4. 多次请求后 SSD/L1/L2 缓存突然失效（未定位）；5. 客户端 SSE 空转与服务端终态不一致（未定位）；6. 117K/256K、B21 20K 吞吐（未验收）；7. 长期泄漏/并发（未验收，曾见 swap 2.5GB）；8. 生产仍是旧包（未部署）；9. 4K 1600+ 未稳定达标。
+
+## 6. 新窗口接续顺序
+
+1. 只读核对：`git -C fastllm log -1`、`git rev-parse master`、`git status`（应只有 57 项删除）；`ss -ltnp | grep -E ':(8080|18081)'`；`nvidia-smi`；对 8080 进程核对 `/proc/<pid>/maps` 与磁盘 `.so` SHA。
+2. 读本文件 + `docs/inference-abort-fix-20261021.md` + 根 `EXPERIENCE.md` 末节（事故教训）。
+3. 5–9 可用（用户分配）；**0–4 生产不得擅自启停/部署**，任何 kill 前必须按「端口+GPU组+完整命令行」三重确认并先打印 PID（我曾用宽匹配 pgrep 误杀生产 238388）。
+4. 先验证 §4 的分块上限实验（10 分钟），再按 §3 的 L1>262,144 条件复现卡死。
+5. 每步先写 `/mnt/nvme/LLM/0925/logs/actions.jsonl` + fsync；失败原样保留。
+
+## 7. 构建与部署命令
+
+构建（新目录、-j30、SM75、诊断符号）：
+
+    cmake -S /mnt/nvme/LLM/0925/fastllm -B /mnt/nvme/LLM/0925/build/<新目录>/production \
+      -DCMAKE_CUDA_ARCHITECTURES=75 -DCUDA_ARCH=75 -DUSE_CUDA=ON -DUSE_NUMAS=ON \
+      -DUSE_ROCM=OFF -DUSE_TFACC=OFF -DUSE_MMAP=OFF -DUSE_SENTENCEPIECE=OFF -DPY_API=OFF \
+      -DBUILD_CLI=OFF -DUNIT_TEST=OFF -DFASTLLM_DIAGNOSTIC_SYMBOLS=ON \
+      -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.4/bin/nvcc \
+      -DSQLite3_INCLUDE_DIR=/home/sy/miniconda3/include -DSQLite3_LIBRARY=/home/sy/miniconda3/lib/libsqlite3.so
+    cmake --build /mnt/nvme/LLM/0925/build/<新目录>/production --parallel 30 --target fastllm_tools
+
+部署脚本（生产 0–4 与测试 5–9 两份）见：
+- `logs/final-deploy-20261021/DEPLOY-PRODUCTION-0-4.sh`
+- `logs/final-deploy-20261021/DEPLOY-TEST-5-9.sh`
+
+## 8. 已构建产物
+
+| 用途 | 路径 | 库 SHA256 |
+|---|---|---|
+| 中断修复（已验证） | `build/fix-abort-v3-20261021T2048Z/production` | `25e26a4d…d96909` |
+| +分块上限可配置 | `build/fix-abort-v4-20261021T2122Z/production` | `23f0006e…96f4da` |
+| 最新分支（本次交接构建） | `build/inference-p0-20261021T2140Z/production` | 见 BUILD-RESULT |
+| 中断修复前基线 | `build/snapshot-device-copy-repair-20261021T070749289981Z/production` | `de5a6182…fc1a9` |
+
+## 9. 回退
+
+    cd /mnt/nvme/LLM/0925/fastllm
+    git revert --no-edit 40cfe60b 5a3a8b09 7fa8550d   # 逆序回退三个提交
+    # 或只回退代码
+    git checkout f56bc250 -- src/models/basellm.cpp src/models/qwen3_5.cpp tools/fastllm_pytools/request_diagnostics.py
+
+## 10. 纪律（本轮血泪）
+
+- 禁宽匹配 `pgrep/killall`；先打印 PID/端口/GPU 归属再动。
+- forward 块循环禁 `break`（v2 就是这样把服务搞崩的）。
+- 小尺度（4K/16K）测不出卡死，别在那里反复烧时间。
+- 复现必须图+文（3.png + prompt.txt）；f2010a82 是纯文本变体，不能当多模态证据。
+- 不把 CPU/build/ready 通过写成“实机修复”。
