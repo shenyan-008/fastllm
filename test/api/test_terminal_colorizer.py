@@ -106,6 +106,16 @@ class TerminalColorizerTest(unittest.TestCase):
         self.assertEqual(len(set(CACHE_COLORS.values())), 4)
         self.assertEqual(log.getvalue(), READY + candidates + ssd)
 
+    def test_first_token_uses_prefill_blue(self):
+        first = ("[fastllm-event] seq=9 timestamp_monotonic_ns=10 category=output "
+                 "request=req-1 native_handle=7 event=native_first_token ttft_ms=6674.545\n")
+        log, terminal = io.StringIO(), io.StringIO()
+        process_lines([READY, first], log, terminal, "user")
+        line = next(item for item in terminal.getvalue().splitlines() if "First token" in item)
+        self.assertTrue(line.startswith(COLORS["prefill"]))
+        self.assertNotIn(COLORS["decode"], terminal.getvalue())
+        self.assertEqual(log.getvalue(), READY + first)
+
     def test_unknown_line_stays_plain(self):
         line = "ordinary server message\n"
         self.assertEqual(colorize_line(line), line)

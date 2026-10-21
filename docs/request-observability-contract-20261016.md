@@ -191,7 +191,7 @@ Python callback 和请求总平均速率只作为单独标注的诊断字段，�
 - 缓存相关（L1/L2/L3(SSD)/MISS、L1/L2 可复用前缀、恢复前缀缓存、缓存容量）：统一黄色系；
   L1 用亮黄、L2 用中金、L3/SSD 用最深金；恢复前缀缓存用浅黄，缓存容量用浅金，MISS 用橙黄；
 - Vision：单独色系（45），不参与缓存黄；
-- Prefill：蓝色系；
+- Prefill：蓝色系；首 token 耗时（TTFT，含缓存恢复+视觉+预填充+首解码步）在终端归入此蓝色系；
 - Native decode：绿色系；
 - Tool：洋红色；
 - Finished：白/绿色；

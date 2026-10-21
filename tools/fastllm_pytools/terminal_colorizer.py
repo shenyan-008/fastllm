@@ -583,6 +583,9 @@ def colorize_user_line(original, visible):
             color = CACHE_CAPACITY_COLOR
         elif "平均原生解码速度" in part or "Native decode average" in part:
             color = DECODE_AVERAGE_COLOR
+        elif "首 token 耗时" in part or "First token" in part:
+            # TTFT closes the prefill phase on screen, so it shares its blue.
+            color = COLORS["prefill"]
         elif category == "cache":
             color = _cache_tier_color(part) or base
         else:
