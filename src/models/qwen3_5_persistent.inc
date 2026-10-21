@@ -1590,6 +1590,16 @@ public:
         }
         const uint64_t credits = coordinator ? coordinator->HostCreditsInUse() : 0;
         const uint64_t storeInflight = store ? store->InFlightBytes() : 0;
+        // An all-zero sample carries no information: during model load and idle serving it
+        // only floods the debug log (it used to print every ~500ms forever). Keep the sample
+        // whenever anything is actually in flight or a checkpoint is still outstanding.
+        if (queuedJobs == 0 && activeWorkers == 0 && credits == 0 && pinned == 0 &&
+            exportProtectedBytes == 0 && queuedStateBytes == 0 && poolInflight == 0 &&
+            d2Pending == 0 && d2Slots == 0 && storeInflight == 0 &&
+            admittedCheckpoints.load() == terminalCheckpoints.load() &&
+            expectedCheckpoints.load() == 0 && degraded.load() == 0) {
+            return;
+        }
         PrefixCacheDebug("[Prefix SSD] ssd-watermark: event=idle_sample queued=%zu "
                          "working=%d host_credits=%llu pinned_gpu_bytes=%llu "
                          "export_protected_current_bytes=%llu queued_state_bytes=%zu "
