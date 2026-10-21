@@ -9,6 +9,7 @@ from terminal_colorizer import (
     ANSI_RESET,
     CACHE_RESTORE_COLOR,
     COLORS,
+    DECODE_AVERAGE_COLOR,
     colorize_line,
     process_lines,
     strip_ansi,
@@ -59,6 +60,28 @@ class TerminalColorizerTest(unittest.TestCase):
         self.assertNotIn(COLORS["decode"], terminal.getvalue())
         self.assertNotEqual(CACHE_RESTORE_COLOR, COLORS["decode"])
         self.assertEqual(log.getvalue(), READY + restore)
+
+    def test_capacity_and_decode_average_differ_from_decode(self):
+        status = ("[fastllm-event] seq=5 timestamp_monotonic_ns=6 category=progress "
+                  "request=req-1 native_handle=7 event=request_status phase=decode "
+                  "native_rate_state=fresh native_interval_tokens_s=70.540 "
+                  "native_output_tokens=125 l1_capacity_state=ok l1_used_tokens=99456 "
+                  "l1_available_tokens=719232 l1_total_tokens=818688\n")
+        average = ("[fastllm-event] seq=6 timestamp_monotonic_ns=7 category=output "
+                   "request=req-1 native_handle=7 event=native_generation_summary "
+                   "native_rate_available=1 native_average_tokens_s=83.529\n")
+        log, terminal = io.StringIO(), io.StringIO()
+        process_lines([READY, status, average], log, terminal, "user")
+        tty = terminal.getvalue()
+        decode_line = next(item for item in tty.splitlines() if "Native decode |" in item)
+        capacity_line = next(item for item in tty.splitlines() if "Cache capacity" in item)
+        average_line = next(item for item in tty.splitlines() if "Native decode average" in item)
+        self.assertTrue(decode_line.startswith(COLORS["decode"]))
+        self.assertTrue(capacity_line.startswith(COLORS["cache"]))
+        self.assertTrue(average_line.startswith(DECODE_AVERAGE_COLOR))
+        self.assertNotEqual(COLORS["cache"], COLORS["decode"])
+        self.assertNotEqual(DECODE_AVERAGE_COLOR, COLORS["decode"])
+        self.assertEqual(log.getvalue(), READY + status + average)
 
     def test_unknown_line_stays_plain(self):
         line = "ordinary server message\n"

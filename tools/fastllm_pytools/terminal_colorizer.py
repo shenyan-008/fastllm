@@ -38,6 +38,12 @@ COLORS = {
 # Restoring the prefix cache is neither decode nor a warning: give it its own
 # pure yellow so the user line cannot be mistaken for the native-decode green.
 CACHE_RESTORE_COLOR = _ansi256(226)
+# Capacity is cache bookkeeping, not a decode measurement: keep it in the cache
+# colour family (L1 cyan) so it never reads as native-decode green.
+CACHE_CAPACITY_COLOR = COLORS["cache"]
+# "Native decode average" summarises the decode phase: stay green, but a
+# clearly darker shade than the live decode line (46) at a glance.
+DECODE_AVERAGE_COLOR = _ansi256(34)
 
 CACHE_COLORS = {
     "L1": _ansi256(51),
@@ -546,15 +552,25 @@ def _user_line_color(plain: str) -> str | None:
 
 
 def colorize_user_line(original, visible):
-    """Color the visible user line from its original event; change text only."""
+    """Color each visible user line from its original event; change text only."""
 
     plain = strip_ansi(original)
     suffix = "\n" if plain.endswith("\n") else ""
     replacement = visible[:-1] if visible.endswith("\n") else visible
-    color = _user_line_color(plain)
-    if not color:
-        return replacement + suffix
-    return f"{color}{replacement}{ANSI_RESET}{suffix}"
+    base = _user_line_color(plain)
+    painted = []
+    for part in replacement.split("\n"):
+        if not part:
+            painted.append(part)
+            continue
+        if "缓存容量" in part or "Cache capacity" in part:
+            color = CACHE_CAPACITY_COLOR
+        elif "平均原生解码速度" in part or "Native decode average" in part:
+            color = DECODE_AVERAGE_COLOR
+        else:
+            color = base
+        painted.append(f"{color}{part}{ANSI_RESET}" if color else part)
+    return "\n".join(painted) + suffix
 
 
 def process_lines(
