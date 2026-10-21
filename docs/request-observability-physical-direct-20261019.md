@@ -1,3 +1,5 @@
+> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
+
 # B21 物理 SSD 直读模式（2026-10-19）
 
 > 最新状态与留痕目录：[request-observability-current-state-20261019.md](request-observability-current-state-20261019.md)；[request-observability-actions-ledger-20261019.md](request-observability-actions-ledger-20261019.md)。

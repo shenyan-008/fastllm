@@ -1,3 +1,5 @@
+> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
+
 # 新窗口接手提示词：FastLLM P-State + 官方更新合并
 
 你接手的是 `/mnt/nvme/LLM/0925/fastllm`。当前任务分成两部分：保持正在运行的五卡 DFlash + SSD + 直接 NVAPI P-State 服务和日志；在独立 worktree 中把官方最新 `master` 合并到本地 `master`，解决两个源码冲突并完成构建、测试和验收。
@@ -79,13 +81,13 @@ rg -n "NvApiPStateBackend|FASTLLM_PSTATE_BINARY|FASTLLM_PSTATE_ENABLE|pstate_con
   tools/fastllm_pytools/server.py CMakeLists.txt
 ```
 
-构建必须使用固定 `build` 根目录、SM75、36 线程：
+构建必须使用固定 `build` 根目录、SM75、30 线程：
 
 ```bash
 mkdir -p /mnt/nvme/LLM/0925/build/fastllm-official-merge-sm75-20261014
 cd /mnt/nvme/LLM/0925/build/fastllm-official-merge-sm75-20261014
 cmake -DCMAKE_CUDA_ARCHITECTURES=75 /mnt/nvme/LLM/0925/fastllm-official-merge-20261014
-make -j36 fastllm_tools
+make -j30 fastllm_tools
 ```
 
 先跑 P-State 单测，再做 T0/T1；最终五卡业务验收只做一次。构建、服务、测试和资源记录全部写入 `/mnt/nvme/LLM/0925/logs`。实机输入固定使用 `/mnt/nvme/LLM/0925/测试/prompt.txt`，SHA256 为 `3374356b160d51116578159403702246083b07d175541564dcab554ae763a890`。SSD 缓存只能使用 `/mnt/nvme/LLM/0925/SSD`。

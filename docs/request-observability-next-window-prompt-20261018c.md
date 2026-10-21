@@ -1,3 +1,5 @@
+> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
+
 # 新窗口接续提示词（2026-10-18 18:15 +08）
 
 > 2026-10-19 接续提示：本文正文保留对应时点历史；最新B21真实物理直读结果为124928token、18273.477tokens/s、6836.575ms，20K未达，全局性能无退化未证明。当前现场与执行边界见[request-observability-current-state-20261019.md](request-observability-current-state-20261019.md)，接续使用[request-observability-next-window-prompt-20261019.md](request-observability-next-window-prompt-20261019.md)。历史“当前/未部署/后续自动部署”不构成当前现场或新授权。
@@ -80,7 +82,7 @@
 
 - 不要自动启停/部署；任何 restart/deploy 必须先拿到用户对该次动作的逐字指令，一次指令只做一次。
 - 每个动作先写 /mnt/nvme/LLM/0925/logs/actions.jsonl（命令、目录、提交、库 sha、日志路径、预期）。
-- 构建只用后台 job；必须 -j36、-DCMAKE_CUDA_ARCHITECTURES=75。
+- 构建只用后台 job；必须 -j30、-DCMAKE_CUDA_ARCHITECTURES=75。
 - 重建前先把运行中的 libfastllm_tools.so cp 到 logs 目录保 inode，再 mv 走，禁止就地覆盖。
 - 一次只改一个变量；先 T0/离线探针验证，再构建；没实测不报数字。
 - 失败立即停、立即报告；回退只在用户明确说回退时做。

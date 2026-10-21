@@ -136,3 +136,12 @@ master 固定为 5aeae878cfdd1d2a01ef5c0bc8331ad054a0166d。新构建 /mnt/nvme/
 纯master显示脚本缺少 --user-language/--user-log。待审命令保留全部参数：后端.so/Python使用新master包，仅独立显示器沿用现有最新脚本 build/debug-evidence-stall-ledger-repair-20261021-r1/production/tools/ftllm/terminal_colorizer.py；不混入feature后端。历史master raw的CPU回放exit0、中文user落盘，raw/server逐字节一致且无ANSI；仅此兼容范围通过。
 
 完整待审命令 logs/master-rebuild-20261021T041505274202Z/DEPLOY-COMMAND-FOR-REVIEW.sh，bash -n与固定参数检查通过；尚未执行。必须展示命令并得到用户确认后再部署，不自动续监控或代发请求，旧两请求额度不复用。
+
+
+## 2026-10-21 构建并发更新：后续新启动统一30线程，已启动构建继续
+
+实际记录时间：2026-10-21T06:28:10.719348+00:00。用户最新原话：“后续构建统一使用30线程，要不然服务器太卡了影响到其他项目/服务了，全部相关文档派遣子代理去修正，以后全部的构建默认使用30”。补充澄清：已经在跑的构建按原配置继续，不因本次规则变更中断；从下一次新启动构建起执行30线程。
+
+后续全部构建统一默认 `make -j30 fastllm_tools`；使用 CMake 构建入口时显式 `cmake --build <build-dir> --parallel 30 --target fastllm_tools`。本条覆盖旧36线程及“必须吃满CPU”的要求，为其他项目和服务保留资源。显式 `-DCMAKE_CUDA_ARCHITECTURES=75`、build 下新建命名子目录、单 build 同时一个构建、logs 实时行动留痕与 fsync、测试输入和 SSD 固定目录边界均保持。
+
+历史 `-j36` 构建、编译并发峰值、日志、失败、产物SHA和收据按当时事实保留，不全局改写，也不据此再次执行36线程。当前文档同步不构建、不启停服务、不清缓存、不发实测请求；后续运行仍遵守用户当轮授权。

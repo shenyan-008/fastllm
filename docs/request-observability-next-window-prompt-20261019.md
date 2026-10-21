@@ -1,3 +1,5 @@
+> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
+
 # 新窗口接续提示词（2026-10-19，真实物理直读已实测）
 
 先只读核对；不要自动构建、启停、切版本、清缓存、代发推理或回退。用户实际推理/性能请求永远只能由用户发起。当前任务是全量文档与本地Git留档，不是继续优化授权。
@@ -6,7 +8,7 @@
 
 源码/mapped库必须区分：工作树/mnt/nvme/LLM/0925/fastllm-b21-adoption-view-20261019，分支fix/b21-physical-direct-io-20261019；实际构建运行时代码d380bf35fde1ea5e535041161ec2f731ea437adc；当前HEAD含后续docs-only提交，先git status/log核对，禁止reset/clean/push。生产构建树build/request-observability-adoption-view-20261019；实际安装树build/request-observability-20261016；加载库SHA85b6b417788eab85c62f84cc1fbd54834a3fdac74ad36e92d27792e614dc61b1。启动原文和环境见logs/b21-physical-direct-preparation-20261019T084940803083/deployment-command.json，不能从其他旧脚本猜配置。
 
-已知服务110577、monitor110595、8080、KV818688，FASTLLM_PREFIX_CACHE_DIRECT_IO=1。监控2秒、3600秒自09:06左右起，可能到期，先只读核对PID/starttime/port/mapped inode和监控新鲜度，不擅自附加/重启。所有命令先写logs/actions.jsonl；构建仅在用户授权时后台SM75/-j36；旧运行库先cp验SHA再mv保inode。
+已知服务110577、monitor110595、8080、KV818688，FASTLLM_PREFIX_CACHE_DIRECT_IO=1。监控2秒、3600秒自09:06左右起，可能到期，先只读核对PID/starttime/port/mapped inode和监控新鲜度，不擅自附加/重启。所有命令先写logs/actions.jsonl；构建仅在用户授权时后台SM75/-j30；旧运行库先cp验SHA再mv保inode。
 
 唯一当前物理基准：用户a3b171edef4b4060a1661f481a700d33恢复124928token，payload4237409515B，18273.477tokens/s、6836.575ms，status=ok。raw io_mode=direct/1262次/4800638976B；进程和NVMe增量也均4800638976B。20K仍需≤6246.400ms，差590.175ms，门槛不许下调。read3072.102/import3762.212ms；publish1816.024含在import，commit408.525含在publish；H2D840.900、assemble200.133、ReadMany456.951是子段，不重复算。
 

@@ -1,3 +1,5 @@
+> **2026-10-21 最新构建规则：从下一次新启动构建起，全部构建统一默认 30 线程（`make -j30` / `cmake --build ... --parallel 30`），已启动的构建按原配置继续，不因本次规则变更中断；后续新构建覆盖旧 36 线程及“必须吃满 CPU”要求，避免影响其他项目和服务。显式 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）和固定目录规范保持。本文旧阶段中的 `-j36` 及历史计划仅保留当时记录，不再作为后续执行依据；历史收据不改写。**
+
 > **2026-10-21 最新交接：用户仍报告空转，实机修复未闭环。** [唯一当前完整交接](docs/inference-stall-handoff-20261021.md) · [完整新窗口提示词](docs/inference-stall-next-window-prompt-20261021.md)。旧“已完成/已部署/唯一入口”均为历史。新AI先只读重核，不据旧授权自动运行变更。
 
 > **2026-10-21 当前：账本修复版已实际部署，待用户复现验收。** 源码3ae254c1，[修复与证据](docs/cache-ledger-stall-repair-20261021.md)。8080/API139495、中文user139496，库SHA d1a88100…40fb489a；新build/debug-evidence-stall-ledger-repair-20261021-r1/production。原71839卡死现场已存，单次正常SIGINT退出，保留SSD/20261020。新日志logs/user-deploy-stallledger-20261021T010819740837480Z，完整debug/raw/user/diagnostics；监控140878每5秒，至09:39左右只停监控。CPU已复现/修复账本超限重复全表扫，5target所有权/发布/回归通过；当前未代发模型请求，不把startup ready报成旧卡死已实机闭环。master仍5aeae878、57历史删除未暂存。下文均为历史阶段。
@@ -36,18 +38,18 @@
 - Missing/blocked: 如果 skill 文件缺失或无法读取，简短说明后继续采用最佳替代方案。
 - Context hygiene: 先读 `SKILL.md`，只在需要时再加载更多上下文。
 
-## 构建 / 编译（强制，用户 2026-09-28 指定）
+## 构建 / 编译（强制，用户 2026-10-21 更新）
 
-- 构建/编译必须使用 **36 线程**（`-j36`），必须把 CPU 完全利用满。
+- 从下一次新启动构建起，全部构建/编译统一默认使用 **30 线程**（`-j30`）；覆盖旧 36 线程和“必须把 CPU 完全利用满”的要求，为其他项目和服务保留资源。已经启动的构建按原配置继续，不因本次规则变更中断。
 - **只需要 SM75**：必须显式设置 `-DCMAKE_CUDA_ARCHITECTURES=75`。
   （实测：不设置时 CMake 会为全部架构生成 CUDA 代码，编译极慢；设置后 `CMakeCache.txt` 应为 `CMAKE_CUDA_ARCHITECTURES:UNINITIALIZED=75`。）
 - 标准命令：
   ```bash
-  cd <build-dir>
-  cmake -DCMAKE_CUDA_ARCHITECTURES=75 ..   # 其余选项沿用既有 CMakeCache
-  make -j36 fastllm_tools
+  cd <build-dir>   # 必须为 /mnt/nvme/LLM/0925/build 下新建的命名子目录
+  cmake -DCMAKE_CUDA_ARCHITECTURES=75 /mnt/nvme/LLM/0925/fastllm   # 其余选项参照已核验配置
+  make -j30 fastllm_tools
   ```
-- 校验：日志 `[100%] Built target fastllm_tools`、`grep -ci 'error:' <log>` = 0；编译期应有数十个编译子进程（`ps -eo comm | grep -cE '^(cc1plus|nvcc|ciccu|cicc)$'`），若接近 1 说明没吃满线程。
+- 校验：日志 `[100%] Built target fastllm_tools`、`grep -ci 'error:' <log>` = 0；保存编译并发与系统负载快照，核对使用 `-j30`。不要为了吃满 CPU 提高并发或叠加构建；编译器子进程数不等于 make 的 job 数。
 - 同一 build 目录同一时刻只允许一个构建；起构建前先查是否已有 make 在跑。
 
 ## 跑前判定（强制，用户 2026-10-03 指定）
@@ -85,9 +87,9 @@
 当前源码与构建目录分离，构建时必须显式指定当前源码路径，沿用既有 Cache：
 
 ```bash
-cd /mnt/nvme/LLM/0925/build/master-release-20261019T232533615525Z
+cd /mnt/nvme/LLM/0925/build/<new-build-name>
 cmake -DCMAKE_CUDA_ARCHITECTURES=75 /mnt/nvme/LLM/0925/fastllm
-make -j36 fastllm_tools
+make -j30 fastllm_tools
 ```
 
 任何动作先写 `/mnt/nvme/LLM/0925/logs/actions.jsonl`，源码自审查完成后才构建，失败或预见性失败立即报告并停止，不重试同一失败路径；阶段结束保存中文本地 Git checkpoint。

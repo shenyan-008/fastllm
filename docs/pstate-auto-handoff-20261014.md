@@ -1,3 +1,5 @@
+> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
+
 > **历史快照提示（2026-10-16）**：本文记录 2026-10-14 的 P-State 交接，部署路径和 master 状态均为历史证据。当前分支、观测模式、请求日志合同和下一步以 [request-observability-handoff-20261016.md](request-observability-handoff-20261016.md) 与 [request-observability-next-window-prompt-20261016.md](request-observability-next-window-prompt-20261016.md) 为准。
 
 # FastLLM P-State 直接 NVAPI 交接
@@ -64,6 +66,6 @@ FastLLM 运行时需要宿主 NVIDIA 驱动的 `libnvidia-api.so.1` 和可用的
 1. 先读取 `AGENTS.md`、本文件、`docs/pstate.md`、`docs/pstate-official-merge-handoff-20261014.md` 和 `docs/pstate-auto-next-window-prompt-20261014.md`。
 2. 核对服务和 watchdog 两个 `tmux` 会话、端口 8080、GPU0–4 显存、`monitor.jsonl` 和 `watchdog.jsonl` 的最新 mtime。
 3. 使用独立干净 worktree 从本地 `master` 开始，合并 `codex/official-master-20261014`；只处理 `src/model.cpp` 和 `src/models/qwen4_exp.cpp` 两个冲突。
-4. 先做源码静态检查和单元测试，再在 `/mnt/nvme/LLM/0925/build` 下新建 SM75 构建目录，使用 `cmake -DCMAKE_CUDA_ARCHITECTURES=75` 和 `make -j36 fastllm_tools`。
+4. 先做源码静态检查和单元测试，再在 `/mnt/nvme/LLM/0925/build` 下新建 SM75 构建目录，使用 `cmake -DCMAKE_CUDA_ARCHITECTURES=75` 和 `make -j30 fastllm_tools`。
 5. 先 T0/T1 复现，再做一次最终五卡 DFlash + SSD + L2 + 直接 NVAPI 验收；不得为了定位重复长跑。
 6. 合并后通过构建、单测和实机验收，再将合并提交带回本地 `master`；当前运行服务在新构建验收通过前继续使用旧构建。

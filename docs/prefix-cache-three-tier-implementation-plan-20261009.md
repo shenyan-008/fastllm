@@ -1,3 +1,5 @@
+> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
+
 # Qwen3.5 前缀缓存三层实现计划
 
 日期：2026-10-09  
@@ -230,7 +232,7 @@ SSD 是有界持久缓存，不是永久档案。配额满时采用 FIFO：最�
 5. 修改 `src/models/qwen3_5_persistent.inc`：无副作用 L1/L2 查询、最长 L3 选择、direct-to-L1 import、统一账本、DURABLE gate 和容量终态。
 6. 修改必要的 Qwen3.5 调用点，确保 linear、DFlash/MTP、multimodal span、identity/provenance 与输入前缀 checkpoint 同步。
 7. 先在本地完成并审查全部源码、回归和文档修改，形成明确文件清单，之后才能统一同步；不把已有 evidence 删除状态或其他文件变化同步为远端删除。
-8. 同步后按 SM75、`make -j36 fastllm_tools` 构建，记录新库 hash；先跑 CPU/store 回归，再跑压缩 T1，最后才进行一次完整 GPU smoke/验收。失败返回本地修复，经完整核对后再同步，不能变成直接在远端编辑。
+8. 同步后按 SM75、`make -j30 fastllm_tools` 构建，记录新库 hash；先跑 CPU/store 回归，再跑压缩 T1，最后才进行一次完整 GPU smoke/验收。失败返回本地修复，经完整核对后再同步，不能变成直接在远端编辑。
 
 ## 10. 验收证据
 
@@ -255,7 +257,7 @@ SSD 是有界持久缓存，不是永久档案。配额满时采用 FIFO：最�
 - T1：压缩 GPU pin、checkpoint interval、host limit 的短跑，验证 recycle、L2 溢出、L2 promotion、L3 longer-hit；禁止用 147456/256K 长跑定位问题。
 - T2：完整 GPU smoke/验收只允许一次，失败先回 T0/T1 定位。
 - 所有代码先在 `E:\Github\LLM\fastllm` 完成；在本地全部修改完成并审查前不连接 `sy@192.168.3.10`。
-- 同步后才在服务器构建：SM75、`make -j36 fastllm_tools`；重新记录新库 SHA256。
+- 同步后才在服务器构建：SM75、`make -j30 fastllm_tools`；重新记录新库 SHA256。
 - 不执行 push、reset，不恢复或删除仓库已有 evidence 删除状态；旧线上服务不自动重启，旧日志不能作为新库证据。
 
 ## 12. 本方案明确不做的事

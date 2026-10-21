@@ -1,3 +1,5 @@
+> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
+
 > **2026-10-21 最新交接：用户仍报告空转，实机修复未闭环。** [唯一当前完整交接](inference-stall-handoff-20261021.md) · [完整新窗口提示词](inference-stall-next-window-prompt-20261021.md)。旧“已完成/已部署/唯一入口”均为历史。新AI先只读重核，不据旧授权自动运行变更。
 
 # FastLLM 请求观测 off/user/debug 方案、实施计划与验收合同
@@ -289,7 +291,7 @@ P0 已实现并通过原有无 GPU 验证：
 2. 执行 `git status --short --branch`、`git diff --check`、`git log -5 --oneline`，核对源码、分支、已有提交和用户改动。只读检查实际服务/端口/GPU/库路径，区分历史快照与当前现场，不自动重启或停止进程。
 3. 多模态 P0 视为已有实现和证据；除后续源码变化触及相关路径，不重复该批测试。优先接续用户明确尚未完成的原生推理速度显示；具体锚点和关联测试陷阱见第 14 节。其他待办依新窗口用户指令收敛，不能把交接本身当作授权一次改完所有未完成项。
 4. 源码自审查先确定完整且最小的可合并批次；可一起完成且不冲突的实现/测试不得拆成多轮。真实提交 token 计数、单调生成窗口、Python/native 字段分离及必要关联测试应作为同一逻辑变更。不得为命中或显示增加额外模型计算、GPU 同步、SSD 读取或大块复制。
-5. 自审确认后才构建：使用既有 build，起构建前确认同目录无其他构建，显式 SM75，`make -j36 fastllm_tools`；保留完整日志、错误计数、真实重编/增量状态和库 SHA256。无源码变化不重复构建。
+5. 自审确认后才构建：使用既有 build，起构建前确认同目录无其他构建，显式 SM75，`make -j30 fastllm_tools`；保留完整日志、错误计数、真实重编/增量状态和库 SHA256。无源码变化不重复构建。
 6. 实机前记录可提前复现判定；可在 host/T0 复现的先做，必要 GPU 路径采用压缩 T1/最小短跑。测试输入只从 `/mnt/nvme/LLM/0925/测试` 读取并先记录哈希/大小/mtime/解析范围；各根目录用途不得混用。完成获准范围内不冲突的一次性验收，逐项区分“已实现/已验证/未验证”。
 7. 用户部署只用第 13 节原命令。隔离验证命令、8192 容量和专用 SSD 都不是用户部署命令；不得换用户 SSD、改原 r8 路径或用包装脚本替代直接命令。
 8. 阶段性汇报并保存中文本地 Git checkpoint，不 push。失败、重复失败、无有效进度或预见性失败立即汇报并停止；不重试同一失败路径。真正存在需要用户决定的口径/阈值/性能冲突时停下来，不能自行拍板；已经授权和取消的事项不重复询问。
@@ -393,7 +395,7 @@ XDG_CACHE_HOME=/mnt/nvme/LLM/0925/build/request-observability-20261016/xdg-cache
 ### 14.3 已有验证及不能直接复用的命令
 
 - 五组 host 文件测试：`test_terminal_colorizer.py`、`test_request_progress.py`、`test_pstate_controller.py`、`test_prefix_cache_logging.py`、`test_image_embedding_cache.py`；收据在第 11 节。原先逐文件运行通过；`unittest test.api...` 的包导入方式曾失败，不重试该导入路径。旧测试预期不覆盖新的速度合同。
-- 实际 finder / SaveLoad 往返 T0 命令（仅在相关源码变化后需要重验时使用）：`/home/sy/miniconda3/envs/fastllm5/bin/python -B test/api/test_qwen35_snapshot_source_t0.py`，工作目录为当前源码。脚本内部使用 `make -j36`，产物位于固定 build 的 `host-probes/source-finder/<唯一tag>`，日志使用唯一 tag，不覆盖历史文件。
+- 实际 finder / SaveLoad 往返 T0 命令（仅在相关源码变化后需要重验时使用）：`/home/sy/miniconda3/envs/fastllm5/bin/python -B test/api/test_qwen35_snapshot_source_t0.py`，工作目录为当前源码。历史脚本内部使用 `make -j36`；后续重验前须先将实际构建并发统一为 30，不得直接沿用旧值，产物位于固定 build 的 `host-probes/source-finder/<唯一tag>`，日志使用唯一 tag，不覆盖历史文件。
 - 往返 T0 首次 json11 `-Werror` 失败已经修正并在新授权下通过；目前仅第三方 `json11.o` 移除 `-Werror`，实际抽取生产代码的 probe 仍保留。成功编译日志：`/mnt/nvme/LLM/0925/logs/t0-snapshot-source-compile-20261017T004423Z-e7498dd6.log`；断言程序成功时 run 日志可为空，以 exit code 和第 11 节通过收据为准，不再把它描述为待复验。
 - `/mnt/nvme/LLM/0925/logs/validation-finish-20261017/p0_supervisor.py` 的 main 会自动启动 baseline/candidate perf、seed/restart 并新建 SSD，**不得直接作为新窗口入口运行**。已经通过的最小 P0 wrapper 为 `/mnt/nvme/LLM/0925/logs/validation-finish-20261017/p0_restart_only_20261017.py`，同样不能无变化重复执行；它也不能替代原用户部署命令。
 - 受控 P0 SSD 是 `SSD/p0-live-remaining-20261017-candidate`，用户部署 SSD 是第 13 节的 `SSD/qwen38-observability-off-compat-20261016`。二者不能混用，不能因测试便利切换用户缓存现场。
@@ -441,7 +443,7 @@ XDG_CACHE_HOME=/mnt/nvme/LLM/0925/build/request-observability-20261016/xdg-cache
 - 先完成 27 项 host/T0（8 colorizer + 18 user/native emitter + 1 request progress），全部通过。最后一项的旧 callback 别名测试不代表 native 速度正确。host/T0 不能替代后面的新库实机证明。
 - 预复现判定：显示筛选、原值/顺序不变、完整日志、ready 门和原颜色都先用 host/T0 复现。真实请求只验证打包新库的生产发射链和同源 user 投影，输入短、每次输出上限 32；不做长跑或多模态 P0 重验。
 
-构建：
+历史实际构建（原样保留；后续构建统一使用 `-j30`）：
 
 ```bash
 cd /mnt/nvme/LLM/0925/build/request-observability-20261016
@@ -717,7 +719,7 @@ SSE写出测速和reasoning/answer token分账已取消，不列为待实现或�
 2. 一次自审收敛可合并批次：缓存发布修复、native分块prefill真实进度、SSD后台真实状态事件及必要多模态字段；debug/raw先实现和验证，user后投影，不能在user独立修复统计。
 3. 多模态user应清楚表达哪张图片/视频、缓存命中来源、复用的visual token和是否编码；没有原生标识/字段必须先补raw，不独立编号/计时/推算。decode当前是累计窗口；实时输出策略不得仅凭代理偏好取消，先保持既有事实源。
 4. 已读源码和真实日志后才实现，合并必要的host/T0/压缩GPU控制变量一次验收。必须覆盖恢复前缀不是chunk倍数、同图片续聊后段增长、换图拒绝、DFlash状态与计数、缓存入队/提交/失败和prefill过程先于first-token。旧P0无变化通过不能替代这些新场景。
-5. 显式SM75、make-j36、同build无其他构建；用户服务现为466617/colorizer466618，不再沿用419532旧快照，8080/GPU0–4/原SSD/r8日志/818688池保持。当前尚未启停服务或修改产品/构建，GPU5–9只读快照为空闲，实机前仍需再查。
+5. 显式SM75、make-j30、同build无其他构建；用户服务现为466617/colorizer466618，不再沿用419532旧快照，8080/GPU0–4/原SSD/r8日志/818688池保持。当前尚未启停服务或修改产品/构建，GPU5–9只读快照为空闲，实机前仍需再查。
 6. 阶段保存中文本地checkpoint；本节是新问题记录，不是实现/构建/验收完成声明。失败记录原样保留，禁止重复同一失败路径。
 
 ### 22.4 P0/P1严重等级
@@ -1042,7 +1044,7 @@ XDG_CACHE_HOME=/mnt/nvme/LLM/0925/build/request-observability-20261016/xdg-cache
 
 复现先用host/T0：现存store探针evidence/tools、生产发布抽取test/api/test_qwen35_direct_publish_t0.py等按实际触及路径选择，后者页表为fake、ledger真实，只能证明事务和查询次数，不是SSD吞吐基准。必要GPU验证使用压缩T1、独立SSD与短输入；输入只从测试目录取并先记录大小/mtime/SHA/解析范围。已有用户117760-token请求只读复用，不要求用户再发相同长请求，也不由代理重放100K/147456/256000来定位。用户后续主动测试可以按原事件观察，不能伪造输入来源。
 
-源码自审完成后才构建：同build无并发构建，沿用Cache，显式SM75，make -j36 fastllm_tools；无源码变化不重建。新库构建/host/T0/T1、同源debug/raw、完整性、故障回滚与隔离效果必须区分证据范围，失败立即汇报并停止同一路径，不无效重试。测试/控制变量合并一次完成，阶段中文本地checkpoint。
+源码自审完成后才构建：同build无并发构建，沿用Cache，显式SM75，make -j30 fastllm_tools；无源码变化不重建。新库构建/host/T0/T1、同源debug/raw、完整性、故障回滚与隔离效果必须区分证据范围，失败立即汇报并停止同一路径，不无效重试。测试/控制变量合并一次完成，阶段中文本地checkpoint。
 
 ### 27.5 已有证据与不可恢复的取消项
 
@@ -1221,7 +1223,7 @@ T0 结果（357.5 MB 隔离副本，只读）：读取 `load_ms` 基线 478.2 �
 
 ### 29.6 纪律
 
-不自动启停/部署；任何 restart/deploy 需用户逐字指令；动作先写 logs/actions.jsonl；构建 -j36+SM75；先 T0 后部署；没实测不报数字。
+不自动启停/部署；任何 restart/deploy 需用户逐字指令；动作先写 logs/actions.jsonl；构建 -j30+SM75；先 T0 后部署；没实测不报数字。
 
 证据总包：docs/request-observability-b21-evidence-20261018.md（现场核对、今日实测序列、逐段原始事件、实验台账、掉卡事故、硬件实测、未证实项、复现命令）。
 

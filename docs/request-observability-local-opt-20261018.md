@@ -1,3 +1,5 @@
+> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
+
 # B21 局部优化与后续重写依据（2026-10-18）
 
 > 2026-10-19 接续提示：本文正文保留对应时点历史；最新B21真实物理直读结果为124928token、18273.477tokens/s、6836.575ms，20K未达，全局性能无退化未证明。当前现场与执行边界见[request-observability-current-state-20261019.md](request-observability-current-state-20261019.md)，接续使用[request-observability-next-window-prompt-20261019.md](request-observability-next-window-prompt-20261019.md)。历史“当前/未部署/后续自动部署”不构成当前现场或新授权。
@@ -39,7 +41,7 @@ T0实际memcpy字节13958643712→13958643712不变，segment检查13631488→42
 - test/api/ssd_direct_publication_local_t0.cpp
 - test/api/prepare_qwen35_import_local_t0.py
 
-生成器从baseline commit和当前源码抽取真实host路径，输出新的build子目录；通过行动日志运行。CMake显式SM75，后台make -j36；输入只能使用记录的测试manifest。
+生成器从baseline commit和当前源码抽取真实host路径，输出新的build子目录；通过行动日志运行。CMake显式SM75，后台make -j30；输入只能使用记录的测试manifest。
 
 ## 构建与运行现场
 

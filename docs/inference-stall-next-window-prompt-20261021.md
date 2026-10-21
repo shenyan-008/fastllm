@@ -1,3 +1,5 @@
+> **2026-10-21 最新构建规则：从下一次新启动构建起，全部构建统一默认 30 线程（`make -j30` / `cmake --build ... --parallel 30`），已启动的构建按原配置继续，不因本次规则变更中断；后续新构建覆盖旧 36 线程及“必须吃满 CPU”要求，避免影响其他项目和服务。显式 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）和固定目录规范保持。本文旧阶段中的 `-j36` 及历史计划仅保留当时记录，不再作为后续执行依据；历史收据不改写。**
+
 # 新窗口完整接续提示词（2026-10-21）
 
 你接手 /mnt/nvme/LLM/0925 的 FastLLM 空转/卡死排查。先完整读取：
@@ -36,7 +38,7 @@ build-artifact/ARTIFACT-RESULT.json、PRODUCTION-READY.json、MASTER-COMPARISON.
 
 第一步只读重核branch/HEAD/master/57删除、实际maps/SHA/PID/8080、monitor时效、最新真实请求，再汇报差异和未确定点，让用户指定后续。
 后续必须最小、可不冲突的完整实现与验收一次合并；阶段汇报/中文本地Git/EXPERIENCE和交接即时更新。失败保留，禁止盲重试/无进度路线/无关扩展。
-构建只新build目录、-j36/显式SM75；日志只logs、实机输入只测试、磁盘缓存只SSD；先CPU提前复现，禁止147K/256K长跑定位。master不合并、不push/reset/clean。旧SSD20261019的v4差异已由用户关闭，不重开或清理。
+构建只新build目录、-j30/显式SM75；日志只logs、实机输入只测试、磁盘缓存只SSD；先CPU提前复现，禁止147K/256K长跑定位。master不合并、不push/reset/clean。旧SSD20261019的v4差异已由用户关闭，不重开或清理。
 
 
 ## 最终交接时点更正：监控已经到期，未自动续开

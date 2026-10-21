@@ -1,3 +1,5 @@
+> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
+
 # 新窗口完整接续提示词（2026-10-18）
 
 > 2026-10-19 接续提示：本文正文保留对应时点历史；最新B21真实物理直读结果为124928token、18273.477tokens/s、6836.575ms，20K未达，全局性能无退化未证明。当前现场与执行边界见[request-observability-current-state-20261019.md](request-observability-current-state-20261019.md)，接续使用[request-observability-next-window-prompt-20261019.md](request-observability-next-window-prompt-20261019.md)。历史“当前/未部署/后续自动部署”不构成当前现场或新授权。
@@ -28,7 +30,7 @@ docs/request-observability-contract-20261016.md：当前状态看 27.7 节，未
 
 【当前现场：不得自动启停】
 2026-10-18 08:48 +08 快照：8080 无监听、server/colorizer 已退出、GPU0–9 显存 0、监控 324148 已退出；原服务 320245 在 22:36 后不再存在，原因未采集。新窗口不得自动重启服务、不重发长请求；部署/重启必须由用户明确要求后执行（原命令见 27.3 与 logs/user-deploy-monitor-20261017T102123Z/complete-direct-user-command.txt）。当前构建库 SHA256 ac98f7b3dd903c2de9a8d566c6f066b62e33626edd70f7840187166bbc7c73d4。
-构建：固定 build /mnt/nvme/LLM/0925/build/request-observability-20261016；服务运行时重建必须先 cp/mv 旧库再链接；SM75、make -j36、error_count=0。
+构建：固定 build /mnt/nvme/LLM/0925/build/request-observability-20261016；服务运行时重建必须先 cp/mv 旧库再链接；SM75、make -j30、error_count=0。
 
 【下一步（按收益排序）】
 1. 读取 5.37 s → 2.5 s：读取/校验/H2D 阶段解耦（队列）+ 32 线程；已实测 32 线程聚合 SHA-256 3.32 GB/s，9.2 GB 校验地板约 2.8 s，当前只跑出约 1.4 GB/s。

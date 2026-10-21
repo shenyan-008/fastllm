@@ -1,3 +1,5 @@
+> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
+
 > **2026-10-21 最新交接：用户仍报告空转，实机修复未闭环。** [唯一当前完整交接](inference-stall-handoff-20261021.md) · [完整新窗口提示词](inference-stall-next-window-prompt-20261021.md)。旧“已完成/已部署/唯一入口”均为历史。新AI先只读重核，不据旧授权自动运行变更。
 
 > **2026-10-20 最新 user 显示交付：** [终端精简与 en/zh 切换](user-terminal-compact-20261020.md)，代码23928787。68项CPU/CLI/实际raw回放通过；资源诊断全部留debug/raw，user每秒仅阶段/速度/token，容量另行。新增 --user-language en|zh，仅user固定标签生效。新独立显示脚本 build/user-view-compact-20261020-r1/terminal_colorizer.py；原生库4d7a66bb保持，运行实例未切换。
@@ -50,7 +52,7 @@
 
 - 每次行动先写 `/mnt/nvme/LLM/0925/logs/actions.jsonl` 并 fsync；阶段结束立即更新 `EXPERIENCE.md`、本交接、`AGENT_HANDOFF.md`、`TASK_STATUS.md`，**不等用户提醒**。
 - 能后台运行的必须后台，不占用用户会话；长任务用后台作业并写日志。
-- 构建只进 `build`，`-j36` + 显式 `-DCMAKE_CUDA_ARCHITECTURES=75`；日志只进 `logs`；实机输入只从 `测试`；缓存只在 `SSD`。
+- 构建只进 `build`，`-j30` + 显式 `-DCMAKE_CUDA_ARCHITECTURES=75`；日志只进 `logs`；实机输入只从 `测试`；缓存只在 `SSD`。
 - 不改 master、不 push/reset/clean；GPU 启动与真实推理默认由用户发起，不据旧授权自动启停。
 - 有需要用户拍板的，停下来问；反复失败或无进度必须汇报，不继续可预见失败的路径。
 

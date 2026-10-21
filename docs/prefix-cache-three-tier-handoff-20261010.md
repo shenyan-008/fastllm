@@ -1,3 +1,5 @@
+> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
+
 # 三层前缀缓存接手状态（2026-10-10）
 
 本文件是本轮交接的当前入口。10 月 7 日、10 月 9 日文档中的旧 HEAD、旧库与旧验收范围只作历史；用户本轮实时指令优先。目标是完成可运行、可验收的 Qwen3.5 L1 GPU / L2 主机 / L3 SSD 成品，不能将 T0 通过写成三层 GPU 运行验收已完成。
@@ -82,7 +84,7 @@ UNIT_TEST:BOOL=ON
 CMAKE_HOME_DIRECTORY:INTERNAL=/mnt/nvme/LLM/0925/fastllm
 ```
 
-构建命令：
+历史实际构建命令（原样保留；后续构建统一使用 `-j30`）：
 
 ```bash
 make -j36 fastllm_tools prefix_cache_page_ledger_test paged_cache_deferred_recycle_test disk_prefix_store_test disk_prefix_coordinator_contract_test disk_prefix_hostlimit_test

@@ -1,3 +1,5 @@
+> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
+
 # 新窗口完整接续提示词（2026-10-17）
 
 > 2026-10-19 接续提示：本文正文保留对应时点历史；最新B21真实物理直读结果为124928token、18273.477tokens/s、6836.575ms，20K未达，全局性能无退化未证明。当前现场与执行边界见[request-observability-current-state-20261019.md](request-observability-current-state-20261019.md)，接续使用[request-observability-next-window-prompt-20261019.md](request-observability-next-window-prompt-20261019.md)。历史“当前/未部署/后续自动部署”不构成当前现场或新授权。
@@ -60,7 +62,7 @@ native/API完成事件均为647 output，native=1 prefill生成+646 decode，最
 库：/mnt/nvme/LLM/0925/build/request-observability-20261016/tools/ftllm/libfastllm_tools.so
 SHA256：a90cebed2c262d2c057133028076a1b338cb33622676bdc4df850891eb10257b
 已通过：生产发布T0（含原查询算法控制）、SM75 make-j36构建、7168-token隔离GPU L3恢复及后续L1；host43通过/1既有skip。证据 /mnt/nvme/LLM/0925/logs/ssd-publication-fix-20261017，隔离实机live-100843。不能说全L2/全生命周期矩阵已通过。
-无源码变化不重建、不重复已通过P0。修改前先自审，用host/T0优先提前复现，必要时用压缩T1；控制变量和关联测试收敛一次验收。源码自审完成后才沿用现Cache构建，先查同build无其他构建，显式 cmake -DCMAKE_CUDA_ARCHITECTURES=75 /mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015，再 make -j36 fastllm_tools。
+无源码变化不重建、不重复已通过P0。修改前先自审，用host/T0优先提前复现，必要时用压缩T1；控制变量和关联测试收敛一次验收。源码自审完成后才沿用现Cache构建，先查同build无其他构建，显式 cmake -DCMAKE_CUDA_ARCHITECTURES=75 /mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015，再 make -j30 fastllm_tools。
 构建只进build，运行证据只进logs；代理实机输入只从 /mnt/nvme/LLM/0925/测试 取并先记录大小/mtime/SHA/解析范围；SSD仅进 /mnt/nvme/LLM/0925/SSD。隔离SSD不能与用户SSD混用。
 原用户完整直接命令见唯一方案27节及 user-deploy-monitor-20261017T102123Z/complete-direct-user-command.txt；保留GPU0–4、8080、user两处mode、原SSD /mnt/nvme/LLM/0925/SSD/qwen38-observability-off-compat-20261016、原r8日志和818688容量，不加8192/16384限制，不替换服务包装脚本。
 

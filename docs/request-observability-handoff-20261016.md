@@ -1,3 +1,5 @@
+> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
+
 # 请求观测交接（2026-10-18 11:00）
 
 > 2026-10-19 接续提示：本文正文保留对应时点历史；最新B21真实物理直读结果为124928token、18273.477tokens/s、6836.575ms，20K未达，全局性能无退化未证明。当前现场与执行边界见[request-observability-current-state-20261019.md](request-observability-current-state-20261019.md)，接续使用[request-observability-next-window-prompt-20261019.md](request-observability-next-window-prompt-20261019.md)。历史“当前/未部署/后续自动部署”不构成当前现场或新授权。
@@ -26,7 +28,7 @@ B21：**10K 已达成**（最近真实 L3 命中 90112 token：10565.992 tokens/
 - 保留：零初始化移除（kv -287 ms）、H2D/span/read/load_phase 计数。
 - 硬件：E5-2696 v3 无 SHA-NI（36T，AVX2）；Digest 337 MB/s（1T）/2.86 GB/s（16T）/4.62 GB/s（32T）；SSD 2.9 GB/s（O_DIRECT）。
 - 新窗口入口：docs/request-observability-next-window-prompt-20261018c.md；契约接续 29 节。
-- 纪律：不自动启停/部署；任何 restart/deploy 需用户逐字指令；动作先写 logs/actions.jsonl；-j36+SM75；先 T0 后部署；没实测不报数字。
+- 纪律：不自动启停/部署；任何 restart/deploy 需用户逐字指令；动作先写 logs/actions.jsonl；-j30+SM75；先 T0 后部署；没实测不报数字。
 
 证据总包：docs/request-observability-b21-evidence-20261018.md。
 

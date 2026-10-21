@@ -1,3 +1,5 @@
+> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
+
 # Naive-N0.5-Flash-FP8 混合推理
 
 ## 编译与启动
@@ -247,7 +249,7 @@ temperature=0.8`，本轮候选接受率为 79.8%–87.5%。18 份普通/推测�
 
 ```bash
 cmake -S . -B build-fastllm -DUNIT_TEST=ON
-cmake --build build-fastllm -j16 --target naive_n05_speculative_bench \
+cmake --build build-fastllm -j30 --target naive_n05_speculative_bench \
   numas_fp8_moe_bench speculative_sampling_test naive_n05_draft_test
 python3 tools/naive_n05_speculative_check.py \
   --model ~/hfmodels/Naive-N0.5-Flash-FP8 --write-cases /tmp/naive-cases.json
@@ -360,7 +362,7 @@ Nsight 采集的一次 54 token prefill 加 7 步 decode 中，GPU kernel 总时
 
 ```bash
 cmake -S . -B build-fastllm -DUNIT_TEST=ON
-cmake --build build-fastllm --target naive_n05_attention_test naive_n05_history_test numas_fp8_eager_moe_test -j16
+cmake --build build-fastllm --target naive_n05_attention_test naive_n05_history_test numas_fp8_eager_moe_test -j30
 ctest --test-dir build-fastllm -R 'naive_n05_(attention|history)|numas_fp8_eager_moe' --output-on-failure
 ```
 
@@ -731,7 +733,7 @@ ftllm server ~/hfmodels/Naive-N0.5-Flash-MoE-NVFP4 \
 后可编译并运行：
 
 ```bash
-cmake --build build-fastllm --target cuda_nvfp4_compact_moe_test -j16
+cmake --build build-fastllm --target cuda_nvfp4_compact_moe_test -j30
 ctest --test-dir build-fastllm --output-on-failure -R '^cuda_nvfp4_compact_moe$'
 ```
 
@@ -1003,7 +1005,7 @@ FT_NUMAS=1 numactl -C 0-31 -m 0 \
 前缀恢复、分支隔离和滑窗行为。`--quick` 提供 24 组 decode 抽样用于 sanitizer。
 
 ```bash
-cmake --build build-fastllm --target naive_n05_decode_test naive_n05_attention_test naive_n05_history_test -j16
+cmake --build build-fastllm --target naive_n05_decode_test naive_n05_attention_test naive_n05_history_test -j30
 ctest --test-dir build-fastllm --output-on-failure -R '^naive_n05_(decode|attention|history)$'
 ```
 
