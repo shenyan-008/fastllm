@@ -145,3 +145,14 @@ master 固定为 5aeae878cfdd1d2a01ef5c0bc8331ad054a0166d。新构建 /mnt/nvme/
 后续全部构建统一默认 `make -j30 fastllm_tools`；使用 CMake 构建入口时显式 `cmake --build <build-dir> --parallel 30 --target fastllm_tools`。本条覆盖旧36线程及“必须吃满CPU”的要求，为其他项目和服务保留资源。显式 `-DCMAKE_CUDA_ARCHITECTURES=75`、build 下新建命名子目录、单 build 同时一个构建、logs 实时行动留痕与 fsync、测试输入和 SSD 固定目录边界均保持。
 
 历史 `-j36` 构建、编译并发峰值、日志、失败、产物SHA和收据按当时事实保留，不全局改写，也不据此再次执行36线程。当前文档同步不构建、不启停服务、不清缓存、不发实测请求；后续运行仍遵守用户当轮授权。
+
+
+## 2026-10-21 阶段更新：master4K已实测，feature计时包已构建但未部署
+
+本条为实际文档记录，旧“master待部署/当前139495/监控持续”只代表之前时点。用户批准master新包部署后，API51097/显示51098/launcher51095、8080已核对，运行后端来自build/master-rebuild-20261021T041505274202Z/production，库SHA06594ca4c456fb1510c23749b8b36f9aad6816c230a8cddcc90d8b930cd176ba。当前run logs/user-deploy-debugrepair-20261021T044933903270Z。2026-10-21 14:27(+08)只读复核仍在运行，未替换服务。
+
+用户批准的一次4K单并发图文请求已完成，真实输入4096/输出256/cache MISS，native prefill3.024127802s=1354.440tokens/s，视觉3538.948ms另计。GPU0–3实际观察0–100%，prefill内也存在低点；NVML为驱动窗口顺序采样，不能把全部请求均值当纯prefill瞬时利用率。历史1600+不是严格A/B，本次功能passed不等性能passed。原始SSE、数据来源SHA、GPU CSV和时间线位于logs/master-single-c1-4k-20261021T045442285711Z。监控13:00:37.835(+08)正常结束，当前没有续开。
+
+后续仍在feat/inference-per-second-status-20261020开发；69e2576f仅补真实debug请求块内target/draft/checkpoint host调用墙钟，CPU/T0通过，无新增CUDA同步，不改速度公式。新包build/feature-prefill-gap-20261021T053046573166Z/production在14:15:04完成最终带诊断符号核验，SM75/166打包文件/101Python/5ABI/依赖通过，最终库SHA a5a3aa7722ae9fd83766c74fb7264567816a8b2246f013b3dfcf0859c7ac32f6；**未部署、未实测、不是性能修复**。结构发现target→draft→同边界checkpoint串行，但主耗时及整个差额归因仍缺实机分段证据。
+
+原目录存在失败、两次Python worker语法失败、编排JS解析失败和初版未开诊断符号的产物收据全部保留；不能伪装首次全通过。已跑构建36 jobs按原配置完成、无中断，后续新构建30 jobs。用户要求新候选先看完整部署命令、确认后才能替换；不据旧master批准代替新候选确认，不发新请求、不清缓存。部署脚本保留debug/中文user/SSD20261020及用户原全部参数，仅切换feature新目录。完整状态见fastllm/docs/prefill-gap-diagnosis-20261021.md（源码内相对docs/）。原135K卡死/native取消不退/泄漏及性能回退没有完整闭环。
