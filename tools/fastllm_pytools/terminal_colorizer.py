@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+from collections import OrderedDict
 import sys
 from typing import Iterable, TextIO
 
@@ -239,6 +240,9 @@ _USER_ZH_LABELS = {
 }
 
 
+_USER_TERMINAL_HISTORY_LIMIT = 4096
+
+
 class UserTerminalView:
     """Readable labels over raw values; numbering is presentation identity only."""
 
@@ -247,10 +251,29 @@ class UserTerminalView:
             raise ValueError("user language must be en or zh")
         self._language = language
         self._requests = {}
-        self._handles = {}
+        self._handles = OrderedDict()
+        # No timeout: native cleanup may legitimately outlive API cancellation.
+        # Retain a fixed number of recent terminal public owners, not forever.
+        self._terminal_requests = OrderedDict()
 
     def _text(self, label):
         return _USER_ZH_LABELS.get(label, label) if self._language == "zh" else label
+
+    def _bind_handle(self, handle, public):
+        if not handle or handle == "unknown" or not public or public in self._terminal_requests:
+            return
+        self._handles[handle] = public
+        self._handles.move_to_end(handle)
+        while len(self._handles) > _USER_TERMINAL_HISTORY_LIMIT:
+            self._handles.popitem(last=False)
+
+    def _remember_terminal(self, key, handle):
+        self._terminal_requests[key] = handle
+        self._terminal_requests.move_to_end(key)
+        while len(self._terminal_requests) > _USER_TERMINAL_HISTORY_LIMIT:
+            expired, old_handle = self._terminal_requests.popitem(last=False)
+            if self._handles.get(old_handle) == expired:
+                self._handles.pop(old_handle, None)
 
     def _request(self, fields):
         public = next((fields.get(key) for key in
@@ -268,11 +291,19 @@ class UserTerminalView:
         label = public[-8:] if public else (handle or fields.get("request", "unknown"))
         self._requests[key]["label"] = label
         if public and handle and handle != "unknown":
-            self._handles[handle] = public
+            self._bind_handle(handle, public)
         return key, self._requests[key], public
 
     def line(self, original):
         time_label = _PREFIX_TIME_RE.match(original)
+        # A native owner binding is raw identity evidence even though it has no
+        # user line. Observe it so a reused handle's new public owner is allowed.
+        if "[fastllm-event]" in original:
+            identity = {match[1]: match[2] for match in _FIELD_RE.finditer(original.rstrip())}
+            if identity.get("event") == "native_observer_bound":
+                public = next((identity.get(key) for key in
+                    ("public_request_id", "public_request", "request_id") if identity.get(key)), None)
+                self._bind_handle(identity.get("native_handle"), public)
         selected = project_user_line(original)
         if selected is None:
             return None
@@ -281,6 +312,13 @@ class UserTerminalView:
         body = selected.split("[fastllm-event]", 1)[1].rstrip()
         fields = {match[1]: match[2] for match in _FIELD_RE.finditer(body)}
         category, event = fields.get("category"), fields.get("event")
+        public = next((fields.get(name) for name in
+            ("public_request_id", "public_request", "request_id") if fields.get(name)), None)
+        if not public and fields.get("request", "").isdigit() is False:
+            public = fields.get("request")
+        owner = public or self._handles.get(fields.get("native_handle"))
+        if owner in self._terminal_requests and category not in {"warning", "error"}:
+            return None  # Late native facts remain intact in debug/raw only.
         # Callback first-token and first-chunk prefill are diagnostics. The
         # native events below carry actual committed output and complete counts.
         if event in {"first_token", "prefill"}:
@@ -458,8 +496,12 @@ class UserTerminalView:
             if "elapsed_ms" in fields:
                 parts.append(f"{fields['elapsed_ms']} ms")
             output.append(self._text("Finished") + (": " + " | ".join(parts) if parts else ""))
+            self._remember_terminal(key, fields.get("native_handle"))
             self._requests.pop(key, None)
-            self._handles = {h: request for h, request in self._handles.items() if request != key}
+            # Keep the bounded owner binding until a new public owner replaces
+            # it, so anonymous late records cannot revive this request either.
+        if key in self._terminal_requests:
+            self._requests.pop(key, None)  # Late errors must not recreate active state.
         # A logger prefix is emission time. Display the source event/sample
         # capture timestamp verbatim; do not restamp an older sample as current.
         observed_stamp = fields.get("snapshot_timestamp_utc") if event == "request_status" else None
