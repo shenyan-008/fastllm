@@ -1,4 +1,4 @@
-> **2026-10-21 master 全新构建完成，尚未部署。** SM75/-j36及静态产物核验通过；按用户最新指令，先展示完整命令，确认后才能部署。保留debug、中文user、SSD/20261020。空转与性能回退仍未闭环。详见 [构建与待审命令](docs/master-rebuild-deploy-review-20261021.md)。
+> **2026-10-22 08:05 最新交接：** [P0 交接](docs/inference-p0-handoff-20261021.md) §17 · [新窗口提示词](docs/inference-p0-next-window-prompt-20261022.md)。本窗口只做只读核对与 5–9 短测；未新增部署/启停授权；代码改动未提交未部署，是否保留由用户决定。
 
 > **2026-10-21 最新交接：用户仍报告空转，实机修复未闭环。** [唯一当前完整交接](docs/inference-stall-handoff-20261021.md) · [完整新窗口提示词](docs/inference-stall-next-window-prompt-20261021.md)。旧“已完成/已部署/唯一入口”均为历史。新AI先只读重核，不据旧授权自动运行变更。
 
