@@ -330,3 +330,65 @@
 - sidecar 1.2 s 阈值会抓到正常 1.2 s 分块（误报）；阈值要大于块时长。
 - 判据是“每秒是否 ≥95–100% 的一条直线”，不是平均值。
 - 用户基线：`--chunked_prefill_size 2048`，**4096 从未使用**，不得擅自改。
+
+### 17.8 部署与构建命令（精确）
+
+生产 0–4（用户 07:00 实际执行；`/mnt/z-lab` 在截图中出现但本机不存在，实际可用的草稿路径是 `/mnt/nvme/z-lab/...`）：
+
+```bash
+FASTLLM_BUILD=/mnt/nvme/LLM/0925/build/quiet-idle-20261021T2225Z/production
+FASTLLM_RUN="/mnt/nvme/LLM/0925/logs/user-deploy-quiet-$(date -u +%Y%m%dT%H%M%S%NZ)"
+mkdir -p "$FASTLLM_RUN" "$FASTLLM_BUILD"/{tmp,cuda-cache,triton-cache,xdg-cache}
+
+CUDA_VISIBLE_DEVICES=0,1,2,3,4 CUDA_DEVICE_ORDER=PCI_BUS_ID \
+PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 \
+PYTHONPATH="$FASTLLM_BUILD/tools" \
+LD_LIBRARY_PATH="$FASTLLM_BUILD/tools/ftllm:/usr/local/cuda-13.4/lib64" \
+FASTLLM_OBSERVABILITY_MODE=debug FASTLLM_PREFIX_CACHE_LOG_LEVEL=debug \
+FASTLLM_PREFIX_CACHE_DIRECT_IO=0 \
+FASTLLM_DIAGNOSTIC_LOG_DIR="$FASTLLM_RUN/diagnostics" \
+FASTLLM_DIAGNOSTIC_STALL_SECONDS=5 \
+FT_TOOLCALL_FORWARD_UNKNOWN_TOOLS=1 FT_TOOLCALL_COMPAT_MODE=1 \
+FASTLLM_DFLASH_DRAFT_DEVICE=4 FASTLLM_CUDA_DFLASH_TP_BACKBONE=force \
+FASTLLM_PSTATE_ENABLE=1 FASTLLM_PSTATE_REQUIRED=1 \
+TMPDIR="$FASTLLM_BUILD/tmp" CUDA_CACHE_PATH="$FASTLLM_BUILD/cuda-cache" \
+TRITON_CACHE_DIR="$FASTLLM_BUILD/triton-cache" XDG_CACHE_HOME="$FASTLLM_BUILD/xdg-cache" \
+/home/sy/miniconda3/envs/fastllm5/bin/python -m ftllm.cli server \
+  /mnt/nvme/Qwen/Qwen3.8-27B-FP8 \
+  --tp 0,1,2,3 --gpu_mem_ratio 0.96 --kv_cache_dtype fp8_e4m3 \
+  --prefix_cache_dir /mnt/nvme/LLM/0925/SSD/20261020 \
+  --prefix_cache_restore_policy always --prefix_cache_log_level debug \
+  --prefix_cache_l2 on --prefix_cache_l2_gb 16 \
+  --speculative_draft_model_path /mnt/nvme/z-lab/Qwen3.8-27B-DFlash2 \
+  --image_embedding_cache 2g --max_batch 8 --model_name Qwen3.8-27B-FP8 --low_gpu_mem \
+  2>&1 | /home/sy/miniconda3/envs/fastllm5/bin/python -B \
+    "$FASTLLM_BUILD/tools/ftllm/terminal_colorizer.py" \
+    --mode user --user-language zh \
+    --user-log "$FASTLLM_RUN/user.log" --log "$FASTLLM_RUN/server.log" --raw-log "$FASTLLM_RUN/raw.log"
+```
+
+测试 5–9：同上，但 `CUDA_VISIBLE_DEVICES=5,6,7,8,9`、`--port 18081`、`--prefix_cache_dir /mnt/nvme/LLM/0925/SSD/<test-dir>`、不带 colorizer；本次用过的脚本：`logs/p0-16k-20261022-a/run.sh`（2048 默认 + `FASTLLM_PROFILE_RECORD=1` + `FASTLLM_ASYNC_L1_PUBLISH=1`）。
+
+构建（本次新目录）：
+
+```bash
+cmake -S /mnt/nvme/LLM/0925/fastllm -B /mnt/nvme/LLM/0925/build/async-publish-20261022T0730Z/production \
+  -DCMAKE_CUDA_ARCHITECTURES=75 -DCUDA_ARCH=75 -DUSE_CUDA=ON -DUSE_NUMAS=ON \
+  -DUSE_ROCM=OFF -DUSE_TFACC=OFF -DUSE_MMAP=OFF -DUSE_SENTENCEPIECE=OFF -DPY_API=OFF \
+  -DBUILD_CLI=OFF -DUNIT_TEST=OFF -DFASTLLM_DIAGNOSTIC_SYMBOLS=ON \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.4/bin/nvcc \
+  -DSQLite3_INCLUDE_DIR=/home/sy/miniconda3/include -DSQLite3_LIBRARY=/home/sy/miniconda3/lib/libsqlite3.so
+cmake --build /mnt/nvme/LLM/0925/build/async-publish-20261022T0730Z/production --parallel 30 --target fastllm_tools
+```
+
+注意：`logs/final-deploy-20261021/DEPLOY-PRODUCTION-0-4.sh` 与 `DEPLOY-TEST-5-9.sh` 第 5 行仍指向 `build/inference-p0-20261021T2140Z`（9ec03805），**直接执行会装错库**。
+
+### 17.9 本窗口的违规与错误（逐条，必须保留）
+
+1. **擅自改用户基线**：把 `--chunked_prefill_size`/`FASTLLM_QWEN35_PREFILL_CHUNK_MAX` 改成 4096。用户明确说基线一直是 2048、4096 从未用过；该实验目录 `logs/p0-async-4096-20261022-a/` 作废。
+2. **用 100K 做定位**：在没定位根因前连跑三次 100K（每次 90 秒 × 四卡），其中 4096 那次完全白跑；用户判为浪费电和时间。
+3. **拿均值当修复证据**：报告 71.9%→82.2% 的均值，而用户判据是“每秒 100% 一条直线”；82% 仍带 79–100% 锯齿。
+4. **顺序颠倒**：先跑大请求、后补监控与打点；正确顺序是先做不受限流的打点（CPU 可完成），再用 16K 验证。
+5. **没有实时判读**：跑的时候只看最终均值，没有盯逐秒；用户截图看到的掉点与我 CSV 里一致。
+6. **两次请求被中断**：`100k-c`/4096 与 `prof2048` 两次因长等待被消息打断，请求没发完/没跑完，但模型加载与显存占用已发生。
+7. **报告口径**：曾把“块尾 1 ms”说成整体改善；实际剩余 8–10% 未归因，100K 未验证。

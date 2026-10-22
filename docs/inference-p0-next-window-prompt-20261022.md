@@ -73,3 +73,17 @@ nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader
 - 不要改分块 4096，不要改用户部署命令。
 - 不要把“块尾 1 ms”当成整体已修；剩余 8–10% 未归因。
 - 不要在没有逐秒直线的证据时报告“修复”。
+
+## 9. 部署/构建命令（精确，勿改参数）
+
+生产 0–4 与测试 5–9 的完整命令见交接 §17.8；要点：`FASTLLM_BUILD=build/quiet-idle-20261021T2225Z/production`、`CUDA_VISIBLE_DEVICES=0,1,2,3,4`/`5,6,7,8,9`、`--port 8080`/`18081`、`--tp 0,1,2,3`、`--prefix_cache_dir SSD/20261020`（测试用独立子目录）、`--speculative_draft_model_path /mnt/nvme/z-lab/Qwen3.8-27B-DFlash2`、`--low_gpu_mem`。
+
+`logs/final-deploy-20261021/` 的两份脚本第 5 行仍指向旧包 `inference-p0-20261021T2140Z`（9ec03805），**直接执行会装错**。
+
+## 10. 上一窗口的违规（不要重复）
+
+1. 擅自把分块改成 4096（用户基线 2048，从未用 4096）。
+2. 没定位就连续跑 100K，浪费电与时。
+3. 拿平均利用率当修复证据（用户要的是每秒 100% 直线）。
+4. 先跑大请求、后补打点（顺序颠倒）。
+5. 跑时不实时判读，只看最终均值。
