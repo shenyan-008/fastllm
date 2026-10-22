@@ -1,6 +1,6 @@
 # FastLLM P0 交接：中断不退 / 半路卡死 / GPU 利用率（2026-10-21 21:40 +08）
 
-> **2026-10-22 01:00 最新状态：见文末第 16 节，覆盖前文现场。** 颜色与 idle_sample 静音已进入正在运行的包（8080/PID 724978/lib 26bd43c2）；P0-2 卡死、P0-3 GPU 100↔0 仍未修；SSD 空间构成已查清，~32 GB 未证实、不可删。
+> **2026-10-22 08:05 最新状态：见文末第 17 节，覆盖前文。** 块尾 L1 登记（100K 时 452 ms/块）已移到后台线程，16K 实测块尾 ~1 ms；剩余每块 8–10% 空档未归因；100K 两次都在 90.75 s 被服务端取消。代码改动未提交、未部署；生产仍是 quiet-idle 26bd43c2 / PID 6591。
 
 > 本文件是当前唯一交接入口。旧交接（snapshot-copy-repair-handoff-20261021.md、inference-stall-handoff-20261021.md）保留为历史；本文覆盖其状态。
 
@@ -263,3 +263,70 @@
 - 每步先写 `logs/actions.jsonl` + fsync。
 - 生产 0–4 启停/部署必须用户明确指令；停服务只用 SIGTERM。
 
+
+## 17. 2026-10-22 08:05 本窗口结果（覆盖前文）
+
+### 17.1 一句话
+
+- **定位并修掉一段**：块尾 L1 登记（trie 发布 + 账本 ObserveL1）原来在 forward 线程上，100K 时 **452 ms/块**；已移到专用后台线程，16K 实测块尾降到 **~1 ms**（生产者 0.5 ms + 快照 0.4 ms + 入队 1.0 ms）；5–8 号卡平均利用率 71.9% → 82.2%，每秒 <80% 的秒数 43 → 14。
+- **未修好**：剩余每块约 8–10% 空档（16K 预填逐秒 88.7–98.4%，两秒 70.5/79.9）；100K 未验证；**90.75 s 服务端取消本身未定位**。
+- **代码改动未提交、未部署**；生产仍是用户 07:00 起的 quiet-idle（PID 6591 / lib 26bd43c2）。
+
+### 17.2 现场（2026-10-22 08:05 核对）
+
+- 分支 `feat/inference-per-second-status-20261020`，HEAD **`65704d6c`**（本文件更新后会再前进一个文档提交）；master **`5aeae878`** 未动；工作区 57 项 ` D evidence/ple-ssd-20261001/` + **5 个已修改源码文件（未提交）**。
+- 生产 8080：PID **6591**，07:00:40 启动，run `logs/user-deploy-quiet-20261021T230041Z`，`/proc/6591/maps` → `build/quiet-idle-20261021T2225Z/production/tools/ftllm/libfastllm_tools.so`，SHA **`26bd43c2…`**，`FASTLLM_TRACE_CHECKPOINTS` 未设（`[ckpt]` 0 条），SSD `SSD/20261020`。**不是** 516524/9ec03805（旧交接 §15），也不是 724978（§16）。
+- 5–9：已停，18081 无监听，显存 0 MiB、利用率 0%。
+
+### 17.3 工作区代码改动（未提交，未部署）
+
+提交策略：**不要 reset/clean**；是否保留由用户决定。改动文件：
+
+| 文件 | 改动 |
+|---|---|
+| `include/fastllm.h` | 新增 `PagedCacheManager::RecordRange(tokens,tokenCount,pages,extraKeys)` |
+| `src/fastllm.cpp` | `Record` 改为调用 `RecordRange`；函数体不变 |
+| `include/models/basellm.h` | 新增 `PagedPublishJobItem/PagedPublishJob`、发布线程与队列成员、`EnqueuePagedPublish/FlushPagedPublish/StopPagedPublish/RunPagedPublish` |
+| `src/models/basellm.cpp` | 块尾只做 producer event + 快照入队；worker 调 `RecordRange`；`RemoveResponseContext` 先 `FlushPagedPublish()`；`~basellm` 停线程；`FASTLLM_PROFILE_RECORD` 打印 `[recprof]` |
+| `include/utils/checkpoint_trace.h` | `FASTLLM_PROFILE_RECORD` 时解除 100 ms 限流（默认行为不变） |
+
+- 开关：`FASTLLM_ASYNC_L1_PUBLISH=0` 退回同步路径（默认启用后台路径）。
+- 安全设计：释放页面前 flush；worker 内 `RecordRange` 抛异常一律吞掉（页已回收则放弃该缓存点）。**缓存复用正确性尚未验证**。
+- 构建：`build/async-publish-20261022T0730Z/production`，lib SHA **`632872ac…`**，171,833,576 B，2026-10-22 07:55:45；`-j30`、显式 SM75、diagnostic symbols ON。日志 `logs/async-publish-20261022T0730Z/build.log`。
+
+### 17.4 实测（5–9，同一 3.png + prompt.txt 切片）
+
+| 场景 | 5–8 平均 | <80% 秒数 | <5% 秒数 | 备注 |
+|---|---|---|---|---|
+| quiet-idle，100K（90 s 取消） | 71.9% | 43 | 10 | 块尾 452 ms/块 |
+| async，100K（90 s 取消） | 82.2% | 14 | 9 | 块尾 ~1 ms（16K 实测） |
+| async，16K 预填逐秒 | 92.6/88.7/70.5/89.7/91.2/98.4/92.0/93.2/92.0/79.9 | — | — | 100% 完赛 19.09 s |
+
+- 100K 块尾分解（`[ckpt]`，修前）：`record_begin → record_layer_done(63)` = **452 ms**，每 16 层 112 ms（64 个缓存 ≈ 7 ms/层）。
+- 16K 块尾（`[recprof]`，修后）：producer **0.5 ms**、collect **0.4 ms**、record_end 1.0 ms；块间隔 1.17–1.38 s。
+- 发布 worker：每个 job 约 **740 ms**（128 个 leaf），到达间隔 ~1.2 s，能跟上但无余量。
+- GPU9（草稿卡）预填期 **~2%**：每 2048 token 只用 24–43 ms，属结构，不是本次修的。
+- 视觉编码开头约 6 s、0–28%，已知不可打断。
+
+### 17.5 关键未解问题
+
+1. **90.75 s 取消**：`100k-1` 90.755 s、`100k-b` 90.754 s，均 `done=false`、无 `[DONE]`；服务端 `request_error stage=api_completion error_type=CancelledError`（`fetch_ready_tokens` 的 to_thread 被取消）。两次精确同毫秒，像定时器；未在 `llm.py` 找到 90 s 常量，未定位。**100K 冷请求因此拿不到结果。**
+2. **剩余 8–10% 空档**：块尾已降到 1 ms，但 16K 预填仍只有 88–98%。缺口在“块尾之后到下一块第一个 kernel”之间（调度/状态回调/Split/草稿等待），**尚未打点归因**。
+3. **100K 修复后未验证**：async 包没有一次干净的 100K 完赛。
+4. **正确性未验证**：后台发布的缓存复用、flush、页回收边界只做了设计保证，没有回放/命中测试。
+
+### 17.6 数据位置
+
+- quiet 100K：`logs/p0-quiet-20261022-a/`（`gpu-100k.csv`、`server.out`、`100k-1-probe.json`、17 份 sidecar）
+- async 100K：`logs/p0-async-20261022-a/`（`gpu-100k-b.csv`、`100k-b-probe.json`）
+- async 16K：`logs/p0-16k-20261022-a/`（`gpu-16k.csv`、`16k-probe.json`、1064 条 `[ckpt]`、8 条 `[recprof]`）
+- 废弃：`logs/p0-async-4096-20261022-a/`（4096 实验，用户明确基线是 2048，**不要再做**）
+- 输入：`测试/p0-fix-100k/request-100k{,-b,-c}.json`；`测试/3.png`（SHA `1b06857d…`）；`测试/prompt.txt`（GBK，SHA `3374356b…`）
+
+### 17.7 教训（写进 EXPERIENCE）
+
+- 不要用 100K 做归因；16K（10 秒）能看见“不是直线”，100K 只用于最终验收。
+- `[ckpt]` 默认 10 行/秒限流，会丢掉 `record_end/producer_done`；归因时必须先解除限流。
+- sidecar 1.2 s 阈值会抓到正常 1.2 s 分块（误报）；阈值要大于块时长。
+- 判据是“每秒是否 ≥95–100% 的一条直线”，不是平均值。
+- 用户基线：`--chunked_prefill_size 2048`，**4096 从未使用**，不得擅自改。
