@@ -586,16 +586,51 @@ namespace fastllm {
     }
 
     int ResponseContextDict::CreateHandle() {
-        locker.lock();
+        std::lock_guard<std::mutex> lock(locker);
         int newId = 0;
         while (dicts.find(newId) != dicts.end()) {
             newId++;
         }
-        dicts[newId] = new ResponseContext();
-        dicts[newId]->requestId = (uint64_t)newId;
-        if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off) {
-            BeginFastllmNativeRequest((uint64_t)newId);
-            dicts[newId]->nativeGeneration.createdNs = FastllmObservationTimestampNs();
+        std::unique_ptr<ResponseContext> pending(new ResponseContext());
+        ResponseContext *created = pending.get();
+        // Functional identity is required by asynchronous owners even when
+        // diagnostic output and the optional resource ledger are disabled.
+        created->nativeRequestGeneration = NextRequestStatusGeneration();
+        const bool observing = GetFastllmObservabilityMode() != FastllmObservabilityMode::Off;
+        const char *ledgerEnv = std::getenv("FASTLLM_REQUEST_RESOURCE_LEDGER");
+        if (observing || (ledgerEnv != nullptr && ledgerEnv[0] == '1' && ledgerEnv[1] == '\0')) {
+            try {
+                created->resourceLedger = std::make_shared<RequestResourceLedger>();
+            } catch (...) {
+                created->resourceObservationError = true;
+                std::fprintf(stderr, "[fastllm-event] event=request_resource_observation_error stage=create\n");
+            }
+        }
+        dicts.emplace(newId, created);
+        pending.release();
+        created->requestId = (uint64_t)newId;
+        if (observing) {
+            try {
+                BeginFastllmNativeRequest((uint64_t)newId);
+                created->nativeRequestGeneration = ReadRequestStatusGeneration(newId);
+                created->nativeGeneration.createdNs = FastllmObservationTimestampNs();
+            } catch (...) {
+                // Observation failure must not strand a real request or its dictionary lock.
+                created->resourceObservationError = true;
+                const uint64_t observedGeneration = ReadRequestStatusGeneration(newId);
+                if (observedGeneration) created->nativeRequestGeneration = observedGeneration;
+                std::fprintf(stderr, "[fastllm-event] event=request_resource_observation_error stage=begin\n");
+            }
+        }
+        created->progressLastReport = std::chrono::steady_clock::now();
+        if (created->resourceLedger && observing) {
+            try {
+                created->resourceLedger->SetTrace(newId, created->nativeRequestGeneration,
+                    EmitRequestResourceTransition);
+            } catch (...) {
+                created->resourceObservationError = true;
+                created->resourceLedger->RecordConsistencyError();
+            }
         }
         dicts[newId]->progressLastReport = std::chrono::steady_clock::now();
         StartFastllmRequestPhase((uint64_t)newId);
@@ -615,14 +650,36 @@ namespace fastllm {
         if (dicts.find(handleId) != dicts.end()) {
             FinishFastllmRequestPhase((uint64_t)handleId);
             if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off)
+        std::lock_guard<std::mutex> lock(locker);
+        const auto found = dicts.find(handleId);
+        if (found == dicts.end()) return;
+        ResponseContext *context = found->second;
+        // Both values survive delete. Never inspect context after this boundary.
+        const auto resourceLedger = context->resourceLedger;
+        const uint64_t nativeGeneration = context->nativeRequestGeneration;
+        bool observationError = context->resourceObservationError;
+        const bool observing = GetFastllmObservabilityMode() != FastllmObservabilityMode::Off;
+        if (observing) {
+            try {
                 FastllmEvent("lifecycle", handleId, "native_context_cleanup_begin",
-                             "ending=%d abort_requested=%d", dicts[handleId]->isEnding, dicts[handleId]->isAbort);
-            delete dicts[handleId];
-            dicts.erase(handleId);
-            if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off)
-                EndFastllmNativeRequest(handleId);
+                             "ending=%d abort_requested=%d", context->isEnding, int(context->isAbort.load(std::memory_order_acquire)));
+            } catch (...) {
+                observationError = true;
+                std::fprintf(stderr, "[fastllm-event] event=request_resource_observation_error stage=cleanup_begin\n");
+            }
         }
-        locker.unlock();
+        delete context;
+        // A delete-expression returns only after the destructor body AND all members.
+        if (resourceLedger) resourceLedger->ReleaseContextOwner();
+        dicts.erase(found);
+        if (observing) {
+            EmitRequestResourcesZero(handleId, nativeGeneration, resourceLedger, observationError);
+            try {
+                EndFastllmNativeRequest(handleId, nativeGeneration);
+            } catch (...) {
+                std::fprintf(stderr, "[fastllm-event] event=request_resource_observation_error stage=close\n");
+            }
+        }
     }
 
     ResponseContext::~ResponseContext() {
@@ -758,12 +815,87 @@ namespace fastllm {
         if (text.size() > maxTrackedBytes) text.erase(0, text.size() - maxTrackedBytes);
     }
 
+    void basellm::EnqueuePagedPublish(PagedPublishJob job) {
+        std::lock_guard<std::mutex> lock(pagedPublishMutex);
+        if (pagedPublishStop) return;
+        if (!pagedPublishThread.joinable()) {
+            pagedPublishThread = std::thread([this]() { RunPagedPublish(); });
+        }
+        pagedPublishQueue.push_back(std::move(job));
+        ++pagedPublishEnqueued;
+        pagedPublishCv.notify_one();
+    }
+
+    void basellm::RunPagedPublish() {
+        for (;;) {
+            PagedPublishJob job;
+            {
+                std::unique_lock<std::mutex> lock(pagedPublishMutex);
+                pagedPublishCv.wait(lock, [this]() {
+                    return pagedPublishStop || !pagedPublishQueue.empty();
+                });
+                if (pagedPublishStop && pagedPublishQueue.empty()) return;
+                job = std::move(pagedPublishQueue.front());
+                pagedPublishQueue.pop_front();
+            }
+            CheckpointTrace("publish_job_begin", (long long)job.items.size());
+            for (auto &item : job.items) {
+                if (item.manager == nullptr) continue;
+                try {
+                    item.manager->RecordRange(job.tokens.data(), item.tokenLen, item.pages,
+                                              job.extraKeys ? job.extraKeys.get() : nullptr);
+                } catch (...) {
+                    // Pages released before publication: a cache point is
+                    // best-effort metadata, never a correctness dependency.
+                }
+            }
+            CheckpointTrace("publish_job_end", (long long)job.items.size());
+            // The request is no longer referenced by this publication after
+            // every value-owned token/page descriptor has actually been cleared.
+            job.items.clear();
+            job.extraKeys.reset();
+            job.tokens.clear();
+            job.requestPending.Reset();
+            {
+                std::lock_guard<std::mutex> lock(pagedPublishMutex);
+                ++pagedPublishCompleted;
+            }
+            pagedPublishDrainedCv.notify_all();
+        }
+    }
+
+    void basellm::FlushPagedPublish() {
+        std::unique_lock<std::mutex> lock(pagedPublishMutex);
+        if (!pagedPublishThread.joinable()) return;
+        const uint64_t target = pagedPublishEnqueued;
+        pagedPublishDrainedCv.wait(lock, [this, target]() {
+            return pagedPublishCompleted >= target;
+        });
+    }
+
+    void basellm::StopPagedPublish() {
+        {
+            std::lock_guard<std::mutex> lock(pagedPublishMutex);
+            pagedPublishStop = true;
+        }
+        pagedPublishCv.notify_all();
+        if (pagedPublishThread.joinable()) pagedPublishThread.join();
+    }
+
     void basellm::RemoveResponseContext(int handleId) {
+        // The request's pages may be released by the context destructor below;
+        // every queued trie publication for them must have completed first.
+        FlushPagedPublish();
         ResponseContext *context = responseContextDict.GetHandle(handleId);
         if (context != nullptr) {
             this->OnResponseContextRemoved(context);
         }
         responseContextDict.RemoveHandle(handleId);
+    }
+
+    static bool AsyncL1PublishEnabled() {
+        const char *v = getenv("FASTLLM_ASYNC_L1_PUBLISH");
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
     }
 
     void ResponseContext::TryRecordPagedCache(basellm *model) {
@@ -842,9 +974,23 @@ namespace fastllm {
 
         CheckpointTrace("record_begin", (long long)this->allTokens.size(),
                         (long long)this->pastKeyValues.size());
+        const bool asyncPublish = AsyncL1PublishEnabled();
+        std::vector<PagedPublishJobItem> publishItems;
+        std::vector<int> publishTokens;
+        std::shared_ptr<std::vector<std::string> > publishExtra;
+        if (asyncPublish) {
+            // Snapshot the boundary once; the worker reuses this token copy for
+            // every layer/device leaf of this checkpoint.
+            publishTokens.assign(this->allTokens.begin(), this->allTokens.end());
+            if (!this->multimodalInput.empty()) {
+                publishExtra = std::make_shared<std::vector<std::string> >(this->prefixCachePageKeys);
+            }
+        }
+        const auto producerBegin = std::chrono::steady_clock::now();
         // Record the ready event on the model's persistent producer streams,
         // before any page is made recyclable in the trie.
         model->RecordPagedPrefixProducerEvents();
+        const auto producerEnd = std::chrono::steady_clock::now();
         CheckpointTrace("record_producer_events_done");
         std::function<void(Data&)> recordPagedCache = [&](Data &cache) {
             if (cache.multiDeviceData && !cache.multiDeviceDatas.empty()) {
@@ -871,6 +1017,31 @@ namespace fastllm {
                 }
             }
         };
+        std::function<void(Data&)> collectPagedCache = [&](Data &cache) {
+            if (cache.multiDeviceData && !cache.multiDeviceDatas.empty()) {
+                bool collectedLocal = false;
+                for (auto &it : cache.multiDeviceDatas) {
+                    if (it.second != nullptr) {
+                        collectPagedCache(*it.second);
+                        collectedLocal = true;
+                    }
+                }
+                if (collectedLocal) {
+                    return;
+                }
+            }
+            if (cache.pagedKVCacheData != nullptr && !cache.pageIndex.empty() &&
+                cache.pagedKVCacheData->type == PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE) {
+                PagedPublishJobItem item;
+                item.manager = cache.pagedKVCacheData;
+                item.pages = cache.pageIndex;
+                const int length = this->multimodalInput.empty()
+                    ? (int)this->allTokens.size()
+                    : std::min((int)this->allTokens.size(), pagedCacheTokenLen(cache));
+                item.tokenLen = (size_t)std::max(0, length);
+                publishItems.push_back(std::move(item));
+            }
+        };
         for (int i = 0; i < (int)this->pastKeyValues.size(); i++) {
             auto &kvFirst = this->pastKeyValues[i].first;
             auto &kvSecond = this->pastKeyValues[i].second;
@@ -881,9 +1052,33 @@ namespace fastllm {
                 continue;
             }
             CheckpointTrace("record_layer", i, reusablePrefixLen);
-            recordPagedCache(kvFirst);
-            recordPagedCache(kvSecond);
+            if (asyncPublish) {
+                collectPagedCache(kvFirst);
+                collectPagedCache(kvSecond);
+            } else {
+                recordPagedCache(kvFirst);
+                recordPagedCache(kvSecond);
+            }
             CheckpointTrace("record_layer_done", i);
+        }
+        if (asyncPublish && !publishItems.empty()) {
+            PagedPublishJob job;
+            job.tokens = std::move(publishTokens);
+            job.extraKeys = std::move(publishExtra);
+            job.items = std::move(publishItems);
+            job.requestPending = RequestResourceHold::Pending(
+                resourceLedger, nativeRequestGeneration);
+            model->EnqueuePagedPublish(std::move(job));
+        }
+        const auto collectEnd = std::chrono::steady_clock::now();
+        if (getenv("FASTLLM_PROFILE_RECORD") != nullptr) {
+            // Unconditional per-boundary split for A/B runs; not rate limited.
+            fprintf(stderr, "[recprof] tokens=%zu producer_us=%lld collect_us=%lld jobs=%zu async=%d\n",
+                    this->allTokens.size(),
+                    (long long)std::chrono::duration_cast<std::chrono::microseconds>(producerEnd - producerBegin).count(),
+                    (long long)std::chrono::duration_cast<std::chrono::microseconds>(collectEnd - producerEnd).count(),
+                    (size_t)0, asyncPublish ? 1 : 0);
+            fflush(stderr);
         }
         CheckpointTrace("record_end", (long long)this->allTokens.size());
     }
@@ -1073,23 +1268,24 @@ namespace fastllm {
             this->mainLoop = nullptr;
         }
         if (loop != nullptr) {
-            if (loop->joinable()) {
-                loop->join();
-            }
+            if (loop->joinable()) loop->join();
             delete loop;
         }
 
+        // Route shutdown-owned contexts through the same OnResponseContextRemoved,
+        // destructor, ledger and status terminal path as ordinary request removal.
+        std::vector<int> handles;
         {
             std::lock_guard<std::mutex> guard(responseContextDict.locker);
-            for (auto &item : responseContextDict.dicts) {
-                this->OnResponseContextRemoved(item.second);
-                delete item.second;
-            }
-            responseContextDict.dicts.clear();
+            handles.reserve(responseContextDict.dicts.size());
+            for (const auto &item : responseContextDict.dicts)
+                if (item.second != nullptr) handles.push_back(item.first);
         }
+        for (int handle : handles) RemoveResponseContext(handle);
     }
 
     basellm::~basellm() {
+        StopPagedPublish();
         ShutdownRuntime();
         this->weight.ReleaseWeight();
     }
@@ -3693,7 +3889,7 @@ namespace fastllm {
         if (context == nullptr) {
             return true;
         } else {
-            return (context->resultTokenQueue.size() > 0 || context->isEnding);
+            return (context->resultTokenQueue.size() > 0 || (context->isEnding && !context->persistentCheckpointLifetimeHold));
         }
     }
 
@@ -3740,7 +3936,7 @@ namespace fastllm {
         if (context == nullptr) {
             return;
         } else {
-            context->isAbort = true;
+            context->isAbort.store(true, std::memory_order_release);
         }
     }
 
@@ -3757,7 +3953,7 @@ namespace fastllm {
                     context->resultTokenQueue.pop();
                     return ret;
                 } else {
-                    if (context->isEnding) {
+                    if (context->isEnding && !context->persistentCheckpointLifetimeHold) {
                         ResponseContextError err = context->error;
                         RemoveResponseContext(handleId);
                         dictLocker.unlock();
@@ -3767,6 +3963,9 @@ namespace fastllm {
                         }
                         if (err == ResponseContextErrorCapacityUnavailable) {
                             return -3;
+                        }
+                        if (err == ResponseContextErrorForwardFailed) {
+                            return -4;
                         }
                         return -1;
                     }
@@ -3799,13 +3998,14 @@ namespace fastllm {
                 }
                 return count;
             }
-            if (context->isEnding) {
+            if (context->isEnding && !context->persistentCheckpointLifetimeHold) {
                 ResponseContextError err = context->error;
                 RemoveResponseContext(handleId);
                 dictLocker.unlock();
                 dictCV.notify_one();
                 if (err == ResponseContextErrorPromptTooLong) return -2;
                 if (err == ResponseContextErrorCapacityUnavailable) return -3;
+                if (err == ResponseContextErrorForwardFailed) return -4;
                 return -1;
             }
             // The async Python server used to pair CanFetchResponse() with a
@@ -3847,7 +4047,7 @@ namespace fastllm {
                     }
                     return ret;
                 } else {
-                    if (context->isEnding) {
+                    if (context->isEnding && !context->persistentCheckpointLifetimeHold) {
                         RemoveResponseContext(handleId);
                         dictLocker.unlock();
                         dictCV.notify_one();

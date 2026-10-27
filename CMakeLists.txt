@@ -23,6 +23,7 @@ option(USE_IVCOREX "use iluvatar corex gpu" OFF)
 option(BUILD_CLI "build cli" OFF)
 
 option(UNIT_TEST "build unit tests" OFF)
+option(FASTLLM_P0_CPU_REGRESSIONS "Build P0 production-helper CPU regressions" OFF)
 
 if(NOT DEFINED CUDA_ARCH)
     if(DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -520,6 +521,9 @@ if (USE_CUDA)
 
     set_property(SOURCE src/devices/cuda/models/glm5-next-dsa.cpp
         APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}")
+    # F1a's checked host adapter calls runtime APIs from this C++ source only.
+    set_property(SOURCE src/models/qwen3_5.cpp
+        APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}")
 
     # GLM53 prefill uses architecture-specific register and matrix-load
     # instructions. Keep its newer FlashInfer headers private to this target.
@@ -777,6 +781,57 @@ target_link_libraries(main fastllm)
 
 add_executable(quant tools/src/quant.cpp)
 target_link_libraries(quant fastllm)
+
+if (FASTLLM_P0_CPU_REGRESSIONS)
+    # S02-F05: the zero-CUDA requirement is structural, not a counter reset. This
+    # fixture links the real Data/helper implementation, so the target must be
+    # configured with -DUSE_CUDA=OFF; the SM75 production package stays in its
+    # own build tree. The ELF --wrap tripwires below stay armed in both.
+    if (USE_CUDA)
+        message(FATAL_ERROR
+            "p0SnapshotCopyCpuRegression requires -DUSE_CUDA=OFF so the real "
+            "Data fixture contains no CUDA call sites (S02-F05). Build the SM75 "
+            "production package in a separate build tree.")
+    endif()
+    if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "P0 CPU regression requires the ELF CUDA rejection guard")
+    endif()
+    enable_testing()
+    add_executable(p0RequestResourceLedgerCpu test/basic/p0_request_resource_ledger_cpu.cpp)
+    add_executable(p0PackedLayoutCpu test/basic/p0_packed_layout_cpu.cpp)
+    add_executable(p0MultimodalChunkPlanCpu test/basic/p0_multimodal_chunk_plan_cpu.cpp)
+    add_executable(p0RequestTeardownCpu test/basic/p0_request_teardown_cpu.cpp)
+    add_executable(p0PackedCpuRejection test/basic/p0_packed_cpu_rejection.cpp)
+    target_link_libraries(p0RequestTeardownCpu PRIVATE fastllm)
+    target_link_libraries(p0PackedCpuRejection PRIVATE fastllm)
+    foreach(p0_cpu_target p0RequestResourceLedgerCpu p0PackedLayoutCpu
+                          p0MultimodalChunkPlanCpu p0RequestTeardownCpu p0PackedCpuRejection)
+        target_include_directories(${p0_cpu_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        set_target_properties(${p0_cpu_target} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+    endforeach()
+    add_test(NAME p0_request_resource_ledger_cpu COMMAND p0RequestResourceLedgerCpu)
+    add_test(NAME p0_packed_layout_cpu COMMAND p0PackedLayoutCpu)
+    add_test(NAME p0_multimodal_chunk_plan_cpu COMMAND p0MultimodalChunkPlanCpu)
+    add_test(NAME p0_request_teardown_cpu COMMAND p0RequestTeardownCpu)
+    add_test(NAME p0_packed_cpu_rejection COMMAND p0PackedCpuRejection)
+    set_tests_properties(p0_request_teardown_cpu PROPERTIES TIMEOUT 60
+        ENVIRONMENT "CUDA_VISIBLE_DEVICES=;FASTLLM_OBSERVABILITY_MODE=debug")
+    add_executable(p0SnapshotCopyCpuRegression
+        test/basic/p0_snapshot_copy_cpu_regression.cpp
+        test/basic/p0_snapshot_cuda_guard.cpp)
+    target_link_libraries(p0SnapshotCopyCpuRegression PRIVATE fastllm)
+    set_target_properties(p0SnapshotCopyCpuRegression PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+    # Every direct runtime/driver initialization/allocation/launch attempt is
+    # counted and rejected before entering CUDA, even in a CUDA-enabled build.
+    foreach(p0_guard_symbol cuInit cudaGetDeviceCount cudaGetDevice cudaSetDevice
+            cudaGetDeviceProperties cudaGetDeviceProperties_v2 cudaMalloc cudaMallocAsync
+            cudaFree cudaHostAlloc cudaHostRegister cudaStreamCreateWithFlags cudaStreamCreateWithPriority
+            cudaEventCreateWithFlags cudaMemcpy cudaMemcpyAsync cudaLaunchKernel)
+        target_link_libraries(p0SnapshotCopyCpuRegression PRIVATE "-Wl,--wrap=${p0_guard_symbol}")
+    endforeach()
+    add_test(NAME p0_snapshot_copy_cpu COMMAND p0SnapshotCopyCpuRegression)
+    set_tests_properties(p0_snapshot_copy_cpu PROPERTIES TIMEOUT 60 ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
+endif()
 
 if (UNIT_TEST)
     enable_testing()

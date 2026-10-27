@@ -1,0 +1,298 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "V2 per-card result receipt",
+  "type": "object",
+  "required": [
+    "package",
+    "card_id",
+    "revision",
+    "status",
+    "upstream",
+    "source_binding",
+    "checks",
+    "actions",
+    "request_budget",
+    "resources",
+    "performance",
+    "production_acceptance",
+    "next_card"
+  ],
+  "properties": {
+    "package": {
+      "const": "V2"
+    },
+    "card_id": {
+      "type": "string",
+      "pattern": "^(S(0[1-9]|1[0-9]|2[0-5])|O0[1-4]|E0[1-3])$"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "status": {
+      "enum": [
+        "NOT_STARTED",
+        "PASS_CPU",
+        "SOURCE_READY",
+        "PASS_BUILD",
+        "PASS_SHORT_CORRECTNESS",
+        "PASS_INTEGRATION",
+        "PASS_DIAGNOSTIC",
+        "PASS_DECISION",
+        "NO_CHANGE_APPROVED",
+        "EVIDENCE_COLLECTED",
+        "SKIPPED_BY_DIAGNOSTIC",
+        "FINAL_PASS",
+        "DELIVERY_READY",
+        "FAIL",
+        "FINAL_FAIL",
+        "BLOCKED_EVIDENCE",
+        "NOT_AUTHORIZED",
+        "STALE"
+      ]
+    },
+    "upstream": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "card_id",
+          "path",
+          "sha256",
+          "status"
+        ],
+        "properties": {
+          "card_id": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "sha256": {
+            "$ref": "#/$defs/sha256"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "source_binding": {
+      "type": "object",
+      "required": [
+        "head",
+        "dirty_source_manifest",
+        "manifest_sha256",
+        "changed_files",
+        "diff_path"
+      ]
+    },
+    "checks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "expected",
+          "actual",
+          "status",
+          "evidence"
+        ],
+        "properties": {
+          "status": {
+            "enum": [
+              "PASS",
+              "FAIL",
+              "NOT_RUN",
+              "NOT_APPLICABLE_APPROVED"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/artifact"
+            }
+          }
+        }
+      }
+    },
+    "actions": {
+      "type": "object",
+      "required": [
+        "before_fsync",
+        "log",
+        "commands",
+        "exit_codes",
+        "failures_preserved"
+      ]
+    },
+    "request_budget": {
+      "type": "object",
+      "required": [
+        "authorized",
+        "plan_path",
+        "limit_16k",
+        "used_16k",
+        "limit_100k",
+        "used_100k",
+        "total_limit",
+        "total_used"
+      ]
+    },
+    "resources": {
+      "type": "object",
+      "required": [
+        "measured",
+        "pending",
+        "lease_balance",
+        "peak_bytes",
+        "cleanup",
+        "unresolved"
+      ]
+    },
+    "performance": {
+      "type": "object",
+      "required": [
+        "classification",
+        "raw_metrics",
+        "adopt"
+      ]
+    },
+    "production_acceptance": {
+      "const": false
+    },
+    "next_card": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "decision": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/artifact"
+      }
+    },
+    "final_eligible": {
+      "type": "boolean"
+    },
+    "eligibility_evidence": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/artifact"
+      }
+    },
+    "oracle": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "release_eligible": {
+      "type": "boolean"
+    }
+  },
+  "description": "NOT_STARTED是模板状态不是验收；任何PASS需按对应plan全部硬判据，不只验证JSON结构。SOURCE_READY不等编译，performance classification独立。 本schema只检查结构；每卡acceptance.py还必须校验所选分支必需验收ID全集、真实evidence、数值预算、同包同组合/输入以及case结论，不能以schema合法当验收通过。",
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "artifact": {
+      "type": "object",
+      "required": [
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "enum": [
+              "PASS_CPU",
+              "SOURCE_READY",
+              "PASS_BUILD",
+              "PASS_SHORT_CORRECTNESS",
+              "PASS_INTEGRATION",
+              "PASS_DIAGNOSTIC",
+              "PASS_DECISION",
+              "NO_CHANGE_APPROVED",
+              "EVIDENCE_COLLECTED",
+              "SKIPPED_BY_DIAGNOSTIC",
+              "FINAL_PASS",
+              "DELIVERY_READY"
+            ]
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "properties": {
+          "actions": {
+            "properties": {
+              "before_fsync": {
+                "const": true
+              },
+              "failures_preserved": {
+                "const": true
+              },
+              "log": {
+                "type": "string",
+                "minLength": 1
+              },
+              "commands": {
+                "type": "array",
+                "minItems": 1
+              },
+              "exit_codes": {
+                "type": "array",
+                "minItems": 1
+              }
+            }
+          },
+          "checks": {
+            "items": {
+              "properties": {
+                "status": {
+                  "enum": [
+                    "PASS",
+                    "NOT_APPLICABLE_APPROVED"
+                  ]
+                },
+                "evidence": {
+                  "minItems": 1
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

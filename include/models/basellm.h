@@ -9,12 +9,15 @@
 #include "template.h"
 #include "utils/multimodal_prefix_cache.h"
 #include "utils/native_generation_metrics.h"
+#include "utils/request_resource_ledger.h"
 
 #include <atomic>
 #include <chrono>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
+#include <deque>
+#include <memory>
 
 #ifdef PY_API
 #include "Python.h"
@@ -32,7 +35,8 @@ namespace fastllm {
     enum ResponseContextError {
         ResponseContextErrorNone = 0,
         ResponseContextErrorPromptTooLong,
-        ResponseContextErrorCapacityUnavailable
+        ResponseContextErrorCapacityUnavailable,
+        ResponseContextErrorForwardFailed
     };
 
     class basellm;
@@ -104,7 +108,17 @@ namespace fastllm {
         // lifecycle, so concurrent requests remain distinguishable.
         uint64_t requestId = 0;
         bool isEnding = false; // 代表这个请求已经处理完成了，不需要再forward了，但生成的token可能还没有被fetch
-        bool isAbort = false; // 代表这个请求被中断了，也就是说不会再有人来fetch它了，那么推理完之后就可以删除这个请求了
+        std::shared_ptr<std::atomic<bool>> persistentWriteFailed;
+        std::atomic<int> persistentCheckpointState{0};
+        bool finishAfterPersistentCheckpoint = false;
+        // Lifetime hold is independent from the request's real terminal intent.
+        bool persistentCheckpointLifetimeHold = false;
+        bool persistentCheckpointTerminalIntent = false; // HOST: 1=Deferred,2=Queued,3=Failed,4=Cancelled
+        std::shared_ptr<void> persistentCheckpointOwner; // HOST mutex protects immutable snapshot+Pages
+        uint64_t persistentCheckpointGeneration = 0;
+        int persistentCheckpointLength = 0;
+        bool schedulerSlotReleased = false;
+        std::atomic<bool> isAbort{false}; // 代表这个请求被中断了，也就是说不会再有人来fetch它了，那么推理完之后就可以删除这个请求了
         
         std::vector <int> allTokens;
         std::vector <std::pair <Data, Data> > pastKeyValues;
@@ -136,6 +150,8 @@ namespace fastllm {
         // FASTLLM_QWEN35_BATCH_PREFILL：尚未预填的 prompt token 数。
         // 仅在该开关打开时由 Qwen3.5 调度器使用；默认 0 时不参与任何判断。
         int prefillRemain = 0;
+        // Scheduler-owned: true until the legacy media suffix commits its last chunk.
+        bool legacyMultimodalPrefill = false;
         int curTokens = 0;
         int inputTokens = 0;
         std::map <std::string, int> intParams;
@@ -149,6 +165,10 @@ namespace fastllm {
         int progressPrefillTokens = 0;
         int progressDecodeTokens = 0;
         NativeGenerationMetrics nativeGeneration;
+        // Shared so RemoveHandle can sample after this object is destroyed.
+        std::shared_ptr<RequestResourceLedger> resourceLedger;
+        uint64_t nativeRequestGeneration = 0;
+        bool resourceObservationError = false;
         int progressL1Tokens = 0;
         int progressL2Tokens = 0;
         int progressL3Tokens = 0;
@@ -282,6 +302,22 @@ namespace fastllm {
         std::map<std::string, Data> dataMap;
         std::map<std::string, std::vector<Data>> dataVectorMap;
         std::map<std::string, std::vector<Data*>> dataPtrVectorMap;
+    };
+
+    // Asynchronous L1 publication: the forward thread snapshots the checkpoint
+    // (token range + page indices + media keys) and a dedicated worker performs
+    // the trie walk and page-ledger observation, so the next GPU chunk starts
+    // immediately. Jobs are flushed before a request's pages are released.
+    struct PagedPublishJobItem {
+        PagedCacheManager *manager = nullptr;
+        std::vector<int> pages;
+        size_t tokenLen = 0;
+    };
+    struct PagedPublishJob {
+        RequestResourceHold requestPending;
+        std::vector<int> tokens;
+        std::shared_ptr<std::vector<std::string> > extraKeys;
+        std::vector<PagedPublishJobItem> items;
     };
 
     class basellm {
@@ -610,6 +646,21 @@ namespace fastllm {
         virtual void RecordPagedPrefixProducerEvents();
         virtual int QueryPagedPrefixCacheExtra(ResponseContext *context, int maxCachedLen) const;
         virtual bool RestorePagedPrefixCacheExtra(ResponseContext *context, int cachedLen) const;
+
+        // ---- asynchronous L1 publication (block-tail off the forward thread) ----
+        void EnqueuePagedPublish(PagedPublishJob job);
+        void FlushPagedPublish();
+        void StopPagedPublish();
+        void RunPagedPublish();
+
+        std::thread pagedPublishThread;
+        std::mutex pagedPublishMutex;
+        std::condition_variable pagedPublishCv;
+        std::condition_variable pagedPublishDrainedCv;
+        std::deque<PagedPublishJob> pagedPublishQueue;
+        uint64_t pagedPublishEnqueued = 0;
+        uint64_t pagedPublishCompleted = 0;
+        bool pagedPublishStop = false;
 
         // ---- SSD 持久前缀缓存虚接口（移植自源仓库；默认空实现，由 Qwen3.5 覆写）----
         virtual void InitializePersistentPrefixCache() {}

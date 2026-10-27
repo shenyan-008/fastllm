@@ -21870,6 +21870,18 @@ __global__ void FastllmRecurrentGatedDeltaRuleBatchFromConvBaHalfKernel(
     }
 }
 
+// Preserve the established single-token state arithmetic in all fused sequence
+// snapshot/restore paths. An explicit rounded decay prevents NVCC from choosing
+// state*decay + (key*delta) as a different contracted FMA before the FP16 store.
+static __device__ __forceinline__ float FastllmGdnDecayState(float state, float decay) {
+    return __fmul_rn(state, decay);
+}
+
+static __device__ __forceinline__ float FastllmGdnUpdateState(
+        float decayedState, float key, float delta) {
+    return __fmaf_rn(key, delta, decayedState);
+}
+
 template <int TILE_V, bool EXACT_NORM_128>
 __global__ void FastllmRecurrentGatedDeltaRuleBatchFromConvBaTransposedHalfWarpKernel(
     half **last_recurrent_states,
@@ -22060,7 +22072,7 @@ __global__ void FastllmRecurrentGatedDeltaRuleBatchFromConvBaTransposedHalfWarpK
 #pragma unroll
         for (int item = 0; item < 4; item++) {
             int j = lane_id + item * 32;
-            decayedState[item] = __half2float(state_row[j]) * gVal;
+            decayedState[item] = FastllmGdnDecayState(__half2float(state_row[j]), gVal);
             sumK += decayedState[item] * k_norm[j];
         }
         for (int offset = 16; offset > 0; offset >>= 1) {
@@ -22073,7 +22085,7 @@ __global__ void FastllmRecurrentGatedDeltaRuleBatchFromConvBaTransposedHalfWarpK
 #pragma unroll
         for (int item = 0; item < 4; item++) {
             int j = lane_id + item * 32;
-            float updated = decayedState[item] + k_norm[j] * delta;
+            float updated = FastllmGdnUpdateState(decayedState[item], k_norm[j], delta);
             state_row[j] = __float2half_rn(updated);
             sumQ += updated * (q_norm[j] * qScale);
         }
@@ -22365,7 +22377,8 @@ __global__ void FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedHalfWa
             float sumK = 0.0f;
 #pragma unroll
             for (int j = 0; j < 4; j++) {
-                sumK += (__half2float(stateValues[j]) * gVal) * kToken[lane_id + j * 32];
+                sumK += FastllmGdnDecayState(__half2float(stateValues[j]), gVal) *
+                        kToken[lane_id + j * 32];
             }
             for (int offset = 16; offset > 0; offset >>= 1) {
                 sumK += __shfl_down_sync(0xffffffff, sumK, offset);
@@ -22394,7 +22407,9 @@ __global__ void FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedHalfWa
 #pragma unroll
             for (int j = 0; j < 4; j++) {
                 int channel = lane_id + j * 32;
-                float updated = __half2float(stateValues[j]) * gVal + kToken[channel] * delta;
+                float updated = FastllmGdnUpdateState(
+                    FastllmGdnDecayState(__half2float(stateValues[j]), gVal),
+                    kToken[channel], delta);
                 half updatedHalf = __float2half_rn(updated);
                 stateValues[j] = updatedHalf;
                 if (snap_row != nullptr) {
@@ -24087,14 +24102,19 @@ struct FastllmChunkGdnVarlenScratch {
     size_t hBytes = 0;
     size_t vNewBytes = 0;
     size_t stateBytes = 0;
+    void *common64 = nullptr;
+    size_t common64Bytes = 0;
 };
+
+static FastllmChunkGdnVarlenScratch &FastllmChunkGdnVarlenScratchForDevice() {
+    thread_local static std::map<int, FastllmChunkGdnVarlenScratch> scratches;
+    return scratches[FastllmCudaGetDevice()];
+}
 
 static bool FastllmEnsureChunkGdnVarlenScratch(
     size_t hBytes, size_t vNewBytes, size_t stateBytes,
     FastllmChunkGdnVarlenScratch *&scratch) {
-    thread_local static std::map<int, FastllmChunkGdnVarlenScratch> scratches;
-    int device = FastllmCudaGetDevice();
-    FastllmChunkGdnVarlenScratch &cached = scratches[device];
+    FastllmChunkGdnVarlenScratch &cached = FastllmChunkGdnVarlenScratchForDevice();
     if (cached.hBytes < hBytes || cached.vNewBytes < vNewBytes ||
         cached.stateBytes < stateBytes) {
         if (cached.h != nullptr || cached.vNew != nullptr ||
@@ -24104,7 +24124,8 @@ static bool FastllmEnsureChunkGdnVarlenScratch(
         if (cached.h != nullptr) FastllmCudaFree(cached.h);
         if (cached.vNew != nullptr) FastllmCudaFree(cached.vNew);
         if (cached.nextState != nullptr) FastllmCudaFree(cached.nextState);
-        cached = FastllmChunkGdnVarlenScratch();
+        cached.h = cached.vNew = cached.nextState = nullptr;
+        cached.hBytes = cached.vNewBytes = cached.stateBytes = 0;
         cached.h = FastllmCudaMalloc(hBytes);
         cached.vNew = FastllmCudaMalloc(vNewBytes);
         cached.nextState = FastllmCudaMalloc(stateBytes);
@@ -24113,7 +24134,8 @@ static bool FastllmEnsureChunkGdnVarlenScratch(
             if (cached.h != nullptr) FastllmCudaFree(cached.h);
             if (cached.vNew != nullptr) FastllmCudaFree(cached.vNew);
             if (cached.nextState != nullptr) FastllmCudaFree(cached.nextState);
-            cached = FastllmChunkGdnVarlenScratch();
+            cached.h = cached.vNew = cached.nextState = nullptr;
+        cached.hBytes = cached.vNewBytes = cached.stateBytes = 0;
             return false;
         }
         cached.hBytes = hBytes;
@@ -24125,7 +24147,358 @@ static bool FastllmEnsureChunkGdnVarlenScratch(
 }
 }
 
-bool FastllmChunkGatedDeltaRuleVarlenPrefillNative(
+
+// Keep the original strided FP16 path below as an explicit numerical baseline.
+// Both production layouts select this common implementation together.
+static bool FastllmChunkGdnUseCommon64() {
+    const char *value = std::getenv("FASTLLM_CUDA_GDN_COMMON64");
+    return (value == nullptr || value[0] != '0') &&
+        !FastllmCudaGraphIsCapturingFast() &&
+        fastllmCudaGraphPointerTableScopes.empty();
+}
+
+struct FastllmChunkGdn64Layout {
+    int batch, heads, keyHeads, chunks, totalChunks, windowStart, windowChunks;
+    bool ragged, applyDecay;
+    int rowChunks[8], chunkBase[8], tokenBase[8];
+    int activeCount[32], activeRows[32][8];
+};
+
+struct FastllmChunkGdn64Workspace {
+    half *qScaled, *kScaledTrans, *vNew, *out, *attn, *state;
+    float *lastExp;
+    const half **kCumPointers, **stateReadPointers, **qPointers;
+    const half **vReadPointers, **attnPointers, **kPointers;
+    half **vPointers, **outPointers, **statePointers;
+    size_t capacity;
+};
+
+// Persistent buffers are reused only on their owning worker's PTDS. Resizing
+// waits for old users exactly as the existing varlen scratch did; reuse does not.
+static size_t FastllmChunkGdn64WorkspaceBytes(size_t jobs, size_t stateElements) {
+    auto aligned = [](size_t x) { return (x + 255) & ~size_t(255); };
+    return aligned(jobs * 64 * 128 * sizeof(half)) * 4 +
+        aligned(jobs * 64 * 64 * sizeof(half)) +
+        aligned(stateElements * sizeof(half)) +
+        aligned(jobs * sizeof(float)) + aligned(jobs * sizeof(half*)) * 9;
+}
+
+static bool FastllmEnsureChunkGdn64Workspace(
+    size_t jobs, size_t stateElements, FastllmChunkGdn64Workspace &view) {
+    FastllmChunkGdnVarlenScratch &owner = FastllmChunkGdnVarlenScratchForDevice();
+    void *&scratchData = owner.common64;
+    size_t &scratchCapacity = owner.common64Bytes;
+    auto aligned = [](size_t x) { return (x + 255) & ~size_t(255); };
+    const size_t vectorBytes = aligned(jobs * 64 * 128 * sizeof(half));
+    const size_t attnBytes = aligned(jobs * 64 * 64 * sizeof(half));
+    const size_t stateBytes = aligned(stateElements * sizeof(half));
+    const size_t scaleBytes = aligned(jobs * sizeof(float));
+    const size_t pointerBytes = aligned(jobs * sizeof(half*));
+    const size_t bytes = FastllmChunkGdn64WorkspaceBytes(jobs, stateElements);
+    if (scratchCapacity < bytes) {
+        if (scratchData) {
+            FastllmCudaSyncCurrentThreadStream();
+            FastllmCudaFree(scratchData);
+            scratchData = nullptr;
+            scratchCapacity = 0;
+        }
+        scratchData = FastllmCudaMalloc(bytes);
+        if (!scratchData) return false;
+        scratchCapacity = bytes;
+    }
+    uint8_t *p = (uint8_t*)scratchData;
+    view.qScaled = (half*)p; p += vectorBytes;
+    view.kScaledTrans = (half*)p; p += vectorBytes;
+    view.vNew = (half*)p; p += vectorBytes;
+    view.out = (half*)p; p += vectorBytes;
+    view.attn = (half*)p; p += attnBytes;
+    view.state = (half*)p; p += stateBytes;
+    view.lastExp = (float*)p; p += scaleBytes;
+    view.kCumPointers = (const half**)p; p += pointerBytes;
+    view.stateReadPointers = (const half**)p; p += pointerBytes;
+    view.qPointers = (const half**)p; p += pointerBytes;
+    view.vReadPointers = (const half**)p; p += pointerBytes;
+    view.attnPointers = (const half**)p; p += pointerBytes;
+    view.kPointers = (const half**)p; p += pointerBytes;
+    view.vPointers = (half**)p; p += pointerBytes;
+    view.outPointers = (half**)p; p += pointerBytes;
+    view.statePointers = (half**)p;
+    view.capacity = jobs;
+    return true;
+}
+
+// One block prepares one active row/head/chunk, batching the entire window.
+// The expressions and conversion points are the original FP16 uniform window
+// Q scale / g scale / transposed K scale / V copy, with pointer-table layout.
+__global__ void FastllmChunkGdn64PrepareWindowKernel(
+    const half *q, const half *k, const half *v, const half *g,
+    const half *attn, const half *kCum, const half *decay,
+    const half *initialState, FastllmChunkGdn64Layout layout,
+    FastllmChunkGdn64Workspace work) {
+    const int slots = layout.batch * layout.heads;
+    int localChunk = blockIdx.x / slots;
+    int activeBh = blockIdx.x % slots;
+    if (activeBh >= layout.activeCount[localChunk] * layout.heads) return;
+    const int row = layout.activeRows[localChunk][activeBh / layout.heads];
+    const int head = activeBh % layout.heads;
+    const int keyHead = head * layout.keyHeads / layout.heads;
+    const int relativeChunk = layout.windowStart + localChunk;
+    const size_t keyChunk = layout.ragged
+        ? (size_t)keyHead * layout.totalChunks + layout.chunkBase[row] + relativeChunk
+        : ((size_t)row * layout.keyHeads + keyHead) * layout.chunks + relativeChunk;
+    const size_t valueChunk = layout.ragged
+        ? (size_t)head * layout.totalChunks + layout.chunkBase[row] + relativeChunk
+        : ((size_t)row * layout.heads + head) * layout.chunks + relativeChunk;
+    const size_t job = (size_t)localChunk * slots + activeBh;
+    half *qScaled = work.qScaled + job * 64 * 128;
+    half *kScaled = work.kScaledTrans + job * 64 * 128;
+    half *vNew = work.vNew + job * 64 * 128;
+    half *out = work.out + job * 64 * 128;
+    half *maskedAttn = work.attn + job * 64 * 64;
+    const half *gChunk = g + valueChunk * 64;
+    const float last = __half2float(gChunk[63]);
+    for (int i = threadIdx.x; i < 64 * 128; i += blockDim.x) {
+        const int token = i / 128, kd = i % 128;
+        const float decayValue = __half2float(gChunk[token]);
+        qScaled[i] = __float2half(__half2float(q[keyChunk * 64 * 128 + i]) *
+                                expf(decayValue));
+        kScaled[(size_t)kd * 64 + token] = __float2half(
+            __half2float(k[keyChunk * 64 * 128 + i]) * expf(last - decayValue));
+        vNew[i] = v[valueChunk * 64 * 128 + i];
+    }
+    for (int i = threadIdx.x; i < 64 * 64; i += blockDim.x) {
+        half value = attn[keyChunk * 64 * 64 + i];
+        if (layout.applyDecay) {
+            value = i % 64 <= i / 64
+                ? __float2half(__half2float(value) *
+                    __half2float(decay[valueChunk * 64 * 64 + i]))
+                : __float2half(0.0f);
+        }
+        maskedAttn[i] = value;
+    }
+    if (threadIdx.x == 0) {
+        half *state = work.state + ((size_t)row * layout.heads + head) * 128 * 128;
+        work.lastExp[job] = expf(last);
+        work.kCumPointers[job] = kCum + valueChunk * 64 * 128;
+        work.stateReadPointers[job] = relativeChunk == 0
+            ? initialState + ((size_t)row * layout.heads + head) * 128 * 128
+            : state;
+        work.qPointers[job] = qScaled;
+        work.vReadPointers[job] = vNew;
+        work.attnPointers[job] = maskedAttn;
+        work.kPointers[job] = kScaled;
+        work.vPointers[job] = vNew;
+        work.outPointers[job] = out;
+        work.statePointers[job] = state;
+    }
+}
+
+__global__ void FastllmChunkGdn64ScaleStateKernel(
+    const half *const *readStates, half *const *states,
+    const float *lastExp, size_t total) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) {
+        size_t bh = i / (128 * 128);
+        half *value = states[bh] + i % (128 * 128);
+        *value = __float2half(__half2float(readStates[bh][i % (128 * 128)]) *
+                             lastExp[bh]);
+    }
+}
+
+static void FastllmChunkGdn64HalfMatMul(
+    const half *const *input0, const half *const *input1, half *const *output,
+    int batch, int n, int m, int k, float alpha, float beta) {
+    half hAlpha = __float2half(alpha), hBeta = __float2half(beta);
+    cublasStatus_t status = cublasHgemmBatched(getFastllmCublasHandle(),
+        CUBLAS_OP_N, CUBLAS_OP_N, k, n, m, &hAlpha,
+        input1, k, input0, m, &hBeta, output, k, batch);
+    fastllm::AssertInFastLLM(status == CUBLAS_STATUS_SUCCESS,
+                           "CUDA common64 GDN batched GEMM failed.\n");
+}
+
+// This is the single FP16 64-token arithmetic implementation for both layouts.
+// Every intermediate retains the original uniform half storage boundary.
+static void FastllmChunkGdn64ExecuteStep(
+    FastllmChunkGdn64Workspace work, size_t offset, int activeBh) {
+    FastllmChunkGdn64HalfMatMul(work.kCumPointers + offset,
+        work.stateReadPointers + offset, work.vPointers + offset,
+        activeBh, 64, 128, 128, -1.0f, 1.0f);
+    FastllmChunkGdn64HalfMatMul(work.qPointers + offset,
+        work.stateReadPointers + offset, work.outPointers + offset,
+        activeBh, 64, 128, 128, 1.0f, 0.0f);
+    FastllmChunkGdn64HalfMatMul(work.attnPointers + offset,
+        work.vReadPointers + offset, work.outPointers + offset,
+        activeBh, 64, 64, 128, 1.0f, 1.0f);
+    const size_t total = (size_t)activeBh * 128 * 128;
+    FastllmChunkGdn64ScaleStateKernel<<<(total + 255) / 256, 256>>>(
+        work.stateReadPointers + offset, work.statePointers + offset,
+        work.lastExp + offset, total);
+    FastllmChunkGdn64HalfMatMul(work.kPointers + offset,
+        work.vReadPointers + offset, work.statePointers + offset,
+        activeBh, 128, 64, 128, 1.0f, 1.0f);
+}
+
+__global__ void FastllmChunkGdn64ScatterWindowKernel(
+    const half *source, half *destination, FastllmChunkGdn64Layout layout,
+    int totalTokens, const int *validTokens, const int *chunkTokenBases) {
+    const int slots = layout.batch * layout.heads;
+    int localChunk = blockIdx.x / slots, activeBh = blockIdx.x % slots;
+    if (activeBh >= layout.activeCount[localChunk] * layout.heads) return;
+    int row = layout.activeRows[localChunk][activeBh / layout.heads];
+    int head = activeBh % layout.heads;
+    int relativeChunk = layout.windowStart + localChunk;
+    size_t job = (size_t)localChunk * slots + activeBh;
+    for (int i = threadIdx.x; i < 64 * 128; i += blockDim.x) {
+        if (layout.ragged) {
+            int ci = layout.chunkBase[row] + relativeChunk, token = i / 128;
+            if (token < validTokens[ci])
+                destination[((size_t)(chunkTokenBases[ci] + token) * layout.heads + head) *
+                            128 + i % 128] = source[job * 64 * 128 + i];
+        } else {
+            size_t chunk = ((size_t)row * layout.heads + head) * layout.chunks + relativeChunk;
+            destination[chunk * 64 * 128 + i] = source[job * 64 * 128 + i];
+        }
+    }
+}
+
+static bool FastllmChunkGdnCommon64(
+    fastllm::Data &q, fastllm::Data &k, fastllm::Data &v, fastllm::Data &g,
+    fastllm::Data &attn, fastllm::Data &kCum, fastllm::Data &state,
+    const std::vector<int> &seqLens, bool ragged, fastllm::Data &output,
+    const fastllm::Data *decayMask = nullptr, bool applyDecay = false,
+    bool *legacyFallback = nullptr) {
+    if (legacyFallback) *legacyFallback = false;
+    if (q.dims.size() != 5 || k.dims != q.dims || v.dims.size() != 5 ||
+        q.dims[3] != 64 || q.dims[4] != 128 || q.dims[2] <= 0 ||
+        (ragged && q.dims[0] != 1)) return false;
+    const int batch = ragged ? (int)seqLens.size() : q.dims[0];
+    const int heads = v.dims[1], keyHeads = q.dims[1];
+    if (batch <= 0 || batch > 8 || heads <= 0 || keyHeads <= 0 ||
+        heads % keyHeads || q.dataType != fastllm::DataType::FLOAT16 ||
+        state.dataType != fastllm::DataType::FLOAT16) return false;
+    const int outer = ragged ? 1 : batch, chunks = q.dims[2];
+    if (v.dims != std::vector<int>({outer, heads, chunks, 64, 128}) ||
+        g.dims != std::vector<int>({outer, heads, chunks, 64}) ||
+        kCum.dims != std::vector<int>({outer, heads, chunks, 64, 128}) ||
+        attn.dims != std::vector<int>({outer, keyHeads, chunks, 64, 64}) ||
+        state.dims != std::vector<int>({batch, heads, 128, 128}) ||
+        (!ragged && heads != keyHeads)) return false;
+    if (applyDecay && (!decayMask ||
+        decayMask->dataType != fastllm::DataType::FLOAT16 ||
+        decayMask->dims != std::vector<int>({outer, heads, chunks, 64, 64})))
+        return false;
+    for (int length : seqLens)
+        if (length <= 0 || length > std::numeric_limits<int>::max() - 63) return false;
+    int device = -1;
+    if (q.multiDeviceData || !FastllmCudaResolveDataDeviceId(q, device) ||
+        FastllmCudaGetDevice() != device || !FastllmCudaDataHasDenseStrides(q))
+        return false;
+    std::vector<const fastllm::Data*> inputs{&k, &v, &g, &attn, &kCum, &state};
+    if (applyDecay) inputs.push_back(decayMask);
+    for (const auto *input : inputs) {
+        if (input == nullptr || input->dataType != fastllm::DataType::FLOAT16 ||
+            input->dataDevice != fastllm::DataDevice::CUDA || input->multiDeviceData ||
+            input->cudaData == nullptr || input->dataDeviceIds.size() > 1 ||
+            (!input->dataDeviceIds.empty() && input->dataDeviceIds[0] != device) ||
+            !FastllmCudaDataHasDenseStrides(*input)) return false;
+    }
+    // Owning/borrowed pool allocations carry authoritative device ownership.
+    // Check their current live registry under one device lock, never trust a
+    // stale tensor device id or persistent pointer cache. External allocations
+    // and unregistered views are resolved once each outside the pool lock.
+    std::vector<const fastllm::Data*> unknown;
+    FastllmCudaMemPoolView pool = FastllmGetCudaMemPoolView(device);
+    {
+        std::lock_guard<std::mutex> guard(*pool.lock);
+        auto inPool = [&](const void *pointer) {
+            const uintptr_t address = reinterpret_cast<uintptr_t>(pointer);
+            for (const auto *buffers : {pool.smallBuffers, pool.bigBuffers})
+                for (const auto &buffer : *buffers) {
+                    const uintptr_t begin = reinterpret_cast<uintptr_t>(buffer.data);
+                    if (buffer.busy && address >= begin && address - begin < buffer.size)
+                        return true;
+                }
+            return false;
+        };
+        for (const auto *input : inputs)
+            if (!inPool(input->cudaData)) unknown.push_back(input);
+    }
+    for (const auto *input : unknown) {
+        int inputDevice = -1;
+        if (!FastllmCudaResolveDataDeviceId(*input, inputDevice) || inputDevice != device)
+            return false;
+    }
+    FastllmChunkGdn64Layout layout{};
+    layout.batch = batch; layout.heads = heads; layout.keyHeads = keyHeads;
+    layout.ragged = ragged; layout.applyDecay = applyDecay;
+    layout.chunks = q.dims[2]; layout.totalChunks = q.dims[2];
+    FastllmCudaRaggedGdnMetadataView metadata;
+    int maxChunks = layout.chunks;
+    if (ragged) {
+        if (!FastllmCudaGetRaggedGdnMetadata(seqLens, 64, metadata) ||
+            metadata.totalChunks != q.dims[2]) return false;
+        maxChunks = metadata.maxChunks;
+        int chunkBase = 0, tokenBase = 0;
+        for (int row = 0; row < batch; ++row) {
+            layout.rowChunks[row] = (seqLens[row] + 63) / 64;
+            layout.chunkBase[row] = chunkBase; layout.tokenBase[row] = tokenBase;
+            chunkBase += layout.rowChunks[row]; tokenBase += seqLens[row];
+        }
+    } else for (int row = 0; row < batch; ++row) layout.rowChunks[row] = maxChunks;
+    if (&output == &state || output.cudaData == state.cudaData) return false;
+    output.dataType = fastllm::DataType::FLOAT16;
+    output.dataDevice = q.dataDevice; output.dataDeviceIds = q.dataDeviceIds;
+    output.Resize(ragged ? std::vector<int>{1, metadata.totalTokens, heads, 128}
+                         : std::vector<int>{batch, heads, maxChunks, 64, 128});
+    output.Allocate(false);
+    if (!output.cudaData || !FastllmCudaDataHasDenseStrides(output)) return false;
+    const size_t bhCount = (size_t)batch * heads;
+    constexpr size_t budget = (size_t)64 << 20;
+    // Bounded window, never one allocation per step. Includes pointer operands,
+    // preprocessed attention and output so no borrowed-arena alias is introduced.
+    const size_t stateElements = bhCount * 128 * 128;
+    int window = std::min(maxChunks, 32);
+    while (window > 0 && FastllmChunkGdn64WorkspaceBytes(
+            bhCount * window, stateElements) > budget) --window;
+    if (window == 0) {
+        if (legacyFallback) *legacyFallback = true;
+        return false; // one chunk exceeds the full aligned cap, before state writes
+    }
+    FastllmChunkGdn64Workspace work{};
+    if (!FastllmEnsureChunkGdn64Workspace(bhCount * window, stateElements, work))
+        return false;
+    for (int first = 0; first < maxChunks; first += window) {
+        layout.windowStart = first; layout.windowChunks = std::min(window, maxChunks - first);
+        for (int local = 0; local < layout.windowChunks; ++local) {
+            int count = 0;
+            for (int row = 0; row < batch; ++row)
+                if (first + local < layout.rowChunks[row]) layout.activeRows[local][count++] = row;
+            layout.activeCount[local] = count;
+        }
+        const int jobs = layout.windowChunks * batch * heads;
+        FastllmChunkGdn64PrepareWindowKernel<<<jobs, 256>>>(
+            (const half*)q.cudaData, (const half*)k.cudaData, (const half*)v.cudaData,
+            (const half*)g.cudaData, (const half*)attn.cudaData, (const half*)kCum.cudaData,
+            applyDecay ? (const half*)decayMask->cudaData : nullptr,
+            (const half*)state.cudaData, layout, work);
+        checkCudaErrors("CUDA common64 window preparation", cudaGetLastError());
+        for (int local = 0; local < layout.windowChunks; ++local) {
+            const int active = layout.activeCount[local] * heads;
+            if (active != 0)
+                FastllmChunkGdn64ExecuteStep(work, (size_t)local * bhCount, active);
+        }
+        FastllmChunkGdn64ScatterWindowKernel<<<jobs, 256>>>(work.out,
+            (half*)output.cudaData, layout, metadata.totalTokens,
+            metadata.chunkValidTokens, metadata.chunkTokenBases);
+        checkCudaErrors("CUDA common64 window output", cudaGetLastError());
+    }
+    checkCudaErrors("CUDA common64 state commit",
+        cudaMemcpyAsync(state.cudaData, work.state, stateElements * sizeof(half),
+                        cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    return true;
+}
+
+static bool FastllmChunkGatedDeltaRuleVarlenPrefillNativeLegacy(
     fastllm::Data &q, fastllm::Data &k, fastllm::Data &v,
     fastllm::Data &g, fastllm::Data &attn,
     fastllm::Data &k_cumdecay, fastllm::Data &last_recurrent_state,
@@ -24268,6 +24641,25 @@ bool FastllmChunkGatedDeltaRuleVarlenPrefillNative(
         return false;
     }
     return true;
+}
+
+bool FastllmChunkGatedDeltaRuleVarlenPrefillNative(
+    fastllm::Data &q, fastllm::Data &k, fastllm::Data &v,
+    fastllm::Data &g, fastllm::Data &attn,
+    fastllm::Data &k_cumdecay, fastllm::Data &last_recurrent_state,
+    const std::vector<int> &seqLens, fastllm::Data &core_attn_out,
+    const fastllm::Data *decay_mask, bool apply_decay_mask) {
+    if (FastllmChunkGdnUseCommon64()) {
+        bool legacyFallback = false;
+        if (FastllmChunkGdnCommon64(q, k, v, g, attn, k_cumdecay,
+                                   last_recurrent_state, seqLens, true,
+                                   core_attn_out, decay_mask,
+                                   apply_decay_mask, &legacyFallback)) return true;
+        if (!legacyFallback) return false;
+    }
+    return FastllmChunkGatedDeltaRuleVarlenPrefillNativeLegacy(
+            q, k, v, g, attn, k_cumdecay, last_recurrent_state, seqLens,
+            core_attn_out, decay_mask, apply_decay_mask);
 }
 
 void FastllmChunkGatedDeltaRulePrefill(fastllm::Data &q, fastllm::Data &k, fastllm::Data &v,

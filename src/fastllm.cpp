@@ -6623,12 +6623,18 @@ namespace fastllm {
 
     void PagedCacheManager::Record(const std::vector<int> &tokens, const std::vector<int> &pages,
                                    const std::vector<std::string> *extraKeys) {
+        RecordRange(tokens.data(), tokens.size(), pages, extraKeys);
+    }
+
+    void PagedCacheManager::RecordRange(const int *tokens, size_t tokenCount,
+                                        const std::vector<int> &pages,
+                                        const std::vector<std::string> *extraKeys) {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
         this->currentTimestamp++;
         long long ts = this->currentTimestamp;
         const auto producerEvent = std::move(this->recordProducerEvent);
 
-        int numPages = (int)tokens.size() / this->pageLen;
+        int numPages = (int)tokenCount / this->pageLen;
         if ((int)pages.size() < numPages) {
             numPages = (int)pages.size();
         }
@@ -6637,7 +6643,7 @@ namespace fastllm {
         CacheTrieNode *cur = this->trieRoot;
         uint64_t prefixHash = 0;
         for (int i = 0; i < numPages; i++) {
-            uint64_t h = HashTokenPage(tokens.data() + i * this->pageLen, this->pageLen);
+            uint64_t h = HashTokenPage(tokens + i * this->pageLen, this->pageLen);
             const std::string extra = extraKeys == nullptr ? std::string() : (*extraKeys)[i];
             h = HashPrefixExtra(h, extra);
             int pid = pages[i];
@@ -6704,7 +6710,7 @@ namespace fastllm {
             // （身份挂在节点上，使回收/搬运时能反问"这一页是谁"）。
             // 纯新增写入，不参与任何既有判断 ⇒ 零行为变更。
             if (this->onRecordPage || this->onRecyclePage) {
-                prefixHash = HashTokenPrefixPage(prefixHash, tokens.data() + i * this->pageLen,
+                prefixHash = HashTokenPrefixPage(prefixHash, tokens + i * this->pageLen,
                                                 this->pageLen, extra);
                 child->pageHash = prefixHash;
             } else {

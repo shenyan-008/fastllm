@@ -5,6 +5,16 @@
 #include <cstdio>
 #include <ctime>
 #include <atomic>
+#include <cerrno>
+#include <cstdarg>
+#include <cstddef>
+#include <limits>
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <map>
 #include <mutex>
 #include <string>
@@ -30,6 +40,117 @@ inline uint64_t FastllmNextObservationSequence() {
     return FastllmObservationSequence().fetch_add(1, std::memory_order_relaxed) + 1;
 }
 inline std::mutex &FastllmObservationOutputMutex() { static std::mutex mutex; return mutex; }
+inline long FastllmObservationPipeAtomicLimit(int fd) noexcept {
+#if defined(_WIN32)
+    (void)fd;
+    return 4096;
+#else
+    struct stat descriptor {};
+    if (::fstat(fd, &descriptor) == 0 && S_ISREG(descriptor.st_mode))
+        return std::numeric_limits<long>::max();
+    const long value = ::fpathconf(fd, _PC_PIPE_BUF);
+    return value > 0 ? value : 512; // POSIX minimum, never assume Linux 4096.
+#endif
+}
+
+inline void FastllmObservationWriteDiagnostic(const char *reason, int fd,
+                                              size_t bytes, size_t written,
+                                              int error) noexcept {
+    char message[256];
+    const int count = std::snprintf(message, sizeof(message),
+        "[fastllm-observability] write_diagnostic reason=%s fd=%d bytes=%zu "
+        "written=%zu errno=%d\n", reason, fd, bytes, written, error);
+    if (count <= 0) return;
+    const size_t length = std::min<size_t>(static_cast<size_t>(count),
+                                         sizeof(message) - 1);
+#if defined(_WIN32)
+    (void)_write(2, message, static_cast<unsigned int>(length));
+#else
+    (void)::write(STDERR_FILENO, message, length);
+#endif
+}
+
+// Structured events are fully assembled before the stream is touched. A
+// blocking pipe write <= its actual PIPE_BUF is indivisible between writers.
+// A larger line is preserved but explicitly diagnosed: POSIX does not promise
+// it is indivisible. Regular-file capture does not use the pipe size limit.
+inline bool FastllmWriteObservationLine(FILE *stream,
+                                        const std::string &line) noexcept {
+    if (stream == nullptr || line.empty()) return true;
+#if defined(_WIN32)
+    const int fd = _fileno(stream);
+#else
+    const int fd = ::fileno(stream);
+#endif
+    if (fd < 0) {
+        FastllmObservationWriteDiagnostic("invalid_fd", fd, line.size(), 0, errno);
+        return false;
+    }
+    // Keep prior ordinary stdio output ahead of this event. The event itself is
+    // submitted by one low-level write rather than several buffered calls.
+    if (std::fflush(stream) != 0) {
+        FastllmObservationWriteDiagnostic("flush_failed", fd, line.size(), 0, errno);
+        return false;
+    }
+    // stdout's descriptor is fixed for one serving process. Cache the query;
+    // fpathconf on every hot-path event would add an unnecessary syscall.
+    static const long pipeLimit = FastllmObservationPipeAtomicLimit(fd);
+    if (line.size() > static_cast<size_t>(std::max<long>(1, pipeLimit))) {
+        static std::atomic<bool> reportedLongLine{false};
+        if (!reportedLongLine.exchange(true, std::memory_order_relaxed))
+            FastllmObservationWriteDiagnostic("line_exceeds_pipe_atomic_limit",
+                                               fd, line.size(), 0, 0);
+    }
+    size_t offset = 0;
+    while (offset < line.size()) {
+        const size_t remaining = line.size() - offset;
+#if defined(_WIN32)
+        const int written = _write(fd, line.data() + offset,
+                                   static_cast<unsigned int>(
+                                       std::min<size_t>(remaining, 0x7ffff000u)));
+#else
+        const ssize_t written = ::write(fd, line.data() + offset, remaining);
+#endif
+        if (written > 0) {
+            offset += static_cast<size_t>(written);
+            if (offset != line.size())
+                FastllmObservationWriteDiagnostic("partial_write", fd, line.size(),
+                                                   offset, 0);
+            continue;
+        }
+        if (written < 0 && errno == EINTR) continue;
+        FastllmObservationWriteDiagnostic("write_failed", fd, line.size(), offset,
+                                          written < 0 ? errno : 0);
+        return false;
+    }
+    return true;
+}
+
+inline bool FastllmAppendObservationVFormat(std::string &out,
+                                            const char *format,
+                                            va_list args) noexcept {
+    if (format == nullptr || format[0] == '\0') return true;
+    va_list sizing;
+    va_copy(sizing, args);
+    const int needed = std::vsnprintf(nullptr, 0, format, sizing);
+    va_end(sizing);
+    if (needed < 0) return false;
+    try {
+        const size_t oldSize = out.size();
+        out.resize(oldSize + static_cast<size_t>(needed) + 1);
+        va_list writing;
+        va_copy(writing, args);
+        const int written = std::vsnprintf(&out[oldSize],
+                                           static_cast<size_t>(needed) + 1,
+                                           format, writing);
+        va_end(writing);
+        if (written < 0) return false;
+        out.resize(oldSize + static_cast<size_t>(written));
+        return written == needed;
+    } catch (...) {
+        return false;
+    }
+}
 inline uint64_t RequestStatusWallNs() {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count());
@@ -54,10 +175,28 @@ struct RequestStatusSnapshot {
     uint64_t generation = 0, revision = 0;
     uint64_t sampleNs = 0, decodeWindowNs = 0, decodeWindowTokens = 0;
 };
+struct RequestStatusIdentity {
+    std::string publicId;
+    uint64_t generation = 0;
+};
 inline std::map<uint64_t, RequestStatusSnapshot> &RequestStatusSnapshots() {
     static std::map<uint64_t, RequestStatusSnapshot> snapshots; return snapshots;
 }
 inline std::mutex &RequestStatusMutex() { static std::mutex mutex; return mutex; }
+inline RequestStatusIdentity ReadRequestStatusIdentity(uint64_t handle) {
+    std::lock_guard<std::mutex> lock(RequestStatusMutex());
+    auto it = RequestStatusSnapshots().find(handle);
+    if (it == RequestStatusSnapshots().end()) return {};
+    return {it->second.publicId, it->second.generation};
+}
+// Nonallocating generation capture for teardown, including partial begin failure.
+inline uint64_t ReadRequestStatusGeneration(uint64_t handle) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(RequestStatusMutex());
+        const auto found = RequestStatusSnapshots().find(handle);
+        return found == RequestStatusSnapshots().end() ? 0 : found->second.generation;
+    } catch (...) { return 0; }
+}
 inline uint64_t NextRequestStatusGeneration() {
     static std::atomic<uint64_t> generation{0}; return ++generation;
 }
@@ -74,15 +213,20 @@ inline void ChangeRequestStatusPhaseLocked(uint64_t handle, RequestStatusSnapsho
     snapshot.fields["phase_semantics"] = "last_confirmed_native_boundary";
     const std::string stamp = RequestStatusWallTimestamp(wall);
     std::lock_guard<std::mutex> output(FastllmObservationOutputMutex());
-    std::fprintf(stdout, "[fastllm-event] seq=%llu timestamp_monotonic_ns=%llu timestamp_utc=%s "
-        "source=native category=lifecycle request=%llu native_handle=%llu native_generation=%llu "
-        "event=request_phase phase=%s previous_phase=%s phase_revision=%llu phase_boundary=%s",
-        (unsigned long long)FastllmNextObservationSequence(), (unsigned long long)now, stamp.c_str(),
-        (unsigned long long)handle, (unsigned long long)handle,
-        (unsigned long long)snapshot.generation, phase, prior.empty() ? "none" : prior.c_str(),
-        (unsigned long long)snapshot.revision, boundary);
-    if (!snapshot.publicId.empty()) std::fprintf(stdout, " public_request=%s", snapshot.publicId.c_str());
-    std::fputc('\n', stdout); std::fflush(stdout);
+    std::string line = "[fastllm-event] seq=" +
+        std::to_string(FastllmNextObservationSequence()) +
+        " timestamp_monotonic_ns=" + std::to_string(now) +
+        " timestamp_utc=" + stamp +
+        " source=native category=lifecycle request=" + std::to_string(handle) +
+        " native_handle=" + std::to_string(handle) +
+        " native_generation=" + std::to_string(snapshot.generation) +
+        " event=request_phase phase=" + (phase == nullptr ? "" : phase) +
+        " previous_phase=" + (prior.empty() ? "none" : prior) +
+        " phase_revision=" + std::to_string(snapshot.revision) +
+        " phase_boundary=" + (boundary == nullptr ? "" : boundary);
+    if (!snapshot.publicId.empty()) line += " public_request=" + snapshot.publicId;
+    line.push_back('\n');
+    (void)FastllmWriteObservationLine(stdout, line);
 }
 inline void CreateRequestStatus(uint64_t handle) {
     std::lock_guard<std::mutex> lock(RequestStatusMutex());
@@ -106,13 +250,16 @@ inline void RegisterRequestStatus(uint64_t handle, const char *publicId) {
     const auto now = RequestStatusNowNs();
     const auto stamp = RequestStatusWallTimestamp(RequestStatusWallNs());
     std::lock_guard<std::mutex> output(FastllmObservationOutputMutex());
-    std::fprintf(stdout, "[fastllm-event] seq=%llu timestamp_monotonic_ns=%llu timestamp_utc=%s "
-        "source=native category=lifecycle request=%llu native_handle=%llu native_generation=%llu "
-        "public_request=%s event=native_observer_bound phase=%s\n",
-        (unsigned long long)FastllmNextObservationSequence(), (unsigned long long)now, stamp.c_str(),
-        (unsigned long long)handle, (unsigned long long)handle, (unsigned long long)snapshot.generation,
-        publicId, snapshot.fields["phase"].c_str());
-    std::fflush(stdout);
+    std::string line = "[fastllm-event] seq=" +
+        std::to_string(FastllmNextObservationSequence()) +
+        " timestamp_monotonic_ns=" + std::to_string(now) +
+        " timestamp_utc=" + stamp +
+        " source=native category=lifecycle request=" + std::to_string(handle) +
+        " native_handle=" + std::to_string(handle) +
+        " native_generation=" + std::to_string(snapshot.generation) +
+        " public_request=" + (publicId == nullptr ? "" : publicId) +
+        " event=native_observer_bound phase=" + snapshot.fields["phase"] + "\n";
+    (void)FastllmWriteObservationLine(stdout, line);
 }
 inline bool DetachRequestStatus(uint64_t handle, const std::string &publicId) {
     std::lock_guard<std::mutex> lock(RequestStatusMutex());
@@ -123,10 +270,12 @@ inline bool DetachRequestStatus(uint64_t handle, const std::string &publicId) {
     fields["observer_detached"] = "1";
     return fields["phase"] == "native_closed" || !fields.count("native_context_observed");
 }
-inline void RemoveRequestStatus(uint64_t handle, const std::string &publicId = {}) {
+inline void RemoveRequestStatus(uint64_t handle, const std::string &publicId = {},
+                                uint64_t generation = 0) {
     std::lock_guard<std::mutex> lock(RequestStatusMutex());
     auto it = RequestStatusSnapshots().find(handle);
-    if (it != RequestStatusSnapshots().end() && (publicId.empty() || it->second.publicId == publicId))
+    if (it != RequestStatusSnapshots().end() && (!generation || it->second.generation == generation) &&
+        (publicId.empty() || it->second.publicId == publicId))
         RequestStatusSnapshots().erase(it);
 }
 inline void SetRequestStatusPhase(uint64_t handle, const char *phase,
@@ -136,10 +285,11 @@ inline void SetRequestStatusPhase(uint64_t handle, const char *phase,
     if (it != RequestStatusSnapshots().end())
         ChangeRequestStatusPhaseLocked(handle, it->second, phase, boundary);
 }
-inline bool CloseRequestStatus(uint64_t handle) {
+inline bool CloseRequestStatus(uint64_t handle, uint64_t generation = 0) {
     std::lock_guard<std::mutex> lock(RequestStatusMutex());
     auto it = RequestStatusSnapshots().find(handle);
-    if (it == RequestStatusSnapshots().end()) return false;
+    if (it == RequestStatusSnapshots().end() ||
+        (generation && it->second.generation != generation)) return false;
     ChangeRequestStatusPhaseLocked(handle, it->second, "native_closed", "native_context_cleanup_completed");
     it->second.fields["native_lifecycle"] = "closed";
     const bool detached = it->second.fields["observer_detached"] == "1";

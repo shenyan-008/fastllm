@@ -29,7 +29,10 @@ inline void CheckpointTrace(const char *label, long long a = 0, long long b = 0)
     }
     static thread_local long long lastNs = 0;
     long long now = CheckpointNowNs();
-    if (now - lastNs < 100000000LL) {  // at most ~10 lines/s per thread
+    // A/B profiling needs the complete per-chunk sequence; the default stays
+    // rate limited so production logging is unchanged.
+    const bool unlimited = getenv("FASTLLM_PROFILE_RECORD") != nullptr;
+    if (!unlimited && now - lastNs < 100000000LL) {  // at most ~10 lines/s per thread
         return;
     }
     lastNs = now;
