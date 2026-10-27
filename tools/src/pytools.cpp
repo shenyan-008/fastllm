@@ -988,11 +988,6 @@ extern "C" {
             static_cast<uint64_t>(static_cast<int64_t>(handleId)));
     }
 
-    DLL_EXPORT void unregister_request_observation_by_id_llm_model(
-            int, int handleId, const char *publicRequestId) {
-        if (publicRequestId == nullptr || publicRequestId[0] == '\0') return;
-        fastllm::UnregisterFastllmPublicRequestId(
-            static_cast<uint64_t>(static_cast<int64_t>(handleId)), publicRequestId);
     DLL_EXPORT void unregister_request_observation_checked_llm_model(
             int, int handleId, const char *publicId) {
         if (publicId) fastllm::UnregisterFastllmPublicRequestId(
