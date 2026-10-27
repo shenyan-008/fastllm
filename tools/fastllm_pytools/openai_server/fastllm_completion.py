@@ -32,15 +32,7 @@ from .protocal.anthropic_protocol import *
 from .structured_output import (prepare_structured_output,
                                 responses_response_format,
                                 validate_structured_output)
-from ..request_progress import RequestPhaseReporter, RequestProgressReporter, observability_mode
-
-def _client_attempt_context(raw_request):
-    headers = getattr(raw_request, "headers", None)
-    value = headers.get("x-fastllm-client-attempt-id") if headers is not None else None
-    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", value):
-        return {"client_attempt_id": value}
-    return {}
-
+from ..request_progress import RequestProgressReporter, observability_mode
 
 def _observe_completion_lifecycle(function):
     """Always close reporter/ownership, including cancellation and generator close."""
@@ -1168,9 +1160,6 @@ class FastLLmCompletion:
           raise ValueError("Invalid image bytes.") from exc
 
   def _load_image_from_url(self, image_url: str) -> Image.Image:
-      preparation = RequestPhaseReporter.current()
-      if preparation is not None:
-          preparation.set_phase("image_preprocessing", "loading_and_decoding_image")
       if not image_url:
           raise ValueError("Image URL cannot be empty.")
 
@@ -1255,9 +1244,6 @@ class FastLLmCompletion:
           return tmp.name
 
   def _load_video_from_url(self, video_url: str) -> Tuple[Any, Optional[str]]:
-      preparation = RequestPhaseReporter.current()
-      if preparation is not None:
-          preparation.set_phase("video_preprocessing", "loading_and_decoding_video")
       if not video_url:
           raise ValueError("Video URL cannot be empty.")
 
@@ -3012,22 +2998,10 @@ class FastLLmCompletion:
   ) -> Union[ErrorResponse, AsyncGenerator[str, None],
              AnthropicMessageResponse,
              Tuple[AsyncGenerator[str, None], AsyncGenerator]]:
-      request_id = f"msg_{shortuuid.random()}"
-      with self._new_preparation_reporter(request_id) as preparation:
-          return await self._create_anthropic_message(
-              request, raw_request, request_id, preparation)
-
-  async def _create_anthropic_message(
-      self, request: AnthropicMessageRequest, raw_request: Request,
-      request_id: str, preparation: RequestPhaseReporter
-  ) -> Union[ErrorResponse, AsyncGenerator[str, None],
-             AnthropicMessageResponse,
-             Tuple[AsyncGenerator[str, None], AsyncGenerator]]:
       error_check_ret = await self._check_model(request)
       if error_check_ret is not None:
           return error_check_ret
 
-      preparation.set_phase("message_preparation", "parsing_request_messages")
       try:
           conversation: List[ConversationMessage] = []
           media = LoadedMedia()
@@ -3067,7 +3041,7 @@ class FastLLmCompletion:
           self._cleanup_temp_paths(media.temp_paths if "media" in locals() else [])
           return self.create_error_response(str(e))
 
-      preparation.set_phase("request_preparation", "resolving_generation_options")
+      request_id = f"msg_{shortuuid.random()}"
       parser_tools, model_tools = self._convert_anthropic_tools(request.tools)
       parser_request = self._build_anthropic_parser_request(
           request, messages, parser_tools)
@@ -3114,10 +3088,6 @@ class FastLLmCompletion:
       model_images = media.images if media.images else None
       model_videos = media.videos if media.videos else None
       try:
-          preparation.set_phase(
-              "image_preprocessing" if model_images else
-              "video_preprocessing" if model_videos else "tokenization",
-              "preparing_model_input")
           input_token_len = self._compute_multimodal_input_token_len(
               messages,
               enable_thinking = enable_thinking,
@@ -3150,10 +3120,6 @@ class FastLLmCompletion:
           if parser_request is not None:
               self._attach_tool_call_constraint_if_supported(
                   launch_kwargs, parser_request)
-          preparation.set_phase(
-              "image_preprocessing" if model_images else
-              "video_preprocessing" if model_videos else "native_launch",
-              "preparing_and_submitting_native_request")
           handle = self.model.launch_stream_response(
               messages, **launch_kwargs)
       except (ValueError, TemplateError) as error:
@@ -3165,7 +3131,6 @@ class FastLLmCompletion:
       finally:
           self._cleanup_temp_paths(media.temp_paths)
       self.conversation_handles[request_id] = handle
-      preparation.close()
       register = getattr(self.model, "register_request_observation", None)
       if callable(register):
           register(handle, request_id)
@@ -3196,17 +3161,6 @@ class FastLLmCompletion:
   ) -> Union[ErrorResponse, AsyncGenerator[str, None],
               ChatCompletionResponse, 
               Tuple[AsyncGenerator[str, None], AsyncGenerator]]:
-      request_id = f"fastllm-{self.model_name}-{random_uuid()}"
-      with self._new_preparation_reporter(request_id) as preparation:
-          return await self._create_chat_completion(
-              request, raw_request, request_id, preparation)
-
-  async def _create_chat_completion(
-      self, request: ChatCompletionRequest, raw_request: Request,
-      request_id: str, preparation: RequestPhaseReporter
-  ) -> Union[ErrorResponse, AsyncGenerator[str, None],
-              ChatCompletionResponse,
-              Tuple[AsyncGenerator[str, None], AsyncGenerator]]:
       """Completion API similar to OpenAI's API.
 
       See https://platform.openai.com/docs/api-reference/chat/create
@@ -3219,8 +3173,7 @@ class FastLLmCompletion:
       error_check_ret = await self._check_model(request)
       if error_check_ret is not None:
           return error_check_ret
-
-      preparation.set_phase("message_preparation", "parsing_request_messages")
+      
       query:str = ""
       if request.prompt:
          request.messages.append({"role": "user", "content": request.prompt})
@@ -3287,7 +3240,7 @@ class FastLLmCompletion:
           self._cleanup_temp_paths(media.temp_paths if "media" in locals() else [])
           return self.create_error_response(str(e))
 
-      preparation.set_phase("request_preparation", "resolving_generation_options")
+      request_id = f"fastllm-{self.model_name}-{random_uuid()}"
       request_path = getattr(getattr(raw_request, "url", None), "path",
                              "/v1/chat/completions")
       
@@ -3387,10 +3340,6 @@ class FastLLmCompletion:
           # on one worker thread so llm.py can reuse the one-shot tokenization,
           # while independent HTTP requests prepare concurrently instead of
           # serializing the FastAPI event loop.
-          preparation.set_phase(
-              "image_preprocessing" if model_images else
-              "video_preprocessing" if model_videos else "tokenization",
-              "preparing_model_input")
           input_len = self._compute_multimodal_input_token_len(
               messages,
               enable_thinking = enable_thinking,
@@ -3400,10 +3349,6 @@ class FastLLmCompletion:
               thinking_effort = thinking_effort,
               tool_choice = tool_choice,
               chat_template_kwargs = chat_template_kwargs)
-          preparation.set_phase(
-              "image_preprocessing" if model_images else
-              "video_preprocessing" if model_videos else "native_launch",
-              "preparing_and_submitting_native_request")
           launched_handle = self.model.launch_stream_response(
               messages, **launch_kwargs)
           return input_len, launched_handle
@@ -3426,7 +3371,6 @@ class FastLLmCompletion:
           self._cleanup_temp_paths(media.temp_paths)
       # Store the mapping between conversation ID and handle
       self.conversation_handles[request_id] = handle
-      preparation.close()
       register = getattr(self.model, "register_request_observation", None)
       if callable(register):
           register(handle, request_id)
@@ -3472,11 +3416,6 @@ class FastLLmCompletion:
     if reporter is not None:
       reporter.close_native_observation("conversation_handle_released")
     self.conversation_handles.pop(request_id, None)
-    unregister_by_id = getattr(self.model, "unregister_request_observation_by_id", None)
-    if callable(unregister_by_id):
-      unregister_by_id(handle, request_id)
-      return True
-    unregister = getattr(self.model, "unregister_request_observation", None)
     unregister = getattr(self.model, "unregister_request_observation_scoped", None)
     if callable(unregister):
       unregister(handle, request_id)
@@ -3487,12 +3426,6 @@ class FastLLmCompletion:
     if reporter is not None:
       reporter.lifecycle("conversation_handle_released", owner_check="request_id_and_handle")
     return True
-
-  def _new_preparation_reporter(self, request_id: str):
-    provider = getattr(self.model, "next_observation_sequence", None)
-    return RequestPhaseReporter(
-        request_id, mode=observability_mode(),
-        sequence_provider=provider if callable(provider) else None)
 
   def _new_request_reporter(self, request_id: str, handle: Optional[int]):
     provider = getattr(self.model, "next_observation_sequence", None)
@@ -3589,7 +3522,6 @@ class FastLLmCompletion:
           "max_tokens": request.max_tokens, "temperature": request.temperature,
           "top_p": request.top_p, "tool_count": len(request.tools or []),
           "response_format_type": (request.response_format or {}).get("type")}
-      reporter.request_context.update(_client_attempt_context(raw_request))
       reporter.received(path="/v1/chat/completions")
       async for res in result_generator:
         res = self._normalize_model_delta(res)
@@ -3751,7 +3683,6 @@ class FastLLmCompletion:
           "max_tokens": request.max_tokens, "temperature": request.temperature,
           "top_p": request.top_p, "tool_count": len(request.tools or []),
           "response_format_type": (request.response_format or {}).get("type")}
-      reporter.request_context.update(_client_attempt_context(raw_request))
       reporter.received(path="/v1/chat/completions")
 
       # TODO: 支持request.n 和 request.echo配置
@@ -4125,9 +4056,8 @@ class FastLLmCompletion:
         yield "data: [DONE]\n\n"
         return
 
-      else:
-        reporter.finish(
-            status="ok", output_tokens=usage.completion_tokens or 0)
+      reporter.finish(
+          status="ok", output_tokens=usage.completion_tokens or 0)
       yield "data: [DONE]\n\n"
       await asyncio.sleep(0)
 
