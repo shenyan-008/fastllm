@@ -24,16 +24,7 @@ void Qwen35PersistentCache::PrefetchWork() {
                 backgroundRequest = std::move(prefetchQueue.front());
                 prefetchQueue.pop_front();
             }
-            prefetchActive.fetch_add(1, std::memory_order_acq_rel);
         }
-        struct ActiveReadGuard {
-            std::atomic<int> &active;
-            std::shared_ptr<ReadTicket> &ticket;
-            ~ActiveReadGuard() {
-                ticket.reset();
-                active.fetch_sub(1, std::memory_order_acq_rel);
-            }
-        } activeReadGuard{prefetchActive, ticket};
 
         if (!isRequestRead) {
             const std::string requestKey = backgroundRequest["request_key"].string_value();
