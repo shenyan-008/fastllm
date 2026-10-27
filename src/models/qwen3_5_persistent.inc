@@ -3139,7 +3139,10 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             }
             return keepGoing();
         };
+        SetFastllmRequestPhase(ctx->requestId, "ssd_import", "restore_state_and_kv");
         const bool imported = Import(ctx,ticket->candidate,ticket->reader.get(),&ticket->state,restoreProgress);
+        SetFastllmRequestPhase(ctx->requestId, "queued",
+            imported ? "restored_prefix_ready" : "restore_failed_fallback");
         status.restoreMs = std::chrono::duration<double,std::milli>(Clock::now()-gpuBegin).count();
         status.totalMs = std::chrono::duration<double,std::milli>(Clock::now()-ticket->started).count();
         FastllmEvent("cache", ctx->requestId, "cache_restore_profile",
@@ -3222,6 +3225,7 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
     if (ctx->intParams["ssd_lookup_done"]) return;
     ctx->intParams["ssd_lookup_done"] = 1;
     const auto lookupBegin = Clock::now();
+    SetFastllmRequestPhase(ctx->requestId, "cache_lookup", "query_prefix_candidates");
     FastllmEvent("cache", ctx->requestId, "cache_lookup",
                  "phase=begin current_tokens=%zu", ctx->currentTokens.size());
     const int pageLen = fastllm::GetPageLen();
@@ -3392,6 +3396,7 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             PrefixCacheDebug("[Prefix SSD] request-restore-begin: request=%llu key=%s tier=L3(SSD) candidate_tokens=%d "
                         "timeout_ms=%d route=SSD_to_GPU.\n",
                         (unsigned long long)ticket->id,candidate.key.c_str(),candidate.length,timeoutMs);
+            SetFastllmRequestPhase(ctx->requestId, "ssd_read", "read_and_verify_checkpoint");
             FastllmEvent("cache", ctx->requestId, "cache_restore_begin",
                          "tier=L3(SSD) phase=read candidate_tokens=%d ticket=%llu",
                          candidate.length, (unsigned long long)ticket->id);
@@ -3452,6 +3457,7 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         status.loadingState = PrefixCacheRecord::Failed;
         PublishPrefixRecord(ctx);
     }
+    SetFastllmRequestPhase(ctx->requestId, "queued", "cache_miss_waiting_scheduler");
     PrefixCacheInfo("[PrefixCache] miss: tier=L3(SSD) reason=%s.\n",
                 status.reason.c_str());
     FastllmEvent("cache", ctx->requestId, "cache_result",
@@ -3462,6 +3468,7 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
 bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::Checkpoint &candidate,
                                   DiskPrefixCache::ReadSession *preloaded,
                                   const Json *loadedState,const std::function<bool()> &keepGoing) {
+    SetFastllmRequestPhase(ctx->requestId, "ssd_import", "load_linear_state");
     const int oldDevice = FastllmCudaGetDevice();
     const int length = candidate.length;
     const bool convert = candidate.kvDtype == "float16" && model->kvCacheDataType == DataType::FP8_E4M3;
@@ -4067,6 +4074,7 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
             auto &items = Qwen35LinearPrefixSnapshots()[model];
             items.reserve(Qwen35LinearPrefixSnapshotMaxRecords() + 1);
         }
+        SetFastllmRequestPhase(ctx->requestId, "ssd_import", "publish_l1_pages");
         const double publishBeginMs = importMark();
         Check(model->PublishDirectPagedPrefix(ctx, length, [&]() {
             for (auto &entry : pools)

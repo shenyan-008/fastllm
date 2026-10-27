@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import itertools
@@ -302,3 +303,129 @@ class RequestProgressReporter:
             fields["request_total_average_tokens_s"] = f"{self._output_tokens / (elapsed_ms / 1000):.2f}"
         self._event("output", "request_finished", **fields)
         self._finished = True
+
+
+class _PreparationHeartbeatMonitor:
+    """One timer for preparation work, independent of the asyncio event loop."""
+
+    def __init__(self, *, clock=time.monotonic, start_thread=True):
+        self.clock = clock
+        self.start_thread = start_thread
+        self.condition = threading.Condition(threading.RLock())
+        self.active = {}
+        self.thread = None
+
+    def add(self, reporter):
+        with self.condition:
+            self.active[reporter] = self.clock() + 1.0
+            if self.start_thread and self.thread is None:
+                self.thread = threading.Thread(
+                    target=self._run, name="fastllm-input-progress", daemon=True)
+                self.thread.start()
+            self.condition.notify_all()
+
+    def remove(self, reporter):
+        with self.condition:
+            self.active.pop(reporter, None)
+            self.condition.notify_all()
+
+    def poll(self):
+        snapshots = []
+        with self.condition:
+            now = self.clock()
+            for reporter, due in tuple(self.active.items()):
+                if now >= due:
+                    self.active[reporter] = now + 1.0
+                    snapshots.append((reporter, reporter._status_snapshot()))
+        # An already captured event may finish writing after close(), with its
+        # original identity/stage. Slow logging never owns the registry lock,
+        # so it cannot prevent native handover or cancellation cleanup.
+        for reporter, snapshot in snapshots:
+            reporter._emit_status(snapshot)
+
+    def _run(self):
+        while True:
+            with self.condition:
+                if not self.active:
+                    self.thread = None
+                    return
+                delay = min(self.active.values()) - self.clock()
+                if delay > 0:
+                    self.condition.wait(delay)
+                    continue
+            self.poll()
+
+
+_PREPARATION_HEARTBEATS = _PreparationHeartbeatMonitor()
+_CURRENT_PREPARATION = contextvars.ContextVar("fastllm_request_preparation", default=None)
+
+
+class RequestPhaseReporter:
+    """Report only explicitly entered Python stages before native handover."""
+
+    def __init__(self, request_id, *, emit=None, mode=None,
+                 sequence_provider=None, clock=time.monotonic, monitor=None):
+        self.reporter = RequestProgressReporter(
+            request_id, emit=emit, mode=mode, sequence_provider=sequence_provider,
+            clock=clock)
+        self.monitor = _PREPARATION_HEARTBEATS if monitor is None else monitor
+        self.phase = "request_preparation"
+        self.detail = "validating_request"
+        self.phase_started = clock()
+        self.active = False
+        self.context_token = None
+
+    @staticmethod
+    def current():
+        return _CURRENT_PREPARATION.get()
+
+    def __enter__(self):
+        self.context_token = _CURRENT_PREPARATION.set(self)
+        if self.reporter.enabled:
+            with self.monitor.condition:
+                self.active = True
+                self.phase_started = self.reporter.clock()
+                snapshot = self._status_snapshot()
+                self.monitor.add(self)
+            self._emit_status(snapshot)
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+        if self.context_token is not None:
+            _CURRENT_PREPARATION.reset(self.context_token)
+            self.context_token = None
+
+    def close(self):
+        with self.monitor.condition:
+            self.active = False
+            self.monitor.remove(self)
+
+    def set_phase(self, phase, detail):
+        if not self.reporter.enabled:
+            return
+        with self.monitor.condition:
+            if not self.active or (self.phase == phase and self.detail == detail):
+                return
+            self.phase = phase
+            self.detail = detail
+            self.phase_started = self.reporter.clock()
+            snapshot = self._status_snapshot()
+        self._emit_status(snapshot)
+
+    def _status_snapshot(self):
+        if not self.active:
+            return None
+        elapsed_ms = max(0.0, self.reporter.clock() - self.phase_started) * 1000
+        return self.phase, self.detail, f"{elapsed_ms:.3f}"
+
+    def _emit_status(self, snapshot):
+        if snapshot is None:
+            return
+        phase, detail, elapsed_ms = snapshot
+        # No token count or speed is inferred from preparation time. There is
+        # no completed-work signal inside a blocking call; its last explicit
+        # update remains phase entry, which is also the idle-clock origin.
+        self.reporter._event(
+            "progress", "phase_status", phase=phase, detail=detail,
+            phase_elapsed_ms=elapsed_ms, idle_ms=elapsed_ms)

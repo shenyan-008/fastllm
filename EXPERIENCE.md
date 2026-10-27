@@ -1,3 +1,7 @@
+> **2026-10-20 11:43 +08 master基准已完成：** [最新完整交接](docs/master-baseline-handoff-20261020.md) · [新窗口提示](docs/master-baseline-next-window-prompt-20261020.md)。新目录CPU/SM75/-j36构建与产物检查通过（66项含1跳过），未部署、未发GPU请求；master仍5aeae878，已回修复分支。旧正文保留历史；用户现只授权文档交接，禁止自动续建、启停、回退或清缓存。
+
+> **2026-10-20 当前接续入口：** [完整交接](docs/request-observability-handoff-20261020.md) · [新窗口提示](docs/request-observability-next-window-prompt-20261020.md)。用户已结束本代理，只做文档交接；不得据旧“自动部署/最新现场”条目执行动作。master未改，运行故障尚未解决。
+
 EXP|2026-09-28|【完全调研·写入调度/提交索引重写方案已落盘】已核对 FastLLM 写入队列、GPU page lease、D2H/hash、WriteSession/Flush/Publish/ApplyEvent/RebuildIndex、Python drain、vLLM FlexKV、vLLM LMCache connector、vLLM offload backpressure、本地 LMCache filesystem connector 和 FlexKV SSD transfer。结论：不重写整个缓存系统；保留旧读路径、对象校验、模型/多模态/DFlash 状态，重写 SnapshotTicket/CaptureCoordinator、CommitCoordinator、batch refs、v4 prepare/commit journal、v3/v4 recovery。完整可交接规格见 fastllm/SSD_CACHE_REWRITE_PLAN.md。已知未完成：当前 storage regression 曾出现 database table is locked；250K 未执行；本条只落盘方案文档，不改产品代码。|SSD / 架构调研 / 可交接方案
 EXP|2026-10-01|TP5+PP2+MTP独立源码准备：使用no-local/no-hardlinks独立clone，分支feat/qwen38-tp5-pp2-mtp，基线bb1d41f5149f3e772ddd1c2b06ad7b942e144114；已核对8个核心文件及1.2方案哈希，Git对象无共享inode。所需GPU检查脚本7项模拟测试通过；沙箱内驱动查询失败返回UNKNOWN，沙箱外只读查询GPU0-4空闲但CPU99.78%返回WAIT。未编译、未启动CUDA、未安装依赖。证据evidence/p0-preparation-20261001/。|TP5 / 隔离与资源门禁
 EXP|2026-10-01|P2防爆第一阶段：复核旧路径已有按层加载回调和上传后释放CPU源；独立副本新增ReadFileRange、SafeTensorItem.ReadRawRange、4GiB StreamingLoadBudget、MTP packed成对区间读取入口及TP加载组释放逻辑。CPU文件级回归通过（首/中/末区间、越界/短读、预算阻塞/峰值）；完整CUDA构建、真实模型RSS和MTP实测尚未完成。|TP5+PP2+MTP / 64GB主机内存
@@ -122,3 +126,16 @@ EXP|2026-10-19|用户明确落实P-State idle/confirm/poll=5秒、util阈值5%�
 仅实际启动一次；此前端口空闲，未停止其他进程。模型自身加载/warmup属于已授权启动，没有代发任何推理/压测请求。原SSD/20261019缺失后，按用户逐字授权新建空目录；并未恢复旧缓存。启动验收不证明历史文件无损、不证明所有分支功能都在master，也不证明恢复速度/输出正确性/并发全部通过。L1G2cc5ce73和stateful-prefill168e983f仍为保留的未合并分支，不能自动合并或宣称已部署。
 
 本次详细证据：`/mnt/nvme/LLM/0925/logs/canonical-master-rebuild-r2-20261019T232533615525Z/BUILD-RESULT.json`、`JOINT-VERIFICATION.json`、`STARTUP-ACCEPTANCE.json`、`server.log`/`raw.log`/`monitor.jsonl`。首次构建失败证据完整保留，未改写为成功；实际GPU请求与性能验收等待用户。
+
+
+## 2026-10-20 master基准完成、skip误判与最终换AI交接
+
+记录于 2026-10-20T03:55:19.320487+00:00，不是回填历史行动记录。用户选择核查master并在build新目录建立基准；已临时detached固定5aeae878完成后回修复分支，未改master引用与产品代码，57项历史删除逐字保持未暂存。
+
+基准完成03:43:24UTC（11:43:24+08）：build/master-baseline-20261020T033751530535Z，库SHA f7abab0ea103b8776baf0d2c1d645a140c76c74600e063ddf4decf278ca8524b；66项CPU零失败/零错误、1个NativeRawT0Test生产事件探针缺失skip。SM75/-j36退出0，error行0，编译器峰值68；181文件、动态依赖、仅SM75和CPU存储能力0x1c检查通过。未启动模型或GPU，不能保证当前64GiB缓存上可正常部署。总收据logs/master-baseline-20261020T033751530535Z/FINAL-BASELINE.json。
+
+本代理新增错误：核查后没有及时启动编译，用户多次追问时仍未进入构建；首次harness误将已有预期skip当失败（目录master-baseline-20261020T033618432175Z未配置/编译），修正logs脚本后第二目录重复CPU并只正式编译一次；03:43已完成，直到03:48:40UTC才核实并告知，反馈滞后。失败/重复/延迟均保留，不归咎用户，不把原始后台记录等同实时反馈。不得把66项含1skip写成零跳过，不因构建通过抹掉原运行故障或历史57项删除。
+
+master两次最新提交5aeae878/b6afe3cf只改文档，产品代码3add7de1（10-19 23:48:54+08）仍是基线；Git fsck/源码对比和历史库SHA核对通过只证明已检查范围，不保证整个历史现场无损或模型运行正常。新旧master库SHA不同、未做二进制可重复构建归因。当前源已回修复分支，冻结master目录CMake仍引用fastllm，直接make会混入修复代码，禁止无授权重建。请求修复库仍705479ac…、代码03a74c9a，与master基准分开。
+
+用户已要求换AI，当前仅更新交接。本轮不继续存储诊断，独立审计子代理因模型容量错误未执行；当前catalog触发/分配栈/CPU复现仍未证。64GiB control.log为权威数据禁删，OOM/旧runtime_buffers暴涨/旧构建混杂/vision后卡死仍未解决。完整入口fastllm/docs/master-baseline-handoff-20261020.md；新窗提示fastllm/docs/master-baseline-next-window-prompt-20261020.md。下一AI只读核对现有基准，不为接手重跑，GPU启动/推理永远用户进行。

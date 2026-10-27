@@ -91,15 +91,17 @@ inline std::mutex &FastllmPublicRequestIdsMutex() {
     return mutex;
 }
 
+// Definitions below keep copied observer identities in step with registration.
+inline void RegisterFastllmObservedPublicRequestId(uint64_t nativeHandle, const char *publicId);
+inline void UnregisterFastllmObservedPublicRequestId(uint64_t nativeHandle, const char *expectedPublicId);
+
 inline void RegisterFastllmPublicRequestId(uint64_t nativeHandle, const char *publicId) {
     if (publicId == nullptr || publicId[0] == '\0') return;
-    std::lock_guard<std::mutex> guard(FastllmPublicRequestIdsMutex());
-    FastllmPublicRequestIds()[nativeHandle] = publicId;
+    RegisterFastllmObservedPublicRequestId(nativeHandle, publicId);
 }
 
-inline void UnregisterFastllmPublicRequestId(uint64_t nativeHandle) {
-    std::lock_guard<std::mutex> guard(FastllmPublicRequestIdsMutex());
-    FastllmPublicRequestIds().erase(nativeHandle);
+inline void UnregisterFastllmPublicRequestId(uint64_t nativeHandle, const char *expectedPublicId = nullptr) {
+    UnregisterFastllmObservedPublicRequestId(nativeHandle, expectedPublicId);
 }
 
 inline std::string FastllmPublicRequestId(uint64_t nativeHandle) {
@@ -160,16 +162,17 @@ inline void PrefixCacheDebug(const char *format, ...) {
 // never receives ANSI escape sequences.  Keeping the whole line under one
 // mutex also prevents concurrent scheduler/read-worker writes from interleaving
 // their request identifiers and measurements.
-inline void FastllmEvent(const char *category, uint64_t requestId,
-                         const char *event, const char *format = nullptr, ...) {
-    if (GetFastllmObservabilityMode() == FastllmObservabilityMode::Off) return;
-    // User is a terminal projection of the complete debug/raw stream.
+inline std::mutex &FastllmObservationEventMutex() {
     static std::mutex mutex;
-    std::lock_guard<std::mutex> guard(mutex);
+    return mutex;
+}
+
+inline void FastllmWriteEvent(const char *category, uint64_t requestId,
+                             const std::string &publicId, const char *event,
+                             const char *format, va_list args) {
     const uint64_t seq = FastllmNextObservationSequence();
     const uint64_t timestamp = FastllmObservationTimestampNs();
     const std::string wallTimestamp = FastllmObservationWallTimestamp();
-    const std::string publicId = FastllmPublicRequestId(requestId);
     std::fprintf(stdout, "[fastllm-event] seq=%llu timestamp_monotonic_ns=%llu "
                          "timestamp_utc=%s "
                          "source=native category=%s request=%llu native_handle=%llu",
@@ -183,14 +186,38 @@ inline void FastllmEvent(const char *category, uint64_t requestId,
                  event != nullptr ? event : "log");
     if (format != nullptr && format[0] != '\0') {
         std::fputc(' ', stdout);
-        va_list args;
-        va_start(args, format);
         std::vfprintf(stdout, format, args);
-        va_end(args);
     }
     std::fputc('\n', stdout);
     std::fflush(stdout);
 }
 
+inline void FastllmEvent(const char *category, uint64_t requestId,
+                         const char *event, const char *format = nullptr, ...) {
+    if (GetFastllmObservabilityMode() == FastllmObservabilityMode::Off) return;
+    // User is a terminal projection of the complete debug/raw stream.
+    std::lock_guard<std::mutex> guard(FastllmObservationEventMutex());
+    const std::string publicId = FastllmPublicRequestId(requestId);
+    va_list args;
+    va_start(args, format);
+    FastllmWriteEvent(category, requestId, publicId, event, format, args);
+    va_end(args);
+}
+
+// Observers use an identity captured with the phase, never a fresh lookup that
+// could associate a delayed stdout write with a recycled native handle.
+inline void FastllmEventWithPublicId(const char *category, uint64_t requestId,
+                                   const std::string &publicId, const char *event,
+                                   const char *format = nullptr, ...) {
+    if (GetFastllmObservabilityMode() == FastllmObservabilityMode::Off) return;
+    std::lock_guard<std::mutex> guard(FastllmObservationEventMutex());
+    va_list args;
+    va_start(args, format);
+    FastllmWriteEvent(category, requestId, publicId, event, format, args);
+    va_end(args);
+}
+
 // Warnings and errors remain unconditional stderr messages, including at off.
 } // namespace fastllm
+
+#include "request_phase_observer.h"

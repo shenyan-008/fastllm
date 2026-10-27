@@ -216,6 +216,8 @@ class FastLLMUvicornServer(uvicorn.Server):
 
     async def startup(self, sockets = None):
         global request_executor
+        if self.startup_progress is not None:
+            self.startup_progress.observe_stage("server_starting:api_threadpool")
         loop = asyncio.get_running_loop()
         if request_executor is None:
             request_executor = concurrent.futures.ThreadPoolExecutor(
@@ -227,6 +229,8 @@ class FastLLMUvicornServer(uvicorn.Server):
             logging.info(
                 "FastLLM API request thread pool: workers=%d, prewarmed=%d",
                 api_thread_pool_workers, started)
+        if self.startup_progress is not None:
+            self.startup_progress.observe_stage("server_starting:uvicorn_startup")
         await super().startup(sockets)
         if self.started and not self.should_exit:
             from .llm import disable_cuda_malloc
@@ -433,6 +437,7 @@ def _fastllm_server(args, startup_progress):
     os.environ["FASTLLM_CUDA_SERVING_WARMUP"] = "1"
     from .util import make_normal_llm_model
     model = make_normal_llm_model(args, startup_progress = startup_progress)
+    startup_progress.observe_stage("server_starting:api_setup")
     apply_default_generation_config_overrides(model, args)
     model.set_verbose(True)
     if (args.model_name is None or args.model_name == ''):
@@ -483,7 +488,9 @@ def _fastllm_server(args, startup_progress):
     global pstate_controller
     pstate_controller = None
     try:
+        startup_progress.observe_stage("server_starting:pstate_controller")
         pstate_controller = _start_pstate_controller(args.port)
+        startup_progress.observe_stage("server_starting:uvicorn_run")
         FastLLMUvicornServer(config, startup_progress = startup_progress).run()
     finally:
         controller = pstate_controller

@@ -98,6 +98,23 @@ class HumanUserTest(unittest.TestCase):
         self.assertIsNone(v.line(event("output","first_token","ttft_ms=5000",source="python")))
         done=v.line(event("output","request_finished","status=ok output_tokens=12 missed_input_tokens=3 elapsed_ms=500 request_total_average_tokens_s=24",source="python"))
         self.assertIn("Uncached: 3 tokens",done);self.assertIn("Finished: ok | 12 output tokens | 500 ms",done);self.assertNotIn("tokens/s",done)
+    def test_phase_heartbeat_is_direct_raw_projection_for_python_and_native(self):
+        lines=[READY,
+               event("progress","phase_status","phase=image_preprocessing detail=loading_and_decoding_image phase_elapsed_ms=1000.123 idle_ms=1000.123",source="python",rid="image-request"),
+               event("progress","phase_status","phase=prefill detail=forward_chunk phase_elapsed_ms=2000.456 idle_ms=999.321 completed_tokens=2048 total_tokens=42365",rid="text-request")]
+        log,raw,tty=render(lines,"user");plain=strip_ansi(tty)
+        self.assertEqual(log,"".join(lines));self.assertEqual(raw,log)
+        self.assertIn("Status: image preprocessing | loading and decoding image | elapsed: 1000.123 ms | last update: 1000.123 ms ago",plain)
+        self.assertIn("Status: prefill | forward chunk | elapsed: 2000.456 ms | last update: 999.321 ms ago | completed: 2048 tokens | total: 42365 tokens",plain)
+        self.assertNotIn("tokens/s",plain)
+        self.assertNotIn("completed:",plain.splitlines()[1])
+        # Missing or explicitly unknown counts are retained as unknown; the
+        # terminal never turns elapsed time into a progress percentage/rate.
+        missing=UserTerminalView().line(event("progress","phase_status","phase=queued detail=waiting_for_scheduler idle_ms=3000.000"))
+        self.assertNotIn("completed:",missing);self.assertNotIn("total:",missing)
+        unknown=UserTerminalView().line(event("progress","phase_status","phase=ssd_read completed_tokens=unknown total_tokens=unknown"))
+        self.assertIn("completed: unknown tokens",unknown)
+        self.assertIn("total: unknown tokens",unknown)
     def test_unavailable_native_rate_is_unknown_not_zero(self):
         line=UserTerminalView().line(event("output","native_generation_summary","native_rate_available=0"))
         self.assertIn("Native decode: unknown",line);self.assertNotIn("0 tokens/s",line)
@@ -166,11 +183,15 @@ class HumanUserTest(unittest.TestCase):
         emitter = re.compile(
             r'FastllmEvent\s*\(\s*"([^"\n]+)"\s*,\s*[^,;]+,\s*"([^"\n]+)"\s*'
             r'(?:,\s*((?:"(?:\\.|[^"\\])*"\s*)+))?', re.S)
+        copied_identity_emitter = re.compile(
+            r'FastllmEventWithPublicId\s*\(\s*"([^"\n]+)"\s*,\s*[^,;]+,\s*[^,;]+,\s*"([^"\n]+)"\s*'
+            r'(?:,\s*((?:"(?:\\.|[^"\\])*"\s*)+))?', re.S)
         for name in ("src/models/basellm.cpp", "src/models/qwen3_5.cpp",
-                     "src/models/qwen3_5_persistent.inc"):
-            for match in emitter.finditer((repo / name).read_text()):
-                schema[(match[1], match[2])].update(
-                    re.findall(r'\b([A-Za-z_]\w*)=', match[3] or ""))
+                     "src/models/qwen3_5_persistent.inc", "include/utils/request_phase_observer.h"):
+            for producer in (emitter, copied_identity_emitter):
+                for match in producer.finditer((repo / name).read_text()):
+                    schema[(match[1], match[2])].update(
+                        re.findall(r'\b([A-Za-z_]\w*)=', match[3] or ""))
         # Python literal event kwargs and method-local field dictionaries are
         # also facts exposed by the shared raw producer, not a user schema copy.
         tree = ast.parse((repo / "tools/fastllm_pytools/request_progress.py").read_text())
