@@ -259,8 +259,53 @@ class Qwen35PersistentCache {
             }
         }
     };
+    // Counts request-origin persistent publications, not all model/cache memory.
+    // A weak entry never prolongs the Job/durable callback's real ownership.
+    struct PublicationRecord {
+        uint64_t generation = 0;
+        std::shared_ptr<std::atomic<bool>> coverageUnknown;
+    };
+    mutable std::mutex publicationMutex;
+    std::vector<std::weak_ptr<PublicationRecord>> publicationRecords;
+    std::shared_ptr<std::atomic<bool>> publicationCoverageUnknown;
+    size_t unattributedPublications = 0; // protected by existing mutex
+    bool unattributedStorePayloadMayLive = false; // encoder async handoff has no owner generation
+    std::shared_ptr<PublicationRecord> RegisterPublication(
+            const std::shared_ptr<RequestResourceLedger> &ledger, uint64_t generation) {
+        if (!ledger) return {}; // default-off: no allocation or additional lock
+        std::lock_guard<std::mutex> lock(publicationMutex);
+        if (!publicationCoverageUnknown)
+            publicationCoverageUnknown = std::make_shared<std::atomic<bool>>(false);
+        auto record = std::make_shared<PublicationRecord>();
+        record->generation = generation;
+        record->coverageUnknown = publicationCoverageUnknown;
+        publicationRecords.erase(std::remove_if(publicationRecords.begin(), publicationRecords.end(),
+            [](const std::weak_ptr<PublicationRecord> &entry) { return entry.expired(); }),
+            publicationRecords.end());
+        publicationRecords.emplace_back(record);
+        return record;
+    }
+    struct PreparedSnapshotGate {
+        std::shared_ptr<qwen35_host_credit::Credit> hostCredit;
+        std::weak_ptr<Qwen35LinearPrefixSnapshot> stagedSnapshot;
+        std::atomic<int> ready{0};
+        std::shared_ptr<Qwen35LinearPrefixSnapshot> replacement;
+        size_t chargedBytes = 0;
+        size_t creditedBytes = 0;
+        explicit PreparedSnapshotGate(int value=0):ready(value) {}
+        int load(std::memory_order order) const { return ready.load(order); }
+        bool compare_exchange_strong(int &expected,int value,std::memory_order order) {
+            return ready.compare_exchange_strong(expected,value,order);
+        }
+    };
     struct Job {
+        std::shared_ptr<qwen35_host_credit::Credit> hostCredit;
+        size_t creditedBytes = 0;
+        // First member: release after payload members on real Job destruction.
+        std::shared_ptr<PublicationRecord> publication;
         RequestDiagnosticToken diagnosticToken;
+        uint64_t request = 0, generation = 0;
+        std::shared_ptr<std::atomic<bool>> failure;
         // P3 模型 adapter：该检查点在协调器里的票据（准入成功才有意义）。
         fastllm::prefix_write::TicketId ticket;
         bool admitted = false;
@@ -268,6 +313,7 @@ class Qwen35PersistentCache {
         std::shared_ptr<ExportState> state;
         std::vector<std::shared_ptr<Pages>> pages;
         std::shared_ptr<Qwen35LinearPrefixSnapshot> snapshot;
+        std::shared_ptr<PreparedSnapshotGate> snapshotReady;
         bool runtimeUsesPageKeys = false;
         std::string prefix, key;
         // Runtime page-ledger checkpoint ownership for the v4 durable root.
@@ -333,9 +379,16 @@ class Qwen35PersistentCache {
     std::mutex prefetchHintMutex;
     std::condition_variable prefetchChanged;
     std::thread prefetchWorker;
+    // Number of request/background reads removed from requestReads and still
+    // owned by PrefetchWork.  A ticket is not drained until the worker releases
+    // its final shared_ptr, even after done=true is published.
+    std::atomic<int> prefetchActive{0};
     // Reuse the existing read worker. Tickets never contain a live context
     // pointer, so abort/timeout cannot race background payload reads.
     struct ReadTicket {
+        // Existing shared_ptr<ReadTicket> is the lifetime control block.
+        // First member is destroyed last, after ReadSession and payload data.
+        RequestResourceHold resourceHold;
         RequestDiagnosticToken diagnosticToken;
         DiskPrefixCache::Checkpoint candidate;
         Clock::time_point started = Clock::now(), lastProgress = started;
@@ -414,8 +467,15 @@ class Qwen35PersistentCache {
     size_t nextLane = 0;            // 无 state 的作业（图片）用的轮转 lane（mutex 保护）
     bool stopping = false;
     size_t queuedStateBytes = 0;
+    size_t creditedQueuedBytes = 0;
+    qwen35_host_credit::Ledger snapshotHostCredits;
+
     int checkpointJobs = 0;
     uint64_t captureTicketId = 0;
+    using CaptureIdentity = std::pair<uint64_t,uint64_t>;
+    std::set<CaptureIdentity> captureReservations;
+    std::map<CaptureIdentity,std::shared_ptr<Job>> deferredCaptures;
+
     // §13 第 2 条：关闭准入后不再接收新检查点，但在途作业照常排空。
     std::atomic<bool> admissionClosed{false};
     // P3 模型 adapter：请求线程只做"身份描述 + 去重 + 预算预约"，不等待 I/O。
@@ -423,6 +483,8 @@ class Qwen35PersistentCache {
     std::unique_ptr<fastllm::prefix_write::Coordinator> coordinator;
     // §④ 每个待拷贝分块的上下文（按 ticket.sequence 索引，保证交付顺序与提交顺序一致）。
     struct D2Chunk {
+        uint64_t nativeHandle = 0, nativeGeneration = 0, copyGeneration = 0;
+        int cachedLen = 0;
         int rank = 0;
         int token = 0;
         int count = 0;
@@ -685,6 +747,7 @@ class Qwen35PersistentCache {
     }
     static size_t TensorBytes(const Data &data) { return data.GetBytes(); }
     static size_t SnapshotBytes(const Qwen35LinearPrefixSnapshot &snapshot) {
+        if (snapshot.pendingBytes) return snapshot.pendingBytes;
         size_t size = 0;
         for (auto &layer : snapshot.layers) if (layer.linear) {
             for (auto *cache : {&layer.first, &layer.second}) {
@@ -1419,6 +1482,152 @@ class Qwen35PersistentCache {
         if (value["media"].bool_value()) ctx.multimodalInput["cache_identity"] = {};
     }
 public:
+    using PreparedCapture = std::shared_ptr<PreparedSnapshotGate>;
+    size_t FailedRetainedBytesLocked() const {
+        std::set<const qwen35_host_credit::Credit*> seenCredits;
+        std::set<const void*> seenPayloads;
+        size_t total=0;
+        for(const auto &job:failedJobs) {
+            const auto *credit=job.hostCredit.get();
+            if(credit && seenCredits.insert(credit).second)
+                if(!p0snapshot::Add(total,credit->Bytes(),total)) return SIZE_MAX;
+            const void *payload=job.snapshot?static_cast<const void*>(job.snapshot.get()):
+                (job.image?static_cast<const void*>(job.image.get()):static_cast<const void*>(&job));
+            if(!seenPayloads.insert(payload).second) continue;
+            const size_t covered=credit?std::min(job.stateBytes,job.creditedBytes):0;
+            if(!p0snapshot::Add(total,job.stateBytes-covered,total)) return SIZE_MAX;
+        }
+        return total;
+    }
+    qwen35_host_credit::Result ReserveSnapshotHostCredit(
+            const std::shared_ptr<Qwen35LinearPrefixSnapshot> &snapshot, size_t bytes) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if(snapshot->hostCredit) return snapshot->hostCredit->Bytes()>=bytes
+            ? qwen35_host_credit::Result::Granted : qwen35_host_credit::Result::TooLarge;
+        if(bytes>HostLimit()) return qwen35_host_credit::Result::TooLarge;
+        const size_t failedFloor=FailedRetainedBytesLocked();
+        if(failedFloor>HostLimit() || bytes>HostLimit()-failedFloor)
+            return qwen35_host_credit::Result::PermanentCapacity;
+        const size_t inFlight=store?store->InFlightBytes():0;
+        const size_t uncredited=queuedStateBytes>=creditedQueuedBytes?queuedStateBytes-creditedQueuedBytes:0;
+        if(inFlight>SIZE_MAX-uncredited) return qwen35_host_credit::Result::Retry;
+        return snapshotHostCredits.TryReserve(bytes,HostLimit(),uncredited+inFlight,snapshot->hostCredit);
+    }
+    bool ReserveCaptureStep(ResponseContext *ctx) {
+        if (!ctx) return true;
+        std::lock_guard<std::mutex> lock(mutex);
+        CaptureIdentity id{ctx->requestId,ctx->nativeRequestGeneration};
+        if (deferredCaptures.count(id)) return false;
+        if (captureReservations.count(id)) return true;
+        if (stopping || admissionClosed.load() ||
+            size_t(checkpointJobs) + deferredCaptures.size() + captureReservations.size() >= size_t(CheckpointJobsLimit())) return false;
+        captureReservations.insert(id);
+        return true;
+    }
+    void ReleaseCaptureStep(ResponseContext *ctx) {
+        if (!ctx) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        captureReservations.erase({ctx->requestId,ctx->nativeRequestGeneration});
+        changed.notify_all();
+    }
+    void RetryDeferredCapture(ResponseContext *ctx, std::vector<std::shared_ptr<void>> *retiredOut=nullptr) {
+        if (!ctx) return;
+        std::shared_ptr<Job> retired;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            const CaptureIdentity id{ctx->requestId,ctx->nativeRequestGeneration};
+            auto found=deferredCaptures.find(id);
+            if(found==deferredCaptures.end()) {
+                found=deferredCaptures.lower_bound({ctx->requestId,0});
+                if(found==deferredCaptures.end() || found->first.first!=ctx->requestId) return;
+            }
+            const bool staleGeneration=found->first.second!=ctx->nativeRequestGeneration;
+            auto &job=*found->second;
+            const size_t retainedFloor=FailedRetainedBytesLocked();
+            const size_t covered=job.hostCredit?std::min(job.stateBytes,job.hostCredit->Bytes()):0;
+            const size_t needed=job.stateBytes-covered;
+            const bool permanentCapacity=needed!=0 &&
+                (retainedFloor>HostLimit() || needed>HostLimit()-retainedFloor);
+            if (permanentCapacity || staleGeneration || ctx->isAbort || stopping || admissionClosed.load()) {
+                for (const auto &lease:job.pages) {
+                    size_t held=0;
+                    for (int i=0;i<lease->pickedPages && i<(int)lease->ids.size();++i) if(lease->ids[i]>=0) ++held;
+                    const size_t bytes=held*lease->pageBytes;
+                    exportProtectedBytes=bytes<=exportProtectedBytes?exportProtectedBytes-bytes:0;
+                }
+                pendingCheckpointKeys.erase(job.key);
+                if(job.snapshot && job.snapshot->hostCredit==job.hostCredit) job.snapshot->hostCredit.reset();
+                if(job.snapshotReady) job.snapshotReady->hostCredit.reset();
+                if(permanentCapacity) ctx->error=ResponseContextErrorCapacityUnavailable;
+                ctx->persistentCheckpointState.store(permanentCapacity?3:4,std::memory_order_release);
+                ctx->persistentCheckpointOwner.reset();
+                retired=std::move(found->second);deferredCaptures.erase(found);
+            } else {
+                const size_t inFlight=store?store->InFlightBytes():0;
+                if (job.stateBytes>HostLimit() || queuedStateBytes>HostLimit()-job.stateBytes ||
+                    inFlight>HostLimit()-job.stateBytes-queuedStateBytes) return;
+                const size_t bytes=job.stateBytes;
+                const size_t credited=job.creditedBytes;
+                const bool unattributed=!job.publication;
+                auto state=job.state;
+                const int length=job.length;
+                laneQueues[LaneForState(state.get(),writeWorkerCount)].push_back(std::move(job));
+                queuedStateBytes+=bytes;
+                creditedQueuedBytes+=credited;
+                ++checkpointJobs;++queuedJobs;++expectedCheckpoints;
+                if(unattributed)++unattributedPublications;
+                state->issued=length;
+                ctx->persistentCheckpointState.store(2,std::memory_order_release);
+                ctx->persistentCheckpointOwner.reset();
+                retired=std::move(found->second);deferredCaptures.erase(found);
+            }
+        }
+        if(retired && retiredOut) retiredOut->push_back(std::move(retired));
+        if(retired) {
+            if(!retired->pages.empty()) Qwen35FinishSpillWrite(model->pagedSpillState,retired->writeStatuses,false);
+            retired->pages.clear();retired->snapshot.reset();retired->snapshotReady.reset();retired->publication.reset();
+        }
+        retired.reset();
+        changed.notify_all();model->dictCV.notify_all();
+    }
+
+    void FinishDeferredTerminals(std::vector<std::shared_ptr<void>> &owners) {
+        for(auto &opaque:owners) {
+            auto owner=std::static_pointer_cast<Job>(opaque);
+            if(!owner->pages.empty()) Qwen35FinishSpillWrite(model->pagedSpillState,owner->writeStatuses,false);
+            owner->pages.clear();owner->snapshot.reset();owner->snapshotReady.reset();owner->publication.reset();
+        }
+        owners.clear();
+    }
+    bool CanStageSnapshotBytes(size_t bytes) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const uint64_t inFlight = store ? store->InFlightBytes() : 0;
+        return bytes <= HostLimit() && queuedStateBytes <= HostLimit() - bytes &&
+            inFlight <= HostLimit() - bytes - queuedStateBytes;
+    }
+    struct PublicationSample {
+        size_t owners = 0;
+        std::set<uint64_t> generations;
+        bool observed = true;
+        const char *scope = "persistent_publication";
+    };
+    PublicationSample ObservePersistentPublications() const {
+        PublicationSample sample;
+        std::lock_guard<std::mutex> jobsLock(mutex);
+        std::lock_guard<std::mutex> registryLock(publicationMutex);
+        if (unattributedPublications || unattributedStorePayloadMayLive ||
+            (publicationCoverageUnknown && publicationCoverageUnknown->load(std::memory_order_relaxed)))
+            sample.observed = false;
+        sample.owners = unattributedPublications;
+        for (const auto &weak : publicationRecords) {
+            auto record = weak.lock();
+            if (!record) continue;
+            ++sample.owners;
+            if (!record->generation) sample.observed = false;
+            else sample.generations.insert(record->generation);
+        }
+        return sample;
+    }
     const std::string &EncoderIdentity() const { return encoderIdentity; }
     void Initialize() {
         Check(Ensure(),"ssd_startup_unavailable");
@@ -1514,6 +1723,10 @@ public:
         SetProvenance(ctx,ctx->prefixCacheProvenance);
     }
     void Removed(ResponseContext *ctx) {
+        // A client abort cancels only a pre-submit value owner. Already queued
+        // worker jobs keep their original immutable sources until real terminal.
+        if (ctx->isAbort) RetryDeferredCapture(ctx);
+        ReleaseCaptureStep(ctx);
         if (ctx->intParams["ssd_loaded_len"] > 0) {
             std::fprintf(stderr,"[Prefix SSD] restore not adopted: loaded_tokens=%d cached_tokens=%d reason=scheduler_did_not_confirm.\n",
                          ctx->intParams["ssd_loaded_len"],ctx->cacheLen);
@@ -1547,7 +1760,38 @@ public:
         }
         prefetchChanged.notify_all();
         if (prefetchWorker.joinable()) prefetchWorker.join();
-        { std::lock_guard<std::mutex> lock(mutex); exports.clear(); stopping = true; }
+        {
+            std::lock_guard<std::mutex> lock(prefetchMutex);
+            requestReads.clear(); restoreTickets.clear();
+            prefetchQueue.clear(); prefetchPending.clear();
+        }
+        std::vector<std::shared_ptr<Job>> deferredTerminal;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            exports.clear(); stopping=true;
+            for(auto &entry:deferredCaptures) {
+                auto &job=*entry.second;
+                for(const auto &lease:job.pages) {
+                    size_t held=0;
+                    for(int i=0;i<lease->pickedPages && i<(int)lease->ids.size();++i) if(lease->ids[i]>=0) ++held;
+                    const size_t bytes=held*lease->pageBytes;
+                    exportProtectedBytes=bytes<=exportProtectedBytes?exportProtectedBytes-bytes:0;
+                }
+                pendingCheckpointKeys.erase(job.key);
+                if(job.snapshot && job.snapshot->hostCredit==job.hostCredit) job.snapshot->hostCredit.reset();
+                if(job.snapshotReady) job.snapshotReady->hostCredit.reset();
+                deferredTerminal.push_back(std::move(entry.second));
+            }
+            deferredCaptures.clear();captureReservations.clear();
+        }
+        for(auto &owner:deferredTerminal) {
+            Qwen35FinishSpillWrite(model->pagedSpillState,owner->writeStatuses,false);
+            try { FastllmEvent("lifecycle",owner->request,"ssd_checkpoint_cancelled",
+                "native_generation=%llu tokens=%d reason=shutdown pre_submit=1",
+                (unsigned long long)owner->generation,owner->length); } catch(...) {}
+            owner->pages.clear();owner->snapshot.reset();owner->snapshotReady.reset();owner->publication.reset();
+        }
+        deferredTerminal.clear();
         changed.notify_all();
         // R1：停止要覆盖**全部** worker（每个 lane 一条线程）。每条线程只在自己 lane 的
         // FIFO 清空后退出；因为 lane 数 == 线程数，所有 lane 的作业都会被处理完。
@@ -1573,7 +1817,7 @@ public:
         fflush(stderr);
         SaveCost();
     }
-    void CloseAdmission() { admissionClosed = true; }
+    void CloseAdmission() { snapshotHostCredits.Close(); admissionClosed.store(true, std::memory_order_release); changed.notify_all(); model->dictCV.notify_all(); }
     // Called only with mutex held and debug logging enabled. Unlike the
     // export-profile sample (taken before the current job releases its credit),
     // this idle sample reports current ownership after worker completion.
@@ -1594,7 +1838,7 @@ public:
         // only floods the debug log (it used to print every ~500ms forever). Keep the sample
         // whenever anything is actually in flight or a checkpoint is still outstanding.
         if (queuedJobs == 0 && activeWorkers == 0 && credits == 0 && pinned == 0 &&
-            exportProtectedBytes == 0 && queuedStateBytes == 0 && poolInflight == 0 &&
+            exportProtectedBytes == 0 && queuedStateBytes == 0 && deferredCaptures.empty() && captureReservations.empty() && poolInflight == 0 &&
             d2Pending == 0 && d2Slots == 0 && storeInflight == 0 &&
             admittedCheckpoints.load() == terminalCheckpoints.load() &&
             expectedCheckpoints.load() == terminalCheckpoints.load() &&
@@ -1634,7 +1878,12 @@ public:
         // 现在改为**有界短轮询**：每轮重新计算条件（`InFlightBytes()` 会继续弹掉已完成队首），
         // 并在**宣布失败之前再复查一遍**，杜绝陈旧读数导致的假超时。
         // 注意：`storeInflight == 0` 这道门**不放宽**（否则会静默丢未落盘数据）。
-        struct DrainDiag { uint64_t pinned = 0, credits = 0, storeInflight = 0; bool d2Idle = true; };
+        struct DrainDiag {
+            uint64_t pinned = 0, credits = 0, storeInflight = 0;
+            size_t requestReads = 0, restoreTickets = 0;
+            int prefetchActive = 0;
+            bool d2Idle = true;
+        };
         DrainDiag diag;
         auto drainIdleNow = [&]() -> bool {
             diag = DrainDiag{};
@@ -1654,14 +1903,32 @@ public:
             // 静默丢数据。注意 InFlightBytes() 内部会做一次非阻塞收尾（PruneFinishedHead），
             // 不会把已完成作业算在途。
             diag.storeInflight = store ? store->InFlightBytes() : 0;
-            return queuedJobs == 0 && activeWorkers == 0 && diag.credits == 0 && diag.pinned == 0 &&
-                   diag.d2Idle && diag.storeInflight == 0;
+            {
+                // Keep the existing prefetch lock order: the worker does not
+                // acquire mutex while holding prefetchMutex.  This short read
+                // is safe while Wait owns mutex and prevents a completed read
+                // ticket from being reported as drained before its worker
+                // releases the shared ticket.
+                std::lock_guard<std::mutex> prefetchLock(prefetchMutex);
+                diag.requestReads = requestReads.size();
+                diag.restoreTickets = restoreTickets.size();
+                diag.prefetchActive = prefetchActive.load(std::memory_order_acquire);
+            }
+            return queuedJobs == 0 && activeWorkers == 0 && deferredCaptures.empty() && captureReservations.empty() && diag.credits == 0 && diag.pinned == 0 &&
+                   diag.d2Idle && diag.storeInflight == 0 &&
+                   diag.requestReads == 0 && diag.restoreTickets == 0 &&
+                   diag.prefetchActive == 0;
         };
         auto finishDrain = [&]() {
             lock.unlock();
             const Json profile = store ? store->StorageProfile(false) : Json(Json::object{});
             const uint64_t failed = (uint64_t)profile["failed_checkpoints_cum"].number_value();
             const bool ok = writeFailures.load() == 0 && degraded.load() == 0 && failed == 0;
+            FastllmEvent("lifecycle",0,"request_drain_terminal",
+                "scope=model request_reads=%zu restore_tickets=%zu prefetch_active=%d queued_jobs=0 active_workers=0 host_credits=%llu pinned_gpu_bytes=%llu store_inflight_bytes=%llu success=%d",
+                diag.requestReads,diag.restoreTickets,diag.prefetchActive,
+                (unsigned long long)diag.credits,(unsigned long long)diag.pinned,
+                (unsigned long long)diag.storeInflight,ok?1:0);
             if (ok) PrefixCacheInfo("[Prefix SSD] pending writes saved.\n");
             if (!ok || PrefixCacheDebugEnabled())
             std::fprintf(stderr,"[Prefix SSD] drain %s: durable=%.0f reused=%.0f failed=%llu "
@@ -1680,8 +1947,10 @@ public:
             if (now >= deadline) {
                 // 宣布失败前**复查一遍**（收尾可能刚好完成，含 InFlightBytes 内部再弹一次队首）。
                 if (drainIdleNow()) return finishDrain();
-                std::fprintf(stderr,"[Prefix SSD] drain timeout: queued=%zu working=%d host_credits=%llu pinned_gpu_bytes=%llu store_inflight_bytes=%llu lanes=%d admitted=%llu terminal=%llu degraded=%llu.\n",
-                             queuedJobs,(int)activeWorkers,(unsigned long long)diag.credits,
+                std::fprintf(stderr,"[Prefix SSD] drain timeout: queued=%zu working=%d request_reads=%zu restore_tickets=%zu prefetch_active=%d host_credits=%llu pinned_gpu_bytes=%llu store_inflight_bytes=%llu lanes=%d admitted=%llu terminal=%llu degraded=%llu.\n",
+                             queuedJobs,(int)activeWorkers,
+                             diag.requestReads,diag.restoreTickets,diag.prefetchActive,
+                             (unsigned long long)diag.credits,
                              (unsigned long long)diag.pinned,
                              (unsigned long long)diag.storeInflight, writeWorkerCount,
                              (unsigned long long)admittedCheckpoints.load(),
@@ -1704,6 +1973,12 @@ public:
         fields["ssd_queued_jobs"] = std::to_string(queuedJobs);
         fields["ssd_working_jobs"] = std::to_string(activeWorkers);
         fields["ssd_queued_state_bytes"] = std::to_string(queuedStateBytes);
+        fields["ssd_snapshot_host_credit_bytes"] = std::to_string(snapshotHostCredits.Used());
+        size_t deferredBytes=0;
+        for(const auto &item:deferredCaptures) deferredBytes+=item.second->stateBytes;
+        fields["ssd_deferred_state_bytes"] = std::to_string(deferredBytes);
+        fields["ssd_deferred_jobs"] = std::to_string(deferredCaptures.size());
+        fields["ssd_reserved_capture_steps"] = std::to_string(captureReservations.size());
         fields["ssd_export_protected_bytes"] = std::to_string(exportProtectedBytes);
         fields["ssd_export_contexts"] = std::to_string(exports.size());
         fields["ssd_host_credit_bytes"] = std::to_string(coordinator ? coordinator->HostCreditsInUse() : 0);
@@ -1725,7 +2000,54 @@ public:
             {"prefetch_completed",(double)prefetchCompleted.load()},
             {"prefetch_misses",(double)prefetchMisses.load()}}).dump();
     }
-    void Capture(ResponseContext *ctx, const std::shared_ptr<Qwen35LinearPrefixSnapshot> &snapshot);
+    bool Capture(ResponseContext *ctx, const std::shared_ptr<Qwen35LinearPrefixSnapshot> &snapshot,
+                 PreparedCapture *prepared = nullptr);
+    bool RebindPreparedCapture(PreparedCapture prepared,
+                              const std::shared_ptr<Qwen35LinearPrefixSnapshot> &selected) {
+        if (!prepared) return true;
+        auto replacement=selected;
+        size_t bytes=SnapshotBytes(*replacement);
+        std::lock_guard<std::mutex> lock(mutex);
+        if (stopping || admissionClosed.load() || prepared->load(std::memory_order_acquire)!=0) return false;
+        const uint64_t inFlight=store?store->InFlightBytes():0;
+        if(prepared->hostCredit && bytes>prepared->hostCredit->Bytes()) {
+            const size_t uncredited=queuedStateBytes>=creditedQueuedBytes?queuedStateBytes-creditedQueuedBytes:0;
+            if(inFlight>SIZE_MAX-uncredited) return false;
+            const size_t retainedFloor=FailedRetainedBytesLocked();
+            const auto grown=(retainedFloor>HostLimit() || bytes>HostLimit()-retainedFloor)
+                ?qwen35_host_credit::Result::PermanentCapacity:
+                snapshotHostCredits.TryGrow(prepared->hostCredit,bytes,HostLimit(),uncredited+inFlight);
+            if(grown!=qwen35_host_credit::Result::Granted) {
+                // The L1 registry may select an already-resident richer record.
+                // Persist the exact completed producer snapshot we already own
+                // when it cannot acquire a larger claim; keep the richer L1 entry.
+                replacement=prepared->stagedSnapshot.lock();
+                if(!replacement) return false;
+                bytes=SnapshotBytes(*replacement);
+                if(bytes>prepared->hostCredit->Bytes()) return false;
+            }
+        }
+        if (!p0snapshot::RebindPreparedCharge(queuedStateBytes,prepared->chargedBytes,
+                                             bytes,HostLimit(),inFlight)) return false;
+        const size_t newCredit=prepared->hostCredit?std::min(bytes,prepared->hostCredit->Bytes()):0;
+        Check(creditedQueuedBytes>=prepared->creditedBytes,"ssd_credit_rebind_underflow");
+        creditedQueuedBytes=creditedQueuedBytes-prepared->creditedBytes+newCredit;
+        prepared->creditedBytes=newCredit;
+        prepared->replacement=replacement;
+        return true;
+    }
+    void SubmitPreparedCapture(PreparedCapture prepared) {
+        if (!prepared) return;
+        int expected = 0;
+        prepared->compare_exchange_strong(expected, 1, std::memory_order_release);
+        changed.notify_all();
+    }
+    void FailPreparedCapture(PreparedCapture prepared) {
+        if (!prepared) return;
+        int expected = 0;
+        prepared->compare_exchange_strong(expected, -1, std::memory_order_release);
+        changed.notify_all();
+    }
     int AdoptParent(Job &job);
     void Prepare(ResponseContext *ctx);
     void DescribePrefix(ResponseContext *ctx, int length) {
@@ -1785,7 +2107,11 @@ public:
         std::lock_guard<std::mutex> lock(mutex);
         // P3 修复 B：把 store 在途字节也计入主机预算（只记账，不改其它行为）。
         const uint64_t storeInflight = store ? store->InFlightBytes() : 0;
-        const bool overBudget = (uint64_t)(count*sizeof(float)) + (uint64_t)queuedStateBytes + storeInflight > (uint64_t)HostLimit();
+        const size_t bytes=count*sizeof(float);
+        const size_t uncredited=queuedStateBytes>=creditedQueuedBytes?queuedStateBytes-creditedQueuedBytes:0;
+        std::shared_ptr<qwen35_host_credit::Credit> imageCredit;
+        const bool overBudget=storeInflight>SIZE_MAX-uncredited ||
+            snapshotHostCredits.TryReserve(bytes,HostLimit(),uncredited+storeInflight,imageCredit)!=qwen35_host_credit::Result::Granted;
         if (stopping || queuedJobs >= 16 || overBudget) {
             ++skipped;
             const char *reason = stopping ? "stopping" : queuedJobs >= 16 ? "queue_limit" : "host_budget";
@@ -1794,12 +2120,22 @@ public:
             return;
         }
         Job job; job.key = DiskPrefixCache::Digest(encoderIdentity+key);
-        job.image = std::make_shared<std::vector<float>>(data,data+count); job.stateBytes = count*sizeof(float);
+        job.hostCredit=std::move(imageCredit);job.creditedBytes=bytes;
+        job.image = std::make_shared<std::vector<float>>(data,data+count); job.stateBytes = bytes;
         job.enqueuedAt = Clock::now();
         // 图片作业没有 ExportState（不走请求亲和），按轮转分发到各 lane。
         const size_t lane = writeWorkerCount > 0 ? (nextLane++ % size_t(writeWorkerCount)) : 0;
-        queuedStateBytes += job.stateBytes; ++queuedJobs;
-        laneQueues[lane].push_back(std::move(job)); changed.notify_all();
+        // Commit counters only after the value-owned Job is in a worker lane.
+        const size_t queuedBytes=job.stateBytes, creditedBytes=job.creditedBytes;
+        try {
+            laneQueues[lane].push_back(std::move(job));
+        } catch (...) {
+            ++skipped;
+            throw;
+        }
+        queuedStateBytes += queuedBytes; creditedQueuedBytes+=creditedBytes; ++queuedJobs;
+        changed.notify_all();
+        ++unattributedPublications; // encoder has no native request generation
     }
     void Restored(ResponseContext *ctx) {
         if (ctx->cacheLen <= 0) return;
@@ -1815,6 +2151,7 @@ public:
             std::lock_guard<std::mutex> lock(mutex);
             if (!stopping && !admissionClosed.load()) {
                 laneQueues[nextLane++ % size_t(writeWorkerCount)].push_back(std::move(hint));
+                ++unattributedPublications; // metadata hint has no generic owner generation
                 ++queuedJobs; changed.notify_all();
             }
         }
@@ -1832,7 +2169,8 @@ public:
               }
             }
             if (converted) ctx->intParams["ssd_force_checkpoint"] = ctx->cacheLen;
-            if (snapshot && (converted || ctx->intParams["ssd_branch_boundary"] == ctx->cacheLen)) Capture(ctx,snapshot);
+            if (snapshot && (converted || ctx->intParams["ssd_branch_boundary"] == ctx->cacheLen) &&
+                !Capture(ctx,snapshot)) ctx->intParams["ssd_checkpoint_pending"] = 1;
         }
         auto &status = ctx->prefixRestore;
         const int loaded = ctx->intParams["ssd_loaded_len"];
@@ -1938,8 +2276,9 @@ public:
     }
 };
 
-void Qwen35PersistentCache::Capture(ResponseContext *ctx,
-        const std::shared_ptr<Qwen35LinearPrefixSnapshot> &snapshot) {
+bool Qwen35PersistentCache::Capture(ResponseContext *ctx,
+        const std::shared_ptr<Qwen35LinearPrefixSnapshot> &snapshot,
+        PreparedCapture *prepared) {
     // A2：capture_cpu_ms = 请求线程在 Capture() 里同步花掉的墙钟（身份+准入+选页+记录事件+
     // 入队）；RAII 保证所有 return 分支都被计入。捕获之后的 D2H/哈希在后台 worker 上，不计入。
     const auto captureStart = Clock::now();
@@ -1951,20 +2290,32 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                 Clock::now() - start).count()), std::memory_order_relaxed);
         }
     } captureTimer{&captureCpuNs, captureStart};
+    auto fail = [&](ResponseContextError error, const char *reason) {
+        if (ctx) {
+            ctx->error = error;
+            ctx->isEnding = true;
+            try { FastllmEvent("lifecycle", ctx->requestId, "ssd_checkpoint_capture_failed",
+                "native_generation=%llu error=%d reason=%s",
+                (unsigned long long)ctx->nativeRequestGeneration, int(error), reason); } catch (...) {}
+        }
+        changed.notify_all();
+        model->dictCV.notify_all();
+        return false;
+    };
     const bool traceCapture = CaptureTraceEnabled();
     auto traceStage = [&](const char *stage) {
-        if (!traceCapture) return;
+        if (!traceCapture) return true;
         std::fprintf(stderr,"[PrefixCache][trace] stage=%s t_ms=%.1f\n",stage,
                      std::chrono::duration_cast<std::chrono::microseconds>(
                          Clock::now() - captureStart).count() / 1000.0);
         std::fflush(stderr);
     };
-    if (!ctx || !ctx->CanUsePagedPrefixCache() || !Qwen35LinearPrefixCacheEnabled()) return;
+    if (!ctx || !ctx->CanUsePagedPrefixCache() || !Qwen35LinearPrefixCacheEnabled()) return true;
     RequestDiagnosticOperation diagnosticCapture(ctx->requestId, "ssd_checkpoint_capture",
         "Qwen35PersistentCache.Capture");
     const int length = snapshot->cachedLen, chunk = model->GetChunkedPrefillSize();
-    if (length > ctx->inputTokens || chunk <= 0 || length % fastllm::GetPageLen()) return;
-    if (!Ensure()) return;
+    if (length > ctx->inputTokens || chunk <= 0 || length % fastllm::GetPageLen()) return true;
+    if (!Ensure()) return fail(ResponseContextErrorForwardFailed, "ssd_store_unavailable");
     traceStage("enter");
     std::shared_ptr<ExportState> state;
     { RequestDiagnosticOperation diagnosticSlotLock(ctx->requestId, "ssd_capture_mutex_wait",
@@ -1998,19 +2349,31 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
       // 保留 issued > length 的启发式作为兜底（同长度但内容不同的极端情形）。
       if (!slot || slot->requestTokens != ctx->inputTokens || slot->issued > length || slot->failed) slot = makeSlot();
       state = slot; }
-    if (state->failed) { traceStage("failed_state"); return; }
+    if (state->failed) return fail(ResponseContextErrorForwardFailed, "ssd_export_state_failed");
     traceStage("slot_ready");
     if (length <= state->issued) {
         if (length < state->issued)
             PrefixCacheDebug("[PrefixCache] capture skip: length=%d issued=%d.\n",length,state->issued);
         traceStage("skip_range");
-        return;
+        return true;
     }
     traceStage("range_ready");
     // Every valid prefill snapshot is a recoverable checkpoint. Keep the
     // existing page/chunk geometry; never discard a completed prefill state.
     const bool checkpoint = true;
-    Job job; job.state = state; job.length = length;
+    if (!ctx->persistentWriteFailed) ctx->persistentWriteFailed = std::make_shared<std::atomic<bool>>(false);
+    if (ctx->persistentWriteFailed->load(std::memory_order_acquire))
+        return fail(ResponseContextErrorForwardFailed, "ssd_previous_checkpoint_failed");
+    Job job;
+    job.failure = ctx->persistentWriteFailed;
+    job.request = ctx->requestId;
+    job.generation = ctx->nativeRequestGeneration;
+    job.state = state; job.length = length;
+    try {
+        job.publication = RegisterPublication(ctx->resourceLedger, ctx->nativeRequestGeneration);
+    } catch (...) {
+        if (ctx->resourceLedger) ctx->resourceLedger->RecordConsistencyError();
+    }
     job.diagnosticToken = CaptureRequestDiagnosticToken(ctx->requestId);
     job.runtimeUsesPageKeys = ctx->PrefixCachePageKeys() != nullptr;
     job.hintWallNs = std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2023,6 +2386,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
     job.key = DiskPrefixCache::Digest(job.prefix + state->provenance);
     if (checkpoint) {
         job.snapshot = snapshot; job.stateBytes = SnapshotBytes(*snapshot);
+
         job.prefetchContext = SavePrefetchContext(ctx,length);
     }
     std::map<int,size_t> need;
@@ -2035,6 +2399,26 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         std::unique_lock<std::mutex> lock(mutex);   // B4-correct：等待 pin 时必须能 unlock（原 lock_guard）
         diagnosticLock.Finish();
         traceStage("lock_held");
+        if(!snapshot->hostCredit) {
+            const size_t external=queuedStateBytes>=creditedQueuedBytes?queuedStateBytes-creditedQueuedBytes:0;
+            const size_t inflight=store?store->InFlightBytes():0;
+            const size_t retainedFloor=FailedRetainedBytesLocked();
+            const auto admission=(retainedFloor>HostLimit() || job.stateBytes>HostLimit()-retainedFloor)
+                ?qwen35_host_credit::Result::PermanentCapacity:
+                (inflight>SIZE_MAX-external?qwen35_host_credit::Result::Retry:
+                snapshotHostCredits.TryReserve(job.stateBytes,HostLimit(),external+inflight,snapshot->hostCredit));
+            if(admission==qwen35_host_credit::Result::Retry) {
+                ctx->intParams["snapshot_host_credit_retry"]=1;
+                ctx->persistentCheckpointState.store(1,std::memory_order_release);
+                return false;
+            }
+            if(admission!=qwen35_host_credit::Result::Granted)
+                return fail((admission==qwen35_host_credit::Result::TooLarge || admission==qwen35_host_credit::Result::PermanentCapacity)?
+                    ResponseContextErrorCapacityUnavailable:ResponseContextErrorForwardFailed,"ssd_capture_credit_unavailable");
+        }
+        job.hostCredit=snapshot->hostCredit;
+        job.creditedBytes=job.hostCredit?std::min(job.stateBytes,job.hostCredit->Bytes()):0;
+
         // A-1（2026-10-04，本次改动）：**写盘门槛**——"只记值得记的"。
         // 位置：在拿到锁之后、TryAdmit 之前（此处尚未领票 ⇒ 直接 return 不会泄漏票据）。
         // 判据两条（都可配，默认 0=关闭以保持既有行为、便于 A/B 与一键回退）：
@@ -2069,13 +2453,30 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
                 PrefixCacheDebug("[Prefix SSD] write_gated: tokens=%d reason=%s context_tokens=%d min_context=%d min_reuse=%d gated=%llu (intentionally not written; not counted as a lost point).\n",
                              length,gatedReason,ctx->inputTokens,WriteMinContextTokens(),WriteMinReuse(),
                              (unsigned long long)writeGated.load(std::memory_order_relaxed));
-                return;
+                return true;
             }
         }
-        if (stopping || admissionClosed.load()) return; // Explicit service teardown.
+        if (stopping || admissionClosed.load())
+            return fail(ResponseContextErrorForwardFailed, "ssd_admission_closed");
         if (pendingCheckpointKeys.count(job.key)) {
             ++coalescedCheckpoints;
-            return; // The exact prefix already has an immutable background owner.
+            return true; // The exact prefix already has an immutable background owner.
+        }
+        const uint64_t inFlight = store ? store->InFlightBytes() : 0;
+        const size_t hostLimit = HostLimit();
+        if (job.stateBytes > hostLimit)
+            return fail(ResponseContextErrorCapacityUnavailable, "ssd_checkpoint_exceeds_host_limit");
+        const bool hostFits = job.stateBytes <= hostLimit &&
+            queuedStateBytes <= hostLimit - job.stateBytes &&
+            inFlight <= hostLimit - job.stateBytes - queuedStateBytes;
+        const CaptureIdentity captureIdentity{ctx->requestId,ctx->nativeRequestGeneration};
+        const bool ownsStep=captureReservations.count(captureIdentity)!=0;
+        const bool jobsFit = ownsStep || size_t(checkpointJobs)+deferredCaptures.size()+captureReservations.size()<size_t(CheckpointJobsLimit());
+        bool deferToScheduler = !hostFits;
+        if (!jobsFit) return fail(ResponseContextErrorForwardFailed, "ssd_missing_capture_step_reservation");
+        if (!hostFits && prepared) {
+            *prepared = std::make_shared<PreparedSnapshotGate>(-2);
+            return true; // no asynchronous copy was submitted; bounded sync owner follows
         }
         job.ticket = {++captureTicketId, (uint64_t)length};
         job.deferredPin = true;
@@ -2197,9 +2598,19 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         } else for (auto n : need) recordRank(n.first);
         traceStage("record_done");
         if (!job.deferredPin) for (auto n : need) pinnedGpuBytes[n.first] += n.second;
-        state->issued = length;
-        queuedStateBytes += job.stateBytes; checkpointJobs += checkpoint;
-        if (checkpoint) ++expectedCheckpoints;   // A2：native capture 事件（决定要写且成功入队）
+        if (prepared) {
+            // All context-derived metadata and page leases were captured at the
+            // exact producer boundary. The scheduler submits this value-owned
+            // job only after the independent snapshot copy reaches terminal.
+            job.snapshotReady = std::make_shared<PreparedSnapshotGate>(0);
+            job.snapshotReady->chargedBytes=job.stateBytes;
+            job.snapshotReady->hostCredit=job.hostCredit;
+            job.snapshotReady->creditedBytes=job.creditedBytes;
+            job.snapshotReady->stagedSnapshot=snapshot;
+            *prepared = job.snapshotReady;
+        }
+        // Keep the byte/count check and the queue commit in one mutex transaction.
+        if (checkpoint) { /* counted only after successful ownership transfer */ }   // A2：native capture 事件（决定要写且成功入队）
         traceStage("enqueue_begin");
         const size_t laneIndex = LaneForState(job.state.get(), writeWorkerCount);
         job.enqueuedAt = Clock::now();
@@ -2210,18 +2621,61 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         // keys even though persistent identity retains canonical text keys.
         job.writeStatuses = Qwen35ProtectSpillPrefix(model, snapshot->tokens,
             ctx->multimodalInput.empty() ? std::vector<std::string>() : snapshot->mediaPageKeys, length);
-        pendingCheckpointKeys.insert(job.key);
+        // No ledger/native identity means coverage is unknown, not resident=0.
+        const bool unattributed = !job.publication;
+        if (deferToScheduler) {
+            Check(!deferredCaptures.count(captureIdentity), "ssd_deferred_checkpoint_duplicate");
+            auto owner=std::make_shared<Job>(std::move(job));
+            deferredCaptures.emplace(captureIdentity,owner);
+            captureReservations.erase(captureIdentity);
+            ctx->persistentCheckpointOwner=owner;
+            ctx->persistentCheckpointGeneration=ctx->nativeRequestGeneration;
+            ctx->persistentCheckpointLength=length;
+            ctx->persistentCheckpointState.store(1,std::memory_order_release);
+            pendingCheckpointKeys.insert(owner->key);
+            changed.notify_all();model->dictCV.notify_all();
+            return true; // retained, explicitly not queued/durable; scheduler retries exact Job
+        }
+        const auto captureKey = job.key;
+        const size_t captureBytes = job.stateBytes;
+        const size_t captureCredited=job.creditedBytes;
+        auto inserted = pendingCheckpointKeys.insert(captureKey);
+        try { laneQueues[laneIndex].push_back(std::move(job)); }
+        catch (...) { if (inserted.second) pendingCheckpointKeys.erase(inserted.first); throw; }
+        captureReservations.erase(captureIdentity);
+        ctx->persistentCheckpointState.store(2,std::memory_order_release);
+        state->issued = length;
+        queuedStateBytes += captureBytes;
+        creditedQueuedBytes+=captureCredited;
+        ++checkpointJobs;
+        ++expectedCheckpoints;
         ++queuedJobs;
-        laneQueues[laneIndex].push_back(std::move(job));
+        if (unattributed) ++unattributedPublications;
         changed.notify_all();
     } catch (const std::exception &e) {
         traceStage("exception");
         ++writeFailures;
         ++skipped;
         if (job.snapshot) ++degraded;   // A2：Capture 同步段异常而丢弃的检查点
-        std::fprintf(stderr,"[Prefix SSD] capture skipped: %s.\n",e.what());
+        std::fprintf(stderr,"[Prefix SSD] capture failed: %s.\n",e.what());
+        {
+            // Cleanup credits for page owners acquired before a failed enqueue.
+            std::lock_guard<std::mutex> lock(mutex);
+            if(snapshot->hostCredit==job.hostCredit) snapshot->hostCredit.reset();
+            if(job.snapshotReady) job.snapshotReady->hostCredit.reset();
+            for (const auto &lease : job.pages) {
+                size_t held = 0;
+                for (int i = 0; i < lease->pickedPages && i < (int)lease->ids.size(); ++i)
+                    if (lease->ids[i] >= 0) ++held;
+                const size_t bytes = held * lease->pageBytes;
+                exportProtectedBytes = bytes <= exportProtectedBytes ? exportProtectedBytes - bytes : 0;
+            }
+        }
+        if (prepared && *prepared) FailPreparedCapture(*prepared);
+        return fail(ResponseContextErrorForwardFailed, e.what());
     }
     FastllmCudaSetDevice(previousDevice);
+    return true;
 }
 
 // Reuse the existing verified parent-manifest adoption in the write worker.
@@ -2407,12 +2861,14 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
             Check(budget == 0 || entry.second <= budget, "ssd_pin_window_larger_than_budget");
         }
         changed.wait(lock, [&] {
+            if (stopping) return true;
             for (const auto &entry : need) {
                 const size_t budget = gpuBudget.count(entry.first) ? gpuBudget.at(entry.first) : 0;
                 if (budget && pinnedGpuBytes[entry.first] + entry.second > budget) return false;
             }
             return true;
         });
+        Check(!stopping, "ssd_pin_budget_stopping");
         for (const auto &entry : need) pinnedGpuBytes[entry.first] += entry.second;
     };
     const int windowPages = job.windowPages > 0 ? job.windowPages : 0;
@@ -2450,6 +2906,12 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
                 for (int token = beginToken; token < endToken; token += 128) {
                     const int count = std::min(128,endToken-token);
                     D2Chunk chunk;
+                    if (job.snapshot) {
+                        chunk.nativeHandle=job.snapshot->nativeHandle;
+                        chunk.nativeGeneration=job.snapshot->nativeRequestGeneration;
+                        chunk.copyGeneration=job.snapshot->dflashCopyGeneration;
+                        chunk.cachedLen=job.snapshot->cachedLen;
+                    }
                     chunk.rank = rank.first;
                     chunk.token = token;
                     chunk.count = count;
@@ -2669,9 +3131,15 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
             {"linear_chunks",linearChunks},{"speculative",speculative},
             {"speculative_bytes",(double)speculativeBytes},
             {"speculative_chunks",speculativeChunks}},true,
-            [spill = model->pagedSpillState, statuses = job.writeStatuses,
+            [publication = job.publication,
+             spill = model->pagedSpillState, statuses = job.writeStatuses,
              ledger = prefixLedger, durableRecord, pagedLedger, pagedKey,
              pagedIdentity, pagedGeneration](bool durable) {
+                // A failed store may retain staged bytes past callback return.
+                // That ownership is outside this .inc: make coverage unknown,
+                // never infer resident zero after dropping this callback.
+                if (!durable && publication && publication->coverageUnknown)
+                    publication->coverageUnknown->store(true, std::memory_order_relaxed);
                 // The existing PrepJob already owns all packed state and KV
                 // until durability; no model tensor lifetime extends into actor.
                 Qwen35FinishSpillWrite(spill, statuses, durable);
@@ -2960,9 +3428,25 @@ void Qwen35PersistentCache::Work(size_t laneIndex) {
         RequestDiagnosticOperation diagnosticJob(job.diagnosticToken, "ssd_export_worker",
             "Qwen35PersistentCache.Export");
         bool failed = false;
+        bool exportStarted = false;
+        bool preparedCancelled = false;
         try {
             Check(buffer != nullptr,"ssd_pinned_allocation");
             Check(job.stateBytes <= HostLimit(), "ssd_snapshot_larger_than_host_budget");
+            if (job.snapshotReady) {
+                std::unique_lock<std::mutex> lock(mutex);
+                changed.wait(lock, [&] { return stopping || job.snapshotReady->load(std::memory_order_acquire) != 0; });
+                if (stopping) {
+                    int expected=0;
+                    job.snapshotReady->compare_exchange_strong(expected,-1,std::memory_order_release);
+                }
+                preparedCancelled = job.snapshotReady->load(std::memory_order_acquire) != 1;
+                if (!preparedCancelled && job.snapshotReady->replacement) {
+                    job.snapshot=job.snapshotReady->replacement;
+                    job.stateBytes=job.snapshotReady->chargedBytes;
+                }
+            }
+            if (!preparedCancelled) {
             if (job.snapshot && coordinator) {
                 RequestDiagnosticOperation diagnosticAdmission(job.diagnosticToken,
                     "ssd_coordinator_admission_wait", "prefix_write.Coordinator.TryAdmit");
@@ -2978,14 +3462,21 @@ void Qwen35PersistentCache::Work(size_t laneIndex) {
                     Check(result == prefix_write::Admission::CapacityUnavailable,
                           "ssd_background_admission_failed");
                     std::unique_lock<std::mutex> lock(mutex);
+                    Check(!stopping, "ssd_background_admission_stopping");
                     changed.wait_for(lock, std::chrono::milliseconds(10));
                 }
             }
+            exportStarted = true;
             Export(job,buffer,laneIndex);
+            }
         }
         catch (const std::exception &e) {
             failed = true;
             ++writeFailures;
+            // A single failed Job is request/owner-local; do not poison the shared
+            // credit ledger and block unrelated requests, images, or DFlash2.
+            if (job.failure) job.failure->store(true, std::memory_order_release);
+            model->dictCV.notify_all();
             if (job.state) {
                 job.state->failed = true;
                 // Keep owned staged bytes and uncopied pages on real I/O failure.
@@ -3004,8 +3495,17 @@ void Qwen35PersistentCache::Work(size_t laneIndex) {
                 }
             }
             Qwen35FinishSpillWrite(model->pagedSpillState, job.writeStatuses, false);
-            std::fprintf(stderr,"[Prefix SSD] write_failed_retained: tokens=%d reason=%s lane=%zu.\n",
+            std::fprintf(stderr,"[Prefix SSD] write_failed_retained: request=%llu generation=%llu tokens=%d reason=%s lane=%zu.\n",
+                         (unsigned long long)job.request, (unsigned long long)job.generation,
                          job.length,e.what(),laneIndex);
+            try { FastllmEvent("lifecycle", job.request, "ssd_checkpoint_failed",
+                "native_generation=%llu tokens=%d lane=%zu retained=1 reason=%s",
+                (unsigned long long)job.generation, job.length, laneIndex, e.what()); } catch (...) {}
+        }
+        if (preparedCancelled) {
+            Qwen35FinishSpillWrite(model->pagedSpillState, job.writeStatuses, false);
+            std::fprintf(stderr,"[Prefix SSD] prepared snapshot cancelled before export: tokens=%d lane=%zu.\n",
+                job.length,laneIndex);
         }
         // 作业结束必须归还预算与槽位（成功/失败都一样，§7.2）。
         if (job.admitted && coordinator) {
@@ -3020,6 +3520,7 @@ void Qwen35PersistentCache::Work(size_t laneIndex) {
             // S4-C：方案 C 下 pinnedGpuBytes 只按"窗口记账"，因此这里只能扣回
             // accountedPages（未扣完的窗口账）；整段 keepalive 的剩余引用由 ~Pages 释放，
             // exportProtectedBytes 按同样的"仍未释放（id>=0）"口径扣回。
+            const bool retainFailed = failed && exportStarted;
             for (auto &lease : job.pages) {
                 const int limit = std::min<int>(lease->pickedPages,(int)lease->ids.size());
                 size_t held = 0;
@@ -3027,16 +3528,52 @@ void Qwen35PersistentCache::Work(size_t laneIndex) {
                 const size_t accounted = lease->accountedPages > 0 ? (size_t)lease->accountedPages : 0;
                 pinnedGpuBytes[lease->rank] -= accounted * lease->pageBytes;
                 const uint64_t heldBytes = (uint64_t)held * lease->pageBytes;
-                exportProtectedBytes = exportProtectedBytes > heldBytes
-                                           ? exportProtectedBytes - heldBytes : 0;
+                // A retained failed Job still owns these page references.
+                if (!retainFailed)
+                    exportProtectedBytes = exportProtectedBytes > heldBytes
+                                               ? exportProtectedBytes - heldBytes : 0;
             }
-            queuedStateBytes -= job.stateBytes; checkpointJobs -= job.snapshot != nullptr;
+            if (job.snapshotReady) {
+                // Settle before refund while holding the same mutex as Rebind.
+                // This covers a canceled gate and failures before its wait.
+                job.snapshotReady->ready.store(2,std::memory_order_release);
+                job.stateBytes=job.snapshotReady->chargedBytes;
+                job.creditedBytes=job.snapshotReady->creditedBytes;
+            }
+            // Queue retirement is not payload release. Failed jobs keep their
+            // byte/count charge until their retained payload really retires.
+            if (!retainFailed) {
+                if(job.snapshot && job.snapshot->hostCredit==job.hostCredit)
+                    job.snapshot->hostCredit.reset(); // staged ownership handed to legal resident/store
+                if(job.snapshotReady) {
+                    if(auto staged=job.snapshotReady->stagedSnapshot.lock())
+                        if(staged->hostCredit==job.hostCredit) staged->hostCredit.reset();
+                    job.snapshotReady->hostCredit.reset();
+                }
+                Check(p0snapshot::ReleasePreparedCharge(queuedStateBytes,job.stateBytes),"ssd_prepared_charge_underflow");
+                if(job.hostCredit) {
+                    Check(creditedQueuedBytes>=job.creditedBytes,"ssd_credit_queue_underflow");
+                    creditedQueuedBytes-=job.creditedBytes;
+                }
+                if (job.snapshotReady) job.snapshotReady->chargedBytes=0;
+                checkpointJobs -= job.snapshot != nullptr;
+            }
             if (!job.hintOnly) pendingCheckpointKeys.erase(job.key);
-            if (failed) failedJobs.push_back(std::move(job));
+            if (retainFailed) failedJobs.push_back(std::move(job));
+            else if (!job.publication) {
+                // Image Commit has no tracked completion. Its transferred store
+                // payload cannot be declared gone merely because Job retires.
+                if (exportStarted && (job.image || job.snapshot)) unattributedStorePayloadMayLive = true;
+                if (unattributedPublications) --unattributedPublications;
+            }
             // A successful export transferred all bytes to the existing store.
-            job = Job(); --activeWorkers;
+            // Assignment would destroy the first publication member before
+            // later page/snapshot/state members. Retire via actual destruction.
+            { Job completed = std::move(job); }
+            --activeWorkers;
         }
         changed.notify_all();
+        model->dictCV.notify_all();
     }
     if (lane.d2SlotMemory) { FastllmCudaHostFree(lane.d2SlotMemory); lane.d2SlotMemory = nullptr; lane.d2SlotBytes = 0; }
     if (buffer) FastllmCudaHostFree(buffer);
@@ -3079,6 +3616,19 @@ std::string Qwen35PersistentCache::D2CopyIntoSlot(
     }
     // 拷贝全部完成后才能归还 GPU 页（与旧同步路径同一语义）。
     FastllmCudaStreamSynchronize(copyStream);
+    if (Qwen35SnapshotDiagnostics()) {
+        size_t segmentOffset=0;
+        for (const auto &lease:chunk.leases) {
+            const size_t bytes=size_t(chunk.count)*lease->pageBytes/lease->pool->pageLen;
+            FastllmEvent("snapshot",chunk.nativeHandle,"snapshot_attention_cpu",
+                "selected_generation=%llu copy_generation=%llu cached_len=%d state_kind=attention layer=%d side=%d device=%d begin_token=%d tokens=%d heads=%d width=%d dtype=%d bytes=%zu content_fnv1a64=%016llx",
+                (unsigned long long)chunk.nativeGeneration,(unsigned long long)chunk.copyGeneration,
+                chunk.cachedLen,lease->layer,lease->side,lease->rank,lease->begin+chunk.token,
+                chunk.count,lease->pool->dims[2],lease->pool->dims[3],(int)lease->pool->dataType,bytes,
+                (unsigned long long)p0snapshot::ContentDigest(dst+segmentOffset,bytes));
+            segmentOffset+=bytes;
+        }
+    }
     size_t released = 0;
     for (auto &lease : chunk.leases) {
         const int firstPage = chunk.token / lease->pool->pageLen;
@@ -3471,6 +4021,14 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
                 continue;
             }
             auto ticket = std::make_shared<ReadTicket>();
+            if (ctx->resourceLedger) {
+                try {
+                    if (ctx->nativeRequestGeneration)
+                        ticket->resourceHold = RequestResourceHold::Pending(
+                            ctx->resourceLedger, ctx->nativeRequestGeneration);
+                    else ctx->resourceLedger->RecordConsistencyError();
+                } catch (...) { ctx->resourceLedger->RecordConsistencyError(); }
+            }
             ticket->diagnosticToken = CaptureRequestDiagnosticToken(ctx->requestId);
             ticket->candidate = candidate;
             ticket->deadline = ticket->started + std::chrono::milliseconds(timeoutMs);
@@ -4265,6 +4823,26 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
 #else
 class Qwen35PersistentCache {
 public:
+    using PreparedCapture = std::shared_ptr<std::atomic<int>>;
+    bool RebindPreparedCapture(PreparedCapture,const std::shared_ptr<Qwen35LinearPrefixSnapshot>&) { return true; }
+    bool CanStageSnapshotBytes(size_t) { return true; }
+    qwen35_host_credit::Result ReserveSnapshotHostCredit(const std::shared_ptr<Qwen35LinearPrefixSnapshot>&,size_t) { return qwen35_host_credit::Result::Granted; }
+    size_t FailedRetainedBytesLocked() const { return 0; }
+    bool ReserveCaptureStep(ResponseContext*) { return true; }
+    void ReleaseCaptureStep(ResponseContext*) {}
+    void RetryDeferredCapture(ResponseContext*,std::vector<std::shared_ptr<void>> * = nullptr) {}
+    void FinishDeferredTerminals(std::vector<std::shared_ptr<void>> &) {}
+
+    void SubmitPreparedCapture(PreparedCapture) {}
+    void FailPreparedCapture(PreparedCapture) {}
+    struct PublicationSample {
+        size_t owners = 0;
+        std::set<uint64_t> generations;
+        bool observed = false; // This build has no persistent publication backend.
+        const char *scope = "persistent_publication";
+    };
+    PublicationSample ObservePersistentPublications() const { return {}; }
+    using Json = json11::Json;
     const std::string &EncoderIdentity() const { static const std::string empty; return empty; }
     void Initialize() {}
     void StartPrefetch() {}
@@ -4283,7 +4861,12 @@ public:
     size_t LoadImage(const std::string&,size_t,std::vector<float>&) { return 0; }
     void SaveImage(const std::string&,const float*,size_t) {}
     void Restored(ResponseContext*) {}
-    void Capture(ResponseContext*,const std::shared_ptr<Qwen35LinearPrefixSnapshot>&) {}
+    bool Capture(ResponseContext*,const std::shared_ptr<Qwen35LinearPrefixSnapshot>&,
+                 PreparedCapture * = nullptr) { return true; }
+    // CPU builds keep the diagnostic surface of the CUDA cache so shared call
+    // sites compile; there is no SSD store to observe here.
+    std::map<std::string, std::string> MemoryObservation() { return {}; }
+    Json CapacityObservation() const { return Json::object({{"state", "disabled"}}); }
 };
 #endif
 

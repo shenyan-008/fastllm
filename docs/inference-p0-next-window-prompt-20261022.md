@@ -1,3 +1,7 @@
+> **历史入口，2026-10-22已被覆盖。** 当前事实与停点见[当前交接](inference-p0-handoff-20261022.md)，实施请使用[完整新窗口提示词](inference-p0-implementation-next-window-20261022.md)。下面原文只作历史，不据旧取消结论/PID/批准行动。
+
+> **2026-10-22 09:00：本文件已过期**，请改用 [inference-p0-next-window-prompt-20261022b.md](inference-p0-next-window-prompt-20261022b.md)。本文件的「100K 在 90.75 s 被服务端取消」结论已被 T0 复现证伪（实为测试探针 timeout=90 撞 15 s SSE 心跳）。
+
 # 新窗口接续提示词：P0 掉点（2026-10-22 08:05）
 
 > 唯一入口：`docs/inference-p0-handoff-20261021.md` §17。本文件是给下一个 AI 的自包含提示词。

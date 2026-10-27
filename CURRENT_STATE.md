@@ -1,3 +1,7 @@
+> **2026-10-25 当前PAUSED转向：** 唯一当前交接为[项目根 AGENT_HANDOFF.md](../AGENT_HANDOFF.md)，同级NEXT_WINDOW_PROMPT要求先只读接手。最新批准仅文档，不启动实验、测试、构建、GPU、HTTP或服务操作；旧heartbeat、旧gate/批准不解除暂停。本文件下方原文完整保留，旧“当前/唯一/可继续”只按原日期解释，B21旧指标不等于当前S04验收。全部错误/原因/成果/最小纠正从该入口醒目链接；技术方案仍是原S04唯一v2，不新建第二方案。
+
+---
+
 # 当前状态：新窗口已追加观测实现，指定 build 与 user 模式待验收（2026-10-16）
 
 - 源码：`/mnt/nvme/LLM/0925/fastllm-pstate-accesslog-silent-20261015`

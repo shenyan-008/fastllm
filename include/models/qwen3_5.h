@@ -9,6 +9,7 @@
 #include "utils/persistent_worker_group.h"
 #include "utils/image_embedding_cache.h"
 #include "utils/prefix_cache_page_ledger.h"
+#include "utils/p0_draft_lease.h"
 
 #include <array>
 #include <atomic>
@@ -21,11 +22,27 @@
 #include <vector>
 
 namespace fastllm {
+struct Qwen35MultimodalBatchRow {
+    ResponseContext *context = nullptr;
+    uint64_t nativeHandle = 0;
+    uint64_t nativeGeneration = 0;
+    int seqLen = 0;
+    size_t tokenOffset = 0;
+    size_t positionOffset = 0;
+    size_t maskOffset = 0;
+    bool multimodal = false;
+};
     class CudaWorkspace;
     struct Qwen35VisionTPState;
     struct Qwen35DFlashTpMlpWorkspace;
     class Qwen35PersistentCache;
     struct Qwen35SpillState;
+    // Monotonic identifier of one immutable DFlash draft generation. The id is
+    // diagnostic evidence only; ownership is enforced by std::shared_ptr.
+    inline uint64_t NextQwen35DraftGeneration() {
+        static std::atomic<uint64_t> counter{0};
+        return ++counter;
+    }
     class Qwen3_5Model: public basellm {
     friend class Qwen35PersistentCache;
     std::shared_ptr<Qwen35PersistentCache> persistentPrefixCache;
@@ -334,12 +351,76 @@ namespace fastllm {
         bool RestoreMtpPagedSnapshot(MtpKvCache &cache, const Data &key,
                                     const Data &value, int device) const;
         bool SnapshotMtpPagedCache(const MtpKvCache &cache, Data &key, Data &value) const;
+        // Immutable draft generation. A prefix snapshot leases this object under
+        // mtpCacheMutex and keeps reading it after the lock is released, so the
+        // Data storage, the producer events and the token count must outlive both
+        // the map entry and the lock. A generation that ever gains a second owner
+        // is never mutated again: Qwen3_5Model::FenceDraftForWrite() publishes
+        // a private copy before the next append.
+        struct DFlashDraftStorage {
+            DFlashDraftStorage() : generation(NextQwen35DraftGeneration()) {}
+            std::vector <std::pair <Data, Data> > keyValues;
+            std::map<int, std::shared_ptr<void> > producers;
+            int producerTokens = -1;
+            int producerDevice = -1;
+            uint64_t generation = 0;
+            std::shared_ptr<DFlashDraftStorage> Clone() const {
+                p0lease::DeviceWorkScope scope("draft_clone");
+                std::shared_ptr<DFlashDraftStorage> copy =
+                    std::make_shared<DFlashDraftStorage>();
+                copy->keyValues.reserve(keyValues.size());
+                // Data(const Data&) is the deep copy; Data::operator= is the
+                // implicit memberwise one and would alias/free the same buffer.
+                for (const auto &layer : keyValues) {
+                    copy->keyValues.emplace_back(layer.first, layer.second);
+                }
+                copy->producers = producers; // retains every producer event
+                copy->producerTokens = producerTokens;
+                copy->producerDevice = producerDevice;
+                return copy;
+            }
+        };
         struct DFlashContext {
+            struct DraftWriteTicket : p0lease::WriteTicket<DFlashDraftStorage> {
+                RequestResourceHold requestPending;
+                DraftWriteTicket() = default;
+                DraftWriteTicket(p0lease::WriteTicket<DFlashDraftStorage> ticket) :
+                    p0lease::WriteTicket<DFlashDraftStorage>(std::move(ticket)) {}
+                DraftWriteTicket(DraftWriteTicket &&) noexcept = default;
+                DraftWriteTicket &operator=(DraftWriteTicket &&other) noexcept {
+                    if (this != &other) {
+                        prepared.reset(); source.reset(); requestPending.Reset();
+                        p0lease::WriteTicket<DFlashDraftStorage>::operator=(std::move(other));
+                        requestPending = std::move(other.requestPending);
+                    }
+                    return *this;
+                }
+                ~DraftWriteTicket() {
+                    prepared.reset(); source.reset();
+                    requestPending.Reset();
+                }
+            };
+            // Opt-in F1a: events recorded by actual KV materialization, invalidated
+            // before later draft writes. New/restored contexts start with no event.
+            std::shared_ptr<DFlashDraftStorage> draft =
+                std::make_shared<DFlashDraftStorage>();
             int committedTokens = 0;
-            std::vector <std::pair <Data, Data> > draftKeyValues;
             std::vector <int> proposalTokens;
             std::vector <int> proposalCandidateIds;
             std::vector <float> proposalCandidateProbs;
+            // F01: metadata probe taken with mtpCacheMutex held. The returned
+            // ticket keeps the observed generation alive across the lock.
+            DraftWriteTicket BeginDraftWrite() const {
+                return p0lease::BeginWrite(draft);
+            }
+            // F01: publish the generation prepared by FenceDraftForWrite(). Call
+            // with mtpCacheMutex held, in the same critical section as the write
+            // it protects. False means the generation moved or the leased source
+            // could not be copied: the caller must drop the cache instead of
+            // mutating a leased generation in place.
+            bool PublishDraftWrite(DraftWriteTicket &ticket) {
+                return p0lease::PublishWrite(draft, ticket);
+            }
         };
         bool mtpWeightsPrepared = false;
         bool mtpSharedWeightsPrepared = false;
@@ -394,6 +475,13 @@ namespace fastllm {
         mutable std::unordered_map<ResponseContext*, MtpKvCache> mtpCaches;
         mutable std::unordered_map<ResponseContext*, DFlashContext> dflashContexts;
         mutable std::mutex mtpCacheMutex;
+        // F01: draft write fence. Call WITHOUT mtpCacheMutex held: the probe
+        // lock is metadata-only and short, the device clone runs outside every
+        // lock, and the returned ticket keeps the probed generation alive.
+        // Publish it with DFlashContext::PublishDraftWrite() inside the same
+        // critical section that performs the write.
+        DFlashContext::DraftWriteTicket FenceDraftForWrite(
+            ResponseContext *context, int expectedTokens = -1);
         std::atomic<bool> mtpLogPrinted{false};
         std::atomic<bool> mtpSkipLogPrinted{false};
         std::atomic<long long> mtpValidationCount{0};
@@ -534,6 +622,7 @@ namespace fastllm {
         void PrepareVision();
         void BuildMultimodalTextEmbeddings(const Data &inputIds, Data &hiddenStates);
         void SplitMultimodalTextEmbeddings(const Data &hiddenStates, int start, int end, Data &chunk);
+        void SplitMultimodalPositionIdsCPU(const Data &positions, int start, int end, Data &chunk);
         Data BuildFlattenedPositionIds(const std::vector <Data*> &positionIds,
                                       const std::vector <int> &seqLens,
                                       bool all1);
@@ -589,6 +678,14 @@ namespace fastllm {
         void PrepareDFlashRotary(int device);
         void AppendDFlashTargetHidden(int device, int tokens,
                                       DFlashContext &context);
+        void AppendDFlashProjectedTargetHidden(
+            int device, int tokens, DFlashContext &context,
+            Data &projectedContextHidden, Data &projectedAllKv,
+            Data &positions, int projectionTokens, int cacheAllocationUnit);
+        bool TryAppendDFlashTargetHiddenBatch(
+            int device, const std::vector<int> &tokens,
+            const std::vector<DFlashContext*> &contexts,
+            const std::vector<std::vector<Data>> &captured);
         std::vector<int> RunDFlashDraft(int device,
                                        const std::vector<int> &devices,
                                        int anchorToken,
@@ -645,6 +742,40 @@ namespace fastllm {
                               const std::vector<int> &sampleRows,
                               std::vector<Data> *sampledHiddenStates = nullptr);
         void Qwen35MTPLoop();
+        // A prepared media suffix is owned by one request generation.  Target
+        // forward consumes one slice per scheduler turn; image preparation and
+        // the three-axis plan are not replayed at each chunk boundary.
+        struct MultimodalPrefillState {
+            uint64_t requestGeneration = 0;
+            int baseTokens = 0;
+            int committed = 0;
+            std::vector<float> tokens;
+            Data hidden;
+            Data positions;
+            // Legacy single-row continuation. Data has no move constructor: build
+            // directly into these owners and bind local references on resume.
+            bool legacy = false, draftInitialized = false;
+            bool legacySeedDFlash = false, legacySeedMtp = false;
+            int legacyCursor = 0, legacyFirstMtpDraft = -1;
+            Data legacyInput, legacyInputCpu;
+            std::vector<int> legacyDrafts;
+            int legacyLastCheckpoint = -1;
+        };
+        std::shared_ptr<MultimodalPrefillState> PrepareMultimodalPrefillState(ResponseContext *context);
+        std::map<ResponseContext*, std::shared_ptr<MultimodalPrefillState>> multimodalPrefillStates;
+        std::vector<std::shared_ptr<MultimodalPrefillState>> retiredMultimodalPrefillStates;
+        void RetireMultimodalPrefillState(ResponseContext *context);
+        uint64_t schedulerRoundIdentity = 0;
+        uint64_t nativeForwardIdentity = 0;
+        std::shared_ptr<void> pendingSnapshotState;
+        std::mutex pendingSnapshotMutex;
+        std::atomic<size_t> pendingSnapshotCount{0};
+        std::mutex multimodalPrefillMutex;
+        void RetirePendingSnapshots(ResponseContext *context);
+        bool PrepareFrozenSnapshot(ResponseContext *context, const std::shared_ptr<void> &snapshot,
+                                   int snapshotRequestId);
+        void DrainPendingSnapshots(bool wait = false, uint64_t cancelRequest = 0);
+        uint64_t PendingSnapshotCopyGeneration(uint64_t request, uint64_t generation, int cachedLen);
         bool Qwen35MTPForward(
                 bool useGPUForward,
                 ResponseContext *context,
@@ -670,6 +801,22 @@ namespace fastllm {
                 std::vector <std::vector <int> > &acceptedTokens,
                 std::vector <std::vector <int> > &nextInputTokens,
                 std::vector <int> &keptInputLens,
+                bool &usedMtpForward,
+                Data *preparedHiddenStates = nullptr,
+                Data *preparedPositionIds = nullptr);
+        std::vector<int> Qwen35ForwardMultimodalBatch(
+                const std::vector<ResponseContext*> &contexts,
+                const Data &inputIds,
+                const std::vector<Data*> &attentionMasks,
+                const std::vector<Data*> &positionIds,
+                const std::vector<int> &seqLens,
+                std::vector<std::pair<Data*, Data*>> &pastKeyValues,
+                const std::vector<GenerationConfig> &generationConfigs,
+                const LastTokensManager &lastTokens,
+                std::vector<std::vector<float>*> *logits,
+                std::vector<std::vector<int>> &acceptedTokens,
+                std::vector<std::vector<int>> &nextInputTokens,
+                std::vector<int> &keptInputLens,
                 bool &usedMtpForward);
         bool Qwen35MTPBatchForward(
                 bool useGPUForward,

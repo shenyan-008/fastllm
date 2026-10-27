@@ -3088,6 +3088,11 @@ class model:
             self.current_tokenizer_cache.pop(handle, None)
         raise CapacityUnavailableError()
 
+    def _raise_native_forward_failed(self, handle):
+        if self.save_history:
+            self.current_tokenizer_cache.pop(handle, None)
+        raise RuntimeError("native packed multimodal forward failed; see the matching native request error")
+
     def stream_response_handle(self, handle):
         if (self._can_apply_hf_chat_template() or
                 self._uses_hf_deepseek_v4_tokenizer()):
@@ -3102,6 +3107,8 @@ class model:
                         self._raise_prompt_too_long(handle)
                     if (cur == -3):
                         self._raise_capacity_unavailable(handle)
+                    if (cur == -4):
+                        self._raise_native_forward_failed(handle)
                     break
                 tokens.append(cur)
                 ret = tokenizer.decode(tokens)
@@ -3125,6 +3132,8 @@ class model:
                     self._raise_prompt_too_long(handle)
                 if token == -3:
                     self._raise_capacity_unavailable(handle)
+                if token == -4:
+                    self._raise_native_forward_failed(handle)
                 if (self.save_history and handle in self.current_tokenizer_cache):
                     if (token <= -1):
                         try:
@@ -3209,6 +3218,8 @@ class model:
                         self._raise_prompt_too_long(handle)
                     if count == -3:
                         self._raise_capacity_unavailable(handle)
+                    if count == -4:
+                        self._raise_native_forward_failed(handle)
                     if (self.save_history):
                         try:
                             cur = self.current_tokenizer_cache.pop(handle)
@@ -3258,6 +3269,8 @@ class model:
                         self._raise_prompt_too_long(handle)
                     if count == -3:
                         self._raise_capacity_unavailable(handle)
+                    if count == -4:
+                        self._raise_native_forward_failed(handle)
                     if (self.save_history and
                             handle in self.current_tokenizer_cache):
                         try:

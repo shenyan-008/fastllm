@@ -853,6 +853,12 @@ namespace fastllm {
                                                 int len, const std::string &extraKey = "");
             void Record(const std::vector<int> &tokens, const std::vector<int> &pages,
                         const std::vector<std::string> *extraKeys = nullptr);
+            // Same publication path, but over an explicit token range. The
+            // asynchronous L1 publisher uses this so a boundary snapshot can be
+            // recorded later without copying the request's full token vector.
+            void RecordRange(const int *tokens, size_t tokenCount,
+                             const std::vector<int> &pages,
+                             const std::vector<std::string> *extraKeys = nullptr);
             // 【一本账·截断可观测 2026-10-05，用户批准】Query 的可选出参。
             //   默认 nullptr ⇒ **零行为变更**。
             //   为什么需要它：Query 遇到"哈希不命中 / extraKey 不符 / page 已释放 /

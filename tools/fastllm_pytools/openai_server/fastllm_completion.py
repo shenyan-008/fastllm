@@ -34,6 +34,14 @@ from .structured_output import (prepare_structured_output,
                                 validate_structured_output)
 from ..request_progress import RequestProgressReporter, observability_mode
 
+def _client_attempt_context(raw_request):
+    headers = getattr(raw_request, "headers", None)
+    value = headers.get("x-fastllm-client-attempt-id") if headers is not None else None
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", value):
+        return {"client_attempt_id": value}
+    return {}
+
+
 def _observe_completion_lifecycle(function):
     """Always close reporter/ownership, including cancellation and generator close."""
     signature = inspect.signature(function)
@@ -3522,6 +3530,7 @@ class FastLLmCompletion:
           "max_tokens": request.max_tokens, "temperature": request.temperature,
           "top_p": request.top_p, "tool_count": len(request.tools or []),
           "response_format_type": (request.response_format or {}).get("type")}
+      reporter.request_context.update(_client_attempt_context(raw_request))
       reporter.received(path="/v1/chat/completions")
       async for res in result_generator:
         res = self._normalize_model_delta(res)
@@ -3683,6 +3692,7 @@ class FastLLmCompletion:
           "max_tokens": request.max_tokens, "temperature": request.temperature,
           "top_p": request.top_p, "tool_count": len(request.tools or []),
           "response_format_type": (request.response_format or {}).get("type")}
+      reporter.request_context.update(_client_attempt_context(raw_request))
       reporter.received(path="/v1/chat/completions")
 
       # TODO: 支持request.n 和 request.echo配置

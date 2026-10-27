@@ -1,0 +1,99 @@
+{
+  "created_utc": "2026-10-22T04:11:40.841266+00:00",
+  "master": "fastllm/docs/inference-p0-subplans-20261022.md",
+  "prompt_dir": "fastllm/docs/inference-p0-subplans-20261022",
+  "subplans": [
+    {
+      "id": "S00",
+      "title": "接管基线与权限冻结",
+      "prompt": "fastllm/docs/inference-p0-subplans-20261022/S00-prompt.md"
+    },
+    {
+      "id": "S01",
+      "title": "R1/T0 所有权与生命周期 CPU 反例模型",
+      "prompt": "fastllm/docs/inference-p0-subplans-20261022/S01-prompt.md"
+    },
+    {
+      "id": "S02",
+      "title": "D0 原生静态归属与 API 审计",
+      "prompt": "fastllm/docs/inference-p0-subplans-20261022/S02-prompt.md"
+    },
+    {
+      "id": "S03",
+      "title": "F1a bounded staging 原语与开关 CPU 实现",
+      "prompt": "fastllm/docs/inference-p0-subplans-20261022/S03-prompt.md"
+    },
+    {
+      "id": "S04",
+      "title": "F1a GPU9 compact-copy 原生接入",
+      "prompt": "fastllm/docs/inference-p0-subplans-20261022/S04-prompt.md"
+    },
+    {
+      "id": "S05",
+      "title": "F1a host/T0 集成验证",
+      "prompt": "fastllm/docs/inference-p0-subplans-20261022/S05-prompt.md"
+    },
+    {
+      "id": "S06",
+      "title": "F1a 构建与 16K CUDA 正确性",
+      "prompt": "fastllm/docs/inference-p0-subplans-20261022/S06-prompt.md"
+    },
+    {
+      "id": "S07",
+      "title": "F2 唯一归属只读复核",
+      "prompt": "fastllm/docs/inference-p0-subplans-20261022/S07-prompt.md"
+    },
+    {
+      "id": "S08",
+      "title": "F2 草稿 KV 容量策略源码与 CPU 几何",
+      "prompt": "fastllm/docs/inference-p0-subplans-20261022/S08-prompt.md"
+    },
+    {
+      "id": "S09",
+      "title": "F2 16K 单变量正确性与分配证据",
+      "prompt": "fastllm/docs/inference-p0-subplans-20261022/S09-prompt.md"
+    },
+    {
+      "id": "S10",
+      "title": "F1b generation/slot CPU 模型",
+      "prompt": "fastllm/docs/inference-p0-subplans-20261022/S10-prompt.md"
+    },
+    {
+      "id": "S11",
+      "title": "F1b 原生影子槽与联合 checkpoint",
+      "prompt": "fastllm/docs/inference-p0-subplans-20261022/S11-prompt.md"
+    },
+    {
+      "id": "S12",
+      "title": "F3 peer/staged 路径审计与可选修法",
+      "prompt": "fastllm/docs/inference-p0-subplans-20261022/S12-prompt.md"
+    },
+    {
+      "id": "S13",
+      "title": "F4 draft overlap 与联合 checkpoint",
+      "prompt": "fastllm/docs/inference-p0-subplans-20261022/S13-prompt.md"
+    },
+    {
+      "id": "S14",
+      "title": "F5 frequency 只读/产品决策",
+      "prompt": "fastllm/docs/inference-p0-subplans-20261022/S14-prompt.md"
+    },
+    {
+      "id": "S15",
+      "title": "F6 probe/guard 维护",
+      "prompt": "fastllm/docs/inference-p0-subplans-20261022/S15-prompt.md"
+    },
+    {
+      "id": "S16",
+      "title": "最终 16K 矩阵与唯一 100K",
+      "prompt": "fastllm/docs/inference-p0-subplans-20261022/S16-prompt.md"
+    },
+    {
+      "id": "S17",
+      "title": "交接与状态封存",
+      "prompt": "fastllm/docs/inference-p0-subplans-20261022/S17-prompt.md"
+    }
+  ],
+  "source_status": "R0 tools only; R1/T0 not passed; F1a-F5 native not started",
+  "pivot": "logs/p0-f1a-implementation-20261022T025213Z-b7060fb2/USER-PIVOT-PLAN-ONLY.json"
+}

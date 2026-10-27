@@ -1,0 +1,80 @@
+{
+  "created_utc": "2026-10-22T08:03:43.530501+00:00",
+  "S01": {
+    "state": "PASS_CPU_REVIEW_ACCEPTED",
+    "accepted_revision": 3,
+    "review": "/mnt/nvme/LLM/0925/logs/p0-s01-r3-main-review-20261022T075524Z-87df5c24/REVIEW-DECISION.json",
+    "sha256": "d7a9dfcb80c37cf9b018ce695661f91905207a810ca3640c54dacac8d0ea19d1",
+    "executor_index": "/mnt/nvme/LLM/0925/logs/p0-s01-r3-20261022T073458Z-87d99637/HANDOFF-INDEX.json",
+    "executor_sha256": "949d5a2e9d62644ab6e9fb13116fb04beb5a45f285472a4c4e4cbe47b3f4d732",
+    "next": "V2-S02 source/staticCPU only"
+  },
+  "S02": {
+    "allowed": true,
+    "state": "R3_SOURCE_REVIEW_ACCEPTED",
+    "review": {
+      "path": "/mnt/nvme/LLM/0925/logs/p0-s02-r3-main-review-20261022T134040Z-087d914f/REVIEW-DECISION.json",
+      "bytes": 3315,
+      "sha256": "d0269a98fe64212b5508eb83c0cd4b9877944ea2520847bce43c5aeb98fc76a5"
+    },
+    "executor_index": {
+      "path": "/mnt/nvme/LLM/0925/logs/p0-s02-r3-20261022T124951Z-9f3c2a/HANDOFF-INDEX.json",
+      "bytes": 9005,
+      "sha256": "745840fa29e76864be3c4a19f977da45a433e171d6f61141a4ebcedc45ddb549"
+    }
+  },
+  "S03": {
+    "allowed": true,
+    "state": "PASS_BUILD_REVIEW_ACCEPTED",
+    "review": {
+      "path": "/mnt/nvme/LLM/0925/logs/p0-s02-r3-supp-main-review-20261022T144307Z-073a9780/REVIEW-DECISION.json",
+      "bytes": 4420,
+      "sha256": "b499a63f3f4854367c34fa70335fff263b0e97cedac7a15109662683425264df"
+    },
+    "executor_receipt": {
+      "path": "/mnt/nvme/LLM/0925/logs/p0-s02-r3-supp-20261022T143058Z-860aae02/RESULT.s03-r4.json",
+      "bytes": 6217,
+      "sha256": "f900468839e2a53ada7aa7abf411046e91a06965e4f6058af31dcf4571f0ca79"
+    },
+    "library_sha256": "3ea55a8cb67e3e0c052fefdad0447b185534c921e50b9e2621da33f6199aff50",
+    "repeat_current_package_required": false
+  },
+  "bridge": "persisted_files_only",
+  "updated_utc": "2026-10-22T15:04:46.167611+00:00",
+  "execution_mode": "CONTINUOUS_SOURCE_BUILD_CPU",
+  "continuous_contract": {
+    "path": "/mnt/nvme/LLM/0925/logs/p0-s02-r2-main-review-20261022T122023Z-c9f0a41/CONTINUOUS-EXECUTION-CONTRACT.md",
+    "bytes": 8217,
+    "sha256": "e73cbf5b4510b60b579be977396c1bb40a5bdca9b3ca0787bc3f7750a0870d74"
+  },
+  "manual_parent_per_card_wait": false,
+  "S04": {
+    "allowed": false,
+    "state": "BOUNDED_OBSERVATION_PRECONDITIONS_REQUIRED",
+    "source_observation_preparation_allowed": true,
+    "build_cpu_after_source_changes_allowed": true,
+    "work_order": {
+      "path": "/mnt/nvme/LLM/0925/logs/p0-s02-r3-supp-main-review-20261022T144307Z-073a9780/OBSERVABILITY-CONTINUOUS-WORK-ORDER.md",
+      "bytes": 8245,
+      "sha256": "e2ea1a0e35b37f027f5e3a3b6d0bdf73e8da903953665e2aaba3d3fb01f2b707"
+    },
+    "runtime_model_gpu_service_ssd_authorized": false
+  },
+  "parallel_dispatch": {
+    "mode": "THREE_LANES_SINGLE_NATIVE_INTEGRATOR",
+    "original_executor_interrupt": false,
+    "task_board": {
+      "path": "/mnt/nvme/LLM/0925/logs/p0-s04-parallel-dispatch-20261022T150013Z-e86e432b/TASK-BOARD.json",
+      "bytes": 3415,
+      "sha256": "6011608015fd7b18fd627c994c3deca2f3aa704a5050bf2e74ba6427aea70136"
+    },
+    "contract": {
+      "path": "/mnt/nvme/LLM/0925/logs/p0-s04-parallel-dispatch-20261022T150013Z-e86e432b/OBSERVATION-FIELDS.contract.v1.json",
+      "bytes": 6723,
+      "sha256": "00adcf978faa780e2150f146666cd5551af3f2cbb3b1e4cc29f9ae5282c79739"
+    },
+    "native_writer": "A only",
+    "builders": "A only after source integration",
+    "runtime_authorized": false
+  }
+}

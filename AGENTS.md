@@ -1,3 +1,31 @@
+> **当前支持三路并行（不取消原窗口）**：原执行AI继续作为A=唯一native源码写入者+总集成，新增B=oracle/probe、C=runner/计划，各自在独占logs RUN工作。按[并行派工](/mnt/nvme/LLM/0925/logs/p0-s04-parallel-dispatch-20261022T150013Z-e86e432b/PARALLEL-DISPATCH.md)和[字段合同](/mnt/nvme/LLM/0925/logs/p0-s04-parallel-dispatch-20261022T150013Z-e86e432b/OBSERVATION-FIELDS.contract.v1.json)交文件+SHA，B/C不能改共享源码/构建；最终merge/SM75 jobs30/实际Data CPU由A串行。普通错误自行修复，仅已有硬停/完成到runtime授权边界交主审。原任务继续，GPU/服务/模型/SSD运行权限不增加。
+
+> **最新补证主审门禁**：S03已由真实0/0执行与30/30 CPU正式接受；runner A=0/B=1修复接受，旧包不再重测。S04尚缺五项观测并存在oracle漏判，不能授权即跑。原执行AI在同一会话按[限定连续观测工单](/mnt/nvme/LLM/0925/logs/p0-s02-r3-supp-main-review-20261022T144307Z-073a9780/OBSERVABILITY-CONTINUOUS-WORK-ORDER.md)完成本功能最小观测→CPU负例→源变更后SM75增量/CPU→新计划，不逐卡等主审；该范围早已授权。实际GPU/服务/模型/SSD/生产仍未授权。文件与SHA是唯一交接依据，下方旧阶段横幅保留历史。
+
+> **最新 R3 主审续接（覆盖下方旧阶段状态）**：S02-R3 源码/CPU协议范围接受；已核最终SM75包与30/30 CPU原始输出。S03仅补真实执行before/after/exit，S04修runner开关传递与具体计划，原子AI在同一会话按[续接工单](/mnt/nvme/LLM/0925/logs/p0-s02-r3-main-review-20261022T134040Z-087d914f/CONTINUE-WORK-ORDER.md)连续完成，不逐项等主审。原runner会剥掉FASTLLM_SNAPSHOT_COPY_BATCHED_ASYNC，须CPU检查effective env off/on。GPU/服务/模型/SSD运行仍未授权；文件与SHA为唯一交接依据。
+
+> **当前执行方式：连续推进（用户 2026-10-22 最新指令，覆盖下方旧逐卡停点）**：原执行 AI 按[连续合同](/mnt/nvme/LLM/0925/logs/p0-s02-r2-main-review-20261022T122023Z-c9f0a41/CONTINUOUS-EXECUTION-CONTRACT.md)及[工单](/mnt/nvme/LLM/0925/logs/p0-s02-r2-main-review-20261022T122023Z-c9f0a41/S02-REPAIR-THEN-S03-WORK-ORDER.md)，在同一会话完成 S02 修正→静态验收→自动 S03 SM75构建/实际Data CPU回归→准备 S04 具体运行计划。普通局部源码/编译/测试/证据问题自行修复，不逐卡等待主审回复。只有合同硬停/真正受阻或授权目标完成才返回 HANDOFF_INDEX+SHA；文件仍是唯一交接依据。R2原候选需修 F01–F05，未称通过；GPU/模型请求/服务/SSD运行/生产仍需本次明确授权。旧“每卡做完停/必须主审另给ALLOW_S03”不再约束这条连续链，验收硬条件不降低。
+
+> **最新 S02 主审门禁（2026-10-22）**：S02 revision1 主审决定为 `REJECT_S03_NEEDS_S02_REVISION2`；S03 构建/服务/CUDA/模型/GPU 均禁止。唯一允许动作是 [S02 revision2 修正工单](/mnt/nvme/LLM/0925/logs/p0-s02-main-review-20261022T094140Z-6e472255/S02-REVISION2-WORK-ORDER.md)，唯一交接入口是 [主审 HANDOFF-INDEX](/mnt/nvme/LLM/0925/logs/p0-s02-main-review-20261022T094140Z-6e472255/HANDOFF-INDEX.json)，以该清单的实际 SHA 为准。阻断点：`qwen3_5.cpp:10929–10954` 在 `mtpCacheMutex` 内等待/打包；必须先修 S02-R2 并经独立主审，不能凭旧 `SOURCE_READY` 进入 S03。
+
+> **最新门禁：S01 revision3已独立主审通过，decision=ALLOW_S02。** [主审决定](/mnt/nvme/LLM/0925/logs/p0-s01-r3-main-review-20261022T075524Z-87df5c24/REVIEW-DECISION.json)（SHA `d7a9dfcb80c37cf9b018ce695661f91905207a810ca3640c54dacac8d0ea19d1`）绑定新版RESULT/两次ACCEPTANCE/CPU源码；下一步只执行[S02源码提示词](/mnt/nvme/LLM/0925/logs/p0-s01-r3-main-review-20261022T075524Z-87df5c24/S02-TASK-PROMPT.md)并按[固定汇报合同](/mnt/nvme/LLM/0925/logs/p0-s01-r3-main-review-20261022T075524Z-87df5c24/S02-REPORT-CONTRACT.md)落盘。S02尚未实施/审查，S03构建仍未放行；S01仅抽象CPU证明，旧revision1/2拒绝和START为历史。文件是唯一交接依据。
+
+> **最新S01主审门禁：revision2仍未通过，S02禁止开始。** 超时保活已修复，oracle仍漏Ready-before-terminal/重复accepted ID/terminal-before-acceptance；另有RESULT字段与manifest问题。[下一轮限定修正工单](docs/inference-p0-subplans-v2-20261022/S01-REVISION3-WORK-ORDER.md)。本轮只复审/落盘，不实施revision3；交接只认文件与SHA，旧revision1/2工单状态为历史。
+
+## 落盘文件是唯一交接依据（强制，用户2026-10-22指定）
+
+- 主AI与子AI、不同窗口或不同会话之间，**只以已经落盘且SHA可核验的文件交接**；聊天、自评“已完成/PASS”、工具窗口文字、记忆和START声明不能代替文件证据。
+- 执行AI必须实时落盘完整命令/环境/输入与源码SHA、修改前后diff、原始stdout/stderr、退出码、逐case expected/actual、原始事件、失败/取消/超时、资源余额和未决项；先actions fsync后执行，记录失败停止相关动作，不补造历史。
+- 每次修正用全新排他RUN和revision，输出/证据标签排他，禁止覆盖旧RESULT、测试证据、日志与失败。不可恢复的历史证据必须明确列为损失，不重演冒充原记录。
+- 每次交接必须有HANDOFF-INDEX.json：列任务/卡号/revision、真实状态、全部必需产物路径/大小/SHA、未做/失败/未决、下一步及授权范围；附RESULT、ACCEPTANCE、逐case原始证据、MANIFEST和完整FINAL-REPORT。
+- 主审只按交接清单读取并核验实际文件、SHA、前置门禁和原始结果；文件缺失、SHA不符、case缺失/跳过或证据不足不得放行。子AI最终聊天只提供HANDOFF-INDEX路径和SHA，不用聊天补充文件里没有的结果。
+- 自评PASS不等主审放行。S01 revision3现已由独立主审落盘ALLOW_S02（见最新门禁GATES.json及其决定SHA），只允许下一位按V2-S02做源码/静态CPU契约；S02未实施/审查，S03及构建/服务/模型/GPU仍未放行。旧revision1/2拒绝记录作为历史保留。
+- 本规则只确定交接和验证纪律，不扩大任何源码、构建、服务、模型或GPU运行授权。性能/正确性/生产状态分开，未验证明确写未验证。
+
+> **最新逐卡调度：** [V2逐卡方案与提示词](docs/inference-p0-subplans-v2-20261022.md)；每次只做用户委派的一张，下一步V2-S01。已拆25主线+4可选+3按需卡，含详细实现/验收硬条件/提示词；本次未执行任何原生/构建/GPU卡，旧S00–S17编号不同。
+
+> **2026-10-22 10:29 实施交接，覆盖下面所有旧状态横幅。** [唯一当前交接](docs/inference-p0-handoff-20261022.md) · [完整实施提示词](docs/inference-p0-implementation-next-window-20261022.md) · [方案](docs/inference-p0-fix-plan-20261022.md) · [设计](docs/inference-p0-implementation-design-20261022.md)。已先修方案落盘；工具6+37项CPU通过，R1/T0只有START声明未实现/未跑，原生F1–F5未开始。最新只读8080/PID199343/lib632872ac，GPU5–9空闲，每次重核；无新构建/启停/部署/模型/GPU验收。旧12.3%改完整窗13.2133668%。下方旧时点PID/取消归因/入口不再执行，项目技能、30线程SM75、目录、留痕和观测规则继续有效。
+
 > **2026-10-22 08:05 最新交接（覆盖本页旧横幅）：** [P0 交接](docs/inference-p0-handoff-20261021.md) §17 · [新窗口提示词](docs/inference-p0-next-window-prompt-20261022.md)。块尾 L1 登记（100K 时 452 ms/块）已移到后台线程（工作区未提交、未部署），16K 实测块尾 ~1 ms；剩余每块 8–10% 空档未归因；100K 两次都在 90.75 s 被服务端取消（未定位）。生产 8080 仍是 quiet-idle（PID 6591 / lib 26bd43c2）；5–9 已停。HEAD 65704d6c+文档提交，master 5aeae878，57 项删除未暂存。
 
 > **2026-10-21 22:40 最新交接（覆盖本页旧横幅）：** [P0 交接](docs/inference-p0-handoff-20261021.md) · [新窗口提示词](docs/inference-p0-next-window-prompt-20261021.md)。仅“中断后仍计算/排队”已修（7fa8550d，5–9 实测）；半路卡死、GPU 100↔0 未修好。已加诊断（每线程CPU%、[ckpt] 打点）与 idle_sample 静音（9dbcf483）。推荐部署包 `build/quiet-idle-20261021T2225Z/production`（lib 2b50db0e）；生产 0–4 于 22:04 由用户自行部署 `inference-p0`（lib 9ec03805，PID 516524）。HEAD 以 git log -1 为准；master 5aeae878 未动，57 项删除未暂存。
