@@ -608,7 +608,7 @@ namespace fastllm {
         if (dicts.find(handleId) != dicts.end()) {
             if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off)
                 FastllmEvent("lifecycle", handleId, "native_context_cleanup_begin",
-                             "ending=%d abort_requested=%d", dicts[handleId]->isEnding, dicts[handleId]->isAbort);
+                             "ending=%d abort_requested=%d", dicts[handleId]->isEnding, int(dicts[handleId]->isAbort.load(std::memory_order_acquire)));
             delete dicts[handleId];
             dicts.erase(handleId);
             if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off)
