@@ -1,0 +1,47 @@
+{
+  "build_receipt": {
+    "path": "/mnt/nvme/LLM/0925/logs/p0-s04-lane-a-r9-20261023T104500Z-audit-recovery/BUILD-RECEIPT.json",
+    "bytes": 4185,
+    "sha256": "d6d2d8a4d7fb6c16a2a842f6d9f1fe7682062231bf7b0ec40b3e771dceb724ac"
+  },
+  "cpu_acceptance": {
+    "path": "/mnt/nvme/LLM/0925/logs/p0-s04-lane-a-r9-20261023T104500Z-audit-recovery/CPU-ACCEPTANCE.json",
+    "bytes": 5502,
+    "sha256": "380ec694a079a63211724bfa3846a700bc5434b112215afcb2016fc55f760d3f"
+  },
+  "raw_index": {
+    "path": "/mnt/nvme/LLM/0925/logs/p0-s04-lane-a-r9-20261023T104500Z-audit-recovery/CPU-RAW-INDEX.json",
+    "bytes": 3925,
+    "sha256": "623019dd78dd3eeb70d58053ef547d7962ba23e148846028f4b93d50ff92ecd1"
+  },
+  "source_freeze": {
+    "path": "/mnt/nvme/LLM/0925/logs/p0-s04-lane-a-r9-20261023T104500Z-audit-recovery/source-freeze-r10-v1/HANDOFF-INDEX.json",
+    "bytes": 5128,
+    "sha256": "efbd6bc73edda42aa6fabf90383e2b992d8ace1dc3be6fd937849cf8cfea3e08"
+  },
+  "root_static_decision": {
+    "path": "/mnt/nvme/LLM/0925/logs/p0-s04-root-recovery-20261023T114150Z-56d99d0b/R10-ROOT-DECISION.json",
+    "bytes": 1715,
+    "sha256": "96597859ed5b7988f36564a9779df2d250909e733c1db03d7450c31c9fa7243a"
+  },
+  "b_tool_seal": {
+    "path": "/mnt/nvme/LLM/0925/logs/p0-s04-lane-b-20261023T-gpt61-high-retry4/final20/seal-v2/HANDOFF-INDEX.json",
+    "bytes": 5008,
+    "sha256": "520a3bbe8e58fdbee1c7c17099888159ed2cb32100d1a559e24f7e3f8d8329d8"
+  },
+  "b_actual_primitive": {
+    "path": "/mnt/nvme/LLM/0925/logs/p0-s04-lane-b-20261023T-gpt61-high-retry4/primitive-bridge-v1/HANDOFF-INDEX.json",
+    "bytes": 6019,
+    "sha256": "c8ff8b40fdef3bd3489961562374cc3e2bcb262dad65bedc05b604771f27d576"
+  },
+  "c_binding": {
+    "path": "/mnt/nvme/LLM/0925/logs/p0-s04-c-final20-bind-20261023T123714Z-c7d9ebbe/HANDOFF-INDEX.json",
+    "bytes": 5496,
+    "sha256": "132bcf6416090553b4021ae05dd6db63103834a218098b0c2158ff4229739f17"
+  },
+  "merged_plan": {
+    "path": "/mnt/nvme/LLM/0925/logs/p0-s04-lane-a-r9-20261023T104500Z-audit-recovery/integration-r10-v2/S04-EXECUTION-PLAN.v3.json",
+    "bytes": 56864,
+    "sha256": "b0ca50f08ed36c1576de9187f4ff8405673c35ce988ef8b88c8fd6b393e3f86d"
+  }
+}

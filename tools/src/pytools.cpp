@@ -993,6 +993,59 @@ extern "C" {
         if (publicRequestId == nullptr || publicRequestId[0] == '\0') return;
         fastllm::UnregisterFastllmPublicRequestId(
             static_cast<uint64_t>(static_cast<int64_t>(handleId)), publicRequestId);
+    DLL_EXPORT void unregister_request_observation_checked_llm_model(
+            int, int handleId, const char *publicId) {
+        if (publicId) fastllm::UnregisterFastllmPublicRequestId(
+            static_cast<uint64_t>(handleId), publicId);
+    }
+
+    // Independent diagnostic evidence: no model lookup, status lock, cache
+    // sampling or GPU call is allowed in this ABI, even if those are blocked.
+    DLL_EXPORT bool get_request_diagnostics_llm_model(
+            int modelId, int handleId, const char *publicId, char *buffer, int capacity) {
+        (void)modelId;
+        if (publicId == nullptr || buffer == nullptr || capacity <= 0) return false;
+        buffer[0] = '\0';
+        try {
+            fastllm::RequestDiagnosticFields fields;
+            if (!fastllm::ReadRequestDiagnostics(uint64_t(handleId), publicId, fields)) return false;
+            std::string result;
+            for (const auto &field : fields) result += field.first + "=" + field.second + "\n";
+            if (result.size() >= static_cast<size_t>(capacity)) return false;
+            std::memcpy(buffer, result.c_str(), result.size() + 1);
+            return true;
+        } catch (...) { buffer[0] = '\0'; return false; }
+    }
+
+    DLL_EXPORT bool get_request_status_llm_model(
+            int modelId, int handleId, const char *publicId, char *buffer, int capacity) {
+        if (!publicId || !buffer || capacity <= 0) return false;
+        try {
+            const auto begin = fastllm::RequestStatusNowNs();
+            fastllm::RequestStatusFields before, fields;
+            if (!fastllm::ReadRequestStatus(static_cast<uint64_t>(handleId), publicId, before))
+                return false;
+            auto model = models.GetModel(modelId);
+            auto cache = model->GetCacheCapacityObservation();
+            if (!fastllm::ReadRequestStatus(static_cast<uint64_t>(handleId), publicId, fields) ||
+                fields["native_generation"] != before["native_generation"]) return false;
+            fields.insert(cache.begin(), cache.end());
+            fields["snapshot_begin_ns"] = std::to_string(begin);
+            fields["snapshot_end_ns"] = std::to_string(fastllm::RequestStatusNowNs());
+            fields["snapshot_timestamp_utc"] = fastllm::RequestStatusWallTimestamp(fastllm::RequestStatusWallNs());
+            fields["snapshot_phase_consistency"] =
+                fields["phase_revision"] == before["phase_revision"] ? "stable" : "changed_during_capacity_sample";
+            fields["phase_before_capacity"] = before["phase"];
+            fields["native_model_id"] = std::to_string(modelId);
+            std::string encoded;
+            for (const auto &field : fields) {
+                if (!encoded.empty()) encoded += " ";
+                encoded += field.first + "=" + field.second;
+            }
+            if (encoded.size() >= static_cast<size_t>(capacity)) return false;
+            std::memcpy(buffer, encoded.c_str(), encoded.size() + 1);
+            return true;
+        } catch (const std::exception &) { return false; }
     }
 
     DLL_EXPORT unsigned long long next_fastllm_observation_seq() {

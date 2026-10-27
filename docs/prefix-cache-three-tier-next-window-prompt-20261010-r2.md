@@ -1,3 +1,5 @@
+> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
+
 你接手 `ssh sy@192.168.3.10` 上的唯一源码 `/mnt/nvme/LLM/0925/fastllm`，继续完成 Qwen3.5 L1 GPU / L2 主机 / L3 SSD 前缀缓存可运行成品。用户已授权任务范围修复、实时 SSH、子代理和 GPU0–4/5–9 并行；不需重新申请。
 
 先完整读取 `AGENTS.md`、`AGENT_HANDOFF.md`、`LIMITS.md`、`SSD_CACHE_REWRITE_PLAN.md`、`EXPERIENCE.md`、`docs/prefix-cache-three-tier-contract.md`、`docs/prefix-cache-three-tier-handoff-20261010.md`、`docs/prefix-cache-three-tier-handoff-20261010-r2.md` 和本文件。同步证明在 `/mnt/nvme/LLM/0925/handoff-three-tier-20261010-f6dfcd42/sync-result.json` 与 `source-sync-verification.json`；旧 index/evidence 指纹必须保持，不得整批提交旧 index。

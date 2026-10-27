@@ -752,7 +752,11 @@ add_library(fastllm OBJECT
             )
 # Compile the core once for executables and the Python shared library.
 set_target_properties(fastllm PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_link_libraries(fastllm PUBLIC ${FASTLLM_LINKED_LIBS})
+target_link_libraries(fastllm PUBLIC ${FASTLLM_LINKED_LIBS} ${CMAKE_DL_LIBS})
+option(FASTLLM_DIAGNOSTIC_SYMBOLS "Keep C++ line information for offline diagnostic address symbolization" OFF)
+if (FASTLLM_DIAGNOSTIC_SYMBOLS AND NOT MSVC)
+    target_compile_options(fastllm PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-g1>)
+endif()
 if (FASTLLM_CUDA_SM90_SOURCES)
     target_link_libraries(fastllm INTERFACE $<TARGET_OBJECTS:fastllm_cuda_sm90>)
 endif()
@@ -2317,15 +2321,20 @@ endif()
 
 add_library(fastllm_tools SHARED tools/src/pytools.cpp)
 target_link_libraries(fastllm_tools PRIVATE fastllm)
+if (FASTLLM_DIAGNOSTIC_SYMBOLS AND NOT MSVC)
+    target_compile_options(fastllm_tools PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-g1>)
+endif()
 
 # Python serving changes must reach the packaged tools directory even when the
 # native fastllm_tools shared library is already up to date.  Keep the
 # P-State controller and its server integration as explicit build outputs.
 set(FASTLLM_PSTATE_PYTOOLS_DIR "${CMAKE_BINARY_DIR}/tools/ftllm")
 set(FASTLLM_PSTATE_PYTOOLS_OUTPUTS
+    "${FASTLLM_PSTATE_PYTOOLS_DIR}/llm.py"
     "${FASTLLM_PSTATE_PYTOOLS_DIR}/server.py"
     "${FASTLLM_PSTATE_PYTOOLS_DIR}/pstate_controller.py"
     "${FASTLLM_PSTATE_PYTOOLS_DIR}/request_progress.py"
+    "${FASTLLM_PSTATE_PYTOOLS_DIR}/request_diagnostics.py"
     "${FASTLLM_PSTATE_PYTOOLS_DIR}/terminal_colorizer.py"
     "${FASTLLM_PSTATE_PYTOOLS_DIR}/openai_server/fastllm_completion.py")
 add_custom_command(
@@ -2333,11 +2342,17 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E make_directory "${FASTLLM_PSTATE_PYTOOLS_DIR}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${FASTLLM_PSTATE_PYTOOLS_DIR}/openai_server"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/llm.py"
+            "${FASTLLM_PSTATE_PYTOOLS_DIR}/llm.py"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/server.py"
             "${FASTLLM_PSTATE_PYTOOLS_DIR}/server.py"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/pstate_controller.py"
             "${FASTLLM_PSTATE_PYTOOLS_DIR}/pstate_controller.py"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/request_diagnostics.py"
+            "${FASTLLM_PSTATE_PYTOOLS_DIR}/request_diagnostics.py"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/request_progress.py"
             "${FASTLLM_PSTATE_PYTOOLS_DIR}/request_progress.py"
@@ -2348,9 +2363,11 @@ add_custom_command(
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/openai_server/fastllm_completion.py"
             "${FASTLLM_PSTATE_PYTOOLS_DIR}/openai_server/fastllm_completion.py"
     DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/llm.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/server.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/pstate_controller.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/request_progress.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/request_diagnostics.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/terminal_colorizer.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools/openai_server/fastllm_completion.py")
 add_custom_target(fastllm_pstate_pytools_copy
@@ -2381,8 +2398,15 @@ endif()
 if (USE_IVCOREX)
     set(BUILD_INFO_USE_IVCOREX "true")
 endif()
+# Provenance is recorded at configure time; runtime does not invoke Git.
+execute_process(COMMAND git rev-parse HEAD WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                OUTPUT_VARIABLE FASTLLM_BUILD_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if (NOT FASTLLM_BUILD_COMMIT)
+    set(FASTLLM_BUILD_COMMIT "unknown")
+endif()
+string(TIMESTAMP FASTLLM_BUILD_CONFIGURED_UTC "%Y-%m-%dT%H:%M:%SZ" UTC)
 file(WRITE ${CMAKE_BINARY_DIR}/build_info.json
-"{\n  \"USE_CUDA\": ${BUILD_INFO_USE_CUDA},\n  \"USE_ROCM\": ${BUILD_INFO_USE_ROCM},\n  \"USE_NUMAS\": ${BUILD_INFO_USE_NUMAS},\n  \"USE_TFACC\": ${BUILD_INFO_USE_TFACC},\n  \"USE_TOPS\": ${BUILD_INFO_USE_TOPS},\n  \"USE_IVCOREX\": ${BUILD_INFO_USE_IVCOREX}\n}\n")
+"{\n  \"source_commit\": \"${FASTLLM_BUILD_COMMIT}\",\n  \"configured_utc\": \"${FASTLLM_BUILD_CONFIGURED_UTC}\",\n  \"cuda_architectures\": \"${CMAKE_CUDA_ARCHITECTURES}\",\n  \"USE_CUDA\": ${BUILD_INFO_USE_CUDA},\n  \"USE_ROCM\": ${BUILD_INFO_USE_ROCM},\n  \"USE_NUMAS\": ${BUILD_INFO_USE_NUMAS},\n  \"USE_TFACC\": ${BUILD_INFO_USE_TFACC},\n  \"USE_TOPS\": ${BUILD_INFO_USE_TOPS},\n  \"USE_IVCOREX\": ${BUILD_INFO_USE_IVCOREX}\n}\n")
 
 if (${CMAKE_HOST_WIN32})
     add_custom_command(

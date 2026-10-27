@@ -11,6 +11,8 @@
 #include <mutex>
 #include <string>
 #include <atomic>
+#include "utils/request_status.h"
+#include "utils/request_diagnostics.h"
 
 namespace fastllm {
 
@@ -46,15 +48,6 @@ inline bool FastllmObservabilityUserEnabled() {
 
 inline bool FastllmObservabilityDebugEnabled() {
     return GetFastllmObservabilityMode() == FastllmObservabilityMode::Debug;
-}
-
-inline std::atomic<uint64_t> &FastllmObservationSequence() {
-    static std::atomic<uint64_t> sequence{0};
-    return sequence;
-}
-
-inline uint64_t FastllmNextObservationSequence() {
-    return FastllmObservationSequence().fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
 inline uint64_t FastllmObservationTimestampNs() {
@@ -102,6 +95,32 @@ inline void RegisterFastllmPublicRequestId(uint64_t nativeHandle, const char *pu
 
 inline void UnregisterFastllmPublicRequestId(uint64_t nativeHandle, const char *expectedPublicId = nullptr) {
     UnregisterFastllmObservedPublicRequestId(nativeHandle, expectedPublicId);
+    std::lock_guard<std::mutex> guard(FastllmPublicRequestIdsMutex());
+    FastllmPublicRequestIds()[nativeHandle] = publicId;
+    if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off)
+        RegisterRequestStatus(nativeHandle, publicId);
+    RegisterRequestDiagnostics(nativeHandle, publicId);
+}
+
+inline void BeginFastllmNativeRequest(uint64_t nativeHandle) {
+    std::lock_guard<std::mutex> guard(FastllmPublicRequestIdsMutex());
+    FastllmPublicRequestIds().erase(nativeHandle);
+    CreateRequestStatus(nativeHandle);
+    CreateRequestDiagnostics(nativeHandle);
+}
+inline void UnregisterFastllmPublicRequestId(uint64_t nativeHandle, const std::string &publicId = {}) {
+    std::lock_guard<std::mutex> guard(FastllmPublicRequestIdsMutex());
+    const auto it = FastllmPublicRequestIds().find(nativeHandle);
+    if (it == FastllmPublicRequestIds().end() || (!publicId.empty() && it->second != publicId)) return;
+    const bool canRemove = DetachRequestStatus(nativeHandle, publicId);
+    DetachRequestDiagnostics(nativeHandle, publicId);
+    if (!canRemove) return;
+    FastllmPublicRequestIds().erase(it);
+    RemoveRequestStatus(nativeHandle, publicId);
+}
+inline void EndFastllmNativeRequest(uint64_t handle) {
+    CloseRequestDiagnostics(handle);
+    if (CloseRequestStatus(handle)) UnregisterFastllmPublicRequestId(handle);
 }
 
 inline std::string FastllmPublicRequestId(uint64_t nativeHandle) {
@@ -170,6 +189,20 @@ inline std::mutex &FastllmObservationEventMutex() {
 inline void FastllmWriteEvent(const char *category, uint64_t requestId,
                              const std::string &publicId, const char *event,
                              const char *format, va_list args) {
+inline void FastllmEvent(const char *category, uint64_t requestId,
+                         const char *event, const char *format = nullptr, ...) {
+    if (GetFastllmObservabilityMode() == FastllmObservabilityMode::Off) return;
+    if (event != nullptr) {
+        const std::string name(event);
+        if (name == "vision_encode_begin") SetRequestStatusPhase(requestId, "vision", "vision_encode_begin");
+        else if (name == "vision_encode_end") SetRequestStatusPhase(requestId, "preparing", "vision_encode_end");
+        else if (name == "cache_restore_begin") SetRequestStatusPhase(requestId, "cache_restore", "cache_restore_begin");
+    }
+    // User is a terminal projection of the complete debug/raw stream.
+    const std::string publicId = FastllmPublicRequestId(requestId);
+    RequestStatusFields identity;
+    ReadRequestStatus(requestId, publicId, identity);
+    std::lock_guard<std::mutex> guard(FastllmObservationOutputMutex());
     const uint64_t seq = FastllmNextObservationSequence();
     const uint64_t timestamp = FastllmObservationTimestampNs();
     const std::string wallTimestamp = FastllmObservationWallTimestamp();
@@ -182,6 +215,8 @@ inline void FastllmWriteEvent(const char *category, uint64_t requestId,
                  (unsigned long long)requestId,
                  (unsigned long long)requestId);
     if (!publicId.empty()) std::fprintf(stdout, " public_request=%s", publicId.c_str());
+    if (identity.count("native_generation"))
+        std::fprintf(stdout, " native_generation=%s", identity["native_generation"].c_str());
     std::fprintf(stdout, " event=%s",
                  event != nullptr ? event : "log");
     if (format != nullptr && format[0] != '\0') {

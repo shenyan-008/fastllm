@@ -13,7 +13,8 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE = ROOT.parent
-BUILD = WORKSPACE / "build/request-observability-20261016/host-probes/source-finder"
+BUILD = Path(os.environ.get("FASTLLM_SNAPSHOT_ACCEPTANCE_BUILD",
+    str(WORKSPACE / "build/request-observability-20261016/host-probes/source-finder")))
 LOGS = WORKSPACE / "logs"
 
 
@@ -133,6 +134,19 @@ int main() {
             &ctx, 256, -1, mtp, dflash, 1, 2, 4);
     };
     assert(find(text) == snapshot.get());
+    std::map<std::string,std::string> diagnostic;
+    assert(Qwen35FindLinearPrefixSnapshotLocked(&model,text.currentTokens,&text,128,-1,
+        false,false,1,2,4,&diagnostic)==nullptr);
+    assert(diagnostic.at("snapshot_reject_length")=="1");
+    diagnostic.clear();
+    auto changed=text;changed.currentTokens[7]++;
+    assert(Qwen35FindLinearPrefixSnapshotLocked(&model,changed.currentTokens,&changed,256,-1,
+        false,false,1,2,4,&diagnostic)==nullptr);
+    assert(diagnostic.at("snapshot_reject_token_prefix")=="1");
+    diagnostic.clear();
+    assert(Qwen35FindLinearPrefixSnapshotLocked(&model,text.currentTokens,&text,256,-1,
+        false,true,1,2,4,&diagnostic)==nullptr);
+    assert(diagnostic.at("snapshot_reject_dflash_state")=="1");
     ResponseContext image = text;
     image.multimodalInput["image_frames"] = 1;
     MultimodalPrefixSpan span; span.begin=256; span.end=320; span.digest.fill(7);

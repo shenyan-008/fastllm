@@ -473,6 +473,23 @@ if _unregister_request_observation_by_id is not None:
     _unregister_request_observation_by_id.argtypes = [
         ctypes.c_int, ctypes.c_int, ctypes.c_char_p]
     _unregister_request_observation_by_id.restype = None
+_unregister_request_observation_checked = getattr(
+    fastllm_lib, "unregister_request_observation_checked_llm_model", None)
+if _unregister_request_observation_checked is not None:
+    _unregister_request_observation_checked.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p]
+    _unregister_request_observation_checked.restype = None
+
+_get_request_status = getattr(fastllm_lib, "get_request_status_llm_model", None)
+if _get_request_status is not None:
+    _get_request_status.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p,
+                                    ctypes.c_void_p, ctypes.c_int]
+    _get_request_status.restype = ctypes.c_bool
+
+_get_request_diagnostics = getattr(fastllm_lib, "get_request_diagnostics_llm_model", None)
+if _get_request_diagnostics is not None:
+    _get_request_diagnostics.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p,
+                                        ctypes.c_void_p, ctypes.c_int]
+    _get_request_diagnostics.restype = ctypes.c_bool
 
 _next_observation_seq = getattr(fastllm_lib, "next_fastllm_observation_seq", None)
 if _next_observation_seq is not None:
@@ -3025,6 +3042,27 @@ class model:
             "output_tokens": output.value,
         }
 
+    def get_request_status(self, handle, public_request_id):
+        if _get_request_status is None or handle is None:
+            return None
+        buffer = ctypes.create_string_buffer(16384)
+        if not _get_request_status(self.model, handle, str(public_request_id).encode("utf-8"),
+                                   buffer, ctypes.sizeof(buffer)):
+            return None
+        return dict(item.split("=", 1) for item in buffer.value.decode("ascii").split()
+                    if "=" in item)
+
+    def get_request_diagnostics(self, handle, public_request_id):
+        # Independent native registry only: no normal status/capacity/model locks.
+        if _get_request_diagnostics is None or handle is None:
+            return None
+        buffer = ctypes.create_string_buffer(65536)
+        if not _get_request_diagnostics(self.model, handle,
+                str(public_request_id).encode("utf-8"), buffer, ctypes.sizeof(buffer)):
+            return None
+        return dict(item.split("=", 1) for item in buffer.value.decode("ascii").split()
+                    if "=" in item)
+
     def register_request_observation(self, handle, public_request_id):
         if _register_request_observation is not None:
             _register_request_observation(
@@ -3039,6 +3077,13 @@ class model:
         if public_request_id is not None:
             self.unregister_request_observation_by_id(handle, public_request_id)
             return
+    def unregister_request_observation_scoped(self, handle, public_request_id):
+        if _unregister_request_observation_checked is not None:
+            _unregister_request_observation_checked(
+                self.model, handle, str(public_request_id).encode("utf-8"))
+        # Do not erase an unverified reused handle when paired with an older ABI.
+
+    def unregister_request_observation(self, handle):
         if _unregister_request_observation is not None:
             _unregister_request_observation(self.model, handle)
 
@@ -3128,7 +3173,8 @@ class model:
                     pending_tokens.clear()
                 yield cur
 
-    async def stream_response_handle_async(self, handle, response_statistics = None):
+    async def stream_response_handle_async(self, handle, response_statistics = None,
+                                           on_native_context_released = None):
         import time
         is_prefill = True
         start_time = time.time()
@@ -3168,8 +3214,12 @@ class model:
                         yield ""
                     continue
                 is_prefill = False
-                capture_response_statistics()
                 if count <= -1:
+                    # The native fetch has already deleted this context. Retire
+                    # its API ownership before any buffered tail is yielded.
+                    # Never sample a bare handle again after native release.
+                    if on_native_context_released is not None:
+                        on_native_context_released()
                     if count == -2:
                         self._raise_prompt_too_long(handle)
                     if count == -3:
@@ -3182,6 +3232,7 @@ class model:
                             pass
                     break
 
+                capture_response_statistics()
                 # Decode at the original token boundaries and only coalesce
                 # the yielded text. This keeps byte-fallback handling and exact
                 # output text identical to the one-token streaming path.
@@ -3212,8 +3263,12 @@ class model:
                 count, ready_tokens = await asyncio.to_thread(fetch_ready_tokens)
                 if count == 0:
                     continue
-                capture_response_statistics()
                 if count <= -1:
+                    # The native fetch has already deleted this context. Retire
+                    # its API ownership before any buffered tail is yielded.
+                    # Never sample a bare handle again after native release.
+                    if on_native_context_released is not None:
+                        on_native_context_released()
                     if count == -2:
                         self._raise_prompt_too_long(handle)
                     if count == -3:
@@ -3226,6 +3281,7 @@ class model:
                         except:
                             pass
                     break
+                capture_response_statistics()
                 for token in ready_tokens:
                     ret += self._decode_fastllm_token(token)
                     if (self.save_history and

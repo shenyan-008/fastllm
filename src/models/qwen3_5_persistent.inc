@@ -260,6 +260,7 @@ class Qwen35PersistentCache {
         }
     };
     struct Job {
+        RequestDiagnosticToken diagnosticToken;
         // P3 模型 adapter：该检查点在协调器里的票据（准入成功才有意义）。
         fastllm::prefix_write::TicketId ticket;
         bool admitted = false;
@@ -335,6 +336,7 @@ class Qwen35PersistentCache {
     // Reuse the existing read worker. Tickets never contain a live context
     // pointer, so abort/timeout cannot race background payload reads.
     struct ReadTicket {
+        RequestDiagnosticToken diagnosticToken;
         DiskPrefixCache::Checkpoint candidate;
         Clock::time_point started = Clock::now(), lastProgress = started;
         Clock::time_point deadline;
@@ -1588,6 +1590,17 @@ public:
         }
         const uint64_t credits = coordinator ? coordinator->HostCreditsInUse() : 0;
         const uint64_t storeInflight = store ? store->InFlightBytes() : 0;
+        // An all-zero sample carries no information: during model load and idle serving it
+        // only floods the debug log (it used to print every ~500ms forever). Keep the sample
+        // whenever anything is actually in flight or a checkpoint is still outstanding.
+        if (queuedJobs == 0 && activeWorkers == 0 && credits == 0 && pinned == 0 &&
+            exportProtectedBytes == 0 && queuedStateBytes == 0 && poolInflight == 0 &&
+            d2Pending == 0 && d2Slots == 0 && storeInflight == 0 &&
+            admittedCheckpoints.load() == terminalCheckpoints.load() &&
+            expectedCheckpoints.load() == terminalCheckpoints.load() &&
+            degraded.load() == 0) {
+            return;
+        }
         PrefixCacheDebug("[Prefix SSD] ssd-watermark: event=idle_sample queued=%zu "
                          "working=%d host_credits=%llu pinned_gpu_bytes=%llu "
                          "export_protected_current_bytes=%llu queued_state_bytes=%zu "
@@ -1679,6 +1692,25 @@ public:
             // 有界短睡：醒来不判失败，回到循环顶部重新算条件。
             changed.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(kDrainPollMs)));
         }
+    }
+    Json CapacityObservation() const {
+        return store ? store->CapacityObservation() : Json::object{{"state", "disabled"}};
+    }
+    RequestStatusFields MemoryObservation() {
+        RequestStatusFields fields;
+        std::unique_lock<std::mutex> lock(mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return {{"ssd_writer_memory_state", "busy"}};
+        fields["ssd_writer_memory_state"] = "observed";
+        fields["ssd_queued_jobs"] = std::to_string(queuedJobs);
+        fields["ssd_working_jobs"] = std::to_string(activeWorkers);
+        fields["ssd_queued_state_bytes"] = std::to_string(queuedStateBytes);
+        fields["ssd_export_protected_bytes"] = std::to_string(exportProtectedBytes);
+        fields["ssd_export_contexts"] = std::to_string(exports.size());
+        fields["ssd_host_credit_bytes"] = std::to_string(coordinator ? coordinator->HostCreditsInUse() : 0);
+        fields["ssd_admitted_checkpoints"] = std::to_string(admittedCheckpoints.load());
+        fields["ssd_terminal_checkpoints"] = std::to_string(terminalCheckpoints.load());
+        fields["ssd_writer_sample_ns"] = std::to_string(RequestStatusNowNs());
+        return fields;
     }
     std::string Stats() const {
         Json capacity;
@@ -1879,10 +1911,14 @@ public:
         if (tier == PrefixCacheRestoreStatus::SSD) {
             FastllmEvent("cache", ctx->requestId, "cache_result",
                          "source_tier=L3 promoted_to=L1 source_tokens=%d effective_reused_tokens=%d "
-                         "lookup_ms=%.3f restore_ms=%.3f read_mib_s=%.3f restore_tokens_s=%.3f",
+                         "lookup_ms=%.3f restore_ms=%.3f read_mib_s=%.3f restore_tokens_s=%.3f "
+                         "read_ms=%.3f import_ms=%.3f restore_total_ms=%.3f "
+                         "verified_payload_bytes=%llu restore_ms_scope=import_l1_publish "
+                         "restore_timing_scope=ticket_start_through_import physical_io_state=not_measured",
                          segment.sourceTokens, segment.effectiveReusedTokens,
                          segment.lookupMs, segment.restoreMs, segment.readMiBS,
-                         segment.restoreTokensS);
+                         segment.restoreTokensS, status.readMs, status.restoreMs, status.totalMs,
+                         (unsigned long long)status.loadedBytes);
         } else if (segment.restoreMs > 0) {
             FastllmEvent("cache", ctx->requestId, "cache_result",
                          "source_tier=%s promoted_to=%s source_tokens=%d effective_reused_tokens=%d "
@@ -1924,12 +1960,17 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         std::fflush(stderr);
     };
     if (!ctx || !ctx->CanUsePagedPrefixCache() || !Qwen35LinearPrefixCacheEnabled()) return;
+    RequestDiagnosticOperation diagnosticCapture(ctx->requestId, "ssd_checkpoint_capture",
+        "Qwen35PersistentCache.Capture");
     const int length = snapshot->cachedLen, chunk = model->GetChunkedPrefillSize();
     if (length > ctx->inputTokens || chunk <= 0 || length % fastllm::GetPageLen()) return;
     if (!Ensure()) return;
     traceStage("enter");
     std::shared_ptr<ExportState> state;
-    { std::lock_guard<std::mutex> lock(mutex);
+    { RequestDiagnosticOperation diagnosticSlotLock(ctx->requestId, "ssd_capture_mutex_wait",
+          RequestDiagnosticResource("persistent.mutex", &mutex).c_str());
+      std::lock_guard<std::mutex> lock(mutex);
+      diagnosticSlotLock.Finish();
       if (gpuBudget.empty()) RefreshGpuBudget(); // Pools may appear after skip-warmup initialization.
       auto &slot = exports[ctx];
       auto makeSlot = [&]() {
@@ -1970,6 +2011,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
     // existing page/chunk geometry; never discard a completed prefill state.
     const bool checkpoint = true;
     Job job; job.state = state; job.length = length;
+    job.diagnosticToken = CaptureRequestDiagnosticToken(ctx->requestId);
     job.runtimeUsesPageKeys = ctx->PrefixCachePageKeys() != nullptr;
     job.hintWallNs = std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count());
@@ -1988,7 +2030,10 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
     struct RestoreDevice { int previous; ~RestoreDevice() { FastllmCudaSetDevice(previous); } } restore{previousDevice};
     try {
         traceStage("lock_wait");
+        RequestDiagnosticOperation diagnosticLock(ctx->requestId, "ssd_capture_mutex_wait",
+            RequestDiagnosticResource("persistent.mutex", &mutex).c_str());
         std::unique_lock<std::mutex> lock(mutex);   // B4-correct：等待 pin 时必须能 unlock（原 lock_guard）
+        diagnosticLock.Finish();
         traceStage("lock_held");
         // A-1（2026-10-04，本次改动）：**写盘门槛**——"只记值得记的"。
         // 位置：在拿到锁之后、TryAdmit 之前（此处尚未领票 ⇒ 直接 return 不会泄漏票据）。
@@ -2354,6 +2399,8 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
     uint64_t d2Submitted = 0;
     uint64_t d2Taken = 0;
     auto reserveWindowPinBudget = [&](const std::map<int,size_t> &need) {
+        RequestDiagnosticOperation diagnosticBudget(job.diagnosticToken,
+            "ssd_export_pin_budget_wait", RequestDiagnosticResource("persistent.changed", &changed).c_str());
         std::unique_lock<std::mutex> lock(mutex);
         for (const auto &entry : need) {
             const size_t budget = gpuBudget.count(entry.first) ? gpuBudget.at(entry.first) : 0;
@@ -2910,11 +2957,15 @@ void Qwen35PersistentCache::Work(size_t laneIndex) {
             job = std::move(laneQueues[laneIndex].front()); laneQueues[laneIndex].pop_front();
             --queuedJobs; ++activeWorkers;
         }
+        RequestDiagnosticOperation diagnosticJob(job.diagnosticToken, "ssd_export_worker",
+            "Qwen35PersistentCache.Export");
         bool failed = false;
         try {
             Check(buffer != nullptr,"ssd_pinned_allocation");
             Check(job.stateBytes <= HostLimit(), "ssd_snapshot_larger_than_host_budget");
             if (job.snapshot && coordinator) {
+                RequestDiagnosticOperation diagnosticAdmission(job.diagnosticToken,
+                    "ssd_coordinator_admission_wait", "prefix_write.Coordinator.TryAdmit");
                 for (;;) {
                     prefix_write::TicketId admitted;
                     const auto result = coordinator->TryAdmit(job.ticket,
@@ -2958,6 +3009,8 @@ void Qwen35PersistentCache::Work(size_t laneIndex) {
         }
         // 作业结束必须归还预算与槽位（成功/失败都一样，§7.2）。
         if (job.admitted && coordinator) {
+            RequestDiagnosticOperation diagnosticTerminal(job.diagnosticToken,
+                "ssd_coordinator_complete", "prefix_write.Coordinator.Complete");
             coordinator->Complete(job.ticket, failed ? fastllm::prefix_write::Terminal::Failed
                                                      : fastllm::prefix_write::Terminal::Committed);
             ++terminalCheckpoints;   // A2：本票已归还（成功/失败统一走 Terminal::*）
@@ -3059,6 +3112,8 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
     using Status = PrefixCacheRestoreStatus;
     if (!ctx || ctx->cacheLen || !ctx->CanUsePagedPrefixCache() ||
         !Qwen35LinearPrefixCacheEnabled()) return;
+    RequestDiagnosticOperation diagnosticPrepare(ctx->requestId, "prefix_cache_prepare",
+        "Qwen35PersistentCache.Prepare");
     auto &status = ctx->prefixRestore;
     if (status.phase == Status::Miss || status.phase == Status::Failed ||
         status.phase == Status::TimedOut) return;
@@ -3119,8 +3174,13 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         }
         // Disk I/O is already finished. GPU publication uses the established
         // Import parser and the existing scheduler/forward lock order.
+        RequestDiagnosticOperation diagnosticForwardTry(ctx->requestId, "ssd_restore_forward_lock_try",
+            RequestDiagnosticResource("model.forwardLocker", &model->forwardLocker).c_str());
         std::unique_lock<std::mutex> forward(model->forwardLocker,std::try_to_lock);
+        diagnosticForwardTry.Finish();
         if (!forward.owns_lock()) return;
+        RequestDiagnosticOperation diagnosticRestore(ctx->requestId, "ssd_restore_import",
+            RequestDiagnosticResource("model.forwardLocker", &model->forwardLocker).c_str());
         const auto gpuBegin = Clock::now();
         auto lastGpuProgress = gpuBegin;
         const auto keepGoing = [ticket]() {
@@ -3224,6 +3284,8 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
     }
     if (ctx->intParams["ssd_lookup_done"]) return;
     ctx->intParams["ssd_lookup_done"] = 1;
+    RequestDiagnosticOperation diagnosticLookup(ctx->requestId, "prefix_cache_initial_lookup",
+        "Qwen35PersistentCache.Prepare.initial_lookup");
     const auto lookupBegin = Clock::now();
     SetFastllmRequestPhase(ctx->requestId, "cache_lookup", "query_prefix_candidates");
     FastllmEvent("cache", ctx->requestId, "cache_lookup",
@@ -3350,26 +3412,70 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
     }
     StartPrefetch();
     try {
+        if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off) {
+            FastllmEvent("cache", ctx->requestId, "cache_lookup_identity",
+                         "family=%s identity=%s encoder_identity=%s input_tokens=%d media_spans=%zu "
+                         "page_len=%d provenance=%s",
+                         family.c_str(), identity.c_str(), encoderIdentity.c_str(), ctx->inputTokens,
+                         ctx->multimodalPrefixSpans.size(), fastllm::GetPageLen(),
+                         ctx->prefixCacheProvenance.empty() ? "none" : ctx->prefixCacheProvenance.c_str());
+            for (int length : {128, 512, 640, 768, 1024, 2048}) {
+                if (length > (int)ctx->allTokens.size()) continue;
+                const auto digest = DiskPrefixCache::PrefixKey(ctx->allTokens, length, "");
+                FastllmEvent("cache", ctx->requestId, "cache_token_fingerprint",
+                             "tokens=%d token_sha256=%s", length, digest.c_str());
+            }
+            for (size_t i = 0; i < ctx->multimodalPrefixSpans.size() && i < 8; ++i) {
+                const auto &span = ctx->multimodalPrefixSpans[i];
+                std::string raw(reinterpret_cast<const char *>(span.digest.data()), span.digest.size());
+                const auto digest = EncodeKey(raw);
+                FastllmEvent("cache", ctx->requestId, "cache_media_identity",
+                             "media_index=%zu begin_token=%d end_token=%d preprocessed_image_sha256=%s",
+                             i, span.begin, span.end, digest.c_str());
+            }
+        }
         // Only committed WAL rows are queried: a miss never waits for an
         // unrelated background write or reads its payload.
+        RequestDiagnosticOperation diagnosticCatalog(ctx->requestId, "ssd_catalog_lookup",
+            "DiskPrefixCache.CheckpointLengths_and_MatchPrefixes");
         const auto lengths = store->CheckpointLengths(family,(int)ctx->allTokens.size()-1,"prefix",true);
         std::vector<std::pair<int,std::string>> wanted;
         for (int candidateLength : lengths)
             if (candidateLength > 0) wanted.push_back({candidateLength,Prefix(ctx,candidateLength)});
         auto candidates = store->MatchPrefixes(family,wanted,"prefix",true);
+        diagnosticCatalog.Finish();
         status.lookupMs = std::chrono::duration<double,std::milli>(Clock::now()-lookupBegin).count();
+        FastllmEvent("cache", ctx->requestId, "cache_lookup_catalog",
+                     "published_length_count=%zu matching_candidate_count=%zu "
+                     "lookup_ms=%.3f no_candidate_reason=%s",
+                     lengths.size(), candidates.size(), status.lookupMs,
+                     !lengths.empty() ? "no_matching_prefix" : "no_live_checkpoint_for_family");
+        for (size_t i = 0; i < wanted.size() && i < 32; ++i)
+            FastllmEvent("cache", ctx->requestId, "cache_checkpoint_query",
+                         "tokens=%d prefix_sha256=%s", wanted[i].first, wanted[i].second.c_str());
         std::stable_sort(candidates.begin(),candidates.end(),
                          [](const auto &a,const auto &b) { return a.length > b.length; });
+        size_t rejectedCandidates = 0;
         for (const auto &candidate : candidates) {
-            if (candidate.identity != identity || candidate.kvDtype != Dtype(model->kvCacheDataType) ||
-                candidate.length <= 0 || candidate.length % fastllm::GetPageLen() ||
-                !DiskPrefixCache::IsDigest(candidate.metadata["state"].string_value()) ||
-                (!candidate.metadata["layout"].is_null() &&
-                 candidate.metadata["layout"].dump() != RuntimeLayout().dump()) ||
-                candidate.length <= localLength ||
-                candidate.key != DiskPrefixCache::Digest(Prefix(ctx,candidate.length)+candidate.provenance))
+            const char *rejection = nullptr;
+            if (candidate.identity != identity) rejection = "model_identity";
+            else if (candidate.kvDtype != Dtype(model->kvCacheDataType)) rejection = "kv_dtype";
+            else if (candidate.length <= 0 || candidate.length % fastllm::GetPageLen()) rejection = "page_alignment";
+            else if (!DiskPrefixCache::IsDigest(candidate.metadata["state"].string_value())) rejection = "state_descriptor";
+            else if (!candidate.metadata["layout"].is_null() &&
+                     candidate.metadata["layout"].dump() != RuntimeLayout().dump()) rejection = "runtime_layout";
+            else if (candidate.length <= localLength) rejection = "not_longer_than_local";
+            else if (candidate.key != DiskPrefixCache::Digest(Prefix(ctx,candidate.length)+candidate.provenance))
+                rejection = "prefix_provenance_key";
+            if (rejection) {
+                if (rejectedCandidates++ < 32)
+                    FastllmEvent("cache", ctx->requestId, "cache_candidate_rejected",
+                                 "checkpoint=%s tokens=%d reason=%s", candidate.key.c_str(),
+                                 candidate.length, rejection);
                 continue;
+            }
             auto ticket = std::make_shared<ReadTicket>();
+            ticket->diagnosticToken = CaptureRequestDiagnosticToken(ctx->requestId);
             ticket->candidate = candidate;
             ticket->deadline = ticket->started + std::chrono::milliseconds(timeoutMs);
             {
@@ -3469,6 +3575,8 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                                   DiskPrefixCache::ReadSession *preloaded,
                                   const Json *loadedState,const std::function<bool()> &keepGoing) {
     SetFastllmRequestPhase(ctx->requestId, "ssd_import", "load_linear_state");
+    RequestDiagnosticOperation diagnosticImport(ctx->requestId, "ssd_import",
+        "Qwen35PersistentCache.Import");
     const int oldDevice = FastllmCudaGetDevice();
     const int length = candidate.length;
     const bool convert = candidate.kvDtype == "float16" && model->kvCacheDataType == DataType::FP8_E4M3;
@@ -3561,6 +3669,8 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         // spend about 20 seconds sleeping in the scheduler thread.
         auto prepareImportCapacity = [&](PagedCacheManager *pool, int missing) {
             if (pool == nullptr || missing <= 0) return;
+            RequestDiagnosticOperation diagnosticCapacity(ctx->requestId, "ssd_import_page_capacity_wait",
+                RequestDiagnosticResource("PagedCacheManager", pool).c_str());
             const auto deadline = std::chrono::steady_clock::now() +
                                   std::chrono::seconds(30);
             for (;;) {
@@ -4002,7 +4112,10 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         // Make every native/conversion H2D write complete before recording the
         // producer events consumed by the direct L1 publication transaction.
         const auto h2dSyncStart = std::chrono::steady_clock::now();
+        RequestDiagnosticOperation diagnosticSync(ctx->requestId, "ssd_h2d_completion_wait",
+            "CUDA.current_thread_stream");
         FastllmCudaSyncCurrentThreadStream();
+        diagnosticSync.Finish();
         const double h2dSyncMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - h2dSyncStart).count();
         tCopy = importMark();
@@ -4076,12 +4189,15 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
         }
         SetFastllmRequestPhase(ctx->requestId, "ssd_import", "publish_l1_pages");
         const double publishBeginMs = importMark();
+        RequestDiagnosticOperation diagnosticPublish(ctx->requestId, "ssd_l1_publication",
+            "Qwen3_5Model.PublishDirectPagedPrefix");
         Check(model->PublishDirectPagedPrefix(ctx, length, [&]() {
             for (auto &entry : pools)
                 entry.second->pool->Record(snapshot->tokens, entry.second->ids,
                                            ctx->PrefixCachePageKeys());
             return true;
         }, rollbackDirectPages), "ssd_direct_l1_adoption_failed");
+        diagnosticPublish.Finish();
         const double publishEndMs = importMark();
         FastllmEvent("cache", ctx->requestId, "cache_import_profile",
                      "measurement=native_ssd_import timing_scope=through_l1_publication tokens=%d "

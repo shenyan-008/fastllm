@@ -3,6 +3,7 @@ import base64
 import binascii
 import copy
 import inspect
+import functools
 import io
 import json
 import logging
@@ -33,10 +34,54 @@ from .structured_output import (prepare_structured_output,
                                 validate_structured_output)
 from ..request_progress import RequestPhaseReporter, RequestProgressReporter, observability_mode
 
+def _observe_completion_lifecycle(function):
+    """Always close reporter/ownership, including cancellation and generator close."""
+    signature = inspect.signature(function)
+    if inspect.isasyncgenfunction(function):
+        @functools.wraps(function)
+        async def stream(self, *args, **kwargs):
+            bound = signature.bind(self, *args, **kwargs)
+            request_id, handle = bound.arguments["request_id"], bound.arguments.get("handle")
+            terminal = "incomplete"
+            iterator = function(self, *args, **kwargs)
+            try:
+                async for item in iterator:
+                    yield item
+                terminal = "ok"
+            except BaseException as error:
+                terminal = "cancelled" if isinstance(error, (asyncio.CancelledError, GeneratorExit)) else "error"
+                self._record_request_error(request_id, error)
+                raise
+            finally:
+                try:
+                    await iterator.aclose()
+                finally:
+                    self._finish_request_observation(request_id, handle, terminal)
+        return stream
+    @functools.wraps(function)
+    async def full(self, *args, **kwargs):
+        bound = signature.bind(self, *args, **kwargs)
+        request_id, handle = bound.arguments["request_id"], bound.arguments.get("handle")
+        terminal = "incomplete"
+        try:
+            result = await function(self, *args, **kwargs)
+            terminal = "error" if isinstance(result, ErrorResponse) else "ok"
+            return result
+        except BaseException as error:
+            terminal = "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
+            self._record_request_error(request_id, error)
+            if isinstance(error, (PromptTooLongError, CapacityUnavailableError)):
+                self._release_conversation_handle(request_id, handle)
+            raise
+        finally:
+            self._finish_request_observation(request_id, handle, terminal)
+    return full
+
+
 try:
-    from ..generation_errors import PromptTooLongError
+    from ..generation_errors import PromptTooLongError, CapacityUnavailableError
 except ImportError:
-    from generation_errors import PromptTooLongError
+    from generation_errors import PromptTooLongError, CapacityUnavailableError
 
 try:
     from ..gemma4_multimodal import (
@@ -2295,6 +2340,7 @@ class FastLLmCompletion:
       self,
       handle: int,
       response_statistics: Dict[str, int],
+      request_id: Optional[str] = None,
   ) -> AsyncIterator:
       stream_fn = self.model.stream_response_handle_async
       try:
@@ -2302,20 +2348,26 @@ class FastLLmCompletion:
       except (TypeError, ValueError):
           return stream_fn(handle)
 
+      terminal_callback = {}
+      if request_id is not None and (
+              "on_native_context_released" in parameters or
+              any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())):
+          terminal_callback["on_native_context_released"] = (
+              lambda: self._release_conversation_handle(request_id, handle))
       statistics_parameter = parameters.get("response_statistics")
       if statistics_parameter is not None:
           if statistics_parameter.kind == inspect.Parameter.POSITIONAL_ONLY:
-              return stream_fn(handle, response_statistics)
+              return stream_fn(handle, response_statistics, **terminal_callback)
           return stream_fn(
-              handle, response_statistics = response_statistics)
+              handle, response_statistics = response_statistics, **terminal_callback)
       if any(parameter.kind == inspect.Parameter.VAR_KEYWORD
              for parameter in parameters.values()):
           return stream_fn(
-              handle, response_statistics = response_statistics)
+              handle, response_statistics = response_statistics, **terminal_callback)
       if any(parameter.kind == inspect.Parameter.VAR_POSITIONAL
              for parameter in parameters.values()):
-          return stream_fn(handle, response_statistics)
-      return stream_fn(handle)
+          return stream_fn(handle, response_statistics, **terminal_callback)
+      return stream_fn(handle, **terminal_callback)
 
   def _chat_usage(
       self,
@@ -3111,7 +3163,7 @@ class FastLLmCompletion:
           register(handle, request_id)
       response_statistics: Dict[str, int] = {}
       result_generator = self._stream_response_handle_with_statistics(
-          handle, response_statistics)
+          handle, response_statistics, request_id)
 
       if request.stream:
           return (self.anthropic_message_stream_generator(
@@ -3125,7 +3177,7 @@ class FastLLmCompletion:
                   request, raw_request, handle, result_generator, request_id,
                   input_token_len, parser_request,
                   response_statistics = response_statistics)
-          except PromptTooLongError as e:
+          except (PromptTooLongError, CapacityUnavailableError) as e:
               self._release_conversation_handle(request_id, handle)
               return self.create_error_response(str(e))
           except ValueError as e:
@@ -3373,7 +3425,7 @@ class FastLLmCompletion:
       # logging.info(f"Created conversation: {request_id}, handle: {handle}")
       response_statistics: Dict[str, int] = {}
       result_generator = self._stream_response_handle_with_statistics(
-          handle, response_statistics)
+          handle, response_statistics, request_id)
       # --think 是用户显式指定"在输出前补 <think>\n 起始标签"的开关，
       # 严格按用户意愿执行，与 enable_thinking（是否进入思考模式）解耦。
       need_think_prefix = self.think
@@ -3397,7 +3449,7 @@ class FastLLmCompletion:
                   input_token_len, think = need_think_prefix,
                   emit_reasoning_content = emit_reasoning_content,
                   response_statistics = response_statistics)
-          except PromptTooLongError as e:
+          except (PromptTooLongError, CapacityUnavailableError) as e:
               self._release_conversation_handle(request_id, handle)
               return self.create_error_response(str(e))
           except ValueError as e:
@@ -3408,14 +3460,24 @@ class FastLLmCompletion:
   ) -> bool:
     if handle is None or self.conversation_handles.get(request_id) != handle:
       return False
+    reporter = getattr(self, "_request_reporters", {}).get(request_id)
+    if reporter is not None:
+      reporter.close_native_observation("conversation_handle_released")
     self.conversation_handles.pop(request_id, None)
     unregister_by_id = getattr(self.model, "unregister_request_observation_by_id", None)
     if callable(unregister_by_id):
       unregister_by_id(handle, request_id)
       return True
     unregister = getattr(self.model, "unregister_request_observation", None)
+    unregister = getattr(self.model, "unregister_request_observation_scoped", None)
     if callable(unregister):
-      unregister(handle)
+      unregister(handle, request_id)
+    else:
+      unregister = getattr(self.model, "unregister_request_observation", None)
+      if callable(unregister):
+        unregister(handle)
+    if reporter is not None:
+      reporter.lifecycle("conversation_handle_released", owner_check="request_id_and_handle")
     return True
 
   def _new_preparation_reporter(self, request_id: str):
@@ -3426,21 +3488,65 @@ class FastLLmCompletion:
 
   def _new_request_reporter(self, request_id: str, handle: Optional[int]):
     provider = getattr(self.model, "next_observation_sequence", None)
-    return RequestProgressReporter(
+    reporter = RequestProgressReporter(
         request_id,
         native_handle=handle,
         mode=observability_mode(),
         sequence_provider=provider if callable(provider) else None,
+        status_provider=(lambda: self.model.get_request_status(handle, request_id))
+            if callable(getattr(self.model, "get_request_status", None)) else None,
+        diagnostics_provider=(lambda: self.model.get_request_diagnostics(handle, request_id))
+            if callable(getattr(self.model, "get_request_diagnostics", None)) else None,
         # Native cache_result is the authoritative user event. Python keeps
         # the statistics for completion/usage but must not duplicate it.
         emit_cache_events=False)
+    if not hasattr(self, "_request_reporters"):
+      self._request_reporters = {}
+    self._request_reporters[request_id] = reporter
+    return reporter
+
+  def _record_request_error(self, request_id, error):
+    reporter = getattr(self, "_request_reporters", {}).get(request_id)
+    if reporter is not None:
+      reporter.error(error, stage="api_completion")
+
+  def _finish_request_observation(self, request_id, handle, status):
+    reporters = getattr(self, "_request_reporters", {})
+    reporter = reporters.get(request_id)
+    try:
+      # A still-owned handle indicates an interrupted generator. Terminal
+      # native errors already freed it and must use release, never abort.
+      try:
+        if handle is not None and self.conversation_handles.get(request_id) == handle:
+          self._abort_conversation_handle(request_id, handle)
+      except BaseException as error:
+        if reporter is not None:
+          reporter.error(error, stage="api_cleanup")
+        status = "cleanup_error"
+        raise
+      finally:
+        if reporter is not None:
+          reporter.finish(status=status)
+    finally:
+      if reporter is not None:
+        reporter.stop()
+      reporters.pop(request_id, None)
 
   def _abort_conversation_handle(
       self, request_id: str, handle: Optional[int]
   ) -> bool:
-    if not self._release_conversation_handle(request_id, handle):
+    if handle is None or self.conversation_handles.get(request_id) != handle:
       return False
-    self.model.abort_handle(handle)
+    reporter = getattr(self, "_request_reporters", {}).get(request_id)
+    if reporter is not None:
+      reporter.lifecycle("abort_requested")
+    try:
+      self.model.abort_handle(handle)
+    except BaseException as error:
+      self._record_request_error(request_id, error)
+      raise
+    finally:
+      self._release_conversation_handle(request_id, handle)
     return True
 
   async def check_disconnect(self, raw_request: Request, request_id, handle: int):
@@ -3452,7 +3558,9 @@ class FastLLmCompletion:
     if not self._abort_conversation_handle(request_id, handle):
       return
     logging.info(f"Abort disconnected request: {request_id}")
+    self._finish_request_observation(request_id, handle, "disconnected")
       
+  @_observe_completion_lifecycle
   async def chat_completion_full_generator(
               self, request: ChatCompletionRequest, raw_request: Request,
               handle: int,
@@ -3468,6 +3576,11 @@ class FastLLmCompletion:
       result = "" if emit_reasoning_content else ("<think>\n" if think else "")
       completion_tokens = 0
       reporter = self._new_request_reporter(request_id, handle)
+      reporter.request_context = {
+          "model": model_name, "stream": bool(request.stream), "input_tokens": input_token_len,
+          "max_tokens": request.max_tokens, "temperature": request.temperature,
+          "top_p": request.top_p, "tool_count": len(request.tools or []),
+          "response_format_type": (request.response_format or {}).get("type")}
       reporter.received(path="/v1/chat/completions")
       async for res in result_generator:
         res = self._normalize_model_delta(res)
@@ -3478,11 +3591,12 @@ class FastLLmCompletion:
         # or be a five-second prefill heartbeat with no generated token.
         reporter.callback(response_statistics)
         if await raw_request.is_disconnected():
-           print("is_disconnected!!!")
-           self.model.abort_handle(handle)
+           self._abort_conversation_handle(request_id, handle)
+           reporter.finish(status="disconnected")
            logging.info(f"Abort request: {request_id}")
            return self.create_error_response("Client disconnected")
 
+      self._release_conversation_handle(request_id, handle)
       history_raw = result
       if self._is_kimi_k3_model():
           if emit_reasoning_content:
@@ -3518,8 +3632,7 @@ class FastLLmCompletion:
           reporter.finish(
               status="tool_parse_error",
               output_tokens=usage.completion_tokens or 0)
-          if request_id in self.conversation_handles:
-              del self.conversation_handles[request_id]
+          self._release_conversation_handle(request_id, handle)
           return tool_call_info
 
       if tool_call_info.tools_called:
@@ -3545,6 +3658,8 @@ class FastLLmCompletion:
               try:
                   validate_structured_output(tool_call_info.content, request.response_format)
               except ValueError as error:
+                  reporter.error(error, stage="structured_output_validation")
+                  reporter.finish(status="invalid_response_format", output_tokens=output_tokens)
                   self._release_conversation_handle(request_id, handle)
                   return self.create_error_response(
                       str(error), err_type="invalid_response_format",
@@ -3568,10 +3683,7 @@ class FastLLmCompletion:
           usage = usage,
       )
 
-      # After completion, remove the conversation from tracking dictionary
-      if request_id in self.conversation_handles:
-          del self.conversation_handles[request_id]
-          # logging.info(f"Removed completed conversation from tracking: {request_id}")
+      self._release_conversation_handle(request_id, handle)
 
       reporter.finish(
           status="ok", output_tokens=usage.completion_tokens or 0)
@@ -3605,6 +3717,7 @@ class FastLLmCompletion:
           await stream.aclose()
 
             
+  @_observe_completion_lifecycle
   async def chat_completion_stream_generator(
           self, request: ChatCompletionRequest, raw_request: Request,
           result_generator: AsyncIterator,
@@ -3624,6 +3737,11 @@ class FastLLmCompletion:
       stop_filter_state = {"buffer": ""}
       stopped_by_stop_string = False
       reporter = self._new_request_reporter(request_id, handle)
+      reporter.request_context = {
+          "model": model_name, "stream": bool(request.stream), "input_tokens": input_token_len,
+          "max_tokens": request.max_tokens, "temperature": request.temperature,
+          "top_p": request.top_p, "tool_count": len(request.tools or []),
+          "response_format_type": (request.response_format or {}).get("type")}
       reporter.received(path="/v1/chat/completions")
 
       # TODO: 支持request.n 和 request.echo配置
@@ -3981,9 +4099,10 @@ class FastLLmCompletion:
                 yield f"data: {flush_data}\n\n"
         yield f"data: {data}\n\n"
       except ValueError as e:
+        reporter.error(e, stage="stream_generation")
         # A native context error is terminal: fetching it already freed the
         # backend handle, which another request may have reused.
-        if isinstance(e, PromptTooLongError):
+        if isinstance(e, (PromptTooLongError, CapacityUnavailableError)):
           self._release_conversation_handle(request_id, handle)
         elif self._abort_conversation_handle(request_id, handle):
           logging.info(f"Abort failed streaming request: {request_id}")
@@ -3991,9 +4110,10 @@ class FastLLmCompletion:
             str(e), err_type = "context_length_exceeded" if isinstance(e, PromptTooLongError) else "BadRequestError")
         reporter.finish(
             status="error",
-            output_tokens=int(response_statistics.get("output_tokens", 0) or 0))
+            output_tokens=(response_statistics or {}).get("output_tokens"))
         yield f"data: {data}\n\n"
-        await asyncio.sleep(0)
+        yield "data: [DONE]\n\n"
+        return
 
       else:
         reporter.finish(
@@ -4243,7 +4363,7 @@ class FastLLmCompletion:
               "message_stop",
               MessageStopEvent())
       except ValueError as e:
-          if isinstance(e, PromptTooLongError):
+          if isinstance(e, (PromptTooLongError, CapacityUnavailableError)):
               self._release_conversation_handle(request_id, handle)
           elif self._abort_conversation_handle(request_id, handle):
               logging.info(f"Abort failed Anthropic streaming request: {request_id}")

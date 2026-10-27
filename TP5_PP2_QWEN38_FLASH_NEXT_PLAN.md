@@ -405,7 +405,7 @@ CommitDecision {
 
 验收使用真实MTP两块张量的首/中/末专家区间，与直接源字节对比；注入越界、截断、短读和上传失败；记录预算高水位、RSS、swap及GPU重排峰值。只有实测未超预算才宣称4 GiB保证成立。
 
-已有加载分组回调是接入点，不是张量区间读取的现成实现。编译仍遵守SM75和-j36；加载并发由字节预算约束，两者不混用。
+已有加载分组回调是接入点，不是张量区间读取的现成实现。编译遵守SM75和-j30（用户 2026-10-21 更新）；加载并发由字节预算约束，两者不混用。
 
 ### 6.2 GPU 预算
 
@@ -641,11 +641,11 @@ mtp_experts_device = cuda
 
 调研时默认 ftllm 位于 /home/sy/miniconda3/envs/fastllm/bin/ftllm；它使用该环境 site-packages/ftllm 中的库。项目 build-fastllm/build-ssd 中的库与已安装包是不同副本，不能只改源码就声称用户已生效。
 
-实施时先在项目目录内建立获授权的独立 worktree，例如 fastllm-tp5-pp2，基于记录的完整 HEAD；保留当前 SSD 工作树及用户文件。按已有 CMake 配置补充 SM75，并用 -j36 构建：
+实施时先在项目目录内建立获授权的独立 worktree，例如 fastllm-tp5-pp2，基于记录的完整 HEAD；保留当前 SSD 工作树及用户文件。按已有 CMake 配置补充 SM75，并用 -j30 构建：
 
 ~~~text
 cmake -DCMAKE_CUDA_ARCHITECTURES=75 ...
-make -j36 fastllm_tools
+make -j30 fastllm_tools
 ~~~
 
 以上为待实施示意，不能在没有完整 configure 参数和授权时直接执行。记录构建日志、各文件版本、测试可执行文件时间和新库 SHA256。

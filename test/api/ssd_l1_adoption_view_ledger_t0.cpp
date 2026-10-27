@@ -5,6 +5,7 @@
 using namespace fastllm;
 class ViewLedger : public PrefixCachePageLedger {
 public:
+ using PrefixCachePageLedger::PrefixCachePageLedger;
  bool CommitL1Batch(const std::vector<L1Adoption> &a,const std::vector<PrefixCachePageIdentity> *expected=nullptr) {
   std::vector<L1AdoptionView> views;views.reserve(a.size());
   for(const auto &v:a)views.push_back({&v.identity,v.lease,v.manager,v.page,v.generation,v.h2dEvent,v.producerEvent});

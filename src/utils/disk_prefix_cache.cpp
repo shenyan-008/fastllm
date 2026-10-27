@@ -2490,6 +2490,20 @@ Json DiskPrefixCache::GetMetadata(const std::string &key) const {
     std::string error; const auto descriptor=Json::parse(query.Text(0),error);
     Check(error.empty(),"cache_metadata_descriptor"); return impl->ParseState(db,descriptor);
 }
+Json DiskPrefixCache::CapacityObservation() const {
+    if (!impl->v4Mode) return Json::object{{"state", "unsupported"}};
+    uint64_t physical = 0;
+    std::string error;
+    if (!impl->v4->ObservePhysicalBytes(physical, error))
+        return Json::object{{"state", "stat_failed"}, {"error", error}};
+    return Json::object{
+        {"state", physical > impl->limit ? "capacity_unavailable" : "ready"},
+        {"limit_bytes", std::to_string(impl->limit)},
+        {"physical_bytes", std::to_string(physical)},
+        {"inflight_bytes", std::to_string(impl->v4->InFlightBytes())},
+        {"accounting", "physical_control_log"}};
+}
+
 Json DiskPrefixCache::CapacityStatus() const {
     if (impl->v4Mode) {
         // S2-5a：physical_bytes 必须是 control.log 的**真实物理占用**（旧实现把 live 当
@@ -5482,6 +5496,11 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             metadataRecord.sequence = impl->sequence + 1;
             metadataRecord.key = "checkpoint:" + key;
             metadataRecord.value = identity + "\n" + *checkpointMetadata;
+            if (metadataRecord.value.size() > prefix_v4::kMaxMetadataValueBytes) {
+                error = "metadata_value_too_large";
+                --impl->sequence;
+                return false;
+            }
             const std::vector<char> metadataBytes = EncodeMetadata(metadataRecord);
             if (!impl->AppendLiveRecord(kRecordMetadata, ++impl->sequence,
                                         std::string(metadataBytes.data(), metadataBytes.size()),
@@ -6679,6 +6698,16 @@ uint64_t DiskPrefixV4Store::PhysicalBytes() const {
     return impl->PhysicalBytes();
 }
 
+bool DiskPrefixV4Store::ObservePhysicalBytes(uint64_t &bytes, std::string &error) const {
+    std::error_code ec;
+    const auto size = fs::file_size(impl->logPath, ec);
+    if (ec) {
+        error = "control_log_stat_" + std::to_string(ec.value());
+        return false;
+    }
+    bytes = uint64_t(size); error.clear(); return true;
+}
+
 bool DiskPrefixV4Store::RebuildIndex(std::string &error) {
     return impl->RunActor([&] { return RebuildIndexLocked(error); }, error);
 }
@@ -6771,11 +6800,10 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
             }
             return true;
         };
-        std::string text;
-        if (!prefix_v4::ReadWholeFile(impl->logPath.string(), text, error)) return false;
+        prefix_v4::ControlLogReader logReader;
+        if (!logReader.Open(impl->logPath.string(), error)) return false;
         std::vector<ScannedRecord> records;
-        const LogClassification classification =
-            ScanControlLog(text.data(), text.size(), records, error);
+        const LogClassification classification = logReader.Scan(records, error);
         // A corrupt control log must never be "repaired" by publishing a subset.
         if (classification == LogClassification::CorruptControl) {
             ++impl->rebuildCorrupt;
@@ -6796,13 +6824,13 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                 const uint64_t end = record.offset + record.header.physicalBytes;
                 if (end > goodEnd) goodEnd = end;
             }
-            if (goodEnd < uint64_t(text.size())) {
+            if (goodEnd < logReader.Size()) {
                 std::error_code trimError;
                 std::filesystem::resize_file(impl->logPath, goodEnd, trimError);
                 if (!trimError) {
                     impl->appendBlocked = false;
                     std::fprintf(stderr, "[Prefix SSD] control log torn tail truncated: %llu -> %llu bytes (append unblocked).\n",
-                                 (unsigned long long)text.size(), (unsigned long long)goodEnd);
+                                 (unsigned long long)logReader.Size(), (unsigned long long)goodEnd);
                 } else {
                     std::fprintf(stderr, "[Prefix SSD] control log truncate failed: %s (append stays blocked).\n",
                                  trimError.message().c_str());
@@ -6816,14 +6844,15 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
         uint64_t excludedRoots = 0;
         uint64_t maximum = 0;
         for (const auto &record : records) {
-            const char *payload = text.data() + record.offset + kRecordHeaderBytes;
-            const std::string payloadText(payload, size_t(record.header.payloadBytes));
+            std::string payloadText;
+            if (!logReader.ReadPayload(record, payloadText, error)) return false;
             maximum = std::max(maximum, record.header.sequence);
             if (record.header.type == kRecordObjectBatch) {
                 std::vector<ObjectEntry> entries;
                 std::string region;
                 if (!DecodeObjectBatchPayload(payloadText.data(), payloadText.size(), entries,
                                               region, error)) {
+                    error = "record@" + std::to_string(record.offset) + " type=" + std::to_string(record.header.type) + " seq=" + std::to_string(record.header.sequence) + ": " + error;
                     return false;
                 }
                 for (const auto &entry : entries) {
@@ -6859,12 +6888,14 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
             } else if (record.header.type == kRecordManifestPrepare) {
                 PrepareRecord prepare;
                 if (!DecodePrepare(payloadText.data(), payloadText.size(), prepare, error)) {
+                    error = "record@" + std::to_string(record.offset) + " type=" + std::to_string(record.header.type) + " seq=" + std::to_string(record.header.sequence) + ": " + error;
                     return false;
                 }
                 pending[record.offset] = prepare;
             } else if (record.header.type == kRecordManifestCommit) {
                 prefix_v4::CommitRecord commit;
                 if (!DecodeCommit(payloadText.data(), payloadText.size(), commit, error)) {
+                    error = "record@" + std::to_string(record.offset) + " type=" + std::to_string(record.header.type) + " seq=" + std::to_string(record.header.sequence) + ": " + error;
                     return false;
                 }
                 const auto found = pending.find(commit.prepareOffset);
@@ -6873,6 +6904,7 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                 const PrepareRecord &prepare = found->second;
                 if (prepare.rootHash != commit.rootHash) {
                     error = "v4_prepare_commit_mismatch";
+                    error = "record@" + std::to_string(record.offset) + " type=" + std::to_string(record.header.type) + " seq=" + std::to_string(record.header.sequence) + ": " + error;
                     return false;
                 }
                 // 发布前检查：root 对象与其清单引用的对象都必须通过逐对象校验，
@@ -6936,6 +6968,7 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
             } else if (record.header.type == kRecordMetadata) {
                 prefix_v4::MetadataRecord metadata;
                 if (!DecodeMetadata(payloadText.data(), payloadText.size(), metadata, error)) {
+                    error = "record@" + std::to_string(record.offset) + " type=" + std::to_string(record.header.type) + " seq=" + std::to_string(record.header.sequence) + ": " + error;
                     return false;
                 }
                 // Two namespaces share the record type: "checkpoint:" carries a
@@ -6947,6 +6980,7 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
                     const size_t separator = metadata.value.find('\n');
                     if (separator == std::string::npos) {
                         error = "v4_checkpoint_metadata";
+                        error = "record@" + std::to_string(record.offset) + " type=" + std::to_string(record.header.type) + " seq=" + std::to_string(record.header.sequence) + ": " + error;
                         return false;
                     }
                     bool staged = false;
@@ -7248,6 +7282,10 @@ bool DiskPrefixV4Store::CommitDescriptorLocked(const std::string &key, const std
     record.sequence = impl->sequence + 1;
     record.key = "checkpoint:" + key;
     record.value = identity + "\n" + metadata;
+    if (record.value.size() > prefix_v4::kMaxMetadataValueBytes) {
+        error = "metadata_value_too_large";
+        return false;
+    }
     const std::vector<char> payload = EncodeMetadata(record);
     if (impl->quota > 0 && Add(impl->PhysicalBytes(), RecordPhysicalBytes(payload.size())) > impl->quota) {
         impl->RequestCompact();
@@ -7791,6 +7829,10 @@ bool DiskPrefixV4Store::PutMetadataLocked(const std::string &key, const std::str
     record.sequence = impl->sequence + 1;
     record.key = "kv:" + key;
     record.value = value;
+    if (record.value.size() > prefix_v4::kMaxMetadataValueBytes) {
+        error = "metadata_value_too_large";
+        return false;
+    }
     const std::vector<char> payload = EncodeMetadata(record);
     if (impl->quota > 0 && Add(impl->PhysicalBytes(), RecordPhysicalBytes(payload.size())) > impl->quota) {
         impl->RequestCompact();

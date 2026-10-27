@@ -139,3 +139,56 @@ EXP|2026-10-19|用户明确落实P-State idle/confirm/poll=5秒、util阈值5%�
 master两次最新提交5aeae878/b6afe3cf只改文档，产品代码3add7de1（10-19 23:48:54+08）仍是基线；Git fsck/源码对比和历史库SHA核对通过只证明已检查范围，不保证整个历史现场无损或模型运行正常。新旧master库SHA不同、未做二进制可重复构建归因。当前源已回修复分支，冻结master目录CMake仍引用fastllm，直接make会混入修复代码，禁止无授权重建。请求修复库仍705479ac…、代码03a74c9a，与master基准分开。
 
 用户已要求换AI，当前仅更新交接。本轮不继续存储诊断，独立审计子代理因模型容量错误未执行；当前catalog触发/分配栈/CPU复现仍未证。64GiB control.log为权威数据禁删，OOM/旧runtime_buffers暴涨/旧构建混杂/vision后卡死仍未解决。完整入口fastllm/docs/master-baseline-handoff-20261020.md；新窗提示fastllm/docs/master-baseline-next-window-prompt-20261020.md。下一AI只读核对现有基准，不为接手重跑，GPU启动/推理永远用户进行。
+## 2026-10-21 master 全新构建完成，部署命令待确认
+
+用户已要求新目录重建当前 master，并明确要求先展示完整部署命令、确认后才能部署。本轮构建完成，尚未部署，模型请求0；空转/GPU波动、取消后native不退出及性能回退仍未闭环。
+
+master 固定为 5aeae878cfdd1d2a01ef5c0bc8331ad054a0166d。新构建 /mnt/nvme/LLM/0925/build/master-rebuild-20261021T041505274202Z/production；固定 master 归档到同根/source，排除历史evidence资产，未切换工作区，未恢复/暂存57项删除，未复用旧对象。2026-10-21 12:23:12.602677(+08)完成；SM75、make -j36 fastllm_tools、exit0、error:0、100% target，编译进程峰67。165个包内Python/资源文件逐字节一致，动态依赖无缺失。库SHA256：06594ca4c456fb1510c23749b8b36f9aad6816c230a8cddcc90d8b930cd176ba。
+
+证据 logs/master-rebuild-20261021T041505274202Z/BUILD-RESULT.json、build.log、configure.log、compiler-samples.jsonl、PACKAGED-FILES.json；本次仅构建/静态产物验收，不是模型启动、GPU稳定性或性能验收。
+
+部署必须保留用户原命令：SSD/20261020、DIRECT_IO=0、OBSERVABILITY_MODE=debug、缓存环境/CLI均debug、TP0–3/draft4/GPU0–4、FP8、L2 16GiB、中文user及user/raw/server日志。此前助手自换SSD、debug改user、删中文参数的建议已作废；原始错误文件保留，纠正记录 PREVIOUS-COMMAND-RETRACTION.json。
+
+纯master显示脚本缺少 --user-language/--user-log。待审命令保留全部参数：后端.so/Python使用新master包，仅独立显示器沿用现有最新脚本 build/debug-evidence-stall-ledger-repair-20261021-r1/production/tools/ftllm/terminal_colorizer.py；不混入feature后端。历史master raw的CPU回放exit0、中文user落盘，raw/server逐字节一致且无ANSI；仅此兼容范围通过。
+
+完整待审命令 logs/master-rebuild-20261021T041505274202Z/DEPLOY-COMMAND-FOR-REVIEW.sh，bash -n与固定参数检查通过；尚未执行。必须展示命令并得到用户确认后再部署，不自动续监控或代发请求，旧两请求额度不复用。
+
+
+## 2026-10-21 构建并发更新：后续新启动统一30线程，已启动构建继续
+
+实际记录时间：2026-10-21T06:28:10.719348+00:00。用户最新原话：“后续构建统一使用30线程，要不然服务器太卡了影响到其他项目/服务了，全部相关文档派遣子代理去修正，以后全部的构建默认使用30”。补充澄清：已经在跑的构建按原配置继续，不因本次规则变更中断；从下一次新启动构建起执行30线程。
+
+后续全部构建统一默认 `make -j30 fastllm_tools`；使用 CMake 构建入口时显式 `cmake --build <build-dir> --parallel 30 --target fastllm_tools`。本条覆盖旧36线程及“必须吃满CPU”的要求，为其他项目和服务保留资源。显式 `-DCMAKE_CUDA_ARCHITECTURES=75`、build 下新建命名子目录、单 build 同时一个构建、logs 实时行动留痕与 fsync、测试输入和 SSD 固定目录边界均保持。
+
+历史 `-j36` 构建、编译并发峰值、日志、失败、产物SHA和收据按当时事实保留，不全局改写，也不据此再次执行36线程。当前文档同步不构建、不启停服务、不清缓存、不发实测请求；后续运行仍遵守用户当轮授权。
+
+
+## 2026-10-21 阶段更新：master4K已实测，feature计时包已构建但未部署
+
+本条为实际文档记录，旧“master待部署/当前139495/监控持续”只代表之前时点。用户批准master新包部署后，API51097/显示51098/launcher51095、8080已核对，运行后端来自build/master-rebuild-20261021T041505274202Z/production，库SHA06594ca4c456fb1510c23749b8b36f9aad6816c230a8cddcc90d8b930cd176ba。当前run logs/user-deploy-debugrepair-20261021T044933903270Z。2026-10-21 14:27(+08)只读复核仍在运行，未替换服务。
+
+用户批准的一次4K单并发图文请求已完成，真实输入4096/输出256/cache MISS，native prefill3.024127802s=1354.440tokens/s，视觉3538.948ms另计。GPU0–3实际观察0–100%，prefill内也存在低点；NVML为驱动窗口顺序采样，不能把全部请求均值当纯prefill瞬时利用率。历史1600+不是严格A/B，本次功能passed不等性能passed。原始SSE、数据来源SHA、GPU CSV和时间线位于logs/master-single-c1-4k-20261021T045442285711Z。监控13:00:37.835(+08)正常结束，当前没有续开。
+
+后续仍在feat/inference-per-second-status-20261020开发；69e2576f仅补真实debug请求块内target/draft/checkpoint host调用墙钟，CPU/T0通过，无新增CUDA同步，不改速度公式。新包build/feature-prefill-gap-20261021T053046573166Z/production在14:15:04完成最终带诊断符号核验，SM75/166打包文件/101Python/5ABI/依赖通过，最终库SHA a5a3aa7722ae9fd83766c74fb7264567816a8b2246f013b3dfcf0859c7ac32f6；**未部署、未实测、不是性能修复**。结构发现target→draft→同边界checkpoint串行，但主耗时及整个差额归因仍缺实机分段证据。
+
+原目录存在失败、两次Python worker语法失败、编排JS解析失败和初版未开诊断符号的产物收据全部保留；不能伪装首次全通过。已跑构建36 jobs按原配置完成、无中断，后续新构建30 jobs。用户要求新候选先看完整部署命令、确认后才能替换；不据旧master批准代替新候选确认，不发新请求、不清缓存。部署脚本保留debug/中文user/SSD20261020及用户原全部参数，仅切换feature新目录。完整状态见fastllm/docs/prefill-gap-diagnosis-20261021.md（源码内相对docs/）。原135K卡死/native取消不退/泄漏及性能回退没有完整闭环。
+
+
+## 2026-10-21 用户再次换AI交接：长停顿未修复，修复包未部署
+
+真实记录时间：2026-10-21T10:59:37.513533+00:00。完整接续入口 fastllm/docs/snapshot-copy-repair-handoff-20261021.md；新窗口提示词 docs/inference-stall-next-window-prompt-20261021.md（均在fastllm）。源码84af5260为线性状态快照按卡并行复制候选；实际生产planner CPU/ASan/UBSan通过，18:45:14(+08)真正make-j30开始、18:50:51完整构建结束，SM75、symbolsON、error0/100%target，编译器父子进程峰57并不等于57jobs；18:54:53静态166包文件/5ABI/.debug_line/ldd通过。新包/mnt/nvme/LLM/0925/build/snapshot-device-copy-repair-20261021T070749289981Z/production，库SHA de5a618203346d0ab8919a41928fe2e75a12bbfda747818272c4f6b3fd6fc1a9。未部署、模型请求0、GPU/长卡死修复未验收，不能把候选当成已修复。
+
+f2010a82完整ID fastllm-Qwen3.8-27B-FP8-27038c5e9cd249059c94bcc5f2010a82：旧PID5613、旧debug-evidence-repair包、文本2365/MISS、2048处长停后只到2304；原始快照最后10:51:09.664Z仍active/prefill/GPUmax0，无API终态/native_closed。已保存190行raw、94行user、固定日志前缀及SHA于/mnt/nvme/LLM/0925/logs/snapshot-device-copy-repair-20261021T070749289981Z/handoff-current。此长停顿不能用别的4K快照306ms解释。旧PID消失后无法再采旧TID，perf热PC没有，不编造。最新可见36371/36372是18:51:30启动的同一旧包，8080/GPU0–4；旧master51097与5–9计时299295已不在，助手未执行这些现场切换，18081无监听。接手必须重核，不能把log目录等同单PID。
+
+两侧4K功能完成，但严格A/B与全现场单并发失败：candidate1346.692、master1257.450tokens/s，均MISS4096；目标/草稿/快照调用2266.562/312.335/306.425ms，master源码也有串行路径。0–4另一用户请求覆盖candidate全11.014秒；助手漏查master活跃请求，错误已记录CONCURRENCY-REVIEW，不能报性能收益，不自动重跑。不同输入片段/卡组/视觉冷热/时钟也限制归因。监控14:50:34结束，1431行，实际GPU5采样中位349ms，200ms只是请求配置。
+
+SSD落盘后台不等快照准备无同步。当前仅缩短逐卡线性状态D2H串行部分，DFlash312ms及其他156ms仍在，不保证每样本100%。master已有串行快照不代表新增诊断回退无责。pgrep非捕获正则失败和worker_v3 strip破坏git porcelain导致保护断言失败均发生在构建前、原记录保留；v4定向纠正后才首次真正构建。助手提前说“开始构建”已纠正。旧字节copy和CSV列数分析错误也保留。用户现仅要求交接，不再新增实现/构建/启停/部署/请求；下一AI先只读，部署仍展示完整命令并确认，旧额度不能复用。未来构建-j30/SM75，目录边界/57删除/master不变，不push/reset/clean。
+
+
+2026-10-21 部署命令交接补强：用户要求新AI不得重复索要本机已有数据/命令。已把GPU5–9新包完整命令逐字嵌入主交接，另增fastllm/docs/snapshot-copy-repair-operations-20261021.md，含master0–4完整命令、模型/Python/SSD、prompt.txt/3.png大小编码SHA、两份4096payload/token清单与CPU/SSE/监控脚本位置、历史PID适配与全局并发检查、精确CMake配置；所有引用输入/脚本均本机存在核验。没有部署、模型请求或新构建。
+
+
+2026-10-21 交接追问更正：此前只列助手master4K，漏扫同PID51097用户后续长请求；已核对14条>=100K且前缀复用记录，最大131521/复用126464/输出2849/APIok，另有未带publicID的116325/重算97637/预填充105449ms摘要，不能强配终态。master无69e分段profile，不能算同口径最大chunk空档。306.425ms是2048边界139.572+4096边界166.853整个TryRecordPagedCache host墙钟，含draft snapshot/Record/Capture入队及既有同步，不是纯linear D2H或后台Export20s同口径。两次旧包切换同sy/pts3/bash5093，具体执行者/授权/5613退出信号无证据；本AI未保存5613线程现场。742/ca4 L1采样try-lock失败报busy，不证明请求持续持同锁；9bb回溯/registry开销未排除；69e无新增CUDA同步但事件有锁/分配/fflush；84复用dispatcher可能有device/event同步，未GPU验收，只候选不是P0已修。45逐提交审计、probe源码与未执行重跑命令、ledger祖先与无可复用T1授权均已写docs/snapshot-copy-repair-evidence-qa-20261021.md。只读审计，无实机请求/启停/构建。
+EXP|2026-10-21|【事故与修复】误杀生产238388（宽匹配pgrep，日志/SSD无损，用户自行恢复）——规则：按端口+GPU+命令行三重确认、先打印PID、禁宽匹配、launcher.pid是bash包装器；v2在forward块循环break致崩溃——规则：块循环禁break，退出走显式部分预填收尾；v3修复中断后仍计算/排队：abort不再锁内发布前缀+块边界检查isAbort+caller尺寸保护，实测abort 0.7s、后续请求7.6s、80K正常56.2s。|事故/中断修复/进程安全
+EXP|2026-10-21|静音修复: PrintIdleWatermarkLocked 全零不打印(9dbcf483)，5-9实测启动到ready idle_sample=0；新构建 quiet-idle 2b50db0e(推荐)/instrumented 35f69c3d(追踪)/inference-p0 9ec03805(生产22:04已部署)；诊断已有每线程CPU%与[ckpt]打点(record_begin/layer/layer_done/end, mm_chunk_begin, forward_lock_acquired)；本轮提交7fa8550d/5a3a8b09/40cfe60b/50ec5a6e/b690aafc/9dbcf483，可逆序revert；master与57删除未动。|静音/构建/交接|
+EXP|2026-10-21|最终交接: quiet-idle 2b50db0e 已验证 idle_sample=0（提交9dbcf483）；中断修复7fa8550d 已实测；旧包L1推高后80k-d 90s未完成（卡死可复现）；生产0-4跑inference-p0 9ec03805(PID516524)，5-9已停；新窗口提示词已重写，含复现配方与纪律。|交接/静音/卡死复现|

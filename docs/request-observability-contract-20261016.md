@@ -1,6 +1,9 @@
 > **2026-10-20 11:43 +08 master基准已完成：** [最新完整交接](master-baseline-handoff-20261020.md) · [新窗口提示](master-baseline-next-window-prompt-20261020.md)。新目录CPU/SM75/-j36构建与产物检查通过（66项含1跳过），未部署、未发GPU请求；master仍5aeae878，已回修复分支。旧正文保留历史；用户现只授权文档交接，禁止自动续建、启停、回退或清缓存。
 
 > **2026-10-20 接续更新：本页旧“当前/最新/自动部署”正文仅作历史。** 当前事实与未解决的启动OOM见[最新完整交接](request-observability-handoff-20261020.md)，接手使用[新窗口提示](request-observability-next-window-prompt-20261020.md)。当前代理已被用户结束，仅更新文档；不构成构建、重启、回退、清缓存或GPU授权。推理每秒状态CPU/构建通过，实际启动未成功，master未改。
+> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
+
+> **2026-10-21 最新交接：用户仍报告空转，实机修复未闭环。** [唯一当前完整交接](inference-stall-handoff-20261021.md) · [完整新窗口提示词](inference-stall-next-window-prompt-20261021.md)。旧“已完成/已部署/唯一入口”均为历史。新AI先只读重核，不据旧授权自动运行变更。
 
 # FastLLM 请求观测 off/user/debug 方案、实施计划与验收合同
 
@@ -188,8 +191,10 @@ Python callback 和请求总平均速率只作为单独标注的诊断字段，�
 
 颜色只能改变终端副本：
 
-- L1/L2/L3/MISS/Vision：同一缓存色系不同颜色；
-- Prefill：蓝色系；
+- 缓存相关（L1/L2/L3(SSD)/MISS、L1/L2 可复用前缀、恢复前缀缓存、缓存容量）：统一黄色系；
+  L1 用亮黄、L2 用中金、L3/SSD 用最深金；恢复前缀缓存用浅黄，缓存容量用浅金，MISS 用橙黄；
+- Vision：单独色系（45），不参与缓存黄；
+- Prefill：蓝色系；首 token 耗时（TTFT，含缓存恢复+视觉+预填充+首解码步）在终端归入此蓝色系；
 - Native decode：绿色系；
 - Tool：洋红色；
 - Finished：白/绿色；
@@ -291,7 +296,7 @@ P0 已实现并通过原有无 GPU 验证：
 2. 执行 `git status --short --branch`、`git diff --check`、`git log -5 --oneline`，核对源码、分支、已有提交和用户改动。只读检查实际服务/端口/GPU/库路径，区分历史快照与当前现场，不自动重启或停止进程。
 3. 多模态 P0 视为已有实现和证据；除后续源码变化触及相关路径，不重复该批测试。优先接续用户明确尚未完成的原生推理速度显示；具体锚点和关联测试陷阱见第 14 节。其他待办依新窗口用户指令收敛，不能把交接本身当作授权一次改完所有未完成项。
 4. 源码自审查先确定完整且最小的可合并批次；可一起完成且不冲突的实现/测试不得拆成多轮。真实提交 token 计数、单调生成窗口、Python/native 字段分离及必要关联测试应作为同一逻辑变更。不得为命中或显示增加额外模型计算、GPU 同步、SSD 读取或大块复制。
-5. 自审确认后才构建：使用既有 build，起构建前确认同目录无其他构建，显式 SM75，`make -j36 fastllm_tools`；保留完整日志、错误计数、真实重编/增量状态和库 SHA256。无源码变化不重复构建。
+5. 自审确认后才构建：使用既有 build，起构建前确认同目录无其他构建，显式 SM75，`make -j30 fastllm_tools`；保留完整日志、错误计数、真实重编/增量状态和库 SHA256。无源码变化不重复构建。
 6. 实机前记录可提前复现判定；可在 host/T0 复现的先做，必要 GPU 路径采用压缩 T1/最小短跑。测试输入只从 `/mnt/nvme/LLM/0925/测试` 读取并先记录哈希/大小/mtime/解析范围；各根目录用途不得混用。完成获准范围内不冲突的一次性验收，逐项区分“已实现/已验证/未验证”。
 7. 用户部署只用第 13 节原命令。隔离验证命令、8192 容量和专用 SSD 都不是用户部署命令；不得换用户 SSD、改原 r8 路径或用包装脚本替代直接命令。
 8. 阶段性汇报并保存中文本地 Git checkpoint，不 push。失败、重复失败、无有效进度或预见性失败立即汇报并停止；不重试同一失败路径。真正存在需要用户决定的口径/阈值/性能冲突时停下来，不能自行拍板；已经授权和取消的事项不重复询问。
@@ -395,7 +400,7 @@ XDG_CACHE_HOME=/mnt/nvme/LLM/0925/build/request-observability-20261016/xdg-cache
 ### 14.3 已有验证及不能直接复用的命令
 
 - 五组 host 文件测试：`test_terminal_colorizer.py`、`test_request_progress.py`、`test_pstate_controller.py`、`test_prefix_cache_logging.py`、`test_image_embedding_cache.py`；收据在第 11 节。原先逐文件运行通过；`unittest test.api...` 的包导入方式曾失败，不重试该导入路径。旧测试预期不覆盖新的速度合同。
-- 实际 finder / SaveLoad 往返 T0 命令（仅在相关源码变化后需要重验时使用）：`/home/sy/miniconda3/envs/fastllm5/bin/python -B test/api/test_qwen35_snapshot_source_t0.py`，工作目录为当前源码。脚本内部使用 `make -j36`，产物位于固定 build 的 `host-probes/source-finder/<唯一tag>`，日志使用唯一 tag，不覆盖历史文件。
+- 实际 finder / SaveLoad 往返 T0 命令（仅在相关源码变化后需要重验时使用）：`/home/sy/miniconda3/envs/fastllm5/bin/python -B test/api/test_qwen35_snapshot_source_t0.py`，工作目录为当前源码。历史脚本内部使用 `make -j36`；后续重验前须先将实际构建并发统一为 30，不得直接沿用旧值，产物位于固定 build 的 `host-probes/source-finder/<唯一tag>`，日志使用唯一 tag，不覆盖历史文件。
 - 往返 T0 首次 json11 `-Werror` 失败已经修正并在新授权下通过；目前仅第三方 `json11.o` 移除 `-Werror`，实际抽取生产代码的 probe 仍保留。成功编译日志：`/mnt/nvme/LLM/0925/logs/t0-snapshot-source-compile-20261017T004423Z-e7498dd6.log`；断言程序成功时 run 日志可为空，以 exit code 和第 11 节通过收据为准，不再把它描述为待复验。
 - `/mnt/nvme/LLM/0925/logs/validation-finish-20261017/p0_supervisor.py` 的 main 会自动启动 baseline/candidate perf、seed/restart 并新建 SSD，**不得直接作为新窗口入口运行**。已经通过的最小 P0 wrapper 为 `/mnt/nvme/LLM/0925/logs/validation-finish-20261017/p0_restart_only_20261017.py`，同样不能无变化重复执行；它也不能替代原用户部署命令。
 - 受控 P0 SSD 是 `SSD/p0-live-remaining-20261017-candidate`，用户部署 SSD 是第 13 节的 `SSD/qwen38-observability-off-compat-20261016`。二者不能混用，不能因测试便利切换用户缓存现场。
@@ -443,7 +448,7 @@ XDG_CACHE_HOME=/mnt/nvme/LLM/0925/build/request-observability-20261016/xdg-cache
 - 先完成 27 项 host/T0（8 colorizer + 18 user/native emitter + 1 request progress），全部通过。最后一项的旧 callback 别名测试不代表 native 速度正确。host/T0 不能替代后面的新库实机证明。
 - 预复现判定：显示筛选、原值/顺序不变、完整日志、ready 门和原颜色都先用 host/T0 复现。真实请求只验证打包新库的生产发射链和同源 user 投影，输入短、每次输出上限 32；不做长跑或多模态 P0 重验。
 
-构建：
+历史实际构建（原样保留；后续构建统一使用 `-j30`）：
 
 ```bash
 cd /mnt/nvme/LLM/0925/build/request-observability-20261016
@@ -719,7 +724,7 @@ SSE写出测速和reasoning/answer token分账已取消，不列为待实现或�
 2. 一次自审收敛可合并批次：缓存发布修复、native分块prefill真实进度、SSD后台真实状态事件及必要多模态字段；debug/raw先实现和验证，user后投影，不能在user独立修复统计。
 3. 多模态user应清楚表达哪张图片/视频、缓存命中来源、复用的visual token和是否编码；没有原生标识/字段必须先补raw，不独立编号/计时/推算。decode当前是累计窗口；实时输出策略不得仅凭代理偏好取消，先保持既有事实源。
 4. 已读源码和真实日志后才实现，合并必要的host/T0/压缩GPU控制变量一次验收。必须覆盖恢复前缀不是chunk倍数、同图片续聊后段增长、换图拒绝、DFlash状态与计数、缓存入队/提交/失败和prefill过程先于first-token。旧P0无变化通过不能替代这些新场景。
-5. 显式SM75、make-j36、同build无其他构建；用户服务现为466617/colorizer466618，不再沿用419532旧快照，8080/GPU0–4/原SSD/r8日志/818688池保持。当前尚未启停服务或修改产品/构建，GPU5–9只读快照为空闲，实机前仍需再查。
+5. 显式SM75、make-j30、同build无其他构建；用户服务现为466617/colorizer466618，不再沿用419532旧快照，8080/GPU0–4/原SSD/r8日志/818688池保持。当前尚未启停服务或修改产品/构建，GPU5–9只读快照为空闲，实机前仍需再查。
 6. 阶段保存中文本地checkpoint；本节是新问题记录，不是实现/构建/验收完成声明。失败记录原样保留，禁止重复同一失败路径。
 
 ### 22.4 P0/P1严重等级
@@ -1044,7 +1049,7 @@ XDG_CACHE_HOME=/mnt/nvme/LLM/0925/build/request-observability-20261016/xdg-cache
 
 复现先用host/T0：现存store探针evidence/tools、生产发布抽取test/api/test_qwen35_direct_publish_t0.py等按实际触及路径选择，后者页表为fake、ledger真实，只能证明事务和查询次数，不是SSD吞吐基准。必要GPU验证使用压缩T1、独立SSD与短输入；输入只从测试目录取并先记录大小/mtime/SHA/解析范围。已有用户117760-token请求只读复用，不要求用户再发相同长请求，也不由代理重放100K/147456/256000来定位。用户后续主动测试可以按原事件观察，不能伪造输入来源。
 
-源码自审完成后才构建：同build无并发构建，沿用Cache，显式SM75，make -j36 fastllm_tools；无源码变化不重建。新库构建/host/T0/T1、同源debug/raw、完整性、故障回滚与隔离效果必须区分证据范围，失败立即汇报并停止同一路径，不无效重试。测试/控制变量合并一次完成，阶段中文本地checkpoint。
+源码自审完成后才构建：同build无并发构建，沿用Cache，显式SM75，make -j30 fastllm_tools；无源码变化不重建。新库构建/host/T0/T1、同源debug/raw、完整性、故障回滚与隔离效果必须区分证据范围，失败立即汇报并停止同一路径，不无效重试。测试/控制变量合并一次完成，阶段中文本地checkpoint。
 
 ### 27.5 已有证据与不可恢复的取消项
 
@@ -1223,7 +1228,7 @@ T0 结果（357.5 MB 隔离副本，只读）：读取 `load_ms` 基线 478.2 �
 
 ### 29.6 纪律
 
-不自动启停/部署；任何 restart/deploy 需用户逐字指令；动作先写 logs/actions.jsonl；构建 -j36+SM75；先 T0 后部署；没实测不报数字。
+不自动启停/部署；任何 restart/deploy 需用户逐字指令；动作先写 logs/actions.jsonl；构建 -j30+SM75；先 T0 后部署；没实测不报数字。
 
 证据总包：docs/request-observability-b21-evidence-20261018.md（现场核对、今日实测序列、逐段原始事件、实验台账、掉卡事故、硬件实测、未证实项、复现命令）。
 
@@ -1490,3 +1495,118 @@ user/debug共用同一采集和事件schema；user不另建计时、内存采样
 03a仅纠正误加的部署心跳联动：加载保持原样，推理每秒phase_status保留，user是debug/raw严格子集。首次启动被host OOM杀死已有内核证据；64.236GiB真实control.log的索引重建会ReadWholeFile整读，master同样有此代码；当前是否实际触发重建尚未查核，无分配栈/CPU复现/修复。一次startup原始阶段runtime_buffers明确且RSS暴涨；并行-j36构建的内存竞争未量化，不得用未排除混杂的数据断言单一根因。control.log是权威缓存记录，禁止当普通日志删除。只读快照11:03+08时无服务/8080监听，后续需再核对。
 
 用户最新只授权更新文档/交接；本代理已停止实现与调查，没有再构建、部署或GPU动作。下一AI先只读核对后等用户指定基准/回退或修复方向。所有历史“自动部署/当前PID/旧源码路径/最新构建”只属当时时点，禁止直接执行旧入口。57项历史evidence删除保持未暂存；旧损失和留痕缺口不因新提交抹去。
+## 2026-10-20 推理每秒状态（新分支实现，当前线）
+
+分支 `feat/inference-per-second-status-20261020`（基于 master `5aeae878`，不复用 `fix/request-phase-heartbeat-20261020`）。要求：推理期间每秒打印、空转也打印、一秒内多条全部输出、带时间戳与 CPU/内存/GPU；`user` 是 `debug/raw` 的严格投影，后端日志始终 debug，终端与 `--user-log` 才是 user 视图。
+
+实现与证据见 [inference-per-second-20261020.md](inference-per-second-20261020.md)：native `category=progress event=progress` 与 python `python_callback_interval` 两条来源分源显示；请求级 1s pump 保证空闲每秒一行；资源值由进程级单例每秒采样一次；`--user-log` 在无终端时保留 user 视图。CPU 42+8+5 项通过，真实 raw 回放 208/208 一一对应。
+
+未闭环：服务侧重建仍报 `v4_record_length`，与离线探针（可解码全部 9,694 条）不一致，已加 offset/type/seq 诊断。旧 `SSD/20261019` 经用户同意可舍弃。
+
+
+## 2026-10-20 推理状态与容量首批修复补充
+
+本节对应用户本次批准的首批范围；代码 742a2fda，测试夹具 c2136f1d，持久缓存公开 getter 修正 777f0cb9。验收与构建收据见 docs/inference-status-capacity-repair-20261020.md；真实 GPU 表现尚未验收。
+
+- user 每秒主状态仅选择 raw 的 progress/request_status。该事件 measurement=native_status_snapshot，由 Python 复制原生只读快照并附进程/主机/服务 GPU 资源快照，先写入 raw/debug 后再投影。
+- progress/progress（Python Callback、events/s、python_callback_tokens_s）和 decode/native_decode 的周期累计均速完整保留在 raw/debug，不进入 user。user 在 native_generation_summary 显示 native_average_tokens_s；API request_finished 仍在 tool_call 之后。
+- prefill 按既有原生 forward 分块返回点更新完成 token、单调时间窗口和速度，排除 Vision 编码；不改变 chunk 配置、不增加 GPU 同步、不以 kernel 已提交冒充已完成。不具备新完成样本时 pending，样本过期则 stale，不能把 0 回调当 0 tokens/s。
+- L1 user 显示限制所需 K/V/TP 池的 used/free/total token 槽位。free 是未占用页；包含可回收 trie 的 allocatable_tokens 单独保留在 raw/debug，不把各层/卡副本累加成 token。
+- L2 已用量读取真实池 state.bytes，独立于 FASTLLM_PREFIX_CACHE_SPILL_STATS；按实际上限产生 GiB 字段。SSD 使用不 DrainForRead 的 CapacityObservation，显示 control.log 物理字节相对实际配额的余量，保留 inflight 账。余量不是特定 checkpoint 的写入保证。
+- 容量 busy/disabled/unavailable 与资源 pending/stale/unknown 明确显示，不把查询失败或未初始化填成 0。
+- 资源由进程单例采样，GPU 按 CUDA_VISIBLE_DEVICES 与 PCI/UUID 解析，无法确定范围则 unknown。GPU max 是服务可见卡最大利用率，GPU memory total 是这些卡的设备级已用显存合计，并非本请求独占用量。load1 仅留在 raw/debug。
+- user 不独立计时、不查询缓存、不重算容量、不合并不同来源窗口；颜色表及加载 ready 门保持，server/raw 无 ANSI。
+
+本补充不关闭多次请求缓存失效、B21、长上下文或旧缓存遗留事项，也不授权自动部署、重启或代发推理。
+
+
+2026-10-20 本补充阶段收尾：代码/CPU-T0/构建产物通过，未部署；首轮两项夹具失败和一次 private store 编译失败已实际修正，原始记录保留。最终证据与限制见 docs/inference-status-capacity-repair-20261020.md 最终交付收据，不代表真实 GPU/性能验收。
+
+
+## 2026-10-20 用户实测后的精简显示与语言补充
+
+本节按用户最新明确反馈覆盖前文“user每秒拼接资源”及“所有终端固定标签仅英文”的范围解释。代码23928787，证据见 docs/user-terminal-compact-20261020.md。
+
+- user每秒主行只保留真实阶段、原生速度和完成/输出token。GPU列表/利用率/显存、进程/主机RAM、window、sample age及资源采样状态只留raw/debug。
+- L1/L2/SSD容量从同一raw事件复制成独立行；首次、阶段/状态/配额变化显示，不给每秒主行重复拼整段。
+- --user-language en|zh默认en，仅ready后user固定标签与user.log生效。中文不进入server/raw；debug/off与加载阶段原样。数值、时间、公开ID、原始错误详情、输入/模型输出/模板不翻译。
+- 原生采集、ABI、缓存、速度计量与库不变；仅交付独立Python显示脚本，当前实例不热改。
+- 68项CPU/CLI及实际raw回放通过；用户请求68条原始状态仍有68条简短进度，容量独立5行。原始失败与修正记录保留。新脚本尚未由本代理上线，无新增模型请求。
+
+
+## 2026-10-20 断连终态与真实事实修复交付
+
+
+## 最终交付收据：构建完成，等待用户切换实测
+
+记录时间：2026-10-20T15:38:14.747142+00:00。
+- 新构建：build/debug-evidence-repair-20261020-r1/production。
+- 原生提交5a4b2d04；最终Python提交b8e46241；100个Python文件逐项SHA一致，manifest明确区分来源。
+- 库SHA256：d28cc597620a4f72a93e9b4822a16dedba663b5e4d383cc93741d90998094e7d。
+- cmake/make rc0，-j36，编译进程峰值68，error0，仅SM75；ldd无缺失、4项ABI齐全。
+- 119项联合首轮的3个问题经定向22项修正复核关闭；原生raw原skip补跑通过。独立review复现容量-3与正常-1尾片取消两种handle复用误abort，最小Python修正后受影响29项全通过；最后新包原生库依赖的2项mocknative上下文检查全通过0skip，原先待新库检查已闭合。保留所有首轮失败；不把这些当成GPU推理验收。
+- 真实raw en/zh/debug回放全部无损；user资源诊断隐藏，debug保留采样/所有权和候选拒绝事实。
+- 中文：bash /mnt/nvme/LLM/0925/logs/debug-evidence-repair-20261020-r1/deployment/DEPLOY-ZH.sh
+- 英文：bash /mnt/nvme/LLM/0925/logs/debug-evidence-repair-20261020-r1/deployment/DEPLOY-EN.sh
+- 两个脚本syntax通过，READY-RECEIPT为ready_for_user_start_not_executed。用户自行停止旧前台服务后运行；8080占用将拒绝启动，脚本不杀旧进程。新日志使用独立user-deploy-debugrepair目录，避免混多PID。
+- 终端/user.log为en/zh user投影；server.log/raw.log完整debug，启动阶段原样，prefix_cache_log_level显式debug，DIRECT_IO仍0。
+- 助手没有部署/启停/发模型请求/写生产SSD；最后只读8080为PID260000，6个保护文件SHA/inode全匹配。master5aeae878未改，57项历史删除未暂存。
+- 源码提交：ca4e4629（主候选）、5a4b2d04（首轮修正）、b8e46241（独立review终态句柄修正）；文档提交另记。
+
+### 交付边界
+
+已修复代码并完成CPU/构建/产物范围：断连终态与心跳停止；缺观察源不再伪造缓存失败；已释放native handle不误abort复用请求；阶段/容量采样时钟、SSD时间范围、bounded原始诊断来源。
+尚未验收：真实GPU请求和性能。客户端/代理为何断连（30d6bbf5约58.885秒）未归责；用户插件注入导致前部系统文本替换有实际token证据，但插件源码未查；内存增长不等于泄漏，未证明OOM。上述事项不能因本次构建通过而关闭。
+
+最终权威收据：logs/debug-evidence-repair-20261020-r1/FINAL-RECEIPT.json、build-artifact/ARTIFACT-RESULT.json、deployment/READY-RECEIPT.json。旧历史表述保留，不以其PID/验收状态覆盖本节。
+
+
+## 2026-10-20 用户授权部署与监控现场
+
+
+## 监控与部署阶段收尾（2026-10-20T15:51:55.482449+00:00）
+
+独立监控已修正控制器事件误分类并连续三轮成功，仅监控进程替换，服务/显示进程未动；原误告警和撤回记录保留。现监控PID289253，每5秒，截止2026-10-20T17:49:14Z（本地10月21日01:49:14）。当前记录真实用户请求0；启动核验通过，推理与断连收尾实机验收仍待用户发起。
+
+最新PID284807/284806、8080与实际库SHA再次核对通过；master仍5aeae878。最终收据 logs/debug-evidence-deploy-20261020T154610584958Z/DEPLOYMENT-RESULT.json。user日志路径 logs/user-deploy-debugrepair-20261020T154610621587450Z-284801/user.log；完整debug为同目录raw.log/server.log。
+
+
+## 2026-10-21 活跃请求停滞证据补充（9bb1d7dc，验收进行中）
+
+旧版debug完整保存已有事件，仍不足以保证普通status查询/输出线程自身堵塞时保留现场。本次增加独立native诊断registry与Python watcher，debug请求期间运行；off/user不采集，不在启动或无请求空闲时生成诊断。user仍为原始debug/raw投影。
+
+启用新诊断必须设置FASTLLM_DIAGNOSTIC_LOG_DIR到logs下专用目录，FASTLLM_DIAGNOSTIC_STALL_SECONDS默认15秒。持续无实际phase/token/chunk完成进度或指定真实等待达到阈值时，独立写request-*.json及events.jsonl并fsync；main raw引用文件路径/SHA/字节数，logger堵塞时独立文件仍保留。主日志不是额外诊断文件的替代品，报障需一起提供。采集失败、权限错误、队列或配额到顶必须作为真实状态保存，不伪造成功。
+
+字段含public request id/native handle/各自generation、实际OS wall和monotonic时钟、native operation/resource/tid/start/end/elapsed、Python捕获时栈、/proc线程wchan/syscall/kernel_stack/status、进程与主机内存及模块maps。native operation读取与线程采集为先后观察，不能描述为同一原子时刻。OS时钟同步状态明确not_verified，未校时不承诺外部绝对时间。
+
+原生栈只是在同代次/operation/resource/tid首次入口捕获的8帧，最多16类，可能提前耗尽，后续真实等待仍有操作/资源/线程/时间并显式label_budget_exhausted；它不是当前native用户态栈。Python/proc证据也有线程/字节上限与权限限制。进程滚动10分钟最多16份/16MiB、单请求最多16份/16MiB、每段无进展最多3份；真进度恢复episode，配额到顶显式记录恢复时点，128MiB诊断目录预算不自动删除历史。
+
+CPU联合140项0失败0错误1源码无库skip已通过；fresh SM75/-j36构建和GPU5–9两请求验收尚未完成。该设计加强故障定位证据，不代表所有卡死根因已修或所有故障都无需复现。最终结果见docs/debug-evidence-stall-20261021.md和logs/debug-evidence-stall-20261021-r1。
+
+
+## 2026-10-21 最终验收与API取消后的原生收尾
+
+当前部署native9bb1d7dc/Python61b70c2d、r2完整包，8080/API71839。新独立诊断在一次GPU5–9实测实际落盘3份，已用入口地址符号化与线程优先关联核验；完整结果及失败修复证据以debug-evidence-stall-20261021.md末节为准。
+
+API request_finished取消终态不代表已经提交的GPU/native forward可立刻中断。实机显示取消后约1.034秒的prefill/first_token/native progress和abort cleanup仍是底层真实事实：debug/raw必须保留，不能笼统当作Python幽灵循环删掉。user已经完成的public request不得被这些事件重新激活；最近4096终态owner有界保留，warning/error不隐藏，新publicID复用handle正常，纯显示不改原字段或时间戳。
+
+生产已按用户最新授权部署，未代发推理，等待用户复现原历史长卡顿；记录能力的验收不是原卡顿根因修复验收。
+
+
+## 2026-10-21 CPU忙GPU闲停滞与账本修复交付
+
+实际生产复现证明不能以CPU低负载作为请求停滞告警前提：nativeCPU约100%单核、GPU全0、token不推进同样必须留痕；旧错误条件已被独立11fixture规则取代，当前monitor140878。API取消也不代表native返回，应保留nativepending及后续排队证据；原始行身份有非法追加Auto时明确拒收/留badline，不拼造新请求ID；日志来源积压/时钟旧则标记source_unreliable，不能伪报精准阶段。
+
+账本ObserveL1超限重复全表扫已actual-header CPU复现并最小有界修复，生产3ae254c1/API139495已ready。功能/源码/CPU/构建/部署和用户复现验收分开，当前真实复现仍待用户。详见cache-ledger-stall-repair-20261021.md最终节。
+
+
+## 2026-10-21 用户换AI完整交接：空转未闭环
+
+唯一当前入口 docs/inference-stall-handoff-20261021.md；完整提示词 docs/inference-stall-next-window-prompt-20261021.md。用户最新仍报告空转，原故障/性能回退没有完整实机闭环。代码修复/CPU/build/ready不等原卡死根治。
+09:27:28(+08)快照：139495/139496/140878 alive，8080归139495、实际新库d1a88100…40fb489a；六请求API ok/native_closed，用户仍报告客户端空转，需同public ID/时间对齐，不能否认用户或混用旧71839。
+本轮仅只读/全部相关文档/中文本地交接提交，不再代码/构建/启停/推理。下一AI先重核，再由用户指定动作。master5aeae878未改，57历史删除不暂存；完整证据/原失败/权限/监控到期无通知/master未同条件GPU A/B均在当前入口与handoff-current快照。
+
+
+## 最终交接时点更正：监控已经到期，未自动续开
+
+2026-10-21 01:41:50.203427 UTC / 09:41:50.203427(+08)只读最终核对：API139495与中文user139496仍存活，140878进程已不存在。monitor-r2/STOPPED.json实际记录01:39:15.684070Z“Requested monitoring duration completed; API left running”；最后样本360在01:39:10.734487Z，success=true/backlog0，六个已结束请求relevant=false。本次没有续开监控，也未重启服务或发请求。此条覆盖前面09:27“监控尚在运行”的历史时点；不能再声称当前有后台5秒资源监控。服务debug/raw与请求内15秒诊断配置仍保留，但不把这等同新的实测保证。新AI若要续开只读监控，先向用户准确说明当前已到期，不能据旧30分钟授权自动续开。原始FINAL-TIME-CHECK.json保存在ledgerphase/handoff-current，旧快照未改。

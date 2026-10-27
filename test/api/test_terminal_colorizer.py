@@ -7,6 +7,11 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "fastllm_pytools"))
 from terminal_colorizer import (
     ANSI_RESET,
+    CACHE_CAPACITY_COLOR,
+    CACHE_COLORS,
+    CACHE_RESTORE_COLOR,
+    COLORS,
+    DECODE_AVERAGE_COLOR,
     colorize_line,
     process_lines,
     strip_ansi,
@@ -23,6 +28,93 @@ class TerminalColorizerTest(unittest.TestCase):
         colored = colorize_line(line)
         self.assertIn("\033[32m", colored)
         self.assertEqual(strip_ansi(colored), line)
+
+    def test_prefill_and_native_decode_status_use_distinct_contract_colors(self):
+        prefill = ("[fastllm-event] seq=1 timestamp_monotonic_ns=2 category=progress "
+                   "request=req-1 native_handle=7 event=request_status phase=prefill "
+                   "native_rate_state=fresh native_interval_tokens_s=886.324 "
+                   "prefill_completed_tokens=1024 prefill_total_tokens=1280\n")
+        decode = ("[fastllm-event] seq=2 timestamp_monotonic_ns=3 category=progress "
+                  "request=req-1 native_handle=7 event=request_status phase=decode "
+                  "native_rate_state=fresh native_interval_tokens_s=68.570 "
+                  "native_output_tokens=475\n")
+        log, terminal = io.StringIO(), io.StringIO()
+        process_lines([READY, prefill, decode], log, terminal, "user")
+        tty = terminal.getvalue()
+        prefill_line = next(line for line in tty.splitlines() if "Prefill" in line)
+        decode_line = next(line for line in tty.splitlines() if "Native decode" in line)
+        self.assertTrue(prefill_line.startswith(COLORS["prefill"]))
+        self.assertTrue(decode_line.startswith(COLORS["decode"]))
+        self.assertNotIn(COLORS["progress"], tty)
+        self.assertNotEqual(COLORS["prefill"], COLORS["decode"])
+        self.assertEqual(log.getvalue(), READY + prefill + decode)
+        self.assertNotIn("\033[", log.getvalue())
+
+    def test_cache_restore_status_uses_cache_color_not_decode(self):
+        restore = ("[fastllm-event] seq=3 timestamp_monotonic_ns=4 category=progress "
+                   "request=req-1 native_handle=7 event=request_status phase=cache_restore "
+                   "native_rate_state=pending\n")
+        log, terminal = io.StringIO(), io.StringIO()
+        process_lines([READY, restore], log, terminal, "user")
+        line = next(item for item in terminal.getvalue().splitlines()
+                    if "Restoring prefix cache" in item)
+        self.assertTrue(line.startswith(CACHE_RESTORE_COLOR))
+        self.assertNotIn(COLORS["decode"], terminal.getvalue())
+        self.assertNotEqual(CACHE_RESTORE_COLOR, COLORS["decode"])
+        self.assertEqual(log.getvalue(), READY + restore)
+
+    def test_capacity_and_decode_average_differ_from_decode(self):
+        status = ("[fastllm-event] seq=5 timestamp_monotonic_ns=6 category=progress "
+                  "request=req-1 native_handle=7 event=request_status phase=decode "
+                  "native_rate_state=fresh native_interval_tokens_s=70.540 "
+                  "native_output_tokens=125 l1_capacity_state=ok l1_used_tokens=99456 "
+                  "l1_available_tokens=719232 l1_total_tokens=818688\n")
+        average = ("[fastllm-event] seq=6 timestamp_monotonic_ns=7 category=output "
+                   "request=req-1 native_handle=7 event=native_generation_summary "
+                   "native_rate_available=1 native_average_tokens_s=83.529\n")
+        log, terminal = io.StringIO(), io.StringIO()
+        process_lines([READY, status, average], log, terminal, "user")
+        tty = terminal.getvalue()
+        decode_line = next(item for item in tty.splitlines() if "Native decode |" in item)
+        capacity_line = next(item for item in tty.splitlines() if "Cache capacity" in item)
+        average_line = next(item for item in tty.splitlines() if "Native decode average" in item)
+        self.assertTrue(decode_line.startswith(COLORS["decode"]))
+        self.assertTrue(capacity_line.startswith(CACHE_CAPACITY_COLOR))
+        self.assertTrue(average_line.startswith(DECODE_AVERAGE_COLOR))
+        self.assertNotEqual(CACHE_CAPACITY_COLOR, COLORS["decode"])
+        self.assertNotEqual(DECODE_AVERAGE_COLOR, COLORS["decode"])
+        self.assertEqual(log.getvalue(), READY + status + average)
+
+    def test_cache_family_is_yellow_and_tiers_are_distinct(self):
+        candidates = ("[fastllm-event] seq=7 timestamp_monotonic_ns=8 category=cache "
+                      "request=req-1 native_handle=7 event=cache_candidates "
+                      "l1_resident_tokens=14976 l2_host_tokens=0 l2_query_status=ok\n")
+        ssd = ("[fastllm-event] seq=8 timestamp_monotonic_ns=9 category=cache "
+               "request=req-1 native_handle=7 event=cache_result source_tier=L3 "
+               "effective_reused_tokens=96896 read_mib_s=2011.9\n")
+        log, terminal = io.StringIO(), io.StringIO()
+        process_lines([READY, candidates, ssd], log, terminal, "user")
+        tty = terminal.getvalue()
+        l1 = next(item for item in tty.splitlines() if "L1 prefix candidate" in item)
+        l2 = next(item for item in tty.splitlines() if "L2 prefix candidate" in item)
+        l3 = next(item for item in tty.splitlines() if "SSD cache: hit" in item)
+        self.assertTrue(l1.startswith(CACHE_COLORS["L1"]))
+        self.assertTrue(l2.startswith(CACHE_COLORS["L2"]))
+        self.assertTrue(l3.startswith(CACHE_COLORS["L3"]))
+        self.assertEqual([CACHE_COLORS[t] for t in ("L1", "L2", "L3")],
+                         ["\033[38;5;226m", "\033[38;5;178m", "\033[38;5;136m"])
+        self.assertEqual(len(set(CACHE_COLORS.values())), 4)
+        self.assertEqual(log.getvalue(), READY + candidates + ssd)
+
+    def test_first_token_uses_prefill_blue(self):
+        first = ("[fastllm-event] seq=9 timestamp_monotonic_ns=10 category=output "
+                 "request=req-1 native_handle=7 event=native_first_token ttft_ms=6674.545\n")
+        log, terminal = io.StringIO(), io.StringIO()
+        process_lines([READY, first], log, terminal, "user")
+        line = next(item for item in terminal.getvalue().splitlines() if "First token" in item)
+        self.assertTrue(line.startswith(COLORS["prefill"]))
+        self.assertNotIn(COLORS["decode"], terminal.getvalue())
+        self.assertEqual(log.getvalue(), READY + first)
 
     def test_unknown_line_stays_plain(self):
         line = "ordinary server message\n"

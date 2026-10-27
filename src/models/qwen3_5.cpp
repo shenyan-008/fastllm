@@ -3,8 +3,10 @@
 //
 
 #include "utils.h"
+#include "utils/checkpoint_trace.h"
 #include "utils/load_stage_timing.h"
 #include "utils/prefix_cache_logging.h"
+#include "utils/prefill_chunk_profile.h"
 #include "utils/snapshot_prefix_identity.h"
 
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
@@ -667,7 +669,22 @@ namespace fastllm {
         QWEN35_MTP_FAST_SEQ_MAX - 1;
     static constexpr int QWEN35_MTP_PREFIX_SNAPSHOT_BATCH_MAX = 4;
     static constexpr int QWEN35_BATCH_PREFILL_SEQ_MAX = 4096;
-    static constexpr int QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE = 2048;
+    // Long multimodal prefills are split into fixed chunks and each chunk pays a
+    // draft + checkpoint boundary. The value used to be hard-coded to 2048, which
+    // made the boundary frequency untunable from the command line. Allow an
+    // explicit opt-in override (default keeps the historical 2048 behaviour).
+    static int Qwen35PrefillChunkMax() {
+        static const int value = []() {
+            const char *env = getenv("FASTLLM_QWEN35_PREFILL_CHUNK_MAX");
+            int v = (env != nullptr) ? atoi(env) : 0;
+            if (v <= 0) return 2048;
+            if (v < 512) return 512;
+            if (v > 8192) return 8192;
+            return v;
+        }();
+        return value;
+    }
+    static const int QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE = Qwen35PrefillChunkMax();
 
     static int Qwen35DFlashCacheTrimThreshold(int slidingWindow) {
         const int keepTokens = std::max(1, slidingWindow - 1);
@@ -1755,7 +1772,9 @@ namespace fastllm {
                     if (tokenReadyRecorded[slot] &&
                         tokenReadyEvents[slot] != nullptr) {
                         FastllmCudaSetDevice(device);
-                        FastllmCudaEventSynchronize(tokenReadyEvents[slot]);
+                        { RequestDiagnosticCurrentOperation diagnosticCompletion("cuda_event_completion_wait",
+                                RequestDiagnosticResource("CUDA.event", tokenReadyEvents[slot]).c_str());
+                            FastllmCudaEventSynchronize(tokenReadyEvents[slot]); }
                     }
                     if (hostSamplingParams[slot] != nullptr) {
                         FastllmCudaHostFree(hostSamplingParams[slot]);
@@ -1795,19 +1814,25 @@ namespace fastllm {
                 if (needGrow && capacity > 0) {
                     for (int i = 0; i < 2; i++) {
                         if (eventPending[i] && events[i] != nullptr) {
-                            FastllmCudaEventSynchronize(events[i]);
+                            { RequestDiagnosticCurrentOperation diagnosticCompletion("cuda_event_completion_wait",
+                                RequestDiagnosticResource("CUDA.event", events[i]).c_str());
+                            FastllmCudaEventSynchronize(events[i]); }
                             eventPending[i] = false;
                         }
                         if (tokenReadyRecorded[i] &&
                             tokenReadyEvents[i] != nullptr) {
-                            FastllmCudaEventSynchronize(tokenReadyEvents[i]);
+                            { RequestDiagnosticCurrentOperation diagnosticCompletion("cuda_event_completion_wait",
+                                RequestDiagnosticResource("CUDA.event", tokenReadyEvents[i]).c_str());
+                            FastllmCudaEventSynchronize(tokenReadyEvents[i]); }
                             tokenReadyRecorded[i] = false;
                         }
                     }
                     if (positionReadyRecorded) {
                         for (void *event : positionReadyEvents) {
                             if (event != nullptr) {
-                                FastllmCudaEventSynchronize(event);
+                                { RequestDiagnosticCurrentOperation diagnosticCompletion("cuda_event_completion_wait",
+                                RequestDiagnosticResource("CUDA.event", event).c_str());
+                            FastllmCudaEventSynchronize(event); }
                             }
                         }
                         positionReadyRecorded = false;
@@ -2134,7 +2159,9 @@ namespace fastllm {
                                 "Qwen3.5 GPU token handoff got invalid host slot.\n");
                 if (eventPending[slot]) {
                     FastllmCudaSetDevice(device);
-                    FastllmCudaEventSynchronize(events[slot]);
+                    { RequestDiagnosticCurrentOperation diagnosticCompletion("cuda_event_completion_wait",
+                                RequestDiagnosticResource("CUDA.event", events[slot]).c_str());
+                            FastllmCudaEventSynchronize(events[slot]); }
                     eventPending[slot] = false;
                 }
                 return std::vector<int>(hostTokens[slot],
@@ -2147,7 +2174,9 @@ namespace fastllm {
                 }
                 for (int i = 0; i < 2; i++) {
                     if (eventPending[i] && events[i] != nullptr) {
-                        FastllmCudaEventSynchronize(events[i]);
+                        { RequestDiagnosticCurrentOperation diagnosticCompletion("cuda_event_completion_wait",
+                                RequestDiagnosticResource("CUDA.event", events[i]).c_str());
+                            FastllmCudaEventSynchronize(events[i]); }
                         eventPending[i] = false;
                     }
                     if (events[i] != nullptr) {
@@ -2156,8 +2185,10 @@ namespace fastllm {
                     }
                     if (tokenReadyEvents[i] != nullptr) {
                         if (tokenReadyRecorded[i]) {
+                            { RequestDiagnosticCurrentOperation diagnosticCompletion("cuda_event_completion_wait",
+                                RequestDiagnosticResource("CUDA.event", tokenReadyEvents[i]).c_str());
                             FastllmCudaEventSynchronize(
-                                tokenReadyEvents[i]);
+                                tokenReadyEvents[i]); }
                             tokenReadyRecorded[i] = false;
                         }
                         FastllmCudaEventDestroy(tokenReadyEvents[i]);
@@ -2179,7 +2210,9 @@ namespace fastllm {
                     }
                     FastllmCudaSetDevice(devices[i]);
                     if (positionReadyRecorded) {
-                        FastllmCudaEventSynchronize(positionReadyEvents[i]);
+                        { RequestDiagnosticCurrentOperation diagnosticCompletion("cuda_event_completion_wait",
+                                RequestDiagnosticResource("CUDA.event", positionReadyEvents[i]).c_str());
+                            FastllmCudaEventSynchronize(positionReadyEvents[i]); }
                     }
                     FastllmCudaEventDestroy(positionReadyEvents[i]);
                     positionReadyEvents[i] = nullptr;
@@ -2187,8 +2220,10 @@ namespace fastllm {
                         forwardReadyEvents[i] != nullptr) {
                         if (i < (int)forwardReadyRecorded.size() &&
                             forwardReadyRecorded[i]) {
+                            { RequestDiagnosticCurrentOperation diagnosticCompletion("cuda_event_completion_wait",
+                                RequestDiagnosticResource("CUDA.event", forwardReadyEvents[i]).c_str());
                             FastllmCudaEventSynchronize(
-                                forwardReadyEvents[i]);
+                                forwardReadyEvents[i]); }
                             forwardReadyRecorded[i] = false;
                         }
                         FastllmCudaEventDestroy(forwardReadyEvents[i]);
@@ -2197,8 +2232,10 @@ namespace fastllm {
                     if (shardSamplingReadyEvents[i] != nullptr) {
                         if (i < (int)shardSamplingReadyRecorded.size() &&
                             shardSamplingReadyRecorded[i]) {
+                            { RequestDiagnosticCurrentOperation diagnosticCompletion("cuda_event_completion_wait",
+                                RequestDiagnosticResource("CUDA.event", shardSamplingReadyEvents[i]).c_str());
                             FastllmCudaEventSynchronize(
-                                shardSamplingReadyEvents[i]);
+                                shardSamplingReadyEvents[i]); }
                             shardSamplingReadyRecorded[i] = false;
                         }
                         FastllmCudaEventDestroy(
@@ -5256,34 +5293,90 @@ namespace fastllm {
             return dst.cpuData != nullptr;
         }
 
-        static bool Qwen35SnapshotCopyCache(
-                const Data &src,
-                Qwen35LinearPrefixSnapshotCache &dst) {
-            dst.valid = false;
-            dst.multiDevice = src.multiDeviceData && !src.multiDeviceDatas.empty();
-            dst.dataDeviceIds = src.dataDeviceIds;
-            dst.tpLayout = src.tpLayout;
-            dst.tpAxis = src.tpAxis;
-            dst.tpRanges = src.tpRanges;
-            dst.tpGlobalDims = src.tpGlobalDims;
-            dst.dims = src.dims;
-            dst.dataType = src.dataType;
-            dst.transposed = src.isLinearAttentionTransposed;
-            if (dst.multiDevice) {
-                for (auto &it : src.multiDeviceDatas) {
-                    if (it.second == nullptr) {
-                        continue;
-                    }
-                    Data &copied = dst.locals[it.first];
-                    if (!Qwen35SnapshotCopyTensor(*it.second, copied)) {
-                        return false;
-                    }
+        static bool Qwen35SnapshotCopyCaches(
+                const std::vector<std::pair<const Data*,
+                    Qwen35LinearPrefixSnapshotCache*> > &caches) {
+            struct Copy {
+                const Data *source;
+                Data *destination;
+            };
+            std::map<int, std::vector<Copy> > byDevice;
+            std::vector<Copy> hostCopies;
+            // Allocate destination map nodes on the scheduler thread. Workers
+            // only fill distinct Data objects while the source state is held
+            // at this exact token boundary; nothing is valid/published yet.
+            auto append = [&](const Data &source, Data &destination) {
+                if (source.dims.empty()) return false;
+                if (source.dataDevice == DataDevice::CUDA) {
+                    if (source.cudaData == nullptr) return false;
+                    const int device = source.dataDeviceIds.empty()
+                        ? GetPointerDeviceId(source.cudaData)
+                        : source.dataDeviceIds[0];
+                    if (device < 0) return false;
+                    byDevice[device].push_back({&source, &destination});
+                } else {
+                    if (source.cpuData == nullptr) return false;
+                    hostCopies.push_back({&source, &destination});
                 }
-                dst.valid = !dst.locals.empty();
-                return dst.valid;
+                return true;
+            };
+            for (const auto &entry : caches) {
+                if (entry.first == nullptr || entry.second == nullptr) return false;
+                const Data &src = *entry.first;
+                auto &dst = *entry.second;
+                dst.valid = false;
+                dst.multiDevice = src.multiDeviceData && !src.multiDeviceDatas.empty();
+                dst.dataDeviceIds = src.dataDeviceIds;
+                dst.tpLayout = src.tpLayout;
+                dst.tpAxis = src.tpAxis;
+                dst.tpRanges = src.tpRanges;
+                dst.tpGlobalDims = src.tpGlobalDims;
+                dst.dims = src.dims;
+                dst.dataType = src.dataType;
+                dst.transposed = src.isLinearAttentionTransposed;
+                if (dst.multiDevice) {
+                    bool found = false;
+                    for (const auto &local : src.multiDeviceDatas) {
+                        if (local.second == nullptr) continue;
+                        if (!append(*local.second, dst.locals[local.first])) return false;
+                        found = true;
+                    }
+                    if (!found) return false;
+                } else if (!append(src, dst.single)) {
+                    return false;
+                }
             }
-            dst.valid = Qwen35SnapshotCopyTensor(src, dst.single);
-            return dst.valid;
+            for (const auto &copy : hostCopies) {
+                if (!Qwen35SnapshotCopyTensor(*copy.source, *copy.destination)) return false;
+            }
+            std::vector<int> devices;
+            std::vector<const std::vector<Copy>*> copies;
+            for (const auto &entry : byDevice) {
+                devices.push_back(entry.first);
+                copies.push_back(&entry.second);
+            }
+            std::vector<char> copied(devices.size(), 0);
+            auto copyRank = [&](int rank, int device) {
+                (void)device;
+                for (const auto &copy : *copies[rank]) {
+                    if (!Qwen35SnapshotCopyTensor(*copy.source, *copy.destination)) return;
+                }
+                copied[rank] = 1;
+            };
+            // Reuse the existing ordered producer/worker handoff. Every copy
+            // remains synchronous on its own device; overlap only independent
+            // devices. The dispatcher joins all callbacks, including errors,
+            // before this function can publish or let the next forward run.
+            if (devices.size() == 1 || (devices.size() > 1 &&
+                !MultiCudaRunDeviceCallbacks(devices, copyRank))) {
+                for (int rank = 0; rank < (int)devices.size(); ++rank) {
+                    copyRank(rank, devices[rank]);
+                }
+            }
+            if (!std::all_of(copied.begin(), copied.end(),
+                    [](char value) { return value != 0; })) return false;
+            for (const auto &entry : caches) entry.second->valid = true;
+            return true;
         }
 
         static void Qwen35ReleasePagedReferencesNoDuplicate(
@@ -5458,28 +5551,43 @@ namespace fastllm {
                 bool requireDFlash = false,
                 int dflashLayers = 0,
                 int dflashKvHeads = 0,
-                int dflashHeadDim = 0) {
+                int dflashHeadDim = 0, std::map<std::string, std::string> *diagnostics = nullptr) {
+            std::map<std::string, uint64_t> rejected;
+            auto reject = [&](const char *reason) { if (diagnostics) ++rejected[reason]; };
+            struct Summary {
+                std::map<std::string, std::string> *out;
+                std::map<std::string, uint64_t> &counts;
+                ~Summary() { if (out) for (const auto &entry : counts)
+                    (*out)["snapshot_reject_" + entry.first] = std::to_string(entry.second); }
+            } summary{diagnostics, rejected};
+            if (diagnostics) (*diagnostics)["snapshot_max_tokens"] = std::to_string(maxCachedLen);
             auto &all = Qwen35LinearPrefixSnapshots();
             auto it = all.find(model);
             if (it == all.end()) {
+                reject("no_snapshot_registry");
                 return nullptr;
             }
+            if (diagnostics) (*diagnostics)["snapshot_count"] = std::to_string(it->second.size());
             const Qwen35LinearPrefixSnapshot *best = nullptr;
             for (auto &snapshotPtr : it->second) {
                 Qwen35LinearPrefixSnapshot *snapshot = snapshotPtr.get();
                 if (snapshot == nullptr || snapshot->cachedLen <= 0 ||
                     snapshot->cachedLen > maxCachedLen ||
                     snapshot->cachedLen > (int)tokens.size()) {
+                    reject("length");
                     continue;
                 }
                 if (exactLen >= 0 && snapshot->cachedLen != exactLen) {
+                    reject("exact_length");
                     continue;
                 }
                 if ((int)snapshot->tokens.size() != snapshot->cachedLen ||
                     !std::equal(snapshot->tokens.begin(), snapshot->tokens.end(), tokens.begin())) {
+                    reject("token_prefix");
                     continue;
                 }
                 if (!Qwen35SnapshotMatchesContext(*snapshot, context)) {
+                    reject("media_position_or_provenance");
                     continue;
                 }
                 if (requireMtp &&
@@ -5488,6 +5596,7 @@ namespace fastllm {
                      snapshot->mtpValue.dims.size() < 2 ||
                      snapshot->mtpKey.dims[1] != snapshot->cachedLen ||
                      snapshot->mtpValue.dims[1] != snapshot->cachedLen)) {
+                    reject("mtp_state");
                     continue;
                 }
                 if (requireDFlash &&
@@ -5495,6 +5604,7 @@ namespace fastllm {
                         *snapshot, snapshot->cachedLen,
                         dflashLayers, dflashKvHeads,
                         dflashHeadDim)) {
+                    reject("dflash_state");
                     continue;
                 }
                 if (best == nullptr ||
@@ -5504,6 +5614,7 @@ namespace fastllm {
                     best = snapshot;
                 }
             }
+            if (diagnostics) (*diagnostics)["snapshot_selected_tokens"] = std::to_string(best ? best->cachedLen : 0);
             return best;
         }
 
@@ -8411,11 +8522,10 @@ namespace fastllm {
             return 0;
         }
 
-        static bool Qwen35SnapshotCopyCache(
-                const Data &src,
-                Qwen35LinearPrefixSnapshotCache &dst) {
-            (void)src;
-            (void)dst;
+        static bool Qwen35SnapshotCopyCaches(
+                const std::vector<std::pair<const Data*,
+                    Qwen35LinearPrefixSnapshotCache*> > &caches) {
+            (void)caches;
             return false;
         }
 
@@ -10424,6 +10534,7 @@ namespace fastllm {
         if (persistentPrefixCache) InitializePersistentPrefixCache();
         else InstallPagedSpillHooks();
         if (persistentPrefixCache) persistentPrefixCache->PrefetchReady();
+        InitializeCacheCapacityObservation();
         _autoFinish.Stop();
         PrintQwen35StartupProfile();
     }
@@ -10591,6 +10702,107 @@ namespace fastllm {
 
     #include "qwen3_5_spill.inc"
 
+    void Qwen3_5Model::InitializeCacheCapacityObservation() {
+        if (GetFastllmObservabilityMode() == FastllmObservabilityMode::Off) return;
+        std::vector<PagedCacheManager*> managers;
+        std::set<PagedCacheManager*> seen;
+        for (int layer = 0; layer < block_cnt; ++layer) {
+            if (Qwen35LayerIsLinearAttention(this, layer)) continue;
+            for (bool key : {true, false}) {
+                auto refs = GetPagedKVCacheManagers(layer, key);
+                if (refs.empty()) return; // Never present a partial layout as total capacity.
+                for (const auto &ref : refs)
+                    if (ref.second && seen.insert(ref.second).second)
+                        managers.push_back(ref.second);
+            }
+        }
+        std::lock_guard<std::mutex> guard(capacityObservationMutex);
+        capacityObservationManagers = std::move(managers);
+    }
+
+    std::map<std::string, std::string> Qwen3_5Model::GetCacheCapacityObservation() {
+        RequestStatusFields fields;
+        const auto stampBegin = [&](const std::string &tier) {
+            fields[tier + "_sample_begin_ns"] = std::to_string(RequestStatusNowNs());
+        };
+        const auto stampEnd = [&](const std::string &tier) {
+            fields[tier + "_sample_end_ns"] = std::to_string(RequestStatusNowNs());
+            fields[tier + "_sample_unix_ns"] = std::to_string(RequestStatusWallNs());
+        };
+        fields["capacity_scope"] = "shared_model_pools";
+        fields["capacity_consistency"] = "independent_tier_samples";
+        stampBegin("l1");
+        std::unique_lock<std::mutex> layout(capacityObservationMutex, std::try_to_lock);
+        if (!layout.owns_lock()) fields["l1_capacity_state"] = "busy";
+        else {
+            std::vector<L1CapacityPageSample> samples;
+            std::vector<std::unique_lock<std::mutex>> locks;
+            for (auto *manager : capacityObservationManagers) {
+                locks.emplace_back(manager->pageIndexLocker, std::try_to_lock);
+                if (!locks.back().owns_lock()) { fields["l1_capacity_state"] = "busy"; break; }
+            }
+            if (!fields.count("l1_capacity_state")) for (auto *manager : capacityObservationManagers) {
+                L1CapacityPageSample sample;
+                sample.total = std::max(0, manager->maxPages);
+                sample.ready = std::max(0, manager->FreePageCount());
+                sample.empty = manager->freePages.size();
+                sample.pageLen = std::max(0, manager->pageLen);
+                sample.bytes = manager->GetBytes();
+                samples.push_back(sample);
+            }
+            if (!fields.count("l1_capacity_state")) {
+                const auto capacity = L1CapacityFields(samples);
+                fields.insert(capacity.begin(), capacity.end());
+                fields["l1_snapshot_consistency"] = "all_required_pool_locks_held";
+                fields["l1_used_scope"] = "allocated_or_retained_including_reserve";
+                fields["l1_available_scope"] = "empty_pages_only";
+            }
+        }
+        if (layout.owns_lock()) layout.unlock();
+        stampEnd("l1");
+        stampBegin("l2");
+        // Capacity uses the real pool ledger, never opt-in diagnostic counters.
+        if (!Qwen35L2HostKVEnabled()) fields["l2_capacity_state"] = "disabled";
+        else if (!pagedSpillState) fields["l2_capacity_state"] = "initializing";
+        else {
+            std::unique_lock<std::mutex> lock(pagedSpillState->poolMutex, std::try_to_lock);
+            if (!lock.owns_lock()) fields["l2_capacity_state"] = "busy";
+            else {
+                fields["l2_capacity_state"] = "ok";
+                ByteCapacityFields(fields, "l2", pagedSpillState->bytes,
+                                   Qwen35L2HostKVPoolLimitBytes());
+            }
+        }
+        stampEnd("l2");
+        fields["l2_accounting"] = "host_kv_pool_ledger";
+        stampBegin("ssd");
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+        if (!persistentPrefixCache)
+            fields["ssd_capacity_state"] = "disabled";
+        else {
+            try {
+                const auto memory = persistentPrefixCache->MemoryObservation();
+                fields.insert(memory.begin(), memory.end());
+                const auto capacity = persistentPrefixCache->CapacityObservation();
+                fields["ssd_capacity_state"] = capacity["state"].string_value();
+
+                if (fields["ssd_capacity_state"] == "ready" ||
+                    fields["ssd_capacity_state"] == "capacity_unavailable") {
+                    const uint64_t physical = std::stoull(capacity["physical_bytes"].string_value());
+                    const uint64_t limit = std::stoull(capacity["limit_bytes"].string_value());
+                    ByteCapacityFields(fields, "ssd", physical, limit);
+                    fields["ssd_accounting"] = capacity["accounting"].string_value();
+                    fields["ssd_inflight_bytes"] = capacity["inflight_bytes"].string_value();
+                }
+            } catch (const std::exception &) { fields["ssd_capacity_state"] = "unavailable"; }
+        }
+#else
+        fields["ssd_capacity_state"] = "disabled";
+#endif
+        stampEnd("ssd");
+        return fields;
+    }
+
     bool Qwen3_5Model::TryRecordPagedPrefixCacheExtra(ResponseContext *context) {
     // 【最快可用·关键修正 2026-10-04】门槛必须早于"做快照"。
     // 实测（H 与 M 两个服务日志的消息签名对比，tag=fastgate-ensurefirst）：
@@ -10676,17 +10888,20 @@ namespace fastllm {
         }
         if (!Qwen35SetSnapshotMatchIdentity(context, *snapshot)) return false;
         snapshot->layers.resize(this->block_cnt);
+        std::vector<std::pair<const Data*, Qwen35LinearPrefixSnapshotCache*> > linearCopies;
+        linearCopies.reserve(this->block_cnt * 2);
         for (int i = 0; i < this->block_cnt; i++) {
             if (!Qwen35LayerIsLinearAttention(this, i)) {
                 continue;
             }
             snapshot->layers[i].linear = true;
-            if (i >= (int)context->pastKeyValues.size() ||
-                !Qwen35SnapshotCopyCache(context->pastKeyValues[i].first, snapshot->layers[i].first) ||
-                !Qwen35SnapshotCopyCache(context->pastKeyValues[i].second, snapshot->layers[i].second)) {
-                return false;
-            }
+            if (i >= (int)context->pastKeyValues.size()) return false;
+            linearCopies.push_back({&context->pastKeyValues[i].first,
+                                    &snapshot->layers[i].first});
+            linearCopies.push_back({&context->pastKeyValues[i].second,
+                                    &snapshot->layers[i].second});
         }
+        if (!Qwen35SnapshotCopyCaches(linearCopies)) return false;
 
         // Full-attention KV enters L2 only on deferred recycle. Keep the
         // matching recurrent/draft state in this snapshot.
@@ -24576,7 +24791,12 @@ namespace fastllm {
             decodePositionValues.reserve(mtpSchedulerLanes);
             decodePositionIds.reserve(mtpSchedulerLanes);
 
+            RequestDiagnosticBatchOperation diagnosticDictWait(RequestDiagnosticHandlesForModel(model),
+                "scheduler_dict_lock_wait", RequestDiagnosticResource("model.dictLocker", &model->dictLocker).c_str());
             std::unique_lock<std::mutex> dictLocker(model->dictLocker);
+            diagnosticDictWait.Finish();
+            RequestDiagnosticBatchOperation diagnosticSelect(RequestDiagnosticHandlesForModel(model),
+                "scheduler_select", RequestDiagnosticResource("model.dictLocker", &model->dictLocker).c_str());
             // The experimental chunked path updates the text-token cursor on
             // each partial forward. Multimodal forwarding owns an additional
             // image/video embedding cursor and must stay on the established
@@ -24632,10 +24852,8 @@ namespace fastllm {
                     continue;
                 }
                 if (ctx->isAbort) {
-                    if (gpuTokenHandoffDiscardedCacheHandles.find(it.first) ==
-                        gpuTokenHandoffDiscardedCacheHandles.end()) {
-                        ctx->TryRecordPagedCache(model);
-                    }
+                    // Same rule as basellm: never publish an aborted prefix while
+                    // holding dictLocker; it can stall the scheduler for a long time.
                     abortHandles.push_back(it.first);
                     continue;
                 }
@@ -24714,6 +24932,9 @@ namespace fastllm {
                             handoffIdlePrefillBatchQuietUs));
                 }
                 if (now < handoffIdlePrefillBatchDeadline) {
+                    diagnosticSelect.Finish();
+                    RequestDiagnosticBatchOperation diagnosticWait(RequestDiagnosticHandlesForModel(model),
+                        "scheduler_batch_collection_wait", "model.dictCV");
                     model->dictCV.wait_until(
                         dictLocker, handoffIdlePrefillBatchDeadline);
                     continue;
@@ -25101,11 +25322,17 @@ namespace fastllm {
                 for (auto *phaseContext : tokenContexts)
                     if (phaseContext) SetFastllmRequestPhase(phaseContext->requestId,
                         selectedIsPrompt ? "prefill" : "decode", "waiting_forward_lock");
+                diagnosticSelect.Finish();
                 dictLocker.unlock();
+                RequestDiagnosticBatchOperation diagnosticForwardWait(handles, "forward_lock_wait",
+                    RequestDiagnosticResource("model.forwardLocker", &forwardLocker).c_str());
                 forwardLocker.lock();
                 for (auto *phaseContext : tokenContexts)
                     if (phaseContext) SetFastllmRequestPhase(phaseContext->requestId,
                         selectedIsPrompt ? "prefill" : "decode", "forward_execution");
+                diagnosticForwardWait.Finish();
+                RequestDiagnosticBatchOperation diagnosticForward(handles, "native_forward",
+                    RequestDiagnosticResource("model.forwardLocker", &forwardLocker).c_str());
 
                 Data inputIds(DataType::FLOAT32, {1, (int)ids.size()}, ids);
                 Data multimodalAdjustedPositionIds;
@@ -25136,6 +25363,11 @@ namespace fastllm {
                 std::set<int> gpuTokenHandoffSpeculatedHandles;
                 const uint64_t nativeStepBeginNs = GetFastllmObservabilityMode() == FastllmObservabilityMode::Off ? 0 : FastllmObservationTimestampNs();
                 const uint64_t nativeVisionBeforeNs = singleContext ? singleContext->nativeGeneration.visionElapsedNs : 0;
+                if (nativeStepBeginNs && selectedIsPrompt) {
+                    for (auto *ctx : tokenContexts)
+                        if (ctx) BeginRequestPrefillStatus(ctx->requestId,
+                            std::max(0, ctx->inputTokens - ctx->cacheLen));
+                }
                 bool consumeGpuTokenHandoff = gpuTokenHandoffPending &&
                     !handles.empty() && seqLens.size() == handles.size() &&
                     tokenContexts.size() == handles.size();
@@ -25492,6 +25724,8 @@ namespace fastllm {
                                 }
                             }
                             bool isLastChunk = st + curLen == len;
+                            const uint64_t observationChunkBeginNs =
+                                nativeStepBeginNs ? FastllmObservationTimestampNs() : 0;
                             auto chunkStartTime = std::chrono::system_clock::now();
                             Data curInput, curPositionIds;
                             Split(inputIds, 1, st, st + curLen, curInput);
@@ -25641,6 +25875,11 @@ namespace fastllm {
                                 std::chrono::duration<double,std::milli>(std::chrono::system_clock::now()-chunkStartTime).count());
 #endif
                             st += curLen;
+                            if (observationChunkBeginNs)
+                                RecordRequestPrefillStatus(singleContext->requestId,
+                                    singleContext->nativeGeneration.prefillTokens + st,
+                                    observationChunkBeginNs, FastllmObservationTimestampNs());
+                            RecordRequestDiagnosticProgress(singleContext->requestId, FastllmObservationTimestampNs());
                             int cachedTokens = longPrefillBaseTokens + st;
                             if (cachedTokens % pageLen == 0) {
                                 singleContext->TryRecordPagedCache(model);
@@ -25890,8 +26129,12 @@ namespace fastllm {
                 }
 
                 const uint64_t nativeStepEndNs = nativeStepBeginNs ? FastllmObservationTimestampNs() : 0;
+                diagnosticForward.Finish();
                 forwardLocker.unlock();
+                RequestDiagnosticBatchOperation diagnosticPublishWait(handles, "scheduler_publish_dict_lock_wait",
+                    RequestDiagnosticResource("model.dictLocker", &model->dictLocker).c_str());
                 dictLocker.lock();
+                diagnosticPublishWait.Finish();
 
                 std::set<int>
                     gpuTokenHandoffCacheAdvancedPastEndHandles;
@@ -26065,6 +26308,9 @@ namespace fastllm {
             }
 
             if (seqLens.empty()) {
+                diagnosticSelect.Finish();
+                RequestDiagnosticBatchOperation diagnosticWait(RequestDiagnosticHandlesForModel(model),
+                    "scheduler_condition_wait", "model.dictCV");
                 if (!orders.empty()) {
                     model->dictCV.wait_for(dictLocker, std::chrono::milliseconds(10));
                 } else {
@@ -28365,6 +28611,7 @@ namespace fastllm {
         if (rawInputs.empty()) {
             return;
         }
+        RequestDiagnosticCurrentOperation diagnosticVision("vision_encode", "Qwen3_5Model.EncodeVisualItems");
         const auto visionStageBegin = std::chrono::steady_clock::now();
         if (context != nullptr) {
             SetFastllmRequestPhase(context->requestId, "vision_encode",
@@ -36504,6 +36751,8 @@ namespace fastllm {
                 context
             );
 
+            if (contextPrefill && GetFastllmObservabilityMode() != FastllmObservabilityMode::Off)
+                BeginRequestPrefillStatus(context->requestId, std::max(0, context->inputTokens - context->cacheLen));
             Data computedMmTokenTypeIds, computedMropePositionIds, computedMropePositionDelta;
             BuildMultimodalPositionData(
                 inputIds,
@@ -36764,13 +37013,36 @@ namespace fastllm {
             std::vector<int> chunkRet;
             std::vector<int> dflashDrafts;
             int firstMtpDraft = -1;
+            bool abortedMidPrefill = false;
             try {
                 for (int st = 0; st < totalLen; ) {
+                    // A client abort must not wait for the whole chunked prefill.
+                    // Stop at the current chunk boundary and return through the
+                    // explicit partial-prefill exit below; the scheduler drops the
+                    // context on its next iteration and releases forwardLocker.
+                    if (context != nullptr && context->isAbort) {
+                        abortedMidPrefill = true;
+                        break;
+                    }
                     // Preserve prefill arithmetic across cold and restored requests:
                     // checkpoint existing complete chunks; do not split the tail
                     // solely to create another checkpoint (FP8/GDN is shape-sensitive).
                     const int curLen = std::min(chunkSize, totalLen - st);
                     const bool isLastChunk = st + curLen == totalLen;
+                    const uint64_t observationChunkBeginNs =
+                        GetFastllmObservabilityMode() != FastllmObservabilityMode::Off && context
+                        ? FastllmObservationTimestampNs() : 0;
+                    // Real requests only: warmup has no observed creation time.
+                    // Keep the established prefill speed counter unchanged.
+                    PrefillChunkProfile chunkProfile(
+                        context && context->nativeGeneration.createdNs > 0 &&
+                            GetFastllmObservabilityMode() == FastllmObservabilityMode::Debug,
+                        FastllmObservationTimestampNs);
+                    using ProfilePhase = PrefillChunkProfile::Phase;
+                    chunkProfile.MarkAt(ProfilePhase::Begin, observationChunkBeginNs);
+                    const char *profileDraftKind =
+                        seedDFlash ? "dflash" : (seedMtp ? "mtp" : "none");
+                    if (observationChunkBeginNs) BeginRequestPrefillStatus(context->requestId, totalLen);
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
                     auto persistentChunkStarted = std::chrono::steady_clock::now();
 #endif
@@ -36814,6 +37086,7 @@ namespace fastllm {
                     }
                     if (context != nullptr) SetFastllmRequestPhase(context->requestId,
                         "prefill", "forward_execution", st, totalLen);
+                    chunkProfile.Mark(ProfilePhase::TargetBegin);
                     try {
                         chunkRet = ForwardGPUWithHiddenStates(
                             1, curInputIds, curAttentionMasks,
@@ -36830,6 +37103,7 @@ namespace fastllm {
                         releaseDFlashHidden();
                         throw;
                     }
+                    chunkProfile.Mark(ProfilePhase::TargetEnd);
                     speculativeCaptureAllHiddenStates =
                         oldCaptureAllHiddenStates;
                     speculativeCaptureDFlashHiddenStates =
@@ -36844,6 +37118,7 @@ namespace fastllm {
                             "Qwen3.5 multimodal prefill returned no token.\n");
                     }
 
+                    chunkProfile.Mark(ProfilePhase::DraftBegin);
                     if (seedMtp) {
                         std::vector<int> mtpInputTokens(curLen);
                         for (int token = 0; token < curLen; token++) {
@@ -36877,6 +37152,7 @@ namespace fastllm {
                             seedDFlash = false;
                         }
                     }
+                    chunkProfile.Mark(ProfilePhase::DraftEnd);
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
                     ObservePersistentPrefill(curLen,std::chrono::duration<double,std::milli>(
                         std::chrono::steady_clock::now()-persistentChunkStarted).count());
@@ -36884,8 +37160,44 @@ namespace fastllm {
                     st += curLen;
                     if (context != nullptr) SetFastllmRequestPhase(context->requestId,
                         "prefill", "forward_chunk_completed", st, totalLen);
+                    if (observationChunkBeginNs)
+                        RecordRequestPrefillStatus(context->requestId,
+                            context->nativeGeneration.prefillTokens + st,
+                            observationChunkBeginNs, FastllmObservationTimestampNs());
+                    if (context != nullptr)
+                        RecordRequestDiagnosticProgress(context->requestId, FastllmObservationTimestampNs());
+                    chunkProfile.Mark(ProfilePhase::CheckpointBegin);
                     if ((prefixTokens + st) % fastllm::GetPageLen() == 0) {
                         context->TryRecordPagedCache(this);
+                    }
+                    chunkProfile.Mark(ProfilePhase::CheckpointEnd);
+                    if (chunkProfile.Enabled()) {
+                        if (chunkProfile.Complete()) {
+                            FastllmEvent("prefill", context->requestId, "prefill_chunk_profile",
+                                "timing_scope=host_call_wall_without_added_cuda_sync clock_state=valid "
+                                "path=multimodal draft_kind=%s chunk_tokens=%d completed_tokens=%d "
+                                "chunk_begin_ns=%llu target_begin_ns=%llu target_end_ns=%llu "
+                                "draft_begin_ns=%llu draft_end_ns=%llu "
+                                "checkpoint_begin_ns=%llu checkpoint_end_ns=%llu "
+                                "chunk_wall_ns=%llu target_call_ns=%llu draft_call_ns=%llu checkpoint_call_ns=%llu",
+                                profileDraftKind, curLen, prefixTokens + st,
+                                (unsigned long long)chunkProfile.At(ProfilePhase::Begin),
+                                (unsigned long long)chunkProfile.At(ProfilePhase::TargetBegin),
+                                (unsigned long long)chunkProfile.At(ProfilePhase::TargetEnd),
+                                (unsigned long long)chunkProfile.At(ProfilePhase::DraftBegin),
+                                (unsigned long long)chunkProfile.At(ProfilePhase::DraftEnd),
+                                (unsigned long long)chunkProfile.At(ProfilePhase::CheckpointBegin),
+                                (unsigned long long)chunkProfile.At(ProfilePhase::CheckpointEnd),
+                                (unsigned long long)chunkProfile.Duration(ProfilePhase::Begin, ProfilePhase::CheckpointEnd),
+                                (unsigned long long)chunkProfile.Duration(ProfilePhase::TargetBegin, ProfilePhase::TargetEnd),
+                                (unsigned long long)chunkProfile.Duration(ProfilePhase::DraftBegin, ProfilePhase::DraftEnd),
+                                (unsigned long long)chunkProfile.Duration(ProfilePhase::CheckpointBegin, ProfilePhase::CheckpointEnd));
+                        } else {
+                            FastllmEvent("prefill", context->requestId, "prefill_chunk_profile",
+                                "timing_scope=host_call_wall_without_added_cuda_sync clock_state=invalid "
+                                "path=multimodal draft_kind=%s chunk_tokens=%d completed_tokens=%d",
+                                profileDraftKind, curLen, prefixTokens + st);
+                        }
                     }
                 }
             } catch (...) {
@@ -36894,6 +37206,16 @@ namespace fastllm {
                 throw;
             }
 
+            if (abortedMidPrefill) {
+                // The prefill stopped before the tail chunk. Do NOT run the
+                // MTP/DFlash epilogue: keptInputLens/nextInputTokens describe the
+                // full sequence, which was never forwarded, and committing that
+                // state is what crashed the previous attempt. Return the last
+                // completed chunk token; the scheduler discards this context.
+                releaseDFlashHidden();
+                eraseDraftCache();
+                return chunkRet;
+            }
             if (seedDFlash || (seedMtp && firstMtpDraft >= 0)) {
                 const int nextToken = chunkRet.back();
                 acceptedTokens = {{nextToken}};
@@ -36933,6 +37255,7 @@ namespace fastllm {
                 std::vector<int> chunkRet;
                 for (int st = 0; st < totalLen; ) {
                     const int curLen = std::min(chunkSize, totalLen - st);
+                    CheckpointTrace("mm_chunk_begin", st, curLen);
                     Data curInputIds, curPositionIds, curHiddenStates;
                     Split(inputIds, 1, st, st + curLen, curInputIds);
                     Split(mropePositionIds, 1, st, st + curLen,
@@ -36946,6 +37269,10 @@ namespace fastllm {
                     };
                     std::vector<int> curSeqLens = {curLen};
 
+                    const uint64_t observationChunkBeginNs =
+                        GetFastllmObservabilityMode() != FastllmObservabilityMode::Off && context
+                        ? FastllmObservationTimestampNs() : 0;
+                    if (observationChunkBeginNs) BeginRequestPrefillStatus(context->requestId, totalLen);
                     bool oldIntermediateChunkedPrefill =
                         isIntermediateChunkedPrefill;
                     isIntermediateChunkedPrefill =
@@ -36976,6 +37303,12 @@ namespace fastllm {
                     st += curLen;
                     if (context != nullptr) SetFastllmRequestPhase(context->requestId,
                         "prefill", "forward_chunk_completed", st, totalLen);
+                    if (observationChunkBeginNs)
+                        RecordRequestPrefillStatus(context->requestId,
+                            context->nativeGeneration.prefillTokens + st,
+                            observationChunkBeginNs, FastllmObservationTimestampNs());
+                    if (context != nullptr)
+                        RecordRequestDiagnosticProgress(context->requestId, FastllmObservationTimestampNs());
                     if (context != nullptr && (prefixTokens + st) % fastllm::GetPageLen() == 0) {
                         context->TryRecordPagedCache(this);
                     }

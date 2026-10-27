@@ -1,6 +1,7 @@
 > **2026-10-20 11:43 +08 master基准已完成：** [最新完整交接](master-baseline-handoff-20261020.md) · [新窗口提示](master-baseline-next-window-prompt-20261020.md)。新目录CPU/SM75/-j36构建与产物检查通过（66项含1跳过），未部署、未发GPU请求；master仍5aeae878，已回修复分支。旧正文保留历史；用户现只授权文档交接，禁止自动续建、启停、回退或清缓存。
 
 > **2026-10-20 接续更新：本页旧“当前/最新/自动部署”正文仅作历史。** 当前事实与未解决的启动OOM见[最新完整交接](request-observability-handoff-20261020.md)，接手使用[新窗口提示](request-observability-next-window-prompt-20261020.md)。当前代理已被用户结束，仅更新文档；不构成构建、重启、回退、清缓存或GPU授权。推理每秒状态CPU/构建通过，实际启动未成功，master未改。
+> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
 
 # 请求观测交接（2026-10-18 11:00）
 
@@ -30,7 +31,7 @@ B21：**10K 已达成**（最近真实 L3 命中 90112 token：10565.992 tokens/
 - 保留：零初始化移除（kv -287 ms）、H2D/span/read/load_phase 计数。
 - 硬件：E5-2696 v3 无 SHA-NI（36T，AVX2）；Digest 337 MB/s（1T）/2.86 GB/s（16T）/4.62 GB/s（32T）；SSD 2.9 GB/s（O_DIRECT）。
 - 新窗口入口：docs/request-observability-next-window-prompt-20261018c.md；契约接续 29 节。
-- 纪律：不自动启停/部署；任何 restart/deploy 需用户逐字指令；动作先写 logs/actions.jsonl；-j36+SM75；先 T0 后部署；没实测不报数字。
+- 纪律：不自动启停/部署；任何 restart/deploy 需用户逐字指令；动作先写 logs/actions.jsonl；-j30+SM75；先 T0 后部署；没实测不报数字。
 
 证据总包：docs/request-observability-b21-evidence-20261018.md。
 

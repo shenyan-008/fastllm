@@ -39,6 +39,8 @@ void Qwen35PersistentCache::PrefetchWork() {
         }
 
         if (!ticket->cancelled.load()) {
+            RequestDiagnosticOperation diagnosticRead(ticket->diagnosticToken, "ssd_read_worker",
+                "DiskPrefixCache.ReadSession.Load");
             const auto begin = Clock::now();
             try {
                 ticket->reader = std::make_unique<DiskPrefixCache::ReadSession>(store->BeginRead());
@@ -71,6 +73,8 @@ void Qwen35PersistentCache::PrefetchWork() {
         // Keep at most one full request payload alive until the scheduler
         // has either adopted it or cancelled/timed it out.
         {
+            RequestDiagnosticOperation diagnosticConsume(ticket->diagnosticToken,
+                "ssd_read_consumption_wait", RequestDiagnosticResource("persistent.prefetchChanged", &prefetchChanged).c_str());
             std::unique_lock<std::mutex> lock(prefetchMutex);
             prefetchChanged.wait(lock,[&] {
                 return prefetchStopping || ticket->consumed.load();

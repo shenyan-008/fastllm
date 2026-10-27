@@ -1,3 +1,5 @@
+> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
+
 # 新窗口接手提示词：L1/L2/L3 前缀缓存修复
 
 你接手的是 `/mnt/nvme/LLM/0925/fastllm`。先读取：
@@ -38,7 +40,7 @@
 /mnt/nvme/LLM/0925/build-fastllm-master-20261009/tools/ftllm/libfastllm_tools.so
 ```
 
-构建要求保持：SM75、`make -j36 fastllm_tools`。当前部署使用：
+构建要求保持：SM75、`make -j30 fastllm_tools`。当前部署使用：
 
 ```text
 PYTHONPATH=/mnt/nvme/LLM/0925/build-fastllm-master-20261009/tools

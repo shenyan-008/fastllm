@@ -1,3 +1,5 @@
+> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
+
 # FastLLM 官方更新合并交接（2026-10-14）
 
 ## 当前结论
@@ -65,7 +67,7 @@ rg -n "NvApiPStateBackend|FASTLLM_PSTATE_BINARY|FASTLLM_PSTATE_ENABLE|pstate_con
 mkdir -p /mnt/nvme/LLM/0925/build/fastllm-official-merge-sm75-20261014
 cd /mnt/nvme/LLM/0925/build/fastllm-official-merge-sm75-20261014
 cmake -DCMAKE_CUDA_ARCHITECTURES=75 /mnt/nvme/LLM/0925/fastllm-official-merge-20261014
-make -j36 fastllm_tools
+make -j30 fastllm_tools
 ```
 
 构建日志必须写入 `/mnt/nvme/LLM/0925/logs`，确认 `[100%] Built target fastllm_tools` 且 `error:` 数量为 0。之后先跑 P-State 单测，再做 T1 短验收；只有最终验收通过，才考虑把结果合并回 `master`。
