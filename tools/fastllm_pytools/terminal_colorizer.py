@@ -89,6 +89,7 @@ _USER_EVENT_FIELDS = {
 _USER_EVENT_FIELDS.update({
     ("progress", "phase_status"): {
         "phase", "detail", "phase_elapsed_ms", "idle_ms", "completed_tokens", "total_tokens",
+    },
     # One raw heartbeat contains native measurements and service capacity.
     # Internal scheduler progress and Python callback diagnostics stay raw/debug.
     ("progress", "request_status"): {
