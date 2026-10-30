@@ -4,6 +4,35 @@
 // LMCache storage_manager.py:437-461 (promote a lower-tier hit into the hot tier).
 using Qwen35SpillKey = std::tuple<uint64_t, int, int, int>;
 
+// A3 admission contract: these are deliberately small fixed limits.  The
+// worker and store stream remain single-owner; a full queue is a terminal
+// DEFER, never an invitation to retry forever or grow memory without bound.
+static constexpr size_t kQwen35SpillQueueJobs = 16;
+static constexpr size_t kQwen35SpillPendingBytes = size_t(128) << 20;
+static constexpr size_t kQwen35SpillCopySlots = 1;
+static constexpr size_t kQwen35SpillWorkers = 1;
+static_assert(kQwen35SpillWorkers == 1, "A3 spill worker contract requires one worker");
+
+enum class Qwen35SpillCopyState : uint8_t {
+    Created,
+    ProducerRecorded,
+    FreezeComplete,
+    Queued,
+    Copying,
+    CopyCommitted,
+    QueueFull,
+    CopyFailed,
+    WorkerExit,
+    ShutdownDrained,
+    ShutdownTimeout,
+};
+enum class Qwen35SpillShutdownState : uint8_t {
+    Running,
+    Stopping,
+    Drained,
+    Timeout,
+};
+
 struct Qwen35SpilledPage {
     PrefixCachePageIdentity ledgerIdentity;
     uint64_t ledgerAllocation = 0;
@@ -36,6 +65,25 @@ struct Qwen35SpillTask {
     PrefixCachePageLedger::Lease ledgerLease;
     uint64_t ledgerAllocation = 0;
     PrefixCachePageIdentity ledgerIdentity;
+    uint64_t save_job_id = 0;        // Recycle ticket serial; never a request id.
+    uint64_t request_id = 0;         // Native request that owns this save job.
+    uint64_t request_generation = 0; // Request lease generation at admission.
+    uint64_t page_generation = 0;    // Page migration generation (ticket).
+    uint64_t copy_generation = 0;    // Allocation generation of this copy.
+    std::string cache_identity;      // Canonical page cache identity.
+    // Stable request owner that keeps the source pages alive until this job
+    // reaches a terminal state.  It is deliberately a distinct handle, not a
+    // number: request/page/copy generations must never be collapsed into one.
+    std::shared_ptr<const void> owner_lease;
+    size_t bytes = 0;
+    Qwen35SpillCopyState copyState = Qwen35SpillCopyState::Created;
+    std::string terminalReason;
+    bool HasCompleteIdentity() const noexcept {
+        return request_generation != 0 &&
+               page_generation != 0 && copy_generation != 0 &&
+               !cache_identity.empty() && owner_lease != nullptr &&
+               ledgerLease.Valid();
+    }
 };
 
 // Temporary GPU ownership transferred from an asynchronous restore/promotion
@@ -61,6 +109,10 @@ struct Qwen35SpillState {
     std::set<Qwen35SpillKey> promotionHolds;
     std::set<Qwen35SpillKey> pending;
     std::deque<Qwen35SpillTask> queue;
+    size_t pendingJobs = 0;
+    size_t pendingBytes = 0;
+    size_t activeCopySlots = 0;
+    bool pendingAccountingError = false;
     std::set<PagedCacheManager*> managers;
     std::list<Qwen35SpillKey> lru;
     std::map<uint64_t, std::shared_ptr<Qwen35PrefixWriteStatus>> writeStatuses;
@@ -72,6 +124,8 @@ struct Qwen35SpillState {
     uint64_t bytes = 0, clock = 0;
     std::atomic<bool> stopping{false};
     std::atomic<bool> prefetchStopping{false};
+    std::atomic<Qwen35SpillShutdownState> shutdownState{
+        Qwen35SpillShutdownState::Running};
     std::atomic<bool> directPublishActive{false};
     std::thread worker;
     std::map<uint64_t, PrefixCachePageLedger::Lease> ledgerReclaims;
@@ -399,12 +453,32 @@ static void Qwen35RestoreSpillTrieHole(PagedCacheManager *manager,
     }
 }
 
-static void Qwen35SpillWorkerOnce(Qwen35SpillState &state, const std::vector<Qwen35SpillTask> &tasks) {
+static void Qwen35CompleteSpillAdmissionFailure(
+        Qwen35SpillState &state, Qwen35SpillTask &task, const char *reason,
+        Qwen35SpillCopyState terminalState) {
+    task.copyState = terminalState;
+    task.terminalReason = reason == nullptr ? "spill_admission_failed" : reason;
+    PrefixCacheDebug("[PrefixCache] spill-admission: serial=%llu generation=%llu "
+                     "bytes=%zu result=%s reason=%s.\n",
+                     (unsigned long long)(task.recycleTicket ? task.recycleTicket->serial : 0),
+                     (unsigned long long)(task.recycleTicket ? task.recycleTicket->generation : 0),
+                     task.bytes,
+                     terminalState == Qwen35SpillCopyState::QueueFull ? "DEFER" : "failed",
+                     task.terminalReason.c_str());
+    if (task.ledgerLease.Valid() && state.ownerModel && state.ownerModel->pagedPageLedger)
+        state.ownerModel->pagedPageLedger->AbortReclaim(task.ledgerLease,
+                                                        task.terminalReason.c_str());
+    if (task.manager && task.recycleTicket)
+        task.manager->CompleteRecyclePage(task.recycleTicket, false,
+                                           task.terminalReason.c_str());
+}
+
+static void Qwen35SpillWorkerOnce(Qwen35SpillState &state, std::vector<Qwen35SpillTask> &tasks) {
     struct CompleteLeases {
-        const std::vector<Qwen35SpillTask> &tasks;
+        std::vector<Qwen35SpillTask> &tasks;
         Qwen35SpillState &state;
         std::vector<uint8_t> completed;
-        explicit CompleteLeases(const std::vector<Qwen35SpillTask> &tasks,
+        explicit CompleteLeases(std::vector<Qwen35SpillTask> &tasks,
                                 Qwen35SpillState &state)
             : tasks(tasks), state(state), completed(tasks.size(), 0) {}
         bool Complete(size_t index, bool success,
@@ -413,7 +487,27 @@ static void Qwen35SpillWorkerOnce(Qwen35SpillState &state, const std::vector<Qwe
             completed[index] = 1;
             const auto &task = tasks[index];
             bool committedL2 = success && !task.ledgerLease.Valid();
+            // Identity/cancel rejection is a clean abort: never publish, but
+            // keep the logical prefix cacheable. Only a real copy or commit
+            // failure may quarantine the identity.
+            bool cleanAbort = false;
             if (task.ledgerLease.Valid()) {
+                if (success) {
+                    PrefixCachePageSnapshot snapshot;
+                    const auto ownerLease = std::static_pointer_cast<
+                        const PagedPageOwnerLease>(task.owner_lease);
+                    if (!task.HasCompleteIdentity() || !ownerLease ||
+                        ownerLease->requestId != task.request_id ||
+                        ownerLease->generation != task.request_generation ||
+                        ownerLease->cancelled.load(std::memory_order_acquire) ||
+                        !state.ownerModel->pagedPageLedger->Snapshot(task.ledgerIdentity, snapshot) ||
+                        snapshot.pageGeneration != task.page_generation ||
+                        snapshot.cacheIdentity != task.cache_identity) {
+                        success = false;
+                        cleanAbort = true;
+                        failureReason = failureReason ? failureReason : "stale_page_generation";
+                    }
+                }
                 if (success) {
                     committedL2 = state.ownerModel->pagedPageLedger->CommitL2(
                             task.ledgerLease, task.ledgerAllocation);
@@ -423,12 +517,21 @@ static void Qwen35SpillWorkerOnce(Qwen35SpillState &state, const std::vector<Qwe
                             task.ledgerLease, failureReason ? failureReason :
                                 "ledger host publication failed");
                     }
+                } else if (cleanAbort) {
+                    state.ownerModel->pagedPageLedger->AbortReclaim(
+                        task.ledgerLease, failureReason ? failureReason :
+                            "identity rejected");
                 } else {
                     state.ownerModel->pagedPageLedger->FailMigration(
                         task.ledgerLease, failureReason ? failureReason :
                             "spill migration failed");
                 }
             }
+            auto &terminalTask = tasks[index];
+            terminalTask.copyState = success ? Qwen35SpillCopyState::CopyCommitted :
+                Qwen35SpillCopyState::CopyFailed;
+            terminalTask.terminalReason = success ? std::string() :
+                (failureReason ? failureReason : "spill migration failed");
             PrefixCacheDebug("[PrefixCache] recycle-commit-l2: serial=%llu page=%d "
                              "generation=%llu ordinal=%llu ledger_allocation=%llu "
                              "bytes=%zu result=%s reason=%s.\n",
@@ -504,6 +607,7 @@ static void Qwen35SpillWorkerOnce(Qwen35SpillState &state, const std::vector<Qwe
             continue;
         }
         const size_t bytes = copies[i]->hostBytes.size();
+        tasks[i].copyState = Qwen35SpillCopyState::Copying;
         const bool producerEventWait = task.producerReady &&
             events.insert(task.producerReady.get()).second;
         if (producerEventWait)
@@ -652,7 +756,10 @@ static void Qwen35SpillWorkerMain(std::shared_ptr<Qwen35SpillState> state) {
             if (state->queue.empty() && state->stopping) break;
             const int device = state->queue.front().device;
             size_t bytes = 0;
-            while (!state->queue.empty() && state->queue.front().device == device && tasks.size() < 128) {
+            if (state->activeCopySlots >= kQwen35SpillCopySlots) continue;
+            ++state->activeCopySlots;
+            while (!state->queue.empty() && state->queue.front().device == device &&
+                   tasks.size() < kQwen35SpillQueueJobs) {
                 const auto &task = state->queue.front();
                 size_t pageBytes = task.manager->GetBytes() / (size_t)task.manager->maxPages;
                 if (!tasks.empty() && bytes + pageBytes > state->stagingBytes) break;
@@ -665,10 +772,35 @@ static void Qwen35SpillWorkerMain(std::shared_ptr<Qwen35SpillState> state) {
             Qwen35SpillWorkerOnce(*state, tasks);
         } catch (const std::exception &error) {
             fprintf(stderr, "[PrefixCache] spill failed: %s.\n", error.what());
+            for (auto &task : tasks) {
+                if (task.copyState != Qwen35SpillCopyState::CopyCommitted) {
+                    task.copyState = Qwen35SpillCopyState::WorkerExit;
+                    task.terminalReason = "worker_exit";
+                }
+            }
+        } catch (...) {
+            fprintf(stderr, "[PrefixCache] spill failed: unknown worker exception.\n");
+            for (auto &task : tasks) {
+                if (task.copyState != Qwen35SpillCopyState::CopyCommitted) {
+                    task.copyState = Qwen35SpillCopyState::WorkerExit;
+                    task.terminalReason = "worker_exit";
+                }
+            }
         }
         {
             std::lock_guard<std::mutex> lock(state->queueMutex);
-            for (auto &task : tasks) state->pending.erase(task.key);
+            if (state->activeCopySlots > 0) --state->activeCopySlots;
+            for (auto &task : tasks) {
+                state->pending.erase(task.key);
+                if (!task.bytes || state->pendingJobs == 0 || state->pendingBytes < task.bytes) {
+                    state->pendingAccountingError = true;
+                    state->pendingJobs = 0;
+                    state->pendingBytes = 0;
+                } else {
+                    --state->pendingJobs;
+                    state->pendingBytes -= task.bytes;
+                }
+            }
         }
         Qwen35PrintSpillStats("worker");
     }
@@ -678,6 +810,8 @@ static void Qwen35SpillWorkerMain(std::shared_ptr<Qwen35SpillState> state) {
 static void Qwen35StopSpillWorker(Qwen3_5Model *model) {
     auto state = model->pagedSpillState;
     if (!state) return;
+    state->shutdownState.store(Qwen35SpillShutdownState::Stopping,
+                               std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(state->queueMutex);
         state->stopping = true;
@@ -685,6 +819,19 @@ static void Qwen35StopSpillWorker(Qwen3_5Model *model) {
     state->queueCond.notify_all();
     state->poolChanged.notify_all();
     if (state->worker.joinable()) state->worker.join();
+    {
+        std::lock_guard<std::mutex> lock(state->queueMutex);
+        const bool drained = state->queue.empty() && state->pendingJobs == 0 &&
+            state->pendingBytes == 0 && state->activeCopySlots == 0;
+        state->shutdownState.store(drained ? Qwen35SpillShutdownState::Drained :
+                                   Qwen35SpillShutdownState::Timeout,
+                                   std::memory_order_release);
+        PrefixCacheDebug("[PrefixCache] spill-shutdown: result=%s pending_jobs=%zu "
+                         "pending_bytes=%zu active_copy_slots=%zu.\n",
+                         drained ? "shutdown_drained" : "shutdown_timeout",
+                         state->pendingJobs, state->pendingBytes,
+                         state->activeCopySlots);
+    }
     for (int layer = 0; layer < model->block_cnt; ++layer) {
         for (bool key : {true, false}) {
             for (auto ref : model->GetPagedKVCacheManagers(layer, key)) {
@@ -853,13 +1000,76 @@ static void Qwen35InstallSpillHooks(Qwen3_5Model *model) {
                     // logical page, and each migration lease still needs a
                     // terminal CompleteRecyclePage acknowledgement.
                     {
-                        std::lock_guard<std::mutex> guard(state->queueMutex);
-                        state->pending.insert(key);
-                        state->queue.push_back({manager, key, id, device,
-                            producer, ticket, false, reject,
-                            std::move(writeStatus), std::move(ledgerLease), ledgerAllocation,
-                            ledgerIdentity});
+                        Qwen35SpillTask task{manager, key, id, device, producer, ticket, false, reject,
+                            std::move(writeStatus), std::move(ledgerLease), ledgerAllocation, ledgerIdentity};
+                        task.save_job_id = ticket ? ticket->serial : 0;
+                        // A-3: consume the owner identity recorded when the
+                        // page was published by its request. A recycle serial
+                        // is only the save job id. A missing owner is a hard
+                        // admission failure, never a guessed identity.
+                        PagedCacheManager::RecycleRequestIdentity ownerIdentity;
+                        const bool haveOwner = model != nullptr &&
+                            model->PeekPagedPageOwner(manager, id, ownerIdentity);
+                        task.request_id = haveOwner ? ownerIdentity.requestId : 0;
+                        task.request_generation =
+                            haveOwner ? ownerIdentity.requestGeneration : 0;
+                        task.owner_lease = haveOwner ? ownerIdentity.ownerLease
+                                                     : std::shared_ptr<const void>();
+                        task.page_generation = ticket ? ticket->generation : 0;
+                        task.copy_generation = ledgerAllocation;
+                        task.cache_identity = ledgerIdentity.CanonicalKey();
+                        task.bytes = bytes;
+                        if (!task.HasCompleteIdentity()) {
+                            Qwen35CompleteSpillAdmissionFailure(
+                                *state, task, "missing_identity",
+                                Qwen35SpillCopyState::CopyFailed);
+                            return;
+                        }
+                        if (producer) task.copyState = Qwen35SpillCopyState::ProducerRecorded;
+                        if (producer && task.HasCompleteIdentity())
+                            task.copyState = Qwen35SpillCopyState::FreezeComplete;
+                        bool admissionFailed = false;
+                        const char *admissionReason = nullptr;
+                        Qwen35SpillCopyState admissionState = Qwen35SpillCopyState::QueueFull;
+                        {
+                            std::lock_guard<std::mutex> guard(state->queueMutex);
+                            if (state->stopping) {
+                                admissionFailed = true;
+                                admissionReason = "shutdown";
+                                admissionState = Qwen35SpillCopyState::CopyFailed;
+                            } else if (!state->stagingBytes || bytes > state->stagingBytes) {
+                                admissionFailed = true;
+                                admissionReason = "task_too_large";
+                                admissionState = Qwen35SpillCopyState::CopyFailed;
+                            } else if (state->pendingJobs >= kQwen35SpillQueueJobs ||
+                                       bytes > kQwen35SpillPendingBytes ||
+                                       state->queue.size() >= kQwen35SpillQueueJobs ||
+                                       state->pendingBytes > kQwen35SpillPendingBytes - bytes) {
+                                admissionFailed = true;
+                                admissionReason = "queue_full";
+                                admissionState = Qwen35SpillCopyState::QueueFull;
+                            } else if (!model ||
+                                       !model->ErasePagedPageOwner(manager, id, ownerIdentity)) {
+                                admissionFailed = true;
+                                admissionReason = "owner_changed";
+                                admissionState = Qwen35SpillCopyState::CopyFailed;
+                            } else {
+                                task.copyState = Qwen35SpillCopyState::Queued;
+                                state->pending.insert(key);
+                                ++state->pendingJobs;
+                                state->pendingBytes += bytes;
+                                state->queue.push_back(std::move(task));
+                            }
+                        }
+                        if (admissionFailed) {
+                            Qwen35CompleteSpillAdmissionFailure(
+                                *state, task, admissionReason, admissionState);
+                            return;
+                        }
                     }
+                    // Admission is complete.  Do not wait or join here: the
+                    // producer returns to the scheduler while the worker waits
+                    // on the recorded event and performs the copy.
                     state->queueCond.notify_one();
                 };
                 if (Qwen35SpillStatsEnabled())
@@ -1294,6 +1504,15 @@ static int Qwen35RestoreSpilledPages(Qwen3_5Model *model, ResponseContext *conte
                     plan.manager->recordProducerEvent = plan.h2dComplete;
                 }
                 plan.manager->Record(context->currentTokens, plan.ids, extraKeys);
+                if (context->pagedPageOwnerLease &&
+                    context->pagedPageOwnerLease->generation != 0) {
+                    PagedCacheManager::RecycleRequestIdentity owner;
+                    owner.requestId = context->requestId;
+                    owner.requestGeneration =
+                        context->pagedPageOwnerLease->generation;
+                    owner.ownerLease = context->pagedPageOwnerLease;
+                    model->RegisterPagedPageOwners(plan.manager, plan.ids, owner);
+                }
                 auto got = Qwen35QuerySpillL1Pages(
                     plan.manager, context->currentTokens, extraKeys, wantPages);
                 if ((int)got.size() < wantPages) return 0;
@@ -1824,6 +2043,25 @@ bool Qwen3_5Model::PublishDirectPagedPrefix(
     }
     diagnosticLedger.Finish();
     committed = true;
+    if (context->pagedPageOwnerLease &&
+        context->pagedPageOwnerLease->generation != 0) {
+        PagedCacheManager::RecycleRequestIdentity owner;
+        owner.requestId = context->requestId;
+        owner.requestGeneration = context->pagedPageOwnerLease->generation;
+        owner.ownerLease = context->pagedPageOwnerLease;
+        try {
+            std::map<PagedCacheManager *, std::vector<int>> ownerPages;
+            for (size_t i = 0; i < adoptions.size() && i < plans.size(); ++i)
+                ownerPages[plans[i].manager].push_back((int)adoptions[i].page);
+            for (const auto &entry : ownerPages)
+                state->ownerModel->RegisterPagedPageOwners(
+                    entry.first, entry.second, owner);
+        } catch (...) {
+            PrefixCacheDebug("[PrefixCache] direct-l1-owner-register: result=failed "
+                             "request=%llu reason=exception.\n",
+                             (unsigned long long)context->requestId);
+        }
+    }
     {
         const auto timing = state->ownerModel->pagedPageLedger->LastCommitTiming();
         publishProfile.commitWaitMs = timing.waitMs;

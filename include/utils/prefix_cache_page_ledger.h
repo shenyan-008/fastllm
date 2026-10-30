@@ -113,6 +113,10 @@ struct PrefixCachePageSnapshot {
     const void *l1Manager = nullptr;
     int64_t l1Page = -1;
     uint64_t l1Generation = 0;
+    // Immutable per-page generation/cache binding used by asynchronous copy
+    // and restore validation. l1Generation remains the native GPU generation.
+    uint64_t pageGeneration = 0;
+    std::string cacheIdentity;
     uint64_t l2HostAllocation = 0;
     uint64_t runtimeRefCount = 0;
     uint64_t activeLeaseSerial = 0;
@@ -238,6 +242,8 @@ public:
         record->l1Manager = manager;
         record->l1Page = page;
         record->l1Generation = generation;
+        record->pageGeneration = generation;
+        record->cacheIdentity = identity.CanonicalKey();
         record->producerEvent = std::move(producerEvent);
         record->runtimeRefCount = runtimeRefs;
         record->activeLeaseSerial = 0;
@@ -369,6 +375,7 @@ public:
         record->d2hEvent = std::move(d2hEvent);
         record->l1Manager = nullptr;
         record->l1Page = -1;
+        // Keep pageGeneration/cacheIdentity while the durable L2 owner is live.
         record->l1Generation = 0;
         ConsumeLeaseLocked(*record);
         return true;
@@ -382,6 +389,21 @@ public:
         record->runtimeState = PrefixCacheRuntimeState::FAILED;
         record->failureQuarantined = true;
         record->failureReason = reason.empty() ? "migration failed" : reason;
+        ConsumeLeaseLocked(*record);
+        return true;
+    }
+
+    // Admission can fail before a D2H copy is accepted. Release the reclaim
+    // lease and leave the page eligible for a later physical observation; an
+    // admission miss must not permanently quarantine the logical prefix.
+    bool AbortReclaim(const Lease &lease, const std::string &reason = std::string()) {
+        std::lock_guard<std::mutex> lock(mu_);
+        std::shared_ptr<PageRecord> record;
+        if (!ValidateLeaseLocked(lease, PrefixCacheLeaseKind::RECLAIM, record)) return false;
+        record->runtimeTier = PrefixCacheRuntimeTier::L1;
+        record->runtimeState = PrefixCacheRuntimeState::FAILED;
+        record->failureQuarantined = false;
+        record->failureReason = reason.empty() ? "reclaim admission aborted" : reason;
         ConsumeLeaseLocked(*record);
         return true;
     }
@@ -413,6 +435,8 @@ public:
         record->l1Manager = manager;
         record->l1Page = page;
         record->l1Generation = generation;
+        record->pageGeneration = generation;
+        record->cacheIdentity = lease.key;
         record->h2dEvent = std::move(h2dEvent);
         record->producerEvent = record->h2dEvent;
         record->l2HostAllocation = 0;
@@ -646,6 +670,8 @@ private:
             record.l1Manager = adoption.manager;
             record.l1Page = adoption.page;
             record.l1Generation = adoption.generation;
+            record.pageGeneration = adoption.generation;
+            record.cacheIdentity = keys[index];
             record.h2dEvent = adoption.h2dEvent;
             record.producerEvent = adoption.producerEvent ? adoption.producerEvent : adoption.h2dEvent;
             record.d2hEvent.reset();
@@ -867,6 +893,26 @@ public:
         auto it = checkpoints_.find(key);
         if (it == checkpoints_.end()) return false;
         out = ToSnapshot(it->second);
+        return true;
+    }
+
+    // A failed/partial/quarantined root is never a restore source. This check
+    // is deliberately separate from Checkpoint() so diagnostics can still
+    // inspect failed records without making them usable.
+    bool CanRestoreCheckpoint(const std::string &key,
+                              const std::string &checkpointIdentity) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = checkpoints_.find(key);
+        if (it == checkpoints_.end() || it->second.identity != checkpointIdentity ||
+            it->second.state != CheckpointState::DURABLE || it->second.writerActive) return false;
+        for (const auto &identity : it->second.pages) {
+            auto pageIt = pages_.find(identity.CanonicalKey());
+            if (pageIt == pages_.end()) return false;
+            const auto &record = *pageIt->second;
+            if (record.failureQuarantined || record.runtimeState == PrefixCacheRuntimeState::FAILED ||
+                record.durableState == PrefixCacheDurableState::FAILED ||
+                record.durableState == PrefixCacheDurableState::WRITE_PENDING) return false;
+        }
         return true;
     }
 

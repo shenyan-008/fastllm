@@ -39,6 +39,28 @@ public:
         uint64_t createdNs = 0;
         Json metadata;
     };
+    // Immutable identity carried from request admission through the durable
+    // commit callback. An empty value is retained only for legacy non-A paths;
+    // once any field is supplied the complete tuple is mandatory.
+    struct CommitIdentity {
+        uint64_t requestId = 0, requestGeneration = 0;
+        uint64_t pageGeneration = 0, copyGeneration = 0;
+        std::string cacheIdentity;
+        uint64_t ownerLease = 0;
+        bool HasAny() const noexcept {
+            return requestId || requestGeneration || pageGeneration || copyGeneration ||
+                   !cacheIdentity.empty() || ownerLease;
+        }
+        bool Valid() const noexcept {
+            return requestId && requestGeneration && pageGeneration && copyGeneration &&
+                   !cacheIdentity.empty() && ownerLease;
+        }
+        bool operator==(const CommitIdentity &other) const noexcept {
+            return requestId == other.requestId && requestGeneration == other.requestGeneration &&
+                   pageGeneration == other.pageGeneration && copyGeneration == other.copyGeneration &&
+                   cacheIdentity == other.cacheIdentity && ownerLease == other.ownerLease;
+        }
+    };
     class WriteSession {
         struct State;
         std::unique_ptr<State> state;
@@ -67,6 +89,9 @@ public:
         // COMMIT is durable (or fails), never at asynchronous admission.
         bool CommitTracked(const std::string &key, const Json &state,
                            bool keepEquivalent, std::function<void(bool)> completion);
+        bool CommitTracked(const std::string &key, const Json &state,
+                           bool keepEquivalent, const CommitIdentity &identity,
+                           std::function<void(bool, const CommitIdentity &)> completion);
         uint64_t WrittenBytes() const;
     };
     class ReadSession {
@@ -186,6 +211,10 @@ public:
     Json StorageProfile(bool drain = true) const;
     // v4 存储“已受理未持久化”的在途字节。
     uint64_t InFlightBytes() const;
+    // Wait for every accepted v4 commit to reach a terminal result. The caller
+    // supplies the bounded model-side drain deadline; this method never drops a
+    // pending record.
+    bool DrainPending(std::string &error);
     // §保最新（2026-10-01，2026-10-05 修正语义）：**只归还主机额度（会计），不丢弃作业**。
     // 选中最老的一个"已受理未持久化、且额度尚未归还"的作业，归还其 heldBytes 让最新检查点
     // 能被受理；该作业仍照常备菜、照常由 actor 发布（绝不删除已持久化数据）。v4 专属；
@@ -401,7 +430,8 @@ public:
                       bool keepEquivalent,
                       std::vector<std::pair<std::string, std::string>> &&staged,
                       std::string &error, std::function<void(bool)> completion,
-                      std::shared_ptr<ObjectLease> objectLease);
+                      std::shared_ptr<ObjectLease> objectLease,
+                      const DiskPrefixCache::CommitIdentity &commitIdentity = {});
     // 诊断用（只读）：某个对象摘要是否已在对象表里。用于区分
     // "对象从未落盘" 与 "对象在库里、只是本次 Load 的清单没带它"。
     bool HasObject(const std::string &hash) const;

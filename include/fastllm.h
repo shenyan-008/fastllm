@@ -772,6 +772,16 @@ namespace fastllm {
 
             // Deferred recycle transfers a victim out of the GPU cache while
             // retaining a migration lease until the spill owner completes.
+            struct RecycleRequestIdentity {
+                uint64_t requestId = 0;
+                uint64_t requestGeneration = 0;
+                std::string cacheIdentity;
+                std::shared_ptr<const void> ownerLease;
+                bool Valid() const noexcept {
+                    return requestId != 0 && requestGeneration != 0 &&
+                        !cacheIdentity.empty() && ownerLease != nullptr;
+                }
+            };
             struct RecycleTicket {
                 int pageIndex = -1;
                 uint64_t pageHash = 0;
@@ -781,6 +791,7 @@ namespace fastllm {
                 uint64_t generation = 0;
                 std::shared_ptr<void> producerEvent;
                 uint64_t serial = 0;
+                RecycleRequestIdentity requestIdentity;
                 bool terminal = false;
                 bool success = false;
                 std::string failureReason;
@@ -821,7 +832,11 @@ namespace fastllm {
             // absolute ready-page target. No condition-variable wait occurs
             // here: false requires scheduler retry after the worker completes
             // host ownership.
-            bool PrepareFreePages(int count);
+            bool PrepareFreePages(int count,
+                                  const RecycleRequestIdentity &identity);
+            bool PrepareFreePages(int count) {
+                return PrepareFreePages(count, RecycleRequestIdentity{});
+            }
             // True only when no ready page, in-flight migration, or eligible
             // trie victim remains. Pending D2H/host work is still recoverable.
             bool DeferredRecycleCapacityUnavailable(int count);
@@ -839,7 +854,11 @@ namespace fastllm {
             std::unordered_map<int, CacheTrieNode*> pageToTrieNode;
 
             void SetMaxPages(int maxPages);
-            int GetUnusedPageIndex(bool pick, bool onlyFree = false);
+            int GetUnusedPageIndex(bool pick, bool onlyFree,
+                                   const RecycleRequestIdentity &identity);
+            int GetUnusedPageIndex(bool pick, bool onlyFree = false) {
+                return GetUnusedPageIndex(pick, onlyFree, RecycleRequestIdentity{});
+            }
             void EvictTrieSubtree(CacheTrieNode *node);
             void ReleasePageIndex(int pageIndex);
             void ReleasePageIndices(const std::vector<int> &pageIndices);

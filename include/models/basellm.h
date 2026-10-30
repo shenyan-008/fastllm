@@ -17,7 +17,9 @@
 #include <mutex>
 #include <condition_variable>
 #include <deque>
+#include <map>
 #include <memory>
+#include <utility>
 
 #ifdef PY_API
 #include "Python.h"
@@ -102,11 +104,25 @@ namespace fastllm {
         std::vector<PrefixCacheObservationSegment> cacheSegments;
     };
 
+    // A-3: per-request page-owner lease. ResponseContext itself is a raw
+    // new/delete object and cannot own a shared lifetime, so this separate
+    // shared object is the stable owner that keeps source pages alive until a
+    // background spill copy reaches a terminal state. Its generation is a
+    // request-lease generation, never a page or copy generation.
+    struct PagedPageOwnerLease {
+        uint64_t requestId = 0;
+        uint64_t generation = 0;
+        std::atomic<bool> cancelled{false};
+    };
+
     struct ResponseContext {
         // Integer handle is the native request correlation id used by the
         // scheduler logs.  Python adds its public request id to the same
         // lifecycle, so concurrent requests remain distinguishable.
         uint64_t requestId = 0;
+        // A-3 owner identity: created once per request, shared with every page
+        // this request records, and held by save jobs until they terminate.
+        std::shared_ptr<PagedPageOwnerLease> pagedPageOwnerLease;
         bool isEnding = false; // 代表这个请求已经处理完成了，不需要再forward了，但生成的token可能还没有被fetch
         std::shared_ptr<std::atomic<bool>> persistentWriteFailed;
         std::atomic<int> persistentCheckpointState{0};
@@ -646,6 +662,27 @@ namespace fastllm {
         virtual void RecordPagedPrefixProducerEvents();
         virtual int QueryPagedPrefixCacheExtra(ResponseContext *context, int maxCachedLen) const;
         virtual bool RestorePagedPrefixCacheExtra(ResponseContext *context, int cachedLen) const;
+
+        // A-3 page-owner registry. Identity is captured at Record time, when
+        // the request that actually wrote the page is known; the recycle path
+        // may only consume what was recorded here, never guess a request.
+        void RegisterPagedPageOwners(PagedCacheManager *manager,
+                                     const std::vector<int> &pages,
+                                     const PagedCacheManager::RecycleRequestIdentity &identity);
+        bool PeekPagedPageOwner(PagedCacheManager *manager, int pageIndex,
+                                PagedCacheManager::RecycleRequestIdentity &identity);
+        bool ErasePagedPageOwner(
+            PagedCacheManager *manager, int pageIndex,
+            const PagedCacheManager::RecycleRequestIdentity &expected);
+        bool TakePagedPageOwner(PagedCacheManager *manager, int pageIndex,
+                                PagedCacheManager::RecycleRequestIdentity &identity);
+        struct PagedPageOwnerRecord {
+            PagedCacheManager::RecycleRequestIdentity identity;
+            long long pageTimestamp = 0;
+        };
+        std::mutex pagedPageOwnerMutex;
+        std::map<std::pair<PagedCacheManager *, int>, PagedPageOwnerRecord>
+            pagedPageOwners;
 
         // ---- asynchronous L1 publication (block-tail off the forward thread) ----
         void EnqueuePagedPublish(PagedPublishJob job);

@@ -23,6 +23,11 @@
 #endif
 
 namespace fastllm {
+    namespace {
+        // A-3: monotonic request-lease generation. Deliberately separate from
+        // page timestamps, recycle serials and copy generations.
+        std::atomic<uint64_t> gPagedPageOwnerGeneration{0};
+    }
     void RecordRequestNativeCommit(ResponseContext *context, bool prompt) {
         if (context == nullptr || GetFastllmObservabilityMode() == FastllmObservabilityMode::Off) return;
         auto &m = context->nativeGeneration;
@@ -587,6 +592,12 @@ namespace fastllm {
         }
         dicts[newId] = new ResponseContext();
         dicts[newId]->requestId = (uint64_t)newId;
+        // A-3: stable per-request owner lease. ResponseContext is raw new/delete
+        // and cannot outlive itself, so background saves hold this lease.
+        dicts[newId]->pagedPageOwnerLease = std::make_shared<PagedPageOwnerLease>();
+        dicts[newId]->pagedPageOwnerLease->requestId = (uint64_t)newId;
+        dicts[newId]->pagedPageOwnerLease->generation =
+            gPagedPageOwnerGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
         if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off) {
             BeginFastllmNativeRequest((uint64_t)newId);
             dicts[newId]->nativeGeneration.createdNs = FastllmObservationTimestampNs();
@@ -753,9 +764,84 @@ namespace fastllm {
     void basellm::RemoveResponseContext(int handleId) {
         ResponseContext *context = responseContextDict.GetHandle(handleId);
         if (context != nullptr) {
+            if (context->isAbort.load(std::memory_order_acquire) &&
+                context->pagedPageOwnerLease) {
+                context->pagedPageOwnerLease->cancelled.store(
+                    true, std::memory_order_release);
+            }
             this->OnResponseContextRemoved(context);
         }
         responseContextDict.RemoveHandle(handleId);
+    }
+
+    void basellm::RegisterPagedPageOwners(PagedCacheManager *manager,
+                                          const std::vector<int> &pages,
+                                          const PagedCacheManager::RecycleRequestIdentity &identity) {
+        if (manager == nullptr || pages.empty() || identity.requestGeneration == 0 ||
+            !identity.ownerLease) {
+            return;
+        }
+        std::vector<std::pair<int, long long>> timestampedPages;
+        {
+            std::lock_guard<std::mutex> managerLock(manager->pageIndexLocker);
+            timestampedPages.reserve(pages.size());
+            for (int page : pages) {
+                if (page >= 0 && page < (int)manager->pageTimestamp.size()) {
+                    timestampedPages.emplace_back(page, manager->pageTimestamp[page]);
+                }
+            }
+        }
+        std::lock_guard<std::mutex> lock(this->pagedPageOwnerMutex);
+        for (const auto &entry : timestampedPages) {
+            const auto key = std::make_pair(manager, entry.first);
+            auto found = this->pagedPageOwners.find(key);
+            if (found == this->pagedPageOwners.end() ||
+                found->second.pageTimestamp != entry.second) {
+                PagedPageOwnerRecord owner;
+                owner.identity = identity;
+                owner.pageTimestamp = entry.second;
+                this->pagedPageOwners[key] = std::move(owner);
+            }
+        }
+    }
+
+    bool basellm::PeekPagedPageOwner(
+            PagedCacheManager *manager, int pageIndex,
+            PagedCacheManager::RecycleRequestIdentity &identity) {
+        if (manager == nullptr || pageIndex < 0) return false;
+        std::lock_guard<std::mutex> lock(this->pagedPageOwnerMutex);
+        auto found = this->pagedPageOwners.find({manager, pageIndex});
+        if (found == this->pagedPageOwners.end()) return false;
+        identity = found->second.identity;
+        return true;
+    }
+
+    bool basellm::ErasePagedPageOwner(
+            PagedCacheManager *manager, int pageIndex,
+            const PagedCacheManager::RecycleRequestIdentity &expected) {
+        if (manager == nullptr || pageIndex < 0) return false;
+        std::lock_guard<std::mutex> lock(this->pagedPageOwnerMutex);
+        auto found = this->pagedPageOwners.find({manager, pageIndex});
+        if (found == this->pagedPageOwners.end()) return false;
+        const auto &actual = found->second.identity;
+        if (actual.requestId != expected.requestId ||
+            actual.requestGeneration != expected.requestGeneration ||
+            actual.ownerLease != expected.ownerLease) {
+            return false;
+        }
+        this->pagedPageOwners.erase(found);
+        return true;
+    }
+
+    bool basellm::TakePagedPageOwner(PagedCacheManager *manager, int pageIndex,
+                                     PagedCacheManager::RecycleRequestIdentity &identity) {
+        if (manager == nullptr || pageIndex < 0) return false;
+        std::lock_guard<std::mutex> lock(this->pagedPageOwnerMutex);
+        auto found = this->pagedPageOwners.find({manager, pageIndex});
+        if (found == this->pagedPageOwners.end()) return false;
+        identity = found->second.identity;
+        this->pagedPageOwners.erase(found);
+        return true;
     }
 
     void ResponseContext::TryRecordPagedCache(basellm *model) {
@@ -860,6 +946,17 @@ namespace fastllm {
                     const int length = std::min((int)this->allTokens.size(), pagedCacheTokenLen(cache));
                     std::vector<int> committed(this->allTokens.begin(), this->allTokens.begin() + length);
                     cache.pagedKVCacheData->Record(committed, cache.pageIndex, PrefixCachePageKeys());
+                }
+                // A-3: capture the owning request at the moment its pages are
+                // published, never later at eviction time.
+                if (model != nullptr && this->pagedPageOwnerLease &&
+                    this->pagedPageOwnerLease->generation != 0) {
+                    PagedCacheManager::RecycleRequestIdentity owner;
+                    owner.requestId = this->requestId;
+                    owner.requestGeneration = this->pagedPageOwnerLease->generation;
+                    owner.ownerLease = this->pagedPageOwnerLease;
+                    model->RegisterPagedPageOwners(cache.pagedKVCacheData,
+                                                   cache.pageIndex, owner);
                 }
             }
         };
@@ -3716,7 +3813,11 @@ namespace fastllm {
         if (context == nullptr) {
             return;
         } else {
-            context->isAbort = true;
+            context->isAbort.store(true, std::memory_order_release);
+            if (context->pagedPageOwnerLease) {
+                context->pagedPageOwnerLease->cancelled.store(
+                    true, std::memory_order_release);
+            }
         }
     }
 

@@ -403,6 +403,31 @@ inline bool MakeCopyWaves(const std::vector<Source> &sources,
 struct PendingIdentity {
     uint64_t request=0, nativeGeneration=0, copyGeneration=0;
     int cachedLen=0;
+    // The legacy three counters above remain available to the CPU regression
+    // fixture. Production asynchronous work may opt into the complete identity
+    // tuple below; once any extended field is present, every field is mandatory
+    // and terminal publication must compare the tuple as a whole.
+    uint64_t requestGeneration=0, pageGeneration=0;
+    std::string cacheIdentity;
+    std::shared_ptr<const void> ownerLease;
+    bool HasCompleteIdentity() const noexcept {
+        return request != 0 && nativeGeneration != 0 && copyGeneration != 0 &&
+               requestGeneration != 0 && pageGeneration != 0 &&
+               !cacheIdentity.empty() && ownerLease != nullptr;
+    }
+    bool HasExtendedIdentity() const noexcept {
+        return requestGeneration != 0 || pageGeneration != 0 ||
+               !cacheIdentity.empty() || ownerLease != nullptr;
+    }
+    bool SameExtendedIdentity(const PendingIdentity &other) const noexcept {
+        return request == other.request &&
+               nativeGeneration == other.nativeGeneration &&
+               copyGeneration == other.copyGeneration &&
+               requestGeneration == other.requestGeneration &&
+               pageGeneration == other.pageGeneration &&
+               cacheIdentity == other.cacheIdentity &&
+               ownerLease.get() == other.ownerLease.get();
+    }
 };
 
 template<class Snapshot>
@@ -516,6 +541,7 @@ public:
         std::function<void()> completed = {}) {
         if (!reservation || !destinationOwner || !lifetimeOwner || !backend ||
             !identity.nativeGeneration || !identity.copyGeneration ||
+            (identity.HasExtendedIdentity() && !identity.HasCompleteIdentity()) ||
             reservation->generation!=identity.copyGeneration || prepared.empty())
             throw std::invalid_argument("invalid pending snapshot ownership");
         for (const auto &wave:prepared)

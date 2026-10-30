@@ -6175,7 +6175,8 @@ namespace fastllm {
         delete node;
     }
 
-    bool PagedCacheManager::PrepareFreePages(int count) {
+    bool PagedCacheManager::PrepareFreePages(
+            int count, const RecycleRequestIdentity &identity) {
         if (count <= 0) return true;
         std::vector<std::tuple<int, uint64_t, std::shared_ptr<RecycleTicket> > > callbacks;
         std::function<void(int, uint64_t, const std::shared_ptr<RecycleTicket>&)> callback;
@@ -6236,6 +6237,7 @@ namespace fastllm {
                      cursor = cursor->parent) ++pageOrdinal;
                 ticket->pageOrdinal = pageOrdinal == 0 ? 0 : pageOrdinal - 1;
                 ticket->serial = ++this->nextRecycleSerial;
+                ticket->requestIdentity = identity;
                 PendingRecycle pending;
                 pending.ticket = ticket;
                 pending.pageIndex = pageIndex;
@@ -6312,7 +6314,8 @@ namespace fastllm {
         delete node;
     }
 
-    int PagedCacheManager::GetUnusedPageIndex(bool pick, bool onlyFree) {
+    int PagedCacheManager::GetUnusedPageIndex(
+            bool pick, bool onlyFree, const RecycleRequestIdentity &identity) {
         std::unique_lock<std::mutex> guard(this->pageIndexLocker);
         // Background prefetch may use spare pages but must never evict the
         // primary GPU cache. Admission and reservation are atomic here.
@@ -6422,6 +6425,7 @@ namespace fastllm {
                      cursor = cursor->parent) ++pageOrdinal;
                 ticket->pageOrdinal = pageOrdinal == 0 ? 0 : pageOrdinal - 1;
                 ticket->serial = ++this->nextRecycleSerial;
+                ticket->requestIdentity = identity;
                 PendingRecycle pending;
                 pending.ticket = ticket;
                 pending.pageIndex = pageIndex;

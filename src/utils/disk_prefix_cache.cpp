@@ -1592,6 +1592,11 @@ std::string DiskPrefixCache::Digest(const std::string &value) { return Digest(va
 uint64_t DiskPrefixCache::InFlightBytes() const {
     return (impl->v4Mode && impl->v4) ? impl->v4->InFlightBytes() : 0;
 }
+bool DiskPrefixCache::DrainPending(std::string &error) {
+    error.clear();
+    if (!impl->v4Mode || !impl->v4) return true;
+    return impl->v4->ReapCheckpoint(nullptr, error);
+}
 
 // §保最新、丢最旧（2026-10-01 用户裁定）：把 store 层"取消最老未开工的已受理作业"透到外壳，
 // 供模型层在主机预算不足时先腾额度、再受理最新那笔。非 v4 模式没有该流水线，返回 false。
@@ -1884,7 +1889,23 @@ void DiskPrefixCache::WriteSession::State::Flush() {
     } catch (...) { owner->healthy=false; throw; }
 }
 bool DiskPrefixCache::WriteSession::Commit(const std::string &key,const Json &value,bool keepEquivalent) {
-    return CommitTracked(key, value, keepEquivalent, {});
+    return CommitTracked(key, value, keepEquivalent, std::function<void(bool)>());
+}
+bool DiskPrefixCache::WriteSession::CommitTracked(const std::string &key,const Json &value,
+        bool keepEquivalent, const CommitIdentity &identity,
+        std::function<void(bool, const CommitIdentity &)> completion) {
+    Check(identity.Valid(), "identity_missing");
+    Json::object fields = value.object_items();
+    fields["request_id"] = double(identity.requestId);
+    fields["request_generation"] = double(identity.requestGeneration);
+    fields["page_generation"] = double(identity.pageGeneration);
+    fields["copy_generation"] = double(identity.copyGeneration);
+    fields["cache_identity"] = identity.cacheIdentity;
+    fields["owner_lease"] = double(identity.ownerLease);
+    return CommitTracked(key, Json(fields), keepEquivalent,
+        [identity, completion = std::move(completion)](bool durable) {
+            if (completion) completion(durable, identity);
+        });
 }
 bool DiskPrefixCache::WriteSession::CommitTracked(const std::string &key,const Json &value,
         bool keepEquivalent,std::function<void(bool)> completion) {
@@ -3127,6 +3148,7 @@ struct DiskPrefixV4Store::Impl {
         bool finished = false;
         bool ok = false;
         std::string error;
+        DiskPrefixCache::CommitIdentity identity;
         uint64_t sequence = 0;
         // S2（2026-10-03 用户批准）：本笔检查点因"引用不可达"被**扣下未发布**（不是落盘成功）。
         // 用途：让"已落盘"与"被扣下"可区分——不得再打出 `v4-durable`、seq 也不得被当有效值消费。
@@ -3151,6 +3173,9 @@ struct DiskPrefixV4Store::Impl {
         // 受理时移交的输入
         std::string key, identity, family;
         bool keepEquivalent = false;
+        DiskPrefixCache::CommitIdentity commitIdentity;
+        uint64_t failureBytes = 0;
+        bool failureRetentionRejected = false;
         bool prepared = false;                    // true：objects/metadata 已备好（旧 API 路径）
         Json state;                               // false：状态 Json（在备菜线程上序列化）
         std::vector<std::pair<std::string,std::string>> staged;  // false：本次暂存对象
@@ -3183,6 +3208,17 @@ struct DiskPrefixV4Store::Impl {
     // Failed commits retain their canonical state and remaining staged bytes.
     // The model's last hot copy stays protected by the failed acknowledgement.
     std::vector<std::shared_ptr<PrepJob>> failedRetainedJobs;
+    struct FailureAudit {
+        uint64_t terminalId = 0, requestId = 0, requestGeneration = 0;
+        uint64_t pageGeneration = 0, copyGeneration = 0, bytes = 0;
+        uint64_t failedAtNs = 0, lastOwnerReleaseAtNs = 0;
+        std::string cacheIdentity, key, errorCode, errorText, quarantineReason;
+    };
+    static constexpr size_t kMaxFailedRetained = 16;
+    static constexpr uint64_t kMaxFailedBytes = uint64_t(256) << 20;
+    static constexpr uint64_t kMaxRetentionAgeNs = uint64_t(1800000) * 1000000;
+    std::deque<FailureAudit> failureAudit;
+    uint64_t failedRetainedBytes = 0, nextFailureTerminalId = 0, failedRetentionRejects = 0;
     std::mutex pipelineMutex;
     std::condition_variable pipelineCv;
     std::thread prep;
@@ -3353,14 +3389,47 @@ struct DiskPrefixV4Store::Impl {
     // 在被移出 FIFO 之前都必须把字节交给 actor（actor 认领时写入日志与索引、不发布 root）。
     // 真机 t1b 实证：取消后仍有 64 个分片永久丢失 ⇒ 说明确实存在"未保字节就出队"的路径；
     // 本函数把这条守卫收敛到唯一入口，并在抢救失败时**点名 + 计数**（unpreservedDrops）。
+    void PruneFailureAuditLocked() {
+        const uint64_t now = NowNs();
+        while (!failureAudit.empty() &&
+               now > failureAudit.front().failedAtNs &&
+               now - failureAudit.front().failedAtNs > kMaxRetentionAgeNs)
+            failureAudit.pop_front();
+        while (failureAudit.size() > kMaxFailedRetained) failureAudit.pop_front();
+    }
     bool PreserveBeforeDropLocked(const std::shared_ptr<PrepJob> &job, const char *where,
                                   bool failed = false) {
         if (!job) return true;
+        PruneFailureAuditLocked();
         // The caller already observed a terminal result, sometimes while
         // owning result.mutex. Never reacquire that non-recursive mutex here.
-        if (failed && !job->failureRetained) {
-            failedRetainedJobs.push_back(job);
-            job->failureRetained = true;
+        if (failed && !job->failureRetained && !job->failureRetentionRejected) {
+            const uint64_t bytes = HeldBytesOf(*job);
+            FailureAudit audit;
+            audit.terminalId = ++nextFailureTerminalId;
+            audit.requestId = job->commitIdentity.requestId;
+            audit.requestGeneration = job->commitIdentity.requestGeneration;
+            audit.pageGeneration = job->commitIdentity.pageGeneration;
+            audit.copyGeneration = job->commitIdentity.copyGeneration;
+            audit.cacheIdentity = job->commitIdentity.cacheIdentity;
+            audit.key = job->key; audit.bytes = bytes; audit.failedAtNs = NowNs();
+            audit.errorCode = "commit_failed"; audit.errorText = "failed terminal retained";
+            audit.quarantineReason = "failed_cache_not_restorable";
+            failureAudit.push_back(std::move(audit));
+            while (failureAudit.size() > kMaxFailedRetained) failureAudit.pop_front();
+            if (failedRetainedJobs.size() >= kMaxFailedRetained ||
+                bytes > kMaxFailedBytes || failedRetainedBytes > kMaxFailedBytes - bytes) {
+                job->failureRetentionRejected = true;
+                ++failedRetentionRejects;
+                std::fprintf(stderr,
+                    "[Prefix SSD] failed-retention-rejected: status=FAILED_RETENTION_FULL key=%s bytes=%llu count=%zu.\n",
+                    job->key.c_str(), (unsigned long long)bytes, failedRetainedJobs.size());
+            } else {
+                failedRetainedJobs.push_back(job);
+                failedRetainedBytes += bytes;
+                job->failureBytes = bytes;
+                job->failureRetained = true;
+            }
         }
         if (job->staged.empty() && job->objects.empty()) return true;   // 不持字节
         if (job->preserveSubmitted) return true;                       // 已交过 actor，不重复投递
@@ -3397,10 +3466,13 @@ struct DiskPrefixV4Store::Impl {
         for (auto it = failedRetainedJobs.begin(); it != failedRetainedJobs.end(); ++it) {
             if (*it == job) {
                 failedRetainedJobs.erase(it);
+                failedRetainedBytes = failedRetainedBytes >= job->failureBytes
+                    ? failedRetainedBytes - job->failureBytes : 0;
                 break;
             }
         }
         job->failureRetained = false;
+        job->failureBytes = 0;
     }
     void PruneFinishedHead() {
         // RCA 1（2026-10-03，真机 merge-verify-a1 实证）：旧实现**每次只弹 1 个已完成队首**，
@@ -3476,6 +3548,10 @@ struct DiskPrefixV4Store::Impl {
     // §⑥ 受理：按受理顺序入 FIFO。深度上限 2 —— 满了就先等队首完成并把它收掉腾槽位
     // （这一步同时把队首的失败原样上报，与旧实现在提交入口处抛错的行为一致）。
     bool EnqueuePipeline(const std::shared_ptr<PrepJob> &job, std::string &error) {
+        if (!job || (job->commitIdentity.HasAny() && !job->commitIdentity.Valid())) {
+            error = "identity_missing";
+            return false;
+        }
         if (!job->objectLease) {
             job->objectLease = owner->BeginObjectLease(error);
             if (!job->objectLease) return false;
@@ -7205,7 +7281,9 @@ bool DiskPrefixV4Store::SubmitStaged(const std::string &key, const std::string &
                                      bool keepEquivalent,
                                      std::vector<std::pair<std::string,std::string>> &&staged,
                                      std::string &error, std::function<void(bool)> completion,
-                                     std::shared_ptr<ObjectLease> objectLease) {
+                                     std::shared_ptr<ObjectLease> objectLease,
+                                     const DiskPrefixCache::CommitIdentity &suppliedIdentity) {
+    DiskPrefixCache::CommitIdentity commitIdentity = suppliedIdentity;
     error.clear();
     // §⑥ 请求线程只做移交：状态 Json 与暂存分块入 FIFO 后立即返回"已受理"。
     std::lock_guard<std::mutex> pipeline(impl->commitPipeline);
@@ -7213,12 +7291,29 @@ bool DiskPrefixV4Store::SubmitStaged(const std::string &key, const std::string &
     job->key = key;
     job->identity = identity;
     job->family = defaultFamily;
+    if (!commitIdentity.HasAny()) {
+        auto number = [&](const char *name) -> uint64_t {
+            return state[name].is_number() ? uint64_t(state[name].number_value()) : 0;
+        };
+        commitIdentity.requestId = number("request_id");
+        commitIdentity.requestGeneration = number("request_generation");
+        commitIdentity.pageGeneration = number("page_generation");
+        commitIdentity.copyGeneration = number("copy_generation");
+        commitIdentity.cacheIdentity = state["cache_identity"].string_value();
+        commitIdentity.ownerLease = number("owner_lease");
+    }
+    if (commitIdentity.HasAny() && !commitIdentity.Valid()) {
+        error = "identity_missing";
+        return false;
+    }
+    job->commitIdentity = commitIdentity;
     job->keepEquivalent = keepEquivalent;
     job->prepared = false;
     job->state = std::move(state);
     job->staged = std::move(staged);
     job->objectLease = std::move(objectLease);
     job->result = std::make_shared<Impl::CommitResult>();
+    job->result->identity = job->commitIdentity;
     job->result->completion = std::move(completion);
     return impl->EnqueuePipeline(job, error);
 }
