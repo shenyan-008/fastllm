@@ -1,3 +1,19 @@
+> **【硬规则·2026-10-30 用户指定，最高优先级，覆盖下方一切旧授权】唯一允许的源码写入位置**
+>
+> 所有源码、头文件、构建脚本的修改，**只能**在：
+> `/mnt/nvme/LLM/0925/worktrees/master-merge-20261027T221839`
+> 分支：`feat/p0-s04-multiconcurrency-fix-20261028`
+>
+> 禁止：
+> - 在 `/mnt/nvme/LLM/0925/fastllm`（主检出，分支 feat/inference-per-second-status-20261020）修改任何文件；
+> - 在其他任何 worktree 修改源码；
+> - 执行 checkout / switch / merge / rebase / reset / clean / push；
+> - 移动或改写 `master` 引用（基线 `2100eff37f6b098865d5b4ae2becfac8525a773b`）。
+>
+> 允许在其他位置写的只有三类：`/mnt/nvme/LLM/0925/logs/` 下的证据与 RUN 记录；
+> `/mnt/nvme/LLM/0925/p0-s04-audit-control-*/` 下的范围与决定文件；本 AGENTS.md 自身。
+>
+> 违反即越权：立即停止、保留现场、上报用户。
 > **2026-10-20 11:43 +08 master基准已完成：** [最新完整交接](docs/master-baseline-handoff-20261020.md) · [新窗口提示](docs/master-baseline-next-window-prompt-20261020.md)。新目录CPU/SM75/-j36构建与产物检查通过（66项含1跳过），未部署、未发GPU请求；master仍5aeae878，已回修复分支。旧正文保留历史；用户现只授权文档交接，禁止自动续建、启停、回退或清缓存。
 
 > **2026-10-20 当前接续入口：** [完整交接](docs/request-observability-handoff-20261020.md) · [新窗口提示](docs/request-observability-next-window-prompt-20261020.md)。用户已结束本代理，只做文档交接；不得据旧“自动部署/最新现场”条目执行动作。master未改，运行故障尚未解决。
