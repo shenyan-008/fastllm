@@ -21,12 +21,14 @@ class DiskPrefixCache {
     struct Impl;
 public:
     using Json = json11::Json;
+    enum class RestoreFailureClass { UNKNOWN, LOGICAL, STORED_REPRESENTATION, OPERATIONAL };
     // (verified-byte delta, discovered-byte delta). Total becomes exact when
     // the complete manifest has been visited. Returning false cancels at an
     // object boundary; an absent observer leaves writer/adopt reads unchanged.
     using ReadProgress = std::function<bool(uint64_t, uint64_t)>;
     using CheckpointReclaimPredicate =
         std::function<bool(const std::string &key, const std::string &identity)>;
+    using CheckpointCorruptRetirePredicate = CheckpointReclaimPredicate;
     static constexpr int Version = 4;
     static constexpr size_t ChunkBytes = 8 << 20;
     static constexpr size_t MaxMetadataBytes = 64 << 20;
@@ -190,6 +192,9 @@ public:
     // false keeps a live checkpoint out of FIFO retirement; callbacks must not
     // perform I/O or reenter this store. Empty unregisters this cache instance.
     void SetCheckpointReclaimPredicate(CheckpointReclaimPredicate predicate);
+    void SetCheckpointCorruptRetirePredicate(CheckpointCorruptRetirePredicate predicate);
+    bool RetireCorruptCheckpoint(const std::string &key, const std::string &identity,
+                                 const std::string &confirmedReason, std::string &error);
     // The Python/C API passes the startup identity through thread-local memory,
     // not environment variables (large manifests would exceed execve limits).
     static void SetStartupManifest(const std::string &manifest);
@@ -198,6 +203,7 @@ public:
     static std::string Digest(const void *data, size_t size);
     static std::string Digest(const std::string &value);
     static bool IsDigest(const std::string &value);
+    static RestoreFailureClass ClassifyRestoreFailure(const std::string &error);
     // [store-profile] 写盘路径诊断：返回自上次 reset 以来的哈希/DB 调用次数、
     // 累计字节数与分段耗时。仅用于诊断，不改变任何写入字节。
     static Json StoreProfile(bool reset);
@@ -314,6 +320,10 @@ public:
         std::function<void(const std::string &, const std::string &)> callback);
     std::shared_ptr<void> ObserveCheckpointReclaims(
         DiskPrefixCache::CheckpointReclaimPredicate predicate);
+    std::shared_ptr<void> ObserveCheckpointCorruptRetires(
+        DiskPrefixCache::CheckpointCorruptRetirePredicate predicate);
+    bool RetireCorruptCheckpoint(const std::string &key, const std::string &identity,
+                                 const std::string &confirmedReason, std::string &error);
     // Compact copies these exact existing objects even if no live root owns
     // them yet. The lease is cross-process and does not pin the entire store.
     class ObjectLease;

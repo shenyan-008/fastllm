@@ -2504,6 +2504,14 @@ bool FastllmInitNccl(const std::vector<int>& devices) {
 
     g_ncclInitialized = true;
     g_ncclWorldSize = numGPUs;
+#ifndef USE_ROCM
+    const char *tp4Overlap = std::getenv("FASTLLM_QWEN35_TP4_MLP_OVERLAP");
+    if (numGPUs == 4 && tp4Overlap != nullptr && std::strcmp(tp4Overlap, "1") == 0) {
+        for (int device : uniqueDevices) {
+            g_tp2MlpPipelines.emplace(device, std::make_unique<fastllm::TP2MlpPipeline>());
+        }
+    }
+#endif
     // Every multi-rank TP group meets around NCCL submission: even-rank
     // collectives also fall back to NCCL for large tensors, and a rank
     // entering the next GEMM/allocator while a peer is still submitting can
@@ -3253,6 +3261,98 @@ bool FastllmTryTP2WHT6AllReduceAdd(const fastllm::Data &partial,
 #endif
 }
 
+static thread_local bool g_tp4DeferArmed = false;
+static thread_local void *g_tp4DeferData = nullptr;
+static thread_local int g_tp4DeferCount = 0;
+
+bool FastllmTryTP4MlpOverlap(const fastllm::Data &input,
+        fastllm::Data &gateUp, const fastllm::Data &gateUpBias,
+        fastllm::Data &down, const fastllm::Data &downBias,
+        fastllm::Data &residual, int tokens, int deviceId,
+        const std::function<void(int, int)> *normChunk) {
+#ifndef USE_ROCM
+    static const int chunk = [] {
+        const char *value = std::getenv("FASTLLM_QWEN35_TP4_MLP_OVERLAP_CHUNK");
+        const int parsed = value == nullptr ? 0 : std::atoi(value);
+        return parsed > 0 ? parsed : 768;
+    }();
+    static const int capacity = 4096 / chunk * chunk;
+    const int hidden = 5120, intermediate = 4352;
+    if (g_tp2MlpPipelines.empty() || g_ncclWorldSize != 4 || !g_ncclSubmitRendezvous ||
+        FastllmCudaGetNcclForceSync() || tokens < 2 * chunk || tokens > capacity ||
+        !gateUpBias.dims.empty() || !downBias.dims.empty() ||
+        input.dataType != fastllm::DataType::FLOAT16 ||
+        residual.dataType != fastllm::DataType::FLOAT16 ||
+        input.dataDevice != fastllm::DataDevice::CUDA ||
+        residual.dataDevice != fastllm::DataDevice::CUDA ||
+        !input.cudaData || !residual.cudaData ||
+        input.Count(0) != (uint64_t)tokens * hidden ||
+        residual.Count(0) != input.Count(0) ||
+        gateUp.dims != std::vector<int>({2 * intermediate, hidden}) ||
+        down.dims != std::vector<int>({hidden, intermediate})) {
+        return false;
+    }
+    auto validWeight = [](const fastllm::Data &weight) {
+        return weight.dataType == fastllm::DataType::FP8_E4M3 &&
+            FastllmCudaHasFp8MarlinLayout(weight) && weight.cudaData &&
+            weight.blockM == 128 && weight.blockK == 128;
+    };
+    if (!validWeight(gateUp) || !validWeight(down)) return false;
+    auto rankIt = g_ncclRanks.find(deviceId);
+    auto commIt = g_ncclComms.find(deviceId);
+    auto pipelineIt = g_tp2MlpPipelines.find(deviceId);
+    if (rankIt == g_ncclRanks.end() || commIt == g_ncclComms.end() || !commIt->second ||
+        pipelineIt == g_tp2MlpPipelines.end()) return false;
+    fastllm::TP2MlpReduction reduction(rankIt->second, fastllm::TP2MlpReduction::Backend::Nccl,
+        commIt->second, g_ncclSubmitRendezvous.get(), nullptr, 4);
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(cudaStreamPerThread, &capture) != cudaSuccess ||
+        capture != cudaStreamCaptureStatusNone) return false;
+    auto *pipeline = pipelineIt->second.get();
+    auto require = [&](cudaError_t status) {
+        if (status != cudaSuccess) {
+            reduction.Abort(cudaGetErrorString(status));
+            FastllmCudaSetThreadError();
+            throw std::runtime_error(std::string("TP4 MLP overlap: ") + cudaGetErrorString(status));
+        }
+    };
+    if (pipeline->Capacity() == 0) {
+        require(cudaStreamSynchronize(cudaStreamPerThread));
+        require(pipeline->Init(capacity, hidden, intermediate, chunk));
+        std::printf("[Fastllm] TP4 MLP overlap active on GPU %d: up to %d tokens, chunk %d.\n",
+                    deviceId, capacity, chunk);
+        std::fflush(stdout);
+    }
+    const bool deferred = normChunk != nullptr && g_tp4DeferData == residual.cudaData &&
+        (uint64_t)g_tp4DeferCount == residual.Count(0);
+    if (normChunk != nullptr && !deferred) return false;
+    if (deferred) {
+        g_tp4DeferData = nullptr;
+        require(pipeline->StartDeferred(static_cast<half *>(residual.cudaData), tokens,
+                                        reduction, cudaStreamPerThread));
+    }
+    if (!FastllmCudaDequantFp8MarlinForCublas(gateUp, pipeline->GateUpWeight()) ||
+        !FastllmCudaDequantFp8MarlinForCublas(down, pipeline->DownWeight())) {
+        require(cudaErrorInvalidValue);
+    }
+    require(cudaGetLastError());
+    if (deferred) {
+        require(pipeline->RunDeferred(static_cast<half *>(residual.cudaData),
+            static_cast<const half *>(input.cudaData), tokens, getFastllmCublasHandle(),
+            reduction, cudaStreamPerThread, *normChunk));
+        return true;
+    }
+    require(pipeline->Run(static_cast<const half *>(input.cudaData),
+        static_cast<half *>(residual.cudaData), tokens, getFastllmCublasHandle(),
+        reduction, cudaStreamPerThread));
+    return true;
+#else
+    (void)input; (void)gateUp; (void)gateUpBias; (void)down; (void)downBias;
+    (void)residual; (void)tokens; (void)deviceId; (void)normChunk;
+    return false;
+#endif
+}
+
 bool FastllmTryTP2MlpOverlap(const fastllm::Data &input,
         fastllm::Data &gateUp, const fastllm::Data &gateUpBias,
         fastllm::Data &down, const fastllm::Data &downBias,
@@ -3596,7 +3696,25 @@ static void FastllmNcclAllReduceImpl(void* data, void* dest, int count,
     }
 }
 
+void FastllmTP4ArmDeferredReduce(bool armed) { g_tp4DeferArmed = armed; }
+
+bool FastllmTP4HasDeferredReduce() { return g_tp4DeferData != nullptr; }
+
+void FastllmTP4FlushDeferredReduce(int deviceId) {
+    if (g_tp4DeferData == nullptr) return;
+    void *data = g_tp4DeferData;
+    g_tp4DeferData = nullptr;
+    FastllmNcclAllReduceImpl(data, data, g_tp4DeferCount,
+                             (int)fastllm::DataType::FLOAT16, deviceId, true);
+}
+
 void FastllmNcclAllReduce(void* data, void* dest, int count, int dataType, int deviceId) {
+    if (g_tp4DeferArmed && data == dest && dataType == (int)fastllm::DataType::FLOAT16) {
+        FastllmTP4FlushDeferredReduce(deviceId);
+        g_tp4DeferData = data;
+        g_tp4DeferCount = count;
+        return;
+    }
     FastllmNcclAllReduceImpl(data, dest, count, dataType, deviceId, true);
 }
 

@@ -928,7 +928,29 @@ public:
             hashSlots_.push_back(slot);
             lock.unlock();
             const auto copyStart = std::chrono::steady_clock::now();
-            std::string payload = copy_ ? copy_(slot, ticket, bytes) : std::string();
+            std::string payload;
+            try {
+                payload = copy_ ? copy_(slot, ticket, bytes) : std::string();
+            } catch (...) {
+                // A-5（2026-10-31，用户批准）：copy_ 抛异常时该 ticket 必须**确定性终结**。
+                // 旧实现在这里直接让异常穿出去，条目仍留在 pending_ 队首（pop 只在下面两条路径），
+                // 而调用方的终结守卫已经把预约结算掉 ⇒ 下一次 PumpCopy 会对同一 ticket 再调一次
+                // copy_，调用方随即报 duplicate_or_unadmitted_copy（真因被这条二次错误掩盖，
+                // 见 persistent.inc:3340-3356 与 logs/user-deploy-s7-20261031T0826Z/server.log:470）。
+                // 现在：弹条目、还槽位、记 failed_（供 Failed() 查询）、唤醒等待者，然后原样抛出。
+                const auto copyEnd = std::chrono::steady_clock::now();
+                lock.lock();
+                ObserveCopyLatencyLocked(bytes, copyEnd - copyStart);
+                if (!hashSlots_.empty() && hashSlots_.back() == slot) hashSlots_.pop_back();
+                slots_->Release(slot);
+                if (!pending_.empty()) {
+                    pending_.pop_front();
+                    pendingBytes_ -= bytes;
+                }
+                NotifyBudgetReleasedLocked();
+                failed_.insert(TicketKey(ticket.requestId, ticket.sequence));
+                throw;
+            }
             const auto copyEnd = std::chrono::steady_clock::now();
             const bool accepted = (shared_ ? shared_ : pool_.get())->Submit(ticket, std::move(payload));
             lock.lock();
@@ -1021,6 +1043,33 @@ public:
         // 共享哈希池由它的所有者（生产侧/Coordinator）负责停止；这里若不加空判，
         // sharedPool != nullptr 时就是空指针解引用（构造处把 pool_ 置为 nullptr）。
         if (pool_) pool_->Stop();
+    }
+
+    // A-5（2026-10-31，用户批准）：异常/残留清理，见头文件。调用方必须先保证在途 D2H 已经同步
+    // （本类 copy_ 的终结守卫在返回前会同步流），否则释放槽位可能被后续拷贝覆盖。
+    void Reset() override {
+        // ① 把哈希池里"已拷贝完成、但没人取"的结果取走（有界等待：哈希是异步的，可能还在算），
+        //    归还它们占的槽位与暂存预算，并把 ticket 记为失败。
+        const auto drainDeadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        while (std::chrono::steady_clock::now() < drainDeadline) {
+            TicketId ticket;
+            HashedChunk chunk;
+            if (!(shared_ ? shared_ : pool_.get())->TakeOrderedChunk(ticket, chunk, 1)) continue;
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!hashSlots_.empty()) { slots_->Release(hashSlots_.front()); hashSlots_.pop_front(); }
+            failed_.insert(TicketKey(ticket.requestId, ticket.sequence));
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        // ② 未拷贝的条目：记 failed_ 后丢弃（绝不保留在队首）。
+        for (const auto &entry : pending_)
+            failed_.insert(TicketKey(entry.ticket.requestId, entry.ticket.sequence));
+        pending_.clear();
+        pendingBytes_ = 0;
+        // ③ 仍未归还的槽位（已拷完但没取）全部归还。
+        for (int slot : hashSlots_) slots_->Release(slot);
+        hashSlots_.clear();
+        NotifyBudgetReleasedLocked();
     }
 
 private:

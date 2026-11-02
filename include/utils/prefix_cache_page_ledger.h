@@ -393,15 +393,26 @@ public:
         return true;
     }
 
-    // Admission can fail before a D2H copy is accepted. Release the reclaim
-    // lease and leave the page eligible for a later physical observation; an
-    // admission miss must not permanently quarantine the logical prefix.
+    // Admission can fail before a D2H copy is accepted. The victim page was
+    // already detached from the trie when its recycle ticket was created
+    // (fastllm.cpp:6247-6255 / 6435-6447), so it is not an L1 recovery source
+    // any more and must not keep claiming tier==L1: CanEraseCheckpoint() only
+    // protects a sole durable root while the tier is NONE. Staying RESIDENT
+    // (instead of FAILED) also keeps CanRestoreCheckpoint() from rejecting a
+    // healthy archive. An admission miss must not permanently quarantine the
+    // logical prefix: a later ObserveL1() re-publishes this identity once it is
+    // resident again.
     bool AbortReclaim(const Lease &lease, const std::string &reason = std::string()) {
         std::lock_guard<std::mutex> lock(mu_);
         std::shared_ptr<PageRecord> record;
         if (!ValidateLeaseLocked(lease, PrefixCacheLeaseKind::RECLAIM, record)) return false;
-        record->runtimeTier = PrefixCacheRuntimeTier::L1;
-        record->runtimeState = PrefixCacheRuntimeState::FAILED;
+        record->runtimeTier = PrefixCacheRuntimeTier::NONE;
+        record->runtimeState = PrefixCacheRuntimeState::RESIDENT;
+        record->l1Manager = nullptr;
+        record->l1Page = -1;
+        record->l1Generation = 0;
+        // durableCheckpointRoots / pageGeneration / cacheIdentity deliberately
+        // survive: they are the only remaining recovery evidence for this page.
         record->failureQuarantined = false;
         record->failureReason = reason.empty() ? "reclaim admission aborted" : reason;
         ConsumeLeaseLocked(*record);
@@ -742,6 +753,33 @@ public:
         return CanEraseCheckpoint(key, checkpointIdentity.CanonicalKey());
     }
 
+    // Proof-gated corrupt retirement keeps every activity/identity guard but
+    // omits only the healthy sole-root veto: the confirmed bad root is not a
+    // usable recovery backup. An empty ledger is expected after restart.
+    bool CanRetireCorruptCheckpoint(const std::string &key,
+                                    const std::string &checkpointIdentity) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = checkpoints_.find(key);
+        if (it == checkpoints_.end()) return true;
+        if (it->second.identity != checkpointIdentity ||
+            it->second.state != CheckpointState::DURABLE || it->second.writerActive ||
+            it->second.activeReaders != 0) return false;
+        for (const auto &identity : it->second.pages) {
+            auto pageIt = pages_.find(identity.CanonicalKey());
+            if (pageIt == pages_.end()) continue;
+            const auto &record = *pageIt->second;
+            if (record.activeLeaseSerial != 0 || record.runtimeRefCount != 0 ||
+                record.runtimeTier == PrefixCacheRuntimeTier::MIGRATING ||
+                record.failureQuarantined) return false;
+        }
+        return true;
+    }
+
+    bool CanRetireCorruptCheckpoint(const std::string &key,
+                                    const PrefixCachePageIdentity &checkpointIdentity) const {
+        return CanRetireCorruptCheckpoint(key, checkpointIdentity.CanonicalKey());
+    }
+
     Lease BeginEviction(const PrefixCachePageIdentity &identity) {
         std::lock_guard<std::mutex> lock(mu_);
         auto it = pages_.find(identity.CanonicalKey());
@@ -849,6 +887,54 @@ public:
                           uint64_t generation, bool success,
                           const std::string &reason = std::string()) {
         return FinishCheckpoint(key, checkpointIdentity.CanonicalKey(), generation, success, reason);
+    }
+
+    // A-6 fix E (2026-11-01, user-approved): read-side restore failure. Only the in-memory
+    // checkpoint state changes; SSD bytes and page ownership are kept. CanRestoreCheckpoint
+    // then rejects the root while this row is retained (vLLM: a failed load is a miss and is
+    // not retried as the same candidate). Bound: TrimCheckpointRecordsLocked may drop FAILED rows
+    // above maxCheckpoints_ (65536); the root may then be tried again, and nothing on SSD is ever
+    // erased by this path. FinishCheckpoint(false) is a write-terminal
+    // transition from WRITE_PENDING and is not used here.
+    bool FailRestoreCheckpoint(const std::string &key, const std::string &checkpointIdentity,
+                               const std::string &reason) {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = checkpoints_.find(key);
+        if (it == checkpoints_.end() || it->second.identity != checkpointIdentity ||
+            it->second.writerActive || it->second.activeReaders != 0) return false;
+        if (it->second.state != CheckpointState::DURABLE &&
+            it->second.state != CheckpointState::FAILED) return false;
+        it->second.state = CheckpointState::FAILED;
+        it->second.failureReason = reason.empty() ? "restore failed" : reason;
+        return true;
+    }
+
+    // After a restart the ledger has no row for a catalog root; record the failure as a
+    // FAILED row (no pages are fabricated) so the next request does not select it again.
+    bool RegisterFailedRestoreCheckpoint(const std::string &key,
+                                         const std::string &checkpointIdentity,
+                                         const std::string &reason) {
+        if (key.empty() || checkpointIdentity.empty()) return false;
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = checkpoints_.find(key);
+        if (it == checkpoints_.end()) {
+            CheckpointRecord root;
+            root.key = key;
+            root.identity = checkpointIdentity;
+            root.generation = 1;
+            root.sequence = nextCheckpointSequence_++;
+            root.state = CheckpointState::FAILED;
+            root.writerActive = false;
+            root.failureReason = reason.empty() ? "restore failed after restart" : reason;
+            checkpoints_.emplace(key, std::move(root));
+            TrimCheckpointRecordsLocked();
+            return true;
+        }
+        if (it->second.identity != checkpointIdentity ||
+            it->second.state == CheckpointState::ERASED || it->second.writerActive) return false;
+        it->second.state = CheckpointState::FAILED;
+        it->second.failureReason = reason.empty() ? "restore failed after restart" : reason;
+        return true;
     }
 
     bool EraseCheckpoint(const std::string &key, const std::string &checkpointIdentity) {

@@ -17,6 +17,9 @@
 #endif
 
 #include "qwen3_5.h"
+#include "models/qwen35_dflash_async.h"
+#include "utils/qwen35_observability.h"
+#include "utils/qwen35_state_staging.h"
 #include "models/qwen3_5_paged_cache.h"
 #include "models/qwen3_5_mtp_shortlist.h"
 #include "blocks/baseblock.h"
@@ -30,6 +33,7 @@
 #include <condition_variable>
 #include <thread>
 #include <exception>
+#include <future>
 #include <initializer_list>
 #include <fstream>
 #include <limits>
@@ -70,6 +74,67 @@
 #endif
 
 namespace fastllm {
+
+#ifdef USE_CUDA
+    // A-6 fix F (2026-11-01, user-approved, measurement only): in-process GPU timeline for G9.
+    // FASTLLM_GPU_TIMELINE=1 records CUDA timing events on the export copy stream and on each TP
+    // rank's compute stream. Offsets are ms from one anchor event per device, so values are only
+    // comparable on the same device (cudaEventElapsedTime). Default off: no events, no prints.
+    // Events are resolved only after syncs the code already does; no new wait is added.
+    static bool Qwen35GpuTimelineEnabled() {
+        static const bool enabled = [] {
+            const char *text = std::getenv("FASTLLM_GPU_TIMELINE");
+            return text != nullptr && *text != '\0' && std::strcmp(text, "0") != 0;
+        }();
+        return enabled;
+    }
+
+    // The caller must have `device` current. The anchor is recorded once per device on a private
+    // non-blocking stream and synchronized there, so it never waits for compute or copy work. This
+    // one-time host sync on an empty stream is the only blocking call the timeline adds (ON only).
+    static void *Qwen35GpuTimelineAnchor(int device) {
+        static std::mutex anchorMutex;
+        static void *anchors[64] = {};
+        if (device < 0 || device >= 64) return nullptr;
+        std::lock_guard<std::mutex> lock(anchorMutex);
+        if (anchors[device] == nullptr) {
+            void *stream = FastllmCudaStreamCreate(true);
+            void *event = FastllmCudaEventCreateTiming();
+            FastllmCudaEventRecord(event, stream);
+            FastllmCudaEventSynchronize(event);
+            FastllmCudaStreamDestroy(stream);
+            anchors[device] = event;
+        }
+        return anchors[device];
+    }
+
+    // ms from the device anchor to a completed event; -1 when not ready or unavailable.
+    // The caller must have `device` current. Float ms: about 0.01 ms resolution after ~1e5 ms.
+    static double Qwen35GpuTimelineMs(int device, void *event) {
+        void *anchor = Qwen35GpuTimelineAnchor(device);
+        if (anchor == nullptr || event == nullptr) return -1.0;
+        if (FastllmCudaEventQuery(anchor) != 1 || FastllmCudaEventQuery(event) != 1) return -1.0;
+        return FastllmCudaEventElapsedTime(anchor, event);
+    }
+
+    // Two reusable timing events per (thread, device) for the TP prefill forward. Each rank's work
+    // runs on one thread (rank 0 on the caller, others on that model's persistent workers), and a
+    // thread records, waits and reads its pair inside one forward, so no two forwards (of this or
+    // another model) can overwrite a pair in use. Fixed count: at most 2 events per thread x device.
+    static void Qwen35GpuTimelineRankEvents(int device, void **begin, void **end) {
+        thread_local void *events[64][2] = {};
+        *begin = nullptr;
+        *end = nullptr;
+        if (device < 0 || device >= 64) return;
+        Qwen35GpuTimelineAnchor(device);
+        if (events[device][0] == nullptr) {
+            events[device][0] = FastllmCudaEventCreateTiming();
+            events[device][1] = FastllmCudaEventCreateTiming();
+        }
+        *begin = events[device][0];
+        *end = events[device][1];
+    }
+#endif
 
     namespace {
         static const std::vector<std::string> *Qwen35SnapshotBaseKeys(
@@ -143,7 +208,7 @@ namespace fastllm {
     };
     static std::vector<std::shared_ptr<Qwen35PrefixWriteStatus>> Qwen35ProtectSpillPrefix(Qwen3_5Model *model,
         const std::vector<int> &tokens, const std::vector<std::string> &keys,
-        int length);
+        int begin, int length, uint64_t parentHash);
     static void Qwen35FinishSpillWrite(const std::shared_ptr<Qwen35SpillState> &spill,
         const std::vector<std::shared_ptr<Qwen35PrefixWriteStatus>> &statuses, bool durable,
         std::vector<std::shared_ptr<void>> owners = {});
@@ -506,6 +571,16 @@ namespace fastllm {
         return fallback;
     }
 
+#ifdef USE_CUDA
+    struct Qwen35DFlashPrefillPayload {
+        std::vector<Data> captured;
+        int expectedTokens = 0;
+        int chunkTokens = 0;
+        int anchorToken = -1;
+        bool generateDrafts = false;
+    };
+#endif
+
     static uint64_t Qwen35DFlashTpMinWeightBytes() {
         const char *value =
             std::getenv("FASTLLM_CUDA_DFLASH_TP_MIN_WEIGHT_MB");
@@ -660,6 +735,198 @@ namespace fastllm {
             env = std::getenv("FASTLLM_QWEN3_MOE_DISABLE_FUSED_MOE");
         }
         return env != nullptr && Qwen35MoeIsTrueString(env);
+    }
+
+    // CHUNKTAIL: all new behaviour is strict opt-in, independently of MULTI_PREFILL.
+    static bool Qwen35ChunkPrefillEnabled() {
+        const char *value = std::getenv("FASTLLM_QWEN35_CHUNK_PREFILL");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }
+
+    static bool Qwen35ChunkWideEnabled() {
+        const char *value = std::getenv("FASTLLM_QWEN35_CHUNK_WIDE");
+        return Qwen35ChunkPrefillEnabled() && value != nullptr && std::strcmp(value, "1") == 0;
+    }
+
+    // FASTLLM_QWEN35_CKPT_TIMER=1: host spans of one prefill checkpoint, one line per checkpoint.
+    static bool Qwen35CkptTimerEnabled() {
+        static const bool enabled = [] {
+            const char *value = std::getenv("FASTLLM_QWEN35_CKPT_TIMER");
+            return value != nullptr && std::strcmp(value, "1") == 0;
+        }();
+        return enabled;
+    }
+
+    static std::atomic<long long> &Qwen35CkptAllocNs() {
+        static std::atomic<long long> value{0};
+        return value;
+    }
+
+    static std::atomic<long long> &Qwen35CkptCopyNs() {
+        static std::atomic<long long> value{0};
+        return value;
+    }
+
+    struct Qwen35CkptSpan {
+        std::atomic<long long> *slot;
+        std::chrono::steady_clock::time_point begin;
+        explicit Qwen35CkptSpan(std::atomic<long long> &target)
+            : slot(Qwen35CkptTimerEnabled() ? &target : nullptr) {
+            if (slot != nullptr) begin = std::chrono::steady_clock::now();
+        }
+        ~Qwen35CkptSpan() {
+            if (slot != nullptr) {
+                slot->fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - begin).count());
+            }
+        }
+    };
+
+    struct Qwen35CkptTrace {
+        bool started = false;
+        int tokens = 0;
+        std::chrono::steady_clock::time_point begin;
+        std::chrono::steady_clock::time_point last;
+        double linearMs = -1, dflashMs = -1, publishMs = -1, captureMs = -1;
+        void Start(int currentLen) {
+            if (!Qwen35CkptTimerEnabled()) return;
+            started = true;
+            tokens = currentLen;
+            Qwen35CkptAllocNs().store(0);
+            Qwen35CkptCopyNs().store(0);
+            begin = last = std::chrono::steady_clock::now();
+        }
+        void Mark(double &slot) {
+            if (!started) return;
+            const auto now = std::chrono::steady_clock::now();
+            slot = std::chrono::duration<double, std::milli>(now - last).count();
+            last = now;
+        }
+        ~Qwen35CkptTrace() {
+            if (!started) return;
+            printf("[CKPT-TIMER] tokens=%d begin_ns=%lld total_ms=%.3f linear_ms=%.3f dflash_ms=%.3f publish_ms=%.3f capture_ms=%.3f "
+                   "alloc_sum_ms=%.3f copy_sum_ms=%.3f\n",
+                   tokens, (long long)std::chrono::duration_cast<std::chrono::nanoseconds>(begin.time_since_epoch()).count(),
+                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count(),
+                   linearMs, dflashMs, publishMs, captureMs,
+                   Qwen35CkptAllocNs().load() / 1e6, Qwen35CkptCopyNs().load() / 1e6);
+            fflush(stdout);
+        }
+    };
+
+    static bool Qwen35Tp4AttnOverlapEnabled() {
+        const char *value = std::getenv("FASTLLM_QWEN35_TP4_ATTN_OVERLAP");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }
+
+    static bool Qwen35Tp4MlpOverlapEnabled() {
+        const char *value = std::getenv("FASTLLM_QWEN35_TP4_MLP_OVERLAP");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }
+
+    // Pack resumed long-prefill rows into one forward, fair share per row.
+    static bool Qwen35ResumePackEnabled() {
+        const char *value = std::getenv("FASTLLM_QWEN35_RESUME_PACK");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }
+
+    static bool Qwen35ChunkSavePackEnabled() {
+        const char *value = std::getenv("FASTLLM_QWEN35_CHUNK_SAVE_PACK");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }
+
+    static bool Qwen35ChunkDebugEnabled() {
+        const char *value = std::getenv("FASTLLM_QWEN35_CHUNK_DEBUG");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }
+
+    // TOP2DEBUG (FASTLLM_QWEN35_TOP2_DEBUG=1, exact match, default off): print
+    // the global best and second-best target logit of every token the target
+    // selects, one line per decided row:
+    //   [TOP2] handle=<request handle> pos=<committed length> top1=<id>
+    //          top1_logit=<float> top2=<id> top2_logit=<float> chosen=<id>
+    // lm_head is sharded over the TP ranks, so every shard's second best is kept
+    // as well, not only each shard's argmax. Diagnostic only: with the flag on
+    // the sampler may copy logits to the host and synchronize. With it off each
+    // call site is one cached bool test and nothing else.
+    static bool Qwen35Top2DebugEnabled() {
+        static const bool enabled = []() {
+            const char *value = std::getenv("FASTLLM_QWEN35_TOP2_DEBUG");
+            return value != nullptr && std::strcmp(value, "1") == 0;
+        }();
+        return enabled;
+    }
+
+#ifndef USE_CUDA
+    // No CUDA: nothing decides tokens here, but the scheduler hook is shared
+    // code and still refers to this handle list.
+    static thread_local std::vector<int> qwen35Top2DebugRequestHandles;
+#endif
+#ifdef USE_CUDA
+    struct Qwen35Top2DebugRow {
+        int top1;
+        int top2;
+        float top1Logit;
+        float top2Logit;
+        Qwen35Top2DebugRow() : top1(-1), top2(-1),
+            top1Logit(-std::numeric_limits<float>::infinity()),
+            top2Logit(-std::numeric_limits<float>::infinity()) {}
+    };
+
+    // Keep one row's best two values. Equal scores break to the smaller
+    // vocabulary id so two runs compare like with like.
+    static void Qwen35Top2DebugConsider(Qwen35Top2DebugRow &row, int id, float score) {
+        if (score > row.top1Logit ||
+            (score == row.top1Logit && row.top1 >= 0 && id < row.top1)) {
+            row.top2Logit = row.top1Logit;
+            row.top2 = row.top1;
+            row.top1Logit = score;
+            row.top1 = id;
+        } else if (score > row.top2Logit ||
+                   (score == row.top2Logit && row.top2 >= 0 && id < row.top2)) {
+            row.top2Logit = score;
+            row.top2 = id;
+        }
+    }
+
+    // Request handles of the rows this forward decides, published once per
+    // scheduler round (the forward itself never receives handles). Empty means
+    // unknown, and the line then prints handle=-1.
+    static thread_local std::vector<int> qwen35Top2DebugRequestHandles;
+    // Ids the target decided on the GPU but did not hand back to the host
+    // (asynchronous GPU token handoff); the caller logs those rows from here.
+    static thread_local std::vector<int> qwen35Top2DebugDecidedTokens;
+    static thread_local std::string qwen35Top2DebugLastPath;
+    // A [TOP2] block queued by the caller of a sampler that both decides and
+    // returns the chosen ids (root full-vocabulary sampling). The sampler emits
+    // it at its own return, so the line carries the real chosen ids even when
+    // the GPU token handoff keeps sampling asynchronous.
+    struct Qwen35Top2DebugPending {
+        bool armed;
+        std::string path;
+        const Data *logits;
+        int rows;
+        int vocabSize;
+        int batch;
+        std::vector<int> seqLens;
+        std::vector<Data*> positionIds;
+        bool perRow;
+        Qwen35Top2DebugPending() : armed(false), logits(nullptr), rows(0),
+            vocabSize(0), batch(0), perRow(false) {}
+    };
+    static thread_local Qwen35Top2DebugPending qwen35Top2DebugPending;
+#endif
+
+    static int Qwen35ChunkTailTokens(const ResponseContext *ctx, int scheduled, int cap) {
+        if (!Qwen35ChunkPrefillEnabled() || ctx == nullptr ||
+            !ctx->multimodalInput.empty() || ctx->inputTokens <= cap ||
+            scheduled != (int)ctx->currentTokens.size()) return scheduled;
+        const int pageLen = fastllm::GetPageLen();
+        const int begin = ctx->cacheLen + ctx->preTokens;
+        const int end = begin + scheduled;
+        const int boundary = end / pageLen * pageLen;
+        // Never round a recurrent state backwards: end an actual forward here.
+        return end % pageLen != 0 && boundary > begin ? boundary - begin : scheduled;
     }
 
     static constexpr int QWEN35_MTP_LOG_INTERVAL = 64;
@@ -1679,6 +1946,35 @@ namespace fastllm {
             const char *value =
                 std::getenv("FASTLLM_QWEN35_BATCH_PREFILL");
             return value != nullptr && Qwen35MoeIsTrueString(value);
+        }
+
+        // Pack fresh text prompt rows only when explicitly enabled.
+        static bool Qwen35MultiPrefillEnabled() {
+            const char *value =
+                std::getenv("FASTLLM_QWEN35_MULTI_PREFILL");
+            return value != nullptr && Qwen35MoeIsTrueString(value);
+        }
+
+        static bool Qwen35MmOneChunkPerRoundEnabled() {
+            const char *value =
+                std::getenv("FASTLLM_QWEN35_MM_ONE_CHUNK_PER_ROUND");
+            return value != nullptr && Qwen35MoeIsTrueString(value);
+        }
+
+        static bool Qwen35MixedRowsEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_MIXED_ROWS");
+                return value != nullptr && Qwen35MoeIsTrueString(value);
+            }();
+            return enabled;
+        }
+
+        static bool Qwen35MixedDFlashSeedEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_MIXED_DFLASH_SEED");
+                return value != nullptr && Qwen35MoeIsTrueString(value);
+            }();
+            return enabled;
         }
 
         struct Qwen35GpuTokenHandoffControl {
@@ -5017,6 +5313,14 @@ namespace fastllm {
             std::vector<int> dflashProposalTokens;
             std::vector<int> dflashProposalCandidateIds;
             std::vector<float> dflashProposalCandidateProbs;
+            // Valid remains false until export-lane D2H and materialization finish.
+            std::shared_ptr<fastllm::qwen35_state_stage::Ticket> stateStage;
+            std::map<int, size_t> stateStageBytes;
+            uint64_t stateStageD2DEnqueueNs = 0;
+            uint64_t stateStageReadyWaitNs = 0;
+            uint64_t stateStageMaterializeNs = 0;
+            uint64_t stateStageFallbackSyncCount = 0;
+            std::string stateStageFallbackReason;
         };
 
         static std::mutex &Qwen35LinearPrefixSnapshotsMutex() {
@@ -5162,7 +5466,7 @@ namespace fastllm {
                 dst.UpdateUnitSize();
                 dst.dataDevice = DataDevice::CPU;
                 dst.Resize(src.dims);
-                dst.Allocate();
+                { Qwen35CkptSpan allocSpan(Qwen35CkptAllocNs()); dst.Allocate(); }
                 const size_t headBytes = (size_t)src.dims[2] * src.unitSize;
                 const size_t tokenBytes = src.dims[0] * headBytes;
                 std::vector<uint8_t> page((size_t)src.pageLen * tokenBytes);
@@ -5171,6 +5475,7 @@ namespace fastllm {
                 int begin = 0;
                 for (int id : src.pageIndex) {
                     const int count = std::min(src.pageLen, src.dims[1] - begin);
+                    Qwen35CkptSpan copySpan(Qwen35CkptCopyNs());
                     FastllmCudaCopyFromDeviceToHost(page.data(),
                         (uint8_t*)pool->cudaData + (size_t)id * src.pageLen * tokenBytes,
                         (size_t)count * tokenBytes);
@@ -5204,13 +5509,14 @@ namespace fastllm {
                 if (!src.expansionDims.empty() && src.expansionDims != src.dims) {
                     dst.Expansion(src.expansionDims);
                 }
-                dst.Allocate(false);
+                { Qwen35CkptSpan allocSpan(Qwen35CkptAllocNs()); dst.Allocate(false); }
                 int oldDevice = FastllmCudaGetDevice();
                 int sourceDevice = src.dataDeviceIds.empty()
                     ? GetPointerDeviceId(src.cudaData) : src.dataDeviceIds[0];
                 if (sourceDevice >= 0) {
                     FastllmCudaSetDevice(sourceDevice);
                 }
+                Qwen35CkptSpan copySpan(Qwen35CkptCopyNs());
                 FastllmCudaCopyFromDeviceToHost(
                     dst.cpuData, src.cudaData, dst.GetBytes());
                 FastllmCudaSetDevice(oldDevice);
@@ -5253,7 +5559,7 @@ namespace fastllm {
             dst.dataDeviceIds.clear();
             dst.expansionDims.clear();
             dst.Resize(src.dims);
-            dst.Allocate();
+            { Qwen35CkptSpan allocSpan(Qwen35CkptAllocNs()); dst.Allocate(); }
             const size_t rowBytes =
                 (size_t)src.dims[1] * src.dims[2] * sizeof(uint16_t);
             if (src.dataDevice == DataDevice::CUDA) {
@@ -5262,6 +5568,7 @@ namespace fastllm {
                     FastllmCudaSetDevice(src.dataDeviceIds[0]);
                 }
                 for (int head = 0; head < src.dims[0]; head++) {
+                    Qwen35CkptSpan copySpan(Qwen35CkptCopyNs());
                     FastllmCudaCopyFromDeviceToHost(
                         dst.cpuData + (size_t)head * rowBytes,
                         (uint8_t*)src.cudaData +
@@ -5293,7 +5600,7 @@ namespace fastllm {
             return dst.cpuData != nullptr;
         }
 
-        static bool Qwen35SnapshotCopyCaches(
+        static bool Qwen35SnapshotCopyCachesSync(
                 const std::vector<std::pair<const Data*,
                     Qwen35LinearPrefixSnapshotCache*> > &caches) {
             struct Copy {
@@ -5379,7 +5686,304 @@ namespace fastllm {
             return true;
         }
 
+#ifdef USE_CUDA
+        static bool Qwen35StateStageEnabled() {
+            const char *value = std::getenv("FASTLLM_QWEN35_STATE_STAGE");
+            return value != nullptr && std::strcmp(value, "1") == 0;
+        }
+
+        static std::mutex &Qwen35StateStagePoolsMutex() {
+            static auto *mutex = new std::mutex(); return *mutex;
+        }
+        static std::map<const Qwen3_5Model*, std::shared_ptr<fastllm::qwen35_state_stage::Pool> > &
+        Qwen35StateStagePools() {
+            static auto *pools = new std::map<const Qwen3_5Model*,
+                std::shared_ptr<fastllm::qwen35_state_stage::Pool> >();
+            return *pools;
+        }
+        static std::shared_ptr<fastllm::qwen35_state_stage::Pool>
+        Qwen35StateStagePoolFor(const Qwen3_5Model *model) {
+            std::lock_guard<std::mutex> lock(Qwen35StateStagePoolsMutex());
+            auto &pools = Qwen35StateStagePools();
+            auto &pool = pools[model];
+            if (!pool) pool = std::make_shared<fastllm::qwen35_state_stage::Pool>();
+            return pool;
+        }
+        struct Qwen35StateStageCudaOwner {
+            struct Entry { int device; void *buffer; void *event; };
+            std::vector<Entry> entries;
+            ~Qwen35StateStageCudaOwner() {
+                const int previous = FastllmCudaGetDevice();
+                for (const auto &entry : entries) {
+                    FastllmCudaSetDevice(entry.device);
+                    if (entry.event != nullptr) FastllmCudaEventSynchronize(entry.event);
+                    else FastllmCudaSyncCurrentThreadStream();
+                    if (entry.event != nullptr) FastllmCudaEventDestroy(entry.event);
+                    if (entry.buffer != nullptr) FastllmCudaFree(entry.buffer);
+                }
+                FastllmCudaSetDevice(previous);
+            }
+        };
+        static size_t Qwen35StateStageCreditBytes(long long available) {
+            const char *text = std::getenv("FASTLLM_QWEN35_STATE_STAGE_LIMIT_MB");
+            const long long configured = text ? std::atoll(text) : 0;
+            if (available <= 0) return 0;
+            if (configured > 0) return std::min<size_t>(size_t(configured) << 20, size_t(available));
+            return std::min<size_t>(size_t(128) << 20, size_t(available) / 8);
+        }
+        static void Qwen35StateStageInitBudget(const Qwen3_5Model *model,
+                                                const std::vector<int> &devices) {
+            if (!Qwen35StateStageEnabled()) return;
+            auto pool = Qwen35StateStagePoolFor(model);
+            if (pool->HasLimits()) return;
+            const auto freeBytes = FastllmCudaGetFreeSizes();
+            const auto totalBytes = FastllmCudaGetTotalSizes();
+            std::map<int, size_t> limits;
+            for (int device : devices) {
+                if (device < 0 || device >= (int)freeBytes.size() ||
+                    device >= (int)totalBytes.size()) continue;
+                const long long reserved = (long long)(totalBytes[device] *
+                    (1.0 - GetGpuMemRatio()));
+                const long long serving = model->GetAutoWarmupCudaServingReserveBytes(device);
+                const long long available = std::max<long long>(0, freeBytes[device] -
+                    reserved - serving);
+                const size_t credit = Qwen35StateStageCreditBytes(available);
+                limits[device] = credit;
+                std::fprintf(stderr,
+                    "[Prefix SSD] qwen35-state-stage: gpu=%d ratio=%.3f free=%lld total=%lld "
+                    "reserved=%lld serving_reserve=%lld credit_bytes=%zu default_credit_mb=%d enabled=1.\n",
+                    device, GetGpuMemRatio(), freeBytes[device], totalBytes[device], reserved,
+                    serving, credit, 128);
+            }
+            pool->Configure(limits);
+        }
+        static void Qwen35StateStageClose(const Qwen3_5Model *model) {
+            std::lock_guard<std::mutex> lock(Qwen35StateStagePoolsMutex());
+            auto it = Qwen35StateStagePools().find(model);
+            if (it != Qwen35StateStagePools().end() && it->second) it->second->Close();
+        }
+#else
+        static bool Qwen35StateStageEnabled() { return false; }
+        static void Qwen35StateStageInitBudget(const Qwen3_5Model *, const std::vector<int> &) {}
+        static void Qwen35StateStageClose(const Qwen3_5Model *) {}
+#endif
+
+        static void Qwen35StateStageBindIdentity(
+                const std::shared_ptr<fastllm::qwen35_state_stage::Ticket> &ticket,
+                uint64_t requestId, uint64_t requestGeneration, uint64_t copyGeneration,
+                const std::string &cacheIdentity) {
+            if (!ticket) return;
+            ticket->identity.requestId = requestId;
+            ticket->identity.requestGeneration = requestGeneration;
+            ticket->identity.copyGeneration = copyGeneration;
+            ticket->identity.cacheIdentity = cacheIdentity;
+        }
+        static bool Qwen35StateStageIdentityMatches(
+                const std::shared_ptr<fastllm::qwen35_state_stage::Ticket> &ticket,
+                uint64_t requestId, uint64_t requestGeneration, uint64_t copyGeneration,
+                const std::string &cacheIdentity) {
+            return ticket && ticket->identity.Matches(requestId, requestGeneration,
+                copyGeneration, cacheIdentity);
+        }
+
+        static bool Qwen35SnapshotStageCaches(const Qwen3_5Model *model,
+                const std::vector<std::pair<const Data*, Qwen35LinearPrefixSnapshotCache*> > &caches,
+                Qwen35LinearPrefixSnapshot &snapshot,
+                const std::vector<fastllm::qwen35_state_stage::Piece> &extraPieces) {
+#ifndef USE_CUDA
+            (void)model; (void)caches; (void)snapshot; (void)extraPieces; return false;
+#else
+            if (!Qwen35StateStageEnabled()) return false;
+            std::map<int, size_t> needs;
+            std::vector<fastllm::qwen35_state_stage::Piece> planned;
+            auto append = [&](const Data &source, Data &destination, bool &valid) {
+                if (source.dataDevice != DataDevice::CUDA || source.cudaData == nullptr ||
+                    source.dims.empty() || source.GetBytes() == 0) return false;
+                const int device = source.dataDeviceIds.empty() ?
+                    GetPointerDeviceId(source.cudaData) : source.dataDeviceIds[0];
+                if (device < 0) return false;
+                destination.FreeSpace(); destination.dataType = source.dataType;
+                destination.UpdateUnitSize(); destination.dataDevice = DataDevice::CPU;
+                destination.dataDeviceIds.clear(); destination.expansionDims.clear();
+                destination.Resize(source.dims);
+                if (!source.expansionDims.empty() && source.expansionDims != source.dims)
+                    destination.Expansion(source.expansionDims);
+                destination.isKVCache = true;
+                destination.isLinearAttention = source.isLinearAttention;
+                destination.isLinearAttentionTransposed = source.isLinearAttentionTransposed;
+                destination.isPagedKVCache = false; destination.pagedKVCacheData = nullptr;
+                destination.name = source.name; destination.cacheUid = source.cacheUid;
+                fastllm::qwen35_state_stage::Piece piece;
+                piece.device = device; piece.bytes = source.GetBytes();
+                piece.source = source.cudaData; piece.destination = &destination;
+                piece.validFlag = &valid; piece.dataType = (int)source.dataType;
+                piece.dims = source.dims; piece.expansionDims = source.expansionDims;
+                piece.linear = source.isLinearAttention;
+                piece.transposed = source.isLinearAttentionTransposed;
+                piece.cacheUid = source.cacheUid; piece.name = source.name;
+                needs[device] += piece.bytes; planned.push_back(std::move(piece));
+                return true;
+            };
+            for (const auto &entry : caches) {
+                if (!entry.first || !entry.second) return false;
+                auto &cache = *entry.second; cache.valid = false;
+                cache.multiDevice = entry.first->multiDeviceData && !entry.first->multiDeviceDatas.empty();
+                cache.dataDeviceIds = entry.first->dataDeviceIds;
+                cache.tpLayout = entry.first->tpLayout; cache.tpAxis = entry.first->tpAxis;
+                cache.tpRanges = entry.first->tpRanges; cache.tpGlobalDims = entry.first->tpGlobalDims;
+                cache.dims = entry.first->dims; cache.dataType = entry.first->dataType;
+                cache.transposed = entry.first->isLinearAttentionTransposed;
+                if (cache.multiDevice) {
+                    bool found = false;
+                    for (const auto &local : entry.first->multiDeviceDatas) {
+                        if (!local.second) continue;
+                        if (!append(*local.second, cache.locals[local.first], cache.valid)) return false;
+                        found = true;
+                    }
+                    if (!found) return false;
+                } else if (!append(*entry.first, cache.single, cache.valid)) return false;
+            }
+            for (const auto &extra : extraPieces) {
+                if (extra.device < 0 || extra.source == nullptr ||
+                    extra.destination == nullptr || extra.bytes == 0) return false;
+                if (extra.compactSource &&
+                    (extra.rows <= 0 || extra.rowBytes == 0 ||
+                     extra.sourceStrideBytes < extra.rowBytes ||
+                     extra.rowBytes * (size_t)extra.rows != extra.bytes)) return false;
+                planned.push_back(extra);
+                needs[extra.device] += extra.bytes;
+            }
+            std::vector<int> devices;
+            for (const auto &entry : needs) devices.push_back(entry.first);
+            Qwen35StateStageInitBudget(model, devices);
+            auto pool = Qwen35StateStagePoolFor(model);
+            fastllm::qwen35_state_stage::Identity identity;
+            identity.requestId = (uint64_t)std::max(0, snapshot.requestId);
+            std::shared_ptr<fastllm::qwen35_state_stage::Ticket> ticket;
+            if (pool->TryReserve(needs, identity, ticket) != fastllm::qwen35_state_stage::Result::Granted)
+                return false;
+            ticket->stageBytes = needs;
+            auto owner = std::make_shared<Qwen35StateStageCudaOwner>();
+            ticket->pieces = std::move(planned); ticket->owner = owner;
+            const int previous = FastllmCudaGetDevice();
+            const auto enqueueStart = std::chrono::steady_clock::now();
+            try {
+                for (auto &piece : ticket->pieces) {
+                    FastllmCudaSetDevice(piece.device);
+                    piece.deviceBuffer = FastllmCudaMalloc(piece.bytes);
+                    if (!piece.deviceBuffer) return false;
+                    owner->entries.push_back({piece.device, piece.deviceBuffer, nullptr});
+                    if (piece.compactSource) {
+                        if (piece.rows <= 0 || piece.rowBytes == 0 ||
+                            piece.sourceStrideBytes < piece.rowBytes ||
+                            piece.rowBytes * (size_t)piece.rows != piece.bytes) return false;
+                        if (!FastllmCudaMemcpy2DDeviceToDeviceAsyncCurrentThread(
+                                piece.deviceBuffer, piece.rowBytes, piece.source,
+                                piece.sourceStrideBytes, piece.rowBytes, (size_t)piece.rows)) return false;
+                    } else if (!FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+                            piece.deviceBuffer, const_cast<void *>(piece.source), piece.bytes)) return false;
+                    piece.readyEvent = FastllmCudaEventCreate();
+                    if (!piece.readyEvent) return false;
+                    owner->entries.back().event = piece.readyEvent;
+                    FastllmCudaEventRecordCurrentThread(piece.readyEvent);
+                }
+                ticket->d2dEnqueueNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - enqueueStart).count();
+            } catch (...) {
+                FastllmCudaSetDevice(previous); ticket->owner.reset(); throw;
+            }
+            FastllmCudaSetDevice(previous);
+            snapshot.stateStageBytes = ticket->stageBytes;
+            snapshot.stateStageD2DEnqueueNs = ticket->d2dEnqueueNs;
+            if (!fastllm::qwen35_state_stage::MarkEnqueued(ticket) ||
+                !fastllm::qwen35_state_stage::MarkReady(ticket)) return false;
+            snapshot.stateStage = std::move(ticket);
+            return true;
+#endif
+        }
+
+        static bool Qwen35StateStageMaterialize(
+                const std::shared_ptr<fastllm::qwen35_state_stage::Ticket> &ticket,
+                void *pinned, size_t pinnedBytes, const std::map<int, void*> &streams) {
+#ifndef USE_CUDA
+            (void)ticket; (void)pinned; (void)pinnedBytes; (void)streams; return false;
+#else
+            if (!ticket || ticket->state != fastllm::qwen35_state_stage::State::Ready) return false;
+            const int previous = FastllmCudaGetDevice();
+            const auto materializeStart = std::chrono::steady_clock::now();
+            try {
+                for (auto &piece : ticket->pieces) {
+                    FastllmCudaSetDevice(piece.device);
+                    const auto readyStart = std::chrono::steady_clock::now();
+                    if (piece.readyEvent) {
+                        FastllmCudaEventSynchronize(piece.readyEvent);
+                        ticket->readyWaitNs += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - readyStart).count();
+                    }
+                    Data *destination = static_cast<Data *>(piece.destination);
+                    if (!destination) return false;
+                    destination->FreeSpace(); destination->dataType = (DataType)piece.dataType;
+                    destination->UpdateUnitSize(); destination->dataDevice = DataDevice::CPU;
+                    destination->dataDeviceIds.clear(); destination->expansionDims.clear();
+                    destination->Resize(piece.dims);
+                    if (!piece.expansionDims.empty() && piece.expansionDims != piece.dims)
+                        destination->Expansion(piece.expansionDims);
+                    destination->Allocate(false); destination->isKVCache = true;
+                    destination->isLinearAttention = piece.linear;
+                    destination->isLinearAttentionTransposed = piece.transposed;
+                    destination->isPagedKVCache = false; destination->pagedKVCacheData = nullptr;
+                    destination->name = piece.name; destination->cacheUid = piece.cacheUid;
+                    auto stream = streams.find(piece.device);
+                    size_t offset = 0;
+                    while (offset < piece.bytes) {
+                        const size_t count = std::min(piece.bytes - offset,
+                            pinned && pinnedBytes ? pinnedBytes : piece.bytes - offset);
+                        if (stream != streams.end() && pinned && pinnedBytes) {
+                            if (!FastllmCudaCopyFromDeviceToPinnedHostAsync(
+                                    pinned, (char*)piece.deviceBuffer + offset, count, stream->second)) return false;
+                            FastllmCudaStreamSynchronize(stream->second);
+                            std::memcpy(destination->cpuData + offset, pinned, count);
+                        } else {
+                            FastllmCudaCopyFromDeviceToHost(destination->cpuData + offset,
+                                (char*)piece.deviceBuffer + offset, count);
+                        }
+                        offset += count;
+                    }
+                }
+                // Publish validity only after every piece in this ticket is materialized.
+                for (const auto &piece : ticket->pieces) {
+                    if (piece.validFlag) *static_cast<bool *>(piece.validFlag) = true;
+                }
+            } catch (...) {
+                FastllmCudaSetDevice(previous); fastllm::qwen35_state_stage::Fail(ticket); throw;
+            }
+            FastllmCudaSetDevice(previous);
+            ticket->materializeNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - materializeStart).count();
+            if (!fastllm::qwen35_state_stage::MarkMaterialized(ticket)) return false;
+            ticket->owner.reset();
+            return true;
+#endif
+        }
+
+        static void Qwen35PublishMaterializedSnapshot(
+                const Qwen3_5Model *model,
+                const std::shared_ptr<Qwen35LinearPrefixSnapshot> &snapshot) {
+            if (!snapshot) return;
+            std::lock_guard<std::mutex> guard(Qwen35LinearPrefixSnapshotsMutex());
+            auto &items = Qwen35LinearPrefixSnapshots()[model];
+            for (auto it = items.begin(); it != items.end();) {
+                if (*it && (*it)->cachedLen == snapshot->cachedLen &&
+                    (*it)->tokens == snapshot->tokens &&
+                    (*it)->mediaPageKeys == snapshot->mediaPageKeys) it = items.erase(it);
+                else ++it;
+            }
+            items.push_back(snapshot);
+            while ((int)items.size() > Qwen35LinearPrefixSnapshotMaxRecords()) items.erase(items.begin());
+        }
+
         static void Qwen35ReleasePagedReferencesNoDuplicate(
+
                 Data &cache,
                 std::set<std::pair<PagedCacheManager*, int> > &released) {
             if (cache.isPagedKVCache && cache.pagedKVCacheData != nullptr) {
@@ -7786,6 +8390,210 @@ namespace fastllm {
             }
         }
 
+        // ---- TOP2DEBUG CUDA helpers ----------------------------------------
+        // Exact global top-2 over the lm_head shards. Every rank's shard logits
+        // are copied to the host and every id is considered, so a shard that
+        // owns both of the two best logits still reports both (a shard's argmax
+        // plus its runner-up, merged globally). Debug only: this synchronizes and
+        // copies the whole vocabulary.
+        static void Qwen35Top2DebugFromShards(
+                const std::vector<int> &devices,
+                const DivisionScheme &lmHeadScheme,
+                std::vector<Data> &localLogits,
+                int rows, int vocabSize,
+                std::vector<Qwen35Top2DebugRow> &out) {
+            out.assign(rows > 0 ? rows : 0, Qwen35Top2DebugRow());
+            if (rows <= 0 || devices.empty() || localLogits.empty()) {
+                return;
+            }
+            const int previousDevice = FastllmCudaGetDevice();
+            for (int r = 0; r < (int)devices.size() &&
+                            r < (int)localLogits.size(); r++) {
+                auto schemeIt = lmHeadScheme.find(devices[r]);
+                if (schemeIt == lmHeadScheme.end()) {
+                    continue;
+                }
+                Data &local = localLogits[r];
+                if (local.dataDevice != DataDevice::CUDA ||
+                    local.cudaData == nullptr || local.dims.empty()) {
+                    continue;
+                }
+                const int localVocab = (int)local.dims.back();
+                if (localVocab <= 0 ||
+                    (int)(local.Count(0) / (uint64_t)localVocab) != rows) {
+                    continue;
+                }
+                FastllmCudaSetDevice(devices[r]);
+                Data host;
+                host.CopyFrom(local);
+                host.ToDevice(DataDevice::CPU);
+                if (host.dataType != DataType::FLOAT32) {
+                    ToDataType(host, DataType::FLOAT32);
+                    host.ToDevice(DataDevice::CPU);
+                }
+                const float *values = (const float*)host.cpuData;
+                if (values == nullptr) {
+                    continue;
+                }
+                int localOffset = 0;
+                for (const auto &range : schemeIt->second) {
+                    const int len = range.second - range.first;
+                    const int begin = localOffset;
+                    const int end = std::min(localOffset + len, localVocab);
+                    for (int localId = begin; localId < end; localId++) {
+                        const int globalId = range.first + (localId - begin);
+                        if (globalId < 0 || globalId >= vocabSize) {
+                            continue;
+                        }
+                        for (int row = 0; row < rows; row++) {
+                            Qwen35Top2DebugConsider(out[row], globalId,
+                                values[(size_t)row * (size_t)localVocab +
+                                       (size_t)localId]);
+                        }
+                    }
+                    localOffset += len;
+                }
+            }
+            FastllmCudaSetDevice(previousDevice);
+        }
+
+        // Top-2 of a full-vocabulary logits tensor (gathered shards, or one GPU
+        // that already owns the whole vocabulary).
+        static void Qwen35Top2DebugFromFullLogits(
+                const Data &logits, int rows, int vocabSize,
+                std::vector<Qwen35Top2DebugRow> &out) {
+            out.assign(rows > 0 ? rows : 0, Qwen35Top2DebugRow());
+            if (rows <= 0 || vocabSize <= 0 || logits.dims.empty()) {
+                return;
+            }
+            const int width = (int)logits.dims.back();
+            if (width <= 0 ||
+                (int)(logits.Count(0) / (uint64_t)width) < rows) {
+                return;
+            }
+            Data host;
+            host.CopyFrom(logits);
+            host.ToDevice(DataDevice::CPU);
+            if (host.dataType != DataType::FLOAT32) {
+                ToDataType(host, DataType::FLOAT32);
+                host.ToDevice(DataDevice::CPU);
+            }
+            const float *values = (const float*)host.cpuData;
+            if (values == nullptr) {
+                return;
+            }
+            const int limit = std::min(width, vocabSize);
+            for (int row = 0; row < rows; row++) {
+                for (int id = 0; id < limit; id++) {
+                    Qwen35Top2DebugConsider(out[row], id,
+                        values[(size_t)row * (size_t)width + (size_t)id]);
+                }
+            }
+        }
+
+        // Row -> request handle. A speculative forward decides seqLens[b] rows
+        // for request b; every other forward decides one row per request.
+        static void Qwen35Top2DebugRowHandles(
+                int rows, const std::vector<int> &seqLens, bool perRow,
+                std::vector<int> &handles) {
+            const std::vector<int> &requestHandles =
+                qwen35Top2DebugRequestHandles;
+            handles.assign(rows, -1);
+            if (perRow) {
+                int row = 0;
+                for (int b = 0; b < (int)requestHandles.size() && row < rows; b++) {
+                    const int len = b < (int)seqLens.size() ?
+                        std::max(1, seqLens[b]) : 1;
+                    for (int j = 0; j < len && row < rows; j++, row++) {
+                        handles[row] = requestHandles[b];
+                    }
+                }
+            } else if ((int)requestHandles.size() == rows) {
+                handles = requestHandles;
+            }
+        }
+
+        // Row -> committed length after the row's token, from the forward's own
+        // position ids (same convention as the CHUNKTAIL-LOGITS probe: pos is
+        // position + 1).
+        static void Qwen35Top2DebugRowPositions(
+                const std::vector<Data*> &positionIds, int batch,
+                const std::vector<int> &seqLens, bool perRow,
+                std::vector<int> &positions) {
+            positions.clear();
+            for (int b = 0; b < batch; b++) {
+                Data position;
+                if (b < (int)positionIds.size() && positionIds[b] != nullptr) {
+                    position.CopyFrom(*positionIds[b]);
+                    position.ToDevice(DataDevice::CPU);
+                    if (position.dataType != DataType::FLOAT32) {
+                        ToDataType(position, DataType::FLOAT32);
+                        position.ToDevice(DataDevice::CPU);
+                    }
+                }
+                const int count = position.cpuData == nullptr ?
+                    0 : (int)position.Count(0);
+                const int len = perRow && b < (int)seqLens.size() ?
+                    std::max(1, seqLens[b]) : 1;
+                for (int j = 0; j < len; j++) {
+                    const int index = perRow ? j : len - 1;
+                    positions.push_back(index >= 0 && index < count ?
+                        (int)((const float*)position.cpuData)[index] + 1 : -1);
+                }
+            }
+        }
+
+        static void Qwen35Top2DebugEmit(
+                const char *path, int batch, const std::vector<int> &seqLens,
+                const std::vector<Data*> &positionIds, bool perRow,
+                const std::vector<Qwen35Top2DebugRow> &rows,
+                const std::vector<int> &chosen) {
+            if (!Qwen35Top2DebugEnabled() || rows.empty()) {
+                return;
+            }
+            std::vector<int> handles, positions;
+            Qwen35Top2DebugRowHandles((int)rows.size(), seqLens, perRow, handles);
+            Qwen35Top2DebugRowPositions(positionIds, batch, seqLens, perRow,
+                                        positions);
+            const std::string pathName = path == nullptr ? "unknown" : path;
+            if (pathName != qwen35Top2DebugLastPath) {
+                qwen35Top2DebugLastPath = pathName;
+                printf("[TOP2SCOPE] path=%s rows=%d batch=%d\n",
+                       pathName.c_str(), (int)rows.size(), batch);
+            }
+            for (int row = 0; row < (int)rows.size(); row++) {
+                printf("[TOP2] handle=%d pos=%d top1=%d top1_logit=%.9g top2=%d top2_logit=%.9g chosen=%d\n",
+                       row < (int)handles.size() ? handles[row] : -1,
+                       row < (int)positions.size() ? positions[row] : -1,
+                       rows[row].top1, rows[row].top1Logit,
+                       rows[row].top2, rows[row].top2Logit,
+                       row < (int)chosen.size() ? chosen[row] : -1);
+            }
+            fflush(stdout);
+        }
+
+        // Emit the block the caller queued before a sampler call that decides
+        // the tokens itself. Disarms first so a block can never be emitted twice.
+        static void Qwen35Top2DebugFlushPending(const std::vector<int> &chosen) {
+            if (!Qwen35Top2DebugEnabled() || !qwen35Top2DebugPending.armed ||
+                qwen35Top2DebugPending.logits == nullptr) {
+                return;
+            }
+            const std::string path = qwen35Top2DebugPending.path;
+            const int rows = qwen35Top2DebugPending.rows;
+            const int vocabSize = qwen35Top2DebugPending.vocabSize;
+            const int batch = qwen35Top2DebugPending.batch;
+            const std::vector<int> seqLens = qwen35Top2DebugPending.seqLens;
+            const std::vector<Data*> positionIds = qwen35Top2DebugPending.positionIds;
+            const bool perRow = qwen35Top2DebugPending.perRow;
+            const Data &logits = *qwen35Top2DebugPending.logits;
+            qwen35Top2DebugPending = Qwen35Top2DebugPending();
+            std::vector<Qwen35Top2DebugRow> top2;
+            Qwen35Top2DebugFromFullLogits(logits, rows, vocabSize, top2);
+            Qwen35Top2DebugEmit(path.c_str(), batch, seqLens, positionIds, perRow,
+                                top2, chosen);
+        }
+
         static void Qwen35GatherShardLogitsToRootCuda(
                 int rootDevice,
                 const std::vector<int> &devices,
@@ -7855,6 +8663,11 @@ namespace fastllm {
                 const std::vector<int> &eosIds) {
             AssertInFastLLM(batch > 0 && !devices.empty(),
                             "Qwen3.5 CUDA greedy shard sampling got empty input.\n");
+            if (Qwen35Top2DebugEnabled()) {
+                // Fresh per sampling call: only this call may publish the ids it
+                // decided for the asynchronous GPU token handoff.
+                qwen35Top2DebugDecidedTokens.clear();
+            }
             static thread_local std::vector<std::vector<int> > localBestIds;
             static thread_local std::vector<std::vector<float> > localBestScores;
             static thread_local std::vector<Data> cudaBestIds;
@@ -8076,6 +8889,15 @@ namespace fastllm {
                         (float*)cudaFloatOutput.cudaData,
                         ranks, batch),
                     "Qwen3.5 CUDA greedy candidate merge failed.\n");
+                if (Qwen35Top2DebugEnabled()) {
+                    // The chosen ids stay on the device for the asynchronous
+                    // handoff. Copy them so the caller logs the same rows; the
+                    // copy also makes the logits of this step final on the host.
+                    qwen35Top2DebugDecidedTokens.assign(batch, 0);
+                    FastllmCudaCopyFromDeviceToHost(
+                        qwen35Top2DebugDecidedTokens.data(),
+                        cudaOutput.cudaData, (size_t)batch * sizeof(int));
+                }
                 handoff->PublishToken(handoff->outputTokenSlot);
                 handoff->deviceTokenProduced = true;
                 if (handoff->asyncSampling) {
@@ -8182,6 +9004,19 @@ namespace fastllm {
             FastllmCudaSetDevice(rootDevice);
             std::vector<int> lastRet;
             lastRet.reserve(batch);
+            if (Qwen35Top2DebugEnabled()) {
+                // Fresh per sampling call: only this call publishes what it
+                // decided, so a caller can log rows it did not get back.
+                qwen35Top2DebugDecidedTokens.clear();
+            }
+            // TOP2DEBUG: this sampler decides and returns the ids itself, so the
+            // caller queues the block and this call emits it at its own return.
+            auto top2DebugFlushRoot = [&](const std::vector<int> &chosen) {
+                if (!Qwen35Top2DebugEnabled()) {
+                    return;
+                }
+                Qwen35Top2DebugFlushPending(chosen);
+            };
             if (!allSimple) {
                 static thread_local std::vector<float> temperatures;
                 static thread_local std::vector<int> topKs;
@@ -8339,14 +9174,22 @@ namespace fastllm {
                         "Qwen3.5 CUDA handoff sampling failed.\n");
                     handoff->PublishToken(handoff->outputTokenSlot);
                     handoff->deviceTokenProduced = true;
+                    if (Qwen35Top2DebugEnabled()) {
+                        qwen35Top2DebugDecidedTokens.assign(batch, 0);
+                        FastllmCudaCopyFromDeviceToHost(
+                            qwen35Top2DebugDecidedTokens.data(),
+                            cudaOutput.cudaData, (size_t)batch * sizeof(int));
+                    }
                     if (handoff->asyncSampling) {
                         handoff->QueueHostTokens(cudaOutput);
+                        top2DebugFlushRoot(qwen35Top2DebugDecidedTokens);
                         return std::vector<int>(batch, 0);
                     }
                     lastRet.resize(batch);
                     FastllmCudaCopyFromDeviceToHost(
                         lastRet.data(), cudaOutput.cudaData,
                         (size_t)batch * sizeof(int));
+                    top2DebugFlushRoot(lastRet);
                     return lastRet;
                 }
                 lastRet.resize(batch);
@@ -8357,6 +9200,10 @@ namespace fastllm {
                     lastRet.data(), batch, vocabSize);
                 AssertInFastLLM(sampled,
                                 "Qwen3.5 CUDA top-k/top-p sampling failed.\n");
+                if (Qwen35Top2DebugEnabled()) {
+                    qwen35Top2DebugDecidedTokens = lastRet;
+                }
+                top2DebugFlushRoot(lastRet);
                 return lastRet;
             }
 
@@ -8398,14 +9245,24 @@ namespace fastllm {
                                           (int*)cudaOutput.cudaData,
                                           batch, vocabSize);
             }
+            if (Qwen35Top2DebugEnabled()) {
+                // Covers the asynchronous handoff return and the plain copy
+                // below; the copy also makes this step's ids final on the host.
+                qwen35Top2DebugDecidedTokens.assign(batch, 0);
+                FastllmCudaCopyFromDeviceToHost(
+                    qwen35Top2DebugDecidedTokens.data(),
+                    cudaOutput.cudaData, (size_t)batch * sizeof(int));
+            }
 
             if (handoffSampling && handoff->asyncSampling) {
                 handoff->QueueHostTokens(cudaOutput);
+                top2DebugFlushRoot(qwen35Top2DebugDecidedTokens);
                 return std::vector<int>(batch, 0);
             }
             lastRet.resize(batch);
             FastllmCudaCopyFromDeviceToHost(lastRet.data(), cudaOutput.cudaData,
                                             (size_t)batch * sizeof(int));
+            top2DebugFlushRoot(lastRet);
             return lastRet;
         }
     }
@@ -8424,6 +9281,20 @@ namespace fastllm {
         static bool Qwen35BatchPrefillEnabled() {
             const char *value = std::getenv("FASTLLM_QWEN35_BATCH_PREFILL");
             return value != nullptr && value[0] != 0 && value[0] != '0';
+        }
+
+        // Keep the CPU helper strict and default-off like the CUDA helper.
+        static bool Qwen35MultiPrefillEnabled() {
+            const char *value = std::getenv("FASTLLM_QWEN35_MULTI_PREFILL");
+            return value != nullptr && Qwen35MoeIsTrueString(value);
+        }
+
+        static bool Qwen35MixedRowsEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_MIXED_ROWS");
+                return value != nullptr && Qwen35MoeIsTrueString(value);
+            }();
+            return enabled;
         }
         static int Qwen35LinearPrefixSnapshotGateTokens() {
             return fastllm::GetPageLen();
@@ -8458,6 +9329,13 @@ namespace fastllm {
             std::vector<int> dflashProposalTokens;
             std::vector<int> dflashProposalCandidateIds;
             std::vector<float> dflashProposalCandidateProbs;
+            std::shared_ptr<fastllm::qwen35_state_stage::Ticket> stateStage;
+            std::map<int, size_t> stateStageBytes;
+            uint64_t stateStageD2DEnqueueNs = 0;
+            uint64_t stateStageReadyWaitNs = 0;
+            uint64_t stateStageMaterializeNs = 0;
+            uint64_t stateStageFallbackSyncCount = 0;
+            std::string stateStageFallbackReason;
         };
 
         static std::mutex &Qwen35LinearPrefixSnapshotsMutex() {
@@ -8522,7 +9400,8 @@ namespace fastllm {
             return 0;
         }
 
-        static bool Qwen35SnapshotCopyCaches(
+        static bool Qwen35StateStageEnabled() { return false; }
+        static bool Qwen35SnapshotCopyCachesSync(
                 const std::vector<std::pair<const Data*,
                     Qwen35LinearPrefixSnapshotCache*> > &caches) {
             (void)caches;
@@ -8547,7 +9426,8 @@ namespace fastllm {
                 bool requireDFlash = false,
                 int dflashLayers = 0,
                 int dflashKvHeads = 0,
-                int dflashHeadDim = 0) {
+                int dflashHeadDim = 0,
+                std::map<std::string, std::string> *diagnostics = nullptr) {
             (void)model;
             (void)tokens;
             (void)context;
@@ -8558,6 +9438,7 @@ namespace fastllm {
             (void)dflashLayers;
             (void)dflashKvHeads;
             (void)dflashHeadDim;
+            (void)diagnostics;
             return nullptr;
         }
 
@@ -10202,6 +11083,7 @@ namespace fastllm {
         if (!GetQwen35GPUForwardDevices(this->deviceMap, devices, ratios) || devices.empty()) {
             return;
         }
+        Qwen35StateStageInitBudget(this, devices);
 
         auto it = this->weight.weight.find("lm_head.weight");
         if (it == this->weight.weight.end()) {
@@ -10796,6 +11678,15 @@ namespace fastllm {
     }
 
     bool Qwen3_5Model::TryRecordPagedPrefixCacheExtra(ResponseContext *context) {
+        // CHUNK_DEBUG: name the line that rejected a checkpoint.
+        auto ckptReject = [](int line) {
+            if (Qwen35ChunkDebugEnabled()) {
+                printf("[CKPT-REJECT] line=%d\n", line);
+                fflush(stdout);
+            }
+            return false;
+        };
+        Qwen35CkptTrace ckptTrace;
     // 【最快可用·关键修正 2026-10-04】门槛必须早于"做快照"。
     // 实测（H 与 M 两个服务日志的消息签名对比，tag=fastgate-ensurefirst）：
     //   H（缓存开着、短请求已被门槛拦掉写盘）：`snapshot recorded` **12 条**、`write_gated` 12 条；
@@ -10812,16 +11703,26 @@ namespace fastllm {
             const int parsed = std::atoi(text);
             return parsed > 0 ? parsed : 0;
         }();
-        if (minContextTokens > 0 && (int)context->allTokens.size() < minContextTokens) return false;
+        if (minContextTokens > 0 && (int)context->allTokens.size() < minContextTokens) return ckptReject(__LINE__);
     }
         if (context == nullptr ||
             !context->CanUsePagedPrefixCache() ||
             !Qwen35LinearPrefixCacheEnabled() ||
             !Qwen35HasLinearAttentionLayers(this, this->block_cnt)) {
-            return false;
+            return ckptReject(__LINE__);
         }
         int pageLen = fastllm::GetPageLen();
         int currentLen = Qwen35CurrentTokenGrowingCacheLen(this, this->block_cnt, context->pastKeyValues);
+        if (Qwen35ChunkPrefillEnabled() && !Qwen35ChunkWideEnabled() &&
+            context->multimodalInput.empty() && !kvMemConfig.enabled && context->prefillRemain > 0) {
+            const int tail = context->inputTokens / pageLen * pageLen;
+            const int cap = HasDFlashWeights() ?
+                std::min(GetChunkedPrefillSize(), QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE) :
+                GetChunkedPrefillSize();
+            // A final aligned snapshot is less than one chunk away. Keep the
+            // previous durable checkpoint and coalesce this redundant copy.
+            if (currentLen < tail && tail - currentLen < cap) return ckptReject(__LINE__);
+        }
         if (!context->multimodalInput.empty()) {
             int chunkSize = GetChunkedPrefillSize();
             if (RequiresDFlashPrefixSnapshot(context)) {
@@ -10836,19 +11737,26 @@ namespace fastllm {
             // absolute length rejects every later checkpoint and pins
             // reuse at the restored length.
             const int restoredLen = std::max(0, context->cacheLen);
+            // FASTLLM_QWEN35_MM_TAIL_ALIGN: the prefill loop then ends a real
+            // forward at the last page boundary of the prompt; accept it too.
+            static const bool mmTailAlign =
+                Qwen35MoeIsTrueString(std::getenv("FASTLLM_QWEN35_MM_TAIL_ALIGN"));
+            const bool alignedTail = mmTailAlign &&
+                currentLen == context->inputTokens / pageLen * pageLen;
             if (currentLen <= restoredLen || currentLen > context->inputTokens ||
-                chunkSize <= 0 || (currentLen - restoredLen) % chunkSize != 0) return false;
+                chunkSize <= 0 ||
+                ((currentLen - restoredLen) % chunkSize != 0 && !alignedTail)) return ckptReject(__LINE__);
         }
         if (currentLen <= 0 || currentLen > (int)context->allTokens.size() ||
             currentLen % pageLen != 0) {
-            return false;
+            return ckptReject(__LINE__);
         }
         // Also cover skip-warmup/lazily allocated pools before Record executes.
         if (Qwen35L2HostKVEnabled() && !pagedSpillState) InstallPagedSpillHooks();
         int lastSnapshotLen = context->intParams["qwen35_linear_prefix_last_len"];
         int snapshotCount = context->intParams["qwen35_linear_prefix_count"];
         if (currentLen <= lastSnapshotLen) {
-            return false;
+            return ckptReject(__LINE__);
         }
         // 【一本账·本地账记全 2026-10-05，用户批准】记账门改用**独立**的门限函数
         // （`Qwen35LinearPrefixSnapshotGateTokens()` = 一页），**不再复用 interval**。
@@ -10857,7 +11765,7 @@ namespace fastllm {
         // 保留 `snapshotCount > 0` 的形式不变，只是把门限从 interval 换成 gate。
         int interval = Qwen35LinearPrefixSnapshotGateTokens();
         if (snapshotCount > 0 && currentLen % interval != 0) {
-            return false;
+            return ckptReject(__LINE__);
         }
         int requestId = context->intParams["qwen35_linear_prefix_request_id"];
         if (requestId <= 0) {
@@ -10874,11 +11782,13 @@ namespace fastllm {
         snapshot->requestId = requestId;
         snapshot->tokens.assign(context->allTokens.begin(), context->allTokens.begin() + currentLen);
         if (!context->prefixCachePageKeys.empty()) {
-            if ((int)context->prefixCachePageKeys.size() < currentLen / pageLen) return false;
+            if ((int)context->prefixCachePageKeys.size() < currentLen / pageLen) return ckptReject(__LINE__);
             snapshot->mediaPageKeys.assign(context->prefixCachePageKeys.begin(),
                 context->prefixCachePageKeys.begin() + currentLen / pageLen);
         }
-        if (!Qwen35SetSnapshotMatchIdentity(context, *snapshot)) return false;
+        if (!Qwen35SetSnapshotMatchIdentity(context, *snapshot)) return ckptReject(__LINE__);
+        bool requireMtp = RequiresMtpPrefixSnapshot(context);
+        bool requireDFlash = RequiresDFlashPrefixSnapshot(context);
         snapshot->layers.resize(this->block_cnt);
         std::vector<std::pair<const Data*, Qwen35LinearPrefixSnapshotCache*> > linearCopies;
         linearCopies.reserve(this->block_cnt * 2);
@@ -10887,36 +11797,122 @@ namespace fastllm {
                 continue;
             }
             snapshot->layers[i].linear = true;
-            if (i >= (int)context->pastKeyValues.size()) return false;
+            if (i >= (int)context->pastKeyValues.size()) return ckptReject(__LINE__);
             linearCopies.push_back({&context->pastKeyValues[i].first,
                                     &snapshot->layers[i].first});
             linearCopies.push_back({&context->pastKeyValues[i].second,
                                     &snapshot->layers[i].second});
         }
-        if (!Qwen35SnapshotCopyCaches(linearCopies)) return false;
+        std::vector<fastllm::qwen35_state_stage::Piece> stateStageExtras;
+        bool dflashStagePlanReady = !requireDFlash;
+        bool stagedState = false;
+        if (Qwen35StateStageEnabled() && !requireMtp) {
+#ifdef USE_CUDA
+            {
+                // Keep the live DFlash source stable until all D2D copies are enqueued.
+                std::lock_guard<std::mutex> guard(mtpCacheMutex);
+                if (requireDFlash) {
+                    auto dflashIt = dflashContexts.find(context);
+                    if (dflashIt == dflashContexts.end() ||
+                        dflashIt->second.committedTokens != currentLen ||
+                        (int)dflashIt->second.draftKeyValues.size() != dflashLayers) {
+                        dflashStagePlanReady = false;
+                    } else {
+                        dflashStagePlanReady = true;
+                        snapshot->dflashKeyValues.resize(dflashLayers);
+                        snapshot->dflashProposalTokens = dflashIt->second.proposalTokens;
+                        snapshot->dflashProposalCandidateIds = dflashIt->second.proposalCandidateIds;
+                        snapshot->dflashProposalCandidateProbs = dflashIt->second.proposalCandidateProbs;
+                        snapshot->dflashValid = dflashLayers == 0;
+                        snapshot->dflashTokens = currentLen;
+                        for (int layer = 0; layer < dflashLayers && dflashStagePlanReady; ++layer) {
+                            const Data &key = dflashIt->second.draftKeyValues[layer].first;
+                            const Data &value = dflashIt->second.draftKeyValues[layer].second;
+                            if (key.dims.size() != 3 || value.dims.size() != 3 ||
+                                key.dims[0] != dflashKvHeads || value.dims[0] != dflashKvHeads ||
+                                key.dims[1] <= 0 || key.dims[1] > currentLen ||
+                                key.dims[1] != value.dims[1] ||
+                                key.dims[2] != dflashHeadDim || value.dims[2] != dflashHeadDim) {
+                                dflashStagePlanReady = false;
+                                break;
+                            }
+                            const Data *sources[2] = {&key, &value};
+                            Data *destinations[2] = {
+                                &snapshot->dflashKeyValues[layer].first,
+                                &snapshot->dflashKeyValues[layer].second};
+                            for (int part = 0; part < 2; ++part) {
+                                const Data &source = *sources[part];
+                                if (source.dataDevice != DataDevice::CUDA || source.cudaData == nullptr ||
+                                    source.dataType != DataType::FLOAT16 || source.strides.size() != 3 ||
+                                    source.strides[2] != 1 || source.strides[1] != source.dims[2] ||
+                                    source.strides[0] < source.dims[1] * source.dims[2]) {
+                                    dflashStagePlanReady = false;
+                                    break;
+                                }
+                                const int device = source.dataDeviceIds.empty() ?
+                                    GetPointerDeviceId(source.cudaData) : source.dataDeviceIds[0];
+                                if (device < 0) {
+                                    dflashStagePlanReady = false;
+                                    break;
+                                }
+                                const size_t rowBytes = (size_t)source.dims[1] *
+                                    (size_t)source.dims[2] * source.unitSize;
+                                fastllm::qwen35_state_stage::Piece piece;
+                                piece.device = device;
+                                piece.bytes = rowBytes * (size_t)source.dims[0];
+                                piece.sourceStrideBytes = (size_t)source.strides[0] * source.unitSize;
+                                piece.rowBytes = rowBytes;
+                                piece.rows = source.dims[0];
+                                piece.compactSource = true;
+                                piece.source = source.cudaData;
+                                piece.destination = destinations[part];
+                                piece.validFlag = &snapshot->dflashValid;
+                                piece.dataType = (int)source.dataType;
+                                piece.dims = source.dims;
+                                piece.cacheUid = source.cacheUid;
+                                piece.name = source.name;
+                                stateStageExtras.push_back(std::move(piece));
+                            }
+                        }
+                        if (!dflashStagePlanReady) stateStageExtras.clear();
+                    }
+                }
+                if (dflashStagePlanReady) {
+                    stagedState = Qwen35SnapshotStageCaches(
+                        this, linearCopies, *snapshot, stateStageExtras);
+                }
+            }
+#else
+            dflashStagePlanReady = !requireDFlash;
+#endif
+        }
+        if (Qwen35StateStageEnabled() && !stagedState) {
+            snapshot->stateStageFallbackSyncCount = 1;
+            snapshot->stateStageFallbackReason = requireMtp ? "mtp_uses_sync" :
+                requireDFlash ? (dflashStagePlanReady ? "stage_unavailable" : "dflash_not_stageable") :
+                "stage_unavailable";
+        }
+        ckptTrace.Start(currentLen);
+        if (!stagedState && !Qwen35SnapshotCopyCachesSync(linearCopies)) return ckptReject(__LINE__);
+        ckptTrace.Mark(ckptTrace.linearMs);
 
         // Full-attention KV enters L2 only on deferred recycle. Keep the
         // matching recurrent/draft state in this snapshot.
 
-        bool requireMtp = RequiresMtpPrefixSnapshot(context);
-        bool requireDFlash = RequiresDFlashPrefixSnapshot(context);
-        if (requireMtp || requireDFlash) {
+        if ((requireMtp || requireDFlash) && !stagedState) {
 #ifdef USE_CUDA
             std::lock_guard<std::mutex> guard(mtpCacheMutex);
             if (requireDFlash) {
                 auto dflashIt = dflashContexts.find(context);
                 if (dflashIt == dflashContexts.end() ||
                     dflashIt->second.committedTokens != currentLen ||
-                    (int)dflashIt->second.draftKeyValues.size() !=
-                        dflashLayers) {
-                    return false;
+                    (int)dflashIt->second.draftKeyValues.size() != dflashLayers) {
+                    return ckptReject(__LINE__);
                 }
                 snapshot->dflashKeyValues.resize(dflashLayers);
                 for (int layer = 0; layer < dflashLayers; layer++) {
-                    const Data &key =
-                        dflashIt->second.draftKeyValues[layer].first;
-                    const Data &value =
-                        dflashIt->second.draftKeyValues[layer].second;
+                    const Data &key = dflashIt->second.draftKeyValues[layer].first;
+                    const Data &value = dflashIt->second.draftKeyValues[layer].second;
                     if (key.dims.size() != 3 || value.dims.size() != 3 ||
                         key.dims[0] != dflashKvHeads ||
                         value.dims[0] != dflashKvHeads ||
@@ -10925,12 +11921,10 @@ namespace fastllm {
                         key.dims[2] != dflashHeadDim ||
                         value.dims[2] != dflashHeadDim ||
                         !Qwen35SnapshotCopyCompactTensor(
-                            key,
-                            snapshot->dflashKeyValues[layer].first) ||
+                            key, snapshot->dflashKeyValues[layer].first) ||
                         !Qwen35SnapshotCopyCompactTensor(
-                            value,
-                            snapshot->dflashKeyValues[layer].second)) {
-                        return false;
+                            value, snapshot->dflashKeyValues[layer].second)) {
+                        return ckptReject(__LINE__);
                     }
                 }
                 snapshot->dflashProposalTokens =
@@ -10950,23 +11944,24 @@ namespace fastllm {
                     mtpIt->second.key.dims[1] != currentLen ||
                     mtpIt->second.value.dims[1] != currentLen ||
                     !SnapshotMtpPagedCache(mtpIt->second, snapshot->mtpKey, snapshot->mtpValue)) {
-                    return false;
+                    return ckptReject(__LINE__);
                 }
                 snapshot->mtpValid = true;
                 snapshot->mtpTokens = currentLen;
             }
 #else
-            return false;
+            return ckptReject(__LINE__);
 #endif
         }
 
+        ckptTrace.Mark(ckptTrace.dflashMs);
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
         // 方案 §7.1/§3：Capture 不得在全局快照锁内运行。这里先在锁内取一个
         // 强引用（发布之后），等锁释放后再登记持久化；被淘汰的条目由该引用
         // 保活，因此 Capture 看到的数据与入队时完全一致。
         std::shared_ptr<Qwen35LinearPrefixSnapshot> publishedSnapshot;
 #endif
-        {
+        if (!snapshot->stateStage) {
             std::lock_guard<std::mutex> guard(Qwen35LinearPrefixSnapshotsMutex());
             auto &items = Qwen35LinearPrefixSnapshots()[this];
             for (auto it = items.begin(); it != items.end(); ) {
@@ -11022,10 +12017,15 @@ namespace fastllm {
             }
         }
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
+        else { publishedSnapshot = snapshot; }
+#endif
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
         // 全局锁已释放：Capture 只做短临界区的身份登记与入队（§7.1）。
+        ckptTrace.Mark(ckptTrace.publishMs);
         if (persistentPrefixCache && publishedSnapshot) {
             persistentPrefixCache->Capture(context, publishedSnapshot);
         }
+        ckptTrace.Mark(ckptTrace.captureMs);
 #endif
         context->intParams["qwen35_linear_prefix_last_len"] = currentLen;
         context->intParams["qwen35_linear_prefix_count"] = snapshotCount + 1;
@@ -11206,6 +12206,8 @@ namespace fastllm {
 
     int Qwen3_5Model::GetChunkedPrefillSize() {
         int base = basellm::GetChunkedPrefillSize();
+        if (Qwen35ChunkWideEnabled() && !kvMemConfig.enabled && chunkedPrefillSize < 0)
+            return 3072;
         if (!Qwen35LinearPrefixCacheEnabled() ||
             !Qwen35HasLinearAttentionLayers(this, this->block_cnt)) {
             return base;
@@ -11232,7 +12234,7 @@ namespace fastllm {
         // 抬到"分块上限 × 可同批分块数"。工作区大小由 servingPrefillTokenLimit
         // (= 本函数) 决定，AutoWarmup 会自动按同一预算预留，无需另改。
         // 默认关闭；关闭时行为与改动前完全一致。
-        if (Qwen35BatchPrefillEnabled()) {
+        if (Qwen35BatchPrefillEnabled() || Qwen35MultiPrefillEnabled()) {
             const int chunkCap = HasDFlashWeights()
                 ? std::max(1, std::min(this->GetChunkedPrefillSize(),
                                        QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE))
@@ -14090,6 +15092,13 @@ namespace fastllm {
                 *requireLocal(weight[inputRmsName], inputRmsName);
             int bsz = hiddenStates.dims[0];
             int seqlen = hiddenStates.dims[1];
+            // TP4 overlap: hold this layer's attention reduce for the MLP pipeline.
+            const bool deferAttnReduce = tensorParallel && isPrefill && !all1 && seqlen >= 1024 &&
+                !speculativeCollectAllLogits && computeType == DataType::FLOAT16 &&
+                Qwen35Tp4MlpOverlapEnabled() && Qwen35Tp4AttnOverlapEnabled() &&
+                weight.weight.find(swigluWeightName) != weight.weight.end() &&
+                weight.weight.find(downWeightName) != weight.weight.end();
+            if (deferAttnReduce) FastllmTP4ArmDeferredReduce(true);
 
             if (isAttentionLayer) {
                 std::string mergeQkvWeightName = prefix + "self_attn.mergeqkv.weight";
@@ -14809,7 +15818,8 @@ namespace fastllm {
                 if (batchedRaggedPrefill) {
                     for (int len : seqLens) {
                         batchedRaggedPrefill &=
-                            len > 1 && len <= QWEN35_BATCH_PREFILL_SEQ_MAX;
+                            (len > 1 || (Qwen35MixedRowsEnabled() && len == 1)) &&
+                            len <= QWEN35_BATCH_PREFILL_SEQ_MAX;
                         raggedPrefillTotalTokens += len;
                         raggedPrefillTotalChunks += (len + 63) / 64;
                     }
@@ -16399,6 +17409,7 @@ namespace fastllm {
                         tensorParallel, firstTensorParallelRank, gpuId);
                 }
             }
+            if (deferAttnReduce) FastllmTP4ArmDeferredReduce(false);
             bool hasMergedDenseMlp =
                 weight.weight.find(swigluWeightName) != weight.weight.end() &&
                 weight.weight.find(downWeightName) != weight.weight.end();
@@ -16410,7 +17421,11 @@ namespace fastllm {
                     {{&swigluResult}, gateUpElements / 2},
                     {{&mlpPart}, prefillResidualElements}});
             }
-            if (hasMergedDenseMlp) {
+            // The pipeline takes already normalized rows, so it skips the post-norm fusion.
+            const bool tryTp4MlpOverlap = tensorParallel && isPrefill && !all1 && seqlen >= 1024 &&
+                !speculativeCollectAllLogits && computeType == DataType::FLOAT16 &&
+                Qwen35Tp4MlpOverlapEnabled();
+            if (hasMergedDenseMlp && !tryTp4MlpOverlap) {
                 Data &gateUpWeight = *requireLocal(
                     weight[swigluWeightName], swigluWeightName);
                 Data &gateUpBias = *requireLocal(
@@ -16436,6 +17451,39 @@ namespace fastllm {
                     continue;
                 }
             }
+            if (deferAttnReduce && FastllmTP4HasDeferredReduce()) {
+                Data &postRmsWeight = *requireLocal(weight[postRmsName], postRmsName);
+                attenInput.dataType = hiddenStates.dataType;
+                attenInput.UpdateUnitSize();
+                attenInput.dataDevice = DataDevice::CUDA;
+                attenInput.dataDeviceIds = {gpuId};
+                attenInput.Resize(hiddenStates.dims);
+                attenInput.Allocate(false);
+                const size_t rowBytes = (size_t)hiddenStates.dims.back() * hiddenStates.unitSize;
+                const std::function<void(int, int)> normChunk = [&](int offset, int rows) {
+                    Data inputRows, outputRows;
+                    inputRows.FakeFrom(hiddenStates, (size_t)offset * rowBytes);
+                    inputRows.Resize({1, rows, hiddenStates.dims.back()});
+                    outputRows.FakeFrom(attenInput, (size_t)offset * rowBytes);
+                    outputRows.Resize({1, rows, hiddenStates.dims.back()});
+                    // Borrowed output: the default runner path would detach it from attenInput.
+                    cudaRunner.Run("RMSNorm",
+                                   DataDict{{"input", &inputRows}, {"weight", &postRmsWeight}, {"output", &outputRows}},
+                                   FloatDict{{"eps", rms_norm_eps}}, IntDict(), {"output"}, true, true);
+                };
+                if (FastllmTryTP4MlpOverlap(
+                        attenInput,
+                        *requireLocal(weight[swigluWeightName], swigluWeightName),
+                        *requireLocal(GetThreadTensorParallelBias(swigluWeightName + ".tp_bias"),
+                                      swigluWeightName + ".tp_bias"),
+                        *requireLocal(weight[downWeightName], downWeightName),
+                        *requireLocal(GetThreadTensorParallelBias(downBiasName), downBiasName),
+                        hiddenStates, seqlen, gpuId, &normChunk)) {
+                    captureDFlashHidden(i);
+                    continue;
+                }
+                FastllmTP4FlushDeferredReduce(gpuId);
+            }
             Qwen3CudaRMSNorm(cudaRunner, hiddenStates,
                              *requireLocal(weight[postRmsName], postRmsName),
                              rms_norm_eps, attenInput);
@@ -16445,6 +17493,12 @@ namespace fastllm {
                                                  swigluWeightName + ".tp_bias");
                 Data &downWeight = *requireLocal(weight[downWeightName], downWeightName);
                 Data &downBias = *requireLocal(GetThreadTensorParallelBias(downBiasName), downBiasName);
+                if (tryTp4MlpOverlap && FastllmTryTP4MlpOverlap(
+                        attenInput, gateUpWeight, gateUpBias, downWeight, downBias,
+                        hiddenStates, seqlen, gpuId)) {
+                    captureDFlashHidden(i);
+                    continue;
+                }
                 if (tensorParallel && FastllmTryTP2MlpOverlap(
                         attenInput, gateUpWeight, gateUpBias, downWeight, downBias,
                         hiddenStates, gpuId)) {
@@ -16890,6 +17944,17 @@ namespace fastllm {
             all1 &= (seqLens[i] == 1);
         }
         bool isPrefill = !all1;
+        bool hasDecodeRow = false;
+        bool hasPrefillRow = false;
+        for (int len : seqLens) {
+            hasDecodeRow |= len == 1;
+            hasPrefillRow |= len > 1;
+        }
+        const bool mixedRowsTargetOnly = Qwen35MixedRowsEnabled() && batch > 1 &&
+            hasDecodeRow && hasPrefillRow && !speculativeCollectAllLogits &&
+            !speculativeCaptureFirstTokenLinearState &&
+            (!speculativeCaptureDFlashHiddenStates ||
+             Qwen35MixedDFlashSeedEnabled());
         if ((int)threadTpLinearAttentionLayers.size() != block_cnt) {
             threadTpLinearAttentionLayers.assign(block_cnt, 0);
             for (int i = 0; i < block_cnt; i++) {
@@ -16996,7 +18061,7 @@ namespace fastllm {
                     // continued or chunked request keeps the established
                     // request-local path until its cache semantics are
                     // covered explicitly.
-                    if (isLinearLayer &&
+                    if (isLinearLayer && !Qwen35ResumePackEnabled() &&
                         (!pastKey->dims.empty() || !pastValue->dims.empty())) {
                         return false;
                     }
@@ -17011,7 +18076,7 @@ namespace fastllm {
             speculativeCaptureFirstTokenLinearState;
         bool canRunFusedBatchPrefillNow = canRunFusedBatchPrefill();
         if (batch > 1 && ((!all1 && !canRunFusedBatchSpeculative &&
-                           !canRunFusedBatchPrefillNow) ||
+                           !canRunFusedBatchPrefillNow && !mixedRowsTargetOnly) ||
                           (all1 && !canRunFusedBatchDecode()))) {
             return runSplitBatchForward();
         }
@@ -18369,11 +19434,27 @@ namespace fastllm {
                     [](const GenerationConfig &config) {
                         return config.IsSimpleGreedy() && !config.output_logits;
                     });
+            // A-6 fix F: per-rank device timeline for prefill. Only the non-pipelined path, where the
+            // ForceDeviceSync below already completes both events before they are read. On this path
+            // ForwardSingleGPU's WaitInputReady is skipped (it runs only when launchActive, i.e.
+            // pipelined), so the begin event is directly ahead of the forward's first kernel.
+            const bool gpuTimeline = Qwen35GpuTimelineEnabled() && isPrefill &&
+                !pipelineGpuTokenHandoff;
+            std::vector<double> timelineBeginMs(devices.size(), -1.0);
+            std::vector<double> timelineEndMs(devices.size(), -1.0);
+            const uint64_t timelineHostNs = gpuTimeline ? FastllmObservationTimestampNs() : 0;
             threadTpWorkerGroup.RunWithCaller(devices, [&](int r) {
                 Qwen35ScopedGpuTokenHandoffControl handoffScope(
                     activeGpuTokenHandoff);
                 Qwen35ScopedTpDecodeGraphContext graphContextScope(
                     coordinateNormalDecodeGraph, &tpDecodeGraphContext, r);
+                void *timelineBegin = nullptr;
+                void *timelineEnd = nullptr;
+                if (gpuTimeline) {
+                    FastllmCudaSetDevice(devices[r]);
+                    Qwen35GpuTimelineRankEvents(devices[r], &timelineBegin, &timelineEnd);
+                    if (timelineBegin != nullptr) FastllmCudaEventRecordCurrentThread(timelineBegin);
+                }
                 ForwardSingleGPU(
                     devices[r], ratios, batch, gpuInputIds,
                     allPositionIds, seqLens, localPastKeyValues[r],
@@ -18384,9 +19465,30 @@ namespace fastllm {
                 if (pipelineGpuTokenHandoff) {
                     activeGpuTokenHandoff->RecordForwardReady(r);
                 } else {
-                    ForceDeviceSync();
+                    if (timelineEnd != nullptr) FastllmCudaEventRecordCurrentThread(timelineEnd);
+                    // A-6 fix G: wait only for this rank's own stream. Forward kernels, cuBLAS, custom
+                    // allreduce and NCCL all run on cudaStreamPerThread (built with
+                    // --default-stream=per-thread), so this keeps compute ordering; the device-wide
+                    // cudaDeviceSynchronize also waited for the export lane's D2H copy stream
+                    // (logs/a6-forcesync-20261101T083551). Exceptional drains elsewhere stay device-wide.
+                    FastllmCudaSyncCurrentThreadStream();
+                    if (timelineEnd != nullptr) {
+                        timelineBeginMs[r] = Qwen35GpuTimelineMs(devices[r], timelineBegin);
+                        timelineEndMs[r] = Qwen35GpuTimelineMs(devices[r], timelineEnd);
+                    }
                 }
             }, errors);
+            if (gpuTimeline) {
+                int timelineTokens = 0;
+                for (int len : seqLens) timelineTokens += len;
+                for (size_t r = 0; r < devices.size(); r++) {
+                    std::printf("[GpuTimeline] prefill-forward: device=%d rank=%zu fwd_begin_dev_ms=%.3f "
+                                "fwd_end_dev_ms=%.3f host_ns=%llu batch=%d tokens=%d.\n",
+                                devices[r], r, timelineBeginMs[r], timelineEndMs[r],
+                                (unsigned long long)timelineHostNs, batch, timelineTokens);
+                }
+                std::fflush(stdout);
+            }
             bool hasWorkerError = std::any_of(
                 errors.begin(), errors.end(),
                 [](const std::exception_ptr &error) {
@@ -18493,6 +19595,74 @@ namespace fastllm {
             return {};
         }
 
+        // Diagnostic build path: raw pre-EOS-mask logits, untouched by sampling.
+        // Copy shards rather than gathering into the production sampling buffer.
+        if (Qwen35ChunkDebugEnabled() && !autoWarmupRunning.load() &&
+            !localLogits.empty() && !localLogits[0].dims.empty()) {
+            const int rows = localLogits[0].Count(0) / localLogits[0].dims.back();
+            std::vector<int> firstIds(rows, -1), secondIds(rows, -1);
+            std::vector<float> firstScores(rows, -std::numeric_limits<float>::infinity());
+            std::vector<float> secondScores = firstScores;
+            const int oldDevice = FastllmCudaGetDevice();
+            for (size_t rank = 0; rank < localLogits.size(); ++rank) {
+                FastllmCudaSetDevice(devices[rank]);
+                Data cpu;
+                cpu.CopyFrom(localLogits[rank]);
+                cpu.ToDevice(DataDevice::CPU);
+                if (cpu.dataType != DataType::FLOAT32) {
+                    ToDataType(cpu, DataType::FLOAT32);
+                    cpu.ToDevice(DataDevice::CPU);
+                }
+                const int width = cpu.dims.back();
+                const float *values = (const float*)cpu.cpuData;
+                int localOffset = 0;
+                for (const auto &range : lmHeadScheme->at(devices[rank])) {
+                    for (int id = range.first; id < range.second; ++id) {
+                        const int localId = localOffset + id - range.first;
+                        for (int row = 0; row < rows; ++row) {
+                            const float score = values[(size_t)row * width + localId];
+                            if (score > firstScores[row] ||
+                                (score == firstScores[row] && id < firstIds[row])) {
+                                secondScores[row] = firstScores[row];
+                                secondIds[row] = firstIds[row];
+                                firstScores[row] = score;
+                                firstIds[row] = id;
+                            } else if (score > secondScores[row] ||
+                                       (score == secondScores[row] && id < secondIds[row])) {
+                                secondScores[row] = score;
+                                secondIds[row] = id;
+                            }
+                        }
+                    }
+                    localOffset += range.second - range.first;
+                }
+            }
+            FastllmCudaSetDevice(oldDevice);
+            int row = 0;
+            for (int b = 0; b < batch; ++b) {
+                Data positions;
+                if (b < (int)positionIds.size() && positionIds[b] != nullptr) {
+                    positions.CopyFrom(*positionIds[b]);
+                    positions.ToDevice(DataDevice::CPU);
+                    if (positions.dataType != DataType::FLOAT32) {
+                        ToDataType(positions, DataType::FLOAT32);
+                        positions.ToDevice(DataDevice::CPU);
+                    }
+                }
+                const int count = speculativeCollectAllLogits ? seqLens[b] : 1;
+                for (int j = 0; j < count && row < rows; ++j, ++row) {
+                    const int index = speculativeCollectAllLogits ? j : seqLens[b] - 1;
+                    const int pos = positions.cpuData != nullptr && index < positions.Count(0) ?
+                        (int)((const float*)positions.cpuData)[index] + 1 : -1;
+                    printf("[CHUNKTAIL-LOGITS] chunk=%d verify=%d batch=%d row=%d pos=%d top1=%d score1=%.9g top2=%d score2=%.9g margin=%.9g\n",
+                           Qwen35ChunkPrefillEnabled() ? 1 : 0,
+                           speculativeCollectAllLogits ? 1 : 0, b, j, pos,
+                           firstIds[row], firstScores[row], secondIds[row], secondScores[row],
+                           firstScores[row] - secondScores[row]);
+                }
+            }
+            fflush(stdout);
+        }
         int vocabSize = lmHead.dims[0];
         int logitRows = batch;
         auto singleDeviceHasFullVocabLogits = [&]() {
@@ -18509,6 +19679,50 @@ namespace fastllm {
                    localLogits[0].cudaData != nullptr &&
                    localLogits[0].dims.size() >= 2 &&
                    localLogits[0].dims.back() == vocabSize;
+        };
+        // TOP2DEBUG: one [TOP2] line per row this forward decides. Defined once
+        // below, after logitRows/vocabSize exist; the full-vocabulary variant
+        // takes the logits tensor as an argument because the gathered buffer is
+        // created further down. Every site is guarded by the cached bool.
+        if (Qwen35Top2DebugEnabled()) {
+            qwen35Top2DebugDecidedTokens.clear();
+            qwen35Top2DebugPending = Qwen35Top2DebugPending();
+        }
+        // Queue the [TOP2] block for a sampler that decides the tokens itself
+        // and returns them (root full-vocabulary sampling below).
+        auto top2DebugArm = [&](const char *path, const Data &logits) {
+            qwen35Top2DebugPending.armed = true;
+            qwen35Top2DebugPending.path = path;
+            qwen35Top2DebugPending.logits = &logits;
+            qwen35Top2DebugPending.rows = logitRows;
+            qwen35Top2DebugPending.vocabSize = vocabSize;
+            qwen35Top2DebugPending.batch = batch;
+            qwen35Top2DebugPending.seqLens = seqLens;
+            qwen35Top2DebugPending.positionIds = positionIds;
+            qwen35Top2DebugPending.perRow = speculativeCollectAllLogits;
+        };
+        auto top2DebugChosen = [&](const std::vector<int> &chosen) {
+            return (int)qwen35Top2DebugDecidedTokens.size() == logitRows ?
+                qwen35Top2DebugDecidedTokens : chosen;
+        };
+        auto top2DebugEmitShards = [&](const char *path,
+                                       const std::vector<int> &chosen) {
+            std::vector<Qwen35Top2DebugRow> top2;
+            Qwen35Top2DebugFromShards(devices, *lmHeadScheme, localLogits,
+                                      logitRows, vocabSize, top2);
+            Qwen35Top2DebugEmit(path, batch, seqLens, positionIds,
+                                speculativeCollectAllLogits, top2,
+                                top2DebugChosen(chosen));
+            qwen35Top2DebugDecidedTokens.clear();
+        };
+        auto top2DebugEmitFull = [&](const char *path, const Data &logits,
+                                     const std::vector<int> &chosen) {
+            std::vector<Qwen35Top2DebugRow> top2;
+            Qwen35Top2DebugFromFullLogits(logits, logitRows, vocabSize, top2);
+            Qwen35Top2DebugEmit(path, batch, seqLens, positionIds,
+                                speculativeCollectAllLogits, top2,
+                                top2DebugChosen(chosen));
+            qwen35Top2DebugDecidedTokens.clear();
         };
         if (speculativeCollectAllLogits) {
             speculativeMtpAccepted.clear();
@@ -18646,6 +19860,9 @@ namespace fastllm {
                 std::vector<int> sampled = Qwen35SampleGreedyFromShardedCudaLogits(
                     devices, *lmHeadScheme, localLogits, logitRows, vocabSize,
                     anyRowNeedsEosReset, commonResetEosIds);
+                if (Qwen35Top2DebugEnabled()) {
+                    top2DebugEmitShards("sharded-greedy", sampled);
+                }
                 mtpTargetProfileMark(mtpTargetProfileSamplingUs);
                 mtpTargetProfileRecord(logitRows);
                 return sampled;
@@ -18677,6 +19894,9 @@ namespace fastllm {
                     // lifetime; concurrent calls never share its scratch.
                     FastllmCudaCopyFromDeviceToHost(sampled.data(), greedyIds.cudaData,
                                                   (size_t)logitRows * sizeof(int));
+                    if (Qwen35Top2DebugEnabled()) {
+                        top2DebugEmitFull("root-typed-greedy", *sampleLogits, sampled);
+                    }
                     mtpTargetProfileMark(mtpTargetProfileSamplingUs);
                     mtpTargetProfileRecord(logitRows);
                     return sampled;
@@ -18785,6 +20005,9 @@ namespace fastllm {
                     }
                     rowOffset += seqLens[b];
                 }
+                if (Qwen35Top2DebugEnabled()) {
+                    top2DebugEmitFull("dflash-verify", *sampleLogits, sampled);
+                }
                 mtpTargetProfileMark(mtpTargetProfileSamplingUs);
                 mtpTargetProfileRecord(logitRows);
                 return sampled;
@@ -18843,6 +20066,10 @@ namespace fastllm {
                     for (int b = 0; b < batch; ++b)
                         for (int i = 0; i < accepted[b]; ++i)
                             speculativeMtpAccepted[b * (batchDrafts + 1) + i] = 1;
+                    if (Qwen35Top2DebugEnabled()) {
+                        top2DebugEmitFull("mtp-verify-batched", *sampleLogits,
+                                          sampled);
+                    }
                     mtpTargetProfileMark(mtpTargetProfileSamplingUs);
                     mtpTargetProfileRecord(logitRows);
                     return sampled;
@@ -18951,6 +20178,9 @@ namespace fastllm {
                     }
                 }
             }
+            if (Qwen35Top2DebugEnabled()) {
+                top2DebugEmitFull("mtp-acceptance", *sampleLogits, sampled);
+            }
             mtpTargetProfileMark(mtpTargetProfileSamplingUs);
             mtpTargetProfileRecord(logitRows);
             return sampled;
@@ -18988,6 +20218,9 @@ namespace fastllm {
                     std::vector<int> sampled = Qwen35SampleGreedyFromShardedCudaLogits(
                         devices, *lmHeadScheme, localLogits, batch, vocabSize,
                         false, {});
+                    if (Qwen35Top2DebugEnabled()) {
+                        top2DebugEmitShards("sharded-greedy", sampled);
+                    }
                     mtpTargetProfileMark(mtpTargetProfileSamplingUs);
                     mtpTargetProfileRecord(batch);
                     return sampled;
@@ -19004,6 +20237,9 @@ namespace fastllm {
                         std::vector<int> sampled = Qwen35SampleGreedyFromShardedCudaLogits(
                             devices, *lmHeadScheme, localLogits, batch,
                             vocabSize, true, commonEosIds);
+                        if (Qwen35Top2DebugEnabled()) {
+                            top2DebugEmitShards("sharded-greedy", sampled);
+                        }
                         mtpTargetProfileMark(mtpTargetProfileSamplingUs);
                         mtpTargetProfileRecord(batch);
                         return sampled;
@@ -19035,6 +20271,11 @@ namespace fastllm {
             ResetLogitsOfEOS(batch, rootCudaLogits, pastKeyValues, generationConfigs);
             Qwen35PrintCudaLogitsTopK(*rootCudaLogits, batch, "Qwen3.5 CUDA");
             SetCurrentThreadExecutor(oldExecutor);
+            if (Qwen35Top2DebugEnabled()) {
+                // The sampler emits this block at its own return, once the
+                // chosen ids exist (it may only produce them on the device).
+                top2DebugArm("root-sampling", *rootCudaLogits);
+            }
             return Qwen35SampleFromRootCudaLogits(devices[0], *rootCudaLogits, batch,
                                                   cudaSamplingTopK, allSimpleCudaSampling,
                                                   generationConfigs, &lastTokens);
@@ -20112,6 +21353,9 @@ namespace fastllm {
             return ret;
         };
 
+        const bool chunkCacheOnlySeed = Qwen35ChunkPrefillEnabled() && useDFlash &&
+            context->curTokens == 0 && context->prefillRemain > 0 &&
+            context->multimodalInput.empty();
         auto runTargetSeed = [&](const Data &curInputIds,
                                  const std::vector<Data*> &curAttentionMask,
                                  const std::vector<Data*> &curPositionIds,
@@ -20119,9 +21363,11 @@ namespace fastllm {
             bool oldSpeculativeCollectAllLogits = speculativeCollectAllLogits;
             bool oldSpeculativeCaptureAllHiddenStates = speculativeCaptureAllHiddenStates;
             bool oldCaptureDFlash = speculativeCaptureDFlashHiddenStates;
+            bool oldCacheOnlySeed = speculativeCacheOnlyForward;
             speculativeCollectAllLogits = false;
-            speculativeCaptureAllHiddenStates = true;
+            speculativeCaptureAllHiddenStates = !chunkCacheOnlySeed;
             speculativeCaptureDFlashHiddenStates = useDFlash;
+            speculativeCacheOnlyForward = oldCacheOnlySeed || chunkCacheOnlySeed;
             if (useDFlash) {
                 speculativeDFlashHiddenStates.clear();
                 speculativeDFlashHiddenStates.resize(
@@ -20140,11 +21386,13 @@ namespace fastllm {
                                  pastKeyValues, generationConfigs,
                                  LastTokensManager(), nullptr);
             } catch (...) {
+                speculativeCacheOnlyForward = oldCacheOnlySeed;
                 speculativeCaptureDFlashHiddenStates = oldCaptureDFlash;
                 speculativeCaptureAllHiddenStates = oldSpeculativeCaptureAllHiddenStates;
                 speculativeCollectAllLogits = oldSpeculativeCollectAllLogits;
                 throw;
             }
+            speculativeCacheOnlyForward = oldCacheOnlySeed;
             speculativeCaptureDFlashHiddenStates = oldCaptureDFlash;
             speculativeCaptureAllHiddenStates = oldSpeculativeCaptureAllHiddenStates;
             speculativeCollectAllLogits = oldSpeculativeCollectAllLogits;
@@ -20386,11 +21634,33 @@ namespace fastllm {
         mtpProfileMark(mtpProfileSetupUs);
         std::vector<int> targetRet;
         bool isSpeculativeValidation =
+            (!Qwen35ChunkPrefillEnabled() || context->curTokens > 0) &&
             seqLen >= 2 && seqLen <= mtpDraftsPerStep + 1 &&
             activeCacheTokens > 0 && context->preTokens > seqLen;
         if (!isSpeculativeValidation) {
+            const bool chunkProfile = Qwen35ChunkPrefillEnabled();
+            const auto chunkTargetStart = chunkProfile ? std::chrono::steady_clock::now() :
+                std::chrono::steady_clock::time_point();
             targetRet = runTargetSeed(inputIds, attentionMask, positionIds, seqLens);
+            const auto chunkTargetEnd = chunkProfile ? std::chrono::steady_clock::now() :
+                std::chrono::steady_clock::time_point();
             mtpProfileMark(mtpProfileTargetUs);
+            if (chunkCacheOnlySeed) {
+                // Same no-proposal contract as the established long-prefill loop:
+                // fully materialize draft K/V before allowing a checkpoint, but
+                // no head or proposal from an unfinished prompt can be committed.
+                AppendDFlashTargetHidden(Qwen35DFlashDraftDeviceOr(devices), seqLen, dflashContext);
+                AssertInFastLLM(dflashContext.committedTokens == expectedMtpTokens + seqLen,
+                                "CHUNKTAIL partial DFlash cache length mismatch.\n");
+                const auto end = std::chrono::steady_clock::now();
+                printf("[CHUNKTAIL-WORK] tokens=%d partial=1 head=0 proposals=0 target_host_ms=%.3f append_host_ms=%.3f committed_tokens=%d\n",
+                       seqLen, std::chrono::duration<double,std::milli>(chunkTargetEnd-chunkTargetStart).count(),
+                       std::chrono::duration<double,std::milli>(end-chunkTargetEnd).count(), dflashContext.committedTokens);
+                fflush(stdout);
+                mtpProfileMark(mtpProfileDraftUs);
+                // acceptedTokens/nextInputTokens were initialized to empty above.
+                return true;
+            }
             AssertInFastLLM(!targetRet.empty(),
                             "Qwen3.5 MTP target forward returned no token.\n");
             int nextToken = targetRet.back();
@@ -20405,6 +21675,14 @@ namespace fastllm {
                 speculativeHiddenStates, mtpInputTokens, mtpPositionIds,
                 seqLen - 1, seqLen - 1, std::vector<int>{nextToken});
             mtpProfileMark(mtpProfileDraftUs);
+            if (chunkProfile) {
+                const auto end = std::chrono::steady_clock::now();
+                printf("[CHUNKTAIL-WORK] tokens=%d partial=0 head=1 proposals=%zu target_host_ms=%.3f append_and_draft_host_ms=%.3f committed_tokens=%d\n",
+                       seqLen, drafts.size(),
+                       std::chrono::duration<double,std::milli>(chunkTargetEnd-chunkTargetStart).count(),
+                       std::chrono::duration<double,std::milli>(end-chunkTargetEnd).count(), dflashContext.committedTokens);
+                fflush(stdout);
+            }
             acceptedTokens[0].push_back(nextToken);
             setNextInputWithDrafts(nextToken, drafts);
             mtpProfileRecord(QWEN35_MTP_PROFILE_SEED, false, 0, 0, 1);
@@ -22036,7 +23314,7 @@ namespace fastllm {
         const std::vector<GenerationConfig> &generationConfigs,
         std::vector<std::vector<int> > &acceptedTokens,
         std::vector<std::vector<int> > &nextInputTokens,
-        std::vector<int> &keptInputLens) {
+        std::vector<int> &keptInputLens, int draftsPerStepOverride) {
 #ifndef USE_CUDA
         (void)useGPUForward;
         (void)contexts;
@@ -22066,12 +23344,14 @@ namespace fastllm {
         }
         const int configuredDraftsPerStep = useDFlash ?
             DFlashDraftsPerStep() : Qwen35MtpDraftsPerStep();
-        if (configuredDraftsPerStep <= 0) {
+        const int requestedDraftsPerStep = draftsPerStepOverride < 0 ? configuredDraftsPerStep :
+            std::min(configuredDraftsPerStep, std::max(1, draftsPerStepOverride));
+        if (requestedDraftsPerStep <= 0) {
             return false;
         }
         if (useDFlash ?
-                !CanUseQwen35DFlashBatchForward(configuredDraftsPerStep) :
-                !CanUseQwen35MTPBatchForward(configuredDraftsPerStep)) {
+                !CanUseQwen35DFlashBatchForward(requestedDraftsPerStep) :
+                !CanUseQwen35MTPBatchForward(requestedDraftsPerStep)) {
             return false;
         }
         // The fused target-validation kernels keep a bounded per-token prefix.
@@ -22079,7 +23359,7 @@ namespace fastllm {
         // the supported prefix instead of falling back to plain decode or
         // serializing every request.
         const int draftsPerStep = std::min(
-            configuredDraftsPerStep, QWEN35_MTP_PREFIX_SNAPSHOT_MAX);
+            requestedDraftsPerStep, QWEN35_MTP_PREFIX_SNAPSHOT_MAX);
         int totalTokens = 0;
         int captureSlots = 0;
         bool allSimpleGreedy = true;
@@ -23429,7 +24709,8 @@ namespace fastllm {
                         Qwen35DFlashDraftDeviceOr(devices),
                         Qwen35DFlashDraftDevicesOrDefault(devices),
                         activeAnchors,
-                        activeConfigs, activeContexts);
+                        activeConfigs, activeContexts,
+                        draftsPerStepOverride < 0 ? -1 : draftsPerStep);
                 AssertInFastLLM(
                     activeDrafts.size() == activeIndices.size(),
                     "Qwen3.5 batched DFlash draft returned invalid batch.\n");
@@ -23658,6 +24939,9 @@ namespace fastllm {
         const bool useMtpBatchScheduling = mtpSchedulerLanes > 1;
         const int mtpBatchDecodeTokens = std::min(
             mtpDraftsPerStep + 1, QWEN35_MTP_FAST_SEQ_MAX);
+        Qwen35AdaptiveSpecPolicy adaptiveSpecPolicy(mtpDraftsPerStep, schedulerUsesDFlash);
+        int schedulerDraftsPerStep = mtpDraftsPerStep;
+        int schedulerBatchDecodeTokens = mtpBatchDecodeTokens;
         int prefillChunkSize = model->GetChunkedPrefillSize();
 
         auto releasePagedCachePages = [](Data &cache, bool clearDims = false) {
@@ -23735,7 +25019,7 @@ namespace fastllm {
                 tokens = std::min(tokens, std::max(1, std::min(remaining, model->kvMemConfig.prefillTokens)));
             }
             if (useMtpBatchScheduling && ctx->preTokens > 0 && tokens > 1) {
-                tokens = std::min(tokens, mtpBatchDecodeTokens);
+                tokens = std::min(tokens, schedulerBatchDecodeTokens);
             }
             return tokens;
         };
@@ -24730,7 +26014,15 @@ namespace fastllm {
             }
             return gpuTokenHandoffPendingCanChain;
         };
+        const bool bp2ObservabilityDebug = FastllmObservabilityDebugEnabled();
         while (true) {
+            uint64_t schedulerRoundId = 0;
+            uint64_t schedulerRoundObservationNs = 0;
+            if (bp2ObservabilityDebug) {
+                schedulerRoundId = model->observabilitySchedulerRoundId.fetch_add(
+                    1, std::memory_order_relaxed) + 1;
+                schedulerRoundObservationNs = FastllmObservationTimestampNs();
+            }
             if (model->isFree) {
                 clearGpuTokenHandoffPending(true);
                 break;
@@ -24755,14 +26047,27 @@ namespace fastllm {
             const int batchedPrefillTokenLimit =
                 model->GetBatchedPrefillTokenLimit();
             // 实验：长 prompt 分块预填并进批路径（默认关）。
-            bool batchPrefillResume = Qwen35BatchPrefillEnabled();
-            const int batchPrefillChunkCap = schedulerUsesDFlash ?
+            bool mixedRowsEnabled = Qwen35MixedRowsEnabled();
+            const bool mmOneChunkPerRound = Qwen35MmOneChunkPerRoundEnabled();
+            const bool resumePackEnabled = Qwen35ResumePackEnabled();
+            const bool multiPrefillEnabled = Qwen35MultiPrefillEnabled() || resumePackEnabled;
+            // CHUNKC8: resuming one prompt does not opt fresh rows into packed prefill.
+            const bool batchPrefillAdmissionEnabled = Qwen35BatchPrefillEnabled() ||
+                multiPrefillEnabled || mixedRowsEnabled;
+            bool batchPrefillResume = batchPrefillAdmissionEnabled ||
+                Qwen35ChunkPrefillEnabled();
+            const int batchPrefillChunkCap = schedulerUsesDFlash && !Qwen35ChunkWideEnabled() ?
                 std::max(1, std::min(prefillChunkSize,
                                      QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE)) :
                 prefillChunkSize;
             bool selectedNeedLastTokens = false;
             bool selectedIsPrompt = false;
+            bool selectedHasPrefill = false;
+            bool selectedHasDecode = false;
+            bool mixedRowsSelected = false;
+            int selectedDecodeTokens = 0;
             bool selectedMultimodal = false;
+            std::vector<unsigned char> rowIsPrompt;
             bool prefillPageCapacityBlocked = false;
             std::map<PagedCacheManager*, int> selectedPrefillPageNeeds;
             std::map<PagedCacheManager*, int> selectedDecodePageNeeds;
@@ -24777,6 +26082,7 @@ namespace fastllm {
             handles.reserve(mtpSchedulerLanes);
             generationConfigs.reserve(mtpSchedulerLanes);
             tokenContexts.reserve(mtpSchedulerLanes);
+            rowIsPrompt.reserve(mtpSchedulerLanes);
             logits.reserve(mtpSchedulerLanes);
             decodePositionValues.reserve(mtpSchedulerLanes);
             decodePositionIds.reserve(mtpSchedulerLanes);
@@ -24789,18 +26095,42 @@ namespace fastllm {
                 "scheduler_select", RequestDiagnosticResource("model.dictLocker", &model->dictLocker).c_str());
             // The experimental chunked path updates the text-token cursor on
             // each partial forward. Multimodal forwarding owns an additional
-            // image/video embedding cursor and must stay on the established
-            // whole-prompt path until that cursor has a matching chunk model.
-            // Disable the experiment for this scheduler pass when any pending
-            // request carries media; this preserves the default multimodal
-            // contract instead of consuming only part of its embeddings.
+            // image/video embedding cursor; BP3 opts in only for a GPU-capable
+            // long-media request, while media still clears mixed-row mode.
             if (batchPrefillResume) {
                 for (const auto &pending : model->responseContextDict.dicts) {
                     if (pending.second != nullptr &&
                         !pending.second->multimodalInput.empty()) {
-                        batchPrefillResume = false;
+                        mixedRowsEnabled = false;
+                        // A media row decides below whether it is resumable; do not
+                        // let a short second media request change the phase of another
+                        // context that is already mid-prefill.
+                        if (!mmOneChunkPerRound || !model->CanUseGPUForward()) {
+                            batchPrefillResume = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            // Mixed rounds run decode rows target-only (one token, no DFlash).
+            // Use them only while a text prefill is actually waiting, so a
+            // decode-only round keeps the established speculative path.
+            if (mixedRowsEnabled) {
+                bool textPrefillWaiting = false;
+                for (const auto &pending : model->responseContextDict.dicts) {
+                    const ResponseContext *pendingCtx = pending.second;
+                    if (pendingCtx != nullptr && !pendingCtx->isEnding &&
+                        pendingCtx->multimodalInput.empty() &&
+                        // batchPrefillResume is on whenever mixed rows are, and
+                        // decoding contexts keep preTokens == 0 on that path.
+                        pendingCtx->prefillRemain > 0) {
+                        textPrefillWaiting = true;
                         break;
                     }
+                }
+                if (!textPrefillWaiting) {
+                    mixedRowsEnabled = false;
+                    batchPrefillResume = Qwen35BatchPrefillEnabled();
                 }
             }
             auto &forwardLocker = model->forwardLocker;
@@ -24825,6 +26155,11 @@ namespace fastllm {
             }
 
             std::vector<int> abortHandles;
+            std::vector<int> removedHandles;
+            int waitingCount = 0;
+            int prefillCount = 0;
+            int decodeCount = 0;
+            int readyCount = 0;
             int busyPages = 0;
             int currentActivate = 0;
             bool hasPrefill = false;
@@ -24836,18 +26171,44 @@ namespace fastllm {
             std::vector<DecodeOrder> orders;
             orders.reserve(model->responseContextDict.dicts.size());
 
+            schedulerDraftsPerStep = mtpDraftsPerStep;
+            schedulerBatchDecodeTokens = mtpBatchDecodeTokens;
+            if (adaptiveSpecPolicy.Enabled()) {
+                int adaptiveDecodeRows = 0;
+                for (auto &it : model->responseContextDict.dicts) {
+                    ResponseContext *ctx = it.second;
+                    if (ctx == nullptr || ctx->isAbort || ctx->isEnding) continue;
+                    const bool needsPrefill = batchPrefillResume ?
+                        (ctx->prefillRemain > 0) : (ctx->preTokens == 0);
+                    if (!needsPrefill) ++adaptiveDecodeRows;
+                }
+                adaptiveDecodeRows = std::min(adaptiveDecodeRows, mtpSchedulerLanes);
+                schedulerDraftsPerStep = adaptiveSpecPolicy.Choose(adaptiveDecodeRows, mtpDraftsPerStep);
+                schedulerBatchDecodeTokens = std::min(schedulerDraftsPerStep + 1, mtpBatchDecodeTokens);
+            }
+
             for (auto &it : model->responseContextDict.dicts) {
                 ResponseContext *ctx = it.second;
                 if (ctx == nullptr) {
                     continue;
                 }
+                if (bp2ObservabilityDebug) {
+                    if (ctx->observabilityArrivalNs == 0)
+                        ctx->observabilityArrivalNs = ctx->nativeGeneration.createdNs;
+                    if (ctx->observabilityEnqueueNs == 0)
+                        ctx->observabilityEnqueueNs = ctx->nativeGeneration.createdNs;
+                    if (ctx->observabilityReadyNs == 0)
+                        ctx->observabilityReadyNs = schedulerRoundObservationNs;
+                }
                 if (ctx->isAbort) {
+                    removedHandles.push_back(it.first);
                     // Same rule as basellm: never publish an aborted prefix while
                     // holding dictLocker; it can stall the scheduler for a long time.
                     abortHandles.push_back(it.first);
                     continue;
                 }
                 if (ctx->isEnding) {
+                    removedHandles.push_back(it.first);
                     for (int i = 0; i < model->block_cnt && i < (int)ctx->pastKeyValues.size(); i++) {
                         releasePagedCachePages(ctx->pastKeyValues[i].first);
                         releasePagedCachePages(ctx->pastKeyValues[i].second);
@@ -24862,7 +26223,12 @@ namespace fastllm {
                 }
                 if (ctxNeedsPrefill) {
                     hasPrefill = true;
+                    waitingCount++;
+                    prefillCount++;
+                } else {
+                    decodeCount++;
                 }
+                readyCount++;
                 orders.push_back({-scheduledDecodeTokens(ctx), it.first, ctx});
             }
             for (int handle : abortHandles) {
@@ -24874,6 +26240,31 @@ namespace fastllm {
                 }
                 return a.handle < b.handle;
             });
+            // RESUME_PACK: one forward carries a fair share of every waiting prompt
+            // (vLLM 900b8b08 scheduler.py:753-767), page aligned for checkpoints.
+            int resumePackShare = 0;
+            if (resumePackEnabled && batchPrefillResume && !mixedRowsEnabled) {
+                int promptRows = 0;
+                for (const DecodeOrder &order : orders) {
+                    if (order.context->prefillRemain > 0 &&
+                        order.context->multimodalInput.empty()) ++promptRows;
+                }
+                promptRows = std::min(promptRows, mtpSchedulerLanes);
+                if (promptRows > 1) {
+                    const int sharePage = (int)fastllm::GetPageLen();
+                    resumePackShare = std::max(sharePage,
+                        std::min(batchPrefillChunkCap, batchedPrefillTokenLimit) /
+                            promptRows / sharePage * sharePage);
+                }
+                // Test only: run even a lone row at this chunk size.
+                if (const char *debugShare = std::getenv("FASTLLM_QWEN35_RESUME_PACK_DEBUG_SHARE")) {
+                    resumePackShare = std::atoi(debugShare);
+                }
+                // Fused prefill needs len > 1, so a one-token tail runs alone first
+                // instead of waiting behind the packed rows.
+                std::stable_partition(orders.begin(), orders.end(),
+                    [](const DecodeOrder &order) { return order.context->prefillRemain == 1; });
+            }
             bool gpuTokenHandoffHasWaitingPrefill =
                 gpuTokenHandoffPending && hasPrefill;
             if (!forcedGpuTokenHandoffHandles.empty()) {
@@ -24985,7 +26376,27 @@ namespace fastllm {
                 hasPrefill = false;
             }
 
-            for (int isPrompt = 1; isPrompt >= 0 && seqLens.empty(); isPrompt--) {
+            const bool bp3DecodeFirst = mmOneChunkPerRound && batchPrefillResume &&
+                currentActivate > 0;
+            // Off: prompt pass, then decode only if nothing was selected (old
+            // order). Mixed: decode rows first, then one prefill chunk. BP3
+            // prioritizes existing decode rows but does not mix media into BMIX.
+            for (int selectionPass = 0; selectionPass < 2; ++selectionPass) {
+                const bool decodeFirst = mixedRowsEnabled || bp3DecodeFirst;
+                const int isPrompt = decodeFirst ?
+                    (selectionPass == 0 ? 0 : 1) :
+                    (selectionPass == 0 ? 1 : 0);
+                if (!decodeFirst && isPrompt == 0 && !seqLens.empty()) {
+                    break;
+                }
+                if (bp3DecodeFirst && !mixedRowsEnabled && isPrompt == 1 &&
+                    !seqLens.empty()) {
+                    break;
+                }
+                if (mixedRowsEnabled && isPrompt == 1 &&
+                    (int)seqLens.size() >= mtpSchedulerLanes) {
+                    break;
+                }
                 if (!forcedGpuTokenHandoffHandles.empty() && isPrompt != 0) {
                     continue;
                 }
@@ -24993,7 +26404,7 @@ namespace fastllm {
                     continue;
                 }
                 if (isPrompt == 0 && hasPrefill && canAddPrefill &&
-                    !prefillPageCapacityBlocked) {
+                    !prefillPageCapacityBlocked && !mixedRowsEnabled && !bp3DecodeFirst) {
                     continue;
                 }
 
@@ -25012,12 +26423,15 @@ namespace fastllm {
                                       (ctx->preTokens == 0))) {
                         continue;
                     }
-                    if (!isPrompt && !seqLens.empty() &&
+                    if (!mixedRowsEnabled && !isPrompt && !seqLens.empty() &&
                         scheduledDecodeTokens(ctx) != seqLens[0]) {
                         continue;
                     }
 
                     bool isMultimodal = !ctx->multimodalInput.empty();
+                    if (mixedRowsEnabled && isMultimodal) {
+                        continue;
+                    }
                     if (selectedMultimodal && !isMultimodal) {
                         continue;
                     }
@@ -25026,12 +26440,56 @@ namespace fastllm {
                     }
 
                     int scheduledTokens = isPrompt ?
-                        (int)ctx->currentTokens.size() : scheduledDecodeTokens(ctx);
+                        (int)ctx->currentTokens.size() :
+                        (mixedRowsEnabled ? 1 : scheduledDecodeTokens(ctx));
                     if (batchPrefillResume && isPrompt) {
                         scheduledTokens = std::max(1, std::min(
                             scheduledTokens, batchPrefillChunkCap));
+                        if (resumePackShare > 0)
+                            scheduledTokens = std::min(scheduledTokens, resumePackShare);
+                        if (!model->kvMemConfig.enabled)
+                            scheduledTokens = Qwen35ChunkTailTokens(ctx, scheduledTokens, batchPrefillChunkCap);
                     }
-                    if (isPrompt && gpuTokenHandoffConfigured &&
+                    if (mixedRowsEnabled && isPrompt) {
+                        int remaining = batchedPrefillTokenLimit - selectedDecodeTokens;
+                        if (remaining <= 0) continue;
+                        scheduledTokens = std::min(scheduledTokens, remaining);
+                    }
+                    // A resumed row joins only if its draft context is exactly at the
+                    // row's prompt position; the packed path erases every row's context
+                    // on one mismatch.
+                    auto resumePackRowReady = [&]() {
+                        if (!resumePackEnabled || !batchPrefillResume) return false;
+                        std::lock_guard<std::mutex> guard(model->mtpCacheMutex);
+                        auto cacheIt = model->dflashContexts.find(ctx);
+                        return cacheIt != model->dflashContexts.end() &&
+                            cacheIt->second.committedTokens == ctx->cacheLen + ctx->preTokens;
+                    };
+                    auto multiPrefillRowPackableNow = [&]() {
+                        return !multiPrefillEnabled ||
+                            (schedulerUsesDFlash && !Qwen35DisableBatchPrefill() &&
+                             ResolveQwen35ThreadTpComputeType(model->dataType) ==
+                                 DataType::FLOAT16 &&
+                             ((ctx->cacheLen == 0 && ctx->preTokens == 0) ||
+                              resumePackRowReady()) &&
+                             ctx->multimodalInput.empty() &&
+                             scheduledTokens > 1 &&
+                             scheduledTokens <= QWEN35_BATCH_PREFILL_SEQ_MAX);
+                    };
+                    bool multiPrefillRowPackable = multiPrefillRowPackableNow();
+                    // Do not mix a continued/restored row into a fresh packed
+                    // prefill. It uses the existing serial path instead.
+                    if (isPrompt && multiPrefillEnabled && !seqLens.empty() &&
+                        !multiPrefillRowPackable) {
+                        continue;
+                    }
+                    // selectedPrefillTokens does not include this row yet.
+                    if (isPrompt && multiPrefillEnabled && !seqLens.empty() &&
+                        selectedPrefillTokens + selectedDecodeTokens + scheduledTokens >
+                            batchedPrefillTokenLimit) {
+                        continue;
+                    }
+                    if (isPrompt && !mixedRowsEnabled && gpuTokenHandoffConfigured &&
                         !seqLens.empty() &&
                         (scheduledTokens > prefillChunkSize ||
                          selectedPrefillTokens + scheduledTokens >
@@ -25077,7 +26535,22 @@ namespace fastllm {
                             if (batchPrefillResume) {
                                 scheduledTokens = std::max(1, std::min(
                                     scheduledTokens, batchPrefillChunkCap));
+                                if (resumePackShare > 0)
+                                    scheduledTokens = std::min(scheduledTokens, resumePackShare);
+                                if (!model->kvMemConfig.enabled)
+                                    scheduledTokens = Qwen35ChunkTailTokens(ctx, scheduledTokens, batchPrefillChunkCap);
                             }
+                            if (mixedRowsEnabled) {
+                                int remaining = batchedPrefillTokenLimit - selectedDecodeTokens;
+                                if (remaining <= 0) continue;
+                                scheduledTokens = std::min(scheduledTokens, remaining);
+                            }
+                        }
+                        if (multiPrefillEnabled) {
+                            // tryRestorePrefixCache above may have set cacheLen
+                            // and shrunk currentTokens: decide packing now.
+                            multiPrefillRowPackable = multiPrefillRowPackableNow();
+                            if (!seqLens.empty() && !multiPrefillRowPackable) continue;
                         }
                         int cachedAndScheduled =
                             ctx->cacheLen + scheduledTokens;
@@ -25089,7 +26562,7 @@ namespace fastllm {
                                 maxTotalLens - cachedAndScheduled);
                         }
                         int reserveTokens = std::min(
-                            mtpBatchDecodeTokens,
+                            schedulerBatchDecodeTokens,
                             std::max(0, remainingCapacity));
                         auto pageNeeds = collectPrefillPageNeeds(
                             ctx, scheduledTokens + reserveTokens);
@@ -25155,14 +26628,19 @@ namespace fastllm {
                     logits.push_back(createPendingResultLogits(ctx->generationConfig));
                     selectedNeedLastTokens |= Qwen35NeedRepeatPenalty(ctx->generationConfig) ||
                                               ctx->generationConfig.output_logits;
-                    selectedIsPrompt = isPrompt != 0;
-                    selectedMultimodal = isMultimodal;
+                    selectedIsPrompt |= isPrompt != 0;
+                    selectedHasPrefill |= isPrompt != 0;
+                    selectedHasDecode |= isPrompt == 0;
+                    selectedMultimodal |= isMultimodal;
+                    rowIsPrompt.push_back(isPrompt != 0);
                     if (isPrompt) {
                         selectedPrefillTokens += scheduledTokens;
+                    } else {
+                        selectedDecodeTokens += scheduledTokens;
                     }
 
                     if (!isPrompt && !ctx->currentTokens.empty()) {
-                        int seqLen = scheduledDecodeTokens(ctx);
+                        int seqLen = mixedRowsEnabled ? 1 : scheduledDecodeTokens(ctx);
                         if (seqLen == 1) {
                             if (!selectingGpuTokenHandoffPending) {
                                 ids.push_back((float)ctx->currentTokens[0]);
@@ -25218,12 +26696,28 @@ namespace fastllm {
                             ctx->preTokens += seqLen;
                         }
                     } else {
+                        const bool resumableMultimodal = batchPrefillResume &&
+                            mmOneChunkPerRound && isPrompt && isMultimodal &&
+                            model->CanUseGPUForward() &&
+                            ctx->currentTokens.size() > batchPrefillChunkCap;
+                        if (mmOneChunkPerRound) {
+                            ctx->intParams["mm_prefill_resumable"] =
+                                resumableMultimodal ? 1 : 0;
+                            if (resumableMultimodal) {
+                                ctx->intParams["mm_prefill_chunk_size"] =
+                                    batchPrefillChunkCap;
+                            } else {
+                                ctx->intParams.erase("mm_prefill_chunk_size");
+                            }
+                        }
                         if (batchPrefillResume) {
                             ctx->intParams["add_special_tokens"] =
                                 (ctx->cacheLen > 0 || ctx->preTokens > 0) ?
                                     false : ctx->generationConfig.add_special_tokens;
                             ctx->intParams["promptLen"] =
-                                ctx->cacheLen + ctx->preTokens + scheduledTokens;
+                                resumableMultimodal ?
+                                    ctx->cacheLen + ctx->inputTokens :
+                                    ctx->cacheLen + ctx->preTokens + scheduledTokens;
                             ctx->intParams["index"] = 0;
                         } else if (ctx->preTokens == 0) {
                             ctx->intParams["add_special_tokens"] =
@@ -25236,7 +26730,8 @@ namespace fastllm {
                         }
                         Data inputIds, attentionMask, curPositionIds;
                         std::vector<std::vector<float> > tokens(1);
-                        const int promptFeedTokens =
+                        const int promptFeedTokens = resumableMultimodal ?
+                            (int)ctx->currentTokens.size() :
                             (batchPrefillResume && isPrompt) ?
                             std::min(scheduledTokens,
                                      (int)ctx->currentTokens.size()) :
@@ -25269,7 +26764,7 @@ namespace fastllm {
                             positionIds.back()->CopyFrom(curPositionIds);
                         }
                         ctx->preTokens += seqLens.back();
-                        if (batchPrefillResume && isPrompt) {
+                        if (batchPrefillResume && isPrompt && !resumableMultimodal) {
                             const int fedTokens = seqLens.back();
                             if (fedTokens > 0 &&
                                 fedTokens <= (int)ctx->currentTokens.size()) {
@@ -25286,13 +26781,20 @@ namespace fastllm {
                         pastKeyValues.push_back(std::make_pair(&ctx->pastKeyValues[i].first,
                                                                &ctx->pastKeyValues[i].second));
                     }
+                    const bool promptBudgetFits = !multiPrefillEnabled ?
+                        selectedPrefillTokens <= batchedPrefillTokenLimit :
+                        selectedPrefillTokens + selectedDecodeTokens <=
+                            batchedPrefillTokenLimit;
                     bool canKeepBatchingPrompt =
                         isPrompt &&
-                        (gpuTokenHandoffConfigured || batchPrefillResume) &&
+                        (gpuTokenHandoffConfigured ||
+                         (batchPrefillResume && batchPrefillAdmissionEnabled)) &&
+                        (!multiPrefillEnabled || multiPrefillRowPackable) &&
                         !selectedMultimodal &&
                         scheduledTokens <= prefillChunkSize &&
-                        selectedPrefillTokens <= batchedPrefillTokenLimit;
+                        promptBudgetFits;
                     if ((isPrompt && !canKeepBatchingPrompt) ||
+                        (mixedRowsEnabled && isPrompt) ||
                         selectedMultimodal ||
                         (int)seqLens.size() >= mtpSchedulerLanes) {
                         break;
@@ -25300,11 +26802,94 @@ namespace fastllm {
                 }
             }
 
+            mixedRowsSelected = mixedRowsEnabled && selectedHasPrefill && selectedHasDecode;
+            if (mixedRowsSelected) {
+                // The mixed round is target-only: no speculative cache is allowed
+                // to observe a batch containing unequal decode/prefill lengths.
+                selectedIsPrompt = true;
+            }
+            // Per-row prompt flags only matter in a mixed round; every other round keeps
+            // the old phase-wide selectedIsPrompt semantics byte for byte.
+            auto rowPrompt = [&](size_t row) {
+                return mixedRowsSelected ?
+                    (row < rowIsPrompt.size() && rowIsPrompt[row] != 0) : selectedIsPrompt;
+            };
+
             if (selectedNeedLastTokens) {
                 tokensManager.units.reserve(tokenContexts.size());
                 for (auto *ctx : tokenContexts) {
                     tokensManager.units.push_back(ctx->tokens);
                 }
+            }
+
+            if (bp2ObservabilityDebug) {
+                const uint64_t safeBoundaryNs = FastllmObservationTimestampNs();
+                std::vector<int> readyHandles;
+                readyHandles.reserve(orders.size());
+                std::vector<qwen35_observability::RequestClockRow> requestClocks;
+                requestClocks.reserve(orders.size());
+                for (const DecodeOrder &order : orders) {
+                    readyHandles.push_back(order.handle);
+                    ResponseContext *ctx = order.context;
+                    if (ctx == nullptr) continue;
+                    const bool selected = std::find(handles.begin(), handles.end(), order.handle) != handles.end();
+                    if (selected) {
+                        ctx->observabilitySafeBoundaryNs = safeBoundaryNs;
+                        ctx->observabilityAdmitNs = safeBoundaryNs;
+                    }
+                    requestClocks.push_back({
+                        ctx->requestId, ctx->observabilityArrivalNs,
+                        ctx->observabilityEnqueueNs, ctx->observabilityReadyNs,
+                        ctx->observabilitySafeBoundaryNs, ctx->observabilityAdmitNs});
+                }
+                int roundPrefillTokens = 0;
+                int roundDecodeTokens = 0;
+                for (size_t row = 0; row < seqLens.size(); ++row) {
+                    if (rowPrompt(row))
+                        roundPrefillTokens += seqLens[row];
+                    else
+                        roundDecodeTokens += seqLens[row];
+                }
+                const int roundTokenBudgetUsed = roundPrefillTokens + roundDecodeTokens;
+                const int roundTotalBudget = handles.empty() ? 0 :
+                    (mixedRowsSelected ? batchedPrefillTokenLimit :
+                     (selectedIsPrompt ? batchedPrefillTokenLimit :
+                      schedulerBatchDecodeTokens * std::max(1, (int)handles.size())));
+                const std::string roundPhase = handles.empty() ? "idle" :
+                    (mixedRowsSelected ? "mixed" :
+                     (selectedIsPrompt ? "prefill" : "decode"));
+                bool clocksValid = schedulerRoundObservationNs != 0;
+                for (const auto &clock : requestClocks) {
+                    clocksValid = clocksValid && clock.arrivalNs != 0 &&
+                        clock.enqueueNs != 0 && clock.readyNs != 0 &&
+                        clock.safeBoundaryNs != 0;
+                }
+                const uint64_t primaryRequestId = !tokenContexts.empty() &&
+                    tokenContexts[0] != nullptr ? tokenContexts[0]->requestId :
+                    (!orders.empty() && orders[0].context != nullptr ?
+                     orders[0].context->requestId : 0);
+                std::ostringstream roundPayload;
+                roundPayload << "round_id=" << schedulerRoundId
+                    << " phase=" << roundPhase
+                    << " waiting_count=" << waitingCount
+                    << " prefill_count=" << prefillCount
+                    << " decode_count=" << decodeCount
+                    << " cancel_count=" << abortHandles.size()
+                    << " ready_count=" << readyCount
+                    << " selected_count=" << handles.size()
+                    << " total_budget=" << roundTotalBudget
+                    << " token_budget_used=" << roundTokenBudgetUsed
+                    << " decode_tokens=" << roundDecodeTokens
+                    << " prefill_tokens=" << roundPrefillTokens
+                    << " max_batch=" << model->maxBatch
+                    << " selected_handles=" << qwen35_observability::FormatIntList(handles)
+                    << " ready_handles=" << qwen35_observability::FormatIntList(readyHandles)
+                    << " removed_handles=" << qwen35_observability::FormatIntList(removedHandles)
+                    << " safe_boundary_ns=" << safeBoundaryNs
+                    << " request_clocks=" << qwen35_observability::FormatRequestClocks(requestClocks)
+                    << " clock_state=" << (clocksValid ? "valid" : "partial");
+                FastllmEvent("scheduler", primaryRequestId, "scheduler_round", "%s",
+                             roundPayload.str().c_str());
             }
 
             if (!seqLens.empty()) {
@@ -25317,6 +26902,94 @@ namespace fastllm {
                 diagnosticForwardWait.Finish();
                 RequestDiagnosticBatchOperation diagnosticForward(handles, "native_forward",
                     RequestDiagnosticResource("model.forwardLocker", &forwardLocker).c_str());
+
+                const uint64_t forwardId = bp2ObservabilityDebug ?
+                    model->observabilityForwardId.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
+                const uint64_t forwardBeginNs = bp2ObservabilityDebug ?
+                    FastllmObservationTimestampNs() : 0;
+                const std::vector<int> forwardSeqLens = seqLens;
+                std::vector<int> forwardTokenOffsets(forwardSeqLens.size() + 1, 0);
+                for (size_t row = 0; row < forwardSeqLens.size(); ++row)
+                    forwardTokenOffsets[row + 1] = forwardTokenOffsets[row] + forwardSeqLens[row];
+                // TOP2DEBUG: the forward knows its rows but never sees request
+                // handles, so publish this round's handle list (one entry per
+                // request; the forward expands it over speculative rows). Every
+                // forward of this round, including the pipelined GPU token
+                // handoff launch below, logs those handles.
+                if (Qwen35Top2DebugEnabled()) {
+                    qwen35Top2DebugRequestHandles = handles;
+                }
+                std::vector<std::vector<int> > mixedSeedNext;
+                std::vector<int> mixedDFlashDevices;
+                std::map<int, int> mixedDFlashRatios;
+                const bool seedMixedDFlash = mixedRowsSelected &&
+                    Qwen35MixedDFlashSeedEnabled() && schedulerUsesDFlash &&
+                    schedulerDraftsPerStep > 0 &&
+                    GetQwen35GPUForwardDevices(model->deviceMap, mixedDFlashDevices,
+                                                mixedDFlashRatios) &&
+                    !mixedDFlashDevices.empty() &&
+                    !model->dflashTargetLayerIds.empty();
+                if (seedMixedDFlash)
+                    mixedSeedNext.assign(tokenContexts.size(), std::vector<int>());
+                const std::string initialNativePath = mixedRowsSelected ? "mixed:target-only" :
+                    (selectedMultimodal ? "multimodal" :
+                    (forwardSeqLens.size() > 1 && mtpDraftsPerStep > 0 ?
+                     (schedulerUsesDFlash ? "dflash" : "mtp") : "text"));
+                std::string nativeExecutionPath = initialNativePath;
+                std::vector<qwen35_observability::NativeForwardRow> nativeRows;
+                nativeRows.reserve(tokenContexts.size());
+                std::vector<int> nativeOutputRowMap;
+                nativeOutputRowMap.reserve(tokenContexts.size());
+                for (size_t row = 0; row < tokenContexts.size(); ++row) {
+                    ResponseContext *ctx = tokenContexts[row];
+                    qwen35_observability::NativeForwardRow observationRow;
+                    observationRow.requestId = ctx == nullptr ? 0 : ctx->requestId;
+                    observationRow.nativeHandle = row < handles.size() ? handles[row] : -1;
+                    observationRow.generation = ctx == nullptr ? 0 : ctx->nativeRequestGeneration;
+                    observationRow.rowId = (int)row;
+                    observationRow.seqLen = row < forwardSeqLens.size() ? forwardSeqLens[row] : 0;
+                    observationRow.mode = rowPrompt(row) ?
+                        "prompt" : "decode";
+                    observationRow.path = initialNativePath;
+                    nativeRows.push_back(observationRow);
+                    nativeOutputRowMap.push_back((int)row);
+                }
+                std::vector<int> nativeDFlashAccepted;
+                std::vector<int> nativeDFlashDrafts;
+                auto emitBp2NativeEvent = [&](const char *dispatch, uint64_t endNs,
+                                               const std::string &executionPath) {
+                    if (!bp2ObservabilityDebug) return;
+                    qwen35_observability::NativeForwardPayload payload;
+                    payload.forwardId = forwardId;
+                    payload.roundId = schedulerRoundId;
+                    payload.dispatch = dispatch;
+                    payload.phase = mixedRowsSelected ? "mixed" :
+                        (selectedIsPrompt ? "prefill" : "decode");
+                    payload.batch = (int)nativeRows.size();
+                    payload.rowCount = (int)nativeRows.size();
+                    payload.rows = nativeRows;
+                    for (auto &row : payload.rows) row.path = executionPath;
+                    payload.tokenOffsets = forwardTokenOffsets;
+                    payload.positionSpans.assign(nativeRows.size(), "unknown");
+                    payload.mropeSpans.assign(nativeRows.size(), "unknown");
+                    payload.maskSpans.assign(nativeRows.size(), "unknown");
+                    payload.kvPageOwnerIds.assign(nativeRows.size(), "unknown");
+                    payload.linearOwnerIds.assign(nativeRows.size(), "unknown");
+                    payload.dflashMtpOwnerIds.assign(nativeRows.size(), "unknown");
+                    payload.outputRowMap = nativeOutputRowMap;
+                    payload.accepted = nativeDFlashAccepted;
+                    payload.drafts = nativeDFlashDrafts;
+                    payload.executionPath = executionPath;
+                    payload.beginNs = forwardBeginNs;
+                    payload.endNs = endNs;
+                    const uint64_t primaryRequestId = !nativeRows.empty() ?
+                        nativeRows[0].requestId : 0;
+                    const std::string text =
+                        qwen35_observability::FormatNativeForwardPayload(payload);
+                    FastllmEvent("native", primaryRequestId, "native_forward_batch",
+                                 "%s", text.c_str());
+                };
+                emitBp2NativeEvent("begin", 0, nativeExecutionPath);
 
                 Data inputIds(DataType::FLOAT32, {1, (int)ids.size()}, ids);
                 Data multimodalAdjustedPositionIds;
@@ -25344,18 +27017,28 @@ namespace fastllm {
                 std::vector<std::vector<int> > nextInputTokenLists;
                 std::vector<int> keptInputLens;
                 bool usedMtpForward = false;
+                bool fallbackNativeForward = false;
+                // The packed prefill branch has already run this round's forward.
+                bool multiPrefillForwarded = false;
+                // Draft inputs are staged locally because the generic fallback
+                // below clears nextInputTokenLists when no row is speculative.
+                std::vector<std::vector<int> > multiPrefillSeedNext(
+                    multiPrefillEnabled ? tokenContexts.size() : 0);
                 std::set<int> gpuTokenHandoffSpeculatedHandles;
                 const uint64_t nativeStepBeginNs = GetFastllmObservabilityMode() == FastllmObservabilityMode::Off ? 0 : FastllmObservationTimestampNs();
                 const uint64_t nativeVisionBeforeNs = singleContext ? singleContext->nativeGeneration.visionElapsedNs : 0;
                 if (nativeStepBeginNs && selectedIsPrompt) {
-                    for (auto *ctx : tokenContexts)
+                    for (size_t row = 0; row < tokenContexts.size(); ++row) {
+                        if (!rowPrompt(row)) continue;
+                        auto *ctx = tokenContexts[row];
                         if (ctx) BeginRequestPrefillStatus(ctx->requestId,
                             std::max(0, ctx->inputTokens - ctx->cacheLen));
+                    }
                 }
                 bool consumeGpuTokenHandoff = gpuTokenHandoffPending &&
                     !handles.empty() && seqLens.size() == handles.size() &&
                     tokenContexts.size() == handles.size();
-                const int longPrefillChunkSize = schedulerUsesDFlash ?
+                const int longPrefillChunkSize = schedulerUsesDFlash && !Qwen35ChunkWideEnabled() ?
                     std::max(1, std::min(
                         prefillChunkSize,
                         QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE)) :
@@ -25923,12 +27606,421 @@ namespace fastllm {
                     }
                 } else {
                     auto batchStartTime = std::chrono::system_clock::now();
-                    if (seqLens.size() > 1) {
+                    if (mixedRowsSelected) {
+                        const bool oldCollect = model->speculativeCollectAllLogits;
+                        const bool oldCapture = model->speculativeCaptureAllHiddenStates;
+                        const bool oldDFlashCapture = model->speculativeCaptureDFlashHiddenStates;
+                        const bool oldFirstLinear = model->speculativeCaptureFirstTokenLinearState;
+                        const bool oldCacheOnly = model->speculativeCacheOnlyForward;
+                        model->speculativeCollectAllLogits = false;
+                        model->speculativeCaptureAllHiddenStates = false;
+                        model->speculativeCaptureDFlashHiddenStates = seedMixedDFlash;
+                        model->speculativeCaptureFirstTokenLinearState = false;
+                        model->speculativeCacheOnlyForward = false;
+                        if (seedMixedDFlash) {
+                            model->speculativeDFlashHiddenStates.clear();
+                            model->speculativeDFlashHiddenStates.resize(
+                                model->dflashTargetLayerIds.size());
+                        }
+                        auto releaseMixedDFlashHidden = [&]() {
+                            if (!seedMixedDFlash) return;
+                            for (Data &hidden : model->speculativeDFlashHiddenStates) {
+                                hidden.FreeSpace();
+                                hidden.dims.clear();
+                                hidden.strides.clear();
+                                hidden.expansionDims.clear();
+                            }
+                            model->speculativeDFlashHiddenStates.clear();
+                        };
+                        try {
+                            ret = model->ForwardGPU((int)tokenContexts.size(), inputIds,
+                                attentionMasks, forwardPositionIds, seqLens,
+                                pastKeyValues, generationConfigs, tokensManager, &logits);
+                        } catch (...) {
+                            model->speculativeCollectAllLogits = oldCollect;
+                            model->speculativeCaptureAllHiddenStates = oldCapture;
+                            model->speculativeCaptureDFlashHiddenStates = oldDFlashCapture;
+                            model->speculativeCaptureFirstTokenLinearState = oldFirstLinear;
+                            model->speculativeCacheOnlyForward = oldCacheOnly;
+                            releaseMixedDFlashHidden();
+                            throw;
+                        }
+                        model->speculativeCollectAllLogits = oldCollect;
+                        model->speculativeCaptureAllHiddenStates = oldCapture;
+                        model->speculativeCaptureDFlashHiddenStates = oldDFlashCapture;
+                        model->speculativeCaptureFirstTokenLinearState = oldFirstLinear;
+                        model->speculativeCacheOnlyForward = oldCacheOnly;
+                        if (seedMixedDFlash) {
+                            if (ret.size() == tokenContexts.size() &&
+                                model->speculativeDFlashHiddenStates.size() ==
+                                    model->dflashTargetLayerIds.size() &&
+                                forwardTokenOffsets.size() == tokenContexts.size() + 1 &&
+                                !forwardTokenOffsets.empty() &&
+                                forwardTokenOffsets.back() == (int)ids.size()) {
+                            const int draftDevice =
+                                Qwen35DFlashDraftDeviceOr(mixedDFlashDevices);
+                            const std::vector<int> draftDevices =
+                                Qwen35DFlashDraftDevicesOrDefault(mixedDFlashDevices);
+                            bool captureShapeValid = true;
+                            for (const Data &hidden :
+                                 model->speculativeDFlashHiddenStates) {
+                                captureShapeValid &= hidden.dims.size() == 3 &&
+                                    hidden.dims[0] == 1 &&
+                                    hidden.dims[1] >= forwardTokenOffsets.back();
+                            }
+                            if (captureShapeValid) {
+                                for (int row = 0; row < (int)tokenContexts.size(); ++row) {
+                                    ResponseContext *ctx = tokenContexts[row];
+                                    const int rowTokens = forwardSeqLens[row];
+                                    bool rowSeeded = false;
+                                    if (ctx != nullptr && rowTokens > 0 &&
+                                        row < (int)generationConfigs.size()) {
+                                        const int expectedTokens =
+                                            ctx->cacheLen + ctx->preTokens - rowTokens;
+                                        try {
+                                            std::vector<Data> rowHidden(
+                                                model->speculativeDFlashHiddenStates.size());
+                                            for (int feature = 0;
+                                                 feature < (int)rowHidden.size();
+                                                 ++feature) {
+                                                Split(model->speculativeDFlashHiddenStates[feature],
+                                                      1, forwardTokenOffsets[row],
+                                                      forwardTokenOffsets[row + 1],
+                                                      rowHidden[feature]);
+                                            }
+                                            std::lock_guard<std::mutex> guard(
+                                                model->mtpCacheMutex);
+                                            auto cacheIt = model->dflashContexts.find(ctx);
+                                            if (cacheIt == model->dflashContexts.end() &&
+                                                expectedTokens == 0) {
+                                                cacheIt = model->dflashContexts.emplace(
+                                                    ctx, DFlashContext()).first;
+                                            }
+                                            if (cacheIt != model->dflashContexts.end()) {
+                                                DFlashContext &cache = cacheIt->second;
+                                                const bool cacheReady =
+                                                    expectedTokens >= 0 &&
+                                                    cache.committedTokens == expectedTokens &&
+                                                    (expectedTokens == 0 ||
+                                                     (int)cache.draftKeyValues.size() ==
+                                                         model->dflashLayers);
+                                                if (cacheReady) {
+                                                    model->AppendDFlashTargetHidden(
+                                                        draftDevice, rowTokens, cache,
+                                                        &rowHidden);
+                                                    if (cache.committedTokens ==
+                                                        expectedTokens + rowTokens) {
+                                                        const bool promptStillWaiting =
+                                                            rowPrompt((size_t)row) &&
+                                                            ctx->prefillRemain > 0;
+                                                        const bool requestEnds =
+                                                            Qwen35DFlashCommitEndsRequest(
+                                                                *model, ctx,
+                                                                std::vector<int>{ret[row]});
+                                                        std::vector<int> drafts;
+                                                        if (!promptStillWaiting &&
+                                                            !requestEnds &&
+                                                            Qwen35DFlashDraftFitsContext(
+                                                                model->max_positions,
+                                                                model->dflashCheckpointBlockSize,
+                                                                cache.committedTokens)) {
+                                                            drafts = model->RunDFlashDraft(
+                                                                draftDevice, draftDevices, ret[row],
+                                                                generationConfigs[row], cache, false,
+                                                                schedulerDraftsPerStep);
+                                                        }
+                                                        if (!promptStillWaiting &&
+                                                            (int)drafts.size() ==
+                                                                schedulerDraftsPerStep) {
+                                                            mixedSeedNext[row].clear();
+                                                            mixedSeedNext[row].push_back(ret[row]);
+                                                            mixedSeedNext[row].insert(
+                                                                mixedSeedNext[row].end(),
+                                                                drafts.begin(), drafts.end());
+                                                        }
+                                                        rowSeeded = true;
+                                                    }
+                                                }
+                                            }
+                                        } catch (...) {
+                                            rowSeeded = false;
+                                        }
+                                    }
+                                    if (!rowSeeded && ctx != nullptr) {
+                                        std::lock_guard<std::mutex> guard(
+                                            model->mtpCacheMutex);
+                                        model->dflashContexts.erase(ctx);
+                                    }
+                                }
+                            }
+                        }
+                        releaseMixedDFlashHidden();
+                        }
+                    } else if (multiPrefillEnabled && schedulerUsesDFlash &&
+                               selectedIsPrompt && !mixedRowsSelected &&
+                               !selectedMultimodal && seqLens.size() > 1 &&
+                               !Qwen35DisableBatchPrefill() &&
+                               std::all_of(seqLens.begin(), seqLens.end(),
+                                           [](int len) { return len > 1; }) &&
+                               model->HasDFlashWeights() &&
+                               model->DFlashDraftsPerStep() > 0 &&
+                               ResolveQwen35ThreadTpComputeType(model->dataType) ==
+                                   DataType::FLOAT16) {
+                        multiPrefillForwarded = true;
+                        // A packed fresh prefill has one flattened target-hidden
+                        // capture. Split it by the scheduler offsets, append each
+                        // row to its own DFlash context, then batch the draft pass.
+                        const bool oldCollect = model->speculativeCollectAllLogits;
+                        const bool oldCapture = model->speculativeCaptureAllHiddenStates;
+                        const bool oldDFlashCapture =
+                            model->speculativeCaptureDFlashHiddenStates;
+                        const bool oldFirstLinear =
+                            model->speculativeCaptureFirstTokenLinearState;
+                        const bool oldCacheOnly = model->speculativeCacheOnlyForward;
+                        auto releaseMultiPrefillHidden = [&]() {
+                            for (Data &hidden : model->speculativeDFlashHiddenStates) {
+                                hidden.FreeSpace();
+                                hidden.dims.clear();
+                                hidden.strides.clear();
+                                hidden.expansionDims.clear();
+                            }
+                            model->speculativeDFlashHiddenStates.clear();
+                        };
+                        model->speculativeCollectAllLogits = false;
+                        model->speculativeCaptureAllHiddenStates = false;
+                        model->speculativeCaptureDFlashHiddenStates = true;
+                        model->speculativeCaptureFirstTokenLinearState = false;
+                        model->speculativeCacheOnlyForward = false;
+                        model->speculativeDFlashHiddenStates.clear();
+                        model->speculativeDFlashHiddenStates.resize(
+                            model->dflashTargetLayerIds.size());
+                        try {
+                            ret = model->ForwardGPU(
+                                (int)tokenContexts.size(), inputIds,
+                                attentionMasks, forwardPositionIds, seqLens,
+                                pastKeyValues, generationConfigs, tokensManager,
+                                &logits);
+                        } catch (...) {
+                            model->speculativeCollectAllLogits = oldCollect;
+                            model->speculativeCaptureAllHiddenStates = oldCapture;
+                            model->speculativeCaptureDFlashHiddenStates =
+                                oldDFlashCapture;
+                            model->speculativeCaptureFirstTokenLinearState =
+                                oldFirstLinear;
+                            model->speculativeCacheOnlyForward = oldCacheOnly;
+                            releaseMultiPrefillHidden();
+                            throw;
+                        }
+                        model->speculativeCollectAllLogits = oldCollect;
+                        model->speculativeCaptureAllHiddenStates = oldCapture;
+                        model->speculativeCaptureDFlashHiddenStates =
+                            oldDFlashCapture;
+                        model->speculativeCaptureFirstTokenLinearState =
+                            oldFirstLinear;
+                        model->speculativeCacheOnlyForward = oldCacheOnly;
+
+                        keptInputLens.assign(seqLens.begin(), seqLens.end());
+                        const int totalForwardTokens = forwardTokenOffsets.empty() ?
+                            0 : forwardTokenOffsets.back();
+                        bool captureReady =
+                            ret.size() == tokenContexts.size() &&
+                            model->speculativeDFlashHiddenStates.size() ==
+                                model->dflashTargetLayerIds.size() &&
+                            !model->speculativeDFlashHiddenStates.empty();
+                        for (const Data &hidden :
+                             model->speculativeDFlashHiddenStates) {
+                            captureReady &= hidden.dims.size() == 3 &&
+                                hidden.dims[0] == 1 &&
+                                hidden.dims[1] >= totalForwardTokens &&
+                                hidden.dims[2] == model->embed_dim;
+                        }
+                        std::vector<int> multiDFlashDevices;
+                        std::map<int, int> multiDFlashRatios;
+                        const bool haveMultiDFlashDevices =
+                            GetQwen35GPUForwardDevices(
+                                model->deviceMap, multiDFlashDevices,
+                                multiDFlashRatios) &&
+                            !multiDFlashDevices.empty();
+                        const int multiDFlashDraftDevice =
+                            haveMultiDFlashDevices ?
+                                Qwen35DFlashDraftDeviceOr(multiDFlashDevices) : -1;
+                        const std::vector<int> multiDFlashDraftDevices =
+                            haveMultiDFlashDevices ?
+                                Qwen35DFlashDraftDevicesOrDefault(multiDFlashDevices) :
+                                std::vector<int>();
+                        std::vector<unsigned char> rowSeeded(tokenContexts.size(), 0);
+                        std::vector<std::vector<Data> > rowHidden(tokenContexts.size());
+                        std::vector<int> draftRows;
+                        std::vector<std::vector<int> > draftsByRow(
+                            tokenContexts.size());
+                        bool allRowsSeeded = captureReady &&
+                            haveMultiDFlashDevices &&
+                            multiDFlashDraftDevice >= 0;
+                        if (allRowsSeeded) {
+                            for (size_t row = 0; row < tokenContexts.size(); ++row) {
+                                if (row >= seqLens.size() ||
+                                    row >= forwardTokenOffsets.size() - 1 ||
+                                    tokenContexts[row] == nullptr ||
+                                    seqLens[row] <= 0) {
+                                    allRowsSeeded = false;
+                                    break;
+                                }
+                                rowHidden[row].resize(
+                                    model->speculativeDFlashHiddenStates.size());
+                                for (size_t feature = 0;
+                                     feature < rowHidden[row].size(); ++feature) {
+                                    Split(model->speculativeDFlashHiddenStates[feature],
+                                          1, forwardTokenOffsets[row],
+                                          forwardTokenOffsets[row] + seqLens[row],
+                                          rowHidden[row][feature]);
+                                }
+                            }
+                        }
+                        if (allRowsSeeded) {
+                          try {
+                            std::lock_guard<std::mutex> guard(
+                                model->mtpCacheMutex);
+                            bool prepared = false;
+                            for (size_t row = 0; row < tokenContexts.size(); ++row) {
+                                ResponseContext *ctx = tokenContexts[row];
+                                const int expectedTokens = ctx->cacheLen +
+                                    ctx->preTokens - seqLens[row];
+                                auto cacheIt = model->dflashContexts.find(ctx);
+                                if (cacheIt == model->dflashContexts.end() &&
+                                    expectedTokens == 0) {
+                                    cacheIt = model->dflashContexts.emplace(
+                                        ctx, Qwen3_5Model::DFlashContext()).first;
+                                }
+                                if (cacheIt == model->dflashContexts.end() ||
+                                    expectedTokens < 0 ||
+                                    cacheIt->second.committedTokens !=
+                                        expectedTokens ||
+                                    (expectedTokens > 0 &&
+                                     (int)cacheIt->second.draftKeyValues.size() !=
+                                         model->dflashLayers)) {
+                                    allRowsSeeded = false;
+                                    break;
+                                }
+                                DFlashContext &cache = cacheIt->second;
+                                model->AppendDFlashTargetHidden(
+                                    multiDFlashDraftDevice, seqLens[row], cache,
+                                    &rowHidden[row], prepared);
+                                prepared = true;
+                                rowSeeded[row] = 1;
+                                if (ctx->prefillRemain <= 0 &&
+                                    Qwen35MtpSupportsGenerationConfig(
+                                        generationConfigs[row]) &&
+                                    !Qwen35DFlashCommitEndsRequest(
+                                        *model, ctx, std::vector<int>{ret[row]}) &&
+                                    Qwen35DFlashDraftFitsContext(
+                                        model->max_positions,
+                                        model->dflashCheckpointBlockSize,
+                                        cache.committedTokens)) {
+                                    draftRows.push_back((int)row);
+                                }
+                            }
+                            if (allRowsSeeded && !draftRows.empty()) {
+                                bool allSimple = true;
+                                bool allSampling = true;
+                                std::vector<int> anchors;
+                                std::vector<const GenerationConfig*> configs;
+                                std::vector<DFlashContext*> contexts;
+                                anchors.reserve(draftRows.size());
+                                configs.reserve(draftRows.size());
+                                contexts.reserve(draftRows.size());
+                                for (int row : draftRows) {
+                                    allSimple &= generationConfigs[row].IsSimpleGreedy();
+                                    allSampling &= !generationConfigs[row].IsSimpleGreedy();
+                                    anchors.push_back(ret[row]);
+                                    configs.push_back(&generationConfigs[row]);
+                                    contexts.push_back(&model->dflashContexts.at(
+                                        tokenContexts[row]));
+                                }
+                                if (draftRows.size() > 1 &&
+                                    (allSimple || allSampling)) {
+                                    std::vector<std::vector<int> > drafts =
+                                        model->RunDFlashDraftBatch(
+                                            multiDFlashDraftDevice,
+                                            multiDFlashDraftDevices, anchors,
+                                            configs, contexts,
+                                            schedulerDraftsPerStep);
+                                    if (drafts.size() != draftRows.size()) {
+                                        allRowsSeeded = false;
+                                    } else {
+                                        for (size_t i = 0; i < draftRows.size(); ++i) {
+                                            if ((int)drafts[i].size() !=
+                                                schedulerDraftsPerStep) {
+                                                allRowsSeeded = false;
+                                                break;
+                                            }
+                                            draftsByRow[draftRows[i]] =
+                                                std::move(drafts[i]);
+                                        }
+                                    }
+                                } else {
+                                    for (int row : draftRows) {
+                                        draftsByRow[row] = model->RunDFlashDraft(
+                                            multiDFlashDraftDevice,
+                                            multiDFlashDraftDevices, ret[row],
+                                            generationConfigs[row],
+                                            model->dflashContexts.at(
+                                                tokenContexts[row]), false,
+                                            schedulerDraftsPerStep);
+                                        if ((int)draftsByRow[row].size() !=
+                                            schedulerDraftsPerStep) {
+                                            allRowsSeeded = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (!allRowsSeeded) {
+                                for (ResponseContext *ctx : tokenContexts) {
+                                    if (ctx != nullptr) {
+                                        model->dflashContexts.erase(ctx);
+                                    }
+                                }
+                            }
+                          } catch (...) {
+                            {
+                                std::lock_guard<std::mutex> guard(
+                                    model->mtpCacheMutex);
+                                for (ResponseContext *ctx : tokenContexts) {
+                                    if (ctx != nullptr) {
+                                        model->dflashContexts.erase(ctx);
+                                    }
+                                }
+                            }
+                            releaseMultiPrefillHidden();
+                            throw;
+                          }
+                        }
+                        if (allRowsSeeded) {
+                            acceptedTokenLists.assign(tokenContexts.size(), {});
+                            bool anyFinalRow = false;
+                            for (size_t row = 0; row < tokenContexts.size(); ++row) {
+                                if (!rowSeeded[row] ||
+                                    tokenContexts[row]->prefillRemain > 0) {
+                                    continue;
+                                }
+                                acceptedTokenLists[row].push_back(ret[row]);
+                                multiPrefillSeedNext[row].push_back(ret[row]);
+                                multiPrefillSeedNext[row].insert(
+                                    multiPrefillSeedNext[row].end(),
+                                    draftsByRow[row].begin(),
+                                    draftsByRow[row].end());
+                                anyFinalRow = true;
+                            }
+                            usedMtpForward = anyFinalRow;
+                        }
+                        releaseMultiPrefillHidden();
+                    } else if (seqLens.size() > 1) {
                         usedMtpForward = model->Qwen35MTPBatchForward(
                             true, tokenContexts, inputIds, attentionMasks,
                             forwardPositionIds,
                             seqLens, pastKeyValues, generationConfigs,
-                            acceptedTokenLists, nextInputTokenLists, keptInputLens);
+                            acceptedTokenLists, nextInputTokenLists, keptInputLens,
+                            schedulerDraftsPerStep);
                     } else {
                         usedMtpForward = model->Qwen35MTPForward(
                             true, singleContext, inputIds, attentionMasks,
@@ -25939,6 +28031,7 @@ namespace fastllm {
 
                     if (!usedMtpForward && !selectedIsPrompt &&
                         !seqLens.empty() && seqLens[0] > 1) {
+                        fallbackNativeForward = true;
                         // The fallback advances only the target cache by one
                         // token. Any existing draft cache still describes the
                         // pre-fallback prefix and must not be reused next turn.
@@ -25994,7 +28087,7 @@ namespace fastllm {
                                                 fallbackSeqLens, pastKeyValues,
                                                 generationConfigs, tokensManager, &logits);
                         seqLens = fallbackSeqLens;
-                    } else if (!usedMtpForward) {
+                    } else if (!usedMtpForward && !mixedRowsSelected && !multiPrefillForwarded) {
                         bool allHandoffDecodeRows = !seqLens.empty() &&
                             seqLens.size() == tokenContexts.size() &&
                             generationConfigs.size() == seqLens.size();
@@ -26074,12 +28167,23 @@ namespace fastllm {
                         }
                     }
 
+                    if (mixedRowsSelected) {
+                        nativeExecutionPath = "mixed:target-only";
+                    } else if (selectedMultimodal) {
+                        nativeExecutionPath = "multimodal";
+                    } else if (fallbackNativeForward) {
+                        nativeExecutionPath = "fallback:mtp_to_forward_gpu";
+                    } else if (usedMtpForward) {
+                        nativeExecutionPath = schedulerUsesDFlash ? "dflash" : "mtp";
+                    } else {
+                        nativeExecutionPath = "text";
+                    }
+
                     if (model->verbose && selectedIsPrompt) {
                         int prefillTokens = 0;
-                        for (int len : seqLens) {
-                            if (len > 1) {
-                                prefillTokens += len;
-                            }
+                        for (size_t row = 0; row < seqLens.size(); ++row) {
+                            if (rowPrompt(row) && seqLens[row] > 1)
+                                prefillTokens += seqLens[row];
                         }
                         if (prefillTokens > 0) {
                             auto batchEndTime = std::chrono::system_clock::now();
@@ -26111,8 +28215,70 @@ namespace fastllm {
                         nextInputTokenLists.push_back(std::vector<int>{token});
                     }
                 }
+                if (seedMixedDFlash && !mixedSeedNext.empty()) {
+                    if (nextInputTokenLists.size() < mixedSeedNext.size())
+                        nextInputTokenLists.resize(mixedSeedNext.size());
+                    for (size_t row = 0; row < mixedSeedNext.size(); ++row) {
+                        if (mixedSeedNext[row].size() > 1)
+                            nextInputTokenLists[row] = std::move(mixedSeedNext[row]);
+                    }
+                }
+                // Publish only rows that really received a draft proposal. A
+                // one-token row remains on the generic target-only fallback.
+                if (multiPrefillEnabled && !multiPrefillSeedNext.empty()) {
+                    if (nextInputTokenLists.size() < multiPrefillSeedNext.size()) {
+                        nextInputTokenLists.resize(multiPrefillSeedNext.size());
+                    }
+                    for (size_t row = 0; row < multiPrefillSeedNext.size(); ++row) {
+                        if (multiPrefillSeedNext[row].size() > 1) {
+                            nextInputTokenLists[row] =
+                                multiPrefillSeedNext[row];
+                        }
+                    }
+                }
 
+                if (adaptiveSpecPolicy.Enabled() && usedMtpForward && !selectedIsPrompt &&
+                    !mixedRowsSelected && schedulerDraftsPerStep > 0) {
+                    int adaptiveRows = 0;
+                    int acceptedTotal = 0;
+                    for (size_t row = 0; row < tokenContexts.size(); ++row) {
+                        if (rowPrompt(row)) continue;
+                        ++adaptiveRows;
+                        if (row < acceptedTokenLists.size())
+                            acceptedTotal += (int)acceptedTokenLists[row].size();
+                    }
+                    adaptiveSpecPolicy.ObserveAccepted(
+                        schedulerDraftsPerStep, adaptiveRows, acceptedTotal);
+                }
+
+                if (bp2ObservabilityDebug && nativeExecutionPath == "dflash") {
+                    bool hasDFlashDecodeRow = false;
+                    for (size_t row = 0; row < tokenContexts.size(); ++row) {
+                        if (!rowPrompt(row)) {
+                            hasDFlashDecodeRow = true;
+                            break;
+                        }
+                    }
+                    if (hasDFlashDecodeRow) {
+                        nativeDFlashAccepted.assign(nativeRows.size(), 0);
+                        nativeDFlashDrafts.assign(nativeRows.size(), 0);
+                        for (size_t row = 0; row < tokenContexts.size(); ++row) {
+                            if (rowPrompt(row)) continue;
+                            const int drafts = row < seqLens.size() ?
+                                std::max(0, seqLens[row] - 1) : 0;
+                            const int committed = row < acceptedTokenLists.size() ?
+                                static_cast<int>(acceptedTokenLists[row].size()) : 0;
+                            nativeDFlashAccepted[row] = std::max(0, committed);
+                            nativeDFlashDrafts[row] = drafts;
+                            if (tokenContexts[row] != nullptr) {
+                                tokenContexts[row]->nativeGeneration.DFlashStep(
+                                    static_cast<uint64_t>(nativeDFlashAccepted[row]));
+                            }
+                        }
+                    }
+                }
                 const uint64_t nativeStepEndNs = nativeStepBeginNs ? FastllmObservationTimestampNs() : 0;
+                emitBp2NativeEvent("end", nativeStepEndNs, nativeExecutionPath);
                 diagnosticForward.Finish();
                 forwardLocker.unlock();
                 RequestDiagnosticBatchOperation diagnosticPublishWait(handles, "scheduler_publish_dict_lock_wait",
@@ -26139,13 +28305,22 @@ namespace fastllm {
 
                 if (selectedIsPrompt) {
                     for (int i = 0; i < (int)handles.size(); i++) {
+                        if (!rowPrompt((size_t)i)) continue;
                         auto contextIt = model->responseContextDict.dicts.find(handles[i]);
                         if (contextIt == model->responseContextDict.dicts.end()) {
                             continue;
                         }
                         if (i < (int)seqLens.size() && seqLens[i] > 1 &&
                             (int)contextIt->second->allTokens.size() >= pageLen) {
-                            contextIt->second->TryRecordPagedCache(model);
+                            // RESUME_PACK: every short forward ends on a page, so keep
+                            // the single-row checkpoint cadence per row.
+                            ResponseContext *recordCtx = contextIt->second;
+                            if (!resumePackEnabled || recordCtx->prefillRemain < pageLen ||
+                                recordCtx->cacheLen + recordCtx->preTokens -
+                                    recordCtx->intParams["qwen35_linear_prefix_last_len"] >=
+                                    batchPrefillChunkCap) {
+                                recordCtx->TryRecordPagedCache(model);
+                            }
                         }
                     }
                 }
@@ -26156,6 +28331,7 @@ namespace fastllm {
                         auto it = model->responseContextDict.dicts.find(handles[i]);
                         if (it == model->responseContextDict.dicts.end()) continue;
                         ResponseContext *ctx = it->second;
+                        if (!rowPrompt((size_t)i)) continue;
                         const int count = i < (int)seqLens.size() ? seqLens[i] : 0;
                         RecordRequestPrefillProgress(ctx, count);
                         if (count > 0 && ctx->intParams["event_prefill"] == 0) {
@@ -26198,7 +28374,9 @@ namespace fastllm {
                         ctx->preTokens -= seqLens[i] - keptInputLens[i];
                     }
 
-                    const bool nativePromptStep = selectedIsPrompt || ctx->curTokens == 0;
+                    const bool nativePromptStep =
+                        rowPrompt((size_t)i) ||
+                        ctx->curTokens == 0;
                     static const std::vector<int> emptyAcceptedTokens;
                     const std::vector<int> &curAcceptedTokens =
                         i < (int)acceptedTokenLists.size() ?
@@ -26206,7 +28384,8 @@ namespace fastllm {
                     // 分块预填：本批只推进了一块，采样出的 token 无意义，
                     // 不得入队/追加历史/切换到解码态。
                     const bool partialPrefill = batchPrefillResume &&
-                        selectedIsPrompt && ctx->prefillRemain > 0;
+                        rowPrompt((size_t)i) &&
+                        ctx->prefillRemain > 0;
                     if (!partialPrefill) {
                     for (int tokenIndex = 0; tokenIndex < (int)curAcceptedTokens.size(); tokenIndex++) {
                         int curRet = curAcceptedTokens[tokenIndex];
@@ -26233,6 +28412,12 @@ namespace fastllm {
                             break;
                         }
 
+                        if (Qwen35ChunkDebugEnabled()) {
+                            printf("[CHUNKTAIL-COMMIT] request=%llu output=%d pos=%zu token=%d\n",
+                                   (unsigned long long)ctx->requestId, ctx->curTokens,
+                                   ctx->allTokens.size(), curRet);
+                            fflush(stdout);
+                        }
                         ctx->resultTokenQueue.push(curRet);
                         if (tokenIndex == 0) {
                             queueGeneratedResultLogits(ctx, logits, i);
@@ -26278,7 +28463,9 @@ namespace fastllm {
                                             nativePromptStep && i < (int)seqLens.size() ? seqLens[i] : 0,
                                             nativeStepBeginNs, nativeStepEndNs,
                                             singleContext == ctx ? ctx->nativeGeneration.visionElapsedNs - nativeVisionBeforeNs : 0);
-                    ReportRequestProgress(ctx, selectedIsPrompt ? "prefill" : "decode", ctx->isEnding);
+                    ReportRequestProgress(ctx,
+                        rowPrompt((size_t)i) ?
+                            "prefill" : "decode", ctx->isEnding);
                 }
                 model->dictCV.notify_all();
                 releasePendingResultLogits(logits);
@@ -31201,17 +33388,22 @@ namespace fastllm {
     }
 
     void Qwen3_5Model::AppendDFlashTargetHidden(
-            int device, int tokens, DFlashContext &context) {
+            int device, int tokens, DFlashContext &context,
+            std::vector<Data> *capturedHidden, bool prepared) {
 #ifndef USE_CUDA
         (void)device;
         (void)tokens;
         (void)context;
+        (void)capturedHidden;
+        (void)prepared;
 #else
+        std::vector<Data> &inputHidden = capturedHidden == nullptr ?
+            speculativeDFlashHiddenStates : *capturedHidden;
         AssertInFastLLM(tokens > 0 &&
-                            speculativeDFlashHiddenStates.size() ==
+                            inputHidden.size() ==
                                 dflashTargetLayerIds.size(),
                         "DFlash target hidden capture is incomplete.\n");
-        PrepareDFlashWeightsForDevice(device);
+        if (!prepared) PrepareDFlashWeightsForDevice(device);
         Qwen35ScopedGenericExecutor executor(
             "cuda:" + std::to_string(device));
         FastllmCudaSetDevice(device);
@@ -31232,7 +33424,7 @@ namespace fastllm {
         combined.dataType = projectionInputType;
         combined.UpdateUnitSize();
         const int combinedWidth = embed_dim *
-            (int)speculativeDFlashHiddenStates.size();
+            (int)inputHidden.size();
         const int projectionTokens = std::max(8, tokens);
         combined.Resize({1, projectionTokens, combinedWidth});
         combined.Allocate(false);
@@ -31255,8 +33447,8 @@ namespace fastllm {
         // 类型转换与逐行拷贝仍是同卡 D2D，避免每行都走跨卡调用。
         std::vector<Data> stagedTargetHidden;
         bool useStagedTargetHidden = false;
-        if (!speculativeDFlashHiddenStates.empty()) {
-            const Data &firstCaptured = speculativeDFlashHiddenStates[0];
+        if (!inputHidden.empty()) {
+            const Data &firstCaptured = inputHidden[0];
             const int captureDevice = firstCaptured.dataDeviceIds.empty() ?
                 0 : firstCaptured.dataDeviceIds[0];
             if (firstCaptured.dataDevice == DataDevice::CUDA &&
@@ -31265,10 +33457,10 @@ namespace fastllm {
                 useStagedTargetHidden = true;
                 FastllmCudaSetDevice(device);
                 stagedTargetHidden.resize(
-                    speculativeDFlashHiddenStates.size());
+                    inputHidden.size());
                 for (size_t index = 0;
-                     index < speculativeDFlashHiddenStates.size(); index++) {
-                    Data &source = speculativeDFlashHiddenStates[index];
+                     index < inputHidden.size(); index++) {
+                    Data &source = inputHidden[index];
                     Data &staged = stagedTargetHidden[index];
                     staged.dataType = source.dataType;
                     staged.UpdateUnitSize();
@@ -31287,14 +33479,14 @@ namespace fastllm {
         std::vector<size_t> copySizes;
         const bool batchCopies = tokens <= 8;
         if (batchCopies) {
-            const size_t count = size_t(tokens) * speculativeDFlashHiddenStates.size();
+            const size_t count = size_t(tokens) * inputHidden.size();
             copyDsts.reserve(count); copySrcs.reserve(count); copySizes.reserve(count);
         }
         for (int feature = 0;
-             feature < (int)speculativeDFlashHiddenStates.size(); feature++) {
+             feature < (int)inputHidden.size(); feature++) {
             Data &captured = useStagedTargetHidden ?
                 stagedTargetHidden[feature] :
-                speculativeDFlashHiddenStates[feature];
+                inputHidden[feature];
             AssertInFastLLM(captured.dims.size() == 3 &&
                                 captured.dims[0] == 1 &&
                                 captured.dims[1] >= tokens &&
@@ -31352,7 +33544,7 @@ namespace fastllm {
         const int startPosition = context.committedTokens;
         AssertInFastLLM(startPosition >= 0 && tokens <= max_positions - startPosition,
                        "DFlash context exceeds the target position limit.\n");
-        PrepareDFlashRotary(device);
+        if (!prepared) PrepareDFlashRotary(device);
         std::vector<float> positionValues(tokens);
         for (int token = 0; token < tokens; token++) {
             positionValues[token] = (float)(startPosition + token);
@@ -31680,7 +33872,7 @@ namespace fastllm {
     std::vector<int> Qwen3_5Model::SelectDFlashDraftTokens(
             const float *candidateTopK, const float *selectorHidden,
             int anchorToken, const GenerationConfig &generationConfig,
-            DFlashContext &context) {
+            DFlashContext &context, int draftsPerStep) {
         AssertInFastLLM(candidateTopK != nullptr && selectorHidden != nullptr,
                         "DFlash selector input is null.\n");
         Data &predecessor =
@@ -31712,7 +33904,9 @@ namespace fastllm {
             return ((const float*)table.cpuData)[index];
         };
 
-        const int slots = dflashRuntimeBlockSize - 1;
+        const int slots = std::min(dflashRuntimeBlockSize - 1,
+            draftsPerStep < 0 ? dflashRuntimeBlockSize - 1 :
+            std::max(0, draftsPerStep));
         std::vector<int> drafts;
         drafts.reserve(slots);
         context.proposalTokens.clear();
@@ -31977,7 +34171,7 @@ namespace fastllm {
     std::vector<int> Qwen3_5Model::RunDFlashDraft(
             int device, const std::vector<int> &devices,
             int anchorToken, const GenerationConfig &generationConfig,
-            DFlashContext &context) {
+            DFlashContext &context, bool prepared, int draftsPerStep) {
 #ifndef USE_CUDA
         (void)device;
         (void)devices;
@@ -31986,7 +34180,7 @@ namespace fastllm {
         (void)context;
         return {};
 #else
-        PrepareDFlashWeightsForDevice(device);
+        if (!prepared) PrepareDFlashWeightsForDevice(device);
         const bool useShortlist = !dflashDraftTokenIds.empty() && generationConfig.IsSimpleGreedy();
         AssertInFastLLM(HasDFlashWeights() &&
                             (int)context.draftKeyValues.size() == dflashLayers,
@@ -32009,10 +34203,12 @@ namespace fastllm {
         // GEMM path while leaving the visible prefix mathematically identical.
         const int blockSize = dflashCheckpointBlockSize;
         const int slots = runtimeBlockSize - 1;
+        const int requestedDraftsPerStep = draftsPerStep < 0 ? slots :
+            std::min(slots, std::max(0, draftsPerStep));
         const int cacheAllocationUnit =
             Qwen35DFlashCacheAllocationUnit(
                 dflashSlidingWindow, blockSize);
-        PrepareDFlashRotary(device);
+        if (!prepared) PrepareDFlashRotary(device);
 
         Data &embedWeight =
             weight[language_prefix + "embed_tokens.weight"];
@@ -32032,7 +34228,12 @@ namespace fastllm {
             draftEmbedWeight->dataDeviceIds[0] == device;
         Qwen35DFlashComputeWorkspace *compute = nullptr;
         const bool useComputeGraphs = Qwen35CudaGraphEnabled();
-        const bool useComputeWorkspace = useCudaEmbedding &&
+        bool asyncWorkspaceReady = true;
+        if (prepared) {
+            asyncWorkspaceReady =
+                GetQwen35CudaGraphWorkspace(this, device).dflashCompute != nullptr;
+        }
+        const bool useComputeWorkspace = asyncWorkspaceReady && useCudaEmbedding &&
             (draftEmbedWeight->dataType == DataType::BFLOAT16 ||
              draftEmbedWeight->dataType == DataType::FLOAT16) &&
             (useComputeGraphs || dflashTpBackbonePrepared) &&
@@ -32858,7 +35059,7 @@ namespace fastllm {
         return SelectDFlashDraftTokens(
             (const float*)candidateTopK.cpuData,
             (const float*)selectorHidden.cpuData,
-            anchorToken, generationConfig, context);
+            anchorToken, generationConfig, context, requestedDraftsPerStep);
 #endif
     }
 
@@ -32866,7 +35067,7 @@ namespace fastllm {
             int device, const std::vector<int> &devices,
             const std::vector<int> &anchorTokens,
             const std::vector<const GenerationConfig*> &generationConfigs,
-            const std::vector<DFlashContext*> &contexts) {
+            const std::vector<DFlashContext*> &contexts, int draftsPerStep) {
 #ifndef USE_CUDA
         (void)device;
         (void)devices;
@@ -32884,8 +35085,11 @@ namespace fastllm {
             AssertInFastLLM(contexts[0] != nullptr &&
                                 generationConfigs[0] != nullptr,
                             "DFlash single draft input is null.\n");
+            const int singleSlots = std::max(0, dflashRuntimeBlockSize - 1);
+            const int requested = draftsPerStep < 0 ? singleSlots :
+                std::min(singleSlots, std::max(0, draftsPerStep));
             return {RunDFlashDraft(device, devices, anchorTokens[0],
-                                   *generationConfigs[0], *contexts[0])};
+                                   *generationConfigs[0], *contexts[0], false, requested)};
         }
 
         PrepareDFlashWeightsForDevice(device);
@@ -32897,6 +35101,8 @@ namespace fastllm {
         const int runtimeBlockSize = dflashRuntimeBlockSize;
         const int blockSize = dflashCheckpointBlockSize;
         const int slots = runtimeBlockSize - 1;
+        const int requestedDraftsPerStep = draftsPerStep < 0 ? slots :
+            std::min(slots, std::max(0, draftsPerStep));
         const int totalTokens = batch * blockSize;
         const int cacheAllocationUnit = Qwen35DFlashCacheAllocationUnit(
             dflashSlidingWindow, blockSize);
@@ -33533,7 +35739,8 @@ namespace fastllm {
                 topKData +
                     (size_t)b * slots * dflashSelectorTopK * 2,
                 hiddenData + (size_t)b * slots * dflashSelectorRank,
-                anchorTokens[b], *generationConfigs[b], *contexts[b]);
+                anchorTokens[b], *generationConfigs[b], *contexts[b],
+                requestedDraftsPerStep);
         }
         return drafts;
 #endif
@@ -36602,6 +38809,11 @@ namespace fastllm {
             logits = (*retLogits)[0];
         }
 
+        auto getMultimodalIntParam = [&](const char *name) {
+            if (context == nullptr) return 0;
+            auto it = context->intParams.find(name);
+            return it == context->intParams.end() ? 0 : it->second;
+        };
         const bool contextPrefill = context != nullptr && context->intParams["index"] == 0;
         const int prefixTokens = contextPrefill ? context->cacheLen : 0;
         if (!contextPrefill && pastKeyValues.size() > 0 && pastKeyValues[0].second.dims.size() > 0) {
@@ -36660,10 +38872,67 @@ namespace fastllm {
             (rawImageIt != multimodalInput.end() && !rawImageIt->second.empty()) ||
             (rawVideoIt != multimodalInput.end() && !rawVideoIt->second.empty());
 
+        auto preparedImageIt = multimodalInput.find("mm_prefill_image_embeds");
+        auto preparedVideoIt = multimodalInput.find("mm_prefill_video_embeds");
+        const uint64_t requestGeneration =
+            context != nullptr && context->pagedPageOwnerLease != nullptr ?
+            context->pagedPageOwnerLease->generation : 0;
+        const bool resumableRequest = context != nullptr &&
+            getMultimodalIntParam("mm_prefill_resumable") != 0 &&
+            context->inputTokens - context->cacheLen == inputIds.dims[1] &&
+            requestGeneration != 0;
+        const bool hasPreparedImage = preparedImageIt != multimodalInput.end() &&
+            !preparedImageIt->second.empty() && preparedImageIt->second[0] != nullptr;
+        const bool hasPreparedVideo = preparedVideoIt != multimodalInput.end() &&
+            !preparedVideoIt->second.empty() && preparedVideoIt->second[0] != nullptr;
+        const bool preparedRequestEmbeddings = resumableRequest &&
+            context->multimodalPrefillEmbeddingsOwned &&
+            context->multimodalPrefillGeneration == requestGeneration &&
+            mmTypeIt != multimodalInput.end() && !mmTypeIt->second.empty() &&
+            mropeIt != multimodalInput.end() && !mropeIt->second.empty() &&
+            (!hasRawMedia ||
+             ((rawImageIt == multimodalInput.end() || rawImageIt->second.empty() ||
+               hasPreparedImage) &&
+              (rawVideoIt == multimodalInput.end() || rawVideoIt->second.empty() ||
+               hasPreparedVideo)));
+
         Data imageFeatures, videoFeatures;
         Data remainingMmTypes;
         std::vector<std::vector<int>> imageGridThwList, videoGridThwList;
-        const bool preparedImages = contextPrefill && !context->multimodalPrefixSpans.empty();
+        auto clearPreparedMultimodalEmbeddings = [&]() {
+            if (context == nullptr || !context->multimodalPrefillEmbeddingsOwned) return;
+            for (const char *name : {"mm_prefill_image_embeds",
+                                      "mm_prefill_video_embeds"}) {
+                auto it = mutableMultimodalInput.find(name);
+                if (it == mutableMultimodalInput.end()) continue;
+                for (Data *data : it->second) delete data;
+                mutableMultimodalInput.erase(it);
+            }
+            context->multimodalPrefillEmbeddingsOwned = false;
+            context->multimodalPrefillGeneration = 0;
+            context->intParams.erase("mm_prefill_chunk_size");
+        };
+        if (context != nullptr && context->multimodalPrefillEmbeddingsOwned &&
+            (!resumableRequest || context->multimodalPrefillGeneration != requestGeneration)) {
+            clearPreparedMultimodalEmbeddings();
+        }
+        auto storePreparedMultimodalEmbeddings = [&]() {
+            if (!resumableRequest || context == nullptr || requestGeneration == 0 ||
+                (imageFeatures.dims.empty() && videoFeatures.dims.empty())) return;
+            auto store = [&](const char *name, const Data &value) {
+                if (value.dims.empty()) return;
+                auto &slot = mutableMultimodalInput[name];
+                for (Data *old : slot) delete old;
+                slot.clear();
+                slot.push_back(new Data(value));
+            };
+            store("mm_prefill_image_embeds", imageFeatures);
+            store("mm_prefill_video_embeds", videoFeatures);
+            context->multimodalPrefillGeneration = requestGeneration;
+            context->multimodalPrefillEmbeddingsOwned = true;
+        };
+        const bool preparedImages = contextPrefill && !preparedRequestEmbeddings &&
+            !context->multimodalPrefixSpans.empty();
         if (preparedImages) {
             // Use this request's full position plan even when cached KV covers
             // earlier images. Only materialize image rows needed by the suffix.
@@ -36703,52 +38972,59 @@ namespace fastllm {
                     {(int)(features.size() / vision_out_hidden_size), vision_out_hidden_size}, features));
                 imageEmbeds = &imageFeatures;
             }
+            storePreparedMultimodalEmbeddings();
         } else if (hasRawMedia) {
-            auto imageCacheIt = multimodalInput.find("image_cache_keys");
-            EncodeVisualItems(
-                rawImageIt != multimodalInput.end() ? rawImageIt->second : std::vector<Data*>(),
-                (imageGridIt != multimodalInput.end() && !imageGridIt->second.empty()) ? imageGridIt->second[0] : nullptr,
-                false,
-                imageFeatures,
-                imageGridThwList,
-                (imageCacheIt != multimodalInput.end() && !imageCacheIt->second.empty()) ?
-                    imageCacheIt->second[0] : nullptr,
-                context
-            );
-            EncodeVisualItems(
-                rawVideoIt != multimodalInput.end() ? rawVideoIt->second : std::vector<Data*>(),
-                (videoGridIt != multimodalInput.end() && !videoGridIt->second.empty()) ? videoGridIt->second[0] : nullptr,
-                true,
-                videoFeatures,
-                videoGridThwList,
-                nullptr,
-                context
-            );
+            if (preparedRequestEmbeddings) {
+                imageEmbeds = hasPreparedImage ? preparedImageIt->second[0] : nullptr;
+                videoEmbeds = hasPreparedVideo ? preparedVideoIt->second[0] : nullptr;
+            } else {
+                auto imageCacheIt = multimodalInput.find("image_cache_keys");
+                EncodeVisualItems(
+                    rawImageIt != multimodalInput.end() ? rawImageIt->second : std::vector<Data*>(),
+                    (imageGridIt != multimodalInput.end() && !imageGridIt->second.empty()) ? imageGridIt->second[0] : nullptr,
+                    false,
+                    imageFeatures,
+                    imageGridThwList,
+                    (imageCacheIt != multimodalInput.end() && !imageCacheIt->second.empty()) ?
+                        imageCacheIt->second[0] : nullptr,
+                    context
+                );
+                EncodeVisualItems(
+                    rawVideoIt != multimodalInput.end() ? rawVideoIt->second : std::vector<Data*>(),
+                    (videoGridIt != multimodalInput.end() && !videoGridIt->second.empty()) ? videoGridIt->second[0] : nullptr,
+                    true,
+                    videoFeatures,
+                    videoGridThwList,
+                    nullptr,
+                    context
+                );
 
-            if (contextPrefill && GetFastllmObservabilityMode() != FastllmObservabilityMode::Off)
-                BeginRequestPrefillStatus(context->requestId, std::max(0, context->inputTokens - context->cacheLen));
-            Data computedMmTokenTypeIds, computedMropePositionIds, computedMropePositionDelta;
-            BuildMultimodalPositionData(
-                inputIds,
-                imageGridThwList,
-                videoGridThwList,
-                computedMmTokenTypeIds,
-                computedMropePositionIds,
-                computedMropePositionDelta
-            );
+                if (contextPrefill && GetFastllmObservabilityMode() != FastllmObservabilityMode::Off)
+                    BeginRequestPrefillStatus(context->requestId, std::max(0, context->inputTokens - context->cacheLen));
+                Data computedMmTokenTypeIds, computedMropePositionIds, computedMropePositionDelta;
+                BuildMultimodalPositionData(
+                    inputIds,
+                    imageGridThwList,
+                    videoGridThwList,
+                    computedMmTokenTypeIds,
+                    computedMropePositionIds,
+                    computedMropePositionDelta
+                );
 
-            for (const char *name : {"mm_token_type_ids", "mrope_position_ids", "mrope_position_delta"}) {
-                for (Data *old : mutableMultimodalInput[name]) delete old;
-                mutableMultimodalInput[name].clear();
+                for (const char *name : {"mm_token_type_ids", "mrope_position_ids", "mrope_position_delta"}) {
+                    for (Data *old : mutableMultimodalInput[name]) delete old;
+                    mutableMultimodalInput[name].clear();
+                }
+                mutableMultimodalInput["mm_token_type_ids"].push_back(new Data(computedMmTokenTypeIds));
+                mutableMultimodalInput["mrope_position_ids"].push_back(new Data(computedMropePositionIds));
+                mutableMultimodalInput["mrope_position_delta"].push_back(new Data(computedMropePositionDelta));
+
+                mmTypeIt = mutableMultimodalInput.find("mm_token_type_ids");
+                mropeIt = mutableMultimodalInput.find("mrope_position_ids");
+                imageEmbeds = imageFeatures.dims.empty() ? nullptr : &imageFeatures;
+                videoEmbeds = videoFeatures.dims.empty() ? nullptr : &videoFeatures;
+                storePreparedMultimodalEmbeddings();
             }
-            mutableMultimodalInput["mm_token_type_ids"].push_back(new Data(computedMmTokenTypeIds));
-            mutableMultimodalInput["mrope_position_ids"].push_back(new Data(computedMropePositionIds));
-            mutableMultimodalInput["mrope_position_delta"].push_back(new Data(computedMropePositionDelta));
-
-            mmTypeIt = mutableMultimodalInput.find("mm_token_type_ids");
-            mropeIt = mutableMultimodalInput.find("mrope_position_ids");
-            imageEmbeds = imageFeatures.dims.empty() ? nullptr : &imageFeatures;
-            videoEmbeds = videoFeatures.dims.empty() ? nullptr : &videoFeatures;
         } else {
             AssertInFastLLM(mmTypeIt != multimodalInput.end() && !mmTypeIt->second.empty(),
                             "Qwen3.5 multimodal requires mm_token_type_ids.");
@@ -36776,7 +39052,25 @@ namespace fastllm {
 
         Data hiddenStates;
         BuildMultimodalTextEmbeddings(inputIds, hiddenStates);
-        MergeMultimodalFeaturesIntoText(preparedImages ? remainingMmTypes : *mmTypeIt->second[0],
+        Data *allMmTypes = mmTypeIt->second[0];
+        AssertInFastLLM(allMmTypes != nullptr,
+                        "Qwen3.5 multimodal token-type state is null.");
+        const Data *mergeMmTypes = allMmTypes;
+        Data preparedMmTypes;
+        if (preparedImages) {
+            mergeMmTypes = &remainingMmTypes;
+        } else if (preparedRequestEmbeddings && prefixTokens > 0 &&
+                   allMmTypes->dims.size() == 2 &&
+                   allMmTypes->dims[1] == prefixTokens + inputIds.dims[1]) {
+            allMmTypes->ToDevice(DataDevice::CPU);
+            const float *typeValues = (const float*)allMmTypes->cpuData;
+            std::vector<float> suffix(typeValues + prefixTokens,
+                typeValues + prefixTokens + inputIds.dims[1]);
+            preparedMmTypes.CopyFrom(Data(DataType::FLOAT32,
+                {1, inputIds.dims[1]}, suffix));
+            mergeMmTypes = &preparedMmTypes;
+        }
+        MergeMultimodalFeaturesIntoText(*mergeMmTypes,
                                        imageEmbeds, videoEmbeds, hiddenStates);
         imageFeatures.FreeSpace();
         videoFeatures.FreeSpace();
@@ -36811,6 +39105,49 @@ namespace fastllm {
         }
 #ifdef USE_CUDA
         const int totalLen = inputIds.dims[1];
+        const bool resumableMultimodalPrefill =
+            context != nullptr &&
+            getMultimodalIntParam("mm_prefill_resumable") != 0 &&
+            context->inputTokens - context->cacheLen == totalLen &&
+            context->pagedPageOwnerLease != nullptr &&
+            context->pagedPageOwnerLease->generation != 0;
+        const int resumableCursor = resumableMultimodalPrefill ?
+            getMultimodalIntParam("mm_embedding_cursor") : 0;
+        const bool validResumableCursor = !resumableMultimodalPrefill ||
+            (resumableCursor >= 0 && resumableCursor < totalLen &&
+             getMultimodalIntParam("mm_text_cursor") == resumableCursor);
+        if (!validResumableCursor) {
+            context->error = ResponseContextErrorForwardFailed;
+            context->isEnding = true;
+            keptInputLens = {0};
+            clearPreparedMultimodalEmbeddings();
+            return {};
+        }
+        const int resumableOffset = resumableMultimodalPrefill ?
+            resumableCursor : 0;
+        const int configuredMultimodalChunkSize = resumableMultimodalPrefill ?
+            getMultimodalIntParam("mm_prefill_chunk_size") : 0;
+        // Shared by the DFlash/MTP and the plain GPU chunk loops below.
+        auto finishResumableMultimodalPrefill = [&]() {
+            if (!resumableMultimodalPrefill) return true;
+            const int finalChunk = totalLen - resumableOffset;
+            if (finalChunk <= 0) {
+                context->error = ResponseContextErrorForwardFailed;
+                context->isEnding = true;
+                keptInputLens = {0};
+                clearPreparedMultimodalEmbeddings();
+                return false;
+            }
+            keptInputLens = {finalChunk};
+            context->intParams["mm_embedding_cursor"] = 0;
+            context->intParams["mm_text_cursor"] = 0;
+            context->intParams["mm_prefill_resumable"] = 0;
+            context->intParams.erase("mm_prefill_chunk_size");
+            context->prefillRemain = 0;
+            clearPreparedMultimodalEmbeddings();
+            return true;
+        };
+        std::vector<int> targetDevices;
         std::vector<int> draftDevices;
         std::map<int, int> draftRatios;
         const bool canSeedDraftCache =
@@ -36819,8 +39156,9 @@ namespace fastllm {
             Qwen35MtpSupportsGenerationConfig(generationConfig) &&
             CanUseGPUForward() &&
             GetQwen35GPUForwardDevices(
-                deviceMap, draftDevices, draftRatios) &&
-            !draftDevices.empty();
+                deviceMap, targetDevices, draftRatios) &&
+            !targetDevices.empty();
+        draftDevices = targetDevices;
         bool seedDFlash = canSeedDraftCache && HasDFlashWeights() &&
             DFlashDraftsPerStep() > 0;
         bool seedMtp = canSeedDraftCache && !seedDFlash &&
@@ -36835,11 +39173,12 @@ namespace fastllm {
             }
         }
 
+        bool abortedMultimodalPrefill = false;
         if (seedDFlash || seedMtp) {
             hiddenStates.ToDevice(DataDevice::CPU);
             FastllmCudaClearBigBuffer();
 
-            if (prefixTokens == 0) {
+            if (prefixTokens == 0 && resumableOffset == 0) {
                 std::lock_guard<std::mutex> guard(mtpCacheMutex);
                 mtpCaches.erase(context);
                 dflashContexts.erase(context);
@@ -36923,7 +39262,9 @@ namespace fastllm {
                                          int chunkTokens,
                                          bool generateDrafts,
                                          int anchorToken,
-                                         std::vector<int> &drafts) {
+                                         std::vector<int> &drafts,
+                                         std::vector<Data> *captured,
+                                         bool prepared) {
                 std::lock_guard<std::mutex> guard(mtpCacheMutex);
                 auto cacheIt = dflashContexts.find(context);
                 if (cacheIt == dflashContexts.end()) {
@@ -36940,14 +39281,33 @@ namespace fastllm {
                 }
                 try {
                     AppendDFlashTargetHidden(
-                        draftDevices[0], chunkTokens, cache);
+                        draftDevices[0], chunkTokens, cache, captured, prepared);
                     if (generateDrafts) {
                         drafts = RunDFlashDraft(
                             draftDevices[0], draftDevices, anchorToken,
-                            generationConfig, cache);
+                            generationConfig, cache, prepared);
                     }
                 } catch (...) {
-                    dflashContexts.erase(context);
+                    if (prepared) {
+                        cache.committedTokens = expectedTokens;
+                        for (auto &layerCache : cache.draftKeyValues) {
+                            if (layerCache.first.dims.size() == 3) {
+                                Qwen35ResizeDraftSequenceCache(
+                                    layerCache.first,
+                                    std::min(expectedTokens, layerCache.first.dims[1]));
+                            }
+                            if (layerCache.second.dims.size() == 3) {
+                                Qwen35ResizeDraftSequenceCache(
+                                    layerCache.second,
+                                    std::min(expectedTokens, layerCache.second.dims[1]));
+                            }
+                        }
+                        cache.proposalTokens.clear();
+                        cache.proposalCandidateIds.clear();
+                        cache.proposalCandidateProbs.clear();
+                    } else {
+                        dflashContexts.erase(context);
+                    }
                     throw;
                 }
                 const int newTokens = expectedTokens + chunkTokens;
@@ -36960,6 +39320,75 @@ namespace fastllm {
                 return valid;
             };
 
+            // Opt-in only: the target owns the capture until ready is recorded,
+            // one worker consumes the DFlash context in order, and the ring
+            // recycles a slot only after consumed is synchronized. Graph capture
+            // remains excluded because the worker uses a separate CUDA stream.
+            const int overlapChunkSize = configuredMultimodalChunkSize > 0 ?
+                configuredMultimodalChunkSize :
+                std::min(GetChunkedPrefillSize() > 0 ? GetChunkedPrefillSize() : totalLen,
+                         QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE);
+            bool overlapDFlashPrefill =
+                Qwen35MoeIsTrueString(std::getenv("FASTLLM_DFLASH_PREFILL_OVERLAP")) &&
+                seedDFlash &&
+                totalLen > overlapChunkSize &&
+                !targetDevices.empty() && draftDevices.size() == 1 &&
+                draftDevices[0] != targetDevices[0] &&
+                !Qwen35CudaGraphEnabled();
+            std::unique_ptr<Qwen35DFlashAsyncRing<Qwen35DFlashPrefillPayload>>
+                dflashOverlap;
+            if (overlapDFlashPrefill) {
+                try {
+                    dflashOverlap.reset(new Qwen35DFlashAsyncRing<
+                        Qwen35DFlashPrefillPayload>(targetDevices[0], draftDevices[0],
+                        [&](auto &slot) {
+                            std::vector<int> ignoredDrafts;
+                            const bool appended = appendDFlashChunk(
+                                slot.payload.expectedTokens,
+                                slot.payload.chunkTokens,
+                                slot.payload.generateDrafts,
+                                slot.payload.anchorToken,
+                                ignoredDrafts, &slot.payload.captured, true);
+                            if (!appended) {
+                                throw std::runtime_error(
+                                    "DFlash prefill overlap context validation failed");
+                            }
+                        },
+                        [&]() {
+                            struct RestoreDevice {
+                                int device;
+                                ~RestoreDevice() { FastllmCudaSetDevice(device); }
+                            } restore{FastllmCudaGetDevice()};
+                            Qwen35ScopedGenericExecutor executor(
+                                "cuda:" + std::to_string(draftDevices[0]));
+                            FastllmCudaSetDevice(draftDevices[0]);
+                            PrepareDFlashWeightsForDevice(draftDevices[0]);
+                            PrepareDFlashRotary(draftDevices[0]);
+                            FastllmCudaSyncCurrentThreadStream();
+                            if (FastllmCudaGetThreadError()) {
+                                throw std::runtime_error(
+                                    "DFlash async caller-side preparation failed");
+                            }
+                        }));
+                } catch (...) {
+                    overlapDFlashPrefill = false;
+                    dflashOverlap.reset();
+                }
+            }
+
+            auto replayDFlashPayloads = [&](std::vector<Qwen35DFlashPrefillPayload> &payloads) {
+                for (auto &payload : payloads) {
+                    std::vector<int> ignoredDrafts;
+                    const bool appended = appendDFlashChunk(
+                        payload.expectedTokens, payload.chunkTokens, false,
+                        -1, ignoredDrafts, &payload.captured, false);
+                    if (!appended) {
+                        throw std::runtime_error(
+                            "DFlash serial replay context validation failed");
+                    }
+                }
+            };
+
             Data inputCpu;
             inputCpu.CopyFrom(inputIds);
             inputCpu.ToDevice(DataDevice::CPU);
@@ -36968,11 +39397,12 @@ namespace fastllm {
                 inputCpu.ToDevice(DataDevice::CPU);
             }
             const float *inputPtr = (const float*)inputCpu.cpuData;
-            int chunkSize = GetChunkedPrefillSize();
+            int chunkSize = configuredMultimodalChunkSize > 0 ?
+                configuredMultimodalChunkSize : GetChunkedPrefillSize();
             if (chunkSize <= 0) {
                 chunkSize = totalLen;
             }
-            if (seedDFlash) {
+            if (configuredMultimodalChunkSize <= 0 && seedDFlash) {
                 chunkSize = std::min(
                     chunkSize, QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE);
             }
@@ -36981,21 +39411,33 @@ namespace fastllm {
             std::vector<int> chunkRet;
             std::vector<int> dflashDrafts;
             int firstMtpDraft = -1;
-            bool abortedMidPrefill = false;
             try {
-                for (int st = 0; st < totalLen; ) {
+                for (int st = resumableOffset; st < totalLen; ) {
                     // A client abort must not wait for the whole chunked prefill.
                     // Stop at the current chunk boundary and return through the
                     // explicit partial-prefill exit below; the scheduler drops the
                     // context on its next iteration and releases forwardLocker.
                     if (context != nullptr && context->isAbort) {
-                        abortedMidPrefill = true;
+                        abortedMultimodalPrefill = true;
                         break;
                     }
                     // Preserve prefill arithmetic across cold and restored requests:
                     // checkpoint existing complete chunks; do not split the tail
                     // solely to create another checkpoint (FP8/GDN is shape-sensitive).
-                    const int curLen = std::min(chunkSize, totalLen - st);
+                    // FASTLLM_QWEN35_MM_TAIL_ALIGN (default off) opts in to the text
+                    // path rule: cut the last chunk at the last page boundary so the
+                    // checkpoint below also records the tail of image prompts.
+                    static const bool mmTailAlign =
+                        Qwen35MoeIsTrueString(std::getenv("FASTLLM_QWEN35_MM_TAIL_ALIGN"));
+                    int curLen = std::min(chunkSize, totalLen - st);
+                    if (mmTailAlign && st + curLen == totalLen) {
+                        const int pageLen = (int)fastllm::GetPageLen();
+                        const int end = prefixTokens + st + curLen;
+                        if (pageLen > 0 && end % pageLen != 0) {
+                            const int boundary = end / pageLen * pageLen - prefixTokens;
+                            if (boundary > st) curLen = boundary - st;
+                        }
+                    }
                     const bool isLastChunk = st + curLen == totalLen;
                     const uint64_t observationChunkBeginNs =
                         GetFastllmObservabilityMode() != FastllmObservabilityMode::Off && context
@@ -37100,6 +39542,11 @@ namespace fastllm {
                         }
                     }
                     if (seedDFlash) {
+                        // Move the capture out of model-owned storage before the
+                        // next target chunk resets speculativeDFlashHiddenStates.
+                        std::vector<Data> captured =
+                            std::move(speculativeDFlashHiddenStates);
+                        speculativeDFlashHiddenStates.clear();
                         const bool generateDrafts = isLastChunk &&
                             !Qwen35DFlashCommitEndsRequest(
                                 *this, context,
@@ -37107,14 +39554,51 @@ namespace fastllm {
                             Qwen35DFlashDraftFitsContext(
                                 max_positions, dflashCheckpointBlockSize,
                                 prefixTokens + st + curLen);
-                        const bool appended = appendDFlashChunk(
-                            prefixTokens + st, curLen, generateDrafts,
-                            isLastChunk ? chunkRet.back() : -1,
-                            dflashDrafts);
-                        releaseDFlashHidden();
-                        if (!appended) {
-                            seedDFlash = false;
+                        if (dflashOverlap && !isLastChunk) {
+                            Qwen35DFlashPrefillPayload payload;
+                            payload.captured = std::move(captured);
+                            payload.expectedTokens = prefixTokens + st;
+                            payload.chunkTokens = curLen;
+                            payload.anchorToken = -1;
+                            payload.generateDrafts = false;
+                            try {
+                                dflashOverlap->Publish(
+                                    payload, (st / std::max(1, chunkSize)) & 1);
+                            } catch (...) {
+                                std::vector<Qwen35DFlashPrefillPayload> pending =
+                                    dflashOverlap->CancelAndTakePending();
+                                dflashOverlap.reset();
+                                replayDFlashPayloads(pending);
+                                if (!payload.captured.empty()) {
+                                    std::vector<Qwen35DFlashPrefillPayload> current;
+                                    current.push_back(std::move(payload));
+                                    replayDFlashPayloads(current);
+                                }
+                                overlapDFlashPrefill = false;
+                            }
+                        } else {
+                            // The final chunk must observe the ordered context
+                            // produced by all interior workers before drafting.
+                            if (dflashOverlap) {
+                                try {
+                                    dflashOverlap->Drain();
+                                    dflashOverlap.reset();
+                                } catch (...) {
+                                    std::vector<Qwen35DFlashPrefillPayload> pending =
+                                        dflashOverlap->CancelAndTakePending();
+                                    dflashOverlap.reset();
+                                    replayDFlashPayloads(pending);
+                                }
+                            }
+                            const bool appended = appendDFlashChunk(
+                                prefixTokens + st, curLen, generateDrafts,
+                                isLastChunk ? chunkRet.back() : -1,
+                                dflashDrafts, &captured, false);
+                            if (!appended) {
+                                seedDFlash = false;
+                            }
                         }
+                        releaseDFlashHidden();
                     }
                     chunkProfile.Mark(ProfilePhase::DraftEnd);
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
@@ -37122,6 +39606,11 @@ namespace fastllm {
                         std::chrono::steady_clock::now()-persistentChunkStarted).count());
 #endif
                     st += curLen;
+                    if (resumableMultimodalPrefill && context != nullptr &&
+                        context->isAbort) {
+                        abortedMultimodalPrefill = true;
+                        break;
+                    }
                     if (observationChunkBeginNs)
                         RecordRequestPrefillStatus(context->requestId,
                             context->nativeGeneration.prefillTokens + st,
@@ -37161,19 +39650,47 @@ namespace fastllm {
                                 profileDraftKind, curLen, prefixTokens + st);
                         }
                     }
+                    if (resumableMultimodalPrefill && st < totalLen) {
+                        if (dflashOverlap) {
+                            try {
+                                dflashOverlap->Drain();
+                                dflashOverlap.reset();
+                            } catch (...) {
+                                std::vector<Qwen35DFlashPrefillPayload> pending =
+                                    dflashOverlap->CancelAndTakePending();
+                                dflashOverlap.reset();
+                                replayDFlashPayloads(pending);
+                                overlapDFlashPrefill = false;
+                            }
+                        }
+                        context->intParams["mm_embedding_cursor"] = st;
+                        context->intParams["mm_text_cursor"] = st;
+                        context->prefillRemain = totalLen - st;
+                        keptInputLens = {curLen};
+                        return {};
+                    }
                 }
             } catch (...) {
+                if (dflashOverlap) {
+                    std::vector<Qwen35DFlashPrefillPayload> pending =
+                        dflashOverlap->CancelAndTakePending();
+                    dflashOverlap.reset();
+                    replayDFlashPayloads(pending);
+                }
                 releaseDFlashHidden();
                 eraseDraftCache();
                 throw;
             }
 
-            if (abortedMidPrefill) {
-                // The prefill stopped before the tail chunk. Do NOT run the
-                // MTP/DFlash epilogue: keptInputLens/nextInputTokens describe the
-                // full sequence, which was never forwarded, and committing that
-                // state is what crashed the previous attempt. Return the last
-                // completed chunk token; the scheduler discards this context.
+            if (abortedMultimodalPrefill) {
+                // Abort uses one cleanup exit: do not publish partial prompt state,
+                // leave prepared media, or retain DFlash state for a discarded ctx.
+                if (dflashOverlap) {
+                    dflashOverlap->Cancel();
+                    dflashOverlap.reset();
+                }
+                keptInputLens = {0};
+                clearPreparedMultimodalEmbeddings();
                 releaseDFlashHidden();
                 eraseDraftCache();
                 return chunkRet;
@@ -37202,9 +39719,11 @@ namespace fastllm {
                            draftDevices[0], draftDevices.size());
                     fflush(stdout);
                 }
+                if (!finishResumableMultimodalPrefill()) return {};
                 return chunkRet;
             }
             eraseDraftCache();
+            if (!finishResumableMultimodalPrefill()) return {};
             return chunkRet;
         }
 
@@ -37212,11 +39731,23 @@ namespace fastllm {
             hiddenStates.ToDevice(DataDevice::CPU);
             FastllmCudaClearBigBuffer();
 
-            const int chunkSize = std::max(1, GetChunkedPrefillSize());
+            const int chunkSize = configuredMultimodalChunkSize > 0 ?
+                configuredMultimodalChunkSize : std::max(1, GetChunkedPrefillSize());
             if (totalLen > chunkSize) {
                 std::vector<int> chunkRet;
-                for (int st = 0; st < totalLen; ) {
-                    const int curLen = std::min(chunkSize, totalLen - st);
+                for (int st = resumableOffset; st < totalLen; ) {
+                    // Same opt-in tail rule as the DFlash/MTP loop above.
+                    static const bool mmTailAlign =
+                        Qwen35MoeIsTrueString(std::getenv("FASTLLM_QWEN35_MM_TAIL_ALIGN"));
+                    int curLen = std::min(chunkSize, totalLen - st);
+                    if (mmTailAlign && st + curLen == totalLen) {
+                        const int pageLen = (int)fastllm::GetPageLen();
+                        const int end = prefixTokens + st + curLen;
+                        if (pageLen > 0 && end % pageLen != 0) {
+                            const int boundary = end / pageLen * pageLen - prefixTokens;
+                            if (boundary > st) curLen = boundary - st;
+                        }
+                    }
                     CheckpointTrace("mm_chunk_begin", st, curLen);
                     Data curInputIds, curPositionIds, curHiddenStates;
                     Split(inputIds, 1, st, st + curLen, curInputIds);
@@ -37261,6 +39792,11 @@ namespace fastllm {
                         std::chrono::steady_clock::now()-persistentChunkStarted).count());
 #endif
                     st += curLen;
+                    if (resumableMultimodalPrefill && context != nullptr &&
+                        context->isAbort) {
+                        abortedMultimodalPrefill = true;
+                        break;
+                    }
                     if (observationChunkBeginNs)
                         RecordRequestPrefillStatus(context->requestId,
                             context->nativeGeneration.prefillTokens + st,
@@ -37270,7 +39806,20 @@ namespace fastllm {
                     if (context != nullptr && (prefixTokens + st) % fastllm::GetPageLen() == 0) {
                         context->TryRecordPagedCache(this);
                     }
+                    if (resumableMultimodalPrefill && st < totalLen) {
+                        context->intParams["mm_embedding_cursor"] = st;
+                        context->intParams["mm_text_cursor"] = st;
+                        context->prefillRemain = totalLen - st;
+                        keptInputLens = {curLen};
+                        return {};
+                    }
                 }
+                if (abortedMultimodalPrefill) {
+                    keptInputLens = {0};
+                    clearPreparedMultimodalEmbeddings();
+                    return {};
+                }
+                if (!finishResumableMultimodalPrefill()) return {};
                 return chunkRet;
             }
 

@@ -10,8 +10,17 @@ struct NativeGenerationMetrics {
     uint64_t generatedTokens = 0, prefillGeneratedTokens = 0, decodeTokens = 0;
     uint64_t prefillTokens = 0, prefillElapsedNs = 0, visionElapsedNs = 0;
     uint64_t excludedVisionNs = 0;
+    uint64_t dflashSteps = 0, dflashAcceptedTotal = 0;
     bool prefillClockValid = true, generationClockValid = true;
     bool prefillReported = false, finishedReported = false, firstTokenReported = false;
+
+    void DFlashStep(uint64_t acceptedTokens) {
+        ++dflashSteps;
+        dflashAcceptedTotal += acceptedTokens;
+    }
+    double DFlashAcceptMean() const {
+        return dflashSteps > 0 ? double(dflashAcceptedTotal) / double(dflashSteps) : 0.0;
+    }
 
     void Commit(bool prompt, uint64_t firstTimestamp = 0) {
         ++generatedTokens;

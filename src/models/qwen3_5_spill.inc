@@ -310,14 +310,20 @@ static bool Qwen35SpillEvictFor(Qwen35SpillState &state, uint64_t bytes) {
 
 static std::vector<std::shared_ptr<Qwen35PrefixWriteStatus>> Qwen35ProtectSpillPrefix(
         Qwen3_5Model *model, const std::vector<int> &tokens,
-        const std::vector<std::string> &keys, int length) {
+        const std::vector<std::string> &keys, int begin, int length,
+        uint64_t parentHash) {
     std::vector<std::shared_ptr<Qwen35PrefixWriteStatus>> statuses;
     auto spill = model->pagedSpillState;
     if (!spill) return statuses;
     const int pageLen = fastllm::GetPageLen();
-    uint64_t hash = 0;
+    // A bad window falls back to the full walk; short keys still throw in keys.at() as before.
+    if (pageLen <= 0 || begin < 0 || begin > length || begin % pageLen != 0) {
+        begin = 0;
+        parentHash = 0;
+    }
+    uint64_t hash = parentHash;
     std::lock_guard<std::mutex> lock(spill->poolMutex);
-    for (int p = 0; p < length / pageLen; ++p) {
+    for (int p = begin / pageLen; p < length / pageLen; ++p) {
         hash = PagedCacheManager::HashTokenPrefixPage(hash, tokens.data() + p * pageLen,
             pageLen, keys.empty() ? std::string() : keys.at(p));
         auto &entry = spill->writeStatuses[hash];
@@ -407,6 +413,21 @@ static int Qwen35InjectedL1RejectIndex() {
         static_cast<int>(parsed) : -1;
 }
 
+// A-6 fix E (2026-11-01, user-approved, test only): FASTLLM_TEST_SPILL_ADMISSION_FAIL_AT=N turns
+// the Nth spill admission into the existing admission-failure path (-> AbortReclaim), so G7 can be
+// observed at runtime. Unset: no counting, no behavior change.
+static bool Qwen35InjectSpillAdmissionFailure() {
+    static const uint64_t target = [] {
+        const char *value = std::getenv("FASTLLM_TEST_SPILL_ADMISSION_FAIL_AT");
+        if (!value || !*value) return uint64_t(0);
+        char *end = nullptr;
+        const unsigned long long parsed = std::strtoull(value, &end, 10);
+        return end != value && *end == '\0' && parsed > 0 ? static_cast<uint64_t>(parsed) : uint64_t(0);
+    }();
+    static std::atomic<uint64_t> admissions{0};
+    return target != 0 && admissions.fetch_add(1, std::memory_order_acq_rel) + 1 == target;
+}
+
 static void Qwen35DropPromotedGpuPage(PagedCacheManager *manager, int page) {
     if (!manager || page < 0) return;
     std::lock_guard<std::mutex> lock(manager->pageIndexLocker);
@@ -453,6 +474,21 @@ static void Qwen35RestoreSpillTrieHole(PagedCacheManager *manager,
     }
 }
 
+// A-6 fix E（仅日志）：S1 第 3 关运行时证据——AbortReclaim 的返回值与调用后的账本快照。
+// 判据：result=1 found=1 tier=0(NONE) state=0(RESIDENT) l1_page=-1 roots>=1。
+static void Qwen35LogAbortReclaim(Qwen35SpillState &state, const Qwen35SpillTask &task,
+                                  const char *reason, bool aborted) {
+    PrefixCachePageSnapshot after;
+    const bool found = state.ownerModel->pagedPageLedger->Snapshot(task.ledgerIdentity, after);
+    PrefixCacheDebug("[PrefixCache] abort-reclaim: serial=%llu reason=%s result=%d found=%d "
+                     "tier=%d state=%d durable=%d l1_page=%lld roots=%zu.\n",
+                     (unsigned long long)(task.recycleTicket ? task.recycleTicket->serial : 0),
+                     reason ? reason : "", aborted ? 1 : 0, found ? 1 : 0,
+                     found ? (int)after.runtimeTier : -1, found ? (int)after.runtimeState : -1,
+                     found ? (int)after.durableState : -1, found ? (long long)after.l1Page : -1LL,
+                     found ? after.durableCheckpointRoots.size() : (size_t)0);
+}
+
 static void Qwen35CompleteSpillAdmissionFailure(
         Qwen35SpillState &state, Qwen35SpillTask &task, const char *reason,
         Qwen35SpillCopyState terminalState) {
@@ -465,9 +501,11 @@ static void Qwen35CompleteSpillAdmissionFailure(
                      task.bytes,
                      terminalState == Qwen35SpillCopyState::QueueFull ? "DEFER" : "failed",
                      task.terminalReason.c_str());
-    if (task.ledgerLease.Valid() && state.ownerModel && state.ownerModel->pagedPageLedger)
-        state.ownerModel->pagedPageLedger->AbortReclaim(task.ledgerLease,
-                                                        task.terminalReason.c_str());
+    if (task.ledgerLease.Valid() && state.ownerModel && state.ownerModel->pagedPageLedger) {
+        const bool aborted = state.ownerModel->pagedPageLedger->AbortReclaim(
+            task.ledgerLease, task.terminalReason.c_str());
+        Qwen35LogAbortReclaim(state, task, task.terminalReason.c_str(), aborted);
+    }
     if (task.manager && task.recycleTicket)
         task.manager->CompleteRecyclePage(task.recycleTicket, false,
                                            task.terminalReason.c_str());
@@ -518,9 +556,10 @@ static void Qwen35SpillWorkerOnce(Qwen35SpillState &state, std::vector<Qwen35Spi
                                 "ledger host publication failed");
                     }
                 } else if (cleanAbort) {
-                    state.ownerModel->pagedPageLedger->AbortReclaim(
-                        task.ledgerLease, failureReason ? failureReason :
-                            "identity rejected");
+                    const char *why = failureReason ? failureReason : "identity rejected";
+                    const bool aborted = state.ownerModel->pagedPageLedger->AbortReclaim(
+                        task.ledgerLease, why);
+                    Qwen35LogAbortReclaim(state, task, why, aborted);
                 } else {
                     state.ownerModel->pagedPageLedger->FailMigration(
                         task.ledgerLease, failureReason ? failureReason :
@@ -1029,11 +1068,17 @@ static void Qwen35InstallSpillHooks(Qwen3_5Model *model) {
                         if (producer && task.HasCompleteIdentity())
                             task.copyState = Qwen35SpillCopyState::FreezeComplete;
                         bool admissionFailed = false;
+                        bool injectedAdmissionFailure = false;
                         const char *admissionReason = nullptr;
                         Qwen35SpillCopyState admissionState = Qwen35SpillCopyState::QueueFull;
                         {
                             std::lock_guard<std::mutex> guard(state->queueMutex);
-                            if (state->stopping) {
+                            if (Qwen35InjectSpillAdmissionFailure()) {
+                                admissionFailed = true;
+                                injectedAdmissionFailure = true;
+                                admissionReason = "test_injected_admission_failure";
+                                admissionState = Qwen35SpillCopyState::CopyFailed;
+                            } else if (state->stopping) {
                                 admissionFailed = true;
                                 admissionReason = "shutdown";
                                 admissionState = Qwen35SpillCopyState::CopyFailed;
@@ -1062,6 +1107,10 @@ static void Qwen35InstallSpillHooks(Qwen3_5Model *model) {
                             }
                         }
                         if (admissionFailed) {
+                            if (injectedAdmissionFailure)
+                                PrefixCacheDebug("[PrefixCache] test-spill-admission-failure: serial=%llu.\n",
+                                                 (unsigned long long)(task.recycleTicket ?
+                                                     task.recycleTicket->serial : 0));
                             Qwen35CompleteSpillAdmissionFailure(
                                 *state, task, admissionReason, admissionState);
                             return;

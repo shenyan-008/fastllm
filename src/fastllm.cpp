@@ -6359,6 +6359,13 @@ namespace fastllm {
                 this->freePages.pop_back();
                 this->freePagesSet.erase(pageIndex);
                 this->pageRefCount[pageIndex] = 1;
+                // A-3/S5 入库章：页从池里交出去的那一刻就盖唯一递增号。
+                // 检查点导出要求每页 pageTimestamp != 0
+                //（qwen3_5_persistent.inc:2315-2318），否则整份检查点被丢弃
+                //（"capture skipped: ssd_page_generation_missing"）。
+                // 发布时 RecordPage 用新 ts 同时刷新 pageTimestamp 与 node->timestamp
+                //（fastllm.cpp:6709-6723），"页号==节点号"的既有不变量不变。
+                this->pageTimestamp[pageIndex] = ++this->currentTimestamp;
             }
             return pageIndex;
         } else {
@@ -6449,6 +6456,8 @@ namespace fastllm {
                 if (replacement >= 0) {
                     this->recycleReservePage = -1;
                     this->pageRefCount[replacement] = 1;
+                    // A-3/S5 入库章：替换页同样刚交出去，必须带唯一递增号。
+                    this->pageTimestamp[replacement] = ++this->currentTimestamp;
                 }
                 guard.unlock();
                 bool callbackFailed = false;
@@ -6495,6 +6504,8 @@ namespace fastllm {
                     ++this->evictionEpoch;
                 }
                 this->pageRefCount[pageIndex] = 1;
+                // A-3/S5 入库章：非延迟回收直接复用的页也要盖章。
+                this->pageTimestamp[pageIndex] = ++this->currentTimestamp;
                 return pageIndex;
             }
         }
@@ -6634,8 +6645,15 @@ namespace fastllm {
                                         const std::vector<int> &pages,
                                         const std::vector<std::string> *extraKeys) {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
-        this->currentTimestamp++;
-        long long ts = this->currentTimestamp;
+        long long ts = 0;
+        bool timestampAllocated = false;
+        auto ensureTimestamp = [&]() {
+            if (!timestampAllocated) {
+                ts = ++this->currentTimestamp;
+                timestampAllocated = true;
+            }
+            return ts;
+        };
         const auto producerEvent = std::move(this->recordProducerEvent);
 
         int numPages = (int)tokenCount / this->pageLen;
@@ -6650,6 +6668,12 @@ namespace fastllm {
             uint64_t h = HashTokenPage(tokens + i * this->pageLen, this->pageLen);
             const std::string extra = extraKeys == nullptr ? std::string() : (*extraKeys)[i];
             h = HashPrefixExtra(h, extra);
+            if (this->onRecordPage || this->onRecyclePage) {
+                prefixHash = HashTokenPrefixPage(prefixHash, tokens + i * this->pageLen,
+                                                this->pageLen, extra);
+            }
+            const uint64_t publishedHash = (this->onRecordPage || this->onRecyclePage)
+                ? prefixHash : h;
             int pid = pages[i];
             if (pid < 0 || pid >= this->maxPages ||
                 this->pendingRecyclePages.count(pid) ||
@@ -6671,6 +6695,22 @@ namespace fastllm {
                 child = it->second;
                 // A hash collision is a safe miss, never a media identity match.
                 if (child->extraKey != extra) return;
+                const auto mapped = this->pageToTrieNode.find(pid);
+                const bool samePublishedPage =
+                    mapped != this->pageToTrieNode.end() && mapped->second == child &&
+                    child->pageId == pid && pid < (int)this->pageTimestamp.size() &&
+                    this->pageTimestamp[pid] != 0 &&
+                    child->timestamp == this->pageTimestamp[pid] &&
+                    child->pageHash == publishedHash;
+                if (samePublishedPage) {
+                    // A full committed KV page is append-only, so its content and
+                    // generation stay valid. Still carry the newest producer event:
+                    // it completes after the old one on the same streams, so a later
+                    // recycle ticket waits at least as long as before (W4-RVRECORD 2.3).
+                    if (producerEvent) child->producerEvent = producerEvent;
+                    cur = child;
+                    continue;
+                }
                 if (child->pageId != -1 && child->pageId != pid) {
                     int oldPid = child->pageId;
                     this->pageToTrieNode.erase(oldPid);
@@ -6707,19 +6747,13 @@ namespace fastllm {
             }
 
             child->pageId = pid;
-            child->timestamp = ts;
+            child->timestamp = ensureTimestamp();
             child->producerEvent = producerEvent;
             // 【页的身份，2026-10-05 用户令"直接用业界成熟方案"】留下这一页的页键。
             // 照抄 SGLang `rust/sglang-radix-tree/src/node.rs:166` 的 `pub key: K`
             // （身份挂在节点上，使回收/搬运时能反问"这一页是谁"）。
             // 纯新增写入，不参与任何既有判断 ⇒ 零行为变更。
-            if (this->onRecordPage || this->onRecyclePage) {
-                prefixHash = HashTokenPrefixPage(prefixHash, tokens + i * this->pageLen,
-                                                this->pageLen, extra);
-                child->pageHash = prefixHash;
-            } else {
-                child->pageHash = h;
-            }
+            child->pageHash = publishedHash;
             this->pageTimestamp[pid] = ts;
             this->pageToTrieNode[pid] = child;
 

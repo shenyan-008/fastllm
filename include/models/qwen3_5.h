@@ -10,10 +10,13 @@
 #include "utils/image_embedding_cache.h"
 #include "utils/prefix_cache_page_ledger.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <iostream>
 #include <map>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -29,6 +32,9 @@ namespace fastllm {
     class Qwen3_5Model: public basellm {
     friend class Qwen35PersistentCache;
     std::shared_ptr<Qwen35PersistentCache> persistentPrefixCache;
+    // BP2 model-owned monotonic IDs; enabled counters are observation-only.
+    std::atomic<uint64_t> observabilitySchedulerRoundId{0};
+    std::atomic<uint64_t> observabilityForwardId{0};
     std::mutex capacityObservationMutex;
     std::vector<PagedCacheManager*> capacityObservationManagers;
     public:
@@ -585,20 +591,25 @@ namespace fastllm {
         std::vector<int> SelectDFlashDraftTokens(
                 const float *candidateTopK, const float *selectorHidden,
                 int anchorToken, const GenerationConfig &generationConfig,
-                DFlashContext &context);
+                DFlashContext &context, int draftsPerStep = -1);
         void PrepareDFlashRotary(int device);
         void AppendDFlashTargetHidden(int device, int tokens,
-                                      DFlashContext &context);
+                                      DFlashContext &context,
+                                      std::vector<Data> *capturedHidden = nullptr,
+                                      bool prepared = false);
         std::vector<int> RunDFlashDraft(int device,
                                        const std::vector<int> &devices,
                                        int anchorToken,
                                        const GenerationConfig &generationConfig,
-                                       DFlashContext &context);
+                                       DFlashContext &context,
+                                       bool prepared = false,
+                                       int draftsPerStep = -1);
         std::vector<std::vector<int> > RunDFlashDraftBatch(
                 int device, const std::vector<int> &devices,
                 const std::vector<int> &anchorTokens,
                 const std::vector<const GenerationConfig*> &generationConfigs,
-                const std::vector<DFlashContext*> &contexts);
+                const std::vector<DFlashContext*> &contexts,
+                int draftsPerStep = -1);
         bool HasMtpMoeWeights() const;
         bool CanUseQwen35MTPBatchForward(int draftsPerStep) const;
         bool CanUseQwen35DFlashBatchForward(int draftsPerStep) const;
@@ -682,7 +693,8 @@ namespace fastllm {
                 const std::vector <GenerationConfig> &generationConfigs,
                 std::vector <std::vector <int> > &acceptedTokens,
                 std::vector <std::vector <int> > &nextInputTokens,
-                std::vector <int> &keptInputLens);
+                std::vector <int> &keptInputLens,
+                int draftsPerStepOverride = -1);
         std::vector <int> ForwardFromHiddenStates(
                 int batch,
                 const Data &inputIds,
@@ -695,6 +707,56 @@ namespace fastllm {
                 std::vector <std::vector <float>*> *retLogits,
                 Data &hiddenStates,
                 bool all1);
+    };
+
+    // Default-off CPU policy for homogeneous per-round DFlash speculation.
+    class Qwen35AdaptiveSpecPolicy {
+    public:
+        Qwen35AdaptiveSpecPolicy(int maxDrafts, bool dflash)
+            : enabled_(dflash && maxDrafts > 0 && EnvEnabled()),
+              acceptedPerRowEwma_(1.6),
+              timingMs_({38.6, 48.6, 60.8, 64.5, 73.9, 77.6, 86.3, 89.6}) {}
+        bool Enabled() const { return enabled_; }
+        int Choose(int decodeRows, int maxDrafts) const {
+            const int cap = std::max(0, maxDrafts);
+            if (!enabled_ || decodeRows <= 0 || decodeRows == 1) return cap;
+            // DFlash stays on: never pick zero drafts.
+            const int minK = std::min(1, cap);
+            int bestK = minK;
+            double bestCost = std::numeric_limits<double>::infinity();
+            for (int k = minK; k <= cap; ++k) {
+                const double accepted = k == 0 ? 1.0 :
+                    std::min((double)k + 1.0, std::max(1.0, acceptedPerRowEwma_));
+                const double cost = PredictForwardMs(decodeRows * (k + 1)) /
+                    std::max(1.0, decodeRows * accepted);
+                if (cost < bestCost - 1.0e-9) { bestCost = cost; bestK = k; }
+            }
+            return bestK;
+        }
+        void ObserveAccepted(int draftsPerStep, int decodeRows, int acceptedTotal) {
+            if (!enabled_ || draftsPerStep <= 0 || decodeRows <= 0 || acceptedTotal <= 0) return;
+            const double observed = std::max(1.0, std::min((double)draftsPerStep + 1.0,
+                (double)acceptedTotal / (double)decodeRows));
+            acceptedPerRowEwma_ = 0.75 * acceptedPerRowEwma_ + 0.25 * observed;
+        }
+    private:
+        static bool EnvEnabled() {
+            const char *env = std::getenv("FASTLLM_QWEN35_ADAPTIVE_SPEC");
+            return env != nullptr && env[0] == '1' && env[1] == '\0';
+        }
+        double PredictForwardMs(int totalTokens) const {
+            static const int bucket[8] = {8, 16, 24, 32, 40, 48, 56, 64};
+            if (totalTokens <= bucket[0]) return timingMs_[0] * std::max(1, totalTokens) / bucket[0];
+            if (totalTokens >= bucket[7]) return timingMs_[7] * (double)totalTokens / bucket[7];
+            for (int i = 1; i < 8; ++i) if (totalTokens <= bucket[i]) {
+                const double f = (double)(totalTokens - bucket[i - 1]) / (bucket[i] - bucket[i - 1]);
+                return timingMs_[i - 1] + f * (timingMs_[i] - timingMs_[i - 1]);
+            }
+            return timingMs_[7];
+        }
+        bool enabled_;
+        double acceptedPerRowEwma_;
+        std::array<double, 8> timingMs_;
     };
 }
 

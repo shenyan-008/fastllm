@@ -297,6 +297,10 @@ public:
     virtual int SlotPeak() const = 0;
     virtual uint64_t Pending() const = 0;
     virtual void Stop() = 0;
+    // A-5（2026-10-31，用户批准）：异常/残留清理。丢弃所有**未取回**的条目（不执行拷贝），
+    // 归还本流占用的槽位与暂存预算，并把被丢弃的 ticket 记入 failed_（供 Failed() 查询）。
+    // 用途：失败路径确定性收尾，杜绝"旧 ticket 留在队首、下一笔作业撞上它"的串味。
+    virtual void Reset() = 0;
 };
 std::unique_ptr<D2Stream> CreateD2Stream(D2Stream::EventReady ready, D2Stream::CopyIntoSlot copy,
                                         uint64_t stagingBudgetBytes,

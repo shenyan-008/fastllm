@@ -141,6 +141,9 @@ namespace fastllm {
         std::vector <int> currentTokens;
         std::map <std::string, std::vector <Data*> > multimodalInput;
         std::vector<MultimodalPrefixSpan> multimodalPrefixSpans;
+        // BP3: generated visual features remain request-owned across one-chunk rounds.
+        uint64_t multimodalPrefillGeneration = 0;
+        bool multimodalPrefillEmbeddingsOwned = false;
         std::vector<std::string> prefixCachePageKeys;
         // ---- SSD 持久前缀缓存所需字段（移植自源仓库 basellm.h:47-52）----
         std::vector<int> prefixCachePositionIds;
@@ -181,6 +184,13 @@ namespace fastllm {
         int progressPrefillTokens = 0;
         int progressDecodeTokens = 0;
         NativeGenerationMetrics nativeGeneration;
+        // BP2 scheduler clocks are observation-only and are sampled under the
+        // scheduler dictionary lock; they never participate in admission/cache identity.
+        uint64_t observabilityArrivalNs = 0;
+        uint64_t observabilityEnqueueNs = 0;
+        uint64_t observabilityReadyNs = 0;
+        uint64_t observabilitySafeBoundaryNs = 0;
+        uint64_t observabilityAdmitNs = 0;
         // Shared so RemoveHandle can sample after this object is destroyed.
         std::shared_ptr<RequestResourceLedger> resourceLedger;
         uint64_t nativeRequestGeneration = 0;

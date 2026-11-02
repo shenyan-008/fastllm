@@ -1114,6 +1114,15 @@ if (UNIT_TEST)
         add_test(NAME disk_prefix_coordinator_contract COMMAND disk_prefix_coordinator_contract_test)
         set_tests_properties(disk_prefix_coordinator_contract PROPERTIES TIMEOUT 60)
 
+        # A-5（2026-10-31）：D2 流水"一张单只搬一次 + 残留清理"的离线判据。
+        add_executable(d2_copy_terminal_test
+            test/basic/test_d2_copy_terminal.cpp
+            src/utils/disk_prefix_write_coordinator.cpp)
+        target_include_directories(d2_copy_terminal_test PRIVATE include)
+        target_link_libraries(d2_copy_terminal_test PRIVATE OpenSSL::Crypto Threads::Threads)
+        add_test(NAME d2_copy_terminal COMMAND d2_copy_terminal_test)
+        set_tests_properties(d2_copy_terminal PROPERTIES TIMEOUT 60)
+
         # v4 存储核心：真实写盘、断电恢复、索引重建、空间回收（纯 CPU）。
         add_executable(disk_prefix_store_test test/basic/test_disk_prefix_store_v4.cpp
             src/utils/disk_prefix_write_coordinator.cpp

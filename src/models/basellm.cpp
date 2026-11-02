@@ -98,11 +98,22 @@ namespace fastllm {
             m.firstTokenReported = true;
         }
         if (context->isEnding && !m.finishedReported) {
-            FastllmEvent("output", context->requestId, "native_generation_summary",
-                         "generated_tokens=%llu prefill_generated_tokens=%llu native_decode_tokens=%llu "
-                         "counter_source=committed_output_queue native_rate_available=%d native_average_tokens_s=%.3f",
-                         (unsigned long long)m.generatedTokens, (unsigned long long)m.prefillGeneratedTokens,
-                         (unsigned long long)m.decodeTokens, m.HasDecodeRate() ? 1 : 0, m.DecodeTokensPerSecond());
+            if (FastllmObservabilityDebugEnabled()) {
+                FastllmEvent("output", context->requestId, "native_generation_summary",
+                             "generated_tokens=%llu prefill_generated_tokens=%llu native_decode_tokens=%llu "
+                             "counter_source=committed_output_queue native_rate_available=%d native_average_tokens_s=%.3f "
+                             "dflash_steps=%llu dflash_accepted_total=%llu dflash_accept_mean=%.3f",
+                             (unsigned long long)m.generatedTokens, (unsigned long long)m.prefillGeneratedTokens,
+                             (unsigned long long)m.decodeTokens, m.HasDecodeRate() ? 1 : 0, m.DecodeTokensPerSecond(),
+                             (unsigned long long)m.dflashSteps, (unsigned long long)m.dflashAcceptedTotal,
+                             m.DFlashAcceptMean());
+            } else {
+                FastllmEvent("output", context->requestId, "native_generation_summary",
+                             "generated_tokens=%llu prefill_generated_tokens=%llu native_decode_tokens=%llu "
+                             "counter_source=committed_output_queue native_rate_available=%d native_average_tokens_s=%.3f",
+                             (unsigned long long)m.generatedTokens, (unsigned long long)m.prefillGeneratedTokens,
+                             (unsigned long long)m.decodeTokens, m.HasDecodeRate() ? 1 : 0, m.DecodeTokensPerSecond());
+            }
             m.finishedReported = true;
         }
     }
@@ -586,7 +597,11 @@ namespace fastllm {
 
     int ResponseContextDict::CreateHandle() {
         locker.lock();
-        int newId = 0;
+        // 0 means "no request" across the codebase (CommitIdentity::Valid()
+        // requires a non-zero requestId; qwen3_5.cpp treats <=0 as unset).
+        // Allocating from 0 made the first request permanently unidentifiable,
+        // so its checkpoint identity was rejected as identity_missing.
+        int newId = 1;
         while (dicts.find(newId) != dicts.end()) {
             newId++;
         }

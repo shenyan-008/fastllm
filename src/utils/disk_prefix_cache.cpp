@@ -730,6 +730,35 @@ void FaultPoint(const char *name) {
 thread_local std::string startupManifest;
 } // namespace
 
+DiskPrefixCache::RestoreFailureClass DiskPrefixCache::ClassifyRestoreFailure(const std::string &error) {
+    const auto has = [&](const char *code) {
+        const std::string value(code);
+        return error == value || error.rfind(value + ":", 0) == 0 || error.rfind(value + " ", 0) == 0;
+    };
+    static const char *const stored[] = {
+        "cache_record_header_crc", "cache_record_header", "cache_short_read",
+        "cache_record_checksum", "cache_object_checksum", "cache_object_bounds",
+        "cache_object_location", "cache_record_bounds", "missing_cache_record",
+        "cache_state_json", "cache_metadata_descriptor", "v4_object_mismatch",
+        "v4_object_size", "v4_root_object", "v4_block_count", "v4_block_object",
+        "v4_block_chain_mismatch", "v4_block_content_mismatch", "v4_block_missing",
+        "v4_block_parent_missing", "v4_object_missing"};
+    for (const char *code : stored) if (has(code)) return RestoreFailureClass::STORED_REPRESENTATION;
+    static const char *const logical[] = {
+        "ssd_checkpoint_identity", "ssd_import_identity_mismatch",
+        "ssd_import_identity_short_context", "layout", "dtype", "provenance",
+        "page_alignment", "state_descriptor", "runtime_layout",
+        "prefix_provenance_key", "parent_failed_or_quarantined"};
+    for (const char *code : logical) if (has(code)) return RestoreFailureClass::LOGICAL;
+    static const char *const operational[] = {
+        "ssd_restore_cancelled_or_timeout", "ssd_read_cancelled", "cache_busy",
+        "capacity_unavailable", "v4_root_missing", "v4_block_chunk_missing",
+        "v4_actor_stopping", "v4_checkpoint_pinned", "v4_corrupt_retire_gate_missing",
+        "v4_checkpoint_busy", "v4_control_uncommitted_tail", "EIO"};
+    for (const char *code : operational) if (has(code)) return RestoreFailureClass::OPERATIONAL;
+    return RestoreFailureClass::UNKNOWN;
+}
+
 struct DiskPrefixCache::Impl {
     fs::path root,base,containers,dbPath;
     std::string identity,family;
@@ -739,6 +768,7 @@ struct DiskPrefixCache::Impl {
     std::shared_ptr<DiskPrefixV4Store> v4;
     std::shared_ptr<void> eraseObserver;
     std::shared_ptr<void> reclaimPredicate;
+    std::shared_ptr<void> corruptRetirePredicate;
     std::atomic<bool> healthy{true},stopping{false},needsMaintenance{false};
     std::thread maintenance;
     std::mutex maintenanceMutex;
@@ -2477,6 +2507,19 @@ void DiskPrefixCache::SetCheckpointReclaimPredicate(CheckpointReclaimPredicate p
     impl->reclaimPredicate=predicate
         ? impl->v4->ObserveCheckpointReclaims(std::move(predicate)) : nullptr;
 }
+void DiskPrefixCache::SetCheckpointCorruptRetirePredicate(CheckpointCorruptRetirePredicate predicate) {
+    if (!impl->v4Mode || !impl->v4) {
+        impl->corruptRetirePredicate.reset();
+        return;
+    }
+    impl->corruptRetirePredicate = predicate
+        ? impl->v4->ObserveCheckpointCorruptRetires(std::move(predicate)) : nullptr;
+}
+bool DiskPrefixCache::RetireCorruptCheckpoint(const std::string &key, const std::string &identity,
+                                               const std::string &confirmedReason, std::string &error) {
+    if (!impl->v4Mode || !impl->v4) { error = "v4_mode_required"; return false; }
+    return impl->v4->RetireCorruptCheckpoint(key, identity, confirmedReason, error);
+}
 void DiskPrefixCache::PutMetadata(const std::string &key,const Json &value) {
     Check(!key.empty() && key.size()<=1024 && value.is_object(),"invalid_cache_metadata");
     if (impl->v4Mode) {
@@ -2881,6 +2924,7 @@ struct DiskPrefixV4Store::Impl {
         std::mutex mutex;
         std::map<uint64_t, std::function<void(const std::string &, const std::string &)>> callbacks;
         std::map<uint64_t, DiskPrefixCache::CheckpointReclaimPredicate> predicates;
+        std::map<uint64_t, DiskPrefixCache::CheckpointCorruptRetirePredicate> corruptPredicates;
     };
     std::shared_ptr<PinState> pins = std::make_shared<PinState>();
     std::shared_ptr<ObserverState> observers = std::make_shared<ObserverState>();
@@ -2916,6 +2960,22 @@ struct DiskPrefixV4Store::Impl {
                 if (predicate && !predicate(key, identity)) return false;
             } catch (...) {
                 // A failed safety observer must fail closed.
+                return false;
+            }
+        }
+        return true;
+    }
+    bool CorruptRetireAllowed(const std::string &key, const std::string &identity) const {
+        std::vector<DiskPrefixCache::CheckpointCorruptRetirePredicate> predicates;
+        {
+            std::lock_guard<std::mutex> lock(observers->mutex);
+            for (const auto &entry : observers->corruptPredicates) predicates.push_back(entry.second);
+        }
+        if (predicates.empty()) return false;
+        for (const auto &predicate : predicates) {
+            try {
+                if (predicate && !predicate(key, identity)) return false;
+            } catch (...) {
                 return false;
             }
         }
@@ -6148,7 +6208,8 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                 if (!item.ok) {
                     std::fprintf(stderr, "[Prefix SSD] v4 object unreadable: hash=%s error=%s.\n",
                                  item.hash.c_str(), item.error.c_str());
-                    error = item.error == "ssd_read_cancelled" ? item.error : missing;
+                    error = item.error == "ssd_read_cancelled" ? item.error :
+                        (!item.error.empty() ? item.error : missing);
                     return false;
                 }
                 if (outHashes != nullptr) outHashes->push_back(item.hash);
@@ -7963,6 +8024,70 @@ bool DiskPrefixV4Store::Compact(std::string &error) {
     return impl->RunActor([&] { return CompactLocked(error); }, error);
 }
 
+bool DiskPrefixV4Store::RetireCorruptCheckpoint(const std::string &key,
+                                                   const std::string &identity,
+                                                   const std::string &confirmedReason,
+                                                   std::string &error) {
+    error.clear();
+    if (key.empty() || !prefix_v4::IsDigest(identity)) { error = "v4_checkpoint_argument"; return false; }
+    if (DiskPrefixCache::ClassifyRestoreFailure(confirmedReason) !=
+        DiskPrefixCache::RestoreFailureClass::STORED_REPRESENTATION) {
+        error = "v4_corruption_retire_requires_confirmed_failure";
+        return false;
+    }
+    return impl->RunActor([&] {
+        error.clear();
+        Impl::RootLocks locks;
+        if (!impl->AcquireLocks(locks, false, false, error)) return false;
+        bool accountingOk = true;
+        {
+            std::lock_guard<std::mutex> pinLock(impl->pins->mutex);
+            if (!impl->CorruptRetireAllowed(key, identity)) {
+                error = "v4_corrupt_retire_gate_missing";
+                return false;
+            }
+            if (impl->IsPinnedLocked(key, identity)) {
+                error = "v4_checkpoint_pinned";
+                return false;
+            }
+            std::unique_ptr<Lease> rootLease;
+            try { rootLease.reset(new Lease(impl->RootLeasePath(key, identity), LOCK_EX | LOCK_NB)); }
+            catch (const std::exception &) { error = "v4_checkpoint_busy"; return false; }
+            Statement sameKey(impl->database->value,
+                             "SELECT identity FROM roots WHERE key=? AND live=1 ORDER BY sequence DESC LIMIT 1");
+            sameKey.Text(1, key);
+            if (sameKey.Row() && sameKey.Text(0) != identity) {
+                error = "v4_checkpoint_identity_mismatch";
+                return false;
+            }
+            Statement query(impl->database->value,
+                            "SELECT 1 FROM roots WHERE identity=? AND key=? AND live=1 LIMIT 1");
+            query.Text(1, identity); query.Text(2, key);
+            if (!query.Row()) { error = "v4_root_missing"; return false; }
+            prefix_v4::EraseRecord erase;
+            erase.sequence = impl->sequence + 1; erase.key = key; erase.identity = identity;
+            const std::vector<char> bytes = EncodeErase(erase);
+            if (!impl->AppendLiveRecord(kRecordErase, ++impl->sequence,
+                                        std::string(bytes.data(), bytes.size()), nullptr, error)) {
+                --impl->sequence;
+                return false;
+            }
+            Statement retire(impl->database->value,
+                             "UPDATE roots SET live=0 WHERE identity=? AND key=? AND live=1");
+            retire.Text(1, identity); retire.Text(2, key); retire.Run();
+            impl->SetMeta("sequence", std::to_string(impl->sequence));
+            impl->RefreshLogWatermark();
+            std::string accountingError;
+            if (!impl->RecomputeLiveBytesForQuota(accountingError)) {
+                error = accountingError.empty() ? "v4_live_accounting" : accountingError;
+                accountingOk = false;
+            }
+        }
+        impl->NotifyCheckpointErased(key, identity);
+        return accountingOk;
+    }, error);
+}
+
 std::shared_ptr<void> DiskPrefixV4Store::PinCheckpoint(const std::string &key,
                                                        const std::string &identity,
                                                        std::string &error,
@@ -8054,6 +8179,28 @@ std::shared_ptr<void> DiskPrefixV4Store::ObserveCheckpointReclaims(
             if (auto observers = value->observers.lock()) {
                 std::lock_guard<std::mutex> lock(observers->mutex);
                 observers->predicates.erase(value->id);
+            }
+            delete value;
+        }
+    });
+    return std::static_pointer_cast<void>(guard);
+}
+
+std::shared_ptr<void> DiskPrefixV4Store::ObserveCheckpointCorruptRetires(
+        DiskPrefixCache::CheckpointCorruptRetirePredicate predicate) {
+    if (!predicate) return nullptr;
+    uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(impl->observers->mutex);
+        id = impl->observers->next++;
+        impl->observers->corruptPredicates.emplace(id, std::move(predicate));
+    }
+    struct Guard { std::weak_ptr<Impl::ObserverState> observers; uint64_t id; };
+    auto guard = std::shared_ptr<Guard>(new Guard{impl->observers, id}, [](Guard *value) {
+        if (value != nullptr) {
+            if (auto observers = value->observers.lock()) {
+                std::lock_guard<std::mutex> lock(observers->mutex);
+                observers->corruptPredicates.erase(value->id);
             }
             delete value;
         }
