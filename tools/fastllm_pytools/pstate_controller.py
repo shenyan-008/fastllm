@@ -461,23 +461,31 @@ class PStateController:
             self._last_activity = time.monotonic()
             self._activity_generation += 1
             self._idle_since = None
-        if self._mode == "idle":
-            self._set_mode("active")
+        # Taking the mode lock waits out an idle switch already in flight, which
+        # would otherwise leave the GPUs in P8 under this request.
+        with self._mode_lock:
+            if self._mode == "idle":
+                self._apply_mode("active")
 
     def _set_mode(self, mode: str) -> None:
         with self._mode_lock:
-            if self._mode == mode:
-                return
-            if self._backend is None:
-                raise RuntimeError("P-State backend is not initialized")
-            pstate = self.pstate_for_mode(mode)
-            self._backend.set_pstate(pstate)
-            self._mode = mode
-            if not self._ready or _observability_mode() == "off":
-                logger.info("FastLLM P-State mode=%s pstate=%s", mode, pstate)
-            else:
-                logger.info(self._structured_event(
-                    "pstate_mode", "mode=%s pstate=%s" % (mode, pstate)))
+            self._apply_mode(mode)
+
+    def _apply_mode(self, mode: str) -> None:
+        """Caller holds _mode_lock."""
+
+        if self._mode == mode:
+            return
+        if self._backend is None:
+            raise RuntimeError("P-State backend is not initialized")
+        pstate = self.pstate_for_mode(mode)
+        self._backend.set_pstate(pstate)
+        self._mode = mode
+        if not self._ready or _observability_mode() == "off":
+            logger.info("FastLLM P-State mode=%s pstate=%s", mode, pstate)
+        else:
+            logger.info(self._structured_event(
+                "pstate_mode", "mode=%s pstate=%s" % (mode, pstate)))
 
     def _run(self) -> None:
         while not self._stop.wait(self.config.poll_s):
@@ -509,6 +517,9 @@ class PStateController:
             last_activity = self._last_activity
             idle_since = self._idle_since
             activity_generation = self._activity_generation
+        # Do not depend on the utilization read below: it can fail under load.
+        if active > 0 and self._mode == "idle":
+            self._set_mode("active")
 
         util = self._query_gpu_utilization()
         if util is None:
@@ -535,15 +546,18 @@ class PStateController:
         if now - idle_since >= self.config.confirm_s:
             # A request can arrive while the GPU query is running. Recheck the
             # activity generation before changing the mode so an old poll
-            # cannot undo a just-completed idle->active notification.
-            with self._activity_lock:
-                if (
-                    activity_generation != self._activity_generation
-                    or self._idle_since is None
-                    or time.monotonic() - self._last_activity < self.config.idle_timeout_s
-                ):
-                    return
-            self._set_mode("idle")
+            # cannot undo a just-completed idle->active notification. The mode
+            # lock spans the recheck and the switch, as notify_request reads
+            # the mode under it after publishing its activity.
+            with self._mode_lock:
+                with self._activity_lock:
+                    if (
+                        activity_generation != self._activity_generation
+                        or self._idle_since is None
+                        or time.monotonic() - self._last_activity < self.config.idle_timeout_s
+                    ):
+                        return
+                self._apply_mode("idle")
 
     def _fetch_metrics(self) -> dict[str, float] | None:
         try:
