@@ -5058,6 +5058,12 @@ namespace fastllm {
             }
         }
 
+        // Defined with the staging budget further down; declared here because a
+        // staged capture can still be reading a slot on the device's producer
+        // stream when this path rewrites that slot on the caller stream.
+        static bool Qwen35StateStageEnabled();
+        static void Qwen35StateStageAwaitProducer(int device);
+
         static bool Qwen35AttachLinearSlot(
                 Data &cache,
                 PagedCacheManager *manager,
@@ -5094,6 +5100,14 @@ namespace fastllm {
                 manager->Pick(pickedPages);
             }
 
+            // Both writes below run on the caller stream, so neither is ordered
+            // against a capture copy still queued on this device's producer
+            // stream for the slot being reused.
+            if (Qwen35StateStageEnabled()) {
+                const int slotDevice = cache.dataDeviceIds.empty() ?
+                    FastllmCudaGetDevice() : cache.dataDeviceIds[0];
+                Qwen35StateStageAwaitProducer(slotDevice);
+            }
             if (oldPtr != nullptr && oldPtr != slotPtr && oldBytes == slotBytes &&
                 cache.dataDevice == DataDevice::CUDA) {
                 FastllmCudaCopyFromDeviceToDevice(slotPtr, oldPtr, slotBytes);
@@ -5709,39 +5723,78 @@ namespace fastllm {
             if (!pool) pool = std::make_shared<fastllm::qwen35_state_stage::Pool>();
             return pool;
         }
+        static void *Qwen35StateStageEnsureReaderEvent(int device) {
+            auto &gate = fastllm::qwen35_state_stage::GlobalReaderGate();
+            void *existing = gate.For(device);
+            if (existing != nullptr) return existing;
+            const int previous = FastllmCudaGetDevice();
+            FastllmCudaSetDevice(device);
+            void *created = FastllmCudaEventCreate();
+            FastllmCudaSetDevice(previous);
+            if (created == nullptr) return nullptr;
+            void *adopted = gate.Adopt(device, created);
+            if (adopted != created) FastllmCudaEventDestroy(created);
+            return adopted;
+        }
+        static void Qwen35StateStageAwaitProducer(int device) {
+            void *event = fastllm::qwen35_state_stage::GlobalReaderGate().For(device);
+            if (event != nullptr) FastllmCudaEventSynchronize(event);
+        }
+        // Capture runs on the scheduler thread; the copy enqueue inside it runs on
+        // the producer workers. A capture must never re-enter that fan-out.
+        static bool &Qwen35StateStageDispatching() {
+            static thread_local bool dispatching = false;
+            return dispatching;
+        }
         struct Qwen35StateStageCudaOwner {
-            struct Entry { int device; void *buffer; void *event; };
-            std::vector<Entry> entries;
+            std::shared_ptr<fastllm::qwen35_state_stage::Arena> arena;
+            std::vector<std::pair<int, std::pair<size_t, size_t> > > spans;
             ~Qwen35StateStageCudaOwner() {
-                const int previous = FastllmCudaGetDevice();
-                for (const auto &entry : entries) {
-                    FastllmCudaSetDevice(entry.device);
-                    if (entry.event != nullptr) FastllmCudaEventSynchronize(entry.event);
-                    else FastllmCudaSyncCurrentThreadStream();
-                    if (entry.event != nullptr) FastllmCudaEventDestroy(entry.event);
-                    if (entry.buffer != nullptr) FastllmCudaFree(entry.buffer);
+                // The D2D copies were enqueued on each device's producer stream;
+                // a span may only return to the arena once they have finished.
+                for (const auto &span : spans) {
+                    void *event = fastllm::qwen35_state_stage::GlobalReaderGate().For(span.first);
+                    if (event != nullptr) FastllmCudaEventSynchronize(event);
+                    if (arena) arena->Release(span.first, span.second.first, span.second.second);
                 }
-                FastllmCudaSetDevice(previous);
             }
         };
+        static size_t Qwen35StateStageAlignBytes(size_t bytes) {
+            return fastllm::qwen35_state_stage::Arena::Align(bytes);
+        }
         static size_t Qwen35StateStageCreditBytes(long long available) {
             const char *text = std::getenv("FASTLLM_QWEN35_STATE_STAGE_LIMIT_MB");
             const long long configured = text ? std::atoll(text) : 0;
             if (available <= 0) return 0;
             if (configured > 0) return std::min<size_t>(size_t(configured) << 20, size_t(available));
-            return std::min<size_t>(size_t(128) << 20, size_t(available) / 8);
+            // 8 rows x 3072 tokens need 8 x 18.94 MiB of linear state per TP
+            // device and 8 x 40..60 MiB of draft KV on the draft device. The old
+            // 128 MiB cap (divided by 8 again) refused that case outright, and a
+            // refused capture is a 46 ms synchronous copy on the compute thread.
+            return std::min<size_t>(size_t(512) << 20, size_t(available));
         }
         static void Qwen35StateStageInitBudget(const Qwen3_5Model *model,
                                                 const std::vector<int> &devices) {
             if (!Qwen35StateStageEnabled()) return;
             auto pool = Qwen35StateStagePoolFor(model);
-            if (pool->HasLimits()) return;
+            auto arena = pool->ArenaRef();
+            // Warmup only knows the TP forward devices. The standalone DFlash
+            // draft GPU first owns staged state at capture time, so a device
+            // without a limit (or without an arena) must enter configuration
+            // here instead of being refused by Pool::TryReserve forever.
+            bool unconfigured = false;
+            for (int device : devices)
+                if (!pool->HasLimit(device) || !arena->HasBase(device)) {
+                    unconfigured = true; break;
+                }
+            if (!unconfigured) return;
             const auto freeBytes = FastllmCudaGetFreeSizes();
             const auto totalBytes = FastllmCudaGetTotalSizes();
             std::map<int, size_t> limits;
             for (int device : devices) {
                 if (device < 0 || device >= (int)freeBytes.size() ||
                     device >= (int)totalBytes.size()) continue;
+                if (pool->HasLimit(device) && arena->HasBase(device)) continue;
                 const long long reserved = (long long)(totalBytes[device] *
                     (1.0 - GetGpuMemRatio()));
                 const long long serving = model->GetAutoWarmupCudaServingReserveBytes(device);
@@ -5753,9 +5806,25 @@ namespace fastllm {
                     "[Prefix SSD] qwen35-state-stage: gpu=%d ratio=%.3f free=%lld total=%lld "
                     "reserved=%lld serving_reserve=%lld credit_bytes=%zu default_credit_mb=%d enabled=1.\n",
                     device, GetGpuMemRatio(), freeBytes[device], totalBytes[device], reserved,
-                    serving, credit, 128);
+                    serving, credit, 512);
             }
             pool->Configure(limits);
+            // Preallocate the arena once per device, so a capture only
+            // sub-allocates memory the budget already owns.
+            const int previous = FastllmCudaGetDevice();
+            for (const auto &entry : limits) {
+                if (entry.second == 0 || arena->HasBase(entry.first)) continue;
+                FastllmCudaSetDevice(entry.first);
+                void *base = FastllmCudaMalloc(entry.second);
+                if (base == nullptr) {
+                    std::fprintf(stderr,
+                        "[Prefix SSD] qwen35-state-stage: gpu=%d arena_alloc_failed bytes=%zu "
+                        "fallback=sync.\n", entry.first, entry.second);
+                    continue;
+                }
+                arena->Adopt(entry.first, base, entry.second);
+            }
+            FastllmCudaSetDevice(previous);
         }
         static void Qwen35StateStageClose(const Qwen3_5Model *model) {
             std::lock_guard<std::mutex> lock(Qwen35StateStagePoolsMutex());
@@ -5764,6 +5833,7 @@ namespace fastllm {
         }
 #else
         static bool Qwen35StateStageEnabled() { return false; }
+        static void Qwen35StateStageAwaitProducer(int) {}
         static void Qwen35StateStageInitBudget(const Qwen3_5Model *, const std::vector<int> &) {}
         static void Qwen35StateStageClose(const Qwen3_5Model *) {}
 #endif
@@ -5786,14 +5856,25 @@ namespace fastllm {
                 copyGeneration, cacheIdentity);
         }
 
-        static bool Qwen35SnapshotStageCaches(const Qwen3_5Model *model,
+        static bool Qwen35SnapshotStageCaches(Qwen3_5Model *model,
                 const std::vector<std::pair<const Data*, Qwen35LinearPrefixSnapshotCache*> > &caches,
                 Qwen35LinearPrefixSnapshot &snapshot,
-                const std::vector<fastllm::qwen35_state_stage::Piece> &extraPieces) {
+                const std::vector<fastllm::qwen35_state_stage::Piece> &extraPieces,
+                std::string *fallbackReason) {
 #ifndef USE_CUDA
-            (void)model; (void)caches; (void)snapshot; (void)extraPieces; return false;
+            (void)model; (void)caches; (void)snapshot; (void)extraPieces;
+            (void)fallbackReason; return false;
 #else
             if (!Qwen35StateStageEnabled()) return false;
+            // Every refusal falls back to the synchronous path with a reason; a
+            // capture is never dropped.
+            auto refuse = [&](const char *reason) {
+                if (fallbackReason) *fallbackReason = reason;
+                std::fprintf(stderr, "[Prefix SSD] qwen35-state-stage: capture_refused "
+                    "reason=%s tokens=%d fallback=sync.\n", reason, snapshot.cachedLen);
+                return false;
+            };
+            if (Qwen35StateStageDispatching()) return refuse("reentrant_dispatch");
             std::map<int, size_t> needs;
             std::vector<fastllm::qwen35_state_stage::Piece> planned;
             auto append = [&](const Data &source, Data &destination, bool &valid) {
@@ -5821,7 +5902,8 @@ namespace fastllm {
                 piece.linear = source.isLinearAttention;
                 piece.transposed = source.isLinearAttentionTransposed;
                 piece.cacheUid = source.cacheUid; piece.name = source.name;
-                needs[device] += piece.bytes; planned.push_back(std::move(piece));
+                needs[device] += Qwen35StateStageAlignBytes(piece.bytes);
+                planned.push_back(std::move(piece));
                 return true;
             };
             for (const auto &entry : caches) {
@@ -5851,48 +5933,137 @@ namespace fastllm {
                      extra.sourceStrideBytes < extra.rowBytes ||
                      extra.rowBytes * (size_t)extra.rows != extra.bytes)) return false;
                 planned.push_back(extra);
-                needs[extra.device] += extra.bytes;
+                needs[extra.device] += Qwen35StateStageAlignBytes(extra.bytes);
             }
             std::vector<int> devices;
             for (const auto &entry : needs) devices.push_back(entry.first);
             Qwen35StateStageInitBudget(model, devices);
             auto pool = Qwen35StateStagePoolFor(model);
+            auto arena = pool->ArenaRef();
+            for (int device : devices)
+                if (!arena->HasBase(device)) return refuse("arena_missing");
             fastllm::qwen35_state_stage::Identity identity;
             identity.requestId = (uint64_t)std::max(0, snapshot.requestId);
             std::shared_ptr<fastllm::qwen35_state_stage::Ticket> ticket;
-            if (pool->TryReserve(needs, identity, ticket) != fastllm::qwen35_state_stage::Result::Granted)
-                return false;
+            const auto reserved = pool->TryReserve(needs, identity, ticket);
+            if (reserved != fastllm::qwen35_state_stage::Result::Granted) {
+                switch (reserved) {
+                    case fastllm::qwen35_state_stage::Result::PoolFull: return refuse("arena_full");
+                    case fastllm::qwen35_state_stage::Result::TooLarge: return refuse("credit_too_large");
+                    case fastllm::qwen35_state_stage::Result::Retry: return refuse("credit_busy");
+                    case fastllm::qwen35_state_stage::Result::Closed: return refuse("pool_closed");
+                    default: return refuse("reserve_failed");
+                }
+            }
             ticket->stageBytes = needs;
             auto owner = std::make_shared<Qwen35StateStageCudaOwner>();
+            owner->arena = arena;
+            for (const auto &span : ticket->arenaSpans) owner->spans.push_back(span);
             ticket->pieces = std::move(planned); ticket->owner = owner;
             const int previous = FastllmCudaGetDevice();
-            const auto enqueueStart = std::chrono::steady_clock::now();
-            try {
-                for (auto &piece : ticket->pieces) {
-                    FastllmCudaSetDevice(piece.device);
-                    piece.deviceBuffer = FastllmCudaMalloc(piece.bytes);
-                    if (!piece.deviceBuffer) return false;
-                    owner->entries.push_back({piece.device, piece.deviceBuffer, nullptr});
-                    if (piece.compactSource) {
-                        if (piece.rows <= 0 || piece.rowBytes == 0 ||
-                            piece.sourceStrideBytes < piece.rowBytes ||
-                            piece.rowBytes * (size_t)piece.rows != piece.bytes) return false;
-                        if (!FastllmCudaMemcpy2DDeviceToDeviceAsyncCurrentThread(
-                                piece.deviceBuffer, piece.rowBytes, piece.source,
-                                piece.sourceStrideBytes, piece.rowBytes, (size_t)piece.rows)) return false;
-                    } else if (!FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
-                            piece.deviceBuffer, const_cast<void *>(piece.source), piece.bytes)) return false;
-                    piece.readyEvent = FastllmCudaEventCreate();
-                    if (!piece.readyEvent) return false;
-                    owner->entries.back().event = piece.readyEvent;
-                    FastllmCudaEventRecordCurrentThread(piece.readyEvent);
-                }
-                ticket->d2dEnqueueNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - enqueueStart).count();
-            } catch (...) {
-                FastllmCudaSetDevice(previous); ticket->owner.reset(); throw;
+            // Rank 0 of the TP forward reuses the caller PTDS; ranks 1..n run on
+            // the persistent workers. A device whose producer is a worker must be
+            // served by that worker, exactly like the paged-page producer events
+            // (Qwen35PersistentCache: "Record on the actual persistent TP
+            // producers, not an unrelated scheduler-thread stream on the same
+            // device"). The standalone DFlash draft GPU runs inline on the
+            // scheduler (RunDFlashLmHead on draftDevices.size() == 1), so it stays
+            // on the caller path.
+            std::vector<int> callerDevices;
+            bool anyWorkerOwned = false;
+            for (const auto &span : ticket->arenaSpans) {
+                const int device = span.first;
+                const bool workerOwned = model->Qwen35StageWorkerGroup().HasWorkers() &&
+                    std::find(model->Qwen35StagePreparedDevices().begin(),
+                              model->Qwen35StagePreparedDevices().end(),
+                              device) != model->Qwen35StagePreparedDevices().end();
+                if (workerOwned) anyWorkerOwned = true;
+                else callerDevices.push_back(device);
             }
+            std::vector<uint64_t> enqueueNs(devices.size(), 0);
+            // Enqueue on the stream that writes this device's state, so the copy
+            // is ordered after the kernels that produced it and before the next
+            // forward overwrites it. One event per device, recorded after that
+            // device's last copy: every copy for a device is FIFO on one stream.
+            auto enqueueOnDevice = [&](int device) {
+                FastllmCudaSetDevice(device);
+                void *base = arena->Base(device);
+                const size_t spanOffset = ticket->arenaSpans[device].first;
+                // Keep the per-device event a true barrier for both consumers: a
+                // capture issued earlier on another producer stream (a re-prepared
+                // worker group) must still be ordered before this record, so wait
+                // on the previous record before overwriting it (pattern: 2264-2267).
+                void *previousEvent = fastllm::qwen35_state_stage::GlobalReaderGate().For(device);
+                if (previousEvent != nullptr)
+                    FastllmCudaCurrentThreadStreamWaitEvent(previousEvent);
+                void *readyEvent = Qwen35StateStageEnsureReaderEvent(device);
+                const auto start = std::chrono::steady_clock::now();
+                bool ok = readyEvent != nullptr && base != nullptr;
+                size_t cursor = 0;
+                for (auto &piece : ticket->pieces) {
+                    if (!ok) break;
+                    if (piece.device != device) continue;
+                    if (piece.compactSource && (piece.rows <= 0 || piece.rowBytes == 0 ||
+                            piece.sourceStrideBytes < piece.rowBytes ||
+                            piece.rowBytes * (size_t)piece.rows != piece.bytes)) {
+                        ok = false; break;
+                    }
+                    piece.arenaOffset = spanOffset + cursor;
+                    piece.arenaReservedBytes = Qwen35StateStageAlignBytes(piece.bytes);
+                    piece.deviceBuffer = (uint8_t *)base + piece.arenaOffset;
+                    if (piece.compactSource) {
+                        ok = FastllmCudaMemcpy2DDeviceToDeviceAsyncCurrentThread(
+                            piece.deviceBuffer, piece.rowBytes, piece.source,
+                            piece.sourceStrideBytes, piece.rowBytes, (size_t)piece.rows);
+                    } else {
+                        ok = FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+                            piece.deviceBuffer, const_cast<void *>(piece.source), piece.bytes);
+                    }
+                    if (!ok) break;
+                    cursor += piece.arenaReservedBytes;
+                }
+                // Record even on failure: the span is released through the owner,
+                // which must not return memory with a copy still in flight.
+                if (readyEvent != nullptr) FastllmCudaEventRecordCurrentThread(readyEvent);
+                const size_t rank = (size_t)(std::find(devices.begin(), devices.end(), device) -
+                                             devices.begin());
+                if (rank < enqueueNs.size())
+                    enqueueNs[rank] = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - start).count();
+                return ok;
+            };
+            bool enqueued = true;
+            if (anyWorkerOwned) {
+                // Run the full prepared device list: the group's rank 0 is the
+                // caller, every other rank is that device's persistent worker. A
+                // partial list would move the caller off the device it owns.
+                const std::vector<int> &prepared = model->Qwen35StagePreparedDevices();
+                std::vector<char> rankOk(prepared.size(), 0);
+                std::vector<std::exception_ptr> errors(prepared.size());
+                Qwen35StateStageDispatching() = true;
+                try {
+                    model->Qwen35StageWorkerGroup().RunWithCaller(prepared,
+                        [&](int rank) {
+                            const int device = prepared[rank];
+                            if (ticket->arenaSpans.find(device) == ticket->arenaSpans.end()) return;
+                            rankOk[rank] = enqueueOnDevice(device) ? 1 : 0;
+                        }, errors);
+                } catch (...) {
+                    Qwen35StateStageDispatching() = false;
+                    FastllmCudaSetDevice(previous);
+                    throw;
+                }
+                Qwen35StateStageDispatching() = false;
+                for (size_t i = 0; i < errors.size(); ++i) {
+                    if (ticket->arenaSpans.find(prepared[i]) == ticket->arenaSpans.end()) continue;
+                    if (errors[i] || !rankOk[i]) enqueued = false;
+                }
+            }
+            for (int device : callerDevices)
+                if (!enqueueOnDevice(device)) enqueued = false;
             FastllmCudaSetDevice(previous);
+            if (!enqueued) return refuse("copy_failed");
+            for (uint64_t ns : enqueueNs) ticket->d2dEnqueueNs += ns;
             snapshot.stateStageBytes = ticket->stageBytes;
             snapshot.stateStageD2DEnqueueNs = ticket->d2dEnqueueNs;
             if (!fastllm::qwen35_state_stage::MarkEnqueued(ticket) ||
@@ -5912,13 +6083,21 @@ namespace fastllm {
             const int previous = FastllmCudaGetDevice();
             const auto materializeStart = std::chrono::steady_clock::now();
             try {
+                int syncedDevice = -1;
                 for (auto &piece : ticket->pieces) {
                     FastllmCudaSetDevice(piece.device);
                     const auto readyStart = std::chrono::steady_clock::now();
-                    if (piece.readyEvent) {
-                        FastllmCudaEventSynchronize(piece.readyEvent);
-                        ticket->readyWaitNs += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now() - readyStart).count();
+                    if (piece.device != syncedDevice) {
+                        // Every copy for a device is FIFO on that device's producer
+                        // stream, so one synchronisation covers all its pieces.
+                        syncedDevice = piece.device;
+                        void *readyEvent =
+                            fastllm::qwen35_state_stage::GlobalReaderGate().For(piece.device);
+                        if (readyEvent != nullptr) {
+                            FastllmCudaEventSynchronize(readyEvent);
+                            ticket->readyWaitNs += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - readyStart).count();
+                        }
                     }
                     Data *destination = static_cast<Data *>(piece.destination);
                     if (!destination) return false;
@@ -11878,8 +12057,8 @@ namespace fastllm {
                     }
                 }
                 if (dflashStagePlanReady) {
-                    stagedState = Qwen35SnapshotStageCaches(
-                        this, linearCopies, *snapshot, stateStageExtras);
+                    stagedState = Qwen35SnapshotStageCaches(this, linearCopies, *snapshot,
+                        stateStageExtras, &snapshot->stateStageFallbackReason);
                 }
             }
 #else
@@ -11888,9 +12067,13 @@ namespace fastllm {
         }
         if (Qwen35StateStageEnabled() && !stagedState) {
             snapshot->stateStageFallbackSyncCount = 1;
-            snapshot->stateStageFallbackReason = requireMtp ? "mtp_uses_sync" :
-                requireDFlash ? (dflashStagePlanReady ? "stage_unavailable" : "dflash_not_stageable") :
-                "stage_unavailable";
+            // A refusal inside Qwen35SnapshotStageCaches already named its
+            // reason; keep it so a full arena is visible in the logs.
+            if (snapshot->stateStageFallbackReason.empty()) {
+                snapshot->stateStageFallbackReason = requireMtp ? "mtp_uses_sync" :
+                    requireDFlash ? (dflashStagePlanReady ? "stage_unavailable" : "dflash_not_stageable") :
+                    "stage_unavailable";
+            }
         }
         ckptTrace.Start(currentLen);
         if (!stagedState && !Qwen35SnapshotCopyCachesSync(linearCopies)) return ckptReject(__LINE__);

@@ -878,6 +878,34 @@ namespace fastllm {
             void RecordRange(const int *tokens, size_t tokenCount,
                              const std::vector<int> &pages,
                              const std::vector<std::string> *extraKeys = nullptr);
+            // RECORDOPT (FASTLLM_QWEN35_RECORD_FAST=1, default off): page
+            // hashes of one token range, computed once by the model and reused
+            // by every manager that records the same range in one checkpoint.
+            // Every value is the same value RecordRange computes inline, so a
+            // prehashed record publishes byte-identical trie content.
+            struct PageHashes {
+                const int *tokens = nullptr;
+                size_t tokenCount = 0;
+                int pageLen = 0;
+                const std::vector<std::string> *extraKeys = nullptr;
+                bool withPrefix = false;
+                std::vector<uint64_t> pageHash;   // HashPrefixExtra(HashTokenPage(page), extra)
+                std::vector<uint64_t> prefixHash; // rolling chain; valid when withPrefix
+            };
+            static void PreparePageHashes(PageHashes &out, const int *tokens, size_t tokenCount,
+                                          int pageLen, const std::vector<std::string> *extraKeys,
+                                          bool withPrefix);
+            // Same publication path as RecordRange. Falls back to the inline
+            // computation (identical result) whenever hashes do not describe
+            // exactly this token range, page length and callback set.
+            void RecordRangePrehashed(const int *tokens, size_t tokenCount,
+                                      const std::vector<int> &pages,
+                                      const std::vector<std::string> *extraKeys,
+                                      const PageHashes &hashes);
+            void RecordRangeImpl(const int *tokens, size_t tokenCount,
+                                 const std::vector<int> &pages,
+                                 const std::vector<std::string> *extraKeys,
+                                 const PageHashes *prehashed);
             // 【一本账·截断可观测 2026-10-05，用户批准】Query 的可选出参。
             //   默认 nullptr ⇒ **零行为变更**。
             //   为什么需要它：Query 遇到"哈希不命中 / extraKey 不符 / page 已释放 /

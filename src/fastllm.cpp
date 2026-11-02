@@ -6644,6 +6644,61 @@ namespace fastllm {
     void PagedCacheManager::RecordRange(const int *tokens, size_t tokenCount,
                                         const std::vector<int> &pages,
                                         const std::vector<std::string> *extraKeys) {
+        RecordRangeImpl(tokens, tokenCount, pages, extraKeys, nullptr);
+    }
+
+    // RECORDOPT: the page hashes only depend on the token range, the page
+    // length and the extra keys, never on the manager. One checkpoint records
+    // the same range into 16 layers x K,V x 4 ranks, so the model computes them
+    // once (PreparePageHashes) and every manager reuses them here. Every value
+    // below is the value the inline branch would compute.
+    void PagedCacheManager::PreparePageHashes(PageHashes &out, const int *tokens,
+                                              size_t tokenCount, int pageLen,
+                                              const std::vector<std::string> *extraKeys,
+                                              bool withPrefix) {
+        out.tokens = tokens;
+        out.tokenCount = tokenCount;
+        out.pageLen = pageLen;
+        out.extraKeys = extraKeys;
+        out.withPrefix = withPrefix;
+        const size_t numPages = pageLen > 0 ? tokenCount / (size_t)pageLen : 0;
+        out.pageHash.resize(numPages);
+        out.prefixHash.resize(withPrefix ? numPages : 0);
+        uint64_t prefixHash = 0;
+        for (size_t i = 0; i < numPages; i++) {
+            const int *pageTokens = tokens + i * (size_t)pageLen;
+            const std::string extra = extraKeys == nullptr ? std::string() : (*extraKeys)[i];
+            const uint64_t h = HashPrefixExtra(HashTokenPage(pageTokens, pageLen), extra);
+            out.pageHash[i] = h;
+            if (withPrefix) {
+                prefixHash = HashTokenPrefixPage(prefixHash, pageTokens, pageLen, extra);
+                out.prefixHash[i] = prefixHash;
+            }
+        }
+    }
+
+    void PagedCacheManager::RecordRangePrehashed(const int *tokens, size_t tokenCount,
+                                                 const std::vector<int> &pages,
+                                                 const std::vector<std::string> *extraKeys,
+                                                 const PageHashes &hashes) {
+        const bool needPrefix = this->onRecordPage || this->onRecyclePage;
+        const size_t expectedPages =
+            this->pageLen > 0 ? tokenCount / (size_t)this->pageLen : 0;
+        if (hashes.tokens != tokens || hashes.tokenCount != tokenCount ||
+            hashes.pageLen != this->pageLen || hashes.extraKeys != extraKeys ||
+            hashes.withPrefix != needPrefix || hashes.pageHash.size() < expectedPages) {
+            // Not this exact range/page length/callback set: compute inline.
+            // The published content is identical either way.
+            RecordRangeImpl(tokens, tokenCount, pages, extraKeys, nullptr);
+            return;
+        }
+        RecordRangeImpl(tokens, tokenCount, pages, extraKeys, &hashes);
+    }
+
+    void PagedCacheManager::RecordRangeImpl(const int *tokens, size_t tokenCount,
+                                            const std::vector<int> &pages,
+                                            const std::vector<std::string> *extraKeys,
+                                            const PageHashes *prehashed) {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
         long long ts = 0;
         bool timestampAllocated = false;
@@ -6664,13 +6719,22 @@ namespace fastllm {
 
         CacheTrieNode *cur = this->trieRoot;
         uint64_t prefixHash = 0;
+        const bool needPrefix = this->onRecordPage || this->onRecyclePage;
         for (int i = 0; i < numPages; i++) {
-            uint64_t h = HashTokenPage(tokens + i * this->pageLen, this->pageLen);
             const std::string extra = extraKeys == nullptr ? std::string() : (*extraKeys)[i];
-            h = HashPrefixExtra(h, extra);
-            if (this->onRecordPage || this->onRecyclePage) {
-                prefixHash = HashTokenPrefixPage(prefixHash, tokens + i * this->pageLen,
-                                                this->pageLen, extra);
+            uint64_t h;
+            if (prehashed != nullptr) {
+                // RECORDOPT: identical values, computed once for the whole
+                // record section instead of once per manager.
+                h = prehashed->pageHash[i];
+                if (needPrefix) prefixHash = prehashed->prefixHash[i];
+            } else {
+                h = HashTokenPage(tokens + i * this->pageLen, this->pageLen);
+                h = HashPrefixExtra(h, extra);
+                if (needPrefix) {
+                    prefixHash = HashTokenPrefixPage(prefixHash, tokens + i * this->pageLen,
+                                                    this->pageLen, extra);
+                }
             }
             const uint64_t publishedHash = (this->onRecordPage || this->onRecyclePage)
                 ? prefixHash : h;

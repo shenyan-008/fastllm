@@ -27,6 +27,44 @@ namespace fastllm {
         // A-3: monotonic request-lease generation. Deliberately separate from
         // page timestamps, recycle serials and copy generations.
         std::atomic<uint64_t> gPagedPageOwnerGeneration{0};
+
+        // RECORDOPT (FASTLLM_QWEN35_RECORD_FAST=1, default off). Strict opt-in:
+        // any value other than "1" keeps the per-manager inline hash path.
+        bool RecordOptFastEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_RECORD_FAST");
+                return value != nullptr && std::strcmp(value, "1") == 0;
+            }();
+            return enabled;
+        }
+
+        // One checkpoint records the same text range into every (layer, K/V,
+        // rank) manager. Those managers share the token range and page length,
+        // so the page hashes are computed once and reused. Entries are keyed by
+        // (pageLen, prefix-callback set); a new key recomputes, never reuses.
+        struct SharedPageHashes {
+            PagedCacheManager::PageHashes hashes[2];
+            int pageLen[2] = {-1, -1};
+            bool withPrefix[2] = {false, false};
+            bool ready[2] = {false, false};
+            int next = 0;
+            const PagedCacheManager::PageHashes *Get(const std::vector<int> &tokens,
+                                                     int len, bool prefix) {
+                for (int slot = 0; slot < 2; slot++) {
+                    if (ready[slot] && pageLen[slot] == len && withPrefix[slot] == prefix) {
+                        return &hashes[slot];
+                    }
+                }
+                const int slot = next;
+                next = slot == 0 ? 1 : 0;
+                PagedCacheManager::PreparePageHashes(hashes[slot], tokens.data(),
+                                                    tokens.size(), len, nullptr, prefix);
+                ready[slot] = true;
+                pageLen[slot] = len;
+                withPrefix[slot] = prefix;
+                return &hashes[slot];
+            }
+        };
     }
     void RecordRequestNativeCommit(ResponseContext *context, bool prompt) {
         if (context == nullptr || GetFastllmObservabilityMode() == FastllmObservabilityMode::Off) return;
@@ -939,6 +977,8 @@ namespace fastllm {
         // before any page is made recyclable in the trie.
         model->RecordPagedPrefixProducerEvents();
         CheckpointTrace("record_producer_events_done");
+        const bool recordOptFast = RecordOptFastEnabled();
+        SharedPageHashes sharedPageHashes;
         std::function<void(Data&)> recordPagedCache = [&](Data &cache) {
             if (cache.multiDeviceData && !cache.multiDeviceDatas.empty()) {
                 bool recordedLocal = false;
@@ -955,7 +995,21 @@ namespace fastllm {
             if (cache.pagedKVCacheData != nullptr && !cache.pageIndex.empty() &&
                 cache.pagedKVCacheData->type == PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE) {
                 if (this->multimodalInput.empty()) {
-                    cache.pagedKVCacheData->Record(this->allTokens, cache.pageIndex);
+                    if (recordOptFast) {
+                        // RECORDOPT: the text range is the same for every
+                        // manager of this checkpoint, so hash it once. The
+                        // manager validates the hashes and falls back to its
+                        // inline computation if anything differs.
+                        PagedCacheManager *manager = cache.pagedKVCacheData;
+                        const PagedCacheManager::PageHashes *hashes = sharedPageHashes.Get(
+                            this->allTokens, manager->pageLen,
+                            manager->onRecordPage || manager->onRecyclePage);
+                        manager->RecordRangePrehashed(this->allTokens.data(),
+                                                      this->allTokens.size(),
+                                                      cache.pageIndex, nullptr, *hashes);
+                    } else {
+                        cache.pagedKVCacheData->Record(this->allTokens, cache.pageIndex);
+                    }
                 } else {
                     // Do not publish uncomputed prompt tokens during a chunked prefill.
                     const int length = std::min((int)this->allTokens.size(), pagedCacheTokenLen(cache));

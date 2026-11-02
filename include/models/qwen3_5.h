@@ -38,6 +38,9 @@ namespace fastllm {
     std::mutex capacityObservationMutex;
     std::vector<PagedCacheManager*> capacityObservationManagers;
     public:
+        // Staged capture runs on the same worker streams as the forward.
+        PersistentWorkerGroup &Qwen35StageWorkerGroup() { return threadTpWorkerGroup; }
+        std::vector<int> &Qwen35StagePreparedDevices() { return threadTpPreparedDevices; }
     std::shared_ptr<Qwen35SpillState> pagedSpillState;
     std::shared_ptr<PrefixCachePageLedger> pagedPageLedger =
         std::make_shared<PrefixCachePageLedger>();
