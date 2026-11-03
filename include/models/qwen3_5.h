@@ -388,6 +388,23 @@ namespace fastllm {
             bool ready = false;
         };
         bool speculativeCaptureLinearReplay = false;
+        // PDMIX (FASTLLM_QWEN35_PD_MIX=1): one target forward carries the DFlash
+        // verify rows (first pdMixVerifyTokens tokens) plus one trailing non-final
+        // prompt chunk. Set by Qwen35MTPBatchForward around its ForwardGPU call;
+        // constant while TP workers run.
+        int pdMixVerifyTokens = 0;
+        // Scheduler: the last row of the next Qwen35MTPBatchForward call is that
+        // prompt chunk.
+        bool pdMixPromptTail = false;
+        struct PdMixTail {
+            bool active = false, ran = false;
+            ResponseContext *ctx = nullptr;
+            std::vector<float> ids;
+            Data *mask = nullptr, *position = nullptr;
+            int len = 0;
+            std::vector<std::pair<Data*, Data*> > pastKeyValues;
+            GenerationConfig config;
+        } pdMixTail;
         std::vector<std::map<int, std::unique_ptr<DFlashLinearReplay>>> dflashLinearReplay;
         // Verify graphs capture addresses in this scratch storage.
         unsigned long long speculativeLinearStateGeneration = 0;

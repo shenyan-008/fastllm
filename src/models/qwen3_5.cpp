@@ -16074,7 +16074,7 @@ namespace fastllm {
                 }
                 bool batchedRaggedPrefill =
                     isPrefill && batch > 1 && !all1 &&
-                    !speculativeCollectAllLogits &&
+                    (!speculativeCollectAllLogits || pdMixVerifyTokens > 0) &&
                     (int)seqLens.size() == batch && bsz == 1 &&
                     !batchedUniformPrefill;
                 int raggedPrefillTotalTokens = 0;
@@ -17530,6 +17530,56 @@ namespace fastllm {
                 }
                 std::vector<int> zShape =
                     {bsz, seqlen, localValueHeads, head_v_dim};
+                if (pdMixVerifyTokens > 0 && batchedRaggedPrefill &&
+                    linearReplay != nullptr) {
+                    // Same tensors the batched speculative branch keeps for
+                    // FastllmCudaDFlashRestoreLinearPrefixes, cut to the verify rows,
+                    // which lead the token-major batch with one common width.
+                    const int verifyRows = batch - 1;
+                    const int verifyWidth = pdMixVerifyTokens / std::max(1, verifyRows);
+                    auto keepPrefix = [&](Data &dst, const Data &src, int channels) {
+                        if (&dst != &src) {
+                            dst.dataType = src.dataType;
+                            dst.Resize({verifyRows, verifyWidth, channels});
+                            dst.ToDevice(DataDevice::CUDA, std::vector<int>{gpuId});
+                            dst.Allocate(false);
+                            const size_t bytes = (size_t)pdMixVerifyTokens * channels * src.unitSize;
+                            const size_t rowStride = (size_t)src.dims.back() * src.unitSize;
+                            const size_t rowBytes = (size_t)channels * src.unitSize;
+                            AssertInFastLLM(
+                                FastllmCudaMemcpy2DDeviceToDeviceAsyncCurrentThread(
+                                    dst.cudaData, rowBytes, src.cudaData, rowStride,
+                                    rowBytes, pdMixVerifyTokens),
+                                "PDMIX replay activation capture failed.\n");
+                            (void)bytes;
+                        } else {
+                            AssertInFastLLM(src.dims.back() == channels,
+                                            "PDMIX replay activation layout mismatch.\n");
+                            dst.Resize({verifyRows, verifyWidth, channels});
+                        }
+                    };
+                    Data &replayInputSource =
+                        hasSeparateQkvZGdnInLinear ? qkvConvInput : gdnMerged;
+                    keepPrefix(linearReplay->input, replayInputSource,
+                               replayInputSource.dims.back());
+                    keepPrefix(linearReplay->conv, convOutput, convOutput.dims.back());
+                    if (hasMergedGdnInLinear) {
+                        Data pdMixBa;
+                        Qwen3CudaSplit(cudaRunner, gdnMerged, -1,
+                                       localQkvDim + localVd,
+                                       localQkvDim + localVd + localValueHeads * 2,
+                                       pdMixBa);
+                        keepPrefix(linearReplay->ba, pdMixBa, localValueHeads * 2);
+                    } else {
+                        keepPrefix(linearReplay->ba, baMerged, localValueHeads * 2);
+                    }
+                    linearReplay->norm = requireLocal(inv_scale_data, "linear_attn.inv_scale");
+                    linearReplay->aLog = requireLocal(weight[aLogName], aLogName);
+                    linearReplay->dtBias = requireLocal(weight[dtBiasName], dtBiasName);
+                    linearReplay->keyHeads = localKeyHeads;
+                    linearReplay->valueHeads = localValueHeads;
+                    linearReplay->ready = true;
+                }
                 Data &outProjWeight = *requireLocal(
                     weight[outProjWeightName], outProjWeightName);
                 bool fusedGdnOutputProjection = false;
@@ -18036,6 +18086,12 @@ namespace fastllm {
         bool keepAllRowsForSpeculative =
             speculativeCollectAllLogits ||
             (speculativeCaptureAllHiddenStates && batch == 1);
+        Data pdMixVerifyHidden;
+        if (pdMixVerifyTokens > 0 && keepAllRowsForSpeculative) {
+            Qwen3CudaSplit(cudaRunner, hiddenStates, 1, 0, pdMixVerifyTokens,
+                           pdMixVerifyHidden);
+            headInput = &pdMixVerifyHidden;
+        }
         if (!all1 && !keepAllRowsForSpeculative) {
             int total = 0;
             std::vector<Data> lastToks(seqLens.size());
@@ -18300,7 +18356,7 @@ namespace fastllm {
 
         auto canRunFusedBatchPrefill = [&]() -> bool {
             if (Qwen35DisableBatchPrefill() || batch <= 1 || all1 ||
-                speculativeCollectAllLogits ||
+                (speculativeCollectAllLogits && pdMixVerifyTokens == 0) ||
                 ResolveQwen35ThreadTpComputeType(this->dataType) !=
                     DataType::FLOAT16 ||
                 (int)seqLens.size() != batch ||
@@ -19988,7 +20044,14 @@ namespace fastllm {
                                 top2DebugChosen(chosen));
             qwen35Top2DebugDecidedTokens.clear();
         };
+        // PDMIX: logits exist only for the verify rows; the trailing prompt
+        // chunk has no head output.
+        const int pdMixSampleBatch = pdMixVerifyTokens > 0 ? batch - 1 : batch;
+        const std::vector<int> pdMixSampleSeqLens(
+            seqLens.begin(), seqLens.begin() + std::max(0, pdMixSampleBatch));
         if (speculativeCollectAllLogits) {
+            const int batch = pdMixSampleBatch;
+            const std::vector<int> &seqLens = pdMixSampleSeqLens;
             speculativeMtpAccepted.clear();
             speculativeDFlashAccepted.clear();
             AssertInFastLLM(!localLogits.empty() && !localLogits[0].dims.empty(),
@@ -23593,6 +23656,75 @@ namespace fastllm {
         (void)keptInputLens;
         return false;
 #else
+        if (pdMixPromptTail) {
+            // PDMIX: the last row is a non-final prompt chunk that rides the
+            // verify forward. Verify logic below sees only the first rows.
+            pdMixPromptTail = false;
+            const int all = (int)contexts.size();
+            AssertInFastLLM(all >= 2 && (int)seqLens.size() == all &&
+                            (int)positionIds.size() >= all &&
+                            (int)generationConfigs.size() >= all &&
+                            (int)pastKeyValues.size() >= all * block_cnt,
+                            "PDMIX mixed batch shape is invalid.\n");
+            const int verifyRows = all - 1;
+            int verifyTokens = 0;
+            for (int b = 0; b < verifyRows; b++) verifyTokens += seqLens[b];
+            Data idsCpu;
+            idsCpu.CopyFrom(inputIds);
+            idsCpu.ToDevice(DataDevice::CPU);
+            AssertInFastLLM((int)idsCpu.Count(0) == verifyTokens + seqLens[verifyRows],
+                            "PDMIX mixed input ids are invalid.\n");
+            const float *idsPtr = (const float*)idsCpu.cpuData;
+            std::vector<float> verifyIds(idsPtr, idsPtr + verifyTokens);
+            Data verifyInputIds(DataType::FLOAT32, {1, verifyTokens}, verifyIds);
+            pdMixTail = PdMixTail();
+            pdMixTail.active = true;
+            pdMixTail.ctx = contexts[verifyRows];
+            pdMixTail.ids.assign(idsPtr + verifyTokens,
+                                 idsPtr + verifyTokens + seqLens[verifyRows]);
+            pdMixTail.mask = verifyRows < (int)attentionMask.size() ?
+                attentionMask[verifyRows] : nullptr;
+            pdMixTail.position = positionIds[verifyRows];
+            pdMixTail.len = seqLens[verifyRows];
+            pdMixTail.pastKeyValues.assign(
+                pastKeyValues.begin() + verifyRows * block_cnt,
+                pastKeyValues.begin() + all * block_cnt);
+            pdMixTail.config = generationConfigs[verifyRows];
+            std::vector<ResponseContext*> verifyContexts(
+                contexts.begin(), contexts.begin() + verifyRows);
+            std::vector<Data*> verifyMasks(
+                attentionMask.begin(),
+                attentionMask.begin() + std::min(verifyRows, (int)attentionMask.size()));
+            std::vector<Data*> verifyPositions(
+                positionIds.begin(), positionIds.begin() + verifyRows);
+            std::vector<int> verifySeqLens(seqLens.begin(), seqLens.begin() + verifyRows);
+            std::vector<std::pair<Data*, Data*> > verifyKeyValues(
+                pastKeyValues.begin(), pastKeyValues.begin() + verifyRows * block_cnt);
+            std::vector<GenerationConfig> verifyConfigs(
+                generationConfigs.begin(), generationConfigs.begin() + verifyRows);
+            bool ok = false;
+            try {
+                ok = Qwen35MTPBatchForward(useGPUForward, verifyContexts, verifyInputIds,
+                    verifyMasks, verifyPositions, verifySeqLens, verifyKeyValues,
+                    verifyConfigs, acceptedTokens, nextInputTokens, keptInputLens,
+                    draftsPerStepOverride);
+            } catch (...) {
+                pdMixTail = PdMixTail();
+                throw;
+            }
+            const bool ran = pdMixTail.ran;
+            pdMixTail = PdMixTail();
+            // The prompt chunk was fed at selection; a silent fallback would
+            // re-run or drop it. Fail loudly instead.
+            AssertInFastLLM(ok && ran, "PDMIX mixed verify forward was rejected.\n");
+            acceptedTokens.resize(all);
+            nextInputTokens.resize(all);
+            keptInputLens.resize(all, seqLens[verifyRows]);
+            acceptedTokens[verifyRows].clear();
+            nextInputTokens[verifyRows].clear();
+            keptInputLens[verifyRows] = seqLens[verifyRows];
+            return true;
+        }
         const int batch = (int)contexts.size();
         if (!useGPUForward || batch < 1 ||
             (int)seqLens.size() != batch ||
@@ -24099,6 +24231,8 @@ namespace fastllm {
             (tensorParallel || batch <= QWEN35_MTP_PREFIX_SNAPSHOT_BATCH_MAX);
         const bool useLinearReplay = useDFlash && !useLinearPrefixSnapshots &&
             Qwen35DFlashBatchPrefixSnapshotsEnabled();
+        AssertInFastLLM(!pdMixTail.active || useLinearReplay,
+                        "PDMIX needs the compact replay rollback.\n");
         if (useLinearReplay) {
             dflashLinearReplay.resize(block_cnt);
             for (int layer = 0; layer < block_cnt; layer++) {
@@ -24119,7 +24253,10 @@ namespace fastllm {
                             !state->cudaDataBorrowed && !state->directMemory &&
                             state->extraCudaData.empty() && state->extraCudaHalfData.empty();
                     }
-                    if (canExchange) entry->stateOutputs.resize(batch, nullptr);
+                    // PDMIX rows run the ragged kernel, which updates states in
+                    // place; the backups must be real copies.
+                    if (canExchange && !pdMixTail.active)
+                        entry->stateOutputs.resize(batch, nullptr);
                 }
             }
         }
@@ -24468,9 +24605,45 @@ namespace fastllm {
         speculativeHiddenStates.expansionDims.clear();
         std::vector<int> targetRet;
         try {
+            if (pdMixTail.active) {
+                Data idsCpu;
+                idsCpu.CopyFrom(inputIds);
+                idsCpu.ToDevice(DataDevice::CPU);
+                std::vector<float> mixedIds((const float*)idsCpu.cpuData,
+                                            (const float*)idsCpu.cpuData + totalTokens);
+                mixedIds.insert(mixedIds.end(), pdMixTail.ids.begin(), pdMixTail.ids.end());
+                Data mixedInputIds(DataType::FLOAT32, {1, (int)mixedIds.size()}, mixedIds);
+                std::vector<Data*> mixedMasks(attentionMask.begin(),
+                    attentionMask.begin() + std::min(batch, (int)attentionMask.size()));
+                mixedMasks.resize(batch, nullptr);
+                mixedMasks.push_back(pdMixTail.mask);
+                std::vector<Data*> mixedPositions(positionIds.begin(), positionIds.begin() + batch);
+                mixedPositions.push_back(pdMixTail.position);
+                std::vector<int> mixedSeqLens(seqLens.begin(), seqLens.begin() + batch);
+                mixedSeqLens.push_back(pdMixTail.len);
+                std::vector<std::pair<Data*, Data*> > mixedKeyValues(
+                    pastKeyValues.begin(), pastKeyValues.begin() + batch * block_cnt);
+                mixedKeyValues.insert(mixedKeyValues.end(),
+                    pdMixTail.pastKeyValues.begin(), pdMixTail.pastKeyValues.end());
+                std::vector<GenerationConfig> mixedConfigs(
+                    generationConfigs.begin(), generationConfigs.begin() + batch);
+                mixedConfigs.push_back(pdMixTail.config);
+                struct PdMixTokensReset {
+                    int &value;
+                    ~PdMixTokensReset() { value = 0; }
+                } pdMixTokensReset{pdMixVerifyTokens};
+                // Ragged branch, no per-position snapshots: rollback uses replay.
+                speculativeCaptureFirstTokenLinearState = false;
+                pdMixVerifyTokens = totalTokens;
+                targetRet = ForwardGPU(batch + 1, mixedInputIds, mixedMasks, mixedPositions,
+                                       mixedSeqLens, mixedKeyValues, mixedConfigs,
+                                       LastTokensManager(), nullptr);
+                pdMixTail.ran = true;
+            } else {
             targetRet = ForwardGPU(batch, inputIds, attentionMask, positionIds,
                                    seqLens, pastKeyValues, generationConfigs,
                                    LastTokensManager(), nullptr);
+            }
         } catch (const Qwen35MtpBatchFastPathUnavailable &) {
             speculativeCaptureLinearReplay = oldCaptureReplay;
             speculativeLinearStateCaptureSlots = oldCaptureSlots;
@@ -24578,6 +24751,30 @@ namespace fastllm {
                           tokenOffsets[b], tokenOffsets[b] + commitLens[b],
                           committedDFlashHidden[b][feature]);
                 }
+            }
+            if (pdMixTail.active) {
+                // Draft K/V for the prompt chunk, the same contract as the
+                // chunked-prefill cache-only seed: no head, no proposal.
+                auto promptIt = dflashContexts.find(pdMixTail.ctx);
+                const int expected = pdMixTail.ctx->cacheLen +
+                    pdMixTail.ctx->preTokens - pdMixTail.len;
+                AssertInFastLLM(promptIt != dflashContexts.end() &&
+                                promptIt->second.committedTokens == expected,
+                                "PDMIX prompt DFlash cache is not aligned.\n");
+                std::vector<Data> promptHidden(speculativeDFlashHiddenStates.size());
+                for (int feature = 0;
+                     feature < (int)speculativeDFlashHiddenStates.size(); feature++) {
+                    Split(speculativeDFlashHiddenStates[feature], 1, totalTokens,
+                          totalTokens + pdMixTail.len, promptHidden[feature]);
+                }
+                std::vector<Data> verifyHidden;
+                verifyHidden.swap(speculativeDFlashHiddenStates);
+                speculativeDFlashHiddenStates = std::move(promptHidden);
+                AppendDFlashTargetHidden(Qwen35DFlashDraftDeviceOr(devices),
+                                         pdMixTail.len, promptIt->second);
+                speculativeDFlashHiddenStates.swap(verifyHidden);
+                AssertInFastLLM(promptIt->second.committedTokens == expected + pdMixTail.len,
+                                "PDMIX prompt DFlash cache length mismatch.\n");
             }
         } else {
             // Sharded sampling may leave the current device on the last rank.
@@ -24742,6 +24939,14 @@ namespace fastllm {
                                 speculativeLinearStates[layer][rollbackSlotBase + b].first, device);
                             initialValues[b] = getLocalCache(
                                 speculativeLinearStates[layer][rollbackSlotBase + b].second, device);
+                        }
+                        if (pdMixTail.active) {
+                            // The ragged kernel leaves states in [K,V] layout.
+                            for (int b = 0; b < batch; b++) {
+                                AssertInFastLLM(
+                                    Qwen35EnsureCudaLinearAttnStateTransposed(*values[b]),
+                                    "PDMIX state transpose failed.\n");
+                            }
                         }
                         if (!cache.ready || !FastllmCudaDFlashRestoreLinearPrefixes(
                                 cache.input, cache.conv, cache.ba,
@@ -26280,6 +26485,7 @@ namespace fastllm {
         };
         const bool bp2ObservabilityDebug = FastllmObservabilityDebugEnabled();
         const bool pdMixEnabled = Qwen35PdMixEnabled();
+        bool pdMixSkipRound = false;
         while (true) {
             uint64_t schedulerRoundId = 0;
             uint64_t schedulerRoundObservationNs = 0;
@@ -26662,11 +26868,59 @@ namespace fastllm {
 
             const bool bp3DecodeFirst = mmOneChunkPerRound && batchPrefillResume &&
                 currentActivate > 0;
+            // PDMIX: every decode row (one DFlash width) verifies in the same
+            // forward as one non-final chunk of a resumed text prompt, as the
+            // vLLM f48cc626 V2 runner batches prefill and spec-decode rows
+            // (v1/worker/gpu/model_runner.py:1456-1531). Final and first chunks
+            // keep the old order.
+            bool pdMixSelect = false;
+            ResponseContext *pdMixPromptCtx = nullptr;
+            if (pdMixEnabled && batchPrefillResume && schedulerUsesDFlash &&
+                !mixedRowsEnabled && !bp3DecodeFirst && !pdMixSkipRound &&
+                forcedGpuTokenHandoffHandles.empty() && canAddPrefill && hasPrefill &&
+                decodeCount > 0 && decodeCount < mtpSchedulerLanes &&
+                !prefillPageCapacityBlocked) {
+                bool ok = true;
+                int width = -1, greedy = -1;
+                for (const DecodeOrder &order : orders) {
+                    ResponseContext *c = order.context;
+                    if (c == nullptr || c->isEnding) continue;
+                    if (c->prefillRemain > 0) {
+                        if (pdMixPromptCtx == nullptr) pdMixPromptCtx = c;
+                        continue;
+                    }
+                    const int w = scheduledDecodeTokens(c);
+                    const int g = c->generationConfig.IsSimpleGreedy() ? 1 : 0;
+                    if (width < 0) width = w;
+                    if (greedy < 0) greedy = g;
+                    ok &= w == width && w >= 2 && g == greedy &&
+                          Qwen35MtpSupportsGenerationConfig(c->generationConfig);
+                }
+                ResponseContext *pc = pdMixPromptCtx;
+                ok &= pc != nullptr && pc->multimodalInput.empty() && pc->preTokens > 0;
+                if (ok) {
+                    int st = std::max(1, std::min((int)pc->currentTokens.size(),
+                                                  batchPrefillChunkCap));
+                    if (resumePackShare > 0) st = std::min(st, resumePackShare);
+                    if (!model->kvMemConfig.enabled)
+                        st = Qwen35ChunkTailTokens(pc, st, batchPrefillChunkCap);
+                    ok = st > 1 && st < pc->prefillRemain &&
+                         st <= QWEN35_BATCH_PREFILL_SEQ_MAX;
+                }
+                if (ok) {
+                    std::lock_guard<std::mutex> guard(model->mtpCacheMutex);
+                    auto cacheIt = model->dflashContexts.find(pc);
+                    ok = cacheIt != model->dflashContexts.end() &&
+                         cacheIt->second.committedTokens == pc->cacheLen + pc->preTokens;
+                }
+                pdMixSelect = ok;
+            }
+            pdMixSkipRound = false;
             // Off: prompt pass, then decode only if nothing was selected (old
             // order). Mixed: decode rows first, then one prefill chunk. BP3
             // prioritizes existing decode rows but does not mix media into BMIX.
             for (int selectionPass = 0; selectionPass < 2; ++selectionPass) {
-                const bool decodeFirst = mixedRowsEnabled || bp3DecodeFirst;
+                const bool decodeFirst = mixedRowsEnabled || bp3DecodeFirst || pdMixSelect;
                 const int isPrompt = decodeFirst ?
                     (selectionPass == 0 ? 0 : 1) :
                     (selectionPass == 0 ? 1 : 0);
@@ -26688,7 +26942,8 @@ namespace fastllm {
                     continue;
                 }
                 if (isPrompt == 0 && hasPrefill && canAddPrefill &&
-                    !prefillPageCapacityBlocked && !mixedRowsEnabled && !bp3DecodeFirst) {
+                    !prefillPageCapacityBlocked && !mixedRowsEnabled && !bp3DecodeFirst &&
+                    !pdMixSelect) {
                     continue;
                 }
 
@@ -26705,6 +26960,9 @@ namespace fastllm {
                     if (!isPrompt && ((batchPrefillResume || pdMixEnabled) ?
                                       (ctx->prefillRemain > 0) :
                                       (ctx->preTokens == 0))) {
+                        continue;
+                    }
+                    if (pdMixSelect && isPrompt && ctx != pdMixPromptCtx) {
                         continue;
                     }
                     if (!mixedRowsEnabled && !isPrompt && !seqLens.empty() &&
@@ -26779,7 +27037,7 @@ namespace fastllm {
                         continue;
                     }
                     // selectedPrefillTokens does not include this row yet.
-                    if (isPrompt && multiPrefillEnabled && !seqLens.empty() &&
+                    if (isPrompt && multiPrefillEnabled && !seqLens.empty() && !pdMixSelect &&
                         selectedPrefillTokens + selectedDecodeTokens + scheduledTokens >
                             batchedPrefillTokenLimit) {
                         continue;
@@ -27096,6 +27354,7 @@ namespace fastllm {
                         promptBudgetFits;
                     if ((isPrompt && !canKeepBatchingPrompt) ||
                         (mixedRowsEnabled && isPrompt) ||
+                        (pdMixSelect && isPrompt) ||
                         selectedMultimodal ||
                         (int)seqLens.size() >= mtpSchedulerLanes) {
                         break;
@@ -27103,6 +27362,11 @@ namespace fastllm {
                 }
             }
 
+            const bool pdMixRound = pdMixSelect && selectedHasPrefill && selectedHasDecode;
+            if (pdMixSelect && !pdMixRound) {
+                // The planned chunk did not join; give the prompt the next round.
+                pdMixSkipRound = true;
+            }
             mixedRowsSelected = mixedRowsEnabled && selectedHasPrefill && selectedHasDecode;
             if (mixedRowsSelected) {
                 // The mixed round is target-only: no speculative cache is allowed
@@ -27112,7 +27376,7 @@ namespace fastllm {
             // Per-row prompt flags only matter in a mixed round; every other round keeps
             // the old phase-wide selectedIsPrompt semantics byte for byte.
             auto rowPrompt = [&](size_t row) {
-                return mixedRowsSelected ?
+                return (mixedRowsSelected || pdMixRound) ?
                     (row < rowIsPrompt.size() && rowIsPrompt[row] != 0) : selectedIsPrompt;
             };
 
@@ -28057,7 +28321,7 @@ namespace fastllm {
                         }
                         releaseMixedDFlashHidden();
                         }
-                    } else if (multiPrefillEnabled && schedulerUsesDFlash &&
+                    } else if (multiPrefillEnabled && schedulerUsesDFlash && !pdMixRound &&
                                selectedIsPrompt && !mixedRowsSelected &&
                                !selectedMultimodal && seqLens.size() > 1 &&
                                !Qwen35DisableBatchPrefill() &&
@@ -28316,6 +28580,7 @@ namespace fastllm {
                         }
                         releaseMultiPrefillHidden();
                     } else if (seqLens.size() > 1) {
+                        model->pdMixPromptTail = pdMixRound;
                         usedMtpForward = model->Qwen35MTPBatchForward(
                             true, tokenContexts, inputIds, attentionMasks,
                             forwardPositionIds,
