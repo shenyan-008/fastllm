@@ -59,8 +59,8 @@ int main(int argc, char **argv) {
         // let the releaser run, then allocate K,V,K,V; with pairing the handed-out ids must equal the preview.
         if (paired && (i % 4) == 0) {
             // Each layer previews its own pages (as qwen3_5.cpp does with pairing), same calls in both layers.
-            for (auto *layer : {std::make_pair(&k, &v), std::make_pair(&k1m, &v1m)}) {
-                PagedCacheManager &lk = *layer->first, &lv = *layer->second;
+            for (auto layer : {std::make_pair(&k, &v), std::make_pair(&k1m, &v1m)}) {
+                PagedCacheManager &lk = *layer.first, &lv = *layer.second;
                 std::vector<int> preview;
                 lk.PairReserveForThread(2, preview);
                 std::this_thread::yield();
