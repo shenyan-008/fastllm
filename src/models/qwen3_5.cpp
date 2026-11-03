@@ -2036,6 +2036,17 @@ namespace fastllm {
             return enabled;
         }
 
+        // Diagnostic only (FASTLLM_QWEN35_PD_MIX_PROFILE=1, exact): synced per-layer
+        // GDN / attention buckets of prefill forwards on the first TP rank and
+        // target / seed / total time of every DFlash batch verify forward.
+        static bool Qwen35PdMixProfileEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_PD_MIX_PROFILE");
+                return value != nullptr && value[0] == '1' && value[1] == '\0';
+            }();
+            return enabled;
+        }
+
         static bool Qwen35MixedDFlashSeedEnabled() {
             static const bool enabled = [] {
                 const char *value = std::getenv("FASTLLM_QWEN35_MIXED_DFLASH_SEED");
@@ -15343,6 +15354,14 @@ namespace fastllm {
             }
         };
 
+        const bool pdMixLayerProfile = Qwen35PdMixProfileEnabled() &&
+            firstTensorParallelRank && isPrefill && !all1;
+        long long pdMixGdnUs = 0, pdMixAttnUs = 0;
+        auto pdMixLayerLast = std::chrono::steady_clock::now();
+        if (pdMixLayerProfile) {
+            ForceDeviceSync();
+            pdMixLayerLast = std::chrono::steady_clock::now();
+        }
         for (int i = 0; i < block_cnt; i++) {
             std::string prefix = language_prefix + "layers." + std::to_string(i) + ".";
             std::string inputRmsName = prefix + "input_layernorm.weight";
@@ -18076,6 +18095,20 @@ namespace fastllm {
             }
             addPartialToResidualReduce(moeFinal);
             captureDFlashHidden(i);
+            if (pdMixLayerProfile) {
+                ForceDeviceSync();
+                auto now = std::chrono::steady_clock::now();
+                (isAttentionLayer ? pdMixAttnUs : pdMixGdnUs) +=
+                    Qwen35MtpProfileElapsedUs(pdMixLayerLast, now);
+                pdMixLayerLast = now;
+            }
+        }
+        if (pdMixLayerProfile) {
+            int tokens = 0;
+            for (int len : seqLens) tokens += len;
+            printf("[PDMIX-PROFILE] layers rows=%d tokens=%d verify_tokens=%d all_logits=%d gdn_ms=%.1f attn_ms=%.1f\n",
+                   batch, tokens, pdMixVerifyTokens, speculativeCollectAllLogits ? 1 : 0,
+                   pdMixGdnUs / 1000.0, pdMixAttnUs / 1000.0);
         }
         mtpWorkerProfileSyncMark(mtpWorkerProfileLayersUs);
         if (speculativeCacheOnlyForward ||
@@ -23800,6 +23833,19 @@ namespace fastllm {
         const int rootDevice = devices[0];
 
         std::lock_guard<std::mutex> mtpCacheGuard(mtpCacheMutex);
+        struct PdMixBatchProfile {
+            bool on;
+            int rows;
+            std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
+            long long targetUs = 0, seedUs = 0;
+            int promptTokens = 0;
+            ~PdMixBatchProfile() {
+                if (!on) return;
+                printf("[PDMIX-PROFILE] batch_forward rows=%d prompt_tokens=%d target_ms=%.1f seed_ms=%.1f total_ms=%.1f\n",
+                       rows, promptTokens, targetUs / 1000.0, seedUs / 1000.0,
+                       Qwen35MtpProfileElapsedUs(begin, std::chrono::steady_clock::now()) / 1000.0);
+            }
+        } pdMixBatchProfile{Qwen35PdMixProfileEnabled(), batch};
         std::vector<MtpKvCache*> requestMtpCaches(batch, nullptr);
         std::vector<DFlashContext*> requestDFlashContexts(batch, nullptr);
         for (int b = 0; b < batch; b++) {
@@ -24643,14 +24689,21 @@ namespace fastllm {
                 // Ragged branch, no per-position snapshots: rollback uses replay.
                 speculativeCaptureFirstTokenLinearState = false;
                 pdMixVerifyTokens = totalTokens;
+                const auto targetBegin = std::chrono::steady_clock::now();
                 targetRet = ForwardGPU(batch + 1, mixedInputIds, mixedMasks, mixedPositions,
                                        mixedSeqLens, mixedKeyValues, mixedConfigs,
                                        LastTokensManager(), nullptr);
+                pdMixBatchProfile.targetUs += Qwen35MtpProfileElapsedUs(
+                    targetBegin, std::chrono::steady_clock::now());
+                pdMixBatchProfile.promptTokens = pdMixTail.len;
                 pdMixTail.ran = true;
             } else {
+            const auto targetBegin = std::chrono::steady_clock::now();
             targetRet = ForwardGPU(batch, inputIds, attentionMask, positionIds,
                                    seqLens, pastKeyValues, generationConfigs,
                                    LastTokensManager(), nullptr);
+            pdMixBatchProfile.targetUs += Qwen35MtpProfileElapsedUs(
+                targetBegin, std::chrono::steady_clock::now());
             }
         } catch (const Qwen35MtpBatchFastPathUnavailable &) {
             speculativeCaptureLinearReplay = oldCaptureReplay;
@@ -24763,6 +24816,7 @@ namespace fastllm {
             if (pdMixTail.active) {
                 // Draft K/V for the prompt chunk, the same contract as the
                 // chunked-prefill cache-only seed: no head, no proposal.
+                const auto seedBegin = std::chrono::steady_clock::now();
                 auto promptIt = dflashContexts.find(pdMixTail.ctx);
                 const int expected = pdMixTail.ctx->cacheLen +
                     pdMixTail.ctx->preTokens - pdMixTail.len;
@@ -24786,6 +24840,8 @@ namespace fastllm {
                 speculativeDFlashHiddenStates.swap(verifyHidden);
                 AssertInFastLLM(promptIt->second.committedTokens == expected + pdMixTail.len,
                                 "PDMIX prompt DFlash cache length mismatch.\n");
+                pdMixBatchProfile.seedUs += Qwen35MtpProfileElapsedUs(
+                    seedBegin, std::chrono::steady_clock::now());
             }
         } else {
             // Sharded sampling may leave the current device on the last rank.
