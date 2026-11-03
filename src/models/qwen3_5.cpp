@@ -2048,6 +2048,18 @@ namespace fastllm {
             return enabled;
         }
 
+        // PDMIX prompt tokens per mixed forward (FASTLLM_QWEN35_PD_MIX_CHUNK, default 0 =
+        // the shared token budget only). A smaller chunk gives decode rows more steps
+        // per second while a prompt runs; values below one page are raised to one page.
+        static int Qwen35PdMixChunkMax() {
+            static const int value = [] {
+                const char *env = std::getenv("FASTLLM_QWEN35_PD_MIX_CHUNK");
+                const int v = env != nullptr ? atoi(env) : 0;
+                return v <= 0 ? 0 : std::max(v, fastllm::GetPageLen());
+            }();
+            return value;
+        }
+
         static bool Qwen35MixedDFlashSeedEnabled() {
             static const bool enabled = [] {
                 const char *value = std::getenv("FASTLLM_QWEN35_MIXED_DFLASH_SEED");
@@ -27012,6 +27024,7 @@ namespace fastllm {
                     // by running rows), so the mixed forward never exceeds the
                     // chunk size that warmup sized memory for. End on a page.
                     st = std::min(st, batchPrefillChunkCap - verifyRows * std::max(0, width));
+                    if (Qwen35PdMixChunkMax() > 0) st = std::min(st, Qwen35PdMixChunkMax());
                     const int pageLen = fastllm::GetPageLen();
                     const int begin = pc->cacheLen + pc->preTokens;
                     const int boundary = (begin + st) / pageLen * pageLen;
