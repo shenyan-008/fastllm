@@ -3425,13 +3425,21 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
                 int64_t last = lastPairCheckMs.load(std::memory_order_relaxed);
                 if (nowMs - last >= 5000 &&
                     lastPairCheckMs.compare_exchange_strong(last, nowMs, std::memory_order_relaxed)) {
-                    int checked = 0, diverged = 0;
+                    int checked = 0, diverged = 0, linked = 0;
+                    unsigned long long pairAllocs = 0, pairConsumed = 0, pairCancelled = 0, pairFallbacks = 0, reservedNow = 0;
                     for (int layer = 0; layer < model->block_cnt; ++layer) {
                         const auto keys = model->GetPagedKVCacheManagers(layer, true);
                         const auto values = model->GetPagedKVCacheManagers(layer, false);
                         for (size_t r = 0; r < keys.size() && r < values.size(); ++r) {
                             if (!keys[r].second || !values[r].second || keys[r].second == values[r].second) continue;
                             ++checked;
+                            for (PagedCacheManager *m : {keys[r].second, values[r].second}) {
+                                std::lock_guard<std::mutex> guard(m->pageIndexLocker);
+                                pairAllocs += m->pairAllocs; pairConsumed += m->pairConsumed;
+                                pairCancelled += m->pairCancelled; pairFallbacks += m->pairFallbacks;
+                                reservedNow += m->pairReserved.size();
+                            }
+                            if (keys[r].second->pairPartner == values[r].second) ++linked;
                             const std::string diff = keys[r].second->PairDiff(*values[r].second);
                             if (!diff.empty()) {
                                 ++diverged;
@@ -3439,7 +3447,8 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
                             }
                         }
                     }
-                    printf("[KVPAIR] pair-check: pairs=%d diverged=%d.\n", checked, diverged);
+                    printf("[KVPAIR] pair-check: pairs=%d diverged=%d linked=%d pair_allocs=%llu consumed=%llu cancelled=%llu fallbacks=%llu reserved_now=%llu.\n",
+                           checked, diverged, linked, pairAllocs, pairConsumed, pairCancelled, pairFallbacks, reservedNow);
                 }
             }
             fflush(stdout);
