@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <deque>
+#include <atomic>
 #include <thread>
 #include <locale>
 #include <codecvt>
@@ -868,7 +869,7 @@ namespace fastllm {
             // under both locks, takes it, and reserves it in the partner for the same thread; the partner's next
             // allocation on that thread returns the reserved page. Releasing a page whose partner reservation is
             // still unconsumed cancels the reservation.
-            PagedCacheManager *pairPartner = nullptr;
+            std::atomic<PagedCacheManager*> pairPartner{nullptr};   // set once by PairPagedCacheManagers
             struct PairReservation { int page; std::thread::id owner; };
             std::deque<PairReservation> pairReserved;   // guarded by pageIndexLocker
             unsigned long long pairAllocs = 0, pairConsumed = 0, pairCancelled = 0, pairFallbacks = 0;
@@ -876,6 +877,10 @@ namespace fastllm {
             bool PairClaimableLocked(int page) const;
             void PairClaimLocked(int page);
             void PairCancelReservations(const std::vector<int> &pages);
+            // Append-preview support: claims `count` pages in both managers and reserves each of them for the
+            // calling thread in BOTH managers (FIFO), so the following K and V GetUnusedPageIndex(true) calls on
+            // this thread return exactly these ids. Returns false (nothing reserved) when not paired or deferred.
+            bool PairReserveForThread(int count, std::vector<int> &pages);
 
             // KVPAIR diagnostics: used only on the page-reservation failure path and by the opt-in
             // FASTLLM_PAGED_KV_PAIR_CHECK=1 check. K and V managers of one layer must hand out equal page ids.

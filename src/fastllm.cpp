@@ -6616,6 +6616,44 @@ namespace fastllm {
         return chosen;
     }
 
+    bool PagedCacheManager::PairReserveForThread(int count, std::vector<int> &pages) {
+        pages.clear();
+        PagedCacheManager *partner = this->pairPartner;
+        if (partner == nullptr || count <= 0) return false;
+        std::unique_lock<std::mutex> a(this->pageIndexLocker, std::defer_lock), b(partner->pageIndexLocker, std::defer_lock);
+        std::lock(a, b);
+        if (this->deferredRecycleEnabled || partner->deferredRecycleEnabled) return false;
+        const std::thread::id self = std::this_thread::get_id();
+        // Pages already reserved for this thread in this manager come first (they will be handed out first).
+        for (const auto &reservation : this->pairReserved)
+            if (reservation.owner == self && (int)pages.size() < count) pages.push_back(reservation.page);
+        while ((int)pages.size() < count) {
+            int chosen = -1;
+            for (int i = (int)this->freePages.size() - 1; i >= 0 && chosen < 0; --i)
+                if (partner->PairClaimableLocked(this->freePages[i])) chosen = this->freePages[i];
+            if (chosen < 0) {
+                bool chosenLeaf = false;
+                for (int candidate : this->triePages) {
+                    if (!this->PairClaimableLocked(candidate) || !partner->PairClaimableLocked(candidate)) continue;
+                    auto found = this->pageToTrieNode.find(candidate);
+                    const bool leaf = found == this->pageToTrieNode.end() || found->second->children.empty();
+                    if (chosen < 0 || (leaf && !chosenLeaf) ||
+                        (leaf == chosenLeaf && this->pageTimestamp[candidate] < this->pageTimestamp[chosen])) {
+                        chosen = candidate;
+                        chosenLeaf = leaf;
+                    }
+                }
+            }
+            if (chosen < 0) { ++this->pairFallbacks; break; }
+            this->PairClaimLocked(chosen);
+            partner->PairClaimLocked(chosen);
+            this->pairReserved.push_back(PairReservation{chosen, self});
+            partner->pairReserved.push_back(PairReservation{chosen, self});
+            pages.push_back(chosen);
+        }
+        return (int)pages.size() >= count;
+    }
+
     void PagedCacheManager::PairCancelReservations(const std::vector<int> &pages) {
         PagedCacheManager *partner = this->pairPartner;
         if (partner == nullptr || pages.empty()) return;

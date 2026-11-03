@@ -36,25 +36,37 @@ int main(int argc, char **argv) {
         }
     });
 
-    long mismatches = 0;
+    long mismatches = 0, previewMismatches = 0;
     for (int i = 0; i < iterations; ++i) {
         int kp = k.GetUnusedPageIndex(true);
         int vp = v.GetUnusedPageIndex(true);
         if (kp != vp) ++mismatches;
         k.ReleasePageIndex(kp);
         v.ReleasePageIndex(vp);
+        // Append-preview pattern (cudadevice CudaGenerateAppendPagedCacheBatchParamsOp): preview two ids on K,
+        // let the releaser run, then allocate K,V,K,V; with pairing the handed-out ids must equal the preview.
+        if (paired && (i % 4) == 0) {
+            std::vector<int> preview;
+            k.PairReserveForThread(2, preview);
+            std::this_thread::yield();
+            int k1 = k.GetUnusedPageIndex(true), v1 = v.GetUnusedPageIndex(true);
+            int k2 = k.GetUnusedPageIndex(true), v2 = v.GetUnusedPageIndex(true);
+            if (preview.size() != 2 || k1 != preview[0] || v1 != preview[0] || k2 != preview[1] || v2 != preview[1]) ++previewMismatches;
+            k.ReleasePageIndex(k1); v.ReleasePageIndex(v1); k.ReleasePageIndex(k2); v.ReleasePageIndex(v2);
+        }
     }
     stop = true;
     releaser.join();
 
     const std::string diff = k.PairDiff(v);
+    std::printf("preview_mismatches=%ld\n", previewMismatches);
     std::printf("paired=%d iterations=%d lease_cycles=%ld mismatches=%ld pair_allocs=%llu consumed=%llu cancelled=%llu "
                 "fallbacks=%llu reserved_left=%zu/%zu final_diff='%s'\n",
                 paired ? 1 : 0, iterations, leaseCycles.load(), mismatches, k.pairAllocs + v.pairAllocs,
                 k.pairConsumed + v.pairConsumed, k.pairCancelled + v.pairCancelled, k.pairFallbacks + v.pairFallbacks,
                 k.pairReserved.size(), v.pairReserved.size(), diff.c_str());
     if (paired) {
-        const bool ok = mismatches == 0 && diff.empty() && k.pairReserved.empty() && v.pairReserved.empty();
+        const bool ok = mismatches == 0 && previewMismatches == 0 && diff.empty() && k.pairReserved.empty() && v.pairReserved.empty();
         std::printf("%s\n", ok ? "PASS" : "FAIL");
         return ok ? 0 : 1;
     }
