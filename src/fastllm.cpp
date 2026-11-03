@@ -6654,42 +6654,13 @@ namespace fastllm {
         return (int)pages.size() >= count;
     }
 
-    void PagedCacheManager::PairCancelReservations(const std::vector<int> &pages) {
-        PagedCacheManager *partner = this->pairPartner;
-        if (partner == nullptr || pages.empty()) return;
-        std::unique_lock<std::mutex> a(this->pageIndexLocker, std::defer_lock), b(partner->pageIndexLocker, std::defer_lock);
-        std::lock(a, b);
-        if (partner->pairReserved.empty()) return;
-        for (int page : pages) {
-            if (page < 0 || page >= this->maxPages || this->pageRefCount[page] != 0) continue;
-            for (auto it = partner->pairReserved.begin(); it != partner->pairReserved.end(); ++it) {
-                if (it->page != page) continue;
-                partner->pairReserved.erase(it);
-                if (partner->freePagesSet.insert(page).second) partner->freePages.push_back(page);
-                ++partner->pairCancelled;
-                break;
-            }
-        }
-    }
-
-    namespace {
-        // KVPAIR: runs PairCancelReservations after the releasing scope dropped its own lock.
-        struct PairCancelOnExit {
-            PagedCacheManager *manager;
-            const std::vector<int> *pages;
-            ~PairCancelOnExit() { if (manager != nullptr) manager->PairCancelReservations(*pages); }
-        };
-    }
-
-    void PagedCacheManager::ReleasePageIndex(int pageIndex) {
-        std::vector<int> pairPages;
-        if (this->pairPartner != nullptr) pairPages.push_back(pageIndex);
-        PairCancelOnExit pairCancel{this->pairPartner != nullptr ? this : nullptr, &pairPages};
-        std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+    // Returns true when this call dropped the page's last reference (page handed out before, free now).
+    bool PagedCacheManager::ReleaseLocked(int pageIndex) {
         if (pageIndex < 0 || pageIndex >= this->maxPages ||
             this->pendingRecyclePages.count(pageIndex) ||
             this->quarantinedRecyclePages.count(pageIndex) ||
-            this->recycleReservePage == pageIndex) return;
+            this->recycleReservePage == pageIndex) return false;
+        const bool wasHeld = this->pageRefCount[pageIndex] > 0;
         this->pageRefCount[pageIndex]--;
         if (this->pageRefCount[pageIndex] <= 0) {
             this->pageRefCount[pageIndex] = 0;
@@ -6704,33 +6675,47 @@ namespace fastllm {
                     this->freePagesSet.insert(pageIndex);
                 }
             }
+            return wasHeld;
+        }
+        return false;
+    }
+
+    // KVPAIR: with a partner, release and reservation cancel run under both locks in one critical section, and
+    // only for pages whose last reference this call dropped, so a reservation made after the release is kept.
+    void PagedCacheManager::ReleasePairedLocked(const std::vector<int> &pageIndices) {
+        PagedCacheManager *partner = this->pairPartner;
+        for (int pageIndex : pageIndices) {
+            if (!this->ReleaseLocked(pageIndex) || partner->pairReserved.empty()) continue;
+            for (auto it = partner->pairReserved.begin(); it != partner->pairReserved.end(); ++it) {
+                if (it->page != pageIndex) continue;
+                partner->pairReserved.erase(it);
+                if (partner->freePagesSet.insert(pageIndex).second) partner->freePages.push_back(pageIndex);
+                ++partner->pairCancelled;
+                break;
+            }
         }
     }
 
-    void PagedCacheManager::ReleasePageIndices(const std::vector<int> &pageIndices) {
-        PairCancelOnExit pairCancel{this->pairPartner != nullptr ? this : nullptr, &pageIndices};
-        std::lock_guard<std::mutex> guard(this->pageIndexLocker);
-        for (int pageIndex : pageIndices) {
-            if (pageIndex < 0 || pageIndex >= this->maxPages ||
-                this->pendingRecyclePages.count(pageIndex) ||
-                this->quarantinedRecyclePages.count(pageIndex) ||
-                this->recycleReservePage == pageIndex) continue;
-            this->pageRefCount[pageIndex]--;
-            if (this->pageRefCount[pageIndex] <= 0) {
-                this->pageRefCount[pageIndex] = 0;
-                if (this->pageToTrieNode.find(pageIndex) != this->pageToTrieNode.end()) {
-                    if (this->triePagesSet.find(pageIndex) == this->triePagesSet.end()) {
-                        this->triePages.push_back(pageIndex);
-                        this->triePagesSet.insert(pageIndex);
-                    }
-                } else {
-                    if (this->freePagesSet.find(pageIndex) == this->freePagesSet.end()) {
-                        this->freePages.push_back(pageIndex);
-                        this->freePagesSet.insert(pageIndex);
-                    }
-                }
-            }
+    void PagedCacheManager::ReleasePageIndex(int pageIndex) {
+        if (PagedCacheManager *partner = this->pairPartner) {
+            std::unique_lock<std::mutex> a(this->pageIndexLocker, std::defer_lock), b(partner->pageIndexLocker, std::defer_lock);
+            std::lock(a, b);
+            this->ReleasePairedLocked(std::vector<int>{pageIndex});
+            return;
         }
+        std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+        this->ReleaseLocked(pageIndex);
+    }
+
+    void PagedCacheManager::ReleasePageIndices(const std::vector<int> &pageIndices) {
+        if (PagedCacheManager *partner = this->pairPartner) {
+            std::unique_lock<std::mutex> a(this->pageIndexLocker, std::defer_lock), b(partner->pageIndexLocker, std::defer_lock);
+            std::lock(a, b);
+            this->ReleasePairedLocked(pageIndices);
+            return;
+        }
+        std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+        for (int pageIndex : pageIndices) this->ReleaseLocked(pageIndex);
     }
 
     void PagedCacheManager::Pick(std::vector<int> &pageIds) {

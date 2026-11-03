@@ -66,7 +66,8 @@ int main(int argc, char **argv) {
                 k.pairConsumed + v.pairConsumed, k.pairCancelled + v.pairCancelled, k.pairFallbacks + v.pairFallbacks,
                 k.pairReserved.size(), v.pairReserved.size(), diff.c_str());
     if (paired) {
-        const bool ok = mismatches == 0 && previewMismatches == 0 && diff.empty() && k.pairReserved.empty() && v.pairReserved.empty();
+        // free-list ORDER may differ under pairing (allocation searches a common page); sets must be equal
+        const bool ok = mismatches == 0 && previewMismatches == 0 && (diff.empty() || diff == "free_order") && k.pairReserved.empty() && v.pairReserved.empty();
         std::printf("%s\n", ok ? "PASS" : "FAIL");
         return ok ? 0 : 1;
     }

@@ -876,7 +876,8 @@ namespace fastllm {
             int PairAllocate();
             bool PairClaimableLocked(int page) const;
             void PairClaimLocked(int page);
-            void PairCancelReservations(const std::vector<int> &pages);
+            bool ReleaseLocked(int pageIndex);   // caller holds pageIndexLocker
+            void ReleasePairedLocked(const std::vector<int> &pageIndices);   // caller holds both locks
             // Append-preview support: claims `count` pages in both managers and reserves each of them for the
             // calling thread in BOTH managers (FIFO), so the following K and V GetUnusedPageIndex(true) calls on
             // this thread return exactly these ids. Returns false (nothing reserved) when not paired or deferred.
