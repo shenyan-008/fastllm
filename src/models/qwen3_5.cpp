@@ -11215,9 +11215,8 @@ namespace fastllm {
         const bool allocationFreeServing = Qwen35NeedsAllocationFreeServing();
         const bool reserveDFlashWeights =
             HasDFlashWeights() && !dflashWeightsPrepared;
-        const bool pdMixReserve = Qwen35PdMixEnabled();
         if (!cudaGraphEnabled && !allocationFreeServing &&
-            !reserveDFlashWeights && !pdMixReserve) {
+            !reserveDFlashWeights) {
             return 0;
         }
         std::vector<int> devices;
@@ -11225,21 +11224,6 @@ namespace fastllm {
         if (!GetQwen35GPUForwardDevices(this->deviceMap, devices, ratios) ||
             std::find(devices.begin(), devices.end(), deviceId) == devices.end()) {
             return 0;
-        }
-        // PDMIX: the fixed FlashInfer batch-prefill float workspace of this rank
-        // (fastllm-paged-attention.cu) is reserved before the KV pool is sized.
-        long long pdMixWorkspaceBytes = 0;
-        if (pdMixReserve) {
-            const int ranks = std::max(1, (int)devices.size());
-            const int qoHeads = (num_attention_heads + ranks - 1) / ranks;
-            const int kvHeads = std::max(1, num_key_value_heads / ranks);
-            pdMixWorkspaceBytes = (long long)FastllmFlashInferPrefillFloatWorkspaceCap(
-                deviceId, qoHeads, kvHeads, head_dim);
-            printf("[Fastllm] PDMIX GPU %d: FlashInfer prefill float workspace reserve %.2f MB (qo=%d kv=%d dim=%d).\n",
-                   deviceId, pdMixWorkspaceBytes / 1e6, qoHeads, kvHeads, head_dim);
-        }
-        if (!cudaGraphEnabled && !allocationFreeServing && !reserveDFlashWeights) {
-            return pdMixWorkspaceBytes;
         }
         // Ordinary graph mode only reserves accounting headroom for the shared
         // max-batch workspace and graph objects. Strict memcheck additionally
@@ -11339,7 +11323,7 @@ namespace fastllm {
                 reserveBytes += 1600LL * 1024 * 1024;
             }
         }
-        return reserveBytes + pdMixWorkspaceBytes;
+        return reserveBytes;
 #else
         (void)deviceId;
         return 0;

@@ -521,11 +521,10 @@ void FastllmFlashInferAppendPointerKey(std::vector<uint32_t> &key,
 #endif
 
 // PDMIX (FASTLLM_QWEN35_PD_MIX=1, exact): the batch-prefill split-KV float
-// workspace is one fixed buffer per host thread and device, sized once at the
-// planner's upper bound and reused (vLLM f48cc626 allocates one fixed FlashInfer
-// workspace buffer per backend instead of one per plan). Per-plan buffers are freed
-// after the stream, so mixed rounds piled up many sizes in the pool and ran the GPU
-// out of memory. Off: per-plan buffers, unchanged.
+// workspace is one persistent buffer per host thread and device that only grows
+// to the largest size a plan asked for, instead of one buffer per plan freed after
+// the stream (vLLM 83c078d9 vllm/v1/attention/backends/flashinfer.py:1231-1254 keeps
+// one workspace buffer per builder). Off: per-plan buffers, unchanged.
 static bool FastllmFlashInferFixedPrefillFloat() {
     static const bool enabled = [] {
         const char *value = std::getenv("FASTLLM_QWEN35_PD_MIX");
@@ -534,36 +533,22 @@ static bool FastllmFlashInferFixedPrefillFloat() {
     return enabled;
 }
 
-// Upper bound of the split-KV float workspace of one FlashInfer batch-prefill plan
-// (third_party/flashinfer/attention/scheduler.cuh PrefillPlanImpl: tmp_v + tmp_s with
-// padded_batch_size <= 2 * num_sm / num_kv_heads when split without CUDA graph and
-// cta_tile_q <= 128), plus the two 16-byte alignments.
-size_t FastllmFlashInferPrefillFloatWorkspaceCap(int device, int numQoHeads, int numKvHeads, int headDim) {
-    int numSm = 0;
-    if (numQoHeads <= 0 || numKvHeads <= 0 || headDim <= 0 ||
-        cudaDeviceGetAttribute(&numSm, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
-        numSm <= 0) {
-        return 0;
-    }
-    const size_t maxBatch = (size_t)(2 * numSm) / (size_t)numKvHeads;
-    const size_t rows = (size_t)numQoHeads * maxBatch * 128;
-    return rows * (size_t)headDim * sizeof(float) + rows * sizeof(float) + 32;
-}
-
-static void *FastllmFlashInferFixedPrefillFloatBuffer(size_t bytes, int numQoHeads, int numKvHeads, int headDim) {
+static void *FastllmFlashInferFixedPrefillFloatBuffer(size_t bytes) {
     struct Buffer { void *data = nullptr; size_t size = 0; };
     static thread_local std::map<int, Buffer> buffers;
     int device = -1;
     if (cudaGetDevice(&device) != cudaSuccess) return nullptr;
     Buffer &buffer = buffers[device];
     if (buffer.size >= bytes && buffer.data != nullptr) return buffer.data;
-    const size_t want = std::max(bytes,
-        FastllmFlashInferPrefillFloatWorkspaceCap(device, numQoHeads, numKvHeads, headDim));
-    void *data = FastllmCudaMalloc(want);
-    if (data == nullptr) return nullptr;
+    const size_t want = bytes;
+    // Return the smaller buffer first so the pool can serve the larger one.
     if (buffer.data != nullptr && !FastllmCudaFreeAfterCurrentThreadStream(buffer.data)) {
         FastllmCudaFree(buffer.data);
     }
+    buffer.data = nullptr;
+    buffer.size = 0;
+    void *data = FastllmCudaMalloc(want);
+    if (data == nullptr) return nullptr;
     buffer.data = data;
     buffer.size = want;
     return data;
@@ -855,8 +840,7 @@ bool FastllmCudaHalfPagedAttentionBatch(fastllm::Data &q, fastllm::Data &kCaches
         // per-plan buffer pinned by the pool.
         auto acquireFloat = [&](size_t bytes) {
             if (FastllmFlashInferFixedPrefillFloat() && !stream_is_capturing) {
-                float_ptr = FastllmFlashInferFixedPrefillFloatBuffer(
-                    bytes, (int)num_qo_heads_per_batch, (int)numHeads, (int)headDim);
+                float_ptr = FastllmFlashInferFixedPrefillFloatBuffer(bytes);
             } else {
                 float_scratch.reset(FastllmCudaMalloc(bytes));
                 float_ptr = float_scratch.get();
