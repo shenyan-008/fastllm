@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -872,13 +873,17 @@ public:
             auto &record = *pageIt->second;
             if (success) {
                 if (std::find(record.durableCheckpointRoots.begin(), record.durableCheckpointRoots.end(), key) ==
-                    record.durableCheckpointRoots.end()) record.durableCheckpointRoots.push_back(key);
+                    record.durableCheckpointRoots.end()) {
+                    record.durableCheckpointRoots.push_back(key);
+                    ++rootRefs_;
+                }
             } else if (record.durableCheckpointRoots.empty()) {
                 record.durableState = PrefixCacheDurableState::FAILED;
             }
             RefreshDurableStateLocked(record);
         }
         TrimCheckpointRecordsLocked();
+        if (success) ForgetOldDurableCheckpointsLocked();
         return true;
     }
 
@@ -950,7 +955,9 @@ public:
             auto pageIt = pages_.find(identity.CanonicalKey());
             if (pageIt != pages_.end()) {
                 auto &roots = pageIt->second->durableCheckpointRoots;
+                const size_t before = roots.size();
                 roots.erase(std::remove(roots.begin(), roots.end(), key), roots.end());
+                rootRefs_ -= before - roots.size();
                 RefreshDurableStateLocked(*pageIt->second);
             }
         }
@@ -1136,6 +1143,97 @@ private:
         return removed;
     }
 
+public:
+    // LEDGERBOUND diagnostics: O(1) counters, no map walk (printed by the SSD watermark when enabled).
+    struct LedgerStats {
+        size_t checkpoints = 0, pages = 0, rootRefs = 0, durablePageRefs = 0, forgotten = 0;
+    };
+    LedgerStats Stats() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        LedgerStats out;
+        out.checkpoints = checkpoints_.size(); out.pages = pages_.size(); out.rootRefs = rootRefs_;
+        out.durablePageRefs = durablePageRefs_; out.forgotten = forgottenCheckpoints_;
+        return out;
+    }
+    // FASTLLM_PREFIX_LEDGER_BOUND=1 (strict "1", default off): bound the in-memory DURABLE checkpoint
+    // rows. Each row keeps its full page list and adds its key to every page's root list, and a long
+    // request checkpoints every chunk with all pages from the start, so without a bound the ledger
+    // grows with the square of request length and never shrinks (measured: logs/a6-memprobe-20261103).
+    // The oldest idle DURABLE rows beyond FASTLLM_PREFIX_LEDGER_MAX_PAGE_REFS page references
+    // (default 1048576) are forgotten exactly as after a restart: SSD bytes stay, restore of that
+    // root is decided as for an untracked root, and FIFO retirement of that root is vetoed (kept).
+    // The newest idle row and any row with a page resident in L2 are never forgotten.
+    static bool LedgerBoundEnabled() {
+        static const bool enabled = [] {
+            const char *v = std::getenv("FASTLLM_PREFIX_LEDGER_BOUND");
+            return v != nullptr && v[0] == '1' && v[1] == '\0';
+        }();
+        return enabled;
+    }
+    static bool LedgerStatsEnabled() {
+        static const bool enabled = [] {
+            const char *v = std::getenv("FASTLLM_PREFIX_LEDGER_STATS");
+            return LedgerBoundEnabled() || (v != nullptr && v[0] == '1' && v[1] == '\0');
+        }();
+        return enabled;
+    }
+    static size_t LedgerMaxDurablePageRefs() {
+        static const size_t value = [] {
+            const char *v = std::getenv("FASTLLM_PREFIX_LEDGER_MAX_PAGE_REFS");
+            const long long parsed = v != nullptr ? std::atoll(v) : 0;
+            return parsed > 0 ? size_t(parsed) : size_t(1) << 20;
+        }();
+        return value;
+    }
+
+private:
+    size_t ForgetOldDurableCheckpointsLocked() {
+        if (!LedgerBoundEnabled()) return 0;
+        std::vector<std::pair<uint64_t, std::string>> idle;
+        size_t refs = 0;
+        for (const auto &entry : checkpoints_) {
+            const auto &row = entry.second;
+            if (row.state == CheckpointState::DURABLE && !row.writerActive && row.activeReaders == 0) {
+                idle.emplace_back(row.sequence, entry.first);
+                refs += row.pages.size();
+            }
+        }
+        const size_t budget = LedgerMaxDurablePageRefs();
+        size_t forgotten = 0;
+        if (refs > budget && idle.size() > 1) {
+            std::sort(idle.begin(), idle.end());
+            for (size_t i = 0; i + 1 < idle.size() && refs > budget; ++i) {
+                auto it = checkpoints_.find(idle[i].second);
+                if (it == checkpoints_.end()) continue;
+                bool inL2 = false;
+                for (const auto &identity : it->second.pages) {
+                    auto pageIt = pages_.find(identity.CanonicalKey());
+                    if (pageIt != pages_.end() && pageIt->second->runtimeTier == PrefixCacheRuntimeTier::L2) {
+                        inL2 = true;
+                        break;
+                    }
+                }
+                if (inL2) continue;
+                for (const auto &identity : it->second.pages) {
+                    auto pageIt = pages_.find(identity.CanonicalKey());
+                    if (pageIt == pages_.end()) continue;
+                    auto &roots = pageIt->second->durableCheckpointRoots;
+                    const size_t before = roots.size();
+                    roots.erase(std::remove(roots.begin(), roots.end(), idle[i].second), roots.end());
+                    rootRefs_ -= before - roots.size();
+                    RefreshDurableStateLocked(*pageIt->second);
+                }
+                refs -= it->second.pages.size();
+                checkpoints_.erase(it);
+                ++forgotten;
+            }
+        }
+        durablePageRefs_ = refs;
+        forgottenCheckpoints_ += forgotten;
+        if (forgotten != 0) TrimInactiveLocked();
+        return forgotten;
+    }
+
     // Explicit TrimInactive and existing batch/checkpoint call sites keep the
     // full-sweep contract. Visit each entry once rather than restarting at begin
     // after every removal; the same eligible entries are removed in map order.
@@ -1195,6 +1293,9 @@ private:
     size_t maxRecords_ = 262144;
     std::string trimResumeKey_; // One owned key only; no unbounded candidate queue.
     size_t maxCheckpoints_ = 65536;
+    size_t rootRefs_ = 0;            // LEDGERBOUND counters (mutex protected)
+    size_t durablePageRefs_ = 0;
+    size_t forgottenCheckpoints_ = 0;
     std::unordered_map<std::string, std::shared_ptr<PageRecord>> pages_;
     std::unordered_map<uint64_t, std::string> runtimeTokens_;
     std::unordered_map<std::string, CheckpointRecord> checkpoints_;

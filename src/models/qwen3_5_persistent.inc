@@ -3396,6 +3396,23 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
                    (unsigned long long)credits,
                    (unsigned long long)expectedCheckpoints.load(),
                    (unsigned long long)degraded.load(), writeWorkerCount);
+            // LEDGERBOUND: page-ledger size (O(1) counters), at most every 5 s, only when
+            // FASTLLM_PREFIX_LEDGER_BOUND=1 or FASTLLM_PREFIX_LEDGER_STATS=1.
+            if (model->pagedPageLedger && PrefixCachePageLedger::LedgerStatsEnabled()) {
+                static std::atomic<int64_t> lastLedgerPrintMs{0};
+                const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                int64_t last = lastLedgerPrintMs.load(std::memory_order_relaxed);
+                if (nowMs - last >= 5000 &&
+                    lastLedgerPrintMs.compare_exchange_strong(last, nowMs, std::memory_order_relaxed)) {
+                    const auto ls = model->pagedPageLedger->Stats();
+                    printf("[PrefixCache] ledger-stats: bound=%d checkpoints=%zu pages=%zu root_refs=%zu "
+                           "durable_page_refs=%zu budget_page_refs=%zu forgotten=%zu.\n",
+                           PrefixCachePageLedger::LedgerBoundEnabled() ? 1 : 0, ls.checkpoints, ls.pages,
+                           ls.rootRefs, ls.durablePageRefs, PrefixCachePageLedger::LedgerMaxDurablePageRefs(),
+                           ls.forgotten);
+                }
+            }
             fflush(stdout);
             // 峰值按检查点重置：只重置**本 lane** 的峰值，本 lane 下一次打印的仍是"下一张检查点"
             // 的峰值；全局 pinned 槽峰值看 slot_peak。
