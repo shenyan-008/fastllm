@@ -520,6 +520,55 @@ void FastllmFlashInferAppendPointerKey(std::vector<uint32_t> &key,
 } // namespace
 #endif
 
+// PDMIX (FASTLLM_QWEN35_PD_MIX=1, exact): the batch-prefill split-KV float
+// workspace is one fixed buffer per host thread and device, sized once at the
+// planner's upper bound and reused (vLLM f48cc626 allocates one fixed FlashInfer
+// workspace buffer per backend instead of one per plan). Per-plan buffers are freed
+// after the stream, so mixed rounds piled up many sizes in the pool and ran the GPU
+// out of memory. Off: per-plan buffers, unchanged.
+static bool FastllmFlashInferFixedPrefillFloat() {
+    static const bool enabled = [] {
+        const char *value = std::getenv("FASTLLM_QWEN35_PD_MIX");
+        return value != nullptr && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
+// Upper bound of the split-KV float workspace of one FlashInfer batch-prefill plan
+// (third_party/flashinfer/attention/scheduler.cuh PrefillPlanImpl: tmp_v + tmp_s with
+// padded_batch_size <= 2 * num_sm / num_kv_heads when split without CUDA graph and
+// cta_tile_q <= 128), plus the two 16-byte alignments.
+size_t FastllmFlashInferPrefillFloatWorkspaceCap(int device, int numQoHeads, int numKvHeads, int headDim) {
+    int numSm = 0;
+    if (numQoHeads <= 0 || numKvHeads <= 0 || headDim <= 0 ||
+        cudaDeviceGetAttribute(&numSm, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+        numSm <= 0) {
+        return 0;
+    }
+    const size_t maxBatch = (size_t)(2 * numSm) / (size_t)numKvHeads;
+    const size_t rows = (size_t)numQoHeads * maxBatch * 128;
+    return rows * (size_t)headDim * sizeof(float) + rows * sizeof(float) + 32;
+}
+
+static void *FastllmFlashInferFixedPrefillFloatBuffer(size_t bytes, int numQoHeads, int numKvHeads, int headDim) {
+    struct Buffer { void *data = nullptr; size_t size = 0; };
+    static thread_local std::map<int, Buffer> buffers;
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess) return nullptr;
+    Buffer &buffer = buffers[device];
+    if (buffer.size >= bytes && buffer.data != nullptr) return buffer.data;
+    const size_t want = std::max(bytes,
+        FastllmFlashInferPrefillFloatWorkspaceCap(device, numQoHeads, numKvHeads, headDim));
+    void *data = FastllmCudaMalloc(want);
+    if (data == nullptr) return nullptr;
+    if (buffer.data != nullptr && !FastllmCudaFreeAfterCurrentThreadStream(buffer.data)) {
+        FastllmCudaFree(buffer.data);
+    }
+    buffer.data = data;
+    buffer.size = want;
+    return data;
+}
+
 bool FastllmCudaHalfPagedAttentionBatch(fastllm::Data &q, fastllm::Data &kCaches, fastllm::Data &vCaches, fastllm::Data &qSizes, fastllm::Data &pageSizes, fastllm::Data &pageIndexs, fastllm::Data &lastPageLens, fastllm::Data &output, int group, float scale, int attentionType, bool inited, bool sync, bool enableCudaGraph, int flashInferCudaGraph, int windowLeft) {
 #ifndef FASTLLM_ENABLE_FLASHINFER
     fastllm::AssertInFastLLM(windowLeft < 0,
@@ -793,6 +842,7 @@ bool FastllmCudaHalfPagedAttentionBatch(fastllm::Data &q, fastllm::Data &kCaches
             if (!FastllmCudaFreeAfterCurrentThreadStream(ptr)) FastllmCudaFree(ptr);
         };
         std::unique_ptr<void, decltype(releaseScratch)> float_scratch(nullptr, releaseScratch);
+        void *float_ptr = nullptr;
         PrefillPlanInfo plan_info;
         void *plan_int_base = workspace.d_int_workspace;
         std::shared_ptr<PrefillPlanCacheEntry> plan_entry;
@@ -801,6 +851,18 @@ bool FastllmCudaHalfPagedAttentionBatch(fastllm::Data &q, fastllm::Data &kCaches
         unsigned long long capture_id = 0;
         bool stream_is_capturing =
             FastllmFlashInferCaptureId(stream, capture_id);
+        // Fixed buffer only outside stream capture: a captured graph keeps its own
+        // per-plan buffer pinned by the pool.
+        auto acquireFloat = [&](size_t bytes) {
+            if (FastllmFlashInferFixedPrefillFloat() && !stream_is_capturing) {
+                float_ptr = FastllmFlashInferFixedPrefillFloatBuffer(
+                    bytes, (int)num_qo_heads_per_batch, (int)numHeads, (int)headDim);
+            } else {
+                float_scratch.reset(FastllmCudaMalloc(bytes));
+                float_ptr = float_scratch.get();
+            }
+            if (float_ptr == nullptr) throw std::bad_alloc();
+        };
         // PrefillPlan writes its integer schedule into the shared FlashInfer
         // workspace.  Different attention signatures overwrite that data.
         // Eager execution keeps one reusable private copy per stable signature
@@ -837,12 +899,11 @@ bool FastllmCudaHalfPagedAttentionBatch(fastllm::Data &q, fastllm::Data &kCaches
                     pageLen, useFlashInferCudaGraph, sizeof(QType), windowLeft, -1, false, 0, 0, stream));
             workspace.EnsureIntCapacity(intBytes);
             if (floatBytes > 0) {
-                float_scratch.reset(FastllmCudaMalloc(floatBytes));
-                if (!float_scratch) throw std::bad_alloc();
+                acquireFloat(floatBytes);
             }
             PrefillPlanInfo created_plan_info;
             cudaError_t plan_status = PrefillPlan<uint32_t>(
-                    float_scratch.get(), floatBytes, workspace.d_int_workspace, workspace.h_page_locked_int_workspace,
+                    float_ptr, floatBytes, workspace.d_int_workspace, workspace.h_page_locked_int_workspace,
                     workspace.int_workspace_size, created_plan_info,
                     (uint32_t*)qSizes.cpuIntDatas.data(), (uint32_t*)pageSizes.cpuIntDatas.data(),
                     total_num_rows, batch_size, num_qo_heads_per_batch, numHeads, headDim, headDim,
@@ -990,9 +1051,8 @@ bool FastllmCudaHalfPagedAttentionBatch(fastllm::Data &q, fastllm::Data &kCaches
         }
         plan_entry = entry;
         plan_info = entry->plan_info;
-        if (entry->float_plan_bytes > 0 && float_scratch == nullptr) {
-            float_scratch.reset(FastllmCudaMalloc(entry->float_plan_bytes));
-            if (!float_scratch) throw std::bad_alloc();
+        if (entry->float_plan_bytes > 0 && float_ptr == nullptr) {
+            acquireFloat(entry->float_plan_bytes);
         }
         plan_int_base = entry->d_int_plan;
         if (dynamic_decode_plan) {
@@ -1048,9 +1108,9 @@ bool FastllmCudaHalfPagedAttentionBatch(fastllm::Data &q, fastllm::Data &kCaches
                     static_cast<uint8_t*>(plan_int_base) + plan_info.block_valid_mask_offset);
             }
             tmp_v = reinterpret_cast<QType*>(
-                static_cast<uint8_t*>(float_scratch.get()) + plan_info.v_offset);
+                static_cast<uint8_t*>(float_ptr) + plan_info.v_offset);
             tmp_s = reinterpret_cast<float*>(
-                static_cast<uint8_t*>(float_scratch.get()) + plan_info.s_offset);
+                static_cast<uint8_t*>(float_ptr) + plan_info.s_offset);
         }
 
         if (launch_dynamic_decode_plan) {

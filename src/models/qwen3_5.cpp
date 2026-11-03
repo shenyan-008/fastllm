@@ -11215,8 +11215,9 @@ namespace fastllm {
         const bool allocationFreeServing = Qwen35NeedsAllocationFreeServing();
         const bool reserveDFlashWeights =
             HasDFlashWeights() && !dflashWeightsPrepared;
+        const bool pdMixReserve = Qwen35PdMixEnabled();
         if (!cudaGraphEnabled && !allocationFreeServing &&
-            !reserveDFlashWeights) {
+            !reserveDFlashWeights && !pdMixReserve) {
             return 0;
         }
         std::vector<int> devices;
@@ -11224,6 +11225,21 @@ namespace fastllm {
         if (!GetQwen35GPUForwardDevices(this->deviceMap, devices, ratios) ||
             std::find(devices.begin(), devices.end(), deviceId) == devices.end()) {
             return 0;
+        }
+        // PDMIX: the fixed FlashInfer batch-prefill float workspace of this rank
+        // (fastllm-paged-attention.cu) is reserved before the KV pool is sized.
+        long long pdMixWorkspaceBytes = 0;
+        if (pdMixReserve) {
+            const int ranks = std::max(1, (int)devices.size());
+            const int qoHeads = (num_attention_heads + ranks - 1) / ranks;
+            const int kvHeads = std::max(1, num_key_value_heads / ranks);
+            pdMixWorkspaceBytes = (long long)FastllmFlashInferPrefillFloatWorkspaceCap(
+                deviceId, qoHeads, kvHeads, head_dim);
+            printf("[Fastllm] PDMIX GPU %d: FlashInfer prefill float workspace reserve %.2f MB (qo=%d kv=%d dim=%d).\n",
+                   deviceId, pdMixWorkspaceBytes / 1e6, qoHeads, kvHeads, head_dim);
+        }
+        if (!cudaGraphEnabled && !allocationFreeServing && !reserveDFlashWeights) {
+            return pdMixWorkspaceBytes;
         }
         // Ordinary graph mode only reserves accounting headroom for the shared
         // max-batch workspace and graph objects. Strict memcheck additionally
@@ -11323,7 +11339,7 @@ namespace fastllm {
                 reserveBytes += 1600LL * 1024 * 1024;
             }
         }
-        return reserveBytes;
+        return reserveBytes + pdMixWorkspaceBytes;
 #else
         (void)deviceId;
         return 0;
@@ -24766,6 +24782,9 @@ namespace fastllm {
                 auto promptIt = dflashContexts.find(pdMixTail.ctx);
                 const int expected = pdMixTail.ctx->cacheLen +
                     pdMixTail.ctx->preTokens - pdMixTail.len;
+                if (promptIt == dflashContexts.end() && expected == 0) {
+                    promptIt = dflashContexts.emplace(pdMixTail.ctx, DFlashContext()).first;
+                }
                 AssertInFastLLM(promptIt != dflashContexts.end() &&
                                 promptIt->second.committedTokens == expected,
                                 "PDMIX prompt DFlash cache is not aligned.\n");
@@ -26907,7 +26926,7 @@ namespace fastllm {
                           Qwen35MtpSupportsGenerationConfig(c->generationConfig);
                 }
                 ResponseContext *pc = pdMixPromptCtx;
-                ok &= pc != nullptr && pc->multimodalInput.empty() && pc->preTokens > 0;
+                ok &= pc != nullptr && pc->multimodalInput.empty();
                 // The mixed forward needs the fused ragged prefill (else ForwardGPU
                 // splits rows and the verify logits mapping breaks) and the compact
                 // replay rollback (Qwen35MTPBatchForward picks prefix snapshots for
@@ -26939,8 +26958,11 @@ namespace fastllm {
                 if (ok) {
                     std::lock_guard<std::mutex> guard(model->mtpCacheMutex);
                     auto cacheIt = model->dflashContexts.find(pc);
-                    ok = cacheIt != model->dflashContexts.end() &&
-                         cacheIt->second.committedTokens == pc->cacheLen + pc->preTokens;
+                    // A fresh prompt has no draft context yet; the seed creates it
+                    // (same rule as the prompt-only seed, expectedTokens == 0).
+                    ok = cacheIt != model->dflashContexts.end() ?
+                         cacheIt->second.committedTokens == pc->cacheLen + pc->preTokens :
+                         pc->cacheLen + pc->preTokens == 0;
                 }
                 pdMixSelect = ok;
             }
@@ -27129,6 +27151,13 @@ namespace fastllm {
                                 int remaining = batchedPrefillTokenLimit - selectedDecodeTokens;
                                 if (remaining <= 0) continue;
                                 scheduledTokens = std::min(scheduledTokens, remaining);
+                            }
+                            if (pdMixSelect) {
+                                // A prefix hit moved the prompt start: the planned chunk
+                                // and its draft alignment no longer hold, so it runs
+                                // in the next round instead (pdMixSkipRound).
+                                if (ctx->cacheLen != 0) continue;
+                                scheduledTokens = std::min(scheduledTokens, pdMixPromptTokens);
                             }
                         }
                         if (multiPrefillEnabled) {
@@ -27365,6 +27394,9 @@ namespace fastllm {
                             }
                             ctx->prefillRemain =
                                 std::max(0, ctx->prefillRemain - fedTokens);
+                            // The mixed forward has no prompt logits: never its last chunk.
+                            AssertInFastLLM(!pdMixSelect || ctx->prefillRemain > 0,
+                                            "PDMIX selected the final prompt chunk.\n");
                         }
                     }
 
