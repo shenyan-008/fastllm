@@ -748,6 +748,16 @@ namespace fastllm {
         return Qwen35ChunkPrefillEnabled() && value != nullptr && std::strcmp(value, "1") == 0;
     }
 
+    // FASTLLM_QWEN35_CHUNK_WIDE_SIZE: forward size under CHUNK_WIDE, default 3072.
+    static int Qwen35ChunkWideSize() {
+        static const int value = [] {
+            const char *env = std::getenv("FASTLLM_QWEN35_CHUNK_WIDE_SIZE");
+            const int v = env != nullptr ? std::atoi(env) : 0;
+            return v > 0 ? std::min(v, 8192) : 3072;
+        }();
+        return value;
+    }
+
     // FASTLLM_QWEN35_CKPT_TIMER=1: host spans of one prefill checkpoint, one line per checkpoint.
     static bool Qwen35CkptTimerEnabled() {
         static const bool enabled = [] {
@@ -952,6 +962,20 @@ namespace fastllm {
         return value;
     }
     static const int QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE = Qwen35PrefillChunkMax();
+    // MMCHUNK (FASTLLM_QWEN35_MM_PREFILL_CHUNK_MAX, default 0 = keep today's
+    // 2048 cap): the multimodal loop below caps its chunk at the DFlash long
+    // prefill size, so raising the text-path knob would silently change image
+    // prefill too. 0 leaves every existing behaviour byte identical.
+    static int Qwen35MultimodalPrefillChunkCap() {
+        static const int value = []() {
+            const char *env = getenv("FASTLLM_QWEN35_MM_PREFILL_CHUNK_MAX");
+            int v = (env != nullptr) ? atoi(env) : 0;
+            if (v < 512) return 0;
+            if (v > 8192) return 8192;
+            return v;
+        }();
+        return value > 0 ? value : QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE;
+    }
 
     static int Qwen35DFlashCacheTrimThreshold(int slidingWindow) {
         const int keepTokens = std::max(1, slidingWindow - 1);
@@ -11934,7 +11958,7 @@ namespace fastllm {
         if (!context->multimodalInput.empty()) {
             int chunkSize = GetChunkedPrefillSize();
             if (RequiresDFlashPrefixSnapshot(context)) {
-                chunkSize = std::min(chunkSize, QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE);
+                chunkSize = std::min(chunkSize, Qwen35MultimodalPrefillChunkCap());
             }
             // Preserve the actual prefill chunk boundaries; a page-aligned
             // tail alone is not a complete chunk (FP8/GDN is shape-sensitive).
@@ -12419,7 +12443,7 @@ namespace fastllm {
     int Qwen3_5Model::GetChunkedPrefillSize() {
         int base = basellm::GetChunkedPrefillSize();
         if (Qwen35ChunkWideEnabled() && !kvMemConfig.enabled && chunkedPrefillSize < 0)
-            return 3072;
+            return Qwen35ChunkWideSize();
         if (!Qwen35LinearPrefixCacheEnabled() ||
             !Qwen35HasLinearAttentionLayers(this, this->block_cnt)) {
             return base;
@@ -39549,7 +39573,7 @@ namespace fastllm {
             const int overlapChunkSize = configuredMultimodalChunkSize > 0 ?
                 configuredMultimodalChunkSize :
                 std::min(GetChunkedPrefillSize() > 0 ? GetChunkedPrefillSize() : totalLen,
-                         QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE);
+                         Qwen35MultimodalPrefillChunkCap());
             bool overlapDFlashPrefill =
                 Qwen35MoeIsTrueString(std::getenv("FASTLLM_DFLASH_PREFILL_OVERLAP")) &&
                 seedDFlash &&
@@ -39626,7 +39650,7 @@ namespace fastllm {
             }
             if (configuredMultimodalChunkSize <= 0 && seedDFlash) {
                 chunkSize = std::min(
-                    chunkSize, QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE);
+                    chunkSize, Qwen35MultimodalPrefillChunkCap());
             }
             chunkSize = std::max(1, std::min(chunkSize, totalLen));
 

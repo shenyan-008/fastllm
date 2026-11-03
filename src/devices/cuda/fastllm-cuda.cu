@@ -24157,6 +24157,15 @@ static bool FastllmChunkGdnUseCommon64() {
         fastllmCudaGraphPointerTableScopes.empty();
 }
 
+// Default off: packed prefill with more than 8 rows falls back to legacy.
+static bool FastllmChunkGdnWideLegacy() {
+    static const bool enabled = [] {
+        const char *value = std::getenv("FASTLLM_CUDA_GDN_WIDE_LEGACY");
+        return value != nullptr && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
 struct FastllmChunkGdn64Layout {
     int batch, heads, keyHeads, chunks, totalChunks, windowStart, windowChunks;
     bool ragged, applyDecay;
@@ -24373,6 +24382,13 @@ static bool FastllmChunkGdnCommon64(
         (ragged && q.dims[0] != 1)) return false;
     const int batch = ragged ? (int)seqLens.size() : q.dims[0];
     const int heads = v.dims[1], keyHeads = q.dims[1];
+    // The layout arrays hold 8 rows. With the flag, more rows use the legacy
+    // varlen kernel (one H block per row/head, like vLLM cu_seqlens kernels)
+    // instead of failing the request; nothing has been written yet.
+    if (ragged && batch > 8 && legacyFallback && FastllmChunkGdnWideLegacy()) {
+        *legacyFallback = true;
+        return false;
+    }
     if (batch <= 0 || batch > 8 || heads <= 0 || keyHeads <= 0 ||
         heads % keyHeads || q.dataType != fastllm::DataType::FLOAT16 ||
         state.dataType != fastllm::DataType::FLOAT16) return false;
