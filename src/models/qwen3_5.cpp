@@ -1969,6 +1969,35 @@ namespace fastllm {
             return enabled;
         }
 
+        // MMDECODEBATCH (FASTLLM_QWEN35_MM_DECODE_BATCH=1, exact, default off):
+        // after its prompt, a multimodal request decodes in the shared batch
+        // like text. Its positions are context + mrope delta on all three axes,
+        // which the 1-D rope path computes; same as vLLM f48cc626
+        // gpu_model_runner.py:2575-2587 and rotary_embedding/mrope.py:590-602.
+        static bool Qwen35MmDecodeBatchEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_MM_DECODE_BATCH");
+                return value != nullptr && value[0] == '1' && value[1] == '\0';
+            }();
+            return enabled;
+        }
+
+        // Mirrors AdjustPositionIdsWithDelta: a missing delta means 0.
+        static float Qwen35MropeDelta(const ResponseContext *ctx) {
+            auto it = ctx->multimodalInput.find("mrope_position_delta");
+            if (it == ctx->multimodalInput.end() || it->second.empty() ||
+                it->second[0] == nullptr) {
+                return 0.0f;
+            }
+            Data delta(*it->second[0]);
+            delta.ToDevice(DataDevice::CPU);
+            if (delta.dataType != DataType::FLOAT32) {
+                ToDataType(delta, DataType::FLOAT32);
+                delta.ToDevice(DataDevice::CPU);
+            }
+            return ((float*)delta.cpuData)[0];
+        }
+
         static bool Qwen35MixedDFlashSeedEnabled() {
             static const bool enabled = [] {
                 const char *value = std::getenv("FASTLLM_QWEN35_MIXED_DFLASH_SEED");
@@ -26231,6 +26260,10 @@ namespace fastllm {
                 model->GetBatchedPrefillTokenLimit();
             // 实验：长 prompt 分块预填并进批路径（默认关）。
             bool mixedRowsEnabled = Qwen35MixedRowsEnabled();
+            // Mixed rows and the GPU token handoff build positions without the
+            // mrope delta, so the flag applies only when both are off.
+            const bool mmDecodeBatch = Qwen35MmDecodeBatchEnabled() &&
+                !mixedRowsEnabled && !gpuTokenHandoffConfigured;
             const bool mmOneChunkPerRound = Qwen35MmOneChunkPerRoundEnabled();
             const bool resumePackEnabled = Qwen35ResumePackEnabled();
             const bool multiPrefillEnabled = Qwen35MultiPrefillEnabled() || resumePackEnabled;
@@ -26612,6 +26645,10 @@ namespace fastllm {
                     }
 
                     bool isMultimodal = !ctx->multimodalInput.empty();
+                    const bool mmDecodeRow = mmDecodeBatch && isMultimodal && !isPrompt;
+                    if (mmDecodeRow) {
+                        isMultimodal = false;
+                    }
                     if (mixedRowsEnabled && isMultimodal) {
                         continue;
                     }
@@ -26823,6 +26860,7 @@ namespace fastllm {
                     }
 
                     if (!isPrompt && !ctx->currentTokens.empty()) {
+                        const float mmDecodeDelta = mmDecodeRow ? Qwen35MropeDelta(ctx) : 0.0f;
                         int seqLen = mixedRowsEnabled ? 1 : scheduledDecodeTokens(ctx);
                         if (seqLen == 1) {
                             if (!selectingGpuTokenHandoffPending) {
@@ -26835,6 +26873,7 @@ namespace fastllm {
                             } else {
                                 float position = ctx->allTokens.empty() ?
                                     0.0f : (float)((int)ctx->allTokens.size() - 1);
+                                position += mmDecodeDelta;
                                 decodePositionValues.push_back(position);
                                 decodePositionIds.emplace_back(
                                     DataType::FLOAT32, decodeScalarDims,
@@ -26854,7 +26893,7 @@ namespace fastllm {
 
                             std::vector<float> vPositionIds(seqLen, 0.0f);
                             for (int i = 0; i < seqLen; i++) {
-                                vPositionIds[i] = (float)(startPosition + i);
+                                vPositionIds[i] = (float)(startPosition + i) + mmDecodeDelta;
                             }
                             positionIds.push_back(new Data());
                             ownedPositionIds.push_back(positionIds.back());
