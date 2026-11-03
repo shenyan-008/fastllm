@@ -872,7 +872,7 @@ namespace fastllm {
             std::atomic<PagedCacheManager*> pairPartner{nullptr};   // set once by PairPagedCacheManagers
             struct PairReservation { int page; std::thread::id owner; };
             std::deque<PairReservation> pairReserved;   // guarded by pageIndexLocker
-            unsigned long long pairAllocs = 0, pairConsumed = 0, pairCancelled = 0, pairFallbacks = 0;
+            unsigned long long pairAllocs = 0, pairConsumed = 0, pairCancelled = 0, pairFallbacks = 0, pairWaits = 0;
             int PairAllocate();
             bool PairClaimableLocked(int page) const;
             void PairClaimLocked(int page);

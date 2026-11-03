@@ -8440,7 +8440,9 @@ namespace fastllm {
                 AssertInFastLLM(pagedCacheKManager != nullptr && pagedCacheVManager != nullptr,
                                 "Qwen3.5 gated paged attention decode requires paged KV cache.\n");
 
-                if (!externalDecodeMeta && !(*generatedAppendParams)) {
+                // KVPAIR: with paired managers each layer previews (reserves) its own pages; the shared
+                // first-layer preview assumed equal free-list order in every layer.
+                if (!externalDecodeMeta && (!(*generatedAppendParams) || pagedCacheKManager->pairPartner != nullptr)) {
                     Qwen3CudaGenerateAppendPagedCacheBatchParams(runner, *pagedCacheKManager,
                                                                  *batchPastKeys, batch,
                                                                  *insertIndexs, *insertPositions);

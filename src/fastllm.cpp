@@ -25,6 +25,7 @@
 #include <climits>
 #include <stdexcept>
 #include <thread>
+#include <chrono>
 #include <algorithm>
 #include <atomic>
 #include <queue>
@@ -6578,6 +6579,22 @@ namespace fastllm {
         PagedCacheManager *partner = this->pairPartner;
         std::unique_lock<std::mutex> a(this->pageIndexLocker, std::defer_lock), b(partner->pageIndexLocker, std::defer_lock);
         std::lock(a, b);
+        // Keep the original free-list order (other layers' managers follow the same order and some callers
+        // assume equal page ids across layers): when the top free page is held only by a partner release still
+        // in flight (K released, V not yet), drop the locks and wait for that release instead of taking a
+        // different page. Bounded; afterwards the scan below picks any page claimable in both.
+        {
+            const std::thread::id self = std::this_thread::get_id();
+            bool ownReservation = false;
+            for (const auto &r : this->pairReserved) if (r.owner == self) { ownReservation = true; break; }
+            for (int attempt = 0; !ownReservation && attempt < 200 && !this->freePages.empty() &&
+                                  !partner->PairClaimableLocked(this->freePages.back()); ++attempt) {
+                a.unlock(); b.unlock();
+                std::this_thread::sleep_for(std::chrono::microseconds(attempt < 20 ? 0 : 20));
+                std::lock(a, b);
+                ++this->pairWaits;
+            }
+        }
         if (this->deferredRecycleEnabled || partner->deferredRecycleEnabled) { ++this->pairFallbacks; return -1; }
         const std::thread::id self = std::this_thread::get_id();
         for (auto it = this->pairReserved.begin(); it != this->pairReserved.end(); ++it) {
@@ -6624,6 +6641,14 @@ namespace fastllm {
         std::lock(a, b);
         if (this->deferredRecycleEnabled || partner->deferredRecycleEnabled) return false;
         const std::thread::id self = std::this_thread::get_id();
+        // Same order-preserving wait as PairAllocate: let an in-flight partner release finish first.
+        for (int attempt = 0; attempt < 200 && !this->freePages.empty() &&
+                              !partner->PairClaimableLocked(this->freePages.back()); ++attempt) {
+            a.unlock(); b.unlock();
+            std::this_thread::sleep_for(std::chrono::microseconds(attempt < 20 ? 0 : 20));
+            std::lock(a, b);
+            ++this->pairWaits;
+        }
         // Pages already reserved for this thread in this manager come first (they will be handed out first).
         for (const auto &reservation : this->pairReserved)
             if (reservation.owner == self && (int)pages.size() < count) pages.push_back(reservation.page);
