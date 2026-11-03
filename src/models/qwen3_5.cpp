@@ -2023,6 +2023,19 @@ namespace fastllm {
             return ((float*)delta.cpuData)[0];
         }
 
+        // PDMIX (FASTLLM_QWEN35_PD_MIX=1, exact, default off): prefill and decode
+        // in parallel. Phase of a context follows one rule in every round, as in
+        // vLLM f48cc626 v1/worker/gpu/model_runner.py:1380-1385
+        // (num_computed_prefill_tokens < prefill_len): prefillRemain reaches 0 when
+        // the prompt is fully fed, in resume and in legacy rounds.
+        static bool Qwen35PdMixEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_PD_MIX");
+                return value != nullptr && value[0] == '1' && value[1] == '\0';
+            }();
+            return enabled;
+        }
+
         static bool Qwen35MixedDFlashSeedEnabled() {
             static const bool enabled = [] {
                 const char *value = std::getenv("FASTLLM_QWEN35_MIXED_DFLASH_SEED");
@@ -26266,6 +26279,7 @@ namespace fastllm {
             return gpuTokenHandoffPendingCanChain;
         };
         const bool bp2ObservabilityDebug = FastllmObservabilityDebugEnabled();
+        const bool pdMixEnabled = Qwen35PdMixEnabled();
         while (true) {
             uint64_t schedulerRoundId = 0;
             uint64_t schedulerRoundObservationNs = 0;
@@ -26352,7 +26366,22 @@ namespace fastllm {
             // each partial forward. Multimodal forwarding owns an additional
             // image/video embedding cursor; BP3 opts in only for a GPU-capable
             // long-media request, while media still clears mixed-row mode.
-            if (batchPrefillResume) {
+            // PDMIX: a media context whose prompt is done decodes as a text row
+            // (MM_DECODE_BATCH) and keeps chunked resume on. A pending media prompt
+            // still turns resume off for this round; with the single phase rule a
+            // text prompt mid-chunk stays a prompt and waits for a resume round.
+            if (pdMixEnabled && batchPrefillResume) {
+                for (const auto &pending : model->responseContextDict.dicts) {
+                    const ResponseContext *c = pending.second;
+                    if (c == nullptr || c->multimodalInput.empty()) continue;
+                    mixedRowsEnabled = false;
+                    if (c->isEnding) continue;
+                    if (mmDecodeBatch && c->prefillRemain <= 0 && c->preTokens != 0) continue;
+                    batchPrefillResume = false;
+                    break;
+                }
+            }
+            if (batchPrefillResume && !pdMixEnabled) {
                 for (const auto &pending : model->responseContextDict.dicts) {
                     if (pending.second != nullptr &&
                         !pending.second->multimodalInput.empty()) {
@@ -26433,7 +26462,7 @@ namespace fastllm {
                 for (auto &it : model->responseContextDict.dicts) {
                     ResponseContext *ctx = it.second;
                     if (ctx == nullptr || ctx->isAbort || ctx->isEnding) continue;
-                    const bool needsPrefill = batchPrefillResume ?
+                    const bool needsPrefill = (batchPrefillResume || pdMixEnabled) ?
                         (ctx->prefillRemain > 0) : (ctx->preTokens == 0);
                     if (!needsPrefill) ++adaptiveDecodeRows;
                 }
@@ -26471,7 +26500,7 @@ namespace fastllm {
                     eraseMtpCache(ctx);
                     continue;
                 }
-                const bool ctxNeedsPrefill = batchPrefillResume ?
+                const bool ctxNeedsPrefill = (batchPrefillResume || pdMixEnabled) ?
                     (ctx->prefillRemain > 0) : (ctx->preTokens == 0);
                 if (!ctxNeedsPrefill) {
                     currentActivate++;
@@ -26668,12 +26697,12 @@ namespace fastllm {
                     if (ctx == nullptr || ctx->isEnding) {
                         continue;
                     }
-                    if (isPrompt && (batchPrefillResume ?
+                    if (isPrompt && ((batchPrefillResume || pdMixEnabled) ?
                                      (ctx->prefillRemain <= 0) :
                                      (ctx->preTokens != 0))) {
                         continue;
                     }
-                    if (!isPrompt && (batchPrefillResume ?
+                    if (!isPrompt && ((batchPrefillResume || pdMixEnabled) ?
                                       (ctx->prefillRemain > 0) :
                                       (ctx->preTokens == 0))) {
                         continue;
@@ -26693,6 +26722,13 @@ namespace fastllm {
                     }
                     if (selectedMultimodal && !isMultimodal) {
                         continue;
+                    }
+                    if (pdMixEnabled && isPrompt) {
+                        // A text prompt in a legacy (resume off) round would run
+                        // unchunked; it waits for the next resume round.
+                        if (!isMultimodal && !batchPrefillResume) {
+                            continue;
+                        }
                     }
                     if (isMultimodal && !seqLens.empty()) {
                         continue;
@@ -27025,6 +27061,10 @@ namespace fastllm {
                             positionIds.back()->CopyFrom(curPositionIds);
                         }
                         ctx->preTokens += seqLens.back();
+                        if (pdMixEnabled && isPrompt && !batchPrefillResume) {
+                            // Legacy rounds feed the whole prompt in this forward.
+                            ctx->prefillRemain = 0;
+                        }
                         if (batchPrefillResume && isPrompt && !resumableMultimodal) {
                             const int fedTokens = seqLens.back();
                             if (fedTokens > 0 &&
