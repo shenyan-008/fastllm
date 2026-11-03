@@ -15808,14 +15808,18 @@ namespace fastllm {
                 // Produce directly into that storage so later layers cannot
                 // overwrite it and no post-projection backup copy is needed.
                 // Other layouts retain the existing explicit capture fallback.
-                const bool directReplayInput = linearReplay != nullptr &&
+                // PDMIX: the mixed batch also carries a prompt chunk, so the
+                // per-layer replay storage must not hold all of its tokens; the
+                // verify-row prefix is copied in before out_proj instead.
+                const bool replayAliasing = linearReplay != nullptr && pdMixVerifyTokens == 0;
+                const bool directReplayInput = replayAliasing &&
                     Qwen35MtpTokenMajorConvEnabled();
                 Data &gdnMerged = directReplayInput && !hasSeparateQkvZGdnInLinear ?
                     linearReplay->input : projectionScratch;
                 Data &qkvConvInput = directReplayInput && hasSeparateQkvZGdnInLinear ?
                     linearReplay->input : localQkvConvInput;
-                Data &baMerged = linearReplay != nullptr ? linearReplay->ba : localBaMerged;
-                Data &convOutput = linearReplay != nullptr ? linearReplay->conv : localConvOutput;
+                Data &baMerged = replayAliasing ? linearReplay->ba : localBaMerged;
+                Data &convOutput = replayAliasing ? linearReplay->conv : localConvOutput;
                 const char *tritonEnv = std::getenv("FASTLLM_CUDA_TRITON");
                 const bool compactGdnScratch = reusePrefillScratch &&
                     !hasSeparateQkvZGdnInLinear &&
