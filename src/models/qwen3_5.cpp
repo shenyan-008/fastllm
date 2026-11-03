@@ -8386,6 +8386,7 @@ namespace fastllm {
                         cacheLayerIdx * 2, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, kCacheDesc);
                     PagedCacheManager *pagedCacheVManager = AllocatePagedCacheManager(
                         cacheLayerIdx * 2 + 1, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, vCacheDesc);
+                    PairPagedCacheManagers(pagedCacheKManager, pagedCacheVManager);  // KVPAIR (no-op unless enabled)
                     Qwen3CudaAppendPagedCache(runner, *pagedCacheKManager, pastKey, *k);
                     Qwen3CudaAppendPagedCache(runner, *pagedCacheVManager, pastValue, *v);
                 } else {
@@ -8403,6 +8404,7 @@ namespace fastllm {
                             cacheLayerIdx * 2, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, kCacheDesc);
                         PagedCacheManager *pagedCacheVManager = AllocatePagedCacheManager(
                             cacheLayerIdx * 2 + 1, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, vCacheDesc);
+                        PairPagedCacheManagers(pagedCacheKManager, pagedCacheVManager);  // KVPAIR (no-op unless enabled)
                         Qwen3CudaAppendPagedCache(runner, *pagedCacheKManager, pastKey, curK);
                         Qwen3CudaAppendPagedCache(runner, *pagedCacheVManager, pastValue, curV);
                         total += seqLens[b];
@@ -8434,6 +8436,7 @@ namespace fastllm {
                 Data &vCaches = *(*batchPastValues)[0];
                 PagedCacheManager *pagedCacheKManager = kCaches.pagedKVCacheData;
                 PagedCacheManager *pagedCacheVManager = vCaches.pagedKVCacheData;
+                PairPagedCacheManagers(pagedCacheKManager, pagedCacheVManager);  // KVPAIR (no-op unless enabled)
                 AssertInFastLLM(pagedCacheKManager != nullptr && pagedCacheVManager != nullptr,
                                 "Qwen3.5 gated paged attention decode requires paged KV cache.\n");
 
@@ -38277,6 +38280,7 @@ namespace fastllm {
                     i * 2, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, k);
                 PagedCacheManager *pagedCacheVManager = AllocatePagedCacheManager(
                     i * 2 + 1, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, v);
+                PairPagedCacheManagers(pagedCacheKManager, pagedCacheVManager);  // KVPAIR (no-op unless enabled)
                 AppendPagedCache(*pagedCacheKManager, pastKey, k);
                 AppendPagedCache(*pagedCacheVManager, pastValue, v);
                 AttentionPaged(q, pastKey, pastValue, qkv, q.dims[0] / k.dims[0], 1.0 / sqrt(head_dim), 1, pagedAttentionInited);
@@ -40396,6 +40400,7 @@ namespace fastllm {
                     Data &vCaches = *batchPastValues[0];
                     PagedCacheManager *pagedCacheKManager = kCaches.pagedKVCacheData;
                     PagedCacheManager *pagedCacheVManager = vCaches.pagedKVCacheData;
+                    PairPagedCacheManagers(pagedCacheKManager, pagedCacheVManager);  // KVPAIR (no-op unless enabled)
                     AssertInFastLLM(pagedCacheKManager != nullptr && pagedCacheVManager != nullptr,
                                     "Qwen3.5 fused batch decode requires paged KV cache.");
 
@@ -40434,6 +40439,7 @@ namespace fastllm {
                         i * 2, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, kCacheDesc);
                     PagedCacheManager *pagedCacheVManager = AllocatePagedCacheManager(
                         i * 2 + 1, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, vCacheDesc);
+                    PairPagedCacheManagers(pagedCacheKManager, pagedCacheVManager);  // KVPAIR (no-op unless enabled)
                     AppendPagedCache(*pagedCacheKManager, pastKey, k);
                     AppendPagedCache(*pagedCacheVManager, pastValue, v);
                     AttentionPaged(q, pastKey, pastValue, qkv, q.dims[0] / k.dims[0], 1.0 / sqrt(head_dim), 1, pagedAttentionInited);

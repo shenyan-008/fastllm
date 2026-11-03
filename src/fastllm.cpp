@@ -6316,6 +6316,11 @@ namespace fastllm {
 
     int PagedCacheManager::GetUnusedPageIndex(
             bool pick, bool onlyFree, const RecycleRequestIdentity &identity) {
+        // KVPAIR: paired K/V allocation (see fastllm.h); -1 means "use the single-manager path below".
+        if (pick && !onlyFree && this->pairPartner != nullptr) {
+            const int paired = this->PairAllocate();
+            if (paired >= 0) return paired;
+        }
         std::unique_lock<std::mutex> guard(this->pageIndexLocker);
         // Background prefetch may use spare pages but must never evict the
         // primary GPU cache. Admission and reservation are atomic here.
@@ -6512,7 +6517,136 @@ namespace fastllm {
         return -1;
     }
 
+    bool PagedKVPairAllocEnabled() {
+        static const bool enabled = [] {
+            const char *v = std::getenv("FASTLLM_PAGED_KV_PAIR_ALLOC");
+            return v != nullptr && std::string(v) == "1";
+        }();
+        return enabled;
+    }
+
+    void PairPagedCacheManagers(PagedCacheManager *key, PagedCacheManager *value) {
+        if (!PagedKVPairAllocEnabled() || key == nullptr || value == nullptr || key == value) return;
+        if (key->pairPartner == value && value->pairPartner == key) return;  // fast path, already linked
+        std::unique_lock<std::mutex> a(key->pageIndexLocker, std::defer_lock), b(value->pageIndexLocker, std::defer_lock);
+        std::lock(a, b);
+        if (key->pairPartner == value && value->pairPartner == key) return;
+        if (key->pairPartner != nullptr || value->pairPartner != nullptr || key->maxPages != value->maxPages) {
+            static std::atomic<int> warned{0};
+            if (warned.fetch_add(1) < 4)
+                printf("[KVPAIR] pair-link skipped: key_partner=%p value_partner=%p max=%d/%d.\n",
+                       (void*)key->pairPartner, (void*)value->pairPartner, key->maxPages, value->maxPages);
+            return;
+        }
+        key->pairPartner = value;
+        value->pairPartner = key;
+    }
+
+    bool PagedCacheManager::PairClaimableLocked(int page) const {
+        if (page < 0 || page >= this->maxPages || this->pageRefCount[page] != 0 ||
+            this->pendingRecyclePages.count(page) || this->quarantinedRecyclePages.count(page) ||
+            this->recycleReservePage == page) return false;
+        return this->freePagesSet.count(page) != 0 || this->triePagesSet.count(page) != 0;
+    }
+
+    // Takes a claimable page out of the free or trie pool exactly like the non-deferred paths of
+    // GetUnusedPageIndex (trie leaf removed, inner node keeps its children). Caller holds the lock.
+    void PagedCacheManager::PairClaimLocked(int page) {
+        if (this->freePagesSet.erase(page)) {
+            for (int i = (int)this->freePages.size() - 1; i >= 0; --i)
+                if (this->freePages[i] == page) { this->freePages.erase(this->freePages.begin() + i); break; }
+            return;
+        }
+        if (this->triePagesSet.erase(page)) {
+            for (int i = (int)this->triePages.size() - 1; i >= 0; --i)
+                if (this->triePages[i] == page) { this->triePages[i] = this->triePages.back(); this->triePages.pop_back(); break; }
+            auto found = this->pageToTrieNode.find(page);
+            if (found != this->pageToTrieNode.end()) {
+                CacheTrieNode *node = found->second;
+                if (node->children.empty()) {
+                    RemoveTrieLeaf(node, page, this->pageToTrieNode);
+                } else {
+                    node->pageId = -1;
+                    this->pageToTrieNode.erase(found);
+                }
+                ++this->evictionEpoch;
+            }
+        }
+    }
+
+    int PagedCacheManager::PairAllocate() {
+        PagedCacheManager *partner = this->pairPartner;
+        std::unique_lock<std::mutex> a(this->pageIndexLocker, std::defer_lock), b(partner->pageIndexLocker, std::defer_lock);
+        std::lock(a, b);
+        if (this->deferredRecycleEnabled || partner->deferredRecycleEnabled) { ++this->pairFallbacks; return -1; }
+        const std::thread::id self = std::this_thread::get_id();
+        for (auto it = this->pairReserved.begin(); it != this->pairReserved.end(); ++it) {
+            if (it->owner != self) continue;
+            const int page = it->page;
+            this->pairReserved.erase(it);
+            this->pageRefCount[page] = 1;
+            this->pageTimestamp[page] = ++this->currentTimestamp;
+            ++this->pairConsumed;
+            return page;
+        }
+        int chosen = -1;
+        for (int i = (int)this->freePages.size() - 1; i >= 0 && chosen < 0; --i)
+            if (partner->PairClaimableLocked(this->freePages[i])) chosen = this->freePages[i];
+        if (chosen < 0) {
+            // Same victim preference as GetUnusedPageIndex: leaves first, then least recently used.
+            bool chosenLeaf = false;
+            for (int candidate : this->triePages) {
+                if (!this->PairClaimableLocked(candidate) || !partner->PairClaimableLocked(candidate)) continue;
+                auto found = this->pageToTrieNode.find(candidate);
+                const bool leaf = found == this->pageToTrieNode.end() || found->second->children.empty();
+                if (chosen < 0 || (leaf && !chosenLeaf) ||
+                    (leaf == chosenLeaf && this->pageTimestamp[candidate] < this->pageTimestamp[chosen])) {
+                    chosen = candidate;
+                    chosenLeaf = leaf;
+                }
+            }
+        }
+        if (chosen < 0) { ++this->pairFallbacks; return -1; }
+        this->PairClaimLocked(chosen);
+        partner->PairClaimLocked(chosen);
+        partner->pairReserved.push_back(PairReservation{chosen, self});
+        this->pageRefCount[chosen] = 1;
+        this->pageTimestamp[chosen] = ++this->currentTimestamp;
+        ++this->pairAllocs;
+        return chosen;
+    }
+
+    void PagedCacheManager::PairCancelReservations(const std::vector<int> &pages) {
+        PagedCacheManager *partner = this->pairPartner;
+        if (partner == nullptr || pages.empty()) return;
+        std::unique_lock<std::mutex> a(this->pageIndexLocker, std::defer_lock), b(partner->pageIndexLocker, std::defer_lock);
+        std::lock(a, b);
+        if (partner->pairReserved.empty()) return;
+        for (int page : pages) {
+            if (page < 0 || page >= this->maxPages || this->pageRefCount[page] != 0) continue;
+            for (auto it = partner->pairReserved.begin(); it != partner->pairReserved.end(); ++it) {
+                if (it->page != page) continue;
+                partner->pairReserved.erase(it);
+                if (partner->freePagesSet.insert(page).second) partner->freePages.push_back(page);
+                ++partner->pairCancelled;
+                break;
+            }
+        }
+    }
+
+    namespace {
+        // KVPAIR: runs PairCancelReservations after the releasing scope dropped its own lock.
+        struct PairCancelOnExit {
+            PagedCacheManager *manager;
+            const std::vector<int> *pages;
+            ~PairCancelOnExit() { if (manager != nullptr) manager->PairCancelReservations(*pages); }
+        };
+    }
+
     void PagedCacheManager::ReleasePageIndex(int pageIndex) {
+        std::vector<int> pairPages;
+        if (this->pairPartner != nullptr) pairPages.push_back(pageIndex);
+        PairCancelOnExit pairCancel{this->pairPartner != nullptr ? this : nullptr, &pairPages};
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
         if (pageIndex < 0 || pageIndex >= this->maxPages ||
             this->pendingRecyclePages.count(pageIndex) ||
@@ -6536,6 +6670,7 @@ namespace fastllm {
     }
 
     void PagedCacheManager::ReleasePageIndices(const std::vector<int> &pageIndices) {
+        PairCancelOnExit pairCancel{this->pairPartner != nullptr ? this : nullptr, &pageIndices};
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
         for (int pageIndex : pageIndices) {
             if (pageIndex < 0 || pageIndex >= this->maxPages ||

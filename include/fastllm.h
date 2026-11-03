@@ -20,6 +20,8 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <deque>
+#include <thread>
 #include <locale>
 #include <codecvt>
 #include "devices/cpu/alivethreadpool.h"
@@ -859,6 +861,22 @@ namespace fastllm {
             int GetUnusedPageIndex(bool pick, bool onlyFree = false) {
                 return GetUnusedPageIndex(pick, onlyFree, RecycleRequestIdentity{});
             }
+            // KVPAIR pair allocation (FASTLLM_PAGED_KV_PAIR_ALLOC=1, default off; non-deferred recycle only).
+            // K and V managers of one layer/rank must hand out equal page ids, but other threads (SSD D2H lease
+            // release, import) change K and V one after the other, so two separate GetUnusedPageIndex calls can
+            // return different ids. With a partner set, the first manager asked picks a page claimable in BOTH
+            // under both locks, takes it, and reserves it in the partner for the same thread; the partner's next
+            // allocation on that thread returns the reserved page. Releasing a page whose partner reservation is
+            // still unconsumed cancels the reservation.
+            PagedCacheManager *pairPartner = nullptr;
+            struct PairReservation { int page; std::thread::id owner; };
+            std::deque<PairReservation> pairReserved;   // guarded by pageIndexLocker
+            unsigned long long pairAllocs = 0, pairConsumed = 0, pairCancelled = 0, pairFallbacks = 0;
+            int PairAllocate();
+            bool PairClaimableLocked(int page) const;
+            void PairClaimLocked(int page);
+            void PairCancelReservations(const std::vector<int> &pages);
+
             // KVPAIR diagnostics: used only on the page-reservation failure path and by the opt-in
             // FASTLLM_PAGED_KV_PAIR_CHECK=1 check. K and V managers of one layer must hand out equal page ids.
             std::string PageStateString(int page) {
@@ -1671,6 +1689,9 @@ namespace fastllm {
     void IA3Layer(Data &input, Data &weight, Data &ia3_l, Data &bias, Data &output,
                   std::map <std::string, std::string> ia3Config);
 
+    // KVPAIR: link the K and V managers of one layer/rank (idempotent; no-op unless FASTLLM_PAGED_KV_PAIR_ALLOC=1).
+    bool PagedKVPairAllocEnabled();
+    void PairPagedCacheManagers(PagedCacheManager *key, PagedCacheManager *value);
     PagedCacheManager* AllocatePagedCacheManager(int layerIndex, 
         PagedCacheManager::PagedCacheManagerType type, 
         const Data &cacheData, 
