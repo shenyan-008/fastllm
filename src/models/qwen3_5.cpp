@@ -7399,6 +7399,15 @@ namespace fastllm {
                     int valuePage =
                         value.pagedKVCacheData->GetUnusedPageIndex(true);
                     if (keyPage < 0 || valuePage != keyPage) {
+                        // KVPAIR: record both managers before rollback (failure path only).
+                        std::printf("[KVPAIR] reserve-mismatch key_page=%d value_page=%d append=%d base=%d | K %s | V %s | K@v %s | V@k %s | diff %s.\n",
+                                    keyPage, valuePage, appendTokens, baseTokens,
+                                    key.pagedKVCacheData->PageStateString(keyPage).c_str(),
+                                    value.pagedKVCacheData->PageStateString(valuePage).c_str(),
+                                    key.pagedKVCacheData->PageStateString(valuePage).c_str(),
+                                    value.pagedKVCacheData->PageStateString(keyPage).c_str(),
+                                    key.pagedKVCacheData->PairDiff(*value.pagedKVCacheData).c_str());
+                        std::fflush(stdout);
                         if (valuePage >= 0) {
                             value.pagedKVCacheData->ReleasePageIndex(
                                 valuePage);

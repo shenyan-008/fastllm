@@ -859,6 +859,41 @@ namespace fastllm {
             int GetUnusedPageIndex(bool pick, bool onlyFree = false) {
                 return GetUnusedPageIndex(pick, onlyFree, RecycleRequestIdentity{});
             }
+            // KVPAIR diagnostics: used only on the page-reservation failure path and by the opt-in
+            // FASTLLM_PAGED_KV_PAIR_CHECK=1 check. K and V managers of one layer must hand out equal page ids.
+            std::string PageStateString(int page) {
+                std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+                std::string out = "free=" + std::to_string(freePages.size()) + " trie=" + std::to_string(triePages.size()) +
+                    " max=" + std::to_string(maxPages) + " pending=" + std::to_string(pendingRecyclePages.size()) +
+                    " quarantined=" + std::to_string(quarantinedRecyclePages.size()) + " page=" + std::to_string(page);
+                if (page >= 0 && page < (int)pageRefCount.size())
+                    out += " ref=" + std::to_string(pageRefCount[page]) + " ts=" + std::to_string(pageTimestamp[page]) +
+                        " in_free=" + std::to_string((int)freePagesSet.count(page)) + " in_trie=" +
+                        std::to_string((int)triePagesSet.count(page)) + " trie_node=" + std::to_string((int)pageToTrieNode.count(page));
+                return out;
+            }
+            // First difference between this manager and its pair (empty when equal), checked under both locks.
+            std::string PairDiff(PagedCacheManager &other) {
+                std::unique_lock<std::mutex> a(this->pageIndexLocker, std::defer_lock), b(other.pageIndexLocker, std::defer_lock);
+                std::lock(a, b);
+                if (freePagesSet != other.freePagesSet) return "free_set size " + std::to_string(freePagesSet.size()) + "/" + std::to_string(other.freePagesSet.size());
+                if (triePagesSet != other.triePagesSet) return "trie_set size " + std::to_string(triePagesSet.size()) + "/" + std::to_string(other.triePagesSet.size());
+                if (freePages != other.freePages) return "free_order";
+                if (pageRefCount != other.pageRefCount) {
+                    for (size_t i = 0; i < pageRefCount.size() && i < other.pageRefCount.size(); ++i)
+                        if (pageRefCount[i] != other.pageRefCount[i])
+                            return "ref page=" + std::to_string(i) + " " + std::to_string(pageRefCount[i]) + "/" + std::to_string(other.pageRefCount[i]);
+                    return "ref size";
+                }
+                if (pageToTrieNode.size() != other.pageToTrieNode.size())
+                    return "trie_nodes " + std::to_string(pageToTrieNode.size()) + "/" + std::to_string(other.pageToTrieNode.size());
+                for (int page : triePages) {
+                    if (page >= 0 && page < (int)pageTimestamp.size() && page < (int)other.pageTimestamp.size() &&
+                        pageTimestamp[page] != other.pageTimestamp[page])
+                        return "trie_ts page=" + std::to_string(page) + " " + std::to_string(pageTimestamp[page]) + "/" + std::to_string(other.pageTimestamp[page]);
+                }
+                return "";
+            }
             void EvictTrieSubtree(CacheTrieNode *node);
             void ReleasePageIndex(int pageIndex);
             void ReleasePageIndices(const std::vector<int> &pageIndices);

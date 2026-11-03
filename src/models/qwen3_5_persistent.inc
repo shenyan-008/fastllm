@@ -3415,6 +3415,33 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
                            ls.forgotten);
                 }
             }
+            // KVPAIR: opt-in K/V page-manager pair check (FASTLLM_PAGED_KV_PAIR_CHECK=1), at most every 5 s.
+            // Prints each layer/rank whose K and V managers differ, with the first difference.
+            static const bool pairCheck = [] { const char *v = std::getenv("FASTLLM_PAGED_KV_PAIR_CHECK"); return v && std::string(v) == "1"; }();
+            if (pairCheck) {
+                static std::atomic<int64_t> lastPairCheckMs{0};
+                const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                int64_t last = lastPairCheckMs.load(std::memory_order_relaxed);
+                if (nowMs - last >= 5000 &&
+                    lastPairCheckMs.compare_exchange_strong(last, nowMs, std::memory_order_relaxed)) {
+                    int checked = 0, diverged = 0;
+                    for (int layer = 0; layer < model->block_cnt; ++layer) {
+                        const auto keys = model->GetPagedKVCacheManagers(layer, true);
+                        const auto values = model->GetPagedKVCacheManagers(layer, false);
+                        for (size_t r = 0; r < keys.size() && r < values.size(); ++r) {
+                            if (!keys[r].second || !values[r].second || keys[r].second == values[r].second) continue;
+                            ++checked;
+                            const std::string diff = keys[r].second->PairDiff(*values[r].second);
+                            if (!diff.empty()) {
+                                ++diverged;
+                                printf("[KVPAIR] diverged layer=%d rank=%zu device=%d diff=%s.\n", layer, r, keys[r].first, diff.c_str());
+                            }
+                        }
+                    }
+                    printf("[KVPAIR] pair-check: pairs=%d diverged=%d.\n", checked, diverged);
+                }
+            }
             fflush(stdout);
             // 峰值按检查点重置：只重置**本 lane** 的峰值，本 lane 下一次打印的仍是"下一张检查点"
             // 的峰值；全局 pinned 槽峰值看 slot_peak。
