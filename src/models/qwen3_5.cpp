@@ -8,6 +8,7 @@
 #include "utils/prefix_cache_logging.h"
 #include "utils/prefill_chunk_profile.h"
 #include "utils/snapshot_prefix_identity.h"
+#include "utils/host_malloc_trim.h"
 
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
 #include "utils/disk_prefix_cache.h"

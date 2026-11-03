@@ -1126,6 +1126,8 @@ class Qwen35PersistentCache {
             ioThreads = std::max(1, std::min(64, ioThreads));
             PrefixCacheDebug("[Prefix SSD] io threads = %d (read parallelism; env FASTLLM_PREFIX_CACHE_IO_THREADS).\n",
                              ioThreads);
+            // HOSTTRIM: return arena memory freed by SSD saves to the OS (FASTLLM_HOST_MALLOC_TRIM_SECONDS, default off).
+            fastllm::HostMallocTrimStartOnce();
             // §13.1/§10.1.1：先做 storage 规划，再校验启动 manifest，最后才构造
             // writer。任何一步失败都必须在打开目录之前发生。
             markEnsure("plan_begin");
