@@ -15357,8 +15357,11 @@ namespace fastllm {
             int bsz = hiddenStates.dims[0];
             int seqlen = hiddenStates.dims[1];
             // TP4 overlap: hold this layer's attention reduce for the MLP pipeline.
+            // PDMIX keeps the prefill TP4 overlap: it only reorders reductions,
+            // and the chunk seed already runs it with DFlash hidden capture.
             const bool deferAttnReduce = tensorParallel && isPrefill && !all1 && seqlen >= 1024 &&
-                !speculativeCollectAllLogits && computeType == DataType::FLOAT16 &&
+                (!speculativeCollectAllLogits || pdMixVerifyTokens > 0) &&
+                computeType == DataType::FLOAT16 &&
                 Qwen35Tp4MlpOverlapEnabled() && Qwen35Tp4AttnOverlapEnabled() &&
                 weight.weight.find(swigluWeightName) != weight.weight.end() &&
                 weight.weight.find(downWeightName) != weight.weight.end();
@@ -17741,7 +17744,8 @@ namespace fastllm {
             }
             // The pipeline takes already normalized rows, so it skips the post-norm fusion.
             const bool tryTp4MlpOverlap = tensorParallel && isPrefill && !all1 && seqlen >= 1024 &&
-                !speculativeCollectAllLogits && computeType == DataType::FLOAT16 &&
+                (!speculativeCollectAllLogits || pdMixVerifyTokens > 0) &&
+                computeType == DataType::FLOAT16 &&
                 Qwen35Tp4MlpOverlapEnabled();
             if (hasMergedDenseMlp && !tryTp4MlpOverlap) {
                 Data &gateUpWeight = *requireLocal(
@@ -26879,13 +26883,14 @@ namespace fastllm {
             // keep the old order.
             bool pdMixSelect = false;
             ResponseContext *pdMixPromptCtx = nullptr;
+            int pdMixPromptTokens = 0;
             if (pdMixEnabled && batchPrefillResume && schedulerUsesDFlash &&
                 !mixedRowsEnabled && !bp3DecodeFirst && !pdMixSkipRound &&
                 forcedGpuTokenHandoffHandles.empty() && canAddPrefill && hasPrefill &&
                 decodeCount > 0 && decodeCount < mtpSchedulerLanes &&
                 !prefillPageCapacityBlocked) {
                 bool ok = true;
-                int width = -1, greedy = -1;
+                int width = -1, greedy = -1, verifyRows = 0;
                 for (const DecodeOrder &order : orders) {
                     ResponseContext *c = order.context;
                     if (c == nullptr || c->isEnding) continue;
@@ -26893,6 +26898,7 @@ namespace fastllm {
                         if (pdMixPromptCtx == nullptr) pdMixPromptCtx = c;
                         continue;
                     }
+                    ++verifyRows;
                     const int w = scheduledDecodeTokens(c);
                     const int g = c->generationConfig.IsSimpleGreedy() ? 1 : 0;
                     if (width < 0) width = w;
@@ -26902,14 +26908,33 @@ namespace fastllm {
                 }
                 ResponseContext *pc = pdMixPromptCtx;
                 ok &= pc != nullptr && pc->multimodalInput.empty() && pc->preTokens > 0;
+                // The mixed forward needs the fused ragged prefill (else ForwardGPU
+                // splits rows and the verify logits mapping breaks) and the compact
+                // replay rollback (Qwen35MTPBatchForward picks prefix snapshots for
+                // max_batch <= 4). Otherwise keep the old order.
+                ok &= resumePackEnabled && !Qwen35DisableBatchPrefill() &&
+                      Qwen35DFlashBatchPrefixSnapshotsEnabled() &&
+                      !(model->maxBatch > 0 &&
+                        model->maxBatch <= QWEN35_MTP_PREFIX_SNAPSHOT_BATCH_MAX &&
+                        verifyRows > 1);
                 if (ok) {
                     int st = std::max(1, std::min((int)pc->currentTokens.size(),
                                                   batchPrefillChunkCap));
                     if (resumePackShare > 0) st = std::min(st, resumePackShare);
                     if (!model->kvMemConfig.enabled)
                         st = Qwen35ChunkTailTokens(pc, st, batchPrefillChunkCap);
+                    // One token budget for the whole forward (vLLM f48cc626
+                    // v1/core/sched/scheduler.py: waiting rows take the budget left
+                    // by running rows), so the mixed forward never exceeds the
+                    // chunk size that warmup sized memory for. End on a page.
+                    st = std::min(st, batchPrefillChunkCap - verifyRows * std::max(0, width));
+                    const int pageLen = fastllm::GetPageLen();
+                    const int begin = pc->cacheLen + pc->preTokens;
+                    const int boundary = (begin + st) / pageLen * pageLen;
+                    if ((begin + st) % pageLen != 0 && boundary > begin) st = boundary - begin;
                     ok = st > 1 && st < pc->prefillRemain &&
                          st <= QWEN35_BATCH_PREFILL_SEQ_MAX;
+                    pdMixPromptTokens = st;
                 }
                 if (ok) {
                     std::lock_guard<std::mutex> guard(model->mtpCacheMutex);
@@ -27006,6 +27031,9 @@ namespace fastllm {
                             scheduledTokens = std::min(scheduledTokens, resumePackShare);
                         if (!model->kvMemConfig.enabled)
                             scheduledTokens = Qwen35ChunkTailTokens(ctx, scheduledTokens, batchPrefillChunkCap);
+                    }
+                    if (pdMixSelect && isPrompt) {
+                        scheduledTokens = std::min(scheduledTokens, pdMixPromptTokens);
                     }
                     if (mixedRowsEnabled && isPrompt) {
                         int remaining = batchedPrefillTokenLimit - selectedDecodeTokens;
