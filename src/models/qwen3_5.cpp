@@ -2055,6 +2055,34 @@ namespace fastllm {
             return enabled;
         }
 
+        // PDMIX GDN swap (FASTLLM_QWEN35_PD_GDN_SWAP=1, needs PD_GDN_SPLIT): in a mixed
+        // round the verify rows' recurrent kernel writes new states into the replay
+        // scratch and exchanges storage (the decode-round contract, stateOutputs), so the
+        // pre-round state stays as the rollback backup with no full-state D2D copy.
+        static bool Qwen35PdGdnSwapEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_PD_GDN_SWAP");
+                return Qwen35PdGdnSplitEnabled() &&
+                       value != nullptr && value[0] == '1' && value[1] == '\0';
+            }();
+            return enabled;
+        }
+
+        // PDMIX attention split (FASTLLM_QWEN35_PD_ATTN_SPLIT=1, needs PD_MIX): in a mixed
+        // forward the verify rows attend as chronological q1 decodes with row page tables
+        // (the decode-round exact verifier) and the prompt row as a one-request prefill;
+        // one QKV projection and one o_proj/all-reduce cover both. vLLM 83c078d955 keeps
+        // spec rows on the decode kernel in a mixed batch (v1/attention/backends/utils.py
+        // reorder_batch_threshold; flashinfer.py decode plan with q_len_per_req).
+        static bool Qwen35PdAttnSplitEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_PD_ATTN_SPLIT");
+                return Qwen35PdMixEnabled() &&
+                       value != nullptr && value[0] == '1' && value[1] == '\0';
+            }();
+            return enabled;
+        }
+
         static bool Qwen35PdMixProfileEnabled() {
             static const bool enabled = [] {
                 const char *value = std::getenv("FASTLLM_QWEN35_PD_MIX_PROFILE");
@@ -15322,6 +15350,10 @@ namespace fastllm {
         Data z, b, a, g, conv, localConvOutput, convOutputPermuted;
         Data coreAttnOut, coreTemp, gatedCoreAttnOut;
         Qwen35ExactDFlashPagedMeta exactDFlashPagedMeta;
+        // PD_ATTN_SPLIT prompt-row paged metadata (its own cache across layers).
+        Data pdAttnQSizes, pdAttnPageSizes, pdAttnPageIndexs, pdAttnLastPageLens;
+        Data pdAttnInsertIndexs, pdAttnInsertPositions;
+        bool pdAttnGeneratedAppend = false, pdAttnGeneratedDecode = false;
         Data convInputWithCache;
         Data convToken0, convToken1, convOutput0, convOutput1;
         Data convRow0, convRow1, baRow0, baRow1;
@@ -15812,6 +15844,125 @@ namespace fastllm {
                             attenLastOutput, hiddenStates,
                             tensorParallel, firstTensorParallelRank,
                             gpuId, true);
+                    } else if ([&]() {
+                        // PD_ATTN_SPLIT eligibility: uniform verify rows lead, one text
+                        // prompt row last, flat positions, merged QKV, no graph/kvmem.
+                        if (!Qwen35PdAttnSplitEnabled() || pdMixVerifyTokens <= 0 ||
+                            kvMemConfig.enabled || mtpVerifyGraphDeviceState != nullptr ||
+                            bsz != 1 || batch < 2 || (int)seqLens.size() != batch ||
+                            localMergedQkv == nullptr || seqLens.back() <= 1) return false;
+                        const Data &pos = *requireLocal((Data&)positionIds, "positionIds");
+                        if (pos.dims.size() != 2 || pos.dims[0] != 1 || pos.dims[1] != seqlen)
+                            return false;
+                        int sum = 0;
+                        for (int rb = 0; rb + 1 < batch; rb++) {
+                            if (seqLens[rb] != seqLens[0]) return false;
+                            sum += seqLens[rb];
+                        }
+                        if (!(seqLens[0] > 1 && seqLens[0] <= QWEN35_MTP_FAST_SEQ_MAX &&
+                              sum == pdMixVerifyTokens && sum + seqLens.back() == seqlen))
+                            return false;
+                        // Last: row page tables for the verify rows. On failure it rolls
+                        // its own page advance back and the old mixed path runs.
+                        std::vector<Data*> verifyKeys(batch - 1), verifyValues(batch - 1);
+                        for (int rb = 0; rb + 1 < batch; rb++) {
+                            verifyKeys[rb] = pastKeyValues[rb * block_cnt + i].first;
+                            verifyValues[rb] = pastKeyValues[rb * block_cnt + i].second;
+                        }
+                        std::vector<int> verifySeqLens(seqLens.begin(), seqLens.end() - 1);
+                        return exactDFlashPagedMeta.PrepareBatch(
+                            verifyKeys, verifyValues, verifySeqLens, gpuId);
+                    }()) {
+                        const int verifyRows = batch - 1;
+                        const int verifyTokens = pdMixVerifyTokens;
+                        const int promptTokens = seqLens.back();
+                        Qwen3CudaRMSNorm(cudaRunner, hiddenStates, inputRmsWeight,
+                                         rms_norm_eps, attenInput);
+                        Qwen3CudaLinear(cudaRunner, attenInput, *localMergedQkv,
+                                        *localMergedQkvBias, merged);
+                        Data &localPositionIds = *requireLocal((Data&)positionIds, "positionIds");
+                        Data verifyMerged, promptMerged, verifyPos, promptPos;
+                        Qwen3CudaSplit(cudaRunner, merged, 1, 0, verifyTokens, verifyMerged);
+                        Qwen3CudaSplit(cudaRunner, merged, 1, verifyTokens, seqlen, promptMerged);
+                        Qwen3CudaSplit(cudaRunner, localPositionIds, -1, 0, verifyTokens, verifyPos);
+                        Qwen3CudaSplit(cudaRunner, localPositionIds, -1, verifyTokens, seqlen, promptPos);
+
+                        // Verify rows: the decode-round exact q1 attention (row page tables
+                        // prepared in the eligibility check above).
+                        std::vector<Data*> splitPastKeys(verifyTokens), splitPastValues(verifyTokens);
+                        Data verifyAttn, verifyLast;
+                        std::vector<int> verifyRowSeqLens(verifyTokens, 1);
+                        bool verifyGeneratedAppend = false, verifyGeneratedDecode = false;
+                        Qwen35CudaAttentionPagedBlock(
+                            cudaRunner, &verifyMerged,
+                            localMergedQkv, localMergedQkvBias,
+                            localQWeight, localQBias, localKWeight, localKBias,
+                            localVWeight, localVBias,
+                            requireLocal(weight[qNormName], qNormName),
+                            requireLocal(weight[kNormName], kNormName),
+                            requireLocal(weight[oWeightName], oWeightName),
+                            requireLocal(GetThreadTensorParallelBias(oBiasName), oBiasName),
+                            &verifyPos, &pastKeyValues,
+                            &splitPastKeys, &splitPastValues,
+                            &verifyMerged, &qgate, &gate, &q, &k, &v,
+                            &verifyAttn, &verifyLast, &qForAttentionHolder,
+                            &exactDFlashPagedMeta.insertIndexRows,
+                            &exactDFlashPagedMeta.insertPositionRows,
+                            &exactDFlashPagedMeta.batchQSizes,
+                            &exactDFlashPagedMeta.batchPageSizes,
+                            &exactDFlashPagedMeta.batchPageIndexs,
+                            &exactDFlashPagedMeta.batchLastPageLens,
+                            &verifyGeneratedAppend, &verifyGeneratedDecode,
+                            verifyTokens, block_cnt, i, verifyRowSeqLens,
+                            localQHeads, localKVHeads, head_dim,
+                            rotary_dim, mrope_sections,
+                            rms_norm_eps, rope_base, rope_factor,
+                            rope_type, YarnConfig(), false,
+                            nullptr, pagedCacheLayerOffset,
+                            true, true, false, -1, false, nullptr,
+                            nullptr, true, true);
+
+                        // Prompt row: a one-request prefill on its own cache.
+                        std::vector<std::pair<Data*, Data*> > promptKeyValues(
+                            pastKeyValues.begin() + verifyRows * block_cnt,
+                            pastKeyValues.begin() + (verifyRows + 1) * block_cnt);
+                        std::vector<Data*> promptPastKeys(1), promptPastValues(1);
+                        const std::vector<int> promptSeqLens{promptTokens};
+                        Data promptAttn, promptLast;
+                        Qwen35CudaAttentionPagedBlock(
+                            cudaRunner, &promptMerged,
+                            localMergedQkv, localMergedQkvBias,
+                            localQWeight, localQBias, localKWeight, localKBias,
+                            localVWeight, localVBias,
+                            requireLocal(weight[qNormName], qNormName),
+                            requireLocal(weight[kNormName], kNormName),
+                            requireLocal(weight[oWeightName], oWeightName),
+                            requireLocal(GetThreadTensorParallelBias(oBiasName), oBiasName),
+                            &promptPos, &promptKeyValues,
+                            &promptPastKeys, &promptPastValues,
+                            &promptMerged, &qgate, &gate, &q, &k, &v,
+                            &promptAttn, &promptLast, &qForAttentionHolder,
+                            &pdAttnInsertIndexs, &pdAttnInsertPositions,
+                            &pdAttnQSizes, &pdAttnPageSizes,
+                            &pdAttnPageIndexs, &pdAttnLastPageLens,
+                            &pdAttnGeneratedAppend, &pdAttnGeneratedDecode,
+                            1, block_cnt, i, promptSeqLens,
+                            localQHeads, localKVHeads, head_dim,
+                            rotary_dim, mrope_sections,
+                            rms_norm_eps, rope_base, rope_factor,
+                            rope_type, YarnConfig(), true,
+                            nullptr, pagedCacheLayerOffset,
+                            true, false, false, -1, false, nullptr,
+                            nullptr, true, false);
+                        verifyAttn.Reshape({1, verifyTokens, -1});
+                        promptAttn.Reshape({1, promptTokens, -1});
+                        Qwen3CudaCat(cudaRunner, verifyAttn, promptAttn, 1, attenOutput);
+                        Qwen3CudaLinearResidualReduce(
+                            cudaRunner, attenOutput,
+                            *requireLocal(weight[oWeightName], oWeightName),
+                            *requireLocal(GetThreadTensorParallelBias(oBiasName), oBiasName),
+                            attenLastOutput, hiddenStates,
+                            tensorParallel, firstTensorParallelRank, gpuId, true);
                     } else {
                         Qwen35CudaAttentionPagedBlock(
                             cudaRunner,
@@ -17425,6 +17576,11 @@ namespace fastllm {
                     }
                     const std::vector<Data*> noStateOutputs;
                     std::vector<Data*> noSnapshots;
+                    const bool swapStates = linearReplay != nullptr &&
+                        !linearReplay->stateOutputs.empty();
+                    AssertInFastLLM(!swapStates ||
+                                    (int)linearReplay->stateOutputs.size() == verifyRows,
+                                    "PDMIX GDN swap: replay outputs do not match verify rows.\n");
                     AssertInFastLLM(
                         FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnapshotsWithOutput(
                             verifyConv, verifyBa,
@@ -17435,8 +17591,21 @@ namespace fastllm {
                             localKeyHeads, localValueHeads,
                             head_k_dim, head_v_dim, rms_norm_eps,
                             1.0f / std::sqrt((float)head_k_dim),
-                            noStateOutputs),
+                            swapStates ? linearReplay->stateOutputs : noStateOutputs),
                         "PDMIX GDN split: verify recurrent kernel unavailable.\n");
+                    if (swapStates) {
+                        // Same exchange as the decode round: live takes the new state,
+                        // the scratch keeps the pre-round state for rollback.
+                        for (int rb = 0; rb < verifyRows; rb++) {
+                            Data &live = *verifyStates[rb];
+                            Data &scratch = *linearReplay->stateOutputs[rb];
+                            std::swap(live.cudaData, scratch.cudaData);
+                            std::swap(live.expansionSize, scratch.expansionSize);
+                            std::swap(live.expansionBytes, scratch.expansionBytes);
+                            std::swap(live.expansionDims, scratch.expansionDims);
+                        }
+                        linearReplay->statesExchanged = true;
+                    }
                     verifyOut.Reshape({1, verifyTokens, localValueHeads, head_v_dim});
 
                     // Prompt row: the single-row uniform chunk prefill on its own state.
@@ -17771,6 +17940,10 @@ namespace fastllm {
                 } else if (pdGdnSplit) {
                     runPdGdnSplit();
                 } else {
+                    // PD_GDN_SWAP armed output buffers that only the split kernel fills.
+                    AssertInFastLLM(pdMixVerifyTokens == 0 || linearReplay == nullptr ||
+                                    linearReplay->stateOutputs.empty(),
+                                    "PDMIX GDN swap needs the split path.\n");
                     runChunkLinearAttention();
                 }
                 std::vector<int> zShape =
@@ -24535,8 +24708,9 @@ namespace fastllm {
                             state->extraCudaData.empty() && state->extraCudaHalfData.empty();
                     }
                     // PDMIX rows run the ragged kernel, which updates states in
-                    // place; the backups must be real copies.
-                    if (canExchange && !pdMixTail.active)
+                    // place; the backups must be real copies. PD_GDN_SWAP: the split
+                    // verify kernel takes the decode-round output buffers instead.
+                    if (canExchange && (!pdMixTail.active || Qwen35PdGdnSwapEnabled()))
                         entry->stateOutputs.resize(batch, nullptr);
                 }
             }
