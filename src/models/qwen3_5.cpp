@@ -15390,14 +15390,19 @@ namespace fastllm {
             ForceDeviceSync();
             pdMixLayerLast = std::chrono::steady_clock::now();
         }
-        // Every layer exit (the two MLP fast paths continue early) books its time.
-        auto pdMixLayerMark = [&](bool attentionLayer) {
-            if (!pdMixLayerProfile) return;
+        // Book the previous layer at the top of each iteration and the last layer
+        // after the loop, so every early `continue` of a fast path is counted.
+        // A bucket holds the whole layer (mixer + MLP + capture), split by mixer type.
+        bool pdMixPrevAttn = false;
+        bool pdMixHavePrev = false;
+        auto pdMixLayerBook = [&]() {
+            if (!pdMixLayerProfile || !pdMixHavePrev) return;
             ForceDeviceSync();
             auto now = std::chrono::steady_clock::now();
-            (attentionLayer ? pdMixAttnUs : pdMixGdnUs) +=
+            (pdMixPrevAttn ? pdMixAttnUs : pdMixGdnUs) +=
                 Qwen35MtpProfileElapsedUs(pdMixLayerLast, now);
             pdMixLayerLast = now;
+            pdMixHavePrev = false;
         };
         for (int i = 0; i < block_cnt; i++) {
             std::string prefix = language_prefix + "layers." + std::to_string(i) + ".";
@@ -15408,6 +15413,9 @@ namespace fastllm {
             std::string downBiasName = prefix + "mlp.down_proj.bias";
             bool isAttentionLayer =
                 weight.weight.find(prefix + "self_attn.o_proj.weight") != weight.weight.end();
+            pdMixLayerBook();
+            pdMixPrevAttn = isAttentionLayer;
+            pdMixHavePrev = true;
             Data &inputRmsWeight =
                 *requireLocal(weight[inputRmsName], inputRmsName);
             int bsz = hiddenStates.dims[0];
@@ -17914,7 +17922,6 @@ namespace fastllm {
                         tensorParallel, firstTensorParallelRank, gpuId, true);
                 }
                 captureDFlashHidden(i);
-                pdMixLayerMark(isAttentionLayer);
                 continue;
             }
 
@@ -17964,7 +17971,6 @@ namespace fastllm {
                     mlpPart, hiddenStates,
                     tensorParallel, firstTensorParallelRank, gpuId, true);
                 captureDFlashHidden(i);
-                pdMixLayerMark(isAttentionLayer);
                 continue;
             }
 
@@ -18134,8 +18140,8 @@ namespace fastllm {
             }
             addPartialToResidualReduce(moeFinal);
             captureDFlashHidden(i);
-            pdMixLayerMark(isAttentionLayer);
         }
+        pdMixLayerBook();
         if (pdMixLayerProfile) {
             int tokens = 0;
             for (int len : seqLens) tokens += len;

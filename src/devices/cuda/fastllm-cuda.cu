@@ -4982,6 +4982,86 @@ static void CudaMemDebugRemove(void *ptr) {
 }
 #endif // CUDA_MEM_DEBUG
 
+// FASTLLM_CUDA_POOL_TRACE=1 (diagnostic, default off). Records the allocating call
+// stack of every pool buffer handed out and of every direct allocation, prints each
+// pool growth / direct allocation, and on a fatal OOM prints the busy bytes of the
+// failing device grouped by call stack. Disabled cost: one static bool check.
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <unordered_map>
+struct FastllmCudaPoolTraceSite {
+    void *frames[14];
+    int depth = 0;
+    int tid = 0;
+    int device = -1;
+    size_t size = 0;
+    bool direct = false;
+};
+static bool FastllmCudaPoolTraceEnabled() {
+    static const bool enabled = [] {
+        const char *v = std::getenv("FASTLLM_CUDA_POOL_TRACE");
+        return v != nullptr && std::atoi(v) > 0;
+    }();
+    return enabled;
+}
+static std::mutex fastllmCudaPoolTraceMutex;
+static std::unordered_map<void *, FastllmCudaPoolTraceSite> fastllmCudaPoolTraceSites;
+static std::atomic<int> fastllmCudaPoolTraceLines{0};
+
+static FastllmCudaPoolTraceSite FastllmCudaPoolTraceCapture(int device, size_t size, bool direct) {
+    FastllmCudaPoolTraceSite site;
+    site.depth = backtrace(site.frames, 14);
+    site.tid = (int)syscall(SYS_gettid);
+    site.device = device;
+    site.size = size;
+    site.direct = direct;
+    return site;
+}
+
+static std::string FastllmCudaPoolTraceThreadName(int tid) {
+    std::ifstream in("/proc/self/task/" + std::to_string(tid) + "/comm");
+    std::string name;
+    std::getline(in, name);
+    return name;
+}
+
+// Frames 0-2 are this helper chain and the allocator; print the callers.
+static std::string FastllmCudaPoolTraceFrames(const FastllmCudaPoolTraceSite &site) {
+    std::string out;
+    char **symbols = backtrace_symbols(site.frames, site.depth);
+    for (int i = 3; i < site.depth; i++) {
+        if (!out.empty()) out += " | ";
+        out += symbols != nullptr ? symbols[i] : "?";
+    }
+    if (symbols != nullptr) free(symbols);
+    return out;
+}
+
+static void FastllmCudaPoolTraceRecord(void *ptr, int device, size_t size, bool direct, const char *growKind) {
+    if (!FastllmCudaPoolTraceEnabled() || ptr == nullptr) return;
+    FastllmCudaPoolTraceSite site = FastllmCudaPoolTraceCapture(device, size, direct);
+    {
+        std::lock_guard<std::mutex> lock(fastllmCudaPoolTraceMutex);
+        fastllmCudaPoolTraceSites[ptr] = site;
+    }
+    if (growKind == nullptr || fastllmCudaPoolTraceLines.fetch_add(1) >= 20000) return;
+    size_t freeMem = 0, totalMem = 0;
+    cudaMemGetInfo(&freeMem, &totalMem);
+    auto now = std::chrono::system_clock::now().time_since_epoch();
+    printf("[POOL-TRACE] grow kind=%s dev=%d size=%.2fMB tid=%d comm=%s gpuFree=%zuMB t_ms=%lld at %s\n",
+           growKind, device, size / 1048576.0, site.tid,
+           FastllmCudaPoolTraceThreadName(site.tid).c_str(), freeMem >> 20,
+           (long long)std::chrono::duration_cast<std::chrono::milliseconds>(now).count(),
+           FastllmCudaPoolTraceFrames(site).c_str());
+    fflush(stdout);
+}
+
+static void FastllmCudaPoolTraceForget(void *ptr) {
+    if (!FastllmCudaPoolTraceEnabled() || ptr == nullptr) return;
+    std::lock_guard<std::mutex> lock(fastllmCudaPoolTraceMutex);
+    fastllmCudaPoolTraceSites.erase(ptr);
+}
+
 namespace {
 
 struct CudaWeightArenaBlock {
@@ -5132,6 +5212,7 @@ void * FastllmCudaDirectMalloc(size_t size) {
 #ifdef CUDA_MEM_DEBUG
     CudaMemDebugRecord(ret, size);
 #endif
+    FastllmCudaPoolTraceRecord(ret, id, size, true, "direct");
     return ret;
 }
 
@@ -5168,6 +5249,7 @@ FastllmCudaTryMallocResult FastllmCudaTryDirectMalloc(
 #ifdef CUDA_MEM_DEBUG
         CudaMemDebugRecord(*ret, size);
 #endif
+        FastllmCudaPoolTraceRecord(*ret, id, size, true, "direct_try");
         return FASTLLM_CUDA_TRY_MALLOC_SUCCESS;
     }
     if (state == cudaErrorMemoryAllocation &&
@@ -5202,6 +5284,7 @@ void FastllmCudaDirectFree(void *ret) {
         fastllm::ScopedLoadTimer _ws(freeTiming.directFreeWsUs);
         if (fastllm::TryFreeCudaWorkspace(ret)) return;
     }
+    FastllmCudaPoolTraceForget(ret);
 #ifdef CUDA_MEM_DEBUG
     CudaMemDebugRemove(ret);
 #endif
@@ -5342,6 +5425,44 @@ static void FastllmCudaPrintPoolSummaryOnFailureLocked(int id, size_t requestSiz
            "small busy %.2f MB free %.2f MB.\n",
            id, requestSize / 1048576.0, bigBusy / 1048576.0, bigBusyN, bigFree / 1048576.0, bigFreeN,
            bigFreeMax / 1048576.0, smallBusy / 1048576.0, smallFree / 1048576.0);
+    if (FastllmCudaPoolTraceEnabled()) {
+        struct Group { size_t bytes = 0; int count = 0; std::set<int> tids; FastllmCudaPoolTraceSite site; const char *kind = ""; };
+        std::map<std::string, Group> groups;
+        size_t untraced = 0, directBytes = 0, bigTotal = 0, smallTotal = 0;
+        std::lock_guard<std::mutex> traceLock(fastllmCudaPoolTraceMutex);
+        auto add = [&](void *ptr, size_t size, const char *kind) {
+            auto it = fastllmCudaPoolTraceSites.find(ptr);
+            if (it == fastllmCudaPoolTraceSites.end()) { untraced += size; return; }
+            std::string key(kind);
+            for (int i = 3; i < it->second.depth; i++) key += std::to_string((uintptr_t)it->second.frames[i]) + ",";
+            Group &g = groups[key];
+            g.bytes += size; g.count++; g.tids.insert(it->second.tid); g.site = it->second; g.kind = kind;
+        };
+        if (bigBuffersPtr != nullptr) for (auto &b : *bigBuffersPtr) { bigTotal += b.size; if (b.busy) add(b.data, b.size, "big"); }
+        if (smallBuffersPtr != nullptr) for (auto &b : *smallBuffersPtr) { smallTotal += b.size; if (b.busy) add(b.data, b.size, "small"); }
+        for (auto &it : fastllmCudaPoolTraceSites) {
+            if (it.second.direct && it.second.device == id) { directBytes += it.second.size; add(it.first, it.second.size, "direct"); }
+        }
+        size_t freeMem = 0, totalMem = 0;
+        cudaMemGetInfo(&freeMem, &totalMem);
+        size_t used = totalMem - freeMem;
+        size_t known = bigTotal + smallTotal + directBytes;
+        printf("[POOL-TRACE] oom dev=%d used=%.2fMB poolBig=%.2fMB poolSmall=%.2fMB directTraced=%.2fMB "
+               "other(weights arena/workspace/context)=%.2fMB untracedBusy=%.2fMB groups=%zu\n",
+               id, used / 1048576.0, bigTotal / 1048576.0, smallTotal / 1048576.0, directBytes / 1048576.0,
+               used > known ? (used - known) / 1048576.0 : 0.0, untraced / 1048576.0, groups.size());
+        std::vector<const Group *> sorted;
+        for (auto &it : groups) sorted.push_back(&it.second);
+        std::sort(sorted.begin(), sorted.end(), [](const Group *a, const Group *b) { return a->bytes > b->bytes; });
+        for (int i = 0; i < (int)sorted.size() && i < 40; i++) {
+            const Group &g = *sorted[i];
+            std::string tids;
+            for (int t : g.tids) tids += std::to_string(t) + ":" + FastllmCudaPoolTraceThreadName(t) + ",";
+            printf("[POOL-TRACE] oom-group %d kind=%s bytes=%.2fMB count=%d tids=%s at %s\n",
+                   i, g.kind, g.bytes / 1048576.0, g.count, tids.c_str(),
+                   FastllmCudaPoolTraceFrames(g.site).c_str());
+        }
+    }
     fflush(stdout);
 }
 
@@ -5619,6 +5740,7 @@ static void *FastllmCudaMallocImpl(
 #ifdef CUDA_MEM_DEBUG
             CudaMemDebugRecord(bigBuffers[selId].data, size);
 #endif
+            FastllmCudaPoolTraceRecord(bigBuffers[selId].data, id, bigBuffers[selId].size, false, nullptr);
             return allocationSucceeded(bigBuffers[selId].data);
         }
         if (useAnyFittingPooledBuffer) {
@@ -5641,6 +5763,7 @@ static void *FastllmCudaMallocImpl(
 #ifdef CUDA_MEM_DEBUG
                 CudaMemDebugRecord(bigBuffers[selId].data, size);
 #endif
+                FastllmCudaPoolTraceRecord(bigBuffers[selId].data, id, bigBuffers[selId].size, false, nullptr);
                 return allocationSucceeded(bigBuffers[selId].data);
             }
         }
@@ -5688,6 +5811,7 @@ static void *FastllmCudaMallocImpl(
 #ifdef CUDA_MEM_DEBUG
         CudaMemDebugRecord(ret, size);
 #endif
+        FastllmCudaPoolTraceRecord(ret, id, size, false, "big");
         return allocationSucceeded(ret);
     }
     auto &cudaBuffers = *view.smallBuffers;
@@ -5720,6 +5844,7 @@ static void *FastllmCudaMallocImpl(
 #ifdef CUDA_MEM_DEBUG
         CudaMemDebugRecord(buffer.data, size);
 #endif
+        FastllmCudaPoolTraceRecord(buffer.data, id, buffer.size, false, nullptr);
         return allocationSucceeded(buffer.data);
     }
     if (useAnyFittingPooledBuffer) {
@@ -5744,6 +5869,7 @@ static void *FastllmCudaMallocImpl(
 #ifdef CUDA_MEM_DEBUG
             CudaMemDebugRecord(bigBuffers[selId].data, size);
 #endif
+            FastllmCudaPoolTraceRecord(bigBuffers[selId].data, id, bigBuffers[selId].size, false, nullptr);
             return allocationSucceeded(bigBuffers[selId].data);
         }
     }
@@ -5789,6 +5915,7 @@ static void *FastllmCudaMallocImpl(
 #ifdef CUDA_MEM_DEBUG
     CudaMemDebugRecord(ret, size);
 #endif
+    FastllmCudaPoolTraceRecord(ret, id, size, false, "small");
     return allocationSucceeded(ret);
 }
 
@@ -5981,6 +6108,7 @@ void FastllmCudaFree(void *ret) {
     if (ret == nullptr) {
         return;
     }
+    FastllmCudaPoolTraceForget(ret);
     if (fastllm::TryFreeCudaWorkspace(ret)) return;
     if (FastllmCudaTryFreeWeightSlabPtr(ret)) {
         return;
