@@ -26423,6 +26423,25 @@ namespace fastllm {
                 ctx->cacheLen != 0 || ctx->currentTokens.empty()) {
                 return 0;
             }
+            // A resumable media prompt mid-chunk keeps cacheLen 0 and its whole prompt in
+            // currentTokens, so the lookup matched the pages its own checkpoints had just
+            // recorded (accept12: request 2 adopted 6144 of 8191 tokens mid-prompt, the
+            // stored whole-image features no longer matched the suffix mm types, assert
+            // qwen3_5.cpp MergeMultimodalFeaturesIntoText). Look up a prefix only before
+            // the request computed anything, as vLLM 83c078d955
+            // v1/core/sched/scheduler.py:1076 ("if request.num_computed_tokens == 0:").
+            {
+                auto cur = ctx->intParams.find("mm_embedding_cursor");
+                if (!ctx->multimodalInput.empty() && cur != ctx->intParams.end() && cur->second > 0) {
+                    static std::atomic<bool> noRestoreLogged{false};
+                    if (!noRestoreLogged.exchange(true)) {
+                        printf("[MM-RESUME-NORESTORE] request=%llu cursor=%d\n",
+                               (unsigned long long)ctx->requestId, cur->second);
+                        fflush(stdout);
+                    }
+                    return 0;
+                }
+            }
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
             model->PreparePersistentPrefixCache(ctx);
             if (model->PersistentPrefixRestorePending(ctx)) return -2;
