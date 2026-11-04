@@ -1997,8 +1997,9 @@ namespace fastllm {
         // MMDECODEBATCH (FASTLLM_QWEN35_MM_DECODE_BATCH=1, exact, default off):
         // after its prompt, a multimodal request decodes in the shared batch
         // like text. Its positions are context + mrope delta on all three axes,
-        // which the 1-D rope path computes; same as vLLM f48cc626
-        // gpu_model_runner.py:2575-2587 and rotary_embedding/mrope.py:590-602.
+        // which the 1-D rope path computes; vLLM 83c078d955 computes the same
+        // completion positions (gpu_model_runner.py:2575-2587,
+        // rotary_embedding/mrope.py:556-568).
         static bool Qwen35MmDecodeBatchEnabled() {
             static const bool enabled = [] {
                 const char *value = std::getenv("FASTLLM_QWEN35_MM_DECODE_BATCH");
@@ -2025,7 +2026,7 @@ namespace fastllm {
 
         // PDMIX (FASTLLM_QWEN35_PD_MIX=1, exact, default off): prefill and decode
         // in parallel. Phase of a context follows one rule in every round, as in
-        // vLLM f48cc626 v1/worker/gpu/model_runner.py:1380-1385
+        // vLLM 83c078d955 v1/worker/gpu/model_runner.py:1321-1326
         // (num_computed_prefill_tokens < prefill_len): prefillRemain reaches 0 when
         // the prompt is fully fed, in resume and in legacy rounds.
         static bool Qwen35PdMixEnabled() {
@@ -26583,11 +26584,11 @@ namespace fastllm {
             (Qwen35BatchPrefillEnabled() || Qwen35MultiPrefillEnabled() ||
              Qwen35ResumePackEnabled() || Qwen35ChunkPrefillEnabled()) &&
             Qwen35MmDecodeBatchEnabled() && !Qwen35MixedRowsEnabled() &&
-            !gpuTokenHandoffConfigured;
+            !gpuTokenHandoffConfigured && !model->kvMemConfig.enabled;
         if (pdMixRequested && !pdMixEnabled) {
             printf("[PDMIX] FASTLLM_QWEN35_PD_MIX=1 ignored: needs chunked resume "
                    "(CHUNK_PREFILL, BATCH_PREFILL, MULTI_PREFILL or RESUME_PACK), "
-                   "MM_DECODE_BATCH=1, MIXED_ROWS off and GPU token handoff off.\n");
+                   "MM_DECODE_BATCH=1, MIXED_ROWS off, GPU token handoff off and KVMem off.\n");
         }
         bool pdMixSkipRound = false;
         while (true) {
@@ -26974,9 +26975,10 @@ namespace fastllm {
                 currentActivate > 0;
             // PDMIX: every decode row (one DFlash width) verifies in the same
             // forward as one non-final chunk of a resumed text prompt, as the
-            // vLLM f48cc626 V2 runner batches prefill and spec-decode rows
-            // (v1/worker/gpu/model_runner.py:1456-1531). Final and first chunks
-            // keep the old order.
+            // vLLM 83c078d955 scheduler runs RUNNING rows first, then WAITING
+            // prefills in one step (v1/core/sched/scheduler.py:769-774, 1015-1040);
+            // the V2 runner maps per-request query and logits rows with draft tokens
+            // (v1/worker/gpu/model_runner.py:1398-1467). Final chunks keep the old order.
             bool pdMixSelect = false;
             ResponseContext *pdMixPromptCtx = nullptr;
             int pdMixPromptTokens = 0;
@@ -27019,9 +27021,9 @@ namespace fastllm {
                     if (resumePackShare > 0) st = std::min(st, resumePackShare);
                     if (!model->kvMemConfig.enabled)
                         st = Qwen35ChunkTailTokens(pc, st, batchPrefillChunkCap);
-                    // One token budget for the whole forward (vLLM f48cc626
-                    // v1/core/sched/scheduler.py: waiting rows take the budget left
-                    // by running rows), so the mixed forward never exceeds the
+                    // One token budget for the whole forward (vLLM 83c078d955
+                    // v1/core/sched/scheduler.py:815-824: each row takes
+                    // min(tokens, token_budget)), so the mixed forward never exceeds the
                     // chunk size that warmup sized memory for. End on a page.
                     st = std::min(st, batchPrefillChunkCap - verifyRows * std::max(0, width));
                     if (Qwen35PdMixChunkMax() > 0) st = std::min(st, Qwen35PdMixChunkMax());
@@ -27260,6 +27262,16 @@ namespace fastllm {
                             ctx, scheduledTokens + reserveTokens);
                         auto combinedPageNeeds = selectedPrefillPageNeeds;
                         accumulatePagedManagerNeeds(combinedPageNeeds, pageNeeds);
+                        if (pdMixSelect) {
+                            // Decode rows were selected first in a mixed round; the
+                            // chunk must fit in the pages they leave.
+                            auto mixedPageNeeds = combinedPageNeeds;
+                            accumulatePagedManagerNeeds(mixedPageNeeds, selectedDecodePageNeeds);
+                            if (hasPagedManagerShortage(mixedPageNeeds)) {
+                                prefillPageCapacityBlocked = true;
+                                continue;
+                            }
+                        }
                         bool capacityUnavailable = false;
                         if (hasPagedManagerShortage(combinedPageNeeds,
                                                     &capacityUnavailable)) {
