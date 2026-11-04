@@ -2051,14 +2051,28 @@ namespace fastllm {
 
         // PDMIX prompt tokens per mixed forward (FASTLLM_QWEN35_PD_MIX_CHUNK, default 0 =
         // the shared token budget only). A smaller chunk gives decode rows more steps
-        // per second while a prompt runs; values below one page are raised to one page.
+        // per second while a prompt runs. Rounded down to whole pages (at least one) so
+        // every chunk still ends on a page.
         static int Qwen35PdMixChunkMax() {
             static const int value = [] {
                 const char *env = std::getenv("FASTLLM_QWEN35_PD_MIX_CHUNK");
                 const int v = env != nullptr ? atoi(env) : 0;
-                return v <= 0 ? 0 : std::max(v, fastllm::GetPageLen());
+                const int pageLen = fastllm::GetPageLen();
+                return v <= 0 ? 0 : std::max(pageLen, v / pageLen * pageLen);
             }();
             return value;
+        }
+
+        // PDALT (FASTLLM_QWEN35_PD_ALT=1, exact, needs PD_MIX): while a text prompt and
+        // decode rows are both pending, rounds alternate between a decode-only batch
+        // and a prompt-only chunk (capped by FASTLLM_QWEN35_PD_MIX_CHUNK). No mixed
+        // forward: both rounds keep the flag-off forward shapes.
+        static bool Qwen35PdAltEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_PD_ALT");
+                return value != nullptr && value[0] == '1' && value[1] == '\0';
+            }();
+            return enabled;
         }
 
         static bool Qwen35MixedDFlashSeedEnabled() {
@@ -15376,6 +15390,15 @@ namespace fastllm {
             ForceDeviceSync();
             pdMixLayerLast = std::chrono::steady_clock::now();
         }
+        // Every layer exit (the two MLP fast paths continue early) books its time.
+        auto pdMixLayerMark = [&](bool attentionLayer) {
+            if (!pdMixLayerProfile) return;
+            ForceDeviceSync();
+            auto now = std::chrono::steady_clock::now();
+            (attentionLayer ? pdMixAttnUs : pdMixGdnUs) +=
+                Qwen35MtpProfileElapsedUs(pdMixLayerLast, now);
+            pdMixLayerLast = now;
+        };
         for (int i = 0; i < block_cnt; i++) {
             std::string prefix = language_prefix + "layers." + std::to_string(i) + ".";
             std::string inputRmsName = prefix + "input_layernorm.weight";
@@ -17891,6 +17914,7 @@ namespace fastllm {
                         tensorParallel, firstTensorParallelRank, gpuId, true);
                 }
                 captureDFlashHidden(i);
+                pdMixLayerMark(isAttentionLayer);
                 continue;
             }
 
@@ -17940,6 +17964,7 @@ namespace fastllm {
                     mlpPart, hiddenStates,
                     tensorParallel, firstTensorParallelRank, gpuId, true);
                 captureDFlashHidden(i);
+                pdMixLayerMark(isAttentionLayer);
                 continue;
             }
 
@@ -18109,13 +18134,7 @@ namespace fastllm {
             }
             addPartialToResidualReduce(moeFinal);
             captureDFlashHidden(i);
-            if (pdMixLayerProfile) {
-                ForceDeviceSync();
-                auto now = std::chrono::steady_clock::now();
-                (isAttentionLayer ? pdMixAttnUs : pdMixGdnUs) +=
-                    Qwen35MtpProfileElapsedUs(pdMixLayerLast, now);
-                pdMixLayerLast = now;
-            }
+            pdMixLayerMark(isAttentionLayer);
         }
         if (pdMixLayerProfile) {
             int tokens = 0;
@@ -26590,7 +26609,13 @@ namespace fastllm {
                    "(CHUNK_PREFILL, BATCH_PREFILL, MULTI_PREFILL or RESUME_PACK), "
                    "MM_DECODE_BATCH=1, MIXED_ROWS off, GPU token handoff off and KVMem off.\n");
         }
+        const bool pdAltEnabled = pdMixEnabled && Qwen35PdAltEnabled();
+        if (pdAltEnabled) {
+            printf("[PDMIX] alternate schedule on (decode-only and prompt-only rounds), chunk cap %d.\n",
+                   Qwen35PdMixChunkMax());
+        }
         bool pdMixSkipRound = false;
+        bool pdAltNextDecode = true;
         while (true) {
             uint64_t schedulerRoundId = 0;
             uint64_t schedulerRoundObservationNs = 0;
@@ -26982,7 +27007,7 @@ namespace fastllm {
             bool pdMixSelect = false;
             ResponseContext *pdMixPromptCtx = nullptr;
             int pdMixPromptTokens = 0;
-            if (pdMixEnabled && batchPrefillResume && schedulerUsesDFlash &&
+            if (pdMixEnabled && !pdAltEnabled && batchPrefillResume && schedulerUsesDFlash &&
                 !mixedRowsEnabled && !bp3DecodeFirst && !pdMixSkipRound &&
                 forcedGpuTokenHandoffHandles.empty() && canAddPrefill && hasPrefill &&
                 decodeCount > 0 && decodeCount < mtpSchedulerLanes &&
@@ -27047,14 +27072,24 @@ namespace fastllm {
                 pdMixSelect = ok;
             }
             pdMixSkipRound = false;
+            // PDALT decode turn: decode rows only while a prompt waits; the next
+            // round is the prompt's.
+            const bool pdAltDecodeTurn = pdAltEnabled && pdAltNextDecode &&
+                hasPrefill && canAddPrefill && decodeCount > 0 &&
+                !prefillPageCapacityBlocked && !mixedRowsEnabled && !bp3DecodeFirst &&
+                forcedGpuTokenHandoffHandles.empty();
             // Off: prompt pass, then decode only if nothing was selected (old
             // order). Mixed: decode rows first, then one prefill chunk. BP3
             // prioritizes existing decode rows but does not mix media into BMIX.
             for (int selectionPass = 0; selectionPass < 2; ++selectionPass) {
-                const bool decodeFirst = mixedRowsEnabled || bp3DecodeFirst || pdMixSelect;
+                const bool decodeFirst = mixedRowsEnabled || bp3DecodeFirst || pdMixSelect ||
+                                         pdAltDecodeTurn;
                 const int isPrompt = decodeFirst ?
                     (selectionPass == 0 ? 0 : 1) :
                     (selectionPass == 0 ? 1 : 0);
+                if (pdAltDecodeTurn && isPrompt == 1) {
+                    break;
+                }
                 if (!decodeFirst && isPrompt == 0 && !seqLens.empty()) {
                     break;
                 }
@@ -27074,7 +27109,7 @@ namespace fastllm {
                 }
                 if (isPrompt == 0 && hasPrefill && canAddPrefill &&
                     !prefillPageCapacityBlocked && !mixedRowsEnabled && !bp3DecodeFirst &&
-                    !pdMixSelect) {
+                    !pdMixSelect && !pdAltDecodeTurn) {
                     continue;
                 }
 
@@ -27136,6 +27171,9 @@ namespace fastllm {
                     }
                     if (pdMixSelect && isPrompt) {
                         scheduledTokens = std::min(scheduledTokens, pdMixPromptTokens);
+                    }
+                    if (pdAltEnabled && isPrompt && decodeCount > 0 && Qwen35PdMixChunkMax() > 0) {
+                        scheduledTokens = std::min(scheduledTokens, Qwen35PdMixChunkMax());
                     }
                     if (mixedRowsEnabled && isPrompt) {
                         int remaining = batchedPrefillTokenLimit - selectedDecodeTokens;
@@ -27238,6 +27276,9 @@ namespace fastllm {
                                 // in the next round instead (pdMixSkipRound).
                                 if (ctx->cacheLen != 0) continue;
                                 scheduledTokens = std::min(scheduledTokens, pdMixPromptTokens);
+                            }
+                            if (pdAltEnabled && decodeCount > 0 && Qwen35PdMixChunkMax() > 0) {
+                                scheduledTokens = std::min(scheduledTokens, Qwen35PdMixChunkMax());
                             }
                         }
                         if (multiPrefillEnabled) {
@@ -27516,6 +27557,7 @@ namespace fastllm {
                 }
             }
 
+            if (pdAltEnabled) pdAltNextDecode = !pdAltDecodeTurn;
             const bool pdMixRound = pdMixSelect && selectedHasPrefill && selectedHasDecode;
             if (pdMixSelect && !pdMixRound) {
                 // The planned chunk did not join; give the prompt the next round.

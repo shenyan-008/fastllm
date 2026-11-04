@@ -5319,6 +5319,32 @@ static void FastllmCudaPrintPoolRejectStateLocked(int id, size_t requestSize,
     fflush(stderr);
 }
 
+// Fatal-path summary only (an allocation already failed after the idle-release
+// retry): how much of the device the pool holds busy vs cached, so an OOM report
+// shows the working set instead of only gpuFree.
+static void FastllmCudaPrintPoolSummaryOnFailureLocked(int id, size_t requestSize,
+                                                     std::vector<CudaMemoryBuffer> *bigBuffersPtr,
+                                                     std::vector<CudaMemoryBuffer> *smallBuffersPtr) {
+    static std::atomic<int> printed{0};
+    if (printed.fetch_add(1, std::memory_order_relaxed) >= 8) return;
+    size_t bigBusy = 0, bigFree = 0, bigFreeMax = 0, smallBusy = 0, smallFree = 0;
+    int bigBusyN = 0, bigFreeN = 0;
+    if (bigBuffersPtr != nullptr) {
+        for (auto &b : *bigBuffersPtr) {
+            if (b.busy) { bigBusy += b.size; bigBusyN++; }
+            else { bigFree += b.size; bigFreeN++; bigFreeMax = std::max(bigFreeMax, b.size); }
+        }
+    }
+    if (smallBuffersPtr != nullptr) {
+        for (auto &b : *smallBuffersPtr) (b.busy ? smallBusy : smallFree) += b.size;
+    }
+    printf("[CUDA-POOL-OOM] device %d request %.2f MB: big busy %.2f MB (%d) free %.2f MB (%d, largest %.2f MB), "
+           "small busy %.2f MB free %.2f MB.\n",
+           id, requestSize / 1048576.0, bigBusy / 1048576.0, bigBusyN, bigFree / 1048576.0, bigFreeN,
+           bigFreeMax / 1048576.0, smallBusy / 1048576.0, smallFree / 1048576.0);
+    fflush(stdout);
+}
+
 static void FastllmCudaReleaseIdleCachedBuffersForDevice(int id) {
     cudaError_t state = cudaSetDevice(id);
     checkCudaErrors("Error: CUDA error when switching device to release cached memory!", state);
@@ -5652,6 +5678,7 @@ static void *FastllmCudaMallocImpl(
             printf("Error: CUDA error when allocating %lu MB memory on device %d! "
                    "gpuFree: %lu MB / %lu MB.\n",
                    size >> 20, id, freeMem >> 20, totalMem >> 20);
+            FastllmCudaPrintPoolSummaryOnFailureLocked(id, size, view.bigBuffers, view.smallBuffers);
             fflush(stdout);
             checkCudaErrors("", state);
             return nullptr;
