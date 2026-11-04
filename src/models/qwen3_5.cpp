@@ -15573,6 +15573,18 @@ namespace fastllm {
                         !kvMemConfig.enabled && exactSmallDFlashVerifier &&
                         mtpVerifyGraphDeviceState == nullptr &&
                         bsz == 1 && seqlen > 1;
+                    {
+                        static const bool attnSplitDiag = [] {
+                            const char *v = std::getenv("FASTLLM_QWEN35_PD_ATTN_SPLIT_DIAG");
+                            return v != nullptr && v[0] == '1' && v[1] == '\0';
+                        }();
+                        if (attnSplitDiag && seqlen > 1)
+                            fprintf(stderr, "[PD-ATTN-SPLIT-DIAG] entry layer=%d split=%d mix=%d verify=%d "
+                                    "exact=%d batch=%d seqlen=%d isPrefill=%d\n", i,
+                                    Qwen35PdAttnSplitEnabled() ? 1 : 0, Qwen35PdMixEnabled() ? 1 : 0,
+                                    pdMixVerifyTokens, exactDFlashVerifierAttention ? 1 : 0, batch, seqlen,
+                                    isPrefill ? 1 : 0);
+                    }
                     if (exactDFlashVerifierAttention) {
                         // Project all verifier rows together, but run the
                         // cache append and attention core as chronological
