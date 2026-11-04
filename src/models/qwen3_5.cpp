@@ -2135,6 +2135,21 @@ namespace fastllm {
             return enabled;
         }
 
+        // PDMIX image (FASTLLM_QWEN35_PD_MIX_IMAGE=1, exact, needs PD_MIX): a pending media
+        // prompt keeps chunked resume on and prefills one resumable chunk per round (the
+        // existing MM_ONE_CHUNK_PER_ROUND serial media path, unchanged chunk grid); while
+        // decode rows wait, the next round is decode-only. Decode rows advance once per
+        // media chunk instead of after the whole media prefill. Measured: a mixed text
+        // round costs the same as a prompt-only round plus a decode round (accept7/8).
+        static bool Qwen35PdMixImageEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_PD_MIX_IMAGE");
+                return Qwen35PdMixEnabled() &&
+                       value != nullptr && value[0] == '1' && value[1] == '\0';
+            }();
+            return enabled;
+        }
+
         static bool Qwen35MixedDFlashSeedEnabled() {
             static const bool enabled = [] {
                 const char *value = std::getenv("FASTLLM_QWEN35_MIXED_DFLASH_SEED");
@@ -27003,6 +27018,12 @@ namespace fastllm {
         }
         bool pdMixSkipRound = false;
         bool pdAltNextDecode = true;
+        const bool pdMixImage = pdMixEnabled && Qwen35PdMixImageEnabled() &&
+            model->CanUseGPUForward();
+        if (pdMixImage) {
+            printf("[PDMIX] image prompts: one resumable chunk per round, decode rounds between.\n");
+        }
+        bool pdImgNextDecode = false;
         while (true) {
             uint64_t schedulerRoundId = 0;
             uint64_t schedulerRoundObservationNs = 0;
@@ -27093,6 +27114,20 @@ namespace fastllm {
             // (MM_DECODE_BATCH) and keeps chunked resume on. A pending media prompt
             // still turns resume off for this round; with the single phase rule a
             // text prompt mid-chunk stays a prompt and waits for a resume round.
+            // PD_MIX_IMAGE keeps resume on (media chunked one per round) only while a
+            // decode row waits or a media prompt is already mid-chunk; otherwise the
+            // media prompt takes the old resume-off path unchanged.
+            bool pdImgKeepResume = false;
+            if (pdMixImage && batchPrefillResume) {
+                for (const auto &pending : model->responseContextDict.dicts) {
+                    const ResponseContext *c = pending.second;
+                    if (c == nullptr || c->isEnding) continue;
+                    if (c->prefillRemain <= 0 && c->preTokens != 0) pdImgKeepResume = true;
+                    auto cur = c->intParams.find("mm_embedding_cursor");
+                    if (!c->multimodalInput.empty() && cur != c->intParams.end() && cur->second > 0)
+                        pdImgKeepResume = true;
+                }
+            }
             if (pdMixEnabled && batchPrefillResume) {
                 for (const auto &pending : model->responseContextDict.dicts) {
                     const ResponseContext *c = pending.second;
@@ -27100,6 +27135,7 @@ namespace fastllm {
                     mixedRowsEnabled = false;
                     if (c->isEnding) continue;
                     if (mmDecodeBatch && c->prefillRemain <= 0 && c->preTokens != 0) continue;
+                    if (pdImgKeepResume) continue;
                     batchPrefillResume = false;
                     break;
                 }
@@ -27471,16 +27507,24 @@ namespace fastllm {
                 hasPrefill && canAddPrefill && decodeCount > 0 &&
                 !prefillPageCapacityBlocked && !mixedRowsEnabled && !bp3DecodeFirst &&
                 forcedGpuTokenHandoffHandles.empty();
+            // PD_MIX_IMAGE: the round after a media chunk serves the decode rows (a text
+            // prompt may still mix into it through pdMixSelect).
+            const bool pdImgDecodeTurn = pdMixImage && pdImgNextDecode &&
+                decodeCount > 0 && !mixedRowsEnabled && !bp3DecodeFirst &&
+                forcedGpuTokenHandoffHandles.empty();
             // Off: prompt pass, then decode only if nothing was selected (old
             // order). Mixed: decode rows first, then one prefill chunk. BP3
             // prioritizes existing decode rows but does not mix media into BMIX.
             for (int selectionPass = 0; selectionPass < 2; ++selectionPass) {
                 const bool decodeFirst = mixedRowsEnabled || bp3DecodeFirst || pdMixSelect ||
-                                         pdAltDecodeTurn;
+                                         pdAltDecodeTurn || pdImgDecodeTurn;
                 const int isPrompt = decodeFirst ?
                     (selectionPass == 0 ? 0 : 1) :
                     (selectionPass == 0 ? 1 : 0);
                 if (pdAltDecodeTurn && isPrompt == 1) {
+                    break;
+                }
+                if (pdImgDecodeTurn && !pdMixSelect && isPrompt == 1) {
                     break;
                 }
                 if (!decodeFirst && isPrompt == 0 && !seqLens.empty()) {
@@ -27502,7 +27546,7 @@ namespace fastllm {
                 }
                 if (isPrompt == 0 && hasPrefill && canAddPrefill &&
                     !prefillPageCapacityBlocked && !mixedRowsEnabled && !bp3DecodeFirst &&
-                    !pdMixSelect && !pdAltDecodeTurn) {
+                    !pdMixSelect && !pdAltDecodeTurn && !pdImgDecodeTurn) {
                     continue;
                 }
 
@@ -27557,7 +27601,7 @@ namespace fastllm {
                     if (batchPrefillResume && isPrompt) {
                         scheduledTokens = std::max(1, std::min(
                             scheduledTokens, batchPrefillChunkCap));
-                        if (resumePackShare > 0)
+                        if (resumePackShare > 0 && !(pdImgKeepResume && isMultimodal))
                             scheduledTokens = std::min(scheduledTokens, resumePackShare);
                         if (!model->kvMemConfig.enabled)
                             scheduledTokens = Qwen35ChunkTailTokens(ctx, scheduledTokens, batchPrefillChunkCap);
@@ -27839,16 +27883,23 @@ namespace fastllm {
                             ctx->preTokens += seqLen;
                         }
                     } else {
+                        // PD_MIX_IMAGE: resume is on for a media prompt only under
+                        // pdImgKeepResume (a decode row waits or it is mid-chunk).
+                        const bool pdImgChunk = pdMixImage && !mmOneChunkPerRound &&
+                            pdImgKeepResume;
+                        const int pdImgChunkSize = Qwen35PdMixChunkMax() > 0 ?
+                            std::min(batchPrefillChunkCap, Qwen35PdMixChunkMax()) :
+                            batchPrefillChunkCap;
+                        const int mmResumeChunk = pdImgChunk ? pdImgChunkSize : batchPrefillChunkCap;
                         const bool resumableMultimodal = batchPrefillResume &&
-                            mmOneChunkPerRound && isPrompt && isMultimodal &&
+                            (mmOneChunkPerRound || pdImgChunk) && isPrompt && isMultimodal &&
                             model->CanUseGPUForward() &&
-                            ctx->currentTokens.size() > batchPrefillChunkCap;
-                        if (mmOneChunkPerRound) {
+                            (int)ctx->currentTokens.size() > mmResumeChunk;
+                        if (mmOneChunkPerRound || pdMixImage) {
                             ctx->intParams["mm_prefill_resumable"] =
                                 resumableMultimodal ? 1 : 0;
                             if (resumableMultimodal) {
-                                ctx->intParams["mm_prefill_chunk_size"] =
-                                    batchPrefillChunkCap;
+                                ctx->intParams["mm_prefill_chunk_size"] = mmResumeChunk;
                             } else {
                                 ctx->intParams.erase("mm_prefill_chunk_size");
                             }
@@ -27954,6 +28005,7 @@ namespace fastllm {
             }
 
             if (pdAltEnabled) pdAltNextDecode = !pdAltDecodeTurn;
+            if (pdMixImage) pdImgNextDecode = selectedMultimodal && selectedHasPrefill;
             const bool pdMixRound = pdMixSelect && selectedHasPrefill && selectedHasDecode;
             if (pdMixSelect && !pdMixRound) {
                 // The planned chunk did not join; give the prompt the next round.
