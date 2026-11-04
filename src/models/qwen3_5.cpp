@@ -27486,7 +27486,19 @@ namespace fastllm {
                 if (ok) {
                     int st = std::max(1, std::min((int)pc->currentTokens.size(),
                                                   batchPrefillChunkCap));
-                    if (resumePackShare > 0) st = std::min(st, resumePackShare);
+                    // The mixed round carries ONE prompt row, so the fair share of the
+                    // waiting prompts (resumePackShare, sized for packing all of them into one
+                    // forward) does not apply: accept15 c8 ran mixed prompt chunks of exactly
+                    // 3072 / waiting prompts (384/512/768/1024/1536) and prefill total fell to
+                    // 0.7043 x flags off. The budget is the verify-row rule and PD_MIX_CHUNK below.
+                    if (resumePackShare > 0 && st > resumePackShare) {
+                        static std::atomic<bool> noShareLogged{false};
+                        if (!noShareLogged.exchange(true)) {
+                            printf("[PDMIX-NOSHARE] request=%llu share=%d chunk_before_budget=%d\n",
+                                   (unsigned long long)pc->requestId, resumePackShare, st);
+                            fflush(stdout);
+                        }
+                    }
                     if (!model->kvMemConfig.enabled)
                         st = Qwen35ChunkTailTokens(pc, st, batchPrefillChunkCap);
                     // One token budget for the whole forward (vLLM 83c078d955
@@ -27620,7 +27632,8 @@ namespace fastllm {
                     if (batchPrefillResume && isPrompt) {
                         scheduledTokens = std::max(1, std::min(
                             scheduledTokens, batchPrefillChunkCap));
-                        if (resumePackShare > 0 && !(pdImgKeepResume && isMultimodal))
+                        if (resumePackShare > 0 && !(pdImgKeepResume && isMultimodal) &&
+                            !pdMixSelect)
                             scheduledTokens = std::min(scheduledTokens, resumePackShare);
                         if (!model->kvMemConfig.enabled)
                             scheduledTokens = Qwen35ChunkTailTokens(ctx, scheduledTokens, batchPrefillChunkCap);
@@ -27716,7 +27729,7 @@ namespace fastllm {
                             if (batchPrefillResume) {
                                 scheduledTokens = std::max(1, std::min(
                                     scheduledTokens, batchPrefillChunkCap));
-                                if (resumePackShare > 0)
+                                if (resumePackShare > 0 && !pdMixSelect)
                                     scheduledTokens = std::min(scheduledTokens, resumePackShare);
                                 if (!model->kvMemConfig.enabled)
                                     scheduledTokens = Qwen35ChunkTailTokens(ctx, scheduledTokens, batchPrefillChunkCap);
