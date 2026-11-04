@@ -40370,7 +40370,13 @@ namespace fastllm {
                 clearPreparedMultimodalEmbeddings();
                 return false;
             }
-            keptInputLens = {finalChunk};
+            // The whole prompt was fed this round (preTokens += totalLen) and every token of
+            // it is now in the KV cache, exactly as in a whole media prefill, so keep
+            // totalLen. finalChunk made the scheduler roll preTokens back to finalChunk and
+            // the next DFlash verify saw expected 511 vs committed 8191 (accept13 forward 43,
+            // dsh 第15轮第13批 MMRESUME2-B Q1); the batch-wide fallback then dropped every
+            // decode row to width 1. A non-DFlash return resets keptInputLens to seqLens.
+            keptInputLens = {totalLen};
             context->intParams["mm_embedding_cursor"] = 0;
             context->intParams["mm_text_cursor"] = 0;
             context->intParams["mm_prefill_resumable"] = 0;
