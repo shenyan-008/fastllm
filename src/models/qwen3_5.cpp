@@ -15847,21 +15847,40 @@ namespace fastllm {
                     } else if ([&]() {
                         // PD_ATTN_SPLIT eligibility: uniform verify rows lead, one text
                         // prompt row last, flat positions, merged QKV, no graph/kvmem.
-                        if (!Qwen35PdAttnSplitEnabled() || pdMixVerifyTokens <= 0 ||
-                            kvMemConfig.enabled || mtpVerifyGraphDeviceState != nullptr ||
-                            bsz != 1 || batch < 2 || (int)seqLens.size() != batch ||
-                            localMergedQkv == nullptr || seqLens.back() <= 1) return false;
+                        // FASTLLM_QWEN35_PD_ATTN_SPLIT_DIAG=1 prints the failing check.
+                        auto reject = [&](int why) {
+                            static const bool diag = [] {
+                                const char *v = std::getenv("FASTLLM_QWEN35_PD_ATTN_SPLIT_DIAG");
+                                return v != nullptr && v[0] == '1' && v[1] == '\0';
+                            }();
+                            if (diag && pdMixVerifyTokens > 0)
+                                fprintf(stderr, "[PD-ATTN-SPLIT-DIAG] layer=%d reject=%d batch=%d bsz=%d "
+                                        "seqlens=%d verify=%d seqlen=%d posdims=%d,%d,%d graph=%d merged=%d\n",
+                                        i, why, batch, bsz, (int)seqLens.size(), pdMixVerifyTokens, seqlen,
+                                        (int)positionIds.dims.size(),
+                                        positionIds.dims.size() > 0 ? positionIds.dims[0] : -1,
+                                        positionIds.dims.size() > 1 ? positionIds.dims[1] : -1,
+                                        mtpVerifyGraphDeviceState != nullptr ? 1 : 0,
+                                        localMergedQkv != nullptr ? 1 : 0);
+                            return false;
+                        };
+                        if (!Qwen35PdAttnSplitEnabled() || pdMixVerifyTokens <= 0) return false;
+                        if (kvMemConfig.enabled) return reject(1);
+                        if (mtpVerifyGraphDeviceState != nullptr) return reject(2);
+                        if (bsz != 1 || batch < 2 || (int)seqLens.size() != batch) return reject(3);
+                        if (localMergedQkv == nullptr) return reject(4);
+                        if (seqLens.back() <= 1) return reject(5);
                         const Data &pos = *requireLocal((Data&)positionIds, "positionIds");
                         if (pos.dims.size() != 2 || pos.dims[0] != 1 || pos.dims[1] != seqlen)
-                            return false;
+                            return reject(6);
                         int sum = 0;
                         for (int rb = 0; rb + 1 < batch; rb++) {
-                            if (seqLens[rb] != seqLens[0]) return false;
+                            if (seqLens[rb] != seqLens[0]) return reject(7);
                             sum += seqLens[rb];
                         }
                         if (!(seqLens[0] > 1 && seqLens[0] <= QWEN35_MTP_FAST_SEQ_MAX &&
                               sum == pdMixVerifyTokens && sum + seqLens.back() == seqlen))
-                            return false;
+                            return reject(8);
                         // Last: row page tables for the verify rows. On failure it rolls
                         // its own page advance back and the old mixed path runs.
                         std::vector<Data*> verifyKeys(batch - 1), verifyValues(batch - 1);
@@ -15870,8 +15889,10 @@ namespace fastllm {
                             verifyValues[rb] = pastKeyValues[rb * block_cnt + i].second;
                         }
                         std::vector<int> verifySeqLens(seqLens.begin(), seqLens.end() - 1);
-                        return exactDFlashPagedMeta.PrepareBatch(
-                            verifyKeys, verifyValues, verifySeqLens, gpuId);
+                        if (!exactDFlashPagedMeta.PrepareBatch(
+                                verifyKeys, verifyValues, verifySeqLens, gpuId))
+                            return reject(9);
+                        return true;
                     }()) {
                         const int verifyRows = batch - 1;
                         const int verifyTokens = pdMixVerifyTokens;
