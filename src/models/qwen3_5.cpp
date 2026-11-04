@@ -40363,9 +40363,15 @@ namespace fastllm {
         std::vector<int> targetDevices;
         std::vector<int> draftDevices;
         std::map<int, int> draftRatios;
+        // A resumed media chunk (mm_embedding_cursor > 0) enters with preTokens ==
+        // cursor + totalLen: the scheduler adds the whole fed prompt each round and the
+        // partial exit rolls it back to the cursor. Without the offset, chunks after the
+        // first ran the plain loop and the row decoded without DFlash drafts (accept10d
+        // s5: width-1 media rows starved behind width-8 rows). resumableOffset is 0 on
+        // every non-resumable call, so that path is unchanged.
         const bool canSeedDraftCache =
             context != nullptr &&
-            context->preTokens == totalLen && totalLen > 0 &&
+            context->preTokens == totalLen + resumableOffset && totalLen > 0 &&
             Qwen35MtpSupportsGenerationConfig(generationConfig) &&
             CanUseGPUForward() &&
             GetQwen35GPUForwardDevices(
@@ -40377,6 +40383,16 @@ namespace fastllm {
         bool seedMtp = canSeedDraftCache && !seedDFlash &&
             !Qwen35MtpDisabledByEnv() && HasMtpWeights() &&
             Qwen35MtpDraftsPerStep() > 0;
+        if (resumableOffset > 0) {
+            // Hit check for the acceptance run: first resumed media chunk, either way.
+            static std::atomic<bool> resumeSeedLogged{false};
+            if (!resumeSeedLogged.exchange(true)) {
+                printf("[MM-RESUME-SEED] request=%llu offset=%d total=%d pre=%d draft=%s\n",
+                       (unsigned long long)context->requestId, resumableOffset, totalLen,
+                       context->preTokens, seedDFlash ? "dflash" : (seedMtp ? "mtp" : "none"));
+                fflush(stdout);
+            }
+        }
         // 草稿独立设备：把 DFlash 草稿从 target 的 TP 卡集合中拆出来独占一张卡。
         {
             const int dflashDraftDevice = Qwen35DFlashDraftDevice();
