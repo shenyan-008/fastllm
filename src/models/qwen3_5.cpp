@@ -40363,15 +40363,9 @@ namespace fastllm {
         std::vector<int> targetDevices;
         std::vector<int> draftDevices;
         std::map<int, int> draftRatios;
-        // A resumed media chunk (mm_embedding_cursor > 0) enters with preTokens ==
-        // cursor + totalLen: the scheduler adds the whole fed prompt each round and the
-        // partial exit rolls it back to the cursor. Without the offset, chunks after the
-        // first ran the plain loop and the row decoded without DFlash drafts (accept10d
-        // s5: width-1 media rows starved behind width-8 rows). resumableOffset is 0 on
-        // every non-resumable call, so that path is unchanged.
         const bool canSeedDraftCache =
             context != nullptr &&
-            context->preTokens == totalLen + resumableOffset && totalLen > 0 &&
+            context->preTokens == totalLen && totalLen > 0 &&
             Qwen35MtpSupportsGenerationConfig(generationConfig) &&
             CanUseGPUForward() &&
             GetQwen35GPUForwardDevices(
@@ -40895,6 +40889,12 @@ namespace fastllm {
                         context->intParams["mm_embedding_cursor"] = st;
                         context->intParams["mm_text_cursor"] = st;
                         context->prefillRemain = totalLen - st;
+                        // The scheduler fed the whole prompt (preTokens += totalLen) and,
+                        // with usedMtpForward false, resets keptInputLens to seqLens, so its
+                        // rollback never runs. Undo the feed here: the next round enters with
+                        // preTokens == totalLen like the first one and seeds DFlash/MTP again
+                        // (accept11: without this, round 2 entered with 2 x totalLen, draft=none).
+                        context->preTokens -= totalLen;
                         keptInputLens = {curLen};
                         return {};
                     }
@@ -41039,6 +41039,12 @@ namespace fastllm {
                         context->intParams["mm_embedding_cursor"] = st;
                         context->intParams["mm_text_cursor"] = st;
                         context->prefillRemain = totalLen - st;
+                        // The scheduler fed the whole prompt (preTokens += totalLen) and,
+                        // with usedMtpForward false, resets keptInputLens to seqLens, so its
+                        // rollback never runs. Undo the feed here: the next round enters with
+                        // preTokens == totalLen like the first one and seeds DFlash/MTP again
+                        // (accept11: without this, round 2 entered with 2 x totalLen, draft=none).
+                        context->preTokens -= totalLen;
                         keptInputLens = {curLen};
                         return {};
                     }
