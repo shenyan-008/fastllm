@@ -2040,6 +2040,21 @@ namespace fastllm {
         // Diagnostic only (FASTLLM_QWEN35_PD_MIX_PROFILE=1, exact): synced per-layer
         // GDN / attention buckets of prefill forwards on the first TP rank and
         // target / seed / total time of every DFlash batch verify forward.
+        // FASTLLM_QWEN35_PD_GDN_SPLIT=1 (exact, default off): in a PDMIX mixed forward the
+        // verify rows run the pure-verify recurrent GDN kernel on their own states and the
+        // prompt row runs the single-row uniform chunk prefill, instead of one ragged chunk
+        // prefill over all rows with packed states. Same split as vLLM 83c078d955
+        // qwen_gdn_linear_attn.py _forward_core (spec tokens: recurrent update, non-spec
+        // tokens: chunk prefill, merged back by token index, lines 1626-1680 and 1904).
+        static bool Qwen35PdGdnSplitEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_PD_GDN_SPLIT");
+                return Qwen35PdMixEnabled() &&
+                       value != nullptr && value[0] == '1' && value[1] == '\0';
+            }();
+            return enabled;
+        }
+
         static bool Qwen35PdMixProfileEnabled() {
             static const bool enabled = [] {
                 const char *value = std::getenv("FASTLLM_QWEN35_PD_MIX_PROFILE");
@@ -16203,6 +16218,8 @@ namespace fastllm {
                         baSplitReady = true;
                     }
                 }
+                // Set only by the PDMIX GDN split: [1, P, 2*Hv] BA of its prompt-row prefill.
+                Data *pdGdnSplitBa = nullptr;
                 auto ensureBaSplit = [&]() {
                     if (baSplitReady) {
                         return;
@@ -16213,6 +16230,10 @@ namespace fastllm {
                         deferBaSplitForPrefill) {
                         splitSource = &gdnMerged;
                         splitOffset = localQkvDim + localVd;
+                    }
+                    if (pdGdnSplitBa != nullptr) {
+                        splitSource = pdGdnSplitBa;
+                        splitOffset = 0;
                     }
                     AssertInFastLLM(!splitSource->dims.empty(),
                                     "Qwen3.5 linear attention missing combined ba tensor.\n");
@@ -16856,7 +16877,27 @@ namespace fastllm {
                 Data batchPrefillRecurrentState;
                 std::vector<Data*> batchPrefillRecurrentStates;
                 Data *chunkPastValue = &pastValue;
-                if (batchedPrefill) {
+                // PDMIX GDN split: verify rows [0, V) share one width w (<= the fast
+                // verify length) and lead the token axis; the prompt row is last.
+                bool pdGdnSplit = Qwen35PdGdnSplitEnabled() && pdMixVerifyTokens > 0 &&
+                    batchedRaggedPrefill && batch >= 2 && bsz == 1 &&
+                    computeType == DataType::FLOAT16 &&
+                    (int)seqLens.size() == batch && seqLens.back() > 1 &&
+                    convOutputForRecurrent->dims.size() == 3 &&
+                    convOutputForRecurrent->dims[0] == 1 &&
+                    convOutputForRecurrent->dims[1] == seqlen;
+                if (pdGdnSplit) {
+                    const int w = seqLens[0];
+                    int verifySum = 0;
+                    for (int rb = 0; rb + 1 < batch; rb++) {
+                        pdGdnSplit &= seqLens[rb] == w;
+                        verifySum += seqLens[rb];
+                    }
+                    pdGdnSplit &= w > 1 && w <= QWEN35_MTP_FAST_SEQ_MAX &&
+                        verifySum == pdMixVerifyTokens &&
+                        verifySum + seqLens.back() == seqlen;
+                }
+                if (batchedPrefill && !pdGdnSplit) {
                     if (batchedUniformPrefill) {
                         convOutputForRecurrent->Reshape(
                             {batch, uniformPrefillSeqLen,
@@ -16903,6 +16944,10 @@ namespace fastllm {
                                 hasMergedGdnInLinear ? &gdnMerged : &baMerged;
                             int combinedBaOffset = hasMergedGdnInLinear ?
                                 localQkvDim + localVd : 0;
+                            if (pdGdnSplitBa != nullptr) {
+                                combinedBaSource = pdGdnSplitBa;
+                                combinedBaOffset = 0;
+                            }
                             combinedBaPostProcess =
                                 FastllmCudaTryCombinedBaSigmoidMambaSoftplus(
                                     *combinedBaSource,
@@ -17327,6 +17372,116 @@ namespace fastllm {
                         }
                     }
                 };
+                auto runPdGdnSplit = [&]() {
+                    const int verifyRows = batch - 1;
+                    const int verifyWidth = seqLens[0];
+                    const int verifyTokens = pdMixVerifyTokens;
+                    const int promptTokens = seqLens.back();
+                    const int convChannels = convOutputForRecurrent->dims.back();
+                    // BA columns of every token: [1, S, 2*Hv].
+                    Data baAllRows;
+                    Data *baRows = &baMerged;
+                    if (hasMergedGdnInLinear) {
+                        Qwen3CudaSplit(cudaRunner, gdnMerged, -1, localQkvDim + localVd,
+                                       localQkvDim + localVd + localValueHeads * 2, baAllRows);
+                        baRows = &baAllRows;
+                    }
+                    AssertInFastLLM(baRows->dims.size() == 3 && baRows->dims[1] == seqlen,
+                                    "PDMIX GDN split: BA rows do not cover the token axis.\n");
+
+                    // Verify rows: the pure-verify recurrent kernel on each request's state.
+                    Data verifyConv, verifyBa, verifyOut;
+                    Qwen3CudaSplit(cudaRunner, *convOutputForRecurrent, 1, 0, verifyTokens, verifyConv);
+                    verifyConv.Reshape({verifyRows, verifyWidth, convChannels});
+                    Qwen3CudaSplit(cudaRunner, *baRows, 1, 0, verifyTokens, verifyBa);
+                    verifyBa.Reshape({verifyRows, verifyWidth, localValueHeads * 2});
+                    std::vector<Data*> verifyStates(verifyRows);
+                    for (int rb = 0; rb < verifyRows; rb++) {
+                        Data *state = pastKeyValues[rb * block_cnt + i].second;
+                        AssertInFastLLM(state != nullptr && !state->dims.empty(),
+                                        "PDMIX GDN split: verify row has no recurrent state.\n");
+                        Qwen35PrepareLinearAttentionCache(*state, computeType);
+                        state->dataDeviceIds = {gpuId};
+                        AssertInFastLLM(Qwen35EnsureCudaLinearAttnStateTransposed(*state),
+                                        "PDMIX GDN split: verify state transpose failed.\n");
+                        verifyStates[rb] = state;
+                    }
+                    const std::vector<Data*> noStateOutputs;
+                    std::vector<Data*> noSnapshots;
+                    AssertInFastLLM(
+                        FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnapshotsWithOutput(
+                            verifyConv, verifyBa,
+                            *requireLocal(inv_scale_data, "linear_attn.inv_scale"),
+                            *requireLocal(weight[aLogName], aLogName),
+                            *requireLocal(weight[dtBiasName], dtBiasName),
+                            verifyStates, verifyOut, noSnapshots, 0,
+                            localKeyHeads, localValueHeads,
+                            head_k_dim, head_v_dim, rms_norm_eps,
+                            1.0f / std::sqrt((float)head_k_dim),
+                            noStateOutputs),
+                        "PDMIX GDN split: verify recurrent kernel unavailable.\n");
+                    verifyOut.Reshape({1, verifyTokens, localValueHeads, head_v_dim});
+
+                    // Prompt row: the single-row uniform chunk prefill on its own state.
+                    Data promptConv, promptBa;
+                    Qwen3CudaSplit(cudaRunner, *convOutputForRecurrent, 1, verifyTokens,
+                                   verifyTokens + promptTokens, promptConv);
+                    Qwen3CudaSplit(cudaRunner, *baRows, 1, verifyTokens,
+                                   verifyTokens + promptTokens, promptBa);
+                    Data *promptState = pastKeyValues[verifyRows * block_cnt + i].second;
+                    AssertInFastLLM(promptState != nullptr,
+                                    "PDMIX GDN split: prompt row has no recurrent state.\n");
+                    Qwen35PrepareLinearAttentionCache(*promptState, computeType);
+                    promptState->dataDeviceIds = {gpuId};
+                    if (promptState->dims.empty()) {
+                        promptState->dataDevice = DataDevice::CUDA;
+                        promptState->Resize({1, localValueHeads, head_k_dim, head_v_dim});
+                        promptState->Allocate(0.0f);
+                        promptState->isLinearAttentionTransposed = false;
+                    } else {
+                        AssertInFastLLM(Qwen35EnsureCudaLinearAttnStateKVLayout(*promptState),
+                                        "PDMIX GDN split: prompt state layout restore failed.\n");
+                    }
+                    Data *savedConv = convOutputForRecurrent;
+                    Data *savedChunkPast = chunkPastValue;
+                    const int savedBatch = batch;
+                    const int savedUniformLen = uniformPrefillSeqLen;
+                    const bool savedUniform = uniformPrefill;
+                    const bool savedRagged = batchedRaggedPrefill;
+                    const bool savedBatched = batchedPrefill;
+                    convOutputForRecurrent = &promptConv;
+                    chunkPastValue = promptState;
+                    batch = 1;
+                    uniformPrefillSeqLen = promptTokens;
+                    uniformPrefill = true;
+                    batchedRaggedPrefill = false;
+                    batchedPrefill = false;
+                    pdGdnSplitBa = &promptBa;
+                    baSplitReady = false;
+                    convQkvSplitReady = false;
+                    runChunkLinearAttention();
+                    convOutputForRecurrent = savedConv;
+                    chunkPastValue = savedChunkPast;
+                    batch = savedBatch;
+                    uniformPrefillSeqLen = savedUniformLen;
+                    uniformPrefill = savedUniform;
+                    batchedRaggedPrefill = savedRagged;
+                    batchedPrefill = savedBatched;
+                    pdGdnSplitBa = nullptr;
+                    baSplitReady = false;
+                    convQkvSplitReady = false;
+                    // Uniform prefill leaves a head-major [1, Hv, padded, V] output.
+                    AssertInFastLLM(deferredGdnOutputLayout && coreAttnOut.dims.size() == 4 &&
+                                    coreAttnOut.dims[2] >= promptTokens,
+                                    "PDMIX GDN split: unexpected prompt GDN output layout.\n");
+                    deferredGdnOutputLayout = false;
+                    Data promptHeadMajor, promptOut;
+                    Qwen3CudaSplit(cudaRunner, coreAttnOut, 2, 0, promptTokens, promptHeadMajor);
+                    Qwen3CudaPermuteSelf(cudaRunner, promptHeadMajor, {0, 2, 1, 3});
+                    Qwen35CudaMul(cudaRunner, promptHeadMajor, 1.0f, promptOut);
+                    Qwen3CudaCat(cudaRunner, verifyOut, promptOut, 1, coreAttnOut);
+                    coreAttnOut.Reshape({1, seqlen, localValueHeads, head_v_dim});
+                };
                 if (fusedBatchSpeculativeSequence) {
                     // coreAttnOut is already produced request-by-request by
                     // the small-sequence recurrent kernels above.
@@ -17596,6 +17751,8 @@ namespace fastllm {
                         Qwen35PrepareLinearAttentionCache(*recurrentStates[rb], computeType);
                     }
                     coreAttnOut.Reshape({1, batch, coreAttnOut.dims[1], coreAttnOut.dims[3]});
+                } else if (pdGdnSplit) {
+                    runPdGdnSplit();
                 } else {
                     runChunkLinearAttention();
                 }
