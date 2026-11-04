@@ -2064,6 +2064,23 @@ namespace fastllm {
             return enabled;
         }
 
+        // PDMIX tail (FASTLLM_QWEN35_PD_MIX_TAIL=1, needs PD_MIX): a prompt whose rest
+        // fits one chunk still mixes all but its last partial page (at most one page),
+        // and a prompt skipped only because its prefix restore ran this round mixes in
+        // the next round. vLLM 83c078d955 schedules a WAITING prompt, prefix hit
+        // included, in the step of its lookup with all its remaining tokens, final chunk
+        // too, next to the RUNNING rows (v1/core/sched/scheduler.py:1153-1163,1238-1254).
+        // The mixed forward here has no prompt logits, so the last <= 1 page keeps the
+        // prompt-only path (no precedent for that split).
+        static bool Qwen35PdMixTailEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_PD_MIX_TAIL");
+                return Qwen35PdMixEnabled() &&
+                       value != nullptr && value[0] == '1' && value[1] == '\0';
+            }();
+            return enabled;
+        }
+
         // PDMIX prompt tokens per mixed forward (FASTLLM_QWEN35_PD_MIX_CHUNK, default 0 =
         // the shared token budget only). A smaller chunk gives decode rows more steps
         // per second while a prompt runs. Rounded down to whole pages (at least one) so
@@ -27168,6 +27185,7 @@ namespace fastllm {
             // the V2 runner maps per-request query and logits rows with draft tokens
             // (v1/worker/gpu/model_runner.py:1398-1467). Final chunks keep the old order.
             bool pdMixSelect = false;
+            bool pdMixRestoreSkipped = false;
             ResponseContext *pdMixPromptCtx = nullptr;
             int pdMixPromptTokens = 0;
             if (pdMixEnabled && !pdAltEnabled && batchPrefillResume && schedulerUsesDFlash &&
@@ -27219,6 +27237,11 @@ namespace fastllm {
                     const int begin = pc->cacheLen + pc->preTokens;
                     const int boundary = (begin + st) / pageLen * pageLen;
                     if ((begin + st) % pageLen != 0 && boundary > begin) st = boundary - begin;
+                    if (Qwen35PdMixTailEnabled() && st >= pc->prefillRemain) {
+                        // Leave the last partial page (1..pageLen tokens) to the
+                        // prompt-only path, which owns the first-token logits.
+                        st = (begin + pc->prefillRemain - 1) / pageLen * pageLen - begin;
+                    }
                     ok = st > 1 && st < pc->prefillRemain &&
                          st <= QWEN35_BATCH_PREFILL_SEQ_MAX;
                     pdMixPromptTokens = st;
@@ -27437,7 +27460,10 @@ namespace fastllm {
                                 // A prefix hit moved the prompt start: the planned chunk
                                 // and its draft alignment no longer hold, so it runs
                                 // in the next round instead (pdMixSkipRound).
-                                if (ctx->cacheLen != 0) continue;
+                                if (ctx->cacheLen != 0) {
+                                    pdMixRestoreSkipped = true;
+                                    continue;
+                                }
                                 scheduledTokens = std::min(scheduledTokens, pdMixPromptTokens);
                             }
                             if (pdAltEnabled && decodeCount > 0 && Qwen35PdMixChunkMax() > 0) {
@@ -27724,7 +27750,9 @@ namespace fastllm {
             const bool pdMixRound = pdMixSelect && selectedHasPrefill && selectedHasDecode;
             if (pdMixSelect && !pdMixRound) {
                 // The planned chunk did not join; give the prompt the next round.
-                pdMixSkipRound = true;
+                // PD_MIX_TAIL: a restore this round already aligned the draft cache
+                // (committedTokens = cacheLen), so the next round may mix it.
+                pdMixSkipRound = !(Qwen35PdMixTailEnabled() && pdMixRestoreSkipped);
             }
             mixedRowsSelected = mixedRowsEnabled && selectedHasPrefill && selectedHasDecode;
             if (mixedRowsSelected) {
