@@ -126,8 +126,6 @@ void FastllmCudaPickOutput(uint8_t *partOutput, uint8_t *output, int rows, int c
 void DeviceSync();
 void ForceDeviceSync();
 void FastllmCudaSyncCurrentThreadStream();
-// Drain the calling thread's per-thread stream on the given device (current device kept).
-void FastllmCudaSyncThreadStreamOnDevice(int device);
 void FastllmInitCublas(void);
 
 void *FastllmCudaStreamCreate(bool nonBlocking = true);
@@ -320,6 +318,8 @@ void FastllmCudaMemset0(void *ret, size_t size);
 // buffers are cache-owned, so callers should still pair Release with Borrow but
 // should not assume Release frees the CUDA memory.
 void *FastllmBorrowCudaTempBuffer(size_t needBytes, size_t *outBytes, bool *outOwn);
+// The calling thread borrows scratch from its own per-device buffer (background vision worker).
+void FastllmCudaUsePrivateScratch(bool enable);
 void FastllmReleaseCudaTempBuffer(void *ptr, bool own);
 
 // 借用 FlashInfer 的 d_float_workspace 作为临时 scratch（例如 INT4 反量化为 FP16 的临时缓冲）。

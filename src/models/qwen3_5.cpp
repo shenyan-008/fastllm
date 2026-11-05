@@ -32245,22 +32245,6 @@ namespace fastllm {
         input.CopyFrom(rotated);
     }
 
-    Qwen3_5Model::VisionDraftTurn::VisionDraftTurn(Qwen3_5Model *m) {
-        if (m == nullptr || !m->visionAsyncStarted.load(std::memory_order_acquire)) return;
-        model = m;
-        model->visionDraftWaiting.fetch_add(1);
-        model->visionGpuTurnMutex.lock();
-        model->visionDraftWaiting.fetch_sub(1);
-    }
-
-    Qwen3_5Model::VisionDraftTurn::~VisionDraftTurn() {
-        if (model == nullptr) return;
-#ifdef USE_CUDA
-        FastllmCudaSyncThreadStreamOnDevice(model->visionAsyncDevice);
-#endif
-        model->visionGpuTurnMutex.unlock();
-    }
-
     void Qwen3_5Model::VisionAsyncShutdown() {
         {
             std::lock_guard<std::mutex> guard(visionAsyncMutex);
@@ -32274,12 +32258,13 @@ namespace fastllm {
     void Qwen3_5Model::VisionAsyncWorker() {
 #ifdef USE_CUDA
         FastllmCudaUsePrivateCublasHandle(true);
+        FastllmCudaUsePrivateScratch(true);
+        printf("[VISION-ASYNC] private scratch on the vision worker\n");
+        fflush(stdout);
         {
             const char *device = std::getenv("FASTLLM_QWEN35_VISION_DEVICE");
             const int id = device != nullptr ? std::atoi(device + 5) : -1;   // "cuda:N", checked by VisionAsyncWait
             FastllmCudaEnableDeferredFreeDevice(id);
-            visionAsyncDevice = id;
-            visionAsyncStarted.store(true, std::memory_order_release);
             printf("[VISION-ASYNC] stream-ordered pool frees on cuda:%d\n", id);
             fflush(stdout);
         }
@@ -32540,32 +32525,6 @@ namespace fastllm {
             size_t featureStart = mergedFeatures.size();
             std::unique_lock<std::mutex> visionMediaLock(visionEncodeMutex, std::defer_lock);
             if (Qwen35VisionAsyncEnabled()) visionMediaLock.lock();
-            struct VisionWorkerTurn {
-                Qwen3_5Model *model = nullptr;
-                void Release() {
-#ifdef USE_CUDA
-                    FastllmCudaSyncThreadStreamOnDevice(model->visionAsyncDevice);
-#endif
-                    model->visionGpuTurnMutex.unlock();
-                }
-                void Yield() {
-                    if (model == nullptr || model->visionDraftWaiting.load() == 0) return;
-                    Release();
-                    while (model->visionDraftWaiting.load() > 0) std::this_thread::sleep_for(std::chrono::microseconds(50));
-                    model->visionGpuTurnMutex.lock();
-                }
-                ~VisionWorkerTurn() { if (model != nullptr) Release(); }
-            } visionWorkerTurn;
-            if (Qwen35VisionAsyncEnabled() && visionAsyncStarted.load() &&
-                std::this_thread::get_id() == visionAsyncThread.get_id()) {
-                visionGpuTurnMutex.lock();
-                visionWorkerTurn.model = this;
-                static std::atomic<bool> turnLogged{false};
-                if (!turnLogged.exchange(true)) {
-                    printf("[VISION-ASYNC] GPU turn: worker yields to the DFlash draft between vision blocks\n");
-                    fflush(stdout);
-                }
-            }
             const auto visionStageMediaBegin = std::chrono::steady_clock::now();
 
             Data rawCpu(*rawInputs[mediaIndex]);
@@ -33081,7 +33040,6 @@ namespace fastllm {
 
             stageEnd(VST_EMBED, VST_QKV);
             for (int layer = 0; layer < vision_depth; layer++) {
-                visionWorkerTurn.Yield();
                 // Keep each block's temporaries independent.  Some of them are
                 // converted in place (notably the MLP activation), so reusing
                 // the same Data object in the next block can leave its CUDA
@@ -35128,7 +35086,6 @@ namespace fastllm {
     void Qwen3_5Model::AppendDFlashTargetHidden(
             int device, int tokens, DFlashContext &context,
             std::vector<Data> *capturedHidden, bool prepared) {
-        VisionDraftTurn visionDraftTurn(this);
 #ifndef USE_CUDA
         (void)device;
         (void)tokens;
@@ -35911,7 +35868,6 @@ namespace fastllm {
             int device, const std::vector<int> &devices,
             int anchorToken, const GenerationConfig &generationConfig,
             DFlashContext &context, bool prepared, int draftsPerStep) {
-        VisionDraftTurn visionDraftTurn(this);
 #ifndef USE_CUDA
         (void)device;
         (void)devices;
@@ -36808,7 +36764,6 @@ namespace fastllm {
             const std::vector<int> &anchorTokens,
             const std::vector<const GenerationConfig*> &generationConfigs,
             const std::vector<DFlashContext*> &contexts, int draftsPerStep) {
-        VisionDraftTurn visionDraftTurn(this);
 #ifndef USE_CUDA
         (void)device;
         (void)devices;

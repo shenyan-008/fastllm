@@ -597,16 +597,6 @@ namespace fastllm {
         std::deque<std::unique_ptr<VisionAsyncJob>> visionAsyncJobs;
         std::map<uint64_t, int> visionAsyncState;   // requestId -> 1 pending, 2 done, 3 failed
         std::thread visionAsyncThread;
-        // GPU turn on the vision device between the vision worker and the DFlash draft (async only)
-        std::recursive_mutex visionGpuTurnMutex;
-        std::atomic<int> visionDraftWaiting{0};
-        std::atomic<bool> visionAsyncStarted{false};
-        int visionAsyncDevice = -1;
-        struct VisionDraftTurn {
-            Qwen3_5Model *model = nullptr;
-            explicit VisionDraftTurn(Qwen3_5Model *m);
-            ~VisionDraftTurn();
-        };
         bool visionAsyncStop = false;
         // true = the image prompt must wait for its background encode this round
         bool VisionAsyncWait(ResponseContext *ctx);
