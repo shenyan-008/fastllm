@@ -2113,6 +2113,15 @@ namespace fastllm {
             return enabled;
         }
 
+        // Diagnostic: per-stage vision encode times (adds one stream sync per stage when on).
+        static bool Qwen35VisionStageTimerEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_VISION_STAGE_TIMER");
+                return value != nullptr && value[0] == '1' && value[1] == '\0';
+            }();
+            return enabled;
+        }
+
         static bool Qwen35PdMixTailEnabled() {
             static const bool enabled = [] {
                 const char *value = std::getenv("FASTLLM_QWEN35_PD_MIX_TAIL");
@@ -32319,6 +32328,7 @@ namespace fastllm {
                 }
             }
             size_t featureStart = mergedFeatures.size();
+            const auto visionStageMediaBegin = std::chrono::steady_clock::now();
 
             Data rawCpu(*rawInputs[mediaIndex]);
             rawCpu.ToDevice(DataDevice::CPU);
@@ -32379,7 +32389,34 @@ namespace fastllm {
 #else
                 false;
 #endif
+            const bool visionStageTimer = Qwen35VisionStageTimerEnabled();
+            enum { VST_SETUP, VST_EMBED, VST_QKV, VST_ATTN, VST_PROJ, VST_MLP, VST_MERGER, VST_COMM, VST_COUNT };
+#ifdef USE_CUDA
+            const int visionStageRanks = rankCount;
+#else
+            const int visionStageRanks = 1;
+#endif
+            std::vector<std::array<double, VST_COUNT>> visionStageMs(visionStageRanks);
+            for (auto &row : visionStageMs) row.fill(0.0);
+            std::vector<double> visionStageEntryMs(visionStageRanks, 0.0);
+            const auto visionStageSpawn = std::chrono::steady_clock::now();
             auto encodeRank = [&](int rankIndex) {
+                auto stageLast = std::chrono::steady_clock::now();
+                int stageCur = VST_SETUP;
+                if (visionStageTimer) {
+                    visionStageEntryMs[rankIndex] =
+                        std::chrono::duration<double, std::milli>(stageLast - visionStageSpawn).count();
+                }
+                auto stageEnd = [&](int stage, int next) {
+                    if (!visionStageTimer) return;
+#ifdef USE_CUDA
+                    FastllmCudaSyncCurrentThreadStream();
+#endif
+                    const auto now = std::chrono::steady_clock::now();
+                    visionStageMs[rankIndex][stage] += std::chrono::duration<double, std::milli>(now - stageLast).count();
+                    stageLast = now;
+                    stageCur = next;
+                };
 #ifdef USE_CUDA
                 auto *rank = tensorParallel ? visionTP->ranks[rankIndex].get() : nullptr;
                 Executor rankExecutor;
@@ -32468,12 +32505,14 @@ namespace fastllm {
                     ToDataType(output, DataType::FLOAT32);
                     FastllmCudaSyncCurrentThreadStream();
                     if (FastllmCudaGetThreadError()) throw std::runtime_error("Vision TP CUDA error before all-reduce");
+                    stageEnd(stageCur, stageCur);
                     barrier.Wait();
                     FastllmNcclAllReduceNoCustom(output.cudaData, output.cudaData,
                                                 output.Count(0), output.dataType, rank->device);
                     FastllmCudaSyncCurrentThreadStream();
                     if (FastllmCudaGetThreadError()) throw std::runtime_error("Vision TP CUDA all-reduce failed");
                     barrier.Wait();
+                    stageEnd(VST_COMM, stageCur);
                     auto finishOutput = [&](Data &value, Data *addResidual) {
                         const auto dims = value.dims;
                         const int width = dims.back();
@@ -32614,6 +32653,7 @@ namespace fastllm {
 #endif
                     Linear(input, projectionWeight, bias, output);
                 };
+            stageEnd(VST_SETUP, VST_EMBED);
             Data &patchWeight = visionWeights[patchWeightName];
             DataType pixelType = DataType::FLOAT32;
 #ifdef USE_CUDA
@@ -32801,6 +32841,7 @@ namespace fastllm {
             Data posHData(DataType::FLOAT32, {1, patchCount}, posH);
             Data posWData(DataType::FLOAT32, {1, patchCount}, posW);
 
+            stageEnd(VST_EMBED, VST_QKV);
             for (int layer = 0; layer < vision_depth; layer++) {
                 // Keep each block's temporaries independent.  Some of them are
                 // converted in place (notably the MLP activation), so reusing
@@ -32819,6 +32860,7 @@ namespace fastllm {
                 columnProjection(blockInput, visionWeights[pre + ".attn.qkv.weight"],
                                  visionWeights[pre + ".attn.qkv.bias"], qkv, true);
                 blockInput.FreeSpace();
+                stageEnd(VST_QKV, VST_ATTN);
                 // Qwen3.5 vision uses a 72-wide head. Process one vision head
                 // at a time so FlashInfer only needs one set of 128-wide padded
                 // Q/K/V buffers. Keeping all 16 padded heads alive costs about
@@ -32952,6 +32994,7 @@ namespace fastllm {
                 } else {
                     blockInput.FreeSpace();
                 }
+                stageEnd(VST_ATTN, VST_PROJ);
                 Data projectedAttn;
 #ifdef USE_CUDA
                 if (tensorParallel) {
@@ -32999,6 +33042,7 @@ namespace fastllm {
                     projectedAttn.FreeSpace();
                 }
                 hiddenStates.CopyFrom(residual);
+                stageEnd(VST_PROJ, VST_MLP);
 
                 Mul(hiddenStates, 1.0f, residual);
                 LayerNorm(hiddenStates,
@@ -33109,7 +33153,9 @@ namespace fastllm {
                     mlpOutput.FreeSpace();
                 }
                 hiddenStates.CopyFrom(residual);
+                stageEnd(VST_MLP, VST_QKV);
             }
+            stageCur = VST_MERGER;
 
             const int mergeUnit = vision_spatial_merge_size * vision_spatial_merge_size;
             AssertInFastLLM(patchCount % mergeUnit == 0, "Qwen3.5 merger input length must be divisible by merge unit.");
@@ -33248,11 +33294,13 @@ namespace fastllm {
                 appendMergerOutput(mergerOutput);
             }
 
+                stageEnd(VST_MERGER, VST_COMM);
 #ifdef USE_CUDA
                 if (tensorParallel) {
                     FastllmCudaSyncCurrentThreadStream();
                     if (FastllmCudaGetThreadError()) throw std::runtime_error("Vision TP CUDA encoder failed");
                     barrier.Wait();
+                    stageEnd(VST_COMM, VST_COMM);
                 }
 #endif
             };
@@ -33276,6 +33324,7 @@ namespace fastllm {
             {
                 encodeRank(0);
             }
+            const auto visionStageJoined = std::chrono::steady_clock::now();
             if (!imageCacheKey.empty()) {
                 size_t count = mergedFeatures.size() - featureStart;
                 bool stored = imageCache->Put(
@@ -33289,6 +33338,27 @@ namespace fastllm {
 #ifdef USE_CUDA
             FastllmCudaClearBigBufferAll();
 #endif
+            if (visionStageTimer) {
+                auto msBetween = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+                    return std::chrono::duration<double, std::milli>(b - a).count();
+                };
+                static const char *stageNames[VST_COUNT] = {"setup", "embed", "qkv", "attn", "proj", "mlp", "merger", "comm"};
+                std::string rankText;
+                for (int r = 0; r < visionStageRanks; ++r) {
+                    char buffer[512];
+                    int used = snprintf(buffer, sizeof(buffer), " r%d{entry=%.1f", r, visionStageEntryMs[r]);
+                    for (int st = 0; st < VST_COUNT && used < (int)sizeof(buffer); ++st) {
+                        used += snprintf(buffer + used, sizeof(buffer) - used, " %s=%.1f", stageNames[st], visionStageMs[r][st]);
+                    }
+                    if (used < (int)sizeof(buffer)) snprintf(buffer + used, sizeof(buffer) - used, "}");
+                    rankText += buffer;
+                }
+                printf("[VISION-STAGE] media=%d patches=%d host_prep_ms=%.1f ranks_ms=%.1f post_ms=%.1f%s\n",
+                       mediaIndex, patchCount, msBetween(visionStageMediaBegin, visionStageSpawn),
+                       msBetween(visionStageSpawn, visionStageJoined),
+                       msBetween(visionStageJoined, std::chrono::steady_clock::now()), rankText.c_str());
+                fflush(stdout);
+            }
         }
 
         if (totalFeatureCount > 0) {
@@ -40387,6 +40457,7 @@ namespace fastllm {
                 videoEmbeds = hasPreparedVideo ? preparedVideoIt->second[0] : nullptr;
             } else {
                 auto imageCacheIt = multimodalInput.find("image_cache_keys");
+                const auto mmStageBegin = std::chrono::steady_clock::now();
                 EncodeVisualItems(
                     rawImageIt != multimodalInput.end() ? rawImageIt->second : std::vector<Data*>(),
                     (imageGridIt != multimodalInput.end() && !imageGridIt->second.empty()) ? imageGridIt->second[0] : nullptr,
@@ -40397,6 +40468,7 @@ namespace fastllm {
                         imageCacheIt->second[0] : nullptr,
                     context
                 );
+                const auto mmStageImage = std::chrono::steady_clock::now();
                 EncodeVisualItems(
                     rawVideoIt != multimodalInput.end() ? rawVideoIt->second : std::vector<Data*>(),
                     (videoGridIt != multimodalInput.end() && !videoGridIt->second.empty()) ? videoGridIt->second[0] : nullptr,
@@ -40426,12 +40498,23 @@ namespace fastllm {
                 mutableMultimodalInput["mm_token_type_ids"].push_back(new Data(computedMmTokenTypeIds));
                 mutableMultimodalInput["mrope_position_ids"].push_back(new Data(computedMropePositionIds));
                 mutableMultimodalInput["mrope_position_delta"].push_back(new Data(computedMropePositionDelta));
+                const auto mmStagePositions = std::chrono::steady_clock::now();
 
                 mmTypeIt = mutableMultimodalInput.find("mm_token_type_ids");
                 mropeIt = mutableMultimodalInput.find("mrope_position_ids");
                 imageEmbeds = imageFeatures.dims.empty() ? nullptr : &imageFeatures;
                 videoEmbeds = videoFeatures.dims.empty() ? nullptr : &videoFeatures;
                 storePreparedMultimodalEmbeddings();
+                if (Qwen35VisionStageTimerEnabled()) {
+                    const auto mmStageStored = std::chrono::steady_clock::now();
+                    auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+                        return std::chrono::duration<double, std::milli>(b - a).count();
+                    };
+                    printf("[VISION-STAGE] caller image_encode_ms=%.1f video_and_positions_ms=%.1f store_ms=%.1f\n",
+                           ms(mmStageBegin, mmStageImage), ms(mmStageImage, mmStagePositions),
+                           ms(mmStagePositions, mmStageStored));
+                    fflush(stdout);
+                }
             }
         } else {
             AssertInFastLLM(mmTypeIt != multimodalInput.end() && !mmTypeIt->second.empty(),
@@ -40458,6 +40541,7 @@ namespace fastllm {
             SetCudaEmbedding(true);
         }
 
+        const auto mmStageEmbedBegin = std::chrono::steady_clock::now();
         Data hiddenStates;
         BuildMultimodalTextEmbeddings(inputIds, hiddenStates);
         Data *allMmTypes = mmTypeIt->second[0];
@@ -40482,6 +40566,15 @@ namespace fastllm {
                                        imageEmbeds, videoEmbeds, hiddenStates);
         imageFeatures.FreeSpace();
         videoFeatures.FreeSpace();
+        if (Qwen35VisionStageTimerEnabled()) {
+#ifdef USE_CUDA
+            FastllmCudaSyncCurrentThreadStream();
+#endif
+            printf("[VISION-STAGE] round text_embed_and_merge_ms=%.1f input_tokens=%d\n",
+                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mmStageEmbedBegin).count(),
+                   inputIds.dims.size() == 2 ? inputIds.dims[1] : -1);
+            fflush(stdout);
+        }
 
         Data mropePositionIds;
         mropePositionIds.CopyFrom(*mropeIt->second[0]);
