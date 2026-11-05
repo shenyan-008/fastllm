@@ -2122,6 +2122,15 @@ namespace fastllm {
             return enabled;
         }
 
+        // An explicit FASTLLM_QWEN35_VISION_DEVICE=cuda:N stays on that device instead of following text TP (default off).
+        static bool Qwen35VisionDeviceExactEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_VISION_DEVICE_EXACT");
+                return value != nullptr && value[0] == '1' && value[1] == '\0';
+            }();
+            return enabled;
+        }
+
         // Keep the CUDA big-buffer pool after each encoded image instead of freeing it (default off).
         static bool Qwen35VisionKeepBuffersEnabled() {
             static const bool enabled = [] {
@@ -32032,7 +32041,14 @@ namespace fastllm {
 #ifdef USE_CUDA
         std::vector<int> tpDevices;
         std::map<int, int> tpRatios;
-        if (visionDeviceId >= 0 && GetQwen35GPUForwardDevices(this->deviceMap, tpDevices, tpRatios) &&
+        const bool visionDeviceExact = visionDeviceId >= 0 && Qwen35VisionDeviceExactEnabled() &&
+            StartWith(requestedVisionDevice, "cuda:");
+        if (visionDeviceExact) {
+            printf("[VISION-DEVICE-EXACT] vision encoder on cuda:%d (single device; text TP unchanged).\n", visionDeviceId);
+            fflush(stdout);
+        }
+        if (!visionDeviceExact && visionDeviceId >= 0 &&
+            GetQwen35GPUForwardDevices(this->deviceMap, tpDevices, tpRatios) &&
             tpDevices.size() > 1) {
             // CUDA vision follows text TP, including when an older caller
             // supplies cuda:N. CPU remains an explicit host execution choice.
@@ -32852,7 +32868,7 @@ namespace fastllm {
                 // In particular, return the one-shot packed-pixel allocation
                 // before the QKV/MLP high-water phase begins.
                 FastllmCudaSyncCurrentThreadStream();
-                if (!tensorParallel) FastllmCudaClearBigBufferAll();
+                if (!tensorParallel && !Qwen35VisionKeepBuffersEnabled()) FastllmCudaClearBigBufferAll();
             }
 #endif
 
@@ -33184,7 +33200,7 @@ namespace fastllm {
                 // merger. Do not retain the allocator's normal 300 MiB cache
                 // at this explicit phase boundary.
                 FastllmCudaSyncCurrentThreadStream();
-                if (!tensorParallel) FastllmCudaClearBigBufferAll();
+                if (!tensorParallel && !Qwen35VisionKeepBuffersEnabled()) FastllmCudaClearBigBufferAll();
             }
 #endif
             auto appendMergerOutput = [&](Data &mergerOutput) {
