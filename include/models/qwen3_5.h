@@ -558,7 +558,8 @@ namespace fastllm {
                 std::map<int, int> ratios);
 #endif
         void PrepareVision();
-        void BuildMultimodalTextEmbeddings(const Data &inputIds, Data &hiddenStates);
+        void BuildMultimodalTextEmbeddings(const Data &inputIds, Data &hiddenStates,
+                                           int rowBegin = 0, int rowEnd = -1);
         void SplitMultimodalTextEmbeddings(const Data &hiddenStates, int start, int end, Data &chunk);
         Data BuildFlattenedPositionIds(const std::vector <Data*> &positionIds,
                                       const std::vector <int> &seqLens,
@@ -566,7 +567,8 @@ namespace fastllm {
         void MergeMultimodalFeaturesIntoText(const Data &mmTokenTypeIds,
                                              const Data *imageEmbeds,
                                              const Data *videoEmbeds,
-                                             Data &hiddenStates);
+                                             Data &hiddenStates,
+                                             int rowBegin = 0, int rowEnd = -1);
         void ApplyVisionRotary(Data &input, const Data &posX, const Data &posY,
                                Data &sinData, Data &cosData);
         void EncodeVisualItems(const std::vector <Data*> &rawInputs,

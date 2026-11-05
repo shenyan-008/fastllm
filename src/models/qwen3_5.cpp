@@ -2113,6 +2113,24 @@ namespace fastllm {
             return enabled;
         }
 
+        // Resumable multimodal prefill: embed and merge only the current chunk's rows (default off).
+        static bool Qwen35MmChunkEmbedEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_MM_CHUNK_EMBED");
+                return value != nullptr && value[0] == '1' && value[1] == '\0';
+            }();
+            return enabled;
+        }
+
+        // Keep the CUDA big-buffer pool after each encoded image instead of freeing it (default off).
+        static bool Qwen35VisionKeepBuffersEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_VISION_KEEP_BUFFERS");
+                return value != nullptr && value[0] == '1' && value[1] == '\0';
+            }();
+            return enabled;
+        }
+
         // Diagnostic: per-stage vision encode times (adds one stream sync per stage when on).
         static bool Qwen35VisionStageTimerEnabled() {
             static const bool enabled = [] {
@@ -33335,8 +33353,18 @@ namespace fastllm {
                            imageCache->SizeBytes(), imageCache->Capacity());
                 }
             }
+            const auto visionStagePut = std::chrono::steady_clock::now();
 #ifdef USE_CUDA
-            FastllmCudaClearBigBufferAll();
+            if (Qwen35VisionKeepBuffersEnabled()) {
+                static bool keepBuffersPrinted = false;
+                if (!keepBuffersPrinted) {
+                    keepBuffersPrinted = true;
+                    printf("[VISION-KEEP-BUFFERS] first image: skipped FastllmCudaClearBigBufferAll after encode.\n");
+                    fflush(stdout);
+                }
+            } else {
+                FastllmCudaClearBigBufferAll();
+            }
 #endif
             if (visionStageTimer) {
                 auto msBetween = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
@@ -33353,10 +33381,11 @@ namespace fastllm {
                     if (used < (int)sizeof(buffer)) snprintf(buffer + used, sizeof(buffer) - used, "}");
                     rankText += buffer;
                 }
-                printf("[VISION-STAGE] media=%d patches=%d host_prep_ms=%.1f ranks_ms=%.1f post_ms=%.1f%s\n",
+                printf("[VISION-STAGE] media=%d patches=%d host_prep_ms=%.1f ranks_ms=%.1f post_ms=%.1f put_ms=%.1f%s\n",
                        mediaIndex, patchCount, msBetween(visionStageMediaBegin, visionStageSpawn),
                        msBetween(visionStageSpawn, visionStageJoined),
-                       msBetween(visionStageJoined, std::chrono::steady_clock::now()), rankText.c_str());
+                       msBetween(visionStageJoined, std::chrono::steady_clock::now()),
+                       msBetween(visionStageJoined, visionStagePut), rankText.c_str());
                 fflush(stdout);
             }
         }
@@ -33575,7 +33604,8 @@ namespace fastllm {
     }
 
     void Qwen3_5Model::BuildMultimodalTextEmbeddings(const Data &inputIds,
-                                                   Data &hiddenStates) {
+                                                   Data &hiddenStates,
+                                                   int rowBegin, int rowEnd) {
         Data idsCpu(inputIds);
         idsCpu.ToDevice(DataDevice::CPU);
         if (idsCpu.dataType != DataType::FLOAT32) {
@@ -33616,8 +33646,11 @@ namespace fastllm {
         const int chunkSize = std::max(1, std::min(2048, GetChunkedPrefillSize() > 0
                                                       ? GetChunkedPrefillSize() : 2048));
         const float *ids = (const float*)idsCpu.cpuData;
-        for (int start = 0; start < tokens; start += chunkSize) {
-            const int count = std::min(chunkSize, tokens - start);
+        // Rows outside [rowBegin, rowEnd) stay unwritten; callers read only this range.
+        if (rowEnd < 0 || rowEnd > tokens) rowEnd = tokens;
+        rowBegin = std::max(0, std::min(rowBegin, rowEnd));
+        for (int start = rowBegin; start < rowEnd; start += chunkSize) {
+            const int count = std::min(chunkSize, rowEnd - start);
             Data chunkIds(DataType::FLOAT32, {1, count},
                           std::vector<float>(ids + start, ids + start + count));
             Data embedding;
@@ -33656,7 +33689,8 @@ namespace fastllm {
     void Qwen3_5Model::MergeMultimodalFeaturesIntoText(const Data &mmTokenTypeIds,
                                                        const Data *imageEmbeds,
                                                        const Data *videoEmbeds,
-                                                       Data &hiddenStates) {
+                                                       Data &hiddenStates,
+                                                       int rowBegin, int rowEnd) {
         Data mmCpu(mmTokenTypeIds);
         mmCpu.ToDevice(DataDevice::CPU);
         if (mmCpu.dataType != DataType::FLOAT32) {
@@ -33707,19 +33741,25 @@ namespace fastllm {
         uint8_t *hiddenPtr = (uint8_t*) hiddenStates.cpuData;
         float *mmPtr = (float*) mmCpu.cpuData;
         int nextImage = 0, nextVideo = 0;
+        if (rowEnd < 0 || rowEnd > hiddenStates.dims[1]) rowEnd = hiddenStates.dims[1];
         for (int i = 0; i < hiddenStates.dims[1]; i++) {
             int tokenType = (int) mmPtr[i];
+            const bool inRange = i >= rowBegin && i < rowEnd;
             if (tokenType == 1) {
                 AssertInFastLLM(nextImage < imageCount, "Qwen3.5 image embeds count does not match image placeholders.");
-                memcpy(hiddenPtr + (size_t) i * rowBytes,
-                       imagePtr + (size_t) nextImage * rowBytes,
-                       rowBytes);
+                if (inRange) {
+                    memcpy(hiddenPtr + (size_t) i * rowBytes,
+                           imagePtr + (size_t) nextImage * rowBytes,
+                           rowBytes);
+                }
                 nextImage++;
             } else if (tokenType == 2) {
                 AssertInFastLLM(nextVideo < videoCount, "Qwen3.5 video embeds count does not match video placeholders.");
-                memcpy(hiddenPtr + (size_t) i * rowBytes,
-                       videoPtr + (size_t) nextVideo * rowBytes,
-                       rowBytes);
+                if (inRange) {
+                    memcpy(hiddenPtr + (size_t) i * rowBytes,
+                           videoPtr + (size_t) nextVideo * rowBytes,
+                           rowBytes);
+                }
                 nextVideo++;
             }
         }
@@ -40541,9 +40581,25 @@ namespace fastllm {
             SetCudaEmbedding(true);
         }
 
+        int mmRowBegin = 0, mmRowEnd = inputIds.dims[1];
+#ifdef USE_CUDA
+        if (Qwen35MmChunkEmbedEnabled() && context != nullptr &&
+            getMultimodalIntParam("mm_prefill_resumable") != 0 &&
+            context->inputTokens - context->cacheLen == inputIds.dims[1] &&
+            context->pagedPageOwnerLease != nullptr &&
+            context->pagedPageOwnerLease->generation != 0) {
+            const int cursor = getMultimodalIntParam("mm_embedding_cursor");
+            const int chunk = getMultimodalIntParam("mm_prefill_chunk_size");
+            if (cursor >= 0 && cursor < inputIds.dims[1] && chunk > 0) {
+                mmRowBegin = cursor;
+                mmRowEnd = std::min(inputIds.dims[1], cursor + chunk);
+            }
+        }
+#endif
+        const bool mmPartialRows = mmRowBegin != 0 || mmRowEnd != inputIds.dims[1];
         const auto mmStageEmbedBegin = std::chrono::steady_clock::now();
         Data hiddenStates;
-        BuildMultimodalTextEmbeddings(inputIds, hiddenStates);
+        BuildMultimodalTextEmbeddings(inputIds, hiddenStates, mmRowBegin, mmRowEnd);
         Data *allMmTypes = mmTypeIt->second[0];
         AssertInFastLLM(allMmTypes != nullptr,
                         "Qwen3.5 multimodal token-type state is null.");
@@ -40563,16 +40619,37 @@ namespace fastllm {
             mergeMmTypes = &preparedMmTypes;
         }
         MergeMultimodalFeaturesIntoText(*mergeMmTypes,
-                                       imageEmbeds, videoEmbeds, hiddenStates);
+                                       imageEmbeds, videoEmbeds, hiddenStates, mmRowBegin, mmRowEnd);
+        const auto mmStageMerged = std::chrono::steady_clock::now();
+        int mmChunkVerified = -1;
+        if (mmPartialRows) {
+            // Evidence for the chunk-range path: the first three uses are byte-compared with the full-prompt path.
+            static int mmChunkEmbedVerifyLeft = 3;
+            if (mmChunkEmbedVerifyLeft > 0) {
+                --mmChunkEmbedVerifyLeft;
+                Data fullStates;
+                BuildMultimodalTextEmbeddings(inputIds, fullStates);
+                MergeMultimodalFeaturesIntoText(*mergeMmTypes, imageEmbeds, videoEmbeds, fullStates);
+                const size_t rowBytes = (size_t)hiddenStates.dims[2] * hiddenStates.unitSize / hiddenStates.unitSizeDiv;
+                mmChunkVerified = fullStates.dims == hiddenStates.dims &&
+                    fullStates.dataType == hiddenStates.dataType &&
+                    memcmp(fullStates.cpuData + (size_t)mmRowBegin * rowBytes,
+                           hiddenStates.cpuData + (size_t)mmRowBegin * rowBytes,
+                           (size_t)(mmRowEnd - mmRowBegin) * rowBytes) == 0 ? 1 : 0;
+                printf("[MM-CHUNK-EMBED] verify rows=[%d,%d) of %d equal_to_full=%d\n",
+                       mmRowBegin, mmRowEnd, inputIds.dims[1], mmChunkVerified);
+                fflush(stdout);
+            }
+        }
         imageFeatures.FreeSpace();
         videoFeatures.FreeSpace();
         if (Qwen35VisionStageTimerEnabled()) {
 #ifdef USE_CUDA
             FastllmCudaSyncCurrentThreadStream();
 #endif
-            printf("[VISION-STAGE] round text_embed_and_merge_ms=%.1f input_tokens=%d\n",
-                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mmStageEmbedBegin).count(),
-                   inputIds.dims.size() == 2 ? inputIds.dims[1] : -1);
+            printf("[VISION-STAGE] round text_embed_and_merge_ms=%.1f input_tokens=%d rows=%d-%d\n",
+                   std::chrono::duration<double, std::milli>(mmStageMerged - mmStageEmbedBegin).count(),
+                   inputIds.dims.size() == 2 ? inputIds.dims[1] : -1, mmRowBegin, mmRowEnd);
             fflush(stdout);
         }
 
@@ -40977,6 +41054,8 @@ namespace fastllm {
                     Split(inputIds, 1, st, st + curLen, curInputIds);
                     Split(mropePositionIds, 1, st, st + curLen,
                           curPositionIds);
+                    AssertInFastLLM(st >= mmRowBegin && st + curLen <= mmRowEnd,
+                                    "Qwen3.5 chunk embedding rows do not cover this chunk.");
                     SplitMultimodalTextEmbeddings(hiddenStates, st, st + curLen,
                                                   curHiddenStates);
                     std::vector<Data*> curAttentionMasks = {nullptr};
@@ -41276,6 +41355,8 @@ namespace fastllm {
                     Split(inputIds, 1, st, st + curLen, curInputIds);
                     Split(mropePositionIds, 1, st, st + curLen,
                           curPositionIds);
+                    AssertInFastLLM(st >= mmRowBegin && st + curLen <= mmRowEnd,
+                                    "Qwen3.5 chunk embedding rows do not cover this chunk.");
                     SplitMultimodalTextEmbeddings(hiddenStates, st, st + curLen,
                                                   curHiddenStates);
 
@@ -41353,6 +41434,7 @@ namespace fastllm {
             }
 
             std::vector <Data*> positionIds = {&mropePositionIds};
+            AssertInFastLLM(!mmPartialRows, "Qwen3.5 full-prompt forward needs all embedding rows.");
             return ForwardGPUWithHiddenStates(
                 1, inputIds, attentionMasks, positionIds, seqLens,
                 pagedPastKeyValues, generationConfigs, lastTokens,
@@ -41371,6 +41453,7 @@ namespace fastllm {
         if (hiddenStates.dataType != this->dataType) {
             ToDataType(hiddenStates, this->dataType);
         }
+        AssertInFastLLM(!mmPartialRows, "Qwen3.5 full-prompt forward needs all embedding rows.");
         return ForwardFromHiddenStates(1, inputIds, attentionMasks, mropePositionIds, seqLens,
                                        pagedPastKeyValues, generationConfigs, lastTokens,
                                        retLogits, hiddenStates, inputIds.dims[1] == 1);
