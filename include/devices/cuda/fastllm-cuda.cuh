@@ -116,6 +116,8 @@ void FastllmCudaFinishOutput(fastllm::Data &output, void *data);
 cublasHandle_t getFastllmCublasHandle();
 // The calling thread gets its own cuBLAS handle per device (used by the background vision worker).
 void FastllmCudaUsePrivateCublasHandle(bool enable);
+// Frees on this device become stream-ordered for every thread (background vision encode shares the device).
+void FastllmCudaEnableDeferredFreeDevice(int device);
 
 void FastllmCudaPickInput(uint8_t *input, uint8_t *partInput, int rows, int cols, int *cudaIndex);
 void FastllmCudaPickOutputFloat(float *partOutput, float *output, int rows, int cols, int *index, float *scales);

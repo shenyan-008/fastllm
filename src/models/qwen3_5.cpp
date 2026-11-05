@@ -32258,6 +32258,13 @@ namespace fastllm {
     void Qwen3_5Model::VisionAsyncWorker() {
 #ifdef USE_CUDA
         FastllmCudaUsePrivateCublasHandle(true);
+        {
+            const char *device = std::getenv("FASTLLM_QWEN35_VISION_DEVICE");
+            const int id = device != nullptr ? std::atoi(device + 5) : -1;   // "cuda:N", checked by VisionAsyncWait
+            FastllmCudaEnableDeferredFreeDevice(id);
+            printf("[VISION-ASYNC] stream-ordered pool frees on cuda:%d\n", id);
+            fflush(stdout);
+        }
 #endif
         static std::atomic<bool> firstLogged{false};
         while (true) {

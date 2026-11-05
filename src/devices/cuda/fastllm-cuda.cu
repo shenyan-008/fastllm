@@ -6121,6 +6121,16 @@ bool FastllmCudaFreeAfterCurrentThreadStream(void *ret) {
     return FastllmCudaFreeAfterStream(ret, cudaStreamPerThread);
 }
 
+static std::atomic<int> fastllmCudaDeferredFreeDevice{-1};
+void FastllmCudaEnableDeferredFreeDevice(int device) {
+    fastllmCudaDeferredFreeDevice.store(device, std::memory_order_release);
+    int previous = FastllmCudaGetDevice();
+    cudaSetDevice(device);
+    cudaError_t state = cudaDeviceSynchronize();
+    checkCudaErrors("Error: CUDA error when enabling deferred frees!", state);
+    cudaSetDevice(previous);
+}
+
 void FastllmCudaFree(void *ret) {
     if (ret == nullptr) {
         return;
@@ -6131,6 +6141,12 @@ void FastllmCudaFree(void *ret) {
         return;
     }
     int oriId = FastllmCudaGetDevice();
+    // Another thread may run on this device on its own per-thread stream: reuse only after this
+    // thread's pending work on the buffer is done (event-ordered, FastllmCudaFreeAfterStream).
+    if (oriId == fastllmCudaDeferredFreeDevice.load(std::memory_order_acquire) &&
+        FastllmCudaFreeAfterStream(ret, cudaStreamPerThread)) {
+        return;
+    }
     FastllmCudaGraphCaptureIdentity captureIdentity =
         FastllmCudaGraphCurrentCaptureIdentity();
 
