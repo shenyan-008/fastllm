@@ -126,8 +126,6 @@ void FastllmCudaPickOutput(uint8_t *partOutput, uint8_t *output, int rows, int c
 void DeviceSync();
 void ForceDeviceSync();
 void FastllmCudaSyncCurrentThreadStream();
-// Drain the calling thread's per-thread stream on the given device (current device kept).
-void FastllmCudaSyncThreadStreamOnDevice(int device);
 void FastllmInitCublas(void);
 
 void *FastllmCudaStreamCreate(bool nonBlocking = true);

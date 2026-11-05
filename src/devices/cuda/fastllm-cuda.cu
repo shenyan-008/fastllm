@@ -674,15 +674,6 @@ void FastllmCudaSyncCurrentThreadStream() {
     checkCudaErrors("Error: CUDA error when synchronizing the per-thread stream!", state);
 }
 
-void FastllmCudaSyncThreadStreamOnDevice(int device) {
-    int previous = -1;
-    cudaGetDevice(&previous);
-    if (previous != device) cudaSetDevice(device);
-    cudaError_t state = cudaStreamSynchronize(cudaStreamPerThread);
-    if (previous != device) cudaSetDevice(previous);
-    checkCudaErrors("Error: CUDA error when synchronizing the per-thread stream on a device!", state);
-}
-
 void *FastllmCudaStreamCreate(bool nonBlocking) {
     cudaStream_t stream;
     unsigned int flags = nonBlocking ? cudaStreamNonBlocking : cudaStreamDefault;
