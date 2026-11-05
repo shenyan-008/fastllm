@@ -2196,8 +2196,9 @@ namespace fastllm {
         }
 
         // Solo image chunk (FASTLLM_QWEN35_MM_SOLO_CHUNK=N tokens, default 0 = off, needs PD_MIX_IMAGE):
-        // a media prompt longer than N also runs chunked while no decode row waits, so a request
-        // arriving during it waits for one chunk instead of the whole prompt forward.
+        // a media prompt longer than N with no decode row keeps running in one forward, and stops
+        // at the next N-token chunk boundary only if a new request arrived since it was scheduled.
+        // Nothing arrives -> same single forward as the flag-off path (no extra re-entry cost).
         static int Qwen35MmSoloChunk() {
             static const int value = [] {
                 const char *env = std::getenv("FASTLLM_QWEN35_MM_SOLO_CHUNK");
@@ -28208,8 +28209,16 @@ namespace fastllm {
                                 resumableMultimodal ? 1 : 0;
                             if (resumableMultimodal) {
                                 ctx->intParams["mm_prefill_chunk_size"] = mmResumeChunk;
+                                if (pdImgSolo && pdImgChunk && !Qwen35MmChunkEmbedEnabled()) {
+                                    std::lock_guard<std::mutex> guard(model->responseContextDict.locker);
+                                    ctx->intParams["mm_prefill_solo_count"] =
+                                        (int)model->responseContextDict.dicts.size();
+                                } else {
+                                    ctx->intParams.erase("mm_prefill_solo_count");
+                                }
                             } else {
                                 ctx->intParams.erase("mm_prefill_chunk_size");
+                                ctx->intParams.erase("mm_prefill_solo_count");
                             }
                         }
                         if (batchPrefillResume) {
@@ -40972,6 +40981,7 @@ namespace fastllm {
             context->intParams["mm_text_cursor"] = 0;
             context->intParams["mm_prefill_resumable"] = 0;
             context->intParams.erase("mm_prefill_chunk_size");
+            context->intParams.erase("mm_prefill_solo_count");
             context->prefillRemain = 0;
             clearPreparedMultimodalEmbeddings();
             return true;
@@ -41491,7 +41501,19 @@ namespace fastllm {
                                 profileDraftKind, curLen, prefixTokens + st);
                         }
                     }
-                    if (resumableMultimodalPrefill && st < totalLen) {
+                    const int soloCount = getMultimodalIntParam("mm_prefill_solo_count");
+                    bool soloContinue = false;
+                    if (resumableMultimodalPrefill && st < totalLen && soloCount > 0) {
+                        std::lock_guard<std::mutex> guard(responseContextDict.locker);
+                        soloContinue = (int)responseContextDict.dicts.size() <= soloCount;
+                        static std::atomic<bool> yieldLogged{false};
+                        if (!soloContinue && !yieldLogged.exchange(true)) {
+                            printf("[MM-SOLO-YIELD] request=%llu st=%d total=%d\n",
+                                   (unsigned long long)context->requestId, st, totalLen);
+                            fflush(stdout);
+                        }
+                    }
+                    if (resumableMultimodalPrefill && st < totalLen && !soloContinue) {
                         if (dflashOverlap) {
                             try {
                                 dflashOverlap->Drain();
@@ -41513,7 +41535,7 @@ namespace fastllm {
                         // preTokens == totalLen like the first one and seeds DFlash/MTP again
                         // (accept11: without this, round 2 entered with 2 x totalLen, draft=none).
                         context->preTokens -= totalLen;
-                        keptInputLens = {curLen};
+                        keptInputLens = {soloCount > 0 ? st - resumableOffset : curLen};
                         return {};
                     }
                 }
