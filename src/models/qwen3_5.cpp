@@ -2135,6 +2135,22 @@ namespace fastllm {
             return enabled;
         }
 
+        // PD_MIX decode rounds (FASTLLM_QWEN35_PD_MIX_DECODE_ROUNDS=k, needs PD_MIX, default 0 = off):
+        // after each mixed round (decode rows + one text prompt chunk) the next k rounds are
+        // decode-only while the prompt waits, to raise the decode share during a long prefill.
+        // No precedent: vLLM 83c078d955 joins decodes every step and only caps the prefill chunk
+        // (v1/core/sched/scheduler.py:730-739,769); SGLang a4a6eddd runs prefill first
+        // (managers/scheduler.py:4130). Measured here, the vLLM-style cap tops out near 0.35 decode
+        // share (logs/a6-pdmix-chunk21-20261105), so it cannot reach the equal split asked for.
+        static int Qwen35PdMixDecodeRounds() {
+            static const int value = [] {
+                const char *env = std::getenv("FASTLLM_QWEN35_PD_MIX_DECODE_ROUNDS");
+                const int v = env != nullptr ? atoi(env) : 0;
+                return v > 0 ? std::min(v, 64) : 0;
+            }();
+            return value;
+        }
+
         // PDMIX image (FASTLLM_QWEN35_PD_MIX_IMAGE=1, exact, needs PD_MIX): a pending media
         // prompt keeps chunked resume on and prefills one resumable chunk per round (the
         // existing MM_ONE_CHUNK_PER_ROUND serial media path, unchanged chunk grid); while
@@ -27037,6 +27053,11 @@ namespace fastllm {
         }
         bool pdMixSkipRound = false;
         bool pdAltNextDecode = true;
+        const int pdMixDecodeRounds = pdMixEnabled && !pdAltEnabled ? Qwen35PdMixDecodeRounds() : 0;
+        if (pdMixDecodeRounds > 0) {
+            printf("[PDMIX] %d decode-only rounds after each mixed round.\n", pdMixDecodeRounds);
+        }
+        int pdMixDecodeLeft = 0;
         const bool pdMixImage = pdMixEnabled && Qwen35PdMixImageEnabled() &&
             model->CanUseGPUForward();
         if (pdMixImage) {
@@ -27446,12 +27467,16 @@ namespace fastllm {
             // prefills in one step (v1/core/sched/scheduler.py:769-774, 1015-1040);
             // the V2 runner maps per-request query and logits rows with draft tokens
             // (v1/worker/gpu/model_runner.py:1398-1467). Final chunks keep the old order.
+            if (!hasPrefill) pdMixDecodeLeft = 0;
+            const bool pdMixDecodeTurn = pdMixDecodeLeft > 0 && hasPrefill && canAddPrefill &&
+                decodeCount > 0 && !prefillPageCapacityBlocked && !mixedRowsEnabled &&
+                !bp3DecodeFirst && forcedGpuTokenHandoffHandles.empty();
             bool pdMixSelect = false;
             bool pdMixRestoreSkipped = false;
             ResponseContext *pdMixPromptCtx = nullptr;
             int pdMixPromptTokens = 0;
             if (pdMixEnabled && !pdAltEnabled && batchPrefillResume && schedulerUsesDFlash &&
-                !mixedRowsEnabled && !bp3DecodeFirst && !pdMixSkipRound &&
+                !mixedRowsEnabled && !bp3DecodeFirst && !pdMixSkipRound && !pdMixDecodeTurn &&
                 forcedGpuTokenHandoffHandles.empty() && canAddPrefill && hasPrefill &&
                 decodeCount > 0 && decodeCount < mtpSchedulerLanes &&
                 !prefillPageCapacityBlocked) {
@@ -27548,11 +27573,11 @@ namespace fastllm {
             // prioritizes existing decode rows but does not mix media into BMIX.
             for (int selectionPass = 0; selectionPass < 2; ++selectionPass) {
                 const bool decodeFirst = mixedRowsEnabled || bp3DecodeFirst || pdMixSelect ||
-                                         pdAltDecodeTurn || pdImgDecodeTurn;
+                                         pdAltDecodeTurn || pdImgDecodeTurn || pdMixDecodeTurn;
                 const int isPrompt = decodeFirst ?
                     (selectionPass == 0 ? 0 : 1) :
                     (selectionPass == 0 ? 1 : 0);
-                if (pdAltDecodeTurn && isPrompt == 1) {
+                if ((pdAltDecodeTurn || pdMixDecodeTurn) && isPrompt == 1) {
                     break;
                 }
                 if (pdImgDecodeTurn && !pdMixSelect && isPrompt == 1) {
@@ -27577,7 +27602,7 @@ namespace fastllm {
                 }
                 if (isPrompt == 0 && hasPrefill && canAddPrefill &&
                     !prefillPageCapacityBlocked && !mixedRowsEnabled && !bp3DecodeFirst &&
-                    !pdMixSelect && !pdAltDecodeTurn && !pdImgDecodeTurn) {
+                    !pdMixSelect && !pdAltDecodeTurn && !pdImgDecodeTurn && !pdMixDecodeTurn) {
                     continue;
                 }
 
@@ -28039,6 +28064,19 @@ namespace fastllm {
             if (pdAltEnabled) pdAltNextDecode = !pdAltDecodeTurn;
             if (pdMixImage) pdImgNextDecode = selectedMultimodal && selectedHasPrefill;
             const bool pdMixRound = pdMixSelect && selectedHasPrefill && selectedHasDecode;
+            if (pdMixDecodeRounds > 0) {
+                if (pdMixRound) {
+                    pdMixDecodeLeft = pdMixDecodeRounds;
+                } else if (pdMixDecodeTurn) {
+                    static std::atomic<bool> decodeTurnLogged{false};
+                    if (!decodeTurnLogged.exchange(true)) {
+                        printf("[PDMIX-DECODE-TURN] first decode-only round after a mixed round, left=%d decode_selected=%d\n",
+                               pdMixDecodeLeft, selectedHasDecode ? 1 : 0);
+                        fflush(stdout);
+                    }
+                    --pdMixDecodeLeft;
+                }
+            }
             if (pdMixSelect && !pdMixRound) {
                 // The planned chunk did not join; give the prompt the next round.
                 // PD_MIX_TAIL: a restore this round already aligned the draft cache
