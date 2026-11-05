@@ -2181,6 +2181,33 @@ namespace fastllm {
             return value;
         }
 
+        // Short prompt first (FASTLLM_QWEN35_PD_SHORT_FIRST=N tokens, default 0 = off, needs PD_MIX):
+        // a prompt with at most N tokens left runs ahead of longer prompts, alone in its forward and
+        // without decode-only rounds between its pieces, so a new short request starts output soon
+        // during a long prefill. Comparable knob: vLLM 83c078d955 long_prefill_token_threshold
+        // (config/scheduler.py:79). No precedent for this exact order.
+        static int Qwen35PdShortFirstTokens() {
+            static const int value = [] {
+                const char *env = std::getenv("FASTLLM_QWEN35_PD_SHORT_FIRST");
+                const int v = env != nullptr ? atoi(env) : 0;
+                return v > 0 ? std::min(v, 4096) : 0;
+            }();
+            return value;
+        }
+
+        // Solo image chunk (FASTLLM_QWEN35_MM_SOLO_CHUNK=N tokens, default 0 = off, needs PD_MIX_IMAGE):
+        // a media prompt longer than N also runs chunked while no decode row waits, so a request
+        // arriving during it waits for one chunk instead of the whole prompt forward.
+        static int Qwen35MmSoloChunk() {
+            static const int value = [] {
+                const char *env = std::getenv("FASTLLM_QWEN35_MM_SOLO_CHUNK");
+                const int v = env != nullptr ? atoi(env) : 0;
+                const int pageLen = fastllm::GetPageLen();
+                return v <= 0 ? 0 : std::max(pageLen, v / pageLen * pageLen);
+            }();
+            return value;
+        }
+
         // PDALT (FASTLLM_QWEN35_PD_ALT=1, exact, needs PD_MIX): while a text prompt and
         // decode rows are both pending, rounds alternate between a decode-only batch
         // and a prompt-only chunk (capped by FASTLLM_QWEN35_PD_MIX_CHUNK). No mixed
@@ -27334,6 +27361,8 @@ namespace fastllm {
                     const ResponseContext *c = pending.second;
                     if (c == nullptr || c->isEnding) continue;
                     if (c->prefillRemain <= 0 && c->preTokens != 0) pdImgKeepResume = true;
+                    if (Qwen35MmSoloChunk() > 0 && !c->multimodalInput.empty() &&
+                        c->prefillRemain > Qwen35MmSoloChunk()) pdImgKeepResume = true;
                     auto cur = c->intParams.find("mm_embedding_cursor");
                     if (!c->multimodalInput.empty() && cur != c->intParams.end() && cur->second > 0)
                         pdImgKeepResume = true;
@@ -27506,6 +27535,31 @@ namespace fastllm {
                 }
                 return a.handle < b.handle;
             });
+            ResponseContext *pdShortCtx = nullptr;
+            if (pdMixEnabled && Qwen35PdShortFirstTokens() > 0) {
+                const int shortTokens = Qwen35PdShortFirstTokens();
+                auto isShort = [&](const ResponseContext *c) {
+                    return !c->isEnding && c->prefillRemain > 0 && c->prefillRemain <= shortTokens;
+                };
+                std::stable_partition(orders.begin(), orders.end(),
+                    [&](const DecodeOrder &order) { return isShort(order.context); });
+                for (const DecodeOrder &order : orders) {
+                    if (!isShort(order.context)) break;
+                    if (!model->VisionAsyncWait(order.context)) {
+                        pdShortCtx = order.context;
+                        break;
+                    }
+                }
+                if (pdShortCtx != nullptr) {
+                    pdMixDecodeLeft = 0;
+                    static std::atomic<bool> shortLogged{false};
+                    if (!shortLogged.exchange(true)) {
+                        printf("[PD-SHORT-FIRST] request=%llu remain=%d limit=%d\n",
+                               (unsigned long long)pdShortCtx->requestId, pdShortCtx->prefillRemain, shortTokens);
+                        fflush(stdout);
+                    }
+                }
+            }
             // RESUME_PACK: one forward carries a fair share of every waiting prompt
             // (vLLM 900b8b08 scheduler.py:753-767), page aligned for checkpoints.
             int resumePackShare = 0;
@@ -27844,7 +27898,7 @@ namespace fastllm {
                         scheduledTokens = std::max(1, std::min(
                             scheduledTokens, batchPrefillChunkCap));
                         if (resumePackShare > 0 && !(pdImgKeepResume && isMultimodal) &&
-                            !pdMixSelect)
+                            !pdMixSelect && ctx != pdShortCtx)
                             scheduledTokens = std::min(scheduledTokens, resumePackShare);
                         if (!model->kvMemConfig.enabled)
                             scheduledTokens = Qwen35ChunkTailTokens(ctx, scheduledTokens, batchPrefillChunkCap);
@@ -27940,7 +27994,7 @@ namespace fastllm {
                             if (batchPrefillResume) {
                                 scheduledTokens = std::max(1, std::min(
                                     scheduledTokens, batchPrefillChunkCap));
-                                if (resumePackShare > 0 && !pdMixSelect)
+                                if (resumePackShare > 0 && !pdMixSelect && ctx != pdShortCtx)
                                     scheduledTokens = std::min(scheduledTokens, resumePackShare);
                                 if (!model->kvMemConfig.enabled)
                                     scheduledTokens = Qwen35ChunkTailTokens(ctx, scheduledTokens, batchPrefillChunkCap);
@@ -28130,9 +28184,20 @@ namespace fastllm {
                         // pdImgKeepResume (a decode row waits or it is mid-chunk).
                         const bool pdImgChunk = pdMixImage && !mmOneChunkPerRound &&
                             pdImgKeepResume;
-                        const int pdImgChunkSize = Qwen35PdMixChunkMax() > 0 ?
+                        const bool pdImgSolo = Qwen35MmSoloChunk() > 0 && decodeCount == 0;
+                        const int pdImgChunkSize = pdImgSolo ?
+                            std::min(batchPrefillChunkCap, Qwen35MmSoloChunk()) :
+                            Qwen35PdMixChunkMax() > 0 ?
                             std::min(batchPrefillChunkCap, Qwen35PdMixChunkMax()) :
                             batchPrefillChunkCap;
+                        if (pdImgSolo && pdImgChunk) {
+                            static std::atomic<bool> soloLogged{false};
+                            if (!soloLogged.exchange(true)) {
+                                printf("[MM-SOLO-CHUNK] request=%llu chunk=%d\n",
+                                       (unsigned long long)ctx->requestId, pdImgChunkSize);
+                                fflush(stdout);
+                            }
+                        }
                         const int mmResumeChunk = pdImgChunk ? pdImgChunkSize : batchPrefillChunkCap;
                         const bool resumableMultimodal = batchPrefillResume &&
                             (mmOneChunkPerRound || pdImgChunk) && isPrompt && isMultimodal &&
@@ -28238,6 +28303,7 @@ namespace fastllm {
                         scheduledTokens <= prefillChunkSize &&
                         promptBudgetFits;
                     if ((isPrompt && !canKeepBatchingPrompt) ||
+                        (isPrompt && ctx == pdShortCtx) ||
                         (mixedRowsEnabled && isPrompt) ||
                         (pdMixSelect && isPrompt) ||
                         selectedMultimodal ||
