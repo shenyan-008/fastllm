@@ -22,6 +22,9 @@
 #include <set>
 #include <unordered_map>
 #include <vector>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 
 namespace fastllm {
     class CudaWorkspace;
@@ -581,6 +584,23 @@ namespace fastllm {
         // Created only when an image request supplies cache keys and caching
         // is enabled. Text-only models never construct a cache pool.
         std::unique_ptr<ImageEmbeddingCache> imageEmbeddingCache;
+        // FASTLLM_QWEN35_VISION_ASYNC: background image encode on the dedicated vision device.
+        struct VisionAsyncJob {
+            uint64_t requestId = 0;
+            std::vector<Data> images;
+            Data grid, keys;
+        };
+        std::mutex visionEncodeMutex;           // one EncodeVisualItems at a time (worker or forward thread)
+        std::mutex visionAsyncMutex;            // guards the fields below
+        std::condition_variable visionAsyncCV;
+        std::deque<VisionAsyncJob> visionAsyncJobs;
+        std::map<uint64_t, int> visionAsyncState;   // requestId -> 1 pending, 2 done, 3 failed
+        std::thread visionAsyncThread;
+        bool visionAsyncStop = false;
+        // true = the image prompt must wait for its background encode this round
+        bool VisionAsyncWait(ResponseContext *ctx);
+        void VisionAsyncWorker();
+        void VisionAsyncShutdown();
         void BuildMultimodalPositionData(const Data &inputIds,
                                          const std::vector<std::vector<int>> &imageGridThwList,
                                          const std::vector<std::vector<int>> &videoGridThwList,

@@ -2122,6 +2122,15 @@ namespace fastllm {
             return enabled;
         }
 
+        // Background image encode on the exact vision device (default off; see Qwen3_5Model::VisionAsyncWait).
+        static bool Qwen35VisionAsyncEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_VISION_ASYNC");
+                return value != nullptr && value[0] == '1' && value[1] == '\0';
+            }();
+            return enabled;
+        }
+
         // An explicit FASTLLM_QWEN35_VISION_DEVICE=cuda:N stays on that device instead of following text TP (default off).
         static bool Qwen35VisionDeviceExactEnabled() {
             static const bool enabled = [] {
@@ -10908,6 +10917,7 @@ namespace fastllm {
     }
 
     Qwen3_5Model::~Qwen3_5Model() {
+        VisionAsyncShutdown();
         // Linear slot Data objects keep raw PagedCacheManager pointers. Stop
         // model work and destroy all request contexts before deleting pools.
         ShutdownRuntime();
@@ -27647,7 +27657,7 @@ namespace fastllm {
                     ResponseContext *c = order.context;
                     if (c == nullptr || c->isEnding) continue;
                     if (c->prefillRemain > 0) {
-                        if (pdMixPromptCtx == nullptr) pdMixPromptCtx = c;
+                        if (pdMixPromptCtx == nullptr && !model->VisionAsyncWait(c)) pdMixPromptCtx = c;
                         continue;
                     }
                     ++verifyRows;
@@ -27794,6 +27804,9 @@ namespace fastllm {
                     const bool mmDecodeRow = mmDecodeBatch && isMultimodal && !isPrompt;
                     if (mmDecodeRow) {
                         isMultimodal = false;
+                    }
+                    if (isPrompt && isMultimodal && model->VisionAsyncWait(ctx)) {
+                        continue;
                     }
                     if (mixedRowsEnabled && isMultimodal) {
                         continue;
@@ -32220,6 +32233,126 @@ namespace fastllm {
         input.CopyFrom(rotated);
     }
 
+    void Qwen3_5Model::VisionAsyncShutdown() {
+        {
+            std::lock_guard<std::mutex> guard(visionAsyncMutex);
+            visionAsyncStop = true;
+            visionAsyncJobs.clear();
+        }
+        visionAsyncCV.notify_all();
+        if (visionAsyncThread.joinable()) visionAsyncThread.join();
+    }
+
+    void Qwen3_5Model::VisionAsyncWorker() {
+#ifdef USE_CUDA
+        FastllmCudaUsePrivateCublasHandle(true);
+#endif
+        static std::atomic<bool> firstLogged{false};
+        while (true) {
+            VisionAsyncJob job;
+            {
+                std::unique_lock<std::mutex> lock(visionAsyncMutex);
+                visionAsyncCV.wait(lock, [&] { return visionAsyncStop || !visionAsyncJobs.empty(); });
+                if (visionAsyncStop) return;
+                job = std::move(visionAsyncJobs.front());
+                visionAsyncJobs.pop_front();
+            }
+            const auto begin = std::chrono::steady_clock::now();
+            int state = 2;
+            try {
+                std::vector<Data*> images;
+                for (auto &image : job.images) images.push_back(&image);
+                Data features;
+                std::vector<std::vector<int>> gridList;
+                EncodeVisualItems(images, &job.grid, false, features, gridList, &job.keys, nullptr);
+            } catch (const std::exception &error) {
+                state = 3;
+                printf("[VISION-ASYNC] background encode failed request=%llu: %s\n",
+                       (unsigned long long)job.requestId, error.what());
+                fflush(stdout);
+            } catch (...) {
+                state = 3;
+                printf("[VISION-ASYNC] background encode failed request=%llu\n", (unsigned long long)job.requestId);
+                fflush(stdout);
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+            {
+                std::lock_guard<std::mutex> guard(visionAsyncMutex);
+                visionAsyncState[job.requestId] = state;
+            }
+            if (!firstLogged.exchange(true)) {
+                printf("[VISION-ASYNC] first background encode done: request=%llu images=%zu ms=%.1f state=%d\n",
+                       (unsigned long long)job.requestId, job.images.size(), ms, state);
+            }
+            printf("[VISION-ASYNC-JOB] request=%llu begin_ns=%lld end_ns=%lld ms=%.1f state=%d\n",
+                   (unsigned long long)job.requestId,
+                   (long long)std::chrono::duration_cast<std::chrono::nanoseconds>(begin.time_since_epoch()).count(),
+                   (long long)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch()).count(), ms, state);
+            fflush(stdout);
+            dictCV.notify_all();
+        }
+    }
+
+    bool Qwen3_5Model::VisionAsyncWait(ResponseContext *ctx) {
+        if (!Qwen35VisionAsyncEnabled() || ctx == nullptr || ctx->multimodalInput.empty()) return false;
+        if (ctx->intParams.count("mm_async_encoded")) return false;
+        auto finish = [&]() { ctx->intParams["mm_async_encoded"] = 1; return false; };
+        // Only a fresh image prompt: restored prefixes, video and already started prompts keep the old path.
+        auto frames = ctx->multimodalInput.find("image_frames");
+        auto grid = ctx->multimodalInput.find("image_grid_thw");
+        auto keys = ctx->multimodalInput.find("image_cache_keys");
+        auto video = ctx->multimodalInput.find("video_frames");
+        if (frames == ctx->multimodalInput.end() || frames->second.empty() ||
+            grid == ctx->multimodalInput.end() || grid->second.empty() || grid->second[0] == nullptr ||
+            keys == ctx->multimodalInput.end() || keys->second.empty() || keys->second[0] == nullptr ||
+            (video != ctx->multimodalInput.end() && !video->second.empty()) ||
+            ctx->cacheLen > 0 ||
+            (ctx->intParams.count("mm_embedding_cursor") && ctx->intParams.at("mm_embedding_cursor") > 0)) {
+            return finish();
+        }
+        static const bool usable = [] {
+            const char *device = std::getenv("FASTLLM_QWEN35_VISION_DEVICE");
+            const char *exact = std::getenv("FASTLLM_QWEN35_VISION_DEVICE_EXACT");
+            const char *keep = std::getenv("FASTLLM_QWEN35_VISION_KEEP_BUFFERS");
+            const bool ok = device != nullptr && std::string(device).rfind("cuda:", 0) == 0 &&
+                exact != nullptr && std::string(exact) == "1" && keep != nullptr && std::string(keep) == "1";
+            printf("[VISION-ASYNC] %s\n", ok ? "background image encode enabled on the exact vision device." :
+                   "disabled: needs FASTLLM_QWEN35_VISION_DEVICE=cuda:N, _DEVICE_EXACT=1 and _KEEP_BUFFERS=1.");
+            fflush(stdout);
+            return ok;
+        }();
+        if (!usable) return finish();
+        // created here, on the scheduler thread, before the worker exists (EncodeVisualItems creates it lazily too)
+        if (!imageEmbeddingCache) {
+            const size_t capacity = ImageEmbeddingCache::CapacityFromEnv();
+            if (capacity == 0) return finish();
+            imageEmbeddingCache = std::make_unique<ImageEmbeddingCache>(capacity);
+        }
+        std::lock_guard<std::mutex> guard(visionAsyncMutex);
+        auto it = visionAsyncState.find(ctx->requestId);
+        if (it != visionAsyncState.end()) {
+            if (it->second == 1) return true;
+            visionAsyncState.erase(it);
+            return finish();
+        }
+        VisionAsyncJob job;
+        job.requestId = ctx->requestId;
+        for (Data *image : frames->second) {
+            if (image == nullptr) return finish();
+            job.images.emplace_back(*image);
+        }
+        job.grid = Data(*grid->second[0]);
+        job.keys = Data(*keys->second[0]);
+        visionAsyncJobs.push_back(std::move(job));
+        visionAsyncState[ctx->requestId] = 1;
+        if (!visionAsyncThread.joinable()) {
+            visionAsyncThread = std::thread([this] { VisionAsyncWorker(); });
+        }
+        visionAsyncCV.notify_all();
+        return true;
+    }
+
     void Qwen3_5Model::EncodeVisualItems(const std::vector <Data*> &rawInputs,
                                          const Data *gridThwData,
                                          bool isVideo,
@@ -32256,7 +32389,11 @@ namespace fastllm {
             }
         } visionExecutorScope;
         const auto visionPrepareBegin = std::chrono::steady_clock::now();
-        PrepareVision();
+        {
+            std::unique_lock<std::mutex> visionPrepareLock(visionEncodeMutex, std::defer_lock);
+            if (Qwen35VisionAsyncEnabled() && !visionPrepared) visionPrepareLock.lock();
+            PrepareVision();
+        }
         if (context != nullptr) {
             const double prepareMs = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - visionPrepareBegin).count();
@@ -32362,6 +32499,8 @@ namespace fastllm {
                 }
             }
             size_t featureStart = mergedFeatures.size();
+            std::unique_lock<std::mutex> visionMediaLock(visionEncodeMutex, std::defer_lock);
+            if (Qwen35VisionAsyncEnabled()) visionMediaLock.lock();
             const auto visionStageMediaBegin = std::chrono::steady_clock::now();
 
             Data rawCpu(*rawInputs[mediaIndex]);

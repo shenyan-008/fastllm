@@ -396,9 +396,26 @@ static std::map<int, cublasHandle_t> s_fastllmCublasHandleMap;
 // architectures (including Blackwell).
 static std::map<int, void*> s_fastllmCublasWorkspaceMap;
 static std::mutex s_fastllmCublasHandleMapMutex;
+static thread_local bool t_fastllmPrivateCublas = false;
+static thread_local std::map<int, cublasHandle_t> t_fastllmPrivateCublasMap;
+void FastllmCudaUsePrivateCublasHandle(bool enable) {
+    t_fastllmPrivateCublas = enable;
+}
 cublasHandle_t getFastllmCublasHandle() {
     int id = -1;
     cudaGetDevice(&id);
+    if (t_fastllmPrivateCublas) {
+        auto own = t_fastllmPrivateCublasMap.find(id);
+        if (own != t_fastllmPrivateCublasMap.end()) return own->second;
+        cublasHandle_t handler = nullptr;
+        if (cublasCreate(&handler) != CUBLAS_STATUS_SUCCESS ||
+            cublasSetStream(handler, cudaStreamPerThread) != CUBLAS_STATUS_SUCCESS) {
+            printf("Error: private CUBLAS handle initialization failed on device %d.\n", id);
+            exit(0);
+        }
+        t_fastllmPrivateCublasMap[id] = handler;
+        return handler;
+    }
     // 线程级张量并行时，多个 worker 线程会并发访问该全局 map，
     // 必须加锁，否则并发读写 std::map 会破坏其内部结构导致死循环/崩溃。
     std::lock_guard<std::mutex> guard(s_fastllmCublasHandleMapMutex);
