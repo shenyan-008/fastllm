@@ -27476,7 +27476,19 @@ namespace fastllm {
                     currentActivate++;
                 }
                 if (ctxNeedsPrefill) {
-                    hasPrefill = true;
+                    // FASTLLM_QWEN35_VISION_ASYNC: a prompt whose image encode is pending is not
+                    // schedulable this round, so it must not hold the decode rows back
+                    // (vLLM 83c078d955 v1/core/sched/scheduler.py:804-813).
+                    if (!model->VisionAsyncWait(ctx)) {
+                        hasPrefill = true;
+                    } else {
+                        static std::atomic<bool> pendingLogged{false};
+                        if (!pendingLogged.exchange(true)) {
+                            printf("[VISION-ASYNC] encode pending request=%llu: decode rows keep running\n",
+                                   (unsigned long long)ctx->requestId);
+                            fflush(stdout);
+                        }
+                    }
                     waitingCount++;
                     prefillCount++;
                 } else {
