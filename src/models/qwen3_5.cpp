@@ -2100,6 +2100,19 @@ namespace fastllm {
         // too, next to the RUNNING rows (v1/core/sched/scheduler.py:1153-1163,1238-1254).
         // The mixed forward here has no prompt logits, so the last <= 1 page keeps the
         // prompt-only path (no precedent for that split).
+        // DFlash mixed verify (FASTLLM_QWEN35_DFLASH_MIXED_VERIFY=1, default off): one DFlash batch may hold
+        // greedy and sampling decode rows. Greedy rows take the target argmax, sampling rows go through the
+        // DFlash rejection kernel as a gathered sub-batch, in the same target forward. vLLM 83c078d955
+        // v1/sample/rejection_sampler.py:481-534 does the same per request (is_greedy mask). Off: a mixed
+        // group is rejected and the whole batch falls back to target-only decode.
+        static bool Qwen35DFlashMixedVerifyEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_DFLASH_MIXED_VERIFY");
+                return value != nullptr && value[0] == '1' && value[1] == '\0';
+            }();
+            return enabled;
+        }
+
         static bool Qwen35PdMixTailEnabled() {
             static const bool enabled = [] {
                 const char *value = std::getenv("FASTLLM_QWEN35_PD_MIX_TAIL");
@@ -20731,6 +20744,116 @@ namespace fastllm {
                 int curTopK = config.IsSimpleGreedy() ? 1 : config.top_k;
                 maxTopK = std::max(maxTopK, curTopK);
             }
+            bool dflashMixedRows = false;
+            if (!speculativeDFlashSamplingContexts.empty() && !allSimple &&
+                Qwen35DFlashMixedVerifyEnabled() && qwen35GpuTokenHandoffControl == nullptr &&
+                (int)seqLens.size() == batch && batch > 1) {
+                for (int b = 0, off = 0; b < batch; off += seqLens[b], b++) {
+                    dflashMixedRows |= rowConfigs[off].IsSimpleGreedy();
+                }
+            }
+            if (dflashMixedRows) {
+                AssertInFastLLM((int)speculativeDFlashSamplingContexts.size() == batch && logitRows >= 2,
+                                "DFlash mixed verify batch shape is invalid.\n");
+                const int draftTokens = seqLens[0] - 1;
+                const int rowsPer = draftTokens + 1;
+                AssertInFastLLM(draftTokens > 0 && logitRows == batch * rowsPer,
+                                "DFlash mixed verify batch shape is invalid.\n");
+                // Greedy rows: target argmax over all rows (vLLM rejection_sampler.py:509-534).
+                std::vector<int> sampled(logitRows, -1);
+                {
+                    Data greedyIds(DataType::INT32), greedyScratch;
+                    Qwen3CudaPrepareLocalOutput(greedyIds, devices[0]);
+                    greedyIds.Resize({logitRows});
+                    greedyIds.Allocate(false);
+                    AssertInFastLLM(Qwen35TryTypedGreedySampling(*sampleLogits,
+                            (int*)greedyIds.cudaData, nullptr, nullptr, logitRows, greedyScratch),
+                        "DFlash mixed verify greedy sampling failed.\n");
+                    FastllmCudaCopyFromDeviceToHost(sampled.data(), greedyIds.cudaData,
+                                                  (size_t)logitRows * sizeof(int));
+                }
+                Data verifyInputCpu;
+                verifyInputCpu.CopyFrom(inputIds);
+                verifyInputCpu.ToDevice(DataDevice::CPU);
+                if (verifyInputCpu.dataType != DataType::FLOAT32) {
+                    ToDataType(verifyInputCpu, DataType::FLOAT32);
+                    verifyInputCpu.ToDevice(DataDevice::CPU);
+                }
+                AssertInFastLLM(verifyInputCpu.Count(0) >= (uint64_t)logitRows,
+                                "DFlash mixed verify input shape mismatch.\n");
+                const float *verifyInput = (const float*)verifyInputCpu.cpuData;
+                // Sampling rows: gather their logits into one contiguous sub-batch for the kernel.
+                std::vector<int> sampleRequests;
+                for (int b = 0; b < batch; b++) {
+                    if (!rowConfigs[b * rowsPer].IsSimpleGreedy()) sampleRequests.push_back(b);
+                }
+                const int subBatch = (int)sampleRequests.size();
+                Data gathered(DataType::FLOAT32);
+                Qwen3CudaPrepareLocalOutput(gathered, devices[0]);
+                gathered.Resize({subBatch * rowsPer, vocabSize});
+                gathered.Allocate(false);
+                FastllmCudaSetDevice(devices[0]);
+                std::vector<int> proposalTokens, proposalCandidateIds;
+                std::vector<float> proposalCandidateProbs, temperatures, topPs;
+                std::vector<int> topKs;
+                for (int i = 0; i < subBatch; i++) {
+                    const int b = sampleRequests[i];
+                    const int off = b * rowsPer;
+                    DFlashContext *proposal = speculativeDFlashSamplingContexts[b];
+                    AssertInFastLLM(
+                        proposal != nullptr && seqLens[b] == rowsPer &&
+                            (int)proposal->proposalTokens.size() >= draftTokens &&
+                            (int)proposal->proposalCandidateIds.size() >= draftTokens * dflashSelectorTopK &&
+                            (int)proposal->proposalCandidateProbs.size() >= draftTokens * dflashSelectorTopK,
+                        "DFlash mixed verify is missing selector probabilities.\n");
+                    FastllmCudaCopyFromDeviceToDevice(
+                        (float*)gathered.cudaData + (size_t)i * rowsPer * vocabSize,
+                        (float*)sampleLogits->cudaData + (size_t)off * vocabSize,
+                        (size_t)rowsPer * vocabSize * sizeof(float));
+                    for (int token = 0; token < draftTokens; token++) {
+                        AssertInFastLLM(proposal->proposalTokens[token] ==
+                                            (int)(verifyInput[off + token + 1] + 1.0e-3f),
+                                        "DFlash mixed verify proposal is out of sync.\n");
+                        proposalTokens.push_back(proposal->proposalTokens[token]);
+                    }
+                    proposalCandidateIds.insert(proposalCandidateIds.end(),
+                        proposal->proposalCandidateIds.begin(),
+                        proposal->proposalCandidateIds.begin() + draftTokens * dflashSelectorTopK);
+                    proposalCandidateProbs.insert(proposalCandidateProbs.end(),
+                        proposal->proposalCandidateProbs.begin(),
+                        proposal->proposalCandidateProbs.begin() + draftTokens * dflashSelectorTopK);
+                    for (int r = 0; r < rowsPer; r++) {
+                        temperatures.push_back(rowConfigs[off + r].temperature);
+                        topKs.push_back(rowConfigs[off + r].top_k);
+                        topPs.push_back(rowConfigs[off + r].top_p);
+                    }
+                }
+                std::vector<int> subSampled(subBatch * rowsPer, -1), subAccepted(subBatch, 0);
+                AssertInFastLLM(
+                    FastllmCudaDFlashRejectionSampling(
+                        (float*)gathered.cudaData, temperatures.data(), topKs.data(), topPs.data(),
+                        proposalTokens.data(), proposalCandidateIds.data(),
+                        proposalCandidateProbs.data(), subSampled.data(), subAccepted.data(),
+                        subBatch, draftTokens, dflashSelectorTopK, vocabSize),
+                    "DFlash CUDA rejection sampling failed.\n");
+                speculativeDFlashAccepted.assign(logitRows, 0);
+                for (int i = 0; i < subBatch; i++) {
+                    const int off = sampleRequests[i] * rowsPer;
+                    AssertInFastLLM(subAccepted[i] >= 0 && subAccepted[i] <= draftTokens,
+                                    "DFlash rejection sampling returned an invalid acceptance length.\n");
+                    for (int r = 0; r < rowsPer; r++) sampled[off + r] = subSampled[i * rowsPer + r];
+                    for (int token = 0; token < subAccepted[i]; token++) speculativeDFlashAccepted[off + token] = 1;
+                }
+                static std::atomic<bool> mixedVerifyLogged{false};
+                if (!mixedVerifyLogged.exchange(true)) {
+                    printf("[DFLASH-MIXED-VERIFY] first mixed greedy/sampling DFlash batch: requests=%d sampling=%d width=%d\n",
+                           batch, subBatch, rowsPer);
+                    fflush(stdout);
+                }
+                mtpTargetProfileMark(mtpTargetProfileSamplingUs);
+                mtpTargetProfileRecord(logitRows);
+                return sampled;
+            }
             if ((speculativeDFlashSamplingContext != nullptr ||
                  !speculativeDFlashSamplingContexts.empty()) && !allSimple) {
                 std::vector<DFlashContext*> proposals =
@@ -24272,8 +24395,10 @@ namespace fastllm {
         // The DFlash CUDA rejection kernel batches homogeneous sampling rows.
         // A mixed greedy/sampling group remains correct through the scheduler's
         // ordinary target-only fallback.
+        const bool dflashMixedVerify = useDFlash && !allSimpleGreedy && !allSampling &&
+            Qwen35DFlashMixedVerifyEnabled();
         if (captureSlots <= 0 ||
-            (useDFlash && !allSimpleGreedy && !allSampling)) {
+            (useDFlash && !allSimpleGreedy && !allSampling && !dflashMixedVerify)) {
             return false;
         }
 
@@ -25108,7 +25233,7 @@ namespace fastllm {
         speculativeCaptureDFlashHiddenStates = useDFlash;
         speculativeDFlashSamplingContext = nullptr;
         speculativeDFlashSamplingContexts =
-            useDFlash && allSampling ? requestDFlashContexts :
+            useDFlash && (allSampling || dflashMixedVerify) ? requestDFlashContexts :
                                       std::vector<DFlashContext*>();
         speculativeLinearStateCaptureSlots = linearCaptureSlots;
         speculativeMtpAccepted.clear();
