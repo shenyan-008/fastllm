@@ -32249,14 +32249,15 @@ namespace fastllm {
 #endif
         static std::atomic<bool> firstLogged{false};
         while (true) {
-            VisionAsyncJob job;
+            std::unique_ptr<VisionAsyncJob> jobHolder;
             {
                 std::unique_lock<std::mutex> lock(visionAsyncMutex);
                 visionAsyncCV.wait(lock, [&] { return visionAsyncStop || !visionAsyncJobs.empty(); });
                 if (visionAsyncStop) return;
-                job = std::move(visionAsyncJobs.front());
+                jobHolder = std::move(visionAsyncJobs.front());
                 visionAsyncJobs.pop_front();
             }
+            VisionAsyncJob &job = *jobHolder;
             const auto begin = std::chrono::steady_clock::now();
             int state = 2;
             try {
@@ -32336,14 +32337,15 @@ namespace fastllm {
             visionAsyncState.erase(it);
             return finish();
         }
-        VisionAsyncJob job;
-        job.requestId = ctx->requestId;
         for (Data *image : frames->second) {
             if (image == nullptr) return finish();
-            job.images.emplace_back(*image);
         }
-        job.grid = Data(*grid->second[0]);
-        job.keys = Data(*keys->second[0]);
+        auto job = std::make_unique<VisionAsyncJob>();
+        job->requestId = ctx->requestId;
+        job->images.reserve(frames->second.size());
+        for (Data *image : frames->second) job->images.emplace_back(*image);   // deep copy constructor
+        job->grid.CopyFrom(*grid->second[0]);
+        job->keys.CopyFrom(*keys->second[0]);
         visionAsyncJobs.push_back(std::move(job));
         visionAsyncState[ctx->requestId] = 1;
         if (!visionAsyncThread.joinable()) {

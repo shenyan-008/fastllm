@@ -593,7 +593,8 @@ namespace fastllm {
         std::mutex visionEncodeMutex;           // one EncodeVisualItems at a time (worker or forward thread)
         std::mutex visionAsyncMutex;            // guards the fields below
         std::condition_variable visionAsyncCV;
-        std::deque<VisionAsyncJob> visionAsyncJobs;
+        // unique_ptr: Data has no safe assignment (implicit copy assignment shares raw buffers)
+        std::deque<std::unique_ptr<VisionAsyncJob>> visionAsyncJobs;
         std::map<uint64_t, int> visionAsyncState;   // requestId -> 1 pending, 2 done, 3 failed
         std::thread visionAsyncThread;
         bool visionAsyncStop = false;
