@@ -589,7 +589,6 @@ namespace fastllm {
             uint64_t requestId = 0;
             std::vector<Data> images;
             Data grid, keys;
-            bool prewarm = false;   // FASTLLM_QWEN35_VISION_ASYNC_PREWARM: PrepareVision only, no request
         };
         std::mutex visionEncodeMutex;           // one EncodeVisualItems at a time (worker or forward thread)
         std::mutex visionAsyncMutex;            // guards the fields below
@@ -603,7 +602,6 @@ namespace fastllm {
         bool VisionAsyncWait(ResponseContext *ctx);
         void VisionAsyncWorker();
         void VisionAsyncShutdown();
-        void VisionAsyncPrewarm();
         void BuildMultimodalPositionData(const Data &inputIds,
                                          const std::vector<std::vector<int>> &imageGridThwList,
                                          const std::vector<std::vector<int>> &videoGridThwList,
