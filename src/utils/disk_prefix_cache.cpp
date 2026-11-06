@@ -2974,6 +2974,9 @@ struct DiskPrefixV4Store::Impl {
     bool segmentHoldRoll = false;              // C2: PREPARE..COMMIT never straddle two segments
     bool segmentDeletionAppend = false;        // C5: ERASE/kv records of a deletion use the deletion budget
     uint64_t segmentsUnlinked = 0;
+    // root descriptor hash -> minimum offset of every object it reaches (immutable while live).
+    std::unordered_map<std::string, uint64_t> rootMinOffset;
+    uint64_t rootMinOffsetHits = 0, rootMinOffsetWalks = 0;
 
     fs::path SegmentPath(uint64_t base) const {
         char name[64];
@@ -3113,24 +3116,59 @@ struct DiskPrefixV4Store::Impl {
             std::vector<LiveRow> live;
             {
                 Statement roots(database->value,
-                                "SELECT identity,key,root FROM roots WHERE live=1 "
+                                "SELECT identity,key,root,sequence FROM roots WHERE live=1 "
                                 "ORDER BY sequence ASC, identity ASC, key ASC");
-                while (roots.Row()) live.push_back(LiveRow{roots.Text(0), roots.Text(1), roots.Text(2)});
+                while (roots.Row()) live.push_back(LiveRow{roots.Text(0), roots.Text(1),
+                                                           roots.Text(2) + "#" + roots.Text(3)});
+            }
+            static const bool walkCheck = []() {
+                const char *v = std::getenv("FASTLLM_PREFIX_V4_SEGMENT_WALK_CHECK");
+                return v != nullptr && std::strcmp(v, "1") == 0;
+            }();
+            auto fullWalkHit = [&](const std::string &root, uint64_t *minOffset) {
+                std::set<std::string> reachable;
+                std::string walkError;
+                if (!ReachableFromRoot(root, reachable, walkError)) return true;  // unreadable: retire
+                std::vector<std::string> hashes(reachable.begin(), reachable.end());
+                std::vector<uint64_t> offsets;
+                std::vector<uint8_t> found;
+                ObjectOffsets(hashes, &offsets, &found);
+                bool hit = false;
+                uint64_t lowest = UINT64_MAX;
+                for (size_t i = 0; i < hashes.size(); ++i) {
+                    if (!found[i]) continue;
+                    lowest = std::min(lowest, offsets[i]);
+                    hit = hit || (offsets[i] >= base && offsets[i] < end);
+                }
+                if (minOffset) *minOffset = lowest;
+                return hit;
+            };
+            {   // memo key = root#sequence (a recommit gets a new sequence); keep it bounded to live roots
+                std::unordered_map<std::string, uint64_t> kept;
+                for (const auto &row : live) {
+                    auto m = rootMinOffset.find(row.root);
+                    if (m != rootMinOffset.end()) kept.emplace(m->first, m->second);
+                }
+                rootMinOffset.swap(kept);
             }
             for (const auto &row : live) {
                 ++walked;
-                std::set<std::string> reachable;
-                std::string walkError;
-                bool hit = false;
-                if (!ReachableFromRoot(row.root, reachable, walkError)) {
-                    hit = true;   // unreadable root: it cannot be restored; retire it with the segment
+                const std::string rootHash = row.root.substr(0, row.root.find('#'));
+                bool hit;
+                auto memo = rootMinOffset.find(row.root);
+                if (memo != rootMinOffset.end()) {
+                    ++rootMinOffsetHits;
+                    hit = memo->second < end;
                 } else {
-                    std::vector<std::string> hashes(reachable.begin(), reachable.end());
-                    std::vector<uint64_t> offsets;
-                    std::vector<uint8_t> found;
-                    ObjectOffsets(hashes, &offsets, &found);
-                    for (size_t i = 0; i < hashes.size() && !hit; ++i)
-                        hit = found[i] && offsets[i] >= base && offsets[i] < end;
+                    ++rootMinOffsetWalks;
+                    uint64_t lowest = UINT64_MAX;
+                    hit = fullWalkHit(rootHash, &lowest);
+                    if (!hit) rootMinOffset[row.root] = lowest;   // only memoise a readable, surviving root
+                }
+                if (walkCheck && hit != fullWalkHit(rootHash, nullptr)) {
+                    std::fprintf(stderr, "[Prefix SSD] v4 segment-walk-check MISMATCH root=%s base=%llu end=%llu.\n",
+                                 rootHash.c_str(), (unsigned long long)base, (unsigned long long)end);
+                    std::abort();
                 }
                 if (hit) dependents.push_back({row.identity, row.key});
             }
@@ -3243,11 +3281,13 @@ struct DiskPrefixV4Store::Impl {
         std::fprintf(stderr,
                      "[Prefix SSD] v4 segment-unlinked: base=%llu bytes=%llu roots_walked=%zu "
                      "roots_erased=%zu kv_rewritten=%zu walk_ms=%.1f total_ms=%.1f "
-                     "physical_after=%llu quota=%llu segments=%zu unlinked_total=%llu.\n",
+                     "physical_after=%llu quota=%llu segments=%zu unlinked_total=%llu "
+                     "memo_hits=%llu memo_walks=%llu.\n",
                      (unsigned long long)base, (unsigned long long)size, walked, erased.size(),
                      kvRewritten, double(walkNs) / 1e6, double(NowNs() - startNs) / 1e6,
                      (unsigned long long)SegmentPhysicalBytes(), (unsigned long long)quota,
-                     segments.size(), (unsigned long long)segmentsUnlinked);
+                     segments.size(), (unsigned long long)segmentsUnlinked,
+                     (unsigned long long)rootMinOffsetHits, (unsigned long long)rootMinOffsetWalks);
         std::fflush(stderr);
         return true;
     }
