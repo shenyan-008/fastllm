@@ -2122,6 +2122,11 @@ namespace fastllm {
             return enabled;
         }
 
+        static bool Qwen35VisionAsyncFlag(const char *name) {
+            const char *value = std::getenv(name);
+            return value != nullptr && value[0] == '1' && value[1] == '\0';
+        }
+
         // Background image encode on the exact vision device (default off; see Qwen3_5Model::VisionAsyncWait).
         static bool Qwen35VisionAsyncEnabled() {
             static const bool enabled = [] {
@@ -27263,6 +27268,9 @@ namespace fastllm {
             printf("[PDMIX] image prompts: one resumable chunk per round, decode rounds between.\n");
         }
         bool pdImgNextDecode = false;
+        if (Qwen35VisionAsyncEnabled() && Qwen35VisionAsyncFlag("FASTLLM_QWEN35_VISION_ASYNC_PREWARM")) {
+            model->VisionAsyncPrewarm();
+        }
         while (true) {
             uint64_t schedulerRoundId = 0;
             uint64_t schedulerRoundObservationNs = 0;
@@ -32330,6 +32338,21 @@ namespace fastllm {
         if (visionAsyncThread.joinable()) visionAsyncThread.join();
     }
 
+    void Qwen3_5Model::VisionAsyncPrewarm() {
+        auto job = std::make_unique<VisionAsyncJob>();
+        job->prewarm = true;
+        {
+            std::lock_guard<std::mutex> guard(visionAsyncMutex);
+            visionAsyncJobs.push_back(std::move(job));
+            if (!visionAsyncThread.joinable()) {
+                visionAsyncThread = std::thread([this] { VisionAsyncWorker(); });
+            }
+        }
+        visionAsyncCV.notify_all();
+        printf("[VISION-ASYNC-PREWARM] queued\n");
+        fflush(stdout);
+    }
+
     void Qwen3_5Model::VisionAsyncWorker() {
 #ifdef USE_CUDA
         FastllmCudaUsePrivateCublasHandle(true);
@@ -32356,6 +32379,19 @@ namespace fastllm {
             }
             VisionAsyncJob &job = *jobHolder;
             const auto begin = std::chrono::steady_clock::now();
+            if (job.prewarm) {
+                bool ok = true;
+                try {
+                    std::lock_guard<std::mutex> prepareLock(visionEncodeMutex);
+                    PrepareVision();
+                } catch (...) {
+                    ok = false;
+                }
+                printf("[VISION-ASYNC-PREWARM] %s ms=%.1f\n", ok ? "done" : "failed",
+                       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count());
+                fflush(stdout);
+                continue;
+            }
             int state = 2;
             try {
                 std::vector<Data*> images;
@@ -32436,6 +32472,28 @@ namespace fastllm {
         }
         for (Data *image : frames->second) {
             if (image == nullptr) return finish();
+        }
+        // under visionAsyncMutex, request not queued yet; lock order visionAsyncMutex -> cache mutex
+        if (Qwen35VisionAsyncFlag("FASTLLM_QWEN35_VISION_ASYNC_SKIP_CACHED")) {
+            const Data *k = keys->second[0];
+            const int n = (int)frames->second.size();
+            if (k->cpuData != nullptr && k->dataType == DataType::INT32 && k->dims == std::vector<int>({n, 8})) {
+                bool all = true;
+                for (int i = 0; i < n && all; i++) {
+                    // same key as EncodeVisualItems: 32 hash bytes + model dtype
+                    std::string key((const char*)k->cpuData + i * 32, 32);
+                    key += std::to_string((int)this->dataType);
+                    all = imageEmbeddingCache->Contains(key);
+                }
+                if (all) {
+                    static std::atomic<bool> skipLogged{false};
+                    if (!skipLogged.exchange(true)) {
+                        printf("[VISION-ASYNC-SKIP-CACHED] request=%llu images=%d\n", (unsigned long long)ctx->requestId, n);
+                        fflush(stdout);
+                    }
+                    return finish();
+                }
+            }
         }
         auto job = std::make_unique<VisionAsyncJob>();
         job->requestId = ctx->requestId;
