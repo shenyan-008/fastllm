@@ -27,6 +27,7 @@
 #include "executor.h"
 
 #include <algorithm>
+#include <unistd.h>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -18727,6 +18728,83 @@ namespace fastllm {
 #endif
     }
 
+#ifdef USE_CUDA
+    // Diagnostic only, default off: locate a per-process wrong answer by comparing the
+    // device bytes of every weight shard between a good and a bad server start.
+    static void Qwen35DebugWeightDigestMaybe(WeightMap &weights) {
+        static const char *prefix = std::getenv("FASTLLM_DEBUG_WEIGHT_DIGEST");
+        if (prefix == nullptr || prefix[0] == '\0') return;
+        static std::atomic<int> seq{0};
+        static std::atomic<bool> busy{false};
+        const std::string trigger = std::string(prefix) + ".trigger";
+        if (seq.load() > 0 && !std::ifstream(trigger).good()) return;
+        bool expected = false;
+        if (!busy.compare_exchange_strong(expected, true)) return;
+        if (seq.load() > 0) std::remove(trigger.c_str());
+        const int id = seq.fetch_add(1);
+        struct Item { std::string name; int device; void *ptr; uint64_t bytes; uint64_t hash; uint64_t hostScaleHash; };
+        auto fnvBytes = [](uint64_t h, const uint8_t *p, size_t n) {
+            size_t i = 0;
+            for (; i + 8 <= n; i += 8) { uint64_t w; std::memcpy(&w, p + i, 8); h ^= w; h *= 1099511628211ull; }
+            for (; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+            return h;
+        };
+        std::vector<Item> items;
+        for (auto &entry : weights.weight) {
+            Data &w = entry.second;
+            auto add = [&](int device, Data *d) {
+                if (d == nullptr || d->cudaData == nullptr || d->dataDevice != DataDevice::CUDA) return;
+                uint64_t sh = 1469598103934665603ull;
+                if (!d->scales.empty())
+                    sh = fnvBytes(sh, reinterpret_cast<const uint8_t *>(d->scales.data()), d->scales.size() * sizeof(float));
+                items.push_back({entry.first, device, d->cudaData, d->GetBytes(), 0, sh});
+            };
+            if (w.multiDeviceData) {
+                for (auto &local : w.multiDeviceDatas) add(local.first, local.second);
+            } else {
+                add(-1, &w);
+            }
+        }
+        std::sort(items.begin(), items.end(), [](const Item &a, const Item &b) {
+            return a.name != b.name ? a.name < b.name : a.device < b.device; });
+        std::map<int, std::vector<size_t>> byDevice;
+        for (size_t i = 0; i < items.size(); ++i) byDevice[items[i].device].push_back(i);
+        auto begin = std::chrono::steady_clock::now();
+        std::vector<std::thread> threads;
+        for (auto &group : byDevice) {
+            threads.emplace_back([&items, &fnvBytes, group]() {
+                if (group.first >= 0) FastllmCudaSetDevice(group.first);
+                std::vector<uint8_t> buffer(64ull << 20);
+                for (size_t index : group.second) {
+                    Item &it = items[index];
+                    uint64_t h = 1469598103934665603ull;
+                    for (uint64_t off = 0; off < it.bytes; off += buffer.size()) {
+                        size_t n = (size_t)std::min<uint64_t>(buffer.size(), it.bytes - off);
+                        FastllmCudaCopyFromDeviceToHost(buffer.data(), (uint8_t *)it.ptr + off, n);
+                        h = fnvBytes(h, buffer.data(), n);
+                    }
+                    it.hash = h;
+                }
+            });
+        }
+        for (auto &th : threads) th.join();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+        const std::string out = std::string(prefix) + "." + std::to_string((long long)getpid()) + "." + std::to_string(id) + ".txt";
+        std::ofstream file(out);
+        uint64_t all = 1469598103934665603ull, totalBytes = 0;
+        for (const Item &it : items) {
+            file << it.name << " " << it.device << " " << it.bytes << " " << std::hex << it.hash << " " << it.hostScaleHash << std::dec << "\n";
+            all = fnvBytes(all, reinterpret_cast<const uint8_t *>(&it.hash), 8);
+            totalBytes += it.bytes;
+        }
+        file.close();
+        std::fprintf(stderr, "[DEBUG] weight-digest: seq=%d tensors=%zu bytes=%llu all=%016llx ms=%.1f file=%s.\n",
+                     id, items.size(), (unsigned long long)totalBytes, (unsigned long long)all, ms, out.c_str());
+        std::fflush(stderr);
+        busy.store(false);
+    }
+#endif
+
     std::vector <int> Qwen3_5Model::ForwardGPU(
         int batch,
         const Data &inputIds,
@@ -18737,6 +18815,9 @@ namespace fastllm {
         const std::vector <GenerationConfig> &generationConfigs,
         const LastTokensManager &lastTokens,
         std::vector <std::vector <float>*> *retLogits) {
+#ifdef USE_CUDA
+        Qwen35DebugWeightDigestMaybe(this->weight);
+#endif
         return ForwardGPUWithHiddenStates(
             batch, inputIds, attentionMask, positionIds, seqLens,
             pastKeyValues, generationConfigs, lastTokens, retLogits, nullptr);
