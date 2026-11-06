@@ -233,6 +233,37 @@ static void segmentsSharedObjectRetiresDependents(const fs::path &root) {
     }
     CHECK(live >= 4);
 }
+// A lowered quota is reached right at Open; PutMetadata on a full store deletes old segments
+// instead of failing; physical bytes stay within the quota.
+static void segmentsShrinkAtOpenAndMetadataWhenFull(const fs::path &root) {
+    SegmentsEnv env("65536");
+    const std::string identity = DiskPrefixCache::Digest("seg-shrink-identity");
+    std::string error;
+    {
+        auto store = DiskPrefixV4Store::Open(root.string(), 512 * 1024, error);
+        CHECK(store != nullptr);
+        if (!store) { std::cerr << "seg shrink open: " << error << "\n"; return; }
+        for (int i = 0; i < 40; ++i)
+            CHECK(store->Commit("shrink-" + std::to_string(i), identity,
+                                {MakeObject(std::string(20000 + i, char('k' + i % 10)), 1)}, nullptr, error));
+        CHECK(store->PhysicalBytes() > 256 * 1024);
+    }
+    const uint64_t lowered = 256 * 1024;
+    auto reopened = DiskPrefixV4Store::Open(root.string(), lowered, error);
+    CHECK(reopened != nullptr);
+    if (!reopened) { std::cerr << "seg shrink reopen: " << error << "\n"; return; }
+    CHECK(reopened->PhysicalBytes() <= lowered);
+    std::string loadedIdentity;
+    std::vector<std::string> loaded;
+    CHECK(reopened->Load("shrink-39", loadedIdentity, loaded, error));
+    for (int i = 0; i < 60; ++i) {
+        const bool ok = reopened->PutMetadata("meta-" + std::to_string(i % 3), std::string(3000 + i, 'm'), error);
+        CHECK(ok);
+        if (!ok) std::cerr << "seg meta " << i << ": " << error << "\n";
+        CHECK(reopened->PhysicalBytes() <= lowered);
+    }
+}
+
 static void segmentsLayoutGuards(const fs::path &root) {
     std::string error;
     {
@@ -4164,6 +4195,7 @@ int main() {
         segmentsFillPastQuotaManyTimes(tmp / "seg-fill");
         segmentsSharedObjectRetiresDependents(tmp / "seg-shared");
         segmentsLayoutGuards(tmp / "seg-layout");
+        segmentsShrinkAtOpenAndMetadataWhenFull(tmp / "seg-shrink-meta");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;

@@ -3252,6 +3252,27 @@ struct DiskPrefixV4Store::Impl {
         return true;
     }
 
+    // Lowered quota: delete oldest segments right after Open (PLAN-v3 S2, v3 shrink c0b93854 :1550).
+    void ShrinkSegmentsToQuota() {
+        if (!segmented || quota == 0 || SegmentPhysicalBytes() <= quota) return;
+        std::string runError;
+        RunActor([&] {
+            RootLocks locks;
+            std::string lockError;
+            if (!AcquireLocks(locks, false, true, lockError)) return false;
+            const uint64_t before = SegmentPhysicalBytes();
+            std::string reason;
+            size_t deleted = 0;
+            while (SegmentPhysicalBytes() > quota && ReclaimOldestSegment(reason)) ++deleted;
+            std::fprintf(stderr, "[Prefix SSD] v4 segments shrink-at-open: deleted=%zu physical_before=%llu "
+                                 "physical_after=%llu quota=%llu reason=%s.\n",
+                         deleted, (unsigned long long)before, (unsigned long long)SegmentPhysicalBytes(),
+                         (unsigned long long)quota, deleted ? "ok" : reason.c_str());
+            std::fflush(stderr);
+            return true;
+        }, runError);
+    }
+
     static std::string PinKey(const std::string &key, const std::string &identity) {
         return identity + "\n" + key;
     }
@@ -5463,6 +5484,7 @@ std::unique_ptr<DiskPrefixV4Store> DiskPrefixV4Store::Open(const std::string &pr
             auto store = std::unique_ptr<DiskPrefixV4Store>(new DiskPrefixV4Store(std::move(impl)));
             store->impl->StartActor();
             if (!store->RebuildIndex(error)) { store->impl->StopActor(); return nullptr; }
+            store->impl->ShrinkSegmentsToQuota();
             return store;
         }
         // §17.1（2026-09-30 修复③，故障注入实测）：COMMIT 已同步但 SQLite 投影未提交时重开
@@ -5501,6 +5523,7 @@ std::unique_ptr<DiskPrefixV4Store> DiskPrefixV4Store::Open(const std::string &pr
                              ? "catalog schema upgraded (S2-4 index columns)"
                              : "projection was behind the control log");
         }
+        store->impl->ShrinkSegmentsToQuota();
         return store;
     } catch (const std::exception &exception) {
         error = exception.what();
@@ -6179,7 +6202,7 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         bool fastEvictRowsReady = false;
         size_t fastEvictWalked = 0;
         uint64_t fastEvictRecomputeNs = 0, fastEvictLockNs = 0, fastEvictVictims = 0;
-        if (fastEvict && impl->quota > 0 && impl->fastAdmissionStale && LiveBytes() > impl->quota) {
+        if (fastEvict && !impl->segmented && impl->quota > 0 && impl->fastAdmissionStale && LiveBytes() > impl->quota) {
             std::string accountingError;
             if (!impl->ComputeLiveBytesRows(fastEvictRows, fastEvictWalked, accountingError)) {
                 error = accountingError.empty() ? "v4_live_accounting" : accountingError;
@@ -6196,14 +6219,14 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             impl->ApplyLiveBytesRows(fastEvictRows);
             impl->fastAdmissionStale = false;
         }
-        if (!fastEvict && impl->quota > 0 && LiveBytes() > impl->quota) {
+        if (!fastEvict && !impl->segmented && impl->quota > 0 && LiveBytes() > impl->quota) {
             std::string accountingError;
             if (!impl->RecomputeLiveBytesForQuota(accountingError)) {
                 error = accountingError.empty() ? "v4_live_accounting" : accountingError;
                 evictionAppendFailed = true;
             }
         }
-        while (impl->quota > 0 && LiveBytes() > impl->quota) {
+        while (!impl->segmented && impl->quota > 0 && LiveBytes() > impl->quota) {
             if (evictionAppendFailed) break;
             std::string victimIdentity, victimKey;
             std::unique_ptr<Lease> victimLease;
@@ -8029,9 +8052,20 @@ bool DiskPrefixV4Store::CommitDescriptorLocked(const std::string &key, const std
     }
     const std::vector<char> payload = EncodeMetadata(record);
     if (impl->quota > 0 && Add(impl->PhysicalBytes(), RecordPhysicalBytes(payload.size())) > impl->quota) {
-        impl->RequestCompact();
-        error = "capacity_unavailable";
-        return false;
+        // Segments: make room by deleting the oldest whole segments (same path as a checkpoint save).
+        std::string reclaimReason;
+        while (impl->segmented &&
+               Add(impl->PhysicalBytes(), RecordPhysicalBytes(payload.size())) > impl->quota &&
+               impl->ReclaimOldestSegment(reclaimReason)) {}
+        if (Add(impl->PhysicalBytes(), RecordPhysicalBytes(payload.size())) > impl->quota) {
+            if (impl->segmented)
+                std::fprintf(stderr, "[Prefix SSD] v4 segment-reclaim-skipped: site=metadata reason=%s physical=%llu "
+                                     "quota=%llu (write withheld).\n", reclaimReason.c_str(),
+                             (unsigned long long)impl->PhysicalBytes(), (unsigned long long)impl->quota);
+            impl->RequestCompact();
+            error = "capacity_unavailable";
+            return false;
+        }
     }
     if (!impl->AppendLiveRecord(kRecordMetadata, ++impl->sequence,
                                 std::string(payload.data(), payload.size()), nullptr, error)) {
@@ -8576,9 +8610,20 @@ bool DiskPrefixV4Store::PutMetadataLocked(const std::string &key, const std::str
     }
     const std::vector<char> payload = EncodeMetadata(record);
     if (impl->quota > 0 && Add(impl->PhysicalBytes(), RecordPhysicalBytes(payload.size())) > impl->quota) {
-        impl->RequestCompact();
-        error = "capacity_unavailable";
-        return false;
+        // Segments: make room by deleting the oldest whole segments (same path as a checkpoint save).
+        std::string reclaimReason;
+        while (impl->segmented &&
+               Add(impl->PhysicalBytes(), RecordPhysicalBytes(payload.size())) > impl->quota &&
+               impl->ReclaimOldestSegment(reclaimReason)) {}
+        if (Add(impl->PhysicalBytes(), RecordPhysicalBytes(payload.size())) > impl->quota) {
+            if (impl->segmented)
+                std::fprintf(stderr, "[Prefix SSD] v4 segment-reclaim-skipped: site=metadata reason=%s physical=%llu "
+                                     "quota=%llu (write withheld).\n", reclaimReason.c_str(),
+                             (unsigned long long)impl->PhysicalBytes(), (unsigned long long)impl->quota);
+            impl->RequestCompact();
+            error = "capacity_unavailable";
+            return false;
+        }
     }
     if (!impl->AppendLiveRecord(kRecordMetadata, ++impl->sequence,
                                 std::string(payload.data(), payload.size()), nullptr, error)) {
