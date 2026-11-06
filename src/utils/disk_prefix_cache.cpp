@@ -3349,6 +3349,21 @@ struct DiskPrefixV4Store::Impl {
         }
     }
     void RequestCompact() {
+        // PLAN-v2 Step 1 (default off): no whole-log rewrite while serving. The rewrite holds the
+        // lifecycle lock exclusive on the actor and blocks restores, saves and shutdown for its whole run.
+        // Saves stay withheld (capacity_unavailable); existing checkpoints keep serving.
+        {
+            const char *noCompact = std::getenv("FASTLLM_PREFIX_V4_NO_SERVING_COMPACT");
+            if (noCompact != nullptr && noCompact[0] == '1' && noCompact[1] == '\0') {
+                static std::atomic<bool> logged{false};
+                if (!logged.exchange(true)) {
+                    std::fprintf(stderr, "[Prefix SSD] v4 no-serving-compact: compact request skipped "
+                                         "(store full; saves withheld, restores served).\n");
+                    std::fflush(stderr);
+                }
+                return;
+            }
+        }
 #ifdef FASTLLM_DISK_PREFIX_CACHE_TESTING
         // Some fail-closed tests need to inspect the durable ERASE record
         // before the asynchronous compactor rewrites the log. Production
