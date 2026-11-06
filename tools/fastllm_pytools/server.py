@@ -375,6 +375,32 @@ def apply_default_generation_config_overrides(model, args):
         logging.info("Override default generation config from cli: %s", overrides)
 
 
+def _reset_pstate_before_load():
+    """FASTLLM_PSTATE_RESET_AT_START=1 (default off): return the GPUs to driver-auto
+    (the controller's own "active" P-State) before the model loads.
+
+    The controller starts only after the model is ready, and nvidia-pstated (the
+    design it follows) restores P-State 16 only on a clean exit. A previous process
+    that ended while idle can leave the GPUs forced to P8 (645 MHz on Tesla T10);
+    load and warmup then run at that clock: start 205-221 s instead of 96-104 s and
+    a different greedy output for the whole process (chain73 P1 vs P2)."""
+
+    if os.environ.get("FASTLLM_PSTATE_RESET_AT_START", "") != "1":
+        return
+    from .pstate_controller import NvApiPStateBackend, PStateConfig
+
+    config = PStateConfig.from_env()
+    if config is None:
+        return
+    backend = NvApiPStateBackend(config.gpu_ids)
+    try:
+        backend.set_pstate(config.high)
+    finally:
+        backend.close()
+    logging.info("FastLLM P-State reset before model load: gpus=%s pstate=%d",
+                 config.gpu_ids, config.high)
+
+
 def _start_pstate_controller(port: int):
     """Start the opt-in driver controller after the model is ready."""
 
@@ -431,6 +457,7 @@ def _fastllm_server(args, startup_progress):
     # explicitly enabled; ordinary serving must not pay the fixed frozen-pool
     # reserve merely because it uses the API frontend.
     os.environ["FASTLLM_CUDA_SERVING_WARMUP"] = "1"
+    _reset_pstate_before_load()
     from .util import make_normal_llm_model
     model = make_normal_llm_model(args, startup_progress = startup_progress)
     apply_default_generation_config_overrides(model, args)
