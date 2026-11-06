@@ -3682,10 +3682,12 @@ void Qwen35PersistentCache::Work(size_t laneIndex) {
                     lastKey = reclaimVetoLog->lastKey;
                     lastIdentity = reclaimVetoLog->lastIdentity;
                 }
+                const std::string vetoDiag = model->pagedPageLedger
+                    ? model->pagedPageLedger->VetoDiagnostics() : std::string("no_ledger");
                 PrefixCacheDebug("[PrefixCache] checkpoint-reclaim-veto: total=%llu new=%llu last_key=%s "
-                                 "last_identity=%s lane=%zu.\n",
+                                 "last_identity=%s lane=%zu %s.\n",
                                  (unsigned long long)vetoes, (unsigned long long)(vetoes - printed),
-                                 lastKey.c_str(), lastIdentity.c_str(), laneIndex);
+                                 lastKey.c_str(), lastIdentity.c_str(), laneIndex, vetoDiag.c_str());
             }
         }
         // 作业结束必须归还预算与槽位（成功/失败都一样，§7.2）。

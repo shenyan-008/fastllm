@@ -744,20 +744,71 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         auto it = checkpoints_.find(key);
         if (it == checkpoints_.end()) return UnknownCheckpointErasable();
-        if (it->second.identity != checkpointIdentity ||
-            it->second.state != CheckpointState::DURABLE || it->second.writerActive ||
-            it->second.activeReaders != 0) return false;
+        // Diagnostic (segments flag only): which guard vetoes; the decision itself is unchanged.
+        const bool diag = UnknownCheckpointErasable();
+        size_t pageIndex = 0, pagesTotal = it->second.pages.size();
+        auto veto = [&](int code, const PageRecord *page) {
+            if (!diag) return false;
+            ++vetoReasonCounts_[code];
+            char detail[384];
+            std::snprintf(detail, sizeof(detail),
+                "reason=%s cp_state=%d writer=%d readers=%llu page=%zu/%zu tier=%d rstate=%d dstate=%d "
+                "refs=%llu lease=%llu lease_kind=%d durable_roots=%zu quarantined=%d",
+                VetoReasonName(code), int(it->second.state), int(it->second.writerActive),
+                (unsigned long long)it->second.activeReaders, pageIndex, pagesTotal,
+                page ? int(page->runtimeTier) : -1, page ? int(page->runtimeState) : -1,
+                page ? int(page->durableState) : -1,
+                page ? (unsigned long long)page->runtimeRefCount : 0ull,
+                page ? (unsigned long long)page->activeLeaseSerial : 0ull,
+                page ? int(page->activeLeaseKind) : -1,
+                page ? page->durableCheckpointRoots.size() : size_t(0),
+                page ? int(page->failureQuarantined) : -1);
+            lastVetoDetail_ = detail;
+            return false;
+        };
+        if (it->second.identity != checkpointIdentity) return veto(0, nullptr);
+        if (it->second.state != CheckpointState::DURABLE) return veto(1, nullptr);
+        if (it->second.writerActive) return veto(2, nullptr);
+        if (it->second.activeReaders != 0) return veto(3, nullptr);
         for (const auto &identity : it->second.pages) {
             auto pageIt = pages_.find(identity.CanonicalKey());
-            if (pageIt == pages_.end()) continue;
+            if (pageIt == pages_.end()) { ++pageIndex; continue; }
             const auto &record = *pageIt->second;
-            if (record.activeLeaseSerial != 0 || record.runtimeRefCount != 0 ||
-                record.runtimeTier == PrefixCacheRuntimeTier::MIGRATING ||
-                record.failureQuarantined) return false;
+            if (record.activeLeaseSerial != 0) return veto(4, &record);
+            // Segments (user 2026-11-06: SSD data is disposable): GPU use of a page and "SSD is the
+            // last copy" do not block deleting the SSD root; EraseCheckpoint then drops this root from
+            // the page, so the page is no longer counted as backed up. Counted, not vetoed.
+            if (record.runtimeRefCount != 0) {
+                if (!diag) return false;
+                ++vetoReasonCounts_[5];
+            }
+            if (record.runtimeTier == PrefixCacheRuntimeTier::MIGRATING) return veto(6, &record);
+            if (record.failureQuarantined) return veto(7, &record);
             if (record.runtimeTier == PrefixCacheRuntimeTier::NONE &&
-                record.durableCheckpointRoots.size() <= 1) return false;
+                record.durableCheckpointRoots.size() <= 1) {
+                if (!diag) return false;
+                ++vetoReasonCounts_[8];
+            }
+            ++pageIndex;
         }
         return true;
+    }
+    static const char *VetoReasonName(int code) {
+        static const char *names[] = {"identity", "cp_not_durable", "writer_active", "active_readers",
+                                      "page_lease", "page_runtime_ref", "page_migrating",
+                                      "page_quarantined", "page_sole_root_nonresident"};   // 5 and 8: counted only (segments)
+        return code >= 0 && code < 9 ? names[code] : "unknown";
+    }
+    std::string VetoDiagnostics() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        std::string out = "veto_counts=";
+        for (int code = 0; code < 9; ++code) {
+            if (code) out += ",";
+            out += VetoReasonName(code);
+            out += ":" + std::to_string(vetoReasonCounts_[code]);
+        }
+        out += " last={" + lastVetoDetail_ + "}";
+        return out;
     }
 
     bool CanEraseCheckpoint(const std::string &key,
@@ -1310,6 +1361,8 @@ private:
     std::unordered_map<std::string, std::shared_ptr<PageRecord>> pages_;
     std::unordered_map<uint64_t, std::string> runtimeTokens_;
     std::unordered_map<std::string, CheckpointRecord> checkpoints_;
+    mutable uint64_t vetoReasonCounts_[9] = {};   // diagnostic, guarded by mu_
+    mutable std::string lastVetoDetail_;
 };
 
 enum class PrefixCacheCandidateTier { L1, L2, L3 };
