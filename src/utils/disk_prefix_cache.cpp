@@ -48,6 +48,15 @@ namespace {
 using Json = DiskPrefixCache::Json;
 namespace fs = std::filesystem;
 
+// FASTLLM_PREFIX_V4_FAST_ADMISSION=1 (default off): see Impl::ComputeLiveBytesRows.
+bool V4FastAdmission() {
+    static const bool enabled = [] {
+        const char *value = std::getenv("FASTLLM_PREFIX_V4_FAST_ADMISSION");
+        return value != nullptr && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
 // ===== [store-profile] 写盘路径诊断计数（只计数/计时，不改任何数据路径）=====
 // 目的：验证"同一批字节在写盘路径被 SHA256 算了 3 遍"（StoreBytes 逐对象 /
 // Flush 整条记录 / IndexPacked 逐对象校验），并量化分配、拷贝、DB、JSON、Flush。
@@ -2910,6 +2919,7 @@ struct DiskPrefixV4Store::Impl {
     ~Impl() { StopActor(); }
     fs::path root, logPath, dbPath;
     uint64_t quota = 0;
+    bool fastAdmissionStale = true;    // FAST_ADMISSION: roots.bytes may be stale (start, or an ERASE since the last recompute)
     std::unique_ptr<Database> database;
     uint64_t sequence = 0;
     // Runtime readers pin a published checkpoint while its bytes are being
@@ -3096,6 +3106,41 @@ struct DiskPrefixV4Store::Impl {
         }
         transaction.Commit();
         return true;
+    }
+    // FAST_ADMISSION C2: the read-only half of RecomputeLiveBytesForQuota, same logic, no transaction.
+    struct RootBytesRow { std::string identity, key; uint64_t bytes; };
+    bool ComputeLiveBytesRows(std::vector<RootBytesRow> &rows, size_t &walked, std::string &error) {
+        rows.clear(); walked = 0;
+        std::map<std::string, uint64_t> objectBytes;
+        Statement objects(database->value, "SELECT hash,bytes FROM objects");
+        while (objects.Row()) objectBytes[objects.Text(0)] = uint64_t(objects.Number(1));
+        std::set<std::string> claimed;
+        Statement roots(database->value,
+                        "SELECT identity,key,root FROM roots WHERE live=1 "
+                        "ORDER BY sequence ASC, identity ASC, key ASC");
+        while (roots.Row()) {
+            std::set<std::string> reachable;
+            if (!ReachableFromRoot(roots.Text(2), reachable, error)) return false;
+            ++walked;
+            uint64_t bytes = 0;
+            for (const auto &hash : reachable) {
+                if (!claimed.insert(hash).second) continue;
+                auto found = objectBytes.find(hash);
+                if (found != objectBytes.end()) bytes += found->second;
+            }
+            rows.push_back({roots.Text(0), roots.Text(1), bytes});
+        }
+        return true;
+    }
+    void ApplyLiveBytesRows(const std::vector<RootBytesRow> &rows) {
+        Transaction transaction(*database);
+        for (const auto &row : rows) {
+            Statement update(database->value,
+                             "UPDATE roots SET bytes=? WHERE identity=? AND key=? AND live=1");
+            update.Number(1, row.bytes); update.Text(2, row.identity); update.Text(3, row.key);
+            update.Run();
+        }
+        transaction.Commit();
     }
     void NotifyCheckpointErased(const std::string &key, const std::string &identity) {
         std::vector<std::function<void(const std::string &, const std::string &)>> callbacks;
@@ -3325,7 +3370,13 @@ struct DiskPrefixV4Store::Impl {
             compactRequested = false;
             lock.unlock();
             std::string compactError;
-            RunActor([&] { return owner->CompactLocked(compactError); }, compactError);
+            const uint64_t compactStartNs = NowNs();
+            const bool compactOk = RunActor([&] { return owner->CompactLocked(compactError); }, compactError);
+            if (V4FastAdmission()) {
+                std::fprintf(stderr, "[Prefix SSD] v4 fast-admission: site=compact ms=%.1f ok=%d error=%s.\n",
+                             double(NowNs() - compactStartNs) / 1e6, compactOk ? 1 : 0, compactError.c_str());
+                std::fflush(stderr);
+            }
             lock.lock();
         }
     }
@@ -5310,15 +5361,37 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             // background compactor reclaim its bytes before retrying.
             bool physicalPressure =
                 impl->ProjectedPhysicalBytes(objects, existing, key, checkpointMetadata) > impl->quota;
+            const bool fastAdmission = V4FastAdmission();
+            std::vector<Impl::RootBytesRow> fastRows;
+            bool fastRowsReady = false;
+            size_t fastWalked = 0;
+            uint64_t fastRecomputeNs = 0, fastLockNs = 0;
+            const uint64_t fastPassStart = NowNs();
+            if (fastAdmission && impl->quota > 0 &&
+                impl->fastAdmissionStale && LiveBytes() + incoming > impl->quota) {
+                // C2: read-only walk before the reader mutex (actor thread is the only writer).
+                std::string accountingError;
+                if (!impl->ComputeLiveBytesRows(fastRows, fastWalked, accountingError)) {
+                    error = accountingError.empty() ? "v4_live_accounting" : accountingError;
+                    return false;
+                }
+                fastRecomputeNs = NowNs() - fastPassStart;
+                fastRowsReady = true;
+            }
             {
             // Keep pin selection and the ERASE/catalog mutation atomic with
             // respect to a reader acquiring a new checkpoint pin.
             std::lock_guard<std::mutex> pinLock(impl->pins->mutex);
+            const uint64_t fastLockStart = NowNs();
+            if (fastRowsReady) {
+                impl->ApplyLiveBytesRows(fastRows);
+                impl->fastAdmissionStale = false;
+            }
             // A retired root can own bytes shared by a newer live root. If
             // the cheap accounting says this write is over quota, repair that
             // cold index before choosing a victim; this prevents shared data
             // from being counted as free merely because its first owner died.
-            if (impl->quota > 0 && LiveBytes() + incoming > impl->quota) {
+            if (!fastAdmission && impl->quota > 0 && LiveBytes() + incoming > impl->quota) {
                 std::string accountingError;
                 if (!impl->RecomputeLiveBytesForQuota(accountingError)) {
                     error = accountingError.empty() ? "v4_live_accounting" : accountingError;
@@ -5361,16 +5434,30 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                 impl->SetMeta("sequence", std::to_string(impl->sequence));
                 impl->RefreshLogWatermark();
                 erasedForAdmission.emplace_back(victimKey, victimIdentity);
+                if (fastAdmission) {
+                    // C1: LiveBytes() already excludes the retired root; recompute once next pass.
+                    impl->fastAdmissionStale = true;
+                } else {
                 std::string accountingError;
                 if (!impl->RecomputeLiveBytesForQuota(accountingError)) {
                     error = accountingError.empty() ? "v4_live_accounting" : accountingError;
                     evictionAppendFailed = true;
                     break;
                 }
+                }
                 ++evictedForAdmission;
                 ++impl->evictedForAdmission;
                 if (physicalPressure) break;
             }
+            fastLockNs = NowNs() - fastLockStart;
+            }
+            if (fastAdmission && (fastRowsReady || evictedForAdmission > 0 || evictionNoVictim || evictionAppendFailed)) {
+                std::fprintf(stderr, "[Prefix SSD] v4 fast-admission: site=admission recompute_ms=%.1f roots_walked=%zu "
+                             "victims=%llu locked_ms=%.1f total_ms=%.1f no_victim=%d append_failed=%d physical_pressure=%d.\n",
+                             double(fastRecomputeNs) / 1e6, fastWalked, (unsigned long long)evictedForAdmission,
+                             double(fastLockNs) / 1e6, double(NowNs() - fastPassStart) / 1e6,
+                             evictionNoVictim ? 1 : 0, evictionAppendFailed ? 1 : 0, physicalPressure ? 1 : 0);
+                std::fflush(stderr);
             }
             // ERASE is durable and the projection is already retired. Notify
             // only after pin/catalog mutation and the pin mutex are released.
@@ -5695,9 +5782,29 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         const uint64_t evictStart = NowNs();
         std::vector<std::pair<std::string, std::string>> erasedAfterCommit;
         bool evictionAppendFailed = false;
+        const bool fastEvict = V4FastAdmission();
+        std::vector<Impl::RootBytesRow> fastEvictRows;
+        bool fastEvictRowsReady = false;
+        size_t fastEvictWalked = 0;
+        uint64_t fastEvictRecomputeNs = 0, fastEvictLockNs = 0, fastEvictVictims = 0;
+        if (fastEvict && impl->quota > 0 && impl->fastAdmissionStale && LiveBytes() > impl->quota) {
+            std::string accountingError;
+            if (!impl->ComputeLiveBytesRows(fastEvictRows, fastEvictWalked, accountingError)) {
+                error = accountingError.empty() ? "v4_live_accounting" : accountingError;
+                evictionAppendFailed = true;
+            } else {
+                fastEvictRowsReady = true;
+            }
+            fastEvictRecomputeNs = NowNs() - evictStart;
+        }
         {
         std::lock_guard<std::mutex> pinLock(impl->pins->mutex);
-        if (impl->quota > 0 && LiveBytes() > impl->quota) {
+        const uint64_t fastEvictLockStart = NowNs();
+        if (fastEvictRowsReady) {
+            impl->ApplyLiveBytesRows(fastEvictRows);
+            impl->fastAdmissionStale = false;
+        }
+        if (!fastEvict && impl->quota > 0 && LiveBytes() > impl->quota) {
             std::string accountingError;
             if (!impl->RecomputeLiveBytesForQuota(accountingError)) {
                 error = accountingError.empty() ? "v4_live_accounting" : accountingError;
@@ -5727,12 +5834,25 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             impl->SetMeta("sequence", std::to_string(impl->sequence));
             impl->RefreshLogWatermark();   // 修复③：root 事务之后再追加 ERASE，必须刷新水位
             erasedAfterCommit.emplace_back(victimKey, victimIdentity);
+            if (fastEvict) {
+                impl->fastAdmissionStale = true;   // C1
+                ++fastEvictVictims;
+            } else {
             std::string accountingError;
             if (!impl->RecomputeLiveBytesForQuota(accountingError)) {
                 error = accountingError.empty() ? "v4_live_accounting" : accountingError;
                 evictionAppendFailed = true;
             }
+            }
         }
+        fastEvictLockNs = NowNs() - fastEvictLockStart;
+        }
+        if (fastEvict && (fastEvictRowsReady || fastEvictVictims > 0 || evictionAppendFailed)) {
+            std::fprintf(stderr, "[Prefix SSD] v4 fast-admission: site=post_commit recompute_ms=%.1f roots_walked=%zu "
+                         "victims=%llu locked_ms=%.1f total_ms=%.1f append_failed=%d.\n",
+                         double(fastEvictRecomputeNs) / 1e6, fastEvictWalked, (unsigned long long)fastEvictVictims,
+                         double(fastEvictLockNs) / 1e6, double(NowNs() - evictStart) / 1e6, evictionAppendFailed ? 1 : 0);
+            std::fflush(stderr);
         }
         for (const auto &entry : erasedAfterCommit)
             impl->NotifyCheckpointErased(entry.first, entry.second);
