@@ -730,10 +730,21 @@ public:
     // The storage layer owns object reachability/reader handles.  The ledger
     // only vetoes an ERASE when this root is still actively writing/reading or
     // is the sole durable recovery root for a resident-less page.
+    // DESIGN-v3-segments C8 (S9): with FASTLLM_PREFIX_V4_SEGMENTS=1 a durable root this process
+    // never tracked (written before a restart) holds no page here and may be retired by FIFO, the
+    // same rule as CanRetireCorruptCheckpoint below. Flag off: unchanged (vetoed).
+    static bool UnknownCheckpointErasable() {
+        static const bool enabled = [] {
+            const char *value = std::getenv("FASTLLM_PREFIX_V4_SEGMENTS");
+            return value != nullptr && value[0] == '1' && value[1] == '\0';
+        }();
+        return enabled;
+    }
     bool CanEraseCheckpoint(const std::string &key, const std::string &checkpointIdentity) const {
         std::lock_guard<std::mutex> lock(mu_);
         auto it = checkpoints_.find(key);
-        if (it == checkpoints_.end() || it->second.identity != checkpointIdentity ||
+        if (it == checkpoints_.end()) return UnknownCheckpointErasable();
+        if (it->second.identity != checkpointIdentity ||
             it->second.state != CheckpointState::DURABLE || it->second.writerActive ||
             it->second.activeReaders != 0) return false;
         for (const auto &identity : it->second.pages) {

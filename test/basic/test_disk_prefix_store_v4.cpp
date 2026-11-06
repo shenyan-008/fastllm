@@ -133,6 +133,130 @@ static uint64_t MeasureTwoCompactedPhysical(
     return store->PhysicalBytes();
 }
 
+struct SegmentsEnv {
+    explicit SegmentsEnv(const char *bytes) {
+        setenv("FASTLLM_PREFIX_V4_SEGMENTS", "1", 1);
+        setenv("FASTLLM_PREFIX_V4_SEGMENT_BYTES", bytes, 1);
+    }
+    ~SegmentsEnv() {
+        unsetenv("FASTLLM_PREFIX_V4_SEGMENTS");
+        unsetenv("FASTLLM_PREFIX_V4_SEGMENT_BYTES");
+    }
+};
+static size_t CountSegmentFiles(const fs::path &root) {
+    size_t count = 0;
+    for (const auto &entry : fs::directory_iterator(root / "v4"))
+        if (entry.path().filename().string().rfind("seg-", 0) == 0) ++count;
+    return count;
+}
+// Fill a 512 KiB store with 64 KiB segments ten times over: every commit must succeed,
+// physical bytes never pass the quota, old roots disappear, the newest roots read back exactly,
+// and a reopen (catalog deleted -> full rebuild over the remaining segments) still serves them.
+static void segmentsFillPastQuotaManyTimes(const fs::path &root) {
+    SegmentsEnv env("65536");
+    const uint64_t quota = 512 * 1024;
+    const std::string identity = DiskPrefixCache::Digest("seg-identity");
+    std::string error;
+    std::vector<std::string> payloads;
+    {
+        auto store = DiskPrefixV4Store::Open(root.string(), quota, error);
+        CHECK(store != nullptr);
+        if (!store) { std::cerr << "seg open: " << error << "\n"; return; }
+        for (int i = 0; i < 160; ++i) {
+            payloads.push_back(std::string(20000 + i, char('a' + i % 26)) + std::to_string(i));
+            const bool ok = store->Commit("seg-" + std::to_string(i), identity,
+                                          {MakeObject(payloads.back(), 1)}, nullptr, error);
+            CHECK(ok);
+            if (!ok) std::cerr << "seg commit " << i << ": " << error << "\n";
+            CHECK(store->PhysicalBytes() <= quota);
+            CHECK(CountSegmentFiles(root) <= quota / 65536 + 2);
+        }
+        std::string loadedIdentity;
+        std::vector<std::string> loaded;
+        CHECK(!store->Load("seg-0", loadedIdentity, loaded, error));
+        CHECK(store->Load("seg-159", loadedIdentity, loaded, error));
+        CHECK(loaded.size() == 1 && loaded[0] == payloads[159]);
+        CHECK(store->LiveCheckpoints() >= 4);
+    }
+    fs::remove(root / "v4" / "catalog.sqlite3");
+    fs::remove(root / "v4" / "catalog.sqlite3-wal");
+    fs::remove(root / "v4" / "catalog.sqlite3-shm");
+    auto reopened = DiskPrefixV4Store::Open(root.string(), quota, error);
+    CHECK(reopened != nullptr);
+    if (!reopened) { std::cerr << "seg reopen: " << error << "\n"; return; }
+    std::string loadedIdentity;
+    std::vector<std::string> loaded;
+    CHECK(reopened->Load("seg-159", loadedIdentity, loaded, error));
+    CHECK(loaded.size() == 1 && loaded[0] == payloads[159]);
+    CHECK(!reopened->Load("seg-0", loadedIdentity, loaded, error));
+    CHECK(reopened->Commit("seg-after-reopen", identity, {MakeObject(std::string(30000, 'z'), 1)},
+                           nullptr, error));
+}
+// A root that shares an object with an older root is retired together with the segment
+// that holds the shared object; every root that stays live reads back exactly.
+static void segmentsSharedObjectRetiresDependents(const fs::path &root) {
+    SegmentsEnv env("65536");
+    const uint64_t quota = 384 * 1024;
+    const std::string identity = DiskPrefixCache::Digest("seg-shared-identity");
+    std::string error;
+    auto store = DiskPrefixV4Store::Open(root.string(), quota, error);
+    CHECK(store != nullptr);
+    if (!store) { std::cerr << "seg shared open: " << error << "\n"; return; }
+    const auto shared = MakeObject(std::string(16000, 'S'), 1);
+    CHECK(store->Commit("first", identity, {shared, MakeObject(std::string(9000, '1'), 1)}, nullptr, error));
+    std::map<std::string, std::vector<std::string>> expected;
+    for (int i = 0; i < 80; ++i) {
+        const std::string key = "later-" + std::to_string(i);
+        const auto own = MakeObject(std::string(15000 + i, char('A' + i % 26)), 1);
+        std::vector<DiskPrefixV4Store::Object> objects{own};
+        if (i % 3 == 0) objects.push_back(shared);
+        if (!store->Commit(key, identity, objects, nullptr, error)) {
+            std::cerr << "seg shared commit " << i << ": " << error << "\n";
+            CHECK(false);
+            continue;
+        }
+        std::vector<std::string> bytes;
+        for (const auto &object : objects) bytes.push_back(object.bytes);
+        expected[key] = bytes;
+        CHECK(store->PhysicalBytes() <= quota);
+    }
+    size_t live = 0;
+    for (const auto &item : expected) {
+        std::string loadedIdentity;
+        std::vector<std::string> loaded;
+        if (!store->Load(item.first, loadedIdentity, loaded, error)) {
+            CHECK(error == "v4_root_missing");   // retired: never a partial or wrong root
+            continue;
+        }
+        ++live;
+        CHECK(loaded == item.second);
+    }
+    CHECK(live >= 4);
+}
+static void segmentsLayoutGuards(const fs::path &root) {
+    std::string error;
+    {
+        // flag off creates a legacy single log ...
+        auto legacy = DiskPrefixV4Store::Open((root / "legacy").string(), 1ull << 30, error);
+        CHECK(legacy != nullptr);
+        if (legacy) CHECK(legacy->Commit("k", DiskPrefixCache::Digest("i"),
+                                         {MakeObject("legacy-bytes", 1)}, nullptr, error));
+    }
+    {
+        SegmentsEnv env("65536");
+        auto refused = DiskPrefixV4Store::Open((root / "legacy").string(), 1ull << 30, error);
+        CHECK(refused == nullptr);
+        CHECK(error == "v4_segments_legacy_store");
+        auto segmented = DiskPrefixV4Store::Open((root / "segmented").string(), 1ull << 30, error);
+        CHECK(segmented != nullptr);
+        if (segmented) CHECK(segmented->Commit("k", DiskPrefixCache::Digest("i"),
+                                               {MakeObject("segment-bytes", 1)}, nullptr, error));
+    }
+    auto flagOff = DiskPrefixV4Store::Open((root / "segmented").string(), 1ull << 30, error);
+    CHECK(flagOff == nullptr);
+    CHECK(error == "v4_segments_store_requires_flag");
+}
+
 static void writeReadRecover(const fs::path &root) {
     const std::string identity1 = DiskPrefixCache::Digest("identity-1");
     const auto first = MakeObject(std::string(4096, 'A'), 1);
@@ -4036,6 +4160,10 @@ int main() {
         d5SelfCheckIsNonEmpty(tmp / "d5-selfcheck-nonempty");
         d5PreserveStagedOnPrepFailure(tmp / "d5-preserve-on-prep-fail");
         d5PreserveFlushFailureIsNotSwallowed(tmp / "d5-preserve-flush-fail");
+        // DESIGN-v3-segments (FASTLLM_PREFIX_V4_SEGMENTS=1)
+        segmentsFillPastQuotaManyTimes(tmp / "seg-fill");
+        segmentsSharedObjectRetiresDependents(tmp / "seg-shared");
+        segmentsLayoutGuards(tmp / "seg-layout");
     } catch (const std::exception &error) {
         std::cerr << "FAIL exception: " << error.what() << "\n";
         ++failures;

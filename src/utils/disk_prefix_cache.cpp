@@ -57,6 +57,20 @@ bool V4FastAdmission() {
     return enabled;
 }
 
+// DESIGN-v3-segments (default off): read at every Open so one process can test both layouts.
+bool V4SegmentsEnv() {
+    const char *value = std::getenv("FASTLLM_PREFIX_V4_SEGMENTS");
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+uint64_t V4SegmentBytesEnv() {
+    const char *value = std::getenv("FASTLLM_PREFIX_V4_SEGMENT_BYTES");
+    uint64_t bytes = 1ull << 30;
+    if (value != nullptr && value[0] != '\0') {
+        try { bytes = std::stoull(value); } catch (...) { bytes = 1ull << 30; }
+    }
+    return std::max<uint64_t>(bytes, 4096);
+}
+
 // ===== [store-profile] 写盘路径诊断计数（只计数/计时，不改任何数据路径）=====
 // 目的：验证"同一批字节在写盘路径被 SHA256 算了 3 遍"（StoreBytes 逐对象 /
 // Flush 整条记录 / IndexPacked 逐对象校验），并量化分配、拷贝、DB、JSON、Flush。
@@ -2948,6 +2962,296 @@ struct DiskPrefixV4Store::Impl {
     // Rebuild sets this flag; live-log writers then fail closed.
     bool appendBlocked = false;
 
+    // ===== Segmented log (DESIGN-v3-segments C1-C5; FASTLLM_PREFIX_V4_SEGMENTS=1) =====
+    // Kafka layout: one file per segment, named by the global byte offset of its first byte
+    // (Kafka 4.1.0 LogFileUtils.java:102-108, 20 digits); lookup = floor of the offset
+    // (LogSegments.java:210-221). Every offset stored in the catalog or in a COMMIT stays global.
+    bool segmented = false;
+    uint64_t segmentBytes = 1ull << 30;
+    struct SegmentInfo { fs::path path; uint64_t size = 0; };
+    mutable std::mutex segmentsMutex;          // readers resolve offsets while the actor appends/unlinks
+    std::map<uint64_t, SegmentInfo> segments;  // base -> file
+    bool segmentHoldRoll = false;              // C2: PREPARE..COMMIT never straddle two segments
+    bool segmentDeletionAppend = false;        // C5: ERASE/kv records of a deletion use the deletion budget
+    uint64_t segmentsUnlinked = 0;
+
+    fs::path SegmentPath(uint64_t base) const {
+        char name[64];
+        std::snprintf(name, sizeof(name), "seg-%020llu.log", (unsigned long long)base);
+        return root / name;
+    }
+    // Port of v3 ContainerIds (c0b93854 :864-876): strict name parse, regular file, no symlink.
+    bool ListSegments(std::string &error) {
+        std::map<uint64_t, SegmentInfo> found;
+        std::error_code listError;
+        for (const auto &entry : fs::directory_iterator(root, listError)) {
+            const std::string name = entry.path().filename().string();
+            if (name.size() != 28 || name.compare(0, 4, "seg-") != 0 || name.compare(24, 4, ".log") != 0) continue;
+            const std::string digits = name.substr(4, 20);
+            if (digits.find_first_not_of("0123456789") != std::string::npos) continue;
+            if (entry.is_symlink() || !entry.is_regular_file()) { error = "v4_segment_type"; return false; }
+            const uint64_t base = std::stoull(digits);
+            if (SegmentPath(base).filename() != entry.path().filename()) continue;
+            std::error_code sizeError;
+            const uint64_t size = uint64_t(fs::file_size(entry.path(), sizeError));
+            if (sizeError) { error = "v4_segment_stat"; return false; }
+            found[base] = SegmentInfo{entry.path(), size};
+        }
+        if (listError) { error = "v4_segment_list"; return false; }
+        std::lock_guard<std::mutex> lock(segmentsMutex);
+        segments.swap(found);
+        return true;
+    }
+    uint64_t SegmentEndOffset() const {
+        std::lock_guard<std::mutex> lock(segmentsMutex);
+        if (segments.empty()) return 0;
+        return segments.rbegin()->first + segments.rbegin()->second.size;
+    }
+    // v3 PhysicalBytes (c0b93854 :998-1003): sum over all files.
+    uint64_t SegmentPhysicalBytes() const {
+        std::lock_guard<std::mutex> lock(segmentsMutex);
+        uint64_t total = 0;
+        for (const auto &entry : segments) total += entry.second.size;
+        return total;
+    }
+    // Global offset -> (file, local offset). Flag off: the single control.log.
+    bool LogLocation(uint64_t global, fs::path &path, uint64_t &local, std::string &error) const {
+        if (!segmented) { path = logPath; local = global; return true; }
+        std::lock_guard<std::mutex> lock(segmentsMutex);
+        auto it = segments.upper_bound(global);
+        if (it == segments.begin()) { error = "v4_segment_deleted"; return false; }
+        --it;
+        if (global >= it->first + it->second.size) { error = "v4_segment_range"; return false; }
+        path = it->second.path;
+        local = global - it->first;
+        return true;
+    }
+    // New empty segment at the current end (v3 NewContainer :1011-1023 without the v3 header:
+    // the v4 record format is unchanged). Caller holds segmentsMutex.
+    bool RollSegmentLocked(std::string &error) {
+        const uint64_t next = segments.empty() ? 0
+            : segments.rbegin()->first + segments.rbegin()->second.size;
+        if (segments.count(next)) return true;   // the last segment is still empty
+        const fs::path created = SegmentPath(next);
+        const int fd = open(created.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        if (fd < 0) { error = "v4_segment_create"; return false; }
+        const bool synced = fdatasync(fd) == 0;
+        close(fd);
+        if (!synced) { error = "v4_segment_sync"; return false; }
+        SyncDirectory(root);
+        segments[next] = SegmentInfo{created, 0};
+        std::fprintf(stderr, "[Prefix SSD] v4 segment-rolled: base=%llu segments=%zu segment_bytes=%llu.\n",
+                     (unsigned long long)next, segments.size(), (unsigned long long)segmentBytes);
+        return true;
+    }
+    // C2: append to the newest segment; roll first when the record does not fit (v3 ActiveContainer
+    // :1048-1072, Kafka shouldRoll). Quota gate as AppendLiveRecord, except deletion records (C5 step 2,
+    // v3 deletion budget :1527-1546).
+    bool AppendSegmentRecord(uint32_t type, uint64_t recordSequence, const std::string &payload,
+                             uint64_t *outOffset, std::string &error) {
+        const uint64_t physical = RecordPhysicalBytes(payload.size());
+        if (!segmentDeletionAppend && quota > 0 && Add(SegmentPhysicalBytes(), physical) > quota) {
+            error = "capacity_unavailable";
+            return false;
+        }
+        uint64_t base = 0;
+        fs::path path;
+        {
+            std::lock_guard<std::mutex> lock(segmentsMutex);
+            bool roll = segments.empty();
+            if (!roll && !segmentHoldRoll) {
+                const auto &last = segments.rbegin()->second;
+                roll = last.size > 0 && Add(last.size, physical) > segmentBytes;
+            }
+            if (roll && !RollSegmentLocked(error)) return false;
+            base = segments.rbegin()->first;
+            path = segments.rbegin()->second.path;
+        }
+        uint64_t local = 0;
+        const bool ok = AppendRecordToFile(path.string(), type, recordSequence, payload, &local, error);
+        if (!ok && error == "v4_control_rollback") {
+            appendBlocked = true;
+            SetMeta("append_blocked", "1");
+        }
+        std::error_code sizeError;
+        const uint64_t now = uint64_t(fs::file_size(path, sizeError));
+        {
+            std::lock_guard<std::mutex> lock(segmentsMutex);
+            auto it = segments.find(base);
+            if (it != segments.end() && !sizeError) it->second.size = now;
+        }
+        if (ok && outOffset != nullptr) *outOffset = base + local;
+        return ok;
+    }
+    // C5: delete the oldest whole segment (Kafka retention order, UnifiedLog.java:1847-1889:
+    // catalog first, file last). No copy-forward (user 2026-11-06): every live root that reaches
+    // the segment is erased with it. Never waits: a pinned / vetoed / leased dependent -> false
+    // (LMCache local_disk_backend.py:399-417). Actor thread only.
+    bool ReclaimOldestSegment(std::string &reason) {
+        const uint64_t startNs = NowNs();
+        uint64_t base = 0, size = 0;
+        fs::path path;
+        {
+            std::lock_guard<std::mutex> lock(segmentsMutex);
+            if (segments.empty()) { reason = "no_segment"; return false; }
+            if (segments.size() == 1) {
+                if (segments.begin()->second.size == 0) { reason = "empty_store"; return false; }
+                std::string rollError;
+                if (!RollSegmentLocked(rollError)) { reason = rollError; return false; }
+            }
+            base = segments.begin()->first;
+            size = segments.begin()->second.size;
+            path = segments.begin()->second.path;
+        }
+        const uint64_t end = base + size;
+        // 1. Read-only walk of all live roots (the actor is the only writer).
+        struct Dependent { std::string identity, key; };
+        std::vector<Dependent> dependents;
+        size_t walked = 0;
+        {
+            struct LiveRow { std::string identity, key, root; };
+            std::vector<LiveRow> live;
+            {
+                Statement roots(database->value,
+                                "SELECT identity,key,root FROM roots WHERE live=1 "
+                                "ORDER BY sequence ASC, identity ASC, key ASC");
+                while (roots.Row()) live.push_back(LiveRow{roots.Text(0), roots.Text(1), roots.Text(2)});
+            }
+            for (const auto &row : live) {
+                ++walked;
+                std::set<std::string> reachable;
+                std::string walkError;
+                bool hit = false;
+                if (!ReachableFromRoot(row.root, reachable, walkError)) {
+                    hit = true;   // unreadable root: it cannot be restored; retire it with the segment
+                } else {
+                    std::vector<std::string> hashes(reachable.begin(), reachable.end());
+                    std::vector<uint64_t> offsets;
+                    std::vector<uint8_t> found;
+                    ObjectOffsets(hashes, &offsets, &found);
+                    for (size_t i = 0; i < hashes.size() && !hit; ++i)
+                        hit = found[i] && offsets[i] >= base && offsets[i] < end;
+                }
+                if (hit) dependents.push_back({row.identity, row.key});
+            }
+        }
+        const uint64_t walkNs = NowNs() - startNs;
+        // kv rows are re-appended in step 3; bound them before any ERASE so a deletion can never grow
+        // the store (dsh 35 B R1). Production kv = identity/hints/cost keys, hints capped at 8 MiB.
+        {
+            Statement kvBytes(database->value, "SELECT COALESCE(SUM(LENGTH(key)+LENGTH(value)),0) FROM kv");
+            const uint64_t total = kvBytes.Row() ? uint64_t(kvBytes.Number(0)) : 0;
+            if (total > segmentBytes / 4) { reason = "kv_too_large"; return false; }
+        }
+        // 2. Retire the dependents atomically w.r.t. new pins (same rule as admission).
+        std::vector<std::pair<std::string, std::string>> erased;
+        bool complete = true;
+        {
+            std::lock_guard<std::mutex> pinLock(pins->mutex);
+            std::vector<std::unique_ptr<Lease>> leases;
+            for (const auto &dependent : dependents) {
+                if (IsPinnedLocked(dependent.key, dependent.identity)) { reason = "pinned"; return false; }
+                if (!ReclaimAllowed(dependent.key, dependent.identity)) { reason = "reclaim_veto"; return false; }
+                try {
+                    leases.emplace_back(new Lease(RootLeasePath(dependent.key, dependent.identity),
+                                                  LOCK_EX | LOCK_NB));
+                } catch (const std::exception &) { reason = "root_lease_busy"; return false; }
+            }
+            segmentDeletionAppend = true;
+            struct ResetFlag { bool &flag; ~ResetFlag() { flag = false; } } resetFlag{segmentDeletionAppend};
+            for (const auto &dependent : dependents) {
+                prefix_v4::EraseRecord erase;
+                erase.sequence = sequence + 1;
+                erase.key = dependent.key;
+                erase.identity = dependent.identity;
+                const std::vector<char> eraseBytes = EncodeErase(erase);
+                std::string appendError;
+                if (!AppendLiveRecord(kRecordErase, ++sequence,
+                                      std::string(eraseBytes.data(), eraseBytes.size()), nullptr,
+                                      appendError)) {
+                    --sequence;
+                    reason = "erase_append:" + appendError;
+                    complete = false;
+                    break;
+                }
+                Statement retire(database->value, "UPDATE roots SET live=0 WHERE identity=? AND key=?");
+                retire.Text(1, dependent.identity); retire.Text(2, dependent.key); retire.Run();
+                erased.emplace_back(dependent.key, dependent.identity);
+            }
+            if (!erased.empty()) {
+                SetMeta("sequence", std::to_string(sequence));
+                RefreshLogWatermark();
+            }
+        }
+        for (const auto &entry : erased) NotifyCheckpointErased(entry.first, entry.second);
+        if (!complete) return false;
+        // 3. kv values may have their only record in this segment: carry them forward the way
+        //    CompactLocked does (aed65017 :8595-8607). Checkpoint descriptors need no copy: a
+        //    descriptor in this segment belongs to a root committed here, which step 2 erased.
+        size_t kvRewritten = 0;
+        {
+            std::vector<std::pair<std::string, std::string>> rows;
+            {
+                Statement entries(database->value, "SELECT key,value FROM kv");
+                while (entries.Row()) rows.emplace_back(entries.Text(0), entries.Text(1));
+            }
+            segmentDeletionAppend = true;
+            struct ResetFlag { bool &flag; ~ResetFlag() { flag = false; } } resetFlag{segmentDeletionAppend};
+            for (const auto &row : rows) {
+                prefix_v4::MetadataRecord record;
+                record.sequence = sequence + 1;
+                record.key = "kv:" + row.first;
+                record.value = row.second;
+                const std::vector<char> payload = EncodeMetadata(record);
+                std::string appendError;
+                if (!AppendLiveRecord(kRecordMetadata, ++sequence,
+                                      std::string(payload.data(), payload.size()), nullptr, appendError)) {
+                    --sequence;
+                    reason = "kv_append:" + appendError;
+                    return false;
+                }
+                ++kvRewritten;
+            }
+            if (kvRewritten != 0) {
+                SetMeta("sequence", std::to_string(sequence));
+                RefreshLogWatermark();
+            }
+        }
+        // 4. Catalog first (Kafka advances logStartOffset before deleting files).
+        {
+            Transaction transaction(*database);
+            Statement blocks(database->value,
+                             "DELETE FROM blocks WHERE object_hash IN "
+                             "(SELECT hash FROM objects WHERE offset>=? AND offset<?)");
+            blocks.Number(1, base); blocks.Number(2, end); blocks.Run();
+            Statement rows(database->value, "DELETE FROM objects WHERE offset>=? AND offset<?");
+            rows.Number(1, base); rows.Number(2, end); rows.Run();
+            transaction.Commit();
+        }
+        // 5. Unlink the whole file (v3 DropUnreferenced :1383-1406). An fd already open keeps
+        //    reading the old bytes (they never change); a reader resolving later gets
+        //    v4_segment_deleted (fail closed, never other bytes: base offsets are never reused).
+        if (unlink(path.c_str()) != 0 && errno != ENOENT) { reason = "unlink_failed"; return false; }
+        SyncDirectory(root);
+        {
+            std::lock_guard<std::mutex> lock(segmentsMutex);
+            segments.erase(base);
+        }
+        ++segmentsUnlinked;
+        fastAdmissionStale = true;
+        V4InvalidateRecordCache();
+        std::fprintf(stderr,
+                     "[Prefix SSD] v4 segment-unlinked: base=%llu bytes=%llu roots_walked=%zu "
+                     "roots_erased=%zu kv_rewritten=%zu walk_ms=%.1f total_ms=%.1f "
+                     "physical_after=%llu quota=%llu segments=%zu unlinked_total=%llu.\n",
+                     (unsigned long long)base, (unsigned long long)size, walked, erased.size(),
+                     kvRewritten, double(walkNs) / 1e6, double(NowNs() - startNs) / 1e6,
+                     (unsigned long long)SegmentPhysicalBytes(), (unsigned long long)quota,
+                     segments.size(), (unsigned long long)segmentsUnlinked);
+        std::fflush(stderr);
+        return true;
+    }
+
     static std::string PinKey(const std::string &key, const std::string &identity) {
         return identity + "\n" + key;
     }
@@ -3165,6 +3469,7 @@ struct DiskPrefixV4Store::Impl {
             error = "v4_control_uncommitted_tail";
             return false;
         }
+        if (segmented) return AppendSegmentRecord(type, recordSequence, payload, outOffset, error);
         // Every normal append, including an admission ERASE, must obey the
         // physical quota itself. Higher-level projection is an optimization;
         // this final gate prevents a stale estimate or a record boundary from
@@ -3349,6 +3654,7 @@ struct DiskPrefixV4Store::Impl {
         }
     }
     void RequestCompact() {
+        if (segmented) return;   // DESIGN-v3-segments C7: segment deletion replaces Compact
         // PLAN-v2 Step 1 (default off): no whole-log rewrite while serving. The rewrite holds the
         // lifecycle lock exclusive on the actor and blocks restores, saves and shutdown for its whole run.
         // Saves stay withheld (capacity_unavailable); existing checkpoints keep serving.
@@ -4609,8 +4915,8 @@ struct DiskPrefixV4Store::Impl {
     // 自动从日志重建（这正是修复③要抓的窗口）。
     void RefreshLogWatermark() {
         std::error_code sizeError;
-        const uint64_t logBytes = fs::exists(logPath)
-            ? uint64_t(fs::file_size(logPath, sizeError)) : 0;
+        const uint64_t logBytes = segmented ? SegmentEndOffset() : (fs::exists(logPath)
+            ? uint64_t(fs::file_size(logPath, sizeError)) : 0);
         if (!sizeError) SetMeta("log_bytes", std::to_string(logBytes));
     }
     std::string GetMeta(const std::string &key) {
@@ -4633,7 +4939,10 @@ struct DiskPrefixV4Store::Impl {
         // 根因修复（2026-10-04，用户批准）：改用记录级读缓存——同一条 16 MiB 记录内的多个
         // 对象不再各自 open+pread+整条 SHA-256（实测自检 58 检查点累计 rchar ≈220 GB，而库
         // 实际只有 ~11 GB）。语义完全不变：仍校验记录摘要与对象摘要。
-        const std::string *payloadPtr = V4ReadRecordCached(logPath, query.Number(2), error);
+        fs::path recordPath;
+        uint64_t recordOffset = 0;
+        if (!LogLocation(uint64_t(query.Number(2)), recordPath, recordOffset, error)) return false;
+        const std::string *payloadPtr = V4ReadRecordCached(recordPath, recordOffset, error);
         if (payloadPtr == nullptr) return false;
         return ExtractObjectFromPayload(*payloadPtr, hash, out, error);
     }
@@ -4722,7 +5031,10 @@ struct DiskPrefixV4Store::Impl {
     // 读一条记录并校验记录摘要；不经过 thread_local 16 槽缓存，避免每个 worker 常驻多份记录。
     bool ReadRecordForLoad(uint64_t offset, std::string &payload, std::string &error) const {
         prefix_v4::RecordHeader header;
-        return V4ReadRecord(logPath, offset, header, payload, error);
+        fs::path recordPath;
+        uint64_t recordOffset = 0;
+        if (!LogLocation(offset, recordPath, recordOffset, error)) return false;
+        return V4ReadRecord(recordPath, recordOffset, header, payload, error);
     }
     bool IsPending(const std::string &hash) {
         // 写路径并发化（2026-10-02）：改用与 pendingObjects 同步维护的哈希索引，
@@ -4960,6 +5272,7 @@ struct DiskPrefixV4Store::Impl {
     // 大小；S2-5b 分段落盘时改成各段求和。只读测量，不做读侧收尾（收尾不改变当前文件
     // 大小，且在 actor 线程上收尾会自锁）。
     uint64_t PhysicalBytes() const {
+        if (segmented) return SegmentPhysicalBytes();
         std::error_code sizeError;
         if (!fs::exists(logPath, sizeError)) return 0;
         const uint64_t bytes = uint64_t(fs::file_size(logPath, sizeError));
@@ -5063,6 +5376,28 @@ std::unique_ptr<DiskPrefixV4Store> DiskPrefixV4Store::Open(const std::string &pr
     impl->quota = quotaBytes;
     try {
         PrivateDirectory(impl->root);
+        impl->segmented = V4SegmentsEnv();
+        impl->segmentBytes = V4SegmentBytesEnv();
+        {
+            std::string segmentError;
+            if (!impl->ListSegments(segmentError)) { error = segmentError; return nullptr; }
+            std::error_code legacyError;
+            const bool legacy = fs::exists(impl->logPath, legacyError);
+            // DESIGN-v3-segments section 7 (user 2026-11-06): no legacy store support.
+            if (impl->segmented && legacy) { error = "v4_segments_legacy_store"; return nullptr; }
+            // A flag-off build must never read a segmented store as an empty single log.
+            if (!impl->segmented && !impl->segments.empty()) {
+                error = "v4_segments_store_requires_flag";
+                return nullptr;
+            }
+            if (impl->segmented) {
+                std::fprintf(stderr, "[Prefix SSD] v4 segments: on segment_bytes=%llu segments=%zu "
+                                     "physical=%llu quota=%llu.\n",
+                             (unsigned long long)impl->segmentBytes, impl->segments.size(),
+                             (unsigned long long)impl->SegmentPhysicalBytes(),
+                             (unsigned long long)impl->quota);
+            }
+        }
         const fs::path format = impl->root / "FORMAT";
         if (fs::exists(format)) {
             Check(!fs::is_symlink(format) && ReadText(format) == kFormatText,
@@ -5142,8 +5477,8 @@ std::unique_ptr<DiskPrefixV4Store> DiskPrefixV4Store::Open(const std::string &pr
             try { watermarkBytes = std::stoull(watermark); haveWatermark = true; } catch (...) {}
         }
         std::error_code sizeError;
-        const uint64_t actualLogBytes = fs::exists(impl->logPath)
-            ? uint64_t(fs::file_size(impl->logPath, sizeError)) : 0;
+        const uint64_t actualLogBytes = impl->segmented ? impl->SegmentEndOffset()
+            : (fs::exists(impl->logPath) ? uint64_t(fs::file_size(impl->logPath, sizeError)) : 0);
         const bool projectionBehind =
             haveWatermark && !sizeError && watermarkBytes != actualLogBytes;
         auto store = std::unique_ptr<DiskPrefixV4Store>(new DiskPrefixV4Store(std::move(impl)));
@@ -5376,6 +5711,44 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             // background compactor reclaim its bytes before retrying.
             bool physicalPressure =
                 impl->ProjectedPhysicalBytes(objects, existing, key, checkpointMetadata) > impl->quota;
+            if (impl->segmented && physicalPressure) {
+                // DESIGN-v3-segments C5: free space by deleting the oldest whole segment(s);
+                // never wait (LMCache local_disk_backend.py:399-417).
+                std::string reclaimReason;
+                size_t reclaimedSegments = 0;
+                while (physicalPressure && impl->ReclaimOldestSegment(reclaimReason)) {
+                    ++reclaimedSegments;
+                    // Deleted objects rows changed what this commit must write.
+                    existing.clear();
+                    constexpr size_t kReclaimLookupBatch = 500;
+                    for (size_t first = 0; first < objects.size(); first += kReclaimLookupBatch) {
+                        const size_t count = std::min(kReclaimLookupBatch, objects.size() - first);
+                        std::string sql = "SELECT hash FROM objects WHERE hash IN (";
+                        for (size_t i = 0; i < count; ++i) sql += (i == 0 ? "?" : ",?");
+                        sql += ")";
+                        Statement query(impl->database->value, sql.c_str());
+                        for (size_t i = 0; i < count; ++i) query.Text(int(i + 1), objects[first + i].hash);
+                        while (query.Row()) existing.insert(query.Text(0));
+                    }
+                    incoming = 0;
+                    for (const auto &object : objects) {
+                        if (existing.count(object.hash) || impl->IsPending(object.hash)) continue;
+                        incoming += object.bytes.size() + 128 + 88 + 8;
+                    }
+                    physicalPressure =
+                        impl->ProjectedPhysicalBytes(objects, existing, key, checkpointMetadata) > impl->quota;
+                }
+                if (physicalPressure) {
+                    std::fprintf(stderr,
+                        "[Prefix SSD] v4 segment-reclaim-skipped: reason=%s reclaimed=%zu physical=%llu "
+                        "quota=%llu (save withheld).\n",
+                        reclaimReason.c_str(), reclaimedSegments,
+                        (unsigned long long)impl->PhysicalBytes(), (unsigned long long)impl->quota);
+                    std::fflush(stderr);
+                    error = "capacity_unavailable";
+                    return false;
+                }
+            }
             const bool fastAdmission = V4FastAdmission();
             std::vector<Impl::RootBytesRow> fastRows;
             bool fastRowsReady = false;
@@ -5719,11 +6092,13 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         const std::string prepareText(prepareBytes.data(), prepareBytes.size());
         uint64_t prepareOffset = 0;
         FaultPoint("v4_prepare_before");
+        struct HoldRoll { bool &flag; ~HoldRoll() { flag = false; } } holdRoll{impl->segmentHoldRoll};
         if (!impl->AppendLiveRecord(kRecordManifestPrepare, ++impl->sequence,
                                     prepareText, &prepareOffset, error)) {
             --impl->sequence;
             return false;
         }
+        impl->segmentHoldRoll = impl->segmented;   // released by holdRoll when this commit returns
         FaultPoint("v4_prepare_after");   // PREPARE 已同步但没有 COMMIT → 只能算 UNCOMMITTED_TAIL
         impl->prepareNs += NowNs() - prepareStart;
         // A checkpoint descriptor is durable before the final COMMIT.  If this
@@ -5763,6 +6138,7 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
             --impl->sequence;
             return false;
         }
+        impl->segmentHoldRoll = false;
         FaultPoint("v4_commit_after");   // COMMIT 已同步：重开必须幂等重放（§17.1）
         impl->commitNs += NowNs() - commitStart;
         const uint64_t rootTxStart = NowNs();
@@ -5773,6 +6149,7 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                              "VALUES(?,?,?,?,?,1)");
             upsert.Text(1, identity); upsert.Text(2, key); upsert.Text(3, rootHash);
             upsert.Number(4, impl->sequence); upsert.Number(5, total); upsert.Run();
+            if (impl->segmented) impl->fastAdmissionStale = true;   // DESIGN-v3-segments C9
             if (checkpointMetadata != nullptr) {
                 // S2-4 写入点 1/4（提交路径）：统一走 Impl::InsertCheckpointRow，
                 // 保证 metadata 与 family/kind/length/dtype/provenance/prefix/created
@@ -6971,6 +7348,7 @@ uint64_t DiskPrefixV4Store::PhysicalBytes() const {
 }
 
 bool DiskPrefixV4Store::ObservePhysicalBytes(uint64_t &bytes, std::string &error) const {
+    if (impl->segmented) { bytes = impl->SegmentPhysicalBytes(); error.clear(); return true; }
     std::error_code ec;
     const auto size = fs::file_size(impl->logPath, ec);
     if (ec) {
@@ -7017,7 +7395,11 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
             if (!location.Row()) { readError = "v4_object_missing"; return false; }
             prefix_v4::RecordHeader header;
             std::string payload;
-            if (!V4ReadRecord(impl->logPath, location.Number(0), header, payload, readError)) {
+            fs::path recordPath;
+            uint64_t recordOffset = 0;
+            if (!impl->LogLocation(uint64_t(location.Number(0)), recordPath, recordOffset, readError))
+                return false;
+            if (!V4ReadRecord(recordPath, recordOffset, header, payload, readError)) {
                 return false;
             }
             std::vector<ObjectEntry> entries;
@@ -7073,9 +7455,68 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
             return true;
         };
         prefix_v4::ControlLogReader logReader;
-        if (!logReader.Open(impl->logPath.string(), error)) return false;
         std::vector<ScannedRecord> records;
-        const LogClassification classification = logReader.Scan(records, error);
+        // DESIGN-v3-segments C6: scan segments in base order (Kafka LogLoader); record.offset
+        // becomes global; sequences must keep increasing across files; a torn tail is only
+        // acceptable in the last segment.
+        std::vector<std::unique_ptr<prefix_v4::ControlLogReader>> segmentReaders;
+        std::vector<uint64_t> segmentBases;
+        LogClassification classification = LogClassification::Complete;
+        if (!impl->segmented) {
+            if (!logReader.Open(impl->logPath.string(), error)) return false;
+            classification = logReader.Scan(records, error);
+        } else {
+            if (!impl->ListSegments(error)) return false;
+            std::vector<std::pair<uint64_t, fs::path>> files;
+            {
+                std::lock_guard<std::mutex> lock(impl->segmentsMutex);
+                for (const auto &entry : impl->segments) files.emplace_back(entry.first, entry.second.path);
+            }
+            uint64_t previousSequence = 0;
+            bool havePrevious = false;
+            for (size_t index = 0; index < files.size() &&
+                                   classification != LogClassification::CorruptControl; ++index) {
+                auto reader = std::make_unique<prefix_v4::ControlLogReader>();
+                if (!reader->Open(files[index].second.string(), error)) return false;
+                std::vector<ScannedRecord> part;
+                const LogClassification partClass = reader->Scan(part, error);
+                if (partClass == LogClassification::CorruptControl) {
+                    classification = partClass;
+                    break;
+                }
+                if (partClass == LogClassification::UncommittedTail) {
+                    if (index + 1 != files.size()) {
+                        error = "v4_segment_inner_tail";
+                        classification = LogClassification::CorruptControl;
+                        break;
+                    }
+                    classification = partClass;
+                }
+                for (auto &record : part) {
+                    if (havePrevious && record.header.sequence <= previousSequence) {
+                        error = "v4_control_sequence";
+                        classification = LogClassification::CorruptControl;
+                        break;
+                    }
+                    previousSequence = record.header.sequence;
+                    havePrevious = true;
+                    record.offset += files[index].first;
+                    records.push_back(std::move(record));
+                }
+                segmentBases.push_back(files[index].first);
+                segmentReaders.push_back(std::move(reader));
+            }
+        }
+        auto ReadScannedPayload = [&](const ScannedRecord &record, std::string &out,
+                                      std::string &readError) -> bool {
+            if (!impl->segmented) return logReader.ReadPayload(record, out, readError);
+            auto it = std::upper_bound(segmentBases.begin(), segmentBases.end(), record.offset);
+            if (it == segmentBases.begin()) { readError = "v4_segment_range"; return false; }
+            const size_t index = size_t(it - segmentBases.begin()) - 1;
+            ScannedRecord local = record;
+            local.offset -= segmentBases[index];
+            return segmentReaders[index]->ReadPayload(local, out, readError);
+        };
         // A corrupt control log must never be "repaired" by publishing a subset.
         if (classification == LogClassification::CorruptControl) {
             ++impl->rebuildCorrupt;
@@ -7091,18 +7532,27 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
             // 现在：ScanControlLog 已保证残尾不含任何已 COMMIT 的根 ⇒ 把 control.log 截断到
             // 最后一个完整记录的末尾，成功后清掉 append_blocked，使该目录**重开即自愈**。
             // 保守原则：只有确实截断成功才解除；截断失败或无可截断则维持阻塞（fail-closed）。
+            const bool segmentTail = impl->segmented && !segmentReaders.empty();
+            const uint64_t tailBase = segmentTail ? segmentBases.back() : 0;
+            const fs::path tailPath = segmentTail ? impl->SegmentPath(tailBase) : impl->logPath;
+            const uint64_t tailSize = segmentTail ? segmentReaders.back()->Size() : logReader.Size();
             uint64_t goodEnd = 0;
             for (const auto &record : records) {
-                const uint64_t end = record.offset + record.header.physicalBytes;
+                if (record.offset < tailBase) continue;
+                const uint64_t end = record.offset - tailBase + record.header.physicalBytes;
                 if (end > goodEnd) goodEnd = end;
             }
-            if (goodEnd < logReader.Size()) {
+            if (goodEnd < tailSize) {
                 std::error_code trimError;
-                std::filesystem::resize_file(impl->logPath, goodEnd, trimError);
+                std::filesystem::resize_file(tailPath, goodEnd, trimError);
+                if (!trimError && segmentTail) {
+                    std::string relistError;
+                    if (!impl->ListSegments(relistError)) trimError = std::make_error_code(std::errc::io_error);
+                }
                 if (!trimError) {
                     impl->appendBlocked = false;
                     std::fprintf(stderr, "[Prefix SSD] control log torn tail truncated: %llu -> %llu bytes (append unblocked).\n",
-                                 (unsigned long long)logReader.Size(), (unsigned long long)goodEnd);
+                                 (unsigned long long)tailSize, (unsigned long long)goodEnd);
                 } else {
                     std::fprintf(stderr, "[Prefix SSD] control log truncate failed: %s (append stays blocked).\n",
                                  trimError.message().c_str());
@@ -7117,7 +7567,7 @@ bool DiskPrefixV4Store::RebuildIndexBareLocked(std::string &error) {
         uint64_t maximum = 0;
         for (const auto &record : records) {
             std::string payloadText;
-            if (!logReader.ReadPayload(record, payloadText, error)) return false;
+            if (!ReadScannedPayload(record, payloadText, error)) return false;
             maximum = std::max(maximum, record.header.sequence);
             if (record.header.type == kRecordObjectBatch) {
                 std::vector<ObjectEntry> entries;
@@ -8372,6 +8822,7 @@ bool DiskPrefixV4Store::ExtendObjectLease(const std::shared_ptr<ObjectLease> &le
 }
 
 bool DiskPrefixV4Store::CompactLocked(std::string &error) {
+    if (impl->segmented) { error.clear(); return true; }   // DESIGN-v3-segments C7
     error.clear();
     V4InvalidateRecordCache();   // [P1-a] 压缩会把新文件 rename 到**同一路径** ⇒ 记录缓存必须失效
     if (impl->appendBlocked) {
