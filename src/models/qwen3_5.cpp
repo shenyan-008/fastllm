@@ -838,6 +838,11 @@ namespace fastllm {
     }
 
     // Pack resumed long-prefill rows into one forward, fair share per row.
+    static bool Qwen35RestoreDrainEnabled() {
+        const char *value = std::getenv("FASTLLM_QWEN35_RESTORE_DRAIN");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }
+
     static bool Qwen35ResumePackEnabled() {
         const char *value = std::getenv("FASTLLM_QWEN35_RESUME_PACK");
         return value != nullptr && std::strcmp(value, "1") == 0;
@@ -27634,6 +27639,23 @@ namespace fastllm {
                 }
                 return a.handle < b.handle;
             });
+            // FASTLLM_QWEN35_RESTORE_DRAIN: consume finished SSD reads of every waiting
+            // prompt before any per-row skip rule. Otherwise a skipped row (e.g. text rows
+            // in a round turned resume-off by a media prompt) holds the single read worker
+            // and every later read waits until timeout (stab1 s2). vLLM 83c078d955 records
+            // finished loads every step for every request (scheduler.py:3375-3393) and drains
+            // KV-holding requests first (scheduler.py:1029-1031). Imported pages stay owned
+            // by adoptedGpuOwners until the row is selected.
+            if (Qwen35RestoreDrainEnabled()) {
+                for (const DecodeOrder &order : orders) {
+                    ResponseContext *c = order.context;
+                    if (c == nullptr || c->isEnding) continue;
+                    const bool needsPrefill = (batchPrefillResume || pdMixEnabled) ?
+                        (c->prefillRemain > 0) : (c->preTokens == 0);
+                    if (needsPrefill && model->PersistentPrefixRestorePending(c))
+                        model->PreparePersistentPrefixCache(c);
+                }
+            }
             ResponseContext *pdShortCtx = nullptr;
             if (pdMixEnabled && Qwen35PdShortFirstTokens() > 0) {
                 const int shortTokens = Qwen35PdShortFirstTokens();
