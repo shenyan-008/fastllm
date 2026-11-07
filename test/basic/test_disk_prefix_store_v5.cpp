@@ -694,6 +694,42 @@ static void TestLruAfterRestart(const std::string &base) {
     env.Close();
 }
 
+// A pin protects only the prefix it reads (SGLang lock_ref locks matched nodes): the tail of a pinned
+// file beyond that prefix is still cut by D8, and the pinned bytes stay intact.
+static void TestTrimPinnedPrefix(const std::string &base) {
+    std::mt19937 rng(45);
+    auto a = RandomTokens(rng, 1100), b = RandomTokens(rng, 1100);
+    Env env; env.dir = FreshDir(base, "trim-pinned"); env.Open();
+    Save(env, a, 0); env.Barrier();
+    const uint64_t one = Used(env);
+    env.Close();
+    env.quota = one * 3 / 2; env.Open();
+    auto reader = env.store->BeginRead();
+    Json pinned = reader.Load(KeyOf(a, 512), env.identity);
+    Save(env, b, 0); env.Barrier();
+    auto p = Profile(env);
+    EXPECT(p["trims"].int_value() >= 1, "pinned file tail trimmed: %s", p.dump().c_str());
+    const auto listed = env.Listed();
+    EXPECT(listed.count(KeyOf(a, 512)), "pinned checkpoint kept");
+    EXPECT(!listed.count(KeyOf(a, 1024)), "tail beyond the pinned prefix cut");
+    const auto &kv = pinned["kv"].array_items();
+    bool same = int(kv.size()) == 512 / kPage;
+    for (size_t j = 0; j < kv.size() && same; ++j) {
+        std::string got(kKvBytes, '\0');
+        reader.ReadBytes(kv[j]["chunks"], kKvBytes, [&](size_t off, const char *q, size_t m) { memcpy(&got[off], q, m); });
+        same = got == KvTruth(a, int(j));
+    }
+    for (const char *what : {"linear", "speculative"}) {
+        std::string got(kStateBytes, '\0');
+        reader.ReadBytes(pinned[std::string(what) + "_chunks"], kStateBytes, [&](size_t off, const char *q, size_t m) { memcpy(&got[off], q, m); });
+        same = same && got == StateTruth(a, 512, what);
+    }
+    EXPECT(same, "pinned bytes intact after the tail trim");
+    EXPECT(Used(env) <= env.quota, "I2");
+    EXPECT(SameIndex(env, "trim-pinned"), "index == durable - erased");
+    env.Close();
+}
+
 
 // dsh 第15轮第41批 A/repro-A1.cpp (sealed reproducer, verbatim)
 #include <future>
@@ -1083,6 +1119,7 @@ int main(int argc, char **argv) {
         TestTrimFloorBranch(base);
         TestTrimFaults(base);
         TestLruAfterRestart(base);
+        TestTrimPinnedPrefix(base);
         TestRandomModel(base, seeds);   // property test (I1-I5) with tail truncation on
         std::printf(g_failures ? "FAIL trim failures=%d\n" : "PASS trim\n", g_failures); return g_failures ? 1 : 0; }
     TestMultiTurnSlotsBranch(base);

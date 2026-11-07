@@ -346,6 +346,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         struct timespec mtime{};  // at start-up: seeds the LRU order (newest write = most recent)
         struct ChunkRec { uint64_t offset = 0, total = 0; size_t kvEnd = 0; };
         std::vector<ChunkRec> chunks;   // data chunks in file order; kvEnd = ownKv.size() after it
+        std::multiset<uint64_t> pinExtents;   // byte end each active pin needs in this file (D8)
         int pins = 0, slotPins[2] = {0, 0}, children = 0;
         uint64_t lease = 0;       // writer id, 0 = none
         std::vector<std::shared_ptr<Ckpt>> ckpts;
@@ -634,6 +635,34 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         }
         return floor;
     }
+    // Byte end of every chain file that checkpoint c needs: KV bundles below its count (and below each
+    // child's cut for ancestors), its own data chunk, and its state blobs. A pin protects only this
+    // prefix, as SGLang 8920463c90 radix_cache.py:587-614 locks only the matched nodes, so D8 may still
+    // cut the tail of a pinned file beyond it.
+    // full = the checkpoint value WITH its assembled "kv": every location a Load of it reads is covered.
+    std::vector<std::pair<File *, uint64_t>> PinExtents(const Ckpt &c, const Json &full) const {
+        std::vector<std::pair<File *, uint64_t>> out;
+        std::vector<std::pair<std::string, uint64_t>> refs; CollectRefs(full, refs);
+        uint64_t kvNeeded = c.kvCount;
+        for (File *f = c.file; f; f = f->parent) {
+            uint64_t end = f->header.dataStart;
+            const uint64_t own = kvNeeded > f->header.parentKv ? kvNeeded - f->header.parentKv : 0;
+            if (own > 0)
+                for (const auto &rec : f->chunks)
+                    if (rec.kvEnd >= own) { end = std::max(end, rec.offset + rec.total); break; }
+            if (f == c.file && c.slot < 0)
+                for (const auto &rec : f->chunks)
+                    if (rec.offset == c.chunkOffset) { end = std::max(end, rec.offset + rec.total); break; }
+            for (const auto &r : refs) {
+                const File *owner = nullptr;
+                const BlobLoc *loc = FindBlobFor(c.file, c.slot, r.first, r.second, &owner);
+                if (loc && owner == f && loc->slot < 0) end = std::max(end, loc->offset + loc->bytes);
+            }
+            out.push_back({f, end});
+            kvNeeded = std::min(kvNeeded, f->header.parentKv);
+        }
+        return out;
+    }
     bool EvictOne(const std::set<const File *> &keep, std::string &reason) {
         File *victim = nullptr;
         bool trim = false;
@@ -646,14 +675,15 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
             std::lock_guard<std::mutex> lock(mu);
             for (auto &entry : files) {
                 File *f = entry.second.get();
-                if (keep.count(f) || busy.count(f) || f->pins > 0 || f->slotPins[0] > 0 || f->slotPins[1] > 0 ||
-                    f->lease != 0) continue;
-                const bool whole = f->children == 0 && (!trimEnabled || f->chunks.size() <= 1);
+                if (keep.count(f) || busy.count(f) || f->slotPins[0] > 0 || f->slotPins[1] > 0 || f->lease != 0) continue;
+                if (f->pins > 0 && !trimEnabled) continue;
+                const bool whole = f->children == 0 && f->pins == 0 && (!trimEnabled || f->chunks.size() <= 1);
                 if (!whole && (!trimEnabled || f->chunks.empty())) continue;
                 const uint64_t pri = f->children > 0 ? f->ownTouch : f->lastTouch;
                 if (victim && pri >= victimPri) continue;
                 const uint64_t from = whole ? 0 : f->chunks.back().offset;
                 if (!whole && from < TrimFloor(f)) continue;
+                if (!whole && !f->pinExtents.empty() && from < *f->pinExtents.rbegin()) continue;   // pinned prefix
                 bool allowed = true;
                 if (reclaimPredicate)
                     for (const auto &c : f->ckpts)
@@ -1482,15 +1512,21 @@ bool DiskPrefixV5Store::Load(const std::string &key, const std::string &identity
         // Pin the chain and the slot (sec. 5.3); released when the read session ends.
         std::vector<Impl::File *> chain;
         for (Impl::File *f = c->file; f; f = f->parent) { f->pins++; chain.push_back(f); }
+        const auto extents = impl->PinExtents(*c, value);
+        for (const auto &e : extents) e.first->pinExtents.insert(e.second);
         const int slot = c->slot;
         if (slot >= 0) c->file->slotPins[slot]++;
         std::weak_ptr<Impl> weak = impl;
         Impl::File *home = c->file;
-        held = std::shared_ptr<void>(nullptr, [weak, chain, slot, home](void *) {
+        held = std::shared_ptr<void>(nullptr, [weak, chain, extents, slot, home](void *) {
             auto owner = weak.lock();
             if (!owner) return;
             std::lock_guard<std::mutex> guard(owner->mu);
             for (auto *f : chain) f->pins--;
+            for (const auto &e : extents) {
+                auto it = e.first->pinExtents.find(e.second);
+                if (it != e.first->pinExtents.end()) e.first->pinExtents.erase(it);
+            }
             if (slot >= 0) home->slotPins[slot]--;
         });
         impl->Touch(c->file);

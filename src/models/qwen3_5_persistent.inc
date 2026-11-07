@@ -3238,7 +3238,8 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
         const bool published = writer.CommitTracked(job.key,Json(commitState),true, commitIdentity,
             [expectedIdentity = commitIdentity, spill = model->pagedSpillState,
              statuses = job.writeStatuses, ledger = prefixLedger, durableRecord, pagedLedger,
-             pagedKey, pagedIdentity, pagedGeneration](bool durable,
+             pagedKey, pagedIdentity, pagedGeneration,
+             exportState = std::weak_ptr<ExportState>(job.state)](bool durable,
                  const DiskPrefixCache::CommitIdentity &callbackIdentity) {
                 if (!(callbackIdentity == expectedIdentity)) {
                     std::fprintf(stderr, "[Prefix SSD] publish-rejected: status=IDENTITY_REJECTED "
@@ -3246,6 +3247,12 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
                                  (unsigned long long)expectedIdentity.requestId);
                     return;
                 }
+                // V5 commits are asynchronous: a skipped/failed commit leaves later checkpoints of
+                // this request pointing at bundles that were never stored (stab4 s2: 59
+                // v5_parent_missing after 5 quota skips). Mark the export state failed so the next
+                // Capture rebuilds it from a stored parent (existing slot->failed -> makeSlot path).
+                if (!durable && RequestHoldEnabled())
+                    if (auto st = exportState.lock()) st->failed = true;
                 // The existing PrepJob already owns all packed state and KV
                 // until durability; no model tensor lifetime extends into actor.
                 Qwen35FinishSpillWrite(spill, statuses, durable);
