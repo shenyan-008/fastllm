@@ -38,5 +38,14 @@ check(env["FASTLLM_PREFIX_V5_TRIM"] == "1", "flag beats env")
 for bad in (["--prefix_cache_v5_read_threads", "0"], ["--prefix_cache_v5_read_threads", "65"], ["--prefix_cache_v5_drain_ms", "0"]):
     try: run(bad); check(False, f"rejects {bad}")
     except ValueError: check(True, f"rejects {bad}")
+# The server path classifies every parsed field (persistent_prefix._execution_record); a new flag that is
+# not classified stops the server at startup (def1, 2026-11-08). Use the real server parser.
+import persistent_prefix as pp  # noqa: E402
+sp = util.make_normal_parser("fastllm", add_help=False); util.add_server_args(sp)
+for argv in ([], ["--prefix_cache_v5", "off", "--prefix_cache_v5_trim", "off", "--prefix_cache_v5_read_threads", "4"]):
+    try:
+        pp._classified(vars(sp.parse_args(["server", "/m"] + argv if False else argv)), "execution"); check(True, f"server fields classified {argv}")
+    except ValueError as e:
+        check(False, f"server fields classified {argv}: {e}")
 print(f"FAILS {fails}")
 sys.exit(1 if fails else 0)
