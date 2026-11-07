@@ -2,6 +2,7 @@
 #include "utils/prefix_cache_logging.h"
 #ifdef FASTLLM_DISK_PREFIX_CACHE
 #include "utils/disk_prefix_format_v4.h"
+#include "utils/disk_prefix_v5.h"
 #include <openssl/evp.h>
 #include "../../third_party/flexkv_ssd/transfer.h"
 #include <deque>
@@ -789,6 +790,9 @@ struct DiskPrefixCache::Impl {
     int ioThreads;
     bool v4Mode = false;
     std::shared_ptr<DiskPrefixV4Store> v4;
+    // FASTLLM_PREFIX_V5=1 (default off): DESIGN-V5-draft3 store behind the same facade.
+    bool v5Mode = false;
+    std::shared_ptr<DiskPrefixV5Store> v5;
     std::shared_ptr<void> eraseObserver;
     std::shared_ptr<void> reclaimPredicate;
     std::shared_ptr<void> corruptRetirePredicate;
@@ -804,6 +808,17 @@ struct DiskPrefixCache::Impl {
         :root(directory),base(root/"v3"),containers(base/"containers"),dbPath(base/"catalog.sqlite3"),
          identity(identity_),family(family_.empty()?identity_:family_),limit(limit_),fileLimit(fileLimit_),
          ioThreads(threads),v4Mode(v4Mode_) {
+        if (DiskPrefixV5Enabled()) {
+            Check(DiskPrefixCache::IsDigest(identity) && DiskPrefixCache::IsDigest(family) && limit>0,
+                  "invalid_cache_config");
+            // V5 has its own root <directory>/v5 (draft3 G7); V4 data is left untouched.
+            v4Mode = false; v5Mode = true;
+            std::string v5Error;
+            v5 = DiskPrefixV5Store::OpenShared(directory, limit, v5Error);
+            Check(v5 != nullptr, v5Error.empty() ? "v5_store_open" : v5Error.c_str());
+            std::fprintf(stderr, "[Prefix SSD V5] enabled: root=%s identity=%s.\n", v5->Root().c_str(), identity.c_str());
+            return;
+        }
         Check(v4Mode, "persistent_cache_v4_required");
         Check(DiskPrefixCache::IsDigest(identity) && DiskPrefixCache::IsDigest(family) &&
               limit>0 && limit<=uint64_t(INT64_MAX) && threads>0 && threads<=64,
@@ -1587,6 +1602,7 @@ struct DiskPrefixCache::WriteSession::State {
     Refs verified,pinsToPublish;
     std::vector<std::pair<std::string,std::string>> v4Chunks;
     std::shared_ptr<DiskPrefixV4Store::ObjectLease> objectLease;
+    std::shared_ptr<DiskPrefixV5Store::Writer> v5Writer;
     explicit State(std::shared_ptr<Impl> owner_):owner(std::move(owner_)) {}
     void Flush();
     void EnsureBudget(uint64_t required);
@@ -1613,6 +1629,7 @@ struct DiskPrefixCache::ReadSession::State {
     // 只有元数据、没有载荷 ⇒ 一旦有人拿它去 ReadMany，必须**当场 fail-closed**，
     // 而不是抛出含义模糊的 invalid_chunk_reference（见 ReadMany 的守卫）。
     bool manifestOnly = false;
+    std::shared_ptr<void> v5Pin;   // keeps the V5 file chain/slot of the last Load alive
     uint64_t read=0;
     Refs allowed;
     // The lifecycle lease makes these bytes immutable. Keep at most four
@@ -1624,7 +1641,7 @@ struct DiskPrefixCache::ReadSession::State {
         // v4 readers acquire short lifecycle/root leases through PinCheckpoint
         // only after resolving a root. Keeping a session-wide lifecycle lock
         // would prevent background Compact indefinitely.
-        if (!owner->v4Mode) {
+        if (!owner->v4Mode && !owner->v5Mode) {
             lease.reset(new Lease(owner->root/".lease", LOCK_SH));
             database.reset(new Database(owner->dbPath));
         }
@@ -1643,10 +1660,12 @@ std::string DiskPrefixCache::Digest(const std::string &value) { return Digest(va
 // [store-profile] 单调快照：与 StoreProfile 同样的字段，但**永不清零**。
 // P3-B（2026-10-01）：把 v4 存储“已受理未持久化”的在途字节暴露给模型侧做主机预算记账。
 uint64_t DiskPrefixCache::InFlightBytes() const {
+    if (impl->v5Mode) return impl->v5->InFlightBytes();
     return (impl->v4Mode && impl->v4) ? impl->v4->InFlightBytes() : 0;
 }
 bool DiskPrefixCache::DrainPending(std::string &error) {
     error.clear();
+    if (impl->v5Mode) return impl->v5->Drain(error);
     if (!impl->v4Mode || !impl->v4) return true;
     return impl->v4->ReapCheckpoint(nullptr, error);
 }
@@ -1654,6 +1673,7 @@ bool DiskPrefixCache::DrainPending(std::string &error) {
 // §保最新、丢最旧（2026-10-01 用户裁定）：把 store 层"取消最老未开工的已受理作业"透到外壳，
 // 供模型层在主机预算不足时先腾额度、再受理最新那笔。非 v4 模式没有该流水线，返回 false。
 bool DiskPrefixCache::CancelOldestPending(uint64_t *freedBytes, std::string &error) {
+    if (impl->v5Mode) return impl->v5->CancelOldestPending(freedBytes, error);
     if (!impl->v4Mode || !impl->v4) {
         error = "v4_not_enabled";
         if (freedBytes != nullptr) *freedBytes = 0;
@@ -1663,6 +1683,7 @@ bool DiskPrefixCache::CancelOldestPending(uint64_t *freedBytes, std::string &err
 }
 
 Json DiskPrefixCache::StorageProfile(bool drain) const {
+    if (impl->v5Mode) return impl->v5->Profile();
     if (!impl->v4Mode || !impl->v4) return Json::object{};
     // Profile() 产出的是 JSON 文本（含缩进），这里解析回对象便于打印数值字段。
     std::string parseError;
@@ -1729,6 +1750,11 @@ DiskPrefixCache::ReadSession::~ReadSession()=default;
 DiskPrefixCache::WriteSession DiskPrefixCache::BeginWrite(uint64_t estimate) {
     Check(impl->healthy,"cache_needs_recovery");
     auto state=std::make_unique<WriteSession::State>(impl);
+    if (impl->v5Mode) {
+        // Bytes stay staged in host memory until Commit (G2); the writer owns the file lease.
+        state->v5Writer = impl->v5->BeginWriter();
+        return WriteSession(std::move(state));
+    }
     // A v4 writer must protect referenced bytes with the same lifecycle file
     // used by Compact, and must not create legacy reservations or lease files.
     if (impl->v4Mode) {
@@ -1777,7 +1803,7 @@ DiskPrefixCache::ReadSession DiskPrefixCache::BeginRead() const {
 // **不再重算摘要**（结果只能由 HashPackPool 构造，调用方无法伪造 hash）。
 Json::array DiskPrefixCache::WriteSession::StoreVerified(prefix_write::HashedChunk &&chunk) {
     Check(state && state->owner->healthy,"closed_write_session");
-    Check(state->owner->v4Mode,"store_verified_requires_v4");
+    Check(state->owner->v4Mode || state->owner->v5Mode,"store_verified_requires_v4");
     std::string digest;
     std::string payload;
     Check(chunk.Take(digest,payload),"store_verified_invalid_chunk");
@@ -1797,7 +1823,7 @@ Json::array DiskPrefixCache::WriteSession::StoreVerified(prefix_write::HashedChu
 Json::array DiskPrefixCache::WriteSession::StoreBytes(size_t bytes,
         const std::function<void(size_t,char *,size_t)> &read,const Json &previous) {
     Check(state && state->owner->healthy,"closed_write_session"); (void)previous;
-    if (state->owner->v4Mode) {
+    if (state->owner->v4Mode || state->owner->v5Mode) {
         Json::array chunks;
         for (size_t offset=0;offset<bytes;) {
             const size_t count=std::min<size_t>(ChunkBytes,bytes-offset);
@@ -1902,7 +1928,7 @@ void DiskPrefixCache::WriteSession::State::EnsureBudget(uint64_t required) {
     }
 }
 void DiskPrefixCache::WriteSession::State::Flush() {
-    if (owner->v4Mode) return;
+    if (owner->v4Mode || owner->v5Mode) return;
     if (pending.empty()) return;
     Check(owner->healthy,"cache_needs_recovery");
     const auto tFlush=std::chrono::steady_clock::now();
@@ -1967,6 +1993,16 @@ bool DiskPrefixCache::WriteSession::CommitTracked(const std::string &key,const J
     const std::string kind=value["kind"].is_null()?"prefix":value["kind"].string_value();
     const std::string family=value["family_identity"].is_null()?owner->family:value["family_identity"].string_value();
     Check((kind=="prefix" || kind=="encoder") && IsDigest(family),"invalid_checkpoint_metadata");
+    if (owner->v5Mode) {
+        { Refs validated; CollectRefs(value,validated); }   // same synchronous check as v4
+        std::vector<std::pair<std::string,std::string>> staged;
+        staged.swap(state->v4Chunks);
+        std::string v5Error;
+        if (!owner->v5->Submit(state->v5Writer,key,owner->identity,owner->family,value,std::move(staged),
+                               std::move(completion),v5Error))
+            Check(false,v5Error.empty()?"v5_commit_submit_failed":v5Error.c_str());
+        return true;
+    }
     if (owner->v4Mode) {
         // §⑥ 备菜流水线（2026-09-30）：请求线程不再做"提交前准备"（实测每检查点约
         // 251.7 ms：状态正文序列化 229.6 + 引用遍历 15.0 + 摘要 7.1；连同描述符构造/
@@ -2059,6 +2095,17 @@ Json DiskPrefixCache::ReadSession::LoadInternal(const std::string &key,const std
     Check(state && IsDigest(key),"closed_read_session");
     const auto id=sourceIdentity.empty()?state->owner->identity:sourceIdentity;
     Check(IsDigest(id),"invalid_checkpoint_identity");
+    if (state->owner->v5Mode) {
+        // Only durable checkpoints are indexed, so publishedOnly holds by construction.
+        (void)publishedOnly;
+        state->v4Objects.clear();
+        state->manifestOnly = manifestOnly;
+        state->v5Pin.reset();
+        Json value; std::string v5Error;
+        if (!state->owner->v5->Load(key,id,manifestOnly,value,&state->v4Objects,state->v5Pin,v5Error,progress))
+            Check(false,v5Error.empty()?"v4_root_missing":v5Error.c_str());
+        return value;
+    }
     if (state->owner->v4Mode) {
         std::string leaseError;
         std::shared_ptr<void> checkpointLease =
@@ -2166,7 +2213,7 @@ void DiskPrefixCache::ReadSession::ReadBytes(const Json &chunks,size_t expected,
     ReadMany({Request{chunks,expected,write}});
 }
 void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) {
-    if (state && state->owner->v4Mode) {
+    if (state && (state->owner->v4Mode || state->owner->v5Mode)) {
         // B1（2026-10-05，用户批准）：**清单-only 会话没有载荷**，用它取字节是编程错误。
         // 当场 fail-closed 并给出直白理由，而不是落到下面 invalid_chunk_reference 那种
         // "看着像库坏了"的报错。合法用法只有一种：`Load`（全量）之后才 `ReadMany`。
@@ -2395,6 +2442,7 @@ uint64_t DiskPrefixCache::ReadSession::LoadedBytesCount() const {
 
 std::vector<int> DiskPrefixCache::CheckpointLengths(const std::string &family,int maximum,const std::string &kind,bool publishedOnly) const {
     Check(IsDigest(family) && maximum>=0 && (kind=="prefix" || kind=="encoder"),"invalid_checkpoint_query");
+    if (impl->v5Mode) return impl->v5->CheckpointLengths(family,maximum,kind);
     if (impl->v4Mode) {
         // S2-4：v4 此前走 ListCheckpoints 的“全表遍历 + 逐条 Json::parse”。改为与 v3
         // 同款的 SQL 过滤（DISTINCT length + kind/family 索引 + JOIN roots 限定 live）。
@@ -2409,6 +2457,20 @@ std::vector<DiskPrefixCache::Checkpoint> DiskPrefixCache::ListCheckpoints(const 
         const std::string &family,int maximum,const std::string &kind,const std::string &prefix) const {
     Check((exact.empty() || IsDigest(exact)) && (family.empty() || IsDigest(family)) && maximum>=0 &&
           (kind=="prefix" || kind=="encoder") && (prefix.empty() || IsDigest(prefix)),"invalid_checkpoint_query");
+    if (impl->v5Mode) {
+        std::vector<Checkpoint> result;
+        for (const auto &row:impl->v5->ListCheckpoints(exact,family,maximum,kind,prefix)) {
+            Checkpoint value;
+            value.key=row.key; value.identity=row.identity;
+            value.familyIdentity=row.familyIdentity; value.kind=row.kind;
+            value.length=row.length; value.kvDtype=row.kvDtype;
+            value.provenance=row.provenance; value.createdNs=row.createdNs;
+            std::string metadataError;
+            value.metadata=Json::parse(row.metadata,metadataError);
+            result.push_back(std::move(value));
+        }
+        return result;
+    }
     if (impl->v4Mode) {
         // S2-4：v4 分支照 v3 模板改走 SQL（描述符的 family/kind/length/dtype/provenance/
         // created/prefix 已投影成列），不再全表遍历 + 逐条 Json::parse。过滤与排序语义与
@@ -2458,6 +2520,20 @@ std::vector<DiskPrefixCache::Checkpoint> DiskPrefixCache::MatchPrefixes(
     for (size_t i = 0; i < prefixes.size(); ++i)
         Check(prefixes[i].first > 0 && IsDigest(prefixes[i].second),"invalid_checkpoint_query");
     if (prefixes.empty()) return std::vector<Checkpoint>();
+    if (impl->v5Mode) {
+        std::vector<Checkpoint> result;
+        for (const auto &row:impl->v5->MatchPrefixes(family,prefixes,kind)) {
+            Checkpoint value;
+            value.key=row.key; value.identity=row.identity;
+            value.familyIdentity=row.familyIdentity; value.kind=row.kind;
+            value.length=row.length; value.kvDtype=row.kvDtype;
+            value.provenance=row.provenance; value.createdNs=row.createdNs;
+            std::string metadataError;
+            value.metadata=Json::parse(row.metadata,metadataError);
+            result.push_back(std::move(value));
+        }
+        return result;
+    }
     if (impl->v4Mode) {
         std::vector<Checkpoint> result;
         for (const auto &row:impl->v4->MatchPrefixes(family,prefixes,kind,publishedOnly)) {
@@ -2495,10 +2571,16 @@ std::vector<DiskPrefixCache::Checkpoint> DiskPrefixCache::MatchPrefixes(
     return result;
 }
 void DiskPrefixCache::SelfCheckStorage() {
+    if (impl->v5Mode) { std::string details; impl->v5->SelfCheck(details); return; }
     if (impl->v4Mode && impl->v4) impl->v4->SelfCheck();
 }
 
+int DiskPrefixCache::JunctionLength(const std::vector<std::string> &pageIdentities, int pageLen) const {
+    if (!impl->v5Mode) return 0;
+    return impl->v5->JunctionPages(impl->identity, pageIdentities) * pageLen;
+}
 void DiskPrefixCache::RebuildIndex() {
+    if (impl->v5Mode) return;   // V5 index is derived from the files at start-up (draft3 sec. 7)
     if (impl->v4Mode) {
         std::string error;
         Check(impl->v4->RebuildIndex(error),error.empty()?"v4_rebuild_failed":error.c_str());
@@ -2512,9 +2594,10 @@ void DiskPrefixCache::RebuildIndex() {
       Impl::SetMeta(db,"configured_limit",std::to_string(impl->limit));
       Impl::SetMeta(db,"configured_file_limit",std::to_string(impl->fileLimit)); }
 }
-fs::path DiskPrefixCache::Directory() const { return impl->v4Mode?fs::path(impl->v4->Root()):impl->base; }
+fs::path DiskPrefixCache::Directory() const { if (impl->v5Mode) return fs::path(impl->v5->Root()); return impl->v4Mode?fs::path(impl->v4->Root()):impl->base; }
 void DiskPrefixCache::SetCheckpointEraseCallback(
         std::function<void(const std::string &, const std::string &)> callback) {
+    if (impl->v5Mode) { impl->v5->SetEraseObserver(std::move(callback)); return; }
     if (!impl->v4Mode || !impl->v4) {
         impl->eraseObserver.reset();
         return;
@@ -2523,6 +2606,7 @@ void DiskPrefixCache::SetCheckpointEraseCallback(
         ? impl->v4->ObserveCheckpointErases(std::move(callback)) : nullptr;
 }
 void DiskPrefixCache::SetCheckpointReclaimPredicate(CheckpointReclaimPredicate predicate) {
+    if (impl->v5Mode) { impl->v5->SetReclaimPredicate(std::move(predicate)); return; }
     if (!impl->v4Mode || !impl->v4) {
         impl->reclaimPredicate.reset();
         return;
@@ -2531,6 +2615,7 @@ void DiskPrefixCache::SetCheckpointReclaimPredicate(CheckpointReclaimPredicate p
         ? impl->v4->ObserveCheckpointReclaims(std::move(predicate)) : nullptr;
 }
 void DiskPrefixCache::SetCheckpointCorruptRetirePredicate(CheckpointCorruptRetirePredicate predicate) {
+    if (impl->v5Mode) { impl->v5->SetCorruptRetirePredicate(std::move(predicate)); return; }
     if (!impl->v4Mode || !impl->v4) {
         impl->corruptRetirePredicate.reset();
         return;
@@ -2540,11 +2625,17 @@ void DiskPrefixCache::SetCheckpointCorruptRetirePredicate(CheckpointCorruptRetir
 }
 bool DiskPrefixCache::RetireCorruptCheckpoint(const std::string &key, const std::string &identity,
                                                const std::string &confirmedReason, std::string &error) {
+    if (impl->v5Mode) return impl->v5->RetireCorruptCheckpoint(key, identity, confirmedReason, error);
     if (!impl->v4Mode || !impl->v4) { error = "v4_mode_required"; return false; }
     return impl->v4->RetireCorruptCheckpoint(key, identity, confirmedReason, error);
 }
 void DiskPrefixCache::PutMetadata(const std::string &key,const Json &value) {
     Check(!key.empty() && key.size()<=1024 && value.is_object(),"invalid_cache_metadata");
+    if (impl->v5Mode) {
+        const auto text=MetadataText(value); std::string error;
+        Check(impl->v5->PutMetadata(key,text,error),error.empty()?"v4_metadata_failed":error.c_str());
+        return;
+    }
     if (impl->v4Mode) {
         const auto text=MetadataText(value); std::string error;
         Check(impl->v4->PutMetadata(key,text,error),error.empty()?"v4_metadata_failed":error.c_str());
@@ -2565,6 +2656,12 @@ void DiskPrefixCache::PutMetadata(const std::string &key,const Json &value) {
     impl->Consume(db,writer.state->id,writer.state->remaining,charge);
 }
 Json DiskPrefixCache::GetMetadata(const std::string &key) const {
+    if (impl->v5Mode) {
+        std::string text,error;
+        if (!impl->v5->GetMetadata(key,text,error)) return Json();
+        std::string parseError; const auto parsed=Json::parse(text,parseError);
+        Check(parseError.empty(),"cache_metadata_descriptor"); return parsed;
+    }
     if (impl->v4Mode) {
         std::string text,error;
         if (!impl->v4->GetMetadata(key,text,error)) return Json();
@@ -2578,6 +2675,12 @@ Json DiskPrefixCache::GetMetadata(const std::string &key) const {
     Check(error.empty(),"cache_metadata_descriptor"); return impl->ParseState(db,descriptor);
 }
 Json DiskPrefixCache::CapacityObservation() const {
+    if (impl->v5Mode) {
+        const auto capacity = impl->v5->Capacity();
+        return Json::object{{"state", capacity["phase"].string_value() == "ready" ? "ready" : "capacity_unavailable"},
+                            {"limit_bytes", capacity["limit_bytes"]}, {"physical_bytes", capacity["physical_bytes"]},
+                            {"inflight_bytes", capacity["inflight_bytes"]}, {"accounting", "v5_physical_blocks"}};
+    }
     if (!impl->v4Mode) return Json::object{{"state", "unsupported"}};
     uint64_t physical = 0;
     std::string error;
@@ -2592,6 +2695,7 @@ Json DiskPrefixCache::CapacityObservation() const {
 }
 
 Json DiskPrefixCache::CapacityStatus() const {
+    if (impl->v5Mode) return impl->v5->Capacity();
     if (impl->v4Mode) {
         // S2-5a：physical_bytes 必须是 control.log 的**真实物理占用**（旧实现把 live 当
         // physical 上报，掩盖了日志里已淘汰/未引用对象的垃圾）。同时新增 live_bytes

@@ -15,6 +15,7 @@
 #include "utils/disk_prefix_storage_config.h"
 #include "utils/disk_prefix_write_coordinator.h"
 #include "utils/disk_prefix_format_v4.h"
+#include "utils/disk_prefix_v5.h"
 #endif
 
 #include "qwen3_5.h"
@@ -929,7 +930,18 @@ namespace fastllm {
     static thread_local Qwen35Top2DebugPending qwen35Top2DebugPending;
 #endif
 
+    // V5 junction (FASTLLM_PREFIX_V5=1, draft3 H24/H25): a text prefill chunk that
+    // would cross the branch point ends there, so a checkpoint is captured at it.
+    static int Qwen35JunctionClamp(const ResponseContext *ctx, int scheduled) {
+        if (!fastllm::DiskPrefixV5Enabled() || ctx == nullptr || !ctx->multimodalInput.empty()) return scheduled;
+        const auto found = ctx->intParams.find("qwen35_v5_junction");
+        if (found == ctx->intParams.end() || found->second <= 0) return scheduled;
+        const int begin = ctx->cacheLen + ctx->preTokens;
+        const int junction = found->second;
+        return begin < junction && junction < begin + scheduled ? junction - begin : scheduled;
+    }
     static int Qwen35ChunkTailTokens(const ResponseContext *ctx, int scheduled, int cap) {
+        scheduled = Qwen35JunctionClamp(ctx, scheduled);
         if (!Qwen35ChunkPrefillEnabled() || ctx == nullptr ||
             !ctx->multimodalInput.empty() || ctx->inputTokens <= cap ||
             scheduled != (int)ctx->currentTokens.size()) return scheduled;

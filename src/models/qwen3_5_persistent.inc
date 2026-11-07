@@ -372,6 +372,8 @@ class Qwen35PersistentCache {
         Json adoptContext;
         int adoptLength = 0;
         int length = 0;
+        // V5 (FASTLLM_PREFIX_V5=1): last checkpoint of this prompt; its state goes to a ping-pong slot.
+        bool promptEnd = false;
         std::string hintWallNs;
         bool hintOnly = false;
         // S4：本笔导出的窗口页数（一次 Pick 的页数上界）。0 = 未窗口化（整段一次）。
@@ -2343,6 +2345,7 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
     // existing page/chunk geometry; never discard a completed prefill state.
     const bool checkpoint = true;
     Job job; job.state = state; job.length = length;
+    job.promptEnd = length + fastllm::GetPageLen() > ctx->inputTokens;
     job.request_id = ctx->requestId;
     job.request_state = requestState;
     job.request_generation = requestState ? requestState->generation.load(std::memory_order_acquire) : 0;
@@ -3200,13 +3203,16 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
             job.request_id, job.request_generation, job.page_generation, job.copy_generation,
             job.cache_identity, uint64_t(reinterpret_cast<uintptr_t>(job.owner_lease.get()))};
         Check(commitIdentity.Valid(), "identity_missing");
-        const bool published = writer.CommitTracked(job.key,Json::object{{"kind","prefix"},{"length",job.length},
+        Json::object commitState{{"kind","prefix"},{"length",job.length},
             {"family_identity",family},{"kv_dtype",Dtype(model->kvCacheDataType)},
             {"provenance",state.provenance},{"source",state.source},{"prefix",job.prefix},{"layout",RuntimeLayout()},
             {"kv",state.kv},{"linear",linear},{"linear_bytes",(double)linearBytes},
             {"linear_chunks",linearChunks},{"speculative",speculative},
             {"speculative_bytes",(double)speculativeBytes},
-            {"speculative_chunks",speculativeChunks},{"page_identity",pageIdentity}},true, commitIdentity,
+            {"speculative_chunks",speculativeChunks},{"page_identity",pageIdentity}};
+        // V4 records stay byte-identical: the field exists only when V5 is on.
+        if (fastllm::DiskPrefixV5Enabled()) commitState["v5_prompt_end"] = job.promptEnd;
+        const bool published = writer.CommitTracked(job.key,Json(commitState),true, commitIdentity,
             [expectedIdentity = commitIdentity, spill = model->pagedSpillState,
              statuses = job.writeStatuses, ledger = prefixLedger, durableRecord, pagedLedger,
              pagedKey, pagedIdentity, pagedGeneration](bool durable,
@@ -4296,6 +4302,19 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         for (int candidateLength : lengths)
             if (candidateLength > 0) wanted.push_back({candidateLength,Prefix(ctx,candidateLength)});
         auto candidates = store->MatchPrefixes(family,wanted,"prefix",true);
+        // V5 junction (draft3 sec. 4 step 4, H24/H25): the deepest page shared with ANY
+        // stored conversation. Prefill ends a chunk there so a state is saved at the
+        // branch point (Qwen35JunctionClamp). Text prompts only.
+        if (fastllm::DiskPrefixV5Enabled() && ctx->multimodalPrefixSpans.empty() &&
+            ctx->prefixCachePageKeys.empty()) {
+            const int pageLen = fastllm::GetPageLen();
+            const int limit = ((int)ctx->allTokens.size()-1)/pageLen*pageLen;
+            const int junction = limit > 0 ?
+                store->JunctionLength(ComputePageIdentities(ctx->allTokens,limit,pageLen),pageLen) : 0;
+            ctx->intParams["qwen35_v5_junction"] = junction;
+            if (junction > 0)
+                FastllmEvent("cache", ctx->requestId, "cache_v5_junction", "junction_tokens=%d", junction);
+        }
         diagnosticCatalog.Finish();
         status.lookupMs = std::chrono::duration<double,std::milli>(Clock::now()-lookupBegin).count();
         FastllmEvent("cache", ctx->requestId, "cache_lookup_catalog",

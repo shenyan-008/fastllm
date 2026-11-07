@@ -174,6 +174,9 @@ public:
     // Calling thread must not hold sessions. Reconstructs references from
     // commits and reclaims interrupted writes and unreachable objects.
     void RebuildIndex();
+    // V5 junction (FASTLLM_PREFIX_V5=1): tokens shared with any stored checkpoint,
+    // from per-page chain identities. Always 0 for V4.
+    int JunctionLength(const std::vector<std::string> &pageIdentities, int pageLen) const;
     // 启动自检转发（v4 模式生效）：报告"写了但恢复不了"的检查点。
     void SelfCheckStorage();
     std::filesystem::path Directory() const;

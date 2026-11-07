@@ -242,6 +242,8 @@ set(FASTLLM_CXX_SOURCES src/fastllm.cpp src/device.cpp src/model.cpp src/context
 
 if (OpenSSL_FOUND AND SQLite3_FOUND AND UNIX AND NOT APPLE)
     list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_cache.cpp)
+    # SSD prefix cache V5 (DESIGN-V5-draft3), active only with FASTLLM_PREFIX_V5=1.
+    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_v5.cpp)
     # v4-only storage configuration and capability negotiation.
     list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_storage_config.cpp)
     # v4 记录/对象表/manifest 节点编解码（SSD_CACHE_REWRITE_PLAN.md §10.1/§10.2）
@@ -1127,6 +1129,7 @@ if (UNIT_TEST)
         add_executable(disk_prefix_store_test test/basic/test_disk_prefix_store_v4.cpp
             src/utils/disk_prefix_write_coordinator.cpp
             src/utils/disk_prefix_cache.cpp
+            src/utils/disk_prefix_v5.cpp
             src/utils/disk_prefix_format_v4.cpp
             src/utils/disk_prefix_storage_config.cpp
             third_party/json11/json11.cpp)
@@ -1141,6 +1144,7 @@ if (UNIT_TEST)
         add_executable(disk_prefix_hostlimit_test test/basic/test_disk_prefix_hostlimit.cpp
             src/utils/disk_prefix_write_coordinator.cpp
             src/utils/disk_prefix_cache.cpp
+            src/utils/disk_prefix_v5.cpp
             src/utils/disk_prefix_format_v4.cpp
             src/utils/disk_prefix_storage_config.cpp
             third_party/json11/json11.cpp)
