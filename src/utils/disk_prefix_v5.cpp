@@ -357,7 +357,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         std::string key, identity, family;
         Json value;
         Staged staged;
-        uint64_t bytes = 0;
+        uint64_t bytes = 0, submitNs = 0;
         std::function<void(bool)> completion;
     };
 
@@ -416,7 +416,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
     std::string KvDigest(const File *file, uint64_t count) const {
         Json::array kv; AssembleKv(file, count, kv);
         std::string text;
-        for (const auto &item : kv) { text += item.dump(); text.push_back('\n'); }
+        for (const auto &item : kv) { text += item.dump_compact(); text.push_back('\n'); }
         return Sha256Hex(text);
     }
     const BlobLoc *FindBlob(const File *file, const std::string &digest, const File **owner) const {
@@ -473,7 +473,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         c->value = record["value"];
         c->stateDigest = Sha256Hex(text);
         c->metadata = Json(Json::object{{"state", c->stateDigest}, {"layout", c->value["layout"]},
-                                        {"storage_format", 5}}).dump();
+                                        {"storage_format", 5}}).dump_compact();
         c->file = file; c->slot = slot;
         if (!IsDigest(c->key) || !IsDigest(c->identity) || c->kvCount > file->KvLength()) return false;
         out = c;
@@ -487,7 +487,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
             {"kind", kind}, {"length", length}, {"prefix", job.value["prefix"].string_value()},
             {"provenance", job.value["provenance"].string_value()},
             {"kv_dtype", job.value["kv_dtype"].string_value()},
-            {"created_ns", double(WallNs())}, {"kv_count", double(kvCount)}, {"value", valueNoKv}}).dump();
+            {"created_ns", double(WallNs())}, {"kv_count", double(kvCount)}, {"value", valueNoKv}}).dump_compact();
     }
 
     // ------------------------------------------------------------ disk writes
@@ -692,7 +692,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         }
         uint64_t stateBytes = 0;
         for (const auto &b : stateBlobs) stateBytes += RoundUp(b.payload->size());
-        const std::string tailJson = Json(tail).dump();
+        const std::string tailJson = Json(tail).dump_compact();
         const std::string ckptJson = CkptJson(job, kv.size(), valueNoKv, length, kind);
         const std::string emptyKv = "[]";
 
@@ -931,6 +931,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
             }
             std::string error;
             bool ok = false;
+            const uint64_t startNs = NowNs();
             try { ok = Commit(*job, error); }
             catch (const std::exception &e) { error = e.what(); ok = false; }
             if (!ok && error != "v5_quota_skip" && error != "v5_save_larger_than_quota") {
@@ -940,6 +941,13 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
                 if (error != "v5_parent_missing" && error != "v5_tail_not_staged") {
                     ++drainFailures; if (firstFailure.empty()) firstFailure = error;
                 }
+            }
+            if (ok) {
+                const uint64_t endNs = NowNs();
+                std::fprintf(stderr, "[Prefix SSD V5] durable: key=%s tokens=%d staged_bytes=%llu queue_ms=%.1f commit_ms=%.1f "
+                             "accept_to_durable_ms=%.1f.\n", job->key.c_str(), job->value["length"].int_value(),
+                             (unsigned long long)job->bytes, Ms(startNs - job->submitNs), Ms(endNs - startNs),
+                             Ms(endNs - job->submitNs));
             }
             auto completion = std::move(job->completion);
             {
@@ -1214,6 +1222,7 @@ bool DiskPrefixV5Store::Submit(const std::shared_ptr<Writer> &writer, const std:
     job->writer = writer; job->key = key; job->identity = identity; job->family = family;
     job->value = std::move(state); job->staged = std::move(staged); job->completion = std::move(completion);
     for (const auto &item : job->staged) job->bytes += item.second.size();
+    job->submitNs = NowNs();
     {
         std::lock_guard<std::mutex> lock(impl->mu);
         if (impl->stopping || impl->dead) { error = "v4_actor_stopping"; return false; }
@@ -1230,7 +1239,12 @@ bool DiskPrefixV5Store::Submit(const std::shared_ptr<Writer> &writer, const std:
     return true;
 }
 
-bool DiskPrefixV5Store::Drain(std::string &error) { error.clear(); return impl->DrainBounded(error); }
+bool DiskPrefixV5Store::Drain(std::string &error) {
+    error.clear();
+    const bool ok = impl->DrainBounded(error);
+    std::fprintf(stderr, "[Prefix SSD V5] drain-profile: ok=%d %s\n", ok ? 1 : 0, Profile().dump_compact().c_str());
+    return ok;
+}
 
 bool DiskPrefixV5Store::CancelOldestPending(uint64_t *freedBytes, std::string &error) {
     std::shared_ptr<Impl::Job> job;
