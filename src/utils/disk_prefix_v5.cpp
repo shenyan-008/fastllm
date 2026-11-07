@@ -53,6 +53,7 @@ constexpr uint64_t kSlotBase = 2 * kHeaderBytes;
 constexpr char kHeaderMagic[8] = {'F','L','V','5','H','D','R','1'};
 constexpr char kChunkMagic[8] = {'F','L','V','5','C','H','K','1'};
 constexpr uint32_t kFormatVersion = 1;
+constexpr int kIntervalTokens = 3072;   // draft3 D10
 constexpr size_t kChunkFixed = 64;
 constexpr size_t kEntryBytes = 56;
 const char *kFormatText = "fastllm-prefix-v5 1\n";
@@ -335,7 +336,9 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         int activeHeader = 0;     // index (0/1) of the durable header copy
         File *parent = nullptr;
         std::vector<Json> ownKv;  // own KV bundles, appended in order
-        std::unordered_map<std::string, BlobLoc> blobs;
+        // digest -> every location holding it (data chunks, slot 0, slot 1). A digest may live in
+        // both slots; reusing one slot removes only that slot's locations (dsh 41 A1/B5).
+        std::unordered_map<std::string, std::vector<BlobLoc>> blobs;
         std::vector<std::string> slotDigests[2];
         std::shared_ptr<Ckpt> slotCkpt[2];
         uint64_t chunkSeq = 0, physical = 0, lastTouch = 0;
@@ -374,6 +377,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
     // identity -> page chain hash -> number of indexed checkpoints that contain it
     std::map<std::string, std::unordered_map<std::string, uint32_t>> pageRefs;
     uint64_t usedBytes = 0, otherBytes = 0, touchClock = 0, nextWriter = 1;
+    std::set<const File *> busy;   // target + parent chain of the commit in progress (mu)
     std::deque<std::shared_ptr<Job>> queue;
     std::shared_ptr<Job> active;
     uint64_t inflight = 0;
@@ -423,9 +427,28 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
     const BlobLoc *FindBlob(const File *file, const std::string &digest, const File **owner) const {
         for (const File *f = file; f; f = f->parent) {
             auto it = f->blobs.find(digest);
-            if (it != f->blobs.end()) { if (owner) *owner = f; return &it->second; }
+            if (it != f->blobs.end() && !it->second.empty()) { if (owner) *owner = f; return &it->second.front(); }
         }
         return nullptr;
+    }
+    // Restore lookup: in the checkpoint's file only data chunks or its own (pinned) slot; in
+    // ancestors only data chunks. Never a location in an unpinned slot that a writer may reuse.
+    const BlobLoc *FindBlobFor(const File *file, int homeSlot, const std::string &digest, uint64_t bytes,
+                               const File **owner) const {
+        for (const File *f = file; f; f = f->parent) {
+            auto it = f->blobs.find(digest);
+            if (it == f->blobs.end()) continue;
+            for (const auto &loc : it->second)
+                if (loc.bytes == bytes && (loc.slot < 0 || (f == file && loc.slot == homeSlot))) { if (owner) *owner = f; return &loc; }
+        }
+        return nullptr;
+    }
+    static void DropSlotLocs(File &file, const std::string &digest, int slot) {
+        auto it = file.blobs.find(digest);
+        if (it == file.blobs.end()) return;
+        auto &locs = it->second;
+        locs.erase(std::remove_if(locs.begin(), locs.end(), [slot](const BlobLoc &l) { return l.slot == slot; }), locs.end());
+        if (locs.empty()) file.blobs.erase(it);
     }
     static bool InChain(const File *file, const File *target) {
         for (const File *f = file; f; f = f->parent) if (f == target) return true;
@@ -576,11 +599,15 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
     // whose checkpoints the page ledger allows to erase.
     bool EvictOne(const std::set<const File *> &keep, std::string &reason) {
         File *victim = nullptr;
+        const uint64_t start = NowNs();
+        std::vector<std::shared_ptr<Ckpt>> dropped;
+        std::unique_ptr<File> owned;
         {
+            // Choose and unindex under one lock: PutMetadata may evict from another thread.
             std::lock_guard<std::mutex> lock(mu);
             for (auto &entry : files) {
                 File *f = entry.second.get();
-                if (keep.count(f) || f->children > 0 || f->pins > 0 || f->lease != 0) continue;
+                if (keep.count(f) || busy.count(f) || f->children > 0 || f->pins > 0 || f->lease != 0) continue;
                 bool allowed = true;
                 if (reclaimPredicate)
                     for (const auto &c : f->ckpts)
@@ -589,12 +616,6 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
                 if (!victim || f->lastTouch < victim->lastTouch) victim = f;
             }
             if (!victim) { reason = "v5_nothing_evictable"; return false; }
-        }
-        const uint64_t start = NowNs();
-        std::vector<std::shared_ptr<Ckpt>> dropped;
-        std::unique_ptr<File> owned;
-        {
-            std::lock_guard<std::mutex> lock(mu);
             dropped = victim->ckpts;
             for (const auto &c : dropped) UnindexCkpt(c, false);
             if (victim->parent) victim->parent->children--;
@@ -650,7 +671,9 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         valueFields.erase("kv");
         const Json valueNoKv(valueFields);
         std::vector<std::pair<std::string, uint64_t>> stateRefs; CollectRefs(valueNoKv, stateRefs);
-        const bool promptEnd = job.value["v5_prompt_end"].bool_value();
+        // H21 / D10: a prompt end on the 3072 interval grid is an interval state and stays permanent;
+        // only off-grid prompt ends use the ping-pong slots (dsh 41 B1).
+        const bool promptEnd = job.value["v5_prompt_end"].bool_value() && length % kIntervalTokens != 0;
 
         // ---- choose target file (sec. 4.2) ----
         File *target = nullptr, *parent = nullptr;
@@ -675,7 +698,12 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
                 else parent = owner;
             }
             if (!target) fresh = true;
+            for (const File *f = target ? target : parent; f; f = f->parent) busy.insert(f);
         }
+        struct BusyClear {
+            Impl *impl;
+            ~BusyClear() { std::lock_guard<std::mutex> lock(impl->mu); impl->busy.clear(); }
+        } busyClear{this};
 
         // ---- build chunks ----
         std::vector<Pending> kvBlobs, stateBlobs;
@@ -795,6 +823,19 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         const int openFlags = fresh ? (O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) : (O_RDWR | O_CLOEXEC);
         Fd fd(open(file->path.c_str(), openFlags, 0600));
         if (fd.fd < 0) { error = "v5_open_failed"; return false; }
+        // Any failure after this point (dsh 41 A2/B2): a fresh file that never reached the index is
+        // removed (nothing in it was acknowledged); a file already in the index keeps its committed
+        // state and its physical bytes are recounted, so the quota sees every allocated block.
+        struct FailGuard {
+            Impl *impl; File *file; std::unique_ptr<File> *created; int fd; bool ok = false;
+            ~FailGuard() {
+                if (ok || impl->dead) return;
+                if (*created) { unlink(file->path.c_str()); SyncDir(file->path.parent_path()); return; }
+                const uint64_t phys = PhysicalOfFd(fd);
+                std::lock_guard<std::mutex> lock(impl->mu);
+                impl->usedBytes += phys; impl->usedBytes -= std::min(impl->usedBytes, file->physical); file->physical = phys;
+            }
+        } failGuard{this, file, &created, fd.fd};
         Header next = file->header;
         const uint64_t oldCommitted = file->header.committed;
         ChunkImage dataImage;
@@ -833,9 +874,9 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
                 file->chunkSeq++;
                 for (const auto &bundle : tail) file->ownKv.push_back(bundle);
                 for (size_t i = 0; i < dataImage.blobs.size(); ++i)
-                    file->blobs[dataImage.blobs[i].digest] =
+                    file->blobs[dataImage.blobs[i].digest].push_back(
                         BlobLoc{oldCommitted + dataImage.rel[i], dataImage.blobs[i].payload->size(),
-                                Crc32c(dataImage.blobs[i].payload->data(), dataImage.blobs[i].payload->size()), -1};
+                                Crc32c(dataImage.blobs[i].payload->data(), dataImage.blobs[i].payload->size()), -1});
             }
         };
         std::shared_ptr<Ckpt> record;
@@ -863,7 +904,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
             {
                 std::lock_guard<std::mutex> lock(mu);
                 if (displaced) { UnindexCkpt(displaced, false); file->slotCkpt[useSlot].reset(); }
-                for (const auto &d : file->slotDigests[useSlot]) file->blobs.erase(d);
+                for (const auto &d : file->slotDigests[useSlot]) DropSlotLocs(*file, d, useSlot);
                 file->slotDigests[useSlot].clear();
             }
             if (displaced && !displaced->retired && eraseObserver) {
@@ -899,9 +940,9 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
                 if (parent) ++counters.branches;
             }
             for (size_t i = 0; i < slotImage.blobs.size(); ++i) {
-                file->blobs[slotImage.blobs[i].digest] =
+                file->blobs[slotImage.blobs[i].digest].push_back(
                     BlobLoc{slotOffset + slotImage.rel[i], slotImage.blobs[i].payload->size(),
-                            Crc32c(slotImage.blobs[i].payload->data(), slotImage.blobs[i].payload->size()), useSlot};
+                            Crc32c(slotImage.blobs[i].payload->data(), slotImage.blobs[i].payload->size()), useSlot});
                 file->slotDigests[useSlot].push_back(slotImage.blobs[i].digest);
             }
             ParseCkpt(ckptJson, file, useSlot, record);
@@ -913,6 +954,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
             const uint64_t phys = PhysicalOfFd(fd.fd);
             usedBytes += phys; usedBytes -= std::min(usedBytes, file->physical); file->physical = phys;
         }
+        failGuard.ok = true;
         std::lock_guard<std::mutex> lock(mu);
         const uint64_t ns = NowNs() - commitStart;
         ++counters.commits; counters.commitBytes += needed; counters.durableNs += ns;
@@ -1028,9 +1070,9 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
             std::unique_ptr<File> file(new File());
             std::string why;
             if (!LoadFile(path, *file, why)) {
-                if (why == "open") {   // not ours to judge: count, never serve, never delete
+                if (why == "open" || why == "unknown_version") {   // not ours to judge: count, never serve, never delete
                     otherBytes += PhysicalOf(path);
-                    std::fprintf(stderr, "[Prefix SSD V5] startup-skip: file=%s reason=open.\n", path.c_str());
+                    std::fprintf(stderr, "[Prefix SSD V5] startup-skip: file=%s reason=%s.\n", path.c_str(), why.c_str());
                     continue;
                 }
                 ++counters.startupDropped;
@@ -1106,12 +1148,16 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
     bool LoadFile(const fs::path &path, File &file, std::string &why) {
         Fd fd(open(path.c_str(), O_RDWR | O_CLOEXEC));
         if (fd.fd < 0) { why = "open"; return false; }
-        Header h[2]; bool valid[2] = {false, false};
+        Header h[2]; bool valid[2] = {false, false}, otherVersion = false;
         for (int i = 0; i < 2; ++i) {
             std::string bytes(kHeaderBytes, '\0');
-            valid[i] = PreadAll(fd.fd, &bytes[0], kHeaderBytes, uint64_t(i) * kHeaderBytes) && DecodeHeader(bytes, h[i]);
+            const bool read = PreadAll(fd.fd, &bytes[0], kHeaderBytes, uint64_t(i) * kHeaderBytes);
+            valid[i] = read && DecodeHeader(bytes, h[i]);
+            // C5 / dsh 41 A4,B3: a V5-family header of another format version is counted, never
+            // served and never deleted.
+            if (read && memcmp(bytes.data(), kHeaderMagic, 7) == 0 && Get32(bytes, 8) != kFormatVersion) otherVersion = true;
         }
-        if (!valid[0] && !valid[1]) { why = "no_valid_header"; return false; }
+        if (!valid[0] && !valid[1]) { why = otherVersion ? "unknown_version" : "no_valid_header"; return false; }
         const int pick = (valid[0] && (!valid[1] || h[0].generation > h[1].generation)) ? 0 : 1;
         file.header = h[pick]; file.activeHeader = pick;
         file.inc = file.header.incarnation; file.identity = file.header.identity; file.path = path;
@@ -1141,7 +1187,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
                 break;
             }
             for (const auto &bundle : kv.array_items()) file.ownKv.push_back(bundle);
-            for (const auto &e : chunk.entries) file.blobs[e.digest] = BlobLoc{offset + e.rel, e.bytes, e.crc, -1};
+            for (const auto &e : chunk.entries) file.blobs[e.digest].push_back(BlobLoc{offset + e.rel, e.bytes, e.crc, -1});
             file.chunkSeq = chunk.sequence;
             if (!chunk.ckptJson.empty() && ParseCkpt(chunk.ckptJson, &file, -1, c)) file.ckpts.push_back(c);
             offset += chunk.total;
@@ -1155,7 +1201,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
                 chunk.incarnation == file.inc && chunk.sequence == file.header.slotGen[s] &&
                 chunk.total == file.header.slotBytes[s] && ParseCkpt(chunk.ckptJson, &file, s, c)) {
                 for (const auto &e : chunk.entries) {
-                    file.blobs[e.digest] = BlobLoc{slotOffset + e.rel, e.bytes, e.crc, s};
+                    file.blobs[e.digest].push_back(BlobLoc{slotOffset + e.rel, e.bytes, e.crc, s});
                     file.slotDigests[s].push_back(e.digest);
                 }
                 file.slotCkpt[s] = c;
@@ -1307,8 +1353,8 @@ bool DiskPrefixV5Store::Load(const std::string &key, const std::string &identity
             for (const auto &r : refs) {
                 if (objects->count(r.first)) continue;
                 const Impl::File *owner = nullptr;
-                const BlobLoc *loc = impl->FindBlob(c->file, r.first, &owner);
-                if (!loc || loc->bytes != r.second) { error = "missing_cache_record"; break; }
+                const BlobLoc *loc = impl->FindBlobFor(c->file, c->slot, r.first, r.second, &owner);
+                if (!loc) { error = "missing_cache_record"; break; }
                 auto fi = fileIndex.find(owner);
                 int index;
                 if (fi == fileIndex.end()) { index = int(paths.size()); fileIndex[owner] = index; paths.push_back(owner->path); }
@@ -1474,16 +1520,29 @@ bool DiskPrefixV5Store::PutMetadata(const std::string &key, const std::string &v
     const fs::path path = dir / (Sha256Hex(key) + ".m");
     const fs::path temp = dir / (Sha256Hex(key) + ".tmp");
     const std::string text = key + "\n" + value;
+    // C5 / dsh 41 A3,B4: metadata obeys the root quota. Reserve the bytes first (evicting LRU
+    // files like a save); if nothing can be evicted, reject without writing.
+    const uint64_t replaced = PhysicalOf(path);
+    const uint64_t need = RoundUp(text.size()) * 2;   // temp copy + final file can coexist before rename
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> lock(impl->mu);
+            if (impl->usedBytes + need <= impl->quota) { impl->usedBytes += need; break; }
+        }
+        std::string reason;
+        if (!impl->EvictOne({}, reason)) { error = "v5_metadata_quota"; return false; }
+    }
+    auto unreserve = [&]() { std::lock_guard<std::mutex> lock(impl->mu); impl->usedBytes -= std::min(impl->usedBytes, need); };
     Fd fd(open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600));
     if (fd.fd < 0 || write(fd.fd, text.data(), text.size()) != ssize_t(text.size()) || fdatasync(fd.fd) != 0) {
-        error = "v4_metadata_failed"; unlink(temp.c_str()); return false;
+        error = "v4_metadata_failed"; unlink(temp.c_str()); unreserve(); return false;
     }
-    const uint64_t before = PhysicalOf(path);
-    if (rename(temp.c_str(), path.c_str()) != 0 || !SyncDir(dir)) { error = "v4_metadata_failed"; return false; }
+    if (rename(temp.c_str(), path.c_str()) != 0 || !SyncDir(dir)) { error = "v4_metadata_failed"; unlink(temp.c_str()); unreserve(); return false; }
     const uint64_t after = PhysicalOf(path);
     std::lock_guard<std::mutex> lock(impl->mu);
-    impl->usedBytes = impl->usedBytes + after - std::min(impl->usedBytes, before);
-    impl->otherBytes = impl->otherBytes + after - std::min(impl->otherBytes, before);
+    impl->usedBytes -= std::min(impl->usedBytes, need + replaced);
+    impl->usedBytes += after;
+    impl->otherBytes = impl->otherBytes + after - std::min(impl->otherBytes, replaced);
     return true;
 }
 

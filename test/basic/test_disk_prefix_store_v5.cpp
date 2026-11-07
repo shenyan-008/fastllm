@@ -558,12 +558,388 @@ static void TestRandomModel(const std::string &base, int seeds) {
     std::fprintf(stderr, "random model: %d seeds x 40 ops\n", seeds);
 }
 
+
+// dsh 第15轮第41批 A/repro-A1.cpp (sealed reproducer, verbatim)
+#include <future>
+// Replay three page-aligned prompt ends. The first two have an identical
+// linear-state blob (a legal digest reuse); their KV and draft state differ.
+static void ReproA1SharedSlotDigest(const std::string &base) {
+    Env env; env.dir = FreshDir(base, "repro-A1-shared-slot"); env.Open();
+    std::mt19937 rng(4101);
+    const auto t = RandomTokens(rng, 4 * kPage);
+    const std::string common = Bytes("A1-common-linear", kStateBytes);
+    Json::array kv;
+    for (int turn = 1; turn <= 3; ++turn) {
+        const int n = turn * kPage;
+        auto writer = env.store->BeginWrite(0);
+        const std::string kb = KvTruth(t, turn - 1);
+        auto kc = writer.StoreBytes(kb.size(), [&](size_t off, char *p, size_t m) { memcpy(p, kb.data() + off, m); });
+        kv.push_back(Json::object{{"bytes", double(kb.size())}, {"segments", 0}, {"chunks", kc}});
+        const std::string lin = turn <= 2 ? common : Bytes("A1-new-linear", kStateBytes);
+        const std::string spec = StateTruth(t, n, "speculative");
+        auto lc = writer.StoreBytes(lin.size(), [&](size_t off, char *p, size_t m) { memcpy(p, lin.data() + off, m); });
+        auto sc = writer.StoreBytes(spec.size(), [&](size_t off, char *p, size_t m) { memcpy(p, spec.data() + off, m); });
+        Json state = Json::object{{"kind", "prefix"}, {"length", n}, {"family_identity", env.family},
+            {"kv_dtype", "fp8_e4m3"}, {"prefix", PrefixDigest(t, n)}, {"layout", Json::object{{"tp", 4}}},
+            {"kv", kv}, {"linear_chunks", lc}, {"speculative_chunks", sc}, {"v5_prompt_end", true}};
+        std::promise<bool> done; auto result = done.get_future();
+        writer.CommitTracked(KeyOf(t, n), state, true, [&](bool ok) { done.set_value(ok); });
+        EXPECT(result.get(), "A1 turn %d must be durable", turn);
+    }
+    env.Barrier();
+    const std::string key = KeyOf(t, 2 * kPage);
+    EXPECT(env.Listed().count(key), "A1 second/latest-previous prompt end is still indexed");
+    bool loaded = false; std::string error;
+    try {
+        auto reader = env.store->BeginRead();
+        const Json state = reader.Load(key, env.identity);
+        std::string got(kStateBytes, '\0');
+        reader.ReadBytes(state["linear_chunks"], got.size(), [&](size_t off, const char *p, size_t m) { memcpy(&got[off], p, m); });
+        loaded = got == common;
+    } catch (const std::exception &e) { error = e.what(); }
+    std::fprintf(stderr, "A1 OBSERVED indexed=%d byte_exact_load=%d error=%s profile=%s\n",
+        int(env.Listed().count(key)), int(loaded), error.c_str(), Profile(env).dump_compact().c_str());
+    EXPECT(loaded, "A1 durable slot 1 checkpoint must remain readable after slot 0 reuse; actual=%s", error.c_str());
+    env.Close();
+}
+
+
+// dsh 第15轮第41批 A/repro-A2.cpp (sealed reproducer, verbatim)
+#include <future>
+#include <sys/stat.h>
+// Each failed fresh save has synced data but fails before publishing its header.
+// Those files still consume blocks and must not disappear from quota accounting.
+static void ReproA2FailedHeaderQuota(const std::string &base) {
+    Env env; env.dir = FreshDir(base, "repro-A2-failed-header"); env.quota = 64ull << 10; env.Open();
+    for (int i = 0; i < 3; ++i) {
+        auto writer = env.store->BeginWrite(0);
+        const std::string payload = Bytes("A2-payload-" + std::to_string(i), size_t(32) << 10);
+        auto chunks = writer.StoreBytes(payload.size(), [&](size_t off, char *p, size_t m) { memcpy(p, payload.data() + off, m); });
+        Json state = Json::object{{"kind", "encoder"}, {"length", 0}, {"family_identity", env.family},
+            {"kv", Json::array{}}, {"payload_chunks", chunks}};
+        std::promise<bool> done; auto result = done.get_future();
+        DiskPrefixV5Store::SetFailpointForTest("header_write", "eio");
+        writer.CommitTracked(Sha("A2-key-" + std::to_string(i)), state, true, [&](bool ok) { done.set_value(ok); });
+        EXPECT(!result.get(), "A2 injected header EIO must fail completion");
+        env.Barrier();
+    }
+    DiskPrefixV5Store::SetFailpointForTest("", "");
+    uint64_t actual = 0; size_t files = 0;
+    for (const auto &e : fs::recursive_directory_iterator(env.dir + "/v5")) {
+        struct stat st{};
+        if (e.is_regular_file() && lstat(e.path().c_str(), &st) == 0) actual += uint64_t(st.st_blocks) * 512;
+        if (e.path().extension() == ".v5f") ++files;
+    }
+    const uint64_t reported = std::stoull(env.store->CapacityStatus()["physical_bytes"].string_value());
+    std::fprintf(stderr, "A2 OBSERVED actual_blocks_bytes=%llu reported_bytes=%llu quota=%llu leftover_files=%zu\n",
+        (unsigned long long)actual, (unsigned long long)reported, (unsigned long long)env.quota, files);
+    EXPECT(actual <= env.quota, "A2 failed fresh headers must not let physical bytes exceed quota: actual=%llu quota=%llu",
+        (unsigned long long)actual, (unsigned long long)env.quota);
+    EXPECT(reported == actual, "A2 all failed-save blocks must be counted: reported=%llu actual=%llu",
+        (unsigned long long)reported, (unsigned long long)actual);
+    env.Close();
+}
+
+
+// dsh 第15轮第41批 A/repro-A3.cpp (sealed reproducer, verbatim)
+#include <sys/stat.h>
+// Metadata is part of the same cache root and has no exemption from C5.
+static void ReproA3MetadataQuota(const std::string &base) {
+    Env env; env.dir = FreshDir(base, "repro-A3-metadata-quota"); env.quota = 32ull << 10; env.Open();
+    bool accepted = false; std::string error;
+    try {
+        env.store->PutMetadata("A3-runtime-layout", Json::object{{"padding", std::string(size_t(96) << 10, 'M')}});
+        accepted = true;
+    } catch (const std::exception &e) { error = e.what(); }
+    uint64_t actual = 0;
+    for (const auto &e : fs::recursive_directory_iterator(env.dir + "/v5")) {
+        struct stat st{};
+        if (e.is_regular_file() && lstat(e.path().c_str(), &st) == 0) actual += uint64_t(st.st_blocks) * 512;
+    }
+    const uint64_t reported = std::stoull(env.store->CapacityStatus()["physical_bytes"].string_value());
+    std::fprintf(stderr, "A3 OBSERVED accepted=%d actual_blocks_bytes=%llu reported_bytes=%llu quota=%llu error=%s\n",
+        int(accepted), (unsigned long long)actual, (unsigned long long)reported, (unsigned long long)env.quota, error.c_str());
+    EXPECT(actual <= env.quota, "A3 metadata must obey root quota or reject without writing: actual=%llu quota=%llu",
+        (unsigned long long)actual, (unsigned long long)env.quota);
+    env.Close();
+}
+
+
+// dsh 第15轮第41批 A/repro-A4.cpp (sealed reproducer, verbatim)
+#include <future>
+// Preserve the header layout and CRC, but mark it as an unknown future version.
+// Startup must count such files without serving OR deleting them (draft3 C5).
+static void ReproA4UnknownVersionDeletion(const std::string &base) {
+    Env env; env.dir = FreshDir(base, "repro-A4-unknown-version"); env.Open();
+    {
+        auto writer = env.store->BeginWrite(0);
+        const std::string payload = Bytes("A4-future-data", 8192);
+        auto chunks = writer.StoreBytes(payload.size(), [&](size_t off, char *p, size_t m) { memcpy(p, payload.data() + off, m); });
+        Json state = Json::object{{"kind", "encoder"}, {"length", 0}, {"family_identity", env.family},
+            {"kv", Json::array{}}, {"payload_chunks", chunks}};
+        std::promise<bool> done; auto result = done.get_future();
+        writer.CommitTracked(Sha("A4-key"), state, true, [&](bool ok) { done.set_value(ok); });
+        EXPECT(result.get(), "A4 seed file must be durable");
+    }
+    env.Barrier(); env.Close();
+    fs::path file;
+    for (const auto &e : fs::recursive_directory_iterator(env.dir + "/v5"))
+        if (e.path().extension() == ".v5f") file = e.path();
+    EXPECT(!file.empty(), "A4 locate seed file");
+    if (file.empty()) return;
+    auto crc32c = [](const char *p, size_t n) {
+        uint32_t crc = ~uint32_t(0);
+        for (size_t i = 0; i < n; ++i) {
+            crc ^= static_cast<unsigned char>(p[i]);
+            for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ ((crc & 1) ? 0x82f63b78u : 0u);
+        }
+        return ~crc;
+    };
+    int changed = 0;
+    const int fd = open(file.c_str(), O_RDWR);
+    EXPECT(fd >= 0, "A4 open future-version fixture");
+    if (fd < 0) return;
+    for (int h = 0; h < 2; ++h) {
+        std::string block(4096, '\0');
+        if (pread(fd, &block[0], block.size(), off_t(h) * 4096) != ssize_t(block.size()) ||
+            memcmp(block.data(), "FLV5HDR1", 8) != 0) continue;
+        const uint32_t before = crc32c(block.data(), 240);
+        uint32_t stored; memcpy(&stored, block.data() + 240, 4);
+        EXPECT(before == stored, "A4 original header CRC must be valid");
+        const uint32_t futureVersion = 2; memcpy(&block[8], &futureVersion, 4);
+        const uint32_t crc = crc32c(block.data(), 240); memcpy(&block[240], &crc, 4);
+        EXPECT(pwrite(fd, block.data(), block.size(), off_t(h) * 4096) == ssize_t(block.size()), "A4 write version/CRC fixture");
+        ++changed;
+    }
+    EXPECT(fdatasync(fd) == 0, "A4 sync future-version fixture"); close(fd);
+    EXPECT(changed > 0, "A4 at least one future header");
+    const uintmax_t beforeBytes = fs::file_size(file);
+    env.Open();
+    const bool exists = fs::exists(file);
+    std::fprintf(stderr, "A4 OBSERVED future_version=2 valid_crc_headers=%d file_exists=%d before_size=%llu profile=%s\n",
+        changed, int(exists), (unsigned long long)beforeBytes, Profile(env).dump_compact().c_str());
+    EXPECT(env.Listed().empty(), "A4 unknown version must not be served");
+    EXPECT(exists, "A4 startup must preserve/count unknown-version file instead of unlinking it");
+    env.Close();
+}
+
+
+// dsh 第15轮第41批 B/repro-B1.cpp (sealed reproducer, verbatim)
+// H21: a 3072-token interval state remains immutable even when it is a prompt end.
+static void ReproB1IntervalPromptEnd(const std::string &base) {
+    std::fprintf(stderr, "BEGIN B1 interval-prompt-end\n");
+    Env env; env.dir = FreshDir(base, "review-B1"); env.Open();
+    std::mt19937 rng(4101);
+    const auto all = RandomTokens(rng, 3 * 3072 + 1);
+    const std::vector<int> first(all.begin(), all.begin() + 3072 + 1);
+    const std::vector<int> second(all.begin(), all.begin() + 2 * 3072 + 1);
+    Save(env, first, 0); env.Barrier();
+    EXPECT(Restore(env, first) == 3072, "B1 setup: first interval saved");
+    Save(env, second, Restore(env, second)); env.Barrier();
+    EXPECT(Restore(env, second) == 2 * 3072, "B1 setup: second interval saved");
+    Save(env, all, Restore(env, all)); env.Barrier();
+    EXPECT(Restore(env, all) == 3 * 3072, "B1 setup: third prompt saved");
+    const int got = Restore(env, first);
+    std::fprintf(stderr, "B1 RESULT expected_interval=%d actual_hit=%d interval_listed=%d\n",
+                 3072, got, int(env.Listed().count(KeyOf(first, 3072))));
+    EXPECT(got == 3072, "B1 H21: interval 3072 lost when the oldest prompt-end slot is reused; actual=%d", got);
+    env.Close(); env.Open();
+    const int restart = Restore(env, first);
+    EXPECT(restart == 3072, "B1 H21: interval remains lost after restart; actual=%d", restart);
+    env.Close();
+    std::fprintf(stderr, "END B1\n");
+}
+
+
+// dsh 第15轮第41批 B/repro-B2.cpp (sealed reproducer, verbatim)
+// A fresh-file header sync error leaves allocated bytes outside the in-memory quota ledger.
+static void ReproB2FailedHeaderQuota(const std::string &base) {
+    std::fprintf(stderr, "BEGIN B2 failed-header-quota\n");
+    Env env; env.dir = FreshDir(base, "review-B2"); env.quota = 200ull * 1024; env.Open();
+    auto put = [&](const std::string &seed) {
+        std::promise<bool> done; auto ready = done.get_future();
+        {
+            auto writer = env.store->BeginWrite(0);
+            const std::string bytes = Bytes(seed, 128u * 1024);
+            auto refs = writer.StoreBytes(bytes.size(), [&](size_t off, char *out, size_t n) {
+                memcpy(out, bytes.data() + off, n);
+            });
+            writer.CommitTracked(Sha(seed), Json::object{{"kind", "encoder"}, {"length", 0},
+                {"family_identity", env.family}, {"kv", Json::array{}}, {"encoder_chunks", refs}},
+                true, [&](bool ok) { done.set_value(ok); });
+        }
+        std::string error; const bool drained = env.store->DrainPending(error);
+        EXPECT(ready.wait_for(std::chrono::seconds(5)) == std::future_status::ready, "B2 completion missing");
+        const bool durable = ready.get();
+        std::fprintf(stderr, "B2 SAVE seed=%s durable=%d drain=%d error=%s\n",
+                     seed.c_str(), int(durable), int(drained), error.c_str());
+        return durable;
+    };
+    DiskPrefixV5Store::SetFailpointForTest("header_sync", "eio");
+    EXPECT(!put("B2-failed"), "B2 setup: first save must fail");
+    DiskPrefixV5Store::SetFailpointForTest("", "");
+    EXPECT(put("B2-good"), "B2 setup: second save must become durable");
+    uint64_t actual = 0; int files = 0;
+    for (const auto &entry : fs::recursive_directory_iterator(env.dir + "/v5")) {
+        if (!entry.is_regular_file()) continue;
+        struct stat st{}; EXPECT(::stat(entry.path().c_str(), &st) == 0, "B2 stat");
+        actual += uint64_t(st.st_blocks) * 512u;
+        if (entry.path().extension() == ".v5f") ++files;
+    }
+    const uint64_t reported = std::stoull(env.store->CapacityStatus()["physical_bytes"].string_value());
+    std::fprintf(stderr, "B2 RESULT actual=%llu reported=%llu quota=%llu files=%d\n",
+                 (unsigned long long)actual, (unsigned long long)reported, (unsigned long long)env.quota, files);
+    EXPECT(actual <= env.quota, "B2 C5/G4: failed fresh-file bytes allow actual quota overrun: %llu > %llu",
+           (unsigned long long)actual, (unsigned long long)env.quota);
+    EXPECT(actual == reported, "B2 every allocated file byte must remain counted: actual=%llu reported=%llu",
+           (unsigned long long)actual, (unsigned long long)reported);
+    env.Close();
+    std::fprintf(stderr, "END B2\n");
+}
+
+
+// dsh 第15轮第41批 B/repro-B3.cpp (sealed reproducer, verbatim)
+// Unknown future versions must be counted but never served or deleted (draft3 sec. 7/C5).
+static void ReproB3UnknownVersion(const std::string &base) {
+    std::fprintf(stderr, "BEGIN B3 unknown-version\n");
+    Env env; env.dir = FreshDir(base, "review-B3"); env.Open();
+    std::mt19937 rng(4103); const auto t = RandomTokens(rng, 200);
+    Save(env, t, 0); env.Barrier(); env.Close();
+    fs::path file;
+    for (const auto &entry : fs::recursive_directory_iterator(env.dir + "/v5"))
+        if (entry.path().extension() == ".v5f") file = entry.path();
+    EXPECT(!file.empty(), "B3 setup: durable conversation file");
+    if (file.empty()) return;
+    auto crc32c = [](const std::string &bytes, size_t n) {
+        uint32_t crc = ~uint32_t(0);
+        for (size_t i = 0; i < n; ++i) {
+            crc ^= static_cast<unsigned char>(bytes[i]);
+            for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ ((crc & 1) ? 0x82F63B78u : 0);
+        }
+        return ~crc;
+    };
+    {
+        std::fstream io(file, std::ios::in | std::ios::out | std::ios::binary);
+        for (int copy = 0; copy < 2; ++copy) {
+            std::string header(4096, '\0');
+            io.seekg(copy * 4096); io.read(&header[0], header.size());
+            EXPECT(io.good(), "B3 setup: read header");
+            const uint32_t future = 2; memcpy(&header[8], &future, sizeof(future));
+            const uint32_t crc = crc32c(header, 240); memcpy(&header[240], &crc, sizeof(crc));
+            io.seekp(copy * 4096); io.write(header.data(), header.size());
+        }
+        io.flush(); EXPECT(io.good(), "B3 setup: write checksummed future headers");
+    }
+    struct stat st{}; EXPECT(::stat(file.c_str(), &st) == 0, "B3 setup stat");
+    const uint64_t fileBytes = uint64_t(st.st_blocks) * 512u;
+    env.Open();
+    const bool exists = fs::exists(file);
+    const uint64_t counted = std::stoull(env.store->CapacityStatus()["physical_bytes"].string_value());
+    std::fprintf(stderr, "B3 RESULT exists=%d unknown_file_bytes=%llu counted=%llu listed=%zu\n",
+                 int(exists), (unsigned long long)fileBytes, (unsigned long long)counted, env.Listed().size());
+    EXPECT(exists, "B3 C5: startup must preserve an unknown-version file, not unlink it");
+    EXPECT(counted >= fileBytes, "B3 C5: unknown version must remain counted: counted=%llu file=%llu",
+           (unsigned long long)counted, (unsigned long long)fileBytes);
+    EXPECT(env.Listed().empty(), "B3 unknown version must never be served");
+    env.Close();
+    std::fprintf(stderr, "END B3\n");
+}
+
+
+// dsh 第15轮第41批 B/repro-B4.cpp (sealed reproducer, verbatim)
+// Valid metadata writes share the root quota; they cannot bypass admission.
+static void ReproB4MetadataQuota(const std::string &base) {
+    std::fprintf(stderr, "BEGIN B4 metadata-quota\n");
+    Env env; env.dir = FreshDir(base, "review-B4"); env.quota = 64ull * 1024; env.Open();
+    bool accepted = false; std::string error;
+    try {
+        env.store->PutMetadata("B4-large", Json::object{{"payload", std::string(96u * 1024, 'm')}});
+        accepted = true;
+    } catch (const std::exception &e) { error = e.what(); }
+    const uint64_t used = std::stoull(env.store->CapacityStatus()["physical_bytes"].string_value());
+    std::fprintf(stderr, "B4 RESULT accepted=%d used=%llu quota=%llu error=%s\n", int(accepted),
+                 (unsigned long long)used, (unsigned long long)env.quota, error.c_str());
+    EXPECT(used <= env.quota, "B4 C5: PutMetadata bypassed root quota: used=%llu quota=%llu accepted=%d",
+           (unsigned long long)used, (unsigned long long)env.quota, int(accepted));
+    env.Close();
+    std::fprintf(stderr, "END B4\n");
+}
+
+
+// dsh 第15轮第41批 B/repro-B5.cpp (sealed reproducer, verbatim)
+// Identical state chunks in both prompt-end slots must not lose the surviving slot's lookup.
+static void ReproB5SharedSlotDigest(const std::string &base) {
+    std::fprintf(stderr, "BEGIN B5 shared-slot-digest\n");
+    Env env; env.dir = FreshDir(base, "review-B5"); env.Open();
+    std::mt19937 rng(4105); const auto t = RandomTokens(rng, 3 * kPage + 1);
+    const std::string shared = Bytes("B5-shared-linear", kStateBytes);
+    Json::array kv;
+    auto savePoint = [&](int page, const std::string &linear) {
+        const int length = page * kPage;
+        std::promise<bool> done; auto ready = done.get_future();
+        {
+            auto writer = env.store->BeginWrite(0);
+            const std::string bytes = KvTruth(t, page - 1);
+            auto chunks = writer.StoreBytes(bytes.size(), [&](size_t off, char *out, size_t n) {
+                memcpy(out, bytes.data() + off, n);
+            });
+            kv.push_back(Json::object{{"bytes", double(bytes.size())}, {"segments", 0}, {"chunks", chunks}});
+            auto lc = writer.StoreBytes(linear.size(), [&](size_t off, char *out, size_t n) {
+                memcpy(out, linear.data() + off, n);
+            });
+            const std::string speculative = StateTruth(t, length, "speculative");
+            auto sc = writer.StoreBytes(speculative.size(), [&](size_t off, char *out, size_t n) {
+                memcpy(out, speculative.data() + off, n);
+            });
+            writer.CommitTracked(KeyOf(t, length), Json::object{{"kind", "prefix"}, {"length", length},
+                {"family_identity", env.family}, {"prefix", PrefixDigest(t, length)}, {"kv", kv},
+                {"linear_chunks", lc}, {"speculative_chunks", sc}, {"v5_prompt_end", true}},
+                true, [&](bool ok) { done.set_value(ok); });
+        }
+        std::string error; env.store->DrainPending(error);
+        EXPECT(ready.wait_for(std::chrono::seconds(5)) == std::future_status::ready, "B5 completion missing");
+        EXPECT(ready.get(), "B5 setup: point %d must be durable", length);
+    };
+    auto readSecond = [&]() {
+        auto reader = env.store->BeginRead();
+        const Json state = reader.Load(KeyOf(t, 2 * kPage), env.identity);
+        std::string got(shared.size(), '\0');
+        reader.ReadBytes(state["linear_chunks"], got.size(), [&](size_t off, const char *p, size_t n) {
+            memcpy(&got[off], p, n);
+        });
+        return got == shared;
+    };
+    savePoint(1, shared); savePoint(2, shared);
+    EXPECT(readSecond(), "B5 setup: shared bytes restore before reuse");
+    savePoint(3, Bytes("B5-different-linear", kStateBytes));
+    bool exact = false; std::string error;
+    try { exact = readSecond(); } catch (const std::exception &e) { error = e.what(); }
+    std::fprintf(stderr, "B5 RESULT surviving_checkpoint_listed=%d restored_exact=%d error=%s\n",
+                 int(env.Listed().count(KeyOf(t, 2 * kPage))), int(exact), error.c_str());
+    EXPECT(exact, "B5 surviving newer slot lost shared digest on older-slot reuse: %s", error.c_str());
+    env.Close(); env.Open();
+    EXPECT(readSecond(), "B5 control: surviving on-disk bytes are intact after rebuilding the map at restart");
+    env.Close();
+    std::fprintf(stderr, "END B5\n");
+}
+
 int main(int argc, char **argv) {
     setenv("FASTLLM_PREFIX_V5", "1", 1);
     setenv("FASTLLM_PREFIX_V5_DRAIN_MS", "20000", 1);
     const std::string base = argc > 1 ? argv[1] : (fs::temp_directory_path() / "fastllm-v5-test").string();
     fs::create_directories(base);
     const int seeds = argc > 2 ? std::atoi(argv[2]) : 20;
+    if (argc > 3 && std::string(argv[3]) == "review") {
+    ReproA1SharedSlotDigest(base);
+    ReproA2FailedHeaderQuota(base);
+    ReproA3MetadataQuota(base);
+    ReproA4UnknownVersionDeletion(base);
+    ReproB1IntervalPromptEnd(base);
+    ReproB2FailedHeaderQuota(base);
+    ReproB3UnknownVersion(base);
+    ReproB4MetadataQuota(base);
+    ReproB5SharedSlotDigest(base);
+        std::printf(g_failures ? "FAIL review failures=%d\n" : "PASS review\n", g_failures); return g_failures ? 1 : 0; }
     if (argc > 3 && std::string(argv[3]) == "random") { TestRandomModel(base, seeds); std::printf(g_failures ? "FAIL\n" : "PASS\n"); return g_failures ? 1 : 0; }
     TestMultiTurnSlotsBranch(base);
     TestQuotaPinsEviction(base);
@@ -577,6 +953,15 @@ int main(int argc, char **argv) {
     TestDrainAndIdleStop(base);
     TestReadCancel(base);
     TestRandomModel(base, seeds);
+    ReproA1SharedSlotDigest(base);
+    ReproA2FailedHeaderQuota(base);
+    ReproA3MetadataQuota(base);
+    ReproA4UnknownVersionDeletion(base);
+    ReproB1IntervalPromptEnd(base);
+    ReproB2FailedHeaderQuota(base);
+    ReproB3UnknownVersion(base);
+    ReproB4MetadataQuota(base);
+    ReproB5SharedSlotDigest(base);
     if (g_failures) { std::printf("FAIL disk_prefix_store_v5 failures=%d\n", g_failures); return 1; }
     std::printf("PASS disk_prefix_store_v5\n");
     return 0;
