@@ -7,7 +7,7 @@
 // (parent incarnation + number of inherited KV bundles), so prefixes are never
 // copied. Prompt-end states live in two ping-pong slots per file; every other
 // state is appended. Delete = unlink. The index is derived from the files.
-// Enabled only by FASTLLM_PREFIX_V5=1 through DiskPrefixCache (default off).
+// Default store of DiskPrefixCache; FASTLLM_PREFIX_V5=0 selects the V4 store (rollback).
 
 #include "json11.hpp"
 

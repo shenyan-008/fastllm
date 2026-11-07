@@ -790,7 +790,7 @@ struct DiskPrefixCache::Impl {
     int ioThreads;
     bool v4Mode = false;
     std::shared_ptr<DiskPrefixV4Store> v4;
-    // FASTLLM_PREFIX_V5=1 (default off): DESIGN-V5-draft3 store behind the same facade.
+    // V5 (DESIGN-V5-draft3) is the default store; FASTLLM_PREFIX_V5=0 keeps V4.
     bool v5Mode = false;
     std::shared_ptr<DiskPrefixV5Store> v5;
     std::shared_ptr<void> eraseObserver;

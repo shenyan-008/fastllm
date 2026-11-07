@@ -242,7 +242,7 @@ set(FASTLLM_CXX_SOURCES src/fastllm.cpp src/device.cpp src/model.cpp src/context
 
 if (OpenSSL_FOUND AND SQLite3_FOUND AND UNIX AND NOT APPLE)
     list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_cache.cpp)
-    # SSD prefix cache V5 (DESIGN-V5-draft3), active only with FASTLLM_PREFIX_V5=1.
+    # SSD prefix cache V5 (DESIGN-V5-draft3), default store; FASTLLM_PREFIX_V5=0 selects V4.
     list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_v5.cpp)
     # v4-only storage configuration and capability negotiation.
     list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_storage_config.cpp)
@@ -1137,7 +1137,7 @@ if (UNIT_TEST)
         target_link_libraries(disk_prefix_store_test PRIVATE OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
         target_compile_definitions(disk_prefix_store_test PRIVATE FASTLLM_DISK_PREFIX_CACHE_TESTING=1)
         add_test(NAME disk_prefix_store COMMAND disk_prefix_store_test)
-        set_tests_properties(disk_prefix_store PROPERTIES TIMEOUT 120)
+        set_tests_properties(disk_prefix_store PROPERTIES TIMEOUT 120 ENVIRONMENT FASTLLM_PREFIX_V5=0)
 
         # §17.1（P1 收口，2026-09-30）HostLimit/预算贴近下限：不卡死、拒绝必须可见、
         # 已受理的最终能完成、计数/内存峰值有界（纯 CPU，无 CUDA/模型/服务）。
@@ -1152,7 +1152,7 @@ if (UNIT_TEST)
         target_link_libraries(disk_prefix_hostlimit_test PRIVATE OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
         target_compile_definitions(disk_prefix_hostlimit_test PRIVATE FASTLLM_DISK_PREFIX_CACHE_TESTING=1)
         add_test(NAME disk_prefix_hostlimit COMMAND disk_prefix_hostlimit_test)
-        set_tests_properties(disk_prefix_hostlimit PROPERTIES TIMEOUT 180)
+        set_tests_properties(disk_prefix_hostlimit PROPERTIES TIMEOUT 180 ENVIRONMENT FASTLLM_PREFIX_V5=0)
 
         # v4 编解码黄金字节/边界/溢出/重叠测试（纯 CPU，无 CUDA/模型/服务）。
         add_executable(disk_prefix_format_test test/basic/test_disk_prefix_format_v4.cpp

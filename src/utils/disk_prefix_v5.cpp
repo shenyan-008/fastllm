@@ -39,8 +39,9 @@ using Json = json11::Json;
 
 bool DiskPrefixV5Enabled() {
     static const bool enabled = [] {
+        // Default ON (user 2026-11-07: V5 replaces V4). FASTLLM_PREFIX_V5=0 = V4 rollback.
         const char *value = std::getenv("FASTLLM_PREFIX_V5");
-        return value != nullptr && std::string(value) == "1";
+        return value == nullptr || std::string(value) != "0";
     }();
     return enabled;
 }
