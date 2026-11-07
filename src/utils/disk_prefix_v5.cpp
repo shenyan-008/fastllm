@@ -1312,8 +1312,9 @@ bool DiskPrefixV5Store::Load(const std::string &key, const std::string &identity
                 int index;
                 if (fi == fileIndex.end()) { index = int(paths.size()); fileIndex[owner] = index; paths.push_back(owner->path); }
                 else index = fi->second;
+                // Only the map node is created under mu; the 1+ GiB of buffers is allocated by
+                // the read workers in parallel (a serial resize of 1.1 GiB measured 485 ms).
                 std::string &slotOut = (*objects)[r.first];
-                slotOut.resize(size_t(loc->bytes));
                 pieces.push_back({index, loc->offset, loc->bytes, loc->crc, r.first, &slotOut});
             }
         }
@@ -1354,6 +1355,7 @@ bool DiskPrefixV5Store::Load(const std::string &key, const std::string &identity
     auto work = [&](size_t from, size_t to) {
         for (size_t i = from; i < to && !failed.load(); ++i) {
             const Piece &p = pieces[i];
+            p.out->resize(size_t(p.bytes));
             if (!PreadAll(fds[size_t(p.fileIndex)].fd, &(*p.out)[0], size_t(p.bytes), p.offset)) { setError("cache_short_read"); break; }
             const uint64_t t = NowNs();
             const bool good = Crc32c(p.out->data(), p.out->size()) == p.crc;
