@@ -394,6 +394,17 @@ class Qwen35PersistentCache {
     std::string identity, family;
     std::map<ResponseContext*, std::shared_ptr<ExportState>> exports;
     std::map<ResponseContext*, std::shared_ptr<RequestLeaseState>> requestStates;
+    // FASTLLM_PREFIX_V5_REQUEST_HOLD=1: a request keeps the V5 pin of the checkpoint it restored
+    // until the request ends, so eviction/D8 cannot cut the chain its saves continue (SGLang
+    // 8920463c90 radix_cache.py:587-614 inc_lock_ref/dec_lock_ref; stab3 s2: 15 v5_parent_missing).
+    std::map<ResponseContext*, std::shared_ptr<DiskPrefixCache::ReadSession>> requestHolds;
+    static bool RequestHoldEnabled() {
+        static const bool value = [] {
+            const char *text = std::getenv("FASTLLM_PREFIX_V5_REQUEST_HOLD");
+            return fastllm::DiskPrefixV5Enabled() && text != nullptr && std::string(text) == "1";
+        }();
+        return value;
+    }
     std::map<std::string,Json> provenanceSources;
     mutable std::mutex mutex;
     std::condition_variable changed;
@@ -1734,6 +1745,7 @@ public:
     ~Qwen35PersistentCache() { Stop(); }
     void Created(ResponseContext *ctx) {
         if (!ctx) return;
+        std::shared_ptr<DiskPrefixCache::ReadSession> released;   // unpinned after the lock
         {
             std::lock_guard<std::mutex> lock(mutex);
             auto &lifecycle = requestStates[ctx];
@@ -1744,6 +1756,8 @@ public:
                 requestGenerationCounter.fetch_add(1, std::memory_order_acq_rel) + 1,
                 std::memory_order_release);
             exports.erase(ctx);
+            auto hold = requestHolds.find(ctx);
+            if (hold != requestHolds.end()) { released = std::move(hold->second); requestHolds.erase(hold); }
         }
         // PrepareMultimodalPrefixCache (or the common text planner) owns the
         // canonical positions and page keys.  Do not erase them here: doing so
@@ -1771,6 +1785,7 @@ public:
     }
     void Removed(ResponseContext *ctx) {
         if (!ctx) return;
+        std::shared_ptr<DiskPrefixCache::ReadSession> released;
         if (ctx->intParams["ssd_loaded_len"] > 0) {
             std::fprintf(stderr,"[Prefix SSD] restore not adopted: loaded_tokens=%d cached_tokens=%d reason=scheduler_did_not_confirm.\n",
                          ctx->intParams["ssd_loaded_len"],ctx->cacheLen);
@@ -1786,7 +1801,10 @@ public:
             // contexts must not accumulate in the admission registry.
             requestStates.erase(ctx);
             exports.erase(ctx);
+            auto hold = requestHolds.find(ctx);
+            if (hold != requestHolds.end()) { released = std::move(hold->second); requestHolds.erase(hold); }
         }
+        released.reset();   // V5 pin deleter takes the store lock: never under `mutex`
         CancelRead(ctx);
     }
     void CancelRead(ResponseContext *ctx) {
@@ -1809,10 +1827,13 @@ public:
         // Shutdown is a state machine: close admission before cancelling producers.
         CloseAdmission();
         Qwen35StateStageClose(model);
+        std::map<ResponseContext*, std::shared_ptr<DiskPrefixCache::ReadSession>> holds;
         {
             std::lock_guard<std::mutex> lock(mutex);
             stopping = true;
+            holds.swap(requestHolds);
         }
+        holds.clear();
         Qwen35StopSpillPrefetch(model->pagedSpillState);
         {
             std::lock_guard<std::mutex> lock(prefetchMutex);
@@ -2833,7 +2854,9 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
         PrefixCacheDebug("[Prefix SSD] parent-adopt: tokens=%d background=1.\n",adoptedLength);
     }
     if (!state.writer) state.writer = std::make_unique<DiskPrefixCache::WriteSession>(store->BeginWrite(state.reservation));
-    state.inherited.reset(); // The writer's shared lease now protects all refs.
+    // V4: the writer's shared lease now protects all refs. V5 with REQUEST_HOLD: the parent pin
+    // stays until the request's ExportState goes (a V5 lease covers only files this writer wrote).
+    if (!RequestHoldEnabled()) state.inherited.reset();
     auto &writer = *state.writer;
     const auto before = writer.WrittenBytes();
     exSetup += exMs(exEntry, exNow());
@@ -4061,6 +4084,14 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         if (!imported) status.reason = status.phase == Status::TimedOut ? std::string("ssd_restore_timeout") :
             !LastImportFailureReason().empty() ? LastImportFailureReason() : std::string("gpu_restore_failed");
         if (imported) {
+            if (RequestHoldEnabled() && ticket->reader) {
+                std::shared_ptr<DiskPrefixCache::ReadSession> hold(std::move(ticket->reader));
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    requestHolds[ctx].swap(hold);
+                }
+                hold.reset();   // a previous hold of this ctx, released outside `mutex`
+            }
             DescribePrefix(ctx,ticket->candidate.length);
             status.ssdComponents = status.requiredComponents;
             status.gpuComponents = status.requiredComponents;

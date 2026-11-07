@@ -343,6 +343,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         std::shared_ptr<Ckpt> slotCkpt[2];
         uint64_t chunkSeq = 0, physical = 0, lastTouch = 0;
         uint64_t ownTouch = 0;    // touched only as the used file, not via a descendant (D8)
+        struct timespec mtime{};  // at start-up: seeds the LRU order (newest write = most recent)
         struct ChunkRec { uint64_t offset = 0, total = 0; size_t kvEnd = 0; };
         std::vector<ChunkRec> chunks;   // data chunks in file order; kvEnd = ownKv.size() after it
         int pins = 0, slotPins[2] = {0, 0}, children = 0;
@@ -699,6 +700,8 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
             std::string error;
             bool headerOk = false, cutOk = false;
             Fd fd(open(victim->path.c_str(), O_RDWR | O_CLOEXEC));
+            struct timespec keepMtime{0, UTIME_OMIT};
+            if (fd.fd >= 0) { struct stat st{}; if (fstat(fd.fd, &st) == 0) keepMtime = st.st_mtim; }
             if (fd.fd >= 0) {
                 Header next = victim->header;
                 next.committed = cut;
@@ -714,6 +717,8 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
                     const std::string fault = TakeFault("trim_truncate");
                     if (fault == "crash") dead = true;     // test: crash between the header and the cut
                     cutOk = !dead && fault.empty() && ftruncate(fd.fd, off_t(cut)) == 0 && fdatasync(fd.fd) == 0;
+                    // A trim is not a use: keep the file's write time so the restart LRU order holds.
+                    if (!dead) { const struct timespec times[2] = {{0, UTIME_OMIT}, keepMtime}; futimens(fd.fd, times); }
                 }
             }
             const uint64_t phys = fd.fd >= 0 ? PhysicalOfFd(fd.fd) : victim->physical;
@@ -1069,6 +1074,18 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
             usedBytes += phys; usedBytes -= std::min(usedBytes, file->physical); file->physical = phys;
         }
         failGuard.ok = true;
+        // Admission uses computed sizes; the filesystem may allocate a block more (random model,
+        // trim mode: +4096 B). Recheck the measured bytes and evict LRU until the quota holds (I2).
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                if (usedBytes <= quota) break;
+            }
+            std::set<const File *> keepChain;
+            for (const File *f = file; f; f = f->parent) keepChain.insert(f);
+            std::string reason;
+            if (!EvictOne(keepChain, reason)) break;
+        }
         std::lock_guard<std::mutex> lock(mu);
         const uint64_t ns = NowNs() - commitStart;
         ++counters.commits; counters.commitBytes += needed; counters.durableNs += ns;
@@ -1240,6 +1257,20 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
             usedBytes += f->physical;
         }
         files = std::move(loaded);
+        // LRU order survives a restart: seed it from each file's last write time, oldest first, as
+        // SGLang 8920463c90 storage/file/lru_file_evictor.py:281-301 ("Seed LRU index from disk on
+        // startup (oldest mtime first)"); a parent is at least as recent as its newest descendant
+        // (chain touch, sec. 5.4). Without this every file starts at 0 (stab3 s2 trimmed the newest).
+        {
+            std::vector<File *> order;
+            for (auto &entry : files) order.push_back(entry.second.get());
+            std::stable_sort(order.begin(), order.end(), [](const File *a, const File *b) {
+                return a->mtime.tv_sec != b->mtime.tv_sec ? a->mtime.tv_sec < b->mtime.tv_sec : a->mtime.tv_nsec < b->mtime.tv_nsec;
+            });
+            for (File *f : order) { f->ownTouch = ++touchClock; f->lastTouch = f->ownTouch; }
+            for (File *f : order)
+                for (File *p = f->parent; p; p = p->parent) p->lastTouch = std::max(p->lastTouch, f->lastTouch);
+        }
         for (auto &entry : files)
             for (auto &c : entry.second->ckpts) {
                 auto key = std::make_pair(c->identity, c->key);
@@ -1278,6 +1309,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         if (path.filename() != IncName(file.inc) || path.parent_path().filename() != file.identity) { why = "name_mismatch"; return false; }
         struct stat st{};
         fstat(fd.fd, &st);
+        file.mtime = st.st_mtim;
         if (uint64_t(st.st_size) > file.header.committed) {
             // Kafka LogSegment.recover: cut bytes after the committed length.
             if (ftruncate(fd.fd, off_t(file.header.committed)) != 0 || fdatasync(fd.fd) != 0) { why = "truncate"; return false; }

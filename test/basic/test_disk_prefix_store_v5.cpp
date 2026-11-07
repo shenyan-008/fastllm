@@ -666,6 +666,34 @@ static void TestTrimFaults(const std::string &base) {
     std::fprintf(stderr, "trim faults: %d cases\n", n);
 }
 
+// The LRU order survives a restart (seeded from file write times): eviction after a restart
+// takes the oldest conversations first, never the newest.
+static void TestLruAfterRestart(const std::string &base) {
+    std::mt19937 rng(44);
+    std::vector<std::vector<int>> convs;
+    for (int i = 0; i < 4; ++i) convs.push_back(RandomTokens(rng, 1100));
+    Env env; env.dir = FreshDir(base, "lru-restart"); env.Open();
+    uint64_t one = 0;
+    for (auto &t : convs) {
+        Save(env, t, 0); env.Barrier();
+        if (!one) one = Used(env);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));   // distinct write times
+    }
+    const uint64_t all = Used(env);
+    env.Close();
+    env.quota = all; env.Open();                      // restart: in-memory touches are gone
+    auto extra = RandomTokens(rng, 1100);
+    Save(env, extra, 0); env.Barrier();               // needs ~one conversation of space
+    const auto listed = env.Listed();
+    EXPECT(listed.count(KeyOf(convs[3], 1024)) && listed.count(KeyOf(convs[2], 1024)),
+           "newest conversations untouched after restart");
+    EXPECT(!listed.count(KeyOf(convs[0], 1024)), "oldest conversation evicted first after restart");
+    EXPECT(listed.count(KeyOf(extra, 1024)), "new save durable");
+    EXPECT(SameIndex(env, "lru-restart"), "index == durable - erased");
+    (void)one;
+    env.Close();
+}
+
 
 // dsh 第15轮第41批 A/repro-A1.cpp (sealed reproducer, verbatim)
 #include <future>
@@ -1054,6 +1082,7 @@ int main(int argc, char **argv) {
         TestTrimTailFirst(base);
         TestTrimFloorBranch(base);
         TestTrimFaults(base);
+        TestLruAfterRestart(base);
         TestRandomModel(base, seeds);   // property test (I1-I5) with tail truncation on
         std::printf(g_failures ? "FAIL trim failures=%d\n" : "PASS trim\n", g_failures); return g_failures ? 1 : 0; }
     TestMultiTurnSlotsBranch(base);
