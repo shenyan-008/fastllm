@@ -342,6 +342,9 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         std::vector<std::string> slotDigests[2];
         std::shared_ptr<Ckpt> slotCkpt[2];
         uint64_t chunkSeq = 0, physical = 0, lastTouch = 0;
+        uint64_t ownTouch = 0;    // touched only as the used file, not via a descendant (D8)
+        struct ChunkRec { uint64_t offset = 0, total = 0; size_t kvEnd = 0; };
+        std::vector<ChunkRec> chunks;   // data chunks in file order; kvEnd = ownKv.size() after it
         int pins = 0, slotPins[2] = {0, 0}, children = 0;
         uint64_t lease = 0;       // writer id, 0 = none
         std::vector<std::shared_ptr<Ckpt>> ckpts;
@@ -354,6 +357,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         Json value;               // stored commit JSON without "kv"
         File *file = nullptr;
         int slot = -1;            // -1 = in a data chunk
+        uint64_t chunkOffset = 0; // data checkpoint: offset of its chunk
         bool retired = false;
     };
     struct Job {
@@ -370,6 +374,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
     Fd lockFd;
     int readThreads = 8;
     uint64_t drainMs = 30000;
+    bool trimEnabled = false;      // D8 tail truncation, FASTLLM_PREFIX_V5_TRIM=1
     mutable std::mutex mu;
     std::condition_variable cv, idle;
     std::map<uint64_t, std::unique_ptr<File>> files;
@@ -396,7 +401,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
                  syncNs = 0, syncs = 0, dirSyncs = 0, durableNs = 0, durableMaxNs = 0, crcNs = 0,
                  loads = 0, loadBytes = 0, loadNs = 0, readCrcNs = 0, manifests = 0, retired = 0,
                  parentMissing = 0, startupFiles = 0, startupDropped = 0, startupTruncated = 0,
-                 startupNs = 0;
+                 startupNs = 0, trims = 0, trimBytes = 0, trimNs = 0, trimFailures = 0;
     } counters;
 
     ~Impl() { Stop(); }
@@ -404,6 +409,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
     // ------------------------------------------------------------ helpers
     void Touch(File *file) {
         const uint64_t now = ++touchClock;
+        if (file) file->ownTouch = now;
         for (File *f = file; f; f = f->parent) f->lastTouch = now;   // chain touch (sec. 5.4)
     }
     Json KvAt(const File *file, uint64_t index) const {
@@ -597,8 +603,40 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
     // sec. 6.1: unlink + fsync dir + drop index entries + release bytes; O(1)
     // per file. Only leaves (no live child) that are not pinned/leased and
     // whose checkpoints the page ledger allows to erase.
+    // D8 (user 2026-11-07 "对很久没用的长对话，只截掉文件尾部，保留开头"; sec. 6.3, C12), with
+    // FASTLLM_PREFIX_V5_TRIM=1: the eviction unit is the LAST data chunk of a file, chosen
+    // least-recently-used like SGLang 8920463c90 radix_cache.py:563-573 (LRU among evictable leaves;
+    // an ancestor only after its children are gone): the tail beyond every live branch point is the
+    // leaf, ranked by its own use (ownTouch) when other files branch from this one. A one-chunk leaf
+    // file is deleted whole. Never cut below what a live descendant uses (TrimFloor).
+    static constexpr uint64_t kTrimLease = ~uint64_t(0);
+    // Lowest byte offset of f that must stay: the chunk holding the last KV bundle each direct child
+    // inherits, and every data blob any descendant checkpoint's state resolves to inside f.
+    uint64_t TrimFloor(const File *f) const {
+        uint64_t floor = f->header.dataStart;
+        for (const auto &entry : files) {
+            const File *d = entry.second.get();
+            if (d == f || !InChain(d->parent, f)) continue;
+            if (d->parent == f && d->header.parentKv > f->header.parentKv) {
+                const size_t own = size_t(d->header.parentKv - f->header.parentKv);
+                for (const auto &rec : f->chunks)
+                    if (rec.kvEnd >= own) { floor = std::max(floor, rec.offset + rec.total); break; }
+            }
+            for (const auto &c : d->ckpts) {
+                std::vector<std::pair<std::string, uint64_t>> refs; CollectRefs(c->value, refs);
+                for (const auto &r : refs) {
+                    const File *owner = nullptr;
+                    const BlobLoc *loc = FindBlobFor(d, c->slot, r.first, r.second, &owner);
+                    if (loc && owner == f && loc->slot < 0) floor = std::max(floor, loc->offset + loc->bytes);
+                }
+            }
+        }
+        return floor;
+    }
     bool EvictOne(const std::set<const File *> &keep, std::string &reason) {
         File *victim = nullptr;
+        bool trim = false;
+        uint64_t victimPri = 0, cut = 0, cutKv = 0;
         const uint64_t start = NowNs();
         std::vector<std::shared_ptr<Ckpt>> dropped;
         std::unique_ptr<File> owned;
@@ -607,21 +645,95 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
             std::lock_guard<std::mutex> lock(mu);
             for (auto &entry : files) {
                 File *f = entry.second.get();
-                if (keep.count(f) || busy.count(f) || f->children > 0 || f->pins > 0 || f->lease != 0) continue;
+                if (keep.count(f) || busy.count(f) || f->pins > 0 || f->slotPins[0] > 0 || f->slotPins[1] > 0 ||
+                    f->lease != 0) continue;
+                const bool whole = f->children == 0 && (!trimEnabled || f->chunks.size() <= 1);
+                if (!whole && (!trimEnabled || f->chunks.empty())) continue;
+                const uint64_t pri = f->children > 0 ? f->ownTouch : f->lastTouch;
+                if (victim && pri >= victimPri) continue;
+                const uint64_t from = whole ? 0 : f->chunks.back().offset;
+                if (!whole && from < TrimFloor(f)) continue;
                 bool allowed = true;
                 if (reclaimPredicate)
                     for (const auto &c : f->ckpts)
-                        if (!reclaimPredicate(c->key, c->identity)) { allowed = false; break; }
+                        if ((whole || c->slot >= 0 || c->chunkOffset >= from) && !reclaimPredicate(c->key, c->identity)) {
+                            allowed = false; break;
+                        }
                 if (!allowed) continue;
-                if (!victim || f->lastTouch < victim->lastTouch) victim = f;
+                victim = f; victimPri = pri; trim = !whole; cut = from;
             }
             if (!victim) { reason = "v5_nothing_evictable"; return false; }
-            dropped = victim->ckpts;
-            for (const auto &c : dropped) UnindexCkpt(c, false);
-            if (victim->parent) victim->parent->children--;
-            auto it = files.find(victim->inc);
-            owned = std::move(it->second);
-            files.erase(it);
+            if (trim) {
+                // In memory first (readers can no longer find what goes), bytes after.
+                for (const auto &c : std::vector<std::shared_ptr<Ckpt>>(victim->ckpts))
+                    if (c->slot >= 0 || c->chunkOffset >= cut) { dropped.push_back(c); UnindexCkpt(c, false); }
+                for (int s = 0; s < 2; ++s) {
+                    for (const auto &d : victim->slotDigests[s]) DropSlotLocs(*victim, d, s);
+                    victim->slotDigests[s].clear();
+                    victim->slotCkpt[s].reset();
+                }
+                for (auto it = victim->blobs.begin(); it != victim->blobs.end();) {
+                    auto &locs = it->second;
+                    locs.erase(std::remove_if(locs.begin(), locs.end(),
+                                              [cut](const BlobLoc &l) { return l.slot < 0 && l.offset >= cut; }), locs.end());
+                    if (locs.empty()) it = victim->blobs.erase(it); else ++it;
+                }
+                victim->chunks.pop_back();
+                cutKv = victim->chunks.empty() ? 0 : victim->chunks.back().kvEnd;
+                victim->ownKv.resize(size_t(cutKv));
+                victim->chunkSeq--;               // the next append reuses the cut chunk's sequence
+                victim->lease = kTrimLease;       // no writer and no eviction until the cut is durable
+            } else {
+                dropped = victim->ckpts;
+                for (const auto &c : dropped) UnindexCkpt(c, false);
+                if (victim->parent) victim->parent->children--;
+                auto it = files.find(victim->inc);
+                owned = std::move(it->second);
+                files.erase(it);
+            }
+        }
+        if (trim) {
+            // Crash-safe order (same as G4): durable header with the shorter committed length and empty
+            // slots first, then cut the bytes. A crash between the two leaves bytes after committed,
+            // which start-up cuts (Kafka LogSegment.recover).
+            std::string error;
+            bool headerOk = false, cutOk = false;
+            Fd fd(open(victim->path.c_str(), O_RDWR | O_CLOEXEC));
+            if (fd.fd >= 0) {
+                Header next = victim->header;
+                next.committed = cut;
+                next.slotGen[0] = next.slotGen[1] = 0; next.slotBytes[0] = next.slotBytes[1] = 0;
+                int headerIndex = victim->activeHeader;
+                headerOk = WriteHeader("trim_header_write", "trim_header_sync", fd.fd, *victim, next, headerIndex, error);
+                if (headerOk) {
+                    {
+                        std::lock_guard<std::mutex> lock(mu);
+                        next.generation = victim->header.generation + 1;
+                        victim->header = next; victim->activeHeader = headerIndex;
+                    }
+                    const std::string fault = TakeFault("trim_truncate");
+                    if (fault == "crash") dead = true;     // test: crash between the header and the cut
+                    cutOk = !dead && fault.empty() && ftruncate(fd.fd, off_t(cut)) == 0 && fdatasync(fd.fd) == 0;
+                }
+            }
+            const uint64_t phys = fd.fd >= 0 ? PhysicalOfFd(fd.fd) : victim->physical;
+            const uint64_t ns = NowNs() - start;
+            uint64_t freed = 0;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                freed = victim->physical > phys ? victim->physical - phys : 0;
+                usedBytes += phys; usedBytes -= std::min(usedBytes, victim->physical); victim->physical = phys;
+                // A failed header write leaves the old header valid on disk while memory is already cut:
+                // never write this file again in this process (it stays readable below the cut).
+                if (headerOk) victim->lease = 0; else ++counters.trimFailures;
+                ++counters.trims; counters.trimBytes += freed; counters.trimNs += ns;
+            }
+            if (eraseObserver) for (const auto &c : dropped) { try { eraseObserver(c->key, c->identity); } catch (...) {} }
+            std::fprintf(stderr, "[Prefix SSD V5] trim: file=%s cut_offset=%llu kv_left=%llu freed=%llu checkpoints=%zu "
+                         "header=%d truncate=%d ms=%.3f.\n", victim->path.filename().c_str(), (unsigned long long)cut,
+                         (unsigned long long)(victim->header.parentKv + cutKv), (unsigned long long)freed, dropped.size(),
+                         headerOk ? 1 : 0, cutOk ? 1 : 0, Ms(ns));
+            return true;
         }
         const fs::path path = owned->path;
         const uint64_t bytes = owned->physical;
@@ -873,6 +985,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
             if (needData) {
                 file->chunkSeq++;
                 for (const auto &bundle : tail) file->ownKv.push_back(bundle);
+                file->chunks.push_back(File::ChunkRec{oldCommitted, dataImage.total, file->ownKv.size()});
                 for (size_t i = 0; i < dataImage.blobs.size(); ++i)
                     file->blobs[dataImage.blobs[i].digest].push_back(
                         BlobLoc{oldCommitted + dataImage.rel[i], dataImage.blobs[i].payload->size(),
@@ -892,6 +1005,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
             } else ++counters.appends;
             if (dataHasCkpt) {
                 ParseCkpt(ckptJson, file, -1, record);
+                record->chunkOffset = oldCommitted;
                 IndexCkpt(record);
             }
             file->lease = job.writer->id;
@@ -1189,7 +1303,8 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
             for (const auto &bundle : kv.array_items()) file.ownKv.push_back(bundle);
             for (const auto &e : chunk.entries) file.blobs[e.digest].push_back(BlobLoc{offset + e.rel, e.bytes, e.crc, -1});
             file.chunkSeq = chunk.sequence;
-            if (!chunk.ckptJson.empty() && ParseCkpt(chunk.ckptJson, &file, -1, c)) file.ckpts.push_back(c);
+            file.chunks.push_back(File::ChunkRec{offset, chunk.total, file.ownKv.size()});
+            if (!chunk.ckptJson.empty() && ParseCkpt(chunk.ckptJson, &file, -1, c)) { c->chunkOffset = offset; file.ckpts.push_back(c); }
             offset += chunk.total;
         }
         for (int s = 0; s < 2; ++s) {
@@ -1244,6 +1359,7 @@ std::shared_ptr<DiskPrefixV5Store> DiskPrefixV5Store::OpenShared(const std::stri
     if (const char *text = std::getenv("FASTLLM_PREFIX_V5_READ_THREADS")) {
         const int parsed = std::atoi(text); if (parsed > 0 && parsed <= 64) impl->readThreads = parsed;
     }
+    if (const char *text = std::getenv("FASTLLM_PREFIX_V5_TRIM")) impl->trimEnabled = std::string(text) == "1";
     if (const char *text = std::getenv("FASTLLM_PREFIX_V5_DRAIN_MS")) {
         const long long parsed = std::atoll(text); if (parsed > 0) impl->drainMs = uint64_t(parsed);
     }
@@ -1602,6 +1718,8 @@ Json DiskPrefixV5Store::Profile() const {
         {"failures", double(k.failures)}, {"cancelled", double(k.cancelled)}, {"abandoned", double(k.abandoned)},
         {"parent_missing", double(k.parentMissing)}, {"deletes", double(k.deletes)},
         {"delete_ms", Ms(k.deleteNs)}, {"delete_max_ms", Ms(k.deleteMaxNs)}, {"write_ms", Ms(k.writeNs)},
+        {"trims", double(k.trims)}, {"trim_bytes", double(k.trimBytes)}, {"trim_ms", Ms(k.trimNs)},
+        {"trim_failures", double(k.trimFailures)}, {"trim_enabled", impl->trimEnabled},
         {"sync_ms", Ms(k.syncNs)}, {"syncs", double(k.syncs)}, {"dir_syncs", double(k.dirSyncs)},
         {"durable_ms", Ms(k.durableNs)}, {"durable_max_ms", Ms(k.durableMaxNs)}, {"crc_write_ms", Ms(k.crcNs)},
         {"loads", double(k.loads)}, {"load_bytes", double(k.loadBytes)}, {"load_ms", Ms(k.loadNs)},

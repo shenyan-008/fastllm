@@ -558,6 +558,114 @@ static void TestRandomModel(const std::string &base, int seeds) {
     std::fprintf(stderr, "random model: %d seeds x 40 ops\n", seeds);
 }
 
+// ---------------------------------------------------------------- D8 tail truncation (FASTLLM_PREFIX_V5_TRIM=1)
+static uint64_t Used(Env &env) { return std::stoull(env.store->CapacityStatus()["physical_bytes"].string_value()); }
+static bool AllListedRestorable(Env &env, const std::vector<std::vector<int>> &convs, const char *where) {
+    bool ok = true;
+    const auto listed = env.Listed();
+    for (const auto &t : convs)
+        for (int len = 128; len <= int(t.size()); len += 128)
+            if (listed.count(KeyOf(t, len))) {
+                std::vector<int> probe(t.begin(), t.begin() + len + 1);
+                const int got = Restore(env, probe);
+                if (got != len) { ok = false; std::fprintf(stderr, "  %s: listed %d restored %d\n", where, len, got); }
+            }
+    return ok;
+}
+// A long unused conversation loses only its tail; its head stays restorable byte for byte.
+static void TestTrimTailFirst(const std::string &base) {
+    std::mt19937 rng(41);
+    auto a = RandomTokens(rng, 1100), b = RandomTokens(rng, 1100);
+    Env env; env.dir = FreshDir(base, "trim-tail"); env.Open();
+    Save(env, a, 0); env.Barrier();
+    const uint64_t one = Used(env);
+    env.Close();
+    env.quota = one * 3 / 2; env.Open();
+    Save(env, b, 0); env.Barrier();
+    auto p = Profile(env);
+    EXPECT(p["trims"].int_value() >= 1 && p["deletes"].int_value() == 0, "D8 tail trimmed, nothing deleted: %s", p.dump().c_str());
+    EXPECT(Used(env) <= env.quota, "I2 used %llu > quota %llu", (unsigned long long)Used(env), (unsigned long long)env.quota);
+    const auto listed = env.Listed();
+    EXPECT(listed.count(KeyOf(a, 256)), "D8 head of the old conversation kept");
+    EXPECT(!listed.count(KeyOf(a, 1024)), "D8 tail of the old conversation cut");
+    EXPECT(listed.count(KeyOf(b, 1024)), "new save durable");
+    EXPECT(SameIndex(env, "trim-tail"), "index == durable - erased");
+    EXPECT(AllListedRestorable(env, {a, b}, "trim-tail"), "every listed checkpoint byte-exact after trim");
+    std::vector<int> a2 = a; auto x = RandomTokens(rng, 300); a2.insert(a2.end(), x.begin(), x.end());
+    EXPECT(Restore(env, a2) >= 256, "old conversation still hits its head");
+    env.Close(); env.Open();
+    EXPECT(SameIndex(env, "trim-tail restart"), "I3 index after restart");
+    EXPECT(AllListedRestorable(env, {a, b}, "trim-tail restart"), "byte-exact after restart");
+    EXPECT(Profile(env)["startup_truncated"].int_value() == 0, "trimmed file length == committed on disk");
+    env.Close();
+}
+// C12: a parent is never cut below what a live branch uses; the branch survives restart.
+static void TestTrimFloorBranch(const std::string &base) {
+    std::mt19937 rng(42);
+    auto p = RandomTokens(rng, 1100);
+    std::vector<int> c = p; c.resize(600); auto x = RandomTokens(rng, 500); c.insert(c.end(), x.begin(), x.end());
+    Env env; env.dir = FreshDir(base, "trim-floor"); env.Open();
+    Save(env, p, 0); env.Barrier();
+    const int hc = Restore(env, c);
+    EXPECT(hc == 512, "branch restores parent interval 512, got %d", hc);
+    Save(env, c, hc); env.Barrier();
+    EXPECT(Profile(env)["branches"].int_value() == 1, "branch file");
+    const uint64_t two = Used(env);
+    env.Close();
+    env.quota = two * 13 / 10; env.Open();
+    std::vector<std::vector<int>> others;
+    for (int i = 0; i < 4; ++i) {
+        EXPECT(Restore(env, c) >= 1024, "branch hot and whole, round %d", i);   // touches the branch chain
+        auto o = RandomTokens(rng, 700); Save(env, o, 0); env.Barrier(); others.push_back(o);
+        EXPECT(Used(env) <= env.quota, "I2 round %d", i);
+    }
+    const auto listed = env.Listed();
+    EXPECT(listed.count(KeyOf(p, 512)), "C12 parent kept up to the branch point");
+    EXPECT(!listed.count(KeyOf(p, 1024)), "parent tail beyond the branch point cut");
+    EXPECT(Profile(env)["trims"].int_value() >= 1, "trims happened");
+    EXPECT(Restore(env, c) >= 1024, "branch restorable byte-exact after parent trim");
+    EXPECT(SameIndex(env, "trim-floor"), "index == durable - erased");
+    env.Close(); env.Open();
+    EXPECT(SameIndex(env, "trim-floor restart"), "I3 no orphan after restart");
+    EXPECT(Restore(env, c) >= 1024, "branch restorable after restart");
+    env.Close();
+}
+// Crash-safe order: header first, then the cut. A crash or a failed step never serves bad bytes.
+static void TestTrimFaults(const std::string &base) {
+    const char *cases[][2] = {{"trim_truncate", "crash"}, {"trim_truncate", "eio"}, {"trim_header_write", "eio"},
+                              {"trim_header_write", "crash"}, {"trim_header_write", "torn"}, {"trim_header_sync", "eio"},
+                              {"trim_header_sync", "crash"}};
+    int n = 0;
+    for (auto &cs : cases) {
+        std::mt19937 rng(43 + n);
+        auto a = RandomTokens(rng, 1100), b = RandomTokens(rng, 1100);
+        Env env; env.dir = FreshDir(base, std::string("trim-fault-") + cs[0] + "-" + cs[1]); env.Open();
+        Save(env, a, 0); env.Barrier();
+        const uint64_t one = Used(env);
+        const std::set<std::string> before = env.Listed();
+        env.Close();
+        env.quota = one * 3 / 2; env.Open();
+        DiskPrefixV5Store::SetFailpointForTest(cs[0], cs[1]);
+        Save(env, b, 0); env.Barrier();
+        DiskPrefixV5Store::SetFailpointForTest("", "");
+        EXPECT(AllListedRestorable(env, {a, b}, cs[0]), "%s/%s: listed byte-exact in process", cs[0], cs[1]);
+        env.Close(); env.Open();
+        const auto listed = env.Listed();
+        {
+            std::lock_guard<std::mutex> lock(env.mu);
+            for (const auto &k : env.live) EXPECT(listed.count(k), "%s/%s: durable checkpoint missing after restart", cs[0], cs[1]);
+        }
+        EXPECT(listed.count(KeyOf(a, 256)), "%s/%s: head of the trimmed file kept", cs[0], cs[1]);
+        EXPECT(AllListedRestorable(env, {a, b}, cs[0]), "%s/%s: listed byte-exact after restart", cs[0], cs[1]);
+        EXPECT(Used(env) <= env.quota || std::string(cs[1]) != "eio" || std::string(cs[0]) == "trim_truncate",
+               "%s/%s: quota", cs[0], cs[1]);
+        (void)before;
+        env.Close();
+        ++n;
+    }
+    std::fprintf(stderr, "trim faults: %d cases\n", n);
+}
+
 
 // dsh 第15轮第41批 A/repro-A1.cpp (sealed reproducer, verbatim)
 #include <future>
@@ -941,6 +1049,13 @@ int main(int argc, char **argv) {
     ReproB5SharedSlotDigest(base);
         std::printf(g_failures ? "FAIL review failures=%d\n" : "PASS review\n", g_failures); return g_failures ? 1 : 0; }
     if (argc > 3 && std::string(argv[3]) == "random") { TestRandomModel(base, seeds); std::printf(g_failures ? "FAIL\n" : "PASS\n"); return g_failures ? 1 : 0; }
+    if (argc > 3 && std::string(argv[3]) == "trim") {
+        setenv("FASTLLM_PREFIX_V5_TRIM", "1", 1);
+        TestTrimTailFirst(base);
+        TestTrimFloorBranch(base);
+        TestTrimFaults(base);
+        TestRandomModel(base, seeds);   // property test (I1-I5) with tail truncation on
+        std::printf(g_failures ? "FAIL trim failures=%d\n" : "PASS trim\n", g_failures); return g_failures ? 1 : 0; }
     TestMultiTurnSlotsBranch(base);
     TestQuotaPinsEviction(base);
     TestNothingEvictableSkipsAtOnce(base);
