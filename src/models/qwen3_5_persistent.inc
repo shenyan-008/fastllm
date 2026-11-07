@@ -4342,13 +4342,17 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
         auto candidates = store->MatchPrefixes(family,wanted,"prefix",true);
         // V5 junction (draft3 sec. 4 step 4, H24/H25): the deepest page shared with ANY
         // stored conversation. Prefill ends a chunk there so a state is saved at the
-        // branch point (Qwen35JunctionClamp). Text prompts only.
-        if (fastllm::DiskPrefixV5Enabled() && ctx->multimodalPrefixSpans.empty() &&
-            ctx->prefixCachePageKeys.empty()) {
+        // branch point (text: Qwen35JunctionClamp; images: the multimodal chunk loop).
+        // Page identities use the export's key decision (PrefixCachePageKeys(): media keys for
+        // image prompts, none for text). The old condition prefixCachePageKeys.empty() was never
+        // true (Created() fills the text keys), so the junction never fired (0 events in v5e/stab6).
+        if (fastllm::DiskPrefixV5Enabled()) {
             const int pageLen = fastllm::GetPageLen();
-            const int limit = ((int)ctx->allTokens.size()-1)/pageLen*pageLen;
+            const std::vector<std::string> *junctionKeys = ctx->PrefixCachePageKeys();
+            int limit = ((int)ctx->allTokens.size()-1)/pageLen*pageLen;
+            if (junctionKeys) limit = std::min(limit, (int)junctionKeys->size()*pageLen);
             const int junction = limit > 0 ?
-                store->JunctionLength(ComputePageIdentities(ctx->allTokens,limit,pageLen),pageLen) : 0;
+                store->JunctionLength(ComputePageIdentities(ctx->allTokens,limit,pageLen,junctionKeys),pageLen) : 0;
             ctx->intParams["qwen35_v5_junction"] = junction;
             if (junction > 0)
                 FastllmEvent("cache", ctx->requestId, "cache_v5_junction", "junction_tokens=%d", junction);

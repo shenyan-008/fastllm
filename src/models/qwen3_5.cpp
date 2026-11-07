@@ -12243,9 +12243,12 @@ namespace fastllm {
                 Qwen35MoeIsTrueString(std::getenv("FASTLLM_QWEN35_MM_TAIL_ALIGN"));
             const bool alignedTail = mmTailAlign &&
                 currentLen == context->inputTokens / pageLen * pageLen;
+            const auto junctionIt = context->intParams.find("qwen35_v5_junction");
+            const bool atJunction = fastllm::DiskPrefixV5Enabled() && junctionIt != context->intParams.end() &&
+                junctionIt->second > 0 && currentLen == junctionIt->second;
             if (currentLen <= restoredLen || currentLen > context->inputTokens ||
                 chunkSize <= 0 ||
-                ((currentLen - restoredLen) % chunkSize != 0 && !alignedTail)) return ckptReject(__LINE__);
+                ((currentLen - restoredLen) % chunkSize != 0 && !alignedTail && !atJunction)) return ckptReject(__LINE__);
         }
         if (currentLen <= 0 || currentLen > (int)context->allTokens.size() ||
             currentLen % pageLen != 0) {
@@ -41420,7 +41423,17 @@ namespace fastllm {
                     // checkpoint below also records the tail of image prompts.
                     static const bool mmTailAlign =
                         Qwen35MoeIsTrueString(std::getenv("FASTLLM_QWEN35_MM_TAIL_ALIGN"));
-                    int curLen = std::min(chunkSize, totalLen - st);
+                    // Chunks keep the grid of chunkSize from st = 0 (a junction cut below returns
+                    // to it), so later checkpoints stay on the restored-relative grid.
+                    int curLen = std::min(chunkSize - st % chunkSize, totalLen - st);
+                    // V5 junction (draft3 H24/H25) for image prompts: end a chunk at the deepest page
+                    // shared with any stored conversation so its state is saved at the branch point.
+                    if (fastllm::DiskPrefixV5Enabled() && context != nullptr) {
+                        const auto junctionIt = context->intParams.find("qwen35_v5_junction");
+                        const int junction = junctionIt == context->intParams.end() ? 0 : junctionIt->second;
+                        const int rel = junction - prefixTokens;
+                        if (rel > st && rel < st + curLen) curLen = rel - st;
+                    }
                     if (mmTailAlign && st + curLen == totalLen) {
                         const int pageLen = (int)fastllm::GetPageLen();
                         const int end = prefixTokens + st + curLen;
@@ -41750,7 +41763,17 @@ namespace fastllm {
                     // Same opt-in tail rule as the DFlash/MTP loop above.
                     static const bool mmTailAlign =
                         Qwen35MoeIsTrueString(std::getenv("FASTLLM_QWEN35_MM_TAIL_ALIGN"));
-                    int curLen = std::min(chunkSize, totalLen - st);
+                    // Chunks keep the grid of chunkSize from st = 0 (a junction cut below returns
+                    // to it), so later checkpoints stay on the restored-relative grid.
+                    int curLen = std::min(chunkSize - st % chunkSize, totalLen - st);
+                    // V5 junction (draft3 H24/H25) for image prompts: end a chunk at the deepest page
+                    // shared with any stored conversation so its state is saved at the branch point.
+                    if (fastllm::DiskPrefixV5Enabled() && context != nullptr) {
+                        const auto junctionIt = context->intParams.find("qwen35_v5_junction");
+                        const int junction = junctionIt == context->intParams.end() ? 0 : junctionIt->second;
+                        const int rel = junction - prefixTokens;
+                        if (rel > st && rel < st + curLen) curLen = rel - st;
+                    }
                     if (mmTailAlign && st + curLen == totalLen) {
                         const int pageLen = (int)fastllm::GetPageLen();
                         const int end = prefixTokens + st + curLen;
