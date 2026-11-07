@@ -838,9 +838,10 @@ namespace fastllm {
     }
 
     // Pack resumed long-prefill rows into one forward, fair share per row.
+    // Restore drain: default on (accepted 2026-11-07, stab6/finB); FASTLLM_QWEN35_RESTORE_DRAIN=0 disables.
     static bool Qwen35RestoreDrainEnabled() {
         const char *value = std::getenv("FASTLLM_QWEN35_RESTORE_DRAIN");
-        return value != nullptr && std::strcmp(value, "1") == 0;
+        return value == nullptr || std::strcmp(value, "0") != 0;
     }
 
     static bool Qwen35ResumePackEnabled() {

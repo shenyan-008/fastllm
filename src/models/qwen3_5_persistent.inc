@@ -394,14 +394,14 @@ class Qwen35PersistentCache {
     std::string identity, family;
     std::map<ResponseContext*, std::shared_ptr<ExportState>> exports;
     std::map<ResponseContext*, std::shared_ptr<RequestLeaseState>> requestStates;
-    // FASTLLM_PREFIX_V5_REQUEST_HOLD=1: a request keeps the V5 pin of the checkpoint it restored
+    // Request hold (default on with V5; FASTLLM_PREFIX_V5_REQUEST_HOLD=0 disables): a request keeps the V5 pin of the checkpoint it restored
     // until the request ends, so eviction/D8 cannot cut the chain its saves continue (SGLang
     // 8920463c90 radix_cache.py:587-614 inc_lock_ref/dec_lock_ref; stab3 s2: 15 v5_parent_missing).
     std::map<ResponseContext*, std::shared_ptr<DiskPrefixCache::ReadSession>> requestHolds;
     static bool RequestHoldEnabled() {
         static const bool value = [] {
             const char *text = std::getenv("FASTLLM_PREFIX_V5_REQUEST_HOLD");
-            return fastllm::DiskPrefixV5Enabled() && text != nullptr && std::string(text) == "1";
+            return fastllm::DiskPrefixV5Enabled() && (text == nullptr || std::string(text) != "0");
         }();
         return value;
     }

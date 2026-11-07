@@ -617,6 +617,31 @@ def apply_prefix_cache_env(args):
         # SSD 请求等待上限：默认 100 秒；部署命令显式传值时覆盖默认值
         ("prefix_cache_restore_timeout_ms", "FASTLLM_PREFIX_CACHE_RESTORE_TIMEOUT_MS"),
     ]
+    # SSD cache V5 flags: exported only when given on the deploy command (None = keep env / built-in default).
+    v5_switches = [
+        ("prefix_cache_v5", "FASTLLM_PREFIX_V5"),
+        ("prefix_cache_v5_trim", "FASTLLM_PREFIX_V5_TRIM"),
+        ("prefix_cache_v5_request_hold", "FASTLLM_PREFIX_V5_REQUEST_HOLD"),
+        ("prefix_cache_restore_drain", "FASTLLM_QWEN35_RESTORE_DRAIN"),
+        ("prefix_cache_mm_tail_align", "FASTLLM_QWEN35_MM_TAIL_ALIGN"),
+    ]
+    for arg_name, env_name in v5_switches:
+        value = getattr(args, arg_name, None)
+        if value is not None:
+            if value not in ("on", "off"):
+                raise ValueError(f"--{arg_name} must be on or off")
+            os.environ[env_name] = "1" if value == "on" else "0"
+    v5_numbers = [
+        ("prefix_cache_v5_read_threads", "FASTLLM_PREFIX_V5_READ_THREADS", 1, 64),
+        ("prefix_cache_v5_drain_ms", "FASTLLM_PREFIX_V5_DRAIN_MS", 1, 24 * 3600 * 1000),
+        ("prefix_cache_v5_interval_tokens", "FASTLLM_PREFIX_V5_INTERVAL_TOKENS", 1, 1 << 24),
+    ]
+    for arg_name, env_name, low, high in v5_numbers:
+        value = getattr(args, arg_name, None)
+        if value is not None:
+            if not (low <= int(value) <= high):
+                raise ValueError(f"--{arg_name} must be between {low} and {high}")
+            os.environ[env_name] = str(int(value))
     for arg_name, env_name in env_args:
         value = getattr(args, arg_name, -1)
         try:
@@ -1014,9 +1039,28 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument("--prefix_cache_snapshot_max_records", "--prefix-cache-snapshot-max-records",
                         dest = "prefix_cache_snapshot_max_records", type = int, default = -1,
                         help = "全局最多保留的前缀缓存快照数，对应 FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS")
+    # ---- SSD cache V5 (default store since 2026-11-07). Each flag has a built-in default (shown in
+    # the help); a flag given on the deploy command overrides it, an unset flag leaves the environment
+    # variable (or, if that is unset too, the built-in default) in effect.
+    parser.add_argument("--prefix_cache_v5", "--prefix-cache-v5", choices=("on", "off"), default=None,
+                        help="SSD 缓存 V5（默认 on）；off = 回退 V4；对应 FASTLLM_PREFIX_V5")
+    parser.add_argument("--prefix_cache_v5_trim", "--prefix-cache-v5-trim", choices=("on", "off"), default=None,
+                        help="V5 配额满时先截掉久未使用长对话的文件尾部、保留开头（默认 on）；对应 FASTLLM_PREFIX_V5_TRIM")
+    parser.add_argument("--prefix_cache_v5_request_hold", "--prefix-cache-v5-request-hold", choices=("on", "off"), default=None,
+                        help="V5 请求在结束前保护它恢复用的缓存链不被删除（默认 on）；对应 FASTLLM_PREFIX_V5_REQUEST_HOLD")
+    parser.add_argument("--prefix_cache_restore_drain", "--prefix-cache-restore-drain", choices=("on", "off"), default=None,
+                        help="多个请求同时从 SSD 恢复时每轮都接收已读完的数据，避免卡住（默认 on）；对应 FASTLLM_QWEN35_RESTORE_DRAIN")
+    parser.add_argument("--prefix_cache_v5_read_threads", "--prefix-cache-v5-read-threads", type=int, default=None,
+                        help="V5 SSD 读取线程数，1-64（默认 8）；对应 FASTLLM_PREFIX_V5_READ_THREADS")
+    parser.add_argument("--prefix_cache_v5_drain_ms", "--prefix-cache-v5-drain-ms", type=int, default=None,
+                        help="V5 关机时等待未写完数据落盘的上限（毫秒，默认 30000）；对应 FASTLLM_PREFIX_V5_DRAIN_MS")
+    parser.add_argument("--prefix_cache_v5_interval_tokens", "--prefix-cache-v5-interval-tokens", type=int, default=None,
+                        help="V5 长期保留检查点的网格（token，默认 3072）；对应 FASTLLM_PREFIX_V5_INTERVAL_TOKENS")
+    parser.add_argument("--prefix_cache_mm_tail_align", "--prefix-cache-mm-tail-align", choices=("on", "off"), default=None,
+                        help="图片请求在最后一个页边界多存一个检查点（默认 off：2026-11-08 实测恢复答案与不用缓存不一致）；对应 FASTLLM_QWEN35_MM_TAIL_ALIGN")
     parser.add_argument("--prefix_cache_storage_version", "--prefix-cache-storage-version",
                         dest = "prefix_cache_storage_version", type = int, choices = (4,), default = 4,
-                        help = "持久前缀缓存仅支持 v4（默认）；不读写或迁移旧 v3 缓存")
+                        help = "外层目录清单格式（仅 4）；与存储引擎无关，存储引擎默认 V5，见 --prefix_cache_v5")
     parser.add_argument("--gpu_mem_ratio", type = float, default = 0.9, help = "GPU显存使用比例，如0.9表示使用90%%的显存")
     parser.add_argument("--cuda_slab", type = int, default = None,
                         help = "CUDA模型权重slab大小（MiB）；默认按模型选择，0表示关闭")

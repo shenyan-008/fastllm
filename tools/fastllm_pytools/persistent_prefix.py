@@ -1106,9 +1106,10 @@ def configure_persistent_prefix(args, is_qwen35_model, library_path, native_libr
                      "FASTLLM_PREFIX_CACHE_L2_HOST_KV": "1" if l2_mode == "on" else "0",
                      "FASTLLM_PREFIX_CACHE_L2_HOST_KV_MB": str(int(l2_gb * 1024))})
     os.environ.update(exported)
-    prefix_cache_info("[Prefix SSD] configured: directory=%s quota=%.1f GiB restore=%s L2=%s log_level=%s." %
-                      (root, disk_bytes / (1 << 30), policy, l2_mode, prefix_cache_log_level()))
-    prefix_cache_debug("[Prefix SSD] identity=%s, family=%s, format=v%d, directory=%s, quota=%d, "
+    prefix_cache_info("[Prefix SSD] configured: directory=%s quota=%.1f GiB store=%s restore=%s L2=%s log_level=%s." %
+                      (root, disk_bytes / (1 << 30), "v4" if os.environ.get("FASTLLM_PREFIX_V5") == "0" else "v5",
+                       policy, l2_mode, prefix_cache_log_level()))
+    prefix_cache_debug("[Prefix SSD] identity=%s, family=%s, manifest_format=v%d, directory=%s, quota=%d, "
           "restore=%s, restore_timeout_ms=%d, read=request_gated_background, capabilities=0x%x" %
           (keys["identity"], keys["family_identity"], storage_format, root, disk_bytes,
            policy, restore_timeout_ms, capabilities))

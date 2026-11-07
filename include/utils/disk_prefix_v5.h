@@ -58,6 +58,7 @@ public:
     DiskPrefixV5Store &operator=(const DiskPrefixV5Store &) = delete;
 
     std::string Root() const;
+    std::string Settings() const;   // effective tunables, for the startup log
     std::shared_ptr<Writer> BeginWriter();
     // Accepts the checkpoint for the single background writer; completion runs
     // once with durable=true only after the last fdatasync of draft3 sec. 4.

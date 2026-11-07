@@ -53,7 +53,7 @@ constexpr uint64_t kSlotBase = 2 * kHeaderBytes;
 constexpr char kHeaderMagic[8] = {'F','L','V','5','H','D','R','1'};
 constexpr char kChunkMagic[8] = {'F','L','V','5','C','H','K','1'};
 constexpr uint32_t kFormatVersion = 1;
-constexpr int kIntervalTokens = 3072;   // draft3 D10
+constexpr int kDefaultIntervalTokens = 3072;   // draft3 D10; FASTLLM_PREFIX_V5_INTERVAL_TOKENS overrides
 constexpr size_t kChunkFixed = 64;
 constexpr size_t kEntryBytes = 56;
 const char *kFormatText = "fastllm-prefix-v5 1\n";
@@ -376,7 +376,8 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
     Fd lockFd;
     int readThreads = 8;
     uint64_t drainMs = 30000;
-    bool trimEnabled = false;      // D8 tail truncation, FASTLLM_PREFIX_V5_TRIM=1
+    bool trimEnabled = true;       // D8 tail truncation; default on, FASTLLM_PREFIX_V5_TRIM=0 disables
+    int intervalTokens = kDefaultIntervalTokens;
     mutable std::mutex mu;
     std::condition_variable cv, idle;
     std::map<uint64_t, std::unique_ptr<File>> files;
@@ -825,7 +826,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         std::vector<std::pair<std::string, uint64_t>> stateRefs; CollectRefs(valueNoKv, stateRefs);
         // H21 / D10: a prompt end on the 3072 interval grid is an interval state and stays permanent;
         // only off-grid prompt ends use the ping-pong slots (dsh 41 B1).
-        const bool promptEnd = job.value["v5_prompt_end"].bool_value() && length % kIntervalTokens != 0;
+        const bool promptEnd = job.value["v5_prompt_end"].bool_value() && length % intervalTokens != 0;
 
         // ---- choose target file (sec. 4.2) ----
         File *target = nullptr, *parent = nullptr;
@@ -1427,7 +1428,10 @@ std::shared_ptr<DiskPrefixV5Store> DiskPrefixV5Store::OpenShared(const std::stri
     if (const char *text = std::getenv("FASTLLM_PREFIX_V5_READ_THREADS")) {
         const int parsed = std::atoi(text); if (parsed > 0 && parsed <= 64) impl->readThreads = parsed;
     }
-    if (const char *text = std::getenv("FASTLLM_PREFIX_V5_TRIM")) impl->trimEnabled = std::string(text) == "1";
+    if (const char *text = std::getenv("FASTLLM_PREFIX_V5_TRIM")) impl->trimEnabled = std::string(text) != "0";
+    if (const char *text = std::getenv("FASTLLM_PREFIX_V5_INTERVAL_TOKENS")) {
+        const int parsed = std::atoi(text); if (parsed > 0) impl->intervalTokens = parsed;
+    }
     if (const char *text = std::getenv("FASTLLM_PREFIX_V5_DRAIN_MS")) {
         const long long parsed = std::atoll(text); if (parsed > 0) impl->drainMs = uint64_t(parsed);
     }
@@ -1438,6 +1442,11 @@ std::shared_ptr<DiskPrefixV5Store> DiskPrefixV5Store::OpenShared(const std::stri
 }
 
 std::string DiskPrefixV5Store::Root() const { return impl->root.string(); }
+std::string DiskPrefixV5Store::Settings() const {
+    return "quota_bytes=" + std::to_string(impl->quota) + " trim=" + (impl->trimEnabled ? "on" : "off") +
+           " read_threads=" + std::to_string(impl->readThreads) + " drain_ms=" + std::to_string(impl->drainMs) +
+           " interval_tokens=" + std::to_string(impl->intervalTokens);
+}
 
 std::shared_ptr<DiskPrefixV5Store::Writer> DiskPrefixV5Store::BeginWriter() {
     std::lock_guard<std::mutex> lock(impl->mu);

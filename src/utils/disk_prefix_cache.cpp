@@ -816,7 +816,8 @@ struct DiskPrefixCache::Impl {
             std::string v5Error;
             v5 = DiskPrefixV5Store::OpenShared(directory, limit, v5Error);
             Check(v5 != nullptr, v5Error.empty() ? "v5_store_open" : v5Error.c_str());
-            std::fprintf(stderr, "[Prefix SSD V5] enabled: root=%s identity=%s.\n", v5->Root().c_str(), identity.c_str());
+            std::fprintf(stderr, "[Prefix SSD V5] enabled: root=%s identity=%s %s.\n", v5->Root().c_str(), identity.c_str(),
+                         v5->Settings().c_str());
             return;
         }
         Check(v4Mode, "persistent_cache_v4_required");

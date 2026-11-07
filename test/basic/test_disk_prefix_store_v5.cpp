@@ -1137,9 +1137,39 @@ static void ReproA1TrimQuota(const std::string &base) {
            (unsigned long long)badUsed, (unsigned long long)quota, badOp, attempt);
 }
 
+static void TestDefaultsAndOverrides(const std::string &base) {
+    // Unset env -> documented defaults; explicit env -> override (the launcher maps deploy flags to these).
+    for (const char *k : {"FASTLLM_PREFIX_V5_TRIM", "FASTLLM_PREFIX_V5_READ_THREADS", "FASTLLM_PREFIX_V5_DRAIN_MS",
+                          "FASTLLM_PREFIX_V5_INTERVAL_TOKENS"}) unsetenv(k);
+    std::string error;
+    {
+        auto store = DiskPrefixV5Store::OpenShared(base + "/defaults-a", 256ull << 30, error);
+        EXPECT(store != nullptr, "defaults open: %s", error.c_str());
+        if (store) {
+            const std::string got = store->Settings();
+            const std::string want = "quota_bytes=274877906944 trim=on read_threads=8 drain_ms=30000 interval_tokens=3072";
+            EXPECT(got == want, "defaults: got '%s' want '%s'", got.c_str(), want.c_str());
+        }
+    }
+    setenv("FASTLLM_PREFIX_V5_TRIM", "0", 1); setenv("FASTLLM_PREFIX_V5_READ_THREADS", "4", 1);
+    setenv("FASTLLM_PREFIX_V5_DRAIN_MS", "1234", 1); setenv("FASTLLM_PREFIX_V5_INTERVAL_TOKENS", "2048", 1);
+    {
+        auto store = DiskPrefixV5Store::OpenShared(base + "/defaults-b", 16ull << 30, error);
+        EXPECT(store != nullptr, "override open: %s", error.c_str());
+        if (store) {
+            const std::string got = store->Settings();
+            const std::string want = "quota_bytes=17179869184 trim=off read_threads=4 drain_ms=1234 interval_tokens=2048";
+            EXPECT(got == want, "overrides: got '%s' want '%s'", got.c_str(), want.c_str());
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     setenv("FASTLLM_PREFIX_V5", "1", 1);
     setenv("FASTLLM_PREFIX_V5_DRAIN_MS", "20000", 1);
+    // Trim is on by default now; the default-mode tests cover the whole-file eviction path, so they
+    // pin trim off explicitly. "trim" mode turns it on; "defaults" checks the unset defaults.
+    if (!(argc > 3 && std::string(argv[3]) == "defaults")) setenv("FASTLLM_PREFIX_V5_TRIM", "0", 1);
     const std::string base = argc > 1 ? argv[1] : (fs::temp_directory_path() / "fastllm-v5-test").string();
     fs::create_directories(base);
     const int seeds = argc > 2 ? std::atoi(argv[2]) : 20;
@@ -1154,6 +1184,8 @@ int main(int argc, char **argv) {
     ReproB4MetadataQuota(base);
     ReproB5SharedSlotDigest(base);
         std::printf(g_failures ? "FAIL review failures=%d\n" : "PASS review\n", g_failures); return g_failures ? 1 : 0; }
+    if (argc > 3 && std::string(argv[3]) == "defaults") { TestDefaultsAndOverrides(base);
+        std::printf(g_failures ? "FAIL defaults failures=%d\n" : "PASS defaults\n", g_failures); return g_failures ? 1 : 0; }
     if (argc > 3 && std::string(argv[3]) == "random") { TestRandomModel(base, seeds); std::printf(g_failures ? "FAIL\n" : "PASS\n"); return g_failures ? 1 : 0; }
     if (argc > 3 && std::string(argv[3]) == "trim") {
         setenv("FASTLLM_PREFIX_V5_TRIM", "1", 1);
