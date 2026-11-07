@@ -4351,8 +4351,20 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             const std::vector<std::string> *junctionKeys = ctx->PrefixCachePageKeys();
             int limit = ((int)ctx->allTokens.size()-1)/pageLen*pageLen;
             if (junctionKeys) limit = std::min(limit, (int)junctionKeys->size()*pageLen);
-            const int junction = limit > 0 ?
+            int junction = limit > 0 ?
                 store->JunctionLength(ComputePageIdentities(ctx->allTokens,limit,pageLen,junctionKeys),pageLen) : 0;
+            // Never cut inside an image: roll the junction back to the page boundary before the
+            // media item (vLLM 83c078d955 v1/core/sched/scheduler.py:2016-2034, disable_chunked_mm_input
+            // "roll back to before the mm item"). Applied to the junction cut only; the regular chunk
+            // grid is unchanged. fin1/fin3: mimg junction 1408 inside media 0 (4..1534) -> restore != cold;
+            // mi1-v5 (no junction) -> restore == cold.
+            for (bool moved = true; moved && junction > 0;) {
+                moved = false;
+                for (const auto &span : ctx->multimodalPrefixSpans)
+                    if (span.begin < junction && junction < span.end) {
+                        junction = span.begin / pageLen * pageLen; moved = true;
+                    }
+            }
             ctx->intParams["qwen35_v5_junction"] = junction;
             if (junction > 0)
                 FastllmEvent("cache", ctx->requestId, "cache_v5_junction", "junction_tokens=%d", junction);
