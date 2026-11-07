@@ -753,9 +753,14 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
             }
             const uint64_t phys = fd.fd >= 0 ? PhysicalOfFd(fd.fd) : victim->physical;
             const uint64_t ns = NowNs() - start;
-            uint64_t freed = 0;
+            uint64_t freed = 0, kvLeft = 0;
+            std::string name;
             {
                 std::lock_guard<std::mutex> lock(mu);
+                // dsh 43 B: once the lease is cleared another thread may evict and free this File;
+                // copy what the log needs before that.
+                name = victim->path.filename().string();
+                kvLeft = victim->header.parentKv + cutKv;
                 freed = victim->physical > phys ? victim->physical - phys : 0;
                 usedBytes += phys; usedBytes -= std::min(usedBytes, victim->physical); victim->physical = phys;
                 // A failed header write leaves the old header valid on disk while memory is already cut:
@@ -765,8 +770,8 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
             }
             if (eraseObserver) for (const auto &c : dropped) { try { eraseObserver(c->key, c->identity); } catch (...) {} }
             std::fprintf(stderr, "[Prefix SSD V5] trim: file=%s cut_offset=%llu kv_left=%llu freed=%llu checkpoints=%zu "
-                         "header=%d truncate=%d ms=%.3f.\n", victim->path.filename().c_str(), (unsigned long long)cut,
-                         (unsigned long long)(victim->header.parentKv + cutKv), (unsigned long long)freed, dropped.size(),
+                         "header=%d truncate=%d ms=%.3f.\n", name.c_str(), (unsigned long long)cut,
+                         (unsigned long long)kvLeft, (unsigned long long)freed, dropped.size(),
                          headerOk ? 1 : 0, cutOk ? 1 : 0, Ms(ns));
             return true;
         }
@@ -901,6 +906,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         // ---- quota (sec. 4.1, C5, G2: bytes are ready in host memory now) ----
         uint64_t needed = 0;
         if (fresh) needed += kSlotBase;
+        else needed += kBlock;   // dsh 43 A1: the commit writes the inactive header block, which may be a hole
         if (needData) {
             uint64_t data = RoundUp(kChunkFixed + (kvBlobs.size() + (dataHasCkpt ? stateBlobs.size() : 0)) * kEntryBytes +
                                     tailJson.size() + (dataHasCkpt ? ckptJson.size() : 0));

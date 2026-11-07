@@ -1095,6 +1095,48 @@ static void ReproB5SharedSlotDigest(const std::string &base) {
     std::fprintf(stderr, "END B5\n");
 }
 
+
+// dsh 第15轮第43批 A/repro-A1.cpp (sealed reproducer, verbatim)
+static bool ReproA1ReplayOnce(const std::string &dir, uint64_t *badUsed, int *badOp) {
+    Env env; env.dir = FreshDir(dir, "a1"); env.quota = 4ull << 20; env.Open();
+    std::mt19937 rng(1001);
+    std::vector<std::vector<int>> convs;
+    bool ok = true;
+    for (int op = 0; op < 40 && ok; ++op) {
+        const int kind = convs.empty() ? 0 : int(rng() % 10);
+        std::vector<int> t;
+        if (kind < 3) t = RandomTokens(rng, 200 + int(rng() % 1200));
+        else if (kind < 7) {
+            const size_t pick = rng() % convs.size();
+            t = convs[pick];
+            auto add = RandomTokens(rng, 100 + int(rng() % 500)); t.insert(t.end(), add.begin(), add.end());
+        } else if (kind < 9) {
+            auto &b = convs[rng() % convs.size()];
+            t = b; t.resize(size_t(rng() % b.size()) + 1);
+            auto add = RandomTokens(rng, 100 + int(rng() % 500)); t.insert(t.end(), add.begin(), add.end());
+        } else { env.Close(); env.Open(); continue; }
+        const int h = Restore(env, t);
+        Save(env, t, std::max(0, h)); env.Barrier();
+        convs.push_back(t);
+        const uint64_t used = Used(env);
+        if (used > env.quota) { ok = false; *badUsed = used; *badOp = op; }
+    }
+    env.Close();
+    return ok;
+}
+static void ReproA1TrimQuota(const std::string &base) {
+    const uint64_t quota = 4ull << 20;
+    bool ok = true; uint64_t badUsed = 0; int badOp = -1, attempt = 0;
+    for (; attempt < 40 && ok; ++attempt)
+        ok = ReproA1ReplayOnce(base + "/a1-attempt-" + std::to_string(attempt), &badUsed, &badOp);
+    std::fprintf(stderr, "A1 RESULT trim=%s attempts=%d used=%llu quota=%llu over=%llu op=%d",
+                 getenv("FASTLLM_PREFIX_V5_TRIM") ? getenv("FASTLLM_PREFIX_V5_TRIM") : "unset",
+                 attempt, (unsigned long long)badUsed, (unsigned long long)quota,
+                 (unsigned long long)(badUsed > quota ? badUsed - quota : 0), badOp);
+    EXPECT(ok, "A1: trim-enabled save left used=%llu > quota=%llu at op %d (attempt %d of 40)",
+           (unsigned long long)badUsed, (unsigned long long)quota, badOp, attempt);
+}
+
 int main(int argc, char **argv) {
     setenv("FASTLLM_PREFIX_V5", "1", 1);
     setenv("FASTLLM_PREFIX_V5_DRAIN_MS", "20000", 1);
@@ -1120,6 +1162,7 @@ int main(int argc, char **argv) {
         TestTrimFaults(base);
         TestLruAfterRestart(base);
         TestTrimPinnedPrefix(base);
+        ReproA1TrimQuota(base);
         TestRandomModel(base, seeds);   // property test (I1-I5) with tail truncation on
         std::printf(g_failures ? "FAIL trim failures=%d\n" : "PASS trim\n", g_failures); return g_failures ? 1 : 0; }
     TestMultiTurnSlotsBranch(base);
