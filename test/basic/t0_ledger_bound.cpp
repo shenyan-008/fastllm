@@ -1,6 +1,8 @@
-// LEDGERBOUND (FASTLLM_PREFIX_LEDGER_BOUND=1) unit test, header-only ledger.
-// Run twice: without the flag (unchanged behaviour: every durable row and root ref is kept) and
-// with FASTLLM_PREFIX_LEDGER_BOUND=1 FASTLLM_PREFIX_LEDGER_MAX_PAGE_REFS=100 (bounded rows).
+// LEDGERBOUND unit test, header-only ledger. Modes (by environment):
+//   FASTLLM_PREFIX_LEDGER_BOUND=0                       -> unbounded (every durable row and root ref kept)
+//   FASTLLM_PREFIX_LEDGER_MAX_PAGE_REFS=100             -> bounded at 100 page refs
+//   nothing set (V5 default, since 2026-11-08)          -> bound on, budget 0: only the newest idle row kept
+//   FASTLLM_PREFIX_V5=0 (V4 default)                    -> bound on, budget 1048576
 // Build: g++ -std=c++17 -Iinclude test/basic/t0_ledger_bound.cpp -lpthread
 #include "utils/prefix_cache_page_ledger.h"
 
@@ -88,9 +90,10 @@ void TestBounded() {
     CHECK(ledger.Checkpoint(keys.back(), snap));
     CHECK(snap.state == PrefixCachePageLedger::CheckpointState::DURABLE);
     CHECK(ledger.CanRestoreCheckpoint(keys.back(), Root(12).CanonicalKey()));
-    // A forgotten row is untracked exactly as after a restart: not found, and never erasable here.
+    // A forgotten row is untracked exactly as after a restart: not found; erasable as any untracked root.
     CHECK(!ledger.Checkpoint(keys.front(), snap));
-    CHECK(!ledger.CanEraseCheckpoint(keys.front(), Root(1).CanonicalKey()));
+    CHECK(ledger.CanEraseCheckpoint(keys.front(), Root(1).CanonicalKey()) ==
+          PrefixCachePageLedger::UnknownCheckpointErasable());
     // Re-registering a forgotten key starts a fresh row (as after a restart).
     std::vector<PrefixCachePageIdentity> pages{Page(0)};
     CHECK(ledger.RegisterCheckpoint(keys.front(), Root(1), pages) != 0);
@@ -123,10 +126,40 @@ void TestBounded() {
 }
 }  // namespace
 
+// V5 default: budget 0 -> only the newest idle durable row stays; inactive page records go with the rows.
+void TestV5Default() {
+    CHECK(PrefixCachePageLedger::LedgerBoundEnabled());
+    CHECK(PrefixCachePageLedger::LedgerMaxDurablePageRefs() == 0);
+    CHECK(PrefixCachePageLedger::UnknownCheckpointErasable());
+    PrefixCachePageLedger ledger;
+    std::vector<std::string> keys;
+    RegisterChain(ledger, 12, 10, keys);
+    const auto stats = ledger.Stats();
+    CHECK(stats.checkpoints == 1);
+    CHECK(stats.forgotten == 11);
+    CHECK(stats.rootRefs == 120);
+    CHECK(stats.pages == 120);   // only the newest row's pages are still referenced
+    CHECK(ledger.CanRestoreCheckpoint(keys.back(), Root(12).CanonicalKey()));
+    PrefixCachePageLedger::CheckpointSnapshot snap;
+    CHECK(!ledger.Checkpoint(keys.front(), snap));
+    CHECK(ledger.CanEraseCheckpoint(keys.front(), Root(1).CanonicalKey()));   // untracked -> store may reclaim
+    // A row still being written is never forgotten.
+    std::vector<PrefixCachePageIdentity> pages{Page(5000), Page(5001)};
+    const uint64_t g = ledger.RegisterCheckpoint("pending", Root(77), pages);
+    CHECK(g != 0);
+    RegisterChain(ledger, 2, 10, keys);
+    CHECK(ledger.Checkpoint("pending", snap));
+    std::printf("v5-default: checkpoints=%zu pages=%zu root_refs=%zu forgotten=%zu\n",
+                stats.checkpoints, stats.pages, stats.rootRefs, stats.forgotten);
+}
+
 int main() {
     try {
-        if (PrefixCachePageLedger::LedgerBoundEnabled()) TestBounded();
-        else TestUnbounded();
+        const char *budget = std::getenv("FASTLLM_PREFIX_LEDGER_MAX_PAGE_REFS");
+        if (!PrefixCachePageLedger::LedgerBoundEnabled()) TestUnbounded();
+        else if (budget != nullptr) TestBounded();
+        else if (PrefixCachePageLedger::V5StoreEnabled()) TestV5Default();
+        else { CHECK(PrefixCachePageLedger::LedgerMaxDurablePageRefs() == (size_t(1) << 20)); TestUnbounded(); }
     } catch (const std::exception &e) {
         std::fprintf(stderr, "FAIL %s\n", e.what());
         return 1;

@@ -1,4 +1,4 @@
-// HOSTTRIM: periodic glibc malloc_trim(0) on a background thread (FASTLLM_HOST_MALLOC_TRIM_SECONDS=N, default off).
+// HOSTTRIM: periodic glibc malloc_trim(0) on a background thread (FASTLLM_HOST_MALLOC_TRIM_SECONDS=N, default 10 s, 0 = off).
 //
 // Why: SSD checkpoint saves allocate and free many large host blocks on many threads. glibc keeps freed memory
 // inside its per-thread arenas (the dynamic mmap threshold moves these blocks out of mmap after the first
@@ -26,7 +26,7 @@ namespace fastllm {
 // Strict parse: only a plain positive integer number of seconds enables the trimmer.
 inline int HostMallocTrimSeconds() {
     const char *text = std::getenv("FASTLLM_HOST_MALLOC_TRIM_SECONDS");
-    if (text == nullptr || *text == '\0') return 0;
+    if (text == nullptr || *text == '\0') return 10;   // default on since 2026-11-08; "0" turns it off
     char *end = nullptr;
     const long value = std::strtol(text, &end, 10);
     if (end == nullptr || *end != '\0' || value <= 0 || value > 3600) return 0;

@@ -733,10 +733,22 @@ public:
     // DESIGN-v3-segments C8 (S9): with FASTLLM_PREFIX_V4_SEGMENTS=1 a durable root this process
     // never tracked (written before a restart) holds no page here and may be retired by FIFO, the
     // same rule as CanRetireCorruptCheckpoint below. Flag off: unchanged (vetoed).
+    // Same rule as DiskPrefixV5Enabled() (disk_prefix_v5.cpp); repeated here because the ledger is header-only.
+    static bool V5StoreEnabled() {
+        static const bool enabled = [] {
+            const char *value = std::getenv("FASTLLM_PREFIX_V5");
+            return value == nullptr || std::string(value) != "0";
+        }();
+        return enabled;
+    }
+    // An untracked root (after a restart, or forgotten by the ledger bound) may be reclaimed by the store.
+    // FASTLLM_PREFIX_V4_SEGMENTS=1 / other value decides explicitly; unset = on with V5 (the V5 store keeps
+    // in-use files alive with its own pins and writer leases), off with V4 (unchanged).
     static bool UnknownCheckpointErasable() {
         static const bool enabled = [] {
             const char *value = std::getenv("FASTLLM_PREFIX_V4_SEGMENTS");
-            return value != nullptr && value[0] == '1' && value[1] == '\0';
+            if (value == nullptr) return V5StoreEnabled();
+            return value[0] == '1' && value[1] == '\0';
         }();
         return enabled;
     }
@@ -1225,10 +1237,12 @@ public:
     // (default 1048576) are forgotten exactly as after a restart: SSD bytes stay, restore of that
     // root is decided as for an untracked root, and FIFO retirement of that root is vetoed (kept).
     // The newest idle row and any row with a page resident in L2 are never forgotten.
+    // Default ON since 2026-11-08 (memdiag md2: the unbounded ledger was the main host-memory growth);
+    // FASTLLM_PREFIX_LEDGER_BOUND=0 (any value other than "1") turns it off.
     static bool LedgerBoundEnabled() {
         static const bool enabled = [] {
             const char *v = std::getenv("FASTLLM_PREFIX_LEDGER_BOUND");
-            return v != nullptr && v[0] == '1' && v[1] == '\0';
+            return v == nullptr || (v[0] == '1' && v[1] == '\0');
         }();
         return enabled;
     }
@@ -1239,11 +1253,15 @@ public:
         }();
         return enabled;
     }
+    // Unset: 0 with V5 (keep only the newest idle durable row; the V5 store has its own index of what is
+    // on SSD, like vLLM keeps block-hash metadata only for blocks still in the GPU pool,
+    // vllm/v1/core/block_pool.py _maybe_evict_cached_block @83c078d9), 1048576 with V4 (unchanged).
     static size_t LedgerMaxDurablePageRefs() {
         static const size_t value = [] {
             const char *v = std::getenv("FASTLLM_PREFIX_LEDGER_MAX_PAGE_REFS");
-            const long long parsed = v != nullptr ? std::atoll(v) : 0;
-            return parsed > 0 ? size_t(parsed) : size_t(1) << 20;
+            if (v == nullptr || *v == '\0') return V5StoreEnabled() ? size_t(0) : size_t(1) << 20;
+            const long long parsed = std::atoll(v);
+            return parsed >= 0 ? size_t(parsed) : size_t(1) << 20;
         }();
         return value;
     }

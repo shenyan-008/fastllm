@@ -624,6 +624,8 @@ def apply_prefix_cache_env(args):
         ("prefix_cache_v5_request_hold", "FASTLLM_PREFIX_V5_REQUEST_HOLD"),
         ("prefix_cache_restore_drain", "FASTLLM_QWEN35_RESTORE_DRAIN"),
         ("prefix_cache_mm_tail_align", "FASTLLM_QWEN35_MM_TAIL_ALIGN"),
+        ("prefix_cache_ledger_bound", "FASTLLM_PREFIX_LEDGER_BOUND"),
+        ("prefix_cache_v4_segments", "FASTLLM_PREFIX_V4_SEGMENTS"),
     ]
     for arg_name, env_name in v5_switches:
         value = getattr(args, arg_name, None)
@@ -635,6 +637,19 @@ def apply_prefix_cache_env(args):
         ("prefix_cache_v5_read_threads", "FASTLLM_PREFIX_V5_READ_THREADS", 1, 64),
         ("prefix_cache_v5_drain_ms", "FASTLLM_PREFIX_V5_DRAIN_MS", 1, 24 * 3600 * 1000),
         ("prefix_cache_v5_interval_tokens", "FASTLLM_PREFIX_V5_INTERVAL_TOKENS", 1, 1 << 24),
+        # Ranges follow the clamps in the native readers (e.g. write workers / pack workers <= 16, pinned slots <= 64).
+        ("prefix_cache_d2_staging_mb", "FASTLLM_PREFIX_CACHE_D2_STAGING_MB", 1, 1 << 20),
+        ("prefix_cache_drain_timeout_s", "FASTLLM_PREFIX_CACHE_DRAIN_TIMEOUT_S", 1, 24 * 3600),
+        ("prefix_cache_gpu_pin_limit_mb", "FASTLLM_PREFIX_CACHE_GPU_PIN_LIMIT_MB", 1, 1 << 20),
+        ("prefix_cache_hash_pool_mb", "FASTLLM_PREFIX_CACHE_HASH_POOL_MB", 1, 1 << 20),
+        ("prefix_cache_host_limit_max_mb", "FASTLLM_PREFIX_CACHE_HOST_LIMIT_MAX_MB", 1, 1 << 24),
+        ("prefix_cache_min_context_tokens", "FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS", 0, 1 << 24),
+        ("prefix_cache_pack_workers", "FASTLLM_PREFIX_CACHE_PACK_WORKERS", 1, 16),
+        ("prefix_cache_pinned_slots", "FASTLLM_PREFIX_CACHE_PINNED_SLOTS", 1, 64),
+        ("prefix_cache_write_min_reuse", "FASTLLM_PREFIX_CACHE_WRITE_MIN_REUSE", 0, 1 << 20),
+        ("prefix_cache_write_workers", "FASTLLM_PREFIX_CACHE_WRITE_WORKERS", 1, 16),
+        ("prefix_cache_ledger_max_page_refs", "FASTLLM_PREFIX_LEDGER_MAX_PAGE_REFS", 0, 1 << 40),
+        ("host_malloc_trim_seconds", "FASTLLM_HOST_MALLOC_TRIM_SECONDS", 0, 3600),
     ]
     for arg_name, env_name, low, high in v5_numbers:
         value = getattr(args, arg_name, None)
@@ -642,6 +657,16 @@ def apply_prefix_cache_env(args):
             if not (low <= int(value) <= high):
                 raise ValueError(f"--{arg_name} must be between {low} and {high}")
             os.environ[env_name] = str(int(value))
+    v5_choices = [
+        ("prefix_cache_hash_mode", "FASTLLM_PREFIX_CACHE_HASH_MODE", ("inline", "pool1", "pool4")),
+        ("prefix_cache_write_mode", "FASTLLM_PREFIX_CACHE_WRITE_MODE", ("parallel", "serial")),
+    ]
+    for arg_name, env_name, allowed in v5_choices:
+        value = getattr(args, arg_name, None)
+        if value is not None:
+            if value not in allowed:
+                raise ValueError(f"--{arg_name} must be one of {allowed}")
+            os.environ[env_name] = value
     for arg_name, env_name in env_args:
         value = getattr(args, arg_name, -1)
         try:
@@ -1058,6 +1083,38 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help="V5 长期保留检查点的网格（token，默认 3072）；对应 FASTLLM_PREFIX_V5_INTERVAL_TOKENS")
     parser.add_argument("--prefix_cache_mm_tail_align", "--prefix-cache-mm-tail-align", choices=("on", "off"), default=None,
                         help="图片请求在最后一个页边界多存一个检查点（默认 off：2026-11-08 实测恢复答案与不用缓存不一致）；对应 FASTLLM_QWEN35_MM_TAIL_ALIGN")
+    parser.add_argument("--prefix_cache_ledger_bound", "--prefix-cache-ledger-bound", choices=("on", "off"), default=None,
+                        help="内存里的缓存页记录表超过上限时，丢弃最旧的已落盘记录（默认 on）；对应 FASTLLM_PREFIX_LEDGER_BOUND")
+    parser.add_argument("--prefix_cache_ledger_max_page_refs", "--prefix-cache-ledger-max-page-refs", type=int, default=None,
+                        help="缓存页记录表保留的已落盘页引用上限（默认 V5 = 0，只留最新一条，SSD 上的数据由 V5 自己的索引管理；V4 = 1048576）；对应 FASTLLM_PREFIX_LEDGER_MAX_PAGE_REFS")
+    parser.add_argument("--host_malloc_trim_seconds", "--host-malloc-trim-seconds", type=int, default=None,
+                        help="每隔 N 秒把空闲的主机内存还给系统，0 = 关闭（默认 10）；对应 FASTLLM_HOST_MALLOC_TRIM_SECONDS")
+    parser.add_argument("--prefix_cache_v4_segments", "--prefix-cache-v4-segments", choices=("on", "off"), default=None,
+                        help="允许回收内存记录表里没有记录的旧缓存（默认 V5 = on，V4 = off）；对应 FASTLLM_PREFIX_V4_SEGMENTS")
+    parser.add_argument("--prefix_cache_min_context_tokens", "--prefix-cache-min-context-tokens", type=int, default=None,
+                        help="短于该 token 数的请求不读写 SSD 缓存，0 = 不限制（默认 0）；对应 FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS")
+    parser.add_argument("--prefix_cache_write_min_reuse", "--prefix-cache-write-min-reuse", type=int, default=None,
+                        help="同一前缀至少出现几次才写入 SSD，0/1 = 不限制（默认 0）；对应 FASTLLM_PREFIX_CACHE_WRITE_MIN_REUSE")
+    parser.add_argument("--prefix_cache_drain_timeout_s", "--prefix-cache-drain-timeout-s", type=int, default=None,
+                        help="服务关闭时等待缓存写完的上限（秒，默认 300）；对应 FASTLLM_PREFIX_CACHE_DRAIN_TIMEOUT_S")
+    parser.add_argument("--prefix_cache_write_workers", "--prefix-cache-write-workers", type=int, default=None,
+                        help="缓存写入并行通道数，1-16（默认 4）；对应 FASTLLM_PREFIX_CACHE_WRITE_WORKERS")
+    parser.add_argument("--prefix_cache_write_mode", "--prefix-cache-write-mode", choices=("parallel", "serial"), default=None,
+                        help="缓存写入方式：parallel（默认，按 write_workers 并行）或 serial（单通道）；对应 FASTLLM_PREFIX_CACHE_WRITE_MODE")
+    parser.add_argument("--prefix_cache_pack_workers", "--prefix-cache-pack-workers", type=int, default=None,
+                        help="缓存打包线程数，1-16（默认 4）；对应 FASTLLM_PREFIX_CACHE_PACK_WORKERS")
+    parser.add_argument("--prefix_cache_pinned_slots", "--prefix-cache-pinned-slots", type=int, default=None,
+                        help="每个写入通道的锁页缓冲槽数（每槽 8 MiB），1-64（默认 4）；对应 FASTLLM_PREFIX_CACHE_PINNED_SLOTS")
+    parser.add_argument("--prefix_cache_d2_staging_mb", "--prefix-cache-d2-staging-mb", type=int, default=None,
+                        help="每个写入通道从显卡拷出数据的暂存预算（MiB，默认 1024）；对应 FASTLLM_PREFIX_CACHE_D2_STAGING_MB")
+    parser.add_argument("--prefix_cache_gpu_pin_limit_mb", "--prefix-cache-gpu-pin-limit-mb", type=int, default=None,
+                        help="保存时每张卡可暂时保留的显存页预算（MiB，默认自动 = min(256, 缓存池/10)）；对应 FASTLLM_PREFIX_CACHE_GPU_PIN_LIMIT_MB")
+    parser.add_argument("--prefix_cache_host_limit_max_mb", "--prefix-cache-host-limit-max-mb", type=int, default=None,
+                        help="自动主机内存预算的基础上限（MiB，默认 8192）；显式 --prefix_cache_host_limit_mb 时不生效；对应 FASTLLM_PREFIX_CACHE_HOST_LIMIT_MAX_MB")
+    parser.add_argument("--prefix_cache_hash_mode", "--prefix-cache-hash-mode", choices=("inline", "pool1", "pool4"), default=None,
+                        help="缓存校验哈希的计算方式：inline（默认）、pool1、pool4；对应 FASTLLM_PREFIX_CACHE_HASH_MODE")
+    parser.add_argument("--prefix_cache_hash_pool_mb", "--prefix-cache-hash-pool-mb", type=int, default=None,
+                        help="哈希线程池的内存预算（MiB，默认 512，仅 pool1/pool4 时生效）；对应 FASTLLM_PREFIX_CACHE_HASH_POOL_MB")
     parser.add_argument("--prefix_cache_storage_version", "--prefix-cache-storage-version",
                         dest = "prefix_cache_storage_version", type = int, choices = (4,), default = 4,
                         help = "外层目录清单格式（仅 4）；与存储引擎无关，存储引擎默认 V5，见 --prefix_cache_v5")
