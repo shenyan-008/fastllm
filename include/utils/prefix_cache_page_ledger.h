@@ -211,7 +211,7 @@ public:
         static thread_local CommitTiming timing;
         return timing;
     }
-    explicit PrefixCachePageLedger(size_t maxRecords = 262144)
+    explicit PrefixCachePageLedger(size_t maxRecords = LedgerDefaultMaxRecords())
         : ledgerId_(NextLedgerId()), maxRecords_(std::max<size_t>(1, maxRecords)) {}
     PrefixCachePageLedger(const PrefixCachePageLedger &) = delete;
     PrefixCachePageLedger &operator=(const PrefixCachePageLedger &) = delete;
@@ -741,13 +741,24 @@ public:
         }();
         return enabled;
     }
+    // L2 host KV (FASTLLM_PREFIX_CACHE_L2_HOST_KV, same rule as PublisherPageHashIsChain): with L2 on, pages
+    // migrate L1 -> L2 and a reclaim can leave the SSD root as the only copy, so the ledger must keep durable
+    // rows and roots ("never delete the last good backup"); the V5 memory defaults below apply only with L2 off.
+    static bool L2HostKvEnabled() {
+        static const bool enabled = [] {
+            const char *text = std::getenv("FASTLLM_PREFIX_CACHE_L2_HOST_KV");
+            return text != nullptr && text[0] != '0';
+        }();
+        return enabled;
+    }
+    static bool V5LeanLedger() { return V5StoreEnabled() && !L2HostKvEnabled(); }
     // An untracked root (after a restart, or forgotten by the ledger bound) may be reclaimed by the store.
     // FASTLLM_PREFIX_V4_SEGMENTS=1 / other value decides explicitly; unset = on with V5 (the V5 store keeps
     // in-use files alive with its own pins and writer leases), off with V4 (unchanged).
     static bool UnknownCheckpointErasable() {
         static const bool enabled = [] {
             const char *value = std::getenv("FASTLLM_PREFIX_V4_SEGMENTS");
-            if (value == nullptr) return V5StoreEnabled();
+            if (value == nullptr) return V5LeanLedger();
             return value[0] == '1' && value[1] == '\0';
         }();
         return enabled;
@@ -1253,13 +1264,26 @@ public:
         }();
         return enabled;
     }
+    // Soft cap on page records before inactive ones (not resident, no refs/leases/roots) are swept.
+    // FASTLLM_PREFIX_LEDGER_MAX_RECORDS=N overrides; unset = 1 with V5 (inactive records are swept at once:
+    // they describe nothing that is in the GPU pool or reachable from a tracked root; memfix mf1 showed them
+    // growing towards the old cap, 2048 -> 223616), 262144 with V4 (unchanged).
+    static size_t LedgerDefaultMaxRecords() {
+        static const size_t value = [] {
+            const char *v = std::getenv("FASTLLM_PREFIX_LEDGER_MAX_RECORDS");
+            const long long parsed = (v != nullptr && *v != '\0') ? std::atoll(v) : 0;
+            if (parsed > 0) return size_t(parsed);
+            return V5LeanLedger() ? size_t(1) : size_t(262144);
+        }();
+        return value;
+    }
     // Unset: 0 with V5 (keep only the newest idle durable row; the V5 store has its own index of what is
     // on SSD, like vLLM keeps block-hash metadata only for blocks still in the GPU pool,
     // vllm/v1/core/block_pool.py _maybe_evict_cached_block @83c078d9), 1048576 with V4 (unchanged).
     static size_t LedgerMaxDurablePageRefs() {
         static const size_t value = [] {
             const char *v = std::getenv("FASTLLM_PREFIX_LEDGER_MAX_PAGE_REFS");
-            if (v == nullptr || *v == '\0') return V5StoreEnabled() ? size_t(0) : size_t(1) << 20;
+            if (v == nullptr || *v == '\0') return V5LeanLedger() ? size_t(0) : size_t(1) << 20;
             const long long parsed = std::atoll(v);
             return parsed >= 0 ? size_t(parsed) : size_t(1) << 20;
         }();

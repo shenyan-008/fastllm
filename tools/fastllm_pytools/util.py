@@ -649,6 +649,7 @@ def apply_prefix_cache_env(args):
         ("prefix_cache_write_min_reuse", "FASTLLM_PREFIX_CACHE_WRITE_MIN_REUSE", 0, 1 << 20),
         ("prefix_cache_write_workers", "FASTLLM_PREFIX_CACHE_WRITE_WORKERS", 1, 16),
         ("prefix_cache_ledger_max_page_refs", "FASTLLM_PREFIX_LEDGER_MAX_PAGE_REFS", 0, 1 << 40),
+        ("prefix_cache_ledger_max_records", "FASTLLM_PREFIX_LEDGER_MAX_RECORDS", 1, 1 << 30),
         ("host_malloc_trim_seconds", "FASTLLM_HOST_MALLOC_TRIM_SECONDS", 0, 3600),
     ]
     for arg_name, env_name, low, high in v5_numbers:
@@ -1086,11 +1087,13 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument("--prefix_cache_ledger_bound", "--prefix-cache-ledger-bound", choices=("on", "off"), default=None,
                         help="内存里的缓存页记录表超过上限时，丢弃最旧的已落盘记录（默认 on）；对应 FASTLLM_PREFIX_LEDGER_BOUND")
     parser.add_argument("--prefix_cache_ledger_max_page_refs", "--prefix-cache-ledger-max-page-refs", type=int, default=None,
-                        help="缓存页记录表保留的已落盘页引用上限（默认 V5 = 0，只留最新一条，SSD 上的数据由 V5 自己的索引管理；V4 = 1048576）；对应 FASTLLM_PREFIX_LEDGER_MAX_PAGE_REFS")
+                        help="缓存页记录表保留的已落盘页引用上限（默认 V5 且 L2 关 = 0，只留最新一条，SSD 上的数据由 V5 自己的索引管理；V4 或 L2 开 = 1048576）；对应 FASTLLM_PREFIX_LEDGER_MAX_PAGE_REFS")
+    parser.add_argument("--prefix_cache_ledger_max_records", "--prefix-cache-ledger-max-records", type=int, default=None,
+                        help="缓存页记录表里无用记录（不在显卡上、无引用）攒到多少条才清理（默认 V5 且 L2 关 = 1，即随时清理；V4 或 L2 开 = 262144）；对应 FASTLLM_PREFIX_LEDGER_MAX_RECORDS")
     parser.add_argument("--host_malloc_trim_seconds", "--host-malloc-trim-seconds", type=int, default=None,
                         help="每隔 N 秒把空闲的主机内存还给系统，0 = 关闭（默认 10）；对应 FASTLLM_HOST_MALLOC_TRIM_SECONDS")
     parser.add_argument("--prefix_cache_v4_segments", "--prefix-cache-v4-segments", choices=("on", "off"), default=None,
-                        help="允许回收内存记录表里没有记录的旧缓存（默认 V5 = on，V4 = off）；对应 FASTLLM_PREFIX_V4_SEGMENTS")
+                        help="允许回收内存记录表里没有记录的旧缓存（默认 V5 且 L2 关 = on；V4 或 L2 开 = off）；对应 FASTLLM_PREFIX_V4_SEGMENTS")
     parser.add_argument("--prefix_cache_min_context_tokens", "--prefix-cache-min-context-tokens", type=int, default=None,
                         help="短于该 token 数的请求不读写 SSD 缓存，0 = 不限制（默认 0）；对应 FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS")
     parser.add_argument("--prefix_cache_write_min_reuse", "--prefix-cache-write-min-reuse", type=int, default=None,

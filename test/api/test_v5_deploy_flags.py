@@ -11,6 +11,7 @@ ENV = ["FASTLLM_PREFIX_V5", "FASTLLM_PREFIX_V5_TRIM", "FASTLLM_PREFIX_V5_REQUEST
 NEW = {  # flag -> (value, env, exported)
     "--prefix_cache_ledger_bound": ("off", "FASTLLM_PREFIX_LEDGER_BOUND", "0"),
     "--prefix_cache_ledger_max_page_refs": ("4096", "FASTLLM_PREFIX_LEDGER_MAX_PAGE_REFS", "4096"),
+    "--prefix_cache_ledger_max_records": ("4096", "FASTLLM_PREFIX_LEDGER_MAX_RECORDS", "4096"),
     "--host_malloc_trim_seconds": ("0", "FASTLLM_HOST_MALLOC_TRIM_SECONDS", "0"),
     "--prefix_cache_v4_segments": ("on", "FASTLLM_PREFIX_V4_SEGMENTS", "1"),
     "--prefix_cache_min_context_tokens": ("2048", "FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS", "2048"),
@@ -56,7 +57,7 @@ args, env = run(["--prefix_cache_v5_trim", "on"], {"FASTLLM_PREFIX_V5_TRIM": "0"
 check(env["FASTLLM_PREFIX_V5_TRIM"] == "1", "flag beats env")
 argv = [x for k, v in NEW.items() for x in (k, v[0])]
 args, env = run(argv)
-check(all(env[v[1]] == v[2] for v in NEW.values()), f"16 new overrides exported: {[(v[1], env[v[1]]) for v in NEW.values() if env[v[1]] != v[2]]}")
+check(all(env[v[1]] == v[2] for v in NEW.values()), f"17 new overrides exported: {[(v[1], env[v[1]]) for v in NEW.values() if env[v[1]] != v[2]]}")
 try:
     pp_fields = __import__("persistent_prefix")._classified
     sp0 = util.make_normal_parser("fastllm", add_help=False); util.add_server_args(sp0)

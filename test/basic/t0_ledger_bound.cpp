@@ -2,7 +2,7 @@
 //   FASTLLM_PREFIX_LEDGER_BOUND=0                       -> unbounded (every durable row and root ref kept)
 //   FASTLLM_PREFIX_LEDGER_MAX_PAGE_REFS=100             -> bounded at 100 page refs
 //   nothing set (V5 default, since 2026-11-08)          -> bound on, budget 0: only the newest idle row kept
-//   FASTLLM_PREFIX_V5=0 (V4 default)                    -> bound on, budget 1048576
+//   FASTLLM_PREFIX_V5=0 (V4) or FASTLLM_PREFIX_CACHE_L2_HOST_KV=1 -> bound on, budget 1048576 (old protection)
 // Build: g++ -std=c++17 -Iinclude test/basic/t0_ledger_bound.cpp -lpthread
 #include "utils/prefix_cache_page_ledger.h"
 
@@ -149,6 +149,19 @@ void TestV5Default() {
     CHECK(g != 0);
     RegisterChain(ledger, 2, 10, keys);
     CHECK(ledger.Checkpoint("pending", snap));
+    // Rows with disjoint pages: forgotten rows' page records must not stay behind as inactive records.
+    CHECK(PrefixCachePageLedger::LedgerDefaultMaxRecords() == 1);
+    PrefixCachePageLedger disjoint;
+    for (int k = 0; k < 6; ++k) {
+        std::vector<PrefixCachePageIdentity> own;
+        for (int p = 0; p < 10; ++p) own.push_back(Page(20000 + k * 100 + p));
+        const std::string key = "disjoint-" + std::to_string(k);
+        const uint64_t gen = disjoint.RegisterCheckpoint(key, Root(200 + k), own);
+        CHECK(gen != 0 && disjoint.FinishCheckpoint(key, Root(200 + k), gen, true));
+    }
+    CHECK(disjoint.Stats().checkpoints == 1);
+    CHECK(disjoint.Stats().pages == 10);   // only the newest row's pages
+    CHECK(disjoint.CanRestoreCheckpoint("disjoint-5", Root(205).CanonicalKey()));
     std::printf("v5-default: checkpoints=%zu pages=%zu root_refs=%zu forgotten=%zu\n",
                 stats.checkpoints, stats.pages, stats.rootRefs, stats.forgotten);
 }
@@ -158,7 +171,7 @@ int main() {
         const char *budget = std::getenv("FASTLLM_PREFIX_LEDGER_MAX_PAGE_REFS");
         if (!PrefixCachePageLedger::LedgerBoundEnabled()) TestUnbounded();
         else if (budget != nullptr) TestBounded();
-        else if (PrefixCachePageLedger::V5StoreEnabled()) TestV5Default();
+        else if (PrefixCachePageLedger::V5LeanLedger()) TestV5Default();
         else { CHECK(PrefixCachePageLedger::LedgerMaxDurablePageRefs() == (size_t(1) << 20)); TestUnbounded(); }
     } catch (const std::exception &e) {
         std::fprintf(stderr, "FAIL %s\n", e.what());

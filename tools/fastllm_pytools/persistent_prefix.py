@@ -106,7 +106,7 @@ EXECUTION_FIELDS = {
               "prefix_cache_v5 prefix_cache_v5_trim prefix_cache_v5_request_hold prefix_cache_restore_drain "
               "prefix_cache_v5_read_threads prefix_cache_v5_drain_ms prefix_cache_v5_interval_tokens "
               "prefix_cache_mm_tail_align "
-              "prefix_cache_ledger_bound prefix_cache_ledger_max_page_refs host_malloc_trim_seconds "
+              "prefix_cache_ledger_bound prefix_cache_ledger_max_page_refs prefix_cache_ledger_max_records host_malloc_trim_seconds "
               "prefix_cache_v4_segments prefix_cache_min_context_tokens prefix_cache_write_min_reuse "
               "prefix_cache_drain_timeout_s prefix_cache_write_workers prefix_cache_write_mode "
               "prefix_cache_pack_workers prefix_cache_pinned_slots prefix_cache_d2_staging_mb "
