@@ -12701,6 +12701,40 @@ namespace fastllm {
 #endif
             }
         }
+#ifdef USE_CUDA
+        // Diagnosis only (default off): FASTLLM_DIAG_RESTORE_HASH=1 prints a
+        // content hash of the restored linear-attention state, so two runs can
+        // show whether the restored inputs or the following forward differ.
+        {
+            static const bool diagHash = [] {
+                const char *env = std::getenv("FASTLLM_DIAG_RESTORE_HASH");
+                return env != nullptr && env[0] == '1' && env[1] == '\0';
+            }();
+            if (diagHash) {
+                uint64_t h = 1469598103934665603ULL;
+                auto mix = [&](const Data &d, int device) {
+                    if (d.cudaData == nullptr) return;
+                    std::vector<uint8_t> host(d.GetBytes());
+                    FastllmCudaSetDevice(device);
+                    FastllmCudaCopyFromDeviceToHost(host.data(), d.cudaData, host.size());
+                    for (uint8_t b : host) { h ^= b; h *= 1099511628211ULL; }
+                };
+                int tensors = 0;
+                for (int i = 0; i < this->block_cnt && i < (int)context->pastKeyValues.size(); i++) {
+                    if (!Qwen35LayerIsLinearAttention(this, i)) continue;
+                    for (Data *d : {&context->pastKeyValues[i].first, &context->pastKeyValues[i].second}) {
+                        if (d->multiDeviceData) {
+                            for (auto &it : d->multiDeviceDatas) if (it.second) { mix(*it.second, it.first); ++tensors; }
+                        } else if (!d->dataDeviceIds.empty()) { mix(*d, d->dataDeviceIds[0]); ++tensors; }
+                    }
+                }
+                printf("[DIAG-RESTORE] request=%d cached=%d gdn_tensors=%d gdn_hash=%016llx\n",
+                       context != nullptr ? (int)context->requestId : -1, cachedLen, tensors,
+                       (unsigned long long)h);
+                fflush(stdout);
+            }
+        }
+#endif
         if (requireDFlash) {
             PrefixCacheDebug("[Qwen3.5 DFlash2] prefix cache restored: tokens=%d, draft_kv_tokens=%d.\n",
                    cachedLen, restoredDFlashCacheTokens);
