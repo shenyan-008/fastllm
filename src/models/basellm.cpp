@@ -1907,7 +1907,7 @@ namespace fastllm {
     // Both schedulers restore the same page references and model-specific
     // companion state. Called while scheduling is locked, between forwards.
     static PagedCacheManager *RestoreResidentPrefixImpl(basellm *model, ResponseContext *ctx) {
-        if ((model->kvMemConfig.enabled && !model->SupportsKvMemPrefixCache()) || !ctx->multimodalInput.empty() || ctx->cacheLen != 0 ||
+        if ((model->kvMemConfig.enabled && !model->SupportsKvMemPrefixCache()) || !ctx->CanUsePagedPrefixCache() || ctx->cacheLen != 0 ||
             ctx->intParams.count("paged_prefix_restore_disabled")) return nullptr;
         PagedCacheManager *probeManager = nullptr;
         bool queryUnboundedLayersOnly = false;
@@ -1953,7 +1953,13 @@ namespace fastllm {
                 auto it = queriedPages.find(manager);
                 if (it == queriedPages.end()) {
                     std::vector<int> pages;
-                    manager->QueryPrefix(preview.Hashes(manager->pageLen), preview.matches[manager], pages, true);
+                    if (ctx->multimodalInput.empty()) {
+                        manager->QueryPrefix(preview.Hashes(manager->pageLen), preview.matches[manager], pages, true);
+                    } else {
+                        // Media pages carry position/identity keys that text-page
+                        // hashes cannot express; keep the keyed token lookup.
+                        manager->Query(ctx->currentTokens, pages, ctx->PrefixCachePageKeys(), nullptr, true);
+                    }
                     it = queriedPages.insert(std::make_pair(manager, std::move(pages))).first;
                 }
                 return it->second;
