@@ -361,6 +361,20 @@ if (USE_CUDA)
         message(STATUS "FlashInfer kernels: OFF (all CUDA architectures are below sm_70)")
         add_compile_definitions(FASTLLM_CUDA_LEGACY_ONLY)
     endif()
+    # Same reasoning for kernels whose device code exists only on sm_80+: the
+    # host pass must not reference them when no device pass will define them.
+    set(FASTLLM_CUDA_NO_SM80 ON)
+    foreach(FASTLLM_CUDA_ARCH IN LISTS FASTLLM_CUDA_ARCHITECTURES)
+        string(REGEX MATCH "^[0-9]+" FASTLLM_CUDA_ARCH_NUMBER
+            "${FASTLLM_CUDA_ARCH}")
+        if (FASTLLM_CUDA_ARCH_NUMBER STREQUAL "" OR
+            FASTLLM_CUDA_ARCH_NUMBER GREATER_EQUAL 80)
+            set(FASTLLM_CUDA_NO_SM80 OFF)
+        endif()
+    endforeach()
+    if (FASTLLM_CUDA_NO_SM80)
+        add_compile_definitions(FASTLLM_CUDA_NO_SM80)
+    endif()
     if (CUDA_NO_TENSOR_CORE)
         add_compile_definitions(CUDA_NO_TENSOR_CORE)
     endif()
