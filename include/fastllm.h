@@ -756,7 +756,7 @@ namespace fastllm {
     };
 
     struct CacheTrieNode {
-        uint64_t nodeId = 0;
+        int pageId = -1;
         long long timestamp = 0;
         std::string extraKey; // Full media/position identity; empty for text.
         std::unordered_map<uint64_t, CacheTrieNode*> children;
@@ -771,7 +771,7 @@ namespace fastllm {
         uint64_t pageHash = 0;
         // Owned event recorded after the writes on this page's producer stream.
         std::shared_ptr<void> producerEvent;
-        int pageId = -1;
+        uint64_t nodeId = 0;
         // Child lookup helpers with the upstream node interface, over the
         // single children map this cache manager maintains.
         bool HasChildren() const { return !children.empty(); }
@@ -803,9 +803,8 @@ namespace fastllm {
             // 空闲页双池：freePages 不在 Trie 中，triePages 在 Trie 中但未被引用
             std::vector<int> freePages;
             std::vector<int> triePages;
-            // Page IDs are dense. Avoid allocating hash-set nodes whenever
-            // a cached prefix enters or leaves the unused-page pools.
-            std::vector<uint8_t> freePageFlags;
+            std::unordered_set<int> freePagesSet;
+            std::unordered_set<int> triePagesSet;
             std::mutex pageIndexLocker;
 
             int FreePageCount() const {
@@ -911,7 +910,7 @@ namespace fastllm {
 
             // Trie树缓存管理
             CacheTrieNode *trieRoot = nullptr;
-            std::vector<CacheTrieNode*> pageToTrieNode;
+            std::unordered_map<int, CacheTrieNode*> pageToTrieNode;
 
             void SetMaxPages(int maxPages);
             int GetUnusedPageIndex(bool pick, bool onlyFree,
@@ -983,7 +982,6 @@ namespace fastllm {
             // (onRecordPage runs inside Record's critical section).
             void PickLocked(const std::vector<int> &pageIds);
 
-            static constexpr uint64_t TokenHashMultiplier = 1000000007ULL;
             static uint64_t HashTokenPage(const int *tokens, int len);
             static uint64_t HashTokenPrefixPage(uint64_t parentHash, const int *tokens,
                                                 int len, const std::string &extraKey = "");
@@ -1047,6 +1045,7 @@ namespace fastllm {
             // 用途：让模型侧能说清"这份快照写完之后，页账本被淘汰过几次"（**只观测、不作废**
             // —— 精确性已由 maxCachedLen 夹取保证）。
             uint64_t evictionEpoch = 0;
+
             // Upstream prefix-preview interface (text pages only: the hashes are
             // HashTokenPage values, which equal this trie's edge hashes when a page
             // has no extra key). Hashes belong to an immutable, caller-validated
