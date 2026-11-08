@@ -5957,8 +5957,34 @@ FastllmCudaTryMallocResult FastllmCudaTryMalloc(
     return result;
 }
 
+// Diagnosis only (default off): FASTLLM_CUDA_POOL_FILL=<byte> fills every
+// FastllmCudaMalloc result, so a kernel that reads memory it never wrote
+// becomes independent of what an earlier request left in a reused buffer.
+static int FastllmCudaPoolFillByte() {
+    static int value = []() {
+        const char *env = std::getenv("FASTLLM_CUDA_POOL_FILL");
+        if (env == nullptr || env[0] == '\0') return -1;
+        int v = atoi(env);
+        printf("[CUDA] pool fill enabled: byte=%d\n", v & 255);
+        return v & 255;
+    }();
+    return value;
+}
+
 void * FastllmCudaMalloc(size_t size) {
-    return FastllmCudaMallocImpl(size, nullptr);
+    void *ret = FastllmCudaMallocImpl(size, nullptr);
+    const int fill = FastllmCudaPoolFillByte();
+    if (fill >= 0 && ret != nullptr && size > 0) {
+        cudaStreamCaptureStatus a = cudaStreamCaptureStatusNone, b = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(cudaStreamPerThread, &a);
+        cudaStreamIsCapturing(cudaStreamLegacy, &b);
+        if (a == cudaStreamCaptureStatusNone && b == cudaStreamCaptureStatusNone) {
+            cudaDeviceSynchronize();
+            cudaMemset(ret, fill, size);
+            cudaDeviceSynchronize();
+        }
+    }
+    return ret;
 }
 
 void FastllmCudaForceFree(void *ret) {
