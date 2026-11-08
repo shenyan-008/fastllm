@@ -118,6 +118,14 @@ EXECUTION_FIELDS = {
               "tool_call_parser model_name host port api_key temperature top_p top_k repeat_penalty "
               "think hide_input dev_mode startup_progress env", "runtime-only",
               "Deployment, scheduling, decoding or speculative state; not dense target mathematics"),
+    **_fields("_auto_explicit auto auto_disk_cache_ratio auto_gpu_memory_limit auto_host_memory_limit "
+              "force_ddr_limit autotune autotune_budget autotune_profile autotune_prompt",
+              "runtime-only", "Automatic resource planning and launch tuning; not target mathematics"),
+    **_fields("pd prefill_batch_requests prefill_batch_tokens prefill_max_requests prefill_max_wait_ms "
+              "prefill_min_decode_requests", "runtime-only",
+              "KV manager and prefill batching schedule; not target mathematics"),
+    **_fields("attn_dp_size ep draft_gpu_resident indexer_dtype indexer_tp_storage", "runtime-only",
+              "DeepSeek-V4.1/MiMo MoE/Naive DSA placement options; unused by the dense Qwen3.5 target"),
 }
 TEXT_FIELDS = {
     **_fields("hidden_size num_hidden_layers num_layers n_layer num_attention_heads n_head "
