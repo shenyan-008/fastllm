@@ -6315,6 +6315,8 @@ namespace fastllm {
         delete node;
     }
 
+    static void FastllmDiagSortFreePages(std::vector<int> &freePages);
+
     int PagedCacheManager::GetUnusedPageIndex(
             bool pick, bool onlyFree, const RecycleRequestIdentity &identity) {
         // KVPAIR: paired K/V allocation (see fastllm.h); -1 means "use the single-manager path below".
@@ -6360,19 +6362,7 @@ namespace fastllm {
         }
 
         if (!this->freePages.empty()) {
-            // Diagnosis only (default off): FASTLLM_PAGED_FREE_MAX_FIRST=1 hands out
-            // the highest free page first, so every request gets the same
-            // descending contiguous layout as the first request of a process.
-            static const bool maxFirst = [] {
-                const char *env = std::getenv("FASTLLM_PAGED_FREE_MAX_FIRST");
-                const bool on = env != nullptr && env[0] == '1' && env[1] == '\0';
-                if (on) printf("[PagedCache] free-max-first enabled\n");
-                return on;
-            }();
-            if (maxFirst) {
-                auto it = std::max_element(this->freePages.begin(), this->freePages.end());
-                std::iter_swap(it, this->freePages.end() - 1);
-            }
+            FastllmDiagSortFreePages(this->freePages);
             const int pageIndex = this->freePages.back();
             if (pick) {
                 this->freePages.pop_back();
@@ -6556,6 +6546,21 @@ namespace fastllm {
         value->pairPartner = key;
     }
 
+    // Diagnosis only (default off): FASTLLM_PAGED_FREE_MAX_FIRST=1 keeps the free
+    // list ascending before every pick, so the back-first scans hand out the
+    // highest free page and every request gets the same descending contiguous
+    // layout as the first request of a process.
+    static void FastllmDiagSortFreePages(std::vector<int> &freePages) {
+        static const bool on = [] {
+            const char *env = std::getenv("FASTLLM_PAGED_FREE_MAX_FIRST");
+            return env != nullptr && env[0] == '1' && env[1] == '\0';
+        }();
+        if (!on) return;
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) { printf("[PagedCache] free-max-first enabled\n"); fflush(stdout); }
+        if (!std::is_sorted(freePages.begin(), freePages.end())) std::sort(freePages.begin(), freePages.end());
+    }
+
     bool PagedCacheManager::PairClaimableLocked(int page) const {
         if (page < 0 || page >= this->maxPages || this->pageRefCount[page] != 0 ||
             this->pendingRecyclePages.count(page) || this->quarantinedRecyclePages.count(page) ||
@@ -6603,6 +6608,7 @@ namespace fastllm {
             ++this->pairConsumed;
             return page;
         }
+        FastllmDiagSortFreePages(this->freePages);
         int chosen = -1;
         for (int i = (int)this->freePages.size() - 1; i >= 0 && chosen < 0; --i)
             if (partner->PairClaimableLocked(this->freePages[i])) chosen = this->freePages[i];
@@ -6642,6 +6648,7 @@ namespace fastllm {
         for (const auto &reservation : this->pairReserved)
             if (reservation.owner == self && (int)pages.size() < count) pages.push_back(reservation.page);
         while ((int)pages.size() < count) {
+            FastllmDiagSortFreePages(this->freePages);
             int chosen = -1;
             for (int i = (int)this->freePages.size() - 1; i >= 0 && chosen < 0; --i)
                 if (partner->PairClaimableLocked(this->freePages[i])) chosen = this->freePages[i];
