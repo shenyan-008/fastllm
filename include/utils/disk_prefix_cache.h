@@ -101,7 +101,7 @@ public:
         std::unique_ptr<State> state;
         explicit ReadSession(std::unique_ptr<State> state);
         friend class DiskPrefixCache;
-        // B1（2026-10-05，用户批准）：Load / LoadManifest 的公共实现体。
+        // B1：Load / LoadManifest 的公共实现体。
         // manifestOnly=true ⇒ 走清单-only 加载（见 LoadManifest 的说明）。
         Json LoadInternal(const std::string &key, const std::string &sourceIdentity, bool manifestOnly,
                           bool publishedOnly = false, const ReadProgress &progress = {});
@@ -118,7 +118,7 @@ public:
         ReadSession &operator=(const ReadSession &) = delete;
         Json Load(const std::string &key, const std::string &sourceIdentity = "",
                   bool publishedOnly = false, const ReadProgress &progress = {});
-        // B1（2026-10-05，用户批准）：**清单-only 加载**。只取「状态对象 + 块对象」——
+        // B1：**清单-only 加载**。只取「状态对象 + 块对象」——
         // 也就是合成 state["kv"] 所需的全部 JSON 元数据 —— 而**跳过块所引用的 KV 分片载荷**
         // （T0 实测：一次 Load 共 520 个对象，其中 463 个是载荷、共 566.2 MiB）。
         //
@@ -156,7 +156,7 @@ public:
         const std::string &kind = "prefix", const std::string &prefix = "") const;
     std::vector<int> CheckpointLengths(const std::string &familyIdentity, int maxLength,
         const std::string &kind = "prefix", bool publishedOnly = false) const;
-    // 【业界式「L3 实时问一次」2026-10-05，用户批准】对标 SGLang HiCache 官方设计原文：
+    // 【业界式「L3 实时问一次」】对标 SGLang HiCache 官方设计原文：
     //   "HiRadixTree does **not** store or continuously synchronize metadata for L3 KV cache.
     //    Instead, when accessing L3 data, it **queries the backend in real time**."
     // 本函数就是那"一次查询"：给定候选 (长度, 该长度的前缀摘要) 列表，**一条 SQL** 回答
@@ -290,7 +290,7 @@ public:
     // 传下来（ReadSession::Load 的 id）。
     bool Load(const std::string &key, const std::string &expectedIdentity,
               std::vector<std::string> &objectBytes, std::string &error);
-    // A2（2026-10-05，用户批准）：在带 identity 的重载上多回传**每个对象的摘要**
+    // A2：在带 identity 的重载上多回传**每个对象的摘要**
     // （与 objectBytes 一一对应、同序）。调用方（ReadSession::Load）本来就按摘要建 map，
     // 这样就不必对同一份字节再算一遍 SHA-256（T0 实测省 1525 ms）。
     // 摘要是「已验证结论」的搬运：ObjectBytes 出参前已校验 Digest(body)==hash，

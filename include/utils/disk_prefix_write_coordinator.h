@@ -117,7 +117,7 @@ enum class Terminal { Committed, Failed, Cancelled };
 // to the same ledger, so no accounting path can silently exceed HostLimit.
 constexpr int kHashWorkers = 4;
 constexpr int kPinnedSlots = 4;                       // global, not per rank（历史默认，见下面 PinnedSlots()）
-// W4 / A2（2026-10-04，用户把"用户可用性"定为最高标准后定位到的第一刀）：
+// W4 / A2：
 // D2 中继的 pinned 槽位数**改为运行期可配**（原硬编码 4）。
 // 实测依据（`t2-256k-a1`，256K / 191 检查点）：`slot_acquires=12224 slot_waits=11585`
 // ——注意 `PinnedSlotPoolImpl::Acquire()` 在无空槽时是"**明确失败、不等待**"（slot_waits++ 后 return -1），
@@ -130,7 +130,7 @@ constexpr int kPinnedSlots = 4;                       // global, not per rank（
 // `SlotCapacity()==kPinnedSlots`（"K=4，全局共享"），默认改成 8 会直接判红（已实测 3 处 FAIL）。
 // 需要更深槽池时**显式**传 `FASTLLM_PREFIX_CACHE_PINNED_SLOTS`（夹在 [1,64]），
 // 例如 A2 对照跑用 8（每 lane 8×8 MiB=64 MiB，4 lane 共 256 MiB pinned 主机内存）。
-// "默认值该不该从 4 提高"＝需用户拍板的契约变更项，另行提出。
+// "默认值该不该从 4 提高"属于契约变更，不在此处改动。
 inline int PinnedSlots() {
     static const int value = [] {
         const char *text = std::getenv("FASTLLM_PREFIX_CACHE_PINNED_SLOTS");
@@ -271,7 +271,7 @@ public:
     // 确定性的假字节。slot 是槽位号，供调用方定位自己的缓冲区。
     using CopyIntoSlot = std::function<std::string(int slot, const TicketId &ticket, size_t bytes)>;
 
-    // R2（**用户 2026-10-02 批准的语义变化**，见 evidence W4 批次）：预算不足时不再
+    // R2：预算不足时不再
     // **立即**返回 false，而是进入**有界推迟**——
     //   ① 每次推迟只等待一个固定切片（env FASTLLM_PREFIX_CACHE_D2_DEFER_WAIT_MS，默认 1 ms）；
     //      等待期间不持 mutex_（条件变量语义），预算释放与 Stop() 都会提前唤醒；
@@ -297,7 +297,7 @@ public:
     virtual int SlotPeak() const = 0;
     virtual uint64_t Pending() const = 0;
     virtual void Stop() = 0;
-    // A-5（2026-10-31，用户批准）：异常/残留清理。丢弃所有**未取回**的条目（不执行拷贝），
+    // A-5：异常/残留清理。丢弃所有**未取回**的条目（不执行拷贝），
     // 归还本流占用的槽位与暂存预算，并把被丢弃的 ticket 记入 failed_（供 Failed() 查询）。
     // 用途：失败路径确定性收尾，杜绝"旧 ticket 留在队首、下一笔作业撞上它"的串味。
     virtual void Reset() = 0;
@@ -379,7 +379,7 @@ struct PrefixWriteOwnerWaiterStats {
 };
 PrefixWriteOwnerWaiterStats PrefixWriteOwnerWaiterStatsSnapshot();
 
-// R2/R3/R7（W4 批次，2026-10-02 用户批准）的诊断读取点。沿用 A2/S1-4 的模式：**不新增虚函数、
+// R2/R3/R7的诊断读取点。沿用 A2/S1-4 的模式：**不新增虚函数、
 // 不改任何既有结构与布局**，只在实现内部累加、在这里读取；不读就不影响任何行为。
 //
 // R2（D2 暂存准入由“立即拒绝”改为“有界推迟”）：

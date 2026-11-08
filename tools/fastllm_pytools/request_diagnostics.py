@@ -21,7 +21,8 @@ import time
 import traceback
 from typing import Callable, Mapping
 
-_LOG_ROOT = Path("/mnt/nvme/LLM/0925/logs")
+# Diagnostic sinks must resolve under this root (override with FASTLLM_DIAGNOSTIC_LOG_ROOT).
+_LOG_ROOT = Path(os.environ.get("FASTLLM_DIAGNOSTIC_LOG_ROOT", "~/.cache/fastllm/diagnostics")).expanduser()
 _MAX_SNAPSHOT_BYTES = 1024 * 1024
 _PROGRESS_KEYS = ("phase_revision", "prefill_completed_tokens",
                   "native_output_tokens", "native_interval_end_ns",
@@ -434,12 +435,12 @@ class RequestDiagnosticWatchdog:
         self.poll_s = max(0.01, min(1.0, parsed / 4)) if self.poll_s is None else self.poll_s
         text = os.environ.get("FASTLLM_DIAGNOSTIC_LOG_DIR")
         if not text:
-            raise ValueError("FASTLLM_DIAGNOSTIC_LOG_DIR is required under /mnt/nvme/LLM/0925/logs")
+            raise ValueError(f"FASTLLM_DIAGNOSTIC_LOG_DIR is required under {_LOG_ROOT}")
         sink = Path(text).expanduser().resolve()
         try:
             sink.relative_to(_LOG_ROOT.resolve())
         except ValueError:
-            raise ValueError("FASTLLM_DIAGNOSTIC_LOG_DIR must resolve under /mnt/nvme/LLM/0925/logs")
+            raise ValueError(f"FASTLLM_DIAGNOSTIC_LOG_DIR must resolve under {_LOG_ROOT}")
         sink.mkdir(parents=True, exist_ok=True)
         self._directory = _directory_budget(sink)
         self._sink = sink

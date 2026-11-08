@@ -648,7 +648,7 @@ def apply_prefix_cache_env(args):
         # 可恢复检查点的长度间隔(token)：默认 256，传 >0 覆盖
         ("prefix_cache_checkpoint_interval", "FASTLLM_PREFIX_CACHE_CHECKPOINT_INTERVAL"),
         # 主机侧内存预算(MiB)：显式设置则精确使用；不设置时下界 2048 MiB，上界由机器可用内存决定
-        # （MemAvailable−4096 MiB），**可能超过 8192 MiB**（实测 25748 MiB）【2026-10-05 R11 更正】
+        # （MemAvailable−4096 MiB），**可能超过 8192 MiB**（实测 25748 MiB）
         ("prefix_cache_host_limit_mb", "FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB"),
         # Full-snapshot budget headroom: 8; not an enforced queue/thread limit.
         ("prefix_cache_checkpoint_jobs", "FASTLLM_PREFIX_CACHE_CHECKPOINT_JOBS"),

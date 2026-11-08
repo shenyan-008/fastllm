@@ -585,7 +585,7 @@ static void physicalCapacityAndActiveWriter(const fs::path &root) {
 }
 
 
-// R3（2026-10-02 用户批准的 W4 批次）：磁盘配额压力下**先淘汰最旧的存活检查点、再接收新写**，
+// R3：磁盘配额压力下**先淘汰最旧的存活检查点、再接收新写**，
 // 而不是把新检查点丢掉；淘汰必须可观测（Profile 的 evicted_for_admission）。
 // 与既有 quotaEvictionAndCompaction / batchingAndFifo 的区别：这里显式断言**新写被接收**
 // （提交返回 true、可读回）与**计数增加**，把“淘汰而不是丢弃”钉成契约。
@@ -2343,7 +2343,7 @@ static void sqliteCatalogLossRebuildsFromLog(const fs::path &root) {
     verifyRebuilt("catalog-corrupt");
 }
 
-// §保最新（2026-10-01 用户裁定）：CancelOldestPending 只取消"最老的、尚未开工的"已受理未持久化
+// §保最新：CancelOldestPending 只取消"最老的、尚未开工的"已受理未持久化
 // 作业——归还 InFlightBytes 额度、唤醒等待方（该笔结果槽置 v4_cancelled_oldest）、绝不删除任何已
 // 持久化数据；流水线里没有可取消的队首时必须 fail-closed 报 v4_no_cancellable_pending。
 // 本用例用 SubmitStaged（只受理、不等待落盘）堆出"已受理未持久化"，再走"取消 / 无牺牲者 / 取消后继续"。
@@ -3601,7 +3601,7 @@ static uint32_t LegacyRecordCrc32(const void *data, size_t size) {
 //   ② 严格契约（FASTLLM_TEST_REQUIRE_SQLITE_DIAG=1 时才跑，当前必然红灯）：
 //      要求错误串能区分 BUSY/LOCKED。**不为了变绿而放宽**，等产品补区分后自动变绿。
 static void sqliteBusyAndLockedAreDiagnosedSeparately(const fs::path &root) {
-    // ⑨ BUSY(5)/LOCKED(6) 分类诊断（2026-10-02 用户批准"做"）：
+    // ⑨ BUSY(5)/LOCKED(6) 分类诊断：
     //  · 文件库无共享缓存 ⇒ LOCKED(6) 无法稳定复现；产品侧以错误明细 + `code=` 区分，本用例覆盖 BUSY(5)；
     //  · 为不真等 10 s，临时把 busy_timeout 缩到 50 ms（env 覆盖，**默认仍 10000 ms**，用例结束恢复）；
     //  · 契约：短暂竞争 ⇒ 提交必须 fail-closed 且带可区分诊断、绝不发布半成品；放锁后**必须能恢复**。
@@ -3866,14 +3866,14 @@ static void splitExportWindowsIsBoundedAndComplete() {
 }
 
 // ===========================================================================
-// D5 阶段1（2026-10-04 用户批准"方案A"）：主#2／#5／#13／#6／#7 的 T0 判据。
+// D5 阶段1：主#2／#5／#13／#6／#7 的 T0 判据。
 // 背景（只读子代理 135a9e3c 的清点）：这五项在 6 个 CPU 目标里"零覆盖"或"仅相邻"；
 // 另一子代理 0acb2c88 确认主#2/#5/#13 **用现有公开 API 即可断言**（无需新增可读面）。
 // 本批只用公开 API ＋ 既有注入点，**不改产品行为**；每条注明机理与"为什么这样断言"。
 // ===========================================================================
 
 // 构造"引用一个从未写过的对象"的状态（毒检查点）。形状照抄已实测有效的
-// evidence/tools/cancel_publish_probe.cpp：在 linear_chunks 里塞一个格式合法但从未落盘的 sha256。
+// 取消发布探针：在 linear_chunks 里塞一个格式合法但从未落盘的 sha256。
 static DiskPrefixCache::Json D5DanglingRefState(const std::string &family,
                                                 const std::string &ghostHash) {
     return DiskPrefixCache::Json::object{
@@ -3917,7 +3917,7 @@ static void d5DanglingRefIsNeverPublished(const fs::path &root) {
     // 因此它**不走**发布闸门（`v4_publish_withheld`），`publish_refused_checkpoints` 自然为 0。
     // ⇒ 断言按**实质**写：毒检查点**不得可见、不得计入落盘**；不断言与路径相关的计数器。
     // **覆盖边界（如实）**：发布闸门那条子路径（悬空引用放在 `kv` bundle 里）由既有 T0 探针
-    //   `evidence/tools/cancel_publish_probe.cpp` 用例 [A] 覆盖（本会话实测 PASS），**不在本套件内**。
+    //   由单独的取消发布探针用例 [A] 覆盖，**不在本套件内**。
     CHECK(profile["durable_checkpoints_cum"].number_value() == 0.0);
 }
 
@@ -4137,7 +4137,7 @@ int main() {
         quotaEvictionAndCompaction(tmp / "quota");
         fifoEraseCompactSafety(tmp / "fifo-erase-compact-safety");
         physicalCapacityAndActiveWriter(tmp / "physical-capacity-active-writer");
-        // R3（2026-10-02 用户批准的 W4 批次）：准入路径“淘汰旧检查点而非丢新写”+ 可观测计数
+        // R3：准入路径“淘汰旧检查点而非丢新写”+ 可观测计数
         admissionEvictionKeepsNewestAndCounts(tmp / "admission-eviction");
         quotaReservationFailsClosed(tmp / "quota-reserve");
         v4CacheInterface(tmp / "cache-v4");
@@ -4185,7 +4185,7 @@ int main() {
         captureCallStackDoesNotWaitOnBackground(tmp / "a3-capture");
         // S4b（2026-10-04）：有界导出窗口切分纯函数（无 GPU / 纯算术）
         splitExportWindowsIsBoundedAndComplete();
-        // D5 阶段1（2026-10-04 用户批准方案A）：主#2／#5／#13／#6／#7 的 T0 判据
+        // D5 阶段1：主#2／#5／#13／#6／#7 的 T0 判据
         d5DanglingRefIsNeverPublished(tmp / "d5-dangling-ref");
         d5WithheldIsNotCountedDurable(tmp / "d5-withheld");
         d5SelfCheckIsNonEmpty(tmp / "d5-selfcheck-nonempty");

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Compile actual metric helpers with a tiny context; no GPU/model required."""
 import datetime,hashlib,json,os,pathlib,subprocess,unittest,uuid
-ROOT=pathlib.Path('/mnt/nvme/LLM/0925')
+ROOT = pathlib.Path(os.environ.get("FASTLLM_TEST_ROOT", os.path.join(os.path.expanduser("~"), ".cache", "fastllm-test")))
+(ROOT / 'logs').mkdir(parents=True, exist_ok=True)
 REPO=pathlib.Path(__file__).resolve().parents[2]
 
 def record(event,**data):

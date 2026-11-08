@@ -19,7 +19,7 @@ import request_diagnostics as diagnostics
 import request_progress as progress
 from terminal_colorizer import process_lines
 
-LOG_ROOT = Path("/mnt/nvme/LLM/0925/logs")
+LOG_ROOT = Path(os.environ.get("FASTLLM_DIAGNOSTIC_LOG_ROOT", "~/.cache/fastllm/diagnostics")).expanduser()
 RUN = Path(os.environ.get("FASTLLM_DIAGNOSTIC_ACCEPTANCE_RUN",
     str(LOG_ROOT / "debug-evidence-stall-20261021-r1/python")))
 READY = "INFO:     Uvicorn running on http://0.0.0.0:8080\n"

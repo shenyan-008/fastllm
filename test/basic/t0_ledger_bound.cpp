@@ -162,7 +162,7 @@ void TestV5Default() {
     CHECK(disjoint.Stats().checkpoints == 1);
     CHECK(disjoint.Stats().pages == 10);   // only the newest row's pages
     CHECK(disjoint.CanRestoreCheckpoint("disjoint-5", Root(205).CanonicalKey()));
-    // dsh 15/46 Q3: a page shared by an older DURABLE row and a WRITE_PENDING row must keep its record when
+    // a page shared by an older DURABLE row and a WRITE_PENDING row must keep its record when
     // the DURABLE row is forgotten, so the pending row still becomes restorable when it finishes.
     PrefixCachePageLedger shared;
     std::vector<PrefixCachePageIdentity> sp{Page(30000), Page(30001)};

@@ -51,7 +51,7 @@ uint64_t EnvLeaseMs(const char *name, uint64_t fallback) {
     return uint64_t(parsed);
 }
 
-// R2/R7（W4 批次，2026-10-02 用户批准）：D2 暂存推迟与延迟水位的配置项。
+// R2/R7：D2 暂存推迟与延迟水位的配置项。
 // 与 EnvLeaseMs 不同，这里**显式允许 0**：0 是有意义的取值——
 //   · max defers = 0 ⇒ 回到旧行为（预算不足立即拒绝，便于一键回退/对比）；
 //   · cooldown = 0   ⇒ 允许 EMA 一回落立刻退出高水位（CPU 用例需要，避免真等 1 s）。
@@ -76,7 +76,7 @@ double EnvDoubleAllowZero(const char *name, double fallback) {
     return parsed;
 }
 
-// R2（W4，2026-10-02 用户批准）：D2 暂存准入由“立即拒绝”改为“有界推迟（bounded defer）”。
+// R2：D2 暂存准入由“立即拒绝”改为“有界推迟（bounded defer）”。
 // 业界依据（只读调研）：SGLang HiCache 暂存不足时 break 让位、下一轮重试，上限
 // `max_staged_admission_defers = 32`；只有 oversize（永远装不下）或 backlog 到上限才丢。
 // 默认上限取 32；**每次推迟的等待切片默认 1 ms**，故单次 Submit 最多推迟 32 ms。
@@ -329,7 +329,7 @@ private:
     // 共用的资源准入（按**字节账本**计）：两条去重路径都走这里，
     // 保证"占满即拒绝、不等待"的语义只有一份实现。
     //
-    // S1-3b 修复（2026-10-02 用户批准走"C：业界成熟做法"，一次性实现）：
+    // S1-3b 修复：
     // 旧实现在这里用"在途作业数 < kPinnedSlots(=4)"作为准入门槛。它把**整笔检查点作业**当成
     // 一个槽位单位，而长上下文一笔作业要占 121 MB、且要长期占用整条写管道 ⇒ 4 笔在途就把第 5 笔
     // 直接判死。真机 r9 铁证：写跳过 15 次、reason=cancelled_then_still_full、打印
@@ -845,7 +845,7 @@ public:
           slots_(CreatePinnedSlotPool(PinnedSlots(), kSlotBytes)),
           shared_(sharedPool),
           pool_(sharedPool ? nullptr : CreateHashPackPool(stagingBudgetBytes ? stagingBudgetBytes : 1, kHashWorkers)) {
-        // R2/R7（W4，2026-10-02 用户批准）：推迟与水位参数在构造时读一次（env 覆盖）。
+        // R2/R7：推迟与水位参数在构造时读一次（env 覆盖）。
         maxSubmitDefers_ = EnvU64AllowZero("FASTLLM_PREFIX_CACHE_D2_MAX_SUBMIT_DEFERS",
                                            kMaxSubmitDefersDefault);
         deferWaitMs_ = EnvU64AllowZero("FASTLLM_PREFIX_CACHE_D2_DEFER_WAIT_MS",
@@ -867,7 +867,7 @@ public:
 
     ~D2StreamImpl() override { Stop(); }
 
-    // R2（**用户 2026-10-02 批准的语义变化**）：预算不足不再立即返回 false，而是**有界推迟**。
+    // R2：预算不足不再立即返回 false，而是**有界推迟**。
     // 旧契约（见 test_disk_prefix_coordinator_contract.cpp 里那条“超预算必须拒绝”的断言）在
     // “永远装不下的 oversize 条目”上仍然成立——推迟上限用尽后依旧返回 false，且 pending 不变；
     // 变化只在于“装得下、只是此刻没空间”的条目：现在会先等一个有界窗口，等不到才失败。
@@ -932,7 +932,7 @@ public:
             try {
                 payload = copy_ ? copy_(slot, ticket, bytes) : std::string();
             } catch (...) {
-                // A-5（2026-10-31，用户批准）：copy_ 抛异常时该 ticket 必须**确定性终结**。
+                // A-5：copy_ 抛异常时该 ticket 必须**确定性终结**。
                 // 旧实现在这里直接让异常穿出去，条目仍留在 pending_ 队首（pop 只在下面两条路径），
                 // 而调用方的终结守卫已经把预约结算掉 ⇒ 下一次 PumpCopy 会对同一 ticket 再调一次
                 // copy_，调用方随即报 duplicate_or_unadmitted_copy（真因被这条二次错误掩盖，
@@ -1045,7 +1045,7 @@ public:
         if (pool_) pool_->Stop();
     }
 
-    // A-5（2026-10-31，用户批准）：异常/残留清理，见头文件。调用方必须先保证在途 D2H 已经同步
+    // A-5：异常/残留清理，见头文件。调用方必须先保证在途 D2H 已经同步
     // （本类 copy_ 的终结守卫在返回前会同步流），否则释放槽位可能被后续拷贝覆盖。
     void Reset() override {
         // ① 把哈希池里"已拷贝完成、但没人取"的结果取走（有界等待：哈希是异步的，可能还在算），
@@ -1095,7 +1095,7 @@ private:
         budgetCv_.notify_all();
     }
 
-    // R7（W4，vLLM 风格）：用 D2H 拷贝的**延迟比率**（秒/MiB）做 EMA 水位。字节账本
+    // R7：用 D2H 拷贝的**延迟比率**（秒/MiB）做 EMA 水位。字节账本
     // （stagingBudget_/HostLedger）保持不变，这只是再加一层“按延迟”的软化背压：
     //   · EMA 触及高水位 ⇒ waterHigh_=true，并至少保持 cooldown（滞回，防抖）；
     //   · 冷却期满且 EMA 回落到低水位以下 ⇒ 退出高水位；

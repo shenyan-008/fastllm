@@ -7071,7 +7071,7 @@ namespace fastllm {
             child->pageId = pid;
             child->timestamp = ensureTimestamp();
             child->producerEvent = producerEvent;
-            // 【页的身份，2026-10-05 用户令"直接用业界成熟方案"】留下这一页的页键。
+            // 【页的身份】留下这一页的页键。
             // 照抄 SGLang `rust/sglang-radix-tree/src/node.rs:166` 的 `pub key: K`
             // （身份挂在节点上，使回收/搬运时能反问"这一页是谁"）。
             // 纯新增写入，不参与任何既有判断 ⇒ 零行为变更。
@@ -7079,7 +7079,7 @@ namespace fastllm {
             this->pageTimestamp[pid] = ts;
             this->pageToTrieNode[pid] = child;
 
-            // 【页写好就通知，2026-10-05 用户令"立刻马上修正"】此刻内容确定、页还没被人拿走。
+            // 【页写好就通知】此刻内容确定、页还没被人拿走。
             // 未注册回调 ⇒ 什么都不做 ⇒ 行为与既有实现逐字节相同。
             if (this->onRecordPage) {
                 try {
@@ -7126,7 +7126,7 @@ namespace fastllm {
                                   QueryResult *out, bool pick) {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
         cachedPageIds.clear();
-        // 【一本账·截断可观测 2026-10-05，用户批准】out 默认 nullptr ⇒ 零行为变更。
+        // 【一本账·截断可观测】out 默认 nullptr ⇒ 零行为变更。
         // 下面每个 break 都标出原因，让调用方能区分"本来就没有"与"被回收截断"。
         if (out != nullptr) { out->matchedPages = 0; out->truncated = false;
                               out->reason = ""; out->evictionEpoch = this->evictionEpoch; }

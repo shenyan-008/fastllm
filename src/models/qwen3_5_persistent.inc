@@ -41,12 +41,12 @@ class Qwen35PersistentCache {
         std::fclose(file);
         return size_t(availableKb) << 10;   // kB -> B
     }
-    // 主机侧内存预算（2026-10-01 用户裁定：不够就往上顶，只要内存还够）。
+    // 主机侧内存预算。
     //   显式设置 FASTLLM_PREFIX_CACHE_HOST_LIMIT_MB ⇒ **精确使用该值、不扩张**（这样才能故意压小额度过载测试）。
     //   未设置 ⇒ 启动时按"可用内存 − 安全余量"取值：下界 2048 MiB；
     //            `FASTLLM_PREFIX_CACHE_HOST_LIMIT_MAX_MB` 默认 8192 MiB，但它**只夹住 base**（`.inc:76`），
     //            **没有夹住 usableCeiling**。
-    //   【2026-10-05 R11 更正】原文写"夹在 [2048 MiB, 上限] 之间；上限默认 8192 MiB"，与实现不符：
+    //   原文写"夹在 [2048 MiB, 上限] 之间；上限默认 8192 MiB"，与实现不符：
     //     当 GPU 侧 KV 池 > base 时走 `.inc:86-88` 的 gpuFloor 分支，取 min(gpuFloor, usableCeiling)，
     //     其中 usableCeiling = max(MemAvailable − 4096 MiB, 2048 MiB)（`.inc:70-74`，**未被 8192 夹过**）
     //     ⇒ 实测 `prefix_cache_host_limit_mb=-1`（自动模式）时 watermark 打印 host_limit = 26,998,734,848 B
@@ -164,7 +164,7 @@ class Qwen35PersistentCache {
         }
         return identities;
     }
-    // A-6 fix E（2026-11-01，用户批准，仅测试）：FASTLLM_TEST_IMPORT_IDENTITY_MISMATCH_AT=N 让第 N 次 SSD Import
+    // A-6 fix E：FASTLLM_TEST_IMPORT_IDENTITY_MISMATCH_AT=N 让第 N 次 SSD Import
     // 在内存里看到被改过一位的 page_identity[0]，从而走真实的 import-identity-mismatch 分支（G8 反例）。
     // 不设变量时 target=0：不计数、不复制、不打印；任何情况下都不写盘。
     static uint64_t TestImportIdentityMismatchOrdinal() {
@@ -190,7 +190,7 @@ class Qwen35PersistentCache {
     // S1-5 修复（2026-10-02）：D2 流暂存预算（字节）。原为硬编码 64 MiB
     // （kSlotBytes×kPinnedSlots×2）；长上下文单个检查点的分块字节远超该窗口，而提交阶段不
     // PumpCopy ⇒ 预算一满就被拒（真机 r1–r7 每轮 2–8 次 reason=ssd_d2_submit）。
-    // 默认值：2026-10-02 用户批准改默认值 —— 256 MiB → **1024 MiB**；可用
+    // 默认值：256 MiB → **1024 MiB**；可用
     // FASTLLM_PREFIX_CACHE_D2_STAGING_MB 覆盖；上限仍受内存约束。
     // R1 注意：本预算是**每个写 lane 各一份**（每个 D2Stream 一个），W 个 lane 的账面上限
     // 是 W×该值；它是"拒绝而不是排队"的窗口，不是预分配内存，实际占用 ≈ 在途分块字节。
@@ -204,7 +204,7 @@ class Qwen35PersistentCache {
     }
     // Request paths never wait for writer/pin budget. The existing worker
     // reserves bounded copy windows and resumes when another window completes.
-    // 【最快可用·核心】读/写共用的「上下文长度门槛」（2026-10-04 用户明令"以最快可用为目标"）。
+    // 【最快可用·核心】读/写共用的「上下文长度门槛」。
     // 依据（本轮实测，两种口径交叉验证）：命中量 < ~1.1–1.6 万 token 时，省下的重算时间 **小于**
     // 恢复的固定开销 ⇒ 短/中文本开缓存反而更慢（实测 H−M：4K **+0.68~1.12s**、6K **+0.42~0.74s**、
     // 14K +0.24~−0.08s；只有 60K **−8.12~−8.57s**）。最小二乘平衡点 11,256/10,818 tok，
@@ -217,12 +217,12 @@ class Qwen35PersistentCache {
     // **默认值 = 0 = 关闭**（实现见 `.inc:187` `if (text == nullptr) return 0;`）：
     //   不设该 env、或设成 0／负数 ⇒ **不存在门槛**，读写都照常；上文"长度不够 ⇒ 根本不查、不恢复"与
     //   "短请求既不用缓存也不写缓存"**必须显式设 >0 才成立**。
-    // 【2026-10-05 R11 更正】原文写"一键回退：`FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS=0` ⇒ 回到旧行为"，
+    // 原文写"一键回退：`FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS=0` ⇒ 回到旧行为"，
     //   措辞**暗示默认是开启的**，与实现（默认 0＝关）相反。
     static int MinCacheContextTokens() {
         static const int value = [] {
             const char *text = std::getenv("FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS");
-            if (text == nullptr) return 0;              // 【2026-10-04 用户令】默认关闭门槛：短请求照常读写缓存
+            if (text == nullptr) return 0;              // 默认关闭门槛：短请求照常读写缓存
             const int parsed = std::atoi(text);
             return parsed > 0 ? parsed : 0;             // 显式 >0 才开门槛；0 = 关
         }();
@@ -240,7 +240,7 @@ class Qwen35PersistentCache {
     // 我方额外依据（实测）：读盘 ≪ 重算**只在长上下文成立**——AB 四点拟合盈亏平衡 ≈10,800~15,600
     // token，短请求写盘纯亏（这正是 A2 短请求负收益的来源之一）。
     // **与读侧同源**（同一个 `MinCacheContextTokens()`）：**当前默认 0 ＝门槛关闭**（2026-10-04
-    // 用户令；历史设计阈值取 16384，见上文），短请求照常读写缓存；显式设 >0 才开门槛。
+    // 历史设计阈值取 16384，见上文），短请求照常读写缓存；显式设 >0 才开门槛。
     // 纪律：**刻意不写**不等于丢点 ⇒ 打印 `write_gated`（**不是** `write_skipped`）并单独计数，
     //       以免污染判据①（zero write_skipped）与合同"degraded=0"。
     static int WriteMinContextTokens() { return MinCacheContextTokens(); }
@@ -252,7 +252,7 @@ class Qwen35PersistentCache {
         }();
         return value;
     }
-    // 定位用阶段打卡（2026-10-04，用户批准）：默认关闭；FASTLLM_PREFIX_CACHE_CAPTURE_TRACE=1 打开。
+    // 定位用阶段打卡：默认关闭；FASTLLM_PREFIX_CACHE_CAPTURE_TRACE=1 打开。
     // 纯观测：只在 stderr 新增"[PrefixCache][trace] stage=… t_ms=…"行并强制刷新，不改任何逻辑。
     // 用途：真机重启重放后 Capture 内出现约 195 s 无日志悬停（服务进程 394% CPU、GPU 空闲），
     // 悬停时**最后一条 stage 行**即出问题的工段（无需专业 profiler，本机无 root 无法用 perf）。
@@ -264,7 +264,7 @@ class Qwen35PersistentCache {
         }();
         return value;
     }
-    // 定位用（2026-10-04，用户批准）：Ensure() 各步时间戳。默认关闭；
+    // 定位用：Ensure() 各步时间戳。默认关闭；
     // FASTLLM_PREFIX_CACHE_SELFCHECK_TRACE=1 打开。纯观测：只新增 stderr 行并 flush。
     static bool SelfCheckTraceEnabled() {
         if (!PrefixCacheDebugEnabled()) return false;
@@ -568,7 +568,7 @@ class Qwen35PersistentCache {
         double lastD2TakeMs = 0;           // A2：D2 取回增量的基线
         uint64_t d2TakeCount = 0;
         uint64_t d2UnhashedPages = 0;   // A-5：本笔作业里"没有内容指纹、跳过时间戳比对"的页数
-        // A-6 fix D（2026-10-31，用户批准，仅日志）：主干 1 时间线。steady_clock 纳秒，与
+        // A-6 fix D：主干 1 时间线。steady_clock 纳秒，与
         // FastllmObservationTimestampNs()/prefill_chunk_profile 同钟。每笔作业在 Work() 里清零。
         uint64_t saveStartNs = 0;       // 本笔作业第一次 D2H 入队被接受的时刻
         uint64_t saveTerminalNs = 0;    // commit-submitted（交给备菜线程，不是落盘）或失败的时刻
@@ -1104,7 +1104,7 @@ class Qwen35PersistentCache {
     }
     bool Ensure() {
         if (!workers.empty()) return true;
-        // 定位用（2026-10-04，用户批准）：重启后首次使用前缀缓存时会出现约 190 s 的日志零增长，
+        // 定位用：重启后首次使用前缀缓存时会出现约 190 s 的日志零增长，
         // 其位置被字节级证据钉在"[Prefix SSD] io threads = 8"之后、"SELFCHECK:"之前。
         // 这里给该窗口内每一步打时间戳，默认关闭，FASTLLM_PREFIX_CACHE_SELFCHECK_TRACE=1 打开。
         const bool ensureTrace = SelfCheckTraceEnabled();
@@ -1225,10 +1225,10 @@ class Qwen35PersistentCache {
                         if (ledger) ledger->EraseCheckpoint(key, checkpointIdentity);
                     });
             }
-            // 用户要求（2026-09-30）：可选启动自检——把"写了但恢复不了"的检查点直接打出来。
+            // 可选启动自检——把"写了但恢复不了"的检查点直接打出来。
             if (store && std::getenv("FASTLLM_PREFIX_CACHE_SELFCHECK") != nullptr) {
                 markEnsure("selfcheck_begin");
-                // 修复（2026-10-04，用户指令）：自检移到后台线程，不再占用请求路径。
+                // 修复：自检移到后台线程，不再占用请求路径。
                 // 实测依据（打点定位，提交 7af1812b，58 检查点/11 GB 库）：
                 //   SelfCheck 的 Load 循环 206.1 s（≈3.55 s/检查点），manifest 仅 1 ms、
                 //   functional 仅 76 ms；冷启动 0 个检查点则 28 ms 走完。
@@ -1304,7 +1304,7 @@ class Qwen35PersistentCache {
                                           size_t bytes) {
                             return D2CopyIntoSlot(size_t(laneIndex), slot, ticket, bytes);
                         },
-                        D2StagingBudgetBytes(),   // 2026-10-02 用户批准：默认 1024 MiB（原 256），可 env 覆盖
+                        D2StagingBudgetBytes(),   // 默认 1024 MiB（原 256），可 env 覆盖
                         lane->hashPool.get());
                     Check(lane->d2Stream != nullptr, "ssd_d2_stream");
                 }
@@ -1677,7 +1677,7 @@ public:
     const std::string &EncoderIdentity() const { return encoderIdentity; }
     void Initialize() {
         Check(Ensure(),"ssd_startup_unavailable");
-        // 【第 2 步-2：挂搬运钩子，2026-10-05 用户令"继续,禁止走偏"】
+        // 【第 2 步-2：挂搬运钩子】
         // 页池不认识内存层，模型层把自己的搬运函数注册进去（照 vLLM OffloadingManager 摆位）。
         // 开关关 ⇒ 不注册 ⇒ 零行为变更。
         model->InstallPagedSpillHooks();    }
@@ -2422,12 +2422,12 @@ void Qwen35PersistentCache::Capture(ResponseContext *ctx,
         // 位置：在拿到锁之后、TryAdmit 之前（此处尚未领票 ⇒ 直接 return 不会泄漏票据）。
         // 判据两条（都可配，默认 0=关闭以保持既有行为、便于 A/B 与一键回退）：
         //   ① 请求总上下文太短 ⇒ 不写：FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS（**读写同源**）。
-        //      【2026-10-05 R11 更正】原文写的是 …_WRITE_MIN_CONTEXT_TOKENS —— 该 env **全 src 只存在于
+        //      原文写的是 …_WRITE_MIN_CONTEXT_TOKENS —— 该 env **全 src 只存在于
         //      这一条注释里、程序从不读取**（`grep -rn` 命中仅此一处），**照它设置完全无效**；真正读取它的是
         //      `MinCacheContextTokens()`（`.inc:186`）。且该门槛**默认 0 = 关闭**，不是默认开启。
         //      依据（我方实测）：读盘 ≪ 重算只在长上下文成立，AB 四点拟合盈亏平衡 ≈10,500 命中
         //      token；短请求写盘纯亏，正是 A2 短请求负收益的来源之一。**建议值取保守上界 16384（与读侧同源）**。
-        //      【2026-10-05 R11 更正】原文写"建议值 10900"，与 `.inc:177`（同一旋钮、读侧取上界 16384）**冲突**；
+        //      原文写"建议值 10900"，与 `.inc:177`（同一旋钮、读侧取上界 16384）**冲突**；
         //      现统一为 **16384**（更保守 ⇒ 更贴合"开了不比不开慢"的构造保证），另一路估算（AB 四点拟合
         //      ≈10,500）保留备查。**这两处必须同步改，禁止只改一处。**
         //   ② 该 key 尚未被重复见到 ⇒ 不写：FASTLLM_PREFIX_CACHE_WRITE_MIN_REUSE。
@@ -2699,7 +2699,7 @@ int Qwen35PersistentCache::AdoptParent(Job &job) {
     // immutable references rather than re-exporting it in a different
     // grouping/order and trying to republish the same checkpoint key.
     //
-    // 1A（2026-10-02 用户批准；真机 r13 根因）：采用失败此前被静默吞掉 ⇒ issued 停在 0
+    // 1A：采用失败此前被静默吞掉 ⇒ issued 停在 0
     // ⇒ 该检查点按 [0,length) **整段上下文**导出；pin 需求 = length × 每 token 页字节
     // （实测 2048 B/卡）⇒ 长度 ≥ 预算/2048 B 时必然超限丢点（r13：tokens=147456 需
     // 288 MiB > 预算 256 MiB；而该长度恰好 == cacheLen，本该"零字节跳过"）。
@@ -2708,11 +2708,11 @@ int Qwen35PersistentCache::AdoptParent(Job &job) {
     // 很小的有界重试（本段在锁外，不存在 r12 那种持锁自死锁风险）。
     const auto parentPrefix = Prefix(ctx,ctx->cacheLen);
     const auto parentKey = DiskPrefixCache::Digest(parentPrefix+state->provenance);
-    // S1（2026-10-03 用户批准）：把校验长度/前缀参数化，以便**回退到更旧的可用父记录**。
+    // S1：把校验长度/前缀参数化，以便**回退到更旧的可用父记录**。
     auto adoptFrom = [&](const std::string &key, int expectedLength, const std::string &expectedPrefix,
                          bool requireProvenance, std::string &error) -> bool {
         try {
-            // A-3 P1/T2（2026-10-30 用户批准）：父继承必须与恢复候选同口径过账本检查。
+            // A-3 P1/T2：父继承必须与恢复候选同口径过账本检查。
             // 此前本路径只校验 SSD live 与 manifest 身份，从不查账本，因而可能继承
             // 已 FAILED/quarantined 的父记录（独立交叉核验旁路 B1）。
             if (model->pagedPageLedger) {
@@ -2724,7 +2724,7 @@ int Qwen35PersistentCache::AdoptParent(Job &job) {
                 }
             }
             auto inherited = std::make_unique<DiskPrefixCache::ReadSession>(store->BeginRead());
-            // B1（2026-10-05，用户批准）：**清单-only 加载**。
+            // B1：**清单-only 加载**。
             // 本分支只读 parent 的元数据（length/prefix/kv_dtype/layout/provenance/kv），
             // 从不取载荷字节 —— 证据：本函数把 `inherited` 存进 `state->inherited` 之后，
             // 该成员在**全仓**只有两处出现，都是 `reset()`（:2037 成功路径、:2561 失败路径），
@@ -2766,7 +2766,7 @@ int Qwen35PersistentCache::AdoptParent(Job &job) {
             }
         } catch (const std::exception &e) { adoptError = e.what(); }
     }
-    // S1（2026-10-03 用户批准）：**回退到更旧的可用父记录**（此前不存在，只有"同一 cacheLen"重试）。
+    // S1：**回退到更旧的可用父记录**（此前不存在，只有"同一 cacheLen"重试）。
     // 复核证据：只重试同一 cacheLen+prefix，失败后 issued 停在 0 ⇒ 该检查点按 [0,length) 整段导出
     // ⇒ pin 需求 = length × 每 token 页字节 ⇒ 超预算 ⇒ write_skipped（t1b: v4_root_missing；
     // t1c: v4_block_parent_missing），且 issued 永不前移 ⇒ **后续每个检查点都要整段重导**（丢点自激）。
@@ -2880,7 +2880,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
     const uint64_t d2RequestId = ++lane.d2Requests;
     uint64_t d2Submitted = 0;
     uint64_t d2Taken = 0;
-    // A-5（2026-10-31，用户批准）：提交与取回**交错**推进。
+    // A-5：提交与取回**交错**推进。
     // 原实现先在一个窗口内把 ceil(tokens/128) 块全部提交、再去取回，而每块都先在 :2730 占一个
     // pendingCopy 预约；窗口块数一旦超过上限（真机 tokens=4096 ⇒ 32 块 > cap 16）第 17 块必抛
     // copy_limit，整笔检查点被丢弃（logs/user-deploy-s7-20261031T0826Z/server.log:339）。
@@ -3015,7 +3015,7 @@ void Qwen35PersistentCache::Export(Job &job, void *buffer, size_t laneIndex) {
                     const uint64_t sequence = d2Submitted++;
                     lane.d2Chunks.push_back(std::move(chunk));
                     const auto submitStart = exNow();
-                    // 修复 `ssd_d2_submit`（2026-10-02，见 evidence/machine-accept-20261001/FIX-PLAN-long-context.md）：
+                    // 修复 `ssd_d2_submit`：
                     // D2 暂存预算是"拒绝而不是排队"的有意契约（协调器侧有契约测试断言超预算必须返回 false），
                     // 但本层以前用 Check() 把一次拒绝当成致命错误 ⇒ 整个检查点被整笔丢弃（无重试、无降级）。
                     // 现在：被拒就先推进流水线（PumpCopy 完成 D2H+哈希并释放暂存）再重试本块；
@@ -3770,7 +3770,7 @@ std::string Qwen35PersistentCache::D2CopyIntoSlot(
         size_t laneIndex, int slot, const fastllm::prefix_write::TicketId &ticket, size_t bytes) {
     WriteLane &lane = *writeLanes[laneIndex];
     Check(lane.d2SlotMemory != nullptr, "ssd_d2_slot_unallocated");
-    // A-5（2026-10-31，用户批准）：单子上必须写清"哪一车"。
+    // A-5：单子上必须写清"哪一车"。
     // 旧实现只按 ticket.sequence 取块（:3328-3329），而上一笔失败作业的残留 ticket 可能仍停在
     // 本 lane 的 d2Stream 队首；新作业的 sequence 又从 0 起 ⇒ 旧单会顶到新块的头上，把新块的
     // 预约提前结算掉（真机 tokens=6144 报 duplicate_or_unadmitted_copy，server.log:470），
@@ -3855,7 +3855,7 @@ std::string Qwen35PersistentCache::D2CopyIntoSlot(
                 if (published) Check(actualHash == expectedHash, "stale_page_generation");
                 else ++lane.d2UnhashedPages;
             } else {
-                // A-5（2026-10-31，用户批准）：Capture 早于 Record 发布（qwen3_5.cpp:11026-11028 经
+                // A-5：Capture 早于 Record 发布（qwen3_5.cpp:11026-11028 经
                 // basellm.cpp:867-872 调用 Capture，basellm.cpp:947/952 才 Record）⇒ 新页在捕获时
                 // 没有 trie 节点，hashes=0；而 Record 发布时用新 ts 重盖 pageTimestamp
                 // （fastllm.cpp:6734）⇒ 与捕获时的 generations 必然不等 ⇒ 旧判据把"自己的发布"
@@ -3991,7 +3991,7 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             return;
         }
         status.readMs = ticket->readMs; status.loadedBytes = ticket->loadedBytes;
-        // A-6 fix E（2026-11-01，用户批准）：恢复失败（不含超时/取消）后，本进程内不再选这份检查点；
+        // A-6 fix E：恢复失败（不含超时/取消）后，本进程内不再选这份检查点；
         // 只改内存账本，SSD 字节保留（logs/a6-g8fix-design-20261031T230156/G8FIX-DESIGN.md §4.1）。
         // 物理损坏的精确退役不在本改动内（G8RETIRE）。
         const auto blockFailedCandidate = [&](const std::string &why) {
@@ -4059,7 +4059,7 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
             }
             return keepGoing();
         };
-        // A-3 P1/T3（2026-10-30 用户批准）：候选筛选到真正导入之间可能相隔数百毫秒到数秒，
+        // A-3 P1/T3：候选筛选到真正导入之间可能相隔数百毫秒到数秒，
         // 期间账本状态可能被其他路径改写（独立交叉核验旁路 B2：TOCTOU）。导入前复查一次。
         bool ledgerStillRestorable = true;
         if (model->pagedPageLedger) {
@@ -4401,7 +4401,7 @@ void Qwen35PersistentCache::Prepare(ResponseContext *ctx) {
                 continue;
             }
             if (model->pagedPageLedger) {
-                // A-3 P1/T1 (2026-10-30 用户批准)：账本只在同一进程内有效（无持久化），
+                // A-3 P1/T1 ：账本只在同一进程内有效（无持久化），
                 // 重启后为空是预期状态；v4 catalog 只返回 live 根，完整性由存储层保证。
                 // 因此这里不因"查不到"而拒绝，但必须把这条旁路显式记录、可计数，
                 // 而不是像此前那样静默 && 短路（CROSSCHECK.md 旁路 1：冷启动短路）。

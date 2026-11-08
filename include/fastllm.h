@@ -762,7 +762,7 @@ namespace fastllm {
         std::unordered_map<uint64_t, CacheTrieNode*> children;
         CacheTrieNode *parent = nullptr;
         uint64_t edgeHash = 0;
-        // 【页的身份，2026-10-05 用户令"直接用业界成熟方案"】这一页的**页键**，与
+        // 【页的身份】这一页的**页键**，与
         // 包含当前页及此前所有页的身份，不能只用 children 的单页 edgeHash。
         // 照抄 SGLang `rust/sglang-radix-tree/src/node.rs:166` 的 `pub key: K` 与
         // `:177` 的 `pub hash_value: Option<Vec<String>>`：**身份挂在节点上**，
@@ -870,11 +870,11 @@ namespace fastllm {
             std::unordered_set<uint64_t> failedRecycleSerials;
             std::unordered_map<uint64_t, std::shared_ptr<RecycleTicket>> failedRecycleTickets;
 
-            // 【回收前钩子，2026-10-05 用户令"一步一步脚踏实地 + 允许参考业界成熟方案"】
+            // 【回收前钩子】
             // 位置与职责照抄 vLLM 的 `OffloadingManager`（vllm/v1/kv_offload/base.py:234）：
             // 页池不认识模型、也不认识"内存层"，所以**只负责在回收一页之前问一声**；
             // 由模型层（qwen3_5）注册进来的回调去决定要不要把内容搬走、搬到哪。
-            // 用户要求第 2 步 = "显存腾位置时搬进内存（不许扔）"，这里就是那个"腾位置"的出口。
+            // 第 2 步："显存腾位置时搬进内存（不许扔）"，这里就是那个"腾位置"的出口。
             // **未注册时什么都不做** ⇒ 行为与既有实现逐字节相同（零行为变更）。
             // 参数：(页号, 该页身份 pageHash, 迁移 ticket)。页内容由注册方
             // 自行从 cudaData 取；迁移完成后必须调用 CompleteRecyclePage。
@@ -900,7 +900,7 @@ namespace fastllm {
             // trie victim remains. Pending D2H/host work is still recoverable.
             bool DeferredRecycleCapacityUnavailable(int count);
 
-            // 【页写好就通知，2026-10-05 用户令"立刻马上修正"】
+            // 【页写好就通知】
             // 为什么必须在这个时刻、而不是回收时刻：<br>
             //   回收那一刻页可能已经"回到空闲池"，随时会被别人重写 ⇒ 那时再读显存
             //   拿到的内容不可靠。页**刚写进 trie** 时内容才确定、且还没可能被人拿走。
@@ -1023,7 +1023,7 @@ namespace fastllm {
                                  const std::vector<int> &pages,
                                  const std::vector<std::string> *extraKeys,
                                  const PageHashes *prehashed);
-            // 【一本账·截断可观测 2026-10-05，用户批准】Query 的可选出参。
+            // 【一本账·截断可观测】Query 的可选出参。
             //   默认 nullptr ⇒ **零行为变更**。
             //   为什么需要它：Query 遇到"哈希不命中 / extraKey 不符 / page 已释放 /
             //   页被覆盖"时都是**静默 break**（见 fastllm.cpp 里的 Query 实现），

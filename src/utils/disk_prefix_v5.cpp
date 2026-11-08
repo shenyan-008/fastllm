@@ -337,7 +337,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         File *parent = nullptr;
         std::vector<Json> ownKv;  // own KV bundles, appended in order
         // digest -> every location holding it (data chunks, slot 0, slot 1). A digest may live in
-        // both slots; reusing one slot removes only that slot's locations (dsh 41 A1/B5).
+        // both slots; reusing one slot removes only that slot's locations.
         std::unordered_map<std::string, std::vector<BlobLoc>> blobs;
         std::vector<std::string> slotDigests[2];
         std::shared_ptr<Ckpt> slotCkpt[2];
@@ -350,7 +350,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         int pins = 0, slotPins[2] = {0, 0}, children = 0;
         // Set (under mu) when a writer selects a slot for overwrite, cleared when that commit ends. Load refuses
         // to pin a checkpoint in such a slot, so "not pinned" checked at selection stays true until the bytes
-        // change (dsh 15/46 Q1: a reader pinned after selection read overwritten bytes). Same rule as SGLang
+        // change (a reader pinned after selection read overwritten bytes). Same rule as SGLang
         // eviction (lock_ref == 0 checked and the node removed under one lock) and vLLM dropping a block's hash
         // when the block is reallocated.
         bool slotWriting[2] = {false, false};
@@ -764,7 +764,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
             std::string name;
             {
                 std::lock_guard<std::mutex> lock(mu);
-                // dsh 43 B: once the lease is cleared another thread may evict and free this File;
+                // once the lease is cleared another thread may evict and free this File;
                 // copy what the log needs before that.
                 name = victim->path.filename().string();
                 kvLeft = victim->header.parentKv + cutKv;
@@ -831,7 +831,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         const Json valueNoKv(valueFields);
         std::vector<std::pair<std::string, uint64_t>> stateRefs; CollectRefs(valueNoKv, stateRefs);
         // H21 / D10: a prompt end on the 3072 interval grid is an interval state and stays permanent;
-        // only off-grid prompt ends use the ping-pong slots (dsh 41 B1).
+        // only off-grid prompt ends use the ping-pong slots.
         const bool promptEnd = job.value["v5_prompt_end"].bool_value() && length % intervalTokens != 0;
 
         // ---- choose target file (sec. 4.2) ----
@@ -920,7 +920,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         // ---- quota (sec. 4.1, C5, G2: bytes are ready in host memory now) ----
         uint64_t needed = 0;
         if (fresh) needed += kSlotBase;
-        else needed += kBlock;   // dsh 43 A1: the commit writes the inactive header block, which may be a hole
+        else needed += kBlock;   // the commit writes the inactive header block, which may be a hole
         if (needData) {
             uint64_t data = RoundUp(kChunkFixed + (kvBlobs.size() + (dataHasCkpt ? stateBlobs.size() : 0)) * kEntryBytes +
                                     tailJson.size() + (dataHasCkpt ? ckptJson.size() : 0));
@@ -990,7 +990,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         const int openFlags = fresh ? (O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) : (O_RDWR | O_CLOEXEC);
         Fd fd(open(file->path.c_str(), openFlags, 0600));
         if (fd.fd < 0) { error = "v5_open_failed"; return false; }
-        // Any failure after this point (dsh 41 A2/B2): a fresh file that never reached the index is
+        // Any failure after this point: a fresh file that never reached the index is
         // removed (nothing in it was acknowledged); a file already in the index keeps its committed
         // state and its physical bytes are recounted, so the quota sees every allocated block.
         struct FailGuard {
@@ -1348,7 +1348,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
             std::string bytes(kHeaderBytes, '\0');
             const bool read = PreadAll(fd.fd, &bytes[0], kHeaderBytes, uint64_t(i) * kHeaderBytes);
             valid[i] = read && DecodeHeader(bytes, h[i]);
-            // C5 / dsh 41 A4,B3: a V5-family header of another format version is counted, never
+            // C5: a V5-family header of another format version is counted, never
             // served and never deleted.
             if (read && memcmp(bytes.data(), kHeaderMagic, 7) == 0 && Get32(bytes, 8) != kFormatVersion) otherVersion = true;
         }
@@ -1734,7 +1734,7 @@ bool DiskPrefixV5Store::PutMetadata(const std::string &key, const std::string &v
     const fs::path path = dir / (Sha256Hex(key) + ".m");
     const fs::path temp = dir / (Sha256Hex(key) + ".tmp");
     const std::string text = key + "\n" + value;
-    // C5 / dsh 41 A3,B4: metadata obeys the root quota. Reserve the bytes first (evicting LRU
+    // C5: metadata obeys the root quota. Reserve the bytes first (evicting LRU
     // files like a save); if nothing can be evicted, reject without writing.
     const uint64_t replaced = PhysicalOf(path);
     const uint64_t need = RoundUp(text.size()) * 2;   // temp copy + final file can coexist before rename

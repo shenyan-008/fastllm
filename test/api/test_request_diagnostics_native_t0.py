@@ -6,7 +6,8 @@ import pathlib
 import subprocess
 import unittest
 
-ROOT = pathlib.Path("/mnt/nvme/LLM/0925")
+ROOT = pathlib.Path(os.environ.get("FASTLLM_TEST_ROOT", os.path.join(os.path.expanduser("~"), ".cache", "fastllm-test")))
+(ROOT / 'logs').mkdir(parents=True, exist_ok=True)
 REPO = pathlib.Path(__file__).resolve().parents[2]
 
 

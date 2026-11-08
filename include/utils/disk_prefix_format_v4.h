@@ -189,7 +189,7 @@ std::vector<char> EncodeObjectBatchPayload(const std::vector<ObjectEntry> &entri
 bool DecodeObjectBatchPayload(const char *data, size_t size,
                               std::vector<ObjectEntry> &entries, std::string &payload,
                               std::string &error);
-// A1b（2026-10-05，用户批准）：与 DecodeObjectBatchPayload **校验与错误串完全一致**，但
+// A1b：与 DecodeObjectBatchPayload **校验与错误串完全一致**，但
 // **不拷贝** payload 区域 —— 只回填 entries 与区域在 data 中的偏移
 // [regionStart, regionStart+regionBytes)。供读路径"按偏移直接取目标对象"使用，避免
 // 每取一个对象就把整条记录 region 拷一遍（T0 实测：520 个对象 ⇒ 520 次 region 拷贝

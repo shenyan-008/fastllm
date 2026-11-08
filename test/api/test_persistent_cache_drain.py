@@ -46,7 +46,7 @@ REPO = Path(__file__).resolve().parents[2]
 ROOT = REPO.parent
 ACC_PATH = ROOT / '测试' / 'ssd_write_acceptance.py'
 
-BIN = Path(os.environ.get('FASTLLM_DRAIN_BIN', '/home/sy/miniconda3/envs/fastllm5/bin/ftllm'))
+BIN = Path(os.environ.get('FASTLLM_DRAIN_BIN', 'ftllm'))
 LIB = Path(os.environ.get('FASTLLM_DRAIN_LIB',
                          str(REPO / 'build-rewrite/tools/ftllm/libfastllm_tools.so')))
 RUN_DIR = Path(os.environ.get('FASTLLM_DRAIN_RUN_DIR', str(REPO / '.scratch-drain-test')))

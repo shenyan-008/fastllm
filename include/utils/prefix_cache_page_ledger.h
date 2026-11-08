@@ -138,7 +138,7 @@ public:
         // mutate a record. All mutation in this class is mutex protected.
         // WRITE_PENDING checkpoint rows that list this page (RegisterCheckpoint ++, FinishCheckpoint --).
         // A page shared with an older DURABLE row keeps durableState DURABLE, so durableState alone does
-        // not show that a pending row still needs the record (dsh 15/46 Q3).
+        // not show that a pending row still needs the record.
         uint32_t pendingWriters = 0;
     };
     using RecordHandle = std::shared_ptr<const PageRecord>;

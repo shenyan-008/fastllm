@@ -8,7 +8,8 @@ import subprocess
 import unittest
 import uuid
 
-ROOT = Path('/mnt/nvme/LLM/0925')
+ROOT = Path(os.environ.get("FASTLLM_TEST_ROOT", os.path.join(os.path.expanduser("~"), ".cache", "fastllm-test")))
+(ROOT / 'logs').mkdir(parents=True, exist_ok=True)
 REPO = Path(__file__).resolve().parents[2]
 
 

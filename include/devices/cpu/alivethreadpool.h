@@ -20,7 +20,7 @@
 
 // 空闲时的轮询参数（可被编译期覆盖）。
 // 背景：AliveThreadPool 的工人线程在空闲时原本每 65536 圈复查一次时间、只睡 2ms，
-// 实测 32 个工人线程常驻占用约 267% CPU（第 9 项诊断 / evidence/ssd-idle-cpu-fix-20261008-r14）。
+// 实测 32 个工人线程常驻占用约 267% CPU。
 // 默认改为：空闲时每 FASTLLM_ALIVE_IDLE_SPIN 圈复查一次时间、睡 FASTLLM_ALIVE_IDLE_POLL_US 微秒，
 // 实测空闲 CPU 约 1%，活跃路径参数不变（有活干立刻恢复 65536 圈）。
 #ifndef FASTLLM_ALIVE_IDLE_POLL_US
@@ -89,8 +89,7 @@ namespace fastllm {
                     double gap = double(duration.count()) * std::chrono::microseconds::period::num / std::chrono::microseconds::period::den;
                     if (gap > 3) {
                         // 空闲态：进入内层等待循环。
-                        // 原实现只睡 2ms 就回去空转 65536 圈，32 个工人线程常驻约 267% CPU（实测，
-                        // 见 evidence/ssd-idle-cpu-fix-20261008-r14/ALT_POLL_RESULT.md）。
+                        // 原实现只睡 2ms 就回去空转 65536 圈，32 个工人线程常驻约 267% CPU（实测）。
                         // 这里改为：每次睡 FASTLLM_ALIVE_IDLE_POLL_US 微秒，醒来只快速复查
                         // FASTLLM_ALIVE_IDLE_SPIN 圈；一直没有活就继续睡。有活立即执行并回到外层热循环。
                         // 纯轮询、无新增原子操作与锁，工人每次醒来都会自己复查，不存在丢失唤醒。

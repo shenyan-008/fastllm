@@ -5688,7 +5688,7 @@ namespace fastllm {
             return RecurrentPrefixInterval(fastllm::GetPageLen());
         }
 
-        // 【一本账·本地账记全 2026-10-05，用户批准】**记账门**必须与**预填块大小**解耦。
+        // 【一本账·本地账记全】**记账门**必须与**预填块大小**解耦。
         //
         // 背景（读码 + 实测）：`GetChunkedPrefillSize()`（本文件 10601-10611）把预填块钳成
         //   `max(pageLen, min(base, interval))`。此前为了"让每个页对齐点都能记账"，我把
@@ -12007,7 +12007,7 @@ namespace fastllm {
         return value;
     }
 
-    // 【L2：显存 → 内存溢出，2026-10-05 用户令】开关（默认关 ⇒ 零行为变更）。
+    // 【L2：显存 → 内存溢出】开关（默认关 ⇒ 零行为变更）。
     static bool Qwen35L2HostKVEnabled() {
         static const bool enabled = [] {
             const char *text = std::getenv("FASTLLM_PREFIX_CACHE_L2_HOST_KV");
@@ -12186,7 +12186,7 @@ namespace fastllm {
             return false;
         };
         Qwen35CkptTrace ckptTrace;
-    // 【最快可用·关键修正 2026-10-04】门槛必须早于"做快照"。
+    // 【最快可用·关键修正】门槛必须早于"做快照"。
     // 实测（H 与 M 两个服务日志的消息签名对比，tag=fastgate-ensurefirst）：
     //   H（缓存开着、短请求已被门槛拦掉写盘）：`snapshot recorded` **12 条**、`write_gated` 12 条；
     //   M（完全不开缓存）：`snapshot recorded` **0 条**。
@@ -12198,7 +12198,7 @@ namespace fastllm {
     {
         static const int minContextTokens = [] {
             const char *text = std::getenv("FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS");
-            if (text == nullptr) return 0;              // 【2026-10-04 用户令】默认关闭门槛：短请求照常读写缓存
+            if (text == nullptr) return 0;              // 默认关闭门槛：短请求照常读写缓存
             const int parsed = std::atoi(text);
             return parsed > 0 ? parsed : 0;
         }();
@@ -12260,7 +12260,7 @@ namespace fastllm {
         if (currentLen <= lastSnapshotLen) {
             return ckptReject(__LINE__);
         }
-        // 【一本账·本地账记全 2026-10-05，用户批准】记账门改用**独立**的门限函数
+        // 【一本账·本地账记全】记账门改用**独立**的门限函数
         // （`Qwen35LinearPrefixSnapshotGateTokens()` = 一页），**不再复用 interval**。
         // 原因见该函数定义处的完整说明：复用 interval 会经 `GetChunkedPrefillSize()`
         // 把预填块一起压小（实测净亏 3.6 倍）。此处只放宽**记账**，不动**块大小**。
@@ -26996,7 +26996,7 @@ namespace fastllm {
 #endif
             {
                 const int inputTokens = std::max(1, ctx->inputTokens);
-                // 【监控口径统一 2026-10-05，用户令"终端直接打印命中来自哪一层"】
+                // 【监控口径统一】
                 // tier=L1(GPU) = 显存页池命中：不碰主机内存、不碰 SSD。
                 // 同格式另见 L2（`qwen3_5_persistent.inc:1485`）与 L3（同文件 `:1492`）。
                 bool reportL1 =
@@ -29064,7 +29064,7 @@ namespace fastllm {
                                     --curLen;
                                 }
                             }
-                            // 【一本账·本地账记全 2026-10-05，用户批准】把**最后一块**在
+                            // 【一本账·本地账记全】把**最后一块**在
                             // **最后一个页边界**处切开，使"恰好一次 forward 结束在页对齐长度"上。
                             //
                             // 为什么必须这样（读码 + 实测）：
@@ -29073,7 +29073,7 @@ namespace fastllm {
                             //   结束在那个长度的 forward**。chunk=2048 时最后一块的结束长度是 `len`，
                             //   通常不是页对齐 ⇒ 那个点**永远记不上账** ⇒ 下一轮只能命中
                             //   "≤len 的最大 2048 整数倍"。
-                            //   实测证据（evidence/machine-accept-20261001/t1-i256-a4/output-ab-H2.log）：
+                            //   实测证据：
                             //     prompt 4102→cached 4096（无损失）、6385→6144（−128）、
                             //     16379→14336（−1920）、**60587→49152（−11392）**。
                             // 反面教训：曾用"把 interval 压到 1 页"实现同一目的，结果连带把 chunk
@@ -29891,7 +29891,7 @@ namespace fastllm {
                             printf("[Prompt] %d Tokens. Speed: %f tokens / s.\n",
                                    prefillTokens, prefillSpeed);
                             fflush(stdout);
-                            // 口径修正（2026-10-04，用户批准）：[Decode] 的计时秒表在服务循环入口
+                            // 口径修正：[Decode] 的计时秒表在服务循环入口
                             // 起算，会把**本请求自己的 SSD 导入 + prefill** 一起算进第一个窗口
                             // ⇒ 首窗"速度"被严重低估。真机铁证：重启重放 40k 上下文的窗口反算
                             // = 1 token / 215.2 s（打出 0.004646 tok/s），而同配置导入 18.0 s +
@@ -41151,8 +41151,8 @@ namespace fastllm {
             // The whole prompt was fed this round (preTokens += totalLen) and every token of
             // it is now in the KV cache, exactly as in a whole media prefill, so keep
             // totalLen. finalChunk made the scheduler roll preTokens back to finalChunk and
-            // the next DFlash verify saw expected 511 vs committed 8191 (accept13 forward 43,
-            // dsh 第15轮第13批 MMRESUME2-B Q1); the batch-wide fallback then dropped every
+            // the next DFlash verify saw expected 511 vs committed 8191; the batch-wide
+            // fallback then dropped every
             // decode row to width 1. A non-DFlash return resets keptInputLens to seqLens.
             keptInputLens = {totalLen};
             context->intParams["mm_embedding_cursor"] = 0;

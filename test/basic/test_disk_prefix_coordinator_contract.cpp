@@ -426,7 +426,7 @@ static void d2StreamPipeline() {
     CHECK(stream->SlotsInUse() == 0);
 
     // staging 预算：**永远装不下**的条目仍然必须失败，且不允许半个条目进队。
-    // R2（2026-10-02 用户批准的语义变化）：预算不足不再是“立即 false”，而是有界推迟
+    // R2：预算不足不再是“立即 false”，而是有界推迟
     // （默认上限 32 轮 × 1 ms 切片）；oversize（本行 64 MiB > 32 MiB 预算）推迟上限用尽后
     // 依旧返回 false——断言不变，只是耗时从 0 变成 <=32 ms。可变预算/可等待的行为另见
     // `d2SubmitDeferIsBounded` 与 `d2SubmitDeferWakesWhenBudgetFreed`（只增用例）。
@@ -487,7 +487,7 @@ static void d2StreamSharedPoolAndFailure() {
     CHECK(pool != nullptr);   // 池的生命周期由所有者负责，未被 D2Stream 提前销毁
 }
 
-// R2/R7（2026-10-02 用户批准的 W4 批次）：推迟与延迟水位参数在 D2Stream **构造时**读一次
+// R2/R7：推迟与延迟水位参数在 D2Stream **构造时**读一次
 // env，所以用例用这个 RAII 小工具在构造前设置、离开作用域（含提前 return）后精确还原，
 // 避免污染同进程后续用例。
 namespace {
@@ -633,7 +633,7 @@ static void d2SubmitDeferStopWakes() {
     CHECK(elapsedMs < 1500);                             // 被 Stop() 唤醒，而不是等满 2 s
 }
 
-// R7（W4，vLLM 风格）：D2 暂存的“延迟比率”水位——慢拷贝把 EMA 顶到高水位后，Submit 会
+// R7：D2 暂存的“延迟比率”水位——慢拷贝把 EMA 顶到高水位后，Submit 会
 // 推迟（可观测），快拷贝把 EMA 压回低水位后恢复“不再推迟”。水位只软化背压，不丢新写。
 static void d2LatencyWatermarkDefersThenRecovers() {
     ScopedEnv maxDefers("FASTLLM_PREFIX_CACHE_D2_MAX_SUBMIT_DEFERS", "64");
@@ -949,7 +949,7 @@ int main() {
         dedupSchedulerLayer();
         d2StreamPipeline();
         d2StreamSharedPoolAndFailure();
-        // R2/R7（2026-10-02 用户批准的 W4 批次）：有界推迟 + 延迟水位（只增用例）
+        // R2/R7：有界推迟 + 延迟水位（只增用例）
         d2SubmitDeferIsBounded();
         d2SubmitDeferWakesWhenBudgetFreed();
         d2SubmitDeferStopWakes();

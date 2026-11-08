@@ -11,7 +11,8 @@ sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[2]/"tools/fastllm
 from terminal_colorizer import UserTerminalView, process_lines, strip_ansi, COLORS
 
 READY="INFO:     Uvicorn running on http://0.0.0.0:8080 (Press CTRL+C to quit)\n"
-ROOT=pathlib.Path("/mnt/nvme/LLM/0925")
+ROOT = pathlib.Path(os.environ.get("FASTLLM_TEST_ROOT", os.path.join(os.path.expanduser("~"), ".cache", "fastllm-test")))
+(ROOT / 'logs').mkdir(parents=True, exist_ok=True)
 def event(category,name,fields="",rid="req-Image-Prefill-000000ab"):
     return ("[fastllm-event] seq=9 timestamp_monotonic_ns=1000000000 "
             "timestamp_utc=2026-10-20T11:14:19.168Z source=python category="+category+

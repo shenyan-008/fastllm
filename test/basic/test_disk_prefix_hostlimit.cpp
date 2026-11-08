@@ -1,6 +1,5 @@
 // P1 补齐：SSD_CACHE_REWRITE_PLAN.md §17.1「调度与资源」条款
 //   「HostLimit 接近下限仍有完成窗口，无死锁」
-// （计划原文在 /mnt/nvme/LLM/0925/fastllm/SSD_CACHE_REWRITE_PLAN.md:669）
 //
 // 背景（为什么单独写这个用例）：
 //   2026-09-30 起 v4 store 的提交改成了「后台备菜流水线」——请求线程只把

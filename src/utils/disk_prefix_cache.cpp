@@ -104,7 +104,7 @@ inline bool StrictVerifyEnabled() {
     const char *value = std::getenv("FASTLLM_PREFIX_CACHE_STRICT_VERIFY");
     return value != nullptr && value[0] != 0 && value[0] != '0';
 }
-// [S1] 写侧复算开关（2026-10-01 用户裁定）：写侧逐对象重算已接入并行（能力不减、串行段摊开），
+// [S1] 写侧复算开关：写侧逐对象重算已接入并行（能力不减、串行段摊开），
 // 因此**默认打开**；显式设 FASTLLM_PREFIX_CACHE_STRICT_VERIFY=0 可关闭。
 // 注意与上面的 StrictVerifyEnabled()（v3 读路径的"整条记录严格校验"）**分开**：读路径默认保持关闭，
 // 因为它会把整条 record 重新读一遍并校验（实测 13.4× 读放大），与写侧复算是两回事。
@@ -326,7 +326,7 @@ bool V4CollectObjectLeases(const fs::path &root, std::set<std::string> &keep,
 struct Statement {
     sqlite3_stmt *value = nullptr;
     sqlite3 *db = nullptr;
-    // A2/⑨（2026-10-02 用户批准"SQLITE_BUSY/LOCKED 分类诊断做"）：错误必须带明细与**错误码**，
+    // A2/⑨：错误必须带明细与**错误码**，
     // 之前 Row() 对所有非 ROW/DONE 一律抛 "cache_sql_step"（无 rc），导致 BUSY(5) 与
     // LOCKED(6) 无法区分（全仓 grep SQLITE_LOCKED = 0 命中）。现在与 Database::Exec 同口径：
     // "<prefix>:<sqlite 明细> code=<rc>"，BUSY 场景即可被观测/断言。
@@ -382,7 +382,7 @@ struct Database {
             sqlite3_busy_timeout(value, 0);
             return; // committed WAL snapshot, no chmod/PRAGMA/writer drain
         }
-        // ⑨（2026-10-02 用户批准）：busy_timeout 可用 env 覆盖，**默认仍是 10000 ms**（行为不变）；
+        // ⑨：busy_timeout 可用 env 覆盖，**默认仍是 10000 ms**（行为不变）；
         // 目的：让"BUSY 必须被诊断且不得永久破坏提交"这条契约能被做成快速、可复现的 CPU 用例
         // （测试把窗口设成 50 ms 并短暂持锁即可触发，无需真等 10 s）。
         // 注意：这里按**每次构造**读取（不用函数局部 static），测试才能 setenv/unsetenv 精确控制。
@@ -1626,7 +1626,7 @@ struct DiskPrefixCache::ReadSession::State {
     std::unique_ptr<Lease> lease;
     std::unique_ptr<Database> database;
     std::map<std::string,std::string> v4Objects;
-    // B1（2026-10-05，用户批准）：本会话是否走的是「清单-only」加载。
+    // B1：本会话是否走的是「清单-only」加载。
     // 只有元数据、没有载荷 ⇒ 一旦有人拿它去 ReadMany，必须**当场 fail-closed**，
     // 而不是抛出含义模糊的 invalid_chunk_reference（见 ReadMany 的守卫）。
     bool manifestOnly = false;
@@ -1671,7 +1671,7 @@ bool DiskPrefixCache::DrainPending(std::string &error) {
     return impl->v4->ReapCheckpoint(nullptr, error);
 }
 
-// §保最新、丢最旧（2026-10-01 用户裁定）：把 store 层"取消最老未开工的已受理作业"透到外壳，
+// §保最新、丢最旧：把 store 层"取消最老未开工的已受理作业"透到外壳，
 // 供模型层在主机预算不足时先腾额度、再受理最新那笔。非 v4 模式没有该流水线，返回 false。
 bool DiskPrefixCache::CancelOldestPending(uint64_t *freedBytes, std::string &error) {
     if (impl->v5Mode) return impl->v5->CancelOldestPending(freedBytes, error);
@@ -2085,7 +2085,7 @@ Json DiskPrefixCache::ReadSession::Load(const std::string &key,const std::string
                                       bool publishedOnly,const ReadProgress &progress) {
     return LoadInternal(key,sourceIdentity,false,publishedOnly,progress);
 }
-// B1（2026-10-05，用户批准）：清单-only 加载。只用于「父检查点继承」（adopt），
+// B1：清单-only 加载。只用于「父检查点继承」（adopt），
 // 那条路径只读元数据、从不取载荷（详见头文件声明处的完整说明与证据）。
 Json DiskPrefixCache::ReadSession::LoadManifest(const std::string &key,const std::string &sourceIdentity) {
     return LoadInternal(key,sourceIdentity,true);
@@ -2119,9 +2119,9 @@ Json DiskPrefixCache::ReadSession::LoadInternal(const std::string &key,const std
         std::string v4Error; std::vector<std::string> objects; std::vector<std::string> objectHashes;
         // S2-4：把本次请求的 identity 显式传给 Load。旧签名只按 key 取“最新 sequence”的
         // root，同一 key 属于不同 identity 时会解析到别人的 root（错误命中）。
-        // A2（2026-10-05，用户批准）：改用多回传摘要的重载，下面直接用它建映射，
+        // A2：改用多回传摘要的重载，下面直接用它建映射，
         // 不再对同一份字节重算一遍 SHA-256（T0 实测省 1525 ms）。
-        // B1（2026-10-05，用户批准）：manifestOnly=true 时只取状态对象 + 块对象，
+        // B1：manifestOnly=true 时只取状态对象 + 块对象，
         // 跳过块引用的 KV 分片载荷（实测 463/520 个对象、566.2 MiB 在此处被白读）。
         Json assembledState;
         const auto sessionStart = std::chrono::steady_clock::now();
@@ -2189,7 +2189,7 @@ Json DiskPrefixCache::ReadSession::LoadInternal(const std::string &key,const std
             fields["kv"]=Json(kv);
             value=Json(fields);
         }
-        // A3（2026-10-05，用户批准）：这里**原来**还有两句
+        // A3：这里**原来**还有两句
         //     Refs refs; CollectRefs(value,refs);
         //     for (const auto &ref:refs) state->allowed[ref.first]=ref.second;
         // 已删除。理由（逐处核对过）：`state->allowed` 的**唯一读点**在下面 v3 分支的
@@ -2215,7 +2215,7 @@ void DiskPrefixCache::ReadSession::ReadBytes(const Json &chunks,size_t expected,
 }
 void DiskPrefixCache::ReadSession::ReadMany(const std::vector<Request> &inputs) {
     if (state && (state->owner->v4Mode || state->owner->v5Mode)) {
-        // B1（2026-10-05，用户批准）：**清单-only 会话没有载荷**，用它取字节是编程错误。
+        // B1：**清单-only 会话没有载荷**，用它取字节是编程错误。
         // 当场 fail-closed 并给出直白理由，而不是落到下面 invalid_chunk_reference 那种
         // "看着像库坏了"的报错。合法用法只有一种：`Load`（全量）之后才 `ReadMany`。
         Check(!state->manifestOnly,"manifest_only_read_requires_full_load");
@@ -2515,7 +2515,7 @@ std::vector<DiskPrefixCache::Checkpoint> DiskPrefixCache::ListCheckpoints(const 
 std::vector<DiskPrefixCache::Checkpoint> DiskPrefixCache::MatchPrefixes(
         const std::string &family,const std::vector<std::pair<int,std::string> > &prefixes,
         const std::string &kind,bool publishedOnly) const {
-    // 【业界式「L3 实时问一次」2026-10-05，用户批准】见头文件说明。
+    // 【业界式「L3 实时问一次」】见头文件说明。
     // 语义与"逐长度 ListCheckpoints"**逐条等价**，由 T0 探针逐条对拍验证。
     Check(IsDigest(family) && (kind=="prefix" || kind=="encoder"),"invalid_checkpoint_query");
     for (size_t i = 0; i < prefixes.size(); ++i)
@@ -2935,7 +2935,7 @@ bool V4ReadRecord(const fs::path &path, uint64_t offset, prefix_v4::RecordHeader
     return true;
 }
 
-// 记录级读缓存（2026-10-04，用户批准）：根因修复。
+// 记录级读缓存：根因修复。
 // 事实：Impl::ObjectBytes() 每查一个对象就调一次 V4ReadRecord()，而后者会
 //   ①open()+pread() 读**整条**记录（OBJECT_BATCH 记录上限 kMaxPackedPayloadBytes = 16 MiB）
 //   ②对整条 payload 重算 RecordDigest（SHA-256）校验
@@ -2943,7 +2943,7 @@ bool V4ReadRecord(const fs::path &path, uint64_t offset, prefix_v4::RecordHeader
 // 实测指纹（trace-stall-a2 重启自检）：单线程 ~105% CPU、纯用户态；perf 命中
 // sha256_block_data_order_avx2 19% / memcpy 9%；/proc/<pid>/io 的 rchar ≈ 1.17 GB/s 且
 // read_bytes 不变；58 个检查点累计 rchar ≈ 220 GB，而库实际只有 ~11 GB。
-// 修法（2026-10-05 A1，用户批准；在原「单槽」基础上扩为**多槽**）：以 (路径, 记录偏移) 为键缓存
+// 修法：以 (路径, 记录偏移) 为键缓存
 // **最近 kV4RecordCacheSlots 条**已校验通过的记录，命中即复用（含已校验结论）。
 // 为什么必须多槽（T0 实测，2026-10-05）：Load() 按对象逐个查 hash，而一个检查点的对象分布在
 // ~82 条记录里（记录均长 7.52 MB）；单槽对「跨记录交替取数」几乎全 miss —— 520 个对象触发
@@ -2953,7 +2953,7 @@ bool V4ReadRecord(const fs::path &path, uint64_t offset, prefix_v4::RecordHeader
 // 同偏移的内容恒定；用 thread_local 免加锁、无跨线程竞态。
 // 生命周期：返回的指针指向线程本地缓存，在**同线程下一次调用本函数之前**有效；
 // ObjectBytes 取到后当次用完即弃、不再进入本函数（不递归），故零拷贝是安全的。
-// [P1-a 2026-10-03 用户批准"套用 P1-a+P1-b+P2 短期"] 记录级读缓存的**失效机制**。
+//  记录级读缓存的**失效机制**。
 // 原实现（1512e400）只用 (路径, 偏移) 当键，并假定"v4 日志 append-only ⇒ 同偏移内容恒定"。
 // 该假定在**同一路径上的内容被改写**时不成立：Compact 是用 rename 把新文件盖到**同一个路径**
 // 上（EXPERIENCE #406：Compact 在生产路径目前无调用者），外部工具与测试也会就地改写
@@ -2963,7 +2963,7 @@ bool V4ReadRecord(const fs::path &path, uint64_t offset, prefix_v4::RecordHeader
 //   (a) 缓存键加入**文件身份**：inode + 大小 + mtime(ns)；取不到身份时**永不命中**（安全侧）。
 //   (b) 提供显式失效入口 V4InvalidateRecordCache()，在 Open / 重建 / 压缩 处调用。
 // 只清**本线程**的槽：缓存本身是 thread_local，跨线程清空需要全局同步；而 (a) 已覆盖其余线程。
-// A1（2026-10-05，用户批准）：槽位数。内存上界 = 16 × ≤16 MiB（实测记录均长 7.52 MB）
+// A1：槽位数。内存上界 = 16 × ≤16 MiB（实测记录均长 7.52 MB）
 //   ⇒ 约 120 MiB，线程本地、有界；相对本进程已持有的 ~566 MiB 对象字节可忽略。
 constexpr size_t kV4RecordCacheSlots = 16;
 struct V4RecordCacheEntry {
@@ -3280,7 +3280,7 @@ struct DiskPrefixV4Store::Impl {
         }
         const uint64_t walkNs = NowNs() - startNs;
         // kv rows are re-appended in step 3; bound them before any ERASE so a deletion can never grow
-        // the store (dsh 35 B R1). Production kv = identity/hints/cost keys, hints capped at 8 MiB.
+        // the store. Production kv = identity/hints/cost keys, hints capped at 8 MiB.
         {
             Statement kvBytes(database->value, "SELECT COALESCE(SUM(LENGTH(key)+LENGTH(value)),0) FROM kv");
             const uint64_t total = kvBytes.Row() ? uint64_t(kvBytes.Number(0)) : 0;
@@ -3684,12 +3684,12 @@ struct DiskPrefixV4Store::Impl {
     // （encoder/图片提交不计入，与模型侧 expected_checkpoints 同口径）。
     // 只计数、不参与任何决策，重启后从 0 重新开始（与 live_checkpoints 的"存量"口径不同）。
     uint64_t durableCommits = 0;
-    // R3（W4 批次，2026-10-02 用户批准）：为**接收新检查点**而在准入路径上按 FIFO 淘汰
+    // R3：为**接收新检查点**而在准入路径上按 FIFO 淘汰
     // 最旧检查点的累计次数（对应 Profile 的 evicted_for_admission）。只计数、不参与决策。
     // 注意：这里的“淘汰”只是写 ERASE 记录 + roots.live=0（退掉可见性），**不删除对象字节**，
     // 因此绝不会让在途检查点已引用的对象失效（引用保护见 CommitBareLocked 的配额段注释）。
     uint64_t evictedForAdmission = 0;
-    // 4（2026-10-02 用户批准"全做"）可观测性：**成功取消在途作业**的累计次数与保留下来的字节数。
+    // 4可观测性：**成功取消在途作业**的累计次数与保留下来的字节数。
     // 背景：取消的成功路径此前**一行日志都不打**、profile 也没有计数 ⇒ 真机 r13/r16-a1/r17-a1
     // 无法判定"取消是否发生过"，只能靠推断。现在取消可观测（日志 + profile），且取消时会把
     // 暂存对象写入日志与索引（见 actor 认领段的"保字节"逻辑），不再静默销毁已发布的引用。
@@ -3726,7 +3726,7 @@ struct DiskPrefixV4Store::Impl {
         std::string error;
         DiskPrefixCache::CommitIdentity identity;
         uint64_t sequence = 0;
-        // S2（2026-10-03 用户批准）：本笔检查点因"引用不可达"被**扣下未发布**（不是落盘成功）。
+        // S2：本笔检查点因"引用不可达"被**扣下未发布**（不是落盘成功）。
         // 用途：让"已落盘"与"被扣下"可区分——不得再打出 `v4-durable`、seq 也不得被当有效值消费。
         bool withheld = false;
         std::function<void(bool)> completion;
@@ -3975,7 +3975,7 @@ struct DiskPrefixV4Store::Impl {
         if (outSequence != nullptr) *outSequence = result->sequence;
         return true;
     }
-    // 非阻塞收尾（2026-10-02，见 evidence/machine-accept-20261001/FIX-PLAN-long-context.md）：
+    // 非阻塞收尾：
     // 把"已经完成但还挂在账上"的队首作业出队并扣减在途字节。
     // 背景（只读调研结论）：pipelineHeldBytes 只在 ReapPending / 背压出队 / CancelOldestPending
     // 三处扣减，而 InFlightBytes() 以前刻意不做读侧收尾 ⇒ 没有新的读请求时，已完成作业的
@@ -4134,7 +4134,7 @@ struct DiskPrefixV4Store::Impl {
                 }
             }
             pipelineCv.notify_all();   // 释放槽位，唤醒可能被背压挡住的受理方
-            // S2（2026-10-03 用户批准）：被扣下未发布的检查点（`v4_publish_withheld`）**不算失败**：
+            // S2：被扣下未发布的检查点（`v4_publish_withheld`）**不算失败**：
             // 原因已由 actor 如实打印（"NOT durable"）并计数 publish_refused_checkpoints，
             // 这里不再把它记为 firstError，避免读侧收尾/关服收尾把它当异常上报。
             if (!done && ok && localError != "v4_publish_withheld" &&
@@ -4255,7 +4255,7 @@ struct DiskPrefixV4Store::Impl {
         }
         return total;
     }
-    // §保最新、丢最旧（2026-10-01 用户裁定；2026-10-05 修正为"只归还额度"）：选中最老的、
+    // §保最新、丢最旧：选中最老的、
     // 尚未过不可逆点（!committing）、且额度尚未归还的已受理作业，把**主机额度**让给更新的检查点。
     // 实测依据：目标负载下丢点发生时模型层队列为空（queued_jobs=0），预算被 store_inflight
     // （398 MiB）占满 → 模型层没有牺牲者，只能在 store 层归还额度。
@@ -4275,7 +4275,7 @@ struct DiskPrefixV4Store::Impl {
             // 申请准入的最新那笔**更旧**，取消它仍满足"丢最旧、保最新"；存活者顺序也不变。
             if (job->committing) continue;        // 已过不可逆点，跳过它继续找可取消的更旧作业
             if (job->bytesReleased) continue;     // 额度已归还过（含上一次"取消"），不再重复选中
-            // 1d（2026-10-03 用户批准"改代码"）：**已记账的写不许丢 —— 取消只做额度会计，不再丢弃作业。**
+            // 1d：**已记账的写不许丢 —— 取消只做额度会计，不再丢弃作业。**
             // T1c 实证（死点 14848）：旧实现把牺牲者标成 cancelled/finished ⇒ 该检查点**永不发布**
             // ⇒ 块链被挖出一个洞 ⇒ `parent-adopt failed reason=v4_block_parent_missing` ×5
             // ⇒ 退回整段重导 ⇒ 超 pin 预算 ⇒ `write_skipped` ×5。
@@ -4698,7 +4698,7 @@ struct DiskPrefixV4Store::Impl {
             // 互斥，保证"要么被取消、要么提交"，不存在"已取消却已落盘"的中间态。
             {
                 std::lock_guard<std::mutex> claimLock(pipelineMutex);
-                // S3（2026-10-03 用户批准）：**"仍持有 staged 字节"的作业必须在这里保字节，而不是被静默丢弃**。
+                // S3：**"仍持有 staged 字节"的作业必须在这里保字节，而不是被静默丢弃**。
                 // 复核证据（R3）：备菜成功会把 `staged` 装配进 `objects` 并清空（`:3040-3047`），
                 // 所以"到达 actor 时 staged 非空"只可能是**备菜未跑完/中途抛异常**的作业；
                 // 而 1d 之后 `cancelled` 已无人写入 ⇒ 旧分支成了死代码，这类作业的字节会被丢，
@@ -4708,7 +4708,7 @@ struct DiskPrefixV4Store::Impl {
                 // 恒 false 的防御分支：`cancelled` 在 1d 之后无人写入，这里实际只由 preserveOnly 触发；
                 // 保留 `cancelled` 项只为防御旧语义复活（取消=丢字节）。
                 if (job->cancelled.load() || preserveOnly) {
-                    // 3（2026-10-02 用户批准"全做"）：**取消 ≠ 丢弃字节**。模型侧已把这些分片的
+                    // 3：**取消 ≠ 丢弃字节**。模型侧已把这些分片的
                     // hash 累计进 state.kv、并前移了 issued（该区间永不重导）；若这里"一条记录都不写"，
                     // 后续检查点的 root 就会引用从未落盘的对象——真机 r13/r16-a1/r17-a1 三轮同点丢弃
                     // 的根因正是它（v4_object_missing → 整段重拷 288MiB > 预算 256MiB ⇒ 必丢）。
@@ -4735,7 +4735,7 @@ struct DiskPrefixV4Store::Impl {
                     bool preserveFlushFailed = false;
                     bool preserveFlushOk = !preserved || FlushObjects(preserveError);
 #ifdef FASTLLM_DISK_PREFIX_CACHE_TESTING
-                    // D5-b2（2026-10-04 用户批准方案A，TESTING-only）：**确定性**注入"保字节写盘失败"，
+                    // D5-b2：**确定性**注入"保字节写盘失败"，
                     // 供主#7 断言"S3b 的失败不再被吞"。为什么不用 LD_PRELOAD 注入器：它只 hook
                     // write/fdatasync 且靠 `INJECT_SKIP` 按**调用次数**校准（非按 callsite），确定性弱；
                     // 这里直接把本次判为失败，并走下面**同一条**真实失败分支（计数、日志、错误串都不变）。
@@ -4746,7 +4746,7 @@ struct DiskPrefixV4Store::Impl {
                     }
 #endif
                     if (preserved && !preserveFlushOk) {
-                        // S3b（2026-10-03 用户批准）：保字节**必须闭环**——写盘失败不能只打一行日志
+                        // S3b：保字节**必须闭环**——写盘失败不能只打一行日志
                         // 就当保住了。这里置硬失败标志：既不把它当"良性"，也让它可计数、可审计。
                         preserveFlushFailed = true;
                         ++preserveFlushFailures;
@@ -4784,7 +4784,7 @@ struct DiskPrefixV4Store::Impl {
             }
             // P3 真机测口径（2026-10-01）：本次提交的对象字节（打印用）。必须在 move 之前算。
             uint64_t objectsBytes = 0;
-            // 主#9 加固（2026-10-03 用户批准"批1"）：`owned` 必须活在 try 之外。
+            // 主#9 加固：`owned` 必须活在 try 之外。
             // 机理（T0 探针 [C] 用例已确定性复现 missing=2）：CommitCheckpointLocked 在
             // "字节已移交、尚未写盘"时有多处早返回/抛错（:4150 v4_block_missing、
             // :4178 v4_object_missing、:4244 v4_block_state_missing、:4253-4254 Check、
@@ -4870,7 +4870,7 @@ struct DiskPrefixV4Store::Impl {
                 // rescue write itself failed.
                 if (rescueCompleted) job->objectLease.reset();
             }
-            // S2（2026-10-03 用户批准）：**被扣下的检查点不得伪装成"已落盘"**。
+            // S2：**被扣下的检查点不得伪装成"已落盘"**。
             // 复核实证（t1b server.log:824/890）：旧写法在这里 ok=true 收尾，于是控制流落进下面
             // "仅成功时打印"的分支，打出 `v4-durable … seq=0`；而验收脚本（ssd_write_acceptance.py）
             // 只按 `v4-durable` 正则计数 ⇒ **把丢点算成落盘**。现在改为：
@@ -5102,7 +5102,7 @@ struct DiskPrefixV4Store::Impl {
                         "SELECT kind,bytes,offset FROM objects WHERE hash=?");
         query.Text(1, hash);
         if (!query.Row()) { error = "v4_object_missing"; return false; }
-        // 根因修复（2026-10-04，用户批准）：改用记录级读缓存——同一条 16 MiB 记录内的多个
+        // 根因修复：改用记录级读缓存——同一条 16 MiB 记录内的多个
         // 对象不再各自 open+pread+整条 SHA-256（实测自检 58 检查点累计 rchar ≈220 GB，而库
         // 实际只有 ~11 GB）。语义完全不变：仍校验记录摘要与对象摘要。
         fs::path recordPath;
@@ -5112,7 +5112,7 @@ struct DiskPrefixV4Store::Impl {
         if (payloadPtr == nullptr) return false;
         return ExtractObjectFromPayload(*payloadPtr, hash, out, error);
     }
-    // A1b（2026-10-05，用户批准）：改用**零拷贝的 View 变体** —— 原来每取一个对象都要
+    // A1b：改用**零拷贝的 View 变体** —— 原来每取一个对象都要
     // DecodeObjectBatchPayload 把整条记录 region 拷一遍（T0 实测 520 次 ≈ 3.9 GB memcpy +
     // 约 98 万次缺页）。现在只解析对象表拿到区域偏移，再**只**把目标对象拷出来。
     // 校验与错误串完全不变：仍逐对象重算摘要（fail-closed），未匹配仍报 v4_object_mismatch。
@@ -5272,7 +5272,7 @@ struct DiskPrefixV4Store::Impl {
     // 一条记录装多个对象；上层在写 PREPARE 之前必须调用 FlushObjects，
     // 保证"数据先落盘、控制记录后落盘"的顺序（方案 §10.3）。
     //
-    // R1/R2 修复（2026-10-02，见 evidence/machine-accept-20261001/FIX-PLAN-long-context.md）：
+    // R1/R2 修复：
     //   · 旧实现把全部待写对象塞进**一条**记录，载荷超 16 MiB 上限时 AppendRecordToFile 直接失败；
     //     失败分支只回退 sequence、**不清 pendingObjects/pendingBytes** ⇒ 脏批次被之后每次提交
     //     反复带上、越滚越大，整个 store 从此再也写不进任何东西（真机实测：第 77 笔 durable 之后
@@ -5320,7 +5320,7 @@ struct DiskPrefixV4Store::Impl {
                 return false;
             }
             if (!FlushObjectGroup(batch, index, count, entries, regionBytes, error)) {
-                // 2（2026-10-02 用户批准"全做"）：失败时**不得丢弃**已 swap 出的未写批次。旧实现
+                // 2：失败时**不得丢弃**已 swap 出的未写批次。旧实现
                 // 直接 return false，未写的对象永久消失；而模型侧已把它们的引用累计进 state.kv
                 // （且 issued 已前移、永不重导）⇒ 后续检查点的 root 会引用悬空对象（见上方 1 的根因）。
                 // 现在把未写批次退回 pendingObjects：下一次提交会重试写出（内容寻址 ⇒ 重复写幂等）。
@@ -5859,7 +5859,7 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
                 if (existing.count(object.hash) || impl->IsPending(object.hash)) continue;
                 incoming += object.bytes.size() + 128 + 88 + 8;   // 记录头 + 表项 + 对齐
             }
-            // R3（W4 批次，2026-10-02 用户批准）：配额压力下**先按 FIFO 淘汰最旧的存活检查点、
+            // R3：配额压力下**先按 FIFO 淘汰最旧的存活检查点、
             // 腾出空间再接收新写**，只有在没有安全可回收对象时才
             // fail-closed（capacity_unavailable）。
             // 引用保护（为什么在途检查点不会被误伤）：
@@ -6189,7 +6189,7 @@ bool DiskPrefixV4Store::CommitBareLocked(const std::string &key, const std::stri
         // （`v4_object_missing` → `v4_block_chunk_missing`）⇒ 退化成整段上下文重拷 288MiB > pin 预算
         // 256MiB ⇒ 必丢（`write_skipped reason=gpu_pin_budget`）。
         //
-        // 1b（2026-10-03 用户批准"继续修复"）：本判定由"只点名不拦"改为 **fail-closed**。
+        // 1b：本判定由"只点名不拦"改为 **fail-closed**。
         // 硬不变量：**可见 ⇒ 必可读**。判据必须精确，否则会打死合法提交：
         //   可达 = ①已在 objects 表；或 ②在待写批次 pendingObjects（IsPending）；或
         //          ③仍被 FIFO 内在途作业持有（job->staged / job->objects 尚未写盘）。
@@ -6448,7 +6448,7 @@ bool DiskPrefixV4Store::Load(const std::string &key, const std::string &expected
                              std::vector<std::string> &objectHashes, std::string &error,
                              bool manifestOnly,bool publishedOnly,
                              const DiskPrefixCache::ReadProgress &progress, Json *assembledState) {
-    // A2（2026-10-05，用户批准）：多回传对象摘要，供调用方免去重算 SHA-256。
+    // A2：多回传对象摘要，供调用方免去重算 SHA-256。
     objectHashes.clear();
     std::string observedIdentity;
     if (!LoadWithIdentity(key, expectedIdentity, observedIdentity, objectBytes, &objectHashes, error,
@@ -6467,7 +6467,7 @@ bool DiskPrefixV4Store::Load(const std::string &key, const std::string &expected
 }
 
 // ---------------------------------------------------------------------------
-// 只读计时埋点（2026-10-05，用户批准"先补观测"）：把 Import 的 tLoad（基线实测
+// 只读计时埋点：把 Import 的 tLoad（基线实测
 // 3580.7 ms）拆成「等盘 / 解析 JSON / catalog 查询」三项，用来判断该并行化读盘还是
 // 并行化校验解析。**不改语义、不动数据路径**；若解析不出读数，则不动"该并行化哪一项"这个判断。
 //
@@ -6523,7 +6523,7 @@ struct V4LoadInFlight {
     bool read = false;        // 是否需要真的读盘
 };
 }
-// 并行对象读取（2026-10-05，用户批准"把 load_ms 并行化"）。
+// 并行对象读取。
 // 背景：Import 的 tLoad 基线实测 3580.7 ms，是"单线程顺序读 520 个对象"：每个对象 =
 // catalog 点查 + 读盘 + 逐对象 SHA-256 校验（copy_ms 只有 3.4 ms，拷贝不是瓶颈）。
 // 这里把这批对象按 N 条线程切片并行读回，**顺序、字节、错误码、去重语义全部不变**：
@@ -6675,7 +6675,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
         // 语义不变，只把"每个对象各自读整条记录"换成"每条记录读一次"。
         std::map<std::string, std::string> prefetchedBytes;
         std::mutex prefetchedMutex;
-        // 方案1（2026-10-02 用户批准；对齐 SGLang HiCache writing_check 的"读己所写"语义）：
+        // 方案1：
         // 对象可能正处于"OBJECT_BATCH 记录已追加（FlushObjectGroup :3339）、catalog objects 行
         // 尚未登记（FlushObjectGroup :3346-3356）"的窗口内。旧实现在这里把 ObjectBytes 的**真实
         // 错误覆盖成通用标签**并直接 fail-closed ⇒ 上层（模型侧父采用）退化成"整段上下文重拷"：
@@ -6724,7 +6724,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
         };
-        // B1（2026-10-05，用户批准）：清单-only 模式的**存在性**校验（不取字节）。
+        // B1：清单-only 模式的**存在性**校验（不取字节）。
         // 为什么必须有它（而不是"反正提交侧还会查一遍"）：提交侧的批量 `HasObject`
         // 发生在**写 worker 的 Commit 里**，失败表现为 `write_skipped: v4_object_missing`
         // ⇒ 那一笔检查点**丢点**。而改动前的语义是 adopt **当场失败** ⇒ 走回退/整段重导
@@ -6898,7 +6898,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
             }
             return true;
         };
-        // B1（2026-10-05，用户批准）：清单-only 模式**跳过载荷取回**。
+        // B1：清单-only 模式**跳过载荷取回**。
         // ①状态对象自己的分片（linear/spec 的 chunks）：adopt 只读 parent["kv"]，不需要它们；
         //   Import 需要 ⇒ Import 走 Load（manifestOnly=false）。
         // 两步都只做存在性校验（不读字节），失败即 fail-closed。
@@ -7223,7 +7223,7 @@ bool DiskPrefixV4Store::LoadWithIdentity(const std::string &key,
                 for (const auto &bundle : blockKv.array_items())
                     assembledKv.push_back(bundle);
             }
-            // B1（2026-10-05，用户批准）：清单-only 模式**跳过载荷取回**。
+            // B1：清单-only 模式**跳过载荷取回**。
             // ②块对象里 kv 数组引用的 KV 分片：这才是 566.2 MiB 的大头（463/520 个对象）。
             //   清单（bundle 的 bytes/segments/chunks 元数据）已经在块对象里拿到了；
             //   adopt 只用元数据。清单-only 下只做**存在性**校验，保持"父分片可读"的
@@ -7463,7 +7463,7 @@ std::vector<DiskPrefixV4Store::CheckpointRow> DiskPrefixV4Store::MatchPrefixes(
     if (publishedOnly) published = std::make_unique<Database>(impl->dbPath,true);
     sqlite3 *catalog = published ? published->value : impl->database->value;
 
-    // 【业界式「L3 实时问一次」2026-10-05，用户批准】对标 SGLang HiCache 官方原文
+    // 【业界式「L3 实时问一次」】对标 SGLang HiCache 官方原文
     // "it queries the backend in real time"。本函数把"逐长度各发一条 SQL"（1+N≈24 条）
     // 收成**一条 SQL**。
     //
@@ -8012,7 +8012,7 @@ uint64_t DiskPrefixV4Store::InFlightBytes() const {
     return impl->InFlight();
 }
 
-// §保最新、丢最旧（2026-10-01 用户裁定）：取消最老的"已受理未持久化"作业，把额度让给更新的
+// §保最新、丢最旧：取消最老的"已受理未持久化"作业，把额度让给更新的
 // 检查点。成功时返回 true 并回填释放字节数；失败原因见 error（无牺牲者时是
 // v4_no_cancellable_pending，调用方必须保持 fail-closed 并如实记录）。绝不删除已持久化数据。
 bool DiskPrefixV4Store::CancelOldestPending(uint64_t *freedBytes, std::string &error) {
@@ -8322,7 +8322,7 @@ std::string DiskPrefixV4Store::Profile(bool drain) const {
         {"commit_record_ms", double(impl->commitNs) / 1e6},
         {"root_tx_ms", double(impl->rootTxNs) / 1e6},
         {"evict_ms", double(impl->evictNs) / 1e6},
-        // R3（W4 批次，2026-10-02 用户批准）：为接收新检查点在准入路径上 FIFO 淘汰旧检查点的
+        // R3：为接收新检查点在准入路径上 FIFO 淘汰旧检查点的
         // 累计次数（本进程）。为 0 表示这一段时间没有“为新写让路”的淘汰。
         {"evicted_for_admission", (long long)impl->evictedForAdmission},
         {"cancelled_jobs", (long long)impl->cancelledJobs},
@@ -8654,7 +8654,7 @@ void DiskPrefixV4Store::SelfCheck() {
     const char *green = color ? "\033[1;32m" : "";
     const char *red = color ? "\033[1;31m" : "";
     const char *reset = color ? "\033[0m" : "";
-    // 定位用（2026-10-04，用户批准）：逐检查点进度 + 各子步时间戳。默认关闭，
+    // 定位用：逐检查点进度 + 各子步时间戳。默认关闭，
     // FASTLLM_PREFIX_CACHE_SELFCHECK_TRACE=1 打开。目的：区分"在算"（标记持续前进）
     // 与"在等"（标记停住），并指出是哪一步慢。纯观测，语义不变。
     static const bool trace = [] {

@@ -1,4 +1,4 @@
-// A-5（2026-10-31，用户批准）：D2 流水"一张单只搬一次"的离线判据（纯 CPU，无 GPU）。
+// A-5：D2 流水"一张单只搬一次"的离线判据（纯 CPU，无 GPU）。
 // 判据：copy_ 抛异常后，该 ticket 必须**确定性终结** —— 不得被再次投递、槽位必须归还、
 // Pending() 归零、Failed() 为真。
 // 旧实现（HEAD disk_prefix_write_coordinator.cpp）在 copy_ 抛异常时会留下 pending_ 条目与槽位，

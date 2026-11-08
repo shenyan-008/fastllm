@@ -394,7 +394,7 @@ static void TestLockCorruptTornTail(const std::string &base) {
 }
 
 
-// dsh 40 RT-A-F1/RT-B-F4: two writers on different files cannot both pass the quota.
+// two writers on different files cannot both pass the quota.
 static void TestQuotaTwoWritersAtomic(const std::string &base) {
     uint64_t one = 0;
     {
@@ -423,7 +423,7 @@ static void TestQuotaTwoWritersAtomic(const std::string &base) {
     env.Close();
 }
 
-// dsh 40 RT-A-F3/RT-B-F2: a pinned prompt-end slot is never overwritten in place.
+// a pinned prompt-end slot is never overwritten in place.
 static void TestPinnedSlotFallback(const std::string &base) {
     Env env; env.dir = FreshDir(base, "slotpin"); env.Open();
     std::mt19937 rng(9);
@@ -446,7 +446,7 @@ static void TestPinnedSlotFallback(const std::string &base) {
     env.Close();
 }
 
-// dsh 40 RT-B-F21: a fresh prompt-end save does 4 fdatasync + 1 directory fsync before durable.
+// a fresh prompt-end save does 4 fdatasync + 1 directory fsync before durable.
 static void TestSyncSequence(const std::string &base) {
     Env env; env.dir = FreshDir(base, "syncs"); env.Open();
     std::mt19937 rng(10);
@@ -457,7 +457,7 @@ static void TestSyncSequence(const std::string &base) {
     env.Close();
 }
 
-// dsh 40 DF-A-31/DF-A-55/DF-B-55 (in-flight at stop) and DF-A-176/DF-B-181/DF-B-187 (idle stop).
+// Stop while writes are in flight, and stop while idle.
 static void TestDrainAndIdleStop(const std::string &base) {
     {   // never saved / after saves / after an I/O failure: clean, immediate drain
         Env env; env.dir = FreshDir(base, "idle"); env.Open();
@@ -494,7 +494,7 @@ static void TestDrainAndIdleStop(const std::string &base) {
     }
 }
 
-// dsh 40 DF-A-113/DF-A-192: a throwing or cancelling progress observer ends the read
+// a throwing or cancelling progress observer ends the read
 // as a miss without killing the process; pins are released and a retry works.
 static void TestReadCancel(const std::string &base) {
     Env env; env.dir = FreshDir(base, "cancel"); env.Open();
@@ -731,7 +731,7 @@ static void TestTrimPinnedPrefix(const std::string &base) {
 }
 
 
-// dsh 第15轮第41批 A/repro-A1.cpp (sealed reproducer, verbatim)
+// Regression reproducer A1 (verbatim)
 #include <future>
 // Replay three page-aligned prompt ends. The first two have an identical
 // linear-state blob (a legal digest reuse); their KV and draft state differ.
@@ -776,7 +776,7 @@ static void ReproA1SharedSlotDigest(const std::string &base) {
 }
 
 
-// dsh 第15轮第41批 A/repro-A2.cpp (sealed reproducer, verbatim)
+// Regression reproducer A2 (verbatim)
 #include <future>
 #include <sys/stat.h>
 // Each failed fresh save has synced data but fails before publishing its header.
@@ -813,7 +813,7 @@ static void ReproA2FailedHeaderQuota(const std::string &base) {
 }
 
 
-// dsh 第15轮第41批 A/repro-A3.cpp (sealed reproducer, verbatim)
+// Regression reproducer A3 (verbatim)
 #include <sys/stat.h>
 // Metadata is part of the same cache root and has no exemption from C5.
 static void ReproA3MetadataQuota(const std::string &base) {
@@ -837,7 +837,7 @@ static void ReproA3MetadataQuota(const std::string &base) {
 }
 
 
-// dsh 第15轮第41批 A/repro-A4.cpp (sealed reproducer, verbatim)
+// Regression reproducer A4 (verbatim)
 #include <future>
 // Preserve the header layout and CRC, but mark it as an unknown future version.
 // Startup must count such files without serving OR deleting them (draft3 C5).
@@ -896,7 +896,7 @@ static void ReproA4UnknownVersionDeletion(const std::string &base) {
 }
 
 
-// dsh 第15轮第41批 B/repro-B1.cpp (sealed reproducer, verbatim)
+// Regression reproducer B1 (verbatim)
 // H21: a 3072-token interval state remains immutable even when it is a prompt end.
 static void ReproB1IntervalPromptEnd(const std::string &base) {
     std::fprintf(stderr, "BEGIN B1 interval-prompt-end\n");
@@ -923,7 +923,7 @@ static void ReproB1IntervalPromptEnd(const std::string &base) {
 }
 
 
-// dsh 第15轮第41批 B/repro-B2.cpp (sealed reproducer, verbatim)
+// Regression reproducer B2 (verbatim)
 // A fresh-file header sync error leaves allocated bytes outside the in-memory quota ledger.
 static void ReproB2FailedHeaderQuota(const std::string &base) {
     std::fprintf(stderr, "BEGIN B2 failed-header-quota\n");
@@ -970,7 +970,7 @@ static void ReproB2FailedHeaderQuota(const std::string &base) {
 }
 
 
-// dsh 第15轮第41批 B/repro-B3.cpp (sealed reproducer, verbatim)
+// Regression reproducer B3 (verbatim)
 // Unknown future versions must be counted but never served or deleted (draft3 sec. 7/C5).
 static void ReproB3UnknownVersion(const std::string &base) {
     std::fprintf(stderr, "BEGIN B3 unknown-version\n");
@@ -1018,7 +1018,7 @@ static void ReproB3UnknownVersion(const std::string &base) {
 }
 
 
-// dsh 第15轮第41批 B/repro-B4.cpp (sealed reproducer, verbatim)
+// Regression reproducer B4 (verbatim)
 // Valid metadata writes share the root quota; they cannot bypass admission.
 static void ReproB4MetadataQuota(const std::string &base) {
     std::fprintf(stderr, "BEGIN B4 metadata-quota\n");
@@ -1038,7 +1038,7 @@ static void ReproB4MetadataQuota(const std::string &base) {
 }
 
 
-// dsh 第15轮第41批 B/repro-B5.cpp (sealed reproducer, verbatim)
+// Regression reproducer B5 (verbatim)
 // Identical state chunks in both prompt-end slots must not lose the surviving slot's lookup.
 static void ReproB5SharedSlotDigest(const std::string &base) {
     std::fprintf(stderr, "BEGIN B5 shared-slot-digest\n");
@@ -1096,7 +1096,7 @@ static void ReproB5SharedSlotDigest(const std::string &base) {
 }
 
 
-// dsh 第15轮第43批 A/repro-A1.cpp (sealed reproducer, verbatim)
+// Regression reproducer A1 (verbatim)
 static bool ReproA1ReplayOnce(const std::string &dir, uint64_t *badUsed, int *badOp) {
     Env env; env.dir = FreshDir(dir, "a1"); env.quota = 4ull << 20; env.Open();
     std::mt19937 rng(1001);
