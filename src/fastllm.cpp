@@ -6360,6 +6360,19 @@ namespace fastllm {
         }
 
         if (!this->freePages.empty()) {
+            // Diagnosis only (default off): FASTLLM_PAGED_FREE_MAX_FIRST=1 hands out
+            // the highest free page first, so every request gets the same
+            // descending contiguous layout as the first request of a process.
+            static const bool maxFirst = [] {
+                const char *env = std::getenv("FASTLLM_PAGED_FREE_MAX_FIRST");
+                const bool on = env != nullptr && env[0] == '1' && env[1] == '\0';
+                if (on) printf("[PagedCache] free-max-first enabled\n");
+                return on;
+            }();
+            if (maxFirst) {
+                auto it = std::max_element(this->freePages.begin(), this->freePages.end());
+                std::iter_swap(it, this->freePages.end() - 1);
+            }
             const int pageIndex = this->freePages.back();
             if (pick) {
                 this->freePages.pop_back();
