@@ -4766,8 +4766,19 @@ bool Qwen35PersistentCache::Import(ResponseContext *ctx, const DiskPrefixCache::
                     // page for convert=true would make Record replace the old
                     // trie owner and leave the ledger pointing at a stale GPU
                     // page if later adoption failed.
-                    pool->QueryPagePositions(ctx->currentTokens, existing,
-                                             ctx->PrefixCachePageKeys(), pages, true);
+                    // Diagnosis (default off): FASTLLM_PREFIX_SSD_NO_L1_REUSE=1 restores
+                    // every page from this SSD checkpoint instead of reusing resident
+                    // L1 pages of the same tokens, so KV and linear state come from
+                    // one checkpoint.
+                    static const bool noL1Reuse = [] {
+                        const char *env = std::getenv("FASTLLM_PREFIX_SSD_NO_L1_REUSE");
+                        const bool on = env != nullptr && env[0] == '1' && env[1] == '\0';
+                        if (on) std::fprintf(stderr, "[Prefix SSD] no-l1-reuse enabled\n");
+                        return on;
+                    }();
+                    if (!noL1Reuse)
+                        pool->QueryPagePositions(ctx->currentTokens, existing,
+                                                 ctx->PrefixCachePageKeys(), pages, true);
                     existing.resize(pages, -1);
                     const int missingPages = (int)std::count(existing.begin(), existing.end(), -1);
                     prepareImportCapacity(pool, missingPages);
