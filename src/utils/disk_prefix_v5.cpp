@@ -348,6 +348,12 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         std::vector<ChunkRec> chunks;   // data chunks in file order; kvEnd = ownKv.size() after it
         std::multiset<uint64_t> pinExtents;   // byte end each active pin needs in this file (D8)
         int pins = 0, slotPins[2] = {0, 0}, children = 0;
+        // Set (under mu) when a writer selects a slot for overwrite, cleared when that commit ends. Load refuses
+        // to pin a checkpoint in such a slot, so "not pinned" checked at selection stays true until the bytes
+        // change (dsh 15/46 Q1: a reader pinned after selection read overwritten bytes). Same rule as SGLang
+        // eviction (lock_ref == 0 checked and the node removed under one lock) and vLLM dropping a block's hash
+        // when the block is reallocated.
+        bool slotWriting[2] = {false, false};
         uint64_t lease = 0;       // writer id, 0 = none
         std::vector<std::shared_ptr<Ckpt>> ckpts;
         uint64_t KvLength() const { return header.parentKv + ownKv.size(); }
@@ -889,6 +895,7 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
         }
         const uint64_t slotNeed = RoundUp(kChunkFixed + stateBlobs.size() * kEntryBytes + emptyKv.size() + ckptJson.size()) + stateBytes;
         std::shared_ptr<Ckpt> displaced;
+        File *slotWritingFile = nullptr;
         if (promptEnd && slotCap > 0 && slotNeed <= slotCap) {
             std::lock_guard<std::mutex> lock(mu);
             if (fresh) useSlot = 0;
@@ -897,10 +904,16 @@ struct DiskPrefixV5Store::Impl : std::enable_shared_from_this<DiskPrefixV5Store:
                 displaced = target->slotCkpt[inactive];
                 bool held = target->slotPins[inactive] > 0;
                 if (!held && displaced && reclaimPredicate && !reclaimPredicate(displaced->key, displaced->identity)) held = true;
-                if (!held) useSlot = inactive;
+                if (!held) { useSlot = inactive; target->slotWriting[inactive] = true; slotWritingFile = target; }
                 else { ++counters.slotFallbacks; displaced.reset(); }
             }
         }
+        // Clears the overwrite mark on every exit (skip, failure, success); declared before any later lock
+        // scope in this function, so it runs after they are released.
+        struct SlotWritingGuard {
+            Impl *impl; File *&file; int slot;
+            ~SlotWritingGuard() { if (file) { std::lock_guard<std::mutex> l(impl->mu); file->slotWriting[slot] = false; } }
+        } slotWritingGuard{this, slotWritingFile, useSlot};
         const bool dataHasCkpt = useSlot < 0;
         const bool needData = !tail.empty() || dataHasCkpt;
 
@@ -1524,6 +1537,8 @@ bool DiskPrefixV5Store::Load(const std::string &key, const std::string &identity
         Json::object fields = c->value.object_items();
         fields["kv"] = Json(kv);
         value = Json(fields);
+        // A checkpoint whose slot a writer is overwriting is unavailable (miss), checked before any pin.
+        if (c->slot >= 0 && c->file->slotWriting[c->slot]) { error = "v5_slot_being_overwritten"; return false; }
         // Pin the chain and the slot (sec. 5.3); released when the read session ends.
         std::vector<Impl::File *> chain;
         for (Impl::File *f = c->file; f; f = f->parent) { f->pins++; chain.push_back(f); }

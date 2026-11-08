@@ -136,6 +136,10 @@ public:
     struct PageRecord : PrefixCachePageSnapshot {
         // Kept public for diagnostics; callers must use Snapshot/Find and never
         // mutate a record. All mutation in this class is mutex protected.
+        // WRITE_PENDING checkpoint rows that list this page (RegisterCheckpoint ++, FinishCheckpoint --).
+        // A page shared with an older DURABLE row keeps durableState DURABLE, so durableState alone does
+        // not show that a pending row still needs the record (dsh 15/46 Q3).
+        uint32_t pendingWriters = 0;
     };
     using RecordHandle = std::shared_ptr<const PageRecord>;
 
@@ -921,9 +925,12 @@ public:
                 record->runtimeTier = PrefixCacheRuntimeTier::NONE;
                 record->runtimeState = PrefixCacheRuntimeState::RESIDENT;
                 record->durableState = PrefixCacheDurableState::WRITE_PENDING;
+                record->pendingWriters = 1;
                 pages_.emplace(identity.CanonicalKey(), record);
-            } else if (it->second->durableState == PrefixCacheDurableState::NONE) {
-                it->second->durableState = PrefixCacheDurableState::WRITE_PENDING;
+            } else {
+                ++it->second->pendingWriters;
+                if (it->second->durableState == PrefixCacheDurableState::NONE)
+                    it->second->durableState = PrefixCacheDurableState::WRITE_PENDING;
             }
         }
         checkpoints_[key] = std::move(root);
@@ -956,6 +963,7 @@ public:
             auto pageIt = pages_.find(identity.CanonicalKey());
             if (pageIt == pages_.end()) continue;
             auto &record = *pageIt->second;
+            if (record.pendingWriters != 0) --record.pendingWriters;
             if (success) {
                 if (std::find(record.durableCheckpointRoots.begin(), record.durableCheckpointRoots.end(), key) ==
                     record.durableCheckpointRoots.end()) {
@@ -1193,7 +1201,7 @@ private:
     }
 
     static bool IsInactiveTrimCandidate(const PageRecord &record) {
-        return record.runtimeTier == PrefixCacheRuntimeTier::NONE &&
+        return record.runtimeTier == PrefixCacheRuntimeTier::NONE && record.pendingWriters == 0 &&
                record.runtimeRefCount == 0 && record.activeLeaseSerial == 0 &&
                !record.failureQuarantined && record.durableCheckpointRoots.empty() &&
                record.durableState != PrefixCacheDurableState::WRITE_PENDING;

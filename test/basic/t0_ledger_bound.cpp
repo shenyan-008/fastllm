@@ -162,6 +162,23 @@ void TestV5Default() {
     CHECK(disjoint.Stats().checkpoints == 1);
     CHECK(disjoint.Stats().pages == 10);   // only the newest row's pages
     CHECK(disjoint.CanRestoreCheckpoint("disjoint-5", Root(205).CanonicalKey()));
+    // dsh 15/46 Q3: a page shared by an older DURABLE row and a WRITE_PENDING row must keep its record when
+    // the DURABLE row is forgotten, so the pending row still becomes restorable when it finishes.
+    PrefixCachePageLedger shared;
+    std::vector<PrefixCachePageIdentity> sp{Page(30000), Page(30001)};
+    const uint64_t g0 = shared.RegisterCheckpoint("old", Root(300), sp);
+    CHECK(g0 != 0 && shared.FinishCheckpoint("old", Root(300), g0, true));
+    const uint64_t gp = shared.RegisterCheckpoint("pending", Root(301), sp);   // same pages, still writing
+    CHECK(gp != 0);
+    CHECK(shared.SetCheckpointActivity("old", Root(300).CanonicalKey(), 0, false));
+    std::vector<PrefixCachePageIdentity> other{Page(30100)};
+    const uint64_t g1 = shared.RegisterCheckpoint("newer", Root(302), other);
+    CHECK(g1 != 0 && shared.FinishCheckpoint("newer", Root(302), g1, true));   // forgets "old"
+    CHECK(!shared.Checkpoint("old", snap));
+    // keep "newer" busy so finishing "pending" does not forget "pending" itself as an older idle row
+    CHECK(shared.SetCheckpointActivity("newer", Root(302).CanonicalKey(), 1, false));
+    CHECK(shared.FinishCheckpoint("pending", Root(301), gp, true));
+    CHECK(shared.CanRestoreCheckpoint("pending", Root(301).CanonicalKey()));
     std::printf("v5-default: checkpoints=%zu pages=%zu root_refs=%zu forgotten=%zu\n",
                 stats.checkpoints, stats.pages, stats.rootRefs, stats.forgotten);
 }
