@@ -5671,6 +5671,19 @@ namespace fastllm {
             return RecurrentPrefixCacheEnabled();
         }
 
+        static int Qwen35EnvInt(const char *name, int fallback) {
+            const char *value = std::getenv(name);
+            if (value == nullptr || value[0] == 0) {
+                return fallback;
+            }
+            char *end = nullptr;
+            long parsed = std::strtol(value, &end, 10);
+            if (end == value) {
+                return fallback;
+            }
+            return (int)parsed;
+        }
+
         static int Qwen35LinearPrefixSnapshotIntervalTokens() {
             return RecurrentPrefixInterval(fastllm::GetPageLen());
         }

@@ -982,6 +982,8 @@ namespace fastllm {
             // (onRecordPage runs inside Record's critical section).
             void PickLocked(const std::vector<int> &pageIds);
 
+            // Rolling multiplier of HashTokenPage (callers extend page hashes incrementally).
+            static constexpr uint64_t TokenHashMultiplier = 1000000007ULL;
             static uint64_t HashTokenPage(const int *tokens, int len);
             static uint64_t HashTokenPrefixPage(uint64_t parentHash, const int *tokens,
                                                 int len, const std::string &extraKey = "");
