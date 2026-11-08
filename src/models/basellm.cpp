@@ -226,9 +226,6 @@ namespace fastllm {
     }
 
     namespace {
-        static bool NeedRepeatPenalty(const GenerationConfig &config) {
-            float diff = config.repeat_penalty - 1.0f;
-            return diff > 1e-6f || diff < -1e-6f;
         static void SplitPrefillInput(const Data &input, int start, int count, Data &output) {
             // Keep host token/position metadata on the host while chunking.
             // Dispatching Split to GPU0 makes TP workers clone and peer-copy
