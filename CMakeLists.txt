@@ -25,6 +25,15 @@ option(BUILD_CLI "build cli" OFF)
 option(UNIT_TEST "build unit tests" OFF)
 option(FASTLLM_P0_CPU_REGRESSIONS "Build P0 production-helper CPU regressions" OFF)
 
+option(BUILD_HY_NOMAS "build the native HY-Nomas continuous-tensor backend" OFF)
+option(BUILD_QWEN_IMAGE "build native Qwen-Image-2.1" OFF)
+option(BUILD_LINGBOT_WORLD "build native LingBot-World 2.0" OFF)
+option(BUILD_MINIMAX_H3 "build native MiniMax-H3" OFF)
+
+if((BUILD_HY_NOMAS OR BUILD_QWEN_IMAGE OR BUILD_LINGBOT_WORLD OR BUILD_MINIMAX_H3) AND NOT USE_CUDA)
+    message(FATAL_ERROR "Continuous-tensor models require USE_CUDA=ON")
+endif()
+
 if(NOT DEFINED CUDA_ARCH)
     if(DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CUDA_ARCH "${CMAKE_CUDA_ARCHITECTURES}")
@@ -225,14 +234,20 @@ file(GLOB CPU_DEVICE_FILES "src/devices/cpu/*.cpp")
 # Large model units should start alongside CUDA templates rather than after
 # all CUDA jobs have been queued. Keep them out of FASTLLM_CXX_SOURCES below.
 set(FASTLLM_LARGE_MODEL_SOURCES src/models/qwen3_5.cpp)
-set(FASTLLM_CXX_SOURCES src/fastllm.cpp src/device.cpp src/model.cpp src/contextconfig.cpp src/executor.cpp src/template.cpp src/graph.cpp src/tokenizer.cpp
-        src/devices/disk/diskdevice.cpp
+set(FASTLLM_CXX_SOURCES src/fastllm.cpp src/pd.cpp src/models/naive_n05_pd.cpp src/device.cpp src/model.cpp src/contextconfig.cpp src/executor.cpp src/template.cpp src/graph.cpp src/tokenizer.cpp
+        src/devices/disk/diskdevice.cpp src/utils/autotune.cpp
         src/models/graphllm.cpp src/models/chatglm.cpp src/models/moss.cpp src/models/llama.cpp src/models/qwen.cpp src/models/basellm.cpp src/kvmem.cpp src/models/basellmkvmem.cpp
-        src/models/glm.cpp src/models/minicpm.cpp src/models/minicpm3.cpp src/models/internlm2.cpp src/models/bert.cpp src/models/moe.cpp src/models/deepseekv2.cpp src/models/deepseekv4.cpp src/models/deepseekv41.cpp src/models/deepseekv41_vision.cpp src/models/deepseekv41_dspark.cpp src/models/dots3_note.cpp
-        src/models/phi3.cpp src/models/xlmroberta.cpp src/models/cogvlm.cpp src/models/qwen3.cpp src/models/qwen3_moe.cpp src/models/hy_v3.cpp src/models/qwen3_next.cpp src/models/qwen4_exp.cpp src/models/kimi_k3.cpp src/models/naive_n05_flash.cpp src/models/naive_n05_tp.cpp src/models/naive_n05_history.cpp src/models/naive_n05_draft.cpp
+        src/models/glm.cpp src/models/minicpm.cpp src/models/minicpm3.cpp src/models/internlm2.cpp src/models/bert.cpp src/models/moe.cpp src/models/deepseekv2.cpp src/models/deepseekv4.cpp
+        src/models/deepseekv41.cpp src/models/deepseekv41_execution.cpp src/models/deepseekv41_gpu.cpp src/models/deepseekv41_hybrid.cpp src/models/deepseekv41_vision.cpp src/models/deepseekv41_dspark.cpp src/models/dots3_note.cpp
+        src/models/phi3.cpp src/models/xlmroberta.cpp src/models/cogvlm.cpp src/models/qwen3.cpp src/models/qwen3_moe.cpp src/models/hy_v3.cpp src/models/qwen3_next.cpp
+        src/models/qwen4_exp.cpp src/models/qwen4_exp_moe.cpp src/models/qwen4_exp_gpu.cpp
+        src/models/qwen4_exp_graph.cpp src/models/qwen4_exp_gpu_graph.cpp src/models/qwen4_exp_hybrid_graph.cpp
+        src/models/qwen4_exp_hybrid.cpp src/models/qwen4_exp_hybrid_parallel.cpp src/models/qwen4_exp_tp.cpp
+        src/models/qwen4_exp_pp.cpp
+        src/utils/hybrid_moe.cpp src/utils/hybrid_parallel.cpp src/models/kimi_k3.cpp src/models/naive_n05_flash.cpp src/models/naive_n05_tp.cpp src/models/naive_n05_history.cpp src/models/naive_n05_draft.cpp src/models/naive_n05_kvmem.cpp
         src/models/minimax.cpp src/models/hunyuan.cpp
-        src/models/ernie4_5.cpp src/models/pangu_moe.cpp src/models/glm4_moe.cpp src/models/glm5_moe_dsa.cpp src/models/glm5_next.cpp src/models/gpt_oss.cpp
-        src/models/minimax_m2.cpp src/models/qwen2.cpp src/models/gemma4.cpp src/models/step3p5.cpp src/models/laguna.cpp
+        src/models/ernie4_5.cpp src/models/pangu_moe.cpp src/models/glm4_moe.cpp src/models/glm5_moe_dsa.cpp src/models/glm5_next.cpp src/models/glm5_next_gpu.cpp src/models/glm5_next_hybrid.cpp src/models/gpt_oss.cpp
+        src/models/clover.cpp src/models/clover_parallel.cpp src/models/clover_sampling.cpp src/models/clover_generation.cpp src/models/minimax_m2.cpp src/models/qwen2.cpp src/models/gemma4.cpp src/models/step3p5.cpp src/models/laguna.cpp
         third_party/json11/json11.cpp
         third_party/gguf/gguf.cpp third_party/gguf/ggml-quant.cpp third_party/gguf/ggml-iqk.cpp third_party/gguf/ggml-dequantize.cpp
         third_party/gguf/gguf-adapter.cpp
@@ -284,15 +299,35 @@ if (USE_CUDA)
         message(STATUS "CUDA20 is unavailable for this CMake/NVCC combination, falling back to CUDA17")
     endif()
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+    # NVCC 12.8-13.0 ICEs in std::_Destroy for these C++20 host containers.
+    # They require only C++17; retain C++20 for the other CUDA/DeepGEMM units.
+    if (CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND
+        CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8 AND
+        CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.1)
+        set_source_files_properties(
+            src/devices/cuda/linear/fastllm-native-lowbit-prefill.cu
+            test/basic/test_cuda_gguf_moe_cache.cu
+            PROPERTIES COMPILE_OPTIONS "-std=c++17")
+    endif()
     add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--default-stream=per-thread>)
     # TurboMind s884 内核（third_party/turbomind）依赖这些 nvcc 特性。
     add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
     add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--expt-extended-lambda>)
     if (CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
-        # The default fatbinary heuristic leaves many smaller cubins uncompressed.
-        # Compress every image so splitting CUDA units does not inflate the library;
-        # both native machine code and PTX remain available.
-        add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-Xfatbin=-compress-all>)
+        # Preserve legacy compression for normal builds; wheel releases opt in
+        # to CUDA 12.4+ compression. All cubins and PTX are retained.
+        set(FASTLLM_CUDA_COMPRESSION "legacy" CACHE STRING "CUDA fatbinary compression mode")
+        set_property(CACHE FASTLLM_CUDA_COMPRESSION PROPERTY STRINGS legacy size speed balance default none)
+        if (FASTLLM_CUDA_COMPRESSION STREQUAL "legacy")
+            add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-Xfatbin=-compress-all>)
+        elseif (FASTLLM_CUDA_COMPRESSION MATCHES "^(size|speed|balance|default|none)$")
+            if (CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.8)
+                message(FATAL_ERROR "FASTLLM_CUDA_COMPRESSION requires CUDA 12.8+; use legacy with older compilers")
+            endif()
+            add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--compress-mode=${FASTLLM_CUDA_COMPRESSION}>)
+        else()
+            message(FATAL_ERROR "Unknown FASTLLM_CUDA_COMPRESSION: ${FASTLLM_CUDA_COMPRESSION}")
+        endif()
     endif()
     set(FASTLLM_CUDA_ARCHITECTURES ${CUDA_ARCH})
     if (CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
@@ -401,7 +436,9 @@ if (USE_CUDA)
         src/devices/cuda/fastllm-cuda-vision.cu
         src/devices/cuda/fastllm-cuda.cu
         src/devices/cuda/fastllm-cuda-mtp.cu
+        src/devices/cuda/fastllm-cuda-sampling.cu
         src/devices/cuda/fastllm-kvmem.cu
+        src/devices/cuda/fastllm-kvmem-sparse.cu
         src/devices/cuda/fastllm-triton-cuda.cu
         src/devices/cuda/fastllm-ggml-cuda.cu
         src/devices/cuda/fastllm-gguf-mmvq-q.cu
@@ -438,6 +475,9 @@ if (USE_CUDA)
         src/devices/cuda/attention/fastllm-paged-attention-fp4-fp16.cu
         src/devices/cuda/attention/fastllm-paged-attention-fp4-bf16.cu
         src/devices/cuda/attention/fastllm-mla-paged.cu
+        src/devices/cuda/attention/fastllm-hybrid-kda.cu
+        src/devices/cuda/fastllm-hybrid-output.cu
+        src/devices/cuda/attention/fastllm-hybrid-dsa.cu
         src/devices/cuda/attention/paged/fastllm-paged-attention-native.cu
         src/devices/cuda/linear/fastllm-linear-fp32.cu
         src/devices/cuda/linear/fastllm-linear-fp16.cu
@@ -453,10 +493,13 @@ if (USE_CUDA)
         src/devices/cuda/linear/fastllm-linear-fp8-marlin.cu
         src/devices/cuda/linear/fastllm-linear-nvfp4-marlin.cu
         src/devices/cuda/linear/fastllm-marlin-fp8-dense.cu
+        src/devices/cuda/linear/fastllm-disk-mxfp4-marlin.cu
         src/devices/cuda/linear/fastllm-linear-fp8-cutlass.cu
         src/devices/cuda/moe/fastllm-moe-fp8.cu
         src/devices/cuda/moe/fastllm-moe-cache.cu
         src/devices/cuda/moe/fastllm-moe-gguf-cache.cu
+        src/devices/cuda/moe/fastllm-disk-moe-async.cu
+        src/devices/cuda/moe/fastllm-moe-v41-gguf.cu
         src/devices/cuda/moe/fastllm-moe-vllm-marlin.cu
         src/devices/cuda/linear/fastllm-linear-int8.cu
         src/devices/cuda/linear/fastllm-linear-int4.cu
@@ -464,13 +507,23 @@ if (USE_CUDA)
         src/devices/cuda/linear/fastllm-marlin.cu
         src/devices/cuda/linear/fastllm-linear-int4nozero.cu
         src/devices/cuda/models/glm5-next-dsa.cpp
+        src/devices/cuda/linear/fastllm-hybrid-bf16.cu
+        src/devices/cuda/models/glm5-hybrid-prefill.cu
         src/devices/cuda/models/dots3-note-kernels.cu
         src/devices/cuda/models/naive-n05-kernels.cu
         src/devices/cuda/models/naive-n05-experts.cu
         src/devices/cuda/models/deepseekv4-kernels.cu
         src/devices/cuda/models/deepseekv41-kernels.cu
+        src/devices/cuda/models/deepseekv41-commit.cu
+        src/devices/cuda/models/deepseekv41-engram.cu
         src/devices/cuda/models/deepseekv41-reference.cu
         src/devices/cuda/models/deepseekv41-dspark-kernels.cu
+        src/devices/cuda/moe/fastllm-moe-bf16.cu
+        src/devices/cuda/moe/fastllm-moe16.cu
+        src/devices/cuda/fastllm-norm.cu
+        src/devices/cuda/fastllm-router.cu
+        src/devices/cuda/models/clover-kernels.cu
+        src/devices/cuda/models/clover-attention.cu
         src/devices/cuda/models/qwen4-kernels.cu)
 
     set_source_files_properties(src/devices/cuda/models/deepseekv41-reference.cu PROPERTIES COMPILE_OPTIONS "--fmad=false")
@@ -485,6 +538,35 @@ if (USE_CUDA)
             src/devices/cuda/linear/fastllm-linear-fp8-marlin.cu
             APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_DEEPGEMM_FP8_SM90)
         message(STATUS "Hopper SM90 DeepGEMM FP8 linear: ON")
+    endif()
+
+    # Native WGMMA kernels have no CUTLASS or compiler-service dependency.
+    if (NOT CUDA_NO_TENSOR_CORE AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8 AND
+        (FASTLLM_DEEPGEMM_FP8_SM90_ENABLED OR
+         ("native" IN_LIST FASTLLM_CUDA_ARCHITECTURES AND
+          CMAKE_CUDA_ARCHITECTURES_NATIVE MATCHES "(^|;)90(-real|-virtual)?(;|$)")))
+        list(APPEND FASTLLM_CUDA_SM90_SOURCES
+            src/devices/cuda/models/naive-n05-qkv.cu
+            src/devices/cuda/models/naive-n05-indexer.cu
+            src/devices/cuda/moe/fastllm-moe16-wgmma.cu)
+        set_property(SOURCE src/devices/cuda/models/naive-n05-kernels.cu
+            APPEND PROPERTY COMPILE_DEFINITIONS
+                FASTLLM_ENABLE_NAIVE_QKV_SM90 FASTLLM_ENABLE_NAIVE_INDEXER_SM90)
+        set_property(SOURCE src/devices/cuda/moe/fastllm-moe16.cu
+            APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_MOE16_SM90)
+    endif()
+
+    # EP4/EP8 uses an isolated, pinned DeepGEMM source subset. Compile the kernel
+    # directly into FastLLM; no Python package or external adapter is needed.
+    if (UNIX AND NOT APPLE AND NOT USE_ROCM AND NOT CUDA_NO_TENSOR_CORE AND
+        CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8 AND
+        (FASTLLM_DEEPGEMM_FP8_SM90_ENABLED OR
+         ("native" IN_LIST FASTLLM_CUDA_ARCHITECTURES AND
+          "90" IN_LIST CMAKE_CUDA_ARCHITECTURES_NATIVE)))
+        set(FASTLLM_MIMO_EP8_MEGA_ENABLED ON)
+        set_property(SOURCE src/devices/cuda/cudadevice.cpp
+            APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_MIMO_EP8_MEGA)
+        message(STATUS "MiMo H20 EP4/EP8 MegaMoE: built-in")
     endif()
 
     # FlashInfer's DeepSeek-V4 sparse MLA decode kernel uses SM120-only
@@ -505,7 +587,14 @@ if (USE_CUDA)
             ${FASTLLM_DSV4_SPARSE_MLA_SM120_SOURCE}
             ${FASTLLM_DSV4_MOE_DEEPGEMM_SM120_SOURCE}
             ${FASTLLM_DSV4_WOA_DEEPGEMM_SM120_SOURCE}
+            src/devices/cuda/linear/fastllm-linear-fp8-mxfp8.cu
+            src/devices/cuda/moe/fastllm-moe-mxfp4-sm120.cu
             src/devices/cuda/linear/fastllm-native-nvfp4-tma-sm120.cu)
+        set_property(SOURCE src/fastllm.cpp src/models/deepseekv41.cpp src/models/deepseekv41_dspark.cpp
+            src/devices/multicuda/multicudadevice.cpp
+            APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_CUTLASS_MXFP8_SM120)
+        set_property(SOURCE src/devices/cuda/cudadevice.cpp
+            APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_DSV41_MXFP4_SM120)
         set_source_files_properties(
             src/devices/cuda/linear/fastllm-native-lowbit-prefill.cu
             PROPERTIES COMPILE_DEFINITIONS FASTLLM_NATIVE_PREFILL_SM120)
@@ -521,7 +610,9 @@ if (USE_CUDA)
         message(STATUS "DeepSeek-V4 SM120 DeepGEMM WoA kernel: OFF")
     endif()
 
-    set_property(SOURCE src/devices/cuda/models/glm5-next-dsa.cpp
+    # These C++ units include CUDA runtime/driver headers without going through nvcc.
+    set_property(SOURCE src/devices/cuda/models/glm5-next-dsa.cpp src/models/clover.cpp src/models/clover_parallel.cpp
+        src/models/naive_n05_flash.cpp src/models/naive_n05_tp.cpp src/models/naive_n05_kvmem.cpp
         APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}")
     # F1a's checked host adapter calls runtime APIs from this C++ source only.
     set_property(SOURCE src/models/qwen3_5.cpp
@@ -537,6 +628,14 @@ if (USE_CUDA)
         message(STATUS "GLM53 FlashInfer sparse prefill: ON (sm_120a)")
     else()
         message(STATUS "GLM53 FlashInfer sparse prefill: OFF (BF16 DSA fallback)")
+    endif()
+
+    # Keep DSV4.1's pinned headers and architecture-specific cubins isolated.
+    if ((FASTLLM_CUTLASS_FP8_SM120_ENABLED OR FASTLLM_CUTLASS_FP8_SM121_ENABLED)
+        AND NOT CUDA_NO_TENSOR_CORE AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
+        set(FASTLLM_DSV41_FLASHINFER_ENABLED ON)
+        set_property(SOURCE src/devices/cuda/models/deepseekv41-kernels.cu
+            APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_DSV41_FLASHINFER_SM120)
     endif()
 
     # Marlin 内核需要 sm_75+，但通过 __CUDA_ARCH__ 宏保护可在低算力（如 sm_70）下编译为占位实现，
@@ -590,12 +689,26 @@ if (USE_CUDA)
     include_directories(include/devices/multicuda)
     set(FASTLLM_CUDA_SOURCES ${FASTLLM_CUDA_SOURCES}
         src/devices/multicuda/multicudadevice.cpp
+        src/devices/multicuda/parallel_runtime.cu
         src/devices/multicuda/fastllm-multicuda.cu
         src/devices/multicuda/fastllm-custom-allreduce.cu)
 
     add_compile_definitions(FASTLLM_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-    set(FASTLLM_LINKED_LIBS ${FASTLLM_LINKED_LIBS} cublasLt cublas nccl cuda ${CMAKE_DL_LIBS})
+    set(FASTLLM_LINKED_LIBS ${FASTLLM_LINKED_LIBS} cublasLt cublas nccl cuda)
     set(CMAKE_CUDA_ARCHITECTURES ${FASTLLM_CUDA_ARCHITECTURES})
+endif()
+
+if(BUILD_HY_NOMAS OR BUILD_QWEN_IMAGE OR BUILD_LINGBOT_WORLD OR BUILD_MINIMAX_H3)
+    add_subdirectory(src/models/hy_nomas)
+endif()
+if(BUILD_QWEN_IMAGE)
+    add_subdirectory(src/models/qwen_image)
+endif()
+if(BUILD_LINGBOT_WORLD)
+    add_subdirectory(src/models/lingbot_world)
+endif()
+if(BUILD_MINIMAX_H3)
+    add_subdirectory(src/models/minimax_h3)
 endif()
 
 if(USE_ROCM)
@@ -714,7 +827,23 @@ if (FASTLLM_CUDA_SM120_SOURCES)
     set_target_properties(fastllm_cuda_sm120 PROPERTIES
         CUDA_ARCHITECTURES "120f"
         POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(fastllm_cuda_sm120 BEFORE PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
+        "${FASTLLM_CUTLASS_DIR}/include")
     set(FASTLLM_CUDA_SM120_OBJECTS $<TARGET_OBJECTS:fastllm_cuda_sm120>)
+endif()
+
+if (FASTLLM_MIMO_EP8_MEGA_ENABLED)
+    add_library(fastllm_mimo_ep8_mega OBJECT
+        src/devices/cuda/moe/fastllm-mimo-ep8-mega.cu)
+    set_target_properties(fastllm_mimo_ep8_mega PROPERTIES
+        CUDA_ARCHITECTURES "90a" CUDA_STANDARD 20 POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(fastllm_mimo_ep8_mega BEFORE PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/deep_gemm_ep8/include"
+        "${FASTLLM_CUTLASS_DIR}/include")
+    target_compile_options(fastllm_mimo_ep8_mega PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--ptxas-options=--register-usage-level=10>)
+    set(FASTLLM_MIMO_EP8_MEGA_OBJECTS $<TARGET_OBJECTS:fastllm_mimo_ep8_mega>)
 endif()
 
 if (FASTLLM_GLM53_FLASHINFER_SM120_ENABLED)
@@ -731,6 +860,32 @@ if (FASTLLM_GLM53_FLASHINFER_SM120_ENABLED)
     set(FASTLLM_GLM53_FLASHINFER_OBJECTS $<TARGET_OBJECTS:fastllm_glm53_flashinfer_sm120>)
 endif()
 
+if (FASTLLM_DSV41_FLASHINFER_ENABLED)
+    add_library(fastllm_dsv41_flashinfer_sm120 OBJECT
+        src/devices/cuda/models/deepseekv41-flashinfer-sm120.cu
+        src/devices/cuda/models/deepseekv41-indexer-sm120.cu)
+    set_target_properties(fastllm_dsv41_flashinfer_sm120 PROPERTIES
+        CUDA_ARCHITECTURES OFF POSITION_INDEPENDENT_CODE ON)
+    target_compile_options(fastllm_dsv41_flashinfer_sm120 PRIVATE
+        "--generate-code=arch=compute_120a,code=sm_120a"
+        "--generate-code=arch=compute_121a,code=sm_121a" "--use_fast_math")
+    target_include_directories(fastllm_dsv41_flashinfer_sm120 BEFORE PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flashinfer_dsv41/include")
+    set(FASTLLM_DSV41_FLASHINFER_OBJECTS $<TARGET_OBJECTS:fastllm_dsv41_flashinfer_sm120>)
+endif()
+
+# The embedded component follows the framework build; its standalone
+# project still exposes separate CUDA/test options. Avoid stale cache values
+# when an existing build switches between CPU and CUDA.
+set(FASTKV_CUDA OFF)
+if(USE_CUDA AND NOT USE_ROCM)
+    set(FASTKV_CUDA ON)
+endif()
+set(FASTKV_TESTS ${UNIT_TEST})
+add_subdirectory(fastkv)
+# Disk loading also uses dlsym in CPU-only builds and the Python extension.
+list(APPEND FASTLLM_LINKED_LIBS ${CMAKE_DL_LIBS} fastkv)
+
 if (PY_API)
     if(POLICY CMP0148)
         cmake_policy(SET CMP0148 NEW)
@@ -744,7 +899,7 @@ if (PY_API)
 
     include_directories(third_party/pybind11/include)
     file(GLOB FASTLLM_CXX_HEADERS include/**/*.h)
-    add_library(pyfastllm MODULE src/pybinding.cpp ${FASTLLM_LARGE_MODEL_SOURCES} ${FASTLLM_CXX_SOURCES} ${FASTLLM_CXX_HEADERS} ${FASTLLM_CUDA_SOURCES} ${FASTLLM_CUDA_SM120_OBJECTS} ${FASTLLM_CUDA_SM90_OBJECTS} ${FASTLLM_GLM53_FLASHINFER_OBJECTS} ${FASTLLM_TFACC_SOURCES} ${FASTLLM_TOPS_SOURCES})
+    add_library(pyfastllm MODULE src/pybinding.cpp ${FASTLLM_LARGE_MODEL_SOURCES} ${FASTLLM_CXX_SOURCES} ${FASTLLM_CXX_HEADERS} ${FASTLLM_CUDA_SOURCES} ${FASTLLM_CUDA_SM120_OBJECTS} ${FASTLLM_CUDA_SM90_OBJECTS} ${FASTLLM_MIMO_EP8_MEGA_OBJECTS} ${FASTLLM_GLM53_FLASHINFER_OBJECTS} ${FASTLLM_DSV41_FLASHINFER_OBJECTS} ${FASTLLM_TFACC_SOURCES} ${FASTLLM_TOPS_SOURCES})
     target_link_libraries(pyfastllm PUBLIC pybind11::module ${FASTLLM_LINKED_LIBS})
     pybind11_extension(pyfastllm)
 else()
@@ -759,6 +914,9 @@ add_library(fastllm OBJECT
 # Compile the core once for executables and the Python shared library.
 set_target_properties(fastllm PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(fastllm PUBLIC ${FASTLLM_LINKED_LIBS} ${CMAKE_DL_LIBS})
+if (FASTLLM_MIMO_EP8_MEGA_ENABLED)
+    target_link_libraries(fastllm INTERFACE ${FASTLLM_MIMO_EP8_MEGA_OBJECTS})
+endif()
 option(FASTLLM_DIAGNOSTIC_SYMBOLS "Keep C++ line information for offline diagnostic address symbolization" OFF)
 if (FASTLLM_DIAGNOSTIC_SYMBOLS AND NOT MSVC)
     target_compile_options(fastllm PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-g1>)
@@ -776,6 +934,9 @@ endif()
 
 if (FASTLLM_GLM53_FLASHINFER_SM120_ENABLED)
     target_link_libraries(fastllm INTERFACE ${FASTLLM_GLM53_FLASHINFER_OBJECTS})
+endif()
+if (FASTLLM_DSV41_FLASHINFER_ENABLED)
+    target_link_libraries(fastllm INTERFACE ${FASTLLM_DSV41_FLASHINFER_OBJECTS})
 endif()
 
 add_executable(main main.cpp)
@@ -837,6 +998,28 @@ endif()
 
 if (UNIT_TEST)
     enable_testing()
+    add_executable(parallel_topology_test test/basic/test_parallel_topology.cpp)
+    target_include_directories(parallel_topology_test PRIVATE include)
+    add_test(NAME parallel_topology COMMAND parallel_topology_test)
+    add_executable(recurrent_prefix_cache_test test/basic/test_recurrent_prefix_cache.cpp)
+    target_include_directories(recurrent_prefix_cache_test PRIVATE include)
+    add_test(NAME recurrent_prefix_cache COMMAND recurrent_prefix_cache_test)
+    find_package(Threads REQUIRED)
+    add_executable(alive_thread_pool_test test/basic/test_alive_thread_pool.cpp)
+    target_include_directories(alive_thread_pool_test PRIVATE include)
+    target_link_libraries(alive_thread_pool_test PRIVATE Threads::Threads)
+    add_test(NAME alive_thread_pool COMMAND alive_thread_pool_test)
+    set_tests_properties(alive_thread_pool PROPERTIES TIMEOUT 30)
+    add_executable(response_statistics_test test/basic/test_response_statistics.cpp)
+    target_link_libraries(response_statistics_test PRIVATE fastllm)
+    add_test(NAME response_statistics COMMAND response_statistics_test)
+    set_tests_properties(response_statistics PROPERTIES TIMEOUT 30)
+    add_executable(toolcall_constraint_cache_test test/basic/test_toolcall_constraint_cache.cpp)
+    target_link_libraries(toolcall_constraint_cache_test PRIVATE fastllm)
+    add_test(NAME toolcall_constraint_cache COMMAND toolcall_constraint_cache_test)
+    set_tests_properties(toolcall_constraint_cache PROPERTIES TIMEOUT 30)
+    add_executable(decode_graph_batch_test test/basic/test_decode_graph_batch.cpp)
+    add_test(NAME decode_graph_batch COMMAND decode_graph_batch_test)
     add_executable(moe_expert_partition_test test/basic/test_moe_expert_partition.cpp)
     target_include_directories(moe_expert_partition_test PRIVATE src)
     add_test(NAME moe_expert_partition COMMAND moe_expert_partition_test)
@@ -850,6 +1033,9 @@ if (UNIT_TEST)
         set_tests_properties(${name} PROPERTIES TIMEOUT ${outer_timeout}
             SKIP_REGULAR_EXPRESSION "FASTLLM_TEST_SKIP_NO_DEVICE")
     endfunction()
+    add_executable(deepseekV41StubKVRegression test/ops/deepseekV41StubKVRegression.cpp)
+    target_link_libraries(deepseekV41StubKVRegression PRIVATE fastllm)
+    fastllm_add_checked_test(deepseekV41StubKV deepseekV41StubKVRegression "PASS [0-9]+ scheduler stub states" 60)
 
     # T0 prefix-cache ownership/ledger regressions.  These tests do not start
     # a model or require a GPU; keep them in the normal unit-test graph so the
@@ -867,6 +1053,11 @@ if (UNIT_TEST)
     add_test(NAME paged_cache_deferred_recycle COMMAND paged_cache_deferred_recycle_test)
 
     add_executable(kvmem_pages_test test/basic/test_kvmem_pages.cpp src/kvmem.cpp)
+    if(UNIX)
+        add_executable(pd_state_test test/basic/test_pd_state.cpp)
+        target_link_libraries(pd_state_test PRIVATE fastllm_tools fastkv)
+        fastllm_add_checked_test(pd_state pd_state_test "PASS PD" 30)
+    endif()
     target_include_directories(kvmem_pages_test PRIVATE include)
     set_target_properties(kvmem_pages_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
     fastllm_add_checked_test(kvmem_pages kvmem_pages_test "KVMem page tests passed" 60)
@@ -875,6 +1066,13 @@ if (UNIT_TEST)
     set_target_properties(qwen35_mtp_shortlist_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
     fastllm_add_checked_test(qwen35_mtp_shortlist qwen35_mtp_shortlist_test "PASS" 60)
     if (USE_CUDA AND NOT USE_ROCM)
+        # Standalone infrastructure test: no model weights or full-library build.
+        add_executable(cuda_kvmem_sparse_test test/basic/test_cuda_kvmem_sparse.cu
+            src/devices/cuda/fastllm-kvmem-sparse.cu)
+        target_include_directories(cuda_kvmem_sparse_test PRIVATE include src/devices/cuda/models)
+        set_target_properties(cuda_kvmem_sparse_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        fastllm_add_checked_test(cuda_kvmem_sparse cuda_kvmem_sparse_test "PASS KVMem sparse" 300)
+        set_tests_properties(cuda_kvmem_sparse PROPERTIES LABELS cuda RUN_SERIAL TRUE)
         add_executable(cuda_kvmem_test test/basic/test_cuda_kvmem.cu)
         target_link_libraries(cuda_kvmem_test PRIVATE fastllm)
         set_target_properties(cuda_kvmem_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
@@ -895,6 +1093,14 @@ if (UNIT_TEST)
         set_tests_properties(cuda_gguf_moe_split_upload PROPERTIES LABELS "cuda;gguf;moe" RUN_SERIAL TRUE)
         fastllm_add_checked_test(cuda_gguf_moe_reuse_input cuda_gguf_moe_cache_test "PASS: GGUF input quantization reuse" 60 --reuse-input)
         set_tests_properties(cuda_gguf_moe_reuse_input PROPERTIES LABELS "cuda;gguf;moe" RUN_SERIAL TRUE)
+        fastllm_add_checked_test(cuda_gguf_moe_subwarp cuda_gguf_moe_cache_test "PASS: exact subwarp" 180 --subwarp)
+        set_tests_properties(cuda_gguf_moe_subwarp PROPERTIES LABELS "cuda;gguf;moe" RUN_SERIAL TRUE)
+        add_executable(cuda_gguf_prefill_dequant_test test/basic/test_cuda_gguf_prefill_dequant.cpp)
+        target_link_libraries(cuda_gguf_prefill_dequant_test PRIVATE fastllm)
+        target_include_directories(cuda_gguf_prefill_dequant_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        fastllm_add_checked_test(cuda_gguf_prefill_dequant cuda_gguf_prefill_dequant_test
+            "PASS: bounded GGUF prefill dequant" 180)
+        set_tests_properties(cuda_gguf_prefill_dequant PROPERTIES LABELS "cuda;gguf" RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
         fastllm_add_checked_test(cuda_gguf_moe_routed_batch cuda_gguf_moe_cache_test "PASS: routed GGUF batch" 300 --routed-batch)
         set_tests_properties(cuda_gguf_moe_routed_batch PROPERTIES LABELS "cuda;gguf;moe" RUN_SERIAL TRUE)
         fastllm_add_checked_test(cuda_gguf_moe_numa_layout cuda_gguf_moe_cache_test "PASS: direct NUMA GGUF layout" 300 --numa-layout)
@@ -908,6 +1114,8 @@ if (UNIT_TEST)
         fastllm_add_checked_test(cuda_gguf_moe_host cuda_gguf_moe_cache_test "PASS: streamed GGUF prefill" 600 --host)
         set_tests_properties(cuda_gguf_moe_host PROPERTIES LABELS "cuda;gguf;moe" RUN_SERIAL TRUE)
         if (USE_NUMAS)
+            fastllm_add_checked_test(cuda_gguf_moe_native_prefill cuda_gguf_moe_cache_test "PASS: native cached GGUF prefill" 120 --host-native-cache)
+            set_tests_properties(cuda_gguf_moe_native_prefill PROPERTIES LABELS "cuda;gguf;moe;numa" RUN_SERIAL TRUE)
             fastllm_add_checked_test(cuda_gguf_moe_shared_weights cuda_gguf_moe_cache_test "PASS: shared GGUF weights" 300 --shared-weights)
             set_tests_properties(cuda_gguf_moe_shared_weights PROPERTIES LABELS "cuda;gguf;moe;numa" RUN_SERIAL TRUE)
             fastllm_add_checked_test(cuda_gguf_moe_hybrid cuda_gguf_moe_cache_test "PASS: GGUF CPU/GPU hybrid expert decode" 300 --hybrid)
@@ -940,6 +1148,12 @@ if (UNIT_TEST)
         target_link_libraries(cuda_data_device_test PRIVATE fastllm)
         fastllm_add_checked_test(cuda_data_device cuda_data_device_test "PASS: source-device CPU read and CopyFrom" 60)
         set_tests_properties(cuda_data_device PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+        add_executable(cuda_gguf_q4_short_test test/basic/test_cuda_gguf_q4_short.cu)
+        target_link_libraries(cuda_gguf_q4_short_test PRIVATE fastllm)
+        target_include_directories(cuda_gguf_q4_short_test PRIVATE src/devices/cuda src/devices/cuda/gguf_mmq ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        fastllm_add_checked_test(cuda_gguf_q4_short cuda_gguf_q4_short_test "PASS: Q4_K short GEMV" 60)
+        set_tests_properties(cuda_gguf_q4_short PROPERTIES LABELS "cuda;gguf" RUN_SERIAL TRUE)
+
         add_executable(cuda_gguf_q3_k_test test/basic/test_cuda_gguf_q3_k.cu)
         target_link_libraries(cuda_gguf_q3_k_test PRIVATE fastllm)
         target_include_directories(cuda_gguf_q3_k_test PRIVATE src/devices/cuda src/devices/cuda/gguf_mmq ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
@@ -982,6 +1196,12 @@ if (UNIT_TEST)
         add_executable(cpu_gguf_q2_0_test test/basic/test_cpu_gguf_q2_0.cpp)
         target_link_libraries(cpu_gguf_q2_0_test PRIVATE fastllm)
         fastllm_add_checked_test(cpu_gguf_q2_0 cpu_gguf_q2_0_test "PASS: Q2_0 prepared-input CPU" 60)
+        add_executable(cpu_gguf_iq1_s_test test/basic/test_cpu_gguf_iq1_s.cpp)
+        target_link_libraries(cpu_gguf_iq1_s_test PRIVATE fastllm)
+        fastllm_add_checked_test(cpu_gguf_iq1_s cpu_gguf_iq1_s_test "PASS: IQ1_S AVX2" 60)
+        add_executable(cpu_gguf_iq1_m_test test/basic/test_cpu_gguf_iq1_m.cpp)
+        target_link_libraries(cpu_gguf_iq1_m_test PRIVATE fastllm)
+        fastllm_add_checked_test(cpu_gguf_iq1_m cpu_gguf_iq1_m_test "PASS: IQ1_M AVX2" 60)
         add_executable(cpu_gguf_iq2_s_test test/basic/test_cpu_gguf_iq2_s.cpp)
         target_link_libraries(cpu_gguf_iq2_s_test PRIVATE fastllm)
         fastllm_add_checked_test(cpu_gguf_iq2_s cpu_gguf_iq2_s_test "PASS: IQ2_S native-layout CPU" 60)
@@ -1006,6 +1226,26 @@ if (UNIT_TEST)
             set_tests_properties(cpu_gguf_moe_decode PROPERTIES ENVIRONMENT "FT_NUMAS=1;FT_THREADS=4")
             set_tests_properties(cpu_gguf_moe_decode PROPERTIES LABELS "cpu;gguf;moe;numa")
         endif()
+    endif()
+
+    add_executable(execution_mode_test test/basic/test_execution_mode.cpp)
+    target_include_directories(execution_mode_test PRIVATE include)
+    fastllm_add_checked_test(execution_mode execution_mode_test "ALL_PASS" 60)
+
+    if (UNIX)
+        add_executable(autotune_capture_test test/basic/test_autotune_capture.cpp)
+        target_link_libraries(autotune_capture_test PRIVATE fastllm)
+        target_include_directories(autotune_capture_test PRIVATE third_party/json11)
+        fastllm_add_checked_test(autotune_capture autotune_capture_test "PASS: bounded opt-in autotune capture" 60)
+    endif()
+
+    if (NOT USE_ROCM)
+        # Mock the CUDA boundary so hybrid lifetime contracts also run without a GPU.
+        add_executable(hybrid_moe_test test/basic/test_hybrid_moe.cpp src/utils/hybrid_moe.cpp)
+        target_include_directories(hybrid_moe_test PRIVATE include)
+        target_compile_definitions(hybrid_moe_test PRIVATE USE_CUDA)
+        set_target_properties(hybrid_moe_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+        fastllm_add_checked_test(hybrid_moe hybrid_moe_test "ALL_PASS" 60)
     endif()
 
     add_executable(moe_decode_policy_test test/basic/test_moe_decode_policy.cpp)
@@ -1071,10 +1311,36 @@ if (UNIT_TEST)
         target_link_libraries(disk_embedding_reader_test PRIVATE fastllm)
         fastllm_add_checked_test(disk_embedding_reader disk_embedding_reader_test
             "PASS disk embedding reader" 60)
+        add_executable(deepseek_v41_disk_engram_test test/basic/test_deepseek_v41_disk_engram.cpp)
+        target_link_libraries(deepseek_v41_disk_engram_test PRIVATE fastllm)
+        fastllm_add_checked_test(deepseek_v41_disk_engram deepseek_v41_disk_engram_test
+            "PASS: V4.1 disk Engram decode and prefill" 60)
         if (USE_CUDA AND NOT USE_ROCM)
+            fastllm_add_checked_test(qwen4_qsa_causal_mask qwen4_gguf_test
+                "PASS: Qwen4 explicit and implicit causal QSA masks match" 120 --qsa-causal-mask)
+            set_tests_properties(qwen4_qsa_causal_mask PROPERTIES LABELS "cuda;gguf" RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+            fastllm_add_checked_test(qwen4_draft_vocab qwen4_gguf_test
+                "PASS: draft vocabulary format=" 60 --draft-vocab)
+            set_tests_properties(qwen4_draft_vocab PROPERTIES LABELS "cuda;gguf" RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+            fastllm_add_checked_test(qwen4_remote_moe qwen4_gguf_test
+                "PASS: Qwen4 remote GPU-plan graph" 120 --remote-moe)
+            set_tests_properties(qwen4_remote_moe PROPERTIES LABELS "cuda;hybrid;multi-gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+            fastllm_add_checked_test(qwen4_ple_graph qwen4_gguf_test
+                "PASS: PLE full graph" 120 --ple-graph)
+            fastllm_add_checked_test(qwen4_attention_graph qwen4_gguf_test
+                "PASS: dense/sparse attention graph math" 120 --attention-graph)
+            set_tests_properties(qwen4_ple_graph qwen4_attention_graph PROPERTIES
+                LABELS "cuda;gguf" RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+            fastllm_add_checked_test(qwen4_graph_slot_reset qwen4_gguf_test
+                "PASS: Qwen4 graph slot resets history" 60 --graph-slot-reset)
+            set_tests_properties(qwen4_graph_slot_reset PROPERTIES LABELS "cuda;gguf" RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
             fastllm_add_checked_test(qwen4_gguf_tp_load qwen4_gguf_test
                 "PASS: Qwen4 streaming TP expert load" 60 --tp-load)
             set_tests_properties(qwen4_gguf_tp_load PROPERTIES LABELS "cuda;gguf;tp" RUN_SERIAL TRUE)
+            fastllm_add_checked_test(qwen4_gguf_hybrid_load qwen4_gguf_test
+                "PASS: Qwen4 hybrid backbone load" 60 --hybrid-load)
+            set_tests_properties(qwen4_gguf_hybrid_load PROPERTIES LABELS "cuda;gguf;hybrid"
+                RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
         endif()
 
         if (USE_NUMAS)
@@ -1088,10 +1354,45 @@ if (UNIT_TEST)
             endif()
         endif()
 
+        add_executable(disk_weight_buffer_pool_test test/basic/test_disk_weight_buffer_pool.cpp)
+        target_include_directories(disk_weight_buffer_pool_test PRIVATE src)
+        target_link_libraries(disk_weight_buffer_pool_test PRIVATE Threads::Threads)
+        fastllm_add_checked_test(disk_weight_buffer_pool disk_weight_buffer_pool_test "PASS: disk mapped buffer" 60)
+        add_executable(disk_moe_replacement_cost_test test/basic/test_disk_moe_replacement_cost.cpp)
+        target_include_directories(disk_moe_replacement_cost_test PRIVATE src)
+        fastllm_add_checked_test(disk_moe_replacement_cost disk_moe_replacement_cost_test "PASS: disk replacement" 30)
         add_executable(disk_moe_cache_test test/basic/test_disk_moe_cache.cpp)
         target_link_libraries(disk_moe_cache_test PRIVATE fastllm)
         add_test(NAME disk_moe_cache COMMAND disk_moe_cache_test)
+        set_tests_properties(disk_moe_cache PROPERTIES TIMEOUT 180)
+
+        add_executable(deepseek_v41_compact_head_test test/basic/test_deepseek_v41_compact_head.cpp)
+        target_link_libraries(deepseek_v41_compact_head_test PRIVATE fastllm)
+        fastllm_add_checked_test(deepseek_v41_compact_head deepseek_v41_compact_head_test
+            "PASS: CPU compact head" 60)
+
+        add_executable(deepseek_v41_disk_shared_test test/basic/test_deepseek_v41_disk_shared.cpp)
+        target_link_libraries(deepseek_v41_disk_shared_test PRIVATE fastllm)
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        if (Python3_Interpreter_FOUND)
+            if (USE_CUDA AND NOT USE_ROCM AND CUDA_ARCH MATCHES "12[01]")
+                add_test(NAME triton_compiler_cold_cache
+                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/basic/test_triton_compiler_cold_cache.py)
+                set_tests_properties(triton_compiler_cold_cache PROPERTIES
+                    LABELS triton SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+            endif()
+            add_test(NAME deepseek_v41_disk_shared
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/basic/test_deepseek_v41_disk_shared.py
+                        $<TARGET_FILE:deepseek_v41_disk_shared_test>)
+            set_tests_properties(deepseek_v41_disk_shared PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+        endif()
         if (USE_CUDA AND NOT USE_ROCM)
+            add_executable(disk_qwen_gguf_cache_test test/basic/test_disk_qwen_gguf_cache.cpp)
+            target_link_libraries(disk_qwen_gguf_cache_test PRIVATE fastllm)
+            fastllm_add_checked_test(disk_qwen_gguf_cache disk_qwen_gguf_cache_test
+                "PASS: disk Qwen GGUF cache" 180)
+            set_tests_properties(disk_qwen_gguf_cache PROPERTIES LABELS "cuda;disk;gguf" RUN_SERIAL TRUE
+                ENVIRONMENT "FT_GPU_PREFILL=1;FASTLLM_DISK_DIRECT_IO=1")
             if (USE_NUMAS)
                 add_executable(disk_glm5_gguf_cache_test test/basic/test_disk_glm5_gguf_cache.cpp)
                 target_link_libraries(disk_glm5_gguf_cache_test PRIVATE fastllm)
@@ -1099,10 +1400,49 @@ if (UNIT_TEST)
                 set_tests_properties(disk_glm5_gguf_cache PROPERTIES LABELS "cuda;gguf" RUN_SERIAL TRUE
                     ENVIRONMENT "FT_NUMAS=1;FT_THREADS=8;FT_GPU_PREFILL=1;FASTLLM_DISK_DIRECT_IO=1")
             endif()
+            add_executable(disk_v41_gguf_cache_test test/basic/test_disk_v41_gguf_cache.cpp)
+            target_link_libraries(disk_v41_gguf_cache_test PRIVATE fastllm)
+            fastllm_add_checked_test(cuda_v41_gguf_large_prefill disk_v41_gguf_cache_test
+                "PASS: large V4.1 streamed prefill" 300 --large-prefill)
+            set_tests_properties(cuda_v41_gguf_large_prefill PROPERTIES LABELS "cuda;gguf" RUN_SERIAL TRUE
+                ENVIRONMENT "FT_GPU_PREFILL=1;FASTLLM_DISK_DIRECT_IO=1")
+            fastllm_add_checked_test(disk_v41_gguf_cache disk_v41_gguf_cache_test
+                "PASS: disk V4.1 GGUF cache" 300)
+            set_tests_properties(disk_v41_gguf_cache PROPERTIES LABELS "cuda;gguf" RUN_SERIAL TRUE
+                ENVIRONMENT "FT_GPU_PREFILL=1;FASTLLM_DISK_DIRECT_IO=1")
+            fastllm_add_checked_test(disk_v41_decode_handoff disk_v41_gguf_cache_test
+                "PASS: disk decode pinned handoff" 180 --disk-decode-handoff)
+            set_tests_properties(disk_v41_decode_handoff PROPERTIES LABELS "cuda;disk" RUN_SERIAL TRUE)
+            fastllm_add_checked_test(cuda_v41_gguf_tuned disk_v41_gguf_cache_test
+                "PASS: tuned V4.1 GGUF decode" 360 --tuned)
+            set_tests_properties(cuda_v41_gguf_tuned PROPERTIES LABELS "cuda;gguf" RUN_SERIAL TRUE)
+            if (USE_NUMAS)
+                fastllm_add_checked_test(disk_moe_multi_device_graph disk_moe_cache_test
+                    "PASS: two-device disk graph replay and cancellation" 180 --multi-device-graph)
+                set_tests_properties(disk_moe_multi_device_graph PROPERTIES LABELS "cuda;disk;graph" RUN_SERIAL TRUE)
+                foreach(size IN ITEMS full-graph full-graph-large)
+                    fastllm_add_checked_test(disk_nvfp4_${size} disk_moe_cache_test
+                        "PASS: native NVFP4 disk full graph" 300 --${size})
+                    fastllm_add_checked_test(disk_gguf_${size} disk_v41_gguf_cache_test
+                        "PASS: disk full graph" 300 --${size})
+                    set_tests_properties(disk_nvfp4_${size} disk_gguf_${size}
+                        PROPERTIES LABELS "cuda;disk;graph" RUN_SERIAL TRUE)
+                endforeach()
+                fastllm_add_checked_test(disk_v41_gguf_iq2_batch disk_v41_gguf_cache_test
+                    "PASS: IQ2 canonical and NUMA multirow integration" 300 --iq2-batch)
+                set_tests_properties(disk_v41_gguf_iq2_batch PROPERTIES LABELS "cuda;gguf;numa" RUN_SERIAL TRUE)
+                fastllm_add_checked_test(disk_v41_gguf_shared_resident disk_v41_gguf_cache_test
+                    "PASS: nonzero shared expert with resident and mixed GGUF routes" 180 --shared-resident)
+                set_tests_properties(disk_v41_gguf_shared_resident PROPERTIES LABELS "cuda;gguf" RUN_SERIAL TRUE)
+                fastllm_add_checked_test(cuda_v41_gguf_tuned_hybrid disk_v41_gguf_cache_test
+                    "PASS: tuned V4.1 GGUF hybrid" 900 --tuned-hybrid)
+                set_tests_properties(cuda_v41_gguf_tuned_hybrid PROPERTIES LABELS "cuda;gguf;numa" RUN_SERIAL TRUE)
+            endif()
             add_test(NAME disk_moe_cache_cuda COMMAND disk_moe_cache_test 1)
             add_test(NAME disk_moe_cache_cuda_prefill COMMAND disk_moe_cache_test 1 prefill)
-            set_tests_properties(disk_moe_cache_cuda disk_moe_cache_cuda_prefill
-                                 PROPERTIES LABELS cuda RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+            add_test(NAME disk_moe_cache_cuda_dual COMMAND disk_moe_cache_test 2)
+            set_tests_properties(disk_moe_cache_cuda disk_moe_cache_cuda_prefill disk_moe_cache_cuda_dual
+                                 PROPERTIES LABELS cuda RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 180)
         endif()
     endif()
     # ---- SSD 持久前缀缓存单测（移植自源仓库）----
@@ -1262,6 +1602,20 @@ if (UNIT_TEST)
     add_executable(qwen35_paged_cache_test test/basic/test_qwen35_paged_cache.cpp)
     add_test(NAME qwen35_paged_cache COMMAND qwen35_paged_cache_test)
 
+    add_executable(paged_cache_lru_test test/basic/test_paged_cache_lru.cpp)
+    target_link_libraries(paged_cache_lru_test PRIVATE fastllm)
+    add_test(NAME paged_cache_lru COMMAND paged_cache_lru_test)
+
+    add_executable(paged_cache_batch_test test/basic/test_paged_cache_batch.cpp)
+    target_link_libraries(paged_cache_batch_test PRIVATE fastllm)
+    add_test(NAME paged_cache_batch COMMAND paged_cache_batch_test)
+    set_tests_properties(paged_cache_batch PROPERTIES TIMEOUT 30)
+
+    add_executable(paged_prefix_preview_test test/basic/test_paged_prefix_preview.cpp)
+    target_link_libraries(paged_prefix_preview_test PRIVATE fastllm)
+    add_test(NAME paged_prefix_preview COMMAND paged_prefix_preview_test)
+    set_tests_properties(paged_prefix_preview PROPERTIES TIMEOUT 30)
+
     add_executable(multimodal_history_cache_test test/basic/test_multimodal_history_cache.cpp)
     target_link_libraries(multimodal_history_cache_test PRIVATE fastllm)
     add_test(NAME multimodal_history_cache COMMAND multimodal_history_cache_test)
@@ -1271,6 +1625,34 @@ if (UNIT_TEST)
     fastllm_add_checked_test(legacy_paged_scheduler legacy_paged_scheduler_test "ALL_PASS" 60)
     set_tests_properties(legacy_paged_scheduler PROPERTIES RUN_SERIAL TRUE)
 
+    add_executable(prefill_batch_scheduler_test test/basic/test_prefill_batch_scheduler.cpp)
+    target_link_libraries(prefill_batch_scheduler_test PRIVATE fastllm)
+    fastllm_add_checked_test(prefill_batch_scheduler prefill_batch_scheduler_test "ALL_PASS" 30)
+    set_tests_properties(prefill_batch_scheduler PROPERTIES RUN_SERIAL TRUE)
+
+    add_executable(pending_response_tokens_test test/basic/test_pending_response_tokens.cpp)
+    target_link_libraries(pending_response_tokens_test PRIVATE fastllm)
+    fastllm_add_checked_test(pending_response_tokens pending_response_tokens_test "ALL_PASS" 60)
+    set_tests_properties(pending_response_tokens PROPERTIES RUN_SERIAL TRUE)
+
+    add_executable(legacy_scheduler_history_test test/basic/test_legacy_scheduler_history.cpp)
+    target_link_libraries(legacy_scheduler_history_test PRIVATE fastllm)
+    fastllm_add_checked_test(legacy_scheduler_history legacy_scheduler_history_test "ALL_PASS" 60)
+    set_tests_properties(legacy_scheduler_history PROPERTIES RUN_SERIAL TRUE)
+
+    add_executable(mimo_tool_grammar_test test/basic/test_mimo_tool_grammar.cpp)
+    target_include_directories(mimo_tool_grammar_test PRIVATE include)
+    set_target_properties(mimo_tool_grammar_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+    add_test(NAME mimo_tool_grammar COMMAND mimo_tool_grammar_test)
+    if(USE_CUDA)
+        add_executable(mimo_tool_sampling_test test/basic/test_mimo_tool_sampling.cpp)
+        target_link_libraries(mimo_tool_sampling_test PRIVATE fastllm)
+        target_include_directories(mimo_tool_sampling_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        add_test(NAME mimo_tool_sampling COMMAND mimo_tool_sampling_test)
+        set_tests_properties(mimo_tool_sampling PROPERTIES LABELS cuda SKIP_RETURN_CODE 77
+                             RUN_SERIAL TRUE TIMEOUT 120)
+    endif()
+
     add_executable(speculative_sampling_test test/basic/test_speculative_sampling.cpp)
     target_link_libraries(speculative_sampling_test PRIVATE fastllm)
     add_test(NAME speculative_sampling COMMAND speculative_sampling_test)
@@ -1278,6 +1660,23 @@ if (UNIT_TEST)
     target_link_libraries(naive_n05_history_test PRIVATE fastllm)
     add_test(NAME naive_n05_history COMMAND naive_n05_history_test)
     set_tests_properties(naive_n05_history PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+
+    add_executable(mimo_dsa_config_test test/basic/test_mimo_dsa_config.cpp)
+    target_link_libraries(mimo_dsa_config_test PRIVATE fastllm)
+    add_test(NAME mimo_dsa_config COMMAND mimo_dsa_config_test)
+    set_tests_properties(mimo_dsa_config PROPERTIES
+        PASS_REGULAR_EXPRESSION "PASS MiMo-V2 DSA configuration" TIMEOUT 30)
+    foreach(mimo_invalid_config no_dsa fused_qkv shared_experts invalid_ep ep_without_tp)
+        add_test(NAME mimo_dsa_reject_${mimo_invalid_config}
+            COMMAND mimo_dsa_config_test ${mimo_invalid_config})
+        set_tests_properties(mimo_dsa_reject_${mimo_invalid_config} PROPERTIES
+            PASS_REGULAR_EXPRESSION "FastLLM Error: MiMo" TIMEOUT 30)
+    endforeach()
+
+    add_executable(hf_parallel_merge_test test/basic/test_hf_parallel_merge.cpp)
+    target_link_libraries(hf_parallel_merge_test PRIVATE fastllm)
+    fastllm_add_checked_test(hf_parallel_merge hf_parallel_merge_test
+        "PASS parallel HF weight merging" 180)
 
     add_executable(qwen4_multimodal_cache_test test/basic/test_qwen4_multimodal_cache.cpp)
     target_link_libraries(qwen4_multimodal_cache_test PRIVATE fastllm)
@@ -1312,6 +1711,34 @@ if (UNIT_TEST)
         add_executable(numas_v41_q2_moe_test test/basic/test_numas_v41_q2_moe.cpp)
         target_link_libraries(numas_v41_q2_moe_test PRIVATE fastllm)
         add_test(NAME numas_v41_q2_moe COMMAND numas_v41_q2_moe_test)
+        add_test(NAME host_v41_q2_unbound COMMAND numas_v41_q2_moe_test --unbound)
+        add_test(NAME host_v41_q2_decode_unbound COMMAND numas_v41_q2_moe_test decode 512 384 q2_0 --unbound)
+        add_test(NAME host_v41_q2_verify_unbound COMMAND numas_v41_q2_moe_test verify 512 384 q2_0 --unbound)
+        add_test(NAME host_v41_iq1_s_verify_unbound COMMAND numas_v41_q2_moe_test verify 512 384 --iq1-s --unbound)
+        add_test(NAME host_v41_iq1_m_verify_unbound COMMAND numas_v41_q2_moe_test verify 512 384 --iq1-m --unbound)
+        add_test(NAME host_v41_iq1_verify_unbound COMMAND numas_v41_q2_moe_test verify 512 768 iq1 --unbound)
+        set_tests_properties(host_v41_iq1_s_verify_unbound host_v41_iq1_m_verify_unbound
+            host_v41_iq1_verify_unbound PROPERTIES
+            ENVIRONMENT "FT_NUMAS=2;FT_THREADS=4;FT_GPU_PREFILL=0" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 120)
+        set_tests_properties(host_v41_q2_unbound host_v41_q2_decode_unbound host_v41_q2_verify_unbound PROPERTIES
+            ENVIRONMENT "FT_NUMAS=2;FT_THREADS=4;FT_GPU_PREFILL=0" RUN_SERIAL TRUE TIMEOUT 180)
+        add_test(NAME host_v41_q2_placement_parity COMMAND numas_v41_q2_moe_test --unbound --parity)
+        add_test(NAME host_v41_iq1_s_placement_parity COMMAND numas_v41_q2_moe_test --iq1-s --unbound --parity)
+        add_test(NAME host_v41_iq1_m_placement_parity COMMAND numas_v41_q2_moe_test --iq1-m --unbound --parity)
+        set_tests_properties(host_v41_q2_placement_parity host_v41_iq1_s_placement_parity
+            host_v41_iq1_m_placement_parity PROPERTIES
+            ENVIRONMENT "FT_NUMAS=1;FT_THREADS=4;FT_GPU_PREFILL=0" RUN_SERIAL TRUE TIMEOUT 180)
+        if (USE_CUDA)
+            add_test(NAME host_v41_q2_cache_unbound COMMAND numas_v41_q2_moe_test cache 512 --unbound)
+            add_test(NAME host_v41_q2_draft_unbound COMMAND numas_v41_q2_moe_test cache 512 draft --unbound)
+            add_test(NAME host_v41_q2_prefill_unbound COMMAND numas_v41_q2_moe_test host 5120 2304 33 --unbound)
+            add_test(NAME host_v41_iq1_s_prefill_unbound COMMAND numas_v41_q2_moe_test host 768 256 33 --iq1-s --unbound)
+            add_test(NAME host_v41_iq1_m_prefill_unbound COMMAND numas_v41_q2_moe_test host 768 256 33 --iq1-m --unbound)
+            set_tests_properties(host_v41_iq1_s_prefill_unbound host_v41_iq1_m_prefill_unbound PROPERTIES
+                ENVIRONMENT "FT_NUMAS=2;FT_THREADS=4;FT_GPU_PREFILL=0" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 120)
+            set_tests_properties(host_v41_q2_cache_unbound host_v41_q2_draft_unbound host_v41_q2_prefill_unbound PROPERTIES
+                ENVIRONMENT "FT_NUMAS=2;FT_THREADS=4;FT_GPU_PREFILL=0" LABELS cuda RUN_SERIAL TRUE TIMEOUT 300)
+        endif()
         add_test(NAME numas_v41_q2_decode COMMAND numas_v41_q2_moe_test decode 256 256)
         add_test(NAME numas_v41_q2_decode_model_inter COMMAND numas_v41_q2_moe_test decode 512 2304)
         add_test(NAME numas_v41_q2_decode_q8k COMMAND numas_v41_q2_moe_test decode 256 768 q2)
@@ -1319,17 +1746,27 @@ if (UNIT_TEST)
         add_test(NAME numas_v41_q2_verify COMMAND numas_v41_q2_moe_test verify 512 2304)
         add_test(NAME numas_v41_q2_verify_q8k COMMAND numas_v41_q2_moe_test verify 256 768 q2)
         add_test(NAME numas_v41_q2_verify_dual_numa COMMAND numas_v41_q2_moe_test verify 512 2304)
+        add_test(NAME numas_v41_iq1_verify COMMAND numas_v41_q2_moe_test verify 512 768 iq1)
+        add_test(NAME numas_v41_iq1_verify_dual_numa COMMAND numas_v41_q2_moe_test verify 512 768 iq1)
+        add_test(NAME numas_v41_q2_0_decode COMMAND numas_v41_q2_moe_test decode 512 2304 q2_0)
+        add_test(NAME numas_v41_q2_0_decode_blocks COMMAND numas_v41_q2_moe_test decode 512 384 q2_0)
+        add_test(NAME numas_v41_q2_0_verify COMMAND numas_v41_q2_moe_test verify 512 384 q2_0)
+        add_test(NAME numas_v41_q2_0_decode_dual_numa COMMAND numas_v41_q2_moe_test decode 512 384 q2_0)
         set_tests_properties(numas_v41_q2_decode numas_v41_q2_decode_model_inter numas_v41_q2_decode_q8k
-            numas_v41_q2_verify numas_v41_q2_verify_q8k PROPERTIES
+            numas_v41_q2_verify numas_v41_q2_verify_q8k numas_v41_iq1_verify
+            numas_v41_q2_0_decode numas_v41_q2_0_decode_blocks numas_v41_q2_0_verify PROPERTIES
             ENVIRONMENT "FT_NUMAS=1;FT_THREADS=4;FT_GPU_PREFILL=0"
             RUN_SERIAL TRUE TIMEOUT 120)
-        set_tests_properties(numas_v41_q2_decode_dual_numa numas_v41_q2_verify_dual_numa PROPERTIES
+        set_tests_properties(numas_v41_q2_decode_dual_numa numas_v41_q2_verify_dual_numa numas_v41_iq1_verify_dual_numa
+            numas_v41_q2_0_decode_dual_numa PROPERTIES
             ENVIRONMENT "FT_NUMAS=2;FT_THREADS=4;FT_GPU_PREFILL=0"
             RUN_SERIAL TRUE TIMEOUT 120)
         add_test(NAME disk_v41_q2_moe COMMAND numas_v41_q2_moe_test disk)
         if (USE_CUDA)
             add_test(NAME cuda_v41_q2_moe_cache COMMAND numas_v41_q2_moe_test cache 512)
-            set_tests_properties(cuda_v41_q2_moe_cache PROPERTIES LABELS "cuda;gguf;moe" RUN_SERIAL TRUE)
+            add_test(NAME cuda_v41_q2_moe_draft_cache COMMAND numas_v41_q2_moe_test cache 512 draft)
+            set_tests_properties(cuda_v41_q2_moe_cache cuda_v41_q2_moe_draft_cache PROPERTIES
+                LABELS "cuda;gguf;moe" RUN_SERIAL TRUE)
             add_test(NAME cuda_v41_q2_moe_prefill COMMAND numas_v41_q2_moe_test host 768)
             add_test(NAME cuda_v41_q2_moe_prefill_small COMMAND numas_v41_q2_moe_test host 256)
             add_test(NAME cuda_v41_q2_moe_prefill_model_shape COMMAND numas_v41_q2_moe_test host 5120 2304 33)
@@ -1355,6 +1792,10 @@ if (UNIT_TEST)
         target_link_libraries(numas_fp8_eager_moe_test PRIVATE fastllm)
         add_test(NAME numas_fp8_eager_moe COMMAND numas_fp8_eager_moe_test)
         add_test(NAME numas_fp8_eager_moe_avx2 COMMAND numas_fp8_eager_moe_test --avx2)
+        add_test(NAME host_fp8_eager_moe_unbound COMMAND numas_fp8_eager_moe_test --unbound)
+        add_test(NAME host_fp8_eager_moe_avx2_unbound COMMAND numas_fp8_eager_moe_test --avx2 --unbound)
+        set_tests_properties(host_fp8_eager_moe_unbound host_fp8_eager_moe_avx2_unbound PROPERTIES
+            ENVIRONMENT "FT_NUMAS=2;FT_THREADS=4;FT_GPU_PREFILL=0" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 120)
         set_tests_properties(numas_fp8_eager_moe numas_fp8_eager_moe_avx2 PROPERTIES
             ENVIRONMENT "FT_NUMAS=1;FT_THREADS=4;FT_GPU_PREFILL=0;FASTLLM_ACTIVATE_NUMA=ON"
             SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 60)
@@ -1366,10 +1807,20 @@ if (UNIT_TEST)
                 ENVIRONMENT "FT_NUMAS=1;FT_THREADS=4;FT_GPU_PREFILL=1;FASTLLM_ACTIVATE_NUMA=ON"
                 LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 120)
         endif()
+        add_executable(numas_allowed_topology_test test/basic/test_numas_allowed_topology.cpp)
+        target_link_libraries(numas_allowed_topology_test PRIVATE fastllm)
+        fastllm_add_checked_test(numas_allowed_topology numas_allowed_topology_test
+            "PASS: inherited NUMA topology" 60)
+        set_tests_properties(numas_allowed_topology PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 60)
+
         add_executable(numas_nvfp4_moe_test test/basic/test_numas_nvfp4_moe.cpp)
         target_link_libraries(numas_nvfp4_moe_test PRIVATE fastllm)
         add_test(NAME numas_nvfp4_moe COMMAND numas_nvfp4_moe_test)
         add_test(NAME numas_nvfp4_moe_avx2 COMMAND numas_nvfp4_moe_test --avx2)
+        add_test(NAME host_nvfp4_moe_unbound COMMAND numas_nvfp4_moe_test --unbound)
+        add_test(NAME host_nvfp4_moe_avx2_unbound COMMAND numas_nvfp4_moe_test --avx2 --unbound)
+        set_tests_properties(host_nvfp4_moe_unbound host_nvfp4_moe_avx2_unbound PROPERTIES
+            ENVIRONMENT "FT_NUMAS=2;FT_THREADS=6;FT_GPU_PREFILL=0" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 120)
         set_tests_properties(numas_nvfp4_moe numas_nvfp4_moe_avx2 PROPERTIES
             ENVIRONMENT "FT_NUMAS=2;FT_THREADS=6;FT_GPU_PREFILL=0"
             SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 120)
@@ -1401,9 +1852,101 @@ if (UNIT_TEST)
     add_test(NAME deepseekV41PrecisionCpuFallback COMMAND deepseekV41PrecisionRegression)
     set_tests_properties(deepseekV41PrecisionCpuFallback PROPERTIES
         ENVIRONMENT "FASTLLM_DSV4_DISABLE_CPU_MOE_FAST=1")
+    add_executable(deepseekV41ImagePrefixRegression test/ops/deepseekV41ImagePrefixRegression.cpp)
+    target_link_libraries(deepseekV41ImagePrefixRegression PRIVATE fastllm)
+    fastllm_add_checked_test(deepseekV41ImagePrefix deepseekV41ImagePrefixRegression
+        "DeepSeek-V4.1 image prefix regression: PASS" 60)
+    add_executable(legacyMultimodalRequestIsolation test/basic/test_legacy_multimodal_request_isolation.cpp)
+    target_link_libraries(legacyMultimodalRequestIsolation PRIVATE fastllm)
+    fastllm_add_checked_test(legacyMultimodalRequestIsolation legacyMultimodalRequestIsolation
+        "Queued multimodal/text request isolation: PASS" 60)
     if (USE_CUDA)
         target_include_directories(deepseekV41PrecisionRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        if (FASTLLM_CUDA_SM120_SOURCES)
+            add_executable(cuda_v41_mxfp4_test test/basic/test_cuda_v41_mxfp4.cpp)
+            target_link_libraries(cuda_v41_mxfp4_test PRIVATE fastllm)
+            target_include_directories(cuda_v41_mxfp4_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(cuda_v41_mxfp4 cuda_v41_mxfp4_test "PASS V4.1 W4A8:" 300)
+            set_tests_properties(cuda_v41_mxfp4 PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+            add_executable(cuda_mxfp8_linear_test test/basic/test_cuda_mxfp8_linear.cpp)
+            target_link_libraries(cuda_mxfp8_linear_test PRIVATE fastllm)
+            target_include_directories(cuda_mxfp8_linear_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            add_test(NAME cuda_mxfp8_linear COMMAND cuda_mxfp8_linear_test)
+            set_tests_properties(cuda_mxfp8_linear PROPERTIES
+                                 LABELS cuda TIMEOUT 300 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+        endif()
         add_test(NAME deepseekV41PrecisionCuda COMMAND deepseekV41PrecisionRegression --cuda)
+        if (NOT USE_ROCM)
+            add_executable(deepseekV41LoadPlacement test/ops/deepseekV41LoadPlacement.cpp)
+            target_link_libraries(deepseekV41LoadPlacement PRIVATE fastllm)
+            target_include_directories(deepseekV41LoadPlacement PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(deepseekV41LoadPlacement deepseekV41LoadPlacement
+                "PASS: V4.1 load placement" 60)
+            fastllm_add_checked_test(deepseekV41LoadPlacementReference deepseekV41LoadPlacement
+                "PASS: V4.1 load placement reference" 60 --reference)
+            set_tests_properties(deepseekV41LoadPlacement deepseekV41LoadPlacementReference
+                PROPERTIES LABELS cuda)
+            add_executable(deepseekV41PpEpRegression test/ops/deepseekV41PpEpRegression.cpp)
+            target_link_libraries(deepseekV41PpEpRegression PRIVATE fastllm)
+            target_include_directories(deepseekV41PpEpRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(deepseekV41PpEp deepseekV41PpEpRegression
+                "PASS: V4.1 PP3 EP3" 120)
+            set_tests_properties(deepseekV41PpEp PROPERTIES LABELS "cuda;multigpu" RUN_SERIAL TRUE)
+            add_executable(deepseekV41Mxfp4PpRegression test/ops/deepseekV41Mxfp4PpRegression.cpp)
+            target_link_libraries(deepseekV41Mxfp4PpRegression PRIVATE fastllm)
+            target_include_directories(deepseekV41Mxfp4PpRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            add_test(NAME deepseekV41Mxfp4Pp COMMAND deepseekV41Mxfp4PpRegression)
+            add_test(NAME deepseekV41Mxfp4Ep COMMAND deepseekV41Mxfp4PpRegression --ep)
+            add_test(NAME deepseekV41Mxfp4Verify COMMAND deepseekV41Mxfp4PpRegression --verify)
+            set_tests_properties(deepseekV41Mxfp4Pp deepseekV41Mxfp4Ep deepseekV41Mxfp4Verify
+                PROPERTIES LABELS cuda TIMEOUT 300 SKIP_RETURN_CODE 77)
+            add_executable(cuda_gguf_q4_k_test test/basic/test_cuda_gguf_q4_k.cu)
+            target_include_directories(cuda_gguf_q4_k_test PRIVATE src/devices/cuda)
+            target_link_libraries(cuda_gguf_q4_k_test PRIVATE fastllm)
+            add_test(NAME cuda_gguf_q4_k COMMAND cuda_gguf_q4_k_test)
+            set_tests_properties(cuda_gguf_q4_k PROPERTIES LABELS cuda TIMEOUT 300 SKIP_RETURN_CODE 77)
+            add_executable(deepseekV41GgufWoARegression test/ops/deepseekV41GgufWoARegression.cpp)
+            target_link_libraries(deepseekV41GgufWoARegression PRIVATE fastllm)
+            target_include_directories(deepseekV41GgufWoARegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(deepseekV41GgufWoA deepseekV41GgufWoARegression
+                "PASS: GGUF grouped WoA TP and batch" 300)
+            set_tests_properties(deepseekV41GgufWoA PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+            add_executable(deepseekV41GgufIndexedRegression test/ops/deepseekV41GgufIndexedRegression.cpp)
+            target_link_libraries(deepseekV41GgufIndexedRegression PRIVATE fastllm)
+            target_include_directories(deepseekV41GgufIndexedRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(deepseekV41GgufBatch deepseekV41GgufIndexedRegression
+                "PASS: V4.1 IQ small-batch projections" 300 --batch-grid)
+            set_tests_properties(deepseekV41GgufBatch PROPERTIES LABELS cuda)
+            fastllm_add_checked_test(deepseekV41GgufHostPrefill deepseekV41GgufIndexedRegression
+                "PASS: V4.1 host grouped prefill" 300 --host-prefill)
+            set_tests_properties(deepseekV41GgufHostPrefill PROPERTIES LABELS cuda)
+            fastllm_add_checked_test(deepseekV41GgufHybrid deepseekV41GgufIndexedRegression
+                "PASS: V4.1 hybrid GGUF" 300 --hybrid)
+            set_tests_properties(deepseekV41GgufHybrid PROPERTIES LABELS cuda)
+            fastllm_add_checked_test(deepseekV41GgufCache deepseekV41GgufIndexedRegression
+                "PASS: V4.1 resident GGUF canonical cache" 300 --cache)
+            set_tests_properties(deepseekV41GgufCache PROPERTIES LABELS cuda)
+            fastllm_add_checked_test(deepseekV41GgufStream deepseekV41GgufIndexedRegression
+                "PASS: V4.1 zero-budget GGUF decode streaming" 300 --stream)
+            set_tests_properties(deepseekV41GgufStream PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+            fastllm_add_checked_test(deepseekV41GgufCooperative deepseekV41GgufIndexedRegression
+                "PASS: V4.1 cooperative GGUF decode" 300 --cooperative)
+            set_tests_properties(deepseekV41GgufCooperative PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+            fastllm_add_checked_test(deepseekV41GgufCooperativeCache deepseekV41GgufIndexedRegression
+                "PASS: V4.1 cached cooperative verify" 300 --cooperative-cache)
+            set_tests_properties(deepseekV41GgufCooperativeCache PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+            fastllm_add_checked_test(deepseekV41GgufCooperativePartialCache deepseekV41GgufIndexedRegression
+                "PASS: V4.1 cached cooperative verify" 300 --cooperative-partial-cache)
+            set_tests_properties(deepseekV41GgufCooperativePartialCache PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+            fastllm_add_checked_test(deepseekV41GgufPrefillCache deepseekV41GgufIndexedRegression
+                "PASS: V4.1 GGUF prefill admission and resident reuse" 300 --prefill-cache)
+            set_tests_properties(deepseekV41GgufPrefillCache PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+            add_test(NAME deepseekV41GgufIndexed COMMAND deepseekV41GgufIndexedRegression)
+            add_test(NAME deepseekV41GgufGrouped COMMAND deepseekV41GgufIndexedRegression --grouped-full)
+            add_test(NAME deepseekV41GgufGroupedSparse COMMAND deepseekV41GgufIndexedRegression --sparse)
+            set_tests_properties(deepseekV41GgufIndexed deepseekV41GgufGrouped deepseekV41GgufGroupedSparse
+                PROPERTIES LABELS cuda TIMEOUT 300 SKIP_RETURN_CODE 77)
+        endif()
         set_tests_properties(deepseekV41PrecisionCuda PROPERTIES LABELS cuda TIMEOUT 300)
         add_executable(deepseekV41TpRegression test/ops/deepseekV41TpRegression.cpp)
         target_link_libraries(deepseekV41TpRegression PRIVATE fastllm)
@@ -1418,11 +1961,209 @@ if (UNIT_TEST)
         target_include_directories(deepseekV41DecodeOptimizationRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         add_test(NAME deepseekV41DecodeOptimization COMMAND deepseekV41DecodeOptimizationRegression)
         set_tests_properties(deepseekV41DecodeOptimization PROPERTIES LABELS cuda TIMEOUT 300 SKIP_RETURN_CODE 77)
+        add_executable(deepseekV41Sm75QuantAttentionRegression test/ops/deepseekV41Sm75QuantAttentionRegression.cpp)
+        target_link_libraries(deepseekV41Sm75QuantAttentionRegression PRIVATE fastllm)
+        target_include_directories(deepseekV41Sm75QuantAttentionRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        add_test(NAME deepseekV41Sm75QuantAttention COMMAND deepseekV41Sm75QuantAttentionRegression)
+        set_tests_properties(deepseekV41Sm75QuantAttention PROPERTIES LABELS cuda TIMEOUT 300 SKIP_RETURN_CODE 77)
+        if (NOT USE_ROCM)
+            add_executable(deepseekV41BatchAttentionRegression test/ops/deepseekV41BatchAttentionRegression.cpp)
+            target_link_libraries(deepseekV41BatchAttentionRegression PRIVATE fastllm)
+            target_include_directories(deepseekV41BatchAttentionRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            target_compile_definitions(deepseekV41BatchAttentionRegression PRIVATE CUDA_API_PER_THREAD_DEFAULT_STREAM)
+            fastllm_add_checked_test(deepseekV41BatchAttention deepseekV41BatchAttentionRegression
+                "PASS [0-9]+ mixed KV attention requests bitwise identical" 300)
+            set_tests_properties(deepseekV41BatchAttention PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+            add_executable(deepseekV41SmallIndexerRegression test/ops/deepseekV41SmallIndexerRegression.cpp)
+            target_link_libraries(deepseekV41SmallIndexerRegression PRIVATE fastllm)
+            target_include_directories(deepseekV41SmallIndexerRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            target_compile_definitions(deepseekV41SmallIndexerRegression PRIVATE CUDA_API_PER_THREAD_DEFAULT_STREAM)
+            fastllm_add_checked_test(deepseekV41SmallIndexer deepseekV41SmallIndexerRegression
+                "PASS [0-9]+ small-chunk indexer rows bitwise identical" 300)
+            add_executable(deepseekV41TopKRegression test/ops/deepseekV41TopKRegression.cpp)
+            target_link_libraries(deepseekV41TopKRegression PRIVATE fastllm)
+            target_include_directories(deepseekV41TopKRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            target_compile_definitions(deepseekV41TopKRegression PRIVATE CUDA_API_PER_THREAD_DEFAULT_STREAM)
+            fastllm_add_checked_test(deepseekV41TopK deepseekV41TopKRegression
+                "PASS [0-9]+ cases x 3 changing-input graph replays" 900)
+            fastllm_add_checked_test(deepseekV41TopKLongContext deepseekV41TopKRegression
+                "PASS [0-9]+ cases x 3 changing-input graph replays" 900 --long-context)
+            fastllm_add_checked_test(deepseekV41CandidateBlocks deepseekV41TopKRegression
+                "PASS [0-9]+ candidate masks x 3 changing inputs" 900 --candidates)
+            set_tests_properties(deepseekV41SmallIndexer deepseekV41TopK deepseekV41TopKLongContext deepseekV41CandidateBlocks
+                PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+            add_executable(deepseekV41FullDecodeRegression test/ops/deepseekV41FullDecodeRegression.cpp)
+            target_link_libraries(deepseekV41FullDecodeRegression PRIVATE fastllm)
+            target_include_directories(deepseekV41FullDecodeRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(deepseekV41FullDecode deepseekV41FullDecodeRegression
+                "PASS [0-9]+ changing-context graph replays; stress=0" 300)
+            foreach(index_heads IN ITEMS 1 17 64)
+                fastllm_add_checked_test(deepseekV41IndexHeads${index_heads} deepseekV41FullDecodeRegression
+                    "PASS [0-9]+ changing-context graph replays; stress=0" 300 --index-heads=${index_heads})
+                set_tests_properties(deepseekV41IndexHeads${index_heads} PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+            endforeach()
+            fastllm_add_checked_test(deepseekV41FullDecodeStress deepseekV41FullDecodeRegression
+                "PASS [0-9]+ changing-context graph replays; stress=1" 300 --stress)
+            fastllm_add_checked_test(deepseekV41FullDecodePooled deepseekV41FullDecodeRegression
+                "PASS [0-9]+ changing-context graph replays; stress=0" 300 --pooled)
+            fastllm_add_checked_test(deepseekV41FullDecodeFP8 deepseekV41FullDecodeRegression
+                "PASS [0-9]+ FP8 full decode rows" 900 --fp8)
+            fastllm_add_checked_test(deepseekV41FullDecodeFP8LongContext deepseekV41FullDecodeRegression
+                "PASS [0-9]+ FP8 full decode rows" 900 --fp8 --long-context)
+            fastllm_add_checked_test(deepseekV41FullDecodeFP4 deepseekV41FullDecodeRegression
+                "PASS [0-9]+ FP4 full decode rows" 900 --fp4)
+            fastllm_add_checked_test(deepseekV41FullDecodeFP4LongContext deepseekV41FullDecodeRegression
+                "PASS [0-9]+ FP4 full decode rows" 900 --fp4 --long-context)
+            fastllm_add_checked_test(deepseekV41FullVerify deepseekV41FullDecodeRegression
+                "PASS [0-9]+ full verify graph replays" 300 --verify)
+            fastllm_add_checked_test(deepseekV41FullVerifyFP8 deepseekV41FullDecodeRegression
+                "PASS [0-9]+ full verify graph replays" 900 --verify --fp8)
+            fastllm_add_checked_test(deepseekV41FullVerifyFP4 deepseekV41FullDecodeRegression
+                "PASS [0-9]+ full verify graph replays" 900 --verify --fp4)
+            fastllm_add_checked_test(deepseekV41AttentionLocality deepseekV41FullDecodeRegression
+                "PASS [0-9]+ attention locality checks" 60 --locality)
+            fastllm_add_checked_test(deepseekV41VerifyIndexHeads17 deepseekV41FullDecodeRegression
+                "PASS [0-9]+ full verify graph replays" 300 --verify --index-heads=17)
+            fastllm_add_checked_test(deepseekV41FullDecodeLongContext deepseekV41FullDecodeRegression
+                "PASS [0-9]+ changing-context graph replays; stress=0" 900 --long-context)
+            fastllm_add_checked_test(deepseekV41FullVerifyLongContext deepseekV41FullDecodeRegression
+                "PASS [0-9]+ full verify graph replays" 900 --verify --long-context)
+            fastllm_add_checked_test(deepseekV41CandidateReuse deepseekV41FullDecodeRegression
+                "PASS [0-9]+ changing-context graph replays; stress=0" 900 --shared-candidates --long-context)
+            fastllm_add_checked_test(deepseekV41CandidateReuseVerify deepseekV41FullDecodeRegression
+                "PASS [0-9]+ full verify graph replays" 900 --verify --shared-candidates --long-context)
+            set_tests_properties(deepseekV41FullDecode deepseekV41FullDecodeStress
+                deepseekV41FullDecodeFP8 deepseekV41FullDecodeFP8LongContext
+                deepseekV41FullDecodeFP4 deepseekV41FullDecodeFP4LongContext
+                deepseekV41FullDecodePooled deepseekV41FullVerify deepseekV41FullVerifyFP8 deepseekV41FullVerifyFP4
+                deepseekV41VerifyIndexHeads17 deepseekV41AttentionLocality
+                deepseekV41FullDecodeLongContext deepseekV41FullVerifyLongContext
+                deepseekV41CandidateReuse deepseekV41CandidateReuseVerify
+                PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+            add_executable(deepseekV41DecodeProjectionRegression test/ops/deepseekV41DecodeProjectionRegression.cpp)
+            target_link_libraries(deepseekV41DecodeProjectionRegression PRIVATE fastllm)
+            target_include_directories(deepseekV41DecodeProjectionRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(deepseekV41DecodeProjections deepseekV41DecodeProjectionRegression
+                "PASS V4.1 decode projections" 300)
+            set_tests_properties(deepseekV41DecodeProjections PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+
+            add_executable(deepseekV41QKVPreparationRegression test/ops/deepseekV41QKVPreparationRegression.cpp)
+            target_link_libraries(deepseekV41QKVPreparationRegression PRIVATE fastllm)
+            target_include_directories(deepseekV41QKVPreparationRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(deepseekV41QKVPreparation deepseekV41QKVPreparationRegression
+                "PASS V4.1 QKV preparation" 300)
+            set_tests_properties(deepseekV41QKVPreparation PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+            add_executable(multiCudaReplicatedRowsRegression test/ops/multiCudaReplicatedRowsRegression.cpp)
+            target_link_libraries(multiCudaReplicatedRowsRegression PRIVATE fastllm)
+            target_include_directories(multiCudaReplicatedRowsRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(multiCudaReplicatedRows multiCudaReplicatedRowsRegression
+                "PASS [0-9]+ replicated row slices" 300)
+            set_tests_properties(multiCudaReplicatedRows PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+
+            add_executable(multiCudaRepeatRegression test/ops/multiCudaRepeatRegression.cpp)
+            target_link_libraries(multiCudaRepeatRegression PRIVATE fastllm)
+            target_include_directories(multiCudaRepeatRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(multiCudaRepeat multiCudaRepeatRegression
+                "PASS [0-9]+ INT16/FP8_E4M3 rejection and CUDA fallback checks" 300)
+            set_tests_properties(multiCudaRepeat PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+
+            add_executable(bfloat16FloatOutputRegression test/ops/bfloat16FloatOutputRegression.cpp)
+            target_link_libraries(bfloat16FloatOutputRegression PRIVATE fastllm)
+            target_include_directories(bfloat16FloatOutputRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(bfloat16FloatOutput bfloat16FloatOutputRegression
+                "PASS [0-9]+ BF16 FP32-output oracle checks" 300)
+            set_tests_properties(bfloat16FloatOutput PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+
+            add_executable(cudaBorrowedConversionRegression test/ops/cudaBorrowedConversionRegression.cpp)
+            target_link_libraries(cudaBorrowedConversionRegression PRIVATE fastllm)
+            target_include_directories(cudaBorrowedConversionRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(cudaBorrowedConversion cudaBorrowedConversionRegression
+                "PASS [0-9]+ borrowed CUDA conversions" 300)
+            set_tests_properties(cudaBorrowedConversion PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+
+            add_executable(cudaBlockTransposeRegression test/ops/cudaBlockTransposeRegression.cpp)
+            target_link_libraries(cudaBlockTransposeRegression PRIVATE fastllm)
+            target_include_directories(cudaBlockTransposeRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(cudaBlockTranspose cudaBlockTransposeRegression
+                "PASS [0-9]+ block transpose oracle" 120)
+            set_tests_properties(cudaBlockTranspose PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+
+            add_executable(multiCudaOutputGatherRegression test/ops/multiCudaOutputGatherRegression.cpp)
+            target_link_libraries(multiCudaOutputGatherRegression PRIVATE fastllm)
+            target_include_directories(multiCudaOutputGatherRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(multiCudaOutputGather multiCudaOutputGatherRegression
+                "PASS [0-9]+ persistent gathered projections" 300)
+            set_tests_properties(multiCudaOutputGather PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+
+            add_executable(deepseekV41DraftPositionRegression test/ops/deepseekV41DraftPositionRegression.cpp)
+            target_link_libraries(deepseekV41DraftPositionRegression PRIVATE fastllm)
+            target_include_directories(deepseekV41DraftPositionRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(deepseekV41DraftPosition deepseekV41DraftPositionRegression
+                "PASS [0-9]+ dynamic draft positions" 300)
+            set_tests_properties(deepseekV41DraftPosition PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+
+            add_executable(multiCudaHybridMoeRegression test/ops/multiCudaHybridMoeRegression.cpp)
+            target_link_libraries(multiCudaHybridMoeRegression PRIVATE fastllm)
+            target_include_directories(multiCudaHybridMoeRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(multiCudaHybridMoe multiCudaHybridMoeRegression
+                "PASS [0-9]+ hybrid EP batches" 300)
+            set_tests_properties(multiCudaHybridMoe PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+
+            add_executable(deepseekV41DsparkCommitRegression test/ops/deepseekV41DsparkCommitRegression.cpp)
+            target_link_libraries(deepseekV41DsparkCommitRegression PRIVATE fastllm)
+            target_include_directories(deepseekV41DsparkCommitRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(deepseekV41DsparkCommit deepseekV41DsparkCommitRegression
+                "PASS [0-9]+ TP8 DSpark commits" 300)
+            set_tests_properties(deepseekV41DsparkCommit PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+
+            add_executable(deepseekV41SwigluRegression test/ops/deepseekV41SwigluRegression.cpp)
+            target_link_libraries(deepseekV41SwigluRegression PRIVATE fastllm)
+            target_include_directories(deepseekV41SwigluRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(deepseekV41Swiglu deepseekV41SwigluRegression
+                "PASS [0-9]+ SwiGLU cases" 300)
+            set_tests_properties(deepseekV41Swiglu PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+
+            add_executable(deepseekV41EngramProjectionRegression test/ops/deepseekV41EngramProjectionRegression.cpp)
+            target_link_libraries(deepseekV41EngramProjectionRegression PRIVATE fastllm)
+            target_include_directories(deepseekV41EngramProjectionRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(deepseekV41EngramProjection deepseekV41EngramProjectionRegression
+                "PASS Engram projection" 300)
+            fastllm_add_checked_test(deepseekV41SharedProjection deepseekV41EngramProjectionRegression
+                "PASS Shared projection" 300 --shared)
+            set_tests_properties(deepseekV41EngramProjection deepseekV41SharedProjection
+                PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+            add_executable(deepseekV41EngramRegression test/ops/deepseekV41EngramRegression.cpp)
+            target_link_libraries(deepseekV41EngramRegression PRIVATE fastllm)
+            target_include_directories(deepseekV41EngramRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(deepseekV41Engram deepseekV41EngramRegression
+                "PASS Engram sharded gather" 300)
+            set_tests_properties(deepseekV41Engram PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+            add_executable(fp8BFloat16CacheRegression test/ops/fp8BFloat16CacheRegression.cpp)
+            target_link_libraries(fp8BFloat16CacheRegression PRIVATE fastllm)
+            target_include_directories(fp8BFloat16CacheRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(fp8BFloat16Cache fp8BFloat16CacheRegression
+                "PASS BF16 FP8 auxiliary cache" 300)
+            set_tests_properties(fp8BFloat16Cache PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+
+            add_executable(mxfp8DenseRegression test/ops/mxfp8DenseRegression.cpp)
+            target_link_libraries(mxfp8DenseRegression PRIVATE fastllm)
+            target_include_directories(mxfp8DenseRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(mxfp8Dense mxfp8DenseRegression
+                "PASS [0-9]+ eager [+] graph shapes" 300)
+            set_tests_properties(mxfp8Dense PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+        endif()
     endif()
     add_executable(nvfp4Block32GemmRegression test/ops/nvfp4Block32GemmRegression.cpp)
     target_link_libraries(nvfp4Block32GemmRegression fastllm)
     add_test(NAME nvfp4_block32_gemm COMMAND nvfp4Block32GemmRegression)
     add_test(NAME nvfp4_block32_gemm_avx2 COMMAND nvfp4Block32GemmRegression --avx2)
+    if (USE_CUDA AND NOT USE_ROCM)
+        add_executable(deepseekV4WoAGemmRegression test/ops/deepseekV4WoAGemmRegression.cpp)
+        target_link_libraries(deepseekV4WoAGemmRegression PRIVATE fastllm)
+        target_include_directories(deepseekV4WoAGemmRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        add_test(NAME deepseekV4WoAGemm COMMAND deepseekV4WoAGemmRegression)
+        set_tests_properties(deepseekV4WoAGemm PROPERTIES LABELS cuda TIMEOUT 300 SKIP_RETURN_CODE 77)
+    endif()
     add_executable(deepseekV41OpsRegression test/ops/deepseekV41OpsRegression.cpp)
     target_link_libraries(deepseekV41OpsRegression fastllm)
     if (USE_CUDA)
@@ -1435,7 +2176,13 @@ if (UNIT_TEST)
     add_test(NAME context_extension_cpu COMMAND contextExtensionRegression)
     if (USE_CUDA AND NOT USE_ROCM)
         add_executable(multimodal_workspace_test test/basic/test_multimodal_workspace.cpp)
+        target_include_directories(multimodal_workspace_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         target_link_libraries(multimodal_workspace_test PRIVATE fastllm)
+        if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            # Inject allocation failures in the test, without runtime flags.
+            target_compile_definitions(multimodal_workspace_test PRIVATE FASTLLM_TEST_WRAP_WORKSPACE)
+            target_link_libraries(multimodal_workspace_test PRIVATE "-Wl,--wrap=FastllmCudaTryDirectMalloc")
+        endif()
         add_test(NAME multimodal_workspace COMMAND multimodal_workspace_test)
         set_tests_properties(multimodal_workspace PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
         add_executable(qwen35_vision_tp_test test/basic/test_qwen35_vision_tp.cpp)
@@ -1452,6 +2199,56 @@ if (UNIT_TEST)
         target_link_libraries(deepseekV41SamplingRegression PRIVATE fastllm)
         add_test(NAME deepseek_v41_sampling COMMAND deepseekV41SamplingRegression)
         set_tests_properties(deepseek_v41_sampling PROPERTIES
+                             LABELS cuda TIMEOUT 300 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+        add_executable(toolConstrainedSamplingRegression test/ops/toolConstrainedSamplingRegression.cpp)
+        target_include_directories(toolConstrainedSamplingRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_compile_definitions(toolConstrainedSamplingRegression PRIVATE CUDA_API_PER_THREAD_DEFAULT_STREAM)
+        target_link_libraries(toolConstrainedSamplingRegression PRIVATE fastllm)
+        add_test(NAME tool_constrained_sampling COMMAND toolConstrainedSamplingRegression)
+        set_tests_properties(tool_constrained_sampling PROPERTIES LABELS cuda TIMEOUT 180 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+        add_executable(deepseek_v41_shared_kv_prefill_test test/basic/test_deepseek_v41_shared_kv_prefill.cpp)
+        target_include_directories(deepseek_v41_shared_kv_prefill_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_link_libraries(deepseek_v41_shared_kv_prefill_test PRIVATE fastllm)
+        add_test(NAME deepseek_v41_shared_kv_prefill COMMAND deepseek_v41_shared_kv_prefill_test)
+        set_tests_properties(deepseek_v41_shared_kv_prefill PROPERTIES
+
+                             LABELS cuda TIMEOUT 300 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+        add_executable(deepseekV41DsparkSamplingRegression test/ops/deepseekV41DsparkSamplingRegression.cpp)
+        target_include_directories(deepseekV41DsparkSamplingRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_compile_definitions(deepseekV41DsparkSamplingRegression PRIVATE CUDA_API_PER_THREAD_DEFAULT_STREAM)
+        target_link_libraries(deepseekV41DsparkSamplingRegression PRIVATE fastllm)
+        add_test(NAME deepseek_v41_dspark_sampling COMMAND deepseekV41DsparkSamplingRegression)
+        set_tests_properties(deepseek_v41_dspark_sampling PROPERTIES
+                             LABELS cuda TIMEOUT 300 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+        add_executable(deepseek_v41_hybrid_attention_test test/basic/test_deepseek_v41_hybrid_attention.cpp)
+        target_include_directories(deepseek_v41_hybrid_attention_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_link_libraries(deepseek_v41_hybrid_attention_test PRIVATE fastllm)
+        add_test(NAME deepseek_v41_hybrid_attention COMMAND deepseek_v41_hybrid_attention_test)
+        set_tests_properties(deepseek_v41_hybrid_attention PROPERTIES
+                             LABELS cuda TIMEOUT 120 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+        add_executable(deepseek_v41_cache_readers_test test/basic/test_deepseek_v41_cache_readers.cpp)
+        target_include_directories(deepseek_v41_cache_readers_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_link_libraries(deepseek_v41_cache_readers_test PRIVATE fastllm)
+        add_test(NAME deepseek_v41_cache_readers COMMAND deepseek_v41_cache_readers_test)
+        set_tests_properties(deepseek_v41_cache_readers PROPERTIES
+                             LABELS cuda TIMEOUT 120 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+        add_executable(deepseek_v41_indexer_fp4_test test/basic/test_deepseek_v41_indexer_fp4.cpp)
+        target_include_directories(deepseek_v41_indexer_fp4_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_link_libraries(deepseek_v41_indexer_fp4_test PRIVATE fastllm)
+        add_test(NAME deepseek_v41_indexer_fp4 COMMAND deepseek_v41_indexer_fp4_test)
+        set_tests_properties(deepseek_v41_indexer_fp4 PROPERTIES
+                             LABELS cuda TIMEOUT 120 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+        add_executable(deepseek_v41_topk_test test/basic/test_deepseek_v41_topk.cpp)
+        target_include_directories(deepseek_v41_topk_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_link_libraries(deepseek_v41_topk_test PRIVATE fastllm)
+        add_test(NAME deepseek_v41_topk COMMAND deepseek_v41_topk_test)
+        set_tests_properties(deepseek_v41_topk PROPERTIES
+                             LABELS cuda TIMEOUT 180 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+        add_executable(deepseek_v41_prefill_test test/basic/test_deepseek_v41_prefill.cpp)
+        target_include_directories(deepseek_v41_prefill_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_link_libraries(deepseek_v41_prefill_test PRIVATE fastllm)
+        add_test(NAME deepseek_v41_prefill COMMAND deepseek_v41_prefill_test)
+        set_tests_properties(deepseek_v41_prefill PROPERTIES
                              LABELS cuda TIMEOUT 300 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
         add_executable(qwen35_mtp_tp_test test/basic/test_qwen35_mtp_tp.cpp)
         target_link_libraries(qwen35_mtp_tp_test PRIVATE fastllm)
@@ -1526,6 +2323,12 @@ if (UNIT_TEST)
     endif()
 
     if (USE_CUDA AND NOT USE_ROCM)
+        add_executable(cuda_iq2_r4_test test/basic/test_cuda_iq2_r4.cu)
+        target_include_directories(cuda_iq2_r4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/devices/cuda)
+        target_link_libraries(cuda_iq2_r4_test PRIVATE fastllm)
+        add_test(NAME cuda_iq2_r4 COMMAND cuda_iq2_r4_test)
+        set_tests_properties(cuda_iq2_r4 PROPERTIES LABELS cuda RUN_SERIAL TRUE TIMEOUT 120)
+
         add_executable(cuda_data_transfer_test test/basic/test_cuda_data_transfer.cpp)
         target_link_libraries(cuda_data_transfer_test PRIVATE fastllm)
         target_include_directories(cuda_data_transfer_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
@@ -1595,6 +2398,18 @@ if (UNIT_TEST)
         add_test(NAME glm5_next_dsa COMMAND glm5_next_dsa_test)
         add_test(NAME glm5_next_dsa_mtp_rollback COMMAND glm5_next_dsa_test --rollback)
         add_test(NAME glm5_next_dsa_sm75_verify COMMAND glm5_next_dsa_test --sm75-verify)
+        add_test(NAME glm5_next_dsa_hybrid_sm75 COMMAND glm5_next_dsa_test --hybrid-sm75)
+        add_test(NAME glm5_next_hybrid_router COMMAND glm5_next_dsa_test --hybrid-router)
+        add_test(NAME glm5_next_dsa_hybrid_kda COMMAND glm5_next_dsa_test --hybrid-kda)
+        add_test(NAME glm5_next_dsa_hybrid_mla COMMAND glm5_next_dsa_test --hybrid-mla)
+        add_test(NAME glm5_next_dsa_hybrid_prepare COMMAND glm5_next_dsa_test --hybrid-dsa-prepare)
+        add_test(NAME glm5_next_hybrid_output COMMAND glm5_next_dsa_test --hybrid-output)
+        add_test(NAME glm5_next_hybrid_graph COMMAND glm5_next_dsa_test --hybrid-graph)
+        add_test(NAME glm5_next_hybrid_moe_post COMMAND glm5_next_dsa_test --hybrid-moe-post)
+        set_tests_properties(glm5_next_dsa_hybrid_sm75 glm5_next_hybrid_router
+            glm5_next_dsa_hybrid_kda glm5_next_dsa_hybrid_mla glm5_next_dsa_hybrid_prepare
+            glm5_next_hybrid_output glm5_next_hybrid_graph glm5_next_hybrid_moe_post
+            PROPERTIES LABELS "cuda;hybrid" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
         set_tests_properties(glm5_next_dsa_sm75_verify PROPERTIES LABELS "cuda;mtp"
             SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
         add_executable(glm5_next_tp_stream_test test/basic/test_glm5_next_tp_stream.cpp)
@@ -1639,6 +2454,12 @@ if (UNIT_TEST)
                                  LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 600)
         endif()
 
+        add_executable(cuda_graph_workspace_test test/basic/test_cuda_graph_workspace.cpp)
+        target_link_libraries(cuda_graph_workspace_test PRIVATE fastllm)
+        target_include_directories(cuda_graph_workspace_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        fastllm_add_checked_test(cuda_graph_workspace cuda_graph_workspace_test "PASS: graph workspace" 180)
+        set_tests_properties(cuda_graph_workspace PROPERTIES LABELS cuda RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+
         add_executable(cuda_masked_attention_test test/basic/test_cuda_masked_attention.cpp)
         target_link_libraries(cuda_masked_attention_test PRIVATE fastllm)
         target_include_directories(cuda_masked_attention_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
@@ -1682,6 +2503,16 @@ if (UNIT_TEST)
         target_include_directories(naive_n05_rope_cache_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         add_test(NAME naive_n05_rope_cache COMMAND naive_n05_rope_cache_test)
         set_tests_properties(naive_n05_rope_cache PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+        add_executable(naive_n05_swa_verify_test test/basic/test_cuda_naive_swa_verify.cu)
+        target_link_libraries(naive_n05_swa_verify_test PRIVATE fastllm)
+        add_test(NAME naive_n05_swa_verify COMMAND naive_n05_swa_verify_test)
+        set_tests_properties(naive_n05_swa_verify PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+        if ("src/devices/cuda/models/naive-n05-qkv.cu" IN_LIST FASTLLM_CUDA_SM90_SOURCES)
+            add_executable(naive_n05_qkv_test test/basic/test_cuda_naive_qkv.cu)
+            target_link_libraries(naive_n05_qkv_test PRIVATE fastllm)
+            add_test(NAME naive_n05_qkv COMMAND naive_n05_qkv_test)
+            set_tests_properties(naive_n05_qkv PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+        endif()
         add_executable(naive_n05_logits_test test/basic/test_naive_n05_logits.cpp)
         target_link_libraries(naive_n05_logits_test PRIVATE fastllm)
         target_include_directories(naive_n05_logits_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
@@ -1692,6 +2523,49 @@ if (UNIT_TEST)
         target_include_directories(naive_n05_attention_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         add_test(NAME naive_n05_attention COMMAND naive_n05_attention_test)
         set_tests_properties(naive_n05_attention PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+
+        add_executable(naive_n05_topk_fused_test test/basic/test_naive_n05_topk_fused.cu)
+        set_target_properties(naive_n05_topk_fused_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        fastllm_add_checked_test(naive_n05_topk_fused naive_n05_topk_fused_test
+            "PASS: exact fused TopK" 120)
+        set_tests_properties(naive_n05_topk_fused PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+
+        add_executable(naive_n05_topk_threshold_test test/basic/test_naive_n05_topk_threshold.cpp)
+        target_link_libraries(naive_n05_topk_threshold_test PRIVATE fastllm)
+        target_include_directories(naive_n05_topk_threshold_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        fastllm_add_checked_test(naive_n05_topk_threshold naive_n05_topk_threshold_test
+            "PASS: exact sampled TopK" 120)
+        set_tests_properties(naive_n05_topk_threshold PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+
+        add_executable(naive_n05_prefill_split_test test/basic/test_naive_n05_prefill_split.cu)
+        set_target_properties(naive_n05_prefill_split_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        fastllm_add_checked_test(naive_n05_prefill_split naive_n05_prefill_split_test
+            "PASS: split prefill attention" 120)
+        set_tests_properties(naive_n05_prefill_split PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+
+        add_executable(naive_n05_swa_query_test test/basic/test_naive_n05_swa_query.cu)
+        set_target_properties(naive_n05_swa_query_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        fastllm_add_checked_test(naive_n05_swa_query naive_n05_swa_query_test
+            "PASS: exact SWA query reuse" 120)
+        set_tests_properties(naive_n05_swa_query PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+
+        add_executable(naive_n05_prefill_test test/basic/test_naive_n05_prefill.cpp)
+        target_link_libraries(naive_n05_prefill_test PRIVATE fastllm)
+        target_include_directories(naive_n05_prefill_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        add_test(NAME naive_n05_prefill COMMAND naive_n05_prefill_test)
+        set_tests_properties(naive_n05_prefill PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+
+        add_executable(naive_n05_prefix_cache_test test/basic/test_naive_n05_prefix_cache.cpp)
+        target_link_libraries(naive_n05_prefix_cache_test PRIVATE fastllm_tools)
+        add_test(NAME naive_n05_prefix_cache COMMAND naive_n05_prefix_cache_test)
+        set_tests_properties(naive_n05_prefix_cache PROPERTIES TIMEOUT 60
+            PASS_REGULAR_EXPRESSION "PREFIX CACHE PASS")
+
+        add_executable(naive_n05_serving_metadata_test test/basic/test_naive_n05_serving_metadata.cpp)
+        target_link_libraries(naive_n05_serving_metadata_test PRIVATE fastllm_tools)
+        target_include_directories(naive_n05_serving_metadata_test PRIVATE src/models ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        fastllm_add_checked_test(naive_n05_serving_metadata naive_n05_serving_metadata_test "SERVING METADATA PASS" 120)
+        set_tests_properties(naive_n05_serving_metadata PROPERTIES ENVIRONMENT "FASTLLM_CUDA_GRAPH=1")
 
         add_executable(naive_n05_tp_model_test test/basic/test_naive_n05_tp_model.cpp)
         target_link_libraries(naive_n05_tp_model_test PRIVATE fastllm)
@@ -1722,6 +2596,14 @@ if (UNIT_TEST)
         set_tests_properties(naive_n05_verify_allreduce
             PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180
             PASS_REGULAR_EXPRESSION "ROW ALLREDUCE PASS")
+        foreach(NAIVE_REDUCE_CHUNK_RANKS 2 4 8)
+            add_test(NAME naive_n05_verify_allreduce_chunks_${NAIVE_REDUCE_CHUNK_RANKS}
+                COMMAND naive_n05_tp_model_test ${NAIVE_REDUCE_CHUNK_RANKS} reduce_chunks)
+            set_tests_properties(naive_n05_verify_allreduce_chunks_${NAIVE_REDUCE_CHUNK_RANKS}
+                PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300
+                ENVIRONMENT "FASTLLM_CUDA_CUSTOM_ALLREDUCE=1"
+                PASS_REGULAR_EXPRESSION "CHUNKED ROW ALLREDUCE PASS")
+        endforeach()
         foreach(NAIVE_SELECTION_RANKS 2 4 8)
             add_test(NAME naive_n05_verify_selection_${NAIVE_SELECTION_RANKS}
                 COMMAND naive_n05_tp_model_test ${NAIVE_SELECTION_RANKS} selection)
@@ -1749,6 +2631,244 @@ if (UNIT_TEST)
                 fastllm_tools ${NAIVE_TP_GRAPH_CUDART} ${CMAKE_DL_LIBS})
             set_target_properties(naive_n05_verify_graph_test PROPERTIES ENABLE_EXPORTS ON LINKER_LANGUAGE CUDA)
             target_include_directories(naive_n05_verify_graph_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            foreach(NAIVE_SPARSE_KV_TYPE bf16 fp8)
+                add_test(NAME naive_n05_kvmem_${NAIVE_SPARSE_KV_TYPE}
+                    COMMAND naive_n05_verify_graph_test 4 kvmem ${NAIVE_SPARSE_KV_TYPE})
+                set_tests_properties(naive_n05_kvmem_${NAIVE_SPARSE_KV_TYPE}
+                    PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
+                    PASS_REGULAR_EXPRESSION "KVMEM MODEL PASS")
+                add_test(NAME naive_n05_kvmem_transition_${NAIVE_SPARSE_KV_TYPE}
+                    COMMAND naive_n05_verify_graph_test 4 serving_kvmem_transition ${NAIVE_SPARSE_KV_TYPE} context_shard fp8)
+                set_tests_properties(naive_n05_kvmem_transition_${NAIVE_SPARSE_KV_TYPE} PROPERTIES
+                    LABELS cuda RUN_SERIAL TRUE TIMEOUT 120 SKIP_RETURN_CODE 77
+                    PASS_REGULAR_EXPRESSION "SERVING PAGE GROWTH PASS"
+                    ENVIRONMENT "FASTLLM_CUDA_GRAPH=1")
+                add_test(NAME naive_n05_kvmem_prefix_${NAIVE_SPARSE_KV_TYPE}
+                    COMMAND naive_n05_verify_graph_test 4 kvmem_prefix ${NAIVE_SPARSE_KV_TYPE} fp8 layer_shard)
+                set_tests_properties(naive_n05_kvmem_prefix_${NAIVE_SPARSE_KV_TYPE}
+                    PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300
+                    PASS_REGULAR_EXPRESSION "TP GPU PREFIX PASS")
+            endforeach()
+            foreach(NAIVE_FP4_INDEXER_STORAGE layer_shard context_shard)
+                add_test(NAME naive_n05_kvmem_fp4_${NAIVE_FP4_INDEXER_STORAGE}
+                    COMMAND naive_n05_verify_graph_test 4 kvmem_fp4 ${NAIVE_FP4_INDEXER_STORAGE})
+                set_tests_properties(naive_n05_kvmem_fp4_${NAIVE_FP4_INDEXER_STORAGE} PROPERTIES
+                    LABELS "cuda;multigpu" RUN_SERIAL TRUE TIMEOUT 180 SKIP_RETURN_CODE 77
+                    PASS_REGULAR_EXPRESSION "FP4 EXECUTION PASS")
+                add_test(NAME naive_n05_kvmem_transition_fp4_${NAIVE_FP4_INDEXER_STORAGE}
+                    COMMAND naive_n05_verify_graph_test 4 serving_kvmem_transition fp4 ${NAIVE_FP4_INDEXER_STORAGE} fp8)
+                set_tests_properties(naive_n05_kvmem_transition_fp4_${NAIVE_FP4_INDEXER_STORAGE} PROPERTIES
+                    LABELS "cuda;multigpu" RUN_SERIAL TRUE TIMEOUT 180 SKIP_RETURN_CODE 77
+                    PASS_REGULAR_EXPRESSION "SERVING PAGE GROWTH PASS" ENVIRONMENT "FASTLLM_CUDA_GRAPH=1")
+                add_test(NAME naive_n05_kvmem_prefix_fp4_${NAIVE_FP4_INDEXER_STORAGE}
+                    COMMAND naive_n05_verify_graph_test 4 kvmem_prefix fp4 fp8 ${NAIVE_FP4_INDEXER_STORAGE})
+                set_tests_properties(naive_n05_kvmem_prefix_fp4_${NAIVE_FP4_INDEXER_STORAGE} PROPERTIES
+                    LABELS "cuda;multigpu" RUN_SERIAL TRUE TIMEOUT 300 SKIP_RETURN_CODE 77
+                    PASS_REGULAR_EXPRESSION "TP GPU PREFIX PASS")
+            endforeach()
+            foreach(NAIVE_SPARSE_DRAFT_KV bf16 fp8)
+                add_test(NAME naive_n05_kvmem_draft_${NAIVE_SPARSE_DRAFT_KV}
+                    COMMAND naive_n05_verify_graph_test 2 kvmem_draft ${NAIVE_SPARSE_DRAFT_KV} 5 16384)
+                add_test(NAME naive_n05_kvmem_draft_prefix_${NAIVE_SPARSE_DRAFT_KV}
+                    COMMAND naive_n05_verify_graph_test 4 kvmem_draft_prefix ${NAIVE_SPARSE_DRAFT_KV})
+                set_tests_properties(naive_n05_kvmem_draft_${NAIVE_SPARSE_DRAFT_KV}
+                    naive_n05_kvmem_draft_prefix_${NAIVE_SPARSE_DRAFT_KV}
+                    PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300)
+                set_tests_properties(naive_n05_kvmem_draft_${NAIVE_SPARSE_DRAFT_KV}
+                    PROPERTIES PASS_REGULAR_EXPRESSION "KVMEM DSPARK PASS")
+                set_tests_properties(naive_n05_kvmem_draft_prefix_${NAIVE_SPARSE_DRAFT_KV}
+                    PROPERTIES PASS_REGULAR_EXPRESSION "DSPARK PREFIX PASS")
+            endforeach()
+            foreach(NAIVE_PREFILL_KV bf16 fp8)
+                add_test(NAME naive_n05_draft_prefill_batch_${NAIVE_PREFILL_KV}
+                    COMMAND naive_n05_verify_graph_test 4 draft_prefill_batch ${NAIVE_PREFILL_KV})
+                set_tests_properties(naive_n05_draft_prefill_batch_${NAIVE_PREFILL_KV} PROPERTIES
+                    LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 600
+                    ENVIRONMENT "FASTLLM_CUDA_SERVING_WARMUP=1"
+                    PASS_REGULAR_EXPRESSION "DSPARK PREFIX PASS")
+            endforeach()
+            add_test(NAME naive_n05_kvmem_draft_small_cache COMMAND naive_n05_verify_graph_test 2 kvmem_draft fp8 5 2048)
+            add_test(NAME naive_n05_kvmem_draft_block3 COMMAND naive_n05_verify_graph_test 2 kvmem_draft bf16 3 16384)
+            add_test(NAME naive_n05_kvmem_draft_block7 COMMAND naive_n05_verify_graph_test 4 kvmem_draft fp8 7 4096)
+            add_test(NAME naive_n05_kvmem_draft_tp8 COMMAND naive_n05_verify_graph_test 8 kvmem_draft fp8 5 16384)
+            add_test(NAME naive_n05_kvmem_draft_warmup COMMAND naive_n05_verify_graph_test 2 kvmem_draft fp8 5 16384)
+            add_test(NAME naive_n05_kvmem_draft_replicated COMMAND naive_n05_verify_graph_test 2 kvmem_draft fp8 5 16384 replicated)
+            add_test(NAME naive_n05_kvmem_draft_scaled_indexer COMMAND naive_n05_verify_graph_test 2 kvmem_draft fp8 5 16384 scaled_fp8)
+            add_test(NAME naive_n05_kvmem_draft_context_shard COMMAND naive_n05_verify_graph_test 4 kvmem_draft fp8 5 16384 context_shard)
+            set_tests_properties(naive_n05_kvmem_draft_small_cache naive_n05_kvmem_draft_block3
+                naive_n05_kvmem_draft_block7 naive_n05_kvmem_draft_tp8 naive_n05_kvmem_draft_warmup
+                naive_n05_kvmem_draft_replicated naive_n05_kvmem_draft_scaled_indexer naive_n05_kvmem_draft_context_shard
+                PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300
+                PASS_REGULAR_EXPRESSION "KVMEM DSPARK PASS")
+            set_tests_properties(naive_n05_kvmem_draft_warmup PROPERTIES ENVIRONMENT "FASTLLM_CUDA_SERVING_WARMUP=1")
+            foreach(NAIVE_CONTEXT_DRAFT_RANKS 2 4 8)
+                foreach(NAIVE_CONTEXT_DRAFT_BLOCK 3 5 7)
+                    add_test(NAME naive_n05_context_verify_${NAIVE_CONTEXT_DRAFT_RANKS}_${NAIVE_CONTEXT_DRAFT_BLOCK}
+                        COMMAND naive_n05_verify_graph_test ${NAIVE_CONTEXT_DRAFT_RANKS} kvmem_draft fp8
+                            ${NAIVE_CONTEXT_DRAFT_BLOCK} 8192 context_shard)
+                    set_tests_properties(naive_n05_context_verify_${NAIVE_CONTEXT_DRAFT_RANKS}_${NAIVE_CONTEXT_DRAFT_BLOCK}
+                        PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300
+                        PASS_REGULAR_EXPRESSION "KVMEM DSPARK PASS")
+                endforeach()
+            endforeach()
+            foreach(NAIVE_GPU_CONTEXT_RANKS 2 4 8)
+                foreach(NAIVE_GPU_CONTEXT_BLOCK 3 5 7)
+                    add_test(NAME naive_n05_gpu_context_verify_${NAIVE_GPU_CONTEXT_RANKS}_${NAIVE_GPU_CONTEXT_BLOCK}
+                        COMMAND naive_n05_verify_graph_test ${NAIVE_GPU_CONTEXT_RANKS} gpu_context_draft fp8
+                            ${NAIVE_GPU_CONTEXT_BLOCK} 8192 context_shard)
+                    set_tests_properties(naive_n05_gpu_context_verify_${NAIVE_GPU_CONTEXT_RANKS}_${NAIVE_GPU_CONTEXT_BLOCK}
+                        PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300
+                        PASS_REGULAR_EXPRESSION "GPU CONTEXT DSPARK PASS")
+                endforeach()
+            endforeach()
+            foreach(NAIVE_GPU_CONTEXT_KV bf16 fp8)
+                add_test(NAME naive_n05_gpu_context_decode_${NAIVE_GPU_CONTEXT_KV}
+                    COMMAND naive_n05_verify_graph_test 4 gpu_context ${NAIVE_GPU_CONTEXT_KV} fp8)
+                set_tests_properties(naive_n05_gpu_context_decode_${NAIVE_GPU_CONTEXT_KV} PROPERTIES
+                    LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300
+                    PASS_REGULAR_EXPRESSION "GPU CONTEXT MODEL PASS")
+                add_test(NAME naive_n05_gpu_context_prefix_${NAIVE_GPU_CONTEXT_KV}
+                    COMMAND naive_n05_verify_graph_test 4 draft_prefill_batch ${NAIVE_GPU_CONTEXT_KV} gpu_context)
+                set_tests_properties(naive_n05_gpu_context_prefix_${NAIVE_GPU_CONTEXT_KV} PROPERTIES
+                    LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 600
+                    ENVIRONMENT "FASTLLM_CUDA_SERVING_WARMUP=1" PASS_REGULAR_EXPRESSION "DSPARK PREFIX PASS")
+            endforeach()
+            foreach(NAIVE_GPU_CONTEXT_MODE warmup failbegin failinstantiate)
+                add_test(NAME naive_n05_gpu_context_verify_${NAIVE_GPU_CONTEXT_MODE}
+                    COMMAND naive_n05_verify_graph_test 2 gpu_context_draft fp8 3 8192 context_shard ${NAIVE_GPU_CONTEXT_MODE})
+                set_tests_properties(naive_n05_gpu_context_verify_${NAIVE_GPU_CONTEXT_MODE} PROPERTIES
+                    LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300
+                    ENVIRONMENT "FASTLLM_CUDA_SERVING_WARMUP=1" PASS_REGULAR_EXPRESSION "GPU CONTEXT DSPARK PASS")
+            endforeach()
+            add_test(NAME naive_n05_context_verify_warmup
+                COMMAND naive_n05_verify_graph_test 4 kvmem_draft fp8 3 8192 context_shard warmup)
+            set_tests_properties(naive_n05_context_verify_warmup PROPERTIES
+                ENVIRONMENT "FASTLLM_CUDA_SERVING_WARMUP=1" LABELS "cuda;multigpu"
+                SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300 PASS_REGULAR_EXPRESSION "KVMEM DSPARK PASS")
+            foreach(NAIVE_CONTEXT_DRAFT_FAILURE failbegin failinstantiate)
+                add_test(NAME naive_n05_context_verify_${NAIVE_CONTEXT_DRAFT_FAILURE}
+                    COMMAND naive_n05_verify_graph_test 2 kvmem_draft fp8 3 8192 context_shard ${NAIVE_CONTEXT_DRAFT_FAILURE})
+                set_tests_properties(naive_n05_context_verify_${NAIVE_CONTEXT_DRAFT_FAILURE}
+                    PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300
+                    PASS_REGULAR_EXPRESSION "KVMEM DSPARK PASS")
+            endforeach()
+            add_test(NAME naive_n05_serving_large COMMAND naive_n05_verify_graph_test 4 serving_large)
+            set_tests_properties(naive_n05_serving_large
+                PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300
+                PASS_REGULAR_EXPRESSION "SERVING GRAPH PASS")
+            add_test(NAME naive_n05_kvmem_pool COMMAND naive_n05_verify_graph_test 4 kvmem_pool fp8)
+            foreach(NAIVE_GPU_POOL_KV bf16 fp8)
+                add_test(NAME naive_n05_gpu_shared_pool_${NAIVE_GPU_POOL_KV}
+                    COMMAND naive_n05_verify_graph_test 4 gpu_pool ${NAIVE_GPU_POOL_KV} context_shard)
+                set_tests_properties(naive_n05_gpu_shared_pool_${NAIVE_GPU_POOL_KV} PROPERTIES
+                    LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 600
+                    PASS_REGULAR_EXPRESSION "GPU POOL PASS")
+            endforeach()
+            add_test(NAME naive_n05_gpu_shared_pool_single_prefill
+                COMMAND naive_n05_verify_graph_test 4 gpu_pool fp8 context_shard single_prefill)
+            add_test(NAME naive_n05_gpu_shared_pool_layer_shard
+                COMMAND naive_n05_verify_graph_test 4 gpu_pool fp8 layer_shard)
+            set_tests_properties(naive_n05_gpu_shared_pool_single_prefill naive_n05_gpu_shared_pool_layer_shard
+                PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 600
+                PASS_REGULAR_EXPRESSION "GPU POOL PASS")
+            set_tests_properties(naive_n05_kvmem_pool
+                PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300
+                PASS_REGULAR_EXPRESSION "KVMEM POOL PASS")
+            add_test(NAME naive_n05_kvmem_fp8_scaled COMMAND naive_n05_verify_graph_test 4 kvmem fp8 fp8)
+            set_tests_properties(naive_n05_kvmem_fp8_scaled
+                PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
+                PASS_REGULAR_EXPRESSION "KVMEM MODEL PASS")
+            add_test(NAME naive_n05_kv_pool COMMAND naive_n05_verify_graph_test 2 kv_pool)
+            set_tests_properties(naive_n05_kv_pool PROPERTIES
+                LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180
+                PASS_REGULAR_EXPRESSION "KV POOL PASS")
+            add_test(NAME naive_n05_draft_prefill_tail COMMAND naive_n05_verify_graph_test 1 draft_prefill_tail)
+            set_tests_properties(naive_n05_draft_prefill_tail PROPERTIES
+                LABELS "cuda" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180
+                PASS_REGULAR_EXPRESSION "DRAFT PREFILL TAIL PASS")
+            foreach(NAIVE_KV_TYPE bf16 fp8)
+                add_test(NAME naive_n05_draft_prefix_${NAIVE_KV_TYPE}
+                    COMMAND naive_n05_verify_graph_test 4 draft_prefix ${NAIVE_KV_TYPE})
+                set_tests_properties(naive_n05_draft_prefix_${NAIVE_KV_TYPE} PROPERTIES
+                    LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300
+                    PASS_REGULAR_EXPRESSION "DSPARK PREFIX PASS")
+                add_test(NAME naive_n05_kv_pool_churn_${NAIVE_KV_TYPE}
+                    COMMAND naive_n05_verify_graph_test 2 kv_pool_churn ${NAIVE_KV_TYPE})
+                set_tests_properties(naive_n05_kv_pool_churn_${NAIVE_KV_TYPE} PROPERTIES
+                    LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180
+                    PASS_REGULAR_EXPRESSION "KV CHURN PASS")
+                add_test(NAME naive_n05_serving_page_growth_${NAIVE_KV_TYPE}
+                    COMMAND naive_n05_verify_graph_test 2 serving_page_growth ${NAIVE_KV_TYPE})
+                set_tests_properties(naive_n05_serving_page_growth_${NAIVE_KV_TYPE} PROPERTIES
+                    LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180
+                    PASS_REGULAR_EXPRESSION "SERVING PAGE GROWTH PASS")
+            endforeach()
+            foreach(NAIVE_RING_INITIAL_MODE eager graph)
+                add_test(NAME naive_n05_swa_ring_toggle_${NAIVE_RING_INITIAL_MODE}
+                    COMMAND naive_n05_verify_graph_test 8 swa_ring_toggle ${NAIVE_RING_INITIAL_MODE})
+                set_tests_properties(naive_n05_swa_ring_toggle_${NAIVE_RING_INITIAL_MODE}
+                    PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180
+                    PASS_REGULAR_EXPRESSION "SWA RING TOGGLE PASS")
+            endforeach()
+            foreach(NAIVE_BATCH_KV bf16 fp8)
+                add_test(NAME naive_n05_verify_batch_${NAIVE_BATCH_KV}
+                    COMMAND naive_n05_verify_graph_test 8 verify_batch ${NAIVE_BATCH_KV})
+                set_tests_properties(naive_n05_verify_batch_${NAIVE_BATCH_KV} PROPERTIES
+                    LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
+                    PASS_REGULAR_EXPRESSION "VERIFY BATCH PASS")
+            endforeach()
+            foreach(NAIVE_BATCH_DRAFT split merged)
+                add_test(NAME naive_n05_draft_batch_${NAIVE_BATCH_DRAFT}
+                    COMMAND naive_n05_verify_graph_test 1 draft_batch ${NAIVE_BATCH_DRAFT})
+                set_tests_properties(naive_n05_draft_batch_${NAIVE_BATCH_DRAFT} PROPERTIES
+                    LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 120
+                    PASS_REGULAR_EXPRESSION "DRAFT BATCH PASS")
+            endforeach()
+            foreach(NAIVE_BATCH_FAILURE failbegin failinstantiate)
+                add_test(NAME naive_n05_draft_batch_${NAIVE_BATCH_FAILURE}
+                    COMMAND naive_n05_verify_graph_test 1 draft_batch merged 7 ${NAIVE_BATCH_FAILURE})
+                set_tests_properties(naive_n05_draft_batch_${NAIVE_BATCH_FAILURE} PROPERTIES
+                    LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+                add_test(NAME naive_n05_verify_batch_${NAIVE_BATCH_FAILURE}
+                    COMMAND naive_n05_verify_graph_test 8 verify_batch fp8 ${NAIVE_BATCH_FAILURE})
+                set_tests_properties(naive_n05_verify_batch_${NAIVE_BATCH_FAILURE} PROPERTIES
+                    LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+            endforeach()
+            foreach(NAIVE_DRAFT_BLOCK 2 5 8 15)
+                add_test(NAME naive_n05_draft_batch_block${NAIVE_DRAFT_BLOCK}
+                    COMMAND naive_n05_verify_graph_test 1 draft_batch merged ${NAIVE_DRAFT_BLOCK})
+                set_tests_properties(naive_n05_draft_batch_block${NAIVE_DRAFT_BLOCK} PROPERTIES
+                    LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+            endforeach()
+            foreach(NAIVE_DRAFT_TP_BLOCK 3 5 7)
+                add_test(NAME naive_n05_draft_tp_batch_block${NAIVE_DRAFT_TP_BLOCK}
+                    COMMAND naive_n05_verify_graph_test 2 draft_batch merged ${NAIVE_DRAFT_TP_BLOCK})
+                set_tests_properties(naive_n05_draft_tp_batch_block${NAIVE_DRAFT_TP_BLOCK} PROPERTIES
+                    LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240)
+            endforeach()
+            foreach(NAIVE_DRAFT_PREFIX_KV bf16 fp8)
+                add_test(NAME naive_n05_draft_tp_prefix_${NAIVE_DRAFT_PREFIX_KV}
+                    COMMAND naive_n05_verify_graph_test 4 draft_prefix ${NAIVE_DRAFT_PREFIX_KV})
+                set_tests_properties(naive_n05_draft_tp_prefix_${NAIVE_DRAFT_PREFIX_KV} PROPERTIES
+                    ENVIRONMENT "FASTLLM_DSPARK_TP=4" LABELS "cuda;multigpu"
+                    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300
+                    PASS_REGULAR_EXPRESSION "DSPARK PREFIX PASS")
+            endforeach()
+            add_test(NAME naive_n05_draft_tp8_large COMMAND naive_n05_verify_graph_test 8 draft_tp_large)
+            add_test(NAME naive_n05_draft_tp8_wide COMMAND naive_n05_verify_graph_test 8 draft_tp_wide)
+            set_tests_properties(naive_n05_draft_tp8_wide PROPERTIES
+                LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+            set_tests_properties(naive_n05_draft_tp8_large PROPERTIES
+                LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240)
+            add_test(NAME naive_n05_draft_tp8_batch COMMAND naive_n05_verify_graph_test 8 draft_batch merged 5)
+            set_tests_properties(naive_n05_draft_tp8_batch PROPERTIES
+                LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240)
+            foreach(NAIVE_DRAFT_TP_FAILURE failbegin failinstantiate)
+                add_test(NAME naive_n05_draft_tp_batch_${NAIVE_DRAFT_TP_FAILURE}
+                    COMMAND naive_n05_verify_graph_test 2 draft_batch merged 5 ${NAIVE_DRAFT_TP_FAILURE})
+                set_tests_properties(naive_n05_draft_tp_batch_${NAIVE_DRAFT_TP_FAILURE} PROPERTIES
+                    LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240)
+            endforeach()
             add_test(NAME naive_n05_verify_selection_graph COMMAND naive_n05_verify_graph_test 8 selection)
             set_tests_properties(naive_n05_verify_selection_graph
                 PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
@@ -1758,6 +2878,18 @@ if (UNIT_TEST)
                     COMMAND naive_n05_verify_graph_test 8 verify_graph ${NAIVE_VERIFY_MODE})
                 set_tests_properties(naive_n05_verify_${NAIVE_VERIFY_MODE}
                     PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
+                    PASS_REGULAR_EXPRESSION "VERIFY GRAPH PASS")
+                foreach(NAIVE_RING_TYPE bf16 fp8)
+                    add_test(NAME naive_n05_verify_ring_${NAIVE_RING_TYPE}_${NAIVE_VERIFY_MODE}
+                        COMMAND naive_n05_verify_graph_test 8 verify_graph ${NAIVE_VERIFY_MODE} ${NAIVE_RING_TYPE} ring)
+                    set_tests_properties(naive_n05_verify_ring_${NAIVE_RING_TYPE}_${NAIVE_VERIFY_MODE}
+                        PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
+                        PASS_REGULAR_EXPRESSION "VERIFY GRAPH PASS")
+                endforeach()
+                add_test(NAME naive_n05_verify_fp8_kv_${NAIVE_VERIFY_MODE}
+                    COMMAND naive_n05_verify_graph_test 8 verify_graph ${NAIVE_VERIFY_MODE} fp8)
+                set_tests_properties(naive_n05_verify_fp8_kv_${NAIVE_VERIFY_MODE}
+                    PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
                     PASS_REGULAR_EXPRESSION "VERIFY GRAPH PASS")
             endforeach()
             foreach(NAIVE_HISTORY_RANKS 2 4 8)
@@ -1771,7 +2903,7 @@ if (UNIT_TEST)
                         COMMAND naive_n05_verify_graph_test ${NAIVE_HISTORY_RANKS} history ${NAIVE_HISTORY_MODE})
                     set_tests_properties(naive_n05_tp_history_${NAIVE_HISTORY_RANKS}_${NAIVE_HISTORY_MODE}
                         PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
-                        PASS_REGULAR_EXPRESSION "TP HISTORY PASS")
+                        PASS_REGULAR_EXPRESSION "TP GPU PREFIX PASS")
                 endforeach()
             endforeach()
             foreach(NAIVE_BATCH_RANKS 2 8)
@@ -1787,6 +2919,11 @@ if (UNIT_TEST)
                 set_tests_properties(naive_n05_batch_prefill_${NAIVE_BATCH_RANKS}
                     PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
                     PASS_REGULAR_EXPRESSION "PACKED PREFILL PASS")
+                add_test(NAME naive_n05_batch_prefill_long_${NAIVE_BATCH_RANKS}
+                    COMMAND naive_n05_verify_graph_test ${NAIVE_BATCH_RANKS} batch_prefill_long)
+                set_tests_properties(naive_n05_batch_prefill_long_${NAIVE_BATCH_RANKS}
+                    PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
+                    PASS_REGULAR_EXPRESSION "PACKED PREFILL PASS")
             endforeach()
             foreach(NAIVE_BATCH_FAILURE failbegin failinstantiate)
                 add_test(NAME naive_n05_batch_${NAIVE_BATCH_FAILURE}
@@ -1795,6 +2932,62 @@ if (UNIT_TEST)
                     PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
                     PASS_REGULAR_EXPRESSION "BATCH PASS")
             endforeach()
+            foreach(NAIVE_SERVING_RANKS 2 8)
+                foreach(NAIVE_INDEXER_KV bf16 fp8)
+                    add_test(NAME naive_n05_indexer_storage_${NAIVE_SERVING_RANKS}_${NAIVE_INDEXER_KV}
+                        COMMAND naive_n05_verify_graph_test ${NAIVE_SERVING_RANKS} indexer_storage ${NAIVE_INDEXER_KV} fp8)
+                    set_tests_properties(naive_n05_indexer_storage_${NAIVE_SERVING_RANKS}_${NAIVE_INDEXER_KV}
+                        PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
+                        ENVIRONMENT "FASTLLM_CUDA_CUSTOM_ALLREDUCE=1"
+                        PASS_REGULAR_EXPRESSION "INDEXER STORAGE PASS")
+                endforeach()
+                add_test(NAME naive_n05_indexer_storage_history_${NAIVE_SERVING_RANKS}
+                    COMMAND naive_n05_verify_graph_test ${NAIVE_SERVING_RANKS} history_serving fp8 fp8 layer_shard)
+                set_tests_properties(naive_n05_indexer_storage_history_${NAIVE_SERVING_RANKS}
+                    PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
+                    PASS_REGULAR_EXPRESSION "TP GPU PREFIX PASS")
+                foreach(NAIVE_WORKSPACE_DTYPE bf16 fp8)
+                    add_test(NAME naive_n05_swa_workspace_${NAIVE_SERVING_RANKS}_${NAIVE_WORKSPACE_DTYPE}
+                        COMMAND naive_n05_verify_graph_test ${NAIVE_SERVING_RANKS} swa_workspace ${NAIVE_WORKSPACE_DTYPE})
+                    set_tests_properties(naive_n05_swa_workspace_${NAIVE_SERVING_RANKS}_${NAIVE_WORKSPACE_DTYPE}
+                        PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
+                        PASS_REGULAR_EXPRESSION "SWA WORKSPACE PASS")
+                endforeach()
+                add_test(NAME naive_n05_history_serving_${NAIVE_SERVING_RANKS}
+                    COMMAND naive_n05_verify_graph_test ${NAIVE_SERVING_RANKS} history_serving)
+                set_tests_properties(naive_n05_history_serving_${NAIVE_SERVING_RANKS}
+                    PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
+                    PASS_REGULAR_EXPRESSION "TP GPU PREFIX PASS")
+                add_test(NAME naive_n05_history_serving_fp8_${NAIVE_SERVING_RANKS}
+                    COMMAND naive_n05_verify_graph_test ${NAIVE_SERVING_RANKS} history_serving fp8)
+                set_tests_properties(naive_n05_history_serving_fp8_${NAIVE_SERVING_RANKS}
+                    PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
+                    PASS_REGULAR_EXPRESSION "TP GPU PREFIX PASS")
+                add_test(NAME naive_n05_serving_graph_${NAIVE_SERVING_RANKS}
+                    COMMAND naive_n05_verify_graph_test ${NAIVE_SERVING_RANKS} serving_graph)
+                set_tests_properties(naive_n05_serving_graph_${NAIVE_SERVING_RANKS}
+                    PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
+                    PASS_REGULAR_EXPRESSION "SERVING GRAPH PASS")
+                add_test(NAME naive_n05_serving_ragged_${NAIVE_SERVING_RANKS}
+                    COMMAND naive_n05_verify_graph_test ${NAIVE_SERVING_RANKS} serving_ragged)
+                set_tests_properties(naive_n05_serving_ragged_${NAIVE_SERVING_RANKS}
+                    PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
+                    PASS_REGULAR_EXPRESSION "SERVING GRAPH PASS")
+            endforeach()
+            add_test(NAME naive_n05_serving_invalidation
+                COMMAND naive_n05_verify_graph_test 2 serving_invalidation)
+            add_test(NAME naive_n05_serving_padding COMMAND naive_n05_verify_graph_test 8 serving_padding)
+            set_tests_properties(naive_n05_serving_padding PROPERTIES
+                LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 600
+                PASS_REGULAR_EXPRESSION "SERVING GRAPH PASS")
+            set_tests_properties(naive_n05_serving_invalidation
+                PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
+                PASS_REGULAR_EXPRESSION "SERVING INVALIDATION PASS")
+            add_test(NAME naive_n05_serving_graph_fallback
+                COMMAND naive_n05_verify_graph_test 2 serving_graph failinstantiate)
+            set_tests_properties(naive_n05_serving_graph_fallback
+                PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
+                PASS_REGULAR_EXPRESSION "SERVING GRAPH PASS")
             add_test(NAME naive_n05_batch_separate_qkv COMMAND naive_n05_verify_graph_test 8 batch graph separate)
             set_tests_properties(naive_n05_batch_separate_qkv
                 PROPERTIES LABELS "cuda;multigpu" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
@@ -1832,8 +3025,18 @@ if (UNIT_TEST)
                 "-DTEST_EXECUTABLE=$<TARGET_FILE:naive_n05_tp_graph_test>"
                 "-DTEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/naive-tp-graph"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/test/basic/run_naive_tp_graph_test.cmake")
-            set_tests_properties(naive_n05_tp_graph PROPERTIES LABELS cuda RUN_SERIAL TRUE TIMEOUT 730
+            # Keep the reduction tree fixed across the separate eager/graph
+            # processes: auto tuning can otherwise choose different backends.
+            set_tests_properties(naive_n05_tp_graph PROPERTIES
+                ENVIRONMENT "FASTLLM_CUDA_CUSTOM_ALLREDUCE=1" LABELS cuda RUN_SERIAL TRUE TIMEOUT 1450
                 SKIP_REGULAR_EXPRESSION "FASTLLM_TEST_SKIP_NO_DEVICE")
+            add_test(NAME naive_n05_tp_fp8_graph COMMAND "${CMAKE_COMMAND}"
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:naive_n05_tp_graph_test>"
+                "-DTEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/naive-tp-fp8-graph"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/test/basic/run_naive_tp_graph_test.cmake")
+            set_tests_properties(naive_n05_tp_fp8_graph PROPERTIES
+                ENVIRONMENT "FASTLLM_TEST_NAIVE_FP8=1;FASTLLM_CUDA_CUSTOM_ALLREDUCE=1" LABELS "cuda;multigpu"
+                RUN_SERIAL TRUE TIMEOUT 1450 SKIP_REGULAR_EXPRESSION "FASTLLM_TEST_SKIP_NO_DEVICE")
         endif()
 
         add_executable(naive_n05_tp_test test/basic/test_naive_n05_tp.cpp)
@@ -1868,6 +3071,46 @@ if (UNIT_TEST)
         set_tests_properties(naive_n05_decode_graph PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180
             PASS_REGULAR_EXPRESSION "DECODE GRAPH PASS")
 
+        add_executable(naive_n05_dsa_batch_test test/basic/test_naive_n05_dsa_batch.cpp)
+        target_link_libraries(naive_n05_dsa_batch_test PRIVATE fastllm)
+        target_include_directories(naive_n05_dsa_batch_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        add_test(NAME naive_n05_dsa_batch COMMAND naive_n05_dsa_batch_test)
+        set_tests_properties(naive_n05_dsa_batch PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180
+            PASS_REGULAR_EXPRESSION "BATCH DSA PASS")
+
+        add_executable(naive_n05_fp4_vector_test test/basic/test_naive_n05_fp4_vector.cu)
+        target_link_libraries(naive_n05_fp4_vector_test PRIVATE fastllm)
+        set_target_properties(naive_n05_fp4_vector_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        add_test(NAME naive_n05_fp4_vector COMMAND naive_n05_fp4_vector_test)
+        set_tests_properties(naive_n05_fp4_vector PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 60)
+        add_executable(naive_n05_fp4_kv_test test/basic/test_naive_n05_fp4_kv.cpp)
+        target_link_libraries(naive_n05_fp4_kv_test PRIVATE fastllm)
+        target_include_directories(naive_n05_fp4_kv_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        add_test(NAME naive_n05_fp4_kv COMMAND naive_n05_fp4_kv_test)
+        set_tests_properties(naive_n05_fp4_kv PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180
+            PASS_REGULAR_EXPRESSION "ALL FP4 DSA CHECKS PASSED")
+
+        add_executable(naive_n05_fp8_kv_test test/basic/test_naive_n05_fp8_kv.cpp)
+        target_link_libraries(naive_n05_fp8_kv_test PRIVATE fastllm)
+        target_include_directories(naive_n05_fp8_kv_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        add_test(NAME naive_n05_fp8_kv COMMAND naive_n05_fp8_kv_test)
+        set_tests_properties(naive_n05_fp8_kv PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180
+            PASS_REGULAR_EXPRESSION "ALL FP8 CHECKS PASSED")
+
+        add_executable(naive_n05_indexer_context_test test/basic/test_naive_n05_indexer_context.cpp)
+        target_link_libraries(naive_n05_indexer_context_test PRIVATE fastllm)
+        target_include_directories(naive_n05_indexer_context_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        add_test(NAME naive_n05_indexer_context COMMAND naive_n05_indexer_context_test)
+        set_tests_properties(naive_n05_indexer_context PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180
+            PASS_REGULAR_EXPRESSION "PASS [0-9]+ context-shard checks")
+
+        add_executable(naive_n05_fp8_conversion_test test/basic/test_naive_n05_fp8_conversion.cu)
+        target_link_libraries(naive_n05_fp8_conversion_test PRIVATE fastllm)
+        set_target_properties(naive_n05_fp8_conversion_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        add_test(NAME naive_n05_fp8_conversion COMMAND naive_n05_fp8_conversion_test)
+        set_tests_properties(naive_n05_fp8_conversion PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+            PASS_REGULAR_EXPRESSION "FP8 CONVERSION PASS")
+
         add_executable(cuda_verify_multirow_test test/basic/test_cuda_verify_multirow.cu)
         target_link_libraries(cuda_verify_multirow_test PRIVATE fastllm)
         set_target_properties(cuda_verify_multirow_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
@@ -1890,6 +3133,60 @@ if (UNIT_TEST)
         set_tests_properties(cuda_qwen4_shared_expert PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
 
         if (USE_NUMAS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            add_library(cuda_host_register_fault SHARED test/basic/cuda_host_register_fault.cpp)
+            target_include_directories(cuda_host_register_fault PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            target_link_libraries(cuda_host_register_fault PRIVATE ${CMAKE_DL_LIBS})
+            add_executable(cuda_mapped_host_test test/basic/test_cuda_mapped_host.cu)
+            target_include_directories(cuda_mapped_host_test PRIVATE include)
+            set_target_properties(cuda_mapped_host_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY Shared)
+            foreach(mode normal split failure)
+                fastllm_add_checked_test(cuda_mapped_host_${mode} cuda_mapped_host_test "PASS mapped host" 120 --${mode})
+                set_tests_properties(cuda_mapped_host_${mode} PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+            endforeach()
+            set_tests_properties(cuda_mapped_host_split PROPERTIES
+                ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:cuda_host_register_fault>;FASTLLM_TEST_PIN_MAX_BYTES=16777216")
+            set_tests_properties(cuda_mapped_host_failure PROPERTIES
+                ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:cuda_host_register_fault>;FASTLLM_TEST_PIN_MAX_BYTES=0")
+            fastllm_add_checked_test(numas_moe_pin_retry numas_moe_batch_register_test "PASS: bounded NUMA arenas" 120)
+            fastllm_add_checked_test(numas_moe_pin_failure numas_moe_batch_register_test "PASS: bounded NUMA arenas" 120 --pin-failure)
+            set_tests_properties(numas_moe_pin_retry PROPERTIES
+                ENVIRONMENT "FT_NUMAS=1;FT_THREADS=4;FT_PINNED_WEIGHT=1;LD_PRELOAD=$<TARGET_FILE:cuda_host_register_fault>;FASTLLM_TEST_PIN_MAX_BYTES=65536" LABELS cuda RUN_SERIAL TRUE)
+            set_tests_properties(numas_moe_pin_failure PROPERTIES
+                ENVIRONMENT "FT_NUMAS=1;FT_THREADS=4;FT_PINNED_WEIGHT=1;LD_PRELOAD=$<TARGET_FILE:cuda_host_register_fault>;FASTLLM_TEST_PIN_MAX_BYTES=0" LABELS cuda RUN_SERIAL TRUE)
+            add_executable(cuda_hybrid_remote_test test/basic/test_cuda_hybrid_remote.cpp)
+            target_link_libraries(cuda_hybrid_remote_test PRIVATE fastllm)
+            target_include_directories(cuda_hybrid_remote_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(cuda_hybrid_remote cuda_hybrid_remote_test
+                "ALL_PASS remote hybrid transport" 180)
+            set_tests_properties(cuda_hybrid_remote PROPERTIES LABELS cuda
+                SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+
+            add_executable(cuda_standard_moe_mailbox_test test/basic/test_cuda_standard_moe_mailbox.cpp)
+            target_link_libraries(cuda_standard_moe_mailbox_test PRIVATE fastllm)
+            target_include_directories(cuda_standard_moe_mailbox_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(cuda_standard_moe_mailbox cuda_standard_moe_mailbox_test "ALL_PASS" 240)
+            set_tests_properties(cuda_standard_moe_mailbox PROPERTIES LABELS cuda
+                ENVIRONMENT "FT_NUMAS=1;FT_THREADS=4" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240)
+            fastllm_add_checked_test(cuda_standard_moe_pageable cuda_standard_moe_mailbox_test "ALL_PASS" 360)
+            set_tests_properties(cuda_standard_moe_pageable PROPERTIES LABELS "cuda;hybrid"
+                ENVIRONMENT "FT_NUMAS=1;FT_THREADS=4;FT_PINNED_WEIGHT=0" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+            fastllm_add_checked_test(cuda_standard_moe_placement_policy
+                cuda_standard_moe_mailbox_test "ALL_PASS" 120 --placement-policy)
+            set_tests_properties(cuda_standard_moe_placement_policy PROPERTIES LABELS cuda
+                ENVIRONMENT "FT_NUMAS=1;FT_THREADS=4" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 120)
+
+            fastllm_add_checked_test(cuda_qwen4_mailbox_topk10
+                cuda_standard_moe_mailbox_test "ALL_PASS" 360 --qwen-topk10)
+            set_tests_properties(cuda_qwen4_mailbox_topk10 PROPERTIES
+                ENVIRONMENT "FT_NUMAS=1;FT_THREADS=4"
+                LABELS "cuda;hybrid" RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+
+            fastllm_add_checked_test(cuda_qwen4_mailbox_cache_overlap
+                cuda_standard_moe_mailbox_test "ALL_PASS" 360 --cache-overlap)
+            set_tests_properties(cuda_qwen4_mailbox_cache_overlap PROPERTIES
+                ENVIRONMENT "FT_NUMAS=1;FT_THREADS=4"
+                LABELS "cuda;hybrid" RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+
             add_executable(numas_cuda_affinity_test test/basic/test_numas_cuda_affinity.cpp)
             target_link_libraries(numas_cuda_affinity_test PRIVATE fastllm)
             add_test(NAME numas_cuda_affinity COMMAND numas_cuda_affinity_test)
@@ -2032,17 +3329,145 @@ if (UNIT_TEST)
         add_test(NAME cuda_moe_cache COMMAND cuda_moe_cache_test)
         set_tests_properties(cuda_moe_cache PROPERTIES LABELS cuda)
         add_test(NAME cuda_moe_cache_compact COMMAND cuda_moe_cache_test --compact)
+        fastllm_add_checked_test(cuda_moe_shared_prefill cuda_moe_cache_test "ALL_PASS shared prefill" 180 --prefill)
+        fastllm_add_checked_test(cuda_moe_shared_prefill_model_shape cuda_moe_cache_test "ALL_PASS shared prefill model shape" 180 --prefill-model-shape)
+        set_tests_properties(cuda_moe_shared_prefill cuda_moe_shared_prefill_model_shape PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+        fastllm_add_checked_test(cuda_moe_shared_prefill_pageable cuda_moe_cache_test "ALL_PASS shared prefill" 180 --prefill)
+        fastllm_add_checked_test(cuda_moe_shared_prefill_model_shape_pageable cuda_moe_cache_test "ALL_PASS shared prefill model shape" 180 --prefill-model-shape)
+        set_tests_properties(cuda_moe_shared_prefill_pageable cuda_moe_shared_prefill_model_shape_pageable PROPERTIES
+            LABELS "cuda;hybrid" RUN_SERIAL TRUE ENVIRONMENT "FT_PINNED_WEIGHT=0")
+
         set_tests_properties(cuda_moe_cache_compact PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+
+        add_executable(cuda_host_upload_test test/basic/test_cuda_host_upload.cu)
+        target_include_directories(cuda_host_upload_test PRIVATE include)
+        target_link_libraries(cuda_host_upload_test PRIVATE Threads::Threads)
+        set_target_properties(cuda_host_upload_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY Shared LINKER_LANGUAGE CXX)
+        fastllm_add_checked_test(cuda_host_upload cuda_host_upload_test "PASS pageable upload" 120)
+        set_tests_properties(cuda_host_upload PROPERTIES LABELS cuda RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+        if (TARGET cuda_host_register_fault)
+            fastllm_add_checked_test(cuda_host_upload_unpinned cuda_host_upload_test "PASS pageable upload" 120)
+            set_tests_properties(cuda_host_upload_unpinned PROPERTIES LABELS cuda RUN_SERIAL TRUE
+                ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:cuda_host_register_fault>;FASTLLM_TEST_HOST_ALLOC_MAX_BYTES=0")
+        endif()
+        if (TARGET cuda_host_register_fault AND TARGET cuda_standard_moe_mailbox_test)
+            fastllm_add_checked_test(cuda_standard_moe_pin_failure cuda_standard_moe_mailbox_test "ALL_PASS" 360)
+            set_tests_properties(cuda_standard_moe_pin_failure PROPERTIES LABELS "cuda;hybrid" RUN_SERIAL TRUE
+                ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:cuda_host_register_fault>;FASTLLM_TEST_PIN_MAX_BYTES=1;FASTLLM_TEST_HOST_ALLOC_MAX_BYTES=268435456;FT_NUMAS=1;FT_THREADS=4")
+        endif()
+
+        add_executable(cuda_shared_weight_upload_test test/basic/test_cuda_shared_weight_upload.cu)
+        target_link_libraries(cuda_shared_weight_upload_test PRIVATE fastllm)
+        set_target_properties(cuda_shared_weight_upload_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY Shared)
+        add_test(NAME cuda_shared_weight_upload COMMAND cuda_shared_weight_upload_test)
+        if (TARGET cuda_host_register_fault)
+            fastllm_add_checked_test(cuda_shared_weight_upload_registered cuda_shared_weight_upload_test
+                "ALL_PASS shared auxiliary DMA across registrations" 120 --registered-auxiliary)
+            set_tests_properties(cuda_shared_weight_upload_registered PROPERTIES LABELS cuda RUN_SERIAL TRUE
+                ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:cuda_host_register_fault>;FASTLLM_TEST_PIN_MAX_BYTES=16777216")
+        endif()
+        set_tests_properties(cuda_shared_weight_upload PROPERTIES LABELS "cuda;moe;numa" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 120)
+
+        if (FASTLLM_CUDA_SM120_SOURCES)
+            add_executable(cuda_draft_fp8_head_test test/basic/test_cuda_draft_fp8_head.cu)
+            target_link_libraries(cuda_draft_fp8_head_test PRIVATE fastllm)
+            set_target_properties(cuda_draft_fp8_head_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+            add_test(NAME cuda_draft_fp8_head COMMAND cuda_draft_fp8_head_test)
+            set_tests_properties(cuda_draft_fp8_head PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+        endif()
+
+        add_executable(cuda_small_projection_test test/basic/test_cuda_small_projection.cu)
+        target_link_libraries(cuda_small_projection_test PRIVATE fastllm)
+        set_target_properties(cuda_small_projection_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        add_test(NAME cuda_small_projection COMMAND cuda_small_projection_test)
+        set_tests_properties(cuda_small_projection PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 600)
+
+        add_executable(cuda_dsv41_compact_projections_test test/basic/test_cuda_dsv41_compact_projections.cu)
+        target_link_libraries(cuda_dsv41_compact_projections_test PRIVATE fastllm)
+        set_target_properties(cuda_dsv41_compact_projections_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        add_test(NAME cuda_dsv41_compact_projections COMMAND cuda_dsv41_compact_projections_test)
+        set_tests_properties(cuda_dsv41_compact_projections PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+
+        if (FASTLLM_DSV41_FLASHINFER_ENABLED)
+            add_executable(cuda_dsv41_flashinfer_test test/basic/test_cuda_dsv41_flashinfer.cu)
+            target_link_libraries(cuda_dsv41_flashinfer_test PRIVATE fastllm)
+            set_target_properties(cuda_dsv41_flashinfer_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+            fastllm_add_checked_test(cuda_dsv41_flashinfer cuda_dsv41_flashinfer_test "FLASHINFER_PASS" 300)
+            set_tests_properties(cuda_dsv41_flashinfer PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+        endif()
+
+        if (NOT USE_ROCM)
+            add_executable(cuda_dsv41_hc_graph_test test/basic/test_cuda_dsv41_hc_graph.cu)
+            target_link_libraries(cuda_dsv41_hc_graph_test PRIVATE fastllm)
+            set_target_properties(cuda_dsv41_hc_graph_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+            fastllm_add_checked_test(cuda_dsv41_hc_graph cuda_dsv41_hc_graph_test "HC_GRAPH_PASS" 180)
+            set_tests_properties(cuda_dsv41_hc_graph PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+        endif()
 
         if (USE_NUMAS)
             add_executable(cuda_dsv41_moe_cache_test test/basic/test_cuda_dsv41_moe_cache.cu)
             target_link_libraries(cuda_dsv41_moe_cache_test PRIVATE fastllm)
             set_target_properties(cuda_dsv41_moe_cache_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
             add_test(NAME cuda_dsv41_moe_cache COMMAND cuda_dsv41_moe_cache_test)
+            fastllm_add_checked_test(cuda_dsv41_numas_prefill cuda_dsv41_moe_cache_test
+                "NUMAS_PREFILL_PASS" 180 --numas-prefill)
+            fastllm_add_checked_test(cuda_dsv41_fp8_numas_prefill cuda_dsv41_moe_cache_test
+                "NUMAS_PREFILL_PASS" 180 --fp8 --numas-prefill)
+            set_tests_properties(cuda_dsv41_numas_prefill cuda_dsv41_fp8_numas_prefill PROPERTIES
+                LABELS "cuda;moe;numa" RUN_SERIAL TRUE
+                ENVIRONMENT "OMP_NUM_THREADS=1;FT_NUMAS=1;FT_THREADS=4")
+            add_test(NAME cuda_dsv41_moe_resident_budget COMMAND cuda_dsv41_moe_cache_test --resident-budget-only)
+            set_tests_properties(cuda_dsv41_moe_resident_budget PROPERTIES
+                LABELS "cuda;moe;numa" RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 180
+                ENVIRONMENT "OMP_NUM_THREADS=1;FT_NUMAS=1;FT_THREADS=8")
+            if (NOT USE_ROCM AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 11.7)
+                fastllm_add_checked_test(cuda_dsv41_moe_mailbox cuda_dsv41_moe_cache_test
+                    "MAILBOX_CHAIN_PASS" 180 --mailbox)
+                fastllm_add_checked_test(cuda_dsv41_moe_fullgraph cuda_dsv41_moe_cache_test
+                    "FULL_GRAPH_CHAIN_PASS" 180 --fullgraph)
+                fastllm_add_checked_test(cuda_dsv41_moe_pageable_fullgraph cuda_dsv41_moe_cache_test
+                    "FULL_GRAPH_CHAIN_PASS" 240 --fullgraph --pageable)
+                set_tests_properties(cuda_dsv41_moe_pageable_fullgraph PROPERTIES
+                    LABELS "cuda;moe;numa" RUN_SERIAL TRUE ENVIRONMENT "OMP_NUM_THREADS=1;FT_PINNED_WEIGHT=0")
+                set_tests_properties(cuda_dsv41_moe_mailbox cuda_dsv41_moe_fullgraph PROPERTIES
+                    LABELS "cuda;moe;numa" RUN_SERIAL TRUE ENVIRONMENT "OMP_NUM_THREADS=1")
+            endif()
+            add_executable(cuda_dsv41_mxfp4_resident_test test/basic/test_cuda_dsv41_mxfp4_resident.cu)
+            target_link_libraries(cuda_dsv41_mxfp4_resident_test PRIVATE fastllm)
+            set_target_properties(cuda_dsv41_mxfp4_resident_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+            add_test(NAME cuda_dsv41_mxfp4_resident COMMAND cuda_dsv41_mxfp4_resident_test)
+            set_tests_properties(cuda_dsv41_mxfp4_resident PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+
+            add_executable(cuda_dsv41_mxfp4_grouped_test test/basic/test_cuda_dsv41_mxfp4_grouped.cu)
+            target_link_libraries(cuda_dsv41_mxfp4_grouped_test PRIVATE fastllm)
+            set_target_properties(cuda_dsv41_mxfp4_grouped_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+            add_test(NAME cuda_dsv41_mxfp4_grouped COMMAND cuda_dsv41_mxfp4_grouped_test)
+            set_tests_properties(cuda_dsv41_mxfp4_grouped PROPERTIES LABELS "cuda;triton" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+            fastllm_add_checked_test(cuda_dsv41_moe_prefill cuda_dsv41_moe_cache_test "COMMON_PREFILL_PASS" 180 --prefill)
+            fastllm_add_checked_test(cuda_dsv41_fp8_moe_prefill cuda_dsv41_moe_cache_test "COMMON_PREFILL_PASS" 180 --fp8 --prefill)
+            set_tests_properties(cuda_dsv41_moe_prefill cuda_dsv41_fp8_moe_prefill PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+
             set_tests_properties(cuda_dsv41_moe_cache PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+            fastllm_add_checked_test(cuda_dsv41_fp8_moe_cache cuda_dsv41_moe_cache_test "ALL_PASS V4.1:" 180 --fp8)
             add_executable(cuda_glm5_moe_cache_test test/basic/test_cuda_glm5_moe_cache.cu)
             target_link_libraries(cuda_glm5_moe_cache_test PRIVATE fastllm)
             set_target_properties(cuda_glm5_moe_cache_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+            fastllm_add_checked_test(host_standard_moe_cache_unbound cuda_moe_cache_test "ALL_PASS unbound" 300 --unbound)
+            set_tests_properties(host_standard_moe_cache_unbound PROPERTIES
+                ENVIRONMENT "FT_NUMAS=2;FT_THREADS=8;FT_GPU_PREFILL=0" LABELS cuda RUN_SERIAL TRUE)
+            foreach(format nvfp4 fp8)
+                set(host_format_args)
+                if(format STREQUAL "fp8")
+                    list(APPEND host_format_args --fp8)
+                endif()
+                foreach(mode frequency prefill verify no-cache)
+                    set(host_case host_glm5_${format}_${mode}_unbound)
+                    fastllm_add_checked_test(${host_case} cuda_glm5_moe_cache_test "GLM.*cache:" 180
+                        --unbound --${mode} ${host_format_args})
+                    set_tests_properties(${host_case} PROPERTIES
+                        ENVIRONMENT "FT_NUMAS=2;FT_THREADS=8;FT_GPU_PREFILL=0" LABELS cuda RUN_SERIAL TRUE)
+                endforeach()
+            endforeach()
             add_test(NAME cuda_glm5_moe_cache COMMAND cuda_glm5_moe_cache_test)
             set_tests_properties(cuda_glm5_moe_cache PROPERTIES LABELS cuda RUN_SERIAL TRUE)
             fastllm_add_checked_test(cuda_glm5_moe_frequency cuda_glm5_moe_cache_test "GLM compact NVFP4 cache:" 120 --frequency)
@@ -2050,14 +3475,23 @@ if (UNIT_TEST)
             fastllm_add_checked_test(cuda_glm5_moe_prefill cuda_glm5_moe_cache_test "GLM compact NVFP4 cache:" 120 --prefill)
             fastllm_add_checked_test(cuda_glm5_moe_verify cuda_glm5_moe_cache_test "GLM verify:" 120 --verify)
             fastllm_add_checked_test(cuda_glm5_moe_verify_no_cache cuda_glm5_moe_cache_test "GLM verify:" 120 --verify --no-cache)
+            fastllm_add_checked_test(cuda_glm5_fp8_moe_cache cuda_glm5_moe_cache_test "GLM FP8 cache:" 120 --fp8)
+            fastllm_add_checked_test(cuda_glm5_fp8_moe_frequency cuda_glm5_moe_cache_test "GLM FP8 cache:" 120 --fp8 --frequency)
+            fastllm_add_checked_test(cuda_glm5_fp8_moe_prefill cuda_glm5_moe_cache_test "GLM prefill:" 120 --fp8 --prefill)
+            fastllm_add_checked_test(cuda_glm5_fp8_moe_verify cuda_glm5_moe_cache_test "GLM verify:" 120 --fp8 --verify)
+            fastllm_add_checked_test(cuda_glm5_fp8_moe_verify_no_cache cuda_glm5_moe_cache_test "GLM verify:" 120 --fp8 --verify --no-cache)
             set_tests_properties(cuda_glm5_moe_frequency cuda_glm5_moe_no_cache cuda_glm5_moe_prefill
-                cuda_glm5_moe_verify cuda_glm5_moe_verify_no_cache PROPERTIES
+                cuda_glm5_moe_verify cuda_glm5_moe_verify_no_cache
+                cuda_glm5_fp8_moe_cache cuda_glm5_fp8_moe_frequency cuda_glm5_fp8_moe_prefill
+                cuda_glm5_fp8_moe_verify cuda_glm5_fp8_moe_verify_no_cache cuda_dsv41_fp8_moe_cache PROPERTIES
                 LABELS "cuda;moe;numa" RUN_SERIAL TRUE ENVIRONMENT "FT_NUMAS=1;FT_THREADS=8")
 
             add_executable(cuda_glm5_gguf_cache_test test/basic/test_cuda_glm5_gguf_cache.cpp)
             target_link_libraries(cuda_glm5_gguf_cache_test PRIVATE fastllm)
             target_include_directories(cuda_glm5_gguf_cache_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
             fastllm_add_checked_test(cuda_glm5_gguf_cache cuda_glm5_gguf_cache_test "PASS: GLM GGUF cache" 120)
+            fastllm_add_checked_test(cuda_glm5_gguf_pp_cache cuda_glm5_gguf_cache_test "PASS: GLM GGUF cache" 120 --pp-cache)
+            fastllm_add_checked_test(cuda_glm5_gguf_pp_frequency cuda_glm5_gguf_cache_test "PASS: GLM GGUF cache" 120 --pp-frequency)
             fastllm_add_checked_test(cuda_glm5_gguf_packed_iq cuda_glm5_gguf_cache_test "PASS: GLM GGUF packed IQ" 180 --packed-iq)
             fastllm_add_checked_test(cuda_glm5_gguf_tp_batch cuda_glm5_gguf_cache_test "PASS: GLM TP batch" 180 --tp-batch)
             fastllm_add_checked_test(cuda_glm5_gguf_iq4_down cuda_glm5_gguf_cache_test "PASS: IQ4_XS TP down" 60 --iq4-down)
@@ -2072,7 +3506,7 @@ if (UNIT_TEST)
             fastllm_add_checked_test(cuda_glm5_gguf_ep_cache cuda_glm5_gguf_cache_test "PASS: GLM GGUF EP cache" 180 --ep-cache)
             fastllm_add_checked_test(cuda_glm5_gguf_ep_prefill cuda_glm5_gguf_cache_test "PASS: GLM GGUF EP prefill" 180 --ep-prefill)
             fastllm_add_checked_test(cuda_glm5_gguf_ep_numa_prefill cuda_glm5_gguf_cache_test "PASS: GLM GGUF EP prefill" 180 --ep-numa-prefill)
-            set_tests_properties(cuda_glm5_gguf_cache cuda_glm5_gguf_packed_iq cuda_glm5_gguf_tp_batch
+            set_tests_properties(cuda_glm5_gguf_cache cuda_glm5_gguf_pp_cache cuda_glm5_gguf_pp_frequency cuda_glm5_gguf_packed_iq cuda_glm5_gguf_tp_batch
                 cuda_glm5_gguf_iq4_down cuda_glm5_gguf_frequency cuda_glm5_gguf_no_cache
                 cuda_glm5_gguf_verify cuda_glm5_gguf_verify_no_cache cuda_glm5_gguf_verify_full_cache
                 cuda_glm5_gguf_resident cuda_glm5_gguf_host_prefill cuda_glm5_gguf_host_prefill_no_cache
@@ -2099,6 +3533,13 @@ if (UNIT_TEST)
         set_target_properties(cuda_rmsnorm_decode_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
         add_test(NAME cuda_rmsnorm_decode COMMAND cuda_rmsnorm_decode_test)
         set_tests_properties(cuda_rmsnorm_decode PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+
+        add_executable(disk_mxfp4_marlin_test test/basic/test_disk_mxfp4_marlin.cu)
+        target_link_libraries(disk_mxfp4_marlin_test PRIVATE fastllm)
+        set_target_properties(disk_mxfp4_marlin_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        add_test(NAME disk_mxfp4_marlin COMMAND disk_mxfp4_marlin_test)
+        set_tests_properties(disk_mxfp4_marlin PROPERTIES
+            LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
 
         add_executable(cuda_nvfp4_fused_test test/basic/test_cuda_nvfp4_fused.cu)
         # Baseline/candidate numerical comparison uses separate processes:
@@ -2167,11 +3608,38 @@ if (UNIT_TEST)
         fastllm_add_checked_test(cuda_q6_mmvq cuda_q6_mmvq_test "PASS Q6/Q5 multi-row" 600)
         set_tests_properties(cuda_q6_mmvq PROPERTIES LABELS cuda RUN_SERIAL TRUE)
 
+        add_executable(cuda_causal_prefill_test test/basic/test_cuda_causal_prefill.cu)
+        target_link_libraries(cuda_causal_prefill_test PRIVATE fastllm)
+        set_target_properties(cuda_causal_prefill_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        fastllm_add_checked_test(cuda_causal_prefill cuda_causal_prefill_test "PASS causal prefill convolution" 600)
+        set_tests_properties(cuda_causal_prefill PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+
         add_executable(cuda_qwen4_sparse_prefill_test test/basic/test_cuda_qwen4_sparse_prefill.cu)
         target_link_libraries(cuda_qwen4_sparse_prefill_test PRIVATE fastllm)
         set_target_properties(cuda_qwen4_sparse_prefill_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
         fastllm_add_checked_test(cuda_qwen4_sparse_prefill cuda_qwen4_sparse_prefill_test "PASS Qwen4 indexed sparse prefill and HyperMix" 600)
         set_tests_properties(cuda_qwen4_sparse_prefill PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+
+        add_executable(cuda_qwen4_kvmem_test test/basic/test_cuda_qwen4_kvmem.cu)
+        target_link_libraries(cuda_qwen4_kvmem_test PRIVATE fastllm)
+        set_target_properties(cuda_qwen4_kvmem_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY Shared)
+        fastllm_add_checked_test(cuda_qwen4_kvmem cuda_qwen4_kvmem_test "PASS exact QSA host/device storage" 600)
+        set_tests_properties(cuda_qwen4_kvmem PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+        fastllm_add_checked_test(cuda_qwen4_causal_prefill cuda_qwen4_sparse_prefill_test
+            "CAUSAL_SPLIT" 600 --causal-only)
+        fastllm_add_checked_test(cuda_qwen4_causal_kvmem cuda_qwen4_kvmem_test
+            "PASS causal split with host-tiered KV" 600 --causal-only)
+        set_tests_properties(cuda_qwen4_causal_prefill cuda_qwen4_causal_kvmem PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+        if(TARGET cuda_host_register_fault)
+            fastllm_add_checked_test(cuda_qwen4_kvmem_pin_recovery cuda_qwen4_kvmem_test
+                "PASS exact QSA host/device storage with split pinned backing" 180 --pin-recovery)
+            set_tests_properties(cuda_qwen4_kvmem_pin_recovery PROPERTIES LABELS cuda RUN_SERIAL TRUE TIMEOUT 180
+                ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:cuda_host_register_fault>;FASTLLM_TEST_PIN_MAX_BYTES=16777216")
+            fastllm_add_checked_test(cuda_qwen4_kvmem_pin_failure cuda_qwen4_kvmem_test
+                "PASS exact QSA host/device storage allocation failure cleanup" 60 --pin-failure)
+            set_tests_properties(cuda_qwen4_kvmem_pin_failure PROPERTIES LABELS cuda RUN_SERIAL TRUE TIMEOUT 60
+                ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:cuda_host_register_fault>;FASTLLM_TEST_PIN_MAX_BYTES=0")
+        endif()
 
         add_executable(cuda_qwen4_confidence_test test/basic/test_cuda_qwen4_confidence.cu)
         target_link_libraries(cuda_qwen4_confidence_test PRIVATE fastllm)
@@ -2195,6 +3663,12 @@ if (UNIT_TEST)
         set_target_properties(cuda_gguf_t8_register_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
         fastllm_add_checked_test(cuda_gguf_t8_register cuda_gguf_t8_register_test "PASS T8 register projections" 600)
         set_tests_properties(cuda_gguf_t8_register PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+
+        add_executable(cuda_gguf_embedding_test test/basic/test_cuda_gguf_embedding.cu)
+        target_link_libraries(cuda_gguf_embedding_test PRIVATE fastllm)
+        set_target_properties(cuda_gguf_embedding_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        fastllm_add_checked_test(cuda_gguf_embedding cuda_gguf_embedding_test "PASS GGUF embedding repeat" 600)
+        set_tests_properties(cuda_gguf_embedding PROPERTIES LABELS cuda RUN_SERIAL TRUE)
 
         add_executable(cuda_gguf_decode_fusions_test test/basic/test_cuda_gguf_decode_fusions.cu)
         target_link_libraries(cuda_gguf_decode_fusions_test PRIVATE fastllm)
@@ -2277,6 +3751,33 @@ if (UNIT_TEST)
         target_include_directories(customAllReduceRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 
         if (UNIX)
+            if (CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0)
+                add_executable(customAllReduceNormRegression test/ops/customAllReduceNormRegression.cu)
+                target_link_libraries(customAllReduceNormRegression PRIVATE fastllm)
+                foreach(norm_ranks IN ITEMS 2 4 6 8)
+                    add_test(NAME custom_all_reduce_norm_${norm_ranks}
+                             COMMAND customAllReduceNormRegression ${norm_ranks})
+                    set_tests_properties(custom_all_reduce_norm_${norm_ranks} PROPERTIES
+                        LABELS "cuda;multigpu" TIMEOUT 180 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+                    add_test(NAME custom_all_gather_norm_${norm_ranks}
+                             COMMAND customAllReduceNormRegression ${norm_ranks} gather)
+                    set_tests_properties(custom_all_gather_norm_${norm_ranks} PROPERTIES
+                        LABELS "cuda;multigpu" TIMEOUT 180 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+                endforeach()
+            endif()
+            add_executable(customAllGatherRegression test/ops/customAllGatherRegression.cu)
+            target_link_libraries(customAllGatherRegression PRIVATE fastllm)
+            foreach(gather_ranks IN ITEMS 2 4 6 8)
+                add_test(NAME custom_all_gather_${gather_ranks}
+                         COMMAND customAllGatherRegression ${gather_ranks})
+                set_tests_properties(custom_all_gather_${gather_ranks} PROPERTIES
+                    LABELS "cuda;multigpu" TIMEOUT 180 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+                add_test(NAME custom_all_reduce_gather_${gather_ranks}
+                         COMMAND customAllGatherRegression ${gather_ranks} joint)
+                set_tests_properties(custom_all_reduce_gather_${gather_ranks} PROPERTIES
+                    LABELS "cuda;multigpu" TIMEOUT 180 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+            endforeach()
+
             add_executable(customArRegistrationRegression test/ops/customArRegistrationRegression.cu)
             target_link_libraries(customArRegistrationRegression PRIVATE fastllm_tools)
             add_test(NAME custom_ar_registration COMMAND customArRegistrationRegression)
@@ -2315,6 +3816,51 @@ if (UNIT_TEST)
         set_tests_properties(qwen4TpMtpCollective PROPERTIES
             LABELS "cuda;multigpu" TIMEOUT 180 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 
+        add_executable(moe16Regression test/ops/moe16Regression.cpp)
+        target_link_libraries(moe16Regression fastllm)
+        target_include_directories(moe16Regression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        add_test(NAME moe16_bf16 COMMAND moe16Regression)
+        add_test(NAME moe16_fp16 COMMAND moe16Regression fp16)
+        set_tests_properties(moe16_bf16 moe16_fp16 PROPERTIES
+            LABELS cuda TIMEOUT 180 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+
+        foreach(component Sampling Gdn Experts Graph Parallel)
+            set(target clover${component}Regression)
+            string(TOLOWER ${component} component_lower)
+            add_executable(${target} test/ops/${target}.cpp)
+            target_link_libraries(${target} fastllm)
+            target_include_directories(${target} PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            add_test(NAME clover_${component_lower} COMMAND ${target})
+            set_tests_properties(clover_${component_lower} PROPERTIES
+                LABELS cuda TIMEOUT 120 SKIP_RETURN_CODE 77)
+            if (NOT component STREQUAL "Sampling")
+                add_test(NAME clover_${component_lower}_fp16 COMMAND ${target} fp16)
+                set_tests_properties(clover_${component_lower}_fp16 PROPERTIES
+                    LABELS cuda TIMEOUT 180 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+            endif()
+        endforeach()
+        set_tests_properties(clover_graph clover_parallel PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+        set_tests_properties(clover_parallel clover_parallel_fp16 PROPERTIES LABELS "cuda;multigpu")
+        add_test(NAME clover_p2p_allreduce COMMAND cloverParallelRegression allreduce)
+        set_tests_properties(clover_p2p_allreduce PROPERTIES
+            LABELS "cuda;multigpu" TIMEOUT 120 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+        add_test(NAME clover_p2p_abort COMMAND cloverParallelRegression abort)
+        set_tests_properties(clover_p2p_abort PROPERTIES
+            LABELS "cuda;multigpu" TIMEOUT 15 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+        add_test(NAME clover_parallel_rank_error COMMAND cloverParallelRegression rank-error)
+        add_test(NAME clover_parallel_tp8 COMMAND cloverParallelRegression bf16 8)
+        set_tests_properties(clover_parallel_rank_error clover_parallel_tp8 PROPERTIES
+            LABELS "cuda;multigpu" TIMEOUT 180 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+
+        if (USE_NUMAS)
+            add_executable(hybridBF16Regression test/ops/hybridBF16Regression.cpp)
+            target_link_libraries(hybridBF16Regression fastllm)
+            target_include_directories(hybridBF16Regression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            add_test(NAME hybrid_bf16 COMMAND hybridBF16Regression)
+            add_test(NAME hybrid_bf16_cache COMMAND hybridBF16Regression 67108864)
+            set_tests_properties(hybrid_bf16 hybrid_bf16_cache PROPERTIES LABELS "cuda;numa" TIMEOUT 180 SKIP_RETURN_CODE 77)
+        endif()
+
         add_executable(bf16MoeRegression test/ops/bf16MoeRegression.cpp)
         target_link_libraries(bf16MoeRegression fastllm)
         target_include_directories(bf16MoeRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
@@ -2330,10 +3876,39 @@ if (UNIT_TEST)
         set_tests_properties(deepseek_v41_ops PROPERTIES LABELS cuda)
 
         add_executable(ncclOddTpRegression test/ops/ncclOddTpRegression.cu)
+        add_executable(parallelRuntimeRegression test/ops/parallelRuntimeRegression.cu)
+        add_executable(deepseekV41AttentionParallelRegression test/ops/deepseekV41AttentionParallelRegression.cpp)
+        target_link_libraries(deepseekV41AttentionParallelRegression fastllm)
+        target_include_directories(deepseekV41AttentionParallelRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        if(UNIX)
+            # Requires the TP fixture and eight otherwise idle GPUs; arguments
+            # select DP topology, KV dtype, batch size and admission layout.
+            add_executable(deepseekV41DsparkBatchRegression test/basic/test_deepseek_v41_dspark_batch.cpp)
+            target_link_libraries(deepseekV41DsparkBatchRegression PRIVATE fastllm_tools fastkv ${CMAKE_DL_LIBS})
+            target_include_directories(deepseekV41DsparkBatchRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        endif()
+        target_link_libraries(parallelRuntimeRegression fastllm)
+        add_test(NAME parallelRuntime COMMAND parallelRuntimeRegression)
+        set_tests_properties(parallelRuntime PROPERTIES LABELS "cuda;multigpu" TIMEOUT 240 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
         target_link_libraries(ncclOddTpRegression fastllm)
         target_include_directories(ncclOddTpRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         add_test(NAME ncclOddTp COMMAND ncclOddTpRegression)
         set_tests_properties(ncclOddTp PROPERTIES LABELS cuda TIMEOUT 180 SKIP_RETURN_CODE 77)
+        add_executable(ncclGatherScatterRegression test/ops/ncclGatherScatterRegression.cu)
+        target_link_libraries(ncclGatherScatterRegression fastllm)
+        target_include_directories(ncclGatherScatterRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        add_test(NAME ncclGatherScatter COMMAND ncclGatherScatterRegression)
+        add_test(NAME ncclGatherFailure COMMAND ncclGatherScatterRegression gather-failure)
+        add_test(NAME ncclScatterFailure COMMAND ncclGatherScatterRegression scatter-failure)
+        set_tests_properties(ncclGatherScatter ncclGatherFailure ncclScatterFailure PROPERTIES
+            LABELS "cuda;multigpu" TIMEOUT 180 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+
+        add_executable(ncclPrefillSubmitRegression test/ops/ncclPrefillSubmitRegression.cu)
+        target_link_libraries(ncclPrefillSubmitRegression PRIVATE fastllm cublas)
+        target_include_directories(ncclPrefillSubmitRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        add_test(NAME ncclPrefillSubmit COMMAND ncclPrefillSubmitRegression)
+        set_tests_properties(ncclPrefillSubmit PROPERTIES
+            LABELS "cuda;multigpu" TIMEOUT 60 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
         if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
             add_executable(ncclInitRegression test/ops/ncclInitRegression.cpp)
             target_link_libraries(ncclInitRegression PRIVATE fastllm ${CMAKE_DL_LIBS})

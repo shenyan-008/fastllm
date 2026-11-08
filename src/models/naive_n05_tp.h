@@ -1,32 +1,70 @@
 #pragma once
 #include "models/naive_n05_flash.h"
+#include "utils/decode_graph.h"
 #ifdef USE_CUDA
 #include "devices/cuda/naive-n05-cuda.cuh"
 
 namespace fastllm {
 struct NaiveN05FlashModel::TargetWorkspace {
-    Data hidden, normed, q, k, v, qkv, packed, attn, projected;
+    Data hidden, normed, q, k, v, qkv, packed, packedIndexer, attn, projected;
     Data routerInput, router, expertIndex, expertScore;
     Data w1, w2, w3, tempInput, tempOutput, moeOutput, moeInputTemp, moeOutputTemp;
-    Data indexQ, indexKey, indexKeyFloat, indexWeights, indices, positions;
+    Data indexQ, indexKey, indexKeyFloat, indexWeights, indices, indexBroadcast, positions;
+    Data indexContextGather, indexContextFull, indexContextExchange;
     Data last, logits, logitsBf16, inputIds, liveKeys;
+    Data sparseQuery, sparseAttention;
     Data denseGate, denseUp, denseDown;
+    std::map<int, Data> features;
     FastllmNaiveDecodeScratch decode;
+    const void *const *cacheTable = nullptr;
+    const unsigned char *cacheMaps = nullptr;
+    int tableRows = 0;
     int capacity = 0;
     std::vector<std::unique_ptr<TargetWorkspace>> sequences;
+    void Pointers(std::vector<void *> &out) const {
+        for (const Data *p : {&hidden, &normed, &q, &k, &v, &qkv, &packed, &packedIndexer,
+                &attn, &projected, &routerInput, &router, &expertIndex, &expertScore,
+                &w1, &w2, &w3, &tempInput, &tempOutput, &moeOutput, &moeInputTemp, &moeOutputTemp,
+                &indexQ, &indexKey, &indexKeyFloat, &indexWeights, &indices, &indexBroadcast,
+                &positions, &indexContextGather, &indexContextFull, &indexContextExchange,
+                &last, &logits, &logitsBf16, &inputIds, &liveKeys, &sparseQuery, &sparseAttention, &denseGate, &denseUp, &denseDown, &decode.indexQuery,
+                &decode.indexScale, &decode.indexScores, &decode.topk, &decode.attentionScores,
+                &decode.attentionPartial, &decode.windowKey, &decode.windowValue})
+            out.push_back(p->isFake ? nullptr : p->cudaData);
+        for (const auto &feature : features) out.push_back(feature.second.cudaData);
+        for (const auto &part : sequences) part->Pointers(out);
+    }
 };
 
 struct NaiveN05FlashModel::TPDecodeState {
     enum Mode { Warm, Prepare, Capture, Replay } mode = Warm;
-    struct Rank {
-        // Own the allocation longer than its input/position/length views.
-        Data inputStorage;
+    struct Storage {
+        // All pre-captured shapes share these allocations. Inputs and the KV
+        // table keep their maximum-batch strides even for smaller graphs.
+        Data inputStorage, cacheTable, cacheMaps, indexScores, indexExchange;
+        std::shared_ptr<void> linearGraphWorkspace;
         std::vector<unsigned char> hostInput;
+        std::vector<void *> hostCache;
+        std::vector<unsigned char> hostMaps;
+        bool cacheDirty = false, mapsDirty = false;
+        int maxRows = 0;
         TargetWorkspace buffers;
-        TargetCapture features;
         Data logitsPartial, logitsCandidates;
-        // Bounded staging for one decode/verify block.
-        Data historyDevice{BFLOAT16}, historyHost{BFLOAT16};
+        std::map<int, Data> features;
+        std::vector<void *> Pointers() const {
+            std::vector<void *> out;
+            for (const Data *p : {&inputStorage, &cacheTable, &cacheMaps, &indexScores,
+                    &indexExchange, &logitsPartial, &logitsCandidates}) out.push_back(p->isFake ? nullptr : p->cudaData);
+            for (const auto &feature : features) out.push_back(feature.second.cudaData);
+            buffers.Pointers(out);
+            return out;
+        }
+    };
+    struct Rank {
+        explicit Rank(std::shared_ptr<Storage> workspace = std::make_shared<Storage>())
+            : storage(std::move(workspace)) {}
+        std::shared_ptr<Storage> storage;
+        TargetCapture features;
         void *graph = nullptr, *exec = nullptr;
         bool ok = true;
         std::vector<void *> communicationPointers;
@@ -34,15 +72,35 @@ struct NaiveN05FlashModel::TPDecodeState {
     std::vector<int> devices;
     std::vector<std::unique_ptr<Rank>> ranks;
     std::vector<void *> cachePointers, reservedPointers;
-    std::vector<int> cacheCapacities;
-    std::vector<int> sequenceRegions, sequenceCapacities;
+    std::vector<int> cacheCapacities, cacheLayouts;
+    std::vector<int> sequenceRegions, sequenceCapacities, sequenceRows;
     uint64_t ncclGeneration = 0;
     int capacity = 0, region = 0, rows = 1;
-    bool verifying = false, collectHidden = false;
+    bool verifying = false, collectHidden = false, dynamicCache = false;
     LogitsSelection selection;
     bool warmed = false, captured = false, disabled = false, active = false;
+    // A failed capture can still execute the successfully warmed verification
+    // kernels eagerly, using the same bounded buffers and dynamic KV bindings.
+    bool preparedEager = false;
     void ClearGraphs();
     ~TPDecodeState();
+};
+struct NaiveN05FlashModel::TPServingState {
+    bool preparing = false, capturing = false, sealed = false;
+    int prepareCapacity = 0;
+    DataType moeType = BFLOAT16, kvType = BFLOAT16;
+    uint64_t generation = 0, cacheEpoch = UINT64_MAX;
+    std::vector<const Data *> requests;
+    std::vector<uint64_t> requestIds;
+    std::vector<int> expectedLengths, capacityLimits;
+    std::vector<int *> cacheLengths, pageLengths;
+    std::vector<void *> cachePointers, pageTables;
+    std::vector<int> cacheCapacities;
+    bool bindingsDirty = false;
+    std::vector<size_t> bindingOrder;
+    size_t boundRowsBeforeCompaction = 0;
+    std::vector<int> batchBuckets;
+    std::map<std::pair<int, int>, std::shared_ptr<TPDecodeState>> graphs;
 };
 }
 #endif

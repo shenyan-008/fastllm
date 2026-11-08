@@ -3,11 +3,15 @@
 //
 
 #include "basellm.h"
+#include "models/mimo_tool_grammar.h"
 #include "utils.h"
 #include "utils/checkpoint_trace.h"
 #include "utils/cuda_cache_budget.h"
 #include "utils/load_stage_timing.h"
 #include "utils/prefix_cache_logging.h"
+#include "utils/inference_trace.h"
+#include "utils/dense_id_set.h"
+#include "utils/paged_prefix_preview.h"
 #include <sstream>
 #include <cstring>
 #include <cstdlib>
@@ -20,6 +24,7 @@
 
 #ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/cudaworkspace.h"
 #endif
 
 namespace fastllm {
@@ -224,6 +229,31 @@ namespace fastllm {
         static bool NeedRepeatPenalty(const GenerationConfig &config) {
             float diff = config.repeat_penalty - 1.0f;
             return diff > 1e-6f || diff < -1e-6f;
+        static void SplitPrefillInput(const Data &input, int start, int count, Data &output) {
+            // Keep host token/position metadata on the host while chunking.
+            // Dispatching Split to GPU0 makes TP workers clone and peer-copy
+            // each chunk, introducing cross-device synchronization before use.
+            if (input.dataDevice == DataDevice::CPU && input.dataType == FLOAT32 &&
+                input.dims.size() == 2 && input.dims[0] == 1 && input.cpuData &&
+                input.strides.size() == 2 && input.strides[1] == 1) {
+                Data view(FLOAT32, {1, count}, DataDevice::CPU,
+                          input.cpuData + (size_t)start * sizeof(float));
+                output.CopyFrom(view);
+            } else {
+                Split(input, 1, start, start + count, output);
+            }
+        }
+
+        static void SetSamplingHistory(LastTokensManager &manager, size_t row,
+                                       const GenerationConfig &config, const LastTokensUnit &history) {
+            if (manager.units.size() <= row) manager.units.resize(row + 1);
+            if (config.NeedsTokenHistory()) {
+                manager.units[row] = history;
+            } else {
+                // Preserve row alignment and last_n for fallback samplers,
+                // without copying unused tree nodes or replacing the queue.
+                manager.units[row].Init(config.last_n);
+            }
         }
 
         static std::vector<float>* CreatePendingResultLogits(const GenerationConfig &config) {
@@ -248,42 +278,65 @@ namespace fastllm {
         }
 
         static void ReleasePagedCachePages(Data &cache, bool clearDims = false) {
-            std::set<std::pair<PagedCacheManager*, int> > releasedPages;
-            auto releaseUnique = [&](Data &pagedCache) {
-                if (ReleaseKvMemCache(pagedCache)) {
-                    return;
+            auto *detail = inference_trace::CurrentDetail();
+            inference_trace::DetailSpan releaseTrace("release.descriptors", detail);
+            // A TP root can mirror a local shard, and views may partially
+            // overlap. Deduplicate by physical pool/page, preserving first-use
+            // release order without allocating a tree node for every page.
+            struct PageMarks {
+                std::vector<uint64_t> words;
+                std::vector<size_t> touched;
+                std::vector<int> pages;
+                void Begin(int count) {
+                    for (size_t word : touched) words[word] = 0;
+                    touched.clear(); pages.clear();
+                    if (words.size() < ((size_t)count + 63) / 64) words.resize(((size_t)count + 63) / 64);
                 }
-                if (!pagedCache.isPagedKVCache || pagedCache.pagedKVCacheData == nullptr ||
-                    pagedCache.pageIndex.empty()) {
-                    return;
+                void Add(int page) {
+                    const size_t word = (size_t)page / 64;
+                    const uint64_t bit = uint64_t(1) << (page % 64);
+                    if (words[word] & bit) return;
+                    if (!words[word]) touched.push_back(word);
+                    words[word] |= bit;
+                    pages.push_back(page);
                 }
-                std::vector<int> uniquePages;
-                for (int page : pagedCache.pageIndex) {
-                    std::pair<PagedCacheManager*, int> key = {pagedCache.pagedKVCacheData, page};
-                    if (releasedPages.insert(key).second) {
-                        uniquePages.push_back(page);
-                    }
-                }
-                if (!uniquePages.empty()) {
-                    pagedCache.pagedKVCacheData->ReleasePageIndices(uniquePages);
-                }
-                pagedCache.pageIndex.clear();
-                pagedCache.lastPageLen = 0;
             };
-            releaseUnique(cache);
-            if (cache.multiDeviceData) {
-                for (auto &it : cache.multiDeviceDatas) {
-                    if (it.second != nullptr) {
-                        releaseUnique(*it.second);
-                        if (clearDims) {
-                            it.second->dims.clear();
-                        }
-                    }
+            static thread_local PageMarks marks;
+            std::vector<Data *> descriptors;
+            descriptors.reserve(1 + cache.multiDeviceDatas.size());
+            descriptors.push_back(&cache);
+            if (cache.multiDeviceData)
+                for (auto &entry : cache.multiDeviceDatas)
+                    if (entry.second) descriptors.push_back(entry.second);
+            std::vector<PagedCacheManager *> pools;
+            pools.reserve(descriptors.size());
+            for (auto *view : descriptors) {
+                if (!ReleaseKvMemCache(*view) && view->isPagedKVCache &&
+                    view->pagedKVCacheData && !view->pageIndex.empty() &&
+                    std::find(pools.begin(), pools.end(), view->pagedKVCacheData) == pools.end())
+                    pools.push_back(view->pagedKVCacheData);
+            }
+            if (detail) {
+                detail->Count("release.descriptor_count", descriptors.size());
+                detail->Count("release.pool_count", pools.size());
+            }
+            for (auto *pool : pools) {
+                releaseTrace.Next("release.deduplicate");
+                marks.Begin(pool->maxPages);
+                for (auto *view : descriptors) {
+                    if (!view->isPagedKVCache || view->pagedKVCacheData != pool) continue;
+                    for (int page : view->pageIndex) marks.Add(page);
                 }
+                if (detail) detail->Count("release.page_count", marks.pages.size());
+                releaseTrace.Next("release.manager");
+                pool->ReleasePageIndices(marks.pages);
+                releaseTrace.Next("release.clear_views");
+                for (auto *view : descriptors)
+                    if (view->isPagedKVCache && view->pagedKVCacheData == pool) {
+                        view->pageIndex.clear(); view->lastPageLen = 0;
+                    }
             }
-            if (clearDims) {
-                cache.dims.clear();
-            }
+            if (clearDims) for (auto *view : descriptors) view->dims.clear();
         }
 
         static bool ToolCallConstraintStartsWith(const std::string &text, const std::string &prefix) {
@@ -634,15 +687,18 @@ namespace fastllm {
     }
 
     int ResponseContextDict::CreateHandle() {
-        locker.lock();
+        std::lock_guard<std::mutex> lock(locker);
+        // Cancelled async fetches may outlive removal. Do not immediately
+        // recycle their handle for the next request (the ABA problem).
         // 0 means "no request" across the codebase (CommitIdentity::Valid()
-        // requires a non-zero requestId; qwen3_5.cpp treats <=0 as unset).
-        // Allocating from 0 made the first request permanently unidentifiable,
-        // so its checkpoint identity was rejected as identity_missing.
-        int newId = 1;
-        while (dicts.find(newId) != dicts.end()) {
-            newId++;
-        }
+        // requires a non-zero requestId; qwen3_5.cpp treats <=0 as unset),
+        // so handles start at 1 and wrap back to 1.
+        int newId;
+        do {
+            if (nextHandle <= 0) nextHandle = 1;
+            newId = nextHandle;
+            nextHandle = nextHandle == INT_MAX ? 1 : nextHandle + 1;
+        } while (dicts.find(newId) != dicts.end());
         dicts[newId] = new ResponseContext();
         dicts[newId]->requestId = (uint64_t)newId;
         // A-3: stable per-request owner lease. ResponseContext is raw new/delete
@@ -656,7 +712,7 @@ namespace fastllm {
             dicts[newId]->nativeGeneration.createdNs = FastllmObservationTimestampNs();
         }
         dicts[newId]->progressLastReport = std::chrono::steady_clock::now();
-        locker.unlock();
+        dicts[newId]->generation = ++nextGeneration;
         return newId;
     }
 
@@ -733,8 +789,9 @@ namespace fastllm {
     }
 
     void ResponseContext::TryRecord(basellm *model) {
-        if (model->kvMemConfig.enabled) return;
-        model->TryRecordResponseContext(this);
+        if (model->kvMemConfig.enabled && !model->SupportsKvMemPrefixCache()) return;
+        if (model->DeferHistoryCacheRestore()) this->TryRecordPagedCache(model);
+        else model->TryRecordResponseContext(this);
     }
 
     void basellm::TryRecordResponseContext(ResponseContext *context) {
@@ -749,13 +806,49 @@ namespace fastllm {
         }
     }
 
+    struct basellm::ToolCallConstraintCache {
+        using Key = std::tuple<std::string, std::string, std::vector<std::string>>;
+        uint64_t vocabularyRevision = 0;
+        bool byteAsChar = false;
+        std::string preTokenizer;
+        std::vector<std::pair<int, std::string>> decodedTokens;
+        std::map<Key, std::vector<int>> states;
+        size_t stateBytes = 0;
+    };
+
     void basellm::PrepareToolCallConstraint(ResponseContext *context, GenerationConfig &generationConfig) {
+        if (context) generationConfig.tool_call_grammar_state = context->generationConfig.tool_call_grammar_state;
         generationConfig.tool_call_generated_text = context ? context->toolCallConstraintGeneratedText : "";
         PrepareToolCallConstraint(generationConfig);
     }
 
     void basellm::PrepareToolCallConstraint(GenerationConfig &generationConfig) {
         generationConfig.tool_call_allowed_token_ids.clear();
+        if (generationConfig.tool_call_grammar) {
+            std::call_once(toolConstraintVocabularyOnce, [&] {
+                AssertInFastLLM(!weight.tokenizer.tokenToStringDict.empty(),
+                    "MiMo tool grammar requires a native tokenizer vocabulary.");
+                auto tokens = std::make_shared<std::vector<std::string>>();
+                for (const auto &entry : weight.tokenizer.tokenToStringDict) {
+                    if (entry.first < 0) continue;
+                    if ((int)tokens->size() <= entry.first) tokens->resize(entry.first + 1);
+                    (*tokens)[entry.first] = weight.tokenizer.DecodeTokens({entry.first});
+                }
+                // The output head can be padded beyond the tokenizer vocabulary.
+                // Empty entries stay forbidden, but the bitset must cover all logits.
+                auto head = weight.weight.find("lm_head.weight");
+                if (head != weight.weight.end() && !head->second.dims.empty())
+                    tokens->resize(std::max(tokens->size(), (size_t)head->second.dims[0]));
+                toolConstraintVocabulary = std::make_shared<MimoToolVocabulary>(std::move(tokens));
+            });
+            std::set<int> stops(eos_token_ids.begin(), eos_token_ids.end());
+            stops.insert(eos_token_id);
+            stops.insert(generationConfig.stop_token_ids.begin(), generationConfig.stop_token_ids.end());
+            generationConfig.tool_call_grammar->Bind(toolConstraintVocabulary, stops);
+            generationConfig.tool_call_token_mask = generationConfig.tool_call_grammar->Mask(
+                generationConfig.tool_call_grammar_state);
+            return;
+        }
         if (!generationConfig.tool_call_name_constraint_enabled &&
             !generationConfig.tool_call_parameter_name_constraint_enabled) {
             return;
@@ -779,25 +872,80 @@ namespace fastllm {
             return;
         }
 
-        std::vector<int> allowedIds;
-        allowedIds.reserve(allowedValues.size() * 4);
         const std::string terminator =
                 generationConfig.tool_call_name_terminator.empty()
                 ? "\"" : generationConfig.tool_call_name_terminator;
-        for (const auto &item : this->weight.tokenizer.tokenToStringDict) {
-            int tokenId = item.first;
-            std::string tokenText = this->weight.tokenizer.DecodeTokens(std::vector<int>{tokenId});
-            if (IsToolCallEnumTokenAllowed(partial, tokenText,
-                                           allowedValues, terminator)) {
-                allowedIds.push_back(tokenId);
+        std::unique_lock<std::mutex> lock(toolCallConstraintCacheMutex, std::defer_lock);
+        ToolCallConstraintCache *cache = nullptr;
+        ToolCallConstraintCache::Key key;
+        if (UseGpuToolCallConstraints()) {
+            lock.lock();
+            auto &tokenizer = weight.tokenizer;
+            if (!toolCallConstraintCache || toolCallConstraintCache->decodedTokens.size() !=
+                    tokenizer.tokenToStringDict.size() ||
+                toolCallConstraintCache->vocabularyRevision != tokenizer.GetVocabularyRevision() ||
+                toolCallConstraintCache->byteAsChar != tokenizer.byteAsChar ||
+                toolCallConstraintCache->preTokenizer != tokenizer.preTokenizer) {
+                toolCallConstraintCache = std::make_shared<ToolCallConstraintCache>();
+                toolCallConstraintCache->vocabularyRevision = tokenizer.GetVocabularyRevision();
+                toolCallConstraintCache->byteAsChar = tokenizer.byteAsChar;
+                toolCallConstraintCache->preTokenizer = tokenizer.preTokenizer;
+                toolCallConstraintCache->decodedTokens.reserve(tokenizer.tokenToStringDict.size());
+                for (const auto &item : tokenizer.tokenToStringDict)
+                    toolCallConstraintCache->decodedTokens.emplace_back(item.first,
+                        tokenizer.DecodeTokens(std::vector<int>{item.first}));
             }
+            cache = toolCallConstraintCache.get();
+            key = std::make_tuple(partial, terminator, allowedValues);
+            auto found = cache->states.find(key);
+            if (found != cache->states.end()) {
+                generationConfig.tool_call_allowed_token_ids = found->second;
+                return;
+            }
+        }
+        std::vector<int> allowedIds;
+        allowedIds.reserve(allowedValues.size() * 4);
+        auto consider = [&](int tokenId, const std::string &tokenText) {
+            if (IsToolCallEnumTokenAllowed(partial, tokenText, allowedValues, terminator))
+                allowedIds.push_back(tokenId);
+        };
+        if (cache) {
+            for (const auto &item : cache->decodedTokens) consider(item.first, item.second);
+        } else {
+            for (const auto &item : weight.tokenizer.tokenToStringDict)
+                consider(item.first, weight.tokenizer.DecodeTokens(std::vector<int>{item.first}));
         }
         std::sort(allowedIds.begin(), allowedIds.end());
         allowedIds.erase(std::unique(allowedIds.begin(), allowedIds.end()), allowedIds.end());
+        if (cache) {
+            size_t bytes = partial.size() + terminator.size() + allowedIds.size() * sizeof(int);
+            for (const auto &name : allowedValues) bytes += name.size() + sizeof(std::string);
+            // Bound request-defined schemas/states; a miss always uses the original matcher.
+            constexpr size_t maxBytes = 8 * 1024 * 1024;
+            if (cache->states.size() >= 512 || cache->stateBytes + bytes > maxBytes) {
+                cache->states.clear();
+                cache->stateBytes = 0;
+            }
+            if (bytes <= maxBytes) {
+                cache->states.emplace(std::move(key), allowedIds);
+                cache->stateBytes += bytes;
+            }
+        }
         generationConfig.tool_call_allowed_token_ids = std::move(allowedIds);
     }
 
+    void basellm::AdvanceToolCallGrammar(GenerationConfig &config, int tokenId) {
+        config.tool_call_grammar_state = config.tool_call_grammar->AdvanceToken(
+            config.tool_call_grammar_state, tokenId);
+        AssertInFastLLM(config.tool_call_grammar_state >= 0, "Invalid MiMo tool grammar transition.");
+        config.tool_call_token_mask.reset();
+    }
+
     void basellm::UpdateToolCallConstraintState(ResponseContext *context, int tokenId) {
+        if (context && context->generationConfig.tool_call_grammar && tokenId >= 0) {
+            AdvanceToolCallGrammar(context->generationConfig, tokenId);
+            return;
+        }
         if (context == nullptr ||
             (!context->generationConfig.tool_call_name_constraint_enabled &&
              !context->generationConfig.tool_call_parameter_name_constraint_enabled) ||
@@ -898,8 +1046,12 @@ namespace fastllm {
     }
 
     void ResponseContext::TryRecordPagedCache(basellm *model) {
-        if (model->kvMemConfig.enabled) return;
+        auto *detail = inference_trace::CurrentDetail();
+        inference_trace::DetailSpan recordTrace("record.model_history", detail);
+        if (model->kvMemConfig.enabled && !model->SupportsKvMemPrefixCache()) return;
+        if (model->DeferHistoryCacheRestore()) model->TryRecordResponseContext(this);
         if (!CanUsePagedPrefixCache()) return;
+        recordTrace.Next("record.descriptor_scan");
         bool hasLinearAttentionCache = false;
         bool hasBoundedAttentionCache = false;
         for (int i = 0; i < (int)this->pastKeyValues.size(); i++) {
@@ -979,6 +1131,9 @@ namespace fastllm {
         CheckpointTrace("record_producer_events_done");
         const bool recordOptFast = RecordOptFastEnabled();
         SharedPageHashes sharedPageHashes;
+        recordTrace.Next("record.paged_publish");
+        std::map<int, std::vector<uint64_t>> recordHashes;
+        std::vector<PagedCacheBatchExecutor::Publication> publications;
         std::function<void(Data&)> recordPagedCache = [&](Data &cache) {
             if (cache.multiDeviceData && !cache.multiDeviceDatas.empty()) {
                 bool recordedLocal = false;
@@ -994,38 +1149,56 @@ namespace fastllm {
             }
             if (cache.pagedKVCacheData != nullptr && !cache.pageIndex.empty() &&
                 cache.pagedKVCacheData->type == PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE) {
-                if (this->multimodalInput.empty()) {
-                    if (recordOptFast) {
-                        // RECORDOPT: the text range is the same for every
-                        // manager of this checkpoint, so hash it once. The
-                        // manager validates the hashes and falls back to its
-                        // inline computation if anything differs.
-                        PagedCacheManager *manager = cache.pagedKVCacheData;
-                        const PagedCacheManager::PageHashes *hashes = sharedPageHashes.Get(
-                            this->allTokens, manager->pageLen,
-                            manager->onRecordPage || manager->onRecyclePage);
-                        manager->RecordRangePrehashed(this->allTokens.data(),
-                                                      this->allTokens.size(),
-                                                      cache.pageIndex, nullptr, *hashes);
-                    } else {
-                        cache.pagedKVCacheData->Record(this->allTokens, cache.pageIndex);
-                    }
+                PagedCacheManager *recordManager = cache.pagedKVCacheData;
+                const bool ledgerManager = recordManager->onRecordPage || recordManager->onRecyclePage;
+                if (this->multimodalInput.empty() && !ledgerManager && !recordOptFast) {
+                    // Text pages of a manager without a page ledger: publish the same page
+                    // hashes in parallel after the scan (upstream batch path). A ledger needs
+                    // token-based records and owner registration, handled below.
+                    inference_trace::DetailSpan descriptorTrace("record.page_copy_hash", detail);
+                    auto pages = cache.pageIndex;
+                    if (cache.lastPageLen < cache.pageLen) pages.pop_back();
+                    const int pageLen = cache.pagedKVCacheData->pageLen;
+                    auto &hashes = recordHashes[pageLen];
+                    const int count = std::min(this->allTokens.size() / pageLen, pages.size());
+                    for (int i = hashes.size(); i < count; ++i)
+                        hashes.push_back(PagedCacheManager::HashTokenPage(this->allTokens.data() + i * pageLen, pageLen));
+                    if (detail) detail->Count("record.page_count", pages.size());
+                    publications.push_back({cache.pagedKVCacheData, &hashes, std::move(pages)});
                 } else {
-                    // Do not publish uncomputed prompt tokens during a chunked prefill.
-                    const int length = std::min((int)this->allTokens.size(), pagedCacheTokenLen(cache));
-                    std::vector<int> committed(this->allTokens.begin(), this->allTokens.begin() + length);
-                    cache.pagedKVCacheData->Record(committed, cache.pageIndex, PrefixCachePageKeys());
-                }
-                // A-3: capture the owning request at the moment its pages are
-                // published, never later at eviction time.
-                if (model != nullptr && this->pagedPageOwnerLease &&
-                    this->pagedPageOwnerLease->generation != 0) {
-                    PagedCacheManager::RecycleRequestIdentity owner;
-                    owner.requestId = this->requestId;
-                    owner.requestGeneration = this->pagedPageOwnerLease->generation;
-                    owner.ownerLease = this->pagedPageOwnerLease;
-                    model->RegisterPagedPageOwners(cache.pagedKVCacheData,
-                                                   cache.pageIndex, owner);
+                    if (this->multimodalInput.empty()) {
+                        if (recordOptFast) {
+                            // RECORDOPT: the text range is the same for every
+                            // manager of this checkpoint, so hash it once. The
+                            // manager validates the hashes and falls back to its
+                            // inline computation if anything differs.
+                            PagedCacheManager *manager = cache.pagedKVCacheData;
+                            const PagedCacheManager::PageHashes *hashes = sharedPageHashes.Get(
+                                this->allTokens, manager->pageLen,
+                                manager->onRecordPage || manager->onRecyclePage);
+                            manager->RecordRangePrehashed(this->allTokens.data(),
+                                                          this->allTokens.size(),
+                                                          cache.pageIndex, nullptr, *hashes);
+                        } else {
+                            cache.pagedKVCacheData->Record(this->allTokens, cache.pageIndex);
+                        }
+                    } else {
+                        // Do not publish uncomputed prompt tokens during a chunked prefill.
+                        const int length = std::min((int)this->allTokens.size(), pagedCacheTokenLen(cache));
+                        std::vector<int> committed(this->allTokens.begin(), this->allTokens.begin() + length);
+                        cache.pagedKVCacheData->Record(committed, cache.pageIndex, PrefixCachePageKeys());
+                    }
+                    // A-3: capture the owning request at the moment its pages are
+                    // published, never later at eviction time.
+                    if (model != nullptr && this->pagedPageOwnerLease &&
+                        this->pagedPageOwnerLease->generation != 0) {
+                        PagedCacheManager::RecycleRequestIdentity owner;
+                        owner.requestId = this->requestId;
+                        owner.requestGeneration = this->pagedPageOwnerLease->generation;
+                        owner.ownerLease = this->pagedPageOwnerLease;
+                        model->RegisterPagedPageOwners(cache.pagedKVCacheData,
+                                                       cache.pageIndex, owner);
+                    }
                 }
             }
         };
@@ -1044,6 +1217,9 @@ namespace fastllm {
             CheckpointTrace("record_layer_done", i);
         }
         CheckpointTrace("record_end", (long long)this->allTokens.size());
+        // Hashes are complete and stable before workers access them. Each
+        // manager retains its lock, page-generation checks and publication LRU.
+        model->pagedCacheExecutor.Publish(publications, GetThreads());
     }
 
     PagedCacheManager* basellm::GetPagedKVCacheManager(int layerIndex, bool isKey) const {
@@ -1218,6 +1394,7 @@ namespace fastllm {
     }
 
     void basellm::ShutdownRuntime() {
+        StopPD();
         {
             std::lock_guard<std::mutex> guard(dictLocker);
             this->isFree = true;
@@ -1656,6 +1833,430 @@ namespace fastllm {
             generationConfig, lastTokens, logits);
     }
 
+    // Manager topology is stable while one scheduling pass holds dictLocker.
+    // Enumerate/deduplicate it once for all waiting prompts in that pass.
+    struct ResidentPrefixManagers {
+        bool initialized = false;
+        PagedCacheManager *probe = nullptr;
+        std::vector<PagedCacheManager *> managers;
+        void Init(basellm *model) {
+            if (initialized) return;
+            initialized = true;
+            for (int li = 0; li < model->block_cnt && !probe; ++li) {
+                if (model->GetKVCacheRetainedTokens(li) >= 0) continue;
+                for (auto &ref : model->GetPagedKVCacheManagers(li, true))
+                    if (ref.second) { probe = ref.second; break; }
+            }
+            const bool unboundedOnly = probe != nullptr;
+            if (!probe) for (auto &ref : model->GetPagedKVCacheManagers(model->kvCacheId, true))
+                if (ref.second) { probe = ref.second; break; }
+            if (!probe || probe->pageLen <= 0) return;
+            std::unordered_set<PagedCacheManager *> queried{probe};
+            managers.push_back(probe);
+            for (int li = 0; li < model->block_cnt; ++li) {
+                if (unboundedOnly && model->GetKVCacheRetainedTokens(li) >= 0) continue;
+                for (int part = 0; part < 2; ++part)
+                    for (auto &ref : model->GetPagedKVCacheManagers(li, part == 0))
+                        if (ref.second && ref.second->pageLen == probe->pageLen && queried.insert(ref.second).second)
+                            managers.push_back(ref.second);
+            }
+        }
+    };
+
+    // Preview without restoring KV or companion state. References and endpoint
+    // generations are checked afresh; only topology and immutable paths are reused.
+    static int PreviewResidentPrefix(basellm *model, ResponseContext *ctx,
+                                     PagedCacheManager *budgetManager, std::vector<int> &unreferenced,
+                                     ResidentPrefixManagers &plan, PagedPrefixPreviewExecutor &executor) {
+        auto *detail = inference_trace::CurrentDetail();
+        inference_trace::DetailSpan previewTrace("preview.reset", detail);
+        if (detail) detail->Count("preview.query_tokens", ctx->currentTokens.size());
+        unreferenced.clear();
+        if (!model->DeferHistoryCacheRestore() || ctx->cacheLen || !ctx->multimodalInput.empty() ||
+            (model->kvMemConfig.enabled && !model->SupportsKvMemPrefixCache()) ||
+            ctx->intParams.count("paged_prefix_restore_disabled")) return 0;
+        if (!ctx->prefillPreview) ctx->prefillPreview.reset(new PrefillPrefixPreview());
+        auto &preview = *ctx->prefillPreview;
+        preview.Reset(ctx->currentTokens);
+        previewTrace.Next("preview.managers");
+        plan.Init(model);
+        auto *probe = plan.probe;
+        int length = 0;
+        if (probe && probe->pageLen > 0) {
+            previewTrace.Next("preview.page_hashes");
+            const auto &hashes = preview.Hashes(probe->pageLen);
+            if (detail) detail->Count("preview.manager_count", plan.managers.size());
+            previewTrace.Next("preview.trie_queries");
+            int pages = probe->PreviewPrefix(hashes, preview.matches[probe]);
+            // A full prompt match must leave at least one token for logits.
+            if ((size_t)pages * probe->pageLen >= ctx->currentTokens.size()) --pages;
+            pages = executor.Query(plan.managers, hashes, preview.matches, pages, GetThreads());
+            if (pages > 0) {
+                previewTrace.Next("preview.model_history");
+                length = model->PreviewPagedPrefixCacheExtra(ctx, pages * probe->pageLen, preview);
+                previewTrace.Next("preview.reclaimable_pages");
+                length = std::max(0, std::min(length, pages * probe->pageLen)) / probe->pageLen * probe->pageLen;
+                if (length && budgetManager) {
+                    if (budgetManager->pageLen != probe->pageLen ||
+                        std::find(plan.managers.begin(), plan.managers.end(), budgetManager) == plan.managers.end() ||
+                        !budgetManager->PreviewUnreferencedPrefixPages(preview.matches[budgetManager],
+                            length / probe->pageLen, unreferenced, preview.budgetPath)) length = 0;
+                }
+            }
+        }
+        return std::max(0, std::min(length, (int)ctx->currentTokens.size() - 1));
+    }
+
+    // Both schedulers restore the same page references and model-specific
+    // companion state. Called while scheduling is locked, between forwards.
+    static PagedCacheManager *RestoreResidentPrefixImpl(basellm *model, ResponseContext *ctx) {
+        if ((model->kvMemConfig.enabled && !model->SupportsKvMemPrefixCache()) || !ctx->multimodalInput.empty() || ctx->cacheLen != 0 ||
+            ctx->intParams.count("paged_prefix_restore_disabled")) return nullptr;
+        PagedCacheManager *probeManager = nullptr;
+        bool queryUnboundedLayersOnly = false;
+        for (int li = 0; li < model->block_cnt && probeManager == nullptr; li++) {
+            if (model->GetKVCacheRetainedTokens(li) >= 0) {
+                continue;
+            }
+            auto refs = model->GetPagedKVCacheManagers(li, true);
+            for (auto &ref : refs) {
+                if (ref.second != nullptr) {
+                    probeManager = ref.second;
+                    queryUnboundedLayersOnly = true;
+                    break;
+                }
+            }
+        }
+        if (probeManager == nullptr) {
+            auto probeRefs = model->GetPagedKVCacheManagers(
+                model->kvCacheId, true);
+            for (auto &ref : probeRefs) {
+                if (ref.second != nullptr) {
+                    probeManager = ref.second;
+                    break;
+                }
+            }
+        }
+        if (probeManager != nullptr) {
+            if (!ctx->prefillPreview) ctx->prefillPreview = std::make_unique<PrefillPrefixPreview>();
+            auto &preview = *ctx->prefillPreview;
+            preview.Reset(ctx->currentTokens);
+            std::map<PagedCacheManager*, std::vector<int> > queriedPages;
+            // vLLM prepare_load / SGLang inc_lock_ref: lookup and protection are
+            // atomic with eviction (a background SSD promotion can allocate).
+            // The lookup references are dropped when this restore returns; the
+            // request takes its own references through Pick below.
+            struct QueryLeases {
+                decltype(queriedPages) &pages;
+                ~QueryLeases() {
+                    for (auto &entry : pages) entry.first->ReleasePageIndices(entry.second);
+                }
+            } queryLeases{queriedPages};
+            auto queryManager = [&](PagedCacheManager *manager) -> std::vector<int>& {
+                auto it = queriedPages.find(manager);
+                if (it == queriedPages.end()) {
+                    std::vector<int> pages;
+                    manager->QueryPrefix(preview.Hashes(manager->pageLen), preview.matches[manager], pages, true);
+                    it = queriedPages.insert(std::make_pair(manager, std::move(pages))).first;
+                }
+                return it->second;
+            };
+
+            int minCachedPages = (int)queryManager(probeManager).size();
+            if (minCachedPages > 0) {
+                for (int li = 0; li < model->block_cnt; li++) {
+                    if (queryUnboundedLayersOnly &&
+                        model->GetKVCacheRetainedTokens(li) >= 0) {
+                        continue;
+                    }
+                    for (int keyFlag = 0; keyFlag < 2; keyFlag++) {
+                        bool isKey = keyFlag == 0;
+                        auto refs = model->GetPagedKVCacheManagers(li, isKey);
+                        for (auto &ref : refs) {
+                            PagedCacheManager *manager = ref.second;
+                            if (manager == nullptr || manager->pageLen != probeManager->pageLen) {
+                                continue;
+                            }
+                            minCachedPages = std::min(minCachedPages,
+                                    (int)queryManager(manager).size());
+                        }
+                    }
+                }
+            }
+
+            if (minCachedPages > 0) {
+                int cachedLen = minCachedPages * probeManager->pageLen;
+                if (cachedLen >= (int)ctx->currentTokens.size()) {
+                    minCachedPages--;
+                }
+            }
+            if (minCachedPages > 0) {
+                int cachedLen = minCachedPages * probeManager->pageLen;
+                int extraCachedLen = model->QueryPagedPrefixCacheExtra(ctx, cachedLen);
+                extraCachedLen = std::max(0, std::min(extraCachedLen, cachedLen));
+                minCachedPages = extraCachedLen / probeManager->pageLen;
+            }
+            if (minCachedPages > 0) {
+                int cachedLen = minCachedPages * probeManager->pageLen;
+                auto managerDevice = [](PagedCacheManager *manager) {
+                    if (manager == nullptr) {
+                        return -1;
+                    }
+                    Data *managerData = (Data*)manager;
+                    if (managerData->dataDeviceIds.empty()) {
+                        return -1;
+                    }
+                    return managerData->dataDeviceIds[0];
+                };
+                auto restoreOne = [&](Data &cache,
+                                      PagedCacheManager *manager,
+                                      const std::vector<int> &pages) {
+                    if (manager == nullptr || (int)pages.size() < minCachedPages) {
+                        return;
+                    }
+                    Data *managerData = (Data*)manager;
+                    if (managerData->dims.size() < 4) {
+                        return;
+                    }
+                    // Model-specific extra state may have
+                    // restored a bounded fallback tail before
+                    // this generic full-prefix restore. Drop
+                    // that cache-owned reference before
+                    // replacing its page chain; the snapshot
+                    // keeps its own independent references.
+                    if (cache.isPagedKVCache &&
+                        cache.pagedKVCacheData != nullptr &&
+                        !cache.pageIndex.empty()) {
+                        cache.pagedKVCacheData->ReleasePageIndices(
+                            cache.pageIndex);
+                        cache.pageIndex.clear();
+                        cache.lastPageLen = 0;
+                    }
+                    cache.isKVCache = true;
+                    cache.isPagedKVCache = true;
+                    cache.pagedKVCacheData = manager;
+                    cache.pageLen = manager->pageLen;
+                    cache.pageIndex.assign(pages.begin(), pages.begin() + minCachedPages);
+                    manager->Pick(cache.pageIndex);
+                    cache.lastPageLen = manager->pageLen;
+                    cache.dataType = managerData->dataType;
+                    cache.UpdateUnitSize();
+                    cache.dataDevice = managerData->dataDevice;
+                    cache.dataDeviceIds = managerData->dataDeviceIds;
+                    int numHeads = managerData->dims[2];
+                    int headDim = managerData->dims[3];
+                    cache.Resize({numHeads, minCachedPages * manager->pageLen, headDim});
+                };
+
+                struct PagedCacheRestorePlan {
+                    Data *cache = nullptr;
+                    bool multiDevice = false;
+                    std::vector<std::pair<int, PagedCacheManager*> > refs;
+                };
+                std::vector<PagedCacheRestorePlan> restorePlans;
+                auto buildRestorePlan = [&](Data &cache,
+                                            const std::vector<std::pair<int, PagedCacheManager*> > &refs,
+                                            bool required) -> bool {
+                    std::vector<std::pair<int, PagedCacheManager*> > validRefs;
+                    for (auto ref : refs) {
+                        if (ref.second == nullptr || ref.second->pageLen != probeManager->pageLen) {
+                            continue;
+                        }
+                        Data *managerData = (Data*)ref.second;
+                        if (managerData->dims.size() < 4) {
+                            continue;
+                        }
+                        if ((int)queryManager(ref.second).size() < minCachedPages) {
+                            continue;
+                        }
+                        validRefs.push_back(ref);
+                    }
+                    if (validRefs.empty()) {
+                        return !required;
+                    }
+
+                    bool restoreAsMultiDevice =
+                        cache.multiDeviceData ||
+                        !cache.multiDeviceDatas.empty() ||
+                        refs.size() > 1;
+                    if (!restoreAsMultiDevice) {
+                        restorePlans.push_back(
+                            {&cache, false, std::move(validRefs)});
+                        return true;
+                    }
+
+                    // TP cache restore is collective. Restoring only the
+                    // ranks whose trie entries survived would leave the root
+                    // metadata describing a subset while stale local caches
+                    // and page references remain on the other ranks. Keep the
+                    // model-specific fallback state unless every expected
+                    // device can be restored together.
+                    if (validRefs.size() != refs.size()) {
+                        return !required;
+                    }
+                    std::set<int> restoreDevices;
+                    for (auto &ref : validRefs) {
+                        int device = ref.first >= 0
+                            ? ref.first : managerDevice(ref.second);
+                        if (device < 0 || !restoreDevices.insert(device).second) {
+                            return !required;
+                        }
+                        ref.first = device;
+                    }
+                    std::set<int> currentDevices;
+                    for (auto &it : cache.multiDeviceDatas) {
+                        if (it.second != nullptr) {
+                            currentDevices.insert(it.first);
+                        }
+                    }
+                    if (currentDevices.empty()) {
+                        for (int device : cache.dataDeviceIds) {
+                            if (device >= 0) {
+                                currentDevices.insert(device);
+                            }
+                        }
+                    }
+                    if (!currentDevices.empty() &&
+                        currentDevices != restoreDevices) {
+                        return !required;
+                    }
+
+                    restorePlans.push_back(
+                        {&cache, true, std::move(validRefs)});
+                    return true;
+                };
+
+                bool restorePlanReady = true;
+                for (int li = 0; li < model->block_cnt; li++) {
+                    auto &kvFirst = ctx->pastKeyValues[li].first;
+                    auto &kvSecond = ctx->pastKeyValues[li].second;
+                    bool unbounded = queryUnboundedLayersOnly &&
+                        model->GetKVCacheRetainedTokens(li) < 0;
+                    restorePlanReady =
+                        buildRestorePlan(
+                            kvFirst,
+                            model->GetPagedKVCacheManagers(li, true),
+                            unbounded && !kvFirst.isLinearAttention) &&
+                        restorePlanReady;
+                    restorePlanReady =
+                        buildRestorePlan(
+                            kvSecond,
+                            model->GetPagedKVCacheManagers(li, false),
+                            unbounded && !kvSecond.isLinearAttention) &&
+                        restorePlanReady;
+                }
+
+                auto applyRestorePlan = [&](PagedCacheRestorePlan &plan) -> bool {
+                    if (plan.cache == nullptr || plan.refs.empty()) {
+                        return false;
+                    }
+                    Data &cache = *plan.cache;
+                    if (!plan.multiDevice) {
+                        restoreOne(cache, plan.refs[0].second,
+                                   queryManager(plan.refs[0].second));
+                        return true;
+                    }
+
+                    cache.multiDeviceData = true;
+                    cache.dataDevice = DataDevice::CUDA;
+                    cache.dataDeviceIds.clear();
+                    cache.isKVCache = true;
+                    cache.isPagedKVCache = true;
+                    Data *firstLocal = nullptr;
+                    for (auto &ref : plan.refs) {
+                        int device = ref.first;
+                        cache.dataDeviceIds.push_back(device);
+                        Data *managerData = (Data*)ref.second;
+                        Data *&local = cache.multiDeviceDatas[device];
+                        if (local == nullptr) {
+                            local = new Data(managerData->dataType);
+                            local->SetKVCache();
+                            local->cacheUid = cache.cacheUid;
+                        }
+                        restoreOne(*local, ref.second, queryManager(ref.second));
+                        if (firstLocal == nullptr) {
+                            firstLocal = local;
+                        }
+                    }
+                    if (firstLocal == nullptr) {
+                        return false;
+                    }
+                    cache.dataType = firstLocal->dataType;
+                    cache.UpdateUnitSize();
+                    cache.cudaData = nullptr;
+                    cache.pageLen = firstLocal->pageLen;
+                    cache.pageIndex = firstLocal->pageIndex;
+                    cache.lastPageLen = firstLocal->lastPageLen;
+                    cache.pagedKVCacheData = firstLocal->pagedKVCacheData;
+                    cache.dims = firstLocal->dims;
+                    return true;
+                };
+
+                bool restoredPrefix = false;
+                if (restorePlanReady &&
+                    model->RestorePagedPrefixCacheExtra(ctx, cachedLen)) {
+                    restoredPrefix = true;
+                    for (auto &plan : restorePlans) {
+                        if (!applyRestorePlan(plan)) {
+                            restoredPrefix = false;
+                            break;
+                        }
+                    }
+                }
+
+                if (restoredPrefix) {
+                    ctx->currentTokens.erase(
+                        ctx->currentTokens.begin(),
+                        ctx->currentTokens.begin() + cachedLen);
+                    ctx->cacheLen = cachedLen;
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                    model->OnPersistentPrefixRestored(ctx);
+#endif
+                } else {
+                    // A prefix hit is useful only when its
+                    // complete model state can be restored.
+                    // Drop any model-specific partial state
+                    // and let this request prefill normally.
+                    for (auto &kv : ctx->pastKeyValues) {
+                        ReleasePagedCachePages(kv.first, true);
+                        ReleasePagedCachePages(kv.second, true);
+                    }
+                    ctx->cacheLen = 0;
+                    ctx->intParams["paged_prefix_restore_disabled"] = 1;
+                }
+            }
+        }
+        return probeManager;
+    }
+
+    static PagedCacheManager *RestoreResidentPrefix(basellm *model, ResponseContext *ctx) {
+#ifdef USE_CUDA
+        try {
+#endif
+            return RestoreResidentPrefixImpl(model, ctx);
+#ifdef USE_CUDA
+        } catch (const CudaWorkspaceExhausted &error) {
+            // Prefix restoration runs before Forward's allocation guard. Keep
+            // partial state owned by this failed request until normal removal;
+            // no other request or rank may consume it in a forward.
+            fprintf(stderr, "[Fastllm] Prefix restore failed: %s\n", error.what());
+            ctx->isEnding = true;
+            ctx->error = ResponseContextErrorPromptTooLong;
+            model->dictCV.notify_all();
+            return nullptr;
+        }
+#endif
+    }
+
+    static void RestoreDeferredHistory(basellm *model, ResponseContext *ctx) {
+        if (ctx->cacheLen == 0 && ctx->multimodalInput.empty() && model->DeferHistoryCacheRestore() &&
+            !ctx->intParams.count("deferred_history_checked")) {
+            ctx->intParams["deferred_history_checked"] = 1;
+            if (model->TryRestoreHistoryCache(ctx->currentTokens, ctx->cacheLen))
+                model->OnResponseContextCreated(ctx);
+        }
+    }
+
     void basellm::NewMainLoop() {
         RunNewMainLoop(false);
     }
@@ -1785,7 +2386,7 @@ namespace fastllm {
         auto collectDecodePageNeeds =
                 [&](const std::vector<ResponseContext*> &contexts) -> std::map<PagedCacheManager*, int> {
             std::map<PagedCacheManager*, int> needs;
-            if (model->kvMemConfig.enabled) return needs;
+            if (model->kvMemConfig.enabled && !model->SupportsKvMemPrefixCache()) return needs;
             bool representativeCachesKnown = true;
             for (auto *ctx : contexts) {
                 if (ctx == nullptr || model->kvCacheId < 0 ||
@@ -1909,7 +2510,7 @@ namespace fastllm {
 
         auto collectPrefillPageNeeds = [&](ResponseContext *ctx, int appendTokens) -> PageNeedState {
             PageNeedState state;
-            if (model->kvMemConfig.enabled) return state;
+            if (model->kvMemConfig.enabled && !model->SupportsKvMemPrefixCache()) return state;
             if (ctx == nullptr || appendTokens <= 0) {
                 return state;
             }
@@ -1965,8 +2566,8 @@ namespace fastllm {
 
         auto *pcm = model->GetPagedKVCacheManager(model->kvCacheId, true);
         if (model->kvMemConfig.enabled) {
-            maxTotalLens = model->kvMemConfig.maxTokens;
-            maxBatch = 1;
+            maxTotalLens = model->SupportsKvMemBatch() ? model->tokensLimit : model->kvMemConfig.maxTokens;
+            if (!model->SupportsKvMemBatch()) maxBatch = 1;
         } else if (pcm != nullptr) {
             totalPages = pcm->maxPages;
             pageLen = pcm->pageLen;
@@ -2028,10 +2629,9 @@ namespace fastllm {
                    "(full idle burst, decode interleave enabled).\n",
                    activePrefillTokenLimit);
         }
+        LastTokensManager tokensManager;
+        tokensManager.units.reserve(std::max(1, maxBatch));
         while (true) {
-            if (model->isFree) {
-                break;
-            }
             std::vector <Data*> attentionMasks;
             std::vector <Data*> positionIds;
             std::vector <Data*> ownedAttentionMasks;
@@ -2041,7 +2641,6 @@ namespace fastllm {
             std::vector <int> seqLens;
             std::vector <int> handles;
             std::vector <GenerationConfig> generationConfigs;
-            LastTokensManager tokensManager;
             std::vector <ResponseContext*> tokenContexts;
             std::vector <std::vector <float>* > logits;
             std::vector <float> decodePositionValues;
@@ -2071,12 +2670,16 @@ namespace fastllm {
             diagnosticDictWait.Finish();
             RequestDiagnosticBatchOperation diagnosticSelect(RequestDiagnosticHandlesForModel(model),
                 "scheduler_select", RequestDiagnosticResource("model.dictLocker", &model->dictLocker).c_str());
+            // Pair the shutdown check with the condition variable's lock so
+            // its notification cannot be lost before an idle wait.
+            if (model->isFree) break;
             auto &forwardLocker = model->forwardLocker;
 
             // 单次遍历：处理abort、释放isEnding的KV cache、统计alive、构建orders、检测hasPrefill
             std::vector <int> abortHandles;
             int busyPages = 0, currentActivate = 0;
             bool hasPrefill = false;
+            bool pendingPD = false;
             struct DecodeOrder {
                 int sortKey;
                 int handle;
@@ -2097,12 +2700,18 @@ namespace fastllm {
                     continue;
                 }
                 if (it.second->isEnding) {
+                    it.second->pdPending.reset();
+                    model->OnResponseContextFinished(it.second);
                     for (int i = 0; i < model->block_cnt; i++) {
                         auto &kvFirst = it.second->pastKeyValues[i].first;
                         auto &kvSecond = it.second->pastKeyValues[i].second;
                         ReleasePagedCachePages(kvFirst);
                         ReleasePagedCachePages(kvSecond);
                     }
+                    continue;
+                }
+                if (!model->PollPD(it.second)) {
+                    pendingPD |= bool(it.second->pdPending);
                     continue;
                 }
                 if (it.second->preTokens > 0) {
@@ -2282,330 +2891,18 @@ namespace fastllm {
 
                     if (isPrompt) {
 #if defined(FASTLLM_DISK_PREFIX_CACHE)
-                        // kvMemConfig 模式独占 KV 管理，不做分页/持久前缀缓存；
-                        // 与本文件其余 kvMemConfig 门控及 qwen3_5.cpp 的
-                        // tryRestorePrefixCache 守卫保持一致。
+                        // kvMemConfig owns KV management exclusively and never uses the
+                        // paged/persistent prefix cache (same gate as qwen3_5.cpp).
                         if (!model->kvMemConfig.enabled) {
                             model->PreparePersistentPrefixCache(ctx);
                             if (model->PersistentPrefixRestorePending(ctx)) continue;
                         }
 #endif
-                        if (!model->kvMemConfig.enabled && ctx->cacheLen == 0 && ctx->CanUsePagedPrefixCache() &&
-                            ctx->intParams.find("paged_prefix_restore_disabled") ==
-                                ctx->intParams.end()) {
-                            PagedCacheManager *probeManager = nullptr;
-                            bool queryUnboundedLayersOnly = false;
-                            for (int li = 0; li < model->block_cnt && probeManager == nullptr; li++) {
-                                if (model->GetKVCacheRetainedTokens(li) >= 0) {
-                                    continue;
-                                }
-                                auto refs = model->GetPagedKVCacheManagers(li, true);
-                                for (auto &ref : refs) {
-                                    if (ref.second != nullptr) {
-                                        probeManager = ref.second;
-                                        queryUnboundedLayersOnly = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (probeManager == nullptr) {
-                                auto probeRefs = model->GetPagedKVCacheManagers(
-                                    model->kvCacheId, true);
-                                for (auto &ref : probeRefs) {
-                                    if (ref.second != nullptr) {
-                                        probeManager = ref.second;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (probeManager != nullptr) {
-                                std::map<PagedCacheManager*, std::vector<int> > queriedPages;
-                                struct QueryLeases {
-                                    decltype(queriedPages) &pages;
-                                    ~QueryLeases() {
-                                        for (auto &entry : pages) entry.first->ReleasePageIndices(entry.second);
-                                    }
-                                } queryLeases{queriedPages};
-                                auto queryManager = [&](PagedCacheManager *manager) -> std::vector<int>& {
-                                    auto it = queriedPages.find(manager);
-                                    if (it == queriedPages.end()) {
-                                        std::vector<int> pages;
-                                        manager->Query(ctx->currentTokens, pages, ctx->PrefixCachePageKeys(), nullptr, true);
-                                        it = queriedPages.insert(std::make_pair(manager, std::move(pages))).first;
-                                    }
-                                    return it->second;
-                                };
-
-                                int minCachedPages = (int)queryManager(probeManager).size();
-                                if (minCachedPages > 0) {
-                                    for (int li = 0; li < model->block_cnt; li++) {
-                                        if (queryUnboundedLayersOnly &&
-                                            model->GetKVCacheRetainedTokens(li) >= 0) {
-                                            continue;
-                                        }
-                                        for (int keyFlag = 0; keyFlag < 2; keyFlag++) {
-                                            bool isKey = keyFlag == 0;
-                                            auto refs = model->GetPagedKVCacheManagers(li, isKey);
-                                            for (auto &ref : refs) {
-                                                PagedCacheManager *manager = ref.second;
-                                                if (manager == nullptr || manager->pageLen != probeManager->pageLen) {
-                                                    continue;
-                                                }
-                                                minCachedPages = std::min(minCachedPages,
-                                                        (int)queryManager(manager).size());
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if (minCachedPages > 0) {
-                                    int cachedLen = minCachedPages * probeManager->pageLen;
-                                    if (cachedLen >= (int)ctx->currentTokens.size()) {
-                                        minCachedPages--;
-                                        cachedLen = minCachedPages * probeManager->pageLen;
-                                    }
-                                }
-                                if (minCachedPages > 0) {
-                                    int cachedLen = minCachedPages * probeManager->pageLen;
-                                    int extraCachedLen = model->QueryPagedPrefixCacheExtra(ctx, cachedLen);
-                                    extraCachedLen = std::max(0, std::min(extraCachedLen, cachedLen));
-                                    minCachedPages = extraCachedLen / probeManager->pageLen;
-                                }
-                                if (minCachedPages > 0) {
-                                    int cachedLen = minCachedPages * probeManager->pageLen;
-                                    auto managerDevice = [](PagedCacheManager *manager) {
-                                        if (manager == nullptr) {
-                                            return -1;
-                                        }
-                                        Data *managerData = (Data*)manager;
-                                        if (managerData->dataDeviceIds.empty()) {
-                                            return -1;
-                                        }
-                                        return managerData->dataDeviceIds[0];
-                                    };
-                                    auto restoreOne = [&](Data &cache,
-                                                          PagedCacheManager *manager,
-                                                          const std::vector<int> &pages) {
-                                        if (manager == nullptr || (int)pages.size() < minCachedPages) {
-                                            return;
-                                        }
-                                        Data *managerData = (Data*)manager;
-                                        if (managerData->dims.size() < 4) {
-                                            return;
-                                        }
-                                        // Model-specific extra state may have
-                                        // restored a bounded fallback tail before
-                                        // this generic full-prefix restore. Drop
-                                        // that cache-owned reference before
-                                        // replacing its page chain; the snapshot
-                                        // keeps its own independent references.
-                                        if (cache.isPagedKVCache &&
-                                            cache.pagedKVCacheData != nullptr &&
-                                            !cache.pageIndex.empty()) {
-                                            cache.pagedKVCacheData->ReleasePageIndices(
-                                                cache.pageIndex);
-                                            cache.pageIndex.clear();
-                                            cache.lastPageLen = 0;
-                                        }
-                                        cache.isKVCache = true;
-                                        cache.isPagedKVCache = true;
-                                        cache.pagedKVCacheData = manager;
-                                        cache.pageLen = manager->pageLen;
-                                        cache.pageIndex.assign(pages.begin(), pages.begin() + minCachedPages);
-                                        manager->Pick(cache.pageIndex);
-                                        cache.lastPageLen = manager->pageLen;
-                                        cache.dataType = managerData->dataType;
-                                        cache.UpdateUnitSize();
-                                        cache.dataDevice = managerData->dataDevice;
-                                        cache.dataDeviceIds = managerData->dataDeviceIds;
-                                        int numHeads = managerData->dims[2];
-                                        int headDim = managerData->dims[3];
-                                        cache.Resize({numHeads, minCachedPages * manager->pageLen, headDim});
-                                    };
-
-                                    struct PagedCacheRestorePlan {
-                                        Data *cache = nullptr;
-                                        bool multiDevice = false;
-                                        std::vector<std::pair<int, PagedCacheManager*> > refs;
-                                    };
-                                    std::vector<PagedCacheRestorePlan> restorePlans;
-                                    auto buildRestorePlan = [&](Data &cache,
-                                                                const std::vector<std::pair<int, PagedCacheManager*> > &refs,
-                                                                bool required) -> bool {
-                                        std::vector<std::pair<int, PagedCacheManager*> > validRefs;
-                                        for (auto ref : refs) {
-                                            if (ref.second == nullptr || ref.second->pageLen != probeManager->pageLen) {
-                                                continue;
-                                            }
-                                            Data *managerData = (Data*)ref.second;
-                                            if (managerData->dims.size() < 4) {
-                                                continue;
-                                            }
-                                            if ((int)queryManager(ref.second).size() < minCachedPages) {
-                                                continue;
-                                            }
-                                            validRefs.push_back(ref);
-                                        }
-                                        if (validRefs.empty()) {
-                                            return !required;
-                                        }
-
-                                        bool restoreAsMultiDevice =
-                                            cache.multiDeviceData ||
-                                            !cache.multiDeviceDatas.empty() ||
-                                            refs.size() > 1;
-                                        if (!restoreAsMultiDevice) {
-                                            restorePlans.push_back(
-                                                {&cache, false, std::move(validRefs)});
-                                            return true;
-                                        }
-
-                                        // TP cache restore is collective. Restoring only the
-                                        // ranks whose trie entries survived would leave the root
-                                        // metadata describing a subset while stale local caches
-                                        // and page references remain on the other ranks. Keep the
-                                        // model-specific fallback state unless every expected
-                                        // device can be restored together.
-                                        if (validRefs.size() != refs.size()) {
-                                            return !required;
-                                        }
-                                        std::set<int> restoreDevices;
-                                        for (auto &ref : validRefs) {
-                                            int device = ref.first >= 0
-                                                ? ref.first : managerDevice(ref.second);
-                                            if (device < 0 || !restoreDevices.insert(device).second) {
-                                                return !required;
-                                            }
-                                            ref.first = device;
-                                        }
-                                        std::set<int> currentDevices;
-                                        for (auto &it : cache.multiDeviceDatas) {
-                                            if (it.second != nullptr) {
-                                                currentDevices.insert(it.first);
-                                            }
-                                        }
-                                        if (currentDevices.empty()) {
-                                            for (int device : cache.dataDeviceIds) {
-                                                if (device >= 0) {
-                                                    currentDevices.insert(device);
-                                                }
-                                            }
-                                        }
-                                        if (!currentDevices.empty() &&
-                                            currentDevices != restoreDevices) {
-                                            return !required;
-                                        }
-
-                                        restorePlans.push_back(
-                                            {&cache, true, std::move(validRefs)});
-                                        return true;
-                                    };
-
-                                    bool restorePlanReady = true;
-                                    for (int li = 0; li < model->block_cnt; li++) {
-                                        auto &kvFirst = ctx->pastKeyValues[li].first;
-                                        auto &kvSecond = ctx->pastKeyValues[li].second;
-                                        bool unbounded = queryUnboundedLayersOnly &&
-                                            model->GetKVCacheRetainedTokens(li) < 0;
-                                        restorePlanReady =
-                                            buildRestorePlan(
-                                                kvFirst,
-                                                model->GetPagedKVCacheManagers(li, true),
-                                                unbounded && !kvFirst.isLinearAttention) &&
-                                            restorePlanReady;
-                                        restorePlanReady =
-                                            buildRestorePlan(
-                                                kvSecond,
-                                                model->GetPagedKVCacheManagers(li, false),
-                                                unbounded && !kvSecond.isLinearAttention) &&
-                                            restorePlanReady;
-                                    }
-
-                                    auto applyRestorePlan = [&](PagedCacheRestorePlan &plan) -> bool {
-                                        if (plan.cache == nullptr || plan.refs.empty()) {
-                                            return false;
-                                        }
-                                        Data &cache = *plan.cache;
-                                        if (!plan.multiDevice) {
-                                            restoreOne(cache, plan.refs[0].second,
-                                                       queryManager(plan.refs[0].second));
-                                            return true;
-                                        }
-
-                                        cache.multiDeviceData = true;
-                                        cache.dataDevice = DataDevice::CUDA;
-                                        cache.dataDeviceIds.clear();
-                                        cache.isKVCache = true;
-                                        cache.isPagedKVCache = true;
-                                        Data *firstLocal = nullptr;
-                                        for (auto &ref : plan.refs) {
-                                            int device = ref.first;
-                                            cache.dataDeviceIds.push_back(device);
-                                            Data *managerData = (Data*)ref.second;
-                                            Data *&local = cache.multiDeviceDatas[device];
-                                            if (local == nullptr) {
-                                                local = new Data(managerData->dataType);
-                                                local->SetKVCache();
-                                                local->cacheUid = cache.cacheUid;
-                                            }
-                                            restoreOne(*local, ref.second, queryManager(ref.second));
-                                            if (firstLocal == nullptr) {
-                                                firstLocal = local;
-                                            }
-                                        }
-                                        if (firstLocal == nullptr) {
-                                            return false;
-                                        }
-                                        cache.dataType = firstLocal->dataType;
-                                        cache.UpdateUnitSize();
-                                        cache.cudaData = nullptr;
-                                        cache.pageLen = firstLocal->pageLen;
-                                        cache.pageIndex = firstLocal->pageIndex;
-                                        cache.lastPageLen = firstLocal->lastPageLen;
-                                        cache.pagedKVCacheData = firstLocal->pagedKVCacheData;
-                                        cache.dims = firstLocal->dims;
-                                        return true;
-                                    };
-
-                                    bool restoredPrefix = false;
-                                    if (restorePlanReady &&
-                                        model->RestorePagedPrefixCacheExtra(ctx, cachedLen)) {
-                                        restoredPrefix = true;
-                                        for (auto &plan : restorePlans) {
-                                            if (!applyRestorePlan(plan)) {
-                                                restoredPrefix = false;
-                                                break;
-                                            }
-                                        }
-                                    }
-
-                                    if (restoredPrefix) {
-                                        ctx->currentTokens.erase(
-                                            ctx->currentTokens.begin(),
-                                            ctx->currentTokens.begin() + cachedLen);
-                                        ctx->cacheLen = cachedLen;
-#if defined(FASTLLM_DISK_PREFIX_CACHE)
-                                        model->OnPersistentPrefixRestored(ctx);
-#endif
-                                    } else {
-                                        // A prefix hit is useful only when its
-                                        // complete model state can be restored.
-                                        // Drop any model-specific partial state
-                                        // and let this request prefill normally.
-                                        for (auto &kv : ctx->pastKeyValues) {
-                                            ReleasePagedCachePages(kv.first, true);
-                                            ReleasePagedCachePages(kv.second, true);
-                                        }
-                                        ctx->cacheLen = 0;
-                                        ctx->intParams["paged_prefix_restore_disabled"] = 1;
-                                    }
-                                    {
-                                        std::lock_guard<std::mutex> guard(probeManager->pageIndexLocker);
-                                        curBusyPages = probeManager->maxPages - probeManager->FreePageCount() + pendingNewPages;
-                                    }
-                                }
-                            }
+                        if (auto *manager = RestoreResidentPrefix(model, ctx)) {
+                            std::lock_guard<std::mutex> guard(manager->pageIndexLocker);
+                            curBusyPages = manager->maxPages - manager->FreePageCount() + pendingNewPages;
                         }
+                        if (ctx->isEnding) continue;
 
                         // currentActivate already includes every pending
                         // prefill selected earlier in this pass.  Adding
@@ -2614,6 +2911,8 @@ namespace fastllm {
                         if (currentActivate >= maxBatch) {
                             continue;
                         }
+
+                        RestoreDeferredHistory(model, ctx);
 
                         int thisLen = (int)ctx->currentTokens.size();
                         int thisPages = (thisLen + pageLen - 1) / pageLen;
@@ -2665,7 +2964,7 @@ namespace fastllm {
 
                     generationConfigs.push_back(ctx->generationConfig);
                     model->PrepareToolCallConstraint(ctx, generationConfigs.back());
-                    bool ctxNeedRepeatPenalty = NeedRepeatPenalty(generationConfigs.back());
+                    bool ctxNeedRepeatPenalty = generationConfigs.back().NeedsTokenHistory();
                     selectedNeedLastTokens |= ctxNeedRepeatPenalty ||
                                               (generationConfigs.back().output_logits &&
                                                !generationConfigs.back().IsSimpleGreedy()) ||
@@ -2761,10 +3060,13 @@ namespace fastllm {
             }
 
             if (selectedNeedLastTokens) {
-                tokensManager.units.reserve(tokenContexts.size());
-                for (auto *ctx : tokenContexts) {
-                    tokensManager.units.push_back(ctx->tokens);
+                tokensManager.units.resize(tokenContexts.size());
+                for (size_t row = 0; row < tokenContexts.size(); ++row) {
+                    SetSamplingHistory(tokensManager, row, generationConfigs[row], tokenContexts[row]->tokens);
                 }
+            } else {
+                // Keep the existing empty-history fast path for GPU sampling.
+                tokensManager.units.clear();
             }
 
             // Decode阶段：检查空闲分页是否足够，不够时释放资源
@@ -2924,7 +3226,7 @@ namespace fastllm {
                                tokensManager, logits[0], chunkedPrefillToken)) {
                     ret = {chunkedPrefillToken};
                 } else if (seqLens.size() == 1 && (seqLens[0] > prefillChunkSize ||
-                           (model->kvMemConfig.enabled && seqLens[0] > 1))) {
+                           (model->kvMemConfig.enabled && !model->SupportsKvMemBatch() && seqLens[0] > 1))) {
                     int len = seqLens[0];
                     std::vector <std::pair <Data, Data> > *pastKeyValue1;
                     dictLocker.lock();
@@ -2934,12 +3236,12 @@ namespace fastllm {
                     for (int st = 0; st < len; ) {
                         int curLen = std::min(prefillChunkSize, len - st);
                         // Retrieve with the final prompt query before sampling.
-                        if (model->kvMemConfig.enabled && curLen > 1 && st + curLen == len) {
+                        if (model->kvMemConfig.enabled && !model->SupportsKvMemBatch() && curLen > 1 && st + curLen == len) {
                             --curLen;
                         }
                         auto chunkStartTime = std::chrono::system_clock::now();
                         Data curInput, curPositionIds;
-                        Split(inputIds, 1, st, st + curLen, curInput);
+                        SplitPrefillInput(inputIds, st, curLen, curInput);
                         {
                             curPositionIds.dataType = positionIds[0]->dataType;
                             curPositionIds.Resize({1, curLen});
@@ -3091,54 +3393,58 @@ namespace fastllm {
                         continue;
                     }
                     int curRet = ret[i];
-                    if (curRet == model->eos_token_id || model->eos_token_ids.find(curRet) != model->eos_token_ids.end()) {
-                        ctx->isEnding = true;
-                        ctx->TryRecordPagedCache(model);
-                        FastllmEvent("output", ctx->requestId, "native_generation_finished",
-                                     "reason=eos output_tokens=%d", ctx->curTokens);
-                        // printf("[Handle %d] Finished. Reason: eos token (token_id=%d), total tokens: %d.\n", handles[i], curRet, it.second->curTokens);
-                    } else {
-                        auto itStopTk = ctx->generationConfig.stop_token_ids.find(curRet);
-                        if (itStopTk != ctx->generationConfig.stop_token_ids.end()) {
+                    // The first committed token of a prompt step is the prompt
+                    // commit; pending speculative tokens popped below are decode.
+                    bool commitPrompt = nativePrompt;
+                    do {
+                        if (curRet == model->eos_token_id || model->eos_token_ids.find(curRet) != model->eos_token_ids.end()) {
                             ctx->isEnding = true;
                             ctx->TryRecordPagedCache(model);
                             FastllmEvent("output", ctx->requestId, "native_generation_finished",
-                                         "reason=stop output_tokens=%d", ctx->curTokens);
-                            // printf("[Handle %d] Finished. Reason: stop token (token_id=%d), total tokens: %d.\n", handles[i], curRet, it.second->curTokens);
-                        }
-                    }
-                    if (ctx->isEnding == false) {
-                        model->UpdateToolCallConstraintState(ctx, curRet);
-                        if (ctx->currentTokens.size() == 1) {
-                            ctx->currentTokens[0] = curRet;
+                                         "reason=eos output_tokens=%d", ctx->curTokens);
                         } else {
-                            ctx->currentTokens.assign(1, curRet);
+                            auto itStopTk = ctx->generationConfig.stop_token_ids.find(curRet);
+                            if (itStopTk != ctx->generationConfig.stop_token_ids.end()) {
+                                ctx->isEnding = true;
+                                ctx->TryRecordPagedCache(model);
+                                FastllmEvent("output", ctx->requestId, "native_generation_finished",
+                                             "reason=stop output_tokens=%d", ctx->curTokens);
+                            }
                         }
-                        ctx->resultTokenQueue.push(curRet);
-                        QueueGeneratedResultLogits(ctx, logits, i);
-                        ctx->allTokens.push_back(curRet);
-                        if (NeedRepeatPenalty(ctx->generationConfig)) {
-                            ctx->tokens.Push(curRet);
+                        if (ctx->isEnding == false) {
+                            model->UpdateToolCallConstraintState(ctx, curRet);
+                            if (ctx->currentTokens.size() == 1) {
+                                ctx->currentTokens[0] = curRet;
+                            } else {
+                                ctx->currentTokens.assign(1, curRet);
+                            }
+                            ctx->resultTokenQueue.push(curRet);
+                            QueueGeneratedResultLogits(ctx, logits, i);
+                            ctx->allTokens.push_back(curRet);
+                            if (ctx->generationConfig.NeedsTokenHistory()) {
+                                ctx->tokens.Push(curRet);
+                            }
+                            ctx->curTokens++;
+                            RecordRequestNativeCommit(ctx, commitPrompt);
+                            commitPrompt = false;
+                            if (ctx->curTokens == ctx->generationConfig.output_token_limit) {
+                                ctx->isEnding = true;
+                                ctx->TryRecordPagedCache(model);
+                                FastllmEvent("output", ctx->requestId, "native_generation_finished",
+                                             "reason=output_limit output_tokens=%d", ctx->curTokens);
+                            } else if ((maxTotalLens > 0 && (int)ctx->allTokens.size() >= maxTotalLens) ||
+                                       ctx->allTokens.size() >= model->max_positions) {
+                                ctx->isEnding = true;
+                                ctx->TryRecordPagedCache(model);
+                                FastllmEvent("output", ctx->requestId, "native_generation_finished",
+                                             "reason=context_limit output_tokens=%d", ctx->curTokens);
+                            }
                         }
-                        ctx->curTokens++;
-                        RecordRequestNativeCommit(ctx, nativePrompt);
-                        if (ctx->curTokens == ctx->generationConfig.output_token_limit) {
-                            ctx->isEnding = true;
-                            ctx->TryRecordPagedCache(model);
-                            FastllmEvent("output", ctx->requestId, "native_generation_finished",
-                                         "reason=output_limit output_tokens=%d", ctx->curTokens);
-                            // printf("[Handle %d] Finished. Reason: output token limit reached (curTokens=%d, limit=%d).\n",
-                                   // handles[i], it.second->curTokens, it.second->generationConfig.output_token_limit);
-                        } else if ((maxTotalLens > 0 && (int)ctx->allTokens.size() >= maxTotalLens) ||
-                                   ctx->allTokens.size() >= model->max_positions) {
-                            ctx->isEnding = true;
-                            ctx->TryRecordPagedCache(model);
-                            FastllmEvent("output", ctx->requestId, "native_generation_finished",
-                                         "reason=context_limit output_tokens=%d", ctx->curTokens);
-                            // printf("[Handle %d] Finished. Reason: max positions reached (allTokens=%d, max_positions=%d).\n",
-                                   //handles[i], (int)it.second->allTokens.size(), model->max_positions);
-                        }
-                    }
+                        if (ctx->isEnding || !model->PopPendingResponseToken(ctx, curRet, curRet)) break;
+                        ++ctx->intParams["index"];
+                        ++ctx->preTokens;
+                        if (model->verbose) ++genTokens;
+                    } while (true);
                     RecordRequestNativeStep(ctx, nativePrompt, false, nativePrompt ? seqLens[i] : 0,
                                             nativeStepBeginNs, nativeStepEndNs,
                                             singleContext == ctx ? ctx->nativeGeneration.visionElapsedNs - nativeVisionBeforeNs : 0);
@@ -3161,7 +3467,7 @@ namespace fastllm {
                 diagnosticSelect.Finish();
                 RequestDiagnosticBatchOperation diagnosticWait(RequestDiagnosticHandlesForModel(model),
                     "scheduler_condition_wait", "model.dictCV");
-                if (!orders.empty()) {
+                if (!orders.empty() || pendingPD) {
                     model->dictCV.wait_for(dictLocker, std::chrono::milliseconds(10));
                 } else {
                     model->dictCV.wait(dictLocker);
@@ -3271,29 +3577,64 @@ namespace fastllm {
                     auto lastRecordTime = std::chrono::system_clock::now();
                     long long genTokens = 0;
                     const bool printProfile = GetFastllmEnv().printProfile;
+                    const bool traceInference = inference_trace::Enabled();
+                    // Naive uses the base one-token position convention. Keep
+                    // scalar views alive across steps; prefill and other models
+                    // still go through their virtual input builder.
+                    const bool fastDecodeInput = model->model_struct == "naive_n05_flash";
+                    std::vector<float> decodePositions(fastDecodeInput ? maxBatch : 0);
+                    std::vector<Data> decodePositionIds;
+                    if (fastDecodeInput) decodePositionIds.reserve(maxBatch);
+                    const bool batchPrefill = maxBatch > 1 && model->SupportsPrefillBatching() &&
+                                              model->prefillBatchPolicy.targetTokens > 0;
+                    const bool fixedKvSlots = model->kvMemConfig.enabled && model->SupportsKvMemBatch();
+                    const bool sharedKvPool = model->SupportsSharedPagedKVPool();
+                    const int maxPromptTokens = model->max_positions - (sharedKvPool ? 1 : 0);
+                    const int prefillChunk = model->GetChunkedPrefillSize();
+                    const int prefillBatchLimit = model->GetBatchedPrefillTokenLimit();
+                    // Keep empty per-request history slots for sampling fallbacks,
+                    // without allocating and destroying their queues every token.
+                    LastTokensManager tokensManager;
+                    tokensManager.units.reserve(maxBatch);
+                    DenseIdSet<> protectedPages;
+                    PagedPrefixPreviewExecutor prefixPreviewExecutor;
                     while (true) {
-                        if (model->isFree) {
-                            break;
-                        }
+                        std::unique_ptr<inference_trace::Step> trace;
+                        if (traceInference) trace.reset(new inference_trace::Step());
                         std::vector <Data*> attentionMasks;
                         std::vector <Data*> positionIds;
+                        std::vector <Data*> ownedPositionIds;
                         std::vector <std::pair <Data*, Data*> > pastKeyValues;
                         std::vector <float> ids;
                         std::vector <int> seqLens;
                         int prefillTokens = 0;
                         std::vector <int> handles;
                         std::vector <GenerationConfig> generationConfigs;
-                        LastTokensManager tokensManager;
                         std::vector <std::vector <float>* > logits;
 
                         RequestDiagnosticBatchOperation diagnosticDictWait(RequestDiagnosticHandlesForModel(model),
                             "scheduler_dict_lock_wait", RequestDiagnosticResource("model.dictLocker", &model->dictLocker).c_str());
+                        attentionMasks.reserve(maxBatch);
+                        positionIds.reserve(maxBatch);
+                        pastKeyValues.reserve((size_t)maxBatch * model->block_cnt);
+                        ids.reserve(maxBatch);
+                        seqLens.reserve(maxBatch);
+                        handles.reserve(maxBatch);
+                        generationConfigs.reserve(maxBatch);
+                        logits.reserve(maxBatch);
+
+                        if (trace) trace->Mark("allocation_ms");
                         std::unique_lock<std::mutex> dictLocker(model->dictLocker);
                         diagnosticDictWait.Finish();
                         RequestDiagnosticBatchOperation diagnosticSelect(RequestDiagnosticHandlesForModel(model),
                             "scheduler_select", RequestDiagnosticResource("model.dictLocker", &model->dictLocker).c_str());
+                        if (trace) trace->Mark("dict_lock_ms");
+                        if (model->isFree) break;
                         auto &forwardLocker = model->forwardLocker;
 
+                        inference_trace::DetailRegion retireRegion("retire_requests");
+                        auto *detail = inference_trace::CurrentDetail();
+                        if (detail) detail->Count("requests_scanned", model->responseContextDict.dicts.size());
                         // 首先把已经abort的请求删除掉
                         std::set <int> abortHandles;
                         for (auto &it: model->responseContextDict.dicts) {
@@ -3302,12 +3643,28 @@ namespace fastllm {
                                 abortHandles.insert(it.first);
                             }
                         }
+                        if (detail) detail->Count("aborted", abortHandles.size());
                         for (auto &it : abortHandles) {
+                            inference_trace::DetailSpan removeTrace("remove_context", detail);
                             model->RemoveResponseContext(it);
                         }
 
+                        std::set<int> waitingPD;
+                        for (auto &entry : model->responseContextDict.dicts) {
+                            if (!entry.second->isEnding && !model->PollPD(entry.second) && entry.second->pdPending)
+                                waitingPD.insert(entry.first);
+                        }
+                        for (auto &entry : model->responseContextDict.dicts)
+                            if (entry.second->isEnding) {
+                                if (detail) detail->Count("finished");
+                                inference_trace::DetailSpan finishedTrace("finish_context", detail);
+                                entry.second->pdPending.reset();
+                                model->OnResponseContextFinished(entry.second);
+                            }
+                        retireRegion.Stop();
+                        if (trace) trace->Mark("retire_requests_ms");
+
                         int limit = maxTotalLens;
-                        int promptLimit = model->promptLimit;
 
                         // A TP root may expose only a non-owning cache view.
                         // Ask the model for its pool instead of interpreting
@@ -3321,7 +3678,10 @@ namespace fastllm {
                             ? std::min(((long long)limit + pageLen - 1) / pageLen,
                                        (long long)pagedManager->maxPages) * pageLen
                             : 0;
-                        auto allocatedTokens = [](const Data &cache) -> long long {
+                        auto allocatedTokens = [](const Data &root) -> long long {
+                            const Data &cache = root.multiDeviceData && !root.multiDeviceDatas.empty() &&
+                                root.multiDeviceDatas.begin()->second->isPagedKVCache
+                                ? *root.multiDeviceDatas.begin()->second : root;
                             if (cache.isPagedKVCache) {
                                 return (long long)cache.pageIndex.size() * cache.pageLen;
                             }
@@ -3330,13 +3690,16 @@ namespace fastllm {
                         long long lenSum = 0;
                         int currentActivate = 0;
                         for (auto &it: model->responseContextDict.dicts) {
-                            if (it.second->pastKeyValues[model->kvCacheId].first.expansionDims.size() > 0) {
+                            if (allocatedTokens(it.second->pastKeyValues[model->kvCacheId].first) > 0) {
                                 const Data &cache = it.second->pastKeyValues[model->kvCacheId].first;
                                 lenSum += allocatedTokens(cache);
                                 currentActivate++;
                             }
                         }
                         auto reservePagedAppend = [&](const Data &cache, int append) {
+                            // Shared KV pools reserve growth through the requested
+                            // output limit at admission, using physical pages.
+                            if (sharedKvPool) return true;
                             const long long length = cache.dims.size() > 1 ? cache.dims[1] : 0;
                             const long long required = (length + append + pageLen - 1) / pageLen * pageLen;
                             const long long additional = std::max(0LL, required - allocatedTokens(cache));
@@ -3344,36 +3707,245 @@ namespace fastllm {
                             lenSum += additional;
                             return true;
                         };
-                        std::vector <std::pair <int, int> > orders;
-                        for (auto &it : model->responseContextDict.dicts) {
-                            orders.push_back(std::make_pair(-(int)it.second->currentTokens.size(), it.first));
+                        // Count free/reclaimable physical pages once, not every
+                        // request's logical prefix. Shared prefixes may make
+                        // the sum of request lengths much larger than the pool.
+                        auto freePagedPages = [&]() -> long long {
+                            std::lock_guard<std::mutex> guard(pagedManager->pageIndexLocker);
+                            return pagedManager->FreePageCount();
+                        };
+                        auto remainingPages = [&](ResponseContext *ctx) -> long long {
+                            const Data &root = ctx->pastKeyValues[model->kvCacheId].first;
+                            const Data &cache = root.multiDeviceData && !root.multiDeviceDatas.empty()
+                                ? *root.multiDeviceDatas.begin()->second : root;
+                            long long end = model->max_positions;
+                            const int output = ctx->generationConfig.output_token_limit;
+                            if (output > 0)
+                                end = std::min(end, (long long)ctx->allTokens.size() +
+                                                   output - ctx->curTokens);
+                            // The final sampled token does not need its own KV.
+                            const long long pages = (std::max(0LL, end - 1) + pageLen - 1) / pageLen;
+                            long long extra = std::max(0LL, pages - allocatedTokens(root) / pageLen);
+                            if (cache.isPagedKVCache && !cache.pageIndex.empty() &&
+                                cache.dims.size() > 1 && cache.dims[1] % pageLen) {
+                                std::lock_guard<std::mutex> guard(cache.pagedKVCacheData->pageIndexLocker);
+                                extra += cache.pagedKVCacheData->pageRefCount[cache.pageIndex.back()] > 1;
+                            }
+                            return extra;
+                        };
+                        long long reservedPages = 0;
+                        int activeDecode = 0;
+                        if (batchPrefill || sharedKvPool) for (auto &entry : model->responseContextDict.dicts) {
+                            auto *ctx = entry.second;
+                            if (!ctx->isEnding && ctx->curTokens > 0) {
+                                if (sharedKvPool) reservedPages += remainingPages(ctx);
+                                ++activeDecode;
+                            }
                         }
-                        sort(orders.begin(), orders.end());
+                        auto releasePendingPrefix = [&](ResponseContext *ctx) {
+                            if (!ctx->cacheLen) return;
+                            model->OnResponseContextRemoved(ctx);
+                            for (auto &kv : ctx->pastKeyValues) {
+                                ReleasePagedCachePages(kv.first, true);
+                                ReleasePagedCachePages(kv.second, true);
+                            }
+                            ctx->currentTokens = ctx->allTokens;
+                            ctx->cacheLen = ctx->preTokens = 0;
+                            ctx->intParams.clear();
+                            model->OnResponseContextCreated(ctx);
+                        };
+                        auto reserveSharedRequest = [&](ResponseContext *ctx) {
+                            const long long needed = remainingPages(ctx);
+                            if (reservedPages + needed > freePagedPages()) {
+                                // A waiting cache hit must not pin otherwise
+                                // reclaimable pages needed by active decoders.
+                                releasePendingPrefix(ctx);
+                                return false;
+                            }
+                            reservedPages += needed;
+                            return true;
+                        };
+                        struct ScheduleOrder {
+                            int first, second;
+                            ResponseContext *context;
+                            bool operator<(const ScheduleOrder &other) const {
+                                return first != other.first ? first < other.first : second < other.second;
+                            }
+                        };
+                        std::vector<ScheduleOrder> orders;
+                        orders.reserve(model->responseContextDict.dicts.size());
+                        bool hasPrefillRequests = false;
+                        for (auto &it : model->responseContextDict.dicts) {
+                            if (waitingPD.count(it.first)) continue;
+                            hasPrefillRequests |= it.second->curTokens == 0;
+                            orders.push_back({-(int)it.second->currentTokens.size(), it.first, it.second});
+                        }
+                        // Without prefill requests the admission comparator reduces
+                        // to pair ordering; avoid a map lookup on every comparison.
+                        if (batchPrefill && hasPrefillRequests) {
+                            // Preserve admission order while gathering. Restoring a
+                            // prefix shortens currentTokens; sorting by that length
+                            // would otherwise keep pinning new requests' KV pages.
+                            std::sort(orders.begin(), orders.end(), [&](const auto &a, const auto &b) {
+                                // dictLocker pins request lifetimes throughout scheduling.
+                                // Sort the captured pointers without O(log N) map lookups
+                                // for both sides of every comparator invocation.
+                                auto *left = a.context;
+                                auto *right = b.context;
+                                const bool lp = left->curTokens == 0, rp = right->curTokens == 0;
+                                if (lp != rp) return lp;
+                                if (lp && left->queuedAt != right->queuedAt) return left->queuedAt < right->queuedAt;
+                                return a < b;
+                            });
+                        } else sort(orders.begin(), orders.end());
 
+                        if (trace) trace->Mark("schedule_scan_ms");
+                        std::set<int> plannedPrefills;
+                        bool deferPrefill = false;
+                        if (batchPrefill) {
+                            inference_trace::DetailRegion previewRegion("prefill_preview");
+                            const auto &policy = model->prefillBatchPolicy;
+                            currentActivate = activeDecode;
+                            int slots = std::max(0, maxBatch - activeDecode);
+                            if (policy.maxRequests > 0) slots = std::min(slots, policy.maxRequests);
+                            long long pendingTokens = 0;
+                            int candidates = 0;
+                            bool capacityLimited = false;
+                            auto oldest = PrefillBatchPolicy::Clock::time_point::max();
+                            // Idle/low-load/zero-wait paths go straight to actual
+                            // admission. Preview never owns KV or request slots.
+                            if (policy.maxWaitMs > 0 && activeDecode >= std::max(1, policy.minDecodeRequests)) {
+                                long long previewReserved = reservedPages;
+                                const long long available = sharedKvPool ? freePagedPages() : 0;
+                                protectedPages.Reset(sharedKvPool ? pagedManager->maxPages : 0);
+                                ResidentPrefixManagers previewManagers;
+                                for (auto &order : orders) {
+                                    auto *ctx = model->responseContextDict.dicts.at(order.second);
+                                    if (ctx->isEnding || ctx->curTokens != 0) continue;
+                                    if (ctx->cacheLen + ctx->currentTokens.size() > (size_t)maxTotalLens ||
+                                        ctx->cacheLen + ctx->currentTokens.size() > (size_t)maxPromptTokens) continue;
+                                    if (candidates >= slots) { capacityLimited = true; break; }
+                                    std::vector<int> unreferenced;
+                                    const int prefix = PreviewResidentPrefix(model, ctx,
+                                        sharedKvPool ? pagedManager : nullptr, unreferenced, previewManagers,
+                                        prefixPreviewExecutor);
+                                    const int count = (int)ctx->currentTokens.size() - prefix;
+                                    const bool single = count > prefillChunk || !ctx->multimodalInput.empty();
+                                    if (candidates && (single || pendingTokens + count > prefillBatchLimit)) {
+                                        capacityLimited = true;
+                                        break;
+                                    }
+                                    if (sharedKvPool) {
+                                        inference_trace::DetailSpan capacityTrace("capacity_and_dedup", detail);
+                                        if (detail) detail->Count("unreferenced_pages", unreferenced.size());
+                                        long long pins = 0;
+                                        for (int page : unreferenced) pins += !protectedPages.Contains(page);
+                                        const long long growth = std::max(0LL, remainingPages(ctx) - prefix / pageLen);
+                                        if (previewReserved + growth + pins > available) {
+                                            capacityLimited = true;
+                                            break;
+                                        }
+                                        previewReserved += growth + pins;
+                                        for (int page : unreferenced) protectedPages.Insert(page);
+                                    }
+                                    ++candidates;
+                                    pendingTokens += std::min(count, prefillChunk);
+                                    oldest = std::min(oldest, ctx->queuedAt);
+                                    // A long request occupies the entire chunked forward path.
+                                    capacityLimited |= single;
+                                    if (single || pendingTokens >= policy.targetTokens ||
+                                        (policy.targetRequests > 0 && candidates >= policy.targetRequests)) break;
+                                }
+                                capacityLimited |= candidates >= slots;
+                            }
+                            const char *reason = policy.Decide(pendingTokens, candidates, activeDecode,
+                                capacityLimited, oldest, PrefillBatchPolicy::Clock::now());
+                            deferPrefill = std::strcmp(reason, "wait") == 0;
+                            previewRegion.Stop();
+                            if (trace) {
+                                trace->prefillDecision = reason;
+                                trace->prefillCandidates = candidates;
+                                trace->prefillCandidateTokens = pendingTokens;
+                                trace->activeDecode = activeDecode;
+                                trace->Mark("prefill_preview_ms");
+                            }
+                            // Real admission always rematches. If an earlier
+                            // admission changes the budget, the candidate is
+                            // rejected and its references are released here.
+                            // No restoration occurs on a decode-only wait pass.
+                            if (!deferPrefill && !(capacityLimited && candidates == 0)) {
+                                pendingTokens = 0;
+                                for (auto &order : orders) {
+                                    if ((int)plannedPrefills.size() >= slots) break;
+                                    auto *ctx = model->responseContextDict.dicts.at(order.second);
+                                    if (ctx->isEnding || ctx->curTokens != 0) continue;
+                                    if (ctx->cacheLen + ctx->currentTokens.size() > (size_t)maxTotalLens ||
+                                        ctx->cacheLen + ctx->currentTokens.size() > (size_t)maxPromptTokens) continue;
+                                    if (model->DeferHistoryCacheRestore()) {
+                                        const auto &cache = ctx->pastKeyValues[model->kvCacheId].first;
+                                        const long long before = allocatedTokens(cache);
+                                        RestoreResidentPrefix(model, ctx);
+                                        if (ctx->isEnding) continue;
+                                        RestoreDeferredHistory(model, ctx);
+                                        lenSum += allocatedTokens(cache) - before;
+                                    }
+                                    ctx->prefillPreview.reset();
+                                    const int count = ctx->currentTokens.size();
+                                    const bool single = count > prefillChunk || !ctx->multimodalInput.empty();
+                                    if (!plannedPrefills.empty() && (single || pendingTokens + count > prefillBatchLimit)) {
+                                        releasePendingPrefix(ctx);
+                                        break;
+                                    }
+                                    if (sharedKvPool && !reserveSharedRequest(ctx)) break;
+                                    plannedPrefills.insert(order.second);
+                                    pendingTokens += count;
+                                    if (single || pendingTokens >= policy.targetTokens) break;
+                                }
+                            }
+                        }
+
+                        if (trace) trace->Mark("prefix_restore_plan_ms");
                         for (int isPrompt = 1; isPrompt >= 0; isPrompt--) {
                             int cnt = 0;
+                            if (isPrompt && deferPrefill) continue; // Keep decoding while collecting prompts.
                             if (isPrompt == 0 && seqLens.size() > 0) {
                                 continue;
                             }
-/*
-                            if (lenSum >= promptLimit && isPrompt) {
-                                continue;
-                            }
-*/
-
                             int currentMaxLen = 0;
 
                             // for (auto &it: model->responseContextDict.dicts) {
                             for (auto &ii : orders) {
                                 auto &it = *model->responseContextDict.dicts.find(ii.second);
                                 // if (model->model_struct == "deepseek_v2" && isPrompt && seqLens.size() > 0) {
-                                if (isPrompt && seqLens.size() > 0) {
+                                if (isPrompt && seqLens.size() > 0 && !batchPrefill) {
                                     // TODO: multicuda支持多prompt一起推理
                                     continue;
                                 }
+                                // Filter phases before counting active caches, so
+                                // steady decode does not repeat a prefill scan.
+                                if (it.second->isEnding) {
+                                    continue;
+                                }
+                                const bool pendingPrefill = (batchPrefill || sharedKvPool)
+                                    ? it.second->curTokens == 0 : it.second->preTokens == 0;
+                                if (isPrompt && !pendingPrefill) {
+                                    continue;
+                                }
+                                if (!isPrompt && pendingPrefill) {
+                                    continue;
+                                }
+
                                 if (isPrompt) {
+                                    if (batchPrefill && !plannedPrefills.count(it.first)) {
+                                        // Invalid requests still take the normal error path below.
+                                        if (it.second->cacheLen + it.second->currentTokens.size() <= (size_t)maxTotalLens &&
+                                            it.second->cacheLen + it.second->currentTokens.size() <= (size_t)maxPromptTokens)
+                                            continue;
+                                    }
                                     int alive = 0;
-                                    for (auto &it: model->responseContextDict.dicts) {
+                                    if (batchPrefill || sharedKvPool) {
+                                        alive = activeDecode + seqLens.size();
+                                    } else for (auto &it: model->responseContextDict.dicts) {
                                         if (it.second->isEnding) {
                                             continue;
                                         }
@@ -3386,41 +3958,36 @@ namespace fastllm {
                                     }
                                 }
 
-                                if (it.second->isEnding) {
-                                    continue;
-                                }
-                                if (isPrompt && it.second->preTokens != 0) {
-                                    continue;
-                                }
-                                if (!isPrompt && it.second->preTokens == 0) {
-                                    continue;
-                                }
-
                                 if (it.second->cacheLen + it.second->currentTokens.size() > maxTotalLens ||
-                                    it.second->cacheLen + it.second->currentTokens.size() > model->max_positions) {
+                                    it.second->cacheLen + it.second->currentTokens.size() >
+                                        (isPrompt ? maxPromptTokens : model->max_positions)) {
                                     it.second->isEnding = true;
                                     it.second->error = ResponseContextErrorPromptTooLong;
                                     continue;
                                 }
 
-                                int outputLimit = it.second->generationConfig.output_token_limit;
-                                outputLimit = (outputLimit < 0 ? 128 : outputLimit);
-/*
-                                if (isPrompt && lenSum + it.second->currentTokens.size() > promptLimit) {
-                                    continue;
-                                }
-*/
                                 // The reserve is an admission-control heuristic.  It must not
                                 // reject the only pending request forever when the configured
                                 // token budget is smaller than the fixed 256-token reserve.
                                 // A lone request can still make progress and the decode path
                                 // below will stop it when no more KV space is available.
                                 if (isPrompt && currentActivate > 0 &&
+                                    !fixedKvSlots && !sharedKvPool &&
                                     lenSum + it.second->currentTokens.size() +
                                         (currentActivate + 1) * 256 > maxTotalLens) {
                                     continue;
                                 }
 
+                                if (isPrompt && !batchPrefill && model->DeferHistoryCacheRestore()) {
+                                    const auto &cache = it.second->pastKeyValues[model->kvCacheId].first;
+                                    const long long before = allocatedTokens(cache);
+                                    RestoreResidentPrefix(model, it.second);
+                                    if (it.second->isEnding) continue;
+                                    RestoreDeferredHistory(model, it.second);
+                                    lenSum += allocatedTokens(cache) - before;
+                                }
+                                if (isPrompt && !batchPrefill && sharedKvPool &&
+                                    !reserveSharedRequest(it.second)) continue;
                                 if (!isPrompt) {
                                     if (preallocatedPagedCache) {
                                         if (!reservePagedAppend(it.second->pastKeyValues[model->kvCacheId].first,
@@ -3453,7 +4020,7 @@ namespace fastllm {
                                         }
                                     }
                                 } else {
-                                    if (it.second->currentTokens.size() * 2 < currentMaxLen) {
+                                    if (!batchPrefill && it.second->currentTokens.size() * 2 < currentMaxLen) {
                                         continue;
                                     }
                                     currentMaxLen = std::max(currentMaxLen, (int)it.second->currentTokens.size());
@@ -3472,7 +4039,8 @@ namespace fastllm {
                                 model->PrepareToolCallConstraint(it.second, generationConfigs.back());
                                 logits.push_back(CreatePendingResultLogits(it.second->generationConfig));
 
-                                tokensManager.units.push_back(it.second->tokens);
+                                SetSamplingHistory(tokensManager, handles.size(),
+                                                   generationConfigs.back(), it.second->tokens);
                                 handles.push_back(it.first);
 
                                 if (it.second->preTokens == 0) {
@@ -3482,34 +4050,49 @@ namespace fastllm {
                                 } else {
                                     it.second->intParams["index"]++;
                                 }
-                                Data inputIds, attentionMask, curPositionIds;
-                                std::vector<std::vector<float> > tokens;
-                                tokens.resize(1);
-                                for (int i: it.second->currentTokens) {
-                                    tokens[0].push_back(i);
-                                }
-                                model->FillLLMInputs(tokens, it.second->intParams, inputIds, attentionMask, curPositionIds);
-                                ToDataType(attentionMask, model->dataType);
-
-                                seqLens.push_back(inputIds.Count(0));
-                                if (isPrompt) {
-                                    prefillTokens += seqLens.back();
-                                }
-                                for (int i = 0; i < inputIds.Count(0); i++) {
-                                    ids.push_back(((float *) inputIds.cpuData)[i]);
-                                }
-                                if (attentionMask.dims.size() == 0) {
+                                if (fastDecodeInput && !isPrompt && it.second->multimodalInput.empty() &&
+                                    it.second->currentTokens.size() == 1) {
+                                    const size_t row = seqLens.size();
+                                    decodePositions[row] = (float)it.second->intParams["promptLen"] +
+                                        it.second->intParams["index"] - 1;
+                                    if (decodePositionIds.size() <= row)
+                                        decodePositionIds.emplace_back(FLOAT32, std::vector<int>{1, 1},
+                                            DataDevice::CPU, &decodePositions[row]);
+                                    ids.push_back((float)it.second->currentTokens[0]);
+                                    seqLens.push_back(1);
                                     attentionMasks.push_back(nullptr);
+                                    positionIds.push_back(&decodePositionIds[row]);
                                 } else {
-                                    attentionMasks.push_back(new Data());
-                                    attentionMask.ToDevice(DataDevice::CPU);
-                                    attentionMasks.back()->CopyFrom(attentionMask);
-                                }
-                                if (curPositionIds.dims.size() == 0) {
-                                    positionIds.push_back(nullptr);
-                                } else {
-                                    positionIds.push_back(new Data());
-                                    positionIds.back()->CopyFrom(curPositionIds);
+                                    Data inputIds, attentionMask, curPositionIds;
+                                    std::vector<std::vector<float> > tokens;
+                                    tokens.resize(1);
+                                    for (int i: it.second->currentTokens) {
+                                        tokens[0].push_back(i);
+                                    }
+                                    model->FillLLMInputs(tokens, it.second->intParams, inputIds, attentionMask, curPositionIds);
+                                    ToDataType(attentionMask, model->dataType);
+
+                                    seqLens.push_back(inputIds.Count(0));
+                                    if (isPrompt) {
+                                        prefillTokens += seqLens.back();
+                                    }
+                                    for (int i = 0; i < inputIds.Count(0); i++) {
+                                        ids.push_back(((float *) inputIds.cpuData)[i]);
+                                    }
+                                    if (attentionMask.dims.size() == 0) {
+                                        attentionMasks.push_back(nullptr);
+                                    } else {
+                                        attentionMasks.push_back(new Data());
+                                        attentionMask.ToDevice(DataDevice::CPU);
+                                        attentionMasks.back()->CopyFrom(attentionMask);
+                                    }
+                                    if (curPositionIds.dims.size() == 0) {
+                                        positionIds.push_back(nullptr);
+                                    } else {
+                                        positionIds.push_back(new Data());
+                                        ownedPositionIds.push_back(positionIds.back());
+                                        positionIds.back()->CopyFrom(curPositionIds);
+                                    }
                                 }
                                 it.second->preTokens += seqLens.back();
                                 for (int i = 0; i < model->block_cnt; i++) {
@@ -3519,26 +4102,50 @@ namespace fastllm {
                                 if (isPrompt) {
                                     cnt += it.second->currentTokens.size();
 
-                                    if (cnt > 1024) {
+                                    if (batchPrefill ? cnt >= prefillBatchLimit || seqLens[0] > prefillChunk : cnt > 1024) {
                                         break;
                                     }
                                     // break;
                                 }
 
-                                if (seqLens.size() >= maxBatch || lenSum + seqLens.size() * 128 > limit) {
+                                // Fixed slots and shared physical pools already reserve
+                                // decode growth. A logical-length sum would double-count
+                                // shared prefixes and serialize a fully admitted batch.
+                                if (seqLens.size() >= maxBatch ||
+                                    (!fixedKvSlots && !sharedKvPool && lenSum + seqLens.size() * 128 > limit)) {
                                     break;
                                 }
                             }
                         }
+                        tokensManager.units.resize(handles.size());
+                        if (trace) trace->Mark("batch_input_build_ms");
                         if (seqLens.size() > 0) {
+                            if (trace) {
+                                trace->submitted = true;
+                                trace->phase = prefillTokens > 0 ? "prefill" : "decode";
+                                trace->handles = handles;
+                                trace->lengths = seqLens;
+                                for (size_t row = 0; row < handles.size(); ++row) {
+                                    const Data *position = positionIds[row];
+                                    trace->contextBefore.push_back(position && position->dataDevice == DataDevice::CPU &&
+                                        position->dataType == FLOAT32 && position->cpuData && position->Count(0) > 0
+                                        ? (int)((const float *)position->cpuData)[0] : -1);
+                                    trace->cachedPrefix.push_back(model->responseContextDict.dicts.at(handles[row])->cacheLen);
+                                }
+                            }
                             std::vector <std::pair <Data, Data> > *pastKeyValue1;
+                            ResponseContext *singleContext = nullptr;
                             bool isSingleText = false;
                             if (seqLens.size() == 1) {
-                                auto context = model->responseContextDict.dicts[handles[0]];
-                                pastKeyValue1 = &context->pastKeyValues;
-                                isSingleText = context->multimodalInput.empty();
+                                // Capture the selected request while holding dictLocker.
+                                // The first map entry may be a different queued or
+                                // completed request and can disappear during forward.
+                                singleContext = model->responseContextDict.dicts.at(handles[0]);
+                                pastKeyValue1 = &singleContext->pastKeyValues;
+                                isSingleText = singleContext->multimodalInput.empty();
                             }
                             diagnosticSelect.Finish();
+                            if (trace) trace->Mark("batch_finalize_ms");
                             dictLocker.unlock();
                             RequestDiagnosticBatchOperation diagnosticForwardWait(handles, "forward_lock_wait",
                                 RequestDiagnosticResource("model.forwardLocker", &forwardLocker).c_str());
@@ -3546,6 +4153,7 @@ namespace fastllm {
                             diagnosticForwardWait.Finish();
                             RequestDiagnosticBatchOperation diagnosticForward(handles, "native_forward",
                                 RequestDiagnosticResource("model.forwardLocker", &forwardLocker).c_str());
+                            if (trace) trace->Mark("forward_lock_ms");
 #ifdef USE_CUDA
                             if (model->RetainCudaWorkspace()) {
                                 FastllmCudaTrimBigBuffer();
@@ -3555,12 +4163,17 @@ namespace fastllm {
 #endif
                             Data inputIds = Data(DataType::FLOAT32, {1, (int) ids.size()}, ids);
                             std::vector<int> ret;
+                            if (trace) trace->Mark("workspace_input_ms");
                             std::chrono::system_clock::time_point profileStartTime;
                             if (printProfile) {
                                 profileStartTime = std::chrono::system_clock::now();
                                 ClearProfiler();
                             }
                             auto prefillStartTime = std::chrono::steady_clock::now();
+                            if (trace) trace->Mark("pre_forward_ms");
+#ifdef USE_CUDA
+                            try {
+#endif
                             if (seqLens.size() > 1) {
                                 if (!model->canDoBatchForward) {
                                     dictLocker.lock();
@@ -3597,8 +4210,8 @@ namespace fastllm {
                                         auto chunkStartTime = std::chrono::steady_clock::now();
                                         int curLen = std::min(st == 0 ? first : part, len - st);
                                         Data curInput, curPositionIds;
-                                        Split(inputIds, 1, st, st + curLen, curInput);
-                                        Split(*positionIds[0], 1, st, st + curLen, curPositionIds);
+                                        SplitPrefillInput(inputIds, st, curLen, curInput);
+                                        SplitPrefillInput(*positionIds[0], st, curLen, curPositionIds);
 
                                         ret = std::vector <int> {model->Forward(curInput, Data(), curPositionIds,
                                             *pastKeyValue1, generationConfigs[0], tokensManager, logits[0])};
@@ -3612,20 +4225,19 @@ namespace fastllm {
                                         }
                                     }
                                 } else {
-                                    auto context = model->responseContextDict.dicts.begin()->second;
-                                    if (context->multimodalInput.size() > 0) {
+                                    if (!singleContext->multimodalInput.empty()) {
                                         const auto multimodalForwardBegin =
                                             std::chrono::steady_clock::now();
                                         FastllmEvent(
-                                            "prefill", context->requestId,
+                                            "prefill", singleContext->requestId,
                                             "multimodal_forward_begin",
                                             "input_tokens=%d", (int)inputIds.Count(0));
                                         ret = model->ForwardMultimodal(inputIds,
                                                             attentionMasks[0] == nullptr ? Data() : *attentionMasks[0],
-                                                            *positionIds[0], *pastKeyValue1, context->multimodalInput,
-                                                           context->generationConfig, tokensManager, &logits);
+                                                            *positionIds[0], *pastKeyValue1, singleContext->multimodalInput,
+                                                            generationConfigs[0], tokensManager, &logits);
                                         FastllmEvent(
-                                            "prefill", context->requestId,
+                                            "prefill", singleContext->requestId,
                                             "multimodal_forward_end",
                                             "elapsed_ms=%.3f output_rows=%zu",
                                             std::chrono::duration<double, std::milli>(
@@ -3639,22 +4251,45 @@ namespace fastllm {
                                     }
                                 }
                             }
+                            if (trace) trace->Mark("forward_dispatch_ms");
                             if (model->verbose && prefillTokens > 0) {
                                 double spend = std::chrono::duration<double>(
                                     std::chrono::steady_clock::now() - prefillStartTime).count();
-                                printf("[Prompt] %d Tokens. Time: %.3f s. Speed: %.2f tokens / s.\n",
-                                       prefillTokens, spend, spend > 0 ? prefillTokens / spend : 0);
+                                printf("[Prompt] %d Tokens. Time: %.3f s. Speed: %.2f tokens / s. Batch: %d.\n",
+                                       prefillTokens, spend, spend > 0 ? prefillTokens / spend : 0, (int)seqLens.size());
                                 fflush(stdout);
                             }
                             if (printProfile) {
                                 PrintLoopProfile("old", seqLens, (int)ret.size(), profileStartTime);
                             }
                             diagnosticForward.Finish();
+                            if (trace) trace->Mark("legacy_forward_log_ms");
+#ifdef USE_CUDA
+                            } catch (const CudaWorkspaceExhausted &error) {
+                                if (trace) trace->failed = true;
+                                forwardLocker.unlock();
+                                if (!dictLocker.owns_lock()) dictLocker.lock();
+                                fprintf(stderr, "[Fastllm] %s\n", error.what());
+                                for (int handle : handles) {
+                                    auto *context = model->responseContextDict.GetHandle(handle);
+                                    if (context) {
+                                        context->isEnding = true;
+                                        context->error = ResponseContextErrorPromptTooLong;
+                                    }
+                                }
+                                model->dictCV.notify_all();
+                                ReleasePendingResultLogits(logits);
+                                for (auto *mask : attentionMasks) delete mask;
+                                for (auto *position : ownedPositionIds) delete position;
+                                continue;
+                            }
+#endif
                             forwardLocker.unlock();
                             RequestDiagnosticBatchOperation diagnosticPublishWait(handles, "scheduler_publish_dict_lock_wait",
                                 RequestDiagnosticResource("model.dictLocker", &model->dictLocker).c_str());
                             dictLocker.lock();
                             diagnosticPublishWait.Finish();
+                            if (trace) trace->Mark("result_lock_ms");
 
                             if (model->verbose) {
                                 auto nowTime = std::chrono::system_clock::now();
@@ -3685,37 +4320,63 @@ namespace fastllm {
                                 }
                             }
 
+                            if (trace) trace->Mark("legacy_decode_log_ms");
+                            inference_trace::DetailRegion postRegion("postprocess");
+                            if (detail) detail->Count("requests", handles.size());
                             for (int i = 0; i < handles.size(); i++) {
+                                inference_trace::DetailSpan tokenTrace("lookup", detail);
                                 auto &it = *model->responseContextDict.dicts.find(handles[i]);
+                                tokenTrace.Next("stop_check_and_record");
                                 int curRet = ret[i];
-                                if (curRet == model->eos_token_id || model->eos_token_ids.find(curRet) != model->eos_token_ids.end()) {
-                                    it.second->isEnding = true;
-                                    it.second->TryRecord(model);
-                                } else {
-                                    auto itStopTk = it.second->generationConfig.stop_token_ids.find(curRet);
-                                    if (itStopTk != it.second->generationConfig.stop_token_ids.end()) {
+                                do {
+                                    if (curRet == model->eos_token_id || model->eos_token_ids.find(curRet) != model->eos_token_ids.end()) {
                                         it.second->isEnding = true;
                                         it.second->TryRecord(model);
+                                    } else {
+                                        auto itStopTk = it.second->generationConfig.stop_token_ids.find(curRet);
+                                        if (itStopTk != it.second->generationConfig.stop_token_ids.end()) {
+                                            it.second->isEnding = true;
+                                            it.second->TryRecord(model);
+                                        }
                                     }
-                                }
-                                if (it.second->isEnding == false) {
-                                    model->UpdateToolCallConstraintState(it.second, curRet);
-                                    it.second->currentTokens = std::vector<int>{curRet};
-                                    it.second->resultTokenQueue.push(curRet);
-                                    QueueGeneratedResultLogits(it.second, logits, i);
-                                    it.second->allTokens.push_back(curRet);
-                                    it.second->tokens.Push(curRet);
-                                    it.second->curTokens++;
-                                    if (it.second->curTokens == it.second->generationConfig.output_token_limit
-                                        || (maxTotalLens > 0 && it.second->allTokens.size() >= maxTotalLens)
-                                        || it.second->allTokens.size() >= model->max_positions) {
-                                        it.second->isEnding = true;
-                                        it.second->TryRecord(model);
+                                    if (it.second->isEnding == false) {
+                                        tokenTrace.Next("token_state_and_queue");
+                                        model->UpdateToolCallConstraintState(it.second, curRet);
+                                        if (it.second->curTokens > 0 && it.second->currentTokens.size() == 1)
+                                            it.second->currentTokens[0] = curRet;
+                                        else
+                                            // Release a potentially large prompt buffer once.
+                                            it.second->currentTokens = std::vector<int>{curRet};
+                                        it.second->resultTokenQueue.push(curRet);
+                                        QueueGeneratedResultLogits(it.second, logits, i);
+                                        it.second->allTokens.push_back(curRet);
+                                        if (it.second->generationConfig.NeedsTokenHistory())
+                                            it.second->tokens.Push(curRet);
+                                        it.second->curTokens++;
+                                        tokenTrace.Next("limit_check_and_record");
+                                        if (it.second->curTokens == it.second->generationConfig.output_token_limit
+                                            || (maxTotalLens > 0 && it.second->allTokens.size() >= maxTotalLens)
+                                            || it.second->allTokens.size() >= model->max_positions) {
+                                            it.second->isEnding = true;
+                                            it.second->TryRecord(model);
+                                        }
                                     }
-                                }
+                                    if (it.second->isEnding || !model->PopPendingResponseToken(it.second, curRet, curRet)) break;
+                                    ++it.second->intParams["index"];
+                                    ++it.second->preTokens;
+                                    if (model->verbose) ++genTokens;
+                                } while (true);
                             }
-                            model->dictCV.notify_all();
-                            ReleasePendingResultLogits(logits);
+                            {
+                                inference_trace::DetailSpan notifyTrace("notify_consumers", detail);
+                                model->dictCV.notify_all();
+                            }
+                            {
+                                inference_trace::DetailSpan logitsTrace("release_logits", detail);
+                                ReleasePendingResultLogits(logits);
+                            }
+                            postRegion.Stop();
+                            if (trace) trace->Mark("postprocess_ms");
                         } else {
                             // Finished requests keep their pages until the
                             // caller drains their output and removes them.
@@ -3731,7 +4392,8 @@ namespace fastllm {
                                 diagnosticSelect.Finish();
                                 RequestDiagnosticBatchOperation diagnosticWait(RequestDiagnosticHandlesForModel(model),
                                     "scheduler_kv_release_wait", "model.dictCV");
-                                model->dictCV.wait(dictLocker);
+                                if (!waitingPD.empty()) model->dictCV.wait_for(dictLocker, std::chrono::milliseconds(10));
+                                else model->dictCV.wait(dictLocker);
                                 continue;
                             }
                             int maxLen = -1, select = -1;
@@ -3756,15 +4418,15 @@ namespace fastllm {
                         for (int i = 0; i < attentionMasks.size(); i++) {
                             delete attentionMasks[i];
                         }
-                        for (int i = 0; i < positionIds.size(); i++) {
-                            delete positionIds[i];
-                        }
+                        for (Data *position : ownedPositionIds) delete position;
+                        if (trace) trace->Mark("cleanup_ms");
 
                         if (seqLens.size() == 0) {
                             diagnosticSelect.Finish();
                             RequestDiagnosticBatchOperation diagnosticWait(RequestDiagnosticHandlesForModel(model),
                                 "scheduler_condition_wait", "model.dictCV");
-                            model->dictCV.wait(dictLocker);
+                            if (!waitingPD.empty()) model->dictCV.wait_for(dictLocker, std::chrono::milliseconds(10));
+                            else model->dictCV.wait(dictLocker);
                         }
                     }
                 }, this);
@@ -3791,9 +4453,10 @@ namespace fastllm {
         // a restored media prefix may belong to different images with the same
         // placeholder tokens. Keep request-local KV reuse, but do not restore
         // cross-request token-only caches for multimodal prompts.
-        bool allowHistoryCache = context->multimodalInput.empty();
-        bool restoredNativeHistory = allowHistoryCache &&
-            this->TryRestoreHistoryCache(context->currentTokens, context->cacheLen);
+        bool allowHistoryCache = context->multimodalInput.empty() && !IsPDDecode();
+        bool restoredNativeHistory = !IsPDDecode() && !this->DeferHistoryCacheRestore() &&
+            (allowHistoryCache ? this->TryRestoreHistoryCache(context->currentTokens, context->cacheLen) :
+                                 this->TryRestoreMultimodalHistoryCache(context));
 
         auto cache = !allowHistoryCache || restoredNativeHistory || !this->UseGenericHistoryCache() ?
                      std::make_pair((PastKVCacheMemory*)nullptr, 0) :
@@ -3825,8 +4488,17 @@ namespace fastllm {
 
         this->OnResponseContextCreated(context);
 
+        try { BeginPD(context); }
+        catch (const std::exception &error) {
+            std::cerr << "[FastKV PD] request rejected: " << error.what() << std::endl;
+            context->error = ResponseContextErrorRuntime;
+            context->isEnding = true;
+        }
+
         dictLocker.unlock();
-        dictCV.notify_one();
+        // Scheduler and token consumers share this condition variable. A
+        // single notification can wake only a consumer and strand new work.
+        dictCV.notify_all();
         return handleId;
     }
 
@@ -3841,6 +4513,13 @@ namespace fastllm {
         }
     }
 
+    static void CopyResponseStatistics(const ResponseContext &context, int *statistics) {
+        int inputTokens = std::max(0, context.inputTokens);
+        statistics[0] = std::min(inputTokens, std::max(0, context.cacheLen));
+        statistics[1] = inputTokens - statistics[0];
+        statistics[2] = std::max(0, context.curTokens);
+    }
+
     bool basellm::GetResponseStatistics(int handleId, int &cachedInputTokens,
                                         int &missedInputTokens, int &outputTokens) {
         std::unique_lock<std::mutex> dictLocker(this->dictLocker);
@@ -3852,10 +4531,11 @@ namespace fastllm {
             return false;
         }
 
-        int inputTokens = std::max(0, context->inputTokens);
-        cachedInputTokens = std::min(inputTokens, std::max(0, context->cacheLen));
-        missedInputTokens = inputTokens - cachedInputTokens;
-        outputTokens = std::max(0, context->curTokens);
+        int statistics[3];
+        CopyResponseStatistics(*context, statistics);
+        cachedInputTokens = statistics[0];
+        missedInputTokens = statistics[1];
+        outputTokens = statistics[2];
         return true;
     }
 
@@ -3888,6 +4568,7 @@ namespace fastllm {
                     true, std::memory_order_release);
             }
         }
+        dictCV.notify_all();
     }
 
     int basellm::FetchResponseTokens(int handleId) {
@@ -3897,7 +4578,10 @@ namespace fastllm {
         if (context == nullptr) {
             return -1;
         } else {
+            const uint64_t generation = context->generation;
             while (true) {
+                context = responseContextDict.GetHandle(handleId);
+                if (context == nullptr || context->isAbort) return -1;
                 if (context->resultTokenQueue.size() > 0) {
                     int ret = context->resultTokenQueue.front();
                     context->resultTokenQueue.pop();
@@ -3907,25 +4591,34 @@ namespace fastllm {
                         ResponseContextError err = context->error;
                         RemoveResponseContext(handleId);
                         dictLocker.unlock();
-                        dictCV.notify_one();
+                        dictCV.notify_all();
                         if (err == ResponseContextErrorPromptTooLong) {
                             return -2;
                         }
                         if (err == ResponseContextErrorCapacityUnavailable) {
                             return -3;
                         }
+                        if (err == ResponseContextErrorRuntime) return -5;
                         return -1;
                     }
                 }
-                dictLocker.unlock();
-                MySleep(0);
-                dictLocker.lock();
+                dictCV.wait_for(dictLocker, std::chrono::seconds(1));
+                context = responseContextDict.GetHandle(handleId);
+                if (!context || context->generation != generation) return -1;
             }
         }
     }
 
     int basellm::FetchResponseTokensBatch(int handleId, int *output,
                                           int maxTokens) {
+        return FetchResponseTokensBatch(handleId, output, maxTokens, nullptr);
+    }
+
+    int basellm::FetchResponseTokensBatch(int handleId, int *output,
+                                          int maxTokens, int *statistics) {
+        if (statistics != nullptr) {
+            std::fill(statistics, statistics + 3, -1);
+        }
         if (output == nullptr || maxTokens <= 0) {
             return 0;
         }
@@ -3935,7 +4628,12 @@ namespace fastllm {
         if (context == nullptr) {
             return -1;
         }
+        const uint64_t generation = context->generation;
         while (true) {
+            if (context->isAbort) return -1;
+            if (statistics != nullptr) {
+                CopyResponseStatistics(*context, statistics);
+            }
             if (!context->resultTokenQueue.empty()) {
                 int count = 0;
                 while (count < maxTokens &&
@@ -3949,9 +4647,10 @@ namespace fastllm {
                 ResponseContextError err = context->error;
                 RemoveResponseContext(handleId);
                 dictLocker.unlock();
-                dictCV.notify_one();
+                dictCV.notify_all();
                 if (err == ResponseContextErrorPromptTooLong) return -2;
                 if (err == ResponseContextErrorCapacityUnavailable) return -3;
+                if (err == ResponseContextErrorRuntime) return -5;
                 return -1;
             }
             // The async Python server used to pair CanFetchResponse() with a
@@ -3963,15 +4662,13 @@ namespace fastllm {
             // keepalive even if a legacy scheduler misses a notification.
             RequestDiagnosticOperation diagnosticWait(uint64_t(handleId),
                 "api_output_condition_wait", "model.dictCV");
-            if (dictCV.wait_for(dictLocker, std::chrono::seconds(1)) ==
-                std::cv_status::timeout) {
-                return 0;
-            }
+            const auto status = dictCV.wait_for(dictLocker, std::chrono::seconds(1));
             diagnosticWait.Finish();
             context = responseContextDict.GetHandle(handleId);
-            if (context == nullptr) {
+            if (context == nullptr || context->generation != generation) {
                 return -1;
             }
+            if (status == std::cv_status::timeout) return 0;
         }
     }
 
@@ -3982,7 +4679,10 @@ namespace fastllm {
         if (context == nullptr) {
             return -1;
         } else {
+            const uint64_t generation = context->generation;
             while (true) {
+                context = responseContextDict.GetHandle(handleId);
+                if (context == nullptr || context->isAbort) return -1;
                 if (context->resultTokenQueue.size() > 0) {
                     int ret = context->resultTokenQueue.front();
                     context->resultTokenQueue.pop();
@@ -3996,13 +4696,13 @@ namespace fastllm {
                     if (context->isEnding) {
                         RemoveResponseContext(handleId);
                         dictLocker.unlock();
-                        dictCV.notify_one();
+                        dictCV.notify_all();
                         return -1;
                     }
                 }
-                dictLocker.unlock();
-                MySleep(0);
-                dictLocker.lock();
+                dictCV.wait_for(dictLocker, std::chrono::seconds(1));
+                context = responseContextDict.GetHandle(handleId);
+                if (!context || context->generation != generation) return -1;
             }
         }
     }
@@ -4187,7 +4887,24 @@ namespace fastllm {
     }
 
     int basellm::GetBatchedPrefillTokenLimit() {
+        if (SupportsPrefillBatching() && prefillBatchPolicy.targetTokens > 0)
+            // KVMem can use smaller per-request chunks than the explicitly
+            // configured aggregate prefill budget. Keep the release target
+            // independent of that hard budget, as in ordinary chunked prefill.
+            return std::max({GetChunkedPrefillSize(), chunkedPrefillSize, prefillBatchPolicy.targetTokens});
         return this->GetChunkedPrefillSize();
+    }
+
+    bool basellm::SetPrefillBatching(int targetTokens, int maxWaitMs, int targetRequests,
+                                    int maxRequests, int minDecodeRequests) {
+        std::lock_guard<std::mutex> lock(mainLoopLocker);
+        if (mainLoop != nullptr || targetTokens < 0 || maxWaitMs < 0 || targetRequests < 0 ||
+            maxRequests < 0 || minDecodeRequests < 0 ||
+            ((maxWaitMs > 0 || targetRequests > 0 || maxRequests > 0 || minDecodeRequests > 0) && targetTokens == 0) ||
+            (maxRequests > 0 && targetRequests > maxRequests) ||
+            (targetTokens > 0 && !SupportsPrefillBatching())) return false;
+        prefillBatchPolicy = {targetTokens, maxWaitMs, targetRequests, maxRequests, minDecodeRequests};
+        return true;
     }
 
     void basellm::SetDataType(DataType dataType) {
@@ -4239,6 +4956,10 @@ namespace fastllm {
         if (!this->useCustomKVCacheDataType) {
             this->kvCacheDataType = dataType;
         }
+    }
+
+    void basellm::SetIndexerDataType(DataType dataType) {
+        AssertInFastLLM(dataType == DATA_AUTO_NONE, "--indexer_dtype is not supported by this model.");
     }
 
     void basellm::SetKVCacheDataType(DataType dataType) {

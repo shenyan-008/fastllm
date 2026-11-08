@@ -33,6 +33,7 @@ HOT_MODELSCOPE_MODEL_CHOICES: Sequence[Choice] = (
     (DEFAULT_MODELSCOPE_MODEL_ID, "Qwen3.8-27B-FP8"),
     ("QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4", "Qwen3.8-27B-QUASAR-NVFP4"),
     ("z-lab/Qwen3.8-27B-DFlash2", "Qwen3.8-27B-DFlash2"),
+    ("deepseek-ai/DeepSeek-V4.1-Flash-1017", "DeepSeek-V4.1-Flash-1017"),
 )
 CUSTOM_MODELSCOPE_MODEL_CHOICES: Sequence[Choice] = (
     ("custom", "自定义模型ID"),
@@ -64,6 +65,13 @@ MODELSCOPE_MODEL_CHOICES: Sequence[Choice] = _flatten_modelscope_model_choices()
 @dataclass
 class DeployConfig:
     name: str = ""
+    backend: str = "llm"
+    visible_gpus: str = ""
+    server_binary: str = ""
+    base_model: str = ""
+    output_dir: str = ""
+    video_gpu_memory_limit: str = ""
+    video_host_memory_limit: str = ""
     command: str = "server"
     model: str = ""
     model_name: str = ""
@@ -84,6 +92,13 @@ class DeployConfig:
     moe_dtype: str = "auto"
     moe_dtype_custom: str = ""
     gpu_mem_ratio: str = "0.9"
+    auto_gpu_memory_limit: str = ""
+    auto_host_memory_limit: str = ""
+    force_ddr_limit: str = ""
+    # Separate overrides keep saved manual settings from silently pinning --auto.
+    auto_gpu_mem_ratio: str = ""
+    auto_max_batch: str = ""
+    auto_chunked_prefill_size: str = ""
     chunked_prefill_size: str = "auto"
     kv_cache_dtype: str = "auto"
     moe_atype: str = "auto"
@@ -95,6 +110,8 @@ class DeployConfig:
     speculative_algorithm: str = "auto"
     speculative_draft_model_path: str = ""
     draft_tokens: str = "auto"
+    use_external_draft: Optional[bool] = None
+    draft_threshold: str = ""
     max_batch: str = "auto"
     max_context_length: str = "auto"
     rope_scaling: str = ""
@@ -108,6 +125,7 @@ class DeployConfig:
     webui_think: str = "false"
     cache_dir: str = ""
     ori: str = ""
+    mmproj: str = ""
     extra_args: str = ""
     env_vars: str = ""
     config_mode: str = "custom"
@@ -557,7 +575,10 @@ def parse_env_vars(value: str) -> dict:
 
 
 def build_fastllm_env(config: DeployConfig) -> dict:
-    return parse_env_vars(config.env_vars)
+    from .service_backends import visible_gpu_environment
+    environment = parse_env_vars(_runtime_auto_config(config).env_vars)
+    environment.update(visible_gpu_environment(config.visible_gpus))
+    return environment
 
 
 def _env_prefix(config: DeployConfig) -> List[str]:
@@ -750,6 +771,9 @@ def default_model_name_from_path(model_path: str) -> str:
 
 
 def effective_model_name(config: DeployConfig) -> str:
+    if config.backend != "llm":
+        from .service_backends import get_backend
+        return get_backend(config).model_name(config)
     return config.model_name.strip() or default_model_name_from_path(config.model)
 
 
@@ -783,6 +807,20 @@ def _parse_modelscope_custom_value(value: str):
     except ValueError:
         pass
     return value
+
+
+def _is_optional_memory_limit(value: str) -> bool:
+    """Validate an optional binary memory cap such as 20g or 128g."""
+    from argparse import ArgumentTypeError
+    from .util import _memory_size_bytes
+
+    value = str(value).strip().lower()
+    if value in ("", "auto"):
+        return True
+    try:
+        return _memory_size_bytes(value) > 0
+    except ArgumentTypeError:
+        return False
 
 
 def parse_modelscope_custom_args(value: str) -> dict:
@@ -951,10 +989,40 @@ def normalize_moe_hybrid_config(
 
 
 def _normalize_speculative_config(config: DeployConfig) -> DeployConfig:
+    # None preserves saved profiles created before the external-draft switch.
+    if config.use_external_draft is False:
+        config = replace(config, speculative_draft_model_path="")
     if str(config.speculative_algorithm).strip().lower() == "off":
         return replace(config, speculative_algorithm="off", mtp="0", draft_tokens="auto",
-                       speculative_draft_model_path="", enable_speculative_decoding=False)
+                       speculative_draft_model_path="", enable_speculative_decoding=False,
+                       use_external_draft=False, draft_threshold="")
     return config
+
+
+AUTO_TUNING_OPTIONS = {
+    "auto_" + name: name for name in ("gpu_mem_ratio", "max_batch", "chunked_prefill_size")
+}
+
+
+def _runtime_auto_options(config: DeployConfig):
+    for field_name, option in AUTO_TUNING_OPTIONS.items():
+        value = _optional_text(getattr(config, field_name))
+        if value:
+            yield field_name, option, value
+
+
+def _runtime_auto_config(config: DeployConfig) -> DeployConfig:
+    """Keep service settings and explicit auto overrides, excluding manual fields."""
+    if config.backend != "llm" or config.config_mode != "auto" or config.command != "server":
+        return config
+    service_fields = ("name", "backend", "visible_gpus", "command", "model", "model_name", "host", "port",
+                      "api_key", "hide_input", "config_mode", "auto_gpu_memory_limit",
+                      "auto_host_memory_limit", "force_ddr_limit", "mmproj",
+                      "extra_args", "env_vars", *AUTO_TUNING_OPTIONS)
+    if config.use_external_draft is True:
+        service_fields += ("use_external_draft", "speculative_algorithm", "speculative_draft_model_path",
+                           "mtp", "draft_tokens", "draft_threshold")
+    return DeployConfig(**{name: getattr(config, name) for name in service_fields})
 
 
 def config_from_dict(data: dict) -> DeployConfig:
@@ -967,7 +1035,7 @@ def config_from_dict(data: dict) -> DeployConfig:
         if key not in valid_keys:
             continue
         default = getattr(config, key)
-        if isinstance(default, bool):
+        if isinstance(default, bool) or (key == "use_external_draft" and value is not None):
             if isinstance(value, str):
                 value = value.strip().lower() in ("1", "true", "yes", "on")
             else:
@@ -975,7 +1043,7 @@ def config_from_dict(data: dict) -> DeployConfig:
         elif isinstance(default, str):
             value = "" if value is None else str(value)
         setattr(config, key, value)
-    if config.config_mode not in ("long_context", "high_concurrency", "custom"):
+    if config.config_mode not in ("auto", "long_context", "high_concurrency", "custom"):
         config.config_mode = "custom"
     normalize_main_device_config(config)
     normalize_moe_hybrid_config(
@@ -1118,12 +1186,49 @@ def complete_path_prefix(raw_prefix: str, directories_only: bool = False) -> Lis
     return [value for _, value in matches]
 
 
+def _add_speculative_options(argv: List[str], config: DeployConfig):
+    if config.speculative_algorithm == "off":
+        return
+    _add_option(argv, "--mtp", _optional_text(config.mtp))
+    _add_option(argv, "--speculative_algorithm", _optional_text(config.speculative_algorithm))
+    _add_option(argv, "--speculative_draft_model_path",
+                _expand_user_path(config.speculative_draft_model_path.strip()))
+    _add_option(argv, "--draft_tokens", _optional_text(config.draft_tokens))
+    if config.speculative_algorithm in ("", "auto", "dspark"):
+        _add_option(argv, "--speculative_dspark_confidence_threshold", _optional_text(config.draft_threshold))
+
+
 def build_fastllm_argv(config: DeployConfig) -> List[str]:
+    if config.backend != "llm":
+        from .service_backends import get_backend
+        return get_backend(config).argv(config)
     config = _normalize_speculative_config(config)
     argv = ["ftllm", config.command]
     model = _expand_user_path(config.model.strip())
     if model:
         argv.append(model)
+
+    if config.config_mode == "auto" and config.command == "server":
+        argv.append("--auto")
+        for option, value in (("--model_name", effective_model_name(config)),
+                              ("--host", config.host.strip()), ("--port", config.port.strip()),
+                              ("--api_key", config.api_key.strip())):
+            _add_option(argv, option, value)
+        _add_option(argv, "--auto_gpu_memory_limit", _optional_text(config.auto_gpu_memory_limit))
+        _add_option(argv, "--auto_host_memory_limit", _optional_text(config.auto_host_memory_limit))
+        _add_option(argv, "--force_ddr_limit", _optional_text(config.force_ddr_limit))
+        _add_option(argv, "--mmproj", _expand_user_path(config.mmproj.strip()))
+        for _, option, value in _runtime_auto_options(config):
+            _add_option(argv, "--" + option, value)
+        if config.hide_input:
+            argv.append("--hide_input")
+        if config.use_external_draft is True:
+            _add_speculative_options(argv, config)
+        if config.extra_args.strip():
+            argv.extend(shlex.split(config.extra_args))
+        if config.speculative_algorithm == "off":
+            argv.extend(["--speculative_algorithm", "off"])
+        return argv
 
     if config.command == "webui":
         # WebUI connects to an API server; inference options belong to the
@@ -1154,6 +1259,8 @@ def build_fastllm_argv(config: DeployConfig) -> List[str]:
         _optional_text(str(config.ngram_device).strip().lower()),
     )
     _add_option(argv, "--gpu_mem_ratio", _optional_text(config.gpu_mem_ratio))
+    _add_option(argv, "--force_ddr_limit", _optional_text(config.force_ddr_limit))
+    _add_option(argv, "--mmproj", _expand_user_path(config.mmproj.strip()))
     if config.low_gpu_mem:
         argv.append("--low_gpu_mem")
     _add_option(argv, "--chunked_prefill_size", _optional_text(config.chunked_prefill_size))
@@ -1165,15 +1272,7 @@ def build_fastllm_argv(config: DeployConfig) -> List[str]:
     _add_option(argv, "--moe_dtype", moe_dtype)
     _add_option(argv, "-t", _optional_text(config.threads))
     _add_option(argv, "--kv_cache_limit", _optional_text(config.kv_cache_limit))
-    if config.speculative_algorithm != "off":
-        _add_option(argv, "--mtp", _optional_text(config.mtp))
-        _add_option(argv, "--speculative_algorithm", _optional_text(config.speculative_algorithm))
-    _add_option(
-        argv,
-        "--speculative_draft_model_path",
-        _expand_user_path(config.speculative_draft_model_path.strip()),
-    )
-    _add_option(argv, "--draft_tokens", _optional_text(config.draft_tokens))
+    _add_speculative_options(argv, config)
     _add_option(argv, "--max_batch", _optional_text(config.max_batch))
     _add_option(argv, "--cache_dir", _expand_user_path(config.cache_dir.strip()))
     if is_gguf_model(config.model):
@@ -1210,8 +1309,25 @@ def build_fastllm_command(config: DeployConfig) -> str:
 
 
 def validate_config(config: DeployConfig, field_errors: Optional[List[dict]] = None) -> List[str]:
-    config = _normalize_speculative_config(config)
-    errors = []
+    from .service_backends import get_backend, visible_gpu_environment
+    backend_errors = []
+    try:
+        backend = get_backend(config)
+    except ValueError as error:
+        backend_errors.append({"message": str(error), "fields": ["backend"]})
+        backend = None
+    try:
+        visible_gpu_environment(config.visible_gpus)
+    except ValueError as error:
+        backend_errors.append({"message": str(error), "fields": ["visible_gpus"]})
+    if backend is not None and backend.kind != "llm":
+        backend_errors.extend(backend.validate(config))
+    if field_errors is not None:
+        field_errors.extend(backend_errors)
+    if backend is None or backend.kind != "llm":
+        return [item["message"] for item in backend_errors]
+    config = _normalize_speculative_config(_runtime_auto_config(config))
+    errors = [item["message"] for item in backend_errors]
 
     def add_error(message, *field_names):
         errors.append(message)
@@ -1230,6 +1346,16 @@ def validate_config(config: DeployConfig, field_errors: Optional[List[dict]] = N
     ori_path = _expand_user_path(config.ori.strip())
     if is_gguf_model(config.model) and ori_path and not os.path.isdir(ori_path):
         add_error("模型配置文件夹必须是已存在的本地目录。", "ori")
+
+    if config.command != "webui":
+        mmproj_path = _expand_user_path(config.mmproj.strip())
+        if mmproj_path:
+            if not is_gguf_model(config.model):
+                add_error("视觉模块需要配合 GGUF 主模型使用。", "mmproj")
+            if not mmproj_path.lower().endswith(".gguf") or not os.path.isfile(mmproj_path):
+                add_error("视觉模块必须是已存在的本地 .gguf 文件。", "mmproj")
+        if not _is_optional_memory_limit(config.force_ddr_limit):
+            add_error("内存上限必须是正数内存大小，例如 120g；留空表示自动规划。", "force_ddr_limit")
 
     if config.command in ("server", "webui"):
         try:
@@ -1269,7 +1395,15 @@ def validate_config(config: DeployConfig, field_errors: Optional[List[dict]] = N
     ):
         add_error("推测算法必须是 off、auto、mtp、dflash 或 dspark。", "speculative_algorithm")
 
+    if config.speculative_algorithm in ("", "auto", "dspark") and _optional_text(config.draft_threshold):
+        try:
+            if not 0 <= float(config.draft_threshold) <= 1:
+                raise ValueError()
+        except (TypeError, ValueError):
+            add_error("草稿阈值必须是 0 到 1 之间的数字；留空使用默认值 0.5。", "draft_threshold")
     draft_path = _expand_user_path(config.speculative_draft_model_path.strip())
+    if config.use_external_draft is True and not draft_path:
+        add_error("启用外挂草稿文件后必须选择草稿模型文件或目录。", "speculative_draft_model_path")
     draft_path_exists = bool(
         draft_path
         and (os.path.isdir(draft_path) or os.path.isfile(draft_path))
@@ -1309,6 +1443,23 @@ def validate_config(config: DeployConfig, field_errors: Optional[List[dict]] = N
     if not _is_ratio(config.gpu_mem_ratio):
         add_error("显存利用率必须是 0 到 1 之间的数字，例如 0.9。", "gpu_mem_ratio")
 
+    if config.config_mode == "auto" and config.command == "server":
+        for field_name, label in (("auto_gpu_memory_limit", "自动规划显存上限"),
+                                  ("auto_host_memory_limit", "自动规划内存上限")):
+            if not _is_optional_memory_limit(getattr(config, field_name)):
+                add_error(f"{label}必须是正数内存大小，例如 20g；留空表示自动读取。", field_name)
+        from argparse import ArgumentTypeError
+        from .util import _positive_int
+        for field_name, option, value in _runtime_auto_options(config):
+            try:
+                if option == "gpu_mem_ratio":
+                    if not _is_ratio(value):
+                        raise ValueError("ratio must be in (0, 1]")
+                else:
+                    _positive_int(value)
+            except (ArgumentTypeError, ValueError):
+                add_error(f"自动配置参数 --{option} 的值无效；留空表示自动规划。", field_name)
+
     if config.command == "server" and not config.host.strip():
         add_error("监听地址不能为空。", "host")
     if config.device == "cuda" and not _is_valid_cuda_device_id(config.cuda_device_id):
@@ -1345,11 +1496,24 @@ def validate_config(config: DeployConfig, field_errors: Optional[List[dict]] = N
     if not _is_optional_float(config.repeat_penalty, min_value=0):
         add_error("repeat_penalty 必须是大于等于 0 的数字，或留空使用模型默认值。", "repeat_penalty")
 
+    extra_options = set()
     if config.extra_args.strip():
         try:
-            shlex.split(config.extra_args)
+            extra_options = {arg[2:].split("=", 1)[0].replace("-", "_")
+                             for arg in shlex.split(config.extra_args) if arg.startswith("--")}
         except ValueError as exc:
             add_error(f"额外参数无法解析: {exc}", "extra_args")
+    if config.command != "webui":
+        forced_fields = ["force_ddr_limit"] if _optional_text(config.force_ddr_limit) else []
+        capped_fields = (["auto_host_memory_limit"] if config.command == "server" and config.config_mode == "auto"
+                         and _optional_text(config.auto_host_memory_limit) else [])
+        if "force_ddr_limit" in extra_options:
+            forced_fields.append("extra_args")
+        if "auto_host_memory_limit" in extra_options:
+            capped_fields.append("extra_args")
+        if forced_fields and capped_fields:
+            add_error("强制主存预算不能与自动主存上限同时设置。",
+                      *dict.fromkeys(forced_fields + capped_fields))
     if config.env_vars.strip():
         try:
             parse_env_vars(config.env_vars)

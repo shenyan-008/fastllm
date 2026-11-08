@@ -6,6 +6,9 @@
 #include "devices/cpu/cpudevice.h"
 #include "devices/cpu/deepseekv41-reference-math.h"
 #include "executor.h"
+#ifdef USE_NUMAS
+#include "devices/numas/numasdevice.h"
+#endif
 #include "devices/cpu/computeutils.h"
 #include "devices/cpu/kimi_k3_ops.h"
 
@@ -234,8 +237,9 @@ namespace fastllm {
         }
 
         auto *pool = GetAlivePool();
-        int workerCount = std::min(
-            (int)pool->threads.size(), (int)tasks.size());
+        const int first = pool->curActivateThreadInterval.first;
+        const int available = pool->curActivateThreadInterval.second - first;
+        int workerCount = std::min(available, (int)tasks.size());
         std::atomic<int> next(workerCount);
         std::vector<MultiThreadDeepSeekV4MoeTaskQueueOp> workers;
         workers.reserve(workerCount);
@@ -243,10 +247,10 @@ namespace fastllm {
             workers.emplace_back(&tasks, &next, i);
         }
         for (int i = 0; i < workerCount; i++) {
-            pool->PushOp(i, &workers[i]);
+            pool->PushOp(first + i, &workers[i]);
         }
         for (int i = 0; i < workerCount; i++) {
-            pool->Wait(i);
+            pool->Wait(first + i);
         }
         if (deleteTasks) {
             for (auto *task : tasks) {
@@ -3302,8 +3306,194 @@ namespace fastllm {
         }
     }
 
+    static bool V41NVFP4RowsSupported(Data *gateWeight, Data *downWeight, int rows, int dim) {
+        return rows >= 1 && rows <= 6 && gateWeight != nullptr && downWeight != nullptr &&
+            gateWeight->dataType == DataType::NVFP4 &&
+            downWeight->dataType == DataType::NVFP4 &&
+            gateWeight->blockK == 1 && downWeight->blockK == 1 &&
+            gateWeight->blockM == 32 && downWeight->blockM == 32 &&
+            gateWeight->dims.size() == 2 && downWeight->dims.size() == 2 &&
+            gateWeight->dims[1] == dim && downWeight->dims[0] == dim &&
+            dim > 0 && dim % 32 == 0 &&
+            gateWeight->dims[0] > 0 && gateWeight->dims[0] % 64 == 0 &&
+            downWeight->dims[1] == gateWeight->dims[0] / 2;
+    }
+
+    struct MultiThreadV41RowsInputOp : MultiThreadBaseOp {
+        const uint16_t *source;
+        float *destination;
+        int dim, quantBlock;
+        MultiThreadV41RowsInputOp(const uint16_t *source, float *destination,
+                                  int dim, int quantBlock)
+            : source(source), destination(destination), dim(dim), quantBlock(quantBlock) {}
+        void Run() override {
+            BFloat16ToFloat32(const_cast<uint16_t*>(source), destination, dim);
+            QuantizeDequantizeFP8E4M3Blocks(destination, dim, quantBlock);
+        }
+    };
+
+    struct MultiThreadV41RowsOutputOp : MultiThreadBaseOp {
+        const float *source;
+        uint16_t *destination;
+        int dim;
+        MultiThreadV41RowsOutputOp(const float *source, uint16_t *destination, int dim)
+            : source(source), destination(destination), dim(dim) {}
+        void Run() override {
+            for (int i = 0; i < dim; ++i) {
+                // Match the single-expert reduction, including signed zero.
+                destination[i] = Float32ToBFloat16RNEBits(
+                    0.0f + RoundFloat32ToBFloat16RNE(source[i]));
+            }
+        }
+    };
+
+    // The disk MoE verify batch sends several positions to one routed expert.
+    // Decode every expert's packed weights once for all of its rows, then
+    // dynamically schedule all experts and column chunks together. Compared
+    // with one full-thread launch per expert, this shares the projection
+    // barriers across experts without changing the arithmetic.
+    static void ScheduleV41RowsLinear(std::vector<MultiThreadBaseOp*> &tasks,
+            std::vector<MultiThreadLinearFloat32NVFP4Op> &storage,
+            Data &weight, float *input, float *output, int rows,
+            int inputColumns, int outputColumns, int chunk) {
+        float *scaleFloats = weight.scales.empty() ? nullptr : weight.scales.data();
+        uint8_t *scaleBytes = GetNVFP4ScaleData(weight);
+        const int begin = (int)storage.size();
+        for (int st = 0; st < outputColumns; st += chunk) {
+            storage.emplace_back(input, weight.cpuData, nullptr, output,
+                rows, inputColumns, outputColumns, st,
+                std::min(st + chunk, outputColumns), scaleFloats, scaleBytes,
+                weight.blockK, weight.blockM);
+            storage.back().compactDecode = true;
+        }
+        for (size_t i = begin; i < storage.size(); ++i) tasks.push_back(&storage[i]);
+    }
+
+    static bool TryV41MoeNVFP4Rows(Data &input, Data &output, Data **weights,
+            int expertCount, int topk, const int32_t *indices,
+            const float *scores, float swigluLimit, int activationQuantBlock) {
+        const int rows = input.dims[0], dim = input.dims[1];
+        if (rows < 2 || cpuInstructInfo.hasAVX512BF16 ||
+            std::getenv("FASTLLM_DSV4_DISABLE_CPU_MOE_FAST") ||
+            std::getenv("FASTLLM_DSV41_DISABLE_BATCHED_MOE") ||
+            topk != 1 || weights[0] != nullptr ||
+            weights[1] != nullptr || input.dataType != DataType::BFLOAT16 ||
+            output.dataType != DataType::BFLOAT16) return false;
+
+        // The disk cache groups routes by expert. Validate every contiguous
+        // group before writing output so an unsupported fallback cannot leave
+        // a partially computed row.
+        struct Group {
+            int first, rows, mid;
+            Data *gate, *down;
+            std::vector<float> x, gateOutput, activation, downOutput;
+        };
+        std::vector<Group> groups;
+        for (int first = 0; first < rows;) {
+            const int expert = indices[first];
+            if (expert < 0 || expert >= expertCount) return false;
+            int last = first + 1;
+            while (last < rows && indices[last] == expert) ++last;
+            if (!V41NVFP4RowsSupported(weights[(expert + 1) * 2],
+                    weights[(expert + 1) * 2 + 1], last - first, dim)) return false;
+            Data *gate = weights[(expert + 1) * 2];
+            groups.push_back({first, last - first,
+                              gate->dims[0] / 2, gate, weights[(expert + 1) * 2 + 1],
+                              {}, {}, {}, {}});
+            first = last;
+        }
+
+        output.Allocate(false);
+        std::vector<MultiThreadV41RowsInputOp> inputTasks;
+        std::vector<MultiThreadBaseOp*> tasks;
+        inputTasks.reserve(rows);
+        for (Group &group : groups) {
+            group.x.resize((size_t)group.rows * dim);
+            group.gateOutput.resize((size_t)group.rows * group.mid * 2);
+            group.activation.resize((size_t)group.rows * group.mid);
+            group.downOutput.resize((size_t)group.rows * dim);
+            for (int r = 0; r < group.rows; ++r) {
+                inputTasks.emplace_back((uint16_t*)input.cpuData +
+                    (size_t)(group.first + r) * dim,
+                    group.x.data() + (size_t)r * dim, dim, activationQuantBlock);
+            }
+        }
+        tasks.clear();
+        tasks.reserve(inputTasks.size());
+        for (auto &task : inputTasks) tasks.push_back(&task);
+        ScheduleDeepSeekV4MoeTasks(tasks, false);
+
+        std::vector<MultiThreadLinearFloat32NVFP4Op> gateStorage, downStorage;
+        size_t gateTaskCount = 0, downTaskCount = 0;
+        for (const Group &group : groups) {
+            gateTaskCount += (group.mid * 2 + 255) / 256;
+            downTaskCount += (dim + 255) / 256;
+        }
+        gateStorage.reserve(gateTaskCount);
+        downStorage.reserve(downTaskCount);
+        tasks.clear();
+        tasks.reserve(gateTaskCount);
+        for (Group &group : groups) {
+            ScheduleV41RowsLinear(tasks, gateStorage, *group.gate,
+                group.x.data(), group.gateOutput.data(), group.rows,
+                dim, group.mid * 2, 256);
+        }
+        ScheduleDeepSeekV4MoeTasks(tasks, false);
+
+        std::vector<MultiThreadDeepSeekV4MoeDownPrepareOp> activationTasks;
+        for (Group &group : groups) {
+            for (int r = 0; r < group.rows; ++r) {
+                for (int st = 0; st < group.mid; st += 128) {
+                    activationTasks.emplace_back(
+                        group.gateOutput.data() + (size_t)r * group.mid * 2,
+                        group.activation.data() + (size_t)r * group.mid, nullptr,
+                        group.mid, st, std::min(st + 128, group.mid), true,
+                        scores[group.first + r], swigluLimit,
+                        true, true, false, activationQuantBlock);
+                }
+            }
+        }
+        tasks.clear();
+        tasks.reserve(activationTasks.size());
+        for (auto &task : activationTasks) tasks.push_back(&task);
+        ScheduleDeepSeekV4MoeTasks(tasks, false);
+
+        tasks.clear();
+        tasks.reserve(downTaskCount);
+        for (Group &group : groups) {
+            ScheduleV41RowsLinear(tasks, downStorage, *group.down,
+                group.activation.data(), group.downOutput.data(), group.rows,
+                group.mid, dim, 256);
+        }
+        ScheduleDeepSeekV4MoeTasks(tasks, false);
+
+        std::vector<MultiThreadV41RowsOutputOp> outputTasks;
+        outputTasks.reserve(rows);
+        for (const Group &group : groups) {
+            for (int r = 0; r < group.rows; ++r) {
+                outputTasks.emplace_back(group.downOutput.data() + (size_t)r * dim,
+                    (uint16_t*)output.cpuData + (size_t)(group.first + r) * dim, dim);
+            }
+        }
+        tasks.clear();
+        tasks.reserve(outputTasks.size());
+        for (auto &task : outputTasks) tasks.push_back(&task);
+        ScheduleDeepSeekV4MoeTasks(tasks, false);
+
+        return true;
+    }
+
     void CpuMergeMOE::Run(const std::string &opType, const fastllm::DataDict &datas,
                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+#ifdef USE_NUMAS
+        if (CanRunHostMoe(datas, intParams)) {
+            RegisterUnboundHostMoe(reinterpret_cast<Data **>(datas.at("weights")),
+                                  intParams.at("weights___batch"));
+            NumasMergeMOE shared;
+            shared.Run(opType, datas, floatParams, intParams);
+            return;
+        }
+#endif
         fastllm::BaseOperator *op = (fastllm::BaseOperator*)(new CpuLinearOp());
  // auto ttt = std::chrono::system_clock::now();
  // std::vector <std::pair <std::string, float> > record;
@@ -3319,6 +3509,9 @@ namespace fastllm {
         float sharedScale = floatParams.find("sharedScale") != floatParams.end() ? floatParams.find("sharedScale")->second : 1.0f;        
         float swigluLimit = floatParams.find("swigluLimit") != floatParams.end() ?
                             floatParams.find("swigluLimit")->second : 0.0f;
+        const bool compactDecode = intParams.count("diskMoeDecode") && intParams.at("diskMoeDecode");
+        const bool diskRouteOutputs = compactDecode && intParams.count("diskMoePerRoute") &&
+                                      intParams.at("diskMoePerRoute");
         bool deepSeekV4Mode = intParams.find("deepSeekV4Mode") != intParams.end() &&
                               intParams.find("deepSeekV4Mode")->second != 0;
         int activationQuantBlock = intParams.count("activationQuantBlock") ? intParams.at("activationQuantBlock") : 128;
@@ -3375,6 +3568,7 @@ namespace fastllm {
                 if (weights[i] != nullptr &&
                     weights[i]->dataType == DataType::DATA_GGUF_FORMAT &&
                     !weights[i]->IsRepacked &&
+                    !(diskRouteOutputs && weights[i]->disableGGUFRepack) &&
                     uniqueWeights.insert(weights[i]).second) {
                     repackWeights.push_back(weights[i]);
                 }
@@ -3700,6 +3894,12 @@ namespace fastllm {
         } else if ((input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16 ||
                     input.dataType == DataType::BFLOAT16) &&
                 (weights[2]->dataType == DataType::DATA_GGUF_FORMAT)) {
+            // The disk hierarchy combines GPU and CPU routes in expert-ID
+            // order. Let that caller reuse this batched Q8 projection without
+            // first rounding/reducing the independent CPU contributions.
+            const bool diskPerRoute = diskRouteOutputs && n == 1 && input.dims[0] == 1 &&
+                !weights[0] && !weights[1] && output.dataType == FLOAT32 &&
+                output.dims == std::vector<int>({topk, input.dims[1]});
             int outer = n;
             float *floatInput = (float*)input.cpuData;
             std::vector <float> vInputs;
@@ -3744,6 +3944,36 @@ namespace fastllm {
                 auto *pool = GetAlivePool();
                 int threads = pool->threads.size();
                 ops.resize(threads);
+                struct DiskSingleProjection : MultiThreadLinearFloat32GGUFOp {
+                    using MultiThreadLinearFloat32GGUFOp::MultiThreadLinearFloat32GGUFOp;
+                    void Run() override {
+                        const auto type=static_cast<DataType>(int(DATA_GGUF_FORMAT)+
+                            int(static_cast<ggml_tensor *>(ggmlTensor)->type));
+                        LinearQ8K_GGUF_Kernel(q8kInputData,weightData,biasData,outputData,
+                                              n,m,k,st,end,type,type);
+                    }
+                };
+                auto launchProjection=[&](uint8_t *quant,uint8_t *data,float *target,float *bias,
+                                          Data *weight,int width,int rows,int first,int count){
+                    if(!diskPerRoute){
+                        LaunchLinearQ8KGGUF(quant,data,target,bias,weight,1,width,rows,ops,pool,first,count);
+                        return;
+                    }
+                    // Reuse the existing single-row kernel, which resolves
+                    // only that shape and hoists the constant GGUF strides.
+                    // Other CPU paths keep their ordinary worker operator.
+                    weight->Repack();
+                    const int blocks=rows/8,per=blocks/count;
+                    int begin=0;
+                    for(int tid=0;tid<count;++tid){
+                        int end=begin+per+(begin+per*(count-tid)<blocks);
+                        if(tid==count-1)end=blocks;
+                        ops[first+tid]=new DiskSingleProjection(quant,data,bias,target,weight->ggmlTensor,
+                                                                1,width,rows,begin*8,end*8);
+                        begin=end;
+                    }
+                    for(int tid=0;tid<count;++tid)pool->PushOp(first+tid,ops[first+tid]);
+                };
 
                 std::vector <std::vector <uint8_t> > &q8kInputsDown = moeIntSingleVarManager.uinputsDown;
                 q8kInputsDown.resize(v.size());
@@ -3801,8 +4031,8 @@ namespace fastllm {
                         int curK = weight->dims[0];
                         int curThread = (curK / k) * base;
                         
-                        LaunchLinearQ8KGGUF(q8kInputsGate[q8kInputGateIds[l]].data(), weightData,
-                            outputData, biasData, weight, 1, m, curK, ops, pool, threadSt, curThread);
+                        launchProjection(q8kInputsGate[q8kInputGateIds[l]].data(), weightData,
+                            outputData, biasData, weight, m, curK, threadSt, curThread);
                         threadSt += curThread;
                     }
                     for (int j = 0; j < ops.size(); j++) {
@@ -3864,8 +4094,8 @@ namespace fastllm {
                         auto &uinputDown = q8kInputsDown[l];
                         int curThread = (curK / k) * base;
 
-                        LaunchLinearQ8KGGUF(uinputDown.data(), weightDown->cpuData, results[l].data(), nullptr, weightDown, 
-                            1, mid, m, ops, pool, threadSt, curThread);
+                        launchProjection(uinputDown.data(), weightDown->cpuData, results[l].data(), nullptr,
+                            weightDown, mid, m, threadSt, curThread);
                         threadSt += curThread;               
                     }
 
@@ -3877,6 +4107,14 @@ namespace fastllm {
                     st = end;
                 }
 
+                if (diskPerRoute) {
+                    for (size_t j = 0; j < v.size(); ++j) {
+                        float *dst = reinterpret_cast<float *>(output.cpuData) + j * m;
+                        const float scale = v[j].second;
+                        for (int col = 0; col < m; ++col) dst[col] = results[j][col] * scale;
+                    }
+                    continue;
+                }
                 float *fLastOutput = ((float*)output.cpuData) + o * m;
                 std::vector <float> tempOutput;
                 if (output.dataType == DataType::FLOAT16 || output.dataType == DataType::BFLOAT16) {
@@ -4143,6 +4381,10 @@ namespace fastllm {
             int outer = n;
             float *floatInput = input.dataType == DataType::FLOAT32 ? (float*)input.cpuData : nullptr;
             output.Allocate(0.0f);
+
+            if (compactDecode && deepSeekV4Mode && activationQuantBlock == 32 && !useGeglu &&
+                TryV41MoeNVFP4Rows(input, output, weights, routedExpertCount, topk,
+                    indexData, scoreData, swigluLimit, activationQuantBlock)) return;
 
             if (deepSeekV4Mode && activationQuantBlock == 32 && !useGeglu &&
                 TryV41MoePrefill(input,output,weights,routedExpertCount,topk,indexData,scoreData,
@@ -4569,7 +4811,7 @@ namespace fastllm {
                             if (cpuInstructInfo.hasAVX512BF16) {
                                 LaunchLinearBFloat16NVFP4(expertBf16Input(idx), *weight, outputData, biasData, 1, m, curK, ops, pool, threadSt, curThread);
                             } else {
-                                LaunchLinearFloat32NVFP4(expertFloatInput(idx), *weight, outputData, biasData, 1, m, curK, ops, pool, threadSt, curThread);
+                                LaunchLinearFloat32NVFP4(expertFloatInput(idx), *weight, outputData, biasData, 1, m, curK, ops, pool, threadSt, curThread, compactDecode);
                             }
                         } else if (weight->dataType == DataType::BFLOAT16) {
                             LaunchLinearBFloat16BFloat16(expertBf16Input(idx), *weight, outputData, biasData, 1, m, curK, ops, pool, threadSt, curThread);
@@ -4689,7 +4931,7 @@ namespace fastllm {
                             if (cpuInstructInfo.hasAVX512BF16) {
                                 LaunchLinearBFloat16NVFP4((uint16_t*)middles[l].data(), *weightDown, results[l].data(), nullptr, 1, mid, m, ops, pool, threadSt, curThread);
                             } else {
-                                LaunchLinearFloat32NVFP4(swigluResults[l].data(), *weightDown, results[l].data(), nullptr, 1, mid, m, ops, pool, threadSt, curThread);
+                                LaunchLinearFloat32NVFP4(swigluResults[l].data(), *weightDown, results[l].data(), nullptr, 1, mid, m, ops, pool, threadSt, curThread, compactDecode);
                             }
                         } else if (weightDown->dataType == DataType::BFLOAT16) {
                             LaunchLinearBFloat16BFloat16((uint16_t*)middles[l].data(), *weightDown, results[l].data(), nullptr, 1, mid, m, ops, pool, threadSt, curThread);
@@ -4717,9 +4959,9 @@ namespace fastllm {
                     fLastOutput = tempOutput.data();
                 }
                 if (useDeepSeekV4MoeFast) {
+                    const int first = pool->curActivateThreadInterval.first;
                     int reduceThreads = std::min(
-                        {(int)pool->threads.size(),
-                         16, m});
+                        {pool->curActivateThreadInterval.second - first, 16, m});
                     std::vector<MultiThreadDeepSeekV4MoeReduceOp> reduceOps;
                     reduceOps.reserve(reduceThreads);
                     int per = m / reduceThreads;
@@ -4736,10 +4978,10 @@ namespace fastllm {
                         cur = end;
                     }
                     for (int i = 0; i < reduceThreads; i++) {
-                        pool->PushOp(i, &reduceOps[i]);
+                        pool->PushOp(first + i, &reduceOps[i]);
                     }
                     for (int i = 0; i < reduceThreads; i++) {
-                        pool->Wait(i);
+                        pool->Wait(first + i);
                     }
                 } else for (int j = 0; j < v.size(); j++) {
                     float value = deepSeekV4Mode ? 1.0f : v[j].second;
@@ -12528,17 +12770,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
 
         std::vector<int> previewNewPages;
-        previewNewPages.reserve(newPageCount);
-        if (newPageCount > 0) {
-            std::lock_guard<std::mutex> guard(manager.pageIndexLocker);
-            for (int i = 0; i < newPageCount && i < (int)manager.freePages.size(); i++) {
-                previewNewPages.push_back(manager.freePages[(int)manager.freePages.size() - 1 - i]);
-            }
-            int trieOffset = newPageCount - (int)previewNewPages.size();
-            for (int i = 0; i < trieOffset && i < (int)manager.triePages.size(); i++) {
-                previewNewPages.push_back(manager.triePages[(int)manager.triePages.size() - 1 - i]);
-            }
-        }
+        manager.PreviewUnusedPageIndices(newPageCount, previewNewPages);
         AssertInFastLLM((int)previewNewPages.size() >= newPageCount,
                         "CpuGenerateAppendPagedCacheBatchParamsOp: no enough pages for batch append.\n");
 

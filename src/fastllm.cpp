@@ -5,11 +5,16 @@
 #include "utils.h"
 
 #include "fastllm.h"
+#include "utils/inference_trace.h"
 #include "kvmem.h"
 
 #include "utils/load_stage_timing.h"
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+#include "devices/cuda/fastllm-fp8-auxiliary.h"
+#endif
 #ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda-native-prefill.h"
+#include "devices/cuda/cudaworkspace.h"
 #endif
 #include "contextconfig.h"
 #include "moe_cache_config.h"
@@ -125,6 +130,13 @@ namespace fastllm {
             fastllm::LoadStageTiming &allocTiming = fastllm::GetLoadStageTiming();
             allocTiming.allocForDataCalls.fetch_add(1, std::memory_order_relaxed);
             fastllm::ScopedLoadTimer _allocTimer(allocTiming.allocForDataUs);
+            if (data.cudaWorkspace) {
+                AssertInFastLLM(!data.isModelWeight && !data.isKVCache &&
+                    !data.isFake && !FastllmCudaGraphIsCapturingFast() &&
+                    data.cudaWorkspace->Device() == FastllmCudaGetDevice(),
+                    "CUDA scratch workspace cannot own persistent/captured tensors");
+                return AllocateCudaWorkspace(data.cudaWorkspace, bytes);
+            }
             if (data.isModelWeight && !data.directMemory) {
                 // TP NVFP4 sources are retired after each layer is repacked.
                 bool transientExpert = data.dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED &&
@@ -320,12 +332,16 @@ namespace fastllm {
     static bool cudaSharedExpert = false;
     static int cudaSlabMB = 0;
     static std::atomic<uint64_t> moeCudaCacheBytes{0};
+    static std::mutex moeCudaCacheDeviceMutex;
+    static std::map<int, uint64_t> moeCudaCacheDeviceBytes;
     static std::atomic<uint64_t> moeCpuCacheBytes{0};
     static bool enableAMX = false;
     static int maxTokens = -1;
     static int defaultPageLen = 128;
     static float gpuMemRatio = 0.9f;
-    static Data emptyData;
+    // Executors update even empty tensors' placement metadata. Rank workers
+    // must not concurrently mutate one process-wide optional-bias sentinel.
+    static thread_local Data emptyData;
 
     void SetModelLoadProgressCallback(const ModelLoadProgressCallback &callback) {
         std::lock_guard<std::mutex> guard(modelLoadProgressLocker);
@@ -466,12 +482,27 @@ namespace fastllm {
     }
 
     void SetMoeCudaCacheBytes(uint64_t bytes) {
-        moeCudaCacheBytes = bytes;
+        {
+            std::lock_guard<std::mutex> lock(moeCudaCacheDeviceMutex);
+            moeCudaCacheDeviceBytes.clear();
+            moeCudaCacheBytes = bytes;
+        }
         TrimDiskMoeCache();
     }
 
     uint64_t GetMoeCudaCacheBytes() {
         return moeCudaCacheBytes;
+    }
+
+    void SetMoeCudaCacheDeviceBytes(int device, uint64_t bytes) {
+        std::lock_guard<std::mutex> lock(moeCudaCacheDeviceMutex);
+        moeCudaCacheDeviceBytes[device] = bytes;
+    }
+
+    uint64_t GetMoeCudaCacheDeviceBytes(int device) {
+        std::lock_guard<std::mutex> lock(moeCudaCacheDeviceMutex);
+        auto it = moeCudaCacheDeviceBytes.find(device);
+        return it == moeCudaCacheDeviceBytes.end() ? moeCudaCacheBytes.load() : it->second;
     }
 
     namespace {
@@ -519,17 +550,15 @@ namespace fastllm {
 #ifdef PY_API
         py::gil_scoped_release release;
 #endif
-        globalLocker.lock();
+        std::lock_guard<std::mutex> lock(globalLocker);
+        t = std::max(1, t);
         if (fastllmAliveThreadPool != nullptr) {
             fastllmAliveThreadPool->ResizeThreads(t);
-        } else {
-            fastllmAliveThreadPool = new AliveThreadPool(t);
         }
-        threads = fastllmAliveThreadPool->threads.size();
-        globalLocker.unlock();
-#ifdef PY_API
-        py::gil_scoped_acquire acquire;
-#endif
+        // NUMA discovery also sets a default during library initialization.
+        // Record it without creating workers, so explicit/auto configuration
+        // can replace it before the first CPU operation needs the pool.
+        threads = t;
     }
     void SetThreads(int t) {
         SetAliveThreads(t);
@@ -593,8 +622,9 @@ namespace fastllm {
     }
 
     AliveThreadPool *GetAlivePool() {
+        std::lock_guard<std::mutex> lock(globalLocker);
         if (fastllmAliveThreadPool == nullptr) {
-            SetAliveThreads(threads);
+            fastllmAliveThreadPool = new AliveThreadPool(threads);
         }
         return fastllmAliveThreadPool;
     }
@@ -1160,12 +1190,13 @@ namespace fastllm {
     }
 
     void Data::FakeFrom(const Data &ori, size_t offset) {
-        if (ori.kvMemConfig || kvMemConfig) {
+        if (ori.kvMemConfig || kvMemConfig || ori.kvStorageOwner || kvStorageOwner) {
             throw std::runtime_error("KVMem cache views require an explicit backend implementation");
         }
         AssertInFastLLM(!ori.cudaNativeNvfp4Layout, "Native NVFP4 weight views require restoring the source layout first.");
         this->cudaNativeNvfp4Layout = false;
         this->dataType = ori.dataType;
+        this->kvCacheFp8Indexer = ori.kvCacheFp8Indexer;
         this->UpdateUnitSize();
         this->isFake = true;
         this->dataDevice = ori.dataDevice;
@@ -1184,7 +1215,15 @@ namespace fastllm {
 
     void Data::CopyFrom(const Data &ori) {
         if (this == &ori) return;
-        if (ori.kvMemConfig || kvMemConfig) {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+#ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
+        FastllmCudaReleaseMxfp8CutlassCache(this);
+#endif
+        if (!this->isFake && this->extraCudaData.size() >= 7)
+            FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
+#endif
+
+        if (ori.kvMemConfig || kvMemConfig || ori.kvStorageOwner || kvStorageOwner) {
             throw std::runtime_error("KVMem cache snapshots require an explicit backend implementation");
         }
 #ifdef USE_CUDA
@@ -1215,6 +1254,7 @@ namespace fastllm {
 #endif
         this->name = ori.name;
         this->isKVCache = ori.isKVCache;
+        this->kvCacheFp8Indexer = ori.kvCacheFp8Indexer;
         this->isLinearAttention = ori.isLinearAttention;
         this->isLinearAttentionTransposed = ori.isLinearAttentionTransposed;
         this->cacheUid = ori.cacheUid;
@@ -2309,7 +2349,15 @@ namespace fastllm {
         if (isFake)
             return;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        if (this->dataType == DataType::DATA_GGUF_FORMAT) {
+#ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
+        FastllmCudaReleaseMxfp8CutlassCache(this);
+#endif
+        if (!this->isFake && this->extraCudaData.size() >= 7)
+            FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
+#endif
+
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (this->dataType == DataType::DATA_GGUF_FORMAT || this->dataType == DataType::NVFP4) {
             FastllmCudaReleaseMoeGGUFResident(this);
         }
 #endif
@@ -2508,7 +2556,7 @@ namespace fastllm {
         }
 #ifdef USE_CUDA
 #ifndef USE_ROCM
-        if (this->dataType == DataType::DATA_GGUF_FORMAT) {
+        if (this->dataType == DataType::DATA_GGUF_FORMAT || this->dataType == DataType::NVFP4) {
             FastllmCudaReleaseMoeGGUFResident(this);
         }
 #endif
@@ -2539,6 +2587,13 @@ namespace fastllm {
         if (isFake) {
             return;
         }
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+#ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
+        FastllmCudaReleaseMxfp8CutlassCache(this);
+#endif
+        if (!this->isFake && this->extraCudaData.size() >= 7)
+            FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
+#endif
         if (!this->kvMemCache && this->isPagedKVCache && !this->pageIndex.empty()) {
             this->pagedKVCacheData->ReleasePageIndices(this->pageIndex);
         }
@@ -2910,7 +2965,15 @@ namespace fastllm {
             return;
         }
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        if (this->dataType == DataType::DATA_GGUF_FORMAT) {
+#ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
+        FastllmCudaReleaseMxfp8CutlassCache(this);
+#endif
+        if (!this->isFake && this->extraCudaData.size() >= 7)
+            FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
+#endif
+
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (this->dataType == DataType::DATA_GGUF_FORMAT || this->dataType == DataType::NVFP4) {
             FastllmCudaReleaseMoeGGUFResident(this);
         }
 #endif
@@ -3480,12 +3543,24 @@ namespace fastllm {
 
     Random fastllmRandom;
 
-    static bool ToolCallConstraintAllowsToken(const GenerationConfig &config, int tokenId) {
-        const auto &allowed = config.tool_call_allowed_token_ids;
-        if (allowed.empty()) {
-            return true;
+    void ApplyToolTokenMask(Data &logits, int row, const GenerationConfig &config) {
+        if (!config.tool_call_token_mask) return;
+        const int vocab = logits.dims.back();
+        AssertInFastLLM(logits.dataType == FLOAT32 && row >= 0 &&
+            (uint64_t)(row + 1) * vocab <= logits.Count(0) &&
+            config.tool_call_token_mask->size() >= (size_t)(vocab + 31) / 32,
+            "Invalid tool grammar logits mask.");
+#ifdef USE_CUDA
+        if (logits.dataDevice == DataDevice::CUDA) {
+            FastllmCudaSetDevice(logits.dataDeviceIds.at(0));
+            FastllmCudaApplyTokenMask((float *)logits.cudaData + (size_t)row * vocab,
+                config.tool_call_token_mask->data(), vocab);
+            return;
         }
-        return std::binary_search(allowed.begin(), allowed.end(), tokenId);
+#endif
+        float *values = (float *)logits.cpuData + (size_t)row * vocab;
+        for (int token = 0; token < vocab; ++token)
+            if (!config.AllowsToolToken(token)) values[token] = -INFINITY;
     }
 
     int LLMSampling(Data &logits, int outerOffset,
@@ -3513,7 +3588,7 @@ namespace fastllm {
             topk = 1;
         }
         std::vector <std::pair <float, int> > v;
-        bool hasToolNameMask = !config.tool_call_allowed_token_ids.empty();
+        bool hasToolMask = config.tool_call_token_mask || !config.tool_call_allowed_token_ids.empty();
         if (topk <= 64) {
             v.reserve(topk);
             auto betterThan = [](const std::pair<float, int> &a,
@@ -3525,7 +3600,7 @@ namespace fastllm {
                 std::vector<std::pair<float, int> >,
                 decltype(betterThan)> heap(betterThan);
             for (int i = 0; i < vocabSize; i++) {
-                if (hasToolNameMask && !ToolCallConstraintAllowsToken(config, i)) {
+                if (hasToolMask && !config.AllowsToolToken(i)) {
                     continue;
                 }
                 std::pair<float, int> cur = std::make_pair(base[i] * invTemp, i);
@@ -3546,7 +3621,7 @@ namespace fastllm {
         } else {
             v.reserve(vocabSize);
             for (int i = 0; i < vocabSize; i++) {
-                if (hasToolNameMask && !ToolCallConstraintAllowsToken(config, i)) {
+                if (hasToolMask && !config.AllowsToolToken(i)) {
                     continue;
                 }
                 v.push_back(std::make_pair(-base[i] * invTemp, i));
@@ -3559,7 +3634,8 @@ namespace fastllm {
                 v[i].first = -v[i].first;
             }
         }
-        if (v.empty() && hasToolNameMask) {
+        AssertInFastLLM(!config.tool_call_token_mask || !v.empty(), "Empty tool grammar sampling support.");
+        if (v.empty() && hasToolMask) {
             GenerationConfig fallbackConfig = config;
             fallbackConfig.tool_call_allowed_token_ids.clear();
             return LLMSampling(logits, outerOffset, fallbackConfig, tokens);
@@ -3601,10 +3677,12 @@ namespace fastllm {
         candidateOffsets.reserve(topk);
         for (int i = 0; i < topk; i++) {
             int tokenId = (int)base[i * 2];
-            if (ToolCallConstraintAllowsToken(config, tokenId)) {
+            if (config.AllowsToolToken(tokenId)) {
                 candidateOffsets.push_back(i);
             }
         }
+        AssertInFastLLM(!config.tool_call_token_mask || !candidateOffsets.empty(),
+                       "Empty compact tool grammar sampling support.");
         if (candidateOffsets.empty() && !config.tool_call_allowed_token_ids.empty()) {
             GenerationConfig fallbackConfig = config;
             fallbackConfig.tool_call_allowed_token_ids.clear();
@@ -6015,8 +6093,8 @@ namespace fastllm {
         std::string normalized = device;
         std::transform(normalized.begin(), normalized.end(), normalized.begin(),
                        [](unsigned char c) { return (char)std::tolower(c); });
-        AssertInFastLLM(normalized == "cpu" || normalized == "disk",
-                        "ngram device should be cpu or disk.\n");
+        AssertInFastLLM(normalized == "cpu" || normalized == "disk" || normalized == "cuda",
+                        "ngram device should be cpu, disk or cuda.\n");
         defaultNgramDevice = normalized;
     }
 
@@ -6930,6 +7008,7 @@ namespace fastllm {
             CacheTrieNode *child;
             if (it == cur->children.end()) {
                 child = new CacheTrieNode();
+                child->nodeId = ++this->nextTrieNodeId;
                 child->extraKey = extra;
                 child->parent = cur;
                 child->edgeHash = h;
@@ -7143,5 +7222,148 @@ namespace fastllm {
             this->pageTimestamp[page] = touched;
             it->second->timestamp = touched;
         }
+    }
+
+    // Upstream prefix-preview interface on this cache manager. The hashes are
+    // HashTokenPage values of whole text pages; they equal this trie's edge
+    // hashes for pages without an extra key, and a media page never matches.
+    // Each lookup walks from the root and validates every node, because this
+    // manager may detach a page from a node that keeps its children; a cached
+    // anchor alone does not prove that its ancestors still own valid pages.
+    CacheTrieNode *PagedCacheManager::FindPrefixLocked(const std::vector<uint64_t> &hashes,
+                                                     PagedPrefixMatch &match) {
+        CacheTrieNode *cur = this->trieRoot;
+        int count = 0;
+        for (; cur != nullptr && count < (int)hashes.size(); ++count) {
+            auto it = cur->children.find(hashes[count]);
+            if (it == cur->children.end()) break;
+            CacheTrieNode *child = it->second;
+            if (child == nullptr || !child->extraKey.empty() || child->pageId < 0 ||
+                child->pageId >= (int)this->pageTimestamp.size() ||
+                this->pageTimestamp[child->pageId] != child->timestamp) break;
+            cur = child;
+        }
+        match = {};
+        if (count > 0) {
+            match.nodeId = cur->nodeId;
+            match.pageId = cur->pageId;
+            match.generation = cur->timestamp;
+            match.pages = count;
+        }
+        return cur;
+    }
+
+    int PagedCacheManager::PreviewPrefix(const std::vector<uint64_t> &hashes, PagedPrefixMatch &match) {
+        std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+        FindPrefixLocked(hashes, match);
+        return match.pages;
+    }
+
+    void PagedCacheManager::QueryPrefix(const std::vector<uint64_t> &hashes, PagedPrefixMatch &match,
+                                       std::vector<int> &cachedPageIds, bool pick) {
+        // Same contract as Query(tokens): report validated pages; without pick,
+        // acquire no references and leave recency unchanged.
+        std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+        CacheTrieNode *cur = FindPrefixLocked(hashes, match);
+        cachedPageIds.resize(match.pages);
+        for (int i = match.pages - 1; i >= 0; --i, cur = cur->parent) cachedPageIds[i] = cur->pageId;
+        if (pick) {
+            PickLocked(cachedPageIds);
+            if (!cachedPageIds.empty()) {
+                const long long touched = ++this->currentTimestamp;
+                for (int page : cachedPageIds) {
+                    this->pageTimestamp[page] = touched;
+                    this->pageToTrieNode.at(page)->timestamp = touched;
+                }
+            }
+        }
+    }
+
+    void PagedCacheManager::RecordPrefix(const std::vector<uint64_t> &hashes, const std::vector<int> &pages) {
+        if (this->onRecordPage || this->onRecyclePage) {
+            // The page ledger identifies a page by its full prefix, which needs
+            // the tokens. Publishing from hashes alone would record a wrong
+            // identity, so this manager keeps the page out of the trie instead.
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true)) {
+                fprintf(stderr, "[PagedCache] RecordPrefix skipped: page ledger callbacks "
+                                "need token-based Record().\n");
+            }
+            return;
+        }
+        PageHashes prehashed;
+        prehashed.tokenCount = hashes.size() * (size_t)this->pageLen;
+        prehashed.pageLen = this->pageLen;
+        prehashed.pageHash = hashes;
+        RecordRangeImpl(nullptr, prehashed.tokenCount, pages, nullptr, &prehashed);
+    }
+
+    bool PagedCacheManager::PreviewUnreferencedPrefixPages(const PagedPrefixMatch &match, int pages,
+                                                          std::vector<int> &unreferenced) {
+        PagedPrefixPath path;
+        return PreviewUnreferencedPrefixPages(match, pages, unreferenced, path);
+    }
+
+    bool PagedCacheManager::PreviewUnreferencedPrefixPages(const PagedPrefixMatch &match, int pages,
+                                                          std::vector<int> &unreferenced, PagedPrefixPath &path) {
+        std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+        unreferenced.clear();
+        if (pages == 0) return true;
+        auto mapped = match.pageId >= 0 ? this->pageToTrieNode.find(match.pageId) : this->pageToTrieNode.end();
+        CacheTrieNode *node = mapped == this->pageToTrieNode.end() ? nullptr : mapped->second;
+        if (pages < 0 || pages > match.pages || node == nullptr ||
+            node->nodeId != match.nodeId || node->timestamp != match.generation ||
+            match.pageId >= (int)this->pageTimestamp.size() ||
+            this->pageTimestamp[match.pageId] != match.generation) return false;
+        // Rebuild and validate the whole ancestor path on every call (see
+        // FindPrefixLocked). Reference counts are read live, never memoized.
+        path.manager = nullptr;
+        path.anchor = {};
+        path.bindingVersion = 0;
+        path.pageIds.resize(match.pages);
+        for (int depth = match.pages; depth > 0; --depth, node = node->parent) {
+            if (node == nullptr || node == this->trieRoot || node->pageId < 0 ||
+                !node->extraKey.empty() ||
+                node->pageId >= (int)this->pageTimestamp.size() ||
+                this->pageTimestamp[node->pageId] != node->timestamp) {
+                path.pageIds.clear();
+                return false;
+            }
+            path.pageIds[depth - 1] = node->pageId;
+        }
+        if (node != this->trieRoot) {
+            path.pageIds.clear();
+            return false;
+        }
+        path.manager = this;
+        path.anchor = match;
+        for (int i = pages - 1; i >= 0; --i)
+            if (this->pageRefCount[path.pageIds[i]] == 0) unreferenced.push_back(path.pageIds[i]);
+        return true;
+    }
+
+    void PagedCacheManager::PreviewUnusedPageIndices(int count, std::vector<int> &pages) {
+        // Same order as this manager's allocation preview: free pages from the
+        // tail first, then unreferenced trie pages. Nothing is reserved.
+        std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+        pages.clear();
+        if (count <= 0) return;
+        pages.reserve(count);
+        for (int i = 0; i < count && i < (int)this->freePages.size(); i++) {
+            pages.push_back(this->freePages[(int)this->freePages.size() - 1 - i]);
+        }
+        int trieOffset = count - (int)pages.size();
+        for (int i = 0; i < trieOffset && i < (int)this->triePages.size(); i++) {
+            pages.push_back(this->triePages[(int)this->triePages.size() - 1 - i]);
+        }
+    }
+
+    bool PagedCacheManager::IsCachedPage(int pageIndex, long long generation) {
+        std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+        auto mapped = this->pageToTrieNode.find(pageIndex);
+        if (mapped == this->pageToTrieNode.end() || mapped->second == nullptr) return false;
+        CacheTrieNode *node = mapped->second;
+        return node->pageId == pageIndex && pageIndex < (int)this->pageTimestamp.size() &&
+               node->timestamp == generation && this->pageTimestamp[pageIndex] == generation;
     }
 }

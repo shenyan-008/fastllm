@@ -1,4 +1,5 @@
 #include "fastllm-cuda-gguf-projections.h"
+#include "fastllm-cuda-v41-gguf.h"
 #include "fastllm-gguf-mmq-common.cuh"
 #include "fastllm-gguf-moe-stream.cuh"
 #include "fastllm-gguf-moe-glm5.h"
@@ -12,6 +13,7 @@
 
 namespace fastllm_gguf_mmq {
 #include "mmq.cuh"
+#include "fastllm-gguf-mmq-iq1.cuh"
 #include "../moe/fastllm-moe-gguf-q8.cuh"
 #include "fastllm-gguf-mmq-io.cuh"
 #include "fastllm-gguf-moe-grouped.cuh"
@@ -103,25 +105,80 @@ bool FastllmCudaMoeGGUFGrouped(const fastllm::Data &input, fastllm::Data &gate,
         deepSeekV41, swigluLimit, nullptr);
 }
 
-size_t fastllm_gguf_mmq::StreamedMoeWorkspaceBytes(int rows, int hidden, int inter, int topk, int capacity) {
-    return grouped_moe::StreamedWorkspace(nullptr, rows, hidden, inter, topk, capacity).bytes;
+size_t fastllm_gguf_mmq::StreamedMoeWorkspaceBytes(int rows, int hidden, int inter, int topk, int capacity, bool nativeV41, bool compactScratch) {
+    return grouped_moe::StreamedWorkspace(nullptr, rows, hidden, inter, topk, capacity, nativeV41, compactScratch).bytes;
 }
 
 bool fastllm_gguf_mmq::RunStreamedMoe(StreamedMoePhase phase, const fastllm::Data &input,
         fastllm::Data &gate, fastllm::Data &output, void *workspace, int capacity,
         int hidden, int inter, int topk, int gateType, int downType,
         const StreamedMoeBatch &batch, const float *scores, bool glm5,
-        float swigluLimit, const int32_t *indices) {
-    if (glm5 && (input.dataType != fastllm::BFLOAT16 || !indices)) return false;
+        float swigluLimit, const int32_t *indices, bool nativeV41) {
+    if ((glm5 || nativeV41) && (input.dataType != fastllm::BFLOAT16 || !indices)) return false;
     switch (input.dataType) {
 #define STREAMED_RUN(DType, T) case fastllm::DType: return grouped_moe::RunStreamed( \
         phase, static_cast<const T *>(input.cudaData), static_cast<T *>(gate.cudaData), \
         static_cast<T *>(output.cudaData), workspace, capacity, input.dims[0], hidden, inter, topk, \
-        gateType, downType, batch, scores, glm5, swigluLimit, indices);
+        gateType, downType, batch, scores, glm5, swigluLimit, indices, nativeV41);
         STREAMED_RUN(FLOAT32, float)
         STREAMED_RUN(FLOAT16, half)
         STREAMED_RUN(BFLOAT16, __nv_bfloat16)
 #undef STREAMED_RUN
         default: return false;
     }
+}
+
+bool FastllmCudaV41GGUFStreamedSupported(int gateType, int downType,
+        int rows, int hidden, int inter, int experts, int topk) {
+    using namespace fastllm_gguf_mmq;
+    const auto supported = [](int type) {
+        return type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M ||
+            type == GGML_TYPE_Q2_0 || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ||
+            type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS ||
+            type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS;
+    };
+    if (rows <= 32 || !supported(gateType) || !supported(downType) ||
+        hidden <= 0 || hidden > 24576 || hidden%256 ||
+        inter <= 0 || inter > 24576 || inter%256 ||
+        experts <= 0 || experts > 1024 || topk <= 0 || topk > 32 ||
+        // Route IDs and the final flattened reduction still use signed int.
+        // Input quantization is launched in bounded row windows; grouped
+        // compute/activation grids use only the bounded padded route slice.
+        int64_t(rows) * std::max(hidden, topk) > INT32_MAX - 255 ||
+        !int8_mma_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) return false;
+    return true;
+}
+
+size_t FastllmCudaV41GGUFGroupedWorkspaceBytes(int gateType, int downType,
+        int rows, int hidden, int inter, int experts, int topk) {
+    using namespace fastllm_gguf_mmq;
+    if (!FastllmCudaV41GGUFStreamedSupported(gateType, downType,
+            rows, hidden, inter, experts, topk) || rows > 4096 ||
+        int64_t(rows)*topk + experts*(grouped_moe::kTile-1) + grouped_moe::kTile-1 > 65535) return 0;
+    return grouped_moe::Workspace(nullptr, rows, hidden, inter, experts, topk).bytes;
+}
+
+bool FastllmCudaV41GGUFGroupedProjection(bool gate, int type, const void *inputQ8,
+        void *outputBF16, const void *weightPointers, const int32_t *indices,
+        void *workspace, int rows, int hidden, int inter, int experts, int topk) {
+    using namespace fastllm_gguf_mmq;
+    grouped_moe::Workspace w(workspace, rows, hidden, inter, experts, topk);
+    const auto *weights = static_cast<const uint8_t *const *>(weightPointers);
+    if (gate) grouped_moe::PrepareRoutes(weights, indices, w, rows*topk, experts, cudaStreamPerThread);
+    const int columns = gate ? hidden : inter, width = gate ? 2*inter : hidden;
+    // IQ1_S consumes the original FP16 scale AND sum. K-format bias
+    // corrections use integer sums; all other formats consume D4 scales.
+    const bool ds4 = type == GGML_TYPE_IQ1_S;
+    const dim3 gather((w.activeRows+7)/8, columns/128);
+    if (ds4) grouped_moe::GatherNativeV41<true><<<gather, 256, 0, cudaStreamPerThread>>>(
+        static_cast<const block_q8_1 *>(inputQ8), w.quantized, w.groupRoutes,
+        w.offsets+experts, columns, w.capacity, gate ? topk : 1);
+    else grouped_moe::GatherNativeV41<false><<<gather, 256, 0, cudaStreamPerThread>>>(
+        static_cast<const block_q8_1 *>(inputQ8), w.quantized, w.groupRoutes,
+        w.offsets+experts, columns, w.capacity, gate ? topk : 1);
+    if (!grouped_moe::NativeV41Matrix(type, weights, gate ? 0 : 1, w,
+            experts, columns, width, cudaStreamPerThread)) return false;
+    grouped_moe::ScatterNativeV41<<<dim3((width+255)/256, rows*topk), 256, 0, cudaStreamPerThread>>>(
+        w.products, static_cast<__nv_bfloat16 *>(outputBF16), w.routeGroups, width);
+    return cudaGetLastError() == cudaSuccess;
 }

@@ -3,6 +3,10 @@
 //
 
 #include "model.h"
+#include "models/mimo_tool_grammar.h"
+#include "models/naive_n05_flash.h"
+#include "models/clover.h"
+#include "parallel/model.h"
 #include "devices/disk/diskdevice.h"
 #include "moe_cache_config.h"
 #include "utils/prefix_cache_logging.h"
@@ -10,6 +14,8 @@
 #include "utils/disk_prefix_cache.h"
 #include "utils/disk_prefix_storage_config.h"
 #endif
+#include "utils/autotune.h"
+#include "cpu_thread_bench.h"
 
 #include <cstring>
 #include <csignal>
@@ -48,8 +54,17 @@ struct FASTLLM_PYTOOLS_INIT {
 
 static thread_local std::string fastllmPytoolsWarmupError;
 static thread_local std::string fastllmPytoolsContextResult;
+static thread_local std::string fastllmPytoolsCloverError;
 
 extern "C" {
+    DLL_EXPORT bool start_autotune_recording(const char *path) {
+        try { return path && fastllm::StartAutotuneRecording(path); }
+        catch (...) { return false; }
+    }
+    DLL_EXPORT bool stop_autotune_recording() {
+        try { return fastllm::StopAutotuneRecording(); }
+        catch (...) { return false; }
+    }
     typedef void (*FastllmModelLoadProgressCallback)(const char *stage,
                                                      uint64_t current,
                                                      uint64_t total,
@@ -87,6 +102,53 @@ extern "C" {
         return fastllm::GetThreads();
     }
 
+    DLL_EXPORT const char *benchmark_cpu_linear_threads(int hidden, int intermediate, int kind,
+            const int *counts, int count, int budgetMs) {
+        static thread_local std::string result;
+        try {
+            if (!counts || count < 1 || count > 8 || hidden < 1 || intermediate < 1 ||
+                    budgetMs < 1 || budgetMs > 1000) return nullptr;
+            result = BenchmarkCpuLinearThreads(hidden, intermediate, kind, counts, count, budgetMs);
+            return result.c_str();
+        } catch (...) { return nullptr; }
+    }
+
+    DLL_EXPORT const char *benchmark_cpu_moe_threads(int hidden, int intermediate, int kind,
+            int rows, int topk, const int *counts, int count, int budgetMs) {
+#ifdef USE_NUMAS
+        static thread_local std::string result;
+        try {
+            if (!counts || count < 1 || count > 8 || hidden < 256 || hidden > 8192 ||
+                    intermediate < 256 || intermediate > 4096 || rows < 1 || rows > 32 ||
+                    topk < 1 || topk > 16 || budgetMs < 1 || budgetMs > 1000) return nullptr;
+            for (int i = 0; i < count; ++i)
+                if (counts[i] < 1 || counts[i] > 128) return nullptr;
+            result = BenchmarkCpuMoeThreads(hidden, intermediate, kind, rows, topk, counts, count, budgetMs);
+            return result.c_str();
+        } catch (...) { return nullptr; }
+#else
+        return nullptr;
+#endif
+    }
+
+    DLL_EXPORT const char *benchmark_cpu_standard_moe_threads(int hidden, int intermediate, int kind, int downKind,
+            int rows, int topk, const int *counts, int count, int budgetMs) {
+#ifdef USE_NUMAS
+        static thread_local std::string result;
+        try {
+            if (!counts || count < 1 || count > 8 || hidden < 256 || hidden > 8192 ||
+                    intermediate < 256 || intermediate > 4096 || rows < 1 || rows > 32 ||
+                    topk < 1 || topk > 16 || budgetMs < 1 || budgetMs > 1000) return nullptr;
+            for (int i = 0; i < count; ++i)
+                if (counts[i] < 1 || counts[i] > 128) return nullptr;
+            result = BenchmarkCpuMoeThreads(hidden, intermediate, kind, rows, topk, counts, count, budgetMs, true, downKind);
+            return result.c_str();
+        } catch (...) { return nullptr; }
+#else
+        return nullptr;
+#endif
+    }
+
     DLL_EXPORT void set_cpu_low_mem(bool low) {
         fastllm::SetLowMemMode(low);
     }
@@ -105,6 +167,19 @@ extern "C" {
 
     DLL_EXPORT void set_moe_cuda_cache(uint64_t bytes) {
         fastllm::SetMoeCudaCacheBytes(bytes);
+    }
+
+    DLL_EXPORT void set_moe_cuda_cache_device(int device, uint64_t bytes) {
+        fastllm::SetMoeCudaCacheDeviceBytes(device, bytes);
+    }
+
+    // CUDA ordinals obey CUDA_VISIBLE_DEVICES, unlike nvidia-smi indices.
+    DLL_EXPORT bool get_cuda_memory_info(int device, uint64_t *values) {
+#ifdef USE_CUDA
+        return values && FastllmCudaGetMemoryInfo(device, values[0], values[1]);
+#else
+        return false;
+#endif
     }
 
     DLL_EXPORT bool set_moe_cache_policy(float halfLife, int updateInterval,
@@ -144,7 +219,15 @@ extern "C" {
         auto s = fastllm::GetDiskMoeCacheStats();
         const uint64_t result[] = {s.cpuBytes, s.cudaBytes, s.cpuHits, s.cudaHits, s.misses,
             s.diskBytes, s.uploads, s.cpuEvictions, s.cudaEvictions,
-            s.cpuCudaOverlapBytes, s.cudaDemotions, s.cudaDemotionBytes};
+            s.cpuCudaOverlapBytes, s.cudaDemotions, s.cudaDemotionBytes,
+            s.cpuWorkspaceBytes, s.cpuBufferReuses, s.cpuBufferAllocations,
+            s.cpuReclaims, s.asyncMaintenance,
+            s.cpuBufferMmaps, s.cpuBufferMunmaps, s.cpuBufferSplits, s.cpuBufferCoalesces,
+            s.canonicalPromotionChecks, s.canonicalPromotionRejects, s.canonicalResidenceRejects,
+            s.canonicalUploadBytes, s.canonicalUploadUs, s.canonicalDownloadUs,
+            s.decodeHandoffD2HCopies, s.decodeHandoffD2HBytes, s.decodeHandoffWaitUs,
+            s.decodeOutputH2DCopies, s.decodeOutputH2DBytes,
+            s.residentReadbackCopies, s.residentReadbackBytes, s.residentReadbackWaitUs};
         const int count = sizeof(result) / sizeof(result[0]);
         if (values && capacity > 0) std::copy_n(result, std::min(capacity, count), values);
         return count;
@@ -366,6 +449,20 @@ extern "C" {
         auto root = json11::Json::parse(payload, error);
         if (!error.empty() || root.is_null()) {
             return false;
+        }
+        const auto &structure = root["structural_tag"];
+        if (structure["format"].string_value() == "mimo_xml") {
+            auto names = read_string_array(structure["allowed_names"]);
+            auto parameters = read_string_array_map(structure["parameter_names_by_tool"]);
+            std::map<std::string, std::vector<std::string>> tools;
+            for (const auto &name : names) tools[name] = parameters[name];
+            try {
+                config.tool_call_grammar = std::make_shared<fastllm::MimoToolGrammar>(tools,
+                    structure["requires_tool_call"].bool_value(), structure["max_tool_calls"].int_value() == 1);
+            } catch (const std::exception &) { return false; }
+            config.tool_call_grammar_state = 0;
+            config.tool_call_token_mask.reset();
+            return true;
         }
         json11::Json contentSampling = root["content_sampling"];
         if (contentSampling.is_object() &&
@@ -772,6 +869,35 @@ extern "C" {
         return;
     }
 
+    DLL_EXPORT const char *configure_attention_parallel_llm_model(int modelId, int size) {
+        fastllmPytoolsContextResult.clear();
+        try {
+            auto *adapter = dynamic_cast<fastllm::parallel::AttentionParallelModel*>(models.GetModel(modelId));
+            if (size < 1 || (!adapter && size != 1))
+                throw std::invalid_argument("model does not support the requested attention DP layout");
+            if (adapter) adapter->ConfigureAttentionParallel(size);
+        } catch (const std::exception &error) { fastllmPytoolsContextResult = error.what(); }
+        return fastllmPytoolsContextResult.c_str();
+    }
+
+    DLL_EXPORT void set_model_indexer_dtype(int modelId, const char *dtype) {
+        std::string value = dtype;
+        fastllm::AssertInFastLLM(value == "auto" || value == "fp8" || value == "fp8_e4m3",
+                                "indexer_dtype should be auto, fp8 or fp8_e4m3.");
+        models.GetModel(modelId)->SetIndexerDataType(value == "auto"
+            ? fastllm::DATA_AUTO_NONE : fastllm::FP8_E4M3);
+    }
+
+    DLL_EXPORT void set_model_indexer_tp_storage(int modelId, const char *storage) {
+        const std::string value = storage;
+        fastllm::AssertInFastLLM(value == "replicated" || value == "layer_shard" || value == "context_shard",
+                                "indexer_tp_storage should be replicated, layer_shard or context_shard.");
+        auto *model = dynamic_cast<fastllm::NaiveN05FlashModel *>(models.GetModel(modelId));
+        fastllm::AssertInFastLLM(model || value == "replicated",
+                                "Sharded Indexer storage currently supports Naive DSA models only.");
+        if (model) model->SetIndexerTPStorage(value == "layer_shard", value == "context_shard");
+    }
+
     DLL_EXPORT void set_model_kv_cache_dtype(int modelId, char *kv_cache_dtype) {
         auto model = models.GetModel(modelId);
         std::string dtypeStr = kv_cache_dtype;
@@ -1155,6 +1281,51 @@ extern "C" {
         return string_to_chars(s);
     }
 
+    DLL_EXPORT const char *get_clover_error() {
+        return fastllmPytoolsCloverError.c_str();
+    }
+
+    static thread_local std::string fastkvPDError;
+    DLL_EXPORT const char *get_pd_error() { return fastkvPDError.c_str(); }
+    DLL_EXPORT bool configure_pd_llm_model(int modelId, const char *options) {
+        try {
+            if (!options) throw std::invalid_argument("PD options required");
+            std::string error;
+            auto config = json11::Json::parse(options, error);
+            if (!error.empty()) throw std::invalid_argument(error);
+            models.GetModel(modelId)->ConfigurePD(config);
+            fastkvPDError.clear();
+            return true;
+        } catch (const std::exception &e) { fastkvPDError = e.what(); return false; }
+    }
+
+    DLL_EXPORT bool configure_clover_llm_model(int modelId, const char *options) {
+        try {
+            auto *model = dynamic_cast<fastllm::CloverModel *>(models.GetModel(modelId));
+            if (!model || !options) throw std::invalid_argument("Clover model/options required");
+            std::string error;
+            auto config = json11::Json::parse(options, error);
+            if (!error.empty()) throw std::invalid_argument(error);
+            model->ConfigureClover(config);
+            fastllmPytoolsCloverError.clear();
+            return true;
+        } catch (const std::exception &e) { fastllmPytoolsCloverError = e.what(); return false; }
+    }
+
+    DLL_EXPORT int launch_response_clover_llm_model(int modelId, int len, const int *values, const char *options) {
+        try {
+            auto *model = dynamic_cast<fastllm::CloverModel *>(models.GetModel(modelId));
+            if (!model || !options || !values || len <= 0)
+                throw std::invalid_argument("Clover model, nonempty prompt and options required");
+            std::string error;
+            auto config = json11::Json::parse(options, error);
+            if (!error.empty()) throw std::invalid_argument(error);
+            int handle = model->LaunchClover(std::vector<int>(values, values + len), config);
+            fastllmPytoolsCloverError.clear();
+            return handle;
+        } catch (const std::exception &e) { fastllmPytoolsCloverError = e.what(); return -1; }
+    }
+
     DLL_EXPORT int launch_response_llm_model(int modelId, int len, int *values,
                                   int max_length, int min_length, bool do_sample, float top_p, int top_k,
                                   float temperature, float repeat_penalty, bool output_logits,
@@ -1195,6 +1366,11 @@ extern "C" {
         std::vector <float> imageInput;
         std::map <std::string, std::vector <fastllm::Data*> > *multimodalInput = new std::map <std::string, std::vector <fastllm::Data*> > ();
         std::string mode = multimodal_config["mode"].string_value();
+        if (mode == "deepseek_v41") {
+            // V4.1 receives already-expanded image token spans. Speculative
+            // decoding needs the complete prompt length to honor output limits.
+            config.input_token_length = input.size();
+        }
         const float *multimodalFloat = (const float*) multimodal_data;
 
         auto readShape = [](const json11::Json &node) {
@@ -1372,6 +1548,14 @@ extern "C" {
             handleId, output, maxTokens);
     }
 
+    DLL_EXPORT int fetch_response_tokens_batch_with_statistics_llm_model(
+            int modelId, int handleId, int *output, int maxTokens,
+            int *statistics) {
+        auto model = models.GetModel(modelId);
+        return model->FetchResponseTokensBatch(
+            handleId, output, maxTokens, statistics);
+    }
+
     DLL_EXPORT int fetch_response_logits_llm_model(int modelId, int handleId, float *logits) {
         auto model = models.GetModel(modelId);
         std::vector <float> retLogits;
@@ -1389,6 +1573,10 @@ extern "C" {
         }
         auto model = models.GetModel(modelId);
         model->AddPromptCache(input);
+    }
+
+    DLL_EXPORT bool supports_kvmem_prefix_cache_llm_model(int modelId) {
+        return models.GetModel(modelId)->SupportsKvMemPrefixCache();
     }
 
     DLL_EXPORT const char *set_kvmem_llm_model(int modelId, bool enabled, int maxTokens,
@@ -1454,6 +1642,16 @@ extern "C" {
     DLL_EXPORT void set_chunked_prefill_size_llm_model(int modelId, int size) {
         auto model = models.GetModel(modelId);
         model->SetChunkedPrefillSize(size);
+    }
+
+    DLL_EXPORT bool set_prefill_coalescing_llm_model(int modelId, int tokens, int maxWaitMs,
+                                                   int targetRequests, int maxRequests, int minDecodeRequests) {
+        return models.GetModel(modelId)->SetPrefillBatching(tokens, maxWaitMs, targetRequests,
+                                                          maxRequests, minDecodeRequests);
+    }
+
+    DLL_EXPORT bool set_prefill_batching_llm_model(int modelId, int tokens, int maxWaitMs) {
+        return models.GetModel(modelId)->SetPrefillBatching(tokens, maxWaitMs);
     }
 
     DLL_EXPORT void set_verbose_llm_model(int modelId, bool verbose) {

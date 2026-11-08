@@ -1,3 +1,9 @@
+#include "utils/qwen38_hybrid.h"
+#include "models/deepseekv41-indexer.cuh"
+#include "devices/cuda/fastllm-prefill-workspace.h"
+#include "gguf.h"
+#include "devices/cuda/fastllm-cuda-v41-gguf.h"
+#include "devices/cuda/fastllm-cuda-gguf-projections.h"
 #include "devices/cuda/fastllm-cuda-gguf-linear-add.h"
 #include "devices/cuda/fastllm-cuda-gdn.h"
 #include "devices/cuda/fastllm-cuda-rmsnorm-small-linear.h"
@@ -12,6 +18,8 @@
 #include "devices/cuda/cudadevice.h"
 
 #include "fastllm-cuda.cuh"
+#include "devices/multicuda/fastllm-multicuda.cuh"
+#include "devices/cuda/fastllm-cuda-moe-prefill.h"
 
 extern "C" bool FastllmCudaDeepSeekV41HcPost(const fastllm::Data&, const fastllm::Data&,
     const fastllm::Data&, const fastllm::Data&, fastllm::Data&);
@@ -21,6 +29,7 @@ extern "C" bool FastllmCudaDeepSeekV41HcPost(const fastllm::Data&, const fastllm
 
 #include <cmath>
 #include <chrono>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -50,6 +59,8 @@ extern "C" bool FastllmCudaDeepSeekV41HcPost(const fastllm::Data&, const fastllm
 bool FastllmCudaDeepGemmLinearFp8Sm90(const fastllm::Data &input, fastllm::Data &weight,
     const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
 #endif
+
+#include "moe/fastllm-mimo-ep8-mega.inc"
 
 namespace fastllm {
     // CUDA graph replay cannot reuse a MergeMOE path that picked experts on CPU.
@@ -1226,6 +1237,195 @@ namespace fastllm {
         }
         state = 0;
         return false;
+    }
+
+    bool TryCudaTritonSmallProjection(const Data &input, Data &weight, Data &output, int groups) {
+        if (!CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON")) return false;
+        const char *flag = std::getenv("FASTLLM_CUDA_TRITON_SMALL_PROJECTION");
+        if (flag && flag[0] && !CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON_SMALL_PROJECTION")) return false;
+        const int arch = CudaTritonRuntimeArch(), device = FastllmCudaGetDevice();
+        auto local = [device](const Data &d) {
+            if (d.multiDeviceData || d.dataDevice != CUDA || !d.cudaData ||
+                d.dataDeviceIds != std::vector<int>{device} || d.dims.empty() ||
+                d.strides.size() != d.dims.size() || (reinterpret_cast<uintptr_t>(d.cudaData) & 15)) return false;
+            uint64_t stride = 1;
+            for (int i = int(d.dims.size()) - 1; i >= 0; --i) {
+                if (d.dims[i] <= 0 || d.strides[i] != stride) return false;
+                stride *= d.dims[i];
+            }
+            return true;
+        };
+        if ((arch != 120 && arch != 121) || groups <= 0 ||
+            !local(input) || !local(weight) || !local(output) ||
+            input.dataType != BFLOAT16 || output.dataType != BFLOAT16 ||
+            (weight.dataType != FP8_E4M3 && weight.dataType != BFLOAT16) ||
+            weight.IsRepacked || weight.dims.size() != 2 || weight.dims[0] % groups) return false;
+        const int n = weight.dims[0] / groups, k = weight.dims[1];
+        const uint64_t width = uint64_t(groups) * k;
+        if (n <= 0 || k <= 0 || n % 32 || k % 32 || input.Count(0) % width ||
+            weight.Count(0) > INT_MAX || input.Count(0) > INT_MAX) return false;
+        const uint64_t rows64 = input.Count(0) / width;
+        if (rows64 < 2 || rows64 > 16 || output.Count(0) != rows64 * groups * n) return false;
+        auto overlaps = [](const Data &a, const Data &b) {
+            const uintptr_t x = reinterpret_cast<uintptr_t>(a.cudaData), y = reinterpret_cast<uintptr_t>(b.cudaData);
+            return x < y + b.GetBytes() && y < x + a.GetBytes();
+        };
+        if (overlaps(output, input) || overlaps(output, weight)) return false;
+        const int fp8 = weight.dataType == FP8_E4M3;
+        if (fp8 && (weight.blockM != 32 || weight.blockK != 32 ||
+            weight.scales.size() != size_t(weight.dims[0] / 32) * (k / 32) ||
+            weight.extraCudaData.empty() || !weight.extraCudaData[0] ||
+            (reinterpret_cast<uintptr_t>(weight.extraCudaData[0]) & 15))) return false;
+        // Small N needs more CTAs; wider K benefits from a larger reduction tile.
+        const int bn = groups == 1 && n >= 16384 && k <= 2048 ? 64 : 32;
+        const int bk = bn == 64 ? (fp8 ? 128 : 64) : (groups > 1 ? 128 : 256);
+        const std::string dir = CudaTritonCacheDir();
+        const std::string base = "small_projection_v1_sm" + std::to_string(arch) + "_fp8" +
+            std::to_string(fp8) + "_n" + std::to_string(n) + "_k" + std::to_string(k) +
+            "_bn" + std::to_string(bn) + "_bk" + std::to_string(bk) + "_w4_s3";
+        const std::string path = CudaTritonJoinPath(dir, base + ".json");
+        static std::mutex mutex;
+        static std::map<std::string, CudaTritonKernelMeta> cache;
+        CudaTritonKernelMeta meta;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            auto found = cache.find(path);
+            if (found != cache.end()) meta = found->second;
+            else {
+                if (FastllmCudaGraphIsCapturing()) return false;
+                std::ifstream file(path);
+                std::string body((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>()), error;
+                auto json = json11::Json::parse(body, error);
+                if (!error.empty() || !json["ok"].bool_value()) {
+                    if (!CudaTritonEnsureServer()) return false;
+                    json11::Json request = json11::Json::object{{"op", "small_projection"}, {"arch", arch},
+                        {"cache_dir", dir}, {"n", n}, {"k", k}, {"fp8", fp8}, {"block_n", bn}, {"block_k", bk}};
+                    int status = 0;
+                    if (!CudaTritonHttpRequest("POST", "/compile", request.dump(), &status, body) || status != 200)
+                        return false;
+                    error.clear();
+                    json = json11::Json::parse(body, error);
+                }
+                meta.cubinPath = json["cubin"].string_value(); meta.kernelName = json["kernel"].string_value();
+                meta.shared = json["shared"].int_value(); meta.numWarps = json["num_warps"].int_value();
+                if (!error.empty() || !json["ok"].bool_value() || json["version"].int_value() != 1 ||
+                    json["arch"].int_value() != arch || json["n"].int_value() != n || json["k"].int_value() != k ||
+                    json["fp8"].int_value() != fp8 || json["block_n"].int_value() != bn || json["block_k"].int_value() != bk ||
+                    meta.kernelName.empty() || meta.shared < 0 || meta.shared > 101376 || meta.numWarps != 4 ||
+                    !CudaTritonFileExists(meta.cubinPath)) return false;
+                cache.emplace(path, meta);
+            }
+        }
+        return FastllmCudaTritonSmallProjection(meta.cubinPath.c_str(), meta.kernelName.c_str(), meta.shared,
+                                               input, weight, output, int(rows64), groups, n, bn);
+    }
+
+    bool CudaTritonMxfp4GroupedEnabled() {
+        const char *global = std::getenv("FASTLLM_CUDA_TRITON");
+        const char *flag = std::getenv("FASTLLM_CUDA_TRITON_MXFP4_GROUPED");
+        const bool globalEnabled = CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON");
+        if (global && global[0] && !globalEnabled)
+            return false;
+        if (flag && flag[0] && !CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON_MXFP4_GROUPED"))
+            return false;
+        const bool explicitlyEnabled = globalEnabled || (flag && flag[0]);
+        if (!explicitlyEnabled && !CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON_MXFP4_GROUPED_AUTO"))
+            return false;
+        const int arch = CudaTritonRuntimeArch();
+        // SM121 retains manual opt-in; the automatic policy was measured on SM120.
+        return arch == 120 || (arch == 121 && explicitlyEnabled);
+    }
+
+    bool TryCudaTritonMxfp4Grouped(const Data &input, Data &activation, const unsigned char *records,
+                                   const int *slots, const int *routes, const float *scores, float *output,
+                                   void *scratch, int count, int hidden, int inter, int topk, size_t stride,
+                                   size_t down, float limit, bool planar) {
+        if (!CudaTritonMxfp4GroupedEnabled())
+            return false;
+        if (hidden != 5120 || inter != 2304 || (topk != 6 && (!planar || topk != 3)) || limit != 10.0f ||
+            down != size_t(2 * inter) * (hidden / 32) * 17 ||
+            stride != down + size_t(hidden) * (inter / 32) * 17 || count < 4 || count > 48 || !records ||
+            !slots || !routes || !scores || !output || (!planar && !scratch) || input.dataType != BFLOAT16 ||
+            input.dataDevice != CUDA || !input.cudaData || input.dims.size() != 2 || input.dims[0] < 2 ||
+            input.dims[0] > 8 || input.dims[1] != hidden || activation.dataType != BFLOAT16 ||
+            activation.dataDevice != CUDA || !activation.cudaData ||
+            activation.Count(0) < size_t(input.dims[0]) * topk * inter || count > input.dims[0] * topk ||
+            input.multiDeviceData || activation.multiDeviceData || input.cudaData == activation.cudaData ||
+            input.dataDeviceIds != activation.dataDeviceIds ||
+            input.dataDeviceIds != std::vector<int>{FastllmCudaGetDevice()})
+            return false;
+        int arch = CudaTritonRuntimeArch();
+        std::string dir = CudaTritonCacheDir();
+        std::string base = planar ?
+            "mxfp4_grouped_v6_planar_sm" + std::to_string(arch) + "_h5120_i2304_k" + std::to_string(topk) + "_n32_64_k256_w4_s2" :
+            "mxfp4_grouped_v3_sm" + std::to_string(arch) + "_h5120_i2304_k6_n64_k128_w4_s3";
+        std::string path = CudaTritonJoinPath(dir, base + ".json");
+        struct Meta {
+            CudaTritonKernelMeta kernels[3];
+            bool valid = false;
+        };
+        const int kernelCount = planar ? 2 : 3;
+        static std::mutex mutex;
+        static std::map<std::string, Meta> cache;
+        Meta meta;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            auto it = cache.find(path);
+            if (it == cache.end()) {
+                // Compilation and module loading must be warmed before capture.
+                // Do not cache this miss: a subsequent ordinary call can warm it.
+                if (FastllmCudaGraphIsCapturing())
+                    return false;
+                std::ifstream file(path);
+                std::string body((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+                std::string error;
+                auto json = json11::Json::parse(body, error);
+                if (!error.empty() || !json["ok"].bool_value()) {
+                    if (!CudaTritonEnsureServer()) {
+                        cache[path] = meta;
+                        return false;
+                    }
+                    json11::Json request =
+                        json11::Json::object{{"op", "mxfp4_grouped"}, {"arch", arch}, {"cache_dir", dir}, {"planar", planar}, {"topk", topk}};
+                    int status = 0;
+                    if (!CudaTritonHttpRequest("POST", "/compile", request.dump(), &status, body) ||
+                        status != 200) {
+                        cache[path] = meta;
+                        return false;
+                    }
+                    error.clear();
+                    json = json11::Json::parse(body, error);
+                }
+                bool valid = error.empty() && json["ok"].bool_value() && json["version"].int_value() == (planar ? 6 : 3) &&
+                             json["arch"].int_value() == arch && json["planar"].bool_value() == planar &&
+                             (!planar || json["topk"].int_value() == topk);
+                const char *keys[] = {"gate", planar ? "down" : "activate", "down"};
+                for (int i = 0; i < kernelCount; ++i) {
+                    auto item = json["kernels"][keys[i]];
+                    auto &k = meta.kernels[i];
+                    k.cubinPath = item["cubin"].string_value();
+                    k.kernelName = item["kernel"].string_value();
+                    k.shared = item["shared"].int_value();
+                    k.numWarps = item["num_warps"].int_value();
+                    valid = valid && !k.kernelName.empty() && k.numWarps == 4 && k.shared >= 0 &&
+                            k.shared <= 101376 && CudaTritonFileExists(k.cubinPath);
+                }
+                meta.valid = valid;
+                cache[path] = meta;
+            } else
+                meta = it->second;
+        }
+        if (!meta.valid)
+            return false;
+        const char *cubins[3] = {}, *names[3] = {};
+        int shared[3] = {};
+        for (int i = 0; i < kernelCount; ++i) {
+            cubins[i] = meta.kernels[i].cubinPath.c_str();
+            names[i] = meta.kernels[i].kernelName.c_str();
+            shared[i] = meta.kernels[i].shared;
+        }
+        return FastllmCudaTritonMxfp4Grouped(cubins, names, shared, input, activation, records, slots, routes,
+                                             scores, output, scratch, count, planar);
     }
 
     static bool CudaTritonRequestLinearFp8Block128Kernel(
@@ -4736,12 +4936,20 @@ namespace fastllm {
             data.cudaData = FastllmCudaMalloc(newBytes);
             int len = data.Count(0);
             FastllmFloatToHalf(old, data.cudaData, len);
-            FastllmCudaFree(old);
+            if (!data.cudaDataBorrowed) FastllmCudaFree(old);
+            data.cudaDataBorrowed = false;
         } else if (data.dataType == DataType::BFLOAT16) {
             data.dataType = DataType::FLOAT16;
             data.UpdateUnitSize();
             int len = data.Count(0);
-            FastllmBF16ToHalf(data.cudaData, data.cudaData, len);
+            void *old = data.cudaData;
+            // A borrowed view must not change its owner's representation or
+            // release the underlying persistent allocation.
+            if (data.cudaDataBorrowed) {
+                data.cudaData = FastllmCudaMalloc(GetConvertedBufferBytes(data));
+                data.cudaDataBorrowed = false;
+            }
+            FastllmBF16ToHalf(old, data.cudaData, len);
         } else {
             ErrorInFastLLM("ToFloat16: unsupport dataType.\n");
         }
@@ -4781,7 +4989,8 @@ namespace fastllm {
             data.cudaData = FastllmCudaMalloc(newBytes);
             int len = data.Count(0);
             FastllmHalfToFloat(old, data.cudaData, len);
-            FastllmCudaFree(old);
+            if (!data.cudaDataBorrowed) FastllmCudaFree(old);
+            data.cudaDataBorrowed = false;
         } else if (data.dataType == DataType::BFLOAT16) {
             uint16_t *old = (uint16_t*)data.cudaData;
             data.dataType = DataType::FLOAT32;
@@ -4790,7 +4999,8 @@ namespace fastllm {
             data.cudaData = FastllmCudaMalloc(newBytes);
             int len = data.Count(0);
             FastllmBF16ToFloat(old, data.cudaData, len);
-            FastllmCudaFree(old);
+            if (!data.cudaDataBorrowed) FastllmCudaFree(old);
+            data.cudaDataBorrowed = false;
         } else {
             ErrorInFastLLM("ToFloat32: unsupport dataType.\n");
         }
@@ -4875,12 +5085,20 @@ namespace fastllm {
             data.cudaData = FastllmCudaMalloc(newBytes);
             int len = data.Count(0);
             FastllmFloatToBF16(old, data.cudaData, len);
-            FastllmCudaFree(old);
+            if (!data.cudaDataBorrowed) FastllmCudaFree(old);
+            data.cudaDataBorrowed = false;
         } else if (data.dataType == DataType::FLOAT16) {
             data.dataType = DataType::BFLOAT16;
             data.UpdateUnitSize();
             int len = data.Count(0);
-            FastllmHalfToBF16(data.cudaData, data.cudaData, len);
+            void *old = data.cudaData;
+            // A borrowed view must not change its owner's representation or
+            // release the underlying persistent allocation.
+            if (data.cudaDataBorrowed) {
+                data.cudaData = FastllmCudaMalloc(GetConvertedBufferBytes(data));
+                data.cudaDataBorrowed = false;
+            }
+            FastllmHalfToBF16(old, data.cudaData, len);
         } else {
             ErrorInFastLLM("ToBFloat16: unsupport dataType.\n");
         }
@@ -5535,7 +5753,7 @@ namespace fastllm {
         const int width = indices.dims[1];
         const int sequence = query.dims[1];
         if (sequence > 1) {
-            if (!key.isPagedKVCache && !value.isPagedKVCache &&
+            if (!key.isPagedKVCache && !value.isPagedKVCache && !key.kvMemCache &&
                 FastllmCudaTryTritonQwen4SparseAttention(
                     query, key, value, indices,
                     intParams.find("group")->second,
@@ -6095,8 +6313,12 @@ namespace fastllm {
     }
 
     bool CudaEmbedding::CanRun(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
-        if (GetLowMemMode() || !GetCudaEmbedding() || datas.at("weight")->lockInCPU ||
-            datas.at("weight")->dataType == DataType::DATA_GGUF_FORMAT) {
+        const Data &weight = *datas.at("weight");
+        if (GetLowMemMode() || !GetCudaEmbedding() || weight.lockInCPU ||
+            (weight.dataType == DataType::DATA_GGUF_FORMAT &&
+             (!qwen38ForwardActive || weight.IsRepacked || weight.dims.size() != 2 ||
+              !GGUFSupportsCudaEmbedding((ggml_type)weight.ggmlType) ||
+              weight.dims[1] % ggml_blck_size((ggml_type)weight.ggmlType)))) {
             return false;
         }
         Data &input = *(datas.find("input")->second);
@@ -6966,7 +7188,10 @@ namespace fastllm {
                                             const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
         int ratio = intParams.find("compressRatio") == intParams.end() ? 0 : intParams.find("compressRatio")->second;
         int startPos = intParams.find("startPos") == intParams.end() ? 0 : intParams.find("startPos")->second;
-        if (!FastllmCudaDeepSeekV41IndexerScore(*(datas.find("q")->second), *(datas.find("weights")->second),
+        const auto fp4 = intParams.find("fp4Query");
+        const auto score = fp4 != intParams.end() && fp4->second
+            ? FastllmCudaDeepSeekV41IndexerScoreFp4Query : FastllmCudaDeepSeekV41IndexerScore;
+        if (!score(*(datas.find("q")->second), *(datas.find("weights")->second),
                                                 *(datas.find("k")->second), ratio, startPos,
                                                 *(datas.find("output")->second))) {
             ErrorInFastLLM("DeepSeekV41IndexerScore CUDA error: kernel rejected input.\n");
@@ -7013,20 +7238,27 @@ namespace fastllm {
                                                   const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &chunkKV = *(datas.find("chunkKV")->second);
-        return q.dims.size() == 4 && q.dims[3] == 512 && q.dims[2] % 32 == 0 &&
+        // Head-sharded attention can have fewer than 32 heads. The native
+        // kernel already handles arbitrary positive head counts.
+        return q.dims.size() == 4 && q.dims[3] == 512 && q.dims[2] > 0 &&
                (q.dataType == DataType::BFLOAT16 || q.dataType == DataType::FLOAT32) &&
                chunkKV.dataType == DataType::BFLOAT16;
     }
 
     void CudaDeepSeekV41SparseAttentionOp::Run(const std::string &opType, const fastllm::DataDict &datas,
                                                const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        if (!FastllmCudaDeepSeekV41SparseAttention(*(datas.find("q")->second), *(datas.find("chunkKV")->second),
-                                                   CudaV41Optional(datas, "ringKV"), CudaV41Optional(datas, "compressedKV"),
-                                                   CudaV41Optional(datas, "cmpIdx"), *(datas.find("attnSink")->second),
-                                                   CudaV41Int(intParams, "windowSize", 128),
-                                                   CudaV41Int(intParams, "startPos", 0),
-                                                   CudaV41Float(floatParams, "softmaxScale", 1.0f),
-                                                   *(datas.find("output")->second))) {
+        auto run = [&](auto attention) {
+            return attention(*datas.at("q"), *datas.at("chunkKV"),
+                             CudaV41Optional(datas, "ringKV"), CudaV41Optional(datas, "compressedKV"),
+                             CudaV41Optional(datas, "cmpIdx"), *datas.at("attnSink"),
+                             CudaV41Int(intParams, "windowSize", 128), CudaV41Int(intParams, "startPos", 0),
+                             CudaV41Float(floatParams, "softmaxScale", 1.0f), *datas.at("output"));
+        };
+        if (CudaV41Int(intParams, "hybrid", 0) && !CudaV41Int(intParams, "multiCudaDispatch", 0)) {
+            if (run(FastllmCudaDeepSeekV41HybridSparseAttention)) return;
+            AssertInFastLLM(!FastllmCudaGetThreadError(), "Hybrid sparse attention failed.\n");
+        }
+        if (!run(FastllmCudaDeepSeekV41SparseAttention)) {
             ErrorInFastLLM("DeepSeekV41SparseAttention CUDA error: kernel rejected input.\n");
         }
     }
@@ -7039,9 +7271,10 @@ namespace fastllm {
 
     void CudaDeepSeekV41WindowStoreOp::Run(const std::string &opType, const fastllm::DataDict &datas,
                                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        if (!FastllmCudaDeepSeekV41WindowStore(*(datas.find("chunk")->second), *(datas.find("ring")->second),
+        if (!FastllmCudaDeepSeekV41WindowStorePrefix(*(datas.find("chunk")->second), *(datas.find("ring")->second),
                                                CudaV41Int(intParams, "startPos", 0),
-                                               CudaV41Int(intParams, "windowSize", 128))) {
+                                               CudaV41Int(intParams, "windowSize", 128),
+                                               CudaV41Int(intParams, "rowCount", -1))) {
             ErrorInFastLLM("DeepSeekV41WindowStore CUDA error: kernel rejected input.\n");
         }
     }
@@ -7242,8 +7475,10 @@ namespace fastllm {
             return false;
         }
         int heads = input.dims[2], headDim = input.dims[3];
+        uint64_t weightElements = weight.dims.empty() ? 0 : 1;
+        for (int dim : weight.dims) weightElements *= dim;
         if (heads % groups != 0 ||
-            weight.Count(0) != (uint64_t)groups * oRank * (heads / groups) * headDim) {
+            weightElements != (uint64_t)groups * oRank * (heads / groups) * headDim) {
             return false;
         }
         return input.dataType == DataType::FLOAT32 ||
@@ -7258,6 +7493,39 @@ namespace fastllm {
         Data &output = *(datas.find("output")->second);
         int groups = intParams.find("groups") != intParams.end() ? intParams.find("groups")->second : 1;
         int oRank = intParams.find("oRank") != intParams.end() ? intParams.find("oRank")->second : 1;
+        if (weight.dataType == DATA_GGUF_FORMAT) {
+            if (FastllmCudaGGUFGroupedGemv(input, weight, groups, oRank, output)) return;
+            const int tokens = input.dims[0] * input.dims[1];
+            const int columns = input.dims[2] * input.dims[3] / groups;
+            // Transpose activations once; each packed group uses the ordinary
+            // GGUF dispatcher, including bounded/tiled MMQ for long prefill.
+            Data inputView; inputView.FakeFrom(input, 0);
+            inputView.Resize({1, tokens, groups, columns});
+            Data groupedInput(input.dataType, {1, groups, tokens, columns});
+            Data groupedOutput(input.dataType, {1, groups, tokens, oRank});
+            groupedInput.dataDevice = groupedOutput.dataDevice = CUDA;
+            groupedInput.dataDeviceIds = groupedOutput.dataDeviceIds = input.dataDeviceIds;
+            groupedInput.Allocate(false); groupedOutput.Allocate(false);
+            AssertInFastLLM(FastllmCudaPermuteTo(inputView, groupedInput, {0, 2, 1, 3}),
+                            "GGUF grouped output projection input transpose failed.");
+            // Count(0) is the packed ggml byte size. Direct GGUF imports do
+            // not populate Data strides, so GetBytes() is not usable here.
+            const size_t groupBytes = weight.Count(0) / groups;
+            for (int group = 0; group < groups; ++group) {
+                Data x, y, w;
+                x.FakeFrom(groupedInput, size_t(group) * tokens * columns * input.unitSize); x.Resize({tokens, columns});
+                y.FakeFrom(groupedOutput, size_t(group) * tokens * oRank * input.unitSize); y.Resize({tokens, oRank});
+                w.FakeFrom(weight, group * groupBytes); w.ggmlType = weight.ggmlType;
+                w.dims = {oRank, columns}; w.weightType = WeightType::LINEAR;
+                DoCudaLinear(x, w, *GetEmptyData(), y);
+            }
+            output.dataType = input.dataType; output.UpdateUnitSize();
+            output.Resize({1, tokens, groups, oRank}); output.Allocate(false);
+            AssertInFastLLM(FastllmCudaPermuteTo(groupedOutput, output, {0, 2, 1, 3}),
+                            "GGUF grouped output projection result transpose failed.");
+            output.Reshape({input.dims[0], input.dims[1], groups * oRank});
+            return;
+        }
         if (!FastllmCudaDeepSeekV4WoA(input, weight, groups, oRank, output)) {
             ErrorInFastLLM("DeepSeekV4WoA CUDA error: kernel rejected input.\n");
         }
@@ -8858,6 +9126,9 @@ namespace fastllm {
 
     struct CudaMergeMoeFromCpuWorkspace {
         std::mutex mutex;
+#ifdef FASTLLM_ENABLE_DSV41_MXFP4_SM120
+        Data mxfp4Scratch;
+#endif
 #ifndef USE_ROCM
         Data ggufGate;
         Data ggufWorkspace;
@@ -8906,6 +9177,52 @@ namespace fastllm {
         CudaMergeMoeFromCpuWorkspace &workspace =
             GetCudaMergeMoeFromCpuWorkspace(curDeviceId);
         std::lock_guard<std::mutex> workspaceGuard(workspace.mutex);
+        // Keep release under the workspace lock, including early grouped-MMQ
+        // returns. Every transient belongs to this eager invocation; no
+        // captured decode storage, output tensor or weight alias is released.
+        struct ReleaseWorkspace {
+            CudaMergeMoeFromCpuWorkspace &work;
+            bool enabled;
+            ~ReleaseWorkspace() {
+                if (!enabled) return;
+                for (Data *data : {&work.tempInput, &work.tempMiddle,
+                        &work.tempSwiglu, &work.tempOutput, &work.tempFloatMiddle,
+                        &work.tempFloatSwiglu, &work.tempFloatOutput, &work.floatOutput})
+                    ReleasePrefillTemporary(*data);
+#ifndef USE_ROCM
+                ReleasePrefillTemporary(work.ggufGate);
+                ReleasePrefillTemporary(work.ggufWorkspace);
+#endif
+#ifdef FASTLLM_ENABLE_DSV41_MXFP4_SM120
+                ReleasePrefillTemporary(work.mxfp4Scratch);
+#endif
+            }
+        } releaseWorkspace {workspace,
+#ifndef USE_ROCM
+            input.dims[0] >= 32 &&
+            FastllmCudaMoeCacheIsQwen38(weights, 4) &&
+            std::getenv("FASTLLM_QWEN38_PREFILL_REUSE") &&
+            std::string(std::getenv("FASTLLM_QWEN38_PREFILL_REUSE")) == "1" &&
+            !FastllmCudaGraphIsCapturingFast()
+#else
+            false
+#endif
+        };
+#ifndef USE_ROCM
+        // Decode and graph replay never borrow prefill storage.
+        auto prefillWorkspace = input.dims[0] > 32 && !FastllmCudaGraphIsCapturingFast()
+            ? FastllmCudaGetMoeWorkspace(weights[2]) : nullptr;
+        if (prefillWorkspace) {
+            releaseWorkspace.enabled = true;
+            for (Data *data : {&workspace.tempInput, &workspace.tempMiddle,
+                    &workspace.tempSwiglu, &workspace.tempOutput, &workspace.tempFloatMiddle,
+                    &workspace.tempFloatSwiglu, &workspace.tempFloatOutput, &workspace.floatOutput,
+                    &workspace.ggufGate, &workspace.ggufWorkspace}) {
+                if (data->cudaData) ReleasePrefillTemporary(*data);
+                data->cudaWorkspace = prefillWorkspace;
+            }
+        }
+#endif
         Data &tempInput = workspace.tempInput;
         Data &tempMiddle = workspace.tempMiddle;
         Data &tempSwiglu = workspace.tempSwiglu;
@@ -8975,58 +9292,19 @@ namespace fastllm {
             }
         }
 
-        // The existing multi-row GLM kernels consume the same compact NUMA
-        // layout as decode. Borrow resident/admission records without changing
-        // the source weights shared by CPU and CUDA assist workers.
-        Data **sourceWeights = weights;
-        std::vector<Data *> cachedWeights;
-        std::vector<std::unique_ptr<Data>> cacheAliases;
+        // Cache transport is shared across model families. Numerical semantics
+        // remain in the existing projection/activation/reduction code below.
 #ifndef USE_ROCM
-        FastllmCudaMoePrefillPlan admission;
-        FastllmCudaMoePrefillResidents resident;
-        if (setZero && isCrossSwiglu && gateType == MoeGateSwiglu &&
-            deepSeekV4Mode && activationQuantBlock == 128 &&
-            input.dataType == BFLOAT16 && output.dataType == BFLOAT16 &&
-            weights[2] && (weights[2]->dataType == NVFP4_BLOCK_16_E4M3_PACKED ||
-                           weights[2]->dataType == DATA_GGUF_FORMAT) &&
-            FastllmCudaGetMoePrefillResidents(weights, m, resident, cacheAdmission) &&
-            resident.nativeGlm) {
-            // Layer-partitioned models admit only on the root GPU. With
-            // expert ownership, every GPU admits its own experts instead.
-            if (cacheAdmission || resident.ownerCount > 1) FastllmCudaPlanMoePrefill(weights, m, indexData,
-                scoreData, batch, topk, experts, admission);
-            cachedWeights.assign(weights, weights + 2 * (m + 1));
-            for (int e : experts) {
-                if (e <= 0 || e > m || expertTasks[e].empty()) continue;
-                for (int part = 0; part < 2; ++part) {
-                    const int at = 2 * (e - 1) + part;
-                    const void *pointer = resident.weights[at];
-                    if (!pointer && at < int(admission.weights.size())) pointer = admission.weights[at];
-                    if (!pointer) continue;
-                    const Data &source = *weights[2 * e + part];
-                    auto alias = std::make_unique<Data>(source.dataType);
-                    alias->isFake = true;
-                    alias->dims = source.dims;
-                    alias->strides = source.strides;
-                    alias->ggmlType = source.ggmlType;
-                    alias->ggmlTensor = source.ggmlTensor;
-                    alias->isGGUFData = source.isGGUFData;
-                    alias->IsRepacked = source.IsRepacked;
-                    alias->disableGGUFRepack = source.disableGGUFRepack;
-                    alias->forceGGUFFp32Dequant = source.forceGGUFFp32Dequant;
-                    alias->expansionSize = source.Count(0);
-                    alias->UpdateUnitSize();
-                    alias->dataDevice = DataDevice::CUDA;
-                    alias->cudaData = const_cast<void *>(pointer);
-                    alias->cudaDataBorrowed = true;
-                    alias->dataDeviceIds = {curDeviceId};
-                    alias->blockK = source.blockK; alias->blockM = source.blockM;
-                    cachedWeights[2 * e + part] = alias.get();
-                    cacheAliases.push_back(std::move(alias));
-                }
-            }
-            weights = cachedWeights.data();
-        }
+        FastllmCudaMoePrefillCache prefillCache;
+        // Native GGUF records belong to the scored model path. Ordinary
+        // projections (including speed probes) may restore a different layout
+        // and must retain their temporary storage instead of aliasing the cache.
+        const bool cacheLayoutCompatible = !weights[2] ||
+            weights[2]->dataType != DATA_GGUF_FORMAT || deepSeekV4Mode;
+        const bool cachedPrefill = setZero && isCrossSwiglu && gateType == MoeGateSwiglu &&
+            cacheLayoutCompatible &&
+            prefillCache.Begin(weights, m, indexData, scoreData, batch, topk, experts, cacheAdmission);
+        if (cachedPrefill) weights = prefillCache.Weights();
 #endif
 
         // Match the NUMA CPU path's FP32 projection outputs and expert
@@ -9211,39 +9489,22 @@ namespace fastllm {
         // Temporary uploads preserve host storage; disk-cache residents have
         // none and must keep their device allocation after this invocation.
         auto uploadWeight = [&](int slot, void *stream = nullptr) {
-            Data *weight = weights[slot];
 #ifndef USE_ROCM
-            if (weight != sourceWeights[slot]) {
-                if (slot - 2 < int(admission.weights.size()) && admission.weights[slot - 2]) {
-                    const auto &source = *sourceWeights[slot];
-                    const size_t bytes = source.GetBytes() / source.numasData.size();
-                    for (size_t node = 0; node < source.numasData.size(); ++node) {
-                        auto *target = static_cast<uint8_t *>(weight->cudaData) + node * bytes;
-                        if (stream) FastllmCudaCopyFromPinnedHostToDeviceAsync(
-                            target, source.numasData[node], bytes, stream);
-                        else AssertInFastLLM(FastllmCudaCopyFromPinnedHostToDeviceAsyncCurrentThread(
-                            target, source.numasData[node], bytes), "GLM prefill cache upload failed.");
-                    }
-                }
-                return;
-            }
+            if (cachedPrefill) { prefillCache.Upload(slot, stream); return; }
 #endif
+            Data *weight = weights[slot];
             if (weight->cpuData || !weight->numasData.empty()) weight->ToCudaTemporary({}, true, stream);
         };
-        auto releaseWeight = [](Data *weight) {
+        auto releaseWeight = [&](int slot) {
+#ifndef USE_ROCM
+            if (cachedPrefill) { prefillCache.Release(slot); return; }
+#endif
+            Data *weight = weights[slot];
             if (weight->cpuData || !weight->numasData.empty()) weight->FreeCudaTemporary({}, false);
         };
         void *copyStream = FastllmCudaStreamCreate(true);
         void *computeDoneEvent = FastllmCudaEventCreate();
         int curExpert = findNextValidExpert(-1);
-
-#ifndef USE_ROCM
-        // GGUF cache admission belongs to the packed host-prefill backend.
-        // Its generic fallback does not have the native NUMA byte layout.
-        if (setZero && isCrossSwiglu && !deepSeekV4Mode && gateType == MoeGateSwiglu &&
-            weights[2]->dataType != DATA_GGUF_FORMAT && !weights[2]->isGGUFData)
-            FastllmCudaPlanMoePrefill(weights, m, indexData, scoreData, batch, topk, experts, admission);
-#endif
 
         if (curExpert >= 0) {
             uploadWeight(curExpert * 2);
@@ -9306,9 +9567,13 @@ namespace fastllm {
             } else {
                 DoCudaLinearReshape(
                     tempInput, *weights[i * 2], tempMiddle);
-                DoCudaLinear(
-                    tempInput, *weights[i * 2],
-                    *GetEmptyData(), tempMiddle);
+                bool nativeGate = false;
+#ifdef FASTLLM_ENABLE_DSV41_MXFP4_SM120
+                if (deepSeekV41Mode && i != 0)
+                    nativeGate = FastllmCudaV41Mxfp4Linear(tempInput, *weights[i * 2],
+                        tempMiddle, workspace.mxfp4Scratch);
+#endif
+                if (!nativeGate) DoCudaLinear(tempInput, *weights[i * 2], *GetEmptyData(), tempMiddle);
 
                 if (deepSeekV4Mode) {
                     AssertInFastLLM(
@@ -9326,9 +9591,13 @@ namespace fastllm {
                 }
                 DoCudaLinearReshape(
                     tempSwiglu, *weights[i * 2 + 1], tempOutput);
-                DoCudaLinear(
-                    tempSwiglu, *weights[i * 2 + 1],
-                    *GetEmptyData(), tempOutput);
+                bool nativeDown = false;
+#ifdef FASTLLM_ENABLE_DSV41_MXFP4_SM120
+                if (deepSeekV41Mode && i != 0)
+                    nativeDown = FastllmCudaV41Mxfp4Linear(tempSwiglu, *weights[i * 2 + 1],
+                        tempOutput, workspace.mxfp4Scratch);
+#endif
+                if (!nativeDown) DoCudaLinear(tempSwiglu, *weights[i * 2 + 1], *GetEmptyData(), tempOutput);
             }
 
             if (deepSeekV41Mode) {
@@ -9357,8 +9626,7 @@ namespace fastllm {
             }
 
 #ifndef USE_ROCM
-            if (!resident.nativeGlm)
-                FastllmCudaStoreMoePrefillExpert(admission, i - 1, *weights[i * 2], *weights[i * 2 + 1]);
+            if (cachedPrefill) prefillCache.Store(i - 1);
 #endif
             FastllmCudaEventRecord(computeDoneEvent);
             FastllmCudaStreamWaitEvent(copyStream, computeDoneEvent);
@@ -9368,8 +9636,8 @@ namespace fastllm {
             }
 
             if (prevExpert >= 0) {
-                releaseWeight(weights[prevExpert * 2]);
-                releaseWeight(weights[prevExpert * 2 + 1]);
+                releaseWeight(prevExpert * 2);
+                releaseWeight(prevExpert * 2 + 1);
             }
 
             prevExpert = curExpert;
@@ -9378,14 +9646,11 @@ namespace fastllm {
 
         if (prevExpert >= 0) {
             FastllmCudaEventSynchronize(computeDoneEvent);
-            releaseWeight(weights[prevExpert * 2]);
-            releaseWeight(weights[prevExpert * 2 + 1]);
+            releaseWeight(prevExpert * 2);
+            releaseWeight(prevExpert * 2 + 1);
         }
 #ifndef USE_ROCM
-        FastllmCudaPublishMoePrefill(admission);
-        // DoCudaMergeMOEFromCPU also serves short-lived prefill workers. Their
-        // per-thread stream must publish residency before the worker exits.
-        if (!admission.keys.empty()) FastllmCudaSyncCurrentThreadStream();
+        if (cachedPrefill) prefillCache.Finish();
 #endif
         if (accurateFp8Moe || deepSeekV41Mode) {
             FastllmFloatToBF16(
@@ -10325,8 +10590,134 @@ namespace fastllm {
         return ok;
     }
 
+#ifndef USE_ROCM
+    static bool TryCudaMergeMOEV41Mxfp4Marlin(
+            const Data &input, Data &output, const Data &index, const Data &score,
+            Data &activation, Data **weights, int weightsBatch,
+            float sharedScale, float swigluLimit) {
+        if (input.dataType != DataType::BFLOAT16 ||
+            input.dataDevice != DataDevice::CUDA || input.dims.size() != 2 ||
+            input.dims[0] <= 0 ||
+            index.dataDevice != DataDevice::CUDA || index.dataType != DataType::INT32 ||
+            score.dataDevice != DataDevice::CUDA || score.dataType != DataType::FLOAT32 ||
+            index.dims.size() != 2 || index.dims[0] != input.dims[0] ||
+            score.dims != index.dims || index.dims[1] <= 0 || index.dims[1] > 16 ||
+            index.cudaData == nullptr || score.cudaData == nullptr ||
+            weights == nullptr || weightsBatch < 4 || (weightsBatch & 1) ||
+            weights[2] == nullptr || weights[2]->dataType != DataType::NVFP4 ||
+            !weights[2]->isModelWeight || !weights[2]->directMemory ||
+            (weights[0] != nullptr && sharedScale != 0.0f)) {
+            return false;
+        }
+        // A PP stage owns every expert in this layer. The existing EP kernel
+        // supports exactly this topology with one owner, without collectives.
+        // deepSeekV41=true preserves W4A8 rounding, clamping, pre-down routing
+        // weights and the FP32 expert sum.
+        const bool ok = FastllmCudaBFloat16MergeMOEVllmMarlinBatch1ExpertParallel(
+            input, activation, output, weights, weightsBatch,
+            (const int32_t *)index.cudaData, (const float *)score.cudaData,
+            index.dims[1], 0, 1, true, swigluLimit);
+        if (!ok && weights[2]->cudaData == nullptr) {
+            // Repacking transfers ownership to the Marlin cache. Never run
+            // a source-layout fallback after that transfer.
+            FastllmCudaSetThreadError();
+            throw std::runtime_error(
+                "V4.1 MXFP4 Marlin failed after releasing compact expert weights.");
+        }
+        return ok;
+    }
+#endif
+
+    // Architecture-independent V4.1 fallback. Only route metadata is staged
+    // on the host; the original weights and all arithmetic stay on CUDA.
+    // This eager path deliberately does not claim CUDA Graph compatibility.
+    void DoCudaMergeMOEV41Fallback(Data &input, Data &output,
+            Data &index, Data &score, Data **weights, int weightsBatch,
+            float sharedScale, float swigluLimit) {
+        AssertInFastLLM(input.dataType == DataType::BFLOAT16 &&
+            input.dims.size() == 2 && index.dataType == DataType::INT32 &&
+            score.dataType == DataType::FLOAT32 && weightsBatch > 0,
+            "V4.1 CUDA MoE fallback requires BF16 input and typed routes.");
+        cudaMergeMOEUsedGraphUnsafeFallback = true;
+        int device = FastllmCudaGetDevice();
+        int rows = input.dims[0], hidden = input.dims[1], topk = index.dims.back();
+        std::vector<int32_t> ids(rows * topk);
+        std::vector<float> scores(rows * topk);
+        if (index.dataDevice == DataDevice::CUDA)
+            FastllmCudaCopyFromDeviceToHost(ids.data(), index.cudaData, ids.size() * sizeof(int32_t));
+        else std::memcpy(ids.data(), index.cpuData, ids.size() * sizeof(int32_t));
+        if (score.dataDevice == DataDevice::CUDA)
+            FastllmCudaCopyFromDeviceToHost(scores.data(), score.cudaData, scores.size() * sizeof(float));
+        else std::memcpy(scores.data(), score.cpuData, scores.size() * sizeof(float));
+        output.dataType = DataType::FLOAT32;
+        output.UpdateUnitSize();
+        output.Resize(input.dims);
+        output.ToDevice(DataDevice::CUDA, {device}, false);
+        output.Allocate(false);
+        FastllmCudaMemset0(output.cudaData, output.GetBytes());
+        Data gathered, middle, activation, expertOut, floatOut;
+        for (Data *tensor : {&gathered, &middle, &activation, &expertOut, &floatOut}) {
+            tensor->dataDevice = DataDevice::CUDA;
+            tensor->dataDeviceIds = {device};
+        }
+        for (int slot = 0; slot + 1 < weightsBatch; slot += 2) {
+            if (weights[slot] == nullptr || weights[slot + 1] == nullptr) continue;
+            AssertInFastLLM(weights[slot]->cudaData && weights[slot + 1]->cudaData,
+                "V4.1 MoE cannot fall back after discarding source weights. A packed kernel failed.");
+            std::vector<int32_t> selected;
+            std::vector<float> selectedScores;
+            for (int row = 0; row < rows; ++row) {
+                if (slot == 0) {
+                    if (sharedScale != 0.0f) {
+                        selected.push_back(row);
+                        selectedScores.push_back(sharedScale);
+                    }
+                } else for (int j = 0; j < topk; ++j) {
+                    if (ids[row * topk + j] == slot / 2 - 1) {
+                        selected.push_back(row);
+                        selectedScores.push_back(scores[row * topk + j]);
+                    }
+                }
+            }
+            int count = (int)selected.size();
+            if (count == 0) continue;
+            Data rowIds(DataType::INT32, {count});
+            rowIds.Allocate();
+            std::memcpy(rowIds.cpuData, selected.data(), count * sizeof(int32_t));
+            rowIds.ToDevice(DataDevice::CUDA, {device}, true);
+            Data routeScales(DataType::FLOAT32, {count}, selectedScores);
+            routeScales.ToDevice(DataDevice::CUDA, {device}, true);
+            Data unitScales(DataType::FLOAT32, {count}, std::vector<float>(count, 1.0f));
+            unitScales.ToDevice(DataDevice::CUDA, {device}, true);
+            gathered.dataType = DataType::BFLOAT16;
+            gathered.Resize({count, hidden});
+            gathered.ToDevice(DataDevice::CUDA, {device}, false);
+            gathered.Allocate(false);
+            FastllmCudaPickInput((uint8_t *)input.cudaData, (uint8_t *)gathered.cudaData,
+                count, hidden * sizeof(uint16_t), (int *)rowIds.cudaData);
+            AssertInFastLLM(FastllmCudaDeepSeekV41QuantizeActivation(gathered, gathered),
+                "V4.1 CUDA MoE input quantization failed.");
+            DoCudaLinearReshape(gathered, *weights[slot], middle);
+            DoCudaLinear(gathered, *weights[slot], *GetEmptyData(), middle);
+            AssertInFastLLM(FastllmCudaDeepSeekV41SharedSwigluQuantized(
+                middle, swigluLimit, activation, (const float *)routeScales.cudaData),
+                "V4.1 CUDA MoE gated activation failed.");
+            DoCudaLinearReshape(activation, *weights[slot + 1], expertOut);
+            DoCudaLinear(activation, *weights[slot + 1], *GetEmptyData(), expertOut);
+            floatOut.dataType = DataType::FLOAT32;
+            floatOut.Resize(expertOut.dims);
+            floatOut.ToDevice(DataDevice::CUDA, {device}, false);
+            floatOut.Allocate(false);
+            FastllmBF16ToFloat(expertOut.cudaData, floatOut.cudaData, expertOut.Count(0));
+            FastllmCudaPickOutputFloat((float *)floatOut.cudaData, (float *)output.cudaData,
+                count, hidden, (int *)rowIds.cudaData, (float *)unitScales.cudaData);
+            // The per-expert route buffers are released before the next group.
+            FastllmCudaSyncDevice(device);
+        }
+    }
+
     void DoCudaMergeMOE(Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3, 
-                        Data **weights, Data **biass, float sharedScale, MoeGateType gateType, int weightsBatch, float swigluLimit) {
+                        Data **weights, Data **biass, float sharedScale, MoeGateType gateType, int weightsBatch, float swigluLimit, bool deepSeekV41) {
         int curDeviceId = FastllmCudaGetDevice();
         auto clearIfOnOtherDevice = [curDeviceId](Data &data) {
             if (data.cudaData == nullptr) {
@@ -10344,6 +10735,19 @@ namespace fastllm {
         clearIfOnOtherDevice(w2);
         clearIfOnOtherDevice(w3);
         clearIfOnOtherDevice(output);
+        if (deepSeekV41) {
+            AssertInFastLLM(gateType == MoeGateSwiglu, "V4.1 MoE requires SwiGLU.");
+#ifndef USE_ROCM
+            if (TryCudaMergeMOEV41Mxfp4Marlin(input, output, index, score, w1,
+                    weights, weightsBatch, sharedScale, swigluLimit)) return;
+            // Unsupported formats/batches retain the reference fallback.
+            if (FastllmCudaMergeMOEV41GGUFResident(input, w1, w2, w3, output,
+                    weights, weightsBatch, index, score, sharedScale, swigluLimit)) return;
+#endif
+            DoCudaMergeMOEV41Fallback(input, output, index, score, weights,
+                weightsBatch, sharedScale, swigluLimit);
+            return;
+        }
         {
             int batch = input.dims[0];
 
@@ -10638,8 +11042,11 @@ namespace fastllm {
         const float swigluLimit = floatParams.count("swigluLimit") ? floatParams.at("swigluLimit") : 0.0f;
         AssertInFastLLM(std::isfinite(swigluLimit) && swigluLimit >= 0.0f,
                        "CUDA MoE swigluLimit must be finite and non-negative.");
+        const bool deepSeekV41 = intParams.count("deepSeekV4Mode") &&
+            intParams.at("deepSeekV4Mode") && intParams.count("activationQuantBlock") &&
+            intParams.at("activationQuantBlock") == 32;
         DoCudaMergeMOE (
-            input, output, index, score, w1, w2, w3, weights, biass, sharedScale, gateType, weightsBatch, swigluLimit
+            input, output, index, score, w1, w2, w3, weights, biass, sharedScale, gateType, weightsBatch, swigluLimit, deepSeekV41
         );
     }
 

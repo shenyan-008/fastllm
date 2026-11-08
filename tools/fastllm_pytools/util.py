@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 import subprocess
 import glob
@@ -81,6 +82,7 @@ def _memory_size_bytes(value) -> int:
         "kib": 1 << 10, "ki": 1 << 10, "kb": 1 << 10, "k": 1 << 10,
         "mib": 1 << 20, "mi": 1 << 20, "mb": 1 << 20, "m": 1 << 20,
         "gib": 1 << 30, "gi": 1 << 30, "gb": 1 << 30, "g": 1 << 30,
+        "tib": 1 << 40, "ti": 1 << 40, "tb": 1 << 40, "t": 1 << 40,
     }
     factor = 1
     number = text
@@ -108,6 +110,19 @@ def _memory_size_bytes(value) -> int:
     if bytes_ > maximum:
         raise argparse.ArgumentTypeError("size is too large")
     return int(bytes_)
+
+
+def _memory_size_or_auto(value):
+    return "auto" if str(value).strip().lower() == "auto" else _memory_size_bytes(value)
+
+
+def _integer_or_auto(value):
+    if str(value).strip().lower() == "auto":
+        return "auto"
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("must be an integer or auto")
 
 def _has_cuda_device() -> bool:
     if os.path.exists("/dev/nvidia0") or os.path.isdir("/proc/driver/nvidia/gpus"):
@@ -155,11 +170,11 @@ def _is_nvidia_cuda_platform() -> bool:
             if device_class.startswith("0x03") and vendor == "0x10de":
                 has_nvidia_display_controller = True
         if accelerator_vendors:
-            # Server boards commonly expose an ASPEED or Matrox BMC as a VGA
-            # controller alongside the compute GPUs.  They are display-only
-            # management devices and must not make an NVIDIA host look mixed.
-            bmc_display_vendors = {"0x1a03", "0x102b"}
-            compute_vendors = accelerator_vendors - bmc_display_vendors
+            # Server boards and VMs may expose ASPEED, Matrox or Cirrus VGA
+            # alongside the compute GPUs. These display-only adapters must
+            # not make an NVIDIA host look mixed.
+            display_only_vendors = {"0x1a03", "0x102b", "0x1013"}
+            compute_vendors = accelerator_vendors - display_only_vendors
             return (has_nvidia_display_controller and
                     compute_vendors == {"0x10de"})
     except Exception:
@@ -528,6 +543,27 @@ def _explain_thread_tp_arg(original, normalized):
     else:
         print(f"[tp] --tp {spec}: completed as CUDA device list => {normalized}")
 
+def _configure_expert_parallel(args, is_naive_n05_model):
+    # Run after saved settings/model metadata and TP device normalization,
+    # before importing/creating the native model. Explicit CLI settings beat
+    # the EP environment setting used by native callers.
+    value = getattr(args, "ep", None)
+    if value is None:
+        value = os.environ.get("FASTLLM_EP", "")
+    if value == "" or value is None:
+        return
+    if str(value) not in ("1", "4", "8"):
+        raise ValueError("--ep supports 1 (MoE TP), 4 or 8 (MiMo MegaMoE EP)")
+    ep = int(value)
+    if ep in (4, 8):
+        if not is_naive_n05_model:
+            raise ValueError("--ep 4/8 currently supports MiMo DSA / Naive-N0.5 FP8 models")
+        if _thread_tp_cuda_device_count(getattr(args, "tp", "")) != ep:
+            raise ValueError(f"--ep {ep} requires exactly {ep} TP devices")
+        print(f"[ep] --ep {ep}: {256 // ep} complete experts/GPU; built-in MegaMoE W8A8")
+    os.environ["FASTLLM_EP"] = str(ep)
+    args.ep = ep
+
 def apply_page_size_default(args):
     if (getattr(args, "page_size", -1) <= 0 and
         (_uses_multicuda_device(getattr(args, "device", "")) or
@@ -545,6 +581,8 @@ def apply_image_embedding_cache_env(args):
 
 def apply_vision_device_env(args):
     device = getattr(args, "vision_device", None)
+    if device is not None:
+        os.environ["FASTLLM_QWEN4_VISION_DEVICE"] = _vision_device(device)
     if device is None:
         device = os.environ.get("FASTLLM_QWEN35_VISION_DEVICE", "auto")
     os.environ["FASTLLM_QWEN35_VISION_DEVICE"] = _vision_device(device)
@@ -905,6 +943,62 @@ def _configure_sm89_fp8_linear_triton(args) -> str:
     )
     return detected
 
+def _configure_sm120_mxfp4_grouped_triton(args, config) -> str:
+    """Select the measured single-GPU DSpark backend without enabling other ops."""
+    auto_env_name = "FASTLLM_CUDA_TRITON_MXFP4_GROUPED_AUTO"
+    # This flag belongs to model selection, not to the user's environment.
+    # Re-evaluate it when a process loads a subsequent model.
+    os.environ.pop(auto_env_name, None)
+    if (not getattr(args, "auto", False) or
+            not 1 <= getattr(args, "dspark", 0) <= 7 or
+            getattr(args, "max_batch", 0) != 1 or
+            _uses_thread_tp(getattr(args, "tp", "")) or
+            getattr(args, "moe_cuda_cache", 0) <= 0 or
+            str(getattr(args, "moe_device", "")).lower() not in ("cpu", "numa") or
+            str(getattr(args, "path", "")).lower().endswith(".gguf")):
+        return ""
+    if ("FASTLLM_CUDA_TRITON" in os.environ or
+            "FASTLLM_CUDA_TRITON_MXFP4_GROUPED" in os.environ):
+        return ""
+    text = config.get("text_config", config)
+    quant = config.get("quantization_config", {})
+    if not isinstance(text, dict) or not isinstance(quant, dict):
+        return ""
+    if (config.get("model_type") != "deepseek_v41" or
+            text.get("hidden_size") != 5120 or
+            text.get("moe_intermediate_size") != 2304 or
+            text.get("num_experts_per_tok") != 6 or
+            text.get("dspark_num_experts_per_tok") != 3 or
+            text.get("swiglu_limit") != 10.0 or
+            quant.get("expert_dtype") != "fp4" or
+            quant.get("scale_fmt") != "ue8m0" or
+            quant.get("weight_block_size") != [32, 32]):
+        return ""
+    device = str(getattr(args, "device", "")).strip().lower()
+    if not re.fullmatch(r"cuda:\d+", device) or not _is_nvidia_cuda_platform():
+        return ""
+    device_id = int(device.split(":", 1)[1])
+    if _nvidia_cuda_compute_capabilities([device_id]).get(device_id) != 120:
+        return ""
+    detected = _find_triton_python()
+    if not detected:
+        print("[Fastllm] SM120 MXFP4 grouped MoE: Triton is unavailable; "
+              "built-in CUDA will be used.", flush=True)
+        return ""
+    os.environ["FASTLLM_CUDA_TRITON_PYTHON"] = detected
+    os.environ[auto_env_name] = "1"
+    print("[Fastllm] SM120 MXFP4 grouped MoE enabled automatically for DSpark "
+          "with the current Python environment: %s" % detected, flush=True)
+    return detected
+
+def _is_naive_n05_family(config) -> bool:
+    if config.get("model_type") == "naive_n05_flash":
+        return True
+    return (config.get("enable_dsa") is True and
+            (config.get("model_type") == "mimo_v2" or
+             any(a in ("MiMoV2ForCausalLM", "MiMoV2DSAForCausalLM")
+                 for a in config.get("architectures", []))))
+
 def _is_moe_architecture(architecture: str, model_type: str = "", text_model_type: str = "") -> bool:
     return (architecture in [
         "DeepseekV3ForCausalLM",
@@ -929,10 +1023,12 @@ def _is_moe_architecture(architecture: str, model_type: str = "", text_model_typ
         "KimiK3ForConditionalGeneration",
         "Dots3NoteForCausalLM",
         "Glm5NextForConditionalGeneration",
+        "MiMoV2ForCausalLM",
+        "MiMoV2DSAForCausalLM",
     ] or model_type in [
         "deepseek_v4", "deepseek_v41", "glm_moe_dsa", "qwen3_5_moe", "hy_v3", "laguna",
         "kimi_k3", "dots3_note", "naive_n05_flash", "glm5_next", "glm5_next_text", "qwen4_exp",
-        "qwen3_8_flash_next",
+        "qwen3_8_flash_next", "mimo_v2",
     ] or text_model_type in [
         "deepseek_v41_text", "qwen3_5_moe_text", "glm5_next_text", "qwen4_exp_text",
         "qwen3_8_flash_next_text",
@@ -951,8 +1047,43 @@ def _prefers_laguna_hybrid_tp(architecture: str, model_type: str = "") -> bool:
     return (architecture == "LagunaForCausalLM" or
             model_type == "laguna")
 
+class _AutoArgumentParser(argparse.ArgumentParser):
+    def _get_values(self, action, arg_strings):
+        # argparse calls this for supplied options, including explicit 0/-1.
+        self._auto_explicit.add(action.dest)
+        return super()._get_values(action, arg_strings)
+
+    def parse_known_args(self, args=None, namespace=None):
+        self._auto_explicit = set()
+        parsed, remaining = super().parse_known_args(args, namespace)
+        parsed._auto_explicit = sorted(self._auto_explicit | set(getattr(parsed, "_auto_explicit", ())))
+        return parsed, remaining
+
+
 def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description = des, add_help = add_help)
+    parser = _AutoArgumentParser(description = des, add_help = add_help)
+    parser.add_argument('--auto', action='store_true',
+                        help='自动选择CUDA混推配置：DeepSeek-V4.1默认1M上下文、DSpark 5和fast_prefill，其他模型默认128K；显式参数优先')
+    parser.add_argument('--autotune', action='store_true',
+                        help='启动前独立实测调参（DeepSeek-V4.1 PP）：以原auto为基线，比较少量NUMA/disk方案；不改变--auto行为')
+    parser.add_argument('--autotune_budget', '--autotune-budget', type=_positive_int, default=1800,
+                        help='调参子进程的总时间上限（秒，含加载；默认1800）；最终服务加载不计入')
+    parser.add_argument('--autotune_profile', '--autotune-profile', default='',
+                        help='调参记录JSON路径；默认写入~/.cache/fastllm/autotune，历史数据仅用于候选排序')
+    parser.add_argument('--autotune_prompt', '--autotune-prompt', default='',
+                        help='用于调参的UTF-8文本文件；默认使用内置长文本任务，不使用随机token估算专家局部性')
+    parser.add_argument('--auto_gpu_memory_limit', '--auto-gpu-memory-limit',
+                        dest='auto_gpu_memory_limit', type=_memory_size_or_auto, default=None,
+                        help='自动规划时每张可见GPU的显存上限，如20g；未指定则读取实际可用显存')
+    host_memory = parser.add_mutually_exclusive_group()
+    host_memory.add_argument('--auto_host_memory_limit', '--auto-host-memory-limit',
+                        dest='auto_host_memory_limit', type=_memory_size_or_auto, default=None,
+                        help='收紧自动规划的主机内存上限，如128g；不能超过检测到的可用预算')
+    host_memory.add_argument('--force_ddr_limit', '--force-ddr-limit',
+                        dest='force_ddr_limit', type=_memory_size_or_auto, default=None,
+                        help='强制指定最终主存规划预算，如114g；替代CMA/cgroup检测及自动预留后的预算，不改变系统硬限制，过大可能OOM；与auto_host_memory_limit互斥')
+    parser.add_argument('--auto_disk_cache_ratio', '--auto-disk-cache-ratio', type=float, default=0.5,
+                        help='DeepSeek-V4.1自动混合NUMA/disk时，主存缓存覆盖disk专家权重的推荐最低比例（0到1，默认0.5）；仅估算容量')
     parser.add_argument('model', nargs='?', help = '模型路径，fastllm模型文件或HF模型文件夹或配置文件')
     parser.add_argument('-p', '--path', type = str, required = False, default = '', help = '模型路径，fastllm模型文件或HF模型文件夹')
     parser.add_argument('-t', '--threads', type = int, default = -1,  help = '线程数量')
@@ -963,29 +1094,50 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument('--moe_dtype', type = str, default = "", help = 'MOE层使用的权重类型（读取HF模型时有效）')
     parser.add_argument('--moe_atype', type = str, default = "", help = 'MOE层激活类型，可使用auto、float32、float16或bfloat16')
     parser.add_argument('--atype', type = str, default = "auto", help = '推理类型，可使用float32或float16')
-    parser.add_argument('--kv_cache_dtype', type = str, default = "auto", help = 'KV Cache类型，可使用auto、float16、bfloat16、fp8_e4m3或fp4（Qwen3.5 CUDA 与 DeepSeek-V4.1）')
+    parser.add_argument('--indexer_dtype', choices=['auto', 'fp8', 'fp8_e4m3'], default='auto',
+                        help='Naive DSA Indexer 类型；fp8 独立量化 Indexer Q/K 并压缩 K 缓存，auto 保持模型默认路径')
+    parser.add_argument('--indexer_tp_storage', choices=['replicated', 'layer_shard', 'context_shard'], default='replicated',
+                        help='Naive DSA TP Indexer 存储；layer_shard 将各层权重和 K 缓存轮流放到一张卡，广播 TopK，降低显存占用；context_shard 按上下文分片并合并全局 TopK，支持纯显存 KV 和 KVMem；默认各卡复制')
+    parser.add_argument('--kv_cache_dtype', type = str, default = "auto", help = 'KV Cache类型，可使用auto、float16、bfloat16、fp8_e4m3（含 Naive N0.5 CUDA）或fp4（Qwen3.5 CUDA、DeepSeek-V4.1，或 Naive TP KVMem 的 DSA KV；Naive SWA/Indexer 保持 FP8）')
     parser.add_argument('--cuda_embedding', action = 'store_true', help = '在cuda上进行embedding')
     parser.add_argument('--kvmem', type=str, default=None,
-                        help='启用稀疏主机 KV 缓存；JSON 参数，如 {"max_tokens":32768,"retrieval_interval":64}。默认关闭；单卡单请求，Qwen3/3.5 普通解码及 Qwen3.5 DFlash/MTP')
+                        help='启用主机 KV 缓存；JSON 参数，如 {"max_tokens":32768,"retrieval_interval":64}。默认关闭（--auto 可按预算启用 Qwen4 精确换页），Qwen3/3.5 单请求稀疏检索；Qwen4/QSA 混合推理精确换页；MiMo/Naive CUDA TP 支持多请求精确 DSA KV 缓存，需先设置 --max_batch')
     parser.add_argument('--kv_cache_limit', type = str, default = "auto",  help = 'kv缓存最大使用量')
     parser.add_argument('--max_batch', type = int, default = -1,  help = '每次最多同时推理的询问数量')
-    parser.add_argument('--chunked_prefill_size', type = int, default = -1, help = '分块 prefill 的切片大小（首块与后续块相同），如 8192')
-    parser.add_argument('--fast_prefill', '--fast-prefill', action = 'store_true',
-                        help = '启用DeepSeek-V4.1近似 prefill：后段层只计算末尾滑窗，可能改变 logits；默认关闭')
+    parser.add_argument('--chunked_prefill_size', type = _integer_or_auto, default = -1, help = '分块 prefill 的切片大小（首块与后续块相同），如8192；auto按混推内存预算选择')
+    parser.add_argument('--prefill_batch_tokens', type=int, default=0,
+                        help='prefill 攒批的未缓存 token 目标，0关闭；支持 Naive TP GPU 推理及 DSpark；批量总预算至少为 chunked_prefill_size')
+    parser.add_argument('--prefill_max_wait_ms', type=int, default=0,
+                        help='prefill 攒批最长等待毫秒数，0不等待；需设置 prefill_batch_tokens；等待期间继续 decode')
+    parser.add_argument('--prefill_batch_requests', type=int, default=0,
+                        help='prefill 攒批请求数目标；与 token 目标任一达到即放行，0不设请求数目标')
+    parser.add_argument('--prefill_max_requests', type=int, default=0,
+                        help='单批 prefill 请求数上限，0仅受模型剩余请求槽位限制')
+    parser.add_argument('--prefill_min_decode_requests', type=int, default=0,
+                        help='只有活跃 decode 请求数达到此值才等待攒批；空闲时始终立即放行')
+    fast_prefill = parser.add_mutually_exclusive_group()
+    fast_prefill.add_argument('--fast_prefill', '--fast-prefill', action='store_true',
+                             help='开启DeepSeek-V4.1快速 prefill；该模型的--auto默认开启，可用--no_fast_prefill关闭')
+    fast_prefill.add_argument('--no_fast_prefill', '--no-fast-prefill', dest='fast_prefill',
+                             action='store_false', help='关闭快速 prefill，可覆盖--auto默认的开启设置')
     parser.add_argument('--device', type = str, help = '使用的设备')
     parser.add_argument('--vision_device', '--vision-device', dest = 'vision_device',
                         type = _vision_device, default = None,
-                        help = 'Qwen3.5 视觉编码器设备: auto/cpu/cuda/cuda:N；默认auto，CUDA视觉随普通TP设备与比例，多卡时cuda:N不单独覆盖')
+                        help = 'Qwen3.5/Qwen4 视觉编码器设备: auto/cpu/cuda/cuda:N；Qwen3.5 CUDA视觉随普通TP设备与比例，多卡时cuda:N不单独覆盖')
     parser.add_argument('--multimodal', action = 'store_true',
                         help = 'Qwen3.5/Qwen3.8启动时加载视觉权重并预分配工作区，再分配KV cache；按processor的图片/视频像素上限预热')
     parser.add_argument('--tp', type = str, default = "", help = '线程级张量并行设备；裸数字X表示使用前X张卡，0表示0号卡，也可写 0,1 或 auto')
+    parser.add_argument('--attn-dp-size', type=int, default=1,
+                        help='Attention DP组数；组内TP宽度为--tp总卡数/此值，当前支持DeepSeek V4.1纯GPU路径')
+    parser.add_argument('--ep', type = int, choices = (1, 4, 8), default = None,
+                        help = '专家并行数；1为原MoE TP路径（默认），4/8为MiMo FP8/H20的专家并行，使用内置MegaMoE W8A8；需配合相同大小的--tp')
     parser.add_argument('--moe_device', type = str, default = "", help = 'moe使用的设备')
-    parser.add_argument('--moe_device_layers', type = int, default = -1, help = '后面多少层moe使用moe_device，-1表示全部moe层使用moe_device')
+    parser.add_argument('--moe_device_layers', type = _integer_or_auto, default = -1, help = '后面多少层moe使用moe_device，-1表示全部；auto在混推加载前规划GPU驻留前缀')
     parser.add_argument('--moe_cuda_cache', '--moe-cuda-cache',
-                        dest = 'moe_cuda_cache', type = _memory_size_bytes,
+                        dest = 'moe_cuda_cache', type = _memory_size_or_auto,
                         default = 0,
-                        help = '混合推理时用于缓存MoE专家的CUDA显存，如3g；0表示关闭')
-    cache_policy = parser.add_argument_group('GGUF/NVFP4/FP8混合decode缓存更新（加载模型前设置）')
+                        help = '混合推理时每卡MoE专家缓存上限，如3g；auto预留上下文和工作区后分配；0关闭')
+    cache_policy = parser.add_argument_group('GGUF/NVFP4/FP8/BF16混合decode缓存更新（加载模型前设置）')
     for name, kind, default, help_text in (
         ('half_life', _moe_cache_float, 128., 'decode热度半衰期，单位解码步（可验证多个推测token）；0不衰减，默认128'),
         ('update_interval', _moe_cache_interval, 1, '每多少个decode步更新一次，默认1'),
@@ -1003,15 +1155,15 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     cache_policy.add_argument('--moe_cache_rank_by_bytes', '--moe-cache-rank-by-bytes',
                               action='store_true', help='按热度收益/换入字节排序；默认按热度收益排序')
     parser.add_argument('--moe_cpu_cache', '--moe-cpu-cache',
-                        dest = 'moe_cpu_cache', type = _memory_size_bytes,
+                        dest = 'moe_cpu_cache', type = _memory_size_or_auto,
                         default = 0,
-                        help = 'moe_device=disk 时的专家内存缓存总上限，如32g；0表示关闭')
+                        help = 'moe_device=disk 时专家主存缓存上限，如32g；auto按有效主存预算分配；0关闭')
     parser.add_argument('--image-embedding-cache', '--image_embedding_cache',
                         dest = 'image_embedding_cache', type = _memory_size_bytes, default = None,
                         help = 'Qwen3.5图片embedding的CPU缓存上限，如512m或1g；默认512m，0关闭')
     parser.add_argument('--ngram_device', '--ngram-device', dest = 'ngram_device',
-                        choices = ['cpu', 'disk'], default = 'cpu',
-                        help = 'ngram表存放位置；cpu常驻内存（默认），disk从checkpoint按行读取以降低内存占用')
+                        choices = ['cpu', 'disk', 'cuda'], default = 'cpu',
+                        help = 'ngram表存放位置；cpu常驻内存（默认），disk按行读取，cuda为V4.1多卡GPU分片（容量/拓扑不支持时回退CPU）')
     parser.add_argument('--moe_experts', type = int, default = -1, help = 'moe使用的专家数')
     parser.add_argument("--cache_history", type = str, default = "", help = "缓存历史对话")
     parser.add_argument("--cache_fast", type = str, default = "", help = "是否启用快速缓存（会消耗一定显存）")
@@ -1131,25 +1283,27 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         type = int, choices = [0, 1], default = None,
                         help = "Qwen3.5 系列多卡 MTP 的 FP8 draft 输出头；1 开启，0 复用原输出头以节省显存；未指定时沿用 FASTLLM_MTP_FP8_DRAFT_HEAD（默认开启）")
     parser.add_argument("--dspark", type = int, default = 0,
-                        help = "启用模型内置 DSpark，并指定每轮 draft token 数；例如 --dspark 7")
+                        help = "启用 DSpark 并指定每轮候选数；外置草稿配合 --draft 使用，保留 checkpoint 的训练 block size")
     parser.add_argument("--speculative_algorithm", "--speculative-algorithm",
                         dest = "speculative_algorithm", type = str, default = "",
-                        help = "投机解码算法；off 关闭，或选择 mtp、dspark、dflash")
+                        help = "投机解码算法；off 关闭，或选择 mtp、dspark、dflash、clover")
     parser.add_argument("--speculative_draft_model_path", "--speculative-draft-model-path",
                         "--draft", "--draft_model_path", "--dspark_model",
                         dest = "speculative_draft_model_path", type = str, default = "",
                         help = "MTP/DSpark/DFlash draft 模型目录；MTP 也可指定 mtp.safetensors 或 Qwen4 MTP GGUF")
     parser.add_argument("--draft_tokens", type = _positive_int, default = -1,
-                        help = "每轮最多使用的 draft token 数；未指定时读取 draft 配置")
+                        help = "每轮最多使用的 draft token 数；未指定时读取 draft 配置；外置 DSpark 仍计算完整训练 block，只截取候选前缀")
+    parser.add_argument("--draft_gpu_resident", "--draft-gpu-resident", type=int, choices=(0, 1), default=None,
+                        help="DeepSeek-V4.1 DSpark 草稿专家显存策略：1 要求全驻留，0 关闭全驻留优先；未指定保持现有策略。支持单卡/PP/TP，需 MXFP4 草稿；--auto 会检查预算，显存不足时报错")
     parser.add_argument("--speculative_num_draft_tokens", "--speculative-num-draft-tokens",
                         dest = "speculative_num_draft_tokens", type = int, default = -1,
-                        help = "DFlash 每轮 block token 数（含 anchor），默认读取 draft config")
+                        help = "DFlash/Clover 每轮 block token 数（含 anchor）")
     parser.add_argument("--speculative_dspark_block_size", "--speculative-dspark-block-size",
                         dest = "speculative_dspark_block_size", type = int, default = -1,
-                        help = "DSpark block size；默认读取 draft config")
+                        help = "外置 DSpark 的训练 block size 校验值；必须与 draft config 一致，候选数使用 --draft_tokens")
     parser.add_argument("--speculative_dspark_confidence_threshold", "--speculative-dspark-confidence-threshold",
                         dest = "speculative_dspark_confidence_threshold", type = float, default = 0.5,
-                        help = "DSpark confidence 前缀阈值，范围 [0,1]；0 表示固定验证完整 block")
+                        help = "DSpark confidence 前缀阈值，范围 [0,1]；0 表示不按置信度提前截短候选")
     parser.add_argument("--triton", action = "store_true", help = "启用Triton CUDA算子")
     
     parser.add_argument('--custom', type = str, default = "", help = '指定描述自定义模型的python文件')
@@ -1165,6 +1319,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     return parser
 
 def add_server_args(parser):
+    parser.add_argument("--pd", default="", help="Fast KV Manager PD configuration as a JSON object")
     parser.add_argument("--model_name", type = str, default = '', help = "部署的模型名称, 调用api时会进行名称核验")
     parser.add_argument("--host", type = str, default="0.0.0.0", help = "API server host")
     parser.add_argument("--port", type = int, default = 8080, help = "API server port")
@@ -1201,6 +1356,16 @@ def expand_cudapp_device(device_str):
         weights = [1] * n
     return str({f'cuda:{i}': w for i, w in enumerate(weights)})
 
+
+def _configure_embedded_dspark(args):
+    threshold = float(args.speculative_dspark_confidence_threshold)
+    if not 0.0 <= threshold <= 1.0:
+        raise ValueError("--speculative_dspark_confidence_threshold must be in [0, 1]")
+    os.environ["FASTLLM_DSPARK_TOKENS"] = str(args.dspark)
+    os.environ["FASTLLM_DSPARK_CONFIDENCE_THRESHOLD"] = str(threshold)
+    args.speculative_algorithm = "dspark"
+
+
 def make_normal_llm_model(args, startup_progress = None):
     if startup_progress is not None:
         startup_progress.progress("initializing", 0, 1)
@@ -1208,12 +1373,48 @@ def make_normal_llm_model(args, startup_progress = None):
         if (args.model.endswith(".json") and os.path.exists(args.model)):
             with open(args.model, "r", encoding = "utf-8") as file:
                 args_config = json.load(file)
+                cli_explicit = set(getattr(args, "_auto_explicit", ()))
+                explicit = cli_explicit | set(args_config)
+                unified_auto = (getattr(args, "auto", False) or args_config.get("auto", False) or
+                                getattr(args, "autotune", False) or args_config.get("autotune", False))
                 for it in args_config.keys():
+                    # The positional model is the configuration file itself;
+                    # its saved model/path still needs resolving. Other supplied
+                    # CLI options override the saved auto configuration.
+                    if unified_auto and it in cli_explicit and it != "model":
+                        continue
                     if (it == "FASTLLM_ACTIVATE_NUMA" or it == "FASTLLM_NUMA_THREADS"):
                         os.environ[it] = str(args_config[it])
                     setattr(args, it, args_config[it])
+                args._auto_explicit = sorted(explicit)
+
+    if getattr(args, "autotune", False):
+        args.auto = True
+
+    draft_gpu_resident = getattr(args, "draft_gpu_resident", None)
+    if draft_gpu_resident not in (None, 0, 1):
+        raise ValueError("--draft-gpu-resident must be 0 or 1")
+    # This is model configuration, not a sticky process-wide opt-in.
+    os.environ.pop("FASTLLM_DSPARK_GPU_RESIDENT", None)
+    if draft_gpu_resident is not None:
+        os.environ["FASTLLM_DSPARK_GPU_RESIDENT"] = str(int(draft_gpu_resident))
+
+    if getattr(args, "auto", False):
+        args._auto_explicit = [name for name in getattr(args, "_auto_explicit", ())
+                               if name not in ("device", "moe_device") or getattr(args, name, None)]
 
     user_set_device = bool(args.device and args.device != "")
+    prefill_batch_tokens = getattr(args, 'prefill_batch_tokens', 0)
+    prefill_max_wait_ms = getattr(args, 'prefill_max_wait_ms', 0)
+    prefill_batch_requests = getattr(args, 'prefill_batch_requests', 0)
+    prefill_max_requests = getattr(args, 'prefill_max_requests', 0)
+    prefill_min_decode_requests = getattr(args, 'prefill_min_decode_requests', 0)
+    prefill_values = (prefill_batch_tokens, prefill_max_wait_ms, prefill_batch_requests,
+                      prefill_max_requests, prefill_min_decode_requests)
+    if (not all(isinstance(value, int) and 0 <= value <= 2147483647 for value in prefill_values)
+            or (prefill_batch_tokens == 0 and any(prefill_values[1:]))
+            or (prefill_max_requests > 0 and prefill_batch_requests > prefill_max_requests)):
+        raise ValueError("prefill coalescing requires non-negative int32 values, a positive token target, and batch_requests <= max_requests when capped")
     user_set_moe_device = bool(args.moe_device and args.moe_device != "")
     # Resolve this after loading a saved JSON configuration. An explicit zero
     # must remain an opt-out, including when another model previously used slabs.
@@ -1246,6 +1447,7 @@ def make_normal_llm_model(args, startup_progress = None):
     draft_text_config = {}
     draft_has_mtp_weights = False
     draft_is_mtp_gguf = False
+    draft_is_dspark_gguf = False
     if speculative_draft_path:
         speculative_draft_path = os.path.abspath(
             os.path.expanduser(speculative_draft_path))
@@ -1253,6 +1455,15 @@ def make_normal_llm_model(args, startup_progress = None):
         draft_is_mtp_gguf = draft_is_file and speculative_draft_path.lower().endswith(".gguf")
         if draft_is_mtp_gguf:
             metadata = read_gguf_metadata(speculative_draft_path, {"general.architecture"})
+            draft_is_dspark_gguf = metadata.get("general.architecture") == "dflash"
+            if draft_is_dspark_gguf:
+                from .deepseek_v41_gguf import dspark_config
+                draft_config = dspark_config(speculative_draft_path)
+                if speculative_algorithm and speculative_algorithm != "dspark":
+                    raise ValueError("DeepSeek DSpark GGUF requires the dspark algorithm")
+                speculative_algorithm = "dspark"
+                draft_is_mtp_gguf = False
+        if draft_is_mtp_gguf:
             if metadata.get("general.architecture") != "qwen4exp-mtp":
                 raise ValueError("external MTP GGUF must have qwen4exp-mtp architecture")
             names = read_gguf_tensor_names(speculative_draft_path)
@@ -1262,7 +1473,7 @@ def make_normal_llm_model(args, startup_progress = None):
             draft_text_config = {"model_type": "qwen4_exp", "mtp_num_hidden_layers": 1}
             if speculative_algorithm and speculative_algorithm != "mtp":
                 raise ValueError("Qwen4 MTP GGUF requires the mtp speculative algorithm")
-        else:
+        elif not draft_is_dspark_gguf:
             draft_config_dir = (os.path.dirname(speculative_draft_path)
                                 if draft_is_file else speculative_draft_path)
             draft_config_path = os.path.join(draft_config_dir, "config.json")
@@ -1312,9 +1523,11 @@ def make_normal_llm_model(args, startup_progress = None):
                 "--draft_tokens and --dspark specify different token counts")
         dspark_tokens = draft_tokens
         args.dspark = dspark_tokens
-    if speculative_algorithm and speculative_algorithm not in ("mtp", "dspark", "dflash"):
+    if speculative_algorithm and speculative_algorithm not in ("mtp", "dspark", "dflash", "clover"):
         raise ValueError(
-            "--speculative_algorithm currently supports off, mtp, dspark or dflash")
+            "--speculative_algorithm currently supports off, mtp, dspark, dflash or clover")
+    if speculative_algorithm == "clover" and (mtp or dspark_tokens or speculative_draft_path or draft_tokens > 0):
+        raise ValueError("Clover shares the target model; use --speculative_num_draft_tokens for its block width")
     if speculative_algorithm == "dspark" and mtp > 0:
         raise ValueError("MTP and DSpark cannot be enabled together")
     if (speculative_algorithm == "dspark" and not speculative_draft_path and
@@ -1393,12 +1606,21 @@ def make_normal_llm_model(args, startup_progress = None):
                     "--mtp and --draft_tokens specify different MTP draft counts")
             mtp = draft_tokens
         elif mtp <= 0 and speculative_draft_path:
-            mtp = 5
+            # Qwen4 auto uses four verifier rows (anchor + three drafts),
+            # matching the existing target CUDA Graph width.
+            mtp = 3 if draft_is_mtp_gguf and getattr(args, "auto", False) else 5
         if mtp <= 0:
             raise ValueError("MTP requires --mtp N or an external --draft checkpoint")
         args.mtp = mtp
         args.speculative_draft_model_path = speculative_draft_path
         args.speculative_algorithm = "mtp"
+    elif draft_is_dspark_gguf:
+        if draft_tokens > 0 and dspark_tokens > 0 and draft_tokens != dspark_tokens:
+            raise ValueError("--draft_tokens and --dspark specify different token counts")
+        dspark_tokens = draft_tokens if draft_tokens > 0 else dspark_tokens or draft_config["dspark_block_size"]
+        args.dspark = dspark_tokens
+        args.speculative_draft_model_path = speculative_draft_path
+        _configure_embedded_dspark(args)
     elif speculative_draft_path:
         if not os.path.isdir(speculative_draft_path):
             raise ValueError(
@@ -1411,22 +1633,26 @@ def make_normal_llm_model(args, startup_progress = None):
         configured_block = int(draft_config.get("block_size", 0))
         requested_block = int(
             getattr(args, "speculative_dspark_block_size", -1))
-        if dspark_tokens > 0:
-            requested_block = dspark_tokens
         if requested_block > 0 and requested_block != configured_block:
             raise ValueError(
                 "FastLLM currently requires the DSpark runtime block size "
                 "to match the checkpoint (requested=%d, checkpoint=%d)" %
                 (requested_block, configured_block))
+        if draft_tokens > 0 and dspark_tokens > 0 and draft_tokens != dspark_tokens:
+            raise ValueError("--draft_tokens and --dspark specify different token counts")
+        # Candidate count is independent of the noncausal draft backbone block.
+        # Preserve the checkpoint block even when verifying only its prefix.
+        draft_tokens = draft_tokens if draft_tokens > 0 else dspark_tokens or -1
         if (draft_tokens > 0 and
                 not 1 <= draft_tokens <= configured_block):
             raise ValueError(
-                "DSpark --draft_tokens must be in [1, checkpoint block_size] "
+                "DSpark --draft_tokens/--dspark must be in [1, checkpoint block_size] "
                 "(requested=%d, checkpoint block_size=%d)" %
                 (draft_tokens, configured_block))
         os.environ["FASTLLM_DSPARK_MODEL_PATH"] = speculative_draft_path
         if draft_tokens > 0:
             os.environ["FASTLLM_DSPARK_TOKENS"] = str(draft_tokens)
+            args.draft_tokens = draft_tokens
         confidence_threshold = float(getattr(
             args, "speculative_dspark_confidence_threshold", 0.5))
         if not 0.0 <= confidence_threshold <= 1.0:
@@ -1438,15 +1664,7 @@ def make_normal_llm_model(args, startup_progress = None):
         args.speculative_algorithm = "dspark"
     else:
         if dspark_tokens > 0:
-            os.environ["FASTLLM_DSPARK_TOKENS"] = str(dspark_tokens)
-            confidence_threshold = float(getattr(
-                args, "speculative_dspark_confidence_threshold", 0.5))
-            if not 0.0 <= confidence_threshold <= 1.0:
-                raise ValueError(
-                    "--speculative_dspark_confidence_threshold must be in [0, 1]")
-            os.environ["FASTLLM_DSPARK_CONFIDENCE_THRESHOLD"] = str(
-                confidence_threshold)
-            args.speculative_algorithm = "dspark"
+            _configure_embedded_dspark(args)
 
     usenuma = False
     try:
@@ -1484,9 +1702,12 @@ def make_normal_llm_model(args, startup_progress = None):
     if (not(os.path.exists(config_path)) and args.ori != "" and os.path.exists(os.path.join(args.ori, "config.json"))):
         config_path = os.path.join(args.ori, "config.json")
     gguf_config = None
-    if (not os.path.exists(config_path) and os.path.isfile(args.path) and
-            args.path.lower().endswith(".gguf")):
-        gguf_config = get_gguf_model_config(args.path)
+    if os.path.isfile(args.path) and args.path.lower().endswith(".gguf"):
+        # --ori may describe HF DSpark weights that are absent from the GGUF.
+        # V4.1 startup defaults must follow the actual backbone metadata.
+        if (not os.path.exists(config_path) or
+                read_gguf_metadata(args.path, {"general.architecture"}).get("general.architecture") == "deepseek41"):
+            gguf_config = get_gguf_model_config(args.path)
     is_moe_model = False
     is_thread_tp_moe_model = False
     is_multicuda_tp_model = False
@@ -1499,6 +1720,7 @@ def make_normal_llm_model(args, startup_progress = None):
     is_glm5_next_model = False
     is_deepseek_v4_model = False
     is_dots3_note_model = False
+    is_clover_model = False
     if (os.path.exists(config_path) or gguf_config is not None):
         try:
             if gguf_config is None:
@@ -1506,10 +1728,16 @@ def make_normal_llm_model(args, startup_progress = None):
                     config = json.load(file)
             else:
                 config = gguf_config
+            if draft_is_dspark_gguf:
+                config.update(dspark_config(speculative_draft_path, config))
+            if getattr(args, "mmproj", "") and config.get("gguf_architecture") == "deepseek41":
+                from .deepseek_v41_gguf import vision_config
+                config.update(vision_config(args.mmproj, config))
             architectures = config.get("architectures", [])
             architecture = architectures[0] if architectures else ""
             model_type = config.get("model_type", "")
-            is_naive_n05_model = model_type == "naive_n05_flash"
+            is_clover_model = model_type == "clover_moe"
+            is_naive_n05_model = _is_naive_n05_family(config)
             if is_naive_n05_model:
                 is_thread_tp_moe_model = True
             is_laguna_model = (architecture == 'LagunaForCausalLM' or
@@ -1528,6 +1756,11 @@ def make_normal_llm_model(args, startup_progress = None):
                 model_type in ("qwen3_5", "qwen3_5_moe") or
                 text_model_type in ("qwen3_5_text", "qwen3_5_moe_text")
             )
+            if is_qwen35_model and getattr(args, "auto", False):
+                from .auto_config import apply_model_defaults
+                apply_model_defaults(args, config)
+                mtp = args.mtp
+                speculative_algorithm = args.speculative_algorithm
             is_qwen38_flash_next_model = (
                 architecture in ("Qwen3_8FlashNextForConditionalGeneration",
                                  "Qwen4ExpForConditionalGeneration") or
@@ -1575,10 +1808,17 @@ def make_normal_llm_model(args, startup_progress = None):
             dspark_config = config
             if is_deepseek_v41_model and isinstance(config.get("text_config"), dict):
                 dspark_config = config["text_config"]
+            if is_deepseek_v41_model and getattr(args, "auto", False):
+                from .auto_config import apply_model_defaults
+                apply_model_defaults(args, config)
+                if args.dspark != dspark_tokens:
+                    dspark_tokens = args.dspark
+                    speculative_algorithm = args.speculative_algorithm
+                    _configure_embedded_dspark(args)
             if speculative_algorithm == "dspark":
-                if speculative_draft_path:
+                if speculative_draft_path and not draft_is_dspark_gguf:
                     if (architecture != "KimiK3ForConditionalGeneration" and
-                            model_type not in ("kimi_k3", "naive_n05_flash")):
+                            model_type != "kimi_k3" and not is_naive_n05_model):
                         raise ValueError(
                             "external DSpark draft checkpoints currently target "
                             "Kimi-K3 / Naive-N0.5, got architecture=%s model_type=%s" %
@@ -1692,7 +1932,7 @@ def make_normal_llm_model(args, startup_progress = None):
                     else:
                         args.device = "cpu"
                         args.moe_device = "disk"
-                if (args.chunked_prefill_size <= 0):
+                if (args.chunked_prefill_size != "auto" and args.chunked_prefill_size <= 0):
                     args.chunked_prefill_size = 128
                 if (args.tokens <= 0 and not is_step3p7 and not _uses_thread_tp(getattr(args, "tp", ""))):
                     args.tokens = 32768
@@ -1766,11 +2006,34 @@ def make_normal_llm_model(args, startup_progress = None):
             if speculative_algorithm:
                 raise
             pass
+    if is_clover_model:
+        from .clover_config import prepare as prepare_clover
+        prepare_clover(args, config)
+    elif speculative_algorithm == "clover":
+        raise ValueError("--speculative_algorithm clover requires a Clover checkpoint")
+    if draft_gpu_resident == 1 and (not is_deepseek_v41_model or args.dspark <= 0):
+        raise ValueError("--draft-gpu-resident 1 requires DeepSeek-V4.1 with DSpark enabled")
+    automatic_plan = None
+    if getattr(args, "autotune", False):
+        from ftllm import llm
+        from .autotune import resolve as resolve_autotune
+        automatic_plan = resolve_autotune(args, llm.get_cuda_memory_info)
+        user_set_device = user_set_moe_device = True
+    elif getattr(args, "_autotune_plan", None) is not None:
+        # Isolated tuning workers already carry a capacity-checked concrete plan.
+        automatic_plan = args._autotune_plan
+        user_set_device = user_set_moe_device = True
+    elif getattr(args, "auto", False):
+        from ftllm import llm
+        from .auto_config import resolve as resolve_auto_config
+        automatic_plan = resolve_auto_config(args, llm.get_cuda_memory_info)
+        user_set_device = user_set_moe_device = True
     raw_tp_arg = getattr(args, "tp", "")
     normalized_tp_arg = _normalize_thread_tp_arg(raw_tp_arg)
     if raw_tp_arg != "" and normalized_tp_arg != raw_tp_arg:
         args.tp = normalized_tp_arg
     _explain_thread_tp_arg(raw_tp_arg, normalized_tp_arg)
+    _configure_expert_parallel(args, is_naive_n05_model)
 
     if (_uses_thread_tp(getattr(args, "tp", ""))):
         tp_device = _first_thread_tp_cuda_device(args.tp)
@@ -1787,6 +2050,10 @@ def make_normal_llm_model(args, startup_progress = None):
             args.device = target_spec
             if (not user_set_moe_device):
                 args.moe_device = target_spec
+        elif is_clover_model:
+            args.device = cuda_spec
+            if not user_set_moe_device:
+                args.moe_device = cuda_spec
         elif is_laguna_hybrid_tp_model:
             multicuda_spec = "multicuda:" + cuda_spec.split(":", 1)[1]
             if (not user_set_device):
@@ -1800,6 +2067,12 @@ def make_normal_llm_model(args, startup_progress = None):
                 args.device = (cuda_spec or tp_device) if is_qwen38_flash_next_model else tp_device
             if (not user_set_moe_device):
                 args.moe_device = (_thread_tp_cuda_device_spec(args.tp) or args.device) if is_thread_tp_moe_model else args.device
+    hybrid_auto_plan = automatic_plan
+    from .hybrid_auto import requested as hybrid_auto_requested
+    if hybrid_auto_requested(args):
+        from ftllm import llm
+        from .hybrid_auto import resolve as resolve_hybrid_auto
+        hybrid_auto_plan = resolve_hybrid_auto(args, llm.get_cuda_memory_info)
     if (is_naive_n05_model and _uses_thread_tp(getattr(args, "tp", "")) and
             _thread_tp_cuda_device_count(args.tp) > 1 and cuda_slab_auto):
         # TP produces thousands of small expert shards per GPU. Keep compact
@@ -1830,12 +2103,12 @@ def make_normal_llm_model(args, startup_progress = None):
         # expert tensors.
         args.cuda_slab = 225
     elif (is_qwen38_flash_next_model and cuda_slab_auto and
-            gguf_config is not None and _uses_cuda_device(args.device) and
+            _uses_cuda_device(args.device) and
             args.moe_device_layers < 0 and
             str(args.moe_device).strip().lower() in ("cpu", "numa", "disk")):
         # Host-offloaded experts have their own cache arena. Pack the persistent
-        # dense GPU weights instead: their many 6.25 MiB and smaller allocations
-        # otherwise waste hundreds of MiB at the CUDA allocation granularity.
+        # dense GPU weights and native BF16 draft experts instead: their many
+        # small allocations otherwise waste CUDA allocation pages.
         # A 64 MiB slab retains 256-byte alignment and the existing compute paths.
         args.cuda_slab = 64
     if (is_glm5_next_model and gguf_config is not None and cuda_slab_auto and
@@ -1845,6 +2118,8 @@ def make_normal_llm_model(args, startup_progress = None):
         # Pack them into the existing weight slabs instead of paying CUDA's
         # allocation granularity for each shard. Explicit --cuda_slab wins.
         args.cuda_slab = 64
+    if is_qwen38_flash_next_model and hybrid_auto_plan is not None:
+        hybrid_auto_plan["cuda_slab"] = args.cuda_slab
     if ((args.device and args.device.find("numa") != -1) or args.moe_device.find("numa") != -1 or
         (args.device and args.device.find("tfacc") != -1) or args.moe_device.find("tfacc") != -1):
         os.environ["FASTLLM_ACTIVATE_NUMA"] = "ON"
@@ -1910,6 +2185,14 @@ def make_normal_llm_model(args, startup_progress = None):
     os.environ["FASTLLM_CUDAPP_SERIAL"] = "1" if raw_main_device.lower().startswith("cudapp=") else "0"
 
     tp_arg = getattr(args, "tp", "")
+    indexer_storage = getattr(args, "indexer_tp_storage", "replicated")
+    if indexer_storage not in ("replicated", "layer_shard", "context_shard"):
+        raise ValueError("indexer_tp_storage must be replicated, layer_shard or context_shard")
+    if indexer_storage in ("layer_shard", "context_shard"):
+        if not is_naive_n05_model:
+            raise ValueError(f"Indexer {indexer_storage} storage currently supports Naive DSA models only")
+        if _thread_tp_cuda_device_count(tp_arg or os.environ.get("FASTLLM_TP", "")) < 2:
+            raise ValueError(f"Indexer {indexer_storage} storage requires --tp with at least two CUDA devices")
     if (tp_arg != ""):
         os.environ["FASTLLM_TP"] = tp_arg
         if (_uses_thread_tp(tp_arg)):
@@ -1935,16 +2218,46 @@ def make_normal_llm_model(args, startup_progress = None):
             args.device = expanded
     if (args.moe_device and args.moe_device != ""):
         args.moe_device = expand_cudapp_device(args.moe_device)
+    if is_deepseek_v41_model or is_qwen38_flash_next_model or is_glm5_next_model:
+        # Native model initialization resolves auto from effective per-layer
+        # placements, after TP fallback. Keep auto intact for subsequent models.
+        os.environ.setdefault("FASTLLM_EXECUTION_MODE", "auto")
     _configure_sm89_fp8_linear_triton(args)
+    _configure_sm120_mxfp4_grouped_triton(
+        args, config if is_deepseek_v41_model else {})
+    attention_dp = getattr(args, "attn_dp_size", 1)
+    if attention_dp < 1:
+        raise ValueError("--attn-dp-size must be positive")
+    if attention_dp > 1:
+        if not is_deepseek_v41_model:
+            raise ValueError("Attention DP currently requires the DeepSeek V4.1 adapter")
+        world = _thread_tp_cuda_device_count(getattr(args, "tp", ""))
+        if world < attention_dp or world % attention_dp:
+            raise ValueError("--attn-dp-size must divide the total --tp device count")
+        if speculative_algorithm not in ("", "none", "dspark"):
+            raise ValueError("Attention DP currently supports DSpark or ordinary decoding")
     _configure_qwen35_auto_fast_paths(args, is_qwen35_model, mtp)
     os.environ["FASTLLM_DSV41_DECODER_SWA_BOUNDED_REPLAY"] = (
         "1" if _arg_enabled(getattr(args, "fast_prefill", False)) else "0")
     from ftllm import llm
     if hasattr(llm, "set_cuda_graph"):
-        llm.set_cuda_graph(_fastllm_env_flag_enabled("FASTLLM_CUDA_GRAPH"))
+        graph_enabled = (automatic_plan["automatic"]["cuda_graph"] if automatic_plan is not None else
+                         _fastllm_env_flag_enabled("FASTLLM_CUDA_GRAPH"))
+        llm.set_cuda_graph(graph_enabled)
     llm.set_moe_device_layers(-1)
-    llm.set_moe_cuda_cache(
-        _memory_size_bytes(getattr(args, "moe_cuda_cache", 0)))
+    cache_bytes = _memory_size_bytes(getattr(args, "moe_cuda_cache", 0))
+    if draft_gpu_resident == 1:
+        from .hybrid_auto import devices as draft_devices, draft_cache_device
+        draft_cache_device(*draft_devices(args))  # Validate topology before loading weights.
+        if "disk" in str(args.moe_device):
+            raise ValueError("--draft-gpu-resident 1 requires CPU/NUMA or GPU-resident experts; disk expert caches are not supported")
+        if (args.moe_device_layers != 0 and cache_bytes <= 0 and
+                any(kind in str(args.moe_device) for kind in ("cpu", "numa", "disk"))):
+            raise ValueError("--draft-gpu-resident 1 requires a GPU expert cache; use --auto or --moe_cuda_cache")
+    if hybrid_auto_plan and "moe_cuda_cache_per_device" in hybrid_auto_plan:
+        llm.set_moe_cuda_cache(cache_bytes, hybrid_auto_plan["moe_cuda_cache_per_device"])
+    else:
+        llm.set_moe_cuda_cache(cache_bytes)
     llm.set_moe_cache_policy(
         half_life=getattr(args, "moe_cache_half_life", 128.),
         update_interval=getattr(args, "moe_cache_update_interval", 1),
@@ -1959,6 +2272,7 @@ def make_normal_llm_model(args, startup_progress = None):
     llm.set_moe_cpu_cache(
         _memory_size_bytes(getattr(args, "moe_cpu_cache", 0)))
     llm.set_ngram_device(args.ngram_device)
+    device_map = args.device
     if (args.device and args.device != ""):
         try:
             import ast
@@ -1970,13 +2284,13 @@ def make_normal_llm_model(args, startup_progress = None):
         except:
             llm.set_device_map(args.device)
     if (args.moe_device and args.device != ""):
+        front_moe_device = device_map if isinstance(device_map, (list, dict)) else args.device
+        if (_uses_thread_tp(tp_arg) and is_thread_tp_moe_model):
+            front_moe_device = _thread_tp_cuda_device_spec(tp_arg) or args.device
         try:
             import ast
             moe_device_map = ast.literal_eval(args.moe_device)
             if (args.moe_device_layers >= 0):
-                front_moe_device = args.device
-                if (_uses_thread_tp(tp_arg) and is_thread_tp_moe_model):
-                    front_moe_device = _thread_tp_cuda_device_spec(tp_arg) or args.device
                 llm.set_device_map(front_moe_device, True)
                 if (isinstance(moe_device_map, list) or isinstance(moe_device_map, dict)):
                     llm.set_layered_moe_device_map(moe_device_map)
@@ -1989,14 +2303,16 @@ def make_normal_llm_model(args, startup_progress = None):
                 llm.set_device_map(args.moe_device, True)
         except:
             if (args.moe_device_layers >= 0):
-                front_moe_device = args.device
-                if (_uses_thread_tp(tp_arg) and is_thread_tp_moe_model):
-                    front_moe_device = _thread_tp_cuda_device_spec(tp_arg) or args.device
                 llm.set_device_map(front_moe_device, True)
                 llm.set_layered_moe_device_map(args.moe_device)
                 llm.set_moe_device_layers(args.moe_device_layers)
             else:
                 llm.set_device_map(args.moe_device, True)
+    if automatic_plan and "autotune_placement" in automatic_plan:
+        placement = automatic_plan["autotune_placement"]
+        llm.set_device_map(placement["front"], True)
+        llm.set_layered_moe_device_map("disk")
+        llm.set_moe_device_layers(placement["disk_layers"])
     llm.set_cpu_threads(args.threads)
     llm.set_cpu_low_mem(args.low)
     if (args.cuda_embedding or getattr(args, "low_gpu_mem", False)):
@@ -2074,14 +2390,24 @@ def make_normal_llm_model(args, startup_progress = None):
                                 chat_template = args.chat_template,
                                 tool_call_parser = args.tool_call_parser,
                                 external_mtp_path = (speculative_draft_path
-                                    if speculative_algorithm == "mtp" else ""),
+                                    if speculative_algorithm == "mtp" or draft_is_dspark_gguf else ""),
                                 mmproj_path = args.mmproj,
                                 max_context_length = -1 if legacy_context_limit else max_context_length,
-                                rope_scaling = rope_scaling)
+                                rope_scaling = rope_scaling,
+                                indexer_dtype = getattr(args, "indexer_dtype", "auto"),
+                                indexer_tp_storage = indexer_storage)
+        if hybrid_auto_plan is not None:
+            model.hybrid_auto_plan = hybrid_auto_plan
+        if is_clover_model:
+            model.configure_clover(
+                mode="self_speculative" if args.speculative_algorithm == "clover" else "low_confidence",
+                block_size=(args.speculative_num_draft_tokens if args.speculative_num_draft_tokens > 0 else 32))
         llm.report_model_load_progress("weights_finalize", 0, 1)
         if (args.enable_thinking.lower() in ["", "false", "0", "off"]):
             model.enable_thinking = False
         model.set_atype(args.atype)
+        if attention_dp > 1:
+            model.configure_attention_parallel(attention_dp)
         if (args.moe_atype != ""):
             model.set_moe_atype(args.moe_atype)
         if (args.cache_history.lower() not in ["", "false", "0", "off"]):
@@ -2115,6 +2441,14 @@ def make_normal_llm_model(args, startup_progress = None):
             if args.chunked_prefill_size > 0:
                 kvmem_options.setdefault("prefill_tokens", args.chunked_prefill_size)
             model.set_kvmem(**kvmem_options)
+        if prefill_batch_tokens > 0:
+            if any(prefill_values[2:]):
+                model.set_prefill_batching(prefill_batch_tokens, prefill_max_wait_ms,
+                                          target_requests=prefill_batch_requests,
+                                          max_requests=prefill_max_requests,
+                                          min_decode_requests=prefill_min_decode_requests)
+            else:
+                model.set_prefill_batching(prefill_batch_tokens, prefill_max_wait_ms)
         llm.report_model_load_progress("weights_finalize", 1, 1)
         llm.report_model_load_progress("warmup", 0, 1)
         model.warmup()
@@ -2129,6 +2463,8 @@ def make_normal_llm_model(args, startup_progress = None):
                 "to %d or less, reduce --mtp, or use GPUs with more memory."
                 % (args.max_batch, effective_max_batch, effective_max_batch)
             )
+        if getattr(args, "pd", ""):
+            model.configure_pd(**json.loads(args.pd))
         return model
     except Exception:
         if model is not None:

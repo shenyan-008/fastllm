@@ -1243,6 +1243,17 @@ namespace fastllm {
 
 #ifdef __AVX2__
     static inline __m256 NVFP4ToFloat32_AVX2(const uint8_t *packed) {
+        // E2M1 values are exact in BF16. Look up its two bytes, then widen
+        // to FP32 without changing the lane order or the block accumulation.
+        // Keep code 8 as +0, matching the native-layout decoder's semantics.
+        alignas(16) static const uint8_t loTable[16] = {
+            0x00, 0x00, 0x80, 0xC0, 0x00, 0x40, 0x80, 0xC0,
+            0x00, 0x00, 0x80, 0xC0, 0x00, 0x40, 0x80, 0xC0
+        };
+        alignas(16) static const uint8_t hiTable[16] = {
+            0x00, 0x3F, 0x3F, 0x3F, 0x40, 0x40, 0x40, 0x40,
+            0x00, 0xBF, 0xBF, 0xBF, 0xC0, 0xC0, 0xC0, 0xC0
+        };
         uint32_t raw;
         memcpy(&raw, packed, sizeof(raw));
         __m128i bytes = _mm_cvtsi32_si128(static_cast<int>(raw));
@@ -1251,17 +1262,9 @@ namespace fastllm {
         __m128i high = _mm_and_si128(_mm_srli_epi16(bytes, 4), lowMask);
         __m128i interleaved = _mm_unpacklo_epi8(low, high);
 
-        __m256i fp4 = _mm256_cvtepu8_epi32(interleaved);
-        __m256i sign = _mm256_slli_epi32(_mm256_and_si256(fp4, _mm256_set1_epi32(0x8)), 28);
-        __m256i body = _mm256_and_si256(fp4, _mm256_set1_epi32(0x7));
-
-        __m256i exp = _mm256_slli_epi32(_mm256_add_epi32(_mm256_srli_epi32(body, 1), _mm256_set1_epi32(126)), 23);
-        __m256i mant = _mm256_slli_epi32(_mm256_and_si256(body, _mm256_set1_epi32(1)), 22);
-        mant = _mm256_andnot_si256(_mm256_cmpeq_epi32(body, _mm256_set1_epi32(1)), mant);
-
-        __m256i bits = _mm256_or_si256(sign, _mm256_or_si256(exp, mant));
-        bits = _mm256_andnot_si256(_mm256_cmpeq_epi32(body, _mm256_setzero_si256()), bits);
-        return _mm256_castsi256_ps(bits);
+        __m128i lo = _mm_shuffle_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(loTable)), interleaved);
+        __m128i hi = _mm_shuffle_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(hiTable)), interleaved);
+        return bf16_to_fp32_avx2(_mm_unpacklo_epi8(lo, hi));
     }
 
     static inline float NVFP4E8M0ScaleToFloatFast(uint8_t v) {
@@ -1443,6 +1446,119 @@ namespace fastllm {
         return LinearNVFP4_AVX2_Run<false>(inputData, weightData, biasData, outputData,
                                            n, m, k, st, end, blockK, blockM, nullptr, scaleBytes, ms);
 #else
+        return false;
+#endif
+    }
+
+    // Disk MoE single-row block-32 projection. Keep the original four FMAs
+    // per block and scale accumulation order, but remove dynamic block bounds
+    // and keep only one column's partial sum live alongside the shared input.
+    bool LinearFloat32NVFP4E8M0Decode_AVX2_Kernel(const float *input, const uint8_t *weight,
+            const uint8_t *scales, float *output, int m, int k, int first, int last) {
+#ifdef __AVX2__
+        if (m <= 0 || m % 32 || first < 0 || last > k) return false;
+        const int blocks = m / 32, packed = m / 2;
+        int col = first;
+        for (; col + 4 <= last; col += 4) {
+            __m256 sum[4];
+            for (int c = 0; c < 4; ++c) sum[c] = _mm256_setzero_ps();
+            for (int b = 0; b < blocks; ++b) {
+                const __m256 x0 = _mm256_loadu_ps(input + b * 32);
+                const __m256 x1 = _mm256_loadu_ps(input + b * 32 + 8);
+                const __m256 x2 = _mm256_loadu_ps(input + b * 32 + 16);
+                const __m256 x3 = _mm256_loadu_ps(input + b * 32 + 24);
+                for (int c = 0; c < 4; ++c) {
+                    const uint8_t *w = weight + size_t(col + c) * packed + b * 16;
+                    __m256 v = _mm256_fmadd_ps(x0, NVFP4ToFloat32_AVX2(w), _mm256_setzero_ps());
+                    v = _mm256_fmadd_ps(x1, NVFP4ToFloat32_AVX2(w + 4), v);
+                    v = _mm256_fmadd_ps(x2, NVFP4ToFloat32_AVX2(w + 8), v);
+                    v = _mm256_fmadd_ps(x3, NVFP4ToFloat32_AVX2(w + 12), v);
+                    const float scale = NVFP4E8M0ScaleToFloatFast(scales[size_t(col + c) * blocks + b]);
+                    sum[c] = _mm256_fmadd_ps(v, _mm256_set1_ps(scale), sum[c]);
+                }
+            }
+            for (int c = 0; c < 4; ++c) output[col + c] = 0.f + Floatsum(sum[c]);
+        }
+        if (col < last)
+            LinearNVFP4_AVX2_Run<false>(input, const_cast<uint8_t *>(weight), nullptr, output,
+                1, m, k, col, last, 1, 32, nullptr, scales, blocks);
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    // Block-32 disk projection for the token rows that share one expert.
+    // The verify batch routes several positions to the same expert; decoding
+    // the packed weight once and applying it to every row removes the repeated
+    // weight pass in the single-row kernel. Keep the per-column accumulation
+    // order identical to LinearFloat32NVFP4E8M0Decode_AVX2_Kernel.
+#ifdef __AVX2__
+    template <int ROWS>
+    static inline void NVFP4DecodeRowsCol_AVX2(const float *input, long lda,
+            const uint8_t *weight, const uint8_t *scales, float *output, long ldc,
+            int packed, int blocks, int col) {
+        __m256 sum[ROWS];
+        for (int r = 0; r < ROWS; ++r) sum[r] = _mm256_setzero_ps();
+        const uint8_t *wrow = weight + size_t(col) * packed;
+        const uint8_t *srow = scales + size_t(col) * blocks;
+        const __m256 zero = _mm256_setzero_ps();
+        for (int b = 0; b < blocks; ++b) {
+            const uint8_t *w = wrow + size_t(b) * 16;
+            const __m256 w0 = NVFP4ToFloat32_AVX2(w);
+            const __m256 w1 = NVFP4ToFloat32_AVX2(w + 4);
+            const __m256 w2 = NVFP4ToFloat32_AVX2(w + 8);
+            const __m256 w3 = NVFP4ToFloat32_AVX2(w + 12);
+            const __m256 scale = _mm256_set1_ps(NVFP4E8M0ScaleToFloatFast(srow[b]));
+            for (int r = 0; r < ROWS; ++r) {
+                const float *x = input + size_t(r) * lda + b * 32;
+                __m256 v = _mm256_fmadd_ps(_mm256_loadu_ps(x), w0, zero);
+                v = _mm256_fmadd_ps(_mm256_loadu_ps(x + 8), w1, v);
+                v = _mm256_fmadd_ps(_mm256_loadu_ps(x + 16), w2, v);
+                v = _mm256_fmadd_ps(_mm256_loadu_ps(x + 24), w3, v);
+                sum[r] = _mm256_fmadd_ps(v, scale, sum[r]);
+            }
+        }
+        for (int r = 0; r < ROWS; ++r) {
+            output[size_t(r) * ldc + col] = 0.f + Floatsum(sum[r]);
+        }
+    }
+
+#endif
+
+    bool LinearFloat32NVFP4E8M0DecodeRows_AVX2_Kernel(const float *input,
+            const uint8_t *weight, const uint8_t *scales, float *output,
+            int rows, int m, int k, int first, int last) {
+#ifdef __AVX2__
+        if (rows < 2 || rows > 6 || m <= 0 || m % 32 ||
+            first < 0 || first > last || last > k) return false;
+        const int blocks = m / 32, packed = m / 2;
+        for (int row = 0; row < rows; row += 4) {
+            const int batch = std::min(4, rows - row);
+            const float *src = input + size_t(row) * m;
+            float *dst = output + size_t(row) * k;
+            if (batch == 1) {
+                LinearFloat32NVFP4E8M0Decode_AVX2_Kernel(
+                    src, weight, scales, dst, m, k, first, last);
+                continue;
+            }
+            for (int col = first; col < last; ++col) {
+                if (batch == 4) {
+                    NVFP4DecodeRowsCol_AVX2<4>(src, m, weight, scales, dst, k,
+                                               packed, blocks, col);
+                } else if (batch == 3) {
+                    NVFP4DecodeRowsCol_AVX2<3>(src, m, weight, scales, dst, k,
+                                               packed, blocks, col);
+                } else {
+                    NVFP4DecodeRowsCol_AVX2<2>(src, m, weight, scales, dst, k,
+                                               packed, blocks, col);
+                }
+            }
+        }
+        return true;
+#else
+        (void)input; (void)weight; (void)scales; (void)output;
+        (void)rows; (void)m; (void)k; (void)first; (void)last;
         return false;
 #endif
     }

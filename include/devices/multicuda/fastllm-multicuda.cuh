@@ -41,12 +41,13 @@ uint64_t FastllmGetNcclGeneration();
 // and can also be used by graph-safe peer signaling with NCCL collectives.
 bool FastllmCudaPeerAccessInit(const std::vector<int>& devices);
 // Graph-safe small-tensor all-reduce backed by direct peer reads and a GPU-side
-// barrier. With FASTLLM_CUDA_CUSTOM_ALLREDUCE unset or set to "auto", it is
-// correctness-tested and benchmarked against NCCL on the active eager or CUDA
-// Graph path. FP16/BF16/FP32 and small/large messages are selected independently
-// for supported 2/4/6/8-GPU groups. Set the variable to 1 to
-// force-enable every supported path, or 0 to force-disable it. Unsupported or
-// disabled tensors return false so NCCL remains the fallback.
+// barrier. With FASTLLM_CUDA_CUSTOM_ALLREDUCE unset, empty or "prefer", use
+// every supported path that passes its startup correctness test. FP16/BF16/FP32
+// and small/large messages are validated independently for 2/4/6/8-GPU groups.
+// "auto" additionally benchmarks against NCCL on the active eager/CUDA Graph
+// path and selects custom only with >=3% speedup. 1 force-enables supported
+// paths without the startup tests; 0 disables custom. Unsupported, disabled,
+// or capture-registration-missing calls return false so NCCL remains the fallback.
 bool FastllmCudaCustomAllReduceEnabled();
 bool FastllmCudaCustomAllReduceCanRun(int count, int dataType, int deviceId);
 bool FastllmCudaCustomAllReduceInit(const std::vector<int>& devices);
@@ -55,15 +56,43 @@ bool FastllmCudaCustomAllReduceInit(const std::vector<int>& devices);
 void FastllmCudaCustomAllReduceReset();
 bool FastllmCudaCustomAllReduce(void* data, void* dest, int count,
                                 int dataType, int deviceId);
+// In-place unsigned maximum of one 8-byte value. Call on every active rank.
+// Alignment/capture-registration misses are rejected collectively before launch.
+bool FastllmCudaCustomScalarMaxUint64(void *value, int deviceId);
 // Optional bounded host spin for dedicated decode submission cores. The
 // pointer registration and collective fallback checks remain unchanged.
 bool FastllmCudaCustomAllReduceWithSpin(void* data, void* dest, int count,
                                       int dataType, int deviceId, int hostSpinMicroseconds);
 // Reduce a block with the rank-ordered FP32 arithmetic selected for one row.
-// Uses the existing single-row enable policy and registers the complete block.
+// Uses the single-row enable policy; large blocks are split on complete rows.
+// All chunks are registered collectively before any output is modified.
 // False means the caller must reduce rows separately with its ordinary path.
 bool FastllmCudaCustomAllReduceRows(void* data, void* dest, int count,
                                     int rowElements, int dataType, int deviceId);
+// Hopper BF16 decode: allreduce(data), BF16 residual addition and Kimi-style
+// RMSNorm (BF16 normalization followed by FP32 affine and BF16 output).
+// Reads data without materializing its full reduction, updates residual, and
+// writes output. The three tensors must not overlap. Unsupported inputs or a
+// disabled custom collective return false before launching any work.
+bool FastllmCudaCustomAllReduceAddRMSNorm(void *data, void *residual,
+    const float *weight, void *output, int count, int channels,
+    float eps, int dataType, int deviceId);
+// Each rank owns its equal contiguous slice of the full tensor. Gather the
+// other slices in-place, reusing the existing peer-access signals and policy.
+bool FastllmCudaCustomAllGatherRows(void* data, int count,
+                                  int rowElements, int dataType, int deviceId);
+// Rank-ordered FP32 all-reduce plus in-place BF16 equal-row all-gather.
+// dest may equal routed; shared must be disjoint from both FP32 tensors.
+// Returns false before launching work on unsupported shapes/topologies.
+bool FastllmCudaCustomAllReduceAndGather(void *routed, void *dest,
+    void *shared, int count, int deviceId);
+// Hopper BF16, width 4096: consume equal row shards directly, add to residual,
+// and apply Kimi-style RMSNorm without materializing the gathered tensor.
+// data stays unchanged; data/residual/output must be disjoint. False leaves
+// tensors untouched so the ordinary gather and norm remain the fallback.
+bool FastllmCudaCustomAllGatherAddRMSNorm(void *data, void *residual,
+    const float *weight, void *output, int count, int channels,
+    float eps, int dataType, int deviceId);
 // Reduces two independent rank-local tensors, rounds each reduction to the
 // destination type, then adds the rounded values into dest.  Keeping the two
 // reduction accumulators separate preserves the result of
@@ -82,7 +111,10 @@ bool FastllmNcclGraphPeerCopy(int dstDevice, void *dst,
                               int srcDevice, const void *src, size_t bytes);
 void FastllmNcclBroadcast(void* data, int count, int dataType, int root, int deviceId);
 void FastllmNcclBroadcastFrom(void* send, void* recv, int count, int dataType, int root, int deviceId);
+// Stop waiting ranks after a thread-TP forward fails. The group is unusable afterwards.
+void FastllmNcclAbort(const char *reason);
 void FastllmNcclAllReduce(void* data, void* dest, int count, int dataType, int deviceId);
+bool FastllmNcclAllReduceMaxUint64(void *data, int count, int deviceId);
 // Runs NCCL directly, bypassing the graph-safe custom all-reduce. Large TP
 // prefill tensors can be bandwidth-bound on the direct-peer implementation
 // even though it is faster for decode tensors.
@@ -94,6 +126,9 @@ void FastllmNcclAllReduceNoCustomWithSpin(void* data, void* dest, int count, int
                                        int deviceId, int hostSpinMicroseconds);
 // Requires an initialized TP communicator and matching submissions on every rank.
 bool FastllmNcclAllGather(const void* data, void* dest, int count, int dataType, int deviceId);
+// count is the number of output elements per rank. As with AllGather, the
+// caller coordinates matching submissions on the initialized communicator.
+bool FastllmNcclReduceScatter(const void* data, void* dest, int count, int dataType, int deviceId);
 // Returns whether the TP=2 peer-access fast path can be used for this tensor.
 // Callers use this preflight to preserve their existing NCCL fallback without
 // first changing the reduction's compute or accumulation order.
@@ -141,11 +176,29 @@ bool FastllmMultiCudaMatMul(const fastllm::Data &input, fastllm::Data &weight, c
 }
 #endif
 
+struct FastllmCudaV41AttentionRequest;
+
 namespace fastllm {
+    // Upload a compact CPU activation once, then broadcast it to TP ranks.
+    // Unsupported layouts/devices return false before changing the input.
+    bool MultiCudaBroadcastCpuActivation(Data &input, const std::vector<int> &devices);
     // Retire EP caches keyed by a routed-expert Data object before the object's
     // address can be reused by a subsequently loaded model.
     void MultiCudaReleaseMoeWeightCaches(const Data *layerKey);
 
+    // Stable buffers and stream dependencies permit graph capture of a
+    // vocabulary-sharded projection with FP32 output and FP32/BF16 input,
+    // including uneven shard widths.
+    struct MultiCudaDsparkMarkovRequest {
+        Data &embed, &head, &tokens, &outEmbeds;
+        std::shared_ptr<void> &workspace;
+        bool completed = false;
+        Data *proposalProbs = nullptr;
+        float temperature = 1.0f;
+    };
+    bool MultiCudaLinearOutputGatherPersistent(Data &input, Data &weight, Data &output,
+                                               std::shared_ptr<void> &workspace,
+                                               MultiCudaDsparkMarkovRequest *markov = nullptr, bool draftFp8 = false);
     bool MultiCudaLinearRow(Data &input, Data &weight, Data &bias, Data &output);
     bool MultiCudaLinearColumn(Data &input, Data &weight, Data &bias, Data &output);
     struct MultiCudaAsyncMLPHandle;
@@ -164,6 +217,51 @@ namespace fastllm {
     // fused collective can consume one partial from every device.
     bool MultiCudaLinearColumnLocal(Data &input, Data &weight, Data &bias,
                                     Data &output);
+    // Sum rank-local tensors in their current dtype and retain every replica.
+    bool MultiCudaReduceReplicated(Data &data);
+    // Optional BF16 transport with FP32 accumulation and a single final
+    // rounding. False leaves inputs untouched for the ordinary FP32 fallback.
+    bool MultiCudaTryReduceReplicatedFp32Accumulated(Data &data);
+    // Batch independent attention requests on each TP rank.
+    // workerOrdered requires producer/consumer work on the same dedicated rank
+    // streams, with buffers kept alive until the enclosing forward drains them.
+    bool MultiCudaDeepSeekV41SparseAttentionBatch(
+        const std::vector<FastllmCudaV41AttentionRequest> &requests,
+        Data &attnSink, int windowSize, float scale, const std::vector<int> &devices,
+        const std::function<void(int, int)> &before = {},
+        const std::function<void(int, int)> &after = {}, bool workerOrdered = false);
+    struct MultiCudaReplicatedCopyRange {
+        Data *dst;
+        const Data *src;
+        size_t dstOffset, srcOffset, bytes;
+    };
+    // Batch independent byte ranges of compact replicas without allocations.
+    // Validate the whole batch before writing; overlapping destinations or
+    // source/destination ranges return false, so the caller can fall back.
+    bool MultiCudaCopyReplicatedRanges(const std::vector<MultiCudaReplicatedCopyRange> &ranges,
+                                       const std::vector<int> &devices);
+    // Validate and prepare an owned replicated destination, without copying its
+    // payload. The returned range can join a batch of independent state writes.
+    // Keep both tensors alive until the batch completes; unsupported inputs
+    // return false before changing the destination.
+    bool MultiCudaPrepareReplicatedRowCopy(Data &dst, const Data &src, int start, int rows,
+                                           const std::vector<int> &devices,
+                                           MultiCudaReplicatedCopyRange &range);
+    // Copy contiguous rows of a dense [1, tokens, width] replicated tensor
+    // independently on each rank. Retains owned destination allocations and
+    // replica layout; unsupported layouts/aliases return false without writes.
+    bool MultiCudaCopyReplicatedRows(Data &dst, const Data &src, int start, int rows,
+                                      const std::vector<int> &devices);
+    // Copy compact TP activation shards while retaining destination addresses.
+    bool MultiCudaCopyShardedActivation(Data &dst, const Data &src, const std::vector<int> &devices,
+                                       bool copyData = true);
+
+    // Replay one graph per device outside capture on persistent workers.
+    // Every device, including the root, uses explicit producer/consumer
+    // event handoffs. Preserves the current device, with a serial fallback
+    // when workers are unavailable. False is an error, never a retry signal.
+    bool MultiCudaLaunchGraphs(const std::vector<int> &devices,
+                               const std::vector<void *> &execs);
 
     // 将常驻 MultiCUDA worker 的 per-thread stream 接入/并回调用线程正在捕获的
     // 每卡 CUDA Graph。events 必须与 devices 一一对应并归属相同设备。
@@ -177,6 +275,10 @@ namespace fastllm {
     // 保证参与计算的 tensor 生命周期覆盖整个异步区间，并在回到调用线程的
     // CUDA stream 前显式等待对应 worker event。
     bool MultiCudaSetPersistentAsyncDispatch(bool enabled);
+    // Only for an active capture whose operations and persistent tensors are
+    // all on dedicated worker streams. The caller must join the streams at
+    // entry/exit. Returns the previous thread-local setting for scoped restore.
+    bool MultiCudaSetWorkerOrderedCapture(bool enabled);
     bool MultiCudaRunDeviceCallbacks(
         const std::vector<int> &devices,
         const std::function<void(int, int)> &callback);
@@ -188,15 +290,21 @@ namespace fastllm {
     bool MultiCudaRunDeviceCallbacksEnqueueOnly(
         const std::vector<int> &devices,
         const std::function<void(int, int)> &callback);
+    // Join the completion events of already-submitted callbacks on one caller
+    // stream and wait once. Only covers work on the dedicated worker streams.
+    // Returns false when a worker/event is unavailable, allowing a full drain.
+    bool MultiCudaSynchronizeDeviceCallbacks(const std::vector<int> &devices);
     bool MultiCudaCurrentThreadWaitForWorker(int device);
 
     // Broadcast a root CUDA tensor into its fixed per-device replicas, then
     // execute Repeat independently on every device.  This keeps the output
     // replicas current without rebuilding their storage, so the whole handoff
     // can be captured by a multi-device CUDA Graph.
+    // Unsupported NCCL dtypes return false without changing either tensor.
     bool MultiCudaRepeatToReplicated(Data &input, int axis, int repeatTimes,
                                      Data &output);
     bool MultiCudaDeepSeekV41SharedSwiglu(Data &input, float limit, Data &output);
+    bool MultiCudaDeepSeekV41SharedSwigluQuantized(Data &input, float limit, Data &output);
     // Copy a dense activation replica directly to owned CPU storage. Returns
     // false without changing either tensor when the layout requires CopyFrom.
     bool MultiCudaCopyReplicaToCpu(Data &dst, const Data &src,

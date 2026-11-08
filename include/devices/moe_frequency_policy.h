@@ -19,6 +19,13 @@ public:
     static constexpr float prefillReplacementFactor = 1.25f;
     static constexpr float prefillReplacementMargin = 1.0f;
     struct Admission { int key = -1, slot = -1; };
+    // Optional backend measurements; callers without them keep the existing
+    // policy. Admission must repay its DMA/restore cost within this horizon.
+    struct RuntimeBudget {
+        uint64_t maxBytes = UINT64_MAX;
+        double uploadUsPerByte = 0, horizon = 32;
+        std::vector<double> savedUsPerKey;
+    };
 
     MoeFrequencyPolicy(std::vector<int> keyPartitions, std::vector<int> slotPartitions,
                        int layers, MoeCacheConfig config = {},
@@ -57,6 +64,7 @@ public:
         candidates.resize(groups.size());
         candidatePositions.resize(keys.size(), -1);
         residentPositions.resize(slots.size(), -1);
+        slotAvailable.assign(slots.size(), true);
         SetResidents(slots.data());
     }
 
@@ -73,6 +81,8 @@ public:
             if (key < -1 || key >= int(keys.size()) ||
                 (key >= 0 && (keyPartitions[key] != slotPartitions[s] || keys[key].slot >= 0)))
                 throw std::invalid_argument("invalid MoE residency snapshot");
+            if (!slotAvailable[s] && key >= 0)
+                throw std::invalid_argument("resident in a leased MoE slot");
             slots[s] = key;
             if (key >= 0) keys[key].slot = s;
             InsertResident(s);
@@ -106,6 +116,23 @@ public:
         return slot;
     }
 
+    // Leasing is distinct from eviction: no admission may select this slot
+    // until its payload storage has been returned. Observed heat is retained.
+    void SetSlotAvailable(int slot, bool available) {
+        if (slot < 0 || slot >= int(slots.size()))
+            throw std::invalid_argument("invalid MoE lease slot");
+        if (slotAvailable[slot] == available) return;
+        if (!available) {
+            const int key = slots[slot];
+            if (key >= 0) Evict(key);
+            RemoveResident(slot);
+            slotAvailable[slot] = false;
+        } else {
+            slotAvailable[slot] = true;
+            InsertResident(slot);
+        }
+    }
+
     void BeginStep() {
         ++steps;
         if (prefill) {
@@ -137,11 +164,20 @@ public:
     // admissions cannot improve the hit count of the step that selected them.
     // Returned slots are reserved in the policy; the caller publishes payload
     // and device residency together before the next cache lookup.
-    std::vector<Admission> EndStep() {
+    std::vector<Admission> EndStep(const RuntimeBudget *runtime = nullptr) {
         if (!active) return {};
         active = false;
         if (decodeSteps % config.updateInterval != 0) return {};
         std::vector<Admission> plan;
+        const uint64_t byteLimit = std::min(config.maxBytes ? config.maxBytes : UINT64_MAX,
+            runtime ? runtime->maxBytes : UINT64_MAX);
+        if (runtime && runtime->savedUsPerKey.size() != keys.size())
+            throw std::invalid_argument("invalid MoE admission cost measurements");
+        double samples = double(decodeSteps);
+        if (runtime && config.halfLife > 0) {
+            samples = -std::expm1(-double(decodeSteps) * std::log(2.0) / config.halfLife) /
+                      -std::expm1(-std::log(2.0) / config.halfLife);
+        }
         if (config.maxReplacements > 0 && !slots.empty()) {
             // The heaps persist across tokens. Only observed experts and
             // changed slots move; no full candidate sort or resident rebuild.
@@ -154,7 +190,7 @@ public:
                 double bestGain = 0;
                 for (int g = 0; g < int(groups.size()); ++g) {
                     if (candidates[g].ids.empty() ||
-                        (config.maxBytes && groups[g].bytes > config.maxBytes - bytes)) continue;
+                        groups[g].bytes > byteLimit - bytes) continue;
                     const int candidate = candidates[g].ids.front();
                     if (keys[candidate].score <= 0 || keys[candidate].score < config.minHeat) continue;
                     auto &part = residents[groups[g].partition];
@@ -167,6 +203,16 @@ public:
                         }
                         double gain = old < 0 ? 1e10 : keys[candidate].score -
                             keys[old].score * config.replacementFactor - config.replacementMargin;
+                        if (runtime && runtime->uploadUsPerByte > 0 &&
+                            runtime->savedUsPerKey[candidate] > 0) {
+                            const double saved = runtime->savedUsPerKey[candidate];
+                            const double oldSaved = old < 0 ? 0 : runtime->savedUsPerKey[old];
+                            const double future = (keys[candidate].score * saved -
+                                (old < 0 ? 0 : keys[old].score * config.replacementFactor *
+                                    (oldSaved > 0 ? oldSaved : saved)) - config.replacementMargin * saved) *
+                                runtime->horizon / std::max(1.0, samples);
+                            if (future <= groups[g].bytes * runtime->uploadUsPerByte) break;
+                        }
                         if (config.rankByBytes) gain /= double(groups[g].bytes);
                         if (gain > bestGain) {
                             bestGain = gain;
@@ -205,9 +251,18 @@ public:
 
     // Prefill preserves its existing scale and borrowed-pointer protection.
     // Only the first prefill layer converts preceding decode history.
-    void ObservePrefill(int base, const std::vector<int> &counts, int rows) {
+    bool HasDecodeHistory() const { return steps > 0; }
+
+    void ObservePrefill(int base, const std::vector<int> &counts, int rows,
+                        bool preserveDecode = false) {
         if (rows <= 0 || base < 0 || size_t(base) + counts.size() > keys.size())
             throw std::invalid_argument("invalid MoE prefill histogram");
+        if (preserveDecode && HasDecodeHistory()) {
+            // A long prompt must not decay/rewrite an established decode
+            // working set. Vacant payload slots can still be filled without
+            // fabricating decode heat or changing its observation interval.
+            return;
+        }
         if (!prefill) {
             ScaleScores(float(prefillHalfLife) / (config.halfLife > 0 ? config.halfLife : prefillHalfLife));
             prefill = true;
@@ -222,13 +277,15 @@ public:
         }
     }
 
-    Admission SelectPrefill(int key, int base, const std::vector<int> &active) const {
+    Admission SelectPrefill(int key, int base, const std::vector<int> &active,
+                            bool emptyOnly = false) const {
         if (key < 0 || key >= int(keys.size()) || !keys[key].eligible ||
-            keys[key].slot >= 0 || keys[key].score <= 0)
+            keys[key].slot >= 0 || (!emptyOnly && keys[key].score <= 0))
             return {};
         const int slot = FindPrefillVictim(residents[keyPartitions[key]], 0, -1, base, active);
         if (slot < 0) return {};
         const int old = slots[slot];
+        if (emptyOnly && old >= 0) return {};
         if (old >= 0 && keys[key].score <= keys[old].score * prefillReplacementFactor +
             prefillReplacementMargin) return {};
         return {key, slot};
@@ -313,6 +370,7 @@ private:
             [this](int a, int b) { return CandidateBefore(a, b); });
     }
     void InsertResident(int slot) {
+        if (!slotAvailable[slot]) return;
         residents[slotPartitions[slot]].Insert(slot, residentPositions,
             [this](int a, int b) { return ResidentBefore(a, b); });
     }
@@ -346,7 +404,7 @@ private:
     void ApplyAdmission(Admission admission) {
         const int key = admission.key, slot = admission.slot;
         if (key < 0 || key >= int(keys.size()) || slot < 0 || slot >= int(slots.size()) ||
-            keys[key].slot >= 0 || keyPartitions[key] != slotPartitions[slot])
+            keys[key].slot >= 0 || !slotAvailable[slot] || keyPartitions[key] != slotPartitions[slot])
             throw std::invalid_argument("invalid MoE admission");
         const int old = slots[slot];
         RemoveCandidate(key);
@@ -378,6 +436,7 @@ private:
     bool prefill = false, active = false;
     std::vector<Key> keys;
     std::vector<int> slots, keyPartitions, slotPartitions;
+    std::vector<bool> slotAvailable;
     struct Group { int partition; uint64_t bytes; };
     std::vector<Group> groups;
     std::vector<int> keyGroups;

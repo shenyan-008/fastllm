@@ -7,7 +7,7 @@ tokenizer.json 的模型目录。
 
 运行：
   PYTHONPATH=<fastllm>/build/tools \\
-  DSV41_ENCODING_DIR=/mnt/shared2/models/DeepSeek-V4.1-Flash/encoding \\
+  DSV41_ENCODING_DIR=/mnt/shared2/models/DeepSeek-V4.1-Flash-1017/encoding \\
   DSV41_TOKENIZER_DIR=/root/v41-tokenizer \\
       python test/basic/test_deepseek_v41_encoding_official.py
 """
@@ -26,7 +26,7 @@ except Exception:  # noqa: BLE001
 
 import ftllm.encoding_dsv41 as enc
 
-DEFAULT_ENCODING_DIR = "/mnt/shared2/models/DeepSeek-V4.1-Flash/encoding"
+DEFAULT_ENCODING_DIR = "/mnt/shared2/models/DeepSeek-V4.1-Flash-1017/encoding"
 DEFAULT_TOKENIZER_DIR = "/root/v41-tokenizer"
 
 ENCODING_DIR = os.environ.get("DSV41_ENCODING_DIR", DEFAULT_ENCODING_DIR)
@@ -49,26 +49,22 @@ def _case_ids():
 
 
 def test_vendored_encoding_matches_official():
-    """encoding_dsv41.py 除了开头的说明 docstring 之外必须与官方 encoding.py 逐字相同。"""
+    """The optional tool-history extension preserves the official default API."""
+    import importlib.util
     official_path = os.path.join(ENCODING_DIR, "encoding.py")
     if not os.path.isfile(official_path):
         _skip(f"没有 {official_path}")
         return
-    with open(official_path, encoding="utf-8") as handle:
-        official = handle.read()
-    with open(enc.__file__, encoding="utf-8") as handle:
-        vendored = handle.read()
-    # 去掉 vendored 版本开头额外插入的说明 docstring
-    marker = '"""\n\n"""\n'
-    assert marker in vendored[:2048], "vendored 文件开头格式变了"
-    stripped = vendored[vendored.index(marker) + len(marker):]
-    official_body = official[official.index('"""\n') + len('"""\n'):]
-    if stripped != official_body:
-        diff = "\n".join(list(difflib.unified_diff(
-            official_body.splitlines(), stripped.splitlines(),
-            "official/encoding.py", "ftllm/encoding_dsv41.py", lineterm=""))[:40])
-        raise AssertionError("vendored 与官方 encoding.py 不一致:\n" + diff)
-    print("     encoding_dsv41.py 与官方 encoding.py 逐字一致（仅多出说明 docstring）")
+    spec = importlib.util.spec_from_file_location("official_dsv41_encoding", official_path)
+    official = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(official)
+    for case_id in _case_ids():
+        path = os.path.join(CASES_DIR, f"test_input_{case_id}.json")
+        for mode in ("chat", "thinking"):
+            expected = official.encode_case(official.load_cases(path)[0], thinking_mode=mode)
+            actual = enc.encode_case(enc.load_cases(path)[0], thinking_mode=mode)
+            assert actual == expected, f"case {case_id}/{mode}: official encoding mismatch"
+    print("     默认 chat/thinking 编码与官方实现一致")
 
 
 def test_official_cases_encode_bytewise_identical():
@@ -133,6 +129,43 @@ def test_official_cases_tokenize_identically():
         total += len(ids)
         print(f"     case {case_id}: {len(ids)} tokens，解码后逐字还原")
     print(f"     共 {total} tokens 全部一致")
+
+
+def test_native_tokenizers_match_official():
+    """Both native HF and standalone GGUF use the official pre-tokenizer/BPE."""
+    reference = _load_tokenizer()
+    if reference is None:
+        _skip(f"没有可用的 tokenizer（{TOKENIZER_DIR}）")
+        return
+    from ftllm.llm import tokenizer as NativeTokenizer, model as NativeModel
+    import random
+
+    texts = ["", "12345678901234567890", "Hello,世界！こんにちはカタカナ", "é अआمَرْحَبًا",
+             "a\t \n\r\n  b  ", "def foo(x):\n    return x**2 + 123456789\n", "👍🏽👩‍💻", "a\U00010d40\U00010d41\U00010d42\U00010d43b",
+             "a\u1c89\u0897 b\U000113d4\U00010d8e\n"]
+    for case_id in _case_ids():
+        case = enc.load_cases(os.path.join(CASES_DIR, f"test_input_{case_id}.json"))[0]
+        texts.append(enc.encode_case(case, thinking_mode="chat")[0])
+    rng = random.Random(41)
+    alphabet = list("abZ0123456789 +-.,_!'\t\n\r中文あカéàαБاअ") + ["́", "💡", "\u2003", "\u00a0"]
+    texts += ["".join(rng.choices(alphabet, k=rng.randrange(1, 400))) for _ in range(500)]
+    for _ in range(500):
+        code = rng.randrange(0x110000)
+        if not 0xd800 <= code <= 0xdfff:
+            texts.append("ab" + chr(code) + "cd 12" + chr(code) + "34\n")
+    paths = [TOKENIZER_DIR]
+    gguf = os.environ.get("DSV41_GGUF_TOKENIZER")
+    if gguf:
+        paths.append(gguf)
+    for path in paths:
+        native = NativeTokenizer(path)
+        for index, prompt in enumerate(texts):
+            expected = reference.encode(prompt, add_special_tokens=False)
+            actual = native.encode(prompt)
+            assert actual == expected, f"native tokenizer mismatch {path} case={index}: {prompt!r}\n{actual}\n{expected}"
+            decoded = b"".join(NativeModel._decode_fastllm_token(native, token) for token in actual).decode()
+            assert decoded == prompt, f"native decode mismatch case={index}"
+        print(f"     native {path}: {len(texts)} cases, official token IDs and round-trip bytes match")
 
 
 def test_tokenizer_loads_without_mistral_warning():
@@ -209,6 +242,54 @@ def test_uses_hf_tokenizer_for_v41():
     forced.force_chat_template = True
     assert not forced._uses_hf_deepseek_v4_tokenizer()
     print("     _uses_hf_deepseek_v4_tokenizer 覆盖 deepseek_v41 / deepseek_v41_text")
+
+
+def test_tool_results_do_not_start_new_turn():
+    """1017 起：只含工具结果的 user 消息不算新一轮，当前轮跨工具调用保留思考。
+
+    旧版 find_last_user_index 把每条工具结果都当成新的用户轮次，未声明 tools 时
+    drop_thinking 会删掉 agent 当前轮里每一步的 reasoning_content。
+    """
+    import json as _json
+    call = lambda i, cmd: [{"id": f"c{i}", "type": "function",
+                            "function": {"name": "bash", "arguments": _json.dumps({"command": cmd})}}]
+    messages = [
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "content": "a1", "reasoning_content": "OLD-TURN"},
+        {"role": "user", "content": "q2"},
+        {"role": "assistant", "content": "", "reasoning_content": "STEP-1", "tool_calls": call(1, "ls")},
+        {"role": "tool", "tool_call_id": "c1", "content": "x"},
+        {"role": "assistant", "content": "", "reasoning_content": "STEP-2", "tool_calls": call(2, "pwd")},
+        {"role": "tool", "tool_call_id": "c2", "content": "y"},
+    ]
+    prompt = enc.encode_messages(messages, thinking_mode="thinking", drop_thinking=True)
+    assert "OLD-TURN" not in prompt, "已结束轮次的思考应当丢弃"
+    assert "STEP-1" in prompt and "STEP-2" in prompt, "当前轮跨工具调用的思考被丢了"
+    assert prompt.endswith("<｜Assistant｜><think>")
+    print("     当前轮两步思考保留，上一轮思考丢弃")
+
+
+def test_namespaced_tool_roundtrip():
+    """1017 起：工具可带 namespace，渲染为 ns::name，解析回 name + namespace。"""
+    tools = [{"type": "function", "namespace": {"name": "search", "description": "Search tools."},
+              "function": {"name": "lookup", "description": "Look up a value",
+                           "parameters": {"type": "object",
+                                          "properties": {"query": {"type": "string"}}}}}]
+    messages = [{"role": "system", "content": "s", "tools": tools}, {"role": "user", "content": "q"}]
+    prompt = enc.encode_messages(messages, thinking_mode="chat")
+    assert "search::lookup" in prompt
+    # 助手消息带 namespace 的工具调用：渲染后再解析回来
+    history = [{"role": "user", "content": "q"},
+               {"role": "assistant", "content": "", "reasoning_content": "r",
+                "tool_calls": [{"type": "function", "namespace": "search",
+                                "function": {"name": "lookup", "arguments": '{"query": "v"}'}}]}]
+    rendered = enc.render_message(1, history, thinking_mode="thinking")
+    assert 'name="search::lookup"' in rendered, rendered
+    parsed = enc.parse_message_from_completion_text(rendered, thinking_mode="thinking")
+    call = parsed["tool_calls"][0]
+    assert call.get("namespace") == "search", call
+    assert call["function"]["name"] == "lookup", call
+    print("     search::lookup 渲染与解析往返一致")
 
 
 def main():

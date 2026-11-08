@@ -35,6 +35,7 @@
 namespace fastllm {
     struct RopeConfig;
     class Data;
+    class CudaWorkspace;
 
     class FastllmEnv {
     public:
@@ -159,6 +160,8 @@ namespace fastllm {
         };
     };
 
+    class MimoToolGrammar;
+
     struct GenerationConfig {
         int output_token_limit = -1; // 最多输出多少, <= 0代表无限制
         int output_token_least = 0; // 最低输出的多少
@@ -173,6 +176,16 @@ namespace fastllm {
         bool enable_hash_id = false; // 给会话添加hash id
         bool add_special_tokens = true; // prompt添加special tokens（chatglm模型生效）
         std::multiset <int> stop_token_ids;
+        std::shared_ptr<MimoToolGrammar> tool_call_grammar;
+        int tool_call_grammar_state = 0;
+        std::shared_ptr<const std::vector<uint32_t>> tool_call_token_mask;
+        bool AllowsToolToken(int token) const {
+            if (token < 0) return false;
+            if (tool_call_token_mask && ((size_t)(token / 32) >= tool_call_token_mask->size() ||
+                !((*tool_call_token_mask)[token / 32] & (uint32_t(1) << (token % 32))))) return false;
+            return tool_call_allowed_token_ids.empty() || std::binary_search(
+                tool_call_allowed_token_ids.begin(), tool_call_allowed_token_ids.end(), token);
+        }
         bool tool_call_name_constraint_enabled = false;
         std::vector <std::string> tool_call_allowed_names;
         std::vector <std::string> tool_call_invoke_name_prefixes;
@@ -192,8 +205,14 @@ namespace fastllm {
         float tool_call_content_top_p = 1.0f;
         float tool_call_content_temperature = 1.0f;
 
+        // History is consumed only by repetition penalties. Keep every
+        // non-unit value: CPU and model-specific samplers use different epsilons.
+        bool NeedsTokenHistory() const {
+            return repeat_penalty != 1.0f;
+        }
+
         bool IsSimpleGreedy() const {
-            if (!tool_call_allowed_token_ids.empty()) {
+            if (tool_call_token_mask || !tool_call_allowed_token_ids.empty()) {
                 return false;
             }
             if (fabs(repeat_penalty - 1) > 1e-8) {
@@ -205,6 +224,8 @@ namespace fastllm {
             return true;
         }
     };
+
+    void ApplyToolTokenMask(Data &logits, int row, const GenerationConfig &config);
 
     struct LastTokensUnit {
         int tot = 0;
@@ -502,6 +523,9 @@ namespace fastllm {
 
         long long cacheUid = 0; // 用来标注Cache id
         bool isKVCache = false; // 是否是KV Cache TODO: 做一些KVCache的管理
+        // Naive DSA: the key row ends in 128 E4M3 values + FP32 scale,
+        // padded to 144 bytes so the main attention row remains aligned.
+        bool kvCacheFp8Indexer = false;
         bool isLinearAttention = false; // 是否是线性attention的缓存（永远保持同样的形状）
         bool isLinearAttentionTransposed = false; // 线性attention recurrent state是否物理存成[V,K]
 
@@ -511,6 +535,8 @@ namespace fastllm {
         // Optional request-owned sparse KV storage; pageIndex is a borrowed view.
         std::shared_ptr<const KvMemConfig> kvMemConfig;
         std::shared_ptr<KvMemCache> kvMemCache;
+        // Optional lifetime lease for model-owned, borrowed KV storage.
+        std::shared_ptr<void> kvStorageOwner;
         int pageLen = 128; // 每个page的长度（token数）
         PagedCacheManager *pagedKVCacheData = nullptr; // 存储kv cached的数据，shape为 [maxPages, pageLen, numHeads, headDim]
         std::vector <int> pageIndex; // 目前使用的Index编号
@@ -531,6 +557,9 @@ namespace fastllm {
         uint8_t *cpuData = nullptr; // 数据指针
 
 	    void *cudaData = nullptr;
+        // Optional eager scratch owner; model weights, KV and graph buffers
+        // must never opt in. Allocation slices retain this owner independently.
+        std::shared_ptr<CudaWorkspace> cudaWorkspace;
         bool cudaDataBorrowed = false; // cudaData points into another owner and should not be freed directly
         // Set only when this object owns entries in the DeepSeek-V4 CUDA
         // route-table registry, so ordinary temporary tensors can skip the
@@ -605,6 +634,8 @@ namespace fastllm {
         bool forceGGUFFp32Dequant = false;
 
         std::vector <uint8_t*> numasData; // numa数据
+        // Registered host-MoE shards may use one unbound CPU domain.
+        bool hostMoeUnbound = false;
         // True only when RegisterNumas has verified that every inline E8M0
         // scale in an NVFP4 block32 shard can absorb the kernel's 2^64
         // compensation without overflow.  Unknown and ineligible weights
@@ -709,8 +740,23 @@ namespace fastllm {
         void ResetMultiDeviceState();
     };
 
+    // Non-owning match anchor. A node ID plus physical generation prevents
+    // stale anchors from being revived after eviction or allocator reuse.
+    struct PagedPrefixMatch {
+        uint64_t nodeId = 0;
+        int pageId = -1, pages = 0;
+        long long generation = 0;
+    };
+
+    struct PagedPrefixPath {
+        const PagedCacheManager *manager = nullptr;
+        PagedPrefixMatch anchor;
+        uint64_t bindingVersion = 0;
+        std::vector<int> pageIds; // Metadata only; does not acquire references.
+    };
+
     struct CacheTrieNode {
-        int pageId = -1;
+        uint64_t nodeId = 0;
         long long timestamp = 0;
         std::string extraKey; // Full media/position identity; empty for text.
         std::unordered_map<uint64_t, CacheTrieNode*> children;
@@ -725,6 +771,16 @@ namespace fastllm {
         uint64_t pageHash = 0;
         // Owned event recorded after the writes on this page's producer stream.
         std::shared_ptr<void> producerEvent;
+        int pageId = -1;
+        // Child lookup helpers with the upstream node interface, over the
+        // single children map this cache manager maintains.
+        bool HasChildren() const { return !children.empty(); }
+        CacheTrieNode *FindChild(uint64_t hash) const {
+            auto it = children.find(hash);
+            return it == children.end() ? nullptr : it->second;
+        }
+        void AddChild(CacheTrieNode *child) { children[child->edgeHash] = child; }
+        void EraseChild(uint64_t hash) { children.erase(hash); }
     };
 
     // 一个带PageCache功能的Data，可以管理多个PageCache
@@ -747,8 +803,9 @@ namespace fastllm {
             // 空闲页双池：freePages 不在 Trie 中，triePages 在 Trie 中但未被引用
             std::vector<int> freePages;
             std::vector<int> triePages;
-            std::unordered_set<int> freePagesSet;
-            std::unordered_set<int> triePagesSet;
+            // Page IDs are dense. Avoid allocating hash-set nodes whenever
+            // a cached prefix enters or leaves the unused-page pools.
+            std::vector<uint8_t> freePageFlags;
             std::mutex pageIndexLocker;
 
             int FreePageCount() const {
@@ -854,7 +911,7 @@ namespace fastllm {
 
             // Trie树缓存管理
             CacheTrieNode *trieRoot = nullptr;
-            std::unordered_map<int, CacheTrieNode*> pageToTrieNode;
+            std::vector<CacheTrieNode*> pageToTrieNode;
 
             void SetMaxPages(int maxPages);
             int GetUnusedPageIndex(bool pick, bool onlyFree,
@@ -926,6 +983,7 @@ namespace fastllm {
             // (onRecordPage runs inside Record's critical section).
             void PickLocked(const std::vector<int> &pageIds);
 
+            static constexpr uint64_t TokenHashMultiplier = 1000000007ULL;
             static uint64_t HashTokenPage(const int *tokens, int len);
             static uint64_t HashTokenPrefixPage(uint64_t parentHash, const int *tokens,
                                                 int len, const std::string &extraKey = "");
@@ -989,6 +1047,30 @@ namespace fastllm {
             // 用途：让模型侧能说清"这份快照写完之后，页账本被淘汰过几次"（**只观测、不作废**
             // —— 精确性已由 maxCachedLen 夹取保证）。
             uint64_t evictionEpoch = 0;
+            // Upstream prefix-preview interface (text pages only: the hashes are
+            // HashTokenPage values, which equal this trie's edge hashes when a page
+            // has no extra key). Hashes belong to an immutable, caller-validated
+            // query. These methods neither allocate KV nor acquire page references.
+            int PreviewPrefix(const std::vector<uint64_t> &hashes, PagedPrefixMatch &match);
+            // Reuse hashes across layers/ranks. A match belongs to this exact
+            // immutable query; a stale cache generation falls back to the trie.
+            // pick=true acquires the reported pages under the same lock as the
+            // lookup (see Query), so a background allocation cannot reclaim them.
+            void QueryPrefix(const std::vector<uint64_t> &hashes, PagedPrefixMatch &match,
+                             std::vector<int> &cachedPageIds, bool pick = false);
+            void RecordPrefix(const std::vector<uint64_t> &hashes, const std::vector<int> &pages);
+            bool PreviewUnreferencedPrefixPages(const PagedPrefixMatch &match, int pages,
+                                               std::vector<int> &unreferenced);
+            bool PreviewUnreferencedPrefixPages(const PagedPrefixMatch &match, int pages,
+                                               std::vector<int> &unreferenced, PagedPrefixPath &path);
+            // Materialize free pages in the same order used by allocation.
+            // This may evict unreferenced cache entries, but never reserves pages.
+            void PreviewUnusedPageIndices(int count, std::vector<int> &pages);
+            bool IsCachedPage(int pageIndex, long long generation);
+
+        private:
+            uint64_t nextTrieNodeId = 0;
+            CacheTrieNode *FindPrefixLocked(const std::vector<uint64_t> &hashes, PagedPrefixMatch &match);
     };
 
     struct PartitionLinkNode {
@@ -1072,6 +1154,8 @@ namespace fastllm {
         bool addDummyPrefix = true;   // 是否在首位添加空格
         bool removeExtraWhitespaces = true;   // 是否将多个空格合并为一个
         bool byteAsChar = false;  // 是否将byte变为展示字符
+        std::string preTokenizer;
+        std::unordered_map<std::string, int> bpeMergeRanks;
 
         std::unordered_map <int, std::string> tokenToStringDict;
         std::unordered_map <int, float> tokenToScoreDict;
@@ -1101,6 +1185,9 @@ namespace fastllm {
 
         void SetSpecialTokens(const std::map <std::string, int> &specialTokens); // 设置需要优先处理的特殊token
 
+        // Derived caches must also account for decoder options such as byteAsChar.
+        uint64_t GetVocabularyRevision() const { return vocabularyRevision; }
+
         void SetTokenizerConfig(const json11::Json &config);
 
         std::string Normalize(const std::string &ori, const bool addDummyPrefix=true); // 字符规范化
@@ -1115,6 +1202,7 @@ namespace fastllm {
 
         std::string GetToken(int id); // 获取id对应的token
     private:
+        uint64_t vocabularyRevision = 0;
         std::vector<float> BytePairEncode(const std::string &s);
 
         std::vector<float> UnigramEncode(const std::string &s);

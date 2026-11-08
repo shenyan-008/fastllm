@@ -1,3 +1,31 @@
+/*
+The Top-K warp-prefix scan below is adapted from Strata (MIT):
+Copyright (c) 2026 Niko1221 and the Strata contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+#include "deepseekv41-router.cuh"
+#include "deepseekv41-indexer.cuh"
+#include "deepseekv41-router-tc.cuh"
+#include "devices/cuda/fastllm-fp8-auxiliary.h"
+#include "devices/cuda/fastllm-v41-full-decode.h"
+#include "fastllm-v41-decode.cuh"
 //
 // DeepSeek-V4.1 专用 CUDA kernel。
 //
@@ -7,7 +35,20 @@
 //
 
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-dspark.h"
+#include "devices/cuda/fastllm-cuda-hybrid-dsa.h"
+#include "../fastllm-hybrid-prefill.cuh"
 #include "deepseekv41-reference.cuh"
+#ifndef USE_ROCM
+#include "deepseekv41-flashinfer.cuh"
+// FlashInfer synchronization primitives require SM70 or newer.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+#define FASTLLM_V41_FP16_ATTENTION
+#include "attention/default_prefill_params.cuh"
+#include "attention/prefill.cuh"
+#include "attention/variants.cuh"
+#endif
+#endif
 #include "fastllm.h"
 
 #include <algorithm>
@@ -18,6 +59,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
+#include <map>
+#include <limits>
+#include <array>
+#include <memory>
+#include <cstring>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
@@ -34,11 +81,168 @@ namespace {
 
     // 在当前 CUDA 设备上准备输出张量（与 deepseekv4-kernels.cu 中的同名逻辑一致）
     bool V41PrepareOutput(Data &output, DataType dataType, const std::vector<int> &dims) {
+        // Persistent outputs and borrowed decode rows are already on this
+        // rank. Avoid rebuilding metadata and querying capture state per row.
+        if (output.cudaData && output.dataDevice == DataDevice::CUDA &&
+            output.dataDeviceIds.size() == 1 && output.dataDeviceIds[0] == FastllmCudaGetDevice() &&
+            output.dataType == dataType && output.dims == dims &&
+            output.Count(0) <= output.expansionSize) return true;
         output.dataType = dataType;
         output.Resize(dims);
         output.ToDevice(DataDevice::CUDA, {FastllmCudaGetDevice()}, false);
         output.Allocate(false);
         return output.cudaData != nullptr;
+    }
+
+    // Separate slots are required: the indexer invokes the transform path
+    // while its own descriptors and scores are still in flight. A worker uses
+    // one per-thread CUDA stream, so reuse within each slot is stream ordered.
+    struct V41DecodeDeviceScratch {
+        void *storage = nullptr;
+        size_t capacity = 0;
+        int device = -1;
+        ~V41DecodeDeviceScratch() {
+            if (!storage) return;
+            const int previous = FastllmCudaGetDevice();
+            FastllmCudaSetDevice(device);
+            FastllmCudaSyncCurrentThreadStream();
+            FastllmCudaFree(storage);
+            FastllmCudaSetDevice(previous);
+        }
+    };
+
+    void *V41BorrowDecodeScratch(int slot, size_t bytes) {
+        constexpr size_t limit = 128ULL * 1024 * 1024;
+        if (!bytes || bytes > limit || FastllmCudaGraphIsCapturingFast()) return nullptr;
+        static thread_local std::map<std::pair<int, int>, std::unique_ptr<V41DecodeDeviceScratch>> buffers;
+        const int device = FastllmCudaGetDevice();
+        auto &buffer = buffers[{device, slot}];
+        if (!buffer) {
+            buffer = std::make_unique<V41DecodeDeviceScratch>();
+            buffer->device = device;
+        }
+        if (buffer->capacity >= bytes) return buffer->storage;
+        size_t capacity = 64 * 1024;
+        while (capacity < bytes) capacity *= 2;
+        size_t available = 0, total = 0;
+        void *replacement = nullptr;
+        if (cudaMemGetInfo(&available, &total) != cudaSuccess ||
+            available < capacity + 256ULL * 1024 * 1024 ||
+            FastllmCudaTryDirectMalloc(&replacement, capacity) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
+            return nullptr;
+        if (buffer->storage) {
+            FastllmCudaSyncCurrentThreadStream();
+            FastllmCudaFree(buffer->storage);
+        }
+        buffer->storage = replacement;
+        buffer->capacity = capacity;
+        return replacement;
+    }
+
+    // Keep host descriptors alive until the asynchronous upload completes.
+    // A bounded ring prevents per-layer pinned allocations and never reuses a
+    // slot whose copy is still in flight. Payload lifetime remains with callers.
+    struct V41DescriptorUploads {
+        struct Slot { void *host = nullptr; size_t capacity = 0; cudaEvent_t copied = nullptr; bool pending = false; };
+        std::array<Slot, 16> slots{};
+        size_t next = 0;
+        int device;
+        explicit V41DescriptorUploads(int device) : device(device) {}
+        ~V41DescriptorUploads() {
+            int previous = 0;
+            cudaGetDevice(&previous); cudaSetDevice(device);
+            for (auto &slot : slots) {
+                if (slot.pending) cudaEventSynchronize(slot.copied);
+                if (slot.copied) cudaEventDestroy(slot.copied);
+                if (slot.host) cudaFreeHost(slot.host);
+            }
+            cudaSetDevice(previous);
+        }
+    };
+
+    bool V41UploadCopies(const FastllmV41HostCopy &first,
+                         const FastllmV41HostCopy *extra, size_t extraCount) {
+        if (extraCount == SIZE_MAX || (extraCount && !extra)) return false;
+        const size_t count = extraCount + 1;
+        auto copyAt = [&](size_t i) -> const FastllmV41HostCopy & {
+            return i == 0 ? first : extra[i - 1];
+        };
+        size_t bytes = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const auto &copy = copyAt(i);
+            if (!copy.dst || !copy.src || !copy.bytes ||
+                copy.bytes > SIZE_MAX - bytes) return false;
+            bytes += copy.bytes;
+        }
+        auto synchronous = [&] {
+            for (size_t i = 0; i < count; ++i) {
+                const auto &copy = copyAt(i);
+                if (cudaMemcpy(copy.dst, copy.src, copy.bytes,
+                               cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            }
+            return true;
+        };
+        if (bytes > 128 * 1024 || FastllmCudaGraphIsCapturingFast()) return synchronous();
+        static thread_local std::map<int, std::unique_ptr<V41DescriptorUploads>> pools;
+        const int device = FastllmCudaGetDevice();
+        auto &pool = pools[device];
+        if (!pool) pool.reset(new V41DescriptorUploads(device));
+        auto &slot = pool->slots[pool->next++ % pool->slots.size()];
+        if (slot.pending) {
+            const auto ready = cudaEventQuery(slot.copied);
+            if (ready == cudaErrorNotReady) {
+                if (cudaEventSynchronize(slot.copied) != cudaSuccess) return false;
+            } else if (ready != cudaSuccess) return false;
+            slot.pending = false;
+        }
+        if (!slot.copied && cudaEventCreateWithFlags(&slot.copied, cudaEventDisableTiming) != cudaSuccess)
+            return false;
+        if (slot.capacity < bytes) {
+            void *replacement = nullptr;
+            const size_t capacity = (bytes + 4095) & ~size_t(4095);
+            if (cudaHostAlloc(&replacement, capacity, cudaHostAllocDefault) != cudaSuccess) {
+                cudaGetLastError();
+                return synchronous();
+            }
+            if (slot.host) cudaFreeHost(slot.host);
+            slot.host = replacement; slot.capacity = capacity;
+        }
+        size_t offset = 0;
+        bool contiguous = true;
+        for (size_t i = 0; i < count; ++i) {
+            const auto &copy = copyAt(i);
+            std::memcpy(static_cast<char *>(slot.host) + offset, copy.src, copy.bytes);
+            contiguous &= reinterpret_cast<uintptr_t>(copy.dst) ==
+                          reinterpret_cast<uintptr_t>(first.dst) + offset;
+            offset += copy.bytes;
+        }
+        // Adjacent pointers may belong to separate allocations. Only merge
+        // when the entire destination range belongs to one device allocation.
+        contiguous = contiguous && count > 1 &&
+                     FastllmCudaValidatePointerRange(first.dst, bytes, device);
+        offset = 0;
+        for (size_t i = 0; i < (contiguous ? 1 : count); ++i) {
+            const auto &copy = copyAt(i);
+            char *host = static_cast<char *>(slot.host) + offset;
+            if (cudaMemcpyAsync(copy.dst, host, contiguous ? bytes : copy.bytes,
+                    cudaMemcpyHostToDevice, cudaStreamPerThread) != cudaSuccess) {
+                // Earlier copies may already read this slot. Do not recycle it
+                // before they have finished, including on the failure path.
+                cudaStreamSynchronize(cudaStreamPerThread);
+                return false;
+            }
+            offset += copy.bytes;
+        }
+        if (cudaEventRecord(slot.copied, cudaStreamPerThread) != cudaSuccess) {
+            cudaStreamSynchronize(cudaStreamPerThread);
+            return false;
+        }
+        slot.pending = true;
+        return true;
+    }
+
+    bool V41UploadDescriptors(void *dst, const void *src, size_t bytes) {
+        return V41UploadCopies({dst, src, bytes}, nullptr, 0);
     }
 
     // ---------------- 类型转换 ----------------
@@ -73,8 +277,10 @@ namespace {
             return 1.0f;
         }
         unsigned bits = __float_as_uint(x);
-        int exponent = (int)((bits >> 23) & 0xFF) - 127 + ((bits & ((1u << 23) - 1)) != 0 ? 1 : 0);
-        return ldexpf(1.0f, exponent);
+        // Construct the same power of two directly, including the original
+        // subnormal-input and overflow behavior, without a general ldexpf.
+        return __uint_as_float((bits & 0x7f800000u) +
+                               ((bits & 0x007fffffu) ? 0x00800000u : 0u));
     }
 
     __device__ __forceinline__ float V41Fp8RoundTripDev(float v) {
@@ -128,7 +334,14 @@ namespace {
 
     __device__ __forceinline__ float V41QuantValueDev(float v, float scale, int quantMode) {
         float qmax = quantMode == 1 ? 448.0f : 6.0f;
-        float q = fminf(qmax, fmaxf(-qmax, v / scale));
+        const unsigned bits = __float_as_uint(scale);
+        // FP8 block scales are powers of two. Their normal reciprocals are
+        // exact, so multiplication preserves division's FP32 rounding. Keep
+        // division for FP4 and scales whose reciprocal is not normal.
+        const float scaled = quantMode == 1 && bits >= 0x00800000u &&
+                             bits < 0x7f000000u && !(bits & 0x007fffffu)
+            ? v * __uint_as_float(0x7f000000u - bits) : v / scale;
+        float q = fminf(qmax, fmaxf(-qmax, scaled));
         q = quantMode == 1 ? V41Fp8RoundTripDev(q) : V41Fp4RoundTripDev(q);
         return q * scale;
     }
@@ -365,7 +578,7 @@ namespace {
 
     template <typename T, bool QUANTIZE = false>
     __global__ void V41SharedSwigluKernel(const T *input, __nv_bfloat16 *output,
-                                         uint64_t count, int mid, float limit) {
+                                         uint64_t count, int mid, float limit, const float *routeScales) {
         const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
         if (i >= count) return;
         const uint64_t offset = (i / mid) * (2 * mid) + i % mid;
@@ -376,7 +589,9 @@ namespace {
             up = fmaxf(-limit, fminf(up, limit));
         }
         // Keep the BF16 boundary before finding each group-32 FP8 scale.
-        __nv_bfloat16 result = __float2bfloat16_rn((gate / (1.0f + expf(-gate))) * up);
+        float gated = (gate / (1.0f + expf(-gate))) * up;
+        if (routeScales != nullptr) gated *= routeScales[i / mid];
+        __nv_bfloat16 result = __float2bfloat16_rn(gated);
         if constexpr (QUANTIZE) {
             const float value = __bfloat162float(result);
             float maximum = fabsf(value);
@@ -385,6 +600,106 @@ namespace {
             result = __float2bfloat16_rn(V41QuantValueDev(value, V41QuantScaleDev(maximum, 1), 1));
         }
         output[i] = result;
+    }
+
+    // Pair adjacent BF16 values without changing the BF16 -> group-32 FP8
+    // rounding boundary. Each half warp owns one complete quantization group.
+    template <bool QUANTIZE>
+    __global__ void V41SharedSwigluBf16PairKernel(const __nv_bfloat162 *input,
+            __nv_bfloat162 *output, int pairs, int midPairs, float limit,
+            const float *routeScales) {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= pairs) return;
+        const int row = i / midPairs;
+        const int offset = i + row * midPairs;
+        const float2 gates = __bfloat1622float2(input[offset]);
+        const float2 ups = __bfloat1622float2(input[offset + midPairs]);
+        float gate[2] = {gates.x, gates.y}, up[2] = {ups.x, ups.y};
+        __nv_bfloat16 result[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            if (limit > 0.0f) {
+                gate[j] = fminf(gate[j], limit);
+                up[j] = fmaxf(-limit, fminf(up[j], limit));
+            }
+            float value = (gate[j] / (1.0f + expf(-gate[j]))) * up[j];
+            if (routeScales != nullptr) value *= routeScales[row];
+            result[j] = __float2bfloat16_rn(value);
+        }
+        if constexpr (QUANTIZE) {
+            const float x = __bfloat162float(result[0]), y = __bfloat162float(result[1]);
+            float maximum = fmaxf(fabsf(x), fabsf(y));
+            const unsigned mask = __activemask();
+#pragma unroll
+            for (int offset = 8; offset; offset >>= 1)
+                maximum = fmaxf(maximum, __shfl_xor_sync(mask, maximum, offset, 16));
+            const float scale = V41QuantScaleDev(maximum, 1);
+            result[0] = __float2bfloat16_rn(V41QuantValueDev(x, scale, 1));
+            result[1] = __float2bfloat16_rn(V41QuantValueDev(y, scale, 1));
+        }
+        output[i] = __halves2bfloat162(result[0], result[1]);
+    }
+
+    template <bool QUANTIZE>
+    void V41LaunchBf16Swiglu(const void *input, void *output, uint64_t count,
+                           int mid, float limit, const float *routeScales) {
+        // Tiny batches benefit more from the scalar kernel's extra active lanes.
+        if (count >= 32768 && mid % 2 == 0 && count <= INT_MAX / 2 &&
+            (uintptr_t)input % 4 == 0 && (uintptr_t)output % 4 == 0) {
+            const int pairs = count / 2;
+            V41SharedSwigluBf16PairKernel<QUANTIZE><<<(pairs + 127) / 128, 128>>>(
+                (const __nv_bfloat162*)input, (__nv_bfloat162*)output,
+                pairs, mid / 2, limit, routeScales);
+        } else {
+            V41SharedSwigluKernel<__nv_bfloat16, QUANTIZE><<<(count + 255) / 256, 256>>>(
+                (const __nv_bfloat16*)input, (__nv_bfloat16*)output, count, mid, limit, routeScales);
+        }
+    }
+
+    // Ascending reduction tree matches FastllmGemvFp32Fp32Kernel2.
+    // BF16 converts exactly to FP32 in registers; no activation cast buffer.
+    template<int Tokens, typename Weight = float>
+    __global__ void V41RouterScoresKernel(const __nv_bfloat16 *input, const Weight *weight,
+                                          float *scores, int dim, int experts, float invTemp, int rows) {
+        const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
+        const int expert = blockIdx.x, first = blockIdx.y * Tokens;
+        float sums[Tokens] = {};
+#pragma unroll 4
+        for (int i = tid; i < dim; i += 256) {
+            const float coefficient = V41Load(weight, (size_t)expert * dim + i);
+#pragma unroll
+            for (int t=0;t<Tokens;++t)
+                if (first+t<rows) sums[t] += __bfloat162float(input[(size_t)(first+t)*dim+i]) * coefficient;
+        }
+        __shared__ float partial[Tokens][8];
+#pragma unroll
+        for (int t=0;t<Tokens;++t) {
+            float sum=sums[t];
+#pragma unroll
+            for (int offset = 1; offset < 32; offset *= 2) {
+                const float other = __shfl_down_sync(0xffffffff, sum, offset);
+                if ((lane & (2 * offset - 1)) == 0) sum += other;
+            }
+            if (lane == 0) partial[t][warp] = sum;
+        }
+        __syncthreads();
+        if (warp == 0) {
+#pragma unroll
+            for (int t=0;t<Tokens;++t) {
+                float sum = lane < 8 ? partial[t][lane] : 0.0f;
+#pragma unroll
+                for (int offset = 1; offset < 8; offset *= 2) {
+                    const float other = __shfl_down_sync(0xffffffff, sum, offset);
+                    if ((lane & (2 * offset - 1)) == 0) sum += other;
+                }
+                if (lane == 0 && first+t<rows) {
+                    const float value = __fmul_rn(__fadd_rn(sum, 0.0f), invTemp);
+                    const float softplus = value > 20.0f ? value :
+                        (value < -20.0f ? expf(value) : log1pf(expf(value)));
+                    scores[(size_t)(first+t)*experts+expert] = sqrtf(softplus);
+                }
+            }
+        }
     }
 
     // ---------------- HcMix ----------------
@@ -510,11 +825,11 @@ namespace {
 
     constexpr int kHcTokens = 4;
 
-    template <typename T, int HC>
+    template <typename T, int HC, bool DOTS_ONLY = false>
     __global__ void __launch_bounds__(kHcThreads)
     V41HcMixKernelMulti(const T *x, const float *fn, const float *scale, const float *base,
                         int tokens, int dim, int sinkhornIters, float eps, float normEps,
-                        float *pre, float *post, float *comb) {
+                        float *pre, float *post, float *comb, float *dotOutput = nullptr) {
         constexpr int MIXHC = (2 + HC) * HC;
         const int flatDim = HC * dim;
         const int t0 = blockIdx.x * kHcTokens;
@@ -573,6 +888,17 @@ namespace {
             }
         }
         __syncthreads();
+        if constexpr (DOTS_ONLY) {
+            // Keep the original accumulation/reduction order, but finish the
+            // Sinkhorn matrices in parallel warps rather than four CTA lanes.
+            for (int idx = threadIdx.x; idx < kHcTokens * (MIXHC + 1); idx += kHcThreads) {
+                const int tb = idx / (MIXHC + 1), m = idx % (MIXHC + 1);
+                if (t0 + tb < tokens)
+                    dotOutput[(uint64_t)(t0 + tb) * (MIXHC + 1) + m] =
+                        m == MIXHC ? sumsq[tb] : mixes[tb][m];
+            }
+            return;
+        }
         if (threadIdx.x < kHcTokens && t0 + (int)threadIdx.x < tokens) {
             const int tb = threadIdx.x;
             const int t = t0 + tb;
@@ -640,13 +966,33 @@ namespace {
     // Small decode/verify batches need parallelism across dot products as
     // well as tokens: the four-token kernel otherwise uses only one SM.
     // Retain each output's 256-thread strided accumulation and reduction order.
-    template <typename T>
-    __global__ void V41HcDecodeDots(const T *x, const float *fn, int flatDim, float *mix) {
+    template <typename T, int TILE = 0>
+    __device__ __forceinline__ void V41HcDecodeDotsBody(const T *x, const float *fn, int flatDim, float *mix) {
         const int m = blockIdx.x;
         x += (uint64_t)blockIdx.y * flatDim;
         mix += (uint64_t)blockIdx.y * 25;
         float acc = 0.0f;
-        for (int k = threadIdx.x; k < flatDim; k += kHcThreads) {
+        int k = threadIdx.x;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1200)
+        // Exactly 256 threads participate in these dots, including the dot
+        // CTAs of the combined SM120 kernel. Expose their range to NVCC.
+        k &= kHcThreads - 1;
+        if constexpr (TILE > 0) {
+            // Tiled launchers check shape eligibility. Preserve each lane's
+            // FMA order; partial tiles use the original loop below.
+            for (; k + (TILE - 1) * kHcThreads < flatDim; k += TILE * kHcThreads) {
+                float values[TILE], weights[TILE];
+#pragma unroll
+                for (int i = 0; i < TILE; ++i) {
+                    values[i] = V41Load(x, k + i * kHcThreads);
+                    weights[i] = m == 24 ? values[i] : fn[(uint64_t)m * flatDim + k + i * kHcThreads];
+                }
+#pragma unroll
+                for (int i = 0; i < TILE; ++i) acc += values[i] * weights[i];
+            }
+        }
+#endif
+        for (; k < flatDim; k += kHcThreads) {
             const float value = V41Load(x, k);
             acc += value * (m == 24 ? value : fn[(uint64_t)m * flatDim + k]);
         }
@@ -661,14 +1007,131 @@ namespace {
         }
     }
 
+    template <typename T>
+    __global__ void V41HcDecodeDots(const T *x, const float *fn, int flatDim, float *mix) {
+        V41HcDecodeDotsBody(x, fn, flatDim, mix);
+    }
+
+    // Small SM90 grids benefit from registers for independent loads. Larger
+    // batches use a smaller tile to leave room for more resident CTAs.
+    template <int TILE>
+    __global__ __launch_bounds__(kHcThreads, 1)
+    void V41HcDecodeDotsSm90(const __nv_bfloat16 *x, const float *fn, int flatDim, float *mix) {
+        V41HcDecodeDotsBody<__nv_bfloat16, TILE>(x, fn, flatDim, mix);
+    }
+
+    // A CTA owns one of the original dot kernel's eight logical warps.
+    // Keep every lane's strided FMA sequence and XOR reduction unchanged; the
+    // finish kernel sums the eight warp results in the original left-to-right
+    // order. Post uses separate multiply/add and rounds to BF16 before the dot.
+    __device__ __forceinline__ void V41DependencyWait() {
+#if CUDART_VERSION >= 12000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        cudaGridDependencySynchronize();
+#endif
+    }
+    __device__ __forceinline__ void V41DependencyLaunch() {
+#if CUDART_VERSION >= 12000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    }
+
+    template <int DIM, int OUTPUTS>
+    __global__ __launch_bounds__(32, 1)
+    void V41HcPostWarpDots(const __nv_bfloat16 *__restrict__ input,
+            const __nv_bfloat16 *__restrict__ residual, const float *__restrict__ post,
+            const float *__restrict__ comb, const float *__restrict__ fn,
+            __nv_bfloat16 *__restrict__ hidden, float *__restrict__ mix) {
+        V41DependencyWait();
+        V41DependencyLaunch();
+        constexpr int iterations = DIM / 256;
+        const int token = blockIdx.y, first = blockIdx.x * OUTPUTS;
+        const int tid = blockIdx.z * 32 + threadIdx.x;
+        input += token * DIM;
+        residual += token * 4 * DIM;
+        hidden += token * 4 * DIM;
+        post += token * 4;
+        comb += token * 16;
+        mix += (token * 8 + blockIdx.z) * 25;
+        float values[4][iterations];
+#pragma unroll
+        for (int i = 0; i < iterations; ++i) {
+            const int col = tid + i * 256;
+            float r[4], x = __bfloat162float(input[col]);
+#pragma unroll
+            for (int source = 0; source < 4; ++source)
+                r[source] = __bfloat162float(residual[source * DIM + col]);
+#pragma unroll
+            for (int target = 0; target < 4; ++target) {
+                float sum = 0.0f;
+#pragma unroll
+                for (int source = 0; source < 4; ++source)
+                    sum = __fadd_rn(sum, __fmul_rn(comb[source * 4 + target], r[source]));
+                const auto rounded = __float2bfloat16_rn(
+                    __fadd_rn(__fmul_rn(post[target], x), sum));
+                values[target][i] = __bfloat162float(rounded);
+                if (first == 0) hidden[target * DIM + col] = rounded;
+            }
+        }
+        float acc[OUTPUTS] = {};
+#pragma unroll
+        for (int target = 0; target < 4; ++target) {
+#pragma unroll
+            for (int i = 0; i < iterations; ++i) {
+#pragma unroll
+                for (int o = 0; o < OUTPUTS; ++o) {
+                    const float value = values[target][i];
+                    const float weight = first + o >= 24 ? value :
+                        fn[(first + o) * 4 * DIM + target * DIM + tid + i * 256];
+                    acc[o] += value * weight;
+                }
+            }
+        }
+#pragma unroll
+        for (int o = 0; o < OUTPUTS; ++o) {
+            const float value = V41WarpSum(acc[o]);
+            if (threadIdx.x == 0 && first + o < 25) mix[first + o] = value;
+        }
+    }
+
+    // Reuse each FP32 coefficient across four tokens while parallelizing
+    // the 25 independent dot products. Per-output FMA and reduction order
+    // remain the same as the portable HcMix implementation.
+    template <typename T>
+    __global__ void V41HcBatchDots(const T *x, const float *fn, int flatDim,
+                                    int tokens, float *mix) {
+        constexpr int tile = 4;
+        const int m = blockIdx.x, first = blockIdx.y * tile;
+        float acc[tile] = {};
+        for (int k = threadIdx.x; k < flatDim; k += kHcThreads) {
+            const float weight = m == 24 ? 0.0f : fn[(uint64_t)m * flatDim + k];
+#pragma unroll
+            for (int t = 0; t < tile; ++t) {
+                const float value = first + t < tokens ? V41Load(x, (uint64_t)(first + t) * flatDim + k) : 0.0f;
+                acc[t] += value * (m == 24 ? value : weight);
+            }
+        }
+        __shared__ float partial[tile][kHcThreads / 32];
+#pragma unroll
+        for (int t = 0; t < tile; ++t) {
+            const float sum = V41WarpSum(acc[t]);
+            if ((threadIdx.x & 31) == 0) partial[t][threadIdx.x / 32] = sum;
+        }
+        __syncthreads();
+        if (threadIdx.x < tile && first + threadIdx.x < tokens) {
+            float total = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kHcThreads / 32; ++w) total += partial[threadIdx.x][w];
+            mix[(uint64_t)(first + threadIdx.x) * 25 + m] = total;
+        }
+    }
+
     // One lane per matrix entry. Shuffles retain the serial kernel's exact
     // left-to-right sum order, including its initial +0 and division rounding.
-    __global__ void V41HcDecodeFinish(const float *mix, const float *scale, const float *base,
+    __device__ __forceinline__ void V41HcFinishRow(const float *mix, const float *scale, const float *base,
                                          int flatDim, int sinkhornIters, float eps, float normEps,
-                                         float *pre, float *post, float *comb) {
+                                         float *pre, float *post, float *comb, int t) {
         const int lane = threadIdx.x;
         const int entry = lane & 15, row = entry / 4, col = entry % 4;
-        const int t = blockIdx.x;
         mix += (uint64_t)t * 25;
         const float rsqrtv = rsqrtf(mix[24] / flatDim + normEps);
         if (lane < 4) {
@@ -702,6 +1165,12 @@ namespace {
         if (lane < 16) comb[t * 16 + entry] = value;
     }
 
+    __global__ void V41HcDecodeFinish(const float *mix, const float *scale, const float *base,
+                                      int flatDim, int sinkhornIters, float eps, float normEps,
+                                      float *pre, float *post, float *comb) {
+        V41HcFinishRow(mix, scale, base, flatDim, sinkhornIters, eps, normEps, pre, post, comb, blockIdx.x);
+    }
+
     template <typename T>
     bool V41LaunchHcMixMulti(const T *x, const float *fn, const float *scale, const float *base,
                              int hcMult, int tokens, int dim, int sinkhornIters, float eps, float normEps,
@@ -729,24 +1198,55 @@ namespace {
         }
     }
 
-    template <typename T>
+    template <typename T, int HC>
     __global__ void V41HcPostKernel(const T *input, const T *residual, const float *post,
-                                    const float *comb, T *output, uint64_t count, int hcMult, int dim) {
+                                    const float *comb, T *output, uint64_t count, int dim) {
         const uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-        if (idx >= count / hcMult) return;
+        if (idx >= count / HC) return;
         const int d = idx % dim;
         const uint64_t t = idx / dim;
         float r[4];
-        for (int src = 0; src < hcMult; src++) r[src] = V41Load<T>(residual, (t * hcMult + src) * dim + d);
+#pragma unroll
+        for (int src = 0; src < HC; src++) r[src] = V41Load<T>(residual, (t * HC + src) * dim + d);
         const float x = V41Load<T>(input, idx);
-        for (int target = 0; target < hcMult; target++) {
+#pragma unroll
+        for (int target = 0; target < HC; target++) {
             float sum = 0.0f;
-            for (int src = 0; src < hcMult; src++) {
-                float term = __fmul_rn(comb[(t * hcMult + src) * hcMult + target], r[src]);
+    #pragma unroll
+        for (int src = 0; src < HC; src++) {
+                float term = __fmul_rn(comb[(t * HC + src) * HC + target], r[src]);
                 sum = __fadd_rn(sum, term);
             }
-            float scaled = __fmul_rn(post[t * hcMult + target], x);
-            V41Store<T>(output, (t * hcMult + target) * dim + d, __fadd_rn(scaled, sum));
+            float scaled = __fmul_rn(post[t * HC + target], x);
+            V41Store<T>(output, (t * HC + target) * dim + d, __fadd_rn(scaled, sum));
+        }
+    }
+
+    template <typename T, int HC>
+    __global__ void V41MoeHcPostKernel(const T *input, const __nv_bfloat16 *shared, const __nv_bfloat16 *residual, const float *post,
+                                    const float *comb, __nv_bfloat16 *output, uint64_t count, int dim) {
+        const uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= count / HC) return;
+        const int d = idx % dim;
+        const uint64_t t = idx / dim;
+        float r[4];
+#pragma unroll
+        for (int src = 0; src < HC; src++) r[src] = V41Load<__nv_bfloat16>(residual, (t * HC + src) * dim + d);
+        // Match the routed sum + BF16 shared output, then the explicit
+        // BF16 rounding before the HC residual transform. Do not fuse this
+        // rounding boundary into the following FP32 multiply-adds.
+        const float sum = __fadd_rn(V41Load<T>(input, idx), __bfloat162float(shared[idx]));
+        const float x = __bfloat162float(__float2bfloat16_rn(sum));
+#pragma unroll
+        for (int target = 0; target < HC; target++) {
+            float sum = 0.0f;
+    #pragma unroll
+        for (int src = 0; src < HC; src++) {
+                float term = __fmul_rn(comb[(t * HC + src) * HC + target], r[src]);
+                sum = __fadd_rn(sum, term);
+            }
+            float scaled = __fmul_rn(post[t * HC + target], x);
+            V41Store<__nv_bfloat16>(output, (t * HC + target) * dim + d, __fadd_rn(scaled, sum));
         }
     }
 
@@ -780,20 +1280,56 @@ namespace {
     //     跨 warp 的 warp_sums 归约、rsqrtf(val / channels + eps) 与写出的 lo * s * w
     //     都与 RMSNorm kernel 一致。
     // 所以 THREAD_PER_BLOCK 必须与 LaunchFastllmRMSNormBFloat16 对同一个 channels 的选择相同。
-    template <int THREAD_PER_BLOCK, int MAX_ITER>
-    __global__ void __launch_bounds__(THREAD_PER_BLOCK)
-    V41HcPreNormKernel(const __nv_bfloat16 *x, const float *pre, const float *weight,
-                       __nv_bfloat16 *out, int hcMult, int channels, float eps) {
+    template <int THREAD_PER_BLOCK, int MAX_ITER, bool FINISH_MIX = false, bool QUANTIZE_OUTPUT = false, int MIX_WARPS = 1>
+    __device__ __forceinline__ void
+    V41HcPreNormBody(const __nv_bfloat16 *x, const float *pre, const float *weight,
+                       __nv_bfloat16 *out, int hcMult, int channels, float eps, int token,
+                       const float *mix = nullptr, const float *mixScale = nullptr,
+                       const float *mixBase = nullptr, int sinkhornIters = 0,
+                       float mixEps = 0, float *post = nullptr, float *comb = nullptr, float *nextPre = nullptr,
+                       __nv_bfloat16 *quantized = nullptr) {
+        V41DependencyWait();
+        V41DependencyLaunch();
+        // The model consumes the PREVIOUS sublayer's pre coefficients.
+        // Finish and normalization are independent, so separate CTAs overlap
+        // them in one launch. Keep both original reduction orders.
+        if constexpr (FINISH_MIX) {
+            if ((blockIdx.x & 1) == 0) {
+                if constexpr (MIX_WARPS == 1) {
+                    if (threadIdx.x < 32)
+                        V41HcFinishRow(mix, mixScale, mixBase, hcMult * channels,
+                            sinkhornIters, mixEps, eps, nextPre, post, comb, blockIdx.x / 2);
+                } else {
+                    __shared__ float reduced[25];
+                    if (threadIdx.x < 32) {
+                        const int lane = threadIdx.x, row = blockIdx.x / 2;
+                        if (lane < 25) {
+                            float value = 0.0f;
+#pragma unroll
+                            for (int split = 0; split < MIX_WARPS; ++split)
+                                value += mix[((uint64_t)row * MIX_WARPS + split) * 25 + lane];
+                            reduced[lane] = value;
+                        }
+                        __syncwarp();
+                        // Preserve the old dot kernel's eight-warp sum order.
+                        // Coefficient output uses row zero here, then offsets
+                        // the three destinations to this token's actual row.
+                        V41HcFinishRow(reduced, mixScale, mixBase, hcMult * channels,
+                            sinkhornIters, mixEps, eps, nextPre + row * 4,
+                            post + row * 4, comb + row * 16, 0);
+                    }
+                }
+                return;
+            }
+        }
         constexpr int WARP_SIZE = 32;
         constexpr int NUM_WARPS = THREAD_PER_BLOCK / WARP_SIZE;
         __shared__ float warp_sums[NUM_WARPS];
-        __shared__ float scale;
 
-        const int o = blockIdx.x;
         const int bf2 = channels / 2;
-        const __nv_bfloat162 *xb = reinterpret_cast<const __nv_bfloat162*>(x) + (uint64_t)o * hcMult * bf2;
-        const float *preRow = pre + (uint64_t)o * hcMult;
-        __nv_bfloat162 *outb = reinterpret_cast<__nv_bfloat162*>(out) + (uint64_t)o * bf2;
+        const __nv_bfloat162 *xb = reinterpret_cast<const __nv_bfloat162*>(x) + (uint64_t)token * hcMult * bf2;
+        const float *preRow = pre + (uint64_t)token * hcMult;
+        __nv_bfloat162 *outb = reinterpret_cast<__nv_bfloat162*>(out) + (uint64_t)token * bf2;
 
         const unsigned tid = threadIdx.x;
         const int warp_id = (int)tid / WARP_SIZE, lane_id = (int)tid % WARP_SIZE;
@@ -826,19 +1362,13 @@ namespace {
             warp_sums[warp_id] = sum2;
         }
         __syncthreads();
-        if (warp_id == 0) {
-            float val = (lane_id < NUM_WARPS) ? warp_sums[lane_id] : 0.0f;
+        // Each warp repeats the same small reduction, then broadcasts lane 0.
+        // This preserves the reduction tree without a second CTA barrier.
+        float val = (lane_id < NUM_WARPS) ? warp_sums[lane_id] : 0.0f;
 #pragma unroll
-            for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-                val += __shfl_down_sync(0xffffffff, val, offset);
-            }
-            if (lane_id == 0) {
-                scale = rsqrtf(val / channels + eps);
-            }
-        }
-        __syncthreads();
-
-        const float s = scale;
+        for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
+            val += __shfl_down_sync(0xffffffff, val, offset);
+        const float s = rsqrtf(__shfl_sync(0xffffffff, val, 0) / channels + eps);
 #pragma unroll
         for (int k = 0; k < MAX_ITER; k++) {
             const int i = (int)tid + k * THREAD_PER_BLOCK;
@@ -849,7 +1379,54 @@ namespace {
                 ov.x = __float2bfloat16_rn(cache[k].x * s * w0);
                 ov.y = __float2bfloat16_rn(cache[k].y * s * w1);
                 outb[i] = ov;
+                if constexpr (QUANTIZE_OUTPUT) {
+                    // One BF16 pair is one lane here; width-16 covers the
+                    // same contiguous block-32 group as the standalone
+                    // activation quantizer.
+                    float maximum = fmaxf(fabsf(__bfloat162float(ov.x)), fabsf(__bfloat162float(ov.y)));
+                    // d is a multiple of 32; a tail may contain only one
+                    // complete 16-lane group of the warp.
+                    const unsigned active = __activemask();
+                    for (int offset = 8; offset; offset >>= 1)
+                        maximum = fmaxf(maximum, __shfl_xor_sync(active, maximum, offset, 16));
+                    const float qs = V41QuantScaleDev(maximum, 1);
+                    __nv_bfloat162 qv;
+                    qv.x = __float2bfloat16_rn(V41QuantValueDev(__bfloat162float(ov.x), qs, 1));
+                    qv.y = __float2bfloat16_rn(V41QuantValueDev(__bfloat162float(ov.y), qs, 1));
+                    reinterpret_cast<__nv_bfloat162 *>(quantized)[(uint64_t)token * bf2 + i] = qv;
+                }
             }
+        }
+    }
+
+    template <int THREAD_PER_BLOCK, int MAX_ITER, bool FINISH_MIX = false, bool QUANTIZE_OUTPUT = false, int MIX_WARPS = 1>
+    __global__ void __launch_bounds__(THREAD_PER_BLOCK)
+    V41HcPreNormKernel(const __nv_bfloat16 *x, const float *pre, const float *weight,
+                       __nv_bfloat16 *out, int hcMult, int channels, float eps,
+                       const float *mix = nullptr, const float *mixScale = nullptr,
+                       const float *mixBase = nullptr, int sinkhornIters = 0,
+                       float mixEps = 0, float *post = nullptr, float *comb = nullptr, float *nextPre = nullptr,
+                       __nv_bfloat16 *quantized = nullptr) {
+        V41HcPreNormBody<THREAD_PER_BLOCK, MAX_ITER, FINISH_MIX, QUANTIZE_OUTPUT, MIX_WARPS>(
+            x, pre, weight, out, hcMult, channels, eps, FINISH_MIX ? blockIdx.x / 2 : blockIdx.x,
+            mix, mixScale, mixBase,
+            sinkhornIters, mixEps, post, comb, nextPre, quantized);
+    }
+
+    // The delayed-pre normalization reads previousPre, not this layer's mix.
+    // Run it alongside the 25 independent dots, retaining both reduction trees.
+    // Only the small single-token SM120 path uses this combined launch.
+    template <bool QUANTIZE>
+    __global__ void __launch_bounds__(1024)
+    V41HcDotsPreNormKernel(const __nv_bfloat16 *x, const float *fn, float *mix,
+            const float *previousPre, const float *normWeight, __nv_bfloat16 *out,
+            __nv_bfloat16 *quantized, float eps) {
+        if (blockIdx.x == 25) {
+            V41HcPreNormBody<1024, 3, false, QUANTIZE>(x, previousPre, normWeight,
+                out, 4, 5120, eps, 0, nullptr, nullptr, nullptr, 0, 0.f,
+                nullptr, nullptr, nullptr, quantized);
+        } else if (threadIdx.x < kHcThreads) {
+            V41HcDecodeDotsBody<__nv_bfloat16, 16>(x, fn, 4 * 5120, mix);
         }
     }
 
@@ -946,7 +1523,7 @@ namespace {
     template <typename T>
     __global__ void V41RotaryOnlyKernel(T *x, int rowsPerToken, int dim, V41RopeTable rope,
                                         int ropeDim, int startPos, int posStep, int inverse,
-                                        uint64_t totalPairs) {
+                                        uint64_t totalPairs, const int *devicePosition) {
         const uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
         if (idx >= totalPairs) {
             return;
@@ -956,7 +1533,7 @@ namespace {
         const int d = (int)(idx - (uint64_t)r * pairs);
         const int token = r / rowsPerToken;
         T *base = x + (uint64_t)r * dim + (dim - ropeDim) + 2 * d;
-        const float pos = (float)(startPos + (long long)token * posStep);
+        const float pos = (float)((devicePosition ? *devicePosition : startPos) + (long long)token * posStep);
         const float ang = pos * rope.invFreq[d];
         float c = cosf(ang), s = sinf(ang);
         if (inverse) {
@@ -964,7 +1541,7 @@ namespace {
         }
         const float a = V41Load<T>(base, 0), b = V41Load<T>(base, 1);
         V41Store<T>(base, 0, a * c - b * s);
-        V41Store<T>(base, 1, a * s + b * c);
+        V41Store<T>(base, 1, __fmaf_rn(b, c, __fmul_rn(a, s)));
     }
 
     // quantMode > 0：一个线程一个元素，旋转对通过相邻 lane 的 __shfl_xor 交换，
@@ -975,7 +1552,7 @@ namespace {
     __global__ void V41RotaryQuantKernel(T *x, int rowsPerToken, int dim, V41RopeTable rope,
                                          int ropeDim, int startPos, int posStep, int inverse,
                                          int quantMode, int quantDim, int quantBlock,
-                                         int rowsPerBlock, int rows) {
+                                         int rowsPerBlock, int rows, const int *devicePosition) {
         const int sub = threadIdx.x / dim;
         const int d = (int)threadIdx.x - sub * dim;
         const int r = blockIdx.x * rowsPerBlock + sub;
@@ -991,7 +1568,7 @@ namespace {
         const int off = dim - ropeDim;
         if (d >= off) {
             const int k = d - off;
-            const float pos = (float)(startPos + (long long)token * posStep);
+            const float pos = (float)((devicePosition ? *devicePosition : startPos) + (long long)token * posStep);
             const float ang = pos * rope.invFreq[k >> 1];
             float c = cosf(ang), s = sinf(ang);
             if (inverse) {
@@ -1014,6 +1591,120 @@ namespace {
             v = V41QuantValueDev(v, scale, quantMode);
         }
         V41Store<T>(base, d, v);
+    }
+
+    // Independent CTAs rotate Q, rotate/quantize current KV, and copy the
+    // immutable window. This preserves the two original rotary expressions
+    // and the BF16 storage boundary before KV's block-32 quantization.
+    __global__ void V41DraftRotaryTableKernel(__nv_bfloat16 *q, __nv_bfloat16 *kv,
+            const __nv_bfloat16 *window, __nv_bfloat16 *table, V41RopeTable rope,
+            int heads, int tokens, int windowRows, int ropeDim, int startPos,
+            const int *devicePosition, int qBlocks) {
+        constexpr int dim = 512;
+        const int block = blockIdx.x;
+        if (block < qBlocks) {
+            const int idx = block * blockDim.x + threadIdx.x;
+            const int pairs = ropeDim / 2;
+            if (idx >= tokens * heads * pairs) return;
+            const int row = idx / pairs, d = idx % pairs;
+            auto *base = q + (size_t)row * dim + dim - ropeDim + 2 * d;
+            const float pos = (float)((devicePosition ? *devicePosition : startPos) + (long long)(row / heads));
+            const float ang = pos * rope.invFreq[d];
+            const float c = cosf(ang), s = sinf(ang);
+            const float a = V41Load<__nv_bfloat16>(base, 0), b = V41Load<__nv_bfloat16>(base, 1);
+            V41Store<__nv_bfloat16>(base, 0, a * c - b * s);
+            V41Store<__nv_bfloat16>(base, 1, __fmaf_rn(b, c, __fmul_rn(a, s)));
+        } else if (block < qBlocks + tokens) {
+            const int row = block - qBlocks, d = threadIdx.x;
+            auto *base = kv + (size_t)row * dim;
+            float v = V41Load<__nv_bfloat16>(base, d);
+            const float other = __shfl_xor_sync(0xffffffff, v, 1);
+            const int off = dim - ropeDim;
+            if (d >= off) {
+                const int k = d - off;
+                const float pos = (float)((devicePosition ? *devicePosition : startPos) + (long long)row);
+                const float ang = pos * rope.invFreq[k >> 1];
+                const float c = cosf(ang), s = sinf(ang);
+                v = (k & 1) ? (other * s + v * c) : (v * c - other * s);
+            }
+            v = V41StorageRound<__nv_bfloat16>(v);
+            const float scale = V41QuantScaleDev(V41WarpMax(fabsf(v)), 1);
+            v = V41QuantValueDev(v, scale, 1);
+            const auto result = __float2bfloat16_rn(v);
+            base[d] = result;
+            table[(size_t)(windowRows + row) * dim + d] = result;
+        } else {
+            const size_t idx = (size_t)(block - qBlocks - tokens) * blockDim.x + threadIdx.x;
+            if (idx < (size_t)windowRows * (dim / 8))
+                ((uint4*)table)[idx] = ((const uint4*)window)[idx];
+        }
+    }
+
+    constexpr int kKvQuantThreads = 128;
+    template <typename T>
+    __device__ __forceinline__ void V41QuantizeKVRow(const T *src, uint8_t *dst, int dim,
+                                                    int quantMode, int blockSize);
+
+    struct V41DecodeTransformDescriptor {
+        __nv_bfloat16 *input, *window;
+        int rows, dim, position, mode, inverse, quantBlock;
+        uint8_t *packedWindow = nullptr;
+    };
+
+    __device__ __forceinline__ void V41DecodeTransformRow(
+            const V41DecodeTransformDescriptor &item, int row, int d,
+            V41RopeTable rope, int ropeDim, int windowSize) {
+        auto *base = item.input + (size_t)row * item.dim;
+        if (item.packedWindow) {
+            // Reuse the packed-KV encoder's four-warp layout. Other warps
+            // leave the already quantized BF16 input unchanged.
+            if (threadIdx.x < kKvQuantThreads)
+                V41QuantizeKVRow(base, item.packedWindow +
+                    (size_t)(item.position % windowSize) * 528, 512, 1, 32);
+            return;
+        }
+        if (item.window) {
+            item.window[(size_t)(item.position % windowSize) * 512 + d] = base[d];
+            return;
+        }
+        float v = __bfloat162float(base[d]);
+        const float other = __shfl_xor_sync(0xffffffff, v, 1);
+        const int off = item.dim - ropeDim;
+        if (d >= off) {
+            const int k = d - off;
+            const float angle = (float)item.position * rope.invFreq[k >> 1];
+            float c = cosf(angle), s = sinf(angle);
+            if (item.inverse) s = -s;
+            // Match RoPE-only and draft Q: round the sine product before
+            // fusing the cosine product. Reversing them can cross a BF16 tie.
+            if (item.mode == 0 && (k & 1))
+                v = __fmaf_rn(v, c, __fmul_rn(other, s));
+            else
+                v = (k & 1) ? (other * s + v * c) : (v * c - other * s);
+        }
+        v = V41Bf16Round(v);
+        if (item.mode) {
+            float maximum = fabsf(v);
+            if (item.quantBlock == 16) {
+                maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, 8));
+                maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, 4));
+                maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, 2));
+                maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, 1));
+            } else maximum = V41WarpMax(maximum);
+            const float scale = V41QuantScaleDev(maximum, item.mode);
+            v = V41QuantValueDev(v, scale, item.mode);
+        }
+        base[d] = __float2bfloat16_rn(v);
+    }
+
+    template<int STRIDE = 1, int ITEMS = 1>
+    __global__ void V41DecodeTransformsKernel(const V41DecodeTransformDescriptor *items,
+                                               V41RopeTable rope, int ropeDim, int windowSize) {
+        const auto item = items[(blockIdx.y / ITEMS) * STRIDE + blockIdx.y % ITEMS];
+        const int rowsPerBlock = 512 / item.dim;
+        const int row = blockIdx.x * rowsPerBlock + threadIdx.x / item.dim;
+        if (row >= item.rows) return;
+        V41DecodeTransformRow(item, row, threadIdx.x % item.dim, rope, ropeDim, windowSize);
     }
 
     // ---------------- Compress ----------------
@@ -1051,17 +1742,39 @@ namespace {
         out[(uint64_t)idx * dim + d] = __float2bfloat16_rn(normWeight[d] * pooled[d] * rsqrtv);
     }
 
+    struct V41DecodeIndexDescriptor {
+        const __nv_bfloat16 *query, *keys;
+        const float *weights;
+        float *scores, *blockScores;
+        uint8_t *candidates;
+        int32_t *output;
+        int heads, count, width, position, blocks;
+        bool writeCandidates, useCandidates;
+        int *candidateBlocks = nullptr, *candidateCount = nullptr;
+        int candidateBlockSize = 0;
+        const uint8_t *packedKeys = nullptr;
+        int keyMode = 0, keyRowBytes = 0, keyVectorUnpack = 0;
+    };
+
     // ---------------- IndexerScore ----------------
 
     constexpr int kIdxThreads = 128;
 
     // k8 != nullptr 时 key 来自量化缓存行（打包 FP4 或 FP8），逐元素解码后参与点积
-    template <typename QT, typename KT>
+    template <typename QT, typename KT, bool BATCHED = false>
     __global__ void V41IndexerScoreKernel(const QT *q, const float *weights, const KT *k,
                                           int seqlen, int heads, int dim, int m, float *out,
-                                          const uint8_t *k8 = nullptr, int kMode = 1, int kRowBytes = 0) {
+                                          const uint8_t *k8 = nullptr, int kMode = 1, int kRowBytes = 0,
+                                          const V41DecodeIndexDescriptor *items = nullptr) {
+        if constexpr (BATCHED) {
+            const auto &item = items[blockIdx.y];
+            q = item.query; weights = item.weights; k = item.keys; out = item.scores;
+            heads = item.heads; m = item.count; k8 = item.packedKeys;
+            kMode = item.keyMode; kRowBytes = item.keyRowBytes;
+            if (blockIdx.x * kIdxThreads >= m) return;
+        }
         extern __shared__ float qs[];   // heads * dim + heads
-        const int t = blockIdx.y;       // b * seqlen + i
+        const int t = BATCHED ? 0 : blockIdx.y; // descriptor pointers already address this query
         const int b = t / seqlen;
         float *ws = qs + heads * dim;
         for (int i = threadIdx.x; i < heads * dim; i += kIdxThreads) {
@@ -1099,6 +1812,47 @@ namespace {
         out[(uint64_t)t * m + j] = total;
     }
 
+
+    // Eight candidates share decoded keys; heads run in parallel. Each dot
+    // retains the scalar kernel's 128 FP32 FMAs and ordered head reduction.
+    template<typename QT, typename KT, bool BATCHED = false>
+    __global__ void __launch_bounds__(256)
+    V41IndexerScoreSmallBatch(const QT *q, const float *weights, const KT *k,
+            int seqlen, int m, float *out, const uint8_t *packed,
+            int mode, int rowBytes, const V41DecodeIndexDescriptor *items = nullptr) {
+        if constexpr (BATCHED) {
+            const auto &item = items[blockIdx.y];
+            q = item.query; weights = item.weights; k = item.keys; out = item.scores;
+            m = item.count; packed = item.packedKeys; mode = item.keyMode; rowBytes = item.keyRowBytes;
+            if (blockIdx.x * 8 >= m) return;
+        }
+        __shared__ float queries[128][33], keys[128][9], dots[32][9];
+        const int t=BATCHED ? 0 : blockIdx.y, batch=t/seqlen;
+        const int first=blockIdx.x*8, h=threadIdx.x/8, c=threadIdx.x%8;
+        for (int i=threadIdx.x; i<32*128; i+=256)
+            queries[i%128][i/128]=V41Load<QT>(q, size_t(t)*32*128+i);
+        for (int i=threadIdx.x; i<8*128; i+=256) {
+            const int j=first+i/128, d=i%128;
+            keys[d][i/128]=j<m ? (packed
+                ? V41LoadKvRow(packed+(size_t(batch)*m+j)*rowBytes,128,d,mode)
+                : V41Load<KT>(k,(size_t(batch)*m+j)*128+d)) : 0.f;
+        }
+        __syncthreads();
+        float dot=0.f;
+        #pragma unroll 4
+        for (int d=0; d<128; ++d) dot += queries[d][h]*keys[d][c];
+        dots[h][c]=dot;
+        __syncthreads();
+        if (threadIdx.x<8 && first+c<m) {
+            float total=0.f;
+            #pragma unroll
+            for (int head=0; head<32; ++head)
+                total += fmaxf(dots[head][c],0.f)*weights[size_t(t)*32+head];
+            out[size_t(t)*m+first+c]=total;
+        }
+    }
+
+    #include "deepseekv41-prefill-indexer.cuh"
 
     // ---------------- mma / ldmatrix 内联汇编封装（SM80+） ----------------
 
@@ -1303,49 +2057,188 @@ namespace {
 #endif
     }
 
+
+    // Preserve every selected block, including threshold ties. Unlike a fixed
+    // top-block budget this list cannot silently drop valid candidates.
+    // Stable compaction needs one CTA scan when each thread owns an ordered
+    // contiguous span, instead of one CTA scan for every 256 mask bytes.
+    __global__ void V41CompactIndexCandidates(V41DecodeIndexDescriptor *items, int blockSize, int ratio) {
+        using Scan = cub::BlockScan<int, 256>;
+        __shared__ typename Scan::TempStorage storage;
+        const auto item = items[blockIdx.x];
+        const int visible = min(item.count, (item.position + 1) / ratio);
+        if (visible <= 16384) {
+            if (threadIdx.x == 0) *item.candidateCount = -1;
+            return;
+        }
+        const int blocks = min(item.blocks, (visible + blockSize - 1) / blockSize);
+        const int span = ((blocks + 255) / 256 + 3) & ~3;
+        const int first = threadIdx.x * span, end = min(blocks, first + span);
+        const bool aligned = (reinterpret_cast<uintptr_t>(item.candidates) & 3) == 0;
+        int local = 0, j = first;
+        if (aligned) {
+            for (; j + 4 <= end; j += 4) {
+                const unsigned mask = *reinterpret_cast<const unsigned *>(item.candidates + j);
+                local += __popc(__vsetne4(mask, 0));
+            }
+        }
+        for (; j < end; ++j) local += item.candidates[j] != 0;
+        int before, total;
+        Scan(storage).ExclusiveSum(local, before, total);
+        if (threadIdx.x == 0) *item.candidateCount = total * blockSize >= visible / 2 ? -1 : total;
+        j = first;
+        if (aligned) {
+            for (; j + 4 <= end; j += 4) {
+                const unsigned mask = *reinterpret_cast<const unsigned *>(item.candidates + j);
+                if (mask) {
+    #pragma unroll
+                    for (int d = 0; d < 4; ++d)
+                        if ((mask >> (d * 8)) & 255) item.candidateBlocks[before++] = j + d;
+                }
+            }
+        }
+        for (; j < end; ++j)
+            if (item.candidates[j]) item.candidateBlocks[before++] = j;
+    }
+
     // Decode uses heads as the MMA rows instead of padding one token to the
     // prefill kernel's 64 rows. Keep the dot-product and ordered head-sum
     // operations unchanged; the prefill kernel remains the general fallback.
+    __device__ __forceinline__ void V41CopyAsync16(void *dst, const void *src, bool valid);
+    template <bool BATCHED = false, bool PERSISTENT = false, bool MULTIROW = false, bool SPARSE = false, bool PREFETCH = false, bool BLOCK_MAX = false>
     __global__ void __launch_bounds__(256)
     V41IndexerScoreDecodeMmaKernel(const __nv_bfloat16 *q, const float *weights,
                                    const __nv_bfloat16 *k, int heads, int m,
                                    int ratio, int startPos, float *out,
-                                   const uint8_t *k8, int kMode, int kRowBytes, int vecUnpack) {
+                                   const uint8_t *k8, int kMode, int kRowBytes, int vecUnpack,
+                                   const V41DecodeIndexDescriptor *items = nullptr, int queryRows = 1) {
 #if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
-        __shared__ __nv_bfloat16 ks[64][136];
-        __shared__ __nv_bfloat16 qs[16][136];
+        __shared__ __nv_bfloat16 ks[PREFETCH ? 2 : 1][64][136];
+        __shared__ __nv_bfloat16 qs[PERSISTENT ? 32 : 16][136];
         __shared__ float scores[16][64];
-        const int b = blockIdx.y, j0 = blockIdx.x * 64;
+        int b = blockIdx.y;
+        const int *candidateBlocks = nullptr;
+        int candidateCount = 0, candidateBlockSize = 0, scoreBlocks = 0;
+        float *blockScores = nullptr;
+        if (BATCHED) {
+            const auto item = items[b];
+            q = item.query; k = item.keys; weights = item.weights; out = item.scores;
+            k8 = item.packedKeys; kMode = item.keyMode; kRowBytes = item.keyRowBytes;
+            vecUnpack = item.keyVectorUnpack;
+            heads = item.heads; m = item.count; startPos = item.position; b = 0;
+            if constexpr (BLOCK_MAX) {
+                blockScores = item.blockScores; scoreBlocks = item.blocks;
+                candidateBlockSize = item.candidateBlockSize;
+            }
+            if constexpr (PERSISTENT && SPARSE) {
+                if (item.useCandidates && item.candidateBlocks && *item.candidateCount >= 0) {
+                    candidateBlocks = item.candidateBlocks;
+                    candidateCount = *item.candidateCount;
+                    candidateBlockSize = item.candidateBlockSize;
+                }
+            }
+        } else if constexpr (MULTIROW) {
+            // Each query keeps decode's head-wise MMA and accumulation order.
+            // Keys are shared by rows of the same request, not across requests.
+            const int request = b / queryRows, row = b % queryRows;
+            q += (size_t)b * heads * 128;
+            weights += (size_t)b * heads;
+            out += (size_t)b * m;
+            if (k) k += (size_t)request * m * 128;
+            if (k8) k8 += (size_t)request * m * kRowBytes;
+            startPos += row;
+            b = 0;
+        }
         const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
         const int visible = ratio > 0 ? min(m, (startPos + 1) / ratio) : m;
-        if (j0 >= visible) {
+        const int end = candidateBlocks ? candidateCount * candidateBlockSize :
+            PERSISTENT ? visible : (int)(blockIdx.x + 1) * 64;
+        auto keyAt = [&](int offset) {
+            return candidateBlocks ? (offset < end ? candidateBlocks[offset / candidateBlockSize] *
+                candidateBlockSize + offset % candidateBlockSize : m) : offset;
+        };
+        if constexpr (BLOCK_MAX) {
+            // Verifier rows share the full chunk capacity but have distinct
+            // causal ends. Do not expose stale scores from future blocks.
+            if (blockIdx.x == 0)
+                for (int b = (visible + candidateBlockSize - 1) / candidateBlockSize + tid;
+                     b < scoreBlocks; b += 256) blockScores[b] = -INFINITY;
+        }
+        // Persistent CTAs visit many key tiles with the same query. Retain
+        // both 16-head groups in shared memory without changing MMA or the
+        // ordered FP32 head accumulation. Larger head counts keep streaming.
+        const bool cacheQuery = PERSISTENT && heads <= 32;
+        if constexpr (PERSISTENT) {
+            if (blockIdx.x * 64 >= end) return;
+            if (cacheQuery) {
+                for (int v = tid; v < ((heads + 15) / 16) * 256; v += 256)
+                    *((float4 *)&qs[v / 16][(v % 16) * 8]) = v / 16 < heads
+                        ? *((const float4 *)(q + ((uint64_t)b * heads + v / 16) * 128 + (v % 16) * 8))
+                        : make_float4(0, 0, 0, 0);
+                __syncthreads();
+            }
+        }
+        const bool pipeline = PREFETCH && k8 == nullptr && end > 16384;
+        int stage = 0;
+        auto prefetchKeys = [&](int tile, int buffer) {
+            for (int v = tid; v < 64 * 16; v += 256) {
+                const int j = v / 16, d = (v % 16) * 8, key = keyAt(tile + j);
+                const bool valid = key < m;
+                V41CopyAsync16(&ks[buffer][j][d],
+                    k + ((uint64_t)b * m + (valid ? key : 0)) * 128 + d, valid);
+            }
+        };
+        if constexpr (PREFETCH) {
+            if (pipeline) {
+                prefetchKeys(blockIdx.x * 64, 0);
+                asm volatile("cp.async.commit_group;" ::: "memory");
+            }
+        }
+        for (int j0 = blockIdx.x * 64; j0 < end; j0 += gridDim.x * 64) {
+        if (!candidateBlocks && j0 >= visible) {
             if (tid < 64 && j0 + tid < m) out[(uint64_t)b * m + j0 + tid] = -INFINITY;
             return;
         }
-        for (int v = tid; v < 64 * 16; v += 256) {
-            const int j = v / 16, d = (v % 16) * 8;
-            if (j0 + j >= m) {
-                *((float4*)&ks[j][d]) = make_float4(0, 0, 0, 0);
-            } else if (k8 != nullptr) {
-                const uint8_t *row = k8 + ((uint64_t)b * m + j0 + j) * kRowBytes;
-                if (vecUnpack) V41LoadKvRow8Bf16(row, 128, d, kMode, &ks[j][d]);
-                else {
-#pragma unroll
-                    for (int e = 0; e < 8; ++e)
-                        ks[j][d + e] = __float2bfloat16_rn(V41LoadKvRow(row, 128, d + e, kMode));
+        if constexpr (PREFETCH) {
+            if (pipeline) {
+                asm volatile("cp.async.wait_group 0;" ::: "memory");
+                __syncthreads();
+                const int next = j0 + gridDim.x * 64;
+                if (next < end) {
+                    prefetchKeys(next, stage ^ 1);
+                    asm volatile("cp.async.commit_group;" ::: "memory");
                 }
-            } else {
-                *((float4*)&ks[j][d]) = *((const float4*)(k + ((uint64_t)b * m + j0 + j) * 128 + d));
+            }
+        }
+        if (!pipeline) {
+            for (int v = tid; v < 64 * 16; v += 256) {
+                const int j = v / 16, d = (v % 16) * 8;
+                const int key = keyAt(j0 + j);
+                if (key >= m) {
+                    *((float4*)&ks[stage][j][d]) = make_float4(0, 0, 0, 0);
+                } else if (k8 != nullptr) {
+                    const uint8_t *row = k8 + ((uint64_t)b * m + key) * kRowBytes;
+                    if (vecUnpack) V41LoadKvRow8Bf16(row, 128, d, kMode, &ks[stage][j][d]);
+                    else {
+#pragma unroll
+                        for (int e = 0; e < 8; ++e)
+                            ks[stage][j][d + e] = __float2bfloat16_rn(V41LoadKvRow(row, 128, d + e, kMode));
+                    }
+                } else {
+                    *((float4*)&ks[stage][j][d]) = *((const float4*)(k + ((uint64_t)b * m + key) * 128 + d));
+                }
             }
         }
         float total = 0.0f;
         for (int h0 = 0; h0 < heads; h0 += 16) {
             __syncthreads();
             const int h = tid / 16, d = (tid % 16) * 8;
-            *((float4*)&qs[h][d]) = h0 + h < heads
-                ? *((const float4*)(q + ((uint64_t)b * heads + h0 + h) * 128 + d))
-                : make_float4(0, 0, 0, 0);
-            __syncthreads();
+            if (!cacheQuery) {
+                *((float4*)&qs[h][d]) = h0 + h < heads
+                    ? *((const float4*)(q + ((uint64_t)b * heads + h0 + h) * 128 + d))
+                    : make_float4(0, 0, 0, 0);
+                __syncthreads();
+            }
             float acc[4] = {0, 0, 0, 0};
             const int ar = ((lane >> 3) & 1) * 8 + (lane & 7);
             const int ac = (lane >> 4) * 8;
@@ -1354,8 +2247,8 @@ namespace {
 #pragma unroll
             for (int kk = 0; kk < 128; kk += 16) {
                 uint32_t a[4], bb[2];
-                V41LdmX4(a, &qs[ar][kk + ac]);
-                V41LdmX2(bb, &ks[br][kk + bc]);
+                V41LdmX4(a, &qs[(cacheQuery ? h0 : 0) + ar][kk + ac]);
+                V41LdmX2(bb, &ks[stage][br][kk + bc]);
                 V41MmaBf16(acc, a, bb);
             }
             const int row = lane >> 2, col = warp * 8 + (lane & 3) * 2;
@@ -1367,8 +2260,138 @@ namespace {
                     total += fmaxf(scores[h][tid], 0.0f) * weights[(uint64_t)b * heads + h0 + h];
             }
         }
-        if (tid < 64 && j0 + tid < m) out[(uint64_t)b * m + j0 + tid] = total;
+        if (tid < 64) {
+            const int key = keyAt(j0 + tid);
+            if (key < m) out[(uint64_t)b * m + key] = total;
+        }
+        if constexpr (BLOCK_MAX) {
+            float maximum = tid < 64 && j0 + tid < visible ? fmaxf(-INFINITY, total) : -INFINITY;
+            for (int offset = candidateBlockSize / 2; offset; offset /= 2)
+                maximum = fmaxf(maximum, __shfl_down_sync(0xffffffffu, maximum, offset, candidateBlockSize));
+            if (tid < 64 && tid % candidateBlockSize == 0 && j0 + tid < visible) {
+                const int block = (j0 + tid) / candidateBlockSize;
+                // The newest causal block is pinned in the original algorithm.
+                blockScores[block] = block == (visible - 1) / candidateBlockSize ? INFINITY : maximum;
+            }
+        }
+        if constexpr (PERSISTENT) __syncthreads();
+        if constexpr (PREFETCH) if (pipeline) stage ^= 1;
+        }
 #endif
+    }
+
+    // BF16 verification queries share old index keys. Keep each row's MMA and
+    // ordered FP32 head reduction, while loading each 64-key tile once per pair.
+    struct V41PairedIndexShared {
+        __nv_bfloat16 keys[64][136];
+        __nv_bfloat16 queries[2][32][136];
+        float scores[16][64];
+        // Reused by every key tile; preserve the FP32 weights exactly.
+        float weights[2][32];
+    };
+    template<bool BLOCK_MAX = false, int THREADS = 256>
+    __global__ void __launch_bounds__(THREADS)
+    V41IndexerScorePairKernel(const V41DecodeIndexDescriptor *items, int rows, int ratio) {
+        static_assert(THREADS == 128 || THREADS == 256, "paired index score supports 128 or 256 threads");
+    #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        constexpr int tilesPerWarp = 64 / (THREADS / 32) / 8;
+        extern __shared__ __align__(16) unsigned char storage[];
+        auto &sh = *reinterpret_cast<V41PairedIndexShared *>(storage);
+        const int first = blockIdx.y * 2, nr = min(2, rows - first);
+        const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+        const auto shared = items[first];
+        const auto last = items[first + nr - 1];
+        const int end = min(last.count, (last.position + 1) / ratio);
+        for (int r = 0; r < nr; ++r) {
+            const auto item = items[first + r];
+            if constexpr (BLOCK_MAX) {
+                const int visible = min(item.count, (item.position + 1) / ratio);
+                if (blockIdx.x == 0)
+                    for (int b = (visible + item.candidateBlockSize - 1) / item.candidateBlockSize + tid;
+                         b < item.blocks; b += THREADS) item.blockScores[b] = -INFINITY;
+            }
+        }
+        if (blockIdx.x * 64 >= end) return;
+        for (int r = 0; r < nr; ++r) {
+            const auto item = items[first + r];
+            if (tid < item.heads) sh.weights[r][tid] = item.weights[tid];
+            for (int v = tid; v < ((item.heads + 15) / 16) * 256; v += THREADS)
+                *reinterpret_cast<float4 *>(&sh.queries[r][v / 16][v % 16 * 8]) = v / 16 < item.heads
+                    ? *reinterpret_cast<const float4 *>(item.query + v / 16 * 128 + v % 16 * 8)
+                    : make_float4(0, 0, 0, 0);
+        }
+        auto loadKeys = [&](int tile) {
+            for (int v = tid; v < 64 * 16; v += THREADS) {
+                const int key = tile + v / 16, d = v % 16 * 8;
+                const bool valid = key < last.count;
+                auto *dst = &sh.keys[v / 16][d];
+                const auto *src = shared.keys + (size_t)(valid ? key : 0) * 128 + d;
+                *reinterpret_cast<float4 *>(dst) = valid
+                    ? *reinterpret_cast<const float4 *>(src) : make_float4(0, 0, 0, 0);
+            }
+        };
+        for (int tile = blockIdx.x * 64; tile < end; tile += gridDim.x * 64) {
+            loadKeys(tile);
+            __syncthreads();
+            for (int r = 0; r < nr; ++r) {
+                const auto item = items[first + r];
+                const int visible = min(item.count, (item.position + 1) / ratio);
+                if (tile >= visible) continue;
+                float total = 0.f;
+                for (int h0 = 0; h0 < item.heads; h0 += 16) {
+                    float acc[tilesPerWarp][4] = {};
+                    const int ar = ((lane >> 3) & 1) * 8 + (lane & 7), ac = (lane >> 4) * 8;
+                    const int bc = ((lane >> 3) & 1) * 8;
+    #pragma unroll
+                    for (int kk = 0; kk < 128; kk += 16) {
+                        uint32_t a[4];
+                        V41LdmX4(a, &sh.queries[r][h0 + ar][kk + ac]);
+    #pragma unroll
+                        for (int u = 0; u < tilesPerWarp; ++u) {
+                            uint32_t b[2];
+                            V41LdmX2(b, &sh.keys[(warp * tilesPerWarp + u) * 8 + (lane & 7)][kk + bc]);
+                            V41MmaBf16(acc[u], a, b);
+                        }
+                    }
+    #pragma unroll
+                    for (int u = 0; u < tilesPerWarp; ++u) {
+                        const int row = lane >> 2, col = (warp * tilesPerWarp + u) * 8 + (lane & 3) * 2;
+                        sh.scores[row][col] = acc[u][0]; sh.scores[row][col + 1] = acc[u][1];
+                        sh.scores[row + 8][col] = acc[u][2]; sh.scores[row + 8][col + 1] = acc[u][3];
+                    }
+                    __syncthreads();
+                    if (tid < 64)
+                        for (int h = 0; h < min(16, item.heads - h0); ++h)
+                            total += fmaxf(sh.scores[h][tid], 0.f) * sh.weights[r][h0 + h];
+                    __syncthreads();
+                }
+                if (tid < 64 && tile + tid < item.count) item.scores[tile + tid] = total;
+                if constexpr (BLOCK_MAX) {
+                    const int size = item.candidateBlockSize;
+                    float maximum = tid < 64 && tile + tid < visible ? fmaxf(-INFINITY, total) : -INFINITY;
+                    for (int offset = size / 2; offset; offset /= 2)
+                        maximum = fmaxf(maximum, __shfl_down_sync(0xffffffffu, maximum, offset, size));
+                    if (tid < 64 && tid % size == 0 && tile + tid < visible) {
+                        const int block = (tile + tid) / size;
+                        item.blockScores[block] = block == (visible - 1) / size ? INFINITY : maximum;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    #endif
+    }
+
+    template<int THREADS>
+    void V41LaunchIndexerScorePair(const V41DecodeIndexDescriptor *items, int rows, int ratio, bool blockMax) {
+        const dim3 grid(THREADS == 128 ? 256 : 128, (rows + 1) / 2);
+        if (blockMax) {
+            V41IndexerScorePairKernel<true, THREADS><<<grid, THREADS,
+                sizeof(V41PairedIndexShared), cudaStreamPerThread>>>(items, rows, ratio);
+        } else {
+            V41IndexerScorePairKernel<false, THREADS><<<grid, THREADS,
+                sizeof(V41PairedIndexShared), cudaStreamPerThread>>>(items, rows, ratio);
+        }
     }
 
     // ---------------- radix select（k-th largest） ----------------
@@ -1380,8 +2403,25 @@ namespace {
 
     constexpr int kSelThreads = 256;
 
+    // Combine equal-bin updates within each warp. Radix passes over positive
+    // scores often put an entire warp into one exponent bin; one integer
+    // atomic preserves the exact count without serializing all 32 lanes.
+    __device__ __forceinline__ void V41HistogramIncrement(unsigned *hist, unsigned bin, bool aggregate = true) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        if (aggregate) {
+            const unsigned peers = __match_any_sync(__activemask(), bin);
+            if ((threadIdx.x & 31) == __ffs(peers) - 1)
+                atomicAdd(hist + bin, (unsigned)__popc(peers));
+        } else {
+            atomicAdd(hist + bin, 1u);
+        }
+#else
+        atomicAdd(hist + bin, 1u);
+#endif
+    }
+
     // 返回第 k 大的 key（keys 由 getKey(i) 给出，i in [0, n)）。若 n <= k，返回 0。
-    template <typename GetKey>
+    template <int THREADS = kSelThreads, typename GetKey>
     __device__ unsigned V41RadixSelect(int n, int k, GetKey getKey, unsigned *hist /* shared, 16 */) {
         unsigned prefix = 0;
         int remaining = k;
@@ -1391,7 +2431,7 @@ namespace {
             }
             __syncthreads();
             unsigned mask = shift == 28 ? 0u : (0xffffffffu << (shift + 4));
-            for (int i = threadIdx.x; i < n; i += kSelThreads) {
+            for (int i = threadIdx.x; i < n; i += THREADS) {
                 unsigned key = getKey(i);
                 if ((key & mask) == prefix) {
                     atomicAdd(&hist[(key >> shift) & 15], 1u);
@@ -1426,9 +2466,18 @@ namespace {
 
     // ---------------- CandidateBlocks ----------------
 
+    template <bool BATCHED = false>
     __global__ void V41BlockScoreKernel(const float *score, int seqlen, int m, int blockSize, int numBlocks,
-                                        int ratio, int startPos, float *blockScore) {
-        const int t = blockIdx.x;
+                                        int ratio, int startPos, float *blockScore,
+                                        const V41DecodeIndexDescriptor *items = nullptr) {
+        int t = blockIdx.x;
+        if (BATCHED) {
+            const auto item = items[t];
+            if (!item.writeCandidates) return;
+            score = item.scores; blockScore = item.blockScores;
+            m = item.count; numBlocks = item.blocks; startPos = item.position;
+            seqlen = 1; t = 0;
+        }
         const int i = t % seqlen;
         const int visible = min(m, (startPos + i + 1) / ratio);
         const float *row = score + (uint64_t)t * m;
@@ -1448,30 +2497,61 @@ namespace {
         }
     }
 
-    __global__ void V41CandidateSelectKernel(const float *blockScore, int numBlocks, int topkBlocks, uint8_t *mask) {
-        const int t = blockIdx.x;
+    // Byte radix and warp-aggregated integer counts preserve the exact FP32
+    // threshold, including all boundary ties, without eight full rescans.
+    template <int THREADS>
+    __device__ unsigned V41CandidateThreshold(const float *values, int n, int keep) {
+        using Scan = cub::BlockScan<int, THREADS>;
+        __shared__ typename Scan::TempStorage scan;
+        __shared__ unsigned bins[256], selected[2];
+        unsigned prefix = 0;
+        int remaining = keep;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            if (threadIdx.x < 256) bins[threadIdx.x] = 0;
+            __syncthreads();
+            const unsigned mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+            for (int i = threadIdx.x; i < n; i += THREADS) {
+                const unsigned key = V41FloatKey(values[i]);
+                if ((key & mask) == prefix) V41HistogramIncrement(bins, (key >> shift) & 255);
+            }
+            __syncthreads();
+            const int count = threadIdx.x < 256 ? bins[threadIdx.x] : 0;
+            int before = 0, total = 0;
+            Scan(scan).ExclusiveSum(count, before, total);
+            const int greater = total - before - count;
+            if (count > 0 && remaining > greater && remaining <= greater + count) {
+                selected[0] = threadIdx.x;
+                selected[1] = remaining - greater;
+            }
+            __syncthreads();
+            prefix |= selected[0] << shift;
+            remaining = selected[1];
+            __syncthreads();
+        }
+        return prefix;
+    }
+
+    template <bool BATCHED = false, int THREADS = kSelThreads>
+    __global__ void __launch_bounds__(THREADS) V41CandidateSelectKernel(const float *blockScore, int numBlocks, int topkBlocks, uint8_t *mask,
+                                               const V41DecodeIndexDescriptor *items = nullptr) {
+        int t = blockIdx.x;
+        if (BATCHED) {
+            const auto item = items[t];
+            if (!item.writeCandidates) return;
+            blockScore = item.blockScores; numBlocks = item.blocks; mask = item.candidates; t = 0;
+        }
         const float *brow = blockScore + (uint64_t)t * numBlocks;
         uint8_t *mrow = mask + (uint64_t)t * numBlocks;
         __shared__ unsigned hist[16];
         int keep = min(topkBlocks, numBlocks);
-        unsigned threshold = V41RadixSelect(numBlocks, keep,
-            [&](int i) { return V41FloatKey(brow[i]); }, hist);
+        unsigned threshold = numBlocks >= 4096 && keep > 0
+            ? V41CandidateThreshold<THREADS>(brow, numBlocks, keep)
+            : V41RadixSelect<THREADS>(numBlocks, keep, [&](int i) { return V41FloatKey(brow[i]); }, hist);
         const unsigned negInf = V41FloatKey(-INFINITY);
-        // 严格大于的全部保留，等于阈值的按预算保留（顺序无关紧要，候选掩码只需数量约束）
-        for (int i = threadIdx.x; i < numBlocks; i += kSelThreads) {
-            unsigned key = V41FloatKey(brow[i]);
-            uint8_t v = 0;
-            if (key > threshold && key > negInf) {
-                v = 1;
-            }
-            mrow[i] = v;
-        }
-        __syncthreads();
-        for (int i = threadIdx.x; i < numBlocks; i += kSelThreads) {
-            unsigned key = V41FloatKey(brow[i]);
-            if (key == threshold && key > negInf) {
-                mrow[i] = 1;   // 阈值上的块全部保留（可能略多于 topkBlocks，只放宽候选范围）
-            }
+        // All threshold ties remain eligible, even if more than topkBlocks.
+        for (int i = threadIdx.x; i < numBlocks; i += THREADS) {
+            const unsigned key = V41FloatKey(brow[i]);
+            mrow[i] = key >= threshold && key > negInf;
         }
     }
 
@@ -1579,36 +2659,133 @@ namespace {
     //      第 1 趟顺带把落在选中桶里的 key 压缩进共享内存，后 3 趟只扫这几百个 key；
     //   3. 「严格大于阈值的个数」不再单独扫一趟：radix select 结束时的 remaining
     //      恰好是需要从等于阈值的元素里取的个数（tieBudget）；
-    //   4. 写出阶段把两次 BlockScan 合成一次（greater / tie 的前缀和打包进一个 int），
+    //   4. 写出阶段：各 warp 独立扫描连续区间，warp 间只做一次前缀和，
     //      输出位置 = 前面 greater 的个数 + min(tieBudget, 前面 tie 的个数)。
     //
     // 共享内存里的候选块下标由 candList（动态共享内存）承载，listCap == 0 表示不压缩。
     constexpr int kTopKSurvivorCap = 1024;
 
-    __global__ void V41TopKKernel(const float *score, const uint8_t *candidates, int seqlen, int m,
+    // Exact two-level selection: each contiguous shard retains at most K
+    // indices, then a second selection merges them. Shards and local outputs
+    // are index ordered, so equal-score tie breaking remains global-index order.
+    constexpr int kTopKShardKeys = 8192;
+    constexpr int kTopKParallelMinKeys = 2 * kTopKShardKeys;
+
+    constexpr int kTopKCoarseBins = 1024;
+    constexpr int kTopKCoarseStride = kTopKCoarseBins + 1;
+    constexpr int kTopKCompactCapacity = 8192;
+
+    struct V41TopKWorkspace {
+        int *histograms = nullptr, *counts = nullptr, *offsets = nullptr;
+        bool global = false, compactCandidates = false;
+        float *scores = nullptr;
+        int32_t *indices = nullptr;
+        uint8_t *valid = nullptr;
+        int parts = 0, width = 0, shardSize = 0;
+
+        size_t Bytes(int rows) const {
+            return (size_t)rows * parts * width *
+                (sizeof(float) + sizeof(int32_t) + sizeof(uint8_t)) +
+                (global ? (size_t)rows * (parts * kTopKCoarseStride + parts + 2) * sizeof(int) :
+                 compactCandidates ? (size_t)rows * sizeof(int) : 0);
+        }
+    };
+    V41TopKWorkspace V41TopKLayout(void *memory, int rows, int keys, int width, int blockSize, bool global = false, bool compactCandidates = false) {
+        V41TopKWorkspace w;
+        w.compactCandidates = compactCandidates;
+        w.global = global;
+        w.shardSize = ((kTopKShardKeys + blockSize - 1) / blockSize) * blockSize;
+        w.parts = (keys + w.shardSize - 1) / w.shardSize;
+        w.width = width;
+        if (memory) {
+            const size_t count = (size_t)rows * w.parts * width;
+            w.scores = static_cast<float *>(memory);
+            w.indices = reinterpret_cast<int32_t *>(w.scores + count);
+            w.valid = reinterpret_cast<uint8_t *>(w.indices + count);
+            if (global) {
+                w.histograms = reinterpret_cast<int *>(w.valid + count);
+                w.counts = w.histograms + (size_t)rows * w.parts * kTopKCoarseStride;
+                w.offsets = w.counts + rows;
+            } else if (compactCandidates) {
+                w.counts = reinterpret_cast<int *>(w.valid + count);
+            }
+        }
+        return w;
+    }
+
+    struct V41TopKCounts { int greater, tie; };
+    struct V41TopKAddCounts {
+        __device__ V41TopKCounts operator()(V41TopKCounts a, V41TopKCounts b) const {
+            return {a.greater + b.greater, a.tie + b.tie};
+        }
+    };
+
+    template <bool BATCHED = false, int LEVEL = 0, int THREADS = kSelThreads>
+    __device__ void V41TopKSelect(const float *score, const uint8_t *candidates, int seqlen, int m,
                                   int numBlocks, int blockSize, int blockShift, int width,
-                                  int ratio, int startPos, int listCap, int32_t *out) {
-        typedef cub::BlockScan<int, kSelThreads> BlockScan;
+                                  int ratio, int startPos, int listCap, int32_t *out,
+                                  const V41DecodeIndexDescriptor *items, V41TopKWorkspace workspace) {
+        typedef cub::BlockScan<int, THREADS> BlockScan;
         __shared__ typename BlockScan::TempStorage scanStorage;
         __shared__ unsigned hist[256];
         __shared__ unsigned survivors[kTopKSurvivorCap];
         __shared__ int meta[4];             // 0: digit, 1: remaining, 2: 候选块个数
         extern __shared__ int candList[];
 
-        const int t = blockIdx.x;
+        int t = LEVEL == 1 ? blockIdx.y : blockIdx.x;
+        const int requestRow = t;
+        if (BATCHED) {
+            const auto item = items[t];
+            score = item.scores; candidates = item.useCandidates ? item.candidates : nullptr;
+            m = item.count; numBlocks = item.blocks; width = item.width;
+            startPos = item.position; out = item.output; seqlen = 1; t = 0;
+            listCap = candidates ? min(numBlocks, listCap) : 0;
+        }
         const int i = t % seqlen;
-        const int visible = min(m, (startPos + i + 1) / ratio);
+        int visible = min(m, (startPos + i + 1) / ratio);
         const float *row = score + (uint64_t)t * m;
         const uint8_t *cand = candidates == nullptr ? nullptr : candidates + (uint64_t)t * numBlocks;
         int32_t *orow = out + (uint64_t)t * width;
         const unsigned negInf = V41FloatKey(-INFINITY);
+        const bool hierarchical = LEVEL && visible > kTopKParallelMinKeys;
+        int shardOffset = 0;
+        size_t partialBase = (size_t)requestRow * workspace.parts * workspace.width;
+        if constexpr (LEVEL == 1) {
+            if (!hierarchical) {
+                if (blockIdx.x != 0) return;
+            } else {
+                shardOffset = blockIdx.x * workspace.shardSize;
+                if (shardOffset >= visible) return;
+                const int firstBlock = shardOffset / blockSize;
+                row += shardOffset;
+                if (cand) cand += firstBlock;
+                visible = min(visible - shardOffset, workspace.shardSize);
+                numBlocks = max(0, min(numBlocks - firstBlock,
+                    (visible + blockSize - 1) / blockSize));
+                listCap = min(listCap, numBlocks);
+                partialBase += (size_t)blockIdx.x * workspace.width;
+                orow = workspace.indices + partialBase;
+            }
+        } else if constexpr (LEVEL == 2) {
+            if (!hierarchical) return;
+            const int parts = (visible + workspace.shardSize - 1) / workspace.shardSize;
+            row = workspace.scores + partialBase;
+            cand = workspace.valid + partialBase;
+            visible = parts * workspace.width;
+            if (workspace.counts && workspace.counts[requestRow] >= 0) {
+                visible = workspace.counts[requestRow];
+                cand = nullptr;
+            }
+            numBlocks = visible;
+            blockSize = 1; blockShift = 0; listCap = 0;
+        }
 
         // ---- 候选块下标的升序压缩 ----
         const bool canCompact = cand != nullptr && listCap > 0 && blockShift >= 0;
         int nCandBlocks = 0;
         if (canCompact) {
             int running = 0;
-            for (int st = 0; st < numBlocks; st += kSelThreads) {
+            for (int st = 0; st < numBlocks; st += THREADS) {
                 const int blk = st + threadIdx.x;
                 const int keepIt = (blk < numBlocks && cand[blk] != 0 && (blk << blockShift) < visible) ? 1 : 0;
                 int rank = 0, tot = 0;
@@ -1631,16 +2808,16 @@ namespace {
                            ((j) / blockSize < numBlocks && cand[(j) / blockSize] != 0)))
 
         // ---- 第 1 趟：全量直方图（高 8 bit），同时得到可用元素总数 ----
-        hist[threadIdx.x] = 0;
+        if (threadIdx.x < 256) hist[threadIdx.x] = 0;
         __syncthreads();
-        for (int p = threadIdx.x; p < nDomain; p += kSelThreads) {
+        for (int p = threadIdx.x; p < nDomain; p += THREADS) {
             const int j = V41_TOPK_INDEX(p);
             if (V41_TOPK_OK(j)) {
-                atomicAdd(&hist[V41FloatKey(row[j]) >> 24], 1u);
+                V41HistogramIncrement(hist, V41FloatKey(row[j]) >> 24, nDomain >= 8192);
             }
         }
         __syncthreads();
-        int binCount = (int)hist[threadIdx.x], binPrefix = 0, total = 0;
+        int binCount = threadIdx.x < 256 ? (int)hist[threadIdx.x] : 0, binPrefix = 0, total = 0;
         BlockScan(scanStorage).ExclusiveSum(binCount, binPrefix, total);
         __syncthreads();
 
@@ -1649,22 +2826,17 @@ namespace {
         int tieBudget = 0;
         const bool selectAll = total <= width;
         if (!selectAll) {
-            if (threadIdx.x == 0) {
-                int cnt = width, digit = 255;
-                for (; digit >= 0; digit--) {
-                    const int c = (int)hist[digit];
-                    if (cnt <= c) {
-                        break;
-                    }
-                    cnt -= c;
-                }
-                if (digit < 0) {
-                    digit = 0;
-                }
-                meta[0] = digit;
-                meta[1] = cnt;
-                meta[2] = (int)hist[digit];
+
+            // Each thread owns one radix bin. The block prefix already tells
+            // us how many keys are greater, so the winning bin needs no serial
+            // scan over all 256 bins on thread zero.
+            const int greater = total - binPrefix - binCount;
+            if (binCount > 0 && width > greater && width <= greater + binCount) {
+                meta[0] = threadIdx.x;
+                meta[1] = width - greater;
+                meta[2] = binCount;
             }
+
             __syncthreads();
             int digit = meta[0];
             int remaining = meta[1];
@@ -1678,7 +2850,7 @@ namespace {
                     meta[3] = 0;
                 }
                 __syncthreads();
-                for (int p = threadIdx.x; p < nDomain; p += kSelThreads) {
+                for (int p = threadIdx.x; p < nDomain; p += THREADS) {
                     const int j = V41_TOPK_INDEX(p);
                     if (V41_TOPK_OK(j)) {
                         const unsigned key = V41FloatKey(row[j]);
@@ -1693,43 +2865,39 @@ namespace {
                 __syncthreads();
             }
             for (int shift = 16; shift >= 0; shift -= 8) {
-                hist[threadIdx.x] = 0;
+                if (threadIdx.x < 256) hist[threadIdx.x] = 0;
                 __syncthreads();
                 const unsigned mask = 0xffffffffu << (shift + 8);
                 if (useShared) {
-                    for (int s = threadIdx.x; s < survivorCount; s += kSelThreads) {
+                    for (int s = threadIdx.x; s < survivorCount; s += THREADS) {
                         const unsigned key = survivors[s];
                         if ((key & mask) == prefix) {
-                            atomicAdd(&hist[(key >> shift) & 255], 1u);
+                            V41HistogramIncrement(hist, (key >> shift) & 255, nDomain >= 8192);
                         }
                     }
                 } else {
-                    for (int p = threadIdx.x; p < nDomain; p += kSelThreads) {
+                    for (int p = threadIdx.x; p < nDomain; p += THREADS) {
                         const int j = V41_TOPK_INDEX(p);
                         if (V41_TOPK_OK(j)) {
                             const unsigned key = V41FloatKey(row[j]);
                             if ((key & mask) == prefix) {
-                                atomicAdd(&hist[(key >> shift) & 255], 1u);
+                                V41HistogramIncrement(hist, (key >> shift) & 255, nDomain >= 8192);
                             }
                         }
                     }
                 }
                 __syncthreads();
-                if (threadIdx.x == 0) {
-                    int cnt = remaining, d = 255;
-                    for (; d >= 0; d--) {
-                        const int c = (int)hist[d];
-                        if (cnt <= c) {
-                            break;
-                        }
-                        cnt -= c;
-                    }
-                    if (d < 0) {
-                        d = 0;
-                    }
-                    meta[0] = d;
-                    meta[1] = cnt;
+
+                const int count = threadIdx.x < 256 ? hist[threadIdx.x] : 0;
+                int before = 0, active = 0;
+                BlockScan(scanStorage).ExclusiveSum(count, before, active);
+                __syncthreads();
+                const int greater = active - before - count;
+                if (count > 0 && remaining > greater && remaining <= greater + count) {
+                    meta[0] = threadIdx.x;
+                    meta[1] = remaining - greater;
                 }
+
                 __syncthreads();
                 digit = meta[0];
                 remaining = meta[1];
@@ -1741,41 +2909,271 @@ namespace {
             tieBudget = remaining;
         }
 
-        // ---- 最后一趟：按升序写出 ----
-        int runningGreater = 0, runningTie = 0;
-        for (int st = 0; st < nDomain; st += kSelThreads) {
-            const int p = st + threadIdx.x;
-            const int j = p < nDomain ? V41_TOPK_INDEX(p) : -1;
-            const bool ok = j >= 0 && V41_TOPK_OK(j);
-            const unsigned key = ok ? V41FloatKey(row[j]) : negInf;
-            int isGreater = 0, isTie = 0;
-            if (ok && key > negInf) {
-                if (selectAll || key > threshold) {
-                    isGreater = 1;
-                } else if (key == threshold) {
-                    isTie = 1;
-                }
-            }
-            int packedPrefix = 0, packedTotal = 0;
-            BlockScan(scanStorage).ExclusiveSum(isGreater * 1024 + isTie, packedPrefix, packedTotal);
-            __syncthreads();
-            const int gBefore = runningGreater + (packedPrefix >> 10);
-            const int tBefore = runningTie + (packedPrefix & 1023);
-            if (isGreater || (isTie && tBefore < tieBudget)) {
-                const int pos = gBefore + min(tieBudget, tBefore);
-                if (pos < width) {
-                    orow[pos] = j;
-                }
-            }
-            runningGreater += packedTotal >> 10;
-            runningTie += packedTotal & 1023;
+        // Warps own consecutive intervals of the index-ordered domain.
+        // Coalesced reads and warp ballots replace one block scan per tile;
+        // only the prefix between warps needs a block-wide scan.
+        using OutputScan = cub::BlockScan<V41TopKCounts, THREADS>;
+        __shared__ typename OutputScan::TempStorage outputStorage;
+        const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+        const int span = ((nDomain + THREADS - 1) / THREADS) * 32;
+        const int first = warp * span, last = min(nDomain, first + span);
+        auto classify = [&](int p) -> V41TopKCounts {
+            if (p >= nDomain) return {0, 0};
+            const int j = V41_TOPK_INDEX(p);
+            if (!V41_TOPK_OK(j)) return {0, 0};
+            const unsigned key = V41FloatKey(row[j]);
+            if (key <= negInf) return {0, 0};
+            if (selectAll || key > threshold) return {1, 0};
+            return {0, key == threshold ? 1 : 0};
+        };
+        V41TopKCounts local{0, 0}, before;
+        for (int tile = first; tile < last; tile += 32) {
+            const auto flags = classify(tile + lane);
+            local.greater += __popc(__ballot_sync(0xffffffffu, flags.greater));
+            local.tie += __popc(__ballot_sync(0xffffffffu, flags.tie));
         }
-        for (int p = keep + threadIdx.x; p < width; p += kSelThreads) {
+        if (lane != 0) local = {0, 0};
+        OutputScan(outputStorage).ExclusiveScan(local, before, V41TopKCounts{0, 0}, V41TopKAddCounts{});
+        before.greater = __shfl_sync(0xffffffffu, before.greater, 0);
+        before.tie = __shfl_sync(0xffffffffu, before.tie, 0);
+        const unsigned lower = (1u << lane) - 1u;
+        for (int tile = first; tile < last; tile += 32) {
+            const auto flags = classify(tile + lane);
+            const unsigned greaterMask = __ballot_sync(0xffffffffu, flags.greater);
+            const unsigned tieMask = __ballot_sync(0xffffffffu, flags.tie);
+            const int tieBefore = before.tie + __popc(tieMask & lower);
+            if (flags.greater || (flags.tie && tieBefore < tieBudget)) {
+                const int pos = before.greater + __popc(greaterMask & lower) + min(tieBudget, tieBefore);
+                if (pos < width) orow[pos] = V41_TOPK_INDEX(tile + lane);
+            }
+            before.greater += __popc(greaterMask);
+            before.tie += __popc(tieMask);
+        }
+        for (int p = keep + threadIdx.x; p < width; p += THREADS) {
             orow[p] = -1;
+        }
+        if constexpr (LEVEL == 1) {
+            if (hierarchical) {
+                __syncthreads();
+                for (int j = threadIdx.x; j < width; j += THREADS) {
+                    const int index = orow[j];
+                    workspace.valid[partialBase + j] = index >= 0;
+                    workspace.scores[partialBase + j] = index >= 0 ? row[index] : 0.f;
+                    if (index >= 0) orow[j] = shardOffset + index;
+                }
+            }
+        } else if constexpr (LEVEL == 2) {
+            __syncthreads();
+            for (int j = threadIdx.x; j < width; j += THREADS) {
+                const int index = orow[j];
+                if (index >= 0) orow[j] = workspace.indices[partialBase + index];
+            }
         }
 #undef V41_TOPK_INDEX
 #undef V41_TOPK_OK
     }
+
+    // Keep the original launch surface for short rows, uncommon shapes and
+    // exact overflow recovery. Global preselection uses the same selector.
+    template <bool BATCHED = false, int LEVEL = 0, int THREADS = kSelThreads>
+    __global__ void __launch_bounds__(THREADS) V41TopKKernel(const float *score, const uint8_t *candidates, int seqlen, int m,
+                                  int numBlocks, int blockSize, int blockShift, int width,
+                                  int ratio, int startPos, int listCap, int32_t *out,
+                                  const V41DecodeIndexDescriptor *items, V41TopKWorkspace workspace) {
+        V41TopKSelect<BATCHED, LEVEL, THREADS>(score, candidates, seqlen, m, numBlocks, blockSize,
+            blockShift, width, ratio, startPos, listCap, out, items, workspace);
+    }
+
+    // A monotone FP16 bucket is only a prefilter. Every retained value keeps
+    // its FP32 bits; the existing selector resolves the exact boundary and ties.
+    // Bound the shortlist and recover with the original hierarchy on overflow.
+    struct V41TopKGlobalArgs {
+        const float *scores;
+        const uint8_t *candidates;
+        int seqlen, count, blocks, blockSize, blockShift, width, ratio, position, listCap;
+        int32_t *output;
+        const V41DecodeIndexDescriptor *items;
+    };
+    struct V41TopKRow {
+        const float *scores;
+        int visible, width;
+    };
+    template <bool BATCHED>
+    __device__ V41TopKRow V41GlobalTopKRow(const V41TopKGlobalArgs &a, int row) {
+        if constexpr (BATCHED) {
+            const auto item = a.items[row];
+            return {item.scores, min(item.count, (item.position + 1) / a.ratio), item.width};
+        } else {
+            return {a.scores + (size_t)row * a.count,
+                min(a.count, (a.position + row % a.seqlen + 1) / a.ratio), a.width};
+        }
+    }
+    template <bool BATCHED>
+    __device__ bool V41GlobalTopKEligible(const V41TopKGlobalArgs &a, int row, int index) {
+        if constexpr (BATCHED) return true; // decode globals do not use candidates
+        return !a.candidates || (index / a.blockSize < a.blocks &&
+            a.candidates[(size_t)row * a.blocks + index / a.blockSize]);
+    }
+    __device__ unsigned V41TopKCoarseKey(float value) {
+        const unsigned bits = __half_as_ushort(__float2half_rn(value));
+        return ((bits & 0x8000) ? (~bits & 65535) : (bits | 0x8000)) >> 6;
+    }
+    template <bool BATCHED, int LEVEL, int THREADS>
+    __device__ void V41GlobalTopKFallback(const V41TopKGlobalArgs &a, V41TopKWorkspace w) {
+        V41TopKSelect<BATCHED, LEVEL, THREADS>(a.scores, a.candidates, a.seqlen, a.count,
+            a.blocks, a.blockSize, a.blockShift, a.width, a.ratio, a.position,
+            a.listCap, a.output, a.items, w);
+    }
+
+    template <bool BATCHED>
+    __global__ void __launch_bounds__(512) V41TopKGlobalHistogram(V41TopKGlobalArgs a, V41TopKWorkspace w) {
+        using Scan = cub::BlockScan<int, 512>;
+        __shared__ typename Scan::TempStorage temp;
+        __shared__ unsigned hist[kTopKCoarseBins], nonfinite;
+        const int row = blockIdx.y, part = blockIdx.x, tid = threadIdx.x;
+        const auto r = V41GlobalTopKRow<BATCHED>(a, row);
+        const int first = part * w.shardSize, end = min(r.visible, first + w.shardSize);
+        if (r.visible <= kTopKParallelMinKeys || first >= end) return;
+        for (int bin = tid; bin < kTopKCoarseBins; bin += 512) hist[bin] = 0;
+        if (tid == 0) nonfinite = 0;
+        __syncthreads();
+        for (int j = first + tid; j < end; j += 512) {
+            if (!V41GlobalTopKEligible<BATCHED>(a, row, j)) continue;
+            const float value = r.scores[j];
+            if (!isfinite(value)) atomicOr(&nonfinite, 1u);
+            atomicAdd(hist + V41TopKCoarseKey(value), 1u);
+        }
+        __syncthreads();
+        int values[2] = {int(hist[tid * 2]), int(hist[tid * 2 + 1])}, before[2], total;
+        Scan(temp).ExclusiveSum(values, before, total);
+        const size_t base = ((size_t)row * w.parts + part) * kTopKCoarseStride;
+        for (int i = 0; i < 2; ++i) w.histograms[base + tid * 2 + i] = total - before[i];
+        if (tid == 0) w.histograms[base + kTopKCoarseBins] = nonfinite;
+    }
+
+    template <bool BATCHED>
+    __global__ void __launch_bounds__(1024) V41TopKGlobalThreshold(V41TopKGlobalArgs a, V41TopKWorkspace w) {
+        __shared__ int sums[kTopKCoarseBins + 1], selected, retained, nonfinite;
+        using Scan = cub::BlockScan<int, 1024>;
+        __shared__ typename Scan::TempStorage temp;
+        const int row = blockIdx.x, bin = threadIdx.x;
+        const auto r = V41GlobalTopKRow<BATCHED>(a, row);
+        if (r.visible <= kTopKParallelMinKeys) {
+            if (bin == 0) w.counts[row] = -1;
+            return;
+        }
+        const int parts = (r.visible + w.shardSize - 1) / w.shardSize;
+        int count = 0;
+        for (int part = 0; part < parts; ++part)
+            count += w.histograms[((size_t)row * w.parts + part) * kTopKCoarseStride + bin];
+        sums[bin] = count;
+        if (bin == 0) { sums[kTopKCoarseBins] = 0; nonfinite = 0; }
+        __syncthreads();
+        if (bin < parts && w.histograms[((size_t)row * w.parts + bin) * kTopKCoarseStride + kTopKCoarseBins])
+            atomicOr(&nonfinite, 1);
+        if (sums[0] <= r.width) {
+            if (bin == 0) { selected = 0; retained = sums[0]; }
+        } else if (count >= r.width && sums[bin + 1] < r.width) {
+            selected = bin; retained = count;
+        }
+        __syncthreads();
+        if (bin == 0) w.counts[row] = !nonfinite && retained <= kTopKCompactCapacity &&
+            retained <= w.parts * w.width ? retained : -1;
+        const int local = bin < parts ?
+            w.histograms[((size_t)row * w.parts + bin) * kTopKCoarseStride + selected] : 0;
+        int before;
+        Scan(temp).ExclusiveSum(local, before);
+        if (bin < w.parts) w.offsets[(size_t)row * (w.parts + 1) + bin] = before;
+        if (bin == 0) w.offsets[(size_t)row * (w.parts + 1) + w.parts] = selected;
+    }
+
+    template <bool BATCHED>
+    __global__ void __launch_bounds__(256) V41TopKGlobalCollect(V41TopKGlobalArgs a, V41TopKWorkspace w) {
+        const int row = blockIdx.y, part = blockIdx.x;
+        const auto r = V41GlobalTopKRow<BATCHED>(a, row);
+        if (w.counts[row] < 0) { V41GlobalTopKFallback<BATCHED, 1, 256>(a, w); return; }
+        const int first = part * w.shardSize, length = min(r.visible - first, w.shardSize);
+        if (length <= 0) return;
+        const int threshold = w.offsets[(size_t)row * (w.parts + 1) + w.parts];
+        const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+        const int span = ((length + 255) / 256) * 32, start = warp * span, end = min(length, start + span);
+        int local = 0;
+        for (int tile = start; tile < end; tile += 32) {
+            const int j = first + tile + lane;
+            const bool keep = tile + lane < length && V41GlobalTopKEligible<BATCHED>(a, row, j) &&
+                V41TopKCoarseKey(r.scores[j]) >= threshold;
+            local += __popc(__ballot_sync(0xffffffffu, keep));
+        }
+        using Scan = cub::BlockScan<int, 256>;
+        __shared__ typename Scan::TempStorage temp;
+        int prefix;
+        Scan(temp).ExclusiveSum(lane == 0 ? local : 0, prefix);
+        prefix = __shfl_sync(0xffffffffu, prefix, 0);
+        const size_t base = (size_t)row * w.parts * w.width + w.offsets[(size_t)row * (w.parts + 1) + part];
+        for (int tile = start; tile < end; tile += 32) {
+            const int j = first + tile + lane;
+            const bool eligible = tile + lane < length && V41GlobalTopKEligible<BATCHED>(a, row, j);
+            const float value = eligible ? r.scores[j] : -INFINITY;
+            const bool keep = eligible && V41TopKCoarseKey(value) >= threshold;
+            const unsigned mask = __ballot_sync(0xffffffffu, keep);
+            if (keep) {
+                const int pos = prefix + __popc(mask & ((1u << lane) - 1));
+                w.scores[base + pos] = value; w.indices[base + pos] = j;
+            }
+            prefix += __popc(mask);
+        }
+    }
+    template <bool BATCHED>
+    __global__ void __launch_bounds__(1024) V41TopKGlobalFinish(V41TopKGlobalArgs a, V41TopKWorkspace w) {
+        V41GlobalTopKFallback<BATCHED, 2, 1024>(a, w);
+    }
+    template <bool BATCHED>
+    void V41LaunchGlobalTopK(const V41TopKGlobalArgs &a, V41TopKWorkspace w, int rows) {
+        V41TopKGlobalHistogram<BATCHED><<<dim3(w.parts, rows), 512, 0, cudaStreamPerThread>>>(a, w);
+        V41TopKGlobalThreshold<BATCHED><<<rows, 1024, 0, cudaStreamPerThread>>>(a, w);
+        V41TopKGlobalCollect<BATCHED><<<dim3(w.parts, rows), 256, (size_t)a.listCap * sizeof(int), cudaStreamPerThread>>>(a, w);
+        V41TopKGlobalFinish<BATCHED><<<rows, 1024, 0, cudaStreamPerThread>>>(a, w);
+    }
+
+    // The score producer already has an index-ordered, causal candidate list.
+    // Pack it directly instead of selecting K independently in every shard.
+    // Dense masks and oversized tie sets retain the original hierarchy.
+    __global__ void __launch_bounds__(256) V41TopKCandidateGather(
+        const V41DecodeIndexDescriptor *items, int ratio, int blockSize, int blockShift,
+        int listCap, V41TopKWorkspace w) {
+        const int row = blockIdx.y, part = blockIdx.x;
+        const auto item = items[row];
+        const int visible = min(item.count, (item.position + 1) / ratio);
+        const int blocks = item.candidateCount ? *item.candidateCount : -1;
+        int count = -1;
+        if (blocks >= 0 && item.candidateBlocks && visible > kTopKParallelMinKeys) {
+            count = blocks * blockSize;
+            if (blocks) count -= max(0, (item.candidateBlocks[blocks - 1] + 1) * blockSize - visible);
+            if (count > w.parts * w.width) count = -1;
+        }
+        if (part == 0 && threadIdx.x == 0) w.counts[row] = count;
+        if (count < 0) {
+            V41TopKSelect<true, 1>(nullptr, nullptr, 1, 0, 0, blockSize, blockShift, 0,
+                ratio, 0, listCap, nullptr, items, w);
+            return;
+        }
+        const size_t base = (size_t)row * w.parts * w.width;
+        for (int p = part * w.width + threadIdx.x; p < min(count, (part + 1) * w.width); p += 256) {
+            const int index = item.candidateBlocks[p / blockSize] * blockSize + p % blockSize;
+            w.scores[base + p] = item.scores[index];
+            w.indices[base + p] = index;
+        }
+    }
+
+    struct V41AttentionDescriptor {
+        const __nv_bfloat16 *q, *chunkKV, *ringKV, *compressedKV;
+        const uint8_t *ringKV8, *compressedKV8;
+        const int32_t *indices;
+        __nv_bfloat16 *output;
+        float *scores;
+        int cap, topWidth, startPos, ringMode, ringRowBytes, cmpMode, cmpRowBytes, vecUnpack;
+        int chunkOffset = 0; // query position relative to the shared verify chunk
+    };
 
     // ---------------- SparseAttention ----------------
 
@@ -1784,31 +3182,54 @@ namespace {
     constexpr int kAttnThreads = kAttnHeadsPerBlock * kAttnLanes;   // 256
 
 
-    template <typename QT, int HeadsPerBlock = kAttnHeadsPerBlock, bool Padded = false, int ValueSplits = 1>
-    __global__ void __launch_bounds__(HeadsPerBlock * kAttnLanes)
+    template <typename QT, int HeadsPerBlock = kAttnHeadsPerBlock, bool Padded = false,
+              int ValueSplits = 1, bool LowRegisters = false, bool BATCHED = false>
+    __global__ void __launch_bounds__(HeadsPerBlock * kAttnLanes, LowRegisters ? 2 : 1)
     V41SparseAttentionKernel(const QT *q, const __nv_bfloat16 *chunkKV, const __nv_bfloat16 *ringKV,
                              const __nv_bfloat16 *compressedKV, const uint8_t *ringKV8, const uint8_t *compressedKV8,
                              const int32_t *cmpIdx,
                              const float *sink, int seqlen, int heads, int dim,
                              int windowSize, int cap, int topWidth, int startPos,
                              float scale, __nv_bfloat16 *out,
-                             int ringMode, int ringRowBytes, int cmpMode, int cmpRowBytes) {
+                             int ringMode, int ringRowBytes, int cmpMode, int cmpRowBytes,
+                             const V41AttentionDescriptor *descriptors = nullptr,
+                             const int *fallbackRows = nullptr) {
+        if constexpr (BATCHED) {
+            if (fallbackRows && !fallbackRows[blockIdx.x]) return;
+            const auto &d = descriptors[blockIdx.x];
+            q = d.q; chunkKV = d.chunkKV; ringKV = d.ringKV; compressedKV = d.compressedKV;
+            ringKV8 = d.ringKV8; compressedKV8 = d.compressedKV8; cmpIdx = d.indices; out = d.output;
+            cap = d.cap; topWidth = d.topWidth; startPos = d.startPos;
+            ringMode = d.ringMode; ringRowBytes = d.ringRowBytes; cmpMode = d.cmpMode; cmpRowBytes = d.cmpRowBytes;
+        }
         static_assert(HeadsPerBlock % 4 == 0, "8-lane heads must fill complete warps");
         static_assert(ValueSplits > 0 && 64 % ValueSplits == 0, "value slices must partition each lane segment");
+        static_assert(!LowRegisters || (std::is_same_v<QT, __nv_bfloat16> && Padded && ValueSplits == 1),
+                      "packed queries require the padded BF16 multi-token path");
         constexpr int threads = HeadsPerBlock * kAttnLanes;
         // A 65-float stride gives the eight head lanes distinct shared-memory banks.
         __shared__ float kvRow[512 + (Padded ? 8 : 0)];
-        const int t = blockIdx.x;                  // b * seqlen + i
+        const int t = BATCHED ? 0 : blockIdx.x; // descriptor pointers already address this query
         const int b = t / seqlen, i = t % seqlen;
         const int pos = startPos + i;
+        const int chunkStart = BATCHED ? startPos - descriptors[blockIdx.x].chunkOffset : startPos;
         constexpr int lanesPerHead = kAttnLanes;          // 8
         constexpr int segment = 512 / lanesPerHead;       // 64
         const int h = blockIdx.y * HeadsPerBlock + threadIdx.x / lanesPerHead;
         const int lane = threadIdx.x % lanesPerHead;
         const QT *qrow = q + ((uint64_t)t * heads + h) * dim + lane * segment;
-        float qv[64];
-        for (int d = 0; d < segment; d++) {
-            qv[d] = V41Load<QT>(qrow, d);
+        float qv[LowRegisters ? 1 : 64];
+        uint32_t packedQ[LowRegisters ? 32 : 1];
+        if constexpr (LowRegisters) {
+            // Keep two original BF16 values per register. Every 64-value
+            // lane segment is aligned, including partial head blocks.
+            for (int d = 0; d < 32; d++) {
+                packedQ[d] = h < heads ? reinterpret_cast<const uint32_t *>(qrow)[d] : 0;
+            }
+        } else {
+            for (int d = 0; d < segment; d++) {
+                qv[d] = h < heads ? V41Load<QT>(qrow, d) : 0.0f;
+            }
         }
         constexpr int valueSegment = segment / ValueSplits;
         const int valueOffset = ValueSplits == 1 ? 0 : blockIdx.z * valueSegment;
@@ -1816,7 +3237,7 @@ namespace {
         for (int d = 0; d < valueSegment; d++) {
             acc[d] = 0.0f;
         }
-        float mx = sink[h];
+        float mx = h < heads ? sink[h] : 0.0f;
         float l = 1.0f;
 
         const int winStart = max(0, pos - windowSize + 1);
@@ -1829,8 +3250,8 @@ namespace {
             int src8Mode = 1;
             if (c < winCount) {
                 int p = winStart + c;
-                if (p >= startPos) {
-                    src = chunkKV + ((uint64_t)b * seqlen + (p - startPos)) * dim;
+                if (p >= chunkStart) {
+                    src = chunkKV + ((uint64_t)b * seqlen + (p - chunkStart)) * dim;
                 } else if (ringKV8 != nullptr) {
                     src8 = ringKV8 + ((uint64_t)b * windowSize + (p % windowSize)) * ringRowBytes;
                     src8Mode = ringMode;
@@ -1861,9 +3282,24 @@ namespace {
             }
             __syncthreads();
             float dot = 0.0f;
-            const float *seg = kvRow + lane * (segment + (Padded ? 1 : 0));
-            for (int d = 0; d < segment; d++) {
-                dot += qv[d] * seg[d];
+            // Reload shared KV for PV instead of retaining 64 values across
+            // QK. Together with packed Q this permits two SM75 CTAs per SM.
+            const std::conditional_t<LowRegisters, volatile float, float> *seg =
+                kvRow + lane * (segment + (Padded ? 1 : 0));
+            if constexpr (LowRegisters) {
+                #pragma unroll
+                for (int d = 0; d < segment; d++) {
+                    uint32_t bits;
+                    // Volatile PTX keeps expansion at the use site; hoisting
+                    // all 64 FP32 queries would defeat the register saving.
+                    if (d & 1) asm volatile("and.b32 %0, %1, 0xffff0000;" : "=r"(bits) : "r"(packedQ[d / 2]));
+                    else asm volatile("shl.b32 %0, %1, 16;" : "=r"(bits) : "r"(packedQ[d / 2]));
+                    dot += __uint_as_float(bits) * seg[d];
+                }
+            } else {
+                for (int d = 0; d < segment; d++) {
+                    dot += qv[d] * seg[d];
+                }
             }
             // 8 lane 归约
             dot += __shfl_xor_sync(0xffffffff, dot, 1);
@@ -1881,68 +3317,112 @@ namespace {
         }
         float inv = 1.0f / l;
         __nv_bfloat16 *orow = out + ((uint64_t)t * heads + h) * dim + lane * segment + valueOffset;
-        for (int d = 0; d < valueSegment; d++) {
-            orow[d] = __float2bfloat16_rn(acc[d] * inv);
+        if (h < heads) {
+            for (int d = 0; d < valueSegment; d++) {
+                orow[d] = __float2bfloat16_rn(acc[d] * inv);
+            }
         }
     }
 
 
+    #include "deepseekv41-sm75-quant-attention.cuh"
+
+    template<bool Windowed>
+    __device__ __forceinline__ const __nv_bfloat16 *V41Sm75Candidate(
+            const __nv_bfloat16 *kv, const int32_t *indices, int c, int cap,
+            const __nv_bfloat16 *ring, const __nv_bfloat16 *chunk, int window, int start) {
+        if constexpr (Windowed) {
+            const int count = min(window, start + 1);
+            if (c < count) {
+                const int position = start - count + 1 + c;
+                return position == start ? chunk : ring + size_t(position % window) * 512;
+            }
+            c -= count;
+        }
+        const int idx = indices[c];
+        return idx >= 0 && idx < cap ? kv + size_t(idx) * 512 : nullptr;
+    }
+
     // SM75 compressed BF16 decode: materialize independent QK dots, then
     // retain the original candidate order and FP32 online-softmax recurrence.
     // Splitting only output dimensions requires no cross-CTA reduction.
+    template<bool Windowed = false>
     __global__ void __launch_bounds__(128)
     V41Sm75DecodeScores(const __nv_bfloat16 *q, const __nv_bfloat16 *kv,
-                       const int32_t *indices, int count, int cap, int heads, float *scores) {
+                       const int32_t *indices, int count, int cap, int heads, float *scores,
+                       const __nv_bfloat16 *ring = nullptr, const __nv_bfloat16 *chunk = nullptr,
+                       int window = 0, int start = 0) {
         const int token = blockIdx.z;
         q += (size_t)token * heads * 512;
-        indices += (size_t)token * count;
+        if constexpr (!Windowed) indices += (size_t)token * count;
         scores += (size_t)token * heads * count;
         __shared__ float keys[4][520];
+        __shared__ float queries[Windowed ? 4 : 1][520];
         const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
         const int c = blockIdx.x * 4 + warp;
         const int h = blockIdx.y * 4 + lane / 8;
-        const int idx = c < count ? indices[c] : -1;
-        const bool valid = idx >= 0 && idx < cap;
+        const auto *row = c < count ? V41Sm75Candidate<Windowed>(
+            kv, indices, c, cap, ring, chunk, window, start) : nullptr;
+        const bool valid = row != nullptr;
         if (valid) {
             for (int d = lane; d < 512; d += 32)
-                keys[warp][d + d / 64] = __bfloat162float(kv[(uint64_t)idx * 512 + d]);
+                keys[warp][d + d / 64] = __bfloat162float(row[d]);
         }
-        __syncwarp();
+        if constexpr (Windowed) {
+            // The dot lanes walk 64-value segments. Stage Q coalesced once
+            // per four heads instead of issuing strided global loads for
+            // every candidate and every scalar FMA.
+            for (int i = threadIdx.x; i < 4 * 512; i += 128) {
+                const int head = i / 512, d = i % 512;
+                queries[head][d + d / 64] = __bfloat162float(q[(blockIdx.y * 4 + head) * 512 + d]);
+            }
+            __syncthreads();
+        } else __syncwarp();
         if (!valid) return;
         const int segment = (lane % 8) * 64;
         float dot = 0.f;
         #pragma unroll
-        for (int d = 0; d < 64; ++d)
-            dot += __bfloat162float(q[h * 512 + segment + d]) * keys[warp][segment + segment / 64 + d];
+        for (int d = 0; d < 64; ++d) {
+            const float query = Windowed ? queries[lane / 8][segment + segment / 64 + d] :
+                __bfloat162float(q[h * 512 + segment + d]);
+            dot += query * keys[warp][segment + segment / 64 + d];
+        }
         dot += __shfl_xor_sync(0xffffffff, dot, 1);
         dot += __shfl_xor_sync(0xffffffff, dot, 2);
         dot += __shfl_xor_sync(0xffffffff, dot, 4);
         if (lane % 8 == 0) scores[h * count + c] = dot;
     }
 
+    template<bool Windowed = false>
     __global__ void __launch_bounds__(32)
     V41Sm75DecodeValues(const __nv_bfloat16 *kv, const int32_t *indices,
                        const float *scores, const float *sink, int count, int cap,
-                       int heads, float scale, __nv_bfloat16 *out) {
+                       int heads, float scale, __nv_bfloat16 *out,
+                       const __nv_bfloat16 *ring = nullptr, const __nv_bfloat16 *chunk = nullptr,
+                       int window = 0, int start = 0) {
         const int token = blockIdx.z;
-        indices += (size_t)token * count;
+        if constexpr (!Windowed) indices += (size_t)token * count;
         scores += (size_t)token * heads * count;
         out += (size_t)token * heads * 512;
-        constexpr int width = 32, Tile = 4;
-        const int h = blockIdx.x, first = blockIdx.y * width + threadIdx.x;
-        float acc = 0.f;
+        constexpr int width = 32, Tile = 4, Values = Windowed ? 4 : 1;
+        const int h = blockIdx.x, first = blockIdx.y * width * Values + threadIdx.x;
+        float acc[Values] = {};
         float mx = sink[h], l = 1.f;
         // Prefetch four candidates, then consume them in the original order.
         for (int base = 0; base < count; base += Tile) {
-            float sc[Tile], vv[Tile];
+            float sc[Tile], vv[Tile][Values];
             bool valid[Tile];
             #pragma unroll
             for (int j = 0; j < Tile; ++j) {
-                const int c = base + j, idx = c < count ? indices[c] : -1;
-                valid[j] = idx >= 0 && idx < cap;
+                const int c = base + j;
+                const auto *row = c < count ? V41Sm75Candidate<Windowed>(
+                    kv, indices, c, cap, ring, chunk, window, start) : nullptr;
+                valid[j] = row != nullptr;
                 if (valid[j]) {
                     sc[j] = scores[h * count + c];
-                    vv[j] = __bfloat162float(kv[(uint64_t)idx * 512 + first]);
+                    #pragma unroll
+                    for (int v = 0; v < Values; ++v)
+                        vv[j][v] = __bfloat162float(row[first + v * width]);
                 }
             }
             #pragma unroll
@@ -1950,14 +3430,242 @@ namespace {
                 const float s = sc[j] * scale;
                 const float next = fmaxf(mx, s), alpha = __expf(mx - next), p = __expf(s - next);
                 l = l * alpha + p;
-                acc = acc * alpha + p * vv[j];
+                #pragma unroll
+                for (int v = 0; v < Values; ++v) acc[v] = acc[v] * alpha + p * vv[j][v];
                 mx = next;
             }
         }
         const float inv = 1.f / l;
-        out[h * 512 + first] = __float2bfloat16_rn(acc * inv);
+        #pragma unroll
+        for (int v = 0; v < Values; ++v)
+            out[h * 512 + first + v * width] = __float2bfloat16_rn(acc[v] * inv);
     }
 
+    // One thread owns one candidate/head dot. Stage keys transposed so all
+    // 128 FMAs retain the scalar order while each warp reads contiguous keys.
+    template<bool dynamic = false>
+    __global__ void Glm5HybridIndexerDots(const __nv_bfloat16 *query,
+            const __nv_bfloat16 *keys, int candidates, float *dots, const int32_t *position = nullptr) {
+        const int validCandidates = dynamic ? (*position + 1) / 4 : candidates;
+        if (blockIdx.x * 32 >= validCandidates) return;
+        const int token = blockIdx.z, head = blockIdx.y * 8 + threadIdx.x / 32;
+        const int candidate = blockIdx.x * 32 + threadIdx.x % 32;
+        __shared__ float keyTile[128][33], queryTile[8][128];
+        for (int i = threadIdx.x; i < 32 * 128; i += 256) {
+            const int row = i / 128, d = i % 128, source = blockIdx.x * 32 + row;
+            keyTile[d][row] = source < validCandidates ? __bfloat162float(keys[size_t(source) * 128 + d]) : 0.f;
+        }
+        for (int i = threadIdx.x; i < 8 * 128; i += 256)
+            queryTile[i / 128][i % 128] = __bfloat162float(
+                query[(size_t(token) * 32 + blockIdx.y * 8) * 128 + i]);
+        __syncthreads();
+        if (candidate >= validCandidates) return;
+        float sum = 0.f;
+        #pragma unroll
+        for (int d = 0; d < 128; ++d)
+            sum += queryTile[threadIdx.x / 32][d] * keyTile[d][threadIdx.x % 32];
+        dots[(size_t(token) * 32 + head) * candidates + candidate] = sum;
+    }
+
+    template<bool dynamic = false>
+    __global__ void Glm5HybridIndexerReduce(const float *dots, const float *weights,
+            int candidates, int heads, float *output, const int32_t *position = nullptr) {
+        const int candidate = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+        if (candidate >= candidates) return;
+        if (dynamic && candidate >= (*position + 1) / 4) {
+            output[size_t(row) * candidates + candidate] = -INFINITY;
+            return;
+        }
+        float sum = 0;
+        for (int h = 0; h < heads; ++h)
+            sum += fmaxf(dots[(size_t(row) * heads + h) * candidates + candidate], 0.f) * weights[row * heads + h];
+        output[size_t(row) * candidates + candidate] = sum;
+    }
+
+    // Keep each query segment in registers across eight candidate groups.
+    // Coalesced shared loads preserve the original 64-FMA/eight-lane dot order.
+    __global__ void __launch_bounds__(256)
+    Glm5HybridAttentionScores(const __nv_bfloat16 *q, const __nv_bfloat16 *kv,
+            const int32_t *indices, int count, int cap, int heads, float *scores) {
+        const int token = blockIdx.z, group = threadIdx.x / 64;
+        const int local = threadIdx.x % 64, lane = local % 8;
+        const int h = blockIdx.y * 8 + local / 8;
+        q += size_t(token) * heads * 512;
+        indices += size_t(token) * count;
+        scores += size_t(token) * heads * count;
+        __shared__ float keys[4][520], queries[8][520];
+        for (int i = threadIdx.x; i < 8 * 512; i += 256) {
+            const int d = i % 512;
+            queries[i / 512][d + d / 64] = __bfloat162float(q[(blockIdx.y * 8 + i / 512) * 512 + d]);
+        }
+        __syncthreads();
+        float query[64];
+        #pragma unroll
+        for (int d = 0; d < 64; ++d) query[d] = queries[local / 8][lane * 65 + d];
+        for (int tile = 0; tile < 8; ++tile) {
+            const int c = blockIdx.x * 32 + tile * 4 + group;
+            const int id = c < count ? indices[c] : -1;
+            const bool valid = id >= 0 && id < cap;
+            if (valid) for (int d = local; d < 512; d += 64)
+                keys[group][d + d / 64] = __bfloat162float(kv[size_t(id) * 512 + d]);
+            __syncthreads();
+            if (valid) {
+                float dot = 0.f;
+                #pragma unroll
+                for (int d = 0; d < 64; ++d) dot += query[d] * keys[group][lane * 65 + d];
+                dot += __shfl_xor_sync(0xffffffff, dot, 1);
+                dot += __shfl_xor_sync(0xffffffff, dot, 2);
+                dot += __shfl_xor_sync(0xffffffff, dot, 4);
+                if (lane == 0) scores[h * count + c] = dot;
+            }
+            __syncthreads();
+        }
+    }
+
+    // Prefix maxima are associative. Evaluate the same expf(alpha/p) as the
+    // online softmax in parallel, but accumulate its denominator sequentially.
+    __global__ void Glm5HybridAttentionWeights(const float *scores, const int32_t *indices,
+            int count, int cap, int heads, float scale, float2 *weights, float *inverse) {
+        const int h = blockIdx.x, token = blockIdx.y, tid = threadIdx.x;
+        const int lane = tid % 32, warp = tid / 32;
+        scores += (size_t(token) * heads + h) * count;
+        weights += (size_t(token) * heads + h) * count;
+        indices += size_t(token) * count;
+        __shared__ float maximum, denominator, warpMax[8], warpBefore[8];
+        __shared__ float2 coefficients[256];
+        if (tid == 0) { maximum = -INFINITY; denominator = 1.f; }
+        __syncthreads();
+        for (int base = 0; base < count; base += 256) {
+            const int c = base + tid, id = c < count ? indices[c] : -1;
+            const bool valid = id >= 0 && id < cap;
+            const float score = valid ? scores[c] * scale : -INFINITY;
+            float prefix = score;
+            #pragma unroll
+            for (int offset = 1; offset < 32; offset *= 2) {
+                const float before = __shfl_up_sync(0xffffffff, prefix, offset);
+                if (lane >= offset) prefix = fmaxf(prefix, before);
+            }
+            if (lane == 31) warpMax[warp] = prefix;
+            __syncthreads();
+            if (tid < 8) {
+                float value = maximum;
+                for (int w = 0; w < tid; ++w) value = fmaxf(value, warpMax[w]);
+                warpBefore[tid] = value;
+            }
+            __syncthreads();
+            const float previousLane = __shfl_up_sync(0xffffffff, prefix, 1);
+            const float before = fmaxf(warpBefore[warp], lane ? previousLane : -INFINITY);
+            const float next = fmaxf(before, score);
+            const float2 pair = valid ? make_float2(__expf(before - next), __expf(score - next)) : make_float2(1.f, 0.f);
+            coefficients[tid] = pair;
+            if (c < count) weights[c] = pair;
+            __syncthreads();
+            if (tid == 0) {
+                float sum = denominator;
+                for (int j = 0; j < min(256, count - base); ++j)
+                    sum = sum * coefficients[j].x + coefficients[j].y;
+                denominator = sum;
+                maximum = fmaxf(warpBefore[7], warpMax[7]);
+            }
+            __syncthreads();
+        }
+        if (tid == 0) inverse[size_t(token) * heads + h] = 1.f / denominator;
+    }
+
+    template<int Heads, int Tile, int Dimensions = 1, int Threads = 128>
+    __global__ void Glm5HybridAttentionValues(const __nv_bfloat16 *kv,
+            const int32_t *indices, const float2 *weights, const float *inverse,
+            int count, int cap, int heads, __nv_bfloat16 *output) {
+        const int token = blockIdx.z, h = blockIdx.x * Heads;
+        const int d = (blockIdx.y * Threads + threadIdx.x) * Dimensions;
+        indices += size_t(token) * count;
+        weights += (size_t(token) * heads + h) * count;
+        float acc[Heads][Dimensions] = {};
+        for (int base = 0; base < count; base += Tile) {
+            float2 pair[Heads][Tile]; float value[Dimensions][Tile]; bool valid[Tile];
+            #pragma unroll
+            for (int j = 0; j < Tile; ++j) {
+                const int c = base + j, id = c < count ? indices[c] : -1;
+                valid[j] = id >= 0 && id < cap;
+                if (valid[j]) {
+                    if constexpr (Dimensions == 2) {
+                        const float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(
+                            kv + size_t(id) * 512 + d));
+                        value[0][j] = v.x; value[1][j] = v.y;
+                    } else {
+                        static_assert(Dimensions == 1, "Hybrid values use one or two channels per thread");
+                        value[0][j] = __bfloat162float(kv[size_t(id) * 512 + d]);
+                    }
+                    #pragma unroll
+                    for (int k = 0; k < Heads; ++k) pair[k][j] = weights[k * count + c];
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < Tile; ++j) if (valid[j]) {
+                #pragma unroll
+                for (int k = 0; k < Heads; ++k) {
+                    #pragma unroll
+                    for (int channel = 0; channel < Dimensions; ++channel)
+                        acc[k][channel] = acc[k][channel] * pair[k][j].x + pair[k][j].y * value[channel][j];
+                }
+            }
+        }
+        #pragma unroll
+        for (int k = 0; k < Heads; ++k) {
+            #pragma unroll
+            for (int channel = 0; channel < Dimensions; ++channel)
+                output[(size_t(token) * heads + h + k) * 512 + d + channel] =
+                    __float2bfloat16_rn(acc[k][channel] * inverse[size_t(token) * heads + h + k]);
+        }
+    }
+
+    // Stage a candidate tile once for 32 heads. The value recurrence retains
+    // the original candidate order and FP32 arithmetic, including skipped IDs.
+    __global__ void Glm5HybridPrefillValues(const __nv_bfloat16 *kv,
+            const int32_t *indices, const float2 *weights, const float *inverse,
+            int count, int cap, int heads, __nv_bfloat16 *output) {
+        constexpr int headTile = 32, candidateTile = 32, dimensions = 128;
+        const int row = blockIdx.z, head = blockIdx.x * headTile;
+        const int column = threadIdx.x % dimensions, group = threadIdx.x / dimensions;
+        indices += size_t(row) * count;
+        weights += (size_t(row) * heads + head) * count;
+        __shared__ float values[candidateTile][dimensions];
+        __shared__ float2 pairs[headTile][candidateTile];
+        __shared__ int ids[candidateTile];
+        float sums[headTile / 2] = {};
+        for (int first = 0; first < count; first += candidateTile) {
+            if (threadIdx.x < candidateTile) {
+                const int c = first + threadIdx.x, id = c < count ? indices[c] : -1;
+                ids[threadIdx.x] = id >= 0 && id < cap ? id : -1;
+            }
+            __syncthreads();
+            for (int i = threadIdx.x; i < candidateTile * dimensions; i += 256) {
+                const int c = i / dimensions, d = i % dimensions, id = ids[c];
+                values[c][d] = id >= 0 ? __bfloat162float(kv[size_t(id) * 512 + blockIdx.y * dimensions + d]) : 0.f;
+            }
+            for (int i = threadIdx.x; i < headTile * candidateTile; i += 256) {
+                const int c = i % candidateTile;
+                pairs[i / candidateTile][c] = ids[c] >= 0 ?
+                    weights[(i / candidateTile) * count + first + c] : make_float2(1.f, 0.f);
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int c = 0; c < candidateTile; ++c) if (ids[c] >= 0) {
+                const float value = values[c][column];
+                #pragma unroll
+                for (int a = 0; a < headTile / 2; ++a) {
+                    const float2 pair = pairs[group + 2 * a][c];
+                    sums[a] = sums[a] * pair.x + pair.y * value;
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int a = 0; a < headTile / 2; ++a) {
+            const size_t h = size_t(row) * heads + head + group + 2 * a;
+            output[h * 512 + blockIdx.y * dimensions + column] = __float2bfloat16_rn(sums[a] * inverse[h]);
+        }
+    }
 
     // ---------------- SparseAttention（BF16 mma 版本，SM80+） ----------------
     //
@@ -2005,30 +3713,92 @@ namespace {
     };
 
 
+
+    // Two independent stages; probabilities and online-softmax state stay
+    // shared so candidate order, BF16 rounding and MMA accumulation are unchanged.
+    template <int VALUE_SPLITS>
+    struct V41MmaPvPipelineShared {
+        struct Stage {
+            __nv_bfloat16 kvs[kMmaNC][kMmaDim / VALUE_SPLITS + 8];
+            float sc[kMmaHeads][kMmaNC];
+            int valid[kMmaNC];
+        } stages[2];
+        __nv_bfloat16 ps[kMmaHeads][kMmaPStride];
+        float mx[kMmaHeads], lsum[kMmaHeads], alpha[kMmaHeads];
+    };
+
+    __device__ __forceinline__ void V41CopyAsync16(void *dst, const void *src, bool valid) {
+    #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        const uint32_t shared = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+        // Preserve L1 reuse between nearby queries. A zero source size fills
+        // masked slots without dereferencing their candidate address.
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;" ::
+            "r"(shared), "l"(src), "r"(valid ? 16 : 0) : "memory");
+    #else
+        *static_cast<float4 *>(dst) = valid ? *static_cast<const float4 *>(src) : make_float4(0,0,0,0);
+    #endif
+    }
+
+
+
     // Independent candidate tiles materialize QK once. The consumer keeps
     // the original 64-slot online softmax and BF16 probability sequence.
-    __global__ void __launch_bounds__(kMmaThreads)
+    constexpr int kQkPrefetchCandidates = 32;
+    struct V41MmaScoresPrefetchShared {
+        __nv_bfloat16 qs[kMmaHeads][kMmaKvStride];
+        __nv_bfloat16 kvs[kQkPrefetchCandidates][kMmaKvStride];
+        float sc[kMmaHeads][kQkPrefetchCandidates];
+    };
+
+    template<bool BATCHED = false, bool PREFETCH = false>
+    __global__ void __launch_bounds__(PREFETCH ? kQkPrefetchCandidates * 4 : kMmaThreads)
     V41SparseAttentionScoresKernel(const __nv_bfloat16 *q, const __nv_bfloat16 *chunkKV, const __nv_bfloat16 *ringKV,
                                 const __nv_bfloat16 *compressedKV, const uint8_t *ringKV8, const uint8_t *compressedKV8,
                                 const int32_t *cmpIdx, int seqlen, int heads,
                                 int windowSize, int cap, int topWidth, int startPos,
                                 float *scores,
-                                int ringMode, int ringRowBytes, int cmpMode, int cmpRowBytes, int vecUnpack) {
+                                int ringMode, int ringRowBytes, int cmpMode, int cmpRowBytes, int vecUnpack,
+                                const V41AttentionDescriptor *descriptors = nullptr) {
+        constexpr int CANDIDATES = PREFETCH ? kQkPrefetchCandidates : kMmaNC;
+        constexpr int threads = CANDIDATES * 4, warps = CANDIDATES / 8;
+        V41DependencyWait();
+        V41DependencyLaunch();
 #if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
+        if constexpr (BATCHED) {
+            const auto &d = descriptors[blockIdx.x];
+            q=d.q; chunkKV=d.chunkKV; ringKV=d.ringKV; compressedKV=d.compressedKV;
+            cmpIdx=d.indices;
+            cap=d.cap; topWidth=d.topWidth; startPos=d.startPos; scores=d.scores;
+            if constexpr (!PREFETCH) {
+                ringKV8=d.ringKV8; compressedKV8=d.compressedKV8;
+                ringMode=d.ringMode; ringRowBytes=d.ringRowBytes; cmpMode=d.cmpMode;
+                cmpRowBytes=d.cmpRowBytes; vecUnpack=d.vecUnpack;
+            }
+            if (blockIdx.z >= ((windowSize + topWidth + kMmaNC - 1) / kMmaNC) * (kMmaNC / CANDIDATES)) return;
+        }
         extern __shared__ char v41MmaSharedRaw[];
-        V41MmaShared &sh = *reinterpret_cast<V41MmaShared*>(v41MmaSharedRaw);
+        using Shared = typename std::conditional<PREFETCH, V41MmaScoresPrefetchShared, V41MmaShared>::type;
+        Shared &sh = *reinterpret_cast<Shared*>(v41MmaSharedRaw);
 
-        const int t = blockIdx.x;                       // b * seqlen + i
+        const int t = BATCHED ? 0 : blockIdx.x;                       // b * seqlen + i
         const int b = t / seqlen, i = t % seqlen;
         const int pos = startPos + i;
+        const int chunkStart = BATCHED ? startPos - descriptors[blockIdx.x].chunkOffset : startPos;
         const int h0 = blockIdx.y * kMmaHeads;
         const int warp = threadIdx.x >> 5;
         const int lane = threadIdx.x & 31;
 
-        for (int v = threadIdx.x; v < kMmaHeads * (kMmaDim / 8); v += kMmaThreads) {
+        for (int v = threadIdx.x; v < kMmaHeads * (kMmaDim / 8); v += threads) {
             int hh = v / (kMmaDim / 8), dv = v % (kMmaDim / 8);
-            *((float4*)&sh.qs[hh][dv * 8]) =
-                *((const float4*)(q + ((uint64_t)t * heads + h0 + hh) * kMmaDim) + dv);
+            if constexpr (PREFETCH) {
+                const bool valid = h0 + hh < heads;
+                V41CopyAsync16(&sh.qs[hh][dv * 8],
+                    valid ? q + ((uint64_t)t * heads + h0 + hh) * kMmaDim + dv * 8 : q, valid);
+            } else {
+                *((float4*)&sh.qs[hh][dv * 8]) = h0 + hh < heads
+                    ? *((const float4*)(q + ((uint64_t)t * heads + h0 + hh) * kMmaDim) + dv)
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
         }
 
         const int winSlots = startPos == 0 ? min(seqlen, windowSize) : windowSize;
@@ -2044,9 +3814,11 @@ namespace {
         const int qkBRow = qkN * 8 + (lane & 7);
         const int qkBColBlk = ((lane >> 3) & 1) * 8;
         const int tile = blockIdx.z;
-        const int tileStart = tile * kMmaNC;
-        __syncthreads();
-        for (int slot = warp; slot < kMmaNC; slot += kMmaWarps) {
+        // The smaller producer tile still writes the original padded
+        // 64-candidate score layout; PV's online softmax is unchanged.
+        const int tileStart = tile * CANDIDATES;
+        if constexpr (!PREFETCH) __syncthreads();
+        for (int slot = warp; slot < CANDIDATES; slot += warps) {
             const int c = tileStart + slot;
             const __nv_bfloat16 *src = nullptr;
             const uint8_t *src8 = nullptr;
@@ -2057,9 +3829,9 @@ namespace {
                     int p = winStart + c;
                     if (p < 0 || p > pos) {
                         ok = false;
-                    } else if (p >= startPos) {
-                        src = chunkKV + ((uint64_t)b * seqlen + (p - startPos)) * kMmaDim;
-                    } else if (ringKV8 != nullptr) {
+                    } else if (p >= chunkStart) {
+                        src = chunkKV + ((uint64_t)b * seqlen + (p - chunkStart)) * kMmaDim;
+                    } else if (!PREFETCH && ringKV8 != nullptr) {
                         src8 = ringKV8 + ((uint64_t)b * windowSize + (p % windowSize)) * ringRowBytes;
                         src8Mode = ringMode;
                     } else {
@@ -2069,7 +3841,7 @@ namespace {
                     int idx = idxRow[c - winSlots];
                     if (idx < 0 || idx >= cap) {
                         ok = false;
-                    } else if (compressedKV8 != nullptr) {
+                    } else if (!PREFETCH && compressedKV8 != nullptr) {
                         src8 = compressedKV8 + ((uint64_t)b * cap + idx) * cmpRowBytes;
                         src8Mode = cmpMode;
                     } else {
@@ -2077,7 +3849,10 @@ namespace {
                     }
                 }
             }
-            if (!ok) {
+            if constexpr (PREFETCH) {
+                for (int v = lane; v < kMmaDim / 8; v += 32)
+                    V41CopyAsync16(&sh.kvs[slot][v * 8], ok ? src + v * 8 : q, ok);
+            } else if (!ok) {
                 for (int v = lane; v < kMmaDim / 8; v += 32) {
                     *((float4*)&sh.kvs[slot][v * 8]) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 }
@@ -2097,6 +3872,12 @@ namespace {
                     *((float4*)&sh.kvs[slot][v * 8]) = *((const float4*)src + v);
                 }
             }
+        }
+        // Q and KV use disjoint shared storage until this wait and CTA
+        // barrier publish every thread's asynchronous copies to MMA peers.
+        if constexpr (PREFETCH) {
+            asm volatile("cp.async.commit_group;" ::: "memory");
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
         }
         __syncthreads();
 
@@ -2122,14 +3903,16 @@ namespace {
         }
         __syncthreads();
 
-        for (int v = threadIdx.x; v < kMmaHeads * kMmaNC; v += kMmaThreads) {
-            const int row = v / kMmaNC, col = v % kMmaNC;
-            scores[(((uint64_t)t * heads + h0 + row) * tilesTotal + tile) * kMmaNC + col] = sh.sc[row][col];
+        for (int v = threadIdx.x; v < kMmaHeads * CANDIDATES; v += threads) {
+            const int row = v / CANDIDATES, col = v % CANDIDATES;
+            if (h0 + row < heads) {
+                scores[((uint64_t)t * heads + h0 + row) * tilesTotal * kMmaNC + tileStart + col] = sh.sc[row][col];
+            }
         }
 #endif
     }
 
-    template <int VALUE_SPLITS, bool MATERIALIZED = false>
+    template <int VALUE_SPLITS, bool MATERIALIZED = false, bool BATCHED = false, bool PIPELINED = false>
     __global__ void __launch_bounds__(kMmaThreads)
     V41SparseAttentionMmaKernel(const __nv_bfloat16 *q, const __nv_bfloat16 *chunkKV, const __nv_bfloat16 *ringKV,
                                 const __nv_bfloat16 *compressedKV, const uint8_t *ringKV8, const uint8_t *compressedKV8,
@@ -2137,15 +3920,28 @@ namespace {
                                 int windowSize, int cap, int topWidth, int startPos, float scale,
                                 __nv_bfloat16 *out,
                                 int ringMode, int ringRowBytes, int cmpMode, int cmpRowBytes, int vecUnpack,
-                                const float *scores = nullptr) {
+                                const float *scores = nullptr, const V41AttentionDescriptor *descriptors = nullptr) {
+        V41DependencyWait();
+        V41DependencyLaunch();
 #if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
+        if constexpr (BATCHED) {
+            const auto &d = descriptors[blockIdx.x];
+            q=d.q; chunkKV=d.chunkKV; ringKV=d.ringKV; compressedKV=d.compressedKV;
+            ringKV8=d.ringKV8; compressedKV8=d.compressedKV8; cmpIdx=d.indices; out=d.output;
+            cap=d.cap; topWidth=d.topWidth; startPos=d.startPos; scores=d.scores;
+            ringMode=d.ringMode; ringRowBytes=d.ringRowBytes; cmpMode=d.cmpMode;
+            cmpRowBytes=d.cmpRowBytes; vecUnpack=d.vecUnpack;
+        }
         extern __shared__ char v41MmaSharedRaw[];
-        using Shared = typename std::conditional<MATERIALIZED, V41MmaPvShared<VALUE_SPLITS>, V41MmaShared>::type;
+        using SerialShared = typename std::conditional<MATERIALIZED, V41MmaPvShared<VALUE_SPLITS>, V41MmaShared>::type;
+        using Shared = typename std::conditional<PIPELINED, V41MmaPvPipelineShared<VALUE_SPLITS>, SerialShared>::type;
+        static_assert(!PIPELINED || MATERIALIZED, "Pipeline requires materialized QK");
         Shared &sh = *reinterpret_cast<Shared*>(v41MmaSharedRaw);
 
-        const int t = blockIdx.x;                       // b * seqlen + i
+        const int t = BATCHED ? 0 : blockIdx.x;                       // b * seqlen + i
         const int b = t / seqlen, i = t % seqlen;
         const int pos = startPos + i;
+        const int chunkStart = BATCHED ? startPos - descriptors[blockIdx.x].chunkOffset : startPos;
         const int h0 = blockIdx.y * kMmaHeads;
         const int warp = threadIdx.x >> 5;
         const int lane = threadIdx.x & 31;
@@ -2153,8 +3949,9 @@ namespace {
         if constexpr (!MATERIALIZED) {
             for (int v = threadIdx.x; v < kMmaHeads * (kMmaDim / 8); v += kMmaThreads) {
                 int hh = v / (kMmaDim / 8), dv = v % (kMmaDim / 8);
-                *((float4*)&sh.qs[hh][dv * 8]) =
-                    *((const float4*)(q + ((uint64_t)t * heads + h0 + hh) * kMmaDim) + dv);
+                *((float4*)&sh.qs[hh][dv * 8]) = h0 + hh < heads
+                    ? *((const float4*)(q + ((uint64_t)t * heads + h0 + hh) * kMmaDim) + dv)
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
         }
         for (int r = threadIdx.x; r < kMmaHeads; r += kMmaThreads) {
@@ -2195,9 +3992,111 @@ namespace {
         const int pvAColBlk = (lane >> 4) * 8;
         const int pvBRow = lane & 15;
 
+        auto preload = [&](int tileIndex) {
+            if constexpr (PIPELINED) {
+                auto &dst = sh.stages[tileIndex & 1];
+                for (int item = threadIdx.x; item < kMmaNC * (loadDim / 16); item += kMmaThreads) {
+                    const int slot = item / (loadDim / 16), vector = item % (loadDim / 16);
+                    const int c = tileIndex * kMmaNC + slot;
+                    const __nv_bfloat16 *src = chunkKV;
+                    bool ok = c < totalCand;
+                    if (ok) {
+                        if (c < winSlots) {
+                            const int p = winStart + c;
+                            ok = p >= 0 && p <= pos;
+                            if (ok) src = p >= chunkStart ?
+                                chunkKV + ((uint64_t)b * seqlen + p - chunkStart) * kMmaDim :
+                                ringKV + ((uint64_t)b * windowSize + p % windowSize) * kMmaDim;
+                        } else {
+                            const int idx = idxRow[c - winSlots];
+                            ok = idx >= 0 && idx < cap;
+                            if (ok) src = compressedKV + ((uint64_t)b * cap + idx) * kMmaDim;
+                        }
+                    }
+                    V41CopyAsync16(&dst.kvs[slot][vector * 16], src + loadBase + vector * 16, ok);
+                    V41CopyAsync16(&dst.kvs[slot][vector * 16 + 8], src + loadBase + vector * 16 + 8, ok);
+                    if (vector == 0) dst.valid[slot] = ok;
+                }
+                for (int item = threadIdx.x; item < kMmaHeads * kMmaNC / 4; item += kMmaThreads) {
+                    const int row = item / (kMmaNC / 4), col = item % (kMmaNC / 4) * 4;
+                    const bool valid = h0 + row < heads;
+                    const float *src = valid ?
+                        scores + (((uint64_t)t * heads + h0 + row) * tilesTotal + tileIndex) * kMmaNC + col : scores;
+                    V41CopyAsync16(&dst.sc[row][col], src, valid);
+                }
+                asm volatile("cp.async.commit_group;" ::: "memory");
+            }
+        };
+        if constexpr (PIPELINED) preload(0);
+
         for (int tile = 0; tile < tilesTotal; tile++) {
+            auto &tileData = [&]() -> auto & {
+                if constexpr (PIPELINED) return sh.stages[tile & 1];
+                else return sh;
+            }();
             const int tileStart = tile * kMmaNC;
+            // wait_group completes each thread's copies; the CTA barrier
+            // publishes them to peers and retires reads of the previous stage.
+            if constexpr (PIPELINED) asm volatile("cp.async.wait_group 0;" ::: "memory");
             __syncthreads();
+            if constexpr (PIPELINED) {
+                if (tile + 1 < tilesTotal) preload(tile + 1);
+            } else if constexpr (MATERIALIZED) {
+                // Distribute short value slices across threads, instead of
+                // reserving a mostly idle warp for each candidate. This only
+                // changes loads; probability rounding and PV order stay intact.
+            for (int item = threadIdx.x; item < kMmaNC * (loadDim / 16); item += kMmaThreads) {
+                const int slot = item / (loadDim / 16), vector = item % (loadDim / 16);
+                const int c = tileStart + slot;
+                const __nv_bfloat16 *src = nullptr;
+                const uint8_t *src8 = nullptr;
+                int src8Mode = 1;
+                bool ok = c < totalCand;
+                if (ok) {
+                    if (c < winSlots) {
+                        int p = winStart + c;
+                        if (p < 0 || p > pos) {
+                            ok = false;
+                        } else if (p >= chunkStart) {
+                            src = chunkKV + ((uint64_t)b * seqlen + (p - chunkStart)) * kMmaDim;
+                        } else if (ringKV8 != nullptr) {
+                            src8 = ringKV8 + ((uint64_t)b * windowSize + (p % windowSize)) * ringRowBytes;
+                            src8Mode = ringMode;
+                        } else {
+                            src = ringKV + ((uint64_t)b * windowSize + (p % windowSize)) * kMmaDim;
+                        }
+                    } else {
+                        int idx = idxRow[c - winSlots];
+                        if (idx < 0 || idx >= cap) {
+                            ok = false;
+                        } else if (compressedKV8 != nullptr) {
+                            src8 = compressedKV8 + ((uint64_t)b * cap + idx) * cmpRowBytes;
+                            src8Mode = cmpMode;
+                        } else {
+                            src = compressedKV + ((uint64_t)b * cap + idx) * kMmaDim;
+                        }
+                    }
+                }
+                __nv_bfloat16 *dst = &tileData.kvs[slot][vector * 16];
+                if (!ok) {
+                    ((float4*)dst)[0] = make_float4(0.f,0.f,0.f,0.f);
+                    ((float4*)dst)[1] = make_float4(0.f,0.f,0.f,0.f);
+                } else if (src8 != nullptr) {
+                    if (vecUnpack) {
+                        V41LoadKvRow16Bf16(src8, kMmaDim, loadBase + vector * 16, src8Mode, dst);
+                    } else {
+                        #pragma unroll
+                        for (int j = 0; j < 16; ++j)
+                            dst[j] = __float2bfloat16_rn(V41LoadKvRow(
+                                src8, kMmaDim, loadBase + vector * 16 + j, src8Mode));
+                    }
+                } else {
+                    ((float4*)dst)[0] = ((const float4*)(src+loadBase+vector*16))[0];
+                    ((float4*)dst)[1] = ((const float4*)(src+loadBase+vector*16))[1];
+                }
+                if (vector == 0) tileData.valid[slot] = ok ? 1 : 0;
+            }
+            } else {
             for (int slot = warp; slot < kMmaNC; slot += kMmaWarps) {
                 const int c = tileStart + slot;
                 const __nv_bfloat16 *src = nullptr;
@@ -2209,8 +4108,8 @@ namespace {
                         int p = winStart + c;
                         if (p < 0 || p > pos) {
                             ok = false;
-                        } else if (p >= startPos) {
-                            src = chunkKV + ((uint64_t)b * seqlen + (p - startPos)) * kMmaDim;
+                        } else if (p >= chunkStart) {
+                            src = chunkKV + ((uint64_t)b * seqlen + (p - chunkStart)) * kMmaDim;
                         } else if (ringKV8 != nullptr) {
                             src8 = ringKV8 + ((uint64_t)b * windowSize + (p % windowSize)) * ringRowBytes;
                             src8Mode = ringMode;
@@ -2231,34 +4130,39 @@ namespace {
                 }
                 if (!ok) {
                     for (int v = lane; v < loadDim / 8; v += 32) {
-                        *((float4*)&sh.kvs[slot][v * 8]) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        *((float4*)&tileData.kvs[slot][v * 8]) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     }
                 } else if (src8 != nullptr) {
                     // 就地解到 BF16 片段再进 mma；FP4 的值在 BF16 上是精确的
                     if (vecUnpack) {
                         // Decode only the current output slice in 16-value groups.
                         for (int v = lane; v < loadDim / 16; v += 32)
-                            V41LoadKvRow16Bf16(src8, kMmaDim, loadBase + v * 16, src8Mode, &sh.kvs[slot][v * 16]);
+                            V41LoadKvRow16Bf16(src8, kMmaDim, loadBase + v * 16, src8Mode, &tileData.kvs[slot][v * 16]);
                     } else {
                         for (int d = lane; d < loadDim; d += 32) {
-                            sh.kvs[slot][d] = __float2bfloat16_rn(V41LoadKvRow(src8, kMmaDim, loadBase + d, src8Mode));
+                            tileData.kvs[slot][d] = __float2bfloat16_rn(V41LoadKvRow(src8, kMmaDim, loadBase + d, src8Mode));
                         }
                     }
                 } else {
                     for (int v = lane; v < loadDim / 8; v += 32) {
-                        *((float4*)&sh.kvs[slot][v * 8]) = *((const float4*)(src + loadBase) + v);
+                        *((float4*)&tileData.kvs[slot][v * 8]) = *((const float4*)(src + loadBase) + v);
                     }
                 }
                 if (lane == 0) {
-                    sh.valid[slot] = ok ? 1 : 0;
+                    tileData.valid[slot] = ok ? 1 : 0;
                 }
             }
-            __syncthreads();
+            }
+            if constexpr (!PIPELINED) __syncthreads();
 
-            if constexpr (MATERIALIZED) {
+            if constexpr (PIPELINED) {
+                // Both stage buffers were made visible by the wait + CTA barrier above.
+            } else if constexpr (MATERIALIZED) {
                 for (int v = threadIdx.x; v < kMmaHeads * kMmaNC; v += kMmaThreads) {
                     const int row = v / kMmaNC, col = v % kMmaNC;
-                    sh.sc[row][col] = scores[(((uint64_t)t * heads + h0 + row) * tilesTotal + tile) * kMmaNC + col];
+                    tileData.sc[row][col] = h0 + row < heads
+                        ? scores[(((uint64_t)t * heads + h0 + row) * tilesTotal + tile) * kMmaNC + col]
+                        : 0.0f;
                 }
                 __syncthreads();
             } else {
@@ -2269,18 +4173,18 @@ namespace {
     #pragma unroll 2
                     for (int k = 0; k < kMmaDim; k += 32) {
                         V41LdmX4(a, &sh.qs[qkARow][k + qkAColBlk]);
-                        V41LdmX2(bb, &sh.kvs[qkBRow][k + qkBColBlk]);
+                        V41LdmX2(bb, &tileData.kvs[qkBRow][k + qkBColBlk]);
                         V41MmaBf16(d0, a, bb);
                         V41LdmX4(a, &sh.qs[qkARow][k + 16 + qkAColBlk]);
-                        V41LdmX2(bb, &sh.kvs[qkBRow][k + 16 + qkBColBlk]);
+                        V41LdmX2(bb, &tileData.kvs[qkBRow][k + 16 + qkBColBlk]);
                         V41MmaBf16(d1, a, bb);
                     }
                     const int r = qkM * 16 + (lane >> 2);
                     const int c = qkN * 8 + (lane & 3) * 2;
-                    sh.sc[r][c] = d0[0] + d1[0];
-                    sh.sc[r][c + 1] = d0[1] + d1[1];
-                    sh.sc[r + 8][c] = d0[2] + d1[2];
-                    sh.sc[r + 8][c + 1] = d0[3] + d1[3];
+                    tileData.sc[r][c] = d0[0] + d1[0];
+                    tileData.sc[r][c + 1] = d0[1] + d1[1];
+                    tileData.sc[r + 8][c] = d0[2] + d1[2];
+                    tileData.sc[r + 8][c + 1] = d0[3] + d1[3];
                 }
                 __syncthreads();
 
@@ -2295,8 +4199,8 @@ namespace {
 #pragma unroll
                 for (int c = 0; c < perThread; c++) {
                     int col = sub * perThread + c;
-                    bool ok = sh.valid[col] != 0;
-                    float v = ok ? sh.sc[row][col] * scale : -FLT_MAX;
+                    bool ok = tileData.valid[col] != 0;
+                    float v = ok ? tileData.sc[row][col] * scale : -FLT_MAX;
                     oks[c] = ok;
                     vals[c] = v;
                     m = fmaxf(m, v);
@@ -2318,6 +4222,10 @@ namespace {
                 s += __shfl_xor_sync(0xffffffff, s, 2);
                 s += __shfl_xor_sync(0xffffffff, s, 4);
                 s += __shfl_xor_sync(0xffffffff, s, 8);
+                // Every lane must finish reading the previous maximum before
+                // lane 0 overwrites it; shuffle synchronization is not a
+                // shared-memory barrier under independent thread scheduling.
+                __syncwarp();
                 if (sub == 0) {
                     float a = __expf(oldMx - newMx);
                     sh.alpha[row] = a;
@@ -2344,7 +4252,7 @@ namespace {
 #pragma unroll
                     for (int n = 0; n < kMmaPvTiles; n++) {
                         uint32_t bb[2];
-                        V41LdmX2T(bb, &sh.kvs[k + pvBRow][(MATERIALIZED ? 0 : valueBase) + pvSlice * kMmaDimSlice + n * 8]);
+                        V41LdmX2T(bb, &tileData.kvs[k + pvBRow][(MATERIALIZED ? 0 : valueBase) + pvSlice * kMmaDimSlice + n * 8]);
                         V41MmaBf16(acc[n], a, bb);
                     }
                 }
@@ -2355,22 +4263,27 @@ namespace {
         const int outRow0 = pvM * 16 + (lane >> 2);
         const int outRow1 = outRow0 + 8;
         const int outCol = valueBase + pvSlice * kMmaDimSlice + (lane & 3) * 2;
-        const float denom0 = sh.lsum[outRow0] + expf(sink[h0 + outRow0] - sh.mx[outRow0]);
-        const float inv0 = 1.0f / denom0;
-        const float denom1 = sh.lsum[outRow1] + expf(sink[h0 + outRow1] - sh.mx[outRow1]);
-        const float inv1 = 1.0f / denom1;
+        const bool valid0 = h0 + outRow0 < heads, valid1 = h0 + outRow1 < heads;
+        const float inv0 = valid0 ? 1.0f / (sh.lsum[outRow0] + expf(sink[h0 + outRow0] - sh.mx[outRow0])) : 0.0f;
+        const float inv1 = valid1 ? 1.0f / (sh.lsum[outRow1] + expf(sink[h0 + outRow1] - sh.mx[outRow1])) : 0.0f;
         __nv_bfloat16 *o0 = out + ((uint64_t)t * heads + h0 + outRow0) * kMmaDim;
         __nv_bfloat16 *o1 = out + ((uint64_t)t * heads + h0 + outRow1) * kMmaDim;
 #pragma unroll
         for (int n = 0; n < kMmaPvTiles; n++) {
             int d = outCol + n * 8;
-            o0[d] = __float2bfloat16_rn(acc[n][0] * inv0);
-            o0[d + 1] = __float2bfloat16_rn(acc[n][1] * inv0);
-            o1[d] = __float2bfloat16_rn(acc[n][2] * inv1);
-            o1[d + 1] = __float2bfloat16_rn(acc[n][3] * inv1);
+            if (valid0) {
+                o0[d] = __float2bfloat16_rn(acc[n][0] * inv0);
+                o0[d + 1] = __float2bfloat16_rn(acc[n][1] * inv0);
+            }
+            if (valid1) {
+                o1[d] = __float2bfloat16_rn(acc[n][2] * inv1);
+                o1[d + 1] = __float2bfloat16_rn(acc[n][3] * inv1);
+            }
         }
 #endif
     }
+
+    #include "deepseekv41-prefill-shared-kv.cuh"
 
     // Check the compiled image as well as hardware. An SM75 PTX image JITed
     // on a newer GPU still contains the #if-disabled MMA body. Resource or
@@ -2413,7 +4326,8 @@ namespace {
 
     // Cache the architecture per host thread/device: querying it for every
     // decode layer would add runtime API traffic to an already small launch.
-    bool V41IsSm75() {
+    template <int Major, int Minor>
+    bool V41IsSm() {
         static thread_local int cached[16] = {};
         const int device = FastllmCudaGetDevice();
         if (device < 0 || device >= 16) return false;
@@ -2428,9 +4342,61 @@ namespace {
                 fprintf(stderr, "[Fastllm] V4.1 decode architecture query failed: %s\n", cudaGetErrorString(status));
                 return false;
             }
-            cached[device] = major == 7 && minor == 5 ? 1 : -1;
+            cached[device] = major == Major && minor == Minor ? 1 : -1;
         }
         return cached[device] == 1;
+    }
+
+    bool V41IsSm75() { return V41IsSm<7, 5>(); }
+    template <auto Kernel, typename... Args>
+    bool V41LaunchDependent(dim3 grid, dim3 block, size_t shared, Args... args) {
+#if CUDART_VERSION >= 12000
+        static thread_local int capable[16] = {};
+        const int device = FastllmCudaGetDevice();
+        bool pdl = false;
+        if (device >= 0 && device < 16) {
+            if (!capable[device]) {
+                int major = 0; cudaFuncAttributes attr{};
+                const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+                    cudaFuncGetAttributes(&attr, Kernel) == cudaSuccess;
+                capable[device] = ok && major >= 9 && attr.binaryVersion >= 90 && attr.ptxVersion >= 90 ? 1 : -1;
+            }
+            pdl = capable[device] == 1;
+        }
+        if (!pdl) {
+            Kernel<<<grid, block, shared, cudaStreamPerThread>>>(args...);
+            return cudaPeekAtLastError() == cudaSuccess;
+        }
+        cudaLaunchConfig_t cfg{}; cfg.gridDim = grid; cfg.blockDim = block;
+        cfg.dynamicSmemBytes = shared; cfg.stream = cudaStreamPerThread;
+        cudaLaunchAttribute attr{}; attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs = &attr; cfg.numAttrs = pdl ? 1 : 0;
+        const auto status = cudaLaunchKernelEx(&cfg, Kernel, args...);
+        if (status != cudaSuccess) {
+            FastllmCudaSetThreadError();
+            fprintf(stderr, "[Fastllm] V4.1 dependent launch failed: %s\n", cudaGetErrorString(status));
+            return false;
+        }
+        return true;
+#else
+        Kernel<<<grid, block, shared, cudaStreamPerThread>>>(args...);
+        return cudaPeekAtLastError() == cudaSuccess;
+#endif
+    }
+
+
+    void V41LaunchHcDecodeDots(const __nv_bfloat16 *x, const float *fn,
+                              int tokens, int flatDim, float *mix) {
+        const dim3 grid(25, tokens);
+        if (tokens <= 8 && flatDim >= 16384 && flatDim <= 32768 && V41IsSm<9, 0>()) {
+            if (tokens <= 3)
+                V41HcDecodeDotsSm90<64><<<grid, kHcThreads>>>(x, fn, flatDim, mix);
+            else
+                V41HcDecodeDotsSm90<16><<<grid, kHcThreads>>>(x, fn, flatDim, mix);
+        } else {
+            V41HcDecodeDots<<<grid, kHcThreads>>>(x, fn, flatDim, mix);
+        }
     }
 
     bool V41EnvOn(const char *name) {
@@ -2477,6 +4443,41 @@ namespace {
         if (lane == 0) output[(uint64_t)token * n + row] = __float2bfloat16_rn(total);
     }
 
+    // Eight consecutive BF16 values per lane reduce the number of CTAs on
+    // large tensors. Four lanes still reduce exactly one block-32 maximum;
+    // conversion, scaling and storage rounding are unchanged.
+
+template<int V>
+__global__ void V41QuantizeActivationVectorKernel(const __nv_bfloat16 *input, __nv_bfloat16 *output, uint64_t elements) {
+    constexpr int GROUP = 32 / V;
+    const uint64_t index = ((uint64_t)blockIdx.x * blockDim.x + threadIdx.x) * V;
+    __align__(16) __nv_bfloat16 values[V];
+    if (index + V <= elements) {
+        if constexpr (V == 8) *reinterpret_cast<uint4*>(values) = *reinterpret_cast<const uint4*>(input + index);
+        if constexpr (V == 4) *reinterpret_cast<uint2*>(values) = *reinterpret_cast<const uint2*>(input + index);
+        if constexpr (V == 2) *reinterpret_cast<uint32_t*>(values) = *reinterpret_cast<const uint32_t*>(input + index);
+    } else {
+#pragma unroll
+        for (int j = 0; j < V; ++j) values[j] = index+j < elements ? input[index+j] : __float2bfloat16_rn(0.f);
+    }
+    float maximum = 0.f;
+#pragma unroll
+    for (int j = 0; j < V; ++j) maximum = fmaxf(maximum, fabsf(__bfloat162float(values[j])));
+#pragma unroll
+    for (int offset = GROUP/2; offset; offset >>= 1)
+        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, offset, GROUP));
+    const float scale = V41QuantScaleDev(maximum, 1);
+#pragma unroll
+    for (int j = 0; j < V; ++j) values[j] = __float2bfloat16_rn(V41QuantValueDev(__bfloat162float(values[j]), scale, 1));
+    if (index + V <= elements) {
+        if constexpr (V == 8) *reinterpret_cast<uint4*>(output + index) = *reinterpret_cast<const uint4*>(values);
+        if constexpr (V == 4) *reinterpret_cast<uint2*>(output + index) = *reinterpret_cast<const uint2*>(values);
+        if constexpr (V == 2) *reinterpret_cast<uint32_t*>(output + index) = *reinterpret_cast<const uint32_t*>(values);
+    } else {
+#pragma unroll
+        for (int j = 0; j < V; ++j) if (index+j < elements) output[index+j] = values[j];
+    }
+}
     template<class T>
     __global__ void V41QuantizeActivationKernel(const T *input, T *output, uint64_t elements) {
         uint64_t index = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -2488,26 +4489,128 @@ namespace {
         if (index < elements) V41Store<T>(output, index, V41QuantValueDev(value, scale, 1));
     }
 
+    // Match FastllmRMSNormKernelInner1<512>: pairwise loading, FMA order,
+    // shuffle-down tree, and BF16 output rounding. Q quantization consumes that
+    // rounded value, never the unrounded FP32 expression.
+    template <int CACHE_PAIRS = 0, bool QUANTIZE_QUERY = true>
+    __global__ void V41QKVNormQuantKernel(const __nv_bfloat16 *q, const __nv_bfloat16 *kv,
+            const float *qw, const float *kw, __nv_bfloat16 *qn, __nv_bfloat16 *qq,
+            __nv_bfloat16 *kn, int qdim, int kdim, int qStride, int kStride, float eps) {
+        const bool query = (blockIdx.x & 1) == 0;
+        const int token = blockIdx.x / 2, dim = query ? qdim : kdim;
+        const auto *input = reinterpret_cast<const __nv_bfloat162 *>(query ? q : kv) +
+            (size_t)token * ((query ? qStride : kStride) / 2);
+        auto *output = reinterpret_cast<__nv_bfloat162 *>(query ? qn : kn) + (size_t)token * (dim / 2);
+        const float *weight = query ? qw : kw;
+        const int tid = threadIdx.x, lane = tid % 32;
+        __shared__ float warpSums[16];
+        __nv_bfloat162 values[CACHE_PAIRS ? CACHE_PAIRS : 1];
+        float2 weights[CACHE_PAIRS ? CACHE_PAIRS : 1];
+        float sum = 0.0f;
+        for (int i = tid; i < dim / 2; i += 512) {
+            const __nv_bfloat162 v = input[i];
+            if constexpr (CACHE_PAIRS) {
+                values[i / 512] = v;
+                weights[i / 512] = make_float2(__ldg(weight + 2 * i), __ldg(weight + 2 * i + 1));
+            }
+            const float lo = __bfloat162float(v.x), hi = __bfloat162float(v.y);
+            sum += lo * lo + hi * hi;
+        }
+        for (int offset = 16; offset; offset >>= 1) sum += __shfl_down_sync(0xffffffff, sum, offset);
+        if (lane == 0) warpSums[tid / 32] = sum;
+        __syncthreads();
+        float val = lane < 16 ? warpSums[lane] : 0.0f;
+        for (int offset = 16; offset; offset >>= 1) val += __shfl_down_sync(0xffffffff, val, offset);
+        const float s = rsqrtf(__shfl_sync(0xffffffff, val, 0) / dim + eps);
+        // Uniform iteration count keeps every lane participating in shuffles.
+        for (int base = 0; base < dim / 2; base += 512) {
+            const int i = base + tid;
+            __nv_bfloat162 v = {};
+            if (i < dim / 2) {
+                // Small Q/KV rows fit in registers: overlap weight loads with
+                // the sum reduction and avoid reloading the BF16 input.
+                const float2 w = CACHE_PAIRS ? weights[base / 512] :
+                    make_float2(__ldg(weight + 2 * i), __ldg(weight + 2 * i + 1));
+                v = CACHE_PAIRS ? values[base / 512] : input[i];
+                v.x = __float2bfloat16_rn(__bfloat162float(v.x) * s * w.x);
+                v.y = __float2bfloat16_rn(__bfloat162float(v.y) * s * w.y);
+                output[i] = v;
+            }
+            if (query && QUANTIZE_QUERY) {
+                float maximum = fmaxf(fabsf(__bfloat162float(v.x)), fabsf(__bfloat162float(v.y)));
+                // Sixteen lanes hold one contiguous 32-element quantization block.
+                for (int offset = 8; offset; offset >>= 1)
+                    maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, offset, 16));
+                const float qs = V41QuantScaleDev(maximum, 1);
+                v.x = __float2bfloat16_rn(V41QuantValueDev(__bfloat162float(v.x), qs, 1));
+                v.y = __float2bfloat16_rn(V41QuantValueDev(__bfloat162float(v.y), qs, 1));
+                if (i < dim / 2) reinterpret_cast<__nv_bfloat162 *>(qq)[(size_t)token * (dim / 2) + i] = v;
+            }
+        }
+    }
+
+    // Two physical warps groups reproduce all sixteen logical warp sums in
+    // the existing order, with fewer idle threads for the short KV row.
+    __global__ void V41QKVNormPackedBf16Kernel(const __nv_bfloat16 *qkv,
+            const float *qw, const float *kw, __nv_bfloat16 *qn, __nv_bfloat16 *kn,
+            int qdim, int kdim, float eps) {
+        V41DependencyWait(); V41DependencyLaunch();
+        const bool query = !(blockIdx.x & 1);
+        const int token = blockIdx.x / 2, dim = query ? qdim : kdim;
+        const auto *input = reinterpret_cast<const __nv_bfloat162*>(qkv + token * (qdim + kdim) + (query ? 0 : qdim));
+        auto *output = reinterpret_cast<__nv_bfloat162*>(query ? qn : kn) + token * (dim / 2);
+        const float *weight = query ? qw : kw;
+        const int tid = threadIdx.x, lane = tid & 31;
+        __shared__ float warpSums[16];
+        __nv_bfloat162 values[2][2]; float2 weights[2][2];
+        float sums[2] = {};
+#pragma unroll
+        for (int v = 0; v < 2; ++v) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int at = tid + v * 256 + i * 512;
+                if (at < dim / 2) {
+                    const auto value = input[at]; values[v][i] = value;
+                    weights[v][i] = make_float2(weight[2 * at], weight[2 * at + 1]);
+                    const float lo = __bfloat162float(value.x), hi = __bfloat162float(value.y);
+                    sums[v] += lo * lo + hi * hi;
+                }
+            }
+            for (int offset = 16; offset; offset >>= 1)
+                sums[v] += __shfl_down_sync(0xffffffff, sums[v], offset);
+            if (!lane) warpSums[v * 8 + tid / 32] = sums[v];
+        }
+        __syncthreads();
+        float sum = lane < 16 ? warpSums[lane] : 0.f;
+        for (int offset = 16; offset; offset >>= 1) sum += __shfl_down_sync(0xffffffff, sum, offset);
+        const float scale = rsqrtf(__shfl_sync(0xffffffff, sum, 0) / dim + eps);
+#pragma unroll
+        for (int v = 0; v < 2; ++v) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int at = tid + v * 256 + i * 512;
+                if (at < dim / 2) {
+                    auto value = values[v][i]; const auto w = weights[v][i];
+                    value.x = __float2bfloat16_rn(__bfloat162float(value.x) * scale * w.x);
+                    value.y = __float2bfloat16_rn(__bfloat162float(value.y) * scale * w.y);
+                    output[at] = value;
+                }
+            }
+        }
+    }
+
     // ---------------- QuantizeKV ----------------
 
-    constexpr int kKvQuantThreads = 128;
-
     // 每个 block 处理一行；blockSize 个线程为一组处理一个 scale 块，lane 对应块内元素。
-    // scale 的推导（V41QuantScaleDev）与伪量化 (DeepSeekV41FakeQuantRow) 共用，
-    // 因此对已伪量化过的行是幂等的，即 FP4 / FP8 存储无损。
+    // Reuse the fake-quantization grid, including the subnormal E4M3 case
+    // where the quantized maximum alone would otherwise halve the scale.
     template <typename T>
-    __global__ void V41QuantizeKVKernel(const T *input, uint8_t *output, int rows, int dim,
-                                        int quantMode, int blockSize, int rowBytes) {
-        const int row = blockIdx.x;
-        if (row >= rows) {
-            return;
-        }
+    __device__ __forceinline__ void V41QuantizeKVRow(const T *src, uint8_t *dst, int dim,
+                                   int quantMode, int blockSize) {
         const int nblocks = dim / blockSize;
         const int groups = kKvQuantThreads / blockSize;
         const int gid = threadIdx.x / blockSize;
         const int lane = threadIdx.x % blockSize;
-        const T *src = input + (uint64_t)row * dim;
-        uint8_t *dst = output + (uint64_t)row * rowBytes;
         uint8_t *scales = dst + (quantMode == 1 ? dim : dim / 2);
         const float qmax = quantMode == 1 ? 448.0f : 6.0f;
         // 固定迭代次数，保证组内所有 lane 都参与 __shfl（否则归约会读到未定义值）
@@ -2521,7 +4624,11 @@ namespace {
             for (int o = blockSize >> 1; o > 0; o >>= 1) {
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o));
             }
-            const float scale = V41QuantScaleDev(amax, quantMode);
+            float scale = V41QuantScaleDev(amax, quantMode);
+            // A 2^-8 E4M3 scale may round its maximum to 4*scale = 2^-6.
+            // Recomputing from that maximum gives 2^-9 and clips it to 6*2^-9.
+            // Preserve the original grid in storage; leave RotaryQuant intact.
+            if (quantMode == 3 && amax == 0x1p-6f) scale = 0x1p-8f;
             const float q = fminf(qmax, fmaxf(-qmax, v / scale));
             if (quantMode == 1) {
                 __nv_fp8_e4m3 code(q);
@@ -2547,16 +4654,25 @@ namespace {
         }
     }
 
+    template <typename T>
+    __global__ void V41QuantizeKVKernel(const T *input, uint8_t *output, int rows, int dim,
+                                      int quantMode, int blockSize, int rowBytes) {
+        const int row = blockIdx.x;
+        if (row < rows)
+            V41QuantizeKVRow(input + (uint64_t)row * dim,
+                            output + (uint64_t)row * rowBytes, dim, quantMode, blockSize);
+    }
+
     // ---------------- WindowStore ----------------
 
     __global__ void V41WindowStoreKernel(const uint8_t *chunk, uint8_t *ring, int seqlen, int rowBytes,
-                                         int startPos, int windowSize, int firstRow) {
+                                         int startPos, int windowSize, int firstRow, const int *devicePosition) {
         const int b = blockIdx.y;
         const int i = firstRow + blockIdx.x;
         if (i >= seqlen) {
             return;
         }
-        const int slot = (startPos + i) % windowSize;
+        const int slot = ((devicePosition ? *devicePosition : startPos) + i) % windowSize;
         const uint8_t *src = chunk + ((uint64_t)b * seqlen + i) * rowBytes;
         uint8_t *dst = ring + ((uint64_t)b * windowSize + slot) * rowBytes;
         for (int k = threadIdx.x; k < rowBytes; k += blockDim.x) {
@@ -2609,12 +4725,14 @@ namespace {
         }
         return true;
     }
+    #include "deepseekv41-prefill-attention.cuh"
+    #include "deepseekv41-flashinfer-fp16.cuh"
 }
 
 // ==================== 导出接口 ====================
 
 template <bool QUANTIZE>
-static bool V41RunSharedSwiglu(const fastllm::Data &input, float limit, fastllm::Data &output) {
+static bool V41RunSharedSwiglu(const fastllm::Data &input, float limit, fastllm::Data &output, const float *routeScales = nullptr) {
     if (!V41OnCuda(input) || input.multiDeviceData || input.dims.empty() ||
         input.dims.back() <= 0 || input.dims.back() % 2 || !V41IsFloatType(input.dataType)) return false;
     auto dims = input.dims;
@@ -2627,20 +4745,431 @@ static bool V41RunSharedSwiglu(const fastllm::Data &input, float limit, fastllm:
     const int blocks = (count + 255) / 256;
     auto out = (__nv_bfloat16 *)output.cudaData;
     if (input.dataType == DataType::BFLOAT16)
-        V41SharedSwigluKernel<__nv_bfloat16, QUANTIZE><<<blocks, 256>>>((const __nv_bfloat16 *)input.cudaData, out, count, mid, limit);
+        V41LaunchBf16Swiglu<QUANTIZE>(input.cudaData, out, count, mid, limit, routeScales);
     else if (input.dataType == DataType::FLOAT16)
-        V41SharedSwigluKernel<half, QUANTIZE><<<blocks, 256>>>((const half *)input.cudaData, out, count, mid, limit);
+        V41SharedSwigluKernel<half, QUANTIZE><<<blocks, 256>>>((const half *)input.cudaData, out, count, mid, limit, routeScales);
     else
-        V41SharedSwigluKernel<float, QUANTIZE><<<blocks, 256>>>((const float *)input.cudaData, out, count, mid, limit);
+        V41SharedSwigluKernel<float, QUANTIZE><<<blocks, 256>>>((const float *)input.cudaData, out, count, mid, limit, routeScales);
     return V41CheckLaunch("SharedSwiglu");
+}
+
+bool FastllmCudaDeepSeekV41BFloat16SwigluQuantized(const void *input, void *output,
+        int rows, int intermediate, float limit, const float *routeScales) {
+    if (!input || !output || rows <= 0 || intermediate <= 0 || intermediate % 32) return false;
+    const uint64_t count = (uint64_t)rows * intermediate;
+    V41LaunchBf16Swiglu<true>(input, output, count, intermediate, limit, routeScales);
+    return V41CheckLaunch("BFloat16SwigluQuantized");
 }
 
 bool FastllmCudaDeepSeekV41SharedSwiglu(const fastllm::Data &input, float limit, fastllm::Data &output) {
     return V41RunSharedSwiglu<false>(input, limit, output);
 }
 
-bool FastllmCudaDeepSeekV41SharedSwigluQuantized(const fastllm::Data &input, float limit, fastllm::Data &output) {
-    return V41RunSharedSwiglu<true>(input, limit, output);
+bool FastllmCudaDeepSeekV41SharedSwigluQuantized(const fastllm::Data &input, float limit, fastllm::Data &output, const float *routeScales) {
+    return V41RunSharedSwiglu<true>(input, limit, output, routeScales);
+}
+
+extern "C" bool FastllmCudaV41QKVNormPacked(const Data &qkv,
+        const Data &qw, const Data &kw, float eps, Data &qn, Data &kn, Data *qq) {
+    const int device = FastllmCudaGetDevice();
+    auto local = [device](const Data &d) {
+        return V41OnCuda(d) && !d.multiDeviceData &&
+               d.dataDeviceIds == std::vector<int>{device};
+    };
+    if (!local(qkv) || !local(qw) || !local(kw) || qkv.dataType != DataType::BFLOAT16 ||
+        qw.dataType != DataType::FLOAT32 || kw.dataType != DataType::FLOAT32 ||
+        qkv.dims.empty() || !std::isfinite(eps) || eps < 0) return false;
+    const uint64_t qCount = qw.Count(0), kCount = kw.Count(0);
+    if (qCount < 512 || qCount >= 4096 || qCount % 32 ||
+        kCount < 512 || kCount >= 4096 || kCount % 32) return false;
+    uint64_t denseStride = 1;
+    if (qkv.strides.size() != qkv.dims.size()) return false;
+    for (int axis = (int)qkv.dims.size() - 1; axis >= 0; --axis) {
+        if (qkv.dims[axis] <= 0 || qkv.strides[axis] != denseStride) return false;
+        denseStride *= qkv.dims[axis];
+    }
+    const int qdim = qCount, kdim = kCount, stride = qdim + kdim;
+    if (qkv.dims.back() != stride || (uintptr_t)qkv.cudaData % 4) return false;
+    const uint64_t tokens = qkv.Count(0) / stride;
+    if (!tokens || tokens > 8 || &qn == qq || &qn == &kn || qq == &kn) return false;
+    auto overlaps = [](const void *a, size_t na, const void *b, size_t nb) {
+        const uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
+        return a && b && (x <= y ? y - x < na : x - y < nb);
+    };
+    for (Data *out : {&qn, qq, &kn}) {
+        if (!out) continue;
+        const size_t bytes = tokens * (out == &kn ? kdim : qdim) * 2;
+        if ((uintptr_t)out->cudaData % 4) return false;
+        for (const Data *src : {&qkv, &qw, &kw})
+            if (out == src || overlaps(out->cudaData, bytes, src->cudaData, src->GetBytes())) return false;
+    }
+    const size_t qb = tokens * qdim * 2, kb = tokens * kdim * 2;
+    if (overlaps(qn.cudaData, qb, kn.cudaData, kb) || (qq &&
+        (overlaps(qn.cudaData, qb, qq->cudaData, qb) ||
+         overlaps(qq->cudaData, qb, kn.cudaData, kb)))) return false;
+    auto qdims = qkv.dims, kdims = qkv.dims;
+    qdims.back() = qdim; kdims.back() = kdim;
+    if (!V41PrepareOutput(qn, DataType::BFLOAT16, qdims) ||
+        (qq && !V41PrepareOutput(*qq, DataType::BFLOAT16, qdims)) ||
+        !V41PrepareOutput(kn, DataType::BFLOAT16, kdims)) return false;
+    if (!qq && qdim <= 2048 && kdim <= 2048) {
+        if (!V41LaunchDependent<V41QKVNormPackedBf16Kernel>(tokens * 2, 256, 0,
+            (const __nv_bfloat16*)qkv.cudaData, (const float*)qw.cudaData, (const float*)kw.cudaData,
+            (__nv_bfloat16*)qn.cudaData, (__nv_bfloat16*)kn.cudaData, qdim, kdim, eps)) return false;
+        return V41CheckLaunch("QKVNormPackedBf16");
+    }
+#define V41_PACKED_NORM(C, Q) V41QKVNormQuantKernel<C, Q><<<tokens * 2, 512>>>( \
+        (const __nv_bfloat16*)qkv.cudaData, (const __nv_bfloat16*)qkv.cudaData + qdim, \
+        (const float*)qw.cudaData, (const float*)kw.cudaData, (__nv_bfloat16*)qn.cudaData, \
+        Q ? (__nv_bfloat16*)qq->cudaData : nullptr, (__nv_bfloat16*)kn.cudaData, qdim, kdim, stride, stride, eps)
+    if (qdim <= 2048 && kdim <= 2048) {
+        if (qq) V41_PACKED_NORM(2, true); else V41_PACKED_NORM(2, false);
+    } else {
+        if (qq) V41_PACKED_NORM(0, true); else V41_PACKED_NORM(0, false);
+    }
+#undef V41_PACKED_NORM
+    return V41CheckLaunch("QKVNormQuantPacked");
+}
+
+extern "C" bool FastllmCudaV41QKVNormQuantPacked(const Data &qkv,
+        const Data &qw, const Data &kw, float eps, Data &qn, Data &qq, Data &kn) {
+    return FastllmCudaV41QKVNormPacked(qkv, qw, kw, eps, qn, kn, &qq);
+}
+
+extern "C" bool FastllmCudaV41QKVNormQuant(const Data &q, const Data &kv,
+        const Data &qWeight, const Data &kvWeight, float eps, Data &qNorm, Data &qQuant, Data &kvNorm) {
+    const int device = FastllmCudaGetDevice();
+    auto local = [device](const Data &d) {
+        return V41OnCuda(d) && !d.multiDeviceData && d.dataDeviceIds.size() == 1 &&
+               d.dataDeviceIds[0] == device;
+    };
+    if (!local(q) || !local(kv) || !local(qWeight) || !local(kvWeight) ||
+        q.dataType != DataType::BFLOAT16 || kv.dataType != DataType::BFLOAT16 ||
+        qWeight.dataType != DataType::FLOAT32 || kvWeight.dataType != DataType::FLOAT32 ||
+        q.dims.empty() || kv.dims.size() != q.dims.size()) return false;
+    const int qdim = q.dims.back(), kdim = kv.dims.back();
+    if (qdim < 512 || qdim >= 4096 || qdim % 32 || kdim < 512 || kdim >= 4096 || kdim % 32 ||
+        qWeight.Count(0) != (uint64_t)qdim || kvWeight.Count(0) != (uint64_t)kdim ||
+        reinterpret_cast<uintptr_t>(q.cudaData) % 4 || reinterpret_cast<uintptr_t>(kv.cudaData) % 4) return false;
+    auto kdims = q.dims;
+    kdims.back() = kdim;
+    const auto tokens = q.Count(0) / qdim;
+    if (tokens < 1 || tokens > 8 || kdims != kv.dims || !std::isfinite(eps) || eps < 0) return false;
+    if (&qNorm == &qQuant || &qNorm == &kvNorm || &qQuant == &kvNorm || &q == &qNorm ||
+        &q == &qQuant || &q == &kvNorm || &kv == &qNorm || &kv == &qQuant) return false;
+    auto overlaps = [](const void *a, size_t na, const void *b, size_t nb) {
+        const auto x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
+        return a && b && (x <= y ? y - x < na : x - y < nb);
+    };
+    const size_t qbytes = q.GetBytes(), kbytes = kv.GetBytes();
+    for (Data *out : {&qNorm, &qQuant, &kvNorm}) {
+        if (!out->cudaData) continue;
+        if (reinterpret_cast<uintptr_t>(out->cudaData) % 4) return false;
+        const size_t bytes = out == &kvNorm ? kbytes : qbytes;
+        for (const Data *source : {&q, &kv, &qWeight, &kvWeight}) {
+            if (out == &kvNorm && source == &kv && out->cudaData == kv.cudaData) continue;
+            if (overlaps(out->cudaData, bytes, source->cudaData, source->GetBytes())) return false;
+        }
+    }
+    if (overlaps(qNorm.cudaData, qbytes, qQuant.cudaData, qbytes) ||
+        overlaps(qNorm.cudaData, qbytes, kvNorm.cudaData, kbytes) ||
+        overlaps(qQuant.cudaData, qbytes, kvNorm.cudaData, kbytes)) return false;
+    if (!V41PrepareOutput(qNorm, DataType::BFLOAT16, q.dims) ||
+        !V41PrepareOutput(qQuant, DataType::BFLOAT16, q.dims) ||
+        !V41PrepareOutput(kvNorm, DataType::BFLOAT16, kv.dims)) return false;
+#define V41_QKV_NORM(C) V41QKVNormQuantKernel<C><<<tokens * 2, 512>>>((const __nv_bfloat16 *)q.cudaData, \
+        (const __nv_bfloat16 *)kv.cudaData, (const float *)qWeight.cudaData, (const float *)kvWeight.cudaData, \
+        (__nv_bfloat16 *)qNorm.cudaData, (__nv_bfloat16 *)qQuant.cudaData, (__nv_bfloat16 *)kvNorm.cudaData, \
+        qdim, kdim, qdim, kdim, eps)
+    if (qdim <= 2048 && kdim <= 2048) V41_QKV_NORM(2);
+    else V41_QKV_NORM(0);
+#undef V41_QKV_NORM
+    return V41CheckLaunch("QKVNormQuant");
+}
+
+extern "C" bool FastllmCudaV41RouterSelectTopK(const Data &input, Data &weight,
+        Data &bias, float temperature, float routeScale, Data &logits,
+        Data &indices, Data &scores, int topk) {
+#ifdef CUDA_NO_TENSOR_CORE
+    return false;
+#else
+    if (!V41OnCuda(input) || input.multiDeviceData || weight.multiDeviceData || bias.multiDeviceData ||
+        input.dataType != DataType::BFLOAT16 || weight.dataType != DataType::FLOAT32 ||
+        bias.dataType != DataType::FLOAT32 || input.dims.empty() || input.dims.back() <= 0 ||
+        weight.dims.size() != 2 || !((weight.dims[0] == 384 && topk == 6) || (weight.dims[0] == 128 && topk == 3)) || weight.dims[1] != input.dims.back() ||
+        weight.dims[1] % 128 || bias.Count(0) != (uint64_t)weight.dims[0] || !std::isfinite(temperature) || temperature <= 0 ||
+        &input == &logits || &input == &indices || &input == &scores || &weight == &logits ||
+        &bias == &logits || &weight == &indices || &weight == &scores ||
+        &bias == &indices || &bias == &scores || &logits == &indices || &logits == &scores || &indices == &scores) return false;
+    const int experts = weight.dims[0];
+    const int rows = input.Count(0) / input.dims.back();
+    const int arch = FastllmCudaRuntimeArch();
+    if (rows < 5 || rows > 8 || arch < 80) return false;
+    const int device = FastllmCudaGetDevice();
+    if (input.dataDeviceIds.empty() || input.dataDeviceIds.front() != device) return false;
+    weight.ToDevice(DataDevice::CUDA, {device}, true);
+    Data *compact = FastllmCudaExactRouterBFloat16Weight(weight);
+    if (!compact) return false;
+    bias.ToDevice(DataDevice::CUDA, {device}, true);
+    auto dims = input.dims; dims.back() = experts;
+    if (!V41PrepareOutput(logits, DataType::FLOAT32, dims) ||
+        !V41PrepareOutput(indices, DataType::INT32, {rows, topk}) ||
+        !V41PrepareOutput(scores, DataType::FLOAT32, {rows, topk})) return false;
+    // Inspect the compile target as well as hardware: a compute_75/80 PTX
+    // fallback lacks the Tensor Core / SM90 instructions of newer targets.
+    static thread_local std::map<int, int> compiledTargets;
+    auto target = compiledTargets.find(device);
+    if (target == compiledTargets.end()) {
+        if (FastllmCudaGraphIsCapturingFast()) return false;
+        cudaFuncAttributes attrs = {};
+        if (cudaFuncGetAttributes(&attrs, V41TcRouterPipeline<8,8,640,1,true>) != cudaSuccess) return false;
+        target = compiledTargets.emplace(device, attrs.ptxVersion).first;
+    }
+    if (target->second < 80) return false;
+    const bool pdl = arch >= 90 && target->second >= 90;
+    const bool cluster = pdl && arch < 100 && weight.dims[1] == 5120;
+    float *partial = nullptr;
+    if (!cluster) {
+        static thread_local std::map<int, std::unique_ptr<Data>> scratch;
+        auto found = scratch.find(device);
+        if (found == scratch.end()) {
+            if (FastllmCudaGraphIsCapturingFast()) return false;
+            auto buffer = std::make_unique<Data>(DataType::FLOAT32, std::vector<int>{16, 8, 384});
+            buffer->ToDevice(DataDevice::CUDA, {device}, false); buffer->Allocate(false);
+            found = scratch.emplace(device, std::move(buffer)).first;
+        }
+        partial = (float*)found->second->cudaData;
+    }
+    const float invTemp = fabsf(temperature - 1.f) > 1e-6f ? 1.f / temperature : 1.f;
+    cudaError_t status;
+    if (cluster) status = V41TcLaunchPipeline<8,8,640,1,true>(
+        (const __nv_bfloat16*)input.cudaData, (const __nv_bfloat16*)compact->cudaData,
+        partial, (float*)logits.cudaData, rows, experts, weight.dims[1], invTemp, cudaStreamPerThread, pdl);
+    else status = V41TcLaunchPipeline<4,16,128,2,false>(
+        (const __nv_bfloat16*)input.cudaData, (const __nv_bfloat16*)compact->cudaData,
+        partial, (float*)logits.cudaData, rows, experts, weight.dims[1], invTemp, cudaStreamPerThread, pdl);
+    if (status != cudaSuccess) { cudaGetLastError(); return false; }
+    auto select = topk == 3 ? V41TcRouterTopK<128, 3> : V41TcRouterTopK<384, 6>;
+#if CUDART_VERSION >= 12000
+    cudaLaunchConfig_t cfg = {}; cfg.gridDim = rows; cfg.blockDim = 32; cfg.stream = cudaStreamPerThread;
+    cudaLaunchAttribute attr = {}; attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1; cfg.attrs = &attr; cfg.numAttrs = pdl ? 1 : 0;
+    status = cudaLaunchKernelEx(&cfg, select, (const float*)logits.cudaData,
+        (const float*)bias.cudaData, (int*)indices.cudaData, (float*)scores.cudaData, routeScale);
+    if (status != cudaSuccess) { cudaGetLastError(); return false; }
+    return V41CheckLaunch("RouterTopK");
+#else
+    select<<<rows,32,0,cudaStreamPerThread>>>((const float*)logits.cudaData,
+        (const float*)bias.cudaData, (int*)indices.cudaData, (float*)scores.cudaData, routeScale);
+    return V41CheckLaunch("RouterTopK");
+#endif
+#endif
+}
+
+extern "C" bool FastllmCudaV41RouterSelect(const Data &input, Data &weight,
+        Data &bias, float temperature, float routeScale, Data &logits,
+        Data &indices, Data &scores) {
+    return FastllmCudaV41RouterSelectTopK(input, weight, bias, temperature, routeScale,
+                                       logits, indices, scores, 6);
+}
+
+extern "C" bool FastllmCudaV41RouterScores(const Data &input, Data &weight,
+                                            float temperature, Data &scores) {
+    if (!V41OnCuda(input) || input.multiDeviceData || weight.multiDeviceData ||
+        input.dataType != DataType::BFLOAT16 || weight.dataType != DataType::FLOAT32 ||
+        input.dims.empty() || input.dims.back() <= 0 || weight.dims.size() != 2 ||
+        input.dims.back() != weight.dims[1] ||
+        input.Count(0) / input.dims.back() < 1 || input.Count(0) / input.dims.back() > 8 ||
+        weight.dims[0] < 1 || weight.dims[0] > 1024 || temperature <= 0) return false;
+    weight.ToDevice(DataDevice::CUDA, std::vector<int>{FastllmCudaGetDevice()}, true);
+    auto dims = input.dims;
+    dims.back() = weight.dims[0];
+    if (!V41PrepareOutput(scores, DataType::FLOAT32, dims)) return false;
+    const float invTemp = fabsf(temperature - 1.0f) > 1e-6f ? 1.0f / temperature : 1.0f;
+    const int rows = input.Count(0) / input.dims.back();
+    if (rows >= 2 && weight.dims[0] >= 256 && weight.dims[1] >= 1024) {
+        const int arch = FastllmCudaRuntimeArch();
+        const bool streaming = arch >= 90 && arch < 100;
+#define V41_ROUTER_ROWS(M) case M: \
+        if (streaming) V41RouterScoresRowsKernel<M, true><<<weight.dims[0], 256>>>( \
+            (const __nv_bfloat16*)input.cudaData, (const float*)weight.cudaData, \
+            (float*)scores.cudaData, weight.dims[0], weight.dims[1], invTemp); \
+        else V41RouterScoresRowsKernel<M, false><<<weight.dims[0], 256>>>( \
+            (const __nv_bfloat16*)input.cudaData, (const float*)weight.cudaData, \
+            (float*)scores.cudaData, weight.dims[0], weight.dims[1], invTemp); \
+        break
+        switch (rows) {
+            V41_ROUTER_ROWS(2); V41_ROUTER_ROWS(3); V41_ROUTER_ROWS(4);
+            V41_ROUTER_ROWS(5); V41_ROUTER_ROWS(6); V41_ROUTER_ROWS(7); V41_ROUTER_ROWS(8);
+        }
+#undef V41_ROUTER_ROWS
+        return V41CheckLaunch("RouterScoresRows");
+    }
+    // Checkpoint router weights are BF16 promoted to FP32. Compact only
+    // exactly representable weights; retain every FP32 FMA/reduction step.
+    if (rows == 1 && V41IsSm<12, 0>()) {
+        if (Data *compact = FastllmCudaExactRouterBFloat16Weight(weight)) {
+            V41RouterScoresKernel<1, __nv_bfloat16><<<weight.dims[0], 256>>>(
+                (const __nv_bfloat16*)input.cudaData, (const __nv_bfloat16*)compact->cudaData,
+                (float*)scores.cudaData, weight.dims[1], weight.dims[0], invTemp, rows);
+            return V41CheckLaunch("RouterScoresCompact");
+        }
+    }
+    if (rows == 1)
+        V41RouterScoresKernel<1><<<dim3(weight.dims[0],rows),256>>>(
+            (const __nv_bfloat16 *)input.cudaData,(const float *)weight.cudaData,
+            (float *)scores.cudaData,weight.dims[1],weight.dims[0],invTemp,rows);
+    else
+        V41RouterScoresKernel<2><<<dim3(weight.dims[0],(rows+1)/2),256>>>(
+            (const __nv_bfloat16 *)input.cudaData,(const float *)weight.cudaData,
+            (float *)scores.cudaData,weight.dims[1],weight.dims[0],invTemp,rows);
+    return V41CheckLaunch("RouterScores");
+}
+
+// Small BF16 decode batches retain the original FP32 dot accumulation;
+// finish and normalization use independent CTAs in one launch, preserving arithmetic.
+extern "C" bool FastllmCudaDeepSeekV41HcMixPreNorm(const Data &x, const Data &previousPre, Data &fn,
+        Data &scale, Data &base, Data &normWeight, int sinkhornIters, float mixEps,
+        float normEps, Data &pre, Data &post, Data &comb, Data &output, Data *quantizedOutput) {
+    if (!V41OnCuda(x) || !V41OnCuda(previousPre) || previousPre.dataType != DataType::FLOAT32 ||
+        x.multiDeviceData || previousPre.multiDeviceData || x.dataType != DataType::BFLOAT16 ||
+        x.dims.size() != 4 || x.dims[2] != 4 || x.dims[0] * x.dims[1] < 1 ||
+        x.dims[0] * x.dims[1] >= 16 || x.dims[3] < 4096 || x.dims[3] > 8192 ||
+        (x.dims[3] & 1) || fn.dataType != DataType::FLOAT32 ||
+        scale.dataType != DataType::FLOAT32 || base.dataType != DataType::FLOAT32 ||
+        normWeight.dataType != DataType::FLOAT32 || normWeight.Count(0) != x.dims[3]) return false;
+    const int b = x.dims[0], n = x.dims[1], d = x.dims[3], tokens = b * n;
+    if (quantizedOutput != nullptr && (d % 32 != 0 || quantizedOutput == &x || quantizedOutput == &output)) return false;
+    if (previousPre.Count(0) != (uint64_t)tokens * 4 || fn.Count(0) != (uint64_t)24 * 4 * d ||
+        scale.Count(0) != 3 || base.Count(0) != 24) return false;
+    for (Data *w : {&fn, &scale, &base, &normWeight})
+        w->ToDevice(DataDevice::CUDA, std::vector<int>{FastllmCudaGetDevice()}, true);
+    Data scratch;
+    if (!V41PrepareOutput(scratch, DataType::FLOAT32, {tokens, 25}) ||
+        !V41PrepareOutput(pre, DataType::FLOAT32, {b, n, 4}) ||
+        !V41PrepareOutput(post, DataType::FLOAT32, {b, n, 4}) ||
+        !V41PrepareOutput(comb, DataType::FLOAT32, {b, n, 4, 4}) ||
+        !V41PrepareOutput(output, DataType::BFLOAT16, {b, n, d})) return false;
+    if (quantizedOutput != nullptr &&
+        !V41PrepareOutput(*quantizedOutput, DataType::BFLOAT16, {b, n, d})) return false;
+    if (tokens == 1 && d == 5120 && V41IsSm<12, 0>()) {
+        const auto kernel = quantizedOutput ? V41HcDotsPreNormKernel<true> : V41HcDotsPreNormKernel<false>;
+        kernel<<<26, 1024>>>((const __nv_bfloat16*)x.cudaData, (const float*)fn.cudaData,
+            (float*)scratch.cudaData, (const float*)previousPre.cudaData, (const float*)normWeight.cudaData,
+            (__nv_bfloat16*)output.cudaData,
+            quantizedOutput ? (__nv_bfloat16*)quantizedOutput->cudaData : nullptr, normEps);
+        V41HcDecodeFinish<<<tokens, 32>>>((const float*)scratch.cudaData,
+            (const float*)scale.cudaData, (const float*)base.cudaData, 4 * d,
+            sinkhornIters, mixEps, normEps, (float*)pre.cudaData, (float*)post.cudaData, (float*)comb.cudaData);
+        return V41CheckLaunch("HcDotsPreNorm");
+    }
+    V41LaunchHcDecodeDots((const __nv_bfloat16 *)x.cudaData, (const float *)fn.cudaData,
+                         tokens, 4 * d, (float *)scratch.cudaData);
+#define V41_MIX_NORM(I, Q) V41HcPreNormKernel<1024, I, true, Q><<<tokens * 2, 1024>>>( \
+        (const __nv_bfloat16 *)x.cudaData, (const float *)previousPre.cudaData, \
+        (const float *)normWeight.cudaData, (__nv_bfloat16 *)output.cudaData, 4, d, normEps, \
+        (const float *)scratch.cudaData, (const float *)scale.cudaData, (const float *)base.cudaData, \
+        sinkhornIters, mixEps, (float *)post.cudaData, (float *)comb.cudaData, (float *)pre.cudaData, \
+        Q ? (__nv_bfloat16 *)quantizedOutput->cudaData : nullptr)
+    if (d <= 4096) { if (quantizedOutput) V41_MIX_NORM(2, true); else V41_MIX_NORM(2, false); }
+    else if (d <= 6144) { if (quantizedOutput) V41_MIX_NORM(3, true); else V41_MIX_NORM(3, false); }
+    else { if (quantizedOutput) V41_MIX_NORM(4, true); else V41_MIX_NORM(4, false); }
+#undef V41_MIX_NORM
+    return V41CheckLaunch("HcMixPreNorm");
+}
+
+// Fused attention post + next mHC projection, followed by the existing
+// delayed-pre normalization. Rejection is side-effect free for input tensors.
+static bool V41HcPostMixPreNormImpl(const Data &input, const Data &residual,
+        const Data &previousPre, const Data &previousPost, const Data &previousComb,
+        const Data &fn, const Data &scale, const Data &base, const Data &normWeight,
+        int sinkhornIters, float mixEps, float normEps, Data &hidden,
+        Data &pre, Data &post, Data &comb, Data &output, Data *quantizedOutput) {
+    if (residual.dataType != DataType::BFLOAT16 || residual.dims.size() != 4 ||
+        residual.dims[2] != 4 || residual.dims[0] <= 0 || residual.dims[1] <= 0) return false;
+    const int64_t tokens64 = (int64_t)residual.dims[0] * residual.dims[1];
+    const int d = residual.dims[3];
+    if (tokens64 < 2 || tokens64 > 8 || d < 4096 || d > 8192 || d % 1024) return false;
+    const int tokens = (int)tokens64, b = residual.dims[0], n = residual.dims[1];
+    const Data *inputs[] = {&input, &residual, &previousPre, &previousPost, &previousComb,
+                           &fn, &scale, &base, &normWeight};
+    const std::vector<int> device{FastllmCudaGetDevice()};
+    for (const Data *v : inputs) {
+        if (!V41OnCuda(*v) || v->multiDeviceData || v->dataDeviceIds != device ||
+            v->dataType != (v == &input || v == &residual ? DataType::BFLOAT16 : DataType::FLOAT32))
+            return false;
+    }
+    if (input.Count(0) != (uint64_t)tokens * d || previousPre.Count(0) != tokens * 4 ||
+        previousPost.Count(0) != tokens * 4 || previousComb.Count(0) != tokens * 16 ||
+        fn.Count(0) != (uint64_t)24 * 4 * d || scale.Count(0) != 3 ||
+        base.Count(0) != 24 || normWeight.Count(0) != d) return false;
+    Data *outputs[] = {&hidden, &pre, &post, &comb, &output, quantizedOutput};
+    for (int i = 0; i < (quantizedOutput ? 6 : 5); ++i) {
+        const Data *out = outputs[i];
+        if (out->multiDeviceData || out->isFake) return false;
+        for (const Data *in : inputs)
+            if (out == in || (out->cudaData && out->cudaData == in->cudaData)) return false;
+        for (int j = 0; j < i; ++j)
+            if (out == outputs[j] || (out->cudaData && out->cudaData == outputs[j]->cudaData)) return false;
+    }
+    Data scratch;
+    if (!V41PrepareOutput(hidden, DataType::BFLOAT16, residual.dims) ||
+        !V41PrepareOutput(scratch, DataType::FLOAT32, {tokens, 8, 25}) ||
+        !V41PrepareOutput(pre, DataType::FLOAT32, {b, n, 4}) ||
+        !V41PrepareOutput(post, DataType::FLOAT32, {b, n, 4}) ||
+        !V41PrepareOutput(comb, DataType::FLOAT32, {b, n, 4, 4}) ||
+        !V41PrepareOutput(output, DataType::BFLOAT16, {b, n, d})) return false;
+    if (quantizedOutput && !V41PrepareOutput(*quantizedOutput, DataType::BFLOAT16, {b, n, d})) return false;
+#define V41_POST_DOTS_ONE(D, O) if (!V41LaunchDependent<V41HcPostWarpDots<D, O>>(dim3((25 + O - 1) / O, tokens, 8), 32, 0, \
+        (const __nv_bfloat16*)input.cudaData, (const __nv_bfloat16*)residual.cudaData, \
+        (const float*)previousPost.cudaData, (const float*)previousComb.cudaData, \
+        (const float*)fn.cudaData, (__nv_bfloat16*)hidden.cudaData, (float*)scratch.cudaData)) return false
+#define V41_POST_DOTS(D) case D: \
+        if (tokens <= 6) { V41_POST_DOTS_ONE(D, 2); } \
+        else { V41_POST_DOTS_ONE(D, 4); } break
+    switch (d) {
+        V41_POST_DOTS(4096); V41_POST_DOTS(5120); V41_POST_DOTS(6144);
+        V41_POST_DOTS(7168); V41_POST_DOTS(8192);
+    }
+#undef V41_POST_DOTS
+#undef V41_POST_DOTS_ONE
+#define V41_POST_FINISH(I, Q) if (!V41LaunchDependent<V41HcPreNormKernel<1024, I, true, Q, 8>>(tokens * 2, 1024, 0, \
+        (const __nv_bfloat16*)hidden.cudaData, (const float*)previousPre.cudaData, \
+        (const float*)normWeight.cudaData, (__nv_bfloat16*)output.cudaData, 4, d, normEps, \
+        (const float*)scratch.cudaData, (const float*)scale.cudaData, (const float*)base.cudaData, \
+        sinkhornIters, mixEps, (float*)post.cudaData, (float*)comb.cudaData, (float*)pre.cudaData, Q ? (__nv_bfloat16*)quantizedOutput->cudaData : nullptr)) return false
+    if (d <= 4096) {
+        if (quantizedOutput) { V41_POST_FINISH(2, true); }
+        else { V41_POST_FINISH(2, false); }
+    } else if (d <= 6144) {
+        if (quantizedOutput) { V41_POST_FINISH(3, true); }
+        else { V41_POST_FINISH(3, false); }
+    } else {
+        if (quantizedOutput) { V41_POST_FINISH(4, true); }
+        else { V41_POST_FINISH(4, false); }
+    }
+#undef V41_POST_FINISH
+    return V41CheckLaunch("HcPostMixPreNorm");
+}
+
+extern "C" bool FastllmCudaDeepSeekV41HcPostMixPreNorm(const Data &input, const Data &residual,
+        const Data &previousPre, const Data &previousPost, const Data &previousComb,
+        const Data &fn, const Data &scale, const Data &base, const Data &normWeight,
+        int sinkhornIters, float mixEps, float normEps, Data &hidden,
+        Data &pre, Data &post, Data &comb, Data &output) {
+    return V41HcPostMixPreNormImpl(input, residual, previousPre, previousPost, previousComb,
+        fn, scale, base, normWeight, sinkhornIters, mixEps, normEps,
+        hidden, pre, post, comb, output, nullptr);
+}
+
+extern "C" bool FastllmCudaDeepSeekV41HcPostMixPreNormQuantized(const Data &input, const Data &residual,
+        const Data &previousPre, const Data &previousPost, const Data &previousComb,
+        const Data &fn, const Data &scale, const Data &base, const Data &normWeight,
+        int sinkhornIters, float mixEps, float normEps, Data &hidden,
+        Data &pre, Data &post, Data &comb, Data &output, Data &quantizedOutput) {
+    return V41HcPostMixPreNormImpl(input, residual, previousPre, previousPost, previousComb,
+        fn, scale, base, normWeight, sinkhornIters, mixEps, normEps,
+        hidden, pre, post, comb, output, &quantizedOutput);
 }
 
 extern "C" bool FastllmCudaDeepSeekV41HcMix(const fastllm::Data &x, fastllm::Data &hcFn, fastllm::Data &hcScale,
@@ -2663,17 +5192,44 @@ extern "C" bool FastllmCudaDeepSeekV41HcMix(const fastllm::Data &x, fastllm::Dat
     hcFn.ToDevice(DataDevice::CUDA);
     hcScale.ToDevice(DataDevice::CUDA);
     hcBase.ToDevice(DataDevice::CUDA);
-    if (tokens >= 1 && tokens <= 8 && hcMult == 4 && !V41EnvOn("FASTLLM_DSV41_LEGACY_HCMIX") &&
+    if (tokens >= 1 && hcMult == 4 && !V41EnvOn("FASTLLM_DSV41_LEGACY_HCMIX") &&
         !V41EnvOn("FASTLLM_DSV41_LEGACY_HCMIX_DECODE")) {
         Data scratch;
         if (!V41PrepareOutput(scratch, DataType::FLOAT32, {tokens, 25})) return false;
         float *mix = (float *)scratch.cudaData;
-        if (x.dataType == DataType::BFLOAT16)
-            V41HcDecodeDots<<<dim3(25, tokens), kHcThreads>>>((const __nv_bfloat16 *)x.cudaData, (const float *)hcFn.cudaData, hcMult * dim, mix);
-        else if (x.dataType == DataType::FLOAT16)
-            V41HcDecodeDots<<<dim3(25, tokens), kHcThreads>>>((const half *)x.cudaData, (const float *)hcFn.cudaData, hcMult * dim, mix);
-        else
-            V41HcDecodeDots<<<dim3(25, tokens), kHcThreads>>>((const float *)x.cudaData, (const float *)hcFn.cudaData, hcMult * dim, mix);
+        if (tokens > 192) {
+            const int blocks = (tokens + kHcTokens - 1) / kHcTokens;
+            if (x.dataType == DataType::BFLOAT16)
+                V41HcMixKernelMulti<__nv_bfloat16, 4, true><<<blocks, kHcThreads>>>(
+                    (const __nv_bfloat16 *)x.cudaData, (const float *)hcFn.cudaData,
+                    nullptr, nullptr, tokens, dim, sinkhornIters, eps, normEps,
+                    nullptr, nullptr, nullptr, mix);
+            else if (x.dataType == DataType::FLOAT16)
+                V41HcMixKernelMulti<half, 4, true><<<blocks, kHcThreads>>>(
+                    (const half *)x.cudaData, (const float *)hcFn.cudaData,
+                    nullptr, nullptr, tokens, dim, sinkhornIters, eps, normEps,
+                    nullptr, nullptr, nullptr, mix);
+            else
+                V41HcMixKernelMulti<float, 4, true><<<blocks, kHcThreads>>>(
+                    (const float *)x.cudaData, (const float *)hcFn.cudaData,
+                    nullptr, nullptr, tokens, dim, sinkhornIters, eps, normEps,
+                    nullptr, nullptr, nullptr, mix);
+        } else if (tokens >= 16) {
+            if (x.dataType == DataType::BFLOAT16)
+                V41HcBatchDots<<<dim3(25, (tokens + 3) / 4), kHcThreads>>>((const __nv_bfloat16 *)x.cudaData, (const float *)hcFn.cudaData, hcMult * dim, tokens, mix);
+            else if (x.dataType == DataType::FLOAT16)
+                V41HcBatchDots<<<dim3(25, (tokens + 3) / 4), kHcThreads>>>((const half *)x.cudaData, (const float *)hcFn.cudaData, hcMult * dim, tokens, mix);
+            else
+                V41HcBatchDots<<<dim3(25, (tokens + 3) / 4), kHcThreads>>>((const float *)x.cudaData, (const float *)hcFn.cudaData, hcMult * dim, tokens, mix);
+        } else {
+            if (x.dataType == DataType::BFLOAT16)
+                V41LaunchHcDecodeDots((const __nv_bfloat16 *)x.cudaData,
+                                     (const float *)hcFn.cudaData, tokens, hcMult * dim, mix);
+            else if (x.dataType == DataType::FLOAT16)
+                V41HcDecodeDots<<<dim3(25, tokens), kHcThreads>>>((const half *)x.cudaData, (const float *)hcFn.cudaData, hcMult * dim, mix);
+            else
+                V41HcDecodeDots<<<dim3(25, tokens), kHcThreads>>>((const float *)x.cudaData, (const float *)hcFn.cudaData, hcMult * dim, mix);
+        }
         V41HcDecodeFinish<<<tokens, 32>>>(mix, (const float *)hcScale.cudaData, (const float *)hcBase.cudaData,
             hcMult * dim, sinkhornIters, eps, normEps, (float *)pre.cudaData, (float *)post.cudaData, (float *)comb.cudaData);
         return V41CheckLaunch("HcMixDecode");
@@ -2764,7 +5320,9 @@ extern "C" bool FastllmCudaDeepSeekV41HcPreNorm(const fastllm::Data &x, const fa
     if (pre.Count(0) != (uint64_t)tokens * hcMult) {
         return false;
     }
-    normWeight.ToDevice(DataDevice::CUDA);
+    // Called directly by TP workers as well as the single-device executor.
+    // The default executor device may differ from this worker's device.
+    normWeight.ToDevice(DataDevice::CUDA, std::vector<int>{FastllmCudaGetDevice()}, true);
     if (normWeight.dataType != DataType::FLOAT32 || normWeight.dims.size() != 1 ||
         normWeight.dims[0] != channels || normWeight.cudaData == nullptr) {
         return false;
@@ -2840,10 +5398,10 @@ extern "C" bool FastllmCudaDeepSeekV41EngramApply(fastllm::Data &hidden, const f
     return V41CheckLaunch("EngramApply");
 }
 
-extern "C" bool FastllmCudaDeepSeekV41RotaryQuant(fastllm::Data &x, int ropeDim, float ropeBase, int startPos,
+extern "C" bool FastllmCudaDeepSeekV41RotaryQuantPosition(fastllm::Data &x, int ropeDim, float ropeBase, int startPos,
                                                   int posStep, bool inverse, int originalSeqLen, float ropeFactor,
                                                   int betaFast, int betaSlow, int quantMode, int quantDim,
-                                                  int quantBlock) {
+                                                  int quantBlock, const int *devicePosition) {
     if (!V41OnCuda(x) || (x.dims.size() != 3 && x.dims.size() != 4) || !V41IsFloatType(x.dataType)) {
         return false;
     }
@@ -2860,6 +5418,7 @@ extern "C" bool FastllmCudaDeepSeekV41RotaryQuant(fastllm::Data &x, int ropeDim,
     if (rows <= 0) {
         return true;
     }
+    if (devicePosition && (V41LegacyRotary() || V41EnvOn("FASTLLM_DSV41_REFERENCE_MATH"))) return false;
     if (V41EnvOn("FASTLLM_DSV41_REFERENCE_MATH") && FastllmCudaV41ReferenceRotary(x,ropeDim,ropeBase,startPos,posStep,inverse,originalSeqLen,ropeFactor,betaFast,betaSlow,quantMode,quantDim,quantBlock)) return true;
     V41RopeTable rope = V41BuildRope(ropeDim, ropeBase, originalSeqLen, ropeFactor, betaFast, betaSlow);
     if (V41LegacyRotary()) {
@@ -2883,13 +5442,13 @@ extern "C" bool FastllmCudaDeepSeekV41RotaryQuant(fastllm::Data &x, int ropeDim,
         const uint64_t blocks = (totalPairs + threads - 1) / threads;
         if (x.dataType == DataType::BFLOAT16) {
             V41RotaryOnlyKernel<__nv_bfloat16><<<(unsigned)blocks, threads>>>((__nv_bfloat16*)x.cudaData,
-                rowsPerToken, dim, rope, ropeDim, startPos, posStep, inverse ? 1 : 0, totalPairs);
+                rowsPerToken, dim, rope, ropeDim, startPos, posStep, inverse ? 1 : 0, totalPairs, devicePosition);
         } else if (x.dataType == DataType::FLOAT16) {
             V41RotaryOnlyKernel<half><<<(unsigned)blocks, threads>>>((half*)x.cudaData,
-                rowsPerToken, dim, rope, ropeDim, startPos, posStep, inverse ? 1 : 0, totalPairs);
+                rowsPerToken, dim, rope, ropeDim, startPos, posStep, inverse ? 1 : 0, totalPairs, devicePosition);
         } else {
             V41RotaryOnlyKernel<float><<<(unsigned)blocks, threads>>>((float*)x.cudaData,
-                rowsPerToken, dim, rope, ropeDim, startPos, posStep, inverse ? 1 : 0, totalPairs);
+                rowsPerToken, dim, rope, ropeDim, startPos, posStep, inverse ? 1 : 0, totalPairs, devicePosition);
         }
         return V41CheckLaunch("RotaryQuant");
     }
@@ -2899,15 +5458,63 @@ extern "C" bool FastllmCudaDeepSeekV41RotaryQuant(fastllm::Data &x, int ropeDim,
     const int blocks = (rows + rowsPerBlock - 1) / rowsPerBlock;
     if (x.dataType == DataType::BFLOAT16) {
         V41RotaryQuantKernel<__nv_bfloat16><<<blocks, threads>>>((__nv_bfloat16*)x.cudaData, rowsPerToken, dim, rope,
-            ropeDim, startPos, posStep, inverse ? 1 : 0, quantMode, quantDim, quantBlock, rowsPerBlock, rows);
+            ropeDim, startPos, posStep, inverse ? 1 : 0, quantMode, quantDim, quantBlock, rowsPerBlock, rows, devicePosition);
     } else if (x.dataType == DataType::FLOAT16) {
         V41RotaryQuantKernel<half><<<blocks, threads>>>((half*)x.cudaData, rowsPerToken, dim, rope,
-            ropeDim, startPos, posStep, inverse ? 1 : 0, quantMode, quantDim, quantBlock, rowsPerBlock, rows);
+            ropeDim, startPos, posStep, inverse ? 1 : 0, quantMode, quantDim, quantBlock, rowsPerBlock, rows, devicePosition);
     } else {
         V41RotaryQuantKernel<float><<<blocks, threads>>>((float*)x.cudaData, rowsPerToken, dim, rope,
-            ropeDim, startPos, posStep, inverse ? 1 : 0, quantMode, quantDim, quantBlock, rowsPerBlock, rows);
+            ropeDim, startPos, posStep, inverse ? 1 : 0, quantMode, quantDim, quantBlock, rowsPerBlock, rows, devicePosition);
     }
     return V41CheckLaunch("RotaryQuant");
+}
+
+extern "C" bool FastllmCudaDeepSeekV41DraftRotaryTable(Data &q, Data &kv, const Data &window,
+        int ropeDim, float ropeBase, int startPos, int originalSeqLen, float ropeFactor,
+        int betaFast, int betaSlow, const int *devicePosition, Data &table) {
+    if (V41LegacyRotary() || V41EnvOn("FASTLLM_DSV41_REFERENCE_MATH") ||
+        V41EnvOn("FASTLLM_DSV41_DISABLE_FAKE_QUANT") ||
+        q.dims.size() != 4 || kv.dims.size() != 3 || window.dims.size() != 3 ||
+        q.dims[0] != 1 || q.dims[1] < 1 || q.dims[1] > 8 || q.dims[2] < 1 || q.dims[2] > 128 ||
+        q.dims[3] != 512 || kv.dims != std::vector<int>({1, q.dims[1], 512}) ||
+        window.dims[0] != 1 || window.dims[1] < 1 || window.dims[1] > 1024 || window.dims[2] != 512 ||
+        ropeDim < 2 || ropeDim > 128 || ropeDim % 2 || table.multiDeviceData || table.isFake ||
+        (uintptr_t)window.cudaData % 16 || (uintptr_t)table.cudaData % 16) return false;
+    const std::vector<int> device{FastllmCudaGetDevice()};
+    const Data *inputs[] = {&q, &kv, &window};
+    const uint64_t tableBytes = (uint64_t)(window.dims[1] + q.dims[1]) * 512 * 2;
+    auto overlaps = [](const Data &a, const Data &b, uint64_t bBytes = 0) {
+        const uintptr_t x = (uintptr_t)a.cudaData, y = (uintptr_t)b.cudaData;
+        return x && y && x < y + (bBytes ? bBytes : b.GetBytes()) && y < x + a.GetBytes();
+    };
+    for (int i = 0; i < 3; ++i) {
+        const Data &x = *inputs[i];
+        if (!V41OnCuda(x) || x.multiDeviceData || x.dataType != DataType::BFLOAT16 || x.dataDeviceIds != device ||
+            &x == &table || overlaps(x, table, tableBytes)) return false;
+        uint64_t stride = 1;
+        if (x.strides.size() != x.dims.size()) return false;
+        for (int j = (int)x.dims.size() - 1; j >= 0; --j) {
+            if (x.strides[j] != stride) return false;
+            stride *= x.dims[j];
+        }
+        for (int j = 0; j < i; ++j) if (overlaps(x, *inputs[j])) return false;
+    }
+    if (!V41PrepareOutput(table, DataType::BFLOAT16, {1, window.dims[1] + q.dims[1], 512})) return false;
+    const auto rope = V41BuildRope(ropeDim, ropeBase, originalSeqLen, ropeFactor, betaFast, betaSlow);
+    const int qBlocks = (q.dims[1] * q.dims[2] * (ropeDim / 2) + 511) / 512;
+    V41DraftRotaryTableKernel<<<qBlocks + q.dims[1] + (window.dims[1] + 7) / 8, 512>>>(
+        (__nv_bfloat16*)q.cudaData, (__nv_bfloat16*)kv.cudaData, (const __nv_bfloat16*)window.cudaData,
+        (__nv_bfloat16*)table.cudaData, rope, q.dims[2], q.dims[1], window.dims[1], ropeDim,
+        startPos, devicePosition, qBlocks);
+    return V41CheckLaunch("DraftRotaryTable");
+}
+
+extern "C" bool FastllmCudaDeepSeekV41RotaryQuant(fastllm::Data &x, int ropeDim, float ropeBase, int startPos,
+                                                  int posStep, bool inverse, int originalSeqLen, float ropeFactor,
+                                                  int betaFast, int betaSlow, int quantMode, int quantDim,
+                                                  int quantBlock) {
+    return FastllmCudaDeepSeekV41RotaryQuantPosition(x, ropeDim, ropeBase, startPos, posStep, inverse,
+        originalSeqLen, ropeFactor, betaFast, betaSlow, quantMode, quantDim, quantBlock, nullptr);
 }
 
 extern "C" bool FastllmCudaDeepSeekV41Compress(const fastllm::Data &kv, const fastllm::Data *score,
@@ -2966,16 +5573,29 @@ extern "C" bool FastllmCudaDeepSeekV41IndexerScore(const fastllm::Data &q, const
     if (m == 0) {
         return true;
     }
+    const bool legacyIndexer = V41EnvOn("FASTLLM_DSV41_LEGACY_INDEXER");
+    if (!legacyIndexer &&
+        V41TryIndexerPrefill(q, weights, k, kMode, ratio, startPos, output)) return true;
+    if (FastllmCudaGetThreadError()) return false;
     // BF16 mma 快速路径（SM80+）；FASTLLM_DSV41_LEGACY_INDEXER=1 退回下面的标量 kernel
     if (q.dataType == DataType::BFLOAT16 && (kQuant || k.dataType == DataType::BFLOAT16) && dim == kIdxDim &&
-        !V41EnvOn("FASTLLM_DSV41_LEGACY_INDEXER")) {
+        !legacyIndexer) {
         if (seqlen == 1 && heads > 0 &&
-            V41MmaKernelReady<V41IndexerScoreDecodeMmaKernel, 256>()) {
+            V41MmaKernelReady<V41IndexerScoreDecodeMmaKernel<false>, 256>()) {
             V41IndexerScoreDecodeMmaKernel<<<dim3((m + 63) / 64, bsz), 256>>>(
                 (const __nv_bfloat16*)q.cudaData, (const float*)weights.cudaData,
                 kQuant ? nullptr : (const __nv_bfloat16*)k.cudaData, heads, m, ratio, startPos,
                 (float*)output.cudaData, k8, kMode, kRowBytes, V41Fp4VecUnpack() ? 1 : 0);
             return V41CheckLaunch("IndexerScoreDecodeMma");
+        }
+        if (seqlen >= 2 && seqlen <= 8 && heads > 0 && bsz <= 65535 / seqlen &&
+            V41MmaKernelReady<V41IndexerScoreDecodeMmaKernel<false, false, true>, 256>()) {
+            V41IndexerScoreDecodeMmaKernel<false, false, true><<<dim3((m + 63) / 64, bsz * seqlen), 256>>>(
+                (const __nv_bfloat16*)q.cudaData, (const float*)weights.cudaData,
+                kQuant ? nullptr : (const __nv_bfloat16*)k.cudaData, heads, m, ratio, startPos,
+                (float*)output.cudaData, k8, kMode, kRowBytes, V41Fp4VecUnpack() ? 1 : 0,
+                nullptr, seqlen);
+            return V41CheckLaunch("IndexerScoreSmallChunkMma");
         }
         if (FastllmCudaGetThreadError()) return false;
         if (V41MmaKernelReady<V41IndexerScoreMmaKernel, kIdxMmaThreads>()) {
@@ -2989,6 +5609,23 @@ extern "C" bool FastllmCudaDeepSeekV41IndexerScore(const fastllm::Data &q, const
         }
     }
     if (FastllmCudaGetThreadError()) return false;
+
+    if (!legacyIndexer && V41IsSm75() && seqlen <= 8 && heads == 32) {
+        const dim3 grid((m+7)/8, bsz*seqlen);
+#define V41_SMALL_INDEX(Q,K) V41IndexerScoreSmallBatch<Q,K><<<grid,256,0,cudaStreamPerThread>>>( \
+            static_cast<const Q *>(q.cudaData), static_cast<const float *>(weights.cudaData), \
+            kQuant ? nullptr : static_cast<const K *>(k.cudaData), seqlen,m, \
+            static_cast<float *>(output.cudaData),k8,kMode,kRowBytes)
+        if (q.dataType == DataType::BFLOAT16) {
+            if (kQuant || k.dataType == DataType::BFLOAT16) { V41_SMALL_INDEX(__nv_bfloat16,__nv_bfloat16); }
+            else { V41_SMALL_INDEX(__nv_bfloat16,float); }
+        } else {
+            if (kQuant || k.dataType == DataType::BFLOAT16) { V41_SMALL_INDEX(float,__nv_bfloat16); }
+            else { V41_SMALL_INDEX(float,float); }
+        }
+#undef V41_SMALL_INDEX
+        return V41CheckLaunch("IndexerScoreSmallBatch");
+    }
 
     dim3 grid((m + kIdxThreads - 1) / kIdxThreads, bsz * seqlen);
     size_t shared = (size_t)(heads * dim + heads) * sizeof(float);
@@ -3022,6 +5659,41 @@ extern "C" bool FastllmCudaDeepSeekV41IndexerScore(const fastllm::Data &q, const
     return V41CheckLaunch("IndexerScore");
 }
 
+extern "C" bool FastllmCudaDeepSeekV41IndexerScoreFp4Query(const fastllm::Data &q,
+        const fastllm::Data &weights, const fastllm::Data &k, int ratio, int startPos,
+        fastllm::Data &output) {
+#ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
+    const int arch = FastllmCudaRuntimeArch();
+    if ((arch == 120 || arch == 121) && !V41EnvOn("FASTLLM_DSV41_LEGACY_INDEXER") &&
+        !FastllmCudaGraphIsCapturingFast() && V41OnCuda(q) && V41OnCuda(weights) && V41OnCuda(k) &&
+        q.dataType == DataType::BFLOAT16 && q.dims.size() == 4 &&
+        q.dims[0] > 0 && q.dims[0] <= 65535 && q.dims[1] >= 9 && q.dims[1] <= 65535 * 4 &&
+        q.dims[2] == 32 && q.dims[3] == 128 &&
+        weights.dataType == DataType::FLOAT32 && weights.dims == std::vector<int>({q.dims[0], q.dims[1], 32}) &&
+        k.dataType == DataType::INT8 && k.dims.size() == 3 && k.dims[0] == q.dims[0] &&
+        k.dims[1] > 0 && k.dims[2] == 68 && ratio > 0 && startPos >= 0 &&
+        int64_t(startPos) + q.dims[1] < INT_MAX && int64_t(q.dims[0]) * q.dims[1] <= INT_MAX / 128) {
+        // Prepare the throwing allocation before acquiring temporary storage.
+        if (!V41PrepareOutput(output, DataType::FLOAT32, {q.dims[0], q.dims[1], k.dims[1]})) return false;
+        void *scratch = nullptr;
+        const size_t bytes = size_t(q.dims[0]) * q.dims[1] * 32 * 68;
+        const auto allocation = FastllmCudaTryMalloc(&scratch, bytes);
+        if (allocation == FASTLLM_CUDA_TRY_MALLOC_ERROR) return false;
+        if (allocation == FASTLLM_CUDA_TRY_MALLOC_SUCCESS) {
+            const bool ok = fastllm_v41_indexer::Fp4Prefill(q.cudaData,
+                static_cast<const float *>(weights.cudaData), static_cast<const uint8_t *>(k.cudaData),
+                static_cast<float *>(output.cudaData), scratch, q.dims[0], q.dims[1], k.dims[1], ratio, startPos);
+            if (!FastllmCudaFreeAfterCurrentThreadStream(scratch)) {
+                FastllmCudaSyncCurrentThreadStream();
+                FastllmCudaFree(scratch);
+            }
+            return ok;
+        }
+    }
+#endif
+    return FastllmCudaDeepSeekV41IndexerScore(q, weights, k, ratio, startPos, output);
+}
+
 extern "C" bool FastllmCudaDeepSeekV41CandidateBlocks(const fastllm::Data &score, int blockSize, int topkBlocks,
                                                       int ratio, int startPos, fastllm::Data &output) {
     if (!V41OnCuda(score) || score.dims.size() != 3 || score.dataType != DataType::FLOAT32 || blockSize <= 0) {
@@ -3039,10 +5711,20 @@ extern "C" bool FastllmCudaDeepSeekV41CandidateBlocks(const fastllm::Data &score
     }
     V41BlockScoreKernel<<<tokens, 256>>>((const float*)score.cudaData, seqlen, m, blockSize, numBlocks,
                                          ratio, startPos, blockScore);
-    V41CandidateSelectKernel<<<tokens, kSelThreads>>>(blockScore, numBlocks, topkBlocks, (uint8_t*)output.cudaData);
+    if (tokens <= 8 && numBlocks >= 4096 &&
+        V41MmaKernelReady<V41CandidateSelectKernel<false, 1024>, 1024>()) {
+        V41CandidateSelectKernel<false, 1024><<<tokens, 1024>>>(blockScore, numBlocks, topkBlocks, (uint8_t*)output.cudaData);
+    } else {
+        V41CandidateSelectKernel<<<tokens, kSelThreads>>>(blockScore, numBlocks, topkBlocks, (uint8_t*)output.cudaData);
+    }
     bool ok = V41CheckLaunch("CandidateBlocks");
-    cudaDeviceSynchronize();
-    FastllmCudaFree(blockScore);
+    // Both producers and the only consumer use this thread's CUDA stream.
+    // Delay pool reuse until that stream completes, without draining other
+    // streams or stalling the CPU for every request in a decode batch.
+    if (!FastllmCudaFreeAfterCurrentThreadStream(blockScore)) {
+        FastllmCudaSyncCurrentThreadStream();
+        FastllmCudaFree(blockScore);
+    }
     return ok;
 }
 
@@ -3090,10 +5772,389 @@ extern "C" bool FastllmCudaDeepSeekV41IndexerTopK(const fastllm::Data &score, co
     const int kListCap = 4096;
     const int listCap = (cand != nullptr && blockShift >= 0 && numBlocks > 0)
                         ? std::min(numBlocks, kListCap) : 0;
-    V41TopKKernel<<<bsz * seqlen, kSelThreads, (size_t)listCap * sizeof(int)>>>(
-        (const float*)score.cudaData, cand, seqlen, m, numBlocks, bs, blockShift, width,
-        ratio, startPos, listCap, (int32_t*)output.cudaData);
+    // Standalone captures keep the zero-workspace route; full decode plans
+    // own persistent hierarchical workspaces. Eager scratch is stream ordered.
+    if (m > kTopKParallelMinKeys && width <= 512 && bs <= kTopKShardKeys &&
+        (int64_t)bsz * seqlen <= 128 && !FastllmCudaGraphIsCapturing()) {
+        // Prefill rows also benefit from coarse global filtering. Original FP32
+        // scores decide the final exact selection; ties/overflow retain hierarchy.
+        // Keep masked decode/verification unchanged. Wide masked prefill
+        // batches also favor the shard path because of its lower traffic.
+        const bool globalTopK = width == 512 && m >= 65536 &&
+            (!cand || (bsz * seqlen > 8 && bsz * seqlen <= 64)) && m <= 1024 * kTopKShardKeys &&
+            V41MmaKernelReady<V41TopKGlobalFinish<false>, 1024>();
+        auto layout = V41TopKLayout(nullptr, bsz * seqlen, m, width, bs, globalTopK);
+        void *memory = nullptr;
+        const auto status = FastllmCudaTryMalloc(&memory, layout.Bytes(bsz * seqlen));
+        if (status == FASTLLM_CUDA_TRY_MALLOC_ERROR) return false;
+        if (status == FASTLLM_CUDA_TRY_MALLOC_SUCCESS) {
+            const auto w = V41TopKLayout(memory, bsz * seqlen, m, width, bs, globalTopK);
+            if (globalTopK) {
+                V41TopKGlobalArgs a{(const float*)score.cudaData, cand, seqlen, m, numBlocks, bs, blockShift,
+                    width, ratio, startPos, listCap, (int32_t*)output.cudaData, nullptr};
+                V41LaunchGlobalTopK<false>(a, w, bsz * seqlen);
+            } else {
+                V41TopKKernel<false, 1><<<dim3(w.parts, bsz * seqlen), kSelThreads,
+                    (size_t)listCap * sizeof(int)>>>(
+                    (const float*)score.cudaData, cand, seqlen, m, numBlocks, bs, blockShift, width,
+                    ratio, startPos, listCap, (int32_t*)output.cudaData, nullptr, w);
+                if (bsz * seqlen <= 8 && V41MmaKernelReady<V41TopKKernel<false, 2, 1024>, 1024>()) {
+                    V41TopKKernel<false, 2, 1024><<<bsz * seqlen, 1024>>>(
+                        (const float*)score.cudaData, cand, seqlen, m, numBlocks, bs, blockShift, width,
+                        ratio, startPos, listCap, (int32_t*)output.cudaData, nullptr, w);
+                } else {
+                    V41TopKKernel<false, 2><<<bsz * seqlen, kSelThreads>>>(
+                        (const float*)score.cudaData, cand, seqlen, m, numBlocks, bs, blockShift, width,
+                        ratio, startPos, listCap, (int32_t*)output.cudaData, nullptr, w);
+                }
+            }
+            const bool ok = V41CheckLaunch("IndexerTopKHierarchical");
+            if (!FastllmCudaFreeAfterCurrentThreadStream(memory)) {
+                FastllmCudaSyncCurrentThreadStream();
+                FastllmCudaFree(memory);
+            }
+            return ok;
+        }
+    }
+    if (seqlen > 1 || m <= width) {
+        V41TopKKernel<false, 0, 256><<<bsz * seqlen, kSelThreads, (size_t)listCap * sizeof(int)>>>(
+            (const float*)score.cudaData, cand, seqlen, m, numBlocks, bs, blockShift, width,
+            ratio, startPos, listCap, (int32_t*)output.cudaData, nullptr, {});
+    } else {
+        V41TopKKernel<false, 0, 1024><<<bsz * seqlen, 1024, (size_t)listCap * sizeof(int)>>>(
+            (const float*)score.cudaData, cand, seqlen, m, numBlocks, bs, blockShift, width,
+            ratio, startPos, listCap, (int32_t*)output.cudaData, nullptr, {});
+    }
     return V41CheckLaunch("IndexerTopK");
+}
+
+// Hybrid workspaces require dense tensors on the selected CUDA device.
+static bool Glm5HybridDense(const fastllm::Data &x) {
+    if (!V41OnCuda(x) || x.multiDeviceData || x.dims.size() != x.strides.size()) return false;
+    uint64_t stride = 1;
+    for (int i = int(x.dims.size()) - 1; i >= 0; --i) {
+        if (x.dims[i] <= 0 || (x.dims[i] > 1 && x.strides[i] != stride)) return false;
+        stride *= x.dims[i];
+    }
+    return true;
+}
+
+static bool Glm5HybridIndexerScore(const fastllm::Data &query,
+        const fastllm::Data &weights, const fastllm::Data &keys, fastllm::Data &output,
+        const fastllm::Data *position) {
+    if (!Glm5HybridDense(query) || !Glm5HybridDense(keys) || !Glm5HybridDense(weights) ||
+        &output == &query || &output == &keys || &output == &weights ||
+        query.dataDeviceIds != keys.dataDeviceIds || query.dataDeviceIds != weights.dataDeviceIds ||
+        query.dataType != DataType::BFLOAT16 || keys.dataType != DataType::BFLOAT16 ||
+        weights.dataType != DataType::FLOAT32 || query.dims.size() != 4 ||
+        query.dims[0] != 1 || query.dims[1] < 1 || query.dims[2] != 32 || query.dims[3] != 128 ||
+        keys.dims.size() != 3 || keys.dims[0] != 1 || keys.dims[1] < 1 || keys.dims[2] != 128 ||
+        weights.Count(0) != size_t(query.dims[1]) * 32 || !V41IsSm75()) return false;
+    if (position && (query.dims[1] != 1 || !Glm5HybridDense(*position) ||
+        position->dataType != DataType::INT32 || position->Count(0) != 1 ||
+        position->dataDeviceIds != query.dataDeviceIds)) return false;
+    const int rows = query.dims[1], candidates = keys.dims[1], heads = 32;
+    const int batch = std::min(rows, std::max(1, std::min(32, (1 << 22) / candidates / heads)));
+    const size_t scoreElements = size_t(batch) * heads * candidates;
+    void *allocation = nullptr;
+    if (FastllmCudaTryMalloc(&allocation, scoreElements * sizeof(float)) !=
+        FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return false;
+    struct Scratch {
+        void *ptr;
+        ~Scratch() { if (!FastllmCudaFreeAfterCurrentThreadStream(ptr)) { cudaStreamSynchronize(cudaStreamPerThread); FastllmCudaFree(ptr); } }
+    } scratch{allocation};
+    if (!V41PrepareOutput(output, DataType::FLOAT32, {1, rows, candidates})) return false;
+    auto *dots = static_cast<float *>(allocation);
+    for (int first = 0; first < rows; first += batch) {
+        const int current = std::min(batch, rows - first);
+        auto dotsKernel = position ? Glm5HybridIndexerDots<true> : Glm5HybridIndexerDots<false>;
+        dotsKernel<<<dim3((candidates + 31) / 32, heads / 8, current), 256>>>(
+            (const __nv_bfloat16 *)query.cudaData + size_t(first) * heads * 128,
+            (const __nv_bfloat16 *)keys.cudaData, candidates, dots,
+            position ? (const int32_t *)position->cudaData : nullptr);
+        if (!V41CheckLaunch("GlmHybridIndexerDots")) return false;
+        auto reduceKernel = position ? Glm5HybridIndexerReduce<true> : Glm5HybridIndexerReduce<false>;
+        reduceKernel<<<dim3((candidates + 255) / 256, current), 256>>>(
+            dots, (const float *)weights.cudaData + size_t(first) * heads, candidates, heads,
+            (float *)output.cudaData + size_t(first) * candidates,
+            position ? (const int32_t *)position->cudaData : nullptr);
+        if (!V41CheckLaunch("GlmHybridIndexerReduce")) return false;
+    }
+    return true;
+}
+
+bool FastllmCudaGlm5NextHybridIndexerScore(const fastllm::Data &query,
+        const fastllm::Data &weights, const fastllm::Data &keys, fastllm::Data &output) {
+    return Glm5HybridIndexerScore(query, weights, keys, output, nullptr);
+}
+
+bool FastllmCudaHybridDsaScore(const fastllm::Data &query, const fastllm::Data &weights,
+        const fastllm::Data &keys, const fastllm::Data &position, fastllm::Data &scores) {
+    return Glm5HybridIndexerScore(query, weights, keys, scores, &position);
+}
+
+bool FastllmCudaHybridDsaSupported() { return V41IsSm75(); }
+
+bool FastllmCudaGlm5NextHybridSparseAttention(const fastllm::Data &query,
+        const fastllm::Data &latent, const fastllm::Data &indices,
+        float scale, fastllm::Data &output) {
+    if (!Glm5HybridDense(query) || !Glm5HybridDense(latent) || !Glm5HybridDense(indices) ||
+        query.dataType != DataType::BFLOAT16 || latent.dataType != DataType::BFLOAT16 ||
+        indices.dataType != DataType::INT32 || query.dims.size() != 4 ||
+        query.dims[0] != 1 || query.dims[1] < 1 ||
+        (query.dims[2] != 32 && query.dims[2] != 64) || query.dims[3] != 512 ||
+        latent.dims.size() != 3 || latent.dims[0] != 1 || latent.dims[1] < 1 || latent.dims[2] != 512 ||
+        indices.dims.size() != 3 || indices.dims[0] != 1 || indices.dims[1] != query.dims[1] ||
+        indices.dims[2] < 32 || indices.dims[2] > 4096 || !std::isfinite(scale) || scale <= 0 ||
+        &output == &query || &output == &latent || &output == &indices ||
+        query.dataDeviceIds != latent.dataDeviceIds || query.dataDeviceIds != indices.dataDeviceIds ||
+        !V41IsSm75()) return false;
+    const int tokens = query.dims[1], heads = query.dims[2], count = indices.dims[2];
+    if (tokens >= 128 && FastllmCudaSm75PrefillAttention(
+            query, latent, indices, scale, output)) return true;
+    // Bound scratch independently of prompt length. Keep the reference dot,
+    // denominator and PV accumulation order, including every BF16 boundary.
+    const int batch = std::min(tokens, 16);
+    const size_t scoreElements = size_t(batch) * heads * count;
+    void *allocation = nullptr;
+    if (FastllmCudaTryMalloc(&allocation, (scoreElements * 3 + size_t(batch) * heads) * sizeof(float)) !=
+        FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return false;
+    struct Scratch {
+        void *ptr;
+        ~Scratch() { if (!FastllmCudaFreeAfterCurrentThreadStream(ptr)) FastllmCudaFree(ptr); }
+    } scratch{allocation};
+    if (!V41PrepareOutput(output, DataType::BFLOAT16, query.dims)) return false;
+    auto *scores = static_cast<float *>(allocation);
+    auto *weights = reinterpret_cast<float2 *>(scores + scoreElements);
+    auto *inverse = scores + scoreElements * 3;
+    for (int first = 0; first < tokens; first += batch) {
+        const int rows = std::min(batch, tokens - first);
+        const auto *selected = (const int32_t *)indices.cudaData + size_t(first) * count;
+        Glm5HybridAttentionScores<<<dim3((count + 31) / 32, heads / 8, rows), 256>>>(
+            (const __nv_bfloat16 *)query.cudaData + size_t(first) * heads * 512,
+            (const __nv_bfloat16 *)latent.cudaData, selected, count, latent.dims[1], heads, scores);
+        if (!V41CheckLaunch("GlmHybridAttentionScores")) return false;
+        Glm5HybridAttentionWeights<<<dim3(heads, rows), 256>>>(scores, selected,
+            count, latent.dims[1], heads, scale, weights, inverse);
+        if (!V41CheckLaunch("GlmHybridAttentionWeights")) return false;
+        if (tokens >= 64) {
+            Glm5HybridPrefillValues<<<dim3(heads / 32, 4, rows), 256>>>(
+                (const __nv_bfloat16 *)latent.cudaData, selected, weights, inverse,
+                count, latent.dims[1], heads, (__nv_bfloat16 *)output.cudaData + size_t(first) * heads * 512);
+        } else if (rows >= 8) {
+            Glm5HybridAttentionValues<4, 8><<<dim3(heads / 4, 4, rows), 128>>>(
+                (const __nv_bfloat16 *)latent.cudaData, selected, weights, inverse,
+                count, latent.dims[1], heads, (__nv_bfloat16 *)output.cudaData + size_t(first) * heads * 512);
+        } else if (tokens == 1 && reinterpret_cast<uintptr_t>(latent.cudaData) % alignof(__nv_bfloat162) == 0) {
+            // Two independent channels hide value-load latency. Each channel
+            // retains the original candidate order and FP32 recurrence.
+            Glm5HybridAttentionValues<1, 16, 2, 32><<<dim3(heads, 8, 1), 32>>>(
+                (const __nv_bfloat16 *)latent.cudaData, selected, weights, inverse,
+                count, latent.dims[1], heads, (__nv_bfloat16 *)output.cudaData);
+        } else {
+            Glm5HybridAttentionValues<1, 4><<<dim3(heads, 4, rows), 128>>>(
+                (const __nv_bfloat16 *)latent.cudaData, selected, weights, inverse,
+                count, latent.dims[1], heads, (__nv_bfloat16 *)output.cudaData + size_t(first) * heads * 512);
+        }
+        if (!V41CheckLaunch("GlmHybridAttentionValues")) return false;
+    }
+    return true;
+}
+
+template<int splits, bool MATERIALIZED = true, bool PIPELINED = false>
+static bool V41SparseAttentionBatchImpl(
+        const std::vector<FastllmCudaV41AttentionRequest> &requests,
+        fastllm::Data &attnSink, int windowSize, float softmaxScale) {
+    const int device = FastllmCudaGetDevice();
+    auto local = [device](const Data &d) {
+        return V41OnCuda(d) && !d.multiDeviceData &&
+               d.dataDeviceIds.size() == 1 && d.dataDeviceIds[0] == device;
+    };
+    // PP shares compressed KV across layers on different devices. Unlike
+    // the executor fallback, this direct entry does not migrate its inputs.
+    // Reject remote buffers before submitting descriptors, even with P2P.
+    if (requests.empty() || requests.size() > 1024 || windowSize < 0 ||
+        V41EnvOn("FASTLLM_DSV41_REFERENCE_MATH") || V41EnvOn("FASTLLM_DSV41_LEGACY_ATTN") ||
+        !local(attnSink) || attnSink.dataType != DataType::FLOAT32) return false;
+    using SerialShared = typename std::conditional<MATERIALIZED,
+        V41MmaPvShared<splits>, V41MmaShared>::type;
+    using Shared = typename std::conditional<PIPELINED,
+        V41MmaPvPipelineShared<splits>, SerialShared>::type;
+    if constexpr (MATERIALIZED) {
+        if (!V41MmaKernelReady<V41SparseAttentionScoresKernel<true>, kMmaThreads, sizeof(V41MmaShared)>()) return false;
+    }
+    if (!V41MmaKernelReady<V41SparseAttentionMmaKernel<splits, MATERIALIZED, true, PIPELINED>,
+                           kMmaThreads, sizeof(Shared)>()) return false;
+    int heads = 0, maxTiles = 0;
+    std::vector<V41AttentionDescriptor> descriptors;
+    descriptors.reserve(requests.size());
+    for (const auto &r : requests) {
+        if (!r.q || !r.chunkKV || !r.output || r.startPos <= 0 ||
+            !local(*r.q) || !local(*r.chunkKV) ||
+            r.q->dataType != DataType::BFLOAT16 || r.chunkKV->dataType != DataType::BFLOAT16 ||
+            r.q->dims.size() != 4 || r.q->dims[0] != 1 || r.q->dims[1] != 1 ||
+            r.q->dims[2] <= 0 || r.q->dims[3] != kMmaDim ||
+            r.chunkKV->dims.size() != 3 || r.chunkKV->dims[0] != 1 ||
+            r.chunkKV->dims[1] != 1 || r.chunkKV->dims[2] != kMmaDim) return false;
+        if (heads && heads != r.q->dims[2]) return false;
+        heads = r.q->dims[2];
+        if (attnSink.Count(0) < heads) return false;
+        V41AttentionDescriptor d{};
+        d.q = (const __nv_bfloat16*)r.q->cudaData;
+        d.chunkKV = (const __nv_bfloat16*)r.chunkKV->cudaData;
+        d.startPos = r.startPos;
+        d.ringMode = d.cmpMode = 1;
+        if (windowSize) {
+            if (!r.ringKV || !local(*r.ringKV) || r.ringKV->dims.size() != 3 ||
+                r.ringKV->dims[0] != 1 || r.ringKV->dims[1] != windowSize) return false;
+            if (r.ringKV->dataType == DataType::INT8) {
+                int block = 0;
+                d.ringRowBytes = r.ringKV->dims[2];
+                if (!V41ParseKvRowHost(kMmaDim, d.ringRowBytes, &d.ringMode, &block)) return false;
+                d.ringKV8 = (const uint8_t*)r.ringKV->cudaData;
+            } else if (r.ringKV->dataType == DataType::BFLOAT16 && r.ringKV->dims[2] == kMmaDim) {
+                d.ringKV = (const __nv_bfloat16*)r.ringKV->cudaData;
+            } else return false;
+        }
+        if (r.compressedKV && r.indices && !r.compressedKV->dims.empty() && r.compressedKV->Count(0)) {
+            if (!local(*r.compressedKV) || !local(*r.indices) ||
+                r.compressedKV->dims.size() != 3 || r.compressedKV->dims[0] != 1 ||
+                r.indices->dataType != DataType::INT32 || r.indices->dims.size() != 3 ||
+                r.indices->dims[0] != 1 || r.indices->dims[1] != 1) return false;
+            d.cap = r.compressedKV->dims[1];
+            d.topWidth = r.indices->dims[2];
+            d.indices = (const int32_t*)r.indices->cudaData;
+            if (r.compressedKV->dataType == DataType::INT8) {
+                int block = 0;
+                d.cmpRowBytes = r.compressedKV->dims[2];
+                if (!V41ParseKvRowHost(kMmaDim, d.cmpRowBytes, &d.cmpMode, &block)) return false;
+                d.compressedKV8 = (const uint8_t*)r.compressedKV->cudaData;
+            } else if (r.compressedKV->dataType == DataType::BFLOAT16 && r.compressedKV->dims[2] == kMmaDim) {
+                d.compressedKV = (const __nv_bfloat16*)r.compressedKV->cudaData;
+            } else return false;
+        }
+        d.vecUnpack = V41Fp4VecUnpack() && d.ringRowBytes % 16 == 0 && d.cmpRowBytes % 16 == 0;
+        maxTiles = std::max(maxTiles, (windowSize + d.topWidth + kMmaNC - 1) / kMmaNC);
+        descriptors.push_back(d);
+    }
+    const size_t descriptorBytes = (descriptors.size() * sizeof(V41AttentionDescriptor) + 255) / 256 * 256;
+    const size_t scoreStride = MATERIALIZED ? (size_t)heads * maxTiles * kMmaNC : 0;
+    const size_t bytes = descriptorBytes + descriptors.size() * scoreStride * sizeof(float);
+    if (!maxTiles || bytes > 128 * 1024 * 1024) return false;
+    void *allocation = V41BorrowDecodeScratch(0, bytes);
+    const bool borrowed = allocation != nullptr;
+    if (!allocation && FastllmCudaTryMalloc(&allocation, bytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return false;
+    struct Scratch {
+        void *ptr;
+        bool owned;
+        ~Scratch() { if (owned && !FastllmCudaFreeAfterCurrentThreadStream(ptr)) FastllmCudaFree(ptr); }
+    } scratch{allocation, !borrowed};
+    auto *deviceDescriptors = (V41AttentionDescriptor*)allocation;
+    float *scores = (float*)((uint8_t*)allocation + descriptorBytes);
+    for (size_t i = 0; i < requests.size(); ++i) {
+        if (!V41PrepareOutput(*requests[i].output, DataType::BFLOAT16, requests[i].q->dims)) return false;
+        descriptors[i].output = (__nv_bfloat16*)requests[i].output->cudaData;
+        descriptors[i].scores = MATERIALIZED ? scores + i * scoreStride : nullptr;
+    }
+    if (!V41UploadDescriptors(deviceDescriptors, descriptors.data(),
+            descriptors.size() * sizeof(V41AttentionDescriptor))) return false;
+    const int headBlocks = (heads + kMmaHeads - 1) / kMmaHeads;
+    if constexpr (MATERIALIZED) {
+    if (!V41LaunchDependent<V41SparseAttentionScoresKernel<true>>(dim3(requests.size(), headBlocks, maxTiles), kMmaThreads, sizeof(V41MmaShared),
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1, heads, windowSize,
+        0, 0, 0, nullptr, 0, 0, 0, 0, 0, deviceDescriptors)) return false;
+    if (!V41CheckLaunch("BatchedSparseAttentionScores")) return false;
+    }
+    if (!V41LaunchDependent<V41SparseAttentionMmaKernel<splits, MATERIALIZED, true, PIPELINED>>(dim3(requests.size(), headBlocks, splits), kMmaThreads, sizeof(Shared),
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        (const float*)attnSink.cudaData, 1, heads, windowSize, 0, 0, 0, softmaxScale,
+        nullptr, 0, 0, 0, 0, 0, nullptr, deviceDescriptors)) return false;
+    return V41CheckLaunch("BatchedSparseAttentionValues");
+}
+
+extern "C" bool FastllmCudaDeepSeekV41SparseAttentionBatch(
+        const std::vector<FastllmCudaV41AttentionRequest> &requests,
+        fastllm::Data &attnSink, int windowSize, float softmaxScale) {
+    // Small batches split value dimensions to expose parallelism. Once
+    // enough requests are ready, fewer splits avoid repeating online
+    // softmax, score loads and barriers. Each output keeps the same
+    // 64-slot probability rounding and PV accumulation sequence.
+    const size_t batch = requests.size();
+    const size_t headBlocks = batch && requests[0].q && requests[0].q->dims.size() == 4
+        ? (requests[0].q->dims[2] + kMmaHeads - 1) / kMmaHeads : 1;
+    if (batch * headBlocks >= 128) {
+        // With enough independent requests, compute QK and PV together and
+        // read each selected KV tile once. Keep the materialized implementation
+        // when the device cannot accommodate the fused shared-memory layout.
+        if (V41SparseAttentionBatchImpl<1, false>(requests, attnSink, windowSize, softmaxScale)) return true;
+        if (FastllmCudaGetThreadError()) return false;
+        return V41SparseAttentionBatchImpl<1>(requests, attnSink, windowSize, softmaxScale);
+    }
+    if (batch * headBlocks >= 64)
+        return V41SparseAttentionBatchImpl<2>(requests, attnSink, windowSize, softmaxScale);
+    // Two-stage PV overlaps the next KV tile for the small verification
+    // batches. Larger batches already have enough CTAs and use the serial path.
+    // Async copies consume BF16 rows directly; packed KV needs dequantization.
+    if (batch >= 2 && batch <= 6 && V41IsSm<9, 0>() &&
+        std::all_of(requests.begin(), requests.end(), [](const FastllmCudaV41AttentionRequest &r) {
+            return (!r.ringKV || r.ringKV->dataType == DataType::BFLOAT16) &&
+                   (!r.compressedKV || r.compressedKV->dataType == DataType::BFLOAT16);
+        }) && V41MmaKernelReady<
+            V41SparseAttentionMmaKernel<8, true, true, true>, kMmaThreads,
+            sizeof(V41MmaPvPipelineShared<8>)>())
+        return V41SparseAttentionBatchImpl<8, true, true>(requests, attnSink, windowSize, softmaxScale);
+    return V41SparseAttentionBatchImpl<8>(requests, attnSink, windowSize, softmaxScale);
+}
+
+// Opt-in entry for hybrid eager decode. Other modes, architectures, graph
+// capture, batches and packed KV layouts retain their established path.
+extern "C" bool FastllmCudaDeepSeekV41HybridSparseAttention(const fastllm::Data &q,
+        const fastllm::Data &chunkKV, const fastllm::Data *ringKV,
+        const fastllm::Data *compressedKV, const fastllm::Data *cmpIdx,
+        fastllm::Data &attnSink, int windowSize, int startPos, float softmaxScale,
+        fastllm::Data &output) {
+    if (!V41OnCuda(q) || q.multiDeviceData || q.dims.size() != 4 ||
+        q.dims[0] != 1 || q.dims[1] != 1 || q.dims[3] != 512 ||
+        (q.dims[2] != 32 && q.dims[2] != 64) || q.dataType != DataType::BFLOAT16 ||
+        !V41OnCuda(chunkKV) || chunkKV.multiDeviceData || chunkKV.dataType != DataType::BFLOAT16 ||
+        chunkKV.dims != std::vector<int>({1, 1, 512}) || windowSize <= 0 || startPos < 0 ||
+        FastllmCudaGraphIsCapturingFast() || V41EnvOn("FASTLLM_DSV41_REFERENCE_MATH") ||
+        V41EnvOn("FASTLLM_DSV41_LEGACY_ATTN") || !V41IsSm75()) return false;
+    if (startPos > 0 && (!ringKV || !V41OnCuda(*ringKV) || ringKV->multiDeviceData ||
+        ringKV->dataType != DataType::BFLOAT16 || ringKV->dims != std::vector<int>({1, windowSize, 512})))
+        return false;
+    const bool compressed = compressedKV && cmpIdx && compressedKV->Count(0) > 0;
+    if (compressed && (!V41OnCuda(*compressedKV) || compressedKV->multiDeviceData ||
+        compressedKV->dataType != DataType::BFLOAT16 || compressedKV->dims.size() != 3 ||
+        compressedKV->dims[0] != 1 || compressedKV->dims[2] != 512 ||
+        !V41OnCuda(*cmpIdx) || cmpIdx->multiDeviceData || cmpIdx->dataType != DataType::INT32 ||
+        cmpIdx->dims.size() != 3 || cmpIdx->dims[0] != 1 || cmpIdx->dims[1] != 1)) return false;
+    const int heads = q.dims[2], cap = compressed ? compressedKV->dims[1] : 0;
+    const int count = std::min(windowSize, startPos + 1) + (compressed ? cmpIdx->dims[2] : 0);
+    if (count < 32 || count > 4096 || attnSink.dataType != DataType::FLOAT32 ||
+        attnSink.Count(0) < heads || attnSink.multiDeviceData) return false;
+    void *allocation = nullptr;
+    if (FastllmCudaTryMalloc(&allocation, size_t(heads) * count * sizeof(float)) !=
+        FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return false;
+    struct Scratch {
+        void *ptr;
+        ~Scratch() { if (!FastllmCudaFreeAfterCurrentThreadStream(ptr)) FastllmCudaFree(ptr); }
+    } scratch{allocation};
+    attnSink.ToDevice(DataDevice::CUDA);
+    if (!V41PrepareOutput(output, DataType::BFLOAT16, q.dims)) return false;
+    const auto *kv = compressed ? (const __nv_bfloat16 *)compressedKV->cudaData : nullptr;
+    const auto *indices = compressed ? (const int32_t *)cmpIdx->cudaData : nullptr;
+    const auto *ring = startPos > 0 ? (const __nv_bfloat16 *)ringKV->cudaData : nullptr;
+    const auto *chunk = (const __nv_bfloat16 *)chunkKV.cudaData;
+    auto *scores = static_cast<float *>(allocation);
+    V41Sm75DecodeScores<true><<<dim3((count + 3) / 4, heads / 4), 128>>>(
+        (const __nv_bfloat16 *)q.cudaData, kv, indices, count, cap, heads, scores,
+        ring, chunk, windowSize, startPos);
+    if (!V41CheckLaunch("HybridDecodeScores")) return false;
+    V41Sm75DecodeValues<true><<<dim3(heads, 4), 32>>>(kv, indices, scores,
+        (const float *)attnSink.cudaData, count, cap, heads, softmaxScale,
+        (__nv_bfloat16 *)output.cudaData, ring, chunk, windowSize, startPos);
+    return V41CheckLaunch("HybridDecodeValues");
 }
 
 extern "C" bool FastllmCudaDeepSeekV41SparseAttention(const fastllm::Data &q, const fastllm::Data &chunkKV,
@@ -3101,9 +6162,10 @@ extern "C" bool FastllmCudaDeepSeekV41SparseAttention(const fastllm::Data &q, co
                                                       const fastllm::Data *cmpIdx, fastllm::Data &attnSink,
                                                       int windowSize, int startPos, float softmaxScale,
                                                       fastllm::Data &output) {
-    if (V41EnvOn("FASTLLM_DSV41_REFERENCE_MATH") && FastllmCudaV41ReferenceAttention(q,chunkKV,ringKV,compressedKV,cmpIdx,attnSink,windowSize,startPos,softmaxScale,output)) return true;
+    const bool referenceMath = V41EnvOn("FASTLLM_DSV41_REFERENCE_MATH");
+    if (referenceMath && FastllmCudaV41ReferenceAttention(q,chunkKV,ringKV,compressedKV,cmpIdx,attnSink,windowSize,startPos,softmaxScale,output)) return true;
     if (!V41OnCuda(q) || !V41OnCuda(chunkKV) || q.dims.size() != 4 || chunkKV.dims.size() != 3 ||
-        q.dims[3] != 512 || q.dims[2] % kAttnHeadsPerBlock != 0 || chunkKV.dataType != DataType::BFLOAT16 ||
+        q.dims[3] != 512 || q.dims[2] <= 0 || chunkKV.dataType != DataType::BFLOAT16 ||
         (q.dataType != DataType::BFLOAT16 && q.dataType != DataType::FLOAT32)) {
         return false;
     }
@@ -3140,6 +6202,164 @@ extern "C" bool FastllmCudaDeepSeekV41SparseAttention(const fastllm::Data &q, co
     }
     int cap = hasCmp ? compressedKV->dims[1] : 0;
     int topWidth = hasCmp ? cmpIdx->dims[2] : 0;
+    const bool legacyAttention = V41EnvOn("FASTLLM_DSV41_LEGACY_ATTN");
+#ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
+    // Shared FlashInfer backend for ordinary small causal chunks, including
+    // per-layer DSpark verification. Preserve native index-list semantics;
+    // the model's indexer already masks future compressed rows.
+    if (!referenceMath && !legacyAttention && FastllmV41FlashInferEnabled() &&
+        q.dataType == DataType::BFLOAT16 && !q.multiDeviceData && !chunkKV.multiDeviceData &&
+        chunkKV.dims == std::vector<int>({bsz, seqlen, dim}) && windowSize == 128 &&
+        (!hasRing || (ringFp8 && ringMode == 1 && ringRowBytes == 528 &&
+            ringKV->dims[0] == bsz && !ringKV->multiDeviceData)) &&
+        (!hasCmp || (cmpFp8 && cmpMode == 3 && cmpRowBytes == 288 &&
+            compressedKV->dims[0] == bsz && cmpIdx->dims[0] == bsz && cmpIdx->dims[1] == seqlen &&
+            !compressedKV->multiDeviceData && !cmpIdx->multiDeviceData)) &&
+        !attnSink.multiDeviceData && attnSink.Count(0) >= heads) {
+        const FastllmV41FlashInferChunkConfig config{bsz, seqlen, heads, topWidth, cap, startPos, softmaxScale};
+        const size_t bytes = FastllmV41FlashInferChunkWorkspace(config);
+        void *allocation = nullptr;
+        if (bytes) {
+            const auto status = FastllmCudaTryMalloc(&allocation, bytes);
+            if (status == FASTLLM_CUDA_TRY_MALLOC_ERROR) return false;
+            if (status == FASTLLM_CUDA_TRY_MALLOC_SUCCESS) {
+                struct Scratch {
+                    void *ptr;
+                    ~Scratch() {
+                        if (!FastllmCudaFreeAfterCurrentThreadStream(ptr)) FastllmCudaFree(ptr);
+                    }
+                } scratch{allocation};
+                FastllmV41FullDecodeBuffers b;
+                b.q = q.cudaData; b.kv = chunkKV.cudaData; b.output = output.cudaData;
+                b.sink = attnSink.cudaData; b.topk = hasCmp ? cmpIdx->cudaData : nullptr;
+                const auto launched = FastllmV41FlashInferChunkRun(config, b,
+                    hasRing ? ringKV->cudaData : nullptr, hasCmp ? compressedKV->cudaData : nullptr,
+                    allocation, cudaStreamPerThread);
+                return launched == cudaSuccess && V41CheckLaunch("SparseAttentionFlashInfer");
+            }
+            // Optional workspace did not fit. Native attention remains valid.
+        }
+    }
+#endif
+
+#ifdef FASTLLM_V41_FP16_ATTENTION
+    // FP16 Tensor Cores are available on SM75 even though native BF16 MMA is
+    // not. Use the same gathered-KV backend for eager chunks and full graphs.
+    if (!legacyAttention && !referenceMath && FastllmV41FlashInferEnabled() && V41IsSm75() &&
+        q.dataType == DataType::BFLOAT16 && bsz > 0 && seqlen > 0 && seqlen <= 32 &&
+        windowSize > 0 && startPos >= 0 && int64_t(startPos) + seqlen <= INT_MAX &&
+        chunkKV.dims == std::vector<int>({bsz, seqlen, dim}) &&
+        (!hasRing || ringKV->dims[0] == bsz) &&
+        (!hasCmp || (compressedKV->dims[0] == bsz && cmpIdx->dims[0] == bsz && cmpIdx->dims[1] == seqlen)) &&
+        attnSink.Count(0) >= heads && v41_fp16_attention::Ready()) {
+        V41AttentionDescriptor d{static_cast<const __nv_bfloat16 *>(q.cudaData),
+            static_cast<const __nv_bfloat16 *>(chunkKV.cudaData),
+            hasRing && !ringFp8 ? static_cast<const __nv_bfloat16 *>(ringKV->cudaData) : nullptr,
+            hasCmp && !cmpFp8 ? static_cast<const __nv_bfloat16 *>(compressedKV->cudaData) : nullptr,
+            ringFp8 ? static_cast<const uint8_t *>(ringKV->cudaData) : nullptr,
+            cmpFp8 ? static_cast<const uint8_t *>(compressedKV->cudaData) : nullptr,
+            hasCmp ? static_cast<const int32_t *>(cmpIdx->cudaData) : nullptr,
+            static_cast<__nv_bfloat16 *>(output.cudaData), nullptr, cap, topWidth, startPos,
+            ringMode, ringRowBytes, cmpMode, cmpRowBytes, vecUnpack};
+        if (v41_fp16_attention::Chunk(d, bsz, seqlen, heads, windowSize, softmaxScale,
+                                    static_cast<const float *>(attnSink.cudaData))) return true;
+        if (FastllmCudaGetThreadError()) return false;
+    }
+#endif
+
+    if (!legacyAttention && !referenceMath &&
+        V41TrySm75PrefillAttention(q, chunkKV, hasRing ? ringKV : nullptr,
+            hasCmp ? compressedKV : nullptr, hasCmp ? cmpIdx : nullptr, attnSink,
+            windowSize, startPos, softmaxScale, ringMode, cmpMode, output)) return true;
+    if (FastllmCudaGetThreadError()) return false;
+    // Packed KV on SM75: unpack candidates once and reuse each QK dot across
+    // all output dimensions. Optional scratch follows the current stream / graph.
+    if (bsz == 1 && seqlen >= 1 && seqlen <= 8 && q.dataType == DataType::BFLOAT16 &&
+        (ringFp8 || cmpFp8) && windowSize >= 0 && startPos >= 0 &&
+        int64_t(startPos) + seqlen <= int64_t(std::numeric_limits<int>::max()) &&
+        chunkKV.dims[0] == 1 && chunkKV.dims[1] == seqlen && chunkKV.dims[2] == dim &&
+        (!hasRing || ringKV->dims[0] == 1) &&
+        (!hasCmp || (compressedKV->dims[0] == 1 && cmpIdx->dims[0] == 1 && cmpIdx->dims[1] == seqlen)) &&
+        attnSink.Count(0) >= heads && !legacyAttention && V41IsSm75()) {
+        const int windowCount = int(std::min<int64_t>(windowSize, int64_t(startPos) + seqlen));
+        const int64_t candidates = int64_t(windowCount) + topWidth;
+        if (candidates >= 32 && candidates <= 4096 && heads <= 128) {
+            const int count = int(candidates);
+            const size_t rowsCount = size_t(seqlen) * count;
+            // A separate coefficient pass amortizes well for long candidate lists
+            // or verification batches; short decode keeps the single PV launch.
+            const bool reuseCoefficients = count >= 512 || (seqlen >= 4 && count >= 128);
+            const size_t scoreCount = rowsCount * heads;
+            const size_t bytes = rowsCount * ((512 + heads) * sizeof(float) + sizeof(int32_t)) +
+                (reuseCoefficients ? scoreCount * sizeof(float2) + size_t(seqlen) * heads * sizeof(float) : 0);
+            void *allocation = nullptr;
+            const auto status = FastllmCudaTryMalloc(&allocation, bytes);
+            if (status == FASTLLM_CUDA_TRY_MALLOC_ERROR) return false;
+            if (status == FASTLLM_CUDA_TRY_MALLOC_SUCCESS) {
+                struct Scratch {
+                    void *ptr;
+                    ~Scratch() { if (!FastllmCudaFreeAfterCurrentThreadStream(ptr)) FastllmCudaFree(ptr); }
+                } scratch{allocation};
+                auto *rows = static_cast<float *>(allocation);
+                // Put float2 scratch immediately after the 512-wide rows so it
+                // stays aligned even for odd head/candidate counts.
+                auto *coefficients = reinterpret_cast<float2 *>(rows + rowsCount * 512);
+                auto *scores = reuseCoefficients ? reinterpret_cast<float *>(coefficients + scoreCount)
+                                                : rows + rowsCount * 512;
+                auto *inverseSums = scores + scoreCount;
+                auto *valid = reinterpret_cast<int32_t *>(inverseSums + (reuseCoefficients ? size_t(seqlen) * heads : 0));
+                V41Sm75QuantizedAttention params{
+                    static_cast<const __nv_bfloat16 *>(chunkKV.cudaData),
+                    hasRing && !ringFp8 ? static_cast<const __nv_bfloat16 *>(ringKV->cudaData) : nullptr,
+                    hasCmp && !cmpFp8 ? static_cast<const __nv_bfloat16 *>(compressedKV->cudaData) : nullptr,
+                    ringFp8 ? static_cast<const uint8_t *>(ringKV->cudaData) : nullptr,
+                    cmpFp8 ? static_cast<const uint8_t *>(compressedKV->cudaData) : nullptr,
+                    hasCmp ? static_cast<const int32_t *>(cmpIdx->cudaData) : nullptr,
+                    windowSize, startPos, cap, windowCount, topWidth, ringMode, ringRowBytes, cmpMode, cmpRowBytes};
+                auto launch = [&](auto multiToken) {
+                    constexpr bool multi = decltype(multiToken)::value;
+                    V41Sm75QuantizedAttentionGather<multi><<<dim3(count, 1, seqlen), 128, 0, cudaStreamPerThread>>>(params, rows, valid);
+                    if (!V41CheckLaunch("Sm75QuantizedAttentionGather")) return false;
+                    const bool reuseQueries = heads >= 32 && count >= 128;
+                    const bool reuseHeads = seqlen >= 4 && reuseQueries;
+                    if (reuseQueries)
+                        V41Sm75QuantizedAttentionScores<multi, 4, 16><<<dim3((count + 15) / 16, (heads + 3) / 4, seqlen), 128, 0, cudaStreamPerThread>>>(
+                            static_cast<const __nv_bfloat16 *>(q.cudaData), rows, valid, count, heads, scores);
+                    else
+                        V41Sm75QuantizedAttentionScores<multi><<<dim3((count + 3) / 4, (heads + 3) / 4, seqlen), 128, 0, cudaStreamPerThread>>>(
+                            static_cast<const __nv_bfloat16 *>(q.cudaData), rows, valid, count, heads, scores);
+                    if (!V41CheckLaunch("Sm75QuantizedAttentionScores")) return false;
+                    if (reuseCoefficients) {
+                        V41Sm75QuantizedAttentionCoefficients<<<dim3(heads, seqlen), 32, 0, cudaStreamPerThread>>>(
+                            valid, scores, static_cast<const float *>(attnSink.cudaData), count, heads,
+                            softmaxScale, coefficients, inverseSums);
+                        if (!V41CheckLaunch("Sm75QuantizedAttentionCoefficients")) return false;
+                        if (reuseHeads)
+                            V41Sm75QuantizedAttentionValues<multi, true, 4><<<dim3((heads + 3) / 4, 8, seqlen), 64, 0, cudaStreamPerThread>>>(
+                                rows, valid, scores, static_cast<const float *>(attnSink.cudaData), count, heads, softmaxScale,
+                                static_cast<__nv_bfloat16 *>(output.cudaData), coefficients, inverseSums);
+                        else if constexpr (!multi)
+                            // Decode needs enough independent head/column CTAs.
+                            // A larger candidate tile hides loads without merging heads.
+                            V41Sm75QuantizedAttentionValues<false, true, 1, 16><<<dim3(heads, 8), 64, 0, cudaStreamPerThread>>>(
+                                rows, valid, scores, static_cast<const float *>(attnSink.cudaData), count, heads, softmaxScale,
+                                static_cast<__nv_bfloat16 *>(output.cudaData), coefficients, inverseSums);
+                        else
+                            V41Sm75QuantizedAttentionValues<multi, true><<<dim3(heads, 8, seqlen), 64, 0, cudaStreamPerThread>>>(
+                                rows, valid, scores, static_cast<const float *>(attnSink.cudaData), count, heads, softmaxScale,
+                                static_cast<__nv_bfloat16 *>(output.cudaData), coefficients, inverseSums);
+                    } else {
+                        V41Sm75QuantizedAttentionValues<multi><<<dim3(heads, 8, seqlen), 64, 0, cudaStreamPerThread>>>(
+                            rows, valid, scores, static_cast<const float *>(attnSink.cudaData), count, heads, softmaxScale,
+                            static_cast<__nv_bfloat16 *>(output.cudaData));
+                    }
+                    return V41CheckLaunch("Sm75QuantizedAttentionValues");
+                };
+                return seqlen == 1 ? launch(std::false_type{}) : launch(std::true_type{});
+            }
+            // A graph-pool capacity miss has submitted no work; use the scalar path.
+        }
+    }
     // TP ranks have 32 MLA heads; the unsharded draft has 64. Parallel candidate dots
     // avoid repeating QK in every value slice; PV keeps the scalar recurrence.
     // Each verification row carries its own already-causal candidate list.
@@ -3171,21 +6391,53 @@ extern "C" bool FastllmCudaDeepSeekV41SparseAttention(const fastllm::Data &q, co
     }
 
 
+    // Reuse the gathered KV across two head groups without changing numerical
+    // boundaries. Resource/image checks happen before submission; unsupported
+    // builds and shapes retain the generic MMA path below. The kernel only needs
+    // SM80 BF16 MMA; V41MmaKernelReady also checks the compiled image, thread
+    // limit and opt-in shared memory capacity before enabling it on SM80+.
+    if (!legacyAttention && !referenceMath && q.dataType == DataType::BFLOAT16 &&
+        seqlen >= 128 && heads >= 32 &&
+        V41MmaKernelReady<V41SparseAttentionPrefillSharedKVKernel, 512, sizeof(V41PrefillSharedKV)>()) {
+        V41SparseAttentionPrefillSharedKVKernel<<<dim3(bsz * seqlen, (heads + 31) / 32), 512, sizeof(V41PrefillSharedKV)>>>(
+            (const __nv_bfloat16*)q.cudaData, (const __nv_bfloat16*)chunkKV.cudaData,
+            hasRing && !ringFp8 ? (const __nv_bfloat16*)ringKV->cudaData : nullptr,
+            hasCmp && !cmpFp8 ? (const __nv_bfloat16*)compressedKV->cudaData : nullptr,
+            ringFp8 ? (const uint8_t*)ringKV->cudaData : nullptr,
+            cmpFp8 ? (const uint8_t*)compressedKV->cudaData : nullptr,
+            hasCmp ? (const int32_t*)cmpIdx->cudaData : nullptr,
+            (const float*)attnSink.cudaData, seqlen, heads, windowSize, cap, topWidth, startPos,
+            softmaxScale, (__nv_bfloat16*)output.cudaData,
+            ringMode, ringRowBytes, cmpMode, cmpRowBytes, vecUnpack ? 1 : 0);
+        return V41CheckLaunch("SparseAttentionPrefillSharedKV");
+    }
+    if (FastllmCudaGetThreadError()) return false;
+
     // BF16 mma 快速路径（SM80+，head_dim 512，q 为 BF16）。
     // FASTLLM_DSV41_LEGACY_ATTN=1 可退回下面的 FP32 标量 kernel 做对比 / 排查。
-    if (q.dataType == DataType::BFLOAT16 && dim == kMmaDim && heads % kMmaHeads == 0 &&
-        !V41EnvOn("FASTLLM_DSV41_LEGACY_ATTN")) {
+    // Tail heads are zero-padded inside the tile; only real heads read/write
+    // global Q, scores, sinks and output. In particular TP8 has eight heads.
+    if (q.dataType == DataType::BFLOAT16 && dim == kMmaDim &&
+        !legacyAttention) {
         const int tokens = bsz * seqlen;
-        const int headBlocks = heads / kMmaHeads;
+        const int headBlocks = (heads + kMmaHeads - 1) / kMmaHeads;
+        const bool smallVerify = tokens >= 2 && tokens <= 8 && startPos > 0 && !ringFp8 && !cmpFp8;
+        const bool splitValues = tokens == 1 || smallVerify;
         bool launched = false;
-        auto launch = [&](auto splitTag) {
+        auto launch = [&](auto splitTag, auto pipelineTag) {
             constexpr int splits = decltype(splitTag)::value;
-            using PvShared = V41MmaPvShared<splits>;
+            constexpr bool pipeline = decltype(pipelineTag)::value;
+            using PvShared = typename std::conditional<pipeline,
+                V41MmaPvPipelineShared<splits>, V41MmaPvShared<splits>>::type;
+            using QkShared = typename std::conditional<pipeline,
+                V41MmaScoresPrefetchShared, V41MmaShared>::type;
+            constexpr int qkThreads = pipeline ? kQkPrefetchCandidates * 4 : kMmaThreads;
             const int candidateTiles = ((startPos == 0 ? std::min(seqlen, windowSize) : windowSize) + topWidth + 63) / 64;
             const uint64_t scratchBytes = (uint64_t)tokens * heads * candidateTiles * 64 * sizeof(float);
-            if (tokens == 1 && candidateTiles >= 4 && scratchBytes <= 4 * 1024 * 1024 &&
-                V41MmaKernelReady<V41SparseAttentionScoresKernel, kMmaThreads, sizeof(V41MmaShared)>() &&
-                V41MmaKernelReady<V41SparseAttentionMmaKernel<splits, true>, kMmaThreads, sizeof(PvShared)>()) {
+            if (splitValues && (!smallVerify || !FastllmCudaGraphIsCapturing()) &&
+                candidateTiles >= 4 && scratchBytes <= 4 * 1024 * 1024 &&
+                V41MmaKernelReady<V41SparseAttentionScoresKernel<false, pipeline>, qkThreads, sizeof(QkShared)>() &&
+                V41MmaKernelReady<V41SparseAttentionMmaKernel<splits, true, false, pipeline>, kMmaThreads, sizeof(PvShared)>()) {
                 void *allocation = nullptr;
                 const auto allocated = FastllmCudaTryMalloc(&allocation, scratchBytes);
                 if (allocated == FASTLLM_CUDA_TRY_MALLOC_ERROR) return false;
@@ -3200,7 +6452,7 @@ extern "C" bool FastllmCudaDeepSeekV41SparseAttention(const fastllm::Data &q, co
                         }
                     } scratch{scores};
                     launched = true;
-                    V41SparseAttentionScoresKernel<<<dim3(tokens, headBlocks, candidateTiles), kMmaThreads, sizeof(V41MmaShared)>>>(
+                    V41SparseAttentionScoresKernel<false, pipeline><<<dim3(tokens, headBlocks, candidateTiles * (pipeline ? 2 : 1)), qkThreads, sizeof(QkShared)>>>(
                         (const __nv_bfloat16*)q.cudaData, (const __nv_bfloat16*)chunkKV.cudaData,
                         hasRing && !ringFp8 ? (const __nv_bfloat16*)ringKV->cudaData : nullptr,
                         hasCmp && !cmpFp8 ? (const __nv_bfloat16*)compressedKV->cudaData : nullptr,
@@ -3210,7 +6462,7 @@ extern "C" bool FastllmCudaDeepSeekV41SparseAttention(const fastllm::Data &q, co
                         seqlen, heads, windowSize, cap, topWidth, startPos, scores,
                         ringMode, ringRowBytes, cmpMode, cmpRowBytes, vecUnpack ? 1 : 0);
                     if (!V41CheckLaunch("SparseAttentionScores")) return false;
-                    V41SparseAttentionMmaKernel<splits, true><<<dim3(tokens, headBlocks, splits), kMmaThreads, sizeof(PvShared)>>>(
+                    V41SparseAttentionMmaKernel<splits, true, false, pipeline><<<dim3(tokens, headBlocks, splits), kMmaThreads, sizeof(PvShared)>>>(
                         (const __nv_bfloat16*)q.cudaData, (const __nv_bfloat16*)chunkKV.cudaData,
                         hasRing && !ringFp8 ? (const __nv_bfloat16*)ringKV->cudaData : nullptr,
                         hasCmp && !cmpFp8 ? (const __nv_bfloat16*)compressedKV->cudaData : nullptr,
@@ -3241,8 +6493,14 @@ extern "C" bool FastllmCudaDeepSeekV41SparseAttention(const fastllm::Data &q, co
                 ringMode, ringRowBytes, cmpMode, cmpRowBytes, vecUnpack ? 1 : 0);
             return V41CheckLaunch("SparseAttentionMma");
         };
-        const bool ok = tokens == 1 ? launch(std::integral_constant<int, 8>{})
-                                    : launch(std::integral_constant<int, 1>{});
+        const bool pipeline = smallVerify && heads == 8 && V41IsSm<9, 0>() &&
+            V41MmaKernelReady<V41SparseAttentionScoresKernel<false, true>, kQkPrefetchCandidates * 4,
+                sizeof(V41MmaScoresPrefetchShared)>() &&
+            V41MmaKernelReady<V41SparseAttentionMmaKernel<8, true, false, true>, kMmaThreads,
+                sizeof(V41MmaPvPipelineShared<8>)>();
+        const bool ok = pipeline ? launch(std::integral_constant<int, 8>{}, std::true_type{}) :
+            splitValues ? launch(std::integral_constant<int, 8>{}, std::false_type{}) :
+                          launch(std::integral_constant<int, 1>{}, std::false_type{});
         // An unsupported image/resource configuration has submitted nothing.
         // Never retry a failed kernel launch: its execution state is unknown.
         if (launched) return ok;
@@ -3250,13 +6508,14 @@ extern "C" bool FastllmCudaDeepSeekV41SparseAttention(const fastllm::Data &q, co
     if (FastllmCudaGetThreadError()) return false;
 
     if (q.dataType == DataType::BFLOAT16) {
-        // Prefill, batches and other architectures retain the old grouping.
-        const bool smallDecode = bsz == 1 && seqlen == 1 && V41IsSm75();
+        const bool sm75 = V41IsSm75();
+        const bool smallDecode = bsz == 1 && seqlen == 1 && sm75;
         if (FastllmCudaGetThreadError()) return false;
-        auto launchScalar = [&](auto headTag, auto padTag, auto valueTag) {
+        auto launchScalar = [&](auto headTag, auto padTag, auto valueTag, auto registerTag) {
             constexpr int headGroup = decltype(headTag)::value;
-            dim3 grid(bsz * seqlen, heads / headGroup, decltype(valueTag)::value);
-            V41SparseAttentionKernel<__nv_bfloat16, headGroup, decltype(padTag)::value, decltype(valueTag)::value><<<grid, headGroup * kAttnLanes>>>(
+            dim3 grid(bsz * seqlen, (heads + headGroup - 1) / headGroup, decltype(valueTag)::value);
+            V41SparseAttentionKernel<__nv_bfloat16, headGroup, decltype(padTag)::value,
+                                     decltype(valueTag)::value, decltype(registerTag)::value><<<grid, headGroup * kAttnLanes>>>(
                 (const __nv_bfloat16*)q.cudaData, (const __nv_bfloat16*)chunkKV.cudaData,
                 hasRing && !ringFp8 ? (const __nv_bfloat16*)ringKV->cudaData : nullptr,
                 hasCmp && !cmpFp8 ? (const __nv_bfloat16*)compressedKV->cudaData : nullptr,
@@ -3269,10 +6528,20 @@ extern "C" bool FastllmCudaDeepSeekV41SparseAttention(const fastllm::Data &q, co
         // SM75 decode: 8 heads x 8 value slices distributes 64 heads over
         // 64 CTAs. Each slice retains the full QK dot and online-softmax order;
         // only independent output dimensions are partitioned (no reduction).
-        if (smallDecode) launchScalar(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 8>{});
-        else launchScalar(std::integral_constant<int, kAttnHeadsPerBlock>{}, std::false_type{}, std::integral_constant<int, 1>{});
+        if (smallDecode) launchScalar(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 8>{}, std::false_type{});
+        // SM75 multi-token fallback keeps the same heads, QK reduction and online softmax.
+        // Padding separates the eight lanes' shared-memory banks without
+        // splitting values or repeating QK. Keep the legacy path for comparison.
+        else if (sm75 && seqlen > 1 && !legacyAttention) {
+            // Packed Q trades extra shared loads/bit shifts for occupancy.
+            // Small batches cannot amortize that work; retain their old path.
+            if (seqlen >= 128)
+                launchScalar(std::integral_constant<int, kAttnHeadsPerBlock>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::true_type{});
+            else
+                launchScalar(std::integral_constant<int, kAttnHeadsPerBlock>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::false_type{});
+        } else launchScalar(std::integral_constant<int, kAttnHeadsPerBlock>{}, std::false_type{}, std::integral_constant<int, 1>{}, std::false_type{});
     } else {
-        dim3 grid(bsz * seqlen, heads / kAttnHeadsPerBlock);
+        dim3 grid(bsz * seqlen, (heads + kAttnHeadsPerBlock - 1) / kAttnHeadsPerBlock);
         V41SparseAttentionKernel<float><<<grid, kAttnThreads>>>(
             (const float*)q.cudaData, (const __nv_bfloat16*)chunkKV.cudaData,
             hasRing && !ringFp8 ? (const __nv_bfloat16*)ringKV->cudaData : nullptr,
@@ -3286,12 +6555,15 @@ extern "C" bool FastllmCudaDeepSeekV41SparseAttention(const fastllm::Data &q, co
     return V41CheckLaunch("SparseAttention");
 }
 
-extern "C" bool FastllmCudaDeepSeekV41WindowStore(const fastllm::Data &chunk, fastllm::Data &ring, int startPos,
-                                                  int windowSize) {
-    if (!V41OnCuda(chunk) || chunk.dims.size() != 3) {
+static bool V41WindowStore(const fastllm::Data &chunk, fastllm::Data &ring, int startPos,
+                           int windowSize, const int *devicePosition, int rowCount) {
+    if (!V41OnCuda(chunk) || chunk.dims.size() != 3 || windowSize <= 0) {
         return false;
     }
     int bsz = chunk.dims[0], seqlen = chunk.dims[1], dim = chunk.dims[2];
+    if (rowCount == -1) rowCount = seqlen;
+    if (rowCount < 0 || rowCount > seqlen) return false;
+    if (rowCount == 0) return true;
     if (ring.dims.size() != 3 || ring.dims[0] != bsz || ring.dims[1] != windowSize || ring.dims[2] != dim ||
         ring.dataType != chunk.dataType || !V41OnCuda(ring)) {
         if (!V41PrepareOutput(ring, chunk.dataType, {bsz, windowSize, dim})) {
@@ -3300,11 +6572,26 @@ extern "C" bool FastllmCudaDeepSeekV41WindowStore(const fastllm::Data &chunk, fa
         cudaMemset(ring.cudaData, 0, (size_t)ring.Count(0) * ring.unitSize / ring.unitSizeDiv);
     }
     int rowBytes = dim * chunk.unitSize;
-    int firstRow = std::max(0, seqlen - windowSize);
-    dim3 grid(seqlen - firstRow, bsz);
+    int firstRow = std::max(0, rowCount - windowSize);
+    dim3 grid(rowCount - firstRow, bsz);
     V41WindowStoreKernel<<<grid, 256>>>((const uint8_t*)chunk.cudaData, (uint8_t*)ring.cudaData, seqlen, rowBytes,
-                                        startPos, windowSize, firstRow);
+                                        startPos, windowSize, firstRow, devicePosition);
     return V41CheckLaunch("WindowStore");
+}
+
+extern "C" bool FastllmCudaDeepSeekV41WindowStorePosition(const fastllm::Data &chunk, fastllm::Data &ring,
+                                                        int startPos, int windowSize, const int *devicePosition) {
+    return V41WindowStore(chunk, ring, startPos, windowSize, devicePosition, -1);
+}
+
+extern "C" bool FastllmCudaDeepSeekV41WindowStore(const fastllm::Data &chunk, fastllm::Data &ring,
+                                                int startPos, int windowSize) {
+    return V41WindowStore(chunk, ring, startPos, windowSize, nullptr, -1);
+}
+
+extern "C" bool FastllmCudaDeepSeekV41WindowStorePrefix(const fastllm::Data &chunk, fastllm::Data &ring,
+                                                      int startPos, int windowSize, int rowCount) {
+    return V41WindowStore(chunk, ring, startPos, windowSize, nullptr, rowCount);
 }
 
 extern "C" bool FastllmCudaDeepSeekV41QuantizeActivation(const fastllm::Data &input, fastllm::Data &output) {
@@ -3313,7 +6600,12 @@ extern "C" bool FastllmCudaDeepSeekV41QuantizeActivation(const fastllm::Data &in
     uint64_t count = input.Count(0);
     if (!count) return true;
     unsigned int blocks = (unsigned int)((count + 255) / 256);
-    if (input.dataType == fastllm::DataType::BFLOAT16)
+    if (input.dataType == fastllm::DataType::BFLOAT16 && count >= 256 * 1024 &&
+        reinterpret_cast<uintptr_t>(input.cudaData) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(output.cudaData) % 16 == 0) {
+        V41QuantizeActivationVectorKernel<8><<<(count + 2047) / 2048, 256>>>(
+            (const __nv_bfloat16*)input.cudaData, (__nv_bfloat16*)output.cudaData, count);
+    } else if (input.dataType == fastllm::DataType::BFLOAT16)
         V41QuantizeActivationKernel<<<blocks, 256>>>((const __nv_bfloat16*)input.cudaData, (__nv_bfloat16*)output.cudaData, count);
     else if (input.dataType == fastllm::DataType::FLOAT16)
         V41QuantizeActivationKernel<<<blocks, 256>>>((const half*)input.cudaData, (half*)output.cudaData, count);
@@ -3391,11 +6683,930 @@ extern "C" bool FastllmCudaDeepSeekV41HcPost(const fastllm::Data &input, const f
         comb.Count(0) != post.Count(0) * hc) return false;
     if (!V41PrepareOutput(output, input.dataType, residual.dims)) return false;
     const int blocks = (count / hc + 255) / 256;
-#define V41_HCPOST(T) V41HcPostKernel<<<blocks, 256>>>((const T*)input.cudaData, (const T*)residual.cudaData, \
-    (const float*)post.cudaData, (const float*)comb.cudaData, (T*)output.cudaData, count, hc, dim)
+#define V41_HCPOST_ONE(T, H) V41HcPostKernel<T, H><<<blocks, 256>>>((const T*)input.cudaData, (const T*)residual.cudaData, \
+    (const float*)post.cudaData, (const float*)comb.cudaData, (T*)output.cudaData, count, dim)
+#define V41_HCPOST(T) switch (hc) { \
+    case 1: V41_HCPOST_ONE(T, 1); break; \
+    case 2: V41_HCPOST_ONE(T, 2); break; \
+    case 3: V41_HCPOST_ONE(T, 3); break; \
+    case 4: V41_HCPOST_ONE(T, 4); break; \
+    }
     if (input.dataType == DataType::BFLOAT16) { V41_HCPOST(__nv_bfloat16); }
     else if (input.dataType == DataType::FLOAT16) { V41_HCPOST(half); }
     else { V41_HCPOST(float); }
+#undef V41_HCPOST_ONE
 #undef V41_HCPOST
     return V41CheckLaunch("HcPost");
+}
+
+__global__ void V41MoeJoinBFloat16Kernel(const float *routed, const float *shared,
+                                        __nv_bfloat16 *output, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        // Match BF16 branch outputs and the subsequent BF16 tensor addition.
+        // Rounding only the FP32 combined sum would have different semantics.
+        const float a = __bfloat162float(__float2bfloat16_rn(routed[i]));
+        const float b = __bfloat162float(__float2bfloat16_rn(shared[i]));
+        output[i] = __float2bfloat16_rn(a + b);
+    }
+}
+
+extern "C" bool FastllmCudaDeepSeekV41MoeJoinBFloat16(
+        const float *routed, const float *shared, void *output, int count) {
+    if (!routed || !shared || !output || count <= 0 ||
+        output == routed || output == shared) return false;
+    V41MoeJoinBFloat16Kernel<<<(count + 255) / 256, 256>>>(
+        routed, shared, static_cast<__nv_bfloat16 *>(output), count);
+    return V41CheckLaunch("MoeJoinBFloat16");
+}
+
+extern "C" bool FastllmCudaDeepSeekV41MoeHcPost(const fastllm::Data &input, const fastllm::Data &shared, const fastllm::Data &residual,
+    const fastllm::Data &post, const fastllm::Data &comb, fastllm::Data &output) {
+    if (!V41OnCuda(input) || !V41OnCuda(residual) || !V41OnCuda(post) || !V41OnCuda(comb) ||
+        (input.dataType != DataType::FLOAT32 && input.dataType != DataType::BFLOAT16) ||
+        residual.dataType != DataType::BFLOAT16 ||
+        shared.dataType != DataType::BFLOAT16 || !V41OnCuda(shared) ||
+        shared.Count(0) != input.Count(0) || residual.dims.size() != 4 ||
+        post.dataType != DataType::FLOAT32 || comb.dataType != DataType::FLOAT32 ||
+        &output == &input || &output == &shared) return false;
+    const int hc = residual.dims[2], dim = residual.dims[3];
+    const uint64_t count = residual.Count(0);
+    if (hc <= 0 || hc > 4 || dim <= 0 || input.Count(0) * hc != count || post.Count(0) * dim != count ||
+        comb.Count(0) != post.Count(0) * hc) return false;
+    if (!V41PrepareOutput(output, residual.dataType, residual.dims)) return false;
+    const int blocks = (count / hc + 255) / 256;
+#define V41_MOE_HCPOST(T, H) V41MoeHcPostKernel<T, H><<<blocks, 256>>>( \
+    (const T*)input.cudaData, (const __nv_bfloat16*)shared.cudaData, \
+    (const __nv_bfloat16*)residual.cudaData, (const float*)post.cudaData, \
+    (const float*)comb.cudaData, (__nv_bfloat16*)output.cudaData, count, dim)
+#define V41_MOE_HCPOST_TYPE(T) switch (hc) { \
+    case 1: V41_MOE_HCPOST(T, 1); break; \
+    case 2: V41_MOE_HCPOST(T, 2); break; \
+    case 3: V41_MOE_HCPOST(T, 3); break; \
+    case 4: V41_MOE_HCPOST(T, 4); break; \
+    }
+    if (input.dataType == DataType::BFLOAT16) { V41_MOE_HCPOST_TYPE(__nv_bfloat16); }
+    else { V41_MOE_HCPOST_TYPE(float); }
+#undef V41_MOE_HCPOST_TYPE
+#undef V41_MOE_HCPOST
+    return V41CheckLaunch("MoeHcPost");
+}
+
+extern "C" bool FastllmCudaV41DecodeTransformsBatch(
+        const std::vector<FastllmCudaV41DecodeTransform> &items,
+        int ropeDim, float ropeBase, int originalSeqLen, float ropeFactor,
+        int betaFast, int betaSlow, int windowSize) {
+    if (items.empty() || items.size() > 65535 || ropeDim <= 0 || ropeDim > 128 ||
+        (ropeDim & 1) || windowSize <= 0 || V41LegacyRotary() ||
+        V41EnvOn("FASTLLM_DSV41_REFERENCE_MATH")) return false;
+    std::vector<V41DecodeTransformDescriptor> descriptors;
+    int maxRows = 0;
+    for (const auto &item : items) {
+        if (!item.input || !V41OnCuda(*item.input) || item.input->dataType != DataType::BFLOAT16 ||
+            (item.input->dims.size() != 3 && item.input->dims.size() != 4) ||
+            item.input->dims[0] != 1 || item.input->dims[1] != 1 ||
+            (item.input->dims.back() != 512 && item.input->dims.back() != 128) ||
+            item.startPos < 0 || item.quantMode < 0 || item.quantMode > 3 ||
+            (item.quantBlock != 16 && item.quantBlock != 32)) return false;
+        const int dim = item.input->dims.back();
+        const int rows = item.input->Count(0) / dim;
+        if (!rows) return false;
+        const bool packedWindow = item.window && item.window->dataType == DataType::INT8;
+        if (item.window && (dim != 512 || rows != 1 || !V41OnCuda(*item.window) ||
+            (!packedWindow && item.window->dataType != DataType::BFLOAT16) ||
+            item.window->dims != std::vector<int>({1, windowSize, packedWindow ? 528 : 512}))) return false;
+        descriptors.push_back({(__nv_bfloat16 *)item.input->cudaData,
+            item.window && !packedWindow ? (__nv_bfloat16 *)item.window->cudaData : nullptr,
+            rows, dim, item.startPos, item.quantMode, item.inverse ? 1 : 0, item.quantBlock});
+        if (packedWindow) descriptors.back().packedWindow = (uint8_t *)item.window->cudaData;
+        maxRows = std::max(maxRows, (rows + 512 / dim - 1) / (512 / dim));
+    }
+    const size_t bytes = descriptors.size() * sizeof(V41DecodeTransformDescriptor);
+    void *storage = V41BorrowDecodeScratch(1, bytes);
+    const bool borrowed = storage != nullptr;
+    if (!storage) storage = FastllmCudaMalloc(bytes);
+    auto *device = (V41DecodeTransformDescriptor *)storage;
+    if (!device) return false;
+    if (!V41UploadDescriptors(device, descriptors.data(), bytes)) {
+        if (!borrowed) FastllmCudaFree(device);
+        return false;
+    }
+    auto rope = V41BuildRope(ropeDim, ropeBase, originalSeqLen, ropeFactor, betaFast, betaSlow);
+    V41DecodeTransformsKernel<<<dim3(maxRows, items.size()), 512, 0, cudaStreamPerThread>>>(
+        device, rope, ropeDim, windowSize);
+    const bool ok = V41CheckLaunch("DecodeTransformsBatch");
+    if (!borrowed && !FastllmCudaFreeAfterCurrentThreadStream(device)) {
+        cudaStreamSynchronize(cudaStreamPerThread);
+        FastllmCudaFree(device);
+    }
+    if (!ok) throw std::runtime_error("DeepSeekV41 decode batch kernel launch failed");
+    return true;
+}
+
+
+extern "C" bool FastllmCudaV41DecodeIndexerBatch(
+        const std::vector<FastllmCudaV41DecodeIndexTask> &items,
+        int ratio, int topK, int blockSize, int candidateTopK,
+        int ropeDim, float ropeBase, int originalSeqLen, float ropeFactor,
+        int betaFast, int betaSlow, bool quantizeQuery) {
+    if (items.empty() || items.size() > 65535 || ratio <= 0 || topK <= 0 || blockSize <= 0 || candidateTopK <= 0 ||
+        V41LegacyTopK() || V41LegacyRotary() || V41EnvOn("FASTLLM_DSV41_LEGACY_INDEXER") ||
+        V41EnvOn("FASTLLM_DSV41_REFERENCE_MATH") ||
+        !V41MmaKernelReady<V41IndexerScoreDecodeMmaKernel<true>, 256>()) return false;
+    std::vector<V41DecodeIndexDescriptor> descriptors;
+    std::vector<FastllmCudaV41DecodeTransform> transforms;
+    size_t scoreCount = 0, blockCount = 0;
+    int maxCount = 0, maxBlocks = 0;
+    bool candidatesWritten = false;
+    for (const auto &item : items) {
+        if (!item.query || !item.weights || !item.keys || !item.topk ||
+            !V41OnCuda(*item.query) || !V41OnCuda(*item.weights) || !V41OnCuda(*item.keys) ||
+            item.query->dataType != DataType::BFLOAT16 ||
+            (item.keys->dataType != DataType::BFLOAT16 && item.keys->dataType != DataType::INT8) ||
+            item.weights->dataType != DataType::FLOAT32 || item.query->dims.size() != 4 ||
+            item.query->dims[0] != 1 || item.query->dims[1] != 1 || item.query->dims[3] != 128 ||
+            item.keys->dims.size() != 3 || item.keys->dims[0] != 1 ||
+            item.keys->dims[1] <= 0 || item.startPos < 0 || ropeDim <= 0 || ropeDim > 128 || (ropeDim & 1)) return false;
+        int keyMode = 0, ignoredBlockSize = 0;
+        const bool packedKeys = item.keys->dataType == DataType::INT8;
+        if (packedKeys ? !V41ParseKvRowHost(128, item.keys->dims[2], &keyMode, &ignoredBlockSize) :
+                         item.keys->dims[2] != 128) return false;
+        const int m = item.keys->dims[1], heads = item.query->dims[2], blocks = (m + blockSize - 1) / blockSize;
+        if (heads <= 0 || item.weights->Count(0) != size_t(heads)) return false;
+        if ((item.useCandidates || item.writeCandidates) && (!item.candidates ||
+            !V41OnCuda(*item.candidates) || item.candidates->dataType != DataType::INT8 ||
+            item.candidates->dims != std::vector<int>({1, 1, blocks}))) return false;
+        if (!V41PrepareOutput(*item.topk, DataType::INT32, {1, 1, std::min(topK, m)})) return false;
+        descriptors.push_back({(const __nv_bfloat16 *)item.query->cudaData,
+            (const __nv_bfloat16 *)item.keys->cudaData, (const float *)item.weights->cudaData,
+            nullptr, nullptr, (item.useCandidates || item.writeCandidates) ? (uint8_t *)item.candidates->cudaData : nullptr,
+            (int32_t *)item.topk->cudaData, heads, m, std::min(topK, m), item.startPos, blocks,
+            item.writeCandidates, item.useCandidates});
+        if (packedKeys) {
+            auto &d = descriptors.back();
+            d.keys = nullptr;
+            d.packedKeys = (const uint8_t *)item.keys->cudaData;
+            d.keyMode = keyMode;
+            d.keyRowBytes = item.keys->dims[2];
+            d.keyVectorUnpack = V41Fp4VecUnpack();
+        }
+        transforms.push_back({item.query, nullptr, item.startPos, quantizeQuery ? 2 : 0, false});
+        scoreCount += m; blockCount += blocks;
+        maxCount = std::max(maxCount, m); maxBlocks = std::max(maxBlocks, blocks);
+        candidatesWritten |= item.writeCandidates;
+    }
+    const size_t descriptorBytes = descriptors.size() * sizeof(V41DecodeIndexDescriptor);
+    if ((scoreCount + blockCount) * sizeof(float) > 128ULL * 1024 * 1024) return false;
+    const size_t bytes = descriptorBytes + (scoreCount + blockCount) * sizeof(float);
+    auto *storage = (uint8_t *)V41BorrowDecodeScratch(2, bytes);
+    const bool borrowed = storage != nullptr;
+    if (!storage) storage = (uint8_t *)FastllmCudaMalloc(bytes);
+    if (!storage) return false;
+    auto *scores = (float *)(storage + descriptorBytes);
+    auto *blocks = scores + scoreCount;
+    for (auto &item : descriptors) {
+        item.scores = scores; scores += item.count;
+        item.blockScores = blocks; blocks += item.blocks;
+    }
+    if (!V41UploadDescriptors(storage, descriptors.data(), descriptorBytes)) {
+        if (!borrowed && !FastllmCudaFreeAfterCurrentThreadStream(storage)) {
+            cudaStreamSynchronize(cudaStreamPerThread);
+            FastllmCudaFree(storage);
+        }
+        return false;
+    }
+    if (!FastllmCudaV41DecodeTransformsBatch(transforms, ropeDim, ropeBase, originalSeqLen,
+                                           ropeFactor, betaFast, betaSlow, 1)) {
+        if (!borrowed && !FastllmCudaFreeAfterCurrentThreadStream(storage)) {
+            cudaStreamSynchronize(cudaStreamPerThread);
+            FastllmCudaFree(storage);
+        }
+        return false;
+    }
+    auto *device = (const V41DecodeIndexDescriptor *)storage;
+    V41IndexerScoreDecodeMmaKernel<true><<<dim3((maxCount + 63) / 64, items.size()), 256, 0, cudaStreamPerThread>>>(
+        nullptr, nullptr, nullptr, 0, 0, ratio, 0, nullptr, nullptr, 0, 0, 0, device);
+    if (candidatesWritten) {
+        V41BlockScoreKernel<true><<<items.size(), 256, 0, cudaStreamPerThread>>>(
+            nullptr, 1, 0, blockSize, 0, ratio, 0, nullptr, device);
+        V41CandidateSelectKernel<true><<<items.size(), kSelThreads, 0, cudaStreamPerThread>>>(
+            nullptr, 0, candidateTopK, nullptr, device);
+    }
+    int shift = -1;
+    for (int i = 0; i < 31; ++i) if ((1 << i) == blockSize) { shift = i; break; }
+    const int listCap = shift >= 0 ? std::min(maxBlocks, 4096) : 0;
+    V41TopKKernel<true, 0, 1024><<<items.size(), 1024, (size_t)listCap * sizeof(int), cudaStreamPerThread>>>(
+        nullptr, nullptr, 1, 0, 0, blockSize, shift, 0, ratio, 0, listCap, nullptr, device, {});
+    const bool ok = V41CheckLaunch("DecodeIndexerBatch");
+    if (!borrowed && !FastllmCudaFreeAfterCurrentThreadStream(storage)) {
+        cudaStreamSynchronize(cudaStreamPerThread);
+        FastllmCudaFree(storage);
+    }
+    if (!ok) throw std::runtime_error("DeepSeekV41 decode batch kernel launch failed");
+    return true;
+}
+
+namespace {
+constexpr int kFullDecodeTransforms = 5;
+
+struct V41FullDecodePlan {
+#ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
+    void *flashInfer = nullptr;
+#endif
+#ifdef FASTLLM_V41_FP16_ATTENTION
+    std::shared_ptr<void> fp16Workspace;
+    size_t fp16WorkspaceBytes = 0;
+#endif
+    bool scalarAttention = false, scalarIndex = false;
+    bool indexPairs = false, indexPairNarrow = false;
+    bool qkPrefetch = false, wideTopKMerge = false, indexPrefetch = false;
+    bool fuseIndexBlocks = false, wideCandidateSelect = false;
+    FastllmV41FullDecodeConfig config;
+    FastllmV41FullDecodeBuffers buffers;
+    int device = 0, tiles = 0, splits = 8, listCap = 0, blockShift = -1;
+    bool fused = false, pending = false, pvPipeline = false;
+    V41RopeTable rope;
+    FastllmV41FullDecodeRequest *host = nullptr, *requests = nullptr;
+    V41DecodeTransformDescriptor *transforms = nullptr;
+    V41DecodeIndexDescriptor *index = nullptr;
+    V41AttentionDescriptor *attention = nullptr;
+    float *indexScores = nullptr, *blockScores = nullptr, *attentionScores = nullptr;
+    uint8_t *topKMemory = nullptr;
+    V41TopKWorkspace topKWorkspace;
+    int *candidateBlocks = nullptr, *candidateCounts = nullptr;
+    cudaEvent_t copied = nullptr;
+    ~V41FullDecodePlan() {
+        int old = 0; cudaGetDevice(&old); cudaSetDevice(device);
+        // Graph ownership must be released before its operand storage.
+        cudaStreamSynchronize(cudaStreamPerThread);
+#ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
+        FastllmV41FlashInferDestroy(flashInfer);
+#endif
+        if (pending) cudaEventSynchronize(copied);
+        if (copied) cudaEventDestroy(copied);
+        if (host) cudaFreeHost(host);
+        if (requests && !buffers.requests) cudaFree(requests);
+        for (void *p : {static_cast<void *>(transforms),
+                       static_cast<void *>(index), static_cast<void *>(attention),
+                       static_cast<void *>(indexScores), static_cast<void *>(blockScores),
+                       static_cast<void *>(attentionScores), static_cast<void *>(topKMemory)}) if (p) cudaFree(p);
+        if (candidateBlocks && !buffers.candidateBlocks) cudaFree(candidateBlocks);
+        if (candidateCounts && !buffers.candidateCounts) cudaFree(candidateCounts);
+        cudaSetDevice(old);
+    }
+};
+
+// Descriptor arrays are initialized on the GPU. Request addresses and lengths
+// may change on every replay without changing any graph node or launch shape.
+__device__ __forceinline__ void V41FullDecodeSetupRow(
+        int i, FastllmV41FullDecodeConfig c, FastllmV41FullDecodeBuffers b,
+        const FastllmV41FullDecodeRequest *requests, V41DecodeTransformDescriptor *transforms,
+        V41DecodeIndexDescriptor *index, V41AttentionDescriptor *attention,
+        float *indexScores, float *blockScores, float *attentionScores, int tiles,
+        int *candidateBlocks, int *candidateCounts) {
+    const auto r = requests[i];
+    const int end = c.verifying ? requests[0].position + c.batch : r.position + 1;
+    const int count = c.ratio ? end / c.ratio : 0;
+    const int blocks = c.ratio ? (count + c.blockSize - 1) / c.blockSize : 0;
+    const int maxBlocks = (c.maxKeys + c.blockSize - 1) / c.blockSize;
+    auto *q = static_cast<__nv_bfloat16 *>(b.q) + (size_t)i * c.heads * 512;
+    auto *kv = static_cast<__nv_bfloat16 *>(b.kv) + (size_t)i * 512;
+    auto *out = static_cast<__nv_bfloat16 *>(b.output) + (size_t)i * c.heads * 512;
+    auto *tk = c.ratio ? static_cast<int32_t *>(b.topk) + (size_t)i * c.topK : nullptr;
+    auto *cand = c.ratio ? static_cast<uint8_t *>(b.candidates) + (size_t)i * maxBlocks : nullptr;
+    auto *t = transforms + i * kFullDecodeTransforms;
+    t[0] = {out, nullptr, c.heads, 512, r.position, 1, 1, 32};
+    t[1] = {kv, static_cast<__nv_bfloat16 *>(r.windowKV), 1, 512, r.position, 0, 0, 32};
+    if (c.kvSource) {
+        const int blockPosition = (r.position / c.ratio) * c.ratio;
+        t[2] = {static_cast<__nv_bfloat16 *>(b.latents) + (size_t)i * 512,
+                nullptr, 1, 512, blockPosition, 3, 0, 16};
+        if (c.indexSource)
+            t[3] = {static_cast<__nv_bfloat16 *>(b.newIndexKeys) + (size_t)i * 128,
+                    nullptr, 1, 128, blockPosition, 2, 0, 32};
+    }
+    if (c.indexSource) {
+        auto *iq = static_cast<__nv_bfloat16 *>(b.indexQ) + (size_t)i * c.indexHeads * 128;
+        t[4] = {iq, nullptr, c.indexHeads, 128, r.position, 2, 0, 32};
+        index[i] = {iq, static_cast<const __nv_bfloat16 *>(r.indexK),
+            static_cast<const float *>(b.indexWeights) + (size_t)i * c.indexHeads,
+            indexScores + (size_t)i * c.maxKeys, blockScores + (size_t)i * maxBlocks,
+            cand, tk, c.indexHeads, count, min(count, c.topK), r.position, blocks,
+            c.writeCandidates, c.useCandidates};
+        if (c.indexMode) {
+            index[i].keys = nullptr;
+            index[i].packedKeys = static_cast<const uint8_t *>(r.indexK);
+            index[i].keyMode = c.indexMode;
+            index[i].keyRowBytes = c.indexRowBytes;
+            index[i].keyVectorUnpack = c.vectorUnpack;
+        }
+        index[i].candidateBlockSize = c.blockSize;
+        if (candidateBlocks) {
+            index[i].candidateBlocks = candidateBlocks + (size_t)i * maxBlocks;
+            index[i].candidateCount = candidateCounts + i;
+        }
+    }
+    V41AttentionDescriptor a{};
+    a.q = q;
+    a.chunkKV = c.verifying ? static_cast<const __nv_bfloat16 *>(b.kv) : kv;
+    a.chunkOffset = c.verifying ? i : 0;
+    a.ringKV = static_cast<const __nv_bfloat16 *>(r.windowKV);
+    a.compressedKV = static_cast<const __nv_bfloat16 *>(r.compressedKV);
+    if (c.ringMode) {
+        a.ringKV = nullptr; a.compressedKV = nullptr;
+        a.ringKV8 = static_cast<const uint8_t *>(r.windowKV);
+        a.compressedKV8 = static_cast<const uint8_t *>(r.compressedKV);
+        a.ringMode = c.ringMode; a.ringRowBytes = c.ringRowBytes;
+        a.cmpMode = c.cmpMode; a.cmpRowBytes = c.cmpRowBytes;
+        a.vecUnpack = c.vectorUnpack && c.ringRowBytes % 16 == 0 && c.cmpRowBytes % 16 == 0;
+    }
+    a.indices = tk; a.output = out;
+    a.scores = attentionScores + (size_t)i * c.heads * tiles * kMmaNC;
+    a.cap = count; a.topWidth = min(count, c.topK); a.startPos = r.position;
+    attention[i] = a;
+}
+
+// Q/KV transforms read request and buffer arguments directly. They do not
+// depend on the descriptors initialized by the first CTA; later kernels see
+// both descriptor writes and transformed rows through ordinary stream order.
+__global__ void V41FullDecodePrepareKernel(
+        FastllmV41FullDecodeConfig c, FastllmV41FullDecodeBuffers b,
+        const FastllmV41FullDecodeRequest *requests, V41DecodeTransformDescriptor *transforms,
+        V41DecodeIndexDescriptor *index, V41AttentionDescriptor *attention,
+        float *indexScores, float *blockScores, float *attentionScores, int tiles,
+        V41RopeTable rope, int *candidateBlocks, int *candidateCounts) {
+    const int token = blockIdx.y;
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+        V41FullDecodeSetupRow(token, c, b, requests, transforms, index, attention,
+                             indexScores, blockScores, attentionScores, tiles,
+                             candidateBlocks, candidateCounts);
+    const bool kv = blockIdx.x == c.heads;
+    auto *input = kv ? static_cast<__nv_bfloat16 *>(b.kv) + (size_t)token * 512 :
+        static_cast<__nv_bfloat16 *>(b.q) + ((size_t)token * c.heads + blockIdx.x) * 512;
+    const V41DecodeTransformDescriptor item{
+        input, nullptr, 1, 512, requests[token].position, kv ? 1 : 0, 0, 32};
+    V41DecodeTransformRow(item, 0, threadIdx.x, rope, c.ropeDim, c.window);
+    // This lane owns the transformed element. Saving it here preserves the
+    // exact KV bytes and avoids a separate launch after attention. The saved
+    // rows are speculative scratch; committed ring/tail storage is untouched.
+    if (kv && c.verifying && !c.ringMode)
+        static_cast<__nv_bfloat16 *>(b.savedKV)[(size_t)token * 512 + threadIdx.x] = input[threadIdx.x];
+}
+
+// Select a subset of the transform descriptors without uploading or reallocating.
+// The arithmetic is shared with the ordinary decode transform kernel below.
+__global__ void V41FullDecodeGather(const FastllmV41FullDecodeRequest *requests,
+        const float *raw, const float *rawScores, float *joined, float *scores, int ratio) {
+    const int row = blockIdx.x, d = threadIdx.x;
+    const auto r = requests[row];
+    const float value = raw[(size_t)row * 512 + d];
+    if (ratio == 1) { joined[(size_t)row * 512 + d] = value; return; }
+    const float score = rawScores[(size_t)row * 512 + d];
+    const bool ready = (r.position + 1) % ratio == 0;
+    joined[(size_t)row * 1024 + d] = ready ? static_cast<const float *>(r.rawTailKV)[d] : value;
+    joined[(size_t)row * 1024 + 512 + d] = value;
+    scores[(size_t)row * 1024 + d] = ready ? static_cast<const float *>(r.rawTailScore)[d] : score;
+    scores[(size_t)row * 1024 + 512 + d] = score;
+    if (!ready) {
+        static_cast<float *>(r.rawTailKV)[d] = value;
+        static_cast<float *>(r.rawTailScore)[d] = score;
+    }
+}
+
+__global__ void V41FullDecodeAppend(const FastllmV41FullDecodeRequest *requests,
+        const __nv_bfloat16 *latent, const __nv_bfloat16 *keys, int ratio, bool indexSource) {
+    const auto r = requests[blockIdx.x];
+    if ((r.position + 1) % ratio) return;
+    const int d = threadIdx.x, row = r.position / ratio;
+    static_cast<__nv_bfloat16 *>(r.compressedKV)[(size_t)row * 512 + d] =
+        latent[(size_t)blockIdx.x * 512 + d];
+    if (indexSource && d < 128)
+        static_cast<__nv_bfloat16 *>(r.indexK)[(size_t)row * 128 + d] =
+            keys[(size_t)blockIdx.x * 128 + d];
+}
+
+// Quantization uses the ordinary storage encoder, including scale edge cases.
+// Only complete compressor groups are appended; speculative ring rows remain
+// in scratch until acceptance selects the prefix to commit.
+__global__ void V41FullVerifyPackWindow(FastllmV41FullDecodeConfig c,
+                                      FastllmV41FullDecodeBuffers b) {
+    const int row = blockIdx.x;
+    V41QuantizeKVRow(static_cast<const __nv_bfloat16 *>(b.kv) + (size_t)row * 512,
+        static_cast<uint8_t *>(b.savedKV) + (size_t)row * c.ringRowBytes, 512, 1, 32);
+}
+
+__global__ void V41FullDecodeAppendPacked(FastllmV41FullDecodeConfig c,
+        FastllmV41FullDecodeBuffers b, const FastllmV41FullDecodeRequest *requests) {
+    const int token = blockIdx.x;
+    const auto r = requests[token];
+    if ((r.position + 1) % c.ratio) return;
+    const int row = r.position / c.ratio;
+    V41QuantizeKVRow(static_cast<const __nv_bfloat16 *>(b.latents) + (size_t)token * 512,
+        static_cast<uint8_t *>(r.compressedKV) + (size_t)row * c.cmpRowBytes,
+        512, c.cmpMode, c.cmpMode == 3 ? 16 : 32);
+    if (c.indexSource)
+        V41QuantizeKVRow(static_cast<const __nv_bfloat16 *>(b.newIndexKeys) + (size_t)token * 128,
+            static_cast<uint8_t *>(r.indexK) + (size_t)row * c.indexRowBytes, 128, c.indexMode, 32);
+}
+
+// Store after attention has consumed the old ring. The current row remains
+// BF16 during attention, matching ordinary decode's quantization boundary.
+__global__ void V41FullDecodeStorePackedRing(FastllmV41FullDecodeConfig c,
+        FastllmV41FullDecodeBuffers b, const FastllmV41FullDecodeRequest *requests) {
+    const int row = blockIdx.x;
+    const auto request = requests[row];
+    auto *dst = static_cast<uint8_t *>(request.windowKV) +
+        size_t(request.position % c.window) * c.ringRowBytes;
+    const auto *src = static_cast<const uint8_t *>(b.savedKV) + size_t(row) * c.ringRowBytes;
+    for (int i = threadIdx.x; i < c.ringRowBytes; i += blockDim.x) dst[i] = src[i];
+}
+
+// Verification never overwrites the committed ring or compressor tail.
+// Save a contiguous [old tail, current chunk] stream for any accepted prefix.
+__global__ void V41FullVerifyGather(FastllmV41FullDecodeConfig c,
+        FastllmV41FullDecodeBuffers b, const FastllmV41FullDecodeRequest *requests) {
+    const int row = blockIdx.x, d = threadIdx.x;
+    const auto r = requests[row];
+    const int tail = requests[0].position % c.ratio;
+    const float value = static_cast<const float *>(b.rawKV)[(size_t)row * 512 + d];
+    static_cast<float *>(b.savedRawKV)[(size_t)(tail + row) * 512 + d] = value;
+    if (c.ratio == 1) {
+        static_cast<float *>(b.joined)[(size_t)row * 512 + d] = value;
+        return;
+    }
+    const float score = static_cast<const float *>(b.rawScore)[(size_t)row * 512 + d];
+    const bool ready = (r.position + 1) % c.ratio == 0;
+    const float previous = row ? static_cast<const float *>(b.rawKV)[(size_t)(row - 1) * 512 + d]
+                               : (tail ? static_cast<const float *>(r.rawTailKV)[d] : value);
+    const float previousScore = row ? static_cast<const float *>(b.rawScore)[(size_t)(row - 1) * 512 + d]
+                                    : (tail ? static_cast<const float *>(r.rawTailScore)[d] : score);
+    static_cast<float *>(b.joined)[(size_t)row * 1024 + d] = ready ? previous : value;
+    static_cast<float *>(b.joined)[(size_t)row * 1024 + 512 + d] = value;
+    static_cast<float *>(b.scores)[(size_t)row * 1024 + d] = ready ? previousScore : score;
+    static_cast<float *>(b.scores)[(size_t)row * 1024 + 512 + d] = score;
+    static_cast<float *>(b.savedRawScore)[(size_t)(tail + row) * 512 + d] = score;
+    if (row == 0 && tail) {
+        static_cast<float *>(b.savedRawKV)[d] = previous;
+        static_cast<float *>(b.savedRawScore)[d] = previousScore;
+    }
+}
+
+template<int SPLITS, bool MATERIALIZED, bool PIPELINED = false, bool QK_PREFETCH = false>
+bool V41FullDecodeAttention(V41FullDecodePlan &p) {
+    const auto &c = p.config;
+    const int headBlocks = (c.heads + kMmaHeads - 1) / kMmaHeads;
+    using SerialShared = typename std::conditional<MATERIALIZED, V41MmaPvShared<SPLITS>, V41MmaShared>::type;
+    using Shared = typename std::conditional<PIPELINED, V41MmaPvPipelineShared<SPLITS>, SerialShared>::type;
+    if constexpr (MATERIALIZED && QK_PREFETCH) {
+        if (!V41LaunchDependent<V41SparseAttentionScoresKernel<true, true>>(
+            dim3(c.batch, headBlocks, p.tiles * (kMmaNC / kQkPrefetchCandidates)), kQkPrefetchCandidates * 4,
+            sizeof(V41MmaScoresPrefetchShared),
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1, c.heads, c.window,
+            0, 0, 0, nullptr, 0, 0, 0, 0, 0, p.attention)) return false;
+    } else if constexpr (MATERIALIZED) {
+        if (!V41LaunchDependent<V41SparseAttentionScoresKernel<true>>(dim3(c.batch, headBlocks, p.tiles), kMmaThreads, sizeof(V41MmaShared),
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1, c.heads, c.window,
+            0, 0, 0, nullptr, 0, 0, 0, 0, 0, p.attention)) return false;
+    }
+    return V41LaunchDependent<V41SparseAttentionMmaKernel<SPLITS, MATERIALIZED, true, PIPELINED>>(dim3(c.batch, headBlocks, SPLITS), kMmaThreads, sizeof(Shared),
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        static_cast<const float *>(p.buffers.sink), 1, c.heads, c.window, 0, 0, 0, c.softmaxScale,
+        nullptr, 0, 0, 0, 0, 0, nullptr, p.attention);
+}
+} // namespace
+
+void *FastllmCudaV41CreateFullDecode(const FastllmV41FullDecodeConfig &c,
+                                   const FastllmV41FullDecodeBuffers &b) {
+    if (FastllmCudaGraphIsCapturingFast() || c.batch <= 0 || c.batch > FastllmV41FullDecodeMaxBatch || c.heads <= 0 ||
+        c.indexHeads <= 0 || c.ratio < 0 || c.ratio > 2 || c.window <= 0 ||
+        c.maxKeys <= 0 || c.topK <= 0 || c.topK > c.maxKeys || c.blockSize <= 0 ||
+        c.ropeDim <= 0 || c.ropeDim > 128 || (c.ropeDim & 1) ||
+        (c.ringMode && (!b.savedKV || c.ringMode != 1 || c.ringRowBytes != 528 ||
+            !((c.cmpMode == 3 && c.cmpRowBytes == 288 && c.indexMode == 2 && c.indexRowBytes == 68) ||
+              (c.cmpMode == 1 && c.cmpRowBytes == 528 && c.indexMode == 1 && c.indexRowBytes == 132)))) ||
+        !b.q || !b.kv || !b.output || !b.sink ||
+        (c.verifying && (!b.savedKV || (c.kvSource &&
+            (!b.savedRawKV || (c.ratio == 2 && !b.savedRawScore))))) ||
+        (c.ratio && (!b.topk || !b.candidates)) ||
+        (c.kvSource && (!c.ratio || !b.rawKV || !b.joined || !b.latents || !b.compressNorm ||
+          (c.ratio == 2 && (!b.rawScore || !b.scores)))) ||
+        (c.indexSource && (!c.ratio || !b.indexQ || !b.indexWeights || (c.kvSource && !b.newIndexKeys))) ||
+        (bool(b.candidateBlocks) != bool(b.candidateCounts)) ||
+        (b.reuseCandidates && !b.candidateBlocks) ||
+        (b.candidateBlocks && (!c.indexSource || !c.useCandidates || c.writeCandidates)))
+        return nullptr;
+    auto p = std::make_unique<V41FullDecodePlan>();
+    p->config = c; p->config.vectorUnpack = V41Fp4VecUnpack();
+    p->buffers = b; p->device = FastllmCudaGetDevice();
+    p->tiles = (c.window + (c.ratio ? c.topK : 0) + kMmaNC - 1) / kMmaNC;
+    const int heads = (c.heads + kMmaHeads - 1) / kMmaHeads;
+    // Verification rows use the same independent QK tiles and value-dimension
+    // partitioning as decode. This keeps the 64-key online-softmax recurrence
+    // intact while exposing enough CTAs for small batches (including TP8).
+    // Large verification batches already have enough independent CTAs and
+    // retain the fused path; DSpark verification chunks contain 2--8 rows.
+    p->splits = (c.verifying && c.batch > 8) || c.batch * heads >= 128 ? 1 :
+                c.batch >= 64 ? 2 : 8;
+    // Dynamic descriptors also feed the ordinary scalar kernels. A missing
+    // BF16 tensor-core image (e.g. SM75) must not disable the whole graph.
+    p->scalarAttention = !V41MmaKernelReady<V41SparseAttentionScoresKernel<true>, kMmaThreads, sizeof(V41MmaShared)>();
+    if (!p->scalarAttention && p->splits == 1) {
+        p->fused = V41MmaKernelReady<V41SparseAttentionMmaKernel<1, false, true>, kMmaThreads, sizeof(V41MmaShared)>();
+        p->scalarAttention = !p->fused && !V41MmaKernelReady<V41SparseAttentionMmaKernel<1, true, true>, kMmaThreads, sizeof(V41MmaPvShared<1>)>();
+    } else if (!p->scalarAttention && p->splits == 2) {
+        p->scalarAttention = !V41MmaKernelReady<V41SparseAttentionMmaKernel<2, true, true>, kMmaThreads, sizeof(V41MmaPvShared<2>)>();
+    } else if (!p->scalarAttention) {
+        p->scalarAttention = !V41MmaKernelReady<V41SparseAttentionMmaKernel<8, true, true>, kMmaThreads, sizeof(V41MmaPvShared<8>)>();
+    }
+    p->scalarIndex = c.indexSource &&
+        (!V41MmaKernelReady<V41IndexerScoreDecodeMmaKernel<true, true>, 256>() ||
+         (c.useCandidates && !c.writeCandidates &&
+          !V41MmaKernelReady<V41IndexerScoreDecodeMmaKernel<true, true, false, true>, 256>()));
+    if (FastllmCudaGetThreadError()) return nullptr;
+    // The full verification plan uses BF16 KV. On SM90, overlap each
+    // 64-candidate tile's math with the next KV/score gather. Keep the
+    // existing path for other architectures, decode and other head groups.
+    p->pvPipeline = !c.ringMode && c.verifying && c.batch >= 2 && c.batch <= 8 && c.heads == 8 &&
+        V41IsSm<9, 0>() && V41MmaKernelReady<
+            V41SparseAttentionMmaKernel<8, true, true, true>, kMmaThreads,
+            sizeof(V41MmaPvPipelineShared<8>)>();
+    // Only the SM90 small verification BF16 path uses the smaller QK
+    // producer tile. Keep decode, other head counts and precisions unchanged.
+    p->qkPrefetch = p->pvPipeline && V41MmaKernelReady<
+        V41SparseAttentionScoresKernel<true, true>, kQkPrefetchCandidates * 4,
+        sizeof(V41MmaScoresPrefetchShared)>();
+    p->wideTopKMerge = c.batch <= 8 &&
+        V41MmaKernelReady<V41TopKKernel<true, 2, 1024>, 1024>();
+    p->indexPrefetch = !c.indexMode && c.indexSource && !c.useCandidates && c.indexHeads <= 32 &&
+        V41IsSm<9, 0>() && V41MmaKernelReady<
+            V41IndexerScoreDecodeMmaKernel<true, true, false, false, true>, 256>();
+    p->wideCandidateSelect = c.writeCandidates && c.batch <= 8 &&
+        V41MmaKernelReady<V41CandidateSelectKernel<true, 1024>, 1024>();
+    p->fuseIndexBlocks = c.indexSource && c.writeCandidates && c.blockSize <= 32 &&
+        (c.blockSize & (c.blockSize - 1)) == 0 &&
+        V41MmaKernelReady<V41IndexerScoreDecodeMmaKernel<true, true, false, false, false, true>, 256>();
+    if (p->fuseIndexBlocks && p->indexPrefetch &&
+        !V41MmaKernelReady<V41IndexerScoreDecodeMmaKernel<true, true, false, false, true, true>, 256>()) p->indexPrefetch = false;
+    p->indexPairs = !c.indexMode && c.verifying && c.batch >= 2 && c.batch <= 8 && c.indexSource &&
+        !c.useCandidates && c.indexHeads <= 32 &&
+        V41MmaKernelReady<V41IndexerScorePairKernel<false>, 256, sizeof(V41PairedIndexShared)>() &&
+        (!p->fuseIndexBlocks ||
+         V41MmaKernelReady<V41IndexerScorePairKernel<true>, 256, sizeof(V41PairedIndexShared)>());
+    // SM90 can reuse each query MMA operand across two eight-key tiles
+    // per warp. Keep the 256-thread implementation as the general path.
+    p->indexPairNarrow = p->indexPairs && c.indexHeads == 32 && V41IsSm<9, 0>() &&
+        V41MmaKernelReady<V41IndexerScorePairKernel<false, 128>, 128, sizeof(V41PairedIndexShared)>() &&
+        (!p->fuseIndexBlocks ||
+         V41MmaKernelReady<V41IndexerScorePairKernel<true, 128>, 128, sizeof(V41PairedIndexShared)>());
+    p->rope = V41BuildRope(c.ropeDim, c.ropeBase, c.originalSeqLen, c.ropeFactor, c.betaFast, c.betaSlow);
+    const int blocks = (c.maxKeys + c.blockSize - 1) / c.blockSize;
+    for (int shift = 0; shift < 30; ++shift) if ((1 << shift) == c.blockSize) p->blockShift = shift;
+    p->listCap = p->blockShift >= 0 ? std::min(blocks, 4096) : 0;
+    auto alloc = [](auto **ptr, size_t count) {
+        using T = typename std::remove_pointer<typename std::remove_reference<decltype(*ptr)>::type>::type;
+        return cudaMalloc(reinterpret_cast<void **>(ptr), count * sizeof(T)) == cudaSuccess;
+    };
+    p->requests = static_cast<FastllmV41FullDecodeRequest *>(b.requests);
+    bool ok = (p->requests || alloc(&p->requests, c.batch)) &&
+        alloc(&p->transforms, (size_t)c.batch * kFullDecodeTransforms) &&
+        alloc(&p->attention, c.batch) && alloc(&p->attentionScores, (size_t)c.batch * c.heads * p->tiles * kMmaNC);
+    if (c.indexSource) ok = ok && alloc(&p->index, c.batch) &&
+        alloc(&p->indexScores, (size_t)c.batch * c.maxKeys) && alloc(&p->blockScores, (size_t)c.batch * blocks);
+    if (c.indexSource && c.maxKeys > kTopKParallelMinKeys && c.topK <= 512 &&
+        c.blockSize <= kTopKShardKeys) {
+        const bool globalTopK = !c.useCandidates && c.topK == 512 && c.maxKeys >= 65536 &&
+            c.maxKeys <= 1024 * kTopKShardKeys && c.batch <= 8 &&
+            V41MmaKernelReady<V41TopKGlobalFinish<true>, 1024>();
+        const bool compactTopK = c.useCandidates && !c.writeCandidates && c.topK == 512 &&
+            c.batch <= 8 && p->wideTopKMerge;
+        auto layout = V41TopKLayout(nullptr, c.batch, c.maxKeys, c.topK, c.blockSize, globalTopK, compactTopK);
+        ok = ok && alloc(&p->topKMemory, layout.Bytes(c.batch));
+        p->topKWorkspace = V41TopKLayout(p->topKMemory, c.batch, c.maxKeys, c.topK, c.blockSize, globalTopK, compactTopK);
+    }
+    if (c.indexSource && c.useCandidates && !c.writeCandidates) {
+        p->candidateBlocks = static_cast<int *>(b.candidateBlocks);
+        p->candidateCounts = static_cast<int *>(b.candidateCounts);
+        if (!p->candidateBlocks)
+            ok = ok && alloc(&p->candidateBlocks, (size_t)c.batch * blocks) && alloc(&p->candidateCounts, c.batch);
+    }
+    if (!b.requests)
+        ok = ok && cudaHostAlloc(reinterpret_cast<void **>(&p->host), (size_t)c.batch * sizeof(*p->host), cudaHostAllocDefault) == cudaSuccess &&
+             cudaEventCreateWithFlags(&p->copied, cudaEventDisableTiming) == cudaSuccess;
+    if (!ok) { cudaGetLastError(); return nullptr; }
+#ifdef FASTLLM_V41_FP16_ATTENTION
+    if (V41IsSm75() && FastllmV41FlashInferEnabled() && v41_fp16_attention::Ready()) {
+        p->fp16WorkspaceBytes = v41_fp16_attention::Bytes(c.batch, c.heads, c.window + (c.ratio ? c.topK : 0));
+        void *storage = nullptr;
+        if (cudaMalloc(&storage, p->fp16WorkspaceBytes) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+        const int device = p->device;
+        p->fp16Workspace.reset(storage, [device](void *ptr) {
+            int old = 0; cudaGetDevice(&old); cudaSetDevice(device); cudaFree(ptr); cudaSetDevice(old);
+        });
+    }
+#endif
+#ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
+    if (FastllmV41FlashInferEnabled())
+        p->flashInfer = FastllmV41FlashInferCreate(c);
+#endif
+    return p.release();
+}
+
+void FastllmCudaV41DestroyFullDecode(void *plan) { delete static_cast<V41FullDecodePlan *>(plan); }
+bool FastllmCudaV41ShareAttentionWorkspace(void *handle, void *source) {
+    auto *p = static_cast<V41FullDecodePlan *>(handle), *q = static_cast<V41FullDecodePlan *>(source);
+#ifdef FASTLLM_V41_FP16_ATTENTION
+    if (p && q && p->device == q->device && p->fp16Workspace && q->fp16Workspace &&
+        p->fp16WorkspaceBytes <= q->fp16WorkspaceBytes) {
+        p->fp16Workspace = q->fp16Workspace;
+        return true;
+    }
+#endif
+#ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
+    return p && q && p->device == q->device &&
+        FastllmV41FlashInferShareWorkspace(p->flashInfer, q->flashInfer);
+#else
+    (void)handle; (void)source;
+    return false;
+#endif
+}
+
+namespace {
+bool V41ValidateFullDecodeRequests(const V41FullDecodePlan *p,
+        const FastllmV41FullDecodeRequest *requests, size_t count) {
+    if (!p || !requests || count != (size_t)p->config.batch ||
+        FastllmCudaGetDevice() != p->device) return false;
+    const auto &c = p->config;
+    for (size_t i = 0; i < count; ++i) {
+        const auto &r = requests[i];
+        if (c.verifying && (r.position != requests[0].position + (int)i ||
+            r.windowKV != requests[0].windowKV || r.compressedKV != requests[0].compressedKV ||
+            r.indexK != requests[0].indexK || r.rawTailKV != requests[0].rawTailKV ||
+            r.rawTailScore != requests[0].rawTailScore)) return false;
+        if (r.position < 1 || !r.windowKV || (c.ratio &&
+            (!r.compressedKV || (r.position + 1LL) / c.ratio > c.maxKeys)) ||
+            (c.indexSource && !r.indexK) ||
+            (c.kvSource && c.ratio > 1 && (!r.rawTailKV || !r.rawTailScore))) return false;
+    }
+    return true;
+}
+} // namespace
+
+bool FastllmCudaV41UploadFullDecodeInputs(void *storage, void *const *plans, size_t layers,
+        const FastllmV41FullDecodeRequest *requests, size_t batch,
+        const FastllmV41HostCopy *extra, size_t extraCount) {
+    if (extraCount == SIZE_MAX || (extraCount && !extra) ||
+        !storage || !plans || !requests || !layers || !batch ||
+        layers > SIZE_MAX / batch / sizeof(*requests) || FastllmCudaGraphIsCapturingFast())
+        return false;
+    auto *deviceRequests = static_cast<FastllmV41FullDecodeRequest *>(storage);
+    for (size_t l = 0; l < layers; ++l) {
+        auto *p = static_cast<V41FullDecodePlan *>(plans[l]);
+        if (!p) continue;
+        if (!p->buffers.requests || p->requests != deviceRequests + l * batch ||
+            !V41ValidateFullDecodeRequests(p, requests + l * batch, batch)) return false;
+    }
+    // The bounded pinned staging pool retains each source until its copy event
+    // completes. The upload and graph replay use the same worker stream.
+    return V41UploadCopies({storage, requests, layers * batch * sizeof(*requests)}, extra, extraCount);
+}
+
+bool FastllmCudaV41UploadFullDecodeBatch(void *storage, void *const *plans, size_t layers,
+        const FastllmV41FullDecodeRequest *requests, size_t batch) {
+    return FastllmCudaV41UploadFullDecodeInputs(storage, plans, layers, requests, batch, nullptr, 0);
+}
+
+bool FastllmCudaV41UploadFullDecode(void *handle, const FastllmV41FullDecodeRequest *requests, size_t count) {
+    auto *p = static_cast<V41FullDecodePlan *>(handle);
+    if (FastllmCudaGraphIsCapturingFast() || !V41ValidateFullDecodeRequests(p, requests, count) ||
+        p->buffers.requests) return false;
+    if (p->pending && cudaEventSynchronize(p->copied) != cudaSuccess) return false;
+    std::memcpy(p->host, requests, count * sizeof(*requests));
+    if (cudaMemcpyAsync(p->requests, p->host, count * sizeof(*requests), cudaMemcpyHostToDevice,
+                        cudaStreamPerThread) != cudaSuccess) return false;
+    if (cudaEventRecord(p->copied, cudaStreamPerThread) != cudaSuccess) {
+        cudaStreamSynchronize(cudaStreamPerThread); return false;
+    }
+    p->pending = true;
+    return true;
+}
+
+bool FastllmCudaV41PrepareFullDecode(void *handle) {
+    auto *p = static_cast<V41FullDecodePlan *>(handle);
+    if (!p || FastllmCudaGetDevice() != p->device) return false;
+    const auto &c = p->config; const auto &b = p->buffers;
+    V41FullDecodePrepareKernel<<<dim3(c.heads + 1, c.batch), 512, 0, cudaStreamPerThread>>>(
+        c, b, p->requests, p->transforms, p->index, p->attention,
+        p->indexScores, p->blockScores, p->attentionScores, p->tiles, p->rope,
+        p->candidateBlocks, p->candidateCounts);
+    if (c.ringMode)
+        V41FullVerifyPackWindow<<<c.batch, kKvQuantThreads, 0, cudaStreamPerThread>>>(c, b);
+    if (c.kvSource) {
+        if (c.verifying)
+            V41FullVerifyGather<<<c.batch, 512, 0, cudaStreamPerThread>>>(c, b, p->requests);
+        else
+            V41FullDecodeGather<<<c.batch, 512, 0, cudaStreamPerThread>>>(p->requests,
+                static_cast<const float *>(b.rawKV), static_cast<const float *>(b.rawScore),
+                static_cast<float *>(b.joined), static_cast<float *>(b.scores), c.ratio);
+        V41CompressKernel<float><<<c.batch, 512, 512 * sizeof(float), cudaStreamPerThread>>>(
+            static_cast<const float *>(b.joined), static_cast<const float *>(b.scores),
+            static_cast<const float *>(b.compressNorm), c.ratio, 512, c.ratio, c.normEps,
+            static_cast<__nv_bfloat16 *>(b.latents));
+    }
+    return V41CheckLaunch("FullDecodePrepare");
+}
+
+bool FastllmCudaV41FinishFullDecode(void *handle) {
+    auto *p = static_cast<V41FullDecodePlan *>(handle);
+    if (!p || FastllmCudaGetDevice() != p->device) return false;
+    const auto &c = p->config; const auto &b = p->buffers;
+    if (c.kvSource) {
+        V41DecodeTransformsKernel<kFullDecodeTransforms><<<dim3(1, c.batch), 512, 0, cudaStreamPerThread>>>(p->transforms + 2, p->rope, c.ropeDim, c.window);
+        if (c.indexSource)
+            V41DecodeTransformsKernel<kFullDecodeTransforms><<<dim3(1, c.batch), 512, 0, cudaStreamPerThread>>>(p->transforms + 3, p->rope, c.ropeDim, c.window);
+        if (c.ringMode)
+            V41FullDecodeAppendPacked<<<c.batch, kKvQuantThreads, 0, cudaStreamPerThread>>>(c, b, p->requests);
+        else V41FullDecodeAppend<<<c.batch, 512, 0, cudaStreamPerThread>>>(p->requests,
+            static_cast<const __nv_bfloat16 *>(b.latents), static_cast<const __nv_bfloat16 *>(b.newIndexKeys), c.ratio, c.indexSource);
+    }
+    if (c.indexSource) {
+        V41DecodeTransformsKernel<kFullDecodeTransforms><<<dim3((c.indexHeads + 3) / 4, c.batch), 512, 0, cudaStreamPerThread>>>(p->transforms + 4, p->rope, c.ropeDim, c.window);
+        if (p->scalarIndex) {
+            if (V41IsSm75() && c.batch <= 8 && c.indexHeads == 32) {
+                V41IndexerScoreSmallBatch<__nv_bfloat16, __nv_bfloat16, true><<<
+                    dim3((c.maxKeys + 7) / 8, c.batch), 256, 0, cudaStreamPerThread>>>(
+                    nullptr, nullptr, nullptr, 1, 0, nullptr, nullptr, 0, 0, p->index);
+            } else {
+                V41IndexerScoreKernel<__nv_bfloat16, __nv_bfloat16, true><<<
+                    dim3((c.maxKeys + kIdxThreads - 1) / kIdxThreads, c.batch), kIdxThreads,
+                    size_t(c.indexHeads) * 129 * sizeof(float), cudaStreamPerThread>>>(
+                    nullptr, nullptr, nullptr, 1, c.indexHeads, 128, 0, nullptr, nullptr, 0, 0, p->index);
+            }
+        } else if (p->indexPairs) {
+            if (p->indexPairNarrow)
+                V41LaunchIndexerScorePair<128>(p->index, c.batch, c.ratio, p->fuseIndexBlocks);
+            else
+                V41LaunchIndexerScorePair<256>(p->index, c.batch, c.ratio, p->fuseIndexBlocks);
+        } else if (p->fuseIndexBlocks) {
+            if (p->indexPrefetch) {
+                V41IndexerScoreDecodeMmaKernel<true, true, false, false, true, true><<<dim3(128, c.batch), 256, 0, cudaStreamPerThread>>>(
+                    nullptr, nullptr, nullptr, 0, 0, c.ratio, 0, nullptr, nullptr, 0, 0, 0, p->index);
+            } else {
+                V41IndexerScoreDecodeMmaKernel<true, true, false, false, false, true><<<dim3(128, c.batch), 256, 0, cudaStreamPerThread>>>(
+                    nullptr, nullptr, nullptr, 0, 0, c.ratio, 0, nullptr, nullptr, 0, 0, 0, p->index);
+            }
+        } else if (p->candidateBlocks) {
+            if (!b.reuseCandidates)
+                V41CompactIndexCandidates<<<c.batch, 256, 0, cudaStreamPerThread>>>(p->index, c.blockSize, c.ratio);
+            V41IndexerScoreDecodeMmaKernel<true, true, false, true><<<dim3(128, c.batch), 256, 0, cudaStreamPerThread>>>(
+                nullptr, nullptr, nullptr, 0, 0, c.ratio, 0, nullptr, nullptr, 0, 0, 0, p->index);
+        } else if (p->indexPrefetch) {
+            V41IndexerScoreDecodeMmaKernel<true, true, false, false, true><<<dim3(128, c.batch), 256, 0, cudaStreamPerThread>>>(
+                nullptr, nullptr, nullptr, 0, 0, c.ratio, 0, nullptr, nullptr, 0, 0, 0, p->index);
+        } else {
+            V41IndexerScoreDecodeMmaKernel<true, true><<<dim3(128, c.batch), 256, 0, cudaStreamPerThread>>>(
+                nullptr, nullptr, nullptr, 0, 0, c.ratio, 0, nullptr, nullptr, 0, 0, 0, p->index);
+        }
+        if (c.writeCandidates) {
+            if (!p->fuseIndexBlocks)
+                V41BlockScoreKernel<true><<<c.batch, 256, 0, cudaStreamPerThread>>>(nullptr, 1, 0, c.blockSize, 0, c.ratio, 0, nullptr, p->index);
+            if (p->wideCandidateSelect) {
+                V41CandidateSelectKernel<true, 1024><<<c.batch, 1024, 0, cudaStreamPerThread>>>(nullptr, 0, c.candidateTopK, nullptr, p->index);
+            } else {
+                V41CandidateSelectKernel<true><<<c.batch, kSelThreads, 0, cudaStreamPerThread>>>(nullptr, 0, c.candidateTopK, nullptr, p->index);
+            }
+        }
+        if (p->topKWorkspace.global) {
+            V41TopKGlobalArgs a{nullptr, nullptr, 1, 0, 0, c.blockSize, p->blockShift,
+                0, c.ratio, 0, p->listCap, nullptr, p->index};
+            V41LaunchGlobalTopK<true>(a, p->topKWorkspace, c.batch);
+        } else if (p->topKWorkspace.compactCandidates) {
+            V41TopKCandidateGather<<<dim3(p->topKWorkspace.parts, c.batch), 256,
+                (size_t)p->listCap * sizeof(int), cudaStreamPerThread>>>(
+                p->index, c.ratio, c.blockSize, p->blockShift, p->listCap, p->topKWorkspace);
+            V41TopKKernel<true, 2, 1024><<<c.batch, 1024, 0, cudaStreamPerThread>>>(
+                nullptr, nullptr, 1, 0, 0, c.blockSize, p->blockShift, 0, c.ratio, 0,
+                p->listCap, nullptr, p->index, p->topKWorkspace);
+        } else if (p->topKMemory) {
+            V41TopKKernel<true, 1><<<dim3(p->topKWorkspace.parts, c.batch), kSelThreads,
+                (size_t)p->listCap * sizeof(int), cudaStreamPerThread>>>(
+                nullptr, nullptr, 1, 0, 0, c.blockSize, p->blockShift, 0, c.ratio, 0,
+                p->listCap, nullptr, p->index, p->topKWorkspace);
+            if (p->wideTopKMerge) {
+                V41TopKKernel<true, 2, 1024><<<c.batch, 1024, 0, cudaStreamPerThread>>>(
+                    nullptr, nullptr, 1, 0, 0, c.blockSize, p->blockShift, 0, c.ratio, 0,
+                    p->listCap, nullptr, p->index, p->topKWorkspace);
+            } else {
+                V41TopKKernel<true, 2><<<c.batch, kSelThreads, 0, cudaStreamPerThread>>>(
+                    nullptr, nullptr, 1, 0, 0, c.blockSize, p->blockShift, 0, c.ratio, 0,
+                    p->listCap, nullptr, p->index, p->topKWorkspace);
+            }
+        } else {
+            V41TopKKernel<true, 0, 1024><<<c.batch, 1024, (size_t)p->listCap * sizeof(int), cudaStreamPerThread>>>(
+                nullptr, nullptr, 1, 0, 0, c.blockSize, p->blockShift, 0, c.ratio, 0, p->listCap, nullptr, p->index, {});
+        }
+    }
+    const int *fallbackRows = nullptr;
+#ifdef FASTLLM_V41_FP16_ATTENTION
+    if (p->fp16Workspace) {
+        const int keys = c.window + (c.ratio ? c.topK : 0);
+        if (!v41_fp16_attention::Run(p->attention, p->fp16Workspace.get(), c.batch, c.heads,
+                keys, c.window, c.softmaxScale, static_cast<const float *>(b.sink))) return false;
+        fallbackRows = v41_fp16_attention::Bind(p->fp16Workspace.get(), c.batch, c.heads, keys).fallback;
+    }
+#endif
+    auto scalarAttention = [&] {
+        auto launch = [&](auto headTag, auto padTag, auto splitTag) {
+            constexpr int heads = decltype(headTag)::value, splits = decltype(splitTag)::value;
+            V41SparseAttentionKernel<__nv_bfloat16, heads, decltype(padTag)::value, splits, false, true><<<
+                dim3(c.batch, (c.heads + heads - 1) / heads, splits), heads * kAttnLanes, 0, cudaStreamPerThread>>>(
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                static_cast<const float *>(b.sink), 1, c.heads, 512, c.window, 0, 0, 0,
+                c.softmaxScale, nullptr, 0, 0, 0, 0, p->attention, fallbackRows);
+        };
+        if (V41IsSm75() && c.batch == 1)
+            launch(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 8>{});
+        else if (V41IsSm75())
+            launch(std::integral_constant<int, kAttnHeadsPerBlock>{}, std::true_type{}, std::integral_constant<int, 1>{});
+        else
+            launch(std::integral_constant<int, kAttnHeadsPerBlock>{}, std::false_type{}, std::integral_constant<int, 1>{});
+        return V41CheckLaunch("FullDecodeScalarAttention");
+    };
+    const bool attentionOk =
+#ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
+        p->flashInfer ? FastllmV41FlashInferRun(p->flashInfer, b, p->requests, cudaStreamPerThread) == cudaSuccess :
+#endif
+        p->scalarAttention ? scalarAttention() :
+        p->qkPrefetch ? V41FullDecodeAttention<8, true, true, true>(*p) :
+        p->pvPipeline ? V41FullDecodeAttention<8, true, true>(*p) :
+        p->splits == 8 ? V41FullDecodeAttention<8, true>(*p) :
+        p->splits == 2 ? V41FullDecodeAttention<2, true>(*p) :
+        p->fused ? V41FullDecodeAttention<1, false>(*p) : V41FullDecodeAttention<1, true>(*p);
+    if (!attentionOk) return false;
+    // Independent descriptors share one launch; each row retains its original math.
+    if (c.verifying || c.ringMode) {
+        V41DecodeTransformsKernel<kFullDecodeTransforms><<<dim3(c.heads, c.batch), 512, 0, cudaStreamPerThread>>>(p->transforms, p->rope, c.ropeDim, c.window);
+    } else {
+        V41DecodeTransformsKernel<kFullDecodeTransforms, 2><<<dim3(c.heads, c.batch * 2), 512, 0, cudaStreamPerThread>>>(p->transforms, p->rope, c.ropeDim, c.window);
+    }
+    if (!c.verifying && c.ringMode)
+        V41FullDecodeStorePackedRing<<<c.batch, 256, 0, cudaStreamPerThread>>>(c, b, p->requests);
+    return V41CheckLaunch("FullDecodeFinish");
+}
+
+
+bool FastllmCudaV41CreateHostCopy(void *dst, size_t bytes, void **hostData,
+        std::atomic<unsigned> **ready, void **result) {
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11070
+    if (!dst || !bytes || bytes > SIZE_MAX - 64 || !hostData || !ready || !result) return false;
+    *hostData = nullptr; *ready = nullptr; *result = nullptr;
+    decltype(&cuCtxGetCurrent) context = nullptr;
+    decltype(&cuGraphAddBatchMemOpNode) add = nullptr;
+    if (cudaGetDriverEntryPoint("cuCtxGetCurrent", reinterpret_cast<void **>(&context),
+            cudaEnableDefault) != cudaSuccess || !context ||
+        cudaGetDriverEntryPoint("cuGraphAddBatchMemOpNode", reinterpret_cast<void **>(&add),
+            cudaEnableDefault) != cudaSuccess || !add) { cudaGetLastError(); return false; }
+    void *host = nullptr, *mapped = nullptr;
+    cudaGraph_t graph = nullptr;
+    CUcontext ctx = nullptr;
+    auto fail = [&] {
+        if (graph) cudaGraphDestroy(graph);
+        if (host) cudaFreeHost(host);
+        cudaGetLastError(); return false;
+    };
+    if (cudaHostAlloc(&host, bytes + 64, cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostGetDevicePointer(&mapped, host, 0) != cudaSuccess ||
+        cudaGraphCreate(&graph, 0) != cudaSuccess || context(&ctx) != CUDA_SUCCESS) return fail();
+    CUstreamBatchMemOpParams op{};
+    op.waitValue.operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
+    op.waitValue.address = reinterpret_cast<CUdeviceptr>(mapped);
+    op.waitValue.value = 1; op.waitValue.flags = CU_STREAM_WAIT_VALUE_EQ;
+    CUDA_BATCH_MEM_OP_NODE_PARAMS params{ctx, 1, &op, 0};
+    CUgraphNode wait = nullptr;
+    if (add(&wait, reinterpret_cast<CUgraph>(graph), nullptr, 0, &params) != CUDA_SUCCESS) return fail();
+    auto dependency = reinterpret_cast<cudaGraphNode_t>(wait);
+    cudaGraphNode_t copy = nullptr;
+    auto *data = static_cast<char *>(host) + 64;
+    if (cudaGraphAddMemcpyNode1D(&copy, graph, &dependency, 1, dst, data, bytes,
+            cudaMemcpyHostToDevice) != cudaSuccess) return fail();
+    static_assert(sizeof(std::atomic<unsigned>) == sizeof(unsigned) &&
+                  std::atomic<unsigned>::is_always_lock_free, "mapped flag must be a lock-free word");
+    new (host) std::atomic<unsigned>(1u);
+    *hostData = data; *ready = static_cast<std::atomic<unsigned> *>(host); *result = graph;
+    return true;
+#else
+    return false;
+#endif
+}
+
+#ifndef USE_ROCM
+#include "deepseekv41-hc-graph.cuh"
+#endif
+extern "C" bool FastllmCudaV41ComposeHcGraph(const void *const *children, int count,
+        const int *start, const int *join, int branches, float *saved,
+        void **outGraph, void **outExec) {
+#ifndef USE_ROCM
+    return fastllm_v41_hc_graph::Compose(children, count, start, join, branches, saved, outGraph, outExec);
+#else
+    return false;
+#endif
 }

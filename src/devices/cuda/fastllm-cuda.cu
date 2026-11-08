@@ -7,13 +7,18 @@
 
 #define FASTLLM_CUDA_NO_MALLOC_CHECK_MACRO
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-v41-gguf.h"
+#include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include "devices/cuda/fastllm-cuda-gdn.h"
 #include "fastllm-cuda-rope.cuh"
+#include "fastllm-cuda-activation.cuh"
+#include "fastllm-cuda-gdn-step.cuh"
 #include "devices/cuda/cudaworkspace.h"
 #include "fastllm-cuda-mtp.cuh"
 #ifndef USE_ROCM
 #include "fastllm-cuda-ordered-reduce.cuh"
 #include "fastllm-rmsnorm-decode.cuh"
+#include "fastllm-cuda-norm.cuh"
 #include "attention/fastllm-kda-prefill.cuh"
 #endif
 #include "fastllm.h"
@@ -161,6 +166,27 @@ static std::set<void*> fastllmCudaGraphPoolTouchedDuringCapture;
 static std::set<std::pair<int, unsigned long long>>
     fastllmCudaGraphPoolCaptureIds;
 
+// Serial capture can reuse a temporary across branches. Such a region must
+// retain its serial edge when markers are removed; pinning the allocation
+// until graph destruction alone does not make concurrent reuse safe.
+struct FastllmCudaGraphParallelResources {
+    bool second = false, serial = false, collective = false;
+    std::set<void*> firstPointers;
+};
+static std::map<std::pair<int, unsigned long long>,
+    std::map<int, FastllmCudaGraphParallelResources>> fastllmCudaGraphParallelResources;
+
+static void FastllmCudaGraphRecordPoolResourceLocked(
+        void *ptr, const FastllmCudaGraphCaptureIdentity &identity) {
+    auto it = fastllmCudaGraphParallelResources.find({identity.device, identity.id});
+    if (it == fastllmCudaGraphParallelResources.end()) return;
+    for (auto &entry : it->second) {
+        auto &region = entry.second;
+        if (!region.second) region.firstPointers.insert(ptr);
+        else if (region.firstPointers.count(ptr)) region.serial = true;
+    }
+}
+
 static FastllmCudaGraphCaptureIdentity
 FastllmCudaGraphCurrentCaptureIdentity() {
     FastllmCudaGraphCaptureIdentity identity;
@@ -244,6 +270,7 @@ static bool FastllmCudaGraphPoolBeforeFreeLocked(
             FASTLLM_CUDA_GRAPH_POOL_CAPTURING &&
         FastllmCudaGraphCaptureIdentityRegisteredLocked(identity)) {
         fastllmCudaGraphPoolTouchedDuringCapture.insert(ptr);
+        FastllmCudaGraphRecordPoolResourceLocked(ptr, identity);
     }
     return true;
 }
@@ -259,7 +286,50 @@ static void FastllmCudaGraphPoolAfterAllocLocked(
             FASTLLM_CUDA_GRAPH_POOL_CAPTURING &&
         FastllmCudaGraphCaptureIdentityRegisteredLocked(identity)) {
         fastllmCudaGraphPoolTouchedDuringCapture.insert(ptr);
+        FastllmCudaGraphRecordPoolResourceLocked(ptr, identity);
     }
+}
+
+// All ranks keep collective ordering even when buffers happen to be disjoint:
+// custom collectives also share counters and NCCL has communicator ordering.
+void FastllmCudaGraphRecordCollective() {
+    const auto identity = FastllmCudaGraphCurrentCaptureIdentity();
+    if (!identity.valid) return;
+    std::lock_guard<std::mutex> guard(fastllmCudaGraphPoolMutex);
+    auto it = fastllmCudaGraphParallelResources.find({identity.device, identity.id});
+    if (it == fastllmCudaGraphParallelResources.end()) return;
+    for (auto &entry : it->second) {
+        auto &region = entry.second;
+        if (!region.second) region.collective = true;
+        else if (region.collective) region.serial = true;
+    }
+}
+
+static bool FastllmCudaGraphParallelStage(int region, int stage) {
+    const auto identity = FastllmCudaGraphCurrentCaptureIdentity();
+    if (!identity.valid) return false;
+    std::lock_guard<std::mutex> guard(fastllmCudaGraphPoolMutex);
+    auto &regions = fastllmCudaGraphParallelResources[{identity.device, identity.id}];
+    if (stage == 0) regions[region] = {};
+    else if (stage == 1) regions[region].second = true;
+    else {
+        const bool serial = regions[region].serial;
+        regions.erase(region);
+        if (regions.empty()) fastllmCudaGraphParallelResources.erase({identity.device, identity.id});
+        return serial;
+    }
+    return false;
+}
+
+bool FastllmCudaV41MoeGraphReady(const fastllm::Data *key, int rows, int topk,
+        const fastllm::Data *prequantizedInput) {
+#ifndef USE_ROCM
+    if (!key || rows <= 0 || topk <= 0) return false;
+    return FastllmCudaV41GGUFGraphReady(key, rows, topk) ||
+        (topk <= 16 && FastllmCudaV41MarlinGraphReady(key, rows, prequantizedInput));
+#else
+    return false;
+#endif
 }
 
 // 张量并行下 NCCL 集合通信异步发射在 cudaStreamPerThread 上且不立即同步。此时执行真实 cudaMalloc
@@ -388,24 +458,32 @@ printf("\n");
 }
 */
 
-static std::map<int, cublasHandle_t> s_fastllmCublasHandleMap;
 // CUDA Graph capture cannot rely on cuBLAS lazily allocating its default
 // workspace. Keep one process-lifetime workspace next to each process-lifetime
 // handle when graphs are enabled. The size is configurable for memory-tight
 // deployments, while 32 MiB covers the default workspace used by recent
 // architectures (including Blackwell).
-static std::map<int, void*> s_fastllmCublasWorkspaceMap;
+struct FastllmCublasState {
+    std::mutex mutex;
+    cublasHandle_t handle = nullptr;
+    void *workspace = nullptr;
+};
+// Precision modes use distinct handles/workspaces; never mutate a handle
+// another operator or graph family may be using.
+static std::map<std::pair<int, bool>, std::unique_ptr<FastllmCublasState>> s_fastllmCublasHandleMap;
 static std::mutex s_fastllmCublasHandleMapMutex;
 static thread_local bool t_fastllmPrivateCublas = false;
-static thread_local std::map<int, cublasHandle_t> t_fastllmPrivateCublasMap;
+static thread_local std::map<std::pair<int, bool>, cublasHandle_t> t_fastllmPrivateCublasMap;
 void FastllmCudaUsePrivateCublasHandle(bool enable) {
     t_fastllmPrivateCublas = enable;
 }
-cublasHandle_t getFastllmCublasHandle() {
+static cublasHandle_t GetFastllmCublasHandle(bool fp32Reduction) {
     int id = -1;
     cudaGetDevice(&id);
     if (t_fastllmPrivateCublas) {
-        auto own = t_fastllmPrivateCublasMap.find(id);
+        // Background vision workers own per-thread handles; they never share
+        // a handle (or its workspace) with the compute threads.
+        auto own = t_fastllmPrivateCublasMap.find({id, fp32Reduction});
         if (own != t_fastllmPrivateCublasMap.end()) return own->second;
         cublasHandle_t handler = nullptr;
         if (cublasCreate(&handler) != CUBLAS_STATUS_SUCCESS ||
@@ -413,14 +491,29 @@ cublasHandle_t getFastllmCublasHandle() {
             printf("Error: private CUBLAS handle initialization failed on device %d.\n", id);
             exit(0);
         }
-        t_fastllmPrivateCublasMap[id] = handler;
+#if !defined(USE_ROCM) && CUBLAS_VERSION >= 11000
+        if (fp32Reduction && cublasSetMathMode(handler,
+                static_cast<cublasMath_t>(CUBLAS_DEFAULT_MATH |
+                    CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION)) != CUBLAS_STATUS_SUCCESS) {
+            cublasDestroy(handler);
+            return nullptr;
+        }
+#endif
+        t_fastllmPrivateCublasMap[{id, fp32Reduction}] = handler;
         return handler;
     }
-    // 线程级张量并行时，多个 worker 线程会并发访问该全局 map，
-    // 必须加锁，否则并发读写 std::map 会破坏其内部结构导致死循环/崩溃。
-    std::lock_guard<std::mutex> guard(s_fastllmCublasHandleMapMutex);
-    auto it = s_fastllmCublasHandleMap.find(id);
-    if (it != s_fastllmCublasHandleMap.end()) {
+    FastllmCublasState *state;
+    {
+        // Only protect the registry here. CUDA initialization/allocation may
+        // wait for this rank's pending NCCL work; holding a cross-device lock
+        // would prevent another rank from reaching the matching collective.
+        std::lock_guard<std::mutex> guard(s_fastllmCublasHandleMapMutex);
+        auto &entry = s_fastllmCublasHandleMap[{id, fp32Reduction}];
+        if (!entry) entry = std::make_unique<FastllmCublasState>();
+        state = entry.get();
+    }
+    std::lock_guard<std::mutex> guard(state->mutex);
+    if (state->handle != nullptr) {
         // Every FastLLM CUDA operator uses the per-thread default stream, and
         // the symbolic cudaStreamPerThread handle remains valid when the
         // cublas handle is subsequently used by a persistent worker thread.
@@ -428,7 +521,14 @@ cublasHandle_t getFastllmCublasHandle() {
         // cublasSetStream resets cuBLAS workspace state and is not safe inside
         // an already active CUDA Graph capture. Keep the handle's stream
         // stable after creation so warmed GEMMs can be captured and replayed.
-        return it->second;
+        return state->handle;
+    }
+    if (fp32Reduction) {
+        // Warmed handles are capture-safe. A first-use capture must take the
+        // caller's allocation-free fallback instead of initializing cuBLAS.
+        cudaStreamCaptureStatus capture;
+        if (cudaStreamIsCapturing(cudaStreamPerThread, &capture) != cudaSuccess ||
+            capture != cudaStreamCaptureStatusNone) return nullptr;
     }
     cublasHandle_t handler = nullptr;
     auto stat = cublasCreate(&handler);
@@ -443,6 +543,14 @@ cublasHandle_t getFastllmCublasHandle() {
             cublasDestroy(handler);
             exit(0);
         }
+#if !defined(USE_ROCM) && CUBLAS_VERSION >= 11000
+        if (fp32Reduction && cublasSetMathMode(handler,
+                static_cast<cublasMath_t>(CUBLAS_DEFAULT_MATH |
+                    CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION)) != CUBLAS_STATUS_SUCCESS) {
+            cublasDestroy(handler);
+            return nullptr;
+        }
+#endif
         if (fastllm::GetFastllmEnv().cudaGraph) {
             static size_t graphWorkspaceBytes = []() {
                 const char *env = std::getenv("FASTLLM_CUBLAS_GRAPH_WORKSPACE_MB");
@@ -456,7 +564,7 @@ cublasHandle_t getFastllmCublasHandle() {
                     stat = cublasSetWorkspace(
                         handler, workspace, graphWorkspaceBytes);
                     if (stat == CUBLAS_STATUS_SUCCESS) {
-                        s_fastllmCublasWorkspaceMap[id] = workspace;
+                        state->workspace = workspace;
                     } else {
                         FastllmCudaDirectFree(workspace);
                         std::fprintf(
@@ -470,10 +578,22 @@ cublasHandle_t getFastllmCublasHandle() {
                 }
             }
         }
-        s_fastllmCublasHandleMap[id] = handler;
+        state->handle = handler;
     }
 
     return handler;
+}
+
+cublasHandle_t getFastllmCublasHandle() {
+    return GetFastllmCublasHandle(false);
+}
+
+cublasHandle_t getFastllmCublasFp32ReductionHandle() {
+#if !defined(USE_ROCM) && CUBLAS_VERSION >= 11000
+    return GetFastllmCublasHandle(true);
+#else
+    return nullptr;
+#endif
 }
 
 std::vector <long long> FastllmCudaGetFreeSizes() {
@@ -517,6 +637,19 @@ long long FastllmCudaGetFreeSize() {
     size_t totalBytes = 0;
     const cudaError_t error = cudaMemGetInfo(&freeBytes, &totalBytes);
     return error == cudaSuccess ? (long long)freeBytes : 0;
+}
+
+bool FastllmCudaGetMemoryInfo(int device, uint64_t &freeBytes, uint64_t &totalBytes) {
+    int previous = -1;
+    if (device < 0 || cudaGetDevice(&previous) != cudaSuccess) return false;
+    if (cudaSetDevice(device) != cudaSuccess) return false;
+    size_t free = 0, total = 0;
+    const auto error = cudaMemGetInfo(&free, &total);
+    const auto restored = cudaSetDevice(previous);
+    if (error != cudaSuccess || restored != cudaSuccess) return false;
+    freeBytes = free;
+    totalBytes = total;
+    return total > 0 && free <= total;
 }
 
 std::vector <long long> FastllmCudaGetTotalSizes() {
@@ -675,9 +808,21 @@ void FastllmCudaSyncCurrentThreadStream() {
 }
 
 void *FastllmCudaStreamCreate(bool nonBlocking) {
-    cudaStream_t stream;
+    cudaStream_t stream = nullptr;
     unsigned int flags = nonBlocking ? cudaStreamNonBlocking : cudaStreamDefault;
     cudaError_t state = cudaStreamCreateWithFlags(&stream, flags);
+    // Hybrid PP can change its staging device after large prefill temporaries
+    // entered the idle pool. Stream metadata needs driver memory too; recover
+    // from the same pool pressure as tensor allocations, outside graph capture.
+    if (state == cudaErrorMemoryAllocation) {
+        cudaGetLastError();
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cudaStreamPerThread, &capture) == cudaSuccess &&
+                capture == cudaStreamCaptureStatusNone) {
+            FastllmCudaClearBigBufferCurrentDevice();
+            state = cudaStreamCreateWithFlags(&stream, flags);
+        }
+    }
     checkCudaErrors("Error: CUDA error when creating stream!", state);
     return (void*)stream;
 }
@@ -734,6 +879,13 @@ void FastllmCudaEventRecordCurrentThread(void *event) {
 void FastllmCudaEventSynchronize(void *event) {
     cudaError_t state = cudaEventSynchronize((cudaEvent_t)event);
     checkCudaErrors("Error: CUDA error when synchronizing event!", state);
+}
+
+bool FastllmCudaEventComplete(void *event) {
+    const cudaError_t state = cudaEventQuery((cudaEvent_t)event);
+    if (state == cudaErrorNotReady) return false;
+    checkCudaErrors("Error: CUDA error when querying event!", state);
+    return state == cudaSuccess;
 }
 
 float FastllmCudaEventElapsedTime(void *start, void *end) {
@@ -841,6 +993,14 @@ bool FastllmCudaGraphBeginCapture() {
     return ok;
 }
 
+bool FastllmCudaGraphJoinCapture() {
+    if (!FastllmCudaGraphIsCapturing()) return false;
+    if (fastllmCudaGraphPoolPhase.load(std::memory_order_acquire) ==
+            FASTLLM_CUDA_GRAPH_POOL_CAPTURING)
+        FastllmCudaGraphRegisterCurrentCapture();
+    return !FastllmCudaGetThreadError();
+}
+
 bool FastllmCudaGraphPrepareCaptureDevice() {
     return FastllmCudaGraphSetError(
         "prepare allocation-failure placeholder",
@@ -922,8 +1082,9 @@ namespace {
         (void)layer;
     }
 
-    __global__ void FastllmCudaQwen35MoeJoinMarkerKernel(int layer) {
+    __global__ void FastllmCudaQwen35MoeJoinMarkerKernel(int layer, bool serial) {
         (void)layer;
+        (void)serial;
     }
 
     static bool FastllmCudaGraphIsCapturingCurrentThread() {
@@ -1008,6 +1169,7 @@ namespace {
         cudaGraphNode_t sharedDone = nullptr;
         cudaGraphNode_t routedBegin = nullptr;
         cudaGraphNode_t join = nullptr;
+        bool serial = false;
     };
 }
 
@@ -1020,6 +1182,7 @@ bool FastllmCudaGraphSetQwen35MoeMarkersEnabled(bool enabled) {
 void FastllmCudaGraphMarkQwen35MoeFork(int layer) {
     if (fastllmCudaGraphQwen35MoeMarkersEnabled &&
         FastllmCudaGraphIsCapturingCurrentThread()) {
+        FastllmCudaGraphParallelStage(layer, 0);
         FastllmCudaQwen35MoeForkMarkerKernel<<<1, 1, 0, cudaStreamPerThread>>>(layer);
     }
 }
@@ -1034,6 +1197,7 @@ void FastllmCudaGraphMarkQwen35MoeSharedDone(int layer) {
 void FastllmCudaGraphMarkQwen35MoeRoutedBegin(int layer) {
     if (fastllmCudaGraphQwen35MoeMarkersEnabled &&
         FastllmCudaGraphIsCapturingCurrentThread()) {
+        FastllmCudaGraphParallelStage(layer, 1);
         FastllmCudaQwen35MoeRoutedBeginMarkerKernel<<<1, 1, 0, cudaStreamPerThread>>>(layer);
     }
 }
@@ -1041,7 +1205,8 @@ void FastllmCudaGraphMarkQwen35MoeRoutedBegin(int layer) {
 void FastllmCudaGraphMarkQwen35MoeJoin(int layer) {
     if (fastllmCudaGraphQwen35MoeMarkersEnabled &&
         FastllmCudaGraphIsCapturingCurrentThread()) {
-        FastllmCudaQwen35MoeJoinMarkerKernel<<<1, 1, 0, cudaStreamPerThread>>>(layer);
+        const bool serial = FastllmCudaGraphParallelStage(layer, 2);
+        FastllmCudaQwen35MoeJoinMarkerKernel<<<1, 1, 0, cudaStreamPerThread>>>(layer, serial);
     }
 }
 
@@ -1065,8 +1230,7 @@ int FastllmCudaGraphOptimizeQwen35Moe(void *graph) {
 
     // CUDA forbids destroying nodes in a graph containing allocation/free
     // nodes. Detect that structural restriction before adding dependencies so
-    // the caller can safely discard this untouched graph and recapture without
-    // markers.
+    // the caller can retain this serial graph or recapture without markers.
     for (cudaGraphNode_t node : nodes) {
         cudaGraphNodeType type;
         state = cudaGraphNodeGetType(node, &type);
@@ -1132,6 +1296,9 @@ int FastllmCudaGraphOptimizeQwen35Moe(void *graph) {
             return -1;
         }
         layerMarkers.*slot = node;
+        if (slot == &FastllmCudaQwen35MoeMarkerNodes::join) {
+            layerMarkers.serial = *(bool*)params.kernelParams[1];
+        }
         markerCount++;
     }
 
@@ -1147,6 +1314,7 @@ int FastllmCudaGraphOptimizeQwen35Moe(void *graph) {
     std::set<std::pair<cudaGraphNode_t, cudaGraphNode_t> > desiredEdges;
     std::vector<cudaGraphNode_t> markerNodes;
     markerNodes.reserve(markerCount);
+    int parallelRegions = 0;
     for (auto &it : markers) {
         auto &m = it.second;
         if (m.fork == nullptr || m.sharedDone == nullptr ||
@@ -1166,7 +1334,9 @@ int FastllmCudaGraphOptimizeQwen35Moe(void *graph) {
             !FastllmCudaGraphGetAdjacentNodes(m.join, true, joinRoots)) {
             return -1;
         }
-        if (forkDependencies.empty() || sharedRoots.empty() || sharedTails.empty() ||
+        // A fork may be the graph root. Destroying its marker then makes
+        // both independent branches roots; no incoming edge is required.
+        if (sharedRoots.empty() || sharedTails.empty() ||
             routedRoots.empty() || routedTails.empty() || joinRoots.empty()) {
             fastllmCudaGraphLastError = "Qwen3.5 MoE graph marker adjacency is empty for layer " +
                                         std::to_string(it.first);
@@ -1176,10 +1346,15 @@ int FastllmCudaGraphOptimizeQwen35Moe(void *graph) {
             for (cudaGraphNode_t root : sharedRoots) {
                 desiredEdges.insert({dependency, root});
             }
+        }
+        // Resource conflicts keep the original first -> second edge. This
+        // still removes marker kernels and retains a usable serial graph.
+        for (cudaGraphNode_t dependency : m.serial ? sharedTails : forkDependencies) {
             for (cudaGraphNode_t root : routedRoots) {
                 desiredEdges.insert({dependency, root});
             }
         }
+        if (!m.serial) ++parallelRegions;
         for (cudaGraphNode_t tail : sharedTails) {
             for (cudaGraphNode_t root : joinRoots) {
                 desiredEdges.insert({tail, root});
@@ -1215,7 +1390,7 @@ int FastllmCudaGraphOptimizeQwen35Moe(void *graph) {
         }
     }
     fastllmCudaGraphLastError.clear();
-    return (int)markers.size();
+    return parallelRegions;
 }
 
 namespace {
@@ -1233,15 +1408,20 @@ namespace {
     }
 }
 
-static bool FastllmCudaGraphQwen35MoeParallelSelfTest() {
+static bool FastllmCudaGraphQwen35MoeParallelSelfTest(
+        bool rootFork = false, bool temporaryReuse = false, bool collective = false) {
     int *shared = nullptr;
     int *routed = nullptr;
     int *output = nullptr;
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
+    bool poolActive = false;
+    std::vector<void*> reserved;
     auto cleanup = [&]() {
         if (exec != nullptr) cudaGraphExecDestroy(exec);
         if (graph != nullptr) cudaGraphDestroy(graph);
+        if (poolActive) FastllmCudaGraphMemoryPoolAbort();
+        FastllmCudaGraphMemoryPoolRelease(reserved);
         if (shared != nullptr) cudaFree(shared);
         if (routed != nullptr) cudaFree(routed);
         if (output != nullptr) cudaFree(output);
@@ -1252,18 +1432,42 @@ static bool FastllmCudaGraphQwen35MoeParallelSelfTest() {
         cleanup();
         return false;
     }
+    if (temporaryReuse) {
+        void *warm = FastllmCudaMalloc(4096);
+        if (!warm) { cleanup(); return false; }
+        FastllmCudaFree(warm);
+        cudaDeviceSynchronize();
+    }
+    if (temporaryReuse || collective) {
+        poolActive = FastllmCudaGraphMemoryPoolBegin();
+        if (!poolActive) { cleanup(); return false; }
+    }
     if (!FastllmCudaGraphBeginCapture()) {
         cleanup();
         return false;
     }
-    cudaMemsetAsync(shared, 0, sizeof(int), cudaStreamPerThread);
-    cudaMemsetAsync(routed, 0, sizeof(int), cudaStreamPerThread);
-    cudaMemsetAsync(output, 0, sizeof(int), cudaStreamPerThread);
+    if (!rootFork) {
+        cudaMemsetAsync(shared, 0, sizeof(int), cudaStreamPerThread);
+        cudaMemsetAsync(routed, 0, sizeof(int), cudaStreamPerThread);
+        cudaMemsetAsync(output, 0, sizeof(int), cudaStreamPerThread);
+    }
     FastllmCudaGraphMarkQwen35MoeFork(0);
-    FastllmCudaQwen35MoeSelfTestBranchKernel<<<1, 1, 0, cudaStreamPerThread>>>(shared, 11);
+    int *firstTemp = temporaryReuse ? (int*)FastllmCudaMalloc(4096) : shared;
+    if (collective) FastllmCudaGraphRecordCollective();
+    FastllmCudaQwen35MoeSelfTestBranchKernel<<<1, 1, 0, cudaStreamPerThread>>>(firstTemp, 11);
+    if (temporaryReuse) {
+        cudaMemcpyAsync(shared, firstTemp, sizeof(int), cudaMemcpyDeviceToDevice, cudaStreamPerThread);
+        FastllmCudaFree(firstTemp);
+    }
     FastllmCudaGraphMarkQwen35MoeSharedDone(0);
     FastllmCudaGraphMarkQwen35MoeRoutedBegin(0);
-    FastllmCudaQwen35MoeSelfTestBranchKernel<<<1, 1, 0, cudaStreamPerThread>>>(routed, 31);
+    int *secondTemp = temporaryReuse ? (int*)FastllmCudaMalloc(4096) : routed;
+    if (collective) FastllmCudaGraphRecordCollective();
+    FastllmCudaQwen35MoeSelfTestBranchKernel<<<1, 1, 0, cudaStreamPerThread>>>(secondTemp, 31);
+    if (temporaryReuse) {
+        cudaMemcpyAsync(routed, secondTemp, sizeof(int), cudaMemcpyDeviceToDevice, cudaStreamPerThread);
+        FastllmCudaFree(secondTemp);
+    }
     FastllmCudaGraphMarkQwen35MoeJoin(0);
     FastllmCudaQwen35MoeSelfTestJoinKernel<<<1, 1, 0, cudaStreamPerThread>>>(
         shared, routed, output);
@@ -1273,7 +1477,13 @@ static bool FastllmCudaGraphQwen35MoeParallelSelfTest() {
         return false;
     }
     graph = (cudaGraph_t)capturedGraph;
-    if (FastllmCudaGraphOptimizeQwen35Moe(graph) != 1 ||
+    if (poolActive) {
+        if (!FastllmCudaGraphMemoryPoolEnd(reserved)) { cleanup(); return false; }
+        poolActive = false;
+    }
+    const bool serial = temporaryReuse || collective;
+    if ((temporaryReuse && (firstTemp == nullptr || firstTemp != secondTemp)) ||
+        FastllmCudaGraphOptimizeQwen35Moe(graph) != (serial ? 0 : 1) ||
         cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) != cudaSuccess ||
         cudaGraphLaunch(exec, cudaStreamPerThread) != cudaSuccess ||
         cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess) {
@@ -1281,8 +1491,11 @@ static bool FastllmCudaGraphQwen35MoeParallelSelfTest() {
         return false;
     }
     int result = 0;
+    size_t rootCount = 0;
     bool ok = cudaMemcpy(&result, output, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess &&
               result == 42;
+    if (rootFork)
+        ok &= cudaGraphGetRootNodes(graph, nullptr, &rootCount) == cudaSuccess && rootCount == 2;
     cleanup();
     return ok;
 }
@@ -1378,6 +1591,19 @@ static bool FastllmCudaGraphQwen35MoeAllocationFallbackSelfTest() {
         cleanup();
         return false;
     }
+    // The rejected graph is untouched: callers can also retain its serial
+    // markers without recapturing a body that changes host-side model state.
+    int serialResult = 0;
+    if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) != cudaSuccess ||
+        cudaGraphLaunch(exec, cudaStreamPerThread) != cudaSuccess ||
+        cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess ||
+        cudaMemcpy(&serialResult, output, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        serialResult != 42) {
+        cleanup();
+        return false;
+    }
+    cudaGraphExecDestroy(exec);
+    exec = nullptr;
     cudaGraphDestroy(graph);
     graph = nullptr;
 
@@ -1401,6 +1627,9 @@ static bool FastllmCudaGraphQwen35MoeAllocationFallbackSelfTest() {
 
 bool FastllmCudaGraphQwen35MoeSelfTest() {
     return FastllmCudaGraphQwen35MoeParallelSelfTest() &&
+           FastllmCudaGraphQwen35MoeParallelSelfTest(true) &&
+           FastllmCudaGraphQwen35MoeParallelSelfTest(false, true) &&
+           FastllmCudaGraphQwen35MoeParallelSelfTest(false, false, true) &&
            FastllmCudaGraphQwen35MoeAllocationFallbackSelfTest();
 }
 
@@ -1515,8 +1744,12 @@ bool FastllmCudaTensorParallelGreedyGatherGraphCreate(
 }
 
 bool FastllmCudaGraphLaunch(void *exec) {
-    cudaError_t state = cudaGraphLaunch((cudaGraphExec_t)exec, cudaStreamPerThread);
-    return FastllmCudaGraphSetError("cudaGraphLaunch", state);
+    return FastllmCudaGraphLaunchOnStream(exec, cudaStreamPerThread);
+}
+
+bool FastllmCudaGraphLaunchOnStream(void *exec, void *stream) {
+    return FastllmCudaGraphSetError("cudaGraphLaunch",
+        cudaGraphLaunch((cudaGraphExec_t)exec, (cudaStream_t)stream));
 }
 
 // 清掉当前线程/上下文粘着的 CUDA 运行时错误。捕获失败后回退到逐算子之前必须调用，
@@ -1943,10 +2176,6 @@ __global__ void FastllmBFloat16ElementwisePackedKernel(
 }
 #endif
 
-__device__ float softplus(float x) {
-    return  x > 20.0f ? x : log1p(expf(x));
-}
-
 __device__ __forceinline__ float softplus_fast(float x) {
     if (x > 20.0f) {
         return x;
@@ -1960,14 +2189,14 @@ __device__ __forceinline__ float softplus_fast(float x) {
 __global__ void FastllmMambaSoftplusKernel(float* inputData, float *outputData, float *aLog, float *dtBias, int channels, float outputScale) {
     int o = blockIdx.x;
     for (int i = threadIdx.x; i < channels; i += blockDim.x) {
-        outputData[o * channels + i] = outputScale * -expf((double)aLog[i]) * softplus(inputData[o * channels + i] + dtBias[i]);
+        outputData[o * channels + i] = outputScale * -expf((double)aLog[i]) * FastllmSoftplus(inputData[o * channels + i] + dtBias[i]);
     }
 }
 
 __global__ void FastllmMambaSoftplusKernel(half* inputData, half *outputData, float *aLog, float *dtBias, int channels, float outputScale) {
     int o = blockIdx.x;
     for (int i = threadIdx.x; i < channels; i += blockDim.x) {
-        outputData[o * channels + i] = __float2half(outputScale * -exp((double)aLog[i]) * softplus(__half2float(inputData[o * channels + i]) + dtBias[i]));
+        outputData[o * channels + i] = __float2half(outputScale * -exp((double)aLog[i]) * FastllmSoftplus(__half2float(inputData[o * channels + i]) + dtBias[i]));
     }
 }
 
@@ -1977,7 +2206,7 @@ __global__ void FastllmMambaSoftplusKernel(__nv_bfloat16* inputData, __nv_bfloat
     for (int i = threadIdx.x; i < channels; i += blockDim.x) {
         int idx = o * channels + i;
         outputData[idx] = __float2bfloat16_rn(outputScale * -expf(aLog[i]) *
-            softplus(__bfloat162float(inputData[idx]) + dtBias[i]));
+            FastllmSoftplus(__bfloat162float(inputData[idx]) + dtBias[i]));
     }
 }
 
@@ -1988,7 +2217,7 @@ __global__ void FastllmSigmoidMambaSoftplusKernel(float *sigmoidData, const floa
         int idx = o * channels + i;
         float x = sigmoidData[idx];
         sigmoidData[idx] = 1.0f / (1.0f + expf(-x));
-        softplusOutputData[idx] = -expf((double)aLog[i]) * softplus(softplusInputData[idx] + dtBias[i]);
+        softplusOutputData[idx] = -expf((double)aLog[i]) * FastllmSoftplus(softplusInputData[idx] + dtBias[i]);
     }
 }
 
@@ -2004,7 +2233,7 @@ __global__ void FastllmSigmoidMambaSoftplusKernel(half *sigmoidData, const half 
         half x = sigmoidData[idx];
         sigmoidData[idx] = __hdiv(__float2half(1.0f), __hadd(__float2half(1.0f), hexp(-x)));
 #endif
-        softplusOutputData[idx] = __float2half(-exp((double)aLog[i]) * softplus(__half2float(softplusInputData[idx]) + dtBias[i]));
+        softplusOutputData[idx] = __float2half(-exp((double)aLog[i]) * FastllmSoftplus(__half2float(softplusInputData[idx]) + dtBias[i]));
     }
 }
 
@@ -2017,7 +2246,7 @@ __global__ void FastllmSigmoidMambaSoftplusKernel(
         float x = __bfloat162float(sigmoidData[idx]);
         sigmoidData[idx] = __float2bfloat16_rn(1.0f / (1.0f + expf(-x)));
         softplusOutputData[idx] = __float2bfloat16_rn(-expf(aLog[i]) *
-            softplus(__bfloat162float(softplusInputData[idx]) + dtBias[i]));
+            FastllmSoftplus(__bfloat162float(softplusInputData[idx]) + dtBias[i]));
     }
 }
 
@@ -2042,7 +2271,7 @@ __global__ void FastllmSigmoidMambaSoftplusCombinedHalfKernel(
 #endif
         softplusOutputData[outputIdx] = __float2half(
             -exp((double)aLog[i]) *
-            softplus(__half2float(inputData[inputIdx + channels]) +
+            FastllmSoftplus(__half2float(inputData[inputIdx + channels]) +
                      dtBias[i]));
     }
 }
@@ -2583,7 +2812,7 @@ __global__ void FastllmTransposeByRowKernel(uint8_t *dst, uint8_t *ori, int n, i
     }
 }
 
-template <int THREAD_PER_BLOCK>
+template <int THREAD_PER_BLOCK, typename Pack = uint8_t>
 __global__ void FastllmTransposeLastTwoByBatchKernel(
         uint8_t *dst, const uint8_t *ori, int batch, int n, int m, int k) {
     int batchIndex = blockIdx.x / (n * m);
@@ -2591,11 +2820,29 @@ __global__ void FastllmTransposeLastTwoByBatchKernel(
     int row = inner / m;
     int col = inner % m;
     const uint8_t *curInput = ori +
-        ((batchIndex * n + row) * m + col) * k;
+        ((size_t(batchIndex) * n + row) * m + col) * k;
     uint8_t *curOutput = dst +
-        ((batchIndex * m + col) * n + row) * k;
-    for (int i = threadIdx.x; i < k; i += THREAD_PER_BLOCK) {
-        curOutput[i] = curInput[i];
+        ((size_t(batchIndex) * m + col) * n + row) * k;
+    for (size_t i = size_t(blockIdx.y) * THREAD_PER_BLOCK + threadIdx.x;
+         i < size_t(k) / sizeof(Pack); i += size_t(gridDim.y) * THREAD_PER_BLOCK) {
+        ((Pack*)curOutput)[i] = ((const Pack*)curInput)[i];
+    }
+}
+
+static void FastllmLaunchBlockTranspose(void *dst, const void *src,
+                                      int batch, int n, int m, int rowBytes) {
+    // Wide contiguous blocks need multiple CTAs per row. Preserve the byte
+    // fallback for short rows and unaligned tensor views of any data type.
+    if (rowBytes >= 4096 && rowBytes % 16 == 0 &&
+        ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15) == 0) {
+        const unsigned tiles = std::min<size_t>((size_t(rowBytes) + 4095) / 4096, 65535);
+        FastllmTransposeLastTwoByBatchKernel<256, uint4>
+            <<<dim3(batch * n * m, tiles), 256, 0, cudaStreamPerThread>>>(
+                (uint8_t*)dst, (const uint8_t*)src, batch, n, m, rowBytes);
+    } else {
+        FastllmTransposeLastTwoByBatchKernel<256>
+            <<<batch * n * m, 256, 0, cudaStreamPerThread>>>(
+                (uint8_t*)dst, (const uint8_t*)src, batch, n, m, rowBytes);
     }
 }
 
@@ -2751,68 +2998,27 @@ __global__ void FastllmLlamaRotatePosition2DKernel(__nv_bfloat16 *data, float *p
     d[i * m + m / 2] = __float2bfloat16(va * curSin + vb * curCos);
 }
 
-__global__ void FastllmRopeEncodingKernel(float *data, float *positionIds,
+template<class T>
+__global__ void FastllmRopeEncodingKernel(T *data, float *positionIds,
                                                    int len, int bs, int spatial, int n, int m, int partStride, int rotateDim,
                                                    float ropeTheta, float ropeScale, bool preciseFreq) {
     int o = (blockIdx.x / n);
     int l = o % len;
     int b = o / len;
     int j = threadIdx.x;
-    int half = rotateDim / 2;
+    int halfDim = rotateDim / 2;
     int index = (int) (positionIds[b * partStride + l]);
     float position = (float)index / ropeScale;
     float freq = preciseFreq ? FastllmPreciseRopeAngle(position, j, rotateDim, ropeTheta)
                              : position / powf(ropeTheta, (float)(2 * j) / rotateDim);
     float curSin = sinf(freq);
     float curCos = cosf(freq);
-    float *d = (float *) data + o * spatial + j;
+    T *d = data + o * spatial + j;
     int i = blockIdx.x % n;
-    float va = d[i * m], vb = d[i * m + half];
-    d[i * m] = va * curCos - vb * curSin;
-    d[i * m + half] = va * curSin + vb * curCos;
+    FastllmRopePair(d[i * m], d[i * m + halfDim], curCos, curSin,
+                   d[i * m], d[i * m + halfDim]);
 }
 
-__global__ void FastllmRopeEncodingKernel(half *data, float *positionIds,
-                                                   int len, int bs, int spatial, int n, int m, int partStride, int rotateDim,
-                                                   float ropeTheta, float ropeScale, bool preciseFreq) {
-    int o = (blockIdx.x / n);
-    int l = o % len;
-    int b = o / len;
-    int j = threadIdx.x;
-    int half_dim = rotateDim / 2;
-    int index = (int) (positionIds[b * partStride + l]);
-    float position = (float)index / ropeScale;
-    float freq = preciseFreq ? FastllmPreciseRopeAngle(position, j, rotateDim, ropeTheta)
-                             : position / powf(ropeTheta, (float)(2 * j) / rotateDim);
-    float curSin = sinf(freq);
-    float curCos = cosf(freq);
-    half *d = (half *) data + o * spatial + j;
-    int i = blockIdx.x % n;
-    float va = __half2float(d[i * m]), vb = __half2float(d[i * m + half_dim]);
-    d[i * m] = __float2half(va * curCos - vb * curSin);
-    d[i * m + half_dim] = __float2half(va * curSin + vb * curCos);
-}
-
-__global__ void FastllmRopeEncodingKernel(__nv_bfloat16 *data, float *positionIds,
-                                                   int len, int bs, int spatial, int n, int m, int partStride, int rotateDim,
-                                                   float ropeTheta, float ropeScale, bool preciseFreq) {
-    int o = (blockIdx.x / n);
-    int l = o % len;
-    int b = o / len;
-    int j = threadIdx.x;
-    int half_dim = rotateDim / 2;
-    int index = (int) (positionIds[b * partStride + l]);
-    float position = (float)index / ropeScale;
-    float freq = preciseFreq ? FastllmPreciseRopeAngle(position, j, rotateDim, ropeTheta)
-                             : position / powf(ropeTheta, (float)(2 * j) / rotateDim);
-    float curSin = sinf(freq);
-    float curCos = cosf(freq);
-    __nv_bfloat16 *d = (__nv_bfloat16 *) data + o * spatial + j;
-    int i = blockIdx.x % n;
-    float va = __bfloat162float(d[i * m]), vb = __bfloat162float(d[i * m + half_dim]);
-    d[i * m] = __float2bfloat16(va * curCos - vb * curSin);
-    d[i * m + half_dim] = __float2bfloat16(va * curSin + vb * curCos);
-}
 
 __device__ __forceinline__ float FastllmYarnInvFreq(int dim, int rotateDim,
                                                     float ropeTheta, float factor,
@@ -3888,7 +4094,7 @@ void FastllmQwen35GdnPostConvRaggedExactHalf128Kernel(
 #endif
         half gateValue = __float2half(
             -exp((double)aLog[valueHead]) *
-            softplus(__half2float(
+            FastllmSoftplus(__half2float(
                 baRow[baOffset + valueHeads + valueHead]) +
                 dtBias[valueHead]));
         half2 beta2 = __halves2half2(betaValue, betaValue);
@@ -3987,32 +4193,6 @@ __global__ void FastllmRMSNormKernelInner1(__nv_bfloat16 *input, float *weight, 
 }
 
 #ifndef USE_ROCM
-// Odd row strides are not aligned for float4/half2/bfloat162 accesses. Scalar
-// loads preserve arbitrary row alignment; the general even-width path stays
-// unchanged. No tensor-core instructions are required.
-template <typename T>
-__global__ void FastllmRMSNormUnalignedKernel(const T *input, const float *weight,
-                                            T *output, int channels, float eps) {
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    input += (uint64_t)blockIdx.x * channels;
-    output += (uint64_t)blockIdx.x * channels;
-    __shared__ float partial[8], scale;
-    float sum = 0.0f;
-    for (int i = tid; i < channels; i += 256) {
-        float v = (float)input[i]; sum += v * v;
-    }
-    for (int offset = 16; offset; offset >>= 1) sum += __shfl_down_sync(0xffffffff, sum, offset);
-    if (lane == 0) partial[warp] = sum;
-    __syncthreads();
-    if (warp == 0) {
-        sum = lane < 8 ? partial[lane] : 0.0f;
-        for (int offset = 16; offset; offset >>= 1) sum += __shfl_down_sync(0xffffffff, sum, offset);
-        if (lane == 0) scale = rsqrtf(sum / channels + eps);
-    }
-    __syncthreads();
-    for (int i = tid; i < channels; i += 256) output[i] = (T)((float)input[i] * scale * weight[i]);
-}
-
 // Emulate the original 1024 lanes with fewer physical threads. Independent
 // virtual-lane sums are interleaved to hide shuffle latency; inputs stay in
 // registers until the scale is ready. The reduction tree is unchanged.
@@ -5534,6 +5714,18 @@ static void FastllmCudaReleaseIdleCachedBuffersForDevice(int id) {
     }
 }
 
+void FastllmCudaReleaseIdleCachedBuffers(int device) {
+    const int previous = FastllmCudaGetDevice();
+    auto release = [&](int id) {
+        auto view = FastllmGetCudaMemPoolView(id);
+        std::lock_guard<std::mutex> lock(*view.lock);
+        FastllmCudaReleaseIdleCachedBuffersForDevice(id);
+    };
+    if (device >= 0) release(device);
+    else for (auto &view : FastllmSnapshotCudaMemPoolViews()) release(view.device);
+    FastllmCudaSetDevice(previous);
+}
+
 static bool FastllmCudaRetryMallocAfterReleasingIdle(
         size_t size, void **ret, int id, const char *file, int line,
         cudaError_t *failureState) {
@@ -5559,6 +5751,10 @@ static bool FastllmCudaRetryMallocAfterReleasingIdle(
     return state == cudaSuccess;
 }
 
+bool FastllmCudaGraphMemoryPoolActive() {
+    return fastllmCudaGraphPoolPhase.load(std::memory_order_acquire) != FASTLLM_CUDA_GRAPH_POOL_IDLE;
+}
+
 bool FastllmCudaGraphMemoryPoolBegin() {
     FastllmCudaClearGraphError();
     std::lock_guard<std::mutex> guard(fastllmCudaGraphPoolMutex);
@@ -5568,6 +5764,7 @@ bool FastllmCudaGraphMemoryPoolBegin() {
     }
     fastllmCudaGraphPoolTouchedDuringCapture.clear();
     fastllmCudaGraphPoolCaptureIds.clear();
+    fastllmCudaGraphParallelResources.clear();
     fastllmCudaGraphPoolPhase.store(
         FASTLLM_CUDA_GRAPH_POOL_CAPTURING, std::memory_order_release);
     return true;
@@ -5628,6 +5825,7 @@ bool FastllmCudaGraphMemoryPoolEnd(std::vector<void*> &reservedPointers) {
         std::lock_guard<std::mutex> guard(fastllmCudaGraphPoolMutex);
         fastllmCudaGraphPoolTouchedDuringCapture.clear();
         fastllmCudaGraphPoolCaptureIds.clear();
+        fastllmCudaGraphParallelResources.clear();
         fastllmCudaGraphPoolPhase.store(
             FASTLLM_CUDA_GRAPH_POOL_IDLE, std::memory_order_release);
     }
@@ -5643,6 +5841,7 @@ void FastllmCudaGraphMemoryPoolAbort() {
     std::lock_guard<std::mutex> guard(fastllmCudaGraphPoolMutex);
     fastllmCudaGraphPoolTouchedDuringCapture.clear();
     fastllmCudaGraphPoolCaptureIds.clear();
+    fastllmCudaGraphParallelResources.clear();
     fastllmCudaGraphPoolPhase.store(
         FASTLLM_CUDA_GRAPH_POOL_IDLE, std::memory_order_release);
 }
@@ -5695,8 +5894,18 @@ void FastllmCudaGraphMemoryPoolRelease(const std::vector<void*> &reservedPointer
     }
 }
 
+static thread_local std::vector<size_t> *fastllmCudaAllocationRecorder = nullptr;
+std::vector<size_t> *FastllmCudaSetAllocationRecorder(std::vector<size_t> *requests) {
+    auto *previous = fastllmCudaAllocationRecorder;
+    fastllmCudaAllocationRecorder = requests;
+    return previous;
+}
+
 static void *FastllmCudaMallocImpl(
         size_t size, FastllmCudaTryMallocResult *tryResult) {
+    if (fastllmCudaAllocationRecorder && size) {
+        fastllmCudaAllocationRecorder->push_back(size);
+    }
     if (tryResult != nullptr) {
         *tryResult = FASTLLM_CUDA_TRY_MALLOC_ERROR;
     }
@@ -5971,6 +6180,25 @@ static int FastllmCudaPoolFillByte() {
     return value;
 }
 
+bool FastllmCudaReserveGraphWorkspace(const std::vector<size_t> &requests) {
+    if (FastllmCudaGraphIsCapturingFast()) return false;
+    FastllmCudaAllocationRecorder suspend(nullptr);
+    std::vector<void *> blocks;
+    blocks.reserve(requests.size());
+    bool ok = true;
+    for (size_t size : requests) {
+        if (!size) continue;
+        void *ptr = nullptr;
+        if (FastllmCudaTryMalloc(&ptr, size) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS) {
+            ok = false;
+            break;
+        }
+        blocks.push_back(ptr);
+    }
+    for (void *ptr : blocks) FastllmCudaFree(ptr);
+    return ok;
+}
+
 void * FastllmCudaMalloc(size_t size) {
     void *ret = FastllmCudaMallocImpl(size, nullptr);
     const int fill = FastllmCudaPoolFillByte();
@@ -6081,9 +6309,7 @@ bool FastllmCudaFreeAfterStream(void *ret, cudaStream_t stream) {
         return true;
     }
     if (fastllm::IsCudaWorkspacePointer(ret)) {
-        cudaError_t state = cudaStreamSynchronize(stream);
-        checkCudaErrors("Error: synchronizing CUDA workspace release", state);
-        return state == cudaSuccess && fastllm::TryFreeCudaWorkspace(ret);
+        return fastllm::TryFreeCudaWorkspaceAfterStream(ret, reinterpret_cast<void *>(stream));
     }
     FastllmCudaGraphCaptureIdentity captureIdentity =
         FastllmCudaGraphCurrentCaptureIdentity();
@@ -6658,6 +6884,9 @@ bool FastllmCudaHostRegister(void *ptr, size_t size) {
     if (err != cudaSuccess) {
         fprintf(stderr, "Warning: cudaHostRegister failed (%s), falling back to unpinned memory\n",
                 cudaGetErrorString(err));
+        // Registration has a supported unpinned fallback. Do not leave its
+        // handled error for an unrelated subsequent kernel's launch check.
+        cudaGetLastError();
         return false;
     }
     return true;
@@ -6767,13 +6996,23 @@ void FastllmCudaMemcpyBetweenDevices(int dstId, void *dst, int srcId, void *src,
         cudaSetDevice(oriId);
         return;
     }
-    const char *failedStage = "cudaMemcpyPeer";
+    const char *failedStage = "cudaMemcpyPeerAsync";
     if (canPeerAccess) {
-        state = cudaMemcpyPeer(dst, dstId, src, srcId, size);
+        // Keep the synchronous handoff, but use an explicit stream for the
+        // transfer. The synchronous peer API can fail inside the driver after
+        // PP graph capture. Wait for producers on both devices before copying;
+        // consumers on any thread may read the destination when we return.
+        state = cudaSetDevice(srcId);
+        if (state == cudaSuccess) state = cudaDeviceSynchronize();
+        if (state == cudaSuccess) state = cudaSetDevice(dstId);
+        if (state == cudaSuccess) state = cudaDeviceSynchronize();
         if (state == cudaSuccess) {
-            FastllmCudaSetDevice(dstId);
-            DeviceSync();
-            FastllmCudaSetDevice(oriId);
+            state = cudaMemcpyPeerAsync(dst, dstId, src, srcId, size,
+                                        cudaStreamPerThread);
+        }
+        if (state == cudaSuccess) state = cudaStreamSynchronize(cudaStreamPerThread);
+        cudaSetDevice(oriId);
+        if (state == cudaSuccess) {
             return;
         }
         cudaGetLastError();
@@ -6970,17 +7209,6 @@ void FastllmCudaShiftAppendWindow(uint8_t *cache, const uint8_t *newToken, int c
 }
 
 template <int THREAD_PER_BLOCK>
-__global__ void FastllmMemcpy2DKernel (uint8_t * 	dst, size_t 	dpitch, uint8_t * 	src,
-                                       size_t 	spitch, size_t 	width, size_t 	height) {
-    int id = blockIdx.x;
-    dst += id * dpitch;
-    src += id * spitch;
-    for (int i = threadIdx.x; i < width; i += THREAD_PER_BLOCK) {
-        dst[i] = src[i];
-    }
-}
-
-template <int THREAD_PER_BLOCK>
 __global__ void FastllmMemcpyBatchKernel (uint8_t** pointer) {
     int id = blockIdx.x;
     uint8_t *dst = pointer[id * 3];
@@ -6995,8 +7223,10 @@ template <int THREAD_PER_BLOCK>
 __global__ void FastllmRepeatKernel (void *inputOri, void *outputOri, int outer, int repeatTimes, int inputStride, int outputStride0, int outputStride1, int copyLen) {
     int id = blockIdx.x;
     int i = id / repeatTimes, j = id % repeatTimes;
-    uint8_t *output = (uint8_t*)outputOri + i * outputStride0 + j * outputStride1;
-    uint8_t *input = (uint8_t*)inputOri + i * inputStride;
+    // The repeated tensor may exceed 2 GiB even though each row fits in int.
+    // Promote before multiplication to avoid signed byte-offset overflow.
+    uint8_t *output = (uint8_t*)outputOri + (size_t)i * outputStride0 + (size_t)j * outputStride1;
+    uint8_t *input = (uint8_t*)inputOri + (size_t)i * inputStride;
     for (int x = threadIdx.x; x < copyLen; x += THREAD_PER_BLOCK) {
         output[x] = input[x];
     }
@@ -8537,7 +8767,7 @@ static bool LaunchFastllmRMSNormFloat16(
         int outer, int channels, float eps, int threadCount) {
 #ifndef USE_ROCM
     if (threadCount == 0 && ((channels & 1) || ((uintptr_t)input | (uintptr_t)output) % 4)) {
-        FastllmRMSNormUnalignedKernel<half><<<outer, 256>>>(input, weight, output, channels, eps);
+        fastllm::cuda_norm::RMSNorm<half><<<outer, 256>>>(input, weight, output, channels, eps);
         return true;
     }
 #endif
@@ -8596,7 +8826,7 @@ static bool LaunchFastllmRMSNormBFloat16(
         int outer, int channels, float eps, int threadCount) {
 #ifndef USE_ROCM
     if (threadCount == 0 && ((channels & 1) || ((uintptr_t)input | (uintptr_t)output) % 4)) {
-        FastllmRMSNormUnalignedKernel<__nv_bfloat16><<<outer, 256>>>(input, weight, output, channels, eps);
+        fastllm::cuda_norm::RMSNorm<__nv_bfloat16><<<outer, 256>>>(input, weight, output, channels, eps);
         return true;
     }
     if (threadCount == 0 && channels == 5120 && outer > 0 &&
@@ -8693,7 +8923,7 @@ bool FastllmCudaRMSNorm(const fastllm::Data &input, fastllm::Data &weight, fastl
     if (input.dataType == fastllm::DataType::FLOAT32) {
 #ifndef USE_ROCM
         if (channels % 4 || ((uintptr_t)cudaInput | (uintptr_t)cudaOutput | (uintptr_t)weight.cudaData) % 16) {
-            FastllmRMSNormUnalignedKernel<float><<<outer, 256>>>(
+            fastllm::cuda_norm::RMSNorm<float><<<outer, 256>>>(
                 cudaInput, (const float*)weight.cudaData, cudaOutput, channels, eps);
         } else
 #endif
@@ -9083,12 +9313,14 @@ namespace {
     }
 
 #ifndef USE_ROCM
-    // Cache one decode row while preserving the generic kernel's accumulation
+    // Cache each row while preserving the generic kernel's accumulation
     // order and the BF16 rounding before and after applying the FP32 weight.
     __global__ void KimiK3RMSNorm4096Kernel(
             const __nv_bfloat16 *input, const float *weight,
             __nv_bfloat16 *output, float eps) {
         constexpr int CHANNELS = 4096;
+        input += (size_t)blockIdx.x * CHANNELS;
+        output += (size_t)blockIdx.x * CHANNELS;
         constexpr int VALUES_PER_THREAD = CHANNELS / KIMI_K3_CUDA_THREADS;
         __shared__ float warpSums[KIMI_K3_CUDA_THREADS / 32];
         float values[VALUES_PER_THREAD];
@@ -9544,8 +9776,9 @@ bool FastllmCudaKimiK3RMSNorm(
     int channels = input.dims.back();
     int rows = (int)(input.Count(0) / channels);
 #ifndef USE_ROCM
-    if (rows == 1 && channels == 4096) {
-        KimiK3RMSNorm4096Kernel<<<1, KIMI_K3_CUDA_THREADS>>>(
+    if (channels == 4096 && (rows == 1 ||
+        (rows > 1 && rows <= 128 && FastllmCudaRuntimeArch() == 90))) {
+        KimiK3RMSNorm4096Kernel<<<rows, KIMI_K3_CUDA_THREADS>>>(
             (const __nv_bfloat16 *)input.cudaData, (const float *)weight.cudaData,
             (__nv_bfloat16 *)output.cudaData, eps);
     } else
@@ -10470,7 +10703,7 @@ __global__ void FastllmGdnNormBaBf16KV128Kernel(
         float br = __bfloat162float(b[head]);
         float ar = __bfloat162float(a[head]);
         gate[0] = __bfloat162float(__float2bfloat16_rn(1.0f/(1.0f+expf(-br))));
-        float g = -expf(aLog[head])*softplus(ar+dtBias[head]);
+        float g = -expf(aLog[head])*FastllmSoftplus(ar+dtBias[head]);
         gate[1] = expf(__bfloat162float(__float2bfloat16_rn(g)));
     }
     __syncthreads();
@@ -12037,7 +12270,7 @@ __global__ void FastllmFusedSigmoidSelectExpert256Top10Kernel(
     }
 }
 
-// Fixed-shape selection for 512/top-10 and single-row 256/top-8 decode.
+// Fixed-shape selection with a legacy-compatible tie fallback.
 // APPLY_SOFTMAX joins the established 256-thread FP32 softmax with
 // selection while reproducing its max/sum/division order exactly. One warp
 // then performs TopK; exact ties rebuild the original 64-thread lists and
@@ -12061,7 +12294,8 @@ __global__ void FastllmSelectExpertFixedTopKKernel(
 
     static_assert((EXPERTS == 256 && TOPK == 8) ||
                   (EXPERTS == 512 && TOPK == 10) ||
-                  (!APPLY_SOFTMAX && EXPERTS == 288 && TOPK == 8));
+                  (!APPLY_SOFTMAX && ((EXPERTS == 288 && TOPK == 8) ||
+                                      (EXPERTS == 384 && TOPK == 6))));
     int token = blockIdx.x;
     const float *tokenLogits = logits + (size_t)token * EXPERTS;
     index += (size_t)token * TOPK;
@@ -12107,7 +12341,7 @@ __global__ void FastllmSelectExpertFixedTopKKernel(
     int firstExpert = lane * VALUES_PER_LANE;
     float choiceKeys[VALUES_PER_LANE];
     float firstProbabilities[8], secondProbabilities[8];
-    if constexpr (EXPERTS != 288) {
+    if constexpr (EXPERTS != 288 && EXPERTS != 384) {
         FastllmRouterLoad8(probabilityLogits + firstExpert, firstProbabilities);
         if constexpr (VALUES_PER_LANE > 8)
             FastllmRouterLoad8(probabilityLogits + firstExpert + 8, secondProbabilities);
@@ -12116,7 +12350,7 @@ __global__ void FastllmSelectExpertFixedTopKKernel(
     for (int part = 0; part < VALUES_PER_LANE; ++part) {
         int expert = firstExpert + part;
         float probability;
-        if constexpr (EXPERTS == 288) probability = probabilityLogits[expert];
+        if constexpr (EXPERTS == 288 || EXPERTS == 384) probability = probabilityLogits[expert];
         else probability = part < 8 ? firstProbabilities[part] : secondProbabilities[part - 8];
         float key = probability + (hasBias ? bias[expert] : 0.0f);
         choiceKeys[part] = isfinite(key) ? key : NEG_INF;
@@ -13475,7 +13709,7 @@ bool FastllmCudaSelectExpert(const fastllm::Data &logits, const fastllm::Data *g
         return false;
     }
 
-    // Keep decode specializations narrow and preserve the generic kernel's
+    // Keep shape specializations narrow and preserve the generic kernel's
     // original MAXK=50 instantiation exactly: changing
     // its shared-memory row stride changes legacy merge behavior for prefill.
 #ifdef USE_ROCM
@@ -13483,7 +13717,11 @@ bool FastllmCudaSelectExpert(const fastllm::Data &logits, const fastllm::Data *g
         cudaLogits, cudaBias, cudaIndex, cudaScore, n, numExperts,
         topk, hasBias, needNorm, routeScale);
 #else
-    if (n <= 8 && numExperts == 256 && topk == 8) {
+    if (numExperts == 384 && topk == 6) {
+        FastllmSelectExpertFixedTopKKernel<false, 384, 6><<<n, 32>>>(
+            cudaLogits, cudaBias, cudaIndex, cudaScore,
+            hasBias, needNorm, routeScale);
+    } else if (n <= 8 && numExperts == 256 && topk == 8) {
         FastllmSelectExpertFixedTopKKernel<false, 256, 8><<<n, 32>>>(
             cudaLogits, cudaBias, cudaIndex, cudaScore,
             hasBias, needNorm, routeScale);
@@ -13636,10 +13874,7 @@ bool FastllmCudaPermute(fastllm::Data &input, const std::vector<int> &axis) {
         int n = input.dims[1];
         int m = input.dims[2];
         int rowBytes = input.dims[3] * input.unitSize;
-        FastllmTransposeLastTwoByBatchKernel<256>
-            <<<batch * n * m, 256, 0, cudaStreamPerThread>>>(
-                (uint8_t*)input.cudaData, (const uint8_t*)tempData,
-                batch, n, m, rowBytes);
+        FastllmLaunchBlockTranspose(input.cudaData, tempData, batch, n, m, rowBytes);
         input.Resize(new_dims);
     } else {
         std::vector<int> temp;
@@ -13708,10 +13943,7 @@ bool FastllmCudaPermuteTo(const fastllm::Data &input, fastllm::Data &output,
         int n = input.dims[1];
         int m = input.dims[2];
         int rowBytes = input.dims[3] * input.unitSize;
-        FastllmTransposeLastTwoByBatchKernel<256><<<batch * n * m, 256,
-                                                   0, cudaStreamPerThread>>>(
-            (uint8_t*)output.cudaData, (const uint8_t*)input.cudaData,
-            batch, n, m, rowBytes);
+        FastllmLaunchBlockTranspose(output.cudaData, input.cudaData, batch, n, m, rowBytes);
     } else {
         return false;
     }
@@ -13762,6 +13994,12 @@ bool FastllmHalfToBF16(void *a, void *b, int len) {
 }
 
 bool FastllmCudaEmbedding(const fastllm::Data &input, const fastllm::Data &weight,fastllm::Data &output) {
+    if (weight.dataType == fastllm::DATA_GGUF_FORMAT) {
+        const bool ok = FastllmCudaGGUFEmbedding(input, weight, output);
+        fastllm::AssertInFastLLM(ok, "Unsupported packed CUDA embedding.\n");
+        DeviceSync();
+        return ok;
+    }
     int vocabSize = weight.dims[0], embSize = weight.dims[1];
     uint64_t inputLen = input.Count(0);
 
@@ -16030,6 +16268,117 @@ __global__ void FastllmTemperatureSoftmaxKernel(float *logits, float *probs, flo
     }
 }
 
+// Small decode batches cannot fill the GPU with one CTA per vocabulary row.
+// Keep compact per-tile statistics in the second probability scratch buffer;
+// the following normalization pass reuses those statistics from cache.
+template<int THREADS, int TILE>
+__global__ void FastllmTemperatureSoftmaxPartialKernel(const float *logits, float2 *partials,
+        const float *temperatures, float temperature, int vocab, int chunks) {
+    const int row = blockIdx.y, begin = blockIdx.x * TILE;
+    const float invTemp = 1.0f / (temperatures ? temperatures[row] : temperature);
+    float values[TILE / THREADS], maximum = -INFINITY;
+    #pragma unroll
+    for (int i = 0; i < TILE / THREADS; ++i) {
+        const int v = begin + threadIdx.x + i * THREADS;
+        values[i] = v < vocab ? logits[(size_t)row * vocab + v] : -INFINITY;
+        maximum = fmaxf(maximum, values[i]);
+    }
+    typedef cub::BlockReduce<float, THREADS> Reduce;
+    __shared__ typename Reduce::TempStorage storage;
+    __shared__ float tileMax;
+    maximum = Reduce(storage).Reduce(maximum, MaxReduceOp{});
+    if (threadIdx.x == 0) tileMax = maximum;
+    __syncthreads();
+    float sum = 0;
+    #pragma unroll
+    for (int i = 0; i < TILE / THREADS; ++i)
+        if (isfinite(tileMax)) sum += expf((values[i] - tileMax) * invTemp);
+    sum = Reduce(storage).Sum(sum);
+    if (threadIdx.x == 0) partials[(size_t)row * chunks + blockIdx.x] = make_float2(tileMax, sum);
+}
+
+template<int THREADS, int TILE>
+__global__ void FastllmTemperatureSoftmaxNormalizeKernel(const float *logits, float *probs,
+        const float2 *partials, const float *temperatures, float temperature, int vocab, int chunks) {
+    const int row = blockIdx.y, begin = blockIdx.x * TILE;
+    const float invTemp = 1.0f / (temperatures ? temperatures[row] : temperature);
+    const float2 *stats = partials + (size_t)row * chunks;
+    float maximum = -INFINITY;
+    for (int i = threadIdx.x; i < chunks; i += THREADS) maximum = fmaxf(maximum, stats[i].x);
+    typedef cub::BlockReduce<float, THREADS> Reduce;
+    __shared__ typename Reduce::TempStorage storage;
+    __shared__ float rowMax, inverseSum;
+    maximum = Reduce(storage).Reduce(maximum, MaxReduceOp{});
+    if (threadIdx.x == 0) rowMax = maximum;
+    __syncthreads();
+    float sum = 0;
+    for (int i = threadIdx.x; i < chunks; i += THREADS)
+        if (stats[i].y > 0) sum += stats[i].y * expf((stats[i].x - rowMax) * invTemp);
+    sum = Reduce(storage).Sum(sum);
+    if (threadIdx.x == 0) inverseSum = sum > 0 ? 1.0f / sum : 0;
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < TILE / THREADS; ++i) {
+        const int v = begin + threadIdx.x + i * THREADS;
+        if (v < vocab) probs[(size_t)row * vocab + v] =
+            expf((logits[(size_t)row * vocab + v] - rowMax) * invTemp) * inverseSum;
+    }
+}
+
+// Split long vocabulary rows across CTAs. Each tile contributes a stable
+// (maximum, exponential sum); the second pass combines them and normalizes.
+// This is portable CUDA. Short rows and large batches keep the single-CTA path.
+__global__ void FastllmMtpSoftmaxPartialKernel(const float *logits, const float *temperatures,
+                                              float2 *partials, int vocab, int tiles) {
+    const float *input = logits + (long long)blockIdx.y * vocab;
+    float invTemp = 1.0f / temperatures[blockIdx.y], maximum = -1e30f;
+    float values[16];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        int i = blockIdx.x * 4096 + threadIdx.x + j * 256;
+        values[j] = i < vocab ? input[i] * invTemp : -INFINITY;
+        maximum = fmaxf(maximum, values[j]);
+    }
+    using Reduce = cub::BlockReduce<float, 256>;
+    __shared__ typename Reduce::TempStorage storage;
+    __shared__ float tileMax;
+    maximum = Reduce(storage).Reduce(maximum, MaxReduceOp{});
+    if (threadIdx.x == 0) tileMax = maximum;
+    __syncthreads();
+    float sum = 0;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) sum += expf(values[j] - tileMax);
+    __syncthreads();
+    sum = Reduce(storage).Sum(sum);
+    if (threadIdx.x == 0) partials[blockIdx.y * tiles + blockIdx.x] = make_float2(tileMax, sum);
+}
+
+__global__ void FastllmMtpSoftmaxNormalizeKernel(const float *logits, const float *temperatures,
+                                                const float2 *partials, float *probs,
+                                                int vocab, int tiles) {
+    const float *input = logits + (long long)blockIdx.y * vocab;
+    float *output = probs + (long long)blockIdx.y * vocab;
+    partials += blockIdx.y * tiles;
+    float maximum = -1e30f;
+    for (int i = threadIdx.x; i < tiles; i += 256) maximum = fmaxf(maximum, partials[i].x);
+    using Reduce = cub::BlockReduce<float, 256>;
+    __shared__ typename Reduce::TempStorage storage;
+    __shared__ float rowMax, invSum;
+    maximum = Reduce(storage).Reduce(maximum, MaxReduceOp{});
+    if (threadIdx.x == 0) rowMax = maximum;
+    __syncthreads();
+    float sum = 0;
+    for (int i = threadIdx.x; i < tiles; i += 256)
+        sum += partials[i].y * expf(partials[i].x - rowMax);
+    __syncthreads();
+    sum = Reduce(storage).Sum(sum);
+    if (threadIdx.x == 0) invSum = 1.0f / sum;
+    __syncthreads();
+    float invTemp = 1.0f / temperatures[blockIdx.y];
+    for (int i = blockIdx.x * 4096 + threadIdx.x; i < min((int)(blockIdx.x + 1) * 4096, vocab); i += 256)
+        output[i] = expf(input[i] * invTemp - rowMax) * invSum;
+}
+
 template <int BLOCK_THREADS>
 __global__ void FastllmTypicalAcceptanceKernel(
         const float *probs, const int *candidateIds,
@@ -17498,17 +17847,131 @@ bool FastllmCudaTopKTopPSampling(float *logits, float *temperatures,
 }
 
 namespace {
-// Both proposal generation and target verification use the same distribution
-// as TopKTopPSamplingFromProb: intersect top-k and top-p on the original
-// temperature softmax. Applying top-k first and then top-p would change p.
+// Compact only large probabilities. This is an exact top-p shortcut when the
+// retained mass covers p: omitted values are strictly below the cutoff. Broad
+// distributions, overflowing candidate lists, and numerically ambiguous
+// boundaries use the original full-vocabulary implementation.
+constexpr int kMtpTopPCapacity = 1024;
+constexpr float kMtpTopPMinProbability = 1e-5f;
+struct FastllmMtpTopPState {
+    int count;
+    float values[kMtpTopPCapacity];
+};
+__global__ void FastllmMtpTopPInit(FastllmMtpTopPState *states, float2 *cuts) {
+    states[blockIdx.x].count = 0;
+    cuts[blockIdx.x] = make_float2(0, 0);
+}
+__global__ void FastllmMtpTopPCompact(const float *probs, FastllmMtpTopPState *states, int vocab) {
+    const int row = blockIdx.y, begin = blockIdx.x * 4096;
+    int count = 0;
+    float values[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        int i = begin + threadIdx.x + j * 256;
+        values[j] = i < vocab ? probs[(size_t)row * vocab + i] : 0;
+        count += values[j] >= kMtpTopPMinProbability;
+    }
+    using Scan = cub::BlockScan<int, 256>;
+    __shared__ typename Scan::TempStorage temp;
+    __shared__ int start;
+    int offset, total;
+    Scan(temp).ExclusiveSum(count, offset, total);
+    if (threadIdx.x == 0) start = atomicAdd(&states[row].count, total);
+    __syncthreads();
+    int position = start + offset;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        if (values[j] >= kMtpTopPMinProbability) {
+            if (position < kMtpTopPCapacity) states[row].values[position] = values[j];
+            ++position;
+        }
+    }
+}
+__global__ void FastllmMtpTopPCut(FastllmMtpTopPState *states, const float *topPs, float2 *cuts) {
+    const int row = blockIdx.x, count = states[row].count;
+    const float p = topPs[row];
+    if (count <= 0 || count > kMtpTopPCapacity || p >= 1) return;
+    using Sort = cub::BlockRadixSort<float, 256, 4>;
+    using Scan = cub::BlockScan<double, 256>;
+    using Reduce = cub::BlockReduce<double, 256>;
+    using Max = cub::BlockReduce<float, 256>;
+    __shared__ union {
+        typename Sort::TempStorage sort;
+        typename Scan::TempStorage scan;
+        typename Reduce::TempStorage reduce;
+        typename Max::TempStorage max;
+    } temp;
+    float values[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int index = threadIdx.x * 4 + i;
+        values[i] = index < count ? states[row].values[index] : 0;
+    }
+    Sort(temp.sort).SortDescending(values);
+    __syncthreads();
+    double subtotal = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) subtotal += values[i];
+    double prefix, total;
+    Scan(temp.scan).ExclusiveSum(subtotal, prefix, total);
+    __syncthreads();
+    // Keep the established float-reduction semantics near a cutoff boundary.
+    constexpr double margin = 2e-6;
+    if (total < double(p) + margin) return;
+    float cutoff = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        double next = prefix + values[i];
+        if (prefix < p && next >= p) cutoff = values[i];
+        prefix = next;
+    }
+    float limit = Max(temp.max).Reduce(cutoff, MaxReduceOp{});
+    __shared__ float threshold;
+    if (threadIdx.x == 0) threshold = limit;
+    __syncthreads();
+    double above = 0, included = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (values[i] > threshold) above += values[i];
+        if (values[i] >= threshold) included += values[i];
+    }
+    double higherMass = Reduce(temp.reduce).Sum(above);
+    __syncthreads();
+    double keptMass = Reduce(temp.reduce).Sum(included);
+    if (threadIdx.x == 0 && threshold > 0 &&
+        fabs(higherMass - p) > margin && fabs(keptMass - p) > margin)
+        cuts[row] = make_float2(threshold, float(1 / keptMass));
+}
+__global__ void FastllmMtpTopPApply(const float *probs, float *output, const float2 *cuts, int vocab) {
+    const int row = blockIdx.y;
+    const float2 cut = cuts[row];
+    if (cut.x <= 0) return;
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < vocab; i += gridDim.x * 256) {
+        float value = probs[(size_t)row * vocab + i];
+        output[(size_t)row * vocab + i] = value >= cut.x ? value * cut.y : 0;
+    }
+}
+
+// Intersect top-k/top-p on the original temperature softmax, matching the
+// ordinary CUDA sampler. Filtering and renormalizing top-k first changes p.
 struct FastllmMtpSamplingWorkspace {
+    const int vocab, capacity;
+    int rows;
     uint8_t *scratch = nullptr;
-    bool own = false;
-    float *a, *b, *temperatures, *topPs;
+    bool own = false, dedicated = false, needTopP = false, needTopK = false;
+    bool uniformTemperature = true;
+    float scalarTemperature = 1.0f;
+    float *a, *bufferA, *bufferB, *temperatures, *topPs;
+    uint64_t *seed;
     int *topKs, *output, *draftIds, *accepted, *emitted;
     bool *valid;
     flashinfer::sampling::RadixRowState *rowStates;
-    explicit FastllmMtpSamplingWorkspace(int rows, int vocab) {
+    float2 *softmaxPartials;
+    int softmaxTiles;
+    FastllmMtpTopPState *topPState = nullptr;
+    float2 *topPCuts = nullptr;
+    explicit FastllmMtpSamplingWorkspace(int rows, int vocab, bool dedicated = false)
+        : vocab(vocab), capacity(rows), rows(rows), dedicated(dedicated) {
         size_t need = 0;
         auto reserve = [&](size_t bytes) {
             size_t offset = need;
@@ -17517,52 +17980,118 @@ struct FastllmMtpSamplingWorkspace {
         };
         size_t ao = reserve((size_t)rows * vocab * sizeof(float));
         size_t bo = reserve((size_t)rows * vocab * sizeof(float));
-        size_t to = reserve(rows * sizeof(float)), ko = reserve(rows * sizeof(int));
-        size_t po = reserve(rows * sizeof(float)), oo = reserve(rows * sizeof(int));
+        // Keep scalar sampling parameters contiguous for a single host upload.
+        size_t to = reserve(rows * (2 * sizeof(float) + sizeof(int)));
+        size_t ko = to + rows * sizeof(float), po = ko + rows * sizeof(int);
+        size_t oo = reserve((size_t)rows * 2 * sizeof(int));
         size_t doff = reserve(rows * sizeof(int)), ac = reserve(rows * sizeof(int));
-        size_t em = reserve(rows * sizeof(int)), va = reserve(rows * sizeof(bool));
+        size_t va = reserve(rows * sizeof(bool));
         size_t rs = reserve(rows * sizeof(flashinfer::sampling::RadixRowState));
+        softmaxTiles = vocab >= 65536 ? (vocab + 4095) / 4096 : 0;
+        size_t sm = reserve((size_t)rows * softmaxTiles * sizeof(float2));
+        size_t so = dedicated ? reserve(sizeof(uint64_t)) : 0;
+        // The exact sparse shortcut is independent of workspace ownership and
+        // softmax tiling. Every row retains the full-vocabulary fallback.
+        const bool compactTopP = vocab >= 65536 && rows <= 65535;
+        size_t tp = compactTopP ? reserve(rows * sizeof(FastllmMtpTopPState)) : 0;
+        size_t tc = compactTopP ? reserve(rows * sizeof(float2)) : 0;
         size_t bytes = 0;
-        scratch = (uint8_t*)FastllmBorrowDequantScratch(need, &bytes, &own);
+        if (dedicated) {
+            if (cudaMalloc(&scratch, need) == cudaSuccess) bytes = need;
+        } else {
+            scratch = (uint8_t*)FastllmBorrowDequantScratch(need, &bytes, &own);
+        }
         if (!scratch || bytes < need) {
             FastllmReleaseDequantScratch(scratch, own);
             scratch = nullptr;
             return;
         }
-        a = (float*)(scratch + ao); b = (float*)(scratch + bo);
+        a = bufferA = (float*)(scratch + ao); bufferB = (float*)(scratch + bo);
+        seed = dedicated ? (uint64_t*)(scratch + so) : nullptr;
         temperatures = (float*)(scratch + to); topKs = (int*)(scratch + ko);
         topPs = (float*)(scratch + po); output = (int*)(scratch + oo);
         draftIds = (int*)(scratch + doff); accepted = (int*)(scratch + ac);
-        emitted = (int*)(scratch + em); valid = (bool*)(scratch + va);
+        emitted = output + rows; valid = (bool*)(scratch + va);
         rowStates = (flashinfer::sampling::RadixRowState*)(scratch + rs);
+        softmaxPartials = (float2*)(scratch + sm);
+        if (compactTopP) {
+            topPState = (FastllmMtpTopPState*)(scratch + tp);
+            topPCuts = (float2*)(scratch + tc);
+        }
     }
-    ~FastllmMtpSamplingWorkspace() { FastllmReleaseDequantScratch(scratch, own); }
-    bool Prepare(float *logits, const float *hostTemperatures,
+    ~FastllmMtpSamplingWorkspace() {
+        if (dedicated) cudaFree(scratch);
+        else FastllmReleaseDequantScratch(scratch, own);
+    }
+    bool UploadParameters(const float *hostTemperatures,
                  const int *hostTopKs, const float *hostTopPs, int rows, int vocab) {
         if (!scratch) return false;
-        std::vector<float> ts(rows), ps(rows);
-        std::vector<int> ks(rows);
-        bool needTopP = false, needTopK = false;
+        static_assert(sizeof(float) == sizeof(uint32_t) && sizeof(int) == sizeof(uint32_t),
+                      "MTP sampling parameter layout requires 32-bit scalars.");
+        if (rows <= 0 || rows > capacity || vocab != this->vocab) return false;
+        std::vector<uint32_t> params((size_t)capacity * 3);
+        needTopP = needTopK = false;
+        uniformTemperature = true;
+        scalarTemperature = hostTemperatures[0];
         for (int i = 0; i < rows; ++i) {
             if (!std::isfinite(hostTemperatures[i]) || hostTemperatures[i] <= 0 ||
                 !std::isfinite(hostTopPs[i]) || hostTopPs[i] <= 0 || hostTopPs[i] > 1)
                 return false;
-            ts[i] = hostTemperatures[i];
-            ps[i] = hostTopPs[i];
-            ks[i] = hostTopKs[i] <= 0 ? vocab : std::min(hostTopKs[i], vocab);
-            needTopP |= ps[i] < 1;
-            needTopK |= ks[i] < vocab;
+            uniformTemperature &= hostTemperatures[i] == scalarTemperature;
+            int topK = hostTopKs[i] <= 0 ? vocab : std::min(hostTopKs[i], vocab);
+            memcpy(&params[i], &hostTemperatures[i], sizeof(float));
+            memcpy(&params[capacity + i], &topK, sizeof(int));
+            memcpy(&params[2 * capacity + i], &hostTopPs[i], sizeof(float));
+            needTopP |= hostTopPs[i] < 1;
+            needTopK |= topK < vocab;
         }
-        FastllmCudaCopyFromHostToDevice(temperatures, ts.data(), rows * sizeof(float));
-        FastllmCudaCopyFromHostToDevice(topKs, ks.data(), rows * sizeof(int));
-        FastllmCudaCopyFromHostToDevice(topPs, ps.data(), rows * sizeof(float));
+        if (dedicated) {
+            FastllmCudaCopyFromHostToDevice(temperatures, params.data(), params.size() * sizeof(uint32_t));
+        } else {
+            // Preserve the ordinary sampler's uniform-temperature fast path.
+            const bool tiled = rows <= 64 && vocab >= 16384;
+            if (!tiled || !uniformTemperature)
+                FastllmCudaCopyFromHostToDevice(temperatures, params.data(), rows * sizeof(float));
+            if (needTopK)
+                FastllmCudaCopyFromHostToDevice(topKs, params.data() + capacity, rows * sizeof(int));
+            if (needTopP)
+                FastllmCudaCopyFromHostToDevice(topPs, params.data() + 2 * capacity, rows * sizeof(float));
+        }
+        return true;
+    }
+    bool Normalize(float *logits, int rows, int vocab) {
+        // A captured graph must always bind the same input/output scratch buffers.
+        a = bufferA;
+        float *b = bufferB;
         cudaStream_t stream = cudaStreamPerThread;
-        FastllmTemperatureSoftmaxKernel<1024><<<rows, 1024, 0, stream>>>(
-            logits, a, temperatures, vocab);
+        if (!dedicated && rows <= 64 && vocab >= 16384) {
+            const int chunks = (vocab + 4095) / 4096;
+            const float *tsDevice = uniformTemperature ? nullptr : temperatures;
+            FastllmTemperatureSoftmaxPartialKernel<256, 4096><<<dim3(chunks, rows), 256, 0, stream>>>(
+                logits, (float2*)b, tsDevice, scalarTemperature, vocab, chunks);
+            FastllmTemperatureSoftmaxNormalizeKernel<256, 4096><<<dim3(chunks, rows), 256, 0, stream>>>(
+                logits, a, (const float2*)b, tsDevice, scalarTemperature, vocab, chunks);
+        } else if (softmaxTiles && rows <= 32) {
+            dim3 grid(softmaxTiles, rows);
+            FastllmMtpSoftmaxPartialKernel<<<grid, 256, 0, stream>>>(
+                logits, temperatures, softmaxPartials, vocab, softmaxTiles);
+            FastllmMtpSoftmaxNormalizeKernel<<<grid, 256, 0, stream>>>(
+                logits, temperatures, softmaxPartials, a, vocab, softmaxTiles);
+        } else {
+            FastllmTemperatureSoftmaxKernel<1024><<<rows, 1024, 0, stream>>>(
+                logits, a, temperatures, vocab);
+        }
         cudaError_t state = cudaGetLastError();
         if (state == cudaSuccess && needTopP) {
+            if (topPState) {
+                FastllmMtpTopPInit<<<rows, 1, 0, stream>>>(topPState, topPCuts);
+                dim3 grid((vocab + 4095) / 4096, rows);
+                FastllmMtpTopPCompact<<<grid, 256, 0, stream>>>(a, topPState, vocab);
+                FastllmMtpTopPCut<<<rows, 256, 0, stream>>>(topPState, topPs, topPCuts);
+                FastllmMtpTopPApply<<<grid, 256, 0, stream>>>(a, b, topPCuts, vocab);
+            }
             state = flashinfer::sampling::TopPRenormProb<float>(
-                a, b, topPs, rows, 1.0f, vocab, stream);
+                a, b, topPs, rows, 1.0f, vocab, stream, topPCuts);
             std::swap(a, b);
         }
         if (state == cudaSuccess && needTopK) {
@@ -17576,11 +18105,75 @@ struct FastllmMtpSamplingWorkspace {
         }
         return state == cudaSuccess;
     }
+    bool Prepare(float *logits, const float *temperatures,
+                 const int *topKs, const float *topPs, int rows, int vocab) {
+        return UploadParameters(temperatures, topKs, topPs, rows, vocab) &&
+               Normalize(logits, rows, vocab);
+    }
 };
+__global__ void FastllmMtpSampleIdToFloat(const int *token, float *output, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) output[i] = (float)token[i];
+}
 uint64_t FastllmMtpSamplingSeed() {
     static thread_local std::mt19937_64 rng(std::random_device{}());
     return rng();
 }
+}
+
+// These buffers are owned by the request, never borrowed from transient dequant
+// scratch. Update the device seed before each replay; the graph must not capture
+// a fixed host RNG seed.
+void *FastllmCudaMtpCreateDraftSampler(int vocab, float temperature, int topK, float topP) {
+    return FastllmCudaMtpCreateDraftSamplerBatch(1, vocab, &temperature, &topK, &topP);
+}
+void *FastllmCudaMtpCreateDraftSamplerBatch(int rows, int vocab,
+        const float *temperatures, const int *topKs, const float *topPs) {
+    if (rows <= 0 || vocab <= 0 || !temperatures || !topKs || !topPs) return nullptr;
+    auto *state = new FastllmMtpSamplingWorkspace(rows, vocab, true);
+    if (!state->UploadParameters(temperatures, topKs, topPs, rows, vocab)) {
+        delete state;
+        return nullptr;
+    }
+    return state;
+}
+bool FastllmCudaMtpDraftSamplerSetParameters(void *sampler, int rows,
+        const float *temperatures, const int *topKs, const float *topPs) {
+    if (!sampler || !temperatures || !topKs || !topPs) return false;
+    auto &ws = *static_cast<FastllmMtpSamplingWorkspace *>(sampler);
+    if (!ws.UploadParameters(temperatures, topKs, topPs, rows, ws.vocab)) return false;
+    ws.rows = rows;
+    return true;
+}
+void FastllmCudaMtpDestroyDraftSampler(void *sampler) {
+    delete static_cast<FastllmMtpSamplingWorkspace *>(sampler);
+}
+bool FastllmCudaMtpDraftSamplerSetSeed(void *sampler) {
+    if (!sampler) return false;
+    auto &ws = *static_cast<FastllmMtpSamplingWorkspace *>(sampler);
+    // FlashInfer uses seed[0], with the row index as the Philox subsequence.
+    const uint64_t seed = FastllmMtpSamplingSeed();
+    return cudaMemcpy(ws.seed, &seed, sizeof(seed), cudaMemcpyHostToDevice) == cudaSuccess;
+}
+bool FastllmCudaMtpDraftSamplerRun(void *sampler, float *logits, float *proposalProbs,
+                                  float *deviceToken) {
+    return FastllmCudaMtpDraftSamplerRunBatch(sampler, logits, proposalProbs, deviceToken, 0);
+}
+bool FastllmCudaMtpDraftSamplerRunBatch(void *sampler, float *logits, float *proposalProbs,
+                                      float *deviceToken, uint64_t offset) {
+    if (!sampler || !logits || !proposalProbs || !deviceToken) return false;
+    auto &ws = *static_cast<FastllmMtpSamplingWorkspace *>(sampler);
+    if (!ws.Normalize(logits, ws.rows, ws.vocab)) return false;
+    cudaStream_t stream = cudaStreamPerThread;
+    cudaError_t result = cudaMemcpyAsync(proposalProbs, ws.a, (size_t)ws.rows * ws.vocab * sizeof(float),
+                                         cudaMemcpyDeviceToDevice, stream);
+    if (result == cudaSuccess)
+        result = flashinfer::sampling::SamplingFromProb<float, int, 1>(
+            proposalProbs, ws.output, ws.valid, nullptr, ws.rows, ws.vocab, true,
+            ws.seed, 0, nullptr, offset, stream);
+    if (result != cudaSuccess) return false;
+    FastllmMtpSampleIdToFloat<<<(ws.rows + 127) / 128, 128, 0, stream>>>(ws.output, deviceToken, ws.rows);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 bool FastllmCudaMtpSampleDraft(float *logits, float *proposalProbs,
@@ -17606,6 +18199,67 @@ bool FastllmCudaMtpSampleDraft(float *logits, float *proposalProbs,
                        [vocabSize](int id) { return id >= 0 && id < vocabSize; });
 }
 
+namespace {
+__global__ void PrepareMtpDeviceSampling(float *temperature, int *topK, float *topP,
+        float t, int k, float p) {
+    *temperature = t; *topK = k; *topP = p;
+}
+__global__ void AdvanceMtpDeviceSampling(uint64_t *offset) { ++*offset; }
+}
+
+bool FastllmCudaMtpSampleDraftDevice(float *logits, float *proposalProbs,
+        float temperature, int topK, float topP, int *output, int vocabSize,
+        fastllm::Data &workspace) {
+    if (!logits || !proposalProbs || !output || vocabSize <= 0 ||
+        !std::isfinite(temperature) || temperature <= 0 ||
+        !std::isfinite(topP) || topP <= 0 || topP > 1) return false;
+    const size_t row = FastllmCudaAlignBytes(size_t(vocabSize) * sizeof(float), 256);
+    const size_t bytes = 2 * row + 512 + FastllmCudaAlignBytes(sizeof(flashinfer::sampling::RadixRowState), 256);
+    if (bytes > INT_MAX) return false;
+    const int device = FastllmCudaGetDevice();
+    if (workspace.dataType != fastllm::INT8 || workspace.dims != std::vector<int>{int(bytes)} ||
+        workspace.dataDevice != fastllm::CUDA || workspace.dataDeviceIds != std::vector<int>{device} || !workspace.cudaData) {
+        if (FastllmCudaGraphIsCapturing()) return false;
+        workspace.dataType = fastllm::INT8; workspace.UpdateUnitSize(); workspace.Resize({int(bytes)});
+        workspace.ToDevice(fastllm::CUDA, {device}, false); workspace.Allocate(false);
+        uint64_t state[2] = {FastllmMtpSamplingSeed(), 0};
+        if (cudaMemcpy(static_cast<uint8_t *>(workspace.cudaData) + 2 * row + 256,
+                state, sizeof(state), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    }
+    auto *base = static_cast<uint8_t *>(workspace.cudaData);
+    float *a = reinterpret_cast<float *>(base), *b = reinterpret_cast<float *>(base + row);
+    auto *t = reinterpret_cast<float *>(base + 2 * row);
+    auto *k = reinterpret_cast<int *>(t + 1);
+    auto *p = t + 2;
+    auto *valid = reinterpret_cast<bool *>(t + 3);
+    auto *seed = reinterpret_cast<uint64_t *>(base + 2 * row + 256);
+    auto *states = reinterpret_cast<flashinfer::sampling::RadixRowState *>(base + 2 * row + 512);
+    topK = topK <= 0 ? vocabSize : std::min(topK, vocabSize);
+    cudaStream_t stream = cudaStreamPerThread;
+    PrepareMtpDeviceSampling<<<1, 1, 0, stream>>>(t, k, p, temperature, topK, topP);
+    FastllmTemperatureSoftmaxKernel<1024><<<1, 1024, 0, stream>>>(logits, a, t, vocabSize);
+    cudaError_t status = cudaGetLastError();
+    if (status == cudaSuccess && topP < 1) {
+        status = flashinfer::sampling::TopPRenormProb<float>(a, b, p, 1, 1.0f, vocabSize, stream);
+        std::swap(a, b);
+    }
+    if (status == cudaSuccess && topK < vocabSize) {
+        status = cudaMemsetAsync(states, 0, sizeof(*states), stream);
+        if (status == cudaSuccess) {
+            status = flashinfer::sampling::RadixTopKRenormProbMultiCTA<float, int>(
+                a, b, k, 1, 0, vocabSize, states, stream);
+            std::swap(a, b);
+        }
+    }
+    if (status == cudaSuccess) status = cudaMemcpyAsync(proposalProbs, a,
+        size_t(vocabSize) * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+    if (status == cudaSuccess) status = flashinfer::sampling::SamplingFromProb<float, int, 1>(
+        proposalProbs, output, valid, nullptr, 1, vocabSize, true, seed, 0, seed + 1, 0, stream);
+    if (status != cudaSuccess) return false;
+    AdvanceMtpDeviceSampling<<<1, 1, 0, stream>>>(seed + 1);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool FastllmCudaMtpRejectionSampling(float *logits, float *proposalProbs,
                                     const float *temperatures, const int *topKs,
                                     const float *topPs, const int *draftTokenIds,
@@ -17621,6 +18275,9 @@ bool FastllmCudaMtpRejectionSampling(float *logits, float *proposalProbs,
     if (!ws.Prepare(logits, temperatures, topKs, topPs, rows, vocabSize)) return false;
     FastllmCudaCopyFromHostToDevice(ws.draftIds, (void*)draftTokenIds,
                                    batch * draftTokens * sizeof(int));
+    if (batch <= 8 && draftTokens <= 8 && vocabSize >= 16384)
+        return FastllmCudaMtpRejectionFromProbabilities(ws.a, proposalProbs,
+            ws.draftIds, output, acceptedDraftTokens, batch, draftTokens, vocabSize);
     cudaStream_t stream = cudaStreamPerThread;
     cudaError_t state = cudaMemsetAsync(ws.accepted, 0, batch * sizeof(int), stream);
     if (state == cudaSuccess)
@@ -17632,11 +18289,13 @@ bool FastllmCudaMtpRejectionSampling(float *logits, float *proposalProbs,
             nullptr, 0, stream);
     }
     if (state != cudaSuccess) return false;
-    FastllmCudaCopyFromDeviceToHost(output, ws.output, rows * sizeof(int));
     // emitted counts the accepted prefix; accepted also counts later positions
     // after the first rejection and must never be used as the commit length.
-    FastllmCudaCopyFromDeviceToHost(acceptedDraftTokens, ws.emitted, batch * sizeof(int));
+    std::vector<int> result(rows + batch);
+    FastllmCudaCopyFromDeviceToHost(result.data(), ws.output, result.size() * sizeof(int));
     DeviceSync();
+    std::copy_n(result.data(), rows, output);
+    std::copy_n(result.data() + rows, batch, acceptedDraftTokens);
     for (int b = 0; b < batch; ++b) {
         int n = acceptedDraftTokens[b];
         if (n < 0 || n > draftTokens) return false;
@@ -22018,7 +22677,7 @@ __global__ void FastllmRecurrentGatedDeltaRuleBatchFromConvBaHalfKernel(
     float bVal = __half2float(__hdiv(__float2half(1.0f), __hadd(__float2half(1.0f), hexp(-bHalfRaw))));
 #endif
     float aRaw = __half2float(baRow[numVHeads + head_idx]);
-    float gStored = __half2float(__float2half_rn(-exp((double)aLog[head_idx]) * softplus(aRaw + dtBias[head_idx])));
+    float gStored = __half2float(__float2half_rn(-exp((double)aLog[head_idx]) * FastllmSoftplus(aRaw + dtBias[head_idx])));
     float gVal = expf(gStored);
 
     half *last_recurrent_state = statePool != nullptr ?
@@ -22094,6 +22753,36 @@ static __device__ __forceinline__ float FastllmGdnDecayState(float state, float 
 static __device__ __forceinline__ float FastllmGdnUpdateState(
         float decayedState, float key, float delta) {
     return __fmaf_rn(key, delta, decayedState);
+}
+
+// Same contract as fastllm::cuda_gdn::Step128<half, true>, but with the
+// rounded-decay arithmetic above. Every single-token GDN path in this file
+// uses that arithmetic, so restore/snapshot replays stay bit-identical to
+// normal decode (an SSD restore must reproduce the uncached output).
+static __device__ __forceinline__ float FastllmGdnStep128(
+        half (&state)[4], const float (&q)[4], const float (&k)[4],
+        float value, float beta, float decay, float qScale) {
+    float decayed[4], sumK = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        decayed[j] = FastllmGdnDecayState(__half2float(state[j]), decay);
+        sumK += decayed[j] * k[j];
+    }
+#pragma unroll
+    for (int offset = 16; offset; offset >>= 1)
+        sumK += __shfl_down_sync(0xffffffff, sumK, offset);
+    float delta = (value - __shfl_sync(0xffffffff, sumK, 0)) * beta;
+    float sumQ = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float updated = FastllmGdnUpdateState(decayed[j], k[j], delta);
+        state[j] = __float2half_rn(updated);
+        sumQ += updated * (q[j] * qScale);
+    }
+#pragma unroll
+    for (int offset = 16; offset; offset >>= 1)
+        sumQ += __shfl_down_sync(0xffffffff, sumQ, offset);
+    return __shfl_sync(0xffffffff, sumQ, 0);
 }
 
 template <int TILE_V, bool EXACT_NORM_128>
@@ -22588,19 +23277,13 @@ __global__ void FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedHalfWa
             const float *qToken = qValues + token * qTokenStride;
             const float *kToken = kValues + token * qTokenStride;
             float gVal = gateValues[token * gateTokenStride + 1];
-            float sumK = 0.0f;
+            float q[4], k[4];
 #pragma unroll
-            for (int j = 0; j < 4; j++) {
-                sumK += FastllmGdnDecayState(__half2float(stateValues[j]), gVal) *
-                        kToken[lane_id + j * 32];
+            for (int j = 0; j < 4; ++j) {
+                q[j] = qToken[lane_id + j * 32]; k[j] = kToken[lane_id + j * 32];
             }
-            for (int offset = 16; offset > 0; offset >>= 1) {
-                sumK += __shfl_down_sync(0xffffffff, sumK, offset);
-            }
-            float delta = (__half2float(convOutput[vOffset + v_col]) -
-                           __shfl_sync(0xffffffff, sumK, 0)) * gateValues[token * gateTokenStride];
-
-            float sumQ = 0.0f;
+            float sumQ = FastllmGdnStep128(stateValues, q, k,
+                __half2float(convOutput[vOffset + v_col]), gateValues[token * gateTokenStride], gVal, qScale);
             half *snapBase = nullptr;
             if (token < numSnaps && snapshotPointers != nullptr) {
                 snapBase = snapshotPointers[batchIndex * numSnaps + token];
@@ -22618,21 +23301,9 @@ __global__ void FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedHalfWa
             }
             half *snap_row = snapBase != nullptr ?
                 snapBase + stateHeadBase + (size_t)v_col * headKDim : nullptr;
+            if (snap_row != nullptr) {
 #pragma unroll
-            for (int j = 0; j < 4; j++) {
-                int channel = lane_id + j * 32;
-                float updated = FastllmGdnUpdateState(
-                    FastllmGdnDecayState(__half2float(stateValues[j]), gVal),
-                    kToken[channel], delta);
-                half updatedHalf = __float2half_rn(updated);
-                stateValues[j] = updatedHalf;
-                if (snap_row != nullptr) {
-                    snap_row[channel] = updatedHalf;
-                }
-                sumQ += updated * (qToken[channel] * qScale);
-            }
-            for (int offset = 16; offset > 0; offset >>= 1) {
-                sumQ += __shfl_down_sync(0xffffffff, sumQ, offset);
+                for (int j = 0; j < 4; ++j) snap_row[lane_id + j * 32] = stateValues[j];
             }
             if (!RESTORE && lane_id == 0) {
                 core_attn_out[outBase + v_col] = __float2half_rn(sumQ);
@@ -25508,4 +26179,72 @@ void FastllmCudaPickOutput(uint8_t *partOutput, uint8_t *output, int rows, int c
         printf("FastllmCudaPickOutput Error: datatype error.\n");
         exit(0);
     }
+}
+
+
+// Compose already captured segments without recapturing model execution.
+// Child graph nodes preserve each segment's internal stream dependencies.
+extern "C" bool FastllmCudaGraphCompose(const void *const *children, int count,
+                                         void **outGraph, void **outExec) {
+    if (!children || count <= 0 || !outGraph || !outExec) return false;
+    *outGraph = nullptr;
+    *outExec = nullptr;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cudaGraphNode_t previous = nullptr;
+    cudaError_t result = cudaGraphCreate(&graph, 0);
+    for (int i = 0; i < count && result == cudaSuccess; ++i) {
+        cudaGraphNode_t next = nullptr;
+        result = cudaGraphAddChildGraphNode(&next, graph,
+            previous ? &previous : nullptr, previous ? 1 : 0,
+            reinterpret_cast<cudaGraph_t>(const_cast<void *>(children[i])));
+        previous = next;
+    }
+    if (result == cudaSuccess) result = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+    if (result != cudaSuccess) {
+        if (exec) cudaGraphExecDestroy(exec);
+        if (graph) cudaGraphDestroy(graph);
+        return false;
+    }
+    *outGraph = graph;
+    *outExec = exec;
+    return true;
+}
+
+// Insert a prepared child at the current stream's exact dependency frontier.
+// The child owns no host callbacks; its caller arms any CPU mailbox at replay.
+bool FastllmCudaGraphAppendChild(const void *child) {
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11030
+    if (!child) return false;
+    cudaStreamCaptureStatus status;
+    cudaGraph_t graph = nullptr;
+    const cudaGraphNode_t *deps = nullptr;
+    size_t count = 0;
+    cudaGraphNode_t node = nullptr;
+    if (FastllmCudaStreamGetCaptureDependencies(cudaStreamPerThread, &status, &graph, &deps, &count) != cudaSuccess ||
+        status != cudaStreamCaptureStatusActive) return false;
+    if (cudaGraphAddChildGraphNode(&node, graph, deps, count,
+            reinterpret_cast<cudaGraph_t>(const_cast<void *>(child))) != cudaSuccess) return false;
+    return FastllmCudaStreamUpdateCaptureDependencies(cudaStreamPerThread, &node, 1,
+        cudaStreamSetCaptureDependencies) == cudaSuccess;
+#else
+    return false;
+#endif
+}
+
+__global__ void FastllmApplyTokenMaskKernel(float *logits, const uint32_t *mask, int vocab) {
+    int token = blockIdx.x * blockDim.x + threadIdx.x;
+    if (token < vocab && !(mask[token / 32] & (uint32_t(1) << (token % 32))))
+        logits[token] = -CUDART_INF_F;
+}
+
+void FastllmCudaApplyTokenMask(float *logits, const uint32_t *mask, int vocab) {
+    static thread_local fastllm::Data storage(fastllm::INT32);
+    storage.ToDevice(fastllm::DataDevice::CUDA, {FastllmCudaGetDevice()}, false);
+    storage.Resize({(vocab + 31) / 32});
+    storage.Allocate(false);
+    FastllmCudaCopyFromHostToDevice(storage.cudaData, const_cast<uint32_t *>(mask), storage.GetBytes());
+    FastllmApplyTokenMaskKernel<<<(vocab + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+        logits, (const uint32_t *)storage.cudaData, vocab);
+    checkCudaErrors("Error applying tool token mask", cudaGetLastError());
 }

@@ -38,6 +38,7 @@ try:
         default_history_dir,
     )
     from .webui_reasoning import split_reasoning
+    from .launcher_agent_models import REASONING_EFFORTS, reasoning_options, with_model_metadata
 except ImportError:
     from code_agent import (
         CODE_EXTENSIONS, CODE_FILENAMES, CodeAgent, SourceFile, is_code_file)
@@ -60,10 +61,10 @@ except ImportError:
         default_history_dir,
     )
     from webui_reasoning import split_reasoning
+    from launcher_agent_models import REASONING_EFFORTS, reasoning_options, with_model_metadata
 
 
 WEB_MODES = {"关闭", "快速搜索", "深度浏览"}
-THINKING_LEVELS = {"关闭", "低", "中", "高"}
 MAX_WORKSPACE_IMAGES = 6
 
 
@@ -329,6 +330,7 @@ class OpenAIModelClient:
         self.model_name = str(model_name or "").strip()
         self.api_key = str(api_key or "")
         self.timeout = max(1.0, float(timeout))
+        self.model_metadata = {}
 
     def _headers(self) -> Dict[str, str]:
         headers = {
@@ -378,6 +380,8 @@ class OpenAIModelClient:
                 if not self.model_name and models:
                     self.model_name = str(models[0].get("id", "")).strip()
                 if self.model_name:
+                    self.model_metadata = next((item for item in models
+                        if item.get("id") == self.model_name), {})
                     return self.model_name
             except Exception as error:
                 last_error = error
@@ -385,21 +389,44 @@ class OpenAIModelClient:
         suffix = f"：{last_error}" if last_error is not None else ""
         raise RuntimeError(f"等待模型 API 就绪超时{suffix}")
 
-    def _thinking_args(self, level: str) -> Dict[str, Any]:
-        level = level if level in THINKING_LEVELS else "中"
-        if level == "关闭":
-            return {"chat_template_kwargs": {"enable_thinking": False}}
+    def _legacy_reasoning_efforts(self) -> Dict[str, str]:
+        # Preserve the meaning of the four labels stored by older WebUI versions.
         identity = self.model_name.lower()
         if any(name in identity for name in ("qwen3.5", "qwen3_5", "qwen3.8", "qwen3_8", "qwen4")):
-            effort = {"低": "low", "中": "medium", "高": "xhigh"}[level]
+            medium, high = "medium", "xhigh"
         elif any(name in identity for name in ("kimi-k3", "kimi_k3", "glm-5", "glm5")):
-            effort = {"低": "low", "中": "high", "高": "max"}[level]
+            medium, high = "high", "max"
         else:
-            effort = {"低": "low", "中": "medium", "高": "high"}[level]
+            medium, high = "medium", "high"
+        return {"关闭": "none", "低": "low", "中": medium, "高": high}
+
+    def reasoning_config(self) -> Dict[str, Any]:
+        service = with_model_metadata({"endpoint": self.base_url.removesuffix("/v1"),
+            "modelName": self.model_name, "modelMetadata": self.model_metadata}, self.api_key)
+        self.model_name = service["modelName"]
+        self.model_metadata = service.get("modelMetadata", {})
+        efforts, default = reasoning_options(service)
+        return {"supported_reasoning_efforts": efforts, "default_reasoning_effort": default,
+                "legacy_reasoning_efforts": self._legacy_reasoning_efforts()}
+
+    def _thinking_args(self, level: str) -> Dict[str, Any]:
+        efforts, default = reasoning_options({"modelMetadata": self.model_metadata})
+        legacy = self._legacy_reasoning_efforts()
+        effort = legacy.get(level, level)
+        if efforts:
+            if effort not in efforts:
+                effort = default
+        else:
+            if level == "default":
+                return {}
+            if level == "关闭":
+                return {"chat_template_kwargs": {"enable_thinking": False}}
+            if effort not in REASONING_EFFORTS:
+                effort = legacy["中"]
         return {
             "reasoning_effort": effort,
             "chat_template_kwargs": {
-                "enable_thinking": True,
+                "enable_thinking": effort != "none",
                 "reasoning_effort": effort,
             },
         }
@@ -568,7 +595,9 @@ class WebUIRuntime:
             timeout=float(getattr(args, "api_timeout", 3600.0)),
         )
         self._generation_controls: Dict[str, GenerationControl] = {}
-        self._generation_controls_lock = threading.Lock()
+        services = getattr(args, "media_services", None)
+        self._generation_controls_lock = services.generation_lock if services else threading.RLock()
+        self._active_generations = services.generation_controls if services else {}
         self._closed = False
         self._pi_agent_lock = threading.Lock()
         self.pi_agent = None
@@ -634,19 +663,20 @@ class WebUIRuntime:
 
     def begin_generation(self, conversation_id: str) -> GenerationControl:
         with self.active_session():
-            if conversation_id in self._generation_controls:
+            if conversation_id in self._active_generations:
                 raise RuntimeError("该会话已有任务正在运行")
             control = GenerationControl()
             self._generation_controls[conversation_id] = control
+            self._active_generations[conversation_id] = control
             return control
 
     def is_generating(self, conversation_id: str) -> bool:
         with self._generation_controls_lock:
-            return conversation_id in self._generation_controls
+            return conversation_id in self._active_generations
 
     def cancel_generation(self, conversation_id: str) -> bool:
         with self._generation_controls_lock:
-            control = self._generation_controls.get(conversation_id)
+            control = self._active_generations.get(conversation_id)
         if control is None:
             return False
         control.cancel()
@@ -669,6 +699,8 @@ class WebUIRuntime:
         with self._generation_controls_lock:
             if self._generation_controls.get(conversation_id) is control:
                 self._generation_controls.pop(conversation_id, None)
+            if self._active_generations.get(conversation_id) is control:
+                self._active_generations.pop(conversation_id, None)
 
     def managed_generation(
         self,
@@ -799,7 +831,7 @@ class WebUIRuntime:
             max_tokens = requested if requested > 0 else -1
         return {
             "max_tokens": max_tokens,
-            "thinking_level": str(settings.get("thinking_level", "中")),
+            "thinking_level": str(settings.get("thinking_level", "default")),
             "temperature": min(
                 2.0, max(0.0, float(settings.get("temperature", 1.0)))),
             "top_p": min(
@@ -960,12 +992,9 @@ class WebUIRuntime:
 
     @staticmethod
     def _pi_thinking_level(settings: Dict[str, Any]) -> str:
-        return {
-            "关闭": "off",
-            "低": "low",
-            "中": "medium",
-            "高": "high",
-        }.get(str(settings.get("thinking_level", "中")), "medium")
+        level = str(settings.get("thinking_level", "default"))
+        return {"关闭": "off", "低": "low", "中": "medium", "高": "high",
+                "none": "off", "default": "off"}.get(level, level)
 
     @staticmethod
     def _pi_prompt(
@@ -1122,6 +1151,7 @@ class WebUIRuntime:
         control: Optional[GenerationControl] = None,
         working_directory: Optional[str] = None,
         tool_calls_out: Optional[List[Dict[str, Any]]] = None,
+        media_download=None,
     ):
         control = control or GenerationControl()
         content = ""
@@ -1179,8 +1209,15 @@ class WebUIRuntime:
             stream_args["working_directory"] = working_directory
         stream_args["cancel_event"] = control.event
         control.check()
-        stream = self._get_pi_agent().stream(**stream_args)
+        bridge = None
+        stream = None
         try:
+            services = getattr(self.args, "media_services", None)
+            if working_directory is not None and services is not None:
+                from .media_agent import GenerationBridge
+                bridge = GenerationBridge(services, on_download=media_download)
+                stream_args["system_prompt"] += bridge.instructions()
+            stream = self._get_pi_agent().stream(**stream_args)
             for event in stream:
                 control.check(
                     content=content,
@@ -1306,6 +1343,8 @@ class WebUIRuntime:
             close = getattr(stream, "close", None)
             if callable(close):
                 close()
+            if bridge is not None:
+                bridge.close(cancel=control.cancelled)
         finish_running_tools("cancelled" if control.cancelled else "done")
         control.check(
             content=content,
@@ -1663,6 +1702,10 @@ class WebUIRuntime:
         tool_calls: List[Dict[str, Any]] = []
         web_sources: List[Dict[str, Any]] = []
         attachment_sources: List[Dict[str, Any]] = []
+        generated_media = []
+        def save_generated_media(name, data):
+            generated_media.append(self.store.save_upload(
+                conversation_id, _Upload(name, "video/mp4", data)))
         assistant_message: Dict[str, Any]
         try:
             normalized = self.normalize_agent_settings(settings)
@@ -1742,6 +1785,7 @@ class WebUIRuntime:
                     control=control,
                     working_directory=str(workspace),
                     tool_calls_out=tool_calls,
+                    media_download=save_generated_media,
                 )
             )
             if not content and reasoning:
@@ -1776,6 +1820,8 @@ class WebUIRuntime:
             }
             yield _json_line({"type": "error", "message": str(error)})
 
+        if generated_media:
+            assistant_message["attachments"] = generated_media
         yield self._finish_generation(
             conversation_id, messages, settings, title, assistant_message)
 
@@ -2405,6 +2451,7 @@ def create_app(args: argparse.Namespace):
     @app.get("/api/config")
     def config():
         return {
+            **runtime.api_client.reasoning_config(),
             "title": getattr(args, "title", "FastLLM"),
             "model": (
                 runtime.api_client.model_name

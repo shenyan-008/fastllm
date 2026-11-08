@@ -6,11 +6,13 @@
 #define FASTLLM_QWEN4_EXP_H
 
 #include "qwen3_next.h"
+#include "utils/execution_mode.h"
 #include "devices/disk/diskdevice.h"
 
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -20,39 +22,31 @@
 
 namespace fastllm {
     class CudaChunkedPrefillPipeline;
+    class HybridMoePeerRuntime;
+    struct HybridMoeRemoteWorkspace;
     class Qwen4ExpModel : public Qwen3NextModel {
     public:
         Qwen4ExpModel();
         ~Qwen4ExpModel() override;
 
         void InitParams() override;
-        ModelContextSpec GetContextSpec() const override {
-            // Only a shrink-only admission limit is supported by this layout.
-            return {false, true, "text_config."};
-        }
         bool RetainCudaWorkspace() const override;
-
-        void OnWeightsCreated(const std::set<std::string> &names) override;
-        int GetWeightLoadPriority(const std::string &name,
-            const std::vector<std::pair<std::string, DataType>> &mapped) const override;
-        bool ShouldLoadWeightSeriallyBeforeOthers(const std::string &name,
-            const std::vector<std::pair<std::string, DataType>> &mapped) const override;
-        void OnWeightLoadGroupStarted(const std::set<std::string> &names) override;
-        void OnWeightLoadGroupFinished() override;
-        bool WantsChunkedWeight(const std::string &name) const override;
-        std::string ChunkedWeightPair(const std::string &name) const override;
-        uint64_t ChunkedWeightBytes(const std::string &name,
-                                    uint64_t totalBytes) const override;
-        bool ConsumeWeightChunk(const std::string &name,
-                const std::vector<uint64_t> &shape, const std::string &dtype,
-                uint64_t offset, const uint8_t *bytes, size_t byteCount) override;
-        void FinishChunkedWeight(const std::string &name) override;
+        ExecutionMode GetExecutionMode() const { return executionMode; }
+        void ConfigureKvMem(const KvMemConfig &config) override;
+        bool SupportsKvMem() const override { return executionMode == ExecutionMode::Hybrid; }
+        void ValidateKvMemModel(const KvMemConfig &config) const override;
 
         std::map<std::string, std::vector<std::pair<std::string, DataType>>>
         GetTensorMap(const std::vector<std::string> &tensorNames) override;
         void OnWeightLoaded(const std::string &weightName,
                             const std::set<std::string> &finishedWeightNames) override;
         void OnModelWeightsLoaded() override;
+        int GetWeightLoadPriority(const std::string &tensorName,
+                const std::vector<std::pair<std::string, DataType>> &mappedWeights) const override;
+        bool ShouldLoadWeightSeriallyBeforeOthers(const std::string &tensorName,
+                const std::vector<std::pair<std::string, DataType>> &mappedWeights) const override;
+        void OnWeightLoadGroupStarted(const std::set<std::string> &weightNames) override;
+        void OnWeightLoadGroupFinished() override;
         bool ShouldDelaySpecialWeightNumaRegistration(
                 const std::string &weightName) const override;
         bool ShouldDelaySpecialWeightCudaMove(
@@ -111,107 +105,51 @@ namespace fastllm {
         friend struct Qwen4GGUFTestAccess;
         struct PrefixSnapshot;
         struct DecodeCudaGraphState;
+        struct DecodeGraphExecution;
+        struct DecodeGraphPolicy { bool hybridDense = false; bool eligible = false; };
+        bool UseFullHybridGraph() const;
+        DecodeGraphPolicy GpuDecodeGraphPolicy() const;
+        DecodeGraphPolicy HybridDecodeGraphPolicy(const Data &hiddenStates, bool mtpTargetGraph);
         struct PleStagingState;
         struct MtpDraftCudaGraphState;
         struct QsaHostMirrorTransfer;
         struct ServingCache;
         struct MtpRuntimeState;
+        struct HybridTpState;
         struct ThreadTpState;
+        struct DecodeServingSlot;
+        struct RequestState;
+        struct PrefillStageContext;
+        std::map<const Data *, std::unique_ptr<DecodeServingSlot>> decodeServingSlots;
+        std::unique_ptr<DecodeServingSlot> idleDecodeServingSlot;
+        std::mutex decodeServingMutex;
+        void ReleaseDecodeServingSlot(std::unique_ptr<DecodeServingSlot> &slot);
+        void RemoveDecodeServingRequest(const Data *key, bool reusable);
+        void ResetDecodeServingState(RequestState &state, bool freezeGraphs = false);
+        bool WithDecodeServingCache(std::vector<std::pair<Data, Data>> &cache,
+                const std::function<bool(std::vector<std::pair<Data, Data>> &)> &forward);
+        std::vector<int> ForwardBatchInternal(
+                int batch, const Data &inputIds, const Data &attentionMask,
+                const Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+                const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
+                std::vector<std::vector<float> *> *retLogits,
+                PrefillStageContext *prefill = nullptr);
         std::unique_ptr<ThreadTpState> threadTpState;
-        // Non-null only for the PP2 root. Stage 0 remains in threadTpState;
-        // stage 1 owns an independent worker/NCCL group and rank models.
-        std::unique_ptr<ThreadTpState> pipelineStage1;
-        std::mutex pipelineForwardMutex;
         ThreadTpState *threadTpOwner = nullptr;
         int threadTpRank = -1;
-        int stageId = 0;
-        int stageBegin = 0;
-        int stageEnd = 48;
-        // Set only for the PP2 serial handoff.  The pointers are borrowed for
-        // one worker call and never outlive the parent ForwardThreadTp frame.
-        bool pipelineStageActive = false;
-        const Data *pipelineInputHidden = nullptr;
-        Data *pipelineOutputHidden = nullptr;
-        static GenerationConfig BuildWarmupGenerationConfig(
-                int length, int decodeSteps, bool sampling, bool requireTpMtp) {
-            GenerationConfig config;
-            config.input_token_length = length;
-            config.output_token_limit = decodeSteps + 1;
-            // Required PP2 MTP cannot fall back to the ordinary TP sampler.
-            // Warm both prompt shapes with the same supported greedy profile.
-            if (sampling && !requireTpMtp) {
-                config.do_sample = true;
-                config.top_k = 10;
-                config.top_p = 0.8f;
-            }
-            return config;
-        }
-        static void ApplyStreamingNormOffset(const std::string &name, Data &data) {
-            // Match PrepareWeights before rank tensors borrow/upload sources.
-            // GDN linear_attn.norm stores absolute weights and must stay intact.
-            const bool offsetNorm =
-                name.find(".hc_norm.weight") != std::string::npos ||
-                name.find(".q_norm.weight") != std::string::npos ||
-                name.find(".k_norm.weight") != std::string::npos ||
-                name.find(".q_layernorm.weight") != std::string::npos ||
-                name.find(".k_layernorm.weight") != std::string::npos ||
-                name == "mtp.pre_fc_norm_embedding.weight" ||
-                name == "mtp.pre_fc_norm_hidden.weight" ||
-                name.find(".ple.norm_key.weight") != std::string::npos ||
-                name.find(".ple.norm_query.weight") != std::string::npos ||
-                name.find(".ple.norm_conv.weight") != std::string::npos;
-            if (!offsetNorm || data.dims.empty() || data.isGGUFData) return;
-            data.ToDevice(DataDevice::CPU);
-            ToDataType(data, DataType::FLOAT32);
-            float *values = reinterpret_cast<float *>(data.cpuData);
-            for (uint64_t i = 0; i < data.Count(0); ++i) values[i] += 1.0f;
-        }
-        static void BuildPipelineVerificationInputs(
-                const std::vector<int> &tokens,
-                const std::vector<int> &positions,
-                Data &ids, Data &positionIds) {
-            const std::vector<float> tokenValues(tokens.begin(), tokens.end());
-            const std::vector<float> positionValues(positions.begin(), positions.end());
-            // Data's assignment aliases its allocation. Copy owned payloads
-            // before the temporaries die, since both buffers survive across
-            // stage workers and rejection/commit callbacks.
-            ids.CopyFrom(Data(DataType::FLOAT32,
-                {1, static_cast<int>(tokens.size())}, tokenValues));
-            positionIds.CopyFrom(Data(DataType::FLOAT32,
-                {1, static_cast<int>(positions.size())}, positionValues));
-        }
-        bool streamingTpLoad = false;
-        // GGUF rows must be restored before either PP stage splits/uploads
-        // them. Keep their CPU payloads through OnModelWeightsLoaded.
-        bool deferredGgufPipelineLoad = false;
-        bool HasGgufWeightStorage() const;
-        int streamingTpGroup = -1;
-        std::set<std::string> streamingTpNames;
-        std::vector<std::shared_ptr<Data>> pendingMtpGateChunk;
-        int pendingMtpGateStart = -1;
-        int pendingMtpGateCount = 0;
-        std::vector<std::shared_ptr<Data>> pendingMtpDownChunk;
-        int pendingMtpDownStart = -1;
-        int pendingMtpDownCount = 0;
-        void PrepareThreadTpRanks(ThreadTpState *state = nullptr);
-        void PrepareThreadTpWeights(const std::vector<std::string> &names,
-                                    ThreadTpState *state = nullptr);
         void InitThreadTp();
         int StreamingThreadTpExpertLayer(const std::string &weightName) const;
         int StreamingThreadTpReplicaLayer(const std::string &weightName) const;
+        bool IsStreamingHybridBackboneWeight(const std::string &weightName) const;
+        bool loadingHybridBackbone = false;
+        void FinishHybridBackboneLoad();
+        int SplitThreadTpWeight(const std::string &name, Data &source);
+        void StreamHybridThreadTpWeight(const std::string &name, Data &source);
         void PrepareThreadTp();
         void ThreadTpAllReduce(Data &data);
         bool ThreadTpAllTrue(bool value);
-        void RemoveThreadTpRequest(const Data *key);
+        void RemoveThreadTpRequest(const Data *key, bool completed = false);
         std::vector<int> ForwardThreadTp(
-                int batch, const Data &inputIds, const Data &attentionMask,
-                const Data &positionIds,
-                std::vector<std::pair<Data, Data>> &pastKeyValues,
-                const GenerationConfig &generationConfig,
-                const LastTokensManager &lastTokens,
-                std::vector<std::vector<float> *> *logits,
-                const Data *precomputedEmbedding = nullptr);
-        std::vector<int> ForwardPipelineSerial(
                 int batch, const Data &inputIds, const Data &attentionMask,
                 const Data &positionIds,
                 std::vector<std::pair<Data, Data>> &pastKeyValues,
@@ -221,6 +159,8 @@ namespace fastllm {
                 const Data *precomputedEmbedding = nullptr);
 
         struct RequestState {
+            bool reusableGraphRequest = false;
+            bool decodeGraphsFrozen = false;
             // Keep the model's preallocated pools alive while this request uses them.
             std::shared_ptr<ServingCache> servingCache;
             std::shared_ptr<PleStagingState> pleStaging;
@@ -282,8 +222,9 @@ namespace fastllm {
 #ifdef USE_CUDA
         std::unique_ptr<CudaChunkedPrefillPipeline> prefillPipeline;
 #ifndef USE_ROCM
-        struct PipelineMoeState;
-        std::unique_ptr<PipelineMoeState> pipelineMoe;
+        using HybridPeerState = HybridMoePeerRuntime;
+        std::unique_ptr<HybridPeerState> hybridPeer;
+        bool hybridOwnedPp = false;
         bool TryRunPipelineMoe(int layer, const Data &input, const Data &index,
                 const Data &score, Data &output, std::vector<Data *> &moeWeights,
                 const std::function<void()> &sharedExpert, Data **deferredPeer, bool preparedReadback);
@@ -297,6 +238,9 @@ namespace fastllm {
                                     std::shared_ptr<PagedCacheManager>>;
             std::vector<Pools> layers;
             Pools mtp;
+            // KVMem admits one request. Retain its pinned backing and bounded
+            // device allocation after warmup; each new request resets the map.
+            std::map<int, std::shared_ptr<KvMemCache>> kvMemStorage;
             // One warmup allocation per layer, moved into the first request
             // that needs it. Mutable QSA history is never shared by requests.
             std::map<int, std::shared_ptr<QsaHostMirrorTransfer>> qsaHostMirrors;
@@ -304,6 +248,12 @@ namespace fastllm {
         std::shared_ptr<ServingCache> servingCache;
         void ClearWarmupCache(std::vector<std::pair<Data, Data>> &cache);
         void ReserveServingCache(std::vector<std::pair<Data, Data>> &warmupCache);
+        void PrepareHybridKvMemCache(int layer, const Data &key, int heads,
+                                    Data &pastKey, Data &pastValue);
+        size_t RetainHybridKvMemStorage(const std::vector<std::pair<Data, Data>> &cache,
+                                      const std::shared_ptr<KvMemCache> &mtp,
+                                      ServingCache &reserved) const;
+        void FinishHybridKvMemWarmup();
         void AcquireServingCache(std::vector<std::pair<Data, Data>> &cache,
                                  RequestState &state, int appendTokens = 1);
         std::shared_ptr<QsaHostMirrorTransfer> &GetQsaHostMirror(
@@ -498,11 +448,16 @@ namespace fastllm {
         // the generated token stream exact.  A packed FP8 copy cuts the three
         // bandwidth-bound draft head scans in half on supported CUDA models.
         Data mtpDraftLmHeadWeight;
+        Data mtpDraftSubsetHead;
+        std::vector<int> mtpDraftSubsetIds;
+        int mtpDraftSubsetOffset = 0;
+        bool mtpDraftSubsetAttempted = false;
         bool mtpDraftLmHeadReady = false;
         bool mtpDraftLmHeadAttempted = false;
 
         void PrepareWeights();
         void PrepareMtpDraftLmHeadWeight();
+        void PrepareMtpDraftSubsetHead();
         bool IsLinearAttentionLayer(int layer) const;
         void PrepareVision();
         void ApplyVisionRotary(Data &input, const Data &posX,
@@ -552,7 +507,13 @@ namespace fastllm {
                     RequestState &state, Data &output,
                     const std::vector<int> *hostInputTokens = nullptr,
                     const DiskEmbeddingRowReader::Ticket *prefetched = nullptr,
-                    Data *normalizedCapture = nullptr);
+                    Data *normalizedCapture = nullptr, Data *preparedEmbedding = nullptr);
+        void PreparePLEEmbedding(const Data &hyperInput, const Data &inputIds,
+            RequestState &state, Data &embedding, const std::vector<int> *hostInputTokens,
+            const DiskEmbeddingRowReader::Ticket *prefetched);
+        void RunPLEProjection(Data &embedding, const Data &hyperInput,
+            RequestState &state, Data &output, Data *normalizedCapture = nullptr,
+            bool stableHistory = false);
         bool TryCommitPLEPrefix(RequestState &state, const Data &normalized,
                                 const std::vector<int> &tokens, int count);
         void RunThreadTpPLE(const Data &hyperInput, const Data &inputIds,
@@ -578,6 +539,17 @@ namespace fastllm {
                               RequestState &state, Data &output,
                               Data *qsaRawKeyCapture = nullptr,
                               int decodeReserveTokens = 0);
+#ifdef USE_CUDA
+        // Shared by target decode/verification and the MTP draft. Storage
+        // preparation never commits a token; graph replay owns all GPU work.
+        bool PrepareFullAttentionGraphStorage(int layer, Data &pastKey, Data &pastValue,
+            RequestState &requestState, int sequence, int device,
+            TargetVerificationCapture *verificationCapture, std::vector<uint64_t> &signature);
+        bool RunFullAttentionGraph(int layer, const std::string &attention, const Data &input,
+            Data &pastKey, Data &pastValue, RequestState &requestState,
+            DecodeCudaGraphState *graphState, int device, int sparseWidth, bool dense,
+            bool verification, TargetVerificationCapture *capture, Data &output);
+#endif
         void RunFullAttentionWithPrefix(
                               int stateLayer,
                               const std::string &attentionPrefix,
@@ -596,29 +568,51 @@ namespace fastllm {
                                 Data *alphaCapture = nullptr,
                                 Data *betaCapture = nullptr,
                                 Data *recurrentStateOutput = nullptr);
-        struct MoEGpuInputs {
-            Data index, score, sharedOutput;
-            Data *outputTarget = nullptr;
+        struct MoEExecutionPlan {
+            ExecutionMode backend = ExecutionMode::Cpu;
+            int deviceLayer = 0;
+            std::string mlpPrefix;
+            // Borrow the original tables: caches key on their data() addresses.
+            // Device shards and quantization remain in Data; graph capability
+            // is checked for the current shape, format and TP configuration.
+            std::vector<Data *> *weights = nullptr, *bias = nullptr;
+        };
+        std::vector<MoEExecutionPlan> targetMoePlans;
+        MoEExecutionPlan draftMoePlan;
+        void PrepareMoEExecutionPlans();
+
+        struct MoEResult {
+            Data sharedOutput;
+            // The backend has queued the peer completion wait on the consumer
+            // stream. Consume this borrowed result before the next expert call
+            // reuses the peer buffer; only the graph boundary performs the join.
             Data *peerOutput = nullptr;
             bool sharedDeferred = false;
+            void Reset() { peerOutput = nullptr; sharedDeferred = false; }
+            int JoinMask() const { return int(sharedDeferred) + 2 * int(peerOutput != nullptr); }
+        };
+        struct MoEPrepared {
+            Data index, score;
+            MoEResult result;
+#ifdef USE_CUDA
+            std::shared_ptr<HybridMoeRemoteWorkspace> remote;
+#endif
+            // Optional stable, graph-owned destination; never owned here.
+            Data *outputTarget = nullptr;
             bool readbackPrepared = false;
         };
         void SelectMoEExperts(Data &routerLogits, Data &index, Data &score);
         void RunSharedExpert(const std::string &mlp, Data &input,
                              Data &gateUp, Data &hidden, Data &gate, Data &output);
-        void PrepareMoERouting(int layer, const Data &input, MoEGpuInputs &prepared);
+        void PrepareMoERouting(int layer, const Data &input, MoEPrepared &prepared);
         void RunMoE(int layer, const Data &input, Data &output,
                    bool reduceOutput = true, PrefillStageContext *prefill = nullptr,
-                   MoEGpuInputs *prepared = nullptr,
+                   MoEPrepared *prepared = nullptr,
                    const std::function<void()> &sharedGraph = {});
-        void RunMoEWithPrefix(int deviceLayer,
-                              const std::string &mlpPrefix,
-                              std::vector<Data *> &moeWeights,
-                              std::vector<Data *> &moeBiass,
-                              const Data &input, Data &output,
-                              bool reduceOutput = true, PrefillStageContext *prefill = nullptr,
-                              MoEGpuInputs *prepared = nullptr,
-                              const std::function<void()> &sharedGraph = {});
+        void RunMoE(const MoEExecutionPlan &plan, const Data &input, Data &output,
+                    bool reduceOutput = true, PrefillStageContext *prefill = nullptr,
+                    MoEPrepared *prepared = nullptr,
+                    const std::function<void()> &sharedGraph = {});
 
         bool HasMtpWeights() const;
         bool MtpSupportsGenerationConfig(
@@ -627,6 +621,14 @@ namespace fastllm {
             const MtpRuntimeState &source, int cachedLen) const;
         std::shared_ptr<MtpRuntimeState> CloneMtpPrefixState(
             const MtpRuntimeState &source, int cachedLen) const;
+#ifdef USE_CUDA
+        int SampleMtpDraftLogits(MtpRuntimeState &state, const Data &logits,
+            bool deviceSampling, int sampledTokenOffset);
+        bool TryRunMtpDraftFullGraph(MtpRuntimeState &state, const Data &targetHidden,
+            const Data &inputEmbeds, const Data &positions, int segmentKey, bool deviceSampling,
+            Data *sampledTokenIds, Data *sampledTokenValues, int sampledTokenOffset,
+            Data *nextMultiHidden, float *topProbability, int &token);
+#endif
         int RunMtpDraft(MtpRuntimeState &state,
                         const Data &targetHiddenStates,
                         const std::vector<int> &inputTokens,
@@ -637,7 +639,8 @@ namespace fastllm {
                         Data *sampledTokenIds = nullptr,
                         Data *sampledTokenValues = nullptr,
                         int sampledTokenOffset = 0,
-                        float *topProbability = nullptr);
+                        float *topProbability = nullptr,
+                        std::mutex *embeddingMutex = nullptr);
         void CaptureRequestRuntimeCheckpoint(
             RequestState &state,
             const std::map<int, int> &qsaLengths,
@@ -664,6 +667,68 @@ namespace fastllm {
             RequestState &state,
             const TargetRuntimeCheckpoint &checkpoint,
             TargetVerificationCapture &capture);
+        struct ForwardState;
+        struct ForwardWorkspace;
+        ExecutionMode executionMode = ExecutionMode::Cpu;
+        void InitExecutionMode();
+        void PrepareForward(ForwardWorkspace &);
+        int BeginForwardLayer(ForwardWorkspace &, int &layer);
+        void EndForwardLayer(ForwardWorkspace &, int layer);
+        std::vector<int> FinishForward(ForwardWorkspace &);
+        struct HybridExecutionScope;
+        struct DraftGraphPolicy {
+            bool device = false, tp = false, hybrid = false, placementCompatible = false;
+        };
+        DraftGraphPolicy GpuDraftGraphPolicy(int sequence) const;
+        DraftGraphPolicy HybridDraftGraphPolicy(int sequence);
+        std::vector<std::vector<int>> HybridWorkerCpuSets(const std::vector<int> &devices) const;
+        void PrefetchHybridExperts(const Data &inputIds, bool pipelinedPrefill, int layer, int endLayer);
+        void PrepareHybridExperts(bool hasMtpWeights);
+        std::vector<int> ForwardGpu(
+            int batch,
+            const Data &inputIds,
+            const Data &attentionMask,
+            const Data &positionIds,
+            std::vector<std::pair<Data, Data>> &pastKeyValues,
+            const GenerationConfig &generationConfig,
+            const LastTokensManager &lastTokens,
+            std::vector<std::vector<float> *> *retLogits,
+            Data *targetMultiHidden,
+            std::vector<int> *allVerificationTokens,
+            std::vector<unsigned char> *verificationAccepted,
+            TargetVerificationCapture *verificationCapture,
+            bool recordPrefixSnapshot,
+            bool allowDecodeCudaGraph,
+            bool decodeEquivalentGdn,
+            const std::vector<int> *hostInputTokens,
+            bool materializeCausalMaskOnGraphFallback,
+            const Data *precomputedEmbedding, PrefillStageContext *prefill);
+        std::vector<int> ForwardHybrid(
+            int batch,
+            const Data &inputIds,
+            const Data &attentionMask,
+            const Data &positionIds,
+            std::vector<std::pair<Data, Data>> &pastKeyValues,
+            const GenerationConfig &generationConfig,
+            const LastTokensManager &lastTokens,
+            std::vector<std::vector<float> *> *retLogits,
+            Data *targetMultiHidden,
+            std::vector<int> *allVerificationTokens,
+            std::vector<unsigned char> *verificationAccepted,
+            TargetVerificationCapture *verificationCapture,
+            bool recordPrefixSnapshot,
+            bool allowDecodeCudaGraph,
+            bool decodeEquivalentGdn,
+            const std::vector<int> *hostInputTokens,
+            bool materializeCausalMaskOnGraphFallback,
+            const Data *precomputedEmbedding, PrefillStageContext *prefill);
+        void RunGpuMoE(const MoEExecutionPlan &plan,
+            const Data &input, Data &output, bool reduceOutput, PrefillStageContext *prefill,
+            MoEPrepared *prepared, const std::function<void()> &sharedGraph);
+        void RunHybridMoE(const MoEExecutionPlan &plan,
+            const Data &input, Data &output, bool reduceOutput, PrefillStageContext *prefill,
+            MoEPrepared *prepared, const std::function<void()> &sharedGraph);
+
         std::vector<int> ForwardTarget(
             int batch,
             const Data &inputIds,
@@ -689,6 +754,7 @@ namespace fastllm {
             Data &hiddenStates,
             std::vector<std::pair<Data, Data>> &pastKeyValues);
         bool TryRunDecodeCudaGraphBackbone(
+            ExecutionMode graphMode,
             int graphStartLayer,
             bool startBeforeAttention,
             const Data &hiddenStates,
@@ -702,7 +768,7 @@ namespace fastllm {
             Data &logits,
             Data *targetMultiHidden,
             TargetVerificationCapture *verificationCapture,
-            int graphEndLayer = -1, Data *stageOutput = nullptr);
+            int graphEndLayer = -1, Data *stageOutput = nullptr, Data *pleEmbedding = nullptr);
 
         std::shared_ptr<PrefixSnapshot> FindPrefixSnapshotLocked(
             const std::vector<int> &tokens, int maxCachedLen,

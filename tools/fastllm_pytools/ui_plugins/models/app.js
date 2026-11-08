@@ -5,7 +5,28 @@ import {
 } from "../../assets/app.js";
 
 let profileRenderSignature = "";
-let folderPickerTarget = null, folderPickerDirectoriesOnly = false;
+let gpuInventoryPromise;
+function renderGpuChoices() {
+  gpuInventoryPromise ||= request("/api/hardware").catch(() => ({gpus: []}));
+  gpuInventoryPromise.then(report => {
+    const root = document.getElementById("gpu-choices");
+    const input = elements.launchForm.querySelector('[data-field="visible_gpus"]');
+    const selected = input.value.split(",").map(value => value.trim());
+    root.replaceChildren(...(report.gpus || []).map(gpu => {
+      const label = document.createElement("label"), checkbox = document.createElement("input");
+      checkbox.type = "checkbox"; checkbox.value = String(gpu.index);
+      checkbox.checked = selected.includes(checkbox.value) || selected.includes(gpu.uuid);
+      checkbox.onchange = () => {
+        input.value = [...root.querySelectorAll("input:checked")].map(node => node.value).join(",");
+        input.dispatchEvent(new Event("change", {bubbles: true}));
+      };
+      const text = document.createElement("span");
+      text.textContent = `GPU ${gpu.index} · ${gpu.name}`;
+      label.append(checkbox, text); return label;
+    }));
+  });
+}
+let folderPickerTarget = null, folderPickerDirectoriesOnly = false, folderPickerFileExtension = "";
 const AUTOMATIC_CONFIGURATION_DEFAULTS = Object.freeze({
   device: "auto",
   cuda_device_id: "0",
@@ -13,6 +34,12 @@ const AUTOMATIC_CONFIGURATION_DEFAULTS = Object.freeze({
   cudapp: "2",
   threads: "auto",
   gpu_mem_ratio: "0.9",
+  auto_gpu_memory_limit: "",
+  auto_host_memory_limit: "",
+  auto_gpu_mem_ratio: "",
+  force_ddr_limit: "",
+  auto_max_batch: "",
+  auto_chunked_prefill_size: "",
   low_gpu_mem: false,
   max_batch: "auto",
   max_context_length: "auto",
@@ -30,7 +57,8 @@ const AUTOMATIC_CONFIGURATION_DEFAULTS = Object.freeze({
   mtp: "auto",
   draft_tokens: "auto"
 });
-const AUTOMATIC_CONFIGURATION_FIELDS = new Set(Object.keys(AUTOMATIC_CONFIGURATION_DEFAULTS));
+const EXTERNAL_DRAFT_FIELDS = new Set(["use_external_draft", "speculative_algorithm", "speculative_draft_model_path", "mtp", "draft_tokens", "draft_threshold"]);
+const AUTOMATIC_CONFIGURATION_FIELDS = new Set([...Object.keys(AUTOMATIC_CONFIGURATION_DEFAULTS), ...EXTERNAL_DRAFT_FIELDS]);
 function resetProfileSearch() {
   state.profileQuery = "";
   elements.profileSearch.value = "";
@@ -41,7 +69,25 @@ function cloneConfig(config) {
 }
 
 function fillForm(config) {
+  // Old presets already contain concrete settings; reopen them as custom.
+  if (["long_context", "high_concurrency"].includes(config?.config_mode)) {
+    config = { ...config, config_mode: "custom" };
+  }
+  // Preserve legacy cap semantics instead of turning them into forced budgets.
+  if (config?.config_mode === "auto") {
+    const limits = ["auto_gpu_memory_limit", "auto_host_memory_limit"]
+      .filter((field) => config[field] && config[field] !== "auto")
+      .map((field) => `--${field} ${JSON.stringify(config[field])}`);
+    config = { ...config, extra_args: [...limits, config.extra_args].filter(Boolean).join(" ") };
+  }
+  config = {...config, use_external_draft: config?.use_external_draft ??
+    (config?.config_mode !== "auto" && Boolean(config?.speculative_draft_model_path))};
+  if (config.use_external_draft) {
+    config = {...config, mtp: "auto", draft_tokens:
+      Number(config.draft_tokens) > 0 ? config.draft_tokens : Number(config.mtp) > 0 ? config.mtp : "auto"};
+  }
   state.speculativeCountField = initialSpeculativeTokenField(config || {});
+  if (config.use_external_draft) document.getElementById("editor-speculative").open = true;
   for (const input of elements.launchForm.querySelectorAll("[data-field]")) {
     const value = config?.[input.dataset.field];
     if (input.type === "checkbox") {
@@ -56,7 +102,7 @@ function fillForm(config) {
   state.dirty = false;
   renderSaveState();
   updateConditionalFields();
-  renderProfilePresentation();
+  renderGpuChoices();
 }
 
 function collectForm() {
@@ -64,31 +110,48 @@ function collectForm() {
   for (const input of elements.launchForm.querySelectorAll("[data-field]")) {
     config[input.dataset.field] = input.type === "checkbox" ? input.checked : input.value;
   }
+  config.auto_gpu_memory_limit = "";
+  config.auto_host_memory_limit = "";
   config.config_mode = elements.configurationModeOptions.querySelector("[data-config-mode]:checked")?.value || "custom";
   return config;
 }
 
 function isSimpleNewProfile() {
-  return state.currentIndex === null && collectForm().config_mode !== "custom";
+  return (collectForm().backend || "llm") === "llm" && state.currentIndex === null && collectForm().config_mode !== "custom";
 }
 
 function renderProfilePresentation() {
-  const simple = isSimpleNewProfile();
-  const mode = collectForm().config_mode;
+  const config = collectForm();
+  const mode = config.config_mode;
+  const isWebui = config.command === "webui";
+  const runtimeAuto = mode === "auto";
+  const simple = isSimpleNewProfile() || runtimeAuto;
   elements.launchForm.classList.toggle("simple-profile", simple);
-  elements.profileParameters.classList.toggle("hidden", simple);
+  elements.launchForm.classList.toggle("runtime-auto-profile", runtimeAuto);
+  elements.profileParameters.classList.toggle("hidden", simple && !runtimeAuto);
   elements.automaticConfigActions.classList.toggle("hidden", simple);
-  elements.configurationModeSettings.classList.toggle("hidden", state.currentIndex !== null);
-  elements.profileEditorDescription.textContent = state.currentIndex === null
+  elements.configurationModeSettings.classList.toggle("hidden", state.currentIndex !== null && !runtimeAuto);
+  for (const field of elements.launchForm.querySelectorAll("[data-auto-field]")) {
+    field.classList.toggle("hidden", !runtimeAuto || isWebui);
+  }
+  for (const field of elements.launchForm.querySelectorAll("[data-manual-field]")) {
+    field.classList.toggle("hidden", runtimeAuto || isWebui);
+  }
+  elements.profileEditorDescription.textContent = runtimeAuto
+    ? configurationModeDescription(mode)
+    : state.currentIndex === null
     ? t("Choose a model and configuration mode, then save or start your service.")
     : t("Edit all settings, or click Automatic configuration to choose a mode.");
   elements.configurationModeDescription.textContent = configurationModeDescription(mode);
+  const video = config.backend === "minimax_h3";
+  elements.launchForm.classList.toggle("video-profile", video);
+  document.getElementById("video-backend-fields").classList.toggle("hidden", !video);
+  if (video) elements.profileEditorDescription.textContent = t("Start a video API alongside your chat models. Pika is detected automatically.");
 }
 
 function configurationModeDescription(mode) {
   const descriptions = {
-    long_context: t("One conversation at a time; context capacity follows the model and available memory."),
-    high_concurrency: t("Automatic batching; context capacity follows the model and available memory."),
+    auto: t("Choose a model and service settings. Devices, memory and inference settings are planned when the service starts."),
     custom: t("Set parameters yourself, or use automatic configuration as a starting point.")
   };
   return descriptions[mode] || descriptions.custom;
@@ -100,7 +163,7 @@ function openAutomaticConfigurationDialog() {
     return;
   }
   const config = collectForm();
-  const mode = config.config_mode === "high_concurrency" ? "high_concurrency" : "long_context";
+  const mode = "auto";
   elements.automaticModeOptions.replaceChildren();
   for (const card of elements.configurationModeOptions.children) {
     if (card.querySelector("input").value === "custom") continue;
@@ -112,6 +175,7 @@ function openAutomaticConfigurationDialog() {
     elements.automaticModeOptions.append(clone);
   }
   elements.automaticEnableSpeculativeDecoding.checked = config.enable_speculative_decoding;
+  elements.automaticEnableSpeculativeDecoding.closest("label").classList.toggle("hidden", mode === "auto");
   elements.automaticModeDescription.textContent = configurationModeDescription(mode);
   state.automaticConfigDialogPreviousStatus = state.automaticConfigStatus;
   elements.automaticConfigDialog.showModal();
@@ -151,15 +215,37 @@ function handleConfigurationModeChange() {
 function handleFormChange(event) {
   if (!event.target.matches("[data-field]")) return;
   const changedField = event.target.dataset.field;
+  if (changedField === "visible_gpus") renderGpuChoices();
+  if (changedField === "backend") {
+    cancelPendingAutomaticConfiguration();
+    state.automaticConfigStatus = {phase: "idle"};
+    elements.launchForm.querySelector('[data-field="command"]').value = "server";
+  }
+  if (changedField === "use_external_draft") {
+    const enabled = event.target.checked;
+    const algorithm = elements.launchForm.querySelector('[data-field="speculative_algorithm"]');
+    if (!enabled || algorithm.value === "off") algorithm.value = "auto";
+    elements.launchForm.querySelector('[data-field="mtp"]').value = "auto";
+    if (!enabled) {
+      elements.launchForm.querySelector('[data-field="speculative_draft_model_path"]').value = "";
+      elements.launchForm.querySelector('[data-field="draft_tokens"]').value = "auto";
+      elements.launchForm.querySelector('[data-field="draft_threshold"]').value = "";
+    }
+    state.speculativeCountField = "draft_tokens";
+  }
   if (changedField === "speculative_algorithm" && event.target.value === "off") {
     for (const [field, value] of Object.entries({ mtp: "0", draft_tokens: "auto", speculative_draft_model_path: "" })) {
       elements.launchForm.querySelector(`[data-field="${field}"]`).value = value;
     }
     elements.launchForm.querySelector('[data-field="enable_speculative_decoding"]').checked = false;
+    elements.launchForm.querySelector('[data-field="use_external_draft"]').checked = false;
+    elements.launchForm.querySelector('[data-field="draft_threshold"]').value = "";
   } else if (changedField === "speculative_algorithm" && event.target.value !== state.editingConfig?.speculative_algorithm) {
     const mtp = elements.launchForm.querySelector('[data-field="mtp"]');
     const draft = elements.launchForm.querySelector('[data-field="draft_tokens"]');
-    if (event.target.value === "mtp") {
+    if (collectForm().use_external_draft) {
+      mtp.value = "auto";
+    } else if (event.target.value === "mtp") {
       const count = Number(draft.value) > 0 ? draft.value : mtp.value;
       mtp.value = Number(count) >= 1 && Number(count) <= 8 ? count
         : collectForm().speculative_draft_model_path ? "auto" : "3";
@@ -176,7 +262,7 @@ function handleFormChange(event) {
   if (changedField === "speculative_algorithm") {
     state.speculativeCountField = initialSpeculativeTokenField(collectForm());
   }
-  if (changedField === "speculative_draft_model_path" && !event.target.value.trim()
+  if (changedField === "speculative_draft_model_path" && !collectForm().use_external_draft && !event.target.value.trim()
       && collectForm().speculative_algorithm === "mtp" && state.speculativeCountField === "draft_tokens") {
     elements.launchForm.querySelector('[data-field="mtp"]').value = collectForm().draft_tokens;
     elements.launchForm.querySelector('[data-field="draft_tokens"]').value = "auto";
@@ -222,16 +308,27 @@ function defaultServicePort(command) {
 function updateConditionalFields() {
   const config = collectForm();
   const isWebui = config.command === "webui";
+  for (const id of ["automatic-resource-limits", "vision-module"]) {
+    document.getElementById(id).classList.toggle("hidden", isWebui);
+  }
   const speculativeOff = config.speculative_algorithm === "off";
+  const externalDraft = Boolean(config.use_external_draft);
+  const automaticDraftOff = config.config_mode === "auto" && !externalDraft;
+  document.getElementById("editor-speculative").classList.toggle("hidden", isWebui || config.backend !== "llm");
+  document.getElementById("speculative-options").classList.toggle("hidden", automaticDraftOff);
+  const thresholdEnabled = !speculativeOff && !automaticDraftOff && ["", "auto", "dspark"].includes(config.speculative_algorithm);
+  document.getElementById("speculative-threshold-field").classList.toggle("hidden", !thresholdEnabled);
+  elements.launchForm.querySelector('[data-field="draft_threshold"]').disabled = !thresholdEnabled;
   const mtpCount = speculativeTokenField() === "mtp";
   elements.speculativeMtpField.classList.toggle("hidden", speculativeOff || !mtpCount);
   elements.speculativeDraftTokensField.classList.toggle("hidden", speculativeOff || mtpCount);
-  elements.speculativePathField.classList.toggle("hidden", speculativeOff);
+  elements.speculativePathField.classList.toggle("hidden", speculativeOff || !externalDraft);
   for (const field of ["mtp", "draft_tokens", "speculative_draft_model_path"]) {
     elements.launchForm.querySelector(`[data-field="${field}"]`).disabled = speculativeOff
+      || (field === "speculative_draft_model_path" && !externalDraft)
       || (field === "mtp" && !mtpCount) || (field === "draft_tokens" && mtpCount);
   }
-  elements.chooseDraftModelFolder.disabled = speculativeOff;
+  elements.chooseDraftModelFolder.disabled = speculativeOff || !externalDraft;
   const speculativeHints = {
     off: t("Speculative decoding is off. No draft model will be loaded."),
     mtp: t("Built-in MTP needs 1–8 draft tokens. For external MTP, choose a checkpoint file or folder; auto uses its default."),
@@ -239,7 +336,9 @@ function updateConditionalFields() {
     dspark: t("Choose a DSpark model folder, or set the token count for built-in DSpark. MTP is disabled."),
     auto: t("Detect the algorithm from the draft model or existing MTP settings. Without either, speculative decoding stays off.")
   };
-  elements.speculativeModeHint.textContent = speculativeHints[config.speculative_algorithm] || speculativeHints.auto;
+  elements.speculativeModeHint.textContent = automaticDraftOff
+    ? t("Enable an external draft to configure its file, token count and threshold.")
+    : speculativeHints[config.speculative_algorithm] || speculativeHints.auto;
   elements.cudaDeviceField.classList.toggle("hidden", config.device !== "cuda");
   elements.tpDeviceField.classList.toggle("hidden", config.device !== "tp");
   elements.cudappDeviceField.classList.toggle("hidden", config.device !== "cudapp");
@@ -260,9 +359,11 @@ function updateConditionalFields() {
   elements.serverApiKeyField.classList.toggle("hidden", isWebui);
   elements.serverHideInputField.classList.toggle("hidden", isWebui);
   elements.launchCommandKicker.textContent = isWebui ? "FTLLM WEBUI" : "FTLLM SERVER";
+  renderProfilePresentation();
 }
 
 function initialSpeculativeTokenField(config) {
+  if (config.use_external_draft) return "draft_tokens";
   if (config.speculative_algorithm === "mtp") {
     const externalCount = config.speculative_draft_model_path && !(Number(config.mtp) > 0) && Number(config.draft_tokens) > 0;
     return externalCount ? "draft_tokens" : "mtp";
@@ -295,12 +396,14 @@ function cancelPendingAutomaticConfiguration() {
 
 function prepareAutomaticConfigurationForNewProfile() {
   cancelPendingAutomaticConfiguration();
-  state.automaticConfigPending = isSimpleNewProfile();
+  state.automaticConfigPending = isSimpleNewProfile() && collectForm().config_mode !== "auto";
   state.automaticConfigStatus = { phase: state.automaticConfigPending ? "waiting" : "idle" };
   renderAutomaticConfigurationStatus();
 }
 
 function scheduleAutomaticConfiguration(delay = 650) {
+  if (collectForm().backend !== "llm") return;
+  if (collectForm().config_mode === "auto") return;
   window.clearTimeout(state.automaticConfigTimer);
   state.automaticConfigRequestId += 1;
   const model = String(collectForm().model || "").trim();
@@ -324,6 +427,17 @@ function scheduleAutomaticConfiguration(delay = 650) {
 async function configureProfileAutomatically({ automatic = false, selection = null } = {}) {
   const current = collectForm();
   const requested = { ...current, ...selection };
+  if (requested.config_mode === "auto") {
+    cancelPendingAutomaticConfiguration();
+    state.editingConfig = requested;
+    state.automaticConfigStatus = { phase: "idle" };
+    fillForm(requested);
+    state.dirty = true;
+    renderSaveState();
+    renderAutomaticConfigurationStatus();
+    schedulePreview(0);
+    return true;
+  }
   const model = String(current.model || "").trim();
   if (!model) {
     state.automaticConfigStatus = { phase: "missing-model" };
@@ -342,6 +456,7 @@ async function configureProfileAutomatically({ automatic = false, selection = nu
     const recommendation = await request("/api/recommend", {
       method: "POST",
       body: JSON.stringify({
+        visible_gpus: current.visible_gpus,
         model, name: current.name || current.model_name || "", config_mode: requested.config_mode,
         enable_speculative_decoding: requested.enable_speculative_decoding
       })
@@ -361,7 +476,8 @@ async function configureProfileAutomatically({ automatic = false, selection = nu
     }
     const recommendedFields = {};
     for (const [field, value] of Object.entries(recommendation.config)) {
-      if (AUTOMATIC_CONFIGURATION_FIELDS.has(field)) recommendedFields[field] = value;
+      if (AUTOMATIC_CONFIGURATION_FIELDS.has(field)
+          && !(current.use_external_draft && EXTERNAL_DRAFT_FIELDS.has(field))) recommendedFields[field] = value;
     }
     state.editingConfig = {
       ...collectForm(), ...selection, ...recommendedFields,
@@ -618,7 +734,8 @@ function renderProfiles() {
     ]),
     active,
     runningIndex,
-    state.runtime?.phase || "stopped"
+    state.runtime?.phase || "stopped",
+    state.runtime?.services?.map(service => [service.sessionId, service.phase])
   ]);
   if (signature === profileRenderSignature) {
     updateProfileRuntime();
@@ -660,7 +777,10 @@ function renderProfiles() {
   profiles.forEach(({ profile, index }) => {
     const item = document.createElement("article");
     item.className = "profile-item";
-    const running = index === runningIndex;
+    const service = (state.runtime?.services || [state.runtime]).find(service => runtimeIsActive(service)
+      && service.model === profile.model && service.endpoint?.endsWith(`:${profile.port}`)
+      && (service.backend || "llm") === (profile.backend || "llm"));
+    const running = Boolean(service);
     item.classList.toggle("running", running);
 
     const avatar = document.createElement("span");
@@ -675,7 +795,7 @@ function renderProfiles() {
     titleRow.append(title);
     const metadata = document.createElement("div");
     metadata.className = "profile-metadata";
-    for (const value of [profileDeviceLabel(profile), profile.dtype || "auto", t("Port {port}", { port: profile.port || "—" })]) {
+    for (const value of [profileDeviceLabel(profile), profile.config_mode === "auto" ? "auto" : profile.dtype || "auto", t("Port {port}", { port: profile.port || "—" })]) {
       const detail = document.createElement("span");
       detail.textContent = value;
       metadata.append(detail);
@@ -689,7 +809,7 @@ function renderProfiles() {
     const actions = document.createElement("div");
     actions.className = "project-actions";
     const start = profileActionButton("start", index, t("Start"), "start");
-    start.disabled = active;
+    start.disabled = running;
     if (running) {
       const phaseLabels = {
         starting: t("Starting"),
@@ -697,12 +817,24 @@ function renderProfiles() {
         stopping: t("Stopping")
       };
       const status = document.createElement("span");
-      status.className = `profile-live-status ${state.runtime?.phase || "running"}`;
-      status.textContent = phaseLabels[state.runtime?.phase] || t("Running");
+      status.className = `profile-live-status ${service.phase || "running"}`;
+      status.textContent = phaseLabels[service.phase] || t("Running");
       titleRow.append(status);
-      start.textContent = phaseLabels[state.runtime?.phase] || t("Running");
+      start.textContent = phaseLabels[service.phase] || t("Running");
     }
-    if (active && !running) start.title = t("Stop the running service before starting another item.");
+    if (running) {
+      for (const [action, label] of [["select", t("Manage")], ["stop", t("Stop")]]) {
+        const button = document.createElement("button");
+        button.type = "button"; button.className = "project-action"; button.textContent = label;
+        button.addEventListener("click", async () => {
+          try {
+            state.runtime = await request(`/api/services/${service.sessionId}/${action}`, {method: "POST"});
+            renderRuntime();
+          } catch (error) { showToast(friendlyError(error), "error"); }
+        });
+        actions.append(button);
+      }
+    }
     actions.append(
       start,
       profileActionButton("edit", index, t("Edit"), "edit"),
@@ -710,7 +842,7 @@ function renderProfiles() {
     );
     item.append(avatar, copy, actions);
 
-    if (running) item.append(renderProfileRuntime());
+    if (running && service.sessionId === state.runtime?.sessionId) item.append(renderProfileRuntime());
     elements.profileList.append(item);
   });
 }
@@ -726,6 +858,9 @@ function profileActionButton(action, index, label, variant = "") {
 }
 
 function profileDeviceLabel(profile) {
+  if (profile.visible_gpus) return `GPU ${profile.visible_gpus}`;
+  if (profile.backend === "minimax_h3") return t("Video generation");
+  if (profile.config_mode === "auto") return t("Automatic configuration");
   const devices = {
     auto: t("Auto device"),
     cuda: "CUDA",
@@ -854,6 +989,12 @@ function showProfileEditor() {
   elements.profileEditorModal.classList.remove("hidden");
   document.body.classList.add("modal-open");
   elements.launchForm.scrollTop = 0;
+  elements.automaticResourceLimits.open = false;
+  const config = collectForm();
+  document.getElementById("editor-speculative").open = Boolean(config.use_external_draft)
+    || (config.config_mode !== "auto" && (Number(config.mtp) > 0 || ["mtp", "dspark", "dflash"].includes(config.speculative_algorithm)));
+  elements.automaticTuning.open = false;
+  document.getElementById("vision-module").open = false;
   elements.launchForm.querySelector("#editor-advanced").open = !isSimpleNewProfile();
 }
 
@@ -919,7 +1060,7 @@ async function deleteProfile(index) {
 async function saveCurrentProfile(showSuccess = false) {
   await ensureProfileConfiguration();
   const config = collectForm();
-  if (isSimpleNewProfile()) {
+  if (isSimpleNewProfile() && config.config_mode !== "auto") {
     const base = basename(config.model) || config.name;
     const used = new Set(state.profiles.map((profile) => profile.name));
     config.name = base;
@@ -942,6 +1083,7 @@ async function saveCurrentProfile(showSuccess = false) {
 }
 
 async function ensureProfileConfiguration() {
+  if (collectForm().config_mode === "auto") return;
   if (!isSimpleNewProfile()) return;
   if (state.automaticConfigStatus?.phase === "applied"
       && state.automaticConfigAppliedModel === String(collectForm().model || "").trim()) return;
@@ -1139,12 +1281,13 @@ function schedulePathSuggestions(input) {
   }, 180);
 }
 
-function openFolderPicker(field, trigger, {input: target, directoriesOnly = false} = {}) {
+function openFolderPicker(field, trigger, {input: target, directoriesOnly = false, fileExtension = ""} = {}) {
   state.folderPickerField = field;
   state.folderPickerTrigger = trigger;
   const input = target || elements.launchForm.querySelector(`[data-field="${field}"]`);
   folderPickerTarget = input;
   folderPickerDirectoriesOnly = directoriesOnly;
+  folderPickerFileExtension = fileExtension;
   state.folderPickerResult = null;
   elements.folderPickerModal.classList.remove("hidden");
   document.body.classList.add("modal-open");
@@ -1182,7 +1325,9 @@ async function loadFolderPicker(path) {
       throw new Error(t("The folder browser response is invalid."));
     }
     state.folderPickerResult = result;
-    state.folderPickerSelectedFile = folderPickerDirectoriesOnly ? "" : result.selectedFile || "";
+    state.folderPickerSelectedFile = !folderPickerDirectoriesOnly
+      && (!folderPickerFileExtension || result.selectedFile?.toLowerCase().endsWith(folderPickerFileExtension))
+      ? result.selectedFile || "" : "";
     elements.folderPickerCurrent.value = result.path;
   } catch (error) {
     if (requestId !== state.folderPickerRequestId) return;
@@ -1196,10 +1341,12 @@ async function loadFolderPicker(path) {
 
 function renderFolderPicker() {
   elements.folderPickerTitle.textContent = folderPickerDirectoriesOnly ? t("Choose a workspace folder")
+    : state.folderPickerField === "mmproj" ? t("Choose a vision module file")
     : state.folderPickerField === "speculative_draft_model_path"
     ? t("Choose a draft model file or folder") : t("Choose a model file or folder");
   document.getElementById("folder-picker-description").textContent = folderPickerDirectoriesOnly
     ? t("Browse the machine running Launcher. Open a folder, then select the current folder.")
+    : folderPickerFileExtension ? t("Choose a GGUF vision module file on the machine running Launcher.")
     : t("Browse the machine running Launcher. Open a folder, then select a file or use the current folder.");
   elements.folderPickerModal.querySelector(".folder-picker-kicker").textContent = folderPickerDirectoriesOnly
     ? "WORKSPACE LOCATION" : "MODEL LOCATION";
@@ -1223,12 +1370,13 @@ function renderFolderPicker() {
   elements.folderPickerList.replaceChildren();
   elements.folderPickerStatus.className = "folder-picker-status";
   elements.folderPickerStatus.textContent = "";
-  elements.folderPickerSelect.textContent = state.folderPickerSelectedFile
+  elements.folderPickerSelect.textContent = state.folderPickerSelectedFile || folderPickerFileExtension
     ? t("Select this file") : t("Select this folder");
   elements.folderPickerSelect.disabled = (
     state.folderPickerLoading
     || Boolean(state.folderPickerError)
     || !state.folderPickerResult?.path
+    || Boolean(folderPickerFileExtension && !state.folderPickerSelectedFile)
   );
   elements.folderPickerUp.disabled = (
     state.folderPickerLoading
@@ -1258,7 +1406,9 @@ function renderFolderPicker() {
 
   const result = state.folderPickerResult;
   const folders = result?.folders || [];
-  const files = folderPickerDirectoriesOnly ? [] : result?.files || [];
+  const files = folderPickerDirectoriesOnly ? [] : (result?.files || []).filter(
+    (entry) => !folderPickerFileExtension || entry.path.toLowerCase().endsWith(folderPickerFileExtension)
+  );
   if (!folders.length && !files.length) {
     const empty = document.createElement("div");
     empty.className = "folder-picker-placeholder";
@@ -1309,7 +1459,7 @@ function renderFolderPicker() {
 
 function selectCurrentFolder() {
   if (state.folderPickerLoading || state.folderPickerError) return;
-  const path = state.folderPickerSelectedFile || state.folderPickerResult?.path;
+  const path = state.folderPickerSelectedFile || (!folderPickerFileExtension && state.folderPickerResult?.path);
   if (!path) return;
   const input = folderPickerTarget;
   input.value = path;

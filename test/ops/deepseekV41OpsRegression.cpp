@@ -263,6 +263,44 @@ static void CheckQuantizeLossless(bool cuda) {
     }
 }
 
+static void CheckFp4ScaleBoundaries(bool cuda) {
+    // Sweep every positive finite BF16 block maximum, including the E4M3
+    // subnormal-scale transition missed by normally distributed test data.
+    // At amax=9*2^-9, fake quant chooses scale=2^-8 and rounds its maximum
+    // to 4*scale. Recomputing scale from that maximum used to halve it.
+    constexpr int dim = 512, block = 16, maxima = 0x7f7f;
+    const int rows = (maxima * block + dim - 1) / dim;
+    const float fractions[block] = {
+        1.f, -1.f, 0.f, -0.f, .03125f, -.0625f, .125f, -.25f,
+        .375f, -.5f, .625f, -.75f, .875f, -.875f, .5f, -.375f
+    };
+    std::vector<float> input(rows * dim, 0.f);
+    for (int bits = 1; bits <= maxima; ++bits) {
+        const float maximum = BFloat16BitsToFloat32(uint16_t(bits));
+        for (int lane = 0; lane < block; ++lane)
+            input[(bits - 1) * block + lane] = maximum * fractions[lane];
+    }
+    Data quantized = FakeQuantRows(input, rows, dim, 3, block, cuda);
+    const auto expected = ReadFloats(quantized);
+    Data packed = QuantizeKV(quantized, 3, block, cuda);
+    const auto bytes = ReadBytes(packed);
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const float actual = DecodeRowElem(bytes.data() + (i / dim) * RowBytes(dim, 3, block),
+                                          dim, 3, block, i % dim);
+        Require(memcmp(&actual, &expected[i], sizeof(float)) == 0,
+                std::string(cuda ? "CUDA" : "CPU") + " FP4 scale sweep loses value at block " +
+                std::to_string(i / block) + ", lane " + std::to_string(i % block));
+    }
+    if (cuda) {
+        Data cpu;
+        cpu.CopyFrom(quantized); cpu.ToDevice(DataDevice::CPU);
+        Require(bytes == ReadBytes(QuantizeKV(cpu, 3, block, false)),
+                "FP4 scale sweep: CPU/CUDA packing differs");
+    }
+    std::cout << "  [" << (cuda ? "cuda" : "cpu")
+              << "] FP4 packing preserves all 32639 finite BF16 block maxima\n";
+}
+
 // ---------------- 3. SparseAttention 的量化读路径 ----------------
 
 static Data RunAttention(const Data &q, const Data &chunkKV, Data *ring, Data *cmp, Data *idx,
@@ -579,6 +617,55 @@ static void CheckHcPreNormFused() {
 
 
 #ifdef USE_CUDA
+static void CheckWoABlock32Decode() {
+    // Real V4.1 projection geometry, plus each dispatch guard's fallback.
+    struct Case { int groups, tokens, block, cols; DataType inputType; };
+    const Case cases[] = {
+        {8, 1, 32, 4096, DataType::BFLOAT16},
+        {4, 1, 32, 4096, DataType::BFLOAT16},
+        {8, 2, 32, 4096, DataType::BFLOAT16},
+        {8, 1, 128, 4096, DataType::BFLOAT16},
+        {8, 1, 32, 2048, DataType::BFLOAT16},
+        {8, 1, 32, 4096, DataType::FLOAT32},
+    };
+    std::mt19937 rng(1741);
+    std::normal_distribution<float> normal(0, .25f);
+    const char *original = std::getenv("FASTLLM_DSV41_CUDA_WOA_BLOCK32");
+    const bool hadFlag = original != nullptr;
+    const std::string savedFlag = original ? original : "";
+    for (const auto &c : cases) {
+        constexpr int rank = 1024;
+        Data w(DataType::FP8_E4M3, {c.groups * rank, c.cols});
+        w.blockK = w.blockM = c.block;
+        w.scales.resize((c.groups * rank / c.block) * (c.cols / c.block));
+        for (size_t i = 0; i < w.scales.size(); ++i)
+            w.scales[i] = std::ldexp(1.0f, int(i % 7) - 9);
+        w.Allocate();
+        for (uint64_t i = 0; i < w.Count(0); ++i) {
+            const uint32_t value = rng();
+            w.cpuData[i] = uint8_t((value % 127) | (value & 128));
+        }
+        ToDev(w, true);
+        for (float amplitude : {0.0f, .001f, 1.0f, 16.0f}) {
+            std::vector<float> xv(size_t(c.tokens) * c.groups * c.cols);
+            for (float &v : xv) v = normal(rng) * amplitude;
+            Data x(DataType::FLOAT32, {1, c.tokens, c.groups * 8, c.cols / 8}, xv);
+            ToDataType(x, c.inputType);
+            ToDev(x, true);
+            Data ref, out;
+            setenv("FASTLLM_DSV41_CUDA_WOA_BLOCK32", "0", 1);
+            Require(FastllmCudaDeepSeekV4WoA(x, w, c.groups, rank, ref), "WoA FP8 baseline rejected");
+            setenv("FASTLLM_DSV41_CUDA_WOA_BLOCK32", "1", 1);
+            Require(FastllmCudaDeepSeekV4WoA(x, w, c.groups, rank, out), "WoA block32 dispatch rejected");
+            Require(ref.dims == out.dims && BitEqual(ReadFloats(ref), ReadFloats(out)),
+                    "WoA block32 specialization/fallback changed output bits");
+        }
+    }
+    if (hadFlag) setenv("FASTLLM_DSV41_CUDA_WOA_BLOCK32", savedFlag.c_str(), 1);
+    else unsetenv("FASTLLM_DSV41_CUDA_WOA_BLOCK32");
+    std::cout << "  [cuda] WoA block32 decode: 24 specialization/fallback cases bit-identical\n";
+}
+
 static void CheckWoASmallBatch() {
     std::mt19937 rng(1730);
     std::normal_distribution<float> normal(0, .25f);
@@ -719,21 +806,65 @@ static void CheckHcSmallBatch() {
 }
 #endif
 
+// Prefix commits must leave rejected rows and other batches untouched. The
+// byte oracle also covers packed KV rows; it does not call the store operator.
+static void CheckWindowStorePrefix(bool cuda) {
+    int cases = 0;
+    for (DataType type : {FLOAT32, FLOAT16, BFLOAT16, INT8})
+    for (int batch : {1, 3})
+    for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 131})
+    for (int accepted : {-1, 0, 1, rows / 2, rows})
+    for (int pos : {0, 127, 254}) {
+        const int width = type == INT8 ? 528 : 512;
+        Data chunk(type, {batch, rows, width}), ring(type, {batch, 128, width});
+        chunk.Allocate();
+        ring.Allocate();
+        for (size_t i = 0; i < chunk.GetBytes(); ++i) chunk.cpuData[i] = (i * 17 + i / 13) % 251;
+        memset(ring.cpuData, 0x5a, ring.GetBytes());
+        std::vector<uint8_t> source(chunk.cpuData, chunk.cpuData + chunk.GetBytes());
+        std::vector<uint8_t> expected(ring.cpuData, ring.cpuData + ring.GetBytes());
+        const int count = accepted < 0 ? rows : accepted;
+        const size_t rowBytes = width * chunk.unitSize;
+        for (int b = 0; b < batch; ++b)
+            for (int i = 0; i < count; ++i)
+                memcpy(expected.data() + (b * 128 + (pos + i) % 128) * rowBytes,
+                       source.data() + (b * rows + i) * rowBytes, rowBytes);
+        ToDev(chunk, cuda);
+        ToDev(ring, cuda);
+        IntDict params = {{"windowSize", 128}, {"startPos", pos}};
+        if (accepted >= 0) params["rowCount"] = accepted;
+        Exec().RunOnDevice(cuda ? "cuda" : "cpu", "DeepSeekV41WindowStore",
+                          {{"chunk", &chunk}, {"ring", &ring}}, {}, params);
+        ring.ToDevice(DataDevice::CPU);
+        chunk.ToDevice(DataDevice::CPU);
+        Require(memcmp(ring.cpuData, expected.data(), expected.size()) == 0, "prefix ring mismatch");
+        Require(chunk.dims == std::vector<int>({batch, rows, width}) &&
+                memcmp(chunk.cpuData, source.data(), source.size()) == 0, "prefix source modified");
+        ++cases;
+    }
+    std::cout << "  [" << (cuda ? "cuda" : "cpu") << "] WindowStore: " << cases
+              << " byte-exact prefix cases (batch stride, wrap, no-op, packed KV)\n";
+}
+
 int main() {
     try {
         gHasCuda = Exec().HasDevice("cuda");
         std::cout << "== 行布局与每 token 字节数 ==\n";
         CheckLayout();
+        CheckWindowStorePrefix(false);
 
         std::cout << "== QuantizeKV 无损性（CPU）==\n";
         CheckQuantizeLossless(false);
+        CheckFp4ScaleBoundaries(false);
         std::cout << "== 读路径（CPU 参考实现）==\n";
         CheckAttentionRead(false);
         CheckIndexerRead(false);
 
         if (gHasCuda) {
+            CheckWindowStorePrefix(true);
             std::cout << "== QuantizeKV 无损性（CUDA）==\n";
             CheckQuantizeLossless(true);
+            CheckFp4ScaleBoundaries(true);
             std::cout << "== 读路径（CUDA kernel）==\n";
             CheckAttentionRead(true);
             CheckIndexerRead(true);
@@ -759,6 +890,7 @@ int main() {
             CheckHcPreNormFused();
             CheckHcSmallBatch();
             CheckWoASmallBatch();
+            CheckWoABlock32Decode();
 #endif
         } else {
             std::cout << "(未编译 / 未检测到 CUDA，跳过 GPU 部分)\n";

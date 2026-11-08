@@ -117,18 +117,45 @@ class SpeculativeDraftCliAliasesTest(unittest.TestCase):
                 ])
                 self.assertEqual(os.environ["FASTLLM_DFLASH_BLOCK_SIZE"], "6")
 
-    def test_external_dspark_caps_draft_tokens(self):
+    def test_external_dspark_preserves_trained_block_for_candidate_prefix(self):
+        with tempfile.TemporaryDirectory() as draft_path:
+            for block in (7, 8):
+                self.write_draft_config(draft_path, {
+                    "architectures": ["DSparkDraftModel"], "block_size": block,
+                })
+                config_path = os.path.join(draft_path, "config.json")
+                with open(config_path, "rb") as file:
+                    original = file.read()
+                for flag in ("--draft_tokens", "--dspark"):
+                    for tokens in (1, 3, 5, block):
+                        with self.subTest(block=block, flag=flag, tokens=tokens), \
+                                patch.dict(os.environ, {}, clear=True):
+                            args = self.configure_without_target([
+                                "--draft", draft_path, flag, str(tokens),
+                                "--speculative_dspark_block_size", str(block),
+                            ])
+                            self.assertEqual(args.draft_tokens, tokens)
+                            self.assertEqual(os.environ["FASTLLM_DSPARK_TOKENS"], str(tokens))
+                            self.assertEqual(os.environ["FASTLLM_DSPARK_MODEL_PATH"], draft_path)
+                            with open(config_path, "rb") as file:
+                                self.assertEqual(file.read(), original)
+
+    def test_external_dspark_rejects_block_override_and_invalid_candidate_counts(self):
         with tempfile.TemporaryDirectory() as draft_path:
             self.write_draft_config(draft_path, {
-                "architectures": ["DSparkDraftModel"],
-                "block_size": 7,
+                "architectures": ["DSparkDraftModel"], "block_size": 7,
             })
-            with patch.dict(os.environ, {}, clear=True):
-                self.configure_without_target([
-                    "--draft", draft_path,
-                    "--draft_tokens", "4",
-                ])
-                self.assertEqual(os.environ["FASTLLM_DSPARK_TOKENS"], "4")
+            cases = [
+                (["--draft_tokens", "10"], "checkpoint block_size"),
+                (["--dspark", "10"], "checkpoint block_size"),
+                (["--dspark", "3", "--draft_tokens", "5"], "different token counts"),
+                (["--dspark", "3", "--speculative_dspark_block_size", "3"], "match the checkpoint"),
+            ]
+            for options, message in cases:
+                with self.subTest(options=options), patch.dict(os.environ, {}, clear=True):
+                    args = make_normal_parser("test").parse_args(["--draft", draft_path, *options])
+                    with self.assertRaisesRegex(ValueError, message):
+                        make_normal_llm_model(args)
 
     def test_external_dspark_uses_checkpoint_default_when_unspecified(self):
         with tempfile.TemporaryDirectory() as draft_path:
@@ -158,14 +185,15 @@ class SpeculativeDraftCliAliasesTest(unittest.TestCase):
                 "FASTLLM_DFLASH_MODEL_PATH": "/stale/dflash",
                 "FASTLLM_DFLASH_BLOCK_SIZE": "8",
             }
-            with patch.dict(os.environ, stale_speculative_env, clear=True):
-                args = self.configure_without_target(["--draft", draft_path])
-                self.assertEqual(args.speculative_algorithm, "mtp")
-                self.assertEqual(args.mtp, 5)
-                self.assertEqual(args.speculative_draft_model_path,
-                                 os.path.abspath(draft_path))
-                for env_name in stale_speculative_env:
-                    self.assertNotIn(env_name, os.environ)
+            for options in ([], ["--auto"]):
+                with self.subTest(options=options), patch.dict(os.environ, stale_speculative_env, clear=True):
+                    args = self.configure_without_target(["--draft", draft_path, *options])
+                    self.assertEqual(args.speculative_algorithm, "mtp")
+                    self.assertEqual(args.mtp, 5)
+                    self.assertEqual(args.speculative_draft_model_path,
+                                     os.path.abspath(draft_path))
+                    for env_name in stale_speculative_env:
+                        self.assertNotIn(env_name, os.environ)
 
     def test_mtp_file_is_auto_detected_and_uses_draft_tokens(self):
         with tempfile.TemporaryDirectory() as draft_path:
@@ -203,11 +231,18 @@ class SpeculativeDraftCliAliasesTest(unittest.TestCase):
                     file.write(string("general.architecture") + struct.pack("<I", 8) + string(architecture))
                     file.write(string(name) + struct.pack("<IQQIQ", 2, 256, 256, 1, 0))
             write("qwen4exp-mtp", "mtp.fc_hidden.weight")
-            with patch.dict(os.environ, {}, clear=True):
-                args = self.configure_without_target(["--draft", path, "--mtp", "3"])
-                self.assertEqual(args.speculative_algorithm, "mtp")
-                self.assertEqual(args.mtp, 3)
-                self.assertEqual(args.speculative_draft_model_path, path)
+            for options, expected in [
+                ([], 5),
+                (["--mtp", "3"], 3),
+                (["--auto"], 3),
+                (["--auto", "--mtp", "5"], 5),
+                (["--auto", "--draft_tokens", "7"], 7),
+            ]:
+                with self.subTest(options=options), patch.dict(os.environ, {}, clear=True):
+                    args = self.configure_without_target(["--draft", path, *options])
+                    self.assertEqual(args.speculative_algorithm, "mtp")
+                    self.assertEqual(args.mtp, expected)
+                    self.assertEqual(args.speculative_draft_model_path, path)
             for architecture, name, message in [
                 ("qwen4exp", "mtp.fc_hidden.weight", "qwen4exp-mtp architecture"),
                 ("qwen4exp-mtp", "output.weight", "only mtp"),

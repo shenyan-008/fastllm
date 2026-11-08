@@ -11,6 +11,9 @@
 #include "devices/cpu/alivethreadpool.h"
 #include "persistent_worker_group.h"
 #include "utils/hostbufferreclaim.h"
+#include "utils/hybrid_moe.h"
+#include "devices/moe_prefill_policy.h"
+#include "utils/autotune.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -48,6 +51,7 @@
 #include "computeutils.h"
 #include "numas.h"
 #include "gguf.h"
+#include "ggml-iq-batch.h"
 
 #ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda.cuh"
@@ -56,11 +60,53 @@
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #ifndef USE_ROCM
 #include "../cuda/gguf_mmq/fastllm-gguf-moe-glm5.h"
+#include "devices/cuda/fastllm-cuda-v41-gguf.h"
 #include "devices/cuda/fastllm-moe-prefetch.h"
 #endif
 #endif
 
 namespace fastllm {
+    static thread_local bool hostMoeUnbound = false;
+    HostMoePlacementScope::HostMoePlacementScope(bool unbound)
+        : previous(hostMoeUnbound) { hostMoeUnbound = unbound; }
+    HostMoePlacementScope::HostMoePlacementScope(const Data *weight)
+        : HostMoePlacementScope(weight && weight->hostMoeUnbound) {}
+    HostMoePlacementScope::~HostMoePlacementScope() { hostMoeUnbound = previous; }
+    bool HostMoeIsUnbound() { return hostMoeUnbound; }
+
+    static std::atomic<bool> numaPoolConfigured{false};
+#ifdef __linux__
+    static cpu_set_t hostMoeWorkerAffinity;
+    static bool hostMoeWorkerAffinityValid = false;
+#endif
+    static AliveThreadPool *GetHostMoePool() {
+        // CPU-only execution can share the normal, unbound workers. Creating
+        // a second spinning pool would compete with activation/routing work.
+        if (!HostMoeIsUnbound() || !numaPoolConfigured.load(std::memory_order_acquire))
+            return GetAlivePool();
+        // A process that also uses NUMA must never borrow its bound workers.
+        // Retain a separate pool only for that mixed-placement case.
+        static std::mutex mutex;
+        static AliveThreadPool *pool = nullptr;
+        std::lock_guard<std::mutex> lock(mutex);
+        const int threads = std::max(1, GetAlivePool()->curActivateThreadInterval.second);
+        if (!pool) pool = new AliveThreadPool(0);
+        const int previousThreads = pool->threads.size();
+        pool->ResizeThreads(threads);
+#ifdef __linux__
+        // A graph mailbox may create this pool from a coordinator pinned to
+        // one CPU. Compute workers must retain the process CPU allowance,
+        // including an outer taskset/numactl mask, rather than inherit that
+        // temporary coordinator affinity.
+        if (hostMoeWorkerAffinityValid) {
+            for (int i = previousThreads; i < threads; ++i)
+                pthread_setaffinity_np(pool->threads[i]->native_handle(),
+                    sizeof(hostMoeWorkerAffinity), &hostMoeWorkerAffinity);
+        }
+#endif
+        return pool;
+    }
+
     extern CPUInstructInfo *GetCPUInstructInfo();
     extern bool LinearBFloat16Float16Decode_AVX512F_Kernel(
         uint16_t *inputData, uint16_t *weightData,
@@ -348,7 +394,7 @@ namespace fastllm {
         bool pinnedWeight;
     };
 
-    // 普通 GGUF 和 GLM GGUF/紧凑 NVFP4 prefill 默认使用实测反馈。
+    // 普通/GLM/V4.1 GGUF 和 GLM 紧凑 NVFP4 prefill 默认使用实测反馈。
     // 以下开关为其他格式启用相同策略。
     //   FT_MOE_ASSIST_BALANCE=1  按各卡实测的每专家耗时分配 GPU 专家，而不是
     //                            固定按 route 数均分。
@@ -415,18 +461,23 @@ namespace fastllm {
     // 共享同一条主存通路，实际吞吐不一定相同，按 route 数均分会让快卡空等慢卡。
     // 这里用真实层的耗时反馈，不做额外的合成 benchmark。
     class NumasMoeDeviceSpeedTracker {
+        std::vector<int> tuningKey;
     public:
         static NumasMoeDeviceSpeedTracker &GetInstance(const std::vector<int> &key) {
             static std::mutex registryMutex;
             static std::map<std::vector<int>, std::unique_ptr<NumasMoeDeviceSpeedTracker>> profiles;
             std::lock_guard<std::mutex> guard(registryMutex);
             auto &profile = profiles[key];
-            if (!profile) profile.reset(new NumasMoeDeviceSpeedTracker());
+            if (!profile) {
+                profile.reset(new NumasMoeDeviceSpeedTracker());
+                profile->tuningKey = key;
+            }
             return *profile;
         }
 
         void RecordGpu(int device, int expertCount, double elapsedMs) {
-            if (device < 0 || expertCount <= 0 || elapsedMs <= 0.0) {
+            if (AutotuneRecording()) RecordAutotuneSample("numa_gpu", tuningKey, expertCount, elapsedMs, device);
+            if (device < 0 || expertCount <= 0 || !std::isfinite(elapsedMs) || elapsedMs <= 0.0) {
                 return;
             }
             const double sample = elapsedMs / expertCount;
@@ -448,14 +499,27 @@ namespace fastllm {
         }
 
         void RecordCpu(size_t routes, double elapsedMs) {
-            if (routes == 0 || elapsedMs <= 0.0) {
+            if (routes == 0 || !std::isfinite(elapsedMs) || elapsedMs <= 0.0) {
                 return;
             }
             const double sample = elapsedMs / (double)routes;
             std::lock_guard<std::mutex> guard(locker);
+            cpuProbe.ObserveCpu(sample, cpuMsPerRoute);
             cpuMsPerRoute = cpuMsPerRoute <= 0.0 ? sample :
                 cpuMsPerRoute * 0.7 + sample * 0.3;
             cpuSamples++;
+        }
+
+        std::vector<int> SelectCpuProbe(
+                const std::vector<std::vector<std::pair<int, float>>> &expertTasks,
+                Data **weights, int weightsBatch, const std::vector<bool> &residents,
+                int measuredLimit) {
+            std::vector<MoePrefillExpertCost> costs(expertTasks.size(), {0, false});
+            for (int e = 0; e < int(expertTasks.size()); ++e)
+                if (e * 2 < weightsBatch && weights[e * 2])
+                    costs[e] = {int(expertTasks[e].size()), residents[e]};
+            std::lock_guard<std::mutex> guard(locker);
+            return cpuProbe.Select(costs, measuredLimit);
         }
 
         // 用真实层反馈出来的两个系数直接算 makespan 最优的 expertLimit。
@@ -470,7 +534,8 @@ namespace fastllm {
                 const std::vector<int> &gpuDevices,
                 int minSamples,
                 double *outCpuMs, double *outGpuMs,
-                const std::vector<std::vector<uint8_t>> &residents) {
+                const std::vector<std::vector<uint8_t>> &residents,
+                bool nativePrefill) {
             std::vector<double> unitCost;
             double cpuUnit = 0.0;
             {
@@ -494,6 +559,19 @@ namespace fastllm {
                 return 0;
             }
 
+            if (gpuDevices.size() == 1) {
+                std::vector<MoePrefillExpertCost> costs;
+                costs.reserve(expertTasks.size());
+                for (int e = 0; e < int(expertTasks.size()); ++e)
+                    if (e * 2 < weightsBatch && weights[e * 2] && !expertTasks[e].empty())
+                        costs.push_back({int(expertTasks[e].size()),
+                            !nativePrefill && residents[0][e] != 0});
+                const auto split = PredictSingleGpuPrefillSplit(costs, cpuUnit, unitCost[0]);
+                if (outCpuMs) *outCpuMs = split.cpuMs;
+                if (outGpuMs) *outGpuMs = split.gpuMs;
+                return split.limit;
+            }
+
             int bestLimit = 0;
             double bestMakespan = DBL_MAX;
             double bestCpuMs = 0.0, bestGpuMs = 0.0;
@@ -512,14 +590,16 @@ namespace fastllm {
                 double cpuRoutes = 0.0;
                 gpuLoads.assign(unitCost.size(), 0.0);
                 for (int e : order) {
-                    bool resident = false;
-                    for (const auto &device : residents) resident |= device[e] != 0;
-                    if (!resident && (int)expertTasks[e].size() < t) {
+                    // Only grouped GGUF pins residents to their owning GPU.
+                    bool pinnedResident = false;
+                    if (!nativePrefill)
+                        for (const auto &device : residents) pinnedResident |= device[e] != 0;
+                    if (!pinnedResident && (int)expertTasks[e].size() < t) {
                         cpuRoutes += (double)expertTasks[e].size();
                     } else {
                         int worker = -1;
                         for (int i = 0; i < int(unitCost.size()); ++i) {
-                            if (resident && !residents[i][e]) continue;
+                            if (pinnedResident && !residents[i][e]) continue;
                             if (worker < 0 || gpuLoads[i] < gpuLoads[worker]) worker = i;
                         }
                         gpuLoads[worker] += unitCost[worker];
@@ -551,6 +631,7 @@ namespace fastllm {
         std::map<int, int> gpuSamples;
         double cpuMsPerRoute = 0.0;
         int cpuSamples = 0;
+        MoePrefillCpuProbe cpuProbe;
     };
 
     static MachineNumaInfo machineNumaInfo;
@@ -558,19 +639,39 @@ namespace fastllm {
     std::mutex numaConfigLocker;
 
     NumaConfig *GetNumaConfig() {
-        numaConfigLocker.lock();
-        auto *pool = GetAlivePool();
-        if (fastllmNumaConfig == nullptr) {
-            // AliveThreadPool keeps previously-created worker objects when
-            // SetThreads() shrinks the active range.  Using vector::size()
-            // here silently ignored a later `-t N` and reactivated every
-            // old worker for NUMA.  NumaConfig uses worker ids from zero, so
-            // the active interval end is the requested pool size.
-            int activeThreads = pool->curActivateThreadInterval.second;
-            fastllmNumaConfig = new NumaConfig(
-                activeThreads, pool, &machineNumaInfo);
+        if (HostMoeIsUnbound()) {
+            static thread_local NumaConfig config;
+            const int threads = GetHostMoePool()->curActivateThreadInterval.second;
+            if (config.threads != threads) {
+                config.threads = threads;
+                config.numaCnt = 1;
+                config.numaToCpuDict.assign(1, {});
+                config.threadIdToNumaDict.assign(threads, 0);
+                for (int i = 0; i < threads; ++i) config.numaToCpuDict[0].push_back({i, -1});
+            }
+            return &config;
         }
-        numaConfigLocker.unlock();
+        std::lock_guard<std::mutex> lock(numaConfigLocker);
+        static int configuredPoolThreads = -1;
+        auto *pool = GetAlivePool();
+        int activeThreads = pool->curActivateThreadInterval.second;
+        if (fastllmNumaConfig == nullptr || configuredPoolThreads != activeThreads) {
+            // NumaConfig uses worker ids from zero up to the configured
+            // pool size. SetThreads() keeps allocated and active counts equal.
+#ifdef __linux__
+            // Remember the caller's allowance before graph scopes pin the
+            // scheduler/coordinator. Publish it together with NUMA setup.
+            if (!numaPoolConfigured.load(std::memory_order_relaxed))
+                hostMoeWorkerAffinityValid = sched_getaffinity(0,
+                    sizeof(hostMoeWorkerAffinity), &hostMoeWorkerAffinity) == 0;
+#endif
+            numaPoolConfigured.store(true, std::memory_order_release);
+            if (fastllmNumaConfig == nullptr) fastllmNumaConfig = new NumaConfig();
+            // Keep the config object's address stable, but refresh worker
+            // assignments after a pool resize (including newly grown workers).
+            *fastllmNumaConfig = NumaConfig(activeThreads, pool, &machineNumaInfo);
+            configuredPoolThreads = activeThreads;
+        }
         
         return fastllmNumaConfig;
     }
@@ -578,7 +679,7 @@ namespace fastllm {
     std::vector<std::vector<int>> GetNumasCudaWorkerCpuSets(
             const std::vector<int> &devices) {
         std::vector<std::vector<int>> result(devices.size());
-        if (devices.empty()) return result;
+        if (devices.empty() || HostMoeIsUnbound()) return result;
 #if defined(USE_CUDA) && defined(__linux__)
         cpu_set_t allowed;
         if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return result;
@@ -817,7 +918,7 @@ namespace fastllm {
             const int threads = std::max(1, std::min(rows, GetNumaConfig()->threads));
             static thread_local std::vector<QuantizeGgufOp> ops;
             ops.resize(threads);
-            auto *pool = GetAlivePool();
+            auto *pool = GetHostMoePool();
             for (int t = 0; t < threads; ++t) {
                 auto &op = ops[t];
                 op.source = source; op.output = input; op.sourceType = sourceType; op.type = type;
@@ -848,7 +949,7 @@ namespace fastllm {
                 static thread_local std::vector<QuantizeOp> ops;
                 ops.resize(threads);
                 const int per = (blocks + threads - 1) / threads;
-                auto *pool = GetAlivePool();
+                auto *pool = GetHostMoePool();
                 for (int i = 0; i < threads; ++i) {
                     const int start = std::min(i * per, blocks);
                     const int end = std::min(start + per, blocks);
@@ -910,7 +1011,7 @@ namespace fastllm {
             Float32ToFloat16(swiglu, (uint16_t*)downInput, interDim);
         } else if (downInputType >= DataType::DATA_GGUF_FORMAT &&
                    downInputType < DataType::DATA_GGUF_FORMAT_END) {
-            RunMultiThreadConvertFromFloat32(downInput, downInputType, swiglu, 1, interDim, GetAlivePool());
+            RunMultiThreadConvertFromFloat32(downInput, downInputType, swiglu, 1, interDim, GetHostMoePool());
         } else {
             ErrorInFastLLM("DeepSeek-V4 NUMA MoE requires a floating-point down activation type.\n");
         }
@@ -921,9 +1022,12 @@ namespace fastllm {
                type == static_cast<DataType>(DataType::DATA_GGUF_FORMAT + GGML_TYPE_Q8_K32);
     }
 
-    static bool CanPrepareDeepSeekV4Q8K(DataType type, int columns, int activationQuantBlock) {
-        return IsQ8KActivationType(type) && columns % QK_K == 0 &&
-               (activationQuantBlock == 32 || activationQuantBlock == 128);
+    static int DeepSeekV4QuantizedPrepareBlock(DataType type, int columns, int activationQuantBlock) {
+        if (activationQuantBlock != 32 && activationQuantBlock != 128) return 0;
+        const int block = IsQ8KActivationType(type) ? QK_K :
+            type == static_cast<DataType>(DataType::DATA_GGUF_FORMAT + GGML_TYPE_Q8_0)
+                ? std::max(QK8_0, activationQuantBlock) : 0;
+        return block && columns % block == 0 ? block : 0;
     }
 
     struct MultiThreadDeepSeekV4NumasDownPrepareOp : MultiThreadBaseOp {
@@ -1020,6 +1124,12 @@ namespace fastllm {
                 Float32ToFloat16(
                     swigluData + st,
                     (uint16_t*)downInputData + st, end - st);
+            } else if (downInputType == static_cast<DataType>(
+                           DataType::DATA_GGUF_FORMAT + GGML_TYPE_Q8_0)) {
+                // Own complete FP8 and Q8_0 blocks. Convert directly on this
+                // worker, without recursively submitting to the same pool.
+                ConvertFromFloat32(downInputData + GetDataBytes(downInputType, 1, st),
+                    downInputType, swigluData + st, 1, end - st);
             } else {
                 ErrorInFastLLM(
                     "Unsupported DeepSeek-V4 NUMA MoE down activation type.\n");
@@ -1139,7 +1249,7 @@ namespace fastllm {
         std::vector<std::vector<MultiThreadBaseOp*>> &tasks,
         bool deleteTasks = true
     ) {
-        auto *pool = GetAlivePool();
+        auto *pool = GetHostMoePool();
         auto *numaConfig = GetNumaConfig();
         DeepSeekV4NumasSchedulerWorkspace localWorkspace;
         static thread_local DeepSeekV4NumasSchedulerWorkspace workspace;
@@ -1581,7 +1691,7 @@ namespace fastllm {
         std::vector<NumasMoeGemmQueueContext> &contexts,
         const std::function<void()> *submitGpu = nullptr
     ) {
-        auto *pool = GetAlivePool();
+        auto *pool = GetHostMoePool();
         auto *numaConfig = GetNumaConfig();
         NumasMoeGemmSchedulerWorkspace localWorkspace;
         static thread_local NumasMoeGemmSchedulerWorkspace
@@ -2095,6 +2205,51 @@ namespace fastllm {
         }
     };
 
+    // Native scored decode keeps the same contiguous row partition and fused
+    // arithmetic. Workers construct their short-lived jobs locally, avoiding
+    // per-layer task-vector construction on the GPU/CPU dispatcher thread.
+    struct NumasMoeNativeScoredContext {
+        Data **weights = nullptr;
+        const std::vector<int> *routes = nullptr;
+        const int32_t *indices = nullptr;
+        const float *scores = nullptr;
+        uint8_t *input = nullptr, *downInput = nullptr;
+        float *gateUp = nullptr, *swiglu = nullptr, *output = nullptr;
+        int hidden = 0, inter = 0, nodes = 0, phase = 0, quantBlock = 32;
+        size_t downBytes = 0;
+        float limit = 0;
+    };
+    struct NumasMoeNativeScoredWorker : MultiThreadBaseOp, NumasMoeWorkerTiming {
+        NumasMoeNativeScoredContext *context = nullptr;
+        int node = 0, first = 0, last = 0;
+        void Run() override {
+            auto &c = *context;
+            const bool gate = c.phase == 0;
+            const int columns = gate ? c.inter * 2 : c.hidden;
+            const int perNode = columns / c.nodes, base = node * perNode;
+            for (int start = first; start < last;) {
+                const int item = start / perNode, row = start % perNode;
+                const int rows = std::min(perNode - row, last - start);
+                const int route = (*c.routes)[item];
+                Data &weight = *c.weights[2 * (c.indices[route] + 1) + c.phase];
+                float *destination = gate ? c.gateUp + item * columns + base :
+                    c.output + route * c.hidden + base;
+                MultiThreadGemmOp gemm(gate ? c.input : c.downInput + item * c.downBytes,
+                    BFLOAT16, weight.numasData[node], weight.GetDataType(),
+                    reinterpret_cast<uint8_t *>(destination), FLOAT32, 1,
+                    gate ? c.hidden : c.inter, columns, row, row + rows);
+                MultiThreadDeepSeekV41NumasDecodeOp task(gemm,
+                    gate ? c.gateUp + item * columns : nullptr,
+                    gate ? c.swiglu + item * c.inter : nullptr,
+                    gate ? c.downInput + item * c.downBytes : nullptr,
+                    BFLOAT16, base, gate ? c.scores[route] : 0, c.limit, c.quantBlock);
+                task.Run();
+                start += rows;
+            }
+            Complete();
+        }
+    };
+
     // Reuse one descriptor per pool worker. Routing and activation pointers
     // are rebound for each row; workers construct their small GEMM views on
     // their own stacks instead of building vectors on the submitting thread.
@@ -2109,6 +2264,7 @@ namespace fastllm {
         int gateUnitRows = 4;
         size_t downRowBytes = 0;
         bool gate = true, fuseConvert = false, skipCrossSwiglu = false, roundDown = false;
+        bool canonical = false;
     };
 
     struct NumasMoeDecodeWorker : MultiThreadBaseOp, NumasMoeWorkerTiming {
@@ -2132,10 +2288,16 @@ namespace fastllm {
                 const int end = std::min(perNode, start + last - row);
                 const int expert = (*c.experts)[slot].first;
                 Data &weight = *c.weights[expert * 2 + (c.gate ? 0 : 1)];
-                if (c.gate) {
+                uint8_t *record = c.canonical ? weight.cpuData : weight.numasData[node];
+                if (c.gate && c.canonical) {
+                    MultiThreadGemmOp task(c.input, c.inputType, record, weight.GetDataType(),
+                        reinterpret_cast<uint8_t *>(c.gateUp + size_t(slot) * columns), FLOAT32,
+                        1, c.inputDim, columns, start, end);
+                    task.Run();
+                } else if (c.gate) {
                     MultiThreadGemmAndCrossSwigluOp task(
                         expert == 0 && c.sharedInput ? c.sharedInput : c.input,
-                        c.inputType, weight.numasData[node], weight.GetDataType(),
+                        c.inputType, record, weight.GetDataType(),
                         reinterpret_cast<uint8_t*>(c.gateUp +
                             (size_t)slot * columns + base), FLOAT32,
                         c.swiglu + (size_t)slot * c.interDim,
@@ -2148,7 +2310,7 @@ namespace fastllm {
                     auto *destination = c.downOutput + (size_t)outputSlot * columns + base;
                     MultiThreadGemmOp task(
                         c.downInput + slot * c.downRowBytes, c.downType,
-                        weight.numasData[node], weight.GetDataType(),
+                        record, weight.GetDataType(),
                         reinterpret_cast<uint8_t*>(destination), FLOAT32,
                         1, c.interDim, columns, start, end);
                     task.Run();
@@ -2178,6 +2340,22 @@ namespace fastllm {
                 const auto &expert = (*c.experts)[slot];
                 const bool quantize = activationQuantBlock == 32 ||
                     IsDeepSeekV4QuantizedWeight(*c.weights[2 * expert.first + 1]);
+                if (c.canonical) {
+                    // The disk oracle stores separate gate/up halves and
+                    // applies the route score before multiplying the up row.
+                    std::array<float, QK_K> values;
+                    const auto *projections = c.gateUp + size_t(slot) * c.interDim * 2;
+                    for (int j = 0; j < block; ++j) {
+                        float g = RoundFloat32ToBFloat16RNE(projections[start + j]);
+                        float u = RoundFloat32ToBFloat16RNE(projections[c.interDim + start + j]);
+                        if (swigluLimit > 0) { g = std::min(g, swigluLimit); u = std::clamp(u, -swigluLimit, swigluLimit); }
+                        values[j] = RoundFloat32ToBFloat16RNE((expert.second * (g / (1.f + std::exp(-g)))) * u);
+                    }
+                    QuantizeDeepSeekV4FP8Activation(values.data(), block, 32);
+                    ConvertFromFloat32(c.downInput + slot * c.downRowBytes + GetDataBytes(c.downType, 1, start),
+                        c.downType, values.data(), 1, block);
+                    continue;
+                }
                 MultiThreadDeepSeekV4NumasDownPrepareOp prepare(
                     c.gateUp + (size_t)slot * c.interDim * 2,
                     c.swiglu + (size_t)slot * c.interDim,
@@ -2205,7 +2383,7 @@ namespace fastllm {
         size_t inputBytes = 0, downBytes = 0;
         int hidden = 0, inter = 0, node = 0, nodes = 1;
         int phase = 0, units = 0, tasks = 0;
-        bool scoredExact = false;
+        bool scoredExact = false, canonical = false;
         int topk = 0;
 
         void RunBatch(int task) const {
@@ -2219,6 +2397,66 @@ namespace fastllm {
                 const int width = std::min(perNode - column, end - start);
                 Data &weight = *weights[2 * group.expert + phase];
                 if (scoredExact) {
+                    uint8_t *record = canonical ? weight.cpuData : weight.numasData[node];
+                    const auto type = static_cast<ggml_type>(weight.ggmlType);
+                    if (group.rows > 1 && (type == GGML_TYPE_IQ2_XXS_R4 || type == GGML_TYPE_IQ2_XS_R4)) {
+                        const int inner = phase == 0 ? hidden : inter;
+                        const size_t weightBytes = ggml_row_size(type, inner);
+                        for (int first = 0; first < group.rows; first += 8) {
+                            const int batch = std::min(8, group.rows - first);
+                            mmid_row_mapping mapping[8];
+                            for (int r=0;r<batch;++r) {
+                                const int slot=group.rowOffset+first+r, route=(*routes)[slot];
+                                mapping[r] = phase == 0 ? mmid_row_mapping{slot,route/topk} :
+                                    mmid_row_mapping{route,slot};
+                            }
+                            // ne11=1 makes i2 the source row; i1 selects the
+                            // independent destination row without copying Q8 data.
+                            DataInfo info{(phase == 0 ? gateUp : output) + base + column,
+                                reinterpret_cast<const char *>(phase == 0 ? input : downInput),
+                                size_t(columns), phase == 0 ? inputBytes : downBytes,0,1,mapping,0};
+                            GetMulMatFunction(type,batch)(inner,record+size_t(column)*weightBytes,
+                                weightBytes,info,width);
+                            if (phase == 1) for (int r=0;r<batch;++r) {
+                                float *dst=output+size_t(mapping[r].i1)*hidden+base;
+                                MultiThreadDeepSeekV4NumasRoundOutputOp round(dst,column,column+width);
+                                round.Run();
+                            }
+                        }
+                        start += width;
+                        continue;
+                    }
+                    if (group.rows > 1 && (type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M ||
+                            type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS)) {
+                        const int inner = phase == 0 ? hidden : inter;
+                        const size_t weightBytes = ggml_row_size(type, inner);
+                        for (int first = 0; first < group.rows; first += 8) {
+                            const int batch = std::min(8, group.rows - first);
+                            const void *inputs[8];
+                            float *outputs[8];
+                            for (int r = 0; r < batch; ++r) {
+                                const int slot = group.rowOffset + first + r, route = (*routes)[slot];
+                                inputs[r] = phase == 0 ? input + (route / topk) * inputBytes :
+                                    downInput + slot * downBytes;
+                                outputs[r] = phase == 0 ? gateUp + (size_t)slot * columns + base :
+                                    output + (size_t)route * hidden + base;
+                            }
+                            for (int c = column; c < column + width; ++c) {
+                                float values[8];
+                                const auto dot = type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M ?
+                                    ggml_vec_dot_iq1_q8_K_batch : ggml_vec_dot_iq2_q8_K_batch;
+                                dot(type, inner, record + (size_t)c * weightBytes, inputs, values, batch);
+                                // Match LinearQ8K's bias-free +0, including signed zero.
+                                for (int r = 0; r < batch; ++r) outputs[r][c] = values[r] + 0.0f;
+                            }
+                            if (phase == 1) for (int r = 0; r < batch; ++r) {
+                                MultiThreadDeepSeekV4NumasRoundOutputOp round(outputs[r], column, column + width);
+                                round.Run();
+                            }
+                        }
+                        start += width;
+                        continue;
+                    }
                     // Reuse one expert's cache-sized weight tile across all
                     // routed rows, but retain the one-row dot/reduction tree.
                     for (int tile = column; tile < column + width; tile += 64) {
@@ -2226,10 +2464,16 @@ namespace fastllm {
                         for (int r = 0; r < group.rows; ++r) {
                             const int slot = group.rowOffset + r;
                             const int route = (*routes)[slot];
-                            if (phase == 0) {
+                            if (phase == 0 && canonical) {
+                                MultiThreadGemmOp op(input + (route / topk) * inputBytes, inputType,
+                                    record, weight.GetDataType(),
+                                    reinterpret_cast<uint8_t *>(gateUp + (size_t)slot * columns),
+                                    FLOAT32, 1, hidden, columns, tile, stop);
+                                op.Run();
+                            } else if (phase == 0) {
                                 MultiThreadGemmAndCrossSwigluOp op(
                                     input + (route / topk) * inputBytes, inputType,
-                                    weight.numasData[node], weight.GetDataType(),
+                                    record, weight.GetDataType(),
                                     reinterpret_cast<uint8_t *>(gateUp + (size_t)slot * columns + base),
                                     FLOAT32, swiglu + (size_t)slot * inter,
                                     1, hidden, columns, tile, stop, base, nullptr, downType, true);
@@ -2237,7 +2481,7 @@ namespace fastllm {
                             } else {
                                 float *destination = output + (size_t)route * hidden + base;
                                 MultiThreadGemmOp op(downInput + slot * downBytes, downType,
-                                    weight.numasData[node], weight.GetDataType(),
+                                    record, weight.GetDataType(),
                                     reinterpret_cast<uint8_t *>(destination), FLOAT32,
                                     1, inter, columns, tile, stop);
                                 op.Run();
@@ -2311,12 +2555,15 @@ namespace fastllm {
     };
 
     struct FastllmMoeDataManagerNumas {
+            NumasMoeNativeScoredContext nativeScoredContext;
+            std::vector<NumasMoeNativeScoredWorker> nativeScoredWorkers;
             NumasMoeDecodeContext decodeContext;
             std::vector<NumasMoeDecodeWorker> rowWorkers;
             std::vector<NumasMoeScoredPrepareWorker> scoredPrepareWorkers;
             std::vector<std::unique_ptr<NumasMoeHybridDecodeQueue>> hybridDecodeQueues;
             std::vector<NumasMoeHybridDecodeWorker> hybridDecodeWorkers;
             std::vector<NumasMoeTaskList> decodeWorkers;
+            std::vector<int> activeDecodeWorkers;
             std::vector<std::vector<MultiThreadDeepSeekV41NumasDecodeOp>> fusedDecodeTasks;
             std::vector <float, alignedAllocator<float, 64> > gateUpOutput, swigluOutput, downOutput, reduceOutput;
             std::vector <float, alignedAllocator<float, 64> > inputFloat32;  // 当 input 非 FLOAT32 时暂存转成 float32 的数据
@@ -2715,10 +2962,10 @@ namespace fastllm {
     // 每层一个 MoE 缓存，避免层间共享导致的数据竞争。缓存中包含 CUDA
     // staging buffers，因此不能依赖跨翻译单元的静态析构顺序：CUDA 内存池可能
     // 先被析构。使用进程生命周期的容器，并由 release_memory 在 CUDA 仍可用时显式清理。
-    static std::unordered_map<int, FastllmMoeDataManagerNumas> &
+    static std::map<std::pair<bool, int>, FastllmMoeDataManagerNumas> &
     GetNumasMoeRuntimeCache() {
         static auto *cache =
-            new std::unordered_map<int, FastllmMoeDataManagerNumas>();
+            new std::map<std::pair<bool, int>, FastllmMoeDataManagerNumas>();
         return *cache;
     }
 
@@ -2726,7 +2973,7 @@ namespace fastllm {
         static std::mutex mutex;
         std::lock_guard<std::mutex> lock(mutex);
         // References remain valid when another stage inserts its own slot.
-        return GetNumasMoeRuntimeCache()[workspace];
+        return GetNumasMoeRuntimeCache()[{HostMoeIsUnbound(), workspace}];
     }
 
     void ClearNumasMoeRuntimeCache() {
@@ -2888,11 +3135,20 @@ namespace fastllm {
             bool usePinned = allowPinned &&
                              MoeEnvConfig::GetInstance().GetPinnedWeight();
 
-            auto allocFunc = [usePinned](size_t size, int node) -> void* {
+            bool allPinned = usePinned;
+            std::vector<void *> registrations;
+            auto allocFunc = [&](size_t size, int node) -> void* {
+                void *ptr = allocate_aligned_numa(size, node);
+                AssertInFastLLM(ptr != nullptr, "NUMA weight allocation failed.\n");
+#ifdef USE_CUDA
                 if (usePinned) {
-                    return allocate_pinned_numa(size, node);
+                    if (FastllmCudaHostRegister(ptr, size)) registrations.push_back(ptr);
+                    else allPinned = false;
                 }
-                return allocate_aligned_numa(size, node);
+#else
+                allPinned = false;
+#endif
+                return ptr;
             };
 
             if (data->dataType == DataType::DATA_GGUF_FORMAT) {
@@ -3108,7 +3364,12 @@ namespace fastllm {
                 }
             }
             data->expansionBytes = data->GetBytes();
-            data->isPinned = usePinned;
+            // A failed registration is ordinary RAM, not a mapped source.
+            // Release partial pins so small graph/transfer buffers keep room.
+#ifdef USE_CUDA
+            if (!allPinned) for (void *ptr : registrations) FastllmCudaHostUnregister(ptr);
+#endif
+            data->isPinned = allPinned;
         }
 
         if (data->dataType == DataType::INT4_GROUP32) {
@@ -3251,9 +3512,12 @@ namespace fastllm {
         std::vector<Entry> entries;
         size_t arenaBytes = 0;
         std::set<Data*> seen;
-        // Bound temporary duplication while replacing the source allocations.
-        // A tensor larger than the budget gets an arena of its own.
-        constexpr size_t batchBytes = 256ULL * 1024 * 1024;
+        // Bound source duplication and pin-registration metadata. Older Linux
+        // kernels allocate a contiguous page-pointer array in get_user_pages;
+        // a 256 MiB registration needs 512 KiB of contiguous kernel memory and
+        // can fail on a fragmented, nearly full node. Keep ordinary batches
+        // at 64 MiB; a single larger tensor still gets its own arena.
+        constexpr size_t batchBytes = 64ULL * 1024 * 1024;
         auto flush = [&]() {
             if (entries.empty()) return;
             // Each task owns a distinct tensor. Keep the interleave -> repack
@@ -3290,7 +3554,7 @@ namespace fastllm {
             // Copy and retire sources in smaller waves. An entire arena still
             // gets one CUDA registration, but no longer needs to coexist with
             // all of its source pages. This leaves headroom for unreleased edge
-            // pages without raising the previous 256 MiB duplication budget.
+            // pages without exceeding the arena duplication budget.
             constexpr size_t copyWaveBytes = 32ULL * 1024 * 1024;
             for (size_t begin = 0; begin < entries.size();) {
                 size_t end = begin, waveBytes = 0;
@@ -3344,22 +3608,78 @@ namespace fastllm {
                 }
             }
 #endif
-            const bool pinned = std::all_of(arena->pinned.begin(), arena->pinned.end(),
-                                            [](bool value) { return value; });
+            auto allPinned = [](const std::shared_ptr<NumasMoeWeightArena> &owner) {
+                return std::all_of(owner->pinned.begin(), owner->pinned.end(),
+                                   [](bool value) { return value; });
+            };
+            std::vector<std::shared_ptr<NumasMoeWeightArena>> entryArenas(entries.size(), arena);
+            std::vector<size_t> entryOffsets;
+            entryOffsets.reserve(entries.size());
+            for (const Entry &entry : entries) entryOffsets.push_back(entry.offset);
+#ifdef USE_CUDA
+            if (usePinned && !allPinned(arena)) {
+                // A large registration can fail even when smaller registrations
+                // succeed. Split at tensor boundaries: an expert must remain in
+                // one CUDA mapping for its device pointer and DMA source to be
+                // contiguous. Keep the original arena alive until every retry
+                // has copied its bytes; the original source tensors are retired.
+                size_t recovered = 0;
+                std::function<void(size_t, size_t)> retry = [&](size_t begin, size_t end) {
+                    const size_t offset = entries[begin].offset;
+                    const size_t bytes = entries[end - 1].offset +
+                        entries[end - 1].shardBytes - offset;
+                    auto smaller = std::make_shared<NumasMoeWeightArena>(bytes, config->numaCnt);
+                    bool allocated = true;
+                    for (int node = 0; node < config->numaCnt; ++node) {
+                        smaller->nodes[node] = (uint8_t*)allocate_aligned_numa(bytes, node);
+                        if (smaller->nodes[node] == nullptr) { allocated = false; break; }
+                        memcpy(smaller->nodes[node], arena->nodes[node] + offset, bytes);
+                        smaller->pinned[node] = FastllmCudaHostRegister(smaller->nodes[node], bytes);
+                    }
+                    if (allocated && allPinned(smaller)) {
+                        for (size_t i = begin; i < end; ++i) {
+                            entryArenas[i] = smaller;
+                            entryOffsets[i] = entries[i].offset - offset;
+                        }
+                        recovered += end - begin;
+                        return;
+                    }
+                    // Retire partial registrations before trying smaller ranges.
+                    // An unsplittable failure retains the original CPU fallback.
+                    smaller.reset();
+                    if (end - begin > 1) {
+                        const size_t middle = begin + (end - begin) / 2;
+                        retry(begin, middle);
+                        retry(middle, end);
+                    }
+                };
+                if (entries.size() > 1) {
+                    const size_t middle = entries.size() / 2;
+                    retry(0, middle);
+                    retry(middle, entries.size());
+                } else {
+                    retry(0, 1);
+                }
+                printf("NUMA MoE arena registration retry: %zu/%zu weights recovered.\n",
+                       recovered, entries.size());
+            }
+#endif
             {
                 auto &owners = GetNumasMoeWeightArenaOwners();
                 std::lock_guard<std::mutex> guard(owners.mutex);
                 owners.weights.reserve(owners.weights.size() + entries.size());
-                for (const Entry &entry : entries) {
+                for (size_t i = 0; i < entries.size(); ++i) {
+                    const Entry &entry = entries[i];
+                    const auto &owner = entryArenas[i];
                     Data *weight = entry.weight;
                     weight->numasData.resize(config->numaCnt);
-                    owners.weights.emplace(weight, arena);
+                    owners.weights.emplace(weight, owner);
                     for (int node = 0; node < config->numaCnt; ++node) {
-                        weight->numasData[node] = arena->nodes[node] + entry.offset;
+                        weight->numasData[node] = owner->nodes[node] + entryOffsets[i];
                     }
                     weight->numasNVFP4AllScalesFuseMagic = false;
                     weight->expansionBytes = weight->GetBytes();
-                    weight->isPinned = pinned;
+                    weight->isPinned = allPinned(owner);
                 }
             }
             registered = true;
@@ -3892,7 +4212,69 @@ namespace fastllm {
         return weight->GetLinearActDataType(batchSize);
     }
 
+    bool CanRunHostMoe(const DataDict &datas, const IntDict &params) {
+        if (params.count("gateType") && params.at("gateType") != int(MoeGateSwiglu)) return false;
+        if (params.count("diskMoeDecode") && params.at("diskMoeDecode")) return false;
+        const auto it = datas.find("weights");
+        const int count = params.count("weights___batch") ? params.at("weights___batch") : 0;
+        if (it == datas.end() || !it->second || count < 4 || count % 2) return false;
+        auto **weights = reinterpret_cast<Data **>(it->second);
+        if (!weights[2]) return false;
+        auto bias = datas.find("biass");
+        if (bias != datas.end() && bias->second &&
+            (!params.count("biass___batch") || params.at("biass___batch") != count)) return false;
+        for (int i = 0; i < count; ++i) {
+            const auto *weight = weights[i];
+            if (bool(weight) != bool(weights[i ^ 1])) return false;
+            if (i >= 2 && !weight) return false;
+            if (weight && (weight->isDiskWeight || weight->dataDevice != DataDevice::CPU ||
+                !IsNumasLinearWeightSupported(weight) ||
+                (weight->numasData.empty() ? !weight->cpuData :
+                 !weight->hostMoeUnbound || !IsNumasLinearWeightRegistered(weight)))) return false;
+            if (bias != datas.end() && bias->second) {
+                auto *b = reinterpret_cast<Data **>(bias->second)[i];
+                if (b && !b->dims.empty()) return false;
+            }
+        }
+        return true;
+    }
+
+    void RegisterUnboundHostMoe(Data *const *weights, int count) {
+        std::vector<std::pair<Data *, std::string>> pending;
+        for (int i = 0; i < count; ++i)
+            if (weights[i] && !IsNumasLinearWeightRegistered(weights[i]))
+                pending.push_back({weights[i], i % 2 ? "linear" : "linearSwiglu"});
+        if (!pending.empty()) RegisterHostMoeWeightBatch(pending, true);
+    }
+
+    void RegisterHostMoeWeightBatch(const std::vector<std::pair<Data*, std::string>> &weights,
+            bool unbound, const std::function<void(size_t)> &onProgress) {
+        HostMoePlacementScope placement(unbound);
+        for (const auto &entry : weights) {
+            if (!entry.first) continue;
+            AssertInFastLLM(entry.first->numasData.empty() || entry.first->hostMoeUnbound == unbound,
+                           "Cannot change registered host expert placement.\n");
+            entry.first->hostMoeUnbound = unbound;
+        }
+        RegisterNumasMoeWeightBatch(weights, onProgress);
+        // GGUF batch registration already owns its arenas. Give individually
+        // converted unbound native weights the same deterministic ownership.
+        if (unbound) {
+            auto &owners = GetNumasMoeWeightArenaOwners();
+            std::lock_guard<std::mutex> lock(owners.mutex);
+            for (const auto &entry : weights) {
+                auto *weight = entry.first;
+                if (!weight || weight->numasData.empty() || owners.weights.count(weight)) continue;
+                auto arena = std::make_shared<NumasMoeWeightArena>(weight->GetBytes(), 1);
+                arena->nodes = weight->numasData;
+                arena->pinned.assign(1, weight->isPinned);
+                owners.weights.emplace(weight, std::move(arena));
+            }
+        }
+    }
+
     bool CanRunNumasMoeDecodeExperts(Data *const *weights, int weightsBatch) {
+        HostMoePlacementScope placement(weights && weightsBatch >= 4 ? weights[2] : nullptr);
         if (!weights || weightsBatch < 4 || weightsBatch % 2 || weights[0] || weights[1]) return false;
         auto *config = GetNumaConfig();
         for (int i = 2; i < weightsBatch; ++i) {
@@ -3928,7 +4310,8 @@ namespace fastllm {
             Data **weights, const int32_t *indices, const int32_t *gpuIndices,
             int topk, int layer, const float *routeScores, float swigluLimit,
             const std::function<void()> &submitGpu, int activationQuantBlock = 32,
-            double *cpuElapsedUs = nullptr) {
+            double *cpuElapsedUs = nullptr, bool canonical = false) {
+        HostMoePlacementScope placement(canonical || weights[2]->hostMoeUnbound);
         const bool scoredBfloat = routeScores != nullptr;
         const bool scoredGguf = scoredBfloat && weights[2]->dataType == DataType::DATA_GGUF_FORMAT;
         double cpuHostStart = cpuElapsedUs ? NumasProfileNowMs() * 1000 : 0;
@@ -3939,7 +4322,7 @@ namespace fastllm {
         };
         auto &work = GetNumasMoeRuntimeWorkspace(layer % 2);
         auto *config = GetNumaConfig();
-        auto *pool = GetAlivePool();
+        auto *pool = GetHostMoePool();
         auto &routes = work.activeExperts;
         routes.clear();
         for (int r = 0; r < topk; ++r)
@@ -3957,8 +4340,8 @@ namespace fastllm {
                         ((activationQuantBlock == 32 || activationQuantBlock == 128) &&
                          (scoredGguf || inter % (config->numaCnt * activationQuantBlock) == 0)),
                         "Scored MoE decode requires complete activation blocks in each NUMA shard.\n");
-        const DataType gateAct = GetNumasLinearActDataType(weights[2], 1);
-        const DataType downAct = GetNumasLinearActDataType(weights[3], 1);
+        const DataType gateAct = canonical ? weights[2]->GetLinearActDataType(1) : GetNumasLinearActDataType(weights[2], 1);
+        const DataType downAct = canonical ? weights[3]->GetLinearActDataType(1) : GetNumasLinearActDataType(weights[3], 1);
         const bool q8Down = downAct == static_cast<DataType>(
             int(DataType::DATA_GGUF_FORMAT) + GGML_TYPE_Q8_0);
         const bool quantizeDownRows = downAct >= DataType::DATA_GGUF_FORMAT &&
@@ -3977,22 +4360,24 @@ namespace fastllm {
             if (scoredBfloat && activationQuantBlock == 32)
                 QuantizeNumasV41Input(work.realInput.data(), gateAct, 1, hidden);
         }
-        auto runWorkers = [&](auto &workers, bool overlap) {
+        auto runWorkers = [&](auto &workers, bool overlap, const std::vector<int> *active = nullptr) {
+            const int workerCount = active ? int(active->size()) : config->threads;
+            auto id = [&](int t) { return active ? (*active)[t] : t; };
             const double start = cpuElapsedUs ? NumasProfileNowMs() * 1000 : 0;
             if (cpuElapsedUs) cpuWorkUs += start - cpuHostStart;
-            for (auto &worker : workers) worker.measureTime = cpuElapsedUs != nullptr;
-            for (int t = 0; t < config->threads; ++t) pool->PushOp(t, &workers[t]);
+            for (int t = 0; t < workerCount; ++t) workers[id(t)].measureTime = cpuElapsedUs != nullptr;
+            for (int t = 0; t < workerCount; ++t) pool->PushOp(id(t), &workers[id(t)]);
             try {
                 if (overlap && submitGpu) submitGpu();
             } catch (...) {
                 // Jobs borrow the layer workspace; drain them before unwinding.
-                for (int t = 0; t < config->threads; ++t) pool->Wait(t);
+                for (int t = 0; t < workerCount; ++t) pool->Wait(id(t));
                 throw;
             }
-            for (int t = 0; t < config->threads; ++t) pool->Wait(t);
+            for (int t = 0; t < workerCount; ++t) pool->Wait(id(t));
             if (cpuElapsedUs) {
                 double completed = start;
-                for (const auto &worker : workers) completed = std::max(completed, worker.completedUs);
+                for (int t = 0; t < workerCount; ++t) completed = std::max(completed, workers[id(t)].completedUs);
                 cpuWorkUs += completed - start;
                 cpuHostStart = NumasProfileNowMs() * 1000;
             }
@@ -4005,6 +4390,8 @@ namespace fastllm {
             experts.clear();
             for (int route : routes) experts.emplace_back(indices[route] + 1, routeScores[route]);
             auto &context = work.decodeContext;
+            context.canonical = canonical;
+            struct ResetCanonical { NumasMoeDecodeContext &c; ~ResetCanonical() { c.canonical = false; } } reset{context};
             context.weights = weights; context.experts = &experts;
             context.outputRoutes = &routes;
             context.input = work.realInput.data(); context.sharedInput = nullptr;
@@ -4027,14 +4414,14 @@ namespace fastllm {
             }
             context.gate = true;
             runWorkers(work.rowWorkers, true);
-            const bool q8k = CanPrepareDeepSeekV4Q8K(downAct, inter, activationQuantBlock);
+            const int prepareBlock = DeepSeekV4QuantizedPrepareBlock(downAct, inter, activationQuantBlock);
             const bool floating = downAct == FLOAT32 || downAct == FLOAT16 || downAct == BFLOAT16;
-            if (q8k || (floating && inter % activationQuantBlock == 0)) {
+            if (prepareBlock || (floating && inter % activationQuantBlock == 0)) {
                 work.scoredPrepareWorkers.resize(config->threads);
                 for (int t = 0; t < config->threads; ++t) {
                     auto &worker = work.scoredPrepareWorkers[t];
                     worker.context = &context; worker.worker = t; worker.workers = config->threads;
-                    worker.block = q8k ? QK_K : activationQuantBlock;
+                    worker.block = prepareBlock ? prepareBlock : activationQuantBlock;
                     worker.activationQuantBlock = activationQuantBlock; worker.swigluLimit = swigluLimit;
                 }
                 runWorkers(work.scoredPrepareWorkers, false);
@@ -4081,6 +4468,45 @@ namespace fastllm {
                 if (stage == 0)
                     ConvertFromFloat32(work.downInput.data(), downAct,
                         work.swigluOutput.data(), count, inter);
+            }
+            finishCpu();
+            return;
+        }
+        if (scoredBfloat && !canonical && gateAct == BFLOAT16 && downAct == BFLOAT16 &&
+            weights[2]->dataType == NVFP4_BLOCK_32_E8M0 &&
+            weights[3]->dataType == NVFP4_BLOCK_32_E8M0) {
+            auto &context = work.nativeScoredContext;
+            context.weights = weights; context.routes = &routes;
+            context.indices = indices; context.scores = routeScores;
+            context.input = work.realInput.data(); context.downInput = work.downInput.data();
+            context.gateUp = work.gateUpOutput.data(); context.swiglu = work.swigluOutput.data();
+            context.output = output;
+            context.hidden = hidden; context.inter = inter; context.nodes = config->numaCnt;
+            context.downBytes = downBytes; context.limit = swigluLimit;
+            context.quantBlock = activationQuantBlock;
+            work.nativeScoredWorkers.resize(config->threads);
+            auto &active = work.activeDecodeWorkers;
+            active.reserve(config->threads);
+            for (int phase = 0; phase < 2; ++phase) {
+                context.phase = phase;
+                const int columns = phase == 0 ? inter * 2 : hidden;
+                const int perNode = columns / config->numaCnt;
+                const int granularity = phase == 0 ? 2 * activationQuantBlock : 4;
+                const int units = count * perNode / granularity;
+                active.clear();
+                for (int node = 0; node < config->numaCnt; ++node) {
+                    const auto &workers = config->numaToCpuDict[node];
+                    const int threads = workers.size();
+                    for (int t = 0; t < threads; ++t) {
+                        const int id = workers[t].first;
+                        auto &worker = work.nativeScoredWorkers[id];
+                        worker.context = &context; worker.node = node;
+                        worker.first = (t * (units / threads) + std::min(t, units % threads)) * granularity;
+                        worker.last = worker.first + (units / threads + (t < units % threads)) * granularity;
+                        if (worker.first < worker.last) active.push_back(id);
+                    }
+                }
+                runWorkers(work.nativeScoredWorkers, phase == 0, &active);
             }
             finishCpu();
             return;
@@ -4163,7 +4589,14 @@ namespace fastllm {
                     }
                 }
             }
-            runWorkers(work.decodeWorkers, phase == 0);
+            // Small CPU subsets have fewer complete gate blocks than workers.
+            // Preserve the partition and arithmetic, but never wake or await a
+            // worker with no tasks (nor include its stale timing sample).
+            auto &active = work.activeDecodeWorkers;
+            active.clear(); active.reserve(config->threads);
+            for (int t = 0; t < config->threads; ++t)
+                if (!work.decodeWorkers[t].tasks.empty()) active.push_back(t);
+            runWorkers(work.decodeWorkers, phase == 0, &active);
             // Q8_K/Q8_1 and other GGUF activation formats retain the normal
             // whole-row quantizer after all gate/up tasks have completed.
             if (phase == 0 && quantizeDownRows)
@@ -4171,6 +4604,41 @@ namespace fastllm {
                     work.swigluOutput.data(), count, inter, pool);
         }
         finishCpu();
+    }
+
+    static bool ValidateCanonicalV41Experts(Data **weights, int weightsBatch,
+            const int32_t *indices, int topk) {
+        if (!weights || !indices || topk <= 0 ||
+            weightsBatch < 4 || weightsBatch % 2 || !weights[2] || !weights[3]) return false;
+        const int hidden = weights[2]->dims.size() == 2 ? weights[2]->dims[1] : 0;
+        const int inter = weights[3]->dims.size() == 2 ? weights[3]->dims[1] : 0;
+        if (hidden <= 0 || hidden % 256 || inter <= 0 || inter % 256) return false;
+        for (int r = 0; r < topk; ++r) {
+            const int e = indices[r] + 1;
+            if (e <= 0 || 2 * e + 1 >= weightsBatch) return false;
+            for (int part = 0; part < 2; ++part) {
+                const auto *w = weights[2 * e + part], *layout = weights[2 + part];
+                if (!w || !w->cpuData || w->dataType != DATA_GGUF_FORMAT || w->IsRepacked ||
+                    w->ggmlType != layout->ggmlType || w->dims != layout->dims) return false;
+                const auto act = ggml_type_vec_dot_type(static_cast<ggml_type>(w->ggmlType));
+                if (act != GGML_TYPE_Q8_K && act != GGML_TYPE_Q8_K32 &&
+                    act != GGML_TYPE_Q8_0 && act != GGML_TYPE_Q8_1) return false;
+                if (part && act == GGML_TYPE_Q8_1) return false;
+            }
+        }
+        if (weights[2]->dims[0] != 2 * inter || weights[3]->dims[0] != hidden) return false;
+        return true;
+    }
+
+    bool HostMoeCanonicalV41Decode(const float *input, float *output,
+            Data **weights, int weightsBatch, const int32_t *indices,
+            const float *scores, int topk, float swigluLimit) {
+        if (!input || !output || !scores ||
+            !ValidateCanonicalV41Experts(weights, weightsBatch, indices, topk)) return false;
+        std::vector<int32_t> owners(topk, -1);
+        NumasMoeDecodeExpertsImpl(input, output, weights, indices, owners.data(), topk,
+            0, scores, swigluLimit, {}, 32, nullptr, true);
+        return true;
     }
 
     void NumasMoeDecodeExperts(const float *input, float *output,
@@ -4250,6 +4718,10 @@ namespace fastllm {
     }
 
     bool IsNumasLinearWeightRegistered(const Data *weight) {
+        // A capability probe on an ordinary CPU weight must not initialize
+        // NUMA placement or bind the process's shared worker pool.
+        if (!weight || weight->numasData.empty()) return false;
+        HostMoePlacementScope placement(weight);
         if (!IsNumasLinearWeightSupported(weight)) {
             return false;
         }
@@ -4520,7 +4992,7 @@ namespace fastllm {
                 (size_t)n * m);
             RunMultiThreadConvertFromFloat32(
                 converted, DataType::BFLOAT16,
-                (const float*)input.cpuData, n, m, GetAlivePool());
+                (const float*)input.cpuData, n, m, GetHostMoePool());
             gemmInput = (const uint8_t*)converted;
             gemmInputType = DataType::BFLOAT16;
         } else if (input.dataType == DataType::BFLOAT16 &&
@@ -4739,7 +5211,7 @@ namespace fastllm {
     void DynamicScheduleTasks(
             std::vector<std::vector<MultiThreadBaseOp*>>& ops,
             bool deleteTasks = true) {
-        auto *pool = GetAlivePool();
+        auto *pool = GetHostMoePool();
         auto *numaConfig = GetNumaConfig();
         
         // 创建任务状态数组
@@ -4955,7 +5427,7 @@ namespace fastllm {
             return;
         }
 
-        AliveThreadPool *pool = GetAlivePool();
+        AliveThreadPool *pool = GetHostMoePool();
         if (!ggufPending.empty()) {
             // Repack every GGUF tensor before any row shard is copied.
             // Q*_K_R4 packs groups of rows together, so repacking a shard
@@ -5705,7 +6177,7 @@ namespace fastllm {
                 workspace.convertedInput.resize(convertedBytes);
                 RunMultiThreadConvertFromBFloat16(
                     workspace.convertedInput.data(), group.inputType,
-                    conversionSource, group.lines, columns, GetAlivePool());
+                    conversionSource, group.lines, columns, GetHostMoePool());
                 workspace.activeConvertedInputs.assign(
                     numaConfig->numaCnt, workspace.convertedInput.data());
             }
@@ -6469,7 +6941,7 @@ namespace fastllm {
         float swigluLimit = 0.0f,
         bool deepSeekV4Mode = false, int activationQuantBlock = 128, bool quantizeSharedExpert = false,
         float *perRouteOutput = nullptr, bool fp8EagerMode = false,
-        const std::function<void()> *submitGpu = nullptr
+        const std::function<void()> *submitGpu = nullptr, bool bf16ExpertMode = false
     );
 
     struct MoeBenchmarkShapeKey {
@@ -6563,8 +7035,12 @@ namespace fastllm {
             std::lock_guard<std::mutex> lock(profileLocker);
             auto &profile = profiles[key];
             if (!profile.initialized || profile.maxN < adaptiveN) {
+                // Cover the available bounded range in one pass. Otherwise a
+                // slightly busier expert rebuilds every curve on a later request,
+                // even after a representative prefill has warmed this shape.
+                const int benchmarkN = std::min(input.dims[0], hardMaxBenchmarkN);
                 if (!BuildProfile(profile, input, output, w1, w2, w3, weights, biass,
-                                  weightsBatch, sharedScale, adaptiveN, m)) {
+                                  weightsBatch, sharedScale, benchmarkN, m)) {
                     return defaultExpertLimit;
                 }
             }
@@ -6879,7 +7355,7 @@ namespace fastllm {
         if (swiglu) GetDeepSeekV4BFloat16SiluLookup();
         const int threads = rows < 8 ? 1 : std::min(rows, GetNumaConfig()->threads);
         std::vector<EagerFP8PrepareOp> tasks(threads);
-        auto *pool = GetAlivePool();
+        auto *pool = GetHostMoePool();
         for (int i = 0; i < threads; ++i) {
             auto &task = tasks[i];
             task.source = source; task.swiglu = swiglu; task.target = target;
@@ -6903,7 +7379,7 @@ namespace fastllm {
         float swigluLimit,
         bool deepSeekV4Mode, int activationQuantBlock, bool quantizeSharedExpert,
         float *perRouteOutput, bool fp8EagerMode,
-        const std::function<void()> *submitGpu
+        const std::function<void()> *submitGpu, bool bf16ExpertMode
     ) {
 #ifdef USE_CUDA
         LockNumasMoePipelineCpu();
@@ -6913,7 +7389,16 @@ namespace fastllm {
         int32_t *indexData = (int32_t*)index.cpuData;
         float *scoreData = (float*)score.cpuData;
 
-        auto *pool = GetAlivePool();
+        auto *pool = GetHostMoePool();
+
+        std::unique_ptr<AutotuneSampleScope> tuning;
+        if (AutotuneRecording()) {
+            size_t routes = 0;
+            for (int r = 0; r < bs * topk; ++r) routes += cpuExperts.count(indexData[r] + 1);
+            tuning.reset(new AutotuneSampleScope("cpu_experts",
+                {int(weights[2]->dataType), weights[2]->ggmlType,
+                 int(weights[3]->dataType), weights[3]->ggmlType, input.dims[1], weights[2]->dims[0], bs}, routes));
+        }
 
         int dim = output.dims[1];
         int inputDim = input.dims[1];
@@ -6931,7 +7416,7 @@ namespace fastllm {
                     IsNumasGroupedNVFP4Weight(weights[expert * 2 + 1]);
             });
         const bool useGroupedScratch =
-            (deepSeekV4Mode && bs > 1 && bs <= 8) || nvfp4Grouped || fp8EagerMode;
+            (deepSeekV4Mode && bs > 1 && bs <= 8) || nvfp4Grouped || fp8EagerMode || bf16ExpertMode;
         const bool preserveTopKOrder = nvfp4Grouped && bs < 32;
         // Keep decode groups below the BF16-prefill conversion threshold,
         // including repeated routes to one expert. SIMD kernels tile rows.
@@ -7094,7 +7579,7 @@ namespace fastllm {
             PrepareEagerFP8(inputFloat32.data(), realInput.data(), bs, inputDim);
         } else if (input.dataType == startDataType && input.dataType != DataType::FLOAT32) {
             size_t bytes = GetDataBytes(startDataType, bs, inputDim);
-            RunMultiThreadMemcpy(realInput.data(), (uint8_t*)input.cpuData, bytes, GetAlivePool());
+            RunMultiThreadMemcpy(realInput.data(), (uint8_t*)input.cpuData, bytes, GetHostMoePool());
         } else {
             const float *inputF32Ptr = nullptr;
             if (input.dataType == DataType::FLOAT32) {
@@ -7110,7 +7595,7 @@ namespace fastllm {
                 }
                 inputF32Ptr = inputFloat32.data();
             }
-            RunMultiThreadConvertFromFloat32(realInput.data(), startDataType, inputF32Ptr, bs, inputDim, GetAlivePool());
+            RunMultiThreadConvertFromFloat32(realInput.data(), startDataType, inputF32Ptr, bs, inputDim, GetHostMoePool());
         }
 
         std::vector<uint8_t, alignedAllocator<uint8_t, 64>> originalSharedInput;
@@ -7173,7 +7658,7 @@ namespace fastllm {
             }
             memcpyTasks.resize(idx);
         }
-        RunMultiThreadMemcpyMultiLines(memcpyTasks, GetAlivePool());
+        RunMultiThreadMemcpyMultiLines(memcpyTasks, GetHostMoePool());
 
         // 2. gateUp
         auto *numaConfig = GetNumaConfig();
@@ -7189,7 +7674,7 @@ namespace fastllm {
         const bool canFuseGroup32 =
             downInputDataType == DataType::INF_INT8_GROUP32 &&
             interDim % 32 == 0 && gateColsPerNuma % 64 == 0;
-        const bool canFuseDstConvert = !fp8EagerMode && (
+        const bool canFuseDstConvert = !fp8EagerMode && !bf16ExpertMode && (
             downInputDataType == DataType::FLOAT32 ||
             downInputDataType == DataType::FLOAT16 ||
             downInputDataType == DataType::BFLOAT16 ||
@@ -7202,17 +7687,17 @@ namespace fastllm {
             downInputDataType < DataType::DATA_GGUF_FORMAT &&
             NumasDeepSeekV4FastPathAvailable();
         // Cached Q2/Q4 experts use this grouped path even for one row.
-        // Their GEMM workers stay unchanged; prepare whole Q8_K blocks and
+        // Their GEMM workers stay unchanged; prepare whole Q8 blocks and
         // round/store the result with the existing parallel workers.
-        const bool useQ8KPrepare = enableDeepSeekV4LargeFast &&
-            CanPrepareDeepSeekV4Q8K(downInputDataType, interDim, activationQuantBlock);
+        const int quantizedPrepareBlock = enableDeepSeekV4LargeFast ?
+            DeepSeekV4QuantizedPrepareBlock(downInputDataType, interDim, activationQuantBlock) : 0;
         const bool useDeepSeekV4GroupedDecodeFast =
             useDeepSeekV4LargeFast && bs > 1 && bs <= 8 &&
             std::getenv(
                 "FASTLLM_DSV4_DISABLE_NUMAS_MOE_GROUPED_DECODE") ==
                 nullptr;
         const bool useGroupedGemmQueue =
-            useDeepSeekV4GroupedDecodeFast || nvfp4Grouped || (fp8EagerMode && bs > 1 && bs < 16);
+            useDeepSeekV4GroupedDecodeFast || nvfp4Grouped || bf16ExpertMode || (fp8EagerMode && bs > 1 && bs < 16);
         // A verifier layer can otherwise allocate and free hundreds of
         // fine-grained GEMM task objects. Store those exact same tasks in
         // contiguous vectors for small grouped decode/verification batches.
@@ -7223,10 +7708,10 @@ namespace fastllm {
             // gained by grouping repeated experts.
             stride = 208;
         }
-        const bool useDeepSeekV4PostOps = useDeepSeekV4LargeFast || useQ8KPrepare;
-        const bool skipRedundantCrossSwiglu = useDeepSeekV4PostOps || fp8EagerMode;
+        const bool useDeepSeekV4PostOps = useDeepSeekV4LargeFast || quantizedPrepareBlock;
+        const bool skipRedundantCrossSwiglu = useDeepSeekV4PostOps || fp8EagerMode || bf16ExpertMode;
         const bool useParallelDeepSeekV4Prepare =
-            useQ8KPrepare || (useDeepSeekV4LargeFast &&
+            quantizedPrepareBlock || (useDeepSeekV4LargeFast &&
                              interDim % (128 * numaConfig->numaCnt) == 0);
         const bool useParallelDeepSeekV4Store =
             useDeepSeekV4PostOps || (fp8EagerMode && bs >= 8);
@@ -7365,7 +7850,7 @@ namespace fastllm {
                     expandInput.data(), inputRowBytes,
                     startDataType, gateUpOutput.data(),
                     0, nid, inputDim, gateCols,
-                    gateColsPerNuma, (nvfp4Grouped || fp8EagerMode) ?
+                    gateColsPerNuma, (nvfp4Grouped || fp8EagerMode || bf16ExpertMode) ?
                         SelectNumasMoeGroupedColumnsPerTask(gateColsPerNuma,
                             groupedGemmExperts.size(),
                             numaConfig->numaToCpuDict[nid].size()) : stride);
@@ -7392,13 +7877,24 @@ namespace fastllm {
 
         // 4. swigluOutput -> downInput. DeepSeek-V4 must redo the fused
         // activation from gateUpOutput to preserve its BF16/clamp/route order.
-        if (fp8EagerMode) {
+        if (bf16ExpertMode) {
+            // Native BF16 projections round before SwiGLU, then the complete
+            // activation rounds once. Do not round SiLU or apply scores here.
+            const auto &silu = GetDeepSeekV4BFloat16SiluLookup();
+            for (size_t i = 0; i < (size_t)totalLines * interDim; ++i) {
+                const uint16_t gate = Float32ToBFloat16RNEBits(gateUpOutput[i * 2]);
+                const float up = RoundFloat32ToBFloat16RNE(gateUpOutput[i * 2 + 1]);
+                swigluOutput[i] = RoundFloat32ToBFloat16RNE(silu[gate] * up);
+            }
+            RunMultiThreadConvertFromFloat32(downInput.data(), downInputDataType,
+                swigluOutput.data(), totalLines, interDim, GetHostMoePool());
+        } else if (fp8EagerMode) {
             PrepareEagerFP8(gateUpOutput.data(), downInput.data(), totalLines, interDim, swigluOutput.data());
         } else if (useParallelDeepSeekV4Prepare) {
             offset = 0;
             const size_t downRowBytes =
                 GetDataBytes(downInputDataType, 1, interDim);
-            const int prepareColumns = useQ8KPrepare ? QK_K : interDim / numaConfig->numaCnt;
+            const int prepareColumns = quantizedPrepareBlock ? quantizedPrepareBlock : interDim / numaConfig->numaCnt;
             auto &prepareTaskStorage =
                 fastllmMoeDataManagerNumas.prepareTaskStorage;
             auto &prepareTasks =
@@ -7476,7 +7972,7 @@ namespace fastllm {
                     float* expertSwigluOutputPtr = swigluOutput.data() + offset * interDim;
                     uint8_t* expertDstOutputPtr = (uint8_t*)downInput.data() + offset * GetDataBytes(downInputDataType, 1, interDim);
                     RunMultiThreadConvertFromFloat32(expertDstOutputPtr, downInputDataType,
-                                                    expertSwigluOutputPtr, lines, interDim, GetAlivePool());
+                                                    expertSwigluOutputPtr, lines, interDim, GetHostMoePool());
                     offset += lines;
                 }
             }
@@ -7585,7 +8081,7 @@ namespace fastllm {
                     downInput.data(), downRowBytes,
                     downInputDataType, downOutput.data(),
                     1, nid, interDim, dim,
-                    dim / numaConfig->numaCnt, (nvfp4Grouped || fp8EagerMode) ?
+                    dim / numaConfig->numaCnt, (nvfp4Grouped || fp8EagerMode || bf16ExpertMode) ?
                         SelectNumasMoeGroupedColumnsPerTask(dim / numaConfig->numaCnt,
                             groupedGemmExperts.size(),
                             numaConfig->numaToCpuDict[nid].size()) : stride);
@@ -7645,6 +8141,18 @@ namespace fastllm {
         } else if (deepSeekV4Mode) {
             for (size_t i = 0; i < (size_t)totalLines * dim; i++) {
                 downOutput[i] = RoundFloat32ToBFloat16RNE(downOutput[i]);
+            }
+        }
+
+        if (bf16ExpertMode) {
+            int row = 0;
+            for (int e = 0; e < (int)expertTasks.size(); ++e) {
+                if (!weights[e * 2] || !cpuExperts.count(e)) continue;
+                for (const auto &route : expertTasks[e]) {
+                    float *values = downOutput.data() + (size_t)row++ * dim;
+                    for (int d = 0; d < dim; ++d)
+                        values[d] = RoundFloat32ToBFloat16RNE(values[d] * route.second);
+                }
             }
         }
 
@@ -7800,7 +8308,7 @@ namespace fastllm {
         if (output.dataType != DataType::FLOAT32) {
             if (output.dataType == DataType::FLOAT16) {
                 RunMultiThreadConvertFromFloat32((uint16_t*)finalCpuOutput, DataType::FLOAT16, 
-                    reduceOutput.data(), bs, dim, GetAlivePool());
+                    reduceOutput.data(), bs, dim, GetHostMoePool());
             } else if (output.dataType == DataType::BFLOAT16) {
                 if (deepSeekV4Mode || fp8EagerMode) {
                     uint16_t *dst = (uint16_t*)finalCpuOutput;
@@ -7838,7 +8346,7 @@ namespace fastllm {
                     }
                 } else {
                     RunMultiThreadConvertFromFloat32((uint16_t*)finalCpuOutput, DataType::BFLOAT16,
-                        reduceOutput.data(), bs, dim, GetAlivePool());
+                        reduceOutput.data(), bs, dim, GetHostMoePool());
                 }
             }
         }
@@ -7967,7 +8475,7 @@ namespace fastllm {
         workspace.reduceOutput.resize((size_t)n * hidden);
         int threads = std::min(n, GetNumaConfig()->threads);
         std::vector<NaiveFP8ReduceRoutesOp> tasks(threads);
-        auto *pool = GetAlivePool();
+        auto *pool = GetHostMoePool();
         for (int t = 0; t < threads; ++t) {
             auto &task = tasks[t]; task.routes = results; task.order = reduceOrder.data();
             task.output = (uint16_t *)output.cpuData; task.scratch = workspace.reduceOutput.data();
@@ -7982,6 +8490,7 @@ namespace fastllm {
     static void NumasMoeGGUFExpertsBatch(const float *input, float *output, int rows,
         Data **weights, const int32_t *indices, const int32_t *gpuIndices,
         int topk, int layer, const std::function<void()> *submitGpu, double *cpuElapsedUs) {
+        HostMoePlacementScope placement(weights[2]);
         double cpuHostStart = cpuElapsedUs ? NumasProfileNowMs() * 1000 : 0;
         double cpuWorkUs = 0;
         auto &work = GetNumasMoeRuntimeWorkspace(layer % 2);
@@ -8014,7 +8523,7 @@ namespace fastllm {
         work.swigluOutput.resize((size_t)count * inter);
         work.downInput.resize(count * downBytes);
         work.downOutput.resize((size_t)count * hidden);
-        auto *pool = GetAlivePool();
+        auto *pool = GetHostMoePool();
         auto *config = GetNumaConfig();
         // Retain the single-token activation encoding. Group only the rows
         // owned by the CPU, including repeated experts and sparse GPU masks.
@@ -8080,6 +8589,7 @@ namespace fastllm {
         Data **weights, int weightsBatch, const int32_t *indices,
         const int32_t *gpuIndices, const float *scores, int topk, int layer,
         const std::function<void()> *submitGpu, double *cpuElapsedUs = nullptr) {
+        HostMoePlacementScope placement(weights[2]);
         if (cpuElapsedUs) *cpuElapsedUs = 0;
         const int hidden = weights[2]->dims[1];
         if (rows > 1 && rows <= 8 &&
@@ -8163,14 +8673,17 @@ namespace fastllm {
     static void NumasMoeGGUFVerifyBatchExact(const uint16_t *input, float *output, int rows,
         Data **weights, const int32_t *indices, const int32_t *gpuIndices,
         const float *scores, int topk, int layer, float swigluLimit,
-        const std::function<void()> &submitted, double *cpuElapsedUs) {
+        int activationQuantBlock, const std::function<void()> &submitted, double *cpuElapsedUs,
+        const float *canonicalInput = nullptr) {
+        const bool canonical = canonicalInput != nullptr;
+        HostMoePlacementScope placement(canonical || weights[2]->hostMoeUnbound);
         double hostStart = cpuElapsedUs ? NumasProfileNowMs() * 1000 : 0, workUs = 0;
         auto &work = GetNumasMoeRuntimeWorkspace(layer % 2);
         auto &routes = work.activeExperts;
         auto &groups = work.groupedGemmExperts;
         auto &experts = work.selectedExperts;
         routes.clear(); groups.clear(); experts.clear();
-        for (int r = 0; r < rows * topk; ++r) if (gpuIndices[r] < 0) routes.push_back(r);
+        for (int r = 0; r < rows * topk; ++r) if (!gpuIndices || gpuIndices[r] < 0) routes.push_back(r);
         if (routes.empty()) { if (submitted) submitted(); return; }
         std::stable_sort(routes.begin(), routes.end(), [&](int a, int b) { return indices[a] < indices[b]; });
         for (int i = 0; i < (int)routes.size(); ++i) {
@@ -8180,21 +8693,36 @@ namespace fastllm {
             experts.emplace_back(expert, scores[routes[i]]);
         }
         const int hidden = weights[2]->dims[1], inter = weights[3]->dims[1], count = routes.size();
-        const DataType gateAct = GetNumasLinearActDataType(weights[2], 1);
-        const DataType downAct = GetNumasLinearActDataType(weights[3], 1);
+        const DataType gateAct = canonical ? weights[2]->GetLinearActDataType(1) : GetNumasLinearActDataType(weights[2], 1);
+        const DataType downAct = canonical ? weights[3]->GetLinearActDataType(1) : GetNumasLinearActDataType(weights[3], 1);
         const size_t inputBytes = GetDataBytes(gateAct, 1, hidden), downBytes = GetDataBytes(downAct, 1, inter);
-        auto *pool = GetAlivePool(); auto *config = GetNumaConfig();
-        work.inputFloat32.resize(hidden);
+        auto *pool = GetHostMoePool(); auto *config = GetNumaConfig();
+        const bool batchInput = activationQuantBlock == 32 &&
+            gateAct >= DATA_GGUF_FORMAT && gateAct < DATA_GGUF_FORMAT_END;
+        work.inputFloat32.resize(size_t(batchInput ? rows : 1) * hidden);
         work.realInput.resize(rows * inputBytes);
         work.gateUpOutput.resize((size_t)count * 2 * inter);
         work.swigluOutput.resize((size_t)count * inter);
         work.downInput.resize(count * downBytes);
         for (int row = 0; row < rows; ++row) {
+            auto *values = work.inputFloat32.data() + (batchInput ? size_t(row) * hidden : 0);
             for (int c = 0; c < hidden; ++c)
-                work.inputFloat32[c] = BFloat16BitsToFloat32(input[(size_t)row * hidden + c]);
-            RunMultiThreadConvertFromFloat32(work.realInput.data() + row * inputBytes,
-                gateAct, work.inputFloat32.data(), 1, hidden, pool);
+                values[c] = canonical ? RoundFloat32ToBFloat16RNE(canonicalInput[(size_t)row * hidden + c]) :
+                    BFloat16BitsToFloat32(input[(size_t)row * hidden + c]);
+            if (batchInput) continue;
+            if (activationQuantBlock == 32)
+                QuantizeNumasV41Input(work.realInput.data() + row * inputBytes, gateAct, 1, hidden,
+                    reinterpret_cast<const uint8_t *>(values), FLOAT32);
+            else
+                RunMultiThreadConvertFromFloat32(work.realInput.data() + row * inputBytes,
+                    gateAct, values, 1, hidden, pool);
         }
+        // Reuse the existing per-row workers once for the entire batch.
+        // Quantization boundaries and rounding stay identical to decode;
+        // calling with one row at a time had disabled all parallelism here.
+        if (batchInput)
+            QuantizeNumasV41Input(work.realInput.data(), gateAct, rows, hidden,
+                reinterpret_cast<const uint8_t *>(work.inputFloat32.data()), FLOAT32);
         work.hybridDecodeQueues.resize(config->numaCnt);
         work.hybridDecodeWorkers.resize(config->threads);
         for (int node = 0; node < config->numaCnt; ++node) {
@@ -8202,6 +8730,7 @@ namespace fastllm {
             if (!owned) owned = std::make_unique<NumasMoeHybridDecodeQueue>();
             auto &q = *owned;
             q.weights = weights; q.groups = &groups; q.routes = &routes; q.scoredExact = true; q.topk = topk;
+            q.canonical = canonical;
             q.input = work.realInput.data(); q.inputType = gateAct; q.inputBytes = inputBytes;
             q.downInput = work.downInput.data(); q.downType = downAct; q.downBytes = downBytes;
             q.gateUp = work.gateUpOutput.data(); q.swiglu = work.swigluOutput.data(); q.output = output;
@@ -8233,29 +8762,43 @@ namespace fastllm {
             runWorkers(work.hybridDecodeWorkers, phase == 0);
             if (phase == 0) {
                 auto &context = work.decodeContext;
+                context.canonical = canonical;
+                struct ResetCanonical { NumasMoeDecodeContext &c; ~ResetCanonical() { c.canonical = false; } } reset{context};
                 context.weights = weights; context.experts = &experts;
                 context.gateUp = work.gateUpOutput.data(); context.swiglu = work.swigluOutput.data();
                 context.downInput = work.downInput.data(); context.downType = downAct;
                 context.interDim = inter; context.downRowBytes = downBytes;
-                const bool q8k = CanPrepareDeepSeekV4Q8K(downAct, inter, 128);
+                const int prepareBlock = DeepSeekV4QuantizedPrepareBlock(downAct, inter, activationQuantBlock);
                 const bool floating = downAct == FLOAT32 || downAct == FLOAT16 || downAct == BFLOAT16;
-                if (q8k || (floating && inter % 128 == 0)) {
+                if (prepareBlock || (floating && inter % activationQuantBlock == 0)) {
                     work.scoredPrepareWorkers.resize(config->threads);
                     for (int t = 0; t < config->threads; ++t) {
                         auto &worker = work.scoredPrepareWorkers[t];
                         worker.context = &context; worker.worker = t; worker.workers = config->threads;
-                        worker.block = q8k ? QK_K : 128; worker.activationQuantBlock = 128; worker.swigluLimit = swigluLimit;
+                        worker.block = prepareBlock ? prepareBlock : activationQuantBlock;
+                        worker.activationQuantBlock = activationQuantBlock; worker.swigluLimit = swigluLimit;
                     }
                     runWorkers(work.scoredPrepareWorkers, false);
                 } else {
                     for (int i = 0; i < count; ++i)
                         PrepareDeepSeekV4DownInput(work.gateUpOutput.data() + (size_t)i * inter * 2,
                             work.swigluOutput.data() + (size_t)i * inter, work.downInput.data() + i * downBytes,
-                            downAct, *weights[2 * experts[i].first + 1], inter, true, experts[i].second, swigluLimit, 128, false);
+                            downAct, *weights[2 * experts[i].first + 1], inter, true, experts[i].second,
+                            swigluLimit, activationQuantBlock, false);
                 }
             }
         }
         if (cpuElapsedUs) *cpuElapsedUs += workUs + NumasProfileNowMs() * 1000 - hostStart;
+    }
+
+    bool HostMoeCanonicalV41Batch(const float *input, float *output, int rows,
+            Data **weights, int weightsBatch, const int32_t *indices,
+            const float *scores, float swigluLimit) {
+        if (!input || !output || !scores ||
+            !ValidateCanonicalV41Experts(weights, weightsBatch, indices, rows)) return false;
+        NumasMoeGGUFVerifyBatchExact(nullptr, output, rows, weights, indices, nullptr,
+            scores, 1, 0, swigluLimit, 32, {}, nullptr, input);
+        return true;
     }
 
     void NumasMoeVerifyExperts(const uint16_t *input, void *output, int rows,
@@ -8304,6 +8847,7 @@ namespace fastllm {
         float swigluLimit, bool perRoute, int activationQuantBlock,
         const std::function<void()> &submitGpu, double *cpuElapsedUs,
         bool decodeCompatible) {
+        HostMoePlacementScope placement(weights[2]);
         AssertInFastLLM(activationQuantBlock == 32 || activationQuantBlock == 128,
                         "Scored NUMA MoE requires activation block 32 or 128.\n");
         if (cpuElapsedUs) *cpuElapsedUs = 0;
@@ -8315,11 +8859,12 @@ namespace fastllm {
             weights[2]->dataType == DATA_GGUF_FORMAT &&
             decodeCompatible) {
             auto runCpu = [&](const std::function<void()> &firstGateSubmitted) {
-                if (rows > 1 && rows <= kNumasMoePrefetchMaxRows && activationQuantBlock == 128 &&
+                HostMoePlacementScope placement(weights[2]);
+                if (rows > 1 && rows <= kNumasMoePrefetchMaxRows &&
                     GetCPUInstructInfo()->hasAVX2 && !GetCPUInstructInfo()->hasAVX512BF16) {
                     NumasMoeGGUFVerifyBatchExact(input, static_cast<float *>(output), rows,
                         weights, indices, gpuIndices, scores, topk, layer, swigluLimit,
-                        firstGateSubmitted, cpuElapsedUs);
+                        activationQuantBlock, firstGateSubmitted, cpuElapsedUs);
                     return;
                 }
                 auto &rowInput = GetNumasMoeRuntimeWorkspace(layer % 2).inputFloat32;
@@ -8392,6 +8937,32 @@ namespace fastllm {
             weightsBatch, topk, cpuExperts, GetNumasMoeRuntimeWorkspace(layer % 2),
             nullptr, swigluLimit, true, activationQuantBlock, false,
             perRoute ? (float*)output : nullptr, false, submitGpu ? &submitGpu : nullptr);
+    }
+
+    void NumasMoeBF16Experts(const uint16_t *input, float *output, int rows,
+        Data **weights, int weightsBatch, const int32_t *indices,
+        const int32_t *gpuIndices, const float *scores, int topk, int layer,
+        const std::function<void()> &submitGpu) {
+        const int hidden = weights[2]->dims[1];
+        Data x(BFLOAT16, {rows, hidden}, DataDevice::CPU, (void *)input);
+        Data ids(INT32, {rows, topk}, DataDevice::CPU, (void *)indices);
+        Data routes(FLOAT32, {rows, topk}, DataDevice::CPU, (void *)scores);
+        Data result(FLOAT32, {rows, hidden}, DataDevice::CPU, output);
+        std::unordered_set<int> cpuExperts;
+        for (int r = 0; r < rows * topk; ++r) {
+            AssertInFastLLM(indices[r] >= 0 && indices[r] < weightsBatch / 2 - 1,
+                           "invalid BF16 MoE expert id");
+            if (gpuIndices[r] < 0) cpuExperts.insert(indices[r] + 1);
+        }
+        for (int e : cpuExperts)
+            AssertInFastLLM(weights[e * 2]->dataType == BFLOAT16 &&
+                           weights[e * 2 + 1]->dataType == BFLOAT16,
+                           "BF16 MoE requires native BF16 expert weights");
+        if (cpuExperts.empty()) { if (submitGpu) submitGpu(); return; }
+        DoNumasMergeMOEOnCPU(x, result, ids, routes, weights, nullptr, 1.f,
+            weightsBatch, topk, cpuExperts, GetNumasMoeRuntimeWorkspace(layer % 2),
+            nullptr, 0.f, false, 128, false, output, false,
+            submitGpu ? &submitGpu : nullptr, true);
     }
 
     struct NumasFusedMoeLayerWeights {
@@ -8651,6 +9222,7 @@ namespace fastllm {
 
     void NumasMergeMOE::Run(const std::string &opType, const fastllm::DataDict &datas,
                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+        HostMoePlacementScope placement(datas.at("weights") ? ((Data **)datas.at("weights"))[2] : nullptr);
  // auto ttt = std::chrono::system_clock::now();
  // std::vector <std::pair <std::string, float> > record;
   auto st = std::chrono::system_clock::now();
@@ -9074,7 +9646,7 @@ namespace fastllm {
             }
 
             {
-                auto *pool = GetAlivePool();
+                auto *pool = GetHostMoePool();
 
                 int bs = input.dims[0];
                 int inputDim = input.dims[1];
@@ -9194,7 +9766,7 @@ namespace fastllm {
                             }
                             inputF32Ptr = inputFloat32.data();
                         }
-                        RunMultiThreadConvertFromFloat32(realInput.data(), startDataType, inputF32Ptr, 1, inputDim, GetAlivePool());
+                        RunMultiThreadConvertFromFloat32(realInput.data(), startDataType, inputF32Ptr, 1, inputDim, GetHostMoePool());
                     }
                     std::vector<uint8_t, alignedAllocator<uint8_t, 64>> originalSharedInput;
                     if (deepSeekV4Mode && activationQuantBlock == 32) {
@@ -9219,9 +9791,9 @@ namespace fastllm {
                         NumasDeepSeekV4FastPathAvailable();
                     // GGUF retains its existing GEMM workers. Only activation
                     // preparation and reduction share the floating-point path.
-                    const bool useQ8KPrepare = enableDeepSeekV4MoeFast &&
-                        CanPrepareDeepSeekV4Q8K(downInputDataType, interDim, activationQuantBlock);
-                    const bool useParallelPrepare = useDeepSeekV4MoeFast || useQ8KPrepare;
+                    const int quantizedPrepareBlock = enableDeepSeekV4MoeFast ?
+                        DeepSeekV4QuantizedPrepareBlock(downInputDataType, interDim, activationQuantBlock) : 0;
+                    const bool useParallelPrepare = useDeepSeekV4MoeFast || quantizedPrepareBlock;
                     bool reuseMoeTaskStorage =
                         useParallelPrepare &&
                         std::getenv(
@@ -9236,9 +9808,9 @@ namespace fastllm {
                     // the actual expert count and workers on each NUMA node.
                     int gateRowsPerTask = 208;
                     int downRowsPerTask = 128;
-                    // Q8_K tasks own complete 256-value blocks; floating-point
+                    // Quantized tasks own complete FP8 and Q8 blocks; floating-point
                     // tasks follow gate-output NUMA shards and FP8 blocks.
-                    int swigluRowsPerTask = useQ8KPrepare ? QK_K : std::max(
+                    int swigluRowsPerTask = quantizedPrepareBlock ? quantizedPrepareBlock : std::max(
                         128,
                         interDim / std::max(1, numaConfig->numaCnt));
 
@@ -9552,7 +10124,7 @@ namespace fastllm {
                                 (uint8_t*)downInput.data() + expertIdx * GetDataBytes(downInputDataType, 1, interDim),
                                 downInputDataType,
                                 swigluOutput.data() + expertIdx * interDim,
-                                1, interDim, GetAlivePool());
+                                1, interDim, GetHostMoePool());
                         }
                     }
                     profileLap(profileSwigluConvertMs);
@@ -9963,8 +10535,9 @@ namespace fastllm {
                     expertTasks[expertIdx + 1].push_back(std::make_pair(b, value));
                 }
             }
-            // Resident experts need no PCIe transfer. Keep them on the GPU
-            // that owns their existing record, independently of the miss split.
+            // Native experts retain host backing: keep them eligible for CPU
+            // and assist GPUs even when cached on another GPU. Hard affinity
+            // would idle workers in serial PP. Grouped GGUF keeps its ownership.
             std::vector<bool> residentExperts(m+1, false);
 #ifdef USE_CUDA
             std::vector<std::vector<uint8_t>> residentByDevice(
@@ -9978,21 +10551,25 @@ namespace fastllm {
                     const bool nativeGlm = deepSeekV4Mode && activationQuantBlock == 128 &&
                         input.dataType == BFLOAT16 && weights[2] &&
                         (weights[2]->dataType == NVFP4_BLOCK_16_E4M3_PACKED ||
-                         weights[2]->dataType == DATA_GGUF_FORMAT);
+                         weights[2]->dataType == DATA_GGUF_FORMAT ||
+                         weights[2]->dataType == FP8_E4M3_BLOCK_128);
                     if (!FastllmCudaGetMoePrefillResidents(weights, m, view,
                             nativeGlm && (i == 0 || weights[2]->dataType == DATA_GGUF_FORMAT))) continue;
-                    if (!view.nativeGlm) {
-                        size_t groupedBytes = 0;
+                    if (!view.sharedWeights) {
+                        bool groupedSupported = false;
                         if (view.weightType == DATA_GGUF_FORMAT) {
 #ifndef USE_ROCM
-                            if (nativeGlm) groupedBytes = fastllm_gguf_mmq::Glm5GroupedWorkspaceBytes(
-                                view.gateType, view.downType, bs, view.hidden, view.inter, m, topk);
+                            if (nativeGlm) groupedSupported = fastllm_gguf_mmq::Glm5GroupedWorkspaceBytes(
+                                view.gateType, view.downType, bs, view.hidden, view.inter, m, topk) != 0;
+                            else if (deepSeekV4Mode && activationQuantBlock == 32)
+                                groupedSupported = FastllmCudaV41GGUFStreamedSupported(
+                                    view.gateType, view.downType, bs, view.hidden, view.inter, m, topk);
                             else
 #endif
-                            groupedBytes = FastllmCudaMoeGGUFGroupedWorkspaceBytes(view.gateType,
-                                view.downType, bs, view.hidden, view.inter, m, topk);
+                            groupedSupported = FastllmCudaMoeGGUFGroupedWorkspaceBytes(view.gateType,
+                                view.downType, bs, view.hidden, view.inter, m, topk) != 0;
                         }
-                        if (view.weightType == DATA_GGUF_FORMAT ? !groupedBytes : !nativeGlm) continue;
+                        if (view.weightType == DATA_GGUF_FORMAT ? !groupedSupported : !nativeGlm) continue;
                     }
                     cacheOwnerRanks[i] = view.ownerRank;
                     cacheOwnerCounts[i] = view.ownerCount;
@@ -10008,17 +10585,15 @@ namespace fastllm {
             // Feed back whole parallel calls, keyed by the actual weight formats
             // and CPU geometry. Mixed GGUF layers must not share a synthetic
             // single-expert curve simply because their matrix sizes match.
-            const bool measuredNativePrefill = weights[2] && weights[3] &&
-                !deepSeekV4Mode && (IsNumasGroupedNVFP4Weight(weights[2]) ||
-                weights[2]->dataType == FP8_E4M3 ||
-                weights[2]->dataType == FP8_E4M3_BLOCK_128 ||
-                weights[2]->dataType == FP8_E4M3_PERCHANNEL);
-            const bool measuredPrefill = measuredNativePrefill || (weights[2] && weights[3] &&
-                (((!deepSeekV4Mode || activationQuantBlock == 128) &&
-                  weights[2]->dataType == DATA_GGUF_FORMAT) ||
-                 (deepSeekV4Mode && activationQuantBlock == 128 &&
-                  weights[2]->dataType == NVFP4_BLOCK_16_E4M3_PACKED &&
-                  weights[3]->dataType == NVFP4_BLOCK_16_E4M3_PACKED)));
+            const auto hybridMath = !deepSeekV4Mode ? HybridMoeMath::Standard :
+                activationQuantBlock == 32 ? HybridMoeMath::DeepSeekV41 : HybridMoeMath::Glm5;
+            const bool measuredNativePrefill = HybridMoeMeasuredNativePrefill(weights[2], weights[3], hybridMath);
+            const bool measuredV41GGUF = hybridMath == HybridMoeMath::DeepSeekV41 &&
+                weights[2] && weights[3] && weights[2]->dataType == DATA_GGUF_FORMAT &&
+                weights[3]->dataType == DATA_GGUF_FORMAT;
+            const bool measuredPrefill = measuredNativePrefill || measuredV41GGUF || (weights[2] && weights[3] &&
+                (!deepSeekV4Mode || activationQuantBlock == 128) &&
+                weights[2]->dataType == DATA_GGUF_FORMAT);
             const bool autoExpertLimit = assistConfig.autoExpertLimit || measuredPrefill;
             const bool balanceGpu = assistConfig.balance || measuredPrefill;
             NumasMoeDeviceSpeedTracker *speedTracker = nullptr;
@@ -10031,8 +10606,11 @@ namespace fastllm {
                     weights[3] ? int(weights[3]->dataType) : -1,
                     weights[2] ? weights[2]->ggmlType : -1,
                     weights[3] ? weights[3]->ggmlType : -1,
-                    measuredNativePrefill ? bs : 0});
+                    // V4.1's 128-row SWA tail must not train the full-chunk
+                    // cost model, or vice versa.
+                    (measuredNativePrefill || measuredV41GGUF) ? bs : 0});
             }
+            std::vector<int> cpuProbeExperts;
             // Respect an explicit FT_EXPERT_LIMIT override and skip the dynamic
             // CPU/GPU expert split benchmark in that case.
             if (gpuPrefill && !hasExpertLimitOverride) {
@@ -10049,12 +10627,15 @@ namespace fastllm {
                     double predictCpuMs = 0.0, predictGpuMs = 0.0;
                     measuredLimit = speedTracker->PredictExpertLimit(
                             expertTasks, weights, weightsBatch, gpuDevices,
-                            2, &predictCpuMs, &predictGpuMs, residentByDevice);
+                            2, &predictCpuMs, &predictGpuMs, residentByDevice, measuredNativePrefill);
                     if (measuredLimit <= 0 && !measuredNativePrefill) {
-                        // Sample the two smallest nonresident experts on CPU;
-                        // the remaining experts provide simultaneous GPU data.
+                        // Preserve bootstrap placement; only re-probe a measured
+                        // all-GPU prediction that would otherwise lose CPU feedback.
                         measuredLimit = ComputeNumasMoeProbeExpertLimit(
                             expertTasks, weights, weightsBatch, 2, residentExperts);
+                    } else if (!measuredNativePrefill) {
+                        cpuProbeExperts = speedTracker->SelectCpuProbe(
+                            expertTasks, weights, weightsBatch, residentExperts, measuredLimit);
                     }
                     if (profileDetail) {
                         printf(
@@ -10097,11 +10678,15 @@ namespace fastllm {
                     continue;
                 }
                 if (expertTasks[e].empty()) continue;
-                if (!residentExperts[e] && (int)expertTasks[e].size() < expertLimit) {
+                if ((!residentExperts[e] || measuredNativePrefill) && (int)expertTasks[e].size() < expertLimit) {
                     cpuExperts.insert(e);
                 } else {
                     gpuExperts.insert(e);
                 }
+            }
+            for (int e : cpuProbeExperts) {
+                gpuExperts.erase(e);
+                cpuExperts.insert(e);
             }
             uint8_t *cpuOutputPinned = nullptr;
 #ifdef USE_CUDA
@@ -10111,6 +10696,11 @@ namespace fastllm {
             std::vector<std::unique_ptr<Data> > gpuInputAliases;
             std::vector<std::unique_ptr<Data> > gpuOutputPartials;
             std::vector<std::thread> gpuThreads;
+            // Reuse one GPU submitter for any supported single-device host MoE.
+            // The format adapter below retains each model's numerical semantics.
+            const bool persistentPrefill = gpuPrefill &&
+                cudaInputReplicas.size() == 1 && !gpuExperts.empty();
+            std::function<void()> prefillGpuTask;
             void *cpuOutputStaging = nullptr;
             void *cpuOutputCopyStream = nullptr;
             // 每个 assist worker 的归约落地缓冲（在 root 卡上）与完成事件。
@@ -10156,7 +10746,7 @@ namespace fastllm {
                 for (int expert : orderedGpuExperts) {
                     int worker = -1;
                     for (int i = 0; i < gpuWorkerCount; ++i) {
-                        if (residentExperts[expert] && !residentByDevice[i][expert]) continue;
+                        if (residentExperts[expert] && !measuredNativePrefill && !residentByDevice[i][expert]) continue;
                         if (!residentExperts[expert] && cacheOwnerCounts[i] > 1 &&
                             (expert - 1) % cacheOwnerCounts[i] != cacheOwnerRanks[i]) continue;
                         if (worker < 0 || predictedMs[i] < predictedMs[worker]) worker = i;
@@ -10251,6 +10841,9 @@ namespace fastllm {
                     fflush(stdout);
                 }
 
+                if (persistentPrefill) {
+                    assistPartialEvents[0] = fastllmMoeDataManagerNumas.EnsureAssistPartialReadyEvent(gpuId);
+                }
                 gpuThreads.reserve(gpuWorkerCount);
                 for (int i = 0; i < gpuWorkerCount; i++) {
                     int workerDevice = cudaInputReplicas[i].deviceId;
@@ -10258,8 +10851,7 @@ namespace fastllm {
                     // 的 dims，避免与主线程的 CPU 分支并发访问同一个 Data。
                     const size_t workerInputBytes = input.GetBytes();
                     const size_t workerOutputBytes = outputBytes;
-                    gpuThreads.emplace_back(
-                        [&, i, workerDevice,
+                    auto gpuTask = [&, i, workerDevice,
                          workerInputBytes, workerOutputBytes]() {
                         FastllmCudaSetDevice(workerDevice);
                         // 输入搬运：主线程只分配了副本缓冲，这里在本线程的
@@ -10387,54 +10979,90 @@ namespace fastllm {
                                 assistPartialEvents[i] = nullptr;
                             }
                         }
-                    });
+                        if (persistentPrefill) {
+                            // Native experts may leave the final BF16 cast in
+                            // flight. A finished host task is not GPU completion.
+                            FastllmCudaEventRecordCurrentThread(assistPartialEvents[0]);
+                        }
+                    };
+                    if (persistentPrefill) prefillGpuTask = std::move(gpuTask);
+                    else gpuThreads.emplace_back(std::move(gpuTask));
                 }
             }
             phaseLap(phasePrepMs);
 #endif
-            waitForCpuInput();
-            if (!gpuPrefill || gpuExperts.empty()) {
-                ensureCpuOutput();
-            }
-            if (!cpuExperts.empty()) {
-#ifdef USE_CUDA
-                if (gpuPrefill && !gpuExperts.empty()) {
-                    cpuOutputPinned = fastllmMoeDataManagerNumas.EnsurePinnedOutput(output.GetBytes());
+            auto runCpuPrefill = [&] {
+                waitForCpuInput();
+                if (!gpuPrefill || gpuExperts.empty()) {
+                    ensureCpuOutput();
                 }
-#endif
-                const auto cpuExpertStart = speedTracker
-                    ? std::chrono::steady_clock::now()
-                    : std::chrono::steady_clock::time_point{};
-                DoNumasMergeMOEOnCPU(
-                    input, output, index, score, weights, biass,
-                    sharedScale, weightsBatch, topk, cpuExperts, fastllmMoeDataManagerNumas,
-                    cpuOutputPinned, swigluLimit, deepSeekV4Mode, activationQuantBlock, quantizeSharedExpert
-                );
-                if (speedTracker) {
-                    size_t cpuRoutes = 0;
-                    for (int expert : cpuExperts) {
-                        cpuRoutes += expertTasks[expert].size();
+                if (!cpuExperts.empty()) {
+#ifdef USE_CUDA
+                    if (gpuPrefill && !gpuExperts.empty()) {
+                        cpuOutputPinned = fastllmMoeDataManagerNumas.EnsurePinnedOutput(output.GetBytes());
                     }
-                    speedTracker->RecordCpu(
-                        cpuRoutes,
-                        std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() -
-                            cpuExpertStart).count());
-                }
-#ifdef USE_CUDA
-                // CPU partial 直接写入 pinned buffer，再异步搬到复用的 GPU staging buffer。
-                if (gpuPrefill && !gpuExperts.empty() && cpuOutputPinned != nullptr) {
-                    FastllmCudaSetDevice(gpuId);
-                    size_t outputBytes = output.GetBytes();
-                    cpuOutputStaging = fastllmMoeDataManagerNumas.EnsureGpuOutputStaging(outputBytes, gpuId);
-                    cpuOutputCopyStream = fastllmMoeDataManagerNumas.EnsureGpuOutputCopyStream(gpuId);
-                    FastllmCudaCopyFromPinnedHostToDeviceAsync(
-                        cpuOutputStaging, cpuOutputPinned, outputBytes, cpuOutputCopyStream
-                    );
-                }
 #endif
-            }
-            phaseLap(phaseCpuMs);
+                    const auto cpuExpertStart = speedTracker
+                        ? std::chrono::steady_clock::now()
+                        : std::chrono::steady_clock::time_point{};
+                    DoNumasMergeMOEOnCPU(
+                        input, output, index, score, weights, biass,
+                        sharedScale, weightsBatch, topk, cpuExperts, fastllmMoeDataManagerNumas,
+                        cpuOutputPinned, swigluLimit, deepSeekV4Mode, activationQuantBlock, quantizeSharedExpert
+                    );
+                    if (speedTracker) {
+                        size_t cpuRoutes = 0;
+                        for (int expert : cpuExperts) {
+                            cpuRoutes += expertTasks[expert].size();
+                        }
+                        speedTracker->RecordCpu(
+                            cpuRoutes,
+                            std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() -
+                                cpuExpertStart).count());
+                    }
+#ifdef USE_CUDA
+                    // CPU partial 直接写入 pinned buffer，再异步搬到复用的 GPU staging buffer。
+                    if (gpuPrefill && !gpuExperts.empty() && cpuOutputPinned != nullptr) {
+                        FastllmCudaSetDevice(gpuId);
+                        size_t outputBytes = output.GetBytes();
+                        cpuOutputStaging = fastllmMoeDataManagerNumas.EnsureGpuOutputStaging(outputBytes, gpuId);
+                        cpuOutputCopyStream = fastllmMoeDataManagerNumas.EnsureGpuOutputCopyStream(gpuId);
+                        FastllmCudaCopyFromPinnedHostToDeviceAsync(
+                            cpuOutputStaging, cpuOutputPinned, outputBytes, cpuOutputCopyStream
+                        );
+                    }
+#endif
+                }
+                phaseLap(phaseCpuMs);
+            };
+#ifdef USE_CUDA
+            if (persistentPrefill) {
+                // Keep the NUMA pool and its placement context on the caller.
+                // GPU workers retain their per-thread CUDA streams across layers.
+                static thread_local PersistentWorkerGroup prefillWorkers;
+                std::vector<std::exception_ptr> errors(2);
+                prefillWorkers.RunWithCaller({-1, cudaInputReplicas[0].deviceId}, [&](int rank) {
+                    if (rank == 0) runCpuPrefill();
+                    else {
+                        try { prefillGpuTask(); }
+                        catch (...) {
+                            FastllmCudaSetDevice(cudaInputReplicas[0].deviceId);
+                            FastllmCudaSyncCurrentThreadStream();
+                            throw;
+                        }
+                    }
+                }, errors);
+                // Drain both sides before propagating errors: every task borrows
+                // this layer's input, output and routing metadata.
+                for (const auto &error : errors) if (error) {
+                    FastllmCudaSetDevice(cudaInputReplicas[0].deviceId);
+                    FastllmCudaEventSynchronize(assistPartialEvents[0]);
+                    std::rethrow_exception(error);
+                }
+            } else
+#endif
+            runCpuPrefill();
 #ifdef USE_CUDA
             if (gpuPrefill && !gpuExperts.empty()) {
                 // CPU jobs have joined, and the remaining operations use only
@@ -10446,10 +11074,11 @@ namespace fastllm {
                 }
                 phaseLap(phaseJoinMs);
                 FastllmCudaSetDevice(gpuId);
+                if (persistentPrefill) FastllmCudaCurrentThreadStreamWaitEvent(assistPartialEvents[0]);
                 Data gpuOutputAlias(
                     output.dataType, output.dims,
                     DataDevice::CUDA, output.cudaData);
-                const bool pipelineOutput = numasMoePipelineWorkspace >= 0 &&
+                const bool pipelineOutput = (numasMoePipelineWorkspace >= 0 || persistentPrefill) &&
                     gpuOutputPartials.size() == 1;
                 if (cpuOutputStaging != nullptr) {
                     if (pipelineOutput) {

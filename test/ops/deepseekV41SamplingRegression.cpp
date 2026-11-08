@@ -4,6 +4,7 @@
 #include "models/deepseekv41.h"
 #include "executor.h"
 #include "baseblock.h"
+#include "gguf.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #include <cuda_runtime.h>
@@ -25,6 +26,8 @@ static void Check(bool ok, const char *msg) {
 struct Probe : DeepSeekV41Model {
     using DeepSeekV41Model::DsparkCommitPrefix;
     using DeepSeekV41Model::DsparkAdvance;
+    using DeepSeekV41Model::ApplyDsparkDevice;
+    using DeepSeekV41Model::DsparkEmbedInput;
     using DeepSeekV41Model::DsparkProjectHead;
     using DeepSeekV41Model::DsparkAcceptedDraftCount;
     using DeepSeekV41Model::DsparkMaskToolLogits;
@@ -37,9 +40,20 @@ struct Probe : DeepSeekV41Model {
         v41DsparkEnabled = true;
         deviceMap = {{"cuda:0", 1}};
     }
-    void HeadSetup() {
+    void HeadSetup(bool quantized = false) {
         deviceMap = {{"multicuda:0,1", 1}};
         v41DsparkTpDevices = {0, 1};
+        if (quantized) quantizedLinearNames.insert("head.weight");
+    }
+    void EmbeddingSetup(int mode) {
+        block_cnt = 2;
+        embed_dim = 256;
+        hc_mult = 4;
+        deviceMap = mode == 0 ? std::map<std::string, int>{{"cpu", 1}} :
+                    mode == 1 ? std::map<std::string, int>{{"cuda:0", 1}} :
+                    mode == 2 ? std::map<std::string, int>{{"cuda:0", 1}, {"cuda:1", 1}} :
+                                std::map<std::string, int>{{"multicuda:1,0", 1}};
+        v41DsparkTpDevices = mode == 3 ? std::vector<int>{1, 0} : std::vector<int>{};
     }
     void MainFeatureSetup(bool tp, int firstDevice) {
         if (tp) {
@@ -83,8 +97,8 @@ static std::array<double, 4> Target(int prev) {
 static int Draw(const std::array<double, 4> &p, std::mt19937 &rng) {
     return std::discrete_distribution<int>(p.begin(), p.end())(rng);
 }
-static void Sampling(Probe &model, int drafts, int mode) {
-    constexpr int vocab = 128, samples = 6000;
+static void Sampling(Probe &model, int drafts, int mode, int vocab = 128) {
+    constexpr int samples = 6000;
     std::mt19937 rng(12731 + drafts * 37 + mode);
     std::vector<int> counts(64), acceptance(drafts + 1);
     std::vector<float> logits((drafts + 1) * vocab, -1000);
@@ -159,6 +173,47 @@ static void Sampling(Probe &model, int drafts, int mode) {
         std::cout << n << ',';
     std::cout << " PASS\n" << std::flush;
 }
+// Exercise the packed token/prefix readback with unequal batch and row counts.
+// Later positions deliberately match q after the first rejection, so using the
+// total accepted count instead of the contiguous prefix cannot pass this test.
+static void BatchedRejectionReadback() {
+    constexpr int sentinel = -739;
+    for (int vocab : {129, 16385}) for (int drafts : {1, 5, 8}) for (int batch : {1, 3, 8, 9}) {
+        const int rows = batch * (drafts + 1);
+        std::vector<float> logits(rows * vocab, -INFINITY), q(batch * drafts * vocab);
+        std::vector<int> ids(batch * drafts, 0), ks(rows, vocab);
+        std::vector<float> ts(rows, 1.0f), ps(rows, 1.0f);
+        for (int b = 0; b < batch; ++b) {
+            const int prefix = (b + drafts) % (drafts + 1);
+            for (int s = 0; s <= drafts; ++s) {
+                const int token = s == drafts ? 2 : s == prefix ? 1 : 0;
+                logits[(b * (drafts + 1) + s) * vocab + token] = 0;
+                if (s < drafts) q[(b * drafts + s) * vocab] = 1;
+            }
+        }
+        Data gpu(FLOAT32, {rows, vocab}, logits), proposal(FLOAT32, {batch * drafts, vocab}, q);
+        gpu.ToDevice(DataDevice::CUDA, std::vector<int>{0});
+        proposal.ToDevice(DataDevice::CUDA, std::vector<int>{0});
+        for (int filter = 0; filter < 4; ++filter) {
+            std::fill(ks.begin(), ks.end(), filter & 1 ? 4 : vocab);
+            std::fill(ps.begin(), ps.end(), filter & 2 ? .9f : 1.0f);
+            std::vector<int> output(rows + 2, sentinel), accepted(batch + 2, sentinel);
+            Check(FastllmCudaMtpRejectionSampling((float*)gpu.cudaData, (float*)proposal.cudaData,
+                ts.data(), ks.data(), ps.data(), ids.data(), output.data() + 1,
+                accepted.data() + 1, batch, drafts, vocab), "batched rejection failed");
+            Check(output.front() == sentinel && output.back() == sentinel &&
+                accepted.front() == sentinel && accepted.back() == sentinel, "readback overrun");
+            for (int b = 0; b < batch; ++b) {
+                const int prefix = (b + drafts) % (drafts + 1);
+                Check(accepted[b + 1] == prefix, "wrong contiguous accepted prefix");
+                for (int s = 0; s <= prefix; ++s)
+                    Check(output[1 + b * (drafts + 1) + s] ==
+                        (s < prefix ? 0 : prefix == drafts ? 2 : 1), "wrong batched result token");
+            }
+        }
+    }
+    std::cout << "batched rejection readback PASS\n";
+}
 static std::vector<float> Read(Data &data) {
     if (data.multiDeviceData) {
         Check(data.IsTensorParallelReplicated() && data.multiDeviceDatas.size() == 2, "TP cache layout");
@@ -174,6 +229,75 @@ static std::vector<float> Read(Data &data) {
     ToDataType(cpu, DataType::FLOAT32);
     cpu.ToDevice(DataDevice::CPU);
     return {(float *)cpu.cpuData, (float *)cpu.cpuData + cpu.Count(0)};
+}
+
+// Alternate target and draft lookups as PP decoding does. The lookup must be
+// numerically identical while the shared table retains its original storage.
+static void DraftEmbedding(int devices) {
+    constexpr int vocab = 32, width = 256, hc = 4;
+    std::vector<float> values(vocab * width);
+    for (int i = 0; i < (int)values.size(); ++i) values[i] = ((i * 17) % 127 - 63) / 16.0f;
+    for (bool cudaEmbedding : {false, true}) for (int mode = 0; mode < (devices >= 2 ? 4 : 2); ++mode) {
+        SetCudaEmbedding(cudaEmbedding);
+        for (auto type : {BFLOAT16, FLOAT16, FLOAT32, DATA_GGUF_FORMAT}) {
+            Probe model;
+            model.EmbeddingSetup(mode);
+            auto &table = model.weight["embed.weight"];
+            if (type == DATA_GGUF_FORMAT) {
+                Data packed(DATA_GGUF_FORMAT, GGML_TYPE_Q4_K, {vocab, width});
+                packed.disableGGUFRepack = true;
+                packed.CreateFromOriData(WeightType::EMBEDDING, FLOAT32,
+                                         (uint8_t *)values.data(), nullptr, nullptr);
+                table.CopyFrom(packed);
+            } else {
+                table.CopyFrom(Data(type, {vocab, width}, values));
+            }
+            // The reference uses the old draft-device lookup with a separate
+            // table. It cannot migrate the target's shared embedding.
+            Data referenceTable;
+            referenceTable.CopyFrom(table);
+            const int owner = mode == 3 ? 1 : 0;
+            const int draft = mode >= 2 ? 1 : 0;
+            auto targetDevice = mode == 0 ? "cpu" : "cuda:" + std::to_string(owner);
+            void *storage = nullptr;
+            for (int rows : {1, 5, 6, 8, 5, 1}) {
+                std::vector<float> ids(rows, vocab - 1);
+                ids[0] = rows % vocab;
+                Data inputIds(FLOAT32, {1, rows}, ids), targetOut;
+                ((Executor *)GetExecutor())->SetFirstDevice(targetDevice);
+                Embedding(inputIds, table, targetOut);
+                void *current = table.dataDevice == CUDA ? table.cudaData : table.cpuData;
+                if (!storage) storage = current;
+                Check(current == storage, "target embedding storage migrated between rounds");
+
+                model.ApplyDsparkDevice();
+                Data expected;
+                Embedding(inputIds, referenceTable, expected);
+                ToDataType(expected, BFLOAT16);
+                auto expectedValues = Read(expected);
+                model.ApplyDsparkDevice();
+                Data hidden;
+                model.DsparkEmbedInput(inputIds, hidden);
+                Check(hidden.dims == std::vector<int>({1, rows, hc, width}), "draft embedding shape");
+                Check(hidden.dataType == BFLOAT16, "draft embedding dtype");
+                Check(mode == 0 ? hidden.dataDevice == CPU :
+                      hidden.dataDevice == CUDA && hidden.dataDeviceIds == std::vector<int>{draft},
+                      "draft embedding output is on the wrong device");
+                const bool cpuTable = mode == 0 || !cudaEmbedding || type == DATA_GGUF_FORMAT;
+                Check(cpuTable ? table.dataDevice == CPU && table.cpuData == storage :
+                      table.dataDevice == CUDA && table.dataDeviceIds == std::vector<int>{owner} &&
+                      table.cudaData == storage, "draft moved the shared embedding table");
+                auto actual = Read(hidden);
+                for (int row = 0; row < rows; ++row)
+                    for (int copy = 0; copy < hc; ++copy)
+                        for (int col = 0; col < width; ++col)
+                            Check(actual[(row * hc + copy) * width + col] == expectedValues[row * width + col],
+                                  "draft embedding values changed");
+            }
+        }
+    }
+    std::cout << "Draft embedding values and residency (CUDA embedding on/off, CPU/single/PP/TP, "
+                 "BF16/FP16/FP32/Q4_K) PASS\n";
 }
 // Feed identical, distinct per-layer features through the ordinary and TP
 // draft cache update. This detects missing uploads when crossing from TP to
@@ -219,36 +343,69 @@ static void MainFeatures() {
 // A sparse head has an exact oracle independent of GEMM and gather code.
 static void DraftHead() {
     constexpr int vocab = 256, width = 128;
-    for (auto type : {DataType::BFLOAT16, DataType::FLOAT16, DataType::FLOAT32}) {
+    for (auto type : {DataType::BFLOAT16, DataType::FLOAT16, DataType::FLOAT32}) for (bool quantized : {false, true}) {
         Probe model;
-        model.HeadSetup();
+        model.HeadSetup(quantized);
         std::vector<float> weights(vocab * width);
         for (int row = 0; row < vocab; ++row)
             weights[row * width + row % width] = (row + 1) / 256.0f;
         auto &head = model.weight["head.weight"];
         head.CopyFrom(Data(type, {vocab, width}, weights));
         head.tpLinearType = TP_LINEAR_ROW;
-        for (bool async : {false, true}) for (bool replicated : {false, true}) {
+        for (bool async : {false, true}) for (bool replicated : {false, true}) for (bool sharded : {false, true}) {
             const bool previousAsync = MultiCudaSetPersistentAsyncDispatch(async);
             Data output;
-            for (int tokens : {1, 5, 6, 1}) {
+            for (int tokens : {1, 2, 3, 4, 5, 6, 7, 8, 1}) {
                 std::vector<float> values(tokens * width);
                 for (int i = 0; i < tokens * width; ++i) values[i] = (i % 4) - 2;
                 Data input(DataType::BFLOAT16, {1, tokens, width}, values);
                 input.ToDevice(DataDevice::CUDA, std::vector<int>{0});
                 if (replicated) PrepareMultiCudaReplicatedData(input, {0, 1}, true);
                 Check(cudaSetDevice(1) == cudaSuccess, "head starts on remote rank");
-                model.DsparkProjectHead(input, output);
-                Check(output.dims == std::vector<int>({1, tokens, vocab}) && !output.multiDeviceData,
-                      "draft head gather layout");
-                auto actual = Read(output);
+                model.DsparkProjectHead(input, output, false, sharded);
+                Check(output.dims == std::vector<int>({1, tokens, vocab}), "head shape");
+                Check(output.dataType == (type == DataType::FLOAT32 && !quantized ? DataType::FLOAT32 : DataType::BFLOAT16),
+                      "head changed logits rounding precision");
+                std::vector<float> actual;
+                if (sharded) {
+                    Check(output.IsTensorParallelSharded() && output.tpAxis == 2,
+                          "verifier head lost vocabulary shards");
+                    Data converted;
+                    ToDataType(output, converted, DataType::FLOAT32);
+                    Check(converted.IsTensorParallelSharded() && converted.tpRanges == output.tpRanges,
+                          "verifier head conversion lost shard metadata");
+                    actual.resize(tokens * vocab);
+                    std::vector<int> covered(vocab);
+                    for (auto &entry : converted.multiDeviceDatas) {
+                        auto local = Read(*entry.second);
+                        const int shardWidth = entry.second->dims.back();
+                        Check(local.size() == size_t(tokens * shardWidth), "head shard size");
+                        int offset = 0;
+                        for (auto range : converted.tpRanges.at(entry.first)) {
+                            Check(range.first >= 0 && range.first <= range.second && range.second <= vocab &&
+                                  offset + range.second - range.first <= shardWidth, "head shard bounds");
+                            for (int col = range.first; col < range.second; ++col) {
+                                Check(++covered[col] == 1, "head shards overlap");
+                                for (int t = 0; t < tokens; ++t)
+                                    actual[t * vocab + col] = local[t * shardWidth + offset + col - range.first];
+                            }
+                            offset += range.second - range.first;
+                        }
+                        Check(offset == shardWidth, "head shard width");
+                    }
+                    Check(std::all_of(covered.begin(), covered.end(), [](int n) { return n == 1; }),
+                          "head vocabulary has holes");
+                } else {
+                    Check(!output.multiDeviceData, "draft head gather layout");
+                    actual = Read(output);
+                }
                 std::vector<float> expected(tokens * vocab);
                 for (int t = 0; t < tokens; ++t)
                     for (int row = 0; row < vocab; ++row)
                         expected[t * vocab + row] = values[t * width + row % width] * weights[row * width + row % width];
                 Data rounded(DataType::BFLOAT16, {1, tokens, vocab}, expected);
                 auto reference = Read(rounded);
-                Check(actual == reference, "draft head gathered wrong logits");
+                Check(actual == reference, "head projection produced wrong logits");
                 Check(head.multiDeviceData && head.multiDeviceDatas.size() == 2,
                       "draft head discarded vocabulary shards");
             }
@@ -256,7 +413,7 @@ static void DraftHead() {
                   "draft head changed async dispatch setting");
         }
     }
-    std::cout << "draft TP head PASS\n";
+    std::cout << "draft gathered / verifier sharded TP head, M=1..8 PASS\n";
 }
 static void DeviceSelection(Probe &model, int devices) {
     constexpr int drafts = 7, vocab = 128, token = 17;
@@ -575,14 +732,19 @@ int main() {
     DeviceSelection(model, devices);
     ToolConstraints(model);
     StopPrefix(model);
+    BatchedRejectionReadback();
     for (int drafts : {3, 4, 5, 7})
         for (int mode = 0; mode < 3; ++mode)
             Sampling(model, drafts, mode);
+    for (int mode : {0, 1, 2}) Sampling(model, 5, mode, 16385);
     Rollback(model);
     if (devices >= 2) {
         MainFeatures();
         Rollback(model, true);
         DraftHead();
     }
+    // This test configures CUDA embedding explicitly; keep it last so it does
+    // not override the automatic embedding policy used by the other tests.
+    DraftEmbedding(devices);
     std::cout << "DeepSeek V4.1 sampling regression PASS\n";
 }

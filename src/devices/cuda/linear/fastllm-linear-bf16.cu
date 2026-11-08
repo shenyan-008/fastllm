@@ -4,11 +4,29 @@
 
 #include "fastllm-cuda.cuh"
 #include "fastllm.h"
+#include "devices/cuda/fastllm-cuda-linear-output.h"
 #include "fastllm-bf16-lt.cuh"
+#include <stdexcept>
+#include "../fastllm-hybrid-prefill.cuh"
 
 #ifdef __CUDACC__
 #include <cuda_bf16.h>
 #endif
+
+FastllmCudaLinearGraphScope::FastllmCudaLinearGraphScope(std::shared_ptr<void> &workspace) {
+    if (!workspace) workspace = fastllm_bf16_lt::CreateSerialGraphWorkspace();
+    auto &current = fastllm_bf16_lt::SerialGraphWorkspace();
+    previous = std::move(current);
+    current = std::static_pointer_cast<fastllm_bf16_lt::Workspace>(workspace);
+    // Warmup can use eager Lt even if the graph lease pool is full. Capturing
+    // a different GEMV/GEMM fallback would then change its reduction order.
+    if (!current && FastllmCudaGraphIsCapturingFast()) FastllmCudaSetThreadError();
+}
+
+FastllmCudaLinearGraphScope::~FastllmCudaLinearGraphScope() {
+    fastllm_bf16_lt::SerialGraphWorkspace() =
+        std::static_pointer_cast<fastllm_bf16_lt::Workspace>(std::move(previous));
+}
 
 typedef union __align__(16) _union_bf16_4 {
     uint2 in;
@@ -83,7 +101,14 @@ __global__ void FastllmGemvBf16Bf16Kernel2MultiRow(__nv_bfloat16 *A, __nv_bfloat
     float diff[PART];
 #pragma unroll
     for (int x = 0; x < PART; x++) diff[x] = 0.0f;
-    for (unsigned int s = THREAD_PER_BLOCK / 2; s >= (PART > 1 ? 32 : 1); s >>= 1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    // Hopper single-row decode can use the same compensated warp tree as
+    // small batches; no product, reduction order or BF16 rounding changes.
+    constexpr bool warpReduce = true;
+#else
+    constexpr bool warpReduce = PART > 1;
+#endif
+    for (unsigned int s = THREAD_PER_BLOCK / 2; s >= (warpReduce ? 32 : 1); s >>= 1) {
         if (tid < s) {
 #pragma unroll
             for (int x = 0; x < PART; x++) {
@@ -96,7 +121,7 @@ __global__ void FastllmGemvBf16Bf16Kernel2MultiRow(__nv_bfloat16 *A, __nv_bfloat
         __syncthreads();
     }
 
-    if constexpr (PART > 1) {
+    if constexpr (warpReduce) {
         // Complete the same compensated binary tree within warp zero. The
         // 128/64/32 stages above preserve both each lane's sum and correction;
         // shuffles replace only the remaining shared-memory exchanges.
@@ -133,36 +158,43 @@ __global__ void FastllmGemvBf16Bf16Kernel2MultiRow(__nv_bfloat16 *A, __nv_bfloat
     __syncthreads();
 }
 
-// At K=256 the vectorized GEMV has only one active warp per output. Pack
-// eight outputs into a CTA while preserving its per-lane products and
-// compensated reduction tree. No vocabulary size or GPU model is assumed.
+// At K=256, one warp computes each dot with the original compensated
+// reduction. Tiling output rows reuses its input vector without changing
+// the per-lane products or BF16 rounding.
+template <int RowsPerWarp = 1>
 __global__ void FastllmGemvBf16SmallK(const __nv_bfloat16 *input,
         const __nv_bfloat16 *weight, __nv_bfloat16 *output,
         const __nv_bfloat16 *bias, int outputs) {
     const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * 8 + threadIdx.x / 32;
-    if (row >= outputs) return;
-    union_bf16_8 a, b;
+    const int first = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * RowsPerWarp;
+    if (first >= outputs) return;
+    union_bf16_8 a, b[RowsPerWarp];
     a.in = *reinterpret_cast<const uint4 *>(input + lane * 8);
-    b.in = *reinterpret_cast<const uint4 *>(weight + (size_t)row * 256 + lane * 8);
-    float value = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i)
-        value += __bfloat162float(a.out[i]) * __bfloat162float(b.out[i]);
-    float correction = 0.0f;
-#pragma unroll
-    for (int step = 16; step; step >>= 1) {
-        float peer = __shfl_down_sync(0xffffffffu, value, step);
-        if (lane < step) {
-            float other = peer - correction;
-            float sum = value + other;
-            correction = (sum - value) - other;
-            value = sum;
+    #pragma unroll
+    for (int r = 0; r < RowsPerWarp; ++r)
+        if (first + r < outputs)
+            b[r].in = *reinterpret_cast<const uint4 *>(weight + (size_t)(first + r) * 256 + lane * 8);
+    #pragma unroll
+    for (int r = 0; r < RowsPerWarp; ++r) if (first + r < outputs) {
+        float value = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i)
+            value += __bfloat162float(a.out[i]) * __bfloat162float(b[r].out[i]);
+        float correction = 0.0f;
+        #pragma unroll
+        for (int step = 16; step; step >>= 1) {
+            float peer = __shfl_down_sync(0xffffffffu, value, step);
+            if (lane < step) {
+                float other = peer - correction;
+                float sum = value + other;
+                correction = (sum - value) - other;
+                value = sum;
+            }
         }
-    }
-    if (lane == 0) {
-        if (bias) value += __bfloat162float(bias[row]);
-        output[row] = __float2bfloat16_rn(value);
+        if (lane == 0) {
+            if (bias) value += __bfloat162float(bias[first + r]);
+            output[first + r] = __float2bfloat16_rn(value);
+        }
     }
 }
 
@@ -671,7 +703,10 @@ template <int THREADS>
 static void LaunchFastllmGemmBf16Bf16SmallBatch(__nv_bfloat16 *input, __nv_bfloat16 *weight, __nv_bfloat16 *output, __nv_bfloat16 *bias, int n, int m, int k) {
     // PART=2..8 reuses the weights without changing the per-row reduction.
     if (n == 1 && m == 256) {
-        FastllmGemvBf16SmallK<<<(k + 7) / 8, 256>>>(input, weight, output, bias, k);
+        if (k >= 16384 && FastllmCudaRuntimeArch() == 90)
+            FastllmGemvBf16SmallK<4><<<(k + 15) / 16, 128>>>(input, weight, output, bias, k);
+        else
+            FastllmGemvBf16SmallK<><<<(k + 7) / 8, 256>>>(input, weight, output, bias, k);
     } else if (n == 1) {
         FastllmGemvBf16Bf16Kernel2MultiRow<THREADS, 1> <<<k, THREADS>>>(input, weight, output, bias, m, k);
     } else if (n == 2) {
@@ -691,7 +726,216 @@ static void LaunchFastllmGemmBf16Bf16SmallBatch(__nv_bfloat16 *input, __nv_bfloa
     }
 }
 
+namespace {
+// Naive Indexer layout: 16 query heads, one key head, and one score per head.
+constexpr int kIndexerInput = 4096, kIndexerHeads = 16, kIndexerDim = 128;
+constexpr int kIndexerQ = kIndexerHeads * kIndexerDim;
+constexpr int kIndexerQK = kIndexerQ + kIndexerDim;
+constexpr int kIndexerQKW = kIndexerQK + kIndexerHeads;
+
+__device__ __forceinline__ void StoreIndexerProjection(__nv_bfloat16 *query,
+        __nv_bfloat16 *key, __nv_bfloat16 *scores, int row, int column, __nv_bfloat16 value) {
+    if (column < kIndexerQ) query[row * kIndexerQ + column] = value;
+    else if (column < kIndexerQK) key[row * kIndexerDim + column - kIndexerQ] = value;
+    // Preserve the BF16 projection round before multiplying by 1/sqrt(16).
+    else scores[row * kIndexerHeads + column - kIndexerQK] =
+        __float2bfloat16_rn(__bfloat162float(value) * 0.25f);
+}
+}
+
+// Map the original 256 logical lanes onto one warp per output. Each lane
+// keeps eight independent partials and reproduces the original 128/64/32
+// compensated tree in registers before the warp tree. This packs four
+// outputs per CTA without changing products, sum order or weight storage.
+// Two input rows share weight loads and keep independent reduction state.
+template <int K, int ROWS = 1, bool INDEXER = false>
+__global__ void FastllmGemvBf16Bf16WarpRows(const __nv_bfloat16 *input,
+        const __nv_bfloat16 *weight, __nv_bfloat16 *output,
+        const __nv_bfloat16 *bias, int outputs,
+        __nv_bfloat16 *indexKey = nullptr, __nv_bfloat16 *indexScores = nullptr) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + threadIdx.x / 32;
+    if (row >= outputs) return;
+    float values[ROWS][8] = {}, correction[ROWS][8] = {};
+    #pragma unroll
+    for (int part = 0; part < 8; ++part) {
+        #pragma unroll
+        for (int column = (lane + part * 32) * 8; column < K; column += 256 * 8) {
+            union_bf16_8 b;
+            b.in = *reinterpret_cast<const uint4 *>(weight + (size_t)row * K + column);
+            #pragma unroll
+            for (int batch = 0; batch < ROWS; ++batch) {
+                union_bf16_8 a;
+                a.in = *reinterpret_cast<const uint4 *>(input + batch * K + column);
+                float sum = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    sum += __bfloat162float(a.out[i]) * __bfloat162float(b.out[i]);
+                values[batch][part] += sum;
+            }
+        }
+    }
+    #pragma unroll
+    for (int batch = 0; batch < ROWS; ++batch) {
+        #pragma unroll
+        for (int stride = 4; stride > 0; stride >>= 1) {
+            #pragma unroll
+            for (int part = 0; part < stride; ++part) {
+                float other = values[batch][part + stride] - correction[batch][part];
+                float sum = values[batch][part] + other;
+                correction[batch][part] = (sum - values[batch][part]) - other;
+                values[batch][part] = sum;
+            }
+        }
+        float value = values[batch][0], diff = correction[batch][0];
+        #pragma unroll
+        for (int stride = 16; stride > 0; stride >>= 1) {
+            float peer = __shfl_down_sync(0xffffffffu, value, stride);
+            if (lane < stride) {
+                float other = peer - diff;
+                float sum = value + other;
+                diff = (sum - value) - other;
+                value = sum;
+            }
+        }
+        if (lane == 0) {
+            const auto rounded = __float2bfloat16_rn(bias ? value + __bfloat162float(bias[row]) : value);
+            if constexpr (INDEXER)
+                StoreIndexerProjection(output, indexKey, indexScores, batch, row, rounded);
+            else output[batch * outputs + row] = rounded;
+        }
+    }
+}
+
+namespace {
+bool IndexerWeightLayout(const fastllm::Data &wq, const fastllm::Data &wk,
+        const fastllm::Data &weights) {
+    const fastllm::Data *parts[] = {&wq, &wk, &weights};
+    const int widths[] = {kIndexerQ, kIndexerDim, kIndexerHeads};
+    for (int i = 0; i < 3; ++i) {
+        const auto &part = *parts[i];
+        if (part.dataType != fastllm::BFLOAT16 || part.dataDevice != fastllm::DataDevice::CUDA ||
+            !part.cudaData || part.dims.size() != 2 || part.dims[0] != widths[i] || part.dims[1] != kIndexerInput ||
+            part.strides.size() != 2 || part.strides[0] != kIndexerInput || part.strides[1] != 1 ||
+            part.dataDeviceIds != wq.dataDeviceIds) return false;
+    }
+    return FastllmCudaRuntimeArch() == 90;
+}
+
+bool IndexerWeightsPacked(const fastllm::Data &wq, const fastllm::Data &wk,
+        const fastllm::Data &weights) {
+    const auto *base = (const uint8_t *)wq.cudaData;
+    return wq.expansionBytes >= (size_t)kIndexerQKW * kIndexerInput * 2 &&
+        wk.cudaData == base + (size_t)kIndexerQ * kIndexerInput * 2 &&
+        weights.cudaData == base + (size_t)kIndexerQK * kIndexerInput * 2;
+}
+
+__global__ void IndexerProjectionUnpack(const __nv_bfloat16 *packed,
+        __nv_bfloat16 *query, __nv_bfloat16 *key, __nv_bfloat16 *scores, int rows) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * kIndexerQKW) return;
+    const int row = i / kIndexerQKW, column = i % kIndexerQKW;
+    StoreIndexerProjection(query, key, scores, row, column, packed[i]);
+}
+}
+
+bool FastllmCudaPackIndexerWeights(fastllm::Data &wq, fastllm::Data &wk, fastllm::Data &weights) {
+    if (!IndexerWeightLayout(wq, wk, weights)) return false;
+    if (IndexerWeightsPacked(wq, wk, weights)) return true;
+    if (FastllmCudaGraphIsCapturingFast()) return false;
+    for (auto *part : {&wq, &wk, &weights})
+        if (part->isFake || part->cudaDataBorrowed) return false;
+    fastllm::Data packed(fastllm::BFLOAT16, {kIndexerQKW, kIndexerInput});
+    packed.ToDevice(fastllm::DataDevice::CUDA, wq.dataDeviceIds, false);
+    packed.Allocate();
+    size_t offset = 0;
+    for (auto *part : {&wq, &wk, &weights}) {
+        FastllmCudaCopyFromDeviceToDevice((uint8_t *)packed.cudaData + offset, part->cudaData, part->GetBytes());
+        offset += part->GetBytes();
+    }
+    // Replace the three allocations, retaining original shapes for K-only
+    // short contexts and large-batch/unsupported projection fallbacks.
+    offset = 0;
+    for (auto *part : {&wq, &wk, &weights}) {
+        part->FreeSpace();
+        part->cudaData = (uint8_t *)packed.cudaData + offset;
+        part->cudaDataBorrowed = part != &wq;
+        part->directMemory = false;
+        part->expansionSize = part == &wq ? packed.expansionSize : part->Count(0);
+        part->expansionBytes = part == &wq ? packed.expansionBytes : part->GetBytes();
+        offset += part->GetBytes();
+    }
+    packed.cudaData = nullptr;
+    return true;
+}
+
+bool FastllmCudaIndexerProjection(const fastllm::Data &input,
+        const fastllm::Data &wq, const fastllm::Data &wk, const fastllm::Data &weights,
+        fastllm::Data &query, fastllm::Data &key, fastllm::Data &scores, fastllm::Data &scratch) {
+    if (input.dataType != fastllm::BFLOAT16 || input.dataDevice != fastllm::DataDevice::CUDA ||
+        !input.cudaData || input.dims.empty() || input.dims.back() != kIndexerInput ||
+        input.strides.size() != input.dims.size() ||
+        (reinterpret_cast<uintptr_t>(input.cudaData) & 15) ||
+        (reinterpret_cast<uintptr_t>(wq.cudaData) & 15) ||
+        input.dataDeviceIds != wq.dataDeviceIds ||
+        !IndexerWeightLayout(wq, wk, weights) || !IndexerWeightsPacked(wq, wk, weights)) return false;
+    size_t elements = 1;
+    for (int i = (int)input.dims.size() - 1; i >= 0; --i) {
+        if (input.strides[i] != elements || input.dims[i] <= 0) return false;
+        elements *= input.dims[i];
+    }
+    const size_t rows = elements / kIndexerInput;
+    // Limit fusion to measured decode batches; larger GEMMs keep the fallback.
+    if (rows == 0 || rows > 256) return false;
+    auto prepare = [&](fastllm::Data &output, int width) {
+        auto dims = input.dims;
+        dims.back() = width;
+        output.dataType = fastllm::BFLOAT16;
+        output.Resize(dims);
+        output.ToDevice(input.dataDevice, input.dataDeviceIds, false);
+        output.Allocate();
+    };
+    prepare(query, kIndexerQ); prepare(key, kIndexerDim); prepare(scores, kIndexerHeads);
+    const auto *x = (const __nv_bfloat16 *)input.cudaData;
+    const auto *w = (const __nv_bfloat16 *)wq.cudaData;
+    auto *q = (__nv_bfloat16 *)query.cudaData;
+    auto *k = (__nv_bfloat16 *)key.cudaData;
+    auto *s = (__nv_bfloat16 *)scores.cudaData;
+    if (rows == 1) {
+        FastllmGemvBf16Bf16WarpRows<kIndexerInput, 1, true><<<(kIndexerQKW + 3) / 4, 128>>>(x, w, q, nullptr, kIndexerQKW, k, s);
+    } else if (rows == 2) {
+        FastllmGemvBf16Bf16WarpRows<kIndexerInput, 2, true><<<(kIndexerQKW + 3) / 4, 128>>>(x, w, q, nullptr, kIndexerQKW, k, s);
+    } else {
+        prepare(scratch, kIndexerQKW);
+        auto handle = getFastllmCublasHandle();
+        if (!fastllm_bf16_lt::Matmul(input.cudaData, wq.cudaData, scratch.cudaData, rows, kIndexerInput, kIndexerQKW)) {
+            const float alpha = 1.0f, beta = 0.0f;
+            const auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, kIndexerQKW, rows, kIndexerInput,
+                &alpha, w, CUDA_R_16BF, kIndexerInput, x, CUDA_R_16BF, kIndexerInput, &beta,
+                scratch.cudaData, CUDA_R_16BF, kIndexerQKW, CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
+            if (status != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("Indexer BF16 projection failed.");
+        }
+        IndexerProjectionUnpack<<<(rows * kIndexerQKW + 255) / 256, 256>>>(
+            (const __nv_bfloat16 *)scratch.cudaData, q, k, s, rows);
+    }
+    return true;
+}
+
 void LaunchFastllmGemmBf16Bf16(__nv_bfloat16 *input, __nv_bfloat16 *weight, __nv_bfloat16 *output, __nv_bfloat16 *bias, int n, int m, int k) {
+    if ((n == 1 || n == 2) && k >= 256 && (m == 1024 || m == 2048 || m == 4096) &&
+        (reinterpret_cast<uintptr_t>(input) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(weight) & 15) == 0 && FastllmCudaRuntimeArch() == 90) {
+        if (n == 1) {
+            if (m == 1024) FastllmGemvBf16Bf16WarpRows<1024><<<(k + 3) / 4, 128>>>(input, weight, output, bias, k);
+            else if (m == 2048) FastllmGemvBf16Bf16WarpRows<2048><<<(k + 3) / 4, 128>>>(input, weight, output, bias, k);
+            else FastllmGemvBf16Bf16WarpRows<4096><<<(k + 3) / 4, 128>>>(input, weight, output, bias, k);
+        } else {
+            if (m == 1024) FastllmGemvBf16Bf16WarpRows<1024, 2><<<(k + 3) / 4, 128>>>(input, weight, output, bias, k);
+            else if (m == 2048) FastllmGemvBf16Bf16WarpRows<2048, 2><<<(k + 3) / 4, 128>>>(input, weight, output, bias, k);
+            else FastllmGemvBf16Bf16WarpRows<4096, 2><<<(k + 3) / 4, 128>>>(input, weight, output, bias, k);
+        }
+        return;
+    }
     if (n >= 1 && n <= 8) {
         if (m > 0 && m <= 256 && m % 8 == 0) {
             // Only one warp loads data in these short, aligned projections.
@@ -901,6 +1145,31 @@ bool FastllmCudaHalfMatMulBFloat16(const fastllm::Data &input, fastllm::Data &we
 }
 
 // BF16 input × BF16 weight -> BF16 output
+bool FastllmCudaBFloat16LinearFixedRows(const fastllm::Data &input,
+        const fastllm::Data &weight, fastllm::Data &output) {
+    auto dense = [](const fastllm::Data &x) {
+        return x.dataType == fastllm::BFLOAT16 && x.dataDevice == fastllm::CUDA &&
+            x.cudaData && x.dims.size() == 2 && x.strides.size() == 2 &&
+            x.dims[0] > 0 && x.dims[1] > 0 && x.strides[1] == 1 &&
+            x.strides[0] == (uint64_t)x.dims[1] && !x.multiDeviceData;
+    };
+    if (!dense(input) || !dense(weight) || !dense(output) ||
+        input.dataDeviceIds != weight.dataDeviceIds || input.dataDeviceIds != output.dataDeviceIds ||
+        input.dims[1] != weight.dims[1] || output.dims[0] != input.dims[0] ||
+        output.dims[1] != weight.dims[0] || input.dims[0] <= 32 || input.dims[0] % 32 ||
+        input.dims[1] < 1024 || weight.dims[0] < 1024 || input.dims[1] % 4 || weight.dims[0] % 4 ||
+        output.cudaData == input.cudaData || output.cudaData == weight.cudaData ||
+        FastllmCudaRuntimeArch() != 90) return false;
+    const int rows = input.dims[0], in = input.dims[1], out = weight.dims[0];
+    // The shared Lt workspace is bounded at 8 MiB. Larger inputs are covered
+    // in 256-row groups, without retaining another per-layer allocation.
+    for (int row = 0; row < rows; row += 256)
+        if (!fastllm_bf16_lt::Matmul((const uint16_t *)input.cudaData + size_t(row) * in,
+                weight.cudaData, (uint16_t *)output.cudaData + size_t(row) * out,
+                std::min(256, rows - row), in, out, CUDA_R_16BF, 32)) return false;
+    return true;
+}
+
 bool FastllmCudaBFloat16MatMulBFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
     FastllmCudaBF16EnsureBiasOnDevice(weight, bias, k);
     FastllmCudaBF16EnsureBiasBf16OnDevice(weight, bias, k);
@@ -911,11 +1180,16 @@ bool FastllmCudaBFloat16MatMulBFloat16(const fastllm::Data &input, fastllm::Data
     __nv_bfloat16 *weightPtr = (__nv_bfloat16 *)weight.cudaData;
 
     if (n < 8) {
-        // Hopper tensor cores amortize their setup on wide decode projections.
-        // Keep narrow projections, exact-row mode and the GEMV bias rounding
-        // contract on their existing path. An unwarmed graph also falls back.
-        const bool useLt = n > 0 && m >= 1024 && k >= 1024 && bias.dims.empty() &&
-            FastllmCudaRuntimeArch() == 90 && fastllm::FastllmCudaGetLinearExactBatchThreshold() == 0;
+        // Wide Hopper BF16 projections use FP32-accumulating Lt, including batched
+        // decode/verify. The exact-row policy still applies to FP32 routers;
+        // BF16 results may differ in rounding from the GEMV reduction tree.
+        // Narrow projections are faster with GEMV. Preserve its fused bias
+        // rounding and the unwarmed/unsupported fallbacks as well.
+        // A single 4096-wide row with at most 2048 outputs is faster with the
+        // native GEMV; Lt's split-K launch/reduction overhead dominates here.
+        const bool useLt = n > 0 && m >= 1024 && k >= 1024 &&
+            !(n == 1 && m == 4096 && k <= 2048) && bias.dims.empty() &&
+            FastllmCudaRuntimeArch() == 90;
         if (!useLt || !fastllm_bf16_lt::Matmul(cudaInput, weightPtr, cudaOutput, n, m, k)) {
             LaunchFastllmGemmBf16Bf16(cudaInput, weightPtr, cudaOutput, cudaBiasData, n, m, k);
         }
@@ -931,7 +1205,9 @@ bool FastllmCudaBFloat16MatMulBFloat16(const fastllm::Data &input, fastllm::Data
         auto fastllmCublasHandle = getFastllmCublasHandle();
         // Small batches use a cached Lt algorithm; unsupported shapes retain
         // GemmEx. Both paths accumulate in FP32 and round to BF16 before bias.
-        if (!fastllm_bf16_lt::Matmul(cudaInput, weightPtr, cudaOutput, n, m, k)) {
+        if (!FastllmCudaHybridBf16Gemm(cudaInput, weightPtr, cudaOutput,
+                n, m, k, k, fastllmCublasHandle) &&
+            !fastllm_bf16_lt::Matmul(cudaInput, weightPtr, cudaOutput, n, m, k)) {
             float alpha = 1.0f, beta = 0.0f;
             cublasStatus_t status = cublasGemmEx(fastllmCublasHandle,
                 CUBLAS_OP_T, CUBLAS_OP_N, k, n, m,
@@ -998,5 +1274,127 @@ bool FastllmCudaBFloat16MatMulFloat32(const fastllm::Data &input, fastllm::Data 
     FastllmCudaFree(cudaInput);
     FastllmCudaFree(cudaOutput);
     DeviceSync();
+    return true;
+}
+
+namespace {
+__global__ void FastllmCompactBFloat16ExactKernel(const float *input, uint16_t *output,
+                                                uint64_t count, int *inexact) {
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const uint32_t bits = __float_as_uint(input[i]);
+    output[i] = bits >> 16;
+    if ((bits & 0xffffu) || !isfinite(input[i])) atomicExch(inexact, 1);
+}
+}
+
+bool FastllmCudaTryCompactBFloat16Weight(const fastllm::Data &source, fastllm::Data &compact) {
+    if (source.dataDevice != fastllm::DataDevice::CUDA || !source.cudaData || source.dims.size() != 2 ||
+        source.dataType != fastllm::DataType::FLOAT32 || source.dims[0] <= 0 || source.dims[1] <= 0 || source.multiDeviceData ||
+        FastllmCudaGraphIsCapturingFast() || FastllmCudaRuntimeArch() < 80) return false;
+    compact.dataType = fastllm::DataType::BFLOAT16; compact.UpdateUnitSize(); compact.Resize(source.dims);
+    compact.ToDevice(fastllm::DataDevice::CUDA, source.dataDeviceIds, false); compact.Allocate(false);
+    int *flag = (int*)FastllmCudaMalloc(sizeof(int));
+    FastllmCudaMemset0(flag, sizeof(int));
+    FastllmCompactBFloat16ExactKernel<<<(source.Count(0) + 255) / 256, 256>>>(
+        (const float*)source.cudaData, (uint16_t*)compact.cudaData, source.Count(0), flag);
+    int inexact = 1;
+    FastllmCudaCopyFromDeviceToHost(&inexact, flag, sizeof(int)); FastllmCudaFree(flag);
+    return inexact == 0;
+}
+
+bool FastllmCudaBFloat16LinearFloat32(const fastllm::Data &input, const fastllm::Data &weight,
+                                     fastllm::Data &output) {
+    if (input.dataType != fastllm::DataType::BFLOAT16 || weight.dataType != fastllm::DataType::BFLOAT16 ||
+        input.dataDevice != fastllm::DataDevice::CUDA || weight.dataDevice != fastllm::DataDevice::CUDA ||
+        !input.cudaData || !weight.cudaData || input.multiDeviceData || weight.multiDeviceData ||
+        input.dataDeviceIds != weight.dataDeviceIds || input.dims.empty() || weight.dims.size() != 2 ||
+        input.dims.back() <= 0 ||
+        input.dims.back() != weight.dims[1] || FastllmCudaRuntimeArch() < 80) return false;
+    const int m = input.dims.back(), n = input.Count(0) / m, k = weight.dims[0];
+    if (m <= 0 || n <= 0 || k <= 0) return false;
+    auto dims = input.dims; dims.back() = k;
+    output.dataType = fastllm::DataType::FLOAT32; output.UpdateUnitSize(); output.Resize(dims);
+    output.ToDevice(fastllm::DataDevice::CUDA, input.dataDeviceIds, false); output.Allocate(false);
+    float alpha = 1.f, beta = 0.f;
+    const auto status = cublasGemmEx(getFastllmCublasHandle(), CUBLAS_OP_T, CUBLAS_OP_N, k, n, m,
+        &alpha, weight.cudaData, CUDA_R_16BF, m, input.cudaData, CUDA_R_16BF, m,
+        &beta, output.cudaData, CUDA_R_32F, k, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (status != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("BF16 linear with FP32 output failed");
+    return true;
+}
+
+bool FastllmCudaTryPackBFloat16Weights(const fastllm::Data &first,
+        const fastllm::Data *second, fastllm::Data &packed) {
+    using namespace fastllm;
+    if (FastllmCudaGraphIsCapturing() || FastllmCudaRuntimeArch() < 80 ||
+        &packed == &first || &packed == second || packed.isFake || packed.multiDeviceData)
+        return false;
+    const int device = FastllmCudaGetDevice();
+    for (const Data *w : {&first, second}) {
+        if (!w) continue;
+        if (w->dataType != FLOAT32 || w->dataDevice != CUDA || !w->cudaData ||
+            w->multiDeviceData || w->dims.size() != 2 || w->dims[0] <= 0 || w->dims[1] <= 0 ||
+            w->dataDeviceIds != std::vector<int>{device} || w->IsRepacked ||
+            (packed.cudaData && packed.cudaData == w->cudaData) ||
+            (second && w->dims[1] != first.dims[1])) return false;
+    }
+    const int64_t rows = (int64_t)first.dims[0] + (second ? second->dims[0] : 0);
+    if (rows > std::numeric_limits<int>::max()) return false;
+    packed.dataType = BFLOAT16; packed.UpdateUnitSize();
+    packed.Resize({(int)rows, first.dims[1]});
+    packed.ToDevice(CUDA, std::vector<int>{device}, false); packed.Allocate(false);
+    int *flag = (int*)FastllmCudaMalloc(sizeof(int));
+    FastllmCudaMemset0(flag, sizeof(int));
+    uint64_t offset = 0;
+    for (const Data *w : {&first, second}) {
+        if (!w) continue;
+        FastllmCompactBFloat16ExactKernel<<<(w->Count(0) + 255) / 256, 256>>>(
+            (const float*)w->cudaData, (uint16_t*)packed.cudaData + offset, w->Count(0), flag);
+        offset += w->Count(0);
+    }
+    int inexact = 1;
+    FastllmCudaCopyFromDeviceToHost(&inexact, flag, sizeof(int));
+    FastllmCudaFree(flag);
+    return inexact == 0;
+}
+
+namespace {
+__global__ void FastllmSplitLinearFloat32Kernel(const float *input, float *first,
+        float *second, uint64_t count, int firstWidth, int width) {
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const int col = i % width;
+    const uint64_t row = i / width;
+    if (col < firstWidth) first[row * firstWidth + col] = input[i];
+    else second[row * (width - firstWidth) + col - firstWidth] = input[i];
+}
+}
+
+bool FastllmCudaBFloat16LinearPairFloat32(const fastllm::Data &input,
+        const fastllm::Data &packed, int firstWidth, fastllm::Data &first,
+        fastllm::Data &second, fastllm::Data &scratch) {
+    using namespace fastllm;
+    if (packed.dims.size() != 2 || firstWidth <= 0 || firstWidth >= packed.dims[0] ||
+        input.dims.empty() || input.dataDeviceIds != std::vector<int>{FastllmCudaGetDevice()} ||
+        &first == &second || &first == &scratch || &second == &scratch)
+        return false;
+    for (const Data *out : {&first, &second, &scratch})
+        if (out == &input || out == &packed || out->multiDeviceData || out->isFake ||
+            (out->cudaData && (out->cudaData == input.cudaData || out->cudaData == packed.cudaData)))
+            return false;
+    if ((first.cudaData && (first.cudaData == second.cudaData || first.cudaData == scratch.cudaData)) ||
+        (second.cudaData && second.cudaData == scratch.cudaData)) return false;
+    // Validate and submit the GEMM before the split. No intermediate BF16 rounding.
+    if (!FastllmCudaBFloat16LinearFloat32(input, packed, scratch)) return false;
+    const int width = packed.dims[0];
+    for (Data *out : {&first, &second}) {
+        auto dims = input.dims; dims.back() = out == &first ? firstWidth : width - firstWidth;
+        out->dataType = FLOAT32; out->UpdateUnitSize(); out->Resize(dims);
+        out->ToDevice(CUDA, input.dataDeviceIds, false); out->Allocate(false);
+    }
+    FastllmSplitLinearFloat32Kernel<<<(scratch.Count(0) + 255) / 256, 256>>>(
+        (const float*)scratch.cudaData, (float*)first.cudaData, (float*)second.cudaData,
+        scratch.Count(0), firstWidth, width);
     return true;
 }

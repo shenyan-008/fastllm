@@ -1,5 +1,8 @@
 #include "models/basellm.h"
 #include "models/qwen4_exp.h"
+#ifdef USE_CUDA
+#include "devices/cuda/fastllm-cuda.cuh"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -32,6 +35,12 @@ class SchedulerModel : public basellm {
     int activeCaches = 0;
 public:
     int peakActiveCaches = 0;
+    void EnableSharedPool(int perRequest) {
+        kvMemConfig.enabled = true;
+        kvMemConfig.maxTokens = max_positions = perRequest;
+    }
+    bool SupportsKvMemBatch() const override { return true; }
+    bool SupportsKvMemPrefixCache() const override { return true; }
 
     SchedulerModel(CacheView view, int capacity, int pageSize = 128, int batch = 1,
                    const basellm *capabilities = nullptr)
@@ -167,6 +176,58 @@ std::vector<int> Drain(SchedulerModel &model, const std::vector<int> &handles, i
     return counts;
 }
 
+void CompletePagesOnly() {
+    SchedulerModel model(CacheView::Paged, 256);
+    ResponseContext ctx;
+    ctx.Init(1, FLOAT32, FLOAT32);
+    ctx.allTokens.assign(128, 7); // Includes a sampled token whose KV is absent.
+    for (int part = 0; part < 2; ++part) {
+        auto *pool = model.GetPagedKVCacheManager(0, part == 0);
+        auto &cache = part ? ctx.pastKeyValues[0].second : ctx.pastKeyValues[0].first;
+        cache.isPagedKVCache = true; cache.pagedKVCacheData = pool;
+        cache.pageLen = 128; cache.lastPageLen = 127;
+        cache.pageIndex.push_back(pool->GetUnusedPageIndex(true));
+    }
+    ctx.TryRecordPagedCache(&model);
+    std::vector<int> pages;
+    auto *pool = model.GetPagedKVCacheManager(0, true);
+    pool->Query(ctx.allTokens, pages);
+    Check(pages.empty(), "recorder published an unwritten tail token");
+    ctx.pastKeyValues[0].first.lastPageLen = ctx.pastKeyValues[0].second.lastPageLen = 128;
+    ctx.allTokens.push_back(8);
+    ctx.TryRecordPagedCache(&model);
+    pool->Query(ctx.allTokens, pages);
+    Check(pages.size() == 1, "recorder lost a complete page");
+}
+
+void OverlappingPageViews() {
+    PagedCacheManager pools[2];
+    for (auto &pool : pools) { pool.pageLen = 128; pool.SetMaxPages(64); }
+    std::vector<int> first{9, 2, 4, 7, 12}, second{9, 1}, held{9};
+    pools[0].Pick(first); pools[1].Pick(second); pools[0].Pick(held);
+    {
+        ResponseContext context;
+        context.pastKeyValues.resize(1);
+        auto configure = [&](Data &view, int pool, std::vector<int> pages) {
+            view.isPagedKVCache = true; view.pagedKVCacheData = &pools[pool];
+            view.pageLen = view.lastPageLen = 128; view.pageIndex = std::move(pages);
+        };
+        auto &root = context.pastKeyValues[0].first;
+        configure(root, 0, {9, 2, 9, 4}); root.multiDeviceData = true;
+        for (int rank = 0; rank < 3; ++rank) root.multiDeviceDatas[rank] = new Data();
+        configure(*root.multiDeviceDatas[0], 0, {4, 7, 2});
+        configure(*root.multiDeviceDatas[1], 1, {9, 1, 9});
+        configure(*root.multiDeviceDatas[2], 0, {7, 12});
+    }
+    Check(pools[0].pageRefCount[9] == 1, "root/local aliases released another request's page");
+    for (int page : {2, 4, 7, 12}) Check(pools[0].pageRefCount[page] == 0, "overlap leaked a page");
+    Check(pools[1].pageRefCount[9] == 0 && pools[1].pageRefCount[1] == 0, "different pools were deduplicated together");
+    Check(std::vector<int>(pools[0].freePages.end()-4,pools[0].freePages.end()) == std::vector<int>({2,4,7,12}),
+          "page release order changed");
+    pools[0].ReleasePageIndices(held);
+    Check(pools[0].FreePageCount() == 64 && pools[1].FreePageCount() == 64, "page pool partition changed");
+}
+
 void Single(CacheView view, int capacity, int pageSize, int prompt, int output, int expected) {
     SchedulerModel model(view, capacity, pageSize);
     const int actual = Drain(model, {Launch(model, prompt, output)})[0];
@@ -193,12 +254,42 @@ void Concurrent(CacheView view, bool pressure, const basellm *capabilities = nul
     Check(Drain(model, {Launch(model, 256, 768)})[0] == 768, "pool reuse lost capacity");
     std::cout << "CONCURRENT_PASS view=" << (int)view << " pressure=" << pressure << '\n';
 }
+
+void SharedPoolPressure() {
+    SchedulerModel model(CacheView::Paged, 1024, 128, 4);
+    model.EnableSharedPool(768);
+    model.Pause();
+    std::vector<int> handles;
+    // Each request fits, but their future decode pages cannot all fit together.
+    for (int i = 0; i < 6; ++i) handles.push_back(Launch(model, 256, 256));
+    model.Resume();
+    Check(Drain(model, handles) == std::vector<int>(6, 256),
+          "shared pool pressure truncated output or stalled admission");
+    Check(model.peakActiveCaches == 2, "shared pool failed to reserve remaining outputs");
+    Check(Drain(model, {Launch(model, 700, 100)})[0] == 68,
+          "per-request context limit was not enforced");
+    Check(Drain(model, {Launch(model, 769, 1)}, -2)[0] == 0,
+          "shared pool admitted an overlong request");
+    Check(Drain(model, {Launch(model, 768, 1)}, -2)[0] == 0,
+          "shared pool did not leave room for the first output");
+    Check(Drain(model, {Launch(model, 256, -1)})[0] == 512,
+          "unbounded output did not reserve through the context limit");
+    std::cout << "SHARED_POOL_PASS\n";
+}
 }
 
 int main() {
     try {
+#ifdef USE_CUDA
+        // CUDA builds query all devices when starting the legacy scheduler.
+        // Initialize their contexts before the progress deadline starts.
+        FastllmCudaGetFreeSizes();
+#endif
         SetDeviceMap({{"cpu", 1}});
         SetMaxTokens(0);
+        CompletePagesOnly();
+        OverlappingPageViews();
+        SharedPoolPressure();
         for (auto view : {CacheView::Contiguous, CacheView::Paged, CacheView::TensorParallel}) {
             Single(view, 500, 128, 256, 244, 244);
         }

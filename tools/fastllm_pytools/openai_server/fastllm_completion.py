@@ -2,6 +2,7 @@ import asyncio
 import base64
 import binascii
 import copy
+import contextvars
 import inspect
 import functools
 import io
@@ -13,6 +14,7 @@ import tempfile
 import time
 import traceback
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from typing import (Any, AsyncGenerator, AsyncIterator, Dict, Iterable, List,
                     Optional, Tuple, Union)
@@ -118,6 +120,12 @@ except ImportError:
 
 ConversationContent = Union[str, List[Dict[str, Any]]]
 
+# Keep CPU input preparation separate from the default executor: streaming
+# token fetches can occupy that executor while waiting for native inference.
+# Threads start lazily and are joined by ThreadPoolExecutor at process exit.
+_input_preparation_executor = ThreadPoolExecutor(
+    max_workers=min(4, os.cpu_count() or 1), thread_name_prefix="fastllm-input")
+
 _KIMI_K3_THINK_OPEN = "<|open|>think<|sep|>"
 _KIMI_K3_THINK_CLOSE = "<|close|>think<|sep|>"
 _KIMI_K3_RESPONSE_OPEN = "<|open|>response<|sep|>"
@@ -193,6 +201,34 @@ class FastLLmCompletion:
     
   def init_fast_llm_model(self):
     pass
+
+  async def _prepare_text_request(self, prepare):
+      # Counting, one-shot tokenization reuse and native constraint/launch
+      # must stay on the same worker because their pending state is TLS.
+      pending = _input_preparation_executor.submit(
+          contextvars.copy_context().run, prepare)
+      future = asyncio.wrap_future(pending)
+      try:
+          return await asyncio.shield(future)
+      except asyncio.CancelledError:
+          # Cancellation cannot stop a running Python worker. Release any
+          # handle it creates even if the HTTP task/event loop has gone away.
+          def abort_prepared(done):
+              if done.cancelled():
+                  return
+              try:
+                  _, handle = done.result()
+              except Exception:
+                  return
+              try:
+                  self.model.abort_handle(handle)
+              except Exception:
+                  logging.exception("Failed to abort canceled input preparation")
+
+          pending.add_done_callback(abort_prepared)
+          pending.cancel()
+          future.cancel()
+          raise
   
   def create_error_response(
           self,
@@ -210,6 +246,10 @@ class FastLLmCompletion:
           temperature = 1.0
           top_k = 1
           top_p = 1.0
+      elif top_k is not None and top_k <= 0:
+          # API top_k <= 0 disables truncation. Native backends expect a
+          # positive candidate count and otherwise take their greedy path.
+          top_k = self.model.get_vocab_size()
       return do_sample, top_p, top_k, temperature
 
   def _normalize_stop_strings(
@@ -883,6 +923,45 @@ class FastLLmCompletion:
           if text.endswith(tag[:length]):
               return length
       return 0
+
+  def _new_reasoning_state(self, emit_reasoning_content, preserve_xtml=False):
+      reasoning_format = "kimi_k3" if self._is_kimi_k3_model() else "think"
+      return {
+          "active": emit_reasoning_content,
+          "buffer": "",
+          "started": False,
+          "format": reasoning_format,
+          "phase": "reasoning" if emit_reasoning_content else "content",
+          "reasoning_started": False,
+          "preserve_xtml": preserve_xtml,
+          "content_buffer": "",
+          "content_started": False,
+          "content_done": False,
+      }
+
+  def _split_reasoning_response(self, result, emit_reasoning_content,
+                               preserve_xtml=False):
+      if self._is_kimi_k3_model():
+          if emit_reasoning_content:
+              result, reasoning_content = self._split_kimi_k3_reasoning(
+                  result,
+                  emit_reasoning_content,
+                  preserve_xtml=preserve_xtml)
+          else:
+              reasoning_content = None
+              if not preserve_xtml:
+                  result = self._strip_kimi_k3_response_wrapper(result)
+      elif (self._is_qwen_reasoning_model()
+            or self._is_dots3_note_model() or self._is_naive_n05_model()):
+          result, reasoning_content = self._split_qwen3_5_reasoning(
+              result, emit_reasoning_content)
+      elif self._is_glm5_next_model():
+          result, reasoning_content = self._split_glm5_next_reasoning(
+              result, emit_reasoning_content)
+      else:
+          result, reasoning_content = self._split_deepseek_v4_reasoning(
+              result, emit_reasoning_content)
+      return result, reasoning_content
 
   def _split_deepseek_v4_reasoning(
       self,
@@ -1731,6 +1810,10 @@ class FastLLmCompletion:
       return payload
 
   def _model_supports_tool_call_constraint(self) -> bool:
+      # Clover generates blocks and has no constrained decoder. Its tools are
+      # prompted and validated by FunctionCallParser, without a native mask.
+      if (getattr(self.model, "config", None) or {}).get("model_type") == "clover_moe":
+          return False
       launch_fn = getattr(self.model, "launch_stream_response", None)
       if launch_fn is None:
           return False
@@ -1816,6 +1899,34 @@ class FastLLmCompletion:
           content = parsed.content,
       )
 
+  def _order_tool_results(
+      self, conversation: List[ConversationMessage],
+  ) -> List[ConversationMessage]:
+      # Parallel tools may finish out of order. Templates which omit call IDs
+      # associate a complete result group with the preceding call order.
+      messages: List[ConversationMessage] = []
+      cursor = 0
+      while cursor < len(conversation):
+          message = conversation[cursor]
+          messages.append(message)
+          cursor += 1
+          if message.role != "assistant" or not message.tool_calls:
+              continue
+          end = cursor
+          while end < len(conversation) and conversation[end].role == "tool":
+              end += 1
+          results = conversation[cursor:end]
+          call_ids = [call.get("id") for call in message.tool_calls]
+          result_ids = [result.tool_call_id for result in results]
+          if (all(call_ids) and len(set(call_ids)) == len(call_ids)
+                  and len(result_ids) == len(call_ids)
+                  and set(result_ids) == set(call_ids)):
+              order = {call_id: index for index, call_id in enumerate(call_ids)}
+              results = sorted(results, key=lambda result: order[result.tool_call_id])
+          messages.extend(results)
+          cursor = end
+      return messages
+
   def _normalize_system_messages(
       self, conversation: List[ConversationMessage],
   ) -> List[ConversationMessage]:
@@ -1849,6 +1960,7 @@ class FastLLmCompletion:
 
       if role == "assistant":
           text_blocks: List[str] = []
+          reasoning_blocks: List[str] = []
           tool_calls: List[Dict[str, Any]] = []
           for block in content:
               if not isinstance(block, dict):
@@ -1856,6 +1968,8 @@ class FastLLmCompletion:
               block_type = block.get("type")
               if block_type == "text":
                   text_blocks.append(block.get("text", ""))
+              elif block_type == "thinking":
+                  reasoning_blocks.append(block.get("thinking", ""))
               elif block_type == "tool_use":
                   tool_calls.append({
                       "id": block.get("id") or f"toolu_{shortuuid.random()}",
@@ -1873,6 +1987,7 @@ class FastLLmCompletion:
               role = role,
               content = text_content,
               tool_calls = tool_calls or None,
+              reasoning_content = "\n".join(reasoning_blocks) if reasoning_blocks else None,
           )], LoadedMedia()
 
       if role == "user":
@@ -3017,7 +3132,8 @@ class FastLLmCompletion:
               conversation.extend(messages)
               media.extend(message_media)
 
-          conversation = self._normalize_system_messages(conversation)
+          conversation = self._order_tool_results(
+              self._normalize_system_messages(conversation))
           if len(conversation) == 0:
               raise Exception("Empty msg")
 
@@ -3034,6 +3150,8 @@ class FastLLmCompletion:
                   msg_dict["tool_call_id"] = msg.tool_call_id
               if msg.name is not None:
                   msg_dict["name"] = msg.name
+              if msg.reasoning_content is not None:
+                  msg_dict["reasoning_content"] = msg.reasoning_content
               messages.append(msg_dict)
       except Exception as e:
           logging.error("Error in applying anthropic request: %s", e)
@@ -3087,7 +3205,8 @@ class FastLLmCompletion:
 
       model_images = media.images if media.images else None
       model_videos = media.videos if media.videos else None
-      try:
+
+      def prepare_and_launch_text_request():
           input_token_len = self._compute_multimodal_input_token_len(
               messages,
               enable_thinking = enable_thinking,
@@ -3122,6 +3241,14 @@ class FastLLmCompletion:
                   launch_kwargs, parser_request)
           handle = self.model.launch_stream_response(
               messages, **launch_kwargs)
+          return input_token_len, handle
+
+      try:
+          if not model_images and not model_videos:
+              input_token_len, handle = await self._prepare_text_request(
+                  prepare_and_launch_text_request)
+          else:
+              input_token_len, handle = prepare_and_launch_text_request()
       except (ValueError, TemplateError) as error:
           # Deterministic input/template failures must reach the SDK as a 400.
           # An uncaught exception becomes a 500, which Claude Code retries.
@@ -3138,18 +3265,21 @@ class FastLLmCompletion:
       result_generator = self._stream_response_handle_with_statistics(
           handle, response_statistics, request_id)
 
+      emit_reasoning_content = self._uses_tagged_reasoning_response(enable_thinking)
       if request.stream:
           return (self.anthropic_message_stream_generator(
               request, raw_request, result_generator, request_id,
               input_token_len, parser_request, handle = handle,
-              response_statistics = response_statistics),
+              response_statistics = response_statistics,
+              emit_reasoning_content = emit_reasoning_content),
               BackgroundTask(self.check_disconnect, raw_request, request_id, handle))
       else:
           try:
               return await self.anthropic_message_full_generator(
                   request, raw_request, handle, result_generator, request_id,
                   input_token_len, parser_request,
-                  response_statistics = response_statistics)
+                  response_statistics = response_statistics,
+                  emit_reasoning_content = emit_reasoning_content)
           except (PromptTooLongError, CapacityUnavailableError) as e:
               self._release_conversation_handle(request_id, handle)
               return self.create_error_response(str(e))
@@ -3201,7 +3331,8 @@ class FastLLmCompletion:
               for message in conversation:
                   if message.role == "developer":
                       message.role = "system"
-              conversation = self._normalize_system_messages(conversation)
+              conversation = self._order_tool_results(
+                  self._normalize_system_messages(conversation))
 
           if len(conversation) == 0:
             raise Exception("Empty msg")
@@ -3252,6 +3383,24 @@ class FastLLmCompletion:
       frequency_penalty = default_gen['repetition_penalty']
       if request.frequency_penalty and request.frequency_penalty != 0.0:
         frequency_penalty = request.frequency_penalty
+
+      clover_options = None
+      if getattr(self.model, "config", {}).get("model_type") == "clover_moe":
+          clover_options = dict(request.clover_options or {})
+          # OpenAI additive penalties are independent of repetition scaling.
+          # An omitted field uses the checkpoint default; explicit zero disables it.
+          for key in ("presence_penalty", "frequency_penalty"):
+              value = getattr(request, key)
+              if key in request.model_fields_set and value is not None:
+                  clover_options[key] = value
+              else:
+                  clover_options.setdefault(key, default_gen[key])
+          frequency_penalty = (request.repetition_penalty if request.repetition_penalty is not None
+                               else default_gen['repetition_penalty'])
+          if request.do_sample is not None:
+              do_sample = request.do_sample and request.temperature != 0
+          elif not any(getattr(request, key) is not None for key in ("temperature", "top_p", "top_k")):
+              do_sample = default_gen.get("do_sample", False)
 
       max_length = request.max_tokens if request.max_tokens else 32768
       min_length = request.min_tokens if request.min_tokens else 0
@@ -3323,6 +3472,8 @@ class FastLLmCompletion:
       }
       if chat_template_kwargs is not None:
           launch_kwargs["chat_template_kwargs"] = chat_template_kwargs
+      if clover_options is not None:
+          launch_kwargs["clover_options"] = clover_options
       if self._is_kimi_k3_model():
           launch_kwargs.update({
               "thinking_effort": thinking_effort,
@@ -3354,11 +3505,8 @@ class FastLLmCompletion:
           return input_len, launched_handle
 
       try:
-          can_prepare_concurrently = (
-              not model_images and not model_videos and not tools and
-              "tool_call_constraint" not in launch_kwargs)
-          if can_prepare_concurrently:
-              input_token_len, handle = await asyncio.to_thread(
+          if not model_images and not model_videos:
+              input_token_len, handle = await self._prepare_text_request(
                   prepare_and_launch_text_request)
           else:
               input_token_len, handle = prepare_and_launch_text_request()
@@ -3539,26 +3687,8 @@ class FastLLmCompletion:
 
       self._release_conversation_handle(request_id, handle)
       history_raw = result
-      if self._is_kimi_k3_model():
-          if emit_reasoning_content:
-              result, reasoning_content = self._split_kimi_k3_reasoning(
-                  result,
-                  emit_reasoning_content,
-                  preserve_xtml=bool(request.tools))
-          else:
-              reasoning_content = None
-              if not request.tools:
-                  result = self._strip_kimi_k3_response_wrapper(result)
-      elif (self._is_qwen_reasoning_model()
-            or self._is_dots3_note_model() or self._is_naive_n05_model()):
-          result, reasoning_content = self._split_qwen3_5_reasoning(
-              result, emit_reasoning_content)
-      elif self._is_glm5_next_model():
-          result, reasoning_content = self._split_glm5_next_reasoning(
-              result, emit_reasoning_content)
-      else:
-          result, reasoning_content = self._split_deepseek_v4_reasoning(
-              result, emit_reasoning_content)
+      result, reasoning_content = self._split_reasoning_response(
+          result, emit_reasoning_content, preserve_xtml=bool(request.tools))
       result, stopped_by_stop_string = self._truncate_at_stop(
           result, self._normalize_stop_strings(request.stop))
       usage = self._chat_usage(
@@ -3759,19 +3889,8 @@ class FastLLmCompletion:
         history_tool_calls = []
         history_raw_parts = []
         history_reasoning_parts = []
-        reasoning_format = "kimi_k3" if self._is_kimi_k3_model() else "think"
-        reasoning_state = {
-            "active": emit_reasoning_content,
-            "buffer": "",
-            "started": False,
-            "format": reasoning_format,
-            "phase": "reasoning" if emit_reasoning_content else "content",
-            "reasoning_started": False,
-            "preserve_xtml": bool(request.tools),
-            "content_buffer": "",
-            "content_started": False,
-            "content_done": False,
-        }
+        reasoning_state = self._new_reasoning_state(
+            emit_reasoning_content, preserve_xtml=bool(request.tools))
 
         stream_exhausted = False
         async for res in result_generator:
@@ -4068,7 +4187,8 @@ class FastLLmCompletion:
               request_id: str,
               input_token_len: int,
               parser_request: Optional[ChatCompletionRequest],
-              response_statistics: Optional[Dict[str, int]] = None
+              response_statistics: Optional[Dict[str, int]] = None,
+              emit_reasoning_content: bool = False
               ) -> Union[ErrorResponse, AnthropicMessageResponse]:
       model_name = self.model_name
       result = ""
@@ -4089,6 +4209,8 @@ class FastLLmCompletion:
       usage = self._anthropic_usage(
           handle, response_statistics, input_token_len, completion_tokens)
       self._release_conversation_handle(request_id, handle)
+      result, reasoning_content = self._split_reasoning_response(
+          result, emit_reasoning_content, preserve_xtml=bool(request.tools))
       if request.tools and parser_request is not None:
           tool_call_info = self._parse_non_stream_tool_calls(
               result, parser_request,
@@ -4100,10 +4222,13 @@ class FastLLmCompletion:
           tool_call_info = ExtractedToolCallInformation(
               tools_called = False, tool_calls = [], content = result)
 
+      blocks = self._build_anthropic_response_blocks(
+          tool_call_info.content, tool_call_info.tool_calls)
+      if reasoning_content:
+          blocks.insert(0, AnthropicThinkingContentBlock(thinking=reasoning_content))
       response = AnthropicMessageResponse(
           id = request_id,
-          content = self._build_anthropic_response_blocks(
-              tool_call_info.content, tool_call_info.tool_calls),
+          content = blocks,
           model = model_name,
           stop_reason = ("tool_use" if tool_call_info.tools_called
                          else self._get_anthropic_stop_reason(
@@ -4123,12 +4248,14 @@ class FastLLmCompletion:
           input_token_len: int,
           parser_request: Optional[ChatCompletionRequest],
           handle: Optional[int] = None,
-          response_statistics: Optional[Dict[str, int]] = None
+          response_statistics: Optional[Dict[str, int]] = None,
+          emit_reasoning_content: bool = False
           ) -> AsyncGenerator[str, None]:
       model_name = self.model_name
       completion_tokens = 0
       next_content_index = 0
       text_block_index = None
+      thinking_block_index = None
       tool_blocks: Dict[int, Dict[str, Any]] = {}
       emitted_tool_use = False
 
@@ -4151,6 +4278,9 @@ class FastLLmCompletion:
               else None
           )
 
+          reasoning_state = self._new_reasoning_state(
+              emit_reasoning_content, preserve_xtml=bool(request.tools))
+
           async def parsed_deltas():
               nonlocal completion_tokens
               previous_text = ""
@@ -4158,6 +4288,12 @@ class FastLLmCompletion:
               async for res in result_generator:
                   delta_text = self._normalize_model_delta(res)
                   completion_tokens += 1
+                  reasoning_deltas, delta_text = self._consume_tagged_reasoning_delta(
+                      delta_text, reasoning_state)
+                  for reasoning_delta in reasoning_deltas:
+                      yield reasoning_delta
+                  if not delta_text:
+                      continue
                   if tool_parser is None:
                       yield DeltaMessage(content=delta_text)
                       continue
@@ -4177,6 +4313,12 @@ class FastLLmCompletion:
               # A terminal native handle may be reused before we yield the
               # parser's last buffered call or the closing SSE events.
               self._release_conversation_handle(request_id, handle)
+              if (emit_reasoning_content
+                      and reasoning_state.get("format") != "kimi_k3"
+                      and reasoning_state.get("active")
+                      and reasoning_state.get("buffer")):
+                  yield DeltaMessage(reasoning_content=reasoning_state["buffer"])
+                  reasoning_state["buffer"] = ""
               if tool_parser is None:
                   return
               usage = self._anthropic_usage(
@@ -4197,6 +4339,26 @@ class FastLLmCompletion:
           async for delta_message in parsed_deltas():
               if not delta_message:
                   continue
+
+              if delta_message.reasoning_content:
+                  if thinking_block_index is None:
+                      thinking_block_index = next_content_index
+                      next_content_index += 1
+                      yield self._create_anthropic_sse_event(
+                          "content_block_start", ContentBlockStartEvent(
+                              index=thinking_block_index,
+                              content_block=AnthropicThinkingContentBlock(thinking="")))
+                  yield self._create_anthropic_sse_event(
+                      "content_block_delta", ContentBlockDeltaEvent(
+                          index=thinking_block_index,
+                          delta=AnthropicThinkingDelta(
+                              thinking=delta_message.reasoning_content)))
+
+              if (thinking_block_index is not None
+                      and (delta_message.content or delta_message.tool_calls)):
+                  yield self._create_anthropic_sse_event(
+                      "content_block_stop", ContentBlockStopEvent(index=thinking_block_index))
+                  thinking_block_index = None
 
               if delta_message.content:
                   if tool_blocks:
@@ -4276,6 +4438,9 @@ class FastLLmCompletion:
           # the old BackgroundTask abort a newly recycled numeric handle.
           self._release_conversation_handle(request_id, handle)
 
+          if thinking_block_index is not None:
+              yield self._create_anthropic_sse_event(
+                  "content_block_stop", ContentBlockStopEvent(index=thinking_block_index))
           if text_block_index is not None:
               yield self._create_anthropic_sse_event(
                   "content_block_stop",

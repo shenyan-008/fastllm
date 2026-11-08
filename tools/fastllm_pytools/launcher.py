@@ -31,13 +31,14 @@ from .launcher_opencode import OpenCodeRuntime
 from .launcher_codex import CodexRuntime
 from .launcher_claude import ClaudeRuntime
 from .launcher_mtp import detect_mtp_support, _dspark_config
+from .model_catalog import MODELSCOPE_DOWNLOAD_GROUPS
+from .modelscope_download import _filter_file_sizes
 from .startup_progress import PROGRESS_PREFIX
 from .ui_hardware import detect_hardware
 from .ui_plugins import BUNDLED_PLUGINS, PluginRegistry, install_plugin_routes, mount_studio_assets
 from .tui import (
     DEFAULT_MODELSCOPE_MODEL_ID,
     DeployConfig,
-    MODELSCOPE_MODEL_GROUPS,
     build_fastllm_env,
     build_fastllm_argv,
     complete_path_prefix,
@@ -78,7 +79,7 @@ ANSI_ESCAPE_PATTERN = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|
 CONTROL_CHARACTER_PATTERN = re.compile(r"[\x00-\x1f\x7f]")
 INFERENCE_SPEED_PATTERN = re.compile(
     r"^\[(Prompt|Decode)\]\s+.+?\bSpeed:\s*"
-    r"((?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s+tokens\s*/\s*s\.?\s*$"
+    r"((?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s+tokens\s*/\s*s\.?(?:\s+Batch:\s*\d+\.)?\s*$"
 )
 CONTEXT_WINDOW_PATTERN = re.compile(
     r"\bModel context window:\s*(\d{1,10})\s+tokens per session "
@@ -196,6 +197,7 @@ class DownloadConfig:
     revision: str = "master"
     max_workers: int = 4
     token: str = ""
+    include: str = ""
 
 
 def _modelscope_is_available() -> bool:
@@ -253,6 +255,7 @@ def _coerce_download_config(payload: Any) -> DownloadConfig:
     )
     revision = text_value("revision", "master").strip() or "master"
     token = text_value("token")
+    include = text_value("include").strip()
     try:
         raw_max_workers = payload.get("maxWorkers", 4)
         max_workers = 0 if isinstance(raw_max_workers, bool) else int(raw_max_workers)
@@ -264,6 +267,7 @@ def _coerce_download_config(payload: Any) -> DownloadConfig:
         revision=revision,
         max_workers=max_workers,
         token=token,
+        include=include,
     )
 
 
@@ -300,11 +304,22 @@ def _validate_download_config(config: DownloadConfig) -> List[str]:
         errors.append("Concurrent downloads must be an integer from 1 to 64.")
     if len(config.token) > 8192 or CONTROL_CHARACTER_PATTERN.search(config.token):
         errors.append("Access token contains invalid characters.")
+    include_patterns = _download_include_patterns(config.include)
+    if len(config.include) > 8192 or CONTROL_CHARACTER_PATTERN.search(config.include):
+        errors.append("Download file patterns contain invalid characters.")
+    elif len(include_patterns) > 64:
+        errors.append("Download file patterns may contain at most 64 entries.")
+    elif any(len(pattern) > 512 or pattern.startswith("-") for pattern in include_patterns):
+        errors.append("Each download file pattern must be at most 512 characters and cannot start with '-'.")
     return errors
 
 
+def _download_include_patterns(value: str) -> List[str]:
+    return [item.strip() for item in re.split(r"[,;\n]+", value or "") if item.strip()]
+
+
 def _download_arguments(config: DownloadConfig) -> List[str]:
-    return [
+    arguments = [
         "download",
         "--model",
         config.model_id,
@@ -315,6 +330,9 @@ def _download_arguments(config: DownloadConfig) -> List[str]:
         "--max-workers",
         str(config.max_workers),
     ]
+    for pattern in _download_include_patterns(config.include):
+        arguments.extend(("--include", pattern))
+    return arguments
 
 
 def _download_argv(config: DownloadConfig) -> List[str]:
@@ -323,9 +341,29 @@ def _download_argv(config: DownloadConfig) -> List[str]:
 
 
 def _download_display_command(config: DownloadConfig) -> str:
-    argv = ["modelscope", *_download_arguments(config)]
-    suffix = "  [Token injected through environment]" if config.token else ""
+    argv = _download_argv(config)
+    suffix = "  # [Token injected through environment]" if config.token else ""
     return " ".join(shlex.quote(part) for part in argv) + suffix
+
+
+def _downloaded_model_path(config: DownloadConfig) -> str:
+    """Choose an unambiguous GGUF entry point, keeping HF directories intact."""
+    root = Path(config.target_dir)
+    patterns = _download_include_patterns(config.include)
+    if not patterns and (root / "config.json").is_file():
+        return str(root)
+    candidates = []
+    for path in root.rglob("*.gguf"):
+        if not path.is_file() or path.name.lower().startswith("mmproj"):
+            continue
+        if not _filter_file_sizes({path.relative_to(root).as_posix(): 0}, patterns):
+            continue
+        shard = re.fullmatch(r".*-(\d{5})-of-\d{5}\.gguf", path.name)
+        if shard and shard[1] != "00001":
+            continue
+        candidates.append(path)
+    # Multiple variants require the user to select the intended checkpoint.
+    return str(candidates[0]) if len(candidates) == 1 else str(root)
 
 
 def _display_endpoint(config: DeployConfig) -> str:
@@ -342,11 +380,11 @@ def _redacted_command(
 ) -> str:
     safe_argv = list(argv)
     for index, value in enumerate(safe_argv):
-        if value == "--api_key":
+        if value in ("--api_key", "--api-key"):
             if index + 1 < len(safe_argv):
                 safe_argv[index + 1] = "••••••••"
-        elif value.startswith("--api_key="):
-            safe_argv[index] = "--api_key=••••••••"
+        elif value.startswith(("--api_key=", "--api-key=")):
+            safe_argv[index] = value.split("=", 1)[0] + "=••••••••"
     environment = []
     for name, value in environment_overrides.items():
         shown = "••••••••" if SENSITIVE_ENV_PATTERN.search(name) else value
@@ -462,6 +500,7 @@ class LauncherRuntime:
         self._last_progress_stage = ""
         self._shutdown_callback = None
         self._agent_installer = AgentRuntimeInstaller(self._enable_installed_agent)
+        self.media_services = None
 
     def _plugin_enabled_changed(self, plugin_id):
         if plugin_id in {"harness", "opencode", "codex", "claude"}:
@@ -492,8 +531,8 @@ class LauncherRuntime:
         configs = load_saved_configs(self.config_path)
         config = new_deploy_config(configs)
         config.command = "server"
-        config.config_mode = "long_context"
-        config.low_gpu_mem = True
+        config.config_mode = "auto"
+        config.device = "auto"
         return asdict(config)
 
     def _close_webui_locked(self):
@@ -505,7 +544,7 @@ class LauncherRuntime:
     def embedded_webui(self, session_id: str, launcher_host: str):
         """Reuse the standalone WebUI with an immutable active-service client."""
         with self._lock:
-            if (self._state["command"] != "server" or not self._state["ready"]
+            if (self._state.get("kind", "llm") != "llm" or self._state["command"] != "server" or not self._state["ready"]
                     or self._state["phase"] != "running" or self._process is None
                     or self._process.poll() is not None):
                 raise LauncherError("Start an API Server before opening WebUI.")
@@ -523,6 +562,7 @@ class LauncherRuntime:
             args.agent_runtime = "auto"
             args.embedded = True
             args.ui_plugin_registry = self.plugins
+            args.media_services = self.media_services
             args.allow_remote_workspace_agent = self._allow_remote_workspace_agent
             args.disable_workspace_agent = self._disable_workspace_agent
             if self._agent_workspace_root:
@@ -536,6 +576,21 @@ class LauncherRuntime:
     def open_harness(self, launcher_host, browser_origin, *, install=False):
         return self.open_agent("harness", launcher_host, browser_origin, install=install)
 
+    def api_info(self):
+        # Credentials are returned only by the authenticated, explicit info
+        # request, never in the periodically polled runtime snapshot.
+        with self._lock:
+            if (self._state["command"] != "server" or not self._state["ready"]
+                    or self._state["phase"] != "running" or self._process is None
+                    or self._process.poll() is not None):
+                raise LauncherError("Start an API Server before viewing API information.")
+            from .service_backends import BACKENDS
+            backend = BACKENDS[self._state.get("backend", "llm")]
+            contract = backend.api_contract(self._state) if backend.kind != "llm" else {}
+            return {**contract, "sessionId": self._state["sessionId"],
+                    "baseUrl": self._state["endpoint"].rstrip("/") + "/v1",
+                    "model": self._state["modelName"], "apiKey": self._service_api_key}
+
     def open_agent(self, agent_id, launcher_host, browser_origin, *, install=False):
         if agent_id not in {"harness", "opencode", "codex", "claude"}:
             raise LauncherError("Unknown agent.")
@@ -544,6 +599,8 @@ class LauncherRuntime:
         with self._lock:
             if not self.plugins.get(agent_id)["enabled"]:
                 raise LauncherError(f"{name} is disabled. Enable it in Customize interface first.")
+            if self._state.get("kind", "llm") != "llm":
+                raise LauncherError(f"Select an LLM service before opening {name}.")
             if (self._state["command"] != "server" or not self._state["ready"]
                     or self._state["phase"] != "running" or self._process is None
                     or self._process.poll() is not None):
@@ -565,16 +622,17 @@ class LauncherRuntime:
         }
 
     def download_catalog(self) -> List[Dict[str, Any]]:
-        groups = []
-        for key, label, choices in MODELSCOPE_MODEL_GROUPS:
-            models = [
-                {"id": model_id, "label": model_label}
-                for model_id, model_label in choices
-                if model_id != "custom"
-            ]
-            if models:
-                groups.append({"id": key, "label": label, "models": models})
-        return groups
+        return [
+            {
+                "id": group["id"],
+                "label": group["label"],
+                "description": group.get("description", ""),
+                "accent": group.get("accent", "slate"),
+                "models": [dict(model) for model in group.get("models", ())],
+            }
+            for group in MODELSCOPE_DOWNLOAD_GROUPS
+            if group.get("models")
+        ]
 
     def save_profile(self, index: Optional[int], payload: Any) -> Dict[str, Any]:
         config = _coerce_config(payload)
@@ -701,6 +759,7 @@ class LauncherRuntime:
                 "pid": None,
                 "modelId": config.model_id,
                 "destination": config.target_dir,
+                "modelPath": "",
                 "progress": 0.0,
                 "progressIndeterminate": True,
                 "downloadedBytes": 0,
@@ -741,7 +800,7 @@ class LauncherRuntime:
         )
         threading.Thread(
             target=self._watch_download,
-            args=(process, generation),
+            args=(process, generation, config),
             name="ftllm-launcher-download",
             daemon=True,
         ).start()
@@ -799,8 +858,14 @@ class LauncherRuntime:
                 "message": f"Downloading model... Overall progress {progress:.1f}%",
             })
 
-    def _watch_download(self, process, generation: int):
+    def _watch_download(self, process, generation: int, config: DownloadConfig):
         exit_code = process.wait()
+        model_path = config.target_dir
+        if exit_code == 0:
+            try:
+                model_path = _downloaded_model_path(config)
+            except OSError:
+                pass  # A disappearing destination must not strand the watcher.
         with self._lock:
             if generation != self._download_generation:
                 return
@@ -823,6 +888,7 @@ class LauncherRuntime:
                     else f"Model download failed (code={exit_code})"
                 ),
                 "exitCode": exit_code,
+                "modelPath": model_path if completed else "",
             })
             destination = self._download_state["destination"]
             message = self._download_state["message"]
@@ -893,16 +959,18 @@ class LauncherRuntime:
 
     def start(self, payload: Any) -> Dict[str, Any]:
         config = _coerce_config(payload)
+        from .service_backends import get_backend
         errors = validate_config(config)
         if errors:
             raise LauncherError("\n".join(errors))
+        backend = get_backend(config)
         port_host = (
             "127.0.0.1" if config.command == "webui" else config.host.strip()
         )
         argv = build_fastllm_argv(config)
         api_key = config.api_key.strip()
         for index, value in enumerate(argv):
-            if value == "--api_key" and index + 1 < len(argv):
+            if value in ("--api_key", "--api-key") and index + 1 < len(argv):
                 api_key = argv[index + 1]
             elif value.startswith("--api_key="):
                 api_key = value.split("=", 1)[1]
@@ -911,7 +979,7 @@ class LauncherRuntime:
         display_command = _redacted_command(argv, environment_overrides)
         endpoint = _display_endpoint(config)
         argv = list(argv)
-        if config.command == "server" and "--startup-progress" not in argv:
+        if backend.kind == "llm" and config.command == "server" and "--startup-progress" not in argv:
             argv.extend(["--startup-progress", "ndjson"])
         if argv[0] == "ftllm":
             argv = [sys.executable, "-m", f"{__package__}.cli"] + argv[1:]
@@ -941,6 +1009,10 @@ class LauncherRuntime:
             self._state.update({
                 "phase": "starting",
                 "command": config.command,
+                "backend": backend.id,
+                "kind": backend.kind,
+                "capabilities": list(backend.capabilities),
+                "visibleGpus": config.visible_gpus,
                 "pid": None,
                 "ready": False,
                 "model": os.path.expanduser(config.model.strip()),
@@ -1121,6 +1193,10 @@ class LauncherRuntime:
         if api_key and command == "server":
             headers["Authorization"] = f"Bearer {api_key}"
         path = "/v1/models" if command == "server" else "/_stcore/health"
+        from .service_backends import BACKENDS
+        backend = BACKENDS[self._state.get("backend", "llm")]
+        if backend.kind != "llm":
+            path = backend.health_path
         url = endpoint.rstrip("/") + path
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         while process.poll() is None:
@@ -1977,7 +2053,8 @@ def create_launcher_app(
         if request.url.path.startswith("/api/"):
             content_length = request.headers.get("content-length", "0")
             try:
-                if int(content_length or "0") > REQUEST_BODY_LIMIT:
+                limit = 32 * 1024 * 1024 if request.url.path.startswith("/api/media/") else REQUEST_BODY_LIMIT
+                if int(content_length or "0") > limit:
                     return JSONResponse(
                         {"error": "Request body is too large."}, status_code=413
                     )
@@ -2145,10 +2222,26 @@ def create_launcher_app(
         model_path = str(payload.get("model") or "")[:4096]
         name = str(payload.get("name") or "")[:512]
         config_mode = str(payload.get("config_mode") or "custom")
+        hardware = None
+        if payload.get("visible_gpus"):
+            from .service_backends import visible_gpu_environment
+            try:
+                visible_gpu_environment(str(payload["visible_gpus"]))
+                hardware = await run_in_threadpool(detect_hardware, model_path)
+                selected = []
+                for identifier in str(payload["visible_gpus"]).split(","):
+                    matches = [gpu for gpu in hardware["gpus"] if str(gpu["index"]) == identifier.strip()
+                               or gpu.get("uuid") == identifier.strip()]
+                    if len(matches) != 1 or matches[0] in selected:
+                        raise ValueError("所选 GPU 不存在或重复。")
+                    selected.append(matches[0])
+                hardware["gpus"] = [dict(gpu, index=str(index)) for index, gpu in enumerate(selected)]
+            except ValueError as error:
+                raise LauncherError(str(error)) from error
         return await run_in_threadpool(
             recommend_launch_config,
             model_path,
-            None,
+            hardware,
             name,
             config_mode,
             payload.get("enable_speculative_decoding") is True,
@@ -2178,6 +2271,10 @@ def create_launcher_app(
     async def runtime_state():
         return runtime.state()
 
+    @app.get("/api/runtime/api-info")
+    async def api_info():
+        return runtime.api_info()
+
     @app.post("/api/webui/open")
     async def open_webui(request: Request):
         payload = await request.json()
@@ -2200,6 +2297,10 @@ def create_launcher_app(
         await webui_app(scope, receive, send)
 
     app.mount("/webui/{session_id}", embedded_webui, name="embedded-webui")
+
+    from .launcher_services import LauncherServicePool, install_service_routes
+    if isinstance(runtime, LauncherServicePool):
+        install_service_routes(app, runtime)
 
     @app.post("/api/download/preview")
     async def preview_download(request: Request):
@@ -2473,6 +2574,8 @@ def fastllm_launcher(args) -> int:
         disable_workspace_agent=bool(getattr(args, "disable_workspace_agent", False)),
         plugins_dir=getattr(args, "plugins_dir", ""),
     )
+    from .launcher_services import LauncherServicePool
+    runtime = LauncherServicePool(runtime)
     launcher_addresses = _launcher_access_addresses(host, port)
     try:
         app = create_launcher_app(runtime, control_token, launcher_addresses, launcher_host=host)

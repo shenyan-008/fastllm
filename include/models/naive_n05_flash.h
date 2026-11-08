@@ -3,14 +3,19 @@
 
 #include "basellm.h"
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <deque>
 #include <random>
 #include "utils/persistent_worker_group.h"
 
+struct FastllmCudaMimoEp8Mega;
+
 namespace fastllm {
+    class CudaWorkspace;
     class NaiveN05FlashModel : public basellm {
     protected:
+        static constexpr int MaxTPDecodeBatch = 512;
         struct TargetCapture;
         struct LogitsSelection;
         struct TargetBatch;
@@ -18,6 +23,9 @@ namespace fastllm {
         NaiveN05FlashModel();
         ~NaiveN05FlashModel() override;
         void InitParams() override;
+        void SetIndexerDataType(DataType dataType) override;
+        void SetKVCacheDataType(DataType dataType) override;
+        void SetIndexerTPStorage(bool shardByLayer, bool shardByContext = false);
         std::map<std::string, std::vector<std::pair<std::string, DataType>>>
         GetTensorMap(const std::vector<std::string> &names) override;
         int Forward(const Data &inputIds, const Data &attentionMask,
@@ -38,19 +46,44 @@ namespace fastllm {
                               const GenerationConfig &config, const Data *embedding = nullptr,
                               TargetCapture *capture = nullptr, float *candidateResult = nullptr,
                               const LogitsSelection *selection = nullptr, const TargetBatch *batch = nullptr);
+        bool PopPendingResponseToken(ResponseContext *context, int previousToken,
+                                     int &token) override;
         bool NeedAttentionMask(int, int) override { return false; }
+        bool SupportsPrefillBatching() const override;
         // Bound idle TP prefill workspace with the shared pressure-aware pool.
         bool RetainCudaWorkspace() const override { return tpDevices.size() > 1; }
-        // The history archive also retains keys discarded by sliding attention.
+        // Prefix reuse requires both resident full-attention pages and a GPU SWA checkpoint.
         bool UseGenericHistoryCache() const override { return false; }
         bool TryRestoreHistoryCache(std::vector<int> &tokens, int &cacheLen) override;
+        bool DeferHistoryCacheRestore() const override { return !tpPagedCaches.empty(); }
+        PagedCacheManager *GetPagedKVCacheManager(int layer, bool key) const override;
+        std::vector<std::pair<int, PagedCacheManager *>> GetPagedKVCacheManagers(int layer, bool key) const override;
+        bool TryRecordPagedPrefixCacheExtra(ResponseContext *context) override;
+        int QueryPagedPrefixCacheExtra(ResponseContext *context, int length) const override;
+        int PreviewPagedPrefixCacheExtra(ResponseContext *context, int length,
+                                         PrefillPrefixPreview &preview) const override;
+        bool RestorePagedPrefixCacheExtra(ResponseContext *context, int length) const override;
         void TryRecordResponseContext(ResponseContext *context) override;
         void OnResponseContextCreated(ResponseContext *context) override;
         void OnResponseContextRemoved(ResponseContext *context) override;
+        void OnResponseContextFinished(ResponseContext *context) override;
         bool SetSaveHistoryChat(bool save) override;
+        std::string PDLayout() const override;
+        fastkv::Message ExportPDState(ResponseContext &context) override;
+        void ImportPDState(ResponseContext &context, const fastkv::Message &state) override;
         void AddPromptCache(const std::vector<int> &tokens) override;
         int GetKVCacheRetainedTokens(int layer) const override;
         void WarmUp() override;
+        void ConfigureKvMem(const KvMemConfig &config) override;
+        bool SupportsKvMem() const override { return true; }
+        bool SupportsKvMemBatch() const override { return true; }
+        bool SupportsKvMemPrefixCache() const override { return true; }
+        bool SupportsSharedPagedKVPool() const override { return !tpPagedCaches.empty(); }
+        int Ep8ExpertDevice(int expert, const std::vector<int> &loadDevices) const {
+            AssertInFastLLM(tpEp8Mega && loadDevices == tpDevices && expert >= 0 && expert < 256,
+                           "MiMo EP8 expert loading must use the same ordered devices as TP.");
+            return tpDevices.at(expert / (256 / tpDevices.size()));
+        }
         std::string MakeInput(const std::string &history, int,
                               const std::string &input) override { return history + input; }
         std::string MakeHistory(const std::string &history, int,
@@ -72,82 +105,181 @@ namespace fastllm {
             Data &Key(int sequence, int layer) const { return *kv[sequence * layers + layer].first; }
             Data &Value(int sequence, int layer) const { return *kv[sequence * layers + layer].second; }
         };
-        struct HistoryChunk {
-            int length = 0;
-            size_t bytes = 0;
-            std::vector<std::pair<Data, Data>> layers;
-            Data draftHidden;
+        // Only window payloads live here; full DSA/indexer KV stays in the page pool.
+        static constexpr int MaxPrefillSnapshots = 3;
+        static constexpr int PrefixSnapshotsPerRequest = MaxPrefillSnapshots + 1;
+        struct PrefixPool {
+            std::mutex mutex;
+            std::vector<int> freeSlots;
+            std::vector<Data> storage;
+            std::vector<size_t> offsets;
+            size_t slotBytes = 0;
+            size_t draftSlotBytes = 0;
+            // Distribute complete normalized-input checkpoints across TP ranks.
+            // Keeping a slot intact also supports peers without direct GPU access.
+            std::vector<Data> draftStorage;
+            static int DraftShardSlots(int slots, int rank, int ranks) {
+                return (slots + ranks - 1 - rank) / ranks;
+            }
+            Data &DraftShard(int slot) { return draftStorage.at(slot % draftStorage.size()); }
+            size_t DraftOffset(int slot) const { return size_t(slot / draftStorage.size()) * draftSlotBytes; }
+            // Serialized by historyMutex. Metadata previews never own slots.
+            uint64_t historyVersion = 0;
+            int SlotCount(int requests, int64_t budget) const {
+                if (!slotBytes) return 0;
+                // Reserve all active checkpoints before spending spare budget
+                // on completed history. The caller must check the total fits.
+                return (int)std::max<int64_t>((int64_t)requests * PrefixSnapshotsPerRequest,
+                    std::min<int64_t>((int64_t)requests * 8,
+                        std::max<int64_t>(0, budget) / 32 / (slotBytes + draftSlotBytes)));
+            }
         };
-        std::shared_ptr<HistoryChunk> BeginHistoryChunk(
-            const std::vector<std::pair<Data, Data>> &kv, int past, int length);
-        std::shared_ptr<HistoryChunk> BeginHistoryChunk(const Data &key, int past, int length);
-        void FinishHistoryChunk(const Data &key, const std::shared_ptr<HistoryChunk> &chunk);
-        void CopyTensorParallelHistory(const Data &source, Data &target, int length,
-                                       int layer, int rank, bool value);
-        void RestoreTensorParallelHistoryRank(Data &cache, int layer, bool value, int capacity, int rank);
-        static void CopyHistoryTensor(const Data &source, Data &target, int length);
-        void FinishHistoryChunk(const std::vector<std::pair<Data, Data>> &kv,
-                                const std::shared_ptr<HistoryChunk> &chunk);
+        struct PrefixSnapshot {
+            std::shared_ptr<PrefixPool> pool;
+            int slot = -1, length = 0;
+            bool draftReady = false;
+            std::vector<int> tokens;
+            uint64_t tokenHash = 0; // Immutable with tokens after publication.
+            // Observe the resident full-prefix endpoint without pinning KV.
+            // Generation checks prevent a recycled physical page from reviving
+            // a stale window checkpoint.
+            PagedCacheManager *fullPool = nullptr;
+            int fullPage = -1;
+            long long fullGeneration = 0;
+            bool HasResidentPrefix() const {
+                return fullPool && fullPool->IsCachedPage(fullPage, fullGeneration);
+            }
+            ~PrefixSnapshot() {
+                if (pool && slot >= 0) {
+                    std::lock_guard<std::mutex> lock(pool->mutex);
+                    pool->freeSlots.push_back(slot);
+                }
+            }
+        };
+        using PrefixSnapshots = std::vector<std::shared_ptr<PrefixSnapshot>>;
+        void RetirePrefixSnapshot(std::shared_ptr<PrefixSnapshot> &snapshot);
+        PrefixSnapshots BeginPrefixSnapshots(const Data &key, int past, int length);
+        void FinishPrefixSnapshots(const Data &key, const PrefixSnapshots &snapshots, bool prefill);
+        struct PrefixWindowCopies {
+            std::vector<void *> destinations;
+            std::vector<const void *> sources;
+            std::vector<size_t> bytes;
+            void Submit() const;
+        };
+        void AppendPrefixWindowCopies(PrefixWindowCopies &copies, const PrefixSnapshot &snapshot,
+                                      int rank, int layer, const Data &key, const Data &value,
+                                      int first, bool ring);
+        void CopyPrefixWindow(const PrefixSnapshot &snapshot, int rank, int layer,
+                              const Data &key, const Data &value, int first, bool ring);
 
         struct LogitsSelection {
             int count = 0;
             bool greedy = false;
+            bool cudaSampling = false;
+            bool cudaLogits = false; // Keep full logits on device for rejection sampling.
             float invTemperature = 1.0f;
             Data candidates; // CPU [rows, count * 2], (global token ID, score).
+            std::vector<int> sampledTokens;
         };
         LogitsSelection SelectLogits(const GenerationConfig &config, bool speculative = false) const;
+        std::vector<int> SampleCudaLogits(Data &logits,
+                                        const std::vector<GenerationConfig> &configs);
         struct TargetCapture {
             LogitsSelection *selection = nullptr;
             bool verifying = false;
             bool collectHidden = true;
+            // Internal consumers finish before the next target forward. Public
+            // callers keep owning outputs unless they explicitly opt in.
+            bool borrowOutputs = false;
+            bool ringVerify = false; // Candidates are staged after the retained SWA ring.
             std::map<int, Data> hidden;
-            std::shared_ptr<HistoryChunk> history;
-            std::vector<std::shared_ptr<HistoryChunk>> batchHistory;
+            std::vector<PrefixSnapshots> prefixes;
         };
         struct DraftTPState;
         std::shared_ptr<DraftTPState> draftTP;
         struct DraftWorkspace;
+        // Bounded LRU; graph-owned inputs are refreshed on every replay.
+        std::vector<std::shared_ptr<DraftWorkspace>> draftBatchWorkspaces;
+        std::vector<std::shared_ptr<DraftWorkspace>> draftProposalWorkspaces;
+        // Graph variants execute serially and share their large activation buffers.
+        std::shared_ptr<DraftWorkspace> draftBatchStorage, draftContextStorage;
+        std::shared_ptr<DraftWorkspace> draftProposalStorage;
+        // Single-device draft graphs execute serially, including request churn.
+        std::map<int, std::shared_ptr<void>> draftLinearGraphWorkspaces;
         struct DraftContext {
             int committed = 0;
+            Data prefixHidden; // Logical prefill tail; backing belongs to the request workspace.
             std::vector<std::pair<Data, Data>> kv;
             std::shared_ptr<DraftWorkspace> workspace;
-            Data restoredHidden;
+            Data proposalProbs{FLOAT32}; // Actual GPU proposal distributions, retained until verification.
             std::deque<std::pair<int, int>> pending;
             std::mt19937_64 random{std::random_device{}()};
             uint64_t rounds = 0, proposed = 0, accepted = 0;
             double Uniform() { return std::generate_canonical<double, 53>(random); }
         };
         struct TargetWorkspace;
+        std::vector<int> ForwardTargetBatch(int batch, const Data &inputIds,
+            const std::vector<Data *> &attentionMask, const std::vector<Data *> &positionIds,
+            const std::vector<int> &seqLens, std::vector<std::pair<Data *, Data *>> &pastKeyValues,
+            const std::vector<GenerationConfig> &configs, const LastTokensManager &lastTokens,
+            std::vector<std::vector<float> *> *retLogits, TargetCapture *capture = nullptr);
         Data RunTarget(const Data &inputIds, const Data &positions,
                        std::vector<std::pair<Data, Data>> &kv, const GenerationConfig &config,
                        TargetCapture *capture, int tpRank = -1, const Data *embedding = nullptr,
                        TargetWorkspace *workspace = nullptr, const TargetBatch *batch = nullptr);
         int CacheReserveCapacity(const GenerationConfig &config) const;
-        static void AppendCache(Data &cache, Data &input, int reserveCapacity = 0);
+        void AppendCache(Data &cache, Data &input, DataType cacheType, int reserveCapacity = 0, bool usePool = true);
+        void ReserveCache(Data &cache, int capacity, int width, bool usePool = true, const Data *requestKey = nullptr);
+        bool PreparePagedCache(Data &cache, PagedCacheManager &manager, int end);
+        bool PreparePagedCache(Data &cache, PagedCacheManager &manager, int end,
+                               std::vector<Data *> *pendingPageTables, const Data *requestKey = nullptr);
+        void UploadPagedCacheTables(const std::vector<Data *> &pendingPageTables);
         static void TrimCache(Data &cache, int length);
         int SampleTarget(Data &logits, std::vector<std::pair<Data, Data>> &kv,
                          const GenerationConfig &config, const LastTokensManager &lastTokens,
                          std::vector<float> *retLogits, LogitsSelection *selection = nullptr);
         void InitDraft();
         void AppendDraftContext(Data &hidden, int start, DraftContext &context);
+        void RestoreDraftPrefix(const PrefixSnapshot &snapshot, int length, DraftContext &context);
         bool AppendDraftContextFused(Data &hidden, int start, DraftContext &context);
         void CommitDraftContext(TargetCapture &capture, int tokens, DraftContext &context,
                                 std::vector<std::pair<Data, Data>> &kv);
         std::shared_ptr<DraftContext> CreateDraftContext();
         bool PrepareDraftTP();
         bool AppendDraftContextTP(Data &hidden, int start, DraftContext &context);
-        bool RunDraftTP(int anchor, DraftContext &context, Data &output);
         bool RunDraftGraph(int anchor, DraftContext &context, Data &output);
+        bool RunDraftSamplingStep(int previous, int step, const Data &baseLogits,
+            DraftContext &context, const GenerationConfig &config, int &token);
         bool RunDraftProposalGraph(int anchor, const Data &baseLogits,
                                    DraftContext &context, std::vector<int> &proposed);
         Data RunDraft(int anchor, DraftContext &context);
+        bool RunDraftBatch(const std::vector<int> &anchors,
+                           const std::vector<DraftContext *> &contexts, Data &normalized);
         void ApplyDraftDevice();
         Data &DraftWeight(const std::string &name);
         Data RunDraftHead(Data &hidden);
         Data RunDraftTarget(const Data &inputIds, const Data &positions,
                             std::vector<std::pair<Data, Data>> &kv,
-                            const GenerationConfig &config, TargetCapture &capture);
-        void CommitTargetCache(std::vector<std::pair<Data, Data>> &kv, int past, int count);
+                            const GenerationConfig &config, TargetCapture &capture,
+                            const TargetBatch *batch = nullptr);
+        void CommitTargetCache(std::vector<std::pair<Data, Data>> &kv, int past, int count, bool ringVerify = false);
+        void CommitTargetCaches(const std::vector<std::vector<std::pair<Data, Data>> *> &caches,
+            const std::vector<int> &past, const std::vector<int> &counts, bool ringVerify);
+        bool CommitDraftContexts(TargetCapture &capture, const std::vector<int> &lengths,
+            const std::vector<int> &counts, const std::vector<DraftContext *> &contexts);
+        struct DraftRound;
+        void PrepareDraftRound(DraftRound &round, const Data *preparedLogits = nullptr);
+        bool PrepareDraftBatch(std::vector<std::unique_ptr<DraftRound>> &rounds, const Data &baseLogits);
+        bool PrepareDraftBatchGraph(std::vector<std::unique_ptr<DraftRound>> &rounds, const Data &baseLogits);
+        void PrepareDraftSamplingMemory(int rows, int steps, int vocab, int latentWidth);
+        void PrepareDraftAcceptance(std::vector<std::unique_ptr<DraftRound>> &rounds, Data &logits);
+        int FinishDraftRound(DraftRound &round, Data &logits, TargetCapture &capture,
+                             std::vector<std::pair<Data, Data>> &kv);
+        std::vector<int> ForwardDraftBatch(int batch, const Data &inputIds,
+                const std::vector<Data *> &positions, const std::vector<int> &lengths,
+                std::vector<std::pair<Data *, Data *>> &kv,
+                const std::vector<GenerationConfig> &configs, const LastTokensManager &lastTokens,
+                std::vector<std::vector<float> *> *retLogits);
         int ForwardDraft(const Data &inputIds, const Data &positions,
                          std::vector<std::pair<Data, Data>> &kv,
                          const GenerationConfig &config, const LastTokensManager &lastTokens,
@@ -160,65 +292,112 @@ namespace fastllm {
         std::vector<int> draftTargetLayers;
         std::map<const std::vector<std::pair<Data, Data>> *, std::shared_ptr<DraftContext>> draftContexts;
         std::shared_ptr<DraftContext> idleDraftContext;
+        std::vector<std::shared_ptr<DraftContext>> idleDraftContexts;
+        void PrepareDraftServingMemory(bool history);
 
     private:
+        friend struct NaiveN05PrefixCacheTestAccess;
+        friend struct NaiveN05FP4KVTestAccess;
+        friend struct NaiveN05GraphTestAccess;
         // Only request lifecycle callbacks (serialized by dictLocker) own this
         // single idle allocation set. No token contents are reused.
         std::vector<std::pair<Data, Data>> tpIdleCache;
         bool CanReuseTensorParallelCache(const ResponseContext *context) const;
         void RestoreTensorParallelCache(ResponseContext *context);
         void RecycleTensorParallelCache(ResponseContext *context);
+        struct SparseKvState;
+        std::shared_ptr<SparseKvState> sparseKv;
+        void InitSparseKv();
+        void AttachSparseKv(const std::vector<std::pair<Data *, Data *>> &roots);
+        Data SeparateIndexer(int layer, int rank, const Data &key) const;
+        bool HasSeparateIndexer() const { return sparseKv || !tpIndexerCaches.empty(); }
+        PagedCacheManager &IndexerStorage(int layer, int rank) const {
+            return *tpIndexerSidecars.at(tpPagedCaches[rank][layer * 2].get());
+        }
+        void StageSparseKv(int rank, int layer, const Data &key, const Data &value, Data &outKey, Data &outValue);
+        // FP4 is limited to DSA K/V. SWA and the independent Indexer retain FP8.
+        DataType AuxiliaryKVType() const { return kvCacheDataType == FP4_E2M1 ? FP8_E4M3 : kvCacheDataType; }
+        DataType LayerKVType(int layer) const { return slidingLayers[layer] ? AuxiliaryKVType() : kvCacheDataType; }
+        int PackedIndexerWidth() const { return HasSeparateIndexer() ? 0 : IndexerCacheWidth(AuxiliaryKVType()); }
         bool InitTensorParallel();
         void PrepareTensorParallel();
+        void InitTensorParallelKVPool();
+        std::shared_ptr<CudaWorkspace> RequestKVPool(int device, size_t bytes) const;
+        void PrepareSwaPrefillWorkspace(int rank, int length);
         struct TPDecodeState;
-        std::shared_ptr<TPDecodeState> tpDecodeState, tpVerifyState, tpBatchState;
+        std::shared_ptr<TPDecodeState> tpDecodeState, tpVerifyState, tpBatchState, tpBatchVerifyState;
+        std::vector<std::shared_ptr<TPDecodeState>> tpBatchVerifyGraphs;
+        std::shared_ptr<TPDecodeState> tpBatchVerifyStorage;
+        Data tpSamplingLogits{FLOAT32};
+        struct TPServingState;
+        std::shared_ptr<TPServingState> tpServingState;
+        std::atomic<uint64_t> tpCacheEpoch{0};
+        // A fresh identity protects both request lifetime and owned KV layout.
+        // Unknown/global changes still invalidate every plan through tpCacheEpoch.
+        mutable std::mutex tpRequestMutex;
+        std::unordered_map<const Data *, uint64_t> tpRequestIds;
+        uint64_t tpNextRequestId = 0;
+        void InvalidateTensorParallelCache(const Data *requestKey = nullptr);
+        bool CanReuseTensorParallelServingCache(const TargetBatch *batch, bool checkCapacity = true) const;
+        std::vector<unsigned char> ReusableTensorParallelServingRows(const TargetBatch *batch,
+                                                                    bool checkCapacity = true) const;
+        void ReorderTensorParallelServingCache(const TargetBatch *batch);
+        void PrepareTensorParallelServing();
+        bool PrepareTensorParallelServingDecode(const Data &inputIds,
+            const LogitsSelection &selection, std::vector<int *> &cacheLengths,
+            const TargetBatch *batch, bool collectHidden);
         bool HasVerificationGraph() const;
         bool PrepareTensorParallelDecode(const Data &inputIds,
                                         std::vector<std::pair<Data, Data>> &kv, bool verifying,
-                                        const LogitsSelection &selection, const TargetBatch *batch = nullptr,
-                                        bool collectHidden = false);
+                                        const LogitsSelection &selection, std::vector<int *> &cacheLengths,
+                                        const TargetBatch *batch = nullptr,
+                                        bool collectHidden = false, bool reuseOnly = false);
         Data ForwardTensorParallelDecode(int rank, const Data &inputIds, const Data &positions,
                                         std::vector<std::pair<Data, Data>> &kv,
                                         const GenerationConfig &config, const Data *embedding, TargetCapture *capture,
-                                        float *candidateResult, const TargetBatch *batch = nullptr);
+                                        float *candidateResult, const TargetBatch *batch = nullptr,
+                                        bool keepCudaLogits = false);
         Data ForwardTensorParallel(const Data &inputIds, const Data &positions,
                                    std::vector<std::pair<Data, Data>> &kv,
                                    const GenerationConfig &config, TargetCapture *capture = nullptr,
                                    LogitsSelection *selection = nullptr, const TargetBatch *batch = nullptr);
         std::vector<int> tpDevices;
+        std::map<int, std::shared_ptr<CudaWorkspace>> tpKVPool;
+        // Separate equal-sized request allocations so prefix restore and cold
+        // prefill cannot fragment each other's page tables and SWA windows.
+        std::map<std::pair<int, size_t>, std::shared_ptr<CudaWorkspace>> tpRequestKVPool;
+        // One chronological prefill workspace per GPU, reused across layers
+        // and requests. Request-owned SWA storage only holds the sliding window.
+        std::vector<std::pair<Data, Data>> tpSwaPrefillWorkspaces;
+        std::vector<std::vector<std::unique_ptr<PagedCacheManager>>> tpPagedCaches;
+        std::vector<std::vector<std::unique_ptr<PagedCacheManager>>> tpIndexerCaches;
+        std::map<PagedCacheManager *, PagedCacheManager *> tpIndexerSidecars;
         bool tpPrepared = false;
+        // Fixed at TP preparation so toggling CUDA Graph cannot change live KV
+        // layout. Prefill/eager fallback temporarily uses chronological rows.
+        bool tpSwaRingCache = false;
+        bool tpEp8Mega = false;
+        std::shared_ptr<FastllmCudaMimoEp8Mega> tpEp8MegaState;
         std::vector<std::shared_ptr<TargetWorkspace>> tpVerifyWorkspaces;
         std::vector<std::shared_ptr<TargetWorkspace>> tpBatchWorkspaces;
+        std::vector<std::shared_ptr<TargetWorkspace>> tpPrefillWorkspaces;
+        std::vector<Data> tpPrefillScores;
+        void PrepareTensorParallelMemory();
         std::vector<Data> tpDraftHeadInputs, tpDraftHeadLogits;
         Data tpDraftHeadOutput;
+        struct DraftHeadState;
+        std::shared_ptr<DraftHeadState> tpDraftHeadState;
         PersistentWorkerGroup tpWorkers;
         std::vector<std::vector<std::vector<Data *>>> tpMoeWeights, tpMoeBiases;
         std::vector<std::pair<int, int>> tpVocabRanges;
-        struct HistorySpan {
-            std::shared_ptr<const HistoryChunk> chunk;
-            int length;
+        struct ActivePrefixes {
+            PrefixSnapshots prefill;
+            std::shared_ptr<PrefixSnapshot> decode;
         };
-        struct HistoryMemory {
-            std::vector<int> tokens;
-            std::vector<HistorySpan> spans;
-            int length = 0;
-            size_t bytes = 0;
-        };
-        // Archives use host memory, never a second persistent GPU KV copy.
-        // Bound each record independently so a small auxiliary request does
-        // not evict the main conversation's nearly-full archive.
-        static constexpr size_t historyRecordLimit = 5;
-        // Enough for the usual 32K local-agent context, including draft state.
-        static constexpr size_t historyRecordByteLimit = 8ULL << 30;
-        size_t historyBytesPerToken = 0;
-        std::mutex historyMutex;
-        // Oldest first; completed records and their chunks are immutable.
-        std::vector<std::shared_ptr<const HistoryMemory>> history;
-        // LaunchResponseTokens holds dictLocker across lookup and creation.
-        std::shared_ptr<const HistoryMemory> pendingHistory;
-        // The first key also identifies requests passed through ForwardBatch's
-        // pointer interface; no second request-to-cache lookup is needed.
-        std::map<const Data *, HistoryMemory> activeHistory;
+        std::shared_ptr<PrefixPool> prefixPool;
+        mutable std::mutex historyMutex;
+        PrefixSnapshots prefixHistory; // Oldest first, bounded by GPU pool slots.
+        std::map<const Data *, ActivePrefixes> activePrefixes;
 
         struct AttentionConfig {
             int heads, kvHeads, headDim, valueDim;
@@ -229,6 +408,23 @@ namespace fastllm {
         int window = 128, indexHeads = 16, indexDim = 128, indexTopK = 2048;
         float partialRotary = 0.334f, valueScale = 0.707f;
         bool indexFp8 = true;
+        bool fp8IndexerCache = false;
+        bool indexerLayerSharding = false;
+        bool indexerContextSharding = false;
+        bool tpIndexerPeerAccess = false;
+        int IndexerOwnerRank(int layer) const {
+            return std::count(slidingLayers.begin(), slidingLayers.begin() + layer, 0) % tpDevices.size();
+        }
+        bool HasLocalIndexer(int layer, int rank) const {
+            return !slidingLayers[layer] &&
+                (!indexerLayerSharding || rank < 0 || rank == IndexerOwnerRank(layer));
+        }
+        int IndexerCacheWidth(DataType type) const {
+            return fp8IndexerCache ? 144 / (type == FP8_E4M3 ? 1 : 2) : indexDim;
+        }
+        int LocalIndexerCacheWidth(int layer, int rank) const {
+            return !HasSeparateIndexer() && HasLocalIndexer(layer, rank) ? IndexerCacheWidth(AuxiliaryKVType()) : 0;
+        }
         std::vector<std::vector<Data *>> moeWeights, moeBiases;
     };
 }

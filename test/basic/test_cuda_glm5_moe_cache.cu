@@ -1,6 +1,8 @@
 #include "fastllm.h"
+#include "utils/hybrid_moe.h"
 #include "executor.h"
 #include "utils.h"
+#include "utils/hybrid_moe.h"
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
 #include "devices/cuda/fastllm-cuda-moe-cache-stats.h"
@@ -8,6 +10,7 @@
 #include "devices/numas/numas.h"
 #include "../../src/devices/cuda/moe/fastllm-moe-glm5-cache.cuh"
 #include <cuda_bf16.h>
+#include "cuda_moe_prefill_test.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -25,6 +28,17 @@ void DoCudaMergeMOEFromCPU(Data &, Data &, Data &, Data &, Data &, Data &, Data 
     const std::unordered_set<int> &, bool, MoeGateType, bool, float, int, bool, bool);
 }
 using namespace fastllm;
+static bool PrepareCache(const FastllmCudaMoeCacheLayer *layers, int count, bool streaming = false) {
+    if (!HostMoeIsUnbound()) return FastllmCudaPrepareMoeCache(layers, count, [] {}, streaming);
+    std::vector<std::vector<Data *>> weights(count);
+    HybridMoeCachePlan plan(HybridMoeMath::Glm5, layers[0].swigluLimit);
+    for (int i = 0; i < count; ++i) {
+        weights[i].assign(layers[i].weights, layers[i].weights + layers[i].weightsBatch);
+        plan.Add(weights[i], "cpu");
+    }
+    return plan.Prepare({}, streaming);
+}
+
 static void Require(bool value, const char *message) {
     if (!value)
         throw std::runtime_error(message);
@@ -66,7 +80,7 @@ static void RunNumasMoe(Data &input, Data &index, Data &scores, Data &output, st
     Data w1, w2, w3, curInput, curOutput;
     std::vector<Data *> biases(weights.size(), nullptr);
     ((Executor *)GetExecutor())
-        ->RunOnDevice("numa", "MergeMOE",
+        ->RunOnDevice(HostMoeIsUnbound() ? "cpu" : "numa", "MergeMOE",
                       {{"input", &input},
                        {"index", &index},
                        {"score", &scores},
@@ -106,7 +120,7 @@ static void CheckPrefill(FastllmCudaMoeCacheLayer *layers, std::vector<Data *> *
         // only the weight source must preserve every output bit.
         std::vector<std::vector<uint16_t>> reference(dual ? 2 : 1);
         for (int pass = 0; pass < 4; ++pass) {
-            if (pass == 1) Require(FastllmCudaPrepareMoeCache(layers, tables, [] {}), "prefill prepare failed");
+            if (pass == 1) Require(PrepareCache(layers, tables), "prefill prepare failed");
             for (int device = 0; device < (dual ? 2 : 1); ++device) {
                 Check(cudaSetDevice(device));
                 auto **weights = weightTables[device % tables].data();
@@ -139,7 +153,7 @@ static void CheckPrefill(FastllmCudaMoeCacheLayer *layers, std::vector<Data *> *
                 const bool ready = FastllmCudaGetMoePrefillResidents(weights, experts, view);
                 if (pass <= 1) Require(!ready, "assist worker allocated a prefill cache");
                 else {
-                    Require(ready && view.weightType == NVFP4_BLOCK_16_E4M3_PACKED, "prefill cache missing");
+                    Require(ready && view.weightType == weights[2]->dataType, "prefill cache missing");
                     int count = 0;
                     for (int e = 0; e < experts; ++e) if (view.weights[2 * e]) {
                         ++count;
@@ -166,6 +180,12 @@ static void CheckPrefill(FastllmCudaMoeCacheLayer *layers, std::vector<Data *> *
             }
         }
     }
+    Check(cudaSetDevice(0));
+    // Start the shared transport checks cold; the preceding high-row-count
+    // cases deliberately leave a full cache with a different frequency history.
+    FastllmCudaReleaseMoeCache(weightTables[0].data(), layers[0].weightsBatch);
+    Require(PrepareCache(layers, tables), "shared prefill prepare failed");
+    fastllm_prefill_test::Run(layers, weightTables, tables, true, 128);
     std::puts("GLM prefill: arbitrary rows, cold/warm bitwise output, native bytes and assist admission passed.");
 }
 static void CheckVerify(FastllmCudaMoeCacheLayer *layers, std::vector<Data *> *weights,
@@ -174,12 +194,18 @@ static void CheckVerify(FastllmCudaMoeCacheLayer *layers, std::vector<Data *> *w
     const int experts = layers[0].weightsBatch / 2 - 1, topk = 4;
     bool sawCpu = false, sawResident = false, sawStaged = false, sawBoth = false;
     FastllmCudaReleaseMoeCache(weights[0].data(), layers[0].weightsBatch);
-    Require(FastllmCudaPrepareMoeCache(layers, tables, [] {}, noCache), "verify cache preparation failed");
-    for (int device = 0; device < (dual ? 2 : 1); ++device) {
-        Check(cudaSetDevice(device));
-        void *state = FastllmCudaBeginMoeDecode(weights[0].data(), weights[0].size(), topk);
-        Require(state != nullptr, "verify device preparation failed");
-        FastllmCudaEndMoeDecode(state);
+    Require(PrepareCache(layers, tables, noCache), "verify cache preparation failed");
+    {
+        HybridMoeDecodeGroup group;
+        for (int device = 0; device < (dual ? 2 : 1); ++device) {
+            Check(cudaSetDevice(device));
+            Require(!group.Contains(device), "new cache group already contains device");
+            Require(group.Begin(device, weights[0].data(), weights[0].size(), topk),
+                "verify device preparation failed");
+            Require(group.Contains(device) &&
+                group.Begin(device, weights[0].data(), weights[0].size(), topk),
+                "cache group failed to retain one step per device");
+        }
     }
     // Grow and shrink one live dispatcher, retaining cache contents and the
     // independent timing estimates for each row count.
@@ -253,12 +279,13 @@ static void CheckVerify(FastllmCudaMoeCacheLayer *layers, std::vector<Data *> *w
                     }
                 };
                 snapshot(before, cacheBefore, gpuBefore);
-                void *state = FastllmCudaBeginMoeDecode(weights[table].data(), weights[table].size(), topk);
-                Require(state != nullptr, "verify frequency step missing");
+                HybridMoeDecodeStep step;
+                step.Begin(weights[table].data(), weights[table].size(), topk);
+                Require(bool(step), "verify frequency step missing");
                 int callbacks = 0;
                 if (dual && pass == 0) {
                     Data rejected;
-                    Require(!FastllmCudaMergeMOEHybridOnDevices(input, index, scores, rejected,
+                    Require(!RunHybridMoeOnDevices(input, index, scores, rejected,
                         weights[table].data(), weights[table].size(), table, {1 - device},
                         [&] { ++callbacks; }), "unlisted origin device accepted");
                     Require(callbacks == 0 && rejected.cudaData == nullptr,
@@ -269,12 +296,12 @@ static void CheckVerify(FastllmCudaMoeCacheLayer *layers, std::vector<Data *> *w
                 const bool restricted = dual && pass % 3 == 2;
                 const auto allowed = restricted ? std::vector<int>{device} :
                     dual ? std::vector<int>{0, 1} : std::vector<int>{};
-                Require(FastllmCudaMergeMOEHybridOnDevices(input, index, scores, output, weights[table].data(),
+                Require(RunHybridMoeOnDevices(input, index, scores, output, weights[table].data(),
                     weights[table].size(), table, allowed, [&] {
                         ++callbacks;
                         if (dual) Check(cudaSetDevice(1 - device));
                     }), "GLM verifier hybrid rejected");
-                FastllmCudaEndMoeDecode(state);
+                step.Finish();
                 int current;
                 Check(cudaGetDevice(&current));
                 Require(current == device && callbacks == 1, "verify callback/device contract failed");
@@ -361,8 +388,11 @@ int main(int argc, char **argv) {
             return false;
         };
         const bool dual = option("--dual"), noCache = option("--no-cache");
-        const bool prefill = option("--prefill"), verify = option("--verify");
+        const bool unbound = option("--unbound");
+        HostMoePlacementScope placement(unbound);
+        const bool prefill = option("--prefill"), verify = option("--verify"), fp8 = option("--fp8");
         const bool frequency = option("--frequency") || noCache || prefill || verify;
+        std::printf("GLM cache weight format: %s\n", fp8 ? "FP8 block128" : "NVFP4 packed");
         int devices = 0;
         Check(cudaGetDeviceCount(&devices));
         Require(!dual || devices >= 2, "--dual requires two CUDA devices");
@@ -386,16 +416,31 @@ int main(int argc, char **argv) {
             for (int e = 0; e < experts; ++e)
                 for (int part = 0; part < 2; ++part) {
                     const int rows = part ? hidden : inter * 2, cols = part ? inter : hidden;
-                    auto w = std::make_unique<Data>(NVFP4_BLOCK_16_E4M3_PACKED);
+                    auto w = std::make_unique<Data>(fp8 ? FP8_E4M3_BLOCK_128 : NVFP4_BLOCK_16_E4M3_PACKED);
                     w->Resize({rows, cols});
                     w->blockK = 1;
-                    w->blockM = 16;
+                    w->blockM = fp8 ? 128 : 16;
                     const size_t pitch = GetDataBytes(w->dataType, 1, cols);
                     std::vector<uint8_t> packed(rows * pitch);
                     auto &matrix = dense[t][e * 2 + part];
                     matrix.resize(rows * cols);
                     const float fp4[8] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
                     for (int row = 0; row < rows; ++row) {
+                        if (fp8) {
+                            for (int c = 0; c < cols; c += 128) {
+                                uint8_t *block = packed.data() + row * pitch + c / 128 * 132;
+                                const float scale = std::ldexp(1.0f, (row + c / 128 + part + t) % 4 - 5);
+                                memcpy(block + 128, &scale, sizeof(scale));
+                                for (int j = 0; j < 128; ++j) {
+                                    // Include signed/subnormal/zero values and distinct block scales.
+                                    block[j] = uint8_t((rng() % 64) | ((rng() & 1) << 7));
+                                    __nv_fp8_e4m3 value;
+                                    value.__x = block[j];
+                                    matrix[row * cols + c + j] = float(value) * scale;
+                                }
+                            }
+                            continue;
+                        }
                         // Distinct globals for gate, up and down; exact binary
                         // scales make the independent dense oracle reproducible.
                         const float global = part ? .5f : row < inter ? .75f : 1.25f;
@@ -414,7 +459,10 @@ int main(int argc, char **argv) {
                             }
                         }
                     }
-                    for (int node = 0; node < nodes; ++node) {
+                    if (unbound) {
+                        w->Allocate(false);
+                        memcpy(w->cpuData, packed.data(), packed.size());
+                    } else for (int node = 0; node < nodes; ++node) {
                         void *ptr = nullptr;
                         Check(cudaHostAlloc(&ptr, rows / nodes * pitch, cudaHostAllocMapped | cudaHostAllocPortable));
                         for (int r = 0; r < rows / nodes; ++r) {
@@ -425,7 +473,7 @@ int main(int argc, char **argv) {
                         shards.push_back(ptr);
                         w->numasData.push_back((uint8_t *)ptr);
                     }
-                    w->isPinned = true;
+                    w->isPinned = !unbound;
                     w->isModelWeight = true;
                     weights[t][2 * (e + 1) + part] = w.get();
                     owned.push_back(std::move(w));
@@ -440,7 +488,7 @@ int main(int argc, char **argv) {
         SetMoeCudaCacheBytes(record * 16);
         Require(!FastllmCudaPrepareMoeCache(layers, tables), "unowned NUMA cache accepted");
         if (noCache) SetMoeCudaCacheBytes(0);
-        Require(FastllmCudaPrepareMoeCache(layers, tables, [] {}, noCache), "GLM cache preparation failed");
+        Require(PrepareCache(layers, tables, noCache), "GLM cache preparation failed");
         Require(FastllmCudaCanRunMoeHybrid(weights[0].data(), weights[0].size()), "GLM hybrid unavailable");
         Require(!FastllmCudaCanRunMoeCache(weights[0].data(), weights[0].size()), "generic math accepted GLM");
         CheckUnsupportedCachePaths(weights[0], hidden, topk, dual);
@@ -465,7 +513,7 @@ int main(int argc, char **argv) {
             // Start the next calibration test with fresh timing estimates so
             // its cold-path coverage does not depend on the preceding splits.
             FastllmCudaReleaseMoeCache(weights[0].data(), weights[0].size());
-            Require(FastllmCudaPrepareMoeCache(layers, tables, [] {}, noCache),
+            Require(PrepareCache(layers, tables, noCache),
                 "decode cache preparation after verify failed");
         }
         bool sawCpu = false, sawResident = false, sawStaged = false;
@@ -612,9 +660,10 @@ int main(int argc, char **argv) {
                                "frequency did not exercise CPU, streamed and resident experts");
         FastllmCudaReleaseMoeCache(weights[0].data(), weights[0].size());
         ClearNumasMoeRuntimeCache();
-        for (auto &w : owned) w->numasData.clear();
+        if (!unbound) for (auto &w : owned) w->numasData.clear();
         for (void *p : shards) Check(cudaFreeHost(p));
-        std::puts("GLM compact NVFP4 cache: CPU/mixed/GPU, oracle, fallback, eviction and device transitions passed.");
+        std::printf("GLM %s cache: CPU/mixed/GPU, oracle, fallback, eviction and device transitions passed.\n",
+                    fp8 ? "FP8" : "compact NVFP4");
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "GLM cache test failed: %s\n", e.what());

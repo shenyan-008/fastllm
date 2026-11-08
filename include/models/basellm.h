@@ -3,6 +3,7 @@
 #define FASTLLM_BASELLM_H
 
 #include "fastllm.h"
+#include "utils/paged_cache_batch.h"
 #include "kvmem.h"
 #include "contextconfig.h"
 #include "baseblock.h"
@@ -10,6 +11,7 @@
 #include "utils/multimodal_prefix_cache.h"
 #include "utils/native_generation_metrics.h"
 #include "utils/request_resource_ledger.h"
+#include "utils/prefill_batch.h"
 
 #include <atomic>
 #include <chrono>
@@ -31,17 +33,74 @@ using RuntimeResult = std::function<void(int index, const char* content)>;
 using RuntimeResultBatch = std::function<void(int index, std::vector <std::string> &contents)>;
 #endif
 
+namespace fastkv { struct Message; }
+
 namespace fastllm {
+    struct PDRuntime;
+    struct PDPending;
     using ChatMessages = std::vector <std::pair <std::string, std::string> >;
 
     enum ResponseContextError {
         ResponseContextErrorNone = 0,
         ResponseContextErrorPromptTooLong,
         ResponseContextErrorCapacityUnavailable,
-        ResponseContextErrorForwardFailed
+        ResponseContextErrorForwardFailed,
+        ResponseContextErrorRuntime
     };
 
     class basellm;
+    class MimoToolVocabulary;
+
+    struct PrefillPrefixPreview {
+        // Query identity is checked once per request/pass, not once per layer.
+        std::vector<int> tokens;
+        std::map<int, std::vector<uint64_t>> pageHashes;
+        std::vector<uint64_t> tokenHashes;
+        std::map<PagedCacheManager *, PagedPrefixMatch> matches;
+        PagedPrefixPath budgetPath;
+        std::shared_ptr<void> modelState; // metadata only; never owns KV or checkpoints
+        void Reset(const std::vector<int> &input) {
+            if (tokens != input) {
+                tokens = input;
+                pageHashes.clear();
+                tokenHashes.clear();
+                matches.clear();
+                budgetPath = {};
+                modelState.reset();
+            }
+        }
+        // One fingerprint per 128 tokens keeps the first scan linear in the
+        // prompt, even when history contains many different checkpoint lengths.
+        uint64_t TokenHash(size_t length) {
+            AssertInFastLLM(length <= tokens.size(), "Prefix fingerprint exceeds query.");
+            constexpr size_t stride = 128;
+            static const uint64_t factor = [] {
+                uint64_t value = 1;
+                for (size_t i = 0; i < stride; ++i) value *= PagedCacheManager::TokenHashMultiplier;
+                return value;
+            }();
+            if (tokenHashes.empty()) tokenHashes.push_back(0);
+            while (tokenHashes.size() <= length / stride) {
+                const size_t offset = (tokenHashes.size() - 1) * stride;
+                tokenHashes.push_back(tokenHashes.back() * factor +
+                    PagedCacheManager::HashTokenPage(tokens.data() + offset, stride));
+            }
+            uint64_t hash = tokenHashes[length / stride];
+            for (size_t i = length / stride * stride; i < length; ++i)
+                hash = hash * PagedCacheManager::TokenHashMultiplier + (uint64_t)tokens[i];
+            return hash;
+        }
+        const std::vector<uint64_t> &Hashes(int pageLen) {
+            auto it = pageHashes.find(pageLen);
+            if (it == pageHashes.end()) {
+                std::vector<uint64_t> hashes;
+                for (size_t i = 0; i + pageLen <= tokens.size(); i += pageLen)
+                    hashes.push_back(PagedCacheManager::HashTokenPage(tokens.data() + i, pageLen));
+                it = pageHashes.emplace(pageLen, std::move(hashes)).first;
+            }
+            return it->second;
+        }
+    };
 
     // One prefix decision record for the three physical tiers. Readiness is
     // filled from a live tier query, not inferred from an old disk load or a
@@ -123,6 +182,10 @@ namespace fastllm {
         // A-3 owner identity: created once per request, shared with every page
         // this request records, and held by save jobs until they terminate.
         std::shared_ptr<PagedPageOwnerLease> pagedPageOwnerLease;
+        std::shared_ptr<PDPending> pdPending;
+        uint64_t generation = 0; // Distinguish a reused handle while a consumer waits.
+        std::unique_ptr<PrefillPrefixPreview> prefillPreview;
+        PrefillBatchPolicy::Clock::time_point queuedAt = PrefillBatchPolicy::Clock::now();
         bool isEnding = false; // 代表这个请求已经处理完成了，不需要再forward了，但生成的token可能还没有被fetch
         std::shared_ptr<std::atomic<bool>> persistentWriteFailed;
         std::atomic<int> persistentCheckpointState{0};
@@ -224,6 +287,8 @@ namespace fastllm {
     struct ResponseContextDict {
         std::mutex locker;
         std::map <int, ResponseContext*> dicts;
+        int nextHandle = 0;
+        uint64_t nextGeneration = 0;
 
         int CreateHandle();
 
@@ -357,6 +422,10 @@ namespace fastllm {
         // is idempotent so a derived destructor can drop model-specific cache
         // managers only after no request Data object still references them.
         void ShutdownRuntime();
+
+        struct ToolCallConstraintCache;
+        std::shared_ptr<ToolCallConstraintCache> toolCallConstraintCache;
+        std::mutex toolCallConstraintCacheMutex;
 
     public:
 
@@ -549,16 +618,28 @@ namespace fastllm {
                                          const GenerationConfig &generationConfig = GenerationConfig(),
                                          const std::map <std::string, std::vector <Data*> > &multimodalInput = {}); // 启动一个response任务，返回分配的handleId
         
+        // A speculative forward may have already verified more than one token.
+        // Publish these through the normal per-token stop/grammar/history path
+        // before the next scheduling turn. Ordinary models have no pending block.
+        virtual bool PopPendingResponseToken(ResponseContext *context, int previousToken,
+                                              int &token) { return false; }
+
         virtual bool CanFetchResponse(int handleId); // 判断当前是否能fetch到，用于异步操作
 
         virtual int FetchResponseTokens(int handleId); // 获取指定handle的输出, -1代表输出结束了 
 
         // Drain several already-generated tokens under one scheduler lock.
         // Returns the number written, -1 on normal completion, or -2 when the
-        // prompt is too long.  Speculative decoders use this to publish an
+        // prompt is too long, or -3 after a native runtime failure.
+        // Speculative decoders use this to publish an
         // accepted block without one Python/ASGI round trip per token.
         virtual int FetchResponseTokensBatch(int handleId, int *output,
                                              int maxTokens);
+        // Atomically return {cached input, missed input, output} counters with
+        // the tokens, including the terminal snapshot before releasing the
+        // handle. Counters are -1 if the context no longer exists.
+        int FetchResponseTokensBatch(int handleId, int *output,
+                                     int maxTokens, int *statistics);
 
         virtual int FetchResponseLogits(int handleId, std::vector <float> &logits); // 获取指定handle的输出Logits
 
@@ -639,15 +720,22 @@ namespace fastllm {
         // 默认仅在纯 GPU 设备映射下启用；有混合设备实现的模型可以覆盖此判断。
         virtual bool CanUseGPUForward() const;
 
-        // AutoWarmup 时将实际放在 NUMA 上的 MoE 专家权重全部注册，
+        // AutoWarmup 时注册 NUMA MoE 专家；接入共用后端的模型可包含 CPU 专家，
         // 避免未命中的专家在正式解码路径中触发首次分配和拷贝。
-        void WarmupNumaMoeWeights();
+        void WarmupNumaMoeWeights(bool includeCpu = false);
 
         KvMemConfig kvMemConfig;
         bool kvMemLocked = false;
         void WarmupKvMem();
-        void ConfigureKvMem(const KvMemConfig &config);
+        virtual void ConfigureKvMem(const KvMemConfig &config);
         virtual bool SupportsKvMem() const { return false; }
+        virtual bool SupportsKvMemBatch() const { return false; }
+        virtual bool SupportsKvMemPrefixCache() const { return false; }
+        // Reserve remaining output against physical pages, counting a shared
+        // prefix once. Models without a shared pool keep their existing budget.
+        virtual bool SupportsSharedPagedKVPool() const {
+            return kvMemConfig.enabled && SupportsKvMemBatch() && SupportsKvMemPrefixCache();
+        }
         virtual bool KvMemLayerEligible(int layer) const { return GetKVCacheRetainedTokens(layer) < 0; }
         // Models provide the actual per-layer KV geometry; derived models may
         // shadow legacy head-count fields on basellm.
@@ -661,6 +749,10 @@ namespace fastllm {
 
         // 模型可覆盖这三个 hook 来管理不兼容通用 pair<Data, Data> 的历史缓存。
         virtual bool TryRestoreHistoryCache(std::vector<int> &inputTokens, int &cacheLen) { return false; }
+
+        // Opt-in only: implementations must include media content in cache matching.
+        // Generic token-only history remains disabled for multimodal requests.
+        virtual bool TryRestoreMultimodalHistoryCache(ResponseContext *context) { return false; }
 
         virtual void TryRecordHistoryCache(const std::vector<int> &allTokens) {}
 
@@ -724,14 +816,24 @@ namespace fastllm {
 
         virtual void PrepareToolCallConstraint(ResponseContext *context, GenerationConfig &generationConfig);
 
+        // Explicit opt-in: GPU-resident logits alone do not imply pure GPU inference.
+        virtual bool UseGpuToolCallConstraints() const { return false; }
+
         void PrepareToolCallConstraint(GenerationConfig &generationConfig);
         void AdvanceToolCallConstraintText(std::string &text, int tokenId);
+        void AdvanceToolCallGrammar(GenerationConfig &config, int tokenId);
+        std::once_flag toolConstraintVocabularyOnce;
+        std::shared_ptr<const MimoToolVocabulary> toolConstraintVocabulary;
 
         virtual void UpdateToolCallConstraintState(ResponseContext *context, int tokenId);
 
         virtual void OnResponseContextCreated(ResponseContext *context) {}
 
         virtual void OnResponseContextRemoved(ResponseContext *context) {}
+
+        // Called under dictLocker after the final forward, before admitting
+        // another request. Output queues remain available to slow consumers.
+        virtual void OnResponseContextFinished(ResponseContext *context) {}
 
         virtual bool UseGenericHistoryCache() const { return true; }
 
@@ -758,9 +860,22 @@ namespace fastllm {
         // larger aggregate batching limit.
         virtual int GetBatchedPrefillTokenLimit();
 
+        // Opt-in per model; configure before the first request. A zero token
+        // target preserves the existing scheduler, and zero wait batches only
+        // requests already queued. Unsupported models keep their old policy.
+        virtual bool SupportsPrefillBatching() const { return false; }
+        bool SetPrefillBatching(int targetTokens, int maxWaitMs, int targetRequests = 0,
+                               int maxRequests = 0, int minDecodeRequests = 0);
+        virtual int PreviewPagedPrefixCacheExtra(ResponseContext *context, int length,
+                                                 PrefillPrefixPreview &) const {
+            return QueryPagedPrefixCacheExtra(context, length);
+        }
+
         virtual void SetDataType(DataType dataType);
 
         virtual void SetKVCacheDataType(DataType dataType);
+
+        virtual void SetIndexerDataType(DataType dataType);
 
         virtual void SetMoeAtype(DataType type);
 
@@ -841,8 +956,20 @@ namespace fastllm {
 
         ResponseContextDict responseContextDict;
 
+        void ConfigurePD(const json11::Json &config);
+        void StopPD();
+        bool IsPDDecode() const;
+        void BeginPD(ResponseContext *context);
+        bool PollPD(ResponseContext *context);
+        virtual std::string PDLayout() const;
+        virtual fastkv::Message ExportPDState(ResponseContext &context);
+        virtual void ImportPDState(ResponseContext &context, const fastkv::Message &state);
+        std::shared_ptr<PDRuntime> pdRuntime;
+
         void RemoveResponseContext(int handleId);
 
+        // Shared by publication/retirement; tasks finish before request ownership changes.
+        PagedCacheBatchExecutor pagedCacheExecutor;
         std::thread *mainLoop = nullptr;
         std::mutex mainLoopLocker, dictLocker, forwardLocker;
         std::condition_variable dictCV;
@@ -872,7 +999,7 @@ namespace fastllm {
                 std::vector<std::vector<Data *>> &layerWeights) const;
         bool ShouldRegisterSpecialWeightForDeviceType(const std::string &weightName, const std::string &deviceType) const;
         bool ShouldRegisterSpecialWeightForDeviceTypes(const std::string &weightName, const std::vector<std::string> &deviceTypes) const;
-        bool MoveSpecialWeightToCudaIfNeeded(const std::string &weightName, Data &data) const;
+        virtual bool MoveSpecialWeightToCudaIfNeeded(const std::string &weightName, Data &data) const;
 
         std::string adapterName;
 
@@ -905,6 +1032,7 @@ namespace fastllm {
 
         // 分块 prefill 的切片大小（首块与后续块相同）；-1 表示使用模型默认
         int chunkedPrefillSize = -1;
+        PrefillBatchPolicy prefillBatchPolicy;
 
         // 由调度器在 long-prefill 的非末切片前向期间设置。支持该优化的
         // 模型可据此只更新 KV/线性状态，省去不会被消费的 lm_head 和采样。
@@ -916,6 +1044,9 @@ namespace fastllm {
         void NewMainLoop();
         void GPUMainLoop();
         void RunNewMainLoop(bool useGPUForward);
+
+        // Paged models may try resident pages before restoring a host archive.
+        virtual bool DeferHistoryCacheRestore() const { return false; }
     };
 }
 

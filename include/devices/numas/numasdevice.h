@@ -11,6 +11,22 @@
 #include <mutex>
 
 namespace fastllm {
+    // Placement is independent of expert arithmetic/cache policy. Nested
+    // calls and CUDA CPU coordinators select it from the immutable weights.
+    class HostMoePlacementScope {
+        bool previous;
+    public:
+        explicit HostMoePlacementScope(bool unbound);
+        explicit HostMoePlacementScope(const Data *weight);
+        ~HostMoePlacementScope();
+        HostMoePlacementScope(const HostMoePlacementScope &) = delete;
+        HostMoePlacementScope &operator=(const HostMoePlacementScope &) = delete;
+    };
+    bool HostMoeIsUnbound();
+    bool CanRunHostMoe(const DataDict &datas, const IntDict &params);
+    void RegisterUnboundHostMoe(Data *const *weights, int count);
+    void RegisterHostMoeWeightBatch(const std::vector<std::pair<Data*, std::string>> &weights,
+        bool unbound, const std::function<void(size_t)> &onProgress = {});
     int GetNumasMoeShardCount();
     // Thread-TP models carry their own device set, independently of the
     // process-wide executor map. Borrow it for one synchronous MoE call.
@@ -58,6 +74,7 @@ namespace fastllm {
     };
 
     class NumasMergeMOE : CpuMergeMOE {
+    public:
         void Run(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams);
     };
 
@@ -122,6 +139,17 @@ namespace fastllm {
         const float *routeScores, float swigluLimit, int activationQuantBlock,
         double *cpuElapsedUs);
 
+    // Borrow canonical disk/RAM GGUF records without NUMA registration or
+    // repacking. Reuse whole-layer decode workers; preserve disk V4.1 math.
+    bool HostMoeCanonicalV41Decode(const float *input, float *output,
+        Data **weights, int weightsBatch, const int32_t *indices,
+        const float *scores, int topk, float swigluLimit);
+    // One routed expert per input row. Group repeated experts without copying
+    // their canonical weights or changing the disk backend's arithmetic.
+    bool HostMoeCanonicalV41Batch(const float *input, float *output, int rows,
+        Data **weights, int weightsBatch, const int32_t *indices,
+        const float *scores, float swigluLimit);
+
     // FP32 verifier subset, returning unweighted [row, route, hidden] values.
     // An expert must have the same CPU/GPU ownership in every input row.
     void NumasMoeDecodeExpertsBatch(const float *input, float *output, int rows,
@@ -138,6 +166,14 @@ namespace fastllm {
         Data **weights, int weightsBatch, const int32_t *indices,
         const int32_t *gpuIndices, const float *scores, int topk, int layer,
         const std::function<void()> &submitGpu, double *cpuElapsedUs);
+
+    // Native BF16 grouped experts: BF16 gate/up and activation, FP32 down
+    // accumulation, then score and BF16 rounding. Whole experts are assigned
+    // to one device for all rows; returns weighted per-route FP32 values.
+    void NumasMoeBF16Experts(const uint16_t *input, float *output, int rows,
+        Data **weights, int weightsBatch, const int32_t *indices,
+        const int32_t *gpuIndices, const float *scores, int topk, int layer,
+        const std::function<void()> &submitGpu = {});
 
     // V4.1 verifier: keep all rows for a CPU expert in one grouped GEMM.
     // perRoute returns BF16-rounded FP32 expert outputs at [row, route, hidden];

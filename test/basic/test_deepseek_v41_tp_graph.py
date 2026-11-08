@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Expand the CPU fixture to CUDA TP dimensions and compare eager/graph execution.
 
-Requires numpy, torch, safetensors and two CUDA GPUs. The fixed input tokens
+Requires numpy, torch, safetensors and 1/2/4/8 CUDA GPUs. The fixed input tokens
 exercise Engram, shared KV, both indexer stages and changing request lengths.
 """
 import argparse
@@ -17,14 +17,18 @@ from safetensors.torch import load_file, save_file
 from test_deepseek_v41_cpu_fixture import unpack
 
 
-def prepare(directory, hc_mult=4, expert_cache=False, fp8_dense=False):
+def prepare(directory, hc_mult=4, expert_cache=False, fp8_dense=False,
+            moe_intermediate_size=1024, expert_count=4):
     unpack(str(Path(__file__).with_name('deepseek_v41_fixture.npz')), str(directory))
     config = json.loads((directory / 'config.json').read_text())
+    # Keep at least one 128-element weight-split unit per rank, including
+    # the vocabulary and FFN. Tiny empty shards do not model the real TP8 case.
     config['text_config'].update(num_attention_heads=64, head_dim=512,
-                                 index_head_dim=128, moe_intermediate_size=256,
-                                 vocab_size=256, hc_mult=hc_mult)
+                                 index_head_dim=128, moe_intermediate_size=moe_intermediate_size,
+                                 vocab_size=1024, hc_mult=hc_mult, o_groups=8,
+                                 o_lora_rank=128)
     if expert_cache:
-        config['text_config']['n_routed_experts'] = 4
+        config['text_config']['n_routed_experts'] = expert_count
     (directory / 'config.json').write_text(json.dumps(config))
     weights = load_file(str(directory / 'model.safetensors'))
     for name, tensor in list(weights.items()):
@@ -38,7 +42,7 @@ def prepare(directory, hc_mult=4, expert_cache=False, fp8_dense=False):
         elif hc_mult == 4 and name.endswith('engram.wkv.weight'):
             value = tensor.reshape(3, 128, -1)[[0, 1, 0, 1, 2]].reshape(640, -1)
         elif name in ('embed.weight', 'head.weight'):
-            value = tensor.repeat(2, 1)
+            value = tensor.repeat(8, 1)
         elif '.attn.indexer.' in name:
             if name.endswith('k_norm.weight'):
                 value = tensor.repeat(2)
@@ -56,20 +60,23 @@ def prepare(directory, hc_mult=4, expert_cache=False, fp8_dense=False):
             elif name.endswith(('kv_norm.weight', 'compressor.norm.weight')):
                 value = tensor.repeat(4)
             elif name.endswith('wo_a.weight'):
-                value = (tensor.float().repeat(1, 64) / 64).to(tensor.dtype)
+                value = (tensor.float().repeat(16, 16) / 16).to(tensor.dtype)
+            elif name.endswith('wo_b.weight'):
+                value = (tensor.float().repeat(1, 16) / 16).to(tensor.dtype)
         elif '.ffn.' in name and '.gate.' not in name:
             if name.endswith(('.w1.weight', '.w3.weight')):
-                value = tensor.repeat(2, 1)
+                value = tensor.repeat(moe_intermediate_size // 128, 1)
             elif name.endswith('.w2.weight'):
-                value = (tensor.float().repeat(1, 2) / 2).to(tensor.dtype)
+                copies = moe_intermediate_size // 128
+                value = (tensor.float().repeat(1, copies) / copies).to(tensor.dtype)
         weights[name] = value.contiguous()
     if expert_cache:
-        # At least 16 records are required by the cache. Duplicate the two
-        # fixture experts, then store block-32 E2M1 weights and UE8M0 scales.
+        # Duplicate the two fixture experts, then store block-32 E2M1
+        # weights and UE8M0 scales for resident and staged execution.
         values = torch.tensor([0., .5, 1., 1.5, 2., 3., 4., 6.])
         for name, tensor in list(weights.items()):
             if '.ffn.gate.' in name:
-                weights[name] = tensor.repeat(2, *([1] * (tensor.ndim - 1)))
+                weights[name] = tensor.repeat(expert_count // 2, *([1] * (tensor.ndim - 1)))
             if '.ffn.experts.' not in name:
                 continue
             expert = int(name.split('.experts.')[1].split('.')[0])
@@ -81,7 +88,8 @@ def prepare(directory, hc_mult=4, expert_cache=False, fp8_dense=False):
             codes = codes.reshape(tensor.shape)
             packed = codes[:, ::2] | (codes[:, 1::2] << 4)
             scale = (exponent + 127).to(torch.uint8)
-            for target in (name, name.replace(f'.experts.{expert}.', f'.experts.{expert + 2}.')):
+            for replica in range(expert, expert_count, 2):
+                target = name.replace(f'.experts.{expert}.', f'.experts.{replica}.')
                 weights[target] = packed.clone()
                 weights[target.removesuffix('weight') + 'scale'] = scale.clone()
     if fp8_dense:
@@ -100,19 +108,51 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', required=True)
     parser.add_argument('--hc-mult', type=int, choices=(2, 4), default=4)
-    parser.add_argument('--expert-cache', action='store_true')
+    parser.add_argument('--tp-size', type=int, choices=(1, 2, 4, 8), default=2)
+    backend = parser.add_mutually_exclusive_group()
+    backend.add_argument('--expert-cache', action='store_true')
+    backend.add_argument('--gpu-experts', action='store_true')
+    backend.add_argument('--disk-experts', action='store_true')
+    parser.add_argument('--moe-device-layers', type=int, default=-1,
+                        help='place only the last N layers on the host backend; keep the prefix on GPU')
+    parser.add_argument('--cache-bytes', type=int, default=0,
+                        help='exercise tiny/zero-resident hybrid caches, e.g. 65536')
+    parser.add_argument('--ngram-device', choices=('cpu', 'disk', 'cuda'), default='cpu')
     parser.add_argument('--fp8-dense', action='store_true',
                         help='exercise block-32 FP8 weights and persistent activation quantization buffers')
     parser.add_argument('--eager-only', action='store_true',
                         help='compare synchronous/asynchronous TP verification without CUDA Graph')
+    parser.add_argument('--full-verify', action='store_true',
+                        help='require full target verification graphs with native FP4 experts and GPU Engram')
     args = parser.parse_args()
+    if args.disk_experts:
+        # Exercise the supported native FP4 disk mailbox, retaining FP8 boundaries.
+        args.fp8_dense = True
+    if args.full_verify:
+        if args.expert_cache or args.disk_experts or args.eager_only or args.hc_mult != 4 or args.tp_size == 1:
+            parser.error('--full-verify requires GPU experts, hc-mult=4 and TP >= 2')
+        args.gpu_experts = args.fp8_dense = True
+        args.ngram_device = 'cuda'
     with tempfile.TemporaryDirectory(prefix='v41-tp-graph-') as path:
         directory = Path(path)
-        prepare(directory, args.hc_mult, args.expert_cache, args.fp8_dense)
+        prepare(directory, args.hc_mult, args.expert_cache or args.full_verify or args.disk_experts, args.fp8_dense,
+                expert_count=2 * args.tp_size if args.full_verify else 4)
         env = dict(os.environ, FASTLLM_SKIP_WARMUP='1', FASTLLM_DSV41_REFERENCE_MATH='0',
                    FASTLLM_DSV41_DISABLE_FAKE_QUANT='0' if args.fp8_dense else '1',
                    FASTLLM_DSV41_CUDA_GRAPH_DEBUG='1')
-        command = [args.binary, str(directory)] + (['--expert-cache'] if args.expert_cache else [])
+        command = [args.binary, str(directory), '--tp-size', str(args.tp_size)] + (['--expert-cache'] if args.expert_cache else [])
+        if args.moe_device_layers >= 0:
+            command += ['--moe-device-layers', str(args.moe_device_layers)]
+        if args.cache_bytes:
+            command += ['--cache-bytes', str(args.cache_bytes)]
+        if args.gpu_experts:
+            command.append('--gpu-experts')
+        if args.disk_experts:
+            command.append('--disk-experts')
+        if args.ngram_device == 'disk':
+            command.append('--disk-engram')
+        if args.ngram_device == 'cuda':
+            command.append('--gpu-engram')
         if args.fp8_dense:
             command.append('--fp8-dense')
         if args.eager_only:
@@ -120,12 +160,12 @@ def main():
         if args.expert_cache:
             env.update(FT_NUMAS='1', FT_THREADS='2', FASTLLM_DSV41_MOE_CACHE_TRACE='1')
         result = subprocess.run(command, env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300)
         print(result.stdout)
         if result.returncode == 77:
             raise SystemExit(77)
         result.check_returncode()
-        assert 'PASS: synchronous/asynchronous TP verification 1..8, features and rollback match across requests' in result.stdout
+        assert 'PASS: eager verification 1..8, features and rollback match across requests' in result.stdout
         if args.eager_only:
             assert 'decode CUDA graph captured:' not in result.stdout
         else:
@@ -134,8 +174,13 @@ def main():
             for tokens in range(1, 9):
                 assert re.search(r'graph captured:.*tokens=%d\b' % tokens, result.stdout), 'missing graph shape %d' % tokens
                 assert 'graph replay: tokens=%d' % tokens in result.stdout, 'shape %d never replayed' % tokens
+        if args.full_verify or args.expert_cache or args.disk_experts:
+            for tokens in range(2, 9):
+                assert f'full verify graph ready: tokens={tokens},' in result.stdout
+        if not args.eager_only and args.moe_device_layers >= 0:
+            assert 'full decode graph ready:' in result.stdout, 'resident/host decode was not composed'
         assert 'giving up' not in result.stdout and 'graph disabled' not in result.stdout
-        if args.expert_cache:
+        if args.expert_cache and args.tp_size == 1:
             assert re.search(r'V4.1 verify cache:.* [1-9]\d* GPU routes', result.stdout), 'verify never used GPU experts'
 
 

@@ -1,4 +1,5 @@
 #include "glm5_next.h"
+#include "utils/hybrid_moe.h"
 #include "glm5_next_mla_prefill.h"
 #include "glm5_next_dsa.h"
 #include "glm5_next_gguf.h"
@@ -262,17 +263,23 @@ namespace fastllm {
 
         void Glm5NextHcPreNorm(Data &input, Data &fn, Data &scale,
                 Data &base, Data &norm, int hcMult, int sinkhornIters,
-                float eps, float normEps, Data &output, Data &post, Data &comb) {
+                float eps, float normEps, Data &output, Data &post, Data &comb,
+                bool hybrid = false) {
 #ifdef USE_CUDA
             auto *executor = static_cast<Executor*>(GetExecutor());
+            const bool prefill = hybrid && input.dims.size() == 4 && input.dims[1] >= 64;
             if (input.dims.size() == 4 && input.dims[0] == 1 &&
-                input.dims[1] >= 1 && input.dims[1] <= 8 &&
+                input.dims[1] >= 1 && (input.dims[1] <= 8 || prefill) &&
                 input.dims[2] == 4 && input.dims[3] == 4096 &&
                 executor->GetFirstDeviceType() == "cuda") {
                 const auto devices = executor->GetDeviceIds("cuda");
                 for (Data *x : {&input, &fn, &scale, &base, &norm})
                     x->ToDevice(DataDevice::CUDA, devices);
                 FastllmCudaSetDevice(GetPointerDeviceId(input.cudaData));
+#ifndef USE_ROCM
+                if (hybrid && FastllmCudaGlm5NextHybridHcPreNorm(input, fn, scale, base, norm,
+                        hcMult, sinkhornIters, eps, normEps, output, post, comb)) return;
+#endif
                 if (FastllmCudaGlm5NextHcPreNorm(input, fn, scale, base, norm,
                         hcMult, sinkhornIters, eps, normEps, output, post, comb)) return;
             }
@@ -521,6 +528,7 @@ namespace fastllm {
 
     Glm5NextModel::~Glm5NextModel() {
         ShutdownRuntime();
+        hybridDecodeState.reset();
         threadTpState.reset();
 #ifdef USE_CUDA
         prefillPipeline.reset();
@@ -776,6 +784,7 @@ namespace fastllm {
             }
         }
 
+        if (threadTpRank < 0) InitExecutionMode();
         InitThreadTp();
         std::cout
             << "[GLM-5.3] Hybrid text model: 34 KDA + 11 DSA layers, "
@@ -951,6 +960,29 @@ namespace fastllm {
         return result;
     }
 
+    void Glm5NextModel::InitExecutionMode() {
+        std::vector<std::string> placements;
+        const std::string fallback = ((Executor*)GetExecutor())->GetFirstDeviceType();
+        for (int layer = 0; layer < block_cnt; ++layer) {
+            auto main = SelectDeviceFromMap(deviceMap, layer + 1, block_cnt);
+            if (main.empty()) main = fallback;
+            placements.push_back(main);
+            if (!denseMlpLayers[layer]) {
+                const auto moe = SelectMoeDeviceForLayer(layer);
+                placements.push_back(moe.empty() ? main : moe);
+            }
+        }
+        // A zero-layer fixture still has a meaningful embedding/output device.
+        if (placements.empty()) {
+            auto main = SelectDeviceFromMap(deviceMap, 1, 1);
+            placements.push_back(main.empty() ? fallback : main);
+        }
+        const char *requested = std::getenv("FASTLLM_EXECUTION_MODE");
+        executionMode = ResolveExecutionMode(requested, placements);
+        std::printf("[Fastllm] FASTLLM_EXECUTION_MODE=%s -> %s (GLM-5.3)\n",
+            requested ? requested : "auto", ExecutionModeName(executionMode));
+    }
+
     void Glm5NextModel::OnModelWeightsLoaded() {
         const auto &ggufArch = weight.dicts["gguf_architecture"];
         if (ggufArch == "glm5next" || ggufArch == "glm5-next") {
@@ -1099,34 +1131,7 @@ namespace fastllm {
             mtpWeightsReady = true;
         }
         PrepareDiskMoeCache(expertWeights);
-#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
-        {
-            std::vector<FastllmCudaMoeCacheLayer> layers;
-            const int cacheLayers = block_cnt + (mtpEnabled && mtpWeightsReady ? 1 : 0);
-            for (int layer = 0; layer < cacheLayers; ++layer) {
-                const std::string device = SelectMoeDeviceForLayer(std::min(layer, block_cnt - 1));
-                const auto &experts = layer == block_cnt ? mtpExpertWeights : expertWeights[layer];
-                if ((device == "numa" || device.rfind("numa:", 0) == 0) &&
-                    experts.size() >= 4 && experts[2] &&
-                    (experts[2]->dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED ||
-                     experts[2]->dataType == DataType::DATA_GGUF_FORMAT)) {
-                    // A draft layer may use a different GGUF quantization from
-                    // the target. Leave unsupported layers on the ordinary NUMA
-                    // path without disabling the target's dynamic GPU offload.
-                    if (experts[2]->dataType == DataType::DATA_GGUF_FORMAT &&
-                        (!experts[3] || experts[2]->dims.size() != 2 || experts[3]->dims.size() != 2 ||
-                         !FastllmCudaMoeGlm5GGUFCacheSupported(experts[2]->ggmlType, experts[3]->ggmlType,
-                             experts[2]->dims[1], experts[3]->dims[1]))) continue;
-                    layers.push_back({experts.data(), (int)experts.size(),
-                                      false, swigluLimit, true});
-                }
-            }
-            if (!layers.empty()) {
-                FastllmCudaPrepareMoeCache(layers.data(), (int)layers.size(),
-                    [this] { WarmupNumaMoeWeights(); }, true);
-            }
-        }
-#endif
+        if (executionMode == ExecutionMode::Hybrid) PrepareHybridMoeCache();
     }
 
     int Glm5NextModel::GetHistoryCacheSequenceLength(
@@ -1291,6 +1296,7 @@ namespace fastllm {
             return;
         }
         RemoveThreadTpRequest(&context->pastKeyValues);
+        RemoveHybridDecodeRequest(&context->pastKeyValues);
         {
             std::lock_guard<std::mutex> guard(mtpStatesMutex);
             auto it = mtpStates.find(&context->pastKeyValues);
@@ -1831,11 +1837,31 @@ namespace fastllm {
         auto runChunk = [&](Data &chunkInput, int chunkSequence, Data &chunkOutput) {
             Data qProjected, kProjected, vProjected;
             Data gateLowRank, rawGate, rawBetaBfloat16, rawBeta, gateLow;
-            Glm5NextLinearGroup(chunkInput,
-                {&weight[prefix + "q_proj.weight"], &weight[prefix + "k_proj.weight"],
-                 &weight[prefix + "v_proj.weight"], &weight[prefix + "f_a_proj.weight"],
-                 &weight[prefix + "b_proj.weight"], &weight[prefix + "g_a_proj.weight"]},
-                {&qProjected, &kProjected, &vProjected, &gateLowRank, &rawBetaBfloat16, &gateLow});
+            const bool hybridDecode = executionMode == ExecutionMode::Hybrid && !mtpEnabled &&
+                threadTpRank < 0 && batch == 1 && chunkSequence == 1 && replayCapture == nullptr;
+            if (hybridDecode && TryHybridKdaInputProjections(layerIndex, chunkInput,
+                    gateLowRank, rawBetaBfloat16, gateLow)) {
+                // Keep the quantized projections together so they can share
+                // their input quantization; BF16 gates use the hybrid helper.
+                Glm5NextLinearGroup(chunkInput,
+                    {&weight[prefix + "q_proj.weight"], &weight[prefix + "k_proj.weight"],
+                     &weight[prefix + "v_proj.weight"]}, {&qProjected, &kProjected, &vProjected});
+            } else {
+                Glm5NextLinearGroup(chunkInput,
+                    {&weight[prefix + "q_proj.weight"], &weight[prefix + "k_proj.weight"],
+                     &weight[prefix + "v_proj.weight"], &weight[prefix + "f_a_proj.weight"],
+                     &weight[prefix + "b_proj.weight"], &weight[prefix + "g_a_proj.weight"]},
+                    {&qProjected, &kProjected, &vProjected, &gateLowRank, &rawBetaBfloat16, &gateLow});
+            }
+            if (hybridDecode) {
+                Data hybridOutput;
+                if (TryHybridKdaDecode(layerIndex, qProjected, kProjected, vProjected,
+                        gateLowRank, gateLow, rawBetaBfloat16, (*requestCaches[0])[layerIndex], hybridOutput)) {
+                    hybridOutput.Reshape({1, 1, kdaHeads * kdaHeadDim});
+                    Linear(hybridOutput, weight[prefix + "o_proj.weight"], Data(), chunkOutput);
+                    return;
+                }
+            }
             Linear(gateLowRank, weight[prefix + "f_b_proj.weight"], Data(), rawGate);
             ToDataType(rawBetaBfloat16, rawBeta, DataType::FLOAT32);
 
@@ -2004,25 +2030,54 @@ namespace fastllm {
             std::to_string(layerIndex) + ".self_attn.";
 
         Data qResidual, qNormalized, query, compressedKv, latentKv;
-        Glm5NextLinearGroup(input,
-            {&weight[prefix + "q_a_proj.weight"], &weight[prefix + "kv_a_proj_with_mqa.weight"]},
-            {&qResidual, &compressedKv});
-        KimiK3RMSNorm(
-            qResidual, weight[prefix + "q_a_layernorm.weight"],
-            rms_norm_eps, qNormalized);
-        Linear(qNormalized, weight[prefix + "q_b_proj.weight"],
-               Data(), query);
-        ToDataType(query, DataType::BFLOAT16);
-        query.Reshape(
-            {1, sequence, num_attention_heads, qkNopeHeadDim});
-        PermuteSelf(query, {0, 2, 1, 3});
+        auto projectMla = [&](Data &source, Data &qNormalized, Data &query, Data &latentKv) {
+            Glm5NextLinearGroup(source,
+                {&weight[prefix + "q_a_proj.weight"], &weight[prefix + "kv_a_proj_with_mqa.weight"]},
+                {&qResidual, &compressedKv});
+            KimiK3RMSNorm(
+                qResidual, weight[prefix + "q_a_layernorm.weight"],
+                rms_norm_eps, qNormalized);
+            Linear(qNormalized, weight[prefix + "q_b_proj.weight"],
+                   Data(), query);
+            ToDataType(query, DataType::BFLOAT16);
+            query.Reshape(
+                {1, sequence, num_attention_heads, qkNopeHeadDim});
+            PermuteSelf(query, {0, 2, 1, 3});
 
-        KimiK3RMSNorm(
-            compressedKv, weight[prefix + "kv_a_layernorm.weight"],
-            rms_norm_eps, latentKv);
-        compressedKv.FreeSpace();
-        ToDataType(latentKv, DataType::BFLOAT16);
-        latentKv.Reshape({1, sequence, kvLoraRank});
+            KimiK3RMSNorm(
+                compressedKv, weight[prefix + "kv_a_layernorm.weight"],
+                rms_norm_eps, latentKv);
+            compressedKv.FreeSpace();
+            ToDataType(latentKv, DataType::BFLOAT16);
+            latentKv.Reshape({1, sequence, kvLoraRank});
+        };
+#ifdef USE_CUDA
+        glm5_next_detail::DsaProjections decodeProjections;
+        const bool projectedDecode = executionMode == ExecutionMode::Hybrid && threadTpRank < 0 &&
+            batch == 1 && sequence == 1 && indexer == nullptr && UsesDsa() &&
+            !requestCaches[0]->at(layerIndex).second.dims.empty() &&
+            requestCaches[0]->at(layerIndex).second.dims[1] >= indexTopK &&
+            TryHybridMlaProjections(layerIndex, input,
+                {&qNormalized, &query, &latentKv, &decodeProjections.keys, &decodeProjections.gates,
+                 &decodeProjections.query, &decodeProjections.headWeights},
+                [&](Data &fixedInput, std::vector<Data> &out) {
+                    projectMla(fixedInput, out[0], out[1], out[2]);
+                    glm5_next_detail::DsaProjections dsa;
+                    if (!TryHybridDsaProjections(layerIndex, fixedInput, out[0],
+                            dsa.keys, dsa.gates, dsa.query, dsa.headWeights)) {
+                        glm5_next_detail::ProjectDsaKeys(fixedInput, weight, prefix + "indexer.", dsa);
+                        glm5_next_detail::ProjectDsaQueries(fixedInput, out[0], weight, prefix + "indexer.", dsa);
+                    }
+                    glm5_next_detail::RotateAndQuantizeIndexer(dsa.query, out[7], out[5], true);
+                    out[3].CopyFrom(dsa.keys);
+                    out[4].CopyFrom(dsa.gates);
+                    out[6].CopyFrom(dsa.headWeights);
+                });
+        decodeProjections.queryQuantized = projectedDecode;
+#else
+        const bool projectedDecode = false;
+#endif
+        if (!projectedDecode) projectMla(input, qNormalized, query, latentKv);
 
         // GLM-5.3 has qk_rope_head_dim=0. A zero positional component is
         // mathematically neutral and lets the existing (512, 64) paged MLA
@@ -2100,6 +2155,10 @@ namespace fastllm {
 
             Data &dsaIndices = requestIndices[request];
 #ifdef USE_CUDA
+            if (projectedDecode && batch == 1 && rows == 1 &&
+                TryHybridMlaDecode(layerIndex, query, decodeProjections.keys, decodeProjections.gates,
+                    decodeProjections.query, decodeProjections.headWeights, keyWeight, valueWeight,
+                    output, requestCaches)) return;
             if (UsesDsa()) {
                 auto *requestIndexer = indexer;
                 if (requestIndexer == nullptr) {
@@ -2119,7 +2178,8 @@ namespace fastllm {
                 glm5_next_detail::BuildDsaIndices(rowInput, rowNormalized, weight,
                     prefix + "indexer.", latentKvCache.dims[1] - rows, indexTopK,
                     *requestIndexer, dsaIndices, rows == 1 ? &latentKvCache : nullptr,
-                    batch > 1 ? &rowProjections : nullptr);
+                    batch > 1 ? &rowProjections : projectedDecode ? &decodeProjections : nullptr,
+                    executionMode == ExecutionMode::Hybrid);
             }
             if (batch == 1 && dsaIndices.dims.empty() && sequence >= 64 &&
                 FastllmCudaGetLinearExactBatchThreshold() < sequence) {
@@ -2204,11 +2264,13 @@ namespace fastllm {
             if (!dsaIndices.dims.empty()) {
                 glm5_next_detail::SparseLatentAttention(*attentionQuery, latentKvCache,
                     dsaIndices, 1.0f / std::sqrt((float)qkHeadDim), *attentionResult,
-                    dsaBackend == DsaBackend::Auto, rows == 1 ? &keyPeCache : nullptr);
+                    dsaBackend == DsaBackend::Auto, rows == 1 ? &keyPeCache : nullptr,
+                    executionMode == ExecutionMode::Hybrid);
             } else if (UsesDsa() &&
                        !FastllmCudaFlashInferDataTypeSupported(attentionQuery->dataType)) {
                 glm5_next_detail::DenseLatentAttentionFallback(*attentionQuery, latentKvCache,
-                    1.0f / std::sqrt((float)qkHeadDim), *attentionResult);
+                    1.0f / std::sqrt((float)qkHeadDim), *attentionResult,
+                    executionMode == ExecutionMode::Hybrid);
             } else
 #endif
             {
@@ -2379,177 +2441,46 @@ namespace fastllm {
         Linear(gate, downWeight, Data(), output);
     }
 
-    void Glm5NextModel::RunMoe(
-            int layerIndex, Data &input, int sequence, Data &output) {
-        RunMoeWithPrefix(
-            layerIndex,
-            languagePrefix + "layers." + std::to_string(layerIndex) +
-                ".mlp.",
-            expertWeights[layerIndex], expertBiases[layerIndex],
-            input, sequence, output);
-    }
-
     void Glm5NextModel::RunMoeWithPrefix(
             int deviceLayer, const std::string &mlp,
-            std::vector<Data*> &weights,
-            std::vector<Data*> &biases,
+            std::vector<Data*> &weights, std::vector<Data*> &biases,
             Data &input, int sequence, Data &output) {
-        const std::vector<int> outputDims = input.dims;
-        input.Reshape({sequence, embed_dim});
+        if (executionMode == ExecutionMode::Gpu)
+            RunGpuMoeWithPrefix(deviceLayer, mlp, weights, biases, input, sequence, output);
+        else
+            RunHybridMoeWithPrefix(deviceLayer, mlp, weights, biases, input, sequence, output);
+    }
 
-        bool sharedReady = false;
-        auto runShared = [&] {
-            if (sharedReady) return;
-            if (GetCudaSharedExpert() || threadTpRank >= 0) {
-                ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
-            } else {
-                ApplyMoeDeviceMapForLayer(deviceLayer);
-            }
-            RunClampedMlp(input,
-                weight[mlp + "shared_experts.gateup_proj.weight"],
-                weight[mlp + "shared_experts.down_proj.weight"], output);
-            sharedReady = true;
-        };
-#ifdef USE_CUDA
-        const std::string routedDevice = SelectMoeDeviceForLayer(deviceLayer);
-        const bool routedOnNumas = routedDevice == "numa" || routedDevice.rfind("numa:", 0) == 0;
-        const bool shardedRouted = threadTpRank >= 0 && threadTpOwner->shardedMoeLayers[deviceLayer];
-        // Resident TP ranks compute their own intermediate-channel slice.
-        // The caller's FFN AllReduce combines routed and shared partials.
-        if (threadTpRank >= 0 && !shardedRouted) {
-            const bool localNumasBatch = sequence <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH && routedOnNumas;
-            if (!localNumasBatch || threadTpRank != 0) runShared();
-            if (localNumasBatch) {
-                // Publish peer shared-expert completion without draining its
-                // GPU on the host. The owner borrows a separate per-thread
-                // stream; the following AllReduce waits for the owner on CPU.
-                auto &tp = *threadTpOwner;
-                if (threadTpRank != 0)
-                    FastllmCudaEventRecordCurrentThread(tp.moeReady[threadTpRank]);
-                tp.Barrier();
-                if (threadTpRank == 0) {
-                    for (size_t r = 1; r < tp.devices.size(); ++r) {
-                        FastllmCudaSetDevice(tp.devices[r]);
-                        FastllmCudaCurrentThreadStreamWaitEvent(tp.moeReady[r]);
-                    }
-                    FastllmCudaSetDevice(tp.devices[0]);
-                }
-            } else {
-                FastllmCudaSyncCurrentThreadStream();
-                threadTpOwner->Barrier();
-            }
-            if (threadTpRank != 0) {
-                input.Reshape(outputDims);
-                output.Reshape(outputDims);
-                return;
-            }
+    void Glm5NextModel::RunSharedMoe(
+            int deviceLayer, const std::string &mlp, Data &input,
+            Data &output, bool &sharedReady) {
+        if (sharedReady) return;
+        if (GetCudaSharedExpert() || threadTpRank >= 0) {
+            ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
+        } else {
+            ApplyMoeDeviceMapForLayer(deviceLayer);
         }
-#endif
-        const std::vector<int> noDevices;
-        const auto &moeDevices = threadTpRank >= 0 ? threadTpOwner->devices : noDevices;
-        DiskMoeCudaDeviceScope diskDevices(moeDevices);
-#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
-        NumasMoeCudaAssistScope numaDevices(threadTpRank >= 0 ? &moeDevices : nullptr);
-        if (threadTpRank == 0 && routedOnNumas)
-            FastllmCudaPrepareMoeExpertCache(weights.data(), weights.size(), moeDevices);
-#endif
+        RunClampedMlp(input,
+            weight[mlp + "shared_experts.gateup_proj.weight"],
+            weight[mlp + "shared_experts.down_proj.weight"], output);
+        sharedReady = true;
+    }
+
+    void Glm5NextModel::RouteMoe(
+            int deviceLayer, const std::string &mlp, Data &input,
+            Data &routerInput, Data &routerScores, Data &expertIndex, Data &expertScore) {
         ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
-        Data routerInput, routerScores;
-        ToDataType(input, routerInput, DataType::FLOAT32);
-        Linear(routerInput, weight[mlp + "gate.weight"],
-               Data(), routerScores);
-        Sigmoid(routerScores, routerScores);
-        Data expertIndex, expertScore;
+        if (executionMode != ExecutionMode::Hybrid || !TryHybridRouterScores(mlp, input, routerScores)) {
+            ToDataType(input, routerInput, DataType::FLOAT32);
+            Linear(routerInput, weight[mlp + "gate.weight"], Data(), routerScores);
+            Sigmoid(routerScores, routerScores);
+        }
         SelectExpert(
             routerScores, expertIndex, expertScore,
             num_experts_per_tok, norm_topk_prob,
             routed_scaling_factor,
             &weight[mlp + "gate.e_score_correction_bias"]);
 
-        Data routedOutput;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
-        if ((routedDevice == "cuda" || routedDevice.rfind("cuda:", 0) == 0) &&
-            weights.size() >= 4 && weights[2] && weights[2]->dataType == DataType::DATA_GGUF_FORMAT) {
-            runShared();
-            const int previous = FastllmCudaGetDevice();
-            struct RestoreDevice { int device; ~RestoreDevice() { FastllmCudaSetDevice(device); } } restore{previous};
-            const auto &owner = weights[2]->dataDeviceIds;
-            AssertInFastLLM(weights[2]->dataDevice == DataDevice::CUDA && owner.size() == 1,
-                "GLM GGUF resident experts must be loaded on one CUDA device.");
-            // Copy only activations when the MoE owner differs from the dense
-            // rank; the original TP input remains on its rank's device.
-            Data localInput, activation, workspace;
-            Data *routedInput = &input;
-            if (input.dataDevice != DataDevice::CUDA || input.dataDeviceIds != owner) {
-                localInput.CopyFrom(input);
-                localInput.ToDevice(DataDevice::CUDA, owner);
-                routedInput = &localInput;
-            }
-            expertIndex.ToDevice(DataDevice::CUDA, owner);
-            expertScore.ToDevice(DataDevice::CUDA, owner);
-            FastllmCudaSetDevice(owner[0]);
-            AssertInFastLLM(moeAtype == DataType::BFLOAT16 &&
-                FastllmCudaMergeMOEGlm5GGUFResident(*routedInput, activation, workspace,
-                    routedOutput, weights.data(), (int)weights.size(),
-                    static_cast<const int32_t *>(expertIndex.cudaData),
-                    static_cast<const float *>(expertScore.cudaData), num_experts_per_tok, swigluLimit),
-                "Unsupported GLM GGUF resident MoE dtype, quantization or shape.");
-            routedOutput.ToDevice(DataDevice::CUDA, output.dataDeviceIds);
-            FastllmCudaSetDevice(previous);
-            ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
-            AddTo(output, routedOutput);
-            input.Reshape(outputDims);
-            output.Reshape(outputDims);
-            return;
-        }
-#endif
-#if defined(USE_CUDA) && defined(USE_NUMAS)
-#ifndef USE_ROCM
-        if (sequence <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH && input.dataType == DataType::BFLOAT16 &&
-            moeAtype == DataType::BFLOAT16 && routedOnNumas &&
-            FastllmCudaMergeMOEHybridOnDevices(input, expertIndex, expertScore, routedOutput,
-                weights.data(), (int)weights.size(), deviceLayer, moeDevices, runShared)) {
-            ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
-            AddTo(output, routedOutput);
-            input.Reshape(outputDims);
-            output.Reshape(outputDims);
-            return;
-        }
-#endif
-        const bool prefetchNumasSmallBatch =
-            sequence >= 1 &&
-            sequence <= kNumasMoePrefetchMaxRows &&
-            GetCudaSharedExpert() && routedOnNumas &&
-            std::getenv(
-                "FASTLLM_GLM5_DISABLE_NUMAS_MOE_OVERLAP") == nullptr;
-        if (prefetchNumasSmallBatch) {
-            PrefetchNumasMoeDecodeInput(
-                input, expertIndex, expertScore, deviceLayer);
-        }
-#endif
-
-        runShared();
-
-        Data w1, w2, w3, tempInput, tempOutput;
-        Data moeInputTemp, moeOutputTemp;
-#ifdef USE_CUDA
-        if (shardedRouted) ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
-        else
-#endif
-        ApplyMoeDeviceMapForLayer(deviceLayer);
-        MergeMOEBlock(
-            &input, &expertIndex, &expertScore,
-            &weights, &biases,
-            &w1, &w2, &w3, &tempInput, &tempOutput,
-            0.0f, &routedOutput, deviceLayer,
-            input.dataType, moeAtype,
-            &moeInputTemp, &moeOutputTemp,
-            MoeGateSwiglu, false, swigluLimit, true);
-
-        ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
-        AddTo(output, routedOutput);
-        input.Reshape(outputDims);
-        output.Reshape(outputDims);
     }
 
     int Glm5NextModel::Sample(
@@ -2573,6 +2504,8 @@ namespace fastllm {
         Data outputLogits;
         Linear(*lastHidden, OutputHead(),
                Data(), outputLogits);
+        int token;
+        if (TryHybridGreedy(outputLogits, generationConfig, token)) return token;
         ToDataType(outputLogits, DataType::FLOAT32);
         return SampleLogits(outputLogits, generationConfig, lastTokens, logits);
     }
@@ -2706,12 +2639,13 @@ namespace fastllm {
                 continue;
             }
 #ifdef USE_NUMAS
-            if (moeDevice.rfind("numa", 0) == 0 &&
+            HostMoePlacementScope placement(moeDevice == "cpu");
+            if (IsSharedHostMoeDevice(moeDevice) &&
                 CanUseNumasMoeExactSmallBatch(rows)) {
                 continue;
             }
 #ifndef USE_ROCM
-            if (moeDevice.rfind("numa", 0) == 0 && moeAtype == DataType::BFLOAT16 &&
+            if (IsSharedHostMoeDevice(moeDevice) && moeAtype == DataType::BFLOAT16 &&
                 layer < (int)expertWeights.size()) {
                 const auto &experts = expertWeights[layer];
                 // The prepared GGUF hybrid path preserves decode arithmetic
@@ -2979,22 +2913,9 @@ namespace fastllm {
             hiddenStates,
             weight[prefix + "post_attention_layernorm.weight"],
             rms_norm_eps, normalizedFfn);
-#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
-        // Draft layers run outside ForwardLayers. Give their experts the same
-        // frequency policy and measured miss split, closing the step after
-        // readers finish even if the forward throws.
-        struct DraftCache {
-            void *state = nullptr;
-            ~DraftCache() { FastllmCudaEndMoeDecode(state); }
-        };
-        DraftCache draftCache;
-        if (sequence <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH &&
-            normalizedFfn.dataDevice == DataDevice::CUDA && !normalizedFfn.dataDeviceIds.empty()) {
-            FastllmCudaSetDevice(normalizedFfn.dataDeviceIds[0]);
-            draftCache.state = FastllmCudaBeginMoeDecode(
-                mtpExpertWeights.data(), mtpExpertWeights.size(), num_experts_per_tok);
-        }
-#endif
+        // Keep the draft policy alive through its head and every early return.
+        auto draftCache = executionMode == ExecutionMode::Hybrid
+            ? BeginHybridDraftMoe(normalizedFfn, sequence) : HybridMoeDecodeStep{};
         RunMoeWithPrefix(
             block_cnt - 1, prefix + "mlp.",
             mtpExpertWeights, mtpExpertBiases,
@@ -3687,6 +3608,9 @@ namespace fastllm {
             const GenerationConfig &generationConfig,
             const LastTokensManager &lastTokens,
             std::vector<float> *logits, int &outputToken) {
+        if (executionMode == ExecutionMode::Hybrid)
+            return TryForwardHybridChunkedPrefill(inputIds, attentionMask, pastKeyValues,
+                generationConfig, lastTokens, logits, outputToken);
         if (threadTpState) return false;
         (void)positionIds; // This model derives causal positions from its caches.
 #ifdef USE_CUDA
@@ -3822,118 +3746,82 @@ namespace fastllm {
             const std::vector<std::vector<std::pair<Data, Data>>*> &requestCaches,
             std::vector<KdaReplayCapture> *kdaReplay,
             std::vector<Glm5NextIndexerCache> *indexer) {
-        const int sequence = hiddenStates.dims[1];
-        const int batch = (int)requestCaches.size();
-        AssertInFastLLM(batch == 1 || (batch == sequence &&
-            kdaReplay == nullptr && indexer == nullptr),
-            "GLM-5.3 batched layers require one decode token per request.");
-        Data hiddenStatesTemp;
-        Data *current = &hiddenStates;
-        Data *next = &hiddenStatesTemp;
-#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
-        // A layer-partitioned model owns one cache on each GPU. Advance each
-        // cache once per decode/verify batch and close it on every exit.
-        struct DecodeCaches {
-            std::map<int, void *> states;
-            ~DecodeCaches() {
-                for (const auto &state : states) FastllmCudaEndMoeDecode(state.second);
-            }
-        } decodeCaches;
-        const bool frequencyDecode = sequence <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH;
-#endif
-        for (int layer = firstLayer; layer < endLayer; layer++) {
-            ApplyDeviceMap(deviceMap, layer + 1, block_cnt);
-            const std::string prefix = languagePrefix + "layers." +
-                std::to_string(layer) + ".";
+        if (executionMode == ExecutionMode::Gpu)
+            ForwardGpuLayers(hiddenStates, firstLayer, endLayer, requestCaches, kdaReplay, indexer);
+        else
+            ForwardHybridLayers(hiddenStates, firstLayer, endLayer, requestCaches, kdaReplay, indexer);
+    }
 
-            auto runAttention = [&](Data &input, Data &output) {
-                Data normalizedAttention, attentionPost, attentionComb;
-                Glm5NextHcPreNorm(
-                    input, weight[prefix + "hc_attn_fn"],
-                    weight[prefix + "hc_attn_scale"],
-                    weight[prefix + "hc_attn_base"],
-                    weight[prefix + "input_layernorm.weight"], hcMult,
-                    hcSinkhornIters, hcEps, rms_norm_eps,
-                    normalizedAttention, attentionPost, attentionComb);
-                Data attentionOutput;
-                if (kdaLayers[layer]) {
-                    RunKdaAttention(layer, normalizedAttention, sequence, requestCaches,
-                        attentionOutput, kdaReplay == nullptr ? nullptr : &(*kdaReplay)[layer]);
-                } else if (batch > 1 && useCompressedMla) {
-                    RunCompressedMlaAttention(layer, normalizedAttention, sequence,
-                                              requestCaches, attentionOutput);
-                } else if (batch > 1) {
-                    // The optional expanded-cache backend retains its existing
-                    // request-local attention implementation.
-                    for (int row = 0; row < batch; ++row) {
-                        Data rowInput, rowOutput;
-                        ViewGlm5NextRows(normalizedAttention, row, 1, rowInput);
-                        RunSparseAttention(layer, rowInput, 1, *requestCaches[row], rowOutput);
-                        AppendGlm5NextRows(attentionOutput, rowOutput, batch);
-                    }
-                } else {
-                    RunSparseAttention(layer, normalizedAttention, sequence,
-                        *requestCaches[0], attentionOutput,
-                        indexer == nullptr ? nullptr : &(*indexer)[layer]);
-                }
-                ThreadTpAllReduce(attentionOutput);
-                DeepSeekV4HcPost(attentionOutput, input, attentionPost, attentionComb, output);
-            };
-#ifdef USE_CUDA
-            if (threadTpRank >= 0 && sequence == 1 && batch == 1 && kdaLayers[layer] &&
-                kdaReplay == nullptr && threadTpOwner->activeGraphs) {
-                Data graphOutput;
-                threadTpOwner->RunKdaGraph(threadTpRank, layer, *current, graphOutput, runAttention);
-                next->CopyFrom(graphOutput);
-            } else
-#endif
-            {
-                runAttention(*current, *next);
-            }
-            std::swap(current, next);
-
-            Data normalizedFfn, ffnPost, ffnComb;
+    void Glm5NextModel::RunAttentionBlock(
+            int layer, const std::string &prefix, Data &input, Data &output,
+            const std::vector<std::vector<std::pair<Data, Data>>*> &requestCaches,
+            std::vector<KdaReplayCapture> *kdaReplay,
+            std::vector<Glm5NextIndexerCache> *indexer) {
+        const int sequence = input.dims[1];
+        const int batch = requestCaches.size();
+        auto runAttention = [&](Data &input, Data &output) {
+            Data normalizedAttention, attentionPost, attentionComb;
             Glm5NextHcPreNorm(
-                *current, weight[prefix + "hc_ffn_fn"],
-                weight[prefix + "hc_ffn_scale"],
-                weight[prefix + "hc_ffn_base"],
-                weight[prefix + "post_attention_layernorm.weight"], hcMult,
+                input, weight[prefix + "hc_attn_fn"],
+                weight[prefix + "hc_attn_scale"],
+                weight[prefix + "hc_attn_base"],
+                weight[prefix + "input_layernorm.weight"], hcMult,
                 hcSinkhornIters, hcEps, rms_norm_eps,
-                normalizedFfn, ffnPost, ffnComb);
-            Data ffnOutput;
-            if (denseMlpLayers[layer]) {
-                RunClampedMlp(
-                    normalizedFfn,
-                    weight[prefix + "mlp.gateup_proj.weight"],
-                    weight[prefix + "mlp.down_proj.weight"],
-                    ffnOutput);
-            } else {
-#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
-                auto &experts = expertWeights[layer];
-                if (threadTpRank <= 0 && frequencyDecode && normalizedFfn.dataDevice == DataDevice::CUDA &&
-                    !normalizedFfn.dataDeviceIds.empty() && experts.size() >= 4 && experts[2] &&
-                    (experts[2]->dataType == DataType::DATA_GGUF_FORMAT ||
-                     experts[2]->dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED)) {
-                    const int device = normalizedFfn.dataDeviceIds[0];
-                    if (decodeCaches.states.count(device) == 0) {
-                        FastllmCudaSetDevice(device);
-                        if (void *state = FastllmCudaBeginMoeDecode(
-                                experts.data(), experts.size(), num_experts_per_tok,
-                                threadTpRank >= 0 ? &threadTpOwner->devices : nullptr)) {
-                            decodeCaches.states.emplace(device, state);
-                        }
-                    }
+                normalizedAttention, attentionPost, attentionComb, executionMode == ExecutionMode::Hybrid);
+            Data attentionOutput;
+            if (kdaLayers[layer]) {
+                RunKdaAttention(layer, normalizedAttention, sequence, requestCaches,
+                    attentionOutput, kdaReplay == nullptr ? nullptr : &(*kdaReplay)[layer]);
+            } else if (batch > 1 && useCompressedMla) {
+                RunCompressedMlaAttention(layer, normalizedAttention, sequence,
+                                          requestCaches, attentionOutput);
+            } else if (batch > 1) {
+                // The optional expanded-cache backend retains its existing
+                // request-local attention implementation.
+                for (int row = 0; row < batch; ++row) {
+                    Data rowInput, rowOutput;
+                    ViewGlm5NextRows(normalizedAttention, row, 1, rowInput);
+                    RunSparseAttention(layer, rowInput, 1, *requestCaches[row], rowOutput);
+                    AppendGlm5NextRows(attentionOutput, rowOutput, batch);
                 }
-#endif
-                RunMoe(layer, normalizedFfn, sequence, ffnOutput);
+            } else {
+                RunSparseAttention(layer, normalizedAttention, sequence,
+                    *requestCaches[0], attentionOutput,
+                    indexer == nullptr ? nullptr : &(*indexer)[layer]);
             }
-            ThreadTpAllReduce(ffnOutput);
-            DeepSeekV4HcPost(
-                ffnOutput, *current, ffnPost, ffnComb, *next);
-            std::swap(current, next);
+            ThreadTpAllReduce(attentionOutput);
+            DeepSeekV4HcPost(attentionOutput, input, attentionPost, attentionComb, output);
+        };
+#ifdef USE_CUDA
+        if (threadTpRank >= 0 && sequence == 1 && batch == 1 && kdaLayers[layer] &&
+            kdaReplay == nullptr && threadTpOwner->activeGraphs) {
+            Data graphOutput;
+            threadTpOwner->RunKdaGraph(threadTpRank, layer, input, graphOutput, runAttention);
+            output.CopyFrom(graphOutput);
+        } else
+#endif
+        {
+            runAttention(input, output);
         }
-        // Each layer swaps twice, so the final residual remains in the
-        // caller-owned buffer. No tensor ownership crosses a worker boundary.
+    }
+
+    void Glm5NextModel::PrepareFfnBlock(
+            const std::string &prefix, Data &input, Data &normalizedFfn,
+            Data &ffnPost, Data &ffnComb) {
+        Glm5NextHcPreNorm(
+            input, weight[prefix + "hc_ffn_fn"],
+            weight[prefix + "hc_ffn_scale"],
+            weight[prefix + "hc_ffn_base"],
+            weight[prefix + "post_attention_layernorm.weight"], hcMult,
+            hcSinkhornIters, hcEps, rms_norm_eps,
+            normalizedFfn, ffnPost, ffnComb, executionMode == ExecutionMode::Hybrid);
+    }
+
+    void Glm5NextModel::FinishFfnBlock(
+            Data &ffnOutput, Data &input, Data &ffnPost, Data &ffnComb, Data &output) {
+        ThreadTpAllReduce(ffnOutput);
+        DeepSeekV4HcPost(
+            ffnOutput, input, ffnPost, ffnComb, output);
     }
 
     int Glm5NextModel::ForwardOutput(
@@ -3948,10 +3836,12 @@ namespace fastllm {
 
         ApplyDeviceMap(deviceMap, block_cnt, block_cnt);
         Data collapsed, finalHidden;
-        Glm5NextHcMean(hiddenStates, collapsed);
-        KimiK3RMSNorm(
-            collapsed, weight[languagePrefix + "norm.weight"],
-            rms_norm_eps, finalHidden);
+        if (!TryHybridOutputNorm(hiddenStates, finalHidden)) {
+            Glm5NextHcMean(hiddenStates, collapsed);
+            KimiK3RMSNorm(
+                collapsed, weight[languagePrefix + "norm.weight"],
+                rms_norm_eps, finalHidden);
+        }
         if (targetHiddenStates != nullptr) {
             targetHiddenStates->CopyFrom(finalHidden);
         }

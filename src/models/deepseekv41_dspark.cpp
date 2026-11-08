@@ -32,16 +32,30 @@
 
 #include "baseblock.h"
 #include "executor.h"
+#ifdef USE_NUMAS
+#include "devices/numas/numasdevice.h"
+#endif
 #include "utils.h"
 #include "utils/prefix_cache_logging.h"
+#include "utils/hybrid_moe.h"
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+#include "devices/cuda/fastllm-cuda-moe-policy.h"
+#endif
 #include "json11.hpp"
 
 #ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
+#include "fastllm-cuda-graph-workspace.h"
+#include "devices/cuda/fastllm-cuda-dspark.h"
+#include "devices/cuda/fastllm-draft-head.cuh"
+#include "devices/cuda/fastllm-fp8-auxiliary.h"
+#include "devices/cuda/fastllm-v41-decode.cuh"
+#include "devices/cuda/naive-n05-cuda.cuh"
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #endif
 
 #include <algorithm>
+#include "devices/disk/diskdevice.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -49,12 +63,230 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <exception>
 #include <limits>
 #include <mutex>
 #include <sstream>
 
 namespace fastllm {
+    // Per-request inputs and outputs have stable addresses. Temporary tensors
+    // created while capturing are owned by the graph allocator until teardown.
+    struct DeepSeekV41DsparkWorkspace {
+        int block = 0, width = 0;
+        bool disabled = false, parallelExperts = true, deviceInputs = false, parallelAttention = false;
+        bool sampledMarkov = false;
+        float temperature = 1.0f;
+        int topK = 0;
+        float topP = 1.0f;
+        std::vector<int> devices;
+        std::vector<void*> cachePointers;
+        Data input, preMix, indices, position, headHidden, normalized, logits;
+        Data markovTokens, markovValues, markovIndices, markovEmbeds;
+        Data samplingWorkspace;
+        std::shared_ptr<void> markovWorkspace;
+        // The graph optimizer may run shared and routed branches concurrently.
+        // Their scratch must remain disjoint throughout every replay.
+        struct SharedExpertWorkspace {
+            Data output, gateup, activated, floatOutput;
+        };
+        std::vector<SharedExpertWorkspace> sharedExperts;
+        struct RoutedExpertWorkspace {
+            Data input, index, score, output;
+            void *graph = nullptr, *exec = nullptr;
+        };
+        std::vector<RoutedExpertWorkspace> routedExperts;
+        std::vector<void *> moeHandles;
+        bool hybridExperts = false;
+        std::unique_ptr<DiskMoeV41Graph> diskExperts;
+        // Resolve immutable packed weights during warmup and keep them alive
+        // until ClearGraphs has destroyed every graph referencing them.
+        std::map<int, Data> packedQkvWeights;
+        std::map<int, std::shared_ptr<void>> attentionTp;
+#ifdef USE_CUDA
+        std::vector<void*> graphs, execs, starts, ends, reserved;
+        void *replayReady = nullptr;
+        void ClearGraphs() {
+            const int original = FastllmCudaGetDevice();
+            for (size_t i = 0; i < devices.size(); ++i) {
+                FastllmCudaSetDevice(devices[i]);
+                if (i < execs.size() && execs[i]) {
+                    FastllmCudaSyncDevice(devices[i]);
+                    FastllmCudaGraphExecDestroy(execs[i]);
+                }
+                if (i < graphs.size() && graphs[i]) FastllmCudaGraphDestroy(graphs[i]);
+                if (i < starts.size() && starts[i]) FastllmCudaEventDestroy(starts[i]);
+                if (i < ends.size() && ends[i]) FastllmCudaEventDestroy(ends[i]);
+            }
+            if (replayReady) {
+                FastllmCudaSetDevice(devices.front());
+                FastllmCudaEventDestroy(replayReady);
+                replayReady = nullptr;
+            }
+            // Parent executables must die before their native child buffers.
+            for (size_t i = 0; i < routedExperts.size(); ++i) {
+                FastllmCudaSetDevice(devices.front());
+                if (routedExperts[i].exec) FastllmCudaGraphExecDestroy(routedExperts[i].exec);
+                if (i < moeHandles.size()) FastllmCudaReleaseNativeMoeFullGraph(moeHandles[i]);
+            }
+            diskExperts.reset();
+            routedExperts.clear(); moeHandles.clear();
+            FastllmCudaGraphMemoryPoolRelease(reserved);
+            graphs.clear(); execs.clear(); starts.clear(); ends.clear(); reserved.clear();
+            FastllmCudaSetDevice(original);
+        }
+        ~DeepSeekV41DsparkWorkspace() { ClearGraphs(); }
+#endif
+    };
+
     namespace {
+#ifdef USE_CUDA
+        thread_local bool dsparkCapturing = false;
+
+        bool DsRunDraftGraph(DeepSeekV41DsparkWorkspace &state, const std::function<void()> &body) {
+            const int root = state.devices.front();
+            auto launch = [&]() {
+                if (state.devices.size() > 1) {
+                    const auto replay = [&] {
+                        std::vector<int> ok(state.devices.size(), 0);
+                        FastllmCudaSetDevice(root);
+                        if (!state.replayReady) state.replayReady = FastllmCudaEventCreate();
+                        // The caller has updated draft context and input metadata.
+                        // Join that producer before replay, then drain only the
+                        // graph streams, leaving target cache admissions running.
+                        FastllmCudaEventRecordCurrentThread(state.replayReady);
+                        auto runRank = [&](int rank, int) {
+                            FastllmCudaCurrentThreadStreamWaitEvent(state.replayReady);
+                            ok[rank] = rank == 0 && !state.moeHandles.empty()
+                                ? FastllmCudaLaunchNativeMoeFullGraph(state.execs[rank],
+                                    state.moeHandles.data(), int(state.moeHandles.size()))
+                                : FastllmCudaGraphLaunch(state.execs[rank]);
+                        };
+                        const bool queued = MultiCudaRunDeviceCallbacksEnqueueOnly(state.devices, runRank);
+                        const bool dispatched = queued
+                            ? MultiCudaSynchronizeDeviceCallbacks(state.devices)
+                            : MultiCudaRunDeviceCallbacks(state.devices, runRank);
+                        return dispatched && std::all_of(ok.begin(), ok.end(), [](int v) { return v != 0; });
+                    };
+                    AssertInFastLLM(state.diskExperts ? state.diskExperts->Launch(replay) : replay(),
+                                    "DeepSeekV41 DSpark graph launch failed.");
+                } else {
+                    FastllmCudaSetDevice(root);
+                    const auto replay = [&] {
+                        return state.moeHandles.empty() ? FastllmCudaGraphLaunch(state.execs.front()) :
+                            FastllmCudaLaunchNativeMoeFullGraph(state.execs.front(), state.moeHandles.data(),
+                                                              int(state.moeHandles.size()));
+                    };
+                    AssertInFastLLM(state.diskExperts ? state.diskExperts->Launch(replay) : replay(),
+                                    "DeepSeekV41 DSpark graph launch failed.");
+                }
+                FastllmCudaSetDevice(root);
+            };
+            if (!state.execs.empty()) { launch(); return true; }
+            if (state.disabled) return false;
+            body(); // Resolve weights, collective buffers and all kernel workspaces.
+            if (state.disabled) return true; // Warmup already produced valid eager outputs.
+            const int count = state.devices.size();
+            std::vector<size_t> allocations;
+            {
+                // The backbone remains root-owned with TP attention/head too.
+                // Record its temporary allocations after persistent weights are
+                // ready: eager reuse does not provision every captured address.
+                FastllmCudaAllocationRecorder record(&allocations);
+                body();
+            }
+            if (state.disabled) return true;
+            {
+                FastllmCudaSetDevice(root);
+                FastllmCudaSyncDevice(root);
+                if (!FastllmCudaReserveGraphWorkspace(allocations)) {
+                    state.disabled = true;
+                    fprintf(stderr, "[Fastllm] DSpark graph workspace unavailable; using eager.\n");
+                    return true; // Warmup has already produced the requested outputs.
+                }
+            }
+            state.graphs.assign(count, nullptr); state.execs.assign(count, nullptr);
+            state.starts.assign(count, nullptr); state.ends.assign(count, nullptr);
+            bool ok = true;
+            for (int i = 0; i < count; ++i) {
+                FastllmCudaSetDevice(state.devices[i]);
+                FastllmCudaSyncDevice(state.devices[i]);
+                ok = FastllmCudaGraphPrepareCaptureDevice() && ok;
+                state.starts[i] = FastllmCudaEventCreate();
+                state.ends[i] = FastllmCudaEventCreate();
+                ok = state.starts[i] && state.ends[i] && ok;
+            }
+            const bool pool = ok && FastllmCudaGraphMemoryPoolBegin();
+            ok = pool;
+            int begun = 0;
+            bool joined = false;
+            std::exception_ptr error;
+            if (pool) {
+                FastllmCudaClearThreadError();
+                for (int device : state.devices) {
+                    FastllmCudaSetDevice(device);
+                    if (!FastllmCudaGraphBeginCapture()) { ok = false; break; }
+                    ++begun;
+                }
+                if (ok && count > 1) {
+                    for (int i = 0; i < count; ++i) {
+                        FastllmCudaSetDevice(state.devices[i]);
+                        FastllmCudaEventRecordCurrentThread(state.starts[i]);
+                    }
+                    joined = MultiCudaGraphWorkersWaitEvents(state.devices, state.starts);
+                    ok = joined;
+                }
+                if (ok) {
+                    FastllmCudaSetDevice(root);
+                    dsparkCapturing = true;
+                    try { body(); } catch (...) { error = std::current_exception(); }
+                    dsparkCapturing = false;
+                    ok = !error && !state.disabled && !FastllmCudaGetThreadError() && !FastllmCudaGetGraphError();
+                }
+                if (joined) {
+                    ok = MultiCudaGraphWorkersRecordEvents(state.devices, state.ends) && ok;
+                    for (int i = 0; i < count; ++i) {
+                        FastllmCudaSetDevice(state.devices[i]);
+                        FastllmCudaCurrentThreadStreamWaitEvent(state.ends[i]);
+                    }
+                }
+                for (int i = 0; i < begun; ++i) {
+                    FastllmCudaSetDevice(state.devices[i]);
+                    ok = FastllmCudaGraphEndCapture(&state.graphs[i]) && ok;
+                }
+                ok = FastllmCudaGraphMemoryPoolEnd(state.reserved) && ok;
+                if (ok) for (int i = 0; i < count && ok; ++i) {
+                    FastllmCudaSetDevice(state.devices[i]);
+                    // Only the root core graph contains parallel expert regions.
+                    if (i == 0 && state.parallelExperts && !state.sharedExperts.empty()) {
+                        const int parallel = FastllmCudaGraphOptimizeParallelRegions(state.graphs[i]);
+                        if (parallel == FASTLLM_CUDA_GRAPH_RECAPTURE_WITHOUT_PARALLEL_MARKERS) {
+                            // Allocation nodes cannot be rewritten. Capture a
+                            // serial graph instead, retaining the graph speedup.
+                            state.ClearGraphs();
+                            state.parallelExperts = false;
+                            FastllmCudaSetDevice(root);
+                            return DsRunDraftGraph(state, body);
+                        }
+                        ok = parallel >= 0;
+                    }
+                    if (ok) ok = FastllmCudaGraphInstantiate(state.graphs[i], &state.execs[i]);
+                }
+            }
+            FastllmCudaSetDevice(root);
+            if (!ok) {
+                const std::string reason = FastllmCudaGraphLastError();
+                state.ClearGraphs(); state.disabled = true;
+                FastllmCudaClearLastError(); FastllmCudaClearThreadError(); FastllmCudaClearGraphError();
+                if (error) std::rethrow_exception(error);
+                fprintf(stderr, "[Fastllm] DeepSeekV41 DSpark graph capture failed (%s); using eager.\n", reason.c_str());
+                return false;
+            }
+            launch();
+            return true;
+        }
+#endif
+
         // ---- 与 deepseekv41.cpp 中同名的算子薄封装。那些封装位于匿名命名空间，
         // ---- 跨文件不可复用，这里按同样的参数重新封装一份（只是 Executor::Run 的转发）。
 
@@ -71,6 +303,15 @@ namespace fastllm {
             std::transform(v.begin(), v.end(), v.begin(), ::tolower);
             return v == "1" || v == "on" || v == "true" || v == "yes";
         }
+
+#ifdef USE_CUDA
+        bool DsDraftGraphEnabled() {
+            const auto &env = GetFastllmEnv();
+            return env.cudaGraph && !env.cudaSync && !env.printProfile &&
+                std::getenv("FASTLLM_DSV41_DUMP_DIR") == nullptr &&
+                !DsEnvFlag("FASTLLM_DSV41_REFERENCE_MATH") && !DsEnvFlag("FASTLLM_DSV41_LEGACY_ROTARY");
+        }
+#endif
 
         float DsEnvFloat(const char *name, float fallback) {
             const char *value = std::getenv(name);
@@ -118,6 +359,71 @@ namespace fastllm {
                 {"post", &post}, {"comb", &comb}, {"output", &output}}, {}, {});
         }
 
+#ifdef USE_CUDA
+        bool DsFusedHcEnabled() {
+            return !DsEnvFlag("FASTLLM_DSV41_REFERENCE_MATH") &&
+                !DsEnvFlag("FASTLLM_DSV41_LEGACY_HCMIX") &&
+                !DsEnvFlag("FASTLLM_DSV41_LEGACY_HCMIX_DECODE") &&
+                !DsEnvFlag("FASTLLM_DSV41_DISABLE_HCPRENORM");
+        }
+#endif
+
+        void DsHcApplyPreNorm(const Data &input, const Data &pre, Data &normWeight,
+                             float eps, Data &scratch, Data &output, bool retainHidden = false) {
+#ifdef USE_CUDA
+            if (DsFusedHcEnabled() &&
+                FastllmCudaDeepSeekV41HcPreNorm(input, pre, normWeight, eps, output)) {
+                // Confidence consumes the pre-normalization BF16 hidden state.
+                // The fused norm only writes output; materialize it on demand.
+                if (retainHidden) DsHcApplyPre(input, pre, scratch);
+                return;
+            }
+#endif
+            DsHcApplyPre(input, pre, scratch);
+            DsRMSNormBF16(scratch, normWeight, eps, output);
+        }
+
+        // Normalized output is always produced; return whether its quantized copy is ready.
+        bool DsHcMixPreNorm(const Data &input, const Data &previousPre,
+                           Data &fn, Data &scale, Data &base, Data &normWeight,
+                           int hcMult, int iters, float mixEps, float normEps,
+                           Data &pre, Data &post, Data &comb, Data &scratch, Data &output,
+                           Data *quantizedOutput = nullptr) {
+#ifdef USE_CUDA
+            if (DsFusedHcEnabled() && hcMult == 4 &&
+                FastllmCudaDeepSeekV41HcMixPreNorm(input, previousPre, fn, scale, base, normWeight,
+                    iters, mixEps, normEps, pre, post, comb, output, quantizedOutput))
+                return quantizedOutput != nullptr;
+#endif
+            DsHcMix(input, fn, scale, base, hcMult, iters, mixEps, normEps, pre, post, comb);
+            DsHcApplyPreNorm(input, previousPre, normWeight, normEps, scratch, output);
+            return false;
+        }
+
+#ifdef USE_CUDA
+        bool DsHcPostMixPreNorm(const Data &input, const Data &residual,
+                const Data &previousPre, const Data &previousPost, const Data &previousComb,
+                Data &fn, Data &scale, Data &base, Data &normWeight,
+                int hcMult, int iters, float mixEps, float normEps,
+                Data &hidden, Data &pre, Data &post, Data &comb, Data &output) {
+            if (!DsFusedHcEnabled() || hcMult != 4 || residual.dataDevice != DataDevice::CUDA ||
+                residual.multiDeviceData || residual.dims.size() != 4 || residual.dims[0] <= 0 ||
+                residual.dims[1] <= 0 || residual.dataType != DataType::BFLOAT16 ||
+                residual.dataDeviceIds != std::vector<int>{FastllmCudaGetDevice()}) return false;
+            const int64_t tokens = (int64_t)residual.dims[0] * residual.dims[1];
+            const int d = residual.dims[3];
+            if (tokens < 2 || tokens > 8 || d < 4096 || d > 8192 || d % 1024 ||
+                (d > 6144 && tokens <= 6)) return false;
+            for (Data *w : {&fn, &scale, &base, &normWeight}) {
+                if (w->multiDeviceData || w->dataType != DataType::FLOAT32) return false;
+                w->ToDevice(DataDevice::CUDA, residual.dataDeviceIds, true);
+            }
+            return FastllmCudaDeepSeekV41HcPostMixPreNorm(input, residual, previousPre,
+                previousPost, previousComb, fn, scale, base, normWeight,
+                iters, mixEps, normEps, hidden, pre, post, comb, output);
+        }
+#endif
+
         struct DsRopeParams {
             int ropeDim;
             float base;
@@ -127,12 +433,241 @@ namespace fastllm {
             int betaSlow;
         };
 
+#ifdef USE_CUDA
+        struct DsAttentionTpWeights {
+            Data wq, woA, woB;
+            std::vector<int> devices;
+        };
+
+        struct DsAttentionTpWorkspace {
+            struct Rank {
+                Data packet, query, table, attention, woA, partial, floatSum, sink;
+            };
+            std::shared_ptr<DsAttentionTpWeights> weights;
+            std::vector<std::unique_ptr<Rank>> ranks;
+            std::vector<std::vector<int>> inputShapes;
+            std::vector<int> devices;
+            std::vector<size_t> offsets;
+            int bytes = 0;
+            bool ready = false;
+        };
+
+        bool DsParallelAttention(const std::vector<int> &devices, Data &queryInput, Data &kv,
+                                 const Data &window, Data &indices, Data &position, Data &wq, Data &woA,
+                                 Data &woB, Data &sink, int heads, int groups, int oRank,
+                                 const DsRopeParams &rope, int startPos, float scale,
+                                 std::shared_ptr<void> &weightCache, std::shared_ptr<void> &cache,
+                                 Data &output) {
+            const int count = (int)devices.size();
+            if (count < 2 || groups <= 0 || groups % count || heads <= 0 || heads % groups || oRank <= 0 ||
+                heads / count > 128 || rope.ropeDim < 2 || rope.ropeDim > 128 || rope.ropeDim % 2 ||
+                queryInput.dataType != DataType::BFLOAT16 || queryInput.dims.size() != 3 ||
+                queryInput.dims[0] != 1 || queryInput.dims[1] < 2 || queryInput.dims[1] > 8 ||
+                kv.dataType != DataType::BFLOAT16 || window.dataType != DataType::BFLOAT16 ||
+                indices.dataType != DataType::INT32 || position.dataType != DataType::INT32 ||
+                wq.dataType != DataType::FP8_E4M3 || woB.dataType != DataType::FP8_E4M3 ||
+                woA.dataType != DataType::BFLOAT16 || sink.dataType != DataType::FLOAT32 ||
+                wq.multiDeviceData || woA.multiDeviceData || woB.multiDeviceData || sink.multiDeviceData ||
+                wq.dims.size() != 2 || woA.dims.size() != 2 || woB.dims.size() != 2 ||
+                kv.dims != std::vector<int>({1, queryInput.dims[1], 512}) || window.dims.size() != 3 ||
+                window.dims[0] != 1 || window.dims[1] < 1 || window.dims[1] > 1024 || window.dims[2] != 512 ||
+                indices.dims.size() != 3 || indices.dims[0] != 1 || indices.dims[1] != queryInput.dims[1] ||
+                wq.dims != std::vector<int>({heads * 512, queryInput.dims[2]}) ||
+                woA.dims != std::vector<int>({groups * oRank, heads / groups * 512}) ||
+                woB.dims[1] != groups * oRank || sink.Count(0) != (uint64_t)heads || position.Count(0) < 1 ||
+                DsEnvFlag("FASTLLM_DSV41_REFERENCE_MATH") || DsEnvFlag("FASTLLM_DSV41_DISABLE_FAKE_QUANT") ||
+                DsEnvFlag("FASTLLM_DISABLE_NCCL"))
+                return false;
+            // Warmup copies raw checkpoint storage; unsupported/lazy layouts
+            // must fall back before any weight or activation is changed.
+            for (const Data *x : {&wq, &woA, &woB, &sink}) {
+                if (x->dataDevice == DataDevice::CPU ? !x->cpuData
+                                                     : x->dataDevice != DataDevice::CUDA || !x->cudaData)
+                    return false;
+            }
+            const Data *sources[] = {&queryInput, &kv, &window, &indices, &position};
+            for (const Data *x : sources) {
+                if (x->dataDevice != DataDevice::CUDA || !x->cudaData || x->multiDeviceData ||
+                    x->dataDeviceIds != std::vector<int>{devices.front()} ||
+                    x->strides.size() != x->dims.size())
+                    return false;
+                uint64_t stride = 1;
+                for (int axis = (int)x->dims.size() - 1; axis >= 0; --axis) {
+                    if (x->strides[axis] != stride) return false;
+                    stride *= x->dims[axis];
+                }
+            }
+            const int rows = queryInput.dims[1], inner = queryInput.dims[2];
+            const int localHeads = heads / count, localGroups = groups / count;
+            if (!FastllmCudaCanUseMarlinBFloat16FP8(wq, rows, inner, heads * 512) ||
+                !FastllmCudaCanUseMarlinBFloat16FP8(woB, rows, groups * oRank, woB.dims[0]) ||
+                (localGroups * oRank) % 64)
+                return false;
+            auto alloc = [](Data &x, DataType type, const std::vector<int> &dims, int device) {
+                x.dataType = type;
+                x.UpdateUnitSize();
+                x.Resize(dims);
+                x.ToDevice(DataDevice::CUDA, {device}, false);
+                x.Allocate();
+            };
+            if (!cache) {
+                if (FastllmCudaGraphIsCapturingFast()) return false;
+                auto w = std::make_shared<DsAttentionTpWorkspace>();
+                cache = w;
+                w->devices = devices;
+                auto weights = std::static_pointer_cast<DsAttentionTpWeights>(weightCache);
+                if (weights && weights->devices != devices) weights.reset();
+                if (!weights) {
+                    weights = std::make_shared<DsAttentionTpWeights>();
+                    weights->devices = devices;
+                    std::vector<int> mutableDevices = devices;
+                    auto split = [&](Data &source, Data &target, int axis) {
+                        target.CopyFrom(source);
+                        // Split owns its source buffer; stage the immutable clone before peer copies.
+                        target.ToDevice(DataDevice::CPU);
+                        target.blockM = source.blockM;
+                        target.blockK = source.blockK;
+                        target.scales = source.scales;
+                        target.isModelWeight = true;
+                        DivisionScheme ranges;
+                        const int width = source.dims[axis] / count;
+                        for (int i = 0; i < count; ++i)
+                            ranges[devices[i]].push_back({i * width, (i + 1) * width});
+                        Data bias;
+                        return SplitMultiCudaWeight(target, bias, mutableDevices, ranges, axis, true);
+                    };
+                    if (!FastllmInitNccl(devices) || !split(wq, weights->wq, 0) ||
+                        !split(woA, weights->woA, 0) || !split(woB, weights->woB, 1))
+                        return false;
+                    weightCache = weights;
+                }
+                w->weights = std::move(weights);
+                w->inputShapes = {queryInput.dims, kv.dims, window.dims, indices.dims, position.dims};
+                size_t bytes = 0;
+                for (size_t size : {queryInput.GetBytes(), kv.GetBytes(), window.GetBytes(),
+                                    indices.GetBytes(), sizeof(int32_t)}) {
+                    w->offsets.push_back(bytes);
+                    bytes = (bytes + size + 255) & ~size_t(255);
+                }
+                if (bytes > size_t(std::numeric_limits<int>::max())) return false;
+                w->bytes = (int)bytes;
+                sink.ToDevice(DataDevice::CUDA, {devices.front()}, true);
+                bool supported = true;
+                for (int i = 0; i < count; ++i) {
+                    const int device = devices[i];
+                    FastllmCudaSetDevice(device);
+                    auto r = std::make_unique<DsAttentionTpWorkspace::Rank>();
+                    alloc(r->packet, DataType::INT8, {w->bytes}, device);
+                    alloc(r->query, DataType::BFLOAT16, {1, rows, localHeads, 512}, device);
+                    alloc(r->partial, DataType::BFLOAT16, {1, rows, woB.dims[0]}, device);
+                    alloc(r->floatSum, DataType::FLOAT32, r->partial.dims, device);
+                    alloc(r->sink, DataType::FLOAT32, {localHeads}, device);
+                    FastllmCudaMemcpyBetweenDevices(device, r->sink.cudaData, devices.front(),
+                                                    (char *)sink.cudaData + i * localHeads * sizeof(float),
+                                                    localHeads * sizeof(float));
+                    supported =
+                        supported &&
+                        FastllmCudaCanUseMarlinBFloat16FP8(*w->weights->wq.multiDeviceDatas.at(device), rows,
+                                                           inner, localHeads * 512) &&
+                        FastllmCudaCanUseMarlinBFloat16FP8(*w->weights->woB.multiDeviceDatas.at(device), rows,
+                                                           localGroups * oRank, woB.dims[0]);
+                    w->ranks.push_back(std::move(r));
+                }
+                FastllmCudaSetDevice(devices.front());
+                w->ready = supported;
+            }
+            auto &w = *std::static_pointer_cast<DsAttentionTpWorkspace>(cache);
+            if (!w.ready || w.devices != devices ||
+                w.inputShapes != std::vector<std::vector<int>>{queryInput.dims, kv.dims, window.dims,
+                                                               indices.dims, position.dims})
+                return false;
+            FastllmCudaSetDevice(devices.front());
+            for (int i = 0; i < 5; ++i)
+                FastllmCudaCopyFromDeviceToDevice((char *)w.ranks[0]->packet.cudaData + w.offsets[i],
+                                                  sources[i]->cudaData,
+                                                  i == 4 ? sizeof(int32_t) : sources[i]->GetBytes());
+            struct DispatchScope {
+                bool async = MultiCudaSetPersistentAsyncDispatch(true);
+                bool ordered = MultiCudaSetWorkerOrderedCapture(false);
+                ~DispatchScope() {
+                    MultiCudaSetWorkerOrderedCapture(ordered);
+                    MultiCudaSetPersistentAsyncDispatch(async);
+                }
+            } scope;
+            const bool dispatched = MultiCudaRunDeviceCallbacks(devices, [&](int rank, int device) {
+                auto &r = *w.ranks[rank];
+                FastllmNcclBroadcast(r.packet.cudaData, w.bytes, DataType::INT8, devices.front(), device);
+                // Non-owning stack views only describe the packed inputs. Wq_b
+                // consumes its raw pointer directly; no temporary heap owners.
+                auto data = [&](int i) { return (char *)r.packet.cudaData + w.offsets[i]; };
+                Data localKv(DataType::BFLOAT16, kv.dims, DataDevice::CUDA, data(1));
+                Data localWindow(DataType::BFLOAT16, window.dims, DataDevice::CUDA, data(2));
+                Data localIndices(DataType::INT32, indices.dims, DataDevice::CUDA, data(3));
+                for (Data *view : {&localKv, &localWindow, &localIndices})
+                    view->dataDeviceIds = {device};
+                const int *pos = (const int *)((char *)r.packet.cudaData + w.offsets[4]);
+                AssertInFastLLM(FastllmCudaTryMarlinBFloat16MatMulFP8E4M3(
+                                    data(0), *w.weights->wq.multiDeviceDatas.at(device), r.query.cudaData,
+                                    rows, inner, localHeads * 512),
+                                "Draft TP Wq_b failed.");
+                AssertInFastLLM(FastllmCudaDeepSeekV41DraftRotaryTable(
+                                    r.query, localKv, localWindow, rope.ropeDim, rope.base, startPos,
+                                    rope.originalSeqLen, rope.factor, rope.betaFast, rope.betaSlow, pos,
+                                    r.table),
+                                "Draft TP rotary failed.");
+                AssertInFastLLM(FastllmCudaDeepSeekV41SparseAttention(r.query, localKv, nullptr, &r.table,
+                                                                      &localIndices, r.sink, 1, 0, scale,
+                                                                      r.attention),
+                                "Draft TP attention failed.");
+                AssertInFastLLM(
+                    FastllmCudaDeepSeekV41RotaryQuantPosition(r.attention, rope.ropeDim, rope.base, startPos,
+                                                              1, true, rope.originalSeqLen, rope.factor,
+                                                              rope.betaFast, rope.betaSlow, 0, 512, 32, pos),
+                    "Draft TP inverse rotary failed.");
+                AssertInFastLLM(FastllmCudaDeepSeekV4WoA(r.attention,
+                                                         *w.weights->woA.multiDeviceDatas.at(device),
+                                                         localGroups, oRank, r.woA),
+                                "Draft TP WoA failed.");
+                AssertInFastLLM(FastllmCudaTryMarlinBFloat16MatMulFP8E4M3(
+                                    r.woA.cudaData, *w.weights->woB.multiDeviceDatas.at(device),
+                                    r.partial.cudaData, rows, localGroups * oRank, woB.dims[0]),
+                                "Draft TP Wo_b failed.");
+                const int elements = rows * woB.dims[0];
+                // Match row-parallel BF16 output: local GEMM rounds once,
+                // reduction accumulates in FP32, then rounds its final sum.
+                if (!FastllmCudaCustomAllReduce(r.partial.cudaData, r.partial.cudaData, elements,
+                                                DataType::BFLOAT16, device)) {
+                    AssertInFastLLM(FastllmBF16ToFloat(r.partial.cudaData, r.floatSum.cudaData, elements),
+                                    "Draft TP cast failed.");
+                    FastllmNcclAllReduceNoCustom(r.floatSum.cudaData, r.floatSum.cudaData, elements,
+                                                 DataType::FLOAT32, device);
+                    AssertInFastLLM(FastllmFloatToBF16(r.floatSum.cudaData, r.partial.cudaData, elements),
+                                    "Draft TP cast failed.");
+                }
+            });
+            AssertInFastLLM(dispatched && !FastllmCudaGetThreadError(), "Draft TP dispatch failed.");
+            FastllmCudaSetDevice(devices.front());
+            output.CopyFrom(w.ranks[0]->partial);
+            return true;
+        }
+#endif
+
         void DsRotaryQuant(Data &x, const DsRopeParams &rope, int startPos, int posStep,
-                           bool inverse, int quantMode, int quantBlock, int quantDim = -1) {
+                           bool inverse, int quantMode, int quantBlock, int quantDim = -1,
+                           const int *devicePosition = nullptr) {
             static const bool disableFakeQuant = DsEnvFlag("FASTLLM_DSV41_DISABLE_FAKE_QUANT");
             if (disableFakeQuant) {
                 quantMode = 0;
             }
+#ifdef USE_CUDA
+            if (devicePosition) {
+                AssertInFastLLM(FastllmCudaDeepSeekV41RotaryQuantPosition(x, rope.ropeDim, rope.base,
+                    startPos, posStep, inverse, rope.originalSeqLen, rope.factor, rope.betaFast, rope.betaSlow,
+                    quantMode, quantDim > 0 ? quantDim : x.dims.back(), quantBlock, devicePosition),
+                    "DeepSeekV41 DSpark dynamic rotary rejected input.");
+                return;
+            }
+#endif
             IntDict ints = {
                 {"ropeDim", rope.ropeDim}, {"startPos", startPos}, {"posStep", posStep},
                 {"inverse", inverse ? 1 : 0}, {"originalSeqLen", rope.originalSeqLen},
@@ -164,10 +699,10 @@ namespace fastllm {
                              {{"windowSize", windowSize}, {"startPos", startPos}});
         }
 
-        void DsWindowStore(const Data &chunkKV, Data &ring, int startPos, int windowSize) {
+        void DsWindowStore(const Data &chunkKV, Data &ring, int startPos, int windowSize, int rowCount = -1) {
             DsExecutor().Run("DeepSeekV41WindowStore", {
                 {"chunk", (Data*)&chunkKV}, {"ring", &ring}
-            }, {}, {{"startPos", startPos}, {"windowSize", windowSize}});
+            }, {}, {{"startPos", startPos}, {"windowSize", windowSize}, {"rowCount", rowCount}});
         }
 
         float DsSoftplus(float x) {
@@ -657,6 +1192,18 @@ namespace fastllm {
 
     // ==================== 参数与权重 ====================
 
+    std::string DeepSeekV41Model::SelectSpecialWeightDevice(const std::string &name, int layerId) const {
+        // Preserve target shared/dense placement before applying draft-only overrides.
+        const std::string device = DeepSeekV4Model::SelectSpecialWeightDevice(name, layerId);
+        // External GGUF MXFP4 is converted to the native compact layout once.
+        // It cannot be lazily read as native FP4 directly from the GGUF file.
+        if (name.compare(0, 4, "mtp.") == 0 && weight.dicts.count("dspark_external_gguf") &&
+            (device == "disk" || device.compare(0, 5, "disk:") == 0)) {
+            return GetFastllmEnv().activateNuma ? "numa" : "cpu";
+        }
+        return device;
+    }
+
     void DeepSeekV41Model::InitDsparkParams() {
         v41DsparkTokens = std::max(0, DsEnvInt("FASTLLM_DSPARK_TOKENS", 0));
         v41DsparkBlockSize = 0;
@@ -768,7 +1315,7 @@ namespace fastllm {
         fflush(stdout);
     }
 
-    void DeepSeekV41Model::ApplyDsparkDevice() {
+    void DeepSeekV41Model::ApplyDsparkDevice(bool targetComplete) {
         if (v41DsparkTpDevices.empty()) {
             ApplyDeviceMap(this->deviceMap, block_cnt, block_cnt);
             return;
@@ -778,10 +1325,8 @@ namespace fastllm {
         // Leave the CUDA executor's device list empty: TP worker kernels use
         // their own current device when moving rank-local weights to CUDA.
 #ifdef USE_CUDA
-        if (DsExecutor().GetFirstDeviceType() == "multicuda") {
-            // Finish both caller streams before crossing into the single-GPU
-            // draft path or gathering logits on the first rank.
-            for (int device : v41DsparkTpDevices) FastllmCudaSyncDevice(device);
+        if (DsExecutor().GetFirstDeviceType() == "multicuda" && !dsparkCapturing && !targetComplete) {
+            FastllmCudaSyncDevice(v41DsparkTpDevices.front());
         }
 #endif
         DsExecutor().SetFirstDevice("cuda");
@@ -790,23 +1335,74 @@ namespace fastllm {
 #endif
     }
 
-    void DeepSeekV41Model::DsparkProjectHead(Data &input, Data &output) {
+    void DeepSeekV41Model::DsparkEmbedInput(const Data &inputIds, Data &hiddenStates) {
+        Data &embedding = weight["embed.weight"];
+        // Target prefill has placed CUDA embeddings on the first PP stage.
+        // Query there and transfer only selected rows before expanding HC.
+        // CPU/GGUF lookups and single-device/TP drafts need no device switch.
+        const bool ppCudaEmbedding = v41DsparkTpDevices.empty() && deviceMap.size() > 1 &&
+                                     embedding.dataDevice == DataDevice::CUDA;
+        if (ppCudaEmbedding) {
+            ApplyDeviceMap(this->deviceMap, 1, block_cnt);
+        }
+        Data embedOut;
+        Embedding(inputIds, embedding, embedOut);
+        ToDataType(embedOut, DataType::BFLOAT16);
+        if (ppCudaEmbedding) {
+            ApplyDsparkDevice();
+        }
+        embedOut.Reshape({1, static_cast<int>(inputIds.Count(0)), 1, embed_dim});
+        Repeat(embedOut, 2, hc_mult, hiddenStates);
+    }
+
+    void DeepSeekV41Model::DsparkProjectHead(Data &input, Data &output, bool persistent, bool sharded) {
+        if (sharded && !v41DsparkTpDevices.empty())
+            ApplyDeviceMap(this->deviceMap, block_cnt, block_cnt);
+        if (v41DsparkTpDevices.empty() && TryBFloat16HeadLinear(input, output)) return;
+#ifdef USE_CUDA
+        if (persistent && !sharded && input.dataType == DataType::BFLOAT16 && !v41DsparkTpDevices.empty() &&
+            !quantizedLinearNames.count("head.weight")) {
+            ApplyDsparkDevice();
+            FastllmMultiCudaSetDevice(v41DsparkTpDevices);
+            if (MultiCudaLinearOutputGatherPersistent(input, weight["head.weight"], output,
+                                                     v41DsparkHeadWorkspace)) return;
+        }
+#endif
+        Data floatInput;
+        Data *headInput = &input;
+        if (weight["head.weight"].dataType == DataType::FLOAT32 && input.dataType != DataType::FLOAT32) {
+            ToDataType(input, floatInput, DataType::FLOAT32);
+            headInput = &floatInput;
+        }
         if (v41DsparkTpDevices.empty()) {
-            LinearWithActivationQuant(input, "head.weight", output);
+            LinearWithActivationQuant(*headInput, "head.weight", output);
             return;
         }
-        ApplyDeviceMap(this->deviceMap, block_cnt, block_cnt);
+        if (!sharded) ApplyDeviceMap(this->deviceMap, block_cnt, block_cnt);
         Data quantized;
-        Data *source = &input;
+        Data *source = headInput;
         if (quantizedLinearNames.count("head.weight")) {
             DsExecutor().Run("DeepSeekV41QuantizeActivation",
                 {{"input", &input}, {"output", &quantized}}, {}, {});
             source = &quantized;
         }
+        if (sharded) {
+            // Preserve the same casts and quantization as the gathered draft head,
+            // while keeping the target executor and vocabulary layout for capture.
+            Linear(*source, weight["head.weight"], *GetEmptyData(), output);
+            return;
+        }
         // Quantization and target operators can leave another rank current.
         // Drain their streams and allocate the gather destination on rank 0.
         ApplyDsparkDevice();
         ApplyDeviceMap(this->deviceMap, block_cnt, block_cnt);
+#ifdef USE_CUDA
+        if (persistent && MultiCudaLinearOutputGatherPersistent(*source, weight["head.weight"], output,
+                                                  v41DsparkHeadWorkspace)) {
+            ApplyDsparkDevice();
+            return;
+        }
+#endif
         // Keep the vocabulary shards intact and gather complete logits on the
         // first GPU, as in Qwen's draft output-gather linear path.
         DsExecutor().Run("Linear",
@@ -890,11 +1486,6 @@ namespace fastllm {
 #else
             return false;
 #endif
-        }
-        // 图文请求的 span 只在 prefill 出现，decode 与纯文本相同，但 gate.bias_vl
-        // 与 Engram 掩码的处理只覆盖 prefill，这里保守地关闭投机。
-        if (state.pendingMultimodal != nullptr || !state.imageSpans.empty()) {
-            return false;
         }
         return true;
     }
@@ -1187,7 +1778,18 @@ namespace fastllm {
             std::vector<std::pair<Data*, Data*> > &samplingPastKeyValues,
             bool allowSpeculate) {
         const int numSegments = (int)segments.size();
-        if (!v41DsparkEnabled || inputEmbeds != nullptr || imageMask != nullptr) {
+        if (!v41DsparkEnabled || numSegments > 1) {
+            // Batched verification is not implemented. Do not produce proposals
+            // that the next batch cannot consume, or capture draft features that
+            // would prevent ordinary decode from replaying its full graph.
+            // ForwardBatch has already drained accepted pending tokens. Drop the
+            // remaining draft state: after returning to a single request its
+            // window must start at the new target position, as on a cache hit.
+            if (v41DsparkEnabled) for (auto &seg : segments) {
+                AssertInFastLLM(!seg.state->dspark || seg.state->dspark->pending.empty(),
+                    "DeepSeekV41 DSpark: drain accepted tokens before a batched forward.");
+                seg.state->dspark.reset();
+            }
             std::vector<int> plain = ForwardSegments(segments, inputIds, inputEmbeds, imageMask,
                                                      generationConfigs, lastTokens, retLogits,
                                                      samplingPastKeyValues);
@@ -1216,8 +1818,27 @@ namespace fastllm {
         int drafts = 0;
         const int startPos = numSegments == 1 ? segments[0].startPos : 0;
         const int seqlen = numSegments == 1 ? segments[0].seqlen : 0;
-        if (allowSpeculate && numSegments == 1 && active[0] && seqlen == 1 && startPos > 0) {
+        // Capture visual prefill hidden states for the draft window, but only
+        // verify proposals on ordinary text positions. Image masks and embeddings
+        // must retain their original row count through the target forward.
+        const bool textOnly = inputEmbeds == nullptr && imageMask == nullptr;
+        if (allowSpeculate && textOnly && numSegments == 1 && active[0] && seqlen == 1 && startPos > 0) {
             drafts = DsparkBuildVerifyInput(*segments[0].state, inputIds, startPos, verifyIds, draftTokens);
+            const GenerationConfig &config = generationConfigs[0];
+            if (config.output_token_limit > 0 && config.input_token_length > 0) {
+                // The anchor at startPos has already been emitted. Verification
+                // returns accepted drafts plus one correction/bonus token; never
+                // commit inputs beyond what the scheduler is allowed to emit.
+                // Otherwise max_tokens can leave KV ahead of allTokens and make
+                // the completed request ineligible for a prefix snapshot.
+                const int emitted = startPos - config.input_token_length + 1;
+                const int maxDrafts = std::max(0, config.output_token_limit - emitted - 1);
+                if (drafts > maxDrafts) {
+                    drafts = maxDrafts;
+                    draftTokens.resize(drafts);
+                    verifyIds.Resize({1, drafts + 1});
+                }
+            }
             if (drafts > 0) {
                 idsPtr = &verifyIds;
                 segments[0].seqlen = 1 + drafts;
@@ -1233,7 +1854,7 @@ namespace fastllm {
         }
 
         const double forwardStart = DsTick();
-        std::vector<int> ret = ForwardSegments(segments, *idsPtr, nullptr, nullptr, generationConfigs,
+        std::vector<int> ret = ForwardSegments(segments, *idsPtr, inputEmbeds, imageMask, generationConfigs,
                                                lastTokens, retLogits, samplingPastKeyValues);
         const double forwardMs = DsElapsed(forwardStart);
         // 单请求单 token 的普通前向：与校验前向对照，差值就是多校验 N 个候选的边际代价
@@ -1278,7 +1899,8 @@ namespace fastllm {
                 continue;
             }
             // prefill 分块的中间结果不是真正的下一个 token，这时只更新滑窗、不生成候选
-            const int anchor = segments[i].seqlen == 1 && (int)ret.size() > i ? ret[i] : -1;
+            const int anchor = allowSpeculate && !isIntermediateChunkedPrefill && textOnly &&
+                segments[i].seqlen == 1 && (int)ret.size() > i ? ret[i] : -1;
             DsparkDebugDumpState(*segments[i].state, "plain");
             DsparkAdvance(*segments[i].state, scratches[i], segments[i].startPos,
                           segments[i].startPos + segments[i].seqlen, anchor, generationConfigs[i]);
@@ -1293,26 +1915,87 @@ namespace fastllm {
                                               int startPos, int accept, int forwarded) {
         AssertInFastLLM(accept >= 1 && accept <= forwarded,
                         "DeepSeekV41 DSpark: invalid accepted prefix length.");
+        if (v41AttentionDP > 1) {
+            CommitAttentionParallel(state, scratch, startPos, accept, forwarded);
+            state.totalLen = startPos + accept;
+            if ((int)state.engramHistory.size() > state.totalLen) state.engramHistory.resize(state.totalLen);
+            return;
+        }
         ApplyDeviceMap(this->deviceMap, block_cnt, block_cnt);
         const int newLen = startPos + accept;
-        // Rejected suffixes require temporary prefix copies. Keep every copy
-        // alive until the whole commit completes, rather than synchronizing
-        // both ranks after each layer's WindowStore.
-        std::vector<Data> acceptedRows(accept < forwarded ? block_cnt : 0);
+        bool batchedWindows = false, batchedTails = false;
 #ifdef USE_CUDA
         ScopedTpDispatch commitDispatch(v41DsparkTpDevices.size() > 1, v41DsparkTpDevices);
+        if (scratch.commitKV) {
+            scratch.commitKV(accept);
+            batchedWindows = batchedTails = true;
+        } else if (v41DsparkTpDevices.size() > 1 && startPos >= 0 && window_size > 0 && accept <= window_size) {
+            std::vector<MultiCudaReplicatedCopyRange> ranges;
+            ranges.reserve(block_cnt * 4);
+            bool valid = true;
+            for (int layer = 0; layer < block_cnt; ++layer) {
+                if (layer >= (int)scratch.windowKV.size() || scratch.windowKV[layer].dims.size() != 3)
+                    continue;
+                const Data &input = scratch.windowKV[layer];
+                Data &ring = state.layers[layer].windowKV;
+                if (input.dims[0] != 1 || input.dims[1] < accept || input.dims[2] <= 0 ||
+                    ring.dims != std::vector<int>({1, window_size, input.dims[2]}) ||
+                    ring.dataType != input.dataType) {
+                    valid = false;
+                    break;
+                }
+                const size_t rowBytes = (size_t)input.dims[2] * input.unitSize;
+                const int offset = startPos % window_size;
+                const int first = std::min(accept, window_size - offset);
+                ranges.push_back({&ring, &input, offset * rowBytes, 0, first * rowBytes});
+                if (first < accept)
+                    ranges.push_back({&ring, &input, 0, first * rowBytes, (accept - first) * rowBytes});
+            }
+            const bool validWindows = valid;
+            const size_t windowRanges = ranges.size();
+            // Window rows and compressor tails are independent rank-local
+            // writes. Prepare all tails before one shared worker dispatch.
+            for (int layer = 0; valid && layer < block_cnt; ++layer) {
+                if (!isKvSource[layer] || compress_ratios[layer] <= 0) continue;
+                const int total = scratch.prevRawTail[layer] + accept;
+                const int rem = total % compress_ratios[layer];
+                if (rem == 0) continue;
+                auto prepareTail = [&](Data &source, Data &tail) {
+                    MultiCudaReplicatedCopyRange range;
+                    if (!MultiCudaPrepareReplicatedRowCopy(tail, source, total - rem, rem,
+                            v41DsparkTpDevices, range)) return false;
+                    ranges.push_back(range);
+                    return true;
+                };
+                auto &cache = state.layers[layer];
+                valid = layer < (int)scratch.rawKV.size() &&
+                    prepareTail(scratch.rawKV[layer], cache.rawTailKV);
+                if (valid && compress_ratios[layer] > 1)
+                    valid = layer < (int)scratch.rawScore.size() &&
+                        prepareTail(scratch.rawScore[layer], cache.rawTailScore);
+            }
+            if (valid)
+                batchedWindows = batchedTails = MultiCudaCopyReplicatedRanges(ranges, v41DsparkTpDevices);
+            // An unsupported tail must not turn the already supported window
+            // batch back into one dispatch per layer.
+            if (!batchedWindows && validWindows) {
+                ranges.resize(windowRanges);
+                batchedWindows = MultiCudaCopyReplicatedRanges(ranges, v41DsparkTpDevices);
+            }
+        }
 #endif
+        const bool pipelineCommit = v41DsparkTpDevices.empty() &&
+            deviceMap.size() > 1;
         for (int layer = 0; layer < block_cnt; layer++) {
+            // Eager fallback and partially captured PP stages retain local KV.
+            if (pipelineCommit && !scratch.commitKV) ApplyDeviceMap(deviceMap, layer + 1, block_cnt);
             DeepSeekV41LayerCache &cache = state.layers[layer];
             // 1) 滑窗环形缓冲：只写入被接受的行
-            if (layer < (int)scratch.windowKV.size() && scratch.windowKV[layer].dims.size() == 3) {
-                if (accept == forwarded) {
-                    DsWindowStore(scratch.windowKV[layer], cache.windowKV, startPos, window_size);
-                } else {
-                    Data &rows = acceptedRows[layer];
-                    Split(scratch.windowKV[layer], 1, 0, accept, rows);
-                    DsWindowStore(rows, cache.windowKV, startPos, window_size);
-                }
+            if (!batchedWindows && layer < (int)scratch.windowKV.size() &&
+                scratch.windowKV[layer].dims.size() == 3) {
+                // Read the accepted prefix directly from each rank's scratch.
+                // Split would collapse replicas and broadcast them again.
+                DsWindowStore(scratch.windowKV[layer], cache.windowKV, startPos, window_size, accept);
             }
             cache.totalLen = newLen;
             // 2) 压缩 KV / indexer key：截断行数并重建 rawTail
@@ -1341,19 +2024,47 @@ namespace fastllm {
                 }
             }
             cache.rawTail = rem;
-            if (rem > 0) {
+#ifdef USE_CUDA
+            if (rem > 0 && scratch.commitKV) {
+                // Full graph reserve already owns enough storage; the commit
+                // kernel writes the prefix without changing its allocation.
+                for (Data *tail : {&cache.rawTailKV, &cache.rawTailScore}) {
+                    auto dims = tail->dims;
+                    dims[1] = rem;
+                    if (tail->dims != dims) tail->Resize(dims);
+                    tail->tpGlobalDims = dims;
+                    for (auto &local : tail->multiDeviceDatas)
+                        if (local.second->dims != dims) local.second->Resize(dims);
+                }
+            }
+#endif
+            if (rem > 0 && !batchedTails) {
                 AssertInFastLLM(scratch.rawKV[layer].dims.size() == 3 &&
                                 scratch.rawKV[layer].dims[1] >= total,
                                 "DeepSeekV41 DSpark: the compressor rollback buffer is too short.");
-                Split(scratch.rawKV[layer], 1, total - rem, total, cache.rawTailKV);
-                if (ratio > 1) {
-                    Split(scratch.rawScore[layer], 1, total - rem, total, cache.rawTailScore);
-                }
+                auto copyTail = [&](Data &source, Data &tail) {
+#ifdef USE_CUDA
+                    // Keep rank-local cache storage: ordinary Split collapses
+                    // replicas to root and the next reserve broadcasts them back.
+                    if (MultiCudaCopyReplicatedRows(tail, source, total - rem, rem,
+                                                     v41DsparkTpDevices)) return;
+#endif
+                    Split(source, 1, total - rem, total, tail);
+                };
+                copyTail(scratch.rawKV[layer], cache.rawTailKV);
+                if (ratio > 1) copyTail(scratch.rawScore[layer], cache.rawTailScore);
             }
             AssertInFastLLM(cache.compressedBlocks == newLen / ratio,
                             "DeepSeekV41 DSpark: compressed cache rollback is inconsistent at layer " +
                             std::to_string(layer));
         }
+#ifdef USE_CUDA
+        // The successful batch only uses dedicated worker streams. Join their
+        // completion events once; all cache writes still finish before return.
+        // Fallback operators retain the existing full-device lifetime barrier.
+        if (batchedWindows && batchedTails && MultiCudaSynchronizeDeviceCallbacks(v41DsparkTpDevices))
+            commitDispatch.MarkDeviceWorkComplete();
+#endif
         state.totalLen = newLen;
         if (!engram_layer_ids.empty() && (int)state.engramHistory.size() > newLen) {
             state.engramHistory.resize(newLen);
@@ -1391,24 +2102,38 @@ namespace fastllm {
         }
 
         const double advanceStart = DsTick();
-        ApplyDsparkDevice();
+        // Full verification joins every rank before sampling, and prefix
+        // commit joins its worker streams before returning. The target's
+        // hidden states are ready; do not also wait for cache admissions.
+        ApplyDsparkDevice(bool(scratch.commitKV));
 
         // 1) main_x = main_norm(main_proj(cat(mean_hc(h_37), mean_hc(h_38), mean_hc(h_39))))
         Data combined, tmp;
+        std::vector<const Data *> inputs;
+        inputs.reserve(scratch.mainHidden.size());
         for (size_t k = 0; k < scratch.mainHidden.size(); k++) {
-            Data localHidden;
-            Data *hidden = &scratch.mainHidden[k];
+            const Data *hidden = &scratch.mainHidden[k];
 #ifdef USE_CUDA
             if (hidden->multiDeviceData) {
                 // Replicated tensors only carry shape metadata at the root.
-                // Read an actual rank buffer before entering the draft path.
-                AssertInFastLLM(MultiCudaCopyReplicaToCpu(localHidden, *hidden, v41DsparkTpDevices),
+                // The draft runs on the first rank, so consume that replica
+                // directly instead of staging it through host memory.
+                auto it = hidden->multiDeviceDatas.find(v41DsparkTpDevices.front());
+                AssertInFastLLM(it != hidden->multiDeviceDatas.end() && it->second != nullptr &&
+                                it->second->cudaData != nullptr,
                                 "DeepSeekV41 DSpark: cannot read the target TP hidden state.");
-                // A bare {0} selects the bool overload and disables the upload.
-                localHidden.ToDevice(DataDevice::CUDA, std::vector<int>{v41DsparkTpDevices.front()});
-                hidden = &localHidden;
+                hidden = it->second;
             }
 #endif
+            inputs.push_back(hidden);
+        }
+#ifdef USE_CUDA
+        const bool joinedOnDevice = FastllmCudaNaiveDraftConcat(inputs, rows, combined);
+#else
+        const bool joinedOnDevice = false;
+#endif
+        if (!joinedOnDevice) for (size_t k = 0; k < inputs.size(); ++k) {
+            const Data *hidden = inputs[k];
             Data part;
             if (rows == hidden->dims[1]) {
                 part.CopyFrom(*hidden);
@@ -1422,26 +2147,71 @@ namespace fastllm {
                 combined.CopyFrom(tmp);
             }
         }
-        const std::string stage0 = "mtp.0";
-        Data mainProj, mainX;
-        // Decoding FP8 weights to the startup dtype does not remove the
-        // checkpoint's block-32 activation quantization requirement.
-        LinearWithActivationQuant(combined, stage0 + ".main_proj.weight", mainProj);
-        DsRMSNormBF16(mainProj, weight[stage0 + ".main_norm.weight"], rms_norm_eps, mainX);
-        mainX.Reshape({1, rows, embed_dim});
-
-        // 2) 每个草稿层用自己的 wkv / kv_norm 把 main_x 写进滑窗环形缓冲
-        DsRopeParams windowRope = {qk_rope_head_dim, rope_base, 0, rope_factor,
-                                   rope_scaling_beta_fast, rope_scaling_beta_slow};
-        for (int stage = 0; stage < v41DsparkLayers; stage++) {
-            const std::string pre = "mtp." + std::to_string(stage);
-            Data kv;
-            LinearWithActivationQuant(mainX, pre + ".attn.wkv.weight", kv);
-            DsRMSNormBF16(kv, weight[pre + ".attn.kv_norm.weight"], rms_norm_eps, kv);
-            kv.Reshape({1, rows, head_dim_full});
-            DsRotaryQuant(kv, windowRope, startPos, 1, false, 1, 32);
-            DsWindowStore(kv, dspark.layers[stage].windowKV, startPos, window_size);
+        DeepSeekV41DsparkWorkspace *contextState = nullptr;
+#ifdef USE_CUDA
+        std::unique_lock<std::mutex> contextLock(v41CudaGraphMutex, std::defer_lock);
+        std::vector<void*> caches;
+        bool cacheReady = true;
+        for (auto &layer : dspark.layers) {
+            caches.push_back(layer.windowKV.cudaData);
+            cacheReady &= layer.windowKV.dataDevice == DataDevice::CUDA && layer.windowKV.cudaData;
         }
+        if (DsDraftGraphEnabled() && rows <= v41DsparkBlockSize + 1 && cacheReady &&
+            combined.dataDevice == DataDevice::CUDA && contextLock.try_lock()) {
+            auto &slot = dspark.contextWorkspaces[rows];
+            const std::vector<int> devices{v41DsparkTpDevices.empty() ? FastllmCudaGetDevice() : v41DsparkTpDevices.front()};
+            if (slot && (slot->devices != devices || slot->cachePointers != caches)) slot.reset();
+            if (!slot) {
+                slot = std::make_shared<DeepSeekV41DsparkWorkspace>();
+                slot->devices = devices; slot->cachePointers = caches;
+            }
+            if (!slot->disabled) {
+                contextState = slot.get(); contextState->input.CopyFrom(combined);
+                Data &position = contextState->position;
+                if (position.dims.empty()) {
+                    position.dataType = DataType::INT32; position.UpdateUnitSize(); position.Resize({1});
+                    position.ToDevice(DataDevice::CUDA, devices, false); position.Allocate();
+                }
+                FastllmCudaCopyFromHostToDevice(position.cudaData, &startPos, sizeof(int));
+            }
+        }
+#endif
+        auto contextBody = [&]() {
+            Data &contextInput = contextState ? contextState->input : combined;
+            const int *devicePosition = contextState ? (const int*)contextState->position.cudaData : nullptr;
+            const std::string stage0 = "mtp.0";
+            Data mainProj, mainX;
+            // Decoding FP8 weights to the startup dtype does not remove the
+            // checkpoint's block-32 activation quantization requirement.
+            LinearWithActivationQuant(contextInput, stage0 + ".main_proj.weight", mainProj);
+            DsRMSNormBF16(mainProj, weight[stage0 + ".main_norm.weight"], rms_norm_eps, mainX);
+            mainX.Reshape({1, rows, embed_dim});
+
+            // 2) 每个草稿层用自己的 wkv / kv_norm 把 main_x 写进滑窗环形缓冲
+            DsRopeParams windowRope = {qk_rope_head_dim, rope_base, 0, rope_factor,
+                                       rope_scaling_beta_fast, rope_scaling_beta_slow};
+            for (int stage = 0; stage < v41DsparkLayers; stage++) {
+                const std::string pre = "mtp." + std::to_string(stage);
+                Data kv;
+                LinearWithActivationQuant(mainX, pre + ".attn.wkv.weight", kv);
+                DsRMSNormBF16(kv, weight[pre + ".attn.kv_norm.weight"], rms_norm_eps, kv);
+                kv.Reshape({1, rows, head_dim_full});
+                DsRotaryQuant(kv, windowRope, startPos, 1, false, 1, 32, -1, devicePosition);
+#ifdef USE_CUDA
+                if (devicePosition) {
+                    AssertInFastLLM(FastllmCudaDeepSeekV41WindowStorePosition(kv, dspark.layers[stage].windowKV,
+                        startPos, window_size, devicePosition), "DeepSeekV41 DSpark dynamic window store failed.");
+                } else
+#endif
+                DsWindowStore(kv, dspark.layers[stage].windowKV, startPos, window_size);
+            }
+        };
+#ifdef USE_CUDA
+        if (!contextState || !DsRunDraftGraph(*contextState, contextBody)) contextBody();
+        if (contextLock.owns_lock()) contextLock.unlock();
+#else
+        contextBody();
+#endif
         dspark.committed = committed;
         dspark.filled = std::min(dspark.filled + rows, window_size);
         const double mainMs = DsElapsed(advanceStart);
@@ -1492,263 +2262,630 @@ namespace fastllm {
         DsRopeParams windowRope = {qk_rope_head_dim, rope_base, 0, rope_factor,
                                    rope_scaling_beta_fast, rope_scaling_beta_slow};
 
-        // ---- 输入：[anchor, noise, noise, ...] ----
-        std::vector<float> idValues((uint64_t)block, (float)v41DsparkNoiseTokenId);
-        idValues[0] = (float)anchorToken;
-        Data draftIds(DataType::FLOAT32, {1, block}, idValues);
-        Data hiddenStates, hiddenTemp;
-        {
-            Data embedOut;
-            Embedding(draftIds, weight["embed.weight"], embedOut);
-            ToDataType(embedOut, DataType::BFLOAT16);
-            embedOut.Reshape({1, block, 1, dim});
-            Repeat(embedOut, 2, hc_mult, hiddenStates);
-        }
-        Data *curHidden = &hiddenStates;
-        Data *nextHidden = &hiddenTemp;
+        const int tableRows = window_size + block, width = valid + block - 1;
+        Data embedded, preMix, cmpIdxHost, cmpIdx;
+        bool inputsPrepared = false;
+        auto prepareInputs = [&]() {
+            if (inputsPrepared) return;
+            inputsPrepared = true;
+            // ---- 输入：[anchor, noise, noise, ...] ----
+            std::vector<float> idValues((uint64_t)block, (float)v41DsparkNoiseTokenId);
+            idValues[0] = (float)anchorToken;
+            Data draftIds(DataType::FLOAT32, {1, block}, idValues);
+            DsparkEmbedInput(draftIds, embedded);
 
-        Data preMix;
-        {
-            std::vector<float> values((uint64_t)block * hc_mult, 0.0f);
-            for (int i = 0; i < block; i++) {
-                values[(uint64_t)i * hc_mult] = 1.0f;
-            }
-            preMix.CopyFrom(Data(DataType::FLOAT32, {1, block, hc_mult}, values));
-        }
-
-        // ---- 稀疏注意力的 gather 表下标 ----
-        // 现成的 DeepSeekV41SparseAttention 在片段内是因果的，而 DSpark 的草稿块内部
-        // 是全连接（官方 topk_idxs 对每个 query 给出同一张表）。这里把 windowSize 设为 1、
-        // startPos 设为 0，让"滑窗"部分只贡献 query 自己那一行，其余位置（环形缓冲里
-        // 有效的行 + 块内其它草稿行）通过 compressedKV / cmpIdx 的任意 gather 提供。
-        const int tableRows = window_size + block;
-        const int width = valid + block - 1;
-        std::vector<int32_t> idxValues((uint64_t)block * width, -1);
-        for (int i = 0; i < block; i++) {
-            int32_t *row = idxValues.data() + (uint64_t)i * width;
-            int cursor = 0;
-            for (int p = startPos - valid; p < startPos; p++) {
-                row[cursor++] = p % window_size;
-            }
-            for (int j = 0; j < block; j++) {
-                if (j != i) {
-                    row[cursor++] = window_size + j;
-                }
-            }
-        }
-        Data cmpIdxHost(DataType::INT32, {1, block, width});
-        cmpIdxHost.Allocate();
-        memcpy(cmpIdxHost.cpuData, idxValues.data(), idxValues.size() * sizeof(int32_t));
-        Data cmpIdx;
-        cmpIdx.CopyFrom(cmpIdxHost);
-
-        Data attnPre, attnPost, attnComb, ffnPre, ffnPost, ffnComb;
-        Data x, attnInput, qr, qNorm, q, kv, table, attnOut, woAOut, attnProj;
-        Data ffnInput, ffnOut, expertIndex, expertScore;
-        Data w1, w2, w3, tempInput, tempOutput, moeInputTemp, moeOutputTemp;
-        Data confidenceInput;
-
-        const double layersStart = DsTick();
-        for (int stage = 0; stage < v41DsparkLayers; stage++) {
-            const std::string pre = "mtp." + std::to_string(stage);
-            const int layerId = std::max(0, block_cnt - v41DsparkLayers + stage);
-            ApplyDsparkDevice();
-
-            DsHcMix(*curHidden, weight[pre + ".hc_attn_fn"], weight[pre + ".hc_attn_scale"],
-                    weight[pre + ".hc_attn_base"], hc_mult, hc_sinkhorn_iters, hc_eps, rms_norm_eps,
-                    attnPre, attnPost, attnComb);
-            DsHcApplyPre(*curHidden, preMix, x);
-            DsRMSNormBF16(x, weight[pre + ".attn_norm.weight"], rms_norm_eps, attnInput);
-
-            LinearWithActivationQuant(attnInput, pre + ".attn.wq_a.weight", qr);
-            DsRMSNormBF16(qr, weight[pre + ".attn.q_norm.weight"], rms_norm_eps, qNorm);
-            LinearWithActivationQuant(qNorm, pre + ".attn.wq_b.weight", q);
-            q.Reshape({1, block, num_attention_heads, headDim});
-            DsRotaryQuant(q, windowRope, startPos, 1, false, 0, 32);
-
-            LinearWithActivationQuant(attnInput, pre + ".attn.wkv.weight", kv);
-            DsRMSNormBF16(kv, weight[pre + ".attn.kv_norm.weight"], rms_norm_eps, kv);
-            kv.Reshape({1, block, headDim});
-            DsRotaryQuant(kv, windowRope, startPos, 1, false, 1, 32);
-
-            Cat(dspark.layers[stage].windowKV, kv, 1, table);
-            AssertInFastLLM(table.dims.size() == 3 && table.dims[1] == tableRows,
-                            "DeepSeekV41 DSpark: draft attention gather table has a wrong size.");
-            DsSparseAttention(q, kv, nullptr, &table, &cmpIdx, weight[pre + ".attn.attn_sink"],
-                              1, 0, softmaxScale, attnOut);
-            DsRotaryQuant(attnOut, windowRope, startPos, 1, true, 0, 32);
-
-            DeepSeekV4WoA(attnOut, weight[pre + ".attn.wo_a.weight"], o_groups, o_lora_rank, woAOut);
-            LinearWithActivationQuant(woAOut, pre + ".attn.wo_b.weight", attnProj);
-            DsHcPost(attnProj, *curHidden, attnPost, attnComb, *nextHidden);
-            std::swap(curHidden, nextHidden);
-
-            DsHcMix(*curHidden, weight[pre + ".hc_ffn_fn"], weight[pre + ".hc_ffn_scale"],
-                    weight[pre + ".hc_ffn_base"], hc_mult, hc_sinkhorn_iters, hc_eps, rms_norm_eps,
-                    ffnPre, ffnPost, ffnComb);
-            DsHcApplyPre(*curHidden, attnPre, x);
-            DsRMSNormBF16(x, weight[pre + ".ffn_norm.weight"], rms_norm_eps, ffnInput);
-            std::vector<int> ffnDims = ffnInput.dims;
-            ffnInput.Reshape({block, dim});
-
-            // 路由：sqrt(softplus(logits))，bias 只参与选择（草稿层 128 专家 top-3）
             {
-                const std::string gpre = pre + ".ffn.gate";
-                Data xFloat, logits;
-                ToDataType(ffnInput, xFloat, DataType::FLOAT32);
-                Linear(xFloat, weight[gpre + ".weight"], Data(), logits);
-                ToDataType(logits, DataType::FLOAT32);
-                if (std::fabs(gate_temp - 1.0f) > 1e-6f) {
-                    Mul(logits, 1.0f / gate_temp, logits);
+                std::vector<float> values((uint64_t)block * hc_mult, 0.0f);
+                for (int i = 0; i < block; i++) {
+                    values[(uint64_t)i * hc_mult] = 1.0f;
                 }
-                Data &gateBias = weight[gpre + ".bias"];
-                bool routed = false;
+                preMix.CopyFrom(Data(DataType::FLOAT32, {1, block, hc_mult}, values));
+            }
+
+            // ---- 稀疏注意力的 gather 表下标 ----
+            // 现成的 DeepSeekV41SparseAttention 在片段内是因果的，而 DSpark 的草稿块内部
+            // 是全连接（官方 topk_idxs 对每个 query 给出同一张表）。这里把 windowSize 设为 1、
+            // startPos 设为 0，让"滑窗"部分只贡献 query 自己那一行，其余位置（环形缓冲里
+            // 有效的行 + 块内其它草稿行）通过 compressedKV / cmpIdx 的任意 gather 提供。
+            std::vector<int32_t> idxValues((uint64_t)block * width, -1);
+            for (int i = 0; i < block; i++) {
+                int32_t *row = idxValues.data() + (uint64_t)i * width;
+                int cursor = 0;
+                for (int p = startPos - valid; p < startPos; p++) {
+                    row[cursor++] = p % window_size;
+                }
+                for (int j = 0; j < block; j++) {
+                    if (j != i) {
+                        row[cursor++] = window_size + j;
+                    }
+                }
+            }
+            cmpIdxHost.dataType = DataType::INT32;
+            cmpIdxHost.Resize({1, block, width});
+            cmpIdxHost.Allocate();
+            memcpy(cmpIdxHost.cpuData, idxValues.data(), idxValues.size() * sizeof(int32_t));
+            cmpIdx.CopyFrom(cmpIdxHost);
+        };
+
+        const std::string last = "mtp." + std::to_string(v41DsparkLayers - 1);
+        const auto confidenceIt = weight.weight.find(last + ".confidence_head.proj.weight");
+        Data *confidenceWeight = v41DsparkConfidenceThreshold > 0.0f && confidenceIt != weight.weight.end()
+            ? &confidenceIt->second : nullptr;
+        const bool randomDraft = config.top_k > 1;
+        Data &markovEmbedWeight = weight[last + ".markov_head.embed.weight"];
+        Data &markovHeadWeight = weight[last + ".markov_head.head.weight"];
+        Data eagerHeadHidden, eagerNormed, eagerMarkov;
+        DeepSeekV41DsparkWorkspace *graphState = nullptr;
+        bool residentDraft = false, hybridDraft = false, diskDraft = false;
 #ifdef USE_CUDA
-                if (logits.dataDevice == DataDevice::CUDA &&
-                    !DsEnvFlag("FASTLLM_DSV41_DISABLE_CUDA_ROUTE") &&
-                    FastllmCudaDeepSeekV4RouteScoreTransform(logits, 2)) {
-                    gateBias.ToDevice(DataDevice::CUDA);
-                    SelectExpert(logits, expertIndex, expertScore, v41DsparkTopk, true,
-                                 routed_scaling_factor, &gateBias);
-                    routed = true;
+        // Device-resident experts can capture on one GPU as well as TP.
+        // Partial windows use uploaded indices keyed by their gather width.
+        std::unique_lock<std::mutex> graphLock(v41CudaGraphMutex, std::defer_lock);
+        const std::vector<int> graphDevices = v41DsparkTpDevices.empty()
+            ? std::vector<int>{FastllmCudaGetDevice()} : v41DsparkTpDevices;
+        // A forced resident TP draft keeps every routed expert on its root.
+        // Capture those local kernels with the existing TP attention/head;
+        // they need neither CPU mailboxes nor the packet-output restriction.
+        residentDraft = v41DsparkTpDevices.empty() || DsEnvFlag("FASTLLM_DSPARK_GPU_RESIDENT");
+        if (residentDraft) for (auto &table : v41DsparkMoeWeights)
+            residentDraft &= FastllmCudaMoeCacheFullyResident(table.data(), int(table.size()));
+        // The draft backbone keeps its host experts on the root even with TP
+        // attention/head. EP keeps its persistent packet path; native children
+        // must all belong to that same root cache owner.
+        if (!residentDraft && DsDraftGraphEnabled() && GetCudaSharedExpert()) {
+            void *owner = nullptr;
+            hybridDraft = !v41DsparkMoeWeights.empty();
+            for (auto &table : v41DsparkMoeWeights) {
+                void *next = FastllmCudaNativeMoeGraphOwner(table.data(), int(table.size()), block);
+                hybridDraft &= next && (!owner || owner == next);
+                owner = next;
+            }
+        }
+        // Native disk drafts own a serial mailbox worker independently of
+        // target verification. Add every child during eager warmup, then start
+        // that worker only when the complete draft graph is replayed.
+        if (!residentDraft && !hybridDraft &&
+                block <= 32 && DsDraftGraphEnabled() && GetCudaSharedExpert()) {
+            diskDraft = !v41DsparkMoeWeights.empty();
+            for (const auto &table : v41DsparkMoeWeights)
+                diskDraft &= DiskMoeV41Graph::Supports(table);
+        }
+        const int vocab = weight["head.weight"].dims[0];
+        const bool fusedMarkovAllowed = !config.tool_call_name_constraint_enabled &&
+            !config.tool_call_parameter_name_constraint_enabled && !DsEnvFlag("FASTLLM_DSPARK_DISABLE_FUSED_MARKOV");
+        auto denseMarkovWeight = [](const Data &w) {
+            return !w.multiDeviceData && w.dims.size() == 2 && w.strides.size() == 2 &&
+                w.strides[0] == w.dims[1] && w.strides[1] == 1;
+        };
+        // Device sampling retains the filtered conditional q for rejection.
+        const bool sampledMarkov = randomDraft && std::isfinite(config.top_p) &&
+            config.top_p > 0 && config.top_p <= 1 &&
+            std::isfinite(config.temperature) && config.temperature > 0.0f &&
+            denseMarkovWeight(markovEmbedWeight) && denseMarkovWeight(markovHeadWeight);
+        auto prepareProposalProbs = [&](int device, int vocabulary) {
+            FastllmCudaSetDevice(device);
+            dspark.proposalProbs.ToDevice(DataDevice::CUDA, {device}, false);
+            dspark.proposalProbs.Resize({block, vocabulary});
+            dspark.proposalProbs.Allocate();
+        };
+        const bool graphMarkov = markovEmbedWeight.dims.size() == 2 && markovHeadWeight.dims.size() == 2 &&
+            markovEmbedWeight.dims[1] > 0 && markovEmbedWeight.dims[1] <= 512 &&
+            markovHeadWeight.dims[1] == markovEmbedWeight.dims[1] &&
+            markovEmbedWeight.dims[0] >= vocab && markovHeadWeight.dims[0] >= vocab &&
+            anchorToken >= 0 && anchorToken < markovEmbedWeight.dims[0] &&
+            markovEmbedWeight.dataType == markovHeadWeight.dataType &&
+            (markovEmbedWeight.dataType == DataType::BFLOAT16 ||
+             markovEmbedWeight.dataType == DataType::FLOAT16 || markovEmbedWeight.dataType == DataType::FLOAT32);
+        const bool graphEligible = graphMarkov && DsDraftGraphEnabled() &&
+            fusedMarkovAllowed && (!randomDraft || sampledMarkov) &&
+            (residentDraft || hybridDraft || diskDraft || v41DsparkTpDevices.size() > 1) &&
+            !DsEnvFlag("FASTLLM_DSV41_DISABLE_CUDA_ROUTE") && !DsEnvFlag("FASTLLM_DISABLE_NCCL");
+        if (graphEligible && randomDraft) prepareProposalProbs(FastllmCudaGetDevice(), vocab);
+        const Data &embedding = weight["embed.weight"];
+        const bool deviceInputs = graphEligible && valid == window_size && embedding.dataType == DataType::BFLOAT16 &&
+            embedding.dataDevice == DataDevice::CUDA && embedding.cudaData && !embedding.multiDeviceData &&
+            !embedding.dataDeviceIds.empty() && embedding.dataDeviceIds.front() == graphDevices.front() &&
+            embedding.dims.size() == 2 && embedding.dims[1] == dim &&
+            embedding.strides.size() == 2 && embedding.strides[0] == dim && embedding.strides[1] == 1 &&
+            anchorToken >= 0 && anchorToken < embedding.dims[0] &&
+            v41DsparkNoiseTokenId >= 0 && v41DsparkNoiseTokenId < embedding.dims[0];
+        if (!deviceInputs) {
+            prepareInputs();
+            // Low-memory placement keeps embedding weights on the CPU. Only
+            // upload this small draft activation before capture/replay; the
+            // backbone and Markov head can still use the same complete graph.
+            if (graphEligible && embedded.dataDevice == DataDevice::CPU)
+                embedded.ToDevice(DataDevice::CUDA, std::vector<int>{graphDevices.front()});
+        }
+        std::vector<void*> cachePointers;
+        for (auto &layer : dspark.layers) cachePointers.push_back(layer.windowKV.cudaData);
+        if (deviceInputs) cachePointers.push_back(embedding.cudaData);
+        if (sampledMarkov) cachePointers.push_back(dspark.proposalProbs.cudaData);
+        if (graphEligible && (deviceInputs || embedded.dataDevice == DataDevice::CUDA) && graphLock.try_lock()) {
+            if (dspark.workspace && (dspark.workspace->devices != graphDevices ||
+                dspark.workspace->block != block || dspark.workspace->width != width ||
+                dspark.workspace->deviceInputs != deviceInputs ||
+                dspark.workspace->sampledMarkov != sampledMarkov ||
+                (sampledMarkov && (dspark.workspace->temperature != config.temperature ||
+                    dspark.workspace->topK != config.top_k || dspark.workspace->topP != config.top_p)) ||
+                dspark.workspace->cachePointers != cachePointers)) dspark.workspace.reset();
+            if (!dspark.workspace) {
+                dspark.workspace = std::make_shared<DeepSeekV41DsparkWorkspace>();
+                auto &w = *dspark.workspace;
+                w.devices = graphDevices; w.block = block; w.width = width;
+                w.hybridExperts = hybridDraft;
+                if (diskDraft) w.diskExperts = std::make_unique<DiskMoeV41Graph>();
+                if (hybridDraft || diskDraft) w.parallelExperts = false;
+                w.deviceInputs = deviceInputs;
+                w.sampledMarkov = sampledMarkov; w.temperature = config.temperature;
+                w.topK = config.top_k; w.topP = config.top_p;
+                w.cachePointers = cachePointers;
+            }
+            if (!dspark.workspace->disabled) {
+                graphState = dspark.workspace.get();
+                graphState->sharedExperts.resize(v41DsparkLayers);
+                auto upload = [&](Data &dst, DataType type, const std::vector<int> &dims, const void *data) {
+                    if (dst.dims.empty()) {
+                        dst.dataType = type; dst.UpdateUnitSize(); dst.Resize(dims);
+                        dst.ToDevice(DataDevice::CUDA, {graphDevices.front()}, false); dst.Allocate();
+                    }
+                    FastllmCudaCopyFromHostToDevice(dst.cudaData, const_cast<void*>(data), dst.GetBytes());
+                };
+                const int metadata[2] = {startPos, anchorToken};
+                upload(graphState->position, DataType::INT32, {deviceInputs ? 2 : 1}, metadata);
+                if (!deviceInputs) {
+                    graphState->input.CopyFrom(embedded);
+                    upload(graphState->preMix, DataType::FLOAT32, preMix.dims, preMix.cpuData);
+                    upload(graphState->indices, DataType::INT32, cmpIdxHost.dims, cmpIdxHost.cpuData);
+                    if (graphState->markovTokens.dims.empty()) {
+                        Data &d = graphState->markovTokens;
+                        d.dataType = DataType::INT32; d.UpdateUnitSize(); d.Resize({block + 1});
+                        d.ToDevice(DataDevice::CUDA, {graphDevices.front()}, false); d.Allocate();
+                    }
+                    FastllmCudaCopyFromHostToDevice(graphState->markovTokens.cudaData, &anchorToken, sizeof(int));
+                }
+                markovEmbedWeight.ToDevice(DataDevice::CUDA);
+                markovHeadWeight.ToDevice(DataDevice::CUDA);
+            }
+        }
+#endif
+#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
+        FastllmCudaMoeRouteScope draftRouteScope(FastllmMoeRoutePhase::Draft);
+        HybridMoeDecodeStep draftStep;
+        // Eager and captured drafts use the same frequency/staging policy.
+        // Keep the scope through all draft layers and close it after sampling.
+        if (!v41DsparkMoeWeights.empty() &&
+                (v41DsparkTpDevices.empty() || (graphState && graphState->hybridExperts))) {
+            auto &table = v41DsparkMoeWeights.front();
+            draftStep.Begin(table.data(), int(table.size()), v41DsparkTopk);
+        }
+        if (graphState && graphState->hybridExperts && !draftStep) {
+            graphState->disabled = true; graphState = nullptr;
+        }
+#endif
+        if (!graphState) prepareInputs();
+        Data eagerLogits;
+        Data &logits = graphState ? graphState->logits : eagerLogits;
+        Data &headHidden = graphState ? graphState->headHidden : eagerHeadHidden;
+        Data &normed = graphState ? graphState->normalized : eagerNormed;
+        Data &markovAll = graphState ? graphState->markovEmbeds : eagerMarkov;
+        auto backbone = [&]() {
+#ifdef USE_CUDA
+            if (graphState && graphState->deviceInputs) {
+                AssertInFastLLM(FastllmCudaDeepSeekV41DraftInput(weight["embed.weight"], graphState->position,
+                    v41DsparkNoiseTokenId, block, hc_mult, window_size, graphState->input,
+                    graphState->preMix, graphState->indices, graphState->markovTokens),
+                    "DeepSeekV41 DSpark device input preparation rejected input.");
+            }
+#endif
+            Data hiddenStates, hiddenTemp, layerPreMix;
+            hiddenStates.CopyFrom(graphState ? graphState->input : embedded);
+            layerPreMix.CopyFrom(graphState ? graphState->preMix : preMix);
+            Data *curHidden = &hiddenStates;
+            Data *nextHidden = &hiddenTemp;
+            const int *devicePosition = graphState ? (const int*)graphState->position.cudaData : nullptr;
+            Data &attentionIndices = graphState ? graphState->indices : cmpIdx;
+            Data attnPre, attnPost, attnComb, ffnPre, ffnPost, ffnComb;
+            Data x, attnInput, attnQuant, qr, qNorm, qQuant, q, kv, table, attnOut, woAOut, attnProj;
+            Data ffnInput, ffnOut, expertIndex, expertScore;
+            Data w1, w2, w3, tempInput, tempOutput, moeInputTemp, moeOutputTemp;
+
+            const double layersStart = DsTick();
+            for (int stage = 0; stage < v41DsparkLayers; stage++) {
+                const std::string pre = "mtp." + std::to_string(stage);
+                const int layerId = std::max(0, block_cnt - v41DsparkLayers + stage);
+                ApplyDsparkDevice();
+
+                // Keep the original BF16 normalization and block-32 FP8 rounding,
+                // but produce QKV's quantized input in the normalization kernel.
+                const bool quantizeInput = !DsEnvFlag("FASTLLM_DSV41_DISABLE_FAKE_QUANT") &&
+                    quantizedLinearNames.count(pre + ".attn.wq_a.weight") &&
+                    quantizedLinearNames.count(pre + ".attn.wkv.weight") &&
+                    quantizedLinearNames.count(pre + ".attn.wq_b.weight");
+                const bool inputQuantized = DsHcMixPreNorm(*curHidden, layerPreMix, weight[pre + ".hc_attn_fn"],
+                    weight[pre + ".hc_attn_scale"], weight[pre + ".hc_attn_base"],
+                    weight[pre + ".attn_norm.weight"], hc_mult, hc_sinkhorn_iters, hc_eps, rms_norm_eps,
+                    attnPre, attnPost, attnComb, x, attnInput, quantizeInput ? &attnQuant : nullptr);
+
+                const bool qkvPrepared = DsparkPrepareQkv(stage, attnInput, attnQuant, qr, qNorm, qQuant, kv,
+                    inputQuantized, graphState ? &graphState->packedQkvWeights[stage] : nullptr);
+                if (!qkvPrepared) {
+                    LinearWithActivationQuant(attnInput, pre + ".attn.wq_a.weight", qr);
+                    DsRMSNormBF16(qr, weight[pre + ".attn.q_norm.weight"], rms_norm_eps, qNorm);
+                }
+                bool parallelAttention = false;
+#ifdef USE_CUDA
+                if (graphState && graphState->devices.size() > 1 && qkvPrepared && graphState->deviceInputs) {
+                    parallelAttention = DsParallelAttention(
+                        graphState->devices, qQuant, kv, dspark.layers[stage].windowKV, attentionIndices,
+                        graphState->position, weight[pre + ".attn.wq_b.weight"],
+                        weight[pre + ".attn.wo_a.weight"], weight[pre + ".attn.wo_b.weight"],
+                        weight[pre + ".attn.attn_sink"], num_attention_heads, o_groups, o_lora_rank,
+                        windowRope, startPos, softmaxScale, v41DsparkAttentionWeights[stage],
+                        graphState->attentionTp[stage], attnProj);
+                    graphState->parallelAttention |= parallelAttention;
                 }
 #endif
-                if (!routed) {
-                    logits.ToDevice(DataDevice::CPU);
-                    gateBias.ToDevice(DataDevice::CPU);
-                    const float *raw = (const float*)logits.cpuData;
-                    const float *bias = (const float*)gateBias.cpuData;
-                    std::vector<int> indices((uint64_t)block * v41DsparkTopk);
-                    std::vector<float> scores((uint64_t)block * v41DsparkTopk);
-                    std::vector<float> original(v41DsparkExperts), select(v41DsparkExperts);
-                    for (int t = 0; t < block; t++) {
-                        for (int e = 0; e < v41DsparkExperts; e++) {
-                            original[e] = std::sqrt(DsSoftplus(raw[(uint64_t)t * v41DsparkExperts + e]));
-                            select[e] = original[e] + bias[e];
+                if (!parallelAttention) {
+                    LinearWithActivationQuant(qkvPrepared ? qQuant : qNorm, pre + ".attn.wq_b.weight", q,
+                                              false, nullptr, qkvPrepared);
+                    q.Reshape({1, block, num_attention_heads, headDim});
+                    if (!qkvPrepared) {
+                        LinearWithActivationQuant(attnInput, pre + ".attn.wkv.weight", kv);
+                        DsRMSNormBF16(kv, weight[pre + ".attn.kv_norm.weight"], rms_norm_eps, kv);
+                    }
+                    kv.Reshape({1, block, headDim});
+                    bool rotaryPrepared = false;
+#ifdef USE_CUDA
+                    rotaryPrepared = FastllmCudaDeepSeekV41DraftRotaryTable(
+                        q, kv, dspark.layers[stage].windowKV, windowRope.ropeDim, windowRope.base, startPos,
+                        windowRope.originalSeqLen, windowRope.factor, windowRope.betaFast,
+                        windowRope.betaSlow, devicePosition, table);
+#endif
+                    if (!rotaryPrepared) {
+                        DsRotaryQuant(q, windowRope, startPos, 1, false, 0, 32, -1, devicePosition);
+                        DsRotaryQuant(kv, windowRope, startPos, 1, false, 1, 32, -1, devicePosition);
+                        Cat(dspark.layers[stage].windowKV, kv, 1, table);
+                    }
+                    AssertInFastLLM(table.dims.size() == 3 && table.dims[1] == tableRows,
+                                    "DeepSeekV41 DSpark: draft attention gather table has a wrong size.");
+                    DsSparseAttention(q, kv, nullptr, &table, &attentionIndices,
+                                      weight[pre + ".attn.attn_sink"], 1, 0, softmaxScale, attnOut);
+                    DsRotaryQuant(attnOut, windowRope, startPos, 1, true, 0, 32, -1, devicePosition);
+
+                    DeepSeekV4WoA(attnOut, weight[pre + ".attn.wo_a.weight"], o_groups, o_lora_rank, woAOut);
+                    LinearWithActivationQuant(woAOut, pre + ".attn.wo_b.weight", attnProj);
+                }
+                bool fusedPost = false;
+#ifdef USE_CUDA
+                fusedPost = DsHcPostMixPreNorm(attnProj, *curHidden, attnPre, attnPost, attnComb,
+                    weight[pre + ".hc_ffn_fn"], weight[pre + ".hc_ffn_scale"],
+                    weight[pre + ".hc_ffn_base"], weight[pre + ".ffn_norm.weight"],
+                    hc_mult, hc_sinkhorn_iters, hc_eps, rms_norm_eps,
+                    *nextHidden, ffnPre, ffnPost, ffnComb, ffnInput);
+#endif
+                if (!fusedPost) {
+                    DsHcPost(attnProj, *curHidden, attnPost, attnComb, *nextHidden);
+                    DsHcMixPreNorm(*nextHidden, attnPre, weight[pre + ".hc_ffn_fn"],
+                        weight[pre + ".hc_ffn_scale"], weight[pre + ".hc_ffn_base"],
+                        weight[pre + ".ffn_norm.weight"], hc_mult, hc_sinkhorn_iters, hc_eps, rms_norm_eps,
+                        ffnPre, ffnPost, ffnComb, x, ffnInput);
+                }
+                std::swap(curHidden, nextHidden);
+                std::vector<int> ffnDims = ffnInput.dims;
+                ffnInput.Reshape({block, dim});
+
+                // 路由：sqrt(softplus(logits))，bias 只参与选择（草稿层 128 专家 top-3）
+                {
+                    const std::string gpre = pre + ".ffn.gate";
+                    Data xFloat, logits;
+                    Data &gateBias = weight[gpre + ".bias"];
+                    bool routed = false;
+#ifdef USE_CUDA
+                    if (norm_topk_prob && !DsEnvFlag("FASTLLM_DSV41_REFERENCE_MATH") &&
+                        !DsEnvFlag("FASTLLM_DSV41_DISABLE_CUDA_ROUTE")) {
+                        routed = FastllmCudaV41RouterSelectTopK(ffnInput, weight[gpre + ".weight"],
+                            gateBias, gate_temp, routed_scaling_factor, logits,
+                            expertIndex, expertScore, v41DsparkTopk);
+                    }
+#endif
+                    if (!routed) {
+                        ToDataType(ffnInput, xFloat, DataType::FLOAT32);
+                        Linear(xFloat, weight[gpre + ".weight"], Data(), logits);
+                        ToDataType(logits, DataType::FLOAT32);
+                        if (std::fabs(gate_temp - 1.0f) > 1e-6f) {
+                            Mul(logits, 1.0f / gate_temp, logits);
                         }
-                        float sum = 0.0f;
-                        for (int k = 0; k < v41DsparkTopk; k++) {
-                            int best = 0;
-                            for (int e = 1; e < v41DsparkExperts; e++) {
-                                if (select[e] > select[best]) {
-                                    best = e;
+#ifdef USE_CUDA
+                        if (logits.dataDevice == DataDevice::CUDA &&
+                            !DsEnvFlag("FASTLLM_DSV41_DISABLE_CUDA_ROUTE") &&
+                            FastllmCudaDeepSeekV4RouteScoreTransform(logits, 2)) {
+                            gateBias.ToDevice(DataDevice::CUDA);
+                            SelectExpert(logits, expertIndex, expertScore, v41DsparkTopk, true,
+                                         routed_scaling_factor, &gateBias);
+                            routed = true;
+                        }
+#endif
+                    }
+                    if (!routed) {
+                        logits.ToDevice(DataDevice::CPU);
+                        gateBias.ToDevice(DataDevice::CPU);
+                        const float *raw = (const float*)logits.cpuData;
+                        const float *bias = (const float*)gateBias.cpuData;
+                        std::vector<int> indices((uint64_t)block * v41DsparkTopk);
+                        std::vector<float> scores((uint64_t)block * v41DsparkTopk);
+                        std::vector<float> original(v41DsparkExperts), select(v41DsparkExperts);
+                        for (int t = 0; t < block; t++) {
+                            for (int e = 0; e < v41DsparkExperts; e++) {
+                                original[e] = std::sqrt(DsSoftplus(raw[(uint64_t)t * v41DsparkExperts + e]));
+                                select[e] = original[e] + bias[e];
+                            }
+                            float sum = 0.0f;
+                            for (int k = 0; k < v41DsparkTopk; k++) {
+                                int best = 0;
+                                for (int e = 1; e < v41DsparkExperts; e++) {
+                                    if (select[e] > select[best]) {
+                                        best = e;
+                                    }
                                 }
+                                indices[(uint64_t)t * v41DsparkTopk + k] = best;
+                                scores[(uint64_t)t * v41DsparkTopk + k] = original[best];
+                                sum += original[best];
+                                select[best] = -std::numeric_limits<float>::infinity();
                             }
-                            indices[(uint64_t)t * v41DsparkTopk + k] = best;
-                            scores[(uint64_t)t * v41DsparkTopk + k] = original[best];
-                            sum += original[best];
-                            select[best] = -std::numeric_limits<float>::infinity();
+                            for (int k = 0; k < v41DsparkTopk; k++) {
+                                float &v = scores[(uint64_t)t * v41DsparkTopk + k];
+                                if (norm_topk_prob && v41DsparkTopk > 1) {
+                                    v /= (sum + 1e-20f);
+                                }
+                                v *= routed_scaling_factor;
+                            }
                         }
-                        for (int k = 0; k < v41DsparkTopk; k++) {
-                            float &v = scores[(uint64_t)t * v41DsparkTopk + k];
-                            if (norm_topk_prob && v41DsparkTopk > 1) {
-                                v /= (sum + 1e-20f);
-                            }
-                            v *= routed_scaling_factor;
+                        Data idxData(DataType::INT32, {block, v41DsparkTopk});
+                        idxData.Allocate();
+                        memcpy(idxData.cpuData, indices.data(), indices.size() * sizeof(int));
+                        expertIndex.CopyFrom(idxData);
+                        expertScore.CopyFrom(Data(DataType::FLOAT32, {block, v41DsparkTopk}, scores));
+                    }
+                }
+
+                {
+                    std::vector<Data*> moeWeights = v41DsparkMoeWeights[stage];
+#ifdef USE_NUMAS
+                    HostMoePlacementScope placement(moeWeights.size() > 2 ? moeWeights[2] : nullptr);
+#endif
+                    DeepSeekV41DsparkWorkspace::SharedExpertWorkspace localShared;
+                    auto &shared = graphState ? graphState->sharedExperts[stage] : localShared;
+                    bool hasSharedExpertOut = false;
+                    auto sharedGateupIt = weight.weight.find(pre + ".ffn.shared_experts.gateup.weight");
+                    auto sharedDownIt = weight.weight.find(pre + ".ffn.shared_experts.w2.weight");
+                    if (GetCudaSharedExpert() && !DsEnvFlag("FASTLLM_DSV41_REFERENCE_MATH") &&
+                        sharedGateupIt != weight.weight.end() &&
+                        sharedDownIt != weight.weight.end() && !sharedGateupIt->second.isDiskWeight &&
+                        !sharedDownIt->second.isDiskWeight) {
+#ifdef USE_CUDA
+                        if (dsparkCapturing && graphState->parallelExperts) FastllmCudaGraphMarkParallelFork(stage);
+#endif
+                        LinearWithActivationQuant(ffnInput, pre + ".ffn.shared_experts.gateup.weight", shared.gateup);
+#ifdef USE_CUDA
+                        AssertInFastLLM(FastllmCudaDeepSeekV41SharedSwiglu(shared.gateup, swiglu_limit, shared.activated),
+                                        "DeepSeekV41 DSpark: CUDA shared expert activation rejected input.");
+#else
+                        Swiglu(shared.gateup, shared.activated);
+#endif
+                        LinearWithActivationQuant(shared.activated, pre + ".ffn.shared_experts.w2.weight", shared.output);
+                        ToDataType(shared.output, DataType::BFLOAT16);
+                        moeWeights[0] = moeWeights[1] = nullptr;
+                        hasSharedExpertOut = true;
+#ifdef USE_CUDA
+                        if (dsparkCapturing && graphState->parallelExperts) {
+                            FastllmCudaGraphMarkParallelFirstDone(stage);
+                            FastllmCudaGraphMarkParallelSecondBegin(stage);
+                        }
+#endif
+                    }
+                    ((Executor*)GetExecutor())->SetFirstDevice(
+                        SelectSpecialWeightDevice(pre + ".ffn.experts.0.gateup.weight", layerId));
+                    bool hybrid = false;
+#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
+                    if (graphState && (graphState->hybridExperts || graphState->diskExperts) && !hasSharedExpertOut)
+                        graphState->disabled = true;
+                    if (graphState && graphState->diskExperts && hasSharedExpertOut) {
+                        auto &state = *graphState;
+                        state.routedExperts.resize(v41DsparkLayers);
+                        auto &routed = state.routedExperts[stage];
+                        routed.input.CopyFrom(ffnInput);
+                        routed.index.CopyFrom(expertIndex);
+                        routed.score.CopyFrom(expertScore);
+                        if (!routed.graph && !dsparkCapturing) {
+                            routed.graph = state.diskExperts->Add(routed.input, routed.index, routed.score,
+                                routed.output, moeWeights, swiglu_limit);
+                            if (!routed.graph) state.disabled = true;
+                        }
+                        if (dsparkCapturing && !state.disabled) {
+                            AssertInFastLLM(FastllmCudaGraphAppendChild(routed.graph),
+                                           "DeepSeekV41 DSpark disk MoE graph failed.");
+                            ffnOut.CopyFrom(routed.output);
+                            hybrid = true;
+                        }
+                        // Eager warmups use MergeMOE below. A partial draft
+                        // must not launch a worker that expects later layers.
+                    }
+                    if (graphState && graphState->hybridExperts && hasSharedExpertOut) {
+                        auto &state = *graphState;
+                        state.routedExperts.resize(v41DsparkLayers);
+                        state.moeHandles.resize(v41DsparkLayers, nullptr);
+                        auto &routed = state.routedExperts[stage];
+                        routed.input.CopyFrom(ffnInput);
+                        routed.index.CopyFrom(expertIndex);
+                        routed.score.CopyFrom(expertScore);
+                        if (!state.moeHandles[stage] && !dsparkCapturing) {
+                            state.moeHandles[stage] = FastllmCudaCreateNativeMoeFullGraph(
+                                routed.input, routed.index, routed.score, routed.output,
+                                moeWeights.data(), int(moeWeights.size()), layerId, nullptr, &routed.graph);
+                            if (state.moeHandles[stage] &&
+                                !FastllmCudaGraphInstantiate(routed.graph, &routed.exec)) state.disabled = true;
+                            if (!state.moeHandles[stage]) state.disabled = true;
+                        }
+                        if (!state.disabled) {
+                            AssertInFastLLM(dsparkCapturing ? FastllmCudaGraphAppendChild(routed.graph) :
+                                FastllmCudaLaunchNativeMoeFullGraph(routed.exec, &state.moeHandles[stage], 1),
+                                "DeepSeekV41 DSpark native MoE graph failed.");
+                            ffnOut.CopyFrom(routed.output);
+                            hybrid = true;
                         }
                     }
-                    Data idxData(DataType::INT32, {block, v41DsparkTopk});
-                    idxData.Allocate();
-                    memcpy(idxData.cpuData, indices.data(), indices.size() * sizeof(int));
-                    expertIndex.CopyFrom(idxData);
-                    expertScore.CopyFrom(Data(DataType::FLOAT32, {block, v41DsparkTopk}, scores));
-                }
-            }
-
-            {
-                std::vector<Data*> moeWeights = v41DsparkMoeWeights[stage];
-                Data sharedExpertOut;
-                bool hasSharedExpertOut = false;
-                auto sharedGateupIt = weight.weight.find(pre + ".ffn.shared_experts.gateup.weight");
-                auto sharedDownIt = weight.weight.find(pre + ".ffn.shared_experts.w2.weight");
-                if (GetCudaSharedExpert() && !DsEnvFlag("FASTLLM_DSV41_REFERENCE_MATH") &&
-                    sharedGateupIt != weight.weight.end() &&
-                    sharedDownIt != weight.weight.end() && !sharedGateupIt->second.isDiskWeight &&
-                    !sharedDownIt->second.isDiskWeight) {
-                    Data ww1, ww3;
-                    LinearWithActivationQuant(ffnInput, pre + ".ffn.shared_experts.gateup.weight", ww3);
-#ifdef USE_CUDA
-                    AssertInFastLLM(FastllmCudaDeepSeekV41SharedSwiglu(ww3, swiglu_limit, ww1),
-                                    "DeepSeekV41 DSpark: CUDA shared expert activation rejected input.");
-#else
-                    Swiglu(ww3, ww1);
+                    if (!hybrid && hasSharedExpertOut &&
+                        ffnInput.dataDevice == DataDevice::CUDA && ffnInput.dims.size() == 2 &&
+                        (ffnInput.dims[0] < 32 || FastllmCudaMoeCacheFullyResident(moeWeights.data(), int(moeWeights.size()))) &&
+                        FastllmCudaCanRunMoeHybrid(moeWeights.data(), (int)moeWeights.size())) {
+                        expertIndex.ToDevice(DataDevice::CUDA, ffnInput.dataDeviceIds, true);
+                        expertScore.ToDevice(DataDevice::CUDA, ffnInput.dataDeviceIds, true);
+                        hybrid = fastllm::RunHybridMoe(ffnInput, expertIndex, expertScore, ffnOut,
+                            moeWeights.data(), (int)moeWeights.size(), layerId);
+                    }
 #endif
-                    LinearWithActivationQuant(ww1, pre + ".ffn.shared_experts.w2.weight", sharedExpertOut);
-                    ToDataType(sharedExpertOut, DataType::BFLOAT16);
-                    moeWeights[0] = moeWeights[1] = nullptr;
-                    hasSharedExpertOut = true;
+                    if (!hybrid) MergeMOEBlock(&ffnInput, &expertIndex, &expertScore, &moeWeights, &v41DsparkMoeBiass[stage],
+                                  &w1, &w2, &w3, &tempInput, &tempOutput, 1.0f, &ffnOut, layerId,
+                                  ffnInput.dataType, ffnInput.dataType, &moeInputTemp, &moeOutputTemp,
+                                  MoeGateSwiglu, true, swiglu_limit, true, nullptr,
+                                  quantizedLinearNames.count(pre + ".ffn.experts.0.w1.weight") ? 32 : 128,
+                                  quantizedLinearNames.count(pre + ".ffn.shared_experts.w1.weight") != 0);
+                    // Only the persistent packet path supplies graph-safe EP buffers.
+                    if (graphState && !residentDraft && !graphState->hybridExperts && !graphState->diskExperts && !ffnOut.cudaDataBorrowed) graphState->disabled = true;
+                    ApplyDsparkDevice();
+                    if (hasSharedExpertOut) {
+#ifdef USE_CUDA
+                        if (dsparkCapturing && graphState->parallelExperts) FastllmCudaGraphMarkParallelJoin(stage);
+#endif
+                        ffnOut.ToDevice(shared.output.dataDevice);
+                        // Grouped GGUF experts accumulate into FP32; the shared expert
+                        // is BF16. Add in FP32 before the model's BF16 MoE boundary.
+                        Data *sharedOutput = &shared.output;
+                        if (shared.output.dataType != ffnOut.dataType) {
+                            ToDataType(shared.output, shared.floatOutput, ffnOut.dataType);
+                            sharedOutput = &shared.floatOutput;
+                        }
+                        AddTo(ffnOut, *sharedOutput);
+                    }
                 }
-                this->ApplyMoeDeviceMapForLayer(layerId);
-                MergeMOEBlock(&ffnInput, &expertIndex, &expertScore, &moeWeights, &v41DsparkMoeBiass[stage],
-                              &w1, &w2, &w3, &tempInput, &tempOutput, 1.0f, &ffnOut, layerId,
-                              ffnInput.dataType, ffnInput.dataType, &moeInputTemp, &moeOutputTemp,
-                              MoeGateSwiglu, false, swiglu_limit, true, nullptr,
-                              quantizedLinearNames.count(pre + ".ffn.experts.0.w1.weight") ? 32 : 128,
-                              quantizedLinearNames.count(pre + ".ffn.shared_experts.w1.weight") != 0);
-                ApplyDsparkDevice();
-                if (hasSharedExpertOut) {
-                    ffnOut.ToDevice(sharedExpertOut.dataDevice);
-                    AddTo(ffnOut, sharedExpertOut);
+                if (ffnOut.dataType != DataType::BFLOAT16) {
+                    ToDataType(ffnOut, DataType::BFLOAT16);
+                }
+                ffnOut.Reshape(ffnDims);
+                DsHcPost(ffnOut, *curHidden, ffnPost, ffnComb, *nextHidden);
+                std::swap(curHidden, nextHidden);
+                layerPreMix.CopyFrom(ffnPre);
+            }
+
+            DsDraftTimingSlot().layers = DsElapsed(layersStart);
+
+            DsHcApplyPreNorm(*curHidden, layerPreMix, weight[last + ".norm.weight"],
+                             rms_norm_eps, headHidden, normed, confidenceWeight != nullptr);
+            // ---- head：mtp.<last>.norm + 共享 lm_head ----
+            const double headStart = DsTick();
+            bool headProjected = false, shardedMarkov = false;
+#ifdef USE_CUDA
+            // Sharded sampling retains an unfiltered proposal distribution.
+            // Top-k/top-p requests use the filtered device sampler below.
+            if (graphState && !v41DsparkTpDevices.empty() &&
+                (!randomDraft || (config.top_k >= vocab && config.top_p == 1.f)) &&
+                normed.dataType == DataType::BFLOAT16 &&
+                !quantizedLinearNames.count("head.weight")) {
+                ApplyDsparkDevice(); FastllmMultiCudaSetDevice(v41DsparkTpDevices);
+                MultiCudaDsparkMarkovRequest request{markovEmbedWeight, markovHeadWeight,
+                    graphState->markovTokens, markovAll, graphState->markovWorkspace};
+                if (randomDraft) {
+                    request.proposalProbs = &dspark.proposalProbs;
+                    request.temperature = config.temperature;
+                }
+                headProjected = MultiCudaLinearOutputGatherPersistent(normed, weight["head.weight"], logits,
+                    v41DsparkHeadWorkspace, &request, true);
+                shardedMarkov = request.completed;
+            }
+#endif
+#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_MXFP8_SM120)
+            // This entry is draft-only. DsparkProjectHead also projects target
+            // verification logits, which must retain the original BF16 head.
+            if (!headProjected && v41DsparkTpDevices.empty() &&
+                !DsEnvFlag("FASTLLM_DSV41_REFERENCE_MATH")) {
+                headProjected = FastllmCudaTryFp8DraftHead(normed, weight["head.weight"], logits);
+            }
+#endif
+            if (!headProjected) {
+                if (v41DsparkTpDevices.empty()) {
+                    if (!TryBFloat16HeadLinear(normed, logits))
+                        Linear(normed, weight["head.weight"], *GetEmptyData(), logits);
+                } else {
+                    DsparkProjectHead(normed, logits, true);
                 }
             }
-            ffnOut.Reshape(ffnDims);
-            DsHcPost(ffnOut, *curHidden, ffnPost, ffnComb, *nextHidden);
-            std::swap(curHidden, nextHidden);
-            preMix.CopyFrom(ffnPre);
-        }
+            if (!shardedMarkov) ToDataType(logits, DataType::FLOAT32);
 
-        DsDraftTimingSlot().layers = DsElapsed(layersStart);
-
-        // ---- head：mtp.<last>.norm + 共享 lm_head ----
-        const double headStart = DsTick();
-        const std::string last = "mtp." + std::to_string(v41DsparkLayers - 1);
-        Data headHidden;
-        DsHcApplyPre(*curHidden, preMix, headHidden);       // confidence head 的输入（未归一化）
-        Data normed, logits;
-        DsRMSNormBF16(headHidden, weight[last + ".norm.weight"], rms_norm_eps, normed);
-        if (v41DsparkTpDevices.empty()) {
-            Linear(normed, weight["head.weight"], *GetEmptyData(), logits);
-        } else {
-            DsparkProjectHead(normed, logits);
-        }
-        ToDataType(logits, DataType::FLOAT32);
-
-        DsDraftTimingSlot().head = DsElapsed(headStart);
+            DsDraftTimingSlot().head = DsElapsed(headStart);
+            if (graphState && !v41DsparkTpDevices.empty() && !v41DsparkHeadWorkspace) graphState->disabled = true;
+#ifdef USE_CUDA
+            if (graphState && !shardedMarkov) {
+                const bool ok = randomDraft ? FastllmCudaDeepSeekV41MarkovFilteredSampleDevice(logits,
+                    markovEmbedWeight, markovHeadWeight, block, config.temperature, config.top_k, config.top_p,
+                    graphState->markovTokens, dspark.proposalProbs, markovAll, graphState->samplingWorkspace) :
+                    FastllmCudaDeepSeekV41MarkovChainDevice(logits, markovEmbedWeight, markovHeadWeight,
+                    block, graphState->markovTokens, graphState->markovValues, graphState->markovIndices, markovAll);
+                AssertInFastLLM(ok,
+                    "DeepSeekV41 DSpark device Markov chain rejected input.");
+            }
+#endif
+        };
+#ifdef USE_CUDA
+        if (!graphState || !DsRunDraftGraph(*graphState, backbone)) backbone();
+#else
+        backbone();
+#endif
 
         // ---- markov head：逐位置加 bigram 偏置后生成候选 ----
         //
-        // 这条链天然串行（每一步要用上一步的 token 去查嵌入），用通用算子拼出来的话
-        // 每步都得把 token 取回主机，于是每步一次完整的设备同步。实测迷你模型上 5 步
-        // 就要 2.6 ms，比整个目标模型的一次前向还贵，而 DSpark 在真实模型上的总收益
-        // 也才几毫秒。所以 CUDA 上走一个把整条链留在设备上的融合 kernel，
-        // 主机只在最后取回一次；其它设备（或 dtype / 布局不满足前提时）退回下面的通用实现。
+        // CUDA 融合路径把串行 token 依赖留在设备上，每轮只回读一次。
+        // 截断采样、工具约束及不支持的 dtype / 布局继续使用通用实现。
         const double markovStart = DsTick();
-        const bool randomDraft = config.top_k > 1;
         dspark.sampledProposal = randomDraft;
+        const int markovRank = markovEmbedWeight.dims.size() == 2 ? markovEmbedWeight.dims[1]
+                                                                  : v41DsparkMarkovRank;
+        bool fusedMarkov = false;
 #ifdef USE_CUDA
-        if (randomDraft) {
+        if (randomDraft && !graphState) {
             AssertInFastLLM(logits.dataDevice == DataDevice::CUDA && logits.cudaData,
                             "DeepSeekV41 DSpark: random draft logits must be on CUDA.");
             const int device = logits.dataDeviceIds.empty() ? FastllmCudaGetDevice() : logits.dataDeviceIds[0];
-            FastllmCudaSetDevice(device);
-            dspark.proposalProbs.ToDevice(DataDevice::CUDA, {device}, false);
-            dspark.proposalProbs.Resize({block, logits.dims.back()});
-            dspark.proposalProbs.Allocate();
+            prepareProposalProbs(device, logits.dims.back());
         }
-#endif
-        Data &markovEmbedWeight = weight[last + ".markov_head.embed.weight"];
-        Data &markovHeadWeight = weight[last + ".markov_head.head.weight"];
-        const int markovRank = markovEmbedWeight.dims.size() == 2 ? markovEmbedWeight.dims[1]
-                                                                  : v41DsparkMarkovRank;
-        Data markovAll;                 // [1, block, rank]，confidence head 的输入
-        bool fusedMarkov = false;
-#ifdef USE_CUDA
-        if (!randomDraft && !config.tool_call_name_constraint_enabled &&
-            !config.tool_call_parameter_name_constraint_enabled && !DsEnvFlag("FASTLLM_DSPARK_DISABLE_FUSED_MARKOV") && logits.dataDevice == DataDevice::CUDA) {
+        if (graphState) {
+            tokens.resize(block);
+            FastllmCudaCopyFromDeviceToHost(tokens.data(), (int*)graphState->markovTokens.cudaData + 1,
+                                            block * sizeof(int));
+            fusedMarkov = true;
+            DsDraftTimingSlot().markovFused = true;
+        }
+        if (!fusedMarkov && fusedMarkovAllowed && logits.dataDevice == DataDevice::CUDA &&
+            (!randomDraft || (sampledMarkov && graphMarkov))) {
+            if (!logits.dataDeviceIds.empty()) FastllmCudaSetDevice(logits.dataDeviceIds[0]);
             markovEmbedWeight.ToDevice(DataDevice::CUDA);
             markovHeadWeight.ToDevice(DataDevice::CUDA);
-            fusedMarkov = FastllmCudaDeepSeekV41MarkovChain(logits, markovEmbedWeight, markovHeadWeight,
-                                                            anchorToken, block, tokens, markovAll);
+            if (randomDraft) {
+                Data tokenBuffer(DataType::INT32, {block + 1}), samplingWorkspace;
+                tokenBuffer.ToDevice(DataDevice::CUDA, {FastllmCudaGetDevice()}, false);
+                tokenBuffer.Allocate();
+                FastllmCudaCopyFromHostToDevice(tokenBuffer.cudaData, &anchorToken, sizeof(int));
+                fusedMarkov = FastllmCudaDeepSeekV41MarkovFilteredSampleDevice(logits, markovEmbedWeight,
+                    markovHeadWeight, block, config.temperature, config.top_k, config.top_p,
+                    tokenBuffer, dspark.proposalProbs, markovAll, samplingWorkspace);
+                if (fusedMarkov) {
+                    tokens.resize(block);
+                    FastllmCudaCopyFromDeviceToHost(tokens.data(), (int*)tokenBuffer.cudaData + 1, block * sizeof(int));
+                }
+            } else {
+                fusedMarkov = FastllmCudaDeepSeekV41MarkovChain(logits, markovEmbedWeight, markovHeadWeight,
+                    anchorToken, block, tokens, markovAll);
+            }
             DsDraftTimingSlot().markovFused = fusedMarkov;
         }
 #endif
@@ -1813,14 +2950,12 @@ namespace fastllm {
         // ---- confidence head：sigmoid(proj(cat(hidden, markov_embed))) ----
         const double confStart = DsTick();
         confidence.assign(block, 1.0f);
-        auto confIt = weight.weight.find(last + ".confidence_head.proj.weight");
-        if (confIt != weight.weight.end() && v41DsparkConfidenceThreshold > 0.0f &&
-            markovAll.dims.size() == 3) {
+        if (confidenceWeight && markovAll.dims.size() == 3) {
             Data hiddenFloat, markovFloat, features, confLogits;
             ToDataType(headHidden, hiddenFloat, DataType::FLOAT32);
             ToDataType(markovAll, markovFloat, DataType::FLOAT32);
             Cat(hiddenFloat, markovFloat, -1, features);
-            Linear(features, confIt->second, Data(), confLogits);
+            Linear(features, *confidenceWeight, Data(), confLogits);
             ToDataType(confLogits, DataType::FLOAT32);
             confLogits.ToDevice(DataDevice::CPU);
             const float *values = (const float*)confLogits.cpuData;
