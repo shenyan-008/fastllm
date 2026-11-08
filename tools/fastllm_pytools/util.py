@@ -1089,7 +1089,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument("--prefix_cache_ledger_max_page_refs", "--prefix-cache-ledger-max-page-refs", type=int, default=None,
                         help="缓存页记录表保留的已落盘页引用上限（默认 V5 且 L2 关 = 0，只留最新一条，SSD 上的数据由 V5 自己的索引管理；V4 或 L2 开 = 1048576）；对应 FASTLLM_PREFIX_LEDGER_MAX_PAGE_REFS")
     parser.add_argument("--prefix_cache_ledger_max_records", "--prefix-cache-ledger-max-records", type=int, default=None,
-                        help="缓存页记录表里无用记录（不在显卡上、无引用）攒到多少条才清理（默认 V5 且 L2 关 = 1，即随时清理；V4 或 L2 开 = 262144）；对应 FASTLLM_PREFIX_LEDGER_MAX_RECORDS")
+                        help="缓存页记录表攒到多少条才做一次全表清理（默认 262144；V5 且 L2 关时，遗忘旧记录的同时就逐页删除无用记录，不靠全表清理）；对应 FASTLLM_PREFIX_LEDGER_MAX_RECORDS")
     parser.add_argument("--host_malloc_trim_seconds", "--host-malloc-trim-seconds", type=int, default=None,
                         help="每隔 N 秒把空闲的主机内存还给系统，0 = 关闭（默认 10）；对应 FASTLLM_HOST_MALLOC_TRIM_SECONDS")
     parser.add_argument("--prefix_cache_v4_segments", "--prefix-cache-v4-segments", choices=("on", "off"), default=None,

@@ -1264,16 +1264,16 @@ public:
         }();
         return enabled;
     }
-    // Soft cap on page records before inactive ones (not resident, no refs/leases/roots) are swept.
-    // FASTLLM_PREFIX_LEDGER_MAX_RECORDS=N overrides; unset = 1 with V5 (inactive records are swept at once:
-    // they describe nothing that is in the GPU pool or reachable from a tracked root; memfix mf1 showed them
-    // growing towards the old cap, 2048 -> 223616), 262144 with V4 (unchanged).
+    // Soft cap on page records before a full sweep removes inactive ones (FASTLLM_PREFIX_LEDGER_MAX_RECORDS=N,
+    // default 262144). The sweep runs inside L1 commits (restore path), so it must stay rare: with cap 1 it
+    // visited every live record on every commit (memfix mf2: commit trim 0.02 -> 35 ms, image restore -30 %).
+    // With the V5 lean ledger, records freed by forgetting a row are erased right there instead
+    // (ForgetOldDurableCheckpointsLocked), per page like vLLM's _maybe_evict_cached_block.
     static size_t LedgerDefaultMaxRecords() {
         static const size_t value = [] {
             const char *v = std::getenv("FASTLLM_PREFIX_LEDGER_MAX_RECORDS");
             const long long parsed = (v != nullptr && *v != '\0') ? std::atoll(v) : 0;
-            if (parsed > 0) return size_t(parsed);
-            return V5LeanLedger() ? size_t(1) : size_t(262144);
+            return parsed > 0 ? size_t(parsed) : size_t(262144);
         }();
         return value;
     }
@@ -1318,6 +1318,7 @@ private:
                     }
                 }
                 if (inL2) continue;
+                const bool eraseFreed = V5LeanLedger();
                 for (const auto &identity : it->second.pages) {
                     auto pageIt = pages_.find(identity.CanonicalKey());
                     if (pageIt == pages_.end()) continue;
@@ -1326,6 +1327,9 @@ private:
                     roots.erase(std::remove(roots.begin(), roots.end(), idle[i].second), roots.end());
                     rootRefs_ -= before - roots.size();
                     RefreshDurableStateLocked(*pageIt->second);
+                    // The record now describes nothing tracked (not resident, no refs/lease/roots): drop it here,
+                    // O(1), instead of leaving it for a full sweep on the restore path.
+                    if (eraseFreed && IsInactiveTrimCandidate(*pageIt->second)) pages_.erase(pageIt);
                 }
                 refs -= it->second.pages.size();
                 checkpoints_.erase(it);

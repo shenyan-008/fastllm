@@ -150,7 +150,7 @@ void TestV5Default() {
     RegisterChain(ledger, 2, 10, keys);
     CHECK(ledger.Checkpoint("pending", snap));
     // Rows with disjoint pages: forgotten rows' page records must not stay behind as inactive records.
-    CHECK(PrefixCachePageLedger::LedgerDefaultMaxRecords() == 1);
+    CHECK(PrefixCachePageLedger::LedgerDefaultMaxRecords() == 262144);   // no sweep on the restore path
     PrefixCachePageLedger disjoint;
     for (int k = 0; k < 6; ++k) {
         std::vector<PrefixCachePageIdentity> own;
