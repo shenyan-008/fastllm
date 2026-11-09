@@ -2156,6 +2156,20 @@ namespace fastllm {
             return enabled;
         }
 
+        // FASTLLM_QWEN35_VISION_ASYNC_AFTER_LOOKUP=1 (exact, default off): submit the background image encode only
+        // after the request's prefix lookup (L1/L2/SSD restore) has been resolved. A restored prefix already holds
+        // the image tokens it covers, so encoding before the lookup is wasted work on the first-token path.
+        // Same order as vLLM 83c078d955 v1/core/sched/scheduler.py _try_schedule_encoder_inputs: encoder inputs are
+        // scheduled against num_computed_tokens, which "includes both locally cached blocks and externally cached
+        // blocks (via KVConnector)".
+        static bool Qwen35VisionAsyncAfterLookupEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_VISION_ASYNC_AFTER_LOOKUP");
+                return value != nullptr && value[0] == '1' && value[1] == '\0';
+            }();
+            return enabled;
+        }
+
         // An explicit FASTLLM_QWEN35_VISION_DEVICE=cuda:N stays on that device instead of following text TP (default off).
         static bool Qwen35VisionDeviceExactEnabled() {
             static const bool enabled = [] {
@@ -28147,6 +28161,21 @@ namespace fastllm {
                                 releaseAndReinitRequest(ctx);
                                 continue;
                             }
+                            if (Qwen35VisionAsyncAfterLookupEnabled() && isMultimodal) {
+                                // Lookup resolved: a restored prefix (cacheLen > 0) keeps the old path, which only
+                                // encodes images outside the restored tokens; a miss submits the background encode
+                                // now and this prompt waits while the decode rows keep running.
+                                ctx->intParams["mm_prefix_lookup_done"] = 1;
+                                static std::atomic<bool> doneLogged{false};
+                                if (!doneLogged.exchange(true)) {
+                                    printf("[VISION-ASYNC-AFTER-LOOKUP] request=%llu: prefix lookup resolved, cached=%d\n",
+                                           (unsigned long long)ctx->requestId, ctx->cacheLen);
+                                    fflush(stdout);
+                                }
+                                if (model->VisionAsyncWait(ctx)) {
+                                    continue;
+                                }
+                            }
                             scheduledTokens = (int)ctx->currentTokens.size();
                             if (batchPrefillResume) {
                                 scheduledTokens = std::max(1, std::min(
@@ -32551,6 +32580,16 @@ namespace fastllm {
     bool Qwen3_5Model::VisionAsyncWait(ResponseContext *ctx) {
         if (!Qwen35VisionAsyncEnabled() || ctx == nullptr || ctx->multimodalInput.empty()) return false;
         if (ctx->intParams.count("mm_async_encoded")) return false;
+        if (Qwen35VisionAsyncAfterLookupEnabled() && !ctx->intParams.count("mm_prefix_lookup_done")) {
+            // Not schedulable-blocking yet: let the scheduler resolve the prefix lookup first.
+            static std::atomic<bool> waitLogged{false};
+            if (!waitLogged.exchange(true)) {
+                printf("[VISION-ASYNC-AFTER-LOOKUP] request=%llu: encode deferred until the prefix lookup is resolved\n",
+                       (unsigned long long)ctx->requestId);
+                fflush(stdout);
+            }
+            return false;
+        }
         auto finish = [&]() { ctx->intParams["mm_async_encoded"] = 1; return false; };
         // Only a fresh image prompt: restored prefixes, video and already started prompts keep the old path.
         auto frames = ctx->multimodalInput.find("image_frames");
