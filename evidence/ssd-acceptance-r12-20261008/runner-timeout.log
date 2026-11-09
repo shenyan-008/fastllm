@@ -1,5 +1,0 @@
-阶段启动 short-timeout PID=58537 监控=58538
-  运行中 short-timeout 已完成请求=0 用时=0s
-阶段就绪 short-timeout KV=818688
-阶段结束 short-timeout code=0 requests=2
-全部指定阶段已结束；待逐项判定，不提前宣布通过

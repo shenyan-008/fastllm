@@ -1,9 +1,0 @@
-SSD 保最新：先取消→重试准入（修正准入顺序，真机复跑定位的根因）
-
-- 根因：模型先 TryAdmit，预算不足时返回 CapacityUnavailable；旧取消块条件要求 admission==Accepted
-  ⇒ 预算一满就不执行取消，reason 却打印 host_budget_no_victim（看起来像找过）。
-- 改法：budgetPressure = hostBudgetExceeded || CapacityUnavailable ⇒ 先 CancelOldestPending；
-  腾出字节且模型侧预算已够时**重跑 TryAdmit**（新票），成功则本笔照常受理。
-- reason 拆三态：cancelled_then_still_full / host_budget_no_victim / host_budget，便于审计区分。
-- 一次性验收：make_exit=0、0 错误、7 Built target、库
-  72019c03794b44e92b6eda0f6259c4acf4024fda63cda0a2f1f856efaa6ff59b；ctest 5/6；B7 PASS；CANCEL PASS。

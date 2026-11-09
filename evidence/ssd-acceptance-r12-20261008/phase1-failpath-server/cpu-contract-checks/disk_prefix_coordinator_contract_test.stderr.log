@@ -1,8 +1,0 @@
-[Prefix Write] d2_defer: defers=32 timeouts=1 wait_ms=35 watermark_defers=0 latency_high_entries=0 latency_ema_us_per_mib=157.
-[Prefix Write] d2_defer: defers=0 timeouts=0 wait_ms=0 watermark_defers=0 latency_high_entries=0 latency_ema_us_per_mib=31.
-[Prefix Write] d2_defer: defers=3 timeouts=1 wait_ms=3 watermark_defers=0 latency_high_entries=0 latency_ema_us_per_mib=0.
-[Prefix Write] d2_defer: defers=1 timeouts=0 wait_ms=1 watermark_defers=0 latency_high_entries=0 latency_ema_us_per_mib=60.
-[Prefix Write] d2_defer: defers=1 timeouts=0 wait_ms=0 watermark_defers=0 latency_high_entries=0 latency_ema_us_per_mib=0.
-[Prefix Write] d2_defer: defers=0 timeouts=0 wait_ms=20 watermark_defers=19 latency_high_entries=1 latency_ema_us_per_mib=185.
-[Prefix Write] d2_defer: defers=0 timeouts=0 wait_ms=0 watermark_defers=0 latency_high_entries=0 latency_ema_us_per_mib=475.
-0.91 s

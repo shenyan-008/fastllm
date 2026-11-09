@@ -1,2 +1,0 @@
-[v4-audit] OK /mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/verify-obs/round-1/cache {"object_fingerprint": "d59ec0c6ed2cb3ab1d3d55ad9dd14dfc", "records": {"OBJECT_BATCH": 506, "PREPARE": 22, "COMMIT": 22, "ERASE": 0, "METADATA": 28}, "objects": 1782, "live_roots": 22, "log_bytes": 4203311104}
-[v4-audit] 1/1 个目录通过

@@ -1,2 +1,0 @@
-CPU Instruction Info: [AVX2: ON] [AVX512F: OFF] [AVX512_VNNI: OFF] [AVX512_BF16: OFF] [AMX: OFF] 
-PASS streamed MTP/PLE norm values match checkpoint offsets without changing GDN norms

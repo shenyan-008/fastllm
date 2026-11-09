@@ -1,9 +1,0 @@
-{
-  "head": "4312d21e6a8d8bef295c1cf1cbd55300099c7db2",
-  "direct_first": true,
-  "output_tokens": 512,
-  "linear_replay_off": false,
-  "cold_control": true,
-  "tier": "T1",
-  "pool_tokens": 8192
-}

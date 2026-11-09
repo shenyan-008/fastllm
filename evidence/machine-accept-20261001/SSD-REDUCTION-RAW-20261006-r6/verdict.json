@@ -1,7 +1,0 @@
-{
-  "all_pass": false,
-  "roles": {},
-  "failures": [
-    "RuntimeError('phase off exited 1')"
-  ]
-}

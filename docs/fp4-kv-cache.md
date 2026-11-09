@@ -1,5 +1,3 @@
-> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
-
 # FP4 KV cache
 
 Qwen3.5 架构的 CUDA 分页注意力支持 NVFP4 KV 存储，包括 Qwen3.8-27B-FP8。使用 `--kv_cache_dtype fp4` 开启；也接受 `nvfp4` 和 `fp4_e2m1`。默认仍为 `auto`。
@@ -35,7 +33,7 @@ python3 test/api/test_fp4_kv_cache.py
 开启 CMake 的 `UNIT_TEST` 和 CUDA 后：
 
 ```bash
-cmake --build build --target cuda_fp4_kv_test -j30
+cmake --build build --target cuda_fp4_kv_test -j8
 ctest --test-dir build -R '^cuda_fp4_kv(_native.*)?$' --output-on-failure
 ```
 

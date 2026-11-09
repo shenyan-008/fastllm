@@ -1,5 +1,3 @@
-> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
-
 # FastLLM 多模型上下文扩展
 
 支持适用模型的静态 YaRN 扩展，包含公共配置解析、CPU/CUDA 旋转、分页缓存写入、启动容量检查和服务元数据。本文同时说明已验证范围及尚未接入的布局。下述真实模型验证基于 `9d948ec6` 之后的上下文扩展实现，日期为 2026-09-06。
@@ -134,7 +132,7 @@ Qwen3.8-27B-FP8 有 16 层全注意力、4 个 KV head、head_dim=256。按当�
 
 ```bash
 numactl -C 0-31 -m 0 cmake --build build-fastllm \
-  --target fastllm_tools contextExtensionRegression cuda_fp4_kv_test -j 30
+  --target fastllm_tools contextExtensionRegression cuda_fp4_kv_test -j 16
 numactl -C 0-31 -m 0 ctest --test-dir build-fastllm \
   -R 'context_extension|cuda_fp4_kv' --output-on-failure
 numactl -C 0-31 -m 0 compute-sanitizer --tool memcheck --error-exitcode 99 \

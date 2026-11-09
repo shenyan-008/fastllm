@@ -1,7 +1,0 @@
-[load-split] store=/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/store key=bbe51e48212c7be4419da3c666150bdbce649f22a29082fafbb17a5054f679d9 identity=efeae2631b7e6dd54c4cda59a14632b567783cc913eb610aee2155104066091e iterations=1 cold=1 mode=full(ReadSession) load=both
-[load-split] control_log_bytes=17516224512 catalog_bytes=2363392
-[load-split] fadvise path=/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/store/v4/control.log rc=0
-[load-split] iter=1 phase=read_session_load load=plain ms=2817.7 rchar_delta=645544672 read_bytes_delta=637493248 kv_bundles=448 chunk_refs=448 read_bytes_count=0 blocks=56 state_fingerprint=73cb4b86ff54fb930ccf0dffa2c2bcbfe1b3dc3a184ff4e171cacb33ab542bb1
-[load-split] fadvise path=/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/t0-load-split/store/v4/control.log rc=0
-[load-split] iter=1 phase=read_session_load load=manifest ms=481.8 rchar_delta=52909811 read_bytes_delta=54030336 kv_bundles=448 chunk_refs=448 read_bytes_count=0 blocks=56 state_fingerprint=73cb4b86ff54fb930ccf0dffa2c2bcbfe1b3dc3a184ff4e171cacb33ab542bb1
-[load-split] iter=1 phase=compare load=both state_fingerprint_equal=1 plain=73cb4b86ff54fb930ccf0dffa2c2bcbfe1b3dc3a184ff4e171cacb33ab542bb1 manifest=73cb4b86ff54fb930ccf0dffa2c2bcbfe1b3dc3a184ff4e171cacb33ab542bb1

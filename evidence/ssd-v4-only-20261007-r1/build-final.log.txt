@@ -1,9 +1,0 @@
-[  0%] Building CXX object CMakeFiles/fastllm_tools.dir/src/models/qwen3_5.cpp.o
-[  0%] Building CXX object CMakeFiles/fastllm_tools.dir/src/utils/disk_prefix_cache.cpp.o
-[  2%] Building CXX object CMakeFiles/fastllm_tools.dir/tools/src/pytools.cpp.o
-In file included from /mnt/nvme/LLM/0925/fastllm/src/models/qwen3_5.cpp:9245:
-/mnt/nvme/LLM/0925/fastllm/src/models/qwen3_5_persistent.inc:264:12: warning: ‘fastllm::Qwen35PersistentCache::Job’ has a field ‘std::shared_ptr<fastllm::{anonymous}::Qwen35LinearPrefixSnapshot> fastllm::Qwen35PersistentCache::Job::snapshot’ whose type has internal linkage [-Wsubobject-linkage]
-  264 |     struct Job {
-      |            ^~~
-[  2%] Linking CXX shared library tools/ftllm/libfastllm_tools.so
-[100%] Built target fastllm_tools

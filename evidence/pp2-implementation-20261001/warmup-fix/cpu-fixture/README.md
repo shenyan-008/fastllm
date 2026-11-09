@@ -1,1 +1,0 @@
-CPU-only fixture：仅编译4个小测试，链接warmup-fix/prechange中冻结的SM75库；red头文件重放旧源码的采样/偏移行为，green直接使用当前产品头文件中的helper。这里不编译CUDA或完整模型，不能代替新库及十卡实测。

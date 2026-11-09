@@ -1,8 +1,0 @@
-phase=initial
-state=PASSED_CONTROL
-service_pid=32852
-monitor_pid=34987
-L1_HIT=cached_tokens_5248
-L2_SPILL=spill_success_pages_at_least_9353
-SSD_MISS=cached_tokens_0_wait_ms_0
-outputs_equal=true

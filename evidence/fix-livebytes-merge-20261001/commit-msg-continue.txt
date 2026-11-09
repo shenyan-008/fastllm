@@ -1,8 +1,0 @@
-SSD 保最新：取消选择器 break→continue（子代理复核认定的关键缺陷）
-
-- 复核指出：FIFO 深度 2 的真机形态是 [A 正在提交, B 已 posted 未认领]；见到 A(committing) 就
-  break 会把唯一可取消的 B 一起放弃 ⇒ 修复在真机上仍会全部 host_budget_no_victim。
-- 改为 continue：跳过已过不可逆点的 A，继续找更旧的可取消作业；存活者顺序不变，不违反
-  '投递顺序=受理顺序'（被取消的 B 仍比申请准入的最新那笔更旧）。
-- 一次性验收：make_exit=0、0 错误、7 Built target、库
-  d0ee542a806d19fea20b3a8486dddbb27f1bae3486ac74e40dd8d9492d44ca03；ctest 5/6；B7 PASS；CANCEL PASS。

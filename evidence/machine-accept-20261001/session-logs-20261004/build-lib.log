@@ -1,7 +1,0 @@
-[  3%] Building CXX object CMakeFiles/fastllm_tools.dir/src/utils/disk_prefix_write_coordinator.cpp.o
-[  3%] Building CXX object CMakeFiles/fastllm_tools.dir/src/utils/disk_prefix_cache.cpp.o
-[  3%] Building CXX object CMakeFiles/fastllm_tools.dir/src/utils/disk_prefix_storage_config.cpp.o
-[  3%] Building CXX object CMakeFiles/fastllm_tools.dir/src/utils/disk_prefix_format_v4.cpp.o
-[  3%] Building CXX object CMakeFiles/fastllm_tools.dir/src/utils/disk_prefix_legacy_v3_reader.cpp.o
-[  3%] Linking CXX shared library tools/ftllm/libfastllm_tools.so
-[100%] Built target fastllm_tools

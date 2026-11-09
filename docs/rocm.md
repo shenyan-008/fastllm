@@ -1,5 +1,3 @@
-> **2026-10-21 用户最新构建规则：后续新启动的构建默认统一使用 30 线程（`-j30` / `--parallel 30`），不再要求占满 CPU，以免影响其他项目和服务；已经启动的构建继续运行，不要求中断或改参。** CUDA 构建继续显式指定 SM75（`-DCMAKE_CUDA_ARCHITECTURES=75`）。本页保留的旧并发数、实际命令、峰值、收据和失败仅代表历史事实；旧并发要求由本规则覆盖，禁止回写历史证据。
-
 # ROCm 编译与 wheel 打包
 
 本文维护在 `master` 分支，以下构建命令在 **`rocm` 分支**执行。该分支提供独立的 HIP 构建、采样实现和 `ftllm-rocm` 打包入口；本文中的 Python SDK 版本为 **10.0.0**。
@@ -159,7 +157,7 @@ cmake -S . -B build-rocm-dev -G Ninja \
   -DUSE_ROCM=ON -DUSE_CUDA=OFF -DUSE_NUMAS=ON \
   -DROCM_ARCH='gfx1100;gfx942' \
   -DCMAKE_CXX_COMPILER=/usr/bin/g++
-cmake --build build-rocm-dev --target fastllm_tools --parallel 30
+cmake --build build-rocm-dev --target fastllm_tools --parallel 12
 ```
 
 这里生成的是开发用共享库。分发 Python 包时使用前面的 wheel 脚本，它会设置统一 CPU 基线、生成运行库加载代码、附带 libnuma 和许可证，并声明对应 GPU 设备包的 pip extras。不要直接把开发目录中的 `.so` 当作完整 pip 包分发。

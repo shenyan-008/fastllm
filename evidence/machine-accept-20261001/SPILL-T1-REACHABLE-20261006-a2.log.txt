@@ -1,8 +1,0 @@
-[transformers] PyTorch was not found. Models won't be available and only tokenizers, configuration and file/data utilities can be used.
-prepared variant=0 prompt_tokens=4842
-prepared variant=1 prompt_tokens=4842
-server_pid=2621
-{"name": "A", "status": 200, "seconds": 3.788454294204712}
-{"name": "B", "status": 200, "seconds": 3.2045226097106934}
-{"name": "A-revisit", "status": 200, "seconds": 0.39955663681030273}
-verdict={"completed": true, "all_pass": true, "counters_max": {"l2_enabled": 1, "hook_registrations": 128, "on_record_page": 26496, "worker_tasks": 9472, "spill_success_pages": 9472, "lru_evicted_pages": 0, "spill_pool_bytes": 310378496, "queue_dropped_tasks": 0, "restore_calls": 1, "restore_hit_pages": 1408}, "spill_restore_lines": 1, "kv_pool_lines": ["[Fastllm] KV Cache Token limit: 8192 tokens (totalPages=64, pageLen=128).", "Fastllm KV Cache Token limit: 8192 tokens (pageLen=128)."], "server_exit_code": -15}

@@ -1,7 +1,0 @@
-[transformers] PyTorch was not found. Models won't be available and only tokenizers, configuration and file/data utilities can be used.
-phase=off pid=127015
-phase=on pid=127657
-phase=restart pid=128846
-all_pass=False gates={'all_workers_succeeded': True, 'cold_token_ids_equal': True, 'primary_hot_reused': True, 'ram_reused': True, 'restart_reused': True, 'restart_ids_equal': False, 'pool_compressed': True, '512_output_ids_equal': False, '512_repeat_ids_equal': False, 'zero_write_failures': True, 'default_background_policy': True, 'background_prefetch_used': True, 'ram_spill_transport': True, 'image-first_ids_equal': True, 'image-first_hot_reused': True, 'image-middle_ids_equal': True, 'image-middle_hot_reused': True, 'image-last_ids_equal': True, 'image-last_hot_reused': True, 'concurrent_ids_equal': True, 'cold_idle_not_added': True, 'cold_latency_not_regressed': True, 'hot_latency_not_regressed': True, 'hot_idle_not_added': True, 'restart_idle_bounded': True, 'on_repeat_logits': True, 'off_on_logits': False} failures=[]
-
-EARLY-STOP: 512 output mismatch and on repeat mismatch observed; no further runs, no 16K acceptance.

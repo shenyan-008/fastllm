@@ -1,5 +1,0 @@
-status=STOPPED
-recorded_at=2026-10-08T13:05:52+08:00
-short_pressure=L2_HIT_6912_TOKENS_RESTORE_64.6MS
-service_pid=21784
-monitor_pid=23878

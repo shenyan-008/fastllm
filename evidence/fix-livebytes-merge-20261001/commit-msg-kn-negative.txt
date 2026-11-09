@@ -1,8 +1,0 @@
-SSD 文档：记录"保最新"真机复跑的负面结论与下一步
-
-- 三档过载复跑（库 32af6b12…，run-keepnewest.log）显示：丢点数与改动前完全相同，
-  原因全部是 host_budget_no_victim ⇒ CancelOldestPending 在真实流水线下一次都没找到牺牲者
-  （FIFO 深度 2，作业在预算告急时已全部 posted，按保序约束不可取消）。
-- 真正生效的缓解只有默认预算 512→2048（目标负载 0 丢点）；丢点现在可见且有归因。
-- 记录下一步方案：把取消扩到"已投给 actor、尚未写 COMMIT"的作业（actor 提交前检查
-  cancelRequested），并给出复跑断言。

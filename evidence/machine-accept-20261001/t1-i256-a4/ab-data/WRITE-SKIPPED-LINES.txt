@@ -1,2 +1,0 @@
-[Prefix SSD] write_skipped: tokens=51200 reason=ssd_pin_window_budget lane=2.
-[Prefix SSD] write_skipped: tokens=36864 reason=ssd_pin_window_budget lane=1.

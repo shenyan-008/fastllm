@@ -1,5 +1,0 @@
-修正 SSD 默认读策略与重复写终态
-
-启动 exporter 的默认 auto 覆盖了 native never，热请求因存储查询排空而等待 SSD。统一默认为 never，保留显式 auto/always。
-复用已有协调器的 Joined/AlreadyDurable 语义，不将等价在途写误报为丢点；owner 失败仍由写入排空门禁上报。
-T0 已复现并验证默认配置，保留第一轮实机性能回退及排空失败证据；新实机复验待执行。

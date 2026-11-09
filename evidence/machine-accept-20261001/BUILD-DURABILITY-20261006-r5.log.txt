@@ -1,3 +1,0 @@
-[  2%] Building CXX object CMakeFiles/fastllm_tools.dir/src/utils/disk_prefix_cache.cpp.o
-[  2%] Linking CXX shared library tools/ftllm/libfastllm_tools.so
-[100%] Built target fastllm_tools

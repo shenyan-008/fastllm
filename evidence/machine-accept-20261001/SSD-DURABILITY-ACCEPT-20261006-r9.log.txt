@@ -1,5 +1,0 @@
-[transformers] PyTorch was not found. Models won't be available and only tokenizers, configuration and file/data utilities can be used.
-phase=off pid=155156
-phase=on pid=157718
-matrix failure: RuntimeError("lossless gates failed before restart: {'512_output_ids_equal': False, '512_repeat_ids_equal': False, 'off_on_logits': False}")
-all_pass=False gates=None failures=['RuntimeError("lossless gates failed before restart: {\'512_output_ids_equal\': False, \'512_repeat_ids_equal\': False, \'off_on_logits\': False}")']

@@ -1,5 +1,0 @@
-c0e974feb7a30de51dea134c861a68f699cbc80e09e587c4171049b88666c760  src/models/qwen4_exp.cpp
-68bd509284dea12a01b573622c7f96edf68bec298d1289488f9495624b8c0b6e  include/models/qwen4_exp.h
-1c690a7d93e13578d6799409990ba4f251e5c58d7d761185edaf85075a7a6deb  src/devices/cuda/fastllm-cuda.cu
-2f6aba7928dfc9f22ab6a431e23ce2f0643cbce2cdd4561acd0159d11008b986  include/devices/cuda/fastllm-cuda.cuh
-001a4cada4684ebcb5c4296dc5fb15ba9d456a36d5056ada591b4cd996290b53  evidence/pp2-implementation-20261001/prechange-current.patch

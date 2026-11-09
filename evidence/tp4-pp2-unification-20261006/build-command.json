@@ -1,1 +1,0 @@
-["cmake", "--build", "/mnt/nvme/LLM/0925/fastllm-tp4-pp2-unified-20261006/build-unified-sm75", "--target", "fastllm_tools", "qwen4_pipeline_graph_boundary_test", "qwen4_pipeline_layout_test", "streaming_load_budget_test", "infer_stage_checkpoints_test", "infer_pipeline_boundary_test", "--parallel", "36"]

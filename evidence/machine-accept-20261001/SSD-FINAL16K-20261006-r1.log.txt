@@ -1,5 +1,0 @@
-[transformers] PyTorch was not found. Models won't be available and only tokenizers, configuration and file/data utilities can be used.
-phase=off pid=169061
-phase=on pid=171769
-phase=restart pid=174996
-all_pass=False gates={'all_workers_succeeded': True, 'cold_token_ids_equal': True, 'primary_hot_reused': True, 'ram_reused': True, 'restart_reused': True, 'restart_ids_equal': False, 'pool_compressed': True, 'zero_write_failures': True, 'default_background_policy': True, 'background_prefetch_used': True, 'cold_idle_not_added': True, 'cold_latency_not_regressed': True, 'hot_latency_not_regressed': True, 'hot_idle_not_added': True, 'restart_idle_bounded': True} failures=[]

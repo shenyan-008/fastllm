@@ -1,8 +1,0 @@
-{"time": "2026-10-06T20:05:54.630328+08:00", "visible_devices": "5,6,7,8,9", "loads_model": false}
-{"cuInit": 999}
-{"visible_device": 0, "physical_gpu": 5, "set_device": 999, "get_device": 999, "actual_device": -1}
-{"visible_device": 1, "physical_gpu": 6, "set_device": 999, "get_device": 999, "actual_device": -1}
-{"visible_device": 2, "physical_gpu": 7, "set_device": 999, "get_device": 999, "actual_device": -1}
-{"visible_device": 3, "physical_gpu": 8, "set_device": 999, "get_device": 999, "actual_device": -1}
-{"visible_device": 4, "physical_gpu": 9, "set_device": 999, "get_device": 999, "actual_device": -1}
-{"nvidia_smi_exit": 0, "stdout": "5, 00000000:0B:00.0, 0, 0, 15946\n6, 00000000:0C:00.0, 0, 0, 15946\n7, 00000000:0D:00.0, 0, 0, 15946\n8, 00000000:0E:00.0, 0, 0, 15946\n9, 00000000:0F:00.0, 0, 0, 15946\n", "stderr": "Unable to determine the device handle for GPU0: 0000:04:00.0: Unknown Error\nUnable to determine the device handle for GPU1: 0000:05:00.0: Unknown Error\nUnable to determine the device handle for GPU2: 0000:06:00.0: Unknown Error\nUnable to determine the device handle for GPU3: 0000:07:00.0: Unknown Error\nUnable to determine the device handle for GPU4: 0000:08:00.0: Unknown Error\n"}

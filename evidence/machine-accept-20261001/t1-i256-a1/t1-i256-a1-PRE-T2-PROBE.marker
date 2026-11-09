@@ -1,1 +1,0 @@
-PRE-T2-PROBE interval=256 final_tokens=40000 disk_gb=16 traffic=6 concurrency=3

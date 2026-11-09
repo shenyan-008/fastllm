@@ -1,4 +1,0 @@
-[one-session] 开始 09:38:03 tag=t1-i256-a1 run_dir=/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/one-session-t1-i256-a1
-[one-session] ⚠️ 参数≠T2 正式口径：final-tokens=40000 interval=256 disk-gb=16 traffic=6 concurrency=3
-[one-session] ℹ️ 本跑为 PRE-T2-PROBE：interval=256 ⇒ 可给门③**早期读数**（规模够时），但**不替代 T2 正式验收**
-[one-session] 主验收结束 rc=1 09:42:23

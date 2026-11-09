@@ -1,8 +1,0 @@
-phase=initial
-state=COMPLETED
-service_pid=4435
-monitor_pid=4438
-cold_A=cached_tokens_0_spill_success_pages_4097
-hot_A=L1_GPU_cached_tokens_5248
-cold_B=SSD_MISS_wait_ms_0_cached_tokens_0
-output_all=OK

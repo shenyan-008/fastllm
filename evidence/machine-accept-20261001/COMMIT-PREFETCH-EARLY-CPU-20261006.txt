@@ -1,9 +1,0 @@
-提前完成重启预热的 CPU 装配
-
-CPU host-only Import 复用已就绪的 TP 布局，不再等待最终 GPU 页池。
-预热只落入主机 tier，避免将第二条 CPU hint 串在第一条 GPU promotion 后。
-后台存储启动移到 collective 自测之后，防止辅助 I/O 干扰主路选择。
-
-撤掉验收里的请求前等待，重启首请求必须直接采用产品已完成的预热。
-三组验收固定 NCCL 排除上一轮 collective 选择差异，产品默认未改。
-SM75 make -j36 fastllm_tools 通过，error: 数为 0；新矩阵尚未执行。

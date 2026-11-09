@@ -1,6 +1,0 @@
-[Prefix SSD] hashing target and speculative semantic contents for storage format v4...
-[Prefix SSD] identity=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, family=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, format=v4, directory=/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/unused-policy-probe, quota=274877906944, file=2147483648, restore=auto, legacy_roots=0, capabilities=0x1f
-Traceback (most recent call last):
-  File "/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/evidence/tools/prefix_default_policy_probe.py", line 25, in <module>
-    assert actual == expected,(actual,expected)
-AssertionError: ('auto', 'never')

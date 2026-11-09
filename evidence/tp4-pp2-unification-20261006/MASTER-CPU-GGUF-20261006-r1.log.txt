@@ -1,46 +1,0 @@
-CPU Instruction Info: [AVX2: ON] [AVX512F: OFF] [AVX512_VNNI: OFF] [AVX512_BF16: OFF] [AMX: OFF] 
-PASS: packed Qwen4 embedding matches FP32 import and respects CUDA policy
-Load model from files:
-/mnt/nvme/LLM/0925/fastllm/build-fastllm/master-cpu-preservation-20261006-r1/fixture-gxrFPf/tiny-00001-of-00003.gguf
-/mnt/nvme/LLM/0925/fastllm/build-fastllm/master-cpu-preservation-20261006-r1/fixture-gxrFPf/tiny-00002-of-00003.gguf
-/mnt/nvme/LLM/0925/fastllm/build-fastllm/master-cpu-preservation-20261006-r1/fixture-gxrFPf/tiny-00003-of-00003.gguf
-general.architecture = qwen4exp
-general.name = Qwen4 GGUF regression
-Load block_cnt = 2
-Load num_attention_heads = 2
-Load num_key_value_heads = 1
-Load embed_dim = 256
-Load max_positions = 32768
-Load rms_norm_eps = 0.000001
-[Fastllm] GGUF target: loading Qwen4 MTP GGUF from /mnt/nvme/LLM/0925/fastllm/build-fastllm/master-cpu-preservation-20261006-r1/fixture-gxrFPf/mtp.gguf
-Loading 1 Loading 3 Loading 5 Loading 6 Loading 8 Loading 10 Loading 11 Loading 13 Loading 15 Loading 16 Loading 18 Loading 20 Loading 21 Loading 23 Loading 25 Loading 26 Loading 28 Loading 30 Loading 31 Loading 33 Loading 35 Loading 36 Loading 38 Loading 40 Loading 41 Loading 43 Loading 45 Loading 46 Loading 48 Loading 50 Loading 51 Loading 53 Loading 55 Loading 56 Loading 58 Loading 60 Loading 61 Loading 63 Loading 65 Loading 66 Loading 68 Loading 70 Loading 71 Loading 73 Loading 75 Loading 76 Loading 78 Loading 80 Loading 81 Loading 83 Loading 85 Loading 86 Loading 88 Loading 90 Loading 91 Loading 93 Loading 95 Loading 96 Loading 98 Loading 100 
-PASS: external Qwen4 MTP GGUF, packed expert split, dense/norm dtype and preparation
-Load model from files:
-/mnt/nvme/LLM/0925/fastllm/build-fastllm/master-cpu-preservation-20261006-r1/fixture-gxrFPf/tiny-00001-of-00003.gguf
-/mnt/nvme/LLM/0925/fastllm/build-fastllm/master-cpu-preservation-20261006-r1/fixture-gxrFPf/tiny-00002-of-00003.gguf
-/mnt/nvme/LLM/0925/fastllm/build-fastllm/master-cpu-preservation-20261006-r1/fixture-gxrFPf/tiny-00003-of-00003.gguf
-general.architecture = qwen4exp
-general.name = Qwen4 GGUF regression
-Load block_cnt = 2
-Load num_attention_heads = 2
-Load num_key_value_heads = 1
-Load embed_dim = 256
-Load max_positions = 32768
-Load rms_norm_eps = 0.000001
-Loading 3 Loading 7 Loading 11 Loading 14 Loading 18 Loading 22 Loading 25 Loading 29 Loading 33 Loading 37 Loading 40 Loading 44 Loading 48 Loading 51 Loading 55 Loading 59 Loading 62 Loading 66 Loading 70 Loading 74 Loading 77 Loading 81 Loading 85 Loading 88 Loading 92 Loading 96 Loading 100 [Qwen4 PLE] device=disk shards=1 PLE_HOST_BYTES=0 disk_bytes=216.
-
-[Qwen4 PLE] device=disk shards=1 PLE_HOST_BYTES=0 disk_bytes=216.
-Load model from files:
-/mnt/nvme/LLM/0925/fastllm/build-fastllm/master-cpu-preservation-20261006-r1/fixture-gxrFPf/tiny-00001-of-00003.gguf
-/mnt/nvme/LLM/0925/fastllm/build-fastllm/master-cpu-preservation-20261006-r1/fixture-gxrFPf/tiny-00002-of-00003.gguf
-/mnt/nvme/LLM/0925/fastllm/build-fastllm/master-cpu-preservation-20261006-r1/fixture-gxrFPf/tiny-00003-of-00003.gguf
-general.architecture = qwen4exp
-general.name = Qwen4 GGUF regression
-Load block_cnt = 2
-Load num_attention_heads = 2
-Load num_key_value_heads = 1
-Load embed_dim = 256
-Load max_positions = 32768
-Load rms_norm_eps = 0.000001
-Loading 3 Loading 7 Loading 11 Loading 14 Loading 18 Loading 22 Loading 25 Loading 29 Loading 33 Loading 37 Loading 40 Loading 44 Loading 48 Loading 51 Loading 55 Loading 59 Loading 62 Loading 66 Loading 70 Loading 74 Loading 77 Loading 81 Loading 85 Loading 88 Loading 92 Loading 96 Loading 100 
-PASS: Qwen4 three-shard GGUF import, layouts, quantized PLE and norms

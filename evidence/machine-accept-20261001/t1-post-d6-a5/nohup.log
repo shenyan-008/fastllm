@@ -1,4 +1,0 @@
-[one-session] 开始 08:27:32 tag=t1-post-d6-a5 run_dir=/mnt/nvme/LLM/0925/fastllm-ssd-rewrite/build-rewrite/ssd-throughput-v4/one-session-t1-post-d6-a5
-[one-session] ⚠️ 参数≠T2 正式口径：final-tokens=40000 interval=2048 disk-gb=16 traffic=6 concurrency=3
-[one-session] ⚠️ 本跑产物【不得用于判门③】（压缩额度下命中率口径与 T2 不同）
-[one-session] 主验收结束 rc=0 08:35:42

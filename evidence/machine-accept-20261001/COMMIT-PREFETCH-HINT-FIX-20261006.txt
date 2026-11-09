@@ -1,8 +1,0 @@
-修复重启预热 metadata 契约
-
-PutMetadata 仅接受 JSON 对象；将 restart hints 数组包装为对象并匹配读取。
-辅助 hint 写入异常不再使已受理的 KV writer 失败，仍打印并由验收判失败。
-一次合并验收发现重启门未过；其余 512 token、token IDs、logits、主缓存命中通过。
-复验同时检查零 write_skipped、零 drain timeout 与后台 prefetch 实际执行。
-
-SM75 make -j36 fastllm_tools 通过，error: 数为 0；复验尚未执行。

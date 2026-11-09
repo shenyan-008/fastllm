@@ -1,8 +1,0 @@
-{"time": "2026-10-06T20:13:50.050142+08:00", "visible_devices": "5,6,7,8,9", "model_loaded": false, "boot_id": "3d1fcc0c-4a98-4722-9aea-6cf1f2eb8c74"}
-{"cuInit": 0}
-{"visible": 0, "physical": 5, "set_device": 0, "get_device": 0, "actual": 0}
-{"visible": 1, "physical": 6, "set_device": 0, "get_device": 0, "actual": 1}
-{"visible": 2, "physical": 7, "set_device": 0, "get_device": 0, "actual": 2}
-{"visible": 3, "physical": 8, "set_device": 0, "get_device": 0, "actual": 3}
-{"visible": 4, "physical": 9, "set_device": 0, "get_device": 0, "actual": 4}
-{"nvidia_smi_exit": 0, "stdout": "0, 00000000:04:00.0, 0, 0, 15946\n1, 00000000:05:00.0, 0, 0, 15946\n2, 00000000:06:00.0, 0, 0, 15946\n3, 00000000:07:00.0, 0, 0, 15946\n4, 00000000:08:00.0, 0, 0, 15946\n5, 00000000:0B:00.0, 0, 135, 15811\n6, 00000000:0C:00.0, 0, 135, 15811\n7, 00000000:0D:00.0, 0, 135, 15811\n8, 00000000:0E:00.0, 0, 135, 15811\n9, 00000000:0F:00.0, 3, 135, 15811\n", "stderr": "", "all_selected_cuda_ok": true}

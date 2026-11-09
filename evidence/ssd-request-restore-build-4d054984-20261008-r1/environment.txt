@@ -1,3 +1,0 @@
-CONDA_DEFAULT_ENV=fastllm6
-CONDA_PREFIX=/home/sy/miniconda3/envs/fastllm6
-TMPDIR=/mnt/nvme/LLM/0925/fastllm/evidence/ssd-request-restore-build-4d054984-20261008-r1/tmp
