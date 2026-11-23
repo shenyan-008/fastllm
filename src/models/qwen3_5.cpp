@@ -21517,7 +21517,7 @@ namespace fastllm {
     }
 
     bool Qwen3_5Model::Qwen35MTPForward(
-        bool useGPUForward,
+        bool useGPUForward, Qwen35InputMode inputMode,
         ResponseContext *context,
         const Data &inputIds,
         const std::vector <Data*> &attentionMask,
@@ -21530,6 +21530,7 @@ namespace fastllm {
         std::vector <int> &keptInputLens) {
 #ifndef USE_CUDA
         (void)useGPUForward;
+        (void)inputMode;
         (void)context;
         (void)inputIds;
         (void)attentionMask;
@@ -21597,12 +21598,14 @@ namespace fastllm {
         // and recover only rejected GDN prefixes. Reuse the batched recovery
         // path for one request instead of writing a full state per draft.
         // Graph verification keeps its existing stable snapshot addresses.
-        if (!kvMemConfig.enabled && useDFlash && seqLens[0] > 1 &&
+        // Short prompt tails may have the same shape and restored draft cache.
+        if (inputMode == Qwen35InputMode::Decode &&
+            !kvMemConfig.enabled && useDFlash && seqLens[0] > 1 &&
             seqLens[0] <= QWEN35_MTP_FAST_SEQ_MAX &&
             DFlashDraftsPerStep() <= QWEN35_MTP_PREFIX_SNAPSHOT_MAX &&
             !Qwen35CudaGraphEnabled() &&
             Qwen35DFlashBatchPrefixSnapshotsEnabled() &&
-            Qwen35MTPBatchForward(useGPUForward, {context}, inputIds,
+            Qwen35MTPBatchForward(useGPUForward, inputMode, {context}, inputIds,
                                   attentionMask, positionIds, seqLens,
                                   pastKeyValues, generationConfigs,
                                   acceptedTokens, nextInputTokens, keptInputLens)) {
@@ -22807,6 +22810,7 @@ namespace fastllm {
         mtpProfileMark(mtpProfileSetupUs);
         std::vector<int> targetRet;
         bool isSpeculativeValidation =
+            (!useDFlash || inputMode == Qwen35InputMode::Decode) &&
             (!Qwen35ChunkPrefillEnabled() || context->curTokens > 0) &&
             seqLen >= 2 && seqLen <= mtpDraftsPerStep + 1 &&
             activeCacheTokens > 0 && context->preTokens > seqLen;
@@ -24477,7 +24481,7 @@ namespace fastllm {
     }
 
     bool Qwen3_5Model::Qwen35MTPBatchForward(
-        bool useGPUForward,
+        bool useGPUForward, Qwen35InputMode inputMode,
         const std::vector<ResponseContext*> &contexts,
         const Data &inputIds,
         const std::vector<Data*> &attentionMask,
@@ -24490,6 +24494,7 @@ namespace fastllm {
         std::vector<int> &keptInputLens, int draftsPerStepOverride) {
 #ifndef USE_CUDA
         (void)useGPUForward;
+        (void)inputMode;
         (void)contexts;
         (void)inputIds;
         (void)attentionMask;
@@ -24502,10 +24507,9 @@ namespace fastllm {
         (void)keptInputLens;
         return false;
 #else
-        if (pdMixPromptTail) {
+        if (inputMode == Qwen35InputMode::DecodeWithPrefillTail) {
             // PDMIX: the last row is a non-final prompt chunk that rides the
             // verify forward. Verify logic below sees only the first rows.
-            pdMixPromptTail = false;
             const int all = (int)contexts.size();
             AssertInFastLLM(all >= 2 && (int)seqLens.size() == all &&
                             (int)positionIds.size() >= all &&
@@ -24550,7 +24554,8 @@ namespace fastllm {
                 generationConfigs.begin(), generationConfigs.begin() + verifyRows);
             bool ok = false;
             try {
-                ok = Qwen35MTPBatchForward(useGPUForward, verifyContexts, verifyInputIds,
+                ok = Qwen35MTPBatchForward(useGPUForward, Qwen35InputMode::Decode,
+                    verifyContexts, verifyInputIds,
                     verifyMasks, verifyPositions, verifySeqLens, verifyKeyValues,
                     verifyConfigs, acceptedTokens, nextInputTokens, keptInputLens,
                     draftsPerStepOverride);
@@ -24581,7 +24586,7 @@ namespace fastllm {
         }
 
         const bool useDFlash = HasDFlashWeights();
-        if (batch == 1 && !useDFlash) {
+        if (useDFlash ? inputMode != Qwen35InputMode::Decode : batch == 1) {
             return false;
         }
         const int configuredDraftsPerStep = useDFlash ?
@@ -28852,7 +28857,7 @@ namespace fastllm {
                 } else if (selectedMultimodal && selectedIsPrompt &&
                            singleContext != nullptr) {
                     ret = model->Qwen35ForwardMultimodal(
-                        singleContext,
+                        Qwen35InputMode::Prefill, singleContext,
                         inputIds,
                         attentionMasks[0] == nullptr ? Data() : *attentionMasks[0],
                         positionIds[0] == nullptr ? Data() : *positionIds[0],
@@ -29333,6 +29338,8 @@ namespace fastllm {
                     }
                 } else {
                     auto batchStartTime = std::chrono::system_clock::now();
+                    const auto inputMode = pdMixRound ? Qwen35InputMode::DecodeWithPrefillTail :
+                        (selectedIsPrompt ? Qwen35InputMode::Prefill : Qwen35InputMode::Decode);
                     if (mixedRowsSelected) {
                         const bool oldCollect = model->speculativeCollectAllLogits;
                         const bool oldCapture = model->speculativeCaptureAllHiddenStates;
@@ -29742,16 +29749,15 @@ namespace fastllm {
                         }
                         releaseMultiPrefillHidden();
                     } else if (seqLens.size() > 1) {
-                        model->pdMixPromptTail = pdMixRound;
                         usedMtpForward = model->Qwen35MTPBatchForward(
-                            true, tokenContexts, inputIds, attentionMasks,
+                            true, inputMode, tokenContexts, inputIds, attentionMasks,
                             forwardPositionIds,
                             seqLens, pastKeyValues, generationConfigs,
                             acceptedTokenLists, nextInputTokenLists, keptInputLens,
                             schedulerDraftsPerStep);
                     } else {
                         usedMtpForward = model->Qwen35MTPForward(
-                            true, singleContext, inputIds, attentionMasks,
+                            true, inputMode, singleContext, inputIds, attentionMasks,
                             forwardPositionIds,
                             seqLens, pastKeyValues, generationConfigs,
                             acceptedTokenLists, nextInputTokenLists, keptInputLens);
@@ -40752,7 +40758,10 @@ namespace fastllm {
         std::vector<std::vector<int>> accepted, next;
         std::vector<int> kept;
         bool usedMtp = false;
-        return Qwen35ForwardMultimodal(context, inputIds, attentionMask, positionIds,
+        // The generic scheduler's legacy multimodal interface uses this index.
+        const auto inputMode = context->intParams["index"] == 0 ?
+            Qwen35InputMode::Prefill : Qwen35InputMode::Decode;
+        return Qwen35ForwardMultimodal(inputMode, context, inputIds, attentionMask, positionIds,
             context->pastKeyValues, context->multimodalInput, generationConfig,
             lastTokens, logits, accepted, next, kept, usedMtp);
     }
@@ -40772,13 +40781,13 @@ namespace fastllm {
         std::vector<int> keptInputLens;
         bool usedMtpForward = false;
         return Qwen35ForwardMultimodal(
-            nullptr, inputIds, attentionMask, positionIds, pastKeyValues,
+            Qwen35InputMode::Prefill, nullptr, inputIds, attentionMask, positionIds, pastKeyValues,
             multimodalInput, generationConfig, lastTokens, retLogits,
             acceptedTokens, nextInputTokens, keptInputLens, usedMtpForward);
     }
 
     std::vector <int> Qwen3_5Model::Qwen35ForwardMultimodal(
-            ResponseContext *context,
+            Qwen35InputMode inputMode, ResponseContext *context,
             const fastllm::Data &inputIds,
             const fastllm::Data &attentionMask,
             const fastllm::Data &positionIds,
@@ -40831,7 +40840,7 @@ namespace fastllm {
                     generationConfig
                 };
                 usedMtpForward = Qwen35MTPForward(
-                    true, context, inputIds, attentionMasks, positionIdVec,
+                    true, inputMode, context, inputIds, attentionMasks, positionIdVec,
                     seqLens, pagedPastKeyValues, generationConfigs,
                     acceptedTokens, nextInputTokens, keptInputLens);
                 if (usedMtpForward) {

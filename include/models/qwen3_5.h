@@ -396,9 +396,6 @@ namespace fastllm {
         // prompt chunk. Set by Qwen35MTPBatchForward around its ForwardGPU call;
         // constant while TP workers run.
         int pdMixVerifyTokens = 0;
-        // Scheduler: the last row of the next Qwen35MTPBatchForward call is that
-        // prompt chunk.
-        bool pdMixPromptTail = false;
         struct PdMixTail {
             bool active = false, ran = false;
             ResponseContext *ctx = nullptr;
@@ -699,8 +696,9 @@ namespace fastllm {
                               const std::vector<int> &sampleRows,
                               std::vector<Data> *sampledHiddenStates = nullptr);
         void Qwen35MTPLoop();
+        enum class Qwen35InputMode { Prefill, Decode, DecodeWithPrefillTail };
         bool Qwen35MTPForward(
-                bool useGPUForward,
+                bool useGPUForward, Qwen35InputMode inputMode,
                 ResponseContext *context,
                 const Data &inputIds,
                 const std::vector <Data*> &attentionMask,
@@ -712,7 +710,7 @@ namespace fastllm {
                 std::vector <std::vector <int> > &nextInputTokens,
                 std::vector <int> &keptInputLens);
         std::vector <int> Qwen35ForwardMultimodal(
-                ResponseContext *context,
+                Qwen35InputMode inputMode, ResponseContext *context,
                 const Data &inputIds,
                 const Data &attentionMask,
                 const Data &positionIds,
@@ -726,7 +724,7 @@ namespace fastllm {
                 std::vector <int> &keptInputLens,
                 bool &usedMtpForward);
         bool Qwen35MTPBatchForward(
-                bool useGPUForward,
+                bool useGPUForward, Qwen35InputMode inputMode,
                 const std::vector <ResponseContext*> &contexts,
                 const Data &inputIds,
                 const std::vector <Data*> &attentionMask,
