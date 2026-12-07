@@ -13,8 +13,16 @@ import importlib.metadata as importlib_metadata
 import logging
 import site
 import sys
+from array import array
 from collections import OrderedDict
 from typing import Optional, Tuple, Union, List, Callable, Dict, Any;
+
+try:
+    from .chat_template import apply_hf_chat_template, normalize_conversation
+    from .inkling2_multimodal import image_messages, image_payload
+except ImportError:
+    from chat_template import apply_hf_chat_template, normalize_conversation
+    from inkling2_multimodal import image_messages, image_payload
 
 try:
     from .generation_errors import PromptTooLongError, CapacityUnavailableError
@@ -393,6 +401,9 @@ if hasattr(fastllm_lib, "create_llm_model_fromhf_with_context"):
     fastllm_lib.create_llm_model_fromhf_with_context.argtypes = (
         fastllm_lib.create_llm_model_fromhf.argtypes + [ctypes.c_int, ctypes.c_char_p])
     fastllm_lib.create_llm_model_fromhf_with_context.restype = ctypes.c_int
+    if hasattr(fastllm_lib, "create_pd_prefill_model_fromhf_with_context"):
+        fastllm_lib.create_pd_prefill_model_fromhf_with_context.argtypes = fastllm_lib.create_llm_model_fromhf_with_context.argtypes
+        fastllm_lib.create_pd_prefill_model_fromhf_with_context.restype = ctypes.c_int
     fastllm_lib.get_llm_context_result.argtypes = []
     fastllm_lib.get_llm_context_result.restype = ctypes.c_char_p
     fastllm_lib.get_llm_context_config.argtypes = [ctypes.c_int]
@@ -437,6 +448,10 @@ fastllm_lib.launch_response_llm_model.argtypes = [ctypes.c_int, ctypes.c_int, ct
                                                   ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
 fastllm_lib.launch_response_llm_model.restype = ctypes.c_int
 
+if hasattr(fastllm_lib, "enable_dfly2_llm_model"):
+    fastllm_lib.enable_dfly2_llm_model.argtypes = [ctypes.c_int, ctypes.c_int]
+    fastllm_lib.enable_dfly2_llm_model.restype = ctypes.c_bool
+
 if hasattr(fastllm_lib, "launch_response_clover_llm_model"):
     fastllm_lib.launch_response_clover_llm_model.argtypes = [
         ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p]
@@ -445,6 +460,12 @@ if hasattr(fastllm_lib, "launch_response_clover_llm_model"):
     fastllm_lib.configure_clover_llm_model.restype = ctypes.c_bool
     fastllm_lib.get_clover_error.argtypes = []
     fastllm_lib.get_clover_error.restype = ctypes.c_char_p
+
+if hasattr(fastllm_lib, "prepare_inkling_image_prompt"):
+    fastllm_lib.prepare_inkling_image_prompt.argtypes = [
+        ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+    fastllm_lib.prepare_inkling_image_prompt.restype = ctypes.c_int
 
 fastllm_lib.launch_response_llm_model_multimodal.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
                                                             ctypes.c_char_p, ctypes.c_void_p, 
@@ -478,11 +499,18 @@ fastllm_lib.response_str_llm_model.argtypes = [ctypes.c_int, ctypes.c_char_p,
                                                ctypes.c_float, ctypes.c_float, ctypes.c_bool]
 fastllm_lib.response_str_llm_model.restype = ctypes.c_char_p
 
-fastllm_lib.launch_response_str_llm_model.argtype = [ctypes.c_int, ctypes.c_char_p,
+fastllm_lib.launch_response_str_llm_model.argtypes = [ctypes.c_int, ctypes.c_char_p,
                                                      ctypes.c_int, ctypes.c_int, ctypes.c_bool, ctypes.c_float, ctypes.c_int,
                                                      ctypes.c_float, ctypes.c_float, ctypes.c_bool,
                                                      ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
 fastllm_lib.launch_response_str_llm_model.restype = ctypes.c_int
+
+for _launch_name in ("launch_response_llm_model", "launch_response_str_llm_model"):
+    if hasattr(fastllm_lib, _launch_name + "_with_session"):
+        _old_launch = getattr(fastllm_lib, _launch_name)
+        _new_launch = getattr(fastllm_lib, _launch_name + "_with_session")
+        _new_launch.argtypes = _old_launch.argtypes + [ctypes.c_char_p]
+        _new_launch.restype = ctypes.c_int
 
 fastllm_lib.fetch_response_str_llm_model.argtypes = [ctypes.c_int, ctypes.c_int]
 fastllm_lib.fetch_response_str_llm_model.restype = ctypes.c_char_p
@@ -589,6 +617,9 @@ fastllm_lib.supports_kvmem_prefix_cache_llm_model.restype = ctypes.c_bool
 fastllm_lib.set_kvmem_llm_model.argtypes = (
     [ctypes.c_int, ctypes.c_bool] + [ctypes.c_int] * 6 + [ctypes.c_uint64, ctypes.c_int])
 fastllm_lib.set_kvmem_llm_model.restype = ctypes.c_char_p
+if hasattr(fastllm_lib, "set_kvmem_llm_model_v2"):
+    fastllm_lib.set_kvmem_llm_model_v2.argtypes = fastllm_lib.set_kvmem_llm_model.argtypes + [ctypes.c_int]
+    fastllm_lib.set_kvmem_llm_model_v2.restype = ctypes.c_char_p
 
 fastllm_lib.set_kv_cache_limit_llm_model.argtypes = [ctypes.c_int, ctypes.c_int64]
 
@@ -603,12 +634,27 @@ fastllm_lib.set_max_context_length_llm_model.restype = ctypes.c_int
 fastllm_lib.get_kv_cache_token_limit_llm_model.argtypes = [ctypes.c_int]
 fastllm_lib.get_kv_cache_token_limit_llm_model.restype = ctypes.c_int
 
+if hasattr(fastllm_lib, "get_chunked_prefill_size_llm_model"):
+    fastllm_lib.get_chunked_prefill_size_llm_model.argtypes = [ctypes.c_int]
+    fastllm_lib.get_chunked_prefill_size_llm_model.restype = ctypes.c_int
 fastllm_lib.set_chunked_prefill_size_llm_model.argtypes = [ctypes.c_int, ctypes.c_int]
 fastllm_lib.set_prefill_batching_llm_model.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
 fastllm_lib.set_prefill_batching_llm_model.restype = ctypes.c_bool
 if hasattr(fastllm_lib, "set_prefill_coalescing_llm_model"):
     fastllm_lib.set_prefill_coalescing_llm_model.argtypes = [ctypes.c_int] * 6
     fastllm_lib.set_prefill_coalescing_llm_model.restype = ctypes.c_bool
+
+if hasattr(fastllm_lib, "set_kv_admission_reserve_llm_model"):
+    fastllm_lib.set_kv_admission_reserve_llm_model.argtypes = [ctypes.c_int, ctypes.c_int]
+    fastllm_lib.set_kv_admission_reserve_llm_model.restype = ctypes.c_bool
+if hasattr(fastllm_lib, "set_prefill_scheduling_llm_model"):
+    fastllm_lib.set_prefill_scheduling_llm_model.argtypes = [ctypes.c_int, ctypes.c_bool,
+        ctypes.c_int, ctypes.c_bool, ctypes.c_int, ctypes.c_int]
+    fastllm_lib.set_prefill_scheduling_llm_model.restype = ctypes.c_bool
+
+if hasattr(fastllm_lib, "set_model_indexer_compute_dtype"):
+    fastllm_lib.set_model_indexer_compute_dtype.argtypes = [ctypes.c_int, ctypes.c_char_p]
+    fastllm_lib.set_model_indexer_compute_dtype.restype = ctypes.c_char_p
 
 fastllm_lib.set_model_indexer_dtype.argtypes = [ctypes.c_int, ctypes.c_char_p]
 fastllm_lib.set_model_indexer_dtype.restype = None
@@ -621,6 +667,9 @@ fastllm_lib.set_verbose_llm_model.argtypes = [ctypes.c_int, ctypes.c_bool]
 
 fastllm_lib.warmup_llm_model.argtypes = [ctypes.c_int]
 fastllm_lib.warmup_llm_model.restype = ctypes.c_char_p
+if hasattr(fastllm_lib, "warmup_pd_prefill_llm_model"):
+    fastllm_lib.warmup_pd_prefill_llm_model.argtypes = [ctypes.c_int]
+    fastllm_lib.warmup_pd_prefill_llm_model.restype = ctypes.c_char_p
 if hasattr(fastllm_lib, "configure_attention_parallel_llm_model"):
     fastllm_lib.configure_attention_parallel_llm_model.argtypes = [ctypes.c_int, ctypes.c_int]
     fastllm_lib.configure_attention_parallel_llm_model.restype = ctypes.c_char_p
@@ -788,6 +837,14 @@ def get_cuda_memory_info(device: int):
     if not query(int(device), values):
         raise RuntimeError("Cannot measure memory on CUDA device %d" % device)
     return {"free": int(values[0]), "total": int(values[1])}
+
+def cuda_supports_compact_nvfp4_moe(device: int):
+    query = getattr(fastllm_lib, "cuda_supports_compact_nvfp4_moe", None)
+    if query is None:
+        return False
+    query.argtypes = [ctypes.c_int]
+    query.restype = ctypes.c_bool
+    return bool(query(device))
 
 def set_moe_cache_policy(*, half_life=128., update_interval=1, max_replacements=96,
                          max_bytes=0, min_heat=1., margin=1., factor=1.,
@@ -1271,44 +1328,37 @@ class TokenizerCache:
             self.caches.append(entry)
     
     def prompt_can_match(self, prompt, cur_len, s):
-        if (cur_len + len(s) > len(prompt)):
-            return False
-        for i in range(len(s)):
-            if (prompt[cur_len + i] != s[i]):
-                return False
-        return True
+        return prompt.startswith(s, cur_len)
     
     def tokenize_with_cache(self, tokenizer, prompt: str):
         max_len = 0
-        use_cahce_prompt = ""
-        use_cache_tokens = []
+        best_tokens = ()
+        best_parts = 0
         # Input preparation and completed streams run on different threads.
         # Keep matching/tokenization outside the short publication lock.
         with self.lock:
             entries = tuple(self.caches)
         for it in entries:
-            cur_tokens = []
-            cur_prompt = ""
             cur_len = 0
-            for i in range(len(it[0])):    
-                if (self.prompt_can_match(prompt, cur_len, it[0][i])):
-                    cur_prompt += it[0][i]
-                    cur_len += len(it[0][i])
-                    cur_tokens += it[1][i]
-                else:
+            parts = 0
+            for segment in it[0]:
+                if not self.prompt_can_match(prompt, cur_len, segment):
                     break
+                cur_len += len(segment)
+                parts += 1
             if cur_len > max_len:
                 max_len = cur_len
-                use_cahce_prompt = cur_prompt
-                import copy
-                use_cache_tokens = copy.deepcopy(cur_tokens)
-        #print("use_cahce_prompt", use_cahce_prompt[:100])
-        #print("use_cache_tokens", use_cache_tokens[:100])
+                best_tokens = it[1]
+                best_parts = parts
 
         if (max_len > 0):
-            #print("real prompt", prompt)
-            #print("decode", tokenizer.decode(use_cache_tokens + tokenizer.encode(prompt[max_len : ], add_special_tokens = False)))
-            return use_cache_tokens + tokenizer.encode(prompt[max_len : ], add_special_tokens = False)
+            # Published token segments are immutable. Materialize only the
+            # winning history once, preserving segment boundaries and tie order.
+            use_cache_tokens = []
+            for part in best_tokens[:best_parts]:
+                use_cache_tokens.extend(part)
+            use_cache_tokens.extend(tokenizer.encode(prompt[max_len : ], add_special_tokens = False))
+            return use_cache_tokens
         else:
             return encode_hf_prompt(tokenizer, prompt)
 
@@ -1386,44 +1436,6 @@ def _same_template_input(left, right):
         return (len(left) == len(right) and
                 all(_same_template_input(a, b) for a, b in zip(left, right)))
     return left == right
-
-def apply_hf_chat_template(tokenizer, conversation, add_generation_prompt = True,
-                           tokenize = False, enable_thinking = None, tools = None,
-                           thinking_alias = False, thinking_effort = None,
-                           tool_choice = None, chat_template_kwargs = None):
-    kwargs = {
-        "add_generation_prompt": add_generation_prompt,
-        "tokenize": tokenize,
-    }
-    if chat_template_kwargs:
-        kwargs.update(chat_template_kwargs)
-    if enable_thinking is not None:
-        kwargs["enable_thinking"] = enable_thinking
-        if thinking_alias:
-            kwargs["thinking"] = enable_thinking
-    if tools is not None:
-        kwargs["tools"] = tools
-    if thinking_effort is not None:
-        kwargs["thinking_effort"] = thinking_effort
-    if tool_choice is not None:
-        kwargs["tool_choice"] = tool_choice
-    try:
-        ret = tokenizer.apply_chat_template(conversation, **kwargs)
-    except TypeError:
-        kwargs.pop("thinking", None)
-        try:
-            ret = tokenizer.apply_chat_template(conversation, **kwargs)
-        except TypeError:
-            kwargs.pop("enable_thinking", None)
-            kwargs.pop("thinking_effort", None)
-            kwargs.pop("tool_choice", None)
-            kwargs.pop("tools", None)
-            ret = tokenizer.apply_chat_template(conversation, **kwargs)
-    if tokenize and hasattr(ret, "keys") and "input_ids" in ret.keys():
-        ret = ret["input_ids"]
-    if tokenize and hasattr(ret, "tolist"):
-        ret = ret.tolist()
-    return ret
 
 # transformers 会对这些模型真的去修补 pre_tokenizer 的正则，别去动它们。
 _MISTRAL_TOKENIZER_MODEL_TYPES = {
@@ -1524,7 +1536,15 @@ class model:
                   max_context_length: int = -1,
                   rope_scaling = None,
                   indexer_dtype: str = "auto",
-                  indexer_tp_storage: str = "replicated"):
+                  indexer_tp_storage: str = "replicated",
+                  indexer_compute_dtype: str = "auto", pd_prefill: bool = False,
+                  dfly2_block_size: int = 0):
+        if dfly2_block_size and not hasattr(fastllm_lib, "enable_dfly2_llm_model"):
+            raise RuntimeError("The loaded FastLLM library requires a rebuild for DFly2")
+        if indexer_compute_dtype not in ("auto", "fp8", "fp8_direct"):
+            raise ValueError("indexer_compute_dtype must be auto, fp8 or fp8_direct")
+        if indexer_compute_dtype != "auto" and not hasattr(fastllm_lib, "set_model_indexer_compute_dtype"):
+            raise RuntimeError("The loaded FastLLM library does not support FP8 Indexer compute; rebuild FastLLM.")
         if indexer_dtype not in ("auto", "fp8", "fp8_e4m3"):
             raise ValueError("indexer_dtype must be auto, fp8 or fp8_e4m3")
         if indexer_tp_storage not in ("replicated", "layer_shard", "context_shard"):
@@ -1709,7 +1729,10 @@ class model:
                         path.encode(), fastllm_data_type_dict[dtype], int4g_groupcnt,
                         ctypes.c_bool(skip_tokenizer), model_json.encode())
                 elif hasattr(fastllm_lib, "create_llm_model_fromhf_with_context"):
-                    self.model = fastllm_lib.create_llm_model_fromhf_with_context(
+                    factory = fastllm_lib.create_llm_model_fromhf_with_context
+                    if pd_prefill:
+                        factory = getattr(fastllm_lib, "create_pd_prefill_model_fromhf_with_context", factory)
+                    self.model = factory(
                         path.encode(), fastllm_data_type_dict[dtype], int4g_groupcnt,
                         ctypes.c_bool(skip_tokenizer), lora.encode(),
                         use_moe_dtype, fastllm_data_type_dict[moe_dtype], moe_int4g_groupcnt,
@@ -1755,6 +1778,9 @@ class model:
             atype = "bfloat16"
         if atype and (architecture == "Qwen3_5ForConditionalGeneration" or model_type.startswith("qwen3_5")):
             self.set_atype(atype)
+
+        if dfly2_block_size and not fastllm_lib.enable_dfly2_llm_model(self.model, dfly2_block_size):
+            raise ValueError("DFly2 requires compatible HY4-Flash draft weights and a block size of 2–16")
 
         self.direct_query = False;
         self.system_prompt = system_prompt;
@@ -1827,6 +1853,10 @@ class model:
             self.set_kv_cache_dtype(kv_cache_dtype)
         if indexer_dtype != "auto":
             fastllm_lib.set_model_indexer_dtype(self.model, indexer_dtype.encode())
+        if indexer_compute_dtype != "auto":
+            error = fastllm_lib.set_model_indexer_compute_dtype(self.model, indexer_compute_dtype.encode())
+            if error:
+                raise ValueError(error.decode("utf-8"))
         if indexer_tp_storage != "replicated":
             fastllm_lib.set_model_indexer_tp_storage(self.model, indexer_tp_storage.encode())
         self._refresh_context_config()
@@ -2137,6 +2167,31 @@ class model:
         messages.insert(0, {"role": "system", "tools": tools})
         return messages
 
+    def _inkling_image_prompt(self, conversation, images, videos, add_generation_prompt, enable_thinking,
+                              tools, thinking_effort, tool_choice, chat_template_kwargs, count_only=False):
+        if videos:
+            raise ValueError("Inkling 2 Mini accepts still images")
+        if not self._has_hf_chat_template():
+            raise ValueError("Inkling image input requires the checkpoint tokenizer and chat template")
+        messages = image_messages(conversation, images)
+        ids = apply_hf_chat_template(self.hf_tokenizer, messages, tokenize=True,
+                                     add_generation_prompt=add_generation_prompt, enable_thinking=enable_thinking,
+                                     tools=tools, thinking_effort=thinking_effort, tool_choice=tool_choice,
+                                     chat_template_kwargs=chat_template_kwargs)
+        tokens = (ctypes.c_int * len(ids))(*ids)
+        sizes = (ctypes.c_int * (2 * len(images)))(*(dim for image in images for dim in (image.height, image.width)))
+        prepare = fastllm_lib.prepare_inkling_image_prompt
+        length = prepare(self.model, tokens, len(ids), sizes, len(images), None, 0, None)
+        if length < 0:
+            raise ValueError("Inkling image prompt needs matching image placeholders, valid dimensions and vision weights")
+        if count_only:
+            return length
+        expanded = (ctypes.c_int * length)()
+        offsets = (ctypes.c_int * len(images))()
+        if prepare(self.model, tokens, len(ids), sizes, len(images), expanded, length, offsets) != length:
+            raise ValueError("Failed to expand the Inkling image prompt")
+        return expanded, offsets
+
     def _prepare_deepseek_v41_multimodal(self, conversation, images, tools, enable_thinking,
                                          reasoning_effort = None):
         """DeepSeek-V4.1 图文输入：官方 encode_messages 渲染带占位符的 prompt，再展开图像 span。
@@ -2327,44 +2382,15 @@ class model:
             return ctypes.c_int(len(stop_token_ids)), (ctypes.c_int * len(stop_token_ids))(*stop_token_ids)
     
     def trans_conversation(self, conversation: List[Dict[str, str]]) -> List[Dict[str, str]]:
-        model_struct = self.get_struct()
-        if (model_struct in ["minimax", "minimax_m2"]):
-            for i in range(len(conversation)):
-                if ("content" in conversation[i] and isinstance(conversation[i]["content"], str)):
-                    conversation[i]["content"] = [{"type": "text", "text": conversation[i]["content"]}]
-        elif model_struct in ("dots3_note", "glm5_next", "naive_n05_flash"):
-            # These chat templates iterate over argument objects, while the
-            # OpenAI wire protocol stores function.arguments as a JSON string.
-            # Normalize assistant tool-call history before rendering so a
-            # tool-result round trip can be fed back into the model.
-            conversation = copy.deepcopy(conversation)
-            for message in conversation:
-                if (not isinstance(message, dict) or
-                        message.get("role") != "assistant"):
-                    continue
-                for tool_call in message.get("tool_calls") or []:
-                    if not isinstance(tool_call, dict):
-                        continue
-                    function = tool_call.get("function", tool_call)
-                    if not isinstance(function, dict):
-                        continue
-                    arguments = function.get("arguments")
-                    if isinstance(arguments, str):
-                        try:
-                            arguments = (json.loads(arguments)
-                                         if arguments.strip() else {})
-                        except json.JSONDecodeError as error:
-                            raise ValueError(
-                                f"{model_struct} tool-call history contains "
-                                "invalid JSON arguments") from error
-                    elif arguments is None:
-                        arguments = {}
-                    if not isinstance(arguments, dict):
-                        raise ValueError(
-                            f"{model_struct} tool-call arguments must decode to "
-                            "a JSON object")
-                    function["arguments"] = arguments
-        return conversation
+        return normalize_conversation(self.get_struct(), conversation)
+
+    def supports_prepared_chat_ids(self):
+        tokenizer = self.hf_tokenizer
+        return (self._can_apply_hf_chat_template() and
+                getattr(self.trans_conversation, "__func__", None) is model.trans_conversation and
+                not self._uses_hf_deepseek_v4_tokenizer() and
+                not (getattr(tokenizer, "name", None) == "GLMTokenizer" and
+                     hasattr(tokenizer, "build_chat_input")))
 
     def get_input_token_len(self, conversation: List[Dict[str, str]], add_generation_prompt = True,
                             enable_thinking = None, images: List = None, videos: List = None,
@@ -2377,11 +2403,10 @@ class model:
         multimodal_images = list(images or [])
         multimodal_videos = list(videos or [])
         if multimodal_images or multimodal_videos:
-            architecture = ""
-            try:
-                architecture = self.config["architectures"][0]
-            except:
-                architecture = ""
+            architecture = self._get_architecture()
+            if architecture == "Inkling2LoopForConditionalGeneration":
+                return self._inkling_image_prompt(self.trans_conversation(conversation), multimodal_images, multimodal_videos,
+                    add_generation_prompt, enable_thinking, tools, thinking_effort, tool_choice, chat_template_kwargs, count_only=True)
             if self._is_deepseek_v41():
                 if multimodal_videos:
                     raise ValueError("DeepSeek-V4.1 does not support video input.")
@@ -2500,7 +2525,7 @@ class model:
                     cached = self.text_input_token_cache.get(cache_key)
                     if cached is not None:
                         self.text_input_token_cache.move_to_end(cache_key)
-                        input_ids = list(cached)
+                        input_ids = cached
                     else:
                         pending = self.text_input_token_inflight.get(cache_key)
                         if pending is None:
@@ -2510,7 +2535,7 @@ class model:
                             owner = False
 
             if input_ids is None and not owner:
-                input_ids = list(pending.result())
+                input_ids = pending.result()
             elif input_ids is None:
                 try:
                     input_ids = apply_hf_chat_template(
@@ -2524,6 +2549,8 @@ class model:
                         thinking_effort = thinking_effort,
                         tool_choice = tool_choice,
                         chat_template_kwargs = chat_template_kwargs)
+                    # The cache, waiters and launch path only read these native C ints.
+                    input_ids = array('i', input_ids)
                 except BaseException as error:
                     if cache_key is not None:
                         with self.text_input_token_cache_lock:
@@ -2531,15 +2558,14 @@ class model:
                             pending.set_exception(error)
                     raise
                 if cache_key is not None:
-                    cached_input_ids = tuple(input_ids)
                     with self.text_input_token_cache_lock:
-                        self.text_input_token_cache[cache_key] = cached_input_ids
+                        self.text_input_token_cache[cache_key] = input_ids
                         self.text_input_token_cache.move_to_end(cache_key)
                         while (len(self.text_input_token_cache) >
                                self.text_input_token_cache_limit):
                             self.text_input_token_cache.popitem(last = False)
                         self.text_input_token_inflight.pop(cache_key, None)
-                        pending.set_result(cached_input_ids)
+                        pending.set_result(input_ids)
             # The OpenAI server asks for the prompt token count immediately
             # before launching the same request.  Keep that exact tokenization
             # for the launch path instead of rendering and tokenizing the chat
@@ -2553,7 +2579,7 @@ class model:
                 "thinking_effort": thinking_effort,
                 "tool_choice": copy.deepcopy(tool_choice),
                 "chat_template_kwargs": copy.deepcopy(chat_template_kwargs),
-                "input_ids": list(input_ids),
+                "input_ids": input_ids,
             }
             return len(input_ids)
         else:
@@ -2882,7 +2908,16 @@ class model:
                         thinking_effort = None, tool_choice = None,
                         chat_template_kwargs = None,
                         tool_call_constraint: Optional[Dict[str, Any]] = None,
-                        clover_options: Optional[Dict[str, Any]] = None):
+                        clover_options: Optional[Dict[str, Any]] = None,
+                        session_key: Optional[str] = None, _prepared_input_ids = None):
+        session_bytes = (session_key or "").encode("utf-8")
+        if len(session_bytes) > 512 or b"\0" in session_bytes:
+            raise ValueError("session key must contain at most 512 UTF-8 bytes without NUL")
+        def launch_text(name, *args):
+            extended = getattr(fastllm_lib, name + "_with_session", None)
+            if session_bytes and extended is not None:
+                return extended(*args, session_bytes)
+            return getattr(fastllm_lib, name)(*args)
         is_clover = self._is_clover()
         sampling_defaults = (self.default_generation_config if is_clover else
                              dict(do_sample=True, top_p=0.8, top_k=1, temperature=1.0, repetition_penalty=1.0))
@@ -2905,7 +2940,7 @@ class model:
         self.thread_local_obj.pending_text_input_token_cache = None
         self._apply_tool_call_constraint_to_native(tool_call_constraint)
         conversation = None
-        if (isinstance(query, List)):
+        if _prepared_input_ids is None and isinstance(query, list):
             conversation = query
             conversation = self.trans_conversation(conversation)
 
@@ -2916,16 +2951,22 @@ class model:
         multimodal_images = list(images or [])
         multimodal_videos = list(videos or [])
         if (len(multimodal_images) > 0 or len(multimodal_videos) > 0):
-            architecture = ""
-            try:
-                architecture = self.config["architectures"][0]
-            except:
-                print("Error: can't detect architectures for this model.")
-                exit(0)
+            architecture = self._get_architecture()
+            if architecture == "Inkling2LoopForConditionalGeneration":
+                if conversation is None:
+                    conversation = self._build_messages(query, history)
+                ids, offsets = self._inkling_image_prompt(conversation, multimodal_images, multimodal_videos,
+                    add_generation_prompt, enable_thinking, tools, thinking_effort, tool_choice, chat_template_kwargs)
+                config, payload = image_payload(multimodal_images, offsets)
+                stops, stop_ids = self.stop_token_ctypes(stop_token_ids)
+                return fastllm_lib.launch_response_llm_model_multimodal(
+                    self.model, len(ids), ids,
+                    json.dumps(config).encode(), payload,
+                    max_length, min_length, do_sample, top_p, top_k, temperature, repeat_penalty,
+                    False, stops, stop_ids)
             if (architecture == "CogVLMForCausalLM"):
                 if (len(multimodal_videos) > 0):
-                    print("Error: CogVLM multimodal only supports images.")
-                    exit(0)
+                    raise ValueError("CogVLM does not support video input.")
                 image_channels = int(self.config["vision_config"]["in_channels"])
                 image_size = int(self.config["vision_config"]["image_size"])
                 configs = {
@@ -2982,10 +3023,11 @@ class model:
                 )
                 return handle
             elif (architecture == "Gemma4ForConditionalGeneration"):
+                if multimodal_videos:
+                    raise ValueError("Gemma4 does not support video input.")
                 tokenizer = self.hf_tokenizer
                 if tokenizer is None:
-                    print("Error: Gemma4 multimodal needs a Hugging Face tokenizer.")
-                    exit(0)
+                    raise ValueError("Gemma4 multimodal input requires a Hugging Face tokenizer.")
 
                 gemma_conversation = None
                 if (conversation != None and len(conversation) != 0):
@@ -3104,8 +3146,7 @@ class model:
                 )
                 return handle
             else:
-                print("Error: can't support architectures: " + architecture)
-                exit(0)
+                raise ValueError(f"{architecture or 'This model'} does not support image or video input.")
 
         if (self._can_apply_hf_chat_template() or
                 self._uses_hf_deepseek_v4_tokenizer()):
@@ -3118,7 +3159,10 @@ class model:
             if (not(history)):
                 history = [];
             can_reuse_token_count = False
-            if (type == "ChatGLM3"):
+            if _prepared_input_ids is not None:
+                input = _prepared_input_ids
+                can_reuse_token_count = True
+            elif (type == "ChatGLM3"):
                 input = tokenizer.build_chat_input(query, history=history)["input_ids"].reshape(-1).tolist()
             else:
                 prompt = ""
@@ -3187,7 +3231,10 @@ class model:
                 handle = self._launch_clover(input, max_length, min_length, do_sample, top_p,
                     top_k, temperature, repeat_penalty, stop_token_ids, clover_options)
             else:
-                handle = fastllm_lib.launch_response_llm_model(self.model, len(input), (ctypes.c_int * len(input))(*input),
+                native_type = ctypes.c_int * len(input)
+                native_ids = (native_type.from_buffer(input) if isinstance(input, array) and input.typecode == 'i'
+                              else native_type(*input))
+                handle = launch_text("launch_response_llm_model", self.model, len(input), native_ids,
                                                             max_length, min_length, do_sample, top_p, top_k, temperature, repeat_penalty,
                                                             False, stop_token_len, stop_token_list)
             if (self.save_history):
@@ -3222,13 +3269,13 @@ class model:
                     top_k, temperature, repeat_penalty, stop_token_ids, clover_options)
             if (self.save_history):
                 input = self.tokenizer_cache.tokenize_with_cache(self, prompt)
-                handle = fastllm_lib.launch_response_llm_model(self.model, len(input), (ctypes.c_int * len(input))(*input),
+                handle = launch_text("launch_response_llm_model", self.model, len(input), (ctypes.c_int * len(input))(*input),
                                                             ctypes.c_int(max_length), ctypes.c_int(min_length), ctypes.c_bool(do_sample), ctypes.c_float(top_p), ctypes.c_int(top_k),
                                                             ctypes.c_float(temperature), ctypes.c_float(repeat_penalty), ctypes.c_bool(False),
                                                             stop_token_len, stop_token_list)
                 self.current_tokenizer_cache[handle] = [[prompt], [input]]
             else:
-                handle = fastllm_lib.launch_response_str_llm_model(self.model, prompt.encode(),
+                handle = launch_text("launch_response_str_llm_model", self.model, prompt.encode(),
                                                                 ctypes.c_int(max_length), ctypes.c_int(min_length), ctypes.c_bool(do_sample), ctypes.c_float(top_p), ctypes.c_int(top_k),
                                                                 ctypes.c_float(temperature), ctypes.c_float(repeat_penalty), ctypes.c_bool(False),
                                                                 stop_token_len, stop_token_list)
@@ -3457,6 +3504,22 @@ class model:
 
     async def stream_response_handle_async(self, handle, response_statistics = None,
                                            on_native_context_released = None):
+        try:
+            from .async_output import open_output_stream
+        except ImportError:
+            from async_output import open_output_stream
+        source = open_output_stream(fastllm_lib, self.model, handle)
+        try:
+            async for text in self._stream_response_handle_async(
+                    handle, response_statistics, source,
+                    on_native_context_released = on_native_context_released):
+                yield text
+        finally:
+            if source is not None:
+                source.close()
+
+    async def _stream_response_handle_async(self, handle, response_statistics, source,
+                                            on_native_context_released = None):
         import time
         is_prefill = True
         start_time = time.time()
@@ -3466,7 +3529,7 @@ class model:
         # Drain a generous bounded batch through one C call and one scheduler
         # mutex acquisition.
         fetch_batch_capacity = 64
-        fetch_batch_buffer = (ctypes.c_int * fetch_batch_capacity)()
+        fetch_batch_buffer = (ctypes.c_int * fetch_batch_capacity)() if source is None else None
         fetch_statistics = (ctypes.c_int * 3)()
 
         def fetch_ready_tokens():
@@ -3476,6 +3539,14 @@ class model:
             if count <= 0:
                 return count, []
             return count, [fetch_batch_buffer[i] for i in range(count)]
+
+        async def fetch_tokens():
+            if source is None:
+                return await asyncio.to_thread(fetch_ready_tokens)
+            count, tokens, statistics = await source.read()
+            for i, value in enumerate(statistics):
+                fetch_statistics[i] = value
+            return count, tokens
 
         def capture_response_statistics():
             # The terminal fetch releases the handle. Only use the snapshot
@@ -3491,7 +3562,7 @@ class model:
             tokens = []
             finished = False
             while not finished:
-                count, ready_tokens = await asyncio.to_thread(fetch_ready_tokens)
+                count, ready_tokens = await fetch_tokens()
                 if count == 0:
                     if (is_prefill and time.time() - start_time > 5):
                         start_time = time.time()
@@ -3548,7 +3619,7 @@ class model:
             pending_tokens = []
             fail_cnt = 0
             while True:
-                count, ready_tokens = await asyncio.to_thread(fetch_ready_tokens)
+                count, ready_tokens = await fetch_tokens()
                 if count == 0:
                     continue
                 if count <= -1:
@@ -3705,14 +3776,44 @@ class model:
         fastllm_lib.disable_adapter(self.model)
     
     def release_memory(self):
+        try:
+            from .async_output import close_output_reader
+        except ImportError:
+            from async_output import close_output_reader
+        close_output_reader(fastllm_lib, self.model)
         fastllm_lib.release_memory(self.model)
     
+    def configure_host_prefix_cache(self, size_bytes: int = 0, *, kv_bytes=None, swa_bytes=None):
+        if __package__:
+            from .util import prefix_cache_budget
+        else:
+            from util import prefix_cache_budget
+        prefix_cache_budget(size_bytes, kv_bytes, swa_bytes)
+        args = [self.model, size_bytes]
+        if kv_bytes is None and swa_bytes is None:
+            configure = fastllm_lib.configure_host_prefix_cache
+            configure.argtypes = [ctypes.c_int, ctypes.c_uint64]
+        else:
+            configure = fastllm_lib.configure_host_prefix_cache_budgets
+            configure.argtypes = [ctypes.c_int, ctypes.c_uint64, ctypes.c_int64, ctypes.c_int64]
+            args.extend(-1 if n is None else n for n in (kv_bytes, swa_bytes))
+        configure.restype = ctypes.c_bool
+        if not configure(*args):
+            raise ValueError("Local FastKV L2 needs a warmed Naive paged GPU model with history enabled")
+
     def set_save_history(self, save: bool):
         if (getattr(self, "kvmem_enabled", False) and save and
                 not fastllm_lib.supports_kvmem_prefix_cache_llm_model(self.model)):
             raise ValueError("This model's KVMem backend does not support history caching")
+        if hasattr(fastllm_lib, "try_set_save_history"):
+            setter = fastllm_lib.try_set_save_history
+            setter.argtypes = [ctypes.c_int, ctypes.c_bool]
+            setter.restype = ctypes.c_bool
+            if not setter(self.model, save):
+                raise ValueError("Enable history before warmup to reserve GPU window slots")
+        else:
+            fastllm_lib.set_save_history(self.model, save)
         self.save_history = bool(save)
-        fastllm_lib.set_save_history(self.model, save)
 
     def set_atype(self, atype: str):
         if self._is_clover() and atype not in ("bf16", "bfloat16", "fp16", "float16"):
@@ -3731,6 +3832,14 @@ class model:
             raise ValueError("Set KV dtype before configuring KVMem")
         fastllm_lib.set_model_kv_cache_dtype(self.model, str(kv_cache_dtype).encode())
 
+    def configure_dspark_parallel(self, size: int, *, replicas: bool):
+        configure = fastllm_lib.configure_dspark_parallel_llm_model
+        configure.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_bool]
+        configure.restype = ctypes.c_char_p
+        error = configure(self.model, size, replicas)
+        if error:
+            raise ValueError(error.decode("utf-8", errors="replace"))
+
     def configure_attention_parallel(self, size: int):
         setter = getattr(fastllm_lib, "configure_attention_parallel_llm_model", None)
         if setter is None:
@@ -3741,8 +3850,18 @@ class model:
         if error:
             raise ValueError(error.decode("utf-8", errors="replace"))
 
-    def warmup(self):
-        error = fastllm_lib.warmup_llm_model(self.model)
+    def warmup(self, pd_prefill=False):
+        if isinstance(pd_prefill, dict):
+            plan = fastllm_lib.plan_pd_prefill_llm_model
+            plan.argtypes = [ctypes.c_int, ctypes.c_char_p]
+            plan.restype = ctypes.c_bool
+            if not plan(self.model, json.dumps(pd_prefill, allow_nan=False).encode()):
+                fastllm_lib.get_pd_error.restype = ctypes.c_char_p
+                raise ValueError(fastllm_lib.get_pd_error().decode())
+        warmup = fastllm_lib.warmup_llm_model
+        if pd_prefill:
+            warmup = getattr(fastllm_lib, "warmup_pd_prefill_llm_model", warmup)
+        error = warmup(self.model)
         if error:
             raise RuntimeError(error.decode("utf-8", errors="replace"))
         self._refresh_context_config()
@@ -3781,9 +3900,16 @@ class model:
 
     def set_kvmem(self, *, enabled=True, max_tokens=32768, resident_tokens=8192,
                   sink_tokens=128, recent_tokens=2048, retrieval_tokens=4096,
-                  prefill_tokens=512, host_mib=8192, retrieval_interval=64):
+                  prefill_tokens=512, host_mib=8192, retrieval_interval=64, sliding_host_tokens=0):
         """Opt into host-backed KV before warmup.
 
+        Inkling keeps full global KV and bounded sliding KV in mapped host memory and caches
+        resident_tokens per request and layer on CUDA, sharded under TP. Target
+        KV can be FP16/BF16/FP32/FP8, draft KV is FP16. host_mib budgets all
+        requests and ranks. Target global layers retrieve scored history pages,
+        keeping their original positions. Local attention keeps its window.
+        sliding_host_tokens sets the requested retained history for sliding layers (0 uses their native window).
+        Draft attention follows its native rules.
         Qwen3/3.5 use sparse retrieval on one GPU, changing attention once the
         resident budget is exceeded. Qwen3.5 also supports DFlash/MTP.
         Qwen4/QSA in Hybrid execution mode keeps the original selection and stores
@@ -3811,14 +3937,22 @@ class model:
                   retrieval_tokens, prefill_tokens)
         if not isinstance(enabled, bool):
             raise TypeError("enabled must be bool")
-        if any(type(value) is not int or not 0 <= value <= 2147483647 for value in values):
+        if any(type(value) is not int or not 0 <= value <= 2147483647 for value in (*values, sliding_host_tokens)):
             raise ValueError("KVMem token budgets must be nonnegative 32-bit integers")
         if type(host_mib) is not int or not 0 < host_mib < (1 << 44):
             raise ValueError("host_mib must be a positive integer below 2**44")
         if type(retrieval_interval) is not int or not 1 <= retrieval_interval <= 2147483647:
             raise ValueError("retrieval_interval must be a positive 32-bit integer")
-        error = fastllm_lib.set_kvmem_llm_model(
-            self.model, enabled, *values, host_mib << 20, retrieval_interval)
+        params = (self.model, enabled, *values, host_mib << 20, retrieval_interval)
+        if hasattr(fastllm_lib, "set_kvmem_llm_model_v2"):
+            error = fastllm_lib.set_kvmem_llm_model_v2(*params, sliding_host_tokens)
+        else:
+            if self.get_type() == "inkling2_loop":
+                if enabled and sliding_host_tokens < max_tokens:
+                    raise ValueError("Bounded Inkling host KV requires an updated FastLLM library")
+            elif sliding_host_tokens:
+                raise ValueError("sliding_host_tokens is supported for Inkling KVMem")
+            error = fastllm_lib.set_kvmem_llm_model(*params)
         if error:
             raise ValueError(error.decode("utf-8", errors="replace"))
         self.kvmem_enabled = enabled
@@ -3861,6 +3995,13 @@ class model:
         """返回所有并发会话共享的 KV Cache token 总容量。"""
         return fastllm_lib.get_kv_cache_token_limit_llm_model(self.model)
 
+    def get_chunked_prefill_size(self):
+        """Return the effective native chunk size, including KVMem's budget."""
+        getter = getattr(fastllm_lib, "get_chunked_prefill_size_llm_model", None)
+        if getter is None:
+            raise RuntimeError("Native library does not expose the prefill chunk size; rebuild it first")
+        return getter(self.model)
+
     def set_chunked_prefill_size(self, size: int):
         """设置分块 prefill 的切片大小（首块与后续块使用相同 token 数）。"""
         fastllm_lib.set_chunked_prefill_size_llm_model(self.model, size)
@@ -3890,6 +4031,38 @@ class model:
         self.prefill_batching = dict(tokens=tokens, max_wait_ms=max_wait_ms,
                                     target_requests=target_requests, max_requests=max_requests,
                                     min_decode_requests=min_decode_requests)
+
+    def set_kv_admission_reserve(self, tokens):
+        if type(tokens) is not int or not 0 <= tokens <= 2147483647:
+            raise ValueError("KV admission reserve must be a non-negative int32")
+        if not hasattr(fastllm_lib, "set_kv_admission_reserve_llm_model"):
+            if tokens == 0:  # Older native libraries always reserve the full output.
+                return
+            raise RuntimeError("This FastLLM library does not support KV admission reserve")
+        if not fastllm_lib.set_kv_admission_reserve_llm_model(self.model, tokens):
+            raise ValueError("Configure KV admission before serving")
+
+    def set_prefill_scheduling(self, *, balance_dp=False, adaptive_requests=0,
+                              chunked=False, chunk_max_wait_ms=0, fairness_ms=0):
+        """Opt in to DP coalescing and yielding text chunks before serving.
+
+        Targets/reference concurrency use whole-replica units. DP targets are
+        divided between owners and must both be met on every available owner.
+        Fairness reserves a decode time slice after a prefill slice of the same
+        duration; individual forwards are not preempted.
+        """
+        values = (adaptive_requests, chunk_max_wait_ms, fairness_ms)
+        if (not isinstance(balance_dp, bool) or not isinstance(chunked, bool)
+                or not all(type(v) is int and 0 <= v <= 2147483647 for v in values)
+                or (not chunked and any(values[1:]))):
+            raise ValueError("Invalid prefill scheduling options; chunk timing requires chunked=True")
+        if not hasattr(fastllm_lib, "set_prefill_scheduling_llm_model"):
+            raise RuntimeError("This FastLLM library does not support prefill scheduling")
+        if not fastllm_lib.set_prefill_scheduling_llm_model(self.model, balance_dp,
+                adaptive_requests, chunked, chunk_max_wait_ms, fairness_ms):
+            raise ValueError("Configure prefill batching before scheduling; yielding chunks require a supported model and configuration before serving")
+        self.prefill_scheduling = dict(balance_dp=balance_dp, adaptive_requests=adaptive_requests,
+            chunked=chunked, chunk_max_wait_ms=chunk_max_wait_ms, fairness_ms=fairness_ms)
 
     def set_verbose(self, verbose: int):
         fastllm_lib.set_verbose_llm_model(self.model, verbose)

@@ -143,9 +143,10 @@ static void Near(const Data &a, const Data &b, const char *name) {
     }
     ++checks;
 }
-static void FP8DSA(int batch, int length, bool sparse, bool paged, int heads = 8, int dim = 192,
-                   int vd = 128, int padding = 0) {
-    const int width = dim + 128 + padding;
+enum class Selection { Dense, TopK, Mixed };
+static void FP8DSA(int batch, int length, Selection selection, bool paged, int heads = 8, int dim = 192,
+                   int vd = 128, int padding = 0, int kvHeads = 1) {
+    const int width = kvHeads * dim + 128 + padding;
     Data q(BFLOAT16), sink(FLOAT32), live(INT32), a, b;
     Upload(q, {1, batch, heads * dim}, 31);
     Upload(sink, {heads}, 51);
@@ -159,13 +160,14 @@ static void FP8DSA(int batch, int length, bool sparse, bool paged, int heads = 8
     std::vector<FastllmNaiveDSARow> fp(batch), bf(batch);
     for (int i = 0; i < batch; ++i) {
         k.emplace_back(new FP8Tensor(length, width, 7 + i, paged));
-        v.emplace_back(new FP8Tensor(length, vd, 19 + i, paged));
+        v.emplace_back(new FP8Tensor(length, kvHeads * vd, 19 + i, paged));
         auto &r = fp[i];
         r.key = paged ? k.back()->pool.cudaData : k.back()->encoded.cudaData;
         r.value = paged ? v.back()->pool.cudaData : v.back()->encoded.cudaData;
         r.fp8 = true;
         r.liveKeys = (const int *)live.cudaData + i;
-        r.capacity = length;
+        const bool indexed = selection == Selection::TopK || (selection == Selection::Mixed && i % 2);
+        r.capacity = selection == Selection::Mixed && !indexed ? 257 : length;
         r.keyStride = width;
         if (paged) {
             r.keyPages = (const int *)k.back()->table.cudaData;
@@ -173,7 +175,7 @@ static void FP8DSA(int batch, int length, bool sparse, bool paged, int heads = 8
             r.pageLen = 128;
             r.poolTokens = k.back()->pool.maxPages * 128;
         }
-        if (sparse) {
+        if (indexed) {
             idx[i].Resize({1, 2048});
             idx[i].Allocate();
             for (int j = 0; j < 2048; ++j)
@@ -191,16 +193,17 @@ static void FP8DSA(int batch, int length, bool sparse, bool paged, int heads = 8
     }
     FastllmNaiveDecodeScratch sa, sb;
     Graph graph;
-    graph.Capture([&] { FastllmCudaNaiveBatchDSADecode(q, sink, fp, heads, 1, dim, vd, sa, a); });
+    graph.Capture([&] { FastllmCudaNaiveBatchDSADecode(q, sink, fp, heads, kvHeads, dim, vd, sa, a); });
     for (int pass = 0; pass < 2; ++pass) {
         for (int i = 0; i < batch; ++i)
-            ((int *)live.cpuData)[i] = pass ? std::max(1, length / 2 - i % 7) : length - i % 7;
+            ((int *)live.cpuData)[i] = pass ? std::max(0, fp[i].capacity / 2 - i % 7) : fp[i].capacity - i % 7;
+        if (pass && selection == Selection::Mixed) ((int *)live.cpuData)[batch - 1] = 0;
         Cuda(cudaMemcpy(live.cudaData, live.cpuData, batch * 4, cudaMemcpyHostToDevice));
         graph.Run();
-        FastllmCudaNaiveBatchDSADecode(q, sink, bf, heads, 1, dim, vd, sb, b);
+        FastllmCudaNaiveBatchDSADecode(q, sink, bf, heads, kvHeads, dim, vd, sb, b);
         Near(a, b, "DSA");
     }
-    printf("FP8 DSA PASS batch=%d length=%d sparse=%d paged=%d stride=%d\n", batch, length, sparse, paged, width);
+    printf("FP8 DSA PASS batch=%d length=%d selection=%d paged=%d stride=%d\n", batch, length, int(selection), paged, width);
     fflush(stdout);
 }
 static void FP8Prefill(int length, bool paged) {
@@ -427,9 +430,11 @@ static void BatchBalancedPrefillIndexer(bool paged, bool remote, bool eight = fa
     fflush(stdout);
 }
 static void FusedPrefillAttention(bool paged) {
+    const bool hopper = FastllmCudaRuntimeArch() == 90;
+    const std::vector<int> headCounts = hopper ? std::vector<int>{8, 16, 32, 64} : std::vector<int>{16, 32};
     for (int rows : {32, 65, 256, 2048})
-        for (int kvHeads : {1, 2}) {
-            const int heads = kvHeads * 16, length = 8193;
+        for (int heads : headCounts) {
+            const int kvHeads = std::max(1, heads / 16), length = 8193;
             FP8Tensor key(length, kvHeads * 192 + 128, 91, paged), value(length, kvHeads * 128, 97, paged);
             Data q(BFLOAT16), sink(FLOAT32), idx(INT32), reference, actual;
             Upload(q, {1, rows, heads * 192}, 53);
@@ -447,8 +452,7 @@ static void FusedPrefillAttention(bool paged) {
                 }
             idx.ToDevice(DataDevice::CUDA, {0}, true);
             for (bool causal : {false, true}) {
-                // Dense BF16 contains the exact dequantized FP8 values and uses
-                // the materialized-score fallback instead of the FP8 fused path.
+                // Dense BF16 contains the exact dequantized cache values.
                 FastllmCudaNaiveAttention(q, key.dense, value.dense, idx, sink, heads, kvHeads, 192, 128,
                                           length - rows, 0, reference, causal);
                 FastllmCudaNaiveAttention(q, key.data(), value.data(), idx, sink, heads, kvHeads, 192, 128,
@@ -469,8 +473,9 @@ static void FusedPrefillAttention(bool paged) {
                     balanced.ToDevice(DataDevice::CUDA, {0}, true);
                     bool fused = FastllmCudaNaiveBalancedAttention(q, key.data(), value.data(), balanced, sink, heads,
                                                                    kvHeads, length - rows, 4, actual);
-                    Require(fused == (rows >= 2048 && FastllmCudaRuntimeArch() == 90), "balanced fused dispatch");
-                    Require(Read<uint16_t>(actual) == Read<uint16_t>(reference),
+                    const bool expected = hopper && (heads == 8 || (rows >= 64 && rows * heads >= 2048));
+                    Require(fused == expected, "balanced fused dispatch");
+                    if (fused) Require(Read<uint16_t>(actual) == Read<uint16_t>(reference),
                             "balanced fused FP8 prefill changed exact output");
                     ++checks;
                 }
@@ -564,6 +569,50 @@ static void CheckIndexerScores(const std::vector<unsigned> &actual,
     indexerRelativeError = std::max(indexerRelativeError, relative);
     indexerMaxError = std::max(indexerMaxError, maximum);
     Require(relative <= 1e-7 && maximum <= 1e-6 + 2e-7 * scale, "FP8 indexer score error");
+}
+
+static void MixedLongDecodeIndexer() {
+    constexpr int batch = 4, capacity = 524288, longest = 262145;
+    Data q(BFLOAT16), weights(BFLOAT16), live(INT32);
+    Upload(q, {1, batch, 2048}, 191);
+    Upload(weights, {1, batch, 16}, 101);
+    live.Resize({batch});
+    live.ToDevice(DataDevice::CUDA, {0}, false);
+    live.Allocate();
+    Cuda(cudaMemset(live.cudaData, 0, batch * sizeof(int)));
+    std::vector<std::unique_ptr<FP8Tensor>> keys;
+    std::vector<Data> indices(batch);
+    std::vector<FastllmNaiveDecodeScratch> scratch(batch);
+    std::vector<FastllmNaiveIndexerRow> rows;
+    for (int i = 0; i < batch; ++i) {
+        keys.emplace_back(new FP8Tensor(i == 0 ? longest : 8193, 128, 37 + i, true));
+        rows.push_back({&keys.back()->data(), &scratch[i], &indices[i], i, capacity});
+    }
+    Graph graph;
+    graph.Capture([&] {
+        Require(FastllmCudaNaiveBatchDecodeIndexer(q, weights, live, rows, true),
+                "long graph declined the mixed decode batch");
+    });
+    for (int first : {8193, longest, 0}) {
+        int lengths[] = {first, 8193, 257, 0};
+        Cuda(cudaMemcpy(live.cudaData, lengths, sizeof(lengths), cudaMemcpyHostToDevice));
+        graph.Run();
+        for (int i = 0; i < batch; ++i) {
+            Data qi(BFLOAT16), wi(BFLOAT16), li(INT32), expected;
+            qi.Resize({1, 1, 2048}); qi.FakeFrom(q, size_t(i) * 2048 * q.unitSize);
+            wi.Resize({1, 1, 16}); wi.FakeFrom(weights, size_t(i) * 16 * weights.unitSize);
+            li.Resize({1}); li.FakeFrom(live, i * sizeof(int));
+            FastllmNaiveDecodeScratch reference;
+            FastllmCudaNaiveDecodeIndexer(qi, wi, keys[i]->data(), li,
+                std::max(1, lengths[i]), true, reference, expected);
+            Require(Read<int>(indices[i]) == Read<int>(expected), "long graph changed TopK indices");
+            auto scores = Read<unsigned>(scratch[i].indexScores);
+            auto expectedScores = Read<unsigned>(reference.indexScores);
+            Require(std::equal(scores.begin(), scores.begin() + lengths[i], expectedScores.begin()),
+                    "long graph changed Indexer score bits");
+        }
+    }
+    ++checks;
 }
 
 static void FP8BatchIndexer(int batch, bool paged, int width = 320, int length = 4097) {
@@ -699,12 +748,28 @@ static void FP8Rope(bool paged, int window) {
     printf("FP8 ROPE/HISTORY PASS paged=%d window=%d\n", paged, window);
     fflush(stdout);
 }
-int main() {
+int main(int argc, char **argv) {
     try {
         int devices = 0;
         if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
             return 77;
         FastllmCudaSetDevice(0);
+        if (argc > 1 && std::strcmp(argv[1], "wide_heads") == 0) {
+            for (bool paged : {false, true})
+                for (int heads : {16, 32, 64})
+                    for (int batch : {1, 3, 4, 8, 16, 31, 32, 33})
+                        FP8DSA(batch, 4097, Selection::TopK, paged, heads, 192, 128, 0, heads / 16);
+            FP8DSA(16, 2047, Selection::Dense, true, 64, 192, 128, 0, 4);
+            FP8DSA(16, 4097, Selection::TopK, true, 64, 192, 128, 1, 4);
+            std::printf("WIDE HEAD FP8 DSA PASS %d checks\n", checks);
+            return 0;
+        }
+        // Small H20 batches cross over at 128 query heads across all rows.
+        // Check mixed selections against independently decoded BF16 K/V.
+        for (int heads : {8, 16, 32, 64})
+            FP8DSA(128 / heads, 2051, Selection::Mixed, true, heads, 192, 128, 0, std::max(1, heads / 16));
+        FP8DSA(64, 2051, Selection::Mixed, true, 16);
+        MixedLongDecodeIndexer();
         int peerAccess = 0;
         if (devices > 1) {
             Cuda(cudaDeviceCanAccessPeer(&peerAccess, 1, 0));
@@ -737,13 +802,13 @@ int main() {
         }
         for (bool paged : {false, true}) {
             for (int b : {1, 2, 4, 8, 32, 128, 256}) {
-                FP8DSA(b, 707, false, paged);
-                FP8DSA(b, 4097, true, paged);
+                FP8DSA(b, 707, Selection::Dense, paged);
+                FP8DSA(b, 4097, Selection::TopK, paged);
             }
             FP8Prefill(4097, paged);
-            FP8DSA(4, 4097, true, paged, 4, 128, 256);
+            FP8DSA(4, 4097, Selection::TopK, paged, 4, 128, 256);
             // An eight-element-aligned FP8 row cannot use 16-byte cp.async.
-            FP8DSA(32, 4097, true, paged, 8, 192, 128, 8);
+            FP8DSA(32, 4097, Selection::TopK, paged, 8, 192, 128, 8);
             FP8BatchIndexer(32, paged, 328);
         }
         for (int b : {1, 2, 4, 8, 32, 128, 256})

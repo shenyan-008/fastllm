@@ -56,6 +56,11 @@ struct Tensor {
     Tensor rowSlice(int first, int count) const;
 };
 
+// Grant peer access to this native tensor's allocation pool. Pool permissions
+// are independent of cudaDeviceEnablePeerAccess; views retain the same owner.
+// Only the explicitly supplied, peer-capable devices are mapped.
+void enableTensorPeerAccess(const Tensor &, const std::vector<int> &devices);
+
 struct RopeTable { Tensor cos, sin; };
 
 class Runtime {
@@ -64,14 +69,21 @@ public:
     struct Numerics {
         bool fp32SoftmaxSum = true;
         bool layerNormFMA = true;
+        // Opt-in BF16 partial sums for large, autotuned contraction GEMMs.
+        bool bf16SplitKReduction = false;
     };
     explicit Runtime(int device);
     Runtime(int device, bool fp32);
     Runtime(int device, DType dtype);
     Runtime(int device, DType dtype, Numerics numerics);
     void activate();
+    // Opt-in for resident BF16 models. Tune two GEMM candidates once per
+    // large aligned shape; BF16 split-K partials require a separate Numerics
+    // opt-in. Other callers retain cuBLAS and FP32 reduction.
+    void setLinearAutotuning(bool enabled) { tuneLinear_ = enabled; }
     bool isFloat32() const { return dtype_ == DType::FP32; }
     DType dtype() const { return dtype_; }
+    int device() const { return device_; }
     ~Runtime();
     Runtime(const Runtime &) = delete;
     Runtime &operator=(const Runtime &) = delete;
@@ -91,6 +103,9 @@ public:
     // its address must retain the cuBLASLt plan's 256-byte alignment.
     // Without bias, FP32 output also preserves partial sums for tensor parallelism.
     void linearInto(const Tensor &x, const Tensor &weight, Tensor &out, const Tensor *bias = nullptr);
+    // Accumulate x @ weight.T into a contiguous column range of out, using
+    // FP32 accumulation and a single final dtype rounding. Inputs cannot alias out.
+    void linearAddInto(const Tensor &x, const Tensor &weight, Tensor &out, int firstColumn = 0);
     Tensor norm(const Tensor &x, bool rms, const Tensor *weight = nullptr,
                 const Tensor *bias = nullptr, float eps = 1e-6f, int width = 0);
     Tensor activation(const Tensor &x, bool gelu = false);
@@ -100,6 +115,7 @@ public:
     Tensor siluMultiply(const Tensor &gate, const Tensor &up);
     // Packed columns are [up, gate]; no intermediate slices or copies.
     Tensor siluMultiply(const Tensor &upAndGate);
+    Tensor siluMultiply(const Tensor &packed, bool gateFirst);
     // FP32 residual/output and scale; branch may be FP32/BF16/FP16.
     // Scale is [1,cols] or [rows,cols]. Product and sum round separately.
     Tensor scaledResidual(const Tensor &fp32Residual, const Tensor &branch, const Tensor &fp32Scale);
@@ -151,6 +167,9 @@ public:
                            int queryChunk = 128, int kvHeads = 0, bool causal = false,
                            int tile = 0, int gridHeight = 0, int gridWidth = 0);
     void synchronize();
+    // Settle this stream before memory-dependent shape decisions. Includes
+    // reusable storage in its pool and respects an active GPU memory budget.
+    size_t availableMemory();
 private:
     struct LtState;
     std::unique_ptr<LtState> lt_;
@@ -158,6 +177,7 @@ private:
     int device_;
     DType dtype_;
     Numerics numerics_;
+    bool tuneLinear_ = false;
 };
 
 // One quota shared by all components and TP ranks of an inference service.
@@ -190,12 +210,18 @@ public:
     // A supplied output cannot be combined with separateBias.
     Tensor linear(const Tensor &x, const std::string &prefix, bool separateBias, Tensor *out);
     void clear(bool keepPackedCache = false);
+    // Expanded device tensors currently loaded by get(), including shards.
+    // Excludes the optional packed cache and offloaded host tensors.
+    size_t loadedBytes() const;
     // Optional lossless host cache for callers that swap model stages.
     void offload();
     // Retain checkpoint BF16 tensors for resident inference or streamed FP32
-    // expansion. Use at most half the free memory, leaving reserveBytes.
+    // expansion. By default use half the free memory, leaving reserveBytes.
     // clear() releases both representations; clear(true) retains this cache.
     void enablePackedCache(size_t reserveBytes);
+    // An explicit cap can use more of the remaining memory. Returns true when
+    // a new cache needs population; callers must serialize its first fill.
+    bool enablePackedCache(size_t reserveBytes, size_t maxBytes);
     // Same rank/partition; cache population must be serialized, as for host caches.
     void sharePackedCache(const Weights &source);
     // Retain immutable CPU checkpoint bytes across clear(), preferring pinned
@@ -322,6 +348,9 @@ struct WorldState {
     std::vector<float> decoderLatents;
     std::vector<int> segmentTokens;
     std::mt19937_64 generator;
+    // Immutable BF16 initial noise is shared across transactional snapshots.
+    std::shared_ptr<const std::vector<uint16_t>> noiseTimeline;
+    std::mt19937 cacheNoiseGenerator;
     int width=0, height=0, steps=8, frameOffset=0, maxHistorySegments=6;
     uint64_t seed=0;
 };
@@ -330,11 +359,14 @@ struct WorldState {
 // Actions: 0 stay, 1 forward, 2 backward, 3 left, 4 right,
 // 5 look left, 6 look right, 7 look up, 8 look down.
 std::vector<float> cameraTrajectory(int frames, int action);
+std::vector<float> encodeReferenceImage(int device, const std::string &weights, int width, int height,
+                                        const uint8_t *rgb, size_t bytes);
 class Pipeline {
 public:
     Pipeline(const std::string &modelDirectory, const std::string &textDirectory, int device);
     Pipeline(const std::string &, const std::string &, const ParallelOptions &);
     ~Pipeline();
+    bool configureWeightResidency(int mode);
     std::vector<uint8_t> generate(const std::string &prompt, int width, int height,
                                   int frames, uint64_t seed, int steps,
                                   Progress progress = nullptr, void *user = nullptr);
@@ -346,7 +378,15 @@ public:
     std::vector<uint8_t> stepWorld(WorldState &world, int action,
                                    Progress progress = nullptr, void *user = nullptr,
                                    const std::string *prompt = nullptr);
+    std::vector<uint8_t> stepWorld(WorldState &world, int action, Progress progress, void *user,
+                                   const std::string *prompt, int frames);
+    std::vector<uint8_t> initializeReference(WorldState &, const uint8_t *rgb, size_t bytes,
+                                             Progress, void *);
 private:
+    std::vector<uint8_t> advance(WorldState &, int action, Progress, void *, const std::string *,
+                                 int frames, std::vector<float> latent);
+    bool keepWeights_ = false;
+    std::string pixelCheckpoint_;
     Tensor encodeWorldPrompt(const std::string &prompt);
     void unloadModels();
     Runtime rt_;
@@ -390,11 +430,19 @@ void *fastllm_nomas_pipeline_create(const char *modelDirectory, const char *text
 // Sequence-parallel DiT and tensor-parallel PixelUMM, one worker per device.
 void *fastllm_nomas_pipeline_create_parallel(const char *modelDirectory, const char *textDirectory,
                                             const char *devices);
+// Configure on startup: -1 auto, 0 off, 1 on. Returns effective mode or -1 on error.
+int fastllm_nomas_pipeline_weight_residency(void *handle,int mode);
 void fastllm_nomas_pipeline_destroy(void *handle);
 int fastllm_nomas_generate(void *handle, const char *prompt, int width, int height,
                           int frames, uint64_t seed, int steps, uint8_t *rgb,
                           size_t rgbCapacity, fastllm::nomas::Progress progress, void *user);
 void *fastllm_nomas_world_create(void *pipeline, const char *prompt, int width, int height, uint64_t seed, int steps);
+// Initialize a fresh world with 120 repeated RGB frames. Publishes the last 12 decoded frames.
+int fastllm_nomas_world_reference(void *pipeline, void *world, const uint8_t *rgb, size_t bytes,
+                                 uint8_t *preview, size_t capacity, fastllm::nomas::Progress, void *);
+// Text-directed segments may cover up to five seconds in one diffusion pass.
+int fastllm_nomas_world_text_segment(void *pipeline, void *world, const char *prompt, int frames,
+                                     uint8_t *rgb, size_t capacity, fastllm::nomas::Progress, void *);
 void fastllm_nomas_world_destroy(void *pipeline, void *world);
 int fastllm_nomas_world_step(void *pipeline, void *world, int action, uint8_t *rgb, size_t rgbCapacity,
                             fastllm::nomas::Progress progress, void *user);

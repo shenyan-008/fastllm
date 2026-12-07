@@ -7,6 +7,7 @@
 #include <nccl.h>
 #include <atomic>
 #include <cstring>
+#include <cstdio>
 #include <exception>
 #include <limits>
 #include <mutex>
@@ -49,14 +50,89 @@ __global__ void CopyRowField(const unsigned char *source, unsigned char *dest,
         dest[row * destStride + column] = source[size_t(indices ? indices[row] : row) * sourceStride + column];
     }
 }
+// Each warp copies a contiguous piece of one row. Strides are in uint4s.
+__global__ void CopyRowFieldAligned(const uint4 *source, uint4 *dest, const int *indices,
+        int rows, size_t width, size_t sourceStride, size_t destStride) {
+    const size_t first = size_t(blockIdx.x) * 128 + threadIdx.x;
+    for (size_t row = size_t(blockIdx.y) * blockDim.y + threadIdx.y; row < size_t(rows);
+         row += size_t(gridDim.y) * blockDim.y) {
+        const size_t srcRow = indices ? indices[row] : row;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const size_t col = first + i * 32;
+            if (col < width)
+                dest[row * destStride + col] = source[srcRow * sourceStride + col];
+        }
+    }
+}
 void CopyField(const void *source, void *dest, const int *indices, int rows,
                size_t width, size_t sourceStride, size_t destStride) {
     const size_t bytes = Bytes(rows, width);
     if (!bytes) return;
+    if (!indices && width == sourceStride && width == destStride) {
+        Check(cudaMemcpyAsync(dest, source, bytes, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+        return;
+    }
+    if (width >= 256 && width <= size_t(std::numeric_limits<int>::max()) &&
+        ((uintptr_t(source) | uintptr_t(dest) | width | sourceStride | destStride) & 15) == 0) {
+        const size_t vectors = width / sizeof(uint4);
+        dim3 grid((vectors + 127) / 128, std::min<size_t>((size_t(rows) + 3) / 4, 65535));
+        CopyRowFieldAligned<<<grid, dim3(32, 4), 0, cudaStreamPerThread>>>(
+            static_cast<const uint4 *>(source), static_cast<uint4 *>(dest), indices, rows,
+            vectors, sourceStride / sizeof(uint4), destStride / sizeof(uint4));
+        Check(cudaGetLastError());
+        return;
+    }
     CopyRowField<<<std::min<size_t>((bytes + 255) / 256, 4096), 256, 0, cudaStreamPerThread>>>(
         static_cast<const unsigned char *>(source), static_cast<unsigned char *>(dest),
         indices, rows, width, sourceStride, destStride);
     Check(cudaGetLastError());
+}
+
+// Contiguous uint4 fields share one row permutation and one collective record.
+// Pass addresses by value so a graph replay depends only on the device row map.
+struct RowRecord4 {
+    uint4 *field[4];
+    int units[4], firstBlock[5], offsets[4], stride;
+};
+
+template<bool Pack>
+__global__ void TransferRowRecord4(RowRecord4 record, uint4 *buffer, const int *indices, int validRows) {
+    const int row = blockIdx.y;
+    const int f = (blockIdx.x >= record.firstBlock[1]) + (blockIdx.x >= record.firstBlock[2]) +
+                  (blockIdx.x >= record.firstBlock[3]);
+    const int column = (int(blockIdx.x) - record.firstBlock[f]) * blockDim.x + threadIdx.x;
+    if (column >= record.units[f]) return;
+    const size_t fieldIndex = size_t(row) * record.units[f] + column;
+    const int packedRow = Pack ? row : indices[row];
+    const size_t packedIndex = size_t(packedRow) * record.stride + record.offsets[f] + column;
+    if constexpr (Pack) {
+        buffer[packedIndex] = row < validRows ? record.field[f][fieldIndex] : make_uint4(0, 0, 0, 0);
+    } else {
+        record.field[f][fieldIndex] = buffer[packedIndex];
+    }
+}
+
+template<bool Pack>
+bool TransferFourFields(const CudaRowTransfer::Field *fields, size_t count, size_t rowBytes,
+                        void *packed, const int *indices, int rows, int validRows) {
+    if (count != 4 || rows <= 0 || rows > 65535 || rowBytes > size_t(std::numeric_limits<int>::max()) ||
+        (uintptr_t(packed) & 15)) return false;
+    RowRecord4 record{};
+    for (int f = 0; f < 4; ++f) {
+        void *ptr = Pack ? const_cast<void *>(fields[f].local) : fields[f].global;
+        if ((fields[f].rowBytes | uintptr_t(ptr)) & 15) return false;
+        record.field[f] = static_cast<uint4 *>(ptr);
+        record.units[f] = fields[f].rowBytes / sizeof(uint4);
+        record.offsets[f] = record.stride;
+        record.stride += record.units[f];
+        record.firstBlock[f+1] = record.firstBlock[f] + (record.units[f] + 127) / 128;
+    }
+    if (!record.stride) return false;
+    TransferRowRecord4<Pack><<<dim3(record.firstBlock[4], rows), 128, 0, cudaStreamPerThread>>>(
+        record, static_cast<uint4 *>(packed), indices, validRows);
+    Check(cudaGetLastError());
+    return true;
 }
 
 void Copy(const void *source, void *dest, const int *indices, int rows, size_t rowBytes) {
@@ -140,6 +216,7 @@ struct CudaRuntime::Impl {
     std::vector<cudaEvent_t> handoff, completion;
     std::mutex submitMutex, errorMutex;
     std::exception_ptr firstError;
+    std::vector<std::thread> aborts;
     bool lease = false;
 
     explicit Impl(Topology topology) : topology(std::move(topology)) {
@@ -159,14 +236,16 @@ struct CudaRuntime::Impl {
             if (rank < int(handoff.size()) && handoff[rank]) cudaEventDestroy(handoff[rank]);
             if (rank < int(completion.size()) && completion[rank]) cudaEventDestroy(completion[rank]);
         });
+        for (auto &thread : aborts) thread.join();
         if (lease) {
             std::lock_guard<std::mutex> lock(leaseMutex);
             for (int device : topology.devices) leasedDevices.erase(device);
         }
     }
     void Release(const std::function<void(int,int)> &callback) noexcept {
-        // Cleanup is still dispatched after a failed step. Collectives were
-        // aborted before that error escaped; do not submit any new collective.
+        // Cleanup is still dispatched after a failed step. Collectives
+        // have started aborting; do not submit any new collective. Graphs must
+        // be destroyed before this runtime, including on the failure path.
         try {
             if (MultiCudaRunDeviceCallbacksEnqueueOnly(topology.devices, callback))
                 MultiCudaSynchronizeDeviceCallbacks(topology.devices);
@@ -176,6 +255,14 @@ struct CudaRuntime::Impl {
         std::lock_guard<std::mutex> lock(errorMutex);
         if (firstError) return;
         firstError = error;
+        // Preserve the first failure before any potentially blocking teardown.
+        try { std::rethrow_exception(error); }
+        catch (const std::exception &e) {
+            fprintf(stderr, "[Fastllm] parallel GPU rank %d failed: %s\n", activeRank, e.what());
+        } catch (...) {
+            fprintf(stderr, "[Fastllm] parallel GPU rank %d failed: unknown exception\n", activeRank);
+        }
+        fflush(stderr);
         for (auto &state : groups) if (state.rendezvous)
             state.rendezvous->Abort("parallel runtime participant failed");
         // Do not destroy handles here: other ranks may be unwinding a call.
@@ -218,7 +305,12 @@ struct CudaRuntime::Impl {
         if (!ok) throw std::runtime_error("persistent MultiCUDA workers unavailable");
         if (firstError) {
             for (auto &group : groups) for (auto &comm : group.comms) if (comm) {
-                ncclCommAbort(comm); comm = nullptr;
+                // Abort may wait for CUDA graph user-object references. The
+                // caller must receive the error before it can destroy those
+                // graphs. Start every rank's abort independently, then join
+                // at runtime destruction after graph owners have unwound.
+                aborts.emplace_back([handle = comm] { ncclCommAbort(handle); });
+                comm = nullptr;
             }
             std::rethrow_exception(firstError);
         }
@@ -325,6 +417,7 @@ struct CudaRowTransfer::Impl {
     RowPartition rows;
     std::vector<Scratch> scratch;
     size_t reserved = 0;
+    size_t fixedRows = 0, fixedRowBytes = 0;
     Impl(CudaRuntime &runtime, RowPartition rows)
         : runtime(runtime), rows(std::move(rows)), scratch(runtime.Layout().Size()) {
         if (this->rows.localToGlobal.size() != size_t(runtime.Layout().attentionDP))
@@ -336,16 +429,16 @@ struct CudaRowTransfer::Impl {
             const auto &indices = this->rows.localToGlobal[runtime.Layout().AttentionOwner(rank)];
             if (!indices.empty()) {
                 if (s.selectCapacity < indices.size()) {
-                    Check(cudaFree(s.select)); s.select = nullptr; s.selectCapacity = 0;
-                    Check(cudaMalloc(&s.select, indices.size() * sizeof(int)));
+                    FastllmCudaDirectFree(s.select); s.select = nullptr; s.selectCapacity = 0;
+                    Check(FastllmCudaCheckedMalloc((void **)&s.select, indices.size() * sizeof(int), __FILE__, __LINE__));
                     s.selectCapacity = indices.size();
                 }
                 Check(cudaMemcpyAsync(s.select, indices.data(), indices.size() * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
             }
             if (this->rows.Rows()) {
                 if (s.unpackCapacity < size_t(this->rows.Rows())) {
-                    Check(cudaFree(s.unpack)); s.unpack = nullptr; s.unpackCapacity = 0;
-                    Check(cudaMalloc(&s.unpack, this->rows.Rows() * sizeof(int)));
+                    FastllmCudaDirectFree(s.unpack); s.unpack = nullptr; s.unpackCapacity = 0;
+                    Check(FastllmCudaCheckedMalloc((void **)&s.unpack, this->rows.Rows() * sizeof(int), __FILE__, __LINE__));
                     s.unpackCapacity = this->rows.Rows();
                 }
                 Check(cudaMemcpyAsync(s.unpack, this->rows.globalToPadded.data(), this->rows.Rows() * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
@@ -355,7 +448,8 @@ struct CudaRowTransfer::Impl {
     ~Impl() {
         runtime.impl->Release([&](int rank, int) {
             auto &s = scratch[rank];
-            cudaFree(s.select); cudaFree(s.unpack); cudaFree(s.send); cudaFree(s.gather);
+            FastllmCudaDirectFree(s.select); FastllmCudaDirectFree(s.unpack);
+            FastllmCudaDirectFree(s.send); FastllmCudaDirectFree(s.gather);
         });
     }
 };
@@ -366,24 +460,62 @@ CudaRowTransfer::~CudaRowTransfer() = default;
 void CudaRowTransfer::Reset(RowPartition rows) {
     if (rows.localToGlobal.size() != size_t(impl->runtime.Layout().attentionDP))
         throw std::invalid_argument("row partition does not match topology");
+    if (impl->fixedRows && size_t(rows.Rows()) > impl->fixedRows)
+        throw std::invalid_argument("row partition exceeds fixed transfer capacity");
     if (rows.localToGlobal == impl->rows.localToGlobal) return;
     impl->rows = std::move(rows);
     impl->Initialize();
 }
 void CudaRowTransfer::Reserve(size_t maxRowBytes) {
+    if (impl->fixedRows && maxRowBytes > impl->fixedRowBytes)
+        throw std::invalid_argument("row width exceeds fixed transfer capacity");
     const size_t capacity = Bytes(impl->rows.PaddedRows(), maxRowBytes);
     if (impl->reserved >= capacity) return;
     impl->runtime.Run([&](int rank, int) {
         auto &s = impl->scratch[rank];
         if (s.capacity >= capacity) return;
-        Check(cudaFree(s.send)); Check(cudaFree(s.gather));
+        FastllmCudaDirectFree(s.send); FastllmCudaDirectFree(s.gather);
         s.send = s.gather = nullptr; s.capacity = 0;
-        Check(cudaMalloc(&s.send, Bytes(impl->rows.bucket, maxRowBytes)));
-        Check(cudaMalloc(&s.gather, capacity));
+        Check(FastllmCudaCheckedMalloc((void **)&s.send, Bytes(impl->rows.bucket, maxRowBytes), __FILE__, __LINE__));
+        Check(FastllmCudaCheckedMalloc((void **)&s.gather, capacity, __FILE__, __LINE__));
         s.capacity = capacity;
     });
     impl->reserved = capacity;
 }
+void CudaRowTransfer::ReserveFixed(size_t maxRows, size_t maxRowBytes) {
+    if (!maxRows || !maxRowBytes || size_t(impl->rows.Rows()) > maxRows)
+        throw std::invalid_argument("invalid fixed transfer capacity");
+    if (impl->fixedRows) {
+        if (maxRows > impl->fixedRows || maxRowBytes > impl->fixedRowBytes)
+            throw std::invalid_argument("cannot grow a fixed row transfer");
+        return;
+    }
+    const size_t sendBytes = Bytes(maxRows, maxRowBytes);
+    const size_t capacity = Bytes(sendBytes, impl->runtime.Layout().attentionDP);
+    const size_t indexBytes = Bytes(maxRows, sizeof(int));
+    impl->runtime.Run([&](int rank, int) {
+        auto &s = impl->scratch[rank];
+        if (s.capacity < capacity) {
+            FastllmCudaDirectFree(s.send); FastllmCudaDirectFree(s.gather);
+            s.send = s.gather = nullptr; s.capacity = 0;
+            Check(FastllmCudaCheckedMalloc((void **)&s.send, sendBytes, __FILE__, __LINE__)); Check(FastllmCudaCheckedMalloc((void **)&s.gather, capacity, __FILE__, __LINE__));
+            s.capacity = capacity;
+        }
+        for (auto entry : {std::make_pair(&s.select, &s.selectCapacity),
+                           std::make_pair(&s.unpack, &s.unpackCapacity)}) {
+            if (*entry.second >= maxRows) continue;
+            FastllmCudaDirectFree(*entry.first); *entry.first = nullptr; *entry.second = 0;
+            Check(FastllmCudaCheckedMalloc((void **)entry.first, indexBytes, __FILE__, __LINE__)); *entry.second = maxRows;
+        }
+    });
+    impl->reserved = capacity;
+    impl->fixedRows = maxRows; impl->fixedRowBytes = maxRowBytes;
+    impl->Initialize();
+}
+const int *CudaRowTransfer::LocalToGlobal(int rank) const {
+    return impl->scratch.at(rank).select;
+}
+
 void CudaRowTransfer::Select(int rank, const void *global, void *local, size_t rowBytes) {
     if (activeRuntime != impl->runtime.impl.get() || activeRank != rank)
         throw std::logic_error("row select outside owning worker");
@@ -414,19 +546,36 @@ void CudaRowTransfer::Collect(int rank, const Field *fields, size_t count) {
     if (!rows.Rows() || !rowBytes) return;
     const size_t sendBytes = Bytes(rows.bucket, rowBytes), gatherBytes = Bytes(rows.PaddedRows(), rowBytes);
     if (s.capacity < gatherBytes) throw std::logic_error("row transfer scratch not reserved");
-    if (topology.AttentionRank(rank) == 0) {
-        if (localRows < size_t(rows.bucket))
-            Check(cudaMemsetAsync(static_cast<unsigned char *>(s.send) + localRows * rowBytes, 0,
-                (rows.bucket - localRows) * rowBytes, cudaStreamPerThread));
-        size_t offset = 0;
-        for (size_t i = 0; i < count; ++i) {
-            CopyField(fields[i].local, static_cast<unsigned char *>(s.send) + offset, nullptr,
-                localRows, fields[i].rowBytes, fields[i].rowBytes, rowBytes);
-            offset += fields[i].rowBytes;
-        }
-        impl->runtime.AllGather(topology.leaders, rank, s.send, s.gather, sendBytes, ScalarType::Byte);
+    // With all rows on one owner, broadcast its records directly into the padded
+    // slot selected by the replayable unpack map. Every leader uses the same root.
+    int owner = -1;
+    for (int group = 0; group < topology.attentionDP; ++group) {
+        if (rows.localToGlobal[group].size() == size_t(rows.Rows())) { owner = group; break; }
     }
-    impl->runtime.Broadcast(topology.attention[topology.AttentionOwner(rank)], rank, s.gather, gatherBytes, ScalarType::Byte);
+    auto *broadcastSlot = static_cast<unsigned char *>(s.gather) + (owner < 0 ? 0 : size_t(owner) * sendBytes);
+    if (topology.AttentionRank(rank) == 0) {
+        if (owner < 0 || localRows) {
+            void *target = owner < 0 ? s.send : broadcastSlot;
+            if (!TransferFourFields<true>(fields, count, rowBytes, target, nullptr, rows.bucket, localRows)) {
+                if (localRows < size_t(rows.bucket))
+                    Check(cudaMemsetAsync(static_cast<unsigned char *>(target) + localRows * rowBytes, 0,
+                        (rows.bucket - localRows) * rowBytes, cudaStreamPerThread));
+                size_t offset = 0;
+                for (size_t i = 0; i < count; ++i) {
+                    CopyField(fields[i].local, static_cast<unsigned char *>(target) + offset, nullptr,
+                        localRows, fields[i].rowBytes, fields[i].rowBytes, rowBytes);
+                    offset += fields[i].rowBytes;
+                }
+            }
+        }
+        if (owner >= 0)
+            impl->runtime.Broadcast(topology.leaders, rank, broadcastSlot, sendBytes, ScalarType::Byte, owner);
+        else
+            impl->runtime.AllGather(topology.leaders, rank, s.send, s.gather, sendBytes, ScalarType::Byte);
+    }
+    impl->runtime.Broadcast(topology.attention[topology.AttentionOwner(rank)], rank,
+        owner < 0 ? s.gather : broadcastSlot, owner < 0 ? gatherBytes : sendBytes, ScalarType::Byte);
+    if (TransferFourFields<false>(fields, count, rowBytes, s.gather, s.unpack, rows.Rows(), rows.Rows())) return;
     size_t offset = 0;
     for (size_t i = 0; i < count; ++i) {
         CopyField(static_cast<unsigned char *>(s.gather) + offset, fields[i].global, s.unpack,

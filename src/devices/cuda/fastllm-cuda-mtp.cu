@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <tuple>
+#include <climits>
 #include <memory>
 #include <random>
 #include <vector>
@@ -19,6 +21,7 @@ struct Workspace {
     int device = 0;
     Partial *partials = nullptr;
     int *results = nullptr, *hostResults = nullptr;
+    cudaEvent_t resultReady = nullptr;
     float *temperatures = nullptr;
     unsigned long long *counter = nullptr;
     void *descriptors = nullptr;
@@ -30,11 +33,14 @@ struct Workspace {
     ~Workspace() {
         int previous = device;
         cudaGetDevice(&previous); cudaSetDevice(device);
+        if (resultReady) cudaEventDestroy(resultReady);
         cudaFree(partials); cudaFree(results); cudaFreeHost(hostResults);
         cudaFree(temperatures); cudaFree(counter); cudaFree(descriptors);
         cudaSetDevice(previous);
     }
     bool Prepare(size_t partialCount, size_t resultCount) {
+        if (resultCount && !resultReady &&
+            cudaEventCreateWithFlags(&resultReady, cudaEventDisableTiming) != cudaSuccess) return false;
         if (!counter) {
             if (cudaMalloc(&counter, sizeof(*counter)) != cudaSuccess ||
                 cudaMemsetAsync(counter, 0, sizeof(*counter), cudaStreamPerThread) != cudaSuccess)
@@ -98,6 +104,12 @@ __device__ float Uniform(unsigned int x) {
     return fminf(fmaxf((float)x * 0x1p-32f, 0x1p-32f), 0x1.fffffep-1f);
 }
 __device__ float Gumbel(unsigned int x) { return -logf(-log1pf(-Uniform(x))); }
+__device__ void InitSmallAcceptanceRng(curandStatePhilox4_32_10_t &rng, unsigned long long seed,
+                                       int row, int drafts, unsigned long long round) {
+    // Keep acceptance uniforms disjoint from both draft and residual Gumbels.
+    const uint64_t stride = (uint64_t(drafts) + 15) / 16 * 16;
+    curand_init(seed ^ 0xd2b74407b1ce6e93ULL, row, round * stride, &rng);
+}
 __device__ bool Better(float x, int id, float y, int other) {
     return x > y || (x == y && id < other);
 }
@@ -185,11 +197,14 @@ __global__ void FinishDraftKernel(const Partial *partials, float *lse, int *outp
         if (row == 0) ++*counter;
     }
 }
-template<bool Indirect = false, bool Probability = false>
+// Small host token batches travel in the launch packet. CUDA copies kernel
+// arguments before returning; no asynchronous reference to caller storage.
+struct HostDraftIds { int values[64]{}; };
+template<bool Indirect = false, bool Probability = false, bool HostIds = false>
 __global__ void AcceptKernel(const float *p, const float *logits, const float *lse,
         const int *draftIds, int *result, int drafts, int vocab, int batch,
         unsigned long long seed, const unsigned long long *counter,
-        const FastllmMtpProposalView *proposals = nullptr) {
+        const FastllmMtpProposalView *proposals = nullptr, HostDraftIds hostIds = {}, const int *live = nullptr) {
     if (threadIdx.x) return;
     int b = blockIdx.x, offset = b * (drafts + 1), accepted = 0;
     const float *qLogits, *qLse;
@@ -199,20 +214,24 @@ __global__ void AcceptKernel(const float *p, const float *logits, const float *l
         ids = proposals[b].tokens;
     } else {
         qLogits = logits + (size_t)b * drafts * vocab;
-        qLse = Probability ? nullptr : lse + b * drafts; ids = draftIds + b * drafts;
+        qLse = Probability ? nullptr : lse + b * drafts;
+        if constexpr (HostIds) ids = hostIds.values + b * drafts;
+        else ids = draftIds + b * drafts;
     }
     for (int i = 0; i <= drafts; ++i) result[offset + i] = -1;
     curandStatePhilox4_32_10_t rng;
-    // Keep acceptance uniforms disjoint from both draft and residual Gumbels.
-    curand_init(seed ^ 0xd2b74407b1ce6e93ULL, b, *counter * 16, &rng);
-    for (int i = 0; i < drafts; ++i) {
+    InitSmallAcceptanceRng(rng, seed, b, drafts, *counter);
+    for (int i = 0; i < (live ? live[b] : drafts); ++i) {
         int token = ids[i];
         if (token < 0 || token >= vocab) break;
         float target = p[(size_t)(offset + i) * vocab + token];
         if constexpr (Probability) {
             float proposal = qLogits[(size_t)i * vocab + token];
             float u = Uniform(curand(&rng));
-            if (!(target > 0 && (target >= proposal || u * proposal < target))) break;
+            // A point-mass target always accepts its own token, even if the
+            // stored proposal rounded slightly above one.
+            if (!(target > 0 && (target >= proposal || (target == 1.f && isfinite(proposal)) ||
+                                u * proposal < target))) break;
         } else {
             float logq = qLogits[(size_t)i * vocab + token] - qLse[i];
             float logp = logf(target);
@@ -225,21 +244,21 @@ __global__ void AcceptKernel(const float *p, const float *logits, const float *l
     }
     result[batch * (drafts + 1) + b] = accepted;
 }
-template<bool Indirect = false, bool Probability = false>
-__global__ void ResidualKernel(const float *p, const float *logits, const float *lse,
-        const int *result, Partial *partials, int drafts, int vocab, int batch,
-        int blocks, unsigned long long seed, const unsigned long long *counter,
-        const FastllmMtpProposalView *proposals = nullptr) {
+template <bool Indirect = false, bool Probability = false>
+__global__ void ResidualKernel(const float *p, const float *logits, const float *lse, const int *result,
+                               Partial *partials, int drafts, int vocab, int batch, int blocks, unsigned long long seed,
+                               const unsigned long long *counter, const FastllmMtpProposalView *proposals = nullptr,
+                               const int *live = nullptr) {
     int b = blockIdx.y, tile = blockIdx.x, tid = threadIdx.x;
     int accepted = result[batch * (drafts + 1) + b];
     const float *target = p + (size_t)(b * (drafts + 1) + accepted) * vocab;
-    bool bonus = accepted == drafts;
+    bool bonus = accepted == (live ? live[b] : drafts);
     const float *proposal = nullptr;
     float normalizer = 0;
     if (!bonus) {
         if constexpr (Indirect) {
             proposal = proposals[b].logits + (size_t)accepted * vocab;
-            normalizer = proposals[b].logsumexp[accepted];
+            if constexpr (!Probability) normalizer = proposals[b].logsumexp[accepted];
         } else {
             proposal = logits + (size_t)(b * drafts + accepted) * vocab;
             if constexpr (!Probability) normalizer = lse[b * drafts + accepted];
@@ -290,7 +309,110 @@ __global__ void FinishResidualKernel(const Partial *partials, int *result,
         if (b == 0) ++*counter;
     }
 }
+// Normally the residual contains positive mass whenever a draft is rejected.
+// Two separately rounded distributions can instead satisfy p <= q everywhere.
+// Recheck that row with its original acceptance draw and FP64 row masses.
+__device__ int RecoverRoundedResidualRow(const float *p, const float *q, int token,
+        int vocab, int row, int step, int drafts, unsigned long long seed,
+        const unsigned long long *counter) {
+    const int tid = threadIdx.x;
+    double2 sums = make_double2(0, 0);
+    for (int i = tid; i < vocab; i += Threads) {
+        const float x = p[i], y = q[i];
+        sums.x += isfinite(x) && isfinite(y) && x >= 0 && x <= y ? double(x) : NAN;
+        sums.y += y;
+    }
+    __shared__ double2 totals[Threads];
+    totals[tid] = sums;
+    __syncthreads();
+    for (int stride = Threads / 2; stride; stride >>= 1) {
+        if (tid < stride) {
+            totals[tid].x += totals[tid + stride].x;
+            totals[tid].y += totals[tid + stride].y;
+        }
+        __syncthreads();
+    }
+    const double ps = totals[0].x, qs = totals[0].y;
+    if (!(ps > 0 && qs > 0) || token < 0 || token >= vocab || !(q[token] > 0)) return -1;
+    const unsigned long long round = counter ? *counter - 1 : 0;
+    bool accept = false;
+    if (tid == 0) {
+        curandStatePhilox4_32_10_t rng;
+        if (counter) InitSmallAcceptanceRng(rng, seed, row, drafts, round);
+        else curand_init(seed, row, 0, &rng);
+        float u = 0;
+        for (int i = 0; i <= step; ++i) u = counter ? Uniform(curand(&rng)) : curand_uniform(&rng);
+        const double target = double(p[token]) * qs, proposal = double(q[token]) * ps;
+        // Emit the token as the correction. The already submitted KV prefix stays valid.
+        accept = target > 0 && (target >= proposal || double(u) * proposal < target);
+    }
+    if (__syncthreads_or(accept)) return token;
+    curandStatePhilox4_32_10_t rng;
+    curand_init(seed ^ 0x1571c9d23eacf083ULL, (uint64_t)row * Threads + tid, round * 4, &rng);
+    Partial best{-INFINITY, 0, -INFINITY, INT_MAX};
+    for (int i = tid; i < vocab; i += Threads) {
+        const double residual = __dmul_rn(p[i], qs) - __dmul_rn(q[i], ps);
+        if (residual <= 0) continue;
+        const float score = float(log(residual)) + Gumbel(curand(&rng));
+        if (Better(score, i, best.best, best.token)) { best.best = score; best.token = i; }
+    }
+    __shared__ Partial shared[Threads];
+    best = Reduce(best, shared);
+    return isfinite(best.best) ? best.token : -1;
+}
+
+__global__ void RecoverRoundedResidual(const float *p, const float *q, const int *id,
+        int *result, int vocab, int row, int step, int drafts, unsigned long long seed,
+        const unsigned long long *counter) {
+    const int next = RecoverRoundedResidualRow(p, q, *id, vocab, row, step, drafts, seed, counter);
+    if (threadIdx.x == 0) *result = next;
+}
+
+// Finalize rare rounded rows on the producer stream before either the host or
+// an early draft consumer borrows the results. Host IDs travel in the launch packet.
+__global__ void FinalizeSmallProbabilityRows(const float *p, const float *q, HostDraftIds ids,
+        int *results, int batch, int drafts, int vocab, unsigned long long seed,
+        const unsigned long long *counter) {
+    const int row = blockIdx.x;
+    const int step = results[batch * (drafts + 1) + row];
+    if (step < 0 || step >= drafts) return;
+    const size_t target = size_t(row) * (drafts + 1) + step;
+    if (results[target] != -1) return;
+    const size_t proposal = size_t(row) * drafts + step;
+    const int next = RecoverRoundedResidualRow(p + target * vocab, q + proposal * vocab,
+        ids.values[proposal], vocab, row, step, drafts, seed, counter);
+    if (threadIdx.x == 0) results[target] = next;
+}
 } // namespace
+
+bool FastllmCudaMtpRecoverRoundedResidual(const float *p, const float *q, const int *ids,
+        int *deviceOutput, int &output, int row, int step, int drafts, int vocab,
+        unsigned long long seed, const unsigned long long *counter) {
+    if (!p || !q || !ids || !deviceOutput || row < 0 || step < 0 || step >= drafts || vocab <= 0) return false;
+    const size_t target = size_t(row) * (drafts + 1) + step;
+    const size_t proposal = size_t(row) * drafts + step;
+    RecoverRoundedResidual<<<1, Threads, 0, cudaStreamPerThread>>>(p + target * vocab,
+        q + proposal * vocab, ids + proposal, deviceOutput + target, vocab, row, step, drafts, seed, counter);
+    return cudaGetLastError() == cudaSuccess &&
+        cudaMemcpyAsync(&output, deviceOutput + target, sizeof(int), cudaMemcpyDeviceToHost,
+                        cudaStreamPerThread) == cudaSuccess && cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess &&
+        output >= 0 && output < vocab;
+}
+
+size_t FastllmCudaMtpGraphRejectBytes(int batch, int vocab) {
+    return size_t(batch) * ((vocab + Tile - 1) / Tile) * sizeof(Partial);
+}
+
+void FastllmCudaMtpGraphReject(const float *p, const float *q, const int *tokens, int *result, void *scratch, int batch,
+                               int drafts, int vocab, const int *live, uint64_t seed, unsigned long long *counter) {
+    auto *partials = static_cast<Partial *>(scratch);
+    const int blocks = (vocab + Tile - 1) / Tile;
+    AcceptKernel<false, true><<<batch, 32, 0, cudaStreamPerThread>>>(p, q, nullptr, tokens, result, drafts, vocab,
+                                                                     batch, seed, counter, nullptr, {}, live);
+    ResidualKernel<false, true><<<dim3(blocks, batch), Threads, 0, cudaStreamPerThread>>>(
+        p, q, nullptr, result, partials, drafts, vocab, batch, blocks, seed, counter, nullptr, live);
+    FinishResidualKernel<<<batch, Threads, 0, cudaStreamPerThread>>>(partials, result, drafts, batch, blocks, counter);
+}
 
 bool FastllmCudaMtpSampleDraftLogits(const float *logits, float *saved, float *lse,
         int *output, float *floatOutput, const float *temperatures, int batch, int vocab) {
@@ -308,29 +430,50 @@ bool FastllmCudaMtpSampleDraftLogits(const float *logits, float *saved, float *l
     return cudaGetLastError() == cudaSuccess;
 }
 
-template<bool Probability>
+template<bool Probability, bool HostIds = false>
 static bool FastllmMtpReject(const float *p, const float *logits,
         const float *lse, const int *draftIds, int *output, int *accepted,
-        int batch, int drafts, int vocab) {
+        int batch, int drafts, int vocab,
+        void (*enqueue)(const int *, void *) = nullptr, void *context = nullptr) {
     if (!p || !logits || (!Probability && !lse) || !draftIds || !output || !accepted ||
         batch <= 0 || drafts <= 0 || drafts > 8 || vocab <= 0) return false;
     auto &ws = GetWorkspace();
     int blocks = (vocab + Tile - 1) / Tile, count = batch * (drafts + 2);
     if (!ws.Prepare((size_t)batch * blocks, count)) return false;
-    AcceptKernel<false, Probability><<<batch, 32, 0, cudaStreamPerThread>>>(p, logits, lse, draftIds,
-        ws.results, drafts, vocab, batch, ws.seed, ws.counter);
+    HostDraftIds hostIds;
+    if constexpr (HostIds) {
+        if (batch > int(sizeof(hostIds.values) / sizeof(int)) / drafts) return false;
+        std::copy_n(draftIds, batch * drafts, hostIds.values);
+    }
+    AcceptKernel<false, Probability, HostIds><<<batch, 32, 0, cudaStreamPerThread>>>(p, logits, lse,
+        HostIds ? nullptr : draftIds, ws.results, drafts, vocab, batch, ws.seed, ws.counter, nullptr, hostIds);
     ResidualKernel<false, Probability><<<dim3(blocks, batch), Threads, 0, cudaStreamPerThread>>>(
         p, logits, lse, ws.results, ws.partials, drafts, vocab, batch, blocks, ws.seed, ws.counter);
     FinishResidualKernel<<<batch, Threads, 0, cudaStreamPerThread>>>(
         ws.partials, ws.results, drafts, batch, blocks, ws.counter);
+    if constexpr (HostIds && Probability)
+        FinalizeSmallProbabilityRows<<<batch, Threads, 0, cudaStreamPerThread>>>(p, logits, hostIds,
+            ws.results, batch, drafts, vocab, ws.seed, ws.counter);
     if (cudaGetLastError() != cudaSuccess ||
         cudaMemcpyAsync(ws.hostResults, ws.results, count * sizeof(int), cudaMemcpyDeviceToHost,
-            cudaStreamPerThread) != cudaSuccess || cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
-        return false;
+            cudaStreamPerThread) != cudaSuccess) return false;
+    if (enqueue) {
+        // Join only the result export; the callback may queue context work on
+        // this stream. Its request owner separately fences those consumers.
+        if (cudaEventRecord(ws.resultReady, cudaStreamPerThread) != cudaSuccess) return false;
+        enqueue(ws.results + batch * (drafts + 1), context);
+        if (cudaEventSynchronize(ws.resultReady) != cudaSuccess) return false;
+    } else if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess) return false;
     std::copy_n(ws.hostResults, batch * (drafts + 1), output);
     std::copy_n(ws.hostResults + batch * (drafts + 1), batch, accepted);
     for (int b = 0; b < batch; ++b) {
         if (accepted[b] < 0 || accepted[b] > drafts) return false;
+        if constexpr (Probability && !HostIds) {
+            int &next = output[b * (drafts + 1) + accepted[b]];
+            if (next == -1 && accepted[b] < drafts &&
+                !FastllmCudaMtpRecoverRoundedResidual(p, logits, draftIds, ws.results, next,
+                    b, accepted[b], drafts, vocab, ws.seed, ws.counter)) return false;
+        }
         for (int i = 0; i <= accepted[b]; ++i)
             if (output[b * (drafts + 1) + i] < 0 || output[b * (drafts + 1) + i] >= vocab) return false;
     }
@@ -346,6 +489,20 @@ bool FastllmCudaMtpRejectionFromProbs(const float *p, const float *logits,
 bool FastllmCudaMtpRejectionFromProbabilities(const float *p, const float *q,
         const int *draftIds, int *output, int *accepted, int batch, int drafts, int vocab) {
     return FastllmMtpReject<true>(p, q, nullptr, draftIds, output, accepted, batch, drafts, vocab);
+}
+
+const int *FastllmCudaMtpSmallResultRows(const int *accepted,int batch,int drafts) {
+    if (!accepted || batch <= 0 || drafts < 1 || drafts > 8) return nullptr;
+    auto &ws = GetWorkspace();
+    const size_t tokens = size_t(batch) * (drafts + 1);
+    return ws.results && tokens + batch <= ws.resultCapacity && ws.results + tokens == accepted
+        ? ws.results : nullptr;
+}
+
+bool FastllmCudaMtpRejectionFromHostProbabilities(const float *p, const float *q,
+        const int *draftIds, int *output, int *accepted, int batch, int drafts, int vocab,
+        void (*enqueue)(const int *, void *), void *context) {
+    return FastllmMtpReject<true, true>(p, q, nullptr, draftIds, output, accepted, batch, drafts, vocab, enqueue, context);
 }
 
 bool FastllmCudaMtpSampleDraftLogitsBatch(const float *logits,
@@ -406,5 +563,274 @@ bool FastllmCudaMtpRejectionFromProbsBatch(const float *p,
     for (int b = 0; b < batch; ++b)
         for (int i = 0; i <= accepted[b]; ++i)
             if (output[b * (drafts + 1) + i] < 0 || output[b * (drafts + 1) + i] >= vocab) return false;
+    return true;
+}
+
+namespace {
+struct VerifierShape {
+    int device, batch, drafts, vocab;
+    bool probabilities;
+    bool operator<(const VerifierShape &o) const {
+        return std::tie(device, batch, drafts, vocab, probabilities) <
+            std::tie(o.device, o.batch, o.drafts, o.vocab, o.probabilities);
+    }
+    uint64_t Weight() const { return uint64_t(batch) * (uint64_t(drafts) + 1) * vocab; }
+};
+struct VerifierState {
+    VerifierShape shape;
+    Workspace ws;
+    void *distribution = nullptr;
+    cudaEvent_t done = nullptr;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    float *boundLogits = nullptr;
+    bool pending = false, graphUnavailable = false, descriptorsReady = false;
+    FastllmMtpProposalView *pinnedProposals = nullptr;
+    uint64_t lastUse = 0;
+    explicit VerifierState(VerifierShape shape) : shape(shape) {}
+    void ResetGraph() {
+        if (exec) cudaGraphExecDestroy(exec);
+        if (graph) cudaGraphDestroy(graph);
+        exec = nullptr; graph = nullptr; graphUnavailable = false;
+    }
+    ~VerifierState() {
+        int previous; cudaGetDevice(&previous); cudaSetDevice(shape.device);
+        if (pending) cudaEventSynchronize(done);
+        ResetGraph();
+        if (done) cudaEventDestroy(done);
+        cudaFreeHost(pinnedProposals);
+        FastllmCudaMtpDestroyTargetDistribution(distribution);
+        cudaSetDevice(previous);
+    }
+    bool Prepare(const FastllmMtpProposalView *views) {
+        const int blocks = (shape.vocab + Tile - 1) / Tile;
+        const size_t descriptorBytes = size_t(shape.batch) * sizeof(*views);
+        if (!distribution) distribution = FastllmCudaMtpCreateTargetDistribution(
+            shape.batch * (shape.drafts + 1), shape.vocab);
+        if (!distribution || !ws.Prepare(size_t(shape.batch) * blocks,
+                size_t(shape.batch) * (shape.drafts + 2))) return false;
+        if (!done && cudaEventCreateWithFlags(&done, cudaEventDisableTiming) != cudaSuccess) return false;
+        if (!pinnedProposals && cudaMallocHost(&pinnedProposals, descriptorBytes) != cudaSuccess) return false;
+        if (!ws.descriptors && cudaMalloc(&ws.descriptors, descriptorBytes) != cudaSuccess) return false;
+        ws.descriptorCapacity = descriptorBytes;
+        bool changed = !descriptorsReady;
+        if (!changed) for (int b = 0; b < shape.batch; ++b)
+            changed |= views[b].logits != pinnedProposals[b].logits ||
+                views[b].logsumexp != pinnedProposals[b].logsumexp ||
+                views[b].tokens != pinnedProposals[b].tokens;
+        if (changed) {
+            // The resolved request owns this pinned cache; a second host copy
+            // is unnecessary. Publish it only after successful submission.
+            descriptorsReady = false;
+            std::copy_n(views, shape.batch, pinnedProposals);
+            if (cudaMemcpyAsync(ws.descriptors, pinnedProposals, descriptorBytes,
+                    cudaMemcpyHostToDevice, cudaStreamPerThread) != cudaSuccess) return false;
+            descriptorsReady = true;
+        }
+        return true;
+    }
+    bool Run(float *logits) {
+        float *p = nullptr;
+        if (!FastllmCudaMtpNormalizeTargetDistribution(distribution, logits, &p)) return false;
+        const int batch = shape.batch, drafts = shape.drafts, vocab = shape.vocab;
+        const int blocks = (vocab + Tile - 1) / Tile;
+        auto *views = static_cast<const FastllmMtpProposalView *>(ws.descriptors);
+        if (shape.probabilities) {
+            AcceptKernel<true, true><<<batch, 32, 0, cudaStreamPerThread>>>(p, nullptr, nullptr, nullptr,
+                ws.results, drafts, vocab, batch, ws.seed, ws.counter, views);
+            ResidualKernel<true, true><<<dim3(blocks, batch), Threads, 0, cudaStreamPerThread>>>(
+                p, nullptr, nullptr, ws.results, ws.partials, drafts, vocab, batch, blocks, ws.seed, ws.counter, views);
+        } else {
+            AcceptKernel<true><<<batch, 32, 0, cudaStreamPerThread>>>(p, nullptr, nullptr, nullptr,
+                ws.results, drafts, vocab, batch, ws.seed, ws.counter, views);
+            ResidualKernel<true><<<dim3(blocks, batch), Threads, 0, cudaStreamPerThread>>>(
+                p, nullptr, nullptr, ws.results, ws.partials, drafts, vocab, batch, blocks, ws.seed, ws.counter, views);
+        }
+        FinishResidualKernel<<<batch, Threads, 0, cudaStreamPerThread>>>(
+            ws.partials, ws.results, drafts, batch, blocks, ws.counter);
+        return cudaGetLastError() == cudaSuccess && cudaMemcpyAsync(ws.hostResults,
+            ws.results, size_t(batch) * (drafts + 2) * sizeof(int), cudaMemcpyDeviceToHost,
+            cudaStreamPerThread) == cudaSuccess;
+    }
+};
+struct VerifierPlan {
+    std::map<VerifierShape, std::unique_ptr<VerifierState>> shapes;
+    VerifierState *active = nullptr;
+    uint64_t peak = 0, clock = 0;
+    void Trim(const VerifierShape &incoming) {
+        peak = std::max(peak, incoming.Weight());
+        uint64_t retained = incoming.Weight();
+        for (const auto &s : shapes) retained += s.first.Weight();
+        // Geometric batches sum to less than two peak working sets. Leave
+        // room for a non-geometric maximum and a drain shape as well; otherwise
+        // 4 -> 3 -> 2 -> 1 can evict the hot 4-request graph before the next wave.
+        // Bound storage independently of shape history and discard transient
+        // shapes first. Different draft/vocabulary families still share the cap.
+        auto retainedShape = [&](const VerifierShape &s) {
+            return (s.batch & (s.batch - 1)) == 0 || s.Weight() == peak;
+        };
+        while (retained > 4 * peak && !shapes.empty()) {
+            auto oldest = std::min_element(shapes.begin(), shapes.end(), [&](const auto &a, const auto &b) {
+                const bool keepA = retainedShape(a.first), keepB = retainedShape(b.first);
+                return keepA != keepB ? !keepA : a.second->lastUse < b.second->lastUse;
+            });
+            retained -= oldest->first.Weight(); shapes.erase(oldest);
+        }
+    }
+};
+}
+
+void *FastllmCudaMtpCreateVerifier() { return new VerifierPlan; }
+void FastllmCudaMtpDestroyVerifier(void *plan) { delete static_cast<VerifierPlan *>(plan); }
+
+static bool MtpVerifierEnqueue(void *opaque, float *logits,
+        const FastllmMtpProposalView *proposals, const float *temperatures,
+        const int *topKs, const float *topPs, int batch, int drafts, int vocab, bool useGraph, bool probabilities) {
+    if (!opaque || !logits || !proposals || !temperatures || !topKs || !topPs ||
+        batch <= 0 || drafts <= 0 || vocab <= 0 ||
+        uint64_t(batch) * (uint64_t(drafts) + 2) > INT_MAX) return false;
+    auto &plan = *static_cast<VerifierPlan *>(opaque);
+    if (plan.active) return false;
+    for (int b = 0; b < batch; ++b)
+        if (!proposals[b].logits || (!probabilities && !proposals[b].logsumexp) || !proposals[b].tokens) return false;
+    for (int row = 0; row < batch * (drafts + 1); ++row)
+        if (!std::isfinite(temperatures[row]) || temperatures[row] <= 0 ||
+            !std::isfinite(topPs[row]) || topPs[row] <= 0 || topPs[row] > 1) return false;
+    int device; if (cudaGetDevice(&device) != cudaSuccess) return false;
+    VerifierShape shape{device, batch, drafts, vocab, probabilities};
+    if (!plan.shapes.count(shape)) plan.Trim(shape);
+    auto &owned = plan.shapes[shape];
+    if (!owned) owned.reset(new VerifierState(shape));
+    auto &state = *owned;
+    state.lastUse = ++plan.clock;
+    bool changed = false;
+    auto fail = [&] { cudaStreamSynchronize(cudaStreamPerThread); return false; };
+    if (!state.Prepare(proposals) || !FastllmCudaMtpPrepareTargetDistribution(
+            state.distribution, temperatures, topKs, topPs, &changed)) return fail();
+    if (changed) state.ResetGraph();
+    if (state.boundLogits != logits) {
+        if (state.exec && !FastllmCudaMtpRebindTargetDistribution(state.graph, state.exec, logits))
+            state.ResetGraph();
+        state.boundLogits = logits;
+    }
+    if (useGraph && !state.exec && !state.graphUnavailable) {
+        bool captured = cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+        if (captured) {
+            bool ran = state.Run(logits);
+            cudaError_t ended = cudaStreamEndCapture(cudaStreamPerThread, &state.graph);
+            captured = ran && ended == cudaSuccess && state.graph &&
+                cudaGraphInstantiate(&state.exec, state.graph, nullptr, nullptr, 0) == cudaSuccess;
+        }
+        if (!captured) {
+            state.ResetGraph(); state.graphUnavailable = true;
+            cudaGetLastError(); // Failed capture submitted no sampling/RNG work.
+        }
+    }
+    const bool launched = useGraph && state.exec
+        ? cudaGraphLaunch(state.exec, cudaStreamPerThread) == cudaSuccess : state.Run(logits);
+    if (!launched) return fail();
+    if (cudaEventRecord(state.done, cudaStreamPerThread) != cudaSuccess) return fail();
+    state.pending = true; plan.active = &state;
+    return true;
+}
+
+bool FastllmCudaMtpVerifierEnqueue(void *opaque, float *logits,
+        const FastllmMtpProposalView *proposals, const float *temperatures,
+        const int *topKs, const float *topPs, int batch, int drafts, int vocab, bool useGraph) {
+    return MtpVerifierEnqueue(opaque, logits, proposals, temperatures, topKs, topPs,
+        batch, drafts, vocab, useGraph, false);
+}
+
+bool FastllmCudaMtpVerifierEnqueueProbabilities(void *opaque, float *logits,
+        const FastllmMtpProposalView *proposals, const float *temperatures,
+        const int *topKs, const float *topPs, int batch, int drafts, int vocab, bool useGraph) {
+    return MtpVerifierEnqueue(opaque, logits, proposals, temperatures, topKs, topPs,
+        batch, drafts, vocab, useGraph, true);
+}
+
+bool FastllmCudaMtpVerifierResolve(void *opaque, int *output, int *accepted) {
+    if (!opaque || !output || !accepted) return false;
+    auto &plan = *static_cast<VerifierPlan *>(opaque);
+    if (!plan.active) return false;
+    auto &state = *plan.active;
+    int previous; cudaGetDevice(&previous);
+    cudaSetDevice(state.shape.device);
+    const cudaError_t completed = cudaEventSynchronize(state.done);
+    cudaSetDevice(previous);
+    if (completed != cudaSuccess) return false;
+    state.pending = false; plan.active = nullptr;
+    const int batch = state.shape.batch, drafts = state.shape.drafts;
+    std::copy_n(state.ws.hostResults, size_t(batch) * (drafts + 1), output);
+    std::copy_n(state.ws.hostResults + size_t(batch) * (drafts + 1), batch, accepted);
+    for (int b = 0; b < batch; ++b) {
+        if (accepted[b] < 0 || accepted[b] > drafts) return false;
+        for (int i = 0; i <= accepted[b]; ++i)
+            if (output[b * (drafts + 1) + i] < 0 || output[b * (drafts + 1) + i] >= state.shape.vocab) return false;
+    }
+    return true;
+}
+
+bool FastllmCudaMtpReadDraftIdsAsync(const float *ids, size_t count, float *&host, void *&ready) {
+    if (!ids || !count || count > SIZE_MAX / sizeof(float) || bool(host) != bool(ready)) return false;
+    if (!host) {
+        float *buffer = nullptr;
+        if (cudaMallocHost(&buffer, count * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        cudaEvent_t event = nullptr;
+        if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) != cudaSuccess) {
+            cudaFreeHost(buffer);
+            cudaGetLastError();
+            return false;
+        }
+        host = buffer;
+        ready = event;
+    }
+    if (cudaMemcpyAsync(host, ids, count * sizeof(float), cudaMemcpyDeviceToHost, cudaStreamPerThread) == cudaSuccess) {
+        if (cudaEventRecord((cudaEvent_t)ready, cudaStreamPerThread) == cudaSuccess) return true;
+        // The copy is in flight without a completion event.
+        cudaStreamSynchronize(cudaStreamPerThread);
+    }
+    cudaGetLastError();
+    return false;
+}
+
+namespace {
+// Pass the small row map by value. It changes on request replacement and
+// needs neither persistent CUDA storage nor a graph update.
+struct VerifyIdRows {
+    struct Row { const float *ids; int stride, length; };
+    static constexpr int Capacity = 192;
+    Row rows[Capacity];
+};
+__global__ void GatherVerifyIds(VerifyIdRows sources, float *output, int width, int count, int vocab) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count * width) return;
+    const auto &row = sources.rows[i / width];
+    const int step = i % width;
+    const float id = step < row.length ? row.ids[size_t(step) * row.stride] : 0.f;
+    // Host publication also checks all sampled ids. Never index embedding
+    // weights out of bounds if a malformed sampler result reaches replay.
+    output[i] = id >= 0.f && id < vocab && id == truncf(id) ? id : 0.f;
+}
+}
+
+bool FastllmCudaMtpGatherVerifyIds(float *output, int width, const float *const *rows,
+        const int *strides, const int *lengths, int count, int vocab) {
+    if (!output || !rows || !strides || !lengths || width <= 0 || count <= 0 ||
+            count > INT_MAX / width || vocab <= 0) return false;
+    for (int i = 0; i < count; ++i)
+        if (!rows[i] || strides[i] <= 0 || lengths[i] < 1 || lengths[i] > width) return false;
+    for (int first = 0; first < count;) {
+        const int n = std::min(count - first, int(VerifyIdRows::Capacity));
+        VerifyIdRows sources{};
+        for (int j = 0; j < n; ++j)
+            sources.rows[j] = {rows[first + j], strides[first + j], lengths[first + j]};
+        GatherVerifyIds<<<(n * width - 1) / 128 + 1, 128, 0, cudaStreamPerThread>>>(
+            sources, output + size_t(first) * width, width, n, vocab);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        first += n;
+    }
     return true;
 }

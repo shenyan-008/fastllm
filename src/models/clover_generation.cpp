@@ -451,12 +451,12 @@ void CloverModel::ValidateRequest(const std::vector<int> &tokens, const Generati
 }
 
 int CloverModel::LaunchResponseTokens(const std::vector<int> &tokens, const GenerationConfig &c,
-        const std::map<std::string, std::vector<Data *>> &multimodal) {
+        const std::map<std::string, std::vector<Data *>> &multimodal, const RequestMetadata &metadata) {
     std::lock_guard<std::mutex> guard(launchLocker);
     Require(multimodal.empty(), "only text requests are supported");
     launchingOptions = defaults;
     ValidateRequest(tokens, c, launchingOptions);
-    return basellm::LaunchResponseTokens(tokens, c);
+    return basellm::LaunchResponseTokens(tokens, c, multimodal, metadata);
 }
 
 int CloverModel::LaunchClover(const std::vector<int> &tokens, const json11::Json &j) {
@@ -464,7 +464,6 @@ int CloverModel::LaunchClover(const std::vector<int> &tokens, const json11::Json
     auto options = ReadOptions(j);
     GenerationConfig c;
     c.output_token_limit = Integer(j, "max_new_tokens", 24576);
-    Require(c.output_token_limit > 0, "max_new_tokens must be positive");
     c.output_token_least = Integer(j, "min_new_tokens", 0);
     c.repeat_penalty = Real(j, "repetition_penalty", 1.05f);
     c.temperature = Real(j, "temperature", 1.f);
@@ -790,7 +789,7 @@ void CloverModel::RunModelSpecificScheduler() {
                 }
             }
         }
-        dictCV.notify_all();
+        NotifyResponseReady();
     }
 }
 }

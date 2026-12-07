@@ -3,6 +3,7 @@
 //
 
 #include "fastllm-moe-stages.cuh"
+#include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "fastllm-cuda.cuh"
 #include "fastllm.h"
 
@@ -1589,11 +1590,11 @@ __global__ void FastllmGemvTypedFP8E4M3TopKDownReduceKernel(T *A, uint8_t **weig
     }
 }
 
-template <typename T, int THREAD_PER_BLOCK>
+template <typename T, int THREAD_PER_BLOCK, bool Clip = false>
 __global__ void FastllmGemvTypedFP8E4M3TopKSwigluIndexedKernel(T *A, const int32_t *indices,
-                                                               uint8_t **weights, float **scalesPtrs,
-                                                               T *C, int topk, int m, int k,
-                                                               int blockM, int blockK) {
+                                                               uint8_t **weights, float **scalesPtrs, T *C,
+                                                               int topk, int m, int k, int blockM, int blockK,
+                                                               float limit = 0.f) {
     __shared__ float sdataGate[THREAD_PER_BLOCK];
     __shared__ float sdataUp[THREAD_PER_BLOCK];
     unsigned int tid = threadIdx.x;
@@ -1640,6 +1641,10 @@ __global__ void FastllmGemvTypedFP8E4M3TopKSwigluIndexedKernel(T *A, const int32
     if (tid == 0) {
         float gate = FastllmMoeFp8Round<T>(sdataGate[0] * magicScaleConstant);
         float up = FastllmMoeFp8Round<T>(sdataUp[0] * magicScaleConstant);
+        if constexpr (Clip) {
+            gate = fminf(gate, limit);
+            up = fmaxf(-limit, fminf(up, limit));
+        }
         C[(size_t)topkSlot * k + p] = FastllmMoeFp8Traits<T>::fromFloat((gate / (1.0f + expf(-gate))) * up);
     }
 }
@@ -1825,7 +1830,7 @@ __global__ __launch_bounds__(256) void FastllmGemvTypedFP8E4M3TopKDownReduceInde
     }
 }
 
-template <typename T, int THREAD_PER_BLOCK>
+template <typename T, int THREAD_PER_BLOCK, bool PROJECT_ONLY = false, bool HOST_ROWS = false>
 __global__ void FastllmGemvTypedFP8E4M3SmallBatchTopKSwigluIndexedKernel(T *A, const int32_t *indices,
                                                                          uint8_t **weights, float **scalesPtrs,
                                                                          T *C, int batch, int topk, int m, int k,
@@ -1841,6 +1846,7 @@ __global__ void FastllmGemvTypedFP8E4M3SmallBatchTopKSwigluIndexedKernel(T *A, c
     }
 
     int expertIdx = indices[task];
+    if constexpr (HOST_ROWS) { if (expertIdx < 0) return; }
     uint8_t *B = weights[expertIdx];
     float *scales = scalesPtrs[expertIdx];
     T *tokenInput = A + (size_t)token * m;
@@ -1878,11 +1884,16 @@ __global__ void FastllmGemvTypedFP8E4M3SmallBatchTopKSwigluIndexedKernel(T *A, c
     if (tid == 0) {
         float gate = FastllmMoeFp8Round<T>(sdataGate[0] * magicScaleConstant);
         float up = FastllmMoeFp8Round<T>(sdataUp[0] * magicScaleConstant);
-        C[(size_t)task * k + p] = FastllmMoeFp8Traits<T>::fromFloat((gate / (1.0f + expf(-gate))) * up);
+        if constexpr (PROJECT_ONLY) {
+            C[(size_t)task * (2 * k) + p] = gate;
+            C[(size_t)task * (2 * k) + k + p] = up;
+        } else {
+            C[(size_t)task * k + p] = FastllmMoeFp8Traits<T>::fromFloat((gate / (1.0f + expf(-gate))) * up);
+        }
     }
 }
 
-template <typename T, int THREAD_PER_BLOCK>
+template <typename T, int THREAD_PER_BLOCK, bool PREWEIGHTED = false, bool HOST_ROWS = false>
 __global__ void FastllmGemvTypedFP8E4M3SmallBatchTopKDownReduceIndexedKernel(T *A, const int32_t *indices,
                                                                              uint8_t **weights, float **scalesPtrs,
                                                                              T *C, const float *scores, int batch, int topk,
@@ -1907,6 +1918,7 @@ __global__ void FastllmGemvTypedFP8E4M3SmallBatchTopKDownReduceIndexedKernel(T *
     for (int topkSlot = 0; topkSlot < topk; topkSlot++) {
         int task = token * topk + topkSlot;
         int expertIdx = indices[task];
+        if constexpr (HOST_ROWS) { if (expertIdx < 0) return; }
         uint8_t *B = weights[expertIdx];
         float *scales = scalesPtrs[expertIdx];
         const uint8_t *baseB = B + (size_t)st * m;
@@ -1933,7 +1945,7 @@ __global__ void FastllmGemvTypedFP8E4M3SmallBatchTopKDownReduceIndexedKernel(T *
         }
 
         if (tid == 0) {
-            out += FastllmMoeFp8Round<T>(sdata[0] * magicScaleConstant) * scores[task];
+            out += FastllmMoeFp8Round<T>(sdata[0] * magicScaleConstant) * (PREWEIGHTED ? 1.f : scores[task]);
         }
         __syncthreads();
     }
@@ -2468,7 +2480,7 @@ __global__ void FastllmGemvTypedNVFP4Block16TopKDownReduceIndexedParallelKernel(
     }
 }
 
-template <fastllm::DataType SCALE_FORMAT, typename T, int THREAD_PER_BLOCK>
+template <fastllm::DataType SCALE_FORMAT, typename T, int THREAD_PER_BLOCK, bool PROJECT_ONLY = false, bool HOST_ROWS = false>
 __global__ void FastllmGemvTypedNVFP4Block16SmallBatchTopKSwigluIndexedKernel(T *A, const int32_t *indices,
                                                                               uint8_t **weights, T *C,
                                                                               int batch, int topk, int m, int k,
@@ -2484,6 +2496,7 @@ __global__ void FastllmGemvTypedNVFP4Block16SmallBatchTopKSwigluIndexedKernel(T 
     }
 
     int expertIdx = indices[task];
+    if constexpr (HOST_ROWS) { if (expertIdx < 0) return; }
     uint8_t *B = weights[expertIdx];
     T *tokenInput = A + (size_t)token * m;
     const uint8_t *baseGate = B + (size_t)p * perRow;
@@ -2508,11 +2521,16 @@ __global__ void FastllmGemvTypedNVFP4Block16SmallBatchTopKSwigluIndexedKernel(T 
     if (tid == 0) {
         float gate = FastllmMoeFp8Round<T>(sdataGate[0]);
         float up = FastllmMoeFp8Round<T>(sdataUp[0]);
-        C[(size_t)task * k + p] = FastllmMoeFp8Traits<T>::fromFloat((gate / (1.0f + expf(-gate))) * up);
+        if constexpr (PROJECT_ONLY) {
+            C[(size_t)task * (2 * k) + p] = gate;
+            C[(size_t)task * (2 * k) + k + p] = up;
+        } else {
+            C[(size_t)task * k + p] = FastllmMoeFp8Traits<T>::fromFloat((gate / (1.0f + expf(-gate))) * up);
+        }
     }
 }
 
-template <fastllm::DataType SCALE_FORMAT, typename T, int THREAD_PER_BLOCK>
+template <fastllm::DataType SCALE_FORMAT, typename T, int THREAD_PER_BLOCK, bool PREWEIGHTED = false, bool HOST_ROWS = false>
 __global__ void FastllmGemvTypedNVFP4Block16SmallBatchTopKDownReduceIndexedKernel(T *A, const int32_t *indices,
                                                                                   uint8_t **weights, T *C,
                                                                                   const float *scores, int batch, int topk,
@@ -2534,6 +2552,7 @@ __global__ void FastllmGemvTypedNVFP4Block16SmallBatchTopKDownReduceIndexedKerne
     for (int topkSlot = 0; topkSlot < topk; topkSlot++) {
         int task = token * topk + topkSlot;
         int expertIdx = indices[task];
+        if constexpr (HOST_ROWS) { if (expertIdx < 0) return; }
         uint8_t *B = weights[expertIdx];
         const uint8_t *baseB = B + (size_t)st * perRow;
         T *expertInput = A + (size_t)task * m;
@@ -2552,7 +2571,7 @@ __global__ void FastllmGemvTypedNVFP4Block16SmallBatchTopKDownReduceIndexedKerne
         }
 
         if (tid == 0) {
-            out += FastllmMoeFp8Round<T>(sdata[0]) * scores[task];
+            out += FastllmMoeFp8Round<T>(sdata[0]) * (PREWEIGHTED ? 1.f : scores[task]);
         }
         __syncthreads();
     }
@@ -3258,10 +3277,11 @@ __global__ void FastllmGemvTypedFP8E4M3Block128AddToKernel(T *A, uint8_t *B, T *
     }
 }
 
-template <typename T, int THREAD_PER_BLOCK>
-__global__ void FastllmGemvTypedFP8E4M3Block128TopKSwigluIndexedKernel(
-        T *A, const int32_t *indices, uint8_t **weights, T *C,
-        int topk, int m, int k, int perRow) {
+template <typename T, int THREAD_PER_BLOCK, bool Clip = false>
+__global__ void FastllmGemvTypedFP8E4M3Block128TopKSwigluIndexedKernel(T *A, const int32_t *indices,
+                                                                       uint8_t **weights, T *C, int topk,
+                                                                       int m, int k, int perRow,
+                                                                       float limit = 0.f) {
     __shared__ float sdataGate[THREAD_PER_BLOCK];
     __shared__ float sdataUp[THREAD_PER_BLOCK];
     unsigned int tid = threadIdx.x;
@@ -3320,6 +3340,10 @@ __global__ void FastllmGemvTypedFP8E4M3Block128TopKSwigluIndexedKernel(
     if (tid == 0) {
         float gate = FastllmMoeFp8Round<T>(sdataGate[0] * magicScaleConstant);
         float up = FastllmMoeFp8Round<T>(sdataUp[0] * magicScaleConstant);
+        if constexpr (Clip) {
+            gate = fminf(gate, limit);
+            up = fmaxf(-limit, fminf(up, limit));
+        }
         C[(size_t)topkSlot * k + p] = FastllmMoeFp8Traits<T>::fromFloat((gate / (1.0f + expf(-gate))) * up);
     }
 }
@@ -4712,6 +4736,7 @@ static FastllmMoeFp8Batch1Scratch &FastllmGetMoeFp8Batch1Scratch(int topk) {
 
 struct FastllmMoeFp8ExpertTable {
     bool inited = false;
+    bool exactHalfScales = false;
     int experts = 0;
     int hidden = 0;
     int inter = 0;
@@ -4798,6 +4823,7 @@ bool FastllmCudaRegisterMoeFp8ExpertTableFromPacked(fastllm::Data **weights, int
     state = cudaMemcpyAsync(cached.downScales, hDownScales.data(), ptrBytes, cudaMemcpyHostToDevice);
     checkCudaErrors("Error: CUDA error when registering packed MoE down scale table!", state);
 
+    cached.exactHalfScales = false;
     cached.inited = true;
     cached.experts = experts;
     cached.hidden = hidden;
@@ -4831,6 +4857,22 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
         return true;
     }
 
+    // Scaling finite E4M3 by 2^e is exact in FP16 for -15 <= e <= 7.
+    // These endpoints cover both the smallest subnormal and the largest finite value.
+    // Check host scales once at registration, never on graph replay.
+    bool exactHalf = false;
+#ifndef USE_ROCM
+    const int arch = FastllmCudaRuntimeArch();
+    exactHalf = arch == 60 || arch == 70;
+#endif
+    auto fitsHalf = [](const fastllm::Data &w) {
+        const size_t count = size_t((w.dims[0] - 1) / w.blockK + 1) * ((w.dims[1] - 1) / w.blockM + 1);
+        return w.scales.size() == count && std::all_of(w.scales.begin(), w.scales.end(), [](float s) {
+            uint32_t bits;
+            std::memcpy(&bits, &s, sizeof(bits));
+            return bits >= (112u << 23) && bits <= (134u << 23) && !(bits & 0x7fffffu);
+        });
+    };
     fastllm::Data emptyBias;
     std::vector<uint8_t*> hGateWeights(experts), hDownWeights(experts);
     std::vector<float*> hGateScales(experts), hDownScales(experts);
@@ -4860,6 +4902,7 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
             return false;
         }
 
+        exactHalf = exactHalf && fitsHalf(*gateup) && fitsHalf(*down);
         FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*gateup, emptyBias, inter);
         FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*down, emptyBias, hidden);
         if (gateup->extraCudaData.size() == 0 || down->extraCudaData.size() == 0) {
@@ -4887,6 +4930,7 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
     state = cudaMemcpyAsync(cached.downScales, hDownScales.data(), ptrBytes, cudaMemcpyHostToDevice);
     checkCudaErrors("Error: CUDA error when caching MoE down scale table!", state);
 
+    cached.exactHalfScales = exactHalf;
     cached.inited = true;
     cached.experts = experts;
     cached.hidden = hidden;
@@ -5562,11 +5606,65 @@ static bool FastllmCudaTypedMergeMOEFP8E4M3Batch1Indexed(const fastllm::Data &in
 }
 
 #ifndef USE_ROCM
-template <typename T, bool SeparateExperts = false>
-static bool LaunchMoeFP8Cache(
-        const fastllm::Data &inputData, fastllm::Data &gateData,
-        fastllm::Data &outputData, const FastllmCudaMoeFP8CacheView &view,
-        const int32_t *slots, const float *scores, int topk, float *perExpert, const FastllmCudaMoeStageEvents &events) {
+// One warp per output channel, with all selected routes in the same grid.
+// Keep the two halves of the original 64-thread reduction independent until
+// their first addition. Missing routes are never consumed by the mailbox join.
+template <bool Gate>
+__global__ static void Fp8IndexedProjection(const float *inputs, float *outputs, const int32_t *slots,
+        uint8_t *const *weights, float *const *scales, int topk, int columns, int channels, float limit) {
+    const int route = blockIdx.y, slot = slots[route];
+    const int channel = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (slot < 0 || channel >= channels) return;
+    const float *x = inputs + size_t(Gate ? route / topk : route) * columns;
+    const uint8_t *w = weights[slot] + size_t(channel) * columns;
+    const int blocks = columns / 128;
+    const float *scale = scales[slot] + size_t(channel / 128) * blocks;
+    float a[2] = {}, b[2] = {};
+    for (int first = lane * 4; first < columns; first += 256) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int c = first + h * 128;
+            FastllmMoeFp8Accumulate4(x, c, *reinterpret_cast<const uint32_t *>(w + c), scale[c / 128], a[h]);
+            if constexpr (Gate) {
+                const auto *up = w + size_t(channels) * columns;
+                FastllmMoeFp8Accumulate4(x, c, *reinterpret_cast<const uint32_t *>(up + c),
+                    scale[(channels / 128) * blocks + c / 128], b[h]);
+            }
+        }
+    }
+    float v = a[0] + a[1], u = b[0] + b[1];
+#pragma unroll
+    for (int offset = 16; offset; offset >>= 1) {
+        v += __shfl_down_sync(0xffffffff, v, offset);
+        if constexpr (Gate) u += __shfl_down_sync(0xffffffff, u, offset);
+    }
+    if (lane == 0) {
+        v *= FastllmMoeFp8Traits<float>::magicScale();
+        if constexpr (Gate) {
+            v = fminf(v, limit);
+            u = fmaxf(-limit, fminf(u * FastllmMoeFp8Traits<float>::magicScale(), limit));
+            v = (v / (1.0f + expf(-v))) * u;
+        }
+        outputs[size_t(route) * channels + channel] = v;
+    }
+}
+
+bool FastllmCudaMoeFP8IndexedProjections(const float *input, float *gate, float *partial,
+        const FastllmCudaMoeFP8CacheView &view, const int32_t *slots, int rows, int topk,
+        int hidden, int inter, float limit) {
+    const int routes = rows * topk;
+    Fp8IndexedProjection<true><<<dim3(inter / 4, routes), 128, 0, cudaStreamPerThread>>>(
+        input, gate, slots, view.gateWeights, view.gateScales, topk, hidden, inter, limit);
+    Fp8IndexedProjection<false><<<dim3(hidden / 4, routes), 128, 0, cudaStreamPerThread>>>(
+        gate, partial, slots, view.downWeights, view.downScales, topk, inter, hidden, limit);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+template <typename T, bool SeparateExperts = false, bool Clip = false>
+static bool LaunchMoeFP8Cache(const fastllm::Data &inputData, fastllm::Data &gateData,
+                              fastllm::Data &outputData, const FastllmCudaMoeFP8CacheView &view,
+                              const int32_t *slots, const float *scores, int topk, float *perExpert,
+                              const FastllmCudaMoeStageEvents &events, float limit = 0.f) {
     T *input = static_cast<T *>(inputData.cudaData);
     T *gate = static_cast<T *>(gateData.cudaData);
     T *output = static_cast<T *>(outputData.cudaData);
@@ -5576,9 +5674,9 @@ static bool LaunchMoeFP8Cache(
     if (view.weightType == fastllm::DataType::FP8_E4M3_BLOCK_128) {
         const int gatePitch = hidden + ((hidden - 1) / 128 + 1) * sizeof(float);
         const int downPitch = inter + ((inter - 1) / 128 + 1) * sizeof(float);
-        FastllmGemvTypedFP8E4M3Block128TopKSwigluIndexedKernel<T, 64>
-            <<<grid, 64, 0, cudaStreamPerThread>>>(
-                input, slots, view.gateWeights, gate, topk, hidden, inter, gatePitch);
+        FastllmGemvTypedFP8E4M3Block128TopKSwigluIndexedKernel<T, 64, Clip>
+            <<<grid, 64, 0, cudaStreamPerThread>>>(input, slots, view.gateWeights, gate, topk, hidden, inter,
+                                                   gatePitch, limit);
         if (!FastllmMoeWaitDown(events)) return false;
         FastllmGemvTypedFP8E4M3Block128TopKDownReduceIndexedKernel<T, 64, SeparateExperts>
             <<<downGrid, 64, 0, cudaStreamPerThread>>>(
@@ -5594,10 +5692,9 @@ static bool LaunchMoeFP8Cache(
                 gate, slots, view.downWeights, view.downScales, output, scores,
                 topk, inter, hidden, view.downBlockM, view.downBlockK);
     } else {
-        FastllmGemvTypedFP8E4M3TopKSwigluIndexedKernel<T, 64>
-            <<<grid, 64, 0, cudaStreamPerThread>>>(
-                input, slots, view.gateWeights, view.gateScales, gate,
-                topk, hidden, inter, view.gateBlockM, view.gateBlockK);
+        FastllmGemvTypedFP8E4M3TopKSwigluIndexedKernel<T, 64, Clip><<<grid, 64, 0, cudaStreamPerThread>>>(
+            input, slots, view.gateWeights, view.gateScales, gate, topk, hidden, inter, view.gateBlockM,
+            view.gateBlockK, limit);
         if (!FastllmMoeWaitDown(events)) return false;
         FastllmGemvTypedFP8E4M3TopKDownReduceIndexedKernel<T, 64, SeparateExperts>
             <<<downGrid, 64, 0, cudaStreamPerThread>>>(
@@ -5607,10 +5704,11 @@ static bool LaunchMoeFP8Cache(
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool FastllmCudaMoeFP8CacheComputeStaged(
-        const fastllm::Data &input, fastllm::Data &gateOutput,
-        fastllm::Data &output, const FastllmCudaMoeFP8CacheView &view,
-        const int32_t *slots, const float *scores, int topk, float *perExpert, const FastllmCudaMoeStageEvents &events) {
+bool FastllmCudaMoeFP8CacheComputeLimited(const fastllm::Data &input, fastllm::Data &gateOutput,
+                                          fastllm::Data &output, const FastllmCudaMoeFP8CacheView &view,
+                                          const int32_t *slots, const float *scores, int topk,
+                                          float *perExpert, const FastllmCudaMoeStageEvents &events,
+                                          float limit) {
     if ((view.weightType != fastllm::DataType::FP8_E4M3 &&
          view.weightType != fastllm::DataType::FP8_E4M3_BLOCK_128) ||
         !view.gateWeights || !view.downWeights || !slots || !scores || topk <= 0 ||
@@ -5623,6 +5721,17 @@ bool FastllmCudaMoeFP8CacheComputeStaged(
     if (view.weightType == fastllm::DataType::FP8_E4M3 &&
         (!view.gateScales || !view.downScales || view.gateBlockM <= 0 ||
          view.gateBlockK <= 0 || view.downBlockM <= 0 || view.downBlockK <= 0)) return false;
+    // HY4 accumulates routed experts in FP32. Other profiles retain their
+    // unclipped gate kernels, including the original half and BF16 variants.
+    if (limit > 0.f) {
+        if (input.dataType != fastllm::FLOAT32)
+            return false;
+        if (perExpert)
+            return LaunchMoeFP8Cache<float, true, true>(input, gateOutput, output, view, slots, scores, topk,
+                                                        perExpert, events, limit);
+        return LaunchMoeFP8Cache<float, false, true>(input, gateOutput, output, view, slots, scores, topk,
+                                                     nullptr, events, limit);
+    }
     if (perExpert) {
         return input.dataType == fastllm::DataType::FLOAT32 &&
             LaunchMoeFP8Cache<float, true>(input, gateOutput, output, view, slots, scores, topk, perExpert, events);
@@ -5637,6 +5746,13 @@ bool FastllmCudaMoeFP8CacheComputeStaged(
         default:
             return false;
     }
+}
+bool FastllmCudaMoeFP8CacheComputeStaged(const fastllm::Data &input, fastllm::Data &gateOutput,
+                                         fastllm::Data &output, const FastllmCudaMoeFP8CacheView &view,
+                                         const int32_t *slots, const float *scores, int topk,
+                                         float *perExpert, const FastllmCudaMoeStageEvents &events) {
+    return FastllmCudaMoeFP8CacheComputeLimited(input, gateOutput, output, view, slots, scores, topk,
+                                                perExpert, events, 0.f);
 }
 bool FastllmCudaMoeFP8CacheCompute(
         const fastllm::Data &input, fastllm::Data &gateOutput,
@@ -6255,4 +6371,142 @@ bool FastllmCudaBFloat16MatMulFP8E4M3Block128Swiglu(const fastllm::Data &input, 
 
 bool FastllmCudaBFloat16MatMulFP8E4M3Block128AddTo(const fastllm::Data &input, fastllm::Data &weight, fastllm::Data &output, float alpha, bool overwrite, int n, int m, int k) {
     return FastllmCudaTypedMatMulFP8E4M3Block128AddTo<__nv_bfloat16>(input, weight, output, alpha, overwrite, n, m, k);
+}
+
+#ifndef USE_ROCM
+#include "fastllm-moe-legacy-experts.cuh"
+#include "fastllm-moe-legacy-decode-common.cuh"
+#include "fastllm-moe-pascal-decode.cuh"
+#if !defined(FASTLLM_CUDA_LEGACY_ONLY) && !defined(CUDA_NO_TENSOR_CORE)
+#include "fastllm-moe-volta-decode.cuh"
+#endif
+#endif
+
+namespace fastllm {
+static bool getIndexedSlots(Data **weights, int count, CudaIndexedMoeSlots &slots, bool &exactHalfScales) {
+    if (!weights || count < 4 || !weights[2] || weights[2]->dims.size() != 2) return false;
+    const int hidden = weights[2]->dims[1], inter = weights[2]->dims[0] / 2;
+    if (weights[2]->dataType == FP8_E4M3) {
+        FastllmMoeFp8ExpertTable *table = nullptr;
+        if (!FastllmGetMoeFp8ExpertTable(weights, count, hidden, inter, table)) return false;
+        exactHalfScales = table->exactHalfScales;
+        slots = {table->gateWeights, table->downWeights, table->gateScales, table->downScales,
+                 table->gateBlockM, table->gateBlockK, table->downBlockM, table->downBlockK};
+    } else if (weights[2]->dataType == NVFP4_BLOCK_16) {
+        FastllmMoeNVFP4ExpertTable *table = nullptr;
+        if (!FastllmGetMoeNVFP4ExpertTable(weights, count, hidden, inter, table)) return false;
+        slots = {table->gateWeights, table->downWeights};
+    } else return false;
+    return true;
+}
+
+bool GetCudaIndexedMoeSlots(Data **weights, int count, CudaIndexedMoeSlots &slots) {
+    bool exactHalf = false;
+    return getIndexedSlots(weights, count, slots, exactHalf);
+}
+
+bool PrepareCudaIndexedMoeWeights(Data **weights, int count) {
+    CudaIndexedMoeSlots slots{};
+    return GetCudaIndexedMoeSlots(weights, count, slots);
+}
+
+void ReleaseCudaIndexedMoeWeights(Data **weights) {
+    auto key = std::make_pair(FastllmCudaGetDevice(), (const void *)weights[2]);
+    if (weights[2]->dataType == FP8_E4M3) {
+        std::lock_guard<std::mutex> guard(fastllmMoeFp8ExpertTablesMutex);
+        auto it = fastllmMoeFp8ExpertTables.find(key);
+        if (it == fastllmMoeFp8ExpertTables.end()) return;
+        auto &t = it->second;
+        FastllmCudaFree(t.gateWeights); FastllmCudaFree(t.downWeights);
+        FastllmCudaFree(t.gateScales); FastllmCudaFree(t.downScales);
+        fastllmMoeFp8ExpertTables.erase(it);
+    } else {
+        std::lock_guard<std::mutex> guard(fastllmMoeNVFP4ExpertTablesMutex);
+        auto it = fastllmMoeNVFP4ExpertTables.find(key);
+        if (it == fastllmMoeNVFP4ExpertTables.end()) return;
+        FastllmCudaFree(it->second.gateWeights); FastllmCudaFree(it->second.downWeights);
+        fastllmMoeNVFP4ExpertTables.erase(it);
+    }
+}
+
+// Negative slots belong to a host projection. The masked down launch uses top=1
+// so its output has one row per route, in the same order as the host results.
+template<bool hostRows> static void indexedSlotGate(const CudaIndexedMoeSlots &slots, float *x,
+        const int *ids, float *gate, int rows, int top, int hidden, int inter, cudaStream_t stream) {
+    const dim3 grid(inter, rows * top);
+    if (slots.gateScales)
+        FastllmGemvTypedFP8E4M3SmallBatchTopKSwigluIndexedKernel<float,64,true,hostRows>
+            <<<grid,64,0,stream>>>(x, ids, slots.gate, slots.gateScales, gate,
+                rows, top, hidden, inter, slots.gateBlockM, slots.gateBlockK);
+    else
+        FastllmGemvTypedNVFP4Block16SmallBatchTopKSwigluIndexedKernel<NVFP4_BLOCK_16,float,64,true,hostRows>
+            <<<grid,64,0,stream>>>(x, ids, slots.gate, gate, rows, top, hidden, inter,
+                FastllmMoeNVFP4Block16BytesPerRow(hidden, NVFP4_BLOCK_16));
+}
+template<bool hostRows> static void indexedSlotDown(const CudaIndexedMoeSlots &slots, float *mid,
+        const int *ids, float *out, int rows, int top, int hidden, int inter, cudaStream_t stream) {
+    const dim3 grid(hidden, rows);
+    if (slots.gateScales)
+        FastllmGemvTypedFP8E4M3SmallBatchTopKDownReduceIndexedKernel<float,64,true,hostRows>
+            <<<grid,64,0,stream>>>(mid, ids, slots.down, slots.downScales, out, nullptr,
+                rows, top, inter, hidden, slots.downBlockM, slots.downBlockK);
+    else
+        FastllmGemvTypedNVFP4Block16SmallBatchTopKDownReduceIndexedKernel<NVFP4_BLOCK_16,float,64,true,hostRows>
+            <<<grid,64,0,stream>>>(mid, ids, slots.down, out, nullptr, rows, top, inter,
+                hidden, FastllmMoeNVFP4Block16BytesPerRow(inter, NVFP4_BLOCK_16));
+}
+
+void CudaMoeGraphSlotGate(const CudaIndexedMoeSlots &slots, float *x, const int *ids, float *gate,
+                          int rows, int top, int hidden, int inter, cudaStream_t stream) {
+    indexedSlotGate<true>(slots, x, ids, gate, rows, top, hidden, inter, stream);
+}
+void CudaMoeGraphSlotDown(const CudaIndexedMoeSlots &slots, float *mid, const int *ids, float *out,
+                          int routes, int hidden, int inter, cudaStream_t stream) {
+    indexedSlotDown<true>(slots, mid, ids, out, routes, 1, hidden, inter, stream);
+}
+
+bool RunCudaIndexedMoeSlots(const CudaIndexedMoeSlots &slots, const Data &input, const Data &indices,
+                            const Data &scores, Data &gateUp, Data &middle, Data &output,
+                            int inter, const CudaMoeActivation &activation) {
+    const int rows = input.dims[0], hidden = input.dims[1], top = indices.dims[1];
+    const auto *ids = static_cast<const int32_t *>(indices.cudaData);
+    auto *x = static_cast<float *>(input.cudaData), *gate = static_cast<float *>(gateUp.cudaData);
+    auto *mid = static_cast<float *>(middle.cudaData), *out = static_cast<float *>(output.cudaData);
+    if (top < 1 || rows < 1 || rows > 65535 / top || gateUp.dataType != FLOAT32 || middle.dataType != FLOAT32) return false;
+    const int routes = rows * top;
+    if (gateUp.Count(0) < size_t(routes) * 2 * inter || middle.Count(0) < size_t(routes) * inter)
+        return false;
+    indexedSlotGate<false>(slots, x, ids, gate, rows, top, hidden, inter, cudaStreamPerThread);
+    activation.Run(gateUp, scores, middle, routes, inter);
+    indexedSlotDown<false>(slots, mid, ids, out, rows, top, hidden, inter, cudaStreamPerThread);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
+bool RunCudaIndexedMoeWithActivation(const Data &input, Data &output, const Data &indices,
+        const Data &scores, Data &gateUp, Data &middle, Data **weights, int count,
+        const CudaMoeActivation &activation) {
+    if (input.dims.size() != 2 || !weights || count < 4 || !weights[2] ||
+        weights[2]->dims.size() != 2 || input.dims[1] != weights[2]->dims[1]) return false;
+    CudaIndexedMoeSlots slots{};
+    bool exactHalfScales = false;
+    if (!getIndexedSlots(weights, count, slots, exactHalfScales)) return false;
+#ifndef USE_ROCM
+    const int arch = FastllmCudaRuntimeArch();
+    if (arch == 60 || arch == 70) {
+        if (legacy_experts::run(input, output, indices, scores, gateUp, middle, weights, count, slots,
+                                activation, exactHalfScales, arch)) return true;
+        if (weights[2]->dataType == NVFP4_BLOCK_16) {
+            const int experts = count / 2 - 1, inter = weights[2]->dims[0] / 2;
+            if (arch == 60 && pascal_decode::run(input, output, indices, scores, gateUp, middle,
+                                                 experts, inter, slots, activation)) return true;
+#if !defined(FASTLLM_CUDA_LEGACY_ONLY) && !defined(CUDA_NO_TENSOR_CORE)
+            if (arch == 70 && volta_decode::run(input, output, indices, scores, gateUp, middle,
+                                                experts, inter, slots, activation)) return true;
+#endif
+        }
+    }
+#endif
+    return RunCudaIndexedMoeSlots(slots, input, indices, scores, gateUp, middle, output,
+                                  weights[2]->dims[0] / 2, activation);
+}
 }

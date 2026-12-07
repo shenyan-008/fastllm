@@ -46,10 +46,15 @@
 #ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
 #include "fastllm-cuda-graph-workspace.h"
+#ifdef FASTLLM_ENABLE_DSV41_SM100_MEGA
+#include "devices/cuda/fastllm-dsv41-mega.h"
+#endif
 #include "devices/cuda/fastllm-cuda-dspark.h"
+#include "devices/cuda/fastllm-cuda-mtp.cuh"
 #include "devices/cuda/fastllm-draft-head.cuh"
 #include "devices/cuda/fastllm-fp8-auxiliary.h"
 #include "devices/cuda/fastllm-v41-decode.cuh"
+#include "devices/cuda/fastllm-v41-full-decode.h"
 #include "devices/cuda/naive-n05-cuda.cuh"
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #endif
@@ -57,6 +62,7 @@
 #include <algorithm>
 #include "devices/disk/diskdevice.h"
 #include <cmath>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <atomic>
@@ -72,6 +78,63 @@
 namespace fastllm {
     // Per-request inputs and outputs have stable addresses. Temporary tensors
     // created while capturing are owned by the graph allocator until teardown.
+#ifdef USE_CUDA
+    // A request can leave the batch while another request still needs its row.
+    // Keep an immutable generation until every request has consumed or discarded it.
+    struct DeepSeekV41BatchProposal {
+        Data ids;
+        int producer = -1, rows = 0, width = 0;
+        int *host = nullptr;
+        void *idsReady = nullptr, *mirrorReady = nullptr;
+        bool copied = false;
+        std::atomic<bool> hostReady{false};
+
+        bool Queue(const Data &source, int batch, int count, int device) {
+            FastllmCudaSetDevice(device);
+            if (producer < 0) {
+                producer = device;
+                rows = batch;
+                width = count;
+                ids.dataType = INT32; ids.UpdateUnitSize(); ids.Resize({batch, count});
+                ids.ToDevice(CUDA, {device}, false); ids.Allocate(false);
+                host = static_cast<int *>(FastllmCudaHostMalloc(ids.GetBytes()));
+                idsReady = FastllmCudaEventCreate(); mirrorReady = FastllmCudaEventCreate();
+            }
+            if (!host || !idsReady || !mirrorReady || !source.cudaData || source.dataType != INT32 ||
+                source.dataDeviceIds != ids.dataDeviceIds || producer != device || width != count ||
+                rows != batch || source.GetBytes() != ids.GetBytes()) return false;
+            if (copied) FastllmCudaCurrentThreadStreamWaitEvent(mirrorReady);
+            if (!FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(ids.cudaData, source.cudaData, ids.GetBytes())) return false;
+            FastllmCudaEventRecordCurrentThread(idsReady);
+            if (!FastllmCudaCopyFromDeviceToHostAsyncCurrentThread(host, ids.cudaData, ids.GetBytes())) {
+                FastllmCudaEventSynchronize(idsReady);
+                return false;
+            }
+            FastllmCudaEventRecordCurrentThread(mirrorReady);
+            copied = true; hostReady = false;
+            return true;
+        }
+        void Read(int row, std::vector<int> &tokens) {
+            AssertInFastLLM(row >= 0 && row < rows, "DSpark proposal row out of range");
+            if (!hostReady.load(std::memory_order_acquire)) {
+                FastllmCudaEventSynchronize(mirrorReady);
+                hostReady.store(true, std::memory_order_release);
+            }
+            const auto *begin = host + size_t(row) * width;
+            tokens.assign(begin + 1, begin + width);
+        }
+        ~DeepSeekV41BatchProposal() {
+            if (producer < 0) return;
+            const int previous = FastllmCudaGetDevice();
+            FastllmCudaSetDevice(producer);
+            if (copied) FastllmCudaEventSynchronize(mirrorReady);
+            if (mirrorReady) FastllmCudaEventDestroy(mirrorReady);
+            if (idsReady) FastllmCudaEventDestroy(idsReady);
+            if (host) FastllmCudaHostFree(host);
+            FastllmCudaSetDevice(previous);
+        }
+    };
+#endif
     struct DeepSeekV41DsparkWorkspace {
         int block = 0, width = 0;
         bool disabled = false, parallelExperts = true, deviceInputs = false, parallelAttention = false;
@@ -84,12 +147,15 @@ namespace fastllm {
         Data input, preMix, indices, position, headHidden, normalized, logits;
         Data markovTokens, markovValues, markovIndices, markovEmbeds;
         Data samplingWorkspace;
-        std::shared_ptr<void> markovWorkspace;
+        struct GreedyWorkspace { Data values, indices; };
+        std::vector<GreedyWorkspace> greedyWorkspaces;
+        std::shared_ptr<void> markovWorkspace, batchHeadProjection;
         // The graph optimizer may run shared and routed branches concurrently.
         // Their scratch must remain disjoint throughout every replay.
         struct SharedExpertWorkspace {
             Data output, gateup, activated, floatOutput;
         };
+        Data confidenceLogits;
         std::vector<SharedExpertWorkspace> sharedExperts;
         struct RoutedExpertWorkspace {
             Data input, index, score, output;
@@ -105,9 +171,52 @@ namespace fastllm {
         std::map<int, std::shared_ptr<void>> attentionTp;
 #ifdef USE_CUDA
         std::vector<void*> graphs, execs, starts, ends, reserved;
+        FastllmDsparkHcBranch hcBranch;
         void *replayReady = nullptr;
+        std::vector<void *> replayDone;
+        int *hostProposal = nullptr;
+        void *proposalReady = nullptr, *mirrorStream = nullptr;
+        int pendingCount = 0, packetPosition = -1;
+        Data verifyTokenMap, verifyHash, verifyPacket, verifyDecision;
+        int nextMetadataAt = -1, nextMetadataAnchor = -1, fullStreak = 0;
+        int reusableDraftAt = -1, reusableDraftAnchor = -1;
+        float *hostTop1 = nullptr;
+        void *top1Ready = nullptr, *kvReady = nullptr;
+        void *verifyReady = nullptr, *packetStream = nullptr;
+        bool rootWinnerRecorded = false;
+        std::shared_ptr<DeepSeekV41BatchProposal> batchResult;
+
+        void FinishProposal(std::vector<int> *output = nullptr) {
+            if (!pendingCount) return;
+            FastllmCudaEventSynchronize(proposalReady);
+            if (output) output->assign(hostProposal, hostProposal + pendingCount);
+            pendingCount = 0;
+        }
+        bool QueueProposal(int count) {
+            if (!proposalReady) proposalReady = FastllmCudaEventCreate();
+            if (!hostProposal) hostProposal = static_cast<int *>(FastllmCudaHostMalloc(block * sizeof(int)));
+            if (!hostProposal || !proposalReady || pendingCount || count != block) return false;
+            const int *source = static_cast<const int *>(markovTokens.cudaData) + 1;
+            bool copied = false;
+            if (rootWinnerRecorded && !replayDone.empty()) {
+                if (!mirrorStream) mirrorStream = FastllmCudaStreamCreate();
+                if (mirrorStream) {
+                    FastllmCudaStreamWaitEvent(mirrorStream, replayDone.front());
+                    copied = FastllmCudaCopyFromDeviceToPinnedHostAsync(hostProposal, source, count * sizeof(int), mirrorStream);
+                    if (copied) FastllmCudaEventRecord(proposalReady, mirrorStream);
+                }
+            }
+            if (!copied) {
+                if (!FastllmCudaCopyFromDeviceToHostAsyncCurrentThread(hostProposal, source, count * sizeof(int))) return false;
+                FastllmCudaEventRecordCurrentThread(proposalReady);
+            }
+            pendingCount = count;
+            packetPosition = -1;
+            return true;
+        }
         void ClearGraphs() {
             const int original = FastllmCudaGetDevice();
+            FinishProposal();
             for (size_t i = 0; i < devices.size(); ++i) {
                 FastllmCudaSetDevice(devices[i]);
                 if (i < execs.size() && execs[i]) {
@@ -117,7 +226,28 @@ namespace fastllm {
                 if (i < graphs.size() && graphs[i]) FastllmCudaGraphDestroy(graphs[i]);
                 if (i < starts.size() && starts[i]) FastllmCudaEventDestroy(starts[i]);
                 if (i < ends.size() && ends[i]) FastllmCudaEventDestroy(ends[i]);
+                if (i < replayDone.size() && replayDone[i]) FastllmCudaEventDestroy(replayDone[i]);
             }
+            replayDone.clear();
+            rootWinnerRecorded = false;
+            if (!devices.empty()) FastllmCudaSetDevice(devices.front());
+            if (hcBranch.stream) { FastllmCudaStreamDestroy(hcBranch.stream); hcBranch.stream = nullptr; }
+            if (hcBranch.begin) { FastllmCudaEventDestroy(hcBranch.begin); hcBranch.begin = nullptr; }
+            if (hcBranch.done) { FastllmCudaEventDestroy(hcBranch.done); hcBranch.done = nullptr; }
+            if (proposalReady && !devices.empty()) FastllmCudaSetDevice(devices.front());
+            if (kvReady) { FastllmCudaEventDestroy(kvReady); kvReady = nullptr; }
+            if (top1Ready) { FastllmCudaEventDestroy(top1Ready); top1Ready = nullptr; }
+            if (hostTop1) { FastllmCudaHostFree(hostTop1); hostTop1 = nullptr; }
+            if (verifyReady) {
+                FastllmCudaEventSynchronize(verifyReady);
+                FastllmCudaEventDestroy(verifyReady);
+                verifyReady = nullptr;
+            }
+            if (mirrorStream) { FastllmCudaStreamDestroy(mirrorStream); mirrorStream = nullptr; }
+            if (packetStream) { FastllmCudaStreamDestroy(packetStream); packetStream = nullptr; }
+            packetPosition = -1;
+            if (proposalReady) { FastllmCudaEventDestroy(proposalReady); proposalReady = nullptr; }
+            if (hostProposal) { FastllmCudaHostFree(hostProposal); hostProposal = nullptr; }
             if (replayReady) {
                 FastllmCudaSetDevice(devices.front());
                 FastllmCudaEventDestroy(replayReady);
@@ -139,30 +269,106 @@ namespace fastllm {
 #endif
     };
 
+    DeepSeekV41DsparkState::~DeepSeekV41DsparkState() {
+        // Graph executables retain pointers into layers and proposalProbs.
+        // Retire them before member destruction returns those buffers to pools.
+        workspace.reset();
+        contextWorkspaces.clear();
+    }
+
+    void DeepSeekV41DsparkState::ClearProposal() {
+        batchProposal.reset();
+        proposalRow = -1;
+#ifdef USE_CUDA
+        if (workspace) workspace->FinishProposal();
+#endif
+        drafts.clear();
+        confidence.clear();
+        proposalTokens.clear();
+        sampledProposal = false;
+        anchor = -1;
+        anchorPos = -1;
+    }
+
+    void DeepSeekV41DsparkState::Reset(int startPos) {
+#ifdef USE_CUDA
+        if (workspace) {
+            workspace->fullStreak = 0;
+            workspace->reusableDraftAt = workspace->nextMetadataAt = workspace->packetPosition = -1;
+        }
+#endif
+        committed = startPos;
+        filled = 0;
+        disabled = false;
+        contextRequests.clear();
+        nextVerifyPosition = -1;
+        ClearProposal();
+        pending.clear();
+        rounds = proposed = accepted = 0;
+        // Retain storage, not validity: only the freshly filled prefix can be
+        // attended, and proposalProbs is unreadable until a new draft publishes q.
+    }
+
+    void DeepSeekV41Model::RetireDsparkState(std::shared_ptr<DeepSeekV41DsparkState> state) {
+        if (v41DsparkEnabled && state && state.use_count() == 1 &&
+            v41DsparkFreeStates.size() < size_t(std::max(1, maxBatch)))
+            v41DsparkFreeStates.push_back(std::move(state));
+    }
+
     namespace {
 #ifdef USE_CUDA
         thread_local bool dsparkCapturing = false;
 
-        bool DsRunDraftGraph(DeepSeekV41DsparkWorkspace &state, const std::function<void()> &body) {
+        bool DsRunDraftGraph(DeepSeekV41DsparkWorkspace &state, const std::function<void()> &body, bool streamJoin = false) {
             const int root = state.devices.front();
+            state.rootWinnerRecorded = false;
             auto launch = [&]() {
                 if (state.devices.size() > 1) {
                     const auto replay = [&] {
                         std::vector<int> ok(state.devices.size(), 0);
                         FastllmCudaSetDevice(root);
                         if (!state.replayReady) state.replayReady = FastllmCudaEventCreate();
+                        // A rejected or early proposal can reuse the same token buffer.
+                        // Only the next writer of that buffer must wait for its CPU mirror.
+                        if (state.pendingCount && state.mirrorStream)
+                            FastllmCudaCurrentThreadStreamWaitEvent(state.proposalReady);
                         // The caller has updated draft context and input metadata.
                         // Join that producer before replay, then drain only the
                         // graph streams, leaving target cache admissions running.
                         FastllmCudaEventRecordCurrentThread(state.replayReady);
+                        // Completion events belong to replay. The same graph may first run
+                        // with a host consumer and later publish proposals to device owners.
+                        if (streamJoin && !state.diskExperts && !state.hybridExperts && state.replayDone.empty()) {
+                            for (int device : state.devices) {
+                                FastllmCudaSetDevice(device);
+                                state.replayDone.push_back(FastllmCudaEventCreate());
+                            }
+                            FastllmCudaSetDevice(root);
+                        }
+                        const bool events = streamJoin && !state.diskExperts && !state.hybridExperts &&
+                            state.replayDone.size() == state.devices.size() &&
+                            std::all_of(state.replayDone.begin(), state.replayDone.end(), [](void *e) { return e != nullptr; });
                         auto runRank = [&](int rank, int) {
                             FastllmCudaCurrentThreadStreamWaitEvent(state.replayReady);
                             ok[rank] = rank == 0 && !state.moeHandles.empty()
                                 ? FastllmCudaLaunchNativeMoeFullGraph(state.execs[rank],
                                     state.moeHandles.data(), int(state.moeHandles.size()))
                                 : FastllmCudaGraphLaunch(state.execs[rank]);
+                            if (events) FastllmCudaEventRecordCurrentThread(state.replayDone[rank]);
                         };
                         const bool queued = MultiCudaRunDeviceCallbacksEnqueueOnly(state.devices, runRank);
+                        if (queued && events) {
+                            state.rootWinnerRecorded = true;
+                            // The caller can submit the next graph while the workers run.
+                            // Peer-local consumers and the root proposal copy both retain their dependencies.
+                            for (size_t r = 1; r < state.devices.size(); ++r) {
+                                FastllmCudaSetDevice(state.devices[r]);
+                                FastllmCudaCurrentThreadStreamWaitEvent(state.replayDone[r]);
+                            }
+                            FastllmCudaSetDevice(root);
+                            for (void *event : state.replayDone) FastllmCudaCurrentThreadStreamWaitEvent(event);
+                            return std::all_of(ok.begin(), ok.end(), [](int v) { return v != 0; });
+                        }
                         const bool dispatched = queued
                             ? MultiCudaSynchronizeDeviceCallbacks(state.devices)
                             : MultiCudaRunDeviceCallbacks(state.devices, runRank);
@@ -184,6 +390,7 @@ namespace fastllm {
             };
             if (!state.execs.empty()) { launch(); return true; }
             if (state.disabled) return false;
+            FastllmCudaGraphPreparation preparation;
             body(); // Resolve weights, collective buffers and all kernel workspaces.
             if (state.disabled) return true; // Warmup already produced valid eager outputs.
             const int count = state.devices.size();
@@ -266,7 +473,7 @@ namespace fastllm {
                             state.ClearGraphs();
                             state.parallelExperts = false;
                             FastllmCudaSetDevice(root);
-                            return DsRunDraftGraph(state, body);
+                            return DsRunDraftGraph(state, body, streamJoin);
                         }
                         ok = parallel >= 0;
                     }
@@ -448,6 +655,8 @@ namespace fastllm {
             std::vector<std::vector<int>> inputShapes;
             std::vector<int> devices;
             std::vector<size_t> offsets;
+            Data windowShadow, windowValid;
+            bool residentWindow = false;
             int bytes = 0;
             bool ready = false;
         };
@@ -543,8 +752,15 @@ namespace fastllm {
                 }
                 w->weights = std::move(weights);
                 w->inputShapes = {queryInput.dims, kv.dims, window.dims, indices.dims, position.dims};
+                w->residentWindow = count == 8 && rows == 5 && window.dims[1] == 128 &&
+                    getCudaInfos()->cudaArch == 1030 && FastllmCudaPeerAccessInit(devices);
+                if (w->residentWindow) {
+                    alloc(w->windowShadow, DataType::BFLOAT16, window.dims, devices.front());
+                    alloc(w->windowValid, DataType::INT32, {window.dims[1]}, devices.front());
+                    FastllmCudaMemset0(w->windowValid.cudaData, w->windowValid.GetBytes());
+                }
                 size_t bytes = 0;
-                for (size_t size : {queryInput.GetBytes(), kv.GetBytes(), window.GetBytes(),
+                for (size_t size : {queryInput.GetBytes(), kv.GetBytes(), w->residentWindow ? w->windowValid.GetBytes() : window.GetBytes(),
                                     indices.GetBytes(), sizeof(int32_t)}) {
                     w->offsets.push_back(bytes);
                     bytes = (bytes + size + 255) & ~size_t(255);
@@ -582,7 +798,10 @@ namespace fastllm {
                                                                indices.dims, position.dims})
                 return false;
             FastllmCudaSetDevice(devices.front());
-            for (int i = 0; i < 5; ++i)
+            if (w.residentWindow) {
+                FastllmCudaDsparkPackAttention(queryInput, kv, window, indices, position, w.windowShadow,
+                    w.windowValid, w.offsets.data(), w.ranks[0]->packet);
+            } else for (int i = 0; i < 5; ++i)
                 FastllmCudaCopyFromDeviceToDevice((char *)w.ranks[0]->packet.cudaData + w.offsets[i],
                                                   sources[i]->cudaData,
                                                   i == 4 ? sizeof(int32_t) : sources[i]->GetBytes());
@@ -610,14 +829,14 @@ namespace fastllm {
                                     data(0), *w.weights->wq.multiDeviceDatas.at(device), r.query.cudaData,
                                     rows, inner, localHeads * 512),
                                 "Draft TP Wq_b failed.");
-                AssertInFastLLM(FastllmCudaDeepSeekV41DraftRotaryTable(
-                                    r.query, localKv, localWindow, rope.ropeDim, rope.base, startPos,
-                                    rope.originalSeqLen, rope.factor, rope.betaFast, rope.betaSlow, pos,
-                                    r.table),
+                AssertInFastLLM(FastllmCudaDsparkDraftRotaryTable(r.query, localKv,
+                                    w.residentWindow ? window : localWindow, rope.ropeDim, rope.base, startPos,
+                                    rope.originalSeqLen, rope.factor, rope.betaFast, rope.betaSlow, pos, r.table,
+                                    w.residentWindow ? reinterpret_cast<const int *>(data(2)) : nullptr),
                                 "Draft TP rotary failed.");
-                AssertInFastLLM(FastllmCudaDeepSeekV41SparseAttention(r.query, localKv, nullptr, &r.table,
-                                                                      &localIndices, r.sink, 1, 0, scale,
-                                                                      r.attention),
+                // The rank-local reduction scratch is idle until after O-B on this stream.
+                AssertInFastLLM(FastllmCudaDsparkDraftSparseAttention(r.query, localKv, r.table,
+                                    localIndices, r.sink, scale, r.floatSum, r.attention),
                                 "Draft TP attention failed.");
                 AssertInFastLLM(
                     FastllmCudaDeepSeekV41RotaryQuantPosition(r.attention, rope.ropeDim, rope.base, startPos,
@@ -635,7 +854,9 @@ namespace fastllm {
                 const int elements = rows * woB.dims[0];
                 // Match row-parallel BF16 output: local GEMM rounds once,
                 // reduction accumulates in FP32, then rounds its final sum.
-                if (!FastllmCudaCustomAllReduce(r.partial.cudaData, r.partial.cudaData, elements,
+                const bool reduced = w.residentWindow && FastllmCudaCustomReduceOwnerBF16(
+                    r.partial.cudaData, elements, devices.front(), device);
+                if (!reduced && !FastllmCudaCustomAllReduce(r.partial.cudaData, r.partial.cudaData, elements,
                                                 DataType::BFLOAT16, device)) {
                     AssertInFastLLM(FastllmBF16ToFloat(r.partial.cudaData, r.floatSum.cudaData, elements),
                                     "Draft TP cast failed.");
@@ -743,16 +964,16 @@ namespace fastllm {
             std::vector<uint64_t> offerHist;    // 置信度截断后送去校验的候选数 0..blockSize
             uint64_t noProposal = 0;        // 该轮没有可用候选（还没生成 / 锚点不匹配）
             double verifyForward = 0.0, plainForward = 0.0, commit = 0.0;
-            double draftTotal = 0.0, draftMain = 0.0, draftLayers = 0.0;
+            double draftTotal = 0.0, draftLayers = 0.0;
             double draftHead = 0.0, draftMarkov = 0.0, draftConf = 0.0;
             double draftMarkovBias = 0.0, draftMarkovArgmax = 0.0;
             uint64_t draftMarkovFused = 0;
-            uint64_t draftCalls = 0;        // 真正生成了候选的次数
-            double mainOnly = 0.0;          // 只更新草稿滑窗、不生成候选（prefill 分块）
-            uint64_t mainOnlyCalls = 0;
+            uint64_t draftCalls = 0;        // 草稿前向批数，独立请求回退按一请求一批统计
+            double contextMs = 0.0;         // 按请求更新草稿滑窗；前向与采样按兼容请求合批统计
+            uint64_t contextCalls = 0;
         };
 
-        // DsparkRunDraft 把自己的分段耗时放这里，由 DsparkAdvance 取走（避免改函数签名）
+        // DsparkRunDraft 记录当前批的分段耗时，由 DsparkGenerateDrafts 汇总。
         struct DsDraftTiming {
             double layers = 0.0, head = 0.0, markov = 0.0, conf = 0.0;
             // markov 内部再拆：bias 是 embed + [vocab, rank] 投影，argmax 含 TopK 与同步回主机。
@@ -860,7 +1081,7 @@ namespace fastllm {
                 }
             }
 
-            void AddDraft(double total, double main, const DsDraftTiming &parts) {
+            void AddDraft(double total, const DsDraftTiming &parts) {
                 if (level == 0) {
                     return;
                 }
@@ -870,7 +1091,6 @@ namespace fastllm {
                 }
                 stat.draftCalls++;
                 stat.draftTotal += total;
-                stat.draftMain += main;
                 stat.draftLayers += parts.layers;
                 stat.draftHead += parts.head;
                 stat.draftMarkov += parts.markov;
@@ -880,7 +1100,7 @@ namespace fastllm {
                 stat.draftConf += parts.conf;
             }
 
-            void AddMainOnly(double ms) {
+            void AddContext(double ms) {
                 if (level == 0) {
                     return;
                 }
@@ -888,8 +1108,8 @@ namespace fastllm {
                 if (!WarmedLocked()) {
                     return;
                 }
-                stat.mainOnlyCalls++;
-                stat.mainOnly += ms;
+                stat.contextCalls++;
+                stat.contextMs += ms;
             }
 
             void AddPlainForward(double ms) {
@@ -1008,9 +1228,9 @@ namespace fastllm {
                        s.verifyRounds > 0 && s.plainRounds > 0 ?
                            s.verifyForward / verify - s.plainForward / plain : 0.0,
                        s.commit / verify);
-                printf("[DSpark %s] per-draft %.3f ms = main %.3f + three_layers %.3f + head %.3f + markov %.3f"
-                       " + confidence %.3f (%llu)\n",
-                       tag, s.draftTotal / draft, s.draftMain / draft, s.draftLayers / draft,
+                printf("[DSpark %s] 每批草稿 %.3f ms（三层 %.3f + head %.3f + markov %.3f"
+                       " + confidence %.3f；%llu 批）\n",
+                       tag, s.draftTotal / draft, s.draftLayers / draft,
                        s.draftHead / draft, s.draftMarkov / draft, s.draftConf / draft,
                        (unsigned long long)s.draftCalls);
                 if (s.draftCalls > 0 && s.draftMarkovFused == s.draftCalls) {
@@ -1023,18 +1243,18 @@ namespace fastllm {
                            s.draftMarkovArgmax / draft, blockSize,
                            (unsigned long long)s.draftMarkovFused, (unsigned long long)s.draftCalls);
                 }
-                if (s.mainOnlyCalls > 0) {
-                    printf("[DSpark %s] draft sliding-window-only updates (prefill chunks, etc.) %llu times, %.3f ms each\n",
-                           tag, (unsigned long long)s.mainOnlyCalls,
-                           s.mainOnly / (double)s.mainOnlyCalls);
+                if (s.contextCalls > 0) {
+                    printf("[DSpark %s] 草稿滑窗更新（按请求）%llu 次，每次 %.3f ms\n",
+                           tag, (unsigned long long)s.contextCalls,
+                           s.contextMs / (double)s.contextCalls);
                 }
                 // 每产出一个 token 的实际开销：目标前向 + 草稿 + 回滚
-                const double totalMs = s.verifyForward + s.plainForward + s.draftTotal + s.mainOnly + s.commit;
+                const double totalMs = s.verifyForward + s.plainForward + s.draftTotal + s.contextMs + s.commit;
                 if (outputs > 0) {
                     printf("[DSpark %s] total per output token %.3f ms (target forward %.3f + draft %.3f + rollback %.3f)\n",
                            tag, totalMs / (double)outputs,
                            (s.verifyForward + s.plainForward) / (double)outputs,
-                           (s.draftTotal + s.mainOnly) / (double)outputs,
+                           (s.draftTotal + s.contextMs) / (double)outputs,
                            s.commit / (double)outputs);
                 }
                 fflush(stdout);
@@ -1059,18 +1279,6 @@ namespace fastllm {
         DsparkProfiler &DsProfiler() {
             static DsparkProfiler profiler;
             return profiler;
-        }
-
-        // FASTLLM_DSPARK_PROBE_EVERY=N：每 N 轮故意不带候选走一次普通单 token 前向，
-        // 给"校验 N 个候选"提供一个同等缓存状态下的对照基线。N=0（默认）关闭。
-        // 只在诊断时打开：这些轮次不投机，会按比例损失一点吞吐。
-        bool DsProbeThisRound() {
-            static int every = DsEnvInt("FASTLLM_DSPARK_PROBE_EVERY", 0);
-            if (every <= 0) {
-                return false;
-            }
-            static std::atomic<long long> counter{0};
-            return (counter.fetch_add(1) % every) == 0;
         }
 
         // 计时开销可以忽略，但关掉统计时连时钟都不读
@@ -1142,13 +1350,6 @@ namespace fastllm {
                 fprintf(file, "%lld %d %d\n", round, drafts, accepted);
                 fclose(file);
             }
-        }
-
-        // FASTLLM_DSV41_DEBUG_STATE：每次前向后把各层缓存的长度写到文件，
-        // 用来对比"开 DSpark（含回滚）"与"不开 DSpark"两条路径的状态是否一致
-        const char *DsDebugStatePath() {
-            static const char *path = std::getenv("FASTLLM_DSV41_DEBUG_STATE");
-            return path != nullptr && path[0] != '\0' ? path : nullptr;
         }
 
         std::vector<int> DsReadIds(const Data &data) {
@@ -1490,14 +1691,26 @@ namespace fastllm {
         return true;
     }
 
+    static int DsPublishableDrafts(int accepted, const GenerationConfig &config, int startPos) {
+        if (startPos >= 0 && config.output_token_limit > 0 && config.input_token_length > 0) {
+            const int64_t emitted = int64_t(startPos) - config.input_token_length + 1;
+            accepted = int(std::min<int64_t>(accepted, std::max<int64_t>(0, int64_t(config.output_token_limit) - emitted - 1)));
+        }
+        return accepted;
+    }
+
     int DeepSeekV41Model::DsparkAcceptedDraftCount(const DeepSeekV41SpecScratch &scratch,
-            const GenerationConfig &config) const {
+            const GenerationConfig &config, int startPos) const {
         int accepted = scratch.acceptedDrafts;
         if (accepted < 0) {
             accepted = 0;
             while (accepted < (int)scratch.draftTokens.size() &&
                    scratch.tokens[accepted] == scratch.draftTokens[accepted]) ++accepted;
         }
+        // Keep the verifier's existing proposal shape at the output limit.
+        // Only the publishable prefix may advance KV/history or enter pending;
+        // evaluating later causal rows must not extend the request's state.
+        accepted = DsPublishableDrafts(accepted, config, startPos);
         // EOS/stop is returned to the scheduler, but is not appended to
         // allTokens. Commit only the inputs preceding that output. Otherwise
         // the cache can run beyond allTokens and cannot be snapshotted.
@@ -1569,6 +1782,103 @@ namespace fastllm {
         }
     }
 
+    bool DeepSeekV41Model::DsparkSampleVerifyBatch(Data &logits,
+            const std::vector<DeepSeekV41Segment> &segments, const std::vector<GenerationConfig> &configs) {
+#ifdef USE_CUDA
+        const int batch = segments.size();
+        if (!batch || configs.size() != segments.size() || logits.dataType != FLOAT32 ||
+            logits.dataDevice != CUDA || !logits.cudaData || logits.dims.empty() ||
+            logits.multiDeviceData || logits.dataDeviceIds.size() != 1) return false;
+        const int rows = segments.front().seqlen, drafts = rows - 1, vocab = logits.dims.back();
+        if (drafts <= 0 || uint64_t(batch) * rows > INT_MAX ||
+            logits.Count(0) != uint64_t(batch) * rows * vocab) return false;
+        // One winner reduction and one readback cover all greedy verification rows.
+        // Keep single-request decisions on their device handoff path.
+        if (batch > 1 && std::all_of(configs.begin(), configs.end(), [&](const GenerationConfig &c) {
+                return DsparkSamplingConfig(c).top_k <= 1 && !c.tool_call_name_constraint_enabled &&
+                       !c.tool_call_parameter_name_constraint_enabled;
+            })) {
+            for (int b = 0; b < batch; ++b) {
+                const auto &s = segments[b];
+                if (!s.spec || s.seqlen != rows || s.offset != b * rows ||
+                    s.spec->draftTokens.size() != size_t(drafts)) return false;
+            }
+            FastllmCudaSetDevice(logits.dataDeviceIds.front());
+            Data winners;
+            if (!FastllmCudaFullLogitsTop1(logits, winners)) return false;
+            winners.ToDevice(CPU);
+            const auto *ids = reinterpret_cast<const float *>(winners.cpuData);
+            for (int b = 0; b < batch; ++b) {
+                auto &s = segments[b];
+                s.spec->tokens.resize(rows);
+                for (int r = 0; r < rows; ++r) s.spec->tokens[r] = int(ids[2 * (s.offset + r)] + 1e-3f);
+                s.spec->acceptedDrafts = DsparkAcceptedDraftCount(*s.spec, configs[b], s.startPos);
+            }
+            return true;
+        }
+        std::vector<GenerationConfig> sampling;
+        sampling.reserve(batch);
+        for (int b = 0; b < batch; ++b) {
+            const auto &s = segments[b];
+            if (!s.spec || !s.state || !s.state->dspark || s.seqlen != rows || s.offset != b * rows)
+                return false;
+            sampling.push_back(DsparkSamplingConfig(configs[b]));
+            const auto &c = sampling.back(); const auto &proposal = *s.state->dspark;
+            const auto &q = proposal.proposalProbs;
+            if (c.top_k <= 1 || c.tool_call_name_constraint_enabled || c.tool_call_parameter_name_constraint_enabled ||
+                !proposal.sampledProposal || q.dataType != FLOAT32 || q.dataDevice != CUDA || !q.cudaData ||
+                q.multiDeviceData || q.dataDeviceIds != logits.dataDeviceIds || q.dims.size() != 2 ||
+                q.dims[0] < drafts || q.dims[1] != vocab || s.spec->draftTokens.size() != size_t(drafts) ||
+                proposal.proposalTokens.size() < size_t(drafts)) return false;
+            for (int i = 0; i < drafts; ++i) {
+                const int token = s.spec->draftTokens[i];
+                AssertInFastLLM(token >= 0 && token < vocab && token == proposal.proposalTokens[i],
+                    "DeepSeekV41 DSpark: batched proposal is out of sync.");
+            }
+        }
+        struct Workspace {
+            void *plan = FastllmCudaMtpCreateVerifier();
+            Data ids{INT32};
+            std::vector<int> hostIds, topKs, output, accepted;
+            std::vector<float> temperatures, topPs;
+            std::vector<FastllmMtpProposalView> proposals;
+            ~Workspace() { FastllmCudaMtpDestroyVerifier(plan); }
+        };
+        if (!v41DsparkVerifier) v41DsparkVerifier = std::make_shared<Workspace>();
+        auto &w = *std::static_pointer_cast<Workspace>(v41DsparkVerifier);
+        FastllmCudaSetDevice(logits.dataDeviceIds.front());
+        w.ids.Resize({batch, drafts}); w.ids.ToDevice(CUDA, logits.dataDeviceIds, false); w.ids.Allocate(false);
+        w.hostIds.resize(size_t(batch) * drafts); w.proposals.resize(batch);
+        w.temperatures.resize(size_t(batch) * rows); w.topPs.resize(w.temperatures.size());
+        w.topKs.resize(w.temperatures.size()); w.output.resize(w.temperatures.size()); w.accepted.resize(batch);
+        for (int b = 0; b < batch; ++b) {
+            const auto &proposal = *segments[b].state->dspark;
+            std::copy_n(segments[b].spec->draftTokens.data(), drafts, w.hostIds.data() + b * drafts);
+            w.proposals[b] = {(const float *)proposal.proposalProbs.cudaData, nullptr,
+                             (const int *)w.ids.cudaData + b * drafts};
+            std::fill_n(w.temperatures.data() + b * rows, rows, sampling[b].temperature);
+            std::fill_n(w.topKs.data() + b * rows, rows, sampling[b].top_k);
+            std::fill_n(w.topPs.data() + b * rows, rows, sampling[b].top_p);
+        }
+        FastllmCudaCopyFromHostToDevice(w.ids.cudaData, w.hostIds.data(), w.hostIds.size() * sizeof(int));
+        if (!FastllmCudaMtpVerifierEnqueueProbabilities(w.plan, (float *)logits.cudaData, w.proposals.data(),
+                w.temperatures.data(), w.topKs.data(), w.topPs.data(), batch, drafts, vocab,
+                GetFastllmEnv().cudaGraph)) return false;
+        AssertInFastLLM(FastllmCudaMtpVerifierResolve(w.plan, w.output.data(), w.accepted.data()),
+            "DeepSeekV41 DSpark: batched rejection sampling failed.");
+        for (int b = 0; b < batch; ++b) {
+            auto &scratch = *segments[b].spec;
+            scratch.tokens.assign(w.output.begin() + b * rows, w.output.begin() + (b + 1) * rows);
+            scratch.acceptedDrafts = w.accepted[b];
+            for (int i = 0; i < w.accepted[b]; ++i)
+                AssertInFastLLM(scratch.tokens[i] == scratch.draftTokens[i],
+                    "DeepSeekV41 DSpark: invalid batched accepted token.");
+        }
+        return true;
+#endif
+        return false;
+    }
+
     void DeepSeekV41Model::DsparkSampleVerify(Data &logits, const DeepSeekV41DsparkState &proposal,
             DeepSeekV41SpecScratch &scratch, const GenerationConfig &config) {
 #ifdef USE_CUDA
@@ -1577,7 +1887,7 @@ namespace fastllm {
         const int rows = drafts + 1;
         AssertInFastLLM(logits.dataDevice == DataDevice::CUDA && logits.cudaData &&
                         logits.dataType == DataType::FLOAT32 && !logits.dims.empty() &&
-                        logits.Count(0) == (uint64_t)rows * logits.dims.back() && drafts > 0 &&
+                        logits.Count(0) == (uint64_t)rows * logits.dims.back() &&
                         (int)proposal.proposalTokens.size() >= drafts,
                         "DeepSeekV41 DSpark: invalid rejection sampling proposal/logits shape.");
         DsparkMaskToolLogits(logits, sampling, scratch.draftTokens);
@@ -1592,6 +1902,20 @@ namespace fastllm {
         if (!logits.dataDeviceIds.empty()) FastllmCudaSetDevice(logits.dataDeviceIds[0]);
         const int device = FastllmCudaGetDevice(), vocab = logits.dims.back();
         Data localProbs(DataType::FLOAT32);
+        if (drafts == 0) {
+            // An anchor-only verification step has no proposal distribution.
+            // Sample its target row with the same filtering law as rejection
+            // verification, then commit exactly one input through the graph path.
+            localProbs.Resize({1, vocab});
+            localProbs.ToDevice(DataDevice::CUDA, std::vector<int>{device}, false);
+            localProbs.Allocate(false);
+            AssertInFastLLM(FastllmCudaMtpSampleDraft((float*)logits.cudaData,
+                (float*)localProbs.cudaData, temperatures.data(), topKs.data(), topPs.data(),
+                scratch.tokens.data(), 1, vocab),
+                "DeepSeekV41 DSpark: anchor-only target sampling failed.");
+            scratch.acceptedDrafts = 0;
+            return;
+        }
         float *probs = (float*)proposal.proposalProbs.cudaData;
         if (proposal.sampledProposal) {
             const Data &q = proposal.proposalProbs;
@@ -1639,31 +1963,46 @@ namespace fastllm {
     std::shared_ptr<DeepSeekV41DsparkState> DeepSeekV41Model::GetOrCreateDsparkState(
             DeepSeekV41RequestState &state, int startPos) {
         if (!state.dspark) {
-            state.dspark = std::make_shared<DeepSeekV41DsparkState>();
+            if (!v41DsparkFreeStates.empty()) {
+                state.dspark = std::move(v41DsparkFreeStates.back());
+                v41DsparkFreeStates.pop_back();
+            } else state.dspark = std::make_shared<DeepSeekV41DsparkState>();
             state.dspark->layers.resize(v41DsparkLayers);
             // 前缀缓存恢复出来的前缀没有草稿侧的滑窗（main hidden 无法从目标缓存反推），
             // committed 从恢复长度开始，filled 从 0 重新累积。
-            state.dspark->committed = startPos;
-            state.dspark->filled = 0;
+            state.dspark->Reset(startPos);
         }
         return state.dspark;
     }
 
+    bool DeepSeekV41Model::PopPendingResponseToken(ResponseContext *context,
+                                                    int previousToken, int &token) {
+        if (!v41DsparkEnabled || !context || context->pastKeyValues.empty()) return false;
+        auto state = GetStateByFirstKey(&context->pastKeyValues[0].first);
+        if (!state) return false;
+        const int next = DsparkTakePending(*state, previousToken);
+        if (next < 0) return false;
+        token = next;
+        return true;
+    }
+
     int DeepSeekV41Model::DsparkTakePending(DeepSeekV41RequestState &state, const Data &inputIds,
                                             int seqlen) {
-        if (!state.dspark || state.dspark->pending.empty()) {
-            return -1;
-        }
+        if (!state.dspark || state.dspark->pending.empty()) return -1;
+        const auto ids = seqlen == 1 ? DsReadIds(inputIds) : std::vector<int>{};
+        return DsparkTakePending(state, ids.size() == 1 ? ids[0] : -1);
+    }
+
+    int DeepSeekV41Model::DsparkTakePending(DeepSeekV41RequestState &state, int previousToken) {
+        if (!state.dspark || state.dspark->pending.empty()) return -1;
         auto &pending = state.dspark->pending;
-        if (seqlen == 1) {
-            std::vector<int> ids = DsReadIds(inputIds);
-            // 调度器可能改写返回的 token（工具约束、停止词等），只在完全一致时出队
-            if (ids.size() == 1 && ids[0] == pending.front().first) {
-                const int ret = pending.front().second;
-                pending.pop_front();
-                DsProfiler().AddPendingHit();
-                return ret;
-            }
+        // Publish through the serving loop's ordinary stop/grammar/history
+        // checks before scheduling another shared verification forward.
+        if (previousToken == pending.front().first) {
+            const int token = pending.front().second;
+            pending.pop_front();
+            DsProfiler().AddPendingHit();
+            return token;
         }
         // 不匹配：丢弃剩余的已校验 token，退回普通解码。缓存里多出来的 token
         // 位置在 state.totalLen 里，下一次前向会因为位置不一致而报错，因此这里
@@ -1673,9 +2012,182 @@ namespace fastllm {
         return -1;
     }
 
-    int DeepSeekV41Model::DsparkBuildVerifyInput(DeepSeekV41RequestState &state, const Data &inputIds,
-                                                 int startPos, Data &verifyIds, std::vector<int> &drafts) {
+    bool DeepSeekV41Model::ReadPublishedDsparkIds(const DeepSeekV41Segment &seg) {
+#ifdef USE_CUDA
+        if (!seg.spec->deviceDecision) return false;
+        auto &w = *seg.state->dspark->workspace;
+        FastllmCudaEventSynchronize(w.top1Ready);
+        for (int i = 0; i < seg.seqlen; ++i) seg.spec->tokens[i] = int(w.hostTop1[2*i] + 1e-3f);
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    void DeepSeekV41Model::PublishDsparkDecision(const DeepSeekV41Segment &seg,
+            const GenerationConfig &config, const Data &topk) {
+#ifdef USE_CUDA
+        auto &scratch = *seg.spec;
+        if (!scratch.verifyPacket || !seg.state->dspark) return;
+        auto &ds = *seg.state->dspark;
+        auto w = ds.workspace;
+        if (!w || !w->verifyDecision.cudaData || !w->deviceInputs ||
+            topk.dataType != FLOAT32 || topk.dataDevice != CUDA || !topk.cudaData || topk.dims.empty() ||
+            topk.Count(0) != size_t(seg.seqlen) * topk.dims.back() || ds.committed != seg.startPos ||
+            topk.dims.back() != 2 || !w->hostTop1 || !w->top1Ready ||
+            w->devices.front() != FastllmCudaGetDevice() || scratch.attentionRanks.size() != 1 ||
+            !scratch.attentionRanks.front()->commitDeviceSpan) return;
+        FastllmV41VerifyStops stops{};
+        auto addStop = [&](int id) {
+            if (std::find(stops.ids, stops.ids + stops.size, id) != stops.ids + stops.size) return true;
+            if (stops.size == 16) return false;
+            stops.ids[stops.size++] = id;
+            return true;
+        };
+        addStop(eos_token_id);
+        for (int id : eos_token_ids) if (!addStop(id)) return;
+        for (int id : config.stop_token_ids) if (!addStop(id)) return;
+        int *packet = static_cast<int *>(w->verifyDecision.cudaData);
+        if (!FastllmCudaV41ResolveDraft(static_cast<const float *>(topk.cudaData), topk.dims.back(),
+                static_cast<const int *>(w->markovTokens.cudaData), seg.seqlen, seg.startPos, 0,
+                DsPublishableDrafts(seg.seqlen-1, config, seg.startPos), stops, packet)) return;
+        // The readback event precedes reusable context/draft work on the root
+        // stream. Sampling waits just for the verifier IDs, never the next draft.
+        if (!FastllmCudaCopyFromDeviceToHostAsyncCurrentThread(w->hostTop1, topk.cudaData, topk.GetBytes())) return;
+        FastllmCudaEventRecordCurrentThread(w->top1Ready);
+        scratch.deviceDecision = true;
+        auto &local = *scratch.attentionRanks.front();
+        local.kvCommitted = w->kvReady && local.commitDeviceSpan(w->devices.front(), packet);
+        if (local.kvCommitted) {
+            FastllmCudaEventRecordCurrentThread(w->kvReady);
+            local.deviceCommitReady = w->kvReady;
+        }
+        // Only reuse an existing, exact-shape context graph. The full-width
+        // writes are predicated on accepting all rows; partial prefixes replay
+        // the ordinary graph for their actual row count and reduction order.
+        auto found = ds.contextWorkspaces.find(seg.seqlen);
+        if (found == ds.contextWorkspaces.end() || !found->second || ds.disabled) return;
+        auto &ctx = *found->second;
+        if (ctx.devices.size() != 1 || ctx.devices.front() != w->devices.front() || ctx.execs.size() != 1 ||
+            ctx.disabled || !ctx.execs.front() || ctx.cachePointers.size() != ds.layers.size() ||
+            ctx.position.Count(0) != 2 || !ctx.position.cudaData || !ctx.input.cudaData) return;
+        for (size_t i = 0; i < ds.layers.size(); ++i)
+            if (ctx.cachePointers[i] != ds.layers[i].windowKV.cudaData) return;
+        const auto &source = scratch.packedMainHidden;
+        if (source.dims.size() == 3 && source.cudaData && source.dims == ctx.input.dims &&
+            source.dataType == ctx.input.dataType) {
+            if (!FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(ctx.input.cudaData, source.cudaData, ctx.input.GetBytes()))
+                return;
+        } else {
+            std::vector<const Data *> inputs;
+            for (const auto &hidden : scratch.mainHidden) {
+                const Data *h = &hidden;
+                if (h->multiDeviceData) {
+                    auto it = h->multiDeviceDatas.find(w->devices.front());
+                    if (it == h->multiDeviceDatas.end()) return;
+                    h = it->second;
+                }
+                inputs.push_back(h);
+            }
+            if (inputs.empty() || !FastllmCudaNaiveDraftConcat(inputs, seg.seqlen, ctx.input)) return;
+        }
+        if (!FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(ctx.position.cudaData, packet + 2, 2*sizeof(int))) return;
+        AssertInFastLLM(FastllmCudaGraphLaunch(ctx.execs.front()), "DSpark early context graph launch failed");
+        scratch.earlyContext = true;
+        // The resident full-window greedy graph has a request-private output.
+        // If acceptance is partial its context stores were masked and the output
+        // will be discarded. Skip this work after a recent rejection or near EOS.
+        if (w->fullStreak < 2 || DsPublishableDrafts(seg.seqlen-1,config,seg.startPos) != seg.seqlen-1 ||
+            ds.filled != window_size || !w->deviceInputs || w->sampledMarkov || w->hybridExperts ||
+            w->diskExperts || w->disabled || w->execs.empty() || !w->position.cudaData ||
+            config.tool_call_name_constraint_enabled || config.tool_call_parameter_name_constraint_enabled) return;
+        if (!FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(w->position.cudaData, packet + 4, 2*sizeof(int))) return;
+        DsRunDraftGraph(*w, [] {}, true);
+        scratch.earlyDraft = true;
+#endif
+    }
+
+    void DeepSeekV41Model::StageDsparkVerify(DeepSeekV41RequestState &state, const DeepSeekV41SpecScratch &previous) {
+#ifdef USE_CUDA
+        if (!state.dspark || !state.dspark->workspace || executionMode != ExecutionMode::Gpu ||
+            v41AttentionDP <= 1 || !engramMeta.loaded || engram_layer_ids.empty()) return;
+        auto &ds = *state.dspark;
+        auto &w = *ds.workspace;
+        const int layers = engram_layer_ids.size(), ngram = engram_max_ngram_size, heads = engram_n_heads;
+        if (w.pendingCount != 5 || ds.committed != state.totalLen || w.devices.empty() ||
+            int(state.engramHistory.size()) != ds.committed || ngram < 2 || ngram > 9 || heads <= 0 ||
+            !std::is_sorted(engram_layer_ids.begin(), engram_layer_ids.end())) return;
+        const int rows = w.pendingCount + 1, cols = (ngram - 1) * heads;
+        const int root = w.devices.front();
+        FastllmCudaSetDevice(root);
+        auto allocate = [&](Data &data, size_t bytes) {
+            if (data.cudaData) return;
+            data.dataType = INT8; data.UpdateUnitSize(); data.Resize({int(bytes)});
+            data.ToDevice(CUDA, {root}, false); data.Allocate(false);
+        };
+        if (!w.verifyHash.cudaData) {
+            std::vector<int64_t> params;
+            if (engramMeta.tokenMap.empty()) return;
+            for (int l = 0; l < layers; ++l)
+                if (!engramMeta.AppendVerifyHashParameters(l, ngram, heads, INT64_MAX, params)) return;
+            allocate(w.verifyTokenMap, engramMeta.tokenMap.size() * sizeof(int));
+            allocate(w.verifyHash, params.size() * sizeof(int64_t));
+            FastllmCudaCopyFromHostToDevice(w.verifyTokenMap.cudaData, engramMeta.tokenMap.data(), w.verifyTokenMap.GetBytes());
+            FastllmCudaCopyFromHostToDevice(w.verifyHash.cudaData, params.data(), w.verifyHash.GetBytes());
+        }
+        allocate(w.verifyDecision, 6 * sizeof(int));
+        if (!w.hostTop1) w.hostTop1 = static_cast<float *>(FastllmCudaHostMalloc(rows * 2 * sizeof(float)));
+        if (!w.top1Ready) w.top1Ready = FastllmCudaEventCreate();
+        if (!w.kvReady) w.kvReady = FastllmCudaEventCreate();
+        const bool packetAllocated = w.verifyPacket.cudaData != nullptr;
+        allocate(w.verifyPacket, rows * (sizeof(int64_t) * layers * cols + sizeof(float) * (layers + 1)));
+        if (!w.verifyReady) w.verifyReady = FastllmCudaEventCreate();
+        FastllmV41VerifyHistory prefix{};
+        for (int j = 0; j < ngram - 1; ++j)
+            prefix.previous[j] = ds.committed > j ? state.engramHistory[ds.committed-1-j] : -1;
+        // Only the owner's final Markov token is read. Keep every rank's existing
+        // graph completion dependency for reusing collective buffers.
+        void *packetStream = nullptr;
+        if (packetAllocated && w.rootWinnerRecorded && !w.replayDone.empty()) {
+            if (!w.packetStream) w.packetStream = FastllmCudaStreamCreate();
+            packetStream = w.packetStream;
+            if (packetStream) FastllmCudaStreamWaitEvent(packetStream, w.replayDone.front());
+        }
+        if (w.verifyReady && FastllmCudaV41DraftVerifyPacketOnStream(static_cast<const int *>(w.markovTokens.cudaData),
+                ds.anchor, rows, static_cast<const int *>(w.verifyTokenMap.cudaData), engramMeta.tokenMap.size(),
+                engramMeta.padCompressedId, image_token_id, static_cast<const int64_t *>(w.verifyHash.cudaData),
+                layers, ngram, heads, prefix, w.verifyPacket.cudaData, packetStream)) {
+            if (packetStream) {
+                FastllmCudaEventRecord(w.verifyReady, packetStream);
+                // A discarded proposal or a change of batch may reuse markovTokens.
+                FastllmCudaCurrentThreadStreamWaitEvent(w.verifyReady);
+            } else FastllmCudaEventRecordCurrentThread(w.verifyReady);
+            w.packetPosition = ds.committed;
+            ds.nextVerifyPosition = -1;
+            if (previous.attentionRanks.size() == 1 && previous.attentionRanks.front()->stageNextPages &&
+                previous.attentionRanks.front()->stageNextPages(ds.nextVerifyPages, ds.committed))
+                ds.nextVerifyPosition = ds.committed;
+        }
+#endif
+    }
+
+    int DeepSeekV41Model::DsparkBuildVerifyInput(DeepSeekV41RequestState &state, int anchor,
+                                                 int startPos, std::vector<int> &drafts) {
         drafts.clear();
+#ifdef USE_CUDA
+        if (state.dspark && state.dspark->batchProposal) {
+            auto &s = *state.dspark;
+            s.batchProposal->Read(s.proposalRow, s.drafts);
+            s.proposalTokens = s.drafts;
+            s.batchProposal.reset();
+            s.proposalRow = -1;
+        }
+        if (state.dspark && state.dspark->workspace && state.dspark->workspace->pendingCount) {
+            auto &proposal = *state.dspark;
+            proposal.workspace->FinishProposal(&proposal.drafts);
+            proposal.proposalTokens = proposal.drafts;
+        }
+#endif
         if (!state.dspark || state.dspark->disabled || state.dspark->drafts.empty()) {
             DsProfiler().AddNoProposal();
             return 0;
@@ -1686,8 +2198,7 @@ namespace fastllm {
             DsProfiler().AddNoProposal();
             return 0;
         }
-        std::vector<int> ids = DsReadIds(inputIds);
-        if (ids.size() != 1 || ids[0] != dspark.anchor) {
+        if (anchor != dspark.anchor) {
             dspark.drafts.clear();
             DsProfiler().AddNoProposal();
             return 0;
@@ -1702,11 +2213,6 @@ namespace fastllm {
                     break;
                 }
             }
-        }
-        if (DsProbeThisRound()) {
-            // 对照轮：丢掉候选走普通前向（下一轮 DsparkAdvance 会重新生成）
-            dspark.drafts.clear();
-            return 0;
         }
         DsProfiler().AddProposal(generated, count);
         if (count <= 0) {
@@ -1733,38 +2239,8 @@ namespace fastllm {
                 dspark.proposalTokens = forced;
             }
         }
-        std::vector<float> values;
-        values.reserve(count + 1);
-        values.push_back((float)dspark.anchor);
-        for (int t : drafts) {
-            values.push_back((float)t);
-        }
-        // Data 没有深拷贝赋值，必须用 CopyFrom，否则临时对象析构后缓冲区悬空
-        verifyIds.CopyFrom(Data(DataType::FLOAT32, {1, count + 1}, values));
         dspark.drafts.clear();
         return count;
-    }
-
-    void DeepSeekV41Model::DsparkDebugDumpState(const DeepSeekV41RequestState &state, const char *tag) {
-        const char *path = DsDebugStatePath();
-        if (path == nullptr) {
-            return;
-        }
-        FILE *file = fopen(path, "a");
-        if (file == nullptr) {
-            return;
-        }
-        fprintf(file, "%s total=%d engram=%d", tag, state.totalLen, (int)state.engramHistory.size());
-        for (int layer = 0; layer < (int)state.layers.size(); layer++) {
-            const DeepSeekV41LayerCache &cache = state.layers[layer];
-            fprintf(file, " | L%d len=%d blocks=%d tail=%d ring=%d idx=%d ckv=%d", layer, cache.totalLen,
-                    cache.compressedBlocks, cache.rawTail,
-                    cache.windowKV.dims.size() == 3 ? cache.windowKV.dims[1] : -1,
-                    cache.indexK.dims.size() == 3 ? cache.indexK.dims[1] : -1,
-                    cache.compressedKV.dims.size() == 3 ? cache.compressedKV.dims[1] : -1);
-        }
-        fprintf(file, "\n");
-        fclose(file);
     }
 
     std::vector<int> DeepSeekV41Model::ForwardSegmentsWithDspark(
@@ -1778,25 +2254,10 @@ namespace fastllm {
             std::vector<std::pair<Data*, Data*> > &samplingPastKeyValues,
             bool allowSpeculate) {
         const int numSegments = (int)segments.size();
-        if (!v41DsparkEnabled || numSegments > 1) {
-            // Batched verification is not implemented. Do not produce proposals
-            // that the next batch cannot consume, or capture draft features that
-            // would prevent ordinary decode from replaying its full graph.
-            // ForwardBatch has already drained accepted pending tokens. Drop the
-            // remaining draft state: after returning to a single request its
-            // window must start at the new target position, as on a cache hit.
-            if (v41DsparkEnabled) for (auto &seg : segments) {
-                AssertInFastLLM(!seg.state->dspark || seg.state->dspark->pending.empty(),
-                    "DeepSeekV41 DSpark: drain accepted tokens before a batched forward.");
-                seg.state->dspark.reset();
-            }
-            std::vector<int> plain = ForwardSegments(segments, inputIds, inputEmbeds, imageMask,
-                                                     generationConfigs, lastTokens, retLogits,
-                                                     samplingPastKeyValues);
-            for (auto &seg : segments) {
-                DsparkDebugDumpState(*seg.state, "plain");
-            }
-            return plain;
+        if (!v41DsparkEnabled) {
+            return ForwardSegments(segments, inputIds, inputEmbeds, imageMask,
+                                   generationConfigs, lastTokens, retLogits,
+                                   samplingPastKeyValues);
         }
         std::vector<DeepSeekV41SpecScratch> scratches(numSegments);
         std::vector<char> active(numSegments, 0);
@@ -1811,89 +2272,175 @@ namespace fastllm {
             segments[i].spec = &scratches[i];
         }
 
-        // 单片段时把候选拼进输入，一次前向校验 block 个位置
-        std::vector<int> draftTokens;
+        // Flatten all eligible requests into one target forward. Request-local
+        // offsets are consumed by attention, sampling, KV commit and feature views.
+        const auto originalSegments = segments;
+        struct RestoreSegments {
+            std::vector<DeepSeekV41Segment> &segments;
+            const std::vector<DeepSeekV41Segment> &original;
+            ~RestoreSegments() { segments = original; for (auto &s : segments) s.spec = nullptr; }
+        } restore{segments, originalSegments};
+        std::vector<int> draftCounts(numSegments, 0);
         Data verifyIds;
         const Data *idsPtr = &inputIds;
-        int drafts = 0;
-        const int startPos = numSegments == 1 ? segments[0].startPos : 0;
-        const int seqlen = numSegments == 1 ? segments[0].seqlen : 0;
-        // Capture visual prefill hidden states for the draft window, but only
-        // verify proposals on ordinary text positions. Image masks and embeddings
-        // must retain their original row count through the target forward.
         const bool textOnly = inputEmbeds == nullptr && imageMask == nullptr;
-        if (allowSpeculate && textOnly && numSegments == 1 && active[0] && seqlen == 1 && startPos > 0) {
-            drafts = DsparkBuildVerifyInput(*segments[0].state, inputIds, startPos, verifyIds, draftTokens);
-            const GenerationConfig &config = generationConfigs[0];
-            if (config.output_token_limit > 0 && config.input_token_length > 0) {
-                // The anchor at startPos has already been emitted. Verification
-                // returns accepted drafts plus one correction/bonus token; never
-                // commit inputs beyond what the scheduler is allowed to emit.
-                // Otherwise max_tokens can leave KV ahead of allTokens and make
-                // the completed request ineligible for a prefix snapshot.
-                const int emitted = startPos - config.input_token_length + 1;
-                const int maxDrafts = std::max(0, config.output_token_limit - emitted - 1);
-                if (drafts > maxDrafts) {
-                    drafts = maxDrafts;
-                    draftTokens.resize(drafts);
-                    verifyIds.Resize({1, drafts + 1});
+        bool verifyStep = allowSpeculate && textOnly;
+        for (int i = 0; i < numSegments; ++i)
+            verifyStep &= active[i] && segments[i].seqlen == 1 && segments[i].startPos > 0 &&
+                segments[i].state->dspark != nullptr;
+        if (verifyStep) {
+            const auto anchors = DsReadIds(inputIds);
+            std::vector<float> tokens;
+#ifdef USE_CUDA
+            const int proposalRows = FastllmV41OwnerVerifyRows;
+            const char *forced = std::getenv("FASTLLM_DSPARK_FORCE_DRAFTS");
+            const bool fullProposal = (!forced || !*forced) && v41DsparkTokens == proposalRows - 1 &&
+                std::all_of(segments.begin(), segments.end(), [&](const auto &seg) {
+                    const auto &ds = *seg.state->dspark;
+                    const int64_t end = int64_t(seg.startPos) + proposalRows;
+                    return !ds.disabled && ds.committed == seg.startPos && ds.anchorPos == seg.startPos &&
+                        ds.anchor == anchors[seg.offset] && (max_positions <= 0 || end <= max_positions) &&
+                        (tokensLimit <= 0 || end <= tokensLimit);
+                });
+            const bool batchPacket = fullProposal && numSegments == v41AttentionDP && numSegments > 1 &&
+                executionMode == ExecutionMode::Gpu && std::all_of(segments.begin(), segments.end(), [&](const auto &seg) {
+                    const auto &ds = *seg.state->dspark;
+                    return ds.batchProposal && ds.batchProposal->width == proposalRows && ds.proposalRow >= 0 &&
+                        ds.proposalRow < ds.batchProposal->rows;
+                });
+#endif
+            for (int i = 0; i < numSegments; ++i) {
+                auto &segment = segments[i];
+                auto &scratch = scratches[i];
+                const int anchor = anchors[segment.offset];
+                auto &proposal = *segment.state->dspark;
+                int drafts = 0;
+#ifdef USE_CUDA
+                const auto w = proposal.workspace;
+                const bool singlePacket = numSegments == 1 && fullProposal && !proposal.batchProposal && w &&
+                    w->pendingCount == proposalRows - 1 && w->packetPosition == segment.startPos;
+                if (batchPacket || singlePacket) {
+                    drafts = proposalRows - 1;
+                    scratch.draftTokens.resize(drafts);
+                    auto batch = proposal.batchProposal;
+                    const int row = proposal.proposalRow;
+                    if (batchPacket) {
+                        scratch.ownerDraftIds = static_cast<const int *>(batch->ids.cudaData) + size_t(row) * proposalRows + 1;
+                        scratch.ownerAnchor = anchor;
+                        scratch.verifyProducer = batch->producer;
+                        scratch.verifyReady = batch->idsReady;
+                    } else {
+                        scratch.verifyPacket = w->verifyPacket.cudaData;
+                        scratch.verifyPacketBytes = w->verifyPacket.GetBytes();
+                        scratch.verifyProducer = w->devices.front();
+                        scratch.verifyReady = w->verifyReady;
+                    }
+                    const size_t offset = tokens.size() + 1;
+                    scratch.resolveDraftIds = [batch, row, w, offset, &proposal, &scratch, &verifyIds]() {
+                        if (batch) {
+                            batch->Read(row, scratch.draftTokens);
+                            proposal.batchProposal.reset();
+                            proposal.proposalRow = -1;
+                        } else {
+                            w->FinishProposal(&scratch.draftTokens);
+                        }
+                        scratch.ownerDraftIds = nullptr;
+                        proposal.proposalTokens = scratch.draftTokens;
+                        auto *ids = reinterpret_cast<float *>(verifyIds.cpuData) + offset;
+                        std::copy(scratch.draftTokens.begin(), scratch.draftTokens.end(), ids);
+                    };
+                    DsProfiler().AddProposal(drafts, drafts);
+                } else
+#endif
+                    drafts = DsparkBuildVerifyInput(*segment.state, anchor, segment.startPos, scratch.draftTokens);
+                // Output limits constrain commit, not the verification shape.
+                // Context capacity is still a hard bound on speculative reads.
+                int64_t capacity = max_positions;
+                if (tokensLimit > 0 && (capacity <= 0 || tokensLimit < capacity)) capacity = tokensLimit;
+                if (capacity > 0) {
+                    drafts = int(std::min<int64_t>(drafts, std::max<int64_t>(0, capacity - segment.startPos - 1)));
+                    scratch.draftTokens.resize(drafts);
                 }
+                draftCounts[i] = drafts;
+                segment.offset = tokens.size();
+                segment.seqlen = drafts + 1;
+                tokens.push_back(float(anchors[originalSegments[i].offset]));
+                for (int token : scratch.draftTokens) tokens.push_back(float(token));
+                scratch.deferWindow = scratch.wantAllTokens = true;
+                scratch.windowKV.resize(block_cnt);
+                scratch.rawKV.resize(block_cnt);
+                scratch.rawScore.resize(block_cnt);
+                scratch.prevRawTail.assign(block_cnt, 0);
+                scratch.prevBlocks.assign(block_cnt, 0);
             }
-            if (drafts > 0) {
-                idsPtr = &verifyIds;
-                segments[0].seqlen = 1 + drafts;
-                scratches[0].deferWindow = true;
-                scratches[0].wantAllTokens = true;
-                scratches[0].draftTokens = draftTokens;
-                scratches[0].windowKV.resize(block_cnt);
-                scratches[0].rawKV.resize(block_cnt);
-                scratches[0].rawScore.resize(block_cnt);
-                scratches[0].prevRawTail.assign(block_cnt, 0);
-                scratches[0].prevBlocks.assign(block_cnt, 0);
-            }
+            verifyIds.CopyFrom(Data(DataType::FLOAT32, {1, int(tokens.size())}, tokens));
+            idsPtr = &verifyIds;
         }
 
         const double forwardStart = DsTick();
         std::vector<int> ret = ForwardSegments(segments, *idsPtr, inputEmbeds, imageMask, generationConfigs,
                                                lastTokens, retLogits, samplingPastKeyValues);
         const double forwardMs = DsElapsed(forwardStart);
-        // 单请求单 token 的普通前向：与校验前向对照，差值就是多校验 N 个候选的边际代价
-        if (drafts == 0 && numSegments == 1 && seqlen == 1 && active[0]) {
+        if (numSegments == 1 && draftCounts[0] == 0 && originalSegments[0].seqlen == 1 && active[0])
             DsProfiler().AddPlainForward(forwardMs);
-        }
 
-        if (drafts > 0) {
-            DeepSeekV41RequestState &state = *segments[0].state;
-            DeepSeekV41SpecScratch &scratch = scratches[0];
-            AssertInFastLLM((int)scratch.tokens.size() == drafts + 1,
-                            "DeepSeekV41 DSpark: the verifier did not return per-position tokens.");
-            const int accepted = DsparkAcceptedDraftCount(scratch, generationConfigs[0]);
-            scratch.acceptedDrafts = accepted;
-            const int commitCount = accepted + 1;
-            const double commitStart = DsTick();
-            DsparkCommitPrefix(state, scratch, startPos, commitCount, drafts + 1);
-            const double commitMs = DsElapsed(commitStart);
-            DsProfiler().AddVerify(drafts, accepted, forwardMs, commitMs);
-            ret.assign(1, scratch.tokens[0]);
-            for (int j = 1; j <= accepted; j++) {
-                state.dspark->pending.push_back(std::make_pair(scratch.tokens[j - 1], scratch.tokens[j]));
+        if (verifyStep) {
+            ret.resize(numSegments);
+            for (int i = 0; i < numSegments; ++i) {
+                AssertInFastLLM((int)scratches[i].tokens.size() == draftCounts[i] + 1,
+                    "DeepSeekV41 DSpark: the verifier did not return per-position tokens.");
+                scratches[i].acceptedDrafts = DsparkAcceptedDraftCount(scratches[i], generationConfigs[i], segments[i].startPos);
             }
-            const long long round = v41DsparkVerifyRounds.fetch_add(1) + 1;
-            v41DsparkProposedTokens.fetch_add(drafts);
-            v41DsparkAcceptedTokens.fetch_add(accepted);
-            DsRecordStats(round, drafts, accepted);
-            state.dspark->rounds++;
-            state.dspark->proposed += drafts;
-            state.dspark->accepted += accepted;
-            DsparkDebugDumpState(state, "verify");
-            const int anchor = scratch.tokens[accepted];
-            const bool stopped = anchor == eos_token_id || eos_token_ids.count(anchor) ||
-                generationConfigs[0].stop_token_ids.count(anchor);
-            DsparkAdvance(state, scratch, startPos, startPos + commitCount, stopped ? -1 : anchor, generationConfigs[0]);
-            segments[0].seqlen = 1;
+            DsparkCommitBatch(segments);
+            // Commit every request before starting any draft. Each scratch view
+            // borrows a disjoint slice of the one target graph's persistent data.
+            for (int i = 0; i < numSegments; ++i) {
+                auto &state = *segments[i].state;
+                auto &scratch = scratches[i];
+                const int drafts = draftCounts[i], startPos = segments[i].startPos;
+                const int accepted = scratch.acceptedDrafts;
+                const double commitStart = DsTick();
+                DsparkCommitPrefix(state, scratch, startPos, accepted + 1, drafts + 1);
+                const double commitMs = DsElapsed(commitStart);
+                if (drafts > 0) DsProfiler().AddVerify(drafts, accepted, forwardMs / numSegments, commitMs);
+                ret[i] = scratch.tokens[0];
+                for (int j = 1; j <= accepted; ++j)
+                    state.dspark->pending.emplace_back(scratch.tokens[j - 1], scratch.tokens[j]);
+                if (drafts > 0) {
+                    const long long round = v41DsparkVerifyRounds.fetch_add(1) + 1;
+                    v41DsparkProposedTokens.fetch_add(drafts);
+                    v41DsparkAcceptedTokens.fetch_add(accepted);
+                    DsRecordStats(round, drafts, accepted);
+                    state.dspark->rounds++;
+                    state.dspark->proposed += drafts;
+                    state.dspark->accepted += accepted;
+                }
+            }
+            std::vector<DeepSeekV41DsparkState*> draftStates;
+            std::vector<int> draftAnchors;
+            std::vector<GenerationConfig> draftConfigs;
+            const bool advancedBatch = DsparkAdvanceBatch(segments);
+            for (int i = 0; i < numSegments; ++i) {
+                auto &scratch = scratches[i];
+                const int anchor = scratch.tokens[scratch.acceptedDrafts];
+                const auto &config = generationConfigs[i];
+                const bool stopped = anchor == eos_token_id || eos_token_ids.count(anchor) || config.stop_token_ids.count(anchor);
+                if (!advancedBatch) DsparkAdvance(*segments[i].state, scratch, segments[i].startPos,
+                    segments[i].startPos + scratch.acceptedDrafts + 1);
+                if (!stopped) {
+                    draftStates.push_back(segments[i].state->dspark.get());
+                    draftAnchors.push_back(anchor);
+                    draftConfigs.push_back(DsparkDraftConfig(config, scratch, anchor));
+                }
+            }
+            DsparkGenerateDrafts(draftStates, draftAnchors, draftConfigs);
+            if (numSegments == 1 && draftStates.size() == 1) StageDsparkVerify(*segments.front().state, scratches.front());
             return ret;
         }
 
+        std::vector<DeepSeekV41DsparkState*> draftStates;
+        std::vector<int> draftAnchors;
+        std::vector<GenerationConfig> draftConfigs;
         for (int i = 0; i < numSegments; i++) {
             if (!active[i]) {
                 continue;
@@ -1901,14 +2448,39 @@ namespace fastllm {
             // prefill 分块的中间结果不是真正的下一个 token，这时只更新滑窗、不生成候选
             const int anchor = allowSpeculate && !isIntermediateChunkedPrefill && textOnly &&
                 segments[i].seqlen == 1 && (int)ret.size() > i ? ret[i] : -1;
-            DsparkDebugDumpState(*segments[i].state, "plain");
             DsparkAdvance(*segments[i].state, scratches[i], segments[i].startPos,
-                          segments[i].startPos + segments[i].seqlen, anchor, generationConfigs[i]);
+                          segments[i].startPos + segments[i].seqlen);
+            if (anchor >= 0) {
+                draftStates.push_back(segments[i].state->dspark.get());
+                draftAnchors.push_back(anchor);
+                draftConfigs.push_back(DsparkDraftConfig(generationConfigs[i], scratches[i], anchor));
+            }
         }
+        DsparkGenerateDrafts(draftStates, draftAnchors, draftConfigs);
+        if (numSegments == 1 && draftStates.size() == 1) StageDsparkVerify(*segments.front().state, scratches.front());
         return ret;
     }
 
     // ==================== 回滚 / 提交 ====================
+
+    bool DeepSeekV41Model::DsparkCommitBatch(const std::vector<DeepSeekV41Segment> &segments) {
+        if (v41AttentionDP > 1) return CommitAttentionParallelBatch(segments);
+        if (segments.size() < 2 || !segments.front().spec || !segments.front().spec->commitBatchKV)
+            return false;
+        auto &first = *segments.front().spec;
+        std::vector<std::pair<int, int>> spans;
+        int end = 0;
+        for (const auto &s : segments) {
+            if (!s.spec || s.spec->commitGroup != first.commitGroup || !s.spec->commitKV ||
+                s.spec->kvCommitted || s.spec->acceptedDrafts < 0 ||
+                s.spec->acceptedDrafts >= s.seqlen || s.offset < end) return false;
+            spans.emplace_back(s.spec->acceptedDrafts + 1, s.offset);
+            end = s.offset + s.seqlen;
+        }
+        first.commitBatchKV(spans);
+        for (const auto &s : segments) s.spec->kvCommitted = true;
+        return true;
+    }
 
     void DeepSeekV41Model::DsparkCommitPrefix(DeepSeekV41RequestState &state,
                                               DeepSeekV41SpecScratch &scratch,
@@ -1916,7 +2488,7 @@ namespace fastllm {
         AssertInFastLLM(accept >= 1 && accept <= forwarded,
                         "DeepSeekV41 DSpark: invalid accepted prefix length.");
         if (v41AttentionDP > 1) {
-            CommitAttentionParallel(state, scratch, startPos, accept, forwarded);
+            if (!scratch.kvCommitted) CommitAttentionParallel(state, scratch, startPos, accept, forwarded);
             state.totalLen = startPos + accept;
             if ((int)state.engramHistory.size() > state.totalLen) state.engramHistory.resize(state.totalLen);
             return;
@@ -1927,7 +2499,7 @@ namespace fastllm {
 #ifdef USE_CUDA
         ScopedTpDispatch commitDispatch(v41DsparkTpDevices.size() > 1, v41DsparkTpDevices);
         if (scratch.commitKV) {
-            scratch.commitKV(accept);
+            if (!scratch.kvCommitted) scratch.commitKV(accept);
             batchedWindows = batchedTails = true;
         } else if (v41DsparkTpDevices.size() > 1 && startPos >= 0 && window_size > 0 && accept <= window_size) {
             std::vector<MultiCudaReplicatedCopyRange> ranges;
@@ -2073,24 +2645,283 @@ namespace fastllm {
 
     // ==================== 草稿前向 ====================
 
+    std::shared_ptr<DeepSeekV41DsparkState> DeepSeekV41Model::GetDsparkBatch(int batch, int device) {
+        if (!v41DsparkBatches.count(batch)) {
+            for (auto it = v41DsparkBatches.begin(); it != v41DsparkBatches.end();) {
+                if (RetainDsparkBatch(it->first)) ++it;
+                else it = v41DsparkBatches.erase(it);
+            }
+        }
+        auto &slot = v41DsparkBatches[batch];
+        if (!slot) slot = std::make_shared<DeepSeekV41DsparkState>();
+        slot->layers.resize(v41DsparkLayers);
+        for (auto &layer : slot->layers) {
+            auto &window = layer.windowKV;
+            window.dataType = DataType::BFLOAT16; window.UpdateUnitSize();
+            window.Resize({batch, window_size, head_dim_full});
+            window.ToDevice(DataDevice::CUDA, {device}, false); window.Allocate();
+        }
+        return slot;
+    }
+
+#ifdef USE_CUDA
+    bool DeepSeekV41Model::DsparkProjectContext(Data &main, DeepSeekV41DsparkState &state, int batch,
+                                                int rows, const int *positions) {
+        if (!positions || state.layers.size() != 3 || head_dim_full != 512 || main.dataType != BFLOAT16 ||
+            main.multiDeviceData || main.dataDevice != CUDA || !main.cudaData ||
+            DsEnvFlag("FASTLLM_DSV41_REFERENCE_MATH") || DsEnvFlag("FASTLLM_DSV41_DISABLE_FAKE_QUANT") ||
+            DsEnvFlag("FASTLLM_DSV41_LEGACY_ROTARY")) return false;
+        const int device = FastllmCudaGetDevice(), tokens = batch * rows;
+        Data *weights[3], *rings[3];
+        const Data *norms[3], *projected[3];
+        Data separate[3], joined;
+        bool grouped = tokens >= 2 && tokens <= 8;
+        for (int l = 0; l < 3; ++l) {
+            const auto pre = "mtp." + std::to_string(l) + ".attn.";
+            Data &w = weight[pre + "wkv.weight"], &n = weight[pre + "kv_norm.weight"];
+            if (n.multiDeviceData || n.dataType != FLOAT32 || n.Count(0) != 512 ||
+                w.multiDeviceData || w.dims != std::vector<int>{512, embed_dim}) return false;
+            n.ToDevice(CUDA, {device}, true);
+            rings[l] = &state.layers[l].windowKV;
+            norms[l] = &n;
+            weights[l] = &w;
+            grouped = grouped && quantizedLinearNames.count(pre + "wkv.weight") &&
+                FastllmCudaCanUseMarlinBFloat16FP8(w, tokens, embed_dim, 512);
+        }
+        if (grouped && embed_dim == 5120 && getCudaInfos()->cudaArch == 1030) {
+            auto &descriptor = v41DsparkContextWeights[device];
+            if (!descriptor.cudaData && !FastllmCudaGraphIsCapturingFast()) {
+                const void *pointers[6];
+                for (int i = 0; i < 3 && grouped; ++i) {
+                    weights[i]->ToDevice(CUDA, {device}, true);
+                    grouped = FastllmCudaPrepareMarlinBFloat16FP8(*weights[i], tokens, embed_dim, 512);
+                    if (grouped) {
+                        pointers[2 * i] = weights[i]->extraCudaData[4];
+                        pointers[2 * i + 1] = weights[i]->extraCudaData[5];
+                    }
+                }
+                if (grouped) {
+                    descriptor.dataType = INT8; descriptor.UpdateUnitSize(); descriptor.Resize({int(sizeof(pointers))});
+                    descriptor.ToDevice(CUDA, {device}, false); descriptor.Allocate(false);
+                    FastllmCudaCopyFromHostToDevice(descriptor.cudaData, pointers, sizeof(pointers));
+                }
+            }
+            grouped = descriptor.cudaData != nullptr;
+            if (grouped) {
+                joined.dataType = BFLOAT16; joined.UpdateUnitSize(); joined.Resize({3, tokens, 512});
+                joined.ToDevice(CUDA, {device}, false); joined.Allocate(false);
+                grouped = FastllmCudaDsparkContextProjection(main.cudaData, descriptor.cudaData, joined.cudaData, tokens);
+                if (grouped) for (int i = 0; i < 3; ++i) {
+                    separate[i].FakeFrom(joined, size_t(i) * tokens * 512 * 2);
+                    separate[i].Resize({tokens, 512});
+                    projected[i] = &separate[i];
+                }
+            }
+        } else grouped = false;
+        if (!grouped) for (int l = 0; l < 3; ++l) {
+            LinearWithActivationQuant(main, "mtp." + std::to_string(l) + ".attn.wkv.weight", separate[l]);
+            projected[l] = &separate[l];
+        }
+        return FastllmCudaDsparkContextStore(projected, norms, rings, false, batch, rows, positions,
+            rms_norm_eps, qk_rope_head_dim, rope_base, rope_factor, rope_scaling_beta_fast, rope_scaling_beta_slow);
+    }
+#endif
+
+#ifdef USE_CUDA
+    static void TransferDsparkWindows(DeepSeekV41DsparkState &storage,
+            const std::vector<DeepSeekV41DsparkState *> &requests, size_t bytes, bool scatter) {
+        const size_t layers = storage.layers.size();
+        if (requests.size() > 1 && layers == 3 && bytes && bytes % 16 == 0) {
+            std::vector<void *> rings(requests.size() * layers);
+            void *packed[3];
+            for (size_t l = 0; l < layers; ++l) {
+                packed[l] = storage.layers[l].windowKV.cudaData;
+                for (size_t b = 0; b < requests.size(); ++b)
+                    rings[b * layers + l] = requests[b]->layers[l].windowKV.cudaData;
+            }
+            FastllmCudaDsparkTransferWindows(rings.data(), packed, int(requests.size()), bytes, scatter);
+            return;
+        }
+        for (size_t l = 0; l < layers; ++l) for (size_t b = 0; b < requests.size(); ++b) {
+            auto *packed = static_cast<char *>(storage.layers[l].windowKV.cudaData) + b * bytes;
+            void *own = requests[b]->layers[l].windowKV.cudaData;
+            FastllmCudaCopyFromDeviceToDevice(scatter ? own : packed, scatter ? packed : own, bytes);
+        }
+    }
+#endif
+
+    bool DeepSeekV41Model::DsparkAdvanceBatch(const std::vector<DeepSeekV41Segment> &segments) {
+        v41DsparkContextReady.reset();
+#ifdef USE_CUDA
+        if (segments.empty() || (segments.size() == 1 && !v41DsparkTpDevices.empty()) || !DsDraftGraphEnabled()) return false;
+        const int batch = segments.size(), rows = segments.front().seqlen;
+        if (rows <= 0 || uint64_t(batch) * rows > INT_MAX) return false;
+        const auto *first = segments.front().spec;
+        if (!first) return false;
+        const bool packed = first->packedMainOwner != nullptr;
+        if (!packed && (!first->commitGroup || first->mainHidden.empty() ||
+            first->mainHidden.size() != v41DsparkTargetLayerIds.size())) return false;
+        const int width = int(v41DsparkTargetLayerIds.size()) * embed_dim;
+        const auto &devices = packed ? first->packedMainHidden.dataDeviceIds : first->mainHidden.front().dataDeviceIds;
+        if (!v41DsparkTpDevices.empty() && (devices.empty() || devices.front() != v41DsparkTpDevices.front())) return false;
+        if (devices.size() != 1) return false;
+        for (int b = 0; b < batch; ++b) {
+            const auto &s = segments[b];
+            const auto *x = s.spec;
+            if (!x || x->earlyContext || x->packedMainOwner != first->packedMainOwner ||
+                x->commitGroup != first->commitGroup || x->mainHiddenStartPos >= 0 ||
+                s.seqlen != rows || s.offset != b * rows || x->acceptedDrafts < 0 || x->acceptedDrafts >= rows ||
+                !s.state || !s.state->dspark || s.state->dspark->disabled ||
+                s.state->dspark->layers.size() != size_t(v41DsparkLayers) ||
+                x->mainHidden.size() != first->mainHidden.size()) return false;
+            if (packed) {
+                const auto &h = x->packedMainHidden;
+                if (!x->targetRowsReady || h.dataDevice != CUDA || h.dataType != BFLOAT16 || !h.cudaData ||
+                    h.multiDeviceData || h.dataDeviceIds != devices || h.dims != std::vector<int>{1, rows, width} ||
+                    h.strides.size() != 3 || h.strides[1] != uint64_t(width) || h.strides[2] != 1 ||
+                    (const char *)h.cudaData != (const char *)first->packedMainHidden.cudaData +
+                        size_t(b) * rows * width * sizeof(uint16_t)) return false;
+            }
+            for (size_t l = 0; l < x->mainHidden.size(); ++l) {
+                const auto &h = x->mainHidden[l];
+                const auto &base = first->mainHidden[l];
+                if (h.dataDevice != CUDA || h.dataType != BFLOAT16 || !h.cudaData || h.multiDeviceData ||
+                    h.dataDeviceIds != devices || h.dims.size() != 3 ||
+                    h.dims[0] != 1 || h.dims[1] != rows || h.dims[2] != embed_dim ||
+                    h.strides.size() != 3 || h.strides[1] != uint64_t(embed_dim) || h.strides[2] != 1 ||
+                    (const char *)h.cudaData != (const char *)base.cudaData + size_t(b) * rows * embed_dim * 2)
+                    return false;
+            }
+            for (const auto &layer : s.state->dspark->layers) {
+                const auto &window = layer.windowKV;
+                if (window.dataDevice != CUDA || window.dataType != BFLOAT16 || !window.cudaData ||
+                    window.multiDeviceData || window.dataDeviceIds != devices || window.dims.size() != 3 ||
+                    window.dims[0] != 1 || window.dims[1] != window_size || window.dims[2] != head_dim_full)
+                    return false;
+            }
+        }
+        std::unique_lock<std::mutex> lock(v41CudaGraphMutex, std::try_to_lock);
+        if (!lock.owns_lock()) return false;
+        ApplyDsparkDevice(true);
+        auto storage = GetDsparkBatch(batch, devices.front());
+        // Only the regular verifier capacity and one transient context shape
+        // are retained. Accepted lengths are metadata, not graph cache keys.
+        if (!storage->contextWorkspaces.count(rows)) {
+            for (auto it = storage->contextWorkspaces.begin(); it != storage->contextWorkspaces.end();) {
+                if (it->first == v41DsparkTokens + 1) ++it;
+                else it = storage->contextWorkspaces.erase(it);
+            }
+        }
+        auto &owned = storage->contextWorkspaces[rows];
+        if (!owned) { owned = std::make_shared<DeepSeekV41DsparkWorkspace>(); owned->devices = devices; }
+        auto &context = *owned;
+        std::vector<Data> views(first->mainHidden.size());
+        std::vector<const Data *> inputs;
+        inputs.reserve(views.size());
+        for (size_t l = 0; l < views.size(); ++l) {
+            views[l].FakeFrom(first->mainHidden[l], 0);
+            views[l].Resize({1, batch * rows, embed_dim});
+            inputs.push_back(&views[l]);
+        }
+        if (packed) {
+            auto &input = context.input;
+            input.dataType = BFLOAT16;
+            input.UpdateUnitSize();
+            input.Resize({1, batch * rows, width});
+            input.ToDevice(CUDA, devices, false);
+            input.Allocate(false);
+            const size_t bytes = size_t(batch) * rows * width * sizeof(uint16_t);
+            if (!FastllmCudaMemcpy2DDeviceToDeviceAsyncCurrentThread(input.cudaData, bytes,
+                    first->packedMainHidden.cudaData, bytes, bytes, 1)) return false;
+        } else if (!FastllmCudaNaiveDraftConcat(inputs, batch * rows, context.input)) return false;
+        std::vector<int> metadata(2 * batch);
+        storage->contextRequests.clear();
+        storage->contextRequests.reserve(batch);
+        for (int b = 0; b < batch; ++b) {
+            metadata[b] = segments[b].startPos;
+            metadata[batch + b] = segments[b].spec->acceptedDrafts + 1;
+            storage->contextRequests.push_back(segments[b].state->dspark.get());
+        }
+        auto &position = context.position;
+        position.dataType = INT32; position.UpdateUnitSize(); position.Resize({2 * batch});
+        position.ToDevice(CUDA, devices, false); position.Allocate();
+        FastllmCudaCopyFromHostToDevice(position.cudaData, metadata.data(), metadata.size() * sizeof(int));
+        const size_t bytes = size_t(window_size) * head_dim_full * 2;
+        TransferDsparkWindows(*storage, storage->contextRequests, bytes, false);
+        auto body = [&] {
+            Data projected, main;
+            LinearWithActivationQuant(context.input, "mtp.0.main_proj.weight", projected);
+            DsRMSNormBF16(projected, weight["mtp.0.main_norm.weight"], rms_norm_eps, main);
+            main.Reshape({1, batch * rows, embed_dim});
+            DsRopeParams rope = {qk_rope_head_dim, rope_base, 0, rope_factor, rope_scaling_beta_fast, rope_scaling_beta_slow};
+            const auto *positions = (const int *)position.cudaData;
+            if (DsparkProjectContext(main, *storage, batch, rows, positions)) return;
+            for (int l = 0; l < v41DsparkLayers; ++l) {
+                const std::string prefix = "mtp." + std::to_string(l);
+                Data kv;
+                LinearWithActivationQuant(main, prefix + ".attn.wkv.weight", kv);
+                DsRMSNormBF16(kv, weight[prefix + ".attn.kv_norm.weight"], rms_norm_eps, kv);
+                kv.Reshape({batch, rows, head_dim_full});
+                for (int b = 0; b < batch; ++b) {
+                    Data view; view.FakeFrom(kv, size_t(b) * rows * head_dim_full * 2);
+                    view.Resize({1, rows, head_dim_full});
+                    DsRotaryQuant(view, rope, 0, 1, false, 1, 32, -1, positions + b);
+                }
+                AssertInFastLLM(FastllmCudaDeepSeekV41WindowStoreBatchPrefix(kv,
+                    storage->layers[l].windowKV, window_size, positions, positions + batch),
+                    "DeepSeekV41 DSpark batched context store failed.");
+            }
+        };
+        if (!DsRunDraftGraph(context, body)) body();
+        for (int b = 0; b < batch; ++b) {
+            auto &state = *storage->contextRequests[b];
+            if (state.committed != metadata[b]) state.filled = 0;
+            state.ClearProposal();
+            state.committed = metadata[b] + metadata[batch + b];
+            state.filled = std::min(window_size, state.filled + metadata[batch + b]);
+        }
+        TransferDsparkWindows(*storage, storage->contextRequests, bytes, true);
+        // The immediately following draft may consume this same slot without
+        // copying all request windows back in. Private copies preserve fallback
+        // and regrouping correctness; q remains request-owned until verified.
+        v41DsparkContextReady = storage;
+        return true;
+#else
+        return false;
+#endif
+    }
+
     void DeepSeekV41Model::DsparkAdvance(DeepSeekV41RequestState &state, DeepSeekV41SpecScratch &scratch,
-                                         int startPos, int committed, int anchorToken, const GenerationConfig &config) {
+                                         int startPos, int committed) {
         if (scratch.mainHiddenStartPos >= 0) {
             startPos = scratch.mainHiddenStartPos;
         }
         auto dsparkPtr = GetOrCreateDsparkState(state, startPos);
         DeepSeekV41DsparkState &dspark = *dsparkPtr;
-        dspark.drafts.clear();
-        dspark.confidence.clear();
-        dspark.sampledProposal = false;
-        dspark.proposalTokens.clear();
-        dspark.anchor = -1;
-        dspark.anchorPos = -1;
+        dspark.ClearProposal();
         if (dspark.disabled) {
             return;
         }
         const int rows = committed - startPos;
-        if (rows <= 0 || (int)scratch.mainHidden.size() != (int)v41DsparkTargetLayerIds.size()) {
+#ifdef USE_CUDA
+        if (scratch.deviceDecision && dspark.workspace && scratch.acceptedDrafts >= 0) {
+            auto &w = *dspark.workspace;
+            const bool full = rows == int(scratch.draftTokens.size()) + 1;
+            w.fullStreak = full ? std::min(2,w.fullStreak + 1) : 0;
+            w.reusableDraftAt = scratch.earlyDraft && full ? committed : -1;
+            w.reusableDraftAnchor = scratch.tokens[scratch.acceptedDrafts];
+            dspark.workspace->nextMetadataAt = committed;
+            dspark.workspace->nextMetadataAnchor = scratch.tokens[scratch.acceptedDrafts];
+        }
+        if (scratch.earlyContext && rows == int(scratch.draftTokens.size()) + 1) {
+            dspark.committed = committed;
+            dspark.filled = std::min(dspark.filled + rows, window_size);
+            return;
+        }
+#endif
+        const bool packed = scratch.packedMainHidden.dims.size() == 3;
+        if (rows <= 0 || (packed ? rows > scratch.packedMainHidden.dims[1] :
+                scratch.mainHidden.size() != v41DsparkTargetLayerIds.size())) {
             dspark.disabled = true;
             return;
         }
@@ -2105,7 +2936,7 @@ namespace fastllm {
         // Full verification joins every rank before sampling, and prefix
         // commit joins its worker streams before returning. The target's
         // hidden states are ready; do not also wait for cache admissions.
-        ApplyDsparkDevice(bool(scratch.commitKV));
+        ApplyDsparkDevice(scratch.targetRowsReady || bool(scratch.commitKV));
 
         // 1) main_x = main_norm(main_proj(cat(mean_hc(h_37), mean_hc(h_38), mean_hc(h_39))))
         Data combined, tmp;
@@ -2127,8 +2958,56 @@ namespace fastllm {
 #endif
             inputs.push_back(hidden);
         }
+        DeepSeekV41DsparkWorkspace *contextState = nullptr;
 #ifdef USE_CUDA
-        const bool joinedOnDevice = FastllmCudaNaiveDraftConcat(inputs, rows, combined);
+        std::unique_lock<std::mutex> contextLock(v41CudaGraphMutex, std::defer_lock);
+        std::vector<void*> caches;
+        bool cacheReady = true;
+        for (auto &layer : dspark.layers) {
+            caches.push_back(layer.windowKV.cudaData);
+            cacheReady &= layer.windowKV.dataDevice == DataDevice::CUDA && layer.windowKV.cudaData;
+        }
+        if (DsDraftGraphEnabled() && rows <= v41DsparkBlockSize + 1 && cacheReady &&
+            (packed || (!inputs.empty() && inputs.front()->dataDevice == DataDevice::CUDA)) && contextLock.try_lock()) {
+            auto &slot = dspark.contextWorkspaces[rows];
+            const std::vector<int> devices{v41DsparkTpDevices.empty() ? FastllmCudaGetDevice() : v41DsparkTpDevices.front()};
+            if (slot && (slot->devices != devices || slot->cachePointers != caches)) slot.reset();
+            if (!slot) {
+                slot = std::make_shared<DeepSeekV41DsparkWorkspace>();
+                slot->devices = devices; slot->cachePointers = caches;
+            }
+            if (!slot->disabled) {
+                contextState = slot.get();
+                Data &position = contextState->position;
+                if (position.dims.empty()) {
+                    position.dataType = DataType::INT32; position.UpdateUnitSize(); position.Resize({2});
+                    position.ToDevice(DataDevice::CUDA, devices, false); position.Allocate();
+                }
+                int metadata[] = {startPos, rows};
+                FastllmCudaCopyFromHostToDevice(position.cudaData, metadata, sizeof(metadata));
+            }
+        }
+#endif
+#ifdef USE_CUDA
+        // Keep the input address captured by the context graph stable across requests.
+        // Gathering directly also avoids a second device copy of all accepted rows.
+        bool joinedOnDevice = packed;
+        if (packed) {
+            Data &source = scratch.packedMainHidden;
+            const int width = source.dims.back();
+            if (contextState) {
+                Data &input = contextState->input;
+                input.dataType = BFLOAT16; input.UpdateUnitSize(); input.Resize({1, rows, width});
+                input.ToDevice(CUDA, source.dataDeviceIds, false); input.Allocate(false);
+                const size_t bytes = size_t(rows) * width * sizeof(uint16_t);
+                AssertInFastLLM(FastllmCudaMemcpy2DDeviceToDeviceAsyncCurrentThread(
+                    input.cudaData, bytes, source.cudaData, bytes, bytes, 1), "draft graph input copy failed");
+            } else {
+                combined.FakeFrom(source, 0); combined.Resize({1, rows, width});
+            }
+        } else {
+            joinedOnDevice = FastllmCudaNaiveDraftConcat(inputs, rows, contextState ? contextState->input : combined);
+        }
 #else
         const bool joinedOnDevice = false;
 #endif
@@ -2147,34 +3026,8 @@ namespace fastllm {
                 combined.CopyFrom(tmp);
             }
         }
-        DeepSeekV41DsparkWorkspace *contextState = nullptr;
 #ifdef USE_CUDA
-        std::unique_lock<std::mutex> contextLock(v41CudaGraphMutex, std::defer_lock);
-        std::vector<void*> caches;
-        bool cacheReady = true;
-        for (auto &layer : dspark.layers) {
-            caches.push_back(layer.windowKV.cudaData);
-            cacheReady &= layer.windowKV.dataDevice == DataDevice::CUDA && layer.windowKV.cudaData;
-        }
-        if (DsDraftGraphEnabled() && rows <= v41DsparkBlockSize + 1 && cacheReady &&
-            combined.dataDevice == DataDevice::CUDA && contextLock.try_lock()) {
-            auto &slot = dspark.contextWorkspaces[rows];
-            const std::vector<int> devices{v41DsparkTpDevices.empty() ? FastllmCudaGetDevice() : v41DsparkTpDevices.front()};
-            if (slot && (slot->devices != devices || slot->cachePointers != caches)) slot.reset();
-            if (!slot) {
-                slot = std::make_shared<DeepSeekV41DsparkWorkspace>();
-                slot->devices = devices; slot->cachePointers = caches;
-            }
-            if (!slot->disabled) {
-                contextState = slot.get(); contextState->input.CopyFrom(combined);
-                Data &position = contextState->position;
-                if (position.dims.empty()) {
-                    position.dataType = DataType::INT32; position.UpdateUnitSize(); position.Resize({1});
-                    position.ToDevice(DataDevice::CUDA, devices, false); position.Allocate();
-                }
-                FastllmCudaCopyFromHostToDevice(position.cudaData, &startPos, sizeof(int));
-            }
-        }
+        if (contextState && !joinedOnDevice) contextState->input.CopyFrom(combined);
 #endif
         auto contextBody = [&]() {
             Data &contextInput = contextState ? contextState->input : combined;
@@ -2187,6 +3040,9 @@ namespace fastllm {
             DsRMSNormBF16(mainProj, weight[stage0 + ".main_norm.weight"], rms_norm_eps, mainX);
             mainX.Reshape({1, rows, embed_dim});
 
+#ifdef USE_CUDA
+            if (DsparkProjectContext(mainX, dspark, 1, rows, devicePosition)) return;
+#endif
             // 2) 每个草稿层用自己的 wkv / kv_norm 把 main_x 写进滑窗环形缓冲
             DsRopeParams windowRope = {qk_rope_head_dim, rope_base, 0, rope_factor,
                                        rope_scaling_beta_fast, rope_scaling_beta_slow};
@@ -2199,15 +3055,15 @@ namespace fastllm {
                 DsRotaryQuant(kv, windowRope, startPos, 1, false, 1, 32, -1, devicePosition);
 #ifdef USE_CUDA
                 if (devicePosition) {
-                    AssertInFastLLM(FastllmCudaDeepSeekV41WindowStorePosition(kv, dspark.layers[stage].windowKV,
-                        startPos, window_size, devicePosition), "DeepSeekV41 DSpark dynamic window store failed.");
+                    AssertInFastLLM(FastllmCudaDeepSeekV41WindowStoreBatchPrefix(kv, dspark.layers[stage].windowKV,
+                        window_size, devicePosition, devicePosition + 1), "DeepSeekV41 DSpark dynamic window store failed.");
                 } else
 #endif
                 DsWindowStore(kv, dspark.layers[stage].windowKV, startPos, window_size);
             }
         };
 #ifdef USE_CUDA
-        if (!contextState || !DsRunDraftGraph(*contextState, contextBody)) contextBody();
+        if (!contextState || !DsRunDraftGraph(*contextState, contextBody, scratch.targetRowsReady || bool(scratch.commitKV))) contextBody();
         if (contextLock.owns_lock()) contextLock.unlock();
 #else
         contextBody();
@@ -2216,45 +3072,177 @@ namespace fastllm {
         dspark.filled = std::min(dspark.filled + rows, window_size);
         const double mainMs = DsElapsed(advanceStart);
 
-        // 3) 生成下一轮的候选
-        if (anchorToken < 0 || dspark.committed <= 0) {
-            // prefill 分块的中间结果不是真正的下一个 token，这一轮只更新滑窗
-            if (DsProfiler().On()) {
-                DsProfiler().AddMainOnly(mainMs);
-            }
-            return;
-        }
-        std::vector<int> tokens;
-        std::vector<float> confidence;
-        DsDraftTimingSlot().Reset();
-        const double draftStart = DsTick();
-        DsparkRunDraft(dspark, anchorToken, tokens, confidence, DsparkDraftConfig(config, scratch, anchorToken));
-        const double draftMs = DsElapsed(draftStart);
-        if (DsProfiler().On()) {
-            DsProfiler().AddDraft(mainMs + draftMs, mainMs, DsDraftTimingSlot());
-        }
-        if (tokens.empty()) {
-            return;
-        }
-        dspark.drafts = tokens;
-        dspark.proposalTokens = tokens;
-        dspark.confidence = confidence;
-        dspark.anchor = anchorToken;
-        dspark.anchorPos = dspark.committed;
+        if (DsProfiler().On()) DsProfiler().AddContext(mainMs);
     }
 
-    void DeepSeekV41Model::DsparkRunDraft(DeepSeekV41DsparkState &dspark, int anchorToken,
-                                          std::vector<int> &tokens, std::vector<float> &confidence,
-                                          const GenerationConfig &config) {
+    void DeepSeekV41Model::DsparkGenerateDrafts(const std::vector<DeepSeekV41DsparkState*> &states,
+            const std::vector<int> &anchors, const std::vector<GenerationConfig> &configs) {
+        auto contextReady = std::move(v41DsparkContextReady);
+        AssertInFastLLM(states.size() == anchors.size() && states.size() == configs.size(),
+                       "DeepSeekV41 DSpark: mismatched draft requests.");
+        // Constraints maintain per-request text state; the existing sampler handles those.
+        auto compatible = [&](int a, int b) {
+            const auto &x = configs[a]; const auto &y = configs[b];
+            return !x.tool_call_name_constraint_enabled && !x.tool_call_parameter_name_constraint_enabled &&
+                !y.tool_call_name_constraint_enabled && !y.tool_call_parameter_name_constraint_enabled &&
+                x.top_k == y.top_k && x.top_p == y.top_p && x.temperature == y.temperature;
+        };
+        std::vector<std::vector<int>> groups;
+        for (int i = 0; i < int(states.size()); ++i) {
+            if (!states[i] || states[i]->disabled || anchors[i] < 0 ||
+                std::min({states[i]->filled, window_size, states[i]->committed}) <= 0) continue;
+            auto group = std::find_if(groups.begin(), groups.end(), [&](const auto &g) { return compatible(g.front(), i); });
+            if (group == groups.end()) groups.push_back({i}); else group->push_back(i);
+        }
+        auto publish = [&](int request, const std::vector<int> &tokens, const std::vector<float> &confidence) {
+            if (tokens.empty()) return;
+            auto &state = *states[request];
+            state.drafts = state.proposalTokens = tokens;
+            state.confidence = confidence;
+            state.anchor = anchors[request]; state.anchorPos = state.committed;
+        };
+        for (const auto &group : groups) {
+            DsDraftTimingSlot().Reset();
+            const double begin = DsTick();
+            bool completed = false;
+#ifdef USE_CUDA
+            const bool batchGreedyTp = group.size() > 1 && v41DsparkTpDevices.size() > 1 && configs[group.front()].top_k <= 1;
+            if ((v41DsparkTpDevices.empty() || batchGreedyTp) && DsDraftGraphEnabled() && compatible(group.front(), group.front())) {
+                ApplyDsparkDevice();
+                const int batch = int(group.size()), device = FastllmCudaGetDevice();
+                const std::vector<int> devices{device};
+                bool local = true;
+                for (int request : group) {
+                    local &= int(states[request]->layers.size()) == v41DsparkLayers;
+                    for (const auto &layer : states[request]->layers)
+                        local &= layer.windowKV.dataType == DataType::BFLOAT16 &&
+                            layer.windowKV.dataDevice == DataDevice::CUDA && layer.windowKV.cudaData &&
+                            layer.windowKV.dataDeviceIds == devices && !layer.windowKV.multiDeviceData;
+                }
+                if (local) {
+                    auto slot = GetDsparkBatch(batch, device);
+                    // Single-request graphs can hold a pending proposal. Keep their
+                    // lifetime independent from the temporary multi-request slot.
+                    if (!batchGreedyTp) for (int request : group) states[request]->workspace.reset();
+                    auto &storage = *slot;
+                    bool reuseContext = contextReady == slot && storage.contextRequests.size() == group.size();
+                    for (size_t b = 0; reuseContext && b < group.size(); ++b)
+                        reuseContext = storage.contextRequests[b] == states[group[b]];
+                    if (!reuseContext) {
+                        std::vector<DeepSeekV41DsparkState *> requests;
+                        for (int request : group) requests.push_back(states[request]);
+                        TransferDsparkWindows(storage, requests, size_t(window_size) * head_dim_full * sizeof(uint16_t), false);
+                    }
+                    std::vector<int> positions, batchAnchors, valid;
+                    for (int request : group) {
+                        positions.push_back(states[request]->committed);
+                        batchAnchors.push_back(anchors[request]);
+                        valid.push_back(std::min({states[request]->filled, window_size, states[request]->committed}));
+                    }
+                    std::vector<int> tokens;
+                    std::vector<float> confidence;
+                    storage.batchProposal.reset();
+                    // A partial batch uses the ordinary producer and host handoff, including its
+                    // original stream join. Only a full owner set can consume the device snapshot.
+                    const bool deviceHandoff = batchGreedyTp && batch == v41AttentionDP &&
+                        executionMode == ExecutionMode::Gpu && v41DsparkTokens + 1 == FastllmV41OwnerVerifyRows;
+                    completed = DsparkRunDraft(storage, positions, batchAnchors, valid,
+                                               tokens, confidence, configs[group.front()], deviceHandoff);
+                    if (completed && storage.batchProposal) {
+                        for (int b = 0; b < batch; ++b) {
+                            auto &state = *states[group[b]];
+                            state.batchProposal = storage.batchProposal;
+                            state.proposalRow = b;
+                            state.sampledProposal = false;
+                            state.anchor = anchors[group[b]];
+                            state.anchorPos = state.committed;
+                        }
+                        storage.batchProposal.reset();
+                    } else if (completed) {
+                        const int block = v41DsparkBlockSize;
+                        AssertInFastLLM(tokens.size() == size_t(batch) * block && confidence.size() == tokens.size(),
+                                       "DeepSeekV41 DSpark: invalid batched proposal shape.");
+                        for (int b = 0; b < batch; ++b) {
+                            auto &state = *states[group[b]];
+                            state.sampledProposal = storage.sampledProposal;
+                            if (state.sampledProposal) {
+                                // Each request owns q until its next verification, even if a
+                                // different batch reuses this graph or the request changes slots.
+                                auto &prob = state.proposalProbs;
+                                prob.dataType = DataType::FLOAT32; prob.UpdateUnitSize();
+                                prob.Resize({block, storage.proposalProbs.dims.back()});
+                                prob.ToDevice(DataDevice::CUDA, devices, false); prob.Allocate();
+                                FastllmCudaCopyFromDeviceToDevice(prob.cudaData,
+                                    (char*)storage.proposalProbs.cudaData + b * prob.GetBytes(), prob.GetBytes());
+                            }
+                            publish(group[b], std::vector<int>(tokens.begin() + b * block, tokens.begin() + (b + 1) * block),
+                                std::vector<float>(confidence.begin() + b * block, confidence.begin() + (b + 1) * block));
+                        }
+                    }
+                }
+            }
+#endif
+            if (completed) {
+                if (DsProfiler().On()) DsProfiler().AddDraft(DsElapsed(begin), DsDraftTimingSlot());
+                continue;
+            }
+            for (int request : group) {
+                DsDraftTimingSlot().Reset();
+                const double requestBegin = DsTick();
+                auto &state = *states[request];
+                const int valid = std::min({state.filled, window_size, state.committed});
+                std::vector<int> tokens;
+                std::vector<float> confidence;
+                DsparkRunDraft(state, {state.committed}, {anchors[request]}, {valid},
+                               tokens, confidence, configs[request], states.size() == 1);
+                publish(request, tokens, confidence);
+                if (DsProfiler().On()) DsProfiler().AddDraft(DsElapsed(requestBegin), DsDraftTimingSlot());
+            }
+        }
+    }
+
+    bool DeepSeekV41Model::DsparkRunDraft(DeepSeekV41DsparkState &dspark,
+            const std::vector<int> &positions, const std::vector<int> &anchors,
+            const std::vector<int> &validRows, std::vector<int> &tokens,
+            std::vector<float> &confidence, const GenerationConfig &config, bool deferGreedy) {
         tokens.clear();
         confidence.clear();
         const int block = v41DsparkBlockSize;
-        const int startPos = dspark.committed;    // 草稿的 RoPE 位置从 committed 开始
-        const int valid = std::min(std::min(dspark.filled, window_size), startPos);
-        if (block <= 0 || valid <= 0) {
-            return;
-        }
+        // Kernels use signed row/token indices. This is an indexing-capacity
+        // guard, independent of concurrency, draft length and physical tiles.
+        if (block <= 0 || block > INT_MAX - window_size || positions.empty() || anchors.size() != positions.size() ||
+            validRows.size() != positions.size() ||
+            positions.size() > size_t(INT_MAX) / (uint64_t(block) + 1) ||
+            std::any_of(validRows.begin(), validRows.end(), [](int n) { return n <= 0; })) return false;
+        const int batch = int(positions.size()), rows = batch * block;
+        int anchorToken = anchors.front();
+        const int startPos = positions.front();    // 草稿的 RoPE 位置从 committed 开始
+        const int valid = validRows.front();
         DsparkBuildMoeWeights();
+#ifdef USE_CUDA
+        auto cached = dspark.workspace;
+        if (deferGreedy && batch == 1 && validRows.front() == window_size && cached &&
+            cached->reusableDraftAt == startPos && cached->reusableDraftAnchor == anchorToken) {
+            // Only this invocation can consume the preceding verified proposal.
+            // Its root stream already joins the context and all draft producers.
+            ApplyDsparkDevice(true);
+            cached->reusableDraftAt = cached->nextMetadataAt = -1;
+            if (cached->QueueProposal(block)) {
+                dspark.anchor = anchorToken; dspark.anchorPos = startPos;
+                return true;
+            }
+        }
+#endif
+#ifdef USE_CUDA
+        if (dspark.workspace) {
+            auto &w = *dspark.workspace;
+            if (w.pendingCount && w.mirrorStream) {
+                FastllmCudaSetDevice(w.devices.front());
+                FastllmCudaCurrentThreadStreamWaitEvent(w.proposalReady);
+            }
+            w.rootWinnerRecorded = false;
+        }
+#endif
         ApplyDsparkDevice();
         const int dim = embed_dim;
         const int headDim = head_dim_full;
@@ -2262,24 +3250,27 @@ namespace fastllm {
         DsRopeParams windowRope = {qk_rope_head_dim, rope_base, 0, rope_factor,
                                    rope_scaling_beta_fast, rope_scaling_beta_slow};
 
-        const int tableRows = window_size + block, width = valid + block - 1;
+        const int tableRows = window_size + block;
+        const int compactWidth = (batch == 1 ? valid : window_size) + block - 1;
+        int width = compactWidth;
         Data embedded, preMix, cmpIdxHost, cmpIdx;
         bool inputsPrepared = false;
         auto prepareInputs = [&]() {
             if (inputsPrepared) return;
             inputsPrepared = true;
             // ---- 输入：[anchor, noise, noise, ...] ----
-            std::vector<float> idValues((uint64_t)block, (float)v41DsparkNoiseTokenId);
-            idValues[0] = (float)anchorToken;
-            Data draftIds(DataType::FLOAT32, {1, block}, idValues);
+            std::vector<float> idValues((uint64_t)rows, (float)v41DsparkNoiseTokenId);
+            for (int b = 0; b < batch; ++b) idValues[b * block] = float(anchors[b]);
+            Data draftIds(DataType::FLOAT32, {batch, block}, idValues);
             DsparkEmbedInput(draftIds, embedded);
+            embedded.Reshape({batch, block, hc_mult, dim});
 
             {
-                std::vector<float> values((uint64_t)block * hc_mult, 0.0f);
-                for (int i = 0; i < block; i++) {
+                std::vector<float> values((uint64_t)rows * hc_mult, 0.0f);
+                for (int i = 0; i < rows; i++) {
                     values[(uint64_t)i * hc_mult] = 1.0f;
                 }
-                preMix.CopyFrom(Data(DataType::FLOAT32, {1, block, hc_mult}, values));
+                preMix.CopyFrom(Data(DataType::FLOAT32, {batch, block, hc_mult}, values));
             }
 
             // ---- 稀疏注意力的 gather 表下标 ----
@@ -2287,11 +3278,11 @@ namespace fastllm {
             // 是全连接（官方 topk_idxs 对每个 query 给出同一张表）。这里把 windowSize 设为 1、
             // startPos 设为 0，让"滑窗"部分只贡献 query 自己那一行，其余位置（环形缓冲里
             // 有效的行 + 块内其它草稿行）通过 compressedKV / cmpIdx 的任意 gather 提供。
-            std::vector<int32_t> idxValues((uint64_t)block * width, -1);
-            for (int i = 0; i < block; i++) {
-                int32_t *row = idxValues.data() + (uint64_t)i * width;
+            std::vector<int32_t> idxValues((uint64_t)rows * width, -1);
+            for (int b = 0; b < batch; ++b) for (int i = 0; i < block; i++) {
+                int32_t *row = idxValues.data() + (uint64_t)(b * block + i) * width;
                 int cursor = 0;
-                for (int p = startPos - valid; p < startPos; p++) {
+                for (int p = positions[b] - validRows[b]; p < positions[b]; p++) {
                     row[cursor++] = p % window_size;
                 }
                 for (int j = 0; j < block; j++) {
@@ -2301,7 +3292,7 @@ namespace fastllm {
                 }
             }
             cmpIdxHost.dataType = DataType::INT32;
-            cmpIdxHost.Resize({1, block, width});
+            cmpIdxHost.Resize({batch, block, width});
             cmpIdxHost.Allocate();
             memcpy(cmpIdxHost.cpuData, idxValues.data(), idxValues.size() * sizeof(int32_t));
             cmpIdx.CopyFrom(cmpIdxHost);
@@ -2336,7 +3327,7 @@ namespace fastllm {
             void *owner = nullptr;
             hybridDraft = !v41DsparkMoeWeights.empty();
             for (auto &table : v41DsparkMoeWeights) {
-                void *next = FastllmCudaNativeMoeGraphOwner(table.data(), int(table.size()), block);
+                void *next = FastllmCudaNativeMoeGraphOwner(table.data(), int(table.size()), rows);
                 hybridDraft &= next && (!owner || owner == next);
                 owner = next;
             }
@@ -2345,7 +3336,7 @@ namespace fastllm {
         // target verification. Add every child during eager warmup, then start
         // that worker only when the complete draft graph is replayed.
         if (!residentDraft && !hybridDraft &&
-                block <= 32 && DsDraftGraphEnabled() && GetCudaSharedExpert()) {
+                rows <= 32 && DsDraftGraphEnabled() && GetCudaSharedExpert()) {
             diskDraft = !v41DsparkMoeWeights.empty();
             for (const auto &table : v41DsparkMoeWeights)
                 diskDraft &= DiskMoeV41Graph::Supports(table);
@@ -2365,7 +3356,7 @@ namespace fastllm {
         auto prepareProposalProbs = [&](int device, int vocabulary) {
             FastllmCudaSetDevice(device);
             dspark.proposalProbs.ToDevice(DataDevice::CUDA, {device}, false);
-            dspark.proposalProbs.Resize({block, vocabulary});
+            dspark.proposalProbs.Resize({rows, vocabulary});
             dspark.proposalProbs.Allocate();
         };
         const bool graphMarkov = markovEmbedWeight.dims.size() == 2 && markovHeadWeight.dims.size() == 2 &&
@@ -2373,21 +3364,37 @@ namespace fastllm {
             markovHeadWeight.dims[1] == markovEmbedWeight.dims[1] &&
             markovEmbedWeight.dims[0] >= vocab && markovHeadWeight.dims[0] >= vocab &&
             anchorToken >= 0 && anchorToken < markovEmbedWeight.dims[0] &&
-            markovEmbedWeight.dataType == markovHeadWeight.dataType &&
             (markovEmbedWeight.dataType == DataType::BFLOAT16 ||
-             markovEmbedWeight.dataType == DataType::FLOAT16 || markovEmbedWeight.dataType == DataType::FLOAT32);
+             markovEmbedWeight.dataType == DataType::FLOAT16 || markovEmbedWeight.dataType == DataType::FLOAT32) &&
+            (markovHeadWeight.dataType == DataType::BFLOAT16 ||
+             markovHeadWeight.dataType == DataType::FLOAT16 || markovHeadWeight.dataType == DataType::FLOAT32);
         const bool graphEligible = graphMarkov && DsDraftGraphEnabled() &&
             fusedMarkovAllowed && (!randomDraft || sampledMarkov) &&
             (residentDraft || hybridDraft || diskDraft || v41DsparkTpDevices.size() > 1) &&
             !DsEnvFlag("FASTLLM_DSV41_DISABLE_CUDA_ROUTE") && !DsEnvFlag("FASTLLM_DISABLE_NCCL");
+        // On a short prompt, the growing history previously invalidated the
+        // graph at each acceptance. Keep indices in compact order and mask the
+        // unused suffix with -1 as in the regular multi-request gather.
+        const bool fixedPartialHistory = graphEligible && batch == 1 && valid < window_size &&
+            !randomDraft && v41DsparkTpDevices.size() > 1 && window_size == 128 && block == 5 &&
+            FastllmCudaRuntimeArch() == 103 && !DsEnvFlag("FASTLLM_DSV41_LEGACY_ATTN") &&
+            !DsEnvFlag("FASTLLM_DSV41_REFERENCE_MATH");
+        if (fixedPartialHistory) {
+            // The self row occupies one lane in the 64-candidate MMA tile.
+            // Pad only that tile, preserving its partial sums and tile count.
+            const int tiledWidth = ((compactWidth + 1 + 63) / 64) * 64 - 1;
+            width = std::min(tiledWidth, window_size + block - 1);
+        }
         if (graphEligible && randomDraft) prepareProposalProbs(FastllmCudaGetDevice(), vocab);
         const Data &embedding = weight["embed.weight"];
-        const bool deviceInputs = graphEligible && valid == window_size && embedding.dataType == DataType::BFLOAT16 &&
+        const bool deviceInputs = graphEligible && batch <= 65535 &&
+            std::all_of(validRows.begin(), validRows.end(), [&](int n) { return n == window_size; }) &&
+            embedding.dataType == DataType::BFLOAT16 &&
             embedding.dataDevice == DataDevice::CUDA && embedding.cudaData && !embedding.multiDeviceData &&
             !embedding.dataDeviceIds.empty() && embedding.dataDeviceIds.front() == graphDevices.front() &&
             embedding.dims.size() == 2 && embedding.dims[1] == dim &&
             embedding.strides.size() == 2 && embedding.strides[0] == dim && embedding.strides[1] == 1 &&
-            anchorToken >= 0 && anchorToken < embedding.dims[0] &&
+            std::all_of(anchors.begin(), anchors.end(), [&](int id) { return id >= 0 && id < embedding.dims[0]; }) &&
             v41DsparkNoiseTokenId >= 0 && v41DsparkNoiseTokenId < embedding.dims[0];
         if (!deviceInputs) {
             prepareInputs();
@@ -2424,6 +3431,12 @@ namespace fastllm {
             if (!dspark.workspace->disabled) {
                 graphState = dspark.workspace.get();
                 graphState->sharedExperts.resize(v41DsparkLayers);
+                if (deviceInputs && dim == 5120 && rows == 5 && getCudaInfos()->cudaArch == 1030) {
+                    auto &branch = graphState->hcBranch;
+                    if (!branch.stream) branch.stream = FastllmCudaStreamCreate();
+                    if (!branch.begin) branch.begin = FastllmCudaEventCreate();
+                    if (!branch.done) branch.done = FastllmCudaEventCreate();
+                }
                 auto upload = [&](Data &dst, DataType type, const std::vector<int> &dims, const void *data) {
                     if (dst.dims.empty()) {
                         dst.dataType = type; dst.UpdateUnitSize(); dst.Resize(dims);
@@ -2432,17 +3445,34 @@ namespace fastllm {
                     FastllmCudaCopyFromHostToDevice(dst.cudaData, const_cast<void*>(data), dst.GetBytes());
                 };
                 const int metadata[2] = {startPos, anchorToken};
-                upload(graphState->position, DataType::INT32, {deviceInputs ? 2 : 1}, metadata);
+                graphState->reusableDraftAt = -1;
+                if (deviceInputs && batch == 1 && graphState->position.cudaData && graphState->nextMetadataAt == startPos &&
+                    graphState->nextMetadataAnchor == anchorToken && graphState->verifyDecision.cudaData) {
+                    AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(graphState->position.cudaData,
+                        static_cast<const int *>(graphState->verifyDecision.cudaData) + 4, sizeof(metadata)),
+                        "DSpark device anchor handoff failed");
+                } else if (deviceInputs && batch > 1) {
+                    std::vector<int> packed = positions;
+                    packed.insert(packed.end(), anchors.begin(), anchors.end());
+                    upload(graphState->position, INT32, {2 * batch}, packed.data());
+                } else {
+                    upload(graphState->position, DataType::INT32, {deviceInputs ? 2 : batch},
+                           deviceInputs ? metadata : positions.data());
+                }
+                graphState->nextMetadataAt = -1;
                 if (!deviceInputs) {
                     graphState->input.CopyFrom(embedded);
                     upload(graphState->preMix, DataType::FLOAT32, preMix.dims, preMix.cpuData);
                     upload(graphState->indices, DataType::INT32, cmpIdxHost.dims, cmpIdxHost.cpuData);
                     if (graphState->markovTokens.dims.empty()) {
                         Data &d = graphState->markovTokens;
-                        d.dataType = DataType::INT32; d.UpdateUnitSize(); d.Resize({block + 1});
+                        d.dataType = DataType::INT32; d.UpdateUnitSize(); d.Resize({batch * (block + 1)});
                         d.ToDevice(DataDevice::CUDA, {graphDevices.front()}, false); d.Allocate();
                     }
-                    FastllmCudaCopyFromHostToDevice(graphState->markovTokens.cudaData, &anchorToken, sizeof(int));
+                    std::vector<int> initialTokens(batch * (block + 1), 0);
+                    for (int b = 0; b < batch; ++b) initialTokens[b * (block + 1)] = anchors[b];
+                    FastllmCudaCopyFromHostToDevice(graphState->markovTokens.cudaData, initialTokens.data(),
+                                                   initialTokens.size() * sizeof(int));
                 }
                 markovEmbedWeight.ToDevice(DataDevice::CUDA);
                 markovHeadWeight.ToDevice(DataDevice::CUDA);
@@ -2463,12 +3493,27 @@ namespace fastllm {
             graphState->disabled = true; graphState = nullptr;
         }
 #endif
+#ifdef USE_CUDA
+        if (!graphState && fixedPartialHistory) {
+            width = compactWidth;
+            inputsPrepared = false;
+        }
+#endif
+        if (batch > 1 && !graphState) return false;
         if (!graphState) prepareInputs();
         Data eagerLogits;
         Data &logits = graphState ? graphState->logits : eagerLogits;
         Data &headHidden = graphState ? graphState->headHidden : eagerHeadHidden;
         Data &normed = graphState ? graphState->normalized : eagerNormed;
         Data &markovAll = graphState ? graphState->markovEmbeds : eagerMarkov;
+        auto projectConfidence = [&](Data &output) {
+            Data hiddenFloat, markovFloat, features;
+            ToDataType(headHidden, hiddenFloat, DataType::FLOAT32);
+            ToDataType(markovAll, markovFloat, DataType::FLOAT32);
+            Cat(hiddenFloat, markovFloat, -1, features);
+            Linear(features, *confidenceWeight, Data(), output);
+            ToDataType(output, DataType::FLOAT32);
+        };
         auto backbone = [&]() {
 #ifdef USE_CUDA
             if (graphState && graphState->deviceInputs) {
@@ -2502,7 +3547,17 @@ namespace fastllm {
                     quantizedLinearNames.count(pre + ".attn.wq_a.weight") &&
                     quantizedLinearNames.count(pre + ".attn.wkv.weight") &&
                     quantizedLinearNames.count(pre + ".attn.wq_b.weight");
-                const bool inputQuantized = DsHcMixPreNorm(*curHidden, layerPreMix, weight[pre + ".hc_attn_fn"],
+                bool forked = false;
+#ifdef USE_CUDA
+                if (graphState && graphState->hcBranch.stream && graphState->hcBranch.begin &&
+                    graphState->hcBranch.done && quantizeInput && DsFusedHcEnabled()) {
+                    forked = FastllmCudaDsparkHcFork(*curHidden, layerPreMix, weight[pre + ".hc_attn_fn"],
+                        weight[pre + ".hc_attn_scale"], weight[pre + ".hc_attn_base"],
+                        weight[pre + ".attn_norm.weight"], hc_sinkhorn_iters, hc_eps, rms_norm_eps,
+                        attnPre, attnPost, attnComb, attnInput, &attnQuant, graphState->hcBranch);
+                }
+#endif
+                const bool inputQuantized = forked || DsHcMixPreNorm(*curHidden, layerPreMix, weight[pre + ".hc_attn_fn"],
                     weight[pre + ".hc_attn_scale"], weight[pre + ".hc_attn_base"],
                     weight[pre + ".attn_norm.weight"], hc_mult, hc_sinkhorn_iters, hc_eps, rms_norm_eps,
                     attnPre, attnPost, attnComb, x, attnInput, quantizeInput ? &attnQuant : nullptr);
@@ -2515,7 +3570,10 @@ namespace fastllm {
                 }
                 bool parallelAttention = false;
 #ifdef USE_CUDA
-                if (graphState && graphState->devices.size() > 1 && qkvPrepared && graphState->deviceInputs) {
+                const bool ownerAttention = qkvPrepared && block == 5 && width == 132 &&
+                    num_attention_heads == 64 && FastllmCudaRuntimeArch() == 103 &&
+                    !DsEnvFlag("FASTLLM_DSV41_REFERENCE_MATH") && !DsEnvFlag("FASTLLM_DSV41_LEGACY_ATTN");
+                if (!ownerAttention && graphState && graphState->devices.size() > 1 && qkvPrepared && graphState->deviceInputs) {
                     parallelAttention = DsParallelAttention(
                         graphState->devices, qQuant, kv, dspark.layers[stage].windowKV, attentionIndices,
                         graphState->position, weight[pre + ".attn.wq_b.weight"],
@@ -2529,12 +3587,12 @@ namespace fastllm {
                 if (!parallelAttention) {
                     LinearWithActivationQuant(qkvPrepared ? qQuant : qNorm, pre + ".attn.wq_b.weight", q,
                                               false, nullptr, qkvPrepared);
-                    q.Reshape({1, block, num_attention_heads, headDim});
+                    q.Reshape({batch, block, num_attention_heads, headDim});
                     if (!qkvPrepared) {
                         LinearWithActivationQuant(attnInput, pre + ".attn.wkv.weight", kv);
                         DsRMSNormBF16(kv, weight[pre + ".attn.kv_norm.weight"], rms_norm_eps, kv);
                     }
-                    kv.Reshape({1, block, headDim});
+                    kv.Reshape({batch, block, headDim});
                     bool rotaryPrepared = false;
 #ifdef USE_CUDA
                     rotaryPrepared = FastllmCudaDeepSeekV41DraftRotaryTable(
@@ -2542,22 +3600,45 @@ namespace fastllm {
                         windowRope.originalSeqLen, windowRope.factor, windowRope.betaFast,
                         windowRope.betaSlow, devicePosition, table);
 #endif
+                    auto rotate = [&](Data &data, bool inverse, int quantMode) {
+                        if (batch == 1) {
+                            DsRotaryQuant(data, windowRope, startPos, 1, inverse, quantMode, 32, -1, devicePosition);
+                        } else {
+#ifdef USE_CUDA
+                            if (inverse && quantMode == 0 && FastllmCudaDsparkInverseRotaryBatch(data,
+                                    windowRope.ropeDim, windowRope.base, windowRope.originalSeqLen,
+                                    windowRope.factor, windowRope.betaFast, windowRope.betaSlow, devicePosition)) return;
+#endif
+                            for (int b = 0; b < batch; ++b) {
+                                Data view; view.FakeFrom(data, size_t(b) * data.Count(1) * data.unitSize);
+                                auto dims = data.dims; dims[0] = 1; view.Resize(dims);
+                                DsRotaryQuant(view, windowRope, positions[b], 1, inverse, quantMode, 32, -1,
+                                              devicePosition ? devicePosition + b : nullptr);
+                            }
+                        }
+                    };
                     if (!rotaryPrepared) {
-                        DsRotaryQuant(q, windowRope, startPos, 1, false, 0, 32, -1, devicePosition);
-                        DsRotaryQuant(kv, windowRope, startPos, 1, false, 1, 32, -1, devicePosition);
+                        rotate(q, false, 0);
+                        rotate(kv, false, 1);
                         Cat(dspark.layers[stage].windowKV, kv, 1, table);
                     }
                     AssertInFastLLM(table.dims.size() == 3 && table.dims[1] == tableRows,
                                     "DeepSeekV41 DSpark: draft attention gather table has a wrong size.");
+#ifdef USE_CUDA
+                    Data scores;
+                    if (!ownerAttention || !FastllmCudaDsparkDraftSparseAttention(q, kv, table, attentionIndices,
+                            weight[pre + ".attn.attn_sink"], softmaxScale, scores, attnOut))
+#endif
                     DsSparseAttention(q, kv, nullptr, &table, &attentionIndices,
                                       weight[pre + ".attn.attn_sink"], 1, 0, softmaxScale, attnOut);
-                    DsRotaryQuant(attnOut, windowRope, startPos, 1, true, 0, 32, -1, devicePosition);
+                    rotate(attnOut, true, 0);
 
                     DeepSeekV4WoA(attnOut, weight[pre + ".attn.wo_a.weight"], o_groups, o_lora_rank, woAOut);
                     LinearWithActivationQuant(woAOut, pre + ".attn.wo_b.weight", attnProj);
                 }
                 bool fusedPost = false;
 #ifdef USE_CUDA
+                if (forked) FastllmCudaCurrentThreadStreamWaitEvent(graphState->hcBranch.done);
                 fusedPost = DsHcPostMixPreNorm(attnProj, *curHidden, attnPre, attnPost, attnComb,
                     weight[pre + ".hc_ffn_fn"], weight[pre + ".hc_ffn_scale"],
                     weight[pre + ".hc_ffn_base"], weight[pre + ".ffn_norm.weight"],
@@ -2573,7 +3654,7 @@ namespace fastllm {
                 }
                 std::swap(curHidden, nextHidden);
                 std::vector<int> ffnDims = ffnInput.dims;
-                ffnInput.Reshape({block, dim});
+                ffnInput.Reshape({rows, dim});
 
                 // 路由：sqrt(softplus(logits))，bias 只参与选择（草稿层 128 专家 top-3）
                 {
@@ -2612,10 +3693,10 @@ namespace fastllm {
                         gateBias.ToDevice(DataDevice::CPU);
                         const float *raw = (const float*)logits.cpuData;
                         const float *bias = (const float*)gateBias.cpuData;
-                        std::vector<int> indices((uint64_t)block * v41DsparkTopk);
-                        std::vector<float> scores((uint64_t)block * v41DsparkTopk);
+                        std::vector<int> indices((uint64_t)rows * v41DsparkTopk);
+                        std::vector<float> scores((uint64_t)rows * v41DsparkTopk);
                         std::vector<float> original(v41DsparkExperts), select(v41DsparkExperts);
-                        for (int t = 0; t < block; t++) {
+                        for (int t = 0; t < rows; t++) {
                             for (int e = 0; e < v41DsparkExperts; e++) {
                                 original[e] = std::sqrt(DsSoftplus(raw[(uint64_t)t * v41DsparkExperts + e]));
                                 select[e] = original[e] + bias[e];
@@ -2641,15 +3722,22 @@ namespace fastllm {
                                 v *= routed_scaling_factor;
                             }
                         }
-                        Data idxData(DataType::INT32, {block, v41DsparkTopk});
+                        Data idxData(DataType::INT32, {rows, v41DsparkTopk});
                         idxData.Allocate();
                         memcpy(idxData.cpuData, indices.data(), indices.size() * sizeof(int));
                         expertIndex.CopyFrom(idxData);
-                        expertScore.CopyFrom(Data(DataType::FLOAT32, {block, v41DsparkTopk}, scores));
+                        expertScore.CopyFrom(Data(DataType::FLOAT32, {rows, v41DsparkTopk}, scores));
                     }
                 }
 
-                {
+                bool expertPostReady = false;
+#ifdef FASTLLM_ENABLE_DSV41_SM100_MEGA
+                if (GetCudaSharedExpert() && swiglu_limit == 10.f && v41DsparkTopk == 3 &&
+                    !DsEnvFlag("FASTLLM_DSV41_REFERENCE_MATH"))
+                    expertPostReady = MultiCudaDsv41DraftExperts(ffnInput, expertIndex, expertScore,
+                        *curHidden, ffnPost, ffnComb, *nextHidden, v41DsparkMoeWeights[stage], v41DsparkTpDevices);
+#endif
+                if (!expertPostReady) {
                     std::vector<Data*> moeWeights = v41DsparkMoeWeights[stage];
 #ifdef USE_NUMAS
                     HostMoePlacementScope placement(moeWeights.size() > 2 ? moeWeights[2] : nullptr);
@@ -2737,7 +3825,6 @@ namespace fastllm {
                     }
                     if (!hybrid && hasSharedExpertOut &&
                         ffnInput.dataDevice == DataDevice::CUDA && ffnInput.dims.size() == 2 &&
-                        (ffnInput.dims[0] < 32 || FastllmCudaMoeCacheFullyResident(moeWeights.data(), int(moeWeights.size()))) &&
                         FastllmCudaCanRunMoeHybrid(moeWeights.data(), (int)moeWeights.size())) {
                         expertIndex.ToDevice(DataDevice::CUDA, ffnInput.dataDeviceIds, true);
                         expertScore.ToDevice(DataDevice::CUDA, ffnInput.dataDeviceIds, true);
@@ -2759,21 +3846,31 @@ namespace fastllm {
                         if (dsparkCapturing && graphState->parallelExperts) FastllmCudaGraphMarkParallelJoin(stage);
 #endif
                         ffnOut.ToDevice(shared.output.dataDevice);
-                        // Grouped GGUF experts accumulate into FP32; the shared expert
-                        // is BF16. Add in FP32 before the model's BF16 MoE boundary.
-                        Data *sharedOutput = &shared.output;
-                        if (shared.output.dataType != ffnOut.dataType) {
-                            ToDataType(shared.output, shared.floatOutput, ffnOut.dataType);
-                            sharedOutput = &shared.floatOutput;
+#ifdef USE_CUDA
+                        const auto &owner = curHidden->dataDeviceIds;
+                        if (!ffnOut.multiDeviceData && !shared.output.multiDeviceData &&
+                            owner.size() == 1 && owner.front() == FastllmCudaGetDevice() &&
+                            ffnOut.dataDeviceIds == owner && shared.output.dataDeviceIds == owner &&
+                            ffnPost.dataDeviceIds == owner && ffnComb.dataDeviceIds == owner) {
+                            expertPostReady = FastllmCudaDeepSeekV41MoeHcPost(ffnOut, shared.output,
+                                *curHidden, ffnPost, ffnComb, *nextHidden);
                         }
-                        AddTo(ffnOut, *sharedOutput);
+#endif
+                        if (!expertPostReady) {
+                            Data *sharedOutput = &shared.output;
+                            if (shared.output.dataType != ffnOut.dataType) {
+                                ToDataType(shared.output, shared.floatOutput, ffnOut.dataType);
+                                sharedOutput = &shared.floatOutput;
+                            }
+                            AddTo(ffnOut, *sharedOutput);
+                        }
                     }
                 }
-                if (ffnOut.dataType != DataType::BFLOAT16) {
-                    ToDataType(ffnOut, DataType::BFLOAT16);
+                if (!expertPostReady) {
+                    if (ffnOut.dataType != DataType::BFLOAT16) ToDataType(ffnOut, DataType::BFLOAT16);
+                    ffnOut.Reshape(ffnDims);
+                    DsHcPost(ffnOut, *curHidden, ffnPost, ffnComb, *nextHidden);
                 }
-                ffnOut.Reshape(ffnDims);
-                DsHcPost(ffnOut, *curHidden, ffnPost, ffnComb, *nextHidden);
                 std::swap(curHidden, nextHidden);
                 layerPreMix.CopyFrom(ffnPre);
             }
@@ -2788,6 +3885,7 @@ namespace fastllm {
 #ifdef USE_CUDA
             // Sharded sampling retains an unfiltered proposal distribution.
             // Top-k/top-p requests use the filtered device sampler below.
+            auto &draftHead = graphState && batch > 1 ? graphState->batchHeadProjection : v41DsparkHeadWorkspace;
             if (graphState && !v41DsparkTpDevices.empty() &&
                 (!randomDraft || (config.top_k >= vocab && config.top_p == 1.f)) &&
                 normed.dataType == DataType::BFLOAT16 &&
@@ -2800,7 +3898,7 @@ namespace fastllm {
                     request.temperature = config.temperature;
                 }
                 headProjected = MultiCudaLinearOutputGatherPersistent(normed, weight["head.weight"], logits,
-                    v41DsparkHeadWorkspace, &request, true);
+                    draftHead, &request, true);
                 shardedMarkov = request.completed;
             }
 #endif
@@ -2823,21 +3921,54 @@ namespace fastllm {
             if (!shardedMarkov) ToDataType(logits, DataType::FLOAT32);
 
             DsDraftTimingSlot().head = DsElapsed(headStart);
-            if (graphState && !v41DsparkTpDevices.empty() && !v41DsparkHeadWorkspace) graphState->disabled = true;
 #ifdef USE_CUDA
+            if (graphState && !v41DsparkTpDevices.empty() && !draftHead) graphState->disabled = true;
             if (graphState && !shardedMarkov) {
-                const bool ok = randomDraft ? FastllmCudaDeepSeekV41MarkovFilteredSampleDevice(logits,
-                    markovEmbedWeight, markovHeadWeight, block, config.temperature, config.top_k, config.top_p,
-                    graphState->markovTokens, dspark.proposalProbs, markovAll, graphState->samplingWorkspace) :
-                    FastllmCudaDeepSeekV41MarkovChainDevice(logits, markovEmbedWeight, markovHeadWeight,
-                    block, graphState->markovTokens, graphState->markovValues, graphState->markovIndices, markovAll);
-                AssertInFastLLM(ok,
-                    "DeepSeekV41 DSpark device Markov chain rejected input.");
+                if (batch == 1) {
+                    const bool ok = randomDraft ? FastllmCudaDeepSeekV41MarkovFilteredSampleDevice(logits,
+                        markovEmbedWeight, markovHeadWeight, block, config.temperature, config.top_k, config.top_p,
+                        graphState->markovTokens, dspark.proposalProbs, markovAll, graphState->samplingWorkspace) :
+                        FastllmCudaDeepSeekV41MarkovChainDevice(logits, markovEmbedWeight, markovHeadWeight,
+                        block, graphState->markovTokens, graphState->markovValues, graphState->markovIndices, markovAll);
+                    AssertInFastLLM(ok, "DeepSeekV41 DSpark device Markov chain rejected input.");
+                } else if (randomDraft) {
+                    AssertInFastLLM(FastllmCudaDeepSeekV41MarkovFilteredSampleBatchDevice(logits,
+                        markovEmbedWeight, markovHeadWeight, block, config.temperature, config.top_k, config.top_p,
+                        graphState->markovTokens, dspark.proposalProbs, markovAll, graphState->markovValues,
+                        graphState->samplingWorkspace), "DeepSeekV41 DSpark batched sampling rejected input.");
+                } else {
+                    graphState->greedyWorkspaces.resize(batch);
+                    markovAll.dataType = DataType::FLOAT32; markovAll.UpdateUnitSize();
+                    markovAll.Resize({batch, block, markovEmbedWeight.dims[1]});
+                    markovAll.ToDevice(DataDevice::CUDA, graphDevices, false); markovAll.Allocate();
+                    for (int b = 0; b < batch; ++b) {
+                        Data localLogits, localTokens, localEmbeds;
+                        localLogits.FakeFrom(logits, size_t(b) * block * vocab * sizeof(float));
+                        localLogits.Resize({1, block, vocab});
+                        localTokens.FakeFrom(graphState->markovTokens, size_t(b) * (block + 1) * sizeof(int));
+                        localTokens.Resize({block + 1});
+                        localEmbeds.FakeFrom(markovAll, size_t(b) * block * markovEmbedWeight.dims[1] * sizeof(float));
+                        localEmbeds.Resize({1, block, markovEmbedWeight.dims[1]});
+                        auto &sample = graphState->greedyWorkspaces[b];
+                        const bool ok = FastllmCudaDeepSeekV41MarkovChainDevice(localLogits, markovEmbedWeight, markovHeadWeight,
+                            block, localTokens, sample.values, sample.indices, localEmbeds);
+                        AssertInFastLLM(ok, "DeepSeekV41 DSpark batched Markov chain rejected input.");
+                    }
+                }
             }
+            if (graphState && confidenceWeight && markovAll.dims.size() == 3)
+                projectConfidence(graphState->confidenceLogits);
 #endif
         };
 #ifdef USE_CUDA
-        if (!graphState || !DsRunDraftGraph(*graphState, backbone)) backbone();
+        // A growing single-request history does not reuse its exact-width graph.
+        // Run the same prepared kernels once, preserving the compact attention layout.
+        if (graphState && batch == 1 && valid < window_size && !fixedPartialHistory && !randomDraft &&
+            !hybridDraft && !diskDraft) {
+            FastllmCudaGraphPreparation preparation;
+            backbone();
+        } else if (!graphState || !DsRunDraftGraph(*graphState, backbone,
+            deferGreedy && !randomDraft && !confidenceWeight && !hybridDraft && !diskDraft)) backbone();
 #else
         backbone();
 #endif
@@ -2858,10 +3989,31 @@ namespace fastllm {
             const int device = logits.dataDeviceIds.empty() ? FastllmCudaGetDevice() : logits.dataDeviceIds[0];
             prepareProposalProbs(device, logits.dims.back());
         }
+        // Publish an immutable device snapshot for a batch, or the request-owned mirror for B1.
+        const bool deferred = deferGreedy && !randomDraft && !confidenceWeight && !hybridDraft && !diskDraft &&
+            graphState && !graphState->execs.empty();
+        if (deferred && batch > 1 && block + 1 == FastllmV41OwnerVerifyRows && graphState->rootWinnerRecorded) {
+            auto &result = graphState->batchResult;
+            if (!result || result.use_count() != 1) result = std::make_shared<DeepSeekV41BatchProposal>();
+            if (result->Queue(graphState->markovTokens, batch, block + 1, graphState->devices.front())) {
+                dspark.batchProposal = result;
+                return true;
+            }
+            result.reset();
+        }
+        if (deferred && batch == 1 && dspark.workspace.get() == graphState &&
+            graphState->QueueProposal(block)) {
+            dspark.anchor = anchorToken;
+            dspark.anchorPos = dspark.committed;
+            return true;
+        }
         if (graphState) {
-            tokens.resize(block);
-            FastllmCudaCopyFromDeviceToHost(tokens.data(), (int*)graphState->markovTokens.cudaData + 1,
-                                            block * sizeof(int));
+            std::vector<int> allTokens(batch * (block + 1));
+            FastllmCudaCopyFromDeviceToHost(allTokens.data(), graphState->markovTokens.cudaData,
+                                            allTokens.size() * sizeof(int));
+            tokens.resize(rows);
+            for (int b = 0; b < batch; ++b)
+                std::copy_n(allTokens.begin() + b * (block + 1) + 1, block, tokens.begin() + b * block);
             fusedMarkov = true;
             DsDraftTimingSlot().markovFused = true;
         }
@@ -2949,22 +4101,31 @@ namespace fastllm {
 
         // ---- confidence head：sigmoid(proj(cat(hidden, markov_embed))) ----
         const double confStart = DsTick();
-        confidence.assign(block, 1.0f);
+        confidence.assign(rows, 1.0f);
         if (confidenceWeight && markovAll.dims.size() == 3) {
-            Data hiddenFloat, markovFloat, features, confLogits;
-            ToDataType(headHidden, hiddenFloat, DataType::FLOAT32);
-            ToDataType(markovAll, markovFloat, DataType::FLOAT32);
-            Cat(hiddenFloat, markovFloat, -1, features);
-            Linear(features, *confidenceWeight, Data(), confLogits);
-            ToDataType(confLogits, DataType::FLOAT32);
-            confLogits.ToDevice(DataDevice::CPU);
-            const float *values = (const float*)confLogits.cpuData;
-            for (int i = 0; i < block; i++) {
+            Data confLogits;
+            std::vector<float> capturedValues;
+            const float *values = nullptr;
+#ifdef USE_CUDA
+            if (graphState) {
+                capturedValues.resize(rows);
+                FastllmCudaCopyFromDeviceToHost(capturedValues.data(), graphState->confidenceLogits.cudaData,
+                    rows * sizeof(float));
+                values = capturedValues.data();
+            } else
+#endif
+            {
+                projectConfidence(confLogits);
+                confLogits.ToDevice(DataDevice::CPU);
+                values = (const float*)confLogits.cpuData;
+            }
+            for (int i = 0; i < rows; i++) {
                 float p = DsSigmoid(values[i]);
                 confidence[i] = std::isfinite(p) ? p : 1.0f;
             }
         }
         DsDraftTimingSlot().conf = DsElapsed(confStart);
+        return true;
     }
 
     void DeepSeekV41Model::DsparkReportStats() {

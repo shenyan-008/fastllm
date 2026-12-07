@@ -1212,7 +1212,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void MinPSamplingFro
 
 template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
           BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
-          typename DType, typename IdType>
+          typename DType, typename IdType, bool PER_REQUEST_RNG = false>
 __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopKTopPSamplingFromProbKernel(
     DType* probs, IdType* top_k_arr, float* top_p_arr, IdType* output, bool* valid, IdType* indices,
     IdType top_k_val, float top_p_val, uint32_t d, uint64_t* seed_arr, uint64_t seed_val,
@@ -1220,12 +1220,12 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopKTopPSamplin
   const uint32_t batch_size = gridDim.x;
   const uint32_t bx = blockIdx.x, tx = threadIdx.x;
 
-  // Resolve seed/offset from tensor or scalar
-  uint64_t philox_seed = seed_arr ? seed_arr[0] : seed_val;
-  uint64_t philox_offset = offset_arr ? offset_arr[0] : offset_val;
+  // Optional request-owned RNG stays stable across batch compaction.
+  uint64_t philox_seed = seed_arr ? seed_arr[PER_REQUEST_RNG ? bx : 0] : seed_val;
+  uint64_t philox_offset = offset_arr ? offset_arr[PER_REQUEST_RNG ? bx : 0] : offset_val;
 
   curandStatePhilox4_32_10_t state;
-  curand_init(philox_seed, bx, philox_offset, &state);
+  curand_init(philox_seed, PER_REQUEST_RNG ? 0 : bx, philox_offset, &state);
   const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
   const uint32_t k = top_k_arr == nullptr ? top_k_val : top_k_arr[row_idx];
   const float p = top_p_arr == nullptr ? top_p_val : top_p_arr[row_idx];
@@ -1628,7 +1628,7 @@ cudaError_t MinPSamplingFromProb(T* probs, T* min_p_arr, IdType* output, bool* v
   });
 }
 
-template <typename T, typename IdType, int DETERMINISTIC_POLICY = -1>
+template <typename T, typename IdType, int DETERMINISTIC_POLICY = -1, bool PER_REQUEST_RNG = false>
 cudaError_t TopKTopPSamplingFromProb(T* probs, IdType* top_k_arr, T* top_p_arr, IdType* output,
                                      bool* valid, IdType* indices, uint32_t batch_size,
                                      IdType top_k_val, T top_p_val, uint32_t d, bool deterministic,
@@ -1649,7 +1649,7 @@ cudaError_t TopKTopPSamplingFromProb(T* probs, IdType* top_k_arr, T* top_p_arr, 
       return DispatchSamplingBool<DETERMINISTIC_POLICY>(deterministic, [&](auto policy) {
         constexpr bool DETERMINISTIC = decltype(policy)::value;
         auto kernel = TopKTopPSamplingFromProbKernel<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO,
-                                                     VEC_SIZE, DETERMINISTIC, T, IdType>;
+                                                     VEC_SIZE, DETERMINISTIC, T, IdType, PER_REQUEST_RNG>;
         FLASHINFER_CUDA_CALL(
             cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
         FLASHINFER_CUDA_CALL(
@@ -1745,7 +1745,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPRenormProbK
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
         const uint32_t idx = base_idx + j;
         float v = probs_vec[j];
-        probs_vec[j] = (idx < d) ? (v * normalizer) : 0.0f;
+        probs_vec[j] = (idx < d) ? (v > 0 && v == row_sum ? 1.0f : v * normalizer) : 0.0f;
       }
       if (base_idx < d) {
         probs_vec.cast_store(renormed_prob + row_idx * d + base_idx);
@@ -1854,7 +1854,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPRenormProbK
     }
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      probs_vec[j] = (probs_vec[j] > low) ? probs_vec[j] * normalizer : 0;
+      const float value = probs_vec[j];
+      probs_vec[j] = (value > low) ? (value == sum_low ? 1.0f : value * normalizer) : 0;
     }
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
       probs_vec.cast_store(renormed_prob + row_idx * d + i * BLOCK_THREADS * VEC_SIZE +
@@ -1910,16 +1911,18 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
       reinterpret_cast<SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>&>(
           smem_sampling);
 
+  auto accept_draft = [&](uint32_t i, IdType draft_id) {
+    const float target = target_probs[(row_idx * (num_speculative_tokens + 1) + i) * d + draft_id];
+    const float proposal = draft_probs[(row_idx * num_speculative_tokens + i) * d + draft_id];
+    const float u = curand_uniform(&curand_state);
+    // The draw can be 1 and a rounded proposal can exceed 1 at a point mass.
+    return target > 0.f && (target >= proposal || (target == 1.f && isfinite(proposal)) ||
+                            u * proposal < target);
+  };
   uint32_t pos = num_speculative_tokens;
   for (uint32_t i = 0; i < num_speculative_tokens; ++i) {
-    IdType draft_id = draft_token_ids[row_idx * num_speculative_tokens + i];
-    float q = target_probs[(row_idx * (num_speculative_tokens + 1) + i) * d + draft_id],
-          p = draft_probs[(row_idx * num_speculative_tokens + i) * d + draft_id];
-    float u = curand_uniform(&curand_state);
-    // curand_uniform includes 1. Accept p == q unconditionally: rejecting
-    // identical distributions would leave an empty residual distribution.
-    if (q > 0.f && (q >= p || u * p < q)) {
-      // accept the draft models output
+    const IdType draft_id = draft_token_ids[row_idx * num_speculative_tokens + i];
+    if (accept_draft(i, draft_id)) {
       output_token_ids[row_idx * (num_speculative_tokens + 1) + i] = draft_id;
     } else {
       pos = i;
@@ -1927,23 +1930,17 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
     }
   }
 
-  uint32_t emitted_token_num = pos;
   uint32_t accepted_token_num = pos;
   for (uint32_t i = pos; i < num_speculative_tokens; ++i) {
-    int draft_id = draft_token_ids[row_idx * num_speculative_tokens + i];
-    float q = target_probs[(row_idx * (num_speculative_tokens + 1) + i) * d + draft_id],
-          p = draft_probs[(row_idx * num_speculative_tokens + i) * d + draft_id];
-    float u = curand_uniform(&curand_state);
-    // curand_uniform includes 1. Accept p == q unconditionally: rejecting
-    // identical distributions would leave an empty residual distribution.
-    if (q > 0.f && (q >= p || u * p < q)) {
+    const IdType draft_id = draft_token_ids[row_idx * num_speculative_tokens + i];
+    if (accept_draft(i, draft_id)) {
       ++accepted_token_num;
     }
   }
 
   if (tx == 0) {
     output_accepted_token_num[row_idx] += accepted_token_num;
-    output_emitted_draft_token_num[row_idx] += emitted_token_num;
+    output_emitted_draft_token_num[row_idx] += pos;
   }
 
   // sample from relu(target_probs - draft_probs)
@@ -1977,6 +1974,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
   }
   // init the first rejected token to d
   temp_storage.sampled_id = d;
+  temp_storage.last_valid_id = -1;
   __syncthreads();
   sum_relu_q_minus_p = temp_storage.block_aggregate.value;
   float u = curand_uniform(&curand_state) * sum_relu_q_minus_p;

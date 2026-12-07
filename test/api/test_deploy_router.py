@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -92,12 +93,43 @@ class AffinityTests(unittest.TestCase):
             router.healthy = [True, True]
             rank = router.select('sticky')
             router.pending[rank] = 2
+            router.references['sticky'] = 1
             self.assertEqual(router.select(), 1-rank)
             self.assertEqual(router.select('sticky'), rank)
             router.healthy[rank] = False
             self.assertEqual(router.select(), 1-rank)
             with self.assertRaises(web.HTTPServiceUnavailable):
                 router.select('sticky')
+
+    def test_idle_affinity_moves_only_when_full_and_destination_is_available(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = config(['http://a', 'http://b', 'http://c'], 2)
+            settings['replicas'][2]['max_inflight'] = 4
+            router = Router(settings, tmp)
+            router.healthy = [True, True, True]
+            self.assertEqual(router.select('session'), 0)
+            router.pending = [1, 0, 0]
+            self.assertEqual(router.select('session'), 0)
+            router.pending = [2, 1, 1]
+            self.assertEqual(router.select('session'), 2)
+            restored = Router(settings, tmp)
+            self.assertEqual(restored.entries['session']['rank'], 2)
+            router.pending = [0, 0, 4]
+            router.references['session'] = 1
+            self.assertEqual(router.select('session'), 2)
+            router.references.clear()
+            router.pending = [2, 2, 4]
+            self.assertEqual(router.select('session'), 2)
+
+    def test_new_session_prefers_free_slot_over_fewer_assigned_sessions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            router = Router(config(['http://a', 'http://b'], 1), tmp)
+            router.healthy = [True, True]
+            router.entries['busy'] = {'rank': 0, 'last_seen': 0}
+            router.references['busy'] = 1
+            router.pending = [1, 0]
+            for i in range(4):
+                self.assertEqual(router.select(str(i)), 1)
 
     def test_session_cache_is_not_lifetime_generation_capacity(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -109,6 +141,161 @@ class AffinityTests(unittest.TestCase):
 
 
 class TransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_snapshot_retries_without_changing_the_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = config(['http://a', 'http://b'])
+            router = Router(settings, tmp)
+            router.healthy = [True, True]
+            owner = router.select('session', on_assignment=router.queue_snapshot)
+            with patch('fastllm_pytools.deploy.router.write_json', side_effect=OSError('write failed')):
+                with self.assertRaises(OSError):
+                    await router.flush_snapshot()
+            self.assertEqual(router.select('session', on_assignment=router.queue_snapshot), owner)
+            await router.flush_snapshot()
+            self.assertEqual(Router(settings, tmp).entries, router.entries)
+
+    async def test_cancelled_queued_writer_does_not_block_the_next_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = config(['http://a'])
+            router = Router(settings, tmp)
+            router.healthy = [True]
+            router.select('session', on_assignment=router.queue_snapshot)
+            router.snapshot_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await router.snapshot_task
+            await router.flush_snapshot()
+            self.assertEqual(Router(settings, tmp).entries, router.entries)
+
+    async def test_burst_snapshots_keep_latest_placement_after_caller_cancels(self):
+        from fastllm_pytools.deploy.process import write_json
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = config(['http://a', 'http://b'])
+            router = Router(settings, tmp)
+            router.healthy = [True, True]
+            loop = asyncio.get_running_loop()
+            started, release = asyncio.Event(), threading.Event()
+            snapshots = []
+
+            def slow_write(path, value):
+                snapshots.append(value)
+                if len(snapshots) == 1:
+                    loop.call_soon_threadsafe(started.set)
+                    if not release.wait(3):
+                        raise TimeoutError('affinity write blocked the event loop')
+                write_json(path, value)
+
+            with patch('fastllm_pytools.deploy.router.write_json', side_effect=slow_write):
+                router.select('first', on_assignment=router.queue_snapshot)
+                first = asyncio.create_task(router.flush_snapshot())
+                await asyncio.wait_for(started.wait(), 2)
+                first.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await first
+                router.entries.pop('first')
+                writes = []
+                for i in range(16):
+                    router.select(str(i), on_assignment=router.queue_snapshot)
+                    writes.append(asyncio.create_task(router.flush_snapshot()))
+                await asyncio.sleep(0)
+                release.set()
+                await asyncio.gather(*writes)
+                self.assertEqual(Router(settings, tmp).entries, router.entries)
+                router.select('0', on_assignment=router.queue_snapshot)
+                await router.flush_snapshot()
+            self.assertEqual(len(snapshots), 2)
+            self.assertEqual(set(snapshots[0]['sessions']), {'first'})
+
+    async def test_upstream_completion_releases_slot_before_downstream_eof(self):
+        output = b'data: first\n\ndata: [DONE]\n\n'
+        async def backend(request):
+            return web.Response(body=output, content_type='text/event-stream')
+        upstream, base = await serve(backend_app(backend))
+        entered, unblock = asyncio.Event(), asyncio.Event()
+        original_write = web.StreamResponse.write_eof
+
+        async def slow_write(response, chunk=b''):
+            if response.headers.get('X-FastLLM-Replica'):
+                entered.set()
+                await unblock.wait()
+            return await original_write(response, chunk)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            router = Router(config([base], 1), tmp)
+            proxy, url = await serve(router.app())
+            try:
+                with patch.object(web.StreamResponse, 'write_eof', slow_write):
+                    async with ClientSession() as client:
+                        response = await client.post(url+'/v1/messages', json={})
+                        await asyncio.wait_for(entered.wait(), 2)
+                        for _ in range(100):
+                            if router.pending == [0]:
+                                break
+                            await asyncio.sleep(.001)
+                        self.assertEqual(router.pending, [0])
+                        self.assertEqual(router.active, [0])
+                        self.assertEqual(router.slots[0]._value, 1)
+                        unblock.set()
+                        self.assertEqual(await response.read(), output)
+                        response.release()
+                await asyncio.sleep(.01)
+                self.assertEqual(router.slots[0]._value, 1)
+            finally:
+                unblock.set()
+                await proxy.cleanup()
+                await upstream.cleanup()
+
+    async def test_generation_uses_fresh_connections_without_replaying_posts(self):
+        accepted = []
+        stale_posts = []
+        clients = set()
+        async def backend(reader, writer):
+            clients.add(writer)
+            posts = 0
+            try:
+                while True:
+                    header = await reader.readuntil(b'\r\n\r\n')
+                    method = header.split(b' ', 1)[0]
+                    length = next((int(line.split(b':', 1)[1]) for line in header.split(b'\r\n')
+                                   if line.lower().startswith(b'content-length:')), 0)
+                    body = await reader.readexactly(length)
+                    if method == b'POST':
+                        posts += 1
+                        if posts > 1:
+                            # Reproduce a backend retiring an idle connection
+                            # just as the pool reuses it for a generation POST.
+                            stale_posts.append(body)
+                            break
+                        accepted.append(body)
+                    payload = b'{"data":[]}' if method == b'GET' else body
+                    writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: ' +
+                                 str(len(payload)).encode() + b'\r\nContent-Type: application/json\r\n\r\n' + payload)
+                    await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionError):
+                pass
+            finally:
+                writer.close()
+                clients.discard(writer)
+        upstream = await asyncio.start_server(backend, '127.0.0.1', 0)
+        base = 'http://127.0.0.1:' + str(upstream.sockets[0].getsockname()[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            router = Router(config([base]), tmp)
+            proxy, url = await serve(router.app())
+            try:
+                async with ClientSession() as client:
+                    for body in (b'{"turn":1}', b'{"turn":2}'):
+                        async with client.post(url+'/v1/messages', data=body) as response:
+                            self.assertEqual(response.status, 200)
+                            self.assertEqual(await response.read(), body)
+                self.assertEqual(accepted, [b'{"turn":1}', b'{"turn":2}'])
+                self.assertEqual(stale_posts, [])
+                self.assertEqual(router.pending, [0])
+            finally:
+                await proxy.cleanup()
+                upstream.close()
+                await upstream.wait_closed()
+                for writer in tuple(clients):
+                    writer.close()
+
     async def test_compressed_request_body_and_encoding_are_preserved(self):
         received = []
         async def backend(request):

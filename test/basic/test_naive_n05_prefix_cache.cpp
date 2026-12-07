@@ -15,7 +15,7 @@ struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
         slidingLayers = {0, 1};
         tpDevices = {0};
         prefixPool = std::make_shared<PrefixPool>();
-        for (int i = 0; i < slots; ++i) prefixPool->freeSlots.push_back(i);
+        prefixPool->slots.Init(1, slots);
         tpPagedCaches.resize(1);
         tpPagedCaches[0].resize(4);
         auto pool = std::make_unique<PagedCacheManager>();
@@ -65,6 +65,95 @@ struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
         prefixHistory.clear();
     }
 
+    static void WindowOwnership() {
+        NaiveN05PrefixCacheTestAccess model(2);
+        model.attentionDP = 2;
+        model.tpDevices = {5, 3, 7, 1};
+        Require(model.WindowRequestsPerGroup(5) == 4, "incorrect uneven DP window capacity");
+        model.activeWindowSlots = std::make_shared<WindowSlots>();
+        model.activeWindowSlots->Init(2, 2, 1);
+        ResponseContext a, b, queued;
+        for (auto *ctx : {&a, &b, &queued}) ctx->pastKeyValues.resize(2);
+        a.pastKeyValues[0].first.dataDeviceIds = queued.pastKeyValues[0].first.dataDeviceIds = {5, 3};
+        b.pastKeyValues[0].first.dataDeviceIds = {7, 1};
+        Require(model.TryAdmitResponseContext(&a) && model.TryAdmitResponseContext(&a) &&
+                !model.CanAdmitResponseContext(&queued) && !model.TryAdmitResponseContext(&queued) &&
+                model.TryAdmitResponseContext(&b), "owner-local admission overcommitted or blocked a peer");
+        a.pastKeyValues[0].first.kvStorageOwner.reset();
+        Require(model.TryAdmitResponseContext(&queued), "owner slot leaked across retirement");
+        Require(model.RunningRequestsPerGroup(5) == 3 && model.RunningRequestsPerGroup(1) == 1,
+                "uneven batches must permit queued work on any owner");
+        model.attentionDP = 8;
+        const int active = model.RunningRequestsPerGroup(512), physical = model.WindowRequestsPerGroup(512);
+        WindowSlots slots;
+        slots.Init(8, physical, physical - active);
+        for (int owner = 0; owner < 8; ++owner) {
+            for (int i = 0; i < 64; ++i) Require(slots.Take(owner) >= 0, "lost active DP capacity");
+            Require(!slots.Available(owner) && slots.Take(owner) < 0, "65th request exceeded DP budget");
+        }
+        const int padding = slots.Take(0, false);
+        Require(padding >= 0, "graph padding lost its physical slot");
+        slots.Return(padding);
+        Require(!slots.Available(0), "padding row became eligible for request admission");
+        slots.Return(0);
+        Require(slots.Take(0) == 0 && !slots.Available(1), "retirement must unblock only its owner");
+        WindowSlots history;
+        history.Init(2, 2);
+        const int a0 = history.Take(0), a1 = history.Take(0), b0 = history.Take(1);
+        Require(a0 != b0 && history.Row(a0) == history.Row(b0) && history.Row(a0) != history.Row(a1) &&
+                history.Take(0) == -1, "logical checkpoint aliases a physical row in its group");
+        history.Return(a0);
+        Require(history.Take(0) == a0 && history.Take(1) >= 0, "checkpoint returned to wrong owner");
+    }
+
+    static void FinishBeforeDrain() {
+        NaiveN05PrefixCacheTestAccess model(4);
+        auto c = model.Request(0);
+        model.Checkpoint(*c, 0, 8192); model.Publish(*c);
+        const int hit = model.WindowHit(*c);
+        Require(hit > 0, "finish fixture has no resident prefix");
+        auto &root = c->pastKeyValues.front().first;
+        auto *pool = model.GetPagedKVCacheManager(0, true);
+        const int sharedPage = root.pageIndex.front();
+        std::vector<int> borrowed{sharedPage};
+        pool->Pick(borrowed); // Another request still borrows this page.
+        auto *leaf = new Data();
+        leaf->isPagedKVCache = true; leaf->pagedKVCacheData = pool;
+        leaf->pageIndex = root.pageIndex;
+        leaf->Resize({1, 8448, 1});
+        root.multiDeviceData = true; root.multiDeviceDatas[0] = leaf;
+        root.dataDeviceIds = {0}; root.isPagedKVCache = true;
+        root.pagedKVCacheData = pool; // Non-owning TP root mirrors the leaf.
+        root.Resize({1, 8448, 1});
+        model.tpRequestIds[&root] = 77;
+        c->inputTokens = 8448; c->cacheLen = 128; c->curTokens = 2;
+        c->resultTokenQueue.push(11); c->resultTokenQueue.push(12);
+        c->resultLogits.push(new std::vector<float>{.25f, .75f});
+        const int free = pool->FreePageCount();
+        model.OnResponseContextFinished(c.get());
+        Require(pool->FreePageCount() == free && root.multiDeviceData,
+                "unfinished request released its KV");
+        c->isEnding = true;
+        model.OnResponseContextFinished(c.get());
+        Require(pool->FreePageCount() == pool->maxPages - 1 && pool->pageRefCount[sharedPage] == 1,
+                "finished request pinned pages or released a shared prefix twice");
+        Require(!root.multiDeviceData && root.multiDeviceDatas.empty() && root.pageIndex.empty() && root.dims.empty(),
+                "finished request retained stale cache descriptors");
+        Require(!model.tpRequestIds.count(&root) && !model.activePrefixes.count(&root),
+                "finished request retained private state");
+        Require(model.WindowHit(*c) == hit, "finish discarded published prefix history");
+        Require(c->inputTokens == 8448 && c->cacheLen == 128 && c->curTokens == 2 &&
+                c->resultTokenQueue.size() == 2 && c->resultTokenQueue.front() == 11 &&
+                c->resultLogits.size() == 1 && c->resultLogits.front()->at(1) == .75f,
+                "finish changed pending output or statistics");
+        model.OnResponseContextFinished(c.get());
+        model.OnResponseContextRemoved(c.get());
+        c.reset();
+        Require(pool->pageRefCount[sharedPage] == 1, "client drain released a shared page twice");
+        pool->ReleasePageIndex(sharedPage);
+        Require(pool->FreePageCount() == pool->maxPages, "finish/drain leaked pages");
+    }
+
     static void BudgetPreviewOwnership() {
         NaiveN05PrefixCacheTestAccess model(4);
         auto c = model.Request(0);
@@ -93,7 +182,7 @@ struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
         held.reset();
         // Weak metadata must not keep the four checkpoint slots alive.
         model.prefixHistory.clear();
-        Require(model.prefixPool->freeSlots.size() == 4, "preview pinned an SWA checkpoint");
+        Require(model.prefixPool->slots.free[0].size() == 4, "preview pinned an SWA checkpoint");
         Require(model.PreviewPagedPrefixCacheExtra(c.get(), 8448, preview) == 0,
                 "preview resurrected removed SWA checkpoint");
         auto other = model.Request(1); model.Checkpoint(*other, 0, 8192);
@@ -229,7 +318,7 @@ struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
             Require(model.Checkpoint(c, 8447, 1) == 1, "missing decode checkpoint");
             model.Publish(c);
         }
-        Require(model.prefixHistory.size() == 1600 && model.prefixPool->freeSlots.empty(),
+        Require(model.prefixHistory.size() == 1600 && model.prefixPool->slots.free[0].empty(),
                 "four-checkpoint setup did not fill pool");
         auto &last = *requests.back();
         auto &active = model.activePrefixes.at(&last.pastKeyValues[0].first);
@@ -288,6 +377,158 @@ struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
         }
     }
 
+    static void PDGroupPreview() {
+        NaiveN05PrefixCacheTestAccess model(3), fullOnly(3);
+        model.tpDevices = {7};
+        auto warm = model.Request(1);
+        warm->pastKeyValues[0].first.dataDeviceIds = {7};
+        model.Checkpoint(*warm, 0, 8192);
+        model.Publish(*warm);
+        model.Drain(*warm);
+
+        // The other group has identical full-KV pages, but no SWA checkpoint.
+        auto cold = fullOnly.Request(1);
+        fullOnly.Publish(*cold);
+        fullOnly.Drain(*cold);
+        model.tpPagedCaches.insert(model.tpPagedCaches.begin(), std::move(fullOnly.tpPagedCaches.front()));
+        model.tpDevices = {3, 7};
+        model.attentionDP = 2;
+        Require(model.PreviewPDResidentPrefix(warm->currentTokens, 0) == 0, "borrowed another group's SWA");
+        Require(model.PreviewPDResidentPrefix(warm->currentTokens, 1) == 8192, "missed the owning group's prefix");
+        Require(model.PreviewPDResidentPrefix(warm->currentTokens) == 8192, "unknown session missed a warm group");
+    }
+
+    static void BranchWindowPressure() {
+        NaiveN05PrefixCacheTestAccess model(2);
+        auto regular = model.Request(1);
+        model.Checkpoint(*regular, 0, 1300);
+        model.Publish(*regular); model.Drain(*regular);
+        const int regularHit = model.PreviewPDResidentPrefix(regular->currentTokens);
+        Require(regularHit == 1280, "missing regular continuation");
+
+        auto other = model.Request(2);
+        model.Publish(*other); model.Drain(*other);
+        auto branch = std::make_shared<PrefixSnapshot>();
+        branch->slot = model.TryTakePrefixSlot(0, true);
+        Require(branch->slot >= 0, "branch could not use a spare slot");
+        branch->pool = model.prefixPool;
+        branch->branchOnly = true;
+        branch->length = 256;
+        branch->tokens.assign(other->currentTokens.begin(), other->currentTokens.begin() + branch->length);
+        branch->tokenHash = PagedCacheManager::HashTokenPage(branch->tokens.data(), branch->length);
+        model.prefixHistory.push_back(branch);
+        Require(model.TryTakePrefixSlot(0, true) < 0, "branch displaced a held or regular window");
+        Require(model.PreviewPDResidentPrefix(other->currentTokens) == 256,
+                "matched FULL pages must support an equivalent branch window");
+        auto miss = other->currentTokens;
+        miss[0] += 1;
+        Require(model.PreviewPDResidentPrefix(miss) == 0, "branch survived a mismatched prefix");
+        model.draftEnabled = true;
+        Require(model.PreviewPDResidentPrefix(other->currentTokens) == 0, "used an incomplete draft window");
+        model.draftEnabled = false;
+        int branchSlot = branch->slot;
+        branch.reset();
+        Require(model.TakeHistorySlot(0) == branchSlot, "ordinary allocation evicted a continuation");
+        Require(model.TryTakePrefixSlot(0, true) < 0, "branch displaced an ordinary window in a full pool");
+        Require(model.PreviewPDResidentPrefix(regular->currentTokens) == regularHit,
+                "branch allocation changed regular prefix availability");
+        model.prefixPool->slots.Return(branchSlot);
+
+        model.prefixPool->branchStart = 2;
+        model.prefixPool->branchSlots.Init(1, 1);
+        auto exclusive = std::make_shared<PrefixSnapshot>();
+        exclusive->pool = model.prefixPool;
+        exclusive->branchOnly = true;
+        exclusive->slot = model.TryTakePrefixSlot(0, true);
+        Require(exclusive->slot == 2, "branch did not use the dedicated row");
+        model.prefixHistory.push_back(exclusive);
+        Require(model.TryTakePrefixSlot(0, false) == branchSlot, "branch consumed a normal slot");
+        Require(model.TryTakePrefixSlot(0, true) < 0, "overwrote a live branch window");
+        exclusive.reset();
+        Require(model.TryTakePrefixSlot(0, true) == 2, "saturated history prevented branch replacement");
+        model.prefixPool->branchSlots.Return(0);
+        model.prefixPool->slots.Return(branchSlot);
+    }
+
+    static void PressureTelemetry() {
+        for (bool fullPressure : {false, true}) {
+            NaiveN05PrefixCacheTestAccess model(3);
+            auto *pool = model.GetPagedKVCacheManager(0, true);
+            if (fullPressure) pool->SetMaxPages(66);
+            auto first = model.Request(1);
+            model.Checkpoint(*first, 0, 8192); model.Checkpoint(*first, 8192, 200);
+            model.Publish(*first); model.Drain(*first);
+            const auto refs = pool->pageRefCount;
+            Require(model.PreviewPDResidentPrefix(first->currentTokens) == 8320,
+                    "PD resident preview did not include window boundary");
+            Require(pool->pageRefCount == refs, "PD routing preview acquired KV references");
+            auto second = model.Request(2);
+            model.Checkpoint(*second, 0, 8192); model.Checkpoint(*second, 8192, 200);
+            model.Publish(*second); model.Drain(*second);
+            if (fullPressure) {
+                Require(pool->CacheStats().pressureEvictedPages == 66 && model.prefixPool->orphanWindows > 0,
+                        "full KV pressure was not distinguished from window eviction");
+                Require(model.PreviewPDResidentPrefix(first->currentTokens) == 0, "routing revived evicted KV");
+            } else {
+                Require(pool->CacheStats().pressureEvictedPages == 0 && model.prefixPool->evictedWindows > 0,
+                        "window-only pressure changed full KV eviction metrics");
+            }
+        }
+    }
+
+    static void AlignedExactRepeat() {
+        for (int length : {12288, 16384, 65536}) {
+            NaiveN05PrefixCacheTestAccess model(3);
+            auto c = model.Request(1);
+            auto *pool = model.GetPagedKVCacheManager(0, true);
+            c->allTokens.resize(length, 101); c->currentTokens = c->allTokens;
+            auto &pages = c->pastKeyValues[0].first.pageIndex;
+            while ((int)pages.size() < length / 128) pages.push_back(pool->GetUnusedPageIndex(true));
+            for (int past = 0; past < length; past += 4096) model.Checkpoint(*c, past, 4096);
+            model.Publish(*c); model.Drain(*c);
+            Require(model.PreviewPDResidentPrefix(c->currentTokens) == length - 128,
+                    "aligned repeat lost the boundary needed for logits");
+        }
+    }
+
+    static void PartialTailEviction() {
+        NaiveN05PrefixCacheTestAccess model(3);
+        auto *pool = model.GetPagedKVCacheManager(0, true);
+        pool->SetMaxPages(66);
+        auto c = model.Request(1);
+        model.Checkpoint(*c, 0, 4096);
+        model.Checkpoint(*c, 4096, 4096);
+        model.Checkpoint(*c, 8192, 200);
+        model.Publish(*c); model.Drain(*c);
+        Require(model.FullHit(*c) == 8448 && model.WindowHit(*c) == 8320, "initial checkpoint changed");
+        std::vector<int> allocated;
+        for (int i = 0; i < 4; ++i) allocated.push_back(pool->GetUnusedPageIndex(true));
+        Require(model.FullHit(*c) == 7936, "tail eviction removed too much full KV");
+        Require(model.WindowHit(*c) >= 3968 && model.PreviewPDResidentPrefix(c->currentTokens) >= 3968,
+                "small tail eviction invalidated every recovery checkpoint");
+        Require(model.prefixHistory.size() <= 3, "checkpoint retention increased GPU slot budget");
+        pool->ReleasePageIndices(allocated);
+    }
+
+    static void RetiredWindowReclaimsUnusablePages() {
+        NaiveN05PrefixCacheTestAccess model(8);
+        auto *pool = model.GetPagedKVCacheManager(0, true);
+        pool->SetMaxPages(132);
+        auto old = model.Request(1);
+        model.Checkpoint(*old, 0, 8192); model.Publish(*old); model.Drain(*old);
+        auto orphan = model.Request(2);
+        model.Checkpoint(*orphan, 0, 8192); model.Publish(*orphan); model.Drain(*orphan);
+        model.prefixHistory.erase(std::remove_if(model.prefixHistory.begin(), model.prefixHistory.end(),
+            [&](const auto &entry) { return entry->tokens.front() == orphan->allTokens.front(); }), model.prefixHistory.end());
+        std::vector<int> allocated;
+        for (int i = 0; i < 16; ++i) allocated.push_back(pool->GetUnusedPageIndex(true));
+        Require(model.PreviewPDResidentPrefix(old->currentTokens) == 8192,
+                "newer unusable full KV displaced an older recoverable conversation");
+        Require(model.PreviewPDResidentPrefix(orphan->currentTokens) == 0,
+                "restored a prefix whose companion state was retired");
+        pool->ReleasePageIndices(allocated);
+    }
+
     static void RollingConversations() {
         for (int count : {2, 8, 400}) {
             NaiveN05PrefixCacheTestAccess model(count * 4);
@@ -339,6 +580,8 @@ struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
 
 int main() {
     try {
+        fastllm::NaiveN05PrefixCacheTestAccess::WindowOwnership();
+        fastllm::NaiveN05PrefixCacheTestAccess::FinishBeforeDrain();
         fastllm::NaiveN05PrefixCacheTestAccess::BudgetPreviewOwnership();
         fastllm::NaiveN05PrefixCacheTestAccess::PublicationHashCollision();
         fastllm::NaiveN05PrefixCacheTestAccess::PreviewHashCollision();
@@ -349,6 +592,12 @@ int main() {
         fastllm::NaiveN05PrefixCacheTestAccess::EvictCompletedOnly();
         fastllm::NaiveN05PrefixCacheTestAccess::SharedReplacement();
         fastllm::NaiveN05PrefixCacheTestAccess::RollingConversations();
+        fastllm::NaiveN05PrefixCacheTestAccess::PDGroupPreview();
+        fastllm::NaiveN05PrefixCacheTestAccess::BranchWindowPressure();
+        fastllm::NaiveN05PrefixCacheTestAccess::PressureTelemetry();
+        fastllm::NaiveN05PrefixCacheTestAccess::AlignedExactRepeat();
+        fastllm::NaiveN05PrefixCacheTestAccess::PartialTailEviction();
+        fastllm::NaiveN05PrefixCacheTestAccess::RetiredWindowReclaimsUnusablePages();
         std::cout << "PREFIX CACHE PASS: capacity, pinned pressure, 400 independent prefixes, completed LRU\n";
     } catch (const std::exception &e) {
         std::cerr << e.what() << "\n";

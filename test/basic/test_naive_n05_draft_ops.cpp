@@ -3,6 +3,7 @@
 #include "utils/utils.h"
 #include "devices/cuda/naive-n05-cuda.cuh"
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-mtp.cuh"
 #include <cuda_runtime_api.h>
 #include <cmath>
 #include <cstring>
@@ -24,6 +25,29 @@ static std::vector<uint16_t> Bits(const Data &x) {
     Data host(x); host.ToDevice(DataDevice::CPU);
     return std::vector<uint16_t>((uint16_t *)host.cpuData, (uint16_t *)host.cpuData + host.Count(0));
 }
+
+#ifndef USE_ROCM
+static void ShardedProjection() {
+    constexpr int rows = 7, width = 128, columns = 96, offset = 32, pitch = 160;
+    auto input = BF({1, rows, width}, 9), weight = BF({columns, width}, 51);
+    Data packed = BF({1, rows, pitch}, 29), expected;
+    const auto before = Bits(packed);
+    MatMulTransB(input, weight, expected);
+    auto projection = Bits(expected);
+    auto *first = static_cast<uint16_t *>(packed.cudaData) + offset;
+    Require(!FastllmCudaTryBf16ColumnProjection(input, weight, first, columns - 1), "bad output pitch accepted");
+    Require(Bits(packed) == before, "invalid projection wrote output");
+    Require(FastllmCudaTryBf16ColumnProjection(input, weight, first, pitch), "column projection rejected");
+    auto result = Bits(packed);
+    for (int row = 0; row < rows; ++row) {
+        for (int col = 0; col < pitch; ++col) {
+            uint16_t value = col >= offset && col < offset + columns
+                ? projection[row * columns + col - offset] : before[row * pitch + col];
+            Require(result[row * pitch + col] == value, "sharded projection or adjacent columns changed");
+        }
+    }
+}
+#endif
 
 static void BatchSampling(int count, int vocab) {
     const int words = (vocab + 31) / 32;
@@ -115,11 +139,19 @@ static void LargeBatchTopP(int count, int vocab) {
     void *sampler = FastllmCudaMtpCreateDraftSamplerBatch(count, vocab, temp.data(), ks.data(), ps.data());
     Require(sampler, "persistent batch sampler creation failed");
     Data ids(FLOAT32, {2, count}); ids.ToDevice(DataDevice::CUDA, std::vector<int>{0}, false); ids.Allocate(false);
+    Data chain(FLOAT32, {count, 3, vocab}), chainIds(FLOAT32, {2, count});
+    chain.ToDevice(DataDevice::CUDA, {0}, false); chain.Allocate(true);
+    chainIds.ToDevice(DataDevice::CUDA, {0}, false); chainIds.Allocate(false);
     auto sample = [&]() {
-        for (int step = 0; step < 2; ++step)
+        for (int step = 0; step < 2; ++step) {
             Require(FastllmCudaMtpDraftSamplerRunBatch(sampler, (float *)logits.cudaData,
                 (float *)probs.cudaData, (float *)ids.cudaData + step * count, step * 4),
                 "persistent batch sample failed");
+            Require(FastllmCudaMtpDraftSamplerRunBatchStrided(sampler, (float *)logits.cudaData,
+                (float *)chain.cudaData + size_t(step) * vocab,
+                (float *)chainIds.cudaData + step * count, step * 4, 3 * vocab),
+                "strided batch sample failed");
+        }
     };
     Require(FastllmCudaMtpDraftSamplerSetSeed(sampler), "persistent seed upload failed");
     sample();
@@ -134,6 +166,10 @@ static void LargeBatchTopP(int count, int vocab) {
         Require(FastllmCudaMtpDraftSamplerSetSeed(sampler), "replay seed upload failed");
         Require(cudaGraphLaunch(exec, cudaStreamPerThread) == cudaSuccess, "sampler graph replay");
         Require(cudaMemcpy(latest.data(), ids.cudaData, latest.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "sampler IDs download");
+        std::vector<float> stridedIds(latest.size());
+        Require(cudaMemcpy(stridedIds.data(), chainIds.cudaData, latest.size() * sizeof(float),
+                           cudaMemcpyDeviceToHost) == cudaSuccess, "strided IDs download");
+        Require(stridedIds == latest, "strided probability storage changed RNG draws");
         for (int row = 0; row < count; ++row) for (int step = 0; step < 2; ++step) {
             int id = (int)latest[step * count + row];
             Require(id >= 0 && id < vocab && ((float *)host.cpuData)[(size_t)row * vocab + id] > 0,
@@ -145,19 +181,173 @@ static void LargeBatchTopP(int count, int vocab) {
     }
     Require(changed && independent, "graph captured a constant seed or reused draw offsets");
     Data replay(probs); replay.ToDevice(DataDevice::CPU);
+    Data chainHost(chain); chainHost.ToDevice(DataDevice::CPU);
+    for (int row = 0; row < count; ++row) for (int step = 0; step < 3; ++step)
+        for (int id = 0; id < vocab; ++id) {
+            float want = step < 2 ? ((float *)replay.cpuData)[size_t(row) * vocab + id] : 0;
+            Require(((float *)chainHost.cpuData)[(size_t(row) * 3 + step) * vocab + id] == want,
+                    "strided q differs or overwrote adjacent chain storage");
+        }
     for (size_t i = 0; i < input.size(); ++i)
         Require(std::abs(((float *)replay.cpuData)[i] - ((float *)host.cpuData)[i]) < 2e-6,
             "graph proposal distribution differs");
     cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); FastllmCudaMtpDestroyDraftSampler(sampler);
 }
+static void FusedBatchSampling(int count, int vocab, int steps) {
+    const int words = (vocab + 31) / 32, stride = (steps + 1) * vocab;
+    Data base = BF({1, count * steps, vocab}, 93), bias = BF({1, count, vocab}, 31);
+    Data mask(INT32, {count, words}); mask.Allocate();
+    for (int i = 0; i < count * words; ++i) ((uint32_t *)mask.cpuData)[i] = 0xeeeeeeeeu;
+    mask.ToDevice(DataDevice::CUDA, {0});
+    auto allocate = [&](Data &data, const std::vector<int> &dims) {
+        data.dataType = FLOAT32; data.Resize(dims); data.ToDevice(DataDevice::CUDA, {0}); data.Allocate(true);
+    };
+    Data reference, fused, referenceIds, fusedIds, logits;
+    allocate(reference, {count, steps + 1, vocab}); allocate(fused, reference.dims);
+    allocate(referenceIds, {steps, count}); allocate(fusedIds, referenceIds.dims);
+    std::vector<float> temperatures(count, 1.f), ps(count, 1.f);
+    std::vector<int> ks(count, 0);
+    void *sampler = FastllmCudaMtpCreateDraftSamplerBatch(count, vocab, temperatures.data(), ks.data(), ps.data());
+    Require(sampler && FastllmCudaMtpDraftSamplerSetSeed(sampler), "fused sampler initialization");
+    auto body = [&]() {
+        for (int step = 0; step < steps; ++step) {
+            FastllmCudaNaiveBatchDraftSamplingLogits(base, bias, mask, logits, step, steps);
+            Require(FastllmCudaMtpDraftSamplerRunBatchStrided(sampler, (float *)logits.cudaData,
+                (float *)reference.cudaData + size_t(step) * vocab,
+                (float *)referenceIds.cudaData + size_t(step) * count, step * 4, stride), "reference sampler");
+            Require(FastllmCudaMtpDraftSamplerRunBF16BiasBatch(sampler, base.cudaData, bias.cudaData,
+                (const uint32_t *)mask.cudaData, step, steps, (float *)fused.cudaData + size_t(step) * vocab,
+                (float *)fusedIds.cudaData + size_t(step) * count, step * 4, stride), "fused sampler");
+        }
+    };
+    body();
+    cudaGraph_t graph; cudaGraphExec_t exec;
+    Require(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal) == cudaSuccess, "fused capture begin");
+    body();
+    Require(cudaStreamEndCapture(cudaStreamPerThread, &graph) == cudaSuccess, "fused capture end");
+    Require(cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess, "fused graph instantiate");
+    for (int replay = 0; replay < 3; ++replay) {
+        for (int row = 0; row < count; ++row) temperatures[row] = .3f + .2f * ((row + replay) % 6);
+        Require(FastllmCudaMtpDraftSamplerSetParameters(sampler, count, temperatures.data(), ks.data(), ps.data()) &&
+                FastllmCudaMtpDraftSamplerSetSeed(sampler), "fused replay parameters");
+        Require(cudaGraphLaunch(exec, cudaStreamPerThread) == cudaSuccess, "fused graph replay");
+        Data a(reference), b(fused), ai(referenceIds), bi(fusedIds);
+        a.ToDevice(DataDevice::CPU); b.ToDevice(DataDevice::CPU);
+        ai.ToDevice(DataDevice::CPU); bi.ToDevice(DataDevice::CPU);
+        Require(std::memcmp(a.cpuData, b.cpuData, a.GetBytes()) == 0, "fused softmax changed proposal probabilities");
+        Require(std::memcmp(ai.cpuData, bi.cpuData, ai.GetBytes()) == 0, "fused softmax changed RNG draws");
+        for (int row = 0; row < count; ++row) for (int i = 0; i < vocab; ++i)
+            Require(((float *)b.cpuData)[(size_t(row) * (steps + 1) + steps) * vocab + i] == 0,
+                    "fused probability storage overwrote chain padding");
+    }
+    // Filtered and invalid calls preserve the existing generic path.
+    std::fill(ps.begin(), ps.end(), .95f);
+    Require(FastllmCudaMtpDraftSamplerSetParameters(sampler, count, temperatures.data(), ks.data(), ps.data()), "fused fallback parameters");
+    Require(!FastllmCudaMtpDraftSamplerRunBF16BiasBatch(sampler, base.cudaData, bias.cudaData,
+        (const uint32_t *)mask.cudaData, 0, steps, (float *)fused.cudaData,
+        (float *)fusedIds.cudaData, 0, stride), "fused sampler accepted filtered distribution");
+    cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); FastllmCudaMtpDestroyDraftSampler(sampler);
+    std::cout << "FUSED PROPOSAL PASS rows=" << count << " vocab=" << vocab << " steps=" << steps << std::endl;
+}
+static void DirectDraftProbabilities(int rows, int vocab, int stride) {
+    Data logits = BF({rows, vocab}, 127);
+    ToDataType(logits, FLOAT32);
+    auto allocate = [](Data &v, const std::vector<int> &shape) {
+        v.dataType = FLOAT32; v.Resize(shape); v.ToDevice(DataDevice::CUDA, {0}, false); v.Allocate(true);
+    };
+    Data reference, direct, refIds, ids;
+    allocate(reference, {rows, vocab}); allocate(direct, {rows, stride});
+    allocate(refIds, {rows}); allocate(ids, {rows});
+    std::vector<float> temperatures(rows, 1.f), ps(rows, 1.f);
+    std::vector<int> ks(rows, 0);
+    auto *sampler = FastllmCudaMtpCreateDraftSamplerBatch(rows, vocab, temperatures.data(), ks.data(), ps.data());
+    Require(sampler != nullptr, "direct probability sampler");
+    auto run = [&]() {
+        // Overlapping input/output exercises the original staged normalization.
+        Require(cudaMemcpyAsync(reference.cudaData, logits.cudaData, logits.GetBytes(), cudaMemcpyDeviceToDevice,
+                cudaStreamPerThread) == cudaSuccess, "restore reference logits");
+        Require(FastllmCudaMtpDraftSamplerRunBatchStrided(sampler, (float *)reference.cudaData,
+                (float *)reference.cudaData, (float *)refIds.cudaData, 4, vocab), "staged probabilities");
+        Require(FastllmCudaMtpDraftSamplerRunBatchStrided(sampler, (float *)logits.cudaData,
+                (float *)direct.cudaData, (float *)ids.cudaData, 4, stride), "direct probabilities");
+    };
+    run();
+    void *graph = nullptr, *exec = nullptr;
+    Require(FastllmCudaGraphBeginCapture(), "direct probability capture"); run();
+    Require(FastllmCudaGraphEndCapture(&graph) && FastllmCudaGraphInstantiate(graph, &exec), "direct probability graph");
+    for (int replay = 0; replay < 3; ++replay) {
+        for (int row = 0; row < rows; ++row) temperatures[row] = .4f + .1f * (row + replay);
+        Require(FastllmCudaMtpDraftSamplerSetParameters(sampler, rows, temperatures.data(), ks.data(), ps.data()) &&
+                FastllmCudaMtpDraftSamplerSetSeed(sampler) && FastllmCudaGraphLaunch(exec), "direct probability replay");
+        Data actual(direct), expected(reference), a(ids), e(refIds);
+        for (auto *v : {&actual, &expected, &a, &e}) v->ToDevice(DataDevice::CPU);
+        Require(!std::memcmp(a.cpuData, e.cpuData, a.GetBytes()), "direct sampling changed RNG draws");
+        for (int row = 0; row < rows; ++row) {
+            const float *q = (const float *)actual.cpuData + size_t(row) * stride;
+            Require(!std::memcmp(q, (float *)expected.cpuData + size_t(row) * vocab, vocab * sizeof(float)),
+                    "direct probabilities differ");
+            double sum = 0; for (int i = 0; i < vocab; ++i) sum += q[i];
+            Require(std::abs(sum - 1.) < 1e-5, "invalid direct probability mass");
+            for (int i = vocab; i < stride; ++i) Require(q[i] == 0, "direct probability padding overwritten");
+        }
+    }
+    FastllmCudaGraphExecDestroy(exec); FastllmCudaGraphDestroy(graph); FastllmCudaMtpDestroyDraftSampler(sampler);
+}
+
+static void DraftReplayInputs() {
+    const int capacity = 259, vocab = 17;
+    std::vector<float> anchors(capacity), temperatures(capacity, 1), ps(capacity, 1);
+    std::vector<int> ks(capacity, 0);
+    Data ids(FLOAT32, {capacity}), sampled(FLOAT32, {capacity}), q(FLOAT32, {capacity, vocab});
+    Data logits(FLOAT32, {capacity, vocab});
+    logits.Allocate();
+    for (size_t i = 0; i < logits.Count(0); ++i) ((float *)logits.cpuData)[i] = (i % vocab) * 0.125f;
+    for (Data *data : {&ids, &sampled, &q, &logits}) {
+        data->ToDevice(CUDA, std::vector<int>{0}); data->Allocate(false);
+    }
+    auto *sampler = FastllmCudaMtpCreateDraftSamplerBatch(capacity, vocab, temperatures.data(), ks.data(), ps.data());
+    for (int rows : {capacity, 1, 129}) {
+        for (int i = 0; i < rows; ++i) {
+            anchors[i] = (i * 17 + rows) % 251;
+            temperatures[i] = 0.5f + (i % 5) * 0.25f;
+        }
+        Require(FastllmCudaMtpPrepareDraftReplay(sampler, (float *)ids.cudaData, rows, anchors.data(), temperatures.data()),
+                "prepare draft replay inputs");
+        auto sample = [&] {
+            Require(FastllmCudaMtpDraftSamplerRunBatch(sampler, (float *)logits.cudaData,
+                (float *)q.cudaData, (float *)sampled.cudaData, 0), "sample replay rows");
+            std::vector<float> values(size_t(rows) * vocab);
+            FastllmCudaCopyFromDeviceToHost(values.data(), q.cudaData, values.size() * sizeof(float));
+            return values;
+        };
+        auto actual = sample();
+        std::vector<float> published(rows);
+        FastllmCudaCopyFromDeviceToHost(published.data(), ids.cudaData, rows * sizeof(float));
+        Require(std::equal(published.begin(), published.end(), anchors.begin()), "replay anchors differ");
+        Require(FastllmCudaMtpDraftSamplerSetParameters(sampler, rows, temperatures.data(), ks.data(), ps.data()),
+                "reference draft replay parameters");
+        Require(actual == sample(), "replay changed proposal probabilities");
+    }
+    FastllmCudaMtpDestroyDraftSampler(sampler);
+}
+
 int main() {
     try {
         int devices = 0;
         if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
         ApplyDeviceMap({{"cuda:0", 1}}, 1, 1);
+#ifndef USE_ROCM
+        if (FastllmCudaRuntimeArch() >= 80) ShardedProjection();
+#endif
         for (int count : {1, 3, 8, 40, 65}) LargeBatchTopP(count, 65536);
         LargeBatchTopP(8, 152576);
         for (int count : {2, 8, 40}) for (int vocab : {7, 257, 16385}) BatchSampling(count, vocab);
+        DraftReplayInputs();
+        DirectDraftProbabilities(1, 152576, 7 * 152576);
+        DirectDraftProbabilities(3, 65537, 65537);
+        for (int steps : {1, 3, 5, 7}) FusedBatchSampling(33, 257, steps);
+        FusedBatchSampling(65, 16385, 3);
+        FusedBatchSampling(256, 152576, 3);
         int checks = 0;
         // The unchanged two-row GEMV is an exact oracle for the new one-row
         // layout, including bias conversion, tail output tiles and cancellation.
@@ -238,6 +428,29 @@ int main() {
             Require(FastllmCudaNaiveDraftConcat(pointers, rows, output), "concat fast path rejected valid inputs");
             Require(Bits(output) == Bits(reference), "concat changed feature order");
             Require(!FastllmCudaNaiveDraftConcat(pointers, 9, output), "concat accepted an invalid row count");
+            ++checks;
+        }
+        for (int width : {256, 257}) {
+            Data x = BF({1, 300, width}, 17), y = BF({1, 300, width}, 73), output;
+            auto xb = Bits(x), yb = Bits(y);
+            std::vector<int> selected;
+            decltype(xb) expected;
+            for (int i = 0; i < 289; ++i) {
+                int row = i * 7 % 300;
+                selected.push_back(row);
+                for (const auto *values : {&xb, &yb})
+                    expected.insert(expected.end(), values->begin() + row * width, values->begin() + (row + 1) * width);
+            }
+            Require(FastllmCudaNaiveDraftConcatRows({&x, &y}, 300, selected, output) &&
+                Bits(output) == expected, "selected draft context rows differ across chunks");
+            Data sampling = BF({1, int(selected.size()), width * 2}, 11);
+            auto address = sampling.cudaData;
+            Require(FastllmCudaNaiveGatherDraftLogits({&x, &y}, {0, 0}, 300, selected, sampling) &&
+                sampling.cudaData == address && Bits(sampling) == expected, "draft head changed sampling storage or rows");
+            Require(!FastllmCudaNaiveGatherDraftLogits({&x, &y}, {0, 0}, 300, {1}, sampling) &&
+                Bits(sampling) == expected, "invalid sampling view changed output");
+            Require(!FastllmCudaNaiveDraftConcatRows({&x, &y}, 300, {300}, output) &&
+                Bits(output) == expected, "invalid draft context row changed output");
             ++checks;
         }
         {

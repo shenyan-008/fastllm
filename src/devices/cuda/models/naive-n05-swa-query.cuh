@@ -1,5 +1,7 @@
 #pragma once
+#include "devices/cuda/fastllm-mxfp8-activation.cuh"
 #include "naive-n05-prefill-mma.cuh"
+#include "devices/cuda/naive-n05-swa-prefill.cuh"
 namespace naive_prefill_mma {
 template <int Queries> struct SwaQueryStorage {
     BF q[Queries][8][200];
@@ -10,23 +12,26 @@ template <int Queries> struct SwaQueryStorage {
     BF prob[Queries][8][136];
     int selected[128 + Queries - 1];
 };
-template <int Width, int Pitch, int Rows, class KV>
+template <int Width, int Pitch, int Rows, int Threads = 256, bool Wait = true, class KV>
 __device__ void LoadSwaUnion(BF (*dst)[Pitch], int *selected, KV kv, int first, int keys, int stride,
                              int head) {
     int t = threadIdx.x;
-    if (t < Rows) {
-        int logical = first + t;
-        selected[t] = logical >= 0 && logical < keys ? kv.PhysicalRow(logical) : -1;
+    for (int row = t; row < Rows; row += Threads) {
+        int logical = first + row;
+        selected[row] = logical >= 0 && logical < keys ? kv.PhysicalRow(logical) : -1;
     }
     __syncthreads();
-    for (int i = t; i < Rows * (Width / 8); i += 256) {
+    for (int i = t; i < Rows * (Width / 8); i += Threads) {
         int row = i / (Width / 8), d = i % (Width / 8) * 8, k = selected[row];
         naive_dsa_decode::Copy<true>(
             &dst[row][d],
             FastllmNaiveKVRow(kv.base, kv.fp8) + ((size_t)max(0, k) * stride + kv.offset + head * Width + d), k >= 0);
     }
-    asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
-    __syncthreads();
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    if constexpr (Wait) {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+    }
 }
 template <int Queries>
 __device__ __forceinline__ void SwaQueryScores(SwaQueryStorage<Queries> &s, const int *offsets,
@@ -59,18 +64,20 @@ __device__ __forceinline__ void SwaQueryScores(SwaQueryStorage<Queries> &s, cons
     __syncthreads();
 #endif
 }
-template <int Queries>
+template <bool Pack = false, int Queries>
 __device__ __forceinline__ void SwaQueryValues(SwaQueryStorage<Queries> &s, const int *offsets,
-        BF *out, int row, int count, int heads, int head, int w, int l, const int *lengths = nullptr) {
+        BF *out, int row, int count, int heads, int head, int w, int l, const int *lengths = nullptr,
+        FastllmMxfp8Activation packed = {}, BF (*valueTile)[136] = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using namespace naive_attention_bulk;
+    const auto values = valueTile ? valueTile : s.tile.v;
     float acc[Queries][4] = {};
 #pragma unroll
     for (int k = 0; k < 128; k += 16) {
 #pragma unroll
         for (int r = 0; r < Queries; ++r) if (r < count) {
             uint32_t a[4], b[2];
-            ldt4(a, &s.tile.v[offsets[r] + k + (l & 7) + (l >> 4) * 8][w * 16 + ((l >> 3) & 1) * 8]);
+            ldt4(a, &values[offsets[r] + k + (l & 7) + (l >> 4) * 8][w * 16 + ((l >> 3) & 1) * 8]);
             ld2(b, &s.prob[r][l & 7][k + ((l >> 3) & 1) * 8]);
             mma(acc[r], a, b);
         }
@@ -79,10 +86,25 @@ __device__ __forceinline__ void SwaQueryValues(SwaQueryStorage<Queries> &s, cons
     for (int r = 0; r < Queries; ++r)
         if (r < count) {
 #pragma unroll
-            for (int i = 0; i < 4; ++i)
-                out[((size_t)(row + r) * heads + head + (l % 4) * 2 + i % 2) * 128 + w * 16 + l / 4 + (i / 2) * 8] =
-                    __float2bfloat16(lengths && !lengths[r] ? 0.f : acc[r][i]);
+            for (int i = 0; i < 4; ++i) {
+                const int h = (l % 4) * 2 + i % 2, col = w * 16 + l / 4 + (i / 2) * 8;
+                const BF value = __float2bfloat16(lengths && !lengths[r] ? 0.f : acc[r][i]);
+                if constexpr (Pack) s.q[r][h][col] = value;
+                else out[((size_t)(row + r) * heads + head + h) * 128 + col] = value;
+            }
         }
+    if constexpr (Pack) {
+        // Q is dead after the score MMA. Transpose the PV fragments there so
+        // adjacent lanes can write BF16 and quantize the same rounded values.
+        __syncthreads();
+        for (int i = threadIdx.x; i < count * 128; i += 256) {
+            const int r = i / 128, h = i / 16 % 8, col = i % 16 * 8;
+            const uint4 value = *reinterpret_cast<const uint4 *>(&s.q[r][h][col]);
+            const int offset = (head + h) * 128 + col;
+            *reinterpret_cast<uint4 *>(out + size_t(row + r) * heads * 128 + offset) = value;
+            fastllm_mxfp8::Store8(packed, row + r, offset, value);
+        }
+    }
 #endif
 }
 template <int Queries>
@@ -111,6 +133,258 @@ __global__ __launch_bounds__(256) void SwaQueryTile(const BF *q, FastllmNaiveKV 
     SwaQueryValues(s, offsets, out, row, min(Queries, rows - row), heads, head, w, l);
 #endif
 }
+// One warp owns a query. Keep its Q fragments in registers across all key
+// tiles and reuse each probability fragment across all output columns. The
+// Q/K and P/V MMA order and BF16 boundaries match SwaQueryTile. Once Q is in
+// registers, its shared storage becomes K/V storage; prefetch V while the
+// unchanged softmax runs. The existing kernel remains the small-shape fallback.
+template <int Queries> struct SwaRegisterStorage {
+    union {
+        BF q[Queries][8][200];
+        BF k[128 + Queries - 1][200];
+        BF v[128 + Queries - 1][136];
+    } tile;
+    BF prob[Queries][8][136];
+    int selected[128 + Queries - 1];
+};
+template <int Queries>
+__global__ __launch_bounds__(Queries * 32) void SwaRegisterTile(const BF *q, FastllmNaiveKV key,
+                                                                FastllmNaiveKV value, const float *sink,
+                                                                BF *out, int rows, int heads, int kvHeads,
+                                                                int stride, int keys, int past) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    using namespace naive_attention_bulk;
+    constexpr int Threads = Queries * 32;
+    extern __shared__ __align__(16) char memory[];
+    auto &s = *(SwaRegisterStorage<Queries> *)memory;
+    const int row = blockIdx.x * Queries, head = blockIdx.y * 8, kh = head / (heads / kvHeads), t = threadIdx.x,
+              l = t % 32, r = t / 32;
+    for (int i = t; i < Queries * 8 * 24; i += Threads) {
+        int rr = i / (8 * 24), h = i / 24 % 8, d = i % 24 * 8;
+        *(uint4 *)&s.tile.q[rr][h][d] =
+            row + rr < rows ? *(const uint4 *)(q + ((size_t)(row + rr) * heads + head + h) * 192 + d)
+                            : make_uint4(0, 0, 0, 0);
+    }
+    __syncthreads();
+    uint32_t query[12][2];
+#pragma unroll
+    for (int d = 0; d < 12; ++d)
+        ld2(query[d], &s.tile.q[r][l & 7][d * 16 + ((l >> 3) & 1) * 8]);
+    __syncthreads();
+    LoadSwaUnion<192, 200, 128 + Queries - 1, Threads, true>(s.tile.k, s.selected, key, past + row + 1 - 128,
+                                                             keys, stride, kh);
+    const int ar = (l & 7) + ((l >> 3) & 1) * 8, ac = (l >> 4) * 8;
+    if (row + r < rows) {
+#pragma unroll
+        for (int kb = 0; kb < 8; ++kb) {
+            float scores[4] = {};
+#pragma unroll
+            for (int d = 0; d < 12; ++d) {
+                uint32_t a[4];
+                ld4(a, &s.tile.k[r + kb * 16 + ar][d * 16 + ac]);
+                mma(scores, a, query[d]);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int h = (l % 4) * 2 + i % 2, k = kb * 16 + l / 4 + (i / 2) * 8;
+                s.prob[r][h][k] = __float2bfloat16(
+                    s.selected[r + k] >= 0
+                        ? naive_dsa_decode::Round(naive_dsa_decode::Round(scores[i]) * rsqrtf(192.f))
+                        : -INFINITY);
+            }
+        }
+    }
+    __syncthreads();
+    LoadSwaUnion<128, 136, 128 + Queries - 1, Threads, false>(s.tile.v, s.selected, value, past + row + 1 - 128,
+                                                              keys, kvHeads * 128, kh);
+    for (int h = r; h < 8; h += Queries) {
+#pragma unroll
+        for (int rr = 0; rr < Queries; ++rr)
+            if (row + rr < rows)
+                Normalize<128, false>(&s.prob[rr][0][0], sink, head, 128, h, l);
+    }
+    __syncthreads();
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    if (row + r < rows) {
+        float acc[8][4] = {};
+#pragma unroll
+        for (int k = 0; k < 128; k += 16) {
+            uint32_t b[2];
+            ld2(b, &s.prob[r][l & 7][k + ((l >> 3) & 1) * 8]);
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                uint32_t a[4];
+                ldt4(a, &s.tile.v[r + k + (l & 7) + (l >> 4) * 8][w * 16 + ((l >> 3) & 1) * 8]);
+                mma(acc[w], a, b);
+            }
+        }
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                out[((size_t)(row + r) * heads + head + (l % 4) * 2 + i % 2) * 128 + w * 16 + l / 4 +
+                    (i / 2) * 8] = __float2bfloat16(acc[w][i]);
+        }
+    }
+#endif
+}
+// One warp per query shares the overlapping chronological K/V windows.
+template <int R> struct ContigWindow {
+    union {
+        BF k[127 + R][200];
+        BF v[127 + R][136];
+    } tile;
+    BF prob[R][8][136];
+};
+template <int R, int Width, int Pitch>
+__device__ __forceinline__ void LoadContiguousWindow(BF (*smem)[Pitch], const BF *base, int first, int keys, int stride,
+                                                     int kh) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    for (int i = threadIdx.x; i < (127 + R) * (Width / 8); i += R * 32) {
+        const int key = first + i / (Width / 8), d = i % (Width / 8) * 8;
+        naive_dsa_decode::Copy<true>(&smem[i / (Width / 8)][d],
+                                     base + (size_t)max(0, min(key, keys - 1)) * stride + kh * Width + d,
+                                     key >= 0 && key < keys);
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+}
+template <int N> struct StagedSwaBatch { FastllmNaiveStagedSwa entries[N]; };
+static_assert(sizeof(StagedSwaBatch<32>) + 64 <= 4096);
+
+template <int R, int N>
+__global__ __launch_bounds__(R * 32) void SwaContiguous(StagedSwaBatch<N> batch, const float *sink,
+                                                        int heads, int kvHeads) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    int entry = 0, firstTile = 0;
+    if constexpr (N > 1) {
+        while (blockIdx.x >= batch.entries[entry].endTile) firstTile = batch.entries[entry++].endTile;
+    }
+    const auto &item = batch.entries[entry];
+    const auto *q = (const BF *)item.query, *k = (const BF *)item.key, *v = (const BF *)item.value;
+    auto *out = (BF *)item.output;
+    const int rows = item.rows, keys = item.keys, stride = item.stride, past = item.past;
+    using namespace naive_attention_bulk;
+    extern __shared__ __align__(16) char buffer[];
+    auto &s = *reinterpret_cast<ContigWindow<R> *>(buffer);
+    const int row = (blockIdx.x - firstTile) * R, h = blockIdx.y * 8, kh = h / (heads / kvHeads), r = threadIdx.x / 32,
+              l = threadIdx.x % 32;
+    const int first = past + row - 127;
+    LoadContiguousWindow<R, 192, 200>(s.tile.k, k, first, keys, stride, kh);
+    const int qrow = min(row + r, rows - 1);
+    const BF *src = q + ((size_t)qrow * heads + h + l / 4) * 192 + 2 * (l % 4);
+    uint32_t qr[12][2];
+#pragma unroll
+    for (int d = 0; d < 12; ++d) {
+        qr[d][0] = *(const uint32_t *)(src + d * 16);
+        qr[d][1] = *(const uint32_t *)(src + d * 16 + 8);
+    }
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    const int ar = (l & 7) + ((l >> 3) & 1) * 8, ac = (l >> 4) * 8;
+    BF logits[16][2];
+    if (row + r < rows) {
+#pragma unroll
+        for (int kb = 0; kb < 8; ++kb) {
+            float dots[4] = {};
+#pragma unroll
+            for (int d = 0; d < 12; ++d) {
+                uint32_t a[4];
+                ld4(a, &s.tile.k[r + kb * 16 + ar][d * 16 + ac]);
+                mma(dots, a, qr[d]);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int j = kb * 2 + i / 2;
+                BF score = __float2bfloat16(naive_dsa_decode::Round(naive_dsa_decode::Round(dots[i]) * rsqrtf(192.f)));
+                logits[j][i % 2] = score;
+            }
+        }
+    }
+    __syncthreads();
+    LoadContiguousWindow<R, 128, 136>(s.tile.v, v, first, keys, kvHeads * 128, kh);
+    if (row + r < rows) {
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int head = (l % 4) * 2 + half;
+            float mx = sink ? sink[h + head] : -INFINITY;
+#pragma unroll
+            for (int j = 0; j < 16; ++j)
+                mx = fmaxf(mx, (float)logits[j][half]);
+#pragma unroll
+            for (int d = 16; d >= 4; d /= 2)
+                mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, d));
+            float ex[16];
+#pragma unroll
+            for (int j = 0; j < 16; ++j) ex[j] = expf((float)logits[j][half] - mx);
+            float p[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float left = ex[j];
+                if (j == 0 && sink && l / 4 == 0) left += expf(sink[h + head] - mx);
+                p[j] = left + ex[j + 8];
+            }
+            // Spell out the 8-4-2-1 tree. Indexing its live registers with a
+            // variable stride makes nvcc put the normalization array in local memory.
+            float den = ((p[0] + p[4]) + (p[2] + p[6])) + ((p[1] + p[5]) + (p[3] + p[7]));
+#pragma unroll
+            for (int d = 16; d >= 4; d /= 2)
+                den += __shfl_down_sync(~0u, den, d);
+            den = __shfl_sync(~0u, den, l % 4);
+#pragma unroll
+            for (int j = 0; j < 16; ++j)
+                s.prob[r][head][j * 8 + l / 4] = __float2bfloat16(den > 0 ? ex[j] / den : 0.f);
+        }
+    }
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    if (row + r < rows) {
+        float acc[8][4] = {};
+#pragma unroll
+        for (int j = 0; j < 128; j += 16) {
+            uint32_t b[2];
+            ld2(b, &s.prob[r][l & 7][j + ((l >> 3) & 1) * 8]);
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                uint32_t a[4];
+                ldt4(a, &s.tile.v[r + j + (l & 7) + (l >> 4) * 8][w * 16 + ((l >> 3) & 1) * 8]);
+                mma(acc[w], a, b);
+            }
+        }
+#if __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        // Transpose the MMA accumulator fragments in the now-dead probability
+        // tile. Each lane can then write eight adjacent BF16 output channels.
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            uint32_t pairs[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                auto pair = __floats2bfloat162_rn(acc[w][2 * i], acc[w][2 * i + 1]);
+                memcpy(&pairs[i], &pair, sizeof(pair));
+            }
+            const unsigned addr = __cvta_generic_to_shared(&s.prob[r][l & 7][w * 16 + ((l >> 3) & 1) * 8]);
+            asm volatile("stmatrix.sync.aligned.m8n8.x2.trans.shared.b16 [%0], {%1, %2};"
+                :: "r"(addr), "r"(pairs[0]), "r"(pairs[1]) : "memory");
+        }
+        __syncwarp();
+#pragma unroll
+        for (int slot = l; slot < 8 * 16; slot += 32) {
+            auto *dst = out + ((size_t)(row + r) * heads + h + slot / 16) * 128 + (slot % 16) * 8;
+            *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(&s.prob[r][slot / 16][(slot % 16) * 8]);
+        }
+#else
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                out[((size_t)(row + r) * heads + h + (l % 4) * 2 + i % 2) * 128 + w * 16 + l / 4 + (i / 2) * 8] =
+                    __float2bfloat16(acc[w][i]);
+        }
+#endif
+    }
+#endif
+}
 // Verification keeps committed keys in the ring and candidates after slot128.
 // A group contains up to four adjacent queries from the same request; grouping
 // never changes the trained draft block or the number of proposed tokens.
@@ -118,24 +392,158 @@ struct SwaVerifyGroup { FastllmNaiveDSARow row; int first, count; };
 constexpr int SwaVerifyLimit = ((CUDART_VERSION >= 12010 ? 32764 : 4096) - 128) / sizeof(SwaVerifyGroup);
 struct SwaVerifyBatch { SwaVerifyGroup groups[SwaVerifyLimit]; };
 static_assert(sizeof(SwaVerifyBatch) + 128 <= (CUDART_VERSION >= 12010 ? 32764 : 4096));
+__device__ __forceinline__ int SwaVerifyPhysicalRow(int logical, int prefix) {
+    return logical >= prefix ? 128 + logical - prefix : logical & 127;
+}
 struct SwaRingKV {
     const BF *base;
     bool fp8;
     int prefix;
     size_t offset = 0;
     __device__ int PhysicalRow(int logical) const {
-        return logical >= prefix ? 128 + logical - prefix : logical & 127;
+        return SwaVerifyPhysicalRow(logical, prefix);
     }
 };
+// Each pair of warps handles one query. All four queries share the BF16 KV
+// tiles. Packed FP8 values are staged while the warps compute QK.
+struct SwaFP8VerifyStorage {
+    union {
+        BF key[131][200];
+        BF value[131][136];
+    };
+    union {
+        __align__(16) unsigned char packedValue[131][128];
+        BF output[4][8][136];
+    };
+    BF prob[4][8][136];
+};
+
+template<bool Pack>
+__device__ __forceinline__ void SwaVerifyFP8(const BF *q, const FastllmNaiveDSARow &row,
+        int startRow, int count, const int *lengths, const int *offsets, int first, int end,
+        int prefix, const float *sink, BF *out, int heads, int kvHeads, int blockHead, FastllmMxfp8Activation packed) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && CUDART_VERSION >= 12080
+    using namespace naive_attention_bulk;
+    extern __shared__ __align__(16) char buffer[];
+    auto &s = *reinterpret_cast<SwaFP8VerifyStorage *>(buffer);
+    const int t = threadIdx.x, warp = t / 32, lane = t % 32;
+    const int query = warp / 2, half = warp % 2;
+    const int head = blockHead * 8, kvHead = head / (heads / kvHeads);
+    const int used = end - first;
+    // An MMA reads a full 16-row tile. At the window limit it can start
+    // up to three positions later for subsequent queries in the group.
+    const int loadRows = used > 112 ? 131 : ((used + 15) & ~15);
+    for (int i = t; i < loadRows * 8; i += 256) {
+        const int pos = first + i / 8;
+        const int physical = SwaVerifyPhysicalRow(pos, prefix);
+        const auto *src = reinterpret_cast<const unsigned char *>(row.value) +
+            (size_t(pos < end ? physical : 0) * kvHeads + kvHead) * 128;
+        const int col = (i % 8) * 16;
+        naive_dsa_decode::Copy<true>(&s.packedValue[i / 8][col], src + col, pos < end);
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    for (int i = t; i < loadRows * 24; i += 256) {
+        const int pos = first + i / 24;
+        const int physical = SwaVerifyPhysicalRow(pos, prefix);
+        const int col = (i % 24) * 8;
+        const auto *src = reinterpret_cast<const unsigned char *>(row.key) +
+            size_t(pos < end ? physical : 0) * row.keyStride + kvHead * 192 + col;
+        *reinterpret_cast<uint4 *>(&s.key[i / 24][col]) =
+            pos < end ? FastllmNaiveKVRow(src, true).Load8() : make_uint4(0, 0, 0, 0);
+    }
+    const BF *srcQ = q + (size_t(startRow + min(query, count - 1)) * heads + head + lane / 4) * 192 +
+        2 * (lane % 4);
+    uint32_t queryFragment[12][2];
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        queryFragment[k][0] = *reinterpret_cast<const uint32_t *>(srcQ + k * 16);
+        queryFragment[k][1] = *reinterpret_cast<const uint32_t *>(srcQ + k * 16 + 8);
+    }
+    __syncthreads();
+    const int mmaRow = (lane & 7) + ((lane >> 3) & 1) * 8, mmaCol = (lane >> 4) * 8;
+    if (query < count) {
+#pragma unroll
+        for (int tile = 0; tile < 4; ++tile) {
+            const int key = (half * 4 + tile) * 16;
+            if (key >= lengths[query]) break;
+            float dot[4]{};
+#pragma unroll
+            for (int k = 0; k < 12; ++k) {
+                uint32_t a[4];
+                ld4(a, &s.key[offsets[query] + key + mmaRow][k * 16 + mmaCol]);
+                mma(dot, a, queryFragment[k]);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int slot = key + lane / 4 + (i / 2) * 8;
+                s.prob[query][(lane % 4) * 2 + i % 2][slot] = __float2bfloat16(slot < lengths[query] ?
+                    naive_dsa_decode::Round(naive_dsa_decode::Round(dot[i]) * rsqrtf(192.f)) : -INFINITY);
+            }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    for (int i = t; i < loadRows * 16; i += 256) {
+        const int col = (i % 16) * 8;
+        *reinterpret_cast<uint4 *>(&s.value[i / 16][col]) =
+            FastllmNaiveKVRow(&s.packedValue[i / 16][col], true).Load8();
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        if (r < count) Normalize<128, false>(&s.prob[r][0][0], sink, head, lengths[r], warp, lane);
+    }
+    __syncthreads();
+    if (query >= count) return;
+    float acc[4][4]{};
+#pragma unroll
+    for (int k = 0; k < 128; k += 16) {
+        if (k >= lengths[query]) break;
+        uint32_t b[2];
+        ld2(b, &s.prob[query][lane & 7][k + ((lane >> 3) & 1) * 8]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint32_t a[4];
+            ldt4(a, &s.value[offsets[query] + k + (lane & 7) + (lane >> 4) * 8]
+                             [(half * 4 + j) * 16 + ((lane >> 3) & 1) * 8]);
+            mma(acc[j], a, b);
+        }
+    }
+    // Reuse the packed V buffer after the CTA finishes unpacking. Each warp
+    // transposes its own 64 output channels for contiguous global stores.
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t pairs[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const auto pair = __floats2bfloat162_rn(acc[j][2 * i], acc[j][2 * i + 1]);
+            memcpy(&pairs[i], &pair, sizeof(pair));
+        }
+        const unsigned addr = __cvta_generic_to_shared(
+            &s.output[query][lane & 7][(half * 4 + j) * 16 + ((lane >> 3) & 1) * 8]);
+        asm volatile("stmatrix.sync.aligned.m8n8.x2.trans.shared.b16 [%0], {%1,%2};"
+                     :: "r"(addr), "r"(pairs[0]), "r"(pairs[1]) : "memory");
+    }
+    __syncwarp();
+    for (int i = lane; i < 64; i += 32) {
+        const int col = half * 64 + (i % 8) * 8;
+        BF *dst = out + (size_t(startRow + query) * heads + head + i / 8) * 128 + col;
+        const uint4 values = *reinterpret_cast<const uint4 *>(&s.output[query][i / 8][col]);
+        *reinterpret_cast<uint4 *>(dst) = values;
+        if constexpr (Pack) fastllm_mxfp8::Store8(packed, startRow + query, (head + i / 8) * 128 + col, values);
+    }
+#endif
+}
+
 // The large descriptor argument and grid-constant ABI require SM70.
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
-template <int Queries, bool FP8>
+template <int Queries, bool FP8, bool BlackwellFP8 = false, bool Pack = false>
 __global__ __launch_bounds__(256) void SwaVerifyQueries(const BF *q,
 #if CUDART_VERSION >= 12010
         const __grid_constant__
 #endif
-        SwaVerifyBatch batch, const float *sink, BF *out, int heads, int kvHeads) {
+        SwaVerifyBatch batch, const float *sink, BF *out, int heads, int kvHeads, FastllmMxfp8Activation packed) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    static_assert(!BlackwellFP8 || (FP8 && Queries == 4));
     const auto &group = batch.groups[blockIdx.x];
     auto row = FastllmNaiveResolveDSARow(group.row);
     int prefix = -1, end = 0, lengths[Queries]{}, offsets[Queries]{};
@@ -151,6 +559,18 @@ __global__ __launch_bounds__(256) void SwaVerifyQueries(const BF *q,
             prefix = past;
         }
     }
+    if constexpr (BlackwellFP8 || Pack) {
+        if (end == 0) {
+            for (int i = threadIdx.x; i < group.count * 128; i += blockDim.x) {
+                BF *dst = out + (size_t(group.first + i / 128) * heads + blockIdx.y * 8) * 128;
+                const auto zero = make_uint4(0, 0, 0, 0);
+                reinterpret_cast<uint4 *>(dst)[i % 128] = zero;
+                if constexpr (Pack) fastllm_mxfp8::StoreZero8(packed, group.first + i / 128,
+                    blockIdx.y * 1024 + (i % 128) * 8);
+            }
+            return;
+        }
+    }
     // Inactive/padded or independently changed dynamic lengths need not form
     // one window. Reuse the unchanged single-query implementation in that case.
     if (!compatible || prefix < 0) {
@@ -162,28 +582,41 @@ __global__ __launch_bounds__(256) void SwaVerifyQueries(const BF *q,
             naive_attention_bulk::DecodeRow<128, true, FP8>(q, single, sink, out,
                 heads, kvHeads, group.first + r, blockIdx.y);
             __syncthreads();
+            if constexpr (Pack) {
+                // Singletons and rebound pages can select this path on any replay.
+                if (threadIdx.x < 128) {
+                    const int col = blockIdx.y * 1024 + threadIdx.x * 8;
+                    const auto *v = out + size_t(group.first + r) * heads * 128 + col;
+                    fastllm_mxfp8::Store8(packed, group.first + r, col, *reinterpret_cast<const uint4 *>(v));
+                }
+            }
         }
         return;
     }
-    extern __shared__ __align__(16) char memory[];
-    auto &s = *(SwaQueryStorage<Queries> *)memory;
-    const int head = blockIdx.y * 8, kh = head / (heads / kvHeads);
-    const int t = threadIdx.x, w = t / 32, l = t % 32;
     const int first = max(0, prefix + row.verifyOffset + 1 - 128);
 #pragma unroll
     for (int r = 0; r < Queries; ++r)
         offsets[r] = max(0, prefix + row.verifyOffset + r + 1 - 128) - first;
-    for (int i = t; i < Queries * 8 * 24; i += 256) {
-        const int r = i / (8 * 24), h = i / 24 % 8, d = i % 24 * 8;
-        *(uint4 *)&s.q[r][h][d] = r < group.count
-            ? *(const uint4 *)(q + ((size_t)(group.first + r) * heads + head + h) * 192 + d)
-            : make_uint4(0, 0, 0, 0);
+    if constexpr (BlackwellFP8) {
+        SwaVerifyFP8<Pack>(q, row, group.first, group.count, lengths, offsets, first, end,
+                     prefix, sink, out, heads, kvHeads, blockIdx.y, packed);
+    } else {
+        extern __shared__ __align__(16) char memory[];
+        auto &s = *(SwaQueryStorage<Queries> *)memory;
+        const int head = blockIdx.y * 8, kh = head / (heads / kvHeads);
+        const int t = threadIdx.x, w = t / 32, l = t % 32;
+        for (int i = t; i < Queries * 8 * 24; i += 256) {
+            const int r = i / (8 * 24), h = i / 24 % 8, d = i % 24 * 8;
+            *(uint4 *)&s.q[r][h][d] = r < group.count
+                ? *(const uint4 *)(q + ((size_t)(group.first + r) * heads + head + h) * 192 + d)
+                : make_uint4(0, 0, 0, 0);
+        }
+        SwaRingKV key{(const BF *)row.key, FP8, prefix}, value{(const BF *)row.value, FP8, prefix};
+        LoadSwaUnion<192, 200, 128 + Queries - 1>(s.tile.k, s.selected, key, first, end, row.keyStride, kh);
+        SwaQueryScores(s, offsets, lengths, group.count, sink, head, w, l);
+        LoadSwaUnion<128, 136, 128 + Queries - 1>(s.tile.v, s.selected, value, first, end, kvHeads * 128, kh);
+        SwaQueryValues<Pack>(s, offsets, out, group.first, group.count, heads, head, w, l, lengths, packed);
     }
-    SwaRingKV key{(const BF *)row.key, FP8, prefix}, value{(const BF *)row.value, FP8, prefix};
-    LoadSwaUnion<192, 200, 128 + Queries - 1>(s.tile.k, s.selected, key, first, end, row.keyStride, kh);
-    SwaQueryScores(s, offsets, lengths, group.count, sink, head, w, l);
-    LoadSwaUnion<128, 136, 128 + Queries - 1>(s.tile.v, s.selected, value, first, end, kvHeads * 128, kh);
-    SwaQueryValues(s, offsets, out, group.first, group.count, heads, head, w, l, lengths);
 #endif
 }
 #endif

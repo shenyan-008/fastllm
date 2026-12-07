@@ -1,6 +1,7 @@
 #ifndef FASTLLM_PERSISTENT_WORKER_GROUP_H
 #define FASTLLM_PERSISTENT_WORKER_GROUP_H
 
+#include "utils/decode_graph.h"
 #include <condition_variable>
 #include <cstdlib>
 #include <cstdint>
@@ -43,7 +44,10 @@ namespace fastllm {
             EnsureLocked(workerKeys);
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                currentTask = task;
+                currentTask = [task, allowed = GraphCaptureScope::Allowed()](int rank) {
+                    GraphCaptureScope capturePolicy(allowed);
+                    task(rank);
+                };
                 currentErrors = &errors;
                 taskFirstRank = 0;
                 activeCount = (int)workerKeys.size();
@@ -78,7 +82,10 @@ namespace fastllm {
             EnsureLocked(workerKeys, 1);
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                currentTask = task;
+                currentTask = [task, allowed = GraphCaptureScope::Allowed()](int rank) {
+                    GraphCaptureScope capturePolicy(allowed);
+                    task(rank);
+                };
                 currentErrors = &errors;
                 taskFirstRank = 1;
                 activeCount = (int)workerKeys.size() - 1;

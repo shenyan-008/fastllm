@@ -29,6 +29,184 @@ except Exception as exc:  # pragma: no cover - this is reported through /compile
 
 if triton is not None:
     @triton.jit
+    def _inkling_page_rows(key, value, ids, page, valid, stride, offset, MAPPED: tl.constexpr):
+        if MAPPED:
+            # Graph padding uses ordinary pool IDs; live host-backed requests
+            # publish one address per K/V pair with K immediately before V.
+            pair = tl.load(ids.to(tl.pointer_type(tl.uint64)) + page, valid, 0)
+            base = pair.to(key.dtype)
+            pooled = key.to(tl.uint64) != 0
+            pk = (pair & 0xffffffff).to(tl.int64)
+            pv = (pair >> 32).to(tl.int64)
+            k = tl.where(pooled, key + pk * stride, base)
+            v = tl.where(pooled, value + pv * stride, base + stride)
+        else:
+            pk = tl.load(ids + 2 * page, valid, 0).to(tl.int64)
+            pv = tl.load(ids + 2 * page + 1, valid, 0).to(tl.int64)
+            k, v = key + pk * stride, value + pv * stride
+        return k + offset, v + offset
+
+    @triton.jit
+    def fastllm_inkling_window_verify(Visit, Q, Bias, Sink, Gate, Out, visit_bytes,
+                                     past_offset, chain, sink_stride, gate_stride,
+                                     H: tl.constexpr, G: tl.constexpr, PAGE: tl.constexpr,
+                                     WINDOW: tl.constexpr, E: tl.constexpr, DECODE: tl.constexpr = False,
+                                     MAPPED: tl.constexpr = False, FP8_KV: tl.constexpr = False):
+        # Adapted from vLLM's Inkling _rel_attention_kernel, Apache-2.0.
+        # Copyright contributors to the vLLM project.
+        # https://github.com/vllm-project/vllm/blob/main/vllm/models/inkling2/nvidia/ops/attention_sm90.py
+        # FastLLM has separate K/V page IDs and a padded verification chain per request.
+        BM: tl.constexpr = 16 if DECODE else 32
+        BN: tl.constexpr = 32 if DECODE else 64
+        D: tl.constexpr = 128
+        TOKENS: tl.constexpr = BM // G
+        LOG2E: tl.constexpr = 1.4426950408889634
+        tile, kv, req = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+        desc = Visit + req.to(tl.int64) * chain * visit_bytes
+        ptrs = desc.to(tl.pointer_type(tl.uint64))
+        kv_type: tl.constexpr = tl.float8e4nv if FP8_KV else tl.float16
+        key = tl.multiple_of(tl.load(ptrs).to(tl.pointer_type(kv_type)), 16)
+        value = tl.multiple_of(tl.load(ptrs + 1).to(tl.pointer_type(kv_type)), 16)
+        ids = tl.load(ptrs + 2).to(tl.pointer_type(tl.int32))
+        page_info = (desc + 24).to(tl.pointer_type(tl.int32))
+        first_page, page_len = tl.load(page_info), tl.load(page_info + 1)
+        state = (desc + past_offset).to(tl.pointer_type(tl.int32))
+        past = tl.load(state)
+        if DECODE:
+            live = 1
+        else:
+            live = tl.minimum(chain, tl.maximum(0, tl.load(state + 1)))
+        m, d = tl.arange(0, BM), tl.arange(0, D)
+        local = tile * TOKENS + m // G
+        head = kv * G + m % G
+        row = req.to(tl.int64) * chain + local
+        dest = (m < TOKENS * G) & (local < chain)
+        active = dest & (local < live)
+        channels = head[:, None] * D + d[None, :]
+        output_offset = row[:, None] * H * D + channels
+        if tile * TOKENS >= live:
+            tl.store(Out + output_offset, 0., dest[:, None])
+            return
+        q = tl.load(Q + output_offset, active[:, None], 0.)
+        if DECODE:
+            # Preserve the FP32 query and softmax weights with two FP16 products.
+            q_hi = q.to(tl.float16)
+            q_lo = (q - q_hi.to(tl.float32)).to(tl.float16)
+        pos = past + local
+        start = tl.maximum(0, past + tile * TOKENS - WINDOW + 1) // BN
+        end = tl.cdiv(past + tl.minimum(live, (tile + 1) * TOKENS), BN)
+        mx = tl.full((BM,), float("-inf"), tl.float32)
+        denom = tl.full((BM,), 0., tl.float32)
+        acc = tl.full((BM, D), 0., tl.float32)
+        for block in range(start, end):
+            t = block * BN + tl.arange(0, BN)
+            # Warmup pages and real replay pages may have different capacities.
+            if page_len == PAGE:
+                page, slot = t // PAGE, t % PAGE
+            else:
+                page = t // page_len
+                slot = t - page * page_len
+            page -= first_page
+            valid = (page >= 0) & (t < past + live)
+            offset = (slot * (H // G) + kv) * D
+            page_stride = page_len * (H // G) * D
+            krow, vrow = _inkling_page_rows(key, value, ids, page, valid, page_stride, offset, MAPPED)
+            k = tl.load(krow[None, :] + d[:, None], valid[None, :], 0.)
+            if DECODE:
+                score = (tl.dot(q_hi, k) + tl.dot(q_lo, k)) * 0.08838834764831845
+            else:
+                score = tl.dot(q, k.to(tl.bfloat16)) * (LOG2E * 0.08838834764831845)
+            dist = pos[:, None] - t[None, :]
+            visible = (dist >= 0) & (dist < WINDOW) & valid[None, :] & active[:, None]
+            bias_index = dist if DECODE else (t % E)[None, :]
+            bias = tl.load(Bias + (row * H + head)[:, None] * E + bias_index,
+                           visible & (dist < E), 0.)
+            if DECODE:
+                score = (score + bias) * LOG2E
+            else:
+                score += bias.to(tl.float32) * LOG2E
+            score = tl.where(visible, score, float("-inf"))
+            new_max = tl.maximum(mx, tl.max(score, 1))
+            safe = tl.where(new_max == float("-inf"), 0., new_max)
+            prob = tl.exp2(score - safe[:, None])
+            scale = tl.exp2(mx - safe)
+            denom = denom * scale + tl.sum(prob, 1)
+            v = tl.load(vrow[:, None] + d[None, :], valid[:, None], 0.)
+            if DECODE:
+                p_hi = prob.to(tl.float16)
+                p_lo = (prob - p_hi.to(tl.float32)).to(tl.float16)
+                acc = acc * scale[:, None] + tl.dot(p_hi, v) + tl.dot(p_lo, v)
+            else:
+                acc = acc * scale[:, None] + tl.dot(prob.to(tl.bfloat16), v.to(tl.bfloat16))
+            mx = new_max
+        sink = tl.load(Sink + row * sink_stride + head, dest, 0.).to(tl.float32) * LOG2E
+        upper = tl.maximum(mx, sink)
+        weight = tl.exp2(mx - upper)
+        norm = weight / (denom * weight + tl.exp2(sink - upper))
+        gate = tl.load(Gate + row[:, None] * gate_stride + channels, dest[:, None], 0.).to(tl.float32)
+        tl.store(Out + output_offset, tl.where(active[:, None], acc * norm[:, None] * tl.sigmoid(gate), 0.),
+                 dest[:, None])
+
+    @triton.jit
+    def fastllm_inkling_window_decode(Visit, Q, Bias, Sink, Gate, Out, visit_bytes,
+                                     past_offset, chain, sink_stride, gate_stride,
+                                     H: tl.constexpr, G: tl.constexpr, PAGE: tl.constexpr,
+                                     WINDOW: tl.constexpr, E: tl.constexpr, MAPPED: tl.constexpr = False):
+        fastllm_inkling_window_verify(Visit, Q, Bias, Sink, Gate, Out, visit_bytes,
+                                     past_offset, 1, sink_stride, gate_stride, H, G, PAGE, WINDOW, E, True, MAPPED)
+
+    @triton.jit
+    def fastllm_inkling_window_split(Visit, Q, Bias, Sink, Gate, Out, visit_bytes,
+                                    past_offset, chain, sink_stride, gate_stride,
+                                    H: tl.constexpr, G: tl.constexpr, PAGE: tl.constexpr,
+                                    WINDOW: tl.constexpr, E: tl.constexpr, BN: tl.constexpr, MAPPED: tl.constexpr = False):
+        # One CTA per KV head and time partition. mergeRelativeWarp reads only
+        # active partitions and applies the learned sink and output gate once.
+        split, kv = tl.program_id(0), tl.program_id(1)
+        splits = tl.num_programs(0)
+        ptrs = Visit.to(tl.pointer_type(tl.uint64))
+        key = tl.multiple_of(tl.load(ptrs).to(tl.pointer_type(tl.float16)), 16)
+        value = tl.multiple_of(tl.load(ptrs + 1).to(tl.pointer_type(tl.float16)), 16)
+        ids = tl.load(ptrs + 2).to(tl.pointer_type(tl.int32))
+        page_info = (Visit + 24).to(tl.pointer_type(tl.int32))
+        first_page, page_len = tl.load(page_info), tl.load(page_info + 1)
+        past = tl.load((Visit + past_offset).to(tl.pointer_type(tl.int32)))
+        length = tl.minimum(past + 1, WINDOW)
+        chunk = tl.maximum(16, tl.cdiv(length, splits))
+        if split * chunk >= length:
+            return
+        n = tl.arange(0, BN)
+        pos = past + 1 - length + split * chunk + n
+        if page_len == PAGE:
+            page, slot = pos // PAGE, pos % PAGE
+        else:
+            page = pos // page_len
+            slot = pos - page * page_len
+        valid = (n < chunk) & (pos <= past) & (page >= first_page)
+        d, m = tl.arange(0, 128), tl.arange(0, 16)
+        head = kv * G + m
+        q = tl.load(Q + head[:, None] * 128 + d[None, :], m[:, None] < G, 0.)
+        offset = (slot * (H // G) + kv) * 128
+        stride = page_len * (H // G) * 128
+        krow, vrow = _inkling_page_rows(key, value, ids, page - first_page, valid, stride, offset, MAPPED)
+        k = tl.load(krow[:, None] + d[None, :], valid[:, None], 0.)
+        v = tl.load(vrow[:, None] + d[None, :], valid[:, None], 0.)
+        q_hi = q.to(tl.float16)
+        qk = tl.dot(q_hi, tl.trans(k)) + tl.dot((q - q_hi.to(tl.float32)).to(tl.float16), tl.trans(k))
+        dist = past - pos
+        bias = tl.load(Bias + head[:, None] * E + dist[None, :],
+                       (m[:, None] < G) & valid[None, :] & (dist[None, :] < E), 0.)
+        scores = tl.where(valid[None, :], (qk * 0.08838834764831845 + bias) * 1.4426950408889634, -float("inf"))
+        maximum = tl.max(scores, 1)
+        prob = tl.exp2(scores - maximum[:, None])
+        denom = tl.sum(prob, 1)
+        p_hi = prob.to(tl.float16)
+        acc = tl.dot(p_hi, v) + tl.dot((prob - p_hi.to(tl.float32)).to(tl.float16), v)
+        row = split * H + head
+        tl.store(Out + row[:, None] * 128 + d[None, :], acc / denom[:, None], m[:, None] < G)
+        tl.store(Out + splits * H * 128 + row, maximum + tl.log2(denom), m < G)
+
+    @triton.jit
     def fastllm_small_projection(X, W, S, Y, rows, groups, N: tl.constexpr, K: tl.constexpr,
                                 FP8: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
         # One CTA owns a complete output tile: no rounded split-K partials.
@@ -37,6 +215,35 @@ if triton is not None:
         m = tl.arange(0, 16)
         kk = tl.arange(0, BK)
         acc = tl.zeros((16, BN), tl.float32)
+        for tile in range(tl.cdiv(K, BK)):
+            k = tile * BK + kk
+            a = tl.load(X + (m[:, None] * groups + group) * K + k[None, :],
+                        (m[:, None] < rows) & (k[None, :] < K), other=0.0)
+            b = tl.load(W + (group * N + n[:, None]) * K + k[None, :],
+                        (n[:, None] < N) & (k[None, :] < K), other=0)
+            if FP8:
+                b = b.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+                sk = tile * (BK // 32) + tl.arange(0, BK // 32)
+                scales = tl.load(S + ((group * N + n[:, None]) // 32) * (K // 32) + sk[None, :],
+                                 (n[:, None] < N) & (sk[None, :] * 32 < K), other=0.0)
+                # Load each block scale once, then broadcast across its 32 values.
+                b = tl.reshape(tl.reshape(b, (BN, BK // 32, 32)) * scales[:, :, None],
+                               (BN, BK)).to(tl.bfloat16)
+            acc = tl.dot(a, tl.trans(b), acc)
+        tl.store(Y + (m[:, None] * groups + group) * N + n[None, :], acc.to(tl.bfloat16),
+                 (m[:, None] < rows) & (n[None, :] < N))
+
+
+    @triton.jit
+    def fastllm_batched_projection(X, W, S, Y, rows, groups, N: tl.constexpr, K: tl.constexpr,
+                                FP8: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+        # One CTA owns a complete output tile: no rounded split-K partials.
+        tiles_n = tl.cdiv(N, BN)
+        n = (tl.program_id(0) % tiles_n) * BN + tl.arange(0, BN)
+        group = tl.program_id(1)
+        m = (tl.program_id(0) // tiles_n) * BM + tl.arange(0, BM)
+        kk = tl.arange(0, BK)
+        acc = tl.zeros((BM, BN), tl.float32)
         for tile in range(tl.cdiv(K, BK)):
             k = tile * BK + kk
             a = tl.load(X + (m[:, None] * groups + group) * K + k[None, :],
@@ -139,7 +346,7 @@ if triton is not None:
 
     @triton.jit
     def fastllm_mxfp4_grouped_activate(
-        Raw, Routes, Scores, Y, I: tl.constexpr, LIMIT: tl.constexpr, B: tl.constexpr
+        Raw, Routes, Scores, Y, Silu, I: tl.constexpr, LIMIT: tl.constexpr, B: tl.constexpr
     ):
         route = tl.load(Routes + tl.program_id(1))
         c = tl.program_id(0) * B + tl.arange(0, B)
@@ -148,7 +355,7 @@ if triton is not None:
         if LIMIT > 0:
             g = tl.minimum(g, LIMIT)
             u = tl.maximum(-LIMIT, tl.minimum(u, LIMIT))
-        val = ((g / (1 + libdevice.exp(-g)) * u) * tl.load(Scores + route)).to(tl.bfloat16).to(tl.float32)
+        val = ((tl.load(Silu + (g.to(tl.uint32, bitcast=True) >> 16)) * u) * tl.load(Scores + route)).to(tl.bfloat16).to(tl.float32)
         blocks = tl.reshape(tl.abs(val), (B // 32, 32))
         amax = tl.maximum(tl.max(blocks, 1), 1e-4) / 448.0
         bits = amax.to(tl.uint32, bitcast=True)
@@ -183,7 +390,7 @@ if triton is not None:
 
 
     @triton.jit
-    def fastllm_mxfp4_planar_grouped(X, W, Slots, Routes, Scores, Y, COUNT,
+    def fastllm_mxfp4_planar_grouped(X, W, Slots, Routes, Scores, Y, COUNT, Silu,
                                    H: tl.constexpr, I: tl.constexpr, TOPK: tl.constexpr,
                                    STRIDE: tl.constexpr, DOWN: tl.constexpr,
                                    GATE: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
@@ -227,7 +434,71 @@ if triton is not None:
                 u = up.to(tl.bfloat16).to(tl.float32)
                 value = tl.minimum(value, 10.0)
                 u = tl.maximum(-10.0, tl.minimum(u, 10.0))
-                value = ((value / (1.0 + libdevice.exp(-value)) * u) *
+                value = ((tl.load(Silu + (value.to(tl.uint32, bitcast=True) >> 16)) * u) *
+                         tl.load(Scores + route)[:, None]).to(tl.bfloat16).to(tl.float32)
+                blocks = tl.reshape(tl.abs(value), (16, BN // 32, 32))
+                amax = tl.maximum(tl.max(blocks, 2), 1e-4) / 448.0
+                bits = amax.to(tl.uint32, bitcast=True)
+                exponent = ((bits >> 23) & 255).to(tl.int32) - 127 + ((bits & 0x7fffff) != 0).to(tl.int32)
+                scales = libdevice.exp2(exponent.to(tl.float32))
+                scale = tl.reshape(tl.broadcast_to(scales[:, :, None], (16, BN // 32, 32)), (16, BN))
+                value = tl.maximum(-448.0, tl.minimum(448.0, value / scale)).to(tl.float8e4nv).to(tl.float32) * scale
+                value = value.to(tl.bfloat16)
+            tl.store(Y + route[:, None] * (I if GATE else H) + n[None, :], value, active[:, None])
+
+
+    @triton.jit
+    def fastllm_mxfp4_planar_grouped_batch(X, W, Slots, Routes, Scores, Y, COUNT, Silu,
+                                   H: tl.constexpr, I: tl.constexpr, TOPK: tl.constexpr,
+                                   STRIDE: tl.constexpr, DOWN: tl.constexpr,
+                                   GATE: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+        first = tl.program_id(1)
+        slot = tl.load(Slots + first)
+        previous = tl.load(Slots + first - 1, first > 0, other=-2)
+        # Separate 16-route tile for larger batches; keep the original kernel
+        # above unchanged. Expert runs are contiguous, but their starting
+        # offsets and lengths are dynamic and may cross any route boundary.
+        start = slot != previous
+        earlier = tl.load(Slots + first - 16, first >= 16, other=-2)
+        if slot >= 0 and slot == earlier:
+            lower = 0
+            upper = first
+            while lower < upper:
+                middle = (lower + upper) // 2
+                same = tl.load(Slots + middle) == slot
+                upper = tl.where(same, middle, upper)
+                lower = tl.where(same, lower, middle + 1)
+            start = ((first - lower) % 16) == 0
+        if slot >= 0 and start:
+            m = tl.arange(0, 16)
+            valid = (first + m < COUNT) & (m < 16)
+            active = tl.load(Slots + first + m, valid, other=-2) == slot
+            route = tl.load(Routes + first + m, valid, other=0)
+            row = route // TOPK if GATE else route
+            n = tl.program_id(0) * BN + tl.arange(0, BN)
+            K: tl.constexpr = H if GATE else I
+            N: tl.constexpr = 2 * I if GATE else H
+            acc = tl.zeros((16, BN), tl.float32)
+            if GATE:
+                up = tl.zeros((16, BN), tl.float32)
+            for begin in range(0, K, BK):
+                k = begin + 2 * tl.arange(0, BK // 2)
+                even = tl.load(X + row[:, None] * K + k[None, :], active[:, None], other=0)
+                odd = tl.load(X + row[:, None] * K + k[None, :] + 1, active[:, None], other=0)
+                we, wo = _fastllm_mxfp4_planar_tile(W, slot, n, begin, K, N,
+                                                   0 if GATE else DOWN, STRIDE, BN, BK)
+                acc = tl.dot(even, tl.trans(we), acc)
+                acc = tl.dot(odd, tl.trans(wo), acc)
+                if GATE:
+                    ue, uo = _fastllm_mxfp4_planar_tile(W, slot, n + I, begin, K, N, 0, STRIDE, BN, BK)
+                    up = tl.dot(even, tl.trans(ue), up)
+                    up = tl.dot(odd, tl.trans(uo), up)
+            value = acc.to(tl.bfloat16).to(tl.float32)
+            if GATE:
+                u = up.to(tl.bfloat16).to(tl.float32)
+                value = tl.minimum(value, 10.0)
+                u = tl.maximum(-10.0, tl.minimum(u, 10.0))
+                value = ((tl.load(Silu + (value.to(tl.uint32, bitcast=True) >> 16)) * u) *
                          tl.load(Scores + route)[:, None]).to(tl.bfloat16).to(tl.float32)
                 blocks = tl.reshape(tl.abs(value), (16, BN // 32, 32))
                 amax = tl.maximum(tl.max(blocks, 2), 1e-4) / 448.0
@@ -4761,6 +5032,55 @@ def compile_merge_moe_fp8(payload):
 
 
 
+def mxfp4_grouped_batch_cache_paths(payload):
+    arch = require_int(payload, "arch")
+    # Fixed original DSV4.1 layout and rounding, with runtime route count.
+    planar = payload.get("planar", False)
+    if not isinstance(planar, bool):
+        raise ValueError("planar must be boolean")
+    topk = payload.get("topk", 6)
+    if type(topk) is not int or topk not in ((3, 6) if planar else (6,)):
+        raise ValueError("unsupported grouped MXFP4 topk")
+    if not planar:
+        raise ValueError("grouped MXFP4 batch requires planar layout")
+    base = f"mxfp4_grouped_batch_v2_planar_sm{arch}_h5120_i2304_k{topk}_m16_n32_64_k256_w4_s2"
+    root = Path(payload["cache_dir"])
+    return {
+        name: root / f"{base}_{name}.cubin" for name in ("gate", "down")
+    }, root / f"{base}.json"
+
+
+def compile_mxfp4_grouped_batch(payload):
+    if triton is None:
+        raise RuntimeError(f"failed to import triton: {_triton_error}")
+    arch = require_int(payload, "arch")
+    if arch not in {120, 121}:
+        raise ValueError("grouped MXFP4 batch requires SM12x")
+    paths, meta_path = mxfp4_grouped_batch_cache_paths(payload)
+    if meta_path.exists() and all(p.exists() for p in paths.values()):
+        return json.loads(meta_path.read_text())
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    h, i, topk = 5120, 2304, payload.get("topk", 6)
+    down = 2 * i * (h // 32) * 17
+    stride = down + h * (i // 32) * 17
+    infos = {}
+    for name, bn in (("gate", 32), ("down", 64)):
+        infos[name] = _compile_cubin(fastllm_mxfp4_planar_grouped_batch,
+            dict(X="*bf16", W="*u8", Slots="*i32", Routes="*i32", Scores="*fp32",
+                 Y="*bf16" if name == "gate" else "*fp32", COUNT="i32", Silu="*fp32",
+                 H="constexpr", I="constexpr", TOPK="constexpr", STRIDE="constexpr",
+                 DOWN="constexpr", GATE="constexpr", BN="constexpr", BK="constexpr"),
+            dict(H=h, I=i, TOPK=topk, STRIDE=stride, DOWN=down, GATE=name == "gate", BN=bn, BK=256),
+            arch, 4, 2, paths[name], enable_fp_fusion=False)
+    meta = dict(ok=True, op="mxfp4_grouped_batch", version=2, planar=True, batch=True,
+                arch=arch, topk=topk,
+                kernels={k: dict(cubin=str(paths[k]), kernel=v.metadata.name,
+                                 shared=int(v.metadata.shared), num_warps=int(v.metadata.num_warps))
+                         for k,v in infos.items()})
+    meta_path.write_text(json.dumps(meta, sort_keys=True))
+    return meta
+
+
 def mxfp4_grouped_cache_paths(payload):
     arch = require_int(payload, "arch")
     # Fixed original DSV4.1 layout and rounding, with runtime route count.
@@ -4770,8 +5090,8 @@ def mxfp4_grouped_cache_paths(payload):
     topk = payload.get("topk", 6)
     if type(topk) is not int or topk not in ((3, 6) if planar else (6,)):
         raise ValueError("unsupported grouped MXFP4 topk")
-    base = (f"mxfp4_grouped_v6_planar_sm{arch}_h5120_i2304_k{topk}_n32_64_k256_w4_s2" if planar else
-            f"mxfp4_grouped_v3_sm{arch}_h5120_i2304_k6_n64_k128_w4_s3")
+    base = (f"mxfp4_grouped_v7_planar_sm{arch}_h5120_i2304_k{topk}_n32_64_k256_w4_s2" if planar else
+            f"mxfp4_grouped_v4_sm{arch}_h5120_i2304_k6_n64_k128_w4_s3")
     root = Path(payload["cache_dir"])
     return {
         name: root / f"{base}_{name}.cubin" for name in (("gate", "down") if planar else ("gate", "activate", "down"))
@@ -4796,12 +5116,12 @@ def compile_mxfp4_grouped(payload):
         for name, bn in (("gate", 32), ("down", 64)):
             infos[name] = _compile_cubin(fastllm_mxfp4_planar_grouped,
                 dict(X="*bf16", W="*u8", Slots="*i32", Routes="*i32", Scores="*fp32",
-                     Y="*bf16" if name == "gate" else "*fp32", COUNT="i32",
+                     Y="*bf16" if name == "gate" else "*fp32", COUNT="i32", Silu="*fp32",
                      H="constexpr", I="constexpr", TOPK="constexpr", STRIDE="constexpr",
                      DOWN="constexpr", GATE="constexpr", BN="constexpr", BK="constexpr"),
                 dict(H=h, I=i, TOPK=topk, STRIDE=stride, DOWN=down, GATE=name == "gate", BN=bn, BK=256),
                 arch, 4, 2, paths[name], enable_fp_fusion=False)
-        meta = dict(ok=True, op="mxfp4_grouped", version=6, planar=True, arch=arch, topk=topk,
+        meta = dict(ok=True, op="mxfp4_grouped", version=7, planar=True, arch=arch, topk=topk,
                     kernels={k: dict(cubin=str(paths[k]), kernel=v.metadata.name,
                                      shared=int(v.metadata.shared), num_warps=int(v.metadata.num_warps))
                              for k,v in infos.items()})
@@ -4841,6 +5161,7 @@ def compile_mxfp4_grouped(payload):
         fastllm_mxfp4_grouped_activate,
         dict(
             Raw="*bf16",
+            Silu="*fp32",
             Routes="*i32",
             Scores="*fp32",
             Y="*bf16",
@@ -4858,7 +5179,7 @@ def compile_mxfp4_grouped(payload):
     meta = dict(
         ok=True,
         op="mxfp4_grouped",
-        version=3,
+        version=4,
         arch=arch,
         kernels={
             k: dict(
@@ -4874,29 +5195,91 @@ def compile_mxfp4_grouped(payload):
     return meta
 
 
-def compile_small_projection(payload):
+def compile_inkling_window(payload):
+    split = payload["op"] == "inkling_window_split"
+    decode = split or payload["op"] == "inkling_window_decode"
+    arch, heads, group, window, extent, page = (require_int(payload, k) for k in
+        ("arch", "heads", "group", "window", "extent", "page"))
+    if (arch not in (120, 121) or not 1 <= group <= 32 or heads < group or heads % group or
+            page < 1 or window < 1 or extent < 16 or extent & (extent - 1)):
+        raise ValueError("unsupported Inkling window geometry")
+    if decode and group > 16:
+        raise ValueError("decode supports up to 16 grouped query heads")
+    root = Path(payload["cache_dir"])
+    root.mkdir(parents=True, exist_ok=True)
+    base = f"{payload['op']}_v1_sm{arch}_h{heads}_g{group}_w{window}_e{extent}_p{page}"
+    if split:
+        splits = require_int(payload, "splits")
+        if splits not in (16, 32) or window > 1024:
+            raise ValueError("unsupported Inkling window partition size")
+        base += f"_s{splits}"
+    mapped = payload.get("mapped_pages", False)
+    if mapped:
+        base += "_mapped"
+    fp8_kv = payload.get("fp8_kv", False)
+    if fp8_kv:
+        if decode:
+            raise ValueError("FP8 KV requires the verification kernel")
+        base += "_fp8"
+    cubin, meta = root / (base + ".cubin"), root / (base + ".json")
+    if cubin.is_file() and meta.is_file():
+        return json.loads(meta.read_text())
+    source = "*fp32" if decode else "*bf16"
+    pointers = dict(Visit="*u8", Q=source, Bias=source, Sink=source, Gate=source, Out="*bf16")
+    strides = dict.fromkeys(("visit_bytes", "past_offset", "chain", "sink_stride", "gate_stride"), "i32")
+    constants = dict(H=heads, G=group, PAGE=page, WINDOW=window, E=extent, MAPPED=mapped)
+    function = fastllm_inkling_window_decode if decode else fastllm_inkling_window_verify
+    if split:
+        function = fastllm_inkling_window_split
+        pointers.update(Sink="*bf16", Gate="*bf16", Out="*fp32")
+        constants["BN"] = max(16, triton.next_power_of_2(triton.cdiv(window, splits)))
+    elif not decode:
+        constants.update(DECODE=False, FP8_KV=fp8_kv)
+    kernel = _compile_cubin(function,
+                            {**pointers, **strides, **dict.fromkeys(constants, "constexpr")},
+                            constants, arch, 4, 2, cubin)
+    data = dict(ok=True, op=payload["op"], spec=base, cubin=str(cubin), kernel=kernel.metadata.name,
+                shared=int(kernel.metadata.shared), num_warps=int(kernel.metadata.num_warps))
+    meta.write_text(json.dumps(data))
+    return data
+
+
+def compile_projection(payload):
     if triton is None:
         raise RuntimeError(f"failed to import triton: {_triton_error}")
     arch, n, k, bn, bk = (require_int(payload, key) for key in
                          ("arch", "n", "k", "block_n", "block_k"))
+    op = payload["op"]
+    batched = op == "batched_projection"
+    bm = require_int(payload, "block_m") if batched else 0
+    if batched and bm not in {32, 64}:
+        raise ValueError("unsupported projection row tile")
     fp8 = int(payload["fp8"])
     if arch not in {120, 121} or n <= 0 or k <= 0 or n % 32 or k % 32 or fp8 not in {0, 1}:
-        raise ValueError("small projection requires SM12x, aligned BF16 / block-32 FP8 weights")
+        raise ValueError("projection requires SM12x, aligned BF16 / block-32 FP8 weights")
     if (bn, bk) not in {(64, 64), (64, 128), (32, 128), (32, 256)}:
-        raise ValueError("unsupported small projection tile")
+        raise ValueError("unsupported projection tile")
     root = Path(payload["cache_dir"])
-    base = f"small_projection_v1_sm{arch}_fp8{fp8}_n{n}_k{k}_bn{bn}_bk{bk}_w4_s3"
+    # Keep both existing cache namespaces and specializations unchanged.
+    row_tile = f"_bm{bm}" if batched else ""
+    base = f"{op}_v1_sm{arch}_fp8{fp8}_n{n}_k{k}{row_tile}_bn{bn}_bk{bk}_w4_s3"
     cubin, meta_path = root / (base + ".cubin"), root / (base + ".json")
     if meta_path.exists() and cubin.exists():
         return json.loads(meta_path.read_text())
     root.mkdir(parents=True, exist_ok=True)
-    compiled = _compile_cubin(fastllm_small_projection,
-        dict(X="*bf16", W="*u8" if fp8 else "*bf16", S="*fp32", Y="*bf16", rows="i32", groups="i32",
-             N="constexpr", K="constexpr", FP8="constexpr", BN="constexpr", BK="constexpr"),
-        dict(N=n, K=k, FP8=bool(fp8), BN=bn, BK=bk), arch, 4, 3, cubin)
-    meta = dict(ok=True, op="small_projection", version=1, arch=arch, n=n, k=k, fp8=fp8,
+    signature = dict(X="*bf16", W="*u8" if fp8 else "*bf16", S="*fp32", Y="*bf16", rows="i32", groups="i32",
+                     N="constexpr", K="constexpr", FP8="constexpr", BN="constexpr", BK="constexpr")
+    constants = dict(N=n, K=k, FP8=bool(fp8), BN=bn, BK=bk)
+    if batched:
+        signature["BM"] = "constexpr"
+        constants["BM"] = bm
+    compiled = _compile_cubin(fastllm_batched_projection if batched else fastllm_small_projection,
+                             signature, constants, arch, 4, 3, cubin)
+    meta = dict(ok=True, op=op, version=1, arch=arch, n=n, k=k, fp8=fp8,
                 block_n=bn, block_k=bk, cubin=str(cubin), kernel=compiled.metadata.name,
                 shared=int(compiled.metadata.shared), num_warps=int(compiled.metadata.num_warps))
+    if batched:
+        meta["block_m"] = bm
     meta_path.write_text(json.dumps(meta, sort_keys=True))
     return meta
 
@@ -4904,8 +5287,12 @@ def compile_small_projection(payload):
 def handle_compile(payload):
     op = payload.get("op")
     with _compile_lock:
-        if op == "small_projection":
-            return compile_small_projection(payload)
+        if op in ("inkling_window_verify", "inkling_window_decode", "inkling_window_split"):
+            return compile_inkling_window(payload)
+        if op in {"small_projection", "batched_projection"}:
+            return compile_projection(payload)
+        if op == "mxfp4_grouped_batch":
+            return compile_mxfp4_grouped_batch(payload)
         if op == "mxfp4_grouped":
             return compile_mxfp4_grouped(payload)
         if op == "linear":

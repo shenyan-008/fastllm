@@ -1,4 +1,6 @@
 import email
+import json
+from pathlib import Path
 import os
 from setuptools import setup
 
@@ -13,7 +15,7 @@ video_require = ['imageio', 'imageio-ffmpeg']
 all_require = server_require + download_require + tokenizer_require + video_require + pptx_require + document_require + data_require
 
 PACKAGE_INFO = {
-    "release": {"name": "ftllm", "version": "1.9.1"},
+    "release": {"name": "ftllm", "version": "1.9.3"},
     "nightly": {"name": "ftllm-nightly", "version": "0.0.0.3"},
 }
 
@@ -48,6 +50,10 @@ def resolve_package_info():
     return PACKAGE_INFO["release"]
 
 
+build_info = Path('ftllm/build_info.json')
+merged_media = build_info.is_file() and json.loads(build_info.read_text()).get('merged_media', False)
+media_require = ['nvidia-cufft-cu12'] if merged_media else []
+
 package_info = resolve_package_info()
 package_name = package_info["name"]
 package_version = package_info["version"]
@@ -68,9 +74,12 @@ setup (
     packages = ['ftllm', 'ftllm/deploy', 'ftllm/openai_server', 'ftllm/openai_server/protocal', 'ftllm/openai_server/tool_parsers'],
     package_data = {
         '': ['*.dll', '*.so', '*.dylib', '*.so.*', '*.html', '*.js', '*.mjs', '*.svg', 'build_info.json',
-             'fastllm_triton_server.py', 'launcher_assets/*',
+             'fastllm_triton_server.py', 'licenses/*/*', 'kernels/mxfp4_ep/*/*', 'launcher_assets/*',
              'launcher_assets/locales/*.json', 'webui_assets/*',
-             'ui_plugins/*/*', 'plugin_assets/*', 'minimax_h3_server', 'minimax_h3_generate', 'h3_assets/*']
+             'ui_plugins/*/*', 'plugin_assets/*', 'minimax_h3_server', 'minimax_h3_generate', 'h3_assets/*',
+             'minimax_h3_image_server', 'minimax_h3_image_generate', 'h3_image_assets/*',
+             'qwen_image_server', 'qwen_image_generate', 'qwen_image_assets/*',
+             'duo_live', 'duo_assets/*', 'duo_assets/presets/*', 'lingbot_world_assets/*']
     },
     install_requires=[
         'pyreadline3',
@@ -80,7 +89,7 @@ setup (
         'nvidia-cuda-runtime-cu12',
         'nvidia-cublas-cu12',
         'nvidia-nccl-cu12'
-    ] + all_require,
+    ] + media_require + all_require,
     extras_require={
         'all': all_require + ['aiohttp'],
         'server': server_require,

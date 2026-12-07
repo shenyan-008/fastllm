@@ -7,12 +7,38 @@ namespace fastllm { namespace cuda_launch {
 // all CTAs trigger before any early return. Ordinary stream launches and
 // pre-SM90 code retain the original ordering.
 // https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/programmatic-dependent-launch.html
-__device__ __forceinline__ void DependencyStart() {
+__device__ __forceinline__ void DependencyWait() {
 #if CUDART_VERSION >= 12000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cudaGridDependencySynchronize();
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void TriggerDependents() {
+#if CUDART_VERSION >= 12000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     cudaTriggerProgrammaticLaunchCompletion();
 #endif
 }
+__device__ __forceinline__ void DependencyStart() {
+    DependencyWait();
+    TriggerDependents();
+}
+
+#if CUDART_VERSION >= 12000
+// Callers that already checked the producer and consumer can use this directly.
+template <auto Kernel, class... Args>
+inline cudaError_t LaunchProgrammatic(dim3 grid, dim3 block, size_t shared, cudaStream_t stream, Args... args) {
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = shared;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    return cudaLaunchKernelEx(&cfg, Kernel, args...);
+}
+#endif
 
 template <auto Kernel, class... Args>
 bool Launch(dim3 grid, dim3 block, size_t shared, cudaStream_t stream, Args... args) {
@@ -33,17 +59,7 @@ bool Launch(dim3 grid, dim3 block, size_t shared, cudaStream_t stream, Args... a
         previousDevice = device;
     }
     if (capable) {
-        cudaLaunchConfig_t cfg{};
-        cfg.gridDim = grid;
-        cfg.blockDim = block;
-        cfg.dynamicSmemBytes = shared;
-        cfg.stream = stream;
-        cudaLaunchAttribute attr{};
-        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        attr.val.programmaticStreamSerializationAllowed = 1;
-        cfg.attrs = &attr;
-        cfg.numAttrs = 1;
-        if (cudaLaunchKernelEx(&cfg, Kernel, args...) != cudaSuccess)
+        if (LaunchProgrammatic<Kernel>(grid, block, shared, stream, args...) != cudaSuccess)
             return false;
         return cudaGetLastError() == cudaSuccess;
     }

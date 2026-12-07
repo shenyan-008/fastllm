@@ -16,6 +16,9 @@ LoadStageTiming &GetLoadStageTiming() {
 
 #include "model.h"
 #include "fastllm.h"
+#include "weights/safetensors_source.h"
+#include "weights/hy4_flash_experts.h"
+#include "weights/row_concat.h"
 #include "executor.h"
 #ifdef USE_NUMAS
 #include "devices/numas/numasdevice.h"
@@ -45,10 +48,13 @@ LoadStageTiming &GetLoadStageTiming() {
 #include "qwen3.h"
 #include "qwen3_moe.h"
 #include "hy_v3.h"
+#include "hy4_flash.h"
 #include "qwen3_next.h"
 #include "qwen4_exp.h"
 #include "kimi_k3.h"
 #include "qwen3_5.h"
+#include "sensenova_loop.h"
+#include "inkling2.h"
 #include "clover.h"
 #include "step3p5.h"
 #include "laguna.h"
@@ -528,9 +534,10 @@ namespace fastllm {
             const auto *mimo = dynamic_cast<const NaiveN05FlashModel *>(model);
             const std::string marker = ".mlp.experts.";
             const auto start = weightName.find(marker);
-            AssertInFastLLM(mimo && start != std::string::npos && data.dataType == FP8_E4M3 &&
-                           data.blockM == 128 && data.blockK == 128,
-                           "MiMo EP8 loader requires original FP8 experts.");
+            AssertInFastLLM(mimo && start != std::string::npos, "Invalid MiMo EP expert name.");
+            // Actual dtype/shape is validated as a group before packing.
+            // Unsupported formats can be resharded through the legacy path.
+            if (mimo->UsesPackedMoeSource()) data.directMemory = true;
             const int expert = std::stoi(weightName.substr(start + marker.size()));
             return PlaceMultiCudaWeightOnDevice(data, devices, mimo->Ep8ExpertDevice(expert, devices));
         }
@@ -603,6 +610,9 @@ namespace fastllm {
             model->model_struct == "qwen3_5" &&
             weightName.find(".mlp.experts.") != std::string::npos &&
             data.dataType == DataType::INT4_GROUP;
+        if (const auto *naive = dynamic_cast<const NaiveN05FlashModel *>(model))
+            data.cudaRepackSource = naive->UsesPackedMoeSource() &&
+                weightName.find(".mlp.experts.") != std::string::npos;
         if ((model->model_type == "deepseek_v4" ||
              model->model_type == "deepseek_v41") && routedExpert >= 0 &&
             !deepSeekV4TensorParallelExperts) {
@@ -959,6 +969,8 @@ namespace fastllm {
             model = (basellm*)(new MoeModel());
         } else if (modelType == "qwen3_moe") {
             model = (basellm*)(new Qwen3MOEModel());
+        } else if (modelType == "hy_v4_flash") {
+            model = new Hy4FlashModel();
         } else if (modelType == "hy_v3" || modelType == "HYV3ForCausalLM") {
             model = (basellm*)(new HyV3Model());
             model->model_type = "hy_v3";
@@ -1001,6 +1013,10 @@ namespace fastllm {
         } else if (modelType == "qwen3") {
             model = new Qwen3Model();
             model->model_type = "qwen3";
+        } else if (modelType == "inkling2_loop") {
+            model = new Inkling2Model();
+        } else if (modelType == "sensenova_loop") {
+            model = new SenseNovaLoopModel();
         } else if (modelType == "qwen3_5" || modelType == "qwen3_5_moe" || modelType == "qwen3_5_moe_text") {
             model = new Qwen3_5Model();
             model->model_type = modelType;
@@ -1113,7 +1129,8 @@ namespace fastllm {
         uint64_t len, bytes;
         uint8_t *buffer = nullptr;
         float *minsBuffer = nullptr, *scalesBuffer = nullptr;
-        int blockK, blockM;
+        int blockK = -1, blockM = -1;
+        std::shared_ptr<const TensorSource> source;
 
         SafeTensorItem() {} 
 
@@ -1747,6 +1764,11 @@ namespace fastllm {
             fastllm::ScopedLoadTimer _ownTimer(fastllm::GetLoadStageTiming().usCreateBuffer);
             fastllm::ScopedLoadTimer _totalTimer(fastllm::GetLoadStageTiming().bufferTotalUs);
             fastllm::GetLoadStageTiming().bufferCalls.fetch_add(1, std::memory_order_relaxed);
+            if (source) {
+                ClearBuffer();
+                buffer = source->Read(dstType);
+                return;
+            }
             //printf("read %s from %s [%llu %llu] (%f M)\n", this->tensorName.c_str(), this->fileName.c_str(), this->data_offsets[0], this->data_offsets[0] + this->bytes, (float)this->bytes / 1e6);
             FILE *fi = fopen(this->fileName.c_str(), "rb");
             int ret;
@@ -1776,14 +1798,14 @@ namespace fastllm {
                 }
             } else if (this->dtype == "F8_E8M0" ||
                        (this->dtype == "U8" &&
-                        StringEndWith(this->tensorName, ".weight_scale"))) {
+                        (StringEndWith(this->tensorName, ".weight_scale") ||
+                         StringEndWith(this->tensorName, ".weight_scale_inv")))) {
                 if (dstType != DataType::FLOAT32) {
                     ErrorInFastLLM("SafeTensorItem.CreateBuffer: E8M0 tensor " + this->tensorName + " should be loaded as float32.\n");
                 }
-                // compressed-tensors serializes MXFP4 E8M0 scales as plain U8.
-                // Restrict the U8 interpretation to compressed-tensors'
-                // weight_scale convention; unrelated U8 tensors remain plain
-                // integer data.
+                // MXFP4 and MXFP8 checkpoints can serialize E8M0 scales as
+                // plain U8. Restrict this interpretation to their weight-scale
+                // names; unrelated U8 tensors are not floating-point weights.
                 ClearBuffer();
                 buffer = new uint8_t[(size_t)len * sizeof(float)];
                 std::vector<uint8_t> ori(len);
@@ -1811,7 +1833,8 @@ namespace fastllm {
                 fclose(fi);
                 return;
             } else {
-                ErrorInFastLLM("SafeTensorItem.CreateBuffer: unsupport src dtype " + this->dtype + "\n");
+                ErrorInFastLLM("SafeTensorItem.CreateBuffer: unsupported src dtype " + this->dtype +
+                              " for " + this->tensorName + "\n");
             }
             
             int unitSize = 4;
@@ -1878,24 +1901,28 @@ namespace fastllm {
         std::set <std::string> fileNames;
         std::map <std::string, SafeTensorItem> itmeDict;
 
-        SafeTensors (const std::set <std::string> &fileNames) {
+        SafeTensors (const std::set <std::string> &fileNames, const std::set<std::string> &required = {}) {
             std::string error;
             this->fileNames = fileNames;
             for (auto &fileName : fileNames) {
-                FILE *f = fopen(fileName.c_str(), "rb");
-                uint64_t configBytes;
-                int ret = fread(&configBytes, 8, 1, f);
-                char *configString = new char[configBytes + 5];
-                ret = fread(configString, 1, configBytes, f);
-                configString[configBytes] = 0;
-                auto config = json11::Json::parse(configString, error);
-                for (auto it : config.object_items()) {
-                    if (it.first != "__metadata__" ) {
+                std::ifstream file(fileName, std::ios::binary | std::ios::ate);
+                const auto size = file.tellg();
+                uint64_t configBytes = 0;
+                file.seekg(0);
+                AssertInFastLLM(size >= 8 && file.read(reinterpret_cast<char*>(&configBytes), 8) &&
+                        configBytes <= static_cast<uint64_t>(size) - 8,
+                        "Invalid or missing safetensors shard: " + fileName);
+                std::string header(configBytes, '\0');
+                AssertInFastLLM(file.read(header.data(), configBytes).good(),
+                                "Cannot read safetensors header: " + fileName);
+                auto config = json11::Json::parse(header, error);
+                AssertInFastLLM(error.empty() && config.is_object(), "Invalid safetensors header: " + fileName);
+                for (const auto &it : config.object_items()) {
+                    if (it.first != "__metadata__" && (required.empty() || required.count(it.first))) {
                         itmeDict[it.first] = SafeTensorItem(it.first, fileName, it.second, 8 + configBytes);
                     }
                 }
 
-                delete[] configString;
             }
         }
 
@@ -1914,6 +1941,32 @@ namespace fastllm {
             return ret;
         }
     };
+
+    // Some W4A16 releases serialize E4M3 block scales as raw U8 bytes.
+    // Their build manifest identifies exactly which matrices use that encoding.
+    static void NormalizeRawNVFP4Scales(const std::string &path, SafeTensors &tensors) {
+        const std::string file = path + "nvfp4_build.json";
+        if (!FileExists(file)) return;
+        std::string error;
+        const auto manifest = json11::Json::parse(ReadAllFile(file), error);
+        if (manifest["format"].string_value() != "nvfp4-w4a16-g16") return;
+        for (const auto &entry : manifest["quantized"].array_items()) {
+            const std::string name = entry.string_value() + ".weight";
+            auto w = tensors.itmeDict.find(name);
+            auto scale = tensors.itmeDict.find(name + "_scale");
+            auto global = tensors.itmeDict.find(name + "_scale_2");
+            AssertInFastLLM(w != tensors.itmeDict.end() && scale != tensors.itmeDict.end() &&
+                            global != tensors.itmeDict.end(), "Missing NVFP4 tensors for " + name);
+            const auto &packed = w->second;
+            auto &block = scale->second;
+            AssertInFastLLM(packed.dtype == "U8" && packed.shape.size() == 2 &&
+                            (block.dtype == "U8" || block.dtype == "F8_E4M3") && block.shape.size() == 2 &&
+                            block.shape[0] == packed.shape[0] && block.shape[1] * 8 == packed.shape[1] &&
+                            global->second.dtype == "F32" && global->second.len == 1,
+                            "Invalid NVFP4 group-16 weights or scales for " + name);
+            block.dtype = "F8_E4M3";
+        }
+    }
 
     static bool IsPackedFP4StorageDType(const std::string &dtype) {
         return dtype == "I8" || dtype == "U8";
@@ -2814,6 +2867,67 @@ namespace fastllm {
                data.blockM > 0 && data.dims.size() == 2;
     }
 
+#ifdef USE_NUMAS
+    static bool HostMoeServingImport(const basellm &model) {
+        const char *serving = std::getenv("FASTLLM_CUDA_SERVING_WARMUP");
+        return serving && std::strcmp(serving, "1") == 0 &&
+               (model.SupportsDirectHostMoeImport(false) || model.SupportsDirectHostMoeImport(true));
+    }
+
+    static std::string DirectHostMoeDevice(const basellm &model, const std::string &name) {
+        if (name.find(".experts.") == std::string::npos) return {};
+        const auto device = GetSpecialWeightSelectedDevice(&model, name);
+        if (device == "cpu" && model.SupportsDirectHostMoeImport(true)) return device;
+        if (DeviceNameMatchesType(device, "numa") && model.SupportsDirectHostMoeImport(false) &&
+            !model.ShouldDelaySpecialWeightNumaRegistration(name)) return device;
+        return {};
+    }
+
+    // The caller has verified that these are single-writer, exclusive leaf inputs.
+    static bool TryImportHostGateUp(WeightMap &weights, const WeightMergeRuleSingle &rule,
+                                    std::unique_lock<std::mutex> &publicationLock, int numaShards) {
+        auto &map = weights.weight;
+        const Data &gate = map.at(rule.inputs[0]), &up = map.at(rule.inputs[1]);
+        if (!CanImportHostMoe(gate) || !CanImportHostMoe(up) || gate.dataType != up.dataType ||
+            gate.dims != up.dims || gate.blockK != up.blockK || gate.blockM != up.blockM ||
+            (gate.dataType != EXL3 && gate.blockK > 0 && gate.dims[0] % gate.blockK) ||
+            gate.dims[0] > INT_MAX / 2 || map.count(rule.output)) return false;
+
+        // unordered_map node transfer preserves Data addresses used by the arena registry.
+        decltype(weights.weight) result;
+        const std::vector<int> mergedDims{2 * gate.dims[0], gate.dims[1]};
+        Data &out = result.try_emplace(rule.output, gate.dataType, mergedDims).first->second;
+        out.name = rule.output;
+        out.isModelWeight = true;
+        out.perChannelAxis = gate.perChannelAxis;
+        out.group = gate.group;
+        out.groupCnt = gate.groupCnt;
+        auto gateOwner = map.extract(rule.inputs[0]);
+        auto upOwner = map.extract(rule.inputs[1]);
+        publicationLock.unlock();
+        bool imported;
+        try {
+            imported = TryImportHostMoe(out, gateOwner.mapped(), &upOwner.mapped(), numaShards);
+        } catch (...) {
+            publicationLock.lock();
+            map.insert(std::move(gateOwner));
+            map.insert(std::move(upOwner));
+            throw;
+        }
+        if (!imported) {
+            publicationLock.lock();
+            map.insert(std::move(gateOwner));
+            map.insert(std::move(upOwner));
+            return false;
+        }
+        gateOwner = {};
+        upOwner = {};
+        publicationLock.lock();
+        map.insert(result.extract(rule.output));
+        return true;
+    }
+#endif
+
     static void AppendCompactNVFP4Weight(Data &dst, const Data &src,
                                          uint64_t &weightOffset, uint64_t &scaleOffset) {
         AssertInFastLLM(IsCompactNVFP4Weight(dst) && IsCompactNVFP4Weight(src) &&
@@ -3112,6 +3226,14 @@ namespace fastllm {
         }
     }
 
+    std::unique_ptr<basellm> CreateLLMModelFromHF(const std::string &modelPath, DataType linearDataType,
+            int groupCnt, bool skipTokenizer, const std::string &modelConfig, const std::string &loraPath,
+            bool weightOnly, bool useMoeDataType, DataType moeDataType, int moeGroupCnt,
+            const std::string &dtypeConfigString, const ContextOptions &contextOptions) {
+        return CreateLLMModelFromHF(modelPath, linearDataType, groupCnt, skipTokenizer, modelConfig,
+                loraPath, weightOnly, useMoeDataType, moeDataType, moeGroupCnt, dtypeConfigString, contextOptions, false);
+    }
+
     // 从hf文件夹读取分词
     static basellm *CreateLLMModelFromGGUFMetadata(const json11::Json &params, const std::string &arch);
 
@@ -3280,11 +3402,12 @@ namespace fastllm {
     std::string ConvertGGUFTypeToFastllmType(const std::string &type) {
         static std::map <std::string, std::string> ggufTypeToFastllmTypeDict = {
             {"deepseek41", "deepseek_v41"}, {"deepseek_v41_text", "deepseek_v41"},
+            {"inkling2_loop", "inkling2_loop"},
             {"qwen2", "qwen2"}, // llama
             {"qwen3moe", "qwen3_moe"}, {"qwen3_moe", "qwen3_moe"}, // qwen3_moe
             {"qwen35", "qwen3_5"}, {"qwen3_5", "qwen3_5"}, // qwen3.5
             {"qwen35moe", "qwen3_5_moe"}, {"qwen3_5_moe", "qwen3_5_moe"},
-            {"qwen4exp", "qwen4_exp"},
+            {"qwen4exp", "qwen4_exp"}, {"hy_v4_flash", "hy_v4_flash"},
             {"glm4_moe", "glm4_moe"}, // glm4_moe
             {"glm-dsa", "glm_moe_dsa"}, {"glm_moe_dsa", "glm_moe_dsa"}, // glm_moe_dsa
             {"glm5next", "glm5_next"}, {"glm5-next", "glm5_next"},
@@ -3386,6 +3509,11 @@ namespace fastllm {
             addAlias(alias.first, alias.second);
         }
 
+        if (model->model_struct == "hy_v4_flash") {
+            const auto heads = GetGGUFArchParam(params, arch, "attention.head_count").array_items();
+            AssertInFastLLM(!heads.empty() && heads.front().int_value() > 0, "Invalid HY4 GGUF head counts.");
+            model->weight.AddDict("num_attention_heads", std::to_string(heads.front().int_value()));
+        }
         if (model->model_struct == "deepseek_v41") {
             for (const auto &alias : std::vector<std::pair<std::string, std::string>>{
                      {"o_lora_rank", "attention.output_lora_rank"}, {"o_groups", "attention.output_group_count"},
@@ -3587,7 +3715,7 @@ namespace fastllm {
             mergeScores.reserve(mergeItems.size());
             for (size_t i = 0; i < mergeItems.size(); i++) {
                 const std::string &pair = mergeItems[i].string_value();
-                if (model->weight.tokenizer.preTokenizer == "joyai-llm")
+                if (model->weight.tokenizer.preTokenizer == "joyai-llm" || model->weight.tokenizer.preTokenizer == "hy_v4")
                     model->weight.tokenizer.bpeMergeRanks.emplace(pair, int(i));
                 const size_t separator = pair.find(' ', 1);
                 if (separator == std::string::npos) {
@@ -3705,6 +3833,7 @@ namespace fastllm {
         const json11::Json &params, const std::string &arch) {
         basellm *model = CreateModelWithType(ConvertGGUFTypeToFastllmType(arch));
         LoadGGUFModelConfig(params, arch, model);
+        if (auto *inkling = dynamic_cast<Inkling2Model *>(model)) inkling->ConfigureGGUF(params);
         LoadGGUFTokenizer(params, model);
 
         auto setInt = [&](const std::string &key, int &target) {
@@ -4200,7 +4329,11 @@ namespace fastllm {
         const bool externalMtpGGUF = !externalMtpPath.empty() &&
             StringEndWith(externalMtpPath, ".gguf");
         const bool externalDsparkGGUF = externalMtpGGUF && model->model_struct == "deepseek_v41";
-        if (externalDsparkGGUF) {
+        std::vector<ReadGGUFTask> inklingDraftTasks;
+        auto *inkling = dynamic_cast<Inkling2Model *>(model);
+        if (externalMtpGGUF && inkling) {
+            inkling->ConfigureDraftGGUF(externalMtpPath, inklingDraftTasks);
+        } else if (externalDsparkGGUF) {
             AppendDeepSeekV41GGUFAux(model, params, externalMtpPath, false, readGGUFTasks);
         } else if (externalMtpGGUF) {
             AssertInFastLLM(model->model_struct == "qwen4_exp",
@@ -4302,6 +4435,8 @@ namespace fastllm {
         }
 
         arch = ConvertGGUFTypeToFastllmType(arch);
+        AssertInFastLLM((arch == "hy_v4_flash") == (params["general.architecture"].string_value() == "hy_v4_flash"),
+                        "HY4 GGUF architecture does not match the original model configuration.");
         if (arch == "deepseek_v41") {
             model->weight.AddDict("model_directory", ParentDirectoryWithSlash(ggufFileNames[0]));
         }
@@ -4352,6 +4487,17 @@ namespace fastllm {
         ReportModelLoadProgress("weights_prepare", 0, 1);
         for (auto &s : ggufFileNames) {
             AppendGGUFTasks(arch, s, readGGUFTasks);
+        }
+        if (inkling) {
+            inkling->PrepareGGUF(readGGUFTasks);
+            if (!inklingDraftTasks.empty()) inkling->LoadDraftGGUF(inklingDraftTasks);
+        }
+        if (arch == "hy_v4_flash") {
+            auto *hy = dynamic_cast<Hy4FlashModel *>(model);
+            AssertInFastLLM(hy && hy->UsesHostExperts(), "HY4 GGUF requires hybrid expert placement.");
+            hy->ImportGGUF(params, readGGUFTasks);
+            hy->OnModelWeightsLoaded();
+            return modelOwner;
         }
         if (arch == "deepseek_v41" && params["deepseek41.engram.present"].bool_value()) {
             const std::string name = params["deepseek41.engram.file"].string_value();
@@ -4588,7 +4734,7 @@ namespace fastllm {
 #endif
 #if defined(USE_NUMAS)
                 try {
-                    if (model->ShouldRegisterSpecialWeightForDeviceType(rule.output, "numa")) {
+                    if (mergeData.numasData.empty() && model->ShouldRegisterSpecialWeightForDeviceType(rule.output, "numa")) {
                         mergeData.weightSum.resize(1);
                         RegisterNumas(&mergeData, rule.type);
                     }
@@ -4604,6 +4750,16 @@ namespace fastllm {
         std::unordered_map<std::string, size_t> mergeOutputUses;
         for (const auto &group : model->weightMergeRules)
             for (const auto &rule : group.rules) ++mergeOutputUses[rule.output];
+#ifdef USE_NUMAS
+        const bool planHostImport = HostMoeServingImport(*model);
+        auto prepareGgufHostWeight = [](Data &weight, const std::string &type) {
+            if (!weight.cpuData || weight.isFake || weight.isDiskWeight || weight.mapFile ||
+                weight.dims.size() != 2 || weight.dims[0] % GetNumasMoeShardCount() != 0 ||
+                weight.dataType != DATA_GGUF_FORMAT) return;
+            weight.weightSum.resize(1);
+            RegisterNumas(&weight, type);
+        };
+#endif
         auto loadGGUFWeights = [&](const std::vector<std::string> &loadTensors) {
             if (loadTensors.empty()) {
                 return;
@@ -4619,6 +4775,9 @@ namespace fastllm {
                 std::vector<const ReadGGUFTask*> inputs;
                 std::vector<int> dims;
                 uint64_t bytes = 0;
+#ifdef USE_NUMAS
+                bool registerHost = false;
+#endif
             };
             std::unordered_map<std::string, size_t> positions;
             for (size_t i = 0; i < loadTensors.size(); ++i) positions.emplace(loadTensors[i], i);
@@ -4673,6 +4832,20 @@ namespace fastllm {
                     }
                 }
                 if (job.merge == nullptr) job.inputs.clear();
+#ifdef USE_NUMAS
+                if (planHostImport) {
+                    const std::string &name = job.merge ? job.merge->output : loadTensors[i];
+                    const auto special = model->specialWeights.find(name);
+                    const bool routed = job.merge ? job.merge->type == "linearSwiglu" &&
+                        job.merge->inputs.size() == 2 && model->moeLinears.count(job.merge->inputs[0]) &&
+                        model->moeLinears.count(job.merge->inputs[1]) :
+                        matches.empty() && !mergeOutputUses.count(name) && model->moeLinears.count(name);
+                    job.registerHost = routed && special != model->specialWeights.end() &&
+                        (job.merge || special->second == "linearColumn") &&
+                        DeviceNameMatchesType(DirectHostMoeDevice(*model, name), "numa") &&
+                        model->ShouldRegisterSpecialWeightForDeviceType(name, "numa");
+                }
+#endif
                 claimed[i] = true;
                 jobs.push_back(std::move(job));
             }
@@ -4749,12 +4922,11 @@ namespace fastllm {
                                 nullptr, nullptr, -1, -1, -1);
                             tensor->ClearBuffer();
                         }
-                        // Map publication, callbacks and erasure remain serialized;
-                        // only private buffer allocation and reads run outside the lock.
+                        // The private map node keeps the Data address stable for arena owners.
                         if (job.merge != nullptr) {
-                            std::lock_guard<std::mutex> weightGuard(locker);
+                            decltype(model->weight.weight) ready;
                             const auto type = job.inputs.front()->tensor.type;
-                            Data &merged = model->weight[job.merge->output];
+                            Data &merged = ready[job.merge->output];
                             merged.dataType = type == GGML_TYPE_F32 ? DataType::FLOAT32 :
                                 type == GGML_TYPE_F16 ? DataType::FLOAT16 : DataType::DATA_GGUF_FORMAT;
                             if (merged.dataType == DataType::DATA_GGUF_FORMAT) merged.ggmlType = type;
@@ -4765,13 +4937,22 @@ namespace fastllm {
                             merged.expansionSize = merged.Count(0);
                             merged.expansionBytes = job.bytes;
                             merged.cpuData = mergedBuffer.release();
+                            if (merged.dims.size() == 2) merged.CalcWeightSum();
+#ifdef USE_NUMAS
+                            if (job.registerHost) prepareGgufHostWeight(merged, job.merge->type);
+#endif
+                            std::lock_guard<std::mutex> weightGuard(locker);
+                            auto inserted = model->weight.weight.insert(ready.extract(job.merge->output));
+                            AssertInFastLLM(inserted.inserted, "Duplicate exclusive GGUF merge output.");
                             for (const auto *input : job.inputs) {
                                 allFinishNames.insert(input->name);
-                                merged.forceGGUFFp32Dequant |= input->weight->forceGGUFFp32Dequant;
+                                inserted.position->second.forceGGUFFp32Dequant |= input->weight->forceGGUFFp32Dequant;
                             }
-                            if (merged.dims.size() == 2) merged.CalcWeightSum();
-                            finishMergedWeight(*job.merge, merged);
+                            finishMergedWeight(*job.merge, inserted.position->second);
                         } else {
+#ifdef USE_NUMAS
+                            if (job.registerHost) prepareGgufHostWeight(*loadWeights[i], "linearColumn");
+#endif
                             std::lock_guard<std::mutex> weightGuard(locker);
                             allFinishNames.insert(weightName);
                             // 检查是否需要合并权重
@@ -4792,24 +4973,7 @@ namespace fastllm {
                                 for (auto &it : rule.rules) {
                                     for (auto input : it.inputs) {
                                         if (model->weight[input].dims.size() == 2) {
-                                            if (model->weight[input].groupCnt != -1 &&
-                                                model->weight[input].dims[1] % model->weight[input].groupCnt != 0) {
-                                                canMerge = false;
-                                                break;
-                                            }
-                                            if (model->weight[input].blockK != -1 &&
-                                                model->weight[input].dims[0] % model->weight[input].blockK != 0) {
-                                                canMerge = false;
-                                                break;
-                                            }
-                                            if (model->weight[input].blockM != -1 &&
-                                                model->weight[input].dims[1] % model->weight[input].blockM != 0) {
-                                                canMerge = false;
-                                                break;
-                                            }
-                                            if (model->weight[input].dataType != model->weight[it.inputs[0]].dataType ||
-                                                model->weight[input].ggmlType != model->weight[it.inputs[0]].ggmlType ||
-                                                model->weight[input].dims[1] != model->weight[it.inputs[0]].dims[1]) {
+                                            if (!CanConcatWeightRows(model->weight[input], model->weight[it.inputs[0]])) {
                                                 canMerge = false;
                                                 break;
                                             }
@@ -4929,7 +5093,7 @@ namespace fastllm {
                             try {
                                 if (!needMerge && model->ShouldRegisterSpecialWeightForDeviceType(weightName, "numa")) {
                                     auto weightIt = model->weight.weight.find(weightName);
-                                    if (weightIt != model->weight.weight.end()) {
+                                    if (weightIt != model->weight.weight.end() && weightIt->second.numasData.empty()) {
                                         weightIt->second.weightSum.resize(1);
                                         RegisterNumas(&weightIt->second, model->specialWeights[weightName]);
                                     }
@@ -5045,7 +5209,7 @@ namespace fastllm {
     std::unique_ptr <basellm> CreateLLMModelFromHF(const std::string &modelPath, 
                                                     DataType linearDataType, int groupCnt, bool skipTokenizer, const std::string &modelConfig,
                                                     const std::string &loraPath, bool weightOnly, bool useMoeDataType, DataType moeDataType, int moeGroupCnt,
-                                                    const std::string &dtypeConfigString, const ContextOptions &contextOptions) {
+                                                    const std::string &dtypeConfigString, const ContextOptions &contextOptions, bool pdPrefillOnly) {
         if (moeGroupCnt == -1) {
             moeGroupCnt = groupCnt;
         }
@@ -5133,27 +5297,6 @@ namespace fastllm {
                 stFiles.insert(path + it.second.string_value());
             }
         }
-        if (!dsparkPath.empty()) {
-            std::string dsparkIndexFile =
-                dsparkPath + "model.safetensors.index.json";
-            if (!FileExists(dsparkIndexFile)) {
-                AssertInFastLLM(
-                    FileExists(dsparkPath + "model.safetensors"),
-                    "DSpark checkpoint has no model.safetensors: " +
-                    dsparkPath);
-                stFiles.insert(dsparkPath + "model.safetensors");
-            } else {
-                std::string dsparkIndexError;
-                auto dsparkIndex = json11::Json::parse(
-                    ReadAllFile(dsparkIndexFile),
-                    dsparkIndexError)["weight_map"];
-                AssertInFastLLM(dsparkIndexError.empty(),
-                                "Failed to parse DSpark safetensors index.");
-                for (auto it : dsparkIndex.object_items()) {
-                    stFiles.insert(dsparkPath + it.second.string_value());
-                }
-            }
-        }
         if (!dflashPath.empty()) {
             std::string dflashIndexFile =
                 dflashPath + "model.safetensors.index.json";
@@ -5178,10 +5321,39 @@ namespace fastllm {
         fastllm::MarkLoadStage(fastllm::GetLoadStageTiming().tStartMs);
         SafeTensors safeTensors(stFiles);
         fastllm::MarkLoadStage(fastllm::GetLoadStageTiming().tHeadersMs);
+        NormalizeRawNVFP4Scales(path, safeTensors);
 
         // 2. 创建网络基本信息
         std::string configFile = path + "config.json";
         auto config = weightOnly ? json11::Json() : json11::Json::parse(ReadAllFile(configFile), error);
+        // Publishers may keep the large Engram lookup tables separate.
+        // Import only those tables; unrelated weights in their shards must not
+        // replace projections from the selected checkpoint.
+        std::string engramPath = config["engram_table_dir"].string_value();
+        if (const char *env = std::getenv("FASTLLM_DSV41_ENGRAM_PATH"))
+            if (*env) engramPath = env;
+        if (!engramPath.empty()) {
+            if (engramPath.back() != '/' && engramPath.back() != '\\') engramPath += '/';
+            std::set<std::string> files;
+            const std::string indexFile = engramPath + "model.safetensors.index.json";
+            if (FileExists(indexFile)) {
+                std::string parseError;
+                auto index = json11::Json::parse(ReadAllFile(indexFile), parseError)["weight_map"];
+                AssertInFastLLM(parseError.empty(), "Invalid Engram safetensors index.");
+                for (const auto &entry : index.object_items())
+                    if (entry.first.find(".engram.embed.") != std::string::npos)
+                        files.insert(engramPath + entry.second.string_value());
+            } else {
+                for (const auto &entry : fs::directory_iterator(engramPath))
+                    if (fs::is_regular_file(entry) && entry.path().extension() == ".safetensors")
+                        files.insert(entry.path().string());
+            }
+            AssertInFastLLM(!files.empty(), "Engram path has no safetensors tables: " + engramPath);
+            SafeTensors external(files);
+            for (const auto &entry : external.itmeDict)
+                if (entry.first.find(".engram.embed.") != std::string::npos)
+                    safeTensors.itmeDict[entry.first] = entry.second;
+        }
         bool isAwqModel = false;
         int awqGroupCnt = 128;
         std::string modelType = "";
@@ -5221,6 +5393,7 @@ namespace fastllm {
         }
         std::unique_ptr<basellm> modelOwner(CreateModelWithType(modelType));
         basellm *model = modelOwner.get();
+        model->pdPrefillOnly = pdPrefillOnly;
         if (isJsonModel) {
             ((GraphLLMModel*)model)->graphLLMModelConfig->Init(modelConfig);
         }
@@ -5317,6 +5490,8 @@ namespace fastllm {
         }
 
         // 4.0 更新模型信息
+        if (model->model_struct == "inkling2_loop" && !config["text_config"]["model_max_length"].is_null())
+            model->weight.AddDict("text_config.max_position_embeddings", config["text_config"]["model_max_length"].dump());
         model->ConfigureContext(contextOptions);
         if (model->YarnConfig() && !dsparkPath.empty()) {
             throw std::invalid_argument("Context extension with an external DSpark draft is not implemented; disable the external draft.");
@@ -5330,6 +5505,82 @@ namespace fastllm {
         if (model->contextPlan.configured) model->max_positions = model->contextPlan.effectiveLength;
 
         // 4.1 读取权重
+        if (!dsparkPath.empty()) {
+            const auto required = model->PDDraftContextWeightNames();
+            std::set<std::string> draftFiles;
+            std::string dsparkIndexFile =
+                dsparkPath + "model.safetensors.index.json";
+            if (!FileExists(dsparkIndexFile)) {
+                AssertInFastLLM(
+                    FileExists(dsparkPath + "model.safetensors"),
+                    "DSpark checkpoint has no model.safetensors: " +
+                    dsparkPath);
+                draftFiles.insert(dsparkPath + "model.safetensors");
+            } else {
+                std::string dsparkIndexError;
+                auto dsparkIndex = json11::Json::parse(
+                    ReadAllFile(dsparkIndexFile),
+                    dsparkIndexError)["weight_map"];
+                AssertInFastLLM(dsparkIndexError.empty(),
+                                "Failed to parse DSpark safetensors index.");
+                for (const auto &name : required)
+                    AssertInFastLLM(dsparkIndex[name].is_string(),
+                                    "Missing P-side draft KV weight in index: " + name);
+                for (const auto &it : dsparkIndex.object_items()) {
+                    if (required.empty() || required.count(it.first))
+                        draftFiles.insert(dsparkPath + it.second.string_value());
+                }
+            }
+            SafeTensors draft(draftFiles, required);
+            for (const auto &name : required)
+                AssertInFastLLM(draft.itmeDict.count(name), "Missing P-side draft KV weight: " + name);
+            for (const auto &item : draft.itmeDict)
+                safeTensors.itmeDict[item.first] = item.second;
+        }
+        NormalizeSafeTensorSources(config["quantization_config"]["quant_method"].string_value(), safeTensors.itmeDict);
+        if (auto *inkling = dynamic_cast<Inkling2Model *>(model)) {
+            if (inkling->draftEnabled()) {
+                const std::string draftFile = path + "mtp.safetensors";
+                AssertInFastLLM(FileExists(draftFile), "Inkling DSpark requires " + draftFile);
+                SafeTensors draft({draftFile});
+                for (const auto &entry : draft.itmeDict) {
+                    const std::string name = "inkling_draft." + entry.first;
+                    safeTensors.itmeDict[name] = entry.second;
+                    safeTensors.itmeDict[name].tensorName = name;
+                }
+            }
+            for (const auto &entry : safeTensors.itmeDict) {
+                const auto &t = entry.second;
+                if (entry.first.find(".mlp.experts.") != std::string::npos)
+                    inkling->expertTensors.emplace(entry.first, inkling2::TensorRange{
+                        t.fileName, t.dtype, t.intShape, t.data_offsets.at(0), t.data_offsets.at(1)});
+            }
+        }
+        if (config["model_type"].string_value() == "hy_v4_flash") {
+            const auto &text = config["text_config"];
+            for (const auto &layer : text["engram_layer_ids"].array_items()) {
+                const std::string name = "model.layers." + std::to_string(layer.int_value() - 1) +
+                                         ".engram_layer.";
+                AssertInFastLLM(safeTensors.itmeDict.count(name + "multi_head_embedding.embedding.weight") &&
+                                safeTensors.itmeDict.count(name + "lookup_table"),
+                                "Missing HY4-Flash Engram tensors at " + name);
+            }
+        } else {
+            const auto &textConfig = config["text_config"].is_object() ? config["text_config"] : config;
+            for (const auto &layer : textConfig["engram_layer_ids"].array_items()) {
+                const std::string name = "layers." + std::to_string(layer.int_value()) + ".engram.embed.";
+                AssertInFastLLM(safeTensors.itmeDict.count(name + "weight") && safeTensors.itmeDict.count(name + "scale"),
+                    "Checkpoint is missing Engram tables; supply --engram-path or FASTLLM_DSV41_ENGRAM_PATH.");
+            }
+        }
+        if (auto *hy = dynamic_cast<Hy4FlashModel *>(model)) {
+            hy->SetConfig(config);
+            for (const auto &entry : safeTensors.itmeDict) {
+                const auto &t = entry.second;
+                hy->AddSource(entry.first, t.fileName, t.dtype, t.intShape, t.data_offsets.at(0), t.bytes);
+            }
+            if (hy->UsesHostExperts()) SplitHy4FlashExperts(safeTensors.itmeDict, config["text_config"]);
+        }
         auto tensors = safeTensors.GetSortedItemNames();
         fastllm::MarkLoadStage(fastllm::GetLoadStageTiming().tSortedNamesMs);
         
@@ -5396,6 +5647,12 @@ namespace fastllm {
             // draft.  Still let an explicit dtype_config override registered
             // DFlash linear weights, which is useful when both models must fit
             // on a single GPU.
+            // Explicit projection rules may quantize Naive's otherwise BF16
+            // matrices. Keep defaults, router, embeddings and draft unchanged.
+            if (dataType == DataType::BFLOAT16 && model->model_struct == "naive_n05_flash" &&
+                weightName.rfind("model.layers.", 0) == 0 &&
+                weightName.find(".mlp.experts.") == std::string::npos &&
+                StringEndWith(weightName, "_proj.weight")) return true;
             return dataType == DataType::BFLOAT16 &&
                    weightName.rfind("dflash.", 0) == 0 &&
                    model->weight.linearNames.find(weightName) !=
@@ -5415,6 +5672,16 @@ namespace fastllm {
                 }
             }
         }
+
+        auto defaultLinearType = [&](DataType mapped, const std::string &name) {
+            DataType source;
+            if (model->model_type == "sensenova_loop" && mapped == DATA_AUTO_LINEAR &&
+                name.rfind("model.language_model.layers.", 0) == 0 &&
+                TryGetPackedFP4DataType(safeTensors, name, source) && source == NVFP4_BLOCK_16) {
+                return NVFP4_BLOCK_16_E4M3_PACKED;
+            }
+            return mapped;
+        };
 
         int cur = 0;
         long long totalBytes = 0;
@@ -5442,9 +5709,9 @@ namespace fastllm {
             for (auto &it : tensorMap[tensorName]) {
                 std::string weightName = it.first;
                 allWeightNames.insert(weightName);
-                auto dataType = it.second;
+                auto dataType = defaultLinearType(it.second, tensorName);
                 int ggmlType = -1;
-                if (canApplyDtypeRule(weightName, dataType) &&
+                if (canApplyDtypeRule(weightName, it.second) &&
                     dtypeRules.size() > 0) {
                     int groupCnt = -1;
                     ParseDataType(weightName, dtypeRules, dataType, groupCnt, ggmlType);
@@ -5484,6 +5751,8 @@ namespace fastllm {
                 if (isPackedInt4Group) {
                     dataType = packedInt4Info.dataType;
                 }
+                if (tensor.source && tensor.source->StoredType() != DATA_AUTO_NONE)
+                    dataType = oriDataType = tensor.source->StoredType();
                 if (tensor.dtype == "I64") {
                     dataType = DataType::INT32PARAM;
                 }
@@ -5510,6 +5779,8 @@ namespace fastllm {
                 }
             }
 
+            if (tensor.source) for (const auto &target : tensorMap[tensorName])
+                tensor.source->Configure(model->weight[target.first]);
             totalBytes += tensor.bytes;
             int current = ++cur;
             printf("Load %d \r", current * 100 / prepareTotal);
@@ -5648,6 +5919,47 @@ namespace fastllm {
         std::set<std::string> chunkedStarted;
         std::set<std::string> chunkedConsumed;
         std::mutex chunkedMutex;
+#ifdef USE_NUMAS
+        // Only an inference server may retire checkpoint buffers eagerly. Other HF
+        // consumers (including exporters) keep their canonical CPU tensors.
+        std::map<std::string, int> directHostGateUps, directHostDown;
+        if (HostMoeServingImport(*model)) {
+            std::unordered_map<std::string, int> writers, mergeWriters;
+            for (const auto &group : model->weightMergeRules)
+                for (const auto &rule : group.rules) ++mergeWriters[rule.output];
+            for (const auto &source : tensorMap)
+                for (const auto &target : source.second) ++writers[target.first];
+            int numaShards = 0;
+            auto planHost = [&](const std::string &name, std::map<std::string, int> &destinations) {
+                const auto placement = DirectHostMoeDevice(*model, name);
+                if (placement == "cpu") {
+                    destinations.emplace(name, 0);
+                } else if (!placement.empty()) {
+                    if (!numaShards) {
+                        HostMoePlacementScope bound(false);
+                        numaShards = GetNumasMoeShardCount();
+                    }
+                    destinations.emplace(name, numaShards);
+                }
+            };
+            for (const auto &special : model->specialWeights)
+                if (special.second == "linearColumn" && writers[special.first] == 1 && !mergeWriters.count(special.first) &&
+                    model->moeLinears.count(special.first) && mergeIndex.Find(special.first).empty())
+                    planHost(special.first, directHostDown);
+            for (const auto &group : model->weightMergeRules) {
+                if (group.rules.size() != 1) continue;
+                const auto &rule = group.rules.front();
+                if (rule.type == "linearSwiglu" && rule.inputs.size() == 2 &&
+                    group.allInputs.size() == 2 && rule.inputs[0] != rule.inputs[1] && writers[rule.output] == 0 &&
+                    mergeWriters.at(rule.output) == 1 && !mergeWriters.count(rule.inputs[0]) && !mergeWriters.count(rule.inputs[1]) &&
+                    model->moeLinears.count(rule.inputs[0]) && model->moeLinears.count(rule.inputs[1]) &&
+                    writers[rule.inputs[0]] == 1 && writers[rule.inputs[1]] == 1 &&
+                    mergeIndex.Find(rule.inputs[0]).size() == 1 && mergeIndex.Find(rule.inputs[1]).size() == 1 &&
+                    mergeIndex.Find(rule.output).empty())
+                    planHost(rule.output, directHostGateUps);
+            }
+        }
+#endif
         auto loadSafeTensorRange = [&](int st, int end) {
                     fastllm::ScopedLoadTimer _workerWall(
                         fastllm::GetLoadStageTiming().workerWallUs);
@@ -5755,7 +6067,7 @@ namespace fastllm {
                                 std::lock_guard<std::mutex> weightGuard(locker);
                                 destinationWeight = &model->weight.weight.at(weightName);
                             }
-                            auto dataType = it.second;
+                            auto dataType = defaultLinearType(it.second, tensorName);
                             int ggmlType = -1;
                             fastllm::ScopedLoadTimer _dtypeParse(
                                 fastllm::GetLoadStageTiming().dtypeParseUs);
@@ -5769,7 +6081,7 @@ namespace fastllm {
                                     ? ((isAwqModel && !useMoeDataType) ? awqGroupCnt : moeGroupCnt)
                                     : groupCnt;
 
-                            if (canApplyDtypeRule(weightName, dataType) &&
+                            if (canApplyDtypeRule(weightName, it.second) &&
                                 dtypeRules.size() > 0) {
                                 ParseDataType(weightName, dtypeRules, dataType, curGroupCnt, ggmlType);
 /*
@@ -5852,10 +6164,14 @@ namespace fastllm {
                                 }
                             }
 
+                            if (tensor.source && tensor.source->StoredType() != DATA_AUTO_NONE)
+                                dataType = oriDataType = tensor.source->StoredType();
                             _dtypeParse.Stop();
                             WeightType diskLazyWeightType = GetDiskLazyWeightType(
                                 model, weightName, tensor.bytes, mergeIndex);
                             bool diskLazyWeight = diskLazyWeightType != WeightType::NONE;
+                            AssertInFastLLM(!diskLazyWeight || !tensor.source,
+                                "Compound source disk execution is not supported; choose CPU, NUMA or CUDA expert storage.");
                             if (diskLazyWeight) {
                                 if (packedInt4Info.isAffine) {
                                     ErrorInFastLLM(
@@ -6068,8 +6384,15 @@ namespace fastllm {
                             }
                             tensor.ClearBuffer();
 
+#ifdef USE_NUMAS
+                            auto down = directHostDown.find(weightName);
+                            if (down != directHostDown.end())
+                                TryImportHostMoe(*destinationWeight, *destinationWeight, nullptr, down->second);
+#endif
                             // Match the GGUF loader: publish, merge, erase and
                             // register weights as one map mutation transaction.
+                            // Publish only complete tensors. Exclusive host gate/up pairs transfer
+                            // both source nodes to the winning worker while it owns this lock.
                             fastllm::ScopedLoadTimer _lockerWait(fastllm::GetLoadStageTiming().lockerWaitUs);
                             std::unique_lock<std::mutex> weightGuard(locker);
                             _lockerWait.Stop();
@@ -6098,23 +6421,7 @@ namespace fastllm {
                                 for (auto &it : rule.rules) {
                                     for (auto input : it.inputs) {
                                         if (model->weight[input].dims.size() == 2) {
-                                            if (model->weight[input].groupCnt != -1 && 
-                                                model->weight[input].dims[1] % model->weight[input].groupCnt != 0) {
-                                                canMerge = false;
-                                                break;
-                                            }
-                                            if (model->weight[input].blockK != -1 && 
-                                                model->weight[input].dims[0] % model->weight[input].blockK != 0) {
-                                                canMerge = false;
-                                                break;
-                                            }
-                                            if (model->weight[input].blockM != -1 && 
-                                                model->weight[input].dims[1] % model->weight[input].blockM != 0) {
-                                                canMerge = false;
-                                                break;
-                                            }
-                                            if (model->weight[input].dataType != model->weight[it.inputs[0]].dataType ||
-                                                model->weight[input].dims[1] != model->weight[it.inputs[0]].dims[1]) {
+                                            if (!CanConcatWeightRows(model->weight[input], model->weight[it.inputs[0]])) {
                                                 canMerge = false;
                                                 break;
                                             }
@@ -6129,6 +6436,15 @@ namespace fastllm {
                                     if (allWeightNames.find(it.inputs[0]) == allWeightNames.end()) {
                                         continue;
                                     }
+#ifdef USE_NUMAS
+                                    auto gateUp = directHostGateUps.find(it.output);
+                                    if (gateUp != directHostGateUps.end() && TryImportHostGateUp(
+                                            model->weight, it, weightGuard, gateUp->second)) {
+                                        allFinishNames.insert(it.output);
+                                        model->OnWeightLoaded(it.output, allFinishNames);
+                                        continue;
+                                    }
+#endif
                                     std::string mergedWeightName = it.output;
                                     int dim0Len = 0;
                                     for (auto input : it.inputs) {
@@ -6171,6 +6487,10 @@ namespace fastllm {
                                         mergeData.groupCnt = model->weight[input0].groupCnt;
                                         mergeData.blockK = model->weight[input0].blockK;
                                         mergeData.blockM = model->weight[input0].blockM;
+                                        std::vector<const Data *> parts;
+                                        for (const auto &input : it.inputs) parts.push_back(&model->weight[input]);
+                                        ConfigureWeightRowConcat(mergeData, parts);
+
 
                                         if (AllInputsAreDiskWeights(model->weight.weight, it.inputs)) {
                                             MergeDiskWeightMeta(model->weight.weight, it.inputs, mergeData);
@@ -6247,7 +6567,7 @@ namespace fastllm {
                             try {
                                 if (!needMerge && model->ShouldRegisterSpecialWeightForDeviceType(weightName, "numa")) {
                                     auto weightIt = model->weight.weight.find(weightName);
-                                    if (weightIt != model->weight.weight.end()) {
+                                    if (weightIt != model->weight.weight.end() && weightIt->second.numasData.empty()) {
                                         weightIt->second.weightSum.resize(1);
                                         RegisterNumas(&weightIt->second, model->specialWeights[weightName]);
                                     }
@@ -6484,6 +6804,7 @@ namespace fastllm {
             }
         }
         SafeTensors safeTensors(stFiles);
+        NormalizeRawNVFP4Scales(path, safeTensors);
 
         // 2. 创建网络基本信息
         std::string configFile = path + "config.json";

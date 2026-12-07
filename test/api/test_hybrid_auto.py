@@ -1122,6 +1122,24 @@ class HybridAutoTest(unittest.TestCase):
             b = auto._v41_runtime_bytes(a, g, 'pp', {0:1, 1:1}, 0, 8192, 1, 1024)
         self.assertEqual(b['staging'][1]-b['staging'][0], (16+7*3)*24*MiB + 2*64*1024)
 
+    def test_v41_pure_gpu_verifier_workspace_is_bounded_and_counts_draft(self):
+        g = auto.geometry(self.dspark_metadata(), "fp4", 0, 7)
+        g.runtime['expert_records'] = {0: 8*MiB, 2: 8*MiB, 4: 24*MiB, 5: 24*MiB}
+        a = args(auto=True, dspark=7, moe_device_layers=-1)
+        def reserve(batch):
+            return auto._v41_runtime_bytes(a, g, 'pp', {0:1, 1:1}, 0, 8192, batch, 1024)['staging']
+        with patch.dict(os.environ, {'FASTLLM_CUDA_GRAPH':'0'}, clear=True):
+            hybrid = {b: reserve(b) for b in [1, 4]}
+            os.environ['FASTLLM_DSV41_MOE_CACHE_MODE'] = 'gpu'
+            extra = {b: {d: reserve(b)[d]-hybrid[b][d] for d in (0,1)} for b in [1,4]}
+            self.assertEqual(extra[1], extra[4])
+            self.assertGreaterEqual(extra[1][0], 8*g.hidden*2 + 8*g.topk*(g.intermediate*2+g.hidden*4))
+            self.assertGreater(extra[1][1], extra[1][0])  # independent draft cache group
+            a.moe_cuda_cache = 0
+            pure = reserve(1)
+            del os.environ['FASTLLM_DSV41_MOE_CACHE_MODE']
+            self.assertEqual(pure, reserve(1))
+
     def test_v41_pp_upload_uses_global_record_and_coexisting_batch_rings(self):
         g = auto.geometry(self.dspark_metadata(), "fp4", 0, 7)
         g.runtime["expert_records"] = {0: 8*MiB, 2: 24*MiB}
@@ -1133,6 +1151,21 @@ class HybridAutoTest(unittest.TestCase):
         # restore record. Both PP devices use the group's largest record.
         expected = (16 + 8*g.topk + 16 + 3)*24*MiB + 3*64*1024
         self.assertEqual(b["staging"], {0: expected, 1: expected})
+
+    def test_v41_pure_full_graph_has_no_hybrid_upload_ring(self):
+        g = auto.geometry(self.dspark_metadata(), "fp4", 0, 7)
+        g.runtime['expert_records'] = {0: 8*MiB, 2: 8*MiB, 4: 24*MiB, 5: 24*MiB}
+        a = args(auto=True, dspark=7, moe_device_layers=-1)
+        with patch.dict(os.environ, {'FASTLLM_DSV41_MOE_CACHE_MODE':'gpu',
+                                     'FASTLLM_CUDA_GRAPH':'0'}, clear=True):
+            eager = auto._v41_runtime_bytes(a, g, 'pp', {0:1, 1:1}, 0, 8192, 2, 1024)
+            os.environ['FASTLLM_CUDA_GRAPH'] = '1'
+            captured = auto._v41_runtime_bytes(a, g, 'pp', {0:1, 1:1}, 0, 8192, 2, 1024)
+        # Pure graph replay uses cache records directly. It retains its own
+        # arithmetic buffers, but never allocates a CPU-miss upload ring.
+        self.assertEqual(captured['staging'], eager['staging'])
+        self.assertGreater(captured['graphs'][0], eager['graphs'][0])
+        self.assertGreater(captured['graphs'][1], captured['graphs'][0])
 
     def test_v41_auto_preserves_a_usable_draft_cache_when_shrinking_chunk(self):
         g = auto.geometry(self.dspark_metadata(), "fp4", 0, 7)
@@ -1277,6 +1310,51 @@ class HybridAutoTest(unittest.TestCase):
             with self.subTest(flag=flag):
                 self.assertEqual(reserve({"FASTLLM_CUDA_GRAPH": "1", flag: "1"}), eager)
         self.assertEqual(reserve({"FASTLLM_DSV41_REFERENCE_MATH": "0"}), reserve({}))
+
+    def test_serial_graph_caches_scale_with_batch_not_shape_history(self):
+        # Different request counts/draft lengths must not reserve all possible
+        # shapes simultaneously. Include odd counts beyond the prior C8 tests.
+        for drafts in (1, 3, 5, 7):
+            g = auto.geometry(self.dspark_metadata(), "fp4", 0, drafts)
+            g.runtime["vocab"] = 129280
+            a = args(auto=True, dspark=drafts, moe_device_layers=-1)
+            with patch.dict(os.environ, {}, clear=True):
+                reserves = {n: auto._v41_runtime_bytes(a, g, "pp", {0:1}, 0, 8192, n, 4096)
+                            for n in (1, 3, 8, 9, 32, 64, 65)}
+            for small, large in ((1, 3), (8, 9), (8, 64), (32, 65)):
+                with self.subTest(drafts=drafts, small=small, large=large):
+                    self.assertGreater(reserves[large]["graphs"][0], reserves[small]["graphs"][0])
+                    self.assertLess(reserves[large]["graphs"][0],
+                                    reserves[small]["graphs"][0] * (large / small + 1))
+                    self.assertEqual(reserves[large]["prefill_persistent"],
+                                     reserves[small]["prefill_persistent"])
+            # Private conditional q survives draft-slot reuse until verification.
+            self.assertGreater(reserves[64]["graphs"][0], 64 * g.dspark_block_size * g.runtime["vocab"] * 4)
+            with patch.dict(os.environ, {"FASTLLM_CUDA_GRAPH":"0"}, clear=True):
+                eager = auto._v41_runtime_bytes(a, g, "pp", {0:1}, 0, 8192, 64, 4096)
+                self.assertEqual(eager["graphs"][0], 0)
+
+    def test_v41_verifier_storage_survives_capture_disable(self):
+        # Persistent rejection plans are also used by eager verification.
+        # Turning capture off must free graph reserve, not omit these buffers.
+        for drafts in (1, 5, 17):
+            g = auto.geometry(self.dspark_metadata(), "fp4", 0, drafts)
+            g.runtime["vocab"] = 129280
+            a = args(auto=True, dspark=drafts, moe_device_layers=-1)
+            for batch in (1, 3, 9):
+                with self.subTest(drafts=drafts, batch=batch):
+                    reserves = []
+                    for graph in ("0", "1"):
+                        with patch.dict(os.environ, {"FASTLLM_CUDA_GRAPH": graph}, clear=True):
+                            reserves.append(auto._v41_runtime_bytes(
+                                a, g, "pp", {3: 1, 7: 1}, 0, 8192, batch, 4096))
+                    eager, captured = reserves
+                    self.assertEqual(eager["graphs"], {3: 0, 7: 0})
+                    self.assertEqual(eager["sampling"], captured["sampling"])
+                    self.assertEqual(eager["sampling"][3], 0)
+                    # Bounded regular/drain shape cache, two buffers per working set.
+                    self.assertGreaterEqual(eager["sampling"][7],
+                                            8 * batch * (drafts + 1) * 129280 * 4)
 
     def test_v41_new_runtime_reserve_reduces_cache_without_changing_context(self):
         g = auto.geometry(self.dspark_metadata(), "fp4", 0, 7)

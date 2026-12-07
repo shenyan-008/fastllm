@@ -7,6 +7,15 @@
 #endif
 
 namespace fastkv {
+Buffer Buffer::WithLease(std::shared_ptr<void> owner) const {
+    Buffer result = *this;
+    result.lease = std::make_shared<std::pair<std::shared_ptr<void>, std::shared_ptr<void>>>(lease, std::move(owner));
+    return result;
+}
+namespace { std::atomic<uint64_t> deviceToHostBytes{0}, hostToDeviceBytes{0}; }
+Buffer::CopyTraffic Buffer::Traffic() {
+    return {deviceToHostBytes.load(std::memory_order_relaxed), hostToDeviceBytes.load(std::memory_order_relaxed)};
+}
 void Require(bool ok, const char *message) {
     if (!ok)
         throw std::runtime_error(message);
@@ -102,17 +111,42 @@ struct DeviceScope {
     ~DeviceScope() { cudaSetDevice(previous); }
 };
 #endif
+bool EnableCudaPeerAccess(const std::vector<int> &devices) {
+#ifdef FASTKV_CUDA
+    if (devices.size() < 2) return false;
+    for (int device : devices) {
+        DeviceScope scope(device);
+        for (int peer : devices) if (peer != device) {
+            int accessible = 0;
+            CudaCheck(cudaDeviceCanAccessPeer(&accessible, device, peer));
+            if (!accessible) return false;
+            const auto error = cudaDeviceEnablePeerAccess(peer, 0);
+            if (error == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+            else if (error == cudaErrorTooManyPeers || error == cudaErrorPeerAccessUnsupported) {
+                cudaGetLastError();
+                return false;
+            } else CudaCheck(error);
+        }
+    }
+    return true;
+#else
+    return false;
+#endif
+}
 struct Buffer::Storage {
     void *data = nullptr;
     size_t size = 0;
     MemoryKind kind = MemoryKind::Host;
     int device = -1;
     uint64_t id = 0;
+    bool preallocated = false;
     std::shared_ptr<void> owner;
+    std::shared_ptr<void> hostRegistration;
     mutable std::mutex mutex;
     mutable std::map<std::string, std::shared_ptr<void>> attachments;
     ~Storage() {
         attachments.clear();
+        hostRegistration.reset();
         owner.reset();
     }
 };
@@ -139,7 +173,12 @@ Buffer Buffer::Allocate(size_t n, int device) {
 #ifdef FASTKV_CUDA
     DeviceScope scope(device);
     void *p = nullptr;
-    CudaCheck(cudaMalloc(&p, std::max(size_t(1), n)));
+    const auto error = cudaMalloc(&p, std::max(size_t(1), n));
+    if (error == cudaErrorMemoryAllocation) {
+        cudaGetLastError();
+        throw CapacityBusy("FastKV: CUDA allocation pressure");
+    }
+    CudaCheck(error);
     auto owner = std::shared_ptr<void>(p, [device](void *p) {
         int old = 0;
         cudaGetDevice(&old);
@@ -152,6 +191,30 @@ Buffer Buffer::Allocate(size_t n, int device) {
     throw std::runtime_error("FastKV was built without CUDA memory support");
 #endif
 }
+bool Buffer::Preallocated() const { return storage && storage->preallocated; }
+bool Buffer::HostPinned() const { return storage && bool(storage->hostRegistration); }
+void Buffer::TryPinHost(std::shared_ptr<void> credit, int device) {
+#ifdef FASTKV_CUDA
+    DeviceScope scope(device);
+    auto result = cudaHostRegister(storage->data, storage->size, cudaHostRegisterPortable);
+    if (result == cudaSuccess) {
+        storage->hostRegistration = std::shared_ptr<void>(storage->data, [credit = std::move(credit), device](void *p) {
+            int previous = 0;
+            cudaGetDevice(&previous);
+            cudaSetDevice(device);
+            cudaHostUnregister(p);
+            cudaSetDevice(previous);
+        });
+    } else if (result == cudaErrorMemoryAllocation || result == cudaErrorNotSupported ||
+               result == cudaErrorOperatingSystem || result == cudaErrorNotPermitted) {
+        cudaGetLastError(); // This slab will use the pageable staging path.
+    } else {
+        CudaCheck(result);
+    }
+#endif
+}
+void Buffer::MarkPreallocated() { storage->preallocated = true; }
+size_t Buffer::AllocationSize() const { return storage ? storage->size : 0; }
 Buffer Buffer::Slice(size_t at, size_t n) const {
     Require(at <= length && n <= length - at, "FastKV: buffer slice out of range");
     Buffer b = *this;
@@ -191,6 +254,7 @@ void Buffer::Read(void *host, size_t at, size_t n) const {
 #ifdef FASTKV_CUDA
     DeviceScope scope(Device());
     CudaCheck(cudaMemcpy(host, b.Data(), n, cudaMemcpyDeviceToHost));
+    deviceToHostBytes.fetch_add(n, std::memory_order_relaxed);
 #else
     throw std::runtime_error("FastKV: CUDA unavailable");
 #endif
@@ -207,6 +271,7 @@ void Buffer::Write(const void *host, size_t at, size_t n) const {
     DeviceScope scope(Device());
     CudaCheck(cudaMemcpy(b.MutableData(), host, n, cudaMemcpyHostToDevice));
     CudaCheck(cudaStreamSynchronize(nullptr));
+    hostToDeviceBytes.fetch_add(n, std::memory_order_relaxed);
 #else
     throw std::runtime_error("FastKV: CUDA unavailable");
 #endif
@@ -242,16 +307,26 @@ void Buffer::MakeRemoteWritesVisible() const {
         int ordering = 0, flush = 0;
         CudaCheck(cudaDeviceGetAttribute(&ordering, cudaDevAttrGPUDirectRDMAWritesOrdering, Device()));
         CudaCheck(cudaDeviceGetAttribute(&flush, cudaDevAttrGPUDirectRDMAFlushWritesOptions, Device()));
-        if (ordering < cudaGPUDirectRDMAWritesOrderingAllDevices &&
-            (flush & cudaFlushGPUDirectRDMAWritesOptionHost))
+        // The transport has already observed remote completion. Consumers are
+        // submitted only after this visibility fence returns; unrelated kernels
+        // on other allocations need not finish first.
+        if (ordering >= cudaGPUDirectRDMAWritesOrderingAllDevices) return;
+        if (flush & cudaFlushGPUDirectRDMAWritesOptionHost) {
             CudaCheck(cudaDeviceFlushGPUDirectRDMAWrites(cudaFlushGPUDirectRDMAWritesTargetCurrentDevice,
-                                                         cudaFlushGPUDirectRDMAWritesToAllDevices));
+                                                       cudaFlushGPUDirectRDMAWritesToAllDevices));
+            return;
+        }
 #endif
-        // This submission follows the transport completion notification. No
-        // consumer is allowed to run concurrently with the remote writes.
+        // Compatibility path for devices/runtimes without an explicit flush.
         CudaCheck(cudaDeviceSynchronize());
     }
 #endif
+}
+bool Buffer::HasAttachment(const std::string &key) const {
+    if (!storage) return false;
+    std::lock_guard<std::mutex> lock(storage->mutex);
+    auto it = storage->attachments.find(key);
+    return it != storage->attachments.end() && bool(it->second);
 }
 std::shared_ptr<void>
 Buffer::Attachment(const std::string &key,
@@ -295,14 +370,14 @@ Pool::Pool(int n, int cap) : capacity(cap) {
 Pool::~Pool() {
     Stop();
 }
-void Pool::Enqueue(std::function<void()> f) {
+bool Pool::TryEnqueue(std::function<void()> f) {
     {
         std::lock_guard<std::mutex> lock(mutex);
-        Require(!stop, "FastKV: service stopped");
-        Require(queue.size() < capacity, "FastKV: queue is full");
+        if (stop || queue.size() >= capacity) return false;
         queue.push_back(std::move(f));
     }
     cv.notify_one();
+    return true;
 }
 void Pool::Stop() {
     {
@@ -318,9 +393,10 @@ void Pool::Stop() {
 struct Budget::State {
     mutable std::mutex mutex;
     size_t capacity, used = 0;
-    explicit State(size_t c) : capacity(c) {}
+    std::string name;
+    State(size_t c, std::string name) : capacity(c), name(std::move(name)) {}
 };
-Budget::Budget(size_t c) : state(std::make_shared<State>(c)) {}
+Budget::Budget(size_t c, std::string name) : state(std::make_shared<State>(c, std::move(name))) {}
 std::shared_ptr<void> Budget::Reserve(size_t n) {
     struct Reservation {
         std::shared_ptr<State> state;
@@ -335,7 +411,8 @@ std::shared_ptr<void> Budget::Reserve(size_t n) {
     auto lease = std::make_shared<Reservation>();
     {
         std::lock_guard<std::mutex> lock(state->mutex);
-        Require(n <= state->capacity - state->used, "FastKV: receiver byte budget exhausted");
+        if (n > state->capacity) throw std::runtime_error("FastKV: request exceeds " + state->name);
+        if (n > state->capacity - state->used) throw CapacityBusy("FastKV: " + state->name + " exhausted");
         state->used += n;
         lease->state = state;
         lease->bytes = n;

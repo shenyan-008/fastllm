@@ -1,5 +1,7 @@
 #include "models/naive_n05_flash.h"
 #include <algorithm>
+#include <climits>
+#include "fastkv/host_cache.h"
 #include "utils/inference_trace.h"
 #ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda.cuh"
@@ -8,11 +10,25 @@
 
 namespace fastllm {
 
+static std::shared_ptr<fastkv::HostCache> MakeHostPrefixCache(size_t bytes, int64_t swaBytes) {
+    fastkv::HostCache::Options options;
+    options.bytes = bytes;
+    options.swaBytes = swaBytes;
+    options.inflightBytes = std::min(bytes, options.inflightBytes);
+    return std::make_shared<fastkv::HostCache>(options);
+}
+
 bool NaiveN05FlashModel::SetSaveHistoryChat(bool save) {
     std::lock_guard<std::mutex> contextGuard(dictLocker);
     std::lock_guard<std::mutex> guard(historyMutex);
+    if (tpPagedCaches.empty()) reserveWindowHistory = save;
+    else if (save && !reserveWindowHistory) return false;
+    if (save && hostPrefixBytes && !hostPrefixCache) {
+        hostPrefixCache = MakeHostPrefixCache(hostPrefixBytes, hostPrefixSwaBytes);
+    }
     saveHistoryChat = save;
     if (!save) {
+        hostPrefixCache.reset();
         prefixHistory.clear();
         if (prefixPool) ++prefixPool->historyVersion;
         activePrefixes.clear();
@@ -27,18 +43,105 @@ bool NaiveN05FlashModel::TryRestoreHistoryCache(std::vector<int> &, int &cacheLe
     return false;
 }
 
+int NaiveN05FlashModel::WindowGroup(const Data &key) const {
+    if (attentionDP == 1) return 0;
+    AssertInFastLLM(!key.dataDeviceIds.empty(), "Missing attention DP window owner.");
+    auto owner = std::find(tpDevices.begin(), tpDevices.end(), key.dataDeviceIds.front());
+    AssertInFastLLM(owner != tpDevices.end(), "Invalid attention DP window owner.");
+    return (owner - tpDevices.begin()) / AttentionTPSize();
+}
+
+bool NaiveN05FlashModel::CanAdmitResponseContext(const ResponseContext *context) const {
+    if (!activeWindowSlots) return true;
+    const Data &key = context->pastKeyValues.front().first;
+    return key.kvStorageOwner || activeWindowSlots->Available(WindowGroup(key));
+}
+
+bool NaiveN05FlashModel::ReserveWindow(Data &key, bool request) const {
+    if (!activeWindowSlots || key.kvStorageOwner) return true;
+    auto lease = std::make_shared<WindowLease>();
+    lease->slots = activeWindowSlots;
+    lease->id = lease->slots->Take(WindowGroup(key), request);
+    if (lease->id < 0) return false;
+    key.kvStorageOwner = std::move(lease);
+    return true;
+}
+
+bool NaiveN05FlashModel::TryAdmitResponseContext(ResponseContext *context) {
+    return !activeWindowSlots || ReserveWindow(context->pastKeyValues.front().first);
+}
+
 void NaiveN05FlashModel::OnResponseContextCreated(ResponseContext *context) {
     RestoreTensorParallelCache(context);
+    std::shared_ptr<PrefixSnapshot> queuedPrefix;
+    int group = context->pdPrefillGroup, best = 0;
+    // A warm request changes the TP metadata generation both at creation
+    // and at restore. Placement must take one turn per anonymous request.
+    const int preferred = attentionDP > 1 ? AllocatePrefillGroup(group) : 0;
+    if (saveHistoryChat && context->multimodalInput.empty()) {
+        std::lock_guard<std::mutex> guard(historyMutex);
+        PrefillPrefixPreview *preview = nullptr;
+        for (const auto &entry : prefixHistory) {
+            if ((draftEnabled && !entry->draftReady) || entry->length < best ||
+                entry->tokens.size() >= context->currentTokens.size()) continue;
+            int candidate = 0;
+            if (attentionDP > 1) {
+                auto owner = std::find(tpDevices.begin(), tpDevices.end(), entry->ownerDevice);
+                if (owner == tpDevices.end()) continue;
+                candidate = (owner - tpDevices.begin()) / AttentionTPSize();
+                if (context->pdPrefillGroup >= 0 && candidate != context->pdPrefillGroup) continue;
+            }
+            if (entry->length == best && candidate != preferred) continue;
+            if (!preview) {
+                if (!context->prefillPreview) context->prefillPreview = std::make_unique<PrefillPrefixPreview>();
+                preview = context->prefillPreview.get();
+                preview->Reset(context->currentTokens);
+            }
+            // The same fingerprint is reused by the subsequent page preview.
+            // Check physical residency and exact tokens only for candidates.
+            if (entry->tokenHash != preview->TokenHash(entry->tokens.size()) || !entry->HasResidentPrefix() ||
+                !std::equal(entry->tokens.begin(), entry->tokens.end(), context->currentTokens.begin())) continue;
+            group = candidate; best = entry->length; queuedPrefix = entry;
+        }
+    }
+    if (attentionDP > 1) {
+        std::vector<std::pair<Data *, Data *>> roots;
+        for (auto &layer : context->pastKeyValues) roots.emplace_back(&layer.first, &layer.second);
+        // Keep continuations on their longest resident prefix; ties prefer RR.
+        if (!roots.front().first->multiDeviceData)
+            InitAttentionParallelCache(roots, group >= 0 ? group : preferred);
+        else if (queuedPrefix && queuedPrefix->ownerDevice != roots.front().first->dataDeviceIds.front())
+            queuedPrefix.reset();
+    }
     if (!context->pastKeyValues.empty()) {
         std::lock_guard<std::mutex> guard(tpRequestMutex);
-        tpRequestIds[&context->pastKeyValues.front().first] = ++tpNextRequestId;
+        const auto *key = &context->pastKeyValues.front().first;
+        tpRequestIds[key] = tpSamplingRequestIds[key] = ++tpNextRequestId;
     }
     std::lock_guard<std::mutex> guard(historyMutex);
     // Register ownership without touching CUDA. Batched prefill initializes
     // draft state on the inference thread, just like single-request prefill.
     if (draftEnabled) draftContexts.try_emplace(&context->pastKeyValues);
-    if (saveHistoryChat && context->multimodalInput.empty())
-        activePrefixes.try_emplace(&context->pastKeyValues.front().first);
+    if (saveHistoryChat && context->multimodalInput.empty()) {
+        auto &active = activePrefixes[&context->pastKeyValues.front().first];
+        // Unbounded API queues must not pin every slot. Each protected waiter
+        // uses one of the existing per-request checkpoint slots, not full KV.
+        if (queuedPrefix && !queuedPrefix->branchOnly && activePrefixes.size() <= (size_t)(maxBatch > 0 ? maxBatch : 512))
+            active.queued = std::move(queuedPrefix);
+    }
+}
+
+void NaiveN05FlashModel::ReleaseKVForReplay(ResponseContext *context) {
+    const Data *key = &context->pastKeyValues.front().first;
+    ReleaseRequestWindowStorage(context);
+    {
+        std::lock_guard<std::mutex> guard(historyMutex);
+        activePrefixes.erase(key);
+        if (saveHistoryChat) activePrefixes.try_emplace(key);
+    }
+    // Invalidate cached forward metadata. The independent sampling ID survives the replay.
+    std::lock_guard<std::mutex> guard(tpRequestMutex);
+    tpRequestIds.at(key) = ++tpNextRequestId;
 }
 
 void NaiveN05FlashModel::OnResponseContextRemoved(ResponseContext *context) {
@@ -46,7 +149,12 @@ void NaiveN05FlashModel::OnResponseContextRemoved(ResponseContext *context) {
     {
         std::lock_guard<std::mutex> guard(tpRequestMutex);
         tpRequestIds.erase(key);
+        tpSamplingRequestIds.erase(key);
     }
+    // A tentative prefix can be returned to the queue before its first forward.
+    // Release its local SWA allocation and admission grant together.
+    if (key && key->kvStorageOwner && context->cacheLen && !context->isEnding && !context->isAbort)
+        ReleaseRequestWindowStorage(context);
     RecycleTensorParallelCache(context);
     std::lock_guard<std::mutex> guard(historyMutex);
     activePrefixes.erase(key);
@@ -56,15 +164,17 @@ void NaiveN05FlashModel::OnResponseContextRemoved(ResponseContext *context) {
         return;
     }
     if (draft != draftContexts.end()) {
+        JoinDraftLookahead(draft->second.get());
         const auto &s = *draft->second;
         if (verbose && s.rounds)
             std::cout << "[Naive DSpark] rounds=" << s.rounds << " proposed=" << s.proposed
                       << " accepted=" << s.accepted << " acceptance=" << (double)s.accepted / s.proposed
                       << " tokens_per_round=" << 1.0 + (double)s.accepted / s.rounds << std::endl;
         if (s.workspace || !s.kv.empty()) {
-            if (idleDraftContext && idleDraftContexts.size() + 1 < (size_t)(maxBatch > 0 ? maxBatch : 512))
-                idleDraftContexts.push_back(std::move(idleDraftContext));
-            idleDraftContext = std::move(draft->second);
+            if (idleDraftContexts.size() < (size_t)(maxBatch > 0 ? maxBatch : 512))
+                idleDraftContexts.push_back(std::move(draft->second));
+            else
+                idleDraftContexts.back() = std::move(draft->second);
         }
         draftContexts.erase(draft);
     }
@@ -84,6 +194,44 @@ void NaiveN05FlashModel::RetirePrefixSnapshot(std::shared_ptr<PrefixSnapshot> &s
     snapshot.reset();
 }
 
+// Each group has one branch window. When it borrows an ordinary slot, regular
+// checkpoints (including host restores) reclaim it before evicting other history.
+int NaiveN05FlashModel::TryTakePrefixSlot(int group, bool branchOnly) {
+    if (!branchOnly) {
+        int slot = prefixPool->slots.Take(group);
+        if (slot >= 0 || prefixPool->branchStart >= 0) return slot;
+    }
+    auto victim = std::find_if(prefixHistory.begin(), prefixHistory.end(), [&](const auto &entry) {
+        return entry->branchOnly && entry->slot % attentionDP == group;
+    });
+    if (victim != prefixHistory.end()) {
+        if (victim->use_count() != 1) return -1;
+        prefixHistory.erase(victim);
+        ++prefixPool->historyVersion;
+    }
+    if (branchOnly && prefixPool->branchStart >= 0) {
+        int lease = prefixPool->branchSlots.Take(group);
+        return lease < 0 ? -1 : prefixPool->branchStart + lease;
+    }
+    return prefixPool->slots.Take(group);
+}
+
+// Caller holds historyMutex. A checkpoint with another reader cannot free its slot.
+int NaiveN05FlashModel::TakeHistorySlot(int group) {
+    int slot = TryTakePrefixSlot(group, false);
+    for (auto it = prefixHistory.begin(); slot < 0 && it != prefixHistory.end();) {
+        if ((*it)->HasDedicatedSlot() || it->use_count() != 1 || (*it)->slot % attentionDP != group) {
+            ++it;
+            continue;
+        }
+        it = prefixHistory.erase(it);
+        ++prefixPool->evictedWindows;
+        ++prefixPool->historyVersion;
+        slot = prefixPool->slots.Take(group);
+    }
+    return slot;
+}
+
 NaiveN05FlashModel::PrefixSnapshots NaiveN05FlashModel::BeginPrefixSnapshots(
         const Data &key, int past, int length) {
     PrefixSnapshots result;
@@ -95,9 +243,15 @@ NaiveN05FlashModel::PrefixSnapshots NaiveN05FlashModel::BeginPrefixSnapshots(
     std::lock_guard<std::mutex> guard(historyMutex);
     auto active = activePrefixes.find(&key);
     if (!saveHistoryChat || active == activePrefixes.end()) return result;
+    // Admission either restored this checkpoint into active.prefill or fell
+    // back to recomputation. Neither path needs the waiting guard anymore.
+    active->second.queued.reset();
+    const int group = WindowGroup(key);
     std::vector<int> boundaries;
     const int last = end / page * page;
-    if (length > 1 && last == end && last - page >= past && last > page)
+    const bool branchOnly = PDBranchCheckpointEnd(key) == end;
+    if (branchOnly && length == 1) return result;
+    if (!branchOnly && length > 1 && last == end && last - page >= past && last > page)
         boundaries.push_back(last - page);
     if (last > 0 && last >= past) boundaries.push_back(last);
     for (int boundary : boundaries) {
@@ -105,28 +259,49 @@ NaiveN05FlashModel::PrefixSnapshots NaiveN05FlashModel::BeginPrefixSnapshots(
         for (const auto &entry : active->second.prefill) exists |= entry->length == boundary;
         if (active->second.decode) exists |= active->second.decode->length == boundary;
         if (exists) continue;
-        auto *replace = length == 1 ? &active->second.decode :
-            active->second.prefill.size() + result.size() >= MaxPrefillSnapshots
-                ? &active->second.prefill.front() : nullptr;
+        PrefixSnapshots *replaceList = nullptr;
+        size_t replaceIndex = 0;
+        auto *replace = length == 1 ? &active->second.decode : nullptr;
+        if (length > 1 && active->second.prefill.size() + result.size() >= MaxPrefillSnapshots) {
+            if (branchOnly) continue;
+            // Keep the newest boundary and spread the remaining checkpoints.
+            // Retaining only the last few pages makes a small tail eviction
+            // invalidate every SWA checkpoint of a long resident prefix.
+            std::vector<int> lengths;
+            for (const auto &entry : active->second.prefill) lengths.push_back(entry->length);
+            for (const auto &entry : result) lengths.push_back(entry->length);
+            int bestGap = INT_MAX;
+            size_t victim = 0;
+            for (size_t i = 0; i < lengths.size(); ++i) {
+                // Exact page-aligned repeats must leave a token for logits.
+                // Keep the preceding boundary as well as the new endpoint.
+                if (boundary == end && lengths[i] == end - page) continue;
+                std::vector<int> retained{0, boundary};
+                for (size_t j = 0; j < lengths.size(); ++j)
+                    if (j != i) retained.push_back(lengths[j]);
+                std::sort(retained.begin(), retained.end());
+                int gap = 0;
+                for (size_t j = 1; j < retained.size(); ++j)
+                    gap = std::max(gap, retained[j] - retained[j - 1]);
+                if (gap < bestGap) { bestGap = gap; victim = i; }
+            }
+            replaceList = victim < active->second.prefill.size() ? &active->second.prefill : &result;
+            replaceIndex = victim < active->second.prefill.size() ? victim : victim - active->second.prefill.size();
+            replace = &replaceList->at(replaceIndex);
+        }
         auto retire = [&]() {
             if (!replace) return;
             RetirePrefixSnapshot(*replace);
-            if (length > 1) active->second.prefill.erase(active->second.prefill.begin());
+            if (replaceList) replaceList->erase(replaceList->begin() + replaceIndex);
             replace = nullptr;
         };
-        auto takeSlot = [&]() {
-            std::lock_guard<std::mutex> lock(prefixPool->mutex);
-            if (prefixPool->freeSlots.empty()) return -1;
-            int slot = prefixPool->freeSlots.back();
-            prefixPool->freeSlots.pop_back();
-            return slot;
-        };
-        int slot = takeSlot();
+        int slot = TryTakePrefixSlot(group, branchOnly);
+        if (branchOnly && slot < 0) continue;
         if (slot < 0 && replace && *replace) {
             const bool published = std::find(prefixHistory.begin(), prefixHistory.end(), *replace) != prefixHistory.end();
             if (replace->use_count() == 1 + (int)published) {
                 retire();
-                slot = takeSlot();
+                slot = prefixPool->slots.Take(group);
             }
         }
         if (slot < 0) {
@@ -134,8 +309,12 @@ NaiveN05FlashModel::PrefixSnapshots NaiveN05FlashModel::BeginPrefixSnapshots(
             // Reclaim orphan windows before evicting a usable, recently used
             // checkpoint. Full KV and window pools share no physical copies.
             prefixHistory.erase(std::remove_if(prefixHistory.begin(), prefixHistory.end(),
-                [](const auto &entry) { return !entry->HasResidentPrefix(); }), prefixHistory.end());
-            slot = takeSlot();
+                [&](const auto &entry) {
+                    if (entry->HasDedicatedSlot() || entry->HasResidentPrefix()) return false;
+                    ++prefixPool->orphanWindows;
+                    return true;
+                }), prefixHistory.end());
+            slot = prefixPool->slots.Take(group);
         }
         // A continuation pins one checkpoint, but its previous request may
         // have left several more in history. Reuse those slots before LRU
@@ -153,24 +332,21 @@ NaiveN05FlashModel::PrefixSnapshots NaiveN05FlashModel::BeginPrefixSnapshots(
                    overlaps(active->second.decode);
         };
         for (auto it = prefixHistory.begin(); slot < 0 && it != prefixHistory.end();) {
-            if (it->use_count() != 1 || !overlapsActivePrefix(*it)) { ++it; continue; }
+            if ((*it)->HasDedicatedSlot() || (*it)->slot % attentionDP != group || it->use_count() != 1 || !overlapsActivePrefix(*it)) { ++it; continue; }
+            ++prefixPool->recycledWindows;
             it = prefixHistory.erase(it);
-            slot = takeSlot();
+            slot = prefixPool->slots.Take(group);
         }
-        for (auto it = prefixHistory.begin(); slot < 0 && it != prefixHistory.end();) {
-            // Evict only entries whose history reference owns the slot alone.
-            // Erasing pinned entries loses valid hits without freeing memory.
-            if (it->use_count() != 1) { ++it; continue; }
-            it = prefixHistory.erase(it);
-            slot = takeSlot();
-        }
-        if (slot < 0) break; // All remaining checkpoints are held by live users.
+        if (slot < 0) slot = TakeHistorySlot(group);
+        if (slot < 0) { ++prefixPool->noWindowSlots; break; }
         // Keep a shared old checkpoint if no replacement could be allocated.
         retire();
         auto snapshot = std::make_shared<PrefixSnapshot>();
         snapshot->pool = prefixPool;
         snapshot->slot = slot;
         snapshot->length = boundary;
+        snapshot->branchOnly = branchOnly;
+        snapshot->ownerDevice = key.dataDeviceIds.empty() ? -1 : key.dataDeviceIds.front();
         result.push_back(std::move(snapshot));
     }
     return result;
@@ -200,7 +376,7 @@ void NaiveN05FlashModel::AppendPrefixWindowCopies(PrefixWindowCopies &copies, co
         int rank, int layer, const Data &key, const Data &value, int first, bool ring) {
 #ifdef USE_CUDA
     const int rows = std::min(snapshot.length, window - 1);
-    const size_t base = (size_t)snapshot.slot * snapshot.pool->slotBytes;
+    const size_t base = (size_t)snapshot.pool->slots.Row(snapshot.slot) * snapshot.pool->slotBytes;
     for (int part = 0; part < 2; ++part) {
         const Data &cache = part ? value : key;
         AssertInFastLLM(cache.dataDevice == DataDevice::CUDA && !cache.isPagedKVCache &&
@@ -239,9 +415,19 @@ void NaiveN05FlashModel::TryRecordResponseContext(ResponseContext *context) {
         !context->multimodalInput.empty()) return;
     auto active = activePrefixes.find(&context->pastKeyValues.front().first);
     if (active == activePrefixes.end()) return;
+    const bool branch = context->preTokens > 0 &&
+        PDBranchCheckpointEnd(context->pastKeyValues.front().first) == context->preTokens;
+    auto &prefill = active->second.prefill;
+    PrefixSnapshots snapshots;
+    if (branch) {
+        if (prefill.empty() || !prefill.back()->branchOnly) return;
+        snapshots.push_back(std::move(prefill.back()));
+        prefill.pop_back();
+    } else {
+        snapshots = prefill;
+        if (active->second.decode) snapshots.push_back(active->second.decode);
+    }
     ++prefixPool->historyVersion;
-    PrefixSnapshots snapshots = active->second.prefill;
-    if (active->second.decode) snapshots.push_back(active->second.decode);
     if (detail) {
         detail->Count("history.snapshots", snapshots.size());
         detail->Count("history.entries_before_publish", prefixHistory.size());
@@ -256,7 +442,13 @@ void NaiveN05FlashModel::TryRecordResponseContext(ResponseContext *context) {
             tokenHashes.emplace(snapshot->length, 0);
     size_t hashed = 0;
     uint64_t tokenHash = 0;
+    const auto &preview = context->prefillPreview;
+    const bool prepared = preview && preview->tokens == context->allTokens;
     for (auto &entry : tokenHashes) {
+        if (prepared) {
+            entry.second = preview->TokenHash(entry.first);
+            continue;
+        }
         for (; hashed < (size_t)entry.first; ++hashed)
             tokenHash = tokenHash * PagedCacheManager::TokenHashMultiplier +
                         (uint64_t)context->allTokens[hashed];
@@ -274,30 +466,67 @@ void NaiveN05FlashModel::TryRecordResponseContext(ResponseContext *context) {
         recordTrace.Next("history.snapshot_pool");
         if (!snapshot->fullPool) {
             for (int layer = 0; layer < block_cnt; ++layer) {
-                auto *manager = GetPagedKVCacheManager(layer, true);
-                if (!manager) continue;
-                const Data &root = context->pastKeyValues[layer].first;
-                auto local = root.multiDeviceDatas.find(tpDevices.front());
-                const Data &cache = local == root.multiDeviceDatas.end() ? root : *local->second;
-                const int index = snapshot->length / manager->pageLen - 1;
-                if (index >= 0 && index < (int)cache.pageIndex.size()) {
-                    std::lock_guard<std::mutex> lock(manager->pageIndexLocker);
-                    snapshot->fullPage = cache.pageIndex[index];
-                    snapshot->fullGeneration = manager->pageTimestamp[snapshot->fullPage];
-                    snapshot->fullPool = manager;
+                for (int part = 0; part < 2; ++part) {
+                    const Data &root = part ? context->pastKeyValues[layer].second : context->pastKeyValues[layer].first;
+                    for (auto [device, manager] : GetPagedKVCacheManagersForRequest(layer, !part, context)) {
+                        if (!manager) continue;
+                        auto local = root.multiDeviceDatas.find(device);
+                        const Data &cache = local == root.multiDeviceDatas.end() ? root : *local->second;
+                        const int index = snapshot->length / manager->pageLen - 1;
+                        if (index < 0 || index >= (int)cache.pageIndex.size()) continue;
+                        const int page = cache.pageIndex[index];
+                        long long generation;
+                        {
+                            std::lock_guard<std::mutex> lock(manager->pageIndexLocker);
+                            generation = manager->pageTimestamp[page];
+                        }
+                        // Register every layer/rank so allocation and preview
+                        // use the same policy across all TP cache pools.
+                        if (!snapshot->branchOnly) {
+                            snapshot->checkpointPages.push_back({manager, page, generation});
+                            manager->RegisterPrefixCheckpoint(page, generation);
+                        }
+                        if (!snapshot->fullPool) {
+                            snapshot->fullPool = manager;
+                            snapshot->fullPage = page;
+                            snapshot->fullGeneration = generation;
+                        }
+                    }
                 }
-                break;
             }
         }
         // A checkpoint is immutable after publication. Repeated calls refresh
-        // its LRU position; an equivalent new checkpoint replaces the old one.
+        // its LRU position. Keep equivalent checkpoints held by live/queued
+        // requests discoverable even if the replacement is later evicted.
         recordTrace.Next("history.dedup_publish");
         prefixHistory.erase(std::remove_if(prefixHistory.begin(), prefixHistory.end(),
             [&](const auto &entry) {
-            return entry == snapshot || (entry->tokenHash == snapshot->tokenHash &&
+            return entry == snapshot || (entry.use_count() == 1 && entry->branchOnly == snapshot->branchOnly &&
+                                         entry->ownerDevice == snapshot->ownerDevice &&
+                                         entry->tokenHash == snapshot->tokenHash &&
                                          entry->tokens == snapshot->tokens);
         }), prefixHistory.end());
         prefixHistory.push_back(snapshot);
+        if (!snapshot->branchOnly && hostPrefixCache && (snapshot == active->second.decode ||
+            (!active->second.prefill.empty() && snapshot == active->second.prefill.back()) ||
+            (snapshot->length < context->inputTokens && snapshot->length + GetPageLen() == context->inputTokens))) {
+            try { PublishHostPrefix(*context, snapshot); }
+            catch (const std::exception &e) { fprintf(stderr, "[FastKV L2] optional backup skipped: %s\n", e.what()); }
+        }
+    }
+    if (verbose) {
+        PagedCacheManager::CacheStatistics stats;
+        for (int layer = 0; layer < block_cnt; ++layer) {
+            if (auto *pool = GetPagedKVCacheManager(layer, true)) { stats = pool->CacheStats(); break; }
+        }
+        std::cout << "[Naive prefix cache] full_capacity_pages=" << stats.capacityPages
+                  << " full_free_pages=" << stats.freePages << " full_unused_pages=" << stats.unusedCachedPages
+                  << " full_evicted_pages=" << stats.pressureEvictedPages
+                  << " window_entries=" << prefixHistory.size()
+                  << " window_evictions=" << prefixPool->evictedWindows
+                  << " orphan_windows=" << prefixPool->orphanWindows
+                  << " recycled_windows=" << prefixPool->recycledWindows
+                  << " no_window_slots=" << prefixPool->noWindowSlots << std::endl;
     }
 }
 
@@ -306,12 +535,45 @@ PagedCacheManager *NaiveN05FlashModel::GetPagedKVCacheManager(int layer, bool ke
     return tpPagedCaches.front()[layer * 2 + !key].get();
 }
 
+int NaiveN05FlashModel::GetPrefillBatchGroup(const ResponseContext *context) const {
+    if (attentionDP <= 1 || !context || context->pastKeyValues.empty()) return 0;
+    const auto &devices = context->pastKeyValues.front().first.dataDeviceIds;
+    if (devices.empty()) return 0;
+    const auto owner = std::find(tpDevices.begin(), tpDevices.end(), devices.front());
+    return owner == tpDevices.end() ? 0 : (owner - tpDevices.begin()) / AttentionTPSize();
+}
+
+PagedCacheManager *NaiveN05FlashModel::GetPagedKVCacheBudgetManager(const ResponseContext *context) const {
+    if (attentionDP == 1 || !context || context->pastKeyValues.empty())
+        return GetPagedKVCacheManager(kvCacheId, true);
+    const auto &devices = context->pastKeyValues.front().first.dataDeviceIds;
+    if (devices.empty()) return nullptr;
+    auto it = std::find(tpDevices.begin(), tpDevices.end(), devices.front());
+    if (it == tpDevices.end() || tpPagedCaches.empty()) return nullptr;
+    return tpPagedCaches[it - tpDevices.begin()][kvCacheId * 2].get();
+}
+
 std::vector<std::pair<int, PagedCacheManager *>> NaiveN05FlashModel::GetPagedKVCacheManagers(int layer, bool key) const {
     std::vector<std::pair<int, PagedCacheManager *>> result;
     if (layer < 0 || layer >= block_cnt || slidingLayers[layer]) return result;
     for (int rank = 0; rank < (int)tpPagedCaches.size(); ++rank)
         result.emplace_back(tpDevices[rank], tpPagedCaches[rank][layer * 2 + !key].get());
     return result;
+}
+
+std::vector<std::pair<int, PagedCacheManager *>> NaiveN05FlashModel::GetPagedKVCacheManagersForRequest(
+        int layer, bool key, const ResponseContext *context) const {
+    if (attentionDP == 1 || !context || context->pastKeyValues.empty())
+        return GetPagedKVCacheManagers(layer, key);
+    if (layer < 0 || layer >= block_cnt || slidingLayers[layer]) return {};
+    const auto &devices = context->pastKeyValues.front().first.dataDeviceIds;
+    std::vector<std::pair<int, PagedCacheManager *>> refs;
+    refs.reserve(devices.size());
+    for (size_t rank = 0; rank < tpPagedCaches.size(); ++rank) {
+        if (std::find(devices.begin(), devices.end(), tpDevices[rank]) != devices.end())
+            refs.emplace_back(tpDevices[rank], tpPagedCaches[rank][layer * 2 + !key].get());
+    }
+    return refs;
 }
 
 bool NaiveN05FlashModel::TryRecordPagedPrefixCacheExtra(ResponseContext *context) {
@@ -335,6 +597,7 @@ int NaiveN05FlashModel::PreviewPagedPrefixCacheExtra(ResponseContext *context, i
         std::vector<std::weak_ptr<PrefixSnapshot>> candidates;
         uint64_t version = 0;
         bool initialized = false;
+        int ownerDevice = -1;
     };
     if (!preview.modelState) preview.modelState = std::make_shared<PrefixPreview>();
     auto &memo = *std::static_pointer_cast<PrefixPreview>(preview.modelState);
@@ -342,9 +605,13 @@ int NaiveN05FlashModel::PreviewPagedPrefixCacheExtra(ResponseContext *context, i
     inference_trace::DetailSpan previewTrace("history.preview_lock", detail);
     std::lock_guard<std::mutex> guard(historyMutex);
     previewTrace.Next("history.memo_rebuild");
-    // Do not retain even an SWA checkpoint while waiting for more prompts.
-    // Cache only token equality; residency/generation is checked every pass.
-    if (!memo.initialized || memo.version != prefixPool->historyVersion) {
+    // Preview metadata stays weak. Request creation may retain one bounded
+    // SWA checkpoint; full-KV residency/generation is still checked each pass.
+    // PD routing previews run before request KV descriptors are created.
+    int ownerDevice = -1;
+    if (!context->pastKeyValues.empty() && !context->pastKeyValues.front().first.dataDeviceIds.empty())
+        ownerDevice = context->pastKeyValues.front().first.dataDeviceIds.front();
+    if (!memo.initialized || memo.version != prefixPool->historyVersion || memo.ownerDevice != ownerDevice) {
         if (detail) {
             detail->Count("history.memo_misses");
             detail->Count("history.entries_scanned", prefixHistory.size());
@@ -356,7 +623,8 @@ int NaiveN05FlashModel::PreviewPagedPrefixCacheExtra(ResponseContext *context, i
         memo.candidates.clear();
         size_t fingerprintRejects = 0;
         for (const auto &entry : prefixHistory) {
-            if ((draftEnabled && !entry->draftReady) || entry->tokens.size() > preview.tokens.size()) continue;
+            if ((attentionDP > 1 && entry->ownerDevice != ownerDevice) ||
+                (draftEnabled && !entry->draftReady) || entry->tokens.size() > preview.tokens.size()) continue;
             // Most history belongs to unrelated conversations. Reject it with
             // the immutable fingerprint before allocating a memo entry or
             // touching a weak_ptr control block. Equality still checks tokens.
@@ -374,14 +642,18 @@ int NaiveN05FlashModel::PreviewPagedPrefixCacheExtra(ResponseContext *context, i
         }
         if (detail) detail->Count("history.fingerprint_rejects", fingerprintRejects);
         memo.version = prefixPool->historyVersion;
+        memo.ownerDevice = ownerDevice;
         memo.initialized = true;
     }
+    // A branch window is immutable. Equivalent FULL pages may have been rebound
+    // by another request. The restore path checks all FULL shards independently.
     int best = 0;
     previewTrace.Next("history.residency_check");
     if (detail) detail->Count("history.candidates_checked", memo.candidates.size());
     for (const auto &candidate : memo.candidates) {
         auto entry = candidate.lock();
-        if (entry && entry->length > best && entry->length <= length && entry->HasResidentPrefix())
+        if (entry && entry->length > best && entry->length <= length &&
+            (entry->branchOnly || entry->HasResidentPrefix()))
             best = entry->length;
     }
     return best;
@@ -392,13 +664,16 @@ bool NaiveN05FlashModel::RestorePagedPrefixCacheExtra(ResponseContext *context, 
     auto *self = const_cast<NaiveN05FlashModel *>(this);
     std::shared_ptr<PrefixSnapshot> snapshot;
     if (length < 0 || (size_t)length > context->currentTokens.size()) return false;
-    const uint64_t tokenHash = PagedCacheManager::HashTokenPage(context->currentTokens.data(), length);
+    const auto &preview = context->prefillPreview;
+    const uint64_t tokenHash = preview && preview->tokens == context->currentTokens ?
+        preview->TokenHash(length) : PagedCacheManager::HashTokenPage(context->currentTokens.data(), length);
     {
         std::lock_guard<std::mutex> guard(historyMutex);
         for (auto it = self->prefixHistory.begin(); it != self->prefixHistory.end(); ++it) {
-            if ((!draftEnabled || (*it)->draftReady) && (*it)->length == length && (*it)->tokenHash == tokenHash &&
+            if ((attentionDP == 1 || (*it)->ownerDevice == context->pastKeyValues.front().first.dataDeviceIds.front()) &&
+                (!draftEnabled || (*it)->draftReady) && (*it)->length == length && (*it)->tokenHash == tokenHash &&
                 (*it)->tokens.size() <= context->currentTokens.size() &&
-                (*it)->HasResidentPrefix() &&
+                ((*it)->branchOnly || (*it)->HasResidentPrefix()) &&
                 std::equal((*it)->tokens.begin(), (*it)->tokens.end(), context->currentTokens.begin())) {
                 snapshot = *it;
                 std::rotate(it, it + 1, self->prefixHistory.end());
@@ -406,53 +681,76 @@ bool NaiveN05FlashModel::RestorePagedPrefixCacheExtra(ResponseContext *context, 
             }
         }
     }
-    if (!snapshot) return false;
-    self->InvalidateTensorParallelCache(&context->pastKeyValues.front().first);
+    return snapshot && RestorePrefixWindow(context, snapshot);
+#else
+    return false;
+#endif
+}
+
+bool NaiveN05FlashModel::RestorePrefixWindow(ResponseContext *context,
+        const std::shared_ptr<PrefixSnapshot> &snapshot) const {
+#ifdef USE_CUDA
+    auto *self = const_cast<NaiveN05FlashModel *>(this);
+    const int length = snapshot->length;
     // A queued hit pins only the immutable checkpoint and page references.
     // Its private hot/SWA slot is attached when the scheduler admits it.
+    if (!ReserveWindow(context->pastKeyValues.front().first)) return false;
+    self->InvalidateTensorParallelCache(&context->pastKeyValues.front().first);
+    std::function<void()> ownerWindow;
+    int ownerRank = -1;
     if (!sparseKv) {
         const int rows = std::min(length, window - 1), ranks = tpDevices.size();
-        const int capacity = (window + (draftEnabled ? draftBlock : 0) + 127) / 128 * 128;
-        // Set up shared descriptors on the scheduler thread before rank workers
-        // touch their disjoint local caches. Do not mutate the root maps in parallel.
-        for (int layer = 0; layer < block_cnt; ++layer) {
-            if (!slidingLayers[layer]) continue;
-            for (int part = 0; part < 2; ++part) {
-                Data &root = part ? context->pastKeyValues[layer].second : context->pastKeyValues[layer].first;
-                const int dim = part ? sliding.valueDim : sliding.headDim;
-                root.multiDeviceData = true;
-                root.dataDevice = DataDevice::CUDA;
-                root.dataDeviceIds = tpDevices;
-                root.dataType = AuxiliaryKVType(); root.UpdateUnitSize();
-                root.Resize({1, rows, sliding.kvHeads * dim});
-                root.expansionDims = {1, capacity, sliding.kvHeads * dim};
-                for (int device : tpDevices) {
-                    Data *&cache = root.multiDeviceDatas[device];
-                    if (!cache) cache = new Data(AuxiliaryKVType());
-                }
-            }
-        }
-        std::vector<std::exception_ptr> errors(ranks);
-        self->tpWorkers.Run(tpDevices, [&](int rank) {
-            FastllmCudaSetDevice(tpDevices[rank]);
-            std::vector<void *> dsts;
-            std::vector<const void *> srcs;
-            std::vector<size_t> sizes;
+        const int capacity = tpSwaCacheCapacity ? tpSwaCacheCapacity :
+            (window + (draftEnabled ? draftBlock : 0) + 127) / 128 * 128;
+        const auto devices = attentionDP > 1 ? context->pastKeyValues.front().first.dataDeviceIds : tpDevices;
+        const bool oneOwner = pdPrefillOnly && devices.size() == 1;
+        auto setupRoots = [this, context, devices, rows, capacity] {
             for (int layer = 0; layer < block_cnt; ++layer) {
                 if (!slidingLayers[layer]) continue;
                 for (int part = 0; part < 2; ++part) {
                     Data &root = part ? context->pastKeyValues[layer].second : context->pastKeyValues[layer].first;
                     const int dim = part ? sliding.valueDim : sliding.headDim;
-                    const int width = std::max(1, sliding.kvHeads / ranks) * dim;
+                    root.multiDeviceData = true;
+                    root.dataDevice = DataDevice::CUDA;
+                    root.dataDeviceIds = devices;
+                    root.dataType = AuxiliaryKVType(); root.UpdateUnitSize();
+                    root.Resize({1, rows, sliding.kvHeads * dim});
+                    root.expansionDims = {1, capacity, sliding.kvHeads * dim};
+                    for (int device : devices) {
+                        Data *&cache = root.multiDeviceDatas[device];
+                        if (!cache) cache = new Data(AuxiliaryKVType());
+                    }
+                }
+            }
+        };
+        // Only a single owner may initialize a request's root descriptors.
+        // A TP restore initializes shared roots before any worker starts.
+        if (!oneOwner) setupRoots();
+        auto restoreRank = [this, self, context, snapshot, devices, rows, length, capacity, oneOwner, setupRoots](int rank) {
+            if (std::find(devices.begin(), devices.end(), tpDevices[rank]) == devices.end()) return;
+            FastllmCudaSetDevice(tpDevices[rank]);
+            if (oneOwner) setupRoots();
+            bool invalidated = true; // The owning request was invalidated before scheduling this copy.
+            std::vector<void *> dsts;
+            std::vector<const void *> srcs;
+            std::vector<size_t> sizes;
+            const size_t segments = 2 * size_t(block_cnt) * (tpSwaRingCache ? 2 : 1);
+            dsts.reserve(segments); srcs.reserve(segments); sizes.reserve(segments);
+            for (int layer = 0; layer < block_cnt; ++layer) {
+                if (!slidingLayers[layer]) continue;
+                for (int part = 0; part < 2; ++part) {
+                    Data &root = part ? context->pastKeyValues[layer].second : context->pastKeyValues[layer].first;
+                    const int dim = part ? sliding.valueDim : sliding.headDim;
+                    const int width = std::max(1, sliding.kvHeads / AttentionTPSize()) * dim;
                     Data *cache = root.multiDeviceDatas.at(tpDevices[rank]);
                     cache->isKVCache = true;
                     cache->dataDevice = DataDevice::CUDA;
                     cache->dataDeviceIds = {tpDevices[rank]};
-                    self->ReserveCache(*cache, capacity, width, true, &context->pastKeyValues.front().first);
+                    self->ReserveCache(*cache, capacity, width, true, &context->pastKeyValues.front().first, invalidated);
                     cache->Resize({1, rows, width});
                     const size_t rowBytes = (size_t)width * cache->unitSize;
                     auto *source = (uint8_t *)snapshot->pool->storage.at(rank).cudaData +
-                        (size_t)snapshot->slot * snapshot->pool->slotBytes + snapshot->pool->offsets.at(layer * 2 + part);
+                        (size_t)snapshot->pool->slots.Row(snapshot->slot) * snapshot->pool->slotBytes + snapshot->pool->offsets.at(layer * 2 + part);
                     const int first = tpSwaRingCache ? (length - rows) % window : 0;
                     const int count = tpSwaRingCache ? std::min(rows, window - first) : rows;
                     dsts.push_back((uint8_t *)cache->cudaData + first * rowBytes);
@@ -465,12 +763,30 @@ bool NaiveN05FlashModel::RestorePagedPrefixCacheExtra(ResponseContext *context, 
             }
             AssertInFastLLM(FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
                 dsts.data(), srcs.data(), sizes.data(), (int)sizes.size()), "GPU prefix restore failed.");
-            // Copies run concurrently on the persistent rank streams. Complete
-            // them before releasing the snapshot or allowing request cancellation
-            // to recycle destination storage; no device-wide barrier is needed.
+        };
+        auto restoreAndWait = [&](int rank) {
+            try { restoreRank(rank); }
+            catch (...) { FastllmCudaSyncCurrentThreadStream(); throw; }
             FastllmCudaSyncCurrentThreadStream();
-        }, errors);
-        for (auto error : errors) if (error) std::rethrow_exception(error);
+        };
+        if (pdPrefillOnly && devices.size() == 1) {
+            const auto owner = std::find(tpDevices.begin(), tpDevices.end(), devices.front());
+            AssertInFastLLM(owner != tpDevices.end(), "Unknown SWA restore device.");
+            // One owner writes this request. Keep admission synchronous and avoid
+            // waking unrelated rank workers for every shared-prefix hit.
+            struct RestoreDevice {
+                int previous;
+                ~RestoreDevice() { FastllmCudaSetDevice(previous); }
+            } previous{FastllmCudaGetDevice()};
+            ownerRank = int(owner - tpDevices.begin());
+            if (draftEnabled && !snapshot->branchOnly && context->prefillPreview && context->prefillPreview->restore)
+                ownerWindow = [restoreRank, ownerRank] { restoreRank(ownerRank); };
+            else restoreAndWait(ownerRank);
+        } else {
+            std::vector<std::exception_ptr> errors(ranks);
+            self->tpWorkers.Run(tpDevices, restoreAndWait, errors);
+            for (auto error : errors) if (error) std::rethrow_exception(error);
+        }
     }
     if (draftEnabled) {
         // Reconstruct the draft's bounded KV from the exact normalized inputs
@@ -479,10 +795,19 @@ bool NaiveN05FlashModel::RestorePagedPrefixCacheExtra(ResponseContext *context, 
         std::shared_ptr<DraftContext> draft;
         {
             std::lock_guard<std::mutex> guard(historyMutex);
-            draft = self->CreateDraftContext();
+            draft = self->CreateDraftContext(context->pastKeyValues.front().first.dataDeviceIds);
             self->draftContexts[&context->pastKeyValues] = draft;
         }
-        self->RestoreDraftPrefix(*snapshot, length, *draft);
+        if (!ownerWindow || !self->StageOwnerRestore(*context->prefillPreview->restore, ownerWindow, snapshot, draft, ownerRank)) {
+            if (ownerWindow) {
+                const int previous = FastllmCudaGetDevice();
+                try { ownerWindow(); }
+                catch (...) { FastllmCudaSyncCurrentThreadStream(); FastllmCudaSetDevice(previous); throw; }
+                FastllmCudaSyncCurrentThreadStream();
+                FastllmCudaSetDevice(previous);
+            }
+            self->RestoreDraftPrefix(*snapshot, length, *draft);
+        }
     }
     context->preTokens = length;
     context->intParams["add_special_tokens"] = 0;
@@ -490,7 +815,9 @@ bool NaiveN05FlashModel::RestorePagedPrefixCacheExtra(ResponseContext *context, 
     context->intParams["index"] = -1;
     {
         std::lock_guard<std::mutex> guard(historyMutex);
-        self->activePrefixes[&context->pastKeyValues.front().first].prefill = {snapshot};
+        auto &active = self->activePrefixes[&context->pastKeyValues.front().first];
+        if (!snapshot->branchOnly) active.prefill = {snapshot};
+        active.queued.reset();
     }
     return true;
 #else
@@ -507,3 +834,5 @@ void NaiveN05FlashModel::AddPromptCache(const std::vector<int> &tokens) {
     while (FetchResponseTokens(handle) >= 0) {}
 }
 }
+
+#include "naive_n05_host_prefix.inc"

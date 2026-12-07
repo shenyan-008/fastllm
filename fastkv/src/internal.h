@@ -9,9 +9,10 @@ using Deadline = std::chrono::steady_clock::time_point;
 struct Socket {
     int fd = -1;
     const std::atomic<bool> *stopped = nullptr;
+    std::shared_ptr<Cancellation> cancellation;
     explicit Socket(int fd = -1, const std::atomic<bool> *stopped = nullptr) : fd(fd), stopped(stopped) {}
     ~Socket();
-    Socket(Socket &&s) noexcept : fd(s.fd), stopped(s.stopped) { s.fd = -1; }
+    Socket(Socket &&s) noexcept : fd(s.fd), stopped(s.stopped), cancellation(std::move(s.cancellation)) { s.fd = -1; }
     Socket &operator=(Socket &&s) noexcept;
     Socket(const Socket &) = delete;
     void Send(const void *p, size_t n, Deadline deadline) const;
@@ -25,7 +26,7 @@ class Pool {
   public:
     Pool(int count, int capacity);
     ~Pool();
-    void Enqueue(std::function<void()> task);
+    bool TryEnqueue(std::function<void()> task);
     void Stop();
 
   private:
@@ -40,8 +41,11 @@ class Pool {
 class RdmaConnection {
   public:
     virtual ~RdmaConnection() = default;
-    virtual void Send(const Socket &, const std::vector<Buffer> &, Deadline) = 0;
+    virtual void Send(const Socket &, const std::vector<Buffer> &payloads,
+                      const std::vector<size_t> &spanSizes, BufferPool &windows, Deadline) = 0;
     virtual void Receive(const Socket &, const std::vector<Buffer> &, Deadline) = 0;
+    // Only after payload ACK and all writes are complete; errors tear down QPs.
+    virtual void Complete() = 0;
 };
 std::unique_ptr<RdmaConnection> ConnectRdma(const Socket &, const Options &, Deadline);
 bool RdmaAvailable();

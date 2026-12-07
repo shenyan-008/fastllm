@@ -2,8 +2,9 @@
 #include <cstddef>
 #include <cstdint>
 
-// Compiled into FastLLM by the SM90 object target. No external adapter is loaded.
+// Built-in architecture-dispatched backends. No external adapter is loaded.
 extern "C" {
+const char *fastllm_ep8_mega_moe_backend_name();
 const char *fastllm_ep8_mega_moe_error();
 int fastllm_ep8_mega_moe_max_rows();
 size_t fastllm_ep8_mega_moe_workspace_bytes(int ranks);
@@ -11,6 +12,9 @@ int fastllm_ep8_mega_moe_init_workspace(void *, size_t, const int *, int, int);
 int fastllm_ep8_mega_moe_supported();
 void *fastllm_ep8_mega_moe_create(const void *const *, const void *const *,
     const void *const *, const void *const *, void *, size_t, const void *const *, int, int, int);
+// Blackwell MXFP4 sources contain E2M1 values followed by one UE8M0 exponent per K32.
+void *fastllm_ep8_mega_moe_create_mxfp4(const void *const *, const void *const *,
+    void *, size_t, const void *const *, int, int, int);
 // Every rank must participate. Zero rows represent an idle source rank;
 // pointers must remain non-null, and no output rows are written for that rank.
 int fastllm_ep8_mega_moe_run(void *, const void *, void *, const int32_t *, const float *, int);
@@ -20,6 +24,7 @@ int fastllm_ep8_mega_moe_run_masked(void *, const void *, void *, const int32_t 
 // must pass the same capacity, even when its local input has zero rows.
 int fastllm_ep8_mega_moe_decode_capacity(int inputRows, int ranks);
 int fastllm_ep8_mega_moe_run_batched(void *, const void *, void *, const int32_t *, const float *, int, int capacity, const int *);
+int fastllm_ep8_mega_moe_run_verify(void *, const void *, void *, const int32_t *, const float *, int, int capacity, const int *);
 // Eager prefill may borrow dead activations instead of allocating a larger
 // arena. Prepare enqueues local initialization; the caller must record its
 // completion event and make all peer streams wait before Run. Keep every
@@ -33,3 +38,9 @@ int fastllm_ep8_mega_moe_run_prefill(void *, const void *const *, const void *, 
     const int32_t *, const float *, int);
 void fastllm_ep8_mega_moe_destroy(void *);
 }
+
+extern "C" int fastllm_ep8_mega_moe_weight_view(void*,const void**,bool*);
+extern "C" int fastllm_ep8_mega_moe_weights(void*,const void**);
+
+extern "C" int fastllm_ep8_mega_moe_group_supported(const int*,int);
+extern "C" int fastllm_ep8_mega_moe_owns_packed_weights();

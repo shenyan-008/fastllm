@@ -66,17 +66,51 @@ static void Case(int rows, int past, int heads, bool fp8, int pageLen, bool sink
     original<<<dim3(rows, heads / 8), 256, sizeof(Storage<128>)>>>(q.data, key, value, nullptr,
                                                                    sink ? bias.data : nullptr, a.data, heads, kvHeads,
                                                                    stride, keys, 128, past, true, 0);
-    SwaQueryTile<Q><<<dim3((rows + Q - 1) / Q, heads / 8), 256, sizeof(SwaQueryStorage<Q>)>>>(
-        q.data, key, value, sink ? bias.data : nullptr, b.data, rows, heads, kvHeads, stride, keys, past);
-    Check(cudaGetLastError());
-    Check(cudaDeviceSynchronize());
-    std::vector<unsigned short> ref(n), actual(n);
-    Check(cudaMemcpy(ref.data(), a.data, n * 2, cudaMemcpyDeviceToHost));
-    Check(cudaMemcpy(actual.data(), b.data, n * 2, cudaMemcpyDeviceToHost));
-    if (ref != actual)
-        throw std::runtime_error("SWA query reuse differs from original BF16 output");
-    printf("rows=%d past=%d heads=%d fp8=%d page=%d sink=%d offset=%d exact=%zu\n", rows, past, heads, fp8, pageLen,
-           sink, offset, n);
+    const int initialRows = std::min(rows, std::max(0, 127 - past));
+    const int fullRows = rows - initialRows;
+    if (initialRows)
+        original<<<dim3(initialRows, heads / 8), 256, sizeof(Storage<128>)>>>(
+            q.data, key, value, nullptr, sink ? bias.data : nullptr, b.data,
+            heads, kvHeads, stride, keys, 128, past, true, 0);
+    const BF *query = q.data + (size_t)initialRows * heads * 192;
+    BF *output = b.data + (size_t)initialRows * heads * 128;
+    const bool contiguous = !fp8 && !pageLen && !offset && fullRows > 0;
+    for (int mode = 0; mode < (contiguous ? 3 : 2); ++mode) {
+        if (mode == 2) {
+            StagedSwaBatch<32> batch{};
+            int tiles = 0, first = 0;
+            for (int i = 0; i < 2 && first < fullRows; ++i) {
+                const int count = i ? fullRows - first : std::max(1, fullRows / 2);
+                tiles += (count + 7) / 8;
+                batch.entries[i] = {query + (size_t)first * heads * 192, k.data, v.data,
+                    output + (size_t)first * heads * 128, count, stride, keys, past + initialRows + first, tiles};
+                first += count;
+            }
+            auto kernel = SwaContiguous<8, 32>;
+            Check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(ContigWindow<8>)));
+            kernel<<<dim3(tiles, heads / 8), 256, sizeof(ContigWindow<8>)>>>(
+                batch, sink ? bias.data : nullptr, heads, kvHeads);
+        } else if (fullRows && mode == 1) {
+            Check(cudaFuncSetAttribute(SwaRegisterTile<8>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       sizeof(SwaRegisterStorage<8>)));
+            SwaRegisterTile<8><<<dim3((fullRows + 7) / 8, heads / 8), 256, sizeof(SwaRegisterStorage<8>)>>>(
+                query, key, value, sink ? bias.data : nullptr, output, fullRows,
+                heads, kvHeads, stride, keys, past + initialRows);
+        } else if (fullRows) {
+            SwaQueryTile<Q><<<dim3((fullRows + Q - 1) / Q, heads / 8), 256, sizeof(SwaQueryStorage<Q>)>>>(
+                query, key, value, sink ? bias.data : nullptr, output, fullRows,
+                heads, kvHeads, stride, keys, past + initialRows);
+        }
+        Check(cudaGetLastError());
+        Check(cudaDeviceSynchronize());
+        std::vector<unsigned short> ref(n), actual(n);
+        Check(cudaMemcpy(ref.data(), a.data, n * 2, cudaMemcpyDeviceToHost));
+        Check(cudaMemcpy(actual.data(), b.data, n * 2, cudaMemcpyDeviceToHost));
+        if (ref != actual)
+            throw std::runtime_error("SWA query reuse differs from original BF16 output");
+        printf("rows=%d past=%d heads=%d fp8=%d page=%d sink=%d offset=%d exact=%zu\n", rows, past, heads, fp8, pageLen,
+               sink, offset, n);
+    }
 }
 template<bool FP8> static void RingCase(int requests, int width, int heads) {
     using namespace naive_prefill_mma;
@@ -109,9 +143,24 @@ template<bool FP8> static void RingCase(int requests, int width, int heads) {
         for (int j = 0; j < width; j += 4)
             groups.push_back({rows[r * width + j], r * width + j, std::min(4, width - j)});
     }
-    constexpr size_t shared = sizeof(SwaQueryStorage<4>) > sizeof(naive_attention_bulk::Storage<128, FP8>)
-        ? sizeof(SwaQueryStorage<4>) : sizeof(naive_attention_bulk::Storage<128, FP8>);
+    size_t shared = std::max(sizeof(SwaQueryStorage<4>), sizeof(naive_attention_bulk::Storage<128, FP8>));
     auto optimized = SwaVerifyQueries<4, FP8>;
+#if CUDART_VERSION >= 12080
+    if constexpr (FP8) {
+        cudaDeviceProp prop{};
+        Check(cudaGetDeviceProperties(&prop, 0));
+        cudaFuncAttributes attr{};
+        auto specialized = SwaVerifyQueries<4, true, true>;
+        if (prop.major == 10 && (prop.minor == 0 || prop.minor == 3)) {
+            Check(cudaFuncGetAttributes(&attr, specialized));
+            if (attr.ptxVersion >= 100) {
+                optimized = specialized;
+                shared = std::max(sizeof(SwaFP8VerifyStorage), sizeof(naive_attention_bulk::Storage<128, true>));
+            }
+        }
+    }
+#endif
+    const float *bias = width == 3 ? nullptr : sink.data;
     auto original = naive_attention_bulk::Decode<128, true, FP8>;
     Check(cudaFuncSetAttribute(optimized, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
     Check(cudaFuncSetAttribute(original, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -122,7 +171,7 @@ template<bool FP8> static void RingCase(int requests, int width, int heads) {
             SwaVerifyBatch batch{};
             std::copy_n(groups.begin() + first, n, batch.groups);
             optimized<<<dim3(n, heads / 8), 256, shared, cudaStreamPerThread>>>(
-                q.data, batch, sink.data, actual.data, heads, kvHeads);
+                q.data, batch, bias, actual.data, heads, kvHeads, {});
         }
     };
     cudaGraph_t graph; cudaGraphExec_t exec;
@@ -131,7 +180,7 @@ template<bool FP8> static void RingCase(int requests, int width, int heads) {
     Check(cudaStreamEndCapture(cudaStreamPerThread, &graph));
     Check(cudaGraphInstantiate(&exec, graph, 0));
     int pass = 0;
-    for (int prefix : {0, 123, 127, 128, 707, 200000, 200001}) {
+    for (int prefix : {0, 123, 127, 128, 707, 200000, 200001, 200002}) {
         std::vector<int> lengths(count);
         std::vector<const void *> ptrs(requests * 2);
         for (int r = 0; r < requests; ++r) {
@@ -144,6 +193,7 @@ template<bool FP8> static void RingCase(int requests, int width, int heads) {
                 if (pass == 4 && i % 7 == 0) lengths[i] = 0;
                 if (pass == 5) lengths[i] = i % 11 ? lengths[i] + (j % 3 ? 0 : 7) : 0;
                 if (pass == 6 && j >= (width + 1) / 2) lengths[i] = 0;
+                if (pass == 7) lengths[i] = 0;
             }
         }
         if (pass == 6) {
@@ -161,7 +211,7 @@ template<bool FP8> static void RingCase(int requests, int width, int heads) {
             naive_attention_bulk::Batch batch{};
             std::copy_n(rows.begin() + first, n, batch.rows);
             original<<<dim3(n, heads / 8), 256, sizeof(naive_attention_bulk::Storage<128, FP8>), cudaStreamPerThread>>>(
-                q.data + size_t(first) * heads * 192, batch, sink.data,
+                q.data + size_t(first) * heads * 192, batch, bias,
                 expected.data + size_t(first) * heads * 128, heads, kvHeads);
         }
         Check(cudaGraphLaunch(exec, cudaStreamPerThread));
@@ -189,15 +239,22 @@ int main() {
             RingCase<false>(17, width, 8);
             RingCase<true>(17, width, 16);
         }
+        RingCase<true>(64, 4, 64);
         RingCase<false>(128, 11, 16);
         RingCase<true>(128, 11, 16);
         for (bool fp8 : {false, true}) {
+            Case(128, 0, 8, fp8, 0, false, false);
+            Case(129, 1, 16, fp8, 30, true, true);
+            Case(1025, 64, 16, fp8, 64, true, true);
+            Case(4096, 0, 64, fp8, 0, false, false);
+            Case(1024, 126, 64, fp8, 128, true, false);
             Case(1, 127, 8, fp8, 0, false, false);
             Case(5, 128, 16, fp8, 64, true, true);
             Case(65, 77952, 32, fp8, 30, false, true);
             Case(129, 198975, 16, fp8, 128, true, false);
             Case(1025, 77952, 16, fp8, 64, false, true);
             Case(4147, 82944, 16, fp8, 0, true, false);
+            Case(2051, 127, 32, fp8, 30, true, true);
         }
         puts("PASS: exact SWA query reuse");
         return 0;

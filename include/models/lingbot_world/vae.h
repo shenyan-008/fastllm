@@ -4,12 +4,12 @@
 
 namespace fastllm { namespace lingbot {
 
-// FP32 encoding preserves image conditioning. BF16 decoding follows CUDA
-// autocast: BF16 convolutions/attention, FP32 normalization and latent scaling.
+// In BF16 mode, convolutions and attention use BF16 while normalization
+// and latent scaling retain FP32 precision.
 class VAERuntime : public qwen_image::Runtime {
 public:
     explicit VAERuntime(int device, bool bf16 = false)
-        : qwen_image::Runtime(device), low_(bf16 ? new nomas::Runtime(device, false) : nullptr) {}
+        : qwen_image::Runtime(device, true), low_(bf16 ? new nomas::Runtime(device, false) : nullptr) {}
     nomas::Runtime &convolutionRuntime() { return low_ ? *low_ : *this; }
     nomas::Tensor channelNorm(const nomas::Tensor &, const nomas::Tensor &weight);
     // Fuse normalization, optional SiLU and the following convolution's cast.

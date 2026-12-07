@@ -166,6 +166,9 @@ namespace fastllm {
         int output_token_limit = -1; // 最多输出多少, <= 0代表无限制
         int output_token_least = 0; // 最低输出的多少
         int input_token_length = 0;
+        // Internal scheduler marker: -1 ordinary call, 0 final prompt chunk,
+        // positive means more prompt tokens remain. Never a sampling option.
+        int prefill_chunk_remaining = -1;
         int last_n = 64; // 末尾last_n个token计入重复惩罚
         float repeat_penalty = 1.0f; // 重复惩罚系数，1.0代表不惩罚
         bool do_sample = false; // false表示贪心解码，保留前端的采样语义
@@ -226,6 +229,7 @@ namespace fastllm {
     };
 
     void ApplyToolTokenMask(Data &logits, int row, const GenerationConfig &config);
+    void ApplyToolTokenMasks(Data &logits, const std::vector<GenerationConfig> &configs);
 
     struct LastTokensUnit {
         int tot = 0;
@@ -348,6 +352,7 @@ namespace fastllm {
         INT32 = 13, // int32
         NVFP4 = 14, // packed fp4 e2m1 + compact e8m0 block scales
         FP4_E2M1 = 15, // KV-only: each page has packed E2M1 then E4M3 block-16 scales
+        EXL3 = 16, // source EXL3 trellis + input/output scales; blockK=2*bits, blockM=projection count
         INT32PARAM = 100, // int32的参数，这种类型的数据永远存在CPU上
         FP8_E4M3_BLOCK_128 = 1000, // fp8e4m3, block = 128
         AWQ_4BIT_128 = 1001, // awq, bits = 4, group = 128
@@ -606,6 +611,9 @@ namespace fastllm {
         std::vector <DiskWeightPart> diskWeightParts;
 
         bool directMemory = false; // 直接分配/释放Memory，不经过缓存
+        // Original model weights consumed by a packed backend. Group source
+        // allocations by layer so retiring the last source returns its slab.
+        bool cudaRepackSource = false;
 
         bool multiDeviceData = false;
         std::map <int, Data*> multiDeviceDatas;
@@ -758,6 +766,8 @@ namespace fastllm {
     struct CacheTrieNode {
         int pageId = -1;
         long long timestamp = 0;
+        long long lastAccess = 0;
+        bool evictable = false;
         std::string extraKey; // Full media/position identity; empty for text.
         std::unordered_map<uint64_t, CacheTrieNode*> children;
         CacheTrieNode *parent = nullptr;
@@ -907,6 +917,12 @@ namespace fastllm {
             //   SGLang 的物理前提同此：节点上的 `host_value` 是在写入该节点时备份的。
             // 全程只读、不改任何既有判断；未注册 ⇒ 零行为变更。
             std::function<void(int, uint64_t)> onRecordPage;
+            // Caller holds pageIndexLocker, as for pageRefCount.
+            bool HasSharedPages() const { return sharedPageCount != 0; }
+            CacheTrieNode *FindTrieNodeLocked(int pageIndex) const {
+                auto it = pageToTrieNode.find(pageIndex);
+                return it == pageToTrieNode.end() ? nullptr : it->second;
+            }
 
             // Trie树缓存管理
             CacheTrieNode *trieRoot = nullptr;
@@ -918,6 +934,9 @@ namespace fastllm {
             int GetUnusedPageIndex(bool pick, bool onlyFree = false) {
                 return GetUnusedPageIndex(pick, onlyFree, RecycleRequestIdentity{});
             }
+            void ExtendPageIndices(std::vector<int> &pages, int total);
+            bool TryExtendFreePages(std::vector<int> &pages, int total, int spare);
+            bool MatchesPinnedPrefix(const std::vector<int> &pages, int count, long long generation);
             // KVPAIR pair allocation (FASTLLM_PAGED_KV_PAIR_ALLOC=1, default off; non-deferred recycle only).
             // K and V managers of one layer/rank must hand out equal page ids, but other threads (SSD D2H lease
             // release, import) change K and V one after the other, so two separate GetUnusedPageIndex calls can
@@ -1060,6 +1079,7 @@ namespace fastllm {
             void QueryPrefix(const std::vector<uint64_t> &hashes, PagedPrefixMatch &match,
                              std::vector<int> &cachedPageIds, bool pick = false);
             void RecordPrefix(const std::vector<uint64_t> &hashes, const std::vector<int> &pages);
+            void RecordPrefix(const std::vector<uint64_t> &hashes, const std::vector<int> &pages, size_t completePages);
             bool PreviewUnreferencedPrefixPages(const PagedPrefixMatch &match, int pages,
                                                std::vector<int> &unreferenced);
             bool PreviewUnreferencedPrefixPages(const PagedPrefixMatch &match, int pages,
@@ -1068,10 +1088,32 @@ namespace fastllm {
             // This may evict unreferenced cache entries, but never reserves pages.
             void PreviewUnusedPageIndices(int count, std::vector<int> &pages);
             bool IsCachedPage(int pageIndex, long long generation);
+            // Models with bounded companion state register exact restorable
+            // boundaries. Prefer reclaiming unused suffixes beyond those
+            // boundaries; ordinary paged caches retain their existing LRU.
+            void RegisterPrefixCheckpoint(int pageIndex, long long generation);
+            void ReleasePrefixCheckpoint(int pageIndex, long long generation);
+            struct CacheStatistics {
+                size_t capacityPages = 0, freePages = 0, unusedCachedPages = 0;
+                uint64_t pressureEvictedPages = 0;
+            };
+            CacheStatistics CacheStats();
 
         private:
             uint64_t nextTrieNodeId = 0;
             CacheTrieNode *FindPrefixLocked(const std::vector<uint64_t> &hashes, PagedPrefixMatch &match);
+            std::set<std::pair<long long, int>> evictableLeaves;
+            std::set<std::pair<long long, int>> unrestorableLeaves;
+            std::unordered_map<int, int> prefixCheckpoints;
+            bool requirePrefixCheckpoints = false;
+            int sharedPageCount = 0;
+            uint64_t prefixBindingVersion = 0;
+            void UpdateEvictableLeaf(CacheTrieNode *node);
+            void TouchTrieNode(CacheTrieNode *node, long long access);
+            void RemoveTriePage(int pageIndex);
+            void PrepareFreePagesLocked(int count);
+            int TakeFreePageLocked();
+            uint64_t pressureEvictedPages = 0;
     };
 
     struct PartitionLinkNode {
@@ -1363,6 +1405,13 @@ namespace fastllm {
             Data &state, int keyHeads, int valueHeads,
             int keyDim, int valueDim, float recurrentEps, Data &output,
             Data *stateOutput = nullptr);
+    // Use a gate already activated in the model dtype (e.g. Qwen3.5 BF16 sigmoid).
+    void GatedDeltaRuleSequence(
+            const Data &qkv, const Data &alpha, const Data &beta,
+            const Data &aLog, const Data &dtBias,
+            Data &state, int keyHeads, int valueHeads,
+            int keyDim, int valueDim, float recurrentEps, Data &output,
+            Data *stateOutput, bool betaIsProbability);
 
     // Qwen4-Exp hyper-connection primitives.  Keeping these behind the regular
     // executor lets CPU and CUDA share one model path while avoiding the many

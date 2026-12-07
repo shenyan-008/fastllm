@@ -103,7 +103,7 @@ struct PagedTensor {
     }
 };
 static void Test(int batch, int heads, int kvHeads, int dim, int vd, int capacity, bool sparse, bool withSink,
-                 bool unalignedKeys = false, bool mixed = false, bool paged = false) {
+                 bool unalignedKeys = false, bool mixed = false, bool paged = false, bool wideHeads = false) {
     const int stride = kvHeads * dim + 128 + (unalignedKeys ? 1 : 0);
     Data q(BFLOAT16), sink(FLOAT32), live(INT32), output;
     Upload(q, {1, batch, heads * dim}, 31);
@@ -181,6 +181,7 @@ static void Test(int batch, int heads, int kvHeads, int dim, int vd, int capacit
         }
         int different = 0;
         double oldMaxError = 0;
+        double oldSquared = 0, oldNorm = 0;
         FastllmNaiveDecodeScratch oldScratch;
         // Bulk attention has its own rounding path. Paged bulk is compared
         // bit-for-bit with the same dense batch kernel above and FP64 below.
@@ -198,16 +199,26 @@ static void Test(int batch, int heads, int kvHeads, int dim, int vd, int capacit
                 different += got != old[i];
                 double delta = std::abs((double)Float(got) - Float(old[i]));
                 oldMaxError = std::max(oldMaxError, delta);
-                Require(delta <= 0.009 * std::abs(Float(old[i])) + 2e-6,
-                        "DSA differs from original rounding by more than one BF16 ULP");
+                oldSquared += delta * delta;
+                oldNorm += (double)Float(old[i]) * Float(old[i]);
+                Require(wideHeads ? delta <= .004 : delta <= 0.009 * std::abs(Float(old[i])) + 2e-6,
+                        wideHeads ? "wide-head DSA exceeds scalar absolute tolerance" :
+                                    "DSA differs from original rounding by more than one BF16 ULP");
             }
         }
-        if (capacity > 256 && (!paged || batch < 128))
+        if (wideHeads)
+            Require(std::sqrt(oldSquared / std::max(oldNorm, 1e-20)) < .004,
+                    "wide-head DSA exceeds scalar reference relative tolerance");
+        if ((!wideHeads || batch < 32) && capacity > 256 && (!paged || batch < 128))
             Require(different == 0, "Batch DSA differs from original decode");
         std::printf("Original decode comparison different=%d max=%.9g\n", different, oldMaxError);
         double squared = 0, referenceSquared = 0, maxError = 0;
         for (int b = 0; b < batch; ++b)
             for (int h = 0; h < heads; ++h) {
+                // All elements above are checked against the independent scalar
+                // kernel. Also check both ends of every GQA group in FP64.
+                if (wideHeads && ((b != 0 && b != batch / 2 && b != batch - 1) ||
+                    (h % (heads / kvHeads) != 0 && h % (heads / kvHeads) != heads / kvHeads - 1))) continue;
                 bool selected = !hostIndices[b].empty();
                 int kh = h / (heads / kvHeads), count = selected ? 2048 : lengths[b];
                 std::vector<double> scores(count, -INFINITY);
@@ -258,8 +269,8 @@ static void Test(int batch, int heads, int kvHeads, int dim, int vd, int capacit
 // Replace and reorder KV behind one captured graph. The original addresses
 // remain valid but contain different values, so stale kernel parameters cannot
 // pass this test accidentally.
-static void TestRebinding(int batch, int capacity, bool sparse, bool generic = false, bool contiguousSelection = false, bool fp8 = false, int sharedQueries = 1, int heads = 8) {
-    const int kvHeads = 1, dim = generic ? 128 : 192, vd = generic ? 256 : 128, stride = dim + 128;
+static void TestRebinding(int batch, int capacity, bool sparse, bool generic = false, bool contiguousSelection = false, bool fp8 = false, int sharedQueries = 1, int heads = 8, int kvHeads = 1) {
+    const int dim = generic ? 128 : 192, vd = generic ? 256 : 128, stride = kvHeads * dim + 128;
     Data q(BFLOAT16), sink(FLOAT32), live(INT32), table(INT32), maps(INT32), actual, expected;
     const bool useMaps = !generic && !contiguousSelection && !fp8 && sharedQueries == 1 && FastllmCudaNaiveDSAMapsSupported();
     std::vector<unsigned char> hostMaps(batch * FastllmNaiveDSAMapBytes);
@@ -286,7 +297,7 @@ static void TestRebinding(int batch, int capacity, bool sparse, bool generic = f
     };
     for (int i = 0; i < batch * 2; ++i) {
         uploadCache(keys[i], {1, capacity, stride}, 131 + i);
-        uploadCache(values[i], {1, capacity, vd}, 517 + i);
+        uploadCache(values[i], {1, capacity, kvHeads * vd}, 517 + i);
     }
     Data contiguousIndices(INT32);
     if (sparse && contiguousSelection) {
@@ -342,12 +353,15 @@ static void TestRebinding(int batch, int capacity, bool sparse, bool generic = f
         updateMaps();
         graph.Run();
         std::vector<uint16_t> b;
-        if (heads == 16) {
+        const bool sharedHeads = heads == 16 || kvHeads > 1;
+        if (sharedHeads) {
             b.reserve((size_t)batch * heads * vd);
-            // Sub-64-row launches retain the eight-head KV-load path. Compare
-            // the large-batch shared-head graph with that independent fallback.
+            // Multiple KV groups use the independent small-batch fallback.
+            // Its reduction differs from the bulk path; keep the original
+            // exact eight-head reference for single-KV shared-head tests.
             for (int first = 0; first < batch;) {
-                const int count = batch - first < 64 ? batch - first : 32;
+                const int count = kvHeads > 1 ? std::min(16, batch - first) :
+                    (batch - first < 64 ? batch - first : 32);
                 Data partQuery(BFLOAT16), partOutput;
                 partQuery.FakeFrom(q, (size_t)first * heads * dim * 2);
                 partQuery.Resize({1, count, heads * dim});
@@ -363,12 +377,15 @@ static void TestRebinding(int batch, int capacity, bool sparse, bool generic = f
             b = Read<uint16_t>(expected);
         }
         auto a = Read<uint16_t>(actual);
-        if (heads == 16) Require(a == b, "shared-head chunking changed fallback output bits");
-        if (contiguousSelection || sharedQueries > 1) Require(a == b, "compact attention changed output bits after rebinding");
+        if (heads == 16 && kvHeads == 1) Require(a == b, "shared-head chunking changed fallback output bits");
+        if (kvHeads == 1 && (contiguousSelection || sharedQueries > 1))
+            Require(a == b, "compact attention changed output bits after rebinding");
         double error = 0, norm = 0;
         for (size_t i = 0; i < a.size(); ++i) {
             const double delta = std::abs((double)Float(a[i]) - Float(b[i]));
-            Require(delta <= 0.009 * std::abs(Float(b[i])) + 2e-6, "indirect DSA exceeds one BF16 ULP");
+            const double tolerance = kvHeads > 1 ? .004 + .01 * std::abs(Float(b[i])) :
+                .009 * std::abs(Float(b[i])) + 2e-6;
+            Require(delta <= tolerance, "indirect DSA element error");
             error += delta * delta; norm += (double)Float(b[i]) * Float(b[i]);
         }
         Require(std::sqrt(error / std::max(norm, 1e-30)) <= .003, "indirect DSA relative error");
@@ -548,7 +565,7 @@ static void TestVerifySwa(int requests, int width, bool fp8) {
 
 // Compare every physical byte against a CPU ring update, including unwritten
 // slots, mixed BF16/FP8 rows and chunks that end partway through a batch.
-static void TestCommitSwa(int count) {
+static void TestCommitSwa(int count, int boundBytes = 0) {
     std::vector<Data> keys(count), values(count);
     std::vector<std::vector<unsigned char>> expected(count * 2);
     std::vector<FastllmNaiveCacheCommit> updates;
@@ -556,7 +573,7 @@ static void TestCommitSwa(int count) {
         const int past = 121 + i * 13, accepted = i % 9;
         for (int part = 0; part < 2; ++part) {
             Data &cache = part ? values[i] : keys[i];
-            cache.dataType = i % 2 ? FP8_E4M3 : BFLOAT16;
+            cache.dataType = (boundBytes ? boundBytes == 1 : i % 2) ? FP8_E4M3 : BFLOAT16;
             cache.UpdateUnitSize();
             const int width = part ? 128 : 192;
             cache.dataDevice = DataDevice::CUDA; cache.dataDeviceIds = {0};
@@ -572,11 +589,39 @@ static void TestCommitSwa(int count) {
         }
         updates.push_back({&keys[i], &values[i], past, accepted});
     }
-    FastllmCudaNaiveBatchCommitSwaVerify(updates);
+    if (boundBytes) {
+        // Include a separate-indexer half-table, a padded slot, and null
+        // bindings for masked layers and requests with zero accepted rows.
+        const int layers = 3, stride = (count + 1) * 8;
+        std::vector<const void *> entries(layers * stride);
+        std::vector<int> lengths((count + 1) * 2);
+        for (int i = 0; i < count; ++i) {
+            lengths[2 * i] = 121 + 13 * i;
+            lengths[2 * i + 1] = i % 9;
+            if (i % 9) {
+                entries[stride + 4 * i] = keys[i].cudaData;
+                entries[stride + 4 * i + 1] = values[i].cudaData;
+            }
+        }
+        Data table(INT32, {(int)(entries.size() * sizeof(void *) / sizeof(int))});
+        Data accepted(INT32, {(int)lengths.size()});
+        table.ToDevice(CUDA, std::vector<int>{0}, false); table.Allocate();
+        accepted.ToDevice(CUDA, std::vector<int>{0}, false); accepted.Allocate();
+        Cuda(cudaMemcpy(table.cudaData, entries.data(), table.GetBytes(), cudaMemcpyHostToDevice));
+        Cuda(cudaMemcpy(accepted.cudaData, lengths.data(), accepted.GetBytes(), cudaMemcpyHostToDevice));
+        Graph graph;
+        graph.Capture([&] {
+            FastllmCudaNaiveCommitBoundSwa((const void *const *)table.cudaData, (const int *)accepted.cudaData,
+                count + 1, layers, uint64_t(1) << 1, stride, 192 * boundBytes, 128 * boundBytes);
+        });
+        graph.Run();
+    } else {
+        FastllmCudaNaiveBatchCommitSwaVerify(updates);
+    }
     Cuda(cudaStreamSynchronize(cudaStreamPerThread));
     for (int i = 0; i < count; ++i) for (int part = 0; part < 2; ++part) {
         Data &cache = part ? values[i] : keys[i];
-        Require(cache.dims[1] == std::min(121 + i * 13 + i % 9, 127), "SWA commit logical length");
+        if (!boundBytes) Require(cache.dims[1] == std::min(121 + i * 13 + i % 9, 127), "SWA commit logical length");
         std::vector<unsigned char> actual(expected[i * 2 + part].size());
         Cuda(cudaMemcpy(actual.data(), cache.cudaData, actual.size(), cudaMemcpyDeviceToHost));
         if (actual != expected[i * 2 + part]) {
@@ -589,19 +634,39 @@ static void TestCommitSwa(int count) {
     ++checks;
 }
 
-int main() {
+int main(int argc, char **argv) {
     try {
         int devices = 0;
         if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
             return 77;
         FastllmCudaSetDevice(0);
+        if (argc > 1 && std::strcmp(argv[1], "wide_heads") == 0) {
+            for (int heads : {32, 64})
+                for (int batch : {31, 32, 63, 64, 128, 256, 513})
+                    TestRebinding(batch, 257, true, false, false, true, 1, heads, heads / 16);
+            for (int width : {2, 4, 6, 8})
+                TestRebinding(17 * width, 4097, true, false, true, true, width, 64, 4);
+            TestRebinding(64, 257, true, false, false, true, 1, 64, 2);
+            for (bool fp8 : {false, true})
+                TestRebinding(16, 4097, true, false, true, fp8, 1, 64);
+            for (int heads : {16, 32, 64})
+                for (int batch : {1, 3, 4, 8, 16, 31, 32, 33})
+                    Test(batch, heads, heads / 16, 192, 128, 4097, true, true,
+                         false, false, true, true);
+            Test(16, 64, 4, 192, 128, 127, false, false, false, false, true, true);
+            Test(16, 64, 4, 192, 128, 2047, false, true, false, true, true, true);
+            Test(16, 64, 4, 192, 128, 4097, true, true, true, false, true, true);
+            std::printf("WIDE HEAD DSA PASS %d checks\n", checks);
+            return 0;
+        }
         for (int batch : {63, 64, 312, 313, 339, 340, 512, 640, 651, 652, 768, 1025})
             TestRebinding(batch, 257, true, false, false, true, 1, 16);
         for (int width : {3, 5, 6, 8, 11})
             TestRebinding(65 * width, 257, true, false, false, true, width, 16);
         for (int requests : {8, 65}) for (int width : {4, 6, 7, 8})
             TestSharedIndexerQueries(requests, width);
-        for (int count : {1, 32, 112, 113, 257}) TestCommitSwa(count);
+        for (int count : {1, 32, 112, 113, 257})
+            for (int width : {0, 1, 2}) TestCommitSwa(count, width);
         for (int requests : {8, 32, 128}) for (int width : {4, 6, 8})
             for (bool fp8 : {false, true}) TestVerifySwa(requests, width, fp8);
 
@@ -631,6 +696,7 @@ int main() {
             TestRebinding(769, 4097, true, false, false, fp8, 6);
             TestRebinding(1025, 4097, true, false, false, fp8, 8);
         }
+        TestRebinding(64, 707, false, false, false, true, 4, 64, 4);
         TestRebinding(4, 707, false, true);
         TestRebinding(33, 4097, true, true);
         for (int capacity : {127, 128, 129, 2047, 2048, 4097}) {

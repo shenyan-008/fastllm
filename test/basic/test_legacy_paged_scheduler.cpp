@@ -8,6 +8,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <iostream>
+#include <future>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -32,9 +33,11 @@ class SchedulerModel : public basellm {
     std::mutex cacheMutex, gateMutex;
     std::condition_variable gate;
     bool holdForward = false;
+    bool pauseConcurrentDecode = false, insideConcurrentDecode = false;
     int activeCaches = 0;
 public:
     int peakActiveCaches = 0;
+    bool sawMultiRowBatch = false;
     void EnableSharedPool(int perRequest) {
         kvMemConfig.enabled = true;
         kvMemConfig.maxTokens = max_positions = perRequest;
@@ -80,6 +83,15 @@ public:
         std::lock_guard<std::mutex> lock(gateMutex);
         holdForward = true;
     }
+    void PauseNextConcurrentDecode() {
+        std::lock_guard<std::mutex> lock(gateMutex);
+        pauseConcurrentDecode = true;
+    }
+    void WaitForConcurrentDecode() {
+        std::unique_lock<std::mutex> lock(gateMutex);
+        Check(gate.wait_for(lock, std::chrono::seconds(10), [&] { return insideConcurrentDecode; }),
+              "fixture did not enter concurrent decode");
+    }
     void Resume() {
         std::lock_guard<std::mutex> lock(gateMutex);
         holdForward = false;
@@ -88,18 +100,47 @@ public:
     int Forward(const Data &ids, const Data &, const Data &,
                 std::vector<std::pair<Data, Data>> &cache,
                 const GenerationConfig &, const LastTokensManager &, std::vector<float> *) override {
+        return ForwardRow(ids.Count(0), cache[0].first, cache[0].second);
+    }
+    std::vector<int> ForwardBatch(int batch, const Data &ids, const std::vector<Data *> &,
+            const std::vector<Data *> &, const std::vector<int> &lengths,
+            std::vector<std::pair<Data *, Data *>> &kv, const std::vector<GenerationConfig> &,
+            const LastTokensManager &, std::vector<std::vector<float> *> *) override {
+        Check(lengths.size() == batch && kv.size() == batch, "expected one KV pair per request");
+        sawMultiRowBatch |= batch > 1;
+        int total = 0;
+        std::vector<int> result;
+        for (int row = 0; row < batch; ++row) {
+            total += lengths[row];
+            result.push_back(ForwardRow(lengths[row], *kv[row].first, *kv[row].second));
+        }
+        Check(total == ids.Count(0), "packed batch token count mismatch");
+        return result;
+    }
+private:
+    int ForwardRow(int tokens, Data &key, Data &value) {
+        bool concurrentDecode;
+        {
+            std::lock_guard<std::mutex> lock(cacheMutex);
+            concurrentDecode = activeCaches >= 2 && !key.dims.empty();
+        }
         {
             std::unique_lock<std::mutex> lock(gateMutex);
+            if (pauseConcurrentDecode && concurrentDecode) {
+                pauseConcurrentDecode = false;
+                insideConcurrentDecode = holdForward = true;
+                gate.notify_all();
+            }
             Check(gate.wait_for(lock, std::chrono::seconds(10), [&] { return !holdForward; }),
                   "scheduler fixture was not resumed");
         }
         std::lock_guard<std::mutex> lock(cacheMutex);
-        const bool fresh = cache[0].first.dims.empty();
-        const int length = (fresh ? 0 : cache[0].first.dims[1]) + ids.Count(0);
+        const bool fresh = key.dims.empty();
+        const int length = (fresh ? 0 : key.dims[1]) + tokens;
         Check(length <= tokensLimit, "scheduler exceeded the logical token limit");
         if (fresh) peakActiveCaches = std::max(peakActiveCaches, ++activeCaches);
         for (int component = 0; component < 2; ++component) {
-            Data &data = component == 0 ? cache[0].first : cache[0].second;
+            Data &data = component == 0 ? key : value;
             data.Resize({1, length, 1});
             if (view == CacheView::Contiguous) {
                 data.expansionDims = {1, tokensLimit, 1};
@@ -114,18 +155,19 @@ public:
                       "scheduler oversubscribed the physical page pool");
             }
             while ((int)pages.size() < needed) pages.push_back(pool.GetUnusedPageIndex(true));
-            data.expansionDims = {1, (view == CacheView::Paged ? pool.maxPages : needed) * pool.pageLen, 1};
             if (view == CacheView::Paged) {
                 data.isPagedKVCache = true;
                 data.pagedKVCacheData = &pool;
                 data.pageLen = pool.pageLen;
                 data.lastPageLen = (length - 1) % pool.pageLen + 1;
             } else {
+                data.expansionDims = {1, needed * pool.pageLen, 1};
                 data.cudaDataBorrowed = true;
             }
         }
         return 7;
     }
+public:
     void OnResponseContextRemoved(ResponseContext *context) override {
         std::lock_guard<std::mutex> lock(cacheMutex);
         if (!context->pastKeyValues[0].first.dims.empty()) --activeCaches;
@@ -145,6 +187,110 @@ public:
         for (auto &pool : pools) Check(pool.FreePageCount() == pool.maxPages, "request leaked pages");
     }
 };
+
+// Exercise the production scheduler with actual page ownership. Forward is cheap and
+// its next token depends on the complete input prefix, including earlier outputs.
+class ReplayModel : public SchedulerModel {
+    int stopAt;
+    std::map<const Data *, uint32_t> state;
+    int Next(const Data &key, const float *tokens, int count) {
+        uint32_t &hash = state[&key];
+        if (key.dims[1] == count) hash = 0;
+        for (int i = 0; i < count; ++i) hash = hash * 31 + (int)tokens[i];
+        return key.dims[1] >= stopAt ? eos_token_id : 1 + hash % 251;
+    }
+public:
+    int retractions = 0;
+    bool cancelOnReplay = false;
+    std::atomic<int> victimIndex{-1};
+    ReplayModel(int stopAt, int reserve) : SchedulerModel(CacheView::Paged, 256, 8, 8), stopAt(stopAt) {
+        max_positions = 128;
+        canDoBatchForward = true;
+        chunkedPrefillSize = 16;
+        Check(SetPrefillBatching(32, 0) && SetPrefillScheduling(false, 0, true, 0, 0) &&
+              SetKVAdmissionReserve(reserve), "KV replay configuration failed");
+    }
+    bool SupportsKVReplay() const override { return true; }
+    bool SupportsSharedPagedKVPool() const override { return true; }
+    bool SupportsPrefillBatching() const override { return true; }
+    bool SupportsChunkedPrefillScheduling() const override { return true; }
+    void ReleaseKVForReplay(ResponseContext *c) override {
+        if (++retractions == 1 && cancelOnReplay) {
+            Pause();
+            victimIndex.store(c->allTokens.front() - 1);
+        }
+        OnResponseContextRemoved(c);
+        basellm::ReleaseKVForReplay(c);
+    }
+    int Forward(const Data &ids, const Data &mask, const Data &positions,
+                std::vector<std::pair<Data, Data>> &cache, const GenerationConfig &cfg,
+                const LastTokensManager &hist, std::vector<float> *logits) override {
+        SchedulerModel::Forward(ids, mask, positions, cache, cfg, hist, logits);
+        return Next(cache[0].first, (const float *)ids.cpuData, ids.Count(0));
+    }
+    std::vector<int> ForwardBatch(int n, const Data &ids, const std::vector<Data *> &masks,
+            const std::vector<Data *> &positions, const std::vector<int> &lengths,
+            std::vector<std::pair<Data *,Data *>> &kv, const std::vector<GenerationConfig> &cfg,
+            const LastTokensManager &hist, std::vector<std::vector<float> *> *logits) override {
+        auto out = SchedulerModel::ForwardBatch(n, ids, masks, positions, lengths, kv, cfg, hist, logits);
+        int offset = 0;
+        for (int i = 0; i < n; ++i) {
+            out[i] = Next(*kv[i].first, (const float *)ids.cpuData + offset, lengths[i]);
+            offset += lengths[i];
+        }
+        return out;
+    }
+};
+
+void ReplayPressure(int stopAt, int reserve, bool cancel = false) {
+    constexpr int count = 8, prompt = 12;
+    ReplayModel model(stopAt, reserve);
+    model.cancelOnReplay = cancel;
+    model.Pause();
+    GenerationConfig cfg;
+    cfg.output_token_limit = 110;
+    cfg.add_special_tokens = false;
+    std::vector<int> handles;
+    for (int i = 0; i < count; ++i)
+        handles.push_back(model.LaunchResponseTokens(std::vector<int>(prompt, i+1), cfg));
+    model.Resume();
+    std::vector<uint32_t> hashes(count);
+    for (int i = 0; i < count; ++i)
+        for (int j = 0; j < prompt; ++j) hashes[i] = hashes[i] * 31 + i + 1;
+    std::vector<int> emitted(count);
+    std::vector<bool> done(count);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+    while (std::find(done.begin(), done.end(), false) != done.end()) {
+        Check(std::chrono::steady_clock::now() < deadline, "replayed request stalled");
+        const int victim = model.victimIndex.load();
+        if (victim >= 0 && !done[victim]) {
+            int hit, miss, generated;
+            Check(model.GetResponseStatistics(handles[victim], hit, miss, generated) &&
+                  hit == 0 && miss == prompt && generated >= emitted[victim] && generated > 0,
+                  "retraction reset public usage");
+            model.AbortResponse(handles[victim]);
+            done[victim] = true;
+            model.Resume();
+        }
+        for (int i = 0; i < count; ++i) {
+            if (done[i] || !model.CanFetchResponse(handles[i])) continue;
+            const int token = model.FetchResponseTokens(handles[i]);
+            if (token < 0) {
+                Check(token == -1 && emitted[i] == std::min(stopAt-prompt, cfg.output_token_limit),
+                      "replay lost output or changed stop condition");
+                done[i] = true;
+            } else {
+                Check(token == (int)(1 + hashes[i] % 251), "replay changed streamed token");
+                hashes[i] = hashes[i] * 31 + token;
+                ++emitted[i];
+            }
+        }
+        std::this_thread::yield();
+    }
+    model.CheckReleased();
+    Check((model.retractions > 0) == (reserve > 0 && stopAt > 32), "expected pressure behavior");
+    if (reserve && stopAt <= 32) Check(model.peakActiveCaches > 2, "reduced reservation did not admit more requests");
+}
 
 int Launch(SchedulerModel &model, int prompt, int output) {
     GenerationConfig config;
@@ -247,12 +393,55 @@ void Concurrent(CacheView view, bool pressure, const basellm *capabilities = nul
     std::cout << "CONCURRENT_RESULT view=" << (int)view << " pressure=" << pressure
               << " output=" << counts[0] << ',' << counts[1] << '\n';
     Check(model.peakActiveCaches == 2, "fixture did not exercise concurrent requests");
+    if (capabilities && capabilities->canDoBatchForward)
+        Check(model.sawMultiRowBatch, "fixture did not run a multi-request forward");
     if (!pressure) Check(counts == std::vector<int>({320, 192}), "concurrent request ended early");
     else Check(counts[0] > 0 && counts[1] > 0 && counts[0] <= 768 && counts[1] <= 768,
                "pool pressure violated the context limits");
     // Reuse the same pool after the concurrent requests have been removed.
     Check(Drain(model, {Launch(model, 256, 768)})[0] == 768, "pool reuse lost capacity");
     std::cout << "CONCURRENT_PASS view=" << (int)view << " pressure=" << pressure << '\n';
+}
+
+// A slow multi-request Forward must not hold the request dictionary mutex.
+// Exercise cancellation and admission while the scheduler still owns KV.
+void ConcurrentConsumers() {
+    SchedulerModel model(CacheView::Paged, 4096, 128, 4);
+    model.Pause();
+    model.PauseNextConcurrentDecode();
+    const int first = Launch(model, 128, 16), second = Launch(model, 128, 16);
+    model.Resume();
+    model.WaitForConcurrentDecode();
+    auto consumer = std::async(std::launch::async, [&] {
+        int cached, missed, output;
+        Check(model.GetResponseStatistics(first, cached, missed, output), "lost active request");
+        Check(model.CanFetchResponse(first), "published output is unavailable");
+        model.AbortResponse(second);
+        return Launch(model, 128, 9);
+    });
+    const bool responsive = consumer.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+    model.Resume(); // Always release Forward, including when testing the old bug.
+    const int third = consumer.get();
+    Check(responsive, "concurrent Forward blocked consumers, cancellation or admission");
+    Check(Drain(model, {first, third}) == std::vector<int>({16, 9}),
+          "concurrent cancellation corrupted another request");
+    Check(model.FetchResponseTokens(second) == -1, "aborted request remained active");
+    std::cout << "CONCURRENT_CONSUMERS_PASS\n";
+}
+
+void PagedBatchLimit() {
+    SchedulerModel model(CacheView::Paged, 8192, 128, 2);
+    model.Pause();
+    model.PauseNextConcurrentDecode();
+    std::vector<int> handles;
+    for (int i = 0; i < 4; ++i) handles.push_back(Launch(model, 128, 16));
+    model.Resume();
+    model.WaitForConcurrentDecode();
+    const int firstCohort = model.peakActiveCaches;
+    model.Resume();
+    Check(firstCohort == 2, "paged requests without expansionDims bypassed maxBatch");
+    Check(Drain(model, handles) == std::vector<int>(4, 16), "queued paged requests did not finish");
+    Check(model.peakActiveCaches == 2, "an undrained request lost its KV slot");
 }
 
 void SharedPoolPressure() {
@@ -289,7 +478,11 @@ int main() {
         SetMaxTokens(0);
         CompletePagesOnly();
         OverlappingPageViews();
+        for (int stopAt : {20, 100, 128}) for (int reserve : {0, 8}) ReplayPressure(stopAt, reserve);
+        ReplayPressure(100, 8, true);
+        PagedBatchLimit();
         SharedPoolPressure();
+        ConcurrentConsumers();
         for (auto view : {CacheView::Contiguous, CacheView::Paged, CacheView::TensorParallel}) {
             Single(view, 500, 128, 256, 244, 244);
         }

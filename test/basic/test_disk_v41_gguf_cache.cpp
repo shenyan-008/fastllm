@@ -1,3 +1,4 @@
+#include "pure_moe_graph_test.h"
 #include "fastllm.h"
 #if defined(USE_CUDA) && !defined(USE_ROCM)
 #include "disk_moe_graph_test.h"
@@ -21,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <thread>
@@ -88,7 +90,7 @@ struct Fixture {
         fclose(file);
     }
     ~Fixture() { owned.clear(); unlink(path.c_str()); }
-    std::vector<float> Run(bool lazy, int rows, int offset, int device, int topk=6, bool grouped=false, bool gpuIo=false, int lastExpert=-1, float sharedScale=0, float phase=0) {
+    std::vector<float> Run(bool lazy, int rows, int offset, int device, int topk=6, bool grouped=false, bool gpuIo=false, int lastExpert=-1, float sharedScale=0, float phase=0, bool compactReference=false) {
         Data x(BFLOAT16,{rows,hidden}), y(BFLOAT16,{rows,hidden});
         Data ids(INT32,{rows,topk}), scores(FLOAT32,{rows,topk}),a,b,c;
         x.Allocate(false); ids.Allocate(false); scores.Allocate(false);
@@ -121,8 +123,24 @@ struct Fixture {
             DiskMergeMOE op; op.Run("MergeMOE",data,{{"sharedScale",sharedScale},{"swigluLimit",.8f}},ip);
         } else if (grouped) {
             ids.ToDevice(CUDA,{device},true); scores.ToDevice(CUDA,{device},true);
-            Check(FastllmCudaMergeMOEV41GGUFResident(x,a,b,c,y,gpu.data(),gpu.size(),ids,scores,0,.8f),
-                  "resident grouped oracle rejected");
+            if (compactReference) {
+                y.Allocate(false);
+                for (int row = 0; row < rows; ++row) {
+                    Data xi, ii, ss, result;
+                    xi.FakeFrom(x, size_t(row)*hidden*2); xi.Resize({1,hidden});
+                    ii.FakeFrom(ids, size_t(row)*topk*4); ii.Resize({1,topk});
+                    ss.FakeFrom(scores, size_t(row)*topk*4); ss.Resize({1,topk});
+                    Check(FastllmCudaMergeMOEV41GGUFResident(xi,a,b,c,result,gpu.data(),gpu.size(),
+                        ii,ss,0,.8f,true), "compact reference rejected");
+                    result.ToDevice(CPU);
+                    for (int column = 0; column < hidden; ++column)
+                        ((uint16_t *)y.cpuData)[size_t(row)*hidden+column] =
+                            Float32ToBFloat16RNEBits(((float *)result.cpuData)[column]);
+                }
+            } else {
+                Check(FastllmCudaMergeMOEV41GGUFResident(x,a,b,c,y,gpu.data(),gpu.size(),ids,scores,0,.8f),
+                      "resident grouped oracle rejected");
+            }
         } else {
             std::vector<int32_t> orderIds((int32_t *)ids.cpuData,(int32_t *)ids.cpuData+rows*topk);
             ids.ToDevice(CUDA,{device},true); scores.ToDevice(CUDA,{device},true);
@@ -375,7 +393,7 @@ static void TestPrefillWorkingSet(Fixture &f, int device) {
 }
 // Compare the cache adapter with canonical records against the same bytes in
 // NUMA's cross-interleaved layout. Include sparse routes and repeated experts.
-static void TestNativeLayout(Fixture &f, int device, bool compareLegacy = false) {
+static void TestNativeLayout(Fixture &f, int device) {
     FastllmCudaSetDevice(device);
     const size_t downOffset = f.gpu[2]->GetBytes(), stride = f.bytes;
     Data canonical(INT8, {int(stride*2)}), native(INT8, {int(stride*2)}), packed(INT8, {int(stride*2)});
@@ -408,14 +426,14 @@ static void TestNativeLayout(Fixture &f, int device, bool compareLegacy = false)
         } else memcpy(packed.cpuData+offset,native.cpuData+offset,w.GetBytes());
     }
     canonical.ToDevice(CUDA,{device},true); native.ToDevice(CUDA,{device},true); packed.ToDevice(CUDA,{device},true);
-    const size_t workspaceBytes = FastllmCudaV41CanonicalGGUFCacheWorkspaceBytes(f.hidden,f.inter);
-    Data scratch(INT8,{int(workspaceBytes)});
-    scratch.ToDevice(CUDA,{device},false); scratch.Allocate(false);
-    for (int rows : {1,2,3,4,5,6,7,8}) for (bool compact : {false,true}) {
+    for (int rows : {1,2,3,4,5,6,7,8,9,17,33}) for (bool compact : {false,true}) {
         constexpr int topk=6;
+        const size_t workspaceBytes = FastllmCudaV41CanonicalGGUFCacheWorkspaceBytes(f.hidden,f.inter,rows,topk);
+        Data scratch(INT8,{int(workspaceBytes)}), prepared(INT8,{int(workspaceBytes)});
+        for (Data *d : {&scratch,&prepared}) { d->ToDevice(CUDA,{device},false);d->Allocate(false); }
         const int routes=compact ? rows*topk/2 : rows*topk;
         Data input(BFLOAT16,{rows,f.hidden}), scores(FLOAT32,{rows,topk});
-        Data slots(INT32,{routes}), map(INT32,{routes}), output(FLOAT32,{rows*topk,f.hidden}), activation;
+        Data slots(INT32,{routes}), map(INT32,{routes}), output(FLOAT32,{rows*topk,f.hidden});
         input.Allocate(false); scores.Allocate(false); slots.Allocate(false); map.Allocate(false); output.Allocate(false);
         for (int i=0; i<rows*f.hidden; ++i)
             ((uint16_t*)input.cpuData)[i]=Float32ToBFloat16RNEBits(std::sin(i*.17f)*3.f);
@@ -433,27 +451,33 @@ static void TestNativeLayout(Fixture &f, int device, bool compareLegacy = false)
         view.hidden=f.hidden; view.inter=f.inter;
         view.workspace=scratch.cudaData; view.workspaceBytes=workspaceBytes;
         if (compact) { view.routeMap=(int32_t*)map.cudaData; view.routeCount=routes; }
+        Check(FastllmCudaV41GGUFPrepareQ8Input(input,prepared.cudaData,workspaceBytes),"prepare canonical shared Q8");
+        const size_t qbytes=size_t(rows)*ggml_row_size(GGML_TYPE_Q8_1,f.hidden);
+        std::vector<uint8_t> q(qbytes),again(qbytes);
+        FastllmCudaCopyFromDeviceToHost(q.data(),prepared.cudaData,qbytes);
         std::vector<uint8_t> expected;
-        for (int variant = 0; variant < (compareLegacy ? 4 : 3); ++variant) {
-            const int layout = compareLegacy ? std::max(0, variant-1) : variant;
-            if (compareLegacy) setenv("FASTLLM_V41_GGUF_LEGACY", variant == 0 ? "1" : "0", 1);
+        for (int pass = 0; pass < 6; ++pass) {
+            const int layout=pass%3;
+            view.preparedQ8Input=pass>=3 ? prepared.cudaData : nullptr;
             std::fill_n((float*)output.cpuData, rows*topk*f.hidden, 17.f);
             output.ToDevice(CUDA,{device},true);
             view.records=(uint8_t*)(layout == 2 ? packed.cudaData : layout == 1 ? native.cudaData : canonical.cudaData);
             view.numaGateType=layout == 2 ? packedType(view.gateType) : layout == 1 ? view.gateType : -1;
             view.numaDownType=layout == 2 ? packedType(view.downType) : layout == 1 ? view.downType : -1;
-            Check(FastllmCudaMoeV41CanonicalGGUFCacheCompute(input,activation,view,
+            Check(FastllmCudaMoeV41CanonicalGGUFCacheCompute(input,view,
                 (float*)scores.cudaData,topk,.8f,(float*)output.cudaData),"native cache adapter rejected");
             output.ToDevice(CPU);
-            if (variant == 0) expected.assign(output.cpuData,output.cpuData+output.GetBytes());
+            if (pass == 0) expected.assign(output.cpuData,output.cpuData+output.GetBytes());
             else Check(!memcmp(expected.data(),output.cpuData,expected.size()),"native/canonical cache mismatch");
+            FastllmCudaCopyFromDeviceToHost(again.data(),pass>=3 ? prepared.cudaData : scratch.cudaData,qbytes);
+            Check(again==q,"shared Q8 differs from ordinary conversion or was overwritten");
         }
         output.ToDevice(CUDA,{device},true);
         view.numaGateType=GGML_TYPE_Q2_K_R4;
-        Check(!FastllmCudaMoeV41CanonicalGGUFCacheCompute(input,activation,view,
+        Check(!FastllmCudaMoeV41CanonicalGGUFCacheCompute(input,view,
             (float*)scores.cudaData,topk,.8f,(float*)output.cudaData),"R4 native layout accepted");
         view.numaGateType=-1; view.numaDownType=view.downType;
-        Check(!FastllmCudaMoeV41CanonicalGGUFCacheCompute(input,activation,view,
+        Check(!FastllmCudaMoeV41CanonicalGGUFCacheCompute(input,view,
             (float*)scores.cudaData,topk,.8f,(float*)output.cudaData),"partial native layout accepted");
     }
     printf("PASS: V4.1 native/canonical cache device=%d gate=%d down=%d\n",device,f.gpu[2]->ggmlType,f.gpu[3]->ggmlType);
@@ -559,7 +583,7 @@ static void TestSharedResident(Fixture &f, int device) {
 // Exercise cached decode on both GPUs without admitting every miss.
 // Check admitted bytes independently: a staged interleaved record must never
 // be published as canonical, even when its first execution was correct.
-static void TestCooperativeDecode(Fixture &f, bool compareLegacy = false) {
+static void TestCooperativeDecode(Fixture &f, bool residentOracle = false, bool pureOnly = false, int selected = 3) {
     if (FastllmCudaGetDeviceCount() < 2) return;
     HostMoePlacementScope placement(true);
     constexpr int experts=24;
@@ -593,8 +617,8 @@ static void TestCooperativeDecode(Fixture &f, bool compareLegacy = false) {
     Data oracleGate(BFLOAT16, {1, 2*f.inter}), oracleActivation(BFLOAT16, {1, f.inter});
     Data oracleOutput(FLOAT32, {1, f.hidden});
     const size_t oracleBytes = (size_t(f.hidden/32)+size_t(f.inter/32))*sizeof(block_q8_1) + size_t(f.hidden)*2;
-    Data oracleWorkspace(INT8, {int(oracleBytes)});
-    if (compareLegacy) {
+    Data oracleWorkspace(INT8, {int(((oracleBytes+255)&~size_t(255)) + 3*sizeof(int32_t))});
+    if (residentOracle) {
         FastllmCudaSetDevice(0);
         oraclePointers.Allocate(false);
         for (int i=0; i<2*f.experts; ++i) ((void **)oraclePointers.cpuData)[i]=f.gpu[i+2]->cudaData;
@@ -603,10 +627,11 @@ static void TestCooperativeDecode(Fixture &f, bool compareLegacy = false) {
             d->dataDevice=CUDA; d->dataDeviceIds={0}; d->Allocate(false);
         }
     }
+    std::map<std::pair<int,int>, std::unique_ptr<PureMoeGraphTest>> pureGraphs;
     bool dual=false, resident=false, checkedPayload=false;
     uint64_t totalGpu=0, totalCpu=0, totalHits=0, totalAdmissions=0;
     for (int pass=0; pass<64; ++pass) {
-        const int rows=pass%5==4 ? 2+(pass/5)%7 : 1, topk=3, device=pass%2, offset=3*(pass/8);
+        const int rows=pass%5==4 ? 2+(pass/5)%7 : 1, topk=selected, device=pass%2, offset=3*(pass/8);
         FastllmCudaSetDevice(device);
         Data x(BFLOAT16,{rows,f.hidden}),ids(INT32,{rows,topk}),scores(FLOAT32,{rows,topk}),out;
         x.Allocate(false);ids.Allocate(false);scores.Allocate(false);
@@ -625,7 +650,6 @@ static void TestCooperativeDecode(Fixture &f, bool compareLegacy = false) {
             hostIds.data(),cpuOwners.data(),(float*)scores.cpuData,topk,0,.8f,true,32);
         // IQ1 CPU Q8_K and GPU Q8_1 are different established contracts.
         // Build each route's two independent results before testing dispatch.
-        if (compareLegacy) setenv("FASTLLM_V41_GGUF_LEGACY", "1", 1);
         FastllmCudaSetDevice(0);
         Data oracleIds(INT32,{rows,topk});oracleIds.Allocate(false);
         for (int i=0; i<rows*topk; ++i) ((int32_t*)oracleIds.cpuData)[i]=hostIds[i]%f.experts;
@@ -635,89 +659,127 @@ static void TestCooperativeDecode(Fixture &f, bool compareLegacy = false) {
             xi.FakeFrom(x,size_t(r)*f.hidden*2);xi.Resize({1,f.hidden});
             ii.FakeFrom(oracleIds,size_t(r*topk+k)*4);ii.Resize({1,1});
             ss.FakeFrom(scores,size_t(r*topk+k)*4);ss.Resize({1,1});
-            if (compareLegacy) {
+            if (residentOracle) {
                 Check(FastllmCudaRunV41GGUF(xi,oracleGate,oracleActivation,oracleWorkspace,oracleOutput,
                     oraclePointers.cudaData,(int32_t *)ii.cudaData,(float *)ss.cudaData,
-                    f.gpu[2]->ggmlType,f.gpu[3]->ggmlType,f.hidden,f.inter,f.experts,1,.8f),
-                    "legacy resident expert oracle rejected");
+                    f.gpu[2]->ggmlType,f.gpu[3]->ggmlType,f.hidden,f.inter,f.experts,1,.8f,true),
+                    "compact resident expert oracle rejected");
             } else {
                 DoCudaMergeMOEV41Fallback(xi,result,ii,ss,f.gpu.data(),f.gpu.size(),0,.8f);
             }
             FastllmCudaCopyFromDeviceToHost(gpuOracle.data()+size_t(r*topk+k)*f.hidden,
-                compareLegacy ? oracleOutput.cudaData : result.cudaData,f.hidden*sizeof(float));
+                residentOracle ? oracleOutput.cudaData : result.cudaData,f.hidden*sizeof(float));
         }
         FastllmCudaSetDevice(device);
         x.ToDevice(CUDA,{device},true);ids.ToDevice(CUDA,{device},true);scores.ToDevice(CUDA,{device},true);
         uint64_t before[2][8]{},after[2][8]{};
         for (int d : {0,1}) Check(fastllm_moe_cuda_cache_route_stats(d,before[d]),"decode stats before");
-        if (compareLegacy) setenv("FASTLLM_V41_GGUF_LEGACY", "0", 1);
-        int submitted=0;
-        Check(FastllmCudaMergeMOEHybridOnDevices(x,ids,scores,out,weights.data(),weights.size(),0,
-            {0,1},[&] { ++submitted; }),"cooperative decode rejected");
-        Check(submitted==1 && FastllmCudaGetDevice()==device,"decode callback or device restore");
-        out.ToDevice(CPU);
-        for (int r=0; r<rows; ++r) {
-            std::vector<int> order(topk);
-            for (int k=0; k<topk; ++k) order[k]=k;
-            std::stable_sort(order.begin(),order.end(),[&](int a,int b) { return hostIds[r*topk+a]<hostIds[r*topk+b]; });
-            bool matched=false;
-            for (int mask=0; mask<(1<<topk) && !matched; ++mask) {
-                matched=true;
-                for (int c=0; c<f.hidden && matched; ++c) {
-                    float sum=0;
-                    for (int k : order) sum+=(mask&(1<<k) ? gpuOracle : cpuOracle)[size_t(r*topk+k)*f.hidden+c];
-                    matched=Float32ToBFloat16RNEBits(sum)==((uint16_t*)out.cpuData)[r*f.hidden+c];
-                }
-            }
-            Check(matched,"cooperative decode differs from every CPU/GPU route combination");
-        }
         uint64_t routes=0,computed=0,hits=0;
-        std::vector<bool> cached(experts,false);
-        for (int d : {0,1}) {
-            Check(fastllm_moe_cuda_cache_route_stats(d,after[d]),"decode stats after");
-            routes+=after[d][1]-before[d][1];
-            computed+=after[d][4]-before[d][4]+after[d][5]-before[d][5];
-            hits+=after[d][6]-before[d][6];
-            totalGpu+=after[d][4]-before[d][4];
-            totalCpu+=after[d][5]-before[d][5];
-            totalHits+=after[d][6]-before[d][6];
-            totalAdmissions+=after[d][7]-before[d][7];
-            FastllmCudaSetDevice(d);
-            FastllmCudaMoePrefillResidents view;
-            Check(FastllmCudaGetMoePrefillResidents(weights.data(),experts,view,false),"decode residents unavailable");
-            for (size_t i=0; i<view.weights.size(); ++i) if (view.weights[i]) {
-                if (i%2==0) {
-                    Check(!cached[i/2],"cooperative admission duplicated a peer-resident expert");
-                    cached[i/2]=true;
+        if (!pureOnly) {
+            int submitted=0;
+            Check(FastllmCudaMergeMOEHybridOnDevices(x,ids,scores,out,weights.data(),weights.size(),0,
+                {0,1},[&] { ++submitted; }),"cooperative decode rejected");
+            Check(submitted==1 && FastllmCudaGetDevice()==device,"decode callback or device restore");
+            out.ToDevice(CPU);
+            for (int r=0; r<rows; ++r) {
+                std::vector<int> order(topk);
+                for (int k=0; k<topk; ++k) order[k]=k;
+                std::stable_sort(order.begin(),order.end(),[&](int a,int b) { return hostIds[r*topk+a]<hostIds[r*topk+b]; });
+                bool matched=false;
+                for (int mask=0; mask<(1<<topk) && !matched; ++mask) {
+                    matched=true;
+                    for (int c=0; c<f.hidden && matched; ++c) {
+                        float sum=0;
+                        for (int k : order) sum+=(mask&(1<<k) ? gpuOracle : cpuOracle)[size_t(r*topk+k)*f.hidden+c];
+                        matched=Float32ToBFloat16RNEBits(sum)==((uint16_t*)out.cpuData)[r*f.hidden+c];
+                    }
                 }
-                std::vector<uint8_t> actual(canonical[i+2].size());
-                FastllmCudaCopyFromDeviceToHost(actual.data(),const_cast<void *>(view.weights[i]),actual.size());
-                Check(actual==canonical[i+2],"cooperative admission published noncanonical bytes");
-                checkedPayload=true;
+                Check(matched,"cooperative decode differs from every CPU/GPU route combination");
             }
+            std::vector<bool> cached(experts,false);
+            for (int d : {0,1}) {
+                Check(fastllm_moe_cuda_cache_route_stats(d,after[d]),"decode stats after");
+                routes+=after[d][1]-before[d][1];
+                computed+=after[d][4]-before[d][4]+after[d][5]-before[d][5];
+                hits+=after[d][6]-before[d][6];
+                totalGpu+=after[d][4]-before[d][4];
+                totalCpu+=after[d][5]-before[d][5];
+                totalHits+=after[d][6]-before[d][6];
+                totalAdmissions+=after[d][7]-before[d][7];
+                FastllmCudaSetDevice(d);
+                FastllmCudaMoePrefillResidents view;
+                Check(FastllmCudaGetMoePrefillResidents(weights.data(),experts,view,false),"decode residents unavailable");
+                for (size_t i=0; i<view.weights.size(); ++i) if (view.weights[i]) {
+                    if (i%2==0) {
+                        Check(!cached[i/2],"cooperative admission duplicated a peer-resident expert");
+                        cached[i/2]=true;
+                    }
+                    std::vector<uint8_t> actual(canonical[i+2].size());
+                    FastllmCudaCopyFromDeviceToHost(actual.data(),const_cast<void *>(view.weights[i]),actual.size());
+                    Check(actual==canonical[i+2],"cooperative admission published noncanonical bytes");
+                    checkedPayload=true;
+                }
+            }
+            Check(routes==uint64_t(rows*topk) && computed==routes,"decode lost or duplicated routes");
         }
-        Check(routes==uint64_t(rows*topk) && computed==routes,"decode lost or duplicated routes");
+        if (pureOnly) {
+            // Demand-refill every verifier route on GPU, including a route
+            // set larger than the 16-slot cache. The established independent
+            // per-expert GPU oracle preserves V4.1's quantization boundaries.
+            setenv("FASTLLM_DSV41_MOE_CACHE_MODE", "gpu", 1);
+            FastllmCudaSetDevice(device);
+            Data pure;
+            Check(FastllmCudaMergeMOEHybrid(x,ids,scores,pure,weights.data(),weights.size(),0),
+                "pure GGUF verifier rejected");
+#if CUDART_VERSION >= 11070
+            auto &graph = pureGraphs[{device,rows}];
+            if (!graph) graph = std::make_unique<PureMoeGraphTest>();
+            pure.CopyFrom(graph->Run(x,ids,scores,weights.data(),weights.size(),0));
+#endif
+            pure.ToDevice(CPU);
+            for (int r=0; r<rows; ++r) {
+                std::vector<int> order(topk);
+                std::iota(order.begin(),order.end(),0);
+                std::stable_sort(order.begin(),order.end(),[&](int a,int b) { return hostIds[r*topk+a]<hostIds[r*topk+b]; });
+                for (int c=0; c<f.hidden; ++c) {
+                    float sum=0;
+                    for (int k : order) sum+=gpuOracle[size_t(r*topk+k)*f.hidden+c];
+                    Check(Float32ToBFloat16RNEBits(sum)==((uint16_t*)pure.cpuData)[r*f.hidden+c],
+                        "pure GGUF verifier differs from GPU quantization oracle");
+                }
+            }
+            for (int d : {0,1}) {
+                uint64_t pureStats[8]{};
+                Check(fastllm_moe_cuda_cache_route_stats(d,pureStats),"pure GGUF stats");
+                Check(pureStats[5]==before[d][5],"pure GGUF verifier executed CPU experts");
+            }
+            unsetenv("FASTLLM_DSV41_MOE_CACHE_MODE");
+        }
         if (rows==1) {
             dual|=after[0][4]>before[0][4] && after[1][4]>before[1][4];
             resident|=hits>0;
         }
     }
-    Check(dual && resident && checkedPayload,"decode missed dual-GPU execution or cache hits");
-    Check(!compareLegacy || totalCpu>0,"tuned hybrid never executed CPU experts");
+    Check(pureOnly || (dual && resident && checkedPayload),"decode missed dual-GPU execution or cache hits");
+    Check(pureOnly || !residentOracle || totalCpu>0,"tuned hybrid never executed CPU experts");
     printf("HYBRID_STATS gate=%d down=%d hidden=%d inter=%d gpu_routes=%llu cpu_routes=%llu hits=%llu admissions=%llu\n",
         f.gpu[2]->ggmlType,f.gpu[3]->ggmlType,f.hidden,f.inter,
         (unsigned long long)totalGpu,(unsigned long long)totalCpu,
         (unsigned long long)totalHits,(unsigned long long)totalAdmissions);
+    pureGraphs.clear();
     FastllmCudaReleaseMoeCache(weights.data(),weights.size());
     SetMoeCudaCacheBytes(0);
-    if (compareLegacy) unsetenv("FASTLLM_V41_GGUF_LEGACY");
-    std::puts("PASS: V4.1 cached decode, dual GPU, canonical admissions and mixed CPU/GPU output");
+    std::puts(pureOnly ? "PASS: V4.1 pure GPU verifier, bounded chunks and zero CPU experts" :
+        "PASS: V4.1 cached decode, dual GPU, canonical admissions and mixed CPU/GPU output");
+    // Pure demand-refill and cooperative placement have different residency
+    // policies. Run each from its own cache so neither contaminates the other.
+    if (!pureOnly) TestCooperativeDecode(f, residentOracle, true);
 }
 #endif
 
 
 // Regression for the tuned large-matrix decode path: compare with the retained
-// CUDA reference using identical packed weights, routing and rounding policy.
+// compact scalar projections using identical weights, routing and rounding policy.
 static void TestTunedDecode() {
     for (int type : {GGML_TYPE_Q2_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K,
                     GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS,
@@ -725,24 +787,21 @@ static void TestTunedDecode() {
         for (auto shape : {std::pair<int,int>{1024,1024}, {5120,2304}}) {
             Fixture f(type,type,0,shape.first,shape.second,6);
             for (int rows : {1,2,3,4,5,6,7,8,9,17,32}) {
-                setenv("FASTLLM_V41_GGUF_LEGACY","1",1);
-                auto reference=f.Run(false,rows,0,0,6,true);
-                setenv("FASTLLM_V41_GGUF_LEGACY","0",1);
+                auto reference=f.Run(false,rows,0,0,6,true,false,-1,0,0,true);
                 auto tuned=f.Run(false,rows,0,0,6,true);
                 printf("TUNED type=%d hidden=%d inter=%d rows=%d ",type,shape.first,shape.second,rows);
                 Compare(tuned,reference,0);
             }
             // Sparse/duplicate routes, compact route maps and NUMA interleaving.
-            TestNativeLayout(f,0,true);
+            TestNativeLayout(f,0);
         }
     }
-    unsetenv("FASTLLM_V41_GGUF_LEGACY");
     puts("PASS: tuned V4.1 GGUF decode");
 }
 
 #ifdef USE_NUMAS
 // Exercise tuned CUDA experts under real cache admissions and adaptive routing.
-// Per-route GPU oracles use the retained legacy kernel; CPU oracles are independent.
+// Per-route GPU oracles use compact scalar projections; CPU oracles are independent.
 static void TestTunedHybrid() {
     for (auto pair : std::vector<std::pair<int, int>>{
             {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS},
@@ -759,7 +818,7 @@ static void TestTunedHybrid() {
             printf("TUNED_HYBRID gate=%d down=%d hidden=%d inter=%d\n",
                    pair.first, pair.second, shape.first, shape.second);
             fflush(stdout);
-            TestNativeLayout(f, 0, true);
+            TestNativeLayout(f, 0);
             TestCooperativeDecode(f, true);
         }
     }
@@ -899,11 +958,23 @@ static void TestDiskFullGraph(bool large = false) {
 int main(int argc, char **argv) { try {
     if (FastllmCudaGetDeviceCount()<1) return 77;
     SetThreads(4);
+    if (argc > 1 && !strcmp(argv[1], "--shared-q8")) {
+        for(int type:{GGML_TYPE_IQ2_XXS,GGML_TYPE_IQ2_XS,GGML_TYPE_Q4_K}) {
+            Fixture f(type,type,0);TestNativeLayout(f,0);
+        }
+        puts("PASS: canonical shared Q8 immutable input and original output bitwise equal");return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--large-prefill")) { TestLargeStreamedPrefill(); return 0; }
     if(argc>1 && !strcmp(argv[1],"--full-graph")){TestDiskFullGraph();return 0;}
     if(argc>1 && !strcmp(argv[1],"--full-graph-large")){TestDiskFullGraph(true);return 0;}
     if (argc > 1 && !strcmp(argv[1], "--disk-decode-handoff")) { TestDiskDecodeHandoff(); return 0; }
 #ifdef USE_NUMAS
+    if (argc > 1 && !strcmp(argv[1], "--pure-graph-large")) {
+        Fixture f(GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS, 0, 5120, 2304);
+        TestCooperativeDecode(f, true, true, 6);
+        puts("PASS: real V4.1 expert dimensions, top-6, dual-GPU pure full graphs");
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--iq2-batch")) {
         for (int type : {GGML_TYPE_IQ2_XXS,GGML_TYPE_IQ2_XS}) {
             Fixture f(type,type,0);

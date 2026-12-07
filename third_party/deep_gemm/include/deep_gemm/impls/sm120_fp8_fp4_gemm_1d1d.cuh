@@ -44,20 +44,24 @@ template <uint32_t SHAPE_M, uint32_t SHAPE_N, uint32_t SHAPE_K,
           bool kBKMajor = true,
           bool kKGroupedConstantStride = false,
           uint32_t kEpiSubM = BLOCK_M,
-          uint32_t kSplitKFactor = 1>
-CUTLASS_GLOBAL __launch_bounds__(kNumTMAThreads + kNumMathThreads, 1) void
-sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
+          uint32_t kSplitKFactor = 1, bool kDeviceGroupedRows = false, bool kScatterRows = false,
+          typename GroupedOutput = void, typename RowSelection = void, bool ReuseStorage = false>
+__device__ __forceinline__ void
+sm120_fp8_fp4_gemm_1d1d_body(cute::conditional_t<cute::is_same_v<GroupedOutput, void>,
+                                                  cute::conditional_t<kScatterRows, cd_dtype_t* const*, cd_dtype_t*>,
+                                                  GroupedOutput> gmem_d,
+                             const cd_dtype_t* gmem_c,
                              __nv_fp8_e4m3* gmem_a_ptr, __nv_fp8_e4m3* gmem_b_ptr,
                              int* grouped_layout,
                              cute::TmaDescriptor* tensor_map_buffer,
-                             float* gmem_workspace,
+                             cute::conditional_t<cute::is_same_v<RowSelection, void>, float*, RowSelection> gmem_workspace,
                              uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
                              uint32_t stride_cd_m, uint32_t stride_cd_n, uint32_t stride_cd_batch,
-                             const __grid_constant__ cute::TmaDescriptor tensor_map_a_base,
-                             const __grid_constant__ cute::TmaDescriptor tensor_map_b_base,
-                             const __grid_constant__ cute::TmaDescriptor tensor_map_sfa,
-                             const __grid_constant__ cute::TmaDescriptor tensor_map_sfb,
-                             const __grid_constant__ cute::TmaDescriptor tensor_map_cd) {
+                             const cute::TmaDescriptor& tensor_map_a_base,
+                             const cute::TmaDescriptor& tensor_map_b_base,
+                             const cute::TmaDescriptor& tensor_map_sfa,
+                             const cute::TmaDescriptor& tensor_map_sfb,
+                             const cute::TmaDescriptor& tensor_map_cd) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1200)) or defined(__CLION_IDE__)
     namespace sm120_mma = mma::sm120;
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
@@ -85,7 +89,8 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
     static constexpr uint32_t kKSteps = BLOCK_K / MMA_K;
 
     // Cooperative warp layout: warps split across M and N dimensions
-    static constexpr uint32_t kNWarps = 2;
+    // A 16-row EP tile has only one MMA tile along M. Partition its four math warps along N.
+    static constexpr uint32_t kNWarps = kDeviceGroupedRows && BLOCK_M == MMA_M ? kNumMathWarps : 2;
     static constexpr uint32_t kMWarps = kNumMathWarps / kNWarps;
     static constexpr uint32_t kMTilesPerWarp = BLOCK_M / kMWarps / MMA_M;
     static constexpr uint32_t kNTilesPerWarp = kNTiles / kNWarps;
@@ -107,7 +112,10 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
                    (BLOCK_N * sizeof(cd_dtype_t)) % kSwizzleCDMode == 0;
         }
     }();
+    static_assert(!kScatterRows || (kDeviceGroupedRows && kUseTMAStoreEpilogue && !kWithAccumulation &&
+                                   kSplitKFactor == 1 && cute::is_same_v<cd_dtype_t, cutlass::bfloat16_t>));
     static constexpr uint32_t kNumEpiMSubs = kUseTMAStoreEpilogue ? (BLOCK_M / kEpiSubM) : 0;
+    static constexpr bool kCustomOutput = !cute::is_same_v<GroupedOutput, void>;
     static constexpr uint32_t SMEM_D = kUseTMAStoreEpilogue
         ? static_cast<uint32_t>((BLOCK_N * sizeof(cd_dtype_t) / kSwizzleCDMode) * kSwizzleCDMode * kEpiSubM)
         : 0u;
@@ -138,6 +146,14 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
     static constexpr uint32_t kTMACopySwizzleA = kIsFP4 ? 0u : kSwizzleAMode;
     static constexpr uint32_t kTMACopySwizzleB = kIsFP4 ? 0u : kSwizzleBMode;
 
+    // EP routing produces the padded row count on-device immediately before GEMM.
+    if constexpr (kDeviceGroupedRows) {
+        static_assert(kGemmType == GemmType::MGroupedContiguous && SHAPE_M == 0);
+        shape_m = ReuseStorage ? grouped_layout[-1] : __ldg(grouped_layout - 1);
+        if constexpr (!cute::is_same_v<RowSelection, void>) {
+            if (shape_m == 0) return;
+        }
+    }
     shape_m = SHAPE_M != 0 ? SHAPE_M : shape_m;
     shape_n = SHAPE_N != 0 ? SHAPE_N : shape_n;
     shape_k = SHAPE_K != 0 ? SHAPE_K : shape_k;
@@ -186,7 +202,7 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
         cute::prefetch_tma_descriptor(&tensor_map_b_base);
         cute::prefetch_tma_descriptor(&tensor_map_sfa);
         cute::prefetch_tma_descriptor(&tensor_map_sfb);
-        cute::prefetch_tma_descriptor(&tensor_map_cd);
+        if constexpr (!kScatterRows && !kCustomOutput) cute::prefetch_tma_descriptor(&tensor_map_cd);
     }
     __syncwarp();
 
@@ -207,11 +223,16 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
 
     cudaGridDependencySynchronize();
 
+    constexpr bool kSelectRows = !cute::is_same_v<RowSelection, void>;
+    static_assert(!kSelectRows || (kDeviceGroupedRows && kSplitKFactor == 1));
     // Persistent scheduler
     uint32_t m_block_idx, n_block_idx;
     static constexpr uint32_t kSFKAlignment = (kGranKA > kGranKB ? kGranKA : kGranKB) * 4;
+    // Work on adjacent row tiles so FC2 can consume completed FC1 output early.
+    constexpr uint32_t blocksPerGroup = kSelectRows ? 2 :
+        sched::get_num_1d_blocks_per_group<kGemmType, BLOCK_M, BLOCK_N, kNumSMs, false>();
     auto scheduler = sched::Scheduler<kGemmType, BLOCK_M, BLOCK_N, kNumGroups, 1, false, kNumSMs,
-        false, 128u, kSFKAlignment, sched::get_num_1d_blocks_per_group<kGemmType, BLOCK_M, BLOCK_N, kNumSMs, false>(), kSplitKFactor>(
+        false, 128u, kSFKAlignment, blocksPerGroup, kSplitKFactor>(
         shape_m, shape_n, shape_k, grouped_layout);
     const auto get_pipeline = [=](const uint32_t& iter_idx) -> cute::tuple<uint32_t, uint32_t> {
         return {iter_idx % kNumStages, (iter_idx / kNumStages) & 1};
@@ -227,6 +248,10 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
         if (is_tma_leader) {
             uint32_t last_group_idx = kNumGroups;
             while (scheduler.get_next_block(m_block_idx, n_block_idx)) {
+                if constexpr (kScatterRows && kSelectRows) {
+                    if (!gmem_workspace.accept(m_block_idx)) continue;
+                    asm volatile("fence.proxy.async.global;" ::: "memory");
+                }
                 // Skip empty/padding tiles in the contiguous grouped layout: m_indices
                 // is -1 for blocks with no routed tokens. The worst-case M_sum reserves a
                 // block per local expert, but at decode only a few are routed; processing
@@ -234,7 +259,7 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
                 // Producer and consumer apply the identical check, so no barrier ops are
                 // issued for skipped blocks and the pipeline stays in sync.
                 if constexpr (kGemmType == GemmType::MGroupedContiguous) {
-                    if (__ldg(grouped_layout + m_block_idx * BLOCK_M) < 0)
+                    if ((ReuseStorage ? grouped_layout[m_block_idx * BLOCK_M] : __ldg(grouped_layout + m_block_idx * BLOCK_M)) < 0)
                         continue;
                 }
                 if constexpr (kGemmType == GemmType::KGroupedContiguous) {
@@ -352,10 +377,14 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
         uint32_t iter_idx = 0;
 
         while (scheduler.get_next_block(m_block_idx, n_block_idx)) {
+            if constexpr (kScatterRows && kSelectRows) {
+                bool selected = lane_idx == 0 && gmem_workspace.accept(m_block_idx);
+                if (!__shfl_sync(0xffffffff, static_cast<int>(selected), 0)) continue;
+            }
             // Skip empty/padding tiles (m_indices == -1); see the matching check in the
             // producer loop. Both warp groups skip identically, so barriers stay in sync.
             if constexpr (kGemmType == GemmType::MGroupedContiguous) {
-                if (__ldg(grouped_layout + m_block_idx * BLOCK_M) < 0)
+                if ((ReuseStorage ? grouped_layout[m_block_idx * BLOCK_M] : __ldg(grouped_layout + m_block_idx * BLOCK_M)) < 0)
                     continue;
             }
             const uint32_t current_shape_k = (kGemmType == GemmType::KGroupedContiguous ? scheduler.current_shape_k : shape_k);
@@ -1194,13 +1223,19 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
             const int64_t cd_batch_offset = kIsBatchedEpilogue
                 ? static_cast<int64_t>(scheduler.current_group_idx) * stride_cd_batch : 0;
 
-            if constexpr (kUseTMAStoreEpilogue) {
+            if constexpr (kCustomOutput) {
+                static_assert(kDeviceGroupedRows && !kScatterRows && !kWithAccumulation && kUseTMAStoreEpilogue);
+                gmem_d.template store<BLOCK_M, BLOCK_N, kMTilesPerWarp, kNTilesPerWarp, kNumMathThreads>(
+                    smem_d_base, shape_n, m_base, n_base, m_tile_base, n_tile_base, lane_idx, accum);
+            } else if constexpr (kUseTMAStoreEpilogue) {
                 #pragma unroll
                 for (uint32_t ms = 0; ms < kNumEpiMSubs; ++ms) {
                     const uint32_t epi_m_start = ms * kEpiSubM;
 
-                    if (math_warp_idx == 0 and lane_idx == 0)
-                        cute::tma_store_wait<0>();
+                    if constexpr (!kScatterRows) {
+                        if (math_warp_idx == 0 and lane_idx == 0)
+                            cute::tma_store_wait<0>();
+                    }
                     cutlass::arch::NamedBarrier::sync(kNumMathThreads, 0);
 
                     #pragma unroll
@@ -1248,18 +1283,52 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
                                 auto* smem_d_bytes = reinterpret_cast<char*>(smem_d_base);
                                 const uint32_t sub_base = sub_tile * kSwizzleCDMode * kEpiSubM;
                                 using pair_store_t = cute::conditional_t<sizeof(cd_dtype_t) <= 2, uint32_t, uint64_t>;
-                                *reinterpret_cast<pair_store_t*>(smem_d_bytes + sub_base + sub_row0 * kSwizzleCDMode + sw0) =
-                                    *reinterpret_cast<const pair_store_t*>(p0);
-                                *reinterpret_cast<pair_store_t*>(smem_d_bytes + sub_base + sub_row1 * kSwizzleCDMode + sw1) =
-                                    *reinterpret_cast<const pair_store_t*>(p1);
+                                if constexpr (kScatterRows && kSelectRows) {
+                                    *reinterpret_cast<pair_store_t*>(smem_d_base + sub_row0 * BLOCK_N + local_col) =
+                                        *reinterpret_cast<const pair_store_t*>(p0);
+                                    *reinterpret_cast<pair_store_t*>(smem_d_base + sub_row1 * BLOCK_N + local_col) =
+                                        *reinterpret_cast<const pair_store_t*>(p1);
+                                } else {
+                                    *reinterpret_cast<pair_store_t*>(smem_d_bytes + sub_base + sub_row0 * kSwizzleCDMode + sw0) =
+                                        *reinterpret_cast<const pair_store_t*>(p0);
+                                    *reinterpret_cast<pair_store_t*>(smem_d_bytes + sub_base + sub_row1 * kSwizzleCDMode + sw1) =
+                                        *reinterpret_cast<const pair_store_t*>(p1);
+                                }
                             }
                         }
                     }
 
-                    cute::tma_store_fence();
+                    if constexpr (!kScatterRows || kSelectRows) cute::tma_store_fence();
                     cutlass::arch::NamedBarrier::sync(kNumMathThreads, 0);
 
-                    if (math_warp_idx == 0 and lane_idx == 0) {
+                    if constexpr (kScatterRows && kSelectRows) {
+                        for (uint32_t row = threadIdx.x; row < kEpiSubM; row += kNumMathThreads) {
+                            auto *dst = gmem_d[m_base + epi_m_start + row];
+                            if (!dst) continue;
+                            auto *src = smem_d_base + row * BLOCK_N;
+                            uint32_t size = min(BLOCK_N, shape_n - n_base) * sizeof(cd_dtype_t);
+                            unsigned addr = __cvta_generic_to_shared(src);
+                            asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;"
+                                :: "l"(dst + n_base), "r"(addr), "r"(size) : "memory");
+                        }
+                        asm volatile("cp.async.bulk.commit_group; cp.async.bulk.wait_group 0;" ::: "memory");
+                    } else if constexpr (kScatterRows) {
+                        // EP return slots belong to the requesting ranks. Null entries mark padded rows.
+                        constexpr uint32_t elems = sizeof(uint4) / sizeof(cd_dtype_t);
+                        constexpr uint32_t vectors = BLOCK_N / elems;
+                        for (uint32_t v = threadIdx.x; v < kEpiSubM * vectors; v += kNumMathThreads) {
+                            const uint32_t row = v / vectors, col = v % vectors * elems;
+                            auto* dst = gmem_d[m_base + epi_m_start + row];
+                            if (!dst || n_base + col >= shape_n) continue;
+                            const uint32_t sub = col / kTMAStoreInnerDim;
+                            const uint32_t byte = (col % kTMAStoreInnerDim * sizeof(cd_dtype_t)) ^
+                                (((row >> kSwizzleCDShift) & kSwizzleCDMask) << 4);
+                            const auto* src = reinterpret_cast<const char*>(smem_d_base) +
+                                (sub * kEpiSubM + row) * kSwizzleCDMode + byte;
+                            // EP columns and mailbox rows are 16-byte aligned.
+                            *reinterpret_cast<uint4*>(dst + n_base + col) = *reinterpret_cast<const uint4*>(src);
+                        }
+                    } else if (math_warp_idx == 0 and lane_idx == 0) {
                         const uint32_t batch_store_idx = kIsBatchedEpilogue ? scheduler.current_group_idx : 0;
                         #pragma unroll
                         for (uint32_t ts = 0; ts < kNumTMAStores; ++ts) {
@@ -1344,10 +1413,21 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
         } // persistent loop
 
         // Final TMA store drain
-        if constexpr (kUseTMAStoreEpilogue and kSplitKFactor == 1) {
+        if constexpr (kUseTMAStoreEpilogue and kSplitKFactor == 1 and !kScatterRows and !kCustomOutput) {
             if (math_warp_idx == 0 and lane_idx == 0)
                 cute::tma_store_wait<0>();
         }
+    }
+
+    if constexpr (ReuseStorage) {
+        // The producer may finish before the last math-only BAR0 epilogue.
+        // Join it on a distinct named barrier before recycling this pipeline.
+        cutlass::arch::NamedBarrier::sync(kNumTMAThreads + kNumMathThreads, 1);
+        if (threadIdx.x < kNumStages) {
+            asm volatile("mbarrier.inval.shared.b64 [%0];" :: "r"(unsigned(__cvta_generic_to_shared(full_barriers[threadIdx.x]))) : "memory");
+            asm volatile("mbarrier.inval.shared.b64 [%0];" :: "r"(unsigned(__cvta_generic_to_shared(empty_barriers[threadIdx.x]))) : "memory");
+        }
+        __syncthreads();
     }
 
     // Signal completion for PDL (allows dependent reduce kernel to start)
@@ -1359,6 +1439,52 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
     if (blockIdx.x == 0 and threadIdx.x == 0)
         DG_DEVICE_ASSERT(false and "This kernel only supports sm_120a");
 #endif
+}
+
+template <uint32_t SHAPE_M, uint32_t SHAPE_N, uint32_t SHAPE_K,
+          uint32_t kGranKA, uint32_t kGranKB,
+          uint32_t kNumGroups,
+          uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
+          uint32_t kSwizzleAMode, uint32_t kSwizzleBMode,
+          uint32_t kSwizzleCDMode,
+          uint32_t kNumStages,
+          uint32_t kNumTMAThreads, uint32_t kNumMathThreads,
+          uint32_t kNumSMs,
+          GemmType kGemmType, bool kWithAccumulation,
+          typename cd_dtype_t,
+          typename epilogue_type_t = epilogue::transform::EpilogueIdentity,
+          bool kIsFP4 = false,
+          bool kBIsFP4 = false,
+          bool kAIsFP4 = false,
+          bool kBKMajor = true,
+          bool kKGroupedConstantStride = false,
+          uint32_t kEpiSubM = BLOCK_M,
+          uint32_t kSplitKFactor = 1, bool kDeviceGroupedRows = false, bool kScatterRows = false,
+          typename GroupedOutput = void, typename RowSelection = void>
+CUTLASS_GLOBAL __launch_bounds__(kNumTMAThreads + kNumMathThreads, 1) void
+sm120_fp8_fp4_gemm_1d1d_impl(cute::conditional_t<cute::is_same_v<GroupedOutput, void>,
+                                                  cute::conditional_t<kScatterRows, cd_dtype_t* const*, cd_dtype_t*>,
+                                                  GroupedOutput> gmem_d,
+                             const cd_dtype_t* gmem_c,
+                             __nv_fp8_e4m3* gmem_a_ptr, __nv_fp8_e4m3* gmem_b_ptr,
+                             int* grouped_layout,
+                             cute::TmaDescriptor* tensor_map_buffer,
+                             cute::conditional_t<cute::is_same_v<RowSelection, void>, float*, RowSelection> gmem_workspace,
+                             uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
+                             uint32_t stride_cd_m, uint32_t stride_cd_n, uint32_t stride_cd_batch,
+                             const __grid_constant__ cute::TmaDescriptor tensor_map_a_base,
+                             const __grid_constant__ cute::TmaDescriptor tensor_map_b_base,
+                             const __grid_constant__ cute::TmaDescriptor tensor_map_sfa,
+                             const __grid_constant__ cute::TmaDescriptor tensor_map_sfb,
+                             const __grid_constant__ cute::TmaDescriptor tensor_map_cd) {
+    sm120_fp8_fp4_gemm_1d1d_body<SHAPE_M, SHAPE_N, SHAPE_K, kGranKA, kGranKB, kNumGroups,
+        BLOCK_M, BLOCK_N, BLOCK_K, kSwizzleAMode, kSwizzleBMode, kSwizzleCDMode, kNumStages,
+        kNumTMAThreads, kNumMathThreads, kNumSMs, kGemmType, kWithAccumulation, cd_dtype_t,
+        epilogue_type_t, kIsFP4, kBIsFP4, kAIsFP4, kBKMajor, kKGroupedConstantStride, kEpiSubM,
+        kSplitKFactor, kDeviceGroupedRows, kScatterRows, GroupedOutput, RowSelection>(
+        gmem_d, gmem_c, gmem_a_ptr, gmem_b_ptr, grouped_layout, tensor_map_buffer, gmem_workspace,
+        shape_m, shape_n, shape_k, stride_cd_m, stride_cd_n, stride_cd_batch, tensor_map_a_base,
+        tensor_map_b_base, tensor_map_sfa, tensor_map_sfb, tensor_map_cd);
 }
 
 } // namespace deep_gemm

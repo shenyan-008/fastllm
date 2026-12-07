@@ -1,16 +1,18 @@
 /*
- * SM120 MXFP8 W8A8 linear for DeepSeek V4.1.
+ * SM120 MXFP8 W8A8 linear.
  *
- * The V4.1 checkpoint stores E4M3 weights with one exact UE8M0 scale per
- * 32x32 block.  CUTLASS's SM120 MXFP8 kernels consume row-major FP8 A,
+ * E4M3 weights retain exact UE8M0 scales per 1x32 or 32x32 block.
+ * cuBLASLt and CUTLASS SM120 MXFP8 kernels consume row-major FP8 A,
  * column-major FP8 B, and the FlashInfer 128x4 swizzled E8M0 layout.  This
  * adapter keeps the checkpoint bytes untouched, expands the compact weight
  * scales once, and quantizes each BF16 activation block online.
  */
 
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include "fastllm.h"
 #include "devices/cuda/fastllm-draft-head.cuh"
+#include "devices/cuda/fastllm-mxfp8-projection.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -28,6 +30,9 @@
 #include <vector>
 
 #if defined(FASTLLM_ENABLE_CUTLASS_FP8) && defined(FASTLLM_CUTLASS_FP8_ENABLE_SM120)
+
+#include "fastllm-mxfp8-lt.cuh"
+#include "fastllm-bf16-lt.cuh"
 
 // FlashInfer uses this guard to expose the BF16 output specialization.
 #ifndef ENABLE_BF16
@@ -80,6 +85,22 @@ bool Mxfp8EnvEnabled() {
            value[0] != 'f' && value[0] != 'F';
 }
 
+bool Mxfp8Dense(const fastllm::Data &data) {
+    if (data.strides.size() != data.dims.size()) return false;
+    uint64_t stride = 1;
+    for (int i = int(data.dims.size()) - 1; i >= 0; --i) {
+        if (data.dims[i] <= 0 || data.strides[i] != stride) return false;
+        stride *= data.dims[i];
+    }
+    return true;
+}
+
+bool Mxfp8Overlaps(const fastllm::Data &a, const fastllm::Data &b) {
+    if (!a.cudaData || !b.cudaData) return false;
+    const uintptr_t x = reinterpret_cast<uintptr_t>(a.cudaData), y = reinterpret_cast<uintptr_t>(b.cudaData);
+    return x < y + b.GetBytes() && y < x + a.GetBytes();
+}
+
 bool Mxfp8ScaleByte(float scale, uint8_t *encoded) {
     if (encoded == nullptr || !std::isfinite(scale) || scale <= 0.0f) return false;
     int exponent = 0;
@@ -96,8 +117,8 @@ bool Mxfp8ScaleByte(float scale, uint8_t *encoded) {
 bool BuildMxfp8WeightScales(const fastllm::Data &weight, int rows, int cols,
                             std::vector<uint8_t> &swizzled) {
     if (rows <= 0 || cols <= 0 || rows % 32 != 0 || cols % 32 != 0 ||
-        weight.blockK != 32 || weight.blockM != 32 ||
-        weight.scales.size() != static_cast<size_t>(rows / 32) * (cols / 32)) {
+        (weight.blockK != 1 && weight.blockK != 32) || weight.blockM != 32 ||
+        weight.scales.size() != static_cast<size_t>(rows / weight.blockK) * (cols / 32)) {
         return false;
     }
     const int mTiles = (rows + 127) / 128;
@@ -121,7 +142,7 @@ bool BuildMxfp8WeightScales(const fastllm::Data &weight, int rows, int cols,
                             ((static_cast<size_t>(mt) * kTiles + kt) * 512 +
                              m32 * 16 + m4 * 4 + k4);
                         if (row < rows && scaleCol < scaleCols) {
-                            swizzled[dst] = compact[(row / 32) * scaleCols + scaleCol];
+                            swizzled[dst] = compact[(row / weight.blockK) * scaleCols + scaleCol];
                         }
                     }
                 }
@@ -135,16 +156,21 @@ bool EnsureMxfp8WeightScales(const fastllm::Data &weight, int rows, int cols,
                              const uint8_t *&deviceScales) {
     const int device = FastllmCudaGetDevice();
     auto &registry = Mxfp8Registry();
-    // Serialize first-use publication so concurrent readers cannot replace and
-    // free a scale buffer that another reader is about to submit to CUDA.
-    std::lock_guard<std::mutex> lock(registry.mutex);
-    auto cached = registry.entries.find(&weight);
-    if (cached != registry.entries.end() && cached->second.device == device &&
-        cached->second.rows == rows && cached->second.cols == cols && cached->second.scales) {
-        deviceScales = cached->second.scales;
-        return true;
+    auto matches = [&](const Mxfp8WeightCache &entry) {
+        return entry.device == device && entry.rows == rows && entry.cols == cols && entry.scales;
+    };
+    {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        auto cached = registry.entries.find(&weight);
+        if (cached != registry.entries.end() && matches(cached->second)) {
+            deviceScales = cached->second.scales;
+            return true;
+        }
     }
 
+    // A capture may only consume an immutable scale layout prepared earlier.
+    // Preparation itself is allowed to allocate and publish the cache entry.
+    if (FastllmCudaGraphIsCapturingFast()) return false;
     std::vector<uint8_t> hostScales;
     if (!BuildMxfp8WeightScales(weight, rows, cols, hostScales)) return false;
     void *storage = nullptr;
@@ -158,14 +184,24 @@ bool EnsureMxfp8WeightScales(const fastllm::Data &weight, int rows, int cols,
         return false;
     }
 
-    // A Data object is not moved while a linear call is in flight.  Replace a
-    // stale entry only after the new copy has completed so a failed allocation
-    // never destroys the old usable cache.
+    // CUDA allocation/copies can synchronize with peer collectives. Never hold
+    // the cross-device registry lock while waiting for GPU work. If another
+    // caller published first, keep its immutable buffer and discard our copy.
     Mxfp8WeightCache old;
-    if (cached != registry.entries.end()) old = cached->second;
-    registry.entries[&weight] = {device, rows, cols, allocated};
-    deviceScales = allocated;
-
+    bool duplicate = false;
+    {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        auto cached = registry.entries.find(&weight);
+        if (cached != registry.entries.end() && matches(cached->second)) {
+            deviceScales = cached->second.scales;
+            duplicate = true;
+        } else {
+            if (cached != registry.entries.end()) old = cached->second;
+            registry.entries[&weight] = {device, rows, cols, allocated};
+            deviceScales = allocated;
+        }
+    }
+    if (duplicate) FastllmCudaDirectFree(allocated);
     if (old.scales != nullptr) {
         const int previous = FastllmCudaGetDevice();
         FastllmCudaSetDevice(old.device);
@@ -331,6 +367,53 @@ extern "C" void FastllmCudaReleaseMxfp8CutlassCache(const fastllm::Data *weight)
     }
 }
 
+const uint8_t *FastllmCudaSm120GemvScales(const fastllm::Data &weight, int channels, int inner) {
+    if (!Mxfp8EnvEnabled() || weight.dataType != fastllm::FP8_E4M3 || weight.dataDevice != fastllm::CUDA ||
+        weight.isFake || weight.IsRepacked || weight.multiDeviceData || !weight.cudaData ||
+        weight.dims.size() != 2 || weight.dims[0] != channels || weight.dims[1] != inner ||
+        !Mxfp8Dense(weight)) return nullptr;
+    const uint8_t *scales = nullptr;
+    return EnsureMxfp8WeightScales(weight, channels, inner, scales) ? scales : nullptr;
+}
+
+namespace {
+bool Sm120ProjectionWeight(const fastllm::Data &weight) {
+    return weight.dims.size() == 2 && weight.blockK == 1 && weight.blockM == 32 &&
+        ((weight.dims[0] >= 4096 && weight.dims[0] % 128 == 0 &&
+          (weight.dims[1] == 4096 || weight.dims[1] == 8192)) ||
+         (weight.dims[0] == 1856 && weight.dims[1] == 4096) ||
+         (weight.dims[0] == 4096 && weight.dims[1] == 1024)) &&
+        FastllmCudaSm120GemvScales(weight, weight.dims[0], weight.dims[1]);
+}
+bool Sm120ProjectPacked(FastllmMxfp8Activation input, const fastllm::Data &weight, void *output) {
+    if (input.swizzledRowOffset != 0 || input.rows < 2) return false;
+    const int n = weight.dims[0], k = weight.dims[1], device = FastllmCudaGetDevice();
+    const auto *scales = FastllmCudaSm120GemvScales(weight, n, k);
+    if (!scales) return false;
+    const bool capture = FastllmCudaGraphIsCapturingFast();
+    auto *lt = fastllm_mxfp8_lt::GetState(device, capture);
+    auto *plan = lt ? fastllm_mxfp8_lt::GetPlan(*lt, input.rows, n, k, scales, input.scales, capture) : nullptr;
+    if (!plan || plan->workspaceBytes > fastllm_bf16_lt::workspaceBytes) return false;
+    void *workspace = nullptr;
+    if (plan->workspaceBytes) {
+        auto *storage = fastllm_bf16_lt::GetState(device, capture);
+        if (!storage || (!capture && !storage->eager)) return false;
+        workspace = capture ? fastllm_bf16_lt::CaptureWorkspace(*storage) : storage->eager->data;
+        if (!workspace) return false;
+    }
+    return fastllm_mxfp8_lt::Run(*lt, *plan, weight.cudaData, input.values, output,
+        scales, input.scales, workspace, cudaStreamPerThread);
+}
+}
+const FastllmMxfp8ProjectionBackend *FastllmCudaSm120PackedProjection() {
+    static const FastllmMxfp8ProjectionBackend backend{
+        [](fastllm::Data &w) { Sm120ProjectionWeight(w); },
+        [](const fastllm::Data &w, bool verify) { return Sm120ProjectionWeight(w) ? (verify ? 16384 : 256) : 0; },
+        Sm120ProjectPacked,
+        [](const fastllm::Data &w, int rows) { return rows >= 32 && Sm120ProjectionWeight(w); }, true, false, 32};
+    return Mxfp8EnvEnabled() ? &backend : nullptr;
+}
+
 // Draft only: block-32 W8A8 with FP32 accumulation and FP32 logits.
 // The shared target BF16 weight remains intact. Warm the immutable conversion
 // before capture; transient operands use the graph-owned allocation pool.
@@ -349,30 +432,18 @@ extern "C" bool FastllmCudaTryFp8DraftHead(const fastllm::Data &input,
         (reinterpret_cast<uintptr_t>(input.cudaData) & 15) || (reinterpret_cast<uintptr_t>(weight.cudaData) & 15)) return false;
     const int n = weight.dims[0], k = weight.dims[1];
     const uint64_t rows = input.Count(0) / k;
-    if (rows < 1 || rows > 16 || weight.Count(0) > INT_MAX) return false;
-    auto dense = [](const Data &d) {
-        if (d.strides.size() != d.dims.size()) return false;
-        uint64_t stride = 1;
-        for (int i = int(d.dims.size()) - 1; i >= 0; --i) {
-            if (d.dims[i] <= 0 || d.strides[i] != stride) return false;
-            stride *= d.dims[i];
-        }
-        return true;
-    };
-    if (!dense(input) || !dense(weight)) return false;
-    auto overlap = [](const Data &a, const Data &b) {
-        if (!a.cudaData || !b.cudaData) return false;
-        const uintptr_t x = reinterpret_cast<uintptr_t>(a.cudaData), y = reinterpret_cast<uintptr_t>(b.cudaData);
-        return x < y + b.GetBytes() && y < x + a.GetBytes();
-    };
-    if (overlap(output, input) || overlap(output, weight)) return false;
+    if (rows < 1 || rows * uint64_t(k) > INT_MAX || rows * uint64_t(n) > INT_MAX ||
+        weight.Count(0) > INT_MAX) return false;
+    if (!Mxfp8Dense(input) || !Mxfp8Dense(weight) ||
+        Mxfp8Overlaps(output, input) || Mxfp8Overlaps(output, weight)) return false;
     const uint8_t *w = nullptr, *sw = nullptr;
     if (!EnsureMxfp8Weight(weight, n, k, w, sw, true)) return false;
     const auto config = MakeMxfp8Config();
     size_t workspaceBytes = 0;
     try { workspaceBytes = Mxfp8DispatchWorkspace<float>(config, int(rows), n, k); }
     catch (...) { FastllmCudaClearThreadError(); return false; }
-    const size_t quantBytes = rows * k, scaleBytes = size_t((k + 127) / 128) * 512;
+    const size_t quantBytes = rows * k;
+    const size_t scaleBytes = size_t((rows + 127) / 128) * size_t((k + 127) / 128) * 512;
     const size_t totalBytes = quantBytes + scaleBytes + workspaceBytes;
     if (totalBytes > INT_MAX) return false;
     // A shared temporary buffer can grow after capture and invalidate replay
@@ -400,88 +471,88 @@ extern "C" bool FastllmCudaTryFp8DraftHead(const fastllm::Data &input,
 
 extern "C" bool FastllmCudaTryMxfp8QuantizedLinear(const fastllm::Data &input,
         fastllm::Data &weight, fastllm::Data &output) {
+    using namespace fastllm;
     if (!Mxfp8EnvEnabled() || &input == &output || &weight == &output ||
-        FastllmCudaGraphIsCapturingFast() ||
         FastllmCudaRuntimeArch() < 120 || FastllmCudaRuntimeArch() > 121 ||
         input.multiDeviceData || weight.multiDeviceData || output.multiDeviceData ||
-        input.dataType != fastllm::DataType::BFLOAT16 || input.dims.empty() ||
-        input.dataDevice != fastllm::DataDevice::CUDA || !input.cudaData ||
+        input.dataType != BFLOAT16 || input.dims.empty() ||
+        input.dataDevice != CUDA || !input.cudaData ||
         (reinterpret_cast<uintptr_t>(input.cudaData) & 15) ||
-        weight.dataDevice != fastllm::DataDevice::CUDA || !weight.cudaData ||
-        weight.dataType != fastllm::DataType::FP8_E4M3 || weight.dims.size() != 2 ||
-        weight.isFake || weight.blockM != 32 || weight.blockK != 32 ||
+        weight.dataDevice != CUDA || !weight.cudaData ||
+        (reinterpret_cast<uintptr_t>(weight.cudaData) & 15) ||
+        weight.dataType != FP8_E4M3 || weight.dims.size() != 2 ||
+        weight.isFake || weight.IsRepacked || weight.blockM != 32 ||
+        (weight.blockK != 1 && weight.blockK != 32) ||
         input.dataDeviceIds != std::vector<int>{FastllmCudaGetDevice()} ||
         weight.dataDeviceIds != input.dataDeviceIds ||
         weight.dims[1] != input.dims.back() || input.dims.back() <= 0 ||
         input.dims.back() % 32 || weight.dims[0] <= 0 || weight.dims[0] % 32) return false;
-    const int rows = input.Count(0) / input.dims.back();
-    if (rows < 128) return false;
-    const int m = rows, n = weight.dims[0], k = input.dims.back();
+    const int n = weight.dims[0], k = weight.dims[1];
+    const uint64_t rows = input.Count(0) / k;
+    // cuBLASLt accepts all row counts; unsupported layouts retain the previous fallback.
+    if (rows < 1 || rows * uint64_t(k) > INT_MAX || rows * uint64_t(n) > INT_MAX ||
+        weight.Count(0) > INT_MAX) return false;
+    if (!Mxfp8Dense(input) || !Mxfp8Dense(weight) ||
+        Mxfp8Overlaps(output, input) || Mxfp8Overlaps(output, weight)) return false;
 
     const uint8_t *weightScales = nullptr;
-    const uint8_t *weightData = static_cast<const uint8_t *>(weight.cudaData);
     if (!EnsureMxfp8WeightScales(weight, n, k, weightScales)) return false;
-
-    auto dims = input.dims;
-    dims.back() = weight.dims[0];
-    output.dataType = fastllm::DataType::BFLOAT16;
-    output.UpdateUnitSize();
-    output.Resize(dims);
-    output.ToDevice(fastllm::DataDevice::CUDA, input.dataDeviceIds);
-    output.Allocate();
-    void *inputData = input.cudaData;
-    void *outputData = output.cudaData;
-    if (!outputData) return false;
-
-    const int mTiles = (m + 127) / 128;
-    const int kTiles = (k + 127) / 128;
-    const size_t quantBytes = static_cast<size_t>(m) * k;
-    const size_t scaleBytes = static_cast<size_t>(mTiles) * 128 * kTiles * 4;
+    const size_t quantBytes = (size_t(rows) * k + 255) & ~size_t(255);
+    const size_t scaleBytes = size_t((rows + 127) / 128) * size_t((k + 127) / 128) * 512;
+    const bool capturing = FastllmCudaGraphIsCapturingFast();
+    auto *lt = fastllm_mxfp8_lt::GetState(FastllmCudaGetDevice(), capturing);
+    // Heuristic lookup reads layouts/alignment, not scale contents. Use the
+    // immutable aligned weight scales until Run binds the activation scales.
+    auto *plan = lt ? fastllm_mxfp8_lt::GetPlan(*lt, int(rows), n, k,
+        weightScales, weightScales, capturing) : nullptr;
     const auto config = MakeMxfp8Config();
-    size_t workspaceBytes = 0;
-    try {
-        workspaceBytes = Mxfp8DispatchWorkspace(config, m, n, k);
-    } catch (...) {
-        FastllmCudaClearThreadError();
-        return false;
+    size_t workspaceBytes = plan ? plan->workspaceBytes : 0;
+    if (!plan) {
+        if (rows < 128) return false;
+        try { workspaceBytes = Mxfp8DispatchWorkspace(config, int(rows), n, k); }
+        catch (...) { FastllmCudaClearThreadError(); return false; }
     }
-    size_t borrowedBytes = 0;
-    bool ownWorkspace = false;
     const size_t totalBytes = quantBytes + scaleBytes + workspaceBytes;
-    uint8_t *scratch = static_cast<uint8_t *>(
-        FastllmBorrowCudaTempBuffer(totalBytes, &borrowedBytes, &ownWorkspace));
-    if (scratch == nullptr || borrowedBytes < totalBytes) {
-        FastllmReleaseCudaTempBuffer(scratch, ownWorkspace);
-        return false;
-    }
+    if (totalBytes > INT_MAX) return false;
+    auto dims = input.dims; dims.back() = n;
+    output.dataType = BFLOAT16; output.UpdateUnitSize(); output.Resize(dims);
+    output.ToDevice(CUDA, input.dataDeviceIds); output.Allocate();
+    if (!output.cudaData || (reinterpret_cast<uintptr_t>(output.cudaData) & 15)) return false;
 
+    uint8_t *scratch = nullptr;
+    // Reuse Linear's existing graph-retained lease. Eager temporaries can be
+    // consumed by later persistent model allocations before capture begins;
+    // the lease remains reserved and serial graph variants can share it.
+    // Its capacity is a storage choice, not a batch limit: larger operations
+    // retain the general graph-owned allocation path below.
+    if (totalBytes <= fastllm_bf16_lt::workspaceBytes) {
+        auto *storage = fastllm_bf16_lt::GetState(FastllmCudaGetDevice(), capturing);
+        if (storage) scratch = static_cast<uint8_t *>(capturing ?
+            fastllm_bf16_lt::CaptureWorkspace(*storage) : storage->eager->data);
+    }
+    Data scratchData(INT8, {int(totalBytes)});
+    if (!scratch) {
+        scratchData.ToDevice(CUDA, input.dataDeviceIds, false);
+        scratchData.Allocate(false);
+        scratch = static_cast<uint8_t *>(scratchData.cudaData);
+    }
+    if (!scratch) return false;
+    void *workspace = scratch + quantBytes + scaleBytes;
     cudaStream_t stream = cudaStreamPerThread;
-    uint8_t *quantInput = scratch;
-    uint8_t *inputScales = scratch + quantBytes;
-    char *workspace = reinterpret_cast<char *>(scratch + quantBytes + scaleBytes);
-    if (m % 128 || k % 128) cudaMemsetAsync(inputScales, 0, scaleBytes, stream);
-    const int scaleCols = k / 32;
-    const int tasks = m * scaleCols;
-    QuantizeToMxfp8Kernel<<<(tasks + 63) / 64, 256, 0, stream>>>(
-        static_cast<const __nv_bfloat16 *>(inputData), quantInput, inputScales,
-        m, k, 1, scaleBytes);
-
+    if (rows % 128 || k % 128) cudaMemsetAsync(scratch + quantBytes, 0, scaleBytes, stream);
+    QuantizeToMxfp8Kernel<<<(int(rows) * (k / 32) + 63) / 64, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16 *>(input.cudaData), scratch, scratch + quantBytes,
+        int(rows), k, 1, scaleBytes);
     bool ok = cudaGetLastError() == cudaSuccess;
-    if (ok) {
-        try {
-            Mxfp8DispatchGemm(config, outputData, quantInput, weightData,
-                              inputScales, weightScales, m, n, k, workspace,
-                              workspaceBytes, stream);
-            ok = cudaGetLastError() == cudaSuccess;
-        } catch (const std::exception &error) {
-            if (std::getenv("FASTLLM_CUDA_LINEAR_FP8_TRACE"))
-                std::fprintf(stderr, "MXFP8 fallback: %s\n", error.what());
-            ok = false;
-            FastllmCudaClearThreadError();
-        }
-    }
-    FastllmReleaseCudaTempBuffer(scratch, ownWorkspace);
-    DeviceSync();
+    if (ok && plan) {
+        ok = fastllm_mxfp8_lt::Run(*lt, *plan, weight.cudaData, scratch, output.cudaData,
+            weightScales, scratch + quantBytes, workspace, stream);
+    } else if (ok) try {
+        Mxfp8DispatchGemm(config, output.cudaData, scratch, weight.cudaData,
+            scratch + quantBytes, weightScales, int(rows), n, k,
+            static_cast<char *>(workspace), workspaceBytes, stream);
+        ok = cudaGetLastError() == cudaSuccess;
+    } catch (...) { FastllmCudaClearThreadError(); ok = false; }
     return ok;
 }
 
@@ -489,7 +560,7 @@ extern "C" bool FastllmCudaTryMxfp8WoA(const fastllm::Data &input,
         const fastllm::Data &weight, int groups, int rank, fastllm::Data &output) {
     const char *disable = std::getenv("FASTLLM_DSV4_DISABLE_CUDA_WOA_GEMM");
     if (!Mxfp8EnvEnabled() || &input == &output || &weight == &output ||
-        FastllmCudaGraphIsCapturingFast() ||
+        (FastllmCudaGraphIsCapturingFast() || FastllmCudaGraphPreparationActive()) ||
         (disable && std::strcmp(disable, "0")) ||
         FastllmCudaRuntimeArch() < 120 || FastllmCudaRuntimeArch() > 121 ||
         input.dataType != fastllm::DataType::BFLOAT16 || input.dims.size() != 4 ||

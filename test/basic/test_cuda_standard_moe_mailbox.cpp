@@ -1,3 +1,4 @@
+#include "utils/kernel_registry.h"
 #include "devices/cuda/fastllm-cuda-moe-prefill.h"
 #include "devices/cuda/cudaworkspace.h"
 #include "utils/hybrid_moe.h"
@@ -117,9 +118,9 @@ static void CheckLargePrefill(std::vector<Data *> &weights, int hidden) {
 
 static void Run(int gateKind, int downKind, int hidden = 256, int inter = 128, int passes = 40,
                 bool ownedPp = false, int device = 0, bool qwenTopk10 = false, bool overlapReplay = false,
-                bool workspaceReplay = false, bool largePrefill = false) {
+                bool workspaceReplay = false, bool largePrefill = false, bool batchEntry = false) {
     constexpr int experts = 64, layers = 2;
-    const int topk = qwenTopk10 ? 10 : 6;
+    const int topk = qwenTopk10 || batchEntry ? 10 : 6;
     Cuda(cudaSetDevice(device));
     const int cacheLayers = layers + int(ownedPp);
     std::vector<std::unique_ptr<Data>> owned;
@@ -198,8 +199,10 @@ static void Run(int gateKind, int downKind, int hidden = 256, int inter = 128, i
     // sweep separate so exhaustive placement enumeration remains bounded.
     const std::vector<DataType> types = qwenTopk10 ? std::vector<DataType>{FLOAT16}
                                                  : std::vector<DataType>{FLOAT32, FLOAT16, BFLOAT16};
-    const std::vector<int> rowCounts = overlapReplay ? std::vector<int>{1, 3} :
-        qwenTopk10 ? std::vector<int>{1, 2, 3, 4, 9} : std::vector<int>{1, 2, 4, 8};
+    std::unique_ptr<HybridMoeBatch> eager[layers];
+    for (auto &entry : eager) entry = std::make_unique<HybridMoeBatch>();
+    const std::vector<int> rowCounts = batchEntry ? std::vector<int>{1, 3, 16, 5, 33, 1, 17} : overlapReplay ? std::vector<int>{1, 3} :
+        qwenTopk10 ? std::vector<int>{1, 2, 3, 4, 9, 17} : std::vector<int>{1, 2, 4, 8, 17, 33, 65};
     for (DataType dtype : types) for (int rows : rowCounts) {
         Data input(dtype, {rows, hidden}), ids[layers], scores[layers], output[layers]; Gpu(input);
         for (int layer = 0; layer < layers; ++layer) {
@@ -216,14 +219,16 @@ static void Run(int gateKind, int downKind, int hidden = 256, int inter = 128, i
         }
         FastllmCudaEndMoeDecode(scope);
         void *handles[layers]{}, *children[layers]{}, *graph = nullptr, *exec = nullptr, *replay = nullptr;
-        for (int layer = 0; layer < layers; ++layer) {
+        for (int layer = 0; !batchEntry && layer < layers; ++layer) {
             handles[layer] = FastllmCudaCreateNativeMoeFullGraph(layer ? output[0] : input,
                 ids[layer], scores[layer], output[layer], weights[layer].data(), weights[layer].size(), layer,
                 nullptr, &children[layer]);
-            Require(handles[layer] && children[layer], "create Standard mailbox child");
+            Require(handles[layer] && children[layer], ("create Standard mailbox child dtype=" + std::to_string(dtype) + " rows=" + std::to_string(rows)).c_str());
         }
         HybridMoeGraph managed;
-        if (qwenTopk10) {
+        if (batchEntry) {
+            // The eager wrapper owns shape changes, stable inputs and handles.
+        } else if (qwenTopk10) {
             Require(managed.Compose(std::vector<const void *>(children, children + layers),
                 std::vector<void *>(handles, handles + layers)), "compose managed Standard mailbox");
         } else {
@@ -281,7 +286,14 @@ static void Run(int gateKind, int downKind, int hidden = 256, int inter = 128, i
                 if (overlapReplay) for (int layer = 0; layer < layers; ++layer)
                     Require(FastllmCudaNativeMoeGraphOwner(weights[layer].data(),
                         weights[layer].size(), rows) == scope, "hot replay changed cache owner");
-                Require(qwenTopk10 ? managed.Launch() :
+                if (batchEntry) {
+                    int branches = 0;
+                    for (int layer = 0; layer < layers; ++layer)
+                        Require(eager[layer]->Run(layer ? output[0] : input, ids[layer], scores[layer],
+                            output[layer], weights[layer].data(), weights[layer].size(), layer,
+                            [&] { ++branches; }), "shape-sized eager batch entry rejected valid rows");
+                    Require(branches == layers, "eager batch repeated or lost shared branch");
+                } else Require(qwenTopk10 ? managed.Launch() :
                     FastllmCudaLaunchNativeMoeFullGraph(pass%3 ? replay : exec,handles,layers,pass%3==0), "Standard full replay");
                 if (overlapReplay) for (int layer = 0; layer < layers; ++layer)
                     Cuda(cudaMemcpyAsync(static_cast<float *>(snapshots[layer].cudaData) + replayIndex*rows*hidden,
@@ -317,10 +329,19 @@ static void Run(int gateKind, int downKind, int hidden = 256, int inter = 128, i
                     auto &oracle = native ? referenceWeights[layer] : weights[layer];
                     // The candidate is already captured; keep the eager GPU
                     // oracle on its original full-warp projection.
-                    Require(FastllmCudaMergeMOECache(referenceInput,gate,result,oracle.data(),
-                        oracle.size(),static_cast<int32_t*>(ids[layer].cudaData),
-                        static_cast<float*>(referenceScores.cudaData),topk),"GPU expert oracle");
-                    Cuda(cudaMemcpy(values.data(),result.cudaData,values.size()*4,cudaMemcpyDeviceToHost));
+                    // The legacy eager cache entry has a bounded verifier
+                    // workspace. Use independent one-row oracle calls so the
+                    // graph regression can exercise arbitrary batch lengths.
+                    for (int row=0;row<rows;++row) {
+                        Data oneInput;
+                        oneInput.FakeFrom(referenceInput,size_t(row)*hidden*sizeof(float));
+                        oneInput.Resize({1,hidden});
+                        Require(FastllmCudaMergeMOECache(oneInput,gate,result,oracle.data(),
+                            oracle.size(),static_cast<int32_t*>(ids[layer].cudaData)+row*topk,
+                            static_cast<float*>(referenceScores.cudaData)+row*topk,topk),"GPU expert oracle");
+                        Cuda(cudaMemcpy(values.data()+size_t(row)*hidden,result.cudaData,
+                            size_t(hidden)*sizeof(float),cudaMemcpyDeviceToHost));
+                    }
                     for (int row=0;row<rows;++row)
                         std::copy_n(values.data()+row*hidden,hidden,gpu.data()+(row*topk+k)*hidden);
                 }
@@ -350,7 +371,9 @@ static void Run(int gateKind, int downKind, int hidden = 256, int inter = 128, i
                 }
             }
         }
-        if (qwenTopk10) {
+        if (batchEntry) {
+            // Retain the same wrappers through the next shape and dtype.
+        } else if (qwenTopk10) {
             managed.Reset();
             Require(!managed && !managed.Launch(), "managed graph reset");
         } else {
@@ -358,6 +381,7 @@ static void Run(int gateKind, int downKind, int hidden = 256, int inter = 128, i
             for (void *handle : handles) FastllmCudaReleaseNativeMoeFullGraph(handle);
         }
     }
+    for (auto &entry : eager) entry.reset();
     if (native) FastllmCudaReleaseMoeCache(referenceWeights[0].data(), referenceWeights[0].size());
     FastllmCudaReleaseMoeCache(weights[0].data(),weights[0].size()); ClearNumasMoeRuntimeCache();
     for (const auto &w : referenceOwned) ReleaseNumasMoeWeightArena(w.get());
@@ -365,23 +389,123 @@ static void Run(int gateKind, int downKind, int hidden = 256, int inter = 128, i
     std::printf("PASS Standard mailbox gate=%d down=%d device=%d owned_pp=%d topk=%d checks=%d worst_mixture_L2=%.8g\n",
         gateKind,downKind,device,int(ownedPp),topk,checks,worstL2);
 }
+// NUMA registration stores packed block128 FP8. HY4 exercises 16 routed
+// experts for both a single decode token and up to 16 batched verify rows.
+static void CheckBlock128NumaGraph() {
+    constexpr int width = 128, experts = 48, topk = 16, pitch = 132;
+    std::vector<std::unique_ptr<Data>> owned;
+    std::vector<Data *> weights(2 + experts * 2, nullptr);
+    std::vector<std::pair<Data *, std::string>> registration;
+    for (int e = 0; e < experts; ++e)
+        for (int part = 0; part < 2; ++part) {
+            const int rows = part ? width : 2 * width;
+            auto w = std::make_unique<Data>(FP8_E4M3_BLOCK_128, std::vector<int>{rows, width});
+            w->blockK = 1;
+            w->blockM = 128;
+            w->Allocate();
+            for (int row = 0; row < rows; ++row) {
+                auto tile = w->cpuData + row * pitch;
+                memset(tile, 0, width);
+                tile[row % width] = 0x38;
+                const float scale = part && (e & 1) ? .5f : 1.f;
+                memcpy(tile + width, &scale, sizeof(scale));
+            }
+            weights[2 + e * 2 + part] = w.get();
+            registration.emplace_back(w.get(), part ? "linear" : "linearSwiglu");
+            owned.push_back(std::move(w));
+        }
+    SetMoeCudaCacheBytes(32ULL * width * pitch * 3);
+    HybridMoeCachePlan ordinary(HybridMoeMath::Standard, 10.f);
+    ordinary.Add(weights, "numa", 0);
+    Require(ordinary.Prepare([&] { RegisterNumasMoeWeightBatch(registration); }, true),
+            "register ordinary NUMA FP8");
+    Require(!FastllmCudaNativeMoeGraphOwner(weights.data(), weights.size(), 1),
+            "ordinary FP8 unexpectedly selected the HY4 graph profile");
+    FastllmCudaReleaseMoeCache(weights.data(), weights.size());
+
+    HybridMoeCachePlan plan(HybridMoeMath::Hy4Flash, 10.f);
+    plan.Add(weights, "numa", 0);
+    Require(plan.Prepare([&] { RegisterNumasMoeWeightBatch(registration); }, true), "register NUMA FP8");
+    for (int rows : {1, 4, 16}) {
+        Data x(FLOAT32, {rows, width}), ids(INT32, {rows, topk}), scores(FLOAT32, {rows, topk}), out;
+        Gpu(x);
+        Gpu(ids);
+        Gpu(scores);
+        HybridMoeDecodeStep step;
+        step.Begin(weights.data(), weights.size(), topk);
+        void *child = nullptr;
+        auto handle = FastllmCudaCreateNativeMoeFullGraph(x, ids, scores, out, weights.data(), weights.size(),
+                                                          1, nullptr, &child);
+        Require(handle && child, "create NUMA block128 FP8 child");
+        HybridMoeGraph graph;
+        Require(graph.Compose({child}, {handle}), "compose NUMA block128 FP8");
+        for (int pass = 0; pass < 4; ++pass) {
+            std::vector<float> values(rows * width), scale(rows * topk, 1.f / topk), actual(rows * width);
+            std::vector<int> routed(rows * topk);
+            for (int r = 0; r < rows; ++r) {
+                for (int j = 0; j < width; ++j)
+                    values[r * width + j] = float(1 + (r + j + pass) % 6) / 8.f;
+                for (int j = 0; j < topk; ++j)
+                    routed[r * topk + j] = (r * 3 + j + pass) % experts;
+            }
+            Cuda(cudaMemcpy(x.cudaData, values.data(), values.size() * 4, cudaMemcpyHostToDevice));
+            Cuda(cudaMemcpy(ids.cudaData, routed.data(), routed.size() * 4, cudaMemcpyHostToDevice));
+            Cuda(cudaMemcpy(scores.cudaData, scale.data(), scale.size() * 4, cudaMemcpyHostToDevice));
+            Require(graph.Launch(), "launch NUMA block128 FP8 graph");
+            Cuda(cudaMemcpy(actual.data(), out.cudaData, actual.size() * 4, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < actual.size(); ++i) {
+                const float v = values[i];
+                Require(std::abs(actual[i] - .75f * v * v / (1.f + std::exp(-v))) < .012f,
+                        "NUMA block128 result mismatch");
+            }
+            step.Finish();
+            if (pass < 3)
+                step.Begin(weights.data(), weights.size(), topk);
+        }
+    }
+    FastllmCudaReleaseMoeCache(weights.data(), weights.size());
+    ClearNumasMoeRuntimeCache();
+    for (auto &w : owned)
+        ReleaseNumasMoeWeightArena(w.get());
+}
 int main(int argc, char **argv) {
     try {
         if (!FastllmCudaGetDeviceCount()) return 77;
         SetThreads(4); SetCudaGraph(true);
+        if(argc>1 && std::strcmp(argv[1],"--numa-block128")==0){
+            CheckBlock128NumaGraph();
+            std::puts("ALL_PASS");
+            return 0;
+        }
+        const bool batchEntry = argc > 1 && std::strcmp(argv[1], "--batch-entry") == 0;
+        const bool groupedFormats = argc > 1 && std::strcmp(argv[1], "--grouped-formats") == 0;
         const bool largePrefill = argc > 1 && std::strcmp(argv[1], "--large-prefill") == 0;
         const bool workspaceReplay = argc > 1 && std::strcmp(argv[1], "--workspace-replay") == 0;
         const bool overlapReplay = workspaceReplay || (argc > 1 && std::strcmp(argv[1], "--cache-overlap") == 0);
         const bool qwenTopk10 = overlapReplay || (argc > 1 && std::strcmp(argv[1], "--qwen-topk10") == 0);
+        if (groupedFormats || qwenTopk10) {
+            std::string error;
+            Require(kernels::Configure("{\"mode\":\"quick\",\"budget_ms\":60000,\"repeats\":4}",error),
+                "configure grouped kernel validation");
+        }
         const bool modelShape = qwenTopk10 || (argc > 1 && std::strcmp(argv[1], "--model-shape") == 0);
         const bool placementPolicy = argc > 1 && std::strcmp(argv[1], "--placement-policy") == 0;
         if (placementPolicy) setenv("FASTLLM_TEST_PLACEMENT_POLICY", "1", 1);
         const bool ownedPp = argc > 1 && std::strcmp(argv[1], "--owned-pp") == 0;
         Require(!ownedPp || FastllmCudaGetDeviceCount() >= 2, "owned PP test requires two GPUs");
-        const int hidden = modelShape ? 2560 : 256, inter = modelShape ? 640 : largePrefill ? 256 : 128;
+        const int hidden = modelShape ? 2560 : 256, inter = modelShape ? 640 : largePrefill || groupedFormats ? 256 : 128;
+        const std::vector<std::pair<int,int>> formats = groupedFormats
+            ? std::vector<std::pair<int,int>>{{16,20},{17,20},{23,23},{22,42},{21,20},{18,20}}
+            : std::vector<std::pair<int,int>>{{-1,-1},{22,42},{42,42},{21,20},{18,20}};
         for (int device = 0; device < (ownedPp ? 2 : 1); ++device)
-            for (auto pair : {std::pair<int,int>{-1,-1},{22,42},{42,42},{21,20},{18,20}})
-                Run(pair.first,pair.second,hidden,inter,placementPolicy || largePrefill ? 1 : overlapReplay ? 12 : modelShape || ownedPp ? 4 : 40,ownedPp,device,qwenTopk10,overlapReplay,workspaceReplay,largePrefill);
+            for (auto pair : formats)
+                Run(pair.first,pair.second,hidden,inter,batchEntry ? 2 : placementPolicy || largePrefill ? 1 : overlapReplay ? 12 : modelShape || ownedPp || groupedFormats ? 4 : 40,ownedPp,device,qwenTopk10,overlapReplay,workspaceReplay,largePrefill,batchEntry);
+        if (groupedFormats || qwenTopk10) {
+            const auto report=kernels::Report();
+            Require(report.find("cuda.moe.gguf.grouped")!=std::string::npos,"grouped candidates registered");
+            Require(report.find("relative_l2")!=std::string::npos,"grouped candidates validated");
+            std::printf("KERNEL_POLICY %s\n",report.c_str());
+        }
         std::puts("ALL_PASS"); return 0;
     } catch (const std::exception &e) { std::fprintf(stderr,"FAIL: %s\n",e.what()); return 1; }
 }

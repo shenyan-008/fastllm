@@ -16,6 +16,7 @@ import re
 import struct
 
 from . import gguf_metadata as gguf
+from .weight_formats import Tensor, normalize_checkpoint
 
 GiB = 1 << 30
 MiB = 1 << 20
@@ -42,6 +43,15 @@ def _memory_limit_bytes(value, label):
     return result
 
 
+def gpu_budget(card, ratio, limit):
+    available = card["free"] - math.ceil(card["total"] * (1 - ratio))
+    return min(available, limit) if limit is not None else available
+
+
+def interactive_moe_priority(chunk, cache, prompt_target=1024):
+    return min(chunk, prompt_target), min(cache, 3 * GiB)
+
+
 def host_budget(args, ram):
     """Return the effective host budget and normalized cap/override options."""
     limit = _memory_limit_bytes(getattr(args, "auto_host_memory_limit", None), "auto_host_memory_limit")
@@ -56,13 +66,6 @@ def host_budget(args, ram):
         budget = min(budget, limit)
     return budget, limit, override
 
-
-@dataclass(frozen=True)
-class Tensor:
-    name: str
-    shape: tuple
-    bytes: int
-    kind: str
 
 
 def _gguf_header(path):
@@ -101,6 +104,7 @@ def _gguf_header(path):
             # Include alignment padding rather than duplicating ggml's type table.
             tensors.append(Tensor(name, shape[::-1], end - offset, "gguf:%d" % kind))
     return metadata, tensors
+
 
 
 def inventory(path):
@@ -182,6 +186,24 @@ def inventory(path):
                     tensors.append(Tensor(key, tuple(item["shape"]), end - start, kind))
         if weight_map is not None and set(weight_map) != {t.name for t in tensors}:
             raise ValueError("Hybrid auto: incomplete safetensors checkpoint")
+    tensors = normalize_checkpoint(metadata, tensors)
+    # HY4 has indexed Engram weights; Inkling has no external Engram tables.
+    if not path.is_file() and metadata.get("model_type") not in ("hy_v4_flash", "inkling2_loop"):
+        engram_path = os.environ.get("FASTLLM_DSV41_ENGRAM_PATH") or metadata.get("engram_table_dir")
+        if engram_path:
+            external_path = Path(engram_path)
+            if external_path.resolve() != path.resolve():
+                _, external = inventory(external_path)
+                tables = [t for t in external if ".engram.embed." in t.name]
+                if not tables:
+                    raise ValueError("External Engram checkpoint contains no lookup tables")
+                names = {t.name for t in tables}
+                tensors = [t for t in tensors if t.name not in names] + tables
+        names = {t.name for t in tensors}
+        for layer in (metadata.get("text_config") or metadata).get("engram_layer_ids", []):
+            prefix = "layers.%d.engram.embed." % layer
+            if prefix + "weight" not in names or prefix + "scale" not in names:
+                raise ValueError("Checkpoint is missing Engram tables; supply --engram-path")
     if metadata.get("general.architecture") == "deepseek41" and metadata.get("deepseek41.engram.present"):
         name = metadata["deepseek41.engram.file"]
         if not name or name in (".", "..") or "/" in name or "\\" in name:
@@ -381,14 +403,26 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
         kernel = int(get("linear_conv_kernel_dim", "ssm.conv_kernel", 4))
         if min(key_heads, value_heads, key_dim, value_dim, kernel) <= 0:
             raise ValueError("Auto: invalid Qwen3.5 recurrent state")
-        kv = [kv_heads * dim * 2 * unit if kind == "full_attention" else 0 for kind in kinds]
+        full_kv = kv_heads * dim * 2 * unit
         state_bytes = (value_heads * key_dim * value_dim +
                        (key_heads * key_dim + value_heads * value_dim) * kernel) * 4
-        state = [state_bytes if kind == "linear_attention" else 0 for kind in kinds]
+        visits = [1] * layers
+        recurrent = state_bytes
+        if metadata.get("model_type") == "sensenova_loop":
+            loop = metadata["loop_settings"]
+            start, end, passes = loop["start"], loop["end"], loop["eval_count"]
+            if not (0 <= start < end <= layers and passes >= 1 and 0 <= mtp <= 2):
+                raise ValueError("Unsupported SenseNova Loop execution plan")
+            visits[start:end] = [passes] * (end - start)
+            # The loop stores Q as well as K and V in convolution state and
+            # retains one recurrent snapshot for each speculative prefix.
+            recurrent = (state_bytes + 4 * key_heads * key_dim * kernel) * (1 + mtp)
+        kv = [count * full_kv if kind == "full_attention" else 0 for count, kind in zip(visits, kinds)]
+        state = [count * recurrent if kind == "linear_attention" else 0 for count, kind in zip(visits, kinds)]
         if mtp:
             if int(config.get("mtp_num_hidden_layers", 0)) != 1:
                 raise ValueError("Auto: Qwen3.5 MTP requires one embedded draft layer")
-            kv.append(kv_heads * dim * 2 * unit)
+            kv.append(full_kv)
             state.append(state_bytes)
         return Geometry(family, layers, context, hidden, 1, 1, inter, kv, state,
                         1, hidden * 8 + value_heads * value_dim * 12, 1024,
@@ -877,7 +911,7 @@ def weight_costs(tensors, model, args):
             # NUMA Q5_K/Q6_K R4 cannot currently be restored by the cache;
             # the entire cache group takes its established host snapshot.
             snapshot = True
-        if is_expert and name.endswith(".weight") and not tensor.kind.startswith("gguf:"):
+        if is_expert and name.endswith(".weight") and not tensor.preserve_source:
             target = args.moe_dtype or args.dtype
             dense_expert = target in ("float16", "bfloat16", "float32") or (
                 target == "auto" and tensor.kind in ("F16", "BF16", "F32"))
@@ -888,7 +922,7 @@ def weight_costs(tensors, model, args):
                     not ((tensor.kind in ("U8", "I8") and target in ("auto", "nvfp4")) or
                          (tensor.kind in ("F8_E4M3", "F8_E4M3FN") and target in ("auto", "fp8_e4m3")))):
                 raise ValueError("Hybrid auto: this model's NUMA CUDA cache requires GGUF, native FP8 E4M3 or packed FP4 experts")
-        if not tensor.kind.startswith("gguf:"):
+        if not tensor.preserve_source:
             dtype = (args.moe_dtype or args.dtype) if is_expert or is_shared else args.dtype
             if dtype not in ("auto", "float16", "bfloat16", "float32", "fp8_e4m3", "nvfp4"):
                 raise ValueError("Hybrid auto: unsupported HF target weight precision " + dtype)
@@ -1171,7 +1205,7 @@ def _v41_runtime_bytes(args, model, mode, mapping, resident, context, batch, chu
     be recycled by a subsequent prompt. Prefill itself is never graph-captured.
     """
     result = {name: dict.fromkeys(mapping, 0) for name in
-              ("graphs", "staging", "prefill_persistent", "host_graphs")}
+              ("graphs", "sampling", "staging", "prefill_persistent", "host_graphs")}
     r = model.runtime
     if not r or args.atype not in ("auto", "bfloat16"):
         return result
@@ -1191,15 +1225,19 @@ def _v41_runtime_bytes(args, model, mode, mapping, resident, context, batch, chu
     if disk and not disk_graphs:
         graphs = False
     host = args.moe_device == "numa" or (args.moe_device == "cpu" and getattr(args, "_host_moe_shared", False))
+    pure_gpu = mode == "pp" and os.environ.get("FASTLLM_DSV41_MOE_CACHE_MODE") == "gpu"
     drafts = max(0, getattr(args, "dspark", 0))
     topk = max(model.topk, args.moe_experts)
-    # Ordinary decode warms powers of two plus the requested maximum. Every
-    # possible shortened verifier can get its own slot, also with adaptation off
-    # (the output limit may shorten the final proposal).
-    shapes = list(dict.fromkeys([1 << i for i in range(batch.bit_length())] + [batch]))
-    if hybrid and mode == "pp" and len(mapping) > 1 and drafts:
-        shapes = []  # PP DSpark captures verifier stages, not ordinary one-token forwards.
-    shapes.extend(range(2, drafts + 2))
+    # Graph caches retain geometric warm capacities and one transient layout.
+    # Total retained rows stay O(max_batch), including non-power-of-two limits.
+    warm_batches = list(dict.fromkeys([1 << i for i in range(batch.bit_length())] + [batch]))
+    shapes = list(warm_batches)
+    pipeline = mode == "pp" and len(mapping) > 1
+    if hybrid and pipeline and drafts and not pure_gpu:
+        shapes = []  # Legacy PP DSpark captures independent verifier stages.
+    if drafts:
+        shapes.extend(range(1, drafts + 2) if pipeline and not pure_gpu else
+                      [(b * (drafts + 1)) for b in warm_batches + [batch]])
     page_bytes = 64 * 1024
 
     def page(n):
@@ -1243,6 +1281,29 @@ def _v41_runtime_bytes(args, model, mode, mapping, resident, context, batch, chu
 
         has_target = record_bytes(host_layers) and any(i in host_layers for i in layers)
         has_draft = record_bytes(draft_layers) and any(i in draft_layers for i in owners)
+        if pure_gpu and args.moe_cuda_cache != 0:
+            # RunPureV41Batch retains one bounded 8-row workspace per cache
+            # group/device, independently of request count and graph capture.
+            # Include the non-planar MXFP4 scratch upper bound; GGUF reuses
+            # the cache's existing fixed-capacity quantization workspace.
+            def pure_batch_bytes(k):
+                routes = 8 * k
+                return (page(8 * model.hidden * 2) + page(routes * model.intermediate * 2) +
+                        page(routes * model.hidden * 4) + 2 * page(routes * 4) +
+                        page(routes * model.intermediate * 4))
+            if host and has_target:
+                result["staging"][d] += pure_batch_bytes(topk)
+                if graphs:
+                    # Captured buffers cannot alias resizable eager storage.
+                    # Serial layers/lengths share each (layout, capacity, topk)
+                    # profile; at most eight physical capacities can coexist.
+                    profiles = min(8, sum(i in host_layers for i in layers))
+                    result["graphs"][d] += profiles * pure_batch_bytes(topk)
+            if has_draft:
+                result["staging"][d] += pure_batch_bytes(r["draft_topk"])
+                if draft_graphs:
+                    profiles = min(8, sum(i in draft_layers for i in owners))
+                    result["graphs"][d] += profiles * pure_batch_bytes(r["draft_topk"])
         if (host and has_target) or has_draft:
             # Eager one-row, eager multi-row and full-graph mailbox rings
             # coexist. Warmup/prefill tails can retain the eight-row eager
@@ -1252,14 +1313,14 @@ def _v41_runtime_bytes(args, model, mode, mapping, resident, context, batch, chu
                 capacities = [16, min(model.experts, eager_rows * topk)]
                 if not drafts:
                     capacities.append(topk)  # ordinary decode mailbox
-                if graphs:
+                if graphs and not pure_gpu:
                     capacities.append(16)
                 result["staging"][d] += upload_bytes(host_layers, capacities)
             if has_draft:
-                capacities = [min(r["draft_experts"], min(32, model.dspark_block_size) * r["draft_topk"])]
+                capacities = [min(r["draft_experts"], min(32, model.dspark_block_size * (batch if len(mapping) == 1 else 1)) * r["draft_topk"])]
                 if model.dspark_block_size == 1:
                     capacities += [16, r["draft_topk"]]
-                if draft_graphs:
+                if draft_graphs and not pure_gpu:
                     capacities.append(16)
                 result["staging"][d] += upload_bytes(draft_layers, capacities)
             if chunk > r["window"]:
@@ -1289,7 +1350,7 @@ def _v41_runtime_bytes(args, model, mode, mapping, resident, context, batch, chu
                     # Pinned route payload and CPU output live for every slot;
                     # charge RAM separately instead of hiding it in GPU reserve.
                     result["host_graphs"][d] += disk_mailbox_bytes(rows, model.experts, topk)
-                if i >= resident and i in r.get("gguf_layers", ()):
+                if not pure_gpu and i >= resident and i in r.get("gguf_layers", ()):
                     # NativeMoeMailbox::Layer owns two independent GGUF
                     # branches. Their scratch is bounded at 8 rows * 16
                     # routes even for a smaller verification slot.
@@ -1307,23 +1368,49 @@ def _v41_runtime_bytes(args, model, mode, mapping, resident, context, batch, chu
                                                        8*r["heads"]*4 + keys + 4))
             if model.layers - 1 in owners:
                 result["graphs"][d] += page(rows * r["vocab"] * 4) * 3
+        if drafts and model.layers - 1 in owners:
+            # Match VerifierPlan::Trim: at most four peak-sized working sets,
+            # each with two FP32 target-distribution buffers. This storage also
+            # persists without capture, so it is separate from graph reserve.
+            verifier_rows = batch * (drafts + 1)
+            result["sampling"][d] += 8 * page(verifier_rows * r["vocab"] * 4)
         if draft_graphs and drafts and model.layers - 1 in owners:
-            # The draft graph is additional to the target verifier slots.
-            rows = model.dspark_block_size
-            result["graphs"][d] += small_q5_workspace(rows, [i for i in owners if i >= model.layers], d)
-            result["graphs"][d] += _workspace_bytes(args, model, rows, context, mode, resident, prefill=False)
-            # Accepted prefixes create separate context-update slots. Those
-            # graphs keep projected features, normalized inputs and Q8 scratch.
+            # Same bounded shape policy as target verification. Other topologies
+            # retain their request-local draft graphs.
+            draft_batches = warm_batches + [batch] if len(mapping) == 1 else [1] * batch
+            if pure_gpu and len(mapping) > 1:
+                # GPU-cache full graphs enable batched drafts on the final PP
+                # device. Request-local fallback slots can remain alive too.
+                draft_batches += warm_batches + [batch]
+            for requests in draft_batches:
+                rows = requests * model.dspark_block_size
+                result["graphs"][d] += small_q5_workspace(rows, [i for i in owners if i >= model.layers], d)
+                result["graphs"][d] += _workspace_bytes(args, model, rows, context, mode, resident, prefill=False)
+                result["graphs"][d] += 3 * page(rows * r["vocab"] * 4)
+                if len(mapping) == 1:
+                    # Context graphs use verifier capacity with dynamic accepted
+                    # counts: regular shape plus one transient, independent of
+                    # the history of accepted prefix lengths.
+                    result["graphs"][d] += 2 * page(requests * (drafts + 1) * model.hidden *
+                                                       (8 + 6 * r["draft_layers"]))
+                if requests > 1:
+                    result["graphs"][d] += r["draft_layers"] * page(requests * r["window"] * r["head_dim"] * 2)
+                for i in owners:
+                    if i < model.layers or expert_layer(i, model) < resident: continue
+                    routes = rows * r["draft_topk"]
+                    if disk_graphs and (mode != "tp" or d == next(iter(mapping))):
+                        result["host_graphs"][d] += disk_mailbox_bytes(rows, r["draft_experts"], r["draft_topk"])
+                    result["graphs"][d] += page(routes * (4*model.hidden + 4*model.intermediate) + rows*model.hidden*2)
+                    if not pure_gpu and i in r.get("gguf_layers", ()):
+                        result["graphs"][d] += 2 * gguf_scratch
+            if len(mapping) == 1:
+                # Every request retains its own q through target verification,
+                # independent of the shared draft slot and later shape changes.
+                result["graphs"][d] += batch * page(model.dspark_block_size * r["vocab"] * 4)
+            # Preserve private accepted-prefix workspaces for requests that
+            # cannot use the batched context path (for example, TP/PP layouts).
             for accepted in range(1, drafts + 2):
-                result["graphs"][d] += page(accepted * model.hidden * (8 + 6*r["draft_layers"]))
-            for i in owners:
-                if i < model.layers or expert_layer(i, model) < resident: continue
-                routes = rows * r["draft_topk"]
-                if disk_graphs and (mode != "tp" or d == next(iter(mapping))):
-                    result["host_graphs"][d] += disk_mailbox_bytes(rows, r["draft_experts"], r["draft_topk"])
-                result["graphs"][d] += page(routes * (4*model.hidden + 4*model.intermediate) + rows*model.hidden*2)
-                if i in r.get("gguf_layers", ()):
-                    result["graphs"][d] += 2 * gguf_scratch
+                result["graphs"][d] += batch * page(accepted * model.hidden * (8 + 6*r["draft_layers"]))
     return result
 
 
@@ -1594,9 +1681,7 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
             # Only host-backed V4.1 candidates get the higher automatic ratio.
             # Full GPU plans and explicit ratios retain their existing budget.
             candidate_ratio = hybrid_ratio if host_experts else ratio
-            gpu_limit = {d: gpu[d]["free"] - math.ceil(gpu[d]["total"] * (1 - candidate_ratio)) for d in mapping}
-            if gpu_memory_limit is not None:
-                gpu_limit = {d: min(limit, gpu_memory_limit) for d, limit in gpu_limit.items()}
+            gpu_limit = {d: gpu_budget(gpu[d], candidate_ratio, gpu_memory_limit) for d in mapping}
             workspace_before_loan = workspace
             workspace_loan, shared_workspace = _prefill_cache_workspace(
                 args, model, rows, mode, mapping, resident)

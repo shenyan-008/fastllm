@@ -25,9 +25,15 @@ namespace fastllm {
     bool HostMoeIsUnbound();
     bool CanRunHostMoe(const DataDict &datas, const IntDict &params);
     void RegisterUnboundHostMoe(Data *const *weights, int count);
+    bool CanImportHostMoe(const Data &source);
+    bool TryImportHostMoe(Data &destination, const Data &first, const Data *up, int numaShards);
+    bool CanImportHostMoeBlock32(const Data &source);
+    // A zero shard count selects unbound CPU placement. A positive count uses NUMA row shards.
+    bool TryImportHostMoeBlock32(Data &destination, const Data &first, const Data *up, int numaShards);
     void RegisterHostMoeWeightBatch(const std::vector<std::pair<Data*, std::string>> &weights,
         bool unbound, const std::function<void(size_t)> &onProgress = {});
     int GetNumasMoeShardCount();
+    std::vector<std::vector<int>> GetNumasExpertWorkerIds();
     // Thread-TP models carry their own device set, independently of the
     // process-wide executor map. Borrow it for one synchronous MoE call.
     class NumasMoeCudaAssistScope {
@@ -156,6 +162,12 @@ namespace fastllm {
         Data **weights, int weightsBatch, const int32_t *indices,
         const int32_t *gpuIndices, const float *scores, int topk, int layer);
 
+    // Dispatch both projection phases once for all CPU-owned routes, grouping
+    // rows that share a registered expert. Output is unweighted and route-major.
+    void NumasMoeGroupedExpertsBatch(const float *input, float *output, int rows,
+        Data **weights, const int32_t *indices, const int32_t *gpuIndices, int topk, int layer,
+        const std::function<void()> *submitGpu = nullptr, double *cpuElapsedUs = nullptr);
+
     // Same arithmetic and callback contract as the single-row overlap API.
     // GGUF submits GPU work while the first CPU row's workers are active.
     void NumasMoeDecodeExpertsBatchWithOverlap(const float *input, float *output, int rows,
@@ -221,17 +233,17 @@ namespace fastllm {
     // Release them explicitly while the CUDA allocator is still alive.
     void ClearNumasMoeRuntimeCache();
 
-    // Keep this bound aligned with the NUMA grouped-decode path.  It is an
-    // algorithmic limit rather than a device-specific tuning parameter.
+    // Capacity of the legacy prepared CUDA staging/TP adapter. The host
+    // grouped queue has no corresponding request-row limit.
     constexpr int kNumasMoePrefetchMaxRows = 8;
     constexpr int kNumasMoeGpuPrefillMinRows = 32;
 
-    // Whether the active CPU kernels can preserve one-token decode arithmetic
-    // for a grouped MoE batch of this size.
+    // Legacy model capability checks include the prepared CUDA adapter's
+    // capacity. Do not use these to limit the host grouped GEMM queue.
     bool CanUseNumasMoeExactSmallBatch(int rows);
 
-    // GGUF verification also preserves the single-row dot and scored BF16/Q8
-    // boundaries on AVX2. Native formats retain the AVX512-BF16 requirement.
+    // GGUF capability check for that prepared adapter, including its AVX2
+    // arithmetic contract. V4's dynamic mailbox has a separate batch path.
     bool CanUseNumasMoeExactGgufBatch(int rows, Data *const *weights, int weightsBatch);
 
     // Begin copying a contiguous CUDA MoE decode/verification batch to the

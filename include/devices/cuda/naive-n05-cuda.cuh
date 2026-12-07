@@ -1,6 +1,8 @@
 #pragma once
 #include "fastllm.h"
+#include "fastllm-mxfp8-projection.h"
 #include "devices/cuda/naive-n05-dsa.h"
+#include "models/naive_indexer_compute.h"
 
 inline bool FastllmNaiveKVType(fastllm::DataType type) {
     return type == fastllm::BFLOAT16 || type == fastllm::FP8_E4M3;
@@ -63,6 +65,8 @@ inline bool FastllmNaiveCanSelectLogits(int vocab, int offset, int count, bool g
                                vocab <= kNaiveLogitsMaxShard);
 }
 
+bool FastllmCudaFullLogitsTop1(const fastllm::Data &logits, fastllm::Data &output);
+
 // Contiguous FP32 vocabulary shards. Output [rows, count * 2] holds global
 // ID/score pairs. Missing candidates use ID -1; greedy ignores NaN/-infinity.
 // Greedy retains the legacy Top1 tie order. Sampling returns score-descending,
@@ -82,6 +86,15 @@ bool FastllmCudaNaiveDraftKV(const std::vector<const fastllm::Data *> &raw,
     const std::vector<const fastllm::Data *> &norm, int start,
     std::vector<std::pair<fastllm::Data, fastllm::Data>> &kv,
     int heads, int dim, int window, int reserve, float eps, float theta);
+struct FastllmNaiveKVBodyGraph {
+    void *graph = nullptr, *write = nullptr, *exec = nullptr, *kvReady = nullptr;
+};
+bool FastllmCudaNaivePrepareKVBody(void *child, int layers, FastllmNaiveKVBodyGraph &plan);
+bool FastllmCudaNaiveDraftKVWithBody(const std::vector<const fastllm::Data *> &raw,
+    const std::vector<const fastllm::Data *> &norm, int start,
+    std::vector<std::pair<fastllm::Data, fastllm::Data>> &kv,
+    int heads, int dim, int window, int reserve, float eps, float theta, const FastllmNaiveKVBodyGraph *plan, bool &submitted);
+
 
 // Project a shared BF16 input [1, rows, inner] through per-layer K/V row
 // views [columns, inner]. Output [layers, rows, columns] and pointer scratch
@@ -106,15 +119,22 @@ struct FastllmNaiveDraftRow {
     fastllm::Data *key, *value;
     const fastllm::Data *positions, *liveKeys;
     bool shortAttention = false;
+    const void *const *cacheTable = nullptr; // Optional device pair: key, value.
 };
+// Dynamic KV bindings are an INT32 [requests, 4] GPU tensor containing two
+// uint64 pointers (K, V) per request. Update it before replay; the graph owns
+// neither the pointed-to caches nor their request lifetimes.
+bool FastllmCudaNaiveDraftCacheBindingsSupported(int count, int rows,
+    int heads, int kvHeads, int dim, int window);
 bool FastllmCudaNaiveBatchDraftQKV(const fastllm::Data &raw,
     const fastllm::Data &qNorm, const fastllm::Data &kNorm,
     const std::vector<FastllmNaiveDraftRow> &requests, fastllm::Data &query,
     int heads, int kvHeads, int dim, int window, float eps, float theta,
-    fastllm::Data *descriptorsWorkspace = nullptr);
+    fastllm::Data *descriptorsWorkspace = nullptr, const fastllm::Data *cacheBindings = nullptr);
 bool FastllmCudaNaiveBatchDraftAttention(const fastllm::Data &query,
     const std::vector<FastllmNaiveDraftRow> &requests,
-    int heads, int kvHeads, int dim, int window, fastllm::Data &scores, fastllm::Data &output);
+    int heads, int kvHeads, int dim, int window, fastllm::Data &scores, fastllm::Data &output,
+    const fastllm::Data *cacheBindings = nullptr);
 // Unlike generic SwiGLU, round SiLU to BF16 before multiplication, matching
 // the draft's separate Silu + MulTo operations.
 void FastllmCudaNaiveDraftSwiGLU(const fastllm::Data &gateUp, fastllm::Data &output);
@@ -125,6 +145,8 @@ void FastllmCudaNaiveRope(fastllm::Data &input, const fastllm::Data &positions,
 void FastllmCudaNaivePackIndexer(const fastllm::Data &input, fastllm::Data &output);
 void FastllmCudaNaivePagedWrite(fastllm::Data &cache, const fastllm::Data &input, int start,
     const fastllm::Data *liveKeys = nullptr);
+// Write FP8 KV and return the same values expanded into the BF16 input rows.
+void FastllmCudaNaiveWriteAndExpandFP8(fastllm::Data &cache, fastllm::Data &input, int start);
 // Read logical cache slices into an existing BF16 staging allocation. Used by
 // history recording; no full-cache dequantization is needed for attention.
 struct FastllmNaiveKVRead {
@@ -162,6 +184,10 @@ struct FastllmNaiveRopeCacheRow {
     int cacheOffset = -1; // Eager contiguous verification, independent of device length.
     int verifyOffset = -1; // Candidate slot after a retained 128-token SWA ring.
 };
+bool FastllmCudaNaiveVerifySwaRing8(const fastllm::Data &packed, fastllm::Data &q,
+        const fastllm::Data &k, const fastllm::Data &v, const fastllm::Data &positions,
+        const std::vector<FastllmNaiveRopeCacheRow> &rows, const fastllm::Data &liveKeys,
+        float theta, float valueScale, const fastllm::Data &sink, fastllm::Data &attention, FastllmMxfp8Activation output);
 bool FastllmCudaNaiveBatchRopeAppendCache(fastllm::Data &q, const fastllm::Data &k,
     const fastllm::Data &v, const fastllm::Data &positions,
     const std::vector<FastllmNaiveRopeCacheRow> &rows, const fastllm::Data &liveKeys,
@@ -176,6 +202,17 @@ bool FastllmCudaNaiveBatchQkvRopeAppendCache(const fastllm::Data &input,
     const fastllm::Data &liveKeys, int heads, int kvHeads, int dim, int valueDim,
     int rotaryDim, float theta, float valueScale, int window, bool ring,
     fastllm::Data &scratch);
+// SM103 BF16 verification, 2–7 independent candidate rows: QKV/RoPE/KV and
+// attention in one cooperative launch. Output storage must already be prepared.
+// Unsupported shapes/resources return false before writes; eight rows retain
+// the faster staged QKV path. All KV bindings remain request-owned.
+bool FastllmCudaNaiveSwaQkvAttention(const fastllm::Data &input,
+        const fastllm::Data &weight, const fastllm::Data &bias,
+        fastllm::Data &q, const fastllm::Data &k, const fastllm::Data &v,
+        const fastllm::Data &positions, const std::vector<FastllmNaiveRopeCacheRow> &rows,
+        const fastllm::Data &liveKeys, int heads, int kvHeads, int dim, int valueDim,
+        int rotaryDim, float theta, float valueScale, int window,
+        const fastllm::Data &sink, fastllm::Data &attention);
 // Convert the retained suffix between chronological and 128-slot ring layout.
 // Uses shared memory only, preserves allocations and host dimensions.
 void FastllmCudaNaiveSwaCacheLayout(fastllm::Data &key, fastllm::Data &value,
@@ -185,11 +222,26 @@ struct FastllmNaiveCacheCommit {
     fastllm::Data *key, *value;
     int past, count;
 };
+void FastllmCudaNaiveCommitBoundSwa(const void *const *bindings, const int *accepted,
+        int rows, int layers, uint64_t slidingMask, int tableStride, int keyBytes, int valueBytes);
 void FastllmCudaNaiveBatchCommitSwaVerify(const std::vector<FastllmNaiveCacheCommit> &caches);
+// Layer-major, then request. K/V point to the first writable row.
+struct FastllmNaiveDraftKVSlot {
+    void *key, *value;
+    const float *norm;
+    int position;
+    int *targetPair = nullptr;
+    int paddingAfter = 0;
+};
+bool FastllmCudaNaivePrepareDraftKVSlots(const std::vector<FastllmNaiveDraftKVSlot> &slots, fastllm::Data &scratch);
+void FastllmCudaNaiveWriteAcceptedDraftKV(const fastllm::Data &raw, const void *slots, const int *emitted,
+    int batch, int rows, int layers, int heads, int dim, float eps, float theta);
+
 struct FastllmNaiveDraftKVUpdate {
     const fastllm::Data *raw, *norm;
     fastllm::Data *key, *value;
     int start;
+    int firstRow = 0, rowCount = -1; // A negative-one count selects the remaining source rows.
 };
 bool FastllmCudaNaiveBatchDraftKV(const std::vector<FastllmNaiveDraftKVUpdate> &updates,
     int heads, int dim, int window, int reserve, float eps, float theta);
@@ -201,6 +253,9 @@ void FastllmCudaNaiveTrimCache(fastllm::Data &key, fastllm::Data &value, int kee
 // Row r considers only keys [0, queryStart + r]; missing slots are -1.
 void FastllmCudaNaiveTopK(const fastllm::Data &scores, int queryStart, int topK,
                          fastllm::Data &indices);
+// Optional exclusive, 8-byte-aligned CUDA scratch on the same device/stream.
+void FastllmCudaNaiveTopK(const fastllm::Data &scores, int queryStart, int topK,
+                         fastllm::Data &indices, void *scratch, size_t scratchBytes);
 // Reuse the row quantizer for Indexer Q/K. Values are exact E4M3 numbers in
 // BF16 storage, with a separate FP32 scale. roundScale selects UE8M0 scales.
 bool FastllmCudaNaiveQuantizeIndexer(const fastllm::Data &input,
@@ -216,7 +271,10 @@ bool FastllmCudaNaiveIndexerKeyNorm(fastllm::Data &input,
 // Output is [front, back] for one rank. Unsupported layouts return false untouched.
 bool FastllmCudaNaiveBalancedIndexer(const fastllm::Data &query, const fastllm::Data &weights,
     const fastllm::Data &keys, int past, int rank, int ranks,
-    bool fp8Query, bool peerKeys, fastllm::Data &indices, fastllm::Data *scoreScratch = nullptr);
+    bool fp8Query, bool peerKeys, fastllm::Data &indices, fastllm::Data *scoreScratch = nullptr, bool fp8Compute = false);
+bool FastllmCudaNaiveBalancedIndexer(const fastllm::Data &query, const fastllm::Data &weights,
+    const fastllm::Data &keys, int past, int rank, int ranks,
+    bool fp8Query, bool peerKeys, fastllm::Data &indices, fastllm::Data *scoreScratch, fastllm::NaiveIndexerCompute compute);
 // All items use the same rank/layout, but query and context lengths may differ.
 // At most eight requests and 512 MiB of scores; rejection leaves outputs untouched.
 struct FastllmNaivePrefillIndexerItem {
@@ -225,13 +283,26 @@ struct FastllmNaivePrefillIndexerItem {
     int past;
 };
 bool FastllmCudaNaiveBatchBalancedIndexer(const std::vector<FastllmNaivePrefillIndexerItem> &items,
-    int rank, int ranks, bool fp8Query, bool peerKeys, fastllm::Data *scoreScratch = nullptr);
+    int rank, int ranks, bool fp8Query, bool peerKeys, fastllm::Data *scoreScratch = nullptr, bool fp8Compute = false);
+bool FastllmCudaNaiveBatchBalancedIndexer(const std::vector<FastllmNaivePrefillIndexerItem> &items,
+    int rank, int ranks, bool fp8Query, bool peerKeys, fastllm::Data *scoreScratch, fastllm::NaiveIndexerCompute compute);
+
+// Local request batches use bounded score tiles and preserve serial fallback dispatch.
+void FastllmCudaNaiveBatchIndexer(const std::vector<FastllmNaivePrefillIndexerItem> &items,
+    int heads, int dim, int topK, bool fp8Query, fastllm::Data *scoreScratch = nullptr, bool fp8Compute = false);
+void FastllmCudaNaiveBatchIndexer(const std::vector<FastllmNaivePrefillIndexerItem> &items,
+    int heads, int dim, int topK, bool fp8Query, fastllm::Data *scoreScratch, fastllm::NaiveIndexerCompute compute);
 
 void FastllmCudaNaiveIndexer(const fastllm::Data &query,
                             const fastllm::Data &weights,
                             const fastllm::Data &packedKeys,
                             int heads, int dim, int queryStart, int topK,
-                            bool fp8Query, fastllm::Data &indices, bool peerKeys = false, fastllm::Data *scoreScratch = nullptr);
+                            bool fp8Query, fastllm::Data &indices, bool peerKeys = false, fastllm::Data *scoreScratch = nullptr, bool fp8Compute = false);
+void FastllmCudaNaiveIndexer(const fastllm::Data &query,
+                            const fastllm::Data &weights,
+                            const fastllm::Data &packedKeys,
+                            int heads, int dim, int queryStart, int topK,
+                            bool fp8Query, fastllm::Data &indices, bool peerKeys, fastllm::Data *scoreScratch, fastllm::NaiveIndexerCompute compute);
 // Restore front/back-paired query shards after AllGather, in the same allocation.
 void FastllmCudaNaiveRestoreIndexerRows(fastllm::Data &indices, int ranks);
 // Consume front/back-paired Indexer rows directly. False leaves all inputs
@@ -240,6 +311,17 @@ bool FastllmCudaNaiveBalancedAttention(const fastllm::Data &query,
     const fastllm::Data &key, const fastllm::Data &value,
     const fastllm::Data &indices, const fastllm::Data &sink,
     int heads, int kvHeads, int pastLength, int ranks, fastllm::Data &output);
+struct FastllmNaivePrefillAttentionItem {
+    const fastllm::Data *query, *key, *value, *indices;
+    fastllm::Data *output;
+    int past;
+    FastllmMxfp8PrefillOutput packed{};
+};
+// Causal full-attention batches. Existing specialized kernels remain preferred;
+// the materialized MMA path shares a bounded workspace across request tiles.
+void FastllmCudaNaiveBatchAttention(const std::vector<FastllmNaivePrefillAttentionItem> &items,
+    const fastllm::Data &sink, int heads, int kvHeads, int dim, int valueDim);
+
 void FastllmCudaNaiveAttention(const fastllm::Data &query,
                               const fastllm::Data &key,
                               const fastllm::Data &value,
@@ -248,6 +330,17 @@ void FastllmCudaNaiveAttention(const fastllm::Data &query,
                               int heads, int kvHeads, int dim, int valueDim,
                               int pastLength, int window,
                               fastllm::Data &output, bool causal = true);
+
+// Reuse already reserved per-rank prefill scratch for an exact FP8 KV expansion.
+// The caller must keep this scratch independent of the inputs and output.
+void FastllmCudaNaiveAttention(const fastllm::Data &query,
+                              const fastllm::Data &key,
+                              const fastllm::Data &value,
+                              const fastllm::Data &indices,
+                              const fastllm::Data &sink,
+                              int heads, int kvHeads, int dim, int valueDim,
+                              int pastLength, int window,
+                              fastllm::Data &output, bool causal, const fastllm::Data *prefillScratch);
 
 // Small speculative blocks use the same per-position arithmetic as decode.
 // The temporary KV suffix is visible only through each row's causal prefix.
@@ -266,16 +359,36 @@ void FastllmCudaNaiveVerifyAttention(const fastllm::Data &query,
 struct FastllmNaiveDecodeScratch {
     fastllm::Data indexQuery, indexScale, indexScores, topk;
     fastllm::Data attentionScores, attentionPartial, windowKey, windowValue;
+    fastllm::Data attentionCompletion, dsaFrontReady, dsaFused, dsaLayer;
 };
 // One query per independent sequence, up to 2048 selected keys. KV stays in
 // place, and descriptors are kernel arguments. Graph replay reads device lengths
 // and optional KV/TMA tables. Preserve BF16 score/probability rounding. Large
 // batches use Tensor Cores with FP32 accumulation; unsupported shapes retain
 // the existing CUDA kernels.
+// Ordinary decode may use online softmax; verification retains its original rounding.
+bool FastllmCudaNaiveOnlineDSADecode(const fastllm::Data &query, const fastllm::Data &sink,
+        const std::vector<FastllmNaiveDSARow> &rows, int heads, int kvHeads, int dim, int valueDim,
+        FastllmNaiveDecodeScratch &scratch, fastllm::Data &output);
+bool FastllmCudaNaiveOnlineDSADecode(const fastllm::Data &query, const fastllm::Data &sink,
+        const std::vector<FastllmNaiveDSARow> &rows, int heads, int kvHeads, int dim, int valueDim,
+        FastllmNaiveDecodeScratch &scratch, fastllm::Data &output, FastllmMxfp8Activation *packed);
 void FastllmCudaNaiveBatchDSADecode(const fastllm::Data &query,
     const fastllm::Data &sink, const std::vector<FastllmNaiveDSARow> &rows,
     int heads, int kvHeads, int dim, int valueDim,
     FastllmNaiveDecodeScratch &scratch, fastllm::Data &output);
+// SM103 BF16 DSA front, 1..8 independent rows, short dense KV.
+// False means unsupported, before GPU writes; existing operators remain valid.
+bool FastllmCudaNaiveDSAFront(const fastllm::Data &input,
+        const fastllm::Data &weight, const fastllm::Data &bias,
+        const fastllm::Data &indexWeight, const fastllm::Data &indexNorm,
+        const fastllm::Data &indexBias, fastllm::Data &raw, fastllm::Data &index,
+        fastllm::Data &q, const fastllm::Data &k, const fastllm::Data &v,
+        const fastllm::Data &positions, const std::vector<FastllmNaiveRopeCacheRow> &rows,
+        const std::vector<int> &capacities, const fastllm::Data &liveKeys,
+        const fastllm::Data &sink, int heads, int kvHeads, int dim, int valueDim,
+        int rotaryDim, float theta, float valueScale,
+        FastllmNaiveDecodeScratch &scratch, fastllm::Data &output, bool orderedProjection = false);
 // Independent 128-token SWA rings (QK=192, V=128). Cache descriptors are
 // kernel arguments; liveKeys contains one absolute length per sequence.
 struct FastllmNaiveSWARow {
@@ -291,11 +404,20 @@ void FastllmCudaNaiveBatchSWADecode(const fastllm::Data &query,
     const fastllm::Data &sink, const std::vector<FastllmNaiveSWARow> &rows,
     const fastllm::Data &liveKeys, int heads, int kvHeads,
     fastllm::Data &output);
+void FastllmCudaNaiveBatchSWADecode(const fastllm::Data &query,
+    const fastllm::Data &sink, const std::vector<FastllmNaiveSWARow> &rows,
+    const fastllm::Data &liveKeys, int heads, int kvHeads,
+    fastllm::Data &output, FastllmMxfp8Activation *packed);
 bool FastllmCudaNaiveDecodeGraphSupported();
+inline constexpr int FastllmNaivePackedNormMinPrefillRows = 2048;
 // BF16 rows; update each residual and preserve RMSNorm rounding.
+// Optional in/out views are cleared if the producer emitted BF16 only.
 void FastllmCudaNaiveAddDecodeRMSNorm(fastllm::Data &hidden,
     const fastllm::Data &branch, const fastllm::Data &weight,
     float eps, fastllm::Data &output);
+void FastllmCudaNaiveAddDecodeRMSNorm(fastllm::Data &hidden,
+    const fastllm::Data &branch, const fastllm::Data &weight,
+    float eps, fastllm::Data &output, FastllmMxfp8Activation *packed);
 
 void FastllmCudaNaiveAppendDecodeCache(fastllm::Data &key, fastllm::Data &value,
     const fastllm::Data &newKey, const fastllm::Data &newValue,
@@ -320,6 +442,12 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
     const fastllm::Data &weights, const fastllm::Data &liveKeys,
     const std::vector<FastllmNaiveIndexerRow> &rows, bool fp8Query,
     int contextRank = 0, int contextRanks = 1, fastllm::Data *exchange = nullptr, int contextPageLen = 0);
+// A positive width opts into a dedicated rank-major (score, position) exchange
+// disjoint from score scratch. Zero keeps the existing alias-safe layout.
+bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
+    const fastllm::Data &weights, const fastllm::Data &liveKeys,
+    const std::vector<FastllmNaiveIndexerRow> &rows, bool fp8Query,
+    int contextRank, int contextRanks, fastllm::Data *exchange, int contextPageLen, int directWidth);
 // Causal blocks from independent requests share the normal decode Indexer.
 // Query offsets address the packed Q/weight/position rows; output stays private.
 struct FastllmNaiveVerifyIndexerItem {
@@ -337,18 +465,21 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
     const std::vector<FastllmNaiveVerifyIndexerItem> &items, bool fp8Query,
     FastllmNaiveDecodeScratch &scratch, fastllm::Data &liveKeys,
     int contextRank = 0, int contextRanks = 1, fastllm::Data *exchange = nullptr,
-    int contextPageLen = 0);
+    int contextPageLen = 0, int directWidth = 0);
 // Complete the same causal rows after exchanging their local TopK candidates.
 void FastllmCudaNaiveMergeVerifyIndexer(
     const std::vector<FastllmNaiveVerifyIndexerItem> &items,
     FastllmNaiveDecodeScratch &scratch, const fastllm::Data &liveKeys,
-    const fastllm::Data &exchange, int contextRanks, int contextPageLen);
+    const fastllm::Data &exchange, int contextRanks, int contextPageLen, int directWidth = 0);
 // Collective dispatch must agree across the entire TP group, including mixed GPUs.
-bool FastllmCudaNaiveIndexerContextSupported(const std::vector<int> &devices);
+bool FastllmCudaNaiveIndexerContextSupported(const std::vector<int> &devices, bool requireSm120 = false);
 // Merge rank-major (score bits, logical position) pairs after an all-gather.
 void FastllmCudaNaiveMergeDecodeIndexer(const fastllm::Data &liveKeys,
     const std::vector<FastllmNaiveIndexerRow> &rows, const fastllm::Data &exchange,
     int contextRanks, int contextPageLen = 0);
+void FastllmCudaNaiveMergeDecodeIndexer(const fastllm::Data &liveKeys,
+    const std::vector<FastllmNaiveIndexerRow> &rows, const fastllm::Data &exchange,
+    int contextRanks, int contextPageLen, int directWidth);
 void FastllmCudaNaiveContextIndexerWrite(fastllm::Data &cache, const fastllm::Data &input,
     int start, const fastllm::Data *live, int rank, int ranks);
 void FastllmCudaNaiveContextIndexerGather(const fastllm::Data &cache, int keys,
@@ -404,6 +535,14 @@ void FastllmCudaNaiveDraftSamplingLogits(const fastllm::Data &base,
 // Unsupported layouts return false before modifying output.
 bool FastllmCudaNaiveDraftConcat(const std::vector<const fastllm::Data *> &inputs,
     int rows, fastllm::Data &output);
+// Pack selected source rows in caller order while joining their feature columns.
+bool FastllmCudaNaiveDraftConcatRows(const std::vector<const fastllm::Data *> &inputs,
+    int rows, const std::vector<int> &selected, fastllm::Data &output);
+
+// Gather equal-width vocabulary shards into a preallocated BF16 sampling view.
+// The caller enables peer access and orders source writes before the gather.
+bool FastllmCudaNaiveGatherDraftLogits(const std::vector<const fastllm::Data *> &shards,
+    const std::vector<int> &devices, int rows, const std::vector<int> &selected, fastllm::Data &output);
 
 // NUMA FP8 weights are row-packed [128 E4M3 bytes, FP32 scale]. Gate/up
 // output rows are interleaved. Route ids index the original [token, top-k].
@@ -417,6 +556,18 @@ bool FastllmCudaNaiveExpertPrefill(int device, const uint16_t *input,
     const float *siluLookup, float *perRouteOutput);
 void FastllmCudaNaiveClearExpertPrefill();
 
+// Return FP32 logits for a local BF16 prefill projection. The caller lends
+// an independent, dead MoE arena until expert dispatch on this stream.
+bool FastllmCudaNaivePrefillRouter(const fastllm::Data &input, const fastllm::Data &weight,
+    fastllm::Data &scratch, fastllm::Data &output);
+// Large verification rows use transient BF16 terms in the rank's idle attention arena.
+bool FastllmCudaNaiveVerifyRouter(const fastllm::Data &input, const fastllm::Data &weight,
+    const fastllm::Data &bias, const fastllm::Data &scratch, fastllm::Data &indices, fastllm::Data &scores,
+    int topk, bool normalize, float scale);
+bool FastllmCudaNaiveRouterFP32(const fastllm::Data &input,
+        const fastllm::Data &weight, fastllm::Data &output);
+bool FastllmCudaNaiveRouterFP32(const fastllm::Data &input,
+        const fastllm::Data &weight, fastllm::Data &output, const fastllm::Data &arena);
 // BF16 input, FP32 4096-column router, including sigmoid. Small batches
 // share weights and retain exact single-row arithmetic when requested by the
 // linear precision policy. Unsupported layouts return false without mutation.
@@ -427,3 +578,18 @@ bool FastllmCudaNaiveRouterSigmoid(const fastllm::Data &input,
 void *FastllmCudaNaiveDraftTPCreate(const std::vector<int> &devices);
 void FastllmCudaNaiveDraftTPDestroy(void *group);
 void FastllmCudaNaiveDraftTPReduce(void *group, int rank, fastllm::Data &data);
+
+// NaiveRT-derived SM103 verification indexer + sparse attention. Unsupported
+// configurations return false before writes; scratch belongs to the caller.
+bool FastllmCudaNaiveFusedDSAVerify(const fastllm::Data &query, const fastllm::Data &indexQuery,
+                                    const fastllm::Data &weights, const fastllm::Data &sink,
+                                    const std::vector<FastllmNaiveVerifyIndexerItem> &items,
+                                    const std::vector<FastllmNaiveDSARow> &rows, bool fp8Query, int heads,
+                                    int kvHeads, int dim, int valueDim, FastllmNaiveDecodeScratch &scratch,
+                                    fastllm::Data &output);
+
+#ifndef USE_ROCM
+std::shared_ptr<void> FastllmCudaCreateDraftMarkovCache(const fastllm::Data &table, const fastllm::Data &projection);
+bool FastllmCudaDraftIndexedBf16Gemv(const fastllm::Data &ids, const fastllm::Data &table,
+        const fastllm::Data &weight, fastllm::Data &output, void *cache);
+#endif

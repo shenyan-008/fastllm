@@ -128,7 +128,10 @@ static void ContextCase(int capacity, int page, int ranks, int batch, int kind, 
         Cuda(cudaMemcpy(bindings[rank].cudaData, table, sizeof(table), cudaMemcpyHostToDevice));
     }
     Data candidates;
-    Device(candidates, INT32, {ranks * batch * 4096});
+    const int directWidth = !verifyBlock && batch < 16
+        ? std::min(2048, ((capacity + page - 1) / page) * (page / ranks)) : 0;
+    // The same tensor shape also exercises legacy verification with a full-width exchange.
+    Device(candidates, INT32, {ranks, batch, directWidth ? directWidth : 2048, 2});
     for (int rank = 0; rank < ranks; rank++) {
         scratch[rank].resize(batch);
         localIndices[rank].resize(batch);
@@ -166,9 +169,9 @@ static void ContextCase(int capacity, int page, int ranks, int batch, int kind, 
         }
         for (int rank = 0; rank < ranks; rank++)
             Require(FastllmCudaNaiveBatchDecodeIndexer(q, weights, live, localRows[rank], true, rank, ranks,
-                                                       &candidates, page),
+                                                       &candidates, page, directWidth),
                     "context dispatch");
-        FastllmCudaNaiveMergeDecodeIndexer(live, merged, candidates, ranks, page);
+        FastllmCudaNaiveMergeDecodeIndexer(live, merged, candidates, ranks, page, directWidth);
     };
     Graph captured;
     if (graph)
@@ -190,6 +193,11 @@ static void ContextCase(int capacity, int page, int ranks, int batch, int kind, 
         if (pass)
             for (int i = 0; i < baseBatch; i++)
                 lengths[i] = std::max(0, lengths[i] - 29 - i);
+        if (pass == 2 && !verifyBlock) {
+            const int mixed[] = {capacity, 8193, 257, 0};
+            for (int i = 0; i < batch; ++i)
+                lengths[i] = std::min(capacity, mixed[i % 4]);
+        }
         Cuda(cudaMemcpy(live.cudaData, lengths.data(), baseBatch * 4, cudaMemcpyHostToDevice));
         if (graph)
             captured.Run();
@@ -329,7 +337,8 @@ struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
         index.SetMaxPages(pages);
         model.tpIndexerSidecars[&main] = &index;
         int old = main.GetUnusedPageIndex(true);
-        main.pageRefCount[old]++;
+        std::vector<int> shared{old};
+        main.Pick(shared);
         Data cache(INT32, {pages});
         cache.ToDevice(DataDevice::CUDA, {0}, false);
         cache.Allocate(false);
@@ -365,7 +374,7 @@ struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
     }
 };
 } // namespace fastllm
-int main() {
+int main(int argc, char **argv) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
         return 77;
@@ -373,6 +382,23 @@ int main() {
     if (cudaGetDeviceProperties(&properties, 0) != cudaSuccess || properties.major < 8)
         return 77;
     try {
+        if (argc > 1) {
+            // Cross the former global cap, then the cap on one paged shard.
+            // Exercise direct and full-width exchange, including equal scores.
+            ContextCase(262145, 128, 4, 4, 2, false, true);
+            ContextCase(262145, 128, 8, 16, 1, true, true);
+            ContextCase(524289, 128, 2, 4, 1, false, true);
+            for (int ranks : {4, 8})
+                for (int batch : {64, 128, 129})
+                    for (int kind : {0, 1, 2, 3})
+                        ContextCase(8193, 128, ranks, batch, kind, kind == 0, true);
+            for (int capacity : {129, 2049, 4612, 200000})
+                ContextCase(capacity, 128, 8, 128, 1, false, true);
+            for (int block : {3, 5, 7, 8})
+                ContextCase(8193, 128, 8, 129, 1, false, true, block);
+            printf("PASS %d context-shard checks\n", checks);
+            return 0;
+        }
         for (int ranks : {2, 4, 8})
             for (int kind : {0, 1, 2, 3})
                 for (int block : {3, 4, 5, 6, 8, 11})
@@ -401,6 +427,11 @@ int main() {
                         ContextCase(n, page, ranks, 4, kind, false, true);
                     ContextCase(32769, page, ranks, 16, kind, true, true);
                 }
+        // Equal scores must keep logical token order across interleaved shards.
+        for (int ranks : {2, 4, 6, 8})
+            for (int capacity : {129, 4097, 32769})
+                ContextCase(capacity, 96, ranks, 1, 1, true, true);
+        ContextCase(32769, 96, 6, 3, 1, false, true);
         // Cross common batch sizes and the large-batch descriptor grouping.
         for (int batch : {15, 16, 17, 31, 32, 33, 63, 64, 65, 129, 256, 384})
             ContextCase(8193, 128, 4, batch, 1, false, true);

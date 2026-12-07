@@ -3,6 +3,11 @@
 #include <cstring>
 #include <fstream>
 #include <set>
+#include <cstdlib>
+#include <deque>
+#ifdef FASTKV_CUDA
+#include <cuda_runtime_api.h>
+#endif
 #ifdef FASTKV_RDMA
 #include <infiniband/verbs.h>
 #endif
@@ -22,7 +27,9 @@ std::atomic<uint64_t> identities{1};
 struct Device {
     ibv_context *context = nullptr;
     ibv_pd *pd = nullptr;
-    uint64_t id = identities.fetch_add(1);
+    const uint64_t id = identities.fetch_add(1);
+    const std::string registrationKey = "verbs:" + std::to_string(id);
+    const std::string sourceKey = registrationKey + ":source";
     ~Device() {
         if (pd)
             ibv_dealloc_pd(pd);
@@ -58,7 +65,21 @@ struct Endpoint {
     uint32_t qpn = 0, psn = 0, lid = 0, mtu = 0;
     ibv_gid gid{};
 };
+std::string PciPath(const std::string &path) {
+    char *resolved = realpath(path.c_str(), nullptr);
+    if (!resolved) return {};
+    std::string result(resolved);
+    free(resolved);
+    return result;
+}
+size_t CommonPath(const std::string &a, const std::string &b) {
+    size_t last = 0;
+    for (size_t i = 0; i < std::min(a.size(), b.size()) && a[i] == b[i]; ++i)
+        if (a[i] == '/') last = i;
+    return last;
+}
 struct Rail {
+    std::string pciPath;
     std::shared_ptr<Device> device;
     ibv_cq *cq = nullptr;
     ibv_qp *qp = nullptr;
@@ -80,18 +101,23 @@ struct Rail {
         }
     }
     ~Rail() { Close(); }
-    std::shared_ptr<Registration> Register(const Buffer &buffer) {
-        auto value =
-            buffer.Attachment("verbs:" + std::to_string(device->id), [d = device](void *p, size_t n) {
-                auto reg = std::make_shared<Registration>();
-                reg->device = d;
-                reg->mr =
-                    ibv_reg_mr(d->pd, p, std::max(size_t(1), n),
-                               IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ);
-                Require(reg->mr, "FastKV: ibv_reg_mr failed (check memlock and GPU peer-memory support)");
-                return reg;
-            });
-        return std::static_pointer_cast<Registration>(value);
+    std::shared_ptr<Registration> Register(const Buffer &buffer, bool optionalSource = false) {
+        const auto &key = optionalSource ? device->sourceKey : device->registrationKey;
+        auto value = buffer.Attachment(key, [d = device, optionalSource](void *p, size_t n) {
+            auto reg = std::make_shared<Registration>();
+            reg->device = d;
+            // GPU peer memory needs a writable local pin even for a source-only
+            // MR. The send side never advertises remote access to this backing.
+            const int flags = IBV_ACCESS_LOCAL_WRITE |
+                (optionalSource ? 0 : (IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ));
+            reg->mr = ibv_reg_mr(d->pd, p, std::max(size_t(1), n), flags);
+            // Cache an optional failure as well. All slices on this physical
+            // slab can then use send windows without retrying MR creation.
+            Require(optionalSource || reg->mr, "FastKV: ibv_reg_mr failed (check memlock and GPU peer-memory support)");
+            return reg;
+        });
+        auto registration = std::static_pointer_cast<Registration>(value);
+        return registration->mr ? registration : nullptr;
     }
     void Poll(const Socket &socket, Deadline deadline, bool drain) {
         while (outstanding) {
@@ -129,6 +155,7 @@ std::unique_ptr<Rail> CreateRail(const std::string &name, const Options &o) {
             break;
         }
     Require(bool(rail->device), "FastKV: RDMA device unavailable");
+    rail->pciPath = PciPath("/sys/class/infiniband/" + selected + "/device");
     ibv_port_attr port{};
     Require(!ibv_query_port(rail->device->context, o.rdmaPort, &port) && port.state == IBV_PORT_ACTIVE,
             "FastKV: RDMA port is not active");
@@ -219,6 +246,37 @@ class Connection final : public RdmaConnection {
   public:
     std::vector<std::unique_ptr<Rail>> rails;
     std::vector<Buffer> held;
+    using Registrations = std::vector<std::shared_ptr<Registration>>;
+    struct SendWindow {
+        Buffer buffer;
+        Registrations regs;
+        size_t used = 0;
+    };
+    // A failed send keeps its local DMA sources alive through QP teardown.
+    std::map<int, SendWindow> sendWindows;
+    std::map<int, std::vector<size_t>> deviceRails;
+    const std::vector<size_t> &SendRails(const Buffer &buffer) {
+        const int device = buffer.Kind() == MemoryKind::Cuda ? buffer.Device() : -1;
+        auto found = deviceRails.find(device);
+        if (found != deviceRails.end()) return found->second;
+        std::vector<size_t> selected;
+        std::string path;
+#ifdef FASTKV_CUDA
+        char address[32]{};
+        if (device >= 0 && cudaDeviceGetPCIBusId(address, sizeof(address), device) == cudaSuccess) {
+            for (char &c : address) if (c >= 'A' && c <= 'F') c += 'a' - 'A';
+            path = PciPath(std::string("/sys/bus/pci/devices/") + address);
+        }
+#endif
+        size_t best = 0;
+        for (size_t i = 0; i < rails.size(); ++i) {
+            size_t locality = path.empty() ? 0 : CommonPath(path, rails[i]->pciPath);
+            if (locality > best) { selected.clear(); best = locality; }
+            if (locality == best) selected.push_back(i);
+        }
+        // Host transfers stripe over all rails. Unknown GPU topology does too.
+        return deviceRails.emplace(device, std::move(selected)).first->second;
+    }
     ~Connection() override {
         // Destroy every QP before releasing any receive allocation. On error,
         // posted writes must not outlive the MR or touch a recycled slot.
@@ -226,61 +284,153 @@ class Connection final : public RdmaConnection {
             r->Close();
         held.clear();
     }
-    void Send(const Socket &socket, const std::vector<Buffer> &buffers, Deadline deadline) override {
-        held.insert(held.end(), buffers.begin(), buffers.end());
+    void Complete() override {
+        for (auto &rail : rails) Require(!rail->outstanding, "FastKV: incomplete RDMA operation");
+        held.clear();
+    }
+    bool Registered(const Buffer &buffer) {
+        for (auto index : SendRails(buffer))
+            if (!buffer.HasAttachment(rails[index]->device->registrationKey)) return false;
+        return true;
+    }
+    Registrations Register(const Buffer &source, bool optionalSource = false) {
+        Registrations regs(rails.size());
+        for (size_t index : SendRails(source)) {
+            regs[index] = rails[index]->Register(source, optionalSource);
+            if (!regs[index]) return {};
+        }
+        return regs;
+    }
+    void Drain(const Socket &socket, Deadline deadline) {
+        for (auto &rail : rails) rail->Poll(socket, deadline, true);
+        for (auto &item : sendWindows) item.second.used = 0;
+    }
+    SendWindow &Window(int device, BufferPool &pool, const Socket &socket, Deadline deadline) {
+        auto found = sendWindows.find(device);
+        if (found != sendWindows.end()) return found->second;
+        const size_t bytes = std::min(size_t(16) << 20, pool.Limit(device));
+        Buffer buffer;
+        for (;;) {
+            socket.CheckRunning(deadline);
+            try { buffer = pool.Acquire(bytes, device); break; }
+            catch (const CapacityBusy &) {
+                // A small pool can be shared by several devices/connections.
+                // Drain and release our own leases before waiting on another.
+                if (!sendWindows.empty()) {
+                    Drain(socket, deadline);
+                    sendWindows.clear();
+                } else pool.WaitForRelease();
+            }
+        }
+        auto regs = Register(buffer);
+        return sendWindows.emplace(device, SendWindow{std::move(buffer), std::move(regs)}).first->second;
+    }
+    void Send(const Socket &socket, const std::vector<Buffer> &payloads,
+              const std::vector<size_t> &spanSizes, BufferPool &windows, Deadline deadline) override {
+        held.insert(held.end(), payloads.begin(), payloads.end());
         auto bytes = socket.ReceiveFrame(32 << 20, deadline);
         Reader reader(bytes);
-        Require(reader.U32() == buffers.size() && reader.U32() == rails.size(),
+        Require(reader.U32() == spanSizes.size() && reader.U32() == rails.size(),
                 "FastKV: RDMA destination shape mismatch");
         struct Remote {
             uint64_t address, size;
             std::vector<uint32_t> keys;
         };
         std::vector<Remote> remote;
-        for (auto &buffer : buffers) {
+        for (size_t size : spanSizes) {
             Remote target;
             target.address = reader.U64();
             target.size = reader.U64();
-            Require(target.size == buffer.Size(), "FastKV: RDMA destination size mismatch");
+            Require(target.size == size, "FastKV: RDMA destination size mismatch");
             for (size_t i = 0; i < rails.size(); ++i)
                 target.keys.push_back(reader.U32());
             remote.push_back(std::move(target));
         }
         reader.End();
         uint64_t total = 0, sequence = 0;
-        for (size_t b = 0; b < buffers.size(); ++b) {
-            if (!buffers[b].Size())
-                continue;
-            std::vector<std::shared_ptr<Registration>> regs;
-            for (auto &r : rails)
-                regs.push_back(r->Register(buffers[b]));
-            for (size_t offset = 0; offset < buffers[b].Size();) {
-                size_t index = sequence++ % rails.size();
-                auto &rail = *rails[index];
-                if (rail.outstanding >= 32)
-                    rail.Poll(socket, deadline, false);
-                uint32_t n = uint32_t(std::min(size_t(1 << 20), buffers[b].Size() - offset));
-                ibv_sge sge{};
-                sge.addr = uint64_t(reinterpret_cast<uintptr_t>(buffers[b].Data())) + offset;
-                sge.length = n;
-                sge.lkey = regs[index]->mr->lkey;
-                ibv_send_wr wr{}, *bad = nullptr;
-                wr.wr_id = rail.nextId++;
-                wr.sg_list = &sge;
-                wr.num_sge = 1;
-                wr.opcode = IBV_WR_RDMA_WRITE;
-                wr.send_flags = IBV_SEND_SIGNALED;
-                Require(offset <= UINT64_MAX - remote[b].address, "FastKV: remote address overflow");
-                wr.wr.rdma.remote_addr = remote[b].address + offset;
-                wr.wr.rdma.rkey = remote[b].keys[index];
-                Require(!ibv_post_send(rail.qp, &wr, &bad), "FastKV: ibv_post_send failed");
-                ++rail.outstanding;
-                offset += n;
-                total += n;
+        auto post = [&](const Buffer &source, size_t localOffset, size_t b, size_t offset,
+                        uint32_t n, const std::vector<size_t> &selected,
+                        const Registrations &regs) {
+            const size_t index = selected[sequence++ % selected.size()];
+            auto &rail = *rails[index];
+            if (rail.outstanding >= 32) rail.Poll(socket, deadline, false);
+            ibv_sge sge{};
+            sge.addr = uint64_t(reinterpret_cast<uintptr_t>(source.Data())) + localOffset;
+            sge.length = n;
+            sge.lkey = regs[index]->mr->lkey;
+            ibv_send_wr wr{}, *bad = nullptr;
+            wr.wr_id = rail.nextId++;
+            wr.sg_list = &sge;
+            wr.num_sge = 1;
+            wr.opcode = IBV_WR_RDMA_WRITE;
+            wr.send_flags = IBV_SEND_SIGNALED;
+            Require(offset <= UINT64_MAX - remote[b].address, "FastKV: remote address overflow");
+            wr.wr.rdma.remote_addr = remote[b].address + offset;
+            wr.wr.rdma.rkey = remote[b].keys[index];
+            Require(!ibv_post_send(rail.qp, &wr, &bad), "FastKV: ibv_post_send failed");
+            ++rail.outstanding;
+            total += n;
+        };
+        struct Pending {
+            size_t payload, span;
+            size_t offset = 0, spanOffset = 0;
+            Registrations direct;
+        };
+        std::deque<Pending> pending;
+        size_t span = 0;
+        for (size_t i = 0; i < payloads.size(); ++i) {
+            const auto &payload = payloads[i];
+            if (!payload.Size()) continue;
+            while (span < remote.size() && !remote[span].size) ++span;
+            Pending work{i, span, 0, 0, {}};
+            for (size_t left = payload.Size(); left;) {
+                Require(span < remote.size() && remote[span].size && remote[span].size <= left,
+                        "FastKV: invalid RDMA destination span");
+                left -= remote[span++].size;
             }
+            // A zero device budget explicitly disallows transport-owned staging.
+            if (payload.Kind() == MemoryKind::Host || !windows.Limit(payload.Device()) || Registered(payload))
+                work.direct = Register(payload);
+            else if (payload.Preallocated())
+                work.direct = Register(payload, true);
+            pending.push_back(std::move(work));
         }
-        for (auto &rail : rails)
-            rail->Poll(socket, deadline, true);
+        // Give each payload a turn so different GPUs can issue DMA on their
+        // local NICs concurrently. Copy an unregistered GPU source once per
+        // window, independently of how the peer fragmented its destination.
+        while (!pending.empty()) {
+            auto work = std::move(pending.front());
+            pending.pop_front();
+            const auto &payload = payloads[work.payload];
+            const auto &selected = SendRails(payload);
+            size_t n = payload.Size() - work.offset, local = work.offset;
+            const Buffer *source = &payload;
+            const Registrations *regs = &work.direct;
+            if (work.direct.empty()) {
+                auto &window = Window(payload.Device(), windows, socket, deadline);
+                if (window.used == window.buffer.Size()) Drain(socket, deadline);
+                n = std::min(n, window.buffer.Size() - window.used);
+                local = window.used;
+                window.buffer.CopyFrom(payload, work.offset, local, n);
+                window.used += n;
+                source = &window.buffer;
+                regs = &window.regs;
+            } else {
+                n = std::min(n, size_t(1) << 20);
+            }
+            for (size_t sent = 0; sent < n;) {
+                const size_t left = size_t(remote[work.span].size) - work.spanOffset;
+                const auto chunk = uint32_t(std::min({size_t(1) << 20, n - sent, left}));
+                post(*source, local + sent, work.span, work.spanOffset, chunk, selected, *regs);
+                sent += chunk;
+                work.spanOffset += chunk;
+                if (work.spanOffset == remote[work.span].size) { ++work.span; work.spanOffset = 0; }
+            }
+            work.offset += n;
+            if (work.offset < payload.Size()) pending.push_back(std::move(work));
+        }
+        Drain(socket, deadline);
+        sendWindows.clear();
         Writer done;
         done.U32(Done);
         done.U64(total);

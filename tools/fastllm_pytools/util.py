@@ -233,6 +233,18 @@ def _arg_enabled(value) -> bool:
         return False
     return str(value).strip().lower() not in ["", "false", "0", "off", "none", "disable"]
 
+def prefix_cache_budget(total, kv=None, swa=None):
+    """Validate public byte counts and return the effective resident L2 limit."""
+    limits = [total] + [limit for limit in (kv, swa) if limit is not None]
+    if any(type(limit) is not int or not 0 <= limit < (1 << 63) for limit in limits):
+        raise ValueError("L2 budgets must be nonnegative integer byte counts")
+    specified = (kv or 0) + (swa or 0)
+    if total and specified > total:
+        raise ValueError("KV and SWA L2 budgets exceed the total")
+    if kv is not None and swa is not None:
+        return specified
+    return total or specified
+
 def _cuda_device_count() -> int:
     try:
         result = subprocess.run(["nvidia-smi", "-L"],
@@ -557,10 +569,9 @@ def _configure_expert_parallel(args, is_naive_n05_model):
     ep = int(value)
     if ep in (4, 8):
         if not is_naive_n05_model:
-            raise ValueError("--ep 4/8 currently supports MiMo DSA / Naive-N0.5 FP8 models")
+            raise ValueError("--ep 4/8 currently supports MiMo DSA / Naive-N0.5 FP8 or MXFP4 models")
         if _thread_tp_cuda_device_count(getattr(args, "tp", "")) != ep:
             raise ValueError(f"--ep {ep} requires exactly {ep} TP devices")
-        print(f"[ep] --ep {ep}: {256 // ep} complete experts/GPU; built-in MegaMoE W8A8")
     os.environ["FASTLLM_EP"] = str(ep)
     args.ep = ep
 
@@ -949,6 +960,8 @@ def _configure_sm120_mxfp4_grouped_triton(args, config) -> str:
     # This flag belongs to model selection, not to the user's environment.
     # Re-evaluate it when a process loads a subsequent model.
     os.environ.pop(auto_env_name, None)
+    if getattr(args, "kernel_tune", "off") != "off":
+        return ""
     if (not getattr(args, "auto", False) or
             not 1 <= getattr(args, "dspark", 0) <= 7 or
             getattr(args, "max_batch", 0) != 1 or
@@ -1088,25 +1101,35 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument('-p', '--path', type = str, required = False, default = '', help = '模型路径，fastllm模型文件或HF模型文件夹')
     parser.add_argument('-t', '--threads', type = int, default = -1,  help = '线程数量')
     parser.add_argument('-l', '--low', action = 'store_true', help = '是否使用低内存模式')
-    parser.add_argument('--low_gpu_mem', action = 'store_true',
+    gpu_memory_mode = parser.add_mutually_exclusive_group()
+    gpu_memory_mode.add_argument('--low_gpu_mem', action = 'store_true', default=False,
                         help = '降低显存占用：强制关闭CUDA embedding和GPU token handoff，保留原有CUDA Graph策略；优先于--cuda_embedding及handoff环境变量')
+    gpu_memory_mode.add_argument('--no-low-gpu-mem', '--no_low_gpu_mem',
+                        dest='low_gpu_mem', action='store_false', default=False,
+                        help='禁止自动选择低显存模式；保留正常CUDA embedding和GPU token handoff策略，并按实际显存需求规划')
     parser.add_argument('--dtype', type = str, default = "auto", help = '权重类型（读取HF模型时有效；auto默认使用float16，带缩放因子的FP8源权重保持FP8）')
     parser.add_argument('--moe_dtype', type = str, default = "", help = 'MOE层使用的权重类型（读取HF模型时有效）')
     parser.add_argument('--moe_atype', type = str, default = "", help = 'MOE层激活类型，可使用auto、float32、float16或bfloat16')
     parser.add_argument('--atype', type = str, default = "auto", help = '推理类型，可使用float32或float16')
     parser.add_argument('--indexer_dtype', choices=['auto', 'fp8', 'fp8_e4m3'], default='auto',
                         help='Naive DSA Indexer 类型；fp8 独立量化 Indexer Q/K 并压缩 K 缓存，auto 保持模型默认路径')
+    parser.add_argument('--indexer_compute_dtype', choices=['auto', 'fp8', 'fp8_direct'], default='auto',
+                        help='Naive Hopper FP8 Indexer prefill，需 FP8 Q/K。auto 使用默认计算，fp8 使用 BF16 候选精排，fp8_direct 直接按 FP8 分数选位，可能改变输出')
     parser.add_argument('--indexer_tp_storage', choices=['replicated', 'layer_shard', 'context_shard'], default='replicated',
                         help='Naive DSA TP Indexer 存储；layer_shard 将各层权重和 K 缓存轮流放到一张卡，广播 TopK，降低显存占用；context_shard 按上下文分片并合并全局 TopK，支持纯显存 KV 和 KVMem；默认各卡复制')
-    parser.add_argument('--kv_cache_dtype', type = str, default = "auto", help = 'KV Cache类型，可使用auto、float16、bfloat16、fp8_e4m3（含 Naive N0.5 CUDA）或fp4（Qwen3.5 CUDA、DeepSeek-V4.1，或 Naive TP KVMem 的 DSA KV；Naive SWA/Indexer 保持 FP8）')
+    parser.add_argument('--kv_cache_dtype', type = str, default = "auto", help = 'KV Cache类型，可使用auto、float16、bfloat16、fp8_e4m3或fp4。Qwen3.5 CUDA、DeepSeek-V4.1 和 Naive CUDA TP/Attention DP 支持 fp4；Naive 仅压缩 DSA KV，SWA/Indexer 保持 FP8。')
     parser.add_argument('--cuda_embedding', action = 'store_true', help = '在cuda上进行embedding')
     parser.add_argument('--kvmem', type=str, default=None,
                         help='启用主机 KV 缓存；JSON 参数，如 {"max_tokens":32768,"retrieval_interval":64}。默认关闭（--auto 可按预算启用 Qwen4 精确换页），Qwen3/3.5 单请求稀疏检索；Qwen4/QSA 混合推理精确换页；MiMo/Naive CUDA TP 支持多请求精确 DSA KV 缓存，需先设置 --max_batch')
     parser.add_argument('--kv_cache_limit', type = str, default = "auto",  help = 'kv缓存最大使用量')
+    parser.add_argument('--kernel-tune', choices=('off', 'quick', 'cache'), default=None,
+                        help='Kernel selection: off, bounded warmup measurement (quick), or cached plans; default quick with --auto, otherwise off')
+    parser.add_argument('--kernel-policy', default='', help='JSON kernel policy: budget_ms, max_l2, force, deny')
+    parser.add_argument('--kernel-profile', default='', help='Read/write measured kernel profile JSON')
     parser.add_argument('--max_batch', type = int, default = -1,  help = '每次最多同时推理的询问数量')
     parser.add_argument('--chunked_prefill_size', type = _integer_or_auto, default = -1, help = '分块 prefill 的切片大小（首块与后续块相同），如8192；auto按混推内存预算选择')
-    parser.add_argument('--prefill_batch_tokens', type=int, default=0,
-                        help='prefill 攒批的未缓存 token 目标，0关闭；支持 Naive TP GPU 推理及 DSpark；批量总预算至少为 chunked_prefill_size')
+    parser.add_argument('--prefill_batch_tokens', type=int, default=None,
+                        help='prefill 合批的未缓存 token 预算；attention-DP默认每组一个chunk、零等待，0显式关闭；支持 Naive/DeepSeek V4.1 GPU 路径及 DSpark')
     parser.add_argument('--prefill_max_wait_ms', type=int, default=0,
                         help='prefill 攒批最长等待毫秒数，0不等待；需设置 prefill_batch_tokens；等待期间继续 decode')
     parser.add_argument('--prefill_batch_requests', type=int, default=0,
@@ -1115,6 +1138,18 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help='单批 prefill 请求数上限，0仅受模型剩余请求槽位限制')
     parser.add_argument('--prefill_min_decode_requests', type=int, default=0,
                         help='只有活跃 decode 请求数达到此值才等待攒批；空闲时始终立即放行')
+    parser.add_argument('--prefill_dp_balance', choices=['true', 'false'], default='false',
+                        help='按 attention DP 协同攒批；token/请求目标仍按整个副本配置，再均分到各 DP，需各组同时达到')
+    parser.add_argument('--prefill_adaptive_requests', type=int, default=0,
+                        help='自适应攒批的整副本参考并发，0关闭；缩放放行目标和等待时间，不改变内存预算')
+    parser.add_argument('--prefill_chunked', choices=['true', 'false'], default='false',
+                        help='每个文本 prefill chunk 后返回调度器；支持 Naive TP/attention-DP 和 DSpark')
+    parser.add_argument('--prefill_chunk_max_wait_ms', type=int, default=0,
+                        help='已有 prefill chunk 等待其他请求合批的上限，0立即继续；需 prefill_chunked')
+    parser.add_argument('--prefill_fairness_ms', type=int, default=0,
+                        help='繁忙时连续 prefill 达此毫秒后安排等长 decode 时间，0关闭；需 prefill_chunked')
+    parser.add_argument('--kv_admission_reserve', type=int, default=None,
+                        help='接纳新请求时为后续输出预估的 token 数。Naive 独立 TP 纯 GPU、无草稿的分块攒批默认 4096；0 按完整输出上限预留')
     fast_prefill = parser.add_mutually_exclusive_group()
     fast_prefill.add_argument('--fast_prefill', '--fast-prefill', action='store_true',
                              help='开启DeepSeek-V4.1快速 prefill；该模型的--auto默认开启，可用--no_fast_prefill关闭')
@@ -1126,11 +1161,11 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help = 'Qwen3.5/Qwen4 视觉编码器设备: auto/cpu/cuda/cuda:N；Qwen3.5 CUDA视觉随普通TP设备与比例，多卡时cuda:N不单独覆盖')
     parser.add_argument('--multimodal', action = 'store_true',
                         help = 'Qwen3.5/Qwen3.8启动时加载视觉权重并预分配工作区，再分配KV cache；按processor的图片/视频像素上限预热')
-    parser.add_argument('--tp', type = str, default = "", help = '线程级张量并行设备；裸数字X表示使用前X张卡，0表示0号卡，也可写 0,1 或 auto')
+    parser.add_argument('--tp', type = str, default = "", help = '线程级张量并行设备；裸数字X表示使用前X张卡，0表示0号卡，也可写 0,1 或 auto。Duo 用此参数选择流水线和视频分块的 GPU，支持 1、2、4、8 张卡。')
     parser.add_argument('--attn-dp-size', type=int, default=1,
-                        help='Attention DP组数；组内TP宽度为--tp总卡数/此值，当前支持DeepSeek V4.1纯GPU路径')
+                        help='Attention DP组数；组内TP宽度为--tp总卡数/此值，支持DeepSeek V4.1及Naive/MiMo GPU路径')
     parser.add_argument('--ep', type = int, choices = (1, 4, 8), default = None,
-                        help = '专家并行数；1为原MoE TP路径（默认），4/8为MiMo FP8/H20的专家并行，使用内置MegaMoE W8A8；需配合相同大小的--tp')
+                        help = '专家并行数；1为原MoE TP路径（默认），4/8支持MiMo FP8/MXFP4/H20内置MegaMoE或MXFP4/SM120预编译原生后端；需配合相同大小的--tp')
     parser.add_argument('--moe_device', type = str, default = "", help = 'moe使用的设备')
     parser.add_argument('--moe_device_layers', type = _integer_or_auto, default = -1, help = '后面多少层moe使用moe_device，-1表示全部；auto在混推加载前规划GPU驻留前缀')
     parser.add_argument('--moe_cuda_cache', '--moe-cuda-cache',
@@ -1161,10 +1196,15 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument('--image-embedding-cache', '--image_embedding_cache',
                         dest = 'image_embedding_cache', type = _memory_size_bytes, default = None,
                         help = 'Qwen3.5图片embedding的CPU缓存上限，如512m或1g；默认512m，0关闭')
+    parser.add_argument('--engram-path', dest='engram_path', default=None, help='独立 Engram safetensors 目录')
     parser.add_argument('--ngram_device', '--ngram-device', dest = 'ngram_device',
                         choices = ['cpu', 'disk', 'cuda'], default = 'cpu',
                         help = 'ngram表存放位置；cpu常驻内存（默认），disk按行读取，cuda为V4.1多卡GPU分片（容量/拓扑不支持时回退CPU）')
     parser.add_argument('--moe_experts', type = int, default = -1, help = 'moe使用的专家数')
+    parser.add_argument("--prefix_cache_l2_bytes", type=int, default=0,
+                        help="Naive 单实例 FastKV CPU 前缀缓存字节预算，0 关闭")
+    parser.add_argument("--prefix_cache_l2_kv_bytes", type=int, help="单实例 L2 的完整 KV、Indexer 和目录预算（字节）")
+    parser.add_argument("--prefix_cache_l2_swa_bytes", type=int, help="单实例 L2 的 SWA 和草稿检查点预算（字节）")
     parser.add_argument("--cache_history", type = str, default = "", help = "缓存历史对话")
     parser.add_argument("--cache_fast", type = str, default = "", help = "是否启用快速缓存（会消耗一定显存）")
     parser.add_argument("--enable_thinking", type = str, default = "", help = "是否开启硬思考开关（需要模型支持）")
@@ -1284,9 +1324,14 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help = "Qwen3.5 系列多卡 MTP 的 FP8 draft 输出头；1 开启，0 复用原输出头以节省显存；未指定时沿用 FASTLLM_MTP_FP8_DRAFT_HEAD（默认开启）")
     parser.add_argument("--dspark", type = int, default = 0,
                         help = "启用 DSpark 并指定每轮候选数；外置草稿配合 --draft 使用，保留 checkpoint 的训练 block size")
+    draft_parallel = parser.add_mutually_exclusive_group()
+    draft_parallel.add_argument("--dspark_tp_size", "--dspark-tp-size", type = _positive_int, default = None,
+                        help = "Naive/MiMo 外置 DSpark 草稿 TP 数，1 为单卡；默认使用主模型 CUDA TP 的卡数，dense 草稿用 TP，MoE 草稿用 DP，布局不支持时回退单卡；兼容 FASTLLM_DSPARK_TP")
+    draft_parallel.add_argument("--dspark_dp_size", "--dspark-dp-size", type = _positive_int, default = None,
+                        help = "Naive/MiMo 外置 DSpark 草稿 DP 副本数；按完整请求分摊计算，增加 BF16 权重副本，KV 按请求分配；与草稿 TP 参数互斥")
     parser.add_argument("--speculative_algorithm", "--speculative-algorithm",
                         dest = "speculative_algorithm", type = str, default = "",
-                        help = "投机解码算法；off 关闭，或选择 mtp、dspark、dflash、clover")
+                        help = "投机解码算法；off 关闭，或选择 mtp、dspark、dflash、dfly2、clover")
     parser.add_argument("--speculative_draft_model_path", "--speculative-draft-model-path",
                         "--draft", "--draft_model_path", "--dspark_model",
                         dest = "speculative_draft_model_path", type = str, default = "",
@@ -1297,19 +1342,21 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help="DeepSeek-V4.1 DSpark 草稿专家显存策略：1 要求全驻留，0 关闭全驻留优先；未指定保持现有策略。支持单卡/PP/TP，需 MXFP4 草稿；--auto 会检查预算，显存不足时报错")
     parser.add_argument("--speculative_num_draft_tokens", "--speculative-num-draft-tokens",
                         dest = "speculative_num_draft_tokens", type = int, default = -1,
-                        help = "DFlash/Clover 每轮 block token 数（含 anchor）")
+                        help = "DFlash/DFly2/Clover 每轮 block token 数（含 anchor）")
     parser.add_argument("--speculative_dspark_block_size", "--speculative-dspark-block-size",
                         dest = "speculative_dspark_block_size", type = int, default = -1,
                         help = "外置 DSpark 的训练 block size 校验值；必须与 draft config 一致，候选数使用 --draft_tokens")
     parser.add_argument("--speculative_dspark_confidence_threshold", "--speculative-dspark-confidence-threshold",
                         dest = "speculative_dspark_confidence_threshold", type = float, default = 0.5,
-                        help = "DSpark confidence 前缀阈值，范围 [0,1]；0 表示不按置信度提前截短候选")
+                        help = "DSpark confidence 前缀阈值，范围 [0,1]；0 表示不按置信度提前截短候选；DeepSeek V4.1 --auto 默认0，其余默认0.5")
     parser.add_argument("--triton", action = "store_true", help = "启用Triton CUDA算子")
     
     parser.add_argument('--custom', type = str, default = "", help = '指定描述自定义模型的python文件')
     parser.add_argument('--lora', type = str, default = "", help = '指定lora路径')
     parser.add_argument('--cache_dir', type = str, default = "", help = '指定缓存模型文件的路径')
     parser.add_argument('--dtype_config', type = str, default = "", help = '指定权重类型配置文件')
+    parser.add_argument('--fp8_prefill', choices=['auto', 'true', 'false'], default='auto',
+                        help='FP8 权重的 prefill 激活量化开关；true 启用 W8A8，false 保持权重量化路径，auto 沿用默认策略')
     parser.add_argument('--ori', type = str, default = "", help = '原始模型权重，读取GGUF文件时可以使用')
     parser.add_argument('--mmproj', type = str, default = "", help = '多模态投影GGUF文件（仅在读取GGUF主模型时有效）')
 
@@ -1323,7 +1370,7 @@ def add_server_args(parser):
     parser.add_argument("--model_name", type = str, default = '', help = "部署的模型名称, 调用api时会进行名称核验")
     parser.add_argument("--host", type = str, default="0.0.0.0", help = "API server host")
     parser.add_argument("--port", type = int, default = 8080, help = "API server port")
-    parser.add_argument("--api_key", type = str, default = "", help = "API Key")
+    parser.add_argument("--api_key", "--api-key", type = str, default = "", help = "API Key")
     parser.add_argument("--temperature", type = float, default = None, help = "覆盖服务端默认 temperature，未指定则使用模型默认值")
     parser.add_argument("--top_p", type = float, default = None, help = "覆盖服务端默认 top_p，未指定则使用模型默认值")
     parser.add_argument("--top_k", type = int, default = None, help = "覆盖服务端默认 top_k，未指定则使用模型默认值")
@@ -1357,11 +1404,12 @@ def expand_cudapp_device(device_str):
     return str({f'cuda:{i}': w for i, w in enumerate(weights)})
 
 
-def _configure_embedded_dspark(args):
-    threshold = float(args.speculative_dspark_confidence_threshold)
+def _configure_dspark(args, tokens):
+    threshold = float(getattr(args, "speculative_dspark_confidence_threshold", 0.5))
     if not 0.0 <= threshold <= 1.0:
         raise ValueError("--speculative_dspark_confidence_threshold must be in [0, 1]")
-    os.environ["FASTLLM_DSPARK_TOKENS"] = str(args.dspark)
+    if tokens > 0:
+        os.environ["FASTLLM_DSPARK_TOKENS"] = str(tokens)
     os.environ["FASTLLM_DSPARK_CONFIDENCE_THRESHOLD"] = str(threshold)
     args.speculative_algorithm = "dspark"
 
@@ -1391,6 +1439,13 @@ def make_normal_llm_model(args, startup_progress = None):
     if getattr(args, "autotune", False):
         args.auto = True
 
+    # Resolve after saved JSON/CLI precedence, before model-specific fast paths.
+    from .kernel_policy import resolve_mode
+    resolve_mode(args)
+
+    if getattr(args, "engram_path", None):
+        os.environ["FASTLLM_DSV41_ENGRAM_PATH"] = os.path.abspath(os.path.expanduser(args.engram_path))
+
     draft_gpu_resident = getattr(args, "draft_gpu_resident", None)
     if draft_gpu_resident not in (None, 0, 1):
         raise ValueError("--draft-gpu-resident must be 0 or 1")
@@ -1404,7 +1459,9 @@ def make_normal_llm_model(args, startup_progress = None):
                                if name not in ("device", "moe_device") or getattr(args, name, None)]
 
     user_set_device = bool(args.device and args.device != "")
-    prefill_batch_tokens = getattr(args, 'prefill_batch_tokens', 0)
+    prefill_batch_auto = getattr(args, 'prefill_batch_tokens', None) is None
+    prefill_batch_tokens = 0 if prefill_batch_auto else args.prefill_batch_tokens
+    args.prefill_batch_tokens = prefill_batch_tokens
     prefill_max_wait_ms = getattr(args, 'prefill_max_wait_ms', 0)
     prefill_batch_requests = getattr(args, 'prefill_batch_requests', 0)
     prefill_max_requests = getattr(args, 'prefill_max_requests', 0)
@@ -1412,9 +1469,28 @@ def make_normal_llm_model(args, startup_progress = None):
     prefill_values = (prefill_batch_tokens, prefill_max_wait_ms, prefill_batch_requests,
                       prefill_max_requests, prefill_min_decode_requests)
     if (not all(isinstance(value, int) and 0 <= value <= 2147483647 for value in prefill_values)
-            or (prefill_batch_tokens == 0 and any(prefill_values[1:]))
             or (prefill_max_requests > 0 and prefill_batch_requests > prefill_max_requests)):
         raise ValueError("prefill coalescing requires non-negative int32 values, a positive token target, and batch_requests <= max_requests when capped")
+    prefill_scheduling = {}
+    for name in ('prefill_dp_balance', 'prefill_chunked'):
+        value = getattr(args, name, False)
+        if not isinstance(value, bool) and value not in ('true', 'false'):
+            raise ValueError(name + ' must be true or false')
+        prefill_scheduling[name] = value is True or value == 'true'
+    for name in ('prefill_adaptive_requests', 'prefill_chunk_max_wait_ms', 'prefill_fairness_ms'):
+        value = getattr(args, name, 0)
+        if type(value) is not int or not 0 <= value <= 2147483647:
+            raise ValueError(name + ' must be a non-negative int32')
+        prefill_scheduling[name] = value
+    kv_admission_reserve = getattr(args, 'kv_admission_reserve', None)
+    if kv_admission_reserve is not None:
+        if type(kv_admission_reserve) is not int or not 0 <= kv_admission_reserve <= 2147483647:
+            raise ValueError("--kv_admission_reserve must be a non-negative int32")
+        if kv_admission_reserve > 0 and not prefill_scheduling['prefill_chunked']:
+            raise ValueError("--kv_admission_reserve requires chunked prefill batching")
+    if (not prefill_scheduling['prefill_chunked'] and
+            (prefill_scheduling['prefill_chunk_max_wait_ms'] or prefill_scheduling['prefill_fairness_ms'])):
+        raise ValueError('prefill chunk timing requires prefill_chunked')
     user_set_moe_device = bool(args.moe_device and args.moe_device != "")
     # Resolve this after loading a saved JSON configuration. An explicit zero
     # must remain an opt-out, including when another model previously used slabs.
@@ -1448,19 +1524,28 @@ def make_normal_llm_model(args, startup_progress = None):
     draft_has_mtp_weights = False
     draft_is_mtp_gguf = False
     draft_is_dspark_gguf = False
+    draft_is_inkling_gguf = False
     if speculative_draft_path:
         speculative_draft_path = os.path.abspath(
             os.path.expanduser(speculative_draft_path))
         draft_is_file = os.path.isfile(speculative_draft_path)
         draft_is_mtp_gguf = draft_is_file and speculative_draft_path.lower().endswith(".gguf")
         if draft_is_mtp_gguf:
-            metadata = read_gguf_metadata(speculative_draft_path, {"general.architecture"})
+            metadata = read_gguf_metadata(speculative_draft_path, {"general.architecture", "dflash.block_size"})
             draft_is_dspark_gguf = metadata.get("general.architecture") == "dflash"
             if draft_is_dspark_gguf:
-                from .deepseek_v41_gguf import dspark_config
-                draft_config = dspark_config(speculative_draft_path)
+                gguf_draft_block = int(metadata.get("dflash.block_size", 0))
+                if gguf_draft_block < 1:
+                    raise ValueError("DSpark GGUF requires a positive block size")
+                draft_is_inkling_gguf = "joint_proj.weight" in read_gguf_tensor_names(speculative_draft_path)
+                if draft_is_inkling_gguf:
+                    if gguf_draft_block < 2:
+                        raise ValueError("Inkling DSpark GGUF requires an anchor and at least one proposal")
+                    requested = int(getattr(args, "speculative_dspark_block_size", -1))
+                    if requested > 0 and requested != gguf_draft_block:
+                        raise ValueError("Inkling DSpark block size must match its GGUF draft")
                 if speculative_algorithm and speculative_algorithm != "dspark":
-                    raise ValueError("DeepSeek DSpark GGUF requires the dspark algorithm")
+                    raise ValueError("DSpark GGUF requires the dspark algorithm")
                 speculative_algorithm = "dspark"
                 draft_is_mtp_gguf = False
         if draft_is_mtp_gguf:
@@ -1523,9 +1608,18 @@ def make_normal_llm_model(args, startup_progress = None):
                 "--draft_tokens and --dspark specify different token counts")
         dspark_tokens = draft_tokens
         args.dspark = dspark_tokens
-    if speculative_algorithm and speculative_algorithm not in ("mtp", "dspark", "dflash", "clover"):
+    if speculative_algorithm and speculative_algorithm not in ("mtp", "dspark", "dflash", "clover", "dfly2"):
         raise ValueError(
-            "--speculative_algorithm currently supports off, mtp, dspark, dflash or clover")
+            "--speculative_algorithm currently supports off, mtp, dspark, dflash, dfly2 or clover")
+    dfly2_block_size = 0
+    if speculative_algorithm == "dfly2":
+        if mtp or dspark_tokens or speculative_draft_path:
+            raise ValueError("HY4-Flash DFly2 uses the checkpoint's embedded draft weights")
+        width = int(getattr(args, "speculative_num_draft_tokens", -1))
+        width = width if width > 0 else (draft_tokens + 1 if draft_tokens > 0 else 4)
+        if not 2 <= width <= 16 or (draft_tokens > 0 and draft_tokens + 1 != width):
+            raise ValueError("DFly2 requires 2–16 verification rows, including the anchor")
+        dfly2_block_size = width
     if speculative_algorithm == "clover" and (mtp or dspark_tokens or speculative_draft_path or draft_tokens > 0):
         raise ValueError("Clover shares the target model; use --speculative_num_draft_tokens for its block width")
     if speculative_algorithm == "dspark" and mtp > 0:
@@ -1617,10 +1711,11 @@ def make_normal_llm_model(args, startup_progress = None):
     elif draft_is_dspark_gguf:
         if draft_tokens > 0 and dspark_tokens > 0 and draft_tokens != dspark_tokens:
             raise ValueError("--draft_tokens and --dspark specify different token counts")
-        dspark_tokens = draft_tokens if draft_tokens > 0 else dspark_tokens or draft_config["dspark_block_size"]
+        default_tokens = gguf_draft_block - 1 if draft_is_inkling_gguf else gguf_draft_block
+        dspark_tokens = draft_tokens if draft_tokens > 0 else dspark_tokens or default_tokens
         args.dspark = dspark_tokens
         args.speculative_draft_model_path = speculative_draft_path
-        _configure_embedded_dspark(args)
+        _configure_dspark(args, dspark_tokens)
     elif speculative_draft_path:
         if not os.path.isdir(speculative_draft_path):
             raise ValueError(
@@ -1650,21 +1745,14 @@ def make_normal_llm_model(args, startup_progress = None):
                 "(requested=%d, checkpoint block_size=%d)" %
                 (draft_tokens, configured_block))
         os.environ["FASTLLM_DSPARK_MODEL_PATH"] = speculative_draft_path
+        if getattr(args, "dspark_tp_size", None) is not None and getattr(args, "dspark_dp_size", None) is not None:
+            raise ValueError("dspark_tp_size and dspark_dp_size are mutually exclusive")
         if draft_tokens > 0:
-            os.environ["FASTLLM_DSPARK_TOKENS"] = str(draft_tokens)
             args.draft_tokens = draft_tokens
-        confidence_threshold = float(getattr(
-            args, "speculative_dspark_confidence_threshold", 0.5))
-        if not 0.0 <= confidence_threshold <= 1.0:
-            raise ValueError(
-                "--speculative_dspark_confidence_threshold must be in [0, 1]")
-        os.environ["FASTLLM_DSPARK_CONFIDENCE_THRESHOLD"] = str(
-            confidence_threshold)
         args.speculative_draft_model_path = speculative_draft_path
-        args.speculative_algorithm = "dspark"
-    else:
-        if dspark_tokens > 0:
-            _configure_embedded_dspark(args)
+        _configure_dspark(args, draft_tokens)
+    elif dspark_tokens > 0:
+        _configure_dspark(args, dspark_tokens)
 
     usenuma = False
     try:
@@ -1705,15 +1793,25 @@ def make_normal_llm_model(args, startup_progress = None):
     if os.path.isfile(args.path) and args.path.lower().endswith(".gguf"):
         # --ori may describe HF DSpark weights that are absent from the GGUF.
         # V4.1 startup defaults must follow the actual backbone metadata.
-        if (not os.path.exists(config_path) or
+        if (draft_is_dspark_gguf or not os.path.exists(config_path) or
                 read_gguf_metadata(args.path, {"general.architecture"}).get("general.architecture") == "deepseek41"):
             gguf_config = get_gguf_model_config(args.path)
+    if draft_is_dspark_gguf:
+        if gguf_config is None:
+            raise ValueError("DSpark GGUF requires a GGUF target")
+        if draft_is_inkling_gguf:
+            if gguf_config.get("gguf_architecture") != "inkling2_loop":
+                raise ValueError("Inkling DSpark GGUF requires an Inkling GGUF target")
+        else:
+            from .deepseek_v41_gguf import dspark_config as read_dspark_config
+            gguf_config.update(read_dspark_config(speculative_draft_path, gguf_config))
     is_moe_model = False
     is_thread_tp_moe_model = False
     is_multicuda_tp_model = False
     is_deepseek_v41_model = False
     is_laguna_hybrid_tp_model = False
     is_laguna_model = False
+    is_inkling_model = False
     is_naive_n05_model = False
     is_qwen35_model = False
     is_qwen38_flash_next_model = False
@@ -1721,6 +1819,7 @@ def make_normal_llm_model(args, startup_progress = None):
     is_deepseek_v4_model = False
     is_dots3_note_model = False
     is_clover_model = False
+    is_hy4_flash_model = False
     if (os.path.exists(config_path) or gguf_config is not None):
         try:
             if gguf_config is None:
@@ -1728,15 +1827,16 @@ def make_normal_llm_model(args, startup_progress = None):
                     config = json.load(file)
             else:
                 config = gguf_config
-            if draft_is_dspark_gguf:
-                config.update(dspark_config(speculative_draft_path, config))
             if getattr(args, "mmproj", "") and config.get("gguf_architecture") == "deepseek41":
                 from .deepseek_v41_gguf import vision_config
                 config.update(vision_config(args.mmproj, config))
             architectures = config.get("architectures", [])
             architecture = architectures[0] if architectures else ""
             model_type = config.get("model_type", "")
+            is_inkling_model = (architecture == "Inkling2LoopForConditionalGeneration" or
+                                model_type == "inkling2_loop")
             is_clover_model = model_type == "clover_moe"
+            is_hy4_flash_model = model_type == "hy_v4_flash"
             is_naive_n05_model = _is_naive_n05_family(config)
             if is_naive_n05_model:
                 is_thread_tp_moe_model = True
@@ -1748,7 +1848,13 @@ def make_normal_llm_model(args, startup_progress = None):
             text_model_type = ""
             if isinstance(config.get("text_config"), dict):
                 text_model_type = config["text_config"].get("model_type", "")
-            is_qwen35_model = (
+            is_loop_model = model_type == "sensenova_loop"
+            if is_loop_model:
+                if args.dtype == "auto":
+                    args.dtype = "bfloat16"
+                if args.atype == "auto":
+                    args.atype = "bfloat16"
+            is_qwen35_model = not is_loop_model and (
                 architecture in (
                     "Qwen3_5ForConditionalGeneration",
                     "Qwen3_5MoeForConditionalGeneration",
@@ -1756,7 +1862,7 @@ def make_normal_llm_model(args, startup_progress = None):
                 model_type in ("qwen3_5", "qwen3_5_moe") or
                 text_model_type in ("qwen3_5_text", "qwen3_5_moe_text")
             )
-            if is_qwen35_model and getattr(args, "auto", False):
+            if (is_qwen35_model or is_loop_model) and getattr(args, "auto", False):
                 from .auto_config import apply_model_defaults
                 apply_model_defaults(args, config)
                 mtp = args.mtp
@@ -1811,12 +1917,19 @@ def make_normal_llm_model(args, startup_progress = None):
             if is_deepseek_v41_model and getattr(args, "auto", False):
                 from .auto_config import apply_model_defaults
                 apply_model_defaults(args, config)
-                if args.dspark != dspark_tokens:
-                    dspark_tokens = args.dspark
+                dspark_tokens = args.dspark
+                if dspark_tokens > 0:
+                    # Also refresh defaults for explicit --dspark / GGUF drafts.
                     speculative_algorithm = args.speculative_algorithm
-                    _configure_embedded_dspark(args)
+                    _configure_dspark(args, dspark_tokens)
             if speculative_algorithm == "dspark":
-                if speculative_draft_path and not draft_is_dspark_gguf:
+                if is_inkling_model:
+                    if speculative_draft_path and not draft_is_inkling_gguf:
+                        raise ValueError("Inkling DSpark requires its embedded draft or a matching GGUF draft")
+                    block = gguf_draft_block if draft_is_inkling_gguf else int(config.get("mtp_config", {}).get("block_size", 0))
+                    if not 1 <= dspark_tokens < block:
+                        raise ValueError(f"Inkling DSpark accepts 1 to {block - 1} proposals")
+                elif speculative_draft_path and not draft_is_dspark_gguf:
                     if (architecture != "KimiK3ForConditionalGeneration" and
                             model_type != "kimi_k3" and not is_naive_n05_model):
                         raise ValueError(
@@ -1878,20 +1991,10 @@ def make_normal_llm_model(args, startup_progress = None):
                             "checkpoint training block size "
                             "(requested=%d, checkpoint=%d)" %
                             (mtp, checkpoint_block))
-                    confidence_threshold = float(getattr(
-                        args, "speculative_dspark_confidence_threshold", 0.5))
-                    if not 0.0 <= confidence_threshold <= 1.0:
-                        raise ValueError(
-                            "--speculative_dspark_confidence_threshold must be "
-                            "in [0, 1]")
                     dspark_tokens = mtp
                     args.dspark = mtp
-                    os.environ["FASTLLM_DSPARK_TOKENS"] = str(mtp)
-                    os.environ[
-                        "FASTLLM_DSPARK_CONFIDENCE_THRESHOLD"
-                    ] = str(confidence_threshold)
-                    args.speculative_algorithm = "dspark"
-                    speculative_algorithm = "dspark"
+                    _configure_dspark(args, dspark_tokens)
+                    speculative_algorithm = args.speculative_algorithm
                     print(
                         "[Fastllm] DeepSeek-V4 --mtp uses the checkpoint's "
                         "embedded DSpark draft weights.",
@@ -1902,9 +2005,11 @@ def make_normal_llm_model(args, startup_progress = None):
                         raise ValueError(
                             "GLM-5.3 MTP uses the checkpoint's embedded "
                             "next-token prediction layer and does not accept an external draft")
-                elif not (is_qwen35_model or is_qwen38_flash_next_model):
+                elif is_loop_model and mtp not in (1, 2):
+                    raise ValueError("SenseNova Loop supports one or two embedded MTP draft tokens")
+                elif not (is_qwen35_model or is_loop_model or is_qwen38_flash_next_model):
                     raise ValueError(
-                        "MTP currently requires a Qwen3.5, Qwen3.8-Flash-Next or GLM-5.3 target, got "
+                        "MTP currently requires a SenseNova-Loop, Qwen3.5, Qwen3.8-Flash-Next or GLM-5.3 target, got "
                         "architecture=%s model_type=%s" %
                         (architecture, model_type))
                 if (not is_deepseek_v4_model and speculative_draft_path and not (
@@ -1919,10 +2024,10 @@ def make_normal_llm_model(args, startup_progress = None):
                           text_model_type == 'step3p5')
             is_step3p7 = (architecture == 'Step3p7ForConditionalGeneration' or
                           model_type == 'step3p7')
+            if args.cache_history == "" and (is_moe_model or is_step3p5 or is_inkling_model):
+                args.cache_history = "true"
             if is_step3p5:
                 is_thread_tp_moe_model = True
-                if (args.cache_history == ""):
-                    args.cache_history = "true"
                 if (args.moe_device == "" and not(args.device and args.device != "")):
                     total_mem_gib = _total_memory_gib()
                     can_hold_cpu_moe = total_mem_gib >= 220.0
@@ -1976,8 +2081,6 @@ def make_normal_llm_model(args, startup_progress = None):
                     text_model_type == 'deepseek_v41_text'):
                 is_deepseek_v41_model = True
             if (is_moe_model):
-                if (args.cache_history == ""):
-                    args.cache_history = "true"
                 if ((not(args.device and args.device != ""))):
                     args.device = "cuda"
                     if (not user_set_moe_device):
@@ -2006,6 +2109,8 @@ def make_normal_llm_model(args, startup_progress = None):
             if speculative_algorithm:
                 raise
             pass
+    if dfly2_block_size and not is_hy4_flash_model:
+        raise ValueError("--speculative_algorithm dfly2 requires a HY4-Flash checkpoint")
     if is_clover_model:
         from .clover_config import prepare as prepare_clover
         prepare_clover(args, config)
@@ -2199,7 +2304,7 @@ def make_normal_llm_model(args, startup_progress = None):
             if (atype_was_auto and not is_deepseek_v41_model):
                 # DeepSeek-V4.1 的 SetDataType 只接受 float32（推理精度由模型内部
                 # 自己按 BF16 走），--tp 不能像其它模型那样把 atype 改成 float16。
-                args.atype = "bfloat16" if (is_laguna_model or is_naive_n05_model) else "float16"
+                args.atype = "bfloat16" if (is_laguna_model or is_naive_n05_model or is_inkling_model) else "float16"
             if (not(args.device and args.device != "")):
                 args.device = _first_thread_tp_cuda_device(tp_arg)
     if (args.moe_atype == "" and is_moe_model and args.dtype == "fp8_e4m3"):
@@ -2229,13 +2334,32 @@ def make_normal_llm_model(args, startup_progress = None):
     if attention_dp < 1:
         raise ValueError("--attn-dp-size must be positive")
     if attention_dp > 1:
-        if not is_deepseek_v41_model:
-            raise ValueError("Attention DP currently requires the DeepSeek V4.1 adapter")
+        if not (is_deepseek_v41_model or is_naive_n05_model):
+            raise ValueError("Attention DP requires a DeepSeek V4.1 or Naive/MiMo adapter")
+        if is_naive_n05_model and indexer_storage == "layer_shard":
+            raise ValueError("Naive Attention DP supports replicated or context_shard Indexer storage")
+        if is_naive_n05_model and args.kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3", "fp4", "nvfp4", "fp4_e2m1"):
+            raise ValueError("Naive Attention DP supports BF16, FP8 or FP4 KV")
         world = _thread_tp_cuda_device_count(getattr(args, "tp", ""))
         if world < attention_dp or world % attention_dp:
             raise ValueError("--attn-dp-size must divide the total --tp device count")
         if speculative_algorithm not in ("", "none", "dspark"):
             raise ValueError("Attention DP currently supports DSpark or ordinary decoding")
+    if (prefill_batch_tokens == 0 and not (prefill_batch_auto and attention_dp > 1) and
+            (any(prefill_values[1:]) or any(prefill_scheduling.values()))):
+        raise ValueError("prefill coalescing and scheduling require a positive token budget")
+    history_explicit = args.cache_history not in ("", None)
+    history_enabled = _arg_enabled(args.cache_history)
+    pd_options = json.loads(args.pd) if getattr(args, "pd", "") else None
+    pd_prefill = pd_options is not None and pd_options.get("role") == "prefill"
+    l2_bytes = getattr(args, "prefix_cache_l2_bytes", 0)
+    kv_bytes = getattr(args, "prefix_cache_l2_kv_bytes", None)
+    swa_bytes = getattr(args, "prefix_cache_l2_swa_bytes", None)
+    split_limits = {} if kv_bytes is None and swa_bytes is None else dict(kv_bytes=kv_bytes, swa_bytes=swa_bytes)
+    l2_enabled = prefix_cache_budget(l2_bytes, kv_bytes, swa_bytes) > 0
+    if l2_enabled and (not is_naive_n05_model or pd_options is not None or
+                       (history_explicit and not history_enabled)):
+        raise ValueError("L2 prefix cache requires a standalone Naive model with GPU history enabled")
     _configure_qwen35_auto_fast_paths(args, is_qwen35_model, mtp)
     os.environ["FASTLLM_DSV41_DECODER_SWA_BOUNDED_REPLAY"] = (
         "1" if _arg_enabled(getattr(args, "fast_prefill", False)) else "0")
@@ -2283,7 +2407,15 @@ def make_normal_llm_model(args, startup_progress = None):
                 llm.set_device_map(args.device)
         except:
             llm.set_device_map(args.device)
-    if (args.moe_device and args.device != ""):
+    placement = (automatic_plan or {}).get("recurrent_expert_placement")
+    if automatic_plan and "autotune_placement" in automatic_plan:
+        disk = automatic_plan["autotune_placement"]
+        placement = dict(front=disk["front"], tail="disk", tail_layers=disk["disk_layers"])
+    if placement:
+        llm.set_device_map(placement["front"], True)
+        llm.set_layered_moe_device_map(placement["tail"])
+        llm.set_moe_device_layers(placement["tail_layers"])
+    elif args.moe_device and args.device:
         front_moe_device = device_map if isinstance(device_map, (list, dict)) else args.device
         if (_uses_thread_tp(tp_arg) and is_thread_tp_moe_model):
             front_moe_device = _thread_tp_cuda_device_spec(tp_arg) or args.device
@@ -2308,11 +2440,6 @@ def make_normal_llm_model(args, startup_progress = None):
                 llm.set_moe_device_layers(args.moe_device_layers)
             else:
                 llm.set_device_map(args.moe_device, True)
-    if automatic_plan and "autotune_placement" in automatic_plan:
-        placement = automatic_plan["autotune_placement"]
-        llm.set_device_map(placement["front"], True)
-        llm.set_layered_moe_device_map("disk")
-        llm.set_moe_device_layers(placement["disk_layers"])
     llm.set_cpu_threads(args.threads)
     llm.set_cpu_low_mem(args.low)
     if (args.cuda_embedding or getattr(args, "low_gpu_mem", False)):
@@ -2327,6 +2454,11 @@ def make_normal_llm_model(args, startup_progress = None):
     apply_page_size_default(args)
     if (args.page_size > 0):
         llm.set_page_size(args.page_size)
+    fp8_prefill = str(getattr(args, "fp8_prefill", "auto")).lower()
+    if fp8_prefill not in ("auto", "true", "false"):
+        raise ValueError("fp8_prefill must be auto, true or false")
+    if fp8_prefill != "auto":
+        os.environ["FASTLLM_CUDA_NATIVE_FP8_PREFILL"] = "1" if fp8_prefill == "true" else "0"
     apply_prefix_cache_env(args)
     apply_image_embedding_cache_env(args)
     apply_vision_device_env(args)
@@ -2379,6 +2511,8 @@ def make_normal_llm_model(args, startup_progress = None):
     legacy_context_limit = (max_context_length > 0 and not rope_scaling and
                             (graph is not None or not os.path.isdir(args.path)))
     from .persistent_prefix import persistent_prefix_environment
+    from .kernel_policy import configure as configure_kernels
+    kernel_policy = configure_kernels(args)
     native_library = getattr(llm, "fastllm_lib", None)
     library_path = getattr(native_library, "_name", "")
     model = None
@@ -2395,7 +2529,10 @@ def make_normal_llm_model(args, startup_progress = None):
                                 max_context_length = -1 if legacy_context_limit else max_context_length,
                                 rope_scaling = rope_scaling,
                                 indexer_dtype = getattr(args, "indexer_dtype", "auto"),
-                                indexer_tp_storage = indexer_storage)
+                                indexer_compute_dtype = getattr(args, "indexer_compute_dtype", "auto"),
+                                indexer_tp_storage = indexer_storage,
+                                pd_prefill = pd_prefill,
+                                **({"dfly2_block_size": dfly2_block_size} if dfly2_block_size else {}))
         if hybrid_auto_plan is not None:
             model.hybrid_auto_plan = hybrid_auto_plan
         if is_clover_model:
@@ -2410,9 +2547,25 @@ def make_normal_llm_model(args, startup_progress = None):
             model.configure_attention_parallel(attention_dp)
         if (args.moe_atype != ""):
             model.set_moe_atype(args.moe_atype)
-        if (args.cache_history.lower() not in ["", "false", "0", "off"]):
+        if is_naive_n05_model:
+            if args.speculative_algorithm == "dspark":
+                tp_size = getattr(args, "dspark_tp_size", None)
+                dp_size = getattr(args, "dspark_dp_size", None)
+                if tp_size is not None:
+                    model.configure_dspark_parallel(tp_size, replicas=False)
+                elif dp_size is not None:
+                    model.configure_dspark_parallel(dp_size, replicas=True)
+                elif (pd_options is not None and attention_dp > 1 and attention_dp == world
+                      and not os.getenv("FASTLLM_DSPARK_TP")):
+                    model.configure_dspark_parallel(attention_dp, replicas=True)
+            role = pd_options.get("role") if pd_options is not None else None
+            # D receives complete state from P. Configure its pool before warmup.
+            if not history_explicit:
+                history_enabled = _uses_thread_tp(getattr(args, "tp", ""))
+            model.set_save_history(history_enabled and role != "decode")
+        elif history_enabled:
             model.set_save_history(True)
-            if (args.cache_fast in ["", "false", "0", "off"]):
+            if args.cache_fast in ["", "false", "0", "off"]:
                 llm.set_cpu_historycache(True)
         if (args.moe_experts > 0):
             model.set_moe_experts(args.moe_experts)
@@ -2441,6 +2594,17 @@ def make_normal_llm_model(args, startup_progress = None):
             if args.chunked_prefill_size > 0:
                 kvmem_options.setdefault("prefill_tokens", args.chunked_prefill_size)
             model.set_kvmem(**kvmem_options)
+        if prefill_batch_auto and attention_dp > 1:
+            # Resolve from the native model after chunk/KVMem configuration and
+            # before warmup reserves workspaces and the remaining KV capacity.
+            chunks = min(attention_dp, args.max_batch) if args.max_batch > 0 else attention_dp
+            prefill_batch_tokens = model.get_chunked_prefill_size() * chunks
+            if not 0 < prefill_batch_tokens <= 2147483647:
+                raise ValueError("Default attention-DP prefill budget must fit a positive int32")
+            args.prefill_batch_tokens = prefill_batch_tokens
+            print("[Fastllm] Attention DP prefill batching: %d tokens, max wait %d ms "
+                  "(default budget; --prefill_batch_tokens 0 disables it)." %
+                  (prefill_batch_tokens, prefill_max_wait_ms))
         if prefill_batch_tokens > 0:
             if any(prefill_values[2:]):
                 model.set_prefill_batching(prefill_batch_tokens, prefill_max_wait_ms,
@@ -2449,9 +2613,27 @@ def make_normal_llm_model(args, startup_progress = None):
                                           min_decode_requests=prefill_min_decode_requests)
             else:
                 model.set_prefill_batching(prefill_batch_tokens, prefill_max_wait_ms)
+        elif is_inkling_model and not prefill_batch_auto:
+            model.set_prefill_batching(0)
+        if kv_admission_reserve is not None:
+            model.set_kv_admission_reserve(kv_admission_reserve)
+        if any(prefill_scheduling.values()):
+            model.set_prefill_scheduling(balance_dp=prefill_scheduling['prefill_dp_balance'],
+                adaptive_requests=prefill_scheduling['prefill_adaptive_requests'],
+                chunked=prefill_scheduling['prefill_chunked'],
+                chunk_max_wait_ms=prefill_scheduling['prefill_chunk_max_wait_ms'],
+                fairness_ms=prefill_scheduling['prefill_fairness_ms'])
         llm.report_model_load_progress("weights_finalize", 1, 1)
         llm.report_model_load_progress("warmup", 0, 1)
-        model.warmup()
+        if pd_prefill:
+            model.warmup(pd_prefill=pd_options if is_naive_n05_model and attention_dp > 1 else True)
+        else:
+            model.warmup()
+        if l2_enabled:
+            model.configure_host_prefix_cache(l2_bytes, **split_limits)
+        if kernel_policy is not None:
+            model.kernel_policy = kernel_policy
+            kernel_policy.save()
         llm.report_model_load_progress("warmup", 1, 1)
         effective_max_batch = model.get_max_batch()
         if (mtp > 0 and args.max_batch > 0 and
@@ -2463,10 +2645,12 @@ def make_normal_llm_model(args, startup_progress = None):
                 "to %d or less, reduce --mtp, or use GPUs with more memory."
                 % (args.max_batch, effective_max_batch, effective_max_batch)
             )
-        if getattr(args, "pd", ""):
-            model.configure_pd(**json.loads(args.pd))
+        if pd_options is not None:
+            model.configure_pd(**pd_options)
         return model
     except Exception:
+        if kernel_policy is not None:
+            kernel_policy.freeze()
         if model is not None:
             model.release_memory()
         raise

@@ -15,6 +15,7 @@ import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from functools import cached_property
 from http import HTTPStatus
 from typing import (Any, AsyncGenerator, AsyncIterator, Dict, Iterable, List,
                     Optional, Tuple, Union)
@@ -126,6 +127,7 @@ ConversationContent = Union[str, List[Dict[str, Any]]]
 _input_preparation_executor = ThreadPoolExecutor(
     max_workers=min(4, os.cpu_count() or 1), thread_name_prefix="fastllm-input")
 
+_THINK_TAGS = ("<think>", "</think>")
 _KIMI_K3_THINK_OPEN = "<|open|>think<|sep|>"
 _KIMI_K3_THINK_CLOSE = "<|close|>think<|sep|>"
 _KIMI_K3_RESPONSE_OPEN = "<|open|>response<|sep|>"
@@ -182,6 +184,8 @@ class ChatCompletionStreamResponseWithUsage(BaseModel):
     usage: Optional[UsageInfo] = Field(default = None)
 
 class FastLLmCompletion:
+  chat_input_pool = None
+
   def __init__(self,
                model_name,
                model,
@@ -201,6 +205,31 @@ class FastLLmCompletion:
     
   def init_fast_llm_model(self):
     pass
+
+  async def _launch_api_request(self, messages, options, raw_request, constraint_request):
+      headers = getattr(raw_request, "headers", {})
+      session = headers.get("x-session-id") or headers.get("x-smg-routing-key")
+      if session:
+          options["session_key"] = session
+      images, videos = options.get("images"), options.get("videos")
+      template = {key: options.get(key) for key in (
+          "enable_thinking", "tools", "thinking_effort", "tool_choice", "chat_template_kwargs")}
+
+      def launch():
+          if constraint_request is not None:
+              self._attach_tool_call_constraint_if_supported(options, constraint_request)
+          ids = options.get("_prepared_input_ids")
+          size = len(ids) if ids is not None else self._compute_multimodal_input_token_len(
+              messages, images=images, videos=videos, **template)
+          return size, self.model.launch_stream_response(messages, **options)
+
+      if images or videos:
+          return launch()
+      if self.chat_input_pool is not None and messages:
+          ids = await self.chat_input_pool.prepare(messages, template, session)
+          if ids is not None:
+              options["_prepared_input_ids"] = ids
+      return await self._prepare_text_request(launch)
 
   async def _prepare_text_request(self, prepare):
       # Counting, one-shot tokenization reuse and native constraint/launch
@@ -483,8 +512,33 @@ class FastLLmCompletion:
       return (enable_thinking and self._is_dots3_note_model()
               and not getattr(self.model, "force_chat_template", False))
 
-  def _uses_tagged_reasoning_response(self, enable_thinking: bool) -> bool:
-      return (self._is_deepseek_v4_reasoning_response(enable_thinking)
+  @cached_property
+  def _hy4_think_tags(self):
+      # Each official tokenizer has its own namespace for these two tokens.
+      if getattr(self.model, "force_chat_template", False):
+          return None
+      if getattr(self.model, "get_type", lambda: None)() != "hy_v4_flash":
+          return None
+      tokenizer = getattr(self.model, "hf_tokenizer", None)
+      if tokenizer is None:
+          return None
+      tokens = tokenizer.get_added_vocab()
+      for token in tokens:
+          if token.startswith("<think:") and token.endswith(">"):
+              end = "</" + token[1:]
+              if end in tokens:
+                  return token, end
+      return None
+
+  def _uses_inkling_messages(self):
+      config = getattr(self.model, "config", None)
+      return isinstance(config, dict) and config.get("model_type") == "inkling2_loop"
+
+  def _uses_tagged_reasoning_response(self, enable_thinking: bool, template_kwargs=None) -> bool:
+      if self._hy4_think_tags:
+          return (template_kwargs or {}).get("reasoning_effort", "high") != "no_think"
+      return (self._uses_inkling_messages()
+              or self._is_deepseek_v4_reasoning_response(enable_thinking)
               or self._is_poolside_reasoning_response(enable_thinking)
               or self._is_kimi_k3_reasoning_response(enable_thinking)
               or self._is_glm5_next_reasoning_response()
@@ -592,7 +646,16 @@ class FastLLmCompletion:
       request: ChatCompletionRequest,
       qwen3_5_reasoning_effort: Optional[str],
       glm5_next_reasoning_effort: Optional[str] = None,
+      enable_thinking: Optional[bool] = None,
   ) -> Optional[Dict[str, Any]]:
+      if self._hy4_think_tags:
+          kwargs = dict(request.chat_template_kwargs or {})
+          effort = request.reasoning_effort or kwargs.get("reasoning_effort")
+          if enable_thinking is False or effort == "none":
+              effort = "no_think"
+          if effort is not None:
+              kwargs["reasoning_effort"] = effort
+          return kwargs
       if (request.chat_template_kwargs is None
               and qwen3_5_reasoning_effort is None
               and glm5_next_reasoning_effort is None):
@@ -910,9 +973,9 @@ class FastLLmCompletion:
           return "</think>"
       return text
 
-  def _strip_optional_think_start(self, text: str) -> str:
-      if text.startswith("<think>"):
-          text = text[len("<think>"):]
+  def _strip_optional_think_start(self, text: str, tag="<think>") -> str:
+      if text.startswith(tag):
+          text = text[len(tag):]
           if text.startswith("\n"):
               text = text[1:]
       return text
@@ -925,12 +988,15 @@ class FastLLmCompletion:
       return 0
 
   def _new_reasoning_state(self, emit_reasoning_content, preserve_xtml=False):
+      if self._uses_inkling_messages():
+          return {"format": "inkling", "phase": "content", "buffer": "", "tools": preserve_xtml}
       reasoning_format = "kimi_k3" if self._is_kimi_k3_model() else "think"
       return {
           "active": emit_reasoning_content,
           "buffer": "",
           "started": False,
           "format": reasoning_format,
+          "think_tags": self._hy4_think_tags or _THINK_TAGS,
           "phase": "reasoning" if emit_reasoning_content else "content",
           "reasoning_started": False,
           "preserve_xtml": preserve_xtml,
@@ -941,6 +1007,13 @@ class FastLLmCompletion:
 
   def _split_reasoning_response(self, result, emit_reasoning_content,
                                preserve_xtml=False):
+      if self._uses_inkling_messages():
+          from .inkling_messages import consume
+          state = {"phase": "content", "buffer": ""}
+          parts = list(consume(result, state))
+          parts.append((state["phase"], state["buffer"]))
+          return ("".join(text for channel, text in parts if channel == "content" or (preserve_xtml and channel in ("tool", "tool_json"))),
+                  "".join(text for channel, text in parts if channel == "reasoning") or None)
       if self._is_kimi_k3_model():
           if emit_reasoning_content:
               result, reasoning_content = self._split_kimi_k3_reasoning(
@@ -951,10 +1024,10 @@ class FastLLmCompletion:
               reasoning_content = None
               if not preserve_xtml:
                   result = self._strip_kimi_k3_response_wrapper(result)
-      elif (self._is_qwen_reasoning_model()
+      elif (self._hy4_think_tags or self._is_qwen_reasoning_model()
             or self._is_dots3_note_model() or self._is_naive_n05_model()):
           result, reasoning_content = self._split_qwen3_5_reasoning(
-              result, emit_reasoning_content)
+              result, emit_reasoning_content, self._hy4_think_tags or _THINK_TAGS)
       elif self._is_glm5_next_model():
           result, reasoning_content = self._split_glm5_next_reasoning(
               result, emit_reasoning_content)
@@ -983,11 +1056,12 @@ class FastLLmCompletion:
       self,
       result: str,
       emit_reasoning_content: bool,
+      tags=_THINK_TAGS,
   ) -> Tuple[str, Optional[str]]:
       if not emit_reasoning_content:
           return result, None
-      result = self._strip_optional_think_start(result)
-      think_end = "</think>"
+      think_start, think_end = tags
+      result = self._strip_optional_think_start(result, think_start)
       think_end_idx = result.find(think_end)
       if think_end_idx < 0:
           # The Qwen3.5 generation prompt ends inside <think>. A truncated
@@ -1021,10 +1095,9 @@ class FastLLmCompletion:
       if not state.get("active"):
           return [], delta_text
 
-      think_end = "</think>"
+      think_start, think_end = state.get("think_tags", _THINK_TAGS)
       state["buffer"] = state.get("buffer", "") + delta_text
       if not state.get("started"):
-          think_start = "<think>"
           if state["buffer"].startswith(think_start):
               state["buffer"] = state["buffer"][len(think_start):]
               state["started"] = True
@@ -1199,11 +1272,30 @@ class FastLLmCompletion:
               reasoning_content=reasoning_delta)], ""
       return [], ""
 
+  def _finish_reasoning_delta(self, state):
+      tail = state["buffer"]
+      if not tail:
+          return None
+      if state["format"] == "inkling":
+          if state["phase"] == "content":
+              return DeltaMessage(content=tail)
+          if state["phase"] == "reasoning":
+              return DeltaMessage(reasoning_content=tail)
+          return None
+      if state["format"] != "kimi_k3" and state["active"]:
+          return DeltaMessage(reasoning_content=tail)
+      return None
+
   def _consume_tagged_reasoning_delta(
       self,
       delta_text: str,
       state: Dict[str, Any],
   ) -> Tuple[List[DeltaMessage], str]:
+      if state.get("format") == "inkling":
+          from .inkling_messages import consume
+          parts = list(consume(delta_text, state))
+          return ([DeltaMessage(reasoning_content=text) for channel, text in parts if channel == "reasoning"],
+                  "".join(text for channel, text in parts if channel == "content" or (state["tools"] and channel in ("tool", "tool_json"))))
       if state.get("format") == "kimi_k3":
           return self._consume_kimi_k3_reasoning_delta(
               delta_text, state)
@@ -1231,10 +1323,16 @@ class FastLLmCompletion:
       ]
       return "\n".join([text for text in text_parts if text != ""])
 
+  def _decoded_image(self, image: Image.Image) -> Image.Image:
+      if self._uses_inkling_messages():
+          # The native encoder composites transparent pixels on the checkpoint's checkerboard.
+          return image.copy()
+      return image.convert("RGB")
+
   def _load_image_from_bytes(self, image_bytes: bytes) -> Image.Image:
       try:
           with Image.open(io.BytesIO(image_bytes)) as image:
-              return image.convert("RGB")
+              return self._decoded_image(image)
       except Exception as exc:
           raise ValueError("Invalid image bytes.") from exc
 
@@ -1265,7 +1363,7 @@ class FastLLmCompletion:
                       and file_path[2] == ":"):
                   file_path = file_path[1:]
               with Image.open(file_path) as image:
-                  return image.convert("RGB")
+                  return self._decoded_image(image)
       except ValueError:
           raise
       except Exception as exc:
@@ -3159,7 +3257,7 @@ class FastLLmCompletion:
           self._cleanup_temp_paths(media.temp_paths if "media" in locals() else [])
           return self.create_error_response(str(e))
 
-      request_id = f"msg_{shortuuid.random()}"
+      request_id = f"msg_{shortuuid.encode(uuid.uuid4())}"
       parser_tools, model_tools = self._convert_anthropic_tools(request.tools)
       parser_request = self._build_anthropic_parser_request(
           request, messages, parser_tools)
@@ -3169,7 +3267,7 @@ class FastLLmCompletion:
       temperature = request.temperature if request.temperature is not None else default_gen['temperature']
       do_sample, top_p, top_k, temperature = self._normalize_sampling_args(top_p, top_k, temperature)
       frequency_penalty = default_gen['repetition_penalty']
-      max_length = request.max_tokens if request.max_tokens else 32768
+      max_length = request.max_tokens or -1
 
       # Claude Code sends effort through Anthropic output_config. Resolve it
       # with the same model-specific rules as Chat Completions, and use the
@@ -3182,9 +3280,6 @@ class FastLLmCompletion:
           if thinking_effort is None:
               thinking_effort = self._resolve_deepseek_v41_reasoning_effort(
                   reasoning_request)
-          template_kwargs = self._resolve_chat_template_kwargs(
-              reasoning_request, self._resolve_qwen3_5_reasoning_effort(reasoning_request),
-              self._resolve_glm5_next_reasoning_effort(reasoning_request))
           enable_thinking = self.enable_thinking
           if reasoning_request.reasoning_effort is not None:
               enable_thinking = reasoning_request.reasoning_effort != "none"
@@ -3193,6 +3288,9 @@ class FastLLmCompletion:
               if thinking_type not in {"enabled", "adaptive", "disabled"}:
                   raise ValueError("thinking.type must be enabled, adaptive, or disabled")
               enable_thinking = thinking_type != "disabled"
+          template_kwargs = self._resolve_chat_template_kwargs(
+              reasoning_request, self._resolve_qwen3_5_reasoning_effort(reasoning_request),
+              self._resolve_glm5_next_reasoning_effort(reasoning_request), enable_thinking)
       except ValueError as error:
           self._cleanup_temp_paths(media.temp_paths)
           return self.create_error_response(str(error))
@@ -3206,49 +3304,31 @@ class FastLLmCompletion:
       model_images = media.images if media.images else None
       model_videos = media.videos if media.videos else None
 
-      def prepare_and_launch_text_request():
-          input_token_len = self._compute_multimodal_input_token_len(
-              messages,
-              enable_thinking = enable_thinking,
-              images = model_images,
-              videos = model_videos,
-              tools = model_tools,
-              thinking_effort = thinking_effort,
-              chat_template_kwargs = template_kwargs)
-          launch_kwargs = {
-              "max_length": max_length,
-              "min_length": 0,
-              "do_sample": do_sample,
-              "top_p": top_p,
-              "top_k": top_k,
-              "temperature": temperature,
-              "repeat_penalty": frequency_penalty,
-              "tools": model_tools,
-              "one_by_one": True,
-              "enable_thinking": enable_thinking,
-              "images": model_images,
-              "videos": model_videos,
-          }
-          if template_kwargs is not None:
-              launch_kwargs["chat_template_kwargs"] = template_kwargs
-          if self._is_kimi_k3_model():
-              launch_kwargs["thinking_effort"] = thinking_effort
-          elif (self._is_deepseek_v41_model()
-                and thinking_effort is not None):
-              launch_kwargs["thinking_effort"] = thinking_effort
-          if parser_request is not None:
-              self._attach_tool_call_constraint_if_supported(
-                  launch_kwargs, parser_request)
-          handle = self.model.launch_stream_response(
-              messages, **launch_kwargs)
-          return input_token_len, handle
+      launch_kwargs = {
+          "max_length": max_length,
+          "min_length": 0,
+          "do_sample": do_sample,
+          "top_p": top_p,
+          "top_k": top_k,
+          "temperature": temperature,
+          "repeat_penalty": frequency_penalty,
+          "tools": model_tools,
+          "one_by_one": True,
+          "enable_thinking": enable_thinking,
+          "images": model_images,
+          "videos": model_videos,
+      }
+      if template_kwargs is not None:
+          launch_kwargs["chat_template_kwargs"] = template_kwargs
+      if self._is_kimi_k3_model():
+          launch_kwargs["thinking_effort"] = thinking_effort
+      elif (self._is_deepseek_v41_model()
+            and thinking_effort is not None):
+          launch_kwargs["thinking_effort"] = thinking_effort
 
       try:
-          if not model_images and not model_videos:
-              input_token_len, handle = await self._prepare_text_request(
-                  prepare_and_launch_text_request)
-          else:
-              input_token_len, handle = prepare_and_launch_text_request()
+          input_token_len, handle = await self._launch_api_request(
+              messages, launch_kwargs, raw_request, parser_request)
       except (ValueError, TemplateError) as error:
           # Deterministic input/template failures must reach the SDK as a 400.
           # An uncaught exception becomes a 500, which Claude Code retries.
@@ -3265,7 +3345,7 @@ class FastLLmCompletion:
       result_generator = self._stream_response_handle_with_statistics(
           handle, response_statistics, request_id)
 
-      emit_reasoning_content = self._uses_tagged_reasoning_response(enable_thinking)
+      emit_reasoning_content = self._uses_tagged_reasoning_response(enable_thinking, template_kwargs)
       if request.stream:
           return (self.anthropic_message_stream_generator(
               request, raw_request, result_generator, request_id,
@@ -3402,7 +3482,7 @@ class FastLLmCompletion:
           elif not any(getattr(request, key) is not None for key in ("temperature", "top_p", "top_k")):
               do_sample = default_gen.get("do_sample", False)
 
-      max_length = request.max_tokens if request.max_tokens else 32768
+      max_length = request.max_tokens or -1
       min_length = request.min_tokens if request.min_tokens else 0
       stop_strings = self._normalize_stop_strings(request.stop)
       stop_token_ids = self._stop_token_ids_from_strings(stop_strings)
@@ -3426,7 +3506,7 @@ class FastLLmCompletion:
           return self.create_error_response(str(error))
       chat_template_kwargs = self._resolve_chat_template_kwargs(
           request, qwen3_5_reasoning_effort,
-          glm5_next_reasoning_effort)
+          glm5_next_reasoning_effort, enable_thinking)
       tool_choice = self._serialize_tool_choice(request.tool_choice)
 
       #logging.info(request)
@@ -3445,6 +3525,17 @@ class FastLLmCompletion:
       messages = self._apply_kimi_k3_required_tool_guidance(
           messages, tools, tool_choice)
       try:
+          if self._uses_inkling_messages():
+              # Inkling's template declares every supplied tool and has no
+              # tool_choice field. Limit declarations to the selected functions.
+              name = self._named_tool_choice(tool_choice)
+              if tool_choice == "none":
+                  tools = None
+                  request = request.model_copy(update={"tools": None})
+              elif name is not None:
+                  tools = [tool for tool in tools or [] if tool["function"]["name"] == name]
+                  if not tools:
+                      raise ValueError(f"tool_choice requests unknown function {name!r}")
           messages, tools = self._apply_dots_tool_choice(
               messages, tools, tool_choice)
           messages, tools = self._apply_qwen_xml_tool_choice(
@@ -3483,33 +3574,10 @@ class FastLLmCompletion:
           # llm.py forwards this to encoding_dsv41.encode_messages as
           # reasoning_effort.
           launch_kwargs["thinking_effort"] = thinking_effort
-      self._attach_tool_call_constraint_if_supported(
-          launch_kwargs, effective_request)
-
-      def prepare_and_launch_text_request():
-          # Token counting and launch both apply the chat template.  Keep them
-          # on one worker thread so llm.py can reuse the one-shot tokenization,
-          # while independent HTTP requests prepare concurrently instead of
-          # serializing the FastAPI event loop.
-          input_len = self._compute_multimodal_input_token_len(
-              messages,
-              enable_thinking = enable_thinking,
-              images = model_images,
-              videos = model_videos,
-              tools = tools,
-              thinking_effort = thinking_effort,
-              tool_choice = tool_choice,
-              chat_template_kwargs = chat_template_kwargs)
-          launched_handle = self.model.launch_stream_response(
-              messages, **launch_kwargs)
-          return input_len, launched_handle
 
       try:
-          if not model_images and not model_videos:
-              input_token_len, handle = await self._prepare_text_request(
-                  prepare_and_launch_text_request)
-          else:
-              input_token_len, handle = prepare_and_launch_text_request()
+          input_token_len, handle = await self._launch_api_request(
+              messages, launch_kwargs, raw_request, effective_request)
       except (ValueError, TemplateError) as error:
           # Invalid input must not trigger the client's HTTP 500 retry loop.
           return self.create_error_response(
@@ -3529,7 +3597,7 @@ class FastLLmCompletion:
       # --think 是用户显式指定"在输出前补 <think>\n 起始标签"的开关，
       # 严格按用户意愿执行，与 enable_thinking（是否进入思考模式）解耦。
       need_think_prefix = self.think
-      emit_reasoning_content = self._uses_tagged_reasoning_response(enable_thinking)
+      emit_reasoning_content = self._uses_tagged_reasoning_response(enable_thinking, chat_template_kwargs)
       # Streaming response
       if request.stream:
           stream = self.chat_completion_stream_generator(
@@ -3696,7 +3764,7 @@ class FastLLmCompletion:
       output_tokens = usage.completion_tokens or 0
 
       finish_reason = self._chat_finish_reason(
-          output_tokens, request.max_tokens or 32768, stopped_by_stop_string)
+          output_tokens, request.max_tokens, stopped_by_stop_string)
       tool_call_info = self._parse_non_stream_tool_calls(
           result, request, finish_reason=finish_reason)
       if isinstance(tool_call_info, ErrorResponse):
@@ -4050,13 +4118,11 @@ class FastLLmCompletion:
                     data = chunk.model_dump_json(exclude_unset=True)
                 yield f"data: {data}\n\n"
 
-        if (emit_reasoning_content
-                and reasoning_state.get("format") != "kimi_k3"
-                and reasoning_state.get("active")
-                and reasoning_state.get("buffer")):
+        tail = self._finish_reasoning_delta(reasoning_state)
+        if tail is not None:
             choice_data = ChatCompletionResponseStreamChoice(
                 index = 0,
-                delta = DeltaMessage(reasoning_content = reasoning_state["buffer"]),
+                delta = tail,
                 logprobs = None,
                 finish_reason = None)
             chunk = ChatCompletionStreamResponseWithUsage(
@@ -4073,7 +4139,7 @@ class FastLLmCompletion:
         usage = self._chat_usage(
             handle, response_statistics, input_token_len, completion_tokens)
         finish_reason = self._chat_finish_reason(
-            usage.completion_tokens or 0, request.max_tokens or 32768,
+            usage.completion_tokens or 0, request.max_tokens,
             stopped_by_stop_string)
         final_stream_error_data = None
         if request.tools and tool_call_parser:
@@ -4215,7 +4281,7 @@ class FastLLmCompletion:
           tool_call_info = self._parse_non_stream_tool_calls(
               result, parser_request,
               finish_reason=self._chat_finish_reason(
-                  usage.output_tokens, request.max_tokens or 32768))
+                  usage.output_tokens, request.max_tokens))
           if isinstance(tool_call_info, ErrorResponse):
               return tool_call_info
       else:
@@ -4258,20 +4324,30 @@ class FastLLmCompletion:
       thinking_block_index = None
       tool_blocks: Dict[int, Dict[str, Any]] = {}
       emitted_tool_use = False
+      if response_statistics is None:
+          response_statistics = {}
 
-      try:
+      def message_start():
+          # Keep prefill counts if a legacy stream releases the handle without
+          # a terminal snapshot. Its output count is still changing here.
+          statistics = response_statistics.copy()
+          usage = self._anthropic_usage(
+              handle, statistics, input_token_len, 0)
+          statistics.pop("output_tokens", None)
+          response_statistics.update(statistics)
+          usage.output_tokens = 0
           message = AnthropicMessageResponse(
               id = request_id,
               content = [],
               model = model_name,
               stop_reason = None,
               stop_sequence = None,
-              usage = AnthropicUsage(input_tokens = input_token_len,
-                                     output_tokens = 0),
+              usage = usage,
           )
-          yield self._create_anthropic_sse_event(
+          return self._create_anthropic_sse_event(
               "message_start", MessageStartEvent(message = message))
 
+      try:
           tool_parser = (
               self._create_function_call_parser(parser_request)
               if request.tools and parser_request is not None
@@ -4313,19 +4389,16 @@ class FastLLmCompletion:
               # A terminal native handle may be reused before we yield the
               # parser's last buffered call or the closing SSE events.
               self._release_conversation_handle(request_id, handle)
-              if (emit_reasoning_content
-                      and reasoning_state.get("format") != "kimi_k3"
-                      and reasoning_state.get("active")
-                      and reasoning_state.get("buffer")):
-                  yield DeltaMessage(reasoning_content=reasoning_state["buffer"])
-                  reasoning_state["buffer"] = ""
+              tail = self._finish_reasoning_delta(reasoning_state)
+              if tail is not None:
+                  yield tail
               if tool_parser is None:
                   return
               usage = self._anthropic_usage(
                   handle, response_statistics, input_token_len, completion_tokens)
               diagnostics = tool_parser.finalize_stream(
                   finish_reason=self._chat_finish_reason(
-                      usage.output_tokens, request.max_tokens or 32768))
+                      usage.output_tokens, request.max_tokens))
               if diagnostics:
                   raise ValueError("Invalid tool call: " +
                                    self._format_tool_call_diagnostics(diagnostics))
@@ -4336,7 +4409,11 @@ class FastLLmCompletion:
               yield DeltaMessage(content=parsed.content,
                                  tool_calls=parsed.valid_tool_calls)
 
+          started = False
           async for delta_message in parsed_deltas():
+              if not started:
+                  started = True
+                  yield message_start()
               if not delta_message:
                   continue
 
@@ -4433,10 +4510,8 @@ class FastLLmCompletion:
                                   partial_json = tool_delta.function.arguments),
                           ))
 
-          # Release the terminal handle before any closing SSE is yielded.  A
-          # client cancellation after message_delta/message_stop must not let
-          # the old BackgroundTask abort a newly recycled numeric handle.
-          self._release_conversation_handle(request_id, handle)
+          if not started:
+              yield message_start()
 
           if thinking_block_index is not None:
               yield self._create_anthropic_sse_event(

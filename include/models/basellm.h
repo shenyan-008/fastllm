@@ -33,11 +33,17 @@ using RuntimeResult = std::function<void(int index, const char* content)>;
 using RuntimeResultBatch = std::function<void(int index, std::vector <std::string> &contents)>;
 #endif
 
-namespace fastkv { struct Message; }
+namespace fastkv { struct Message; struct CacheSnapshot; class BufferPool; }
 
 namespace fastllm {
+    class CudaMemoryReservation;
     struct PDRuntime;
+    struct PDPrefillLimits {
+        int chunk, batchRequests, batchTokens, rankRequests, rankTokens;
+        int workspaceLimitMiB = 0;
+    };
     struct PDPending;
+    class PDReceiveState;
     using ChatMessages = std::vector <std::pair <std::string, std::string> >;
 
     enum ResponseContextError {
@@ -50,6 +56,31 @@ namespace fastllm {
 
     class basellm;
     class MimoToolVocabulary;
+    struct ResponseContext;
+
+    struct PDPrefillPagePlan {
+        ResponseContext *context = nullptr;
+        int end = 0;
+        struct Table { Data *cache; long long prefixGeneration; };
+        std::vector<Table> tables;
+        bool Valid(int past) const;
+        void Trim(int end);
+    };
+    using PDPrefillPageBuilder = std::function<void(const std::vector<std::vector<PDPrefillPagePlan *>> &, int)>;
+
+    // Owned by one attention group for a single PD admission pass.
+    // Anchors are hints only. QueryPrefix validates their generation under the pool lock.
+    struct PDResidentPrefixHints {
+        std::vector<int> tokens;
+        std::map<PagedCacheManager *, PagedPrefixMatch> matches;
+    };
+
+    // GPU work for one admitted resident hit. The PD scheduler drains these
+    // jobs by owner before any request can enter its first forward.
+    struct PDResidentRestore {
+        std::function<void(const std::function<void(int)> &)> runRanks;
+        std::function<void()> work;
+    };
 
     struct PrefillPrefixPreview {
         // Query identity is checked once per request/pass, not once per layer.
@@ -59,6 +90,7 @@ namespace fastllm {
         std::map<PagedCacheManager *, PagedPrefixMatch> matches;
         PagedPrefixPath budgetPath;
         std::shared_ptr<void> modelState; // metadata only; never owns KV or checkpoints
+        PDResidentRestore *restore = nullptr; // borrowed only during RestorePDResidentPrefix
         void Reset(const std::vector<int> &input) {
             if (tokens != input) {
                 tokens = input;
@@ -174,6 +206,11 @@ namespace fastllm {
         std::atomic<bool> cancelled{false};
     };
 
+    struct RequestMetadata {
+        // Routing hint only; never substitutes for exact prefix validation.
+        std::string sessionKey;
+    };
+
     struct ResponseContext {
         // Integer handle is the native request correlation id used by the
         // scheduler logs.  Python adds its public request id to the same
@@ -182,10 +219,27 @@ namespace fastllm {
         // A-3 owner identity: created once per request, shared with every page
         // this request records, and held by save jobs until they terminate.
         std::shared_ptr<PagedPageOwnerLease> pagedPageOwnerLease;
+        RequestMetadata requestMetadata;
+        int pdPrefillGroup = -1; // Set only for a session admitted on a P replica.
+        // Admission covers retained KV, not just pending transport/forward.
+        // Declare before pdPending and pastKeyValues so their resources are
+        // destroyed before returning slot/token credits to another request.
+        std::shared_ptr<void> pdAdmission;
         std::shared_ptr<PDPending> pdPending;
+        // A committed handoff retains its PD marker and leases for the request
+        // lifetime, but no longer blocks decoding. Read under the context lock.
+        bool HasPendingPD() const;
+        int PDTransferLength() const;
+        // An admitted transfer can progress independently of the model thread.
+        // A ready result must return to the scheduler for atomic state import.
+        bool IsPDTransferPending() const;
+        bool NeedsPDSubmission() const;
         uint64_t generation = 0; // Distinguish a reused handle while a consumer waits.
         std::unique_ptr<PrefillPrefixPreview> prefillPreview;
         PrefillBatchPolicy::Clock::time_point queuedAt = PrefillBatchPolicy::Clock::now();
+        // Consumed tokens in currentTokens while yielding between prefill chunks.
+        int prefillOffset = 0;
+        PrefillBatchPolicy::Clock::time_point prefillQueuedAt = queuedAt;
         bool isEnding = false; // 代表这个请求已经处理完成了，不需要再forward了，但生成的token可能还没有被fetch
         std::shared_ptr<std::atomic<bool>> persistentWriteFailed;
         std::atomic<int> persistentCheckpointState{0};
@@ -197,6 +251,9 @@ namespace fastllm {
         uint64_t persistentCheckpointGeneration = 0;
         int persistentCheckpointLength = 0;
         bool schedulerSlotReleased = false;
+        // Rebuild model state from allTokens after KV pressure. Client output and sampler state stay live.
+        bool replayingKV = false;
+        bool NeedsPrefill() const { return curTokens == 0 || replayingKV; }
         std::atomic<bool> isAbort{false}; // 代表这个请求被中断了，也就是说不会再有人来fetch它了，那么推理完之后就可以删除这个请求了
         
         std::vector <int> allTokens;
@@ -267,12 +324,15 @@ namespace fastllm {
         double progressSsdRestoreTokensS = 0.0;
         double progressVisionSsdMiBS = 0.0;
         std::vector<PrefixCacheObservationSegment> cacheSegments;
+        int originalCachedInputTokens = -1; // Preserve client accounting across KV replay.
+        int pdCachedInputTokens = -1; // Usage reported by P, independent of D's local prefix.
 
         ~ResponseContext();
 
         void Init(int blocks, DataType dataType, DataType kvCacheDataType);
         void TryRecord(basellm *model);
         void TryRecordPagedCache(basellm *model);
+        void PublishPagedCacheTables(basellm *model);
     };
 
     void RecordRequestNativeCommit(ResponseContext *context, bool prompt);
@@ -289,6 +349,12 @@ namespace fastllm {
         std::map <int, ResponseContext*> dicts;
         int nextHandle = 0;
         uint64_t nextGeneration = 0;
+
+        // Read under the model's dictLocker. The size detects removals and
+        // the generation detects insertions, even when the size is unchanged.
+        std::pair<uint64_t, size_t> MembershipStamp() const {
+            return {nextGeneration, dicts.size()};
+        }
 
         int CreateHandle();
 
@@ -616,13 +682,37 @@ namespace fastllm {
 
         virtual int LaunchResponseTokens(const std::vector <int> &inputTokens,
                                          const GenerationConfig &generationConfig = GenerationConfig(),
-                                         const std::map <std::string, std::vector <Data*> > &multimodalInput = {}); // 启动一个response任务，返回分配的handleId
+                                         const std::map <std::string, std::vector <Data*> > &multimodalInput = {},
+                                         const RequestMetadata &metadata = {}); // 启动一个response任务，返回分配的handleId
         
         // A speculative forward may have already verified more than one token.
         // Publish these through the normal per-token stop/grammar/history path
         // before the next scheduling turn. Ordinary models have no pending block.
         virtual bool PopPendingResponseToken(ResponseContext *context, int previousToken,
                                               int &token) { return false; }
+
+        // Submit may overlap the next GPU step with collection of the prior
+        // token. A false submission must leave model/cache state untouched.
+        struct DecodePipeline {
+            virtual ~DecodePipeline() = default;
+            virtual bool Submit(int outputSlot, int inputSlot = -1) = 0;
+            virtual std::vector<int> Collect(int slot) = 0;
+            virtual void Drain() = 0;
+            // True once the last submitted model work that can read these
+            // rows' KV has finished. Other rows may still be sampling.
+            virtual bool WaitForRetiringRows(const std::vector<int> &) { return false; }
+            virtual bool CanPreparePDReceive() const { return false; }
+        };
+        virtual bool SupportsDecodePipeline() const { return false; }
+        // Adapters opting in must drain before cache snapshots or publication.
+        virtual bool SupportsDecodePipelineHistory() const { return false; }
+        virtual std::unique_ptr<DecodePipeline> CreateDecodePipeline(
+            const std::vector<ResponseContext *> &) { return nullptr; }
+        bool RunDecodePipeline(std::unique_lock<std::mutex> &dictLock, int batchLimit, int totalLimit,
+                               long long *generatedTokens = nullptr,
+                               std::chrono::system_clock::time_point *lastRecordTime = nullptr,
+                               const std::set<int> *admittedPD = nullptr,
+                               const std::set<int> *waitingPD = nullptr);
 
         virtual bool CanFetchResponse(int handleId); // 判断当前是否能fetch到，用于异步操作
 
@@ -640,6 +730,19 @@ namespace fastllm {
         // handle. Counters are -1 if the context no longer exists.
         int FetchResponseTokensBatch(int handleId, int *output,
                                      int maxTokens, int *statistics);
+
+        // Cross-request output drain. Each record contains seven ints:
+        // {request index, token offset, token count, status, cached, missed, generated}.
+        // status is 0 while running, or the same negative terminal code as FetchResponseTokensBatch.
+        // A terminal record may also contain the last tokens. Callers retain no context pointers.
+        uint64_t GetResponseGeneration(int handleId);
+        void AbortResponse(int handleId, uint64_t generation);
+        int FetchResponses(const int *handles, const uint64_t *generations, int requests,
+                           int maxTokensPerRequest, int *tokens, int tokenCapacity,
+                           int *records, int recordCapacity, int timeoutMs, uint64_t &version);
+        // Output/control notifications are separate from the legacy scheduler CV.
+        void WakeResponseOutput();
+        void NotifyResponseReady();
 
         virtual int FetchResponseLogits(int handleId, std::vector <float> &logits); // 获取指定handle的输出Logits
 
@@ -759,7 +862,16 @@ namespace fastllm {
         virtual void TryRecordResponseContext(ResponseContext *context);
 
         virtual PagedCacheManager* GetPagedKVCacheManager(int layerIndex, bool isKey) const;
+        // Physical admission domain for one request. TP models share a domain;
+        // attention DP models select the request's owning group.
+        virtual PagedCacheManager *GetPagedKVCacheBudgetManager(const ResponseContext *) const {
+            return GetPagedKVCacheManager(kvCacheId, true);
+        }
         virtual std::vector<std::pair<int, PagedCacheManager*> > GetPagedKVCacheManagers(int layerIndex, bool isKey) const;
+        virtual std::vector<std::pair<int, PagedCacheManager *>> GetPagedKVCacheManagersForRequest(
+                int layer, bool key, const ResponseContext *) const {
+            return GetPagedKVCacheManagers(layer, key);
+        }
         virtual bool TryRecordPagedPrefixCacheExtra(ResponseContext *context);
         virtual void RecordPagedPrefixProducerEvents();
         virtual int QueryPagedPrefixCacheExtra(ResponseContext *context, int maxCachedLen) const;
@@ -835,6 +947,18 @@ namespace fastllm {
         // another request. Output queues remain available to slow consumers.
         virtual void OnResponseContextFinished(ResponseContext *context) {}
 
+        // On a miss, requery is set if staging may have recycled pages in the GPU preview.
+        virtual bool TryRestoreHostPrefix(ResponseContext &, int gpuTokens, bool &requery) { return false; }
+
+        // Check admission before touching cached state; reserve only for a selected request.
+        virtual bool CanAdmitResponseContext(const ResponseContext *) const { return true; }
+        // Only adapters that can detach all private KV/SWA without resetting sampling identity may opt in.
+        virtual bool SupportsKVReplay() const { return false; }
+        virtual void ReleaseKVForReplay(ResponseContext *context);
+        bool SetKVAdmissionReserve(int tokens);
+        int GetKVAdmissionWindow() const;
+        virtual bool TryAdmitResponseContext(ResponseContext *context) { return true; }
+
         virtual bool UseGenericHistoryCache() const { return true; }
 
         virtual std::string MakeInput(const std::string &history, int round, const std::string &input) = 0; // 根据历史信息和当前输入生成prompt
@@ -864,6 +988,22 @@ namespace fastllm {
         // target preserves the existing scheduler, and zero wait batches only
         // requests already queued. Unsupported models keep their old policy.
         virtual bool SupportsPrefillBatching() const { return false; }
+        // A negative key or unequal keys keep the ordinary scheduler for this pass.
+        virtual int GetPrefillBatchKey(const ResponseContext &, int chunkSize) const { return 0; }
+        // Stable attention owner while queued; cache ownership is not migrated
+        // by the scheduler. Models without DP keep the single FIFO group.
+        virtual int GetPrefillBatchGroup(const ResponseContext *) const { return 0; }
+        virtual int GetPrefillBatchGroups() const { return 1; }
+        // Models resolve resident/session affinity, then bind KV to this group.
+        // The allocator itself owns no request, cache, or device resources.
+        PrefillDPAllocator prefillDPAllocator;
+        int AllocatePrefillGroup(int affinity = -1) {
+            return prefillDPAllocator.Assign(GetPrefillBatchGroups(), affinity);
+        }
+        // Requires absolute text positions and suppression of intermediate sampling.
+        virtual bool SupportsChunkedPrefillScheduling() const { return false; }
+        bool SetPrefillScheduling(bool balanceDP, int adaptiveRequests, bool chunked,
+                                  int chunkWaitMs, int fairnessMs);
         bool SetPrefillBatching(int targetTokens, int maxWaitMs, int targetRequests = 0,
                                int maxRequests = 0, int minDecodeRequests = 0);
         virtual int PreviewPagedPrefixCacheExtra(ResponseContext *context, int length,
@@ -956,13 +1096,65 @@ namespace fastllm {
 
         ResponseContextDict responseContextDict;
 
+        PDPrefillLimits GetPDPrefillLimits(const json11::Json &config);
+        virtual void PlanPDPrefillMemory(const PDPrefillLimits &) {}
+        virtual std::vector<std::shared_ptr<CudaMemoryReservation>> ActivatePDPrefillMemory(const PDPrefillLimits &) { return {}; }
+
+        // Empty selects the full external draft checkpoint.
+        virtual std::set<std::string> PDDraftContextWeightNames() const { return {}; }
         void ConfigurePD(const json11::Json &config);
         void StopPD();
         bool IsPDDecode() const;
         void BeginPD(ResponseContext *context);
         bool PollPD(ResponseContext *context);
+        void FlushPDAnnouncements();
+        bool ReapPDReceivers();
+        bool PollPendingPD(ResponseContext *context, int maxTotalLens);
+        bool CommitGeneratedToken(ResponseContext &context, int token, int maxTotalLens);
+        // Submit an unstarted transfer under dictLocker and forwardLocker.
+        // PollPD imports its result before admission to decode.
+        void PreparePendingPD(ResponseContext *context);
         virtual std::string PDLayout() const;
+        // Optional wire schema offered to receivers with a different placement.
+        // Native caches stay in their original layout.
+        virtual std::string PDAlternateLayout() const { return {}; }
+        virtual fastkv::Message PDAlternateState(const fastkv::Message &state) const;
+        virtual bool SupportsPDFirstToken() const { return false; }
+        virtual bool SupportsPDKvMemDecode() const { return false; }
+        virtual std::shared_ptr<PDReceiveState> PreparePDReceive(ResponseContext &context) { return {}; }
+        virtual std::vector<int> PDDevices() const;
+        // Wire ranks are relative to this request's state group, not the whole
+        // instance. Return an immutable device map before transfer submission.
+        virtual std::vector<int> PDRequestDevices(const ResponseContext &) const { return PDDevices(); }
+        virtual int PDGroupCount() const { return 1; }
+        virtual int PDRequestGroup(const ResponseContext &) const { return 0; }
+        // Called on the model lane before admission. Never migrate live KV.
+        virtual bool SelectPDRequestGroup(ResponseContext &context, const std::vector<size_t> &available,
+                                          size_t required) {
+            return available.at(PDRequestGroup(context)) >= required;
+        }
+        virtual bool HasPDResidentPrefixCache() const { return false; }
+        // Opt in only if the completed request's FULL descriptors and cache
+        // hooks are safe for a CPU publication worker until packing starts.
+        void RunWithPDPrefillLookahead(const std::function<void()> &forward, const PDPrefillPageBuilder &build,
+                                       bool independentFullPublication = false);
+        int RestorePDResidentPrefix(ResponseContext *context);
+        int RestorePDResidentPrefix(ResponseContext *context, int *fullMatch);
+        int RestorePDResidentPrefix(ResponseContext *context, int *fullMatch, PDResidentPrefixHints *hints);
+        int PDBranchCheckpointEnd(const Data &key) const;
+        // Metadata-only routing hint; does not pin pages or restore GPU state.
+        int PreviewPDResidentPrefix(const std::vector<int> &tokens);
+        int PreviewPDResidentPrefix(const std::vector<int> &tokens, int group);
+        fastkv::BufferPool *PDExportPool() const;
         virtual fastkv::Message ExportPDState(ResponseContext &context);
+        // Called on the model lane after forward. An opt-in adapter fences the
+        // producer and returns a retryable pack operation for the export lane.
+        // The adapter must support DescribePDCache on that lane and terminal
+        // release of its page/window leases before model-lane removal.
+        virtual std::function<fastkv::Message()> PreparePDExport(ResponseContext &) { return {}; }
+        virtual void ReleasePDExportSources(ResponseContext &) {}
+        // Opaque immutable regions; policy, storage and transfers belong to FastKV.
+        virtual fastkv::CacheSnapshot DescribePDCache(ResponseContext &context, const fastkv::Message &state);
         virtual void ImportPDState(ResponseContext &context, const fastkv::Message &state);
         std::shared_ptr<PDRuntime> pdRuntime;
 
@@ -973,6 +1165,9 @@ namespace fastllm {
         std::thread *mainLoop = nullptr;
         std::mutex mainLoopLocker, dictLocker, forwardLocker;
         std::condition_variable dictCV;
+        std::mutex responseOutputMutex;
+        std::condition_variable responseOutputCV;
+        uint64_t responseOutputVersion = 0;
 
         std::map <std::string, int> deviceMap;
         std::map <std::string, int> moeDeviceMap;
@@ -1033,9 +1228,12 @@ namespace fastllm {
         // 分块 prefill 的切片大小（首块与后续块相同）；-1 表示使用模型默认
         int chunkedPrefillSize = -1;
         PrefillBatchPolicy prefillBatchPolicy;
+        PrefillSchedulingOptions prefillScheduling;
+        int kvAdmissionReserve = -1; // Unset selects the default window on replay-capable deployments.
 
         // 由调度器在 long-prefill 的非末切片前向期间设置。支持该优化的
         // 模型可据此只更新 KV/线性状态，省去不会被消费的 lm_head 和采样。
+        bool pdPrefillOnly = false; // Dedicated P role, known before KV pool sizing.
         bool isIntermediateChunkedPrefill = false;
 
         int defaultChunkedPrefillSize = 8192;
@@ -1047,6 +1245,10 @@ namespace fastllm {
 
         // Paged models may try resident pages before restoring a host archive.
         virtual bool DeferHistoryCacheRestore() const { return false; }
+
+        // Opt in only if routed gate/up/down sources can retire before a load
+        // callback, and execution consumes the registered host layout.
+        virtual bool SupportsDirectHostMoeImport(bool /*unbound*/) const { return false; }
     };
 }
 

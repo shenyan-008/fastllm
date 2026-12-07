@@ -13,6 +13,11 @@ import shlex
 import subprocess
 import sys
 
+if __package__:
+    from .util import prefix_cache_budget
+else:
+    from util import prefix_cache_budget
+
 
 def add_router_args(parser):
     parser.add_argument('action', choices=('render', 'start', 'status', 'stop', 'serve'))
@@ -30,6 +35,9 @@ def load_config(path):
     peers = [group['endpoint'] for group in config['prefill']]
     if len(set(peers)) != len(peers):
         raise ValueError('Prefill endpoints must be unique')
+    if any(type(node.get('max_inflight', 64)) is not int or node.get('max_inflight', 64) <= 0
+           for node in config['decode']):
+        raise ValueError('max_inflight must be a positive integer')
     names = set()
     transport = config.get('transport', {'type': 'tcp'})
     if transport.get('type', 'tcp') not in ('tcp', 'rdma', 'auto'):
@@ -52,12 +60,50 @@ def load_config(path):
             pd = {'role': role, 'model_id': config['model_id'],
                   'transport': transport.get('type', 'tcp'),
                   'rdma_devices': group.get('rdma_devices', transport.get('rdma_devices', [])),
-                  'max_inflight_bytes': transport.get('max_inflight_bytes', 8 << 30)}
+                  'max_inflight_bytes': group.get('max_inflight_bytes', transport.get('max_inflight_bytes', 8 << 30))}
+            limit = pd['max_inflight_bytes']
+            if type(limit) is not int or not 1 << 20 <= limit <= 1 << 40:
+                raise ValueError('max_inflight_bytes must be an integer in [1 MiB, 1 TiB]')
+            workers = group.get('transfer_workers', transport.get('transfer_workers'))
+            if workers is not None:
+                if type(workers) is not int or not 1 <= workers <= 64:
+                    raise ValueError('transfer_workers must be an integer in [1, 64]')
+                pd['transfer_workers'] = workers
+            if role == 'decode' and 'max_workspace_mib_per_rank' in group:
+                raise ValueError('max_workspace_mib_per_rank is only valid for prefill')
             if role == 'prefill':
+                pd['queue_depth'] = max(1, sum(node.get('max_inflight', 64) for node in config['decode']
+                    if group['endpoint'] in node.get('prefill', peers)))
                 pd['listen'] = group.get('listen', group['endpoint'])
                 pd['chunk_tokens'] = group.get('chunk_tokens', 2048)
-                pd['cache_bytes'] = group.get('cache_bytes', 1 << 30)
+                for key in ('max_requests_per_rank', 'max_new_tokens_per_rank', 'max_workspace_mib_per_rank'):
+                    if key in group:
+                        if type(group[key]) is not int or not 1 <= group[key] <= 2147483647:
+                            raise ValueError(f'{key} must be a positive 32-bit integer')
+                        pd[key] = group[key]
+                total = group.get('cache_bytes')
+                pd['cache_bytes'] = 0 if total is None else total
+                kv, swa = group.get('cache_kv_bytes'), group.get('cache_swa_bytes')
+                effective = prefix_cache_budget(pd['cache_bytes'], kv, swa)
+                if max(effective, pd['cache_bytes']) > 1 << 40:
+                    raise ValueError('L2 cache budget exceeds 1 TiB')
+                if kv is not None:
+                    pd['cache_kv_bytes'] = kv
+                if swa is not None:
+                    pd['cache_swa_bytes'] = swa
+                if 'cache_pinned_bytes' in group:
+                    pinned = group['cache_pinned_bytes']
+                    if type(pinned) is not int or not 0 <= pinned <= effective:
+                        raise ValueError('cache_pinned_bytes must be an integer within the L2 cache budget')
+                    pd['cache_pinned_bytes'] = pinned
+                if 'cache_workers' in group:
+                    if type(group['cache_workers']) is not int or not 1 <= group['cache_workers'] <= 64:
+                        raise ValueError('cache_workers must be an integer in [1, 64]')
+                    pd['cache_workers'] = group['cache_workers']
+                if 'device_cache_bytes' in group:
+                    pd['device_cache_bytes'] = group['device_cache_bytes']
             else:
+                pd['queue_depth'] = group.get('max_inflight', 64)
                 pd['prefill'] = group.get('prefill', peers)
                 if not pd['prefill'] or not set(pd['prefill']).issubset(peers):
                     raise ValueError('Decode prefill endpoints must name configured prefill groups')
@@ -80,8 +126,6 @@ def load_config(path):
     # Reuse the tested HTTP streaming, cancellation and bounded queue code.
     config['replicas'] = [{'name': node['name'], 'url': node['url'], 'max_inflight': node.get('max_inflight', 64)}
                           for node in config['decode']]
-    if any(type(node['max_inflight']) is not int or node['max_inflight'] <= 0 for node in config['replicas']):
-        raise ValueError('max_inflight must be a positive integer')
     return config
 
 
@@ -108,10 +152,10 @@ def create_router(config, directory):
             self.prefill_health = dict(await asyncio.gather(*(check(n) for n in config['prefill'])))
             for index, node in enumerate(config['decode']):
                 peers = node.get('prefill', self.prefill_health)
-                # Native scheduling rotates through this static set. Until
-                # membership changes are supported, every assigned P must be
-                # ready before this D group can safely accept new requests.
-                self.healthy[index] &= all(self.prefill_health[peer] for peer in peers)
+                # Native routing probes the assigned peers and excludes failed
+                # probes. A live alternative can rebuild a failed owner's
+                # prefix; one unavailable producer must not remove every D.
+                self.healthy[index] &= any(self.prefill_health[peer] for peer in peers)
 
         async def health(self, request):
             ready = all(self.healthy)

@@ -12,6 +12,9 @@
 std::vector <long long> FastllmCudaGetFreeSizes();
 std::vector <long long> FastllmCudaGetTotalSizes();
 
+struct FastllmNaiveRopeCacheRow;
+struct FastllmMoePreparedInput;
+
 #ifdef  __cplusplus
 extern "C" {
 #endif
@@ -54,15 +57,26 @@ bool FastllmCudaCustomAllReduceInit(const std::vector<int>& devices);
 // Disable the published policy, drain the old device group and release all
 // group-owned signal, scratch and pointer-registration allocations.
 void FastllmCudaCustomAllReduceReset();
+bool FastllmCudaCustomReduceOwnerBF16(void *data, int count, int owner, int device);
 bool FastllmCudaCustomAllReduce(void* data, void* dest, int count,
                                 int dataType, int deviceId);
 // In-place unsigned maximum of one 8-byte value. Call on every active rank.
 // Alignment/capture-registration misses are rejected collectively before launch.
+bool FastllmCudaCustomMarkovWinner(void *value, int device, int *tokens, const void *embed, float *context);
+bool FastllmCudaCustomMarkovWinners(void *values, int device, int *tokens, const void *embed,
+                                     float *context, int batch, int steps);
 bool FastllmCudaCustomScalarMaxUint64(void *value, int deviceId);
 // Optional bounded host spin for dedicated decode submission cores. The
 // pointer registration and collective fallback checks remain unchanged.
 bool FastllmCudaCustomAllReduceWithSpin(void* data, void* dest, int count,
                                       int dataType, int deviceId, int hostSpinMicroseconds);
+// Combine local BF16 expert slots and the rank-ordered TP sum, reusing consumed slot storage.
+struct FastllmMxfp8Activation;
+bool FastllmCudaCustomAllReduceExpertRowsNorm(void *partials, const int32_t *ids, void *output,
+        int rows, int hidden, int topk, int deviceId, void *residual, const float *weight, void *normed, float eps,
+        const FastllmMxfp8Activation &next, void *feature, int featureStride);
+bool FastllmCudaCustomAllReduceExpertRows(void *partials, const int32_t *ids, void *output,
+        int rows, int hidden, int topk, int deviceId);
 // Reduce a block with the rank-ordered FP32 arithmetic selected for one row.
 // Uses the single-row enable policy; large blocks are split on complete rows.
 // All chunks are registered collectively before any output is modified.
@@ -71,9 +85,87 @@ bool FastllmCudaCustomAllReduceRows(void* data, void* dest, int count,
                                     int rowElements, int dataType, int deviceId);
 // Hopper BF16 decode: allreduce(data), BF16 residual addition and Kimi-style
 // RMSNorm (BF16 normalization followed by FP32 affine and BF16 output).
+// SM103 TP8 attention output for 1–8 flattened rows, enabled by default. Borrows BF16
+// row-major weights. The initialized group must support cooperative launch
+// and peer access; unsupported inputs return false collectively before writes.
+// Eight rows reuse ordinary GEMM and its mutable auxiliary caches; capture
+// requires eager preparation of that path and all destination buffers.
+bool FastllmCudaSwaOutputAddRMSNorm(const fastllm::Data &input,
+    fastllm::Data &weight, fastllm::Data &projected,
+    fastllm::Data &hidden, const fastllm::Data &normWeight,
+    fastllm::Data &normed, float eps, int deviceId,
+    const fastllm::Data *routerWeight = nullptr, fastllm::Data *router = nullptr,
+    bool orderedProjection = false);
+// Explicitly allowing MMA permits FP32 projection reassociation for 2–8 rows
+// and fuses projection with TP. orderedProjection takes precedence. Unsupported
+// MMA resources retain the original path; all ranks must follow the same call order.
+bool FastllmCudaSwaOutputAddRMSNormWithProjection(const fastllm::Data &input,
+    fastllm::Data &weight, fastllm::Data &projected,
+    fastllm::Data &hidden, const fastllm::Data &normWeight,
+    fastllm::Data &normed, float eps, int deviceId,
+    const fastllm::Data *routerWeight, fastllm::Data *router,
+    bool orderedProjection, bool allowMmaProjection);
+// Optional prepared FP8 activation output; unsupported inputs reject before writes.
+bool FastllmCudaSwaOutputAddRMSNormPrepared(const fastllm::Data &input,
+    fastllm::Data &weight, fastllm::Data &projected,
+    fastllm::Data &hidden, const fastllm::Data &normWeight,
+    fastllm::Data &normed, float eps, int deviceId,
+    const fastllm::Data *routerWeight, fastllm::Data *router,
+    bool orderedProjection, bool allowMmaProjection,
+    const FastllmMoePreparedInput *prepared);
+
+// SM103 TP8, one decode row. The group-wide capability is decided at startup.
+// The complete call rejects unsupported input collectively before any writes.
+struct FastllmSwaLayerConfig {
+    int heads, kvHeads, headDim, valueDim, rotaryDim, window;
+    float eps, theta, valueScale;
+};
+bool FastllmCudaSwaLayerSupported(int deviceId);
+bool FastllmCudaSwaLayer(const fastllm::Data &branch, fastllm::Data &hidden,
+    const fastllm::Data &inputNorm, const fastllm::Data &qkvWeight,
+    const fastllm::Data &qkvBias, const fastllm::Data &oWeight,
+    const fastllm::Data &postNorm, const fastllm::Data &routerWeight,
+    const fastllm::Data &sink, const fastllm::Data &position,
+    const fastllm::Data &live, const fastllm::Data &key, const fastllm::Data &value,
+    const void *const *cache, fastllm::Data &q, fastllm::Data &attn,
+    fastllm::Data &projected, fastllm::Data &normed, fastllm::Data &router,
+    FastllmSwaLayerConfig config, int deviceId);
+// SM103 TP8 verification, 1–64 flattened query rows with private candidate
+// offsets 0..7. Uses existing row-major weights and output-state storage.
+// All ranks reject together before writes when any input is unsupported.
+// feature, when provided, receives BF16(hidden + branch) before attention;
+// callers prepare it during startup. routerWeight/router are optional as a pair.
+bool FastllmCudaSwaPreparedRouterSupported(int deviceId, bool routed = false, int rows = 8);
+bool FastllmCudaSwaVerifyLayerSupported(int deviceId, int rows);
+bool FastllmCudaSwaVerifyLayer(const fastllm::Data &branch, fastllm::Data &hidden,
+    const fastllm::Data &inputNorm, const fastllm::Data &qkvWeight,
+    const fastllm::Data &qkvBias, const fastllm::Data &oWeight,
+    const fastllm::Data &postNorm, const fastllm::Data &sink,
+    const fastllm::Data &position, const fastllm::Data &live,
+    const std::vector<FastllmNaiveRopeCacheRow> &caches,
+    fastllm::Data &q, fastllm::Data &attn, fastllm::Data &projected,
+    fastllm::Data &normed, fastllm::Data *feature,
+    const fastllm::Data *routerWeight, fastllm::Data *router,
+    FastllmSwaLayerConfig config, int deviceId);
+// Optional prepared FP8 activation output; unsupported inputs reject before writes.
+bool FastllmCudaSwaVerifyLayerPrepared(const fastllm::Data &branch, fastllm::Data &hidden,
+    const fastllm::Data &inputNorm, const fastllm::Data &qkvWeight,
+    const fastllm::Data &qkvBias, const fastllm::Data &oWeight,
+    const fastllm::Data &postNorm, const fastllm::Data &sink,
+    const fastllm::Data &position, const fastllm::Data &live,
+    const std::vector<FastllmNaiveRopeCacheRow> &caches,
+    fastllm::Data &q, fastllm::Data &attn, fastllm::Data &projected,
+    fastllm::Data &normed, fastllm::Data *feature,
+    const fastllm::Data *routerWeight, fastllm::Data *router,
+    FastllmSwaLayerConfig config, int deviceId,
+    const FastllmMoePreparedInput *prepared);
+// Paged eight-row expert TP reduce publishes a programmatic launch signal.
+decltype(FastllmCudaSwaVerifyLayerPrepared) FastllmCudaSwaVerifyLayerAfterExpertReduce;
 // Reads data without materializing its full reduction, updates residual, and
 // writes output. The three tensors must not overlap. Unsupported inputs or a
 // disabled custom collective return false before launching any work.
+bool FastllmCudaDraftReduceAddNorm7(void *data, void *residual, const float *weight,
+    void *output, float eps, int deviceId);
 bool FastllmCudaCustomAllReduceAddRMSNorm(void *data, void *residual,
     const float *weight, void *output, int count, int channels,
     float eps, int dataType, int deviceId);
@@ -86,7 +178,8 @@ bool FastllmCudaCustomAllGatherRows(void* data, int count,
 // Returns false before launching work on unsupported shapes/topologies.
 bool FastllmCudaCustomAllReduceAndGather(void *routed, void *dest,
     void *shared, int count, int deviceId);
-// Hopper BF16, width 4096: consume equal row shards directly, add to residual,
+// Hopper BF16, width 4096: rank r owns rows [floor(N*r/R), floor(N*(r+1)/R)).
+// Consume those possibly unequal shards directly, add to residual,
 // and apply Kimi-style RMSNorm without materializing the gathered tensor.
 // data stays unchanged; data/residual/output must be disjoint. False leaves
 // tensors untouched so the ordinary gather and norm remain the fallback.
@@ -126,6 +219,9 @@ void FastllmNcclAllReduceNoCustomWithSpin(void* data, void* dest, int count, int
                                        int deviceId, int hostSpinMicroseconds);
 // Requires an initialized TP communicator and matching submissions on every rank.
 bool FastllmNcclAllGather(const void* data, void* dest, int count, int dataType, int deviceId);
+// Variable counts in communicator-rank order, identical on every rank. Each
+// source already occupies its final slice in data; zero-row ranks participate.
+bool FastllmNcclAllGatherVInplace(void *data, const std::vector<int> &counts, int dataType, int deviceId);
 // count is the number of output elements per rank. As with AllGather, the
 // caller coordinates matching submissions on the initialized communicator.
 bool FastllmNcclReduceScatter(const void* data, void* dest, int count, int dataType, int deviceId);
@@ -179,6 +275,19 @@ bool FastllmMultiCudaMatMul(const fastllm::Data &input, fastllm::Data &weight, c
 struct FastllmCudaV41AttentionRequest;
 
 namespace fastllm {
+#ifndef USE_ROCM
+    // Mark temporary operands on the worker that submits the collective.
+    class TransientAllReduceInputs {
+    public:
+        explicit TransientAllReduceInputs(bool enabled);
+        ~TransientAllReduceInputs();
+        TransientAllReduceInputs(const TransientAllReduceInputs &) = delete;
+        TransientAllReduceInputs &operator=(const TransientAllReduceInputs &) = delete;
+    private:
+        bool previous;
+    };
+#endif
+
     // Upload a compact CPU activation once, then broadcast it to TP ranks.
     // Unsupported layouts/devices return false before changing the input.
     bool MultiCudaBroadcastCpuActivation(Data &input, const std::vector<int> &devices);

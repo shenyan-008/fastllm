@@ -6,6 +6,7 @@
 
 #include "fastllm.h"
 #include "utils/inference_trace.h"
+#include "exl3.h"
 #include "kvmem.h"
 
 #include "utils/load_stage_timing.h"
@@ -54,6 +55,7 @@
 
 #ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-sampling.h"
 #include "fastllm-multicuda.cuh"
 #endif
 
@@ -141,7 +143,8 @@ namespace fastllm {
                 // TP NVFP4 sources are retired after each layer is repacked.
                 bool transientExpert = data.dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED &&
                     (data.tpLinearType == TP_LINEAR_ROW || data.tpLinearType == TP_LINEAR_COLUMN);
-                return FastllmCudaMallocModelWeightGrouped(bytes, data.name, transientExpert);
+                return FastllmCudaMallocModelWeightGrouped(bytes, data.name,
+                    transientExpert || data.cudaRepackSource, data.cudaRepackSource);
             }
             if (data.directMemory) {
                 // 与下面走 FastllmCudaDirectMalloc 的分支条件严格一致：compact NVFP4
@@ -645,6 +648,7 @@ namespace fastllm {
         {DataType::NVFP4_BLOCK_16_E8M0, {"nvfp4_block_16_e8m0"}},
         {DataType::NVFP4_BLOCK_16_E4M3, {"nvfp4_block_16_e4m3"}},
         {DataType::INT4_GROUP32, {"int4_group32"}},
+        {DataType::EXL3, {"exl3"}},
         {DataType::NVFP4_BLOCK_32_E8M0, {"nvfp4_block_32_e8m0"}},
         {DataType::INF_INT8_PERCHANNEL, {"inf_int8_perchannel"}}, {DataType::INF_INT8_GROUP128, {"inf_int8_group128"}},
         {DataType::INF_INT8_GROUP32, {"inf_int8_group32"}},
@@ -1269,6 +1273,7 @@ namespace fastllm {
         this->tpKVHeads = ori.tpKVHeads;
         this->tpHeadDim = ori.tpHeadDim;
         this->tpSplitUnit = ori.tpSplitUnit;
+        if (ori.dataType == DataType::EXL3) { blockK = ori.blockK; blockM = ori.blockM; }
         bool needRebuildGGUFTensor = ori.dataType == DataType::DATA_GGUF_FORMAT &&
                                      (this->ggmlTensor == nullptr || this->ggmlType != ori.ggmlType);
         this->isGGUFData = ori.isGGUFData || ori.dataType == DataType::DATA_GGUF_FORMAT;
@@ -1323,7 +1328,8 @@ namespace fastllm {
         }
 
         if (this->dataDevice == DataDevice::CPU) {
-            std::memcpy(this->cpuData, ori.cpuData, this->GetBytes());
+            if (ori.dataType == EXL3 && !ori.cpuData && !ori.numasData.empty()) Exl3CopyCanonical(ori, this->cpuData);
+            else std::memcpy(this->cpuData, ori.cpuData, this->GetBytes());
         } else if (this->dataDevice == DataDevice::CUDA) {
 #ifdef USE_CUDA
             FastllmCudaCopyFromDeviceToDevice(this->cudaData, ori.cudaData, this->GetBytes());
@@ -1620,6 +1626,13 @@ namespace fastllm {
             int groupCnt, int blockK, int blockM) {
         auto &data = *this;
         data.weightType = weightType;
+        if (dataType == DataType::EXL3) {
+            AssertInFastLLM(oriDataType == DataType::EXL3, "EXL3 is a source format, not a float quantizer.");
+            this->blockK = blockK; this->blockM = blockM;
+            UpdateUnitSize(); Allocate(false);
+            memcpy(cpuData, oriData, GetBytes());
+            return;
+        }
         if (dataType == oriDataType &&
             (dataType == DataType::NVFP4 || dataType == DataType::NVFP4_BLOCK_16 ||
              dataType == DataType::NVFP4_BLOCK_16_PLANAR ||
@@ -1818,6 +1831,43 @@ namespace fastllm {
             data.perChannelAxis = 0;
             data.groupCnt = 32;
             data.group = groups;
+        } else if ((oriDataType == DataType::FLOAT32 || oriDataType == DataType::BFLOAT16) &&
+                   dataType == DataType::FP8_E4M3_PERCHANNEL) {
+            AssertInFastLLM(data.dims.size() == 2, "FP8 per-channel quantization requires a matrix.");
+            // E4M3 finite saturation, round-to-nearest-even, including subnormals.
+            auto encode = [](float value) -> uint8_t {
+                uint32_t bits; memcpy(&bits, &value, sizeof(bits));
+                const uint8_t sign = (bits >> 24) & 128;
+                bits &= 0x7fffffff;
+                if (bits > 0x7f800000) return sign | 127;
+                if (bits >= 0x43e00000) return sign | 126; // 448 and infinity
+                if (bits < 0x3c800000) {
+                    float magnitude; memcpy(&magnitude, &bits, sizeof(bits));
+                    float scaled = magnitude * 512.f;
+                    int rounded = (int)scaled;
+                    float tail = scaled - rounded;
+                    rounded += tail > .5f || (tail == .5f && (rounded & 1));
+                    return sign | rounded;
+                }
+                int exponent = int(bits >> 23) - 127 + 7;
+                uint32_t fraction = bits & 0x7fffff;
+                int rounded = (fraction + 0x7ffff + ((fraction >> 20) & 1)) >> 20;
+                return sign | std::min(126, exponent * 8 + rounded);
+            };
+            const int rows = data.dims[0], columns = data.dims[1];
+            auto source = [&](size_t i) { return oriDataType == FLOAT32 ? ((float *)oriData)[i]
+                : BFloat16BitsToFloat32(((uint16_t *)oriData)[i]); };
+            for (int row = 0; row < rows; ++row) {
+                float maximum = 0;
+                for (int col = 0; col < columns; ++col)
+                    maximum = std::max(maximum, std::fabs(source(size_t(row) * columns + col)));
+                const float scale = std::max(maximum / 448.f, 1.e-12f);
+                auto *out = data.cpuData + size_t(row) * (columns + sizeof(float));
+                memcpy(out + columns, &scale, sizeof(scale));
+                for (int col = 0; col < columns; ++col)
+                    out[col] = encode(source(size_t(row) * columns + col) / scale);
+            }
+            data.perChannelAxis = 0;
         } else if ((oriDataType == DataType::FLOAT32 || oriDataType == DataType::BFLOAT16)
                 && dataType == DataType::INT4_GROUP) {
             int bit = (dataType == DataType::INT4_GROUP) ? 4 : 8;
@@ -1972,6 +2022,11 @@ namespace fastllm {
     }
 
     void Data::UpdateUnitSize() {
+        if (dataType == DataType::EXL3) {
+            unitSize = unitSizeDiv = 1;
+            expansionBytes = ((dims.size() == 2 || dims.size() == 3) && blockK > 0 && blockM > 0) ? Exl3StorageBytes(*this) : 0;
+            return;
+        }
         if (this->dataType == DataType::INT4_GROUP32 && this->dims.size() >= 2) {
             const int columns = this->dims.back();
             AssertInFastLLM(columns % 32 == 0,
@@ -2260,6 +2315,7 @@ namespace fastllm {
         if (this->dims.empty() || this->strides.empty() || this->Count(0) == 0) {
             return 0;
         }
+        if (this->dataType == DataType::EXL3) return Exl3StorageBytes(*this);
         if (this->dataType == DataType::DATA_GGUF_FORMAT) {
             return ggml_nbytes((ggml_tensor*)this->ggmlTensor);
         }
@@ -2289,7 +2345,9 @@ namespace fastllm {
 
     void Data::MallocSpace(uint64_t size, bool zero) {
         this->expansionSize = size;
-        if ((this->dataType == DataType::FP8_E4M3_BLOCK_128 ||
+        if (dataType == DataType::EXL3) {
+            expansionBytes = Exl3StorageBytes(*this);
+        } else if ((this->dataType == DataType::FP8_E4M3_BLOCK_128 ||
              this->dataType == DataType::FP8_E4M3_PERCHANNEL ||
              this->dataType == DataType::NVFP4_BLOCK_16 ||
              this->dataType == DataType::NVFP4_BLOCK_16_PLANAR ||
@@ -2478,7 +2536,11 @@ namespace fastllm {
             }
         }
 
-        uint64_t oldBytes = GetBytes();
+        // Logical zero-length views can retain reserved storage (for example
+        // a speculative QSA tail after rollback). There is nothing to copy,
+        // and Count(axis) can be zero even though expansionBytes is nonzero.
+        const bool hasValues = std::all_of(this->dims.begin(), this->dims.end(),
+                                          [](int size) { return size > 0; });
         int input1Stride = this->Count(axis);
 
         this->strides.resize(dims.size(), 1);
@@ -2491,7 +2553,7 @@ namespace fastllm {
             if (this->dataDevice == DataDevice::CPU) {
                 uint8_t *old = this->cpuData;
                 MallocSpace(this->strides[0] * std::max(this->dims[0], dims[0]));
-                int outer = this->Count(0) / this->Count(axis);
+                int outer = hasValues ? this->Count(0) / this->Count(axis) : 0;
                 int input0Stride = this->Count(axis);
                 int inner = this->strides[axis];
                 int unitSize = this->unitSize;
@@ -2506,7 +2568,7 @@ namespace fastllm {
                 uint8_t *old = (uint8_t*)this->cudaData;
                 bool oldBorrowed = this->cudaDataBorrowed;
                 MallocSpace(this->strides[0] * std::max(this->dims[0], dims[0]));
-                int outer = this->Count(0) / this->Count(axis);
+                int outer = hasValues ? this->Count(0) / this->Count(axis) : 0;
                 int input0Stride = this->Count(axis);
                 int inner = this->strides[axis];
                 int unitSize = this->unitSize;
@@ -2532,8 +2594,10 @@ namespace fastllm {
                     printf("] device=%d dataType=%d\n", (int)this->dataDevice, (int)this->dataType);
                     fflush(stdout);
                 }
-                FastllmCudaMemcpy2DDeviceToDevice((uint8_t*)this->cudaData, input0Stride * unitSize,
-                                            (uint8_t*)old, input1Stride * unitSize, this->dims[axis] * inner * unitSize, outer);
+                if (outer > 0) {
+                    FastllmCudaMemcpy2DDeviceToDevice((uint8_t*)this->cudaData, input0Stride * unitSize,
+                                                (uint8_t*)old, input1Stride * unitSize, this->dims[axis] * inner * unitSize, outer);
+                }
                 if (!oldBorrowed) {
                     CudaFreeForData(*this, old);
                 }
@@ -2551,6 +2615,9 @@ namespace fastllm {
     }
 
     Data::~Data() {
+#ifdef USE_CUDA
+        if (this->dataType == DataType::EXL3 && !this->isFake) FastllmCudaReleaseExl3(this);
+#endif
         if (this->isDiskWeight) {
             ReleaseDiskMoeCache(this);
         }
@@ -3025,6 +3092,8 @@ namespace fastllm {
 
                         if (cpuData != nullptr) {
                             FastllmCudaCopyFromHostToDevice(this->cudaData, cpuData, copyBytes);
+                        } else if (this->dataType == EXL3 && !this->numasData.empty()) {
+                            FastllmCudaRestoreExl3Weight(*this, this->cudaData);
                         } else if (!this->numasData.empty() && this->dims.size() == 2) {
                             int numaCnt = this->numasData.size();
                             int k = this->dims[0], m = this->dims[1];
@@ -3151,6 +3220,8 @@ namespace fastllm {
                         FastllmCudaCopyFromHostToDevice(this->cudaData, this->cpuData, bytes);
                     }
                 }
+            } else if (this->dataType == EXL3 && !this->numasData.empty()) {
+                FastllmCudaRestoreExl3Weight(*this, this->cudaData, stream);
             } else {
                 int numaCnt = this->numasData.size();
                 int k = this->dims[0], m = this->dims[1];
@@ -3563,75 +3634,140 @@ namespace fastllm {
             if (!config.AllowsToolToken(token)) values[token] = -INFINITY;
     }
 
+    void ApplyToolTokenMasks(Data &logits, const std::vector<GenerationConfig> &configs) {
+        AssertInFastLLM(!logits.dims.empty() && logits.dataType == FLOAT32 &&
+            logits.dims.back() > 0 && logits.Count(0) / logits.dims.back() == configs.size(),
+            "Invalid tool grammar logits batch.");
+        const int vocab = logits.dims.back();
+        std::vector<const uint32_t *> masks(configs.size(), nullptr);
+        bool masked = false;
+        for (size_t row = 0; row < configs.size(); ++row) if (configs[row].tool_call_token_mask) {
+            AssertInFastLLM(configs[row].tool_call_token_mask->size() >= (size_t)(vocab + 31) / 32,
+                "Invalid tool grammar logits mask.");
+            masks[row] = configs[row].tool_call_token_mask->data(); masked = true;
+        }
+        if (!masked) return;
+#ifdef USE_CUDA
+        if (logits.dataDevice == DataDevice::CUDA) {
+            FastllmCudaSetDevice(logits.dataDeviceIds.at(0));
+            if (FastllmCudaApplyTokenMasks((float *)logits.cudaData, masks.data(), configs.size(), vocab)) return;
+        }
+#endif
+        for (size_t row = 0; row < configs.size(); ++row) ApplyToolTokenMask(logits, row, configs[row]);
+    }
+
+#ifdef USE_CUDA
+    // Keep the existing top-p arithmetic and RNG on the host. Only selection
+    // moves to the GPU, so ordinary sampling reads back at most 64 candidates.
+    static bool CudaSamplingCandidates(Data &logits, int offset,
+            const GenerationConfig &config, std::vector<std::pair<float,int>> &values) {
+        if (logits.dataDevice != CUDA || logits.dataType != FLOAT32 || !logits.cudaData ||
+            logits.multiDeviceData || logits.dims.empty() || logits.dims.back() <= 0 || offset < 0 ||
+            (uint64_t(offset)+1)*logits.dims.back() > logits.Count(0) ||
+            config.tool_call_token_mask || !config.tool_call_allowed_token_ids.empty() ||
+            fabs(config.repeat_penalty - 1.0) > 1e-6) return false;
+        const int vocab = logits.dims.back();
+        const int k = std::max(1,std::min(vocab,config.top_k));
+        const float inverse = 1.0f / config.temperature;
+        if (k > FastllmCudaLogitsTopKCapacity || !std::isfinite(inverse) || inverse <= 0.f ||
+            FastllmCudaGraphIsCapturing()) return false;
+        const int device = logits.dataDeviceIds.empty() ? FastllmCudaGetDevice() : logits.dataDeviceIds[0];
+        FastllmCudaSetDevice(device);
+        struct Workspace { Data scratch, selected; };
+        static thread_local std::map<int,Workspace> workspaces;
+        auto &w = workspaces[device];
+        const size_t bytes = FastllmCudaLogitsTopKWorkspaceBytes(1,vocab);
+        if (!bytes || (bytes+3)/4 > size_t(INT_MAX)) return false;
+        auto allocate = [&](Data &data, int count) {
+            data.dataType = INT32; data.Resize({count});
+            data.ToDevice(CUDA,std::vector<int>{device},false); data.Allocate(false);
+        };
+        allocate(w.scratch,(bytes+3)/4);
+        allocate(w.selected,FastllmCudaLogitsTopKCapacity*sizeof(FastllmCudaTopKCandidate)/sizeof(int));
+        FastllmCudaTopKRow row{static_cast<const float *>(logits.cudaData)+size_t(offset)*vocab,inverse};
+        if (!FastllmCudaLogitsTopK(&row,1,vocab,
+                static_cast<FastllmCudaTopKCandidate *>(w.selected.cudaData),w.scratch.cudaData,bytes)) return false;
+        FastllmCudaTopKCandidate selected[FastllmCudaLogitsTopKCapacity];
+        FastllmCudaCopyFromDeviceToHost(selected,w.selected.cudaData,k*sizeof(selected[0]));
+        if (selected[0].token < 0) return false;
+        values.reserve(k);
+        for (int i=0;i<k;++i) values.emplace_back(selected[i].score,selected[i].token);
+        return true;
+    }
+#endif
+
     int LLMSampling(Data &logits, int outerOffset,
                     const GenerationConfig &config, const LastTokensUnit &tokens) {
-        logits.ToDevice(DataDevice::CPU);
-        int vocabSize = logits.dims.back();
-        float *base = ((float*)logits.cpuData) + outerOffset * vocabSize;
+        const int vocabSize = logits.dims.back();
+        int topk = std::max(1, std::min(vocabSize, config.top_k));
+        std::vector<std::pair<float,int>> v;
+        const bool hasToolMask = config.tool_call_token_mask || !config.tool_call_allowed_token_ids.empty();
+        bool selected = false;
+#ifdef USE_CUDA
+        selected = CudaSamplingCandidates(logits, outerOffset, config, v);
+#endif
+        if (!selected) {
+            logits.ToDevice(DataDevice::CPU);
+            float *base = ((float*)logits.cpuData) + outerOffset * vocabSize;
 
-        if (fabs(config.repeat_penalty - 1.0) > 1e-6) {
-            std::multiset<int>::iterator begin = tokens.tokenSet.begin();
-            std::multiset<int>::iterator end = tokens.tokenSet.end();
-            std::set<int> unique(tokens.tokenSet.begin(), tokens.tokenSet.end());
-            if (config.last_n <= 0) {
-                begin = unique.begin();
-                end = unique.end();
-            }
-            for (std::multiset<int>::iterator iter = begin; iter != end; ++iter) {
-                int id = *iter;
-                base[id] = (base[id] < 0 ? base[id] * config.repeat_penalty : base[id] / config.repeat_penalty);
-            }
-        }
-        float invTemp = 1.0f / config.temperature;
-        int topk = std::min(vocabSize, config.top_k);
-        if (topk <= 0) {
-            topk = 1;
-        }
-        std::vector <std::pair <float, int> > v;
-        bool hasToolMask = config.tool_call_token_mask || !config.tool_call_allowed_token_ids.empty();
-        if (topk <= 64) {
-            v.reserve(topk);
-            auto betterThan = [](const std::pair<float, int> &a,
-                                  const std::pair<float, int> &b) {
-                return a.first > b.first || (a.first == b.first && a.second < b.second);
-            };
-            std::priority_queue<
-                std::pair<float, int>,
-                std::vector<std::pair<float, int> >,
-                decltype(betterThan)> heap(betterThan);
-            for (int i = 0; i < vocabSize; i++) {
-                if (hasToolMask && !config.AllowsToolToken(i)) {
-                    continue;
+            if (fabs(config.repeat_penalty - 1.0) > 1e-6) {
+                std::multiset<int>::iterator begin = tokens.tokenSet.begin();
+                std::multiset<int>::iterator end = tokens.tokenSet.end();
+                std::set<int> unique(tokens.tokenSet.begin(), tokens.tokenSet.end());
+                if (config.last_n <= 0) {
+                    begin = unique.begin();
+                    end = unique.end();
                 }
-                std::pair<float, int> cur = std::make_pair(base[i] * invTemp, i);
-                if ((int)heap.size() < topk) {
-                    heap.push(cur);
-                    continue;
+                for (std::multiset<int>::iterator iter = begin; iter != end; ++iter) {
+                    int id = *iter;
+                    base[id] = (base[id] < 0 ? base[id] * config.repeat_penalty : base[id] / config.repeat_penalty);
                 }
-                if (betterThan(cur, heap.top())) {
+            }
+            float invTemp = 1.0f / config.temperature;
+            if (topk <= 64) {
+                v.reserve(topk);
+                auto betterThan = [](const std::pair<float, int> &a,
+                                      const std::pair<float, int> &b) {
+                    return a.first > b.first || (a.first == b.first && a.second < b.second);
+                };
+                std::priority_queue<
+                    std::pair<float, int>,
+                    std::vector<std::pair<float, int> >,
+                    decltype(betterThan)> heap(betterThan);
+                for (int i = 0; i < vocabSize; i++) {
+                    if (hasToolMask && !config.AllowsToolToken(i)) {
+                        continue;
+                    }
+                    std::pair<float, int> cur = std::make_pair(base[i] * invTemp, i);
+                    if ((int)heap.size() < topk) {
+                        heap.push(cur);
+                        continue;
+                    }
+                    if (betterThan(cur, heap.top())) {
+                        heap.pop();
+                        heap.push(cur);
+                    }
+                }
+                while (!heap.empty()) {
+                    v.push_back(heap.top());
                     heap.pop();
-                    heap.push(cur);
                 }
-            }
-            while (!heap.empty()) {
-                v.push_back(heap.top());
-                heap.pop();
-            }
-            std::sort(v.begin(), v.end(), betterThan);
-        } else {
-            v.reserve(vocabSize);
-            for (int i = 0; i < vocabSize; i++) {
-                if (hasToolMask && !config.AllowsToolToken(i)) {
-                    continue;
+                std::sort(v.begin(), v.end(), betterThan);
+            } else {
+                v.reserve(vocabSize);
+                for (int i = 0; i < vocabSize; i++) {
+                    if (hasToolMask && !config.AllowsToolToken(i)) {
+                        continue;
+                    }
+                    v.push_back(std::make_pair(-base[i] * invTemp, i));
                 }
-                v.push_back(std::make_pair(-base[i] * invTemp, i));
-            }
-            topk = std::min(topk, (int)v.size());
-            if (topk > 0) {
-                std::partial_sort(v.begin(), v.begin() + topk, v.end());
-            }
-            for (int i = 0; i < topk; i++) {
-                v[i].first = -v[i].first;
+                topk = std::min(topk, (int)v.size());
+                if (topk > 0) {
+                    std::partial_sort(v.begin(), v.begin() + topk, v.end());
+                }
+                for (int i = 0; i < topk; i++) {
+                    v[i].first = -v[i].first;
+                }
             }
         }
         AssertInFastLLM(!config.tool_call_token_mask || !v.empty(), "Empty tool grammar sampling support.");
@@ -4784,6 +4920,16 @@ namespace fastllm {
             Data &state, int keyHeads, int valueHeads,
             int keyDim, int valueDim, float recurrentEps, Data &output,
             Data *stateOutput) {
+        GatedDeltaRuleSequence(qkv, alpha, beta, aLog, dtBias, state, keyHeads, valueHeads,
+                               keyDim, valueDim, recurrentEps, output, stateOutput, false);
+    }
+
+    void GatedDeltaRuleSequence(
+            const Data &qkv, const Data &alpha, const Data &beta,
+            const Data &aLog, const Data &dtBias,
+            Data &state, int keyHeads, int valueHeads,
+            int keyDim, int valueDim, float recurrentEps, Data &output,
+            Data *stateOutput, bool betaIsProbability) {
         DataDict datas = {
                 {"input", (Data*)&qkv},
                 {"alpha", (Data*)&alpha}, {"beta", (Data*)&beta},
@@ -4796,7 +4942,7 @@ namespace fastllm {
         curExecutor->Run("GatedDeltaRuleSequence", datas,
         {{"recurrentEps", recurrentEps}},
         {{"keyHeads", keyHeads}, {"valueHeads", valueHeads},
-         {"keyDim", keyDim}, {"valueDim", valueDim}});
+         {"keyDim", keyDim}, {"valueDim", valueDim}, {"betaIsProbability", betaIsProbability}});
     }
 
     void Qwen4GatedDeltaRuleDecode(
@@ -6121,6 +6267,12 @@ namespace fastllm {
         this->triePages.clear();
         this->freePagesSet.clear();
         this->triePagesSet.clear();
+        this->evictableLeaves.clear();
+        this->unrestorableLeaves.clear();
+        this->prefixCheckpoints.clear();
+        this->requirePrefixCheckpoints = false;
+        this->sharedPageCount = 0;
+        this->pressureEvictedPages = 0;
         this->freePages.reserve(maxPages);
         this->freePagesSet.reserve(maxPages);
         for (int i = 0; i < maxPages; i++) {
@@ -6157,6 +6309,53 @@ namespace fastllm {
         this->trieRoot = new CacheTrieNode();
         // 【一本账·淘汰世代】整池重置 = 全部前缀一次性消失
         this->evictionEpoch++;
+    }
+
+    void PagedCacheManager::UpdateEvictableLeaf(CacheTrieNode *node) {
+        if (!node || node->pageId < 0 || node->pageId >= this->maxPages) return;
+        if (node->evictable) {
+            evictableLeaves.erase({node->lastAccess, node->pageId});
+            unrestorableLeaves.erase({node->lastAccess, node->pageId});
+        }
+        node->evictable = pageRefCount[node->pageId] == 0 && !node->HasChildren() &&
+                          !pendingRecyclePages.count(node->pageId) &&
+                          !quarantinedRecyclePages.count(node->pageId) &&
+                          recycleReservePage != node->pageId;
+        if (node->evictable) {
+            evictableLeaves.insert({node->lastAccess, node->pageId});
+            if (requirePrefixCheckpoints && !prefixCheckpoints.count(node->pageId))
+                unrestorableLeaves.insert({node->lastAccess, node->pageId});
+        }
+    }
+
+    void PagedCacheManager::TouchTrieNode(CacheTrieNode *node, long long access) {
+        if (!node) return;
+        // Matching changes recency, not references or trie topology. Internal
+        // nodes need no leaf-set work; retain the allocation for an actual leaf.
+        if (node->evictable) {
+            auto unrestorable = unrestorableLeaves.extract({node->lastAccess, node->pageId});
+            if (!unrestorable.empty()) {
+                unrestorable.value().first = access;
+                unrestorableLeaves.insert(std::move(unrestorable));
+            }
+            auto entry = evictableLeaves.extract({node->lastAccess, node->pageId});
+            if (!entry.empty()) {
+                entry.value().first = access;
+                evictableLeaves.insert(std::move(entry));
+            }
+        }
+        node->lastAccess = access;
+    }
+
+    void PagedCacheManager::RemoveTriePage(int pageIndex) {
+        if (!this->triePagesSet.erase(pageIndex)) return;
+        for (int i = (int)this->triePages.size() - 1; i >= 0; --i) {
+            if (this->triePages[i] == pageIndex) {
+                this->triePages[i] = this->triePages.back();
+                this->triePages.pop_back();
+                break;
+            }
+        }
     }
 
     void PagedCacheManager::EnableDeferredRecycle() {
@@ -6326,12 +6525,21 @@ namespace fastllm {
                 this->triePages[victim] = this->triePages.back();
                 this->triePages.pop_back();
                 this->triePagesSet.erase(pageIndex);
+                if (node->evictable) {
+                    evictableLeaves.erase({node->lastAccess, pageIndex});
+                    unrestorableLeaves.erase({node->lastAccess, pageIndex});
+                    node->evictable = false;
+                }
+                prefixCheckpoints.erase(pageIndex);
+                CacheTrieNode *parent = node->parent;
                 if (node->children.empty()) {
                     RemoveTrieLeaf(node, pageIndex, this->pageToTrieNode);
+                    UpdateEvictableLeaf(parent);
                 } else {
                     node->pageId = -1;
                     this->pageToTrieNode.erase(found);
                 }
+                ++this->pressureEvictedPages;
                 ++this->evictionEpoch;
                 this->pageRefCount[pageIndex] = 1; // migration lease
                 callbacks.emplace_back(pageIndex, ticket->pageHash, std::move(ticket));
@@ -6383,10 +6591,20 @@ namespace fastllm {
         }
         int pid = node->pageId;
         if (pid >= 0) {
+            if (node->evictable) {
+                evictableLeaves.erase({node->lastAccess, pid});
+                unrestorableLeaves.erase({node->lastAccess, pid});
+                node->evictable = false;
+            }
+            prefixCheckpoints.erase(pid);
             this->pageToTrieNode.erase(pid);
-            // 如果页面空闲（在 triePagesSet 中），迁移到 freePages
-            if (this->triePagesSet.erase(pid)) {
-                this->freePagesSet.insert(pid);
+            RemoveTriePage(pid);
+            this->pageTimestamp[pid] = ++this->currentTimestamp;
+            if (this->pageRefCount[pid] == 0 &&
+                !this->pendingRecyclePages.count(pid) &&
+                !this->quarantinedRecyclePages.count(pid) &&
+                this->recycleReservePage != pid &&
+                this->freePagesSet.insert(pid).second) {
                 this->freePages.push_back(pid);
             }
         }
@@ -6394,6 +6612,28 @@ namespace fastllm {
     }
 
     static void FastllmDiagSortFreePages(std::vector<int> &freePages);
+
+    void PagedCacheManager::PrepareFreePagesLocked(int count) {
+        while ((int)freePages.size() < count) {
+            if (triePages.empty())
+                ErrorInFastLLM("PagedCacheManager: no unused page available.\n");
+            CacheTrieNode *node = nullptr;
+            if (!unrestorableLeaves.empty()) {
+                node = FindTrieNodeLocked(unrestorableLeaves.begin()->second);
+            } else if (!evictableLeaves.empty()) {
+                node = FindTrieNodeLocked(evictableLeaves.begin()->second);
+            } else {
+                break;
+            }
+            if (!node) break;
+            CacheTrieNode *parent = node->parent;
+            if (parent) parent->EraseChild(node->edgeHash);
+            const size_t cachedBefore = triePages.size();
+            EvictTrieSubtree(node);
+            pressureEvictedPages += cachedBefore - triePages.size();
+            UpdateEvictableLeaf(parent);
+        }
+    }
 
     int PagedCacheManager::GetUnusedPageIndex(
             bool pick, bool onlyFree, const RecycleRequestIdentity &identity) {
@@ -6529,14 +6769,23 @@ namespace fastllm {
                 this->triePages[victim] = this->triePages.back();
                 this->triePages.pop_back();
                 this->triePagesSet.erase(pageIndex);
+                if (node->evictable) {
+                    evictableLeaves.erase({node->lastAccess, pageIndex});
+                    unrestorableLeaves.erase({node->lastAccess, pageIndex});
+                    node->evictable = false;
+                }
+                prefixCheckpoints.erase(pageIndex);
+                CacheTrieNode *parent = node->parent;
                 if (node->children.empty()) {
                     RemoveTrieLeaf(node, pageIndex, this->pageToTrieNode);
+                    UpdateEvictableLeaf(parent);
                 } else {
                     // Descendants can have independent active read/store
                     // leases. Release only this page; preserve their nodes.
                     node->pageId = -1;
                     this->pageToTrieNode.erase(found);
                 }
+                ++this->pressureEvictedPages;
                 ++this->evictionEpoch;
                 this->pageRefCount[pageIndex] = 1; // migration lease
                 const int replacement = this->recycleReservePage;
@@ -6580,14 +6829,23 @@ namespace fastllm {
                 this->triePagesSet.erase(pageIndex);
                 if (found != this->pageToTrieNode.end()) {
                     CacheTrieNode *node = found->second;
+                    if (node->evictable) {
+                        evictableLeaves.erase({node->lastAccess, pageIndex});
+                        unrestorableLeaves.erase({node->lastAccess, pageIndex});
+                        node->evictable = false;
+                    }
+                    prefixCheckpoints.erase(pageIndex);
+                    CacheTrieNode *parent = node->parent;
                     if (node->children.empty()) {
                         RemoveTrieLeaf(node, pageIndex, this->pageToTrieNode);
+                        UpdateEvictableLeaf(parent);
                     } else {
                         // Descendants can have independent active read/store
                         // leases. Release only this page; preserve their nodes.
                         node->pageId = -1;
                         this->pageToTrieNode.erase(found);
                     }
+                    ++this->pressureEvictedPages;
                     ++this->evictionEpoch;
                 }
                 this->pageRefCount[pageIndex] = 1;
@@ -6597,6 +6855,59 @@ namespace fastllm {
             }
         }
         return -1;
+    }
+
+    PagedCacheManager::CacheStatistics PagedCacheManager::CacheStats() {
+        std::lock_guard<std::mutex> guard(pageIndexLocker);
+        return {size_t(maxPages), freePages.size(), triePages.size(), pressureEvictedPages};
+    }
+
+    int PagedCacheManager::TakeFreePageLocked() {
+        const int pageIndex = freePages.back();
+        freePages.pop_back();
+        freePagesSet.erase(pageIndex);
+        pageRefCount[pageIndex] = 1;
+        prefixCheckpoints.erase(pageIndex);
+        pageTimestamp[pageIndex] = ++currentTimestamp;
+        return pageIndex;
+    }
+
+    void PagedCacheManager::ExtendPageIndices(std::vector<int> &pages, int total) {
+        if (total <= int(pages.size())) return;
+        pages.reserve(total);
+        std::lock_guard<std::mutex> guard(pageIndexLocker);
+        if (total - int(pages.size()) > FreePageCount())
+            throw std::length_error("Insufficient free KV pages.");
+        // Evict only when the next scalar allocation would. Pre-evicting the
+        // entire suffix would reverse the order of recycled physical pages.
+        while (int(pages.size()) < total) {
+            if (freePages.empty()) PrepareFreePagesLocked(1);
+            pages.push_back(TakeFreePageLocked());
+        }
+    }
+
+    // Lookahead may consume only genuinely free pages. Keep a forward's headroom
+    // and leave the prefix eviction policy entirely on the normal admission path.
+    bool PagedCacheManager::TryExtendFreePages(std::vector<int> &pages, int total, int spare) {
+        if (total <= int(pages.size())) return true;
+        pages.reserve(total);
+        std::lock_guard<std::mutex> guard(pageIndexLocker);
+        if (size_t(total) - pages.size() + size_t(std::max(0, spare)) > freePages.size()) return false;
+        while (int(pages.size()) < total) pages.push_back(TakeFreePageLocked());
+        return true;
+    }
+
+    bool PagedCacheManager::MatchesPinnedPrefix(const std::vector<int> &pages, int count, long long generation) {
+        std::lock_guard<std::mutex> guard(pageIndexLocker);
+        if (count <= 0 || size_t(count) > pages.size()) return false;
+        const int last = pages[count - 1];
+        if (last < 0 || last >= maxPages || pageTimestamp[last] != generation) return false;
+        auto *node = FindTrieNodeLocked(last);
+        for (int i = count - 1; i >= 0; --i) {
+            if (!node || node->pageId != pages[i] || node->timestamp != pageTimestamp[pages[i]]) return false;
+            node = node->parent;
+        }
+        return node == trieRoot;
     }
 
     bool PagedKVPairAllocEnabled() {
@@ -6660,12 +6971,21 @@ namespace fastllm {
             auto found = this->pageToTrieNode.find(page);
             if (found != this->pageToTrieNode.end()) {
                 CacheTrieNode *node = found->second;
+                if (node->evictable) {
+                    evictableLeaves.erase({node->lastAccess, page});
+                    unrestorableLeaves.erase({node->lastAccess, page});
+                    node->evictable = false;
+                }
+                prefixCheckpoints.erase(page);
+                CacheTrieNode *parent = node->parent;
                 if (node->children.empty()) {
                     RemoveTrieLeaf(node, page, this->pageToTrieNode);
+                    UpdateEvictableLeaf(parent);
                 } else {
                     node->pageId = -1;
                     this->pageToTrieNode.erase(found);
                 }
+                ++this->pressureEvictedPages;
                 ++this->evictionEpoch;
             }
         }
@@ -6760,14 +7080,17 @@ namespace fastllm {
             this->quarantinedRecyclePages.count(pageIndex) ||
             this->recycleReservePage == pageIndex) return false;
         const bool wasHeld = this->pageRefCount[pageIndex] > 0;
+        if (this->pageRefCount[pageIndex] == 2) --this->sharedPageCount;
         this->pageRefCount[pageIndex]--;
         if (this->pageRefCount[pageIndex] <= 0) {
             this->pageRefCount[pageIndex] = 0;
-            if (this->pageToTrieNode.find(pageIndex) != this->pageToTrieNode.end()) {
+            CacheTrieNode *node = FindTrieNodeLocked(pageIndex);
+            if (node != nullptr) {
                 if (this->triePagesSet.find(pageIndex) == this->triePagesSet.end()) {
                     this->triePages.push_back(pageIndex);
                     this->triePagesSet.insert(pageIndex);
                 }
+                UpdateEvictableLeaf(node);
             } else {
                 if (this->freePagesSet.find(pageIndex) == this->freePagesSet.end()) {
                     this->freePages.push_back(pageIndex);
@@ -6777,6 +7100,30 @@ namespace fastllm {
             return wasHeld;
         }
         return false;
+    }
+
+    void PagedCacheManager::RegisterPrefixCheckpoint(int pageIndex, long long generation) {
+        std::lock_guard<std::mutex> guard(pageIndexLocker);
+        AssertInFastLLM(pageIndex >= 0 && pageIndex < maxPages && generation > 0 &&
+                       pageTimestamp[pageIndex] == generation && !freePagesSet.count(pageIndex),
+                       "Invalid prefix checkpoint page.\n");
+        if (!requirePrefixCheckpoints) {
+            requirePrefixCheckpoints = true;
+            unrestorableLeaves = evictableLeaves;
+        }
+        ++prefixCheckpoints[pageIndex];
+        UpdateEvictableLeaf(FindTrieNodeLocked(pageIndex));
+    }
+
+    void PagedCacheManager::ReleasePrefixCheckpoint(int pageIndex, long long generation) {
+        std::lock_guard<std::mutex> guard(pageIndexLocker);
+        // A snapshot can outlive eviction, rebinding, or a pool reset. Never
+        // remove a checkpoint belonging to a later use of the physical page.
+        if (pageIndex < 0 || pageIndex >= maxPages || pageTimestamp[pageIndex] != generation) return;
+        auto it = prefixCheckpoints.find(pageIndex);
+        if (it == prefixCheckpoints.end()) return;
+        if (--it->second == 0) prefixCheckpoints.erase(it);
+        UpdateEvictableLeaf(FindTrieNodeLocked(pageIndex));
     }
 
     // KVPAIR: with a partner, release and reservation cancel run under both locks in one critical section, and
@@ -6838,7 +7185,12 @@ namespace fastllm {
         }
         bool needRebuildFree = false, needRebuildTrie = false;
         for (int pageIndex : pageIds) {
-            this->pageRefCount[pageIndex]++;
+            const int newRef = ++this->pageRefCount[pageIndex];
+            if (newRef == 2) {
+                ++this->sharedPageCount;
+            } else if (newRef == 1) {
+                UpdateEvictableLeaf(FindTrieNodeLocked(pageIndex));
+            }
             if (this->freePagesSet.erase(pageIndex)) {
                 needRebuildFree = true;
             } else if (this->triePagesSet.erase(pageIndex)) {
@@ -7013,6 +7365,7 @@ namespace fastllm {
                 child->parent = cur;
                 child->edgeHash = h;
                 cur->children[h] = child;
+                UpdateEvictableLeaf(cur);
             } else {
                 child = it->second;
                 // A hash collision is a safe miss, never a media identity match.
@@ -7030,11 +7383,22 @@ namespace fastllm {
                     // it completes after the old one on the same streams, so a later
                     // recycle ticket waits at least as long as before (W4-RVRECORD 2.3).
                     if (producerEvent) child->producerEvent = producerEvent;
+                    TouchTrieNode(child, ensureTimestamp());
                     cur = child;
                     continue;
                 }
+                if (child->evictable) {
+                    evictableLeaves.erase({child->lastAccess, child->pageId});
+                    unrestorableLeaves.erase({child->lastAccess, child->pageId});
+                    child->evictable = false;
+                }
                 if (child->pageId != -1 && child->pageId != pid) {
+                    // Identical prefix contents can move to another physical
+                    // page without removing descendant trie nodes. Invalidate
+                    // cached ancestor page lists even if their endpoint lives.
+                    ++prefixBindingVersion;
                     int oldPid = child->pageId;
+                    prefixCheckpoints.erase(oldPid);
                     this->pageToTrieNode.erase(oldPid);
                     // 旧页面如果空闲，从 triePages 迁移到 freePages
                     if (this->triePagesSet.erase(oldPid)) {
@@ -7045,8 +7409,9 @@ namespace fastllm {
                                 break;
                             }
                         }
-                        this->freePages.push_back(oldPid);
-                        this->freePagesSet.insert(oldPid);
+                        if (this->freePagesSet.insert(oldPid).second) {
+                            this->freePages.push_back(oldPid);
+                        }
                     }
                 }
             }
@@ -7070,6 +7435,7 @@ namespace fastllm {
 
             child->pageId = pid;
             child->timestamp = ensureTimestamp();
+            child->lastAccess = child->timestamp;
             child->producerEvent = producerEvent;
             // 【页的身份】留下这一页的页键。
             // 照抄 SGLang `rust/sglang-radix-tree/src/node.rs:166` 的 `pub key: K`
@@ -7078,6 +7444,7 @@ namespace fastllm {
             child->pageHash = publishedHash;
             this->pageTimestamp[pid] = ts;
             this->pageToTrieNode[pid] = child;
+            UpdateEvictableLeaf(child);
 
             // 【页写好就通知】此刻内容确定、页还没被人拿走。
             // 未注册回调 ⇒ 什么都不做 ⇒ 行为与既有实现逐字节相同。
@@ -7280,6 +7647,11 @@ namespace fastllm {
     }
 
     void PagedCacheManager::RecordPrefix(const std::vector<uint64_t> &hashes, const std::vector<int> &pages) {
+        RecordPrefix(hashes, pages, pages.size());
+    }
+
+    void PagedCacheManager::RecordPrefix(const std::vector<uint64_t> &hashes, const std::vector<int> &pages,
+                                         size_t completePages) {
         if (this->onRecordPage || this->onRecyclePage) {
             // The page ledger identifies a page by its full prefix, which needs
             // the tokens. Publishing from hashes alone would record a wrong
@@ -7291,10 +7663,11 @@ namespace fastllm {
             }
             return;
         }
+        const size_t count = std::min({hashes.size(), pages.size(), completePages});
         PageHashes prehashed;
-        prehashed.tokenCount = hashes.size() * (size_t)this->pageLen;
+        prehashed.tokenCount = count * (size_t)this->pageLen;
         prehashed.pageLen = this->pageLen;
-        prehashed.pageHash = hashes;
+        prehashed.pageHash.assign(hashes.begin(), hashes.begin() + count);
         RecordRangeImpl(nullptr, prehashed.tokenCount, pages, nullptr, &prehashed);
     }
 

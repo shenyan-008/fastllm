@@ -30,7 +30,7 @@ FASTLLM_CUDA_GRAPH=1 ftllm server /path/to/MiMo-V2-DSA \
 
 ### 启动时预分配 KV
 
-普通 BF16/FP8 KV 的多卡 TP 路径在预热结束时为每张卡建立固定容量的 KV 池，
+普通 BF16/FP8/FP4 KV 的多卡 TP 路径在预热结束时为每张卡建立固定容量的 KV 池，
 不依赖 Hopper、EP8 或 CUDA Graph，也不需要额外环境变量。`--tokens` 控制全局层
 的总 token 预算；`--max_batch` 控制请求槽位数量，`--chunked_prefill_size` 控制
 各卡共享的滑窗 prefill 工作区。自动容量以 `--gpu_mem_ratio` 指定的整卡显存比例
@@ -47,7 +47,8 @@ KV 历史缓存。页表和滑窗按分配大小使用独立的池，避免请�
 互不共享的输入仍受实际容量限制。余量不足时排队，前缀命中本身不会绕过输出预算。
 `--indexer_tp_storage context_shard` 可同时用于纯显存 KV 和 KVMem：每个 TP rank
 只保存各逻辑页中的一段 Indexer K，独立存储复用主 K 的页号、前缀引用和写时复制。
-纯显存路径中的默认 `replicated` 与 `layer_shard` 仍将本卡的 Indexer K 和主 K 存在同一页中。
+BF16/FP8 纯显存路径中的默认 `replicated` 与 `layer_shard` 将本卡的 Indexer K 和主 K 存在同一页中；
+FP4 主 K 使用独立的 FP8 Indexer 页，三种布局均共享主 K 的物理页号和生命周期。
 分片计算要求 CUDA SM80+、16×128 的 FP8-query Indexer，页长须能被 TP 数整除；
 支持普通解码、DSpark 验证及 CUDA Graph，未开启 Graph 时复用相同的分页计算路径。
 各 TP rank 在计算和通信前完成申请；池耗尽时返回容量错误，清理受影响请求，
@@ -55,35 +56,60 @@ KV 历史缓存。页表和滑窗按分配大小使用独立的池，避免请�
 CUDA Graph、采样和临时算子工作区有各自的分配策略，不属于这项 KV 保证。
 CPU、按层串行、其他 KV 类型、草稿模型及跳过预热的直接调用保留原路径。
 
+### H20 上的 FP8 DSA decode
+
+在 QK=192、V=128、缓存按 16 字节对齐的 Exp18 中，每个 rank 的行数乘以本地 Q 头数达到 128 时，
+稠密、TopK 2048 和混批 decode 均可使用融合内核。对 attention TP1、TP2、TP4、TP8，
+分别从 2、4、8、16 行起生效。CUDA Graph 按捕获的行数选择内核，回放时读取各行当前的长度和页表。
+混批中的稠密行读取连续位置，稀疏行读取自己的 TopK 列表。更小的批次沿用按 key 分块的内核。
+
+### Indexer prefill 计算精度
+
+在启动或预热前通过 `--indexer_compute_dtype` 选择打分方式。Python API 使用同名参数。
+`--indexer_dtype` 单独控制 Q/K 量化和 K 缓存存储。
+
+| 取值 | 长前缀 prefill 的选位方式 |
+|---|---|
+| `auto`（默认） | 沿用模型原有计算路径。 |
+| `fp8` | 原生 FP8 打分，保留 3072～4096 个候选，再按 BF16 重算候选分数，选出 2048 个位置。 |
+| `fp8_direct` | 直接按原生 FP8 分数选出 2048 个位置。省去 BF16 精排，可能改变入选位置和模型输出。 |
+
+两种 FP8 模式共用仓库内的 Hopper CUDA 内核、因果掩码和同分时优先较小位置的规则。
+它们需要 FP8 Q/K 和支持的 prefill 形状。非 Hopper、key 数不超过 4096、解码和 Graph 捕获等情况沿用原路径。
+
 ### DSA FP4 KV（实验性）
 
-Naive/MiMo 的 CUDA TP + KVMem 路径可显式设置 `--kv_cache_dtype fp4`，
+Naive/MiMo 的 CUDA TP 路径可显式设置 `--kv_cache_dtype fp4`，不要求启用 KVMem，
 仅将 DSA 主 attention 的 K/V 改成 E2M1 FP4，每 16 个值配一个 E4M3 scale。
 SWA 窗口和前缀快照继续使用 FP8 E4M3，Indexer 继续沿用 FP8 缓存及原来的
 `--indexer_dtype` 选择；该选项不启用或关闭 FP8 Indexer 评分，也不改变模型权重。
-默认配置不变。该组合要求至少两张 TP 卡、BF16 计算、显式 KVMem 预算和启动预热，
-不支持 draft；不满足条件时启动报错。
+该组合要求 `--tp` 总设备数至少为 2、BF16 计算和启动预热。每个 Attention DP 组可以只有一张卡。
+使用 GPU 分页池时，Attention DP 支持普通解码和 DSpark。DSpark 的草稿 KV 使用 BF16。
+普通 TP 和 KVMem 的 FP4 路径仅支持关闭草稿的配置。
 
-在已有 CUDA TP + KVMem 的启动命令或 deploy worker 参数中，将
-`--kv_cache_dtype fp8` 改为 `--kv_cache_dtype fp4` 即可。其余容量、NUMA、
+在已有 CUDA TP 的启动命令或 deploy worker 参数中，将
+`--kv_cache_dtype fp8` 改为 `--kv_cache_dtype fp4` 即可。普通显存模式使用 GPU 分页池；
+需要主机 KV 备份时再显式配置 `--kvmem`。其余容量、NUMA、
 TP/EP、Indexer、请求并发和攒批参数仍由启动配置指定，没有预设模型路径或机器地址。
-支持 `layer_shard` 和 `context_shard` 的 FP8 Indexer 存储，保持原有分片与全局 TopK 合并规则。
+普通 TP 的 FP8 Indexer 支持 `replicated`、`layer_shard` 和 `context_shard`。
+Attention DP 支持 `replicated` 和 `context_shard`，与 PD 一起部署时使用 `replicated`。
 既有 `--kvmem` 主机内存预算会根据 FP4 的实际存储字节重新检查；固定 `--tokens`
 时不会自动扩大上下文容量。
 
 每行布局为 `[width/2 个 packed value 字节][width/16 个 scale 字节]`。
-这是 Naive KVMem 的逐行布局，不可直接套用其他模型的 FP4 整页 planar 布局。
-主机分页池和 GPU 热缓存使用相同布局，换入/换出按完整行复制，不重新量化。
+这是 Naive 的逐行布局，不可直接套用其他模型的 FP4 整页 planar 布局。
+GPU 分页池、KVMem 主机分页池和 GPU 热缓存使用相同布局，换入/换出按完整行复制，不重新量化。
 DSA K/V 的净存储降为 FP8 的 9/16，减少 43.75%；页表、Indexer、SWA、
 前缀快照和工作区开销需另计。
 
-Prefill 将已有 FP4 历史解码到预分配、各层复用的 BF16 工作区；decode 直接读取
-热缓存中的 FP4。CUDA Graph 沿用设备指针表与动态页表，不固化请求地址。
-满足形状与资源条件时，Hopper 上至少 32 行、16-head GQA、单 KV head、
-QK=192/V=128、TopK=2048 的 FP4 decode 复用 FP8 融合路径的 BF16 Tensor Core
-QK/PV 和全局 softmax；FP4 tile 异步预取到共享内存后解包，不生成全局 score 工作区。
+KVMem prefill 将已有 FP4 历史解码到预分配、各层复用的 BF16 工作区；
+普通显存 prefill 通过分页视图读取 FP4，匹配的算子使用 BF16 staging。decode 直接读取
+GPU 分页池或热缓存中的 FP4。CUDA Graph 沿用设备指针表与动态页表，不固化请求地址。
+Hopper 上，每个 rank 至少 32 行、QK=192/V=128 时，FP4 decode 支持 64Q/4KV、32Q/2KV、16Q/1KV 和 8Q/1KV。
+四种形状均支持最多 2048 个位置的稠密注意力、TopK=2048 和稠密/TopK 混批。
+每组 8 或 16 个 Q 头共享一个 KV 头。内核按头将数据及其 scale 预取到共享内存，用 BF16 Tensor Core 计算 QK/PV，沿用全局 softmax。
 缓存仍保存 FP4，并非使用原生 FP4 Tensor Core 指令；MMA 累加顺序可能与标量路径
-产生合理的数值差异，不要求逐位一致。每个 tile 由 16 个 head 共享，紧凑参数表保留
+产生合理的数值差异，不要求逐位一致。紧凑参数表保留
 Graph 重绑和动态页表；资源不足时回退到 8-head 共享或原有标量路径。
 其他形状保留原路径；不使用要求 BF16/FP8 原始布局的 TMA 路径。
 FP4 解包使用向量读取，prefill 的 BF16 工作区可复用 Hopper 分块注意力，
@@ -94,15 +120,21 @@ FP4 block 的 payload 写入和 KVMem 行搬运按实际地址对齐选择向量
 
 回归目标为 `naive_n05_fp4_kv_test` / CTest `naive_n05_fp4_kv`，覆盖独立
 CPU 量化参考、K/V 跨页读写、共享前缀尾页复制、KVMem 热缓存换出与重载、
+2～512 token 的分页 prefill 与显式解量化参考逐位对照、
 稠密/稀疏 DSA 和 CUDA Graph 回放时切换缓存地址、页表及有效 batch；
 RoPE 写入还覆盖 packed QKV、带 scale 的 FP8 Indexer、79～449 路边界和 Graph
 重绑；TP4 回归覆盖两种 Indexer 分片的扩页、请求生命周期与前缀恢复。
+普通显存回归还对照 KVMem FP4 检查 eager/Graph logits，覆盖 replicated、
+layer_shard、context_shard 三种 Indexer 存储、跨页增长和跨请求前缀恢复。
+PD 交接支持 replicated/layer_shard：传输 FP4 K/V、FP8 SWA 和独立
+Indexer，不重新量化；TP 的 BF16/FP8/FP4 均使用 v3 状态格式。
+PD 也支持 P 使用纯 GPU KV、D 使用 KVMem，详见 [PD 部署](fastkv_pd.md)。PD 的 context_shard 限制保持不变。
 在启用 `-DUNIT_TEST=ON` 的 CUDA 构建中，GPU 空闲后可运行：
 
 ```bash
 cmake --build build --target naive_n05_fp4_kv_test naive_n05_fp4_vector_test -j2
 cmake --build build --target naive_n05_verify_graph_test -j2
-ctest --test-dir build -R '^naive_n05_(fp4_(kv|vector)|kvmem(_transition|_prefix)?_fp4_.*)$' --output-on-failure
+ctest --test-dir build -R '^naive_n05_(fp4_(kv|vector)|kvmem(_transition|_prefix)?_fp4_.*|gpu_fp4_.*|pd_.*)$' --output-on-failure
 ```
 
 这是实验路径；上述回归检查存储和执行一致性，不代表 FP4 与原模型精度等价。
@@ -569,35 +601,44 @@ Graph replay 和后缀路由变化下的前缀比较仍要求逐 bit 一致。�
 `cuda_nvfp4_marlin_cross_device_rows`。`speculative_sampling` 还覆盖 CPU 概率与残差采样。
 
 
-## 草稿投影融合与独立 TP
+## 草稿投影融合与独立 TP / DP
 
 草稿 Q/K/V 与 Gate/Up 在模型加载阶段分别合并，沿用 WeightMergeRule 的所有权规则，
 合并成功后删除原条目。上下文 K/V 从合并 QKV 建立只读行视图，不另存合并权重缓存。
 BF16 草稿支持 Q/K RMSNorm、RoPE 和 KV 写入融合；SwiGLU 保留先将 SiLU 舍入为
 BF16 再相乘的数值语义。布局不满足融合条件时保留原算子路径，Graph 和 eager 均可运行。
 
-草稿并行只使用一个配置项 `FASTLLM_DSPARK_TP`：
+草稿默认跟随主模型的 CUDA TP 设备数；未配置主模型 TP 或草稿布局不支持时，
+在切分权重前回退单卡。可用 `--dspark_tp_size N`（别名 `--dspark-tp-size`）
+显式指定草稿卡数，`1` 固定单卡。CLI 优先于兼容的旧环境配置 `FASTLLM_DSPARK_TP`：
 
 | 值 | 执行方式 |
 |---|---|
-| 不设置或 `1` | 单卡草稿，兼容原默认行为 |
+| 不设置 | 自动跟随主模型 CUDA TP，不支持时回退单卡 |
+| `1` | 单卡草稿 |
 | `2`、`4` 等整数 N | QKV/Attention/O 与 MLP 均按 N 卡切分 |
 | `mlp:2`、`mlp:4` 等 `mlp:N` | 每卡计算完整 Attention 并持有完整 KV，只有 MLP 切分 |
 
 配置在草稿第一次使用多卡时固定，不支持加载后切换。Target 已配置 TP 时，草稿采用其
 设备列表的前 N 张卡；否则从草稿当前设备开始，按可见 CUDA 设备编号补齐。不会把
-target/head 的并行度改成 N。上下文 FC 和 Markov proposal 继续在草稿首卡运行。
+target/head 的并行度改成 N。Markov proposal 仍在草稿首卡运行，采样概率直接写入
+各请求的候选链存储，避免一次全词表中间复制；保留相同的概率与 RNG 语义。
+大批量、无需 top-k/top-p 过滤的 proposal 将 BF16 偏置相加与温度 softmax 融合，
+保留 BF16 舍入及归约顺序；小批次和过滤采样沿用原实现。
+支持的 BF16 上下文 FC 按草稿设备复制，大批量已接受特征按行分给各卡投影和归一化，
+TP 模式再汇集结果供 KV 提交使用，小批次保持首卡路径；DP 模式在请求所属卡上
+直接完成 FC、归一化与 KV 投影，减少中间汇集和重复传输。权重副本与工作区纳入启动预热。
 仅 MLP TP 会产生计算所需的 Attention 副本；分片与副本都释放父投影的原始存储，
 不额外保留未分片大矩阵。
 
 并行实现按实际设备数量处理，不限定为双卡或四卡。N 不能超过可用设备数或 target TP
-设备数，MLP 中间维度必须能被 N 整除；完整 TP 还要求 Q/KV 头数能被 N 整除。
-仅 MLP TP 支持单 KV 头。当前路径要求 CUDA embedding、BF16 稠密投影、peer access，
+设备数，MLP 中间维度必须能被 N 整除；完整 TP 要求 Q 头数可分，KV 头数不足时
+在相邻 query 分片间复制完整 KV head。当前路径要求 CUDA embedding、BF16 稠密投影、peer access，
 不支持 low-memory 模式；head_dim 为 4 的倍数且不超过 256，草稿 block 在 2..31 范围。
-不符合要求时明确报错，不在已分片权重上静默退回单卡。
+显式指定不支持的布局时明确报错；自动模式仅在切分前回退，启动日志报告实际并行度。
 
-多卡上下文投影使用逐层 K/V 行视图和 batched GEMM；工作区只保留激活与小指针表，
-不缓存权重副本。草稿拥有独立通信组、持久工作线程和 Executor，不替换 target 的通信组。
+各层 K/V 投影使用权重行视图和 batched GEMM；工作区只保留激活与小指针表，
+不复制未分片的 K/V 权重。草稿拥有独立通信组、持久工作线程和 Executor，不替换 target 的通信组。
 所有从卡提交完成后首卡才允许复用输入存储。Graph 捕获失败时统一释放各卡 graph 并回退
 到相同 TP 策略的 eager 路径。未为上下文更新新增 CUDA Graph。
 
@@ -606,7 +647,29 @@ Linux CUDA CTest 中，`naive_n05_draft_fusion` 与 `naive_n05_draft_kv` 覆盖�
 覆盖完整/仅 MLP TP、MQA、2/4/8 卡、Graph/eager、捕获失败回退和非零首卡。
 TP 改变 GEMM 与跨卡归约顺序，跨策略使用既有数值容差；同一策略 Graph/eager 要求逐位一致。
 
-草稿并行度需按实际硬件和请求测量；默认不自动提高，不承诺线性加速。
+草稿并行度仍需按实际硬件和请求测量，不承诺线性加速。
+
+高并发也可显式使用 `--dspark_dp_size N`（别名 `--dspark-dp-size`），与
+`--dspark_tp_size` 互斥；旧环境入口对应 `FASTLLM_DSPARK_TP=dp:N`。
+每张卡保存完整 BF16 草稿骨干，按完整请求分摊计算，减少草稿层间归约；因此权重占用
+高于 TP。每个请求具有固定的草稿设备，KV 只保存在该设备，请求重排、取消补位和
+缓存存储复用都保留设备归属。DP 不要求 Q/KV 头数或 MLP 宽度能被副本数整除。
+结果按原请求顺序汇集，模型训练的 `block_size` 不变。
+Graph 捕获失败使用相同的 DP eager 路径；不指定 DP 时继续使用默认 TP/单卡选择。
+当前 proposal 与接受/拒绝采样仍在首卡，DP 参数只改变草稿骨干及对应 KV 的分工。
+在纯 Attention DP 的 GPU 分页部署中，草稿可以随请求的 attention 组放置。
+`naive_n05_draft_dp_*` 和 `naive_n05_draft_dp_storage_*` 覆盖 2/4/8 卡、
+Graph/eager、固定 KV 归属、非首卡存活请求与空闲存储复用。
+
+纯 GPU 的 [PD 分离](fastkv_pd.md) 支持草稿 TP 和上述按组放置。P/D 使用相同的草稿模型和兼容的 KV 布局。
+Attention DP 的主 DSA KV 可使用 FP4，FastKV 同时交接独立 FP8 Indexer 和已提交的 BF16 草稿窗口。
+D 端恢复候选空间并使用本地图。KVMem 的 PD 接收适配器目前仍要求关闭草稿。
+
+纯 Attention DP 与兼容的 MegaMoE 布局在验证 Graph 中复用本地 hidden、residual、
+router 和专家分发，避免每层汇集全局 hidden。草稿所需的中间层特征及最终输出仍按
+原行序收集；不支持的模型布局或 eager 验证保留原路径，候选长度和并发数没有特定值限制。
+Hopper 的 FP8 DSA 预取路径支持多个 KV group；满足 GQA/对齐条件时每组共享 KV 加载，
+其余架构与形状保持通用实现。
 
 
 ## 普通 TP 解码合批
@@ -649,3 +712,241 @@ Graph replay 完成后记录新行，每卡批量暂存后统一下载，不将 
 
 历史归档及恢复包含 CPU/GPU 传输，有固定开销；命中 token 数不等于端到端收益。
 短前缀可能不比重新 prefill 更快，应按实际上下文和命中率测量首 token 延迟及生成速度。
+
+## SWA 验证的 Tensor Core PV
+
+以下分别说明独立算子及整层融合。模型优先尝试满足准入条件的整层路径，
+再按 QKV/core/O 分段回退；分段算子的行数调度不代表整层路径的选择。
+
+SM103 的 BF16 环形 SWA 验证在已有准入范围内，按 query/head 工作量选择输出 tile
+和线程数，并用 BF16 MMA 计算 PV。QK、256-lane softmax 归约树和 BF16 概率舍入
+保持原实现；PV 的 FP32 累加顺序不同，因此不保证与标量路径逐位一致。
+当前覆盖 Q/K=192、V=128、窗口128、每个 KV 头对应8个 query 头，及每卡
+8/16/32个 query 头。每行仍独立解析请求缓存、候选 offset 和运行期长度，
+空行不访问 KV；不假定 batch 等于8或只有一个请求。
+
+大 batch 保留先前的 bulk/query-reuse 调度。其他 SM、FP8 KV、非环形缓存和未满足
+准入条件的布局保留原回退；MMA 指令另有编译期 SM80 下限保护。普通单行调用默认
+继续用原 PV。没有新增环境变量、依赖库、权重副本或全局 scratch，也没有改变
+启动期捕图和运行期 Graph 复用的约定。
+
+`naive_n05_swa_verify` 覆盖因果窗口、候选提交/拒绝、动态缓存换绑、空行、多个请求
+及 KV 头布局。MMA 与标量参考按 BF16 误差界比较，缓存、回退和同一路径 Graph
+replay 仍要求逐位一致。单算子误差界不等于整模 logits 误差界；更换累加顺序时
+需分别报告真实激活上的算子误差及完整模型偏移，不能只用 top-1 一致作为精度结论。
+
+## SWA 验证的多行 QKV/RoPE
+
+SM103、每卡 Q 8 头/KV 1 头、BF16 输入/权重/缓存、Q/K=192、V=128、
+hidden=4096、rotary=64、环形窗口128的验证路径，2～16个候选行使用行间共享权重的
+MMA QKV/RoPE。一个 CTA 同时处理最多8行及16个投影通道，把旋转配对的两列安排在
+同一个 CTA 内，直接写 query 和私有候选 KV 槽，省去独立投影归约和 RoPE 节点。
+8行使用片上共享内存预取权重，以改善多层权重超过 L2 的访问；2～7和9～16行
+保留直接读取。预取资源不足时先退到直接读取，再按原有准入回退。
+各行仍携带自己的请求缓存、候选 offset 和运行期有效长度；支持不同请求、非满8行、
+Graph 指针换绑和失活行。权重保持原行主序，不增加权重副本或全局 scratch。
+
+分段 QKV/RoPE 的普通单行解码及单行验证保留原实现。更大行数、其他 SM、FP8 KV、分页/非环形布局、
+bias、别名或资源不满足要求时回退；已支持的1～7行精确 GEMV 仍作为资源回退。
+主机只在 SM103 准入，设备指令有 SM80 编译期保护，另检查实际 kernel image 的
+PTX 版本与动态共享内存配置。沿用 `FASTLLM_NAIVE_SWA_QKV_FUSION`，不新增开关、
+依赖库或运行期捕图流程。DSA 前端的行数准入不随 SWA 扩大。
+
+MMA 改变投影 FP32 累加顺序，保留投影、RoPE 乘积和 V 缩放的 BF16 舍入边界，
+不承诺整模逐位一致。`naive_n05_qkv_test` 对可精确表示的输入要求完整 query/cache
+逐位一致，并用随机输入分别检查每行 Q/K/V 的相对 L2，避免未写缓存稀释误差。
+还覆盖候选共享、窗口边界、失活行、Graph 重放及拒绝时无写入。
+
+## SWA 验证的分段 QKV 与 attention 融合
+
+上述 SM103 BF16 准入下，2～7 个候选行可以在同一 cooperative kernel 内完成
+QKV/RoPE/私有候选 KV 写入和 attention。每行保留独立的请求缓存、候选 offset、
+运行期有效长度和指针换绑；不要求来自同一个请求。候选 KV 全部写完后通过本卡
+cooperative grid 同步再读取；QKV 和 attention 顺序复用动态共享内存，不新增
+持久 scratch、权重副本或跨卡通信状态。
+
+启动前检查实际 kernel image/PTX、共享内存和整个 grid 的同时驻留能力；首次能力
+检查不在捕图中执行。输出须已经分配，输入/输出/缓存别名及布局在写入前检查。
+资源、形状、架构不满足时返回原 QKV/RoPE 和 attention 路径。8 行继续采用已有
+共享内存预取 QKV 和独立 attention，其独立实测更快；更大行数不进入本项融合。
+沿用 `FASTLLM_NAIVE_SWA_QKV_FUSION` 与 `FASTLLM_NAIVE_SWA_CORE`，任一关闭均回退。
+不新增依赖、环境变量或请求期间捕图逻辑。
+
+融合 QKV 使用 32 个 warp 分摊 K 维，分段路径使用 16 个，FP32 累加顺序不同；
+BF16 投影、RoPE 和 V 缩放边界不变。测试分别检查逐行 Q/K/V/attention 相对 L2，
+未写缓存保持逐位一致，并覆盖失活行、多请求、窗口边界、Graph 重放和无写入拒绝。
+此分段回退仍有前置 AddNorm 和后继 O/TP 边界；满足下文整层融合条件时优先使用整层路径。
+
+## SWA 验证的分段 O 投影与 TP 归约
+
+SWA 多行验证可显式允许 BF16 MMA 投影，将 O、TP 和残差相加合并到一个 kernel。
+当前准入为 SM103、TP8、2～8个连续展平行、O=[4096,1024]，输入/输出为 BF16。
+每行独立投影、归约和残差更新，不要求各行属于同一个请求。其他行数、布局、
+数据类型和架构沿用原投影/通信路径；普通解码与 DSA 不自动启用这项数值策略。
+
+保留原接口及其数值行为。带投影策略的接口只有显式允许时才选择 MMA，
+`orderedProjection` 优先，仍使用原补偿 GEMV或八行 GEMM。MMA 不可用时退回原路径，
+原路径的权重辅助缓存、输出布局和启动期准备要求仍然适用。新内核在初始化时统一
+检查8个设备的实际 kernel image、PTX 版本及整个 cooperative grid 的驻留能力，
+任何设备不支持均保留原实现，不在运行期重新捕图或更换捕获的内核。
+
+MMA 改变本卡投影的 FP32 累加顺序；本卡结果仍先舍入 BF16，通信仍打包两个 BF16，
+接收后按 rank 0～7 的顺序求和并舍入 BF16，残差相加的 BF16 边界也保持不变。
+沿用已有 mailbox、每行代际计数和图工作区；只在 CTA 的共享内存中暂存输入与部分和，
+没有新增常驻权重副本、通信缓冲、依赖库或环境变量。MMA 本身无需 BLAS bias cache，
+可直接读取借用的连续行主序权重。
+
+`naive_n05_swa_output_mma` 覆盖2～8行数值、Graph/eager逐位一致、借用权重、
+单个rank不满足准入时的集体拒绝、不同形状排队和代际回绕；另保留旧路径与
+禁用融合测试。真实激活误差及完整 logits 偏移需分别报告，单算子误差不能替代
+生成质量评估。
+
+## SWA 验证的整层融合
+
+SM103、TP8、BF16 的驻留验证路径可把上一层 FFN 残差、输入 RMSNorm、
+QKV/RoPE/候选 KV、SWA attention、O 投影、TP 归约与残差相加放入一个
+cooperative kernel。后继 post-attention RMSNorm/router 继续使用独立融合算子。
+使用原始行主序 BF16 权重、既有工作区和八行 mailbox，不生成权重副本或新增持久缓冲。
+
+算子支持 1～64 个展平查询行；模型默认仅在 1～16 行使用整层融合，超过 16 行
+保留原整块 GEMM 分派，避免大批次因查询分块重复读权重而变慢。
+每请求候选 offset 为 0～7，允许多个请求、不同候选长度、
+失活行及 GPU 指针表换绑。它不表示一个请求支持 64 个连续候选。
+1～8 行按 CTA 归一化并用 Tensor Core QK/PV；9～64 行优先逐行归一化一次，
+QKV 和 O 投影让每个原始权重片段服务两个 N8 查询块，attention 使用 Tensor Core QK/PV。
+归一化向量读取 residual 后仍按原逐线程顺序累加，保留 BF16 舍入边界；QKV/O 从现有
+normed/attention 工作区直接读入寄存器，动态 shared memory 为 32 KiB。
+任一 rank 不支持该实现时，整组回退原 N8 staging 与标量 QK 路径，继续使用同一个
+八行 mailbox；没有新增权重缓存或显存缓冲。所有候选写入完成后才允许相应 attention
+读取，最后一次 grid 同步保证更新 hidden 前所有输入读者已退出。
+草稿所需上一层特征在加入 attention 残差之前导出，保留 BF16 相加的数值边界。
+
+几何条件为 hidden=4096、每卡 Q=8/KV=1、QK=192/V=128、rotary=64、窗口128，
+环形 KV 至少容纳 136 行。整个 TP 组在写入前共同检查形状、类型、容量、布局、别名、
+实际 kernel image、共享内存及 cooperative grid 驻留能力。不支持时共同返回分段路径，
+补齐延迟残差、输入归一化和草稿特征，继续使用既有 QKV/core/O 逐级回退。
+更新 residual 的 MoE 后端不强制延迟，混推、其它 SM 和其它形状保留原来的调用方式。
+
+沿用 `FASTLLM_NAIVE_SWA_FUSION`、`FASTLLM_NAIVE_SWA_QKV_FUSION`、
+`FASTLLM_NAIVE_SWA_CORE`；任一关闭均不使用新的整层融合，没有新环境变量或外部库依赖。
+能力探测在 TP 初始化时完成；图所需缓冲、通信指针和草稿特征均在启动预热时准备，
+请求期间只重放既有图，不增加运行期捕图。
+
+`naive_n05_swa_verify_layer` 和禁用测试覆盖 TP8 数值、草稿特征、不同请求长度、
+单卡拒绝导致整组回退，以及一次捕图后的长度变化和 KV 换绑。数值检查按输出行和
+实际写入的候选 KV 行计算相对 L2（阈值0.3%），未写 KV 和草稿特征要求逐位一致。
+资源准入测试另覆盖可选 kernel 的 image、共享内存及驻留能力失败，确认旧后端仍可用。
+BF16 MMA 和归一化归约允许受控数值差异；完整 logits 和采样轨迹应另作模型级检查。
+
+
+## DSA 验证的多请求调度
+
+SM103 整层融合在 9～16 个展平查询行时使用两组 N8，共享 QKV、Indexer
+投影及 O 投影的权重读取。每行的 FP32 累加顺序和 BF16 舍入边界保持原样；
+TP 输出仍复用原来的八行 mailbox，并按两段完成通信，不扩展通信存储。
+
+两个请求的有效长度均不超过 16384、且 cooperative grid 能均分时，
+Indexer 和 Top-K 使用两个独立的 CTA 子组并行执行。每个子组保留自己的
+Top-K 分支和完成代数；即使一个请求为空，或两者分别走 local/grid Top-K，
+也不要求两个请求经过相同数量的同步点。其计数器在进入子组前通过全 grid
+同步初始化，子组中的 CTA 均由 cooperative launch 保证驻留。
+子组临时区把 logit stride 缩到 16K，并复用选择阶段尚未使用的 attention
+空间，两个视图仍落在原来的单请求 64K workspace 内。超过 16K、请求数不符
+或 grid 不能均分时，设备端自动恢复逐请求 Indexer/Top-K；Graph 重放也能跨越边界。
+
+所有请求的选中索引写入已有 layer workspace 后，attention 按查询行和 split
+统一分派。生产阶段不等待其他 CTA，全 grid 发布 partial 后再分派 head/value
+归约，避免任务数超过驻留 CTA 数时相互等待。它借用已经失活的 logit 区域，
+不新增 GPU allocation、权重副本、环境开关或 serving capture。
+输入仍使用各请求独立的 cache、页表和 live length；整体融合的行数上限及
+更大 batch 的既有回退保持不变。
+
+naive_n05_dsa_layer_test 覆盖不等长请求、多请求、独立 stream/Graph、TP8、
+分页及指针换绑，并重放 16K 和每子组单 tile 的边界两侧，以及两个请求使用
+不同 Top-K 分支的情形。误差准则仍为逐行 L2 <= 0.006*reference_L2 + 1e-6。
+
+两个完整的八行请求还可使用八个 attention split，每个 split 最多处理 256 个
+选中 token；归约 CTA 覆盖一个 head 的全部 128 个 value 通道。两阶段分别为
+128 个任务，减少在驻留 grid 上的第二波任务。partial 的物理 stride 仍为原来
+16 个 split，复用原空间；只扩大 CTA shared memory，不新增显存工作区。
+更高 shared memory 的可选 kernel 在预热时检查 image 和驻留能力；不满足时，
+或请求数/行数不是两个完整八行请求时，继续使用 16 split、64 通道的调度。
+这一改变调整 softmax 分段合并顺序，继续使用上述逐行 L2 阈值与独立 stream/TP 测试。
+
+## 草稿 Head 与 context 的请求分组
+
+TP8 融合草稿的 verification composite 将请求按两个一组执行 Head 投影，
+同一权重片段服务两个 N8 输入。每请求保持原来的八路 FP32 累加、BF16 舍入、
+Markov 七步采样、随机种子和 mailbox。第二组小输入直接读取，复用原 partial
+空间；仅 shared memory 多保留一组 logits。完整拒绝采样概率继续异步导出。
+
+prepared context 也按两个请求共享 FC 权重读取，保持每请求四路 FP32 累加顺序；
+TP 归约、归一化、五层 KV 投影和写入仍按请求顺序进行。两组 FC 暂存都放入原
+context shared memory 中，复用原 lane 工作区。每请求的接受长度、位置和 cache
+指针独立；若 cache 或输入/cache 区间存在交叉别名，设备端回退逐请求执行并
+在请求间完成全 grid 同步，保留原先的读写依赖。
+
+分组有固定上限，更多请求重复两请求组，奇数尾部用原单请求 kernel；所有设备
+必须通过可选 kernel 的 image/shared-memory/驻留探测，否则整组保留原路径。
+不新增权重副本、GPU allocation、环境变量或 serving capture。
+`tests/naive_n05_draft_fused/head.py` 检查 1～8 请求的采样和导出结果逐位一致；
+`context.py` 检查动态接受数、不同请求长度、奇数尾部、缓存历史/边界保护和两类
+别名回退，数值阈值仍为逐行相对 L2 <= 0.006。加 `--bench` 可测 composite 入口，
+该时间包含提交及跨卡等待，算子纯时间另用 NSYS 分析。
+
+## 多请求验证的分段算子分派
+
+超过整层融合的 16 行边界后，SM103 的分段验证路径按工作量选择 core：
+
+- BF16 环形 SWA、支持的 Q/KV head 比例和候选 offset 保持原准入。
+  32 行及以上、`Q heads × rows <= 320` 时优先使用现有逐行 Tensor Core core；
+  更大工作量继续使用 query-reuse/bulk 路径。描述符分块和请求独立 KV 绑定不变。
+- H4096、256 experts、16 字节对齐的 FP32 Router 权重，在超过 16 行且
+  exact-batch 策略允许时，每个 CTA 让 8 行共享 8 个 expert 的原始权重。
+  残差/RMSNorm 的 BF16 边界不变；Router FP32 点积改变归约顺序，按单算子
+  绝对误差 `<1e-5`、相对 L2 `<1e-6` 校验，并检查测试输入的 Top-K ID 一致。
+  小行数、其它架构、形状、对齐和 exact-batch 限制保留原分派。
+- DSA cooperative core 内部仍按最多 8 行依次处理。24～31 行且全部缓存
+  capacity 不超过 32768 时，选择既有批量 indexer＋attention 路径；更长
+  上下文继续使用原 cooperative core，32 行及以上沿用原批量路径。
+  分派只使用静态形状/容量，不读取设备上的实时长度，也不在请求期间重新捕图。
+
+这些分派不新增 GPU 工作区、权重副本或环境变量。测试覆盖独立请求、
+尾块、32 行边界、较大行数、动态长度、KV/page 换绑及并行 CUDA Graph；
+DSA 另检查 64K 容量仍可使用原融合路径。
+### DSpark 工具约束采样图
+
+CUDA 的非贪婪 DSpark 采样支持 MiMo 工具语法约束，无需额外开关。
+同一批次草稿长度一致、采样参数满足现有 CUDA 采样条件时，语法 mask 选择、
+采样和状态推进在草稿采样图中完成；工具定义和初始状态是每轮输入，不作为图缓存键。
+验证使用草稿各位置保存的分支状态，一次批量应用 mask，避免逐请求上传词表掩码。
+
+语法前端编译为通用的字节状态转移表和去重 token 位图。同 tokenizer、工具定义及
+停止规则共享 CPU 编译结果，GPU 按设备缓存表；当前批次持有生命周期租约。
+GPU 推测状态不覆盖正式请求状态，只有实际输出 token 才推进后者，拒绝采样仍保留
+实际使用的草稿概率。Greedy、有限 Top-k、惩罚项及不满足图条件的批次保留现有回退。
+
+`mimo_tool_grammar`、`mimo_tool_sampling` 和 `token_constraint_cuda` 覆盖 CPU/GPU
+掩码一致性、图重放、混合工具定义、非法分支及拒绝位置。独立算子测速可运行
+`token_constraint_cuda_test --benchmark`；其耗时仅包含采样和约束处理，不代表模型总耗时。
+
+### 可选的普通投影 FP8
+
+普通投影默认保持模型原始精度。使用现有 `--dtype_config projection-fp8.json`
+可显式把主模型的 attention / dense MLP 投影转成逐输出通道 FP8；示例文件内容：
+
+```json
+[
+  {"key": "^model\\.layers\\.\\d+\\.(self_attn|mlp)\\.[^.]*_proj\\.weight$", "dtype": "fp8_e4m3_perchannel"}
+]
+```
+
+再加 `--fp8_prefill true`，支持的 CUDA 设备在 prefill 中使用逐 token FP8 激活和
+FP8 Tensor Core 计算，输出仍为 BF16。此参数复用已有的 native FP8 开关，不新增环境变量。
+`false` 使用 FP8 权重的原有计算路径，`auto` 沿用现有策略；未指定 dtype 配置时，
+不会因此量化 BF16 权重。Naive 的 BF16 激活 W8A8 路径仅在显式启用时使用。
+
+上述规则不包含专家、router、embedding、lm_head 或外挂草稿；也可缩小正则范围只选择部分投影。
+不支持的 CUDA 版本/设备、形状、Graph 捕获及小批量保留原有权重量化实现。
+转换权重和量化激活都会引入数值误差，需要按实际语料评估；关闭激活量化不会还原已量化权重，
+恢复原始精度须移除 dtype 配置后重新加载模型。

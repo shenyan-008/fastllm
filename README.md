@@ -2,12 +2,13 @@
 
 [English](README_EN.md) · [快速开始](#快速开始) · [`--auto` 调节指南](docs/auto.md) · [文档](docs/README.md) · [Benchmark](docs/benchmark.md) · [版本日志](docs/version.md)
 
-FastLLM 是用于本地运行和服务部署的大模型推理引擎，核心运行时使用 C++，不依赖 PyTorch。支持稠密与 MoE 模型、GPU/CPU/NUMA/磁盘混合推理，以及多卡部署。
+FastLLM 是用于本地运行和服务部署的大模型推理引擎，支持语言模型、图片生成和视频生成。核心运行时使用 C++，不依赖 PyTorch；支持稠密与 MoE 模型、GPU/CPU/NUMA/磁盘混合推理，以及多卡部署。
 
 - **自动部署**：使用 `--auto` 规划设备、内存、专家缓存和上下文，也可覆盖常用参数。
 - **浏览器启动器**：下载模型、保存配置、查看日志，直接在工作室中对话或使用 Agent。
 - **兼容 API**：提供 OpenAI Chat Completions、Responses 和 Anthropic Messages 接口。
-- **多种权重格式**：支持 Safetensors、FastLLM、AWQ 和已适配的 GGUF，具体范围见[模型指南](#模型部署指南)。
+- **多种权重格式**：支持 Safetensors、FastLLM、AWQ、已适配的 GGUF 和 EXL3；DeepSeek-V4.1-Flash 支持原版、Unsloth 与 GSQ-RCO 量化模型，见[支持范围与部署](docs/deepseek_v41.md#模型与权重格式)。
+- **图片与视频生成**：支持 MiniMax-H3、Pika H3 Flex、MiniMax-H3-Image 和 Qwen-Image-2.1，提供原生推理与 HTTP 接口。启动器、量化、多卡和 API 用法见[图片与视频生成指南](docs/image-video.md)。
 
 ## 快速开始
 
@@ -96,14 +97,16 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 | Qwen4-Exp / Qwen3.8-Flash-Next | [Flash-Next 用户手册](docs/qwen3.8-flash-next/README.md) |
 | Qwen3.5 / Qwen3.6 / Qwen3.8 | [Qwen 指南](docs/qwen3.md) |
 | DeepSeek-V4 / V4-Flash | [DeepSeek-V4 指南](docs/deepseek.md) |
-| DeepSeek-V4.1-Flash 1017 | [DeepSeek-V4.1 指南](docs/deepseek_v41.md) |
+| DeepSeek-V4.1-Flash 1017（原版 / Unsloth / GSQ-RCO / EXL3） | [格式支持、自动部署与 DSpark](docs/deepseek_v41.md) |
 | Clover-35B-A3B-Preview | [Clover 单卡指南](docs/clover.md) |
 | Kimi-K3 | [Kimi-K3 指南](docs/kimi_k3.md) |
 | GLM-5 / GLM-5.3-Flash | [GLM-5 指南](docs/glm5.md) |
 | Dots3-Note / Laguna | [Dots3-Note](docs/dots3_note.md) · [Laguna](docs/laguna.md) |
 | HY-Nomas | [世界模型与 HTTP Demo 部署](docs/hy_nomas.md) |
 | LingBot World 2.0 1.3B | [原生推理、世界会话与 HTTP Demo](docs/lingbot_world.md) |
-| MiniMax-H3（T2VA） | [原生音视频生成与 HTTP Demo](tools/minimax_h3/README.md) |
+| MiniMax-H3 / Pika H3 Flex | [视频生成、首尾帧与参考素材](docs/image-video.md#视频生成minimax-h3--pika-h3-flex) |
+| MiniMax-H3-Image | [图片生成与参考图编辑](docs/image-video.md#图片生成minimax-h3-image) |
+| Qwen-Image-2.1 | [图片生成、编辑与 HTTP 服务](docs/image-video.md#图片生成qwen-image-21) |
 
 其他模型见[支持列表](docs/models.md)。让 Agent 帮忙部署时，可先提供[模型与参数速查](docs/model-deployment-agent.md)。实测速度与硬件、请求和量化格式有关，见 [Benchmark](docs/benchmark.md)。
 
@@ -157,8 +160,10 @@ FastLLM 的实现参考或使用了以下开源项目与文章中的思路或代
 - [Transformers](https://github.com/huggingface/transformers)：模型结构与参考实现。
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) 和 [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp)：GGUF 量化格式与 kernel。
 - [Strata](https://github.com/Niko1221/Strata)：一些算子。
+- [ExLlamaV3](https://github.com/turboderp-org/exllamav3)（Turboderp，MIT）：EXL3 格式、码本、trellis 解码及 Tensor Core tile 解码的原始参考来源；保留其 [MIT 许可证](third_party/maya_exl3/LICENSE.exllamav3)。
+- [Project Maya](https://github.com/mw00/project-maya)（MIT）：FastLLM 的 EXL3 CUDA 内核直接移植自其基于 ExLlamaV3 的适配实现，并增加 FastLLM 的算子接入与优化；保留 [Maya 许可证](third_party/maya_exl3/LICENSE)。导入版本、源码哈希、来源链和本地修改见 [EXL3 引用说明](third_party/maya_exl3/NOTICE.txt)。EXL3 CPU 和 portable CUDA 回退算子由 FastLLM 独立实现。 仅内置上述 CUDA 算子及其必要头文件，不需要外部 Maya 工程、Python 包或推理运行时；后端选择见[算子策略](docs/kernel-policy.md)。
 - [KVMem / kvmem-llama.cpp](https://github.com/kvmem/kvmem-llama.cpp)：分层 KV 缓存与内容检索的设计参考，包括固定 GPU 工作集、主机 KV 备份和 pre-RoPE mean-K 检索。FastLLM 接入说明见 [KVMem 文档](docs/kvmem.md)。
-- [FlashInfer](https://github.com/flashinfer-ai/flashinfer)：Attention、MLA 等算子。
+- [FlashInfer](https://github.com/flashinfer-ai/flashinfer)：Attention、MLA 等算子。MiMo/Naive 的 SM120 MXFP4 可选 EP 后端直接调用其 [SM120 CuTeDSL MegaMoE](https://github.com/flashinfer-ai/flashinfer/tree/main/flashinfer/moe_ep/kernel_src/sm120/split_cutedsl_megakernel)（Apache-2.0）；FastLLM 提供同进程对称内存、权重适配与原生 CUDA 图回放。此后端使用随包分发的预编译 CUBIN；权重重排、P2P 工作区和完整图均由原生 C++/CUDA 管理，运行时不依赖 FlashInfer、PyTorch、Triton、CuTeDSL 或 cuda-python。开发者重新生成算子包时才需要这些编译工具；当前随包提供 SM120/110 SM、EP4/EP8、H4096/I2048/E256/top-k8 的版本；不同模型维度或 EP 配置需要重新生成。来源见[引用说明](third_party/flashinfer_sm120_ep/NOTICE.txt)，容量分桶、分块和生成方法见[使用说明](tools/mega_moe_sm120/USAGE.txt)。原 SM90 FP8 后端保持内置。
 - [TurboMind / LMDeploy 的 GEMM 内核](https://github.com/InternLM/lmdeploy/tree/main/src/turbomind/kernels/gemm)：仓内 `third_party/turbomind` 的 SM70 s884（`SM70_MMA_884` / HMMA 8x8x4）核心由其源码移植，并在其上接入 AWQ INT4、块缩放 FP8 与 NVFP4 Linear。
 - [1Cat-vLLM 的 SM70 TurboMind 适配](https://github.com/1CatAI/1Cat-vLLM/tree/main/csrc/sm70_turbomind)：AWQ 接入及 FP8/NVFP4 类型、布局和小批量 tactic 的参考来源；FastLLM 侧另行实现了无 Torch 的原始指针桥接、模型权重格式转换、非对齐 padding、回退和调度。
 - [KTransformers](https://github.com/kvcache-ai/ktransformers/blob/main/csrc/ktransformers_ext/cpu_backend/backend.cpp)：MoE 动态线程调度；另见[思路介绍](https://zhuanlan.zhihu.com/p/1900318746402329329)。

@@ -18,7 +18,7 @@ void NaiveN05FlashModel::ConfigureKvMem(const KvMemConfig &config) {
     throw std::invalid_argument("MiMo KVMem requires CUDA");
 #else
     if (tpDevices.size() < 2 || GetKVCacheInCPU() || dataType != BFLOAT16 ||
-        !FastllmNaiveAttentionKVType(kvCacheDataType) || maxBatch < 1 || maxBatch > MaxTPDecodeBatch)
+        !FastllmNaiveAttentionKVType(kvCacheDataType) || maxBatch < 1 || maxBatch > 512)
         throw std::invalid_argument("MiMo KVMem requires CUDA TP, BF16 compute, BF16/FP8/FP4 DSA KV, explicit max_batch in [1,512]");
     if (draftEnabled && kvCacheDataType == FP4_E2M1)
         throw std::invalid_argument("MiMo FP4 DSA KV does not support draft decoding");
@@ -36,7 +36,7 @@ void NaiveN05FlashModel::ConfigureKvMem(const KvMemConfig &config) {
     const uint64_t tokens = GetMaxTokens() > 0
         ? uint64_t(GetMaxTokens() / page) * page : uint64_t(owners) * perRequest;
     const uint64_t bytes = tokens * std::count(slidingLayers.begin(), slidingLayers.end(), 0) *
-        tpDevices.size() * std::max(1, full.kvHeads / (int)tpDevices.size()) *
+        tpDevices.size() * std::max(1, full.kvHeads / AttentionTPSize()) *
         GetDataBytes(kvCacheDataType, 1, full.headDim + full.valueDim);
     if (tokens < perRequest || tokens < uint64_t(owners) * page || tokens > INT_MAX || bytes > config.hostBytes)
         throw std::invalid_argument("MiMo KVMem token pool must fit one max_tokens request, one page per graph slot, and the host budget");
@@ -56,22 +56,27 @@ NaiveN05FlashModel::SparseKvState::~SparseKvState() {
 #endif
 
 void NaiveN05FlashModel::OnResponseContextFinished(ResponseContext *context) {
-    if (!sparseKv || !context->isEnding || context->pastKeyValues.empty() ||
-        !context->pastKeyValues.front().first.kvStorageOwner) return;
+    if (!context->isEnding || context->pastKeyValues.empty()) return;
+    const auto &first = context->pastKeyValues.front().first;
+    if (sparseKv ? !first.kvStorageOwner : (tpPagedCaches.empty() || !first.multiDeviceData)) return;
     auto *detail = inference_trace::CurrentDetail();
     if (detail) detail->Count("finish.layers", context->pastKeyValues.size());
-    inference_trace::DetailSpan finishTrace("finish.request_id_lock", detail);
-    {
-        std::lock_guard<std::mutex> guard(tpRequestMutex);
-        tpRequestIds.erase(&context->pastKeyValues.front().first);
-    }
+    inference_trace::DetailSpan finishTrace("finish.request_state", detail);
+    // History was published before marking the request finished. Retire its
+    // private state now; output queues and statistics outlive the GPU cache.
+    // The later client-side removal can repeat this cleanup safely.
+    OnResponseContextRemoved(context);
     finishTrace.Next("finish.detach_descriptors");
+    ReleaseRequestWindowStorage(context);
+}
+
+void NaiveN05FlashModel::ReleaseRequestWindowStorage(ResponseContext *context, int threadLimit) {
     // Retain the lease until all borrowed descriptors are detached. Forward
     // completion already synchronized the rank streams before publication.
     std::vector<Data *> leaves;
     for (auto &pair : context->pastKeyValues) for (Data *root : {&pair.first, &pair.second})
         for (auto &entry : root->multiDeviceDatas) leaves.push_back(entry.second);
-    pagedCacheExecutor.ReleaseReferences(leaves, GetThreads());
+    pagedCacheExecutor.ReleaseReferences(leaves, threadLimit);
     auto lease = std::move(context->pastKeyValues.front().first.kvStorageOwner);
     for (auto &pair : context->pastKeyValues) for (Data *root : {&pair.first, &pair.second}) {
         // The root only mirrors rank zero after generic prefix restoration.
@@ -81,7 +86,6 @@ void NaiveN05FlashModel::OnResponseContextFinished(ResponseContext *context) {
         root->dims.clear(); root->expansionDims.clear(); root->strides.clear();
         root->expansionSize = root->expansionBytes = 0;
     }
-    finishTrace.Next("finish.release_lease");
 }
 
 void NaiveN05FlashModel::InitSparseKv() {
@@ -90,7 +94,7 @@ void NaiveN05FlashModel::InitSparseKv() {
     const int owners = DecodeGraphBatchBuckets(maxBatch).back(), ranks = tpDevices.size();
     const int page = GetPageLen(), windowCapacity = (window + (draftEnabled ? draftBlock + 1 : 0) + 127) / 128 * 128;
     const int queries = std::min(kvMemConfig.residentTokens / indexTopK, draftEnabled ? std::min(8, draftBlock + 1) : 1);
-    const int indexPage = indexerContextSharding ? page / ranks : page;
+    const int indexPage = indexerContextSharding ? page / AttentionTPSize() : page;
     const int tokens = (kvMemConfig.maxTokens + page - 1) / page * page;
     const int pages = tokensLimit / page, unit = AuxiliaryKVType() == FP8_E4M3 ? 1 : 2;
     const DataType stagingType = kvCacheDataType == FP4_E2M1 ? BFLOAT16 : kvCacheDataType;
@@ -103,7 +107,7 @@ void NaiveN05FlashModel::InitSparseKv() {
     for (int layer = 0; layer < block_cnt; ++layer) if (slidingLayers[layer])
         for (int part = 0; part < 2; ++part) {
             prefixes->offsets[layer * 2 + part] = prefixes->slotBytes;
-            prefixes->slotBytes += size_t(window) * std::max(1, sliding.kvHeads / ranks) *
+            prefixes->slotBytes += size_t(window) * std::max(1, sliding.kvHeads / AttentionTPSize()) *
                 (part ? sliding.valueDim : sliding.headDim) * unit;
         }
     prefixes->slotBytes = (prefixes->slotBytes + 255) / 256 * 256;
@@ -113,18 +117,20 @@ void NaiveN05FlashModel::InitSparseKv() {
         const int64_t reserve = totalBytes.at(device) * (1.0 - GetGpuMemRatio());
         prefixBudget = std::min<int64_t>(prefixBudget, (int64_t)freeBytes.at(device) - reserve);
     }
-    const int prefixSlots = prefixes->SlotCount(owners, prefixBudget);
+    const int localOwners = WindowRequestsPerGroup(owners);
+    const int prefixSlots = reserveWindowHistory ? prefixes->SlotCount(localOwners, prefixBudget) : 0;
+    const int totalSlots = prefixSlots * attentionDP;
     prefixes->storage.resize(ranks);
     tpPagedCaches.resize(ranks);
     size_t hostBytes = 0;
     for (int rank = 0; rank < ranks; ++rank) {
         size_t deviceBytes = size_t(prefixSlots) * prefixes->slotBytes +
-            size_t(PrefixPool::DraftShardSlots(prefixSlots, rank, ranks)) * prefixes->draftSlotBytes;
+            size_t(PrefixPool::DraftShardSlots(totalSlots, rank, ranks)) * prefixes->draftSlotBytes;
         for (int layer = 0; layer < block_cnt; ++layer) {
             const auto &cfg = slidingLayers[layer] ? sliding : full;
             const size_t width = GetDataBytes(LayerKVType(layer), 1,
-                std::max(1, cfg.kvHeads / ranks) * (cfg.headDim + cfg.valueDim));
-            if (slidingLayers[layer]) deviceBytes += size_t(owners) * windowCapacity * width;
+                std::max(1, cfg.kvHeads / AttentionTPSize()) * (cfg.headDim + cfg.valueDim));
+            if (slidingLayers[layer]) deviceBytes += size_t(localOwners) * windowCapacity * width;
             else {
                 // Sparse storage: hot KV, bidirectional maps, eviction workspace,
                 // selected indices and metadata. Charge graph padding as owners.
@@ -135,7 +141,7 @@ void NaiveN05FlashModel::InitSparseKv() {
                     deviceBytes += size_t(pages) * indexPage * IndexerCacheWidth(AuxiliaryKVType()) * unit;
             }
         }
-        deviceBytes += size_t(tokens) * std::max(1, full.kvHeads / ranks) *
+        deviceBytes += size_t(tokens) * std::max(1, full.kvHeads / AttentionTPSize()) *
             (full.headDim + full.valueDim) * stagingUnit;
         const size_t reserve = totalBytes.at(tpDevices[rank]) * (1.0 - GetGpuMemRatio());
         if (freeBytes.at(tpDevices[rank]) <= reserve || deviceBytes > freeBytes.at(tpDevices[rank]) - reserve)
@@ -151,14 +157,14 @@ void NaiveN05FlashModel::InitSparseKv() {
         managers.resize(block_cnt * 2);
         auto allocate = [&](Data &data, int count, int width) {
             data.dataType = AuxiliaryKVType(); data.UpdateUnitSize();
-            data.Resize({owners, count, width});
+            data.Resize({localOwners, count, width});
             data.ToDevice(DataDevice::CUDA, {tpDevices[rank]}, false);
             data.Allocate(false);
         };
         size_t measured = 0;
         for (int layer = 0; layer < block_cnt; ++layer) {
             const auto &cfg = slidingLayers[layer] ? sliding : full;
-            const int heads = std::max(1, cfg.kvHeads / ranks);
+            const int heads = std::max(1, cfg.kvHeads / AttentionTPSize());
             if (slidingLayers[layer]) {
                 allocate(r->windows[layer].first, windowCapacity, heads * cfg.headDim);
                 allocate(r->windows[layer].second, windowCapacity, heads * cfg.valueDim);
@@ -173,7 +179,7 @@ void NaiveN05FlashModel::InitSparseKv() {
             sc.keyRowBytes = GetDataBytes(kvCacheDataType, 1, heads * cfg.headDim);
             sc.valueRowBytes = GetDataBytes(kvCacheDataType, 1, heads * cfg.valueDim);
             sc.hostBudgetBytes = size_t(tokensLimit) * (sc.keyRowBytes + sc.valueRowBytes);
-            r->layers[layer] = std::make_unique<KvMemSparseCache>(sc);
+            r->layers[layer] = std::make_shared<KvMemSparseCache>(sc);
             hostBytes += r->layers[layer]->HostBytes();
             measured += r->layers[layer]->DeviceBytes();
             for (int part = 0; part < 2; ++part) {
@@ -189,7 +195,7 @@ void NaiveN05FlashModel::InitSparseKv() {
                 managers[layer * 2 + part] = std::move(manager);
             }
             if (HasLocalIndexer(layer, rank)) {
-                auto index = std::make_unique<PagedCacheManager>();
+                auto index = std::make_shared<PagedCacheManager>();
                 index->pageLen = indexPage; index->maxPages = pages;
                 index->kvCacheFp8Indexer = fp8IndexerCache;
                 index->dataType = AuxiliaryKVType(); index->UpdateUnitSize();
@@ -203,7 +209,7 @@ void NaiveN05FlashModel::InitSparseKv() {
         for (int part = 0; part < 2; ++part) {
             Data &data = part ? r->stageValue : r->stageKey;
             data.dataType = stagingType; data.UpdateUnitSize();
-            data.Resize({1, tokens, std::max(1, full.kvHeads / ranks) * (part ? full.valueDim : full.headDim)});
+            data.Resize({1, tokens, std::max(1, full.kvHeads / AttentionTPSize()) * (part ? full.valueDim : full.headDim)});
             data.ToDevice(DataDevice::CUDA, {tpDevices[rank]}, false); data.Allocate(false);
             measured += data.GetBytes();
         }
@@ -218,14 +224,15 @@ void NaiveN05FlashModel::InitSparseKv() {
             tpDevices[rank], measured / 1048576.0);
         state->ranks.push_back(std::move(r));
     }
-    for (int slot = owners - 1; slot >= 0; --slot) state->free.push_back(slot);
+    activeWindowSlots = std::make_shared<WindowSlots>();
+    activeWindowSlots->Init(attentionDP, localOwners, attentionDP > 1 ? localOwners - RunningRequestsPerGroup(maxBatch) : 0);
     state->queries = queries;
     sparseKv = std::move(state);
     if (prefixSlots) {
         if (prefixes->draftSlotBytes) {
             prefixes->draftStorage.resize(ranks);
             for (int rank = 0; rank < ranks; ++rank) {
-                const int slots = PrefixPool::DraftShardSlots(prefixSlots, rank, ranks);
+                const int slots = PrefixPool::DraftShardSlots(totalSlots, rank, ranks);
                 if (!slots) continue;
                 FastllmCudaSetDevice(tpDevices[rank]);
                 auto &storage = prefixes->draftStorage[rank];
@@ -234,7 +241,7 @@ void NaiveN05FlashModel::InitSparseKv() {
                 storage.ToDevice(DataDevice::CUDA, {tpDevices[rank]}, false); storage.Allocate(false);
             }
         }
-        for (int slot = 0; slot < prefixSlots; ++slot) prefixes->freeSlots.push_back(slot);
+        prefixes->slots.Init(attentionDP, prefixSlots);
         prefixPool = std::move(prefixes);
         printf("[MiMo KVMem prefix cache] %d window slots, %d reserved per request, %.2f MiB/GPU within KV budget.\n",
             prefixSlots, PrefixSnapshotsPerRequest, prefixPool->slotBytes * prefixSlots / 1048576.0);
@@ -252,18 +259,16 @@ void NaiveN05FlashModel::InitSparseKv() {
 void NaiveN05FlashModel::AttachSparseKv(const std::vector<std::pair<Data *, Data *>> &roots) {
 #ifdef USE_CUDA
     if (!sparseKv) return;
-    auto lease = std::static_pointer_cast<SparseKvState::Lease>(roots.front().first->kvStorageOwner);
-    if (lease) return;
-    InvalidateTensorParallelCache(roots.front().first);
-    {
-        lease = std::make_shared<SparseKvState::Lease>();
-        lease->storage = sparseKv;
-        std::lock_guard<std::mutex> lock(sparseKv->mutex);
-        if (sparseKv->free.empty()) { lease->storage.reset(); throw std::runtime_error("MiMo KVMem request slots exhausted"); }
-        lease->slot = sparseKv->free.back(); sparseKv->free.pop_back();
-        roots.front().first->kvStorageOwner = lease;
-    }
-    const int slot = lease->slot, ranks = tpDevices.size();
+    Data &key = *roots.front().first;
+    // Scheduled requests already hold a lease. Direct forwards and graph capture
+    // also bind padding rows, using the remaining physical window storage.
+    if (!ReserveWindow(key, false)) throw std::runtime_error("MiMo KVMem request slots exhausted");
+    auto lease = std::static_pointer_cast<WindowLease>(key.kvStorageOwner);
+    if (lease->sparse) return;
+    lease->sparse = sparseKv;
+    InvalidateTensorParallelCache(&key);
+    const int slot = lease->slots->Row(lease->id), ranks = tpDevices.size();
+    const auto devices = attentionDP > 1 ? roots.front().first->dataDeviceIds : tpDevices;
     std::shared_ptr<PrefixSnapshot> snapshot;
     {
         std::lock_guard<std::mutex> guard(historyMutex);
@@ -276,12 +281,13 @@ void NaiveN05FlashModel::AttachSparseKv(const std::vector<std::pair<Data *, Data
     for (int layer = 0; layer < block_cnt; ++layer)
     for (Data *root : {roots[layer].first, roots[layer].second}) {
         root->multiDeviceData = true; root->dataDevice = DataDevice::CUDA;
-        root->dataDeviceIds = tpDevices; root->isKVCache = true;
-        for (int device : tpDevices)
+        root->dataDeviceIds = devices; root->isKVCache = true;
+        for (int device : devices)
             if (!root->multiDeviceDatas.count(device)) root->multiDeviceDatas[device] = new Data(LayerKVType(layer));
     }
     std::vector<std::exception_ptr> errors(ranks);
     tpWorkers.Run(tpDevices, [&](int rank) {
+        if (std::find(devices.begin(), devices.end(), tpDevices[rank]) == devices.end()) return;
         FastllmCudaSetDevice(tpDevices[rank]);
         auto &r = *sparseKv->ranks[rank];
         for (int layer = 0; layer < block_cnt; ++layer) {
@@ -291,7 +297,7 @@ void NaiveN05FlashModel::AttachSparseKv(const std::vector<std::pair<Data *, Data
             for (int part = 0; part < 2; ++part) {
                 Data &root = *(part ? roots[layer].second : roots[layer].first);
                 Data &local = *root.multiDeviceDatas.at(tpDevices[rank]);
-                const int width = std::max(1, cfg.kvHeads / ranks) * (part ? cfg.valueDim : cfg.headDim);
+                const int width = std::max(1, cfg.kvHeads / AttentionTPSize()) * (part ? cfg.valueDim : cfg.headDim);
                 const int past = slidingLayers[layer] && snapshot
                     ? std::min(snapshot->length, window - 1) : (root.dims.empty() ? 0 : root.dims[1]);
                 {
@@ -310,7 +316,7 @@ void NaiveN05FlashModel::AttachSparseKv(const std::vector<std::pair<Data *, Data
                         const size_t rowBytes = size_t(width) * local.unitSize;
                         if (snapshot) {
                             auto *source = (char *)snapshot->pool->storage.at(rank).cudaData +
-                                size_t(snapshot->slot) * snapshot->pool->slotBytes + snapshot->pool->offsets[layer * 2 + part];
+                                size_t(snapshot->pool->slots.Row(snapshot->slot)) * snapshot->pool->slotBytes + snapshot->pool->offsets[layer * 2 + part];
                             const int first = tpSwaRingCache ? (snapshot->length - past) % window : 0;
                             const int count = tpSwaRingCache ? std::min(past, window - first) : past;
                             FastllmCudaCopyFromDeviceToDevice((char *)local.cudaData + first * rowBytes, source, count * rowBytes);
@@ -373,7 +379,7 @@ Data NaiveN05FlashModel::SeparateIndexer(int layer, int rank, const Data &key) c
     result.dataType = storage.dataType; result.UpdateUnitSize();
     const int page = storage.dims[1];
     const int length = indexerContextSharding
-        ? (key.dims[1] / key.pageLen) * page + std::clamp(key.dims[1] % key.pageLen - rank * page, 0, page)
+        ? (key.dims[1] / key.pageLen) * page + std::clamp(key.dims[1] % key.pageLen - (rank % AttentionTPSize()) * page, 0, page)
         : key.dims[1];
     result.Resize({1, length, width});
     result.isPagedKVCache = true;

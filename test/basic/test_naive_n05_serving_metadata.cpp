@@ -1,6 +1,8 @@
 // Host-only descriptor regression. Fake device addresses are never submitted
 // to CUDA; exercise the real validation, rebinding and request lifecycle code.
+#include "devices/multicuda/fastllm-naive-context-indexer.h"
 #include "naive_n05_tp.h"
+#include "naive_n05_parallel.h"
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #include <future>
 #include <iostream>
@@ -14,9 +16,136 @@ static void Check(bool ok, const char *message) {
 
 namespace fastllm {
 struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
+    static void CheckAttentionPlan() {
+        Check(FastllmCudaStablePrefillReduction({120, 120}),
+              "SM120 ranks must share the stable prefill reduction");
+        for (const std::vector<int> &archs : std::vector<std::vector<int>>{
+                 {120, 90}, {90, 120}, {120, 121}, {120, 0}, {90, 90}, {}}) {
+            Check(!FastllmCudaStablePrefillReduction(archs),
+                  "unsupported rank must disable stable prefill for the whole group");
+        }
+        const NaiveVerifyAttentionPlan packed{true, false, false}, whole{false, true, true};
+        Check(packed.ForLayer(true, false, false, true, true, false).packed &&
+              !packed.ForLayer(true, true, false, true, false, false),
+              "packed SWA requires the ring cache");
+        Check(packed.ForLayer(false, false, true, true, false, true).packed &&
+              !packed.ForLayer(false, true, true, true, false, true) &&
+              !packed.ForLayer(false, false, false, true, false, true),
+              "packed DSA requires local context indices and a materialized residual");
+        Check(whole.ForLayer(true, true, false, false, true, false).swa &&
+              !whole.ForLayer(true, false, false, false, true, false) &&
+              whole.ForLayer(false, false, true, false, false, false).dsa,
+              "whole-layer SWA and DSA accept their own producer state");
+        // The plan must also track large batches and arbitrary request order.
+        {
+            AttentionParallelState::RequestPlan plan;
+            PagedCacheManager pool;
+            pool.SetMaxPages(8);
+            std::vector<Data> keys(3);
+            for (int row = 0; row < 3; ++row) {
+                Data &key = keys[row];
+                key.pagedKVCacheData = &pool; key.pageLen = 16;
+                key.pageIndex = {pool.GetUnusedPageIndex(true)};
+                plan.pageTails[&pool].emplace_back(&key, row);
+                plan.requests.push_back({&key, uint64_t(row + 1), 13, row == 1 ? 14 : 16});
+            }
+            std::vector<int> counts(3, 2);
+            pool.Pick(keys[2].pageIndex);
+            Check(plan.RetainInOrder(&counts) == std::vector<int>({0, -1, -1}), "stable batch missed growth or shared tail");
+            pool.ReleasePageIndices(keys[2].pageIndex);
+            Check(plan.RetainInOrder(&counts) == std::vector<int>({0, -1, 2}), "stable batch retained stale sharing");
+            for (auto &key : keys) { pool.ReleasePageIndices(key.pageIndex); key.pagedKVCacheData = nullptr; }
+        }
+        for (int count : {1, 256, 512, 513, 1024, 1025}) {
+            std::vector<Data> roots(count);
+            std::vector<std::pair<Data *, Data *>> kv;
+            std::vector<GenerationConfig> configs(count);
+            std::vector<int> lengths(count, 1);
+            std::unordered_map<const Data *, uint64_t> live;
+            for (int row = 0; row < count; ++row) {
+                roots[row].Resize({1, 4096 + row, 16});
+                kv.emplace_back(&roots[row], &roots[row]);
+                live[&roots[row]] = row + 1;
+            }
+            TargetBatch batch{kv, configs, lengths, 1};
+            AttentionParallelState::RequestPlan plan;
+            Check(plan.Remember(batch, 7, live, batch.Size()), "DP plan capture failed");
+            Check(plan.Matches(batch, 7, live, batch.Size()), "stable DP plan rejected");
+            Check(!plan.CanAppend(), "unreserved DP plan allowed append");
+            std::vector<int> limits;
+            for (auto &root : roots) limits.push_back(root.dims[1] + 1);
+            Check(plan.Remember(batch, 7, live, batch.Size(), &limits) && plan.CanAppend(),
+                  "reserved DP plan rejected");
+            ++roots.back().dims[1];
+            Check(plan.Remember(batch, 7, live, batch.Size()) && !plan.CanAppend(),
+                  "DP physical capacity boundary missed");
+            --roots.back().dims[1];
+            Check(plan.Remember(batch, 8, live, batch.Size()) && !plan.CanAppend(),
+                  "DP epoch change retained stale capacity");
+            Check(plan.Remember(batch, 7, live, batch.Size(), &limits) && plan.CanAppend(),
+                  "DP capacity rebind failed");
+            Check(!plan.Matches(batch, 8, live, batch.Size()), "DP global invalidation missed");
+            const Data *last = &roots.back();
+            ++live[last];
+            Check(!plan.Matches(batch, 7, live, batch.Size()), "DP cache mutation/ABA missed");
+            --live[last];
+            live.erase(last);
+            Check(!plan.Matches(batch, 7, live, batch.Size()), "DP removed request reused");
+            live[last] = count;
+            ++roots.back().dims[1];
+            Check(!plan.Matches(batch, 7, live, batch.Size()), "DP length/rollback mismatch missed");
+            --roots.back().dims[1];
+            if (count > 1) {
+                std::swap(kv.front(), kv.back());
+                Check(!plan.Matches(batch, 7, live, batch.Size()), "DP reorder missed");
+                std::swap(kv.front(), kv.back());
+            }
+            kv.pop_back(); lengths.pop_back(); configs.pop_back();
+            Check(!plan.Matches(batch, 7, live, batch.Size()), "DP compaction missed");
+            Check(plan.Remember(batch, 7, live, batch.Size()) && plan.Matches(batch, 7, live, batch.Size()),
+                "DP compacted plan not reusable");
+            if (batch.Size()) {
+                plan.lengthFields.resize(batch.Size());
+                for (int row = 0; row < batch.Size(); ++row)
+                    plan.lengthFields[row].push_back({&roots[row].dims[1], &roots[row].lastPageLen, 128});
+                Check(plan.AdvanceMetadata(128), "DP cached metadata update rejected");
+                for (int row = 0; row < batch.Size(); ++row) {
+                    Check(roots[row].dims[1] == plan.requests[row].length + 1,
+                          "DP cached metadata length mismatch");
+                    Check(roots[row].lastPageLen == plan.requests[row].length % 128 + 1,
+                          "DP cached metadata page boundary mismatch");
+                }
+            }
+        }
+    }
     std::vector<std::unique_ptr<ResponseContext>> contexts;
     std::vector<std::shared_ptr<TPDecodeState::Storage>> storage;
     NaiveN05PrefixCacheTestAccess() {
+        for (int groups : {1, 2, 4, 8}) {
+            attentionDP = groups;
+            for (int requests : {1, 17, 73, 75, 77, 513, 769, 1024, 1025, 1536, 2048, 2049, 3072, 4097}) {
+                const int peak = (requests + groups - 1) / groups;
+                draftEnabled = false;
+                const auto buckets = LocalServingGraphBuckets(requests);
+                for (int live = 1; live <= peak; ++live) {
+                    const auto shape = DecodeGraphBatch::Select(live, buckets);
+                    Check(shape && shape.graphRows >= live && shape.graphRows - live < 8,
+                          "decode graph must cover every admitted owner batch");
+                }
+                draftEnabled = true;
+                const int window = std::min(requests, peak + (peak + 3) / 4);
+                const auto verify = LocalServingGraphBuckets(requests);
+                const auto base = SpeculativeGraphBuckets(window);
+                for (int live = 1; live <= window; ++live) {
+                    const int expected = groups > 1 && window >= 48 && live > 32 && live <= 48
+                        ? 48 : *std::lower_bound(base.begin(), base.end(), live);
+                    Check(DecodeGraphBatch::Select(live, verify).graphRows == expected,
+                          "verification graph selected the wrong owner batch size");
+                }
+            }
+        }
+        draftEnabled = false;
+        attentionDP = 1;
         block_cnt = 48;
         maxBatch = 352;
         max_positions = 200000;
@@ -116,6 +245,15 @@ struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
         ReorderTensorParallelServingCache(&batch.target);
         std::vector<int *> lengths;
         LogitsSelection selection;
+        const auto oldExpected = tpServingState->expectedLengths;
+        const auto oldBindings = tpServingState->cachePointers;
+        const auto oldActive = tpDecodeState;
+        std::shared_ptr<TPDecodeState> preview;
+        Check(PrepareTensorParallelServingDecode(batch.ids, selection, lengths, &batch.target, false, &preview),
+              "graph admission preview failed");
+        Check(preview && tpServingState->expectedLengths == oldExpected &&
+              tpServingState->cachePointers == oldBindings && tpDecodeState == oldActive && lengths.empty(),
+              "admission preview changed live KV bindings or advanced a token");
         Check(PrepareTensorParallelServingDecode(batch.ids, selection, lengths, &batch.target, false),
               "graph preparation failed");
         const int rows = batch.target.Size();
@@ -263,6 +401,7 @@ int main() {
     try {
         SetDeviceMap({{"cpu", 1}});
         SetThreads(1);
+        NaiveN05PrefixCacheTestAccess::CheckAttentionPlan();
         NaiveN05PrefixCacheTestAccess model;
         std::promise<void> ready;
         auto readyFuture = ready.get_future();

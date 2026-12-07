@@ -1,0 +1,129 @@
+{
+  "repository": "https://github.com/deepseek-ai/DeepGEMM",
+  "commit": "5081f8513af57e61696de4f4f04b0e707ffb503e",
+  "changes": "FastLLM namespace and workspace layout, graph barriers, batched projection and accumulation, and small verification dispatch/combine.",
+  "headers": {
+    "deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh": {
+      "original_sha256": "9d577f200e482fb2deed3e9d8a8b6ec0f71d15df2782d4b8f0a5321102ccc970",
+      "installed_sha256": "b5667518b2f62b21bbd75407405f92a49b43646db5618dbd32fbb51243d0c580",
+      "adapted": true
+    },
+    "deep_gemm/ptx/utils.cuh": {
+      "original_sha256": "8a9d5e03afdeb20f53b1027e9f6f3a2ef45bb33152dba2b61d778684e1716412",
+      "installed_sha256": "4f785ca1d0ce3cc3cdae2b7ea176ab71cfb00e1f2c43a5bbe9b9fce3118fa9ba",
+      "adapted": true
+    },
+    "deep_gemm/common/exception.cuh": {
+      "original_sha256": "ab6b2bd75c06c054fbbe97d5897efa7909d380ad531620770c031b3debdf2123",
+      "installed_sha256": "ab6b2bd75c06c054fbbe97d5897efa7909d380ad531620770c031b3debdf2123",
+      "adapted": false
+    },
+    "deep_gemm/common/compile.cuh": {
+      "original_sha256": "a13373053608b286c1ac39ce771cdd6ab133f44ec4f016bd6fcbc5032132a1a9",
+      "installed_sha256": "a13373053608b286c1ac39ce771cdd6ab133f44ec4f016bd6fcbc5032132a1a9",
+      "adapted": false
+    },
+    "deep_gemm/ptx/tma.cuh": {
+      "original_sha256": "519bf2f4c26ef7368e6cd239027061ee2725fbb3efc89b7574233037de228d4a",
+      "installed_sha256": "e223baceac1cd31a79d2487b4d46d16152c04b0b0c7734ee67d2a5390cb3bb0e",
+      "adapted": true
+    },
+    "deep_gemm/ptx/tcgen05.cuh": {
+      "original_sha256": "7760eef80c6a38ee424974f6f48f8923a56465326c159c8a795e6e8f4fa76b42",
+      "installed_sha256": "b6ea02d848a70b0faf6ebcbc790c008962a6c8aec56b87b54eec3caee4a41d56",
+      "adapted": true
+    },
+    "deep_gemm/scheduler/mega_moe.cuh": {
+      "original_sha256": "1bf76529e321bd546216ba700ac5e8ca2f321b40486d134ef8465e223b117573",
+      "installed_sha256": "de64384ec9a748583ca5a85ba6ec94947d1140ce4ffe4cff75b4c513c80ade74",
+      "adapted": true
+    },
+    "deep_gemm/ptx/ld_st.cuh": {
+      "original_sha256": "21ba6d6284af47edb713ee9e925665fc732704b763613c1ce0cb7300a70fd755",
+      "installed_sha256": "cea7078b6f0d8104685688c1c2273cd66e9f8cc6ef15143e91ecf1f0b9a58eb0",
+      "adapted": true
+    },
+    "deep_gemm/layout/mega_moe.cuh": {
+      "original_sha256": "53008d96b7eeaeec35af54e1400a9a3149625bc39b385611fe544b08c5084b50",
+      "installed_sha256": "28d67f705a1171b6f60627988763d5bb158f08703eb6810d07892e77b298660c",
+      "adapted": true
+    },
+    "deep_gemm/layout/sym_buffer.cuh": {
+      "original_sha256": "b157512fd62a20bf09a8fab489d4dc209751d0560c1343829e78374dbf6578cb",
+      "installed_sha256": "dc06cc46fc632134208f6fe4ce85c415f9e371612d3e1a6e8e47e82a8c46bf99",
+      "adapted": true
+    },
+    "deep_gemm/common/types.cuh": {
+      "original_sha256": "0382bf27efb6deea5dc21a4f8ae21296494e513166c2682c63e498c70cefa6b2",
+      "installed_sha256": "dd4051d6219cd063988519d37db578646af96b4af8eaf49aac0c1a9febd32b66",
+      "adapted": true
+    },
+    "deep_gemm/common/math.cuh": {
+      "original_sha256": "65aef0dbff42f066d2715c33b632f452cb4e21503fe168be0dca55aed0af9262",
+      "installed_sha256": "6e597fdf6fbc9ead1958760a9361d987a98d258874c48c06871808d02dab0191",
+      "adapted": true
+    },
+    "deep_gemm/common/cute_tie.cuh": {
+      "original_sha256": "872af0b873a9b367c01eaf68c321ddcd9d0f3c26ce7b8d3abfc8a66d89b8ad65",
+      "installed_sha256": "872af0b873a9b367c01eaf68c321ddcd9d0f3c26ce7b8d3abfc8a66d89b8ad65",
+      "adapted": false
+    },
+    "deep_gemm/mma/sm100.cuh": {
+      "original_sha256": "439c57d8aa4914c01dcb55a874ace4fdaecec4682ea1099ba36e3cb8b23f41ab",
+      "installed_sha256": "ded4f810fe2f131b140a3f3c6826528894514295aede1de09655b9ff7821de2d",
+      "adapted": true
+    },
+    "deep_gemm/common/tma_copy.cuh": {
+      "original_sha256": "fc70f7a6548720e9e3f04355f1c54184658685297a20270f3ff559fff9ece5d9",
+      "installed_sha256": "ff06165b2dc2edef1d0a646e4d481ec3a8957bb59fdf1bcf7ecf9ee8d3a34684",
+      "adapted": true
+    },
+    "deep_gemm/common/packing.cuh": {
+      "original_sha256": "7b216c4a4f94e6691e2f553b204f697257eac1312b71fd7d24e7b420815c67b8",
+      "installed_sha256": "3068b21b5b6593467a32a69a181d3c54d59025cccf1b4255f1379bb76104c466",
+      "adapted": true
+    },
+    "deep_gemm/comm/barrier.cuh": {
+      "original_sha256": "ef2906925dc5ab5178df4ba6a9a41da74270cebecd892d5a7a01dbdeab5dfd69",
+      "installed_sha256": "d8cfb63f2b6bdc38a4b3b24f91342d51ff08203ccd80f8d2b81a1d25d63785d4",
+      "adapted": true
+    },
+    "deep_gemm/common/utils.cuh": {
+      "original_sha256": "9fd0fdb872bb1d037370cab53918535c5e049b2936dd5e8b8af51648dfb843f2",
+      "installed_sha256": "d897bba98f06355bc8be34448c6b8c4baf8769bb03cc7d9cc05552f664371cfb",
+      "adapted": true
+    },
+    "deep_gemm/epilogue/operators.cuh": {
+      "original_sha256": "4e916eab753dcc06eee8fe8664a8f1ba412a4724119cdbb04de52e01c12f7bf3",
+      "installed_sha256": "6cde31e93d8702c8cadf5fa84f74afa397b75aa330b6b59221b22e7beee68ea6",
+      "adapted": true
+    },
+    "deep_gemm/epilogue/sm100_store_cd.cuh": {
+      "original_sha256": "f90b1baca0b88bad39cd84a3634447e2a4f24c249ab067bfa6afb7eed5979aea",
+      "installed_sha256": "bd4f63f22144317eec8fb6f50c58574ee59a01ea7d8c417bbd57d3afde470c84",
+      "adapted": true
+    },
+    "deep_gemm/epilogue/sm100_store_cd_swap_ab.cuh": {
+      "original_sha256": "23cf25fed0aa5bcc26465a88cb3b11144d236f9697458d072dbb9171ad1edd8d",
+      "installed_sha256": "3b1f540e98182affff6a66c4ae3f3433f2c5cd8c183db0ffda8fa2ba505f3282",
+      "adapted": true
+    },
+    "deep_gemm/impls/sm100_fp8_fp4_gemm_1d1d.cuh": {
+      "original_sha256": "f567031e4f6e2b86b0ee99560c3eaff0160623a82e01aff0559fbeb3c2ec17b4",
+      "installed_sha256": "889445ea126e565957946b4f4ca319d80c5abb78055cc642a2a66a00e7b5e925",
+      "adapted": true
+    },
+    "deep_gemm/layout/gemm.cuh": {
+      "original_sha256": "b692f024495a4160dc65a8094bb13eae65be4c902d10436fce6446e6919d2b57",
+      "installed_sha256": "44f3e539fe98be61a6d9691963f9231a6afcfcaf56429aaecd6ab89fe7abcb12",
+      "adapted": true
+    },
+    "deep_gemm/scheduler/gemm.cuh": {
+      "original_sha256": "f48dfef610affd81d1cae7798bdf602d0e2c3b9aa7cc2c0df0376370eea97ed6",
+      "installed_sha256": "6d664486a56df776a97af6bfd373440dd4a0125d722618fc40d9fb7db8023048",
+      "adapted": true
+    }
+  },
+  "local_patch": "PATCHES.diff",
+  "scope": "Vendored C++/CUDA header subset only; no upstream Python package, JIT service, or shared library."
+}
