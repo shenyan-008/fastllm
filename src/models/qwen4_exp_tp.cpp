@@ -597,10 +597,19 @@ namespace fastllm {
             if (!tp.ranks[0]->dflash) {
                 tp.ranks[0]->dflash = std::move(this->dflash);
             }
-            tp2DraftHead = (devices.size() == 2 && FastllmInitTP2DraftHead(devices[0], devices[1]));
-            tp.ranks[0]->dflash->BindForTpRank0(*this, devices[0], tp2DraftHead);
-            std::printf("[Qwen4 TP] DFlash2 bound on rank 0 (cuda:%d, lookahead=%d, tp2_head=%d).\n",
-                        devices[0], tp.dflashLookahead, tp2DraftHead ? 1 : 0);
+            int draftDev = devices[0];
+            if (const char *env = std::getenv("FASTLLM_DFLASH_DRAFT_DEVICE"); env && env[0] != '\0') {
+                char *end = nullptr;
+                long parsed = std::strtol(env, &end, 10);
+                if (end != env && parsed >= 0 && parsed < 64) {
+                    draftDev = int(parsed);
+                }
+            }
+            tp2DraftHead = (draftDev == devices[0] && devices.size() == 2 && FastllmInitTP2DraftHead(devices[0], devices[1]));
+            tp.ranks[0]->dflash->BindForTpRank0(*this, draftDev, tp2DraftHead);
+            FastllmCudaSetDevice(devices[0]);
+            std::printf("[Qwen4 TP] DFlash2 bound on rank 0 (draft cuda:%d, lookahead=%d, tp2_head=%d).\n",
+                        draftDev, tp.dflashLookahead, tp2DraftHead ? 1 : 0);
             std::fflush(stdout);
         }
         std::map<int, int> compactLayerCounts;

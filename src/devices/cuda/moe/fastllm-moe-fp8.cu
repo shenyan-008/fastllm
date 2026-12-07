@@ -6918,6 +6918,61 @@ __global__ void FastllmSm75SmallBatchTopKDownReduceWarpKernelFp32(
     }
 }
 
+// Half-warp (16 lanes x uint2 = 8 bytes/lane) + SMEM expert metadata + 4+4 ILP for n=1, topk=8, m=128.
+__global__ void FastllmSm75SingleRowTop8DownReduceAddSharedFp16HalfWarpKernel(
+    const float * __restrict__ A, const int32_t * __restrict__ indices,
+    uint8_t *const * __restrict__ weights, float *const * __restrict__ scalesPtrs,
+    const float * __restrict__ sharedFp32, half * __restrict__ C,
+    const float * __restrict__ scores) {
+    __shared__ const uint8_t *sW[8];
+    __shared__ float sSc[8];
+    const int tid = threadIdx.x;
+    const int colBase = blockIdx.x * 8;
+    const int sRowOff = colBase >> 7;
+    if (tid < 8) {
+        const int e = indices[tid];
+        if (e >= 0) {
+            sW[tid] = weights[e] + static_cast<size_t>(colBase) * 128;
+            sSc[tid] = __ldg(&scalesPtrs[e][sRowOff]) * (scores ? __ldg(&scores[tid]) : 1.0f) * 256.0f;
+        } else {
+            sW[tid] = nullptr;
+            sSc[tid] = 0.0f;
+        }
+    }
+    __syncthreads();
+    const int hw = tid >> 4;
+    const int hl = tid & 15;
+    const int col = colBase + hw;
+    const int off = hl * 8;
+    auto ldW = [&](int s) -> uint2 {
+        return sW[s] ? __ldg(reinterpret_cast<const uint2 *>(sW[s] + static_cast<size_t>(hw) * 128 + off))
+                     : make_uint2(0, 0);
+    };
+    const uint2 wb0 = ldW(0), wb1 = ldW(1), wb2 = ldW(2), wb3 = ldW(3);
+    const uint2 wb4 = ldW(4), wb5 = ldW(5), wb6 = ldW(6), wb7 = ldW(7);
+    auto dot8 = [&](uint2 wb, int s) -> float {
+        if (!sW[s]) return 0.0f;
+        const float *ap = A + s * 128 + off;
+        const float4 a0 = __ldg(reinterpret_cast<const float4 *>(ap));
+        const float4 a1 = __ldg(reinterpret_cast<const float4 *>(ap + 4));
+        const float2 w0 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(wb.x & 0xFFFFu)));
+        const float2 w1 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(wb.x >> 16)));
+        const float2 w2 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(wb.y & 0xFFFFu)));
+        const float2 w3 = __half22float2(FastllmSm75SmallFp8PairUnscaled(static_cast<uint16_t>(wb.y >> 16)));
+        return ((a0.x * w0.x + a0.y * w0.y + a0.z * w1.x + a0.w * w1.y) +
+                (a1.x * w2.x + a1.y * w2.y + a1.z * w3.x + a1.w * w3.y)) * sSc[s];
+    };
+    float total = dot8(wb0, 0) + dot8(wb1, 1) + dot8(wb2, 2) + dot8(wb3, 3) +
+                  dot8(wb4, 4) + dot8(wb5, 5) + dot8(wb6, 6) + dot8(wb7, 7);
+#pragma unroll
+    for (int d = 8; d > 0; d >>= 1) {
+        total += __shfl_xor_sync(0xffffffffu, total, d);
+    }
+    if (hl == 0) {
+        C[col] = __float2half_rn(total + __ldg(&sharedFp32[col]));
+    }
+}
+
 __global__ void FastllmSm75SmallBatchTopKDownReduceAddSharedFp16WarpKernel(
     const float * __restrict__ A, const int32_t * __restrict__ indices,
     uint8_t *const * __restrict__ weights, float *const * __restrict__ scalesPtrs,
@@ -7011,14 +7066,25 @@ bool FastllmCudaSm75SmallBatchMoeAddSharedFp16WithJoin(
     if (parallelLayer >= 0) {
         FastllmCudaGraphMarkParallelJoin(parallelLayer);
     }
-    FastllmSm75SmallBatchTopKDownReduceAddSharedFp16WarpKernel
-        <<<dim3(hidden / 4, rows), 128, 0, cudaStreamPerThread>>>(
-            static_cast<const float *>(middle.cudaData),
-            static_cast<const int32_t *>(indices.cudaData),
-            slots.down, slots.downScales,
-            static_cast<const float *>(sharedFp32.cudaData),
-            static_cast<half *>(output.cudaData),
-            static_cast<const float *>(scores.cudaData), rows, top, inter, hidden);
+    if (rows == 1 && top == 8 && inter == 128 && (hidden % 8) == 0) {
+        FastllmSm75SingleRowTop8DownReduceAddSharedFp16HalfWarpKernel
+            <<<hidden / 8, 128, 0, cudaStreamPerThread>>>(
+                static_cast<const float *>(middle.cudaData),
+                static_cast<const int32_t *>(indices.cudaData),
+                slots.down, slots.downScales,
+                static_cast<const float *>(sharedFp32.cudaData),
+                static_cast<half *>(output.cudaData),
+                static_cast<const float *>(scores.cudaData));
+    } else {
+        FastllmSm75SmallBatchTopKDownReduceAddSharedFp16WarpKernel
+            <<<dim3(hidden / 4, rows), 128, 0, cudaStreamPerThread>>>(
+                static_cast<const float *>(middle.cudaData),
+                static_cast<const int32_t *>(indices.cudaData),
+                slots.down, slots.downScales,
+                static_cast<const float *>(sharedFp32.cudaData),
+                static_cast<half *>(output.cudaData),
+                static_cast<const float *>(scores.cudaData), rows, top, inter, hidden);
+    }
     return true;
 #endif
 }

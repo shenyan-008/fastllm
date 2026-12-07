@@ -352,6 +352,57 @@ __global__ void FastllmGemvFp16Fp16Kernel2MultiRow(
 namespace {
     constexpr int FASTLLM_HALF_MULTI_LINEAR_MAX = 4;
 
+    // SM75 4-warp/CTA (1 warp per output row, 0 SMEM, 0 __syncthreads) single-row MultiLinear GEMV.
+    __global__ void FastllmHalfMultiLinearSm75Warp1RowKernel(
+            const half * __restrict__ input,
+            const half * __restrict__ weight0, const half * __restrict__ weight1,
+            const half * __restrict__ weight2, const half * __restrict__ weight3,
+            half * __restrict__ output0, half * __restrict__ output1,
+            half * __restrict__ output2, half * __restrict__ output3,
+            int outputRows0, int outputRows1,
+            int outputRows2, int outputRows3,
+            int totalRows, int columns) {
+        const int globalRow = blockIdx.x * 4 + (threadIdx.x >> 5);
+        if (globalRow >= totalRows) return;
+        const int lane = threadIdx.x & 31;
+        const int end0 = outputRows0;
+        const int end1 = end0 + outputRows1;
+        const int end2 = end1 + outputRows2;
+        int row;
+        const half *weightBase;
+        half *output;
+        if (globalRow < end0) {
+            row = globalRow; weightBase = weight0; output = output0;
+        } else if (globalRow < end1) {
+            row = globalRow - end0; weightBase = weight1; output = output1;
+        } else if (globalRow < end2) {
+            row = globalRow - end1; weightBase = weight2; output = output2;
+        } else {
+            row = globalRow - end2; weightBase = weight3; output = output3;
+        }
+        const half *wPtr = weightBase + size_t(row) * columns;
+        float acc = 0.0f;
+        for (int col = lane * 8; col < columns; col += 256) {
+            const uint4 wv = __ldg(reinterpret_cast<const uint4 *>(wPtr + col));
+            const uint4 iv = __ldg(reinterpret_cast<const uint4 *>(input + col));
+            const half2 *wh = reinterpret_cast<const half2 *>(&wv);
+            const half2 *ih = reinterpret_cast<const half2 *>(&iv);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 a = __half22float2(ih[k]);
+                const float2 b = __half22float2(wh[k]);
+                acc = fmaf(a.x, b.x, fmaf(a.y, b.y, acc));
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, off);
+        }
+        if (lane == 0) {
+            output[row] = __float2half_rn(acc);
+        }
+    }
+
     // This is the exact small-batch native GEMV above with blockIdx.x spread
     // across several independent weights. A CTA still owns one output row,
     // so its products, compensated tree and final FP16 rounding are unchanged.
@@ -559,6 +610,19 @@ template<int TILE> void LaunchHalfMultiLinear(const HalfMultiLinearCase &c) {
         }
 #endif
         if (!launchedPdl) {
+            if constexpr (TILE == 1) {
+                if (rows == 1 && (c.columns & 7) == 0 && FastllmCudaRuntimeArch() == 75) {
+                    FastllmHalfMultiLinearSm75Warp1RowKernel<<<(c.total + 3) / 4, 128, 0, cudaStreamPerThread>>>(
+                        c.input + size_t(first) * c.columns, c.weights[0], c.weights[1], c.weights[2], c.weights[3],
+                        c.outputs[0] + size_t(first) * c.widths[0],
+                        c.outputs[1] ? c.outputs[1] + size_t(first) * c.widths[1] : nullptr,
+                        c.outputs[2] ? c.outputs[2] + size_t(first) * c.widths[2] : nullptr,
+                        c.outputs[3] ? c.outputs[3] + size_t(first) * c.widths[3] : nullptr,
+                        c.widths[0], c.widths[1], c.widths[2], c.widths[3], c.total, c.columns);
+                    first += rows;
+                    continue;
+                }
+            }
             FastllmHalfMultiLinearExactKernel<TILE, false><<<dim3(c.total,(rows+TILE-1)/TILE),256,0,cudaStreamPerThread>>>(
                 c.input+size_t(first)*c.columns,c.weights[0],c.weights[1],c.weights[2],c.weights[3],
                 c.outputs[0]+size_t(first)*c.widths[0],c.outputs[1]?c.outputs[1]+size_t(first)*c.widths[1]:nullptr,
@@ -2194,6 +2258,106 @@ void FastllmSm75Router256GemvKernel(
     }
 }
 
+// Single-kernel fused n=1 SM75 Router256 GEMV + last-CTA Top-8 Softmax (eliminates 2nd kernel launch!)
+__global__ __launch_bounds__(128, 2)
+void FastllmSm75Router256GemvFused1Kernel(
+        const float * __restrict__ input,
+        const half * __restrict__ weight,
+        float * __restrict__ logits,
+        int * __restrict__ arriveCounter,
+        int32_t * __restrict__ outIndex,
+        float * __restrict__ outScore,
+        int m, float routeScale) {
+    extern __shared__ float sx[];
+    __shared__ int sIsLast;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int e = (blockIdx.x << 2) + warp;
+    for (int c = tid * 4; c < m; c += 128 * 4) {
+        *reinterpret_cast<float4 *>(sx + c) = __ldg(reinterpret_cast<const float4 *>(input + c));
+    }
+    __syncthreads();
+    const half *wPtr = weight + size_t(e) * m;
+    float acc = 0.0f;
+    for (int col = lane * 8; col < m; col += 256) {
+        const uint4 wv = __ldg(reinterpret_cast<const uint4 *>(wPtr + col));
+        const half2 *h = reinterpret_cast<const half2 *>(&wv);
+        const float2 f0 = __half22float2(h[0]);
+        const float2 f1 = __half22float2(h[1]);
+        const float2 f2 = __half22float2(h[2]);
+        const float2 f3 = __half22float2(h[3]);
+        const float4 a0 = *reinterpret_cast<const float4 *>(sx + col);
+        const float4 a1 = *reinterpret_cast<const float4 *>(sx + col + 4);
+        acc = fmaf(a0.x, f0.x, fmaf(a0.y, f0.y, fmaf(a0.z, f1.x, fmaf(a0.w, f1.y, acc))));
+        acc = fmaf(a1.x, f2.x, fmaf(a1.y, f2.y, fmaf(a1.z, f3.x, fmaf(a1.w, f3.y, acc))));
+    }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, d);
+    if (lane == 0) logits[e] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        sIsLast = (atomicAdd(arriveCounter, 1) == 63) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!sIsLast) return;
+    if (tid == 0) *arriveCounter = 0;
+    if (warp != 0) return;
+
+    constexpr int EXPERTS = 256;
+    constexpr int TOPK = 8;
+    float vals[8];
+    int eids[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        eids[i] = lane * 4 + i;
+        eids[4 + i] = 128 + lane * 4 + i;
+        vals[i] = logits[lane * 4 + i];
+        vals[4 + i] = logits[128 + lane * 4 + i];
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        if (!isfinite(vals[j])) vals[j] = -1.0e38f;
+    }
+    float myTopVal = -1.0e38f;
+    int myTopId = 256;
+#pragma unroll
+    for (int step = 0; step < TOPK; ++step) {
+        float bestV = vals[0];
+        int bestI = eids[0];
+        int bestSlot = 0;
+#pragma unroll
+        for (int j = 1; j < 8; ++j) {
+            if (vals[j] > bestV || (vals[j] == bestV && eids[j] < bestI)) {
+                bestV = vals[j]; bestI = eids[j]; bestSlot = j;
+            }
+        }
+        float wV = bestV;
+        int wI = bestI;
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            const float oV = __shfl_xor_sync(0xffffffffu, wV, d);
+            const int oI = __shfl_xor_sync(0xffffffffu, wI, d);
+            if (oV > wV || (oV == wV && oI < wI)) { wV = oV; wI = oI; }
+        }
+        if (bestI == wI) { vals[bestSlot] = -1.0e38f; eids[bestSlot] = 1024; }
+        if (lane == step) { myTopVal = wV; myTopId = wI; }
+    }
+    const float maxKey = __shfl_sync(0xffffffffu, myTopVal, 0);
+    const float value = (lane < TOPK && isfinite(myTopVal)) ? expf(myTopVal - maxKey) : 0.0f;
+    float sum = value;
+    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+    if (!isfinite(sum) || fabsf(sum) < 1.e-20f) sum = 1.0f;
+    if (lane < TOPK) {
+        const int safeId = (myTopId >= 0 && myTopId < EXPERTS) ? myTopId : lane;
+        outIndex[lane] = safeId;
+        outScore[lane] = value / sum * routeScale;
+    }
+}
+
 __global__ __launch_bounds__(32)
 void FastllmSm75Router256Top8ReduceKernel(
         const float * __restrict__ logits,
@@ -2496,6 +2660,7 @@ bool FastllmCudaQwen4FusedRouter256Top8(
         static std::atomic<uint64_t> sm75RouterCarveout{0};
         const int dev = FastllmCudaGetDevice();
         if (dev >= 0 && dev < 64 && !(sm75RouterCarveout.load(std::memory_order_relaxed) & (1ULL << dev))) {
+            cudaFuncSetAttribute(FastllmSm75Router256GemvFused1Kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(FastllmSm75Router256GemvKernel<1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(FastllmSm75Router256GemvKernel<4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaGetLastError();
@@ -2503,12 +2668,14 @@ bool FastllmCudaQwen4FusedRouter256Top8(
         }
         const size_t sm75Smem = size_t(n) * m * sizeof(float);
         if (n == 1) {
-            FastllmSm75Router256GemvKernel<1><<<64, 128, sm75Smem, cudaStreamPerThread>>>(
-                static_cast<const float *>(input), static_cast<const half *>(weight), sc.partials, n, m);
-        } else {
-            FastllmSm75Router256GemvKernel<4><<<64, 128, sm75Smem, cudaStreamPerThread>>>(
-                static_cast<const float *>(input), static_cast<const half *>(weight), sc.partials, n, m);
+            FastllmSm75Router256GemvFused1Kernel<<<64, 128, sm75Smem, cudaStreamPerThread>>>(
+                static_cast<const float *>(input), static_cast<const half *>(weight),
+                sc.partials, sc.counters,
+                static_cast<int32_t *>(outIndex), static_cast<float *>(outScore), m, routeScale);
+            return cudaGetLastError() == cudaSuccess;
         }
+        FastllmSm75Router256GemvKernel<4><<<64, 128, sm75Smem, cudaStreamPerThread>>>(
+            static_cast<const float *>(input), static_cast<const half *>(weight), sc.partials, n, m);
         FastllmSm75Router256Top8ReduceKernel<<<n, 32, 0, cudaStreamPerThread>>>(
             sc.partials, static_cast<int32_t *>(outIndex), static_cast<float *>(outScore), routeScale);
         return cudaGetLastError() == cudaSuccess;

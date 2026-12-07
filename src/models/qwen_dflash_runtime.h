@@ -109,6 +109,7 @@ namespace fastllm {
 #endif
     private:
         bool bound = false;
+        int boundDevice = -1;
     };
 
     struct QwenDFlashSession {
@@ -189,7 +190,9 @@ namespace fastllm {
     inline void QwenDFlashRuntime::BindForTpRank0(basellm &parent, int device, bool deferHeadForTp2) {
 #ifdef USE_CUDA
         if (bound) return;
+        const int prevDevice = FastllmCudaGetDevice();
         FastllmCudaSetDevice(device);
+        this->boundDevice = device;
         this->deviceMap = {{"cuda:" + std::to_string(device), 1}};
         this->dflashTpBackboneDecisionMade = true;
         auto &source = parent.weight.weight;
@@ -223,6 +226,9 @@ namespace fastllm {
             eview.Resize(parentEmb.dims);
             eview.name = embName;
             eview.weightType = parentEmb.weightType;
+            if (parentEmb.dataDevice == CPU) {
+                eview.lockInCPU = true;
+            }
         }
         AssertInFastLLM(HasDFlashWeights(), "DFlash TP draft checkpoint is incomplete.");
         PrepareDFlashWeightsForDevice(device);
@@ -245,6 +251,9 @@ namespace fastllm {
             }
         }
         bound = true;
+        if (prevDevice >= 0 && prevDevice != device) {
+            FastllmCudaSetDevice(prevDevice);
+        }
 #else
         (void)parent; (void)device; (void)deferHeadForTp2;
 #endif
@@ -303,12 +312,16 @@ namespace fastllm {
 #ifdef USE_CUDA
         AssertInFastLLM(!session.features.empty() && session.features.front().dataDevice == CUDA,
                         "DFlash requires captured CUDA attention inputs.");
-        const int device = session.features.front().dataDeviceIds.empty() ? FastllmCudaGetDevice() :
+        const int srcDevice = session.features.front().dataDeviceIds.empty() ? FastllmCudaGetDevice() :
             session.features.front().dataDeviceIds.front();
+        const int device = (bound && boundDevice >= 0) ? boundDevice : srcDevice;
         EnsureBound(target, device);
         AppendDFlashTargetHidden(device, committed, session.proposal, session.features);
         session.features.clear();
-        if (anchor >= 0) return RunDFlashDraft(device, {device}, anchor, config, session.proposal, allowDeviceProposal);
+        std::vector<int> out;
+        if (anchor >= 0) out = RunDFlashDraft(device, {device}, anchor, config, session.proposal, allowDeviceProposal);
+        if (device != srcDevice) FastllmCudaSetDevice(srcDevice);
+        return out;
 #else
         ErrorInFastLLM("DFlash requires CUDA.");
 #endif
