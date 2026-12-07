@@ -20170,9 +20170,9 @@ namespace fastllm {
             if (!graphState.disabled) {
                 AssertInFastLLM(
                     Qwen35PrepareMtpVerifyGraphReplicatedTensor(
-                        graphState.inputIds, gpuInputIds, devices) &&
+                        graphState.inputIds, gpuInputIds, graphState, nullptr) &&
                     Qwen35PrepareMtpVerifyGraphReplicatedTensor(
-                        graphState.positionIds, allPositionIds, devices),
+                        graphState.positionIds, allPositionIds, graphState, nullptr),
                     "Qwen3.5 failed to stage MTP verify graph inputs.\n");
 
                 for (int r = 0; r < (int)devices.size(); ++r) {
